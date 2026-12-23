@@ -219,6 +219,33 @@ fn rotated_owner_explicit_axis_is_lossless_with_another_component_active() {
     assert_eq!(h.app.session.world_state().unwrap().body("Main").unwrap().mesh().bounds(), bounds);
 }
 
+/// The design's Z axis picked for a revolve in a moved component: the handles, the command and the
+/// body all turn about the world's Z (#37646).
+#[test]
+fn a_picked_world_axis_is_the_worlds_in_a_moved_component() {
+    let mut h = Harness::new();
+    let owner = h.app.run("component.create", json!({"name":"Owner","grounded":false})).unwrap();
+    let mut h = make(h, json!("Y"));
+    h.app.run("occurrence.move", json!({"occurrence":owner["occurrence"],"translate":[-4,0,0]})).unwrap();
+    open(&mut h);
+    let mut dialog = h.app.dialog.take().unwrap();
+    // The saved axis is the component's own Y, shown as the line it is; the world's is picked.
+    assert!(dialog.inputs[1].items.is_empty(), "{:?}", dialog.inputs[1].items);
+    dialog.active = 1;
+    dialog.pick(&h.app.session, Sel::Axis { name: "Y".into(), feature: None });
+    h.app.dialog = Some(dialog);
+    h.frames(4);
+    let (origin, direction) = crate::canvas::revolve_axis(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert!(origin.len() < 1e-9 && direction.dist(Vec3::Y) < 1e-9, "{origin:?} {direction:?}");
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    // A quarter turn of the profile, now 6 to 11 mm from the world's Y and 5 mm high.
+    let state = h.app.session.world_state().unwrap();
+    let volume = solidcraft_engine::doc::kernel::measure(&state.body("Main").unwrap().body).unwrap().volume;
+    let expected = std::f64::consts::FRAC_PI_4 * (121.0 - 36.0) * 5.0;
+    assert!((volume - expected).abs() < 0.3, "{volume} != {expected}");
+}
+
 #[test]
 fn world_and_sketch_axis_handles_follow_authoring_occurrence() {
     for selected in [json!("Y"), json!("y")] {

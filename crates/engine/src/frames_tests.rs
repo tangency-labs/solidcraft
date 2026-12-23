@@ -679,6 +679,93 @@ fn a_surface_revolve_axis_maps_into_a_moved_component() {
     }
 }
 
+/// Part placed by `place`, or left where it is, and active, with a 3 by 6 rectangle on the world XZ
+/// plane, 2 mm off the world Z axis and 10 mm up.
+fn part_with_a_ring_profile(place: Option<&Value>) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false, "activate": true}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [50, 0, 0], "body_name": "Block"}));
+    if let Some(place) = place {
+        run(&mut s, "occurrence.move", place.clone());
+    }
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Ring"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [2, 10], "p1": [5, 16]}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// X, Y or Z given to a revolve is the world's axis in a moved or turned component (#37646), as the
+/// same axis given as `{origin, dir}` is, for a new revolve and for one that is redefined.
+#[test]
+fn a_revolve_about_a_world_axis_by_name_turns_about_it_in_a_placed_component() {
+    let places = [
+        json!({"occurrence": "Part:1", "translate": [20, 0, 0]}),
+        json!({"occurrence": "Part:1", "axis": [0, 1, 0], "angle": "90 deg"}),
+        json!({"occurrence": "Part:1", "axis": [1, 0, 0], "angle": "90 deg"}),
+        json!({"occurrence": "Part:1", "translate": [7, -3, 11], "axis": [1, 2, 3], "angle": "40 deg"}),
+    ];
+    let line = json!({"origin": [0, 0, 0], "dir": [0, 0, 1]});
+    for command in ["solid.revolve", "surface.revolve"] {
+        let params = |axis: &Value| {
+            let mut p = json!({"sketch": "Ring", "profiles": [0], "axis": axis, "name": "Turn", "body_name": "Turned"});
+            if command == "solid.revolve" {
+                p["operation"] = json!("new");
+            }
+            p
+        };
+        for place in &places {
+            for axis in [json!("Z"), json!({"type": "world", "axis": "Z"}), line.clone()] {
+                let mut s = part_with_a_ring_profile(Some(place));
+                run(&mut s, command, params(&axis));
+                let (lo, hi) = world_bbox(&s, "Turned");
+                let whole = |lo: Vec3, hi: Vec3| lo.dist(Vec3::new(-5.0, -5.0, 10.0)) < 0.05 && hi.dist(Vec3::new(5.0, 5.0, 16.0)) < 0.05;
+                assert!(whole(lo, hi), "{command} {axis} after {place}: {lo:?} {hi:?}");
+                if command == "solid.revolve" {
+                    let ring = std::f64::consts::PI * (25.0 - 4.0) * 6.0;
+                    let v = run(&mut s, "inspect.measure", json!({"bodies": ["Turned"]}))["total"]["volume_mm3"].as_f64().unwrap();
+                    assert!((v - ring).abs() < 1e-3 * ring, "{axis} after {place}: {v} instead of {ring}");
+                }
+            }
+            // One about another line of the sketch's plane, redefined to turn about Z.
+            let mut s = part_with_a_ring_profile(Some(place));
+            run(&mut s, command, params(&json!({"origin": [-1, 0, 0], "dir": [0, 0, 1]})));
+            run(&mut s, "timeline.redefine", json!({"feature": "Turn", "command": command, "params": params(&json!("Z"))}));
+            let (lo, hi) = world_bbox(&s, "Turned");
+            assert!(lo.dist(Vec3::new(-5.0, -5.0, 10.0)) < 0.05 && hi.dist(Vec3::new(5.0, 5.0, 16.0)) < 0.05, "{command} redefined: {lo:?} {hi:?}");
+        }
+    }
+}
+
+/// A revolve saved about Z before its component moved turns about the component's own Z. It keeps
+/// that axis when its saved form is sent back, and takes the world's when Z is given by name.
+#[test]
+fn a_revolve_saved_about_a_named_axis_keeps_it_when_its_component_moves() {
+    for command in ["solid.revolve", "surface.revolve"] {
+        let mut s = part_with_a_ring_profile(None);
+        let params = |axis: Value, angle: &str| json!({"sketch": "Ring", "profiles": [0], "axis": axis, "angle": angle, "name": "Turn", "body_name": "Turned"});
+        run(&mut s, command, params(json!("Z"), "360 deg"));
+        let saved = |s: &mut Session| run(s, "timeline.inspect", json!({"feature": "Turn"}))["definition"]["axis"].clone();
+        let named = json!({"type": "world", "axis": "Z"});
+        assert_eq!(saved(&mut s), named, "{command}: a component in place saves the axis by name");
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [20, 0, 0]}));
+        let moved = |s: &Session| {
+            let (lo, hi) = world_bbox(s, "Turned");
+            lo.dist(Vec3::new(15.0, -5.0, 10.0)) < 0.05 && hi.dist(Vec3::new(25.0, 5.0, 16.0)) < 0.05
+        };
+        assert!(moved(&s), "{command}: the revolve moves with its component");
+        // The saved form, and the line it is in the world, as Edit Feature gives it.
+        for axis in [named.clone(), json!({"origin": [20, 0, 0], "dir": [0, 0, 1]})] {
+            run(&mut s, "timeline.redefine", json!({"feature": "Turn", "command": command, "params": params(axis.clone(), "360 deg")}));
+            assert_eq!(saved(&mut s), named, "{command}: {axis}");
+            assert!(moved(&s), "{command}: {axis} moved the revolve");
+        }
+        // By name: the world's Z, 20 mm from the component's. The profile now stands at x 22 to 25.
+        run(&mut s, "timeline.redefine", json!({"feature": "Turn", "command": command, "params": params(json!("Z"), "360 deg")}));
+        let (lo, hi) = world_bbox(&s, "Turned");
+        assert!(lo.dist(Vec3::new(-25.0, -25.0, 10.0)) < 0.2 && hi.dist(Vec3::new(25.0, 25.0, 16.0)) < 0.2, "{command} by name: {lo:?} {hi:?}");
+    }
+}
+
 /// A surface revolve about a picked edge of a moved component turns about that edge where it is
 /// shown, as one about the same axis given as `{origin, dir}` does.
 #[test]
