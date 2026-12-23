@@ -273,7 +273,7 @@ pub fn fixes() -> Vec<&'static str> {
         .collect()
 }
 
-fn current_fixes() -> UpstreamFixes {
+pub(crate) fn current_fixes() -> UpstreamFixes {
     if let Some(fixes) = THREAD_FIXES.with(Cell::get) {
         return fixes;
     }
