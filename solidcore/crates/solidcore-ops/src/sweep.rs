@@ -36,7 +36,6 @@ use solidcore::geom::extent1d::Extent1d;
 use solidcore::geom::tol::{context_zone_tol_3d, SmallTopoType, USE_DEFAULT, ZONE_TOL_3D};
 use solidcore::geom::vector3d::{Point3, Vec3};
 use solidcore::heal::stitch::p1::api_stitch_into_solid;
-use solidcore::intersect::surface_drop_lib::whole_path;
 use solidcore::kernel::Kernel;
 use solidcore::math::Transform;
 use solidcore::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
@@ -48,6 +47,7 @@ use solidcore::primitive::primitive_creation::p2::points_on_a_line;
 use solidcore::primitive::primitive_creation::p3::join_collinear_path_lines;
 use solidcore::primitive::primitive_creation::SweepOptions;
 use solidcore::prism::profile as kp;
+use solidcore::query::path_drop;
 use solidcore::surface::surface::p4::NoObject;
 use solidcore::surface::surface::Surface;
 use solidcore::sweep::api_brep::{
@@ -4409,7 +4409,7 @@ pub enum DroppedPath {
 
 /// `curves`, the spans of a path, dropped onto record face `face` of `body` (through `order`, its
 /// record's [`Order`]) square to its surface, as [`drop_curves`] drops them, and checked by the
-/// kernel against the feet of points along each of them ([`whole_path::drop_path`]): a path
+/// kernel against the feet of points along each of them ([`path_drop::drop_path`]): a path
 /// partly beside the face, or one whose drop lost a stretch, is told from one dropped whole.
 ///
 /// # Errors
@@ -4428,10 +4428,10 @@ pub fn drop_path(
     with_body("drop_path", body, |k, b| {
         let given = parsed!(parse(k, curves));
         let face = parsed!(face_of(b, order, face));
-        let made = match whole_path::drop_path(k, b, face, &given.curves, tolerance)? {
-            whole_path::DroppedPath::Whole(made) => made,
-            whole_path::DroppedPath::RunsOff => return Ok(Ok(DroppedPath::RunsOff)),
-            whole_path::DroppedPath::Incomplete => return Ok(Ok(DroppedPath::Incomplete)),
+        let made = match path_drop::drop_path(k, b, face, &given.curves, tolerance)? {
+            path_drop::DroppedPath::Whole(made) => made,
+            path_drop::DroppedPath::RunsOff => return Ok(Ok(DroppedPath::RunsOff)),
+            path_drop::DroppedPath::Incomplete => return Ok(Ok(DroppedPath::Incomplete)),
         };
         let mut out = Vec::new();
         for c in &made {

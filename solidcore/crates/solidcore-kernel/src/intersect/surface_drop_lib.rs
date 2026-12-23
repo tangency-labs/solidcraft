@@ -13,6 +13,5 @@ pub mod knot_lines;
 pub mod p1;
 pub mod p2;
 pub mod p3;
-pub mod whole_path;
 
 pub use p1::DropPt;
