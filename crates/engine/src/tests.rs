@@ -11262,6 +11262,30 @@ fn shell_faces_picked_on_two_bodies_name_both_bodies() {
     assert!(rel(volume(&mut s), want) < 1e-6, "{} vs {want}", volume(&mut s));
 }
 
+/// #38184: a loft through two closed splines, a connector putting its seam at their start, shells
+/// with its top open, as the same loft does with its seam elsewhere. The volume is integrated apart
+/// from the kernel: the ruled wall P - t n over t <= z <= h bounds the cavity (2521.401571), taken
+/// from the loft's 4900.211660 (see solidcore's
+/// `a_loft_of_closed_splines_shells_wherever_its_seam_starts`).
+#[test]
+fn shell_loft_of_closed_splines_with_a_connector_at_their_start() {
+    let mut s = Session::default();
+    let sections = [
+        ("S0", 0.0, json!([[21.77, 10.46], [0, 18.81], [-21.3, 10.23], [-20.78, -8.72], [0, -17.28], [20.3, -8.52]])),
+        ("S1", 7.4, json!([[14.08, 6.49], [0, 13.74], [-15.34, 7.07], [-14.05, -3.7], [0, -7.86], [15.31, -4.03]])),
+    ];
+    for (name, z, points) in sections {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+        run(&mut s, "sketch.spline.control_point", json!({"points": points, "periodic": true}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let start = json!({"curve": "s1", "at": 0.0});
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "S0"}, {"sketch": "S1"}], "connectors": [[start, start]]}));
+    run(&mut s, "solid.shell", json!({"faces": [[0.23, 1.95, 7.4]], "thickness": 1.56}));
+    let (got, want) = (volume(&mut s), 2_378.810_089);
+    assert!(rel(got, want) < 1e-6, "{got} vs {want}");
+}
+
 /// #25895: shelling a slot-to-circle loft must not fail with a cusp or collapsed control
 /// polygon on the bottom edge of the offset loft faces.
 #[test]

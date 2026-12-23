@@ -2067,6 +2067,38 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         Ok(())
     }
 
+    /// Not upstream: whether the final vertices `[v1, v2]` of the definition `vd` in B-reps 1
+    /// and 2 are those B-reps' own vertices (its classification found the vertex) at the end
+    /// of a seam edge ([`ends_seam`]).
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for a deleted definition; those of [`ends_seam`].
+    fn definition_ends_seams(
+        &self,
+        brep: &impl ClassGeometry<O>,
+        vd: VertexDefId,
+        [v1, v2]: [O; 2],
+    ) -> Result<[bool; 2]> {
+        Ok([
+            !self.imprint_made_vertex(vd, 1)? && ends_seam(brep, v1)?,
+            !self.imprint_made_vertex(vd, 2)? && ends_seam(brep, v2)?,
+        ])
+    }
+
+    /// Not upstream: whether the imprint of the definition `vd` made its vertex in B-rep
+    /// `which` (a vertex loop, or the split of an edge) instead of finding one there.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for a deleted definition.
+    fn imprint_made_vertex(&self, vd: VertexDefId, which: i32) -> Result<bool> {
+        let def = self
+            .vertex_def(vd)
+            .ok_or(dangling("vertex definition is deleted"))?;
+        Ok(def.brep_point_classif(which).point_class() != PointClassType::Vertex)
+    }
+
     /// `SmProtoTopologyManager::GlueCoincidentBrepVertices()`: glues the final
     /// vertices of the vertex definitions of each proto vertex, squeezing or deleting
     /// the short edges between them, and drops the definitions that referred to what
@@ -2188,6 +2220,13 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 let edges1 = brep.vertex_common_edges(b1v1, b1v2)?;
                 let edges2 = brep.vertex_common_edges(b2v1, b2v2)?;
 
+                // whether each definition's vertex in B-rep 1 and in B-rep 2 ends a seam edge,
+                // read before either B-rep's vertices are glued
+                let seams = [
+                    self.definition_ends_seams(&*brep, vd1, [b1v1, b2v1])?,
+                    self.definition_ends_seams(&*brep, vd2, [b1v2, b2v2])?,
+                ];
+
                 // Brep 1 then Brep 2.
                 for which in [1, 2] {
                     let (v1, v2, dist, xs, edges, deleted_v, deleted_e) = if which == 1 {
@@ -2225,16 +2264,23 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                     // vertex): a seam's vertex keeps its place on the seam
                     // (`resolve_vertex_definition`), and the edges of the one squeezed or
                     // glued away come to it.
-                    let on_seam = |s: &Self, vd: VertexDefId, v: O| -> Result<bool> {
-                        let def = s
-                            .vertex_def(vd)
-                            .ok_or(dangling("vertex definition is deleted"))?;
-                        Ok(
-                            def.brep_point_classif(which).point_class() == PointClassType::Vertex
-                                && ends_seam(&*brep, v)?,
-                        )
+                    // Not upstream (#38184): the same for the vertex that stands for a seam's
+                    // vertex of the other B-rep. The two become one vertex of the result, so
+                    // of two vertices the imprint made here (each at its definition's
+                    // position) the one placed on that seam stays. The first one made stayed
+                    // before: the end of a closed rim's own curve, beside the seam by up to
+                    // the rim's tolerance, took the place of the rim's vertex on the seam.
+                    let [first, second] = seams;
+                    let (own, other) = if which == 1 { (0, 1) } else { (1, 0) };
+                    let at = |ends: [bool; 2], side: usize| ends.get(side) == Some(&true);
+                    let keep_second = if at(first, own) || at(second, own) {
+                        !at(first, own)
+                    } else {
+                        at(second, other)
+                            && !at(first, other)
+                            && self.imprint_made_vertex(vd1, which)?
+                            && self.imprint_made_vertex(vd2, which)?
                     };
-                    let keep_second = on_seam(self, vd2, v2)? && !on_seam(self, vd1, v1)?;
                     let (keep, gone) = if keep_second { (v2, v1) } else { (v1, v2) };
                     let merge_away = |s: &mut Self, deleted_v: &mut [Option<O>]| -> Result<()> {
                         set_slot(deleted_v, jj, gone);
