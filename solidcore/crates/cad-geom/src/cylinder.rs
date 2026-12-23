@@ -3,6 +3,14 @@
 use crate::det::DetMath;
 use crate::vector::{add, cross, dot, length_and_unit, length_squared, scaled, sub, unit};
 
+/// Whether a plane is transverse to the unit cylinder axis. Its two in-plane directions
+/// then have no axial extent, so a profile cannot be laid out on the wall. The plane's
+/// normal may have any length; a zero or non-finite normal is not transverse.
+#[must_use]
+pub fn plane_is_transverse(normal: [f64; 3], axis: [f64; 3]) -> bool {
+    length_and_unit(normal).is_some_and(|(_, n)| dot(n, axis).abs() >= 1.0 - 1e-8)
+}
+
 /// Enclose distances from the line `origin + t axis` over an axis-aligned box.
 /// Every operation rounds outward. Component dependencies may widen the enclosure,
 /// especially for tilted axes; it is a bound, not a closest-point solve.
@@ -416,6 +424,17 @@ mod tests {
             circle_extreme(centre, Z, f64::INFINITY, [1.0, 0.0, 0.0]),
             None
         );
+    }
+
+    #[test]
+    fn a_plane_transverse_to_the_axis_has_no_axial_extent() {
+        assert!(plane_is_transverse(Z, Z));
+        assert!(plane_is_transverse([0.0, 0.0, -1.0], Z));
+        assert!(!plane_is_transverse([0.0, 1.0, 0.0], Z));
+        assert!(!plane_is_transverse([0.0, 0.6, 0.8], Z));
+        assert!(plane_is_transverse([0.0, 0.0, 2.5], Z));
+        assert!(!plane_is_transverse([0.0, 1.2, 1.6], Z));
+        assert!(!plane_is_transverse([0.0, 0.0, 0.0], Z));
     }
 
     #[test]

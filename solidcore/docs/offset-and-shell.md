@@ -591,6 +591,27 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   that has the input's face one wall behind it and none with it one wall ahead (a point solve
   along the normal). If all or none are cavity, every region is kept. This is a local test, not
   S4's winding number.
+- **A wall whose loop crosses itself** (`offset_executive/crossing_loops.rs`,
+  `resolve_crossing_loops`) is rebuilt before the merge, which does not cut a loop against
+  itself. Where a blind hole breaks into a through hole, the inset of the blind floor can lie
+  below the cavity's floor. The notch it leaves in the through hole's inset then reaches below
+  that inset's foot, and the loop crosses itself there. The loop is cut at its crossings, and the
+  regions that wind the right way are kept. The seam of a closed wall bounds that wall on both
+  sides, so the wall of an inset is rebuilt with its seam
+  (`a_plate_whose_blind_hole_breaks_into_a_through_hole_is_hollowed_whole`,
+  `solidcore-ops/src/offset/tests.rs`). A face of several loops that cross, or one with an
+  inverted edge, is refused if it has a seam. After such a rebuild the merged offset is searched
+  for two edges in one place (`merge::leaves_doubled_edge`). They mean that the merge left the
+  cavity open, and the offset is refused. The regions kept are then tried against points that
+  every correct shell hollows (`cavity::solid_where_hollow`). A point inside a wall is stepped
+  the wall and a margin into the body along the wall's normal. It is kept where every wall is
+  farther than the wall and a margin from it, and no two walls have their nearest points to it
+  in one place, as they have in the mitre at a concave edge; the distances are solved on the
+  exact trimmed faces. The material of a correct shell lies within the wall of a wall or in such
+  a mitre, so a kept point lies in every correct cavity. If one lies in the body and outside the
+  regions kept, a pocket of the cavity was lost, and the offset is refused. The margin is ten
+  times the largest tolerance at stake (the offsets' approximation tolerance, and the body's and
+  the offset's tolerances). A lost pocket that no point reaches still passes.
 - **The loop gaps** (`offset_executive/step_gaps.rs`, `close_loop_gaps`): where an input vertex's
   faces' offsets do not meet in one point, a face's loop has a gap between its two edges at the
   vertex. Where the gap's end lies on the other edge, that edge is trimmed to it and the vertex
