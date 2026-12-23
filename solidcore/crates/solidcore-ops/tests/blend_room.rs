@@ -3016,7 +3016,7 @@ fn chamfers_cut_past_counts_the_chamfers_that_cannot_keep_an_edge() {
             edge_overflow: overflow,
             ..BlendOptions::default()
         };
-        let before = solidcore_ops::chamfers_cut_past();
+        let before = chamfers_cut_past();
         blend_with(
             &b,
             Blend::Chamfer,
@@ -3027,7 +3027,7 @@ fn chamfers_cut_past_counts_the_chamfers_that_cannot_keep_an_edge() {
             options,
         )
         .unwrap_or_else(|e| panic!("rail from {top_from}, h {h}, d {d}: {e:?}"));
-        solidcore_ops::chamfers_cut_past() - before
+        chamfers_cut_past() - before
     };
     assert_eq!(cut(9.0, 0.5, 2.0, EdgeOverflow::KeepEdges), 1);
     assert_eq!(cut(9.0, 0.5, 2.0, EdgeOverflow::RollPast), 0);
