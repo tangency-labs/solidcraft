@@ -202,6 +202,23 @@ fn a_chamfer_over_a_tapered_hole_under_a_leaning_wall_keeps_it() {
     assert!((added - expected).abs() < 1e-4, "{added} against {expected}");
 }
 
+/// #36808: a chamfer 3 by 1 over a blind hole under a wall that leans 30° over the floor, which
+/// neither the kernel nor the ways past the floor's edge can build with the hole kept: refused
+/// naming the hole, and the part stays as it was. The hole was filled with no message.
+#[test]
+fn a_chamfer_that_would_fill_a_hole_it_cannot_keep_is_refused_naming_it() {
+    let mut s = Session::default();
+    let lean = -5.0 / 30f64.to_radians().det_tan();
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[-25, -12], [25, -12], [25, 5], [lean, 5], [0, 0], [-25, 0]], "closed": true}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 30}));
+    run(&mut s, "solid.cylinder", json!({"radius": 0.5, "height": 5, "base": [12, -0.8, -4], "axis": [0, 0, 1], "operation": "cut"}));
+    let before = volume(&mut s);
+    let e = s.execute("solid.chamfer", &json!({"edges": [[3, 0, 0]], "distance": 3, "distance2": 1})).unwrap_err().to_string();
+    assert!(e.contains("the chamfer would remove the hole inside its band"), "{e}");
+    assert!((volume(&mut s) - before).abs() < 1e-9);
+}
+
 /// `chamfers-beside-pin-and-hole-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run
 /// --save`): two steps 30 long, each with a pin and a hole in one chamfer, which 0.69.0 built
 /// right. "Hole and pin" has a chamfer 8 along the floor and 2 up the wall, over a hole of radius
