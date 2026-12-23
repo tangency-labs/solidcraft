@@ -3554,6 +3554,8 @@ fn missing_save_cache(
         "there are no evaluated bodies to cache".into()
     } else if let Some(refusal) = solidcraft_io::take_last_cache_refusal() {
         refusal
+    } else if !s.model.final_sketches_fit(solidcraft_io::max_model_records()) {
+        format!("its sketches alone are over the {} MB allowed", solidcraft_io::max_model_records() >> 20)
     } else if let Some(reason) = skip_reason.or_else(|| s.model.cache_skip_reason(&s.doc)) {
         reason.into()
     } else if !s.model.results.iter().any(|r| !r.skipped && r.error.is_none())
@@ -4274,16 +4276,19 @@ impl Session {
         // is the one it had at the geometry the design opened with, before an edit moves it.
         whole.pin_dropped_link_names();
         let link_pins = self.dropped_link_pins(&whole);
-        let pins: Vec<(u64, Vec<String>, Vec<String>, bool)> = whole
+        let pins: Vec<(u64, Vec<String>, Vec<String>, [bool; 2])> = whole
             .doc
             .features
             .iter()
             .filter(|f| {
                 self.doc.feature(f.id).is_some_and(|mine| {
-                    mine.body_names != f.body_names || mine.kept_names != f.kept_names || mine.pattern_names_in_order != f.pattern_names_in_order
+                    mine.body_names != f.body_names
+                        || mine.kept_names != f.kept_names
+                        || mine.pattern_names_in_order != f.pattern_names_in_order
+                        || mine.pattern_names_by_place != f.pattern_names_by_place
                 })
             })
-            .map(|f| (f.id, f.body_names.clone(), f.kept_names.clone(), f.pattern_names_in_order))
+            .map(|f| (f.id, f.body_names.clone(), f.kept_names.clone(), [f.pattern_names_in_order, f.pattern_names_by_place]))
             .collect();
         // What a cut past the marker decided the first time it split bodies (#29302), the piece
         // that kept the name or the face order (`None`), stored only in a record still empty here.
@@ -4305,11 +4310,12 @@ impl Session {
             pins.iter().map(|(id, ..)| *id).chain(piece_pins.iter().map(|(id, _)| *id)).chain(link_pins.iter().map(|(id, ..)| *id)).collect();
         let keep = self.model.pinned_prefix(&self.doc, &renamed);
         let doc = self.doc_mut();
-        for (id, names, kept, in_order) in pins {
+        for (id, names, kept, [in_order, by_place]) in pins {
             if let Some(f) = doc.feature_mut(id) {
                 f.body_names = names;
                 f.kept_names = kept;
                 f.pattern_names_in_order = in_order;
+                f.pattern_names_by_place = by_place;
             }
         }
         for (id, kept_by) in piece_pins {
@@ -4635,7 +4641,17 @@ fn rolled_back_feature_needs_body_names(f: &solidcraft_doc::Feature) -> bool {
 /// window shows at once while it rebuilds the design
 /// ([`solidcraft_doc::Model::saved_unchecked`]).
 fn saved_geometry(s: &Session, design: &Document) -> Option<solidcraft_doc::SavedModel> {
+    saved_geometry_within(s, design, solidcraft_io::max_model_records())
+}
+
+/// [`saved_geometry`] for a model whose records can take `limit` bytes as text.
+fn saved_geometry_within(s: &Session, design: &Document, limit: usize) -> Option<solidcraft_doc::SavedModel> {
     if s.active_sketch.is_some() || s.moved_uncaptured() || s.model.state().bodies.is_empty() {
+        return None;
+    }
+    // Its sketches alone are more than a file's saved model holds: putting the model together took
+    // many times the memory of the design, and then it was left out (#37011).
+    if !s.model.final_sketches_fit(limit) {
         return None;
     }
     s.model.saved_if_checked(design).or_else(|| s.model.saved_unchecked(design))
@@ -10123,6 +10139,9 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(!sketches.is_empty() && text > 0);
         assert!(kept_copy(&s, &s.doc, text).is_some(), "the sketches are just what the limit allows");
         assert!(kept_copy(&s, &s.doc, text - 1).is_none(), "the sketches alone are past the limit");
+        // Nor does a save put such a model together: its file has none, as before.
+        assert!(saved_geometry_within(&s, &s.doc, text).is_some());
+        assert!(saved_geometry_within(&s, &s.doc, text - 1).is_none());
     }
 
     /// A design whose file keeps no model this build takes (saved without one, or another build
@@ -10305,18 +10324,19 @@ Shape { geometry Box { size 2 2 2 } }",
         let _ = opened.settle_recheck(true);
         assert!(opened.model.results.iter().all(|r| r.error.is_none()), "this build builds it");
 
-        // An edit while it rebuilds: the edited design is rebuilt again, then taken, with the body
-        // that came out differently before the edit kept as saved (only its button switches it).
+        // An edit while it rebuilds: the edited design is rebuilt again, then taken. The edit
+        // changed Block, so it is shown as edited, not replaced by the older saved shape: the box
+        // alone, 10 x 20 x 30.
         let mut edited = windowed();
         edited.execute("doc.open", &json!({"path": path})).unwrap();
         let fillet = edited.doc.features[1].id;
         edited.execute("timeline.suppress", &json!({"feature": fillet, "suppressed": true})).unwrap();
         let said = edited.settle_recheck(true).join(" ");
         assert!(!edited.rechecking());
-        assert!(said.contains("Block Saved Model"), "{said}");
-        assert_eq!(edited.doc.features.len(), 4, "the saved Block is kept over the edit");
+        assert!(said.contains("edited before that was known"), "{said}");
+        assert_eq!(edited.doc.features.len(), 2, "no saved Block over the edit");
         assert!(edited.doc.features[1].suppressed, "the edit stays");
-        assert!((volumes(&edited)[0].1 - volumes(&other)[0].1).abs() < 1e-6, "{:?}", volumes(&edited));
+        assert!((volumes(&edited)[0].1 - 6000.0).abs() < 1e-6, "{:?}", volumes(&edited));
 
         // Rolled back while it rebuilds: rebuilt again as it stands, the marker left where it was put
         // and nothing shown past it. The saved Block is kept there, for when the marker moves on.
@@ -10580,14 +10600,11 @@ Shape { geometry Box { size 2 2 2 } }",
         opened.execute("doc.open", &json!({"path": path})).unwrap();
         assert!(close(&volumes(&opened), &volumes(&other)), "shown as saved");
         opened.execute("timeline.suppress", &json!({"feature": fillet, "suppressed": true})).unwrap();
-        // Edited meanwhile: rebuilt as it is now, with the body that came out differently kept as
-        // saved in a step of its own (an edit never takes a saved body away by itself).
+        // Edited meanwhile: rebuilt as it is now. The edit changed Block, so the older saved
+        // shape does not replace it, and the only undo step is the edit's.
         let _ = opened.settle_recheck(true);
         assert!(!opened.rechecking());
-        assert_eq!(opened.doc.features.len(), 4, "the saved Block is kept over the edit");
-        assert!(close(&volumes(&opened), &volumes(&other)), "{:?}", volumes(&opened));
-        opened.execute("edit.undo", &json!({})).unwrap();
-        assert!(opened.doc.features.len() == 2 && opened.doc.features[1].suppressed, "the rebuilt one, with the edit");
+        assert!(opened.doc.features.len() == 2 && opened.doc.features[1].suppressed, "the edit stays");
         opened.execute("edit.undo", &json!({})).unwrap();
         assert!(!opened.doc.features[1].suppressed);
         assert!(close(&volumes(&opened), &volumes(&s)), "undo evaluates with this build: {:?}", volumes(&opened));
