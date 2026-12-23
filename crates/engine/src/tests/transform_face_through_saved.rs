@@ -21,6 +21,30 @@ fn a_pocket_floor_0_69_0_moved_through_the_underside_is_a_through_hole_when_open
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
 
+/// `transform-face-nested-piece-lost-0.69.0.sc`, saved by SolidCraft 0.69.0: the block of
+/// [`a_block_0_69_0_lost_to_its_hollow_is_back_when_the_step_runs_again`], with no ball, inside the
+/// closed hollow (80 x 70 x 40) of a 120 x 110 x 80 box, joined to it, and a Transform Face that
+/// turns the pocket's floor 3 degrees and moves it 1 down. 0.69.0 lost the block and saved the box
+/// with its hollow filled, 1 056 000 (#37118). Opened, it is shown as saved; the rebuild refuses
+/// the step and keeps the saved body, and Undo shows the box and the block as before the step.
+#[test]
+fn a_block_0_69_0_lost_inside_another_pieces_hollow_is_back_when_the_step_runs_again() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/transform-face-nested-piece-lost-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let filled = 120.0 * 110.0 * 80.0;
+    assert!(rel(volume(&mut s), filled) < 1e-9, "shown as 0.69.0 saved it: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Block came out differently") && said.contains("Undo"), "{said}");
+    assert!(rel(volume(&mut s), filled) < 1e-9, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    let bore = std::f64::consts::PI * 0.91 * 0.91 * 50.0 - 0.627_014_321_55 * 11.39;
+    let whole = filled - 80.0 * 70.0 * 40.0 + 60000.0 - 13.86 * 11.39 * 15.64 - bore;
+    assert!(rel(volume(&mut s), whole) < 1e-9, "the box and the block: {} not {whole}", volume(&mut s));
+    let refused: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_deref()).collect();
+    assert!(matches!(refused[..], [e] if e.contains("transform face: the face can't be moved by this amount")), "{refused:?}");
+}
+
 /// Offset Face on a pocket's floor that breaks through into a pocket below, on a body with a
 /// separate cube beside the block (#37077): the cube stays wherever it stands. The block is
 /// 60 x 50 x 20 less the 10 x 10 pocket down to z 2 and the 8 x 6 x 3 one from below, which
@@ -106,5 +130,5 @@ fn a_block_0_69_0_lost_to_its_hollow_is_back_when_the_step_runs_again() {
     let block = 60000.0 - 13.86 * 11.39 * 15.64 - bore - ball;
     assert!(rel(volume(&mut s), block) < 1e-9, "the block: {} not {block}", volume(&mut s));
     let refused: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_deref()).collect();
-    assert!(matches!(refused[..], [e] if e.contains("not a manifold solid")), "{refused:?}");
+    assert!(matches!(refused[..], [e] if e.contains("the face can't be moved by this amount")), "{refused:?}");
 }
