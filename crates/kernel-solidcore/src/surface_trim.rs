@@ -372,7 +372,8 @@ pub fn extrude_to_next(prism: &Body, bodies: &[&Body], along: Vec3) -> Result<To
     })
 }
 
-/// A solidcore-ops stop run under this call's cancellation, its errors as this crate's.
+/// A solidcore-ops stop run under this call's cancellation, its errors as this crate's: work that
+/// was cancelled or ran out of its allowance is a stop, never a refusal of the bodies.
 fn stopped<T>(name: &str, stop: impl FnOnce() -> solidcore_ops::Result<T>) -> Result<T> {
     match solidcraft_smlib::stop::token() {
         Some(token) => solidcore_ops::cancel::within(&token, stop),
@@ -382,6 +383,7 @@ fn stopped<T>(name: &str, stop: impl FnOnce() -> solidcore_ops::Result<T>) -> Re
         solidcore_ops::Error::Unsupported(_) | solidcore_ops::Error::Argument => KernelError::Invalid(e.to_string()),
         // a panic the session caught stays the kernel's internal error, as SMLib's do
         solidcore_ops::Error::Internal(m) => KernelError::Internal(format!("{name}: {m}")),
+        e if stopped_part_way(&e) => KernelError::Stopped(format!("{name}: {e}")),
         e => KernelError::Failed(format!("{name}: {e}")),
     })
 }
@@ -1719,46 +1721,65 @@ fn distance_to(p: Vec3, body: &Body, to: crate::distance::Members) -> Result<f64
     Ok(crate::distance::point_closest(p, body, to)?.ok_or_else(unmeasured)?.distance)
 }
 
-/// The lines `cut` (what the other surface, `other`, keeps once cut) was cut along that `grown`
-/// does not reach. A line is the free edges of `cut` that lie inside `other`: their middles on
-/// its faces and off its boundary edges (the cut's edges, not its own sides), within
-/// [`touch_of`]; edges that share a vertex are one line (a cut across a join of its faces). It
-/// is reached where any point of it lies within [`touch_of`] of the faces of `grown`, so a line
-/// `grown` meets over part of its length (a wall narrower than its floor) is reached. Each line
-/// by the indices of its edges in `cut`; and whether any line is reached.
-pub(crate) fn unmet_cuts(grown: &Body, other: &Body, cut: &Body) -> Result<(Vec<Vec<usize>>, bool)> {
+/// The lines `cut` (what a surface `x` keeps once cut) was cut along: its free edges that lie
+/// inside `x`, their middles on its faces and off its boundary edges (the cut's edges, not its own
+/// sides), within `touch`; edges that share a vertex are one line (a cut across a join of its
+/// faces). Each line by the indices of its edges in `cut`.
+pub(crate) fn cut_lines(x: &Body, cut: &Body, touch: f64) -> Result<Vec<Vec<usize>>> {
     use crate::distance::Members;
-    let touch = touch_of(other).max(touch_of(grown));
-    let sides = boundary(other)?.ids;
-    let inside: Vec<usize> = (0..other.face_count()).collect();
+    let sides = boundary(x)?.ids;
+    let inside: Vec<usize> = (0..x.face_count()).collect();
     let record = crate::native::brep_record(cut)?;
-    let mut lines: Vec<(Vec<usize>, Vec<u32>)> = Vec::new();
+    let mut edges: Vec<(usize, [u32; 2])> = Vec::new();
     for (k, e) in record.edges.iter().enumerate() {
         if e.uses.len() != 1 {
             continue;
         }
         let Ok(curve) = ExactCurve::read(e.parameters()) else { continue };
         let Some(mid) = curve.point(0.5 * (e.interval[0] + e.interval[1])) else { continue };
-        if distance_to(mid, other, Members::Faces(&inside))? > touch
-            || (!sides.is_empty() && distance_to(mid, other, Members::Edges(&sides))? <= touch)
-        {
+        if distance_to(mid, x, Members::Faces(&inside))? > touch || (!sides.is_empty() && distance_to(mid, x, Members::Edges(&sides))? <= touch) {
             continue;
         }
-        let (mut edges, mut ends) = (vec![k], e.vertices.to_vec());
-        lines.retain(|(line, at)| {
+        edges.push((k, e.vertices));
+    }
+    Ok(joined_at_vertices(edges))
+}
+
+/// Edges (each with its vertices) in groups that share vertices.
+fn joined_at_vertices(all: Vec<(usize, [u32; 2])>) -> Vec<Vec<usize>> {
+    let mut groups: Vec<(Vec<usize>, Vec<u32>)> = Vec::new();
+    for (k, vertices) in all {
+        let (mut edges, mut ends) = (vec![k], vertices.to_vec());
+        groups.retain(|(group, at)| {
             let joined = at.iter().any(|v| ends.contains(v));
             if joined {
-                edges.extend(line);
+                edges.extend(group);
                 ends.extend(at);
             }
             !joined
         });
-        lines.push((edges, ends));
+        groups.push((edges, ends));
     }
+    groups.into_iter().map(|(edges, _)| edges).collect()
+}
+
+/// How many separate outlines `x` has: its outer ones, and one for each hole.
+pub(crate) fn outlines(x: &Body) -> Result<usize> {
+    let record = crate::native::brep_record(x)?;
+    Ok(joined_at_vertices(record.edges.iter().enumerate().filter(|(_, e)| e.uses.len() == 1).map(|(k, e)| (k, e.vertices)).collect()).len())
+}
+
+/// The lines `cut` (what the other surface, `other`, keeps once cut) was cut along
+/// ([`cut_lines`], within [`touch_of`]) that `grown` does not reach. A line is reached where any
+/// point of it lies within [`touch_of`] of the faces of `grown`, so a line `grown` meets over part
+/// of its length (a wall narrower than its floor) is reached. Each line by the indices of its
+/// edges in `cut`; and whether any line is reached.
+fn unmet_cuts(grown: &Body, other: &Body, cut: &Body) -> Result<(Vec<Vec<usize>>, bool)> {
+    let touch = touch_of(other).max(touch_of(grown));
     let faces: Vec<usize> = (0..grown.face_count()).collect();
     let (mut unmet, mut reached) = (Vec::new(), false);
-    for (line, _) in lines {
-        let reach = crate::distance::edges_closest(cut, &line, grown, Members::Faces(&faces))?.ok_or_else(unmeasured)?;
+    for line in cut_lines(other, cut, touch)? {
+        let reach = crate::distance::edges_closest(cut, &line, grown, crate::distance::Members::Faces(&faces))?.ok_or_else(unmeasured)?;
         if reach.distance > touch {
             unmet.push(line);
         } else {
@@ -1853,7 +1874,7 @@ fn whole(x: &Body) -> Body {
 }
 
 /// How near a surface ends on the other: a millionth of its size.
-fn touch_of(x: &Body) -> f64 {
+pub(crate) fn touch_of(x: &Body) -> f64 {
     x.size() * 1e-6 + 1e-9
 }
 
