@@ -1104,7 +1104,7 @@ fn suppressed_and_rolled_back_features_are_not_applicable() {
 fn imported_and_aligned_faces_are_named_from_exact_history() {
     let mut source = Session::default();
     run(&mut source, "solid.box", json!({"length": 100, "width": 60, "height": 10, "body_name": "Plate"}));
-    let step = solidcraft_io::export(&source.model.state(), &[], solidcraft_io::Format::Step, "Plate").unwrap();
+    let step = solidcraft_io::export(&source.model.state(), &[], solidcraft_io::Format::STEP, "Plate").unwrap();
     let imported = solidcraft_io::step_import_feature(&step, "plate.step").unwrap();
     let mut doc = solidcraft_doc::Document::new("Imported plate");
     let import = doc.add_feature(imported.kind, None).unwrap();

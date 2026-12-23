@@ -4966,9 +4966,15 @@ mod tests {
     /// (`trims_on_edges::certify_edgeuse`, a rounded-interval bound both ways, refined to an
     /// eighth of the tolerance). These are the only trims of the bodies whose certificates
     /// differ from upstream's cleanup (measured when the PR retiring the flag was written).
+    /// Since tangency-labs/solidcraft#33288 fits the offset edge's lifted curve in pieces broken
+    /// at the edge's own ends, `gen0074`'s trim has 4 control points where it had 6 and
+    /// `gen0400`'s 50 where it had 52. The edges' tolerances did not move, and both trims lie
+    /// closer to their edges: the largest sampled gap goes from 1.18e-6 to 2.9e-7 (tolerance
+    /// 2e-5) and from 2.2e-4 to 1.5e-4 (tolerance 4.4e-3), the proved bounds stay 2.5e-6 and
+    /// 5.4e-4. The numbers below are the last control point's index.
     #[test]
     fn bstuv_offset_moved_trims_lie_on_their_edges() {
-        for (name, eu, cps) in [("gen0074", 15, 5), ("gen0400", 23, 51)] {
+        for (name, eu, last) in [("gen0074", 15, 3), ("gen0400", 23, 49)] {
             let case = crate::case::regression_case(&Runner, name);
             crate::certify::watch_written();
             let _ = Runner.run_rust(&case).unwrap();
@@ -4986,8 +4992,8 @@ mod tests {
                     panic!("{name}: the trim is not a B-spline")
                 };
                 let n = bs.gw_nurb().unwrap().n();
-                eprintln!("BSTUV {name}: {n} control points, {cert:?}");
-                assert_eq!(n, cps, "{name}: the row's moved trim");
+                eprintln!("BSTUV {name}: control points 0 to {n}, {cert:?}");
+                assert_eq!(n, last, "{name}: the row's moved trim");
                 assert!(
                     cert.holds(),
                     "{name}: edge use {x:?}'s trim is {:e} off edge {e:?} (tolerance {tol:e})",
