@@ -10807,6 +10807,33 @@ mod tests {
         assert!(shell(&s).is_manifold_solid().unwrap());
     }
 
+    /// #37180: `edit-face-certified-offset-0.69.2.sc`, written by the 0.69.2 release CLI with
+    /// "Certify geometry" on: `Skin` lofted between two splines that bulge to opposite sides,
+    /// offset by 2 mm as `Off`, and Edit Face moving every point of one side of `Off` by -2 in x.
+    /// The edit is stored point by point of the fitted offset's net, so it follows only where the
+    /// offset is fitted to the same net again.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn an_edit_face_on_a_certified_offset_saved_by_0_69_2_opens_the_same() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/edit-face-certified-offset-0.69.2.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        assert!(s.doc.certify_geometry);
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("failed") && !said.contains("refused"), "{said}");
+        // where the rebuild came out differently the saved bodies are shown again: Undo gives the
+        // rebuilt ones, so what is checked below is always the rebuild
+        if said.contains("came out differently") {
+            run(&mut s, "edit.undo", json!({}));
+        }
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "the rebuild fails: {errors:?}");
+        // the splines run from x = 0 to x = 30, so no point of `Skin` has x < 0 and no point of its
+        // 2 mm offset has x < -2: only the edit takes `Off` past that
+        let edited = bbox(&s, "Off");
+        assert!(edited.min.x < -2.0, "the edit is kept: {edited:?}");
+    }
+
     /// `thicken-cut-moved-part-0.62.0.sc`: the cut of
     /// `thicken_cuts_and_joins_a_solid_in_a_placed_component_where_it_is_shown`, made before the
     /// block's part was moved 7 mm along x and saved by SolidCraft 0.62.0, which cut the block at

@@ -2249,8 +2249,14 @@ fn patches_meet(
 }
 
 /// The Greville abscissae of the knots `k` of degree [`DEGREE`].
+///
+/// Divided, not multiplied by a third as [`greville_of`] does: the net 0.69 fitted is made
+/// again only from the same abscissae to the last bit ([`Judge::Released`]).
+#[allow(clippy::cast_precision_loss)] // a degree
 fn greville(k: &[f64]) -> Vec<f64> {
-    greville_of(k, DEGREE)
+    k.windows(DEGREE + 2)
+        .map(|w| w.iter().skip(1).take(DEGREE).sum::<f64>() / DEGREE as f64)
+        .collect()
 }
 
 /// The Greville abscissae of the knots `k` of degree `deg`.
@@ -2763,9 +2769,10 @@ impl ErrorForms {
         ]
     }
 
-    /// The largest bound of the pieces `forms`.
-    fn worst(forms: &[Self], d: f64) -> f64 {
-        forms.iter().map(|f| f.bound(d)).fold(0.0, f64::max)
+    /// The largest bound `bound` gives the pieces `forms`: [`Self::bound`], or
+    /// [`Self::bound_unrounded`].
+    fn worst(forms: &[Self], d: f64, bound: fn(&Self, f64) -> f64) -> f64 {
+        forms.iter().map(|f| bound(f, d)).fold(0.0, f64::max)
     }
 
     /// The bound after splitting into quarters, and the u halves the quarters come from (each
@@ -2773,19 +2780,29 @@ impl ErrorForms {
     /// it gives, and the quarters are taken in the order the restrictions took them, so the
     /// bound is theirs, bit for bit.
     fn quarter_bound(&self, d: f64) -> (f64, [Self; 2]) {
+        self.quarter_bound_by(d, Self::bound)
+    }
+
+    /// [`Self::quarter_bound`] with each quarter bounded by `bound`.
+    fn quarter_bound_by(&self, d: f64, bound: fn(&Self, f64) -> f64) -> (f64, [Self; 2]) {
         let [low_u, high_u] = self.halves(true);
         let [q00, q01] = low_u.halves(false);
         let [q10, q11] = high_u.halves(false);
-        let quarters = Self::worst(&[q00, q10, q01, q11], d);
+        let quarters = Self::worst(&[q00, q10, q01, q11], d, bound);
         (quarters, [low_u, high_u])
     }
 
     /// The bounds after halving in u, on the u halves [`Self::quarter_bound`] gave, and after
     /// halving in v.
-    fn half_bounds(&self, u_halves: &[Self; 2], d: f64) -> (f64, f64) {
+    fn half_bounds(
+        &self,
+        u_halves: &[Self; 2],
+        d: f64,
+        bound: fn(&Self, f64) -> f64,
+    ) -> (f64, f64) {
         (
-            Self::worst(u_halves, d),
-            Self::worst(&self.halves(false), d),
+            Self::worst(u_halves, d, bound),
+            Self::worst(&self.halves(false), d, bound),
         )
     }
 }
@@ -2981,18 +2998,31 @@ fn patch_proof(
     mid: (f64, f64),
 ) -> Result<PatchProof> {
     let forms = error_forms_for_patch(spatch, sub, gpatch, d, b)?;
-    let whole = forms.bound(d);
+    Ok(judge_forms(&forms, d, tol, mid, ErrorForms::bound))
+}
+
+/// [`patch_proof`] of a patch's `forms`, each of them and of their parts bounded by `by`:
+/// [`ErrorForms::bound`], which proves, or [`ErrorForms::bound_unrounded`], which only says
+/// where [`Judge::Released`] splits.
+fn judge_forms(
+    forms: &ErrorForms,
+    d: f64,
+    tol: f64,
+    mid: (f64, f64),
+    by: fn(&ErrorForms, f64) -> f64,
+) -> PatchProof {
+    let whole = by(forms, d);
     let mut bound = whole;
     let mut taken = None;
     let mut splits = [None, None];
     if bound > tol {
-        let (quarters, u_halves) = forms.quarter_bound(d);
+        let (quarters, u_halves) = forms.quarter_bound_by(d, by);
         taken = Some(quarters);
         bound = bound.min(quarters);
         if bound > tol {
             // (the halves only where the quarters leave the patch above `tol`: they choose the
             // split, and change no bound)
-            let (by_u, by_v) = forms.half_bounds(&u_halves, d);
+            let (by_u, by_v) = forms.half_bounds(&u_halves, d, by);
             if by_u <= by_v {
                 splits[0] = Some(mid.0);
             } else {
@@ -3003,12 +3033,12 @@ fn patch_proof(
             }
         }
     }
-    Ok(PatchProof {
+    PatchProof {
         bound,
         splits,
         whole,
         quarters: taken,
-    })
+    }
 }
 
 /// One offset patch [`prove_patches`] proves: the base patch under it, its sides in the base's
@@ -3315,14 +3345,7 @@ pub(crate) fn offset_net_bound_unrounded(
     net_bound_by(k, base, g, map, d, |spatch, sub, gpatch, b, worst| {
         let forms = error_forms_by(ErrorForms::new_unmoved, spatch, sub, gpatch, d, b)?;
         Ok(include_patch_bound(worst, forms.bound_unrounded(d), || {
-            // the quarters in the order `quarter_bound` takes them
-            let [low_u, high_u] = forms.halves(true);
-            let [q00, q01] = low_u.halves(false);
-            let [q10, q11] = high_u.halves(false);
-            [q00, q10, q01, q11]
-                .iter()
-                .map(|q| q.bound_unrounded(d))
-                .fold(0.0, f64::max)
+            forms.quarter_bound_by(d, ErrorForms::bound_unrounded).0
         }))
     })
 }
@@ -3452,7 +3475,7 @@ pub fn certified_offset(k: &Kernel, s: &Nurb, d: f64, tol: f64) -> Result<Certif
     if let Some(made) = revolution::revolution_offset(k, s, d, tol)? {
         return Ok(made);
     }
-    offset_net(k, s, d, tol, Judge::Proved, false)?.ok_or_else(|| invalid("an unbudgeted net"))
+    proved_net(k, s, d, tol, false)?.ok_or_else(|| invalid("an unbudgeted net"))
 }
 
 /// The most knots [`offset_net`] inserts in a direction of the base, at `tol`, before
@@ -3496,16 +3519,43 @@ fn general_offset_within(
     tol: f64,
     coarsest: f64,
 ) -> Result<CertifiedOffset> {
-    let unbudgeted = |tol| {
-        offset_net(k, s, d, tol, Judge::Proved, false)?.ok_or_else(|| invalid("an unbudgeted net"))
-    };
+    let unbudgeted =
+        |tol| proved_net(k, s, d, tol, false)?.ok_or_else(|| invalid("an unbudgeted net"));
     if coarsest > tol {
-        if let Some(made) = offset_net(k, s, d, tol, Judge::Proved, true)? {
+        if let Some(made) = proved_net(k, s, d, tol, true)? {
             return Ok(made);
         }
         return unbudgeted(coarsest);
     }
     unbudgeted(tol)
+}
+
+/// The proved general net of the offset at `tol`: the one 0.69 fitted
+/// ([`Judge::Released`]) where today's certificate proves it within `tol` too, else one refined
+/// by that certificate ([`Judge::Proved`]), `budgeted` as [`offset_net`] takes it.
+///
+/// An edit of an offset face's control net is stored point by point, so a design saved with
+/// one opens only if the offset is fitted to the same net again (#37180). The certificate now
+/// counts its rounding and reads each patch about its own middle, which moves a patch's bound
+/// by a little, and that is enough to split another way where two splits tie.
+///
+/// # Errors
+///
+/// Those of [`offset_net`] with [`Judge::Proved`]. A [`Judge::Released`] fit that fails other
+/// than by a cancel or an empty fuel tank is passed over.
+fn proved_net(
+    k: &Kernel,
+    s: &Nurb,
+    d: f64,
+    tol: f64,
+    budgeted: bool,
+) -> Result<Option<CertifiedOffset>> {
+    match offset_net(k, s, d, tol, Judge::Released, true) {
+        Ok(Some(made)) => return Ok(Some(made)),
+        Err(e) if e.is_cancelled() || e.is_out_of_fuel() => return Err(e),
+        Ok(None) | Err(_) => {}
+    }
+    offset_net(k, s, d, tol, Judge::Proved, budgeted)
 }
 
 /// How [`offset_net`] judges each patch of a candidate net.
@@ -3515,6 +3565,11 @@ enum Judge {
     Proved,
     /// By sampling the exact offset ([`sampled_patch_bound`]).
     Sampled,
+    /// Refined as 0.69 refined it, on the numbers it read: a weight that is the same on a whole
+    /// base patch divided out ([`divide_constant_weight`]), the patches where they are and no
+    /// rounding counted ([`ErrorForms::bound_unrounded`]). The net it ends with is taken only
+    /// where [`offset_net_bound`] proves it within the tolerance; its bound is that proof's.
+    Released,
 }
 
 /// How many times the largest distance measured on a patch's samples the bound a sampled
@@ -3849,7 +3904,8 @@ fn sampled_patch_bound(
 type Judged = (f64, [Option<f64>; 2], Option<PatchProof>);
 
 /// [`certified_offset`] and [`sampled_offset`]: the net refined until every patch is within
-/// `tol`, judged as `judge` says.
+/// `tol`, judged as `judge` says. `None` for a `budgeted` fit past its budget, and for a
+/// [`Judge::Released`] net the certificate does not prove.
 fn offset_net(
     k: &Kernel,
     s: &Nurb,
@@ -3865,7 +3921,10 @@ fn offset_net(
     let (p, q) = s.degrees();
     let (sub, sub_mults) = breakpoints(s.u_knots(), p)?;
     let (svb, svb_mults) = breakpoints(s.v_knots(), q)?;
-    let (ub, vb, ps) = patches(s)?;
+    let (ub, vb, ps) = match judge {
+        Judge::Released => patches_by(s, divide_constant_weight)?,
+        Judge::Proved | Judge::Sampled => patches(s)?,
+    };
     let evals = patch_evals(&ps);
     // the joints at multiplicity p (q) proved tangent continuous (an exact extension's)
     let smooth = |mults: &[usize], deg: usize, along_u: bool| -> Result<Vec<bool>> {
@@ -3986,6 +4045,19 @@ fn offset_net(
                         )?;
                         (bound, splits, None)
                     }
+                    Judge::Released => {
+                        let forms = error_forms_by(
+                            ErrorForms::new_unmoved,
+                            spatch,
+                            [a, bb, c, e],
+                            gpatch,
+                            d,
+                            &b,
+                        )?;
+                        let by = ErrorForms::bound_unrounded;
+                        let judged = judge_forms(&forms, d, tol, (um, vm), by);
+                        (judged.bound, judged.splits, None)
+                    }
                 });
             }
             Ok(out)
@@ -4006,11 +4078,21 @@ fn offset_net(
             }
         }
         if worst <= tol {
+            if judge == Judge::Released {
+                let same = (0.0, 1.0);
+                let proved = offset_net_bound(k, s, &g, [same, same], d)?;
+                return Ok((proved <= tol).then_some(CertifiedOffset {
+                    surface: g,
+                    bound: proved,
+                    record_bound: Some(proved),
+                    circle_joints: false,
+                }));
+            }
             // the bound the sheet's record states, from this round's certificates (a sampled
             // net has none: its record states the sampled bound)
             let record_bound = match judge {
                 Judge::Proved => record_bound(k, &ub, &vb, &ps, &gub, &gvb, &gp, &proofs, d, &b)?,
-                Judge::Sampled => None,
+                Judge::Sampled | Judge::Released => None,
             };
             return Ok(Some(CertifiedOffset {
                 surface: g,
