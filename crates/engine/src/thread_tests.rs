@@ -3889,6 +3889,38 @@ fn a_chamfered_threaded_rod_offsets_inwards_to_its_exact_volume() {
     check_chamfered_offset(&mut s, "Rod", -0.1, moved_chamfered_thread_volume((6.0, 1.75), 10.0, 1.25, -0.1));
 }
 
+#[cfg(feature = "solidcore")]
+/// Open `fixture`, saved by SolidCraft 0.69.0 with an Offset Face of `body` refused that now
+/// builds. The design is shown as saved, at the volume `saved`; the rebuild says `body` came out
+/// differently and keeps it; and Undo shows it offset, at the volume `offset`.
+fn check_saved_refused_offset(fixture: &str, body: &str, saved: f64, offset: f64) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(fixture);
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let shown = exact_volume(&s, body);
+    assert!((shown - saved).abs() <= 1e-6 * saved, "shown as 0.69.0 saved it: {shown}, {saved} expected");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains(&format!("{body} came out differently")), "{said}");
+    let kept = exact_volume(&s, body);
+    assert!((kept - saved).abs() <= 1e-6 * saved, "kept as saved: {kept}, {saved} expected");
+    run(&mut s, "edit.undo", json!({}));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let rebuilt = exact_volume(&s, body);
+    assert!((rebuilt - offset).abs() <= 1e-6 * offset, "offset: {rebuilt}, {offset} expected");
+}
+
+/// SolidCraft 0.69.0 saved `chamfered-thread-offset-refused-0.69.0.sc`: an M12 rod 4 long,
+/// threaded along its whole length, its top edge chamfered 1.25, with every face but the bottom
+/// moved in 0.1 by an Offset Face that 0.69.0 refused. The rod is hidden, which keeps the file's
+/// preview picture small. The volumes are those of the rod before and after the move.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_chamfered_threaded_rod_offset_refused_by_0_69_0_says_it_came_out_differently() {
+    let rod = |moved: f64| moved_chamfered_thread_volume((6.0, 1.75), 4.0, 1.25, moved);
+    check_saved_refused_offset("chamfered-thread-offset-refused-0.69.0.sc", "Rod", rod(0.0), rod(-0.1));
+}
+
 /// A chamfer shallower than the thread: the crests end on the cone, the roots on the flat end.
 #[cfg(feature = "solidcore")]
 #[test]

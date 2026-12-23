@@ -3674,12 +3674,9 @@ impl OffsetFacesExecutive {
                 }
             }
             Err(e) if super::screw_reach::refuses_move(&e) => return Err(e),
-            Ok(None) => {
-                *refused = Some(SolidError::invalid_input(
-                    "offset::screw_reach",
-                    "the screw offset does not recognise this thread and its ends",
-                ));
-            }
+            // Not the screw offset's move, for one of several causes it does not tell
+            // apart: the general move's own reason stands.
+            Ok(None) => {}
             Err(e) => *refused = Some(e),
         }
         Ok(false)

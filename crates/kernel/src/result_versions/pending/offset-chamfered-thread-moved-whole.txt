@@ -1,0 +1,1 @@
+offset: a chamfered threaded hole or rod moved as a whole is offset, no longer refused (#16866)
