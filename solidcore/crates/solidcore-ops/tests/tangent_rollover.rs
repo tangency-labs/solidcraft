@@ -1130,7 +1130,8 @@ fn cylinder_and_side_boss() -> Body {
         .unwrap();
     let post = make_cylinder([0.0; 3], 10.0, 20.0).unwrap();
     let b = boolean(post, boss, BooleanOp::Union).unwrap().unwrap();
-    let foot = edge_near(&b, [5.8, -(100.0_f64 - 5.8 * 5.8).sqrt(), 10.0]);
+    // the top of the junction: the boss's seam (+X) runs through its point at z = 10
+    let foot = edge_near(&b, [0.0, -10.0, 15.8]);
     blend(&b, Blend::Round, &[foot], &[4.0], &[], Corners::Filled).unwrap();
     b
 }
