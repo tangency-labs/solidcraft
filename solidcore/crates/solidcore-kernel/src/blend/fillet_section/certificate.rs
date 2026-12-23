@@ -4650,6 +4650,11 @@ pub struct SpanReuse<'a> {
     /// whose pieces would only prove a bound over the target. A caller that takes a proved
     /// bound over the target as the span's bound leaves this off.
     pub over_is_halved: bool,
+    /// In: the finest level tried; `None`: [`SPAN_MAX_LEVEL`].
+    pub finest: Option<u32>,
+    /// Out: the pieces enclosed, those taken from an inherited level not counted: the
+    /// certificate's work, the same on every machine.
+    pub pieces: usize,
 }
 
 /// [`gn_certify_span`] taking from and giving to its neighbours ([`SpanReuse`]), not the
@@ -4769,7 +4774,10 @@ pub fn gn_certify_span_reusing(
     // feet's Taylor models are taken only while it is at most the target (#14405)
     let mut lb = 0.0_f64;
     // a halved span's pieces over this half: its level one coarser than theirs
-    let mut start = reuse.start.min(SPAN_MAX_LEVEL);
+    let finest = reuse
+        .finest
+        .map_or(SPAN_MAX_LEVEL, |f| f.min(SPAN_MAX_LEVEL));
+    let mut start = reuse.start.min(finest);
     let inherit = reuse.inherit;
     // (`SpanReuse::reads_start` makes the same test: the section build takes a span worked
     // out ahead from another start where this one does not read it)
@@ -4820,7 +4828,7 @@ pub fn gn_certify_span_reusing(
     }
     // the last level whose end stations were all solved, and those stations
     let mut solved_ends: Option<(u32, Vec<GnStation>)> = None;
-    for level in start..=SPAN_MAX_LEVEL {
+    for level in start..=finest {
         k.check_cancelled(OP_CERTIFY_SPAN)?;
         let pieces = 1_usize << level;
         let coarser = match &solved_ends {
@@ -4906,6 +4914,7 @@ pub fn gn_certify_span_reusing(
                 break;
             }
             k.check_cancelled(OP_CERTIFY_SPAN)?;
+            reuse.pieces += 1;
             // the piece's enclosures ([`gn_fourth_over_series`]'s); the middle's also where
             // the piece's is not proved, for its feet's Taylor models (#14405)
             let always = tm_faces && gate(&acc, &ctx, lb) <= target;

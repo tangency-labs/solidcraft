@@ -32807,9 +32807,10 @@ fn issue_32976_variable_fillet_on_crossing_cylinders_knife_edge() {
 /// #32976: a variable round on a knife edge that cannot be proved within its tolerance (between
 /// crossing R = 13.5 and R = 18.9 cylinders, 0.211 to 0.154 mm) is refused before minutes of
 /// proofs, and the body is left as it was. Its proof leaves no fewer spans unproved however often
-/// they are halved, and is given up on that. The work is counted in the cancel token's polls:
-/// 74,623 before the refusal, and 1,448,555 when the proof ran to its end, so a token cancelled
-/// after 200,000 lets only the early one through.
+/// they are halved, and is given up on that, its spans cut no finer than a short proof's. The work is
+/// counted in the cancel token's polls: 30,314 before the refusal, 74,623 with spans cut to the
+/// certificate's own finest level, and 1,448,555 when the proof ran to its end, so a token
+/// cancelled after 50,000 lets only the first through.
 #[test]
 fn issue_32976_a_knife_edge_round_that_cannot_be_proved_is_refused_early() {
     use solidcore_ops::cancel::{within, CancelToken};
@@ -32846,7 +32847,7 @@ fn issue_32976_a_knife_edge_round_that_cannot_be_proved_is_refused_early() {
         .unwrap()
         .unwrap()[0];
     let before = part.to_record().unwrap().0;
-    let token = CancelToken::after_polls(200_000);
+    let token = CancelToken::after_polls(50_000);
     let refused = within(&token, || {
         fillet_variable_from(
             &part,
@@ -32855,6 +32856,71 @@ fn issue_32976_a_knife_edge_round_that_cannot_be_proved_is_refused_early() {
             1,
             &[0.0, 0.0, 1.0, 1.0],
             &[0.211, 0.154],
+        )
+    });
+    let e = refused.unwrap_err();
+    assert!(!matches!(e, Error::Cancelled), "{e:?}");
+    assert_eq!(part.to_record().unwrap().0, before);
+}
+
+/// #32976: a chain on a knife edge that was refused before its rounds could be tried (its edges'
+/// curves cannot be measured without their edges' tolerance) and still cannot be proved is
+/// refused in short order, the body left as it was. Between crossing R = 15.4 cylinders, 0.177 to
+/// 0.199 mm, its proof ran for minutes. The work is counted in the cancel token's polls: 18,232 before the
+/// refusal, and 198,264 with spans cut to the certificate's own finest level, so a token cancelled
+/// after 50,000 lets only the first through.
+#[test]
+fn issue_32976_a_knife_edge_chain_that_cannot_be_proved_is_refused_early() {
+    use solidcore_ops::blend::fillet_variable_chain_from;
+    use solidcore_ops::cancel::{within, CancelToken};
+    use solidcore_ops::sweep::{extrude as sweep_extrude, Curve as SweepCurve, DraftCorner};
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let r = 15.4_f64;
+    let cylinder = |center: [f64; 3], axis: [f64; 3], reference: [f64; 3], seam: f64| {
+        let circle = SweepCurve::Arc {
+            center,
+            axis,
+            reference,
+            radius: r,
+            start: seam,
+            end: seam + std::f64::consts::TAU,
+        };
+        sweep_extrude(&[circle], axis, 30.0, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    let inside = cylinder([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 0.0);
+    // the bar's seam crosses the knife edge, so the edge runs on into a second piece
+    let cut = cylinder(
+        [-1.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        (8.862_f64 / r).asin(),
+    );
+    let part = make_box([4.0, 2.0, 1.0], [5.0, 19.0, 18.0]).unwrap();
+    let part = solidcore_ops::boolean::boolean(part, inside, BooleanOp::Intersect)
+        .unwrap()
+        .unwrap();
+    let part = solidcore_ops::boolean::boolean(part, cut, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let on = |x: f64| [x, (r * r - x * x).sqrt(), x];
+    let knife = solidcore_ops::pick::edges(&part, &[on(6.3)], 1.0e-2)
+        .unwrap()
+        .unwrap()[0];
+    let chain = tangent_chain(&part, None, &[knife], &[], 2.0_f64.to_radians())
+        .unwrap()
+        .members;
+    assert!(chain.len() > 1, "{chain:?}");
+    let before = part.to_record().unwrap().0;
+    let token = CancelToken::after_polls(50_000);
+    let refused = within(&token, || {
+        fillet_variable_chain_from(
+            &part,
+            &chain,
+            on(9.0),
+            1,
+            &[0.0, 0.0, 1.0, 1.0],
+            &[0.177, 0.199],
         )
     });
     let e = refused.unwrap_err();

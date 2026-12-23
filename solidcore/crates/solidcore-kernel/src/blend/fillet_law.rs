@@ -108,6 +108,9 @@ pub struct FilletLaw {
     /// inside that edge ([`FilletLaw::along_arc_length`] declines it): a piece of a chain
     /// whose law has a corner on some piece.
     pub keeps_parameter: bool,
+    /// Not upstream: the round is one only tried since #32976, so its surface's proof takes the
+    /// short way ([`Self::proves_shortly`]).
+    pub short_proof: bool,
 }
 
 impl FilletLaw {
@@ -123,6 +126,7 @@ impl FilletLaw {
             section: RoundSection::RollingBall,
             run_on: RunOn::Held,
             keeps_parameter: false,
+            short_proof: false,
         }
     }
 
@@ -138,6 +142,15 @@ impl FilletLaw {
     pub const fn with_run_on(mut self, run_on: RunOn) -> Self {
         self.run_on = run_on;
         self
+    }
+
+    /// Whether the round's surface is proved with coarser pieces and a limit on the work
+    /// ([`crate::blend::fillet_section::section::GnSectionFsg::proving_shortly`], #32976): a
+    /// round that runs on per end, or along a chain that was refused before. A round tried
+    /// before is proved as it was.
+    #[must_use]
+    pub fn proves_shortly(&self) -> bool {
+        self.short_proof || self.run_on == RunOn::PerEnd
     }
 
     /// This law staying on its edge's parameter ([`Self::keeps_parameter`]).

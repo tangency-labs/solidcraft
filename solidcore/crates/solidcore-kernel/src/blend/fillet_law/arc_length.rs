@@ -598,6 +598,7 @@ impl FilletLaw {
             section: self.section,
             run_on: self.run_on,
             keeps_parameter: false,
+            short_proof: self.short_proof,
         }))
     }
 }
