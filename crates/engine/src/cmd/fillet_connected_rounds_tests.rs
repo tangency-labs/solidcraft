@@ -31,6 +31,67 @@ fn volume(s: &mut Session) -> f64 {
     value["total"]["volume_mm3"].as_f64().unwrap()
 }
 
+/// #36397. Only the edge common to both faces may be passed to the blend.
+#[test]
+fn between_faces_rounds_only_the_shared_edge_of_a_cube() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":30,"width":30,"height":30,"body_name":"Block"}));
+    let reply = run(&mut s, "solid.fillet", json!({"between_faces":[[15,15,30],[15,0,15]],"radius":3}));
+    let picks = reply["picks"].as_array().unwrap();
+    assert_eq!(picks.len(), 1);
+    assert_eq!(picks[0]["edge"], "F1:+z|F1:-y");
+    assert_eq!(picks[0]["pick"], json!([15., 0., 30.]));
+}
+
+#[test]
+fn between_faces_saves_only_the_common_edge() {
+    for faces in [json!([[20, 15, 10], [20, 0, 5]]), json!(["F1:-y", "F1:+z"])] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Block"}));
+        run(&mut s, "solid.fillet", json!({"between_faces":faces,"radius":2}));
+        let f = s.doc.features.last().unwrap();
+        let FeatureKind::Fillet { faces, edges, tangent_chain, .. } = &f.kind else { panic!() };
+        assert!(faces.is_empty() && !tangent_chain);
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].0, Vec3::new(20., 0., 10.));
+        assert_eq!(f.edge_names.len(), 1);
+        assert!(!f.edge_names[0].is_empty());
+        let bytes = crate::io::write_design_container(&s.doc).unwrap();
+        let reopened = Session::new(crate::io::read_design(&bytes).unwrap());
+        let saved = reopened.doc.features.last().unwrap();
+        assert_eq!(saved.edge_names, f.edge_names);
+        let FeatureKind::Fillet { faces, edges, tangent_chain, .. } = &saved.kind else { panic!() };
+        assert!(faces.is_empty() && !tangent_chain);
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].0, Vec3::new(20., 0., 10.));
+    }
+}
+
+#[test]
+fn between_faces_refuses_invalid_pairs_without_changing_the_design() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Block"}));
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10,"corner":[50,0,0],"body_name":"Other","operation":"new"}));
+    let before = s.doc.to_json();
+    for (args, reason) in [
+        (json!({"between_faces":[[20,15,10],[20,15,0]]}), "share an edge"),
+        (json!({"between_faces":[[20,15,10],[10,15,10]]}), "different faces"),
+        (json!({"between_faces":[[20,15,10],[60,15,10]]}), "one solid"),
+        (json!({"between_faces":[[20,15,10]]}), "two faces"),
+        (json!({"between_faces":[[20,15,10],[20,0,5]],"faces":[[20,15,10]]}), "without"),
+        (json!({"between_faces":true,"faces":[[20,15,10],[20,0,5]]}), "two faces"),
+        (json!({"between_faces":[[20,15,10],[20,0,5]],"edges":[[40,0,5]]}), "edges"),
+        (json!({"between_faces":[[20,15,10],[20,0,5]],"tangent_chain":true}), "tangent_chain"),
+        (json!({"between_faces":[[20,15,10],[20,0,10]]}), "inside one face"),
+    ] {
+        let mut p = args;
+        p["radius"] = json!(2);
+        let err = s.execute("solid.fillet", &p).unwrap_err().to_string();
+        assert!(err.contains(reason), "{p}: {err}");
+        assert_eq!(s.doc.to_json(), before);
+    }
+}
+
 /// Refs #9582: replay the reported two vertical edges, rather than a different round.
 #[test]
 fn reported_two_edge_round_on_a_74_by_50_by_45_block() {
@@ -1798,4 +1859,68 @@ fn an_offset_face_beside_a_round_saved_by_0_69_0_opens_unchanged() {
     // 20 x 21 x 10, less a quarter-round of 2 mm along 20 mm
     let expected = 4200.0 - 20.0 * (4.0 - std::f64::consts::PI);
     assert!((total_volume(&mut opened) - expected).abs() < 1e-6, "{}", total_volume(&mut opened));
+}
+
+/// #36578: a curvature-continuous round at the feet of two bosses, r 8 and r 3 with their axes
+/// 6 apart, just under the size that reaches past the smaller one. The intersection of the round
+/// with the small boss runs almost along the plate at its end: a trace that turned a corner on a
+/// knot line there stopped at once, as if the rest was a curve of its own, and the round was
+/// refused.
+///
+/// The bosses stand where the report has them: with the small one at exactly (-4.8, 3.6), 0.9989
+/// was refused before that corner was turned too. The volumes are 0.69.0's. Less the plate and the bosses (130047.375, exact below), they are
+/// one multiple of the radius squared, which a round's section is.
+#[test]
+fn a_g2_round_at_the_feet_of_two_close_bosses_builds_just_under_the_small_boss() {
+    let (big, small, apart) = (8.0_f64, 3.0_f64, 6.0_f64);
+    let lens = small * small * ((apart * apart + small * small - big * big) / (2.0 * apart * small)).det_acos()
+        + big * big * ((apart * apart + big * big - small * small) / (2.0 * apart * big)).det_acos()
+        - 0.5 * ((small + big - apart) * (apart + small - big) * (apart - small + big) * (apart + small + big)).sqrt();
+    let bare = 80.0 * 80.0 * 20.0 + 10.0 * (std::f64::consts::PI * (big * big + small * small) - lens);
+    let mut per_square = Vec::new();
+    for (radius, released) in [(0.99, 130_057.250_1), (0.998, 130_057.413_83), (0.9985, 130_057.424_11), (0.9989, 130_057.432_33)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner":[-40,-40,0], "length":80, "width":80, "height":20, "body_name":"Block"}));
+        run(&mut s, "solid.cylinder", json!({"base":[0,0,20], "radius":8, "height":10, "operation":"join", "targets":["Block"]}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base":[-4.799999852084013,3.6000001972213083,20], "radius":3, "height":10, "operation":"join", "targets":["Block"]}),
+        );
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges":[[6.399999802778684,-4.800000262961745,20]], "radius":radius, "body":"Block", "type":"curvature"}),
+        );
+        let built = volume(&mut s);
+        assert!((built - released).abs() < 1e-3, "radius {radius}: {built}, 0.69.0 {released}");
+        per_square.push((built - bare) / (radius * radius));
+    }
+    let (least, most) = per_square.iter().fold((f64::MAX, f64::MIN), |(a, b), &x| (a.min(x), b.max(x)));
+    assert!(most - least < 1e-3 * most, "{per_square:?}");
+}
+
+/// `g2-round-two-close-bosses-0.69.0.sc` was saved by SolidCraft 0.69.0: the part of
+/// [`a_g2_round_at_the_feet_of_two_close_bosses_builds_just_under_the_small_boss`] with its
+/// 0.998 mm round. The families' pending result versions (`*-ssi-runs-on-past-knot-line.txt`)
+/// rebuild it once on open: the same body, with nothing said and nothing unsaved. The round then
+/// takes the size 0.99 mm and its own size back, each with 0.69.0's volume.
+#[test]
+fn a_g2_round_at_two_close_bosses_saved_by_0_69_0_reopens_as_saved_and_takes_another_size() {
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": fixture("g2-round-two-close-bosses-0.69.0.sc")}));
+    let is = |s: &mut Session, when: &str, want: f64| {
+        let got = total_volume(s);
+        assert!((got - want).abs() < 1e-3, "{when}: {got}, 0.69.0 {want}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{when}: {:?}", s.model.results);
+    };
+    is(&mut opened, "shown as saved", 130_057.413_83);
+    let said = opened.settle_recheck(true);
+    assert!(said.is_empty() && !opened.is_dirty(), "{said:?}");
+    is(&mut opened, "rebuilt", 130_057.413_83);
+    let round = opened.doc.features.last().map(|f| f.id).unwrap();
+    for (radius, want) in [("0.99 mm", 130_057.250_1), ("0.998 mm", 130_057.413_83)] {
+        run(&mut opened, "timeline.edit", json!({"feature": round, "set": {"radius": radius}}));
+        is(&mut opened, radius, want);
+    }
 }
