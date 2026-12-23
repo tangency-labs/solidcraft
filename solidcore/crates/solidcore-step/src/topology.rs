@@ -2781,7 +2781,7 @@ fn carried_to_vertices(curve: &BCurve, interval: [f64; 2], ends: [Vec3; 2], stat
     let longest = CARRIED_SHARE_OF_EDGE * first.dist(last);
     // How far in parameter the straight piece to `vertex` runs past the knot at `t`, and the gap.
     let reach = |t: f64, knot: f64, vertex: Vec3, outward: f64| -> Option<(f64, f64, Vec3)> {
-        if !((t - knot).abs() <= 1e-9 * (b - a)) {
+        if (t - knot).abs() > 1e-9 * (b - a) {
             return None;
         }
         let (end, d) = eval.derivs(knot)?;
