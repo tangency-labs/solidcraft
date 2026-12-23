@@ -1,0 +1,1 @@
+offset: a surface extended up to a face no longer drops a piece joined to the kept ones by a short edge that ends on the cut (#36968)
