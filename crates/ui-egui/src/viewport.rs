@@ -11761,7 +11761,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     for (body, face, _) in app.viewport.refused_ring.iter().filter(|(_, _, from_list)| listed && *from_list) {
         if let Some(b) = st.body(body).filter(|_| crate::viewport::body_shown(app, body)) {
             let fill = sc.color(c4(t.error.gamma_multiply(0.35)));
-            mesh_faces(&shown(b), |index| index as usize == *face, |p, n| sc.xray_tri(p, n, fill));
+            mesh_faces(&shown(b), |index| index as usize == *face, |_, p, n| sc.xray_tri(p, n, fill));
         }
     }
     // Through-body triangles share the same always-visible pass as Select Other.
@@ -12379,7 +12379,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 if let Some(marked) = marked.filter(|a| !whole && !a.face_looks.is_empty()) {
                     // A History row can light faces with different identification colours.
                     let fallback = feedback.color(hover_col);
-                    let slots: std::collections::HashMap<_, _> = hovered_faces
+                    let slots: std::collections::HashMap<_, _> = faces
                         .iter()
                         .filter_map(|&f| {
                             let look = marked.face_looks.get(&f)?;
