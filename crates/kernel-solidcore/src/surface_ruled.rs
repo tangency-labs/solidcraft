@@ -22,7 +22,7 @@
 
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
@@ -217,13 +217,8 @@ fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], r
                 .collect())
         })
         .collect::<Result<_>>()?;
-    let mut count: HashMap<usize, usize> = HashMap::new();
-    for list in &around {
-        for (i, _) in list {
-            *count.entry(*i).or_default() += 1;
-        }
-    }
-    let count = refine.and_then(|c| c.beside).unwrap_or(&count);
+    let own = edges_beside(around.iter().flatten().map(|(i, _)| *i));
+    let count = refine.and_then(|c| c.beside).unwrap_or(&own);
     let surfaces: Vec<Option<ExactSurface>> = rec.faces.iter().map(|f| ExactSurface::new(f.parameters()).ok()).collect();
     let normal = |face: usize, p: Vec3| normal_at(surfaces.get(face)?.as_ref()?, body.face_forward(face), p);
     // The face each edge takes its directions from: the picked face where it borders the edge,
@@ -235,7 +230,7 @@ fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], r
             .iter()
             .map(|list| {
                 (0..list.len()).max_by(|a, b| {
-                    let key = |k: &usize| list.get(*k).map(|(i, _)| (count.get(i).copied().unwrap_or(0), std::cmp::Reverse(*i)));
+                    let key = |k: &usize| list.get(*k).map(|(i, _)| preference(count, *i));
                     key(a).cmp(&key(b))
                 })
             })
@@ -439,7 +434,7 @@ fn normal_at(surface: &ExactSurface, forward: bool, p: Vec3) -> Option<Vec3> {
 
 /// The edge `e` of `r` as a NURBS curve with homogeneous control points, run the way the chain
 /// runs along it (`forward`), its parameter the curve's own (an arc's rational quadratic form,
-/// one span per quarter turn or less).
+/// one span per quarter turn or less), only the part of it the edge uses.
 fn base_curve(r: &Brep, e: usize, forward: bool) -> Result<CurveN<4>> {
     let edge = r.edges.get(e).ok_or_else(|| KernelError::Invalid("an edge reference".into()))?;
     // On the curve itself: a conic's angles (its NURBS form, if any, is parameterised otherwise).
@@ -469,7 +464,24 @@ fn base_curve(r: &Brep, e: usize, forward: bool) -> Result<CurveN<4>> {
             return Err(KernelError::Invalid("not supported yet: a ruled surface on a traced intersection edge".into()));
         }
     };
+    let c = on_interval(c, [t0, t1])?;
     Ok(if forward { c } else { reversed(&c) })
+}
+
+/// The piece of `c` on `[t0, t1]`, the interval its edge uses of it: an imported edge may lie on
+/// a spline that runs on past both of its ends. An end within rounding of the curve's own is the
+/// curve's.
+fn on_interval(c: CurveN<4>, [t0, t1]: [f64; 2]) -> Result<CurveN<4>> {
+    let [a, z] = range(&c);
+    let near = 1e-12 * (z - a);
+    let from = if t0 - a > near { t0 } else { a };
+    let to = if z - t1 > near { t1 } else { z };
+    if from == a && to == z {
+        return Ok(c);
+    }
+    let (knots, points) = solidcraft_geom::bspline::segment(c.degree, &c.knots, &hpoints(&c), from, to)
+        .map_err(|e| KernelError::Failed(format!("the part of its curve an edge uses: {e}")))?;
+    Ok(CurveN { degree: c.degree, knots, ctrl: points.iter().map(|h| [h.x, h.y, h.z, h.w]).collect() })
 }
 
 /// A straight edge's NURBS (degree 1, one span: its two ends) as the cubic Bézier it also is,
@@ -606,6 +618,41 @@ fn hpoints(c: &CurveN<4>) -> Vec<HPoint> {
 /// A point of an edge with the rulings read there: the point, the edge's unit tangent (chain
 /// direction), the face's normal and the unit ruling.
 type Reading = (Vec3, Vec3, Vec3, Vec3);
+
+/// How many edges of a chain each face lies beside, from the faces of all their uses.
+pub(crate) fn edges_beside(faces: impl Iterator<Item = usize>) -> HashMap<usize, usize> {
+    let mut count: HashMap<usize, usize> = HashMap::new();
+    for f in faces {
+        *count.entry(f).or_default() += 1;
+    }
+    count
+}
+
+/// How an edge with no picked face beside its chain ranks the faces beside it, the greatest taken:
+/// by how many of the chain's edges each lies beside (`count`), the lower-numbered on a tie.
+fn preference(count: &HashMap<usize, usize>, face: usize) -> (usize, std::cmp::Reverse<usize>) {
+    (count.get(&face).copied().unwrap_or(0), std::cmp::Reverse(face))
+}
+
+/// Where the picked `edges` of `rec` don't settle the face their strip takes its directions from
+/// with none given: an edge between two faces beside equally many of them, the face taken
+/// ([`preference`]: by its number alone) and the other. Each pair of faces once, with its first
+/// edge.
+pub(crate) fn unsettled_faces(rec: &Brep, edges: &BTreeSet<usize>) -> Vec<(usize, usize, usize)> {
+    let beside = |e: usize| rec.edges.get(e).into_iter().flat_map(|edge| edge.uses.iter().map(|u| u.face as usize));
+    let count = edges_beside(edges.iter().flat_map(|&e| beside(e)));
+    let mut out: Vec<(usize, usize, usize)> = Vec::new();
+    for &e in edges {
+        let Some(taken) = beside(e).max_by_key(|f| preference(&count, *f)) else { continue };
+        let tied = |f: &usize| *f != taken && count.get(f) == count.get(&taken);
+        if let Some(other) = beside(e).filter(tied).max_by_key(|f| preference(&count, *f))
+            && !out.iter().any(|(_, t, o)| (*t, *o) == (taken, other))
+        {
+            out.push((e, taken, other));
+        }
+    }
+    out
+}
 
 /// How the rulings are read along one chain edge: its NURBS, the face beside it (its surface,
 /// whether it is used along its natural normal, whether it lies left of the edge) and the field.
@@ -1500,6 +1547,30 @@ mod tests {
     fn area(b: &Body) -> f64 {
         measure(b).unwrap().area
     }
+    /// An edge that uses the middle half of its curve, the parabola (40t, 40t(1 - t)) for t from
+    /// 1/4 to 3/4 (an imported edge may): from (10, 7.5) to (30, 7.5) through (20, 10), either
+    /// way, as a spline or a rational one of the same points. Used whole it is the curve itself.
+    #[test]
+    fn an_edge_on_part_of_its_spline_is_that_part() {
+        let points = vec![[0.0, 0.0, 0.0], [20.0, 20.0, 0.0], [40.0, 0.0, 0.0]];
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let homogeneous = points.iter().map(|p| [2.0 * p[0], 2.0 * p[1], 2.0 * p[2], 2.0]).collect();
+        let mut r = box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap().record().clone();
+        for curve in [b::Curve::Spline { knots: knots.clone(), points }, b::Curve::RationalSpline { knots: knots.clone(), homogeneous }] {
+            r.edges[0].curve = curve;
+            r.edges[0].nurbs = None;
+            for ([t0, t1], forward) in [([0.25, 0.75], true), ([0.25, 0.75], false), ([0.0, 1.0], true)] {
+                r.edges[0].interval = [t0, t1];
+                let c = base_curve(&r, 0, forward).unwrap();
+                for f in [0.0, 0.3, 0.5, 1.0] {
+                    let t = if forward { t0 + (t1 - t0) * f } else { t1 - (t1 - t0) * f };
+                    let want = Vec3::new(40.0 * t, 40.0 * t * (1.0 - t), 0.0);
+                    assert!(point(&c, f).unwrap().dist(want) < 1e-12, "{t0} to {t1}, {forward}, {f}: {:?}", point(&c, f));
+                }
+            }
+        }
+    }
+
     /// How many faces use each edge of a body.
     fn uses(b: &Body) -> HashMap<usize, usize> {
         b.record().edges.iter().enumerate().map(|(i, e)| (i, e.uses.len())).collect()

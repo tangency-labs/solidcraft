@@ -268,6 +268,15 @@ pub enum ExtendNote {
     /// is the strip alone, a new surface body whose faces are made from those edges, and the body
     /// extended is left as it is (#35407).
     StandsAlone,
+    /// Said beside [`ExtendNote::StandsAlone`]: no reference face was given ([`ExtendOptions::face`])
+    /// and the picked edges don't settle it, two faces lying beside equally many of them (one
+    /// picked edge's always do). The strip leaves the one, its angle measured from it; the other
+    /// would turn it another way.
+    ReferenceFaceTaken {
+        /// A point on the face taken, clear of its edges, in the body's frame, and one on the
+        /// other face: what `face` takes to use it instead. `None` where the kernel finds none.
+        points: Option<(Vec3, Vec3)>,
+    },
 }
 
 // Copied as references are, whatever `B` is (a derive would ask `B: Copy`).
@@ -345,18 +354,29 @@ pub struct LoftShape {
     /// otherwise along the section's extrusion drafted by it, outward from its inside when
     /// positive (a body's drafted walls, where the section is its face).
     pub draft: [f64; 2],
+    /// The sections are spaced as before #33625, by the distances between their homogeneous
+    /// control points, so a loft through arcs, ellipses or conics keeps the shape it was made with
+    /// then. Off, they are spaced by points on them, and where the loft lies does not change it.
+    pub homogeneous_spacing: bool,
 }
 
 impl Default for LoftShape {
     fn default() -> Self {
-        Self { connectors: Vec::new(), leave: [LoftLeave::default(); 2], continuity: [crate::Continuity::G0; 2], draft: [0.0; 2] }
+        Self {
+            connectors: Vec::new(),
+            leave: [LoftLeave::default(); 2],
+            continuity: [crate::Continuity::G0; 2],
+            draft: [0.0; 2],
+            homogeneous_spacing: false,
+        }
     }
 }
 
 impl LoftShape {
-    /// Whether it changes nothing: no connector, both ends at their default and at `g0`.
+    /// Whether it changes nothing: no connector, both ends at their default and at `g0`, the
+    /// sections spaced as a new loft's.
     pub fn is_plain(&self) -> bool {
-        self.connectors.is_empty() && self.leaves_default() && self.free_ends()
+        self.connectors.is_empty() && self.leaves_default() && self.free_ends() && !self.homogeneous_spacing
     }
 
     /// Whether both ends only pass through their sections (`g0`).

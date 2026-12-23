@@ -512,7 +512,7 @@ fn extend_edges<'de, D: Deserializer<'de>>(d: D) -> Result<Option<FacePoints>, D
 
 fn extend_edges_schema(generator: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "Points on the boundary edges to push out (law mode: or on edges between two faces): 1 to 10 000.",
+        "description": "Points on the boundary edges to push out (Angle, mode `law`: or on edges between two faces): 1 to 10 000.",
         "type": "array",
         "items": point_schema(generator),
         "minItems": 1,
@@ -572,12 +572,12 @@ fn extend_required(schema: &mut Schema) {
     schema.insert("anyOf".into(), json!([{"required": ["distance"]}, {"required": ["up_to"]}]));
 }
 
-/// Push boundary edges of a surface body out, or (law mode) build a strip off edges between two
-/// faces of any body as a new surface body. One undo step.
+/// Push boundary edges of a surface body out, or (Angle, mode `law`) build a strip off edges
+/// between two faces of any body as a new surface body. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = extend_required)]
 pub struct SurfaceExtendParams {
-    /// The surface body, by name (law mode, off edges between two faces: any body).
+    /// The surface body, by name (Angle, mode `law`, off edges between two faces: any body).
     #[serde(deserialize_with = "body_name")]
     pub body: String,
     // Optional in the type, required in the schema: left out, the handler refuses the call with
@@ -598,8 +598,8 @@ pub struct SurfaceExtendParams {
     pub angle: Option<AngleExpr>,
     #[serde(default)]
     pub face: Option<ExtendFace>,
-    /// Law mode only: how the strips meet at a sharp corner of a chain: mitre (the default; miter
-    /// is an alias) or round. Inside corners are always cut back. Round is refused with
+    /// Angle (mode `law`) only: how the strips meet at a sharp corner of a chain: mitre (the
+    /// default; miter is an alias) or round. Inside corners are always cut back. Round is refused with
     /// `direction`: strips along one direction meet at every corner. Matching ignores case.
     #[serde(default)]
     pub corners: Option<RuledCornersParam>,
@@ -626,7 +626,7 @@ pub struct SurfaceExtendParams {
     pub common: FeatureCommon,
 }
 
-/// Law mode only: a point on the face beside the edges that the strip leaves (#35407). The
+/// Angle (mode `law`) only: a point on the face beside the edges that the strip leaves (#35407). The
 /// handler says when it is given in another mode.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ExtendFace(pub solidcraft_kernel::api::record::Vec3);
@@ -650,13 +650,13 @@ impl JsonSchema for ExtendFace {
         let mut schema = generator.subschema_for::<Point3>();
         schema.insert(
             "description".into(),
-            "Law mode only: a point in mm on the face beside the edges that the strip leaves, away from it, and whose surface the angle is measured from. It matters for edges between two faces (a solid's edges, a sheet's seams), whose strip is a new body. Default: the face beside the most picked edges.".into(),
+            "Angle (mode `law`) only: a point in mm on the face beside the edges that the strip leaves, away from it, and whose surface the angle is measured from. It matters for edges between two faces (a solid's edges, a sheet's seams), whose strip is a new body. Default: the face beside the most picked edges; where two tie, as a single edge's two faces do, one of them is taken and the feature's warning says which, with a point on the other.".into(),
         );
         schema
     }
 }
 
-/// Law mode only: the direction the strips run along instead of at `angle` (#34043). The handler
+/// Angle (mode `law`) only: the direction the strips run along instead of at `angle` (#34043). The handler
 /// says when it is given in another mode, or with `angle`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ExtendDirection(pub solidcraft_kernel::api::record::Vec3);
@@ -679,7 +679,7 @@ impl JsonSchema for ExtendDirection {
         let mut schema = generator.subschema_for::<Direction3>();
         schema.insert(
             "description".into(),
-            "Law mode only, instead of `angle`: the strips run along this fixed direction from every edge, `distance` long (or up to `up_to`). Not zero. Refused where a strip would lie on the surface or, off its boundary, cross it or another strip.".into(),
+            "Angle (mode `law`) only, instead of `angle`: the strips run along this fixed direction from every edge, `distance` long (or up to `up_to`). Not zero. Refused where a strip would lie on the surface or, off its boundary, cross it or another strip.".into(),
         );
         schema
     }
