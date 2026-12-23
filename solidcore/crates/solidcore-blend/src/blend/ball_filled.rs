@@ -16,9 +16,10 @@
 //! `E` is found from its vertices: each three face planes, offset by the radius, that meet in
 //! one point lying within the edges' tolerance of every offset half-space. Within that
 //! tolerance a size is one coincidence with the limit (a cube rounded a part per billion over or
-//! under half its side is the same ball): the points within it of each other are one, a
-//! segment's end the middle of the points there, and the radius named is the limit's, the least
-//! distance from that point to a face plane. A polygon or a solid `E`, or none (rounds past the
+//! under half its side is the same ball): the points within it of each other are one, and the
+//! radius named is the limit's, the least distance from the ball's centre to a face plane. A
+//! segment's points are each off it by up to the tolerance, so its line is taken from the face
+//! planes along it ([`axis_among`]) and its ends from those across it. A polygon or a solid `E`, or none (rounds past the
 //! limit), is not planned.
 //!
 //! Volumes: the ball `4 pi r^3 / 3`; the capsule over a segment of length `l`,
@@ -135,17 +136,19 @@ fn filled(planes: &[Plane], r: f64, tol: f64) -> Option<Filled> {
     if !on_line {
         return None;
     }
-    // the radius at the segment's middle, where no end face is near: the limit's across it;
-    // and each end where the ball of that radius touches the end faces
     let mid = (middle(a) + middle(b)) * 0.5;
-    let radius = room(mid);
+    // the faces along the segment, and those that end it. The two farthest points are each off
+    // the segment by up to the tolerance, so `u` can lean by twice that over its length: a face
+    // that turns no further away than that runs along it
+    let (sides, caps): (Vec<Plane>, Vec<Plane>) = planes
+        .iter()
+        .partition(|q| q.n.dot(u).abs() * span <= 4.0 * tol);
+    let Axis { at, u, radius } = axis_among(&sides, mid, u)?;
+    // each end where the ball of that radius touches the end faces
     let mut ends = [None::<f64>, None::<f64>];
-    for q in planes {
+    for q in &caps {
         let along = q.n.dot(u);
-        if along.abs() <= 1e-9 {
-            continue;
-        }
-        let s = (q.d - q.n.dot(mid) - radius) / along;
+        let s = (q.d - q.n.dot(at) - radius) / along;
         let slot = usize::from(along > 0.0);
         if let Some(end) = ends.get_mut(slot) {
             *end = Some(match *end {
@@ -158,9 +161,80 @@ fn filled(planes: &[Plane], r: f64, tol: f64) -> Option<Filled> {
     let [Some(s0), Some(s1)] = ends else {
         return None;
     };
-    let ends = [mid + u * s0, mid + u * s1];
+    // the ends are the two farthest points' own, but for what the tolerance moves them on end
+    // faces that lean
+    let near = |s: f64, p: Point3| (s - (p - at).dot(u)).abs() <= 100.0 * tol;
+    if !(near(s0, a) && near(s1, b)) {
+        return None;
+    }
+    let ends = [at + u * s0, at + u * s1];
     (radius > 0.0 && (radius - r).abs() <= tol && s1 - s0 > tol)
         .then_some(Filled::Capsule { ends, radius })
+}
+
+/// The line about which a ball rolls along every one of a set of side planes.
+struct Axis {
+    /// A point of it.
+    at: Point3,
+    /// Its unit direction.
+    u: Point3,
+    /// The ball's radius.
+    radius: f64,
+}
+
+/// The axis of the largest cylinder among the planes `sides`, near the line through `mid` along
+/// the unit `about`: its direction square to the two side normals farthest from parallel, and
+/// its place across that the centre of the largest circle in the section, which touches three of
+/// the sides (the best point of a linear programme is one of its vertices). `None` for sides
+/// that are all parallel or hold no such circle.
+fn axis_among(sides: &[Plane], mid: Point3, about: Point3) -> Option<Axis> {
+    let mut square = Point3::new(0.0, 0.0, 0.0);
+    for (i, a) in sides.iter().enumerate() {
+        for b in sides.iter().skip(i + 1) {
+            let c = a.n.cross(b.n);
+            if c.length() > square.length() {
+                square = c;
+            }
+        }
+    }
+    let length = square.length();
+    if length.is_nan() || length <= 1e-9 {
+        return None;
+    }
+    let u = square * (square.dot(about).signum() / length);
+    let x = {
+        let n = sides.first()?.n;
+        let across = n - u * n.dot(u);
+        across * (1.0 / across.length())
+    };
+    let y = u.cross(x);
+    // over the section's plane through `mid`: `n . (x, y) + radius = d`, a plane each
+    let section: Vec<Plane> = sides
+        .iter()
+        .map(|q| Plane {
+            n: Point3::new(q.n.dot(x), q.n.dot(y), 1.0),
+            d: q.d - q.n.dot(mid),
+        })
+        .collect();
+    let mut best: Option<Axis> = None;
+    for (i, &a) in section.iter().enumerate() {
+        for (j, &b) in section.iter().enumerate().skip(i + 1) {
+            for &c in section.iter().skip(j + 1) {
+                let Some(p) = meet(a, b, c) else {
+                    continue;
+                };
+                let at = mid + x * p.x + y * p.y;
+                let radius = sides
+                    .iter()
+                    .map(|q| q.d - q.n.dot(at))
+                    .fold(f64::INFINITY, f64::min);
+                if radius.is_finite() && best.as_ref().is_none_or(|b| radius > b.radius) {
+                    best = Some(Axis { at, u, radius });
+                }
+            }
+        }
+    }
+    best
 }
 
 /// One piece of a meridian to turn about an axis ([`capsule_meridian`]).
@@ -295,6 +369,7 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], r: f64) -> Result<Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::det;
 
     fn box_planes(size: [f64; 3]) -> Vec<Plane> {
         let axes = [
@@ -311,6 +386,71 @@ mod tests {
             });
         }
         out
+    }
+
+    /// Upright bars on uneven triangles: the capsule at the radius of the section's inscribed
+    /// circle, `2 A / P`, over the height less the two half balls, a hair either side of it too.
+    /// (The line through the two farthest points leaned by the tolerance there, a side passed
+    /// for an end and cut the capsule short.)
+    #[test]
+    fn a_bar_with_an_uneven_section_is_a_capsule_over_its_whole_height() {
+        let bars: [([[f64; 2]; 3], f64); 2] = [
+            (
+                [
+                    [17.3, 17.682_271_132_81],
+                    [-24.79, -3.54],
+                    [4.576_481_369_662, -8.985],
+                ],
+                76.0,
+            ),
+            (
+                [
+                    [0.299, 12.181],
+                    [-22.25, -4.925],
+                    [11.171, -13.261_242_902_722],
+                ],
+                316.8,
+            ),
+        ];
+        for (corners, height) in bars {
+            let mut planes = vec![
+                Plane {
+                    n: Point3::new(0.0, 0.0, 1.0),
+                    d: height,
+                },
+                Plane {
+                    n: Point3::new(0.0, 0.0, -1.0),
+                    d: 0.0,
+                },
+            ];
+            let (mut twice_area, mut perimeter) = (0.0, 0.0);
+            for i in 0..3 {
+                let ([ax, ay], [bx, by]) = (corners[i], corners[(i + 1) % 3]);
+                let length = det::hypot(bx - ax, by - ay);
+                twice_area += ax * by - bx * ay;
+                perimeter += length;
+                let n = Point3::new((by - ay) / length, (ax - bx) / length, 0.0);
+                planes.push(Plane {
+                    n,
+                    d: n.x * ax + n.y * ay,
+                });
+            }
+            let limit = twice_area / perimeter;
+            for off in [0.0, 1e-9, -1e-9, 1e-7, -1e-7, 1e-6, -1e-6] {
+                match filled(&planes, limit + off, 1e-5) {
+                    Some(Filled::Capsule { ends, radius }) => {
+                        let axis = ends[1] - ends[0];
+                        assert!((radius - limit).abs() < 1e-10, "{off}: {radius} {limit}");
+                        assert!(
+                            (axis.length() - (height - 2.0 * limit)).abs() < 1e-9,
+                            "{off}: {ends:?}"
+                        );
+                        assert!(det::hypot(axis.x, axis.y) < 1e-9, "{off}: {ends:?}");
+                    }
+                    other => panic!("{height} high, {off} off its limit: {other:?}"),
+                }
+            }
+        }
     }
 
     #[test]
