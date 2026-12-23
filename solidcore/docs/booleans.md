@@ -210,7 +210,8 @@ gives a flooded face set is checked against the set's other common edges (`clear
 binormals decide says it better than one where they do not. The class is turned over only when no
 sector that decides at its edge gives it, one gives the other, and a point of the face, clear of every
 tolerance band, lies on that other side (`witness`, the test an open intersection loop is refused by,
-§8). A set whose clear sectors disagree keeps the class it had.
+§8). A set whose clear sectors disagree keeps the class it had. Where the loop was open and the faces so
+classified do not join into a body, the refusal names the open loop.
 
 **Two edges at one place.** An operand can hold two edges between the same two vertices, each with
 faces of its own, proved within the sum of their tolerances (`edges_beside`, `merge/p4.rs`): where

@@ -139,6 +139,9 @@ pub struct ManifoldState {
     pub(crate) diagnose_empty: bool,
     /// Evidence saved before deleting the faces of a possibly empty result.
     pub(crate) empty_crossing: Option<BooleanFailure>,
+    /// With the intersection loop open, the last sector read off a common edge that the face
+    /// set's clear edges overruled ([`clear_edges_disagree`]).
+    overruled: Option<SectorConflict>,
 }
 
 impl Default for ManifoldState {
@@ -157,6 +160,7 @@ impl Default for ManifoldState {
             other_marks: Marks::default(),
             diagnose_empty: false,
             empty_crossing: None,
+            overruled: None,
         }
     }
 }
@@ -2075,7 +2079,7 @@ fn classify_edge_faces(
                 // Not upstream (solidcraft#37439): a sector read by stepping off the edge gives
                 // way to the set's sectors that its other common edges decide clear
                 // (`clear_edges_disagree`).
-                if clear_edges_disagree(
+                if let Some(clear) = clear_edges_disagree(
                     kernels,
                     primary,
                     other,
@@ -2088,6 +2092,9 @@ fn classify_edge_faces(
                     keep,
                 )? {
                     keep = !keep;
+                    if !state.intersection_loop_closed {
+                        state.overruled = Some(clear);
+                    }
                 }
                 match (reverse, keep) {
                     (false, true) => faces.keep.extend(collected),
@@ -2154,6 +2161,35 @@ fn clear_sector_class(
         .and_then(|is_void| region_keep(operation, in_other, is_void, None)))
 }
 
+/// Not upstream (solidcraft#37439): `error` of the merge, by the name of its cause. With the
+/// intersection loop open and a stepped sector overruled, the two sectors disagreed across the
+/// cut; where the faces so classified do not join into a body, that is the open loop, not the
+/// step of the merge that met it.
+fn open_loop_failure(error: SolidError, state: &ManifoldState) -> SolidError {
+    let unnamed = !error.is_unported_or_cancelled()
+        && error.sm_status() == Some(crate::error::SM_ERR)
+        && matches!(
+            error.boolean_failure(),
+            None | Some(BooleanFailure::StageFailed { .. })
+        );
+    match state.overruled {
+        Some(SectorConflict {
+            face,
+            edge,
+            in_other,
+        }) if unnamed && !state.intersection_loop_closed => SolidError::boolean(
+            OP,
+            BooleanFailure::LoopLeftOpenAcrossCut {
+                face,
+                edge,
+                in_other,
+                result_empty: false,
+            },
+        ),
+        _ => error,
+    }
+}
+
 /// Not upstream (solidcraft#37439; docs/booleans.md §4.2, "A sector read off the edge"): whether
 /// the class `keep` that the sector at the common edge `at` gave the flooded faces `set` (of the
 /// operand `in_other` names, through `edgeuse`) is refuted by the set's other common edges.
@@ -2166,7 +2202,7 @@ fn clear_sector_class(
 /// that sliver is in the box. The set has one class, since no common edge parts it, so any edge
 /// that decides it clear decides it better. The class is refuted when the sector at `at` was
 /// not clear itself, no clear sector of the set gives `keep`, and one gives the other class
-/// with a point of the face that proves it ([`witness`]). Clear sectors on both sides show a set
+/// with a point of the face that proves it ([`witness`]): that sector is returned. Clear sectors on both sides show a set
 /// that the common edges do not part, which [`open_loop_evidence`] judges.
 ///
 /// The set is read only where the sector at `at` is not clear. Union, difference and
@@ -2187,13 +2223,13 @@ fn clear_edges_disagree(
     edgeuse: crate::topology::EdgeuseId,
     at: (EdgeId, EdgeId),
     keep: bool,
-) -> Result<bool> {
+) -> Result<Option<SectorConflict>> {
     if !matches!(
         operation,
         BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
     ) || clear_sector_class(kernels, primary, other, operation, in_other, edgeuse, at)?.is_some()
     {
-        return Ok(false);
+        return Ok(None);
     }
     let set: HashSet<FaceId> = set.iter().copied().collect();
     let mut refuting = Vec::new();
@@ -2220,7 +2256,7 @@ fn clear_edges_disagree(
                 continue;
             };
             match clear_sector_class(kernels, primary, other, operation, in_other, edgeuse, pair)? {
-                Some(class) if class == keep => return Ok(false),
+                Some(class) if class == keep => return Ok(None),
                 Some(_) => refuting.push((face, edgeuse, pair)),
                 None => {}
             }
@@ -2230,10 +2266,14 @@ fn clear_edges_disagree(
         if witness(
             kernels, primary, other, in_other, face, edgeuse, pair, operation, keep,
         )? {
-            return Ok(true);
+            return Ok(Some(SectorConflict {
+                face,
+                edge: if in_other { pair.1 } else { pair.0 },
+                in_other,
+            }));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// Not upstream (#20838): whether `faces`, a flood set, holds exactly one of the face
@@ -4200,6 +4240,7 @@ fn editing_stages(
         faces.delete.clear();
         faces.other_delete.clear();
         faces.tangent_patches.clear();
+        state.overruled = None;
         mark_common(
             kernels,
             primary,
@@ -4989,7 +5030,7 @@ fn manifold_boolean_translated(
     a.set_editing_enabled(edit_a);
     b.set_editing_enabled(edit_b);
     released?;
-    result?;
+    result.map_err(|error| open_loop_failure(error, state))?;
     if operation == BooleanOperation::ExtractSeparate {
         for (source, reverse, sets, components) in [
             (

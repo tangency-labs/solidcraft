@@ -15779,7 +15779,9 @@ fn leg_part_behind(dy: f64, dz: f64) -> f64 {
 /// the cut's front plane leaves the block's back face and the two edges are no pair, and down
 /// in z, where the two edges are still a pair and the leg's ruling still ends on it. The
 /// removed volume is [`leg_part_behind`]'s, worked out before the run: 67.584304 and 67.579954
-/// for 5e-7 and 1.5e-5 back, 67.584454 for both moves down.
+/// for 5e-7 and 1.5e-5 back, 67.584454 for both moves down. Forward in y, the plane is inside the
+/// body and the box still stands on the block: 67.584604, 67.585954 and 67.587454 for 5e-7,
+/// 5e-6 and 1e-5.
 #[test]
 fn a_cut_a_fraction_of_the_tolerance_off_a_body_edge_splits_the_twisted_face() {
     all_fixes();
@@ -15788,6 +15790,10 @@ fn a_cut_a_fraction_of_the_tolerance_off_a_body_edge_splits_the_twisted_face() {
         (1.5e-5, 0.0, 67.579_954),
         (0.0, -5e-7, 67.584_454),
         (0.0, -1.5e-5, 67.584_454),
+        // forward, into the body (SolidCraft #37496): these removed nothing
+        (-5e-7, 0.0, 67.584_604),
+        (-5e-6, 0.0, 67.585_954),
+        (-1e-5, 0.0, 67.587_454),
     ] {
         let removed = leg_part_behind(dy, dz);
         assert!((removed - want).abs() < 1e-6, "{dy} {dz}: {removed}");
@@ -15850,7 +15856,10 @@ fn ruled_loft_in_box(
     let s0 = ((lo[2] - z0) / (z1 - z0)).max(0.0);
     let s1 = ((hi[2] - z0) / (z1 - z0)).min(1.0);
     let n = 200_000;
-    let at = |i: i32| s0 + (s1 - s0) * (f64::from(i) / f64::from(n)).powi(3);
+    let at = |i: i32| {
+        let t = f64::from(i) / f64::from(n);
+        s0 + (s1 - s0) * t * t * t
+    };
     (z1 - z0)
         * (0..n)
             .map(|i| area(0.5 * (at(i) + at(i + 1))) * (at(i + 1) - at(i)))
@@ -15971,10 +15980,7 @@ fn a_cut_a_hair_inside_the_foot_of_a_twisted_face_takes_the_wedge_behind_it() {
         assert_eq!(cut.solid_count().unwrap(), 1);
         let got = before - cut.volume(1e-10).unwrap();
         println!("{corner:?}: removed {got:.6}, integral {removed:.6}");
-        assert!(
-            (got - removed).abs() < 1e-4,
-            "{corner:?}: {got}, {removed}"
-        );
+        assert!((got - removed).abs() < 1e-4, "{corner:?}: {got}, {removed}");
     }
 }
 
