@@ -3657,7 +3657,7 @@ fn a_strip_s_edges_picked_above_a_side_hole_are_rounded_to_its_wall_and_not_belo
     all_fixes();
     let half = |from: f64| make_box([-5.0, -5.0, from], [40.0, 40.0, 30.0]).unwrap();
     for (strip, hole, radius, exact) in [
-        ([2.26, 1.61], [4.85, 3.98, 6.28], 3.633, true),
+        ([2.26, 1.61], [4.85, 3.98, 6.3], 3.633, true),
         ([2.9, 1.06], [4.31, 4.15, 10.58], 4.056, true),
         ([0.7, 1.83], [4.55, 1.62, 11.01], 3.122, true),
         ([1.85, 2.93], [2.77, 1.27, 6.44], 4.445, false),
