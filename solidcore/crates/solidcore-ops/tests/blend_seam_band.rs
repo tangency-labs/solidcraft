@@ -1414,6 +1414,76 @@ fn a_small_chamfer_on_a_steep_flat_has_one_size_wherever_the_seam_is() {
     }
 }
 
+/// What a chamfer of `d` takes off an edge between a cylinder's wall and a plane, to first order
+/// in `d` over the wall's radius: the integral along the edge of `d^2 / 2` times the sine of the faces' angle. `at` gives
+/// a point of the edge about +Z for a parameter from 0 to 1, `normal` is the plane's.
+fn first_order_chamfer(d: f64, normal: [f64; 3], at: impl Fn(f64) -> [f64; 3]) -> f64 {
+    let n = 4000;
+    let len = |v: [f64; 3]| v[0].hypot(v[1]).hypot(v[2]);
+    (0..n)
+        .map(|i| {
+            let step = |f: f64| (f64::from(i) + f) / f64::from(n);
+            let (a, m, b) = (at(step(0.0)), at(step(0.5)), at(step(1.0)));
+            let cos = (m[0] * normal[0] + m[1] * normal[1]) / (m[0].hypot(m[1]) * len(normal));
+            let along = len([b[0] - a[0], b[1] - a[1], b[2] - a[2]]);
+            // the section's centroid lies a third of `d` in from the wall
+            let inner = 1.0 - d / (3.0 * m[0].hypot(m[1]));
+            along * inner * 0.5 * d * d * (1.0 - cos * cos).sqrt()
+        })
+        .sum()
+}
+
+/// solidcraft#37468: a chamfer round the slanted top of a post with a notch in its rim. The rim
+/// is one curve, cut by the seam and where the ellipse itself starts; the second cut was read as
+/// the end of an edge, and the chamfer was made with one offset, a third to a half too small.
+#[test]
+fn a_chamfer_on_a_notched_slanted_rim_has_its_size_wherever_the_seam_is() {
+    all_fixes();
+    let (r, slope, d) = (5.0_f64, 0.25_f64, 0.4);
+    let half = (1.0 / r).asin();
+    for (notch, middle) in [(-6.0, -90.0_f64), (4.0, 90.0)] {
+        let want = first_order_chamfer(d, [0.0, -slope, 1.0], |f| {
+            let a = middle.to_radians() + half + f * (std::f64::consts::TAU - 2.0 * half);
+            [r * a.cos(), r * a.sin(), 12.0 + slope * r * a.sin()]
+        });
+        for seam in [0.0, 35.0, 130.0, 200.0] {
+            let stock = seam_at(make_cylinder([0.0; 3], r, 20.0).unwrap(), seam);
+            // the half space z >= 0 leant about +X onto the slope
+            let tool = make_box([-40.0, -40.0, 0.0], [80.0, 80.0, 40.0]).unwrap();
+            let lean = rotation([0.0; 3], [1.0, 0.0, 0.0], slope.atan()).unwrap();
+            let onto = translation([0.0, 0.0, 12.0]).unwrap();
+            tool.transform(&then(&lean, &onto).unwrap()).unwrap();
+            let b = boolean(stock, tool, BooleanOp::Subtract).unwrap().unwrap();
+            let slot = make_box([-1.0, notch, 8.0], [2.0, 2.0, 20.0]).unwrap();
+            let b = boolean(b, slot, BooleanOp::Subtract).unwrap().unwrap();
+            let before = volume(&b);
+            // every piece of the rim, as a tangent chain picks them
+            let mut picks = Vec::new();
+            for i in 0..72 {
+                let a = f64::from(5 * i + 1).to_radians();
+                if (a - middle.to_radians()).cos() > 0.95 {
+                    continue;
+                }
+                let e = edge_within(
+                    &b,
+                    [r * a.cos(), r * a.sin(), 12.0 + slope * r * a.sin()],
+                    1e-2,
+                );
+                if !picks.contains(&e) {
+                    picks.push(e);
+                }
+            }
+            let (after, _) = blended_counts(&b, Blend::Chamfer, d, &picks)
+                .unwrap_or_else(|e| panic!("notch at {middle}, seam at {seam}: {e}"));
+            assert!(
+                ((before - after) / want - 1.0).abs() < 0.01,
+                "notch at {middle}, seam at {seam}: takes {} against {want}",
+                before - after
+            );
+        }
+    }
+}
+
 /// The socket of solidcraft#21939: a 10 x 5 x 10 block at (-5, 0, 0), a channel r 0.9 cut 6 up
 /// from (0, -`d`, 5), its seam at `seam` degrees from +X, and a sphere r 1 about (0, 0, 5) cut.
 /// The channel leaves the face y = 0 at x = +-sqrt(0.81 - d^2) and runs over the socket's top.
