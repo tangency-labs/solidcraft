@@ -267,8 +267,12 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Pass over one value: a group in brackets or braces with all it holds, else one token.
-    fn skip_group(&mut self) {
+    /// Pass over one value: a group in brackets or braces with all it holds, else one token. Commas in
+    /// front of it are white space.
+    fn skip_value(&mut self) {
+        while matches!(self.peek(), Some(Token::Comma)) {
+            self.next += 1;
+        }
         let mut depth = 0usize;
         while let Some(t) = self.take() {
             match t {
@@ -321,15 +325,15 @@ impl<'a> Parser<'a> {
         if first.eq_ignore_ascii_case("PROTO") || first.eq_ignore_ascii_case("EXTERNPROTO") {
             // `PROTO name [interface] { body }`, or `EXTERNPROTO name [interface]` and then where the
             // body is: one string or a list of them (VRML97, 4.8 and 4.9). Neither draws anything.
-            self.take();
-            self.skip_group();
-            self.skip_group();
+            for _ in 0..3 {
+                self.skip_value();
+            }
             return Ok(None);
         }
         if first.eq_ignore_ascii_case("ROUTE") {
             // `ROUTE node.event TO node.event` (VRML97, 4.10.2): it has no body.
             for _ in 0..3 {
-                self.take();
+                self.skip_value();
             }
             return Ok(None);
         }
