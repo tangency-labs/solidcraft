@@ -368,7 +368,7 @@ fn promoted_wire(id: String, pts: Vec<Vec3>, fit: Vec<Vec3>, exact: Vec<WireCurv
         control: None,
         ink_diameter: None,
         ink_color: None,
-        source: String::new(),
+        source: solidcraft_sketch::WireSource::default(),
     }
 }
 

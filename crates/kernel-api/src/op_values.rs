@@ -71,6 +71,10 @@ pub struct FaceOffset {
     /// curve's id only with a curve from the same piece. All [`OffsetPiece::Picked`] where only
     /// the offset's geodesics went on onto a joined face.
     pub pieces: Vec<OffsetPiece>,
+    /// Where along its piece of the source each of `curves` was offset from, one each: its two ends
+    /// as parts of the whole piece in the source's direction, 0 its start and 1 its end (of a source
+    /// of several curves, each of them an equal part). It tells the curves of one piece apart.
+    pub spans: Vec<[f64; 2]>,
     /// What [`OffsetPiece::Picked`] is here: the edge the offset was taken from, or for source
     /// curves the face picked. Another pick on the same faces names the same curves by it.
     pub picked: OffsetPiece,

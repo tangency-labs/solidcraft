@@ -80,6 +80,32 @@ struct Source {
     chained: bool,
     /// The piece of what was picked it is, which each of its curves is given with.
     piece: OffsetPiece,
+    /// Where `curve` over `range` lies along that piece.
+    along: Along,
+}
+
+/// Where a source's curve lies along the piece of what was picked it is of.
+#[derive(Clone, Copy)]
+struct Along {
+    /// The whole range of the curve picked, which the source may be a part of.
+    whole: [f64; 2],
+    /// Its place among the curves picked, and their number.
+    nth: usize,
+    of: usize,
+}
+
+impl Along {
+    /// An edge, a piece of its own.
+    fn edge(whole: [f64; 2]) -> Self {
+        Self { whole, nth: 0, of: 1 }
+    }
+
+    /// The place of the curve's parameter `t` along the piece, from 0 to 1, each of the curves
+    /// picked an equal part of it.
+    fn share(&self, t: f64) -> f64 {
+        let [lo, hi] = self.whole;
+        (self.nth as f64 + ((t - lo) / (hi - lo)).clamp(0.0, 1.0)) / self.of as f64
+    }
 }
 
 /// The faces an offset runs over: the picked face alone, or it and the faces joined to it across
@@ -98,7 +124,11 @@ struct Region<'a> {
 
 /// An offset of a source over one range of it.
 struct Made {
+    /// The offset. Its parameter is that of the kernel's form of the source, not the source's own
+    /// where that is a circle or an ellipse: [`Self::source_at`] is the one way between the two.
     curve: brep::Curve,
+    /// The range of the source it is of, in the source's own parameter.
+    of: [f64; 2],
     deviation: f64,
     /// Where its geodesics end, in the order of the parameter; none for an offset on its source's
     /// face alone, which all of them end on.
@@ -107,13 +137,19 @@ struct Made {
 
 /// Where one geodesic of an offset ends.
 struct End {
-    /// The parameter on the offset.
+    /// The parameter on the offset (its own, as [`Made::curve`]'s).
     t: f64,
     /// The face whose surface it ended on and the point; none where it left the faces.
     on: Option<(usize, Vec3)>,
 }
 
 impl Made {
+    /// The parameter of its source `s` that the offset's own parameter `t` is of.
+    fn source_at(&self, s: &Source, t: f64) -> Result<f64> {
+        let [lo, hi] = self.of;
+        solidcore_ops::curve::offset_source_parameter(&s.curve, self.of, t).map(|at| at.max(lo).min(hi)).map_err(refused)
+    }
+
     /// The geodesics' ends with their parameters in the span and the nearest on either side of it.
     fn round(&self, [lo, hi]: [f64; 2]) -> &[End] {
         let first = self.ends.partition_point(|e| e.t <= lo).saturating_sub(1);
@@ -197,12 +233,12 @@ impl<'a> Region<'a> {
         self.surfaces_of(from, round)
     }
 
-    /// `made`, the offset of `s` over `range`, with the ends of the geodesics at the samples its cut
+    /// `made`, an offset of `s`, with the ends of the geodesics at the samples its cut
     /// reads ([`samples`]) that the stations round them leave open: the point is on none of the
     /// faces those ended on, so between two that ended on the faces either the offset runs over a
     /// part of another face, which holds it, or past an edge it does not cross (a hole narrower than
     /// the stations are apart), where it ends.
-    fn settled(&self, s: &Source, range: [f64; 2], mut made: Made, distance: f64, tolerance: f64) -> Result<Made> {
+    fn settled(&self, s: &Source, mut made: Made, distance: f64, tolerance: f64) -> Result<Made> {
         let (Some(form), false) = (&self.ops, made.ends.is_empty()) else { return Ok(made) };
         let (Ok(c), Some(over)) = (ExactCurve::read(&made.curve), curve_range(&made.curve)) else { return Ok(made) };
         let open = |&t: &f64| {
@@ -224,7 +260,7 @@ impl<'a> Region<'a> {
             order,
             s.face,
             &s.curve,
-            range,
+            made.of,
             &open,
             distance,
             s.side,
@@ -252,6 +288,7 @@ impl<'a> Region<'a> {
         })?;
         solidcore_ops::curve::offset_on_surface_over(&s.curve, range, sheet.record(), distance, s.side, tolerance).map(|o| Made {
             curve: o.curve,
+            of: range,
             deviation: o.deviation,
             ends: Vec::new(),
         })
@@ -287,7 +324,7 @@ impl<'a> Region<'a> {
         ) {
             Ok(o) => {
                 let ends = o.ends.iter().map(|e| End { t: e.t, on: Some((e.face, Vec3::from(e.point))) }).collect();
-                Ok(Made { curve: o.curve, deviation: o.deviation, ends })
+                Ok(Made { curve: o.curve, of: range, deviation: o.deviation, ends })
             }
             Err(e) if leaves_surface(&e) || crate::body::ops_stopped(&e) => Err(e),
             Err(e) => {
@@ -335,15 +372,14 @@ impl<'a> Region<'a> {
     }
 
     /// The offset of the whole of `s`, or, where some of its geodesics leave the faces, of the
-    /// runs of it whose geodesics stay (none where none does): each offset, and the range of the
-    /// source it is of. `stayed` as [`Self::offset`]'s.
+    /// runs of it whose geodesics stay (none where none does). `stayed` as [`Self::offset`]'s.
     fn runs(&self, s: &Source, distance: f64, tolerance: f64, stayed: &mut Option<String>) -> Result<Runs> {
         match self.offset(s, s.range, distance, tolerance, stayed) {
-            Ok(o) => Ok(Runs { left: false, offsets: vec![(o, s.range)] }),
+            Ok(o) => Ok(Runs { left: false, offsets: vec![o] }),
             Err(e) if leaves_surface(&e) => {
                 let offsets = staying_runs(s, self, distance, tolerance)?
                     .into_iter()
-                    .map(|r| self.offset(s, r, distance, tolerance, stayed).map(|o| (o, r)).map_err(refused))
+                    .map(|r| self.offset(s, r, distance, tolerance, stayed).map_err(refused))
                     .collect::<Result<Vec<_>>>()?;
                 Ok(Runs { left: true, offsets })
             }
@@ -374,25 +410,24 @@ impl<'a> Region<'a> {
         Region { body: self.body, faces: self.faces.clone(), on: self.on, near: self.near, ops: None }
     }
 
-    /// Whether `r`, a part cut from the offset `curve` of `s` (its other geodesics left the faces,
+    /// Whether `r`, a part cut from the offset `made` of `s` (its other geodesics left the faces,
     /// or the outline cut it), only touches the faces: it is no longer than `reach`, [`TOUCH`] times
     /// how far past a face a point still reads as on it, so that reading alone may have kept it.
     /// Beside the end of a smooth edge a geodesic that runs out over the outline reads as crossing
     /// the edge, though the offset has nothing there. A part the source's face alone has too is no
     /// such touch, however short: main makes it (the offset just short of a corner of the face).
-    /// The offset is on its source's own parameters, so the middle of `r` is that of the source it
-    /// is of.
-    fn touches(&self, s: &Source, curve: &brep::Curve, r: [f64; 2], distance: f64, tolerance: f64, reach: f64) -> Result<bool> {
-        if longer(curve, r, reach)? {
+    /// Whether the face alone has it is asked at the point of the source its middle is of.
+    fn touches(&self, s: &Source, made: &Made, r: [f64; 2], distance: f64, tolerance: f64, reach: f64) -> Result<bool> {
+        if longer(&made.curve, r, reach)? {
             return Ok(false);
         }
         let mid = 0.5 * (r[0] + r[1]);
-        let at = ExactCurve::read(curve).ok().and_then(|c| c.point(mid));
+        let at = ExactCurve::read(&made.curve).ok().and_then(|c| c.point(mid));
         let face = self.faces.iter().position(|&g| g == s.face).and_then(|i| self.on.get(i));
         if !at.zip(face).is_some_and(|(p, on)| on.inside(p)) {
             return Ok(true);
         }
-        match self.face_alone().stays(s, sliver(s.range, mid), distance, tolerance) {
+        match made.source_at(s, mid).and_then(|t| self.face_alone().stays(s, sliver(s.range, t), distance, tolerance)) {
             Ok(stays) => Ok(!stays),
             Err(stop @ KernelError::Stopped(_)) => Err(stop),
             Err(_) => Ok(true),
@@ -404,8 +439,8 @@ impl<'a> Region<'a> {
 struct Runs {
     /// Some of the source's geodesics left the faces.
     left: bool,
-    /// Each run's offset, and the source's range it is of.
-    offsets: Vec<(Made, [f64; 2])>,
+    /// Each run's offset.
+    offsets: Vec<Made>,
 }
 
 /// A refusal's reason without the command's name before it.
@@ -576,7 +611,7 @@ pub fn offset_on_face_to(
                 return Err(KernelError::Invalid("offset curve: no curve to offset".into()));
             }
             let mut out = Vec::new();
-            for (curve, range) in curves {
+            for (nth, (curve, range)) in curves.iter().enumerate() {
                 check_on_faces(&region, curve, *range)?;
                 // each part on the face it lies on (the picked face first): a curve that runs on
                 // across a smooth edge (an offset curve's own wire) is offset from each face
@@ -651,7 +686,8 @@ pub fn offset_on_face_to(
                             (true, OffsetSide::Right) => OffsetSide::Left,
                         };
                         let piece = if f == face { OffsetPiece::Picked } else { OffsetPiece::Face(f) };
-                        out.push(Source { curve: curve.clone(), range: run, face: f, side, chained: !whole, piece });
+                        let along = Along { whole: *range, nth, of: curves.len() };
+                        out.push(Source { curve: curve.clone(), range: run, face: f, side, chained: !whole, piece, along });
                     }
                 }
             }
@@ -664,6 +700,7 @@ pub fn offset_on_face_to(
     let mut out = FaceOffset {
         curves: Vec::new(),
         pieces: Vec::new(),
+        spans: Vec::new(),
         picked: pick,
         deviation: 0.0,
         clipped: false,
@@ -692,8 +729,9 @@ pub fn offset_on_face_to(
         }
         let before = out.curves.len();
         let ends = matches!(from, OffsetFrom::Edge(_)).then(|| source_ends(&s)).flatten();
-        for (made, run) in offsets {
-            let made = region.settled(&s, run, made, distance, tolerance)?;
+        for made in offsets {
+            let run = made.of;
+            let made = region.settled(&s, made, distance, tolerance)?;
             // on a smooth region the offset is fitted within `tolerance` of the surface: a point that
             // near a face (capped, `on_face_reading`) is on it; on a face alone, main's reading
             let inside = |span: [f64; 2]| {
@@ -709,7 +747,7 @@ pub fn offset_on_face_to(
                 // an offset never cut is its source's own, however short; a cut one may only touch
                 let mut own = Vec::with_capacity(pieces.len());
                 for r in pieces {
-                    if (run == s.range && r == range) || !region.touches(&s, curve, r, distance, tolerance, reach)? {
+                    if (run == s.range && r == range) || !region.touches(&s, &made, r, distance, tolerance, reach)? {
                         own.push(r);
                     }
                 }
@@ -733,7 +771,11 @@ pub fn offset_on_face_to(
                     }
                 }
             }
-            out.curves.extend(pieces.into_iter().map(|r| (curve.clone(), r)));
+            for r in pieces {
+                let [lo, hi] = [made.source_at(&s, r[0])?, made.source_at(&s, r[1])?];
+                out.spans.push([s.along.share(lo), s.along.share(hi)]);
+                out.curves.push((curve.clone(), r));
+            }
         }
         if out.curves.len() > before {
             out.pieces.resize(out.curves.len(), s.piece);
@@ -903,7 +945,15 @@ fn edge_source(body: &Body, face: usize, at: Vec3, size: f64) -> Result<(Source,
     let edge = r.edges.get(index).ok_or_else(|| KernelError::Invalid("offset curve: a loop names a missing edge".into()))?;
     let side = if forward { OffsetSide::Left } else { OffsetSide::Right };
     Ok((
-        Source { curve: edge.parameters().clone(), range: edge.interval, face, side, chained: false, piece: OffsetPiece::Picked },
+        Source {
+            curve: edge.parameters().clone(),
+            range: edge.interval,
+            face,
+            side,
+            chained: false,
+            piece: OffsetPiece::Picked,
+            along: Along::edge(edge.interval),
+        },
         Vec3::from(p),
         index,
     ))
@@ -928,7 +978,15 @@ fn edge_piece(body: &Body, face: usize, edge: usize) -> Result<Source> {
         .ok_or_else(missing)?;
     let e = r.edges.get(edge).ok_or_else(missing)?;
     let side = if forward { OffsetSide::Left } else { OffsetSide::Right };
-    Ok(Source { curve: e.parameters().clone(), range: e.interval, face, side, chained: true, piece: OffsetPiece::Edge(edge) })
+    Ok(Source {
+        curve: e.parameters().clone(),
+        range: e.interval,
+        face,
+        side,
+        chained: true,
+        piece: OffsetPiece::Edge(edge),
+        along: Along::edge(e.interval),
+    })
 }
 
 /// The side of a curve on the face `toward` lies on: an offset by a small step to the left, and

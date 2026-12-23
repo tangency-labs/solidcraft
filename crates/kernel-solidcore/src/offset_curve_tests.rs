@@ -708,6 +708,68 @@ fn a_short_piece_the_face_has_alone_is_kept_beside_a_joined_face() {
     }
 }
 
+/// The same with an arc, whose offset has the parameters of the kernel's form of it (its degrees)
+/// and not the arc's own. The circle R15 about (10, -10) from 4.83 to 5.17, its frame turned so that
+/// it is at its top, (10, 5), at 5: its offset 5 - 1e-5 up is the circle R19.99999, whose top is 1e-5
+/// below the apex, there where the source is halfway. Read as the arc's own, the 286.48 its middle
+/// has (5 in degrees) is 45 turns and 3.74, (24.3, -5.5), off the triangle. Alone and sewn on, and
+/// with the arc as a rational spline (its middle point where the ends' tangents meet, 15 / cos 0.17
+/// from the centre, its weight cos 0.17), whose offset has its own parameters.
+#[test]
+fn a_short_piece_of_an_arcs_offset_is_kept_beside_a_joined_face() {
+    let a = flat(&[[0.0, 0.0], [20.0, 0.0], [10.0, 10.0]]);
+    let b = flat(&[[0.0, -10.0], [20.0, -10.0], [20.0, 0.0], [0.0, 0.0]]);
+    let joined = stitch(&[&a, &b], 1e-6).unwrap();
+    let turn = PI / 2.0 - 5.0;
+    let frame =
+        brep::Frame { origin: [10.0, -10.0, 0.0], x_axis: [turn.det_cos(), turn.det_sin(), 0.0], y_axis: [-turn.det_sin(), turn.det_cos(), 0.0] };
+    let (half, w) = (0.17f64, 0.17f64.det_cos());
+    let (x, y) = (15.0 * half.det_sin(), 15.0 * w - 10.0);
+    let spline = brep::Curve::RationalSpline {
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        homogeneous: vec![[10.0 + x, y, 0.0, 1.0], [10.0 * w, 15.0 - 10.0 * w, 0.0, w], [10.0 - x, y, 0.0, 1.0]],
+    };
+    let arc = brep::Curve::Circle { frame, radius: 15.0 };
+    let toward = Vec3::new(10.0, 8.0, 0.0);
+    for source in [[(arc, [5.0 - half, 5.0 + half])], [(spline, [0.0, 1.0])]] {
+        for body in [&a, &joined] {
+            let o = offset_on_face(body, face_at(body, toward), OffsetFrom::Curves(&source), 5.0 - 1e-5, toward, 1e-3).unwrap();
+            assert_eq!((o.curves.len(), &o.pieces[..]), (1, &[OffsetPiece::Picked][..]), "{o:?}");
+            assert!(o.clipped && length(&o.curves[0]) < 1e-3, "{o:?}");
+            assert!(points(&o.curves[0], 4).iter().all(|p| p.dist(Vec3::new(10.0, 10.0, 0.0)) < 1e-3), "{o:?}");
+            assert!(o.spans.iter().flatten().all(|at| (at - 0.5).abs() < 1e-3), "{o:?}");
+        }
+    }
+}
+
+/// Where along its source each curve comes from. The quarter circle R10 about the corner (0, 0) of a
+/// face whose outline runs from (20, 0) up x = 20 to the ray y = x / 2, in along the ray to 12 from
+/// the corner, (10.7331, 5.3666), and straight to (0, 16). Offset 5 out, the circle R15 is on it from
+/// y = 0 up to the ray, atan(1 / 2) = 0.463648 of the quarter's π / 2, a share of 0.295167; and from
+/// the slanted side to x = 0. That side is y = 16 - 0.990712 x, on the circle at (1.046250,
+/// 14.963467), atan(1.046250 / 14.963467) = 0.069806 short of the quarter's end: from 0.955560 on.
+/// A source of two curves, two parts of the line x + y = 12 over the square [0, 10]², neither cut:
+/// each of theirs comes from a half of it.
+#[test]
+fn each_curve_says_where_along_its_source_it_comes_from() {
+    let (c, s) = (2.0 / 5.0f64.sqrt(), 1.0 / 5.0f64.sqrt());
+    let body = flat(&[[0.0, 0.0], [20.0, 0.0], [20.0, 10.0], [12.0 * c, 12.0 * s], [0.0, 16.0]]);
+    let frame = brep::Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+    let source = [(brep::Curve::Circle { frame, radius: 10.0 }, [0.0, PI / 2.0])];
+    let toward = Vec3::new(16.0, 3.0, 0.0);
+    let o = offset_on_face(&body, 0, OffsetFrom::Curves(&source), 5.0, toward, TOL).unwrap();
+    assert_eq!(o.spans.len(), 2, "{o:?}");
+    for (span, at) in o.spans.iter().zip([[0.0, 0.295167], [0.955560, 1.0]]) {
+        assert!((span[0] - at[0]).abs() < 1e-4 && (span[1] - at[1]).abs() < 1e-4, "{span:?} {at:?}");
+    }
+    let square = flat(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]);
+    let line = |x: f64| (brep::Curve::Line { start: [x, 12.0 - x, 0.0], end: [x - 3.0, 15.0 - x, 0.0] }, [0.0, 1.0]);
+    let o = offset_on_face(&square, 0, OffsetFrom::Curves(&[line(9.0), line(5.5)]), 1.0, Vec3::new(3.0, 3.0, 0.0), TOL).unwrap();
+    assert_eq!(o.spans.len(), 2, "{o:?}");
+    let at = o.spans.iter().flatten().zip([0.0, 0.5, 0.5, 1.0]);
+    assert!(at.into_iter().all(|(span, at)| (span - at).abs() < 1e-9), "{o:?}");
+}
+
 /// A source curve on a joined face that only touches the picked one is offset whole from its own.
 /// Two coplanar squares sewn along x = 20, 20 wide each. The line y = 3 over the second starts on
 /// the seam, within the first one's reading; picked on the first and offset 2 up it is the one line
