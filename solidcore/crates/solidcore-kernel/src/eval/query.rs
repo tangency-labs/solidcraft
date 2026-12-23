@@ -1,8 +1,8 @@
 //! Exact queries on a B-rep record: points and tangents along its edges, how far a point is from
 //! an edge, where a point lies on its faces and which way they face there, which face an edge
-//! carries on past in a direction, and which faces a ray meets. Every answer comes from the
-//! record's own curves, surfaces and pcurves in the kernel's evaluation types ([`Curve`],
-//! [`Surface`], [`Curve2`]); nothing here meshes the body. Build a
+//! carries on past in a direction and which holds the most of one, and which faces a ray meets.
+//! Every answer comes from the record's own curves, surfaces and pcurves in the kernel's
+//! evaluation types ([`Curve`], [`Surface`], [`Curve2`]); nothing here meshes the body. Build a
 //! [`Query`] once per record: it keeps each curve and surface ready to evaluate.
 //!
 //! The record reaches the kernel as plain data ([`Record`]): `solidcore-ops`' `query` copies an
@@ -100,6 +100,16 @@ pub struct FacePast {
     pub face: usize,
     /// Whether the face's loop runs along the edge.
     pub forward: bool,
+    /// The length of the direction's part in the face's tangent plane there.
+    pub held: f64,
+}
+
+/// The face of an edge whose tangent plane holds the most of a direction
+/// ([`Query::face_holding`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FaceHolding {
+    /// Into the record's faces.
+    pub face: usize,
     /// The length of the direction's part in the face's tangent plane there.
     pub held: f64,
 }
@@ -391,10 +401,7 @@ impl Query {
             if !seen.insert(f) {
                 continue;
             }
-            let Some(n) = self.face_uv(f, point, accept).and_then(|uv| {
-                let (_, su, sv) = self.surfaces.get(f)?.as_ref()?.derivs(uv[0], uv[1])?;
-                su.cross(sv).normalized()
-            }) else {
+            let Some(n) = self.natural_normal_near(f, point, accept) else {
                 continue;
             };
             let Some(face) = self.record.faces.get(f) else {
@@ -424,6 +431,33 @@ impl Query {
             }
         }
         best.map(|(_, past)| past)
+    }
+
+    /// Of the faces edge `e` bounds, the one whose tangent plane at the edge's point at its
+    /// parameter `t` holds the most of the unit direction `dir`, with how much it holds. `None`
+    /// where the edge or none of its faces can be evaluated there.
+    #[must_use]
+    pub fn face_holding(&self, e: usize, t: f64, dir: Vec3, accept: f64) -> Option<FaceHolding> {
+        let (point, _) = self.edge_at(e, t)?;
+        let mut best: Option<FaceHolding> = None;
+        for &f in &self.record.edges.get(e)?.faces {
+            let Some(n) = self.natural_normal_near(f, point, accept) else {
+                continue;
+            };
+            let held = n.cross(dir).len();
+            if best.is_none_or(|b| held > b.held) {
+                best = Some(FaceHolding { face: f, held });
+            }
+        }
+        best
+    }
+
+    /// Face `f`'s natural unit normal (`su × sv`) where its surface passes within `accept` of
+    /// `p`.
+    fn natural_normal_near(&self, f: usize, p: Vec3, accept: f64) -> Option<Vec3> {
+        let uv = self.face_uv(f, p, accept)?;
+        let (_, su, sv) = self.surfaces.get(f)?.as_ref()?.derivs(uv[0], uv[1])?;
+        su.cross(sv).normalized()
     }
 
     /// Whether `p` lies on face `f`: within `accept` mm of its surface, and inside its loops

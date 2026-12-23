@@ -757,9 +757,9 @@ fn a_blend_leaves_each_edge_carrying_its_face_on_past_it() {
     let towards = (ChainLine::of(&low, &chain(&low, &[Vec3::new(50.0, 0.0, 10.0)]).unwrap()).unwrap().middle().unwrap() - line.middle().unwrap())
         .normalized()
         .unwrap();
-    let sides = support_faces(step.record(), &chain_b, towards, step.size()).unwrap();
+    let sides = support_faces(step.record(), &chain_b, towards, step.size(), FaceChoice::PastEdge).unwrap();
     let stations = line.stations(201, 0.0, false).unwrap();
-    let frames = frames_on(step.record(), &sides, &stations, &line, Leave::Across, &[]).unwrap();
+    let frames = frames_on(step.record(), &sides, &stations, &line, Leave::Across(towards), &[]).unwrap();
     let leave_at = |at: Vec3| frames.iter().min_by(|f, g| f.p.dist(at).total_cmp(&g.p.dist(at))).unwrap().leave;
     let (jog, rim) = (leave_at(Vec3::new(40.0, 10.0, 14.0)), leave_at(Vec3::new(20.0, 6.0, 14.0)));
     assert!(jog.dot(Vec3::X) > 0.999, "the blend leaves the jog's edge along {jog:?}");
@@ -828,20 +828,108 @@ fn a_blend_opposite_a_rounded_climb_lies_on_both_rims_and_stitches() {
 }
 
 #[test]
-fn a_square_fit_that_fails_to_build_or_its_check_gives_way_to_an_even_one_that_passes() {
+fn a_blend_down_from_a_posts_top_rim_leaves_by_its_wall_and_closes_the_body() {
+    // A post (radius 8, top at z 40) above a wider disc (radius 18, 2 off its axis, top at
+    // z 27.5), G0 at both rims. Carried on past the post's top rim, its top runs across and holds
+    // none of the way down; its wall holds it all, so the blend leaves by the wall. It stitches to
+    // both into one closed body.
+    let post = cylinder(Vec3::new(0.0, 0.0, 30.0), Vec3::Z, 8.0, 10.0).unwrap();
+    let disc = cylinder(Vec3::new(2.0, 0.0, 0.0), Vec3::Z, 18.0, 27.5).unwrap();
+    let rim = chain(&post, &[Vec3::new(8.0, 0.0, 40.0)]).unwrap();
+    let sides = support_faces(post.record(), &rim, Vec3::Z * -1.0, post.size(), FaceChoice::PastEdge).unwrap();
+    let wall = face_at(&post, Vec3::new(8.0, 0.0, 35.0));
+    assert!(sides.iter().all(|s| *s == Side { face: wall, forward: None }), "{sides:?}, the wall is {wall}");
+    let blend = |stitch: bool| {
+        blend_between(
+            &post,
+            &[Vec3::new(8.0, 0.0, 40.0)],
+            &disc,
+            &[Vec3::new(20.0, 0.0, 27.5)],
+            [Continuity::G0; 2],
+            [0.0; 2],
+            None,
+            None,
+            41,
+            stitch,
+        )
+    };
+    blend(false).unwrap_or_else(|e| panic!("blended: {e}"));
+    let (made, _) = blend(true).unwrap_or_else(|e| panic!("stitched: {e}"));
+    assert_eq!(made.shell_count(), 1);
+    assert!(made.is_manifold_solid().unwrap(), "one closed body");
+}
+
+/// A prism over the polygon `corners` (in order round it) from z `from` to `to`.
+fn prism(corners: &[(f64, f64)], from: f64, to: f64) -> Body {
+    let p = |(x, y): (f64, f64)| solidcore_record::Vec2::new(x, y);
+    let segs = (0..corners.len()).map(|i| solidcore_record::Seg2::Line { a: p(corners[i]), b: p(corners[(i + 1) % corners.len()]) }).collect();
+    let region = solidcore_record::Region2 { outer: solidcore_record::Loop2 { segs }, holes: vec![] };
+    crate::extrude(&solidcore_record::Plane::XY, &[region], from, to).unwrap().remove(0)
+}
+
+#[test]
+fn a_blend_from_a_straight_rim_to_a_rounded_jog_stitches() {
+    // A box's top rim, straight along x at y -2, blended G1 to the rim of a block 8 high whose
+    // front jogs from y 5.74 to 11.17 at x 50, both corners of the jog rounded (radius 1.5).
+    let (y0, y1, y2, x) = (-1.999673261799897, 5.737020426849557, 11.167504047743009, 50.02881257254031);
+    let low = prism(&[(0.0, y0), (100.0, y0), (100.0, -40.0), (0.0, -40.0)], 0.0, 10.0);
+    let block = prism(&[(0.0, y1), (x, y1), (x, y2), (100.0, y2), (100.0, 40.0), (0.0, 40.0)], 2.0, 10.0);
+    let step = crate::fillet(&block, &[Vec3::new(x, y1, 6.0), Vec3::new(x, y2, 6.0)], 1.5).unwrap();
+    let picks = [
+        Vec3::new(24.264406286270155, y1, 10.0),
+        Vec3::new(49.58947274432013, 6.176360255069736, 10.0),
+        Vec3::new(x, 8.452262237296283, 10.0),
+        Vec3::new(50.46815240076049, 10.72816421952283, 10.0),
+        Vec3::new(75.76440628627016, y2, 10.0),
+    ];
+    let blend =
+        |stitch: bool| blend_between(&low, &[Vec3::new(50.0, y0, 10.0)], &step, &picks, [Continuity::G1; 2], [0.0; 2], None, None, 41, stitch);
+    let (made, _) = blend(false).unwrap();
+    assert!(crate::validation::failing_check(&made).unwrap().passed(), "SMLib's check of the blend");
+    blend(true).unwrap_or_else(|e| panic!("stitched: {e}"));
+}
+
+#[test]
+fn a_blend_keeps_the_first_fit_that_passes_its_check() {
     // Fits of 10 and more fail SMLib's check.
     let fails = |made: &u8| -> Result<bool> { Ok(*made >= 10) };
     let failed = || -> Result<u8> { Err(KernelError::Failed("bridge: sample".into())) };
-    assert_eq!(square_or_even(Ok(1), || Ok(2), fails).unwrap(), 1, "the square fit passes");
-    assert_eq!(square_or_even(failed(), || Ok(2), fails).unwrap(), 2, "the square fit fails to build");
-    assert_eq!(square_or_even(Ok(11), || Ok(2), fails).unwrap(), 2, "the square fit fails its check");
-    assert_eq!(square_or_even(Ok(11), || Ok(12), fails).unwrap(), 11, "both fail their check");
-    assert_eq!(square_or_even(Ok(11), failed, fails).unwrap(), 11, "the even fit fails to build");
-    assert!(square_or_even(failed(), failed, fails).is_err(), "neither builds");
+    let fit = |made: u8| move || -> Result<u8> { Ok(made) };
+    let kept = |fits: &[&dyn Fn() -> Result<u8>]| first_passing(fits, fails);
+    assert_eq!(kept(&[&fit(1), &fit(2), &fit(3)]).unwrap(), 1, "the square fit passes");
+    assert_eq!(kept(&[&failed, &fit(2), &fit(3)]).unwrap(), 2, "the square fit fails to build");
+    assert_eq!(kept(&[&fit(11), &fit(2), &fit(3)]).unwrap(), 2, "the square fit fails its check");
+    assert_eq!(kept(&[&fit(11), &fit(12), &fit(3)]).unwrap(), 3, "both fail their check, the third passes");
+    assert_eq!(kept(&[&failed, &fit(12), &fit(13)]).unwrap(), 12, "none passes: the first that builds");
+    assert_eq!(kept(&[&fit(11), &failed, &failed]).unwrap(), 11, "the others fail to build");
+    assert!(kept(&[&failed, &failed, &failed]).is_err(), "none builds");
     let stop = solidcore_ops::cancel::CancelToken::new();
     stop.cancel();
-    let cancelled = solidcore_ops::cancel::within(&stop, || square_or_even(failed(), || Ok(2), fails));
+    let cancelled = solidcore_ops::cancel::within(&stop, || kept(&[&failed, &fit(2)]));
     assert!(cancelled.is_err(), "a cancelled build is not built again");
+}
+
+#[test]
+fn a_refit_stops_at_a_failed_rebuild_with_the_nearest_fit_and_at_a_cancel_with_it() {
+    // Each rebuild on `count` stations lies 1 / count off; from 161 stations on, rebuilds fail.
+    let build = |count: usize| -> Result<(usize, f64)> {
+        if count >= 161 {
+            return Err(KernelError::Failed("bridge: sample".into()));
+        }
+        Ok((count, 1.0 / count as f64))
+    };
+    let first = (41, 1.0 / 41.0);
+    assert_eq!(refine(first, 41, false, build).unwrap().0, 81, "the nearest that built");
+    let stop = solidcore_ops::cancel::CancelToken::new();
+    let cancelled = solidcore_ops::cancel::within(&stop, || {
+        refine(first, 41, false, |count| {
+            if count >= 161 {
+                stop.cancel();
+            }
+            build(count)
+        })
+    });
+    assert!(cancelled.is_err(), "a cancelled rebuild is not taken for a failed one");
 }
 
 #[test]

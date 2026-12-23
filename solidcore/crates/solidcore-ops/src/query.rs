@@ -1,12 +1,12 @@
 //! Exact queries on a B-rep record ([`Query`]): points and tangents along its edges, how far a
 //! point is from an edge, where a point lies on its faces and which way they face there, which
-//! face an edge carries on past in a direction, and which faces a ray meets. The record's curves,
-//! surfaces and pcurves are copied into the kernel's evaluation types through `solidcore-convert`
-//! once, when the query is made, and every answer is the kernel's ([`solidcore::eval::query`]);
-//! nothing here computes.
+//! face an edge carries on past in a direction and which holds the most of one, and which faces a
+//! ray meets. The record's curves, surfaces and pcurves are copied into the kernel's evaluation
+//! types through `solidcore-convert` once, when the query is made, and every answer is the
+//! kernel's ([`solidcore::eval::query`]); nothing here computes.
 
 use solidcore::eval::query as k;
-pub use solidcore::eval::query::{AxialExtent, FacePast};
+pub use solidcore::eval::query::{AxialExtent, FaceHolding, FacePast};
 use solidcore_convert::{record_vec3, vec3};
 use solidcore_record::brep::{Brep, Loop, Shell};
 use solidcore_record::Vec3;
@@ -202,6 +202,13 @@ impl<'a> Query<'a> {
     #[must_use]
     pub fn face_past_edge(&self, e: usize, t: f64, leave: Vec3, accept: f64) -> Option<FacePast> {
         self.inner.face_past_edge(e, t, vec3(leave), accept)
+    }
+
+    /// Of the faces edge `e` bounds, the one whose tangent plane at its parameter `t` holds the
+    /// most of the unit direction `dir` ([`k::Query::face_holding`]).
+    #[must_use]
+    pub fn face_holding(&self, e: usize, t: f64, dir: Vec3, accept: f64) -> Option<FaceHolding> {
+        self.inner.face_holding(e, t, vec3(dir), accept)
     }
 
     /// Whether `p` lies on face `f`: within `accept` mm of its surface, and inside its loops or

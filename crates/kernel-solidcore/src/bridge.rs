@@ -393,15 +393,15 @@ impl ChainLine {
 enum Leave {
     /// Along the direction, projected into the tangent plane.
     Along(Vec3),
-    /// Square to the chain in the tangent plane, away from the face: the face carried on past
-    /// its edge.
-    Across,
+    /// Square to the chain in the tangent plane: away from the face where the side says which
+    /// way its loop runs, else on the side the direction points to.
+    Across(Vec3),
 }
 
 /// The face a side of a blend continues from along one chain edge, and whether that face's loop
-/// runs along the edge from its start (`None`: not read, for a side that leaves along a given
-/// direction). Loops run counter-clockwise about the surface's natural normal, so past the edge
-/// lies along the loop × that normal.
+/// runs along the edge from its start (`None`: not read, for a side that leaves on the side of a
+/// direction or along it). Loops run counter-clockwise about the surface's natural normal, so
+/// past the edge lies along the loop × that normal.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Side {
     face: usize,
@@ -437,15 +437,18 @@ fn frames_on(r: &Brep, sides: &[Side], stations: &[Station], line: &ChainLine, l
         let Station { p, edge, .. } = station;
         let section = sections.get(k).copied();
         let along = |n: Vec3, forward: Option<bool>| -> Result<Vec3> {
-            if let Leave::Along(d) = leave {
-                let d = d
-                    .normalized()
-                    .filter(|l| l.is_finite())
-                    .ok_or_else(|| KernelError::Invalid("the leave direction must be a finite vector".into()))?;
-                return (d - n * d.dot(n)).normalized().ok_or_else(|| {
-                    KernelError::Invalid("the leave direction is normal to the support surface: it has no tangent plane there".to_string())
-                });
-            }
+            let towards = match leave {
+                Leave::Along(d) => {
+                    let d = d
+                        .normalized()
+                        .filter(|l| l.is_finite())
+                        .ok_or_else(|| KernelError::Invalid("the leave direction must be a finite vector".into()))?;
+                    return (d - n * d.dot(n)).normalized().ok_or_else(|| {
+                        KernelError::Invalid("the leave direction is normal to the support surface: it has no tangent plane there".to_string())
+                    });
+                }
+                Leave::Across(towards) => towards,
+            };
             let t = line.tangent(station)?;
             if let Some(w) = section.and_then(|(normal, other)| rim_pairing::section_leave(n, normal, t, other)) {
                 return Ok(w);
@@ -454,11 +457,11 @@ fn frames_on(r: &Brep, sides: &[Side], stations: &[Station], line: &ChainLine, l
                 .cross(t)
                 .normalized()
                 .ok_or_else(|| KernelError::Invalid("the chain runs along the support surface's normal: it has no direction across".to_string()))?;
-            match forward {
-                Some(true) => Ok(across * -1.0),
-                Some(false) => Ok(across),
-                None => Err(KernelError::Invalid("a chain edge does not bound its support face".into())),
-            }
+            Ok(match forward {
+                Some(true) => across * -1.0,
+                Some(false) => across,
+                None => rim_pairing::side_towards(across, towards),
+            })
         };
         let mut tried: Vec<usize> = Vec::with_capacity(2);
         let mut refusal: Option<KernelError> = None;
@@ -1197,12 +1200,27 @@ fn boundary_gap(made: &Body, line: &ChainLine, at_end: bool, params: &[f64]) -> 
     Ok(worst)
 }
 
+/// The least part of a side's leave direction its face's tangent plane must hold (the sine of
+/// the direction's angle to the face's normal).
+const HELD: f64 = 0.2;
+
+/// How a side picks the face it continues from along each chain edge.
+#[derive(Clone, Copy, Debug)]
+enum FaceChoice {
+    /// The face carried on past the edge most nearly towards the leave direction; where that face
+    /// holds less than [`HELD`] of it, as [`FaceChoice::Holding`].
+    PastEdge,
+    /// The face whose tangent plane holds the most of the leave direction, left on the side it
+    /// points to.
+    Holding,
+}
+
 /// Which face of `body` the blend continues from along each edge of a chain (one per edge, in
-/// chain order): of the faces each edge bounds, the one carried on past the edge most nearly
-/// towards `leave`. A chain may run along several faces (a tube's rim along the halves of its
-/// wall).
-fn support_faces(r: &Brep, chain: &Chain, leave: Vec3, size: f64) -> Result<Vec<Side>> {
+/// chain order), picked as `choice` says from the faces each edge bounds. A chain may run along
+/// several faces (a tube's rim along the halves of its wall).
+fn support_faces(r: &Brep, chain: &Chain, leave: Vec3, size: f64, choice: FaceChoice) -> Result<Vec<Side>> {
     let query = Query::new(r);
+    let accept = size * 1e-6 + 1e-9;
     let mut out = Vec::with_capacity(chain.len());
     for &(e, _) in chain {
         let edge = r.edges.get(e).ok_or_else(|| KernelError::Invalid("an edge reference".into()))?;
@@ -1210,15 +1228,22 @@ fn support_faces(r: &Brep, chain: &Chain, leave: Vec3, size: f64) -> Result<Vec<
         if query.edge_at(e, mid).is_none() {
             return Err(KernelError::Failed("bridge: an edge has no point".into()));
         }
-        let past = query
-            .face_past_edge(e, mid, leave, size * 1e-6 + 1e-9)
-            .ok_or_else(|| KernelError::Invalid("no face of the body holds a picked edge".into()))?;
-        if past.held < 0.2 {
+        let past = match choice {
+            FaceChoice::PastEdge => query.face_past_edge(e, mid, leave, accept).filter(|p| p.held >= HELD),
+            FaceChoice::Holding => None,
+        };
+        if let Some(past) = past {
+            out.push(Side { face: past.face, forward: Some(past.forward) });
+            continue;
+        }
+        let holding =
+            query.face_holding(e, mid, leave, accept).ok_or_else(|| KernelError::Invalid("no face of the body holds a picked edge".into()))?;
+        if holding.held < HELD {
             return Err(KernelError::Invalid(
                 "the direction towards the other boundary lies in no face at the picked edges: give `align` points to leave by".into(),
             ));
         }
-        out.push(Side { face: past.face, forward: Some(past.forward) });
+        out.push(Side { face: holding.face, forward: None });
     }
     Ok(out)
 }
@@ -1306,17 +1331,19 @@ fn open_backwards(a: &[Station], line: &ChainLine, seam: Option<Vec3>) -> Result
 /// Points along each open chain for pairing its stations, in the order the chain runs.
 const PAIRING_SAMPLES: usize = 2049;
 /// A blend surface between two picked edge chains of two bodies: the surfaces the blend leaves
-/// and arrives at are the faces the chains bound (along each edge, the best-facing one), and each
-/// side repeats that surface up to its requested continuity. Each side leaves its face square to
-/// the chain, on the side towards the other chain, so the blend carries the face on past its edge
-/// and its ends meet faces that run square to the chains without a corner. Two open chains pair
-/// their stations square across a spine that leans to the chain turning faster (`rim_pairing::square_pairing`), end to end,
+/// and arrives at are the faces the chains bound (along each edge, the one carried on past it
+/// towards the other chain, [`FaceChoice::PastEdge`]), and each side repeats that surface up to
+/// its requested continuity. Each side leaves its face square to the chain, on the side towards
+/// the other chain, so the blend carries the face on past its edge and its ends meet faces that
+/// run square to the chains without a corner. Two open chains pair their stations square across a
+/// spine that leans to the chain turning faster (`rim_pairing::square_pairing`), end to end,
 /// unless `align` leans them; each side of such a station leaves its face within the plane square
-/// to that spine (`rim_pairing::section_leave`), so a cross-section paired square lies in one plane, and
-/// through a bend the cross-sections turn as a fan. A square-paired blend that fails to build, or
-/// fails SMLib's check (a fan can fold its control net), gives way to even stations where those
-/// pass it (`square_or_even`). Two closed chains blend station to
-/// station from their seams — `seam` (a point on each chain) when given, otherwise the pairing
+/// to that spine (`rim_pairing::section_leave`), so a cross-section paired square lies in one
+/// plane, and through a bend the cross-sections turn as a fan. The blend kept is the first of
+/// these fits that builds and passes SMLib's check (`first_passing`; a fan can fold its control
+/// net): the square-paired one, the one at even stations, and the one at `samples` even stations
+/// from the faces holding the most of each leave direction ([`FaceChoice::Holding`]). Two closed
+/// chains blend station to station from their seams — `seam` (a point on each chain) when given, otherwise the pairing
 /// that keeps the blend from twisting; a closed chain does not blend to an open one.
 /// `align` sets the direction each side leaves in instead (points in world space, projected into
 /// the face); `crown` how full each side is; `stitch` sews the blend to its two bodies where their
@@ -1324,8 +1351,8 @@ const PAIRING_SAMPLES: usize = 2049;
 /// boundaries to the input chains. A blend whose boundary strays more than [`BLEND_FIT`] from its
 /// chains at `samples` even stations is rebuilt on more, up to [`MAX_REFINED_STATIONS`]: between
 /// chains paired square they bunch where the chains or their faces turn and thin out gradually
-/// either side (`station_fractions`), with one on every joint between a chain's edges, where the face may change how it bends
-/// (`with_breaks`).
+/// either side (`station_fractions`), with one on every joint between a chain's edges, where the
+/// face may change how it bends (`with_breaks`).
 #[allow(clippy::too_many_arguments)]
 pub fn blend_between(
     a: &Body,
@@ -1360,10 +1387,10 @@ pub fn blend_between(
             (mid_a - mid_b).normalized().ok_or_else(|| KernelError::Invalid("the two boundaries coincide: there is nothing to blend".into()))?,
         ),
     };
-    let sides_a = support_faces(record_a, &chain_a, leave_a, a.size())?;
-    let sides_b = support_faces(record_b, &chain_b, leave_b, b.size())?;
+    let sides_a = support_faces(record_a, &chain_a, leave_a, a.size(), FaceChoice::PastEdge)?;
+    let sides_b = support_faces(record_b, &chain_b, leave_b, b.size(), FaceChoice::PastEdge)?;
     let (start_a, backwards_a) = seam.map_or((0.0, false), |[p, _]| line_a.start_at_seam(p));
-    let leave = |direction: Vec3| if align.is_some() { Leave::Along(direction) } else { Leave::Across };
+    let leave = |direction: Vec3| if align.is_some() { Leave::Along(direction) } else { Leave::Across(direction) };
     let seam_b = seam.map(|[_, q]| q);
     // Two open chains blended square to their edges pair square across; `align` leans the pairs.
     let pairing = if line_a.closed || align.is_some() {
@@ -1384,7 +1411,7 @@ pub fn blend_between(
         Ok(Some((a, b, spine)))
     };
     // Stations not paired square are even.
-    let build = |params: &[f64], breaks: &[usize], square: bool| -> Result<(Body, f64)> {
+    let build = |params: &[f64], breaks: &[usize], square: bool, (sides_a, sides_b): (&[Side], &[Side])| -> Result<(Body, f64)> {
         let (stations_a, stations_b, spine, params, breaks) = match if square { paired(params)? } else { None } {
             Some((a, b, spine)) => (a, b, spine, params.to_vec(), breaks),
             None => {
@@ -1396,8 +1423,8 @@ pub fn blend_between(
         let sections = |sign: f64| -> Vec<(Vec3, Vec3)> {
             spine.iter().zip(stations_a.iter().zip(&stations_b)).map(|(s, (p, q))| (*s, (q.p - p.p) * sign)).collect()
         };
-        let frames_a = frames_on(record_a, &sides_a, &stations_a, &line_a, leave(leave_a), &sections(1.0))?;
-        let frames_b = frames_on(record_b, &sides_b, &stations_b, &line_b, leave(leave_b), &sections(-1.0))?;
+        let frames_a = frames_on(record_a, sides_a, &stations_a, &line_a, leave(leave_a), &sections(1.0))?;
+        let frames_b = frames_on(record_b, sides_b, &stations_b, &line_b, leave(leave_b), &sections(-1.0))?;
         let made = bridge_round(&frames_a, &frames_b, orders, crown, line_a.closed, &params, breaks)?;
         let gap = boundary_gap(&made, &line_a, false, &params)?.max(boundary_gap(&made, &line_b, true, &params)?);
         Ok((made, gap))
@@ -1405,51 +1432,44 @@ pub fn blend_between(
     // Detail finer than the stations' spacing (a short step in a long chain) is cut across
     // between them: rebuilt on more stations while that brings the boundary nearer.
     let fit = |square: bool| -> Result<(Body, f64)> {
-        let mut count = samples;
-        let (mut made, mut gap) = build(&even(count), &[], square)?;
-        if gap > BLEND_FIT {
-            // Between chains paired square: how far both chains and their faces turn in equal steps
-            // of the pairing, read at partner stations, and where a chain passes from one edge to the
-            // next, where its bend may change at once.
-            let placing = match (&pairing, if square { paired(&even(TURN_INTERVALS + 1)).ok().flatten() } else { None }) {
-                (Some((pairing, backwards_b)), Some((at_a, at_b, _))) => {
-                    let turn_a = turning(record_a, &sides_a, &line_a, &at_a, leave(leave_a));
-                    let turn_b = turning(record_b, &sides_b, &line_b, &at_b, leave(leave_b));
-                    let joints = line_a
-                        .joints(backwards_a)
-                        .into_iter()
-                        .filter_map(|f| pairing.measure_at(0, f))
-                        .chain(line_b.joints(*backwards_b).into_iter().filter_map(|f| pairing.measure_at(1, f)))
-                        .collect::<Vec<f64>>();
-                    Some((turn_a.iter().zip(&turn_b).map(|(x, y)| x + y).collect::<Vec<f64>>(), joints))
-                }
-                _ => None,
-            };
-            let spacing = |count: usize| {
-                placing.as_ref().map_or_else(|| (even(count), Vec::new()), |(turn, joints)| with_breaks(&station_fractions(turn, count), joints))
-            };
-            if placing.is_some() {
-                let (params, breaks) = spacing(count);
-                if let Ok((placed, placed_gap)) = build(&params, &breaks, square)
-                    && placed_gap < gap
-                {
-                    (made, gap) = (placed, placed_gap);
-                }
-            }
-            while gap > BLEND_FIT && count < MAX_REFINED_STATIONS {
-                count = (2 * count - 1).min(MAX_REFINED_STATIONS);
-                let (params, breaks) = spacing(count);
-                let Ok((finer, finer_gap)) = build(&params, &breaks, square) else { break };
-                if finer_gap >= gap {
-                    break;
-                }
-                (made, gap) = (finer, finer_gap);
-            }
+        let first = build(&even(samples), &[], square, (&sides_a, &sides_b))?;
+        if first.1 <= BLEND_FIT {
+            return Ok(first);
         }
-        Ok((made, gap))
+        // Between chains paired square: how far both chains and their faces turn in equal steps
+        // of the pairing, read at partner stations, and where a chain passes from one edge to the
+        // next, where its bend may change at once.
+        let placing = match (&pairing, if square { paired(&even(TURN_INTERVALS + 1)).ok().flatten() } else { None }) {
+            (Some((pairing, backwards_b)), Some((at_a, at_b, _))) => {
+                let turn_a = turning(record_a, &sides_a, &line_a, &at_a, leave(leave_a));
+                let turn_b = turning(record_b, &sides_b, &line_b, &at_b, leave(leave_b));
+                let joints = line_a
+                    .joints(backwards_a)
+                    .into_iter()
+                    .filter_map(|f| pairing.measure_at(0, f))
+                    .chain(line_b.joints(*backwards_b).into_iter().filter_map(|f| pairing.measure_at(1, f)))
+                    .collect::<Vec<f64>>();
+                Some((turn_a.iter().zip(&turn_b).map(|(x, y)| x + y).collect::<Vec<f64>>(), joints))
+            }
+            _ => None,
+        };
+        refine(first, samples, placing.is_some(), |count| {
+            let (params, breaks) =
+                placing.as_ref().map_or_else(|| (even(count), Vec::new()), |(turn, joints)| with_breaks(&station_fractions(turn, count), joints));
+            build(&params, &breaks, square, (&sides_a, &sides_b))
+        })
+    };
+    // The faces each side's tangent plane holds the most of its leave direction in, left on that
+    // side, at `samples` even stations.
+    let holding = || -> Result<(Body, f64)> {
+        let sides_a = support_faces(record_a, &chain_a, leave_a, a.size(), FaceChoice::Holding)?;
+        let sides_b = support_faces(record_b, &chain_b, leave_b, b.size(), FaceChoice::Holding)?;
+        build(&even(samples), &[], false, (&sides_a, &sides_b))
     };
     let fails_check = |(made, _): &(Body, f64)| -> Result<bool> { Ok(matches!(crate::validation::failing_check(made)?, crate::Checked::Failed(_))) };
-    let (made, gap) = if pairing.is_some() { square_or_even(fit(true), || fit(false), fails_check)? } else { fit(false)? };
+    let (square, spread) = (|| fit(true), || fit(false));
+    let fits: Vec<&dyn Fn() -> Result<(Body, f64)>> = if pairing.is_some() { vec![&square, &spread, &holding] } else { vec![&spread, &holding] };
+    let (made, gap) = first_passing(&fits, fails_check)?;
     // The blend's face is new to the operation over `[a, b]`.
     let blend = crate::surfaces::all_new(made, &[a, b])?;
     if !stitch {
@@ -1460,24 +1480,58 @@ pub fn blend_between(
     Ok((out, gap))
 }
 
-/// The fit a blend keeps: the square-paired one, unless it fails to build or fails SMLib's check
-/// (`fails`), which Stitch runs on what it sews. Then the even fit blends had before the square
-/// pairing, unless that one fails the check too, where the square fit stays. A cancelled build
-/// is not built again.
-fn square_or_even<T>(square: Result<T>, even: impl FnOnce() -> Result<T>, fails: impl Fn(&T) -> Result<bool>) -> Result<T> {
-    let square = match square {
-        Ok(made) => made,
-        Err(e) if solidcore_ops::cancel::is_cancelled() => return Err(e),
-        Err(_) => return even(),
+/// A fit whose boundary strays more than [`BLEND_FIT`] from its chains (`first`, built on
+/// `samples` stations, with that distance), rebuilt by `build` on more stations while that brings
+/// its boundary nearer, up to [`MAX_REFINED_STATIONS`]. With `placed`, `build` places stations by
+/// where the chains turn, so it builds on `samples` first. A rebuild that fails ends this with the
+/// nearest fit so far; a cancelled one, with its cancellation.
+fn refine<T>(first: (T, f64), samples: usize, placed: bool, build: impl Fn(usize) -> Result<(T, f64)>) -> Result<(T, f64)> {
+    let built = |count: usize| -> Result<Option<(T, f64)>> {
+        match build(count) {
+            Ok(made) => Ok(Some(made)),
+            Err(e) if solidcore_ops::cancel::is_cancelled() => Err(e),
+            Err(_) => Ok(None),
+        }
     };
-    if !fails(&square)? {
-        return Ok(square);
+    let (mut made, mut gap) = first;
+    let mut count = samples;
+    if placed
+        && let Some((placed, placed_gap)) = built(count)?
+        && placed_gap < gap
+    {
+        (made, gap) = (placed, placed_gap);
     }
-    match even() {
-        Ok(made) if !fails(&made)? => Ok(made),
-        Err(e) if solidcore_ops::cancel::is_cancelled() => Err(e),
-        _ => Ok(square),
+    while gap > BLEND_FIT && count < MAX_REFINED_STATIONS {
+        count = (2 * count - 1).min(MAX_REFINED_STATIONS);
+        let Some((finer, finer_gap)) = built(count)? else { break };
+        if finer_gap >= gap {
+            break;
+        }
+        (made, gap) = (finer, finer_gap);
     }
+    Ok((made, gap))
+}
+
+/// The fit a blend keeps: the first of `fits` that builds and passes SMLib's check (`fails`),
+/// which Stitch runs on what it sews; where none passes, the first that builds; where none
+/// builds, the first one's refusal. A cancelled build is not built again.
+fn first_passing<T>(fits: &[&dyn Fn() -> Result<T>], fails: impl Fn(&T) -> Result<bool>) -> Result<T> {
+    let (mut kept, mut refusal) = (None, None);
+    for fit in fits {
+        match fit() {
+            Ok(made) if !fails(&made)? => return Ok(made),
+            Ok(made) => {
+                if kept.is_none() {
+                    kept = Some(made);
+                }
+            }
+            Err(e) if solidcore_ops::cancel::is_cancelled() => return Err(e),
+            Err(e) => {
+                refusal.get_or_insert(e);
+            }
+        }
+    }
+    kept.ok_or_else(|| refusal.unwrap_or_else(|| KernelError::Failed("bridge: no fit to build".into())))
 }
 
 #[cfg(test)]

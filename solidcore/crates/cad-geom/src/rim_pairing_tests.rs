@@ -7,7 +7,7 @@ use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
 use cad_values::Vec3;
 
 use crate::det::DetMath as _;
-use crate::rim_pairing::{section_leave, square_pairing, turning};
+use crate::rim_pairing::{section_leave, side_towards, square_pairing, turning};
 use crate::vec_geom::Vec3Geom as _;
 
 /// `count` fractions evenly from 0 to 1.
@@ -257,6 +257,14 @@ fn a_section_leaves_both_faces_within_its_plane() {
         section_leave(nb, shallow, tb, chord).is_none(),
         "a plane 17 degrees off the chain leaves square to it"
     );
+}
+
+#[test]
+fn a_direction_turns_to_the_side_another_points_to() {
+    let w = Vec3::new(0.0, 1.0, 0.0);
+    assert_eq!(side_towards(w, Vec3::new(1.0, 2.0, 0.0)), w);
+    assert_eq!(side_towards(w, Vec3::new(1.0, -0.5, 3.0)), w * -1.0);
+    assert_eq!(side_towards(w, Vec3::new(1.0, 0.0, 0.0)), w, "square to it");
 }
 
 #[test]
