@@ -38,10 +38,17 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "already in that component"));
     }
     let moved: Vec<Feature> = s.doc.features.iter().filter(|f| moving.contains(&f.id)).cloned().collect();
-    // One placement each: a component placed twice has no single frame to keep the geometry in.
-    let placements = |c: u64| s.doc.occurrences.iter().filter(|o| o.component == c).count();
+    // One frame: inside the lowest component that holds both, the source and the target are each
+    // placed once, so every placement of that component shows them together. Two parts of a
+    // subassembly placed twice move between each other; a component shown twice where the
+    // other is shown once (its own occurrences or an ancestor's) has no single frame to keep the
+    // geometry in.
     let sources: BTreeSet<u64> = moved.iter().map(|f| f.component).collect();
-    if sources.iter().chain([&dest]).any(|c| *c != 0 && placements(*c) > 1) {
+    let one_frame = |source: u64| {
+        let shared = s.doc.common_ancestor(source, dest);
+        [source, dest].into_iter().all(|c| placements_inside(&s.doc, c, shared).is_some_and(|n| n <= 1))
+    };
+    if !sources.iter().all(|c| one_frame(*c)) {
         return Err(bad(cmd, "a component placed more than once can't take part in this move"));
     }
     if moved.iter().any(|f| matches!(f.kind, FeatureKind::BodyTransfer { .. })) {
@@ -175,6 +182,22 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Attached sketches and embossed faces carry the placement of the body they sit on and of
     // the component they were authored in: those that moved are rewritten, nothing else changes.
+    // A copied body picked at a placement of the component it leaves is picked at the target's
+    // placement in the same frame now: the part of the path down to the component that holds
+    // both stays (which copy of a subassembly placed twice), the part below it is the target's.
+    // Gives the (body, old placement, new placement) triples it changed.
+    let carry_picked_placements = |bodies: &[solidcraft_doc::BodyName], placements: &mut [Vec<u64>]| {
+        let mut carried = Vec::new();
+        for (body, path) in bodies.iter().zip(placements.iter_mut()) {
+            let Some(from) = origins.get(body.as_ref()).filter(|origin| moving.contains(*origin)).and_then(|origin| s.doc.feature(*origin)) else {
+                continue;
+            };
+            if let Some(new_path) = carried_path(&s.doc, path, from.component, dest) {
+                carried.push((body.as_ref().to_string(), std::mem::replace(path, new_path.clone()), new_path));
+            }
+        }
+        carried
+    };
     for f in &mut doc.features {
         let authored_here = moving.contains(&f.id);
         let rewrite = |body: &str, path: &mut Vec<u64>, author_path: &mut Vec<u64>| {
@@ -226,6 +249,30 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                 }
             }
+            // A body pattern or mirror copies each body where the placement it was picked at
+            // shows it. A moved body is shown by the target component's placement now (the move
+            // keeps it in place in the world), so the copies stay the same (#33878). A body picked
+            // through the second placement of a subassembly that holds both components follows
+            // to the target in that same placement. A path that does not lead to the component
+            // the body leaves is left as it was, and evaluation refuses the move if it no longer
+            // shows the body. A pattern's excluded copies name their body by the same placement,
+            // so they follow it.
+            FeatureKind::Pattern { bodies, placements, pattern, .. } => {
+                let carried = carry_picked_placements(bodies, placements);
+                let (solidcraft_doc::PatternKind::Rectangular { skip_members, .. }
+                | solidcraft_doc::PatternKind::Circular { skip_members, .. }
+                | solidcraft_doc::PatternKind::Path { skip_members, .. }) = pattern;
+                for member in skip_members {
+                    if let solidcraft_doc::PatternMemberKey::Stable(solidcraft_doc::PatternMemberIdentity::Body { body, path }) = &mut member.2
+                        && let Some((_, _, new_path)) = carried.iter().find(|(b, old, _)| b == body.as_ref() && old == path)
+                    {
+                        *path = new_path.clone();
+                    }
+                }
+            }
+            FeatureKind::Mirror { bodies, placements, .. } => {
+                carry_picked_placements(bodies, placements);
+            }
             FeatureKind::Emboss { face: Some(face), .. } => {
                 let body = face.body.as_ref().to_string();
                 rewrite(&body, &mut face.path, &mut face.author_path);
@@ -269,6 +316,48 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
     s.accept_computed(scratch)?;
     let names: Vec<&str> = moved.iter().map(|f| f.name.as_str()).collect();
     Ok(json!({"moved": names, "component": dest, "bodies": moved_bodies}))
+}
+
+/// How many placements show `component` inside `ancestor` (`1` for the ancestor itself). `None`
+/// when one of them does not go through `ancestor` (the world shows the component elsewhere too)
+/// or the assembly is too deep or too large to walk.
+fn placements_inside(doc: &solidcraft_doc::Document, component: u64, ancestor: u64) -> Option<usize> {
+    let (mut count, mut visited) = (0, 0);
+    let mut pending = vec![(component, 0)];
+    while let Some((c, depth)) = pending.pop() {
+        if c == ancestor {
+            count += 1;
+            continue;
+        }
+        if c == 0 || depth > solidcraft_doc::MAX_PLACEMENT_DEPTH {
+            return None;
+        }
+        for o in doc.occurrences.iter().filter(|o| o.component == c) {
+            visited += 1;
+            if visited > solidcraft_doc::MAX_PLACEMENTS {
+                return None;
+            }
+            pending.push((o.parent, depth + 1));
+        }
+    }
+    Some(count)
+}
+
+/// A placement `path` (from the root) of `from`, moved to `dest`: the part of it down to the
+/// component that holds both is kept, the part below it becomes `dest`'s. `None` when `path`
+/// does not place `from` that way. Both are placed once inside that component (the move checks
+/// it first), so each has one path below it.
+fn carried_path(doc: &solidcraft_doc::Document, path: &[u64], from: u64, dest: u64) -> Option<Vec<u64>> {
+    let shared = doc.common_ancestor(from, dest);
+    let base = doc.first_path(shared);
+    let (from_path, dest_path) = (doc.first_path(from), doc.first_path(dest));
+    let from_below = from_path.strip_prefix(base.as_slice())?;
+    let dest_below = dest_path.strip_prefix(base.as_slice())?;
+    let above = path.strip_suffix(from_below)?;
+    if doc.stored_path_placement(above)?.0 != shared || doc.stored_path_placement(path)?.0 != from {
+        return None;
+    }
+    Some([above, dest_below].concat())
 }
 
 impl Session {

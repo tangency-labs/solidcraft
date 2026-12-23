@@ -522,6 +522,42 @@ fn the_solid_of_two_cylinders_joined_by_a_blend_shells() {
     assert_eq!((grown.face_count(), grown.edge_count(), grown.vertex_count()), (5, 7, 4), "outward");
 }
 
+/// A block whose top outline has a 0.019 mm edge between two long ones (#35276): picking the two
+/// long edges only is refused with the two picks named, the gap measured and the edge between
+/// them pointed out; picking that edge too chains all three.
+#[test]
+fn picked_edges_that_stop_short_name_the_gap_and_the_edge_between() {
+    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+    let pts = [(0.0, 0.0), (40.0, 0.0), (40.0, 10.0), (20.019, 12.0), (20.0, 12.0), (0.0, 10.0)].map(|(x, y)| Vec2::new(x, y));
+    let block = crate::extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&pts), holes: vec![] }], 0.0, 5.0).unwrap().remove(0);
+    let (left, right, tiny) = (Vec3::new(10.0, 11.0, 5.0), Vec3::new(30.0095, 11.0, 5.0), Vec3::new(20.0095, 12.0, 5.0));
+    let Err(e) = chain(&block, &[left, right]) else { panic!("two edges 0.019 mm apart were chained") };
+    assert_eq!(
+        e.to_string(),
+        "invalid input: the picked edges do not run on from one another: picked edges 1 and 2 (numbered from 1 in the order picked) end 0.019 mm apart; the body's edge between them is not picked: pick it too to join them"
+    );
+    // The pick numbers follow the order picked, the first pick of an edge given twice included.
+    let Err(e) = chain(&block, &[right, right, left]) else { panic!("picks that do not run on were chained") };
+    assert!(e.to_string().contains("picked edges 1 and 3 (numbered from 1 in the order picked) end 0.019 mm apart"), "{e}");
+    assert_eq!(chain(&block, &[left, tiny, right]).unwrap().len(), 3);
+}
+
+/// Three picked edges that meet at one corner of a cube fork there: two run on through the corner
+/// and the third starts at it. That is not a gap: no two of them end apart, and the refusal names
+/// the third pick, not a distance.
+#[test]
+fn a_picked_edge_starting_at_a_corner_the_others_pass_through_is_named_as_a_fork() {
+    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+    let pts = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)].map(|(x, y)| Vec2::new(x, y));
+    let cube = crate::extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&pts), holes: vec![] }], 0.0, 10.0).unwrap().remove(0);
+    let (along_x, along_y, upright) = (Vec3::new(5.0, 0.0, 10.0), Vec3::new(0.0, 5.0, 10.0), Vec3::new(0.0, 0.0, 5.0));
+    let Err(e) = chain(&cube, &[along_x, along_y, upright]) else { panic!("three edges at one corner were chained") };
+    assert_eq!(
+        e.to_string(),
+        "invalid input: the picked edges do not run on from one another: picked edge 3 (numbered from 1 in the order picked) forks off at a corner where two of the others already meet"
+    );
+}
+
 #[test]
 fn closed_chain_line_keeps_last_edge_parameter_at_seam() {
     // 1. ChainLine::of stores the last edge's own end parameter on the closing sample.
