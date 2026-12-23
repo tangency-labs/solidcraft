@@ -234,6 +234,13 @@ pub struct Resolved {
     /// The piece of its source each wire comes from ([`solidcraft_sketch::Wire::source`]), one per
     /// wire; empty where each comes from the source itself.
     pub wire_sources: Vec<String>,
+    /// Of an offset curve: the name of the piece picked, which `wire_sources` leaves empty (as they
+    /// name one that is not the pick), so that another pick finds the curves this one had
+    /// ([`repicked_offset`]). Computed metadata only.
+    pub picked_piece: String,
+    /// Why the geometry is less than what was asked for though it was made (an offset curve that
+    /// could not be carried on): said with the sketch each time the link is read.
+    pub notes: Vec<String>,
     pub source: LinkSource,
     /// The reference was not exactly where it was and was re-found on the nearest geometry.
     pub moved: bool,
@@ -261,6 +268,8 @@ impl Default for Resolved {
             wires: Vec::new(),
             exact: Vec::new(),
             wire_sources: Vec::new(),
+            picked_piece: String::new(),
+            notes: Vec::new(),
             source: LinkSource::Body { body: String::new() },
             moved: false,
             face_index: None,
@@ -663,7 +672,10 @@ fn resolved_bytes(value: &Resolved) -> usize {
     let names = |list: &Vec<String>| {
         list.capacity().saturating_mul(std::mem::size_of::<String>()).saturating_add(list.iter().map(String::capacity).sum::<usize>())
     };
-    let edge_names = names(&value.edge_names).saturating_add(names(&value.wire_sources));
+    let edge_names = names(&value.edge_names)
+        .saturating_add(names(&value.wire_sources))
+        .saturating_add(names(&value.notes))
+        .saturating_add(value.picked_piece.capacity());
     geom.saturating_add(wires).saturating_add(exact).saturating_add(edge_names)
 }
 
@@ -1032,6 +1044,8 @@ fn resolve_uncached(
     let mut wires: Vec<Vec<Vec3>> = Vec::new();
     let mut exact: Vec<Vec<WireCurve>> = Vec::new();
     let mut wire_sources: Vec<String> = Vec::new();
+    let mut picked_piece = String::new();
+    let mut notes: Vec<String> = Vec::new();
     let geom = match src {
         LinkSource::Edge { body, at } => {
             let (bi, mesh) = body_mesh(st, body, *at)?;
@@ -1310,6 +1324,8 @@ fn resolve_uncached(
             let (found, size, offset) = face_offset(st, src)?;
             // Ids go by the piece of the source a curve comes from, then by place.
             let pieces = offset_piece_names(st, &found, &offset.pieces);
+            picked_piece = offset_piece_name(st, &found, offset.picked).unwrap_or_else(|| format!("{:?}", offset.picked));
+            notes = offset.warnings;
             source = found;
             (wires, exact, wire_sources) = offset_wires(offset.curves, &pieces, size * 1e-6)?;
             Vec::new()
@@ -1398,6 +1414,8 @@ fn resolve_uncached(
         wires,
         exact,
         wire_sources,
+        picked_piece,
+        notes,
         source,
         moved,
         face_index,
@@ -1757,22 +1775,50 @@ fn offset_piece_names(st: &ModelState, found: &LinkSource, pieces: &[crate::kern
             runs_on.push(*p);
         }
     }
-    let body = match found {
-        LinkSource::FaceOffset { body, .. } => st.body(body),
-        _ => None,
-    };
     let name = |p: &OffsetPiece| {
-        let name = match *p {
-            OffsetPiece::Picked => return String::new(),
-            OffsetPiece::Edge(e) => body.and_then(|b| crate::naming::edge_name_index(b).names.get(e).cloned()),
-            OffsetPiece::Face(f) => body.and_then(|b| crate::naming::face_names(b).get(f).cloned()),
-        };
-        name.filter(|n| !n.is_empty()).unwrap_or_else(|| {
+        if *p == OffsetPiece::Picked {
+            return String::new();
+        }
+        offset_piece_name(st, found, *p).unwrap_or_else(|| {
             let place = runs_on.iter().position(|q| q == p).unwrap_or_default();
             format!("#{place}/{}", runs_on.len())
         })
     };
     pieces.iter().map(name).collect()
+}
+
+/// The persistent name of the edge or face `piece` is, of the body `found` (a
+/// [`LinkSource::FaceOffset`]) is on.
+fn offset_piece_name(st: &ModelState, found: &LinkSource, piece: crate::kernel::OffsetPiece) -> Option<String> {
+    use crate::kernel::OffsetPiece;
+    let LinkSource::FaceOffset { body, .. } = found else { return None };
+    let body = st.body(body)?;
+    let name = match piece {
+        OffsetPiece::Picked => None,
+        OffsetPiece::Edge(e) => crate::naming::edge_name_index(body).names.get(e).cloned(),
+        OffsetPiece::Face(f) => crate::naming::face_names(body).get(f).cloned(),
+    };
+    name.filter(|n| !n.is_empty())
+}
+
+/// What an edit that gives an offset curve's link the source of `now` picks anew: the names of the
+/// piece picked before and the one picked now ([`Resolved::picked_piece`]), for
+/// [`Sketch::set_link_wires_repicked`]. `was` is the link's old source read in the same model
+/// (none where it no longer reads). `None` where the pick is the same (only the distance, the
+/// tolerance or the side changes), and for any other link.
+pub fn repicked_offset<'a>(was: Option<&'a Resolved>, now: &'a Resolved) -> Option<[&'a str; 2]> {
+    let curve = |r: &'a Resolved| match &r.source {
+        LinkSource::FaceOffset { from, .. } => match from.as_ref() {
+            LinkSource::SketchCurve { sketch, curve } => Some((*sketch, curve.as_str())),
+            _ => None,
+        },
+        _ => None,
+    };
+    if !matches!(now.source, LinkSource::FaceOffset { .. }) {
+        return None;
+    }
+    let same = was.is_some_and(|was| was.picked_piece == now.picked_piece && curve(was) == curve(now));
+    (!same).then(|| [was.map_or("", |was| was.picked_piece.as_str()), now.picked_piece.as_str()])
 }
 
 /// A wire being joined: its points, its exact curves and the piece of its source it comes from
@@ -3118,6 +3164,8 @@ pub fn resolve_face_indices(
         wires,
         exact,
         wire_sources: Vec::new(),
+        picked_piece: String::new(),
+        notes: Vec::new(),
         source: LinkSource::Face { body: body.name.clone(), at: point },
         moved: false,
         face_index: if indices.len() == 1 { indices.first().copied() } else { None },
@@ -3139,6 +3187,29 @@ fn section_mesh_warning(faces: usize, source: &LinkSource, doc: &Document) -> Op
             source.describe_with(&|id| doc.feature_label(id))
         )
     })
+}
+
+/// The ids of a link's 3D curves, in their order.
+fn wire_ids(sk: &Sketch, link: &str) -> Vec<String> {
+    sk.link_wires(link).into_iter().filter_map(|i| sk.wires.get(i)).map(|w| w.id.clone()).collect()
+}
+
+/// What an offset curve read again as `r` no longer gives: the 3D curves the link had (`before`)
+/// and has no more (`now`), and why the offset does not run on where carrying it on failed, as
+/// the command that makes one says.
+fn offset_shortfall(before: &[String], now: &[String], r: &Resolved, doc: &Document) -> Vec<String> {
+    /// The most curves named; the rest are counted.
+    const NAMED: usize = 5;
+    let of = r.source.describe_with(&|id| doc.feature_label(id));
+    let now: std::collections::BTreeSet<&String> = now.iter().collect();
+    let gone: Vec<&str> = before.iter().filter(|w| !now.contains(w)).map(String::as_str).collect();
+    let lost = (!gone.is_empty()).then(|| {
+        let more = gone.len().saturating_sub(NAMED);
+        let named = gone.iter().take(NAMED).copied().collect::<Vec<_>>().join(", ");
+        let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+        format!("{of} no longer gives the 3D curve{} {named}{more}", if gone.len() == 1 { "" } else { "s" })
+    });
+    lost.into_iter().chain(r.notes.iter().map(|note| format!("{of}: {note}"))).collect()
 }
 
 /// Whether nothing outside sketch `id` names its curves: every feature built from it takes the
@@ -3915,6 +3986,7 @@ pub(crate) fn refresh_sketch_links_with(
                         sk.update_link_detail(&l.id, &geom)
                     }
                 };
+                let wires_before = wire_ids(sk, &l.id);
                 // An attached face whose fresh outline cannot be matched to the link's (#9001's checks
                 // find its loops too changed to tell apart) is still the face its anchor finds.
                 let before = (l.auto_face && anchor.is_some()).then(|| sk.clone());
@@ -3958,6 +4030,9 @@ pub(crate) fn refresh_sketch_links_with(
                 match updated {
                     Ok(update) => {
                         warn.extend(section_mesh_warning(r.section_mesh_faces, &l.source, doc));
+                        if matches!(r.source, LinkSource::FaceOffset { .. }) {
+                            warn.extend(offset_shortfall(&wires_before, &wire_ids(sk, &l.id), &r, doc));
+                        }
                         if let Some(m) = &motion {
                             for i in sk.link_points(&l.id) {
                                 if let Some(p) = sk.points.get_mut(i) {
@@ -7900,5 +7975,51 @@ mod offset_wires_tests {
         let (wires, _, sources) = offset_wires(on, &names(&["C"]), 1e-9).unwrap();
         assert_eq!(spans(&wires), [[6.0, 9.0], [-5.0, 5.0], [20.0, 30.0]]);
         assert_eq!(sources, ["", "", "C"]);
+    }
+
+    /// An offset curve read again that lacks some of the 3D curves its link had, and that could not
+    /// be carried on, says both: the curves that went by id, past five of them counted. One with
+    /// all it had and nothing to say warns of nothing.
+    #[test]
+    fn an_offset_curve_read_again_says_what_it_no_longer_gives() {
+        let doc = Document::new("shortfall");
+        let ids = |n: usize| (1..=n).map(|k| format!("w{k}")).collect::<Vec<_>>();
+        let source = LinkSource::FaceOffset {
+            body: "B".into(),
+            at: Vec3::ZERO,
+            from: Box::new(LinkSource::Edge { body: "B".into(), at: Vec3::ZERO }),
+            distance: 2.0,
+            tolerance: None,
+            flip: false,
+        };
+        let of = source.describe_with(&|_| String::new());
+        let r = |notes: &[&str]| Resolved { source: source.clone(), notes: notes.iter().map(ToString::to_string).collect(), ..Default::default() };
+        assert!(offset_shortfall(&ids(3), &ids(4), &r(&[]), &doc).is_empty());
+        let said = offset_shortfall(&ids(2), &ids(1), &r(&["it folds"]), &doc);
+        assert_eq!(said, [format!("{of} no longer gives the 3D curve w2"), format!("{of}: it folds")]);
+        let said = offset_shortfall(&ids(8), &ids(1), &r(&[]), &doc);
+        assert_eq!(said, [format!("{of} no longer gives the 3D curves w2, w3, w4, w5, w6 and 2 more")]);
+    }
+
+    /// The pick an edit changes: another edge, another face, another curve on the same face, or any
+    /// pick where the old one no longer reads. Not the distance, and not another kind of link.
+    #[test]
+    fn an_offset_curves_pick_is_new_where_its_piece_or_its_curve_is() {
+        let offset = |from: LinkSource, distance: f64, piece: &str| Resolved {
+            source: LinkSource::FaceOffset { body: "B".into(), at: Vec3::ZERO, from: Box::new(from), distance, tolerance: None, flip: false },
+            picked_piece: piece.into(),
+            ..Default::default()
+        };
+        let edge = || LinkSource::Edge { body: "B".into(), at: Vec3::ZERO };
+        let curve = |c: &str| LinkSource::SketchCurve { sketch: 1, curve: c.into() };
+        let old = offset(edge(), 2.0, "E1");
+        assert_eq!(repicked_offset(Some(&old), &offset(edge(), 3.0, "E1")), None);
+        assert_eq!(repicked_offset(Some(&old), &offset(edge(), 2.0, "E2")), Some(["E1", "E2"]));
+        assert_eq!(repicked_offset(None, &old), Some(["", "E1"]));
+        let drawn = offset(curve("l1"), 2.0, "F1");
+        assert_eq!(repicked_offset(Some(&drawn), &offset(curve("l1"), 3.0, "F1")), None);
+        assert_eq!(repicked_offset(Some(&drawn), &offset(curve("l2"), 2.0, "F1")), Some(["F1", "F1"]));
+        assert_eq!(repicked_offset(Some(&drawn), &offset(curve("l1"), 2.0, "F2")), Some(["F1", "F2"]));
+        assert_eq!(repicked_offset(Some(&old), &Resolved { source: edge(), ..Default::default() }), None);
     }
 }

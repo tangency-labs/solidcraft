@@ -52,9 +52,11 @@ fn offset_of_a_plane_strips_side_edge_is_the_parallel_line() {
     assert!(!r.clipped && r.deviation <= 1e-9, "{r:?}");
     assert!(points(&r.curves[0], 64).iter().all(|p| (p.x - 10.0).abs() < 1e-9 && p.y.abs() < 1e-9), "{r:?}");
     assert!(same_ends(ends(&r.curves[0]), Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 30.0), 1e-9));
-    // The bottom edge (z = 0), by 7: the line z = 7 across the whole strip.
+    // The bottom edge (z = 0), by 7: the line z = 7 across the whole strip. Each names its edge.
+    let side = r.picked;
     let r = offset_on_face(&body, 0, OffsetFrom::Edge(Vec3::new(20.0, 0.0, 0.0)), 7.0, Vec3::new(20.0, 0.0, 15.0), TOL).unwrap();
     assert!(points(&r.curves[0], 64).iter().all(|p| (p.z - 7.0).abs() < 1e-9));
+    assert!(matches!([side, r.picked], [OffsetPiece::Edge(a), OffsetPiece::Edge(b)] if a != b), "{side:?} {:?}", r.picked);
     assert!((length(&r.curves[0]) - 40.0).abs() < 1e-9);
 }
 
@@ -400,6 +402,7 @@ fn an_offset_of_an_offset_that_runs_on_across_a_smooth_edge_runs_on_too() {
     let total: f64 = r.curves.iter().map(length).sum();
     assert!((total - (20.0 + 5.0 * PI)).abs() < 4e-3, "{total} {r:?}");
     assert!(r.curves.iter().all(|c| points(c, 16).iter().all(|p| (p.z - 8.0).abs() < 1e-3)), "{r:?}");
+    assert_eq!(r.picked, OffsetPiece::Face(plane));
     // the part on the picked plane (x <= 20) comes first, given last too: ids go by place
     assert!(continued(&r), "{r:?}");
     let turned: Vec<_> = first.curves.iter().rev().cloned().collect();

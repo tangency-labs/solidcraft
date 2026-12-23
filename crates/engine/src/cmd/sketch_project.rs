@@ -1754,12 +1754,23 @@ pub(super) fn relink<T>(
             return Err(bad(cmd, format!("{what} makes sketch curves, which this change does not keep")));
         }
         let before: Vec<String> = sk.link_wires(link).iter().filter_map(|w| sk.wires.get(*w).map(|w| w.id.clone())).collect();
+        // What the link read until now, in the same model: another pick on the same faces makes
+        // some of the same curves, which keep their ids.
+        let was = state_for_sketch(s, &doc, id, &s.model.state_before(id), &old.source.bodies()).ok().and_then(|st| {
+            let st = solidcraft_doc::project::state_for_link(captured, &st, &old, frame.as_ref()).ok()?;
+            resolve_at(&doc, &vals, &st, &plane, old.kind, &old.source, frame.as_ref()).ok()
+        });
+        let repicked = solidcraft_doc::project::repicked_offset(was.as_ref(), &r);
+        if let Some([was, now]) = repicked {
+            sk.set_link_wires_repicked(link, &r.wires, &r.wire_sources, was, now)?;
+        } else {
+            sk.set_link_wires_from(link, &r.wires, &r.wire_sources)?;
+        }
         sk.set_link_source(link, r.source);
         if let Some(l) = sk.links.iter_mut().find(|l| l.id == link) {
             l.sketch_placements = sketch_placements;
         }
         sk.set_link_lost(link, false);
-        sk.set_link_wires_from(link, &r.wires, &r.wire_sources)?;
         sk.set_link_wire_curves(link, &r.exact)?;
         let wires: Vec<String> = sk.link_wires(link).iter().filter_map(|w| sk.wires.get(*w).map(|w| w.id.clone())).collect();
         // Fewer pieces than before (a hole the old curve crossed is now missed): the 3D
