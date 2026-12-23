@@ -3011,13 +3011,16 @@ impl OffsetExecutive {
                 self.set_merge_results(true);
             }
             // (not upstream) stitched, not merged, a local operation's faces keep their ids
-            let moved_skin = if self.operation() == OffsetOperation::LocalOperation
+            let (moved_skin, void_sides) = if self.operation() == OffsetOperation::LocalOperation
                 && !self.merge_results()
                 && brep_is_manifold_solid(original)?
             {
-                super::breakthrough::skin_of_moved(self, original)?
+                (
+                    super::breakthrough::skin_of_moved(self, original)?,
+                    super::breakthrough::void_sides(self, original)?,
+                )
             } else {
-                BTreeMap::new()
+                (BTreeMap::new(), BTreeMap::new())
             };
 
             let mut result = self.piecewise_merge(kernel, original, Some(&mut *notifications))?;
@@ -3067,6 +3070,11 @@ impl OffsetExecutive {
                         super::breakthrough::material_regions_by_winding(&result, notifications);
                     super::breakthrough::clear_void_side_orientations(&result, notifications)?;
                     (winding?, true)
+                } else if let Some(material) =
+                    super::breakthrough::material_past_swallowed_skins(&result, &void_sides)?
+                {
+                    // (not upstream, #37378) a skin moved over another whole
+                    (material, true)
                 } else {
                     let alt = crate::topology::brep::p5::alternating_void_flags(&result)?
                         .filter(|flags| flags.values().filter(|&&v| v).count() > 1)

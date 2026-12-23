@@ -688,6 +688,74 @@ pub(super) fn moved_skin_lost(result: &Brep, skin: &BTreeMap<FaceId, bool>) -> R
     Ok(!skin.is_empty() && !faces.is_empty() && faces.iter().all(|f| skin.get(f) == Some(&false)))
 }
 
+/// For every face of the offset of a body of more than one closed skin (separate pieces, or
+/// hollows), which side of it faces away from the material, by the source face it is the offset
+/// of ([`OrientType`] of the void-side face use). Empty for a body of one skin, which holds no
+/// other to move over.
+///
+/// # Errors
+/// Those of the region and face use queries.
+pub(super) fn void_sides(
+    exec: &OffsetExecutive,
+    original: &Brep,
+) -> Result<BTreeMap<FaceId, OrientType>> {
+    let mut sides = BTreeMap::new();
+    if bp1::regions(original, None)?.len() <= 2 {
+        return Ok(sides);
+    }
+    for orig_fu in exec.faceuse_to_faces.all_firsts() {
+        let orient = eu::faceuse_orientation(original, orig_fu)?;
+        for off_face in exec.faceuse_to_faces.seconds(orig_fu) {
+            sides.entry(off_face).or_insert(orient);
+        }
+    }
+    Ok(sides)
+}
+
+/// The regions of `result` that are material where one skin of the body moved over another
+/// whole, crossing none of its faces (#37378): a face moved past a separate piece, a piece grown
+/// past the hollow it lies in, or a wall moved past a hollow. The skins are then nested another
+/// way than before, so a region counts by its winding number, not by how deep it lies: 2 in a
+/// piece inside another is material, and -1 in a hollow outside every piece is not. `None` where
+/// every region is 0 or 1, no skin having moved over another, and where the winding cannot be
+/// read (a face `sides`, from [`void_sides`], does not know).
+///
+/// # Errors
+/// Those of the face, face use and shell queries.
+pub(super) fn material_past_swallowed_skins(
+    result: &Brep,
+    sides: &BTreeMap<FaceId, OrientType>,
+) -> Result<Option<Vec<RegionId>>> {
+    if sides.is_empty() {
+        return Ok(None);
+    }
+    let winding = match region_windings(result, |f| sides.get(&f).copied()) {
+        Ok(winding) => winding,
+        Err(e)
+            if matches!(
+                e.offset_failure(),
+                Some(OffsetFailure::BreakthroughWindingUnresolved { .. })
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    if winding.values().all(|w| matches!(w, 0 | 1)) {
+        return Ok(None);
+    }
+    Ok(Some(material(winding)))
+}
+
+/// The regions a winding number above 0 makes material.
+fn material(winding: BTreeMap<RegionId, i32>) -> Vec<RegionId> {
+    winding
+        .into_iter()
+        .filter(|&(_, w)| w > 0)
+        .map(|(r, _)| r)
+        .collect()
+}
+
 /// Computes the exact integer winding number `W(R)` of every region of `result` from
 /// `infinite_region` (`W = 0`) using each face's carried [`ids::OFFSET_VOID_ORIENT`] tag, and
 /// returns the regions with `W(R) > 0` (material).
@@ -711,6 +779,29 @@ fn material_regions_by_winding_in(
     attributes: &crate::geom::attribute::AttributeStore,
     result_key_of: &dyn Fn(EntityRef) -> crate::geom::object::ObjectRef,
 ) -> Result<Vec<RegionId>> {
+    let tagged = |f: FaceId| {
+        let key = result_key_of(EntityRef::Face(f)).key;
+        let handle = attributes.find_attribute(key, ids::OFFSET_VOID_ORIENT)?;
+        let value = attributes.get(handle).and_then(Attribute::long_value)?;
+        Some(if value > 0 {
+            OrientType::Same
+        } else {
+            OrientType::Opposite
+        })
+    };
+    region_windings(result, tagged).map(material)
+}
+
+/// The winding number of every region of `result`, from 0 outside: one more across a face from
+/// its void side, which `void_side` gives, to the other.
+///
+/// # Errors
+/// [`OffsetFailure::BreakthroughWindingUnresolved`] as [`material_regions_by_winding`], and
+/// those of the face, face use and shell queries.
+fn region_windings(
+    result: &Brep,
+    void_side: impl Fn(FaceId) -> Option<OrientType>,
+) -> Result<BTreeMap<RegionId, i32>> {
     let unresolved = |face: Option<FaceId>| {
         SolidError::offset(
             OP_WINDING,
@@ -720,19 +811,7 @@ fn material_regions_by_winding_in(
     let infinite = result.infinite_region().ok_or_else(|| unresolved(None))?;
     let mut edges: BTreeMap<RegionId, Vec<(RegionId, i32, FaceId)>> = BTreeMap::new();
     for f in bp1::faces(result, None)? {
-        let key = result_key_of(EntityRef::Face(f)).key;
-        let handle = attributes
-            .find_attribute(key, ids::OFFSET_VOID_ORIENT)
-            .ok_or_else(|| unresolved(Some(f)))?;
-        let val = attributes
-            .get(handle)
-            .and_then(Attribute::long_value)
-            .ok_or_else(|| unresolved(Some(f)))?;
-        let void_orient = if val > 0 {
-            OrientType::Same
-        } else {
-            OrientType::Opposite
-        };
+        let void_orient = void_side(f).ok_or_else(|| unresolved(Some(f)))?;
         let (Some(fu_a), Some(fu_b)) = face_p2::faceuses(result, f)? else {
             return Err(unresolved(Some(f)));
         };
@@ -779,12 +858,7 @@ fn material_regions_by_winding_in(
         return Err(unresolved(None));
     }
 
-    let kept: Vec<RegionId> = winding
-        .into_iter()
-        .filter(|&(_, w)| w > 0)
-        .map(|(r, _)| r)
-        .collect();
-    Ok(kept)
+    Ok(winding)
 }
 
 #[cfg(test)]
