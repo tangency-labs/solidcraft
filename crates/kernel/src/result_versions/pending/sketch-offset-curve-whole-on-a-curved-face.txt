@@ -1,0 +1,1 @@
+sketch: Offset Curve on a curved face is cut only at the face's edge, not where the fitted curve lies off the surface within the tolerance, so a smooth offset is one curve instead of several with gaps (#37082)

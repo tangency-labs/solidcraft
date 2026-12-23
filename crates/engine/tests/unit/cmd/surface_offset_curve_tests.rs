@@ -142,6 +142,103 @@ fn offset_curve_up_a_cylinder_is_its_circle() {
     }
 }
 
+/// How far a fitted offset's points may lie from the true offset at the tolerance `t`: `t` where the
+/// kernel measures it (the middle of each span), up to twice that allowed beside the middles.
+fn fit_bound(t: f64) -> f64 {
+    2.0 * t
+}
+
+/// #37082: at the default tolerance (0.01) the offset of a cylinder's rim is one whole circle. The
+/// fit bulges off the side between its stations by less than the tolerance, but by more than a
+/// millionth of the body's size, and was cut at every bulge (14 pieces).
+#[test]
+fn offset_curve_up_a_cylinder_at_the_default_tolerance_is_one_circle() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 40, "height": 100, "body_name": "Cyl"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Off"}));
+    let r = run(&mut s, "surface.offset_curve", json!({"face": [-40, 0, 50], "body": "Cyl", "from": {"edge": [-40, 0, 0]}, "distance": 10}));
+    assert_eq!(r["clipped"], false, "{r}");
+    assert!(r["deviation"].as_f64().unwrap() <= 0.01, "{r}");
+    let pieces = wire_points(&s, &r, 2000);
+    assert_eq!(pieces.len(), 1, "{r}");
+    let bound = fit_bound(0.01);
+    assert!(pieces[0].iter().all(|p| (p.z - 10.0).abs() < 1e-6 && (p.x.det_hypot(p.y) - 40.0).abs() <= bound));
+    // 2π · 40 = 251.327, to 2π times the most the radius is off.
+    let total = length(&pieces[0]);
+    assert!((total - std::f64::consts::TAU * 40.0).abs() <= std::f64::consts::TAU * bound, "{total}");
+}
+
+/// #37082, a source inside the face: a circle of radius 15 projected along x onto the side of a
+/// cylinder of radius 40, offset 10 outward, is one closed curve at every tolerance. Unrolled
+/// (s = 40 · the angle about the axis, z), each point is 10 from the nearest point of the circle's
+/// image, (40 asin(15 cos t / 40), 50 + 15 sin t).
+#[test]
+fn offset_curve_of_a_circle_on_a_cylinders_side_is_one_closed_curve() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 40, "height": 100, "body_name": "Cyl"}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "L"}));
+    let circle = run(&mut s, "sketch.circle.center", json!({"center": [0, 50], "radius": 15}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+    let on_side = run(
+        &mut s,
+        "sketch.project_to_surface",
+        json!({"curves": [{"sketch": "L", "curve": circle}], "face": [-40, 0, 50], "body": "Cyl", "direction": "curve"}),
+    )["links"][0]["wires"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Off"}));
+    let image: Vec<[f64; 2]> = (0..4000)
+        .map(|k| std::f64::consts::TAU * f64::from(k) / 4000.0)
+        .map(|t| [40.0 * (15.0 * t.det_cos() / 40.0).det_asin(), 50.0 + 15.0 * t.det_sin()])
+        .collect();
+    for tolerance in [0.01, 0.005, 0.002] {
+        // The face point 40 · atan2(31.333, 24.864) = 36 round the side: outside the circle.
+        let from = json!({"sketch": "P", "curve": on_side});
+        let call = json!({"face": [-24.864399, 31.333076, 50], "body": "Cyl", "from": from, "distance": 10, "tolerance": tolerance});
+        let r = run(&mut s, "surface.offset_curve", call);
+        assert_eq!(r["clipped"], false, "{r}");
+        let pieces = wire_points(&s, &r, 400);
+        assert_eq!(pieces.len(), 1, "{r}");
+        let (first, last) = (pieces[0][0], pieces[0][400]);
+        assert!(first.dist(last) <= fit_bound(tolerance), "{first:?} {last:?}");
+        for p in &pieces[0] {
+            assert!((p.x.det_hypot(p.y) - 40.0).abs() <= fit_bound(tolerance), "{p:?}");
+            let at = 40.0 * p.y.det_atan2(-p.x);
+            let near = image.iter().map(|q| (q[0] - at).det_hypot(q[1] - p.z)).fold(f64::INFINITY, f64::min);
+            // The projected source is within a few millionths of the body's size (151) of its own.
+            assert!((near - 10.0).abs() <= fit_bound(tolerance) + 1e-3, "{near} at {p:?}");
+        }
+    }
+}
+
+/// #37082: an offset that does leave a curved face is still cut at the face's edge, not past it by
+/// the fit's tolerance. The cylinder of radius 40 with x > 20 cut away above z = 5: its rim offset
+/// 10 up the side is the arc at z = 10 between the cut's two edges, at x = 20 = -40 cos a for the
+/// angle a from -x, so a from -120° to 120°, 40 · 4π/3 = 167.552 long.
+#[test]
+fn offset_curve_that_leaves_a_curved_face_is_cut_at_the_faces_edge() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 40, "height": 100, "body_name": "Cyl"}));
+    run(&mut s, "solid.box", json!({"corner": [20, -50, 5], "length": 40, "width": 100, "height": 100, "operation": "cut"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Off"}));
+    let r = run(&mut s, "surface.offset_curve", json!({"face": [-40, 0, 50], "body": "Cyl", "from": {"edge": [-40, 0, 0]}, "distance": 10}));
+    assert_eq!(r["clipped"], true, "{r}");
+    let pieces = wire_points(&s, &r, 2000);
+    // One arc, or two where the rim's own start lies on it.
+    assert!(pieces.len() <= 2, "{r}");
+    // Its ends on the two edges, along the side, to the boundary's own width (a millionth of the
+    // body's size, 1.4e-4), well under the tolerance.
+    let third = std::f64::consts::TAU / 3.0;
+    let angles = || pieces.iter().flatten().map(|p| p.y.det_atan2(-p.x));
+    let (lo, hi) = (angles().fold(f64::INFINITY, f64::min), angles().fold(f64::NEG_INFINITY, f64::max));
+    assert!((lo + third).abs() * 40.0 < 1e-3 && (hi - third).abs() * 40.0 < 1e-3, "{lo} {hi}");
+    let total: f64 = pieces.iter().map(|p| length(p)).sum();
+    assert!((total - 80.0 * third).abs() <= 2.0 * third * fit_bound(0.01) + 2e-3, "{total}");
+}
+
 /// The plate of `offset_curve_on_a_plate_from_an_edge_and_from_a_sketch_line`, a sketch `Mark`
 /// with the line x = 20 across it (its id returned) and an XZ sketch `Offsets` being edited.
 fn plate_with_a_mark(s: &mut Session) -> String {

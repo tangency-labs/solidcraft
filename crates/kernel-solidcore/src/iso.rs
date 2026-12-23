@@ -182,6 +182,15 @@ impl<'a> FaceTrims<'a> {
         self.eval.point(uv).filter(|q| q.dist(p) <= accept).map(|_| uv)
     }
 
+    /// The (u, v) of the point of the face's surface nearest `p`, when `p` lies off the surface
+    /// there by at most `near`, along its normal (sideways by at most `reach`). `None` for a point
+    /// past the surface's own edge, whose nearest point is on that edge with `p` off to the side.
+    pub(crate) fn foot_of(&self, p: Vec3, near: f64, reach: f64) -> Option<[f64; 2]> {
+        let uv = self.eval.project(p, None, f64::INFINITY)?;
+        let within = self.eval.point(uv).is_some_and(|q| q.dist(p) <= near);
+        (within && self.eval.is_foot(uv, p, reach) == Some(true)).then_some(uv)
+    }
+
     /// `uv` moved into the face's box by whole periods of a closed surface.
     fn wrapped(&self, uv: [f64; 2]) -> [f64; 2] {
         let [pu, pv] = self.eval.domain().period;

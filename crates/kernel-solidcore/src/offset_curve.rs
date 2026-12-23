@@ -16,9 +16,11 @@
 //! or curves lying on the face, with the side a point is on), calls the kernel, and cuts the
 //! result to the face: the kernel keeps the geodesics on the face's surface box, and the parts of
 //! the offset outside the face's own boundary (its trims, as the isoparametric curves read them)
-//! are cut off at that boundary. An offset that leaves the face everywhere, a source not on the
-//! face, and the kernel's refusals (a geodesic leaving the surface, a singular point, an offset
-//! that folds over itself, a fit past the tolerance) are refused.
+//! are cut off at that boundary. The fitted curve lies off a curved surface by up to the tolerance
+//! between its stations; only the boundary cuts it, not that distance. An offset that leaves the
+//! face everywhere, a source not on the face, and the kernel's refusals (a geodesic leaving the
+//! surface, a singular point, an offset that folds over itself, a fit past the tolerance) are
+//! refused.
 
 use solidcore_ops::curve::OffsetSide;
 use solidcore_ops::eval_curve::ExactCurve;
@@ -35,6 +37,9 @@ const SAMPLES: usize = 128;
 const SIDE_VOTES: usize = 32;
 /// Bisection steps that find where the offset crosses the face's boundary.
 const EDGE_STEPS: usize = 48;
+/// How far off the surface a fitted offset is looked for, in tolerances: the kernel measures the
+/// fit at the middle of each span, and it can bulge a little more beside the middle.
+const FIT_REACH: f64 = 2.0;
 
 pub use solidcraft_kernel_api::op_values::OffsetFrom;
 
@@ -123,7 +128,7 @@ pub fn offset_on_face_to(
         for o in offsets {
             out.deviation = out.deviation.max(o.deviation);
             let range = curve_range(&o.curve).ok_or_else(|| KernelError::Failed("offset curve: the kernel's offset has no range".into()))?;
-            let (pieces, clipped) = on.cut(&o.curve, range)?;
+            let (pieces, clipped) = on.cut(&o.curve, range, FIT_REACH * tolerance)?;
             out.clipped |= clipped;
             out.curves.extend(pieces.into_iter().map(|r| (o.curve.clone(), r)));
         }
@@ -308,6 +313,13 @@ impl OnFace<'_> {
         self.trims.uv_of(p, self.accept).is_some_and(|uv| self.trims.contains(uv, self.eps))
     }
 
+    /// [`Self::inside`], or off the surface by at most `near` along its normal over a point of the
+    /// face: where a curve fitted to the face bulges off it. The boundary stays where `inside`
+    /// has it, as a point past the surface's own edge has no foot.
+    fn over(&self, p: Vec3, near: f64) -> bool {
+        self.inside(p) || self.trims.foot_of(p, near, self.accept).is_some_and(|uv| self.trims.contains(uv, self.eps))
+    }
+
     /// Refused unless the curve lies on the face at every sample.
     fn check_on_face(&self, curve: &brep::Curve, [a, b]: [f64; 2]) -> Result<()> {
         let c = ExactCurve::read(curve).map_err(|e| KernelError::Invalid(format!("offset curve: {e}")))?;
@@ -326,11 +338,12 @@ impl OnFace<'_> {
     }
 
     /// The parts of `curve` over `[a, b]` inside the face, each cut where it crosses the face's
-    /// boundary (found by bisection between samples), and whether anything was cut off.
-    fn cut(&self, curve: &brep::Curve, [a, b]: [f64; 2]) -> Result<(Vec<[f64; 2]>, bool)> {
+    /// boundary (found by bisection between samples), and whether anything was cut off. The curve
+    /// may lie off the surface by `near` ([`Self::over`]).
+    fn cut(&self, curve: &brep::Curve, [a, b]: [f64; 2], near: f64) -> Result<(Vec<[f64; 2]>, bool)> {
         let c = ExactCurve::read(curve).map_err(|e| KernelError::Failed(format!("offset curve: {e}")))?;
         let at = |k: usize| a + (b - a) * k as f64 / SAMPLES as f64;
-        let inside = |t: f64| c.point(t).is_some_and(|p| self.inside(p));
+        let inside = |t: f64| c.point(t).is_some_and(|p| self.over(p, near));
         let valid: Vec<bool> = (0..=SAMPLES).map(|k| inside(at(k))).collect();
         let edge = |out: f64, inn: f64| {
             let (mut out, mut inn) = (out, inn);
