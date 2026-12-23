@@ -367,6 +367,8 @@ pub struct CutCylinderWall {
 /// keeps every edge, is refused. The result is still plain: the ring between the two radii is
 /// taken away, or it is added less the holes, which go on through what is added.
 ///
+/// The body is only read: the general move that is tried first starts from it as it was.
+///
 /// `None` for anything else: an arc of the wall that is not among `faces`, an arc that ends on
 /// anything but such a hole, or a moved wall that touches a hole within the body's tolerance.
 ///
@@ -375,7 +377,7 @@ pub struct CutCylinderWall {
 /// Those of the topology walk and the evaluations.
 pub fn cut_cylinder_wall(
     k: &Kernel,
-    b: &mut Brep,
+    b: &Brep,
     faces: &[FaceId],
     distance: f64,
 ) -> Result<Option<CutCylinderWall>> {
@@ -401,7 +403,7 @@ pub fn cut_cylinder_wall(
     };
     // the wall's two ends, the points on it its arcs end at, and the holes there
     let mut ends: Option<[f64; 2]> = None;
-    let mut cuts: Vec<Vec3> = Vec::new();
+    let mut cuts: Vec<(Vec3, FaceId)> = Vec::new();
     let mut holes: Vec<(Point3, f64)> = Vec::new();
     for &f in faces {
         let Some((at, radius, side)) = cylinder_wall(k, b, f)? else {
@@ -443,7 +445,7 @@ pub fn cut_cylinder_wall(
                     return Ok(None);
                 }
                 sides.push([from.min(to), from.max(to)]);
-                cuts.push(across(p));
+                cuts.push((across(p), f));
                 if !holes
                     .iter()
                     .any(|(c, had)| (*c - on_axis).length() <= tol && (had - r).abs() <= tol)
@@ -479,36 +481,33 @@ pub fn cut_cylinder_wall(
         return Ok(None);
     };
     // Round the wall from cut to cut: each stretch lies in one hole, from where its circle enters
-    // the wall's to where it leaves it, or on one of `faces`, so no other arc of the wall is left
-    // standing where it was.
+    // the wall's to where it leaves it, or it is one of `faces`, from its one end to its other. So
+    // no other arc of the wall is left standing where it was.
     let (x, y) = (frame.x_axis(), frame.y_axis());
-    let mut turns: Vec<f64> = cuts
+    let mut turns: Vec<(f64, FaceId)> = cuts
         .iter()
-        .map(|c| det::atan2(c.dot(y), c.dot(x)))
+        .map(|&(c, f)| (det::atan2(c.dot(y), c.dot(x)), f))
         .collect();
-    turns.sort_by(f64::total_cmp);
+    turns.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut next = turns.iter().copied().skip(1).collect::<Vec<_>>();
-    next.extend(turns.first().map(|t| t + core::f64::consts::TAU));
+    next.extend(
+        turns
+            .first()
+            .map(|&(turn, f)| (turn + core::f64::consts::TAU, f)),
+    );
     let mut arcs = 0_usize;
-    for (from, to) in turns.iter().zip(&next) {
-        let wall_at = |turn: f64| {
-            let (sin, cos) = det::sin_cos(turn);
-            (x * cos + y * sin) * old
-        };
-        let on = wall_at(0.5 * (from + to));
+    for (&(from, f), &(to, g)) in turns.iter().zip(&next) {
         let one_hole = holes.iter().any(|(c, r)| {
-            let off = |turn: f64| (wall_at(turn) - across(*c)).length() - r;
-            off(*from).abs() <= tol && off(*to).abs() <= tol && off(0.5 * (from + to)) < -tol
+            let off = |turn: f64| {
+                let (sin, cos) = det::sin_cos(turn);
+                ((x * cos + y * sin) * old - across(*c)).length() - r
+            };
+            off(from).abs() <= tol && off(to).abs() <= tol && off(0.5 * (from + to)) < -tol
         });
         if one_hole {
             continue;
         }
-        let p = origin + on + axis * (0.5 * (lo + hi));
-        let mut held = false;
-        for &f in faces {
-            held = held || crate::query::face::p1::point_on_face(k, b, f, p, tol)?.is_some();
-        }
-        if !held {
+        if f != g {
             return Ok(None);
         }
         arcs += 1;

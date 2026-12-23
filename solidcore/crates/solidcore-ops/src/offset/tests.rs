@@ -5319,6 +5319,11 @@ fn a_wall_cut_by_holes_on_its_rim_moves_past_them() {
             for d in [0.5, 1.76, 2.5, 5.0, -0.5, -1.76, -2.5, 1.75, -1.75] {
                 let what = format!("boss {boss}, {holes} holes, moved {d}");
                 let b = part();
+                let start = volume(&b);
+                assert!(
+                    rel(start, volume_at(big)) < 1e-9,
+                    "{what}: starts at {start}"
+                );
                 let o = order(&b);
                 let arcs: Vec<usize> = (0..holes)
                     .map(|i| {
