@@ -1128,6 +1128,11 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
                 {
                     crate::linked_source::report_configuration_changed(app, result);
                 }
+                if request.kind == Kind::UpdateLinks
+                    && let Ok(result) = &result
+                {
+                    say_update_problems(app, result);
+                }
                 result
             }
         };
@@ -6088,7 +6093,6 @@ M30
         dir.join(STITCH_FILE).to_string_lossy().into_owned()
     }
 
-    #[cfg(unix)]
     fn status_line(app: &SolveApp) -> String {
         app.status.as_ref().map(|status| status.0.clone()).unwrap_or_default()
     }
