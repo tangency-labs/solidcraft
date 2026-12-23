@@ -68,6 +68,10 @@
 //!   faces turn back. Upstream aimed at the tolerance along a line through 0, and faces
 //!   parting at a small angle settled short of it until their steady distance read as a
 //!   coincidence.
+//! - **A reading that crossed back** (not upstream). Faces that cross again before they are the
+//!   tolerance apart are read past the second crossing, on the other side. The stepped
+//!   classification says so (`crossed_back`), and
+//!   [`crate::topology::edge::find_radial_sector_between`] asks the edge's other points first.
 //! - **Loops.** The step-off loops of both classifications keep upstream's bound (20
 //!   rounds of growing step-offs). No recursion.
 
@@ -717,6 +721,34 @@ pub fn radial_sector_classify_between(
     other_brep: Option<&mut Brep>,
     classify_eu: EdgeuseId,
 ) -> Result<RadialSectorClass> {
+    radial_sector_classify_stepped(
+        k,
+        brep,
+        edge,
+        normalized_param,
+        sector_eu,
+        other_brep,
+        classify_eu,
+    )
+    .map(|(class, _)| class)
+}
+
+/// [`radial_sector_classify_between`], and whether the reading crossed back (not upstream): the
+/// class is read past a place where the classified face crosses the sector's faces again, so it
+/// is the other side's ([`crossed_back`]).
+///
+/// # Errors
+///
+/// As [`radial_sector_classify_between`].
+pub(crate) fn radial_sector_classify_stepped(
+    k: &Kernel,
+    brep: &mut Brep,
+    edge: EdgeId,
+    normalized_param: f64,
+    sector_eu: EdgeuseId,
+    other_brep: Option<&mut Brep>,
+    classify_eu: EdgeuseId,
+) -> Result<(RadialSectorClass, bool)> {
     let point = edge_point(
         k,
         brep,
@@ -725,7 +757,8 @@ pub fn radial_sector_classify_between(
         other_brep.as_deref(),
         classify_eu,
     )?;
-    sector_classify(
+    let mut at_edge = None;
+    let class = sector_classify(
         k,
         brep,
         edge,
@@ -734,11 +767,13 @@ pub fn radial_sector_classify_between(
         other_brep,
         classify_eu,
         true,
+        &mut at_edge,
     )?
     .ok_or(SolidError::port_invariant(
         OP_RADIAL,
         "the sector classification steps off the edge and so always classifies",
-    ))
+    ))?;
+    Ok((class, crossed_back(at_edge, class)))
 }
 
 /// [`radial_sector_classify_between`] where the binormals at the edge decide (not
@@ -777,6 +812,7 @@ pub fn radial_sector_classify_at_edge(
         other_brep,
         classify_eu,
         false,
+        &mut None,
     )
 }
 
@@ -982,6 +1018,7 @@ pub fn lamina_side_classify_at_edge(
             Some(brep),
             lamina_eu,
             true,
+            &mut None,
         )?;
         if sector == Some(RadialSectorClass::Inside) {
             return Ok(Some(s1.tangent.dot(s3.tangent) < 0.0));
@@ -1094,8 +1131,28 @@ fn inside_by_steps(
     side_by_points(angle, gap, reach).then(|| to3.is_inside_sector(to1, normal, to2))
 }
 
+/// Whether a side read off the edge is not the side the faces leave the edge on (not upstream):
+/// `at_edge` is whether the classified face leaves the edge inside the sector, `None` where it
+/// leaves it parallel to one of the sector's faces and shows no side there.
+///
+/// The steps go on until the faces are more than the tolerance apart. Two faces that cross in two
+/// lines near each other part between them only by the hump of [`parting_step`]'s parabola. Under
+/// the tolerance that is no exit, and the steps run on over the second line to where the faces
+/// part on the other side. A cylinder of radius r that leaves a plane at a small angle α along its
+/// axis crosses it in a hairpin, its two branches 2w apart at a distance w² / (2 r α) from the
+/// tip. Between them the two part by w² / (2 r): with r = 4.5, by under 2e-5 where w is under
+/// 0.0134, though by 3e-4 where the hairpin is widest (solidcraft#38174).
+fn crossed_back(at_edge: Option<bool>, class: RadialSectorClass) -> bool {
+    match (at_edge, class) {
+        (Some(inside), RadialSectorClass::Inside) => !inside,
+        (Some(inside), RadialSectorClass::Outside) => inside,
+        _ => false,
+    }
+}
+
 /// The body of [`radial_sector_classify_between`] (`step` set) and
 /// [`radial_sector_classify_at_edge`] (`step` clear: `None` instead of the first step).
+/// `at_edge` is given the side the classified face leaves the edge on, for [`crossed_back`].
 #[allow(clippy::too_many_arguments)] // upstream's arguments and the step choice
 fn sector_classify(
     k: &Kernel,
@@ -1106,6 +1163,7 @@ fn sector_classify(
     mut other_brep: Option<&mut Brep>,
     classify_eu: EdgeuseId,
     step: bool,
+    at_edge: &mut Option<bool>,
 ) -> Result<Option<RadialSectorClass>> {
     // locals
     let eu_radial =
@@ -1408,6 +1466,12 @@ fn sector_classify(
         ang1 = vec_status(s1.binormal.angle_between(s2.binormal), OP_RADIAL)?;
         ang2 = vec_status(s1.binormal.angle_between(bin3), OP_RADIAL)?;
         ang3 = vec_status(s2.binormal.angle_between(bin3), OP_RADIAL)?;
+
+        // the side at the edge, where the binormals show one: faces closer than this are
+        // parallel there, as for the zero sector above
+        if count == 0 && !lamina_edge && ang2.min(ang3) > EFF_ZERO_SQRT {
+            *at_edge = Some(inside);
+        }
 
         // when any of the binormal angles are less than 10 degrees then classify the
         // surfaces at an increased step off distance from the edge
@@ -2121,6 +2185,23 @@ mod tests {
             assert_eq!(read(across), None, "{across}");
         }
         assert_eq!((read(7e-5), read(-7e-5)), (Some(true), Some(false)));
+    }
+
+    /// solidcraft#38174: a side read off the edge counts as crossed back only where the edge shows
+    /// the other one. A face parallel to the sector's at the edge shows none, and a coincidence is
+    /// no side.
+    #[test]
+    fn a_side_other_than_the_edges_has_crossed_back() {
+        use RadialSectorClass::{CoincidentSector, Inside, Outside, ZeroSector};
+        assert!(crossed_back(Some(true), Outside) && crossed_back(Some(false), Inside));
+        assert!(!crossed_back(Some(true), Inside) && !crossed_back(Some(false), Outside));
+        for class in [Inside, Outside, CoincidentSector, ZeroSector] {
+            assert!(!crossed_back(None, class));
+        }
+        for at_edge in [Some(true), Some(false)] {
+            assert!(!crossed_back(at_edge, CoincidentSector));
+            assert!(!crossed_back(at_edge, ZeroSector));
+        }
     }
 
     #[test]
