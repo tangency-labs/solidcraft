@@ -238,3 +238,61 @@ fn a_round_0_69_0_lost_a_piece_of_a_pin_to_says_so_when_opened() {
     assert!(matches!(&refused[..], [e] if e.contains("boss inside its band")), "{refused:?}");
     assert!((volume(&mut s) - (9000.0 + 0.5 * PI * 0.25)).abs() < 1e-5, "the pin there: {}", volume(&mut s));
 }
+
+/// Probe for #38338: a G2 round at a wall's foot over a counterbore whose pin touches its wall
+/// from inside, which 0.70.0 builds. For each of the issue's three parts it prints the volume
+/// before the round, and what the G2 round and the constant round of the same radius give: the
+/// volume, or the whole refusal, which names the step that failed. The volumes asked for are
+/// 0.70.0's; part 1's is also the part with its hole alone and the round, 16924.516188, and the
+/// pin above the hole's floor, `pi 1.058155^2 2.787 = 9.803597`.
+#[test]
+fn a_g2_round_over_a_counterbore_whose_pin_touches_its_wall_probe() {
+    // a cylinder up the z axis: where its base is, its radius, its height, and its operation
+    type Cylinder = ([f64; 3], f64, f64, &'static str);
+    let parts: [(f64, f64, &[Cylinder]); 3] = [
+        (4.0, 16_934.319_784, &[([23.045, -14.199, 8.632], 1.715, 30.0, "cut"), ([23.360_943, -13.623_131, 7.632], 1.058_155, 3.787, "join")]),
+        (
+            3.0,
+            16_854.957_860,
+            &[
+                ([22.991, -12.981, 5.463], 1.018, 30.0, "cut"),
+                ([22.886_856, -12.694_989, 4.463], 0.713_618, 6.357, "join"),
+                ([8.533, -12.753, 7.5], 1.454, 30.0, "cut"),
+                ([8.523_315, -12.432_426, 6.5], 0.351_868, 3.607, "join"),
+            ],
+        ),
+        (
+            2.5,
+            16_833.777_325,
+            &[
+                ([9.414, -13.304, 8.09], 0.821, 30.0, "cut"),
+                ([9.802_362, -13.701_627, 7.09], 0.265_183, 3.833, "join"),
+                ([15.999, -12.663, 7.192], 1.504, 30.0, "cut"),
+                ([15.999, -12.663, 4.849], 1.353_600_000_000_000_1, 30.0, "cut"),
+                ([15.999, -12.663, 0.5], 0.846_752, 11.998, "join"),
+            ],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (i, (radius, want, cylinders)) in parts.iter().enumerate() {
+        for kind in ["curvature", "constant"] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [0, -30, 0], "length": 40, "width": 30, "height": 10, "operation": "new", "body_name": "P"}));
+            run(&mut s, "solid.box", json!({"corner": [0, -10, 10], "length": 40, "width": 10, "height": 12, "operation": "join"}));
+            for (base, r, height, operation) in *cylinders {
+                run(&mut s, "solid.cylinder", json!({"base": base, "radius": r, "height": height, "axis": "Z", "operation": operation}));
+            }
+            let before = volume(&mut s);
+            let got = s.execute("solid.fillet", &json!({"edges": [[3, -10, 10]], "radius": radius, "type": kind}));
+            let got = match got {
+                Ok(_) => Ok(volume(&mut s)),
+                Err(e) => Err(e.to_string()),
+            };
+            eprintln!("part {} {kind}: before {before:.6}, round {got:?}", i + 1);
+            if kind == "curvature" && !got.as_ref().is_ok_and(|v| (v - want).abs() < 1e-4) {
+                wrong.push(format!("part {}: {got:?}, not {want}", i + 1));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
