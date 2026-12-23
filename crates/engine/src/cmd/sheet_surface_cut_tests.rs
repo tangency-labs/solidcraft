@@ -2745,7 +2745,7 @@ fn cuts_reaching_sheet_edge_across_bend_succeed_and_refold() {
 /// leave a body that can be cut again. A circle of radius 1.1 at y = 3.89 stops 0.01 short.
 #[test]
 fn an_extrude_cut_tangent_to_the_bend_line_completes() {
-    for (y, radius) in [(3.89, 1.1), (3.99, 1.0), (4.01, 1.0), (4.0, 1.0), (4.25, 0.75)] {
+    for (y, radius) in [(3.89, 1.1), (3.99, 1.0), (4.01, 1.0), (4.0, 1.0), (4.25, 0.75), (4.1, 0.9), (3.75, 1.25)] {
         let mut s = session();
         let volume = |s: &Session| solidcraft_kernel::measure_mass(&s.model.state().bodies.first().unwrap().body).unwrap().volume;
         run(&mut s, "sketch.create", json!({"plane": "XY"}));
@@ -2795,6 +2795,11 @@ fn an_extrude_cut_tangent_to_the_bend_line_completes() {
         run(&mut s, "solid.extrude", json!({"distance": "9 mm", "operation": "cut"}));
         let hole = PI * 9.0 * 2.5;
         assert!((cut_once - volume(&s) - hole).abs() < 1e-3, "y={y} r={radius}: {} vs {hole}", cut_once - volume(&s));
+        // And rounded: a fillet of radius 3 on the flat part's corner takes (1 - pi/4) 9 2.5.
+        let cut_twice = volume(&s);
+        run(&mut s, "solid.fillet", json!({"edges": [[60, 30, 1.25]], "radius": 3}));
+        let round = (1.0 - PI / 4.0) * 9.0 * 2.5;
+        assert!((cut_twice - volume(&s) - round).abs() < 1e-3, "y={y} r={radius}: {} vs {round}", cut_twice - volume(&s));
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "y={y} r={radius}: {:?}", s.model.results);
     }
 }

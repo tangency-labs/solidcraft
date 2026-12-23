@@ -26,7 +26,7 @@
 //! whose shapes in the flat overlap.
 
 use cad_geom::det::DetMath;
-use cad_geom::loop_close::{OpenChain, close_chains, drop_doubled_samples, orient_open_chain as orient_chain};
+use cad_geom::loop_close::{OpenChain, close_chains, orient_open_chain as orient_chain};
 use cad_geom::vector::square_or_parallel_to_any;
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
@@ -969,9 +969,12 @@ pub(crate) fn shadow(
             if !edge.kind.outline(&wide) {
                 continue;
             }
-            let mut pts = vec![edge.curve.point(a).ok_or_else(unread)?];
-            pts.extend(samples.iter().filter(|(t, _)| *t > a && *t < b).map(|(_, p)| *p));
-            pts.push(edge.curve.point(b).ok_or_else(unread)?);
+            let on = |t: f64| Some((t, edge.curve.point(t)?));
+            let mut along = vec![on(a).ok_or_else(unread)?];
+            along.extend(samples.iter().filter(|(t, _)| *t > a && *t < b));
+            along.push(on(b).ok_or_else(unread)?);
+            spread_ends(&mut along, on).ok_or_else(unread)?;
+            let pts: Vec<Vec3> = along.into_iter().map(|(_, p)| p).collect();
             // On flat material the chart takes rigidly, a line or a circle is one exactly: within
             // one piece of it, or across pieces the chart takes alike (laid out flat, a hole across
             // a tangent line).
@@ -1175,6 +1178,25 @@ fn walk_chain(
     Ok((cycle, at))
 }
 
+/// Moves the point next to either end of a piece halfway, along the edge, to the point after it,
+/// where that one is more than three times as far on. The spline through the piece's points
+/// ([`curve_through`]) takes them as evenly spaced: from `a`, `b`, `c` it leaves along
+/// `4 b - 3 a - c`, which is straight back where `b` is that near `a`, and the curve would run
+/// past its end and double back. That happens where a corner the piece is cut at falls just
+/// beside one of the edge's samples. `on` gives the edge's point at a parameter.
+fn spread_ends(along: &mut [(f64, Vec3)], on: impl Fn(f64) -> Option<(f64, Vec3)>) -> Option<()> {
+    for _ in 0..2 {
+        if let [a, b, c, ..] = along
+            && b.1.dist(c.1) > 3.0 * a.1.dist(b.1)
+        {
+            *b = on(0.5 * (a.0 + c.0))?;
+        }
+        // The other end next, and then the points are the way round they came.
+        along.reverse();
+    }
+    Some(())
+}
+
 /// Convert an ordered chain of pieces into 2D segments and junction points.
 fn cycle_to_segs(
     r: &Reader,
@@ -1264,12 +1286,6 @@ fn cycle_to_segs(
                     p.y += shift;
                 }
             }
-        }
-    }
-    // A corner on one of its edge's samples would double the curve back there.
-    for run in &mut runs {
-        if let Run::Points(v) = run {
-            drop_doubled_samples(v, r.join());
         }
     }
     let runs: Vec<Run> = if closed {
