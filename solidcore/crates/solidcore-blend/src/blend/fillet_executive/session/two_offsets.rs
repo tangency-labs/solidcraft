@@ -723,6 +723,71 @@ fn wedge_samples(
     Ok(out)
 }
 
+/// The edges (indices into `edges`) not between planes that hold their size with one offset of
+/// their own, where an edge between planes on their chain, of their size, asks for another: the
+/// offsets at the edge's wedge are the same all along it to within half the body's tolerance
+/// ([`wedge_samples`] and [`widest_wedge_bound`]), and differ by more from those at the planar
+/// edge's. `flags` are which edges lie between planes and which are knife edges. An edge whose
+/// widest wedge cannot be bounded is left out: it takes the chain's offset, as before.
+///
+/// # Errors
+///
+/// Those of the topology reads; a cancellation.
+fn steady_beside_planes<C: PartialEq>(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    edges: &[EdgeId],
+    sizes: &[ChamferSize],
+    chains: &[C],
+    flags: [&[bool]; 2],
+    wedges: &[f64],
+) -> Result<Vec<usize>> {
+    let [planes, knife] = flags;
+    let tol = 0.5 * b.tolerance();
+    let offsets = |size: ChamferSize, w: f64| {
+        ChamferDefinition::new(size, w)
+            .and_then(|c| c.offsets())
+            .ok()
+    };
+    let apart =
+        |[a0, a1]: [f64; 2], [b0, b1]: [f64; 2]| (a0 - b0).abs() > tol || (a1 - b1).abs() > tol;
+    let mut out = Vec::new();
+    for (index, (&id, &own)) in edges.iter().zip(wedges).enumerate() {
+        let is = |list: &[bool], i: usize| list.get(i).copied().unwrap_or(false);
+        if is(planes, index) || is(knife, index) {
+            continue;
+        }
+        let size = value(OP_ALONG, sizes, index)?;
+        let Some(here) = offsets(size, own) else {
+            continue;
+        };
+        let mut other_offset = false;
+        for (other, &w) in wedges.iter().enumerate() {
+            other_offset |= is(planes, other)
+                && chains.get(other) == chains.get(index)
+                && value(OP_ALONG, sizes, other)? == size
+                && offsets(size, w).is_some_and(|there| apart(here, there));
+        }
+        if !other_offset {
+            continue;
+        }
+        let mut along = wedge_samples(k, b, id, size, Some(own))?;
+        let gap = edge::tolerance(b, id)? / (2.0 * size.right_wedge_reach());
+        match widest_wedge_bound(k, b, id, gap) {
+            Ok(widest) => along.push(widest.wedge),
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => continue,
+        }
+        if along
+            .iter()
+            .all(|&w| offsets(size, w).is_some_and(|there| !apart(here, there)))
+        {
+            out.push(index);
+        }
+    }
+    Ok(out)
+}
+
 /// Whether an edge of `edges` off the chain `on_chain` (indices into `edges`) has a face one of
 /// the chain's edges has: another blend of the call shares a face with the chain.
 ///
@@ -884,7 +949,8 @@ impl FilletSession<'_> {
         };
         for (index, &id) in edges.iter().enumerate() {
             let edgeuse = self.blendable_edgeuse(k, id)?;
-            let approx_tol = 4.0 * edge::tolerance(self.target(), id)?;
+            let approx_tol =
+                4.0 * edge::tolerance(self.target(), id)? * self.executive.tolerance_factor;
             let chamfer = if chamfers.is_empty() {
                 None
             } else {
@@ -918,6 +984,7 @@ impl FilletSession<'_> {
                 )?
             };
             if let Some(definition) = chamfer {
+                let keeps_own_offset = self.objects.own_offset_chamfers.contains(&id);
                 let retained = self.objects.solver_mut(solver)?;
                 if let super::SolverObject::ConstantRadius(cr) = retained {
                     // The surfaces already carry the signed offsets from the edge sector.
@@ -930,6 +997,7 @@ impl FilletSession<'_> {
                     }
                 }
                 retained.base_mut().chamfer = Some(definition);
+                retained.base_mut().chamfer_keeps_own_offset = keeps_own_offset;
                 retained.base_mut().chamfer_on_curves =
                     on_curves.get(index).copied().unwrap_or(false);
                 self.prepare_closed_chamfer_supports(k, id, solver)?;
@@ -1569,6 +1637,33 @@ impl FilletSession<'_> {
                     if let Some(slot) = wedges.get_mut(index) {
                         *slot = narrowest;
                     }
+                }
+            }
+        }
+        // An edge beside a curved face whose wedge is one angle all along it (a straight edge
+        // where a spline face is flat) holds its size with one offset, as an edge between planes
+        // does. Where the chain's edges between planes ask for another offset, taking theirs
+        // makes it another size (#36730): it keeps its own, and the chain's other edges are held
+        // station by station, as between two edges between planes that differ.
+        if !conic && !super::open_chains_one_offset() {
+            let steady = steady_beside_planes(
+                k,
+                target,
+                edges,
+                sizes,
+                &chains,
+                [&between_planes, &knife],
+                &wedges,
+            )?;
+            if !steady.is_empty() {
+                super::note_open_chain_stationwise();
+            }
+            for index in steady {
+                if let Some(slot) = between_planes.get_mut(index) {
+                    *slot = true;
+                }
+                if let Some(&id) = edges.get(index) {
+                    self.objects.own_offset_chamfers.push(id);
                 }
             }
         }
