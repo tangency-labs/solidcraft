@@ -10854,11 +10854,11 @@ fn a_reference_saved_under_a_numbered_piece_of_a_folded_round_cap_finds_that_pie
 /// A plate `length` (100) x 60 x 2.5 extruded and turned into a sheet by Recognize Sheet Metal, with
 /// one flange 20 mm down each of its two ends `x = 0` and `x = length`. Returns the flange.
 fn recognized_u(s: &mut Session) -> u64 {
-    run(s, "sketch.create", json!({"plane": "XY"}));
+    let sketch = run(s, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
     run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
     run(s, "sketch.dimension", json!({"entities": ["l1"], "value": "length = 100"}));
     run(s, "sketch.finish", json!({}));
-    run(s, "solid.extrude", json!({"sketch": 1, "distance": 2.5, "body_name": "U"}));
+    run(s, "solid.extrude", json!({"sketch": sketch, "distance": 2.5, "body_name": "U"}));
     run(s, "sheet.recognize", json!({"body": "U"}));
     run(s, "sheet.flange", json!({"edges": [[0, 30, 0], [100, 30, 0]], "height": 20}))["feature"].as_u64().unwrap()
 }
