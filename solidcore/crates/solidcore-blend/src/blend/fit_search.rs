@@ -77,7 +77,8 @@ pub fn candidate_under(bound: f64, size: f64, past: f64) -> Option<f64> {
 
 /// The largest size under `size`, and over `past`, that `room` holds for, of the sizes
 /// [`largest_that_fits`] takes: one is looked for a fifth smaller each time, then the steps
-/// between it and the one refused before it are halved. For a test that builds nothing. `None`
+/// between it and the one refused before it are halved. Where none of those has room, some between
+/// them are tried. For a test that builds nothing. `None`
 /// where none is found.
 ///
 /// `likely` is a quicker test that holds wherever `room` does: the search is made on it, and on
@@ -95,6 +96,9 @@ pub fn largest_with_room(
     search_room(size, past, room)
 }
 
+/// How many sizes between the steps are tried where none of the steps has room.
+const STEPPED_OVER_LOOKS: u32 = 32;
+
 /// [`largest_with_room`] on one test.
 fn search_room(size: f64, past: f64, mut room: impl FnMut(f64) -> bool) -> Option<f64> {
     if !(size.is_finite() && size > 1e-6) {
@@ -108,16 +112,37 @@ fn search_room(size: f64, past: f64, mut room: impl FnMut(f64) -> bool) -> Optio
     while least < without && at(least) <= past {
         least += 1;
     }
-    let mut with = loop {
+    // the sizes stepped over, between two without room each
+    let mut over = std::collections::VecDeque::new();
+    let mut found = None;
+    while without > least {
         let n = (without - without.div_ceil(5)).max(least);
-        if n >= without {
-            return None;
-        }
         if room(at(n)) {
-            break n;
+            found = Some(n);
+            break;
         }
+        over.push_back([n, without]);
         without = n;
-    };
+    }
+    // none of the steps: a size may have room though one under it has not (a round of it goes
+    // over a tip, a smaller one over none), so the widest of what was stepped over are halved
+    let mut looks = STEPPED_OVER_LOOKS;
+    while found.is_none() && looks > 0 {
+        let Some([lo, hi]) = over.pop_front() else {
+            break;
+        };
+        if hi - lo < 2 {
+            continue;
+        }
+        looks -= 1;
+        let n = lo + (hi - lo) / 2;
+        if room(at(n)) {
+            (found, without) = (Some(n), hi);
+        } else {
+            over.extend([[n, hi], [lo, n]]);
+        }
+    }
+    let mut with = found?;
     while without - with > 1 {
         let n = with + (without - with) / 2;
         if room(at(n)) {

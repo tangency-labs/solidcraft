@@ -134,14 +134,21 @@ fn clear_of_each_other(
     radius: f64,
 ) -> Option<bool> {
     let rec = input.rec;
+    let go_on = || watch.go_on().is_some();
     for (i, a) in rims.iter().enumerate() {
         for b in rims.iter().skip(i + 1) {
             watch.go_on()?;
             // rounds on two caps (the top and the bottom of one wall): both balls' reach
             let clear = if a.cap == b.cap {
-                contacts_apart(&contact(a)?, &contact(b)?, radius, rec.tolerance)
+                contacts_apart(&contact(a)?, &contact(b)?, radius, rec.tolerance, &go_on)
             } else {
-                rims_apart(&whole(input, a)?, &whole(input, b)?, radius, rec.tolerance)
+                rims_apart(
+                    &whole(input, a)?,
+                    &whole(input, b)?,
+                    radius,
+                    rec.tolerance,
+                    &go_on,
+                )
             };
             if !clear {
                 return Some(false);
@@ -155,7 +162,7 @@ fn clear_of_each_other(
 /// on where their rounds run on past an end, and no two rounds meet: each covers its cap from
 /// its rim to its contact there and nothing more, so two on one cap are apart where those
 /// contacts are; two on different caps where their rims are farther apart than both balls reach.
-fn clear(input: &Input<'_>, rims: &[Rim], radius: f64) -> Option<bool> {
+fn clear(watch: &Watch<'_>, input: &Input<'_>, rims: &[Rim], radius: f64) -> Option<bool> {
     let rec = input.rec;
     let mut edges: Vec<EdgeShape<'_>> = rec
         .edges
@@ -210,6 +217,7 @@ fn clear(input: &Input<'_>, rims: &[Rim], radius: f64) -> Option<bool> {
         &faces,
         &reach,
         rec.tolerance,
+        &|| watch.go_on().is_some(),
     ))
 }
 
@@ -424,7 +432,7 @@ fn round_rims(
     let rec = input.rec;
     let rims = rims_with_room(watch, input, picked, radius)?;
     watch.go_on()?;
-    if !clear(input, &rims, radius)? {
+    if !clear(watch, input, &rims, radius)? {
         return None;
     }
     let mut out = rec.clone();

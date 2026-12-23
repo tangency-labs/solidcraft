@@ -40,3 +40,23 @@ fn the_room_just_over_what_fits_is_found() {
         None
     );
 }
+
+/// Room over a band alone, none under it, is found where every step passes it by.
+#[test]
+fn a_band_of_room_between_two_steps_is_found() {
+    for (low, high) in [(2.9, 3.1), (2.86, 2.95), (3.25, 3.5)] {
+        let room = |r: f64| r >= low && r < high;
+        let found = largest_with_room(4.0, 2.85, room, room).unwrap();
+        assert!(
+            found < high && found > high - 0.0021,
+            "{low}..{high}: {found}"
+        );
+    }
+    let mut looks = 0;
+    let none = |_: f64| {
+        looks += 1;
+        false
+    };
+    assert_eq!(largest_with_room(4.0, 2.85, none, |_| false), None);
+    assert!(looks < 40, "{looks}");
+}

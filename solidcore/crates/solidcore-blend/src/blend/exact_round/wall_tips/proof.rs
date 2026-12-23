@@ -314,12 +314,12 @@ impl Cut<'_> {
 
     /// A proved bound of how far the cubic Hermite piece through `a` and `b` is from the
     /// section anywhere between them, and the t's the section reaches there. `beyond`: the
-    /// profile's next polynomial where the section passes into it within `sliver` of an end.
+    /// profile's other polynomials, those the section passes into within `sliver` of an end.
     pub(super) fn cubic_error(
         &self,
         a: &Node,
         b: &Node,
-        beyond: Option<&ProfilePiece>,
+        beyond: &[&ProfilePiece],
         sliver: f64,
     ) -> Option<(f64, [f64; 2])> {
         let near = Ivl::new(a.t.min(b.t), a.t.max(b.t));
@@ -354,7 +354,7 @@ impl Cut<'_> {
             slope += apart(1, &end.d);
         }
         worst += value + h * slope * (4.0 / 27.0);
-        if let Some(next) = beyond {
+        for &next in beyond {
             // both polynomials' sections leave the break with one value and one slope: over the
             // sliver they part by half their second derivatives' sum
             let other = Cut {
@@ -509,12 +509,16 @@ pub(super) fn clear_of_the_wall(
     // the fit's bound, and rounding
     let off = off + 64.0 * f64::EPSILON * size;
     let need = r - tol + off;
+    // the pairs one at a time, so no more are held than one of them is halved into
+    let mut pairs = centre
+        .iter()
+        .flat_map(|c| prof.pieces.iter().map(move |w| (c, w)));
     let mut left: Vec<(ProfilePiece, ProfilePiece)> = Vec::new();
-    for c in centre {
-        left.extend(prof.pieces.iter().map(|w| (c.clone(), w.clone())));
-    }
     let mut looked = 0usize;
-    while let Some((c, w)) = left.pop() {
+    while let Some((c, w)) = left
+        .pop()
+        .or_else(|| pairs.next().map(|(c, w)| (c.clone(), w.clone())))
+    {
         if looked.trailing_zeros() >= 8 {
             watch.go_on()?;
         }
@@ -625,7 +629,7 @@ mod tests {
         };
         for (from, to) in [(0.2, 0.5), (0.7, 1.1), (1.2, 1.5)] {
             let (a, b) = (node(from), node(to));
-            let (bound, reach) = cut.cubic_error(&a, &b, None, 0.0).unwrap();
+            let (bound, reach) = cut.cubic_error(&a, &b, &[], 0.0).unwrap();
             let h = to - from;
             let mut worst = 0.0_f64;
             for i in 0..=1000 {
@@ -658,7 +662,7 @@ mod tests {
             );
             let mut moved = b;
             moved.p[1] += 1e-3;
-            assert!(cut.cubic_error(&a, &moved, None, 0.0).unwrap().0 >= 1e-3);
+            assert!(cut.cubic_error(&a, &moved, &[], 0.0).unwrap().0 >= 1e-3);
         }
     }
 

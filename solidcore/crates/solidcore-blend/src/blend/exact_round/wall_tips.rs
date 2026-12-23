@@ -955,11 +955,13 @@ impl EndCut<'_> {
             for w in points.windows(2) {
                 self.watch.go_on()?;
                 let [(pa, a), (pb, b)] = *w else { return None };
-                // where a break a sliver from the run's end makes no span of its own
-                let beyond = [a.0, b.0]
-                    .iter()
-                    .filter_map(|&t| self.prof.piece_at(t))
-                    .find(|&i| i != own);
+                // where a break a sliver from the run's end makes no span of its own: each
+                // other polynomial from the one it starts on to the one it ends on
+                let (i, j) = (self.prof.piece_at(a.0)?, self.prof.piece_at(b.0)?);
+                let beyond: Vec<&ProfilePiece> = (i.min(j)..=i.max(j))
+                    .filter(|&i| i != own)
+                    .filter_map(|i| self.prof.pieces.get(i))
+                    .collect();
                 let cut = Cut {
                     piece: self.prof.pieces.get(own)?,
                     way,
@@ -968,12 +970,7 @@ impl EndCut<'_> {
                     normal: self.normal,
                     level: self.level,
                 };
-                let proved = cut.cubic_error(
-                    &node(pa, a),
-                    &node(pb, b),
-                    beyond.and_then(|i| self.prof.pieces.get(i)),
-                    LEAST_ANGLE,
-                );
+                let proved = cut.cubic_error(&node(pa, a), &node(pb, b), &beyond, LEAST_ANGLE);
                 let Some((_, reach)) = proved.filter(|p| exceeds(tol, p.0 + rounding)) else {
                     n *= 2;
                     continue 'finer;
@@ -1192,6 +1189,7 @@ pub fn wall_round(watch: &Watch<'_>, rim: &WallRim<'_>) -> Option<WallRound> {
         degree,
         reversed,
         heights,
+        lean,
     } = read_rim(rim, r, tol)?;
     let (side, run) = (prof.side, prof.run);
     let spans = spans(&prof, r, tol)?;
@@ -1393,7 +1391,7 @@ pub fn wall_round(watch: &Watch<'_>, rim: &WallRim<'_>) -> Option<WallRound> {
                     cut,
                     Some((
                         contact,
-                        Flank::new(&prof, &frame, &row, heights, r, fit.bound)?,
+                        Flank::new(&prof, &frame, &row, heights, r, fit.bound + lean)?,
                     )),
                     fit.curve.degree,
                     fit.curve.knots,
@@ -1524,6 +1522,8 @@ struct Read {
     reversed: bool,
     /// The wall's top and foot, off the cap along its normal.
     heights: [f64; 2],
+    /// How far the wall is from its top pushed straight along the cap's normal at most.
+    lean: f64,
 }
 
 /// The rim's profile, or `None` where its wall is not one pushed out of the cap.
@@ -1554,19 +1554,20 @@ fn read_rim(rim: &WallRim<'_>, r: f64, tol: f64) -> Option<Read> {
         .iter()
         .chain(row1)
         .fold(1.0_f64, |s, &p| s.max(norm(p)));
+    // rounding, which grows with the distance from the origin, and never past the tolerance
+    let slack = (SHAPE_REL * size).min(tol);
     let push = sub(*row1.first()?, *row0.first()?);
+    let mut lean = 0.0_f64;
     for (&a, &b) in row0.iter().zip(row1) {
-        if exceeds(norm(sub(sub(b, a), push)), SHAPE_REL * size) {
+        let down = sub(b, a);
+        let aside = norm(cross(down, n));
+        if exceeds(norm(sub(down, push)).max(aside), slack) {
             return None;
         }
-    }
-    if exceeds(norm(cross(push, n)), SHAPE_REL * size) {
-        return None;
+        lean = lean.max(aside);
     }
     let (h0, h1) = (height(*row0.first()?), height(*row1.first()?));
-    if row0
-        .iter()
-        .any(|&p| exceeds((height(p) - h0).abs(), SHAPE_REL * size))
+    if row0.iter().any(|&p| exceeds((height(p) - h0).abs(), slack))
         || !exceeds(h0.max(h1), -tol)
         || !exceeds(-r - 10.0 * tol, h0.min(h1))
     {
@@ -1628,6 +1629,7 @@ fn read_rim(rim: &WallRim<'_>, r: f64, tol: f64) -> Option<Read> {
         degree,
         reversed,
         heights: [h0.max(h1), h0.min(h1)],
+        lean,
     })
 }
 

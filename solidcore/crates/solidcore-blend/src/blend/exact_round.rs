@@ -1384,12 +1384,14 @@ fn stretches(plane: &Plane, e: &PlaneEdge<'_>, piece: &Piece) -> Option<Vec<Stre
 /// Whether the two edges are proved to stay `gap` apart everywhere but within `reach` of a
 /// point of `shared`: by the boxes of their control points, halved until they are apart.
 fn stay_apart(a: &[Stretch], b: &[Stretch], shared: &[[f64; 2]], reach: f64, gap: f64) -> bool {
-    let mut left: Vec<(Stretch, Stretch)> = a
-        .iter()
-        .flat_map(|x| b.iter().map(|y| (x.clone(), y.clone())))
-        .collect();
+    // the pairs one at a time, so no more are held than one of them is halved into
+    let mut pairs = a.iter().flat_map(|x| b.iter().map(move |y| (x, y)));
+    let mut left: Vec<(Stretch, Stretch)> = Vec::new();
     let mut looked = 0;
-    while let Some((x, y)) = left.pop() {
+    while let Some((x, y)) = left
+        .pop()
+        .or_else(|| pairs.next().map(|(x, y)| (x.clone(), y.clone())))
+    {
         looked += 1;
         if looked > MAX_STRETCHES {
             return false;

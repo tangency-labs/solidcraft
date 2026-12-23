@@ -729,21 +729,23 @@ pub fn clear_of_the_rest(
     reach: &[(usize, f64)],
     tol: f64,
 ) -> bool {
-    clear_within(edges, faces, reach, tol, 0.25, false)
+    clear_within(edges, faces, reach, tol, 0.25, false, &|| true)
 }
 
 /// [`clear_of_the_rest`] with less slack: curves followed at a sixty-fourth of the least reach
 /// instead of a quarter, a face on a plane held by its plane where that is clear, and another
 /// rounded edge kept from each by that one's reach alone: whether two rounds meet is asked of
 /// what they cut to ([`contacts_apart`]), not of the edges, one of which may run on out of the body.
+/// False once `go_on` is: a stop the caller tells from an answer.
 #[must_use]
 pub fn clear_of_the_rest_closely(
     edges: &[EdgeShape<'_>],
     faces: &[FaceShape<'_>],
     reach: &[(usize, f64)],
     tol: f64,
+    go_on: &dyn Fn() -> bool,
 ) -> bool {
-    clear_within(edges, faces, reach, tol, 1.0 / 64.0, true)
+    clear_within(edges, faces, reach, tol, 1.0 / 64.0, true, go_on)
 }
 
 /// Whether `edge` stays farther than `need` from the plane `surface`, on one side of it, by the
@@ -784,16 +786,29 @@ pub fn runs_straight(points: &[V3]) -> bool {
 }
 
 /// Whether two rounds of `radius` on one cap keep apart, by the curves they meet it on.
+/// False once `go_on` is.
 #[must_use]
-pub fn contacts_apart(a: &[EdgeShape<'_>], b: &[EdgeShape<'_>], radius: f64, tol: f64) -> bool {
-    apart(a, b, 0.0, radius / FOLLOW_SHARE, tol)
+pub fn contacts_apart(
+    a: &[EdgeShape<'_>],
+    b: &[EdgeShape<'_>],
+    radius: f64,
+    tol: f64,
+    go_on: &dyn Fn() -> bool,
+) -> bool {
+    apart(a, b, 0.0, radius / FOLLOW_SHARE, tol, go_on)
 }
 
 /// Whether two rounds of `radius` on different caps keep apart, by their rims: farther than
-/// both balls reach.
+/// both balls reach. False once `go_on` is.
 #[must_use]
-pub fn rims_apart(a: &[EdgeShape<'_>], b: &[EdgeShape<'_>], radius: f64, tol: f64) -> bool {
-    apart(a, b, 2.0 * radius, radius / FOLLOW_SHARE, tol)
+pub fn rims_apart(
+    a: &[EdgeShape<'_>],
+    b: &[EdgeShape<'_>],
+    radius: f64,
+    tol: f64,
+    go_on: &dyn Fn() -> bool,
+) -> bool {
+    apart(a, b, 2.0 * radius, radius / FOLLOW_SHARE, tol, go_on)
 }
 
 /// The share of the radius curves are followed at to tell two rounds apart, which is the room
@@ -801,15 +816,24 @@ pub fn rims_apart(a: &[EdgeShape<'_>], b: &[EdgeShape<'_>], radius: f64, tol: f6
 const FOLLOW_SHARE: f64 = 256.0;
 
 /// Whether the curves `a` keep farther than `need` from the curves `b`, each followed at `step`.
-fn apart(a: &[EdgeShape<'_>], b: &[EdgeShape<'_>], need: f64, step: f64, tol: f64) -> bool {
+fn apart(
+    a: &[EdgeShape<'_>],
+    b: &[EdgeShape<'_>],
+    need: f64,
+    step: f64,
+    tol: f64,
+    go_on: &dyn Fn() -> bool,
+) -> bool {
     let paths = |list: &[EdgeShape<'_>]| -> Option<Vec<Path>> {
         list.iter().map(|e| edge_path(e, step)).collect()
     };
     let (Some(a), Some(b)) = (paths(a), paths(b)) else {
         return false;
     };
-    a.iter()
-        .all(|p| b.iter().all(|q| exceeds(path_gap(p, q), need + 10.0 * tol)))
+    a.iter().all(|p| {
+        b.iter()
+            .all(|q| exceeds(path_gap(p, q, go_on), need + 10.0 * tol))
+    })
 }
 
 fn clear_within(
@@ -819,6 +843,7 @@ fn clear_within(
     tol: f64,
     share: f64,
     closely: bool,
+    go_on: &dyn Fn() -> bool,
 ) -> bool {
     let tol = tol.max(1e-7);
     let Some(least) = reach.iter().map(|&(_, w)| w).reduce(f64::min) else {
@@ -872,7 +897,7 @@ fn clear_within(
             let Some(other) = &path else {
                 return false;
             };
-            if !exceeds(path_gap(link, other), need) {
+            if !exceeds(path_gap(link, other, go_on), need) {
                 return false;
             }
         }
@@ -890,7 +915,7 @@ fn clear_within(
             {
                 continue;
             }
-            if !face_clear(face, link, w + 10.0 * tol, step, most) {
+            if !face_clear(face, link, w + 10.0 * tol, step, most, go_on) {
                 return false;
             }
         }
@@ -901,13 +926,23 @@ fn clear_within(
 /// Whether `face` keeps farther than `need` from `link`: its surface over its (u, v) box at a
 /// grid made finer (from 8 by 8 to at most `most` by `most`) until the least distance less the
 /// grid's widest step clears `need`; `false` once the grid is a `step` fine and does not.
-fn face_clear(face: &FaceShape<'_>, link: &Path, need: f64, step: f64, most: u32) -> bool {
+fn face_clear(
+    face: &FaceShape<'_>,
+    link: &Path,
+    need: f64,
+    step: f64,
+    most: u32,
+    go_on: &dyn Fn() -> bool,
+) -> bool {
     let Ok(eval) = SurfaceEval::new(face.net.unwrap_or(face.surface)) else {
         return false;
     };
     let [[u0, u1], [v0, v1]] = face.domain;
     let mut n = 8u32;
     loop {
+        if !go_on() {
+            return false;
+        }
         let at = |i: u32, j: u32| {
             let (u, v) = (
                 u0 + (u1 - u0) * f64::from(i) / f64::from(n),
@@ -947,7 +982,7 @@ fn face_clear(face: &FaceShape<'_>, link: &Path, need: f64, step: f64, most: u32
                 }
             }
         }
-        let gap = path_gap(link, &Path::Points(grid, widest));
+        let gap = path_gap(link, &Path::Points(grid, widest), go_on);
         if exceeds(gap, need) {
             return true;
         }
@@ -1102,8 +1137,12 @@ fn box_gap(a: &[V3; 2], b: &[V3; 2]) -> f64 {
     norm(g)
 }
 
-/// A distance no greater than the least between the two curves.
-fn path_gap(a: &Path, b: &Path) -> f64 {
+/// How many distances between two paths are taken from one look for a stop to the next.
+const GAPS_A_LOOK: usize = 1 << 20;
+
+/// A distance no greater than the least between the two curves; none is known (`-inf`) once
+/// `go_on` is false.
+fn path_gap(a: &Path, b: &Path, go_on: &dyn Fn() -> bool) -> f64 {
     match (a, b) {
         (Path::Segment(p, q), Path::Segment(r, s)) => segment_gap(*p, *q, *r, *s),
         (Path::Segment(p, q), Path::Points(pts, slack))
@@ -1115,9 +1154,14 @@ fn path_gap(a: &Path, b: &Path) -> f64 {
         }
         (Path::Points(a, sa), Path::Points(b, sb)) => {
             let mut least = f64::INFINITY;
-            for &x in a {
-                for &y in b {
-                    least = least.min(norm(sub(x, y)));
+            for some in a.chunks((GAPS_A_LOOK / b.len().max(1)).max(1)) {
+                if !go_on() {
+                    return f64::NEG_INFINITY;
+                }
+                for &x in some {
+                    for &y in b {
+                        least = least.min(norm(sub(x, y)));
+                    }
                 }
             }
             least - sa - sb

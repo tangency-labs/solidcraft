@@ -41,13 +41,13 @@ pub struct Flank {
     /// The ball's side of the wall, along its natural normal.
     side: f64,
     radius: f64,
-    /// The offset fit's proved bound.
+    /// The offset fit's proved bound, and how far the wall is from its top pushed straight down.
     bound: f64,
 }
 
 impl Flank {
     /// The definition of the flank whose edge on the wall is `row` (in the cap's plane), its
-    /// contact on the cap fitted within `bound`; the wall runs between the `heights`, top first.
+    /// contact on the cap, and the wall itself, within `bound`; the wall runs between the `heights`, top first.
     pub(super) fn new(
         prof: &Profile,
         frame: &Frame2,

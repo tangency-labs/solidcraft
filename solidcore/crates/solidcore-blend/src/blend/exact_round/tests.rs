@@ -295,3 +295,95 @@ fn a_wall_tip_round_stops_when_its_kernel_does() {
     assert!(polls < 10);
     assert!(watch.finish(Some(1)).is_err());
 }
+
+/// A wall that leans from its cap's normal by more than the tolerance is refused, however far
+/// from the origin it stands: the round's definition has it upright.
+#[test]
+fn a_leaning_wall_far_from_the_origin_has_no_wall_tip_round() {
+    use super::wall_tips::{wall_round, WallRim, Watch};
+    let kernel = Kernel::new(&crate::kernel::KernelOptions::default());
+    let watch = Watch::new(&kernel);
+    let far = 1700.0;
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 3.0, 3.0, 3.0];
+    let cap = Surface::Plane {
+        origin: [0.0; 3],
+        u_axis: [1.0, 0.0, 0.0],
+        v_axis: [0.0, 1.0, 0.0],
+    };
+    let end_at = |x: f64| Surface::Plane {
+        origin: [x, 0.0, 0.0],
+        u_axis: [0.0, 1.0, 0.0],
+        v_axis: [0.0, 0.0, 1.0],
+    };
+    let (left, right) = (end_at(far), end_at(far + 30.0));
+    let top = [
+        [0.0, 0.0],
+        [5.0, 0.0],
+        [10.0, 0.0],
+        [20.0, 0.0],
+        [25.0, 0.0],
+        [30.0, 0.0],
+    ];
+    for (lean, built) in [(0.0, true), (2.0e-8, true), (1.0e-6, false)] {
+        let points: Vec<Vec<V3>> = top
+            .iter()
+            .map(|p| vec![[far + p[0], p[1], 0.0], [far + p[0], p[1] + lean, -20.0]])
+            .collect();
+        let wall = Surface::Spline {
+            u_knots: knots.clone(),
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            points,
+        };
+        let made = wall_round(
+            &watch,
+            &WallRim {
+                cap: &cap,
+                cap_outward: true,
+                wall: &wall,
+                ends: [[far, 0.0, 0.0], [far + 30.0, 0.0, 0.0]],
+                cap_along: true,
+                end_planes: [&left, &right],
+                radius: 3.0,
+                tolerance: 1e-7,
+            },
+        );
+        assert_eq!(made.is_some(), built, "leaning {lean}");
+    }
+}
+
+/// A stop ends a long comparison of two curves part way.
+#[test]
+fn a_comparison_of_two_curves_stops_when_asked() {
+    use super::chain::{contacts_apart, EdgeShape};
+    let line = |y: f64| Curve::Spline {
+        knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: vec![[0.0, y, 0.0], [100.0, y, 0.0]],
+    };
+    let (a, b) = (line(0.0), line(50.0));
+    let shape = |curve| {
+        [EdgeShape {
+            curve,
+            form: None,
+            interval: [0.0, 1.0],
+            vertices: [0, 0],
+        }]
+    };
+    let looks = std::cell::Cell::new(0);
+    let look = |most: u32| {
+        looks.set(looks.get() + 1);
+        looks.get() <= most
+    };
+    assert!(contacts_apart(&shape(&a), &shape(&b), 5.0, 1e-7, &|| look(
+        u32::MAX
+    )));
+    assert!(looks.get() > 4);
+    looks.set(0);
+    assert!(!contacts_apart(
+        &shape(&a),
+        &shape(&b),
+        5.0,
+        1e-7,
+        &|| look(2)
+    ));
+    assert_eq!(looks.get(), 3);
+}
