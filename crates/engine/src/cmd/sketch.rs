@@ -2258,6 +2258,7 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
     s.undo.truncate(start);
     if changed {
         s.undo.push(Snapshot {
+            id: crate::StepId::next(),
             label: "Edit Sketch".into(),
             steps: folded_steps,
             doc: Arc::new(before),
