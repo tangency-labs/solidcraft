@@ -1930,11 +1930,12 @@ fn extreme_boxes(boxes: &[DirectionBox], work: &ExactWork<'_>) -> Option<[Direct
         }
         if let Some([cw, ccw]) = &ends {
             // strictly between the rays, the whole box: nothing to widen
-            work.count_direction_tests(2);
-            if direction_cross(&point(cw.ray), b).0 > 0.0
-                && direction_cross(b, &point(ccw.ray)).0 > 0.0
-            {
-                continue;
+            work.count_direction_tests(1);
+            if direction_cross(&point(cw.ray), b).0 > 0.0 {
+                work.count_direction_tests(1);
+                if direction_cross(b, &point(ccw.ray)).0 > 0.0 {
+                    continue;
+                }
             }
         }
         for ray in [[x0, y0], [x1, y0], [x0, y1], [x1, y1]] {
@@ -1981,8 +1982,8 @@ fn widened_cone(
     }
 }
 
-/// The exact sign of `a x b`: `Greater` where `b` lies counterclockwise of `a`. In rationals
-/// only where the rounded interval holds 0; `None` for a coordinate not finite.
+/// The exact sign of `a x b`: `Greater` where `b` lies counterclockwise of `a`. Exact
+/// products only where the rounded interval holds 0; `None` for a coordinate not finite.
 fn exact_turn(a: [f64; 2], b: [f64; 2]) -> Option<Ordering> {
     let point = |r: [f64; 2]| [(r[0], r[0]), (r[1], r[1])];
     let (lo, hi) = direction_cross(&point(a), &point(b));
@@ -1992,9 +1993,7 @@ fn exact_turn(a: [f64; 2], b: [f64; 2]) -> Option<Ordering> {
     if hi < 0.0 {
         return Some(Ordering::Less);
     }
-    let [ax, ay] = a.map(ExactRat::from_f64);
-    let [bx, by] = b.map(ExactRat::from_f64);
-    ax?.mul(&by?)?.cmp_val(&ay?.mul(&bx?)?)
+    cad_geom::exact::diff_products_sign(a[0], b[1], a[1], b[0]).map(|sign| sign.cmp(&0))
 }
 
 fn union_univalent_default_normal(
