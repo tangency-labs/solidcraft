@@ -481,7 +481,7 @@ fn end_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "frame.end_plate.inspect";
-    let args: InspectParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let args: InspectParams = crate::schema::read(cmd, p)?;
     let id = super::edit::feature_id(s, p.get("feature"), cmd)?;
     let f = s.doc.feature(id).ok_or_else(|| bad(cmd, "no such feature"))?;
     let FeatureKind::FrameEndPlate { mark, variant, ends, plate, holes, bolt, slot, face, mating, direction, .. } = &f.kind else {
@@ -656,7 +656,7 @@ fn inspect_kind(k: MatingKind) -> InspectMating {
 /// names go with it, a name the old mark made made again from the new one.
 fn split(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "frame.end_plate.split";
-    let args: SplitParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let args: SplitParams = crate::schema::read(cmd, p)?;
     let id = super::edit::feature_id(s, p.get("feature"), cmd)?;
     let f = s.doc.feature(id).cloned().ok_or_else(|| bad(cmd, "no such feature"))?;
     let FeatureKind::FrameEndPlate { mark: was, ends, face, .. } = &f.kind else {
