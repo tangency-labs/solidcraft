@@ -5286,6 +5286,63 @@ pub(super) fn sections_apart(
     }))
 }
 
+/// (not in the fork, solidcraft#29693) Whether `surfaces` are one cone or cylinder square to `up`
+/// between the heights `heights` over `at`: at both ends their circles ([`section_circle`]) are
+/// the same within `tolerance`, and so at every height between, where centres and radii are
+/// linear.
+///
+/// # Errors
+///
+/// Those of the surfaces' exact classes.
+pub(super) fn one_cone(
+    k: &Kernel,
+    surfaces: [&Surface; 2],
+    at: Vec3,
+    up: Vec3,
+    heights: [f64; 2],
+    tolerance: f64,
+) -> Result<bool> {
+    let (Some(Exact::Quadric(a)), Some(Exact::Quadric(b))) = (
+        exact_class(k, surfaces[0], tolerance)?,
+        exact_class(k, surfaces[1], tolerance)?,
+    ) else {
+        return Ok(false);
+    };
+    Ok(heights.iter().all(|&h| {
+        let circle = |q: &Implicit| section_circle(at + up * h, up, q, tolerance);
+        let (Some((p, r, _)), Some((q, t, _))) = (circle(&a), circle(&b)) else {
+            return false;
+        };
+        p.distance(q) <= tolerance && (r - t).abs() <= tolerance
+    }))
+}
+
+/// (not in the fork, solidcraft#29693) Whether `surface` runs along the unit vector `up` near
+/// `at`: a plane or cylinder that is its own image moved that way, within `tolerance` over the
+/// sizes in play.
+///
+/// # Errors
+///
+/// Those of the surface's exact class.
+pub(super) fn runs_along(
+    k: &Kernel,
+    surface: &Surface,
+    up: Vec3,
+    at: Vec3,
+    tolerance: f64,
+) -> Result<bool> {
+    Ok(match exact_class(k, surface, tolerance)? {
+        Some(Exact::Plane(plane)) => {
+            let size = (at - plane.point).length().max(1.0);
+            plane.normal.dot(up).abs() * size <= tolerance
+        }
+        Some(Exact::Quadric(q)) => {
+            section_circle(at, up, &q, tolerance).is_some_and(|(_, _, slope)| slope == 0.0)
+        }
+        _ => false,
+    })
+}
+
 /// (not in the fork, solidcraft#29693) Whether the band of the cylinder `wall` (a point of its
 /// axis and its radius) along `up`, between the heights `heights` over that point, lies more than
 /// `tolerance` (less than 0: up to so far past the face) inside the material of the face on `surface` whose outward normal at `at` is

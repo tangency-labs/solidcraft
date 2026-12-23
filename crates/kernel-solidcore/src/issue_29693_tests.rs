@@ -78,3 +78,62 @@ fn a_cone_top_raised_past_its_rim_notch_is_refused_with_the_limit() {
         "cut off at y = -5, 18: {e}"
     );
 }
+
+/// The cone of `height`, r(z) = 25 - 0.3 z, less round notches of (axis, radius, floor) down through
+/// its top and less a box `off`.
+fn cone_cut(height: f64, notches: &[(Vec2, f64, f64)], off: Option<(Vec3, Vec3)>) -> Body {
+    let outer = Loop2::polygon(&[Vec2::ZERO, Vec2::new(25.0, 0.0), Vec2::new(25.0 - 0.3 * height, height), Vec2::new(0.0, height)]);
+    let side = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let mut body = revolve(&side, &[Region2 { outer, holes: Vec::new() }], Vec2::ZERO, Vec2::Y, TAU).unwrap().remove(0);
+    for &(at, r, floor) in notches {
+        let tool = cylinder(Vec3::new(at.x, at.y, floor), Vec3::Z, r, height - floor).unwrap();
+        body = boolean(&body, &tool, BoolOp::Cut).unwrap().unwrap();
+    }
+    let Some((low, high)) = off else { return body };
+    boolean(&body, &box_solid(low, high).unwrap(), BoolOp::Cut).unwrap().unwrap()
+}
+
+/// The cone with a flat 5 mm from its axis and the notch across from it, on each of the four sides: the
+/// raised part is the taller one cut the same way. But for the flat at x = 5 the cone's side is two
+/// faces, split at its seam, and with the flat at x = -5 the split runs through the notch.
+#[test]
+fn a_cone_cut_off_on_any_side_rises_past_its_rim_notch() {
+    let (low, high) = (Vec3::new(-60.0, -60.0, -5.0), Vec3::new(60.0, 60.0, 100.0));
+    for (notch, off) in [
+        (Vec2::new(-10.0, 0.0), (Vec3::new(5.0, low.y, low.z), high)),
+        (Vec2::new(0.0, -10.0), (Vec3::new(low.x, 5.0, low.z), high)),
+        (Vec2::new(10.0, 0.0), (low, Vec3::new(-5.0, high.y, high.z))),
+        (Vec2::new(0.0, 10.0), (low, Vec3::new(high.x, -5.0, high.z))),
+    ] {
+        let notches = [(notch, 1.2, 40.0)];
+        let part = cone_cut(50.0, &notches, Some(off));
+        for d in [8.0, 15.0] {
+            let body = offset_faces(&part, &[Vec3::new(0.0, 0.0, 50.0)], d).unwrap_or_else(|e| panic!("{notch:?} {d}: {e}"));
+            let want = measure(&cone_cut(50.0 + d, &notches, Some(off))).unwrap().volume;
+            let got = measure(&body).unwrap().volume;
+            assert!((got - want).abs() < 1e-5, "{notch:?} {d}: {got}, want {want}");
+        }
+        let e = offset_faces(&part, &[Vec3::new(0.0, 0.0, 50.0)], 18.0).unwrap_err().to_string();
+        assert!(e.ends_with("keep the distance below 4 mm in magnitude"), "{notch:?} 18: {e}");
+    }
+}
+
+/// Where one notch has left the raised rim and the body still does not come out, the refusal names the
+/// height at which it left, as before notches were closed. Two notches 10.24 from the axis, the
+/// second's floor cut by the side: the first leaves at (25 - (10.24 - 1.2)) / 0.3 = 53.2. And a notch
+/// that a flat at x = 0.13 cuts into, with one 10.4 out and r 0.5: (25 - 9.9) / 0.3 = 50.333.
+#[test]
+fn a_cone_top_past_one_of_two_notches_names_the_first() {
+    let polar = |angle: f64, r: f64| {
+        let a = angle.to_radians();
+        Vec2::new(r * cad_geom::det::cos(a), r * cad_geom::det::sin(a))
+    };
+    let shallow = cone_cut(50.0, &[(polar(161.27, 10.24), 1.2, 44.0), (polar(273.9, 10.24), 2.0, 44.0)], None);
+    let flat = (Vec3::new(0.13, -60.0, -5.0), Vec3::new(60.0, 60.0, 100.0));
+    let cut_into = cone_cut(50.0, &[(polar(276.97, 9.21), 1.2, 44.0), (polar(170.09, 10.4), 0.5, 40.0)], Some(flat));
+    for (part, d, room) in [(shallow, 5.0, "3.2"), (cut_into, 16.0, "0.333333")] {
+        let e = offset_faces(&part, &[Vec3::new(-5.0, 0.0, 50.0)], d).unwrap_err().to_string();
+        let want = format!("the face would move past the curved face beside it; keep the distance below {room} mm in magnitude");
+        assert!(e.ends_with(&want), "{d}: {e}");
+    }
+}

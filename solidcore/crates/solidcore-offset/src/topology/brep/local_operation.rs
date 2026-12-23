@@ -66,6 +66,7 @@
 //! lifts to one edge, where it was refused as a seam opened.
 
 use crate::math::det;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::blend::fillet_section::interval::Ivl;
@@ -1589,15 +1590,13 @@ pub(crate) fn local_operation_for_thread(
                 .is_some_and(|s| matches!(s.kind(), SurfaceKind::Cone(_) | SurfaceKind::Torus(_)))
         })
         .then(|| surfaces.clone());
-    let refused = match attempted(
-        k,
-        b,
-        faces,
-        surfaces,
-        notifications,
-        Attempt::AsGiven,
+    let closed_a_recess = Cell::new(false);
+    let how = How {
+        attempt: Attempt::AsGiven,
         rounded_seam_joined,
-    ) {
+        closed_a_recess: &closed_a_recess,
+    };
+    let refused = match attempted(k, b, faces, surfaces, notifications, how) {
         Ok(Some(())) => return Ok(()),
         Ok(None) => {
             return Err(broken(
@@ -1614,26 +1613,31 @@ pub(crate) fn local_operation_for_thread(
         ))
     );
     let off_the_seam = again.clone().filter(|_| seam_opened);
+    // (solidcraft#29693) a move that leaves a recess behind and does not build with it closed is
+    // refused as one that cannot close it, naming how far the face can go
+    let recess_open = again.clone().filter(|_| closed_a_recess.get());
     for (surfaces, attempt) in [
         (again, Attempt::SeamsTurnedClear),
         (off_the_seam, Attempt::TrimsOffTheirSeam),
     ] {
         let Some(surfaces) = surfaces else { continue };
-        match attempted(
-            k,
-            b,
-            faces,
-            surfaces,
-            notifications,
-            attempt,
-            rounded_seam_joined,
-        ) {
+        match attempted(k, b, faces, surfaces, notifications, How { attempt, ..how }) {
             Ok(Some(())) => return Ok(()),
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             Ok(None) | Err(_) => {}
         }
     }
-    Err(refused)
+    let Some(surfaces) = recess_open else {
+        return Err(refused);
+    };
+    let how = How {
+        attempt: Attempt::RecessesLeftOpen,
+        ..how
+    };
+    match attempted(k, b, faces, surfaces, notifications, how)? {
+        Some(()) => Ok(()),
+        None => Err(refused),
+    }
 }
 
 /// How [`local_operation`] tries to build.
@@ -1648,6 +1652,20 @@ enum Attempt {
     /// As given, a cone's or cylinder's trims taken off their seam by up to the seam edge's
     /// tolerance ([`seams_kept`]).
     TrimsOffTheirSeam,
+    /// As given, a recess the move leaves behind not closed into a window of the side beside it
+    /// ([`OffsetExecutive::set_close_recesses`]).
+    RecessesLeftOpen,
+}
+
+/// An [`Attempt`] with what the caller of [`local_operation`] asked, and what it finds out.
+#[derive(Debug, Clone, Copy)]
+struct How<'a> {
+    attempt: Attempt,
+    /// Of a thread's move ([`local_operation_for_thread`]): its rounded seam is joined.
+    rounded_seam_joined: bool,
+    /// Set by an attempt as given: whether it closed a recess the move leaves behind, and so may
+    /// have failed for that.
+    closed_a_recess: &'a Cell<bool>,
 }
 
 /// One `attempt` of [`local_operation`]. (not upstream) A refusal or a failure leaves `b` as it
@@ -1660,25 +1678,14 @@ fn attempted(
     faces: &[FaceId],
     surfaces: Vec<Surface>,
     notifications: &mut OffsetNotifications<'_>,
-    attempt: Attempt,
-    rounded_seam_joined: bool,
+    how: How<'_>,
 ) -> Result<Option<()>> {
     use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
     let records = notifications.records.clone();
     let attributes = notifications.attributes.clone();
     let done = catch_unwind(AssertUnwindSafe(|| {
         b.with_rollback_untouched(
-            |b| {
-                local_operation_on(
-                    k,
-                    b,
-                    faces,
-                    surfaces,
-                    &mut *notifications,
-                    attempt,
-                    rounded_seam_joined,
-                )
-            },
+            |b| local_operation_on(k, b, faces, surfaces, &mut *notifications, how),
             |r| matches!(r, Ok(Some(()))),
         )
     }));
@@ -1741,8 +1748,7 @@ fn local_operation_on(
     faces: &[FaceId],
     surfaces: Vec<Surface>,
     notifications: &mut OffsetNotifications<'_>,
-    attempt: Attempt,
-    rounded_seam_joined: bool,
+    how: How<'_>,
 ) -> Result<Option<()>> {
     // (not upstream) the input as it was before anything changes, its standing measured only
     // where the final gate (`refuse_unsound`) needs it to hold the operation to what it adds
@@ -1769,11 +1775,16 @@ fn local_operation_on(
         }
     }
     clear_torus_gap_seams(k, b, &all_faces, &moving, TorusWay::Tube)?;
-    if attempt == Attempt::SeamsTurnedClear {
+    let mut all_faces = all_faces;
+    if how.attempt == Attempt::SeamsTurnedClear {
+        let joined = join_recessed_sides(k, b, &moving)?;
+        if joined {
+            all_faces = bp1::faces(b, None)?;
+        }
         let cones = clear_cone_seams(k, b, &all_faces, &moving, faces, &mut given)?;
         let rings = clear_torus_gap_seams(k, b, &all_faces, &moving, TorusWay::Axis)?;
         let rims = clear_torus_rim_seams(k, b, &all_faces, &moving, faces, &mut given)?;
-        if !(cones || rings || rims) {
+        if !(joined || cones || rings || rims) {
             return Ok(None);
         }
     }
@@ -1884,7 +1895,7 @@ fn local_operation_on(
             // (#13721) A full turn of a cone or cylinder given a coaxial one of another
             // radius takes its own surface offset onto the given one instead, whose
             // parameters are its own, so its loops and seam lift whole
-            let kept = if attempt == Attempt::TrimsOffTheirSeam {
+            let kept = if how.attempt == Attempt::TrimsOffTheirSeam {
                 seams_kept(k, b, face, &new, true)?
             } else {
                 keeps_seams(k, b, face, &new)?
@@ -1983,7 +1994,7 @@ fn local_operation_on(
                 "the screw offset's adjacent supports do not have a certified reach",
             )
         })?;
-        executive.set_thread_reach(reach, rounded_seam_joined);
+        executive.set_thread_reach(reach, how.rounded_seam_joined);
     }
     executive.set_local_surfaces(&all_faces, new_list, &moved);
     executive.set_eliminated_bands(&bands);
@@ -1991,6 +2002,7 @@ fn local_operation_on(
     executive.set_shell_faces(&[]);
     // extend/intersect to fill new convex edge gaps rather than adding a fillet
     executive.set_extend_convex_edges(true);
+    executive.set_close_recesses(how.attempt != Attempt::RecessesLeftOpen);
 
     // (not upstream) `b`'s own attributes go to the offset under the original
     // identities, as upstream's live on the faces it copies (`SM_NO_COPY` of each
@@ -2010,6 +2022,9 @@ fn local_operation_on(
     // whose status is then `SM_ERR`) the offset's error is the operation's, with its own
     // status and reason, as the reach's and the final gate's refusals are
     let offset = executive.do_extended_offset(k, Some(&mut *b), notifications);
+    if how.attempt == Attempt::AsGiven {
+        how.closed_a_recess.set(executive.closed_a_recess());
+    }
     drop(executive);
     let new_brep = offset.and_then(|mut new_brep| {
         // the offset B-rep's objects carry what the offset gave them
@@ -3074,6 +3089,75 @@ fn clear_torus_rim_seams(
         }
     }
     Ok(moved_any)
+}
+
+/// (not upstream, solidcraft#29693) Joins the two faces that a cone's seam splits a kept side into
+/// where the ruling between them ends in a recess of a moving face's rim: a cylinder's wall that
+/// the moving plane and both faces meet. A move that leaves the recess behind closes it into a
+/// window of one side ([`OffsetExecutive::set_close_recesses`]), and the split runs through that
+/// window; one face on the cone turned so that its seam lies in the gap the two leave is the same
+/// point set ([`seam_split`], [`ruling_split`]). A pair that does not join is left as it was.
+/// Whether any was joined.
+///
+/// # Errors
+///
+/// Those of the topology queries and of the splits' reading; a cancellation, or an unported step,
+/// of a join.
+///
+/// [`seam_split`]: crate::topology::brep::seam_turn::seam_split
+/// [`ruling_split`]: crate::topology::brep::seam_turn::ruling_split
+fn join_recessed_sides(k: &mut Kernel, b: &mut Brep, moving: &[FaceId]) -> Result<bool> {
+    use crate::offset::shell_seams::join_on_copy;
+    use crate::topology::brep::seam_turn::{ruling_split, seam_split};
+    use crate::topology::edge;
+
+    let beside = |b: &Brep, f: FaceId| -> Result<BTreeSet<FaceId>> {
+        let mut all = BTreeSet::new();
+        for e in face4::edges(b, f, None, false, None)? {
+            all.extend(edge::faces(b, e, None)?.into_iter().filter(|&g| g != f));
+        }
+        Ok(all)
+    };
+    let mut joined = false;
+    for &f in moving {
+        let plane = face_ops::surface(b, f)?.and_then(AnalyticSupport::of);
+        if !matches!(plane, Some(AnalyticSupport::Plane { .. })) {
+            continue;
+        }
+        for w in beside(b, f)? {
+            // (a join before can have taken the face out)
+            if moving.contains(&w) || b.face(w).is_err() {
+                continue;
+            }
+            if face_ops::surface(b, w)?.and_then(cylinder_axis).is_none() {
+                continue;
+            }
+            let rim = beside(b, f)?;
+            let walls: Vec<FaceId> = beside(b, w)?.intersection(&rim).copied().collect();
+            let &[s, t] = walls.as_slice() else { continue };
+            let mut ends = BTreeSet::new();
+            for e in face4::edges(b, w, None, false, None)? {
+                let (from, to) = edge::start_end_vertices(b, e)?;
+                ends.extend([from, to].into_iter().flatten());
+            }
+            for e in face4::edges(b, s, None, false, None)? {
+                let (from, to) = edge::start_end_vertices(b, e)?;
+                let on_wall = [from, to].into_iter().flatten().any(|v| ends.contains(&v));
+                if !on_wall || !edge::faces(b, e, None)?.contains(&t) {
+                    continue;
+                }
+                let split = match seam_split(k, b, e, moving)? {
+                    None => ruling_split(k, b, e, moving)?,
+                    split => split,
+                };
+                if let Some(split) = split {
+                    joined |= join_on_copy(k, b, &split)?.is_none();
+                }
+                break;
+            }
+        }
+    }
+    Ok(joined)
 }
 
 /// (not upstream, solidcraft#26100) Turns the periodic seam of a closed cone or cylinder face

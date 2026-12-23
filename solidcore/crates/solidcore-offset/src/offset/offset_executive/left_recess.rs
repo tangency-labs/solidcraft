@@ -44,7 +44,12 @@
 //! the chain is not closed (the window would run into the recess's floor); another face that ends
 //! F's rim, a flat down the side for one, is not proved clear of the window and of the rim
 //! beside it ([`reach::band_within`]), or the new rim no longer reaches it; S's seam ends in the
-//! recess (the local operation turns it clear and tries again); any other surface.
+//! recess, or the ruling between two faces that a seam split S's cone into does (the local
+//! operation turns the seam clear, the two faces joined, and tries again); a corner of F away from
+//! S, or a hole in F, is not proved to stay inside S's circle; any other surface.
+//!
+//! A move it takes on and that does not come out as a sound body is refused as if it had declined:
+//! the local operation makes it again without this event and reports that refusal.
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
@@ -56,7 +61,7 @@ use super::p1::OffsetExecutive;
 use super::p2::OffsetNotifications;
 use super::reach::{self, SectionsApart};
 use super::step_gaps::is_no_section;
-use crate::curve::curve::Curve;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::offset::OffsetFailure;
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
@@ -68,6 +73,7 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::surface::cone::Cone;
 use crate::surface::surface::Surface;
+use crate::topology::brep::seam_turn::control_points;
 use crate::topology::face::p2 as face2;
 use crate::topology::{edge, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
 
@@ -88,7 +94,7 @@ pub(crate) struct LeftRecess {
     window: Vec<EdgeId>,
     /// The corners of F, S and W: no image.
     corners: Vec<VertexId>,
-    /// The other faces that end F's rim beside S and that S's circle in the new plane has left.
+    /// The other faces round F that S's circle in the new plane has left, or cuts a corner off.
     parted: Vec<FaceId>,
     /// W's own seam.
     seam: EdgeId,
@@ -248,6 +254,68 @@ fn window(k: &Kernel, at: &SectionsApart, from: Point3, tol: f64) -> Result<Opti
     Ok((start.distance(end) <= tol && seam.length() <= tol).then_some(curve))
 }
 
+/// The faces across F's edges, other than those of `side` (S and the faces that go on from it) and
+/// the wall `w`, that have a corner on F away from the side not proved to stay inside S's circle in
+/// the new plane. Past the circle the side cuts that corner off: a recess left behind loses its
+/// corners so, any other face an end this event does not make. A corner keeps its place in the
+/// plane where its faces run along the move; no other is decided. An edge without a corner, a
+/// hole's rim, is taken by its control points.
+///
+/// # Errors
+///
+/// Those of the topology queries and the surfaces' exact classes.
+fn corners_cut_off(
+    k: &Kernel,
+    original: &Brep,
+    f: FaceId,
+    w: FaceId,
+    side: &[FaceId],
+    sections: &SectionsApart,
+) -> Result<Vec<FaceId>> {
+    let (of_side, others): (Vec<_>, Vec<_>) = edges_across(original, f)?
+        .into_iter()
+        .partition(|(_, across)| across.iter().any(|g| side.contains(g)));
+    let mut rim: Vec<VertexId> = Vec::new();
+    for (e, _) in of_side {
+        let (from, to) = edge::start_end_vertices(original, e)?;
+        rim.extend([from, to].into_iter().flatten());
+    }
+    let (axis, radius, _) = sections.side;
+    let up = sections.up;
+    let tol = original.tolerance();
+    let inside = |p: Vec3| {
+        let r = p - axis;
+        (r - up * r.dot(up)).length() < radius - tol
+    };
+    let mut cut_off = Vec::new();
+    for (e, across) in others {
+        let (from, to) = edge::start_end_vertices(original, e)?;
+        let mut kept = true;
+        if from == to {
+            kept = control_points(k, original, e)?.is_some_and(|all| all.into_iter().all(inside));
+        }
+        for v in [from, to].into_iter().flatten() {
+            kept &= rim.contains(&v) || inside(crate::topology::vertex::point(original, v)?);
+        }
+        let on_rim = [from, to].iter().flatten().all(|v| rim.contains(v));
+        for g in across {
+            if g == w || cut_off.contains(&g) {
+                continue;
+            }
+            let stays = kept
+                && (on_rim
+                    || match face2::surface(original, g)? {
+                        Some(surface) => reach::runs_along(k, surface, up, axis, tol)?,
+                        None => false,
+                    });
+            if !stays {
+                cut_off.push(g);
+            }
+        }
+    }
+    Ok(cut_off)
+}
+
 impl OffsetExecutive {
     /// Finds the recesses the move leaves behind (see the module notes) and notes their
     /// corners as without an image for the reach. Run once the local surfaces are set, before
@@ -258,6 +326,9 @@ impl OffsetExecutive {
     /// Those of the topology queries, the normals and the surfaces' exact classes.
     pub(super) fn find_left_recesses(&mut self, k: &Kernel, original: &Brep) -> Result<()> {
         self.left_recesses.clear();
+        if !self.close_recesses {
+            return Ok(());
+        }
         let mut found: Vec<LeftRecess> = Vec::new();
         for (&f, new) in self.local_faces.iter().zip(&self.local_surfaces) {
             if !self.moved_faces.contains(&f) {
@@ -285,6 +356,7 @@ impl OffsetExecutive {
         for r in &found {
             self.edge_bounds.cover([], r.corners.iter().copied());
         }
+        self.closed_a_recess = !found.is_empty();
         self.left_recesses = found;
         Ok(())
     }
@@ -408,13 +480,18 @@ impl OffsetExecutive {
     }
 
     /// The faces that end F's rim beside S and that S's circle in the new plane has left, or only
-    /// touches; `None` where S, extended to the new plane, is not proved to hold the whole
-    /// window. That takes, of every other face that ends F's rim (a flat down the side, another
-    /// recess), that it stays and has within its material:
+    /// touches, and those that lose a corner of F to it ([`corners_cut_off`]); `None` where S,
+    /// extended to the new plane, is not proved to hold the whole window. That takes, of every
+    /// other face that ends F's rim (a flat down the side, another recess), that it stays and has
+    /// within its material:
     /// - the recess's cylinder, from the old plane up to the window's top (the window's part below
     ///   the old plane is S's own edge already);
     /// - the new rim at the angles of the recess's `corners` about S's axis, so that the pieces of
     ///   the rim either side of the recess still run the way they did.
+    ///
+    /// A face beside S on S's own cone, the two split along a ruling (the cone's seam, where a
+    /// flat has taken the rest of the turn), is more of the same side: the ruling is to pass clear
+    /// of the same bands, and the faces that end the rim on that face's far side count as S's do.
     ///
     /// # Errors
     ///
@@ -427,13 +504,6 @@ impl OffsetExecutive {
         corners: &[VertexId],
         sections: &SectionsApart,
     ) -> Result<Option<Vec<FaceId>>> {
-        let mut rim: Vec<VertexId> = Vec::new();
-        for (e, across) in edges_across(original, s)? {
-            if across.contains(&f) {
-                let (from, to) = edge::start_end_vertices(original, e)?;
-                rim.extend([from, to].into_iter().flatten());
-            }
-        }
         let ((axis, radius, slope), (centre, r)) = (sections.side, sections.wall);
         let up = sections.up;
         let away = |p: Vec3| (p - axis) - up * (p - axis).dot(up);
@@ -445,36 +515,78 @@ impl OffsetExecutive {
             bands.push(((axis + towards * radius, 0.0), [0.0, 0.0]));
         }
         let tol = original.tolerance();
+        let Some(own) = face2::surface(original, s)? else {
+            return Ok(None);
+        };
         let mut parted = Vec::new();
-        for (e, across) in edges_across(original, s)? {
-            let (from, to) = edge::start_end_vertices(original, e)?;
-            if ![from, to].into_iter().flatten().any(|v| rim.contains(&v)) {
-                continue;
+        // S and the faces that go on from it on its cone
+        let mut side = vec![s];
+        let mut next = 0;
+        while let Some(&piece) = side.get(next) {
+            next += 1;
+            let edges = edges_across(original, piece)?;
+            let mut rim: Vec<VertexId> = Vec::new();
+            for (e, across) in &edges {
+                if across.contains(&f) {
+                    let (from, to) = edge::start_end_vertices(original, *e)?;
+                    rim.extend([from, to].into_iter().flatten());
+                }
             }
-            for g in across {
-                if g == f || g == w {
+            for (e, across) in edges {
+                let (from, to) = edge::start_end_vertices(original, e)?;
+                let ends = [from, to];
+                if !ends.iter().flatten().any(|v| rim.contains(v)) {
                     continue;
                 }
-                let (Some(surface), Some(outward)) = (
-                    face2::surface(original, g)?,
-                    outward_normal(k, original, g)?,
-                ) else {
-                    return Ok(None);
-                };
-                if self.moved_faces.contains(&g) {
-                    return Ok(None);
-                }
-                for &(band, heights) in &bands {
-                    if !reach::band_within(k, surface, outward, up, band, heights, tol)? {
+                for g in across {
+                    if g == f || g == w || side.contains(&g) {
+                        continue;
+                    }
+                    let (Some(surface), Some(outward)) = (
+                        face2::surface(original, g)?,
+                        outward_normal(k, original, g)?,
+                    ) else {
+                        return Ok(None);
+                    };
+                    if self.moved_faces.contains(&g) {
                         return Ok(None);
                     }
-                }
-                let circle = (axis, radius);
-                if reach::band_within(k, surface, outward, up, circle, [0.0, 0.0], -tol)? {
-                    parted.push(g);
+                    let heights = [-sections.rise, 0.0];
+                    if reach::one_cone(k, [own, surface], axis, up, heights, tol)? {
+                        let straight = matches!(
+                            edge::curve(original, e)?.map(Curve::kind),
+                            Some(CurveKind::Line(_))
+                        );
+                        let mut clear = straight;
+                        for v in ends.into_iter().flatten() {
+                            // the half plane from the axis through the ruling
+                            let along =
+                                away(crate::topology::vertex::point(original, v)?).unitize()?;
+                            clear &= bands.iter().all(|&((at, r), _)| {
+                                let at = away(at);
+                                let off = at - along * at.dot(along).max(0.0);
+                                off.length() - r > tol
+                            });
+                        }
+                        if !clear {
+                            return Ok(None);
+                        }
+                        side.push(g);
+                        continue;
+                    }
+                    for &(band, heights) in &bands {
+                        if !reach::band_within(k, surface, outward, up, band, heights, tol)? {
+                            return Ok(None);
+                        }
+                    }
+                    let circle = (axis, radius);
+                    if reach::band_within(k, surface, outward, up, circle, [0.0, 0.0], -tol)? {
+                        parted.push(g);
+                    }
                 }
             }
         }
+        parted.extend(corners_cut_off(k, original, f, w, &side, sections)?);
         Ok(Some(parted))
     }
 

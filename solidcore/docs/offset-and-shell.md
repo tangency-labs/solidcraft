@@ -707,7 +707,12 @@ side and the wall meet. It is the mirror of a recess the move covers
 the refusal that names how far the face can go (`OffsetRefusal::PastSide`): circles that touch, a
 notch whose floor the side cuts through, a side or a wall on another surface, and another face that
 ends the rim (a flat down the side) unless it is proved clear of the hole and the raised rim still
-reaches it (`a_notched_cones_top_beside_a_flat_rises_or_names_the_room`).
+reaches it (`a_notched_cones_top_beside_a_flat_rises_or_names_the_room`), or a corner of the end
+between a flat and a notch it cuts into that the side cuts off on the way. Two faces the cone's
+seam splits its side into count as one side; where the split runs through the notch they are joined
+first, on the cone turned clear of both (`join_recessed_sides` in `topology/brep/local_operation.rs`).
+A move that takes this path and does not come out sound is made again without it, so the refusal is
+the same one.
 
 **A given surface's side.** A face's new surface is turned to face the way its old one did by
 comparing the two normals. Upstream reads the new normal at the middle of the new surface's

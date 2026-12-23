@@ -6935,6 +6935,86 @@ fn a_notched_cones_top_beside_a_flat_rises_or_names_the_room() {
             other => panic!("{angle} {at} {lean} {d}: {other:?}"),
         }
     }
+    // the flat 5 from the axis on any side, the notch across from it: the cone's seam, along +x,
+    // splits its side into two faces, and the notch too where the flat faces -x
+    for away in [0.0, 90.0, 180.0, 270.0, 135.0] {
+        let notches = [rim_notch(away + 180.0)];
+        for d in [8.0, 15.0] {
+            let b = cone_cut_off(50.0, &notches, away, 5.0);
+            let o = order(&b);
+            let face = through(&b, &o, opposite(away, 5.0));
+            offset_faces(&b, &o, &[face], d).unwrap_or_else(|e| panic!("{away} {d}: {e:?}"));
+            let want = volume(&cone_cut_off(50.0 + d, &notches, away, 5.0));
+            assert!(
+                rel(volume(&b), want) < 1e-9,
+                "{away} {d}: {} vs {want}",
+                volume(&b)
+            );
+            assert!(b.is_manifold_solid().unwrap());
+            let report = b.check(crate::CheckLevel::All).unwrap();
+            assert_eq!(report.failures, 0, "{away} {d}: {}", report.text);
+        }
+    }
+    // a corner of the top between a flat and a notch it cuts into is cut off by the side before
+    // the top gets there: the first notch, through x = 0.13, has its outer corner on the flat at
+    // y = -9.823 and the side reaches it at z = 50.6; the second's, on x = 3.812, y = 7.35, at
+    // z = 55.7. The other notch leaves the rim (at z = 50.333 and 52.102), and names that height
+    for (notches, at, d, room) in [
+        (
+            [[276.97, 9.21, 1.2, 44.0], [170.09, 10.4, 0.5, 40.0]],
+            0.13,
+            16.0,
+            1.0 / 3.0,
+        ),
+        (
+            [
+                [72.888, 9.2614, 1.8451, 44.0],
+                [277.15, 10.1815, 0.812, 40.0],
+            ],
+            3.812,
+            7.5,
+            (25.0 - (10.1815 - 0.812)) / 0.3 - 50.0,
+        ),
+    ] {
+        let b = cone_cut_off(50.0, &notches, 0.0, at);
+        let o = order(&b);
+        let face = through(&b, &o, [-5.0, 0.0, 50.0]);
+        match offset_faces(&b, &o, &[face], d) {
+            Err(Error::OffsetRefused {
+                why: crate::OffsetRefusal::PastSide { largest },
+                ..
+            }) => assert!((largest - room).abs() < 1e-9, "{largest} vs {room}"),
+            other => panic!("{at} {d}: {other:?}"),
+        }
+    }
+}
+
+/// The point of the top, z = 50, `r` from the axis on the side opposite the angle `away` in
+/// degrees.
+#[allow(clippy::disallowed_methods)] // a test's angles, not ops geometry
+fn opposite(away: f64, r: f64) -> [f64; 3] {
+    let a = away.to_radians();
+    [-r * det::cos(a), -r * det::sin(a), 50.0]
+}
+
+/// [`cone_with_notches`] less everything further than `at` from the axis towards the angle `away`
+/// in degrees: an upright flat down its side.
+#[allow(clippy::disallowed_methods)] // a test's angles, not ops geometry
+fn cone_cut_off(height: f64, notches: &[[f64; 4]], away: f64, at: f64) -> Body {
+    let cone = cone_with_notches(height, notches, height, 1.0);
+    let off = make_box([at, -100.0, -100.0], [200.0, 200.0, 300.0]).unwrap();
+    let a = away.to_radians();
+    let (sin, cos) = (det::sin(a), det::cos(a));
+    off.transform(&[
+        [cos, sin, 0.0, 0.0],
+        [-sin, cos, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    crate::boolean::boolean(cone, off, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
 }
 
 /// A cylinder r 10 with the same notch in its rim has a side that never narrows: its top moves
