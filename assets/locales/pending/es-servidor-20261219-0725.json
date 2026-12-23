@@ -50,9 +50,9 @@
     "prefs.grid_unit_hint": "Separación en el nivel 0 de la rejilla en esta unidad (una unidad por línea menor en el nivel 0). Al acercar, se subdivide según el paso de la rejilla; al alejar, se multiplica.",
     "step_export.named_selections": "Exportar las selecciones con nombre como nombres de cara STEP",
     "step_export.named_selections_help": "Usa selecciones solo de caras y escribe todos los cuerpos colocados en un archivo STEP plano con el escritor de SolidCraft. Cada cara solo puede tener un nombre.",
-    "ui.drawing_centre_line_tool.long_line": "{count} agujeros en línea: una marca de centro en cada uno y una línea de centro que los atraviesa.",
-    "ui.drawing_centre_line_tool.on_neither": "Este agujero no está ni en la línea de centro ni en el círculo primitivo. Termina este para empezar otro.",
-    "ui.drawing_hole_pick.no_hole": "Aquí no hay borde de agujero. Haz clic en el borde de un agujero de una vista del plano.",
+    "ui.drawing_centre_line_tool.long_line": "{count} agujeros en línea: una marca central en cada uno y una línea central que los atraviesa.",
+    "ui.drawing_centre_line_tool.on_neither": "Este agujero no está ni en la línea central ni en el círculo primitivo. Termina este para empezar otro.",
+    "ui.drawing_hole_pick.no_hole": "Aquí no hay borde de agujero. Haz clic en el borde de un agujero de una vista del dibujo.",
     "ui.drawing_hole_pick.no_lines": "Esta vista aún no tiene líneas que elegir. Espera a que se dibuje, o elige en otra vista.",
     "ui.drawing_hole_pick.shaded": "Esta vista está sombreada y sin bordes, así que no tiene bordes de agujero que elegir. Dale un estilo que muestre sus bordes.",
     "ui.drawing_tool_card.covers_sheet": "Ese clic fue sobre la tarjeta de la herramienta. Arrastra la tarjeta por su título para llegar a la hoja que hay debajo."
