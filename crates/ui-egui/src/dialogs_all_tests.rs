@@ -3734,8 +3734,8 @@ fn path_pattern_dialog_edit_keeps_an_older_designs_orientation() {
 }
 
 /// The Rectangular Pattern dialog shows each direction as its own group, with its pick, Quantity,
-/// Spacing and (for features) Alignment in the same order for both directions, under a heading
-/// that separates the two (#9634).
+/// Spacing and Alignment in the same order for both directions, for bodies and features alike
+/// (#36068), under a heading that separates the two (#9634).
 #[test]
 fn rectangular_pattern_groups_each_direction_in_the_same_order() {
     let mut h = Harness::new();
@@ -3751,9 +3751,7 @@ fn rectangular_pattern_groups_each_direction_in_the_same_order() {
         let group = |n: &str, rows: [&str; 3]| {
             let mut keys = vec![format!("dialog:section:Direction {n}")];
             keys.extend(rows.iter().map(|row| format!("dialog:row:{row}")));
-            if features {
-                keys.push(format!("dialog:row:{}", if n == "1" { "Alignment" } else { "Alignment 2" }));
-            }
+            keys.push(format!("dialog:row:{}", if n == "1" { "Alignment" } else { "Alignment 2" }));
             keys
         };
         let mut order = vec![format!("dialog:row:{objects}")];
