@@ -352,6 +352,23 @@ fn a_gap_far_from_the_origin_is_not_a_touch_point() {
 }
 
 #[test]
+fn a_point_left_on_the_line_by_the_solver_is_a_touch_point() {
+    // The line is y = 0. The solver takes a sketch as solved up to 1e-9, so a point held 9e-10 off
+    // the line is on it; one 2e-9 off is not.
+    for (y, held) in [(9e-10, true), (-9e-10, true), (2e-9, false)] {
+        let mut sk = Sketch::new();
+        let line = sk.add_line(v(-10.0, 0.0), v(10.0, 0.0), None, None, None).unwrap();
+        sk.curves[line].fixed = true;
+        let start = sk.add_point(v(0.0, y), None).unwrap();
+        sk.add_constraint(ConstraintKind::Fix { p: start }, None).unwrap();
+        let arc = sk.add_arc(v(0.0, 1.0), v(0.0, y), v(1.0, 1.0), [None, Some(start), None], None).unwrap();
+        let on_curve = crate::solver::points_on_curves(&sk);
+        let k = ConstraintKind::Tangent { a: arc, b: line };
+        assert_eq!(crate::solver::touch_point(&sk, &k, &on_curve, &mut None), held.then_some(start), "y = {y}");
+    }
+}
+
+#[test]
 fn a_driven_point_on_curve_is_not_a_touch_point() {
     // The fixed circle of radius 1 at (0, 10) is 9 clear of the fixed line y = 0. A driven
     // point-on-curve holds nothing, so the fixed point (0, 0) is not on the circle.

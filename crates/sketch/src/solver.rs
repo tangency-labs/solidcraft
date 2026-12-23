@@ -1505,10 +1505,9 @@ fn contact_on_fixed_curve(sk: &Sketch, a: usize, ends: &[usize], b: usize, index
         return None;
     }
     let held = |p: usize| index.held_at(p);
-    // What is left of rounding between a held point and a fixed curve it was placed on: a data
-    // test on constants, not a search for a point that is merely near. Never more than the
-    // solver's own tolerance, however far from the origin.
-    let on = |gap: f64, at: Vec2| gap.abs() <= TOL.min(1e-12 * (1.0 + at.x.abs().max(at.y.abs())));
+    // A held point lies on a fixed curve by the solver's own measure, as an earlier solve may have
+    // left it there: a data test on constants, not a search for a point that is merely near.
+    let on = |gap: f64| gap.abs() <= TOL;
     let curve = sk.curves.get(b)?;
     let lies: Box<dyn Fn(Vec2) -> bool> = match curve.kind {
         CurveKind::Line { a: p, b: q } => {
@@ -1516,16 +1515,16 @@ fn contact_on_fixed_curve(sk: &Sketch, a: usize, ends: &[usize], b: usize, index
             if p.dist(q) <= TOL {
                 return None;
             }
-            Box::new(move |at| on(line_dist(at, p, q), at))
+            Box::new(move |at| on(line_dist(at, p, q)))
         }
         CurveKind::Circle { c, r } if curve.fixed || curve.link.is_some() => {
             let c = held(c)?;
-            Box::new(move |at| on(at.dist(c) - r, at))
+            Box::new(move |at| on(at.dist(c) - r))
         }
         CurveKind::Arc { c, a: p, b: q } => {
             let (c, p, _) = (held(c)?, held(p)?, held(q)?);
             let r = c.dist(p);
-            Box::new(move |at| on(at.dist(c) - r, at))
+            Box::new(move |at| on(at.dist(c) - r))
         }
         _ => return None,
     };
