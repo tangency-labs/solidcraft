@@ -8,6 +8,173 @@ pub fn copied_edge_tolerance(source: f64, target: f64, size: f64, point: [f64; 3
     (source + target + 64.0 * f64::EPSILON * size.max(max_dimension(point))).max(1e-6)
 }
 
+/// The endless curve a straight or circular edge runs on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EdgeCarrier {
+    /// The straight line through two points.
+    Line([[f64; 3]; 2]),
+    /// A circle: its centre, another point on its axis and its radius.
+    Circle {
+        centre: [f64; 3],
+        on_axis: [f64; 3],
+        radius: f64,
+    },
+}
+
+impl EdgeCarrier {
+    /// The same curve with its points moved by `f`, a rigid motion or a mirror.
+    #[must_use]
+    pub fn moved(self, f: impl Fn([f64; 3]) -> [f64; 3]) -> Self {
+        match self {
+            Self::Line([a, b]) => Self::Line([f(a), f(b)]),
+            Self::Circle {
+                centre,
+                on_axis,
+                radius,
+            } => Self::Circle {
+                centre: f(centre),
+                on_axis: f(on_axis),
+                radius,
+            },
+        }
+    }
+}
+
+/// Whether the point `at` of a copied edge lies inside that edge, not at one of its `ends`, and the
+/// edge runs on the same curve as the source edge moved onto it: for straight edges one line, run
+/// either way; for circles one centre, axis line and radius. The two edges may differ in length.
+/// An edge whose ends meet is closed and has no end to be at.
+#[must_use]
+pub fn copy_is_inside_the_same_carrier(
+    source: EdgeCarrier,
+    copy: EdgeCarrier,
+    [a, b]: [[f64; 3]; 2],
+    at: [f64; 3],
+    tolerance: f64,
+) -> bool {
+    let apart = |p, q| length(sub(p, q));
+    if apart(a, b) > tolerance && (apart(at, a) <= tolerance || apart(at, b) <= tolerance) {
+        return false;
+    }
+    match (source, copy) {
+        (EdgeCarrier::Line([s0, s1]), EdgeCarrier::Line([c0, c1])) => {
+            let (Some(s), Some(c)) = (unit(sub(s1, s0)), unit(sub(c1, c0))) else {
+                return false;
+            };
+            let reach = apart(s0, s1).max(apart(c0, c1));
+            length(cross(s, c)) * reach <= tolerance && length(cross(sub(at, s0), s)) <= tolerance
+        }
+        (
+            EdgeCarrier::Circle {
+                centre: s0,
+                on_axis: s1,
+                radius: sr,
+            },
+            EdgeCarrier::Circle {
+                centre: c0,
+                on_axis: c1,
+                radius: cr,
+            },
+        ) => {
+            let (Some(s), Some(c)) = (unit(sub(s1, s0)), unit(sub(c1, c0))) else {
+                return false;
+            };
+            apart(s0, c0) <= tolerance
+                && (sr - cr).abs() <= tolerance
+                && length(cross(s, c)) * sr.max(cr) <= tolerance
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod edge_carrier_tests {
+    use super::{EdgeCarrier, copy_is_inside_the_same_carrier};
+
+    #[test]
+    fn a_line_of_another_length_matches_inside_its_ends_only() {
+        let source = EdgeCarrier::Line([[0.0, 0.0, 0.0], [0.0, 10.0, 0.0]]);
+        let ends = [[0.0, 14.0, 0.0], [0.0, 0.0, 0.0]];
+        let copy = EdgeCarrier::Line(ends);
+        let t = 1e-6;
+        assert!(copy_is_inside_the_same_carrier(
+            source,
+            copy,
+            ends,
+            [0.0, 5.0, 0.0],
+            t
+        ));
+        assert!(!copy_is_inside_the_same_carrier(
+            source,
+            copy,
+            ends,
+            [0.0, 14.0, 0.0],
+            t
+        ));
+        // A parallel line beside it, and a line across it.
+        assert!(!copy_is_inside_the_same_carrier(
+            source,
+            copy,
+            ends,
+            [0.5, 5.0, 0.0],
+            t
+        ));
+        let across = EdgeCarrier::Line([[-5.0, 5.0, 0.0], [5.0, 5.0, 0.0]]);
+        assert!(!copy_is_inside_the_same_carrier(
+            source,
+            across,
+            ends,
+            [0.0, 5.0, 0.0],
+            t
+        ));
+    }
+
+    #[test]
+    fn a_circle_matches_by_centre_axis_line_and_radius() {
+        let circle = |x: f64, z: f64, radius: f64| EdgeCarrier::Circle {
+            centre: [x, 0.0, 0.0],
+            on_axis: [x, 0.0, z],
+            radius,
+        };
+        let ends = [[0.0, 4.0, 0.0], [0.0, -4.0, 0.0]];
+        let at = [-4.0, 0.0, 0.0];
+        let t = 1e-6;
+        let source = circle(0.0, 1.0, 4.0);
+        assert!(copy_is_inside_the_same_carrier(
+            source,
+            circle(0.0, -1.0, 4.0),
+            ends,
+            at,
+            t
+        ));
+        assert!(!copy_is_inside_the_same_carrier(
+            source,
+            circle(0.1, 1.0, 4.0),
+            ends,
+            at,
+            t
+        ));
+        assert!(!copy_is_inside_the_same_carrier(
+            source,
+            circle(0.0, 1.0, 4.1),
+            ends,
+            at,
+            t
+        ));
+        assert!(!copy_is_inside_the_same_carrier(
+            source, source, ends, ends[0], t
+        ));
+        // A closed circle's seam is no end.
+        assert!(copy_is_inside_the_same_carrier(
+            source,
+            source,
+            [ends[0]; 2],
+            ends[0],
+            t
+        ));
+    }
+}
+
 /// `a - b`, component by component.
 #[must_use]
 #[inline]

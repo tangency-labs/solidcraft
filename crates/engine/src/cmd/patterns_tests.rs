@@ -11159,6 +11159,101 @@ fn chamfer_pattern_preserves_nearby_source_picks() {
     }
 }
 
+/// A 60 x 40 x 4 plate `P` with two tabs 8 wide standing 9 mm above it, 10 and 14 deep, 20 mm
+/// apart along X.
+fn two_tabs() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":60,"width":40,"height":4,"operation":"new","body_name":"P"}));
+    for (x, depth) in [(10, 10), (30, 14)] {
+        run(&mut s, "solid.box", json!({"corner":[x,10,3],"length":8,"width":depth,"height":10,"operation":"join","targets":["P"]}));
+    }
+    s
+}
+
+/// What a round of radius `r` removes from a square edge of `length`: the r x r square of its
+/// section less the quarter disc, (1 - pi/4) r^2, along the edge.
+fn round_removes(r: f64, length: f64) -> f64 {
+    (1.0 - PI / 4.0) * r * r * length
+}
+
+/// The copied pick lies on the second tab's longer edge, on the same line as the first's moved
+/// there. Plate 60 x 40 x 4 = 9600 and tabs 8 x (10 + 14) x 9 = 1728 make 11328; the 1 mm rounds
+/// remove (1 - pi/4) x 10 and (1 - pi/4) x 14: 11322.8496 mm^3, as 0.69.0 builds both.
+#[test]
+fn a_round_is_copied_onto_an_edge_of_another_length() {
+    let expected = 9600.0 + 8.0 * (10.0 + 14.0) * 9.0 - round_removes(1.0, 10.0) - round_removes(1.0, 14.0);
+    for mirrored in [false, true] {
+        let mut s = two_tabs();
+        // The mirror plane x = 24 puts the right top edge of the second tab, x = 38, onto the left
+        // one of the first, x = 10.
+        let pick = if mirrored { [10, 15, 13] } else { [18, 15, 13] };
+        run(&mut s, "solid.fillet", json!({"edges":[pick],"radius":1,"name":"Round","body":"P"}));
+        let result = if mirrored {
+            run(&mut s, "construct.plane.offset", json!({"base":"YZ","offset":24,"name":"Mid"}));
+            run(&mut s, "solid.mirror", json!({"features":["Round"],"plane":"Mid"}))
+        } else {
+            run(&mut s, "solid.pattern.rectangular", json!({"features":["Round"],"dir1":[1,0,0],"count1":2,"spacing1":20}))
+        };
+        assert!(result["warning"].is_null(), "mirrored {mirrored}: {result}");
+        assert!((volume(&mut s) - expected).abs() < 1e-6, "mirrored {mirrored}: {}, expected {expected}", volume(&mut s));
+    }
+}
+
+/// `two-tabs-round-pattern-0.69.0.sc` was saved by the SolidCraft 0.69.0 release: the two tabs, the
+/// round on the first and the Pattern onto the second, 11322.8496 mm^3 as derived above. Opened now
+/// it rebuilds with both rounds and no warning.
+#[test]
+fn two_tabs_rounds_saved_by_0_69_0_rebuild_with_both_rounds() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/two-tabs-round-pattern-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    run(&mut opened, "timeline.compute_all", json!({}));
+    for f in &opened.doc.features {
+        let result = opened.model.result(f.id).unwrap();
+        assert!(result.error.is_none() && result.warning.is_none(), "{}: {:?} {:?}", f.name, result.error, result.warning);
+    }
+    let expected = 9600.0 + 8.0 * (10.0 + 14.0) * 9.0 - round_removes(1.0, 10.0) - round_removes(1.0, 14.0);
+    assert!((volume(&mut opened) - expected).abs() < 1e-6, "{}, expected {expected}", volume(&mut opened));
+}
+
+/// A 2 x 2 x 2 notch at x 36..38, y 18..20, z 11..13 cuts the second tab's edge into 8 mm and 4 mm.
+/// The copied pick lies on the 8 mm piece, which alone is rounded, as 0.69.0 builds it:
+/// 11328 - 8 - (1 - pi/4) x (10 + 8) = 11316.1372 mm^3.
+#[test]
+fn a_round_is_copied_onto_a_notched_edge() {
+    let mut s = two_tabs();
+    run(&mut s, "solid.box", json!({"corner":[36,18,11],"length":2,"width":2,"height":2,"operation":"cut","targets":["P"]}));
+    run(&mut s, "solid.fillet", json!({"edges":[[18,15,13]],"radius":1,"name":"Round","body":"P"}));
+    let result = run(&mut s, "solid.pattern.rectangular", json!({"features":["Round"],"dir1":[1,0,0],"count1":2,"spacing1":20}));
+    assert!(result["warning"].is_null(), "{result}");
+    let expected = 9600.0 + 8.0 * (10.0 + 14.0) * 9.0 - 8.0 - round_removes(1.0, 10.0) - round_removes(1.0, 8.0);
+    assert!((volume(&mut s) - expected).abs() < 1e-6, "{}, expected {expected}", volume(&mut s));
+}
+
+/// Two bosses of radius 4 standing 9 mm above the plate, the second's top 2 mm cut away past its
+/// axis, so half of its rim is left. A 1 mm round of the first rim is copied onto that half circle.
+/// By Pappus the section (1 - pi/4) r^2 travels on the circle through its centroid, which lies
+/// r (10 - 3 pi) / (3 (4 - pi)) inside the rim: a full turn on the first boss, half on the second.
+/// The half boss removed by the cut is pi x 4^2 / 2 x 2 mm^3. 0.69.0 builds 10446.8747 mm^3.
+#[test]
+fn a_rim_round_is_copied_onto_an_arc_of_the_same_circle() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":60,"width":40,"height":4,"operation":"new","body_name":"P"}));
+    for x in [15, 35] {
+        run(&mut s, "solid.cylinder", json!({"radius":4,"height":10,"base":[x,20,3],"operation":"join","targets":["P"]}));
+    }
+    run(&mut s, "solid.box", json!({"corner":[35,14,11],"length":6,"width":12,"height":4,"operation":"cut","targets":["P"]}));
+    run(&mut s, "solid.fillet", json!({"edges":[[11,20,13]],"radius":1,"name":"Round","body":"P"}));
+    let result = run(&mut s, "solid.pattern.rectangular", json!({"features":["Round"],"dir1":[1,0,0],"count1":2,"spacing1":20}));
+    assert!(result["warning"].is_null(), "{result}");
+    let inside = (10.0 - 3.0 * PI) / (3.0 * (4.0 - PI));
+    let turn = round_removes(1.0, 2.0 * PI * (4.0 - inside));
+    let expected = 9600.0 + 2.0 * PI * 16.0 * 9.0 - PI * 16.0 / 2.0 * 2.0 - 1.5 * turn;
+    assert!((volume(&mut s) - expected).abs() < 1e-6, "{}, expected {expected}", volume(&mut s));
+}
+
 /// The exact single-edge distance solves a chamfer pattern of `copies` matching copies makes while
 /// it checks them (counted where an edge's distance is solved, not where a search is called).
 fn chamfer_pattern_edge_solves(copies: usize) -> u64 {

@@ -29782,6 +29782,20 @@ fn check_stopped(e: &DocError) -> bool {
         || crate::progress::cancelled()
 }
 
+/// The line or circle edge `edge` of `body` runs on; `None` for another curve.
+fn edge_carrier(body: &kernel::Body, edge: usize) -> Option<cad_geom::vector::EdgeCarrier> {
+    use cad_geom::vector::EdgeCarrier;
+    if let Some(line) = body.edge_line(edge) {
+        return Some(EdgeCarrier::Line([line.start.into(), line.end.into()]));
+    }
+    match body.edge_curve_kind(edge) {
+        kernel::EdgeCurveKind::Circle { center, axis, radius, .. } => {
+            Some(EdgeCarrier::Circle { centre: center.into(), on_axis: (center + axis.vec()).into(), radius })
+        }
+        _ => None,
+    }
+}
+
 /// The edge of `body` nearest `point` and its distance, by the kernel's exact single-edge solves,
 /// no mesh. The kernel tries the edges nearest their exact enclosing box first and stops once the
 /// next box is farther than the best distance, so it gives what solving every edge gives, without
@@ -30560,7 +30574,9 @@ fn replay_planned(
                                 sd <= cad_geom::vector::copied_edge_tolerance(source.tolerance(), source.tolerance(), size, (*source_pick).into())
                             };
                             seed_picks.push(match nearest_edge_exact(source, boxes, *source_pick)? {
-                                Some((se, sd)) if exact || on_edge(sd) => Some((source, se, sd, kernel::edge_geometry(source, &[se])?)),
+                                Some((se, sd)) if exact || on_edge(sd) => {
+                                    Some((source, se, sd, kernel::edge_geometry(source, &[se])?, edge_carrier(source, se)))
+                                }
                                 _ => None,
                             });
                         }
@@ -30582,7 +30598,7 @@ fn replay_planned(
                         let target = &st.bodies.get(*ti).ok_or_else(|| DocError::Invalid("missing blend copy body".into()))?.body;
                         for i in idx {
                             let copy_pick = *moved_all.get(*i).ok_or_else(|| DocError::Invalid("missing blend copy pick".into()))?;
-                            let Some(Some((source, se, sd, sg))) = seed_picks.get(*i) else {
+                            let Some(Some((source, se, sd, sg, carrier))) = seed_picks.get(*i) else {
                                 // A pick that could not be checked: with a seed the copy is
                                 // skipped; without one it is blended as before, with a warning.
                                 if seed_exact {
@@ -30602,16 +30618,16 @@ fn replay_planned(
                                 source.size().max(target.size()),
                                 copy_pick.into(),
                             );
-                            let mut nearest: Option<(usize, f64)> = None;
+                            let mut nearest: Option<(usize, f64, [f64; 3])> = None;
                             for edge in boxes.candidates(copy_pick.into(), sd + tolerance) {
                                 count_edge_solves(1);
                                 if let Some(hit) = target.closest_to_point(&[], &[edge], copy_pick.into())?
-                                    && nearest.is_none_or(|(e, d)| hit.distance < d || (hit.distance == d && edge < e))
+                                    && nearest.is_none_or(|(e, d, _)| hit.distance < d || (hit.distance == d && edge < e))
                                 {
-                                    nearest = Some((edge, hit.distance));
+                                    nearest = Some((edge, hit.distance, hit.to));
                                 }
                             }
-                            let Some((ce, cd)) = nearest else {
+                            let Some((ce, cd, at)) = nearest else {
                                 missing = true;
                                 continue;
                             };
@@ -30621,9 +30637,23 @@ fn replay_planned(
                             }
                             let cg = kernel::edge_geometry(target, &[ce])?;
                             let transform = each.get(*i).map_or(m, |(m, _)| m);
-                            // Compare geometric loci, not curve parameters: booleans can move
-                            // a circle's seam or reparameterize a copied intersection curve.
-                            // Endpoints of straight edges still enforce length and direction.
+                            // A straight or circular edge may be longer, shorter or notched: the
+                            // copied pick has only to lie inside it, on the moved source's own line
+                            // or circle. A second mismatched pick still skips the whole copy.
+                            let ends = cg.first().and_then(|g| Some([g.at(0.0)?.0.into(), g.at(1.0)?.0.into()]));
+                            if let Some(((from, to), ends)) = carrier.zip(edge_carrier(target, ce)).zip(ends)
+                                && cad_geom::vector::copy_is_inside_the_same_carrier(
+                                    from.moved(|p| crate::apply_point(transform, p.into()).into()),
+                                    to,
+                                    ends,
+                                    at,
+                                    tolerance,
+                                )
+                            {
+                                continue;
+                            }
+                            // Otherwise compare the whole loci, not curve parameters: booleans can
+                            // move a circle's seam or reparameterize a copied intersection curve.
                             let inverse = crate::mat_inverse(transform).ok_or_else(|| DocError::Invalid("invalid blend copy transform".into()))?;
                             for fraction in [0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0] {
                                 let sp = sg.first().and_then(|g| g.at(fraction)).map(|(p, _)| crate::apply_point(transform, p));
