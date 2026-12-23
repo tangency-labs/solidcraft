@@ -1875,6 +1875,12 @@ pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh
         if sk.altered_by.is_some() {
             continue;
         }
+        // An end face moved across a bend stays on the body, one face as it was picked: built again
+        // from the sheet, the end is in pieces, one per panel and bend, and later picks of it are lost.
+        if solidcraft_kernel::extended_a_round(&now.body) {
+            out.push((i, Absorbed::Refused(format!("`{}`: {} moved the end of a bend", sk.body, f.name))));
+            continue;
+        }
         match cut(sk, &was.body, &now.body, weigh, drawn) {
             Ok((cut, built)) => {
                 let drilled_tip = matches!(

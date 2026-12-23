@@ -827,7 +827,7 @@ pub fn shell_with_walls(
 /// [`Error::BlendsNotFollowed`] for either of the last two where the kernel says why;
 /// [`Error::NoEffect`] for a move that moved nothing; the kernel's other refusals.
 pub fn offset_faces(body: &Body, order: &Order, faces: &[usize], distance: f64) -> Result<()> {
-    offset_faces_with(body, order, faces, distance, Contract::Proved)
+    offset_faces_with(body, order, faces, distance, Contract::Proved).map(|_| ())
 }
 
 /// [`offset_faces`] under `contract`. [`Contract::Proved`] is [`offset_faces`]'s own: the input
@@ -836,6 +836,9 @@ pub fn offset_faces(body: &Body, order: &Order, faces: &[usize], distance: f64) 
 /// given (as [`shell_with`] and a boolean under Closed take theirs), and the result is given by
 /// the topology test alone ([`finish_closed`]), for a caller that checks the result itself
 /// (SolidCraft checks every feature's body once): no proof is made of either.
+///
+/// Returns whether the move extended a cylinder, cone, sphere or torus beside the faces, which is
+/// on its own surface again in the result.
 ///
 /// # Errors
 /// Those of [`offset_faces`], the result's under `contract`; under [`Contract::Closed`] a
@@ -846,10 +849,11 @@ pub fn offset_faces_with(
     faces: &[usize],
     distance: f64,
     contract: Contract,
-) -> Result<()> {
+) -> Result<bool> {
     if !distance_ok(distance) || faces.is_empty() {
         return Err(Error::Argument);
     }
+    let mut rounds_kept = false;
     with_body_proof("OffsetFaces", body, |k, b, proof, kept| {
         let picked = match faces_of(b, order, faces) {
             Ok(f) => f,
@@ -941,13 +945,15 @@ pub fn offset_faces_with(
                     return Ok(Err(refused));
                 }
             }
+            rounds_kept = exec.rounds_kept();
         }
         let moved = std::mem::take(b);
         match contract {
             Contract::Proved => replace_keeping(k, b, moved, expect, kept),
             Contract::Closed => replace_closed(k, b, moved, expect),
         }
-    })?
+    })??;
+    Ok(rounds_kept)
 }
 
 /// Gives every face of `made` the attributes face `f` of `b` carries: `made` is built in `f`'s

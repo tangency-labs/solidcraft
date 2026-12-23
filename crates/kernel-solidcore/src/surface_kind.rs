@@ -144,6 +144,13 @@ pub fn sweep_face_count(b: &Body) -> usize {
     b.record().faces.iter().filter(|f| matches!(f.surface, Surface::Sweep { .. })).count()
 }
 
+/// Whether Offset Face made `b` by extending a cylinder, cone, sphere or torus beside the faces it
+/// moved. Known only on the body it returned, not on one read from a file or changed since.
+#[must_use]
+pub fn extended_a_round(b: &Body) -> bool {
+    b.rounds_extended
+}
+
 /// Whether `a` and `b` are one surface within `tol` inside `region`, the box of the faces
 /// compared ([`solidcore_ops::face_surface::same_surface`]). A surface or box the kernel
 /// refuses (a number that is not finite, an empty box) is not one surface with any.

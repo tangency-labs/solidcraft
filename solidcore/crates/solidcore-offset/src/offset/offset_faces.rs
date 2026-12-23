@@ -617,6 +617,10 @@ pub struct OffsetFacesExecutive {
     /// (not in the fork) The blends from this one on are the rounds behind the others
     /// ([`Self::rounds_behind`]), put back once those are there.
     behind_from: Option<usize>,
+    /// (not in the fork, tangency-labs/solidcraft#33860) Whether the move extended a cylinder,
+    /// cone, sphere or torus that is on its own surface again at the end
+    /// ([`local_operation::keep_analytic`]).
+    rounds_kept: bool,
 }
 
 /// What a face `IdentifyFillet` found a fillet is to the face move
@@ -636,6 +640,12 @@ impl OffsetFacesExecutive {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// (not in the fork) Whether the last move extended a round and gave it its surface back.
+    #[must_use]
+    pub const fn rounds_kept(&self) -> bool {
+        self.rounds_kept
     }
 
     /// `GetRefusal`.
@@ -4577,7 +4587,7 @@ impl OffsetFacesExecutive {
         );
         let mut r = self.offset_faces_editing(k, b, faces, distance);
         if r.is_ok() {
-            r = local_operation::keep_analytic(k, b, &rounds);
+            r = local_operation::keep_analytic(k, b, &rounds).map(|kept| self.rounds_kept = kept);
         }
         b.set_editing_enabled(editing);
         // (not upstream: the port's cached topology fields, true for the caller)

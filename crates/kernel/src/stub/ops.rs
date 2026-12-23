@@ -1291,6 +1291,13 @@ pub fn sweep_face_count(_b: &Body) -> usize {
     0
 }
 
+/// Whether Offset Face made `b` by extending a round beside the faces it moved: not known of a body
+/// another kernel holds.
+#[must_use]
+pub fn extended_a_round(_b: &Body) -> bool {
+    false
+}
+
 /// Revolve to a plane: how far a profile revolves before the plane stops it, under the solidcore
 /// build's names.
 pub mod revolve_plane {

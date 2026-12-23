@@ -4707,12 +4707,14 @@ impl Surface {
     }
 
     /// (not upstream, solidcraft#33860) Marks a cone of no angle, as the recogniser reads a
-    /// cylinder's net, as the cylinder it is.
-    pub fn name_cylinder(&mut self) {
-        if let SurfaceKind::Cone(c) = &mut self.kind {
-            if c.semi_angle_deg == 0.0 {
+    /// cylinder's net, as the cylinder it is. Whether it was one not marked yet.
+    pub fn name_cylinder(&mut self) -> bool {
+        match &mut self.kind {
+            SurfaceKind::Cone(c) if c.semi_angle_deg == 0.0 && !c.cylinder => {
                 c.cylinder = true;
+                true
             }
+            _ => false,
         }
     }
 

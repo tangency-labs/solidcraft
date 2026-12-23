@@ -5311,30 +5311,37 @@ pub(crate) fn curved_supports<'a>(
 /// ([`AnalyticSupport::build_unless_found_stands`]), and so does one that closes on itself.
 /// For the end of an operation: the steps of one read the net they left.
 /// A cylinder the operation left as a cone of no angle is named a cylinder again.
+/// Returns whether a face got its surface back.
 ///
 /// # Errors
 ///
 /// [`SolidError::NotFound`] for a dangling id; a cancellation.
-pub(crate) fn keep_analytic(k: &Kernel, b: &mut Brep, analytic: &[AnalyticSupport]) -> Result<()> {
+pub(crate) fn keep_analytic(
+    k: &Kernel,
+    b: &mut Brep,
+    analytic: &[AnalyticSupport],
+) -> Result<bool> {
+    let mut again = false;
     if analytic.is_empty() {
-        return Ok(());
+        return Ok(again);
     }
     for f in bp1::faces(b, None)? {
         if let Some(surface) = b.face_mut(f)?.surface.as_mut() {
-            surface.name_cylinder();
+            again |= surface.name_cylinder();
         }
         match analytic_again(k, b, f, analytic) {
             Ok(Some((placed, whole))) => {
                 let face = b.face_mut(f)?;
                 face.uv_domain = face.uv_domain.intersect(&whole).unwrap_or(whole);
                 face.surface = Some(placed);
+                again = true;
             }
             Err(e) if e.is_cancelled() => return Err(e),
             // the operation is done: a face that cannot be told keeps the net it has
             Ok(None) | Err(_) => {}
         }
     }
-    Ok(())
+    Ok(again)
 }
 
 /// The one of `analytic` that face `f` of `b` lies on, on the spans of its net the face uses,

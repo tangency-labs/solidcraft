@@ -357,6 +357,9 @@ pub struct Body {
     pub(crate) face_sources: Option<std::sync::Arc<Vec<Option<FaceSource>>>>,
     /// Sticky transient veto: authored face boundaries must survive later rebuilds.
     pub(crate) regularization_protected: bool,
+    /// Whether Offset Face made this body by extending a cylinder, cone, sphere or torus beside
+    /// the faces it moved ([`crate::extended_a_round`]); any other operation drops it, and it is not saved.
+    pub(crate) rounds_extended: bool,
     /// Exact history of the operation that made this body, relative to that operation's
     /// operands; `None` when the operation does not report one.
     pub(crate) history: Option<std::sync::Arc<crate::history::History>>,
@@ -1146,6 +1149,7 @@ impl Body {
             splits: None,
             face_sources: None,
             regularization_protected: false,
+            rounds_extended: false,
             history: None,
             display_of: None,
             meshes: None,
@@ -3370,6 +3374,7 @@ impl Body {
             splits: None,
             face_sources: None,
             regularization_protected: self.regularization_protected,
+            rounds_extended: false,
             // A move keeps every face and edge where it was: one history for every placement.
             history: Some(self.kept_identity()),
             display_of,
@@ -3420,6 +3425,7 @@ impl Body {
             splits: None,
             face_sources: None,
             regularization_protected: self.regularization_protected,
+            rounds_extended: false,
             history: Some(self.kept_identity()),
             display_of,
             meshes: None,
