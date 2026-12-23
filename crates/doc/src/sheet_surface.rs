@@ -274,9 +274,9 @@ pub(crate) fn compose_regions(
 /// as the sew joins points.
 const CLEAR: f64 = 1e-6;
 
-/// How far (mm) a piece's edge may lie off a zone's tangent line and still run along it: where a
-/// cut's curve only touches the line, the planar booleans end the line on the curve, which may
-/// pass it by their tolerance.
+/// How far (mm) a piece's edge may lie off a zone's tangent line and still run along it, and a
+/// cut's outline that turns back there still touch it: more than a followed curve and the planar
+/// booleans are out by there (a few millionths), and far less than any gap a sheet is drawn with.
 const ON_LINE: f64 = 2e-5;
 
 /// A development's pieces before they are joined: each placed panel less its trims, and the
@@ -357,7 +357,7 @@ pub(crate) fn pieces(dev: &Development, seeds: &[RegionOrigins], rips: &[Option<
     // A cut clear inside one piece is a hole of it as it is, its curves kept; the rest are cut
     // from every piece they reach. A cut that came clear of the pieces but meets what the others
     // cut from them is cut the same way, after them.
-    let cuts: Vec<Region2> = dev.cuts.iter().map(on_grid).collect();
+    let cuts: Vec<Region2> = dev.cuts.iter().map(|c| on_grid(&on_the_bends(dev, c))).collect();
     let (inside, across): (Vec<&Region2>, Vec<&Region2>) = cuts.iter().partition(|c| pieces.geometry.iter().any(|(_, r)| holds_clear(r, c)));
     let mut out = cut_from(pieces, &across, work)?;
     let mut late = Vec::new();
@@ -372,6 +372,15 @@ pub(crate) fn pieces(dev: &Development, seeds: &[RegionOrigins], rips: &[Option<
     }
     let cut = cut_from(out, &late, work)?;
     Ok(halved(sort_zones(dev, cut, work)?, work))
+}
+
+/// Cut `cut` with its outline on the tangent line of each bend it only touches (see
+/// [`cad_geom::loop_touch::touching`]): a curve read off a folded wall is only as near the line as
+/// it was followed, and short of it, or past it, it would part the bend from its panel by a sliver.
+fn on_the_bends(dev: &Development, cut: &Region2) -> Region2 {
+    let lines = || dev.zones.iter().flat_map(|z| [z.near, z.far]);
+    let put = |l: &Loop2| lines().fold(l.clone(), |l, line| cad_geom::loop_touch::touching(&l, line, ON_LINE));
+    Region2 { outer: put(&cut.outer), holes: cut.holes.iter().map(put).collect() }
 }
 
 /// The pieces with each arc of more than three quarters of a turn (a hole's whole circle) halved

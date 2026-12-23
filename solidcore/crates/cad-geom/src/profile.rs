@@ -1356,6 +1356,16 @@ fn roots_inside(a: f64, b: f64, c: f64) -> [Option<f64>; 2] {
     [inside(q / a), inside(c / q)]
 }
 
+/// Where a cubic turns along `way`, in parameters strictly inside (0, 1): it runs no further that
+/// way, or against it, just past them. None for any other segment.
+pub(crate) fn cubic_turns(seg: &Seg2, way: Vec2) -> [Option<f64>; 2] {
+    let Seg2::Cubic { p0, p1, p2, p3 } = *seg else {
+        return [None, None];
+    };
+    let [d0, d1, d2] = [p1 - p0, p2 - p1, p3 - p2].map(|d| d.dot(way));
+    roots_inside(d0 - 2.0 * d1 + d2, 2.0 * (d1 - d0), d0)
+}
+
 /// Most halvings [`halved_box`] makes: past them, the parts left keep their control boxes, which
 /// still hold them.
 const MAX_BOX_HALVINGS: usize = 1024;

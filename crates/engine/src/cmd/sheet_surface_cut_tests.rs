@@ -2600,8 +2600,7 @@ fn a_drill_that_touches_the_flanges_inner_face_leaves_one_corner_there() {
 
 /// Cuts at a bend's ends that 0.70.0 made, hooks and all, are still made, with no hook. Without
 /// one the first two have an outline with a single corner, which is two edges of the folded sheet as
-/// one with none is; the ball only touches the bend's two tangent lines, and parts the bend there.
-/// Their volumes are 0.70.0's to within what its hooks took.
+/// one with none is. Their volumes are 0.70.0's to within what its hooks took.
 #[test]
 fn cuts_by_a_bends_ends_are_made_without_hooks() {
     for (bend, r, volume) in [(6.0, 0.8, 16993.9973), (10.0, 3.0, 16575.397)] {
@@ -2611,10 +2610,28 @@ fn cuts_by_a_bends_ends_are_made_without_hooks() {
         let hooks = turned_back(&mut s);
         assert!(hooks.is_empty(), "R {bend}, a drill of {r}: {hooks:?}");
     }
-    let mut s = flanged(6.0);
-    run(&mut s, "solid.sphere", json!({"radius": 7, "center": [50, 1, 1], "operation": "cut"}));
-    assert!((exact_volume(&s) - 16769.4877).abs() < 0.01, "the ball: {}", exact_volume(&s));
-    run(&mut s, "sheet.flat_pattern", json!({}));
+}
+
+/// A ball that only touches a bend's tangent lines, or comes within a hundred-thousandth of a
+/// millimeter of them, cuts the bend up to the line and leaves the panels whole. The first ball
+/// touches both lines and parts the bend in two; the last touches one. Their volumes are 0.70.0's,
+/// where it made them, and the second, a hair larger than the first, lies within its share of it.
+#[test]
+fn a_ball_that_touches_a_bends_tangent_lines_is_cut() {
+    let balls = [
+        (6.0, 7.0, 1.0, 16769.4877),
+        (6.0, 7.00001, 1.0, 16769.4877),
+        (6.0, 6.99999, 1.0, 16769.4885),
+        (10.0, 11.0, 1.0, 16096.2671),
+        (10.0, 10.99999, 1.0, 16096.2682),
+        (6.0, 5.0, 3.0, 16830.0741),
+    ];
+    for (bend, r, y, volume) in balls {
+        let mut s = flanged(bend);
+        run(&mut s, "solid.sphere", json!({"radius": r, "center": [50, y, 1], "operation": "cut"}));
+        assert!((exact_volume(&s) - volume).abs() < 0.01, "R {bend}, a ball of {r}: {} vs {volume}", exact_volume(&s));
+        run(&mut s, "sheet.flat_pattern", json!({}));
+    }
 }
 
 /// Where two edges of one face of the folded plate leave a corner less than 60 degrees apart: a
