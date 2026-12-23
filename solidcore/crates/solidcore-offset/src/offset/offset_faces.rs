@@ -79,6 +79,10 @@
 //!   again from its floor up past the plane's new place (`holes`). A plain hole is one
 //!   cylinder wall about an axis along the plane's normal and one flat floor. That failing
 //!   too, the first refusal stands.
+//! - **Rounds split at a holed seam** (not in the fork, #38221): a round whose cylinder's seam
+//!   runs along it is two faces, neither a blend, and stayed behind. Where a hole cuts that seam
+//!   into pieces the halves are joined into one round first (`joined_rounds`), which then
+//!   follows; the move refusing, the hole is filled for it and drilled again after.
 //! - **Cached topology.** After each removal and before [`OffsetFacesExecutive::offset_faces`]
 //!   returns, the port's cached topology fields are refreshed (upstream has none).
 //! - **"Moved no face".** The fork marks the new surfaces and, after the local operation,
@@ -181,6 +185,7 @@ use crate::topology::edgeuse::p3::normalized_evaluate;
 use crate::topology::{edge, vertex, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, VertexId};
 
 mod holes;
+mod joined_rounds;
 pub mod lumps;
 mod pockets;
 
@@ -5221,6 +5226,27 @@ impl OffsetFacesExecutive {
         distance: f64,
     ) -> Result<()> {
         let tol = b.tolerance();
+        // (not in the fork, #38221) a round that its cylinder's holed seam splits into two halves
+        // is one round, and follows (`joined_rounds`)
+        if Self::join_split_rounds(k, b, faces, tol)? {
+            return self.move_joined_rounds(k, b, faces, distance, tol);
+        }
+        self.offset_whole_rounds(k, b, faces, distance, tol)
+    }
+
+    /// The move of `faces` by `distance`, every round beside them as it stands.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::offset_faces`].
+    fn offset_whole_rounds(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        faces: &[FaceId],
+        distance: f64,
+        tol: f64,
+    ) -> Result<()> {
         // A circular thread end can retain its round directly on the two
         // supporting surfaces. Its trimmed faces need not be taken off first.
         let mut picked_round = false;

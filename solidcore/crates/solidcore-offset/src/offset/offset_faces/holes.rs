@@ -50,10 +50,10 @@ pub(super) struct Hole {
 /// frame where it has one (so a drill along it starts its seam where the wall does).
 #[derive(Clone, Copy)]
 pub(super) struct Cylinder {
-    origin: Vec3,
+    pub(super) origin: Vec3,
     pub(super) axis: Vec3,
-    radius: f64,
-    x_axis: Option<Vec3>,
+    pub(super) radius: f64,
+    pub(super) x_axis: Option<Vec3>,
 }
 
 /// The cylinder face `f` lies on, exactly ([`analytic_of`]: its own surface, or a NURBS or
@@ -103,7 +103,7 @@ fn parallel(a: Vec3, b: Vec3) -> bool {
 
 /// Whether `p` and `q` are one cylinder: parallel axes, each origin within `tol` of the
 /// other's axis, and radii within `tol`.
-fn same_cylinder(p: &Cylinder, q: &Cylinder, tol: f64) -> bool {
+pub(super) fn same_cylinder(p: &Cylinder, q: &Cylinder, tol: f64) -> bool {
     if !parallel(p.axis, q.axis) || (p.radius - q.radius).abs() > tol {
         return false;
     }

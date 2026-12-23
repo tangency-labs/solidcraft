@@ -12,6 +12,7 @@
 //! | [`turn_seam`] | the face's seam edges out, the turned surface in, its seam made   |
 //! | [`join_split_ends`] | a face's vertices a seam split taken out, its edges joined   |
 //! | [`join_across_seam`] | two faces a seam splits apart turned and joined into one    |
+//! | [`join_across_seam_pieces`] | the same where openings cut the seam into pieces |
 //! | [`seam_split`], [`SeamSplit`] | an edge between two such faces, and the turned surface |
 //! | [`ruling_split`] | such an edge where neither face's own surface closes round the axis |
 //! | [`turn_seam_away`] | a cylinder's seam turned opposite a point          |
@@ -292,18 +293,40 @@ pub fn join_across_seam(
     ends: [VertexId; 2],
     turned: &Surface,
 ) -> Result<FaceId> {
+    join_across_seam_pieces(k, b, &[e], faces, &ends, turned)
+}
+
+/// [`join_across_seam`] where openings through both faces cut the seam between them into several
+/// pieces `edges` (their vertices `ends`): a hole drilled across the seam leaves one on each side
+/// of it. All are taken out together. The first joins the two faces, whose one outline then runs
+/// round the opening and both ways along each piece left; each of those is a slit in the one
+/// face, and taking it out parts the opening's rim from the outline ([`p4::delete_edge`]). So the
+/// joined face has the opening as an inner outline, as a face no seam crosses has.
+///
+/// # Errors
+/// Those of [`join_across_seam`]; [`SolidError::Unsupported`] too where one of the pieces stays.
+/// On an error the body is left as the failing step left it: the caller works on a copy.
+pub fn join_across_seam_pieces(
+    k: &mut Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    faces: [FaceId; 2],
+    ends: &[VertexId],
+    turned: &Surface,
+) -> Result<FaceId> {
     for f in faces {
         turn_seam(k, b, f, turned.clone())?;
     }
-    p5::remove_topological_joins(k, b, &[e], &ends)?;
+    p5::remove_topological_joins(k, b, edges, ends)?;
     let survivor = faces.into_iter().find(|&f| b.face(f).is_ok());
-    let (true, Some(joined)) = (b.edge(e).is_err(), survivor) else {
+    let gone = edges.iter().all(|&e| b.edge(e).is_err());
+    let (true, Some(joined)) = (gone, survivor) else {
         return Err(SolidError::Unsupported {
             operation: OP_JOIN,
             reason: "the two faces of a seam split do not join across it",
         });
     };
-    join_split_ends(k, b, joined, &ends)?;
+    join_split_ends(k, b, joined, ends)?;
     Ok(joined)
 }
 
