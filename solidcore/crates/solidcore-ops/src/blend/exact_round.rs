@@ -183,8 +183,10 @@ pub(crate) fn round(k: &Kernel, rec: &r::Brep, picked: &[u32], radii: &[f64]) ->
 /// along it, `radii` at its two ends (each end's point and its radius), as its cone
 /// ([`solidcore::blend::exact_round::Round::linear`]), or `None` where this construction does
 /// not cover it: the edge is not straight between two planes, either end is not square on a
-/// plane (a corner of other rounds, a face at a slant), a radius is not a size, or the round
-/// would reach another face (as for [`round`]). The rest go to the fillet sessions as before.
+/// plane (a corner of other rounds, a face at a slant), a radius is not a size, its radius
+/// changes so little that its end curves are circles to about the body's tolerance
+/// ([`solidcore::blend::exact_round::Round::ends_leave_circles`]), or the round would reach
+/// another face (as for [`round`]). The rest go to the fillet sessions as before.
 pub(crate) fn cone(
     k: &Kernel,
     rec: &r::Brep,
@@ -225,6 +227,9 @@ pub(crate) fn cone(
         })
     };
     let round = Round::linear(a, b, [side(u0)?, side(u1)?], [ra, rb])?;
+    if !round.ends_leave_circles(b, input.rec.tolerance) {
+        return None;
+    }
     let mut rounds = vec![Picked {
         edge,
         va,

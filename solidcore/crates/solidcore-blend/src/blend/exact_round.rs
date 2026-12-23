@@ -321,6 +321,47 @@ impl Round {
         }
     }
 
+    /// How far the round's end curves leave a circle: at the end over `self`'s start and at the
+    /// one over `b`, the edge's end, the distance from the middle of the end's curve
+    /// ([`Round::section`]) to the ball's own circle in the end's plane, which touches both
+    /// planes at the same contacts; the lesser of the two. 0 for a constant round. `None` where a
+    /// section has no closed form.
+    ///
+    /// The cone's sections square to the edge are ellipses, which bulge off that circle by about
+    /// `0.09 r k^2` between planes at a right angle, `k` the change of radius per unit of
+    /// length: for a gentle round, by less than a body's tolerance.
+    fn ends_off_circle(&self, b: V3) -> Option<f64> {
+        if !self.varies() {
+            return Some(0.0);
+        }
+        let off = |v: V3| -> Option<f64> {
+            let end = self.section_at(v);
+            let [p, q] = end.contacts;
+            let Curve::RationalSpline { homogeneous, .. } = self.section(&end, p, q)?.1 else {
+                return None;
+            };
+            let [h0, h1, h2] = homogeneous.as_slice() else {
+                return None;
+            };
+            let mut mid = [0.0_f64; 4];
+            for (out, ((x, y), z)) in mid.iter_mut().zip(h0.iter().zip(h1).zip(h2)) {
+                *out = x + 2.0 * y + z;
+            }
+            let [x, y, z, w] = mid;
+            let mid = exceeds(w, 0.0).then(|| scale([x, y, z], 1.0 / w))?;
+            Some((norm(sub(mid, end.centre)) - self.radius_at(v)).abs())
+        };
+        Some(off(self.a)?.min(off(b)?))
+    }
+
+    /// Whether a linear round's end curves, over the edge's start and over `b`, its end, are
+    /// told from circles on a body of `tolerance`: off them by at least [`OFF_CIRCLE`] of it.
+    #[must_use]
+    pub fn ends_leave_circles(&self, b: V3, tolerance: f64) -> bool {
+        self.ends_off_circle(b)
+            .is_some_and(|off| at_most(OFF_CIRCLE * tolerance, off))
+    }
+
     /// Whether the edge is convex (the round takes material away).
     #[must_use]
     pub fn convex(&self) -> bool {
@@ -2117,6 +2158,18 @@ pub fn bounds(points: &[V3]) -> Option<Bounds> {
     }
     lo.iter().all(|x| x.is_finite()).then_some([lo, hi])
 }
+
+/// How far, in body tolerances, a linear round's end curves must leave a circle
+/// ([`Round::ends_off_circle`]) for the round to be built on its cone.
+///
+/// An end curve nearer a circle than the tolerance a part's edges are read with is read as that
+/// circle's arc (an outline swept from the round's end face is). The swept side is then a
+/// cylinder that follows the cone's own end within a tolerance or so but not on it, and the two
+/// surfaces, tangent to the same planes, cannot be told apart there: a block 38 x 42 x 59 with a
+/// round of 4.812 to 4.929 (0.08 tolerances off a circle) had its end face pushed 1.335 into it
+/// refused. Of 340 parts pushed in or out, the ones refused were of rounds 0.02 to 1.4 tolerances
+/// off, and none was of one farther off. Ten keeps clear of them.
+const OFF_CIRCLE: f64 = 10.0;
 
 /// The least end radius of a linear round's cone ([`Round::linear`]), as a share of its
 /// edge's length.

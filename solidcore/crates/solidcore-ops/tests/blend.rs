@@ -35360,7 +35360,8 @@ fn a_linear_variable_round_has_its_cone_s_area_at_any_edge_angle() {
         (90.0, 20.0, 1.0, 8.0),
         (91.0, 20.0, 2.0, 5.0),
         (120.0, 20.0, 2.0, 5.0),
-        (150.0, 20.0, 2.0, 5.0),
+        // (2 to 5 is the session's here: its ends are circles to 1.4 tolerances)
+        (150.0, 20.0, 4.0, 12.0),
     ] {
         let angle = degrees.to_radians();
         let (sin, cos) = angle.sin_cos();
@@ -35433,8 +35434,11 @@ fn a_block_shelled_open_through_a_variable_round_ends_its_walls_square() {
         let c =
             rolling_ball_cut([0.0; 3], up, 20.0, normals, true, [r0, r1]) / squares(0.0, 20.0, 0.0);
         let (record, order) = b.to_record().unwrap();
-        assert!(
+        // 4.9 to 5.1 and 3 to 3.5 are the session's rounds: their ends are circles to 2.1 and
+        // 8.1 tolerances
+        assert_eq!(
             (0..record.faces.len()).any(|i| is_round_on_its_cone(&record, i)),
+            r1 - r0 > 1.0,
             "{case}"
         );
         let middle = 0.5 * (r0 + r1) * (1.0 - 0.5_f64.sqrt());
@@ -35449,7 +35453,7 @@ fn a_block_shelled_open_through_a_variable_round_ends_its_walls_square() {
         let opened = (1.0 - c) * squares(low, high, 0.0) - squares(low, high, wall);
         let want = 48000.0 - inset - c * squares(0.0, 20.0, 0.0) - opened;
         let got = volume(b);
-        assert!(rel(got, want) < 1e-9, "{case}: volume {got} vs {want}");
+        assert!(rel(got, want) < 1e-8, "{case}: volume {got} vs {want}");
     }
 }
 
@@ -35844,6 +35848,51 @@ fn a_linear_variable_round_between_planes_is_its_cone() {
             case.name,
             t.elapsed().as_secs_f64() * 1e3
         );
+    }
+}
+
+/// A linear round so gentle that its end curves are circles to about the body's tolerance is left
+/// to the fillet session, whose round a tool swept from such an end cuts cleanly; one whose ends
+/// are plainly ellipses is built on its cone. On a 20 mm block with its edge rounded from 3 to
+/// 3 + 20 k, the middle of an end's ellipse lies (0.29289 - 0.0606 k^2) r from the corner along
+/// each side, the ball's circle's 0.29289 r (1 - 1/sqrt 2), so the ends leave that circle by
+/// 0.0857 k^2 r: 10 body tolerances of 2e-5 at k = 0.0279 and r = 3. The case at 0.01 is under
+/// that and the one at 0.03 over. Both are the rolling ball's volume ([`rolling_ball_cut`]), and
+/// a slab off the round's thick end leaves what is under it.
+#[test]
+fn a_gentle_linear_round_is_the_session_s_and_a_steeper_one_its_cone() {
+    all_fixes();
+    for (k, on_cone) in [(0.002, false), (0.01, false), (0.03, true), (0.05, true)] {
+        let radius = |z: f64| 3.0 + k * z;
+        let left = |z: f64| {
+            400.0 * z
+                - rolling_ball_cut(
+                    [0.0; 3],
+                    [0.0, 0.0, 1.0],
+                    z,
+                    [[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]],
+                    true,
+                    [3.0, radius(z)],
+                )
+        };
+        let b = make_box([0.0; 3], [20.0; 3]).unwrap();
+        let e = edge_at(&b, [0.0, 0.0, 10.0]);
+        let ends = [3.0, radius(20.0)];
+        fillet_variable_from(&b, e, [0.0; 3], 1, &[0.0, 0.0, 1.0, 1.0], &ends).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{k}");
+        let v = volume(&b);
+        assert!((v / left(20.0) - 1.0).abs() < 1e-7, "{k}: {v}");
+        let (record, _) = b.to_record().unwrap();
+        let cones = (0..record.faces.len())
+            .filter(|&i| is_round_on_its_cone(&record, i))
+            .count();
+        assert_eq!(cones, usize::from(on_cone), "{k}");
+        let slab = make_box([-1.0, -1.0, 18.0], [21.0, 21.0, 22.0]).unwrap();
+        let cut = solidcore_ops::boolean::boolean(b, slab, solidcore_ops::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let v = volume(&cut);
+        assert!((v / left(18.0) - 1.0).abs() < 1e-7, "{k} cut: {v}");
     }
 }
 

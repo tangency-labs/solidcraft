@@ -184,6 +184,59 @@ fn a_shell_open_at_a_variable_round_ends_square_and_at_an_imported_cone_runs_on(
     assert!(ran_on > square(1.0, 20.0) + 10.0, "{ran_on} vs {} square", square(1.0, 20.0));
 }
 
+/// Press Pull pushes in the end face beside a round whose radius grows a little toward it. The
+/// face's outline is swept straight, the round's end curve read as an arc, so a ledge a few
+/// thousandths wide is left over the round. SolidCraft 0.70.0 saved
+/// `push-beside-gentle-variable-round-0.70.0.sc`: a block 38.03 x 41.89 x 59.23 with its edge at
+/// the origin rounded from 4.812 to 4.929 and its top pushed 1.335 in. It opens and rechecks with
+/// nothing said to have come out differently, follows another push, and parts like it build.
+///
+/// The volume is the rounded block's less the outline swept: with k the change of radius per mm
+/// and A (the area a round of radius 1 takes off the edge,
+/// [`a_linear_variable_round_saved_by_0_67_1_is_rebuilt_on_its_cone`]), the block loses
+/// A (r1^3 - r0^3) / (3 k) to the round, and the push d (L W - A r1^2).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form
+fn a_face_beside_a_gentle_variable_round_is_pushed_in() {
+    let left = |[l, w, h]: [f64; 3], [r0, r1]: [f64; 2], d: f64| {
+        let k = (r1 - r0) / h;
+        let q = (1.0 + k * k) / 2.0;
+        let area = 1.0 / (1.0 - k * k) - q.sqrt() * q.sqrt().acos() * 2.0_f64.sqrt() / (1.0 - k * k).powf(1.5);
+        l * w * h - area * (r1.powi(3) - r0.powi(3)) / (3.0 * k) - d * (l * w - area * r1 * r1)
+    };
+    let near = |got: f64, want: f64| ((got - want) / want).abs() < 1e-7;
+    let saved = ([38.03, 41.89, 59.23], [4.812, 4.929]);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/push-beside-gentle-variable-round-0.70.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    let got = volume(&mut opened);
+    assert!(near(got, left(saved.0, saved.1, 1.335)), "{got}");
+    run(&mut opened, "timeline.edit", json!({"feature": "Extrude1", "set": {"extent.distance": "1.2 mm"}}));
+    let got = volume(&mut opened);
+    assert!(near(got, left(saved.0, saved.1, 1.2)), "{got}");
+
+    for (size, radii, d) in [
+        ([33.81, 29.95, 58.77], [2.281, 2.373], 1.245),
+        ([46.36, 55.84, 52.16], [4.897, 5.199], 1.728),
+        ([52.81, 52.53, 50.45], [1.715, 2.152], 0.05),
+        ([55.39, 50.19, 29.12], [3.46, 3.728], 1.945),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": size[0], "width": size[1], "height": size[2], "operation": "new"}));
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges": [[0, 0, size[2] / 2.0]], "type": "variable", "start": [0, 0, 0], "radius": radii[0], "radius2": radii[1]}),
+        );
+        run(&mut s, "solid.press_pull", json!({"face": [size[0] / 2.0, size[1] / 2.0, size[2]], "distance": -d}));
+        let got = volume(&mut s);
+        assert!(near(got, left(size, radii, d)), "{size:?}: {got}");
+    }
+}
+
 /// The design of `chamfer-two-distance-inclined-hole-0.67.0.sc`: a 40 x 40 x 10 plate cut by a
 /// hole of radius 5 leaning 30 degrees, its closed rim on the top chamfered 1 on the top (the
 /// face facing up) and 0.8 on the hole's wall. The rim's wedge runs from 60 to 120 degrees.
