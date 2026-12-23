@@ -444,6 +444,13 @@ pub(crate) struct CapHit {
     pub plane: SectionPlane,
 }
 
+impl CapHit {
+    /// The cap's point on the ray of `input`, which it was found along.
+    fn point(&self, input: &Input) -> Vec3 {
+        input.o + input.d * self.t
+    }
+}
+
 /// Whether the section's cut crosses material at the ray (where a cut cap answers): where the
 /// ray comes into what the section keeps lies inside a body, told by an odd number of mesh crossings
 /// before it. The walk re-raycasts each body past every crossing it finds, bounded per body.
@@ -470,11 +477,29 @@ fn section_cap(
 /// The section plane whose cut face lies under the viewport point `pos` (window points), nearer
 /// than any face the section keeps.
 pub(crate) fn section_plane_at(app: &SolveApp, pos: Pos2) -> Option<SectionPlane> {
+    let proj = crate::viewport::projection(app, app.viewport.rect?);
+    cap_at(app, &proj, pos, false).map(|(cap, _)| cap.plane)
+}
+
+/// The point of a section's cut face under the viewport point `pos` (window points): where the
+/// pointer's ray crosses the section plane inside a body, nearer than any face the section keeps.
+/// The mouse picker answers no hit there (the cut face is no face of the body), so what turns the
+/// view around the point under the pointer asks here. As for the picker, a body outside the active
+/// component (drawn faded) has a cut face too, and the Render workspace's gray canvas has none.
+pub(crate) fn section_cap_point(app: &SolveApp, proj: &crate::viewport::Proj, pos: Pos2) -> Option<Vec3> {
+    if crate::viewport::off_render_image(app, proj, pos) {
+        return None;
+    }
+    cap_at(app, proj, pos, true).map(|(_, point)| point)
+}
+
+/// The cut cap under the viewport point `pos` and its point there, nearer than any face the
+/// section keeps. `include_ghosted` counts the bodies outside the active component too.
+fn cap_at(app: &SolveApp, proj: &crate::viewport::Proj, pos: Pos2, include_ghosted: bool) -> Option<(CapHit, Vec3)> {
     let section = crate::viewport::section_planes(app);
     if section.is_empty() {
         return None;
     }
-    let proj = crate::viewport::projection(app, app.viewport.rect?);
     let (o, d) = proj.ray(pos);
     let raw = Value::Null;
     let input = Input { raw: &raw, pixel: Some(pos), o, d };
@@ -482,10 +507,12 @@ pub(crate) fn section_plane_at(app: &SolveApp, pos: Pos2) -> Option<SectionPlane
     let bounds = crate::viewport::body_bounds(app, &st);
     let active_bodies = crate::viewport::active_body_names(app);
     let replaced = app.preview.effective_replaced();
-    let mut cands = face_candidates(app, &st, &bounds, &input, &active_bodies, replaced, false, None)?;
+    let mut cands = face_candidates(app, &st, &bounds, &input, &active_bodies, replaced, include_ghosted, None)?;
     sort_enabled_first(app, &mut cands);
     let first_kept = cands.iter().find(|c| section_keeps(&section, c.point)).map(|c| c.t);
-    section_cap(app, &st, &bounds, &input, &section, first_kept, false, replaced, &active_bodies).map(|c| c.plane)
+    let cap = section_cap(app, &st, &bounds, &input, &section, first_kept, include_ghosted, replaced, &active_bodies)?;
+    let point = cap.point(&input);
+    Some((cap, point))
 }
 
 /// The body the ray `o + d·t` is inside of at `t_cap` (where it crosses the section plane): an
@@ -741,7 +768,7 @@ fn hit_json(
 }
 
 fn cap_json(input: &Input, cap: &CapHit) -> Value {
-    let point = input.o + input.d * cap.t;
+    let point = cap.point(input);
     json!({
         "pixel": input.raw, "body": cap.body, "face": null, "section_cap": true, "section_plane": cap.plane.id,
         "point": v3(point), "normal": v3(cap.plane.normal), "depth": cap.t,
