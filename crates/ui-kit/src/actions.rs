@@ -790,7 +790,8 @@ fn button_row_surface<const N: usize>(ui: &mut Ui, key: &str, states: [bool; N],
 }
 
 /// Shared button variants preserve native sizing and enabled-button translation.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum Button {
     DangerOutlined,
     Normal,
@@ -854,6 +855,8 @@ fn button_widget(label: egui::WidgetText, options: Button) -> impl egui::Widget 
     }
 }
 
+/// A push button in one of the kit's variants. Runs `on_press` when pressed.
+#[crate::plugin]
 pub fn button(ui: &mut Ui, label: impl Into<egui::WidgetText>, options: Button) -> Response {
     let label = label.into();
     let key = label.text().to_owned();

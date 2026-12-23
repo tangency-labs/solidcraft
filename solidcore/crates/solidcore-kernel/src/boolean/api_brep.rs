@@ -1105,17 +1105,7 @@ fn merge_boolean_with_driver(
     method: MergeMethod,
     driver: crate::boolean::merge::p3::DependencyMerge,
 ) -> Result<MergeOutcome> {
-    use crate::geom::tol::{MODEL_SIZE_ESTIMATE, UNINIT_TOL, USE_DEFAULT, ZONE_TOL_3D};
-
-    struct RestoreZone<'a> {
-        kernel: &'a mut Kernel,
-        previous: f64,
-    }
-    impl Drop for RestoreZone<'_> {
-        fn drop(&mut self) {
-            self.kernel.tolerances.zone_tol_3d = self.previous;
-        }
-    }
+    use crate::geom::tol::{MODEL_SIZE_ESTIMATE, USE_DEFAULT, ZONE_TOL_3D};
 
     // A model with its own finer scale can supply the scale of a default operand
     // that cuts it. Leave the sizing of two default operands to the caller.
@@ -1130,6 +1120,85 @@ fn merge_boolean_with_driver(
         && k.tolerances.zone_tol_3d == ZONE_TOL_3D
     {
         crate::boolean::operand_tolerances::size_default_peer(k, &mut brep1, &mut brep2)?;
+    }
+
+    // Only snapshot operands when one carries a sub-default tolerance strictly finer than the
+    // other's: ordinary booleans pay no snapshot cost, and only a `FaceLoopsTouch` refusal
+    // retries after tightening the coarser operand to the finer one's tolerance.
+    let retry_backup = if crate::boolean::operand_tolerances::has_sub_default_finer(&brep1, &brep2)
+    {
+        let ub = k.upstream_ub_passed.clone();
+        match (brep1.snapshot(), brep2.snapshot()) {
+            (Ok(s1), Ok(s2)) => Some((s1, s2, ub, driver.fresh_copy())),
+            (Err(e), _) | (_, Err(e)) if e.is_unported_or_cancelled() => return Err(e),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    match run_merge_boolean_with_driver(k, brep1, brep2, operation, options, method, driver) {
+        Ok(res) => Ok(res),
+        Err(err)
+            if matches!(err.boolean_failure(), Some(BooleanFailure::FaceLoopsTouch))
+                && retry_backup.is_some() =>
+        {
+            let Some((s1, s2, ub, retry_driver)) = retry_backup else {
+                return Err(err);
+            };
+            k.upstream_ub_passed = ub;
+            let mut retry1 = Brep::new();
+            retry1.restore(s1);
+            let mut retry2 = Brep::new();
+            retry2.restore(s2);
+            if crate::boolean::operand_tolerances::tighten_coarse_to_sub_default_finer(
+                k,
+                &mut retry1,
+                &mut retry2,
+            )? {
+                match run_merge_boolean_with_driver(
+                    k,
+                    retry1,
+                    retry2,
+                    operation,
+                    options,
+                    method,
+                    retry_driver,
+                ) {
+                    Ok(res) => return Ok(res),
+                    Err(retry_err) if retry_err.is_unported_or_cancelled() => {
+                        return Err(retry_err);
+                    }
+                    Err(_) => {}
+                }
+            }
+            Err(err)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Runs one attempt of [`merge_boolean_with_driver`] under its zone-tolerance and trim-refit
+/// scopes.
+fn run_merge_boolean_with_driver(
+    k: &mut Kernel,
+    brep1: Brep,
+    brep2: Brep,
+    operation: BooleanOperation,
+    options: Option<MergeOptions>,
+    method: MergeMethod,
+    driver: crate::boolean::merge::p3::DependencyMerge,
+) -> Result<MergeOutcome> {
+    use crate::geom::tol::{UNINIT_TOL, USE_DEFAULT};
+
+    struct RestoreZone<'a> {
+        kernel: &'a mut Kernel,
+        previous: f64,
+    }
+    impl Drop for RestoreZone<'_> {
+        fn drop(&mut self) {
+            self.kernel.tolerances.zone_tol_3d = self.previous;
+        }
     }
 
     // Curve intersection and trim classification use the kernel's zone for
@@ -1151,8 +1220,83 @@ fn merge_boolean_with_driver(
     // edges are fitted tightly where a loose fit would raise the edge again
     // (`Caches::refit_loose_trims`)
     scope.kernel.with_loose_trim_refit(|k| {
-        merge_boolean_with_driver_in(k, brep1, brep2, operation, options, method, driver)
+        // (not upstream, tangency-labs/solidcraft#24694) a boolean refused because a merged
+        // vertex would reach a vertex it does not bound, on an operand with a loose vertex,
+        // runs once more with a curve meeting such a vertex only within half its tolerance of
+        // its edges' ends too (`Caches::loose_vertex_reach`). Every boolean that builds today
+        // keeps its result; when the second try fails too, the first error stands.
+        // A failure to prepare it leaves the first try as it is; a cancellation passes up.
+        let second = match second_try(k, &brep1, &brep2, &driver) {
+            Err(error) if stopped(&error) => return Err(error),
+            prepared => prepared.unwrap_or(None),
+        };
+        let first =
+            merge_boolean_with_driver_in(k, brep1, brep2, operation, options, method, driver);
+        let Err(error) = first else {
+            return first;
+        };
+        let Some((brep1, brep2, driver)) = second else {
+            return Err(error);
+        };
+        if !merged_vertex_reaches(&error) {
+            return Err(error);
+        }
+        k.check_cancelled(OP_BOOLEAN)?;
+        match k.with_loose_vertex_reach(|k| {
+            merge_boolean_with_driver_in(k, brep1, brep2, operation, options, method, driver)
+        }) {
+            Err(again) if !stopped(&again) => Err(error),
+            built_or_stopped => built_or_stopped,
+        }
     })
+}
+
+/// Copies of the operands and of the driver for a second try with
+/// [`Kernel::with_loose_vertex_reach`]; `None` when neither operand has a loose vertex.
+///
+/// # Errors
+///
+/// Those of the loose vertex search and of the copies.
+fn second_try(
+    k: &Kernel,
+    brep1: &Brep,
+    brep2: &Brep,
+    driver: &crate::boolean::merge::p3::DependencyMerge,
+) -> Result<Option<(Brep, Brep, crate::boolean::merge::p3::DependencyMerge)>> {
+    use crate::intersect::curve_class::p5::has_loose_vertex;
+
+    let Some(again) = driver.unstarted_copy() else {
+        return Ok(None);
+    };
+    if !has_loose_vertex(k, brep1)? && !has_loose_vertex(k, brep2)? {
+        return Ok(None);
+    }
+    Ok(Some((
+        brep1.clone_standing_for_self_keeping_definitions()?,
+        brep2.clone_standing_for_self_keeping_definitions()?,
+        again,
+    )))
+}
+
+/// Whether `error`, or an error it comes from, is a cancellation or a spent work limit.
+fn stopped(error: &SolidError) -> bool {
+    std::iter::successors(Some(error), |e| e.cause())
+        .any(|e| e.is_cancelled() || matches!(e, SolidError::OutOfFuel { .. }))
+}
+
+/// Whether `error`, or an error it comes from, is a merge refused because a merged vertex
+/// would reach a vertex it does not bound ([`BooleanFailure::MergedVertexReaches`]), and no
+/// cancellation.
+fn merged_vertex_reaches(error: &SolidError) -> bool {
+    use crate::error::boolean::BooleanFailure;
+    let chain = || std::iter::successors(Some(error), |e| e.cause());
+    !chain().any(SolidError::is_cancelled)
+        && chain().any(|e| {
+            matches!(
+                e.boolean_failure(),
+                Some(BooleanFailure::MergedVertexReaches { .. })
+            )
+        })
 }
 
 /// [`merge_boolean_with_driver`] in its trim refit mode.

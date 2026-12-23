@@ -39,7 +39,22 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             }
             fields
         }
-        Kind::Rib { thickness, depth, flip, normal, extend, start_mode, start_offset, end_mode, end_offset, symmetric, .. } => {
+        Kind::Rib {
+            new_body,
+            draft,
+            pull,
+            thickness,
+            depth,
+            flip,
+            normal,
+            extend,
+            start_mode,
+            start_offset,
+            end_mode,
+            end_offset,
+            symmetric,
+            ..
+        } => {
             const STOPS: [&str; 4] = ["ui.rib_path_automatic", "ui.rib_path_endpoint", "ui.distance", "ui.rib_path_support"];
             let mut options = vec![Field::toggle("flip", "Flip", flip), Field::toggle("symmetric", "ui.symmetric", symmetric)];
             if !*normal && (*start_mode == 0 || *end_mode == 0) {
@@ -65,6 +80,10 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             if has_distance {
                 fields.push(Field::hint("distance_sign", tr!("ui.rib_distance_sign")));
             }
+            let has_draft = !draft.trim().is_empty();
+            fields.push(Field::binary("operation", "Operation", new_body, ["ui.join", "ui.new_body"]));
+            fields.push(Field::expr("draft", "ui.rib.draft_angle", draft, solidcraft_ui_text::tr_label("none")).with_quantity(Quantity::Angle));
+            fields.push(Field::text("pull", "ui.pull_direction", pull, tr!("ui.rib.auto_pull")).enabled(has_draft));
             fields.push(Field::section("feature_options", "Options", true, options));
             fields
         }
