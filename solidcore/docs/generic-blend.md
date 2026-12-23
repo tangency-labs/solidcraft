@@ -1001,13 +1001,14 @@ no section. It was deleted.
 A blend past a check is refused, naming the radius where the check first fails. It is never built
 folded and never trimmed back.
 
-**One exception, tried after the refusal** (tangency-labs/solidcraft#37583): a convex constant round
+**One exception, tried after the refusal**: a convex constant round
 between a plane and a wall pushed out of it, where the wall bends tighter than the ball at a tip.
 There one ball touches the wall on both sides of the tip and the plane at a point V. The round is
 built up to that ball from either side, so nothing folded is made or cut away, and the tip between
 is covered by the round's own net with its row on the plane drawn together at V. That patch is not a
 ball's: it is tangent to the wall, to the plane at V and to the round at both sides, exactly
-(`exact_round/wall_tips.rs` has the proof), and is built only where it is proved regular. A ball
+(`exact_round/wall_tips.rs` has the proof), and is built only where it is proved regular. The round
+beside it is the ball's, kept with its definition and proved against it as every other. A ball
 that fits everywhere is still built by the sessions. Where the patch cannot be built the round is
 refused, naming the largest radius whose round and patches have room and build: where the round takes
 the whole wall, reaches the far side of the plane or meets another round on it, not where the ball

@@ -51,6 +51,10 @@ use crate::math::Point2;
 /// The least `|O'| / |B'|` a fitted offset may have anywhere (see the module notes).
 pub const MIN_SPEED_RATIO: f64 = 0.1;
 
+/// The least `|O'| / |B'|` an offset is certified with ([`certify_offset_piece`]): a round that
+/// ends just short of a fold is fitted down to it ([`fit_planar_offset_down_to`]).
+pub const LEAST_PROVED_SPEED: f64 = 1.0e-3;
+
 /// The most spans a fit may have before it gives up (`None`).
 pub const MAX_OFFSET_SPANS: usize = 1024;
 
@@ -336,13 +340,13 @@ fn piece_bound(
 /// The proved bound of `|F - O|` (module notes) for the profile's Bezier piece `bz` and a
 /// Bezier `fz` on the same span (their own `[0, 1]`), offset `d`: split while
 /// over `tol`, as a fit's pieces are proved. `None` where `F` is not proved on the offset's
-/// side or the offset regular ([`MIN_SPEED_RATIO`]) within the splits.
+/// side or the offset regular ([`LEAST_PROVED_SPEED`]) within the splits.
 #[must_use]
 pub fn certify_offset_piece(bz: &[Point2], fz: &[Point2], d: f64, tol: f64) -> Option<f64> {
     if bz.len() < 2 || fz.len() < 2 || !d.is_finite() || d == 0.0 || tol.is_nan() {
         return None;
     }
-    piece_bound(bz, fz, d, MIN_SPEED_RATIO, tol, 0, MAX_BOUND_SPLITS)
+    piece_bound(bz, fz, d, LEAST_PROVED_SPEED, tol, 0, MAX_BOUND_SPLITS)
 }
 
 /// The exact offset's point and its first two derivatives (in t) at the start (`end = false`)

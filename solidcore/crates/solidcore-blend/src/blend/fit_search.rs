@@ -103,9 +103,14 @@ fn search_room(size: f64, past: f64, mut room: impl FnMut(f64) -> bool) -> Optio
     let q = fit_step(size);
     let at = |n: u64| n as f64 * q;
     let mut without = (size / q).ceil() as u64;
+    // the least size over `past`: a step down past it still tries it
+    let mut least = ((past / q).floor().max(0.0) as u64).saturating_add(1);
+    while least < without && at(least) <= past {
+        least += 1;
+    }
     let mut with = loop {
-        let n = without - without.div_ceil(5);
-        if n == 0 || at(n) <= past {
+        let n = (without - without.div_ceil(5)).max(least);
+        if n >= without {
             return None;
         }
         if room(at(n)) {

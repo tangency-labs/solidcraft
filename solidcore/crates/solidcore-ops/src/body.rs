@@ -41,6 +41,7 @@ use solidcore_convert::brep::{
 };
 use solidcore_record::brep::Brep as Record;
 
+use crate::blend::exact_round::wall_tips::TipRoom;
 use crate::error::status;
 use crate::session::{measure_body, read_body, read_held, run, with_body, with_body_proof};
 use crate::split::copies_of;
@@ -69,6 +70,9 @@ pub(crate) struct Held {
     /// B-rep is in the [`RayState`] it was made from): any other mutable access drops it, as
     /// it drops the proof ([`BodyGuard`]).
     rays: Option<RayCache>,
+    /// The room a refused round was last found to have past its wall's tips, and the count of
+    /// `edits` it was found at: read only while that is still the count.
+    tip_room: Option<(u64, TipRoom)>,
     /// How many times the B-rep has been open to change: every mutable access counts, whether
     /// or not it changed anything ([`BodyGuard`], [`Body::take_from`]). An operation that
     /// builds its result on a copy reads it with the copy and installs the result only while it
@@ -432,6 +436,23 @@ impl Body {
     pub(crate) fn edits_now(&self) -> u64 {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).edits
     }
+
+    /// The room last kept for the body as it was when it had been open to change `seen` times.
+    pub(crate) fn tip_room(&self, seen: u64) -> Option<TipRoom> {
+        let held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        held.tip_room
+            .as_ref()
+            .filter(|(at, _)| *at == seen && held.edits == seen)
+            .map(|(_, room)| room.clone())
+    }
+
+    /// Keeps `room`, found on the body as it was at `seen`, for the next refusal.
+    pub(crate) fn keep_tip_room(&self, seen: u64, room: TipRoom) {
+        let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.edits == seen {
+            held.tip_room = Some((seen, room));
+        }
+    }
 }
 
 impl BodyGuard<'_> {
@@ -588,6 +609,7 @@ impl Body {
             primitive: None,
             trusted_record: false,
             rays: None,
+            tip_room: None,
             edits: 0,
         }))
     }
@@ -603,6 +625,7 @@ impl Body {
             primitive: Some(t),
             trusted_record: false,
             rays: None,
+            tip_room: None,
             edits: 0,
         }))
     }
@@ -762,6 +785,7 @@ impl Body {
             primitive,
             trusted_record,
             rays: None,
+            tip_room: None,
             edits: 0,
         }));
         Ok((copy, edits))

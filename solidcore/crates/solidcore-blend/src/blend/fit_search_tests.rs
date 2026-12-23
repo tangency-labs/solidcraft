@@ -1,6 +1,6 @@
 //! Tests of [`super::candidate_under`] (SolidCraft #27832).
 
-use super::{candidate_under, fit_step};
+use super::{candidate_under, fit_step, largest_with_room};
 
 /// The size a refusal builds to name the size a search for the largest ends on: the search's
 /// step next under the bound, where that is past the estimate and under the size asked.
@@ -24,4 +24,19 @@ fn the_candidate_under_a_bound_is_the_search_s_size_next_below_it() {
     assert_eq!(candidate_under(0.0005, 2.0, 0.0), None);
     assert_eq!(candidate_under(f64::NAN, 2.0, 0.0), None);
     assert_eq!(candidate_under(1.0, 0.0, 0.0), None);
+}
+
+/// Where a fifth less than the size refused is no more than the size known to fit, the sizes
+/// between are still looked through.
+#[test]
+fn the_room_just_over_what_fits_is_found() {
+    for past in [7.5, 8.5, 9.48] {
+        let room = |r: f64| r < 9.5;
+        let found = largest_with_room(10.0, past, room, room).unwrap();
+        assert!((found - 9.49).abs() < 1e-9, "{past}: {found}");
+    }
+    assert_eq!(
+        largest_with_room(10.0, 9.495, |r| r < 9.5, |r| r < 9.5),
+        None
+    );
 }

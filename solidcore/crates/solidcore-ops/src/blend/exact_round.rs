@@ -20,6 +20,7 @@
 //! and a round reaching another face of the body (one whose box meets the round's, unless the
 //! face is a plane with the round and its corners all on one side of it).
 
+use solidcore::blend::exact_round::wall_tips::{keep_flank, Flank};
 use solidcore::blend::exact_round::{
     self as x, arc, ball_centre, corner_face, curve_points, grown, interval_has_length,
     keep_definitions, line_parameter, overlap, plane_loops_hold, plane_pcurve, plane_spline_pcurve,
@@ -49,6 +50,8 @@ pub(crate) struct Rounded {
     pub made: Vec<u32>,
     /// What each face of `made` is, its definition's inputs.
     pub made_as: Vec<Made>,
+    /// The definitions of its [`Made::Flank`]s.
+    pub flanks: Vec<Flank>,
     /// The uses (each `(face, loop, position)`, sorted) whose pcurves the kernel makes.
     pub bare: Vec<(u32, u32, u32)>,
 }
@@ -66,6 +69,9 @@ pub(crate) enum Made {
     },
     /// A corner's patch on the ball of `radius` about `centre`.
     Corner { centre: x::V3, radius: f64 },
+    /// A flank of a round past a wall's tips on the input face `cap`, its definition the one
+    /// at `flank` of [`Rounded::flanks`].
+    Flank { cap: u32, flank: usize },
     /// A patch its net alone defines ([`wall_tips`]): no definition to keep.
     Net,
 }
@@ -1325,6 +1331,7 @@ fn build(
         vertices: source(&part.vertices, &vertex_source),
         made,
         made_as,
+        flanks: Vec::new(),
         record: part.brep,
         bare: Vec::new(),
     })
@@ -1642,6 +1649,16 @@ fn on_kernel(
                 centre,
                 radius,
             }),
+            Made::Flank { cap, flank } => {
+                let (Some(cap), Some(flank)) = (result_face(cap), rounded.flanks.get(flank)) else {
+                    return Ok(None);
+                };
+                match keep_flank(k, &mut out, face, cap, flank) {
+                    Ok(()) => {}
+                    Err(e) if e.is_cancelled() || e.is_out_of_fuel() => return Err(e),
+                    Err(_) => return Ok(None),
+                }
+            }
             Made::Net => {}
         }
     }

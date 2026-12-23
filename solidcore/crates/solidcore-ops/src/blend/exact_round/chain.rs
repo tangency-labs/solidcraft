@@ -622,6 +622,7 @@ pub(super) fn finish(
         vertices: source(&part.vertices, rec.vertices.len()),
         made: made.iter().map(|&f| new_face(f)).collect::<Option<_>>()?,
         made_as,
+        flanks: Vec::new(),
         record: part.brep,
         bare,
     })

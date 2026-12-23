@@ -22,7 +22,8 @@
 
 use crate::blend::blend_corner::ball::ball_triangle_face;
 use crate::eval::{Curve, Curve2, CurveEval, Frame, Surface};
-use crate::math::det;
+use crate::math::{det, Point2};
+use crate::nurbs::planar_offset::{bezier_pieces, PlanarSpline};
 use crate::surface::face_surface::record_face;
 use crate::topology::FaceId;
 use crate::{Brep, Kernel, Vec3};
@@ -1068,7 +1069,6 @@ pub fn keep_definitions(
     corners: &[KeptCorner],
 ) -> crate::Result<()> {
     use crate::blend::fillet_exact::ClassInputs;
-    use crate::math::Point2;
     use crate::nurbs::knots::Side as KnotSide;
     use crate::surface::procedural_blend::corner::CornerDefinition;
     use crate::surface::procedural_blend::exact::{ExactClass, ExactRound};
@@ -1261,7 +1261,193 @@ pub fn plane_spline_pcurve(plane: &Surface, curve: &Curve) -> Option<(Curve2, Ve
 }
 
 /// The points a spline is followed at on each of its spans, less one.
-const FOLLOWED: u32 = 8;
+const FOLLOWED: u32 = 32;
+
+/// The most pairs of stretches two edges are proved apart on ([`stay_apart`]).
+const MAX_STRETCHES: usize = 100_000;
+
+/// A stretch of a plane face's edge in its (u, v): homogeneous control points whose hull holds
+/// it, and whether it can be halved (a box round a curve is only its corners).
+#[derive(Clone)]
+struct Stretch {
+    points: Vec<[f64; 3]>,
+    halved: bool,
+}
+
+impl Stretch {
+    fn bounds(&self) -> [[f64; 2]; 2] {
+        let mut out = [[f64::INFINITY; 2], [f64::NEG_INFINITY; 2]];
+        for p in &self.points {
+            for (axis, x) in [p[0] / p[2], p[1] / p[2]].into_iter().enumerate() {
+                if let Some(lo) = out[0].get_mut(axis) {
+                    *lo = lo.min(x);
+                }
+                if let Some(hi) = out[1].get_mut(axis) {
+                    *hi = hi.max(x);
+                }
+            }
+        }
+        out
+    }
+
+    fn halves(&self) -> [Self; 2] {
+        let (mut lo, mut hi, mut row) = (Vec::new(), Vec::new(), self.points.clone());
+        while let (Some(&f), Some(&l)) = (row.first(), row.last()) {
+            lo.push(f);
+            hi.push(l);
+            row = row
+                .iter()
+                .zip(row.iter().skip(1))
+                .map(|(a, b)| core::array::from_fn(|i| 0.5 * (at3(a, i) + at3(b, i))))
+                .collect();
+        }
+        hi.reverse();
+        [lo, hi].map(|points| Self {
+            points,
+            halved: true,
+        })
+    }
+}
+
+fn at3(p: &[f64; 3], i: usize) -> f64 {
+    p.get(i).copied().unwrap_or(f64::NAN)
+}
+
+/// The stretches of `e` on `plane`: its polynomials, or what stands for it as `piece`.
+fn stretches(plane: &Plane, e: &PlaneEdge<'_>, piece: &Piece) -> Option<Vec<Stretch>> {
+    let flat = |p: &[f64; 2]| [p[0], p[1], 1.0];
+    match (e.curve, e.nurbs, piece) {
+        (Curve::Spline { knots, points }, None, _) => {
+            let degree = knots.len().checked_sub(points.len() + 1)?;
+            let points = points
+                .iter()
+                .map(|p| plane.uv(*p).map(|q| Point2::new(q[0], q[1])))
+                .collect::<Option<Vec<_>>>()?;
+            let own = bezier_pieces(&PlanarSpline {
+                degree,
+                knots: knots.clone(),
+                points,
+            })?;
+            let [lo, hi] = e.interval;
+            let cut = wall_tips::between(&own, lo, hi)?;
+            Some(
+                cut.iter()
+                    .map(|c| Stretch {
+                        points: c.cps.iter().map(|p| [p.x, p.y, 1.0]).collect(),
+                        halved: true,
+                    })
+                    .collect(),
+            )
+        }
+        // a whole arc's quadratics
+        (Curve::Circle { .. }, Some(Curve::RationalSpline { homogeneous, .. }), Piece::Path(_)) => {
+            let mut points = Vec::new();
+            for h in homogeneous {
+                let w = h[3];
+                if w.is_nan() || w <= 0.0 {
+                    return None;
+                }
+                let q = plane.uv([h[0] / w, h[1] / w, h[2] / w])?;
+                points.push([q[0] * w, q[1] * w, w]);
+            }
+            Some(
+                points
+                    .windows(3)
+                    .step_by(2)
+                    .map(|w| Stretch {
+                        points: w.to_vec(),
+                        halved: true,
+                    })
+                    .collect(),
+            )
+        }
+        (_, _, Piece::Path(path)) => Some(
+            path.windows(2)
+                .map(|w| Stretch {
+                    points: w.iter().map(flat).collect(),
+                    halved: true,
+                })
+                .collect(),
+        ),
+        (_, _, Piece::Box(lo, hi)) => Some(vec![Stretch {
+            points: vec![
+                flat(lo),
+                flat(&[hi[0], lo[1]]),
+                flat(hi),
+                flat(&[lo[0], hi[1]]),
+            ],
+            halved: false,
+        }]),
+    }
+}
+
+/// Whether the two edges are proved to stay `gap` apart everywhere but within `reach` of a
+/// point of `shared`: by the boxes of their control points, halved until they are apart.
+fn stay_apart(a: &[Stretch], b: &[Stretch], shared: &[[f64; 2]], reach: f64, gap: f64) -> bool {
+    let mut left: Vec<(Stretch, Stretch)> = a
+        .iter()
+        .flat_map(|x| b.iter().map(|y| (x.clone(), y.clone())))
+        .collect();
+    let mut looked = 0;
+    while let Some((x, y)) = left.pop() {
+        looked += 1;
+        if looked > MAX_STRETCHES {
+            return false;
+        }
+        let ([xl, xh], [yl, yh]) = (x.bounds(), y.bounds());
+        if xl[0] > yh[0] + gap || yl[0] > xh[0] + gap || xl[1] > yh[1] + gap || yl[1] > xh[1] + gap
+        {
+            continue;
+        }
+        // where the two may meet is at a vertex they share
+        let at_shared = |lo: [f64; 2], hi: [f64; 2]| {
+            shared.iter().any(|s| {
+                let far = |i: usize| match (lo.get(i), hi.get(i), s.get(i)) {
+                    (Some(lo), Some(hi), Some(s)) => (s - lo).abs().max((hi - s).abs()),
+                    _ => f64::INFINITY,
+                };
+                det::hypot(far(0), far(1)) <= reach
+            })
+        };
+        if at_shared(xl, xh) || at_shared(yl, yh) {
+            continue;
+        }
+        let size = |lo: [f64; 2], hi: [f64; 2]| (hi[0] - lo[0]).max(hi[1] - lo[1]);
+        let (sx, sy) = (size(xl, xh), size(yl, yh));
+        // two stretches this small and not apart do meet, to rounding
+        if sx.max(sy).is_nan() || sx.max(sy) <= 0.25 * gap {
+            return false;
+        }
+        if x.halved && (sx >= sy || !y.halved) {
+            left.extend(x.halves().map(|h| (h, y.clone())));
+        } else if y.halved {
+            left.extend(y.halves().map(|h| (x.clone(), h)));
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// How far a followed spline is from the polyline through its points at most.
+fn strays(plane: &Plane, e: &PlaneEdge<'_>, piece: &Piece) -> Option<f64> {
+    let mut most = 0.0_f64;
+    for s in stretches(plane, e, piece)? {
+        // by its second differences: a chord of an n-th part of it is within their n^-2 th
+        #[allow(clippy::cast_precision_loss)]
+        let p = s.points.len().saturating_sub(1) as f64;
+        let bend = s.points.windows(3).fold(0.0_f64, |m, w| match w {
+            [a, b, c] => m.max(det::hypot(
+                a[0] - 2.0 * b[0] + c[0],
+                a[1] - 2.0 * b[1] + c[1],
+            )),
+            _ => m,
+        });
+        let n = f64::from(FOLLOWED);
+        most = most.max(p * (p - 1.0) * bend / (8.0 * n * n));
+    }
+    Some(most)
+}
 
 /// A spline's points over `interval`, [`FOLLOWED`] and one to each of its spans.
 fn followed(curve: &Curve, interval: [f64; 2]) -> Option<Vec<V3>> {
@@ -1449,6 +1635,33 @@ pub fn plane_loops_hold(
             }
         }
     }
+    // a followed spline's points prove nothing between them: its polynomials do
+    let shapes = edges
+        .iter()
+        .zip(&pieces)
+        .map(|(e, p)| stretches(&plane, e, p))
+        .collect::<Vec<_>>();
+    let followed = |e: &PlaneEdge<'_>| e.follow.is_some() && e.nurbs.is_none();
+    for (i, ea) in edges.iter().enumerate() {
+        for (j, eb) in edges.iter().enumerate().skip(i + 1) {
+            if !(ea.changed || eb.changed) || !(followed(ea) || followed(eb)) {
+                continue;
+            }
+            let shared: Vec<[f64; 2]> = ea
+                .vertices
+                .iter()
+                .zip(&ea.points)
+                .filter(|(v, _)| eb.vertices.contains(v))
+                .map(|(_, p)| plane.uv(*p))
+                .collect::<Option<_>>()?;
+            let (Some(a), Some(b)) = (shapes.get(i)?, shapes.get(j)?) else {
+                return None;
+            };
+            if !stay_apart(a, b, &shared, eps, eps / 64.0) {
+                return Some(false);
+            }
+        }
+    }
     // nesting: the loop of the largest area is the outer, every other one lies inside it
     let loops = edges.iter().map(|e| e.r#loop).max().map_or(0, |m| m + 1);
     if loops > 1 {
@@ -1476,8 +1689,26 @@ pub fn plane_loops_hold(
             .iter()
             .enumerate()
             .max_by(|a, b| area(a.1).total_cmp(&area(b.1)))?;
+        // the ring's splines within this of its polygon: a point farther from the polygon is
+        // on the side of the ring it is of the polygon, and its loop, which does not cross the
+        // ring, all is
+        let mut stray = 0.0_f64;
+        for (e, p) in edges.iter().zip(&pieces) {
+            if e.r#loop == outer && followed(e) {
+                stray = stray.max(strays(&plane, e, p)?);
+            }
+        }
+        let off = |x: &[f64; 2]| {
+            stray == 0.0
+                || ring
+                    .iter()
+                    .zip(ring.iter().cycle().skip(1))
+                    .all(|(a, b)| segments_meet(*x, *x, *a, *b, stray).is_none())
+        };
         for (li, p) in polys.iter().enumerate() {
-            if li != outer && !p.iter().all(|x| inside_polygon(*x, ring)) {
+            if li != outer
+                && !(p.iter().all(|x| inside_polygon(*x, ring)) && p.iter().any(|x| off(x)))
+            {
                 return Some(false);
             }
         }

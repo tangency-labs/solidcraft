@@ -26782,7 +26782,6 @@ fn wave_rims(record: &solidcore_record::brep::Brep) -> [usize; 2] {
 /// across it under a thousandth of a degree), and more is taken away the wider the round.
 #[test]
 fn a_wave_s_rim_is_rounded_wider_than_its_crests() {
-    use solidcore_ops::continuity::ContinuityTolerances;
     all_fixes();
     let whole = wave_plate().volume(1e-10).unwrap();
     let one: &[f64] = &[2.0, 2.92, 3.0, 5.0, 8.5, 9.5, 9.9];
@@ -26808,6 +26807,33 @@ fn a_wave_s_rim_is_rounded_wider_than_its_crests() {
             let faces = if r < 2.9 { 1 } else { 5 };
             assert_eq!(made.made.len(), faces * sides, "r {r}, {sides} sides");
 
+            // each round is kept with its definition, the ball between the two faces, and its
+            // net proves against it; a tip's patch is its net
+            let (rounds, nets) = solidcore_ops::session::with_body("definitions", &body, |k, b| {
+                use solidcore::surface::surface::SurfaceKind;
+                let (mut rounds, mut nets) = (0, 0);
+                for &i in &made.made {
+                    let face = b.face_list()[i];
+                    match b.face(face)?.surface.as_ref().map(|s| s.kind()) {
+                        Some(SurfaceKind::ProceduralBlend(blend)) => {
+                            assert!(blend.recertify(k)? <= blend.bound(), "r {r}");
+                            rounds += 1;
+                        }
+                        Some(SurfaceKind::BSpline(_)) => nets += 1,
+                        other => panic!("r {r}: {other:?}"),
+                    }
+                }
+                Ok(Some((rounds, nets)))
+            })
+            .unwrap()
+            .unwrap();
+            let tips = if r < 2.9 { 0 } else { 2 };
+            assert_eq!(
+                (rounds, nets),
+                ((faces - tips) * sides, tips * sides),
+                "r {r}"
+            );
+
             let v = body.volume(1e-10).unwrap();
             assert!(v < left, "r {r}, {sides} sides: {v} not under {left}");
             left = v;
@@ -26815,27 +26841,23 @@ fn a_wave_s_rim_is_rounded_wider_than_its_crests() {
             if r < 2.9 {
                 continue;
             }
-            let (_, order) = body.to_record().unwrap();
-            let tolerances = ContinuityTolerances {
-                gap_mm: 1e-3,
-                angle_rad: 1e-3_f64.to_radians(),
-                curvature_per_mm: 1e-2,
-                curvature_change_per_mm2: 1e-3,
-                curvature_change_rate_per_mm3: 1e-4,
-            };
-            let across = body.continuity_report(&order, &[], 9, tolerances).unwrap();
+            let angles = solidcore_ops::session::with_body("seams", &body, |k, b| {
+                b.edge_list()
+                    .to_vec()
+                    .into_iter()
+                    .map(|e| solidcore::query::continuity::edge_seam_normal_angle(k, b, e))
+                    .collect::<solidcore::Result<Vec<_>>>()
+                    .map(Some)
+            })
+            .unwrap()
+            .unwrap();
             // the plate's own edges and the round's on its ends are creases of over 10 degrees
             let mut tangent = 0;
-            for seam in &across.seams {
-                let worst = seam
-                    .stations
-                    .iter()
-                    .map(|s| s.normal_angle_deg)
-                    .fold(0.0, f64::max);
+            for (edge, angle) in angles.into_iter().enumerate() {
+                let worst = angle.unwrap().to_degrees();
                 assert!(
-                    worst < 1e-3 || worst > 10.0,
-                    "r {r}, {sides} sides: edge {} turns {worst} degrees",
-                    seam.edge
+                    !(1e-3..=10.0).contains(&worst),
+                    "r {r}, {sides} sides: edge {edge} turns {worst} degrees"
                 );
                 tangent += usize::from(worst < 1e-3);
             }

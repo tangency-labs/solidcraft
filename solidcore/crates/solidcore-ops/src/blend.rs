@@ -122,7 +122,7 @@ mod band_features;
 mod bore_cone;
 mod carry_on;
 mod consume;
-mod exact_round;
+pub(crate) mod exact_round;
 mod past_opening;
 mod past_voids;
 mod resize;

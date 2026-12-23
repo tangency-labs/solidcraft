@@ -1,6 +1,6 @@
 //! Constant rounds along the rims of walls pushed out of a plane cap, past tips where a wall
 //! bends tighter than the ball, put into the body's record from the kernel's nets
-//! ([`solidcore::blend::exact_round::wall_tips`], tangency-labs/solidcraft#37583).
+//! ([`solidcore::blend::exact_round::wall_tips`]).
 //!
 //! Only tried once a round is refused because its ball does not fit, so no round that builds
 //! without it is changed. Each picked edge lies between a plane face (the cap) and a wall, and
@@ -16,7 +16,7 @@ use super::{on_kernel, read, Input, Made, Rounded};
 use solidcore::blend::exact_round::chain::{
     clear_of_the_rest_closely, contacts_apart, rims_apart, EdgeShape, FaceShape,
 };
-use solidcore::blend::exact_round::wall_tips::{wall_round, WallRim, WallRound};
+use solidcore::blend::exact_round::wall_tips::{wall_round, Flank, WallRim, WallRound, Watch};
 use solidcore::blend::fit_search::largest_with_room;
 use solidcore::topology::{EdgeId, FaceId};
 use solidcore::{Brep, Kernel};
@@ -24,7 +24,6 @@ use solidcore_convert::record_surface;
 use solidcore_record::brep::{
     self as r, Curve2, Edge, Face, Loop, OrientedEdge, OrientedFace, Shell, Vertex,
 };
-use std::sync::{Mutex, PoisonError};
 
 /// A use's pcurve over its edge's `interval` for the kernel to make ([`Rounded::bare`]).
 fn bare_over(interval: [f64; 2]) -> Curve2 {
@@ -47,7 +46,7 @@ struct Rim {
 }
 
 /// The rim `edge` rounded at `radius` with `cap` its plane face, or `None`.
-fn rim_on(input: &Input<'_>, edge: u32, cap: u32, radius: f64) -> Option<Rim> {
+fn rim_on(watch: &Watch<'_>, input: &Input<'_>, edge: u32, cap: u32, radius: f64) -> Option<Rim> {
     let rec = input.rec;
     let (cap_plane, cap_outward) = input.plane(cap)?;
     let wall = other_face(input.faces_of(edge)?, cap)?;
@@ -65,16 +64,19 @@ fn rim_on(input: &Input<'_>, edge: u32, cap: u32, radius: f64) -> Option<Rim> {
         Some(net) => net,
         None => input.surfaces.get(wall as usize)?.as_ref()?,
     };
-    let round = wall_round(&WallRim {
-        cap: cap_plane,
-        cap_outward,
-        wall: wall_net,
-        ends: [input.point(s)?, input.point(t)?],
-        cap_along,
-        end_planes: [input.plane(first.face)?.0, input.plane(last.face)?.0],
-        radius,
-        tolerance: rec.tolerance,
-    })?;
+    let round = wall_round(
+        watch,
+        &WallRim {
+            cap: cap_plane,
+            cap_outward,
+            wall: wall_net,
+            ends: [input.point(s)?, input.point(t)?],
+            cap_along,
+            end_planes: [input.plane(first.face)?.0, input.plane(last.face)?.0],
+            radius,
+            tolerance: rec.tolerance,
+        },
+    )?;
     let (at, opens) = if round.reversed {
         let [a, b] = opens;
         ([t, s], [b, a])
@@ -125,10 +127,16 @@ fn whole<'a>(input: &'a Input<'_>, rim: &'a Rim) -> Option<Vec<EdgeShape<'a>>> {
 }
 
 /// Whether the rounds of `rims` have room beside each other.
-fn clear_of_each_other(input: &Input<'_>, rims: &[Rim], radius: f64) -> Option<bool> {
+fn clear_of_each_other(
+    watch: &Watch<'_>,
+    input: &Input<'_>,
+    rims: &[Rim],
+    radius: f64,
+) -> Option<bool> {
     let rec = input.rec;
     for (i, a) in rims.iter().enumerate() {
         for b in rims.iter().skip(i + 1) {
+            watch.go_on()?;
             // rounds on two caps (the top and the bottom of one wall): both balls' reach
             let clear = if a.cap == b.cap {
                 contacts_apart(&contact(a)?, &contact(b)?, radius, rec.tolerance)
@@ -237,13 +245,21 @@ fn put_run(
     Some(())
 }
 
+/// The faces the rounds make: each, what it is, and the flanks' definitions.
+#[derive(Default)]
+struct New {
+    faces: Vec<u32>,
+    made_as: Vec<Made>,
+    flanks: Vec<Flank>,
+}
+
 /// Puts `rim`'s round into `out`: the faces it makes go to `made`, the uses it changes to
 /// `touched`.
 fn put(
     rec: &r::Brep,
     out: &mut r::Brep,
     rim: &Rim,
-    made: &mut Vec<u32>,
+    made: &mut New,
     touched: &mut Vec<(u32, u32)>,
 ) -> Option<()> {
     let tol = solidcore::blend::exact_round::made_tolerance(rec.tolerance);
@@ -339,7 +355,17 @@ fn put(
             face,
             forward: p.forward,
         });
-        made.push(face);
+        made.faces.push(face);
+        made.made_as.push(match &p.flank {
+            Some(flank) => {
+                made.flanks.push(flank.clone());
+                Made::Flank {
+                    cap: rim.cap,
+                    flank: made.flanks.len() - 1,
+                }
+            }
+            None => Made::Net,
+        });
     }
     let (on_cap, on_wall) = (named(&round.on_cap)?, named(&round.on_wall)?);
     put_run(rec, out, rim.cap, rim.edge, round.reversed, &on_cap)?;
@@ -351,7 +377,12 @@ fn put(
 
 /// The rounds of the rims `picked` at `radius`, where every one is built, one goes over a tip,
 /// and they have room beside each other and the rest.
-fn rims_with_room(input: &Input<'_>, picked: &[u32], radius: f64) -> Option<Vec<Rim>> {
+fn rims_with_room(
+    watch: &Watch<'_>,
+    input: &Input<'_>,
+    picked: &[u32],
+    radius: f64,
+) -> Option<Vec<Rim>> {
     let rec = input.rec;
     let mut rims = Vec::new();
     let mut seen: Vec<u32> = Vec::new();
@@ -366,12 +397,17 @@ fn rims_with_room(input: &Input<'_>, picked: &[u32], radius: f64) -> Option<Vec<
             input
                 .faces_of(e)?
                 .into_iter()
-                .find_map(|cap| rim_on(input, e, cap, radius))?,
+                .find_map(|cap| rim_on(watch, input, e, cap, radius))?,
         );
     }
     // with no tip the ball fits: whatever refused the round is not this module's to answer
-    let tipped = |r: &Rim| r.round.pieces.iter().any(|p| p.tip);
-    if !rims.iter().any(tipped) || !clear_of_each_other(input, &rims, radius)? {
+    let tipped = |r: &Rim| {
+        r.round
+            .pieces
+            .iter()
+            .any(solidcore::blend::exact_round::wall_tips::Piece::tip)
+    };
+    if !rims.iter().any(tipped) || !clear_of_each_other(watch, input, &rims, radius)? {
         return None;
     }
     Some(rims)
@@ -379,14 +415,20 @@ fn rims_with_room(input: &Input<'_>, picked: &[u32], radius: f64) -> Option<Vec<
 
 /// The record with the rims `picked` rounded at `radius`, or `None` where one is not of the
 /// class, two share a vertex, no rim has a tip, or the rounds have no room.
-fn round_rims(input: &Input<'_>, picked: &[u32], radius: f64) -> Option<Rounded> {
+fn round_rims(
+    watch: &Watch<'_>,
+    input: &Input<'_>,
+    picked: &[u32],
+    radius: f64,
+) -> Option<Rounded> {
     let rec = input.rec;
-    let rims = rims_with_room(input, picked, radius)?;
+    let rims = rims_with_room(watch, input, picked, radius)?;
+    watch.go_on()?;
     if !clear(input, &rims, radius)? {
         return None;
     }
     let mut out = rec.clone();
-    let (mut made, mut touched) = (Vec::new(), Vec::new());
+    let (mut made, mut touched) = (New::default(), Vec::new());
     for rim in &rims {
         put(rec, &mut out, rim, &mut made, &mut touched)?;
     }
@@ -401,6 +443,7 @@ fn round_rims(input: &Input<'_>, picked: &[u32], radius: f64) -> Option<Rounded>
     planes.sort_unstable();
     planes.dedup();
     for &f in &planes {
+        watch.go_on()?;
         let (plane, _) = input.plane(f)?;
         let mut face = out.faces.get(f as usize)?.clone();
         super::replane(
@@ -415,8 +458,9 @@ fn round_rims(input: &Input<'_>, picked: &[u32], radius: f64) -> Option<Rounded>
         *out.faces.get_mut(f as usize)? = face;
     }
     touched.retain(|(f, _)| !planes.contains(f));
-    let made_as = vec![Made::Net; made.len()];
-    finish(rec, out, &touched, &made, made_as)
+    let mut rounded = finish(rec, out, &touched, &made.faces, made.made_as)?;
+    rounded.flanks = made.flanks;
+    Some(rounded)
 }
 
 /// [`round_rims`] on the kernel's body `b`, a copy the caller owns.
@@ -438,7 +482,9 @@ fn rims_on(
     let (Some(at), Some(input)) = (at, read(&rec)) else {
         return Ok(None);
     };
-    let Some(rounded) = round_rims(&input, &at, radius) else {
+    let watch = Watch::new(k);
+    let rounded = round_rims(&watch, &input, &at, radius);
+    let Some(rounded) = watch.finish(rounded)? else {
         return Ok(None);
     };
     on_kernel(k, b, &order, &rounded)
@@ -491,16 +537,16 @@ pub(crate) fn may_be_rims(
     })
 }
 
-/// What [`largest`] found last: an application asks for one refused round several times over,
+/// What [`largest`] found on a body, kept with it while nothing has changed it
+/// ([`crate::Body::tip_room`]): an application asks for one refused round several times over,
 /// turning its corners another way each time, and its rims have the same room every time.
-struct Last {
-    body: r::Brep,
+#[derive(Debug, Clone)]
+pub(crate) struct TipRoom {
+    /// The picked edges in the body's record, and the radii asked for and refused under.
     picked: Vec<u32>,
     sizes: [u64; 2],
     largest: Option<f64>,
 }
-
-static LAST: Mutex<Option<Last>> = Mutex::new(None);
 
 /// The largest radius under `asked`, and over `fits`, whose round of `edges` has room here, by
 /// the geometry alone: the sizes a search for the largest that fits takes
@@ -516,12 +562,15 @@ pub(crate) fn largest(
     asked: f64,
     fits: f64,
 ) -> crate::Result<Option<f64>> {
-    let (copy, ids) = match order {
+    let (copy, ids, seen) = match order {
         Some(o) => {
-            let (copy, mapped) = body.copy_with_order(o)?;
-            (copy, Some(mapped.edges))
+            let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
+            (copy, Some(mapped.edges), seen)
         }
-        None => (body.copy()?, None),
+        None => {
+            let (copy, seen) = body.copy_counted()?;
+            (copy, None, seen)
+        }
     };
     crate::session::with_body("blend_wall_tips_fit", &copy, |k, b| {
         let ids = ids.unwrap_or_else(|| b.edge_list().to_vec());
@@ -547,28 +596,29 @@ pub(crate) fn largest(
             return Ok(None);
         };
         let sizes = [asked.to_bits(), fits.to_bits()];
-        // not held while the search runs: another thread's fillet does not wait for this one's
-        let known = LAST
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .filter(|l| l.sizes == sizes && l.picked == at && l.body == rec)
-            .map(|l| l.largest);
-        if let Some(largest) = known {
-            return Ok(largest);
+        if let Some(known) = body
+            .tip_room(seen)
+            .filter(|l| l.sizes == sizes && l.picked == at)
+        {
+            return Ok(known.largest);
         }
+        let watch = Watch::new(k);
         let largest = largest_with_room(
             asked,
             fits,
-            |r| rims_with_room(&input, &at, r).is_some(),
-            |r| round_rims(&input, &at, r).is_some(),
+            |r| rims_with_room(&watch, &input, &at, r).is_some(),
+            |r| round_rims(&watch, &input, &at, r).is_some(),
         );
-        *LAST.lock().unwrap_or_else(PoisonError::into_inner) = Some(Last {
-            body: rec.clone(),
-            picked: at,
-            sizes,
-            largest,
-        });
+        // (a stop's answer is none)
+        let largest = watch.finish(largest)?;
+        body.keep_tip_room(
+            seen,
+            TipRoom {
+                picked: at,
+                sizes,
+                largest,
+            },
+        );
         Ok(largest)
     })
 }

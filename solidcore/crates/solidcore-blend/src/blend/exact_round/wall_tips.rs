@@ -34,6 +34,10 @@
 //! flanks and tips, each once ([`EndCut`]): it is solved along the quarter circle and held as a
 //! cubic Hermite spline in that plane, one for each face it crosses.
 //!
+//! **What is proved.** A flank's net is kept with its definition, the ball rolling between the
+//! cap and the wall, and proved against it ([`flank`]); an end's section and the ball's room
+//! beside the rest of the wall are proved over their whole spans ([`proof`]).
+//!
 //! A rim with no such tip is one flank. `None` for anything else: tips whose balls pass
 //! each other, ends whose sections meet, an offset the fit cannot prove.
 //!
@@ -44,8 +48,15 @@ use crate::eval::{Curve, Surface};
 use crate::math::{det, Point2};
 use crate::nurbs::planar_offset::{
     bezier_pieces, elevate_points, fit_planar_offset_down_to, nearest_on_pieces, profile_on_knots,
-    PlanarSpline, ProfilePiece,
+    PlanarSpline, ProfilePiece, LEAST_PROVED_SPEED,
 };
+
+mod flank;
+mod proof;
+
+pub use flank::{keep_flank, Flank};
+pub use proof::Watch;
+use proof::{clear_of_the_wall, Cut, Node, Way};
 
 /// The relative tolerance the faces are recognised within (rounding of their control points).
 const SHAPE_REL: f64 = 1.0e-9;
@@ -53,9 +64,12 @@ const SHAPE_REL: f64 = 1.0e-9;
 /// The share of the body's tolerance the offset fit and an end's section may each take.
 const FIT_SHARE: f64 = 0.09;
 
+/// An angle of an end's section this near another makes no span of its own.
+const LEAST_ANGLE: f64 = 1.0e-6;
+
 /// The least speed, against the profile's, a flank's contact on the cap may slow to: beside a
 /// tip only just tighter than the ball it is nearly at the fold.
-const LEAST_SPEED: f64 = 1.0e-3;
+const LEAST_SPEED: f64 = LEAST_PROVED_SPEED;
 
 /// The samples per polynomial piece the folds and their crossings are looked for at.
 const SAMPLES: usize = 24;
@@ -127,8 +141,16 @@ pub struct Piece {
     pub forward: bool,
     /// Its loop, counter-clockwise in (u, v).
     pub uses: Vec<NewUse>,
+    /// A flank's definition; `None` for a tip's patch, which its net alone defines.
+    pub flank: Option<Flank>,
+}
+
+impl Piece {
     /// Whether it is a tip's patch.
-    pub tip: bool,
+    #[must_use]
+    pub const fn tip(&self) -> bool {
+        self.flank.is_none()
+    }
 }
 
 /// A rim's round.
@@ -313,6 +335,12 @@ impl Profile {
             .or_else(|| self.pieces.last())
     }
 
+    /// The place of the piece [`Profile::piece`] gives.
+    fn piece_at(&self, t: f64) -> Option<usize> {
+        let last = self.pieces.len().checked_sub(1)?;
+        Some(self.pieces.iter().position(|c| t <= c.b).unwrap_or(last))
+    }
+
     fn station(&self, t: f64) -> Option<Station> {
         let c = self.piece(t)?;
         let h = c.b - c.a;
@@ -340,7 +368,7 @@ impl Profile {
 }
 
 /// The polynomials of `pieces` between `a` and `b`, cut there.
-fn between(pieces: &[ProfilePiece], a: f64, b: f64) -> Option<Vec<ProfilePiece>> {
+pub(super) fn between(pieces: &[ProfilePiece], a: f64, b: f64) -> Option<Vec<ProfilePiece>> {
     let mut out = Vec::new();
     for c in pieces.iter().filter(|c| c.b > a && c.a < b) {
         let (s, e) = (c.a.max(a), c.b.min(b));
@@ -723,6 +751,7 @@ struct EndPath {
 /// `(1 - c) P'`: positive multiples of P', so where the plane crosses P it crosses each once.
 /// On a seam both are linear in c, so the section crosses a seam once at most.
 struct EndCut<'a> {
+    watch: &'a Watch<'a>,
     prof: &'a Profile,
     spans: &'a [Span],
     frame: &'a Frame2,
@@ -812,8 +841,6 @@ impl EndCut<'_> {
     /// profile's polynomials to the next, least first: it is smooth between them alone.
     fn breaks(&self, at: usize, phi: [f64; 2]) -> Option<Vec<f64>> {
         let span = self.spans.get(at)?;
-        // an angle this near another makes no span of its own
-        let least = 1.0e-6;
         let mut out = Vec::new();
         for c in self.prof.pieces.iter().skip(1) {
             if c.a <= span.a || c.a >= span.b {
@@ -822,13 +849,13 @@ impl EndCut<'_> {
             let share = self.share_at(span, &self.prof.station(c.a)?)?;
             if (0.0..=1.0).contains(&share) {
                 let p = det::asin(1.0 - share);
-                if p > phi[0] + least && p < phi[1] - least {
+                if p > phi[0] + LEAST_ANGLE && p < phi[1] - LEAST_ANGLE {
                     out.push(p);
                 }
             }
         }
         out.sort_by(f64::total_cmp);
-        out.dedup_by(|b, a| *b - *a < least);
+        out.dedup_by(|b, a| *b - *a < LEAST_ANGLE);
         Some(out)
     }
 
@@ -873,7 +900,8 @@ impl EndCut<'_> {
     }
 
     /// The section between two angles it is smooth between: its cubics' starts and control
-    /// points, and its t's as [`EndCut::portion`] gives them.
+    /// points, and its t's as [`EndCut::portion`] gives them. Each cubic is proved within `tol`
+    /// of the section all along ([`Cut::cubic_error`]).
     #[allow(clippy::type_complexity)]
     fn smooth_run(
         &self,
@@ -882,54 +910,97 @@ impl EndCut<'_> {
         from: f64,
         tol: f64,
     ) -> Option<(Vec<(f64, [V3; 4])>, [f64; 4])> {
+        let span = self.spans.get(at)?;
+        let way = match span.kind {
+            Kind::Flank => Way::Rolls,
+            Kind::Tip(v) => Way::To(v),
+            Kind::Bad => return None,
+        };
+        // a point in the cap's plane and its height, as the proof reads it
+        let node = |angle: f64, (t, p, d): (f64, V3, V3)| {
+            let (q, e) = (self.frame.to2(p), self.frame.dir2(d));
+            Node {
+                phi: angle,
+                t,
+                p: [q.x, q.y, dot(sub(p, self.frame.o), self.frame.n)],
+                d: [e.x, e.y, dot(d, self.frame.n)],
+            }
+        };
         let mut n = 1usize;
-        while n <= MAX_SECTION_SPANS {
+        'finer: while n <= MAX_SECTION_SPANS {
             #[allow(clippy::cast_precision_loss)]
             let h = (phi[1] - phi[0]) / n as f64;
-            // four times as many points as spans: those inside measure the spline there
             let mut t = from;
             let mut points = Vec::new();
-            for i in (0..=4 * n).rev() {
+            for i in (0..=n).rev() {
                 #[allow(clippy::cast_precision_loss)]
-                let angle = if i == 4 * n {
+                let angle = if i == n {
                     phi[1]
                 } else {
-                    phi[0] + 0.25 * h * i as f64
+                    phi[0] + h * i as f64
                 };
                 let e = self.point(at, angle, t)?;
                 t = e.0;
-                points.push(e);
+                points.push((angle, e));
             }
             points.reverse();
-            let mut worst = 0.0_f64;
+            // the polynomial the run is on
+            let own = self
+                .prof
+                .piece_at(self.point(at, 0.5 * (phi[0] + phi[1]), t)?.0)?;
+            let size = points.iter().fold(self.r, |s, p| s.max(norm(p.1 .1)));
+            let rounding = 64.0 * f64::EPSILON * (size + norm(self.frame.o));
             let mut out = Vec::new();
-            for (i, w) in points.windows(5).step_by(4).enumerate() {
-                let [a, q1, q2, q3, b] = w else { return None };
-                let c = [
-                    a.1,
-                    add(a.1, scale(a.2, h / 3.0)),
-                    sub(b.1, scale(b.2, h / 3.0)),
-                    b.1,
-                ];
-                for (u, m) in [(0.25, q1), (0.5, q2), (0.75, q3)] {
-                    let v = 1.0 - u;
-                    let on = add(
-                        add(scale(c[0], v * v * v), scale(c[1], 3.0 * u * v * v)),
-                        add(scale(c[2], 3.0 * u * u * v), scale(c[3], u * u * u)),
-                    );
-                    worst = worst.max(norm(sub(on, m.1)));
-                }
-                #[allow(clippy::cast_precision_loss)]
-                out.push((phi[0] + h * i as f64, c));
-            }
-            if exceeds(tol, worst) {
-                let (first, last) = (points.first()?.0, points.last()?.0);
-                let (lo, hi) = points
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for w in points.windows(2) {
+                self.watch.go_on()?;
+                let [(pa, a), (pb, b)] = *w else { return None };
+                // where a break a sliver from the run's end makes no span of its own
+                let beyond = [a.0, b.0]
                     .iter()
-                    .fold((first, first), |(lo, hi), e| (lo.min(e.0), hi.max(e.0)));
-                return Some((out, [first, last, lo, hi]));
+                    .filter_map(|&t| self.prof.piece_at(t))
+                    .find(|&i| i != own);
+                let cut = Cut {
+                    piece: self.prof.pieces.get(own)?,
+                    way,
+                    side: self.prof.side,
+                    r: self.r,
+                    normal: self.normal,
+                    level: self.level,
+                };
+                let proved = cut.cubic_error(
+                    &node(pa, a),
+                    &node(pb, b),
+                    beyond.and_then(|i| self.prof.pieces.get(i)),
+                    LEAST_ANGLE,
+                );
+                let Some((_, reach)) = proved.filter(|p| exceeds(tol, p.0 + rounding)) else {
+                    n *= 2;
+                    continue 'finer;
+                };
+                lo = lo.min(reach[0]).max(span.a);
+                hi = hi.max(reach[1]).min(span.b);
+                let h = pb - pa;
+                out.push((
+                    pa,
+                    [
+                        a.1,
+                        add(a.1, scale(a.2, h / 3.0)),
+                        sub(b.1, scale(b.2, h / 3.0)),
+                        b.1,
+                    ],
+                ));
             }
-            n *= 2;
+            let (first, last) = (points.first()?.1 .0, points.last()?.1 .0);
+            return Some((
+                out,
+                [
+                    first,
+                    last,
+                    lo.min(first).min(last),
+                    hi.max(last).max(first),
+                ],
+            ));
         }
         None
     }
@@ -1109,10 +1180,10 @@ type Seam = ([f64; 2], usize, [usize; 2]);
 /// A piece of a face's side: its angles down from the cap and its use along them.
 type SidePiece = ([f64; 2], NewUse);
 
-/// The round of `rim`, or `None` where it is not of this module's class.
+/// The round of `rim`, or `None` where it is not of this module's class, or `watch` stopped it.
 #[must_use]
 #[allow(clippy::too_many_lines)]
-pub fn wall_round(rim: &WallRim<'_>) -> Option<WallRound> {
+pub fn wall_round(watch: &Watch<'_>, rim: &WallRim<'_>) -> Option<WallRound> {
     let quarter = core::f64::consts::FRAC_PI_2;
     let (r, tol) = (rim.radius, rim.tolerance.max(1.0e-7));
     let Read {
@@ -1120,6 +1191,7 @@ pub fn wall_round(rim: &WallRim<'_>) -> Option<WallRound> {
         frame,
         degree,
         reversed,
+        heights,
     } = read_rim(rim, r, tol)?;
     let (side, run) = (prof.side, prof.run);
     let spans = spans(&prof, r, tol)?;
@@ -1144,6 +1216,7 @@ pub fn wall_round(rim: &WallRim<'_>) -> Option<WallRound> {
             return None;
         }
         EndCut {
+            watch,
             prof: &prof,
             spans: &spans,
             frame: &frame,
@@ -1295,7 +1368,7 @@ pub fn wall_round(rim: &WallRim<'_>) -> Option<WallRound> {
             return None;
         }
         let cut = prof.between(range[0], range[1])?;
-        let (net, row_pieces, cap_pieces, net_degree, knots) = match s.kind {
+        let (net, row_pieces, on_cap_row, net_degree, knots) = match s.kind {
             Kind::Bad => return None,
             Kind::Flank => {
                 let mut fit = fit_planar_offset_down_to(&cut, -side * r, LEAST_SPEED, fit_tol)?;
@@ -1309,15 +1382,19 @@ pub fn wall_round(rim: &WallRim<'_>) -> Option<WallRound> {
                     *k = range[1];
                 }
                 let row = profile_on_knots(&cut, fit.curve.degree, &fit.curve.knots)?;
+                let contact = bezier_pieces(&fit.curve)?;
                 if row.points.len() != fit.curve.points.len()
-                    || !clear_of_the_wall(&prof, &cut, r, tol)?
+                    || !clear_of_the_wall(watch, &prof, &contact, fit.bound, r, tol)?
                 {
                     return None;
                 }
                 (
                     three_rows(&frame, r, &fit.curve.knots, &fit.curve.points, &row.points),
                     cut,
-                    Some(bezier_pieces(&fit.curve)?),
+                    Some((
+                        contact,
+                        Flank::new(&prof, &frame, &row, heights, r, fit.bound)?,
+                    )),
                     fit.curve.degree,
                     fit.curve.knots,
                 )
@@ -1377,7 +1454,7 @@ pub fn wall_round(rim: &WallRim<'_>) -> Option<WallRound> {
             });
         }
         uses.extend(high.into_iter().rev().map(|p| p.1));
-        if let (Some(pieces), true) = (&cap_pieces, cap[1] > cap[0]) {
+        if let (Some((pieces, _)), true) = (&on_cap_row, cap[1] > cap[0]) {
             let vs = vertices(cap, [start.cap_t, stop.cap_t], true)?;
             let e = made.edge(contact(pieces, 0.0, cap)?, cap, vs);
             on_cap.push(e);
@@ -1393,7 +1470,7 @@ pub fn wall_round(rim: &WallRim<'_>) -> Option<WallRound> {
             domain: [[0.0, 1.0], range],
             forward: faces_out(&prof, 0.5 * (range[0] + range[1]), r)?,
             uses,
-            tip: cap_pieces.is_none(),
+            flank: on_cap_row.map(|(_, flank)| flank),
         });
     }
     // the rim where the round runs on past its ends
@@ -1445,6 +1522,8 @@ struct Read {
     frame: Frame2,
     degree: usize,
     reversed: bool,
+    /// The wall's top and foot, off the cap along its normal.
+    heights: [f64; 2],
 }
 
 /// The rim's profile, or `None` where its wall is not one pushed out of the cap.
@@ -1548,74 +1627,8 @@ fn read_rim(rim: &WallRim<'_>, r: f64, tol: f64) -> Option<Read> {
         frame,
         degree,
         reversed,
+        heights: [h0.max(h1), h0.min(h1)],
     })
-}
-
-/// Whether the ball over `cut` stays clear of the whole rim: its centre no nearer the profile
-/// than `r` less `tol`, at samples of each piece (another bend of the wave within its reach).
-fn clear_of_the_wall(prof: &Profile, cut: &[ProfilePiece], r: f64, tol: f64) -> Option<bool> {
-    const STEPS: u32 = 16;
-    // each piece with points of it, and how far any other of its points is from one of them at
-    // most: a piece farther off than that is not met, and needs no nearest point
-    const SAMPLES: u32 = 8;
-    let mut sampled = Vec::new();
-    for c in &prof.pieces {
-        let mut at = Vec::new();
-        for i in 0..=SAMPLES {
-            at.push(bezier_jet(&c.cps, f64::from(i) / f64::from(SAMPLES))?[0]);
-        }
-        #[allow(clippy::cast_precision_loss)]
-        let degree = c.cps.len().saturating_sub(1) as f64;
-        let fastest = c.cps.windows(2).fold(0.0_f64, |most, w| {
-            let [from, to] = *w else { return most };
-            let d = along2(to, from, -1.0);
-            most.max(degree * dot2(d, d).sqrt())
-        });
-        sampled.push((c, at, fastest / f64::from(2 * SAMPLES)));
-    }
-    for c in cut {
-        for i in 0..=STEPS {
-            let s = prof.station(c.a + (c.b - c.a) * f64::from(i) / f64::from(STEPS))?;
-            let o = along2(s.p, s.m, r);
-            for (piece, at, gap) in &sampled {
-                for (from, p) in (0..=SAMPLES).zip(at) {
-                    let d = along2(*p, o, -1.0);
-                    // from each point with one too near beside it, if any is
-                    if exceeds(dot2(d, d).sqrt() - gap, r) {
-                        continue;
-                    }
-                    let u = f64::from(from) / f64::from(SAMPLES);
-                    if exceeds(r - tol, distance_from(piece, u, o)?) {
-                        return Some(false);
-                    }
-                }
-            }
-        }
-    }
-    Some(true)
-}
-
-/// The distance of `o` from the point of `piece` nearest to it that Newton's method finds from
-/// `u` (of `[0, 1]`), kept on the piece.
-fn distance_from(piece: &ProfilePiece, mut u: f64, o: Point2) -> Option<f64> {
-    // a step this short moves the distance far less than any tolerance
-    const SETTLED: f64 = 1.0e-9;
-    for _ in 0..NEWTON {
-        let [p, d, dd] = bezier_jet(&piece.cps, u)?;
-        let e = along2(p, o, -1.0);
-        let slope = dot2(d, d) + dot2(e, dd);
-        if !exceeds(slope, 0.0) {
-            break;
-        }
-        let next = (u - dot2(e, d) / slope).clamp(0.0, 1.0);
-        let step = (next - u).abs();
-        u = next;
-        if step <= SETTLED {
-            break;
-        }
-    }
-    let e = along2(bezier_jet(&piece.cps, u)?[0], o, -1.0);
-    Some(dot2(e, e).sqrt())
 }
 
 /// Whether the nets' natural normal (u from the cap to the wall, v along t) points out of the

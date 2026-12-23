@@ -80,7 +80,9 @@ fn a_box_corner_s_ball_is_r_in_from_each_face() {
 /// that may round past them).
 #[test]
 fn a_wall_tip_round_s_faces_and_edges_keep_their_exact_ranges() {
-    use super::wall_tips::{wall_round, WallRim};
+    use super::wall_tips::{wall_round, WallRim, Watch};
+    let kernel = Kernel::new(&crate::kernel::KernelOptions::default());
+    let watch = Watch::new(&kernel);
     let wave: Vec<V3> = [0.0, 1.3, 9.1, 9.4, -4.2, -9.7, -9.2, 1.1, 0.0]
         .iter()
         .zip(0u32..)
@@ -119,17 +121,20 @@ fn a_wall_tip_round_s_faces_and_edges_keep_their_exact_ranges() {
         };
         for i in 0..40 {
             let radius = 2.5 + 0.1 * f64::from(i);
-            let Some(round) = wall_round(&WallRim {
-                cap: &cap,
-                cap_outward: true,
-                wall: &wall,
-                ends: [[0.0; 3], [32.0, 0.0, 0.0]],
-                // the material on the side of greater y
-                cap_along: true,
-                end_planes: [&left, &right],
-                radius,
-                tolerance: 1e-7,
-            }) else {
+            let Some(round) = wall_round(
+                &watch,
+                &WallRim {
+                    cap: &cap,
+                    cap_outward: true,
+                    wall: &wall,
+                    ends: [[0.0; 3], [32.0, 0.0, 0.0]],
+                    // the material on the side of greater y
+                    cap_along: true,
+                    end_planes: [&left, &right],
+                    radius,
+                    tolerance: 1e-7,
+                },
+            ) else {
                 continue;
             };
             built += 1;
@@ -156,7 +161,9 @@ fn a_wall_tip_round_s_faces_and_edges_keep_their_exact_ranges() {
 /// origin: two contacts that meet are held to no less than their rounding there.
 #[test]
 fn a_wall_tip_round_is_built_at_every_radius_far_from_the_origin() {
-    use super::wall_tips::{wall_round, WallRim};
+    use super::wall_tips::{wall_round, WallRim, Watch};
+    let kernel = Kernel::new(&crate::kernel::KernelOptions::default());
+    let watch = Watch::new(&kernel);
     const SPANS: u32 = 9;
     const LEFT: f64 = 170.0;
     let last = f64::from(SPANS);
@@ -193,19 +200,98 @@ fn a_wall_tip_round_is_built_at_every_radius_far_from_the_origin() {
         let refused: Vec<f64> = (0..70)
             .map(|i| 3.0 + 0.0997 * f64::from(i))
             .filter(|&radius| {
-                wall_round(&WallRim {
-                    cap: &cap,
-                    cap_outward: true,
-                    wall: &wall,
-                    ends,
-                    cap_along: true,
-                    end_planes: [&left, &right],
-                    radius,
-                    tolerance: 1e-7,
-                })
+                wall_round(
+                    &watch,
+                    &WallRim {
+                        cap: &cap,
+                        cap_outward: true,
+                        wall: &wall,
+                        ends,
+                        cap_along: true,
+                        end_planes: [&left, &right],
+                        radius,
+                        tolerance: 1e-7,
+                    },
+                )
                 .is_none()
             })
             .collect();
         assert_eq!(refused, Vec::<f64>::new(), "phase {phase}");
     }
+}
+
+/// A hole's spline edge that dips under the outer edge between its evenly spaced points crosses
+/// it: `y = (t - 1/16)^2 - 1/1024` over `x = t` is above 0 at every eighth and below it between.
+/// Lifted clear of the edge it holds.
+#[test]
+fn a_spline_that_crosses_between_its_samples_is_found() {
+    let plane = Surface::Plane {
+        origin: [0.0; 3],
+        u_axis: [1.0, 0.0, 0.0],
+        v_axis: [0.0, 1.0, 0.0],
+    };
+    // one and the same dip at every spacing of samples a power of two down to 1/64
+    for n in [8.0, 32.0, 64.0] {
+        for (lift, holds) in [(0.0, false), (1.0 / (n * n), true)] {
+            let (at, deep) = (0.5 / n, 0.0625 / (n * n));
+            let points = vec![
+                [0.0, at * at - deep + lift, 0.0],
+                [0.5, at * at - at - deep + lift, 0.0],
+                [1.0, (1.0 - at) * (1.0 - at) - deep + lift, 0.0],
+            ];
+            let (first, last) = (points[0], points[2]);
+            let dip = Curve::Spline {
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                points,
+            };
+            let line = |start: V3, end: V3| Curve::Line { start, end };
+            let top = [0.5, 3.0, 0.0];
+            let square = [
+                [-1.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [2.0, 4.0, 0.0],
+                [-1.0, 4.0, 0.0],
+            ];
+            let mut curves: Vec<(Curve, [V3; 2], [u32; 2], usize)> = (0..4)
+                .map(|i| {
+                    let (a, b) = (square[i], square[(i + 1) % 4]);
+                    let v = [i as u32, (i as u32 + 1) % 4];
+                    (line(a, b), [a, b], v, 0)
+                })
+                .collect();
+            curves.push((dip, [first, last], [4, 5], 1));
+            curves.push((line(last, top), [last, top], [5, 6], 1));
+            curves.push((line(top, first), [top, first], [6, 4], 1));
+            let edges: Vec<PlaneEdge<'_>> = curves
+                .iter()
+                .map(|(curve, points, vertices, l)| PlaneEdge {
+                    curve,
+                    nurbs: None,
+                    interval: [0.0, 1.0],
+                    vertices: *vertices,
+                    points: *points,
+                    changed: true,
+                    r#loop: *l,
+                    follow: matches!(curve, Curve::Spline { .. }).then_some(true),
+                })
+                .collect();
+            let held = plane_loops_hold(&plane, [[-1.0, 2.0], [0.0, 4.0]], &edges, 1e-9);
+            assert_eq!(held, Some(holds), "samples 1/{n} apart, lifted {lift}");
+        }
+    }
+}
+
+/// A stop ends the construction, and is told from a round that is not built.
+#[test]
+fn a_wall_tip_round_stops_when_its_kernel_does() {
+    use super::wall_tips::Watch;
+    let mut kernel = Kernel::new(&crate::kernel::KernelOptions::default());
+    let watch = Watch::new(&kernel);
+    assert!(watch.go_on().is_some());
+    assert_eq!(watch.finish(None::<u32>).unwrap(), None);
+    kernel.set_cancel_token(crate::kernel::CancelToken::after_polls(2));
+    let watch = Watch::new(&kernel);
+    let polls = (0..10).filter(|_| watch.go_on().is_some()).count();
+    assert!(polls < 10);
+    assert!(watch.finish(Some(1)).is_err());
 }
