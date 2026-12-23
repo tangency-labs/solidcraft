@@ -114,6 +114,15 @@
 //!   default is the smaller scale over 1000, then the smaller size, then upstream's
 //!   size of surface 1. Surface 2's evaluations now propagate `Unported` and
 //!   cancellation as surface 1's do.
+//! - **Spans at a shallow crossing (not upstream, solidcore#3781).** `TestSpanAccuracy`
+//!   compares a span with its images on the two surfaces. Where the surfaces cross at the
+//!   angle `a`, points of both stay within `d` of each other as far as `d / sin a` from the
+//!   crossing, so a span passed 2.8e-5 off the curve two cylinders overlapping by 0.01 cross
+//!   in, at a tolerance of 2e-5. The points were on the curve; the spans between them were
+//!   given their chords as length, which flattens an arc. `flush_curve` gives the spans of a
+//!   curve that leaves a crossing shallower than 30 degrees by more than the tolerance the
+//!   length of the arc between their ends ([`SurfaceIntersector::span_near_crossing`],
+//!   `arc_span`). The points stay, and so does every curve within the tolerance.
 //! - **Not ported here.** `SmTsectPnt::Dump` / `Draw` (debug output) and the
 //!   `SM_DEBUG_CODE` blocks (graphics and jump statistics).
 //!
@@ -175,6 +184,22 @@ pub const MAX_USER_DOUBLES: usize = 4;
 
 /// `NUM_TEST_POINTS` of `TestSpanAccuracy`.
 const NUM_SPAN_TEST_POINTS: usize = 5;
+
+/// The sine of the crossing angle from which [`SurfaceIntersector::span_near_crossing`] asks
+/// nothing: the surfaces' own distance bounds that of the crossing within twice.
+const STEEP_CROSSING_SIN: f64 = 0.5;
+
+/// Spans whose ends both cross steeper than this sine are not measured: a span turns too
+/// little to reach [`STEEP_CROSSING_SIN`] between them.
+const SKIPPED_CROSSING_SIN: f64 = 0.75;
+
+/// The least sine of the crossing angle [`SurfaceIntersector::span_near_crossing`] holds a
+/// span to the whole tolerance at. Towards a tangency the crossing has no place to measure
+/// from, and the asked closeness of the surfaces stops at this part of the tolerance.
+const LEAST_CROSSING_SIN: f64 = 1.0 / 64.0;
+
+/// Spans of at most this many tolerances are not asked to be nearer the crossing.
+const SHORT_SPAN_TOLERANCES: f64 = 100.0;
 
 // ---- intersection point ------------------------------------------------------------------
 
@@ -1638,6 +1663,87 @@ impl<'s> SurfaceIntersector<'s> {
             }
         }
         Ok(self.span_images_certified(k, a, b, step_size))
+    }
+
+    /// Not upstream (solidcore#3781): whether the 3D Hermite span from the crossing point `a`
+    /// to the crossing point `b` stays within `this_approx_tol_3d` of the surfaces' crossing
+    /// at the test parameters, where they cross at less than 30 degrees
+    /// ([`STEEP_CROSSING_SIN`]). The crossing beside a point of the span is where the tangent
+    /// planes at the images of the point meet, in the plane square to both.
+    ///
+    /// True with nothing measured for a span that is short ([`SHORT_SPAN_TOLERANCES`]) or
+    /// ends in a point that is no plain crossing, and at a parameter where a surface has no
+    /// normal.
+    ///
+    /// # Errors
+    /// `Unported` and cancellation from the surfaces' evaluations.
+    pub(super) fn span_near_crossing(
+        &self,
+        k: &Kernel,
+        a: &TsectPnt,
+        b: &TsectPnt,
+    ) -> Result<bool> {
+        let step_size = b.curve_parameter - a.curve_parameter;
+        let crossing = |p: &TsectPnt| p.point_type == IntersectionPointType::Crossing;
+        if step_size <= SHORT_SPAN_TOLERANCES * self.this_approx_tol_3d
+            || !crossing(a)
+            || !crossing(b)
+            || [a, b]
+                .into_iter()
+                .all(|p| det::sin(p.tangent_plane_angle_rad).abs() > SKIPPED_CROSSING_SIN)
+        {
+            return Ok(true);
+        }
+        let uv_curves = [SrfIndex::First, SrfIndex::Second].map(|s| {
+            HermiteCurve::from_2d(
+                a.uv_pos(s),
+                a.uv_deriv(s) * step_size,
+                b.uv_pos(s),
+                b.uv_deriv(s) * step_size,
+                2,
+            )
+        });
+        let crv_3d = HermiteCurve::new(
+            a.crv_pos(),
+            a.crv_deriv() * step_size,
+            b.crv_pos(),
+            b.crv_deriv() * step_size,
+            3,
+        );
+        for i in 0..NUM_SPAN_TEST_POINTS {
+            let param = (i as f64 + 1.0) / (NUM_SPAN_TEST_POINTS as f64 + 1.0);
+            let on_curve = crv_3d.evaluate_point(param);
+            // the tangent plane of each surface: its unit normal, and its height over the span
+            let mut planes = [(Vec3::ZERO, 0.0); 2];
+            for (((plane, surface), uv_curve), domain) in planes
+                .iter_mut()
+                .zip(self.surfaces)
+                .zip(&uv_curves)
+                .zip(&self.uv_domains)
+            {
+                let uv = uv_curve.evaluate_point(param);
+                let uv = domain.clamp_point(Point2::new(uv.x, uv.y));
+                let point = surface.evaluate_point(k, uv)?;
+                let Some(normal) =
+                    crate::error::ignored(surface.evaluate_normal(k, uv, Side::Left, Side::Left))?
+                else {
+                    return Ok(true);
+                };
+                *plane = (normal, normal.dot(point - on_curve));
+            }
+            let [(n0, h0), (n1, h1)] = planes;
+            let along = n0.cross(n1);
+            let sin = along.length();
+            if !(sin < STEEP_CROSSING_SIN && sin > EFF_ZERO) {
+                continue;
+            }
+            let to_crossing = (n1.cross(along) * h0 + along.cross(n0) * h1) / (sin * sin);
+            let held = min2(1.0, sin / LEAST_CROSSING_SIN);
+            if to_crossing.length() * held > self.this_approx_tol_3d {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Not upstream (#16669): whether, on each surface that is an analytic sphere, the UV

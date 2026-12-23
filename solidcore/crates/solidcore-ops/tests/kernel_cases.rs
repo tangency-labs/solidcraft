@@ -5378,9 +5378,11 @@ fn round_cylinder_wall_edge_across_the_cylinders_split_still_builds() {
     }
 }
 
-/// #31708: under deterministic maths, `booleans/23570-sector-groove-cut-by-screwed-disc-top-wall`
-/// is refused by `solid_result_holds` (every region void though faces are left). It must surface
-/// that named cause (`ResultBoundsNoMaterial`) rather than the bare `solidcore failed (status 1001)`.
+/// #31708: `booleans/23570-sector-groove-cut-by-screwed-disc-top-wall` is refused, and must say
+/// why rather than only `solidcore failed (status 1001)`. With the crossings' spans as long as
+/// their arcs (solidcore#3781) the merge stops where it builds the result's faces
+/// (`NoSectorForNewEdgeuse`); before, a result was left whose regions were all void
+/// (`ResultBoundsNoMaterial`, whose naming `error.rs` tests on its own).
 #[test]
 fn issue_31708_23570_top_wall_refuses_by_name_not_bare_status() {
     session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
@@ -5391,12 +5393,10 @@ fn issue_31708_23570_top_wall_refuses_by_name_not_bare_status() {
         panic!("expected known-failing refusal on 23570 top wall");
     };
     assert!(
-        !msg.contains("status 1001"),
-        "expected a named cause instead of bare status 1001, got: {msg}"
-    );
-    assert!(
-        msg.contains("keeps faces that bound no material"),
-        "expected ResultBoundsNoMaterial message, got: {msg}"
+        msg.contains(
+            "building the result's faces, no radial sector of an edge takes a new face's edge use"
+        ),
+        "expected the cause of NoSectorForNewEdgeuse, got: {msg}"
     );
 }
 

@@ -1889,11 +1889,17 @@ fn joint_angle_at_share(
 
 /// The stretches of the joints between a main tube of diameter 40 and a branch of radius `r`
 /// as two bodies ([`tubes_apart`]) at 2 mm legs, stopping past 135 degrees (#24180 W20): `n`
-/// joints, each stop the angle's, telling 135 degrees on the inside within 1e-9 rad and read back
+/// joints, each stop the angle's, telling 135 degrees on the inside within 2e-9 rad and read back
 /// at the stop's share with the joint's foot blend within 1e-6 rad (the arc-length solve, as on
 /// one body, [`a_bead_round_a_tube_on_a_tube_of_its_diameter_stops_where_the_angle_passes_135_degrees`]);
 /// `stops` stops in all, the others at the joints' own ends. The beads built within those
 /// stretches are sound, and neither tube changes.
+///
+/// A stop is placed to `2^-26` of a step between two of 64 stations, `2^-32` of the joint. On
+/// the branch of radius 19, at the turn `t` round it, the angle is `90 + asin(19 sin(t)^2 / 20)`
+/// degrees, 135 at `t` = 59.6 degrees, where it changes by 1.173 rad per radian; the joint is
+/// 133.75 long and runs 23.45 per radian there, so by 6.69 rad per joint, and a stop is up to
+/// `6.69 * 2^-32` = 1.6e-9 rad short.
 fn branch_apart_stops_at_135_degrees(r: f64, n: usize, stops: usize) {
     use solidcore::blend::weld_bead::{beads_among_within, joint_stretches, StopCause};
     let mut k = kernel();
@@ -1919,7 +1925,7 @@ fn branch_apart_stops_at_135_degrees(r: f64, n: usize, stops: usize) {
                     assert!(0.0 < share && share < 1.0, "{found:?}");
                     assert_eq!(stop.cause, StopCause::Angle, "{share}");
                     assert!(
-                        stop.angle <= limit && limit - stop.angle < 1e-9,
+                        stop.angle <= limit && limit - stop.angle < 2e-9,
                         "{share}: {}",
                         stop.angle.to_degrees()
                     );

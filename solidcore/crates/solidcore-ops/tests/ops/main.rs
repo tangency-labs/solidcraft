@@ -125,6 +125,8 @@ mod issue_2947_basin_mitre_creases;
 mod issue_2952_tee_equal;
 #[path = "../issue_2953_drafted_peg.rs"]
 mod issue_2953_drafted_peg;
+#[path = "../issue_3781_grazing_cylinders.rs"]
+mod issue_3781_grazing_cylinders;
 #[path = "../measure.rs"]
 mod measure;
 #[path = "../normal_drop.rs"]
