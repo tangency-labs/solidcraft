@@ -175,6 +175,31 @@ fn a_rectangle_revolved_just_short_of_a_far_full_turn_is_a_checked_solid() {
     }
 }
 
+/// `thin-wall-revolve-far-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: a
+/// rectangle from r = 0.0005 to R = 5.0005 and h = 6.8 high, turned a full turn about an axis at
+/// x = 100000. Its volume is pi (R^2 - r^2) h = pi (R - r) (R + r) h = pi 5 x 5.001 x 6.8.
+/// The wall round the axis passes the check as its NURBS form, not as the cylinder written, so
+/// reading it as that cylinder refused the design when it was rebuilt (#32254).
+#[test]
+fn a_thin_wall_far_from_the_origin_saved_by_0_69_0_rebuilds() {
+    let want = std::f64::consts::PI * 5.0 * 5.001 * 6.8;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/thin-wall-revolve-far-0.69.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    opened.execute("doc.open", &json!({"path": path})).unwrap();
+    let checked = |s: &Session, what: &str| {
+        let got = volume(s, "A");
+        assert!((got - want).abs() <= 1e-9 * want, "{what}: volume {got}, want {want}");
+        let state = s.model.state();
+        let body = &state.body("A").unwrap().body;
+        assert!(body.validity().is_empty(), "{what}: {:?}", body.validity());
+    };
+    checked(&opened, "shown as 0.69.0 saved it");
+    let said = opened.settle_recheck(true);
+    assert!(said.is_empty() && !opened.is_dirty(), "the same wall: {said:?}");
+    checked(&opened, "rebuilt");
+}
+
 /// #29709: a post lofted from a 4 mm square at z 60 to a circle of radius 2 at z 76 stands on
 /// a body's top beside a 4.8 mm square pad; the closed shell of wall 2.4 was refused ("the wall
 /// is thicker than the face curves"), though the post, narrower than two walls, stays solid on

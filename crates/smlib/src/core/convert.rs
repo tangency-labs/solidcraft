@@ -2276,6 +2276,19 @@ fn cylinder_on_written_form(k: &Kernel, f: &In<'_>, j: usize, form: &BSplineSurf
     }
 }
 
+/// [`cylinder_on_written_form`] for a cylinder [`analytic_of_nurbs`] does not find, taken only
+/// where it passes its own surface check. The form proves the axis and radius, but the cylinder
+/// measures its angles again on points rounded far from the origin and can fail that check (a
+/// thin wall at x = 100000); such a face keeps its NURBS form, which passes.
+fn checked_cylinder_on_written_form(k: &Kernel, f: &In<'_>, j: usize, form: &BSplineSurface) -> Result<Option<Surface>> {
+    let Some(cylinder) = cylinder_on_written_form(k, f, j, form)? else { return Ok(None) };
+    match cylinder.assert_valid(k, None, 0, ObjectKey(0)) {
+        Ok(valid) => Ok(valid.then_some(cylinder)),
+        Err(e) if e.is_unported_or_cancelled() => Err(sc("SmCylinder::AssertValid")(e)),
+        Err(_) => Ok(None),
+    }
+}
+
 /// `Placement`: X the reference direction, Y the axis cross it (`SetCanonical`).
 fn placement(origin: Point3, z: Vec3, x: Vec3) -> Result<Axis2Placement> {
     let mut p = Axis2Placement::default();
@@ -2594,7 +2607,7 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
                     found => found.map(|(cone, _)| cone),
                 }
             } else if ty == SURFACE_CYLINDER_I && found.is_none() {
-                cylinder_on_written_form(k, f, j_cyl, &nurbs)?
+                checked_cylinder_on_written_form(k, f, j_cyl, &nurbs)?
             } else {
                 found
             };
@@ -2605,8 +2618,9 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
                 // keeps that, on the range and trims it already carries. So is a torus no reading
                 // gives: its tube shows too short an arc for SMLib's test to find it, and the
                 // arrays' own numbers are not proved on the form. So, unlike upstream, is a sphere or
-                // cylinder neither SMLib's test nor the arrays' own numbers give on the form: the form
-                // is the face exactly, on the range and trims it carries.
+                // cylinder neither SMLib's test nor the arrays' own numbers give on the form, or whose
+                // cylinder fails its own check: the form is the face exactly, on the range and trims
+                // it carries.
                 None => Surface::from(nurbs),
             }
         } else if ty == SURFACE_SPHERE_I {
