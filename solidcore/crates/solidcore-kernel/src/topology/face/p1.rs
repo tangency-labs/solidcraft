@@ -2049,11 +2049,9 @@ fn shrink_geometry_notifying(
         }
     }
 
-    // Not upstream (solidcraft#32125): a plane keeps its own bounds across a face too thin
-    // for `SmSurface` test #6, as in the B-rep's shrink. Its rectangular-trim flag is reset
-    // below: a plane's trim does not keep its parameterization, so its UV trims are removed
-    // with their notice.
-    brep_p4::keep_plane_strip_boundaries_apart(k, surface, &surf_domain, &mut min, &mut max)?;
+    // Not upstream (solidcraft#32125): keep a valid support across a thin face, as
+    // in the B-rep's shrink. Its bounds can then extend beyond the rectangular trim.
+    let kept_bounds = brep_p4::keep_shrink_bounds(k, surface, &surf_domain, &mut min, &mut max)?;
 
     // set the (revised) face domain
     let mut new_domain = Extent2d::from_points(min, max);
@@ -2078,6 +2076,8 @@ fn shrink_geometry_notifying(
     // they did and are kept
     if !same_map {
         remove_uv_trim_curves_notifying(b, f, notify)?;
+    } else if kept_bounds {
+        notify(b, NotifyOperation::PreEdit)?;
     }
 
     // Now Trim all Curves to the face edges

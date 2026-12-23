@@ -206,6 +206,7 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     let skip = super::clearance::read_skip_within(p, cmd)?;
     let use_envelopes = super::envelopes::use_envelopes(p, cmd)?;
     let ignore_engaged = super::thread_engagement::ignore_requested(p, cmd)?;
+    let from_drill = super::thread_engagement::from_drill_requested(p, cmd)?;
     let st = s.world_state()?;
     // A name that is no body is refused, as inspect.clearance refuses it. Dropped, a misspelled
     // body was never checked and the answer read as no interference (#9740).
@@ -521,6 +522,18 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     let mut thread_engagements = Vec::new();
     let thread_index = super::thread_engagement::ThreadIndex::new(&st);
     let hits = thread_index.sift(hits, |h| (h.overlap.a.as_str(), h.overlap.b.as_str()), ignore_engaged, &mut thread_engagements);
+    // With `thread_from_drill`, a screw in a plain hole at its thread's drill is told apart too, as a guess.
+    let mut assumed_thread_engagements = Vec::new();
+    let hits = if from_drill {
+        thread_index.assume_from_drill(
+            &st,
+            hits,
+            |h| (h.overlap.a.as_str(), h.overlap.b.as_str(), h.overlap.volume_mm3),
+            &mut assumed_thread_engagements,
+        )
+    } else {
+        hits
+    };
     let thread_hand_mismatches = thread_index.hand_mismatches(hits.iter().map(|h| (h.overlap.a.as_str(), h.overlap.b.as_str())));
     // Each overlap says whether it is meant to be there; the pairs declared here (with a reason)
     // count from now on, here and in each step's delta.
@@ -558,6 +571,7 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
         total_volume_mm3,
         omitted,
         thread_engagements,
+        assumed_thread_engagements,
         thread_hand_mismatches,
         interferences: hits,
         // With `against`, the bodies of `bodies` that were solid, as inspect.clearance counts.
