@@ -14,9 +14,6 @@ use crate::eval_curve::ExactCurve;
 /// the cosine of its angle to the seam, below which the two are square to each other.
 const RUNS_BACK: f64 = -1e-6;
 
-/// The same cosine for an edge that leaves straight back along the seam, within 5e-5 rad.
-const STRAIGHT_BACK: f64 = -0.999_999_999;
-
 /// A face that runs on past an end of a seam.
 #[derive(Clone, Debug)]
 pub struct RunsOn {
@@ -26,9 +23,6 @@ pub struct RunsOn {
     pub edge: usize,
     /// The plane through the seam's end, square to the seam there.
     pub square: Plane,
-    /// Whether the face's free edge goes straight on along the seam there, rather than leaning
-    /// back from it as an oblique side does.
-    pub straight: bool,
 }
 
 /// The unit direction of the seam of two surfaces at a point where their normals are `a` and
@@ -94,16 +88,13 @@ pub fn faces_running_on(r: &Brep, seams: &BTreeSet<usize>) -> Vec<RunsOn> {
             };
             let end = Vec3::new(p.point[0], p.point[1], p.point[2]);
             for f in edge.uses.iter().map(|u| u.face) {
-                let free = r.edges.iter().enumerate().filter(|(g, x)| {
-                    *g != e
+                let runs_on = r.edges.iter().enumerate().any(|(g, x)| {
+                    g != e
                         && x.vertices.contains(&v)
                         && matches!(x.uses.as_slice(), [u] if u.face == f)
+                        && leaving(r, g, v).is_some_and(|d| d.dot(along) < RUNS_BACK)
                 });
-                let back = free
-                    .filter_map(|(g, _)| leaving(r, g, v))
-                    .map(|d| d.dot(along))
-                    .fold(0.0, f64::min);
-                if back >= RUNS_BACK {
+                if !runs_on {
                     continue;
                 }
                 if let Some(square) = Plane::from_normal(end, along) {
@@ -111,39 +102,12 @@ pub fn faces_running_on(r: &Brep, seams: &BTreeSet<usize>) -> Vec<RunsOn> {
                         face: f as usize,
                         edge: e,
                         square,
-                        straight: back <= STRAIGHT_BACK,
                     });
                 }
             }
         }
     }
     found
-}
-
-/// Whether a face joined to one beside a seam, not beside it itself, runs on past the seam's end:
-/// where the edge two faces of one surface share ends exactly at the seam's end, the free edge
-/// that goes on along the seam there is the next face's. [`faces_running_on`] names no such face,
-/// as it has no part along the seam that a square cut would leave.
-pub fn runs_on_across_a_join(r: &Brep, seams: &BTreeSet<usize>) -> bool {
-    seams.iter().any(|&e| {
-        let Some(edge) = r.edges.get(e).filter(|x| x.vertices[0] != x.vertices[1]) else {
-            return false;
-        };
-        edge.vertices.iter().any(|&v| {
-            let at_v = |x: &solidcore_record::brep::Edge| x.vertices.contains(&v);
-            let last = !seams
-                .iter()
-                .any(|&s| s != e && r.edges.get(s).is_some_and(at_v));
-            let Some(along) = leaving(r, e, v).filter(|_| last) else {
-                return false;
-            };
-            r.edges.iter().enumerate().any(|(g, x)| {
-                at_v(x)
-                    && matches!(x.uses.as_slice(), [u] if edge.uses.iter().all(|w| w.face != u.face))
-                    && leaving(r, g, v).is_some_and(|d| d.dot(along) < RUNS_BACK)
-            })
-        })
-    })
 }
 
 #[cfg(test)]
@@ -224,31 +188,10 @@ mod tests {
         let found = faces_running_on(&r, &BTreeSet::from([0]));
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!((found[0].face, found[0].edge), (1, 0));
-        assert!(found[0].straight);
-        // Leaning 45 degrees out from the seam, it runs on, but not straight.
-        let mut oblique = r.clone();
-        oblique.edges[1].curve = Curve::Line {
-            start: [30.0, 10.0, 0.0],
-            end: points[1],
-        };
-        let found_oblique = faces_running_on(&oblique, &BTreeSet::from([0]));
-        assert_eq!(found_oblique.len(), 1);
-        assert!(!found_oblique[0].straight);
         let (o, n) = (found[0].square.origin, found[0].square.normal());
         assert!((o - Vec3::new(20.0, 0.0, 0.0)).len() < 1e-12, "{o:?}");
         assert!(n.cross(Vec3::X).len() < 1e-12, "{n:?}");
-        assert!(!runs_on_across_a_join(&r, &BTreeSet::from([0])));
         // With the cut edge a seam too, the seam ends at x = 30, where nothing runs on.
         assert!(faces_running_on(&r, &BTreeSet::from([0, 1])).is_empty());
-        // The floor split at x = 20: the cut edge that runs on is the next face's (2), joined to
-        // the floor along the split.
-        let mut split = r.clone();
-        split.edges[1].uses[0].face = 2;
-        split.edges.push(Edge {
-            uses: vec![split.edges[0].uses[1], split.edges[1].uses[0]],
-            ..edge(1, 3, &[])
-        });
-        assert!(faces_running_on(&split, &BTreeSet::from([0])).is_empty());
-        assert!(runs_on_across_a_join(&split, &BTreeSet::from([0])));
     }
 }

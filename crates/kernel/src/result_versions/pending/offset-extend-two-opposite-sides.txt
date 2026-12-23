@@ -1,0 +1,1 @@
+offset: a Surface Extend at two opposite sides of one face up to a target grows the surface only as far as it takes to reach it at both, not by the longest length tried, so a B-spline face keeps control points near the sheet, and a cylinder's or arc's face is built where it was refused (#36215)

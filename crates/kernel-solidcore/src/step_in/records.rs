@@ -420,6 +420,8 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
                 detail,
             });
         }
+        // As [`records_import`] reads it back from the note.
+        let refused = issues.iter().rfind(|i| i.kind == IssueKind::ImportedAsSurfaces && i.item == Some(item)).map(|i| i.detail.clone());
         record_bodies.push(RecordBody {
             name: entry.name.clone(),
             path: path.clone(),
@@ -446,7 +448,7 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
             instance: None,
             closed: !sheet,
             file_faces: face_count,
-            refused: None,
+            refused,
             hidden: false,
             layer: None,
             material: None,
@@ -688,8 +690,14 @@ fn native_part_of(r: &RecordBody) -> std::result::Result<Part, String> {
     // The stored list only. Inferring blend faces from this thread's rigor would be cached under
     // the records' digest and later served to a thread with the other rigor.
     let unchecked: Vec<usize> = r.unchecked_faces.iter().copied().filter(|f| *f < brep.faces.len()).collect();
-    let body = crate::Body::from_record(brep.clone()).map_err(|e| e.to_string())?.with_unchecked_faces(unchecked);
-    let sheet = r.sheet || brep.regions.len() <= 1 || body.is_surface();
+    let (brep, note) = crate::native::within_tolerance_limit(brep.clone());
+    let sheet = r.sheet || brep.regions.len() <= 1;
+    let body = crate::Body::from_record(brep).map_err(|e| e.to_string())?.with_unchecked_faces(unchecked);
+    let body = match note {
+        Some(note) => body.with_import_note(note),
+        None => body,
+    };
+    let sheet = sheet || body.is_surface();
     Ok(Part { body, closed: !sheet, file_faces: r.face_origin.len(), face_origin: r.face_origin.clone(), refused: None, split_edges: 0 })
 }
 
@@ -702,7 +710,14 @@ fn part_of(r: &RecordBody) -> std::result::Result<Part, String> {
     // A sheet is what its record is, whatever the file says: no bounded region but the
     // infinite one's.
     let sheet = r.sheet || brep.regions.len() <= 1;
-    record_part(brep, &r.face_origin, sheet).map_err(|f| f.msg)
+    let (brep, note) = crate::native::within_tolerance_limit(brep.clone());
+    let mut part = record_part(&brep, &r.face_origin, sheet).map_err(|f| f.msg)?;
+    if let Some(note) = note {
+        part.body = part.body.with_import_note(note);
+    }
+    // A record with a closed region can have open shells beside it: the body is then a surface.
+    let closed = part.closed && !part.body.is_surface();
+    Ok(Part { closed, ..part })
 }
 
 /// The mesh body of a body kept as triangles, checked first: no more vertices and triangles than

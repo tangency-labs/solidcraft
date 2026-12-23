@@ -28,7 +28,7 @@ use solidcraft_kernel_api::refusals::NoCroppedSlab;
 use crate::body::Body;
 use crate::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History};
 use crate::loft_shape::{self, LoftPoint, LoftShape, LoftShown, Pins};
-use crate::{KernelError, OffsetKeptApart, Result, ShortSides, record};
+use crate::{FurtherSide, KernelError, OffsetKeptApart, Result, ShortSides, record};
 
 impl Body {
     /// A surface body: some shell does not close (an edge bounds a face on one side only),
@@ -1139,22 +1139,17 @@ pub fn sewn_along_whole_edges(sewn: &Body) -> Result<bool> {
 /// With `extend`, a sheet that stops short of the picked face is first extended to it, as
 /// [`crate::mutual_trim`] extends it: a face its extension ends on or cuts through is crossed. An
 /// arch short of the faces at both its ends comes down to them at both, so the faces under each
-/// foot are crossed, not only those under the nearer one.
-pub fn faces_crossed_from(solid: &Body, sheet: &Body, at: Vec3, kept: Vec3, extend: bool) -> Result<Option<Body>> {
-    crossed_from(solid, sheet, at, kept, extend, ShortSides::Every)
-}
-
-/// [`faces_crossed_from`] with a sheet that stops short extended at the side nearest the picked
-/// face alone: the faces under that side's seam, for a trim that grows it there alone.
-///
-/// # Errors
-/// As [`faces_crossed_from`].
-pub fn faces_crossed_from_nearest(solid: &Body, sheet: &Body, at: Vec3, kept: Vec3, extend: bool) -> Result<Option<Body>> {
-    crossed_from(solid, sheet, at, kept, extend, ShortSides::Nearest)
-}
-
-/// [`faces_crossed_from`], the sheet extended at `sides`.
-fn crossed_from(solid: &Body, sheet: &Body, at: Vec3, kept: Vec3, extend: bool, sides: ShortSides) -> Result<Option<Body>> {
+/// foot are crossed, not only those under the nearer one, and the first side it is extended at
+/// besides the nearest is told with them. With [`ShortSides::Nearest`] it is extended at the
+/// nearest alone, for a trim that does so.
+pub fn faces_crossed_from(
+    solid: &Body,
+    sheet: &Body,
+    at: Vec3,
+    kept: Vec3,
+    extend: bool,
+    sides: ShortSides,
+) -> Result<Option<(Body, Option<FurtherSide>)>> {
     solid.require_brep("faces a seam crosses")?;
     sheet.require_brep("faces a seam crosses")?;
     let start = picked_face(solid, at)?;
@@ -1165,19 +1160,30 @@ fn crossed_from(solid: &Body, sheet: &Body, at: Vec3, kept: Vec3, extend: bool, 
     let clear = Rim { sheet, edges: &rim };
     let picked = face_sheet(solid, start)?;
     let mut grown = if extend { crate::surface_trim::extended_to_face(sheet, &picked)? } else { None };
+    let mut further = None;
     // Which other sides of the sheet come down depends on the faces cut, and which faces are
-    // crossed on the sides that came down: each side is grown once, so this ends.
+    // crossed on the sides that came down: each pass adds a side and keeps those before, so this
+    // ends. (A side that meets none of the faces found adds none; the trim lets it go.) Only the
+    // first pass may let the nearest go, where it can't be grown together with the others.
+    // What refuses a further side leaves the faces found before it, as the nearest side's stand alone.
+    let mut found: Option<Vec<usize>> = None;
     let faces = loop {
-        let faces = crossed_by(solid, grown.as_ref().map_or(sheet, |g| &g.body), &clear, start, kept, touch)?;
+        let faces = match (crossed_by(solid, grown.as_ref().map_or(sheet, |g| &g.body), &clear, start, kept, touch), found.take()) {
+            (Ok(faces), _) => faces,
+            (Err(e), Some(before)) if !crate::surface_trim::halted(&e) => break before,
+            (Err(e), _) => return Err(e),
+        };
         let Some(g) = grown.as_ref().filter(|_| sides == ShortSides::Every) else { break faces };
         let taken = if faces.len() < 2 { picked.clone() } else { copied(solid, &faces)? };
-        let Some(on) = crate::surface_trim::grown_on_for(sheet, g, &picked, &taken, at)? else { break faces };
+        let Some((on, first)) = crate::surface_trim::grown_on_for(sheet, g, &picked, &taken, at, further.is_none())? else { break faces };
+        found = Some(faces);
         grown = Some(on);
+        further = further.or(Some(FurtherSide { surface: "first", at: Some(first), left_short: None, nearest_let_go: false, other_cut: true }));
     };
     if faces.len() < 2 {
         return Ok(None);
     }
-    copied(solid, &faces).map(Some)
+    Ok(Some((copied(solid, &faces)?, further)))
 }
 
 /// The faces `faces` of `solid`, in face order, as one surface body, its history over `[solid]`.
@@ -1750,6 +1756,10 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
             return Err(invalid("thicken: cannot thicken a closed body that has multiple shells or an inner cavity"));
         }
     }
+    // SMLib's limit, which it reports only as "invalid argument".
+    if thickness.is_finite() && thickness.abs() > 1e6 {
+        return Err(invalid("thicken: the thickness must be at most 1000000 mm either way"));
+    }
     imp::thicken(body, thickness, symmetric)
 }
 
@@ -1810,13 +1820,26 @@ pub fn thicken_opposite_sides(body: &Body, thickness: f64) -> Result<(Body, Hist
 /// an edge (#33587): one whose moved edge or corner only lands on another's is not welded to it
 /// ([`Sewing`]). Where the stitch sews otherwise, the faces are stitched again in the groups its
 /// sound seams join, put side by side unsewn; where that fails, the first stitch stands.
+///
+/// Faces whose sources share no edge are not meant to be sewn. Where the stitch of all the moved
+/// faces fails, the picked faces in two or more such components are offset component by
+/// component and put side by side unsewn (`components_apart`): a block's top and bottom moved
+/// in by half its height land exactly on each other, which the stitch refuses (#34218).
 pub fn offset_faces(body: &Body, picked: &[usize], distance: f64, tolerance: f64) -> Result<Body> {
-    offset_faces_sewn(body, picked, distance, tolerance, true)
+    offset_faces_sewn(body, picked, distance, tolerance, true, true)
+}
+
+/// [`offset_faces`] whose failed stitch is the answer, as before #34218: no component is offset
+/// on its own. For [`crate::offset_surface`], whose callers have their own way past a refused
+/// offset (Frame Trim's cope moves the member back along itself instead).
+pub(crate) fn offset_faces_as_stitched(body: &Body, picked: &[usize], distance: f64, tolerance: f64) -> Result<Body> {
+    offset_faces_sewn(body, picked, distance, tolerance, true, false)
 }
 
 /// [`offset_faces`]; a stitch that sews faces their sources do not join is stitched again in the
-/// groups of its sound seams when `regroup`, else face by face.
-fn offset_faces_sewn(body: &Body, picked: &[usize], distance: f64, tolerance: f64, regroup: bool) -> Result<Body> {
+/// groups of its sound seams when `regroup`, else face by face. A stitch that fails is an error,
+/// or with `apart_on_refusal` the components offset apart ([`components_apart`]).
+fn offset_faces_sewn(body: &Body, picked: &[usize], distance: f64, tolerance: f64, regroup: bool, apart_on_refusal: bool) -> Result<Body> {
     let r = body.record();
     if distance == 0.0 {
         return taken(body, r, &picked.iter().map(|f| (*f, false)).collect::<Vec<_>>());
@@ -1826,7 +1849,11 @@ fn offset_faces_sewn(body: &Body, picked: &[usize], distance: f64, tolerance: f6
     let (parts, offsets) = Parts::joined(&moved.iter().collect::<Vec<_>>())?;
     let c = parts.canonical()?;
     let tol = tolerance.max(c.brep.tolerance);
-    let (result, h) = imp::stitched_offsets(&c.brep, tol)?;
+    let (result, h) = match imp::stitched_offsets(&c.brep, tol) {
+        Ok(stitched) => stitched,
+        Err(e) if apart_on_refusal => return components_apart(e, body, picked, distance, tolerance),
+        Err(e) => return Err(e),
+    };
     if picked.len() > 1 {
         let sewing = Sewing::of(body, picked, distance, tol, &c, &offsets, result.record(), h.as_ref());
         if !sewing.faithful {
@@ -1850,6 +1877,30 @@ fn offset_faces_sewn(body: &Body, picked: &[usize], distance: f64, tolerance: f6
     Ok(result.with_checked_history(h, &record::counts(&[body])))
 }
 
+/// [`offset_faces`] after the stitch of all the moved faces failed on `e`: the picked faces in
+/// the components their shared edges join in `body` (as [`offset_faces_joined`] takes them), each
+/// component offset on its own and the components put side by side unsewn ([`side_by_side`]). The
+/// components share no edge in `body`, so their offsets are not to be sewn; where they lie on each
+/// other (exactly, as a block's top and bottom moved in by half its height) SMLib's stitch refuses
+/// them all at once (#34218), though each component alone stitches. A component whose own stitch
+/// fails gives its own error. A stop or cancel, faces in one component, or faces that can't be
+/// grouped give `e`: main's refusal, as before.
+fn components_apart(e: KernelError, body: &Body, picked: &[usize], distance: f64, tolerance: f64) -> Result<Body> {
+    if matches!(e, KernelError::Stopped(_)) {
+        return Err(e);
+    }
+    let components = Parts::of(body.record(), &picked.iter().map(|f| (*f, false)).collect::<Vec<_>>()).and_then(|parts| parts.shells());
+    let components = match components {
+        Ok(components) if components.len() > 1 => components,
+        _ => return Err(e),
+    };
+    let made = components
+        .iter()
+        .map(|shell| offset_faces(body, &shell.iter().filter_map(|i| picked.get(*i).copied()).collect::<Vec<_>>(), distance, tolerance))
+        .collect::<Result<Vec<_>>>()?;
+    side_by_side(body, made)
+}
+
 /// The offsets of the faces of `picked` in `groups` (positions in `picked`), each group stitched
 /// on its own ([`offset_faces_sewn`], face by face where that stitch sews what the sources do not
 /// join either), and the groups put side by side unsewn: no group's faces share an edge with
@@ -1861,12 +1912,12 @@ fn offsets_apart(body: &Body, picked: &[usize], groups: &[Vec<usize>], distance:
     let mut made = Vec::new();
     for g in groups {
         let faces: Vec<usize> = g.iter().filter_map(|k| picked.get(*k).copied()).collect();
-        match offset_faces_sewn(body, &faces, distance, tolerance, false) {
+        match offset_faces_sewn(body, &faces, distance, tolerance, false, false) {
             Ok(m) => made.push(m),
             Err(e) if faces.len() > 1 => {
                 unless_stopped(e)?;
                 for f in &faces {
-                    made.push(offset_faces_sewn(body, &[*f], distance, tolerance, false)?);
+                    made.push(offset_faces_sewn(body, &[*f], distance, tolerance, false, false)?);
                 }
             }
             Err(e) => return Err(e),
@@ -4821,6 +4872,27 @@ mod tests {
         assert!(matches!(apart_after(KernelError::Stopped("stopped".into()), &body, &[0], 1.0, 0.01), Err(KernelError::Stopped(_))));
     }
 
+    /// The fallback after a failed stitch of moved faces (#34218) keeps main's refusal where it
+    /// has nothing to offer: a stop or cancel passes on as a stop, and faces in one component (a
+    /// box's top alone, or its top and a side sharing an edge) give the stitch's own error back,
+    /// never another try. Faces in two components that each stitch (a 10 cube's top and bottom
+    /// by 1, which the stitch takes anyway) come out side by side: 2 faces, 2 shells, the two
+    /// 10 × 10 squares moved out to z = 11 and z = −1, 2 · 100 = 200 mm².
+    #[test]
+    fn a_failed_stitch_regroups_only_faces_in_two_components() {
+        let body = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let at = |p: Vec3| nearest_face(&body, p).unwrap();
+        let (top, bottom, side) = (at(Vec3::new(5.0, 5.0, 10.0)), at(Vec3::new(5.0, 5.0, 0.0)), at(Vec3::new(5.0, 0.0, 5.0)));
+        let stitch = || KernelError::Failed("SMLib stitch: SMLib failed (status 1001)".into());
+        assert!(matches!(components_apart(KernelError::Stopped("stopped".into()), &body, &[top, bottom], 1.0, 0.01), Err(KernelError::Stopped(_))));
+        assert_eq!(components_apart(stitch(), &body, &[top], 1.0, 0.01).unwrap_err(), stitch());
+        assert_eq!(components_apart(stitch(), &body, &[top, side], 1.0, 0.01).unwrap_err(), stitch());
+        let apart = components_apart(stitch(), &body, &[top, bottom], 1.0, 0.01).unwrap();
+        assert_eq!((apart.face_count(), apart.shell_count()), (2, 2));
+        let m = crate::measure(&apart).unwrap();
+        assert!((m.area - 200.0).abs() < 1e-9 && (m.bbox.min.z + 1.0).abs() < 1e-9 && (m.bbox.max.z - 11.0).abs() < 1e-9, "{m:?}");
+    }
+
     /// kernel-api's morph options are a copy of solidcore's: the default the app builds (every
     /// field, a 1e-2 mm tolerance, scale 1, no flips, normal projection, normal-to-normal map, the
     /// whole body) is the one solidcore-ops defaults to, so a Morph saved without options runs the
@@ -6427,16 +6499,16 @@ mod tests {
         let top = Vec3::new(0.0, 3.5, 0.0);
         let slab = box_solid(Vec3::new(-15.0, -1.0, -15.0), Vec3::new(15.0, 0.0, 5.0)).unwrap();
         let ring = face_sheet(&slab, nearest_face(&slab, Vec3::new(0.0, 0.0, -5.0)).unwrap()).unwrap();
-        let taken = faces_crossed_from(&bx, &ring, top, Vec3::new(0.0, 0.0, 3.0), false).unwrap().expect("four faces");
+        let taken = faces_crossed_from(&bx, &ring, top, Vec3::new(0.0, 0.0, 3.0), false, ShortSides::Every).unwrap().expect("four faces").0;
         assert!(taken.is_surface() && taken.face_count() == 4, "{}", taken.face_count());
         let b = taken.outline_bounds();
         let near = |a: Vec3, w: Vec3| a.dist(w) < 1e-9;
         assert!(near(b.min, Vec3::new(-10.0, -5.0, -10.0)) && near(b.max, Vec3::new(10.0, 5.0, 0.0)), "{b:?}");
         let wall = box_solid(Vec3::new(-1.0, -5.0, -5.0), Vec3::new(0.0, 5.0, 5.0)).unwrap();
         let wall = face_sheet(&wall, nearest_face(&wall, Vec3::new(0.0, 0.0, 0.0)).unwrap()).unwrap();
-        assert!(faces_crossed_from(&bx, &wall, top, Vec3::new(0.0, 0.0, 4.0), false).unwrap().is_none());
+        assert!(faces_crossed_from(&bx, &wall, top, Vec3::new(0.0, 0.0, 4.0), false, ShortSides::Every).unwrap().is_none());
         // Nor with `extend`, which it does not need.
-        assert!(faces_crossed_from(&bx, &wall, top, Vec3::new(0.0, 0.0, 4.0), true).unwrap().is_none());
+        assert!(faces_crossed_from(&bx, &wall, top, Vec3::new(0.0, 0.0, 4.0), true, ShortSides::Every).unwrap().is_none());
     }
 
     /// A sheet that stops 3 above the top of a box split in two at y = 0 crosses neither half as
@@ -6450,8 +6522,9 @@ mod tests {
         let wall = box_solid(Vec3::new(-1.0, -5.0, 3.0), Vec3::new(0.0, 5.0, 8.0)).unwrap();
         let wall = face_sheet(&wall, nearest_face(&wall, Vec3::new(0.0, 0.0, 5.0)).unwrap()).unwrap();
         let pick = Vec3::new(5.0, -3.0, 0.0);
-        assert!(faces_crossed_from(&bx, &wall, pick, Vec3::new(0.0, 0.0, 4.0), false).unwrap().is_none());
-        let taken = faces_crossed_from(&bx, &wall, pick, Vec3::new(0.0, 0.0, 4.0), true).unwrap().expect("both halves of the top");
+        assert!(faces_crossed_from(&bx, &wall, pick, Vec3::new(0.0, 0.0, 4.0), false, ShortSides::Every).unwrap().is_none());
+        let taken =
+            faces_crossed_from(&bx, &wall, pick, Vec3::new(0.0, 0.0, 4.0), true, ShortSides::Every).unwrap().expect("both halves of the top").0;
         assert_eq!(taken.face_count(), 2);
         let area = crate::measure(&taken).unwrap().area;
         assert!((area - 200.0).abs() < 1e-9, "{area}");
@@ -6477,17 +6550,41 @@ mod tests {
         let strip = split(&bx, Vec3::ZERO, across_y);
         let three = split(&strip, Vec3::new(1.0, 2.0, 0.0), across_x);
         for pick in [Vec3::new(0.0, -2.0, 0.0), Vec3::new(-2.0, 2.0, 0.0), Vec3::new(2.0, 2.0, 0.0)] {
-            let taken = faces_crossed_from(&three, &arch, pick, top, true).unwrap().expect("the faces under both feet");
+            let (taken, further) = faces_crossed_from(&three, &arch, pick, top, true, ShortSides::Every).unwrap().expect("the faces under both feet");
+            assert!((further.unwrap().at.unwrap() - Vec3::new(5.0, 0.0, 1.0)).len() < 1e-9, "the foot at x > 0");
             assert_eq!(taken.face_count(), 3, "{pick:?}");
             let area = crate::measure(&taken).unwrap().area;
             assert!((area - 128.0).abs() < 1e-9, "{pick:?}: {area}");
         }
         // The nearest side alone (x < 0): the strip and the half behind it under that foot, 64 + 32.
-        let near = faces_crossed_from_nearest(&three, &arch, Vec3::new(0.0, -2.0, 0.0), top, true).unwrap().expect("two faces");
+        let (near, further) =
+            faces_crossed_from(&three, &arch, Vec3::new(0.0, -2.0, 0.0), top, true, ShortSides::Nearest).unwrap().expect("two faces");
+        assert_eq!(further, None);
         assert_eq!(near.face_count(), 2);
         assert!((crate::measure(&near).unwrap().area - 96.0).abs() < 1e-9);
         let halves = split(&bx, Vec3::ZERO, across_x);
-        assert!(faces_crossed_from(&halves, &arch, Vec3::new(-2.0, 1.0, 0.0), top, true).unwrap().is_none());
+        assert!(faces_crossed_from(&halves, &arch, Vec3::new(-2.0, 1.0, 0.0), top, true, ShortSides::Every).unwrap().is_none());
+    }
+
+    /// An arch whose nearer end comes down beside the box, and can't be brought down together with
+    /// the farther one (#36215): radius 5 about z = 4, y −4…4, from −50° over the top to 150°, over a
+    /// box x −20…2 with its top z = 0 split at y = 0. The −50° end comes down at x = 3, the other at
+    /// x = −3, and one extension of both would wrap past a full turn. The farther end alone crosses
+    /// both halves of the top (22 × 8 = 176), and it is the side told, at (−5 cos 30°, 0, 6.5).
+    #[test]
+    fn faces_crossed_from_takes_the_faces_under_the_far_end_where_the_near_one_cant_come_down_too() {
+        let bx = box_solid(Vec3::new(-20.0, -4.0, -10.0), Vec3::new(2.0, 4.0, 0.0)).unwrap();
+        let across = crate::splitface::SplitTool::Plane(Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap());
+        let bx = crate::split_faces(&bx, &[nearest_face(&bx, Vec3::ZERO).unwrap()], &across).unwrap();
+        let arc = vec![Seg2::Arc { center: Vec2::new(0.0, 4.0), radius: 5.0, start: -50.0_f64.to_radians(), sweep: 200.0_f64.to_radians() }];
+        let arch = extrude_sheet(&Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap(), &[arc], -4.0, 4.0).unwrap();
+        for y in [-2.0, 2.0] {
+            let (pick, top) = (Vec3::new(0.0, y, 0.0), Vec3::new(0.0, -1.0, 9.0));
+            let (taken, further) = faces_crossed_from(&bx, &arch, pick, top, true, ShortSides::Every).unwrap().expect("both halves of the top");
+            assert_eq!(taken.face_count(), 2, "{y}");
+            assert!((crate::measure(&taken).unwrap().area - 176.0).abs() < 1e-9, "{y}");
+            assert!((further.unwrap().at.unwrap() - Vec3::new(-2.5 * 3.0_f64.sqrt(), 0.0, 6.5)).len() < 1e-9, "{y}");
+        }
     }
 
     /// The faces of a 10 mm box at `points`, each alone, sewn into one surface body.

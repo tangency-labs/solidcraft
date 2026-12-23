@@ -19,8 +19,8 @@
 
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{
-    Axis2, BoolOp, ChamferSide, DraftCorner, EndChamfer, ExtrudeSides, FilletTurn, HeldBody, HeldKernel, Helix, Modelling, OpKind, Primitive,
-    RailFit, RevolveSides, SeamsToBlend, Taper, ThickWall, TrimKeep,
+    Axis2, BoolOp, ChamferSide, DraftCorner, EndChamfer, ExtrudeSides, FilletTurn, FurtherSide, HeldBody, HeldKernel, Helix, Modelling, OpKind,
+    Primitive, RailFit, RevolveSides, ShortSides, Taper, ThickWall, TrimKeep,
 };
 
 use crate::{Body, FaceSetRefusal, FaceSetTool, PathSeg, PointPath, Result, SplitTool, SweepOptions, Which, which};
@@ -889,47 +889,31 @@ pub fn trim_keep(body: &Body, tool: &SplitTool, keep: TrimKeep) -> Result<Body> 
 /// # Errors
 /// The kernel's refusal (a solid, surfaces that don't meet, a point to keep on the cut).
 pub fn mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, extend: bool) -> Result<(Body, Body)> {
-    mutual_trim_noted(a, b, keep_a, keep_b, extend).map(|(ta, tb, _)| (ta, tb))
+    mutual_trim_noted(a, b, keep_a, keep_b, extend, ShortSides::Every).map(|(ta, tb, _, _)| (ta, tb))
 }
 
-/// [`mutual_trim`] with solidcore's note where a surface grown to meet the other is grown at one
-/// side only, though another side of it stops short of a line the other is cut along too
-/// (`solidcraft_kernel_solidcore::mutual_trim_noted`), for the feature to show as its warning.
-/// A held kernel's trim has no note.
+/// [`mutual_trim`] with a surface that stops short extended at `sides`, and what solidcore made of
+/// its sides besides the one nearest the other
+/// (`solidcraft_kernel_solidcore::mutual_trim_noted`): a side it left short the feature shows as
+/// its warning; last, in words, what else is left free beside the other. A held kernel's trim
+/// tells of neither.
 ///
 /// # Errors
 /// As [`mutual_trim`].
-pub fn mutual_trim_noted(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, extend: bool) -> Result<(Body, Body, Option<String>)> {
-    if let Some(made) = held_mutual_trim(a, b, keep_a, keep_b, extend) {
-        return made.map(|(ta, tb)| (ta, tb, None));
-    }
-    match which(OpKind::Split) {
-        Which::Solidcore => {
-            crate::held_kernel::reran(OpKind::Split.name(), || solidcraft_kernel_solidcore::mutual_trim_noted(a, b, keep_a, keep_b, extend))
-        }
-    }
-}
-
-/// [`mutual_trim_noted`] of two surfaces whose seams are to take `blend`
-/// (`solidcraft_kernel_solidcore::mutual_trim_to_blend`): a side it has no room at, or no end for,
-/// is left short, and the note says so.
-///
-/// # Errors
-/// As [`mutual_trim`].
-pub fn mutual_trim_to_blend(
+pub fn mutual_trim_noted(
     a: &Body,
     b: &Body,
     keep_a: TrimKeep,
     keep_b: TrimKeep,
     extend: bool,
-    blend: SeamsToBlend,
-) -> Result<(Body, Body, Option<String>)> {
+    sides: ShortSides,
+) -> Result<(Body, Body, Vec<FurtherSide>, Vec<String>)> {
     if let Some(made) = held_mutual_trim(a, b, keep_a, keep_b, extend) {
-        return made.map(|(ta, tb)| (ta, tb, None));
+        return made.map(|(ta, tb)| (ta, tb, Vec::new(), Vec::new()));
     }
     match which(OpKind::Split) {
         Which::Solidcore => {
-            crate::held_kernel::reran(OpKind::Split.name(), || solidcraft_kernel_solidcore::mutual_trim_to_blend(a, b, keep_a, keep_b, extend, blend))
+            crate::held_kernel::reran(OpKind::Split.name(), || solidcraft_kernel_solidcore::mutual_trim_noted(a, b, keep_a, keep_b, extend, sides))
         }
     }
 }
@@ -1069,6 +1053,17 @@ fn helical(plane: &Plane, region: &Region2, helix: &Helix<'_>) -> Result<Body> {
 pub fn swept_volume(b: &Body, motion: &solidcraft_kernel_api::sweep::SolidMotion) -> Result<Body> {
     match which(OpKind::Sweep) {
         Which::Solidcore => crate::held_kernel::reran(OpKind::Sweep.name(), || Solidcore.swept_volume(b, motion)),
+    }
+}
+
+/// Bodies that together are [`swept_volume`], not joined: for asking what the motion meets where
+/// they do not join into one solid.
+///
+/// # Errors
+/// The kernel's refusal (a motion it cannot follow).
+pub fn swept_parts(b: &Body, motion: &solidcraft_kernel_api::sweep::SolidMotion) -> Result<Vec<Body>> {
+    match which(OpKind::Sweep) {
+        Which::Solidcore => Solidcore.swept_parts(b, motion),
     }
 }
 
