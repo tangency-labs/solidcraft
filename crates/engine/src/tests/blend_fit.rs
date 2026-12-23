@@ -1861,3 +1861,29 @@ fn a_fillet_and_a_shell_after_that_chamfer_saved_by_0_69_0_rebuild() {
         assert!((got - want).abs() < 1e-4, "{what}: rebuilt {got}, not {want}");
     }
 }
+
+/// `distance-angle-chamfer-into-a-slanted-rounded-end-0.69.0.sc` was saved by SolidCraft 0.69.0
+/// (#37076): the 3 degree bar of [`slanted_rounded_bar`], its top one spline, its straight edge
+/// chamfered 0.4 and 30 degrees on round the end. 0.69.0 took the end's upright edge's offsets all
+/// along it and removed 1.379 mm3. It opens as saved and is said to have come out differently; Undo
+/// shows the rebuilt one, 0.4 along the top and 30 degrees to it everywhere.
+///
+/// Before the chamfer the bar is 2674.6423992 mm3. At a wedge `w` the chamfer's other setback is
+/// `e = 0.4 sin 30 / sin(w + 30)` and its triangle `0.4 e sin(w) / 2`: 0.0461880 mm2 along the top
+/// (`w` 90) and 0.0476268 along the upright (93). Integrated along the 20 of straight top less the
+/// round and the lean, the arc (the solid between the faces and the lines from foot to foot) and
+/// the 6 of upright, that is 1.2402132 mm3.
+#[test]
+fn a_distance_and_angle_chamfer_into_a_slanted_rounded_end_saved_by_0_69_0_rebuilds_to_size() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/distance-angle-chamfer-into-a-slanted-rounded-end-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = 2673.263014148348;
+    assert!(rel(volume(&mut s), saved) < 1e-9, "shown as 0.69.0 saved it");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("B came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!(rel(volume(&mut s), saved) < 1e-9, "kept as 0.69.0 saved it");
+    run(&mut s, "edit.undo", json!({}));
+    let taken = 2674.6423992422006 - volume(&mut s);
+    assert!((taken - 1.2402132).abs() < 1e-5, "the chamfer takes {taken}");
+}

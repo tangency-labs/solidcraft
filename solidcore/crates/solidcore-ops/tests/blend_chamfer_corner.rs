@@ -2169,3 +2169,86 @@ fn a_distance_and_angle_chamfer_into_a_leaning_end_keeps_its_size() {
         }
     }
 }
+
+/// SolidCraft #29740, #37076: the mouth of a pocket cut at a slant `q` through a slab, a rectangle
+/// with rounded corners, chamfered by a distance and an angle. Its four flat walls meet the slab
+/// at 90 degrees less `q`, 90 and 90 plus `q`, so no one pair of offsets holds the size on them
+/// all: it was refused at every size. The size asked holds on each wall now: by the mm the
+/// chamfer takes `d^2 sin a sin w / (2 sin(w + a))` at the wedge `w`.
+#[test]
+fn a_distance_and_angle_chamfer_round_a_slanted_pocket_s_mouth_keeps_its_size_on_every_wall() {
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let (half_x, half_y, r, d) = (7.0, 6.0, 2.5, 0.4);
+    let right = std::f64::consts::FRAC_PI_2;
+    for (q, angle) in [(10.0_f64, 45.0_f64), (30.0, 40.0)] {
+        let (q, angle) = (q.to_radians(), angle.to_radians());
+        let (sin, cos) = (det::sin(q), det::cos(q));
+        // the pocket's section square to its axis (0, sin q, cos q), 15 below the mouth's plane
+        let at = |x: f64, y: f64| [x, y * cos - 15.0 * sin, -y * sin - 15.0 * cos];
+        let line = |start, end| Curve::Line { start, end };
+        let arc = |x: f64, y: f64, start: f64| Curve::Arc {
+            center: at(x, y),
+            axis: [0.0, sin, cos],
+            reference: [1.0, 0.0, 0.0],
+            radius: r,
+            start,
+            end: start + right,
+        };
+        let (ix, iy) = (half_x - r, half_y - r);
+        let profile = [
+            line(at(half_x, -iy), at(half_x, iy)),
+            arc(ix, iy, 0.0),
+            line(at(ix, half_y), at(-ix, half_y)),
+            arc(-ix, iy, right),
+            line(at(-half_x, iy), at(-half_x, -iy)),
+            arc(-ix, -iy, 2.0 * right),
+            line(at(-ix, -half_y), at(ix, -half_y)),
+            arc(ix, -iy, 3.0 * right),
+        ];
+        let corner = DraftCorner::Curvature;
+        let tool = extrude(&profile, [0.0, sin, cos], 60.0, 0.0, corner, true).unwrap();
+        let slab = make_box([-30.0, -30.0, 0.0], [60.0, 60.0, 14.0]).unwrap();
+        let before = solidcore_ops::boolean::boolean(slab, tool, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        for facing in [[0.0, 0.0, 1.0], [0.0, 0.0, -1.0]] {
+            let what = format!("slant {q}, angle {angle}, from {facing:?}");
+            let after = before.copy().unwrap();
+            let picked = edge_at(&after, [half_x, 0.0, 0.0]);
+            let chain = solidcore_ops::tangent_chain(&after, None, &[picked], &[], 0.17).unwrap();
+            assert_eq!(chain.members.len(), 8, "{what}: the chain");
+            let second = ChamferSecond::Angle(angle);
+            chamfer_sides_facing(&after, &chain.members, d, second, facing)
+                .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert!(after.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+            let taken = |corner: [f64; 3], size: [f64; 3]| {
+                let within = |b: &Body| {
+                    let slab = make_box(corner, size).unwrap();
+                    let b = b.copy().unwrap();
+                    let part = solidcore_ops::boolean::boolean(b, slab, BooleanOp::Intersect);
+                    part.unwrap().unwrap().volume(1e-12).unwrap()
+                };
+                within(&before) - within(&after)
+            };
+            let wall = half_y / cos;
+            // up the +y wall runs (0, sin q, cos q), which leans towards the slab beside it: its
+            // wedge is the narrower
+            for (corner, size, length, wedge) in [
+                ([-2.0, wall - 3.0, 0.0], [4.0, 9.0, 5.0], 4.0, right - q),
+                ([-2.0, -wall - 6.0, 0.0], [4.0, 9.0, 5.0], 4.0, right + q),
+                ([half_x - 3.0, -1.0, 0.0], [6.0, 2.0, 5.0], 2.0, right),
+                ([-half_x - 3.0, -1.0, 0.0], [6.0, 2.0, 5.0], 2.0, right),
+            ] {
+                let by_mm =
+                    d * d * det::sin(angle) * det::sin(wedge) / (2.0 * det::sin(wedge + angle));
+                let got = taken(corner, size);
+                let want = length * by_mm;
+                assert!(
+                    (got - want).abs() < 1e-6,
+                    "{what}: {got} vs {want} on the wall at {corner:?}"
+                );
+            }
+        }
+    }
+}
