@@ -1380,6 +1380,7 @@ pub fn mutual_trim_noted(
     _keep_b: TrimKeep,
     _extend: bool,
     _sides: ShortSides,
+    _onto_solid: bool,
 ) -> Result<(Body, Body, Vec<FurtherSide>, Vec<String>)> {
     refused("mutual trim")
 }

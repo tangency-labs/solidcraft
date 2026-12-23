@@ -889,14 +889,15 @@ pub fn trim_keep(body: &Body, tool: &SplitTool, keep: TrimKeep) -> Result<Body> 
 /// # Errors
 /// The kernel's refusal (a solid, surfaces that don't meet, a point to keep on the cut).
 pub fn mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, extend: bool) -> Result<(Body, Body)> {
-    mutual_trim_noted(a, b, keep_a, keep_b, extend, ShortSides::Every).map(|(ta, tb, _, _)| (ta, tb))
+    mutual_trim_noted(a, b, keep_a, keep_b, extend, ShortSides::Every, false).map(|(ta, tb, _, _)| (ta, tb))
 }
 
 /// [`mutual_trim`] with a surface that stops short extended at `sides`, and what solidcore made of
 /// its sides besides the one nearest the other
 /// (`solidcraft_kernel_solidcore::mutual_trim_noted`): a side it left short the feature shows as
-/// its warning; last, in words, what else is left free beside the other. A held kernel's trim
-/// tells of neither.
+/// its warning; last, in words, what else is left free beside the other. `onto_solid`: `b` is faces
+/// copied out of a solid, which aren't extended first to meet `a`. A held kernel's trim tells of
+/// neither.
 ///
 /// # Errors
 /// As [`mutual_trim`].
@@ -907,14 +908,15 @@ pub fn mutual_trim_noted(
     keep_b: TrimKeep,
     extend: bool,
     sides: ShortSides,
+    onto_solid: bool,
 ) -> Result<(Body, Body, Vec<FurtherSide>, Vec<String>)> {
     if let Some(made) = held_mutual_trim(a, b, keep_a, keep_b, extend) {
         return made.map(|(ta, tb)| (ta, tb, Vec::new(), Vec::new()));
     }
     match which(OpKind::Split) {
-        Which::Solidcore => {
-            crate::held_kernel::reran(OpKind::Split.name(), || solidcraft_kernel_solidcore::mutual_trim_noted(a, b, keep_a, keep_b, extend, sides))
-        }
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Split.name(), || {
+            solidcraft_kernel_solidcore::mutual_trim_noted(a, b, keep_a, keep_b, extend, sides, onto_solid)
+        }),
     }
 }
 

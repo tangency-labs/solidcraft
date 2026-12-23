@@ -2065,18 +2065,12 @@ impl SeamSides {
         *self.free.borrow_mut() = free;
     }
 
-    /// Adds what one of a feature's several trims made of the further sides and left free, each once.
-    fn also_told(&self, further: Vec<kernel::FurtherSide>, free: Vec<String>) {
+    /// Adds what one of a feature's several trims made of the further sides, each side once.
+    fn also_told(&self, further: Vec<kernel::FurtherSide>) {
         let mut all = self.further.borrow_mut();
         for side in further {
             if !all.contains(&side) {
                 all.push(side);
-            }
-        }
-        let mut all = self.free.borrow_mut();
-        for said in free {
-            if !all.contains(&said) {
-                all.push(said);
             }
         }
     }
@@ -2506,10 +2500,9 @@ fn round_to_faces(
         ))
     };
     let keeps = [kernel::TrimKeep::Side(sheet.point.0), kernel::TrimKeep::Side(solid.point.0)];
-    // What a trim says is left free is of two surfaces: these faces end where the solid's others go on.
-    let (ts, tf, further, _) = kernel::mutual_trim_noted(&sb.body, &faces.body, keeps[0], keeps[1], extend, sides.take)?;
+    let (ts, tf, further, free) = kernel::mutual_trim_noted(&sb.body, &faces.body, keeps[0], keeps[1], extend, sides.take, true)?;
     let left_short = further.iter().find_map(kernel::FurtherSide::note);
-    sides.told(further, Vec::new());
+    sides.told(further, free);
     if let Some(why) = left_short.filter(|_| faces.body.face_count() > 1) {
         return Err(DocError::Invalid(why));
     }
@@ -2580,7 +2573,7 @@ fn mutual_trim(
         Some(m) => Traced::step(kernel::transform_matrix(&b.body, m)?, &[&b.traced()]),
         None => b.traced(),
     };
-    let (ta, tb, further, free) = kernel::mutual_trim_noted(&a.body, &shown.body, keeps, keeps_with, extend, sides.take)?;
+    let (ta, tb, further, free) = kernel::mutual_trim_noted(&a.body, &shown.body, keeps, keeps_with, extend, sides.take, false)?;
     sides.told(further, free);
     let (ta, tb) = (Traced::step(ta, &[&a.traced()]), Traced::step(tb, &[&shown]));
     if stitch {
@@ -2711,8 +2704,9 @@ fn several_trim(
 fn kept_cells(shown: &Traced, picks: &[Vec3], tools: &[(&Traced, &[Vec3])], extend: bool, sides: &SeamSides) -> Result<Traced> {
     let cut_through = |mut cut: Traced, keep: kernel::TrimKeep<'_>| -> Result<Traced> {
         for (tool, tool_picks) in tools {
-            let (kept, _, further, free) = kernel::mutual_trim_noted(&cut.body, &tool.body, keep, keep_of(tool_picks), extend, sides.take)?;
-            sides.also_told(further, free);
+            // What is left free beside one of several may be joined to another: not said.
+            let (kept, _, further, _) = kernel::mutual_trim_noted(&cut.body, &tool.body, keep, keep_of(tool_picks), extend, sides.take, false)?;
+            sides.also_told(further);
             cut = Traced::step(kept, &[&cut]);
         }
         Ok(cut)

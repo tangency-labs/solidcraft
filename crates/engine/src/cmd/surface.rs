@@ -9480,10 +9480,7 @@ mod tests {
             run(&mut s, "sketch.line", json!({"points": [[-5, 1.5], [-5, 8], [5, 2.2], [5, 2]], "closed": false}));
             run(&mut s, "sketch.finish", json!({}));
             run(&mut s, "surface.extrude", json!({"sketch": "Bent", "curves": ["l1", "l2", "l3"], "distance": 10, "body_name": "Arch"}));
-            run(&mut s, "sketch.create", json!({"name": "Bowl", "plane": "XY"}));
-            run(&mut s, "sketch.spline.control_point", json!({"points": [[-3, 0.09], [0, -0.09], [3, 0.09]], "degree": 2}));
-            run(&mut s, "sketch.finish", json!({}));
-            run(&mut s, "surface.extrude", json!({"sketch": "Bowl", "curves": ["s1"], "distance": 10, "body_name": "Floor"}));
+            parabolic(&mut s, "Floor", [[-3.0, 0.09], [0.0, -0.09], [3.0, 0.09]]);
             let (a, b) = (json!({"body": "Arch", "point": [-5, 6, 5]}), json!({"body": "Floor", "point": [0.5, 0.0025, 5]}));
             let out = run(&mut s, "surface.fillet", json!({"a": a, "b": b, "extend": true, "radius": radius}));
             one_surface(&s, "Arch", faces, want, &format!("rounded by {radius}"));
@@ -9495,6 +9492,62 @@ mod tests {
             assert!(warning.contains("its side at (5.000, 2.000, 5.000) stops short of the other too, as the other does there"), "{out}");
             assert!(warning.contains("extended there too, the seams can't be blended"), "{out}");
         }
+    }
+
+    /// A sheet `name`, z = 0…10, on the parabola with control points `points` of XY.
+    fn parabolic(s: &mut Session, name: &str, points: [[f64; 2]; 3]) {
+        run(s, "sketch.create", json!({"name": format!("S{name}"), "plane": "XY"}));
+        run(s, "sketch.spline.control_point", json!({"points": points, "degree": 2}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.extrude", json!({"sketch": format!("S{name}"), "curves": ["s1"], "distance": 10, "body_name": name}));
+    }
+
+    /// A round isn't made beside a solid (#36989): the wall x = 5…5.4, y = 3…13, and a block over
+    /// x = −10…0 whose top is the parabola y = −0.016x(x + 10). The wall comes down past the block's
+    /// end, and the top, which ends there, is not continued to meet it: refused, as 0.70.0 does.
+    /// Over the top, x = −3…−2.6, the same wall is brought down and rounded.
+    #[test]
+    fn a_surface_fillet_does_not_extend_a_solids_curved_face_to_meet_a_sheet_beside_it() {
+        for (x, built) in [(5.0, false), (-3.0, true)] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"name": "Side", "plane": "XY"}));
+            run(&mut s, "sketch.spline.control_point", json!({"points": [[-10, 0], [-5, 0.8], [0, 0]], "degree": 2}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, -10], [-10, -10], [-10, 0]], "closed": false}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "Side", "distance": 10, "body_name": "Block"}));
+            parabolic(&mut s, "Wall", [[x, 3.0], [x + 0.8, 8.0], [x, 13.0]]);
+            let (a, b) = (json!({"body": "Wall", "point": [x + 0.4, 8, 5]}), json!({"body": "Block", "point": [-5, 0.4, 5]}));
+            let params = json!({"a": a, "b": b, "extend": true, "radius": 1});
+            match s.execute("surface.fillet", &params) {
+                Ok(_) => assert!(built && s.world_state().unwrap().body("Wall").unwrap().body.face_count() == 2, "x = {x}"),
+                Err(e) => assert!(!built && e.to_string().contains("never meets the extension"), "x = {x}: {e}"),
+            }
+        }
+    }
+
+    /// Three sheets trimmed by each other in one step (#36989): legs down to y = 2.2 at x = ±5 from
+    /// y = 8, over two that cross at the origin, y = ∓x/5 + x²/250, over x = −8…3/2 and −3/2…8. The
+    /// legs come down to y(5) = 1.1. A side of one that is free beside another is joined to the
+    /// third, so nothing is said to be left free. One sheet of five faces: 10 (2 (8 − 1.1) + 10 +
+    /// 2 · 125 (G(6/25) − G(1/5))), G(u) = (u√(1 + u²) + asinh u)/2, u the slope at x = 5 and 0.
+    #[test]
+    fn a_trim_of_three_sheets_does_not_call_a_side_joined_to_the_third_free() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"name": "Bent", "plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": [[-5, 2.2], [-5, 8], [5, 8], [5, 2.2]], "closed": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "Bent", "curves": ["l1", "l2", "l3"], "distance": 10, "body_name": "Arch"}));
+        // the ends, and where the end tangents cross, halfway between them
+        let y = |x: f64| 0.2 * x + 0.004 * x * x;
+        let right = [[-1.5, y(-1.5)], [3.25, y(-1.5) + 4.75 * (0.2 - 0.008 * 1.5)], [8.0, y(8.0)]];
+        parabolic(&mut s, "Left", right.map(|[x, y]| [-x, y]));
+        parabolic(&mut s, "Right", right);
+        let keep_with = json!([[-3.5, y(3.5), 5], [3.5, y(3.5), 5]]);
+        let params = json!({"body": "Arch", "with": ["Left", "Right"], "keep": [0, 8, 5], "keep_with": keep_with, "extend": true, "stitch": true});
+        let out = run(&mut s, "surface.trim", params);
+        assert!(out["warning"].is_null(), "{out}");
+        let g = |u: f64| 0.5 * (u * (1.0 + u * u).sqrt() + u.det_asinh());
+        one_surface(&s, "Arch", 5, 10.0 * (2.0 * (8.0 - y(5.0)) + 10.0 + 250.0 * (g(0.24) - g(0.2))), "three sheets");
     }
 
     /// A floor (z = 0, x −10…10, y from `y0` to 10 − `y0`, as long as the arch with `y0` 2, else
