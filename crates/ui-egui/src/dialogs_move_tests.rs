@@ -1997,6 +1997,87 @@ fn move_coordinates_reference_tracks_the_picked_occurrence_and_rejects_stale_val
 }
 
 #[test]
+fn move_coordinates_browser_origins_preserve_orientation_and_prior_steps() {
+    use coordinates::*;
+    let (mut h, part, other) = two_parts_and_a_root_body();
+    h.app.run("joint.origin", json!({"name":"Seat","occurrence":0,"frame":{"origin":[30,10,5],"x":[0,1,0],"z":[0,0,1]}})).unwrap();
+    h.app
+        .run("occurrence.move", json!({"occurrence":other,"space":"world","to":{"position":[4,8,2],"axis":[0,0,1],"angle":"90 deg"},"capture":false}))
+        .unwrap();
+    open_on_occurrence(&mut h.app, vec![part], false);
+    let mut d = h.app.dialog.take().unwrap();
+    let origin = |id| Sel::ConstructionPoint { name: solidcraft_engine::origins::key(&[id], "O"), feature: None };
+    let placement = h.app.session.occurrence_placement(&[other]).unwrap().world;
+    assert!(!joints::placement_moved(&picked_frame(&h.app, &d, &origin(other)).unwrap(), &placement));
+    *d.primary().unwrap().2 = "12 mm".into();
+    switch_type(&h.app, &mut d, TRANSLATE);
+    switch_type(&h.app, &mut d, FREE);
+    for pick in [origin(part), occurrence(&[part]), body("Peg")] {
+        let m = picked_frame(&h.app, &d, &pick).unwrap();
+        assert!((apply_point(&m, Vec3::ZERO) - Vec3::X * 12.).len() < 1e-8);
+    }
+    set(&mut h.app, &mut d, REFERENCE, ORIGIN_PIVOT);
+    d.pick(&h.app.session, Sel::JointOrigin { name: "Seat".into() });
+    set(&mut h.app, &mut d, REFERENCE, ORIGIN_PIVOT);
+    assert!(!waiting(&d));
+    assert_eq!(items(&d, 0), &[occurrence(&[part])]);
+    assert!((len(&h.app, d.primary().unwrap().2).unwrap() + 10.).abs() < 1e-8);
+    *d.primary().unwrap().2 = "0 mm".into();
+    let target = commands(&h.app, &d).unwrap()[0].1["to_matrix"].clone();
+    assert!((target[3].as_f64().unwrap() - 12.).abs() < 1e-8);
+    assert!((target[7].as_f64().unwrap() - 10.).abs() < 1e-8);
+}
+
+#[test]
+fn move_coordinates_independent_handles_focus_only_a_parallel_field() {
+    use coordinates::*;
+    use gizmo::Handle;
+    for angle in [90, 30] {
+        let (mut h, part) = part_harness();
+        h.app
+            .run(
+                "occurrence.move",
+                json!({"occurrence":part,"space":"world","to":{"position":[0,0,0],"axis":[0,0,1],"angle":format!("{angle} deg")}}),
+            )
+            .unwrap();
+        open_on_occurrence(&mut h.app, vec![part], false);
+        let mut d = h.app.dialog.take().unwrap();
+        set(&mut h.app, &mut d, LOCAL, ORIGIN_PIVOT);
+        d.extra.insert("move_handles".into(), json!(2));
+        assert_eq!(handle_value_field(&d, Handle::Axis(0)), (angle == 90).then_some(1));
+        assert_eq!(handle_value_field(&d, Handle::Ring(1)), (angle == 90).then_some(3));
+        assert_eq!(handle_value_field(&d, Handle::Ring(2)), Some(5));
+        coordinates::drag(&h.app, &mut d, Drag { handle: Handle::Axis(0), change: Change::Translate(Vec3::X * 6.), started: true, done: true });
+        let m = motion(&h.app, &d).unwrap();
+        assert!((apply_point(&m, Vec3::ZERO) - Vec3::X * 6.).len() < 1e-8);
+    }
+}
+
+#[test]
+fn move_coordinates_repeated_ring_drags_start_at_the_unrounded_pose() {
+    use coordinates::*;
+    let (mut h, part) = part_harness();
+    open_on_occurrence(&mut h.app, vec![part], false);
+    let mut d = h.app.dialog.take().unwrap();
+    set(&mut h.app, &mut d, LOCAL, ORIGIN_PIVOT);
+    let step = 0.000123456789012345_f64.to_radians();
+    for _ in 0..10 {
+        coordinates::drag(
+            &h.app,
+            &mut d,
+            Drag { handle: gizmo::Handle::Ring(2), change: Change::Rotate { axis: 2, angle: step }, started: true, done: true },
+        );
+    }
+    set(&mut h.app, &mut d, WORLD, ORIGIN_PIVOT);
+    let m = motion(&h.app, &d).unwrap();
+    assert!((m[0][1] - (10. * step).det_sin()).abs() < 1e-15);
+    if let Kind::Move { rz, .. } = &mut d.kind {
+        *rz = "0 deg".into();
+    }
+    assert!(is_identity(&motion(&h.app, &d).unwrap()));
+}
+
+#[test]
 fn move_coordinates_picked_edge_pivot_keeps_the_exact_end_fixed_through_a_ring_drag() {
     use coordinates::*;
     let (mut h, part) = part_harness();

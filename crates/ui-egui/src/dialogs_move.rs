@@ -2039,8 +2039,8 @@ pub fn show_handle_value(d: &mut Dialog, handle: crate::gizmo::Handle) -> bool {
 /// distance along an arrow, the angle of a ring. A plane square or the ball drives none.
 pub fn handle_value_field(d: &Dialog, handle: crate::gizmo::Handle) -> Option<usize> {
     let field = match handle {
-        crate::gizmo::Handle::Axis(i) => i.min(2),
-        crate::gizmo::Handle::Ring(i) => 3 + i.min(2),
+        crate::gizmo::Handle::Axis(i) => coordinates::handle_axis(d, i.min(2))?,
+        crate::gizmo::Handle::Ring(i) => 3 + coordinates::handle_axis(d, i.min(2))?,
         _ => return None,
     };
     fields(d).contains(&field).then_some(field)

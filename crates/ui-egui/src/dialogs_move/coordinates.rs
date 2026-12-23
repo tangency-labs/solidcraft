@@ -68,9 +68,29 @@ fn parent_frame(app: &SolveApp, sel: &Sel) -> Option<Mat> {
 /// A straight edge supplies its tangent even when used at one of its ends.
 pub(super) fn picked_frame(app: &SolveApp, d: &Dialog, pick: &Sel) -> Option<Mat> {
     let s = &app.session;
-    let carried = chain(d).filter(|_| on_moved(&bodies_of(app, d), pick) || items(d, 0).contains(pick));
+    // A reference on the moving part follows completed steps, including when
+    // the Browser names its origin or a nested placement instead of a body.
+    let follows = |path: &[u64]| placements(d).iter().any(|m| path.starts_with(m));
+    let mut carried = chain(d).filter(|_| match pick {
+        Sel::Occurrence { path } => items(d, 0).contains(pick) || follows(path),
+        Sel::Body { name } => bodies_of(app, d).contains(name),
+        Sel::ConstructionPoint { name, feature: None } | Sel::Axis { name, feature: None } | Sel::Plane { name, feature: None } => {
+            solidcraft_engine::origins::datum(name).is_some_and(|o| follows(&o.path))
+        }
+        _ => on_moved(&bodies_of(app, d), pick),
+    });
     let frame = match pick {
         Sel::Occurrence { .. } | Sel::Body { .. } => object_frame(app, pick)?,
+        Sel::ConstructionPoint { name, feature: None } if s.origin_point(name).is_some() => {
+            let (path, _) = solidcraft_engine::origins::item(name)?;
+            s.occurrence_placement(&path).ok()?.world
+        }
+        Sel::JointOrigin { name } => {
+            let origin = s.joint_origin_for_alignment(&json!(name)).ok()?;
+            let path = crate::dialogs_assembly::origin_placement(s, &origin)?;
+            carried = chain(d).filter(|_| follows(&path));
+            s.placed_document().origin_world(&s.model.state(), &origin).ok()?
+        }
         Sel::Plane { name, feature } => {
             let pl = crate::dialogs::plane_of_pick(s, name, *feature)?;
             joints::frame_of(pl.origin, pl.normal(), Some(pl.x))?
@@ -109,6 +129,13 @@ pub(super) fn picked_frame(app: &SolveApp, d: &Dialog, pick: &Sel) -> Option<Mat
         Sel::Face { .. } => {
             let snap = crate::dialogs_assembly::picked_snap(app, pick)?;
             joints::frame_of(snap.at, snap.z, Some(Vec3::X))?
+        }
+        Sel::Vertex { point, .. } => {
+            // The point already includes earlier steps. A face marker can
+            // also supply a direction, which is still in the design frame.
+            let normal = d.inputs.iter().skip(1).flat_map(|i| &i.from_face).find(|(sel, ..)| sel == pick).and_then(|(_, _, from)| from.normal);
+            let z = normal.map_or(Vec3::Z, |n| carried.map_or(n, |c| apply_vector(&c, n)));
+            return joints::frame_of(*point, z, Some(Vec3::X));
         }
         _ => return joints::frame_of(sel_point(app, d, Some(pick))?, Vec3::Z, Some(Vec3::X)),
     };
@@ -200,7 +227,7 @@ pub(super) fn params(app: &SolveApp, d: &Dialog) -> Result<Value, String> {
 }
 
 pub(super) fn with_motion(mut p: Value, m: &Mat) -> Value {
-    let (axis, angle) = gizmo::axis_angle(&rows_of(m));
+    let (axis, angle) = solidcraft_engine::cmd::placement_axis_angle(m);
     p["translate"] = json!([m[3][0], m[3][1], m[3][2]].map(|v| format!("{v} mm")));
     if angle.abs() > 1e-12 {
         p["origin"] = json!(["0 mm", "0 mm", "0 mm"]);
@@ -292,7 +319,13 @@ pub(super) fn set(app: &mut SolveApp, d: &mut Dialog, mode: usize, anchor: usize
     d.extra.remove(WAIT);
     d.extra.insert(BASIS.into(), json!(frame));
     d.extra.insert(SOURCE.into(), json!(origin));
-    display(app, d, &affine::concat(&affine::concat(&origin, &delta), &inv));
+    show_delta(app, d, &origin, &inv, &delta);
+}
+
+/// A drag, like a frame switch, keeps its exact motion until a field is
+/// edited. The next press must start there, even after display rounding.
+fn show_delta(app: &SolveApp, d: &mut Dialog, origin: &Mat, inv: &Mat, delta: &Mat) {
+    display(app, d, &affine::concat(&affine::concat(origin, delta), inv));
     if let Ok(values) = fields(app, d) {
         d.extra.insert(LAST.into(), json!(values));
         d.extra.insert(DELTA.into(), json!(delta));
@@ -421,6 +454,16 @@ fn handles(d: &Dialog) -> Option<Mat> {
     }
 }
 
+/// Only focus a single coordinate when a handle is parallel to its axis.
+/// With independently oriented handles an oblique drag can change several.
+pub(super) fn handle_axis(d: &Dialog, axis: usize) -> Option<usize> {
+    if !active(d) || index(d, HANDLES) == 0 {
+        return Some(axis);
+    }
+    let direction = row(*handles(d)?.get(axis)?);
+    read(d, BASIS)?[..3].iter().position(|&v| affine::directions_parallel(direction.into(), row(v).into(), 1e-8))
+}
+
 /// A placement stores the three directions followed by the origin.
 fn row([x, y, z, _]: [f64; 4]) -> Vec3 {
     Vec3::new(x, y, z)
@@ -430,7 +473,7 @@ pub(super) fn triad(app: &SolveApp, d: &Dialog) -> Option<gizmo::Triad> {
     if waiting(d) {
         return None;
     }
-    let pose = affine::then(&fields(app, d).ok()?, &read(d, BASIS)?).ok()?;
+    let pose = affine::then(&read(d, SOURCE)?, &motion(app, d).ok()?).ok()?;
     let mut t = gizmo::Triad::world(row(pose[3]), true, true);
     let [u, v, w, _] = handles(d)?;
     t.frame = [u, v, w].map(row);
@@ -443,14 +486,14 @@ pub(super) fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
     if waiting(d) {
         return;
     }
-    let (Some(basis), Some(axes)) = (read(d, BASIS), handles(d)) else { return };
+    let (Some(basis), Some(origin), Some(axes)) = (read(d, BASIS), read(d, SOURCE), handles(d)) else { return };
     let Some(inv) = mat_inverse(&basis) else { return };
     if g.started || !d.extra.contains_key(DRAG) {
-        let Ok(start) = fields(app, d) else { return };
+        let Ok(start) = motion(app, d) else { return };
         d.extra.insert(DRAG.into(), json!(start));
     }
     let Some(start) = read(d, DRAG) else { return };
-    let Ok(world) = affine::then(&start, &basis) else { return };
+    let Ok(world) = affine::then(&origin, &start) else { return };
     let change = match g.change {
         Change::Translate(t) => affine::translation(t.into()).ok(),
         Change::Rotate { axis, angle } => {
@@ -459,9 +502,9 @@ pub(super) fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
         }
     };
     if let Some(change) = change
-        && let Ok(next) = affine::then(&world, &change).and_then(|m| affine::then(&m, &inv))
+        && let Ok(next) = affine::then(&start, &change)
     {
-        display(app, d, &next);
+        show_delta(app, d, &origin, &inv, &next);
     }
     if g.done {
         d.extra.remove(DRAG);
