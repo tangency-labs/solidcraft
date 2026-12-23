@@ -367,7 +367,15 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
                 let mut values = vec![height, radius, distance, relief_size, offset];
                 values.extend(ends.iter_mut());
                 values.extend(own.iter_mut().map(|(_, _, height)| height));
-                values.extend(segments.iter_mut().flat_map(|(_, list)| list.iter_mut().map(|row| &mut row.height)));
+                for (_, list) in segments {
+                    for row in list {
+                        values.push(&mut row.height);
+                        if let Some((_, width, depth)) = &mut row.relief {
+                            values.push(width);
+                            values.push(depth);
+                        }
+                    }
+                }
                 values
             }
             Sm::Hem { length, gap, .. } => vec![length, gap],

@@ -3,7 +3,6 @@ topology.brep_local_operation	fc0000	0	89	line-trim	-	1e-5
 topology.brep_local_operation	fc0006	0	89	line-trim	-	1e-5
 topology.brep_local_operation	fc0008	0	89	line-trim	-	1e-5
 topology.brep_local_operation	fc0025	0	89	line-trim	-	1e-5
-topology.brep_local_operation	gen0014	0	2	loose-raise	-	8.901612908474592e-5
 primitive.api_primitives	gen0195	0	1	no-estimate	-	1e-05
 primitive.api_primitives	gen0195	0	3	no-estimate	-	1e-05
 primitive.api_primitives	gen0195	0	5	no-estimate	-	1e-05

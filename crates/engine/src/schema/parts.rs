@@ -33,12 +33,12 @@ pub struct PartsInsertParams {
     /// bearing, hex_bolt_gost, socket_head_cap_screw_gost, set_screw_gost, hex_nut_gost,
     /// hex_nut_thin_gost, washer_gost, washer_large_gost, dowel_pin_gost, hex_cap_screw_inch,
     /// hex_nut_inch, washer_sae, washer_uss or washer_narrow (ISO 7092 / DIN 433; also taken as
-    /// iso_7092, din_433 or narrow_washer).
+    /// iso_7092, din_433 or narrow_washer), wood_screw or tee_nut.
     #[serde(deserialize_with = "family")]
     pub family: String,
     /// The size, as `parts.library` lists it: `M6`, `608` or `683ZZ` for a bearing, `1/2-13 UNC` for an
-    /// inch screw or nut, `1/2` for an inch washer. Left out with `at` or `picks`: the size the
-    /// first picked hole was made for.
+    /// inch screw or nut, `1/2` for an inch washer, `4` for a wood screw. Left out with `at` or
+    /// `picks`: the size the first picked hole was made for.
     #[serde(default, deserialize_with = "size")]
     #[schemars(schema_with = "size_schema")]
     pub size: Option<String>,
@@ -341,7 +341,7 @@ fn length<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
 
 fn length_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "For screws, bolts, set screws and pins: the length in mm, inch parts too (default: a standard length near 2.5 diameters).",
+        "description": "For screws, bolts, set screws, pins and wood screws: the length in mm, inch parts too (default: a standard length near 2.5 diameters); for a tee nut, its overall height, one of its size's (default: the lowest).",
         "type": ["number", "null"],
         "exclusiveMinimum": 0,
         "maximum": 2000
