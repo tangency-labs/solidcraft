@@ -202,6 +202,12 @@ pub enum Error {
         /// The middle of the edge that would be left sharp.
         at: Option<[f64; 3]>,
     },
+    /// Chamfers of the two long edges of a narrow strip that would take away all the material a
+    /// boss stands on.
+    ChamferUnderBoss {
+        /// A corner of the boss.
+        at: Option<[f64; 3]>,
+    },
     /// A swept turn ([`crate::Turn::Swept`]) the kernel does not build at the corner `at`:
     /// `room` where no radius of the rounds builds it (a sharp concave side edge between them),
     /// else where the blend corner does not build one yet (unequal or variable rounds, a corner
@@ -792,6 +798,7 @@ impl Error {
             Error::CornerUnsupported { .. } => "CornerUnsupported",
             Error::FaceClosesToPoint { .. } => "FaceClosesToPoint",
             Error::StripEdgeLeftSharp { .. } => "StripEdgeLeftSharp",
+            Error::ChamferUnderBoss { .. } => "ChamferUnderBoss",
             Error::TurnRefused { .. } => "TurnRefused",
             Error::CornerRefused { .. } => "CornerRefused",
             Error::RoundsCross { .. } => "RoundsCross",
@@ -956,6 +963,7 @@ impl Error {
             // proved), a shallower draft, a section within its arc's radius; an angle's bound
             // names no measure yet
             Error::StripEdgeLeftSharp { .. }
+            | Error::ChamferUnderBoss { .. }
             | Error::WallLeavesNoRoom { .. }
             | Error::WallFolds { .. }
             | Error::DraftCutsThrough { .. }
@@ -2009,6 +2017,13 @@ impl std::fmt::Display for Error {
                     write!(f, " at ({x:.3}, {y:.3}, {z:.3})")?;
                 }
                 write!(f, " cannot be rounded together with the edge across the narrow face beside it: the other round would leave it sharp; leave this edge out, or use a smaller radius")
+            }
+            Error::ChamferUnderBoss { at } => {
+                write!(f, "the chamfer would take away all the material under the boss")?;
+                if let Some([x, y, z]) = at {
+                    write!(f, " at ({x:.3}, {y:.3}, {z:.3})")?;
+                }
+                write!(f, "; use a smaller distance, or add the boss after the chamfer")
             }
             Error::TurnRefused { why, at, .. } => {
                 write!(f, "the swept corner is not built")?;
@@ -3461,6 +3476,7 @@ mod remedy_tests {
             ),
             (Error::FaceClosesToPoint { at: Some(p) }, None),
             (Error::StripEdgeLeftSharp { at: Some(p) }, SOME_SIZE),
+            (Error::ChamferUnderBoss { at: Some(p) }, SOME_SIZE),
             (Error::Dome(DomeRefusal::ReverseNotSupported), UNSUPPORTED),
             (Error::Dome(DomeRefusal::NotStar), None),
             (
@@ -4015,7 +4031,7 @@ mod remedy_tests {
         }
     }
 
-    /// Each variant's remedy, as its doc comment says; the rows name all 79 variants.
+    /// Each variant's remedy, as its doc comment says; the rows name all 80 variants.
     #[test]
     fn every_variant_says_what_to_do_about_it() {
         let rows = rows();
@@ -4026,7 +4042,7 @@ mod remedy_tests {
             .iter()
             .map(|(e, _)| std::mem::discriminant(e))
             .collect();
-        assert_eq!(variants.len(), 79);
+        assert_eq!(variants.len(), 80);
     }
 
     /// A variant that carries the kernel's kind has that kind's remedy, whatever the kind.

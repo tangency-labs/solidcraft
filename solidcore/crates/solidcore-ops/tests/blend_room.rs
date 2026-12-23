@@ -3441,6 +3441,128 @@ fn a_strip_with_an_opening_in_it_is_blended_round_the_opening() {
     }
 }
 
+/// A round hole from the side that cuts both edges of a strip in two, the parts above it chamfered
+/// (tangency-labs/solidcraft#36568): each flat runs on past its edge's end to the hole's wall. So
+/// the part is, above the hole's middle, the strip chamfered whole and then drilled, and below it
+/// the strip only drilled. 0.70.0 built these.
+#[test]
+fn a_strip_s_edges_that_end_at_a_side_hole_are_chamfered_to_its_wall() {
+    all_fixes();
+    let side = |x: f64, r: f64| {
+        let hole = make_cylinder([0.0; 3], r, 20.0).unwrap();
+        placed(hole, [x, 10.0, 9.0], [0.0, 1.0, 0.0])
+    };
+    let half = |from: f64| make_box([-5.0, -5.0, from], [40.0, 40.0, 30.0]).unwrap();
+    for (x, r, size) in [(3.8, 4.2, 2.68), (3.7, 4.1, 4.14), (3.4, 5.3, 3.58)] {
+        let b = with_tool(strip_part(), side(x, r), BooleanOp::Subtract);
+        let edges = [
+            edge_at(&b, [3.0, 20.0, 17.0]),
+            edge_at(&b, [0.0, 17.0, 17.0]),
+        ];
+        let label = format!("hole {r} at {x}, chamfer {size}");
+        let blended = blend(&b, Blend::Chamfer, &edges, &[size; 2], &[], Corners::Filled);
+        blended.unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{label}");
+        let whole = strip_part();
+        let edges = [
+            edge_at(&whole, [3.0, 20.0, 10.0]),
+            edge_at(&whole, [0.0, 17.0, 10.0]),
+        ];
+        blend(
+            &whole,
+            Blend::Chamfer,
+            &edges,
+            &[size; 2],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let above = with_tool(
+            with_tool(whole, side(x, r), BooleanOp::Subtract),
+            half(9.0),
+            BooleanOp::Intersect,
+        );
+        let below = with_tool(
+            with_tool(strip_part(), side(x, r), BooleanOp::Subtract),
+            half(-21.0),
+            BooleanOp::Intersect,
+        );
+        let want = above.volume(1e-12).unwrap() + below.volume(1e-12).unwrap();
+        let got = b.volume(1e-12).unwrap();
+        assert!((got - want).abs() < 1e-9 * want, "{label}: {got} vs {want}");
+    }
+}
+
+/// A side hole narrower than the chamfer that ends at it (tangency-labs/solidcraft#36568): the
+/// flat's bar would get past the hole to the part of the edge that was not picked, so the flat
+/// stops at the picked edge's end and that part stays sharp. Above that height the part is the
+/// strip chamfered on both edges and drilled, below it the strip chamfered on the other edge only.
+#[test]
+fn a_strip_s_chamfer_wider_than_the_side_hole_it_ends_at_stops_at_the_edge_s_end() {
+    all_fixes();
+    let drilled = |b: Body| {
+        let hole = make_cylinder([0.0; 3], 0.6, 20.0).unwrap();
+        let hole = placed(hole, [3.2, 10.0, 9.0], [0.0, 1.0, 0.0]);
+        with_tool(b, hole, BooleanOp::Subtract)
+    };
+    let chamfered = |b: Body, picks: &[[f64; 3]]| {
+        let edges: Vec<usize> = picks.iter().map(|&p| edge_at(&b, p)).collect();
+        let sizes = vec![3.0; edges.len()];
+        blend(&b, Blend::Chamfer, &edges, &sizes, &[], Corners::Filled).unwrap();
+        b
+    };
+    let (one, other) = ([3.0, 20.0, 17.0], [0.0, 17.0, 17.0]);
+    let b = chamfered(drilled(strip_part()), &[one, other]);
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let sharp = b.classify_point([3.001, 19.998, 4.0]).unwrap();
+    assert_eq!(sharp, PointClass::Inside);
+    // the edge x = 3 meets the hole 0.2 beside its axis
+    let end = 9.0 + det::sqrt(0.6 * 0.6 - 0.2 * 0.2);
+    let slab = |b: Body, from: f64| {
+        let half = make_box([-5.0, -5.0, from], [40.0, 40.0, 30.0]).unwrap();
+        let left = with_tool(b, half, BooleanOp::Intersect);
+        left.volume(1e-12).unwrap()
+    };
+    let want = slab(drilled(chamfered(strip_part(), &[one, other])), end)
+        + slab(drilled(chamfered(strip_part(), &[other])), end - 30.0);
+    let got = b.volume(1e-12).unwrap();
+    assert!((got - want).abs() < 1e-9 * want, "{got} vs {want}");
+}
+
+/// Two chamfers of a strip's edges that take all that a boss on the end face stands on are refused
+/// with that reason, the part as it was (tangency-labs/solidcraft#36568); 0.70.0 took the boss away
+/// without a word. A boss with part of its foot left stays whole, overhanging the flat.
+#[test]
+fn a_strip_s_chamfers_under_a_whole_boss_are_refused_and_say_so() {
+    all_fixes();
+    let on = |[x, y]: [f64; 2], r: f64| {
+        let boss = make_cylinder([x, y, 19.5], r, 3.0).unwrap();
+        with_tool(strip_part(), boss, BooleanOp::Union)
+    };
+    let chamfer = |b: &Body| {
+        let edges = [[3.0, 20.0, 10.0], [0.0, 17.0, 10.0]].map(|p| edge_at(b, p));
+        blend(b, Blend::Chamfer, &edges, &[3.0; 2], &[], Corners::Filled)
+    };
+    let b = on([3.5, 19.4], 0.4);
+    let before = b.volume(1e-12).unwrap();
+    let refused = chamfer(&b).unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            solidcore_ops::Error::ChamferUnderBoss { at: Some(_) }
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(b.volume(1e-12).unwrap(), before);
+    let b = on([4.5, 18.5], 1.0);
+    chamfer(&b).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let left = 20.0 * (400.0 - 4.5 - strip_blends_taken(3.0, 3.0, true));
+    let want = left + 2.5 * std::f64::consts::PI;
+    let got = b.volume(1e-12).unwrap();
+    assert!((got - want).abs() < 1e-9 * want, "{got} vs {want}");
+}
+
 /// An edge or a hole near the strip but past its blends' bands leaves the strip to be swallowed,
 /// and is left as it is: a pocket in the y = 20 face 1 mm past the chamfer's edge at x = 6, as
 /// the round's is.

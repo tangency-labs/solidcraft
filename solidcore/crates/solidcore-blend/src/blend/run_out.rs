@@ -44,6 +44,7 @@
 
 use crate::blend::carried_face::{face_normal_at, plane_normal};
 use crate::blend::chamfer_side::outward;
+use crate::blend::fill_past_rim::exact_implicit_of;
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::blend::straight_wedge::{straight_along, straight_wedge, StraightWedge};
 use crate::error::SolidError;
@@ -58,6 +59,7 @@ use crate::prism::sheet::planar_face_regions;
 use crate::query::api_queries::{edge_bounding_box, face_bounding_box};
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::query::face::p1::point_on_face;
+use crate::surface::implicit::Implicit;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::topology_traverser::face_edges;
 use crate::topology::{edge, vertex, EdgeId, FaceId, VertexId};
@@ -187,9 +189,9 @@ pub struct RunOut {
     /// What the blend takes of the part within the prism, where the plan knows it
     /// ([`plan_past_swallowed_strip`]).
     pub takes: Option<Takes>,
-    /// The flat faces its picks end on, each pick's start and end, for a strip's blends whose
+    /// The faces its picks end on, each pick's start and end, for a strip's blends whose
     /// volume is not known ([`plan_past_overlapping_strips`]).
-    pick_ends: [Option<[EndPlane; 2]>; 2],
+    pick_ends: [Option<[PickEnd; 2]>; 2],
     /// How near an end face's plane a vertex is on it ([`Takes::on_end`]).
     on_end: f64,
 }
@@ -269,20 +271,20 @@ pub struct BandFace {
 }
 
 impl RunOut {
-    /// Whether the material with its corners at `points` lies between the flat faces the picks of
+    /// Whether the material with its corners at `points` lies between the faces the picks of
     /// this run-out end on, as far as the longer of two. Past them it is another part's of the
-    /// prism's line: a blend ends with its edge. `false` where those faces are not known.
+    /// prism's line: a blend ends with its edge, or runs on to the wall of the round hole the edge
+    /// ends at ([`PickEnd::holds`]). `false` where those faces are not known.
     #[must_use]
     pub fn within_picks(&self, points: &[Point3]) -> bool {
         let along = self.x.cross(self.y);
-        let planes: Vec<EndPlane> = self.pick_ends.iter().flatten().flatten().copied().collect();
-        !planes.is_empty()
+        let ends: Vec<PickEnd> = self.pick_ends.iter().flatten().flatten().copied().collect();
+        !ends.is_empty()
             && points.iter().all(|&p| {
                 // the two picks of a strip need not run the same way
                 [along, -along].into_iter().all(|way| {
-                    planes
-                        .iter()
-                        .any(|&(e, n)| n.dot(way) > 0.0 && (p - e).dot(n) <= self.on_end)
+                    ends.iter()
+                        .any(|e| e.out().dot(way) > 0.0 && e.holds(p, self.on_end))
                 })
             })
     }
@@ -292,9 +294,10 @@ impl RunOut {
     /// not known or slant.
     #[must_use]
     pub fn pick_span(&self) -> Option<[f64; 2]> {
-        let [Some(ends), None] = self.pick_ends else {
+        let [Some([PickEnd::Flat(first), PickEnd::Flat(last)]), None] = self.pick_ends else {
             return None;
         };
+        let ends = [first, last];
         let along = self.x.cross(self.y);
         let square = |n: Vec3| (n.dot(along).abs() - 1.0).abs() <= ONE_PRISM_ANGLE;
         if !ends.iter().all(|&(_, n)| square(n)) {
@@ -708,9 +711,10 @@ fn plan_swallowed(
 /// [`plan_past_swallowed_edges`] where bands overlap on a strip ([`swallowed_strips`]) and what
 /// they take is not known in closed form ([`plan_past_swallowed_strip`]): strips side by side
 /// round a prism, or one that a notch splits. Two rounds of one radius that roll off their strip onto
-/// the faces beyond it as one ([`rolls_off_one`]) are not left meeting in a crease. Each run-out knows the flat faces its picks end on,
+/// the faces beyond it as one ([`rolls_off_one`]) are not left meeting in a crease. Each run-out knows the faces its picks end on,
 /// which its pieces may not reach past ([`RunOut::within_picks`]). `None` where there is no such
-/// strip or plan, or a pick does not end on one flat face at each end.
+/// strip or plan, or a pick does not end on one flat face at each end, or for a chamfer on the
+/// wall of a round hole ([`pick_end`]).
 ///
 /// # Errors
 /// The kernel's errors from the wedges, the topology walks and the bounding box.
@@ -738,10 +742,13 @@ pub fn plan_past_overlapping_strips(
         let (Some(f0), Some(f1)) = (end_face(b, &w, v0)?, end_face(b, &w, v1)?) else {
             return Ok(None);
         };
-        let Some(planes) = end_planes(k, b, &w, [f0, f1], tolerance)? else {
+        let (Some(start), Some(end)) = (
+            pick_end(k, b, kind, (f0, w.start, -w.along), tolerance)?,
+            pick_end(k, b, kind, (f1, w.end, w.along), tolerance)?,
+        ) else {
             return Ok(None);
         };
-        ends.push(planes);
+        ends.push([start, end]);
     }
     // one round of the corner past a strip carries both its picks
     if let ([p], &[a, c]) = (plans.as_mut_slice(), ends.as_slice()) {
@@ -1498,6 +1505,94 @@ fn end_planes(
     let n0 = if n0.dot(w.along) > 0.0 { -n0 } else { n0 };
     let n1 = if n1.dot(w.along) < 0.0 { -n1 } else { n1 };
     Ok(Some([(w.start, n0), (w.end, n1)]))
+}
+
+/// What a strip's pick ends on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PickEnd {
+    /// A flat face.
+    Flat(EndPlane),
+    /// The wall of a round hole that cuts the edge off.
+    Hole {
+        /// The edge's end.
+        at: Point3,
+        /// The unit direction along the edge out of its end, into the hole.
+        out: Vec3,
+        /// A point of the hole's axis.
+        origin: Point3,
+        /// The axis' unit direction.
+        axis: Vec3,
+        /// The hole's radius.
+        radius: f64,
+    },
+}
+
+impl PickEnd {
+    /// Out of the part, away from the edge.
+    fn out(&self) -> Vec3 {
+        match *self {
+            Self::Flat((_, n)) => n,
+            Self::Hole { out, .. } => out,
+        }
+    }
+
+    /// Whether a blend that ends here can have a corner at `p`, within `on`: not past the flat
+    /// face. Beside the end of an edge at a hole the wall curves away, and the blend runs on to
+    /// it, so past the edge's end its corners are on the wall. One that is not shows that the
+    /// prism got past the hole.
+    fn holds(&self, p: Point3, on: f64) -> bool {
+        match *self {
+            Self::Flat((e, n)) => (p - e).dot(n) <= on,
+            Self::Hole {
+                at,
+                out,
+                origin,
+                axis,
+                radius,
+            } => {
+                let d = p - origin;
+                (p - at).dot(out) <= on || ((d - axis * d.dot(axis)).length() - radius).abs() <= on
+            }
+        }
+    }
+}
+
+/// What a pick that leaves the part at `at` along the unit `out` through `face` ends on. A
+/// chamfer may end on a round hole's wall; a round there is the executives'. `None` for any other
+/// face. A boss's wall is none: the edge there is concave, so the pick has no wedge
+/// ([`straight_wedge`]).
+fn pick_end(
+    k: &Kernel,
+    b: &Brep,
+    kind: RunOutKind,
+    (face, at, out): (FaceId, Point3, Vec3),
+    tolerance: f64,
+) -> Result<Option<PickEnd>> {
+    if let Some(n) = plane_normal(k, b, face, tolerance)? {
+        let n = if n.dot(out) < 0.0 { -n } else { n };
+        return Ok(Some(PickEnd::Flat((at, n))));
+    }
+    if kind != RunOutKind::Chamfer {
+        return Ok(None);
+    }
+    let Some(Implicit::Cone {
+        origin,
+        axis,
+        radius,
+        tan_angle,
+    }) = exact_implicit_of(k, b, face)?
+    else {
+        return Ok(None);
+    };
+    let d = at - origin;
+    let into_hole = (d - axis * d.dot(axis)).dot(out) < 0.0;
+    Ok((tan_angle == 0.0 && into_hole).then_some(PickEnd::Hole {
+        at,
+        out,
+        origin,
+        axis,
+        radius,
+    }))
 }
 
 /// The flat faces the parallel edges `a` and `c` of a strip both end on, at `a`'s start and at its

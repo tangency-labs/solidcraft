@@ -8829,6 +8829,12 @@ fn blend_running_out(
     } else {
         None
     };
+    // the chamfers whose bars can take all that a boss stands on ([`stands_on_what_is_taken`])
+    let carriers = if kind == RunOutKind::Chamfer && which == RunOutPlan::PastOverlappingStrips {
+        plans.clone()
+    } else {
+        Vec::new()
+    };
     let mut built = None;
     // The next run is last. A fill that would weld a loose solid is put
     // back once, stopped short of it where it reaches that solid's edge.
@@ -8994,8 +9000,13 @@ fn blend_running_out(
             | RunOutPlan::PastSwallowedStrips
             | RunOutPlan::PastOverlappingStrips
     ) {
-        let ((solids, shells), (left, bounding)) =
-            (solids_and_shells(&snapshot)?, solids_and_shells(&out)?);
+        let (solids, shells) = solids_and_shells(&snapshot)?;
+        let (left, bounding) = solids_and_shells(&out)?;
+        if left > solids {
+            if let Some(at) = stands_on_what_is_taken(&out, &carriers)? {
+                return Err(Error::ChamferUnderBoss { at: Some(at) });
+            }
+        }
         if left != solids || bounding > shells {
             return Ok(None);
         }
@@ -9050,7 +9061,8 @@ fn blend_running_out(
 /// is refused.
 ///
 /// # Errors
-/// [`Error::Cancelled`], [`Error::OutOfFuel`] and [`Error::ChangedMeanwhile`] only.
+/// [`Error::Cancelled`], [`Error::OutOfFuel`] and [`Error::ChangedMeanwhile`], and
+/// [`Error::ChamferUnderBoss`] where all that a boss stands on would go.
 fn blend_swallowed_strips(
     body: &Body,
     asked: Asked<'_>,
@@ -9098,7 +9110,12 @@ fn blend_swallowed_strips(
             holes: Vec::new(),
             made,
         })),
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Err(
+            e @ (Error::Cancelled
+            | Error::OutOfFuel { .. }
+            | Error::ChangedMeanwhile
+            | Error::ChamferUnderBoss { .. }),
+        ) => Err(e),
         Ok(None) | Err(_) => {
             crate::session::note_back(note);
             crate::session::code_back(code);
@@ -9606,6 +9623,32 @@ fn leaving_what_stands(
     }
     // a piece nothing can hold still comes loose; what can stand stands beside it
     Ok((keep_all || result.solid_count()? < loose).then_some(result))
+}
+
+/// A corner of a piece of `cut` that lies wholly within the chamfers' full bars `carriers`, for a
+/// part that those chamfers, ending with their edges, left in more pieces than it was: a boss on an
+/// end face whose whole foot they took. `None` where there is no such piece.
+///
+/// # Errors
+/// The kernel's errors from the record, the prisms and the booleans.
+fn stands_on_what_is_taken(
+    cut: &Body,
+    carriers: &[solidcore::blend::run_out::RunOut],
+) -> Result<Option<[f64; 3]>> {
+    if carriers.is_empty() {
+        return Ok(None);
+    }
+    for (piece, corners) in marked_pieces(cut)? {
+        let mut rest = Some(piece);
+        for p in carriers {
+            let Some(r) = rest else { break };
+            rest = crate::boolean::boolean(r, Prism::of(p).body(p)?, crate::BooleanOp::Subtract)?;
+        }
+        if let (None, Some(at)) = (rest, corners.first()) {
+            return Ok(Some([at.x, at.y, at.z]));
+        }
+    }
+    Ok(None)
 }
 
 /// Where the corners of `body` are.
