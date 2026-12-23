@@ -509,6 +509,7 @@ fn the_fuzz_round_near_a_focal_distance_builds_within_its_budget() {
 /// tangency-labs/solidcraft#37198: a bar 30 long (x from -15 to 15) whose side leans out, turns up
 /// through an arc of radius 4.35 and goes on as an upright wall at y = 20.35; with `stepped`, its
 /// end x = 15 is cut back above z = 32, across the arc, by a step leaning 45 degrees.
+#[allow(clippy::disallowed_methods)] // the test's own set-up, not ops computing geometry
 fn bar_with_a_narrow_round(stepped: bool) -> Body {
     use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
     let along_x = |points: &[[f64; 2]]| -> Vec<Curve> {
