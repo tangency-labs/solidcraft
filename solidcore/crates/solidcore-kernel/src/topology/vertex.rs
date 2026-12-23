@@ -143,7 +143,7 @@ pub const CLASS_STRING: &str = "SmVertex";
 const CONTINUITY_ANGLE: f64 = tol::ANG_TOL_DEG;
 
 /// The number of samples `IsTopologicalVertex` asks `SmCurve::IsLine` for.
-const IS_LINE_SAMPLES: u64 = 5;
+pub(crate) const IS_LINE_SAMPLES: u64 = 5;
 
 /// `SmVertex::IsKindOf`: [`TYPE`], then the `SmOwningTopology` chain.
 #[must_use]
@@ -1070,6 +1070,27 @@ pub(crate) fn poles_at(
 /// neither `IsLine` nor `GetEndTangent` wrote is the `SmVector3d` default
 /// ([`Vec3::UNDEF`]), as upstream.
 pub fn is_topological_vertex(k: &Kernel, b: &mut Brep, v: VertexId) -> Result<bool> {
+    topological_vertex(k, b, v, true)
+}
+
+/// Not upstream (#30988): [`is_topological_vertex`] without its test that two edges other
+/// than lines meet at the same parameter of their curves. Two curve records that each hold
+/// the curve their own way (two pieces of one circle sewn from two sheets, one held by angle,
+/// the other as a rational spline) meet at different parameters though the curve runs on
+/// through the vertex; the tangents must still agree there. For a caller that names the
+/// vertices to join and joins the two curves' copies where their parameters differ (see
+/// `remove_topological_joins_between_curves`).
+///
+/// # Errors
+///
+/// As [`is_topological_vertex`].
+pub fn is_topological_vertex_between_curves(k: &Kernel, b: &mut Brep, v: VertexId) -> Result<bool> {
+    topological_vertex(k, b, v, false)
+}
+
+/// [`is_topological_vertex`], asking that two edges other than lines meet at the same
+/// parameter only where `same_parameter` is set.
+fn topological_vertex(k: &Kernel, b: &mut Brep, v: VertexId, same_parameter: bool) -> Result<bool> {
     let sedges = edges(b, v, None)?;
 
     // only edges connected to exactly 2 edges are Topological
@@ -1080,6 +1101,14 @@ pub fn is_topological_vertex(k: &Kernel, b: &mut Brep, v: VertexId) -> Result<bo
     // skip seam vertices - those vertices can't be deleted - they are required to mark
     // the seam
     if edge1 == edge2 {
+        return Ok(false);
+    }
+
+    // Not upstream (#30924): `edges` deduplicates by `EdgeId`, so a closed edge
+    // (`start_vertex == end_vertex == v`) contributes two curve ends at `v` while counting
+    // once in `sedges`. A vertex on a closed edge holds at least three edge ends (e.g. two
+    // closed loops meeting at a figure-eight tangent pinch) and cannot be squeezed out.
+    if crate::topology::edge::is_closed(b, edge1)? || crate::topology::edge::is_closed(b, edge2)? {
         return Ok(false);
     }
 
@@ -1140,7 +1169,7 @@ pub fn is_topological_vertex(k: &Kernel, b: &mut Brep, v: VertexId) -> Result<bo
         let param2 = if at_start2 { ivl2.min() } else { ivl2.max() };
 
         // Only vertices connected to the same params are Topological
-        if !tol::are_same(param1, param2) {
+        if same_parameter && !tol::are_same(param1, param2) {
             return Ok(false);
         }
 
@@ -2843,6 +2872,119 @@ mod tests {
         }
     }
 
+    /// #30988: two curved edges meeting at different parameters of their curves (the second
+    /// curve held on [5, 6], not [1, 2]): not topological upstream; between curves, the smooth
+    /// continuation is and the cusp and the corner still are not. A line and a curve likewise,
+    /// either first.
+    #[test]
+    fn between_curves_the_parameters_may_differ_but_not_the_tangents() {
+        use crate::nurbs::b_spline_curve::{
+            BSplineCurve, BSplineCurveForm, CanonicalData, KnotType,
+        };
+
+        let k = Kernel::default();
+        let quad = |pts: [Point3; 3], u0: f64, u1: f64| -> Curve {
+            Curve::from(
+                BSplineCurve::create_canonical(&CanonicalData {
+                    dim: 3,
+                    degree: 2,
+                    control_points: &pts,
+                    form: BSplineCurveForm::Unspecified,
+                    knot_multiplicities: &[3, 3],
+                    knots: &[u0, u1],
+                    knot_type: KnotType::Unspecified,
+                    weights: None,
+                    trim: None,
+                })
+                .unwrap(),
+            )
+        };
+        let c0 = quad(
+            [
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(0.5, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+            ],
+            0.0,
+            1.0,
+        );
+        for (pts1, want) in [
+            (
+                [
+                    Vec3::new(1.0, 0.0, 0.0),
+                    Vec3::new(1.5, 0.0, 0.0),
+                    Vec3::new(2.0, 1.0, 0.0),
+                ],
+                true,
+            ),
+            (
+                [
+                    Vec3::new(1.0, 0.0, 0.0),
+                    Vec3::new(0.5, 0.0, 0.0),
+                    Vec3::new(0.0, -1.0, 0.0),
+                ],
+                false,
+            ),
+            (
+                [
+                    Vec3::new(1.0, 0.0, 0.0),
+                    Vec3::new(1.0, 0.5, 0.0),
+                    Vec3::new(2.0, 1.0, 0.0),
+                ],
+                false,
+            ),
+        ] {
+            let (mut b, v, e) = chain(false, Vec3::X, pts1[2] - Vec3::X);
+            let e0 = b.edge_mut(e[0]).unwrap();
+            e0.curve = Some(c0.clone());
+            e0.interval = Extent1d::from_min_max(0.0, 1.0);
+            let e1 = b.edge_mut(e[1]).unwrap();
+            e1.curve = Some(quad(pts1, 5.0, 6.0));
+            e1.interval = Extent1d::from_min_max(5.0, 6.0);
+            assert!(!is_topological_vertex(&k, &mut b, v[1]).unwrap());
+            assert_eq!(
+                is_topological_vertex_between_curves(&k, &mut b, v[1]).unwrap(),
+                want
+            );
+        }
+
+        // a line and a curve held apart, both ways round: turning within the vertex test's
+        // angle (0.3 of 0.5 degrees) they pass, past it (0.6) not
+        let dir_deg = |deg: f64| {
+            let rad = deg * (PI / 180.0);
+            Vec3::new(det::cos(rad), det::sin(rad), 0.0)
+        };
+        for (deg, want) in [(0.3, true), (0.6, false), (-0.3, true), (-0.6, false)] {
+            let t = dir_deg(deg);
+            let (mut b, v, e) = chain(true, Vec3::X, Vec3::X);
+            let e1 = b.edge_mut(e[1]).unwrap();
+            e1.curve = Some(quad(
+                [Vec3::X, Vec3::X + t * 0.5, Vec3::new(2.0, 1.0, 0.0)],
+                5.0,
+                6.0,
+            ));
+            e1.interval = Extent1d::from_min_max(5.0, 6.0);
+            assert_eq!(
+                is_topological_vertex_between_curves(&k, &mut b, v[1]).unwrap(),
+                want,
+                "a line into a curve at {deg} degrees"
+            );
+            let (mut b, v, e) = chain(true, Vec3::X, Vec3::X);
+            let e0 = b.edge_mut(e[0]).unwrap();
+            e0.curve = Some(quad(
+                [Vec3::new(0.0, 1.0, 0.0), Vec3::X - t * 0.5, Vec3::X],
+                5.0,
+                6.0,
+            ));
+            e0.interval = Extent1d::from_min_max(5.0, 6.0);
+            assert_eq!(
+                is_topological_vertex_between_curves(&k, &mut b, v[1]).unwrap(),
+                want,
+                "a curve into a line at {deg} degrees"
+            );
+        }
+    }
+
     #[test]
     fn wr92_reversed_and_inside_out_edges_distinguish_g1_from_cusp() {
         use crate::curve::line::BoundedLineOptions;
@@ -3024,6 +3166,71 @@ mod tests {
         e0.curve = Some(Curve::from(CompositeCurve::new(3)));
         e0.interval = Extent1d::from_min_max(-1.0, 0.0);
         assert!(!is_topological_vertex(&k, &mut b, v[1]).unwrap());
+    }
+
+    /// #30924: a vertex incident to two closed loops (e.g. a figure-eight tangent pinch) or
+    /// one closed loop and one open edge holds 3 or 4 edge ends even though `vertex::edges`
+    /// deduplicates to 2 distinct edges. `is_topological_vertex` must return `false`, and
+    /// `delete_topological_vertex` must refuse with `TopologyFailure::ClosedEdge` without
+    /// mutating either edge's curve or interval.
+    #[test]
+    fn vertex_on_closed_edges_is_not_topological_and_join_leaves_edges_intact() {
+        use crate::error::topology::TopologyFailure;
+        use crate::error::Reason;
+        use crate::primitive::api_curves::create_circle;
+        use crate::topology::brep::p5::delete_topological_vertex;
+
+        let mut k = Kernel::default();
+        // Start from a 2-edge chain at v[1] = (1, 0, 0) and turn both edges into closed circles
+        // meeting tangentially at v[1] with opposite start tangents (+Y and -Y) at parameter 0.
+        let (mut b, v, e) = chain(true, Vec3::X, Vec3::X);
+        let c1 = create_circle(Point3::new(-4.0, 0.0, 0.0), 5.0).unwrap();
+        let mut c2 = create_circle(Point3::new(-3.0, 0.0, 0.0), 4.0).unwrap();
+        let c2_ivl = c2.natural_interval();
+        c2.reverse_parameterization(&c2_ivl).unwrap();
+
+        for (&edge_id, curve) in e.iter().zip([c1, c2]) {
+            let ivl = curve.natural_interval();
+            let rec = b.edge_mut(edge_id).unwrap();
+            rec.vertices = [v[1], v[1]];
+            rec.curve = Some(Curve::from(curve));
+            rec.interval = ivl;
+        }
+        // Move the outer vertexuses (0 on v[0], 3 on v[2]) onto v[1] so both edges close on v[1].
+        for (old_v, vu_idx) in [(v[0], 0u32), (v[2], 3u32)] {
+            let vu = VertexuseId::from_index(vu_idx);
+            b.vertex_mut(old_v).unwrap().vertexuses.retain(|&u| u != vu);
+            b.vertexuse_mut(vu).unwrap().vertex = Some(v[1]);
+            b.vertex_mut(v[1]).unwrap().vertexuses.push(vu);
+        }
+
+        assert_eq!(edges(&b, v[1], None).unwrap(), vec![e[0], e[1]]);
+        assert!(crate::topology::edge::is_closed(&b, e[0]).unwrap());
+        assert!(crate::topology::edge::is_closed(&b, e[1]).unwrap());
+        assert!(!is_topological_vertex(&k, &mut b, v[1]).unwrap());
+
+        let mid_of = |k: &Kernel, b: &Brep, id: EdgeId| {
+            let rec = b.edge(id).unwrap();
+            rec.curve
+                .as_ref()
+                .unwrap()
+                .evaluate_point(k, rec.interval.evaluate(0.5))
+                .unwrap()
+        };
+        let before_e0 = mid_of(&k, &b, e[0]);
+        let before_e1 = mid_of(&k, &b, e[1]);
+        let err = delete_topological_vertex(&mut k, &mut b, true, Some(v[1]), None).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SolidError::Failed(ref f)
+                    if matches!(f.reason, Reason::Topology(TopologyFailure::ClosedEdge))
+            ),
+            "expected TopologyFailure::ClosedEdge, got {err:?}"
+        );
+        // Neither edge's curve was mutated before refusal.
+        assert!(mid_of(&k, &b, e[0]).distance(before_e0) < 1e-12);
+        assert!(mid_of(&k, &b, e[1]).distance(before_e1) < 1e-12);
     }
 
     /// #21340: the chain's middle vertex v1 moved `off` from its edges' common end at
@@ -3273,6 +3480,50 @@ mod tests {
         )
         .unwrap();
         (k, b, v, e, before)
+    }
+
+    /// A source point on a seam of the other object does not move a vertex the object
+    /// already had (`PointClassification::set_src_on_seam`): only a vertex the merge makes by
+    /// splitting an edge is kept at the source point. The chain's middle vertex v1 at
+    /// (1, 0, 0), tolerance `ZONE_TOL_3D`, is merged with a source point half that tolerance
+    /// beside it whose own zone is a quarter of it. The vertex's ball holds the source's
+    /// (1 >= 1/4 + 1/2), so the merge's rule keeps the vertex at its point with its
+    /// tolerance: it still ends both edges where they end.
+    #[test]
+    fn a_source_point_on_a_seam_leaves_an_existing_vertex_whose_zone_holds_it() {
+        use crate::intersect::point_class::{BrepMerge, PointClassType, PointClassification};
+        let mut k = Kernel::default();
+        let (mut b, v, _) = chain(true, Vec3::X, Vec3::Y);
+        let at = b.vertex(v[1]).unwrap().point;
+        let src = at + Vec3::new(0.0, 0.0, ZONE_TOL_3D / 2.0);
+        let mut pc = PointClassification::new(ZONE_TOL_3D / 4.0);
+        pc.set_class_object(PointClassType::Vertex, Some(Ent(EntityRef::Vertex(v[1]))));
+        pc.set_src_on_seam(true);
+        let mut records = crate::topology::topology::NotifyRecords::new();
+        let mut attributes = AttributeStore::default();
+        let mut env = crate::topology::edge::NotifyEnv {
+            records: &mut records,
+            attributes: &mut attributes,
+            context: None,
+            key_of: &crate::topology::loopuse::notify_ref,
+        };
+        pc.merge_into_brep(
+            &mut k,
+            src,
+            BrepMerge {
+                brep: &mut b,
+                target: EntityRef::Vertex(v[1]),
+                handle: &Ent,
+                notifications: &mut env,
+                curve_ref: &|x, kind| ObjectRef {
+                    key: ObjectKey(((kind as u64) << 32) | u64::from(x.index())),
+                    type_code: kind,
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(b.vertex(v[1]).unwrap().point, at);
+        assert_eq!(tolerance(&b, v[1]).unwrap(), ZONE_TOL_3D);
     }
 
     #[test]

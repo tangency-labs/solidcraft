@@ -13,6 +13,7 @@ use solidcraft_feature_sheet_metal::flat::{round_axis, same_axis};
 use crate::Document;
 use crate::eval::{Model, ModelState};
 use crate::format::MAX_REAL;
+use crate::ids::ObjectId;
 use crate::model_ref::{ModelFace, Status};
 use crate::sheet::FoldedBend;
 
@@ -22,7 +23,8 @@ pub const MAX_BEND_NOTES: usize = 1000;
 /// Where a bend's note shows. Its text is the bend's own ([`Document::bend_note_shown`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BendNote {
-    pub id: u64,
+    #[serde(deserialize_with = "crate::notes::read_numbered_note_id")]
+    pub id: ObjectId,
     /// The component it belongs to (0 = the design's root).
     #[serde(default, skip_serializing_if = "is_root")]
     pub component: u64,
@@ -70,26 +72,29 @@ impl Document {
         }
         let state = model.state();
         let sheet = noted_sheet(&state, note)?;
-        let bends = sheet.folded_bends().map_err(|e| Status::Failed(e.to_string()))?;
+        let bends = self.placed_bends(&state, sheet).map_err(|e| Status::Failed(e.to_string()))?;
         let (bend, radius) = self.noted_bend(model, note, &bends)?;
         // The bend's middle, moved across the sheet onto the named face.
         let anchor = round_axis(bend.at, bend.axis, radius).unwrap_or(bend.at);
-        Ok(ShownBendNote { text: self.bend_text(sheet, &bend.info), anchor, axis: bend.axis })
+        Ok(ShownBendNote { text: self.bend_text(sheet, &bend.info, 1.0, 3), anchor, axis: bend.axis })
     }
 
     /// The text of each bend of sheet-metal body `body` (the design's own) that one of its shown
     /// bend notes is on, by the bend's number, in that order: what a flat pattern view of `body`
-    /// writes along its bend lines. A body with no notes is not folded to find out.
-    pub fn flat_bend_notes(&self, model: &Model, body: &str) -> Vec<(usize, String)> {
+    /// writes along its bend lines. The radius is in `units`, a drawing's length unit, as the flat
+    /// DXF writes it: to 3 decimals, 4 in inches. A body with no notes is not folded to find out.
+    pub fn flat_bend_notes(&self, model: &Model, body: &str, units: &str) -> Vec<(usize, String)> {
         let notes: Vec<&BendNote> = self.bend_notes.iter().filter(|n| !n.hidden && n.face.path.is_empty() && n.face.body == body).collect();
         let Some(first) = notes.first() else { return Vec::new() };
         let state = model.state();
         let Ok(sheet) = noted_sheet(&state, first) else { return Vec::new() };
-        let Ok(bends) = sheet.folded_bends() else { return Vec::new() };
+        let Ok(bends) = self.placed_bends(&state, sheet) else { return Vec::new() };
+        let (scale, _) = crate::display_units::unit_scale(units);
+        let digits = if scale == crate::display_units::unit_scale("in").0 { 4 } else { 3 };
         let mut texts: Vec<(usize, String)> = notes
             .iter()
             .filter_map(|note| self.noted_bend(model, note, &bends).ok())
-            .map(|(bend, _)| (bend.info.index, self.bend_text(sheet, &bend.info)))
+            .map(|(bend, _)| (bend.info.index, self.bend_text(sheet, &bend.info, scale, digits)))
             .collect();
         texts.sort_by_key(|(index, _)| *index);
         texts.dedup_by_key(|(index, _)| *index);
@@ -105,10 +110,24 @@ impl Document {
         Ok((bend, cylinder.radius))
     }
 
-    /// Bend `info`'s note, its angle as `sheet`'s rule reads it: `B1 UP 90° R1`.
-    fn bend_text(&self, sheet: &crate::SurfaceSheet, info: &crate::sheet::BendInfo) -> String {
+    /// `sheet`'s bends where the design shows its body: the sheet folds in its body's own frame,
+    /// and a part moved or turned in an assembly shows them where its component is placed.
+    fn placed_bends(&self, state: &ModelState, sheet: &crate::SurfaceSheet) -> crate::Result<Vec<FoldedBend>> {
+        let mut bends = sheet.folded_bends()?;
+        let Some(body) = state.body(&sheet.body) else { return Ok(bends) };
+        let frame = self.body_frame_at(body, &[])?;
+        for bend in &mut bends {
+            bend.at = crate::apply_point(&frame, bend.at);
+            bend.axis = (crate::apply_point(&frame, bend.axis.0), crate::apply_vector(&frame, bend.axis.1));
+        }
+        Ok(bends)
+    }
+
+    /// Bend `info`'s note, its angle as `sheet`'s rule reads it and its radius times `scale` (units
+    /// per mm) to at most `digits` decimals: `B1 UP 90° R1`.
+    fn bend_text(&self, sheet: &crate::SurfaceSheet, info: &crate::sheet::BendInfo, scale: f64, digits: usize) -> String {
         let display = crate::sheet::AngleDisplay::parse(&self.sheet_rule(Some(&sheet.rule)).angle_display).unwrap_or_default();
-        info.note(display, 1.0, 3)
+        info.note(display, scale, digits)
     }
 
     /// The inner face of each bend of sheet-metal body `body` (the design's own), by persistent
@@ -119,7 +138,7 @@ impl Document {
         let sheet =
             state.surface_sheets.iter().find(|s| s.body == body).ok_or_else(|| crate::DocError::Invalid(crate::sheet::not_sheet_metal(body)))?;
         let mut faces = Vec::new();
-        for bend in sheet.folded_bends()? {
+        for bend in self.placed_bends(&state, sheet)? {
             let Some(inner) = round_axis(bend.at, bend.axis, bend.info.radius) else { continue };
             let pick = crate::drawing::dimension::EdgePick::Point(inner);
             if let Ok(face) = self.face_reference(model, &pick, &[])
@@ -145,7 +164,7 @@ mod tests {
 
     fn note(id: u64) -> BendNote {
         BendNote {
-            id,
+            id: ObjectId::numbered(id),
             component: 0,
             face: ModelFace { body: "Sheet1".into(), origin_feature: 3, name: "f3:bend1:in".into(), path: Vec::new() },
             plane: None,

@@ -682,25 +682,38 @@ pub enum ConstraintKind {
     /// Distance from point `p` to the edge of circle or arc `c`, along the radius through the
     /// point: `|p − centre| − radius` while the point is outside the circle or, `inside`, how
     /// far within the edge it lies, `radius − |p − centre|`. Zero puts the point on the circle.
-    /// An arc is measured to its whole circle.
+    /// With `far`, the distance to the far edge, across the centre from the point:
+    /// `|p − centre| + radius`, whether the point is inside or outside. With a horizontal or
+    /// vertical `axis` the same edges are measured along x or y, the offset of the point from
+    /// the centre along it standing for `|p − centre|`: to the circle's leftmost or rightmost
+    /// point, or its lowest or highest. An arc is measured to its whole circle.
     PointCircleDistance {
         p: usize,
         c: usize,
         value: f64,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         inside: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        far: bool,
+        #[serde(default, skip_serializing_if = "crate::dims::LinearAxis::is_aligned")]
+        axis: crate::dims::LinearAxis,
     },
     /// Distance between the edges of circles or arcs `a` and `b`, along the line through their
     /// centres: the gap between them, how far they overlap, or the narrowest gap between the
     /// inner one and the outer one, as `circles` says ([`TwoCircles`]). Zero is tangency in each
     /// case. `circles` can also take either circle to its far edge, up to the overall extent of
-    /// the two. Arcs are measured to their whole circles.
+    /// the two. Arcs are measured to their whole circles. With a horizontal or vertical `axis`
+    /// the same edges are measured along x or y instead: between the circles' leftmost and
+    /// rightmost points, or their lowest and highest, as `circles` takes them at their offset
+    /// along that axis.
     CircleCircleDistance {
         a: usize,
         b: usize,
         value: f64,
         #[serde(default, skip_serializing_if = "TwoCircles::is_apart")]
         circles: TwoCircles,
+        #[serde(default, skip_serializing_if = "crate::dims::LinearAxis::is_aligned")]
+        axis: crate::dims::LinearAxis,
     },
     Length {
         l: usize,
@@ -1066,6 +1079,12 @@ pub struct SketchView {
     /// 3D sketch: drawing may leave the sketch plane.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub three_d: bool,
+    /// The sketch was started by 3D Sketch, with no plane chosen: its plane is only a frame, and a
+    /// 3D tool's click in empty space lands on the frame plane facing the view (#19426). A sketch
+    /// on a picked plane, with 3D turned on afterwards, keeps that plane for its clicks. Only the
+    /// app's tools read it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_plane_chosen: bool,
     /// The sketch's own colour, as red, green and blue (#18115). While the sketch is not being
     /// edited, its finished curves take it in the view and its icon is drawn in it; projected,
     /// lost, construction, centreline and locked curves keep their theme colours. None: the
@@ -1715,6 +1734,43 @@ impl Sketch {
             }
         }
         None
+    }
+
+    /// Curve `start` with every drawn curve that carries it on smoothly, in both directions: each
+    /// ends where the one before does, turning no more than `tolerance` radians there.
+    /// Construction curves are left out, and the chain stops where two curves both carry it on.
+    /// `start` comes first; a closed or unknown curve is a chain of its own.
+    pub fn tangent_chain(&self, start: usize, tolerance: f64) -> Vec<usize> {
+        // the way out of curve `c` past its end point `p`
+        let way_out = |c: usize, p: usize| -> Option<Vec2> {
+            let segs = self.exact_segs(c).unwrap_or_else(|| self.segs(c));
+            let (head, tail, at) = (segs.first()?, segs.last()?, self.point(p)?);
+            let way = if tail.end().dist(at) < head.start().dist(at) { tail.end_tangent() } else { -head.start_tangent() };
+            way.normalized()
+        };
+        let mut chain = vec![start];
+        let Some((a, b)) = self.curves.get(start).and_then(|c| c.kind.ends()) else { return chain };
+        for first in [a, b] {
+            let (mut on, mut end) = (start, first);
+            while let Some(out) = way_out(on, end) {
+                // each curve that leaves this end the same way: itself, and its far end
+                let carries_on = |(c, curve): (usize, &Curve)| -> Option<(usize, usize)> {
+                    let (p, q) = curve.kind.ends().filter(|_| !curve.construction && !chain.contains(&c))?;
+                    let [joint, far] = if self.same_place(p, end) { [p, q] } else { [q, p] };
+                    (self.same_place(joint, end) && out.dot(-way_out(c, joint)?) >= tolerance.det_cos()).then_some((c, far))
+                };
+                let next: Vec<(usize, usize)> = self.curves.iter().enumerate().filter_map(carries_on).collect();
+                let [(c, far)] = next[..] else { break };
+                chain.push(c);
+                (on, end) = (c, far);
+            }
+        }
+        chain
+    }
+
+    /// Whether points `p` and `q` lie on each other.
+    fn same_place(&self, p: usize, q: usize) -> bool {
+        p == q || self.point(p).zip(self.point(q)).is_some_and(|(a, b)| a.dist(b) < 1e-6)
     }
 
     /// Check indices and entity kinds of a constraint.
@@ -2903,6 +2959,53 @@ impl Sketch {
         }
     }
 
+    /// The tangent handles a move of the points `moved` carries along, each with its offset from
+    /// its fit point: the handle at every moved fit point of a fit spline that is not in
+    /// `natural` (whose handles [`Sketch::renew_natural_handles`] places). A handle that moves
+    /// itself or is held in place is not carried. Carried, both arms of a fit point's tangent
+    /// guide keep their direction and length, so the curve keeps its shape round that point.
+    pub fn carried_spline_handles(&self, moved: impl IntoIterator<Item = usize>, natural: &[usize]) -> Vec<(usize, usize, Vec2)> {
+        let mut is_moved = vec![false; self.points.len()];
+        for q in moved {
+            if let Some(m) = is_moved.get_mut(q) {
+                *m = true;
+            }
+        }
+        let moving = |q: usize| is_moved.get(q).copied().unwrap_or(false);
+        let locked = self.locked_points();
+        let mut carried = Vec::new();
+        for (index, curve) in self.curves.iter().enumerate() {
+            let CurveKind::Spline { pts, control: false, periodic, handles, .. } = &curve.kind else { continue };
+            if handles.is_empty() || natural.contains(&index) {
+                continue;
+            }
+            for (k, &handle) in handles.iter().enumerate() {
+                // A closed spline's last fit point closes it at its first and shares its handle.
+                let closing = if *periodic && k == 0 { pts.last().copied() } else { None };
+                let Some(fit) = pts.get(k).copied().into_iter().chain(closing).find(|&q| moving(q)) else { continue };
+                if moving(handle) || locked.get(handle).copied().unwrap_or(true) {
+                    continue;
+                }
+                if let (Some(at), Some(from)) = (self.point(handle), self.point(fit)) {
+                    carried.push((handle, fit, at - from));
+                }
+            }
+        }
+        carried
+    }
+
+    /// Put each handle of `carried` (see [`Sketch::carried_spline_handles`]) at its offset from
+    /// where its fit point is now.
+    pub fn carry_spline_handles(&mut self, carried: &[(usize, usize, Vec2)]) {
+        for &(handle, fit, offset) in carried {
+            if let Some(at) = self.point(fit)
+                && let Some(point) = self.points.get_mut(handle)
+            {
+                point.pos = at + offset;
+            }
+        }
+    }
+
     /// A fit spline's handle points, and where its fit points would put them.
     fn natural_handles(&self, curve: usize) -> Option<(Vec<usize>, Vec<Vec2>)> {
         let CurveKind::Spline { pts, control: false, periodic, handles, .. } = &self.curves.get(curve)?.kind else {
@@ -3035,6 +3138,16 @@ impl Sketch {
             {
                 handles.clear();
             }
+        }
+    }
+
+    /// Refuse a point past the range a sketch takes ([`MAX_COORD`]). The design reader checks the
+    /// range of numbers written with a decimal point, but an older design's upgrade steps read a
+    /// sketch before that check, and a whole number such as `18446744073709551615` passes it.
+    pub fn validate_point_positions(&self) -> Result<()> {
+        match self.points.iter().find(|p| !in_range(p.pos)) {
+            Some(p) => Err(SketchError::Invalid(format!("point {} is outside the range of a sketch (+-{MAX_COORD} mm)", p.id))),
+            None => Ok(()),
         }
     }
 

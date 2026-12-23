@@ -814,7 +814,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
         crate::scenario::publish_handle(handle, a.grip);
         DRAWN.with(|h| h.borrow_mut().push(a.grip));
         if hovered && !dragging {
-            r.clone().backing_on_hover_text(app.tr_by_id(tip));
+            r.clone().backing_on_hover_text(crate::tool_modifiers::mac_key_names(ui.ctx(), app.tr_by_id(tip)));
         }
         if hovered || dragging {
             ctx.set_cursor_icon(if dragging { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Move });
@@ -844,7 +844,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
             }
         }
         if hovered && !dragging {
-            r.clone().backing_on_hover_text(app.tr(ROTATE_TIP));
+            r.clone().backing_on_hover_text(crate::tool_modifiers::mac_key_names(ui.ctx(), app.tr(ROTATE_TIP)));
         }
         if hovered || dragging {
             ctx.set_cursor_icon(if dragging { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });

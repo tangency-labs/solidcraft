@@ -94,6 +94,31 @@ so the kept result is tested again.
 - **Report it.** GitHub doesn't accept `.sc` (or `.solidcraft`) attachments, so zip the file
   (`design.sc.zip`) and attach it to an issue, with the crash report if there is one.
 
+## After an update, a large design rebuilds its features
+
+A saved design usually holds the finished model next to its history, so it opens without
+rebuilding. Another version of SolidCraft has to rebuild the features in that history
+(fillets, joins and so on). Each feature takes its own time, which can add up to minutes in
+a design with hundreds of bodies.
+
+- **Open it in the app and save it once.** The file then holds this version's model, and the
+  next open in the same version can use it. A very large model may not fit in the file; the
+  design is then saved without it, and may have to be rebuilt again.
+- **From 0.61.0, the app usually lets you work while it rebuilds.** It opens the model the
+  other version saved and rebuilds it in the background once the app is idle. If a body comes
+  out differently, SolidCraft keeps the saved one and tells you; Undo shows the rebuilt one.
+  A body you changed before the rebuild ended isn't kept: you see your edit, and SolidCraft
+  says so. To see it as it was saved, open the file again before you save over it. Later edits
+  of earlier features don't change a kept body, and SolidCraft says so. To see them, click
+  **Use Rebuilt Body** in the message,
+  or right-click the feature named after the body (**Body1 Saved Model**) in the History.
+  If it can't keep a body's saved shape, it shows that body as rebuilt and warns you.
+  When it can't work from the saved model, it shows it view only until the rebuild is done.
+  If there is no saved model it can read, you have to wait for the rebuild.
+- **`solidcraft-cli` and scripts wait for the rebuild.** Save the design with the new version
+  before you use it in a script.
+- **A signed design** doesn't open from a saved model: SolidCraft rebuilds it from its history.
+
 ## Reset the settings
 
 SolidCraft keeps its settings and its data in the folders below. All installed versions share
@@ -128,6 +153,11 @@ Linux. Without a graphics driver it falls back to the system's software renderer
 Windows, llvmpipe or lavapipe on Linux), which is slow but works. From 0.10.2, if no window can
 be opened at all, SolidCraft tries the software renderer once and otherwise shows a message
 saying what failed (earlier versions closed without a word).
+
+The 32-bit Windows app can't draw with Direct3D 12 on current Windows, so it starts on OpenGL
+instead. It runs the start-up test in safe mode and with the software renderer too. If OpenGL
+doesn't work either, a message says so and, on 64-bit Windows, links the 64-bit download, which
+is the one to install there.
 
 On Windows, if the graphics API cannot create the window's renderer, SolidCraft tries the
 remaining APIs in order: Vulkan → Direct3D 12 → OpenGL, then software rendering. The status
@@ -258,10 +288,11 @@ A successful Vulkan window does not guarantee that every GPU supports the path t
 If shader setup or a device capability still fails, Render reports that reason.
 The API switch does not reduce shader compiler memory use.
 
-With OpenGL on Windows, the window has the Windows title bar above SolidCraft's application bar
-instead of using the application bar as its title bar. Some OpenGL drivers (older Intel HD and
-UHD graphics) otherwise show the picture a title bar's height lower than the window, so clicks
-land above what they point at.
+With OpenGL on Windows, SolidCraft presents the OpenGL surface inside a borderless child window
+so the application bar stays the window's title bar without older Intel drivers shifting the
+picture down by a system title bar's height. If the eframe runner is used
+(`SOLIDCRAFT_WINDOW_RUNNER=eframe`) or the child surface cannot be created, the window falls back
+to the Windows title bar above SolidCraft's application bar.
 
 ## SolidCraft restarted, saying the graphics device was reset
 

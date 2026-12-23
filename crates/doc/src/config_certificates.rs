@@ -658,7 +658,12 @@ fn exact_segment_contains(original: &Seg2, generated: &Seg2) -> bool {
         }
         (Seg2::Arc { center: a, radius: ar, start: os, sweep: ow }, Seg2::Arc { center: b, radius: br, start: gs, sweep: gw }) => {
             let tau = std::f64::consts::TAU;
-            let tolerance = 1e-10;
+            // The sketch solver stops when every residual is under its tolerance, so an arc's end
+            // may sit that far off its circle, and the angle read from it then differs from the
+            // generated segment's by up to that much over the radius, at either end (#32314: the
+            // same sketch solved in one step or in two gave ends 1.2e-10 rad apart, and the
+            // closer of the two was the only one whose walls kept their names).
+            let tolerance = (2. * solidcraft_sketch::SOLVE_TOLERANCE / ar.max(*br)).clamp(1e-10, 1e-7);
             let length = ow.abs();
             let generated_length = gw.abs();
             if a.dist(*b) > 1e-10 * ar.max(*br).max(1.)
@@ -1248,6 +1253,47 @@ mod tests {
         assert!(validate_certificate_json(&json!({"kind":"imported","payload_sha256":"a".repeat(64),"item":1,"face":2})).is_ok());
         assert!(validate_certificate_json(&json!({"kind":"extrude_side","sketch":1,"curve":"c1"})).is_ok());
     }
+    /// A certified face appearance the reader refuses is named, with what is wrong with it: Save
+    /// As answered only "invalid certified face appearance", which named no body, face, point or
+    /// look, so nobody could tell which of a design's records to fix (#29206).
+    #[test]
+    fn a_refused_certified_face_appearance_names_the_record_and_what_is_wrong() {
+        let face = json!({"body":"Block","point":[5.0,5.0,10.0],"look":{"name":"Red","color":[255,0,0]},
+            "name":"F1:+z","strict_name":true,"certificate":{"kind":"box","axis":2,"high":true}});
+        assert!(crate::config::validate_face_appearance_value(&face).is_ok());
+        let changed = |key: &str, value: Option<serde_json::Value>| {
+            let mut face = face.clone();
+            match value {
+                Some(value) => face[key] = value,
+                None => drop(face.as_object_mut().unwrap().remove(key)),
+            }
+            face
+        };
+        for (face, reason, names) in [
+            (changed("strict_name", None), "only a configuration's face appearance", ["\"Block\"", "\"F1:+z\"", "[5.0,5.0,10.0]"]),
+            (changed("body", Some(json!(""))), "body name", ["\"\"", "\"F1:+z\"", "[5.0,5.0,10.0]"]),
+            (changed("name", None), "face name", ["\"Block\"", "no face name", "[5.0,5.0,10.0]"]),
+            (changed("point", Some(json!([5.0, 5.0, 2e9]))), "point", ["\"Block\"", "\"F1:+z\"", "[5.0,5.0,2000000000.0]"]),
+        ] {
+            let error = crate::config::validate_face_appearance_value(&face).unwrap_err().to_string();
+            assert!(error.contains("invalid certified face appearance") && error.contains(reason), "{error}");
+            for name in names.iter().chain(&["\"Red\""]) {
+                assert!(error.contains(name), "names {name}: {error}");
+            }
+        }
+        // Opening the file says the same, and so does the save check that reads a design back.
+        let mut doc = Document::new("Painted");
+        doc.appearances.faces.push(crate::appearance::FaceLook {
+            body: "Block".into(),
+            point: Vec3::new(5.0, 5.0, 10.0),
+            look: crate::appearance::Look { name: "Red".into(), color: [255, 0, 0], opacity: 1.0, pbr: None, origin: None },
+            name: Some("F1:+z".into()),
+            strict_name: false,
+            certificate: Some(FaceCertificate::Box { axis: 2, high: true }),
+        });
+        let error = crate::format::read(&doc.to_json()).unwrap_err().to_string();
+        assert!(error.contains("\"Block\"") && error.contains("\"F1:+z\"") && error.contains("only a configuration's face appearance"), "{error}");
+    }
     #[test]
     fn analytic_arc_interval_refuses_unsampled_gaps_and_accepts_wrap_reversal() {
         let radians = |degrees: f64| degrees.to_radians();
@@ -1259,6 +1305,12 @@ mod tests {
         assert!(exact_segment_contains(&arc(30., -40.), &arc(15., -20.)));
         assert!(!exact_segment_contains(&arc(350., 40.), &arc(345., 20.)));
         assert!(exact_segment_contains(&arc(0., 360.), &arc(20., -360.)));
+        // #32314: ends the sketch solver left within its tolerance of the circle (1e-9 mm on a
+        // 3.5 mm radius here) read 1.2e-10 rad apart; a real overhang is still refused.
+        let solved = |start: f64, sweep: f64| Seg2::Arc { center: Vec2::new(0., 0.), radius: 3.4999999991246753, start, sweep };
+        assert!(exact_segment_contains(&solved(1.7137752269631636, 5.997227506958961), &solved(1.7137752268425253, 5.9972275070795975)));
+        assert!(!exact_segment_contains(&solved(1.7137752269631636, 5.997227506958961), &solved(1.7137752268425253, 5.99722751)));
+        assert!(!exact_segment_contains(&solved(1.7137752269631636, 5.997227506958961), &solved(1.71377522, 5.997227506958961)));
     }
 
     /// Test: an offset face that has lost its Box certificate should still attach

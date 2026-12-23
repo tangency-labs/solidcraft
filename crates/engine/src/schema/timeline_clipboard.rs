@@ -333,6 +333,19 @@ pub struct AddParams {
     #[serde(default)]
     #[schemars(with = "StepParams")]
     pub params: Option<StepParams>,
+    /// The design format the feature is written in, as a design file's `format` names it
+    /// (`solidcraft/N`). The format steps between it and this build's run on the feature, as they
+    /// run on a design of that format as it opens, so a feature recorded by an older build keeps
+    /// the result it had there (#34235). A replayed script gives each step that names none its
+    /// `about.format`. A format newer than this build's has no steps to run here, and the feature
+    /// is read as this build reads its own. Default: this build's format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    /// The pending format changes the feature already has, as a design file's `format_pending`
+    /// lists them (a replayed script's `about.format_pending`); only with `format`. Default: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 1000))]
+    pub format_pending: Option<Vec<String>>,
 }
 
 /// What `timeline.add` returns.
@@ -363,7 +376,17 @@ fn script_path<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Err
 
 /// Write the design's history as a command script that rebuilds it (`solidcraft-cli eval` and
 /// `run` replay it): one step per setting and feature, and a list of what the script leaves out.
-/// A design with components or joints is refused for now. The design is not changed.
+/// Components, their placements and joints are exported. A design the script cannot rebuild is
+/// refused with a "not supported yet" error that names the case: nested components or a nested
+/// occurrence path, bodies moved between components, a model parameter outside a sketch
+/// dimension, a timeline reordered relative to creation order in a design with components or
+/// placements, an occurrence the replay would name differently, a component whose first
+/// placement is missing or another's, a joint made as an assembly constraint, a joint whose snap
+/// the export cannot express, a motion link on a joint the design does not keep, a gear,
+/// rack-and-pinion, screw or cam coupling, a standard part whose builder output was changed or
+/// cannot be rebuilt from its library entry, or whose rebuilt features would not keep their ids,
+/// a linked design whose import feature is suppressed, missing or changed or would not keep its
+/// id, or a reference to an item the design does not have. The design is not changed.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExportScriptParams {
@@ -387,8 +410,13 @@ pub struct ScriptStep {
 pub struct ScriptAbout {
     /// The design's name.
     pub design: String,
-    /// The design file format the `timeline.add` steps hold features in.
+    /// The design file format the `timeline.add` steps hold features in. Replaying the script runs
+    /// the format steps from it to the replaying build's on each of them (#34235).
     pub format: String,
+    /// The pending format changes that format has, as a design file's `format_pending` lists them;
+    /// left out when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub format_pending: Vec<String>,
     /// How to replay the script.
     pub replay: String,
     /// The version of SolidCraft that wrote it.

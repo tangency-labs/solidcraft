@@ -136,6 +136,49 @@ fn a_kernel_failure_leaves_its_own_words_to_take() {
     assert_eq!(take_failure_detail(), None);
 }
 
+/// solidcraft#29646: a call that types a kernel error into a bare status itself and keeps its
+/// words leaves them to take, as a call failing with the kernel's error does. Words a call kept
+/// are not its detail when it refuses with something else, or with a status typed from another
+/// kernel error last; nor are they a later call's.
+#[test]
+fn a_bare_status_typed_inside_a_call_leaves_the_words_it_kept() {
+    all_fixes();
+    drop(take_failure_detail());
+    let kernel = SolidError::sm_err("the routine");
+    let words = kernel.to_string();
+    let r: Result<Result<()>> = run("keeps", move |_| {
+        keep_words(&kernel);
+        Ok(Err(status(kernel)))
+    });
+    assert!(r.unwrap().unwrap_err().is_generic_kernel_failure());
+    assert_eq!(take_failure_detail(), Some(words));
+
+    // kept, then given up for a refusal of the call's own
+    let r: Result<Result<()>> = run("refuses otherwise", |_| {
+        let kernel = SolidError::sm_err("the routine");
+        keep_words(&kernel);
+        drop(status(kernel));
+        Ok(Err(Error::NoRoom))
+    });
+    assert_eq!(r.unwrap(), Err(Error::NoRoom));
+    assert_eq!(take_failure_detail(), None);
+
+    // kept for one kernel error, the status typed from another
+    let r: Result<Result<()>> = run("another", |_| {
+        keep_words(&SolidError::sm_err("the routine"));
+        Ok(Err(status(SolidError::sm_err("another routine"))))
+    });
+    assert!(r.unwrap().unwrap_err().is_generic_kernel_failure());
+    assert_eq!(take_failure_detail(), None);
+
+    // not kept: the bare status alone, as before
+    let r: Result<Result<()>> = run("bare", |_| {
+        Ok(Err(status(SolidError::sm_err("the routine"))))
+    });
+    assert!(r.unwrap().unwrap_err().is_generic_kernel_failure());
+    assert_eq!(take_failure_detail(), None);
+}
+
 /// A call that fails with a kernel error has the kernel's code: its kind's number and its
 /// operation, on the call; taken once, like the kernel's words.
 #[test]
@@ -938,6 +981,114 @@ fn a_boolean_out_of_fuel_is_refused_and_one_within_it_builds() {
         ),
         "{r:?}"
     );
+}
+
+/// #30917: `fuel::counting` measures the fuel spent by finished (and limited) ops calls on this
+/// thread, while leaving ordinary unlimited calls outside the scope without a counter on their
+/// normal parallel path.
+#[test]
+fn counting_reports_fuel_spent_by_finished_and_limited_calls() {
+    all_fixes();
+
+    // Outside `counting`, an unlimited call attaches no cancel/poll token.
+    assert_eq!(run("unlimited check", |k| Ok(k.cancel.is_none())), Ok(true));
+
+    let poll_n = |n: usize| {
+        run("polls n times", |k| {
+            for _ in 0..n {
+                k.check_cancelled("session::tests::poll_n")?;
+            }
+            Ok(())
+        })
+    };
+
+    // Single call, multiple calls, and nested scopes.
+    let (res, spent) = crate::fuel::counting(|| poll_n(5));
+    assert_eq!(res, Ok(()));
+    assert_eq!(spent, 5);
+
+    let (inner_spent, outer_spent) = crate::fuel::counting(|| {
+        poll_n(5).unwrap();
+        let ((), inner) = crate::fuel::counting(|| {
+            poll_n(3).unwrap();
+        });
+        poll_n(2).unwrap();
+        inner
+    });
+    assert_eq!(inner_spent, 3);
+    assert_eq!(outer_spent, 10);
+
+    // `map_parallel` runs serially inside `counting` so every item's polls are counted.
+    let (mapped, mapped_spent) =
+        crate::fuel::counting(|| map_parallel(vec![2, 3, 4], |n| poll_n(n).map(|()| n)));
+    assert_eq!(mapped, Ok(vec![2, 3, 4]));
+    assert_eq!(mapped_spent, 9);
+
+    // An active `Fuel::Limit` inside `counting` still enforces the limit and reports the fuel
+    // spent both when it finishes and when it runs out.
+    let (ok_lim, ok_spent) =
+        crate::fuel::counting(|| crate::fuel::within(crate::fuel::Fuel::Limit(5), || poll_n(5)));
+    assert_eq!(ok_lim, Ok(()));
+    assert_eq!(ok_spent, 5);
+
+    let (over_lim, over_spent) =
+        crate::fuel::counting(|| crate::fuel::within(crate::fuel::Fuel::Limit(4), || poll_n(5)));
+    assert_eq!(
+        over_lim,
+        Err(Error::OutOfFuel {
+            op: "polls n times",
+            spent: 5,
+            limit: 4,
+        })
+    );
+    assert_eq!(over_spent, 5);
+
+    // Real boolean: the count reported by `counting` is deterministic and matches the exact
+    // `Fuel::Limit` boundary (passes at `spent`, stops with `OutOfFuel` at `spent - 1`).
+    let pair = || {
+        (
+            make_box([0.0; 3], [2.0; 3]).unwrap(),
+            make_box([1.0; 3], [2.0; 3]).unwrap(),
+        )
+    };
+    let (a, b) = pair();
+    let (built, spent) =
+        crate::fuel::counting(|| crate::boolean::boolean(a, b, crate::BooleanOp::Union));
+    let built = built.unwrap().expect("union of overlapping cubes");
+    assert!((built.volume(1e-10).unwrap() - 15.0).abs() < 1e-8);
+    assert!(spent > 0, "boolean must spend fuel");
+
+    let (a, b) = pair();
+    let (built2, spent2) =
+        crate::fuel::counting(|| crate::boolean::boolean(a, b, crate::BooleanOp::Union));
+    assert!(built2.unwrap().is_some());
+    assert_eq!(spent2, spent, "counted fuel must be deterministic");
+
+    let (a, b) = pair();
+    let at_limit = crate::fuel::within(crate::fuel::Fuel::Limit(spent), || {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Union)
+    });
+    assert!(
+        at_limit.unwrap().is_some(),
+        "boolean must finish at exact measured limit {spent}"
+    );
+
+    let (a, b) = pair();
+    let below_limit = crate::fuel::within(crate::fuel::Fuel::Limit(spent - 1), || {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Union)
+    });
+    assert_eq!(
+        below_limit.err(),
+        Some(Error::OutOfFuel {
+            op: "SmApiBoolean",
+            spent,
+            limit: spent - 1,
+        })
+    );
+
+    // Outside `counting` again (and after a panic inside it), unlimited calls carry no counter.
+    let _ = catch_unwind(|| crate::fuel::counting(|| panic!("boom")));
+    assert_eq!(run("unlimited after", |k| Ok(k.cancel.is_none())), Ok(true));
 }
 
 /// Runs `f` on another thread and gives its answer: a failure here rather than a test that hangs

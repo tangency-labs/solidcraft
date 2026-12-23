@@ -84,6 +84,58 @@ fn the_example_cube_is_a_closed_solid_record_of_its_volume() {
 }
 
 #[test]
+fn cadir_lines_held_from_1_km_are_reanchored_before_pcurves_are_built() {
+    use cadmpeg_ir::geometry::analytic::LineCurve;
+    use cadmpeg_ir::geometry::{CurveGeometry, SolvedCurveGeometry};
+    use cadmpeg_ir::topology::EdgeCarrier;
+    // With the producer's interval on the carrier, and with none (taken from the vertices).
+    for given in [Some([1e6, 1e6 + 10.0]), None] {
+        let mut ir = cube();
+        for i in 0..ir.geometry.edges.len() {
+            let edge = ir.geometry.edges[i].clone();
+            let point = |id: &cadmpeg_ir::ids::VertexId| {
+                let vertex = ir.geometry.vertices.iter().find(|v| &v.id == id).unwrap();
+                ir.geometry
+                    .points
+                    .iter()
+                    .find(|p| p.id == vertex.point)
+                    .unwrap()
+                    .position()
+                    .get()
+            };
+            let (p, q) = (point(edge.start().unwrap()), point(edge.end().unwrap()));
+            let (dx, dy, dz) = (q.x - p.x, q.y - p.y, q.z - p.z);
+            let length = (dx * dx + dy * dy + dz * dz).sqrt();
+            let d = Vector3::new(dx / length, dy / length, dz / length);
+            let far = Point3::new(p.x - 1e6 * d.x, p.y - 1e6 * d.y, p.z - 1e6 * d.z);
+            let id = edge.carrier.curve().unwrap().clone();
+            let curve = ir.geometry.curves.iter_mut().find(|c| c.id == id).unwrap();
+            curve.geometry = CurveGeometry::Solved(SolvedCurveGeometry::Line(
+                LineCurve::try_new(far, d).unwrap(),
+            ));
+            ir.geometry.edges[i].carrier = EdgeCarrier::new(Some(id), given).unwrap();
+        }
+        ir.finalize();
+        let solid = one(&ir);
+        for e in &solid.brep.edges {
+            assert_eq!(
+                e.interval[0], 0.0,
+                "held from its start ({given:?}): {:?}",
+                e.interval
+            );
+            assert!(
+                (e.interval[1] - 10.0).abs() < 1e-9,
+                "{given:?}: {:?}",
+                e.interval
+            );
+        }
+        solidcore_ops::record_check::validate(&solid.brep).unwrap();
+        solidcore_ops::record_check::agreement(&solid.brep).unwrap();
+        assert!((volume(&solid) - 1000.0).abs() < 1e-6);
+    }
+}
+
+#[test]
 fn an_edge_whose_vertices_are_written_the_other_way_round_is_turned_and_noted() {
     let mut ir = cube();
     let ends = ir
@@ -1802,6 +1854,99 @@ fn a_solid_refused_for_several_faces_leaves_them_all_out_in_one_read() {
         left[0].contains("face #0") && left[0].contains("face #1"),
         "{left:?}"
     );
+}
+
+/// The unit cube with ten more faces in its shell, each on a cylinder with one circle for its only
+/// bound: a cylinder has no pole for such a face to end at, so none can be read. The refusal names
+/// them all, so one read again leaves the ten out and brings in the cube's six; named one at a
+/// time, they were more than the reads made and the whole body was refused.
+#[test]
+fn many_faces_with_one_bound_on_a_cylinder_are_left_out_together() {
+    use cadmpeg_ir::geometry::analytic::{CircleCurve, CylinderSurface};
+    use cadmpeg_ir::geometry::{Curve, CurveGeometry, SolvedCurveGeometry, Surface};
+    use cadmpeg_ir::topology::{
+        Coedge, Edge, EdgeCarrier, EdgeEnds, FaceLoops, Loop, LoopBoundary, LoopRing, Point, Vertex,
+    };
+    let mut ir = cube();
+    let shell = ir.geometry.faces.first().unwrap().shell.clone();
+    let (z, x) = (Vector3::new(0.0, 0.0, 1.0), Vector3::new(1.0, 0.0, 0.0));
+    for k in 0..10 {
+        let centre = Point3::new(10.0 * (k as f64 + 1.0), 0.0, 0.0);
+        let at = Point3::new(centre.x + 2.0, 0.0, 0.0);
+        ir.geometry.points.push(Point::new(
+            tid("point", k),
+            cadmpeg_ir::units::FinitePoint3::new(at).unwrap(),
+            None,
+        ));
+        ir.geometry.vertices.push(Vertex {
+            id: tid("vertex", k),
+            point: tid("point", k),
+            tolerance: None,
+        });
+        ir.geometry.curves.push(Curve {
+            id: tid("curve", k),
+            geometry: CurveGeometry::Solved(SolvedCurveGeometry::Circle(
+                CircleCurve::try_new(centre, z, x, 2.0).unwrap(),
+            )),
+            parameter_range: None,
+            source_object: None,
+        });
+        ir.geometry.edges.push(Edge {
+            id: tid("edge", k),
+            carrier: EdgeCarrier::new(Some(tid("curve", k)), Some([0.0, std::f64::consts::TAU]))
+                .unwrap(),
+            ends: Some(EdgeEnds {
+                start: tid("vertex", k),
+                end: tid("vertex", k),
+            }),
+            tolerance: None,
+        });
+        ir.geometry.surfaces.push(Surface {
+            id: tid("surface", k),
+            geometry: SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cylinder(
+                CylinderSurface::try_new(centre, z, x, 2.0).unwrap(),
+            )),
+            source_object: None,
+        });
+        ir.geometry.coedges.push(Coedge {
+            id: tid("coedge", k),
+            owner_loop: tid("loop", k),
+            edge: tid("edge", k),
+            radial_next: tid("coedge", k),
+            sense: Sense::Forward,
+            pcurves: Vec::new(),
+            use_curve: None,
+        });
+        ir.geometry.loops.push(Loop {
+            id: tid("loop", k),
+            face: tid("face", k),
+            boundary: LoopBoundary::Ring(
+                LoopRing::new(vec![tid("coedge", k)], Vec::new()).unwrap(),
+            ),
+        });
+        ir.geometry.faces.push(Face {
+            id: tid("face", k),
+            shell: shell.clone(),
+            surface: tid("surface", k),
+            sense: Sense::Forward,
+            loops: FaceLoops::unspecified(vec![tid("loop", k)]),
+            name: None,
+            color: None,
+            tolerance: None,
+        });
+    }
+    ir.finalize();
+    let bodies = read_bodies(&ir, None);
+    assert!(bodies.failures.is_empty(), "{:?}", bodies.failures);
+    let s = &bodies.read[0].solid;
+    assert_eq!(s.brep.faces.len(), 6, "{:?}", s.notes);
+    let left: Vec<&String> = s
+        .notes
+        .iter()
+        .filter(|n| n.starts_with("left out: "))
+        .collect();
+    assert_eq!(left.len(), 1, "one read left all ten out: {:?}", s.notes);
+    assert!(left[0].contains("(10 such faces: "), "{left:?}");
 }
 
 /// A refusal that names its face by the face's id in the model (as this reader names a face it

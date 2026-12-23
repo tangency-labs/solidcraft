@@ -24,6 +24,7 @@ mod kernel_compare;
 mod kernel_corpus;
 mod kernel_coupling;
 mod kernel_ladder;
+mod kernel_modules;
 mod kernel_perf;
 mod kernel_stub;
 mod known_failing;
@@ -73,6 +74,8 @@ commands:
                   xtask/kernel-coupling.txt);
                   `layers --kernel-coupling-shrink` lowers that file's lines to today's counts,
                   `layers --kernel-coupling-print` prints today's coupling in its format
+                  and no app crate names a kernel module inside an open maths crate
+                  (solidcore_nurbs::tspline: through solidcraft_kernel::tspline; xtask/src/kernel_modules.rs)
   shared          check that each shared crate (layers' Shared class) has workspace lints, a licence,
                   a README and no includes from outside its directory, then build and test it in a
                   scratch workspace holding only it and the shared crates it uses
@@ -87,8 +90,9 @@ commands:
                   check that the plugin guide's examples (docs/book/plugin-examples) match the guide
                   and build them for wasm32-unknown-unknown; --run also wraps each as a component
                   and runs solidcraft-cli plugin test --require-cases on its package
-  plugin-ui       write crates/ui-kit/plugin-ui/ (the plugin UI schema, author types, panel! macro
-                  and reference page) from the UI kit's plugin controls
+  plugin-ui       write crates/ui-kit/plugin-ui/ (the plugin UI schema and control list) from the
+                  UI kit's #[plugin] functions
+  viewport-controls  audit viewport cases against registered commands and list coverage gaps
   features        list SolidCraft's commands by area in docs/features.md (from the registry)
   python          the Python client's generated bindings in python/src/solidcraft/_generated/ [--cli PATH] [--out DIR]
   typescript      the TypeScript client's generated bindings in typescript/src/generated/ [--cli PATH] [--out DIR]
@@ -215,8 +219,10 @@ commands:
                   app's composition roots (solidcraft, solidcraft-cli) into solidcore's side (a
                   solidcore crate but cad-values and, until its schema moves, solidcore-record;
                   solidcore's adapter crates), each with its chain; with none left, cargo check of
-                  the roots' `--no-default-features --features kernel-stub` build. Fails until
-                  that build compiles. Not run in CI
+                  the roots' `--no-default-features --features kernel-stub` build; and the same
+                  edges in the tests (dev-dependencies included) of the crates between the roots
+                  and the router, built without their defaults. Fails until that build compiles. Not
+                  run in CI
   mesh-decisions  check that model decisions in crates/doc, crates/engine and crates/kernel-solidcore use exact
                   geometry: fails on a function outside display, export, previews and mesh bodies
                   that uses a mesh and xtask/mesh-decisions/ does not list, and on a listed one
@@ -310,6 +316,7 @@ fn main() -> ExitCode {
         Some("icons") => icons::run(&root()),
         Some("app-icons") => app_icons::run(&root()),
         Some("document-icons") => document_icons::run(&root()),
+        Some("viewport-controls") => ui_modules::viewport_controls(&root()),
         Some("features") => features::run(&root()),
         Some("python") => python::run(&root(), &rest),
         Some("typescript") => typescript::run(&root(), &rest),
@@ -424,7 +431,7 @@ fn root_from(runtime: Option<OsString>, compiled: &Path) -> PathBuf {
     here.parent().map(Path::to_path_buf).unwrap_or(here)
 }
 
-/// The plugin UI files come from the kit's `plugin_ui::CONTROLS`; its staleness test writes them
+/// The plugin UI files come from the kit's `#[plugin]` functions (`plugin_ui::KIT`); its staleness test writes them
 /// when `SOLIDCRAFT_WRITE_PLUGIN_UI` is set, so the generator and the check are one piece of code.
 fn cmd_plugin_ui() -> Result<(), String> {
     let mut c = cargo();
@@ -545,6 +552,8 @@ fn cmd_layers(base: Option<&str>) -> Result<(), String> {
     let coupling = kernel_coupling::measure(&crates, &solidcore_paths::counts(&kernel_coupling::without_boundary(&all)));
     violations.extend(kernel_coupling_verdict(&coupling, &all, base)?);
     violations.extend(kernel_coupling::renamed(&meta, &root()));
+    // Kernel modules inside the open maths crates (the T-spline module): only through the router.
+    violations.extend(kernel_modules::check(&solidcore_paths::scan(&root(), &kernel_modules::idents(), &[])?));
     println!();
     if violations.is_empty() {
         println!("OK: {} crates, no layering or solidcore seam violations.", crates.len());

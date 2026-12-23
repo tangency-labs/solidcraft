@@ -2,8 +2,8 @@ use serde_json::Value;
 use solidcraft_derive::json;
 
 use super::{
-    FairParams, OffsetParams, PatchParams, PatchResult, ReverseNormalParams, StitchParams, SurfaceExtendParams, SurfaceLoftParams, SurfaceTrimParams,
-    ThickenParams, UnstitchParams, UntrimParams,
+    FairParams, OffsetParams, PatchParams, PatchResult, ReverseNormalParams, SolidLoftParams, StitchParams, SurfaceExtendParams, SurfaceLoftParams,
+    SurfaceTrimParams, ThickenParams, UnstitchParams, UntrimParams,
 };
 use crate::Session;
 use crate::schema::features::FeatureResult;
@@ -78,7 +78,7 @@ fn schemas_and_the_key_check_agree() {
         keys.sort_unstable();
         keys
     };
-    assert_keys(input_schema_for::<StitchParams>(), &with(&["allow_open", "bodies", "tolerance"]));
+    assert_keys(input_schema_for::<StitchParams>(), &with(&["allow_open", "bodies", "body_features", "tolerance"]));
     assert_keys(
         input_schema_for::<PatchParams>(),
         &["body", "body_name", "body_names", "continuity", "crown", "edges", "name", "participants", "points", "profiles", "profiles_3d", "sketch"],
@@ -90,17 +90,19 @@ fn schemas_and_the_key_check_agree() {
         &with(&[
             "all_bodies_touched",
             "bodies",
+            "body_features",
             "component_name",
             "keep_removed",
             "new_component",
             "operation",
             "symmetric",
+            "target_features",
             "targets",
             "thickness",
             "touching",
         ]),
     );
-    assert_keys(input_schema_for::<OffsetParams>(), &with(&["body", "chain", "distance", "faces", "stays_surface", "tolerance"]));
+    assert_keys(input_schema_for::<OffsetParams>(), &with(&["body", "chain", "corners", "distance", "faces", "stays_surface", "tolerance"]));
     assert_keys(input_schema_for::<UntrimParams>(), &with(&["face", "holes", "in_place", "outer"]));
     assert_keys(input_schema_for::<FairParams>(), &with(&["body", "faces", "iterations", "keep_edges", "strength", "tolerance"]));
 }
@@ -232,7 +234,7 @@ fn the_contracts_refuse_what_the_handlers_ignore() {
         (cube, "surface.offset", json!({"faces": [[5, 5, 10]], "distance": 1, "body": 5}), "body"),
         (cube, "surface.offset", json!({"faces": [[5, 5, 10]], "distance": 1, "chain": "yes"}), "chain"),
         (cube, "surface.offset", json!({"faces": [[5, 5, 10]], "distance": 1, "tolerance": true}), "tolerance"),
-        (plate, "surface.untrim", json!({"face": plate_top(), "outer": "yes"}), "outer"),
+        (plate, "surface.untrim", json!({"face": plate_top(), "outer": 1}), "outer"),
         (plate, "surface.untrim", json!({"face": plate_top(), "in_place": 1}), "in_place"),
         (shell, "surface.fair", fair(json!({"strength": "0.5"})), "strength"),
         (shell, "surface.fair", fair(json!({"iterations": "3"})), "iterations"),
@@ -244,6 +246,18 @@ fn the_contracts_refuse_what_the_handlers_ignore() {
         assert!(warned["param_warnings"].to_string().contains(key), "{warned}");
         let error = fixture(ParamCheck::Strict).execute(id, &p).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(error.contains(&format!("`{key}`")), "{id} {p}: {error}");
+    }
+}
+
+/// #34053: a string `outer` is a mode since `"full"`, so one that names no mode (`"yes"`, which
+/// was read as left out before) is refused whatever the check, the reply naming `outer`, rather
+/// than read as `false` (a typo of `"full"` would quietly keep the outer boundary).
+#[test]
+fn an_outer_string_that_is_no_mode_is_refused() {
+    let p = json!({"face": plate_top(), "outer": "yes"});
+    for check in ParamCheck::ALL {
+        let error = plate(check).execute("surface.untrim", &p).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(error.contains("`outer`"), "{check:?}: {error}");
     }
 }
 
@@ -282,6 +296,9 @@ fn the_schemas_take_what_the_handlers_take() {
             json!({"face": plate_top(), "holes": "all"}),
             json!({"face": plate_top(), "holes": null}),
             json!({"face": plate_top(), "holes": [[22, 10, 2]], "body_name": "Two"}),
+            json!({"face": plate_top(), "outer": "full"}),
+            json!({"face": plate_top(), "outer": true}),
+            json!({"face": plate_top(), "outer": "whole"}),
             json!({"face": {"body": "Plate", "point": [5, 5, 2], "note": "top"}}),
             json!({"face": plate_top(), "holes": "All"}),
             json!({"face": plate_top(), "holes": [[22, 10]]}),
@@ -366,7 +383,21 @@ fn assert_sheet_keeps_todays_errors(id: &str, calls: &[Value]) {
 fn surface_extend_and_trim_contracts_and_replies() {
     assert_keys(
         input_schema_for::<SurfaceExtendParams>(),
-        &["angle", "body", "body_name", "body_names", "distance", "edges", "mode", "name", "neighbours", "participants", "stays_surface", "up_to"],
+        &[
+            "angle",
+            "body",
+            "body_name",
+            "body_names",
+            "distance",
+            "edges",
+            "extend_target",
+            "mode",
+            "name",
+            "neighbours",
+            "participants",
+            "stays_surface",
+            "up_to",
+        ],
     );
     assert_keys(
         input_schema_for::<SurfaceTrimParams>(),
@@ -378,6 +409,29 @@ fn surface_extend_and_trim_contracts_and_replies() {
         let params = json!({"body": "Sheet", "tool": tool, "keep": [2, 1, 0]});
         assert!(conforms(trim_schema, trim_schema, &params), "{params}");
     }
+    // Two faces extended at each other: `up_to` is the word `each_other`, with two edges.
+    let extend_schema = input_schema_for::<SurfaceExtendParams>();
+    let extend_schema = extend_schema.as_value();
+    let params = json!({"body": "Sheet", "edges": [[22, 20, 1], [20, 24, 1]], "up_to": "each_other"});
+    assert!(conforms(extend_schema, extend_schema, &params), "{params}");
+    // `conforms` reads no `const`, so the words `up_to` takes are read from the schema itself:
+    // its alternatives' consts are the two words, and no other.
+    fn up_to_words(node: &Value) -> Option<Vec<String>> {
+        match node {
+            Value::Object(m) => {
+                if let Some(Value::Array(alts)) = m.get("anyOf") {
+                    let words: Vec<String> = alts.iter().filter_map(|a| a.get("const").and_then(Value::as_str)).map(str::to_string).collect();
+                    if words.iter().any(|w| w == "bounds") {
+                        return Some(words);
+                    }
+                }
+                m.values().find_map(up_to_words)
+            }
+            Value::Array(a) => a.iter().find_map(up_to_words),
+            _ => None,
+        }
+    }
+    assert_eq!(up_to_words(extend_schema), Some(vec!["bounds".to_string(), "each_other".to_string()]));
     assert_strict_keeps_todays_errors(&[
         ("surface.extend", json!({})),
         ("surface.extend", json!({"body": 3})),
@@ -395,6 +449,8 @@ fn surface_extend_and_trim_contracts_and_replies() {
             json!({"body": "Sheet", "edges": [[10, 5, 0]], "distance": 5, "mode": "wavy"}),
             json!({"body": "Sheet", "edges": [[10, 5, 0]], "up_to": {"body": 3}}),
             json!({"body": "Sheet", "edges": [[10, 5, 0]], "up_to": "bounds", "mode": "tangent"}),
+            json!({"body": "Sheet", "edges": [[10, 5, 0]], "up_to": "each_other"}),
+            json!({"body": "Sheet", "edges": [[10, 5, 0], [5, 10, 0]], "up_to": "each_other", "mode": "law"}),
             json!({"body": "Sheet", "edges": [[10, 5, 0]], "distance": 5, "angle": "10 deg"}),
             json!({"body": "Sheet", "edges": [[10, 5, 0]], "distance": 5, "mode": "law", "angle": "5 mm"}),
         ],
@@ -491,6 +547,7 @@ fn surface_loft_contract_and_reply() {
         &[
             "body_name",
             "body_names",
+            "centerline",
             "connectors",
             "continuity",
             "crown",
@@ -501,6 +558,7 @@ fn surface_loft_contract_and_reply() {
             "rail_fit",
             "rails",
             "sampled_ends",
+            "sampled_sections",
             "sections",
             "stays_surface",
         ],
@@ -590,6 +648,207 @@ fn surface_loft_checks_its_keys() {
     // A good call has nothing to warn about.
     let r = two_lines(ParamCheck::Warn).execute("surface.loft", &loft(json!({}))).unwrap_or_else(|e| panic!("{e}"));
     assert!(r.get("param_warnings").is_none(), "{r}");
+}
+
+/// Two circular sections 40 mm apart, an apex and an arc through the two rims.
+fn circles_for_loft(level: ParamCheck) -> Session {
+    let top = json!({"origin": [0, 0, 40], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    session(
+        level,
+        &[
+            ("sketch.create", json!({"name": "Base", "plane": "XY"})),
+            ("sketch.circle.center", json!({"center": [0, 0], "radius": 10, "id": "c"})),
+            ("sketch.finish", json!({})),
+            ("sketch.create", json!({"name": "Top", "plane": top})),
+            ("sketch.circle.center", json!({"center": [0, 0], "radius": 10, "id": "c"})),
+            ("sketch.finish", json!({})),
+            ("sketch.create", json!({"name": "Tip", "plane": top})),
+            ("sketch.point", json!({"point": [0, 0], "id": "apex"})),
+            ("sketch.finish", json!({})),
+            ("sketch.create", json!({"name": "Rail", "plane": "XZ"})),
+            ("sketch.arc.three_point", json!({"start": [10, 0], "end": [10, -40], "through": [15, -20], "id": "arc"})),
+            ("sketch.finish", json!({})),
+        ],
+    )
+}
+
+fn solid_loft(extra: Value) -> Value {
+    let mut p = json!({"sections": [{"sketch": "Base"}, {"sketch": "Top"}]});
+    p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    p
+}
+
+#[test]
+fn solid_loft_contract_describes_sections_guides_and_operations() {
+    assert_keys(
+        input_schema_for::<SolidLoftParams>(),
+        &[
+            "all_bodies_touched",
+            "body",
+            "body_name",
+            "body_names",
+            "centerline",
+            "component_name",
+            "connectors",
+            "continuity",
+            "exact_regions",
+            "face_body",
+            "keep_removed",
+            "leave",
+            "name",
+            "new_component",
+            "operation",
+            "participants",
+            "rail_fit",
+            "rails",
+            "sections",
+            "targets",
+            "touching",
+        ],
+    );
+    let schema = input_schema_for::<SolidLoftParams>();
+    let schema = schema.as_value();
+    assert!(!conforms(schema, schema, &json!({})));
+    for p in [
+        solid_loft(json!({"sections": [{"sketch": 1, "profiles": "all"}, {"sketch": "Tip", "point": "apex", "tip": "Tangent"}]})),
+        solid_loft(json!({"sections": [{"face": {"x": 0, "y": 2, "z": 4}, "body": "Box"}, {"sketch": "Top", "profiles": [0]}]})),
+        solid_loft(json!({"sections": vec![json!({"sketch": "A"}); 50]})),
+        solid_loft(json!({"rails": [{"sketch": 3, "curves": ["a", {"sketch": "End", "curve": "b"}]}], "rail_fit": "stretch"})),
+        solid_loft(json!({"centerline": {"sketch": "Path", "curves": ["l1", "a1"]}})),
+        solid_loft(json!({"centerline": {"sketch": 4, "curves": "a1"}})),
+        solid_loft(json!({"connectors": [[{"curve": "c", "at": 0}, {"curve": "c", "at": 1}]], "leave": [null, {"angle": 35, "strength": 1.5}]})),
+        solid_loft(json!({"continuity": ["G1", "g3"], "leave": null, "connectors": null, "rails": null, "centerline": null})),
+        solid_loft(json!({"operation": "join", "touching": "one_body", "all_bodies_touched": true})),
+        solid_loft(json!({"operation": "subtract", "targets": "Pin", "keep_removed": true, "participants": ["Pin"]})),
+        solid_loft(json!({"operation": "intersect", "targets": ["Pin"], "body_names": "Stem"})),
+    ] {
+        assert!(conforms(schema, schema, &p), "{p}");
+        assert!(crate::schema::issues("solid.loft", &p).is_empty(), "{p}");
+    }
+    for p in [
+        solid_loft(json!({"sections": [{"sketch": "Base", "point": 5}, {"sketch": "Top"}]})),
+        solid_loft(json!({"sections": [{"sketch": "Base", "profiles": [0], "point": "apex"}, {"sketch": "Top"}]})),
+        solid_loft(json!({"sections": [{"face": [1, 2, 3], "boddy": "Pin"}, {"sketch": "Top"}]})),
+        solid_loft(json!({"centerline": {"sketch": "Path", "curves": [{"sketch": 4, "curve": "a1"}]}})),
+        solid_loft(json!({"continuity": null})),
+    ] {
+        assert!(!conforms(schema, schema, &p), "{p}");
+        assert!(!crate::schema::issues("solid.loft", &p).is_empty(), "{p}");
+    }
+}
+
+#[test]
+fn solid_loft_replies_match_the_feature_schema_without_warnings() {
+    let schema = output_schema_for::<FeatureResult>();
+    let schema = schema.as_value();
+    let mut s = circles_for_loft(ParamCheck::Warn);
+    for p in [
+        solid_loft(json!({"sections": [{"sketch": "Base", "profiles": [0]}, {"sketch": "Top"}], "exact_regions": true, "body_name": "Barrel"})),
+        solid_loft(json!({"rails": [{"sketch": "Rail", "curves": "arc"}], "rail_fit": "scale", "body_name": "Drum"})),
+        solid_loft(json!({"sections": [{"sketch": "Base"}, {"sketch": "Tip", "point": "apex", "tip": "Pointed"}], "body_name": "Cone"})),
+        solid_loft(json!({"operation": "new_component", "component_name": "Sleeve", "body_name": "Tube"})),
+    ] {
+        let reply = s.execute("solid.loft", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        assert!(reply.get("param_warnings").is_none(), "{reply}");
+        assert!(conforms(schema, schema, &reply), "{reply}");
+        assert_eq!(reply["created_bodies"], json!([p["body_name"]]));
+        assert_eq!(reply.get("component").is_some(), p["operation"] == "new_component");
+    }
+
+    let mut boxes = cube(ParamCheck::Warn);
+    boxes.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 20], "body_name": "Lid"})).unwrap();
+    let p = json!({"sections": [{"face": [5, 5, 10]}, {"face": [5, 5, 20], "body": "Lid"}], "body_name": "Neck"});
+    let reply = boxes.execute("solid.loft", &p).unwrap();
+    assert!(reply.get("param_warnings").is_none(), "{reply}");
+    assert!(conforms(schema, schema, &reply), "{reply}");
+    assert_eq!(reply["created_bodies"], json!(["Neck"]));
+}
+
+#[test]
+fn solid_loft_keeps_the_handlers_errors() {
+    let calls = [
+        json!({}),
+        json!({"sections": null}),
+        json!({"sections": [{"sketch": "Base"}]}),
+        json!({"sections": vec![json!({"sketch": "Base"}); 51]}),
+        json!({"sections": [{"sketch": true}, {"sketch": "Top"}]}),
+        json!({"sections": [{"sketch": "Base", "profiles": "some"}, {"sketch": "Top"}]}),
+        json!({"sections": [{"sketch": "Base", "face": [0, 0, 0]}, {"sketch": "Top"}]}),
+        json!({"sections": [{"face": 5}, {"sketch": "Top"}]}),
+        json!({"sections": [{"face": [0, 0, 0], "body": 1}, {"sketch": "Top"}]}),
+        json!({"sections": [{"sketch": "Base", "tip": "pointed"}, {"sketch": "Top"}]}),
+        json!({"sections": [{"sketch": "Base"}, {"sketch": "Tip", "point": "apex", "tip": "sharp"}]}),
+        solid_loft(json!({"centerline": 5})),
+        solid_loft(json!({"centerline": {"curves": "arc"}})),
+        solid_loft(json!({"centerline": {"sketch": false, "curves": "arc"}})),
+        solid_loft(json!({"centerline": {"sketch": "Rail", "curves": []}})),
+        solid_loft(json!({"centerline": {"sketch": "Rail", "curves": vec!["a"; 1001]}})),
+        solid_loft(json!({"rails": [{"curves": "arc"}]})),
+        solid_loft(json!({"rail_fit": "other"})),
+        solid_loft(json!({"leave": [null, {"strength": 3}]})),
+        solid_loft(json!({"connectors": [[{"curve": "c", "at": -1}, {"curve": "c", "at": 1}]]})),
+        solid_loft(json!({"continuity": ["g0", "g4"]})),
+    ];
+    let mut off = circles_for_loft(ParamCheck::Off);
+    let mut strict = circles_for_loft(ParamCheck::Strict);
+    for p in calls {
+        let before = off.execute("solid.loft", &p).unwrap_err().to_string();
+        assert_eq!(strict.execute("solid.loft", &p).unwrap_err().to_string(), before, "{p}");
+        if p.get("sections").is_some() {
+            assert!(!crate::schema::issues("solid.loft", &p).is_empty(), "{p}");
+        }
+    }
+}
+
+#[test]
+fn solid_loft_checks_each_profile_id_and_rail_piece() {
+    let schema = input_schema_for::<SolidLoftParams>();
+    let schema = schema.as_value();
+    let mut off = circles_for_loft(ParamCheck::Off);
+    let mut warn = circles_for_loft(ParamCheck::Warn);
+    let mut strict = circles_for_loft(ParamCheck::Strict);
+    for (good, bad, key) in [
+        (
+            solid_loft(json!({"sections": [{"sketch": "Base", "profiles": [["c"]]}, {"sketch": "Top"}]})),
+            solid_loft(json!({"sections": [{"sketch": "Base", "profiles": [["c", 123]]}, {"sketch": "Top"}]})),
+            "profiles[0]",
+        ),
+        (
+            solid_loft(json!({"rails": [{"sketch": "Rail", "curves": [{"sketch": "Rail", "curve": "arc"}]}]})),
+            solid_loft(json!({"rails": [{"sketch": "Rail", "curves": [{"sketch": "Rail", "curve": "arc", "extra": 1}]}]})),
+            "extra",
+        ),
+    ] {
+        assert!(conforms(schema, schema, &good), "{good}");
+        assert!(!conforms(schema, schema, &bad), "{bad}");
+        strict.execute("solid.loft", &good).unwrap();
+        assert!(warn.execute("solid.loft", &good).unwrap().get("param_warnings").is_none());
+        assert!(off.execute("solid.loft", &bad).unwrap().get("param_warnings").is_none());
+        let reply = warn.execute("solid.loft", &bad).unwrap();
+        assert!(reply["param_warnings"].to_string().contains(key), "{reply}");
+        let error = strict.execute("solid.loft", &bad).unwrap_err().to_string();
+        assert!(error.contains(key), "{error}");
+    }
+}
+
+#[test]
+fn solid_loft_warns_or_refuses_unknown_keys() {
+    let mut warn = circles_for_loft(ParamCheck::Warn);
+    let mut strict = circles_for_loft(ParamCheck::Strict);
+    let schema = output_schema_for::<FeatureResult>();
+    for (p, key) in [
+        (solid_loft(json!({"rail_fitt": "stretch"})), "rail_fitt"),
+        (solid_loft(json!({"sections": [{"sketch": "Base", "profiels": [0]}, {"sketch": "Top"}]})), "profiels"),
+        (solid_loft(json!({"rails": [{"sketch": "Rail", "curves": "arc", "extra": 1}]})), "extra"),
+    ] {
+        let error = strict.execute("solid.loft", &p).unwrap_err().to_string();
+        assert!(error.contains(key), "{error}");
+        let reply = warn.execute("solid.loft", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        assert!(reply["param_warnings"].to_string().contains(key), "{reply}");
+        assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
+    }
+    let p = solid_loft(json!({"centerline": {"sketch": "Rail", "curves": "arc", "extra": 1}}));
+    assert!(strict.execute("solid.loft", &p).unwrap_err().to_string().contains("extra"));
 }
 
 /// #741: `surface.patch` describes its keys, keeps today's errors, and every form's reply fits

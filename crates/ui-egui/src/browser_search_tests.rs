@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::browser_find::{Kind, Pattern, find};
 use solidcraft_engine::doc::FeatureKind;
+use solidcraft_engine::doc::ids::ObjectId;
 
 use crate::scenario::{Harness, handle_at};
 
@@ -265,6 +266,21 @@ fn select_all_selects_what_was_found() {
     assert_eq!(h.app.tree.picked_joints, [h.app.session.doc.assembly.joints[0].id]);
 }
 
+#[test]
+fn joint_origin_browser_search_selects_the_matching_origin() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10})).unwrap();
+    h.app.run("joint.origin", json!({"face":[10,10,10],"name":"Top pivot"})).unwrap();
+    h.app.run("joint.origin", json!({"face":[10,10,0],"name":"Bottom pivot"})).unwrap();
+    search(&mut h, "top pivot");
+    assert!(handle_at("row:Top pivot").is_some());
+    assert!(handle_at("row:Bottom pivot").is_none());
+    click(&mut h, "browser:search:select-all");
+    assert_eq!(h.app.session.selection, [Sel::JointOrigin { name: "Top pivot".into() }]);
+    assert!(h.app.tree.picked_joints.is_empty());
+}
+
 /// Construction geometry is planes, axes and points: the kind list offers Construction for an axis
 /// and a point alone, and the search lists and selects each as its row does.
 #[test]
@@ -458,7 +474,8 @@ fn hide_others_is_one_undo_step() {
 #[test]
 fn f2_renames_a_group_during_a_search() {
     let mut h = assembly();
-    let group = h.app.run("browser.group", json!({"component": 0, "folder": "sketches", "items": []})).unwrap()["group"].as_u64().unwrap();
+    let group =
+        ObjectId::from_json(&h.app.run("browser.group", json!({"component": 0, "folder": "sketches", "items": []})).unwrap()["group"]).unwrap();
     let sketch = h.app.session.doc.features.iter().find(|f| f.name == "Bolt holes").map(|f| f.id).unwrap();
     h.app.run("browser.move", json!({"component": 0, "folder": "sketches", "group": group, "items": [sketch.to_string()]})).unwrap();
     h.app.run("browser.rename_group", json!({"group": group, "name": "Holes"})).unwrap();
@@ -669,6 +686,31 @@ fn ctrl_f_opens_a_bar_that_waits() {
     h.call("ui.text", json!({"text": "web"}));
     h.frames(2);
     assert_eq!(h.app.tree.search.text, "web");
+}
+
+/// On a Mac the field's hover text names Cmd+F, the key that opens the search there.
+#[test]
+fn the_search_tip_names_cmd_f_on_a_mac() {
+    let mut h = assembly();
+    h.ctx.set_os(egui::os::OperatingSystem::Mac);
+    let row = handle_at("row:Document Settings").unwrap();
+    h.call("ui.move", json!({"x": row.x, "y": row.y}));
+    h.frames(1);
+    h.call("ui.key", json!({"key": "F", "cmd": true}));
+    h.frames(2);
+    let field = handle_at("browser:search").unwrap();
+    h.call("ui.move", json!({"x": field.x, "y": field.y}));
+    h.frames(60);
+    let mut texts = Vec::new();
+    for clipped in &h.shapes {
+        crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+            if let egui::Shape::Text(text) = shape {
+                texts.push(text.galley.text().to_string());
+            }
+        });
+    }
+    let tip = texts.iter().find(|t| t.contains("by name")).unwrap_or_else(|| panic!("the search's hover text: {texts:?}"));
+    assert!(tip.ends_with("Cmd+F"), "{tip}");
 }
 
 /// Ctrl+F isn't the app's own key: a command given it before the search keeps it, saved or
@@ -958,7 +1000,8 @@ fn groups_do_not_drag_during_a_search() {
     ]});
     h.app.session.run_script(&script).unwrap();
     let mut group = |sketch: &str, name: &str| {
-        let id = h.app.run("browser.group", json!({"component": 0, "folder": "sketches", "items": []})).unwrap()["group"].as_u64().unwrap();
+        let id =
+            ObjectId::from_json(&h.app.run("browser.group", json!({"component": 0, "folder": "sketches", "items": []})).unwrap()["group"]).unwrap();
         let sketch = h.app.session.doc.features.iter().find(|f| f.name == sketch).map(|f| f.id).unwrap();
         h.app.run("browser.move", json!({"component": 0, "folder": "sketches", "group": id, "items": [sketch.to_string()]})).unwrap();
         h.app.run("browser.rename_group", json!({"group": id, "name": name})).unwrap();
@@ -1153,10 +1196,11 @@ fn canvases_appear_in_the_kind_list_filter_the_tree_and_select_all() {
     png.extend(200u32.to_be_bytes());
     png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
     let data = crate::scenario::image_file(&png);
-    let front =
-        h.app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80, "name": "Front blueprint"})).unwrap()["canvas"].as_u64().unwrap();
-    let logo =
-        h.app.run("canvas.insert", json!({"path": data, "plane": "XZ", "width": 40, "name": "Logo decal"})).unwrap()["canvas"].as_u64().unwrap();
+    let insert = |h: &mut crate::scenario::Harness, p: serde_json::Value| {
+        solidcraft_engine::doc::ids::ObjectId::from_json(&h.app.run("canvas.insert", p).unwrap()["canvas"]).unwrap()
+    };
+    let front = insert(&mut h, json!({"path": data, "plane": "XY", "width": 80, "name": "Front blueprint"}));
+    let logo = insert(&mut h, json!({"path": data, "plane": "XZ", "width": 40, "name": "Logo decal"}));
     h.frames(3);
 
     open(&mut h);

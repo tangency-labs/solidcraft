@@ -11,8 +11,8 @@
     "prefs.hover_feature_outline_help": "دون أمر قيد التشغيل، تحصل وجوه الميزة التي أنشأت الوجه تحت المؤشر على حدّ رفيع بلون إبراز منفصل، وهو نفسه لكل ميزة. عند الإيقاف يُبرز الوجه تحت المؤشر وحده كما من قبل."
   },
   "de": {
-    "prefs.hover_feature_outline": "Feature unter dem Zeiger umranden",
-    "prefs.hover_feature_outline_help": "Ohne laufenden Befehl bekommen die Flächen des Features, das die Fläche unter dem Zeiger erzeugt hat, einen feinen Umriss in einer eigenen Hervorhebungsfarbe, die für alle Features gleich ist. Wenn deaktiviert, wird wie bisher nur die Fläche unter dem Zeiger hervorgehoben."
+    "prefs.hover_feature_outline": "Merkmal unter dem Zeiger umranden",
+    "prefs.hover_feature_outline_help": "Ohne laufenden Befehl bekommen die Flächen des Merkmals, das die Fläche unter dem Zeiger erzeugt hat, einen feinen Umriss in einer eigenen Hervorhebungsfarbe, die für alle Merkmale gleich ist. Wenn deaktiviert, wird wie bisher nur die Fläche unter dem Zeiger hervorgehoben."
   },
   "he": {
     "prefs.hover_feature_outline": "הדגשת קו המתאר של הפיצ'ר מתחת לסמן",

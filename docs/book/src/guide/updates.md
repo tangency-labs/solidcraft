@@ -11,6 +11,13 @@ clicking the pill opens a small window with the new version, its release notes a
 choices. In a narrower window the pill shortens to **Update** so the document tabs keep their
 room, then to its icon alone.
 
+The release notes are written in English. When SolidCraft shows another language and the
+release has notes in that language (a release file named `release-notes.<language>.md`, for
+example `release-notes.de.md` or `release-notes.pt-BR.md`, then `release-notes.pt.md`), the
+window shows those notes instead. The check downloads that file only when the release has it.
+Otherwise the window shows the English notes, with a line saying that they are only available
+in English.
+
 - **Download** opens the file that fits your installation (see the table below) in your
   browser, or the release page when there isn't one.
 - **Skip this version** hides the pill until an even newer release comes out.
@@ -97,9 +104,12 @@ Accept: application/vnd.github+json
 X-GitHub-Api-Version: 2022-11-28
 ```
 
-**Update now** then downloads `SHA256SUMS.txt` (and its signature) and the one package from the
-release's own `github.com/tangency-labs/solidcraft/releases/download/…` links, with the same
-User-Agent. That's all: no version number, no machine or user identifier, no usage data, no cookies. GitHub
+When SolidCraft shows a language other than English and the release has notes in that language,
+the check also downloads that one notes file from the release's own
+`github.com/tangency-labs/solidcraft/releases/download/…` link, with the same User-Agent. The
+name of that file shows GitHub which language the notes are in. **Update now** then downloads
+`SHA256SUMS.txt` (and its signature) and the one package from the same kind of link, with the
+same User-Agent. That's all: no version number, no machine or user identifier, no usage data, no cookies. GitHub
 sees the request like any other visit to the API (your IP address, the time); see
 [GitHub's privacy statement](https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement).
 SolidCraft compares the answer with its own version on your computer.
@@ -162,6 +172,7 @@ and SolidCraft picks the one matching how it was installed:
 | Flatpak | `FLATPAK_ID` is set | doesn't check (see below) | `flatpak update io.tangencylabs.solidcraft` |
 | Snap from the Snap Store | `SNAP` is set | release page | `sudo snap refresh solidcraft` (snapd also refreshes by itself) |
 | Snap from a downloaded file | `SNAP_REVISION` starts with `x` | `solidcraft-linux-<arch>.snap` | `sudo snap install --dangerous ./solidcraft-linux-<arch>.snap` |
+| `.deb` from the [apt repository](getting-started.md#linux-apt-repository) | under `/usr`, dpkg knows `solidcraft`, and `/etc/apt/sources.list.d/solidcraft.list` (or `solidcraft.sources`) exists | release page | `sudo apt update && sudo apt upgrade` |
 | `.deb` | under `/usr`, dpkg knows `solidcraft` | `solidcraft-linux-<arch>.deb` | `sudo apt install ./solidcraft-linux-<arch>.deb` |
 | `.rpm` | under `/usr`, an rpm database exists | `solidcraft-linux-<arch>.rpm` | `sudo dnf install ./solidcraft-linux-<arch>.rpm` |
 | `.tar.gz` | anywhere else on Linux | `solidcraft-<version>-linux-<arch>.tar.gz` | Unpack over the old copy |

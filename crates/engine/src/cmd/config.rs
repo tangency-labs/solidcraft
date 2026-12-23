@@ -6,18 +6,22 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 use solidcraft_doc::DEFAULT_MATERIAL;
 use solidcraft_doc::config::{Column, MAX_COLUMNS, RowKey, RuleEffect, RuleTrace};
+use solidcraft_doc::ids::ObjectId;
 
 use super::CommandSpec;
 use crate::params::{bad, bool_, str_, string_list};
 use crate::schema::config::{
-    ConfigActivation, ConfigColumnParams, ConfigConfigureParams, ConfigRebuildAll, ConfigRebuildAllParams, ConfigRowEditParams, ConfigRowParams,
-    ConfigRowReply, ConfigRuleParams, ConfigTable, ConfigTableParams, ConfigTableReply, ConfigTableRow, ConfigTarget, ConfigUpdate,
-    ConfigUpdateParams, RowProblems,
+    ConfigActivateParams, ConfigActivation, ConfigActivationOutput, ConfigActivationSummary, ConfigColumnParams, ConfigConfigureParams,
+    ConfigRebuildAll, ConfigRebuildAllParams, ConfigRowEditParams, ConfigRowParams, ConfigRowReply, ConfigRowSummary, ConfigRuleParams, ConfigTable,
+    ConfigTableOutput, ConfigTableParams, ConfigTableReadParams, ConfigTableReply, ConfigTableRow, ConfigTableSummary, ConfigTarget, ConfigUpdate,
+    ConfigUpdateParams, RowProblems, RowReplyKind,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
 
 const TABLE_CONTRACT: TypedContract<ConfigTableParams> = TypedContract::new();
+const TABLE_READ_CONTRACT: TypedContract<ConfigTableReadParams> = TypedContract::new();
+const ACTIVATE_CONTRACT: TypedContract<ConfigActivateParams> = TypedContract::new();
 const ROW_CONTRACT: TypedContract<ConfigRowParams> = TypedContract::new();
 const CONFIGURE_CONTRACT: TypedContract<ConfigConfigureParams> = TypedContract::new();
 const COLUMN_CONTRACT: TypedContract<ConfigColumnParams> = TypedContract::new();
@@ -33,20 +37,20 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CONFIGURE_CONTRACT)
         .output(output_schema_for::<ConfigTableReply>)
         .params(
-        "params?: [parameter names]; features?: [feature names or ids]; joints?: [joint ids or names]; materials?: [body names]; appearances?: [body names]; folders?: [folder ids or names] (columns to add; with no rows yet, a \"Default\" row takes the current values)",
+        "params?: [parameter names]; features?: [feature names or ids]; joints?: [joint ids or names]; occurrences?: [placement ids]; materials?: [body names]; appearances?: [body names]; folders?: [folder ids or names]; welds?: [weld ids] (columns to add; with no rows yet, a \"Default\" row takes the current values)",
     ),
-    CommandSpec::new("config.table", "Display Configuration Table", crate::checked!("config.table", show))
+    CommandSpec::new("config.table", "Display Configuration Table", crate::checked!("config.table", show_table))
         .at("SOLID", "CONFIGURE")
         .icon("configuration_table")
         .noundo()
-        .contract(&TABLE_CONTRACT)
-        .output(output_schema_for::<ConfigTableReply>)
-        .params("→ columns (param:<name>, suppress:<feature>, suppress_joint:<joint>, suppress_folder:<folder>, …), rows (each with its fixed id), the active row's name and whether the design still matches it"),
+        .contract(&TABLE_READ_CONTRACT)
+        .output(output_schema_for::<ConfigTableOutput>)
+        .params("reply?: full (default, the whole table) or short (column keys, row ids and names, row_count and active row)"),
     CommandSpec::new("config.column", "Configuration Column", crate::checked!("config.column", column))
         .icon("configuration_table")
         .contract(&COLUMN_CONTRACT)
         .output(output_schema_for::<ConfigTableReply>)
-        .params("param? | feature? | joint? | material? | appearance? | folder? (target name or id); delete?: bool"),
+        .params("param? | feature? | joint? | occurrence? (id) | material? | appearance? | folder? (target name or id) | weld? (weld id); delete?: bool"),
     CommandSpec::new("config.row", "Configuration Row", crate::checked!("config.row", row))
         .icon("configuration_table")
         .contract(&ROW_EDIT_CONTRACT)
@@ -56,9 +60,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     ),
     CommandSpec::new("config.activate", "Activate Configuration", crate::checked!("config.activate", activate))
         .icon("activate")
-        .contract(&ROW_CONTRACT)
-        .output(output_schema_for::<ConfigActivation>)
-        .params("row: a row's name, or its id from config.table — sets its parameter values and suppressions; a row whose features or sketches fail is switched to and they are listed in errors, unless refuse_failures?: true"),
+        .contract(&ACTIVATE_CONTRACT)
+        .output(output_schema_for::<ConfigActivationOutput>)
+        .params("row: a row's name, or its id from config.table — sets its parameter values and suppressions; feature failures are listed in errors; refuse_failures?: true to refuse a failing row; reply?: full (default) or short (active row, row_count, errors, row diagnostics and created/changed/removed body names)"),
     CommandSpec::new("config.update_from_design", "Update Configuration from Design", crate::checked!("config.update_from_design", update_from_design))
         .icon("configuration_table")
         .contract(&UPDATE_CONTRACT)
@@ -93,26 +97,27 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("ordered typed rules, rows and active state"),
 ];
 
-fn folder_id(s: &Session, value: &Value, cmd: &str) -> Result<u64> {
-    if let Some(id) = value.as_u64() {
+fn folder_id(s: &Session, value: &Value, cmd: &str) -> Result<ObjectId> {
+    if let Some(id) = value.as_u64().map(ObjectId::numbered) {
         return s.doc.timeline_group(id).map(|_| id).ok_or_else(|| bad(cmd, format!("no timeline folder {id}")));
     }
     let Some(name) = value.as_str().filter(|n| !n.is_empty()) else {
         return Err(bad(cmd, "folder name or ID required"));
     };
-    let matches: Vec<u64> = s.doc.timeline_groups.iter().filter(|g| g.name == name).map(|g| g.id).collect();
+    let matches: Vec<ObjectId> = s.doc.timeline_groups.iter().filter(|g| g.name == name).map(|g| g.id).collect();
     match matches.as_slice() {
         [] => Err(bad(cmd, format!("no timeline folder `{name}`"))),
         [id] => Ok(*id),
         many => {
-            let ids = many.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+            let ids = many.iter().map(ObjectId::to_string).collect::<Vec<_>>().join(", ");
             Err(bad(cmd, format!("several timeline folders are named `{name}` (ids: {ids}); give the folder id")))
         }
     }
 }
 
 fn column_of(s: &Session, p: &Value, cmd: &str) -> Result<Column> {
-    const TARGETS: &[&str] = &["param", "feature", "joint", "material", "appearance", "component_appearance", "face_appearance", "folder"];
+    const TARGETS: &[&str] =
+        &["param", "feature", "joint", "occurrence", "material", "appearance", "component_appearance", "face_appearance", "folder", "weld"];
     if TARGETS.iter().filter(|k| p.get(**k).is_some()).count() != 1 {
         let named = TARGETS.iter().map(|k| format!("`{k}`")).collect::<Vec<_>>();
         let mut message = format!("give exactly one configuration target: {} or {}", named[..named.len() - 1].join(", "), named[named.len() - 1]);
@@ -195,6 +200,13 @@ fn column_of(s: &Session, p: &Value, cmd: &str) -> Result<Column> {
             return Ok(if appearance { Column::Appearance(body) } else { Column::Material(body) });
         }
     }
+    if let Some(value) = p.get("occurrence") {
+        let id = value.as_u64().ok_or_else(|| bad(cmd, "`occurrence` must be a placement id"))?;
+        if bool_(p, "delete") != Some(true) && !s.doc.occurrences.iter().any(|o| o.id == id) {
+            return Err(bad(cmd, format!("no occurrence {id}")));
+        }
+        return Ok(Column::SuppressOccurrence(id));
+    }
     if let Some(value) = p.get("joint") {
         let key = value
             .as_str()
@@ -229,6 +241,13 @@ fn column_of(s: &Session, p: &Value, cmd: &str) -> Result<Column> {
     }
     if let Some(id) = p.get("feature").and_then(Value::as_u64) {
         return s.doc.feature(id).map(|_| Column::Suppress(id)).ok_or_else(|| bad(cmd, format!("no feature {id}")));
+    }
+    if let Some(value) = p.get("weld") {
+        let id = value.as_u64().ok_or_else(|| bad(cmd, "`weld` must be a weld's id, as weld.create returned it"))?;
+        if !s.doc.welds.iter().any(|w| w.id == id) {
+            return Err(bad(cmd, format!("weld {id} does not exist")));
+        }
+        return Ok(Column::SuppressWeld(id));
     }
     let f = str_(p, "feature").ok_or_else(|| bad(cmd, "give `param` or `feature`"))?;
     feature_id(s, f, cmd).map(Column::Suppress)
@@ -297,9 +316,14 @@ fn configure(s: &mut Session, p: &Value) -> Result<Value> {
             add_column(s, c, cmd)?;
         }
     }
-    for (plural, singular) in
-        [("joints", "joint"), ("component_appearances", "component_appearance"), ("face_appearances", "face_appearance"), ("folders", "folder")]
-    {
+    for (plural, singular) in [
+        ("joints", "joint"),
+        ("occurrences", "occurrence"),
+        ("component_appearances", "component_appearance"),
+        ("face_appearances", "face_appearance"),
+        ("folders", "folder"),
+        ("welds", "weld"),
+    ] {
         if let Some(values) = p.get(plural) {
             let values = values
                 .as_array()
@@ -323,6 +347,32 @@ fn configure(s: &mut Session, p: &Value) -> Result<Value> {
 fn show(s: &mut Session, _p: &Value) -> Result<Value> {
     let table = table(s, "config.table")?;
     to_reply("config.table", ConfigTableReply { table, param_warnings: Vec::new() })
+}
+
+fn reply_kind(p: &Value, cmd: &str) -> Result<RowReplyKind> {
+    match p.get("reply") {
+        None | Some(Value::Null) => Ok(RowReplyKind::Full),
+        Some(Value::String(reply)) if reply == "full" => Ok(RowReplyKind::Full),
+        Some(Value::String(reply)) if reply == "short" => Ok(RowReplyKind::Short),
+        _ => Err(bad(cmd, "`reply` must be full or short")),
+    }
+}
+
+fn show_table(s: &mut Session, p: &Value) -> Result<Value> {
+    if reply_kind(p, "config.table")? == RowReplyKind::Full {
+        return show(s, p);
+    }
+    let t = &s.doc.configs;
+    to_reply(
+        "config.table",
+        ConfigTableSummary {
+            columns: t.columns.iter().map(|column| s.doc.config_key(column)).collect(),
+            rows: t.rows.iter().map(|row| ConfigRowSummary { id: row.id, name: row.name.clone() }).collect(),
+            row_count: t.rows.len(),
+            active: t.active.clone(),
+            param_warnings: Vec::new(),
+        },
+    )
 }
 
 fn to_reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
@@ -355,6 +405,12 @@ fn table(s: &Session, cmd: &str) -> Result<ConfigTable> {
         .iter()
         .map(|column| {
             let label = match column {
+                Column::SuppressOccurrence(id) => {
+                    format!(
+                        "Suppress Occurrence: {}",
+                        s.doc.occurrences.iter().find(|o| o.id == *id).map(|o| o.name.clone()).unwrap_or_else(|| id.to_string())
+                    )
+                }
                 Column::SuppressJoint(id) => {
                     format!("Suppress Joint: {}", s.doc.joint(*id).map(|j| j.name.clone()).unwrap_or_else(|| id.to_string()))
                 }
@@ -368,6 +424,14 @@ fn table(s: &Session, cmd: &str) -> Result<ConfigTable> {
                         solidcraft_doc::persistent_name::split_feature(&target.name).map(|(_, role)| role).unwrap_or(&target.name)
                     )
                 }
+                Column::SuppressWeld(id) => format!(
+                    "Suppress Weld: {}",
+                    s.doc
+                        .welds
+                        .iter()
+                        .find(|w| w.id == *id)
+                        .map_or_else(|| id.to_string(), |w| w.label.clone().unwrap_or_else(|| format!("W{}", w.number)))
+                ),
                 Column::SuppressFolder(id) => {
                     format!("Suppress Folder: {}", s.doc.timeline_group(*id).map(|g| g.name.clone()).unwrap_or_else(|| id.to_string()))
                 }
@@ -403,11 +467,18 @@ fn column(s: &mut Session, p: &Value) -> Result<Value> {
                 r.cells.remove(i);
             }
         }
+        // Placements have no manual suppression switch. Removing the column releases this
+        // override, while a suppressed pattern can still keep the same placement inactive.
+        if let Column::SuppressOccurrence(id) = c
+            && t.suppressed_occurrences.remove(&id)
+        {
+            s.refresh();
+        }
     } else {
         add_column(s, c, cmd)?;
     }
     if !s.doc.configs.rules.is_empty() {
-        validate_rows(s, cmd)?;
+        validate_rows(s, None, cmd)?;
     }
     show(s, p)
 }
@@ -421,8 +492,12 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
             (Some(i), s.doc.configs.rows.get(i).map(|r| r.name.clone()).unwrap_or_default())
         }
         _ => {
-            let name =
-                str_(p, "name").map(str::trim).filter(|n| !n.is_empty() && n.len() <= 128).ok_or_else(|| bad(cmd, "`name` is required"))?.to_string();
+            let given = str_(p, "name");
+            let name = given
+                .map(str::trim)
+                .filter(|n| !n.is_empty() && n.len() <= 128)
+                .ok_or_else(|| bad(cmd, crate::schema::config::row_name_refusal(given)))?
+                .to_string();
             (s.doc.configs.rows.iter().position(|r| r.name == name), name)
         }
     };
@@ -430,6 +505,20 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
         let i = idx.ok_or_else(|| bad(cmd, format!("no row `{name}`")))?;
         if s.doc.configs.rows.len() == 1 && !s.doc.configs.rules.is_empty() {
             return Err(bad(cmd, "delete rules before deleting the last configuration row"));
+        }
+        // A study that switches to this row would take a row of the same name made later.
+        let keyed: Vec<&str> =
+            s.doc.assembly.studies.iter().filter(|m| m.configs.iter().any(|k| k.config == name)).map(|m| m.name.as_str()).collect();
+        if !keyed.is_empty() {
+            return Err(bad(
+                cmd,
+                format!(
+                    "motion {} {} switch to `{name}`: change {} first",
+                    if keyed.len() == 1 { "study" } else { "studies" },
+                    keyed.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", "),
+                    if keyed.len() == 1 { "it" } else { "them" }
+                ),
+            ));
         }
         let t = &mut s.doc_mut().configs;
         let removed = t.rows.remove(i);
@@ -497,11 +586,16 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
                                     .is_some_and(|f| f.name == *k && s.doc.features.iter().filter(|other| other.name == f.name).count() == 1)
                         }
                         Column::SuppressJoint(id) => *k == format!("suppress_joint:{id}") || s.doc.joint(*id).is_some_and(|j| j.name == *k),
+                        Column::SuppressWeld(id) => *k == format!("suppress_weld:{id}"),
                         Column::SuppressFolder(id) => s
                             .doc
                             .timeline_group(*id)
                             .is_some_and(|g| g.name == *k && s.doc.timeline_groups.iter().filter(|other| other.name == g.name).count() == 1),
-                        Column::Material(_) | Column::Appearance(_) | Column::ComponentAppearance(_) | Column::FaceAppearance(_) => false,
+                        Column::SuppressOccurrence(_)
+                        | Column::Material(_)
+                        | Column::Appearance(_)
+                        | Column::ComponentAppearance(_)
+                        | Column::FaceAppearance(_) => false,
                     })
                 })
                 .ok_or_else(|| bad(cmd, format!("`{k}` is not a column (config.column adds one)")))?;
@@ -530,7 +624,10 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "configuration name already exists"));
     }
     for (column, value) in s.doc.configs.columns.iter().zip(&cells) {
-        if matches!(column, Column::Suppress(_) | Column::SuppressJoint(_) | Column::SuppressFolder(_)) {
+        if matches!(
+            column,
+            Column::Suppress(_) | Column::SuppressJoint(_) | Column::SuppressOccurrence(_) | Column::SuppressFolder(_) | Column::SuppressWeld(_)
+        ) {
             solidcraft_doc::config::suppression_cell(value).map_err(|e| bad(cmd, e.to_string()))?;
         }
     }
@@ -609,11 +706,38 @@ fn row_reply(s: &mut Session, p: &Value, id: u64, name: String, index: Option<us
     )
 }
 
-fn validate_rows(s: &Session, cmd: &str) -> Result<()> {
+#[cfg(test)]
+thread_local! {
+    /// Rows [`validate_rows`] built on this thread, for the tests of which rows a rule edit checks.
+    static ROWS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether row `id` puts the same design on the table's rules now as on the rules of `before`,
+/// the document before a rule edit: the rule edit changes nothing the row sets, so the row builds
+/// as it did. A row either document refuses is not the same.
+fn row_as_before(now: &solidcraft_doc::Document, before: &solidcraft_doc::Document, id: u64) -> bool {
+    let (mut now, mut before) = (now.clone(), before.clone());
+    if now.apply_configuration(RowKey::Id(id)).is_err() || before.apply_configuration(RowKey::Id(id)).is_err() {
+        return false;
+    }
+    // The rules themselves are what was edited; everything they set is compared.
+    before.configs.rules.clone_from(&now.configs.rules);
+    now == before
+}
+
+/// Checks that every row builds, each on a copy of the design. With `before`, the document before
+/// a rule edit, only the rows the edit changes are built ([`row_as_before`]): each row costs a
+/// rebuild of the design, and a rule edit rebuilt them all (#31847).
+fn validate_rows(s: &Session, before: Option<&solidcraft_doc::Document>, cmd: &str) -> Result<()> {
     if !s.doc.configs.rules.is_empty() && s.doc.configs.rows.is_empty() {
         return Err(bad(cmd, "rules require at least one configuration row"));
     }
     for row in &s.doc.configs.rows {
+        if before.is_some_and(|before| row_as_before(&s.doc, before, row.id)) {
+            continue;
+        }
+        #[cfg(test)]
+        ROWS_BUILT.with(|n| n.set(n.get() + 1));
         let mut trial = s.scratch();
         activation(&mut trial, &json!({"row": row.id}), Failures::Refuse).map_err(|e| bad(cmd, format!("row `{}`: {e}", row.name)))?;
     }
@@ -684,6 +808,7 @@ fn put_rule(s: &mut Session, value: &Value, cmd: &str) -> Result<()> {
 
 fn rule(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "config.rule";
+    let before = s.doc.clone();
     if let Some(value) = p.get("rule") {
         put_rule(s, value, cmd)?;
     } else if let Some(values) = p.get("rules") {
@@ -714,7 +839,7 @@ fn rule(s: &mut Session, p: &Value) -> Result<Value> {
             rules.insert(position, rule);
         }
     }
-    validate_rows(s, cmd)?;
+    validate_rows(s, Some(&before), cmd)?;
     show(s, p)
 }
 
@@ -791,7 +916,45 @@ fn rebuild_all(s: &mut Session, _p: &Value) -> Result<Value> {
 /// those features marked, as any failing feature is, and the reply's `errors` names them, so the
 /// user can go to the failing feature and fix it in that configuration.
 fn activate(s: &mut Session, p: &Value) -> Result<Value> {
-    to_reply("config.activate", activation(s, p, failures_asked(p))?)
+    let cmd = "config.activate";
+    let short = reply_kind(p, cmd)? == RowReplyKind::Short;
+    let before = short.then(|| s.model.state());
+    let out = activation(s, p, failures_asked(p))?;
+    let Some(before) = before else {
+        return to_reply(cmd, out);
+    };
+    let after = s.model.state();
+    let old: BTreeMap<_, _> = before.bodies.iter().map(|body| (body.name.as_str(), &body.body)).collect();
+    let now: std::collections::BTreeSet<_> = after.bodies.iter().map(|body| body.name.as_str()).collect();
+    let created_bodies = after.bodies.iter().filter(|body| !old.contains_key(body.name.as_str())).map(|body| body.name.clone()).collect();
+    let changed_bodies = after
+        .bodies
+        .iter()
+        .filter(|body| {
+            old.get(body.name.as_str()).is_some_and(|previous| {
+                // Mesh bodies have empty B-rep records; compare their held shapes instead.
+                if previous.is_mesh() || body.body.is_mesh() { !previous.same_shape(&body.body) } else { !previous.same_content(&body.body) }
+            })
+        })
+        .map(|body| body.name.clone())
+        .collect();
+    let removed_bodies = before.bodies.iter().filter(|body| !now.contains(body.name.as_str())).map(|body| body.name.clone()).collect();
+    let problems =
+        out.table.rows.iter().find(|row| out.table.active.as_deref() == Some(row.name.as_str())).map(|row| row.problems.clone()).unwrap_or_default();
+    to_reply(
+        cmd,
+        ConfigActivationSummary {
+            active: out.table.active,
+            row_count: out.table.rows.len(),
+            errors: out.errors,
+            problems,
+            style_error: out.table.style_error,
+            created_bodies,
+            changed_bodies,
+            removed_bodies,
+            param_warnings: Vec::new(),
+        },
+    )
 }
 
 /// What a switch's caller asked for features the row makes fail: reported, unless the call says
@@ -1016,7 +1179,7 @@ fn update_from_design(s: &mut Session, p: &Value) -> Result<Value> {
     }
     configs.active = Some(name.clone());
     if !s.doc.configs.rules.is_empty() {
-        validate_rows(s, cmd)?;
+        validate_rows(s, None, cmd)?;
     }
     s.config_baseline = Some((s.document_id.clone(), s.doc.clone()));
     // The row is now what the design builds: remembered as that, so a failure it had before
@@ -1222,6 +1385,164 @@ mod tests {
         // Without `reply`, an edit still replies with the whole table.
         let full = run(&mut s, "config.row", json!({"name":"row001","values":{"p0":"11 mm"}}));
         assert_eq!(full["rows"].as_array().map(Vec::len), Some(300), "{full}");
+    }
+
+    #[test]
+    fn configuration_short_replies_keep_row_identity_without_cell_values() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name":"width","expression":"10 mm"}));
+        run(&mut s, "config.configure", json!({"params":["width"]}));
+        for i in 0..30 {
+            run(&mut s, "config.row", json!({"name":format!("row{i}"),"values":{"width":format!("{} mm", i + 1)},"reply":"short"}));
+        }
+        let full = run(&mut s, "config.table", json!({}));
+        assert_eq!(full, run(&mut s, "config.table", json!({"reply":"full"})));
+        let short = run(&mut s, "config.table", json!({"reply":"short"}));
+        assert_eq!(short["columns"], full["columns"]);
+        assert_eq!(short["active"], full["active"]);
+        assert_eq!(short["row_count"], 31);
+        for (row, complete) in short["rows"].as_array().unwrap().iter().zip(full["rows"].as_array().unwrap()) {
+            assert_eq!(row, &json!({"id":complete["id"],"name":complete["name"]}));
+        }
+        assert!(short.get("rules").is_none());
+        assert!(short.get("style_status").is_none());
+        assert!(serde_json::to_vec(&short).unwrap().len() < serde_json::to_vec(&full).unwrap().len());
+    }
+
+    #[test]
+    fn configuration_short_activation_reports_changed_created_and_removed_bodies() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name":"width","expression":"10 mm"}));
+        run(&mut s, "solid.box", json!({"length":"width","width":5,"height":5,"body_name":"A","name":"Block"}));
+        run(&mut s, "solid.box", json!({"length":2,"width":2,"height":2,"corner":[30,0,0],"body_name":"B"}));
+        run(&mut s, "config.configure", json!({"params":["width"],"features":["Block"]}));
+        run(&mut s, "config.row", json!({"name":"Big","values":{"width":"20 mm"},"reply":"short"}));
+        run(&mut s, "config.row", json!({"name":"Without","values":{"suppress:Block":true},"reply":"short"}));
+        let short = run(&mut s, "config.activate", json!({"row":"Big","reply":"short"}));
+        assert_eq!(short, json!({"active":"Big","row_count":3,"errors":[],"created_bodies":[],"changed_bodies":["A"],"removed_bodies":[]}));
+        let unchanged = run(&mut s, "config.activate", json!({"row":"Big","reply":"short"}));
+        assert_eq!(unchanged["changed_bodies"], json!([]));
+        let removed = run(&mut s, "config.activate", json!({"row":"Without","reply":"short"}));
+        assert_eq!(removed["removed_bodies"], json!(["A"]));
+        assert_eq!(removed["created_bodies"], json!([]));
+        let created = run(&mut s, "config.activate", json!({"row":"Default","reply":"short"}));
+        assert_eq!(created["created_bodies"], json!(["A"]));
+        assert_eq!(created["removed_bodies"], json!([]));
+        let full = run(&mut s, "config.activate", json!({"row":"Default"}));
+        for key in ["rows", "columns", "trace", "styles"] {
+            assert!(full.get(key).is_some(), "{key}: {full}");
+        }
+        assert_eq!(full, run(&mut s, "config.activate", json!({"row":"Default","reply":"full"})));
+    }
+
+    #[test]
+    fn configuration_short_activation_keeps_rebuild_errors() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name":"radius","expression":"5 mm"}));
+        run(&mut s, "solid.sphere", json!({"radius":"radius","name":"Ball"}));
+        run(&mut s, "config.configure", json!({"params":["radius"]}));
+        run(&mut s, "config.row", json!({"name":"Invalid","values":{"radius":"-1 mm"},"reply":"short"}));
+        let full = run(&mut s, "config.activate", json!({"row":"Invalid"}));
+        assert!(!full["errors"].as_array().unwrap().is_empty());
+        run(&mut s, "config.activate", json!({"row":"Default"}));
+        let short = run(&mut s, "config.activate", json!({"row":"Invalid","reply":"short"}));
+        assert_eq!(short["active"], "Invalid");
+        assert_eq!(short["errors"], full["errors"]);
+        assert!(short.get("rows").is_none());
+        run(&mut s, "config.activate", json!({"row":"Default"}));
+        assert!(s.execute("config.activate", &json!({"row":"Invalid","reply":"short","refuse_failures":true})).is_err());
+        assert_eq!(s.doc.configs.active.as_deref(), Some("Default"));
+    }
+
+    #[test]
+    fn configuration_short_reply_rejects_invalid_modes_before_switching() {
+        for level in crate::schema::ParamCheck::ALL {
+            let mut s = Session::default();
+            run(&mut s, "config.configure", json!({}));
+            run(&mut s, "config.row", json!({"name":"Other"}));
+            s.param_check = level;
+            for reply in [json!(false), json!(1), json!([]), json!({}), json!("brief")] {
+                assert!(s.execute("config.activate", &json!({"row":"Other","reply":reply})).is_err(), "{level:?}: {reply}");
+                assert_eq!(s.doc.configs.active.as_deref(), Some("Default"));
+                assert!(s.execute("config.table", &json!({"reply":reply})).is_err(), "{level:?}: {reply}");
+            }
+        }
+    }
+
+    #[test]
+    fn configuration_short_activation_keeps_joint_failures_outside_feature_errors() {
+        use solidcraft_doc::joints::{Joint, JointExprs, JointKind, JointOrigin, Snap};
+
+        let mut s = Session::default();
+        let arm = run(&mut s, "component.create", json!({"name":"Arm"}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "joint.as_built", json!({"type":"rigid","a":0,"b":"Arm","name":"Fixed joint"}));
+        let conflict = s.doc_mut().allocate_id().unwrap();
+        s.doc_mut().assembly.joints.push(Joint {
+            id: conflict,
+            name: "Conflicting joint".into(),
+            kind: JointKind::Rigid,
+            a: JointOrigin::new(0, Snap::Frame { origin: [0.0, 0.0, 0.0].into(), z: [0.0, 0.0, 1.0].into(), x: None }),
+            b: JointOrigin::new(arm, Snap::Frame { origin: [25.0, 0.0, 0.0].into(), z: [0.0, 0.0, 1.0].into(), x: None }),
+            values: Vec::new(),
+            limits: Vec::new(),
+            flip: false,
+            offset: 0.0,
+            offset_xy: [0.0, 0.0],
+            angle: 0.0,
+            suppressed: true,
+            exprs: JointExprs::default(),
+            captured: None,
+            base_values: None,
+            base_exprs: Vec::new(),
+            starts_at: None,
+            constraint: None,
+            center_faces: false,
+            dynamics: Vec::new(),
+        });
+        s.refresh();
+        let group = run(&mut s, "timeline.group", json!({"name":"Conflict","joints":[conflict]}))["group"].clone();
+        run(&mut s, "config.configure", json!({"folders":[group]}));
+        run(&mut s, "config.row", json!({"name":"Other","values":{"Conflict":false}}));
+        let full = run(&mut s, "config.activate", json!({"row":"Other"}));
+        let row = full["rows"].as_array().unwrap().iter().find(|row| row["name"] == "Other").unwrap();
+        assert_eq!(full["errors"], json!([]));
+        assert!(
+            row["failures"]
+                .as_array()
+                .is_some_and(|failures| failures.iter().any(|failure| failure.as_str().is_some_and(|message| message.contains("Conflicting joint")))),
+            "{row}"
+        );
+        let short = run(&mut s, "config.activate", json!({"row":"Other","reply":"short"}));
+        assert_eq!(short["errors"], full["errors"]);
+        assert_eq!(short["failures"], row["failures"]);
+    }
+
+    #[test]
+    fn configuration_short_activation_reports_replaced_mesh_bodies() {
+        let mut doc = solidcraft_doc::Document::default();
+        doc.add_feature(
+            solidcraft_doc::FeatureKind::MeshImport {
+                file: "triangle.stl".into(),
+                meshes: vec![solidcraft_doc::MeshData {
+                    name: "Mesh".into(),
+                    positions: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0].into(),
+                    triangles: vec![0, 1, 2].into(),
+                    color: None,
+                    corner_normals: Default::default(),
+                    fan_diagonals: Default::default(),
+                }],
+            },
+            Some("Imported mesh"),
+        )
+        .unwrap();
+        let mut s = Session::new(doc);
+        run(&mut s, "parameters.add", json!({"name":"shift","expression":"1 mm"}));
+        run(&mut s, "solid.move", json!({"bodies":["Mesh"],"translate":["shift",0,0]}));
+        run(&mut s, "config.configure", json!({"params":["shift"]}));
+        run(&mut s, "config.row", json!({"name":"Moved","values":{"shift":"2 mm"},"reply":"short"}));
+        let reply = run(&mut s, "config.activate", json!({"row":"Moved","reply":"short"}));
+        assert_eq!(reply["changed_bodies"], json!(["Mesh"]));
+        assert_eq!(reply["errors"], json!([]));
     }
 
     /// A row's text built from a parameter (`'LONG-' + number(k, 0)`) follows the parameter's
@@ -1753,6 +2074,22 @@ mod tests {
         assert!(err.contains("no body `KB (K:9)`"), "{err}");
     }
 
+    /// A row a motion study switches to is not deleted: a row made later under its name would be switched to.
+    #[test]
+    fn a_row_a_motion_study_switches_to_is_not_deleted() {
+        let mut s = Session::default();
+        run(&mut s, "config.row", json!({"name": "Closed"}));
+        run(&mut s, "config.row", json!({"name": "Open"}));
+        run(&mut s, "motion.study", json!({"name": "S", "steps": 10, "configs": [{"step": 0, "config": "Closed"}, {"step": 5, "config": "Open"}]}));
+        let e = s.execute("config.row", &json!({"name": "Open", "delete": true})).unwrap_err().to_string();
+        assert!(e.contains("motion study `S`") && e.contains("`Open`"), "{e}");
+        assert_eq!(s.doc.configs.rows.len(), 2);
+        let study = s.doc.assembly.studies[0].id;
+        run(&mut s, "motion.study", json!({"study": study, "configs": [{"step": 0, "config": "Closed"}]}));
+        run(&mut s, "config.row", json!({"name": "Open", "delete": true}));
+        assert_eq!(s.doc.configs.rows.len(), 1);
+    }
+
     fn run(s: &mut Session, id: &str, p: Value) -> Value {
         match s.execute(id, &p) {
             Ok(v) => v,
@@ -1862,6 +2199,11 @@ mod tests {
         // Compute All starts again from nothing: it forgets them.
         run(&mut s, "timeline.compute_all", json!({}));
         assert!(s.row_models.is_empty());
+        // So does a rebuild on another kernel: a row built on the kernel before is not taken.
+        run(&mut s, "config.activate", json!({"row": "With"}));
+        assert!(!s.row_models.is_empty());
+        s.rebuild_on_kernel();
+        assert!(s.row_models.is_empty(), "rows built on the kernel before are forgotten");
     }
 
     /// Rows have fixed ids (#14750): `config.table` lists them, and activate, preview and row take
@@ -1904,6 +2246,37 @@ mod tests {
         assert_eq!(run(&mut s, "config.table", json!({}))["active"], Value::Null);
         let t = run(&mut s, "config.row", json!({"name": "Again"}));
         assert!(id_of(&t, "Again").unwrap() > long, "{t}");
+    }
+
+    /// A row's name is 1 to 128 bytes once spaces at either end are dropped. A name over that says
+    /// how long it is and what the limit is.
+    #[test]
+    fn a_row_name_over_the_limit_says_how_long_it_is() {
+        let mut s = Session::default();
+        for (name, bytes) in [("n".repeat(129), 129), ("é".repeat(65), 130), (format!("  {}  ", "n".repeat(200)), 200)] {
+            let error = s.execute("config.row", &json!({"name": name})).unwrap_err().to_string();
+            assert!(error.contains(&format!("is {bytes} bytes")) && error.contains("at most 128"), "{bytes} bytes: {error}");
+        }
+    }
+
+    /// A name that is empty, only spaces, or not text is still a name that was not given.
+    #[test]
+    fn an_empty_or_untextual_row_name_is_still_required() {
+        let mut s = Session::default();
+        for name in [json!(""), json!("   "), json!(null), json!(true)] {
+            let error = s.execute("config.row", &json!({"name": name})).unwrap_err().to_string();
+            assert!(error.contains("`name` is required"), "{name}: {error}");
+        }
+    }
+
+    /// 128 bytes are taken, as 128 letters or as 64 letters of two bytes each.
+    #[test]
+    fn a_row_name_of_128_bytes_is_taken() {
+        let mut s = Session::default();
+        for name in ["n".repeat(128), "é".repeat(64)] {
+            run(&mut s, "config.row", json!({"name": name}));
+            assert!(run(&mut s, "config.table", json!({}))["rows"].as_array().is_some_and(|rows| rows.iter().any(|r| r["name"] == name)));
+        }
     }
 
     /// A row put on a copy of the session ([`super::put_row`]) is what activating it makes: a row that
@@ -2323,6 +2696,81 @@ mod tests {
         assert_eq!(s.doc, before);
         let reopened = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
         assert_eq!(reopened.configs.rules, s.doc.configs.rules);
+    }
+
+    /// #31847: a rule edit builds only the rows it changes. A rule that drives the rows with the
+    /// switch off builds those; an edit of it that changes nothing a row sets builds none; a row it
+    /// changes that cannot build is still refused, by name.
+    #[test]
+    fn a_rule_edit_builds_only_the_rows_it_changes() {
+        let built = |s: &mut Session, p: Value| {
+            super::ROWS_BUILT.with(|n| n.set(0));
+            let result = s.execute("config.rule", &p);
+            (result, super::ROWS_BUILT.with(|n| n.get()))
+        };
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name":"W","expression":"50 mm"}));
+        run(&mut s, "parameters.add", json!({"name":"on","expression":"1","unit":""}));
+        run(&mut s, "solid.box", json!({"length":"W","width":20,"height":10}));
+        run(&mut s, "solid.hole", json!({"position":[25,10,10],"diameter":4}));
+        run(&mut s, "config.configure", json!({"params":["W","on"]}));
+        for (name, width, on) in [("a", 60, 0), ("b", 70, 1), ("c", 80, 0), ("d", 90, 1)] {
+            run(&mut s, "config.row", json!({"name":name,"values":{"param:W":format!("{width} mm"),"param:on":on.to_string()}}));
+        }
+        let rule = |width: &str, name: &str| {
+            json!({"rule":{"id":"off","name":name,"enabled":true,
+            "condition":{"type":"parameter","parameter":"on","operator":"eq","expression":"0"},
+            "effect":{"type":"drive_parameter","parameter":"W","expression":width}}})
+        };
+        let (result, rows) = built(&mut s, rule("55 mm", "off"));
+        result.unwrap();
+        assert_eq!(rows, 2, "rows a and c have the switch off; the other three keep their values");
+        let (result, rows) = built(&mut s, rule("55 mm", "Off, renamed"));
+        result.unwrap();
+        assert_eq!(rows, 0, "a rename changes nothing a row sets");
+        let (result, rows) = built(&mut s, rule("65 mm", "Off, renamed"));
+        result.unwrap();
+        assert_eq!(rows, 2);
+        // A plate of no width cannot be built: the rows the rule changes are built and refused.
+        let before = s.doc.clone();
+        let (result, rows) = built(&mut s, rule("0 mm", "Off, renamed"));
+        let refused = result.unwrap_err().to_string();
+        assert!(refused.contains("row `a`"), "{refused}");
+        assert_eq!(rows, 1, "the first row that fails ends the check");
+        assert_eq!(s.doc, before);
+        // The rule deleted, the rows it drove are built on their own values again.
+        let (result, rows) = built(&mut s, json!({"id":"off","delete":true}));
+        result.unwrap();
+        assert_eq!(rows, 2);
+    }
+
+    /// What saving one rule costs on a table of ten rows, each a plate with 400 patterned holes
+    /// (#31847's design), and what a rule that drives half the rows to one width costs. Run with
+    /// `--ignored --nocapture`.
+    #[test]
+    #[ignore = "manual rule check measurement"]
+    fn rule_check_cost() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name":"W","expression":"500 mm"}));
+        run(&mut s, "parameters.add", json!({"name":"Enable","expression":"1","unit":""}));
+        run(&mut s, "solid.box", json!({"length":"W","width":500,"height":10,"body_name":"A"}));
+        run(&mut s, "solid.hole", json!({"position":[5,5,10],"diameter":4,"name":"Hole"}));
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"features":["Hole"],"dir1":[1,0,0],"count1":20,"spacing1":"10 mm","dir2":[0,1,0],"count2":20,"spacing2":"10 mm"}),
+        );
+        run(&mut s, "config.configure", json!({"params":["W","Enable"],"features":["Hole"]}));
+        for i in 0..10 {
+            let values = json!({"param:W":format!("{} mm", 300 + 10 * i),"param:Enable":(i % 2).to_string()});
+            run(&mut s, "config.row", json!({"name":format!("row{i}"),"reply":"short","values":values}));
+        }
+        let rule = json!({"id":"off","name":"off","enabled":true,
+            "condition":{"type":"parameter","parameter":"Enable","operator":"eq","expression":"0"},
+            "effect":{"type":"drive_parameter","parameter":"W","expression":"250 mm"}});
+        let t = std::time::Instant::now();
+        run(&mut s, "config.rule", json!({"rule":rule}));
+        println!("RULECHECK rows={} rule_ms={:.0}", s.doc.configs.rows.len(), t.elapsed().as_secs_f64() * 1000.0);
     }
 
     #[test]
@@ -2874,6 +3322,46 @@ mod tests {
         assert!(s.doc.configuration_matches());
     }
 
+    /// #24180 W36: a configuration can suppress a weld: its column is keyed by the weld's label or
+    /// W-number, a row turns it off or on, the table says whether the design matches, the column is
+    /// saved, and deleting the weld removes its column.
+    #[test]
+    fn a_configuration_suppresses_a_weld() {
+        let mut s = Session::default();
+        let [w1, w2] = [1, 2].map(|n| {
+            let weld = crate::tests::tee_weld(&mut s, n, json!({"size": {"z": 4}}));
+            run(&mut s, "weld.create", weld)["id"].as_u64().unwrap()
+        });
+        // labelled as the weld panel's Q210 label names it
+        s.doc_mut().welds[1].label = Some("Root".into());
+        let table = run(&mut s, "config.configure", json!({"welds": [w1, w2]}));
+        assert_eq!(s.doc.configs.columns, vec![super::Column::SuppressWeld(w1), super::Column::SuppressWeld(w2)]);
+        assert!(table.to_string().contains("suppress_weld:W1") && table.to_string().contains("suppress_weld:Root"), "{table}");
+        run(&mut s, "config.row", json!({"name": "Without W1", "values": {"suppress_weld:W1": true}}));
+
+        run(&mut s, "config.activate", json!({"row": "Without W1"}));
+        let on = |s: &Session, id: u64| s.doc.welds.iter().find(|w| w.id == id).map(|w| w.suppressed);
+        assert_eq!((on(&s, w1), on(&s, w2)), (Some(true), Some(false)));
+        assert!(s.doc.configuration_matches());
+        run(&mut s, "weld.suppress", json!({"ids": [w2], "suppressed": true}));
+        assert!(!s.doc.configuration_matches(), "W2 off is not the row");
+        run(&mut s, "config.activate", json!({"row": "Default"}));
+        assert_eq!((on(&s, w1), on(&s, w2)), (Some(false), Some(false)));
+        assert!(s.doc.configuration_matches());
+
+        let bad = s.execute("config.row", &json!({"name": "Bad", "values": {"suppress_weld:W1": "maybe"}}));
+        assert!(matches!(bad, Err(crate::EngineError::BadParams { .. })), "{bad:?}");
+        let gone = s.execute("config.column", &json!({"weld": w2 + 1000}));
+        assert!(matches!(gone, Err(crate::EngineError::BadParams { .. })), "{gone:?}");
+
+        let read = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
+        assert_eq!(read.configs.columns, s.doc.configs.columns);
+
+        run(&mut s, "weld.delete", json!({"id": w1}));
+        assert_eq!(s.doc.configs.columns, vec![super::Column::SuppressWeld(w2)]);
+        assert!(s.doc.configs.rows.iter().all(|r| r.cells.len() == 1));
+    }
+
     #[test]
     fn suppress_joint_refuses_new_conflicts_and_errors_but_allows_existing_conflicts() {
         let mut s = Session::default();
@@ -3043,6 +3531,283 @@ mod tests {
     }
 
     #[test]
+    fn suppress_occurrence_changes_only_one_placement_of_a_linked_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("plate.sc");
+        let parent = dir.path().join("parent.sc");
+        let mut part = Session::default();
+        run(&mut part, "solid.box", json!({"length":10,"width":5,"height":2}));
+        run(&mut part, "file.save", json!({"path":source}));
+        let mut s = Session::default();
+        let link = run(&mut s, "component.insert_design", json!({"path":source,"name":"Plate"}));
+        let first = s.doc.occurrence_of(link["component"].as_u64().unwrap()).unwrap().id;
+        let copy = run(&mut s, "occurrence.copy", json!({"component":link["component"],"translate":[50,0,0]}))["occurrence"].as_u64().unwrap();
+        let key = format!("suppress_occurrence:{first}");
+        let table = run(&mut s, "config.configure", json!({"occurrences":[first]}));
+        assert_eq!(table["columns"], json!([key]));
+        assert_eq!(table["rows"][0]["values"][&key], "false");
+        assert!(s.execute("config.row", &json!({"name":"One","values":{&key:"maybe"}})).is_err());
+        run(&mut s, "config.row", json!({"name":"One","values":{&key:true}}));
+        run(&mut s, "config.column", json!({"occurrence":copy}));
+        run(&mut s, "config.row", json!({"name":"None","values":{&key:true,format!("suppress_occurrence:{copy}"):true}}));
+        let mass = |s: &mut Session, count: usize| {
+            assert_eq!(s.world_state().unwrap().bodies.len(), count);
+            let bom = run(s, "assembly.bom", json!({"mass":true}));
+            assert_eq!(bom["rows"][0]["count"], count as u64);
+            assert!((volume(s) - 100.0 * count as f64).abs() < 1e-6);
+            bom["total_mass_g"].as_f64().unwrap()
+        };
+        let both = mass(&mut s, 2);
+        // The centre of the bodies the model shows: the plates are equal, so the mean of theirs.
+        let centre = |s: &mut Session| -> [f64; 3] {
+            let measured = run(s, "inspect.measure", json!({}));
+            let bodies = measured["bodies"].as_array().unwrap();
+            let mut sum = [0.0; 3];
+            for body in bodies {
+                for (axis, sum) in sum.iter_mut().enumerate() {
+                    *sum += body["center_of_mass"][axis].as_f64().unwrap();
+                }
+            }
+            sum.map(|v| v / bodies.len() as f64)
+        };
+        // Two equal plates 50 mm apart along X: the pair's centre is midway, so the copy alone is
+        // 25 mm past it and the first alone 25 mm before it, at the same Y and Z.
+        let pair = centre(&mut s);
+        let alone = |s: &mut Session, dx: f64| {
+            let c = centre(s);
+            assert!((c[0] - pair[0] - dx).abs() < 1e-6 && (c[1] - pair[1]).abs() < 1e-6 && (c[2] - pair[2]).abs() < 1e-6, "{c:?} against {pair:?}");
+        };
+        run(&mut s, "config.row", json!({"name":"Copy out","values":{format!("suppress_occurrence:{copy}"):true}}));
+        run(&mut s, "config.activate", json!({"row":"Copy out"}));
+        assert_eq!(s.doc.active_occurrences().map(|o| o.id).collect::<Vec<_>>(), vec![first]);
+        assert!(both > 0.0 && (mass(&mut s, 1) * 2.0 - both).abs() < 1e-6);
+        alone(&mut s, -25.0);
+        run(&mut s, "config.activate", json!({"row":"One"}));
+        assert!(s.doc.configuration_matches());
+        assert_eq!(s.doc.active_occurrences().map(|o| o.id).collect::<Vec<_>>(), vec![copy]);
+        assert!((mass(&mut s, 1) * 2.0 - both).abs() < 1e-6);
+        alone(&mut s, 25.0);
+        for every in [false, true] {
+            let listed = run(&mut s, "assembly.mass_properties", json!({"every_placement":every}));
+            assert_eq!(listed["occurrences"].as_array().unwrap().len(), 2);
+            assert_eq!(listed["occurrences"][1]["occurrence"], copy);
+            assert!((listed["occurrences"][1]["mass"]["mass_kg"].as_f64().unwrap() * 2000.0 - both).abs() < 1e-6);
+        }
+        // Undo goes back to the row before, redo to this one.
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.active_occurrences().map(|o| o.id).collect::<Vec<_>>(), vec![first]);
+        alone(&mut s, -25.0);
+        run(&mut s, "edit.redo", json!({}));
+        alone(&mut s, 25.0);
+        run(&mut s, "file.save", json!({"path":parent}));
+        let mut back = Session::default();
+        run(&mut back, "doc.open", json!({"path":parent}));
+        assert!(back.doc.configuration_matches());
+        assert!((mass(&mut back, 1) * 2.0 - both).abs() < 1e-6);
+        alone(&mut back, 25.0);
+        // Link this assembly one level deeper. Keep the surviving placement's
+        // frame, and make sure suppressing the parent leaves no orphan mass.
+        let mut outer = Session::default();
+        let top = run(&mut outer, "component.insert_design", json!({"path":parent,"structure":true}));
+        let id = outer.doc.occurrence_of(top["component"].as_u64().unwrap()).unwrap().id;
+        assert!((volume(&mut outer) - 100.0).abs() < 1e-6);
+        alone(&mut outer, 25.0);
+        run(&mut outer, "config.configure", json!({"occurrences":[id]}));
+        run(&mut outer, "config.row", json!({"name":"Empty","values":{format!("suppress_occurrence:{id}"):true}}));
+        run(&mut outer, "config.activate", json!({"row":"Empty"}));
+        assert!(outer.world_state().unwrap().bodies.is_empty());
+        assert_eq!(run(&mut outer, "assembly.mass_properties", json!({}))["occurrences"].as_array().unwrap().len(), 1);
+        run(&mut back, "config.activate", json!({"row":"None"}));
+        assert!(back.world_state().unwrap().bodies.is_empty());
+        assert_eq!(run(&mut back, "assembly.bom", json!({}))["rows"], json!([]));
+        run(&mut back, "config.activate", json!({"row":"Default"}));
+        assert_eq!(mass(&mut back, 2), both);
+        run(&mut back, "config.activate", json!({"row":"One"}));
+        run(&mut back, "config.column", json!({"occurrence":first,"delete":true}));
+        assert_eq!(mass(&mut back, 2), both);
+        back.doc_mut().remove_occurrences(&std::collections::BTreeSet::from([copy]));
+        assert!(back.doc.configs.columns.is_empty());
+        assert!(back.doc.configs.rows.iter().all(|row| row.cells.is_empty()));
+    }
+
+    /// A part placed at 20, 70 and 120 mm along X, with a 1 mm cube and a sketch `S` on XY, a
+    /// column for each placement, and the rows `Without first` and `None`. Returns the component
+    /// and its three placements.
+    fn part_placed_three_times() -> (Session, u64, [u64; 3]) {
+        let mut s = Session::default();
+        let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        let (component, first) = (part["component"].as_u64().unwrap(), part["occurrence"].as_u64().unwrap());
+        run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.point", json!({"point": [0, 0]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "occurrence.move", json!({"occurrence": first, "translate": [20, 0, 0]}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let second = run(&mut s, "occurrence.copy", json!({"occurrence": first, "translate": [50, 0, 0]}))["occurrence"].as_u64().unwrap();
+        let third = run(&mut s, "occurrence.copy", json!({"occurrence": first, "translate": [100, 0, 0]}))["occurrence"].as_u64().unwrap();
+        let x = |id: u64| s.doc.occurrences.iter().find(|o| o.id == id).unwrap().transform[3][0];
+        assert_eq!([x(first), x(second), x(third)], [20.0, 70.0, 120.0]);
+        let key = |id: u64| format!("suppress_occurrence:{id}");
+        run(&mut s, "config.configure", json!({"occurrences": [first, second, third]}));
+        run(&mut s, "config.row", json!({"name": "Without first", "values": {key(first): true}}));
+        run(&mut s, "config.row", json!({"name": "None", "values": {key(first): true, key(second): true, key(third): true}}));
+        (s, component, [first, second, third])
+    }
+
+    /// Where the world shows the cubes of side `side`: the X of each one's lowest corner, in order.
+    fn cubes_at(s: &Session, side: f64) -> Vec<f64> {
+        use solidcraft_geom::MeshGeom as _;
+        let world = s.world_state().unwrap();
+        let bounds = world.bodies.iter().map(|b| b.mesh().bounds());
+        let mut at: Vec<f64> = bounds.filter(|b| (b.max.x - b.min.x - side).abs() < 1e-9).map(|b| (b.min.x * 1e6).round() / 1e6).collect();
+        at.sort_by(f64::total_cmp);
+        at
+    }
+
+    /// #33176: a row that suppresses the placement being edited leaves the edit in its component,
+    /// as a deleted placement does, at the first placement still placed: a box made at a world
+    /// point shows at that point. With no placement left, the frame is the first placement's own,
+    /// so the box stands at the typed point once a row places the part again. Before, both cases
+    /// took the world point as the component's own, and the box stood a placement away from it.
+    #[test]
+    fn a_row_that_suppresses_the_edited_placement_keeps_world_input_where_it_is_typed() {
+        let (mut s, component, [first, second, third]) = part_placed_three_times();
+        run(&mut s, "component.activate", json!({"component": component, "occurrence": first, "path": [first]}));
+        assert_eq!(s.active_component_frame()[3][0], 20.0);
+
+        run(&mut s, "config.activate", json!({"row": "Without first"}));
+        assert_eq!(s.active_component, component);
+        // 100 mm in the world is 30 mm in the part where the second placement shows it, so the
+        // third placement, 50 mm on, shows it at 150 mm.
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [100, 0, 0], "operation": "new"}));
+        assert_eq!(cubes_at(&s, 5.0), [100.0, 150.0]);
+        assert_eq!((s.active_occurrence_path.clone(), s.active_path()), (Some(vec![second]), vec![second]));
+        assert_eq!(s.active_component_frame()[3][0], 70.0);
+        // A sketch on the box's top face, picked where the second placement shows it, lies there:
+        // the face is found from the placement that is edited.
+        run(&mut s, "sketch.create", json!({"plane": {"face": [102.5, 2.5, 5]}, "name": "Top"}));
+        run(&mut s, "sketch.point", json!({"point": [1, 1]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let top = s.doc.find_feature("Top").unwrap().id;
+        let plane = s.world_state().unwrap().sketches.iter().find(|sk| sk.feature == top).unwrap().plane;
+        assert!((plane.origin.z - 5.0).abs() < 1e-9 && plane.x.z.abs() < 1e-9 && plane.y.z.abs() < 1e-9, "{plane:?}");
+        // The same with the part activated only after the row.
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.activate", json!({"component": component}));
+        assert_eq!(s.active_occurrence_path, Some(vec![second]));
+        assert_eq!(s.active_component_frame()[3][0], 70.0);
+        // A placement of its own stays the one edited: the row does not suppress it.
+        run(&mut s, "component.activate", json!({"component": component, "occurrence": third, "path": [third]}));
+        run(&mut s, "config.activate", json!({"row": "Default"}));
+        run(&mut s, "config.activate", json!({"row": "Without first"}));
+        assert_eq!(s.active_occurrence_path, Some(vec![third]));
+        assert_eq!(s.active_component_frame()[3][0], 120.0);
+
+        // Nothing places the part: the first placement's own frame, 20 mm along X.
+        run(&mut s, "config.activate", json!({"row": "None"}));
+        assert!(s.world_state().unwrap().bodies.is_empty());
+        assert_eq!((s.active_component, s.active_occurrence_path.clone()), (component, None));
+        assert_eq!(s.active_component_frame()[3][0], 20.0);
+        run(&mut s, "solid.box", json!({"length": 3, "width": 3, "height": 3, "corner": [200, 0, 0], "operation": "new"}));
+        run(&mut s, "config.activate", json!({"row": "Default"}));
+        assert_eq!(cubes_at(&s, 3.0), [200.0, 250.0, 300.0]);
+    }
+
+    /// #33176: with the first of three placements suppressed, the part's sketch is drawn at the
+    /// second and copied to the third, also while the second is the placement being edited.
+    /// Before, the copies were worked out from the suppressed first placement, so the third
+    /// showed no sketch, and the edited placement drew its sketch a placement away.
+    #[test]
+    fn a_sketch_is_shown_on_every_placement_left_when_the_first_is_suppressed() {
+        let (mut s, component, [first, second, third]) = part_placed_three_times();
+        let sketch = s.doc.find_feature("S").unwrap().id;
+        // Where the sketch is drawn, and the placements it is copied to with the move to each.
+        let shown = |s: &Session| {
+            let world = s.world_state().unwrap();
+            let mm = |x: f64| (x * 1e6).round() / 1e6;
+            let drawn = world.sketches.iter().find(|sk| sk.feature == sketch).unwrap().plane.origin.x;
+            let copies =
+                world.sketch_copies.get(&sketch).map(|copies| copies.iter().map(|c| (c.path.clone(), mm(c.delta[3][0]))).collect::<Vec<_>>());
+            (mm(drawn), copies.unwrap_or_default())
+        };
+        assert_eq!(shown(&s), (20.0, vec![(vec![second], 50.0), (vec![third], 100.0)]));
+        run(&mut s, "config.activate", json!({"row": "Without first"}));
+        assert_eq!(shown(&s), (70.0, vec![(vec![third], 50.0)]));
+        assert_eq!(s.feature_path(component), [second]);
+        run(&mut s, "component.activate", json!({"component": component, "occurrence": second, "path": [second]}));
+        assert_eq!(shown(&s), (70.0, vec![(vec![third], 50.0)]));
+        run(&mut s, "component.activate", json!({"component": component, "occurrence": third, "path": [third]}));
+        assert_eq!(shown(&s), (120.0, vec![(vec![second], -50.0)]));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "config.activate", json!({"row": "Default"}));
+        assert_eq!(shown(&s), (20.0, vec![(vec![second], 50.0), (vec![third], 100.0)]));
+        assert_eq!(s.feature_path(component), [first]);
+    }
+
+    /// #33176: a construction point of the design on a point of the part's sketch stands where
+    /// the world shows that sketch: at the part's first placement, and at the second while a row
+    /// suppresses the first. Before, a row switch kept the point the row before it had built, so
+    /// what a row gave depended on the rows activated before it.
+    #[test]
+    fn a_design_point_on_a_part_sketch_follows_the_row_that_is_active() {
+        let (mut s, _, [_, second, _]) = part_placed_three_times();
+        let sketch = run(&mut s, "sketch.inspect", json!({"sketch": "S"}));
+        let point = sketch["points"][0]["id"].as_str().unwrap().to_string();
+        run(&mut s, "construct.point.vertex", json!({"point": {"sketch": "S", "point": point}, "name": "Pin"}));
+        let pin = |s: &Session| {
+            let state = s.model.state();
+            match &state.construct.iter().find(|c| c.name == "Pin").unwrap().geom {
+                solidcraft_doc::construct::ConstructGeom::Point(p) => (p.x * 1e6).round() / 1e6,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(pin(&s), 20.0);
+        run(&mut s, "config.activate", json!({"row": "Without first"}));
+        assert_eq!(pin(&s), 70.0);
+        // The same as a design evaluated from nothing gives.
+        run(&mut s, "timeline.compute_all", json!({}));
+        assert_eq!(pin(&s), 70.0);
+        // After a move of the placement that stands in for the first one, too.
+        run(&mut s, "occurrence.move", json!({"occurrence": second, "translate": [10, 0, 0]}));
+        let moved = pin(&s);
+        run(&mut s, "timeline.compute_all", json!({}));
+        assert_eq!(moved, pin(&s));
+        run(&mut s, "config.activate", json!({"row": "Default"}));
+        assert_eq!(pin(&s), 20.0);
+    }
+
+    /// #33176: a construction plane of the part is shown where the world has it and a feature
+    /// reads it: at the part's first placement, and at the second while a row suppresses the
+    /// first. Before, the view kept drawing it at the suppressed placement, where no part is.
+    #[test]
+    fn a_part_plane_is_shown_at_the_first_placement_left_when_the_first_is_suppressed() {
+        let (mut s, component, _) = part_placed_three_times();
+        run(&mut s, "component.activate", json!({"component": component}));
+        run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 5, "name": "Wall"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let mm = |x: f64| (x * 1e6).round() / 1e6;
+        // Where the view draws the plane, and where the world has it.
+        let wall = |s: &Session| {
+            let shown = crate::view::construction_planes(s).into_iter().find(|(_, name, _)| name == "Wall").unwrap().2;
+            let world = s.world_state().unwrap();
+            let placed = match &world.construct.iter().find(|c| c.name == "Wall").unwrap().geom {
+                solidcraft_doc::construct::ConstructGeom::Plane(p) => p.origin.x,
+                other => panic!("{other:?}"),
+            };
+            (mm(shown.origin.x), mm(placed))
+        };
+        assert_eq!(wall(&s), (25.0, 25.0));
+        run(&mut s, "config.activate", json!({"row": "Without first"}));
+        assert_eq!(wall(&s), (75.0, 75.0));
+        // The same while the part is the one edited, at the second placement.
+        run(&mut s, "component.activate", json!({"component": component}));
+        assert_eq!(wall(&s), (75.0, 75.0));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "config.activate", json!({"row": "Default"}));
+        assert_eq!(wall(&s), (25.0, 25.0));
+    }
+
+    #[test]
     fn suppress_folder_toggles_nested_features_and_joints_per_row() {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Base", "name": "Base"}));
@@ -3121,6 +3886,7 @@ mod tests {
             base_exprs: Vec::new(),
             starts_at: None,
             constraint: None,
+            center_faces: false,
             dynamics: Vec::new(),
         };
 
@@ -3169,7 +3935,7 @@ mod tests {
         run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "B1"}));
         run(&mut s, "solid.box", json!({"corner": [20, 0, 0], "length": 10, "width": 10, "height": 10, "name": "B2"}));
         let f1 = run(&mut s, "timeline.group", json!({"name": "F1", "features": ["B1"]}))["group"].as_u64().unwrap();
-        let f2 = run(&mut s, "timeline.group", json!({"name": "F2", "features": ["B2"]}))["group"].as_u64().unwrap();
+        let f2 = super::ObjectId::from_json(&run(&mut s, "timeline.group", json!({"name": "F2", "features": ["B2"]}))["group"]).unwrap();
         run(&mut s, "config.configure", json!({"folders": [f1, f2]}));
         run(&mut s, "config.row", json!({"name": "R2", "values": {"F1": true, "F2": false}}));
 

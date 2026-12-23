@@ -293,10 +293,11 @@ pub struct ManifoldKernelAdapter<'a> {
     /// When set, constrain `find_region_of_other_face_with_void` to mated-edge regions and
     /// the operation's kept void/solid side (used on radial-sector recovery paths).
     pub(crate) constrain_mated_regions: bool,
-    /// Set by a difference: a region that cannot take a copied face is looked for again among
-    /// those the face's mated edges share. A union and an intersection leave the failure to the
-    /// radial-sector recovery of their callers.
-    pub(crate) recheck_difference_regions: bool,
+    /// Set by a difference or intersection: a region that cannot take a copied face, or
+    /// that lies on the wrong void/solid side of the operation, is looked for again among
+    /// those the face's mated edges share. A union leaves the failure to the radial-sector
+    /// recovery of its callers.
+    pub(crate) recheck_mated_regions: bool,
     intersector: TopologyIntersector<H>,
     curves: Vec<crate::curve::curve::Curve>,
     extra_curves: Vec<crate::curve::curve::Curve>,
@@ -415,8 +416,8 @@ impl<'keys> ManifoldKernelAdapter<'keys> {
             &mut other.constrain_mated_regions,
         );
         std::mem::swap(
-            &mut self.recheck_difference_regions,
-            &mut other.recheck_difference_regions,
+            &mut self.recheck_mated_regions,
+            &mut other.recheck_mated_regions,
         );
         std::mem::swap(&mut self.intersector, &mut other.intersector);
         std::mem::swap(&mut self.curves, &mut other.curves);
@@ -432,7 +433,7 @@ impl<'keys> ManifoldKernelAdapter<'keys> {
             records: crate::topology::topology::NotifyRecords::new(),
             topology_deleted: false,
             constrain_mated_regions: false,
-            recheck_difference_regions: false,
+            recheck_mated_regions: false,
             keys,
             body_ids: match keys {
                 NotificationKeys::Namespace(n) => {
@@ -1290,6 +1291,10 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
         Ok(self.merge.intersector.vertices.mapped_primary())
     }
 
+    fn approx_tol_3d(&self) -> f64 {
+        self.intersector.this_approx_tol_3d()
+    }
+
     fn common_edges(&self, primary: &Brep, _other: &Brep) -> Result<(Vec<EdgeId>, Vec<EdgeId>)> {
         Ok(self
             .merge
@@ -1576,30 +1581,49 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
         if !self.constrain_mated_regions {
             let found = self.find_region_of_other_face(k, primary, other, faceuse)?;
             // A region none of the face's mated edges share was read wrong at one edge, and
-            // the merge cannot get past it (SolidCraft#19326).
+            // the merge cannot get past it (SolidCraft#19326). When a face is placed on the
+            // wrong void/solid side of the operation, recheck with clear-angle mated edges
+            // and point classification before moving it, so genuine void-space partition faces
+            // stay in void (#30925, #30927).
             let Some(region) = found else {
                 return Ok(None);
             };
-            if !self.recheck_difference_regions
-                || !p1::region_cannot_take_face(
-                    primary,
-                    other,
-                    faceuse,
-                    &self.merge.intersector,
-                    region,
-                )?
-            {
+            if !self.recheck_mated_regions {
                 return Ok(found);
             }
-            let shared = p1::find_brep_region_of_other_face_with_void(
-                k,
+            if p1::region_cannot_take_face(
                 primary,
                 other,
                 faceuse,
-                self.merge.intersector.edges.other_to_primary(),
-                required_void,
-            )?;
-            return Ok(shared.or(found));
+                &self.merge.intersector,
+                region,
+            )? {
+                let shared = p1::find_brep_region_of_other_face_with_void(
+                    k,
+                    primary,
+                    other,
+                    faceuse,
+                    self.merge.intersector.edges.other_to_primary(),
+                    required_void,
+                )?;
+                return Ok(shared.or(found));
+            }
+            if self.merge.intersection_loop_closed != Some(false) {
+                if let Some(want) = required_void {
+                    if let Some(confirmed) = p1::recheck_wrong_void_region(
+                        k,
+                        primary,
+                        other,
+                        faceuse,
+                        &self.merge.intersector,
+                        region,
+                        want,
+                    )? {
+                        return Ok(Some(confirmed));
+                    }
+                }
+            }
+            return Ok(found);
         }
         p1::find_brep_region_of_other_face_with_void(
             k,
@@ -1609,6 +1633,9 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
             self.merge.intersector.edges.other_to_primary(),
             required_void,
         )
+    }
+    fn set_intersection_loop_closed(&mut self, closed: bool) {
+        self.merge.intersection_loop_closed = Some(closed);
     }
 
     fn propagate_regions(
@@ -2094,6 +2121,88 @@ mod tests {
             .unwrap_err();
         assert!(!err.is_unported(), "{err:?}");
         assert!(matches!(err, SolidError::InvalidInput { .. }), "{err:?}");
+    }
+
+    /// A diagonal strip lies on z = 2x(1-x). Leaving out an edge whose projection was
+    /// refused would let the merge continue with only part of the boundary.
+    #[test]
+    fn coincidence_propagates_a_refused_projection() {
+        use crate::error::intersect::IntersectFailure::{
+            self, MoveNotProved, NotSetUp, UvPolygonNotInDomain,
+        };
+        use crate::intersect::surface_drop_lib::p2::REFUSE_AFTER_PIECE;
+        use crate::nurbs::{b_spline_surface::BSplineSurface, math::CPoint};
+        use crate::surface::surface::Surface;
+        use crate::topology::brep::sheet::sheet_on;
+        let project =
+            |cause: Option<IntersectFailure>, offset: f64, other: bool, overhang: bool| {
+                let mut k = Kernel::default();
+                let patch = |net: &[Vec<CPoint>]| {
+                    Surface::from(
+                        BSplineSurface::from_data(
+                            2,
+                            1,
+                            2,
+                            1,
+                            5,
+                            3,
+                            net,
+                            &[0., 0., 0., 1., 1., 1.],
+                            &[0., 0., 1., 1.],
+                        )
+                        .unwrap(),
+                    )
+                };
+                let row = |x, z| vec![CPoint::new(x, 0., z, 1.), CPoint::new(x, 1., z, 1.)];
+                let arch = patch(&[row(0., 0.), row(0.5, 1.), row(1., 0.)]);
+                let row = |x, z| {
+                    let y = if overhang { 4. * x - 0.75 } else { x };
+                    vec![
+                        CPoint::new(x, y, z + offset, 1.),
+                        CPoint::new(x, y + 0.125, z + offset, 1.),
+                    ]
+                };
+                let strip = patch(&[row(0.25, 0.375), row(0.5, 0.625), row(0.75, 0.375)]);
+                let (strip, arch) = if other { (arch, strip) } else { (strip, arch) };
+                let (mut a, f) = sheet_on(&mut k, strip, 1e-6).unwrap();
+                let (mut b, of) = sheet_on(&mut k, arch, 1e-6).unwrap();
+                a.set_editing_enabled(true);
+                b.set_editing_enabled(true);
+                k.context.set_doing_boolean(true);
+                let mut adapter = KernelManifoldIntersector::new(0).unwrap();
+                REFUSE_AFTER_PIECE.set(cause.map(|e| (0, e)));
+                let r = adapter.fix_face_coincidence(
+                    &mut BooleanKernels {
+                        primary: &mut k,
+                        other: None,
+                    },
+                    &mut a,
+                    &mut b,
+                    &mut AttributeStore::new(),
+                    f,
+                    of,
+                );
+                assert!(REFUSE_AFTER_PIECE.take().is_none(), "no flush: {r:?}");
+                r
+            };
+        for other in [false, true] {
+            let clear = project(None, 0.001, other, false).unwrap();
+            assert_eq!(clear, (vec![], vec![], false));
+            for reason in [UvPolygonNotInDomain, MoveNotProved { budget: 0. }] {
+                // On an overhang the midpoint lies beyond the arch, but the
+                // start still contributes a boundary. Check both operand orders.
+                for overhang in [false, true] {
+                    let error = project(Some(reason), 0., other, overhang).unwrap_err();
+                    assert_eq!(error.intersect_failure(), Some(&reason), "{error:?}");
+                }
+                assert_eq!(project(Some(reason), 0.001, other, false).unwrap(), clear);
+            }
+        }
+        // An ordinary miss is free to fall back to the base tracer.
+        assert_eq!(
+            project(Some(NotSetUp), 0., false, false).unwrap(),
+            project(None, 0., false, false).unwrap()
+        );
     }
 
     #[test]

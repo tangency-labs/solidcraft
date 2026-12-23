@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use solidcraft_engine::doc::joints::{JointKind, PlacedPose};
 use solidcraft_engine::doc::{Document, Mat, Model, ModelState};
 use solidcraft_engine::{AutomaticExplode, Session};
-use solidcraft_panel_layout::form::CardDelete;
+use solidcraft_ui_intent::form::CardDelete;
 
 use crate::SolveApp;
 use crate::dialogs::tool_body::ToolBody;
@@ -188,6 +188,8 @@ pub enum Mo {
         scale: f64,
         preview: Option<Box<ExplodePreview>>,
         saved: Option<BTreeMap<u64, Mat>>,
+        /// The exploded view's placements shown before the dialog showed anything.
+        shown: Option<BTreeMap<u64, Mat>>,
         error: Option<String>,
     },
     Configurations {
@@ -590,9 +592,20 @@ impl Mo {
         }
     }
 
-    /// A table that needs the wide dialog.
+    /// A dialog with a table of cells, which own Enter.
     pub fn wide(&self) -> bool {
         matches!(self, Mo::Configurations { .. } | Mo::MotionStudy { .. })
+    }
+
+    /// The dialog shows a table now, so its card takes the wide form: the configurations always,
+    /// a motion study once it has a key. A study with no key yet has no table and keeps a card's
+    /// width, so it does not cover the model it is about to move (#31525).
+    pub fn shows_table(&self) -> bool {
+        match self {
+            Mo::Configurations { .. } => true,
+            Mo::MotionStudy { tracks, configs, params, .. } => !(tracks.is_empty() && configs.is_empty() && params.is_empty()),
+            _ => false,
+        }
     }
 }
 
@@ -643,7 +656,9 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 SelInput::new("Against", BODIES, true),
             ],
         ),
-        "explode.create" => (Mo::Explode { name: n("Exploded View", "explode.list"), scale: 1.0, preview: None, saved: None, error: None }, vec![]),
+        "explode.create" => {
+            (Mo::Explode { name: n("Exploded View", "explode.list"), scale: 1.0, preview: None, saved: None, shown: None, error: None }, vec![])
+        }
         "config.table" | "config.configure" => (Mo::Configurations { new_row: String::new(), error: None, rule_editor: Default::default() }, vec![]),
         _ => return None,
     };
@@ -819,6 +834,17 @@ fn study_params_now(
     })
 }
 
+/// Whether OK has something to save: a study's keys, configurations or parameters that make its
+/// command. Other motion windows always do.
+pub fn ready(app: &SolveApp, k: &Mo) -> bool {
+    match k {
+        Mo::MotionStudy { name, study, steps, tracks, configs, params, .. } => {
+            study_params_now(&app.session, name, study.as_deref(), steps, tracks, configs, params).0.is_ok()
+        }
+        _ => true,
+    }
+}
+
 /// The study command's parameters.
 pub fn study_params(
     s: &Session,
@@ -850,6 +876,10 @@ pub fn study_params(
         })
         .collect::<Result<_, String>>()?;
     if keys.is_empty() && configs.is_empty() && model_params.is_empty() {
+        // Add Key needs a joint that moves: with none, making one comes first (#36349).
+        if s.doc.assembly.joints.iter().all(|j| j.kind == JointKind::Rigid) {
+            return Err(tr!("motion.no_moving_joint").to_owned());
+        }
         return Err("add a key for a joint first".into());
     }
     let mut p = json!({"name": name, "steps": steps, "keys": keys});
@@ -872,6 +902,11 @@ pub struct Table {
     pub columns: Vec<String>,
     pub rows: Vec<(String, Vec<String>)>,
     pub active: Option<String>,
+    /// Placement labels by id, shared by the picker and the headers at this design revision.
+    pub occurrence_names: BTreeMap<u64, String>,
+    /// Labels, by name, of the parameters a feature or a sketch dimension made: the name with where
+    /// it comes from ("d7 (ContourFlange1, Distance)").
+    pub parameter_labels: BTreeMap<String, String>,
 }
 
 pub fn table(v: &Value) -> Table {
@@ -900,7 +935,13 @@ pub fn table(v: &Value) -> Table {
             Some((name, columns.iter().map(|c| cell(vals.and_then(|m| m.get(c)))).collect()))
         })
         .collect();
-    Table { columns, rows, active: v.get("active").and_then(Value::as_str).map(str::to_string) }
+    Table {
+        columns,
+        rows,
+        active: v.get("active").and_then(Value::as_str).map(str::to_string),
+        occurrence_names: BTreeMap::new(),
+        parameter_labels: BTreeMap::new(),
+    }
 }
 
 /// The unit a value of this kind is shown in.
@@ -920,11 +961,13 @@ pub fn column_parts(c: &str) -> (&str, &str) {
 /// The value a table cell edit sends: suppress columns take booleans, parameters expressions.
 pub fn cell_value(column: &str, text: &str) -> Value {
     match column_parts(column).0 {
-        "suppress" | "suppress_joint" | "suppress_folder" => match text.trim().to_ascii_lowercase().as_str() {
-            "suppressed" | "true" | "yes" | "1" | "off" => json!(true),
-            "unsuppressed" | "false" | "no" | "0" | "on" => json!(false),
-            _ => json!(text),
-        },
+        "suppress" | "suppress_joint" | "suppress_occurrence" | "suppress_folder" | "suppress_weld" => {
+            match text.trim().to_ascii_lowercase().as_str() {
+                "suppressed" | "true" | "yes" | "1" | "off" => json!(true),
+                "unsuppressed" | "false" | "no" | "0" | "on" => json!(false),
+                _ => json!(text),
+            }
+        }
         _ => json!(text),
     }
 }
@@ -962,7 +1005,13 @@ pub fn closed(app: &mut SolveApp, d: &mut Dialog, applied: bool) {
             restore(app, saved);
         }
         // OK shows the new view itself (explode.show).
-        Mo::Explode { saved, .. } if !applied => restore(app, saved),
+        Mo::Explode { saved, shown, .. } if !applied => {
+            let displayed = saved.is_some();
+            restore(app, saved);
+            if let Some(shown) = shown.take().filter(|_| displayed) {
+                app.session.exploded = shown;
+            }
+        }
         _ => {}
     }
 }
@@ -1183,7 +1232,7 @@ fn export_animation(app: &mut SolveApp, params: Value, name: &str) {
             sc.execute(
                 "motion.export_animation",
                 // At the rate the dialog plays it, so the animation lasts as long as playing does.
-                &json!({"study": r["study"], "path": path, "camera": camera, "grid": guides.grid, "axes": guides.axes, "fps": STEPS_PER_S, "background": bg}),
+                &json!({"study": r["study"], "path": path, "camera": camera, "grid": guides.grid, "axes": guides.axes, "grid_base_mm": guides.ladder.base_unit, "grid_factor": guides.ladder.uniform_factor(), "fps": STEPS_PER_S, "background": bg}),
             )
         });
         match made {
@@ -1236,7 +1285,9 @@ fn preview_explode(
     };
     match moves {
         Ok(moves) => {
-            display(app, saved, moves);
+            // Marked as a view's: they are shown only, not moves of the user's to keep.
+            display(app, saved, moves.clone());
+            app.session.exploded = moves;
             *error = None;
         }
         Err(e) => *error = Some(e),
@@ -1311,7 +1362,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, inputs: &m
                 && host.expanded("contact_collisions", "Collisions", true)
             {
                 let hits = c.get("collisions").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
-                use solidcraft_panel_layout::form::{ResultGroup, ResultRow, ResultSeverity};
+                use solidcraft_ui_intent::form::{ResultGroup, ResultRow, ResultSeverity};
                 let body = if let Some(e) = c.get("error").and_then(Value::as_str) {
                     Field::error_status("error", solidcraft_ui_text::tr_label(e))
                 } else if hits.is_empty() {
@@ -1340,15 +1391,43 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, inputs: &m
                     )
                 };
                 host.show([body]);
+                // Bodies the check left out are named, so "none" never stands for a pair it never
+                // looked at (#29845).
+                let unchecked: Vec<String> = c
+                    .get("unchecked")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(|u| {
+                        let text = |k: &str| u[k].as_str().unwrap_or_default().to_owned();
+                        let (occurrence, body) = (text("occurrence"), text("body"));
+                        match u["code"].as_str().unwrap_or_default() {
+                            "mesh" => tr!("ui.contact_unchecked_mesh", occurrence = &occurrence, body = &body),
+                            "placement" => tr!("ui.contact_unchecked_placement", occurrence = &occurrence, body = &body),
+                            "tessellation" => tr!("ui.contact_unchecked_tessellation", occurrence = &occurrence, body = &body),
+                            "partly" => tr!("ui.contact_unchecked_partly", occurrence = &occurrence, body = &body),
+                            "not_in_component" => tr!("ui.contact_unchecked_not_in_component", body = &body),
+                            _ => tr!("ui.contact_unchecked_other", occurrence = &occurrence, body = &body),
+                        }
+                    })
+                    .collect();
+                if !unchecked.is_empty() {
+                    let text = unchecked.join("\n");
+                    host.show([Field::warning("contact_unchecked", &text)]);
+                }
             }
         }
         Mo::MotionStudy { .. } => enter = motion_study_rows(app, host, k, inputs),
-        Mo::Explode { name, scale, preview, saved, error } => {
+        Mo::Explode { name, scale, preview, saved, shown, error } => {
             host.show([
                 Field::text("explode_name", "Name", name, ""),
                 Field::numeric("explode_scale", Numeric::Continuous("Explode", scale, 0.0..=2.0)),
             ]);
             let revision = app.session.revision;
+            // The view shown before the dialog showed anything, for Cancel.
+            if saved.is_none() {
+                *shown = Some(app.session.exploded.clone());
+            }
             preview_explode(app, *scale, preview, saved, error);
             if revision != app.session.revision {
                 host.request_frame_after(std::time::Duration::ZERO);
@@ -1418,13 +1497,13 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
     let total = steps.trim().parse::<u32>().unwrap_or(100).clamp(1, 100_000);
     let moving = joints_moving(app);
     if moving.is_empty() {
-        host.show([Field::hint("ms_no_moving_joints", solidcraft_ui_text::tr_label("no joint that moves yet"))]);
+        host.show([Field::hint("ms_no_moving_joints", tr!("motion.no_moving_joint"))]);
         if tracks.is_empty() {
             return enter;
         }
     }
     // Playback: to start, step back, play/stop, step on, to end; loop and speed.
-    use solidcraft_panel_layout::form::Transport;
+    use solidcraft_ui_intent::form::Transport;
     let mut action = None;
     let speeds = SPEEDS.map(|(_, label)| label);
     host.show([Field::section(
@@ -2093,7 +2172,7 @@ mod tests {
                     preview: Box::default(),
                 }
             } else {
-                Mo::Explode { name: "E".into(), scale: 1.0, preview: None, saved, error: None }
+                Mo::Explode { name: "E".into(), scale: 1.0, preview: None, saved, shown: None, error: None }
             };
             let mut d = Dialog::new(Kind::Motion(mo), vec![]);
             closed(&mut app, &mut d, applied);
@@ -2173,6 +2252,8 @@ mod tests {
         assert_eq!(column_parts("suppress:Fillet1"), ("suppress", "Fillet1"));
         assert_eq!(cell_value("suppress:Fillet1", "Suppressed"), json!(true));
         assert_eq!(cell_value("suppress:Fillet1", "on"), json!(false));
+        assert_eq!(cell_value("suppress_occurrence:42", "off"), json!(true));
+        assert_eq!(cell_value("suppress_occurrence:42", "false"), json!(false));
         assert_eq!(cell_value("param:width", "90 mm"), json!("90 mm"));
     }
 
@@ -2383,7 +2464,9 @@ mod tests {
 
     #[test]
     fn configuration_component_and_face_pickers_start_fresh_and_clear_inherited() {
-        for (component, width) in [(true, 1400), (false, 900)] {
+        // 1000 wide: the view is narrower than the table's card (in a window under 960 the card
+        // lies along the view's bottom instead).
+        for (component, width) in [(true, 1400), (false, 1000)] {
             let mut h = crate::scenario::Harness::new();
             h.call("ui.resize", json!({"width":width,"height":720}));
             if component {
@@ -2472,7 +2555,9 @@ mod tests {
 
     #[test]
     fn configuration_table_actions_stay_on_one_line_at_normal_and_narrow_widths() {
-        for width in [1400, 900] {
+        // 1000 wide: the view is narrower than the table's card (in a window under 960 the card
+        // lies along the view's bottom instead).
+        for width in [1400, 1000] {
             let mut harness = crate::scenario::Harness::new();
             harness.call("ui.resize", json!({"width": width, "height": 720}));
             harness
@@ -2527,6 +2612,43 @@ mod tests {
     /// Export Animation saves the study the dialog shows (its keys need not be saved) as a GIF,
     /// also when the name is typed without `.gif`, and the design keeps no study. The GIF plays
     /// at the dialog's rate: its 5 frames (steps 0 to 4) last 5/24 s, in hundredths.
+    /// #31525: Motion Study opens at a card's width, and takes the wide form only once it has a
+    /// key to show in its table.
+    #[test]
+    fn a_motion_study_is_a_cards_width_until_it_has_a_key() {
+        let mut h = crate::scenario::Harness::new();
+        for (name, x) in [("A", 0), ("B", 30)] {
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            h.app.run("component.create", json!({ "name": name })).unwrap();
+            h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [x, 0, 0]})).unwrap();
+        }
+        let a = json!({"occurrence": "A:1", "face": [10, 10, 10]});
+        h.app.run("joint.create", json!({"type": "revolute", "a": a, "b": {"occurrence": "B:1", "face": [40, 10, 0]}})).unwrap();
+        h.app.start("motion.study");
+        h.frames(3);
+        let card = Tokens::get().form_card_width;
+        let width = |h: &crate::scenario::Harness| crate::dialogs::card_width(h.app.dialog.as_ref().expect("the Motion Study dialog"));
+        assert_eq!(width(&h), card, "no key yet: a card's width");
+        crate::scenario::check(&mut h, &json!({"windows_fit": {"max_width": card * 1.5}})).expect("the window is drawn about a card wide");
+        let joint = h.app.session.doc.assembly.joints[0].id;
+        let Some(Kind::Motion(Mo::MotionStudy { tracks, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else {
+            panic!("no Motion Study dialog");
+        };
+        *tracks = vec![Track {
+            card: Default::default(),
+            drafts: BTreeMap::new(),
+            joint,
+            index: 0,
+            points: vec![(0, "0 deg".into()), (4, "90 deg".into())],
+            easings: Vec::new(),
+            curves: Vec::new(),
+        }];
+        assert_eq!(width(&h), card * 3.0, "with a key the table gets the wide form");
+        h.frames(3);
+        crate::scenario::check(&mut h, &json!({"dialog_docked": {"min": card * 3.0 - 4.0, "max": card * 3.0 + 2.0}}))
+            .expect("the window is drawn in the wide form");
+    }
+
     #[test]
     fn export_animation_saves_the_dialogs_study_as_a_gif() {
         // Drawn as the CLI draws (the headless device), as scenario shots are.
@@ -2652,6 +2774,19 @@ mod tests {
         }
         assert!(!drawn.is_empty(), "no frame drawn");
         assert!(drawn.iter().all(|&(cuts, plain)| cuts == 2 && plain), "every frame: the slice's two cuts, plain: {drawn:?}");
+    }
+
+    /// A design with no joint that moves: Motion Study's OK waits, so no refusal with Create
+    /// Issue comes up, and the study says to create a joint, not to add a key that can't be
+    /// added (#36349).
+    #[test]
+    fn a_study_without_a_moving_joint_says_to_create_one() {
+        let mut h = crate::scenario::Harness::new();
+        h.step(&json!({"start":"motion.study"})).unwrap();
+        h.frames(2);
+        let Some(Kind::Motion(k)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("Motion Study opens") };
+        assert!(!ready(&h.app, k), "nothing to save");
+        assert_eq!(study_params(&h.app.session, "Study1", None, "100", &[], &[], &[]), Err(tr!("motion.no_moving_joint").to_owned()));
     }
 
     #[test]

@@ -1045,14 +1045,28 @@ fn dragging_selected_occurrence_rows_onto_the_top_of_a_sibling_reorders_them_tog
     h.frames(3);
 
     let row = |id: u64| crate::scenario::handle_at(&format!("row:occurrence:{id}")).unwrap();
+    let undo = h.app.session.undo.len();
     let (from, to) = (row(d), row(a));
     assert_eq!(h.call("ui.drag", json!({"x0":from.x,"y0":from.y,"x1":to.x,"y1":to.y - 10.0,"steps":12}))["ok"], true);
     h.frames(3);
 
     let expected = [b, d, a, c].map(|id| solidcraft_engine::doc::BrowserEntry::item(&id.to_string())).to_vec();
     assert_eq!(h.app.session.doc.browser_order.get("0/components"), Some(&expected), "both selected rows move before A");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "flat sibling reorder is a single undo step");
     assert!(row(b).y < row(d).y && row(d).y < row(a).y && row(a).y < row(c).y, "the selected rows keep their relative order");
     assert!(h.app.session.doc.occurrences.iter().all(|o| o.parent == 0), "none moved into another");
+
+    // Reordering siblings displayed in non-ascending id order keeps their displayed order.
+    h.app.run("browser.order", json!({"folder": "components", "order": [b.to_string(), a.to_string(), c.to_string(), d.to_string()]})).unwrap();
+    h.app.run("select.set", json!({"items": [Sel::Occurrence { path: vec![b] }, Sel::Occurrence { path: vec![a] }]})).unwrap();
+    h.frames(3);
+    let undo = h.app.session.undo.len();
+    let (from, to) = (row(a), row(d));
+    assert_eq!(h.call("ui.drag", json!({"x0":from.x,"y0":from.y,"x1":to.x,"y1":to.y - 10.0,"steps":12}))["ok"], true);
+    h.frames(3);
+    let expected = [c, b, a, d].map(|id| solidcraft_engine::doc::BrowserEntry::item(&id.to_string())).to_vec();
+    assert_eq!(h.app.session.doc.browser_order.get("0/components"), Some(&expected), "dragged siblings keep displayed order");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "flat sibling reorder remains a single undo step");
 }
 
 /// #10218: the design's Sketches folder offers Move Sketches to the Part They're On for its
@@ -1278,6 +1292,33 @@ fn save_selection_lists_a_named_selection_whose_select_picks_the_components_agai
     assert_eq!(h.app.session.doc.named_selections[0].items.len(), 1);
 }
 
+/// #33830: the Select icon on a named selection picks its parts and leaves the keyboard
+/// free, so Isolate (Ctrl+I) works on that selection.
+#[test]
+fn isolate_works_after_the_select_button_on_a_named_selection() {
+    use crate::test_support::click;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let mut placed = Vec::new();
+    for name in ["LED1", "LED2", "USB"] {
+        placed.push(h.app.run("component.create", json!({"name": name})).unwrap()["occurrence"].as_u64().unwrap());
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+    }
+    let kept = vec![Sel::Occurrence { path: vec![placed[0]] }, Sel::Occurrence { path: vec![placed[1]] }];
+    h.app.session.selection = kept.clone();
+    h.app.run("named_selection.save", json!({})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.settle();
+    click(&mut h, "namedselection:0:select");
+    assert_eq!(h.app.session.selection, kept, "Select picks the saved parts again");
+    assert!(!h.ctx.egui_wants_keyboard_input(), "the Select button does not hold the keyboard");
+    h.call("ui.key", json!({"key": "I", "cmd": true}));
+    h.frames(2);
+    assert!(h.app.session.visibility.before_isolate.is_some(), "Isolate ran");
+    assert!(!h.app.session.occurrence_hidden(&[placed[0]]) && !h.app.session.occurrence_hidden(&[placed[1]]));
+    assert!(h.app.session.occurrence_hidden(&[placed[2]]), "the part that was not in the selection is hidden");
+}
+
 /// A part inside an assembly, active, with a closed sketch of its own on XY: (harness, assembly,
 /// part).
 fn nested_part_active() -> (Harness, u64, u64) {
@@ -1439,7 +1480,8 @@ fn create_copy_on_component_with_expression_uses_solid_move() {
 
 /// #22710: a sub-assembly whose part is defined in another component owns no bodies, but its
 /// placement shows that part. Its menu offers this placement's Isolate, and Zoom to Selection and
-/// Export are on, all aimed at the placement; a placement that shows nothing keeps them off.
+/// Export are on, all aimed at the placement. A placement that shows nothing can be isolated too
+/// (#31979), so a new part is built with the rest out of the way; its Zoom to Selection stays off.
 #[test]
 fn a_subassembly_of_parts_defined_elsewhere_can_be_isolated_and_zoomed_to() {
     let mut h = Harness::new();
@@ -1480,13 +1522,153 @@ fn a_subassembly_of_parts_defined_elsewhere_can_be_isolated_and_zoomed_to() {
     context_menu::run_item(&mut h.app, isolate, egui::Pos2::ZERO);
     assert!(h.app.session.visibility.before_isolate.is_some(), "isolated");
 
-    // An empty sub-assembly still offers neither.
+    // An empty part has nothing to zoom to, but is isolated as its placement (#31979).
     h.app.run("browser.visibility", json!({"visible": true, "unisolate": true})).unwrap();
-    let empty = h.app.run("component.create", json!({"name":"Empty","grounded":false})).unwrap()["occurrence"].as_u64().unwrap();
+    let created = h.app.run("component.create", json!({"name":"Empty","grounded":false})).unwrap();
+    let (empty, empty_component) = (created["occurrence"].as_u64().unwrap(), created["component"].as_u64().unwrap());
     h.app.run("component.activate", json!({"component": 0})).unwrap();
     let items = context_menu::items(&h.app, &Target::Occurrence { path: vec![empty] });
-    assert!(!items.iter().any(|i| i.id == "ui.isolateOccurrence" || i.id == "ui.isolate"));
     assert!(items.iter().find(|i| i.id == "ui.zoomTo").is_some_and(|z| !z.enabled));
+    let isolate = items.iter().find(|i| i.id == "ui.isolateOccurrence").expect("an empty placement's Isolate");
+    assert!(isolate.enabled);
+    assert_eq!(isolate.params.as_ref().unwrap()["path"], json!([empty]));
+    // The component's own menu isolates the same placement.
+    let of_component = context_menu::items(&h.app, &Target::Component { id: empty_component });
+    let same = of_component.iter().find(|i| i.id == "ui.isolateOccurrence").expect("an empty component's Isolate");
+    assert_eq!(same.params.as_ref().unwrap()["path"], json!([empty]));
+
+    // It hides every other placement and keeps the empty one; Exit Isolation brings them back.
+    let others = [vec![b_occurrence], vec![a["occurrence"].as_u64().unwrap()]];
+    context_menu::run_item(&mut h.app, isolate, egui::Pos2::ZERO);
+    assert!(h.app.session.visibility.before_isolate.is_some(), "isolated");
+    assert!(!h.app.session.occurrence_hidden(&[empty]), "the empty part stays");
+    assert!(others.iter().all(|path| h.app.session.occurrence_hidden(path)), "the others are hidden");
+    h.app.run("browser.unisolate", json!({})).unwrap();
+    assert!(others.iter().all(|path| !h.app.session.occurrence_hidden(path)), "and back");
+
+    // A second placement of the empty part isolates itself, not the first; with both selected,
+    // either row's Isolate keeps both.
+    let second = h.app.run("occurrence.copy", json!({"occurrence": empty, "translate": [30, 0, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+    let isolate_of = |h: &Harness, path: &[u64]| {
+        let items = context_menu::items(&h.app, &Target::Occurrence { path: path.to_vec() });
+        items.iter().find(|i| i.id == "ui.isolateOccurrence").expect("Isolate").params.clone().unwrap()
+    };
+    assert_eq!(isolate_of(&h, &[second])["path"], json!([second]));
+    assert_eq!(isolate_of(&h, &[empty])["path"], json!([empty]));
+    h.app.session.selection = vec![Sel::Occurrence { path: vec![empty] }, Sel::Occurrence { path: vec![second] }];
+    assert_eq!(isolate_of(&h, &[second])["paths"], json!([[empty], [second]]));
+
+    // The key does the same on the selected placement.
+    h.app.session.selection = vec![Sel::Occurrence { path: vec![empty] }];
+    h.app.run("browser.isolate", json!({})).unwrap();
+    assert!(!h.app.session.occurrence_hidden(&[empty]) && others.iter().all(|path| h.app.session.occurrence_hidden(path)));
+}
+
+/// Left and Right in the Browser go out of and into a placement, as in a file tree: on the open
+/// part Left first closes it, then selects the assembly holding it; Left again closes the assembly,
+/// Right opens it and Right again goes in to its first row, the Origin folder, which selects
+/// nothing. Down goes on to the part, and Left comes out to the assembly once more. From the
+/// closed assembly Left goes on out to the design's own row, which picks the design.
+#[test]
+fn left_goes_out_to_the_assembly_holding_a_part_and_right_goes_back_in() {
+    let mut h = Harness::new();
+    h.app.preferences.browser_components_open = true;
+    h.app.preferences.look_at_anim = false;
+    let outer = h.app.run("component.create", json!({"name":"Assembly"})).unwrap()["occurrence"].as_u64().unwrap();
+    let inner = h.app.run("component.create", json!({"name":"Part"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    h.frames(3);
+    let key = |h: &mut Harness, key: &str| {
+        h.step(&json!({"key": key})).unwrap();
+        h.frames(2);
+    };
+    let assembly = vec![Sel::Occurrence { path: vec![outer] }];
+    click(&mut h, &[outer, inner], "row");
+    let part = vec![Sel::Occurrence { path: vec![outer, inner] }];
+    assert_eq!(h.app.session.selection, part);
+    assert!(!h.app.tree.collapsed.contains(&super::occurrence_key(&[outer, inner])), "the part starts open");
+    key(&mut h, "ArrowLeft");
+    assert!(h.app.tree.collapsed.contains(&super::occurrence_key(&[outer, inner])), "Left closes the open part first");
+    assert_eq!(h.app.session.selection, part);
+    key(&mut h, "ArrowLeft");
+    assert_eq!(h.app.session.selection, assembly, "then goes out to the assembly");
+    key(&mut h, "ArrowLeft");
+    assert!(crate::scenario::handle_at(&format!("row:occurrence:{outer}/{inner}")).is_none(), "Left closes it: the part's row is hidden");
+    assert_eq!(h.app.session.selection, assembly, "closing keeps the selection");
+    key(&mut h, "ArrowRight");
+    assert!(crate::scenario::handle_at(&format!("row:occurrence:{outer}/{inner}")).is_some(), "Right opens it");
+    key(&mut h, "ArrowRight");
+    assert_eq!(h.app.session.selection, assembly, "Right goes in to the Origin folder, which selects nothing");
+    key(&mut h, "ArrowDown");
+    assert_eq!(h.app.session.selection, part, "Down goes on from the folder to the part");
+    key(&mut h, "ArrowLeft");
+    assert_eq!(h.app.session.selection, assembly, "and Left comes out again");
+    key(&mut h, "ArrowLeft");
+    assert!(crate::scenario::handle_at(&format!("row:occurrence:{outer}/{inner}")).is_none(), "Left closes the assembly");
+    key(&mut h, "ArrowLeft");
+    assert_eq!(h.app.tree.picked_components, [0], "out to the design's row, which picks the design as a click does");
+    assert!(h.app.session.selection.is_empty());
+    assert!(crate::scenario::handle_at(&format!("row:occurrence:{outer}")).is_some(), "the design's row stays open");
+}
+
+/// Left from a body goes out to the folder holding it and stops there, so the folder can be closed
+/// with Left again; the selection stays on the body until Left goes on out to the part.
+#[test]
+fn left_from_a_body_stops_on_its_folder_and_closes_it() {
+    let mut h = Harness::new();
+    h.app.preferences.browser_components_open = true;
+    h.app.preferences.look_at_anim = false;
+    let part = h.app.run("component.create", json!({"name":"Part"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[20,0,0]})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    h.frames(3);
+    let key = |h: &mut Harness, key: &str| {
+        h.step(&json!({"key": key})).unwrap();
+        h.frames(2);
+    };
+    assert!(crate::scenario::handle_at("row:Body2").is_some(), "the second body's row is shown");
+    h.step(&json!({"click": {"handle": "row:Body2"}})).unwrap();
+    h.frames(2);
+    let body = h.app.session.selection.clone();
+    assert_eq!(body.len(), 1, "one body selected: {body:?}");
+    key(&mut h, "ArrowLeft");
+    assert_eq!(h.app.session.selection, body, "on the Bodies folder the body stays selected");
+    key(&mut h, "ArrowLeft");
+    assert!(crate::scenario::handle_at("row:Body2").is_none(), "Left again closes the folder");
+    assert_eq!(h.app.session.selection, body);
+    key(&mut h, "ArrowLeft");
+    assert_eq!(h.app.session.selection, vec![Sel::Occurrence { path: vec![part] }], "then goes out to the part");
+}
+
+/// An arrow key with Cmd/Ctrl held lands on a row as a plain key does: back on the design's row,
+/// picked already, it keeps it picked, where a Ctrl click would unpick it.
+#[test]
+fn ctrl_with_an_arrow_key_never_unpicks_the_row_it_lands_on() {
+    let mut h = Harness::new();
+    h.app.preferences.browser_components_open = true;
+    h.app.preferences.look_at_anim = false;
+    let part = h.app.run("component.create", json!({"name":"Part"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    h.frames(3);
+    let key = |h: &mut Harness, key: &str, ctrl: bool| {
+        h.step(&json!({"key": key, "ctrl": ctrl, "cmd": ctrl})).unwrap();
+        h.frames(2);
+    };
+    click(&mut h, &[part], "row");
+    key(&mut h, "ArrowLeft", false);
+    key(&mut h, "ArrowLeft", false);
+    assert_eq!(h.app.tree.picked_components, [0], "out to the design's row");
+    // The Browser takes the keys with Ctrl held: Ctrl+Up back onto the row picks it.
+    key(&mut h, "ArrowDown", true);
+    h.app.tree.picked_components.clear();
+    key(&mut h, "ArrowUp", true);
+    assert_eq!(h.app.tree.picked_components, [0], "Ctrl+Up picks the design's row");
+    key(&mut h, "ArrowDown", true);
+    key(&mut h, "ArrowUp", true);
+    assert_eq!(h.app.tree.picked_components, [0], "Ctrl+Up back onto it keeps it picked");
 }
 
 /// #29270: a part's origin axis, picked by its Browser row while the part's Origin folder is off

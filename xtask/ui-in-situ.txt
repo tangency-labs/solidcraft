@@ -87,7 +87,6 @@ crates/ui-egui/src/file_load.rs::show
 crates/ui-egui/src/file_load.rs::show_import_question
 crates/ui-egui/src/file_load.rs::show_refusal
 crates/ui-egui/src/forms_prototype.rs::repair_prompt
-crates/ui-egui/src/forms_prototype.rs::show
 crates/ui-egui/src/forms_prototype/tool_panel.rs::show
 crates/ui-egui/src/help.rs::about
 crates/ui-egui/src/help.rs::connect
@@ -108,7 +107,6 @@ crates/ui-egui/src/mesh_units.rs::show
 crates/ui-egui/src/messages.rs::show
 crates/ui-egui/src/mouse_gesture.rs::editor
 crates/ui-egui/src/mouse_gesture.rs::show
-crates/ui-egui/src/navigation_bar_view.rs::show
 crates/ui-egui/src/network_prompt.rs::show
 crates/ui-egui/src/opacity_menu.rs::show
 crates/ui-egui/src/open_elsewhere.rs::show_disk_prompt
@@ -177,7 +175,6 @@ crates/ui-egui/src/toolbar.rs::file_menu
 crates/ui-egui/src/toolbar.rs::menu_drop
 crates/ui-egui/src/toolbar.rs::quick_access_bar
 crates/ui-egui/src/toolbar.rs::ribbon_tabs
-crates/ui-egui/src/toolbar.rs::selection_filter_items
 crates/ui-egui/src/toolbar_custom.rs::confirm_reset_all
 crates/ui-egui/src/toolbar_custom.rs::window
 crates/ui-egui/src/update.rs::show

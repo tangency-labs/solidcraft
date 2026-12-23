@@ -180,6 +180,7 @@ impl Tokens {
             timeline: Color32::from_rgb(232, 235, 240),
             hover: Color32::from_rgb(226, 234, 246),
             sel_face: Color32::from_rgb(76, 127, 203),
+            sel_face_kept: Color32::from_rgb(60, 170, 90),
             sel_edge: Color32::from_rgb(0, 127, 255),
             sel_edge_rim: Color32::from_rgb(127, 191, 255),
             hover_edge: Color32::from_rgb(0, 0, 0),
@@ -191,6 +192,7 @@ impl Tokens {
             sel_profile_edge: Color32::from_rgb(47, 109, 198),
             hover_profile: Color32::from_rgba_unmultiplied_const(75, 129, 253, 48),
             hover_profile_edge: Color32::from_rgb(75, 129, 253),
+            weld_lit: Color32::from_rgba_unmultiplied_const(255, 214, 10, 150),
             sel_vertex: Color32::from_rgb(70, 110, 170),
             origin_plane: Color32::from_rgba_unmultiplied_const(249, 184, 134, 94),
             origin_plane_edge: Color32::from_rgba_unmultiplied_const(214, 140, 84, 200),
@@ -308,6 +310,7 @@ impl Tokens {
             sketch_construction: Color32::from_rgb(230, 130, 40),
             sketch_centerline: Color32::from_rgb(200, 110, 60),
             sketch_group: Color32::from_rgb(0, 80, 95),
+            end_plate_mating: Color32::from_rgb(106, 69, 194),
             bend_up: Color32::from_rgb(30, 140, 50),
             bend_down: Color32::from_rgb(200, 90, 20),
             // The sheet colours of #4894 (22 and 30 Oct) and the drawing UI design's paper presets
@@ -483,6 +486,7 @@ impl Tokens {
         t.sketch_point = Color32::from_rgb(232, 234, 238);
         t.sketch_locked = Color32::from_rgb(96, 204, 116);
         t.sketch_group = Color32::from_rgb(0, 210, 255);
+        t.end_plate_mating = Color32::from_rgb(173, 146, 240);
         // Sketch dimensions: Light's lavender, lightened for the dark view (driven: a dimmer
         // grey-violet), apart from the blue and white curves for every colour vision mode (#7861).
         t.dimension = Color32::from_rgb(174, 162, 199);
@@ -536,6 +540,8 @@ impl Tokens {
         t.axis_x = Color32::from_rgb(200, 40, 40);
         t.axis_y = Color32::from_rgb(120, 210, 80);
         t.preview_sketch = Color32::from_rgb(80, 185, 145);
+        // Keep undrafted's faces: green merges with the cut preview's red for a red-green loss.
+        t.sel_face_kept = Color32::from_rgb(25, 95, 45);
         t.analysis.draft = [positive, [0.95, 0.90, 0.60], negative];
         t.analysis.access = [positive, negative];
         t.analysis.hatch = true;
@@ -578,6 +584,9 @@ impl Tokens {
         // Green and blue status lights merge for tritan vision; use rose for working.
         t.agent_busy = Color32::from_rgb(232, 150, 190);
         t.preview_sketch = Color32::from_rgb(125, 180, 105);
+        // Keep undrafted's faces: the green merges with the selection and preview blues for a
+        // blue-yellow loss; a dark green stands apart by lightness.
+        t.sel_face_kept = Color32::from_rgb(25, 95, 45);
         t.glyph_text = icon_primary(strokes::CONSTRAINT_BLUE_YELLOW[dark as usize]);
         t.construction_geom = icon_primary(strokes::CONSTRUCTION_BLUE_YELLOW[dark as usize]);
         // Conflicting sketch geometry (#7244) apart from the lost links and the construction and

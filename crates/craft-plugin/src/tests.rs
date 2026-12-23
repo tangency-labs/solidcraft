@@ -353,6 +353,32 @@ fn ribbon_groups_parse_in_declared_order_and_are_opt_in() {
     assert_eq!(parse(&value).unwrap().runtime.unwrap().ribbon_groups, runtime.ribbon_groups);
 }
 
+/// #29501: a `-` in a group's entries is a separator line between two of its entries.
+#[test]
+fn ribbon_group_separators_parse_between_entries_and_are_not_entries() {
+    let mut value = manifest();
+    value["runtime"]["entries"] = json!(["make", "inspect", "other"]);
+    value["runtime"]["ribbon_groups"] = json!([{"label":"Gears","entries":["inspect","-","make","-","other"]}]);
+    let runtime = parse(&value).unwrap().runtime.unwrap();
+    let group = &runtime.ribbon_groups[0];
+    assert_eq!(group.entries, ["inspect", "-", "make", "-", "other"], "the declared order keeps its separators");
+    assert_eq!(group.entry_names().collect::<Vec<_>>(), ["inspect", "make", "other"]);
+    assert_eq!(serde_json::to_value(&runtime).unwrap()["ribbon_groups"], value["runtime"]["ribbon_groups"]);
+    for (entries, message) in [
+        (json!(["-", "make"]), "a separator `-` goes between two entry names"),
+        (json!(["make", "-"]), "a separator `-` goes between two entry names"),
+        (json!(["make", "-", "-", "inspect"]), "a separator `-` goes between two entry names"),
+        (json!(["-"]), "1..32 distinct entry names"),
+    ] {
+        value["runtime"]["ribbon_groups"] = json!([{"label":"Gears","entries":entries}]);
+        let error = parse(&value).unwrap_err();
+        assert!(
+            matches!(&error, HostError::InvalidManifest { field, reason } if field == "runtime.ribbon_groups.0.entries" && reason.contains(message)),
+            "{error}"
+        );
+    }
+}
+
 #[test]
 fn ribbon_groups_refuse_unknown_entries_empty_groups_and_duplicates() {
     for (groups, field, message) in [
@@ -896,15 +922,34 @@ fn dialog_layout_annotations_are_checked_at_load() {
         value["runtime"]["entries"] = json!([{"name":"make","input_schema":schema}]);
         parse(&value)
     };
-    let ok = json!({"x-solidcraft-section":"Size","x-solidcraft-unit-from":"units","x-solidcraft-help":"https://example.com/size"});
+    let ok = json!({"x-solidcraft-section":"Size","x-solidcraft-section-open":false,"x-solidcraft-unit-from":"units","x-solidcraft-help":"https://example.com/size"});
     let entry = with(json!({"x-solidcraft-sections":"collapsible"}), ok).unwrap().runtime.unwrap().entries.remove(0);
     assert_eq!(entry.input_schema["properties"]["width"]["x-solidcraft-unit-from"], "units", "annotations reach the dialog unchanged");
+    assert_eq!(entry.input_schema["properties"]["width"]["x-solidcraft-section-open"], false);
+    assert!(with(json!({"x-solidcraft-sections":"collapsible"}), json!({"x-solidcraft-section":"Size","x-solidcraft-section-open":true})).is_ok());
     assert!(with(json!({}), json!({"x-solidcraft-section":""})).is_ok(), "an empty heading is a divider");
     let refused =
         |root: Value, extra: Value, key: &str| matches!(with(root, extra), Err(HostError::InvalidManifest { field, .. }) if field.ends_with(key));
     assert!(refused(json!({"x-solidcraft-sections":"tabs"}), json!({}), "x-solidcraft-sections"));
     assert!(refused(json!({}), json!({"x-solidcraft-section":7}), "x-solidcraft-section"));
     assert!(refused(json!({}), json!({"x-solidcraft-section":"x".repeat(81)}), "x-solidcraft-section"));
+    assert!(refused(
+        json!({"x-solidcraft-sections":"collapsible"}),
+        json!({"x-solidcraft-section":"Size","x-solidcraft-section-open":"false"}),
+        "x-solidcraft-section-open"
+    ));
+    assert!(refused(json!({}), json!({"x-solidcraft-section":"Size","x-solidcraft-section-open":false}), "x-solidcraft-section-open"));
+    assert!(refused(json!({"x-solidcraft-sections":"collapsible"}), json!({"x-solidcraft-section-open":false}), "x-solidcraft-section-open"));
+    assert!(refused(
+        json!({"x-solidcraft-sections":"collapsible"}),
+        json!({"x-solidcraft-section":"","x-solidcraft-section-open":false}),
+        "x-solidcraft-section-open"
+    ));
+    assert!(refused(
+        json!({"x-solidcraft-sections":"collapsible"}),
+        json!({"x-solidcraft-section":"   ","x-solidcraft-section-open":false}),
+        "x-solidcraft-section-open"
+    ));
     for source in [json!("missing"), json!("width"), json!(1)] {
         assert!(refused(json!({}), json!({"x-solidcraft-unit-from":source}), "x-solidcraft-unit-from"), "{source}");
     }
@@ -1135,9 +1180,25 @@ fn a_controls_panel_is_a_bounded_tree_whose_events_name_declared_entries() {
         json!({"control": "label", "id": "a", "text": {"bind": "relative"}}),
         json!({"control": "label", "id": "a", "Text": "x"}),
         json!({"control": "label", "id": "a", "text": ["no", "lists"]}),
+        json!({"control": "label", "id": "a", "text": "x", "role": null}),
+        json!({"control": "label", "id": "a", "text": "x", "style": {"error": "x"}}),
         json!("not a node"),
     ] {
         assert!(parse(&root(refused.clone())).is_err(), "{refused}");
+    }
+    // A control this app doesn't know installs, as before: only its panel says so.
+    assert!(parse(&root(json!({"control": "color-wheel", "id": "a"}))).is_ok());
+    // Version 3's kit calls take any JSON and snake_case names; version 2 has neither.
+    for (tree, version_3) in [
+        (json!({"control": "text_area", "id": "a"}), true),
+        (json!({"control": "text", "id": "a", "style": {"report": ["x", null]}}), true),
+        (json!({"control": "text", "id": "a", "style": {"report": ["no\u{7}bells"]}}), false),
+        (json!({"control": "text", "id": "a", "text": {"bind": "relative"}}), false),
+    ] {
+        let mut value = root(tree);
+        assert!(parse(&value).is_err(), "{value}");
+        value["runtime"]["ui"]["ui_version"] = json!(3);
+        assert_eq!(parse(&value).is_ok(), version_3, "{value}");
     }
     let mut deep = json!({"control": "label", "id": "leaf", "text": "x"});
     for level in 0..ui::CONTROLS_MAX_DEPTH {
@@ -2722,4 +2783,97 @@ fn a_screen_frame_is_at_most_the_declared_size_with_four_bytes_a_pixel() {
     assert!(screen::Frame { width: 321, height: 200, rgba: vec![0; 321 * 200 * 4] }.check(&spec).is_err());
     assert!(screen::Frame { width: 2, height: 2, rgba: vec![0; 15] }.check(&spec).is_err());
     assert!(screen::Frame { width: 0, height: 2, rgba: Vec::new() }.check(&spec).is_err());
+}
+
+#[test]
+fn panel_toolbar_enabled_flags_validate_and_round_trip() {
+    for enabled in [json!(true), json!(false), json!({"bind": "/picked"}), json!({"bind": "bad"})] {
+        let mut value = panel_manifest();
+        value["runtime"]["ui"]["panels"][0]["layout"]["nodes"][0]["widget"] =
+            json!({"toolbar": [{"label": "Make", "entry": "make", "enabled": enabled}]});
+        let parsed = parse(&value).unwrap();
+        let ui = parsed.runtime.unwrap().ui.unwrap();
+        let encoded = serde_json::to_value(&ui).unwrap();
+        assert_eq!(encoded["panels"][0]["layout"]["nodes"][0]["widget"]["toolbar"][0]["enabled"], enabled);
+        assert_eq!(serde_json::from_value::<ui::Declarations>(encoded).unwrap(), ui);
+    }
+    let old = parse(&panel_manifest()).unwrap().runtime.unwrap().ui.unwrap();
+    let encoded = serde_json::to_value(old).unwrap();
+    assert!(encoded["panels"][0]["layout"]["nodes"][0]["widget"]["button"].get("enabled").is_none());
+}
+
+#[test]
+fn panel_icons_collect_svg_paths_and_allow_up_to_package_path_limit() {
+    let long_svg = format!("icons/{}.svg", "a".repeat(118));
+    assert_eq!(long_svg.len(), 128);
+    let mut value = manifest();
+    value["capabilities"] = json!(["commands@0.2", "ui@0.1"]);
+    value["runtime"]["entries"] = json!(["make"]);
+    value["runtime"]["ui"] = json!({
+        "ui_version": 1,
+        "panels": [{
+            "id": "ops",
+            "title": "Operations",
+            "zones": ["right"],
+            "layout": {
+                "root": 0,
+                "nodes": [
+                    {"widget": {"group": [1, 2]}},
+                    {"widget": {"toolbar": [
+                        {"label": "Up", "icon": "icons/up.svg", "entry": "make"},
+                        {"label": "Stock", "icon": "box", "entry": "make"},
+                        {"label": "Plain", "icon": null, "entry": "make"}
+                    ]}},
+                    {"widget": {"button": {"label": "Long", "icon": long_svg, "entry": "make"}}}
+                ]
+            }
+        }]
+    });
+    let ui = parse(&value).unwrap().runtime.unwrap().ui.unwrap();
+    assert_eq!(
+        ui.panel_icons(),
+        vec![
+            ("runtime.ui.panels.ops.layout.nodes.1.widget.toolbar.0.icon".into(), "icons/up.svg".into()),
+            ("runtime.ui.panels.ops.layout.nodes.2.widget.button.icon".into(), long_svg),
+        ]
+    );
+}
+
+#[test]
+fn entry_review_metadata_is_optional_bounded_and_round_trips() {
+    let mut value = manifest();
+    let legacy = parse(&value).unwrap().runtime.unwrap().entries.remove(0);
+    assert!(legacy.title.is_none());
+    assert!(legacy.description.is_none());
+    for (field, cap) in [("title", 80), ("description", 240)] {
+        value["runtime"]["entries"] = json!([{"name":"make"}]);
+        value["runtime"]["entries"][0][field] = json!("é".repeat(cap));
+        let entry = parse(&value).unwrap().runtime.unwrap().entries.remove(0);
+        let encoded = serde_json::to_value(&entry).unwrap();
+        assert_eq!(encoded[field], "é".repeat(cap));
+        let decoded: Entry = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.title, entry.title);
+        assert_eq!(decoded.description, entry.description);
+        for bad in ["a".repeat(cap + 1), "bad\u{0000}text".into(), "bad\ntext".into()] {
+            value["runtime"]["entries"][0][field] = json!(bad);
+            assert!(parse(&value).is_err(), "{field}");
+        }
+    }
+    value["runtime"]["entries"] = json!([{"name":"make","title":"  Make a part  ","description":" Summary "}]);
+    let entry = parse(&value).unwrap().runtime.unwrap().entries.remove(0);
+    assert_eq!(entry.title.as_deref(), Some("Make a part"));
+    assert_eq!(entry.description.as_deref(), Some("Summary"));
+    value["runtime"]["entries"][0]["title"] = json!("   ");
+    assert!(parse(&value).is_err());
+    // Only invisible characters: the review would show a blank label instead of the id.
+    for invisible in ["\u{200B}", "\u{200D}\u{FEFF}", "\u{00AD}\u{2060}", "\u{3164}"] {
+        value["runtime"]["entries"][0]["title"] = json!(invisible);
+        assert!(parse(&value).is_err(), "{invisible:?} has no visible text");
+    }
+    value["runtime"]["entries"][0]["title"] = json!("\u{200B}Make");
+    assert!(parse(&value).is_ok(), "an invisible character beside visible text is kept");
+    let schema = schemars::schema_for!(Manifest).to_value();
+    let declared = &schema["$defs"]["DeclaredEntry"]["properties"];
+    assert!(declared.get("title").is_some());
+    assert!(declared.get("description").is_some());
 }

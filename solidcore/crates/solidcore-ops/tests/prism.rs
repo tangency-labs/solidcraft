@@ -10,6 +10,7 @@
     clippy::float_cmp
 )]
 
+mod common;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_3, FRAC_PI_4, PI, TAU};
 
 use solidcore::math::det;
@@ -20,7 +21,9 @@ use solidcore_ops::prism::{
     prism_section, region_area, region_place, regions_overlap, segment_crossings, Contour,
     FillFailure, FillOptions, FillSide, PrismSection, RegionPlace,
 };
-use solidcore_ops::{make_box, make_cylinder, session, Body, BooleanOp, CheckLevel, Error};
+use solidcore_ops::{
+    blend, make_box, make_cylinder, session, Blend, Body, BooleanOp, CheckLevel, Corners, Error,
+};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
 fn all_fixes() {
@@ -3094,6 +3097,7 @@ fn a_channel_is_filled_in_the_records_types_and_a_refusal_comes_back_with_its_fi
         face,
         second_face: None,
         depth: None,
+        run_out: None,
     };
     let filled = fill_channel(&left, &right, None, &options(Contour::Flat))
         .unwrap()
@@ -3164,6 +3168,7 @@ fn bridged_walls_come_back_in_the_record_types_and_fill() {
         face: Contour::Flat,
         second_face: None,
         depth: None,
+        run_out: None,
     };
     let filled = fill_channel(&b.left, &b.right, None, &options)
         .unwrap()
@@ -3794,6 +3799,79 @@ fn region_place_tells_material_hole_outside_and_boundary() {
     ));
 }
 
+/// #24937: a plane holding a face of the body sections it in that face. The box (0,0,0) to
+/// (20,10,5) has one face in each of z = 5, z = 0 and x = 0; the closed set of the box's points
+/// on such a plane is the face itself, so the section is one region of 20 x 10 = 200 (top and
+/// bottom) and 10 x 5 = 50 (the end), not a refusal as an open section. A plane just outside
+/// (z = 5.5) holds no point of the box: no region.
+#[test]
+fn a_plane_holding_a_face_of_the_body_sections_it_in_that_face() {
+    all_fixes();
+    let body = make_box([0.0, 0.0, 0.0], [20.0, 10.0, 5.0]).unwrap();
+    let at = |z: f64| Plane {
+        origin: Vec3::new(0.0, 0.0, z),
+        ..Plane::XY
+    };
+    for (plane, expected) in [(at(5.0), 200.0), (at(0.0), 200.0), (Plane::YZ, 50.0)] {
+        let cut = plane_section_regions(&body, &plane, 1e-6).unwrap();
+        assert_eq!(cut.len(), 1, "{expected}");
+        assert!((cut.iter().map(area).sum::<f64>() - expected).abs() < 1e-9);
+    }
+    assert!(plane_section_regions(&body, &at(5.5), 1e-6)
+        .unwrap()
+        .is_empty());
+}
+
+/// #25109: a section curve given twice is kept once. The 10 mm cube with its vertical edge at
+/// x = 0, y = 0 rounded to radius 2 has the round's axis at (2, 2); the round meets the face
+/// y = 0 along the line x = 2, y = 0 (its tangent seam). On the plane x = 2 the round's circle
+/// (x - 2)^2 + (y - 2)^2 = 4 gives y = 0, so the body's points there are the whole square
+/// 0 <= y <= 10, 0 <= z <= 10: one region of 10 x 10 = 100. The seam lies on that plane and is
+/// an edge of both the round and the face y = 0, so the section gives it from each.
+#[test]
+fn a_plane_through_a_rounds_tangent_seam_sections_the_body_once() {
+    all_fixes();
+    let body = make_box([0.0; 3], [10.0, 10.0, 10.0]).unwrap();
+    let edge = common::edge_at(&body, [0.0, 0.0, 5.0]);
+    blend(&body, Blend::Round, &[edge], &[2.0], &[], Corners::Filled).unwrap();
+    let plane = Plane {
+        origin: Vec3::new(2.0, 0.0, 0.0),
+        ..Plane::YZ
+    };
+    let cut = plane_section_regions(&body, &plane, 1e-6).unwrap();
+    assert_eq!(cut.len(), 1);
+    assert!((cut.iter().map(area).sum::<f64>() - 100.0).abs() < 1e-9);
+}
+
+/// #25109: a section that stays open is refused as an open section, sited where it stays open.
+/// The sheet of the one face [0, 4] x [0, 3] of z = 0 has, on the plane x = 1, the points of
+/// the line from (1, 0, 0) to (1, 3, 0) only: a curve that bounds no area and ends at those two
+/// points, so the loop stays open at one of them.
+#[test]
+fn a_section_that_stays_open_is_refused_where_it_stays_open() {
+    all_fixes();
+    let sheet = solidcore_ops::sweep::planar_faces(&rectangle_curves(0.0, 0.0, 4.0, 3.0)).unwrap();
+    let plane = Plane {
+        origin: Vec3::new(1.0, 0.0, 0.0),
+        ..Plane::YZ
+    };
+    let refused = plane_section_regions(&sheet, &plane, 1e-6).unwrap_err();
+    let Error::SectionOpen {
+        at: [x, y, z],
+        joint,
+    } = refused
+    else {
+        panic!("{refused:?}");
+    };
+    assert!((x - 1.0).abs() < 1e-9 && z.abs() < 1e-9, "{x} {y} {z}");
+    assert!(y.abs() < 1e-9 || (y - 3.0).abs() < 1e-9, "{y}");
+    assert_eq!(joint, None);
+    assert_eq!(
+        refused.remedy(),
+        Some(solidcore_ops::error::Remedy::Unsupported)
+    );
+}
+
 /// A box's top face is the one planar face on the plane through its top, facing up with the
 /// face's area; a mid-height plane sections it in its footprint; overlap tells apart squares that
 /// share area from squares that only touch.
@@ -3866,4 +3944,247 @@ fn loop_distance_is_the_gap_between_loops_and_zero_where_they_touch() {
     assert!((gap - 2.0).abs() < 1e-9, "{gap}");
     assert_eq!(loop_distance(&square(0.0), &square(1.0), 1e-9), Some(0.0));
     assert_eq!(loop_distance(&square(0.0), &square(3.0), f64::NAN), None);
+}
+
+#[test]
+fn round_planar_offsets_match_parallel_body_area_and_erosion() {
+    use solidcore_ops::prism::offset_planar_regions;
+    all_fixes();
+    let source = rectangle(v(0.0, 0.0), v(1.0, 2.0));
+    let grown = offset_planar_regions(std::slice::from_ref(&source), 0.1).unwrap();
+    // Steiner's formula: A + perimeter*r + pi*r^2 = 2 + 6*0.1 + pi*0.01.
+    let measured: f64 = grown.iter().map(area).sum();
+    assert!(
+        (measured - (2.0 + 0.6 + PI * 0.01)).abs() < 1e-8,
+        "{measured}"
+    );
+    let shrunk = offset_planar_regions(std::slice::from_ref(&source), -0.1).unwrap();
+    // Inward parallel edges leave the 0.8 by 1.8 rectangle.
+    assert!((shrunk.iter().map(area).sum::<f64>() - 1.44).abs() < 1e-8);
+    assert!(offset_planar_regions(std::slice::from_ref(&source), -0.6)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        offset_planar_regions(std::slice::from_ref(&source), 0.0).unwrap(),
+        vec![source]
+    );
+}
+
+#[test]
+fn round_planar_path_buffer_keeps_arc_area_and_round_ends() {
+    use solidcore_ops::prism::buffer_planar_path;
+    all_fixes();
+    let line = [Seg2::Line {
+        a: v(0.0, 0.0),
+        b: v(2.0, 0.0),
+    }];
+    let capsule = buffer_planar_path(&line, 0.1).unwrap();
+    // A 2 by 0.2 strip, with two half-discs of radius 0.1.
+    assert!((capsule.iter().map(area).sum::<f64>() - (0.4 + PI * 0.01)).abs() < 1e-8);
+    let arc = [Seg2::Arc {
+        center: v(0.0, 0.0),
+        radius: 2.0,
+        start: 0.0,
+        sweep: PI,
+    }];
+    let bent = buffer_planar_path(&arc, 0.1).unwrap();
+    // A semicircular band: pi*(2.1^2-1.9^2)/2, plus one complete end disc.
+    assert!((bent.iter().map(area).sum::<f64>() - (0.4 * PI + PI * 0.01)).abs() < 1e-8);
+    let circle = [Seg2::Arc {
+        center: v(0.0, 0.0),
+        radius: 2.0,
+        start: 0.0,
+        sweep: TAU,
+    }];
+    let ring = buffer_planar_path(&circle, 0.1).unwrap();
+    assert!((ring.iter().map(area).sum::<f64>() - 0.8 * PI).abs() < 1e-8);
+    assert!(buffer_planar_path(&line, f64::NAN).is_err());
+    assert!(buffer_planar_path(&line, -0.1).is_err());
+}
+
+#[test]
+fn inward_round_offset_normalizes_overlap_and_expands_holes() {
+    use solidcore_ops::prism::offset_planar_regions;
+    all_fixes();
+    let ring = Region2 {
+        outer: Loop2::circle(v(0.0, 0.0), 3.0),
+        holes: vec![Loop2 {
+            segs: vec![Seg2::Arc {
+                center: v(0.0, 0.0),
+                radius: 1.0,
+                start: 0.0,
+                sweep: -TAU,
+            }],
+        }],
+    };
+    let eroded = offset_planar_regions(&[ring], -0.2).unwrap();
+    // The outer radius becomes 2.8, and the hole radius becomes 1.2.
+    assert!(
+        (eroded.iter().map(area).sum::<f64>() - PI * (2.8_f64.powi(2) - 1.2_f64.powi(2))).abs()
+            < 1e-8
+    );
+    let joined = [
+        rectangle(v(0.0, 0.0), v(2.0, 2.0)),
+        rectangle(v(1.0, 0.0), v(3.0, 2.0)),
+    ];
+    let eroded = offset_planar_regions(&joined, -0.1).unwrap();
+    // Normalize the union first: it is one 3 by 2 rectangle, so erosion leaves 2.8 by 1.8.
+    assert!((eroded.iter().map(area).sum::<f64>() - 2.8 * 1.8).abs() < 1e-8);
+}
+
+#[test]
+fn display_circle_facets_preserve_the_requested_angular_count() {
+    all_fixes();
+    let circle = Loop2::circle(v(0.0, 0.0), 2.0);
+    let faceted = cad_geom::buffer::faceted_loop(&circle, 64).unwrap();
+    assert_eq!(faceted.segs.len(), 64);
+    // Area of the regular 64-gon inscribed in a radius-2 circle: n*r^2*sin(tau/n)/2.
+    let expected = 128.0 * (TAU / 64.0).sin();
+    assert!((loop_area(&faceted) - expected).abs() < 1e-9);
+    assert!(cad_geom::buffer::faceted_loop(&circle, 0).is_err());
+    assert!(cad_geom::buffer::faceted_loop(&circle, 4097).is_err());
+}
+
+#[test]
+fn rounded_rectangle_profiles_keep_exact_corner_and_stadium_areas() {
+    all_fixes();
+    let rounded = cad_geom::buffer::rounded_rectangle(2.0, 3.0, 0.4).unwrap();
+    // Remove four r*r corner squares, replace them with one radius-r circle.
+    assert!((loop_area(&rounded) - (6.0 - (4.0 - PI) * 0.16)).abs() < 1e-9);
+    let oval = cad_geom::buffer::rounded_rectangle(1.0, 2.0, 0.5).unwrap();
+    // The central 1 by 1 strip and two half-discs of radius 0.5.
+    assert!((loop_area(&oval) - (1.0 + PI * 0.25)).abs() < 1e-9);
+    let circle = cad_geom::buffer::rounded_rectangle(1.0, 1.0, 0.5).unwrap();
+    assert!((loop_area(&circle) - PI * 0.25).abs() < 1e-9);
+    assert_eq!(circle.segs.len(), 1);
+    assert!(cad_geom::buffer::rounded_rectangle(1.0, 2.0, 0.6).is_err());
+}
+
+#[test]
+fn grouped_planar_openings_union_only_the_overlapping_row() {
+    all_fixes();
+    let base = rectangle(v(0.0, 0.0), v(10.0, 10.0));
+    let openings = [
+        rectangle(v(1.0, 1.0), v(3.0, 3.0)),
+        rectangle(v(2.0, 1.0), v(4.0, 3.0)),
+        rectangle(v(3.0, 1.0), v(5.0, 3.0)),
+    ];
+    let (result, skipped) =
+        solidcore_ops::prism::subtract_planar_openings(&[base], &openings).unwrap();
+    assert_eq!(skipped, 0);
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].holes.len(), 1);
+    // Three overlapping 2 by 2 squares make one 4 by 2 opening.
+    assert!((area(&result[0]) - 92.0).abs() < 1e-8);
+}
+
+/// Running out of fuel stops the grouped openings. It is not a refused group, which would be
+/// left closed and counted in `skipped`.
+#[test]
+fn grouped_planar_openings_stop_when_fuel_runs_out() {
+    use solidcore_ops::fuel::{self, Fuel};
+    all_fixes();
+    let base = rectangle(v(0.0, 0.0), v(10.0, 10.0));
+    // The two overlap and reach past the board's left edge, so the group needs a union and a
+    // subtraction.
+    let openings = [
+        rectangle(v(-1.0, 1.0), v(3.0, 3.0)),
+        rectangle(v(2.0, 1.0), v(4.0, 3.0)),
+    ];
+    let cut =
+        || solidcore_ops::prism::subtract_planar_openings(std::slice::from_ref(&base), &openings);
+    let mut stopped = 0;
+    // Double each call's limit until the work fits: every shorter limit must stop.
+    for power in 0..40 {
+        match fuel::within(Fuel::Limit(1 << power), cut) {
+            Err(Error::OutOfFuel { .. }) => stopped += 1,
+            Ok((result, skipped)) => {
+                assert_eq!(skipped, 0, "a stopped group was counted as refused");
+                // The openings remove 4 by 2 from the 10 by 10 board.
+                assert!((result.iter().map(area).sum::<f64>() - 92.0).abs() < 1e-8);
+                assert!(stopped > 0, "the smallest limit never ran out");
+                return;
+            }
+            Err(other) => panic!("limit 2^{power}: {other:?}"),
+        }
+    }
+    panic!("the cut never fit its fuel");
+}
+
+/// tangency-labs/solidcore#3751: a planar union whose second operand contains a gently curving
+/// polyline (as a skewed sheet-metal bend zone's side does) runs `boolean_2d` cleanup before
+/// copying that face into the primary operand. When `Line::join_with` merges `(-2e-5, 3) -> (0, 2)`
+/// and `(0, 2) -> (6e-6, 1.1)` (where `(0, 2)` is `6.32e-6 <= 1e-5` off their chord), the joined
+/// edge must end at `(6e-6, 1.1)` rather than extending the first segment's ray `1.2e-5 > 1e-5`
+/// past it; otherwise the copied face places the shared vertex off the next edge's curve and
+/// `sheet_regions` refuses the union ("an edge not read exactly in the plane").
+#[test]
+fn a_planar_union_keeps_a_gently_curved_polylines_vertices_exact() {
+    all_fixes();
+    let a0 = rectangle(v(0.0, -2.0), v(10.0, 0.0));
+    let b0 = Region2 {
+        outer: Loop2::polygon(&[
+            v(0.0, 0.0),
+            v(10.0, 0.0),
+            v(10.0, 3.0),
+            v(-2e-5, 3.0),
+            v(0.0, 2.0),
+            v(6e-6, 1.1),
+        ]),
+        holes: vec![],
+    };
+    let b1 = rectangle(v(20.0, 0.0), v(30.0, 2.0));
+    let b2 = rectangle(v(30.0, 0.0), v(40.0, 2.0));
+    let out = planar_regions_boolean(&[a0], &[b0, b1, b2], BooleanOp::Union, 1e-7).unwrap();
+    assert_eq!(out.len(), 2, "{out:?}");
+    for r in &out {
+        assert!(r.holes.is_empty(), "{r:?}");
+        assert!(closed(&r.outer, 1e-12), "{r:?}");
+    }
+    let assert_polygon = |loop2: &Loop2, expected: &[Vec2]| {
+        assert_eq!(loop2.segs.len(), expected.len(), "{:?}", loop2.segs);
+        let pts: Vec<Vec2> = loop2
+            .segs
+            .iter()
+            .map(|s| match *s {
+                Seg2::Line { a, .. } => a,
+                other => panic!("expected straight segment, got {other:?}"),
+            })
+            .collect();
+        let offset = pts
+            .iter()
+            .position(|p| {
+                (p.x - expected[0].x).abs() < 1e-12 && (p.y - expected[0].y).abs() < 1e-12
+            })
+            .unwrap_or_else(|| panic!("missing vertex {:?} in {pts:?}", expected[0]));
+        for (i, want) in expected.iter().enumerate() {
+            let got = pts[(offset + i) % pts.len()];
+            assert!(
+                (got.x - want.x).abs() < 1e-12 && (got.y - want.y).abs() < 1e-12,
+                "vertex {i}: got {got:?}, want {want:?} (all {pts:?})"
+            );
+        }
+    };
+    assert_polygon(
+        &out[0].outer,
+        &[
+            v(0.0, -2.0),
+            v(10.0, -2.0),
+            v(10.0, 3.0),
+            v(-2e-5, 3.0),
+            v(6e-6, 1.1),
+        ],
+    );
+    assert_polygon(
+        &out[1].outer,
+        &[v(20.0, 0.0), v(40.0, 0.0), v(40.0, 2.0), v(20.0, 2.0)],
+    );
+    // Exact area of (0,-2)->(10,-2)->(10,3)->(-2e-5,3)->(6e-6,1.1):
+    // 50 + 0.5 * (2e-5 - 6e-6) * 1.9 - 0.5 * 6e-6 * 3.1 = 50.000004.
+    assert!(
+        (area(&out[0]) - 50.000004).abs() < 1e-9,
+        "got {}",
+        area(&out[0])
+    );
+    assert!((area(&out[1]) - 40.0).abs() < 1e-9, "got {}", area(&out[1]));
 }

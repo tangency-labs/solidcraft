@@ -468,6 +468,74 @@ fn an_extruded_arc_is_its_cylinder_however_its_weights_are_scaled() {
     assert!(frame.origin[0].abs() <= 1e-12 && frame.origin[2].abs() <= 1e-12, "centre {:?}", frame.origin);
 }
 
+/// Elevate the homogeneous quadratic quarter circle to degree three:
+/// Q0=P0, Q1=(P0+2P1)/3, Q2=(2P1+P2)/3, Q3=P2.
+/// End weights are one and the two inner weights are equal.
+fn cubic_extruded_arc(non_circular: bool) -> Record {
+    let r = 7.0;
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let quadratic = [[r, 0.0, 0.0, 1.0], [r * w, 0.0, r * w, w], [0.0, 0.0, r, 1.0]];
+    let mut row = [
+        quadratic[0],
+        std::array::from_fn(|k| (quadratic[0][k] + 2.0 * quadratic[1][k]) / 3.0),
+        std::array::from_fn(|k| (2.0 * quadratic[1][k] + quadratic[2][k]) / 3.0),
+        quadratic[2],
+    ];
+    if non_circular {
+        // Preserve symmetric weights and end points, but move the inner Cartesian
+        // poles radially by changing their weights alone. This is no circular arc.
+        row[1][3] *= 1.01;
+        row[2][3] *= 1.01;
+    }
+    let mut record = extruded_arc([([r, 0.0], 1.0), ([r, r], w), ([0.0, r], 1.0)], 3.0);
+    record.faces[0].surface = Surface::RationalSpline {
+        u_knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, 3.0, 3.0],
+        homogeneous: row.into_iter().map(|p @ [x, y, z, w]| vec![p, [x, y + 3.0 * w, z, w]]).collect(),
+    };
+    record
+}
+
+#[test]
+fn a_non_circular_symmetric_rational_cubic_extrusion_stays_a_spline() {
+    let record = cubic_extruded_arc(true);
+    let made = analytic::analytic(&record).expect("a non-circular cubic must not refuse the B-rep");
+    assert!(matches!(made.faces[0].surface, Surface::RationalSpline { .. }));
+    assert_eq!(made.faces[0].surface, record.faces[0].surface);
+}
+
+#[test]
+fn a_degree_elevated_circular_cubic_extrusion_is_its_cylinder() {
+    let record = cubic_extruded_arc(false);
+    let made = analytic::analytic(&record).unwrap();
+    let Surface::Cylinder { radius, .. } = made.faces[0].surface else { panic!("expected a cylinder") };
+    assert!((radius - 7.0).abs() <= 1e-12, "radius {radius}");
+}
+
+/// A spline face with a vertex loop stays the spline it is, even on an exact circular arc: an
+/// SMLib cylinder takes no vertex loop, and the loop has no pcurve to bound a cylinder's range.
+/// SMLib's fillet leaves such a loop where a blend closes to a point on a spline face; the
+/// import refused the whole result ("a vertex loop on a cylinder's face"), so every fillet whose
+/// result had one failed, as the base-to-pipe fillet of #30299 did. The same face without the
+/// vertex loop is the cylinder, so the face reaches the cylinder test.
+#[test]
+fn a_spline_face_with_a_vertex_loop_stays_the_spline_it_is() {
+    let (r, half) = (7.0_f64, 50.0_f64.to_radians());
+    let profile = [
+        ([r * half.det_cos(), -r * half.det_sin()], 1.0),
+        ([r / half.det_cos(), 0.0], half.det_cos()),
+        ([r * half.det_cos(), r * half.det_sin()], 1.0),
+    ];
+    let bare = extruded_arc(profile, 3.0);
+    assert!(matches!(analytic::analytic(&bare).unwrap().faces[0].surface, Surface::Cylinder { .. }));
+    let mut record = bare.clone();
+    record.vertices.push(Vertex { point: [r, 1.5, 0.0], tolerance: 1e-6 });
+    record.faces[0].loops.push(Loop::Vertex { vertex: 0 });
+    let made = analytic::analytic(&record).expect("a vertex loop on a spline face is taken");
+    assert!(matches!(made, std::borrow::Cow::Borrowed(_)), "the record goes as it is");
+    assert!(matches!(made.faces[0].surface, Surface::RationalSpline { .. }), "{:?}", made.faces[0].surface);
+}
+
 /// Equal plane coefficients mean equal parameters. Projecting the domain corners back onto
 /// the same rounded axes instead grows the box on each record import.
 #[test]
@@ -500,4 +568,14 @@ fn a_plane_import_still_maps_scaled_and_skew_axes() {
         // X = 2u (+ v for the skew frame), Y = 3v, so these are the exact corner bounds.
         assert_eq!(a.reals[&flat::FACE_RANGE], range);
     }
+}
+
+#[test]
+fn a_nearly_parallel_plane_keeps_its_original_normal() {
+    let mut a = Arrays::default();
+    plane(&mut a, [7.0, -11.0, 23.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1e-13], [[0.0, 10.0], [0.0, 30.0]], true).unwrap();
+    assert_eq!(a.reals[&flat::FACE_PLANE_AXIS], [0.0, -1.0, 0.0]);
+    assert_eq!(a.reals[&flat::FACE_PLANE_REF_DIRECTION], [1.0, 0.0, 0.0]);
+    assert_eq!(a.reals[&flat::FACE_PLANE_Y_AXIS], [0.0, 0.0, 1.0]);
+    assert_eq!(a.reals[&flat::FACE_RANGE], [0.0, 0.0, 40.0, 30.0 * 1e-13]);
 }

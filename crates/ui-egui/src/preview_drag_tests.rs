@@ -17,7 +17,9 @@ fn colors() -> Colors {
         cut_tint: true,
         replaced_ghost: true,
         glass_new: false,
-        wireframe: false,
+        style: 0,
+        wire_edge: [0, 0, 0, 255],
+        hidden_edge: [0, 0, 0, 255],
     }
 }
 
@@ -47,7 +49,7 @@ fn check_drag(s: &Session, commands: impl Fn(i32) -> Vec<(String, Value)>, base_
         pv.running_tool = as_new_body(&old).is_some();
         pv.running_stream_key = stream_key(&old, s.revision, colors());
         let built = compute_tool(s, &old, colors()).unwrap();
-        tx.send(Ok(built)).unwrap();
+        tx.send(WorkerResult::settled(Ok(built))).unwrap();
         pv.poll(key, stream_key(&new, s.revision, colors()));
         assert!(pv.active && pv.error.is_none(), "completed geometry must show during the drag: {:?}", pv.error);
         assert!((pv.bounds.max.z - base_z - f64::from(finished)).abs() < 1e-8);
@@ -177,7 +179,7 @@ fn distance_results_reject_other_setups_and_obsolete_errors() {
             running_stream_key: stream_key(&old, s.revision, colors()),
             ..Default::default()
         };
-        tx.send(Ok(built)).unwrap();
+        tx.send(WorkerResult::settled(Ok(built))).unwrap();
         pv.poll(job_key(&current, revision, colors()), stream_key(&current, revision, colors()));
         assert!(!pv.active && pv.error.is_none() && pv.shown_key.is_none());
     }
@@ -203,7 +205,7 @@ fn fillet_preview_keeps_moving_while_its_radius_changes() {
         pv.running = Some((old_key, rx));
         pv.running_tool = false;
         pv.running_stream_key = stream_key(&old, s.revision, colors());
-        tx.send(compute(&s, &old, colors())).unwrap();
+        tx.send(WorkerResult::settled(compute(&s, &old, colors()))).unwrap();
         pv.poll(key, stream_key(&new, s.revision, colors()));
         assert!(pv.active && pv.error.is_none(), "the finished radius shows during the drag: {:?}", pv.error);
         assert_eq!(pv.shown_key, Some(old_key));
@@ -226,7 +228,7 @@ fn a_new_selection_does_not_wait_for_the_previous_selections_preview() {
         .collect();
     let keys = |c: &[(String, Value)]| (job_key(c, s.revision, colors()), stream_key(c, s.revision, colors()));
     let running = |pv: &mut PreviewState, c: &[(String, Value)]| {
-        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        let (tx, rx) = std::sync::mpsc::channel::<WorkerResult>();
         let progress = Arc::new(Progress::default());
         pv.running = Some((keys(c).0, rx));
         pv.running_progress = Some(progress.clone());
@@ -249,7 +251,7 @@ fn a_new_selection_does_not_wait_for_the_previous_selections_preview() {
     assert!(pv.running.is_some() && !waited.is_cancelled(), "with {DETACHED} jobs left behind, the next obsolete one is waited for");
 
     // One that was left behind ends: its result is dropped and its place is free again.
-    left[0].0.send(Err("stopped".into())).unwrap();
+    left[0].0.send(WorkerResult::settled(Err("stopped".into()))).unwrap();
     pv.poll(key, stream);
     assert!(pv.detached.len() == DETACHED && waited.is_cancelled(), "the waited one is left behind in turn");
     assert!(pv.running.is_none() && pv.shown_key.is_none() && pv.error.is_none(), "no obsolete result is shown");
@@ -344,7 +346,7 @@ fn a_rectangular_pattern_preview_leaves_runs_for_old_values_behind() {
     assert_eq!(one, stream_key(&pattern("1 mm"), 7, colors()));
     let s = fixture();
     let mut pv = PreviewState::default();
-    let (tx, rx) = std::sync::mpsc::channel::<Job>();
+    let (tx, rx) = std::sync::mpsc::channel::<WorkerResult>();
     pv.running = Some((job_key(&pattern("1 mm"), s.revision, colors()), rx));
     pv.running_stream_key = stream_key(&pattern("1 mm"), s.revision, colors());
     pv.poll(job_key(&pattern("15 mm"), s.revision, colors()), stream_key(&pattern("15 mm"), s.revision, colors()));
@@ -352,11 +354,12 @@ fn a_rectangular_pattern_preview_leaves_runs_for_old_values_behind() {
     drop(tx);
 }
 
-/// A loft preview left behind by a dragged end arrow stops inside the kernel's check that its
-/// walls do not fold (#28187). Both ends turned in by 60 degrees at strength 2.9 fold, and the
-/// kernel takes about 6 seconds (on an M1 Pro) to refuse that. Cancelled once the loft is being
-/// built, the job ends within moments, so the drag's latest value need not wait for it: the
-/// check stops at its next patch, not after it ran out its budget.
+/// A loft preview left behind by a dragged end arrow stops within moments of being cancelled
+/// (#28187), so the drag's latest value need not wait for it. Both ends turned in by 60 degrees at
+/// strength 2.9 fold. The kernel's check that the walls do not fold used to take about 6 seconds
+/// (on an M1 Pro) to refuse that; since solidcore#3767 its search gives up once it stops making
+/// progress, well under a second. Cancelled as soon as the loft is being built, the job ends either
+/// cancelled inside its kernel work or with the loft's fold refusal, and either way within 2 s.
 #[test]
 fn a_folding_loft_preview_left_behind_stops_inside_its_check() {
     let mut s = solidcraft_engine_app::session_new(solidcraft_engine::doc::Document::new("Folding loft"));
@@ -384,16 +387,24 @@ fn a_folding_loft_preview_left_behind_stops_inside_its_check() {
         assert!(t0.elapsed() < std::time::Duration::from_secs(30), "the preview never reached the loft");
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    std::thread::sleep(std::time::Duration::from_millis(300));
     progress.cancel();
     let cancelled = std::time::Instant::now();
     let job = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("the cancelled preview ends");
     let stopped = cancelled.elapsed();
-    let error = match &job {
+    let error = match &job.job {
         Ok(built) => built.error.clone(),
         Err(e) => Some(e.clone()),
     };
     let error = error.expect("a cancelled loft builds nothing");
-    assert!(error.contains("cancelled"), "the loft ends cancelled: {error}");
+    assert!(error.contains("cancelled") || error.contains("may fold"), "the loft ends cancelled or refused as folding: {error}");
     assert!(stopped < std::time::Duration::from_secs(2), "the check ran on for {stopped:?} after the cancel");
+}
+
+/// #31181: a Cell Grid value typed over another drops that one's preview, so its key is a stream
+/// key, and each value is its own setup.
+#[test]
+fn a_typed_over_cell_grid_value_is_not_waited_for() {
+    let grid = |irregularity| vec![("solid.cell_grid".into(), json!({"size":"6 mm","irregularity":irregularity}))];
+    assert!(stream_key(&grid("1"), 7, colors()).is_some());
+    assert_ne!(stream_key(&grid("1"), 7, colors()), stream_key(&grid("2"), 7, colors()));
 }

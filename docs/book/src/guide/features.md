@@ -58,9 +58,14 @@ does the same.
 | Panel | Features |
 |---|---|
 | Create | extrude (one side, two sides, symmetric, taper, start offset, to a distance or through all; new body, join, cut, intersect; thin walls along curves), revolve, sweep, loft, box, cylinder, sphere, torus, coil, pipe, rib, web, emboss, hole (simple, counterbore, countersink, tapped; on faces, at distances from edges, or at sketch points), thread, shaft spline, rectangular/circular/path patterns, mirror |
-| Modify | press pull, fillet, chamfer, shell, draft, scale, combine, split body, offset face, replace face, move/copy, align, remove |
+| Modify | press pull, fillet, chamfer, shell, draft, parting draft, scale, combine, split body, offset face, replace face, move/copy, align, remove |
 | Construct | offset plane (at a distance or through a point), plane at angle, plane along path |
 | Inspect | measure, section analysis, interference, compare bodies, curvature comb and map, zebra, draft, minimum radius, isocurves, centre of mass, surface types |
+
+**Move/Copy** (M) can move several parts in succession. Select a body or component, position it
+and click **Apply**. The window stays open with the selection cleared, ready for the next part.
+To move the same part again, select it again. **Done** applies the last move and closes the
+window. **Cancel** discards the current preview and keeps moves and copies already applied.
 
 **Surface Types** (Solid › Inspect) colours every face by the surface the kernel stores it on, in
 the same colours as Component Colors: a plane keeps the body grey, and a cylinder, cone, sphere,
@@ -74,21 +79,25 @@ it with how long that feature took to build (the kernel keeps no time per face).
 its own setting, as with Component Colors. Scripts and agents use `inspect.surface_types` to turn
 it on or off and `inspect.face_kernel_info` for the same data.
 
-**Quick measurement** (off by default; turn it on under Preferences › Interface): with edges,
-faces, sketch curves or points selected, the view's bottom right corner, above History, shows
-what they measure: an edge's length (Ø and R for a round one), a face's area and perimeter, a point's
-position, two items' distance and angle, several edges' or faces' total. A click copies it. The Measure tool
-(I) does more. With its **Spacing of several holes** option ticked, three or more round edges or
+**Quick measurement** shows the size of your selection in the bottom right corner of the view,
+above History. It is off by default. To turn it on, open Measure (**I**), tick
+**Quick measurement on selection** and close Measure. You can also use **Display › Show › Quick measurement**
+on the navigation bar, press **S** and search for **Quick Measurement**, or use
+**Preferences › Graphics › In the view › Quick measurement**. All four controls change the same setting.
+
+Select an edge for its length, a circle for its diameter and radius, a face for its area and
+perimeter, or a point for its position. Select two items for their distance or angle. Click the
+readout to copy it. For a distance, the click also shows or hides the X, Y and Z offsets.
+
+The Measure tool (**I**) does more. With its **Spacing of several holes** option ticked, three or more round edges or
 holes measure together: the gap between each neighbouring pair in order along the row, the span,
 whether the spacing is even (and the gap that differs when a hole is left out), and for a bolt
 circle its pitch-circle diameter and the angle between holes.
 
-To measure the total length of a mixed chain of three or more lines, arcs or other sketch curves,
-turn on Quick measurement, then add the curves to the selection with Shift-click. The readout
-shows their count and combined length, including arc lengths, and updates as the selection changes.
-The curves need not be connected. Selecting only faces or sketch regions instead totals their area.
-For one or two items, use the readout or the Measure tool (I); two items show their distance and
-angle rather than a cumulative path length.
+With Quick measurement on, Shift-click two or more edges or sketch curves to see their count
+and combined length, including arc lengths. The curves need not be connected. Two edges also
+show their distance or angle when available. Selecting three or more faces or sketch regions
+shows their total area.
 
 **Scale bar** (off by default; turn it on in the View menu at the right end of the navigation bar): the view's
 bottom left corner shows a bar and the length it stands for, such as `20 mm`. The length is a round
@@ -126,8 +135,9 @@ still to finish.
 
 **Target Bodies** shows the bodies a Join, Cut or Intersect will use, in Extrude, Revolve, Sweep,
 Loft, Coil, Pipe, Thicken and the Box, Cylinder, Sphere, Torus and Cone, and OK stores exactly
-those. In Extrude, Revolve, Sweep and Loft it starts with the body the profile is sketched on (or
-whose face it uses) as soon as you pick it, for all three operations. A profile on no body, and
+those. In Extrude, Revolve, Sweep and Loft a Join starts with the body the profile is sketched
+on (or whose face it uses) as soon as you pick it. A Cut or Intersect starts at All, so a cut
+sketched on one body's face still goes through every body it meets. A profile on no body, and
 the other features, leave it empty. Until you pick or remove a body there, the box follows your
 other choices; after that it keeps yours. Left empty, the box says **All**: a Join joins every
 body the feature touches or intersects, a Cut cuts every body it intersects, and an Intersect
@@ -285,9 +295,13 @@ Pick a target away from the axis so its angular position is defined.
 **To Object** also takes an origin or construction plane, or a construction point. The revolve
 follows the plane or the point when a parameter moves it, and Edit Feature shows it again.
 Scripts and MCP use `to: {plane: "Stop"}` (or just the plane's name) and
-`to: {construct_point: "P1"}`. The plane must hold the axis: the revolve stops at the first
+`to: {construct_point: "P1"}`. A plane that holds the axis stops the revolve at the first
 half of the plane it meets, turning its own way; the half that holds the profile does not stop
-it. A plane that does not hold the axis gives no end, so it is refused.
+it. A plane that does not hold the axis, or a planar face of a body (`to: {face: [x, y, z]}`),
+ends the solid in that plane instead: each point of the profile turns until it meets the
+plane, so the end face lies on it. A plane the profile can't reach, one that crosses the
+starting profile, or one too close to it to build the thin solid between is refused and the
+message says which.
 
 For **Emboss** on a picked face, select the face (planar, a cylinder wall outside or a bore, or
 another curved face) and a sketch profile. **Deboss** cuts into the face (outwards from a bore, which an Emboss raises towards the axis; a Deboss that would break through the outer wall is refused). On a
@@ -432,20 +446,45 @@ Fillets and chamfers handle straight edges between planar faces, whole smooth lo
 neighbouring edges with mitred or spherical corners, and closed chains of curved edges (a rolling
 ball). See the roadmap's [known limitations](https://github.com/tangency-labs/solidcraft/blob/main/docs/roadmap-detail.md#known-limitations) for the rest.
 
-**Continuity** in the Fillet dialog chooses how a constant round meets its faces: **Tangent (G1)**,
-the circular round (the default), or **Curvature (G2)**, which blends straight edges between two
-planar faces with a G2 section instead of a circular arc. The tangent plane and curvature match
-each side face: curvature goes to zero at both contact rails, unlike a circular G1 fillet. The
-section's fullness gives it the same area as the circular section, so with perpendicular ends a
-G2 round changes the volume as much as a G1 round of that radius (removing material on a convex
-edge, adding it on a concave one) although its shape differs. With sloped ends the two volumes
-can differ. Each end
-must meet one planar face; perpendicular and sloped planar ends are supported. Curved
-edges/faces, multi-face ends, and intersecting corner blends are not supported; they return
-an error, not a G1 fallback.
-**Equivalent Radius** sets the same contact setback as a circular fillet (for a right angle,
-setback equals the entered value); it is not a constant curvature radius. Reduce/Taper to Fit
-are unavailable for this type.
+**Corners** in the Chamfer dialog shows when three or more of the picked edges meet at a corner
+and every edge that meets there is picked, such as all three edges of a box corner. It sets how the chamfers close that corner. **Mitre**, the
+default, runs the chamfers on until they meet in a point. **Chamfer** cuts the corner itself off
+with a flat face through the ends of the chamfers. A chamfered corner is made for equal-distance
+chamfers only, so the row is greyed out for a chamfer with two distances or an angle.
+
+To round only the edge where two faces meet, pick those two faces in **Fillet** and turn on
+**Between faces**. The faces must be adjacent on one solid. By default Fillet rounds eligible
+boundary edges on both faces. It skips smooth joins, so a plate with rounded outer edges
+can still have its hole rim rounded on its own. **Between faces** keeps only the shared edges and stops at their
+ends, even when a tangent edge continues beyond them. Editing the fillet shows the saved edges.
+For a variable or spline radius, turn off **Between faces** and pick an edge to set the start point.
+
+For example, on a 40 × 30 × 10 mm box at the origin, the top and front faces share a 40 mm edge.
+
+```json
+{"command":"solid.fillet","params":{"between_faces":[[20,15,10],[20,0,5]],"radius":2}}
+```
+
+**Continuity** in the Fillet dialog controls how the round meets the adjacent faces.
+**Tangent (G1)**, the default, uses a circular section. **Curvature (G2)** matches both
+the tangent plane and the curvature of each face along the join. Where the round meets
+a plane, its curvature goes to zero.
+
+You can use **Curvature (G2)** on straight edges and on curved edges. For example,
+round the edge between two spline faces of a loft, or the closed rim of an extruded
+periodic spline. A closed rim has no end faces. To check the joins, run
+`inspect.continuity` on the body and look for the two seams along the fillet.
+
+At **Curvature (G2)**, **Radius** sets the same contact setback as a circular fillet of that radius,
+and it keeps the value typed when you switch Continuity. Where two
+planes meet at a right angle, the setback equals the entered value. On a curved
+face, the setback can differ even at a right angle. Curvature varies across the round.
+Reduce and Taper to Fit are unavailable for this type.
+
+On a straight edge between planes, the G2 section has the same area as the circular
+section. With perpendicular ends, both rounds therefore remove the same volume at a
+convex edge or add the same volume at a concave edge. With sloped ends the volumes
+can differ.
 
 Scripts and MCP use the same command, for example on a 20 mm box:
 ```json
@@ -474,6 +513,36 @@ curvature-continuous (G2) patch, so reflections run through it without a kink). 
 takes **Constant radius** and **Exact** fit. Its **Setback** is how far along each edge from the
 corner the patch starts, one distance for every corner (`setbacks`); left empty, it is 1.5 × the
 radius.
+
+Parting Draft drafts every wall of a body away from a parting plane, on both sides, without the
+need to pick faces. It is meant for a pattern or a casting that splits at a parting line. Walls
+are the faces that run along the direction of pull, which is square to the parting plane: flat
+sides, and the round sides of bosses and holes whose axis runs along the pull. Tops and bottoms,
+which face along the pull, are left alone, and so are rounds the parting plane cuts through their
+axis, which have natural draft. A hole whose axis lies in the parting plane has natural draft too,
+since each half is open at the parting line; a long or small one is often cored when cast.
+Certain shapes are refused, including a face that leans back
+toward the parting plane (an undercut), a hole or inside round not square to the parting plane,
+and a round that can't follow the drafted walls. The refusal, shown in the dialog, names the faces
+and says how to deal with them. **Keep undrafted** leaves a face exactly
+as drawn, which suits a cored bore or a machined face.
+
+**Method** sets where the walls keep the size you designed. **Enlarge at parting line** (the
+default) adds material: both sides grow to one outline at the parting line, H × tan(angle)
+larger, where H is the height of the taller side. The far end of the taller side keeps its size,
+and the far end of a shorter side comes out larger by (H − its height) × tan(angle). **Shrink at
+far ends** removes material: the walls keep their size at the parting line and get smaller
+toward the far ends. **Split body** splits the part into two bodies at the parting plane, one for
+each side, named ‹body› (pos) and ‹body› (neg) unless you name them. It is not available when the
+parting plane lies on a face of the part (a flat-back pattern), since there is only one side to
+draft.
+
+Scripts and MCP use `solid.parting_draft`, for example a block parted on XY at 1°:
+```json
+{"command": "solid.parting_draft", "params": {"plane": "XY", "angle": 1}}
+```
+The reply lists the body's faces by what was done with each: `kept`, `drafted`, `kept_taper`,
+`natural_draft` and `left_alone`.
 
 Feature references to faces and edges are stored by name, so an upstream edit that moves geometry
 keeps them on the right face (see [Persistent naming](../dev/naming.md)). When a reference can't
@@ -512,9 +581,9 @@ clicked, carried on past its edges) and **Picked faces** (that face and any you 
 an axis. Use it to sketch on a slope, for example the angled flange of a bracket.
 
 1. Choose **Construct › Plane at Angle**.
-2. For **Plane**, click the plane or flat face to turn from.
+2. For **Plane**, click the plane or flat face to turn from, or leave it empty for the shortcuts below.
 3. For **Axis**, click the line to turn about: a straight edge, a sketch line or a construction
-   axis. A round edge or a cylinder face gives its own axis.
+   axis, or choose a world X, Y or Z axis. A round edge or a cylinder face gives its own axis.
 4. Type the **Angle** (it starts at 45 deg). A negative angle turns the plane the other way. When
    **Plane** is an origin or construction plane and the option below is **Default**, you can also
    drag the handle in the view.
@@ -528,16 +597,47 @@ The **Axis** option under the angle says how the axis is used:
 | Through the axis | The picked plane is first brought onto the axis, so the new plane contains the whole axis. |
 | Use axis direction only | Only the direction of the axis counts. The plane turns about a line in that direction through **Pivot** (a vertex, sketch point or construction point) projected onto the picked plane, or through the plane's origin if you pick none. |
 
-You can leave **Plane** empty and pick only a straight edge or a sketch line as the **Axis**. The
-new plane goes through it. At 0° it lies on a flat face along the edge, or stands square to the
-line's sketch. So the edge needs a flat face along it, and the line must belong to a 2D sketch,
-not a 3D one. **Use axis direction only** needs a **Plane**.
+Leave **Plane** empty to make the plane pass through the selected **Axis**. The 0° reference depends on the pick:
+
+- **Origin or construction axis:** XY aligned to the axis. XZ is used instead only when the length
+  of the unit XY normal projected perpendicular to the current axis is at most `1e-6`.
+  This length is the sine of the angle between the axis and vertical: even an axis 1° off
+  vertical uses XY.
+- **Straight edge with an adjacent flat face along it:** that face supplies the reference.
+  A straight edge without such a face cannot be used alone.
+- **2D sketch line:** a plane perpendicular to the sketch. A 3D sketch line cannot be used alone.
+
+This reference is calculated anew from the current axis or supporting geometry at each rebuild;
+it is not a stored base plane. Explicitly picked planes are unchanged by this automatic choice.
+
+**Use axis direction only** needs a **Plane**; it is unavailable when using the axis alone.
 
 From a script, the command is `construct.plane.at_angle`:
 
 ```json
 [{"command": "construct.plane.at_angle", "params": {"base": "XY", "axis": "Y", "angle": "30 deg"}}]
 ```
+
+Omit `base` to use the axis alone, including an explicit `{"origin": [0, 0, 10], "dir": [1, 0, 0]}`.
+
+## Turning a construction plane or axis around
+
+A construction plane faces one way, and a construction axis points one way. Sketches and features
+built on them follow that way. If a plane faces the wrong way, a sketch on it faces the wrong way
+too, and an offset plane from it goes to the wrong side.
+
+To turn one around, edit it (double-click it, or **Edit Feature**) and tick **Reverse normal** for a
+plane, or **Reverse direction** for an axis, under **Options**. The same option is in the window
+when you make one. An arrow in the view shows which way the plane faces or the axis points.
+
+- A plane stays where it is, and its normal points the other way. Sketches on it turn over, and
+  offset planes from it go to the other side.
+- An axis stays where it is, and points the other way. A plane at an angle about it, and a
+  circular pattern of less than a full turn about it, turn the other way. A revolve about it
+  stays as it is: it turns the way its own direction option says.
+
+The plane or axis stays the same feature, so you don't need to fix what is built on it one by
+one. From a script, give `reverse: true` to any `construct.plane.*` or `construct.axis.*` command.
 
 ## Cell Grid
 
@@ -645,9 +745,9 @@ measured as `inspect.measure` measures a body. When the cut cannot be made, the 
 and centre are not measured (`measured_by: "not measured"`, null values, `not_measured` gives the
 cut's error), and never estimated; its deviation, area, faces and box are still given, and the
 side's total is null. `identical` is true when no region is found, and `verdict` says it in one
-line. `warnings` lists what makes the result less certain: a body whose surface does not enclose
-the volume it measures (open, or with faces that failed to import), and a cut that could not be
-made. With `color`, the faces that hold a region turn
+line. `warnings` lists what makes the result less certain: a body with faces that do not mesh
+(the comparison reads its surface without them), and a cut that could not be made. With
+`color`, the faces that hold a region turn
 red where only `a` has material and green where only `b` has, on both bodies: the faces mostly
 beyond the tolerance (a small change on a large face leaves the face alone), or, for a region
 with none, the face with the largest share.
@@ -728,18 +828,31 @@ still be added through `set`. The fields of the common features:
 | Extrude | `extent`: {`distance`, `direction`: positive\|negative\|symmetric, `distance2`, `start_offset`, `through_all`, `taper`, `taper2`, `to`, `to_offset`, `from`}; `operation`: new_body\|join\|cut\|intersect; `targets`; `profiles`; `sketch`; `thin`: {`curves`, `thickness`, `side`: center\|inside\|outside\|two_sides, `thickness2`} |
 | Revolve | `angle`, `angle2`, `symmetric`, `axis`, `to`, `operation`, `targets`, `profiles`, `sketch` |
 | Fillet | `radius`, `edges` (a point on each edge), `body`, `style`, `edge_radii` (one radius per edge) |
-| Chamfer | `distance`, `distance2` or `angle`, `flip`, `edges`, `body` |
+| Chamfer | `distance`, `distance2` or `angle`, `flip`, `edges`, `body`, `corner` (mitre\|chamfer) |
 | Box | `length`, `width`, `height`, `corner`, `operation` |
 | Cylinder | `radius`, `height`, `base`, `axis`, `operation`, `references` (an `edge` point and a `distance` each, as a hole's) |
 | Hole | `diameter`, `depth`, `position`, `direction`, `hole` (simple, drilled, counterbore, countersink), `thread`, `to`, `references` (an `edge` point and a `distance` each), `far` (a counterbore or countersink on the far side) |
 | Shell | `thickness`, `faces`, `direction`, `body`, `tangent_chain` |
 | Draft | `angle`, `faces`, `neutral`, `pull`, `body` |
+| Parting Draft | `plane`, `angle`, `method`: enlarge\|shrink, `split`, `body`, `exclude` (a point on each face to keep undrafted) |
 | Offset face | `distance`, `faces`, `body` |
 | Transform Face | `face`, `body`, `translate`, `rotate_axis`, `origin`, `angle` |
 | Pattern | `pattern` (its kind and counts/spacing), `features`, `bodies` |
 | Mirror | `plane`, `features`, `bodies`, `combine` |
 
 For any other feature, `timeline.inspect` shows the fields.
+
+A hole placed by length expressions keeps them in `at`, and one placed at a single sketch point
+follows that point; its `position` stays the point it was given when it was made. For such a hole
+`timeline.inspect` also returns `position_now`: where the expressions or the point place it now,
+after a parameter or the sketch changed.
+
+`timeline.inspect {features}` reads several features in one call: a list of feature ids, or
+`"all"` for every feature in timeline order. It replies with `document_id` and `revision`, as
+`document.revision` gives them, and with `features`, one item per feature. Each item is what
+`timeline.inspect {feature}` gives, plus `component`: the feature's component, 0 for the root.
+`missing` lists the ids that name no feature. The list takes ids only, not names, because a name
+is looked up in the active component.
 
 Where a command takes a face as a point (`face.delete`, `solid.shell`, `solid.draft`,
 `solid.offset_face`, `solid.transform_face`, `solid.split_face`, the `faces` of `solid.replace_face`, and the `face` of

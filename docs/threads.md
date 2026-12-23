@@ -206,6 +206,44 @@ face along the thread, not one per half turn. A hole saved before opens with its
 (`half_turn_flanks`, `crates/doc/src/format/pending/tapped-continuous-flanks.rs`), and an edit
 keeps them.
 
+A Thread's modelled groove starts round the axis on the y axis of the frame the face's cylinder was
+built on (`solidcraft_kernel::cylinder_start_at`), and a taper thread's crest cone has its seam
+there too. A cylinder's frame has its x axis where the circle it was made from starts: a Cylinder
+starts its circle a little over a third of a right angle round from its plane's x axis
+(`SEAM_ANGLE`), a sketch circle on its sketch's x axis. The frame is turned back by that angle, so
+the groove starts on the plane's y axis, clear of the seam's edge. This is done on the side of a
+Cylinder and of an extruded sketch circle, whose making the document reads from the face's name
+(`face_seam` in `crates/doc/src/eval_thread.rs`). On any other face, such as an imported or
+revolved one or a hole's wall, the groove starts on the world axes, as a Thread
+saved before does.
+Along the axis the groove starts at the end the frame's own axis starts from. A thread reads every
+cylinder's axis pointing one way, so on a part turned end over end the frame's axis points against
+it (`CylinderStart::reversed`): the groove is then built along the frame's axis, from that end, with
+every end, runout and taper read from there. The frame moves and turns with the part, so a shaft
+threaded and then turned is the same solid as the shaft turned and then threaded, turned about its
+own axis or end over end (#16875). On a cylinder built as a primitive along Z or X, the groove
+starts exactly where threads started before; along Y it starts half a turn round from there. One
+along -Z, -X or -Y is the one along Z, X or Y turned end over end, and so is its thread. A sketch
+circle extruded from XY starts its groove where threads started before too. Offset
+Face moves a flank exactly only when its thread runs along a world axis and its groove starts in a
+world plane (#14683). On a part turned about the thread's axis and then threaded, the groove starts
+off those planes, so Offset Face moves the flank as a spline fitted to its offset and warns that it
+did, as it does for a thread turned after it was cut. A Thread saved before has no `start_on_face`
+and keeps its groove started on the world axes, where the thread's axis crossed with world X (world
+Y for an axis near X) points, from the lower end of the axis as the thread reads it
+(`crates/doc/src/format/pending/thread-start-on-face.rs`); an edit keeps it. A tapped hole's groove
+still starts on the world axes.
+
+A tapped hole with a modelled parallel thread is drilled at the size its thread sets the wall to,
+with its drill point where the tap drill's is, so the thread has no face to move: a second tapped
+hole across the first one is threaded too, where moving its wall to the first hole's radius was
+refused (#28931). The thread is planned on that wall, so a thread down to the drill point ends where
+the wall at size meets the point: a little deeper than the drilled wall did when the size is under
+the drill (M6 drilled 5 mm, at 4.917 mm: (2.5 − 4.917 / 2) / tan 59° = 0.025 mm deeper), a little
+higher when it is over it (M6 6H, at 5.035 mm). A hole saved before opens drilled and then set to
+size, as it was made (`drilled_then_sized`,
+`crates/doc/src/format/pending/hole-tapped-drilled-at-size.rs`), and an edit keeps it.
+
 With no class it cuts the service's **basic groove** of its side: the standard's basic profile
 of that side's member between its crest and its root, in an axial half-plane, with straight
 flanks at the form's angles and flat crests and roots, each tooth half a pitch wide at the pitch
@@ -331,7 +369,7 @@ runs from there to the far end, and a length past the far end stops there. The s
 stop inside the face; the runout (`ease_out`) stays at the inner end. Drawings draw a limit line at
 both ends, and `model.threads` reports the offset span as `start`/`end`. Refused: an offset below
 0, one as long as the face or longer, one with `tip: start` (the start is no longer a free end;
-`tip: both` chamfers only a free far end), and one on a taper pipe thread, whose standard sets its
+`tip: end` and `tip: both` chamfer only a free far end), and one on a taper pipe thread, whose standard sets its
 gauge diameter at the pipe's end or the hole's mouth.
 
 ## Runout and tip
@@ -348,9 +386,12 @@ end. The start never fades: it runs off its free end, cut by the end face, plain
 (`tip`); `ease_in` is refused. Where the section moves, the sweep's walls are within its tolerance
 (1e-4 P) of the true surfaces; full-depth turns are exact radially.
 
-**Tip** (`tip: start` the end the thread starts from, which must be free, `tip: both` each free
-end it reaches; the Thread window's Chamfer row): those ends of any thread, cosmetic or modelled,
-are chamfered by a cone `chamfer_angle` to the axis (45°). On a shaft it is ISO 4753's chamfered
+**Tip** (the Thread window's Chamfer row) defaults to None. Start (`tip: start`) chamfers
+only the end the thread starts from. End (`tip: end`) chamfers only the opposite end, leaving
+the start side, offset and length unchanged. The chosen end must be free. For example, End is
+refused if the thread stops inside the face. Both (`tip: both`) chamfers each free end it reaches.
+
+On a cosmetic or modelled thread the cone makes an angle `chamfer_angle` to the axis (45°). On a shaft it is ISO 4753's chamfered
 end: the material outside the cone reaching d_f = d − 2 `chamfer_depth` at the end is cut, the
 last teeth tapering into it. In a hole each is a countersink (at the start, the hole's entry):
 the material inside the cone that opens to the minor diameter plus 2 `chamfer_depth` at the face
