@@ -11,10 +11,11 @@ Each of `a` and `b` in `joint.create` is one of these:
 
 | Form | Shape | Notes |
 |---|---|---|
-| Point | `{"occurrence":"Wing","point":[0,30,0],"z":[1,0,0]}` | The usual form. `z` is the joint axis (default +Z). |
+| Circle | `{"occurrence":"Actuator rod","circle":[0,32,0]}` | The usual form for a screw, pin or shaft in a hole: the centre of the round end there, axis along the cylinder. Pick a point on the rim or the wall, or the centre itself. It follows the hole when the part changes. Leave `z` out: with a `z` that is not the way out of that end, the origin is kept as a fixed point. |
+| Point | `{"occurrence":"Wing","point":[0,30,0],"z":[1,0,0]}` | For a place with no hole or face to pick. `z` is the joint axis (default +Z). It is fixed in the part: it does not follow a hole or a face that a parameter moves, and nothing reports it. |
 | Frame | `{"occurrence":"Wing","frame":{"origin":[0,30,0],"z":[1,0,0],"x":[0,1,0]}}` | `x` fixes where angle 0 is. |
-| Face | `{"occurrence":"Wing","face":[0,20,3]}` | The centre of the planar face through that point, axis along its normal. It follows the face when the part changes. |
-| Circle | `{"occurrence":"Actuator rod","circle":[0,32,0]}` | The centre of the round edge through that point, axis along the cylinder. Pick a point on the rim. |
+| Face | `{"occurrence":"Wing","face":[0,20,3]}` | The centre of the planar face through that point, axis along its normal. It follows that centre, not a hole in the face: when a plate grows 12 mm at one end, the centre moves 6 mm. |
+| Edge | `{"occurrence":"Wing","edge":[0,40,3]}` | The middle of the straight edge there. It follows the edge. On a round edge it is a point on the rim, not the centre: use `circle` for a hole. |
 | Named | `"Hinge on frame"` | Made first with `joint.origin {"name":..., "occurrence":..., "point":[...], "z":[...]}`. |
 
 - `occurrence` is an occurrence name (`Wing:1`), an id, or a component name (its first occurrence). Without it, the body nearest the point is used, which can be the wrong part where two touch.
@@ -22,6 +23,7 @@ Each of `a` and `b` in `joint.create` is one of these:
 - **Use the same form on both sides.** `point` picks its x axis from z. A `frame` with an `x` on one side and a `point` on the other turned a test panel 90 degrees when it was joined.
 - **`flip`:** `false` (the default) mates the origins as two faces meet: b's z points against a's. Two origins at one point with the same `z` then turn part b 180 degrees about the axis, and a joint that closes a loop reports a conflict ("off by 71 mm and 180 degrees" on SELENE). `true` lines b's z up with a's, so parts stay where they are. `joint.edit {"joint":..., "flip":true}` changes it afterwards.
 - **Moving a side:** `joint.edit` takes `a` or `b` in joint.create's form (a joint origin, or a name), so a joint moves its attachment without being deleted and recreated; its limits, values and expressions stay.
+- **Which origins follow the part:** `circle`, `face` and `edge` are found again on every change; `point` and `frame` stay where they were in the part. A screw joined at a `point` stays beside its hole after the hole moves, and `joint.list` shows no error and no conflict, since the joint still holds. Give `circle` on both parts.
 
 ## Joint types
 
@@ -44,7 +46,9 @@ A slider's value grows as b moves along +z of its origin. Give its two origins t
 {"command":"component.move_bodies","params":{"bodies":["Rod"],"component":"Actuator rod"}}
 {"command":"occurrence.ground","params":{"occurrence":"Frame:1","grounded":true}}
 {"command":"joint.create","params":{"type":"slider","name":"Stroke","flip":true,"limits":[[-5,10]],"a":{"occurrence":"Actuator barrel","point":[0,0,-40],"z":[0,0.6,0.8]},"b":{"occurrence":"Actuator rod","point":[0,0,-40],"z":[0,0.6,0.8]}}}
+{"command":"joint.create","params":{"type":"rigid","name":"Screw 1","flip":true,"a":{"occurrence":"Frame","circle":[10,0,5]},"b":{"occurrence":"Screw","circle":[10,0,5]}}}
 {"command":"joint.as_built","params":{"type":"revolute","a":"Frame","b":"Wing 2","at":{"occurrence":"Frame","point":[0,0,0],"z":[1,0,0]},"name":"Hinge 2","limits":[[-60,0]]}}
+{"command":"joint.as_built","params":{"type":"rigid","a":"Frame","b":"Screw","at":{"occurrence":"Frame","circle":[10,0,5]},"name":"Screw 1"}}
 {"command":"joint.rigid_group","params":{"occurrences":["Frame:1","Lamp:1"]}}
 {"command":"parts.insert","params":{"family":"socket_head_cap_screw","size":"M3","length":8,"parent":"Frame","placements":[{"point":[10,0,5]},{"point":[30,0,5],"direction":[0,0,-1]},{"matrix":[[1,0,0,50],[0,1,0,0],[0,0,1,5]]}]}}
 {"command":"joint.motion_link","params":{"a":"Hinge","b":"Hinge 2","ratio":-1}}
@@ -65,8 +69,8 @@ A slider's value grows as b moves along +z of its origin. Give its two origins t
 ```
 
 - `joint.create` and `joint.as_built` start the joint at its `values` (default 0). A value outside the limits starts at the nearer limit, and the reply's `warnings` say so: the part turned as it was joined.
-- `joint.as_built` takes occurrences, not origins. `at` is the joint's frame (default: b's component origin).
-- `joint.rigid_group` joins every occurrence to the first one with a rigid as-built joint.
+- `joint.as_built` takes occurrences, not origins. `at` is the joint's frame. For a part in a hole, give the hole as a `circle`: the joint keeps it, and the other part's hole or pin on the same axis, and follows both. Without `at` (b's component origin), or at a `point`, the joint is fixed in both parts and does not follow a hole that moves.
+- `joint.rigid_group` joins every occurrence to the first one with a rigid as-built joint, without `at`: its parts do not follow a hole that moves.
 - `parts.insert` with `placements` puts one standard part at many free poses in one call: one component, an occurrence per pose, no joints, one undo step. A pose is `{point, direction?, x_axis?}` (`direction` is the part's +z, from the shank's tip toward the head; `x_axis` sets its turn about it) or `{matrix}` (as `occurrence.move`'s `to_matrix`), in the frame of `parent` (default: the active component). Up to 1000 poses; the reply lists `occurrences` in order. Use it instead of one `parts.insert` per fastener, which evaluates the whole design each time. To seat parts in holes with a rigid joint each, use `at` instead.
 - `joint.motion_link`: b = ratio·a + offset, clamped to b's limits. `ratio` is in b's units per a's: mm per degree when an angle drives a distance (a pinion of pitch radius r moves its rack r·π/180 mm per degree), degrees per mm the other way, and a plain factor between two angles or two distances. `offset` is in b's units: degrees for an angle, mm for a distance, or an expression such as `"10 deg"`. `joint.list` gives each link's `ratio` the same way and its `offset` with its `unit`. `ia`/`ib` pick a value of a multi-value joint (default 0). `joint.delete {"link": n}` removes link n (its index in `joint.list` `links`).
 - `joint.gear {a, b, ra, rb, internal?, reverse?}`, `joint.rack_pinion {a, b, radius, reverse?}` and `joint.screw {joint | a, b; pitch, reverse?}` make a motion link whose ratio comes from its sizes: gears -ra/rb (+ra/rb internal), a rack r mm per radian of its pinion (either joint may be `a`), a screw pitch per turn. Each size is mm, an expression, or `{occurrence, circle: [x,y,z]}`: the radius of the round face there, read again whenever the design changes. The reply gives `link` (its index) and `ratio` as `joint.list` does; `link: n` in the params replaces link n and keeps its offset. A new coupling's offset keeps b where it is. `joint.list` `links` carry the `coupling` and an `error` when it can't be worked out (a picked face gone: the last ratio stays). A value two links would set, or a coupling that would drive its own driver, is refused.
@@ -78,7 +82,7 @@ A slider's value grows as b moves along +z of its origin. Give its two origins t
 
 ## Worked example: a panel on an actuator
 
-A frame holds a panel on a hinge along X at the origin. An actuator runs from a root pin on the frame, R = (0, 0, -40), to a tip pin on the panel, T = (0, 30, 0), 30 mm from the hinge: 50 mm long, along (0, 0.6, 0.8). Its rod slides -5 to +10 mm. A second panel on the other side mirrors the first through a motion link.
+A frame holds a panel on a hinge along X at the origin. An actuator runs from a root pin on the frame, R = (0, 0, -40), to a tip pin on the panel, T = (0, 30, 0), 30 mm from the hinge: 50 mm long, along (0, 0.6, 0.8). Its rod slides -5 to +10 mm. A second panel on the other side mirrors the first through a motion link. These simple parts have no pin holes and no parameters, so the joints are at a `point`; where the pins have holes, give `circle`.
 
 ```json
 {"commands":[
@@ -188,7 +192,8 @@ The same pattern moved the solar wings of the SELENE rover (`Rover-v7.solidcraft
 |---|---|
 | A part turns 180 degrees when joined; a loop reports "off by ... and 180 degrees" | `flip` left out. Pass `flip: true`, or `joint.edit {"joint":..., "flip":true}`. |
 | A part turns to a limit as soon as it is joined, and the reply has `warnings` | A new joint starts at 0, or its `values`, inside its limits: `[[10, 60]]` on a hinge turns it 10 degrees. Make the limits include 0, or join the parts where the limits allow. |
-| A part turns by some other angle when joined | The two origins have different forms or x axes. Use `point` + `z` on both sides, or `joint.as_built`. |
+| A part turns by some other angle when joined | The two origins have different forms or x axes. Use the same form on both sides, or `joint.as_built`. |
+| After a parameter change a screw or pin stands beside its hole, with no error and no conflict | The joint is not on the hole. `joint.inspect` shows a `snap` of type `point`, `frame` (`joint.as_built` without `at`) or `face_center`. Put the part's side on the hole: `joint.edit {"joint":..., "a":{"occurrence":..., "circle":[x,y,z]}}`. |
 | `joint.drive` answers `moved: false`, or `motion.play` or `motion.trace` lists the joint under `unmoved` | Read `reason`. Most often the chain is joined to nothing grounded: `unconnected` names the part, and `joint.list` lists the chain under `floating`. Its parts sit on their joints already, so ground it, join it, or `joint.rigid_group` it with the structure when you want it to move. |
 | A drive stops short, `stopped_by_loop` | A loop reached a limit or can't close further; `joint` names the joint that stopped it. Check the limits against your stroke numbers. |
 | A gear, rack or screw turns its partner the wrong way | The joints' axes point opposite ways (or the rack lies on the other side of the pinion). Run the command again with `reverse: true` and `link: n`. |
