@@ -1738,6 +1738,27 @@ fn build_to(
             });
         }
     }
+    // A pasted joint follows a parameter of another design only when that parameter came along,
+    // under the name it has here; a name alone would read this design's parameter of that name. A
+    // length typed in other units keeps its number too. (Break Link copies into a component.)
+    if origin.other_design && into.is_none() {
+        let copied: BTreeSet<u64> = joint_map.values().copied().collect();
+        let follow = |e: &mut Option<String>| {
+            *e = e
+                .take()
+                .filter(|e| other_units.is_none() && solidcraft_doc::expr::references(e).iter().all(|name| parameters.contains_key(name)))
+                .map(|e| solidcraft_doc::clone_expression(&e, &parameters));
+        };
+        for joint in scratch.doc_mut().assembly.joints.iter_mut().filter(|j| copied.contains(&j.id)) {
+            let x = &mut joint.exprs;
+            [&mut x.offset_x, &mut x.offset_y, &mut x.offset, &mut x.angle]
+                .into_iter()
+                .chain(x.values.iter_mut())
+                .chain(x.limits.iter_mut().flatten())
+                .chain(joint.base_exprs.iter_mut())
+                .for_each(follow);
+        }
+    }
     // Joints and motion to the outside are left behind (those notices); what follows is what
     // the copied features point at outside it.
     let assembly_notices = notices.len();
