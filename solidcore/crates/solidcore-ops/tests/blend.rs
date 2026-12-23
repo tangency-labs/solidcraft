@@ -8670,6 +8670,148 @@ fn a_rim_round_meets_itself_behind_a_notch_only_where_both_walls_are_one_cylinde
     }
 }
 
+/// A rim a notch or a small boss interrupts, where the rim's seam does not part it: one edge, whose
+/// round runs on past both its ends and meets itself, one surface that closes on its own seam.
+/// Picked opposite the notch, alone and with its tangent chain: the foot of a boss of radius 10,
+/// with one of radius 4 joined 7 from its middle; the rim of a bore of radius 10 in a block; and
+/// the top rim of a cone that leaves it with a slope of 4, both notched 8 deep with radius 1. The
+/// turns and sizes are ones that lost the round's end at that seam and failed.
+///
+/// At `rho` from the axis the round is `h(rho)` thick; it adds (the foot) or takes off (the rims)
+/// `h` over every circle it covers, less the part of the circle in the notch or the small boss.
+#[test]
+fn a_round_of_one_edge_that_meets_itself_joins_up_at_its_own_seam() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::sweep::{extrude, revolve, Curve, DraftCorner};
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    // seamed at 0.6131, as the app draws its circles
+    let post = |center: [f64; 3], radius: f64, height: f64| {
+        let circle = [Curve::Arc {
+            center,
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius,
+            start: 0.6131,
+            end: 0.6131 + 2.0 * PI,
+        }];
+        let up = [0.0, 0.0, 1.0];
+        extrude(&circle, up, height, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    let at = |rho: f64, degrees: f64, z: f64| {
+        let a = degrees.to_radians();
+        [rho * a.cos(), rho * a.sin(), z]
+    };
+    let block = || make_box([-40.0, -40.0, 0.0], [80.0, 80.0, 20.0]).unwrap();
+    let with = |b: Body, tool: Body, op| boolean(b, tool, op).unwrap().unwrap();
+    let foot = |degrees: f64| {
+        let big = with(
+            block(),
+            post([0.0, 0.0, 20.0], 10.0, 10.0),
+            BooleanOp::Union,
+        );
+        with(
+            big,
+            post(at(7.0, degrees, 20.0), 4.0, 10.0),
+            BooleanOp::Union,
+        )
+    };
+    let notched = |b: Body, degrees: f64| {
+        with(
+            b,
+            post(at(10.0, degrees, 12.0), 1.0, 8.0),
+            BooleanOp::Subtract,
+        )
+    };
+    let bore = |degrees: f64| {
+        let b = with(block(), post([0.0; 3], 10.0, 20.0), BooleanOp::Subtract);
+        notched(b, degrees)
+    };
+    let cone = |degrees: f64| {
+        let line = |start, end| Curve::Line { start, end };
+        let section = [
+            line([0.0; 3], [15.0, 0.0, 0.0]),
+            line([15.0, 0.0, 0.0], [10.0, 0.0, 20.0]),
+            line([10.0, 0.0, 20.0], [0.0, 0.0, 20.0]),
+            line([0.0, 0.0, 20.0], [0.0; 3]),
+        ];
+        let down = [0.0, 0.0, -1.0];
+        notched(
+            revolve(&section, [0.0; 3], down, 2.0 * PI, true).unwrap(),
+            degrees,
+        )
+    };
+    // `h` over the circles from `lo` to `hi`, less the part inside a circle of radius `c`, `d`
+    // from the axis: the midpoint rule in t, rho = mid - half cos(t), smooth at both ends, on
+    // each side of the circles that touch the small one
+    let over = |lo: f64, hi: f64, [d, c]: [f64; 2], h: &dyn Fn(f64) -> f64| -> f64 {
+        let mut ends = vec![lo];
+        ends.extend([d - c, d + c].into_iter().filter(|&x| lo < x && x < hi));
+        ends.push(hi);
+        let n = 20_000;
+        let step = PI / f64::from(n);
+        ends.windows(2)
+            .map(|w| {
+                let (mid, half) = ((w[0] + w[1]) / 2.0, (w[1] - w[0]) / 2.0);
+                (0..n)
+                    .map(|i| {
+                        let t = step * (f64::from(i) + 0.5);
+                        let rho = mid - half * t.cos();
+                        let cos = (rho * rho + d * d - c * c) / (2.0 * rho * d);
+                        let left = 2.0 * (PI - cos.clamp(-1.0, 1.0).acos());
+                        h(rho) * rho * left * half * t.sin() * step
+                    })
+                    .sum::<f64>()
+            })
+            .sum()
+    };
+    // a foot's and a bore's round: tangent to the wall at 10 and to the flat face at 10 + r
+    let flat = |r: f64, small: [f64; 2]| {
+        over(10.0, 10.0 + r, small, &|rho| {
+            r - (r * r - (10.0 + r - rho).powi(2)).max(0.0).sqrt()
+        })
+    };
+    // a cone's: the ball r below the top and r inside the wall 4 (rho - 10) + (z - 20) = 0
+    let sloped = |r: f64| {
+        let root = 17.0_f64.sqrt();
+        let c = 10.0 + (r - root * r) / 4.0;
+        let h = |rho: f64| {
+            let ball = 20.0 - r + (r * r - (rho - c).powi(2)).max(0.0).sqrt();
+            (20.0 - 4.0 * (rho - 10.0)).min(20.0) - ball
+        };
+        let small = [10.0, 1.0];
+        over(c, 10.0, small, &h) + over(10.0, c + 4.0 * r / root, small, &h)
+    };
+    let cases = [
+        ("foot", foot(45.0), 45.0, 1.6, flat(1.6, [7.0, 4.0])),
+        ("foot", foot(0.0), 0.0, 3.0, flat(3.0, [7.0, 4.0])),
+        ("bore", bore(35.0), 35.0, 1.6, -flat(1.6, [10.0, 1.0])),
+        ("cone", cone(0.0), 0.0, 1.6, -sloped(1.6)),
+    ];
+    for (name, body, degrees, r, more) in cases {
+        let want = volume(&body) + more;
+        if (name, degrees) == ("foot", 45.0) {
+            assert!((want - 131_218.901_882).abs() <= 1e-5, "{want}");
+        }
+        for chain in [true, false] {
+            let what = format!("{name} at {degrees}, {r}, tangent chain {chain}");
+            let b = body.copy().unwrap();
+            let mut edges = vec![edge_at(&b, at(-10.0, degrees, 20.0))];
+            if chain {
+                edges = tangent_chain(&b, None, &edges, &[], 0.0349)
+                    .unwrap()
+                    .members;
+            }
+            blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{what}: {report}");
+            let got = volume(&b);
+            assert!((got - want).abs() <= 1e-5, "{what}: {got}, not {want}");
+        }
+    }
+}
+
 /// The kernel rig's fix set (SolidCraft's preset, `solidcraft_fixes.rs`), as the rig runs its
 /// entries.
 fn rig_fixes() {

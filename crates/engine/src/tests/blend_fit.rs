@@ -1489,6 +1489,34 @@ fn a_reduced_foot_round_saved_by_0_69_0_keeps_its_size_though_a_new_one_is_reduc
     stays_as_saved_until_its_size_changes("boss-foot-round-reduce-0.69.0.sc", "Foot round", 0.999, saved, now);
 }
 
+/// `boss-foot-round-reduce-turned-0.70.0.sc`, saved by SolidCraft 0.70.0: the body of
+/// `boss-foot-round-reduce-0.69.0.sc` with the small boss at 45 degrees and the foot picked opposite
+/// it, asked for 1.5 and rounded 0.999. The foot is then one edge whose round meets itself behind
+/// the small boss. Given 1.6 it builds whole, with its tangent chain and without, and still does
+/// with the big boss 2 mm taller, which adds pi 10^2 x 2.
+#[test]
+fn a_reduced_foot_round_saved_by_0_70_0_builds_at_another_radius_and_height() {
+    let (mut s, said) = opened_as_saved("boss-foot-round-reduce-turned-0.70.0.sc");
+    assert!(!said.contains("differently"), "{said}");
+    assert_eq!(radii(&s, "Foot round"), Some(vec![0.999]));
+    let errors = |s: &Session| s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>();
+    let mut taller = opened_as_saved("boss-foot-round-reduce-turned-0.70.0.sc").0;
+    run(&mut taller, "timeline.edit", json!({"feature": "Boss", "set": {"height": "12"}}));
+    assert_eq!(errors(&taller), Vec::<String>::new(), "a taller boss");
+    has_volume(&mut taller, 131214.783408 + 200.0 * PI, "a taller boss, 1.5 whole");
+
+    let whole = 131218.901882;
+    run(&mut s, "timeline.edit", json!({"feature": "Foot round", "set": {"radius": "1.6"}}));
+    assert_eq!(errors(&s), Vec::<String>::new());
+    has_volume(&mut s, whole, "1.6, whole");
+    assert!(!warning(&s, "Foot round").contains("the radius is reduced to"), "{}", warning(&s, "Foot round"));
+    run(&mut s, "timeline.edit", json!({"feature": "Foot round", "set": {"tangent_chain": false}}));
+    has_volume(&mut s, whole, "1.6 without its tangent chain");
+    run(&mut s, "timeline.edit", json!({"feature": "Boss", "set": {"height": "12"}}));
+    assert_eq!(errors(&s), Vec::<String>::new(), "a taller boss at 1.6");
+    has_volume(&mut s, whole + 200.0 * PI, "a taller boss at 1.6");
+}
+
 /// `strip-round-reduce-mirrored-0.69.0.sc`, saved by SolidCraft 0.69.0: the block of
 /// `strip-round-reduce-0.69.0.sc` with both back uprights chamfered and the rounds mirrored onto
 /// the other one. The copies keep the saved size with their source.
