@@ -185,7 +185,7 @@ fn reach_short_ends(body: &Body, faces: &[usize], mut segs: Vec<PathSeg>, dir: V
 
 /// `s` lengthened at its start or its end until it is past the edge of `faces`, where that end
 /// stops within [`SHORT_END`] of it. The length is added to first order only, so the longer curve
-/// is taken only where its end has left the face still heading the same way.
+/// is taken only where its end has left the face still heading the same way, within 60°.
 fn reaching(body: &Body, faces: &[usize], s: &PathSeg, at_start: bool, dir: Vec3) -> Option<PathSeg> {
     let ending = |s: &PathSeg| {
         let (p, t) = s.along(if at_start { 0.0 } else { 1.0 })?;
@@ -201,7 +201,7 @@ fn reaching(body: &Body, faces: &[usize], s: &PathSeg, at_start: bool, dir: Vec3
         let more = share * SHORT_END;
         let longer = if at_start { s.lengthened(more, 0.0) } else { s.lengthened(0.0, more) }?;
         let (past, heading) = ending(&longer)?;
-        (heading.dot(out) > 0.5 && leaves(body, faces, end, out, past, dir)).then_some(longer)
+        ((heading - out).len() < 1.0 && leaves(body, faces, end, out, past, dir)).then_some(longer)
     })
 }
 
