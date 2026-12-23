@@ -320,6 +320,23 @@ use solidcore_kernel::Beside;
 use crate::curve::joint_copies::joint_knot_tolerance;
 pub(crate) use crate::curve::joint_copies::remove_joint_copies;
 
+/// How many steps along the moved edge [`OffsetGeometryCreation::follows_moved_edge`] looks
+/// through for the nearest point before it searches between them.
+const MOVED_EDGE_SAMPLES: usize = 32;
+
+/// How many points of a curve [`OffsetGeometryCreation::follows_moved_edge`] measures.
+const FOLLOWING_STATIONS: usize = 9;
+
+/// The share of the offset distance within which a curve follows the moved edge: where two
+/// surfaces are tangent a trace is only loosely placed across the contact, while the other branch
+/// through a node leaves it by a good part of the wall.
+const FOLLOWING_SHARE: f64 = 0.02;
+
+/// The angle within which two pieces that both follow the moved edge are joined: each is already
+/// on it, so their ends need not agree as closely as those of two pieces nothing else is known
+/// about.
+const FOLLOWING_JOIN_DEGREES: f64 = 10.0;
+
 const OP_LOCAL: &str =
     "offset::offset_geometry_creation::LocalOperationGeometryCreation::faceuse_offset";
 const OP_FACEUSE: &str = "offset::offset_geometry_creation::faceuse_offset";
@@ -2928,11 +2945,34 @@ fn join_through_tangent_points(
     tol: f64,
     tangency_tol_radians: f64,
 ) -> Result<()> {
+    join_pieces(k, ssi, surfaces, tol, tangency_tol_radians, None)
+}
+
+/// [`join_through_tangent_points`], of the pieces `among` marks only (all without it); the marks
+/// of joined pieces are kept as one.
+///
+/// # Errors
+///
+/// Those of the evaluations and of the joins.
+fn join_pieces(
+    k: &Kernel,
+    ssi: &mut SurfaceIntersection,
+    surfaces: [&Surface; 2],
+    tol: f64,
+    tangency_tol_radians: f64,
+    mut among: Option<&mut Vec<bool>>,
+) -> Result<()> {
     let sine = det::sin(tangency_tol_radians.abs().min(PI / 2.0));
     // each join removes a piece: at most one fewer than the pieces
     for _ in 1..ssi.curves_3d.len() {
         let mut ends = Vec::new();
         for piece in 0..ssi.curves_3d.len() {
+            if among
+                .as_deref()
+                .is_some_and(|a| a.get(piece) != Some(&true))
+            {
+                continue;
+            }
             if let Some(both) = piece_ends(k, ssi, piece)? {
                 ends.extend(both);
             }
@@ -3050,6 +3090,9 @@ fn join_through_tangent_points(
         drop_index(&mut ssi.curves_3d, drop);
         drop_index(&mut ssi.curve_types, drop);
         drop_index(&mut ssi.deviations, drop);
+        if let Some(among) = among.as_deref_mut() {
+            drop_index(among, drop);
+        }
     }
     Ok(())
 }
@@ -8434,6 +8477,125 @@ impl OffsetGeometryCreation {
         Ok(point + normal * (sign * self.offset_distance))
     }
 
+    /// (not upstream, solidcraft#37302) The point of the edge of `edgeuse` at the normalised
+    /// parameter `at`, moved by the offset along the normal of that use's face there.
+    fn moved_edge_point<O: ClassObject + SolutionObject>(
+        &self,
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        edgeuse: O,
+        at: f64,
+    ) -> Result<(Point3, Point3)> {
+        let faceuse = brep
+            .edgeuse_faceuse(edgeuse)?
+            .ok_or(dangling("edge use without face use"))?;
+        let sign = if brep.faceuse_orientation(faceuse)? == OrientType::Opposite {
+            -1.0
+        } else {
+            1.0
+        };
+        let point = edgeuse_normalized_evaluate(k, brep, edgeuse, at, false, false, true)?;
+        let uv = edgeuse_normalized_evaluate(k, brep, edgeuse, at, true, false, true)?;
+        let face = brep
+            .edgeuse_face(edgeuse)?
+            .ok_or(dangling("edge use without face"))?;
+        let surface = brep
+            .face_surface(face)?
+            .ok_or(dangling("face without surface"))?;
+        let normal = surface_of(brep, surface)?.evaluate_normal(
+            k,
+            Point2::new(uv.x, uv.y),
+            Side::Right,
+            Side::Right,
+        )?;
+        Ok((point, point + normal * (sign * self.offset_distance)))
+    }
+
+    /// (not upstream, solidcraft#37302) Where the two faces of an edge are tangent along it, the
+    /// offset's edge is that edge moved by the offset along their common normal. The offset
+    /// surfaces touch there, and can also cross on another curve through a point of it, along
+    /// which one face's offset is carried on past the edge: the wall there is not the offset. For
+    /// each of `curves`, whether it lies on the moved edge (measured at [`FOLLOWING_STATIONS`]
+    /// points, those past the edge's ends left out). `None` where the two faces do not move the
+    /// edge to one place at every sample, so nothing is known.
+    ///
+    /// # Errors
+    ///
+    /// Those of the evaluations.
+    fn follows_moved_edge<O: ClassObject + SolutionObject>(
+        &self,
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        uses: [O; 2],
+        curves: &[Curve],
+    ) -> Result<Option<Vec<bool>>> {
+        let [first, second] = uses;
+        let same_tol = 10.0 * self.this_approx_tol_3d;
+        let step = 1.0 / MOVED_EDGE_SAMPLES as f64;
+        let mut moved = Vec::with_capacity(MOVED_EDGE_SAMPLES + 1);
+        for i in 0..=MOVED_EDGE_SAMPLES {
+            let at = i as f64 * step;
+            let (point, image) = self.moved_edge_point(k, brep, first, at)?;
+            // (the other use may run the other way)
+            let there = edgeuse_normalized_evaluate(k, brep, second, at, false, false, true)?;
+            let back = edgeuse_normalized_evaluate(k, brep, second, 1.0 - at, false, false, true)?;
+            let at = if distance(back, point) < distance(there, point) {
+                1.0 - at
+            } else {
+                at
+            };
+            let (_, other) = self.moved_edge_point(k, brep, second, at)?;
+            if distance(image, other) > same_tol {
+                return Ok(None);
+            }
+            moved.push(image);
+        }
+        let tol = smos_max(same_tol, FOLLOWING_SHARE * self.offset_distance.abs());
+        let mut follows = Vec::with_capacity(curves.len());
+        for curve in curves {
+            if curve.is_degenerate(k, EFF_ZERO, None)? {
+                follows.push(false);
+                continue;
+            }
+            let interval = curve.natural_interval();
+            let mut measured = 0;
+            let mut off = false;
+            for station in 0..FOLLOWING_STATIONS {
+                let t = interval.evaluate(station as f64 / (FOLLOWING_STATIONS - 1) as f64);
+                let q = curve.evaluate_point(k, t)?;
+                let nearest = moved
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| distance(**a, q).total_cmp(&distance(**b, q)))
+                    .map_or(0, |(i, _)| i);
+                let mut low = smos_max(0.0, (nearest as f64 - 1.0) * step);
+                let mut high = smos_min(1.0, (nearest as f64 + 1.0) * step);
+                for _ in 0..24 {
+                    let third = (high - low) / 3.0;
+                    let (_, a) = self.moved_edge_point(k, brep, first, low + third)?;
+                    let (_, b) = self.moved_edge_point(k, brep, first, high - third)?;
+                    if distance(a, q) < distance(b, q) {
+                        high -= third;
+                    } else {
+                        low += third;
+                    }
+                }
+                let at = 0.5 * (low + high);
+                if !(1e-3..=1.0 - 1e-3).contains(&at) {
+                    continue;
+                }
+                let (_, image) = self.moved_edge_point(k, brep, first, at)?;
+                measured += 1;
+                if distance(image, q) > tol {
+                    off = true;
+                    break;
+                }
+            }
+            follows.push(measured > 0 && !off);
+        }
+        Ok(Some(follows))
+    }
+
     /// The neighbour classification of `TrimExtendedEdge` (repeated for each end of
     /// each base edge use): a lamina or tangent neighbour goes to the tangent lists
     /// with the base UV curve; otherwise, when the base edge and the neighbour's edge
@@ -9753,6 +9915,35 @@ impl OffsetGeometryCreation {
             )?,
         }
 
+        // Not upstream (solidcraft#37302): where the faces are tangent along the edge, which of
+        // several curves is the edge moved by the offset, its pieces joined. Evidence for the
+        // ranking below only, so a measurement that fails says nothing.
+        let shell_faces = executive.shell_faces();
+        let mut opened = false;
+        for u in [edgeuse, other_edgeuse] {
+            opened |= brep
+                .edgeuse_face(u)?
+                .is_some_and(|f| contains(&shell_faces, &f));
+        }
+        let mut follows = if ssi.curves_3d.len() > 1 && !opened && !executive.is_local_operation() {
+            match self.follows_moved_edge(k, brep, [edgeuse, other_edgeuse], &ssi.curves_3d) {
+                Err(e) if !e.is_unported_or_cancelled() => None,
+                r => r?,
+            }
+        } else {
+            None
+        };
+        if let Some(follows) = follows.as_mut() {
+            join_pieces(
+                k,
+                &mut ssi,
+                [&s1, other],
+                tol,
+                FOLLOWING_JOIN_DEGREES * PI / 180.0,
+                Some(follows),
+            )?;
+        }
+
         let mut curves_3d: Vec<O> = Vec::new();
         let mut surface1_uv_curves: Vec<Option<O>> = Vec::new();
         let mut surface2_uv_curves: Vec<Option<O>> = Vec::new();
@@ -9775,6 +9966,8 @@ impl OffsetGeometryCreation {
         // Now see if we have an intersection curve that has proper trimming
         let mut off_curve: Option<SolidError> = None;
         let mut min_dist = BIG_DOUBLE;
+        // (not upstream) whether the chosen curve leaves the moved edge of tangent faces
+        let mut min_leaves = true;
         // (not upstream) the chosen curve's trim points that no neighbour gave
         let mut min_dropped = usize::MAX;
         // (the chosen curve with its two UV curves, which every candidate has)
@@ -9965,8 +10158,12 @@ impl OffsetGeometryCreation {
                     // nowhere the offset's vertices are (a piece of the intersection split off
                     // by a periodic chart's seam, past the neighbours' offsets), so it is not
                     // the edge's offset, however near its middle lies. The midpoint decides
-                    // between curves bounded alike, as upstream.
-                    if (my_dropped, dist) < (min_dropped, min_dist) {
+                    // between curves bounded alike, as upstream. Before either (#37302), a
+                    // curve on the moved edge of tangent faces comes before one that leaves it
+                    // ([`Self::follows_moved_edge`]).
+                    let leaves = follows.as_ref().is_some_and(|f| f.get(ii) == Some(&false));
+                    if (leaves, my_dropped, dist) < (min_leaves, min_dropped, min_dist) {
+                        min_leaves = leaves;
                         min_curve = Some((c3, uv1, uv2));
                         min_dropped = my_dropped;
                         min_dist = dist;

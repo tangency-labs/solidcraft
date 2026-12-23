@@ -760,3 +760,80 @@ fn shell_rounded_block_at_the_origin_with_a_noisy_corner_pole() {
         assert!((got - want).abs() < 1e-9 * want, "corner at {o}: shell volume {got}, want {want}");
     }
 }
+
+/// The issue's loft: an ellipse, a circle and a slot, one above the other, shelled with the top
+/// open where `wall` is given.
+fn ellipse_circle_slot_loft(wall: Option<f64>) -> Session {
+    let ellipse = [
+        [12.908635044673202, 0.0],
+        [9.127783375950735, 6.375299271405333],
+        [7.904259294410194e-16, 9.016034693808734],
+        [-9.127783375950733, 6.375299271405334],
+        [-12.908635044673202, 1.1041458028774354e-15],
+        [-9.127783375950735, -6.375299271405333],
+        [-2.371277788323058e-15, -9.016034693808734],
+        [9.127783375950731, -6.375299271405336],
+        [12.908635044673202, 0.0],
+    ];
+    let (x, y, tip) = (6.707281902343743, 9.390194663281239, 16.09747656562498);
+    let mut s = crate::session();
+    let on = |s: &mut Session, origin: [f64; 3], name: &str| {
+        run(s, "sketch.create", json!({"plane": {"origin": origin, "x_dir": [1.0, 0.0, 0.0], "y_dir": [0.0, 1.0, 0.0]}, "name": name}));
+    };
+    on(&mut s, [0.0, 0.0, 0.0], "LB0");
+    run(&mut s, "sketch.spline.fit_point", json!({"points": ellipse}));
+    run(&mut s, "sketch.finish", json!({}));
+    on(&mut s, [-2.923332272486401, -1.232101095889813, 8.67467950074909], "LB1");
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 12.045360454161685}));
+    run(&mut s, "sketch.finish", json!({}));
+    on(&mut s, [0.0, 1.7284707238788437, 17.34935900149818], "LB2");
+    run(&mut s, "sketch.line", json!({"points": [[-x, -y], [x, -y]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [x, -y], "through": [tip, 0.0], "end": [x, y]}));
+    run(&mut s, "sketch.line", json!({"points": [[x, y], [-x, y]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [-x, y], "through": [-tip, 0.0], "end": [-x, -y]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "LB0"}, {"sketch": "LB1"}, {"sketch": "LB2"}], "operation": "new", "body_name": "B"}));
+    if let Some(wall) = wall {
+        run(&mut s, "solid.shell", json!({"faces": [[0.3, 0.1, 17.34935900149818]], "thickness": wall}));
+    }
+    s
+}
+
+/// #37302: two neighbouring sides of this loft are tangent along their seam on the +X side, since
+/// all three sections run along +Y there. So the inner edge between them is that seam moved by the
+/// wall along the sides' common normal, which has no Y part: each of its points is one wall from
+/// the unshelled loft, straight along X and Z from the nearest point of it. The sides' offsets
+/// also cross on a second curve through a point of that edge, and at most walls the edge turned
+/// onto it, one side's offset carried on past the seam: the wall there was too thick, and the
+/// part up to 0.26 mm³ too large. The volume runs smoothly with the wall.
+#[test]
+fn shell_keeps_to_the_seam_of_two_tangent_loft_sides() {
+    let mut volumes = Vec::new();
+    for wall in [0.77, 0.772, 0.774] {
+        let mut s = ellipse_circle_slot_loft(Some(wall));
+        sound(&s);
+        volumes.push(volume(&s));
+        let edges = s.execute("model.edges", &json!({"body": "B"})).unwrap();
+        let mids: Vec<serde_json::Value> = edges["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| {
+                let name = e["name"].as_str().unwrap_or_default();
+                name.contains("inner(F4:side:s1#4)") && name.contains("inner(F4:side:s1#5)")
+            })
+            .map(|e| e["mid"].clone())
+            .collect();
+        assert!(!mids.is_empty(), "wall {wall}: no inner edge at the seam: {edges}");
+        let mut outer = ellipse_circle_slot_loft(None);
+        let said = outer.execute("inspect.distance_to_body", &json!({"body": "B", "points": mids})).unwrap();
+        for (mid, hit) in mids.iter().zip(said["results"].as_array().unwrap()) {
+            let distance = hit["distance_mm"].as_f64().unwrap().abs();
+            let aside = hit["closest"][1].as_f64().unwrap() - mid[1].as_f64().unwrap();
+            assert!((distance - wall).abs() < 0.01, "wall {wall}: {mid} is {distance} mm from the loft");
+            assert!(aside.abs() < 0.01, "wall {wall}: {mid} is {aside} mm along Y off the seam");
+        }
+    }
+    let bend = volumes[1] - 0.5 * (volumes[0] + volumes[2]);
+    assert!(bend.abs() < 0.01, "volumes {volumes:?}");
+}
