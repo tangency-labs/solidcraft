@@ -432,7 +432,7 @@ fn orbit(s: &mut NavigationSettings, host: &mut impl PrefsHost, ui: &mut Ui, t: 
                     ARCBALL_SENSITIVITY,
                     crate::Slider { step: Some(0.05), format: |v| format!("{v:.2}×"), ..Default::default() },
                 );
-                registry::publish_rect("prefs:arcball_sensitivity", response.rect);
+                registry::publish_target("prefs:arcball_sensitivity", response.rect);
                 response
             });
         });
