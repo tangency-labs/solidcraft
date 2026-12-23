@@ -6123,7 +6123,7 @@ impl Renderer {
             return;
         }
         if self.pic.shadow.is_none() {
-            self.pic.shadow = ground_shadow::Resources::new(device, &self.image_bgl, &self.uniform_bgl.layout);
+            self.pic.shadow = ground_shadow::Resources::new(device, &self.maker, &self.image_bgl, &self.uniform_bgl.layout);
         }
         let projection = original.with_preview(if cb.pv_hide { None } else { cb.preview_bounds });
         let projection = projection.as_ref().unwrap_or(&original);
