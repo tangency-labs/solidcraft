@@ -818,7 +818,7 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                         // waits for the entity measured to it (a line's distance to the axis).
                         // Only while the dimension takes another pick: once it has two, a click
                         // on an axis places the dimension as a click on empty space does.
-                        Hit::Axis { name, feature: None } if matches!(name.as_str(), "X" | "Y" | "Z") && tool.picks.len() < 2 => {
+                        Hit::Axis { name, .. } if matches!(name.as_str(), "X" | "Y" | "Z") && tool.picks.len() < 2 => {
                             Some((json!({"axis": name}).to_string(), false, false))
                         }
                         _ => None,
