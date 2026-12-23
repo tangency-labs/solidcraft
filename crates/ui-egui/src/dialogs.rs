@@ -741,6 +741,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             SdfExport(crate::dialogs_sdf::SdfExport),
             StepExport {
                 named_selections: bool,
+                /// Write the GD&T and dimensions on the model (`pmi`).
+                pmi: bool,
             },
             Package(crate::dialogs_package::Package),
             ViewDxf {
@@ -7403,6 +7405,11 @@ pub(crate) fn fillet_plain_error(error: &str, setback_in_field: bool) -> Option<
     {
         return Some(FilletRefusal::Plain(tr!("ui.fillet_error_setback_short", least = &format!("{least} mm"))));
     }
+    // A narrow bump in the side it runs along: the refusal says where it is and what helps, which
+    // no advice about the radius does (#36318).
+    if let Some(note) = solidcraft_engine::doc::bump_note::bump_note(error) {
+        return Some(FilletRefusal::Plain(note.to_string()));
+    }
     let too_large = error.contains("larger than the faces beside its edges allow") || error.contains("into the hollow");
     // The kernel tried smaller radii down to its least and none built: no radius is the cause, so
     // a smaller one, or Largest radius, is no advice (the full refusal stays under Copy details).
@@ -8447,6 +8454,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         Kind::ScaleInk { .. } | Kind::EditInk(_) => apply_commands(app, &d).is_ok(),
         Kind::Material { editor, .. } => !editor.editing() && apply_commands(app, &d).is_ok(),
         Kind::SaveMesh(k) => crate::dialogs_save_mesh::ready_for(k, &d.inputs),
+        // A study with nothing keyed has nothing to save: OK waits, and the study's rows say why
+        // (no joint that moves, or no key yet), so no refusal with Create Issue comes up (#36349).
+        // Enter never runs OK here ([`enter_applies`]).
+        Kind::Motion(k) => crate::dialogs_motion::ready(app, k),
         Kind::StepExport { .. } => crate::toolbar::FileAction::Export("step").enabled(app),
         Kind::Split { trim: true, .. } => apply_commands(app, &d).is_ok() && app.preview.error.is_none(),
         // OK waits for values the engine takes; the drawing says why it does not.
@@ -10524,12 +10535,12 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
     if let Kind::SdfExport(f) = &d.kind {
         return crate::dialogs_sdf::run(app, f);
     }
-    if let Kind::StepExport { named_selections } = d.kind {
+    if let Kind::StepExport { named_selections, pmi } = d.kind {
         // A keyboard confirmation can arrive while a save is holding the picker.
         if !crate::toolbar::FileAction::Export("step").enabled(app) {
             return Err(tr!(app, "a file operation is in progress").to_string());
         }
-        crate::toolbar::export_step(app, named_selections);
+        crate::toolbar::export_step(app, named_selections, pmi);
         return Ok(());
     }
     if let Kind::Package(f) = &d.kind {
@@ -11136,19 +11147,50 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
             // drawn material, #33362) keeps that while its picks are unchanged, so it goes on
             // following the sketch instead of being saved as the profiles it has now.
             let original_default = match &feature.kind {
-                FeatureKind::Extrude { sketch, profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial), thin, .. }
-                    if thin.as_ref().is_none_or(|t| t.outline) =>
-                {
+                FeatureKind::Extrude {
+                    sketch,
+                    profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial | ProfileSel::DrawnMaterialFilled),
+                    thin,
+                    ..
+                } if thin.as_ref().is_none_or(|t| t.outline) => Some((*sketch, sel.clone())),
+                FeatureKind::Revolve {
+                    sketch,
+                    profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial | ProfileSel::DrawnMaterialFilled),
+                    ..
+                }
+                | FeatureKind::Emboss {
+                    sketch,
+                    profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial | ProfileSel::DrawnMaterialFilled),
+                    ..
+                }
+                | FeatureKind::CellGrid {
+                    sketch,
+                    profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial | ProfileSel::DrawnMaterialFilled),
+                    ..
+                }
+                | FeatureKind::Sweep {
+                    sketch,
+                    profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial | ProfileSel::DrawnMaterialFilled),
+                    ..
+                }
+                | FeatureKind::SheetBase {
+                    sketch,
+                    profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial | ProfileSel::DrawnMaterialFilled),
+                    ..
+                }
+                | FeatureKind::Coil {
+                    sketch: Some(sketch),
+                    profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial | ProfileSel::DrawnMaterialFilled),
+                    ..
+                }
+                | FeatureKind::SheetTab {
+                    sketch,
+                    profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial | ProfileSel::DrawnMaterialFilled),
+                    ..
+                } => Some((*sketch, sel.clone())),
+                FeatureKind::LivingHinge { sketch, profiles: sel @ (ProfileSel::DrawnMaterial | ProfileSel::DrawnMaterialFilled), .. } => {
                     Some((*sketch, sel.clone()))
                 }
-                FeatureKind::Revolve { sketch, profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial), .. }
-                | FeatureKind::Emboss { sketch, profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial), .. }
-                | FeatureKind::CellGrid { sketch, profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial), .. }
-                | FeatureKind::Sweep { sketch, profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial), .. }
-                | FeatureKind::SheetBase { sketch, profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial), .. }
-                | FeatureKind::Coil { sketch: Some(sketch), profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial), .. }
-                | FeatureKind::SheetTab { sketch, profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial), .. } => Some((*sketch, sel.clone())),
-                FeatureKind::LivingHinge { sketch, profiles: ProfileSel::DrawnMaterial, .. } => Some((*sketch, ProfileSel::DrawnMaterial)),
                 _ => None,
             };
             // A thin extrude along curves takes no profiles: an extrude of every profile turned
@@ -11179,13 +11221,13 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
                 // A thin wall along the outline names its sides by the outline's curves as they are
                 // now, so it takes the profiles picked: the engine refuses the default there.
                 let thin = params.get("thin").and_then(Value::as_bool).unwrap_or(false);
-                if original == ProfileSel::DrawnMaterial
+                if original.is_drawn_material()
                     && !thin
                     && !d.profiles_picked_in.contains(&sketch.0)
                     && sels(d, 0).len() == selected.len()
-                    && selected == default_material_in(d, sketch.0, &ss)
+                    && selected == default_material_in(d, sketch.0, &ss, &original)
                 {
-                    params["profiles"] = json!({"type": "drawn_material"});
+                    params["profiles"] = json!(original);
                 }
             }
             // A Loft section that was every profile of its sketch stays "all" while the picks are
@@ -11219,12 +11261,12 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
             {
                 let world = crate::open_meshing::session_world(&app.session);
                 for (k, sec) in sections.iter().enumerate() {
-                    if sec.profiles != ProfileSel::DrawnMaterial || sec.point.is_some() || d.profiles_picked_in.contains(&sec.sketch.0) {
+                    if !sec.profiles.is_drawn_material() || sec.point.is_some() || d.profiles_picked_in.contains(&sec.sketch.0) {
                         continue;
                     }
                     let Some(ss) = world.sketch(sec.sketch.0) else { continue };
                     let nth = sections[..k].iter().filter(|other| other.sketch == sec.sketch).count();
-                    let taken: Vec<u64> = default_material_in(d, sec.sketch.0, ss).into_iter().map(|i| i as u64).collect();
+                    let taken: Vec<u64> = default_material_in(d, sec.sketch.0, ss, &sec.profiles).into_iter().map(|i| i as u64).collect();
                     let default = |out: &Value| {
                         let Some(list) = out.get("profiles").and_then(Value::as_array) else { return false };
                         let mut sent: Vec<u64> = list.iter().filter_map(Value::as_u64).collect();
@@ -11239,7 +11281,7 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
                         .collect();
                     let at = of_sketch.get(nth).into_iter().chain(&of_sketch).find(|at| edited.get(**at).is_some_and(default));
                     if let Some(out) = at.and_then(|at| edited.get_mut(*at)) {
-                        out["profiles"] = json!({"type": "drawn_material"});
+                        out["profiles"] = json!(sec.profiles);
                     }
                 }
             }
@@ -13920,7 +13962,8 @@ pub(crate) fn profile_indices(ss: &solidcraft_engine::doc::SolvedSketch, sel: &P
         | ProfileSel::WholeBoundaries { .. }
         | ProfileSel::TextRegions { .. }
         | ProfileSel::LinkedFaces { .. }
-        | ProfileSel::DrawnMaterial => solidcraft_engine::doc::profile_selection_indices(ss, sel).unwrap_or_default(),
+        | ProfileSel::DrawnMaterial
+        | ProfileSel::DrawnMaterialFilled => solidcraft_engine::doc::profile_selection_indices(ss, sel).unwrap_or_default(),
         // The regions the feature builds, also those a change of the regions left to the closest
         // match (#22548): re-saving the dialog must not drop them.
         ProfileSel::SidedCurves { .. } | ProfileSel::Mixed { .. } => {
@@ -14956,7 +14999,7 @@ fn default_material_of(app: &SolveApp, feature: &solidcraft_engine::doc::Feature
     let world = crate::open_meshing::session_world(&app.session);
     let mut out = std::collections::BTreeMap::new();
     for (sketch, sel) in feature.kind.profile_sels() {
-        if *sel != ProfileSel::DrawnMaterial || out.contains_key(&sketch) {
+        if !sel.is_drawn_material() || out.contains_key(&sketch) {
             continue;
         }
         let Some(ss) = world.sketch(sketch) else { continue };
@@ -14973,9 +15016,9 @@ fn default_material_of(app: &SolveApp, feature: &solidcraft_engine::doc::Feature
 
 /// The profiles of `ss` (the sketch `sketch`, solved as the feature takes it) a default pick takes,
 /// sorted: from the dialog's record when its editor opened, else worked out now.
-fn default_material_in(d: &Dialog, sketch: u64, ss: &solidcraft_engine::doc::SolvedSketch) -> Vec<usize> {
+fn default_material_in(d: &Dialog, sketch: u64, ss: &solidcraft_engine::doc::SolvedSketch, sel: &ProfileSel) -> Vec<usize> {
     d.default_material.get(&sketch).cloned().unwrap_or_else(|| {
-        let mut material = profile_indices(ss, &ProfileSel::DrawnMaterial);
+        let mut material = profile_indices(ss, sel);
         material.sort_unstable();
         material
     })
@@ -18263,15 +18306,19 @@ mod refused_ok_tests {
     fn create_sketch_on_a_face_that_cannot_keep_an_attachment_waits_for_use_fixed_plane() {
         let mut h = Harness::new();
         let run = |h: &mut Harness, command: &str, params: Value| h.app.run(command, params).unwrap();
-        // A coil's flat end has no history name: a coil reports no roles for the faces it sweeps.
-        run(&mut h, "solid.coil", json!({"diameter":40,"revolutions":1.5,"pitch":8,"section":"square","section_size":4,"body_name":"Coil"}));
+        // A wedge's flat face has no history name: a wedge reports no roles for its faces.
+        run(
+            &mut h,
+            "solid.wedge",
+            json!({"corner":[0,0,0],"length":30,"width":20,"height":20,"top_x_min":0,"top_x_max":30,"top_z_min":0,"top_z_max":0,"body_name":"Ramp"}),
+        );
         let (index, point) = {
             let world = h.app.session.world_state().unwrap();
-            let face = world.body("Coil").unwrap().body.faces(0.01).unwrap().into_iter().find(|face| face.plane_normal.is_some()).unwrap();
+            let face = world.body("Ramp").unwrap().body.faces(0.01).unwrap().into_iter().find(|face| face.plane_normal.is_some()).unwrap();
             (face.index, face.centroid)
         };
         let before = h.app.session.doc.to_json();
-        let sel = Sel::Face { body: "Coil".into(), index, point };
+        let sel = Sel::Face { body: "Ramp".into(), index, point };
         let error = start_sketch(&mut h.app, &sel).unwrap_err();
         assert!(error.contains("fixed"), "{error}");
         assert_eq!(h.app.session.doc.to_json(), before, "no sketch is made until the user chooses a fixed plane");

@@ -1059,15 +1059,27 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         Kind::SaveMesh(k) => enter |= crate::dialogs_save_mesh::rows(app, host, k, &mut d.inputs),
         Kind::UrdfExport(f) => enter |= crate::dialogs_urdf::rows(host, f),
         Kind::SdfExport(f) => crate::dialogs_sdf::rows(host, f),
-        Kind::StepExport { named_selections } => {
-            enter |= render(
-                host,
-                [
+        Kind::StepExport { named_selections, pmi } => {
+            let mut fields = Vec::new();
+            if app.session.named_face_selections().next().is_some() {
+                fields.push(
                     Field::toggle("named_selections", tr!(app, "step_export.named_selections"), named_selections)
                         .target("dialog:step:named_selections"),
-                    Field::content("step_names_help", crate::tool_form::Content::Note(tr!(app, "step_export.named_selections_help"))),
-                ],
-            )
+                );
+                fields.push(Field::content("step_names_help", crate::tool_form::Content::Note(tr!(app, "step_export.named_selections_help"))));
+            }
+            let has = app.session.doc.annotations.has_pmi();
+            *pmi &= has;
+            let help = if !has {
+                tr!(app, "step_export.pmi_none")
+            } else if app.session.doc.occurrences.is_empty() {
+                tr!(app, "step_export.pmi_help")
+            } else {
+                tr!(app, "step_export.pmi_components")
+            };
+            fields.push(Field::toggle("pmi", tr!(app, "step_export.pmi"), pmi).enabled(has).target("dialog:step:pmi"));
+            fields.push(Field::content("step_pmi_help", crate::tool_form::Content::Note(help)));
+            enter |= render(host, fields)
         }
         Kind::Package(f) => crate::dialogs_package::rows(host, f),
         Kind::ViewDxf { dashed, tolerance, zero_origin } => crate::dialogs_view_dxf::rows(app, host, dashed, tolerance, zero_origin),
@@ -4630,6 +4642,25 @@ mod tests {
                 false
             ),
             Some(crate::dialogs::FilletRefusal::FitSize { size_mm: 3.0 })
+        );
+        // At a narrow bump (#36318) the dialog says where it is and what helps, not a radius.
+        let bump = "The flat side at (2.840, 0.000, 5.000) has a narrow bump, which is in the way. Straighten the spline that side was drawn with there, \
+                    or leave that side out";
+        assert_eq!(
+            crate::dialogs::fillet_plain_error(
+                &format!("not supported yet: the fillet is larger than the faces beside its edges allow. {bump}"),
+                false
+            ),
+            Some(crate::dialogs::FilletRefusal::Plain(bump.to_string()))
+        );
+        // Beside it, a radius too large for the body says the size that fits, as on a plain side.
+        assert_eq!(
+            crate::dialogs::fillet_plain_error(
+                "not supported yet: the fillet is larger than the faces beside its edges allow, at the edge at (8.000, 0.000, 5.000): the round or chamfer \
+                 runs past its faces and keeps none of its edge; it builds at a radius of 3.99 mm",
+                false
+            ),
+            Some(crate::dialogs::FilletRefusal::FitSize { size_mm: 3.99 })
         );
         assert_eq!(
             crate::dialogs::fillet_plain_error(
