@@ -733,6 +733,7 @@ pub use step_in::records::RecordMesh;
 pub use step_in::records::RecordsDigest;
 pub use step_in::records::SharedRecords;
 pub use step_in::records::import_trims;
+pub use step_in::records::record_note;
 pub use step_in::records::records_digest;
 pub use step_in::records::records_from_bodies;
 pub use step_in::records::records_import;
@@ -949,16 +950,17 @@ pub use solidcraft_kernel_api::error::{KernelError, Result};
 
 /// A failed call of the solidcore wrapper as the interface keeps it ([`KernelError::Wrapper`]):
 /// its words, and the status it stands for: SMLib's own ([`solidcraft_smlib::Error::Status`]), or
-/// solidcore-ops' (its `Status`, and the status a `BlendFailed` stands for) that a refusal
-/// carries; `None` where it names none.
-#[allow(deprecated)] // solidcore-ops' bare status, until #25054 moves this reader
+/// solidcore-ops' (the status a generic kernel failure stands for, `generic_status`, and the one
+/// a `BlendFailed` stands for) that a refusal carries; `None` where it names none.
 pub(crate) fn call_error(error: &solidcraft_smlib::Error) -> solidcraft_kernel_api::CallError {
     use solidcore_ops::Error as Ops;
     use solidcraft_smlib::Error as SmError;
     let status = match error {
-        SmError::Status(s)
-        | SmError::Refused(Ops::Status(s) | Ops::BlendFailed { status: s, .. })
-        | SmError::RefusedWithDiagnostic { refusal: Ops::Status(s) | Ops::BlendFailed { status: s, .. }, .. } => Some(*s),
+        SmError::Status(s) => Some(*s),
+        SmError::Refused(ops) | SmError::RefusedWithDiagnostic { refusal: ops, .. } => match ops {
+            Ops::BlendFailed { status, .. } => Some(*status),
+            ops => ops.generic_status(),
+        },
         _ => None,
     };
     let offset = match error {

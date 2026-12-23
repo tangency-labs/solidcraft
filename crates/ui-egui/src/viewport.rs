@@ -24104,6 +24104,105 @@ mod tests {
     }
 
     #[test]
+    fn freecad_gesture_left_click_selects_and_left_drag_orbits() {
+        use egui::{Event, Modifiers, PointerButton, pos2, vec2};
+        let ctx = crate::fonts::test_context();
+        let mut app = SolveApp::new(solidcraft_engine_app::session(), crate::Services::default());
+        app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+        crate::prefs::choose_nav_preset(&mut app.preferences, crate::prefs::nav_preset("freecad-gesture"));
+        app.set_origin_shown(false);
+        hover_frame(&mut app, &ctx, vec![]);
+        let at = projection(&app, app.viewport.rect.unwrap()).to_screen(Vec3::new(20.0, 15.0, 10.0)).unwrap_or(pos2(400.0, 300.0));
+        let button = |pressed, at| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        hover_frame(&mut app, &ctx, vec![Event::PointerMoved(at), button(true, at)]);
+        hover_frame(&mut app, &ctx, vec![button(false, at)]);
+        assert!(app.session.has_selection(), "a plain left click still selects the model");
+        let before = app.cam;
+        hover_frame(&mut app, &ctx, vec![button(true, at)]);
+        hover_frame(&mut app, &ctx, vec![Event::PointerMoved(at + vec2(40.0, 25.0))]);
+        assert_ne!(app.cam, before, "a left drag over the model orbits");
+        hover_frame(&mut app, &ctx, vec![button(false, at + vec2(40.0, 25.0))]);
+        let at = at + vec2(40.0, 25.0);
+        let before = app.cam;
+        let right = |pressed, at| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+        hover_frame(&mut app, &ctx, vec![right(true, at)]);
+        hover_frame(&mut app, &ctx, vec![Event::PointerMoved(at + vec2(30.0, 20.0))]);
+        assert_eq!((app.cam.yaw, app.cam.pitch), (before.yaw, before.pitch), "right drag does not orbit");
+        assert_ne!(app.cam.target, before.target, "right drag pans");
+        hover_frame(&mut app, &ctx, vec![right(false, at + vec2(30.0, 20.0))]);
+        let at = at + vec2(30.0, 20.0);
+        let middle = |pressed| Event::PointerButton { pos: at, button: PointerButton::Middle, pressed, modifiers: Modifiers::NONE };
+        hover_frame(&mut app, &ctx, vec![middle(true)]);
+        hover_frame(&mut app, &ctx, vec![middle(false)]);
+        assert!(app.viewport.centred_pivot.is_some(), "middle click sets the rotation point");
+        crate::navigation::set_centred_pivot(&mut app, None);
+        app.preferences.orbit_around_selection = true;
+        let pivot = crate::navigation::selection_pivot(&app).expect("the selected body's center");
+        let pivot_before = projection(&app, app.viewport.rect.unwrap()).to_screen(pivot).unwrap();
+        let before = app.cam;
+        hover_frame(&mut app, &ctx, vec![button(true, at)]);
+        hover_frame(&mut app, &ctx, vec![right(true, at)]);
+        hover_frame(&mut app, &ctx, vec![Event::PointerMoved(at + vec2(35.0, 0.0))]);
+        assert_eq!((app.cam.yaw, app.cam.pitch), (before.yaw, before.pitch), "two buttons tilt without orbiting");
+        assert_ne!(app.cam.roll, before.roll, "a sideways two-button drag tilts the view");
+        let pivot_after = projection(&app, app.viewport.rect.unwrap()).to_screen(pivot).unwrap();
+        assert!(pivot_before.distance(pivot_after) < 1.0, "tilting holds the selected body on screen");
+        hover_frame(&mut app, &ctx, vec![right(false, at + vec2(35.0, 0.0)), button(false, at + vec2(35.0, 0.0))]);
+    }
+
+    #[test]
+    fn freecad_gesture_keeps_sketch_drags_and_uses_alt_to_orbit() {
+        use egui::{Event, Modifiers, PointerButton, vec2};
+        let ctx = crate::fonts::test_context();
+        let mut app = hover_app(false);
+        crate::prefs::choose_nav_preset(&mut app.preferences, crate::prefs::nav_preset("freecad-gesture"));
+        assert!(crate::sketch_view::active_sketch(&app).is_some());
+        app.set_origin_shown(false);
+        hover_frame(&mut app, &ctx, vec![]);
+        let at = projection(&app, app.viewport.rect.unwrap()).to_screen(Vec3::ZERO).unwrap();
+        let press = |pressed, at, mods| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: mods };
+        let before = app.cam;
+        hover_frame(&mut app, &ctx, vec![Event::PointerMoved(at), press(true, at, Modifiers::NONE)]);
+        hover_frame(&mut app, &ctx, vec![Event::PointerMoved(at + vec2(30.0, 20.0))]);
+        assert_eq!(app.cam, before, "a plain sketch drag does not orbit");
+        assert!(app.viewport.point_drag.is_some(), "a plain sketch drag edits the point");
+        hover_frame(&mut app, &ctx, vec![press(false, at + vec2(30.0, 20.0), Modifiers::NONE)]);
+
+        let mut app = hover_app(false);
+        crate::prefs::choose_nav_preset(&mut app.preferences, crate::prefs::nav_preset("freecad-gesture"));
+        app.set_origin_shown(false);
+        hover_frame(&mut app, &ctx, vec![]);
+        let at = projection(&app, app.viewport.rect.unwrap()).to_screen(Vec3::ZERO).unwrap();
+        let before = app.cam;
+        hover_frame(&mut app, &ctx, vec![Event::ModifiersChanged(Modifiers::ALT), Event::PointerMoved(at), press(true, at, Modifiers::ALT)]);
+        hover_frame(&mut app, &ctx, vec![Event::ModifiersChanged(Modifiers::ALT), Event::PointerMoved(at + vec2(30.0, 20.0))]);
+        assert_ne!(app.cam, before, "Alt+left drag orbits while editing a sketch");
+        assert!(app.viewport.point_drag.is_none(), "the Alt drag does not edit the point");
+        hover_frame(&mut app, &ctx, vec![press(false, at + vec2(30.0, 20.0), Modifiers::ALT)]);
+
+        let mut app = hover_app(false);
+        crate::prefs::choose_nav_preset(&mut app.preferences, crate::prefs::nav_preset("freecad-gesture"));
+        app.preferences.nav_button_map.insert("left".into(), "pan".into());
+        app.set_origin_shown(false);
+        hover_frame(&mut app, &ctx, vec![]);
+        let at = projection(&app, app.viewport.rect.unwrap()).to_screen(Vec3::ZERO).unwrap();
+        let before = app.cam;
+        hover_frame(&mut app, &ctx, vec![Event::ModifiersChanged(Modifiers::NONE), Event::PointerMoved(at), press(true, at, Modifiers::NONE)]);
+        hover_frame(&mut app, &ctx, vec![Event::PointerMoved(at + vec2(30.0, 20.0))]);
+        assert_ne!(app.cam.target, before.target, "a custom left-button mapping wins in a sketch");
+        assert!(app.viewport.point_drag.is_none());
+        hover_frame(&mut app, &ctx, vec![press(false, at + vec2(30.0, 20.0), Modifiers::NONE)]);
+        let at = at + vec2(30.0, 20.0);
+        let before = app.cam;
+        let right = |pressed, at| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+        hover_frame(&mut app, &ctx, vec![press(true, at, Modifiers::NONE)]);
+        hover_frame(&mut app, &ctx, vec![right(true, at)]);
+        hover_frame(&mut app, &ctx, vec![Event::PointerMoved(at + vec2(35.0, 0.0))]);
+        assert_eq!(app.cam.roll, before.roll, "a custom button mapping disables Gesture's two-button tilt");
+        hover_frame(&mut app, &ctx, vec![right(false, at + vec2(35.0, 0.0)), press(false, at + vec2(35.0, 0.0), Modifiers::NONE)]);
+    }
+
+    #[test]
     fn right_click_that_moves_a_fraction_of_a_point_opens_the_menu_without_orbiting() {
         // A Magic Mouse right-click as logged on macOS (#5517): the pointer creeps 0.1 pt while the
         // button is down, in its own frames or in the release frame.
@@ -27696,8 +27795,8 @@ mod tests {
         assert_eq!(h.app.cam, after, "the orbit must not drift once input stops");
     }
 
-    /// #15079: only Blender swaps the Fusion mapping. The other presets still pan with two
-    /// fingers, and Blender with two-finger panning off zooms like the wheel.
+    /// #15079: only Blender swaps the Fusion pan and orbit mapping. Gesture uses two fingers
+    /// for zoom; the other presets pan unless two-finger panning is turned off.
     #[test]
     fn blender_trackpad_scroll_leaves_other_presets_and_legacy_scroll_alone() {
         for preset in crate::prefs::NAV_PRESETS.iter().map(|preset| preset.id) {
@@ -27722,6 +27821,8 @@ mod tests {
             if h.app.preferences.trackpad_pans() {
                 assert_ne!(h.app.cam.target, before.target, "{preset}: two fingers must pan");
                 assert_eq!(h.app.cam.half_height(), before.half_height(), "{preset}: must not zoom");
+            } else if preset == "freecad-gesture" {
+                assert_ne!(h.app.cam.half_height(), before.half_height(), "Gesture: two fingers zoom");
             }
         }
         // With two-finger panning off the scroll zooms like the wheel, in Blender too.

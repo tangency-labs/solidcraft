@@ -304,14 +304,53 @@ mod plane_surely_new_tests {
         let pocket = kernel::box_solid(Vec3::new(10.0, 10.0, 12.0), Vec3::new(25.0, 20.0, 30.0)).unwrap();
         let touching = kernel::box_solid(Vec3::new(10.0, 10.0, 20.0), Vec3::new(25.0, 20.0, 30.0)).unwrap();
         let cut = kernel::boolean(&block, &pocket, BoolOp::Cut).unwrap().unwrap();
-        assert!(a_plane_surely_new(&block, &cut), "the pocket's walls are new planes");
+        assert!(a_plane_surely_new(&block, &cut, &[]), "the pocket's walls are new planes");
         assert!(!cut.has_cached_exact_bounds(), "the proof measured the cut body's exact box");
-        assert!(new_surface_faces(&block, &cut).into_iter().any(|f| f));
+        assert!(new_surface_faces(&block, &cut, &[]).into_iter().any(|f| f));
         let split = kernel::boolean(&block, &touching, BoolOp::Cut).unwrap().unwrap_or_else(|| block.clone());
-        assert!(!a_plane_surely_new(&block, &split));
-        assert!(!new_surface_faces(&block, &split).into_iter().any(|f| f));
-        assert!(!a_plane_surely_new(&block, &block));
-        assert!(!has_a_new_surface(&block, &block));
+        assert!(!a_plane_surely_new(&block, &split, &[]));
+        assert!(!new_surface_faces(&block, &split, &[]).into_iter().any(|f| f));
+        assert!(!a_plane_surely_new(&block, &block, &[]));
+        assert!(!has_a_new_surface(&block, &block, &[]));
+    }
+
+    /// Hints only order the comparisons ([`has_a_new_surface`]): with no hints, with each
+    /// face's own face, with every face pointed at face 0, or at faces past the end, the answers
+    /// are the same, for cuts that leave new planes, a new cylinder, or nothing new.
+    #[test]
+    fn hints_do_not_change_which_faces_are_new() {
+        let block = kernel::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
+        let pocket = kernel::box_solid(Vec3::new(10.0, 10.0, 12.0), Vec3::new(25.0, 20.0, 30.0)).unwrap();
+        let touching = kernel::box_solid(Vec3::new(10.0, 10.0, 20.0), Vec3::new(25.0, 20.0, 30.0)).unwrap();
+        let hole = |at: f64| kernel::cylinder(Vec3::new(at, 15.0, -1.0), Vec3::Z, 3.0, 22.0).unwrap();
+        let cut = |a: &Body, b: &Body| kernel::boolean(a, b, BoolOp::Cut).unwrap().unwrap_or_else(|| a.clone());
+        let one_hole = cut(&block, &hole(10.0));
+        let pairs = [
+            (block.clone(), cut(&block, &pocket)),
+            (block.clone(), cut(&block, &touching)),
+            (block.clone(), one_hole.clone()),
+            (one_hole.clone(), cut(&one_hole, &hole(28.0))),
+            (one_hole.clone(), one_hole.clone()),
+        ];
+        for (old, new) in &pairs {
+            let n = new.face_count();
+            let tol = (old.size().max(new.size()) * 1e-7).max(1e-7);
+            let region = old.exact_bounds().unwrap().union(&new.exact_bounds().unwrap());
+            let own: Vec<Option<usize>> = (0..n)
+                .map(|fi| {
+                    let s = kernel::face_surface(new, fi)?;
+                    (0..old.face_count()).find(|&o| kernel::face_surface(old, o).is_some_and(|o| kernel::same_surface(&o, &s, tol, &region)))
+                })
+                .collect();
+            assert!(own.iter().any(Option::is_some));
+            let want = (a_plane_surely_new(old, new, &[]), new_surface_faces(old, new, &[]), has_a_new_surface(old, new, &[]));
+            for hints in [own, vec![Some(0); n], vec![Some(old.face_count() + 5); n], vec![None; n]] {
+                let got = (a_plane_surely_new(old, new, &hints), new_surface_faces(old, new, &hints), has_a_new_surface(old, new, &hints));
+                assert_eq!(got, want, "{hints:?}");
+            }
+        }
+        assert!(has_a_new_surface(&block, &pairs[0].1, &[]) && has_a_new_surface(&one_hole, &pairs[3].1, &[]));
+        assert!(!has_a_new_surface(&block, &pairs[1].1, &[]) && !has_a_new_surface(&one_hole, &one_hole, &[]));
     }
 }
 
@@ -4990,6 +5029,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // picked (a pick at an edge's end, the body's box as it was): they rebuild once. A
         // dogbone runs no blend, so the blend result version does not reach it.
         "dogbone-edge-pick-off-its-ends-32693".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::Dogbone { .. }) {
+        // Saved dogbones predating #35551 skipped a corner a hair (up to 0.01°) more open than the
+        // largest angle; it is relieved now, so they rebuild once, on picked faces too.
+        "dogbone-angle-slack-35551".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::FrameMember { .. }) {
         // Older cached member bodies do not have line provenance; rebuild them once.
@@ -19528,6 +19572,15 @@ fn blend_raw(
         FeatureKind::Chamfer { corner, .. } => Some(kernel::chamfer_corner_scope(corner.kernel())),
         _ => None,
     };
+    // And what it does at the far edge of a face it is bigger than (#36390), for the same reason.
+    let _overflow_scope = match &f.kind {
+        FeatureKind::Chamfer { overflow, .. } => Some(kernel::fillet_overflow_scope(overflow.kernel())),
+        _ => None,
+    };
+    #[cfg(test)]
+    if mb.name.starts_with(KEEP_EDGES_FAIL_BODY) && matches!(&f.kind, FeatureKind::Chamfer { overflow: crate::FilletOverflow::KeepEdges, .. }) {
+        return Err(DocError::Invalid("keeping the edge failed (forced by a test)".into()));
+    }
     let input = mb.traced();
     let (mut used, mut tapered) = (None, Vec::new());
     // The blended body, and the lineage of what the last blend started from.
@@ -28328,8 +28381,38 @@ fn no_face_from_tools(mb: &ModelBody) -> bool {
 /// its tool touches them (#18825) leaves none. It is a quick test, not a proof: a cut whose new
 /// faces all lie on surfaces the body had already (a thin wall cut away between two pockets)
 /// leaves none either, so the caller compares volumes when it finds none.
-fn has_a_new_surface(old: &Body, new: &Body) -> bool {
-    a_plane_surely_new(old, new) || new_surface_faces(old, new).into_iter().any(|f| f)
+///
+/// `hints` names, for each face of `new` in face order, a face of `old` to compare it with first
+/// ([`own_face_hints`]). A hint only orders the comparisons: a face on its hinted face's surface
+/// lies on a surface of `old`, which the full scan would also find, and a face that is not is
+/// compared with every face of `old` as before. So the answer is
+/// the same for any hints; with good ones, a cut that splits many faces of a large body compares
+/// each split face once instead of with every face of the body (#35894).
+fn has_a_new_surface(old: &Body, new: &Body, hints: &[Option<usize>]) -> bool {
+    a_plane_surely_new(old, new, hints) || new_surface_faces(old, new, hints).into_iter().any(|f| f)
+}
+
+/// For each face of `mb` (in face order), a face of the body `mb` was before its feature that
+/// the feature's history traces it to, if any: a face split or trimmed from that face, so most
+/// likely on its surface. Empty when the history does not trace `mb` face for face.
+fn own_face_hints(mb: &ModelBody) -> Vec<Option<usize>> {
+    use solidcraft_kernel::history::FaceOrigin;
+    let crate::lineage::Made::Traced(lineage) = &mb.made else { return Vec::new() };
+    if lineage.history.faces.len() != mb.body.face_count() {
+        return Vec::new();
+    }
+    let own: Vec<bool> = lineage.operands.iter().map(|op| matches!(op.as_ref(), crate::lineage::Operand::Body(n) if *n == mb.name)).collect();
+    lineage
+        .history
+        .faces
+        .iter()
+        .map(|face| {
+            face.origins.iter().find_map(|origin| match *origin {
+                FaceOrigin::Face { operand, face } if own.get(operand) == Some(&true) => Some(face),
+                _ => None,
+            })
+        })
+        .collect()
 }
 
 /// Whether a flat face of `new` lies on no surface a face of `old` lies on, proved without the
@@ -28339,7 +28422,9 @@ fn has_a_new_surface(old: &Body, new: &Body) -> bool {
 /// box differ inside any box holding it (the test reads the box's corners), and a plane is no
 /// other kind of surface; so a face new here is new there too. `false` proves nothing: the
 /// caller asks [`new_surface_faces`]. Only bodies this kernel holds, not meshes.
-fn a_plane_surely_new(old: &Body, new: &Body) -> bool {
+/// Each face of `new` is compared first with the face of `old` that `hints` names for it
+/// ([`has_a_new_surface`]).
+fn a_plane_surely_new(old: &Body, new: &Body, hints: &[Option<usize>]) -> bool {
     use kernel::FaceSurface as S;
     if old.is_mesh() || new.is_mesh() || old.held_body().is_some() || new.held_body().is_some() {
         return false;
@@ -28359,23 +28444,37 @@ fn a_plane_surely_new(old: &Body, new: &Body) -> bool {
     }
     let tol = (old.size().max(new.size()) * 1e-7).max(1e-7);
     let olds: Vec<Option<S>> = (0..old.face_count()).map(|fi| kernel::face_surface(old, fi)).collect();
+    let differs = |o: &Option<S>, plane: &S| match o {
+        Some(o @ S::Plane { .. }) => {
+            #[cfg(test)]
+            cost_tests::count(|c| c.surface_compares += 1);
+            !kernel::same_surface(o, plane, tol, &corners)
+        }
+        _ => true,
+    };
     (0..new.face_count()).any(|fi| match kernel::face_surface(new, fi) {
-        Some(plane @ S::Plane { .. }) => olds.iter().all(|o| match o {
-            Some(o @ S::Plane { .. }) => !kernel::same_surface(o, &plane, tol, &corners),
-            _ => true,
-        }),
+        Some(plane @ S::Plane { .. }) => {
+            let hinted = hints.get(fi).copied().flatten().and_then(|h| olds.get(h));
+            hinted.is_none_or(|o| differs(o, &plane)) && olds.iter().all(|o| differs(o, &plane))
+        }
         _ => false,
     })
 }
 
 /// For each face of `new`, whether it lies on a surface no face of `old` lies on, compared as
 /// [`has_a_new_surface`] compares them, inside the two bodies' box ([`kernel::same_surface`]).
-fn new_surface_faces(old: &Body, new: &Body) -> Vec<bool> {
+/// Each face of `new` is compared first with the face of `old` that `hints` names for it
+/// ([`has_a_new_surface`]).
+fn new_surface_faces(old: &Body, new: &Body, hints: &[Option<usize>]) -> Vec<bool> {
     use kernel::FaceSurface as S;
     let tol = (old.size().max(new.size()) * 1e-7).max(1e-7);
     let bounds = |b: &Body| b.exact_bounds().unwrap_or_else(|_| b.outline_bounds());
     let region = bounds(old).union(&bounds(new));
-    let same = |a: &S, b: &S| kernel::same_surface(a, b, tol, &region);
+    let same = |a: &S, b: &S| {
+        #[cfg(test)]
+        cost_tests::count(|c| c.surface_compares += 1);
+        kernel::same_surface(a, b, tol, &region)
+    };
     // A lemon (a turned barrel's side, #34092) counts as one with no analytic surface, as before
     // it was read as a torus.
     let olds: Vec<Option<S>> = (0..old.face_count()).map(|fi| kernel::face_surface(old, fi).filter(|s| !s.is_lemon())).collect();
@@ -28383,11 +28482,22 @@ fn new_surface_faces(old: &Body, new: &Body) -> Vec<bool> {
     // only then (a body another kernel holds gives both itself).
     let old_exacts: std::cell::OnceCell<Vec<kernel::FaceExact>> = std::cell::OnceCell::new();
     (0..new.face_count())
-        .map(|fi| match kernel::face_surface(new, fi).filter(|s| !s.is_lemon()) {
-            Some(surface) => !olds.iter().any(|o| o.as_ref().is_some_and(|o| same(o, &surface))),
-            None => {
-                let old_exacts = old_exacts.get_or_init(|| (0..old.face_count()).filter_map(|f| old.face_exact(f)).collect());
-                new.face_exact(fi).is_some_and(|f| !old_exacts.iter().any(|o| kernel::same_exact_surface(o, &f, tol)))
+        .map(|fi| {
+            let hint = hints.get(fi).copied().flatten().filter(|&h| h < old.face_count());
+            match kernel::face_surface(new, fi).filter(|s| !s.is_lemon()) {
+                Some(surface) => {
+                    let on = |o: &Option<S>| o.as_ref().is_some_and(|o| same(o, &surface));
+                    !(hint.and_then(|h| olds.get(h)).is_some_and(on) || olds.iter().any(on))
+                }
+                None => new.face_exact(fi).is_some_and(|f| {
+                    // The hinted face's exact surface is one of `old_exacts`, so finding it there
+                    // first settles the face without asking the old body for all of them.
+                    !(hint.and_then(|h| old.face_exact(h)).is_some_and(|o| kernel::same_exact_surface(&o, &f, tol))
+                        || old_exacts
+                            .get_or_init(|| (0..old.face_count()).filter_map(|f| old.face_exact(f)).collect())
+                            .iter()
+                            .any(|o| kernel::same_exact_surface(o, &f, tol)))
+                }),
             }
         })
         .collect()
@@ -28416,7 +28526,7 @@ fn cut_left_bodies_unchanged(before: &[Body], st: &ModelState) -> bool {
         old.same(&b.body)
             || (!b.body.is_mesh()
                 && !old.is_mesh()
-                && !has_a_new_surface(old, &b.body)
+                && !has_a_new_surface(old, &b.body, &own_face_hints(b))
                 && ((old.shell_count() == 1 && b.body.shell_count() == 1 && b.body.face_count() >= old.face_count() && no_face_from_tools(b))
                     || same_volume(old, &b.body)))
     })
@@ -28613,7 +28723,7 @@ fn copies_cut_by_history(
         if copy_of.iter().all(Option::is_none) {
             continue;
         }
-        let fresh = new_surface_faces(&old.body, &now.body);
+        let fresh = new_surface_faces(&old.body, &now.body, &[]);
         for (face, fresh) in lineage.history.faces.iter().zip(fresh) {
             for origin in &face.origins {
                 if let FaceOrigin::Face { operand, .. } | FaceOrigin::Edge { operand, .. } | FaceOrigin::Offset { operand, .. } = *origin
@@ -31419,9 +31529,15 @@ fn replay_planned(
             // its walls run until they meet the body, which may not lie the same way there. It
             // meets every body where its sketch's frame shows it (#17655).
             let shown = targets_as_shown(st, src, &["*".to_string()])?;
+            // Which way its two-sided walls narrow is the rib's own, as it was built.
+            let narrows = if more::rib_narrows_from_bodies(src) {
+                more::rib_narrows(vals, &*targets_as_shown(inputs.before(sources, src)?, src, &["*".to_string()])?, src)?
+            } else {
+                Vec::new()
+            };
             for placement in placements {
                 let m = transform(placement)?;
-                for t in more::rib_tools(vals, &shown, src, Some(&m))? {
+                for (t, _) in more::rib_walls(vals, &shown, src, Some(&m), &narrows)? {
                     // Each copy's faces are named as the rib's, with the instance.
                     copies.push(Traced { lineage: t.lineage.map(|l| l.copied(src.id, placement.instance)), body: t.body, recipe: None });
                 }
@@ -35194,6 +35310,9 @@ fn bodies_centre(st: &ModelState, bodies: &[crate::BodyName]) -> Result<Vec3> {
 /// instead (#30466).
 pub const KEEP_EDGES_ROLLED_PAST: &str = "Couldn't keep the edge here, so the round rolls past it.";
 
+/// [`KEEP_EDGES_ROLLED_PAST`], for a chamfer (#36390).
+pub const KEEP_EDGES_CHAMFER_CUT_PAST: &str = "Couldn't keep the edge here, so the chamfer cuts past it.";
+
 /// What a Fillet or Chamfer that left `body` in more pieces says (#36291).
 fn came_apart_note(body: &str, pieces: usize) -> String {
     format!("{body} is now {pieces} separate pieces: this feature cut away what joined them.")
@@ -35210,6 +35329,11 @@ thread_local! {
     /// cannot build keeping them would.
     pub(crate) static KEEP_EDGES_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+
+/// Tests: a chamfer keeping its edges fails on a body whose name starts so, on whichever thread
+/// blends it, before the kernel counts an edge kept.
+#[cfg(test)]
+pub(crate) const KEEP_EDGES_FAIL_BODY: &str = "a chamfer cannot keep its edges here";
 
 /// Whether a test forces a fillet keeping its edges to fail ([`KEEP_EDGES_FAIL`]).
 fn keep_edges_forced_to_fail() -> bool {
@@ -35283,6 +35407,7 @@ fn eval_feature(
         } else {
             kernel::FilletOverflow::RollPast
         })),
+        FeatureKind::Chamfer { overflow, .. } => Some(kernel::fillet_overflow_scope(overflow.kernel())),
         _ => None,
     };
     // How a Chamfer measures its sizes: exactly, or as chamfers saved before were built (a knife
@@ -35299,7 +35424,8 @@ fn eval_feature(
     };
     // A fillet keeping the edges past its faces that fails where rolling past them builds rolls
     // past, saying so: keeping the edge never refuses a fillet that built before (#30466).
-    let keeping_edges = matches!(&f.kind, FeatureKind::Fillet { overflow: crate::FilletOverflow::KeepEdges, fit, style, .. } if fit.is_exact() && style.is_constant());
+    let keeping_edges = matches!(&f.kind, FeatureKind::Fillet { overflow: crate::FilletOverflow::KeepEdges, fit, style, .. } if fit.is_exact() && style.is_constant())
+        || matches!(&f.kind, FeatureKind::Chamfer { overflow: crate::FilletOverflow::KeepEdges, .. });
     let pieces_before = matches!(&f.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. }).then(|| pieces_of_bodies(st));
     // The snapshot is shallow: every body's geometry, mesh and caches are shared (`Arc`), so it
     // costs a reference count and a name per body, not a copy of the geometry (#30466: 50
@@ -35314,16 +35440,29 @@ fn eval_feature(
     // Rolled past only where keeping the edges changed what the kernel did: where none of its
     // blends kept edges (a round of several edges rolls past whatever is asked), the blends
     // rolling past are the ones that just failed, step for step, and fail the same way.
-    let kept = forced || overflow_scope.as_ref().is_some_and(kernel::FilletOverflowScope::kept_edges);
+    // A Chamfer is always built again: the kernel counts what this thread kept, and a chamfer over
+    // several bodies blends them on others.
+    let kept =
+        forced || matches!(f.kind, FeatureKind::Chamfer { .. }) || overflow_scope.as_ref().is_some_and(kernel::FilletOverflowScope::kept_edges);
     // (a cancelled evaluation stops the retry at the kernel's next check, as it stopped the first)
     if let (Err(_), Some((st0, warning0)), true) = (&result, before_keeping, kept) {
         let _rolling = kernel::fillet_overflow_scope(kernel::FilletOverflow::RollPast);
         let (mut rolled_st, mut rolled_warning) = (st0, warning0);
         JOINED_TARGETS.with(|n| n.borrow_mut().clear());
+        // A Chamfer's own choice is held again around each of its blends ([`blend_raw`]), so the
+        // retry is of the chamfer that cuts past.
+        let mut past = f.clone();
+        let note = match &mut past.kind {
+            FeatureKind::Chamfer { overflow, .. } => {
+                *overflow = crate::FilletOverflow::RollPast;
+                KEEP_EDGES_CHAMFER_CUT_PAST
+            }
+            _ => KEEP_EDGES_ROLLED_PAST,
+        };
         let rolled = eval_feature_kind(
             doc,
             vals,
-            f,
+            &past,
             &mut rolled_st,
             &mut rolled_warning,
             import_report,
@@ -35338,7 +35477,7 @@ fn eval_feature(
         if rolled.is_ok() {
             *st = rolled_st;
             *warning = rolled_warning;
-            append_warning(warning, KEEP_EDGES_ROLLED_PAST.to_string());
+            append_warning(warning, note.to_string());
             result = rolled;
         }
     }
@@ -40857,6 +40996,7 @@ mod chain_tests {
                 tangent_chain: false,
                 measure: crate::ChamferMeasure::NEW,
                 corner: crate::ChamferCorner::Mitre,
+                overflow: crate::FilletOverflow::NEW_CHAMFER,
             };
             let last = doc.add_feature(chamfer, None).unwrap();
             let mut m = Model::new();
@@ -40901,6 +41041,7 @@ mod chain_tests {
             tangent_chain: false,
             measure: crate::ChamferMeasure::NEW,
             corner: crate::ChamferCorner::Mitre,
+            overflow: crate::FilletOverflow::NEW_CHAMFER,
         };
         let last = doc.add_feature(chamfer, None).unwrap();
         let saved = EdgeRef { dir: Vec3::X, min: Vec3::ZERO, max: Vec3::new(40.0, 40.0, 10.0) };
@@ -40976,6 +41117,7 @@ mod chain_tests {
             tangent_chain: false,
             measure: crate::ChamferMeasure::NEW,
             corner: crate::ChamferCorner::Mitre,
+            overflow: crate::FilletOverflow::NEW_CHAMFER,
         };
         let warning = build(socket, bevel).0.unwrap_or_default();
         assert!(warning.starts_with("2 edges that the picked edge runs on into smoothly are still sharp"), "{warning}");

@@ -1880,3 +1880,50 @@ fn an_arm_linked_to_turn_twice_round_stops_on_a_blocker_in_its_first_quarter_tur
     let arm = solidcraft_doc::apply_point(&solidcraft_doc::joints::occurrence_world(&s.doc, occurrence(&s, "Arm")), Vec3::new(22.0, 0.0, 0.0));
     assert!(arm.y > 20.0 && arm.x > 2.0, "{arm:?}");
 }
+
+/// A slider passes a row of grounded posts, each a member of the contact set of its own, without meeting
+/// any: of the pairs of the set, only those with the slider move, and a stretch of the drive measures how
+/// far those move, not the pairs of two posts, whose number grows with the square of the posts'.
+#[test]
+fn a_drive_past_a_set_of_many_still_bodies_measures_only_the_pairs_that_move() {
+    let posts = 8;
+    let mut s = Session::default();
+    let mut names = Vec::new();
+    for i in 0..posts {
+        let name = format!("Post{i}");
+        part(&mut s, &name, &[("solid.box", json!({"length": 4, "width": 4, "height": 10, "corner": [15 + 12 * i, 12, 0]}))]);
+        let id = occurrence(&s, &name);
+        run(&mut s, "occurrence.ground", json!({"occurrence": id, "grounded": true}));
+        names.push(name);
+    }
+    part(&mut s, "Slider", &[("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0]}))]);
+    names.push("Slider".to_string());
+    let at = json!({"occurrence": 0, "point": [0, 0, 0], "z": [1, 0, 0]});
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": 0, "b": "Slider", "at": at, "name": "Joint"}));
+    run(&mut s, "contact.create", json!({"occurrences": names}));
+    assert_eq!(ContactGeometry::new(&s).unwrap().pairs.len(), posts * (posts + 1) / 2);
+    super::counts::take_stretches();
+    let (value, stopped) = drive(&mut s, json!(100));
+    let (stretches, measured) = super::counts::take_stretches();
+    assert!(!stopped && (value - 100.0).abs() < 1e-9, "{value}");
+    assert!(stretches > 0);
+    assert_eq!(measured, stretches * posts, "pairs measured in {stretches} stretches");
+}
+
+/// A block pressed into the plate it rests on, a little further each time, stops where it is: the gap
+/// that tells the two are at rest is measured once a drive.
+#[test]
+fn a_part_pressed_into_what_it_rests_on_measures_its_rest_once() {
+    let mut s = Session::default();
+    part(&mut s, "Plate", &[("solid.box", json!({"length": 100, "width": 100, "height": 10, "corner": [0, 0, 0]}))]);
+    part(&mut s, "Block", &[("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [40, 40, 10]}))]);
+    jointed(&mut s, "slider", [0.0, 0.0, 1.0], "Plate", "Block");
+    let (rest, stopped) = drive(&mut s, json!(-5));
+    assert!(stopped && rest.abs() <= 1e-6, "{rest}");
+    for _ in 0..2 {
+        super::counts::take_rests();
+        let (value, stopped) = drive(&mut s, json!(rest - 0.01));
+        assert!(stopped && value == rest, "{value}, at rest at {rest}");
+        assert_eq!(super::counts::take_rests(), 1);
+    }
+}

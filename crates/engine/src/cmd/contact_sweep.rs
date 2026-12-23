@@ -907,8 +907,19 @@ impl ContactGeometry {
     /// move against the other takes nothing.
     pub(super) fn stretch_share(&self, path: &[&[Mat]], arc: f64, spacings: f64) -> f64 {
         let Some(from) = path.first() else { return 0.0 };
+        #[cfg(test)]
+        counts::stretch();
+        // Two bodies that each stand where `from` has them all the way (a's frame there invertible) do not
+        // move against each other: their travel is nought without measuring it. Of a set of many bodies
+        // only a few of which move, only the pairs those few are in are measured.
+        let still: Vec<bool> = (0..self.bodies.len())
+            .map(|i| from.get(i).is_some_and(|f| path.iter().all(|p| p.get(i) == Some(f)) && mat_inverse(f).is_some()))
+            .collect();
+        let still = |i: &usize| still.get(*i).copied().unwrap_or(false);
         let mut most = 0.0_f64;
-        for (a, b, ..) in &self.pairs {
+        for (a, b, ..) in self.pairs.iter().filter(|(a, b, ..)| !(still(a) && still(b))) {
+            #[cfg(test)]
+            counts::travelled();
             let mut travel = 0.0;
             for leg in path.windows(2) {
                 let Some(t) = self.relative_travel((*a, *b), leg[0], leg[1]) else { return f64::INFINITY };
@@ -1493,6 +1504,8 @@ impl ContactGeometry {
     /// Whether `hits` are at rest at `frames`, as near their contact as closing in toward `to` brings them:
     /// closing in from there does not advance. The gap is taken as closing in takes it at its start.
     pub(super) fn at_rest(&self, frames: &[Mat], to: &[Mat], hits: &[Overlap]) -> Result<bool> {
+        #[cfg(test)]
+        counts::rest();
         let (stand_off, near) = self.rest_band(hits);
         let kept = self.keeps_levels(frames, to, hits);
         Ok(self.gap(frames, hits, kept)? - stand_off <= near)
@@ -1808,6 +1821,33 @@ pub(crate) mod counts {
         static MIDDLES: Cell<usize> = const { Cell::new(0) };
         /// Positions drives checked between a clear position and one found passing in.
         static NARROWED: Cell<usize> = const { Cell::new(0) };
+        /// Stretches of drives judged by how far their pairs move, and the pairs whose travel was measured
+        /// for them.
+        static STRETCHES: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+        /// Gaps measured to tell whether pairs are at rest.
+        static RESTS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn stretch() {
+        STRETCHES.with(|c| c.set((c.get().0 + 1, c.get().1)));
+    }
+
+    pub(crate) fn travelled() {
+        STRETCHES.with(|c| c.set((c.get().0, c.get().1 + 1)));
+    }
+
+    /// Stretches judged, and the pairs measured for them, since the last call.
+    pub(crate) fn take_stretches() -> (usize, usize) {
+        STRETCHES.with(|c| c.replace((0, 0)))
+    }
+
+    pub(crate) fn rest() {
+        RESTS.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Gaps measured to tell whether pairs are at rest since the last call.
+    pub(crate) fn take_rests() -> usize {
+        RESTS.with(|c| c.replace(0))
     }
 
     pub(crate) fn checked() {
