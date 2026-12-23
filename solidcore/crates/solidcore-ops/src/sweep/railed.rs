@@ -381,8 +381,10 @@ pub fn loft_span_normal(
     solidcore::sweep::loft_rails::span_normal(plane(from), plane(to), tol).map(|n| [n.x, n.y, n.z])
 }
 
+pub use solidcore::sweep::loft_rails::Fold as LoftFold;
+
 /// Whether a span's sections and stations (`rows`, in order) go back along `normal` anywhere by
-/// more than `tol` ([`solidcore::sweep::loft_rails::folds_back`]).
+/// more than `tol`, as far as it is proven ([`solidcore::sweep::loft_rails::folds_back`]).
 ///
 /// # Errors
 /// [`Error::Refused`] in the kernel's words for a curve not valid.
@@ -390,7 +392,7 @@ pub fn loft_stations_fold_back(
     rows: &[Vec<super::LoftCurve>],
     normal: [f64; 3],
     tol: f64,
-) -> Result<bool> {
+) -> Result<LoftFold> {
     let normal = Vec3::new(normal[0], normal[1], normal[2]);
     solidcore::sweep::loft_rails::folds_back(rows, normal, tol).map_err(refused)
 }

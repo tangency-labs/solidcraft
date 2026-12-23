@@ -25,6 +25,7 @@
 //! those of an arc or a spline against it (#12512); a station's control points then go straight
 //! between the sections' and its weights with them, so the weights need not agree either.
 
+use solidcore_ops::sweep::railed::LoftFold;
 use solidcore_record::{Plane, Seg2, Vec3};
 use solidcraft_geom::bspline::{CurveN, HPoint};
 use solidcraft_geom::prelude::*;
@@ -544,8 +545,8 @@ fn railed_ending(sections: &[Section], closed: bool, rails: &[Vec<Vec3>], fit: R
 /// sections' middles move sideways and then tips each station out of its plane. Between two
 /// parallel planes, where the stations so tipped fold back through one another or through a
 /// section, they are turned about the planes' normal instead, and each stays in the plane
-/// through its rails' points. Stations that run on in order are left as they are, as are those
-/// whose move about the normal is refused or folds too.
+/// through its rails' points. Stations not proven to fold back are left as they are, as are those
+/// whose move about the normal is refused or is not proven to run on in order.
 fn unfolded(
     ends: (&Section, &Section),
     normals: (Vec3, Vec3),
@@ -558,7 +559,7 @@ fn unfolded(
     let from = (arr(a.origin), arr(normals.0));
     let to = (arr(b.origin), arr(normals.1));
     let Some(normal) = solidcore_ops::sweep::railed::loft_span_normal(from, to, tol) else { return Ok(stations) };
-    let folds = |stations: &[Vec<CurveN<4>>]| -> Result<bool> {
+    let folds = |stations: &[Vec<CurveN<4>>]| -> Result<LoftFold> {
         let rows: Vec<Vec<solidcore_ops::sweep::LoftCurve>> = std::iter::once(&ends.0.curves)
             .chain(stations)
             .chain(std::iter::once(&ends.1.curves))
@@ -566,11 +567,11 @@ fn unfolded(
             .collect();
         solidcore_ops::sweep::railed::loft_stations_fold_back(&rows, normal, tol).map_err(|e| KernelError::Failed(format!("loft rails: {e}")))
     };
-    if !folds(&stations)? {
+    if folds(&stations)? != LoftFold::Back {
         return Ok(stations);
     }
     match turned(Some(Vec3::new(normal[0], normal[1], normal[2]))) {
-        Ok(kept) if !folds(&kept)? => Ok(kept),
+        Ok(kept) if folds(&kept)? == LoftFold::Nowhere => Ok(kept),
         _ => Ok(stations),
     }
 }
