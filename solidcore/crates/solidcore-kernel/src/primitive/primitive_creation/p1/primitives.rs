@@ -982,7 +982,7 @@ impl PrimitiveCreation {
             Err(e) => {
                 return Err(Failure::new(OP, PrimitiveFailure::CylinderDomainNotSet)
                     .caused_by(e)
-                    .into_error())
+                    .into_error());
             }
         }
 
@@ -1667,6 +1667,42 @@ impl PrimitiveCreation {
         distance: f64,
         cap_ends: bool,
     ) -> Result<()> {
+        self.linear_sweep_with_cap(k, brep, curves, direction, distance, (cap_ends, None))
+    }
+
+    /// Sweep to an independently placed end profile, preserving side and cap order.
+    /// The caller supplies the same profile translated by the sweep displacement.
+    ///
+    /// # Errors
+    /// Those of the surfaces, planar caps and stitching.
+    pub fn create_linear_sweep_to_cap(
+        &mut self,
+        k: &mut Kernel,
+        brep: &mut Brep,
+        profiles: (Vec<Curve>, Vec<Curve>),
+        direction: Vec3,
+        distance: f64,
+    ) -> Result<()> {
+        let (curves, end_curves) = profiles;
+        self.linear_sweep_with_cap(
+            k,
+            brep,
+            curves,
+            direction,
+            distance,
+            (true, Some(end_curves)),
+        )
+    }
+
+    fn linear_sweep_with_cap(
+        &mut self,
+        k: &mut Kernel,
+        brep: &mut Brep,
+        curves: Vec<Curve>,
+        direction: Vec3,
+        distance: f64,
+        (cap_ends, end_profile): (bool, Option<Vec<Curve>>),
+    ) -> Result<()> {
         use crate::geom::vector2d::Vec2;
         use crate::surface::surf_of_extrusion::p1::SurfOfExtrusion;
         // fork c8f6a31 (WR-662): CreateLinearSweep's dropped statuses are SER.
@@ -1813,14 +1849,19 @@ impl PrimitiveCreation {
             }
             if cap_ends {
                 planar_faces(k, brep, self.region(), &curves, brep.tolerance())?;
-                let mut translation = Axis2Placement::IDENTITY;
-                translation.translate(sweep_dir * distance);
-                let mut end_curves = Vec::new();
-                for curve in &curves {
-                    let mut copy = curve.copy(k)?;
-                    copy.transform(k, &translation, None)?;
-                    end_curves.push(copy);
-                }
+                let end_curves = if let Some(profile) = end_profile {
+                    profile
+                } else {
+                    let mut translation = Axis2Placement::IDENTITY;
+                    translation.translate(sweep_dir * distance);
+                    let mut translated = Vec::new();
+                    for curve in &curves {
+                        let mut copy = curve.copy(k)?;
+                        copy.transform(k, &translation, None)?;
+                        translated.push(copy);
+                    }
+                    translated
+                };
                 planar_faces(k, brep, self.region(), &end_curves, brep.tolerance())?;
                 let outside = if brep.face_list().len() == 3 {
                     single_cylinder.and_then(|side| {
