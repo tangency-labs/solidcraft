@@ -1511,9 +1511,7 @@ impl FilletSession<'_> {
         // 2: the creases, each where a feature's wall meets a sheet face, kept on both
         let mut sheet_boxes: Vec<Extent3d> = Vec::with_capacity(sheet_faces.len());
         for &f in &sheet_faces {
-            sheet_boxes.push(crate::query::api_queries::face_bounding_box(
-                k, sheet, f, false,
-            )?);
+            sheet_boxes.push(face_bounding_box(k, sheet, f, false)?);
         }
         let mut sheet_creases: BTreeMap<FaceId, Vec<Curve>> = BTreeMap::new();
         let mut wall_creases: BTreeMap<FaceId, Vec<Curve>> = BTreeMap::new();
@@ -1577,8 +1575,7 @@ impl FilletSession<'_> {
                     k.work_counters.add_wall_body_copy();
                     copy.insert(body.clone_standing_for_self()?)
                 };
-                let wall_box =
-                    crate::query::api_queries::face_bounding_box(k, wall_body, wall, false)?;
+                let wall_box = face_bounding_box(k, wall_body, wall, false)?;
                 for (sheet_box, &sheet_face) in sheet_boxes.iter().zip(&sheet_faces) {
                     // a cut's wall is a target face: the round meets one it rolls on only
                     // along its rail (`rolls_on`); a boss's continued walls are the sheet's
@@ -1643,8 +1640,7 @@ impl FilletSession<'_> {
                         k.work_counters.add_wall_body_copy();
                         copy.insert(self.objects.target.clone_standing_for_self()?)
                     };
-                    let wall_box =
-                        crate::query::api_queries::face_bounding_box(k, wall_body, wall, false)?;
+                    let wall_box = face_bounding_box(k, wall_body, wall, false)?;
                     for (sheet_box, &sheet_face) in sheet_boxes.iter().zip(&sheet_faces) {
                         if sheet_box.are_disjoint(&wall_box, on_tol)
                             || filling.contains(&sheet_face) != feature.fills
