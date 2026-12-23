@@ -1,0 +1,214 @@
+//! Not upstream: blends that take a polygon face whole exactly at its limit, built as the face's
+//! limiting topology.
+//!
+//! Every edge of a plane face bounded by straight edges blended, the face shrinks as the blends
+//! grow, to a segment (the top of a 30 × 20 block, its four top edges rounded or chamfered at
+//! 10: a roof's ridge) or to a point (a square top at half its side: a pyramid's apex). At that
+//! size the kernel refuses the blends ([`RoomReason::FaceConsumed`](crate::RoomReason)): its
+//! rails there have no length. Built here as the face's limiting topology: the face gone, the
+//! blends meeting along the ridge or at the apex.
+//!
+//! The kernel decides the event from the face's own geometry
+//! ([`FilletSession::polygons_taken_at_their_limit`](solidcore::blend::fillet_executive::session::FilletSession::polygons_taken_at_their_limit):
+//! every face taken is taken within the edges' tolerance of its bound, none past it), so a
+//! blend a part per billion either side of the limit is one coincidence with it, built the same
+//! way. Here each blend is built alone, on a copy of the part, and the copies are intersected.
+//! That is the blends together wherever they meet only at mitres: a convex blend removes only
+//! material beside its own edge, and two blends meeting at a vertex whose third edge stays sharp
+//! meet where each one's surface crosses the other's, which is what the intersection keeps. So
+//! every picked edge is convex and each of its ends a vertex of three edges, two of them picked
+//! (the face's), and the blends have one size. The third edge is convex too: at an inside corner
+//! of the face (a plus's) a blend alone ends at the corner, where the blends together go on to
+//! meet, and the intersection would keep the wedge between.
+//!
+//! Volumes of the limiting bodies (pinned in the blend tests): a block `L × W × H` (`L ≥ W`), its
+//! four top edges chamfered at `W / 2`, keeps `L W (H − W/2) + W² (3L − W) / 12` (a hip roof);
+//! rounded at `r = W / 2`, `L W (H − r) + π r² (L − W) / 2 + 8 r³ / 3` (at height `t` over the
+//! rounds' axes the section is `2a × (L − W + 2a)`, `a = √(r² − t²)`).
+
+use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
+use solidcore::topology::{edge, vertex};
+use solidcore::EntityRef;
+
+use super::{
+    blend_expect, blend_impl_in, done, Blend, BlendOptions, Corners, EdgeOverflow, InTurn,
+    SplitEnds,
+};
+use crate::session::with_body;
+use crate::{Body, BooleanOp, Error, Result};
+
+/// The attribute id of the faces each blend alone made, carried through the intersections;
+/// below [`super::round_into_wall`]'s.
+const TAKEN_WHOLE_MADE_ID: u64 = ids::USER_1 - 10;
+
+/// The mark of [`TAKEN_WHOLE_MADE_ID`].
+#[derive(Debug, Clone, PartialEq)]
+struct TakenWholeMade;
+
+impl AttributeHandlers for TakenWholeMade {}
+
+/// The blend `kind` of `each` (one size) on the edges at `edges` of `body` (through `order`),
+/// which the kernel refused as taking polygon faces whole exactly at their limit, built as the
+/// module says. `body` takes the result; the faces the blends made, by index in its face list.
+/// `None`, `body` untouched, where the blends are not such (two sizes, fewer than two edges, an
+/// edge concave or curved, an end not a mitre of two picked edges at a convex corner), a blend alone is refused
+/// or an intersection gives nothing.
+///
+/// # Errors
+/// A blend's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
+/// where `body` changed while this was built.
+pub(super) fn at_limit_apart(
+    body: &Body,
+    order: Option<&crate::Order>,
+    kind: Blend,
+    edges: &[usize],
+    each: &[f64],
+    options: BlendOptions,
+) -> Result<Option<Vec<usize>>> {
+    let Some(&size) = each.first() else {
+        return Ok(None);
+    };
+    if edges.len() < 2
+        || each.iter().any(|&r| r != size)
+        || !matches!(kind, Blend::Round | Blend::Chamfer)
+    {
+        return Ok(None);
+    }
+    let (snapshot, copied_order, seen) = if let Some(o) = order {
+        let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
+        (copy, Some(mapped), seen)
+    } else {
+        let (copy, seen) = body.copy_counted()?;
+        (copy, None, seen)
+    };
+    let planned = with_body("taken_whole_at_limit", &snapshot, |k, b| {
+        let edge_order = copied_order
+            .as_ref()
+            .map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
+        let mut picked = Vec::with_capacity(edges.len());
+        for &i in edges {
+            match edge_order.get(i) {
+                Some(&e) if b.edge_list().contains(&e) => picked.push(e),
+                _ => return Ok(Ok(None)),
+            }
+        }
+        for &e in &picked {
+            // convex and straight: a blend that adds material, or of a curved edge, is not this
+            if solidcore::blend::fillet_solver::p5::is_concave_edge(k, b, e)? {
+                return Ok(Ok(None));
+            }
+            let straight = edge::evaluation_curve(b, e)?
+                .is_some_and(|c| matches!(c.kind(), solidcore::curve::curve::CurveKind::Line(_)));
+            if !straight {
+                return Ok(Ok(None));
+            }
+            // each end a mitre: a vertex of three edges, two of them picked
+            for v in edge::vertices(b, e, None)? {
+                let Some(v) = v else {
+                    return Ok(Ok(None));
+                };
+                let at = vertex::edges(b, v, None)?;
+                let picks = at.iter().filter(|x| picked.contains(x)).count();
+                if at.len() != 3 || picks != 2 {
+                    return Ok(Ok(None));
+                }
+                for third in at.into_iter().filter(|x| !picked.contains(x)) {
+                    if solidcore::blend::fillet_solver::p5::is_concave_edge(k, b, third)? {
+                        return Ok(Ok(None));
+                    }
+                }
+            }
+        }
+        let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
+        Ok(Ok::<_, Error>(Some(expect)))
+    })??;
+    let Some(expect) = planned else {
+        return Ok(None);
+    };
+    // the caller's judge is asked of the body it keeps ([`done`] below)
+    let inner = BlendOptions {
+        judge: None,
+        // rounds asked together roll past a face lower than their radius; one asked alone keeps
+        // that face's far edge, another shape
+        edge_overflow: EdgeOverflow::RollPast,
+        ..options
+    };
+    let mut out: Option<Body> = None;
+    for &i in edges {
+        let (alone, mapped) = match copied_order.as_ref() {
+            Some(o) => {
+                let (copy, mapped) = snapshot.copy_with_order(o)?;
+                (copy, Some(mapped))
+            }
+            None => (snapshot.copy()?, None),
+        };
+        let made = match blend_impl_in(
+            &alone,
+            mapped.as_ref(),
+            kind,
+            &[i],
+            &[size],
+            &[],
+            &[],
+            Corners::Filled,
+            inner,
+            InTurn::Yes,
+            SplitEnds::No,
+        ) {
+            Ok(made) => made.made,
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+            Err(_) => return Ok(None),
+        };
+        with_body("taken_whole_at_limit", &alone, |_, b| {
+            let faces = b.face_list().to_vec();
+            for f in made.iter().filter_map(|&m| faces.get(m)) {
+                b.add_attribute(
+                    EntityRef::Face(*f),
+                    Attribute::application(TAKEN_WHOLE_MADE_ID, Behavior::Copy, TakenWholeMade),
+                )?;
+            }
+            Ok(Ok::<_, Error>(()))
+        })??;
+        out = Some(match out {
+            None => alone,
+            Some(so_far) => match crate::boolean::boolean(so_far, alone, BooleanOp::Intersect)? {
+                Some(both) => both,
+                None => return Ok(None),
+            },
+        });
+    }
+    let Some(out) = out else {
+        return Ok(None);
+    };
+    let made = with_body("taken_whole_at_limit", &out, |k, b| {
+        if let Err(e) = done(k, b, expect, options.contract)? {
+            return Ok(Err(e));
+        }
+        let mut made = Vec::new();
+        for (i, f) in b.face_list().to_vec().into_iter().enumerate() {
+            let marks: Vec<AttributeHandle> = b
+                .entity_attributes(EntityRef::Face(f))
+                .iter()
+                .filter(|(_, a)| a.attribute_id() == TAKEN_WHOLE_MADE_ID)
+                .map(|&(h, _)| h)
+                .collect();
+            if !marks.is_empty() {
+                made.push(i);
+            }
+            for h in marks {
+                b.remove_attribute(EntityRef::Face(f), h)?;
+            }
+        }
+        if made.is_empty() {
+            return Ok(Ok(None));
+        }
+        Ok(Ok(Some(made)))
+    })??;
+    let Some(made) = made else {
+        return Ok(None);
+    };
+    if !body.take_from_unchanged(&out, seen) {
+        return Err(Error::ChangedMeanwhile);
+    }
+    Ok(Some(made))
+}
