@@ -1403,20 +1403,24 @@ fn a_line_ending_where_a_circle_touches_a_side_keeps_the_disc() {
 }
 
 /// An arc over its chord bounds a region with it, also where it rises only 8 millionths of a
-/// millimetre: it leaves the line at one end and comes back at the other.
+/// millimetre: it leaves the line at one end and comes back at the other. Over a chord 100 mm long
+/// it leaves the line by less than the angle that counts as one direction, at both ends alike.
 #[test]
 fn a_flat_arc_over_its_chord_stays_a_region() {
-    let (half, rise) = (0.5_f64, 8e-6_f64);
-    let r = (half * half + rise * rise) / (2.0 * rise);
-    let mut sk = Sketch::new();
-    let (a, b) = (sk.add_point(v(-half, 0.0), None).unwrap(), sk.add_point(v(half, 0.0), None).unwrap());
-    let c = sk.add_point(v(0.0, rise - r), None).unwrap();
-    sk.add_line_pts(a, b, None).unwrap();
-    sk.add_curve(CurveKind::Arc { c, a: b, b: a }, None).unwrap();
-    let ps = find_profiles(&sk);
-    assert_eq!(ps.len(), 1, "{:?}", ps.iter().map(|p| p.area).collect::<Vec<_>>());
-    // A flat circular segment: 2/3 of chord times rise.
-    assert!((ps[0].area - 2.0 / 3.0 * 2.0 * half * rise).abs() < 1e-6, "{}", ps[0].area);
+    let rise = 8e-6_f64;
+    for half in [0.5_f64, 5.0, 50.0] {
+        let r = (half * half + rise * rise) / (2.0 * rise);
+        let mut sk = Sketch::new();
+        let (a, b) = (sk.add_point(v(-half, 0.0), None).unwrap(), sk.add_point(v(half, 0.0), None).unwrap());
+        let c = sk.add_point(v(0.0, rise - r), None).unwrap();
+        sk.add_line_pts(a, b, None).unwrap();
+        sk.add_curve(CurveKind::Arc { c, a: b, b: a }, None).unwrap();
+        let ps = find_profiles(&sk);
+        assert_eq!(ps.len(), 1, "half {half}: {:?}", ps.iter().map(|p| p.area).collect::<Vec<_>>());
+        // A flat circular segment: 2/3 of chord times rise.
+        let area = 2.0 / 3.0 * 2.0 * half * rise;
+        assert!((ps[0].area - area).abs() < 1e-6 * half.max(1.0), "half {half}: {} not {area}", ps[0].area);
+    }
 }
 
 /// #635: a side constrained onto a longer projected line lies on it only up to the solver's
