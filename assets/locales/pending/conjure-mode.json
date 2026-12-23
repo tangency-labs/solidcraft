@@ -34,5 +34,11 @@
     "ui.agent_tool.conjure_mode": "切换到 Conjure 模式",
     "ui.agent_tool.cross_section": "检查剖面视图",
     "ui.agent_tool.finalize_part": "验证并导出完成的零件"
+  },
+  "de": {
+    "ui.agent_tool.capture_views": "Mehrere Standardansichten aufnehmen",
+    "ui.agent_tool.conjure_mode": "In den Conjure-Modus wechseln",
+    "ui.agent_tool.cross_section": "Eine Schnittansicht prüfen",
+    "ui.agent_tool.finalize_part": "Ein fertiges Bauteil prüfen und exportieren"
   }
 }
