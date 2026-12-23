@@ -18,6 +18,7 @@ use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_doc::thread_forms::{self, ThreadItem};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::topology::TopoLoop;
 use solidcraft_kernel::threads as kernel_threads;
 
 use super::CommandSpec;
@@ -3347,11 +3348,36 @@ fn resolve_insert_pick(
         if let Some(solidcraft_kernel::FaceSurface::Plane { normal, .. }) = solidcraft_kernel::face_surface(&body.body, face)
             && let Some(on) = body.body.point_lies_on_face(face, pick.point.0, tol).ok().flatten()
         {
-            let wall = HoleWall { at: on, seat: on, axis: None, ends: None, open: true, radius: 0.0 };
+            // A round rim with no cylinder under it (a countersink right through a wall) seats on
+            // its centre: a whole-rim click picks every arc of it, and they name one hole.
+            let centre = match pick.kind {
+                BorePickKind::Edge => round_loop_centre(&body.body, face, pick.index),
+                BorePickKind::Face => None,
+            };
+            let at = centre.unwrap_or(on);
+            let wall = HoleWall { at, seat: at, axis: None, ends: None, open: true, radius: 0.0 };
             return Ok((wall, path.clone(), SeatOrigin::At(Some(normal.vec()))));
         }
     }
     Err(bad(cmd, format!("pick {} must be on a cylindrical face, rim, or flat face", index + 1)))
+}
+
+/// The centre of the circle `edge` lies on, when the whole loop of face `face` that holds it is
+/// arcs of that circle.
+fn round_loop_centre(body: &solidcraft_kernel::Body, face: usize, edge: usize) -> Option<Vec3> {
+    let circle = solidcraft_kernel::edge_circle(body, edge)?;
+    let on_circle = |e: usize| {
+        let tol = body.edge_tolerance(e).unwrap_or(0.0).max(body.tolerance());
+        solidcraft_kernel::edge_circle(body, e).is_some_and(|c| (c.center - circle.center).len() <= tol && (c.radius - circle.radius).abs() <= tol)
+    };
+    body.topology()
+        .face_loops(face)?
+        .iter()
+        .any(|l| {
+            matches!(l, TopoLoop::Edges(edges)
+                if edges.iter().any(|&(e, _)| e as usize == edge) && edges.iter().all(|&(e, _)| on_circle(e as usize)))
+        })
+        .then_some(circle.center)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5805,6 +5831,48 @@ mod tests {
         let at = json!([[21.7, 15, 20], [21.7, 15, 0]]);
         let r = run(&mut s, "parts.fastener", json!({"family": "socket_head_cap_screw", "size": "M3", "length": 6, "at": at}));
         assert_eq!(r["occurrences"].as_array().map(Vec::len), Some(2), "one screw per hole: {r}");
+    }
+
+    /// #36082: a hole tapered right through a plate has no cylinder to seat on, and its rim is two
+    /// arcs that one click picks together. They are one hole, seated on its centre.
+    #[test]
+    fn both_arcs_of_a_tapered_holes_rim_get_one_fastener_on_its_axis() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 2, "body_name": "Plate"}));
+        // Two circles of radius 5 on the top face, each drawn as two half arcs, cut down with a
+        // 45 degree taper: radius 3 on the bottom face.
+        run(&mut s, "sketch.create", json!({"name": "S", "plane": {"origin": [0, 0, 2], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        for x in [10, 30] {
+            for (from, through, to) in [(x + 5, 20, x - 5), (x - 5, 10, x + 5)] {
+                run(&mut s, "sketch.arc.three_point", json!({"start": [from, 15], "through": [x, through], "end": [to, 15]}));
+            }
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": -2, "taper": "-45 deg", "operation": "cut"}));
+        let edges = run(&mut s, "model.edges", json!({"body": "Plate"}));
+        // The arc of a top rim whose middle is at (x, y, 2).
+        let arc = |x: f64, y: f64| {
+            let edge = edges["edges"].as_array().into_iter().flatten().find(|e| {
+                e["mid"].as_array().is_some_and(|m| m.iter().zip([x, y, 2.0]).all(|(a, b)| a.as_f64().is_some_and(|a| (a - b).abs() < 1e-6)))
+            });
+            let index = edge.and_then(|e| e["index"].as_u64()).unwrap_or_else(|| panic!("no arc at ({x}, {y}): {edges}"));
+            json!({"type": "edge", "body": "Plate", "index": index, "point": [x, y, 2]})
+        };
+        let picks = json!([arc(10.0, 20.0), arc(10.0, 10.0), arc(30.0, 20.0), arc(30.0, 10.0)]);
+        let r = run(&mut s, "parts.fastener", json!({"family": "socket_head_cap_screw", "size": "M3", "length": 8, "picks": picks}));
+        let comp = r["component"].as_u64().unwrap_or(0);
+        assert_eq!(r["occurrences"].as_array().map(Vec::len), Some(2), "one screw per hole: {r}");
+        let st = s.world_state().unwrap();
+        let mut seated: Vec<f64> = Vec::new();
+        for b in st.bodies.iter().filter(|b| s.doc.model_body_component(b) == comp) {
+            let (lo, hi) = (b.mesh().bounds().min, b.mesh().bounds().max);
+            // The 3 mm head on the top face (z = 2), the 8 mm shank below it.
+            assert!((hi.z - 5.0).abs() < 1e-6 && (lo.z + 6.0).abs() < 1e-6, "{lo:?} {hi:?}");
+            assert!(((lo.y + hi.y) / 2.0 - 15.0).abs() < 1e-6, "{lo:?} {hi:?}");
+            seated.push((lo.x + hi.x) / 2.0);
+        }
+        seated.sort_by(f64::total_cmp);
+        assert!(seated.len() == 2 && seated.iter().zip([10.0, 30.0]).all(|(a, b)| (a - b).abs() < 1e-6), "{seated:?}");
     }
 
     /// Every family's sketches are fully defined when the part is inserted and when it is resized.
