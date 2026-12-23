@@ -2279,7 +2279,7 @@ mod tests {
         }
         let half = Seg2::Arc { center: Vec2::new(0.0, 1.0), radius: 5.0, start: 0.0, sweep: std::f64::consts::PI };
         // The plane's normal is −y, so −8…−2 along it is y = 8…2.
-        let xz = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+        let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
         let arch = solidcraft_kernel_solidcore::extrude_sheet(&xz, &[vec![half]], -8.0, -2.0).unwrap();
         let (under, top) = (TrimKeep::Side(Vec3::new(0.0, 5.0, 0.0)), TrimKeep::Side(Vec3::new(0.0, 5.0, 6.0)));
         for (sides, ends) in [(ShortSides::Every, 2.0), (ShortSides::Nearest, 1.0)] {
