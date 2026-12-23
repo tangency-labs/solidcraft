@@ -2931,6 +2931,7 @@ mod tests {
     ///   lower sides as near the floor z = 0. Only the left one is over the floor x −40…−5, y 0…40. It
     ///   runs on square to itself by 2√2 at the corner and 14√2 at the far end: 288 + 12√2 × 8√2 = 480,
     ///   and the floor keeps 35 × 20.
+    ///
     /// The trim says of the side it grows instead whether the nearest was let go.
     #[test]
     fn a_side_that_would_come_down_beside_the_other_sheet_is_not_grown() {
