@@ -26,6 +26,8 @@ fn body_corner(edges: &[&str]) -> BodyPoint {
         edges: edges.iter().map(|e| e.to_string()).collect(),
         centre: false,
         end_of_first: None,
+        extreme: None,
+        extreme_along: None,
         path: Vec::new(),
     }
 }
@@ -286,8 +288,8 @@ fn end_styles_save_by_name_and_older_drawings_keep_filled_arrows() {
 }
 
 /// A dimension placed now saves no `extension_from_point` mark, so its extension lines start past a
-/// visible edge in line with them (#32542). A drawing saved before then (its `format_pending` without
-/// this change) marks its linear and length dimensions as it opens, but not its angle, so each draws
+/// visible edge in line with them (#32542). A drawing saved before then (format 32 without this change
+/// in its `format_pending`) marks its linear and length dimensions as it opens, but not its angle, so each draws
 /// as it did; the mark is saved and read back.
 #[test]
 fn an_older_drawings_extension_lines_keep_starting_from_their_points() {
@@ -296,6 +298,7 @@ fn an_older_drawings_extension_lines_keep_starting_from_their_points() {
     assert!(!d.to_json().unwrap().contains("extension_from_point"), "a dimension placed now saves no mark");
     let mut v = file(&d);
     let before: Vec<String> = DRAWING.pending_names().into_iter().filter(|name| name != "dimension-extension-from-point").collect();
+    v["format"] = json!(DRAWING.format_string(32));
     v["format_pending"] = json!(before);
     let older = Drawing::from_json(&v.to_string()).unwrap();
     let marked = |id| older.dimension(id).unwrap().extension_from_point;
@@ -356,6 +359,44 @@ fn the_dimensions_rules_are_kept_on_reading() {
     let one = rule(&linear_id, "the end no other edge reaches is of a corner of one named edge");
     let of_two = rule(&linear_id, "the end of the first edge is of a corner of two edges");
     assert_eq!([alone(0, false), alone(1, false), alone(2, false), alone(1, true)], [one.clone(), "read".into(), one, of_two]);
+    // One named circle or arc with `extreme`: its outermost point along the dimension's own
+    // direction (#28247), never with a centre, an end or another edge, nor on an aligned dimension.
+    let outermost = |n: usize, also: &str, direction: &str| {
+        refused(&d, |v| {
+            let linear = &mut dim(v, &linear_id)["kind"]["linear"];
+            linear["direction"] = json!(direction);
+            let b = &mut linear["b"];
+            b["edges"] = json!((0..n).map(|i| format!("F3:e{i}")).collect::<Vec<_>>());
+            b["extreme"] = json!("high");
+            match also {
+                "centre" => b["centre"] = json!(true),
+                "end" => b["end_of_first"] = json!("start"),
+                "unit" => b["extreme_along"] = json!([0.6, 0.8, 0]),
+                "long" => b["extreme_along"] = json!([3, 4, 0]),
+                "no side" => {
+                    b["extreme_along"] = json!([1, 0, 0]);
+                    b["extreme"] = Value::Null;
+                }
+                _ => {}
+            }
+        })
+    };
+    // The direction it was picked along (#36404) is a unit direction, of an outermost point only.
+    let long = rule(&linear_id, "the direction an outermost point was picked along is a unit direction");
+    let no_side = rule(&linear_id, "only an outermost point has a direction it was picked along");
+    assert_eq!(
+        [outermost(1, "unit", "horizontal"), outermost(1, "long", "horizontal"), outermost(1, "no side", "horizontal")],
+        ["read".to_string(), long, no_side]
+    );
+    let one = rule(&linear_id, "an outermost point is of one named circle or arc");
+    let aligned =
+        rule(&linear_id, "an outermost point of a circle or an arc is on a dimension measured horizontally, vertically or along a direction");
+    let read = || "read".to_string();
+    assert_eq!(
+        [outermost(1, "", "horizontal"), outermost(1, "", "vertical"), outermost(0, "", "horizontal"), outermost(2, "", "horizontal")],
+        [read(), read(), one.clone(), one.clone()]
+    );
+    assert_eq!([outermost(1, "centre", "horizontal"), outermost(1, "end", "horizontal"), outermost(1, "", "aligned")], [one.clone(), one, aligned]);
     // A centre is of one named circle or arc, and saves as `centre`.
     let centred = |n: usize| {
         let mut v = file(&d);
@@ -769,6 +810,18 @@ fn a_half_way_value_rounds_to_even_whatever_its_conversion_left() {
     }
     // What the shared formatter can't show is written as it always was.
     assert_eq!(reading_label(LabelKind::Length, 1e13, "mm", 1), "10000000000000.0");
+}
+
+#[test]
+fn a_profile_formats_half_way_dimensions_on_their_decimal_digits() {
+    use crate::display_units::DecimalMarker;
+
+    let number = NumberFormat { marker: DecimalMarker::Comma, trailing_zeros: false, ..NumberFormat::default() };
+    let label = |kind, value, places| profiled_label(kind, value, "in", places, LengthFormat::Decimal, number);
+    assert_eq!(label(LabelKind::Length, 9.525, 2), "0,38");
+    assert_eq!(label(LabelKind::Length, 12.7, 2), "0,5");
+    assert_eq!(label(LabelKind::Angle, 7.5_f64.to_radians(), 0), "8°");
+    assert_eq!(label(LabelKind::Angle, 22.5_f64.to_radians(), 2), "22,50°");
 }
 
 /// Fractional inches change a length only where the unit is the inch. The decimal format, and
@@ -1726,12 +1779,18 @@ fn a_set_aside_dimension_the_extension_step_marked_reads_back_the_same() {
     dim(&mut older, &ids::encode(linear))["role"] = json!("future_role");
     let mut pending: Vec<String> = DRAWING.pending_names().into_iter().filter(|name| name != "dimension-extension-from-point").collect();
     pending.push("not-a-change-anyone-made".into());
+    older["format"] = json!(DRAWING.format_string(32));
     older["format_pending"] = json!(pending);
     let opened = Drawing::from_json(&older.to_string()).unwrap();
     assert!(opened.newer_file.is_some() && opened.dimension(linear).is_none(), "set aside");
     let saved = opened.to_json().unwrap();
     assert_eq!(dim(&mut serde_json::from_str::<Value>(&saved).unwrap(), &ids::encode(linear))["extension_from_point"], json!(true), "marked");
-    assert_eq!(Drawing::from_json(&saved).unwrap(), opened);
+    // Saving writes this build's number, so only the number the file is noted to say may differ.
+    let mut again = Drawing::from_json(&saved).unwrap();
+    let noted = Arc::make_mut(again.newer_file.as_mut().unwrap());
+    assert_eq!(noted.format, DRAWING.current());
+    noted.format = 32;
+    assert_eq!(again, opened);
 }
 /// A line-intersection point (`ModelPoint::Intersection`) saves as `{"intersection": {"a", "b"}}`,
 /// round-trips cleanly alongside existing body points, exposes both underlying references/paths,
