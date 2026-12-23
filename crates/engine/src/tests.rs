@@ -2279,6 +2279,7 @@ mod dogbone_corner_off_square_saved;
 mod drafted_off_xy_saved;
 mod elliptic_shell_far_out_saved;
 mod fillet_cone_run_out_saved;
+mod fillet_ends_on_round_saved;
 mod fillet_inside_out_saved;
 mod fillet_leaves_narrow_round_sharp_saved;
 mod flush_join_loft;
