@@ -1360,8 +1360,8 @@ pub(crate) fn kept_items(doc: &Document, id: u64) -> Vec<Item> {
 
 /// Separate Touching Pieces, in the menus of a join that keeps pieces that only touch in one body: a
 /// design an older version saved so stays so until this is chosen (#37253).
-pub(crate) fn touching_items(feature: &solidcraft_doc::Feature) -> Vec<Item> {
-    if feature.touching != solidcraft_doc::Touching::OneBody || !solidcraft_doc::records_kept_piece(feature) {
+pub(crate) fn touching_items(feature: &solidcraft_engine::doc::Feature) -> Vec<Item> {
+    if feature.touching != solidcraft_engine::doc::Touching::OneBody || !solidcraft_engine::doc::records_kept_piece(feature) {
         return Vec::new();
     }
     vec![
