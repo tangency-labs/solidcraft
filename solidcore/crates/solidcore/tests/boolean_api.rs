@@ -1125,15 +1125,18 @@ fn a_circle_passing_near_a_spheres_poles_gets_a_trim_curve_on_the_circle() {
 /// the walk crept on 4e-9 of the curve a span: hours, ended only by a cancel (32 s and
 /// still walking at 4e5 polls). A trace now adds at most as many spans under the floor as
 /// the floor's own count, within about 1e5 polls, and gives up with an error no fallback
-/// skips: the difference is refused with the drop's own stop, never built without the
-/// curve. A gap of 5e-5 still builds, to the sphere less the torus (the torus's sliver
-/// outside the sphere, about 14 mm^3, is far under the volume tolerance).
+/// skips (`a_drop_that_folds_back_gives_up_with_the_work_limit`, `surface_drop_lib/p3.rs`).
+///
+/// Since #31837 the seam is not dropped: the sphere's caps and the torus outside its thin
+/// band are not one surface, so both gaps build, to the sphere less the torus. The torus's
+/// sliver outside the sphere (4.05 mm^3 at 2e-5, about 16 mm^3 at 5e-5, `4/3 h g` of section
+/// by `2 pi 38000`, `h` half the band's width) is far under the volume tolerance.
 #[test]
 fn a_sphere_less_a_torus_grazing_it_from_inside_answers_in_bounded_work() {
     use solidcore::error::SolidError;
     use solidcore::kernel::CancelToken;
     const POLLS: u64 = 400_000;
-    for (radius, builds) in [(37_999.999_98, false), (37_999.999_95, true)] {
+    for radius in [37_999.999_98, 37_999.999_95] {
         let mut k = Kernel::default();
         let token = CancelToken::after_polls(POLLS);
         k.set_cancel_token(token.clone());
@@ -1147,14 +1150,7 @@ fn a_sphere_less_a_torus_grazing_it_from_inside_answers_in_bounded_work() {
         );
         let mut brep = match result {
             Ok(brep) => brep,
-            Err(e) => {
-                assert!(!builds, "radius {radius}: {e}");
-                assert!(
-                    e.root_cause().is_drop_work_limit(),
-                    "radius {radius}: refused for another cause than the drop's stop: {e}"
-                );
-                continue;
-            }
+            Err(e) => panic!("radius {radius}: {e}"),
         };
         assert!(
             solidcore::topology::brep::p2::is_manifold_solid(&brep).unwrap(),
@@ -3746,4 +3742,97 @@ fn a_wedge_whose_side_leaves_a_shared_corner_at_a_shallow_angle_joins_its_plate(
             "{turn} degrees, {gap} apart: volume {got} vs {want}"
         );
     }
+}
+
+/// tangency-labs/solidcraft#31837: a torus about z (radii R and r) and a sphere of radius s on
+/// its centre, whose surface passes `gap` inside the torus's outer equator. They cross in two
+/// circles, z = h and z = -h, and between them each lies within `gap` of the other along a thin
+/// band; the torus's own seam runs round its equator and parts its band in two. The radial
+/// sector stepped over the end of a band, 0.637 off the circle at a gap of 2e-5, without the
+/// surfaces parting by more than the tolerance, and read the sphere's caps and the rest of the
+/// torus as one surface: the intersection had no material and the cut dropped the torus's whole
+/// seam onto the sphere, which gave up. At 3e-5 the bands alone were read so.
+///
+/// The intersection is the torus outside the band and the sphere's band, two faces; the sphere
+/// less the torus is the sphere's two caps and the torus outside the band, three.
+///
+/// The volumes, from the meridian. (rho - R)^2 + z^2 = r^2 and rho^2 + z^2 = s^2 meet at
+/// rho = (s^2 + R^2 - r^2) / 2R, so with a = rho - R, h^2 = r^2 - a^2. At height z the torus
+/// has the annulus pi ((R + sqrt(r^2 - z^2))^2 - (s^2 - z^2)) outside the sphere; over -h to h
+/// that is 2 pi ((R^2 + r^2 - s^2) h + R (a h + r^2 asin(h / r))): 4.05 mm^3 at 2e-5. The
+/// intersection is the torus, 2 pi^2 R r^2, less it, and the cut is the ball, 4 pi s^3 / 3,
+/// less the intersection. Moving both bodies changes neither.
+#[test]
+fn a_sphere_crossing_a_torus_outer_equator_keeps_the_material() {
+    use solidcore::surface::surface::SurfaceKind;
+    let mut failures = Vec::new();
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let far = Point3::new(100_000.0, -200_000.0, 50_000.0);
+    for (centre, major, minor, gap, intersection) in [
+        (origin, 30_000.0_f64, 8_000.0_f64, 2e-5_f64, true),
+        (origin, 30_000.0, 8_000.0, 2e-5, false),
+        (far, 30_000.0, 8_000.0, 2e-5, false),
+        (origin, 30_000.0, 8_000.0, 3e-5, true),
+        (origin, 30_000.0, 8_000.0, 3e-5, false),
+        // released versions build this one: a saved design keeps its faces
+        (origin, 30_000.0, 8_000.0, 5e-5, true),
+        (origin, 300.0, 80.0, 1.2e-5, false),
+    ] {
+        let name = format!("{centre:?}, {major}, gap {gap}, intersection={intersection}");
+        let radius = major + minor - gap;
+        let a = (radius * radius - major * major - minor * minor) / (2.0 * major);
+        let h = ((minor - a) * (minor + a)).sqrt();
+        let outside = 2.0
+            * PI
+            * ((major * major + minor * minor - radius * radius) * h
+                + major * (a * h + minor * minor * det::asin(h / minor)));
+        let shared = 2.0 * PI * PI * major * minor * minor - outside;
+        let (expected, faces) = if intersection {
+            (shared, [1, 1])
+        } else {
+            (4.0 * PI * det::powi(radius, 3) / 3.0 - shared, [2, 1])
+        };
+        let mut k = Kernel::default();
+        let sphere = api::create_sphere(&mut k, centre, radius).unwrap();
+        let torus = api::create_torus(&mut k, centre, major, minor).unwrap();
+        let result = if intersection {
+            boolean_intersection(&mut k, torus, sphere)
+        } else {
+            boolean_difference(&mut k, sphere, torus)
+        };
+        let mut brep = match result {
+            Ok(brep) => brep,
+            Err(error) => {
+                failures.push(format!("{name}: {error}"));
+                continue;
+            }
+        };
+        if !solidcore::topology::brep::p2::is_manifold_solid(&brep).unwrap() {
+            failures.push(format!("{name}: not a closed manifold solid"));
+            continue;
+        }
+        let mut found = [0, 0];
+        for f in solidcore::topology::brep::p1::faces(&brep, None).unwrap() {
+            let surface = solidcore::topology::face::p2::surface(&brep, f).unwrap();
+            match surface.unwrap().kind() {
+                SurfaceKind::Sphere(_) => found[0] += 1,
+                SurfaceKind::Torus(_) => found[1] += 1,
+                _ => failures.push(format!("{name}: a face on neither surface")),
+            }
+        }
+        if found != faces {
+            failures.push(format!(
+                "{name}: sphere and torus faces {found:?}, expected {faces:?}"
+            ));
+        }
+        let volume = volume_of(&k, &mut brep);
+        if (volume - expected).abs() > VOLUME_REL_TOL * expected || volume.is_nan() {
+            failures.push(format!("{name}: volume {volume}, expected {expected}"));
+        }
+        let check = check_brep(&mut k, &mut brep, CheckLevel::Level2).unwrap();
+        if !check.is_valid() {
+            failures.push(format!("{name}: {:?}", check.lines()));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }

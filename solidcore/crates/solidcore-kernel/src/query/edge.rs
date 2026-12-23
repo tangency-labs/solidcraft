@@ -1094,6 +1094,41 @@ fn inside_by_steps(
     side_by_points(angle, gap, reach).then(|| to3.is_inside_sector(to1, normal, to2))
 }
 
+/// How often [`sector_classify`] halves a step that left a face, back towards the last one on
+/// every face ([`Overstep`]). The held steps triple, so the two are `2 s` apart, `s` the last
+/// step, and the eighth halving is within `s / 128` of where the face ends.
+const OVERSTEP_HALVINGS: u32 = 8;
+
+/// A step of [`sector_classify`] that left a face while a coincidence was held back (not
+/// upstream, SolidCraft #31837).
+///
+/// The held steps triple to see whether two faces on different surfaces part by more than the
+/// tolerance. The one that leaves a face says nothing of the stretch before the face's end: a
+/// torus and a sphere 2e-5 past touching (radii 30000 and 8000, and 37999.99998) are 1.98e-5
+/// apart 0.262 off a circle they cross in and 8e-5 apart at 0.787, but the torus's thin face
+/// there ends 0.637 off it, at its seam. Read where the step left that face, the sphere's cap
+/// and the rest of the torus were one surface. The step is halved back towards the last one on
+/// every face, and the faces that part before the end take the main exit; where none is seen
+/// to, the reading is the one the overlong step gave.
+struct Overstep {
+    /// The class the overlong step gave.
+    reading: RadialSectorClass,
+    /// The longest step on every face.
+    on: f64,
+    /// The shortest step that left a face.
+    off: f64,
+    /// The halvings left.
+    left: u32,
+}
+
+impl Overstep {
+    /// The next step between the two, or `None` once the halvings are used up.
+    fn halve(&mut self) -> Option<f64> {
+        self.left = self.left.checked_sub(1)?;
+        Some(0.5 * (self.on + self.off))
+    }
+}
+
 /// The body of [`radial_sector_classify_between`] (`step` set) and
 /// [`radial_sector_classify_at_edge`] (`step` clear: `None` instead of the first step).
 #[allow(clippy::too_many_arguments)] // upstream's arguments and the step choice
@@ -1160,6 +1195,8 @@ fn sector_classify(
     // other face on another surface, is still followed: its last step is kept (not upstream).
     let mut sector_left = false;
     let mut radial_left = false;
+    // A held step that left a face, while it is halved back (not upstream).
+    let mut overstep: Option<Overstep> = None;
 
     // The step of the previous round, whose distance is `last_min`.
     let mut last_round_step = 0.0;
@@ -1227,7 +1264,7 @@ fn sector_classify(
         // 1.05e-4 parting as a side and lost the coincidence (status 1001). The G2 blend's
         // faces meet at 5.5e-13 rad and part faster than the square of the step
         // (6.8e-6 at 0.069, 5.6e-4 at 0.21).
-        if count > 0 && !off3 && off1 != off2 && zero_sector.is_none() {
+        if count > 0 && !off3 && off1 != off2 && zero_sector.is_none() && overstep.is_none() {
             let classify_brep = other_brep.as_deref().unwrap_or(&*brep);
             let follow = if off2 {
                 ang2 <= ang3 + EFF_ZERO
@@ -1282,6 +1319,16 @@ fn sector_classify(
                 ));
             }
 
+            // (not upstream) a halved step that is still off a face
+            if let Some(over) = overstep.as_mut() {
+                over.off = step_off_distance;
+                let Some(next) = over.halve() else {
+                    return Ok(Some(over.reading));
+                };
+                step_off_distance = next;
+                continue;
+            }
+
             // the sector's faces stayed together as far as the faces reach
             if let Some(class) = zero_sector {
                 return Ok(Some(class));
@@ -1293,18 +1340,38 @@ fn sector_classify(
             // face's normal, as the coincidence test below reads it. Upstream reads both
             // against the radial partner's normal, which for ang2 is another face at the
             // sector angle: past 90 degrees the coincident pair is taken for opposite sides.
-            if ang2 <= ang3 + EFF_ZERO && ang2 < 0.5 * PI / 180.0 {
-                return Ok(Some(if norm1.dot(norm3) >= 0.0 {
+            let coincident = if ang2 <= ang3 + EFF_ZERO && ang2 < 0.5 * PI / 180.0 {
+                Some(if norm1.dot(norm3) >= 0.0 {
                     RadialSectorClass::CoincidentSector
                 } else {
                     RadialSectorClass::CoincidentSectorMate
-                }));
+                })
             } else if ang3 <= ang2 + EFF_ZERO && ang3 < 0.5 * PI / 180.0 {
-                return Ok(Some(if norm2.dot(s3.tangent.cross(bin3)) >= 0.0 {
+                Some(if norm2.dot(s3.tangent.cross(bin3)) >= 0.0 {
                     RadialSectorClass::CoincidentRadial
                 } else {
                     RadialSectorClass::CoincidentRadialMate
-                }));
+                })
+            } else {
+                None
+            };
+            if let Some(reading) = coincident {
+                // (not upstream) a coincidence held back while the steps grew: the faces may
+                // part between the last step on them all and this one ([`Overstep`])
+                if held && !lamina_edge && !sector_left && !radial_left {
+                    let mut over = Overstep {
+                        reading,
+                        on: last_round_step,
+                        off: step_off_distance,
+                        left: OVERSTEP_HALVINGS,
+                    };
+                    if let Some(next) = over.halve() {
+                        step_off_distance = next;
+                        overstep = Some(over);
+                        continue;
+                    }
+                }
+                return Ok(Some(reading));
             } else if ang1 < 0.5 * PI / 180.0 {
                 // Zero sector.
                 return Ok(Some(if bin3.dot(norm1) > 0.0 {
@@ -1402,6 +1469,17 @@ fn sector_classify(
                 zero_sector = None;
                 break;
             }
+        }
+
+        // (not upstream) a halved step on every face, the faces not apart there
+        if let Some(over) = overstep.as_mut() {
+            over.on = step_off_distance;
+            let Some(next) = over.halve() else {
+                return Ok(Some(over.reading));
+            };
+            step_off_distance = next;
+            done = false;
+            continue;
         }
 
         // calculate the angles between the 3 different binormal vectors

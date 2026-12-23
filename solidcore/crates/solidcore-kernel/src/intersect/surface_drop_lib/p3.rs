@@ -5741,6 +5741,48 @@ mod tests {
         assert_eq!(uv.knots(&k, None).unwrap().0, vec![0.0, 0.2, 1.2]);
     }
 
+    /// tangency-labs/solidcraft#30139: a circle of radius 8000 whose centre is 30000 from the
+    /// centre of a sphere of radius 37999.99998, in a plane through it, dropped onto the
+    /// sphere. The drop runs along a meridian and folds back where the circle runs along the
+    /// sphere's normal, where every short span is proved off the curve: the trace gives up once
+    /// it has added more spans under the accuracy test's floor than the floor's own count, with
+    /// the error no fallback skips. (A boolean of the torus reached this drop until #31837.)
+    #[test]
+    fn a_drop_that_folds_back_gives_up_with_the_work_limit() {
+        use crate::curve::ellipse::{Ellipse, EllipseOptions};
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::surface::sphere::Sphere;
+        let k = Kernel::default();
+        let sphere = Surface::from(
+            Sphere::create_canonical(&k, &Axis2Placement::default(), 37_999.999_98).unwrap(),
+        );
+        let circle = Curve::from(
+            Ellipse::new_circle(
+                &k,
+                Point3::new(30_000.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+                Extent1d::from_min_max(0.0, 360.0),
+                8_000.0,
+                &EllipseOptions::default(),
+            )
+            .unwrap(),
+        );
+        let error = sphere
+            .drop_curve::<NoObject>(
+                &k,
+                &sphere.natural_uv_domain(),
+                &circle,
+                &circle.natural_interval(),
+                2e-5,
+                true,
+                None,
+                true,
+            )
+            .unwrap_err();
+        assert!(error.root_cause().is_drop_work_limit(), "{error}");
+    }
+
     /// Guards the start's boundary state, which stays the walk's: a full re-drop of the start
     /// loses the trim. A curve along the side `v = 0` of
     /// [`bilinear_plane`]: the straight quadratic `(0, 0)` to `(1, 0)` over `t` in `[0, 1]`,

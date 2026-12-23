@@ -1,0 +1,1 @@
+boolean: a sphere a hair past touching a torus on its axis keeps the right side of the thin bands between the two circles they cross in, where it was refused (#31837)

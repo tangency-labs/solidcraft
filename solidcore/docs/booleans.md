@@ -1130,8 +1130,18 @@ What the port does today:
   must hold the middle of the short one. The ring a cylinder of radius 22000.00002 keeps of the
   30000/8000 torus was refused as empty, and the 30/8 torus cut from 7.99998 up was not a closed
   solid. Not yet: a band that a torus's seam circle splits (the same torus inside a cylinder of
-  radius 37999.99998, which the check refuses), and a ball against a torus, whose crossing
-  circles the intersection does not find.
+  radius 37999.99998, which the check refuses).
+  A sphere and a torus on one axis that overlap past touching by δ (#31837,
+  `coaxial_band_witness`) leave the same two bands: in the half plane of the axis they are two
+  circles, which between their crossings lie at most δ apart, on their line of centres. A torus
+  has a seam of its own round its outer equator, so its band can be two faces; a face is taken
+  where its edges are two whole circles about the axis between the crossings, and seams, and a
+  point of the arc between those circles classifies into it (a torus's two circles bound the
+  rest of it too). It takes the class of the point a hundred intersection tolerances off the
+  other surface on its own side. The faces past the bands are read by the radial sector, whose
+  held steps triple: the step that leaves a band before the surfaces part is halved back towards
+  the last one on every face (`Overstep`, `query/edge.rs`), and only faces that part nowhere
+  before a face ends are read as one surface.
   Two planes crossing at a small angle θ leave the same kind of strip where one stops a hair
   inside the other (#32349, `plane_strip_witness`): a block's side drafted until its top edge
   stops g inside a box's wall crosses the wall g / sin θ below that edge, and between the

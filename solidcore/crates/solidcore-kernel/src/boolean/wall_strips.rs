@@ -71,6 +71,23 @@
 //! each other. The witness lies off the middle of `f`'s arc on the bisector, on the side away
 //! from `g`'s arc.
 //!
+//! **A sphere and a torus on one axis** ([`coaxial_band_witness`], #31837). In the half plane of
+//! the axis the torus is a circle of radius `r` about `t`, at distance `D` from the sphere's
+//! centre `c`, and the sphere an arc of radius `s` about `c`. Overlapping past touching by a hair
+//! `δ`, `D + r − s` where the torus's far side comes out through the sphere or `s + r − D` where
+//! its near side dips into it, the two cross `h = √((s + a)(D + r − s)(s + r − D) / 2D)` either
+//! side of the line from `c` to `t`, `a = (D² + s² − r²) / 2D` along it. Between the crossings
+//! each lies within `δ` of the other, farthest apart on that line: along either circle the
+//! distance from the other's centre is monotone in the angle off the line of centres. A face is
+//! a band, or a part of one, where its edges are two whole circles about the axis, both between
+//! the crossings (or on both surfaces to half of `δ`), and seams: a torus has a seam of its own
+//! round its outer equator, which parts its band in two. A torus's two circles bound the rest
+//! of it as well as the band, so a point of the arc between them must classify into the face,
+//! and its foot into a face of the other operand. The point is a third of the way along the
+//! arc, clear of a seam at the middle of the other band. `δ` must be within twice the
+//! intersection tolerance, as for the cone's bands, and the witness lies off the foot on the
+//! side of the other surface the point is on.
+//!
 //! **A plane crossing a plane at a small angle** ([`plane_strip_witness`], #32349). A plane
 //! face that crosses a plane face of the other operand along a line, and on one side of the
 //! crossing runs on within the intersection tolerance of it to an edge of its own (a block's
@@ -115,7 +132,8 @@
 //! or a boss and a hole crossing by a hair, not one cylinder inside another); coaxial bands only
 //! between cones, cylinders, planes square to the axis, spheres centred on it and tori about it,
 //! and only bands all round, each one face (not one a plane cuts through, nor one split by
-//! another circle); two planes only where every edge of the strip is a line.
+//! another circle, except by a torus's seam against a sphere); two planes only where every edge
+//! of the strip is a line.
 
 use crate::boolean::merge::p4::points_in_face;
 use crate::curve::curve::{Curve, CurveKind};
@@ -177,6 +195,9 @@ pub(crate) fn strip_witness(
     opposite: &Brep,
 ) -> Result<Option<Point3>> {
     if let Some(witness) = band_witness(k, source, f, opposite)? {
+        return Ok(Some(witness));
+    }
+    if let Some(witness) = coaxial_band_witness(k, source, f, opposite)? {
         return Ok(Some(witness));
     }
     if let Some(witness) = plane_strip_witness(k, source, f, opposite)? {
@@ -683,6 +704,121 @@ fn band_witness(k: &Kernel, source: &Brep, f: FaceId, opposite: &Brep) -> Result
             continue;
         }
         return Ok(Some(at(off)));
+    }
+    Ok(None)
+}
+
+/// Where face `f` of `source` is a band between the circles a sphere and a torus on one axis
+/// cross in, or a part of one between two circles about the axis (the module's proof): the point
+/// whose class it takes, a hundred intersection tolerances off the other surface on the side of
+/// it `f` lies; `None` where it is not proved to be one.
+///
+/// # Errors
+///
+/// Those of the queries of the faces, edges, vertices and curves, and of the classification of
+/// the band's point.
+fn coaxial_band_witness(
+    k: &Kernel,
+    source: &Brep,
+    f: FaceId,
+    opposite: &Brep,
+) -> Result<Option<Point3>> {
+    let contact = contact_tol_3d(k);
+    let reach = xsect_tol_3d(k, SmallTopoType::NormalSize);
+    let Some(own) = source.face(f)?.surface.as_ref().map(Surface::kind) else {
+        return Ok(None);
+    };
+    if !matches!(own, SurfaceKind::Sphere(_) | SurfaceKind::Torus(_)) {
+        return Ok(None);
+    }
+    for g in bp1::faces(opposite, None)? {
+        let wall = opposite.face(g)?.surface.as_ref().map(Surface::kind);
+        let (sphere, torus, on_torus) = match (own, wall) {
+            (SurfaceKind::Sphere(s), Some(SurfaceKind::Torus(t))) => (s, t, false),
+            (SurfaceKind::Torus(t), Some(SurfaceKind::Sphere(s))) => (s, t, true),
+            _ => continue,
+        };
+        let position = torus.base().position();
+        let (axis, centre) = (position.z_axis(), sphere.base().position().origin());
+        let over = position.origin() - centre;
+        let up = over.dot(axis);
+        // on one axis: within a hundredth of the contact tolerance, the rounding of a placement
+        // and far too little to move a crossing
+        if (over - up * axis).length() > contact / 100.0 {
+            continue;
+        }
+        // the two circles in the half plane of the axis, from the sphere's centre
+        let (ball, tube) = (sphere.radius(), torus.minor_radius());
+        let tube_at = (torus.major_radius(), up);
+        let between = det::hypot(tube_at.0, tube_at.1);
+        let (out_through, into) = (between + tube - ball, ball + tube - between);
+        let apart = out_through.min(into);
+        if !(between > 0.0 && apart > 0.0 && apart <= 2.0 * reach) {
+            continue;
+        }
+        // the line of centres, and the crossings' distance from it
+        let line = (tube_at.0 / between, tube_at.1 / between);
+        let foot = 0.5 * (between * between + (ball - tube) * (ball + tube)) / between;
+        let half = ((ball + foot) * out_through * into / (2.0 * between)).sqrt();
+        // (a NaN is no crossing)
+        if half.is_nan() || half <= 0.0 {
+            continue;
+        }
+        let tube_side = if out_through <= into { 1.0 } else { -1.0 };
+        let (own_at, own_radius, own_side, wall_at, wall_radius) = if on_torus {
+            (tube_at, tube, tube_side, (0.0, 0.0), ball)
+        } else {
+            ((0.0, 0.0), ball, 1.0, tube_at, tube)
+        };
+        let Some([low, high]) = rings(k, source, f, centre, axis)? else {
+            continue;
+        };
+        // a circle's distance across the line of centres, where it is one of the band
+        let place = |r: &Ring| {
+            let d = (r.radius - own_at.0, r.height - own_at.1);
+            let along = own_side * (d.0 * line.0 + d.1 * line.1);
+            let across = d.1 * line.0 - d.0 * line.1;
+            let off = det::hypot(r.radius - wall_at.0, r.height - wall_at.1) - wall_radius;
+            (along > 0.0 && (across.abs() <= half || off.abs() <= 0.5 * apart)).then_some(across)
+        };
+        let (Some(from), Some(to)) = (place(&low), place(&high)) else {
+            continue;
+        };
+        // the band's point is clear of its circles, or a face beside it could hold it too
+        let third = (to - from) / 3.0;
+        if third.is_nan() || third.abs() <= 4.0 * contact {
+            continue;
+        }
+        let across = from + third;
+        let along = own_side * ((own_radius - across) * (own_radius + across)).sqrt();
+        let point = (
+            own_at.0 + along * line.0 - across * line.1,
+            own_at.1 + along * line.1 + across * line.0,
+        );
+        let ray = (point.0 - wall_at.0, point.1 - wall_at.1);
+        let length = det::hypot(ray.0, ray.1);
+        let gap = length - wall_radius;
+        // a third of the way along, the arc is at least `5 δ / 9` off the other surface (`δ` at
+        // the line of centres, none at a crossing): under a quarter of `δ`, this is no such arc
+        // (a NaN gap gives no side)
+        if gap.is_nan() || gap.abs() <= 0.25 * apart {
+            continue;
+        }
+        // from the half plane to space, through a point of the lower circle
+        let out = low.point - centre;
+        let out = (out - out.dot(axis) * axis) / low.radius;
+        let on_ray = |radius: f64| {
+            centre
+                + (wall_at.0 + ray.0 * radius / length) * out
+                + (wall_at.1 + ray.1 * radius / length) * axis
+        };
+        if !points_in_face(k, source, f, &[on_ray(length)], contact)?
+            || !points_in_face(k, opposite, g, &[on_ray(wall_radius)], contact)?
+        {
+            continue;
+        }
+        let step = (WITNESS_STEP * reach).min(0.5 * wall_radius);
+        return Ok(Some(on_ray(wall_radius + step.copysign(gap))));
     }
     Ok(None)
 }
