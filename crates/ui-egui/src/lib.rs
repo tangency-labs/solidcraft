@@ -5676,9 +5676,11 @@ impl SolveApp {
         // Print faces the open left out (#30189), before the notices that follow, which keep the
         // status line over it.
         let left_out = print_face_ui::left_out_names(self, &r).map(|bodies| tr!(self, "file_load.print_faces_left_out", bodies = &bodies));
+        let mut said = left_out.is_some();
         // The import's warnings, as the desktop's open says them (`file_load`), before the
         // notices that follow it there too.
         if let Some(summary) = timeline::import_warning_status(self, &r) {
+            said = true;
             self.set_status(summary, false);
             timeline::offer_rebuilt(self, &r);
             if let Some(text) = left_out {
@@ -5687,7 +5689,7 @@ impl SolveApp {
         } else if let Some(text) = left_out {
             print_face_ui::say_left_out(self, text, true);
         }
-        toolbar::say_pmi_read(self, &r);
+        toolbar::say_pmi_read(self, &r, said);
         self.say_newer_file();
         self.say_plugin_data();
         self.say_signature(&r);
@@ -5818,10 +5820,12 @@ impl SolveApp {
         let r = self.run(cmd, params)?;
         self.fit_view();
         stand_up::offer(self, path, &before, Some(&r));
-        if let Some(summary) = timeline::import_warning_status(self, &r) {
+        let warning = timeline::import_warning_status(self, &r);
+        let said = warning.is_some();
+        if let Some(summary) = warning {
             self.set_status(summary, false);
         }
-        toolbar::say_pmi_read(self, &r);
+        toolbar::say_pmi_read(self, &r, said);
         Ok(())
     }
 

@@ -1434,7 +1434,7 @@ pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value, visible_o
     if let Some(pmi) = result.get("pmi") {
         let count = |key: &str| pmi.get(key).and_then(Value::as_u64).unwrap_or(0).to_string();
         let (datums, tolerances, dimensions) = (count("datums"), count("tolerances"), count("dimensions"));
-        line.push(' ');
+        line.push_str(" · ");
         line.push_str(&tr!(language, "ui.exported_pmi", datums = &datums, tolerances = &tolerances, dimensions = &dimensions));
         say_pmi_left_out(app, language, pmi.get("not_written"), &mut line, "ui.pmi_not_written");
     }
@@ -1456,16 +1456,23 @@ fn say_pmi_left_out(app: &mut SolveApp, language: solidcraft_ui_text::Locale, it
     }
 }
 
-/// After a STEP file is opened or inserted with its GD&T: what came in, added to the status line,
-/// and each item that did not in Messages.
-pub(crate) fn say_pmi_read(app: &mut SolveApp, reply: &Value) {
+/// After a STEP file is opened or inserted with its GD&T: what came in on the status line, and each
+/// item that did not in Messages. `joins`: the status line is about this file, and keeps its text,
+/// its error and what it offers (Undo) with the counts added.
+pub(crate) fn say_pmi_read(app: &mut SolveApp, reply: &Value, joins: bool) {
     let Some(pmi) = reply.get("pmi").filter(|pmi| pmi.is_object()) else { return };
     let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
     let count = |key: &str| pmi.get(key).and_then(Value::as_u64).unwrap_or(0).to_string();
     let mut line = tr!(language, "ui.imported_pmi", datums = &count("datums"), tolerances = &count("tolerances"));
     say_pmi_left_out(app, language, pmi.get("not_read"), &mut line, "ui.pmi_not_read");
-    let said = app.status.as_ref().filter(|(_, _, error)| !error).map(|(text, ..)| text.clone());
-    app.set_localized_status(said.map_or(line.clone(), |said| format!("{said} {line}")), false);
+    match app.status.as_mut().filter(|_| joins) {
+        Some((text, ..)) => {
+            text.push_str(" · ");
+            text.push_str(&line);
+            app.messages.push(&line, false, crate::now_ms());
+        }
+        None => app.set_localized_status(line, false),
+    }
 }
 
 fn persistent_available(app: &SolveApp, id: &str) -> bool {
@@ -4644,6 +4651,24 @@ mod header_report_tests {
         assert!(said(&h, "GD&T not read in:"), "the dimension is listed with why");
         let text = export(&mut h, "again.step");
         assert_eq!((text.matches("DATUM_FEATURE(").count(), text.matches("PARALLELISM_TOLERANCE(").count()), (1, 1), "a flat file: {text}");
+    }
+
+    /// The GD&T counts join the status about the file: its text, its error and its Undo stay. A
+    /// status about something else is replaced.
+    #[test]
+    fn the_gdt_counts_keep_what_the_status_line_says_and_offers() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        let reply = json!({"pmi": {"datums": 2, "tolerances": 3}});
+        app.set_status("1 body could not be read", true);
+        app.status_undo = true;
+        say_pmi_read(&mut app, &reply, true);
+        let counts = "GD&T read in: datums 2, tolerances 3.";
+        assert_eq!(app.status.as_ref().map(|s| (s.0.clone(), s.2)), Some((format!("1 body could not be read · {counts}"), true)));
+        assert!(app.status_undo);
+        say_pmi_read(&mut app, &reply, false);
+        assert_eq!(app.status.as_ref().map(|s| (s.0.as_str(), s.2)), Some((counts, false)));
+        say_pmi_read(&mut app, &json!({}), false);
+        assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some(counts), "a file read without its GD&T says nothing of it");
     }
 
     /// File › Export MJCF… offers the usual `.xml` name and writes MuJoCo's format there, which a
