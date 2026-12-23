@@ -6521,7 +6521,9 @@ mod tests {
                     .collect()
             })
             .collect();
-        let uk = vec![0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0];
+        let uk = vec![
+            0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+        ];
         let vk = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
         let s = Nurb::new(net, 2, 2, uk, vk).unwrap();
         assert_eq!(poles_apart(&s).unwrap().v_knots().len(), 7);
