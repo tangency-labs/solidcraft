@@ -102,6 +102,10 @@ pub struct FilletLaw {
     /// Not upstream: the station of a point past the edge's end ([`PastEnd::Extension`] by
     /// default).
     pub past_end: PastEnd,
+    /// Not upstream: the law stays on its edge's own parameter even where it has no corner
+    /// inside that edge ([`FilletLaw::along_arc_length`] declines it): a piece of a chain
+    /// whose law has a corner on some piece.
+    pub keeps_parameter: bool,
 }
 
 impl FilletLaw {
@@ -116,6 +120,7 @@ impl FilletLaw {
             extended: None,
             section: RoundSection::RollingBall,
             past_end: PastEnd::Extension,
+            keeps_parameter: false,
         }
     }
 
@@ -130,6 +135,13 @@ impl FilletLaw {
     #[must_use]
     pub fn with_past_end(mut self, past_end: PastEnd) -> Self {
         self.past_end = past_end;
+        self
+    }
+
+    /// This law staying on its edge's parameter ([`Self::keeps_parameter`]).
+    #[must_use]
+    pub fn keeping_parameter(mut self) -> Self {
+        self.keeps_parameter = true;
         self
     }
 

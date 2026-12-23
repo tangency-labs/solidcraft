@@ -5649,6 +5649,7 @@ impl crate::blend::fillet_intersector::FilletSolverOps for IntersectorSolver<'_>
             None
         };
         let chamfer = self.ops.solver().chamfer;
+        let keeps_own_offset = self.ops.solver().chamfer_keeps_own_offset;
         let solver = self.ops.solver_mut();
         let approx_tol_3d = solver.approx_tol_3d;
         let this_ang_tol_rad = solver.this_ang_tol_rad();
@@ -5666,6 +5667,7 @@ impl crate::blend::fillet_intersector::FilletSolverOps for IntersectorSolver<'_>
             radii,
             chord,
             chamfer,
+            keeps_own_offset,
             ang_tol_rad: this_ang_tol_rad,
             law,
         };
