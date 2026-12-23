@@ -32,7 +32,7 @@ use solidcore::geom::attribute::{ids, Attribute, Behavior};
 use solidcore::offset::construction::extract::ConstructionOptions;
 use solidcore::offset::construction::extract_sheet::construct_offset_sheet;
 use solidcore::offset::construction::mitres::sheet_meets_sharply;
-use solidcore::offset::draft::{draft_surface, refuse_closing_wall, Draft, DraftRefusal};
+use solidcore::offset::draft::{draft_surfaces, Draft, DraftRefusal};
 use solidcore::offset::offset_executive::by_shell::{offset_by_shell, shell_by_shell};
 use solidcore::offset::offset_executive::closed_thicken::{
     orient_closed_sheet_outward, thicken_closed_symmetric,
@@ -1798,7 +1798,7 @@ fn draft_refused(r: DraftRefusal) -> Error {
 /// [`Order`]) drafted by `angle` radians about the neutral plane through `neutral_origin` with
 /// normal `neutral_normal`, so that they lean in going along `pull` (a negative angle leans
 /// them out): a plane parallel to the pull turns about the line where it meets the neutral
-/// plane, a cone or cylinder about the pull about its circle on it ([`draft_surface`]), and the
+/// plane, a cone or cylinder about the pull about its circle on it ([`draft_surfaces`]), and the
 /// faces around them are extended or trimmed to meet them. The tangent blends on the drafted
 /// faces follow them, as they follow [`offset_faces`]: taken off, the faces drafted, put back at
 /// their sizes ([`OffsetFacesExecutive::move_onto`]).
@@ -1885,19 +1885,11 @@ pub fn draft_with(
         // (solidcraft#33728) the lumps the draft does not touch: apart for the draft, joined
         // back after, so a side drafted into another lump makes one solid with it
         let rest = solidcore::offset::offset_faces::lumps::other_lumps_apart(k, b, &picked)?;
-        let mut surfaces = Vec::new();
-        for &f in &picked {
-            match draft_surface(k, b, f, &the_draft) {
-                Ok(Ok(s)) => surfaces.push(s),
-                Ok(Err(r)) => return Ok(Err(draft_refused(r))),
-                Err(e) => return Ok(Err(status(e, &in_order(order)))),
-            }
-        }
-        // a drafted cone that would reach a cavity's wall closes the wall: refused with the
-        // largest angle that keeps it, before anything changes
-        if let Err(e) = refuse_closing_wall(k, b, &picked, &the_draft) {
-            return Ok(Err(status(e, &in_order(order))));
-        }
+        let surfaces = match draft_surfaces(k, b, &picked, &the_draft) {
+            Ok(Ok(s)) => s,
+            Ok(Err(r)) => return Ok(Err(draft_refused(r))),
+            Err(e) => return Ok(Err(status(e, &in_order(order)))),
+        };
         // the marks live for this call only: put on the picked faces, read and removed once the
         // kernel has moved them (a refused call puts the body back as it came in, unmarked)
         // a face the drafted faces would cut through (a hole's wall within the draft of the

@@ -621,6 +621,35 @@ impl FilletTrim {
     }
 }
 
+/// The cross-section of a Surface Fillet's round (#32435), as Fillet's `type` names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceFilletType {
+    /// A circular arc of the radius.
+    #[default]
+    Constant,
+    /// A circular arc whose chord (the width across the round, between where it meets the two
+    /// surfaces) is the radius value.
+    Chord,
+    /// Curvature-continuous (G2) with both surfaces, meeting them where a circular round of the
+    /// radius would.
+    Curvature,
+}
+
+impl SurfaceFilletType {
+    pub fn is_default(&self) -> bool {
+        *self == SurfaceFilletType::Constant
+    }
+
+    /// What the feature's `radius` is in this type (the label of its parameter).
+    pub fn radius_label(&self) -> &'static str {
+        match self {
+            SurfaceFilletType::Constant | SurfaceFilletType::Curvature => "Radius",
+            SurfaceFilletType::Chord => "Chord length",
+        }
+    }
+}
+
 /// How a ruled surface's strips meet at sharp corners of its edge chain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1505,12 +1534,15 @@ pub enum FeatureKind {
         to_ref: Option<ObjectRef>,
     },
     Fillet {
-        /// Faces whose current boundary edges are rounded on every replay. Empty in older designs.
+        /// Full round takes a side, the end to round and the opposite side, in order.
+        /// Other styles round the faces' current boundary edges on every replay.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         faces: Vec<FacePick>,
         /// Reference points on the edges to round (each re-finds the nearest edge).
         edges: Vec<Position>,
-        #[walk(length = style.radius_label())]
+        /// A full round takes its radius from the current walls and has no size input.
+        #[serde(default, skip_serializing_if = "str::is_empty")]
+        #[walk(length = style.radius_label(), when = !matches!(style, FilletStyle::FullRound))]
         radius: Expr,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<BodyName>,
@@ -1596,6 +1628,12 @@ pub enum FeatureKind {
         /// (`format/pending/chamfer-corner.rs`). Equal-distance chamfers only.
         #[serde(default, skip_serializing_if = "ChamferCorner::is_mitre")]
         corner: ChamferCorner,
+        /// What a chamfer bigger than a face beside its edge does at that face's far edge: end
+        /// on it (`keep_edges`) or cut past it (`roll_past`), #36390. A lone chamfer of equal
+        /// distances only. A chamfer saved without it, as every chamfer before the option, reads
+        /// as `roll_past` and rebuilds as it was (`format/pending/chamfer-overflow.rs`).
+        #[serde(default = "FilletOverflow::chamfer_missing", skip_serializing_if = "FilletOverflow::is_roll_past")]
+        overflow: FilletOverflow,
     },
     /// Chamfered vertices (#24590): each picked corner where three straight edges meet is cut
     /// off by the plane through the points `distance` along its edges from the vertex, leaving
@@ -2843,6 +2881,9 @@ pub enum FeatureKind {
     /// the curves toward the body (to the next face, or `depth`), or with `normal` along the
     /// sketch normal. A web makes one per curve.
     Rib {
+        /// Keep fitted walls separate from the solids that limit them.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        new_body: bool,
         sketch: SketchId,
         curves: Vec<String>,
         #[walk(length = "Thickness")]
@@ -4151,6 +4192,11 @@ pub enum FeatureKind {
         /// How the rails reshape the sections between.
         #[serde(default, skip_serializing_if = "RailFit::is_scale")]
         rail_fit: RailFit,
+        /// A centerline the walls follow between the sections, as a solid loft's does (#7754;
+        /// `format/pending/surface-loft-centerline.rs`): the walls of the solid loft along it,
+        /// without its two ends. None: the loft runs from section to section as it always did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        centerline: Option<SweepRail>,
         /// The walls through planar sketch sections (and closed 3D sketch ones, in their mean
         /// planes) face the side Surface Extrude's would at the first section: out of the region
         /// closed sections bound, as a solid loft's faces do,
@@ -4613,12 +4659,15 @@ pub enum FeatureKind {
         a: FaceAt,
         #[walk(picks_faces)]
         b: FaceAt,
-        #[walk(length = "Radius")]
+        #[walk(length = section.radius_label())]
         radius: Expr,
         #[serde(default, skip_serializing_if = "FilletTrim::is_default")]
         trim: FilletTrim,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         extend: bool,
+        /// The round's cross-section: circular (the default), by chord, or curvature-continuous.
+        #[serde(default, skip_serializing_if = "SurfaceFilletType::is_default")]
+        section: SurfaceFilletType,
     },
     /// A chamfer between two surface bodies (#769): as [`FeatureKind::SurfaceFillet`], the two
     /// surfaces cut each other where they meet and the seam between them is bevelled `distance`
@@ -4852,8 +4901,9 @@ pub enum FilletTurn {
     Auto,
 }
 
-/// What a lone constant round bigger than a face beside its edge does at that face's far edge
-/// (#30466): keep it, or roll past it on the face continued and swallow it.
+/// What a lone constant round, or a lone chamfer of equal distances (#36390), bigger than a face
+/// beside its edge does at that face's far edge (#30466): keep it, or roll past it on the face
+/// continued and swallow it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FilletOverflow {
@@ -4878,6 +4928,29 @@ impl FilletOverflow {
     /// [`Self::MISSING`], for serde.
     pub fn missing() -> Self {
         Self::MISSING
+    }
+
+    /// What a new chamfer gets: it cuts past the far edge, as every chamfer did before the option
+    /// (#36390).
+    pub const NEW_CHAMFER: FilletOverflow = FilletOverflow::RollPast;
+
+    /// What a chamfer saved without the field reads as, for serde: chamfers cut past the far edge
+    /// before the option, so those designs rebuild as they were.
+    pub fn chamfer_missing() -> Self {
+        FilletOverflow::RollPast
+    }
+
+    /// Whether it rolls past (a chamfer does not save it: what one without the field reads as).
+    pub fn is_roll_past(&self) -> bool {
+        *self == FilletOverflow::RollPast
+    }
+
+    /// The word `overflow` takes in `solid.fillet` and `solid.chamfer` and a design saves.
+    pub fn word(self) -> &'static str {
+        match self {
+            FilletOverflow::KeepEdges => "keep_edges",
+            FilletOverflow::RollPast => "roll_past",
+        }
     }
 
     /// The kernel's overflow.
@@ -5185,6 +5258,8 @@ pub enum ExtendTo {
 pub enum FilletStyle {
     #[default]
     Constant,
+    /// Replace a flat end with a round tangent to the end and both parallel sides.
+    FullRound,
     /// `radius` is the chord: the width across the blend.
     Chord,
     /// The feature's `radius` stores Distance 1. Both distances are measured along
@@ -5254,7 +5329,7 @@ impl FilletStyle {
     /// What the feature's `radius` is in this style (the label of its parameter).
     pub fn radius_label(&self) -> &'static str {
         match self {
-            FilletStyle::Constant => "Radius",
+            FilletStyle::Constant | FilletStyle::FullRound => "Radius",
             FilletStyle::Curvature => "Equivalent radius",
             FilletStyle::Chord => "Chord length",
             FilletStyle::TwoDistance { .. } => "Distance 1",
@@ -8121,6 +8196,10 @@ pub struct Document {
     /// Weld graphics, independent of timeline features and bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::weld::deserialize_records")]
     pub welds: Vec<crate::weld::WeldRecord>,
+    /// The design's weld symbol standard (#24180 W42), one of [`crate::weld::SYMBOL_STANDARDS`]:
+    /// what a new weld takes when it names none. None: the app's preference, as before.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::weld::deserialize_design_standard")]
+    pub weld_standard: Option<String>,
     /// The welds converted to bodies (#24180 W78), each with a base feature holding a copy of one
     /// of its beads. Left out of the file when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -8526,6 +8605,48 @@ pub fn non_contiguous_timeline_group(features: &[Feature], groups: &[TimelineGro
     None
 }
 
+/// The innermost feature-history folder that holds every one of `features` and of the folders
+/// `inner`, directly or through its nested folders: where a new folder made of them goes. `None`
+/// when one of them is in no folder, when no folder holds them all, or when both lists are empty.
+pub fn common_timeline_group(groups: &[TimelineGroup], features: &[u64], inner: &[ObjectId]) -> Option<ObjectId> {
+    let parents: std::collections::BTreeMap<ObjectId, Option<ObjectId>> = groups.iter().map(|group| (group.id, group.parent)).collect();
+    let parent = |id: ObjectId| parents.get(&id).copied().flatten().filter(|parent| parents.contains_key(parent));
+    let holders: std::collections::BTreeMap<u64, ObjectId> =
+        groups.iter().flat_map(|group| group.features.iter().map(|feature| (*feature, group.id))).collect();
+    let mut holding = features.iter().map(|feature| holders.get(feature).copied()).chain(inner.iter().map(|group| parent(*group)));
+
+    // The folders around the first item, innermost first, and where each folder met so far joins
+    // them: every folder is walked once, however many items it holds.
+    let mut around = Vec::new();
+    let mut joins = std::collections::BTreeMap::new();
+    let mut at = holding.next()?;
+    while let Some(id) = at {
+        if joins.insert(id, around.len()).is_some() {
+            return None;
+        }
+        around.push(id);
+        at = parent(id);
+    }
+    let mut innermost = 0usize;
+    for holder in holding {
+        let mut id = holder?;
+        let mut path = Vec::new();
+        let join = loop {
+            if let Some(join) = joins.get(&id) {
+                break *join;
+            }
+            if path.len() >= groups.len() {
+                return None;
+            }
+            path.push(id);
+            id = parent(id)?;
+        };
+        joins.extend(path.into_iter().map(|id| (id, join)));
+        innermost = innermost.max(join);
+    }
+    around.get(innermost).copied()
+}
+
 fn default_format() -> String {
     crate::format::format_string(crate::format::FORMAT)
 }
@@ -8727,6 +8848,7 @@ impl Document {
             notes: Vec::new(),
             annotations: Default::default(),
             welds: Vec::new(),
+            weld_standard: None,
             weld_bodies: Vec::new(),
             weld_symbol_look: None,
             weld_execution_class: None,
@@ -9212,6 +9334,7 @@ impl Document {
             notes,
             annotations,
             welds,
+            weld_standard,
             weld_bodies,
             weld_execution_class,
             weld_symbol_look,
@@ -9243,6 +9366,7 @@ impl Document {
             && *notes == other.notes
             && *annotations == other.annotations
             && *welds == other.welds
+            && *weld_standard == other.weld_standard
             && *weld_bodies == other.weld_bodies
             && *weld_execution_class == other.weld_execution_class
             && *weld_symbol_look == other.weld_symbol_look
