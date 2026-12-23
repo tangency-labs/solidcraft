@@ -26,7 +26,7 @@ use crate::blend::fillet_classification::FilletClassObject;
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletGeomId, FilletGeomType};
 use crate::blend::fillet_geom::p2::{srf_srf_intersection, SrfSrfOptions};
 use crate::blend::fillet_solver::p1::{
-    test_manifold_tangent_rollover, FilletSolver, FilletSolverOps,
+    test_manifold_tangent_rollover, FilletSolver, FilletSolverOps, FilletSurfaceGenerator,
 };
 use crate::curve::curve::Curve;
 use crate::error::blend::{BlendFailure, FilletSetUp, SolverFailure};
@@ -1120,8 +1120,14 @@ impl FilletSolver {
                             // has no end section for the End to cap: it overflows its face as a
                             // run off it between the edge's ends does, and is built as a cliff
                             // overflow, trimmed at its creases.
+                            // A G^n round is not: that overflow refuses it (#38216, a G2
+                            // round past the chamfers of two notches), and the End builds it.
                             if crossing.is_none()
                                 && !concave
+                                && !matches!(
+                                    solver.solver().fsg,
+                                    Some(FilletSurfaceGenerator::GnSection(_))
+                                )
                                 && rail_leaves_face_into_air_past(
                                     k, target, &curve, &intervals, &run,
                                 )?
