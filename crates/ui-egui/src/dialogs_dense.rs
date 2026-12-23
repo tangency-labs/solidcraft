@@ -1830,21 +1830,11 @@ fn round_size_row(host: &mut impl ToolBody, fields: &mut [(&'static str, String)
     if selected != current {
         let diameter = selected == 0;
         for (key, size) in fields.iter_mut() {
-            *key = match *key {
-                "diameter" | "radius" => {
-                    if diameter {
-                        "diameter"
-                    } else {
-                        "radius"
-                    }
-                }
-                "top_diameter" | "top_radius" => {
-                    if diameter {
-                        "top_diameter"
-                    } else {
-                        "top_radius"
-                    }
-                }
+            *key = match (*key, diameter) {
+                ("radius", true) => "diameter",
+                ("diameter", false) => "radius",
+                ("top_radius", true) => "top_diameter",
+                ("top_diameter", false) => "top_radius",
                 _ => continue,
             };
             *size = crate::length_input::scaled(size, diameter);
