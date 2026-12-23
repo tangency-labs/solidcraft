@@ -9,8 +9,9 @@
 //! at its own angle and height, to its own side: the stretches' bends butt where they meet. A
 //! flange on a hole's edge (an internal flange, or tongue) is laid out in the hole, narrower than
 //! the edge by the rule's relief width at each corner of the hole, where its bend reliefs lie
-//! inside the hole and leave the hole's sides as drawn (a hem there likewise); one whose flat does
-//! not lie clear in the hole is refused when the sheet is built (see
+//! inside the hole and leave the hole's sides as drawn (a hem there likewise). With no relief width
+//! the flange takes the edge's whole width, and the blank is cut with no width along its sides. One
+//! whose flat does not lie clear in the hole is refused when the sheet is built (see
 //! `sheet_surface::refuse_overlaps`).
 //!
 //! Not built yet: flanges on a curved edge or a roll's edge.
@@ -1343,11 +1344,13 @@ impl SurfaceSheet {
     /// hole has: it gives up no relief there, and its bend's end and its side follow the slit's
     /// side (see `flanges_on`), so the two flanges end on the corner's diagonal, which opens up
     /// the corner as they rise. Those sides run straight on across the bends as the sheet lies
-    /// unfolded about their sharps; laid flat, a bend whose allowance is longer than the setbacks
-    /// either side of its sharp (one turning away from the material) moves its flange `spread`
-    /// further out than that, toward the other flange. The slit is the rule's gap wide and as much
-    /// wider as takes up that move of both flanges, so that laid flat they still lie the gap
-    /// apart (the kernel's [`solidcraft_feature_sheet_metal::flat::inside_corner_slit`]). A corner the panel's
+    /// unfolded about their sharps, and a bend's metal reaches up to `spread` further out than
+    /// that, toward the other flange: its outside early in its turn, and laid flat the whole
+    /// flange where the allowance is longer than the setbacks either side of the sharp (the
+    /// kernel's [`solidcraft_feature_sheet_metal::flat::corner_spread`]). The slit is the rule's gap wide and
+    /// as much wider as takes that up, so that the two flanges are the gap apart, metal to metal,
+    /// where they come closest
+    /// (the kernel's [`solidcraft_feature_sheet_metal::flat::inside_corner_slit`]). A corner the panel's
     /// material fills (a corner of the outline) is closed as before (see `close_corners`). The
     /// edges as the slits leave them, in order: an end at a corner slit moves to where the slit
     /// cuts the edge's line; every other end, and an edge with neither, stays as it was.
@@ -3992,8 +3995,9 @@ impl SurfaceSheet {
     /// no panel's outline shows them) is the free edge nearest `p` (the body's coordinates, see
     /// [`SurfaceSheet::free_edge_at`]), takes what those cuts take from that panel into its
     /// outline, so that the edge is one of the outline's, and returns the panel. The sheet builds
-    /// the same: the cuts still take that material from the flat. None where the nearest edge is
-    /// one of the outline as it is (or a part of one), or the cuts would part the panel in pieces
+    /// the same: the cuts still take that material from the flat. So it does where the edge is one
+    /// of the outline that the cuts shortened. None where the nearest edge is one of the outline
+    /// that they leave whole, or the cuts would part the panel in pieces
     /// (#25042). An outline edge a cut runs through still runs on in the outline, so a pick on
     /// the cut's edge near its end can lie nearer that edge than the reach; the edge the cut left
     /// is the one there.
@@ -4012,14 +4016,14 @@ impl SurfaceSheet {
     /// [`SurfaceSheet::take_cuts_into_panel_at`] at `p`, where `found` is the free edge of the
     /// outline as it is nearest `p`.
     fn take_cuts_into_panel_near(&mut self, p: Vec3, found: Option<FreeEdge>) -> Result<Option<usize>> {
-        // Whether the edge `e` of panel `i` lies on the edge found before: taking cuts in only
-        // shortens an outline's edges.
+        // Whether the edge `e` of panel `i` is the edge found before, as long as it was. One the
+        // cuts shortened is taken as they left it, or a flange on it would run on past the sheet.
         let along = |i: usize, e: &FreeEdge| {
             found.is_some_and(|f| {
                 let s = Seg2::Line { a: f.a, b: f.b };
                 let tol = AT_CORNER.max(1e-9 * f.a.dist(f.b));
                 let on = |q: Vec2| s.point_at(s.closest_param(q)).dist(q) <= tol;
-                f.panel == i && on(e.a) && on(e.b)
+                f.panel == i && on(e.a) && on(e.b) && f.a.dist(f.b) - e.a.dist(e.b) <= tol
             })
         };
         let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
@@ -7106,10 +7110,9 @@ mod tests {
     fn flange_together(sheet: &mut crate::SurfaceSheet, edges: &[FreeEdge], height: f64) -> Result<Vec<usize>> {
         let t = sheet.sheet.thickness;
         let depth = (1.0 + t) * (PI / 4.0).det_tan() + t;
-        // Picked on the sheet's surface, each bends away from the material: its allowance against
-        // the setbacks, R tan(θ/2), either side of its sharp.
-        let allowance = PI / 2.0 * (1.0 + sheet.sheet.k_factor * t);
-        let edges = sheet.slit_inside_corners(edges, depth, allowance - 2.0 * (PI / 4.0).det_tan())?;
+        // Picked on the sheet's surface, each bends away from the material.
+        let spread = solidcraft_feature_sheet_metal::flat::corner_spread(PI / 2.0, 1.0, t, sheet.sheet.k_factor, false);
+        let edges = sheet.slit_inside_corners(edges, depth, spread)?;
         let (mut made, mut square) = (Vec::new(), Vec::new());
         for edge in edges {
             let run = [(WHOLE_EDGE.0, WHOLE_EDGE.1, height, PI / 2.0, false)];
@@ -7204,9 +7207,10 @@ mod tests {
     /// corner is slit on its diagonal, so each flange gives up no relief at its ends, its bend
     /// runs from slit to slit and its ends follow the diagonal: the sheet builds, and no piece of
     /// its flat lies over another. Picked on the sheet's surface, each bends away from the
-    /// material: laid flat, its allowance π/2 (1 + 0.44 × 2) puts it that less 2 R = 2 further out
-    /// than the sheet unfolded about its sharp, so the slit is the gap 0.5 and twice that times
-    /// cos 45° wide, and leaves each edge (w / 2) / sin 45° shorter at each end. Its sharp lies a
+    /// material: the outside of its bend, R + T = 3, gets furthest past the side it ends on
+    /// `turn` = 66.738° round, where 3 cos a sin² a = 1, by 3 sin a − 2 + cot a = 1.186, more than
+    /// the 0.953 its allowance puts it out laid flat. So the slit is the gap 0.5 and twice that
+    /// times cos 45° wide, and leaves each edge (w / 2) / sin 45° shorter at each end. Its sharp lies a
     /// thickness (2) inside its edge, where the slit's sides lie that much further apart.
     #[test]
     fn flanges_on_a_holes_four_edges_picked_together_end_on_its_corners_diagonals() {
@@ -7215,7 +7219,8 @@ mod tests {
         let hole = [v(50.0, 35.0), v(150.0, 35.0), v(150.0, 115.0), v(50.0, 115.0)];
         let (mut sheet, edges) = plate_with_edges(&outer, &[&hole], &[v(100.0, 35.0), v(100.0, 115.0), v(50.0, 75.0), v(150.0, 75.0)]);
         let made = flange_together(&mut sheet, &edges, 15.0).unwrap();
-        let spread = PI / 2.0 * (1.0 + 0.44 * 2.0) - 2.0;
+        let turn = (2.0 / 3f64.sqrt() * 70f64.to_radians().det_cos()).det_acos();
+        let spread = 3.0 * turn.det_sin() - 2.0 + 1.0 / turn.det_tan();
         let wide = 0.5 + 2.0 * spread / 2f64.sqrt();
         let cut = wide / 2.0 * 2f64.sqrt();
         let lengths: Vec<f64> = made
