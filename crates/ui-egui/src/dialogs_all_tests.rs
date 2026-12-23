@@ -1867,6 +1867,14 @@ fn cell_grid_direction_follows_the_mode_until_it_is_set() {
         Some(Kind::CellGrid(c)) => (c.mode, c.direction),
         other => panic!("cell grid dialog: {other:?}"),
     };
+    // On a face, the face's own edges are in the sketch too: what was drawn is picked.
+    let start_on = |h: &mut Harness, sketch: u64| {
+        h.step(&json!({"start": "solid.cell_grid"})).unwrap();
+        let drawn = crate::dialogs::sketch_profiles(&h.app.session, sketch);
+        assert_eq!(drawn.len(), 1, "one drawn profile");
+        h.app.dialog.as_mut().unwrap().inputs[0].items = drawn;
+        h.frames(3);
+    };
     let choose = |h: &mut Harness, row: &str, choice: &str| {
         h.step(&json!({"click": {"handle": format!("dialog:{row}")}})).unwrap();
         h.frames(2);
@@ -1878,14 +1886,13 @@ fn cell_grid_direction_follows_the_mode_until_it_is_set() {
     for (z, x, cut, raised) in [(10, 5, 1, 0), (0, 5, 0, 1), (10, 105, 0, 0)] {
         let mut h = Harness::new();
         h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 10})).unwrap();
-        h.app.run("sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})).unwrap();
+        let plane = json!({"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+        let sketch = h.app.run("sketch.create", json!({"plane": plane})).unwrap()["sketch"].as_u64().unwrap();
         h.app.run("sketch.rectangle.two_point", json!({"p0": [x, 5], "p1": [x + 30, 35]})).unwrap();
         h.app.run("sketch.finish", json!({})).unwrap();
         h.app.run("select.clear", json!({})).unwrap();
         let start = volume(&mut h);
-        h.step(&json!({"start": "solid.cell_grid"})).unwrap();
-        h.frames(3);
-        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), 1, "the profile is picked");
+        start_on(&mut h, sketch);
         assert_eq!(state(&h), (0, cut), "z {z}, x {x}: cut");
         choose(&mut h, "Mode", "Raised");
         assert_eq!(state(&h), (1, raised), "z {z}, x {x}: raised");
@@ -1901,12 +1908,11 @@ fn cell_grid_direction_follows_the_mode_until_it_is_set() {
     // Set by hand, it stays when the mode changes, and Edit Feature shows it as stored.
     let mut h = Harness::new();
     h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 10})).unwrap();
-    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
     h.app.run("sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [35, 35]})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
     h.app.run("select.clear", json!({})).unwrap();
-    h.step(&json!({"start": "solid.cell_grid"})).unwrap();
-    h.frames(3);
+    start_on(&mut h, sketch);
     choose(&mut h, "Direction", "Reversed");
     assert_eq!(state(&h), (0, 1), "chosen by hand");
     choose(&mut h, "Mode", "Raised");
