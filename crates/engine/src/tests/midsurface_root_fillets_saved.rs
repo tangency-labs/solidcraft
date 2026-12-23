@@ -68,3 +68,43 @@ fn a_midsurface_of_a_rib_that_stops_short_saved_by_0_69_0_keeps_its_sheets() {
     assert!(!said.contains("came out differently"), "{said}");
     near(&areas(&mut s), &want, "rebuilt");
 }
+
+/// Each sheet of a Midsurface keeps its number where the root fillets are now bridged (#34068): saved by
+/// 0.70.0 with an Offset by 5 of the plate's left sheet, of the rib's and of the plate's right one, in
+/// that order, each Offset is still of the sheet it was made of once the design is built again, and after
+/// the rib is made 10 higher. The plate's halfway plane is z = 2 and the rib's x = 50.
+#[test]
+fn an_offset_of_one_sheet_saved_by_0_70_0_stays_on_that_sheet() {
+    let place = |s: &mut Session, body: &str| -> [f64; 4] {
+        let listed = run(s, "model.faces", json!({"body": body}));
+        let faces = listed["faces"].as_array().unwrap();
+        assert_eq!(faces.len(), 1, "{body}: {faces:?}");
+        let c = |i: usize| faces[0]["centroid"][i].as_f64().unwrap();
+        [faces[0]["area"].as_f64().unwrap(), c(0), c(1), c(2)]
+    };
+    let check = |s: &mut Session, want: [(&str, [f64; 4]); 3], what: &str| {
+        for (body, want) in want {
+            let got = place(s, body);
+            assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6), "{what}, {body}: {got:?} against {want:?}");
+        }
+    };
+    let rebuilt = |rib: f64| {
+        [
+            ("Left", [50.0 * 60.0, 25.0, 30.0, 7.0]),
+            ("Rib", [(rib + 2.0) * 60.0, 55.0, 30.0, 2.0 + (rib + 2.0) / 2.0]),
+            ("Right", [50.0 * 60.0, 75.0, 30.0, 7.0]),
+        ]
+    };
+    let mut s = opened("midsurface-filleted-rib-offset-sheets-0.70.0.sc");
+    let saved = [("Left", [2790.0, 23.25, 30.0, 7.0]), ("Rib", [1080.0, 55.0, 30.0, 15.0]), ("Right", [2790.0, 76.75, 30.0, 7.0])];
+    check(&mut s, saved, "shown as 0.70.0 saved it");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    check(&mut s, rebuilt(20.0), "rebuilt");
+    let rib = s.doc.features[1].id;
+    run(&mut s, "timeline.edit", json!({"feature": rib, "set": {"height": 30}}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    check(&mut s, rebuilt(30.0), "with a higher rib");
+}

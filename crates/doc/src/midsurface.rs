@@ -33,6 +33,7 @@ use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::Loop as Bounds;
 use solidcraft_kernel::api::{OffsetWall, WallLimits, WallRelation};
+use solidcraft_kernel::history::{FaceOrigin, FaceProv};
 pub use solidcraft_kernel::midsurface::WallsMeet;
 use solidcraft_kernel::midsurface::{
     self as ms, Along, CylinderFace, DraftedPlanes, EdgeMove, Frame, JointCircle, Line, Meeting, MidRefused, OutwardPlane, PlaneCylinder,
@@ -44,7 +45,7 @@ use solidcraft_kernel::{
     Body, BoolOp, ExtendLimit, ExtendMode, ExtendOptions, FaceSurface, KernelError, extend_surface, face_surface, offset_surface, patch_region,
     planar_regions_boolean, smooth_picks, split_sheet_where_it_cuts, stitch,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use crate::sheet_surface_convert::{cylinder_chart, cylinder_chart_in, face_region, planar_face};
 use crate::{DocError, Result};
@@ -5685,6 +5686,17 @@ fn holes_within(region: Region2, faces: [usize; 2]) -> Result<Vec<Region2>> {
     planar_regions_boolean(std::slice::from_ref(&outline), &holes, BoolOp::Cut, slack).map_err(what)
 }
 
+/// What [`build_at`] made.
+#[derive(Clone, Debug)]
+pub struct Built {
+    pub bodies: Vec<Body>,
+    /// What the sheets leave out, in words ([`report_chosen`]).
+    pub notes: Vec<String>,
+    /// The number of each face of the one sewn body, where it is not its place in it: later steps
+    /// keep a sheet by its number ([`numbers_without_bridging`]).
+    pub numbers: Option<Vec<usize>>,
+}
+
 /// The surface bodies of a Midsurface of `body` and what they leave out, in words
 /// ([`report_chosen`]): the pairs [`analyze`] finds with `opts` whose faces hold `points`
 /// ([`pairs_at`]), their sheets built as `build` says ([`sheets_with`]) and sewn when `sew`
@@ -5698,43 +5710,102 @@ fn holes_within(region: Region2, faces: [usize; 2]) -> Result<Vec<Region2>> {
 /// # Errors
 /// As [`analyze`], [`pairs_at`], [`sheets_with`] and [`surface_bodies`]; [`DocError::Invalid`] when there
 /// is no sheet to build ([`something_built`]).
-pub fn build_at(body: &Body, opts: &Options, points: &[[[f64; 3]; 2]], build: &Build, sew: bool) -> Result<(Vec<Body>, Vec<String>)> {
-    let made = |analysis: &Analysis| -> Result<(Vec<Body>, Vec<String>)> {
+pub fn build_at(body: &Body, opts: &Options, points: &[[[f64; 3]; 2]], build: &Build, sew: bool) -> Result<Built> {
+    let made = |analysis: &Analysis| -> Result<(Built, Vec<[usize; 2]>)> {
         let chosen = pairs_at(body, analysis, points)?;
         let sheets = sheets_with(body, &chosen, build)?;
         let notes = report_chosen(analysis, &chosen, &sheets);
         something_built(&sheets, &notes)?;
-        Ok((surface_bodies(&sheets, sew)?, notes))
+        let (bodies, walls) = bodies_and_walls(&sheets, sew)?;
+        Ok((Built { bodies, notes, numbers: None }, walls))
     };
     let analysis = analyze(body, opts)?;
     let fillets: Vec<usize> = analysis.leftovers.iter().filter(|l| matches!(l.reason, Reason::RootFillet { .. })).map(|l| l.face).collect();
     if fillets.is_empty() {
-        return made(&analysis);
+        return Ok(made(&analysis)?.0);
     }
+    let unbridged = || made(&analyze_with(body, opts, false)?);
     // The kernel's check of the sewn sheets is what refuses such a joint. An evaluation leaves it to
     // the end of the feature, past the choice made here, so it runs with the sewing.
     match solidcraft_kernel::validating(solidcraft_kernel::Validation::EachStep, || made(&analysis)).0 {
         Err(e) if !matches!(e, DocError::Kernel(KernelError::Stopped(_))) => {
-            let (bodies, mut notes) = made(&analyze_with(body, opts, false)?)?;
-            notes.push(format!(
+            let (mut built, _) = unbridged()?;
+            built.notes.push(format!(
                 "{} root fillet faces {fillets:?} were not bridged: the sheets extended to the sharp corners could not be joined",
                 fillets.len()
             ));
-            Ok((bodies, notes))
+            Ok(built)
         }
-        other => other,
+        Ok((mut built, walls)) => {
+            built.numbers = numbers_without_bridging(&built.bodies, &walls, unbridged)?;
+            Ok(built)
+        }
+        Err(e) => Err(e),
     }
+}
+
+/// The number of each face of the one body in `bodies`, sewn from sheets whose root fillets were
+/// bridged, `walls` being the pair of faces each of its patches lies between: the place the sheet of
+/// the same wall has in the body built without bridging. A design saved before fillets were bridged
+/// keeps a sheet by that number, and sewing sheets that meet puts them in another order than sheets
+/// that lie apart. A face with no such sheet there is numbered after those.
+///
+/// `None` where the numbers are the faces' places already, there is not one sewn body, `unbridged`
+/// builds none (no such design was saved), or a body does not say which patch a face is of.
+///
+/// # Errors
+/// Stopped work.
+fn numbers_without_bridging(
+    bodies: &[Body],
+    walls: &[[usize; 2]],
+    unbridged: impl FnOnce() -> Result<(Built, Vec<[usize; 2]>)>,
+) -> Result<Option<Vec<usize>>> {
+    let [body] = bodies else { return Ok(None) };
+    let Some(after) = face_walls(body, walls) else { return Ok(None) };
+    let (before, walls) = match unbridged() {
+        Ok(built) => built,
+        Err(e @ DocError::Kernel(KernelError::Stopped(_))) => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let [before] = before.bodies.as_slice() else { return Ok(None) };
+    let Some(before) = face_walls(before, &walls) else { return Ok(None) };
+    let mut places: BTreeMap<[usize; 2], VecDeque<usize>> = BTreeMap::new();
+    for (place, wall) in before.iter().enumerate() {
+        places.entry(*wall).or_default().push_back(place);
+    }
+    let mut more = before.len()..;
+    let numbers: Option<Vec<usize>> = after.iter().map(|wall| places.get_mut(wall).and_then(VecDeque::pop_front).or_else(|| more.next())).collect();
+    Ok(numbers.filter(|n| n.iter().enumerate().any(|(place, number)| place != *number)))
+}
+
+/// The wall each face of `body`, sewn from patches of `walls`, is of, by its history. `None` where
+/// a face has none, or more than one.
+fn face_walls(body: &Body, walls: &[[usize; 2]]) -> Option<Vec<[usize; 2]>> {
+    let history = body.history()?;
+    let wall = |face: &FaceProv| match face.origins.as_slice() {
+        [FaceOrigin::Face { operand, .. }] => walls.get(*operand).copied(),
+        _ => None,
+    };
+    let of: Option<Vec<[usize; 2]>> = history.faces.iter().map(wall).collect();
+    of.filter(|of| history.operands == walls.len() && of.len() == body.face_count())
 }
 
 /// The surface bodies of `sheets`: one, sewn where they meet, when `sew`; otherwise a body per
 /// sheet, joined to none. Sheets that close up when sewn (a sealed hollow box's six walls) give a
 /// solid, as every sewing does (`surface.stitch`): the same faces, with the side they bound.
 pub fn surface_bodies(sheets: &[Sheet], sew: bool) -> Result<Vec<Body>> {
+    Ok(bodies_and_walls(sheets, sew)?.0)
+}
+
+/// [`surface_bodies`], and the pair of faces each patch they are made of lies between, in order.
+fn bodies_and_walls(sheets: &[Sheet], sew: bool) -> Result<(Vec<Body>, Vec<[usize; 2]>)> {
     let bad = |m: String| DocError::Invalid(format!("midsurface: {m}"));
     let mut patches: Vec<Body> = Vec::with_capacity(sheets.len());
+    let mut walls: Vec<[usize; 2]> = Vec::with_capacity(sheets.len());
     for sheet in sheets.iter().filter(|s| !s.collapsed) {
         if let Some(made) = &sheet.body {
             patches.push(made.clone());
+            walls.push(sheet.faces);
             continue;
         }
         // A polygon has three corners at least; a curved outline may be one arc (a full circle).
@@ -5763,17 +5834,19 @@ pub fn surface_bodies(sheets: &[Sheet], sew: bool) -> Result<Vec<Body>> {
         let regions = if sheet.curved || sheet.holes.is_empty() { vec![region] } else { holes_within(region, sheet.faces)? };
         for r in &regions {
             patches.push(patch_region(&plane, r).map_err(|e| stop_or(e, |e| bad(format!("sheet of faces {:?}: {e}", sheet.faces))))?);
+            walls.push(sheet.faces);
         }
     }
-    match patches.as_slice() {
-        [] => Err(bad("no sheets to make a body of".into())),
-        [_] => Ok(patches),
-        _ if !sew => Ok(patches),
+    let bodies = match patches.as_slice() {
+        [] => return Err(bad("no sheets to make a body of".into())),
+        [_] => patches,
+        _ if !sew => patches,
         many => {
             let refs: Vec<&Body> = many.iter().collect();
-            Ok(vec![stitch(&refs, 0.0).map_err(|e| stop_or(e, |e| bad(format!("sewing the sheets: {e}"))))?])
+            vec![stitch(&refs, 0.0).map_err(|e| stop_or(e, |e| bad(format!("sewing the sheets: {e}"))))?]
         }
-    }
+    };
+    Ok((bodies, walls))
 }
 
 #[cfg(test)]
@@ -10230,12 +10303,21 @@ mod tests {
         };
         let area = |bodies: &[Body]| bodies.iter().map(|b| solidcraft_kernel::measure(b).unwrap().area).sum::<f64>();
         let (_, _, made) = build(60.0);
-        let (bodies, notes) = made.unwrap();
+        let Built { bodies, notes, numbers } = made.unwrap();
+        // Each face keeps the number its wall has without bridging: the plate's left and right, the rib.
+        let mids: Vec<f64> = (0..3)
+            .map(|n| {
+                let at = numbers.as_ref().map_or(Some(n), |m| m.iter().position(|&k| k == n)).unwrap();
+                let of = bodies[0].face_boxes().unwrap()[at];
+                (of.min.x + of.max.x) / 2.0
+            })
+            .collect();
+        assert!(mids.iter().zip([25.0, 75.0, 50.0]).all(|(m, x)| (m - x).abs() < 1e-3), "{mids:?} {numbers:?}");
         assert!((area(&bodies) - (6000.0 + 60.0 * 22.0)).abs() < 1e-6, "{notes:?}");
         assert!(notes.iter().any(|n| n.starts_with("2 root fillet faces") && n.contains("were bridged")), "{notes:?}");
 
         let (part, picks, made) = build(40.0);
-        let (bodies, notes) = made.unwrap();
+        let Built { bodies, notes, .. } = made.unwrap();
         assert!((area(&bodies) - (6000.0 - 7.0 * 40.0 + 18.0 * 40.0)).abs() < 1e-6, "{notes:?}");
         assert!(notes.iter().any(|n| n.starts_with("2 root fillet faces") && n.contains("were not bridged")), "{notes:?}");
         assert!(!notes.iter().any(|n| n.contains("were bridged")), "{notes:?}");
@@ -10247,7 +10329,7 @@ mod tests {
                     assert!(matches!(e, DocError::Kernel(KernelError::Stopped(_))), "{polls}: {e:?}");
                     spent += 1;
                 }
-                (made, stopped) => assert!(!stopped && made.is_ok_and(|(b, n)| b.len() == bodies.len() && n == notes), "{polls}"),
+                (made, stopped) => assert!(!stopped && made.is_ok_and(|b| b.bodies.len() == bodies.len() && b.notes == notes), "{polls}"),
             }
         }
         assert!(spent > 0, "no build was stopped part way");

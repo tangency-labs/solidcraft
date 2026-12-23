@@ -1418,7 +1418,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 ..defaults
             };
             let build = mid::Build { carry_holes: *carry_holes, suppress_holes_below: below };
-            let (bodies, notes) = mid::build_at(&mb.body, &opts, &points, &build, *stitch)?;
+            let mid::Built { bodies, notes, numbers } = mid::build_at(&mb.body, &opts, &points, &build, *stitch)?;
             // The sheets are read in the solid's own frame: a placement the solid has (a body
             // offset) goes with them, as a reduced mesh's does, unless the new body has its own.
             let source_offset = doc.model_body_offset(&mb).copied();
@@ -1428,7 +1428,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     Some(offset) => kernel::transform_matrix(&made, offset)?,
                     None => made,
                 };
-                let made = Traced::step(made, &[&mb.traced()]);
+                let made = match &numbers {
+                    Some(n) => crate::lineage::numbered_rebuilt_as(made, f.id, &n.iter().map(|k| format!("face:{k}")).collect::<Vec<_>>()),
+                    None => Traced::step(made, &[&mb.traced()]),
+                };
                 st.bodies.push(ModelBody::traced_new(name, made, f.id));
             }
             if *remove_original {
