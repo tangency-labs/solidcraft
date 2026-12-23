@@ -294,3 +294,23 @@ fn rounds_that_would_remove_a_piece_of_a_pin_on_a_counterbores_edge_are_refused(
         assert!((volume(&mut s) - before).abs() < 1e-9, "{kind}");
     }
 }
+
+/// #38036: the pin in the counterbore of [`rounds_over_a_counterbore_leave_the_pin_in_it_whole`],
+/// with a low pin on the floor 5 along the wall that the round covers whole. The round that lets
+/// the first pin be would leave a hollow over the second: still refused.
+#[test]
+fn a_round_over_a_counterbore_and_a_low_pin_is_not_built_with_a_hollow() {
+    let build = |low: bool| {
+        let mut s = Session::default();
+        block(&mut s, 0.0, "B");
+        run(&mut s, "solid.cylinder", json!({"radius": 1.0, "height": 9, "base": [10.0, -11.2, 10.0], "axis": [0, 0, 1], "operation": "cut"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 0.4, "height": 3.3, "base": [10.0, -11.2, 9.0], "axis": [0, 0, 1], "operation": "join"}));
+        if low {
+            run(&mut s, "solid.cylinder", json!({"radius": 0.4, "height": 2.1, "base": [15.0, -10.8, 10.0], "axis": [0, 0, 1], "operation": "join"}));
+        }
+        s.execute("solid.fillet", &json!({"edges": [[5, -10, 12]], "radius": R})).ok().map(|_| volume(&mut s))
+    };
+    let whole = build(false).unwrap();
+    // refused, or built as if the low pin were not there: it lies inside the round
+    assert!(build(true).is_none_or(|v| (v - whole).abs() < 1e-5));
+}

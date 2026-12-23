@@ -227,8 +227,9 @@ fn blended_within<O: CarryOnOps>(
 /// though that part of the round lies over the opening and is not kept. So where no face builds, one
 /// whose blend was refused only for pieces of pins that stand clear of the face
 /// ([`CarryOnOps::stands_clear`]) is tried again with them let go: `body` still has them, and only
-/// what the blend adds is joined to it, never the blended body less what is outside
-/// (solidcraft#38036).
+/// what the blend adds is joined to it, never the blended body less what is outside. A pin on the
+/// face that the round then covers a part of, where nothing of the round is kept over it, still
+/// refuses it (solidcraft#38036).
 ///
 /// A face whose blend fails with the face carried on, or that rolls off the other face and
 /// loses the carried face, gives way to the next. `Ok(None)` where no face builds and none

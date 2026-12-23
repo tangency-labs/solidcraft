@@ -49,10 +49,21 @@ thread_local! {
     static PIECES: std::cell::Cell<Option<Pieces>> = const { std::cell::Cell::new(None) };
 }
 
+/// Whether [`noting_pieces`] makes rounds that remove a piece of a boss.
+fn letting_go() -> bool {
+    PIECES.with(|p| {
+        let noting = p.take();
+        let letting_go = noting.as_ref().is_some_and(|n| n.let_go);
+        p.set(noting);
+        letting_go
+    })
+}
+
 /// `blend`, whose rounds are made on a body with a face carried on as a slab ([`super::carry_on`]),
 /// and points along the rim of each boss a round of it would remove a piece of, whose probe by
 /// the middle of its top stays in material. Such a round is refused as ever; with `let_go` it is
-/// made, for the caller to judge.
+/// made, for the caller to judge, and the rims of the bosses it covers a part of are noted too: what it
+/// adds over a boss that stands on the face is not kept either.
 pub(super) fn noting_pieces<R>(let_go: bool, blend: impl FnOnce() -> R) -> (R, Vec<Vec<[f64; 3]>>) {
     /// What was noted before, put back on drop.
     struct Restore(Option<Pieces>);
@@ -173,6 +184,8 @@ pub(super) fn round_over(
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
         Err(_) => return Ok(None),
     };
+    let letting_go = letting_go();
+    let mut bosses: Vec<(Vec<[f64; 3]>, Vec<[f64; 3]>)> = Vec::new();
     let mut watched = Vec::new();
     let mut probes: Vec<[f64; 3]> = Vec::new();
     for island in islands {
@@ -190,6 +203,10 @@ pub(super) fn round_over(
             let rim: Vec<[f64; 3]> = island.rim.iter().map(|p| [p.x, p.y, p.z]).collect();
             std::rc::Rc::new(rim)
         });
+        if let Some(rim) = rim.as_ref().filter(|_| letting_go) {
+            let over = island.over().iter().map(|p| [p.x, p.y, p.z]).collect();
+            bosses.push((rim.to_vec(), over));
+        }
         for (probe, side) in island.around.iter().zip(around) {
             let same = match side {
                 Ok(PointClass::Outside) => kind == BandFeatureKind::Hole,
@@ -237,11 +254,40 @@ pub(super) fn round_over(
             });
         }
     }
+    for (rim, over) in &bosses {
+        if covered(&copy, &plain, over)? {
+            let_go(rim);
+        }
+    }
     // the result installed in one step, and only on the body as it was copied
     if !body.take_from_unchanged(&plain, seen) {
         return Err(Error::ChangedMeanwhile);
     }
     Ok(Some(made))
+}
+
+/// Whether one of `points` outside `before` is in the material of `after`, or that cannot be read.
+fn covered(before: &Body, after: &Body, points: &[[f64; 3]]) -> Result<bool> {
+    let read = |body: &Body| match body.classify_points(points) {
+        Ok(read) => Ok(read),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Err(_) => Ok(Vec::new()),
+    };
+    let (was, now) = (read(before)?, read(after)?);
+    if was.len() != points.len() || now.len() != points.len() {
+        return Ok(true);
+    }
+    for (was, now) in was.into_iter().zip(now) {
+        match (was, now) {
+            (Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })), _)
+            | (_, Err(e @ (Error::Cancelled | Error::OutOfFuel { .. }))) => return Err(e),
+            (Ok(PointClass::Outside), Ok(PointClass::Inside)) | (Err(_), _) | (_, Err(_)) => {
+                return Ok(true);
+            }
+            _ => {}
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
