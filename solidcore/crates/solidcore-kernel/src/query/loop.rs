@@ -910,6 +910,25 @@ impl WindingHull {
         !on_domain_side && self.excludes_by(uv, 0.0)
     }
 
+    /// The hull as a rectangle of `domain`, or `None` where it reaches out of it by more than
+    /// an evaluation's rounding, or has no size in `u` or `v`.
+    pub(crate) fn within(
+        &self,
+        domain: &crate::geom::extent2d::Extent2d,
+    ) -> Option<crate::geom::extent2d::Extent2d> {
+        let clamped = |lo: f64, hi: f64, min: f64, max: f64| {
+            let pad = 1e-6 * (max - min);
+            (lo >= min - pad && hi <= max + pad && hi - lo > 2.0 * pad)
+                .then(|| (lo.max(min), hi.min(max)))
+        };
+        let (u0, u1) = clamped(self.lo.x, self.hi.x, domain.u_min(), domain.u_max())?;
+        let (v0, v1) = clamped(self.lo.y, self.hi.y, domain.v_min(), domain.v_max())?;
+        Some(crate::geom::extent2d::Extent2d::from_points(
+            Point2::new(u0, v0),
+            Point2::new(u1, v1),
+        ))
+    }
+
     /// Whether `uv` lies outside the hull in `u` or `v` by more than `margin` and an
     /// evaluation's rounding (`1e-6` of the hull's size and of the coordinates).
     fn excludes_by(&self, uv: Point2, margin: f64) -> bool {

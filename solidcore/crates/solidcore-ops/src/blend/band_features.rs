@@ -14,10 +14,11 @@
 //! face: in a hole's void, in a boss's material, where no round on the face its rim is on
 //! reaches. The round is made as before; a probe that changed side means the island was lost.
 //!
-//! Only constant rounds without setbacks or edge turns are watched, and only when an island
-//! reaches into a band. Every round that keeps its islands, and every refusal, is as before.
+//! Only rounds of one size along each edge (constant radius, chord length, and
+//! curvature-continuous, solidcraft#36692) without setbacks or edge turns are watched, and only
+//! when an island reaches into a band. Every round that keeps its islands, and every refusal, is as before.
 
-use solidcore::blend::band_islands::{holds_more, islands_in_band};
+use solidcore::blend::band_islands::{chord_radius, holds_more, islands_in_band};
 use solidcore::query::api_queries::face_get_boundary_loops;
 use solidcore::topology::{edge, EdgeId};
 
@@ -34,7 +35,7 @@ pub enum BandFeatureKind {
 }
 
 /// A round of `edges` (indices in `order.edges`, or in `body`'s own list with no order) at
-/// `sizes`, refused where it would lose a hole or a boss inside its bands ([`self`]): `None`
+/// `sizes` (as `kind` reads them: a radius, or a chord's width), refused where it would lose a hole or a boss inside its bands ([`self`]): `None`
 /// when no island reaches into a band, for the caller to blend as before.
 ///
 /// Where one does, each island's probe is classified against the body (a hole's in its void,
@@ -51,6 +52,7 @@ pub enum BandFeatureKind {
 pub(super) fn round_over(
     body: &Body,
     order: Option<&Order>,
+    kind: super::Blend,
     edges: &[usize],
     sizes: &[f64],
     normal: impl FnOnce(&Body, &Order) -> Result<super::Blended>,
@@ -81,7 +83,7 @@ pub(super) fn round_over(
         return Ok(None);
     };
     let one = sizes.len() == 1;
-    let picked: Vec<(EdgeId, f64)> = picks
+    let mut picked: Vec<(EdgeId, f64)> = picks
         .iter()
         .enumerate()
         .map(|(i, &e)| {
@@ -92,6 +94,13 @@ pub(super) fn round_over(
         })
         .collect();
     let islands = crate::session::with_body("blend_band_features", &copy, |k, b| {
+        // the band of a chord's round is its circle's; a curvature-continuous round's rails are
+        // those of the ball of its radius
+        if kind == super::Blend::Chord {
+            for (e, size) in &mut picked {
+                *size = chord_radius(k, b, *e, *size)?;
+            }
+        }
         let found = islands_in_band(k, b, &picked)?;
         Ok((!found.is_empty()).then_some(found))
     });
