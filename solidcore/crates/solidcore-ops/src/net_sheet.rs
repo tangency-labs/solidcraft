@@ -17,6 +17,7 @@ use solidcore::geom::assert_array::labels::{DEGENERATE_FACES, INTERNAL_POLES};
 use solidcore::kernel::Kernel;
 use solidcore::math::{EFF_ZERO_DEG, EFF_ZERO_PARAM};
 use solidcore::nurbs::b_spline_surface::BSplineSurface;
+use solidcore::nurbs::crv_basic::Boundary;
 use solidcore::nurbs::knots::clamped_uniform;
 use solidcore::nurbs::nurbs_crv::knots_fixup_would_move;
 use solidcore::surface::surface::p1::DEGENERATE_TOL_3D;
@@ -24,12 +25,12 @@ use solidcore::surface::surface::Surface as KernelSurface;
 use solidcore::topology::brep::{Finding, KinkedValidity};
 use solidcore::topology::Brep;
 use solidcore_nurbs::net::{record_spline, split_knots, tensor_net, NetFault, SpacingFault};
-use solidcore_record::brep::{Brep as Record, Curve2, Loop, Surface};
+use solidcore_record::brep::{Brep as Record, Loop, Surface};
 
 use crate::body::Body;
 use crate::session::run;
 use crate::surface::sheet_starting;
-use crate::surface_cvs::{kernel_surface, untrimmed, RecordNet};
+use crate::surface_cvs::{kernel_surface, side_in, untrimmed, RecordNet};
 use crate::sweep::coord_ok;
 use crate::Error;
 
@@ -396,20 +397,12 @@ fn record_sides(face: &solidcore_record::brep::Face, knots: &[Vec<f64>; 2]) -> V
             continue;
         };
         for used in edges {
-            let Curve2::Spline { points, .. } = &used.pcurve else {
-                continue;
-            };
-            let on = |k: usize, at: f64| points.iter().all(|p| p.get(k) == Some(&at));
-            let side = if on(0, u0) {
-                Side::UMin
-            } else if on(0, u1) {
-                Side::UMax
-            } else if on(1, v0) {
-                Side::VMin
-            } else if on(1, v1) {
-                Side::VMax
-            } else {
-                continue;
+            let side = match side_in([[u0, u1], [v0, v1]], &used.pcurve) {
+                Some(Boundary::Left) => Side::UMin,
+                Some(Boundary::Right) => Side::UMax,
+                Some(Boundary::Bottom) => Side::VMin,
+                Some(Boundary::Top) => Side::VMax,
+                None => continue,
             };
             out.push((used.edge, side));
         }

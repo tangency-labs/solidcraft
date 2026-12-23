@@ -6,6 +6,7 @@
 //! and so is which control points are one point and move together (a closed surface's seam, a
 //! pole). Ops checks the record and converts.
 
+use solidcore::eval::pcurve::runs_along_side;
 use solidcore::kernel::Kernel;
 use solidcore::nurbs::b_spline_surface::BSplineSurface;
 use solidcore::nurbs::crv_basic::Boundary;
@@ -620,21 +621,22 @@ pub fn face_net(body: &Brep, face: usize) -> Result<Net> {
 }
 
 /// The side of the parameter box `domain` a pcurve lies on: its control points all on
-/// `u = umin` (left), `u = umax` (right), `v = vmin` (bottom) or `v = vmax` (top); `None` for a
-/// pcurve off the sides (or a rational one).
-fn side_in(domain: [[f64; 2]; 2], pcurve: &Curve2) -> Option<Boundary> {
+/// `u = umin` (left), `u = umax` (right), `v = vmin` (bottom) or `v = vmax` (top), each to its
+/// range's rounding ([`runs_along_side`]); `None` for a pcurve off the sides (or a rational
+/// one).
+pub(crate) fn side_in(domain: [[f64; 2]; 2], pcurve: &Curve2) -> Option<Boundary> {
     let Curve2::Spline { points: uv, .. } = pcurve else {
         return None;
     };
+    let [u, v] = domain;
     let [[u0, u1], [v0, v1]] = domain;
-    let on = |k: usize, at: f64| uv.iter().all(|p| p.get(k) == Some(&at));
-    if on(0, u0) {
+    if runs_along_side(uv, 0, u0, u) {
         Some(Boundary::Left)
-    } else if on(0, u1) {
+    } else if runs_along_side(uv, 0, u1, u) {
         Some(Boundary::Right)
-    } else if on(1, v0) {
+    } else if runs_along_side(uv, 1, v0, v) {
         Some(Boundary::Bottom)
-    } else if on(1, v1) {
+    } else if runs_along_side(uv, 1, v1, v) {
         Some(Boundary::Top)
     } else {
         None
@@ -2055,8 +2057,7 @@ pub(crate) fn kernel_surface(u: &[f64], v: &[f64], net: RecordNet<'_>) -> Result
 /// The knots `(u, v)` and net of the one face of `sheet`, when it is untrimmed: one face on a
 /// B-spline surface, polynomial or rational (no separate NURBS form), its domain the surface's
 /// natural box, one loop, and every use's pcurve on a side of that box (a spline pcurve whose
-/// control points all share the side's u or v: by their convex hull, the whole pcurve lies on
-/// it).
+/// control points all share the side's u or v, to rounding: [`side_in`]).
 ///
 /// # Errors
 /// [`Error::Argument`] for a record of more or fewer faces or another surface;
@@ -2113,14 +2114,11 @@ fn untrimmed_face(face: &Face) -> Result<((&[f64], &[f64]), RecordNet<'_>)> {
     let [Loop::Edges { edges }] = face.loops.as_slice() else {
         return trimmed;
     };
-    for used in edges {
-        let Curve2::Spline { points: uv, .. } = &used.pcurve else {
-            return trimmed;
-        };
-        let side = |k: usize, at: f64| uv.iter().all(|p| p.get(k) == Some(&at));
-        if !(side(0, u0) || side(0, u1) || side(1, v0) || side(1, v1)) {
-            return trimmed;
-        }
+    if edges
+        .iter()
+        .any(|used| side_in(face.domain, &used.pcurve).is_none())
+    {
+        return trimmed;
     }
     Ok(((u_knots, v_knots), net))
 }
@@ -2528,6 +2526,38 @@ mod tests {
             control_net(&smaller),
             Err(Error::Unsupported("a trimmed face"))
         );
+    }
+
+    /// The sheet's side at u = 0 moved off it by `by` at its last control point.
+    fn off_the_side(by: f64) -> Brep {
+        let mut s = sheet();
+        let Loop::Edges { edges } = &mut s.faces[0].loops[0] else {
+            panic!("the sheet has one edge loop");
+        };
+        let points = edges
+            .iter_mut()
+            .find_map(|used| match &mut used.pcurve {
+                Curve2::Spline { points, .. } if points.iter().all(|p| p[0] == 0.0) => Some(points),
+                _ => None,
+            })
+            .expect("a use on u = 0");
+        points.last_mut().expect("a pcurve has points")[0] = by;
+        s
+    }
+
+    /// The box is [0, 1] each way, whose rounding is 10⁻⁹ (1 + 1) = 2 x 10⁻⁹: a pcurve that
+    /// ends 2.6 x 10⁻²⁰ or one unit in the last place off its side is on it, and one that ends
+    /// 10⁻⁶ off it, 500 times the rounding, is a trim.
+    #[test]
+    fn a_side_off_by_rounding_is_no_trim_and_a_side_off_by_more_is() {
+        for by in [2.6e-20, f64::EPSILON] {
+            let s = off_the_side(by);
+            assert!(!face_surface_net(&s, 0, 1000).unwrap().trimmed, "{by}");
+            assert_eq!(control_net(&s), control_net(&sheet()), "{by}");
+        }
+        let s = off_the_side(1e-6);
+        assert!(face_surface_net(&s, 0, 1000).unwrap().trimmed);
+        assert_eq!(control_net(&s), Err(Error::Unsupported("a trimmed face")));
     }
 
     /// A ruled sheet between two cubic Béziers reads as a 4 by 2 net (or 2 by 4: the kernel

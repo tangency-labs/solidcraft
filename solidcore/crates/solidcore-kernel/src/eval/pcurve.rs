@@ -697,6 +697,18 @@ fn box_pad(r: [f64; 2]) -> f64 {
     1e-9 * (1.0 + (r[1] - r[0]).abs())
 }
 
+/// Whether every one of `points` (a pcurve's control points) has its parameter `k` (0 for u, 1
+/// for v) at `at`, an end of the parameter range `range`, to that range's rounding ([`box_pad`]):
+/// by their convex hull the whole pcurve then runs along that side of the box. A pcurve made by
+/// projecting an edge onto its surface ends a rounding off the side (10⁻²⁰, or a unit in the
+/// last place), which is no trim.
+pub fn runs_along_side(points: &[[f64; 2]], k: usize, at: f64, range: [f64; 2]) -> bool {
+    let pad = box_pad(range);
+    points
+        .iter()
+        .all(|p| p.get(k).is_some_and(|x| (x - at).abs() <= pad))
+}
+
 /// A clamped patch's natural parameter box, u then v: its knots' ends, each end knot repeated
 /// as often as its degree needs, so that the boundary is a copy of a control row.
 fn patch_box(nl: &NlSurface) -> Option<[[f64; 2]; 2]> {

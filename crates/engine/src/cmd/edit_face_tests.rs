@@ -448,3 +448,68 @@ fn form_mode_keeps_the_edit_face_through_a_whole_cage_scale_and_its_undo() {
     let v = volume(&s, "Can");
     assert!((v - cylinder).abs() <= 1e-6 * cylinder, "{v} {cylinder}");
 }
+
+/// `Off`, the 2 mm offset of the sheet `Skin` lofted from the cubic at z = 0 to a sketch at
+/// z = 30 with the control points `upper`.
+fn offset_skin(s: &mut Session, upper: Value) {
+    let a = cubic(s, "XY", "S1");
+    run(s, "construct.plane.offset", json!({"base": "XY", "offset": 30, "name": "Up"}));
+    run(s, "sketch.create", json!({"plane": "Up", "name": "S2"}));
+    let b = run(s, "sketch.spline.control_point", json!({"points": upper}))["curves"][0].clone();
+    run(s, "sketch.finish", json!({}));
+    run(s, "surface.loft", json!({"sections": [{"sketch": "S1", "curves": [a]}, {"sketch": "S2", "curves": [b]}], "body_name": "Skin"}));
+    run(s, "surface.offset", json!({"body": "Skin", "faces": [[0, 0, 0]], "distance": 2, "body_name": "Off"}));
+}
+
+/// `Off`'s net and whether its face reads as trimmed.
+fn off_net(s: &mut Session) -> (Vec<Vec<[f64; 3]>>, Value) {
+    let r = run(s, "model.control_net", json!({"body": "Off", "face": {"index": 0}}));
+    let rows = serde_json::from_value(r["control_points"].clone()).unwrap_or_else(|e| panic!("{e}: {r}"));
+    (rows, r["trimmed"].clone())
+}
+
+/// An edit that holds all four sides trims nothing, so the face is still its surface's whole box:
+/// it takes a second edit, whose net is the first's with that one point displaced, and Rebuild
+/// Surface. A cubic net of 8 spans each way has 8 + 3 = 11 points each way. The rebuild's
+/// tolerance, 1 mm, is over twice the most the 1 mm edit lifts the surface: a cubic basis
+/// function is at most 2/3, so (2/3)^2 < 0.45 mm.
+#[test]
+fn an_edited_offset_takes_a_second_edit_and_a_rebuild() {
+    let mut s = Session::default();
+    offset_skin(&mut s, json!([[0, 5], [10, -3], [20, 7], [30, 0]]));
+    let face = json!({"name": "F5:inner(F4:face:0)"});
+    let locks = json!({"u_min": "g0", "u_max": "g0", "v_min": "g0", "v_max": "g0"});
+    let by = [0.0, 1.0, 0.0];
+    let edit = |at: [usize; 2]| json!({"body": "Off", "face": face, "moves": [{"at": at, "by": by}], "locks": locks});
+
+    run(&mut s, "surface.edit_face", edit([41, 17]));
+    let (first, trimmed) = off_net(&mut s);
+    assert_eq!(trimmed, json!(false), "after the first edit");
+
+    run(&mut s, "surface.edit_face", edit([20, 17]));
+    let (second, trimmed) = off_net(&mut s);
+    assert_eq!(trimmed, json!(false), "after the second edit");
+    assert_eq!(second.len(), first.len());
+    for (i, (now, was)) in second.iter().zip(&first).enumerate() {
+        assert_eq!(now.len(), was.len());
+        for (j, (&p, &q)) in now.iter().zip(was).enumerate() {
+            let want = if (i, j) == (20, 17) { moved(by, q) } else { q };
+            assert!(near(p, want), "point ({i}, {j}): {p:?}, want {want:?}");
+        }
+    }
+
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "surface.rebuild", json!({"body": "Off", "faces": [face], "degree": {"u": 3, "v": 3}, "spans": {"u": 8, "v": 8}, "tolerance": 1}));
+    let (rebuilt, trimmed) = off_net(&mut s);
+    assert_eq!(trimmed, json!(false), "after the rebuild");
+    assert_eq!((rebuilt.len(), rebuilt[0].len()), (11, 11));
+}
+
+/// The offset of a loft between two equal cubics, whose pcurves come a rounding off the box's
+/// sides as it is made: nothing trims it.
+#[test]
+fn an_offset_whose_pcurves_are_a_rounding_off_its_sides_is_not_trimmed() {
+    let mut s = Session::default();
+    offset_skin(&mut s, json!([[0, 0], [10, 10], [20, -10], [30, 0]]));
+    assert_eq!(off_net(&mut s).1, json!(false));
+}
