@@ -2057,13 +2057,13 @@ pub fn offset_faces_joined(body: &Body, picked: &[usize], distance: f64, toleran
     for faces in &components {
         let joined = if faces.len() > 1 { imp::offset_sheet_joined(r, faces, distance) } else { Ok(imp::Joined::Smooth) };
         // the joined sheet as a body with its history over `body`
-        let joined = joined.and_then(|joined| match joined {
+        let joined = joined.map(|joined| match joined {
             imp::Joined::Made(joined, provenance) => {
                 let h = provenance.map(|faces| record_history(joined.record(), 1, faces, |_, between, faces| record::meeting(between, faces)));
-                Ok(Ok(joined.with_checked_history(h, &record::counts(&[body]))))
+                Ok(joined.with_checked_history(h, &record::counts(&[body])))
             }
-            imp::Joined::Smooth => Ok(Err(None)),
-            imp::Joined::Apart(note) => Ok(Err(Some(note))),
+            imp::Joined::Smooth => Err(None),
+            imp::Joined::Apart(note) => Err(Some(note)),
         });
         let note = match joined {
             Ok(Ok(sheet)) => {
