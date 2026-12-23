@@ -329,7 +329,7 @@ mod tests {
             let d45 = 12.0 / 2f64.sqrt();
             let faces = [face_at(&c, Vec3::new(x + d45, y + d45, 12.0)), face_at(&c, Vec3::new(x, y, 25.0))];
             for d in [3.0, -7.0] {
-                let (out, kept_apart) = offset_surface_with(&c, &faces, d, 0.01, OffsetCorners::Extended).unwrap();
+                let (out, kept_apart) = offset_surface_with(&c, &faces, d, 0.01, OffsetCorners::Extended, OffsetRecord::Net).unwrap();
                 assert!(kept_apart.is_empty(), "({x}, {y}) by {d}: {kept_apart:?}");
                 let (r, h) = (12.0 + d, 25.0 + d);
                 let want = std::f64::consts::PI * r * (2.0 * h + r);
@@ -390,7 +390,7 @@ mod tests {
             let part = crate::boolean(&cylinder(o, axis, outer, h).unwrap(), &tool, crate::BoolOp::Cut).unwrap().unwrap();
             let faces = [face_at(&part, o + Vec3::Z * hole + axis * (h / 2.0)), face_at(&part, o + Vec3::Z * 13.0 + axis * h)];
             for d in [2.0, -2.0] {
-                let (out, kept_apart) = offset_surface_with(&part, &faces, d, 0.01, OffsetCorners::Extended).unwrap();
+                let (out, kept_apart) = offset_surface_with(&part, &faces, d, 0.01, OffsetCorners::Extended, OffsetRecord::Net).unwrap();
                 assert!(kept_apart.is_empty(), "{o:?} by {d}: {kept_apart:?}");
                 let r = hole - d;
                 let want = std::f64::consts::PI * (2.0 * r * (h + d) + outer * outer - r * r);
