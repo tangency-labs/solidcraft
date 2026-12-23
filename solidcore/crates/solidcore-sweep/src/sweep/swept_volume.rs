@@ -44,6 +44,7 @@ pub mod one_sided;
 pub mod planar;
 pub mod shadow;
 pub mod traced;
+pub mod turned;
 
 use crate::eval::geometry::{Curve, Frame, Surface};
 use crate::math::det;
