@@ -552,7 +552,7 @@ enum SymmetryPick {
     Line,
     /// A circle or an arc: mirrored only.
     Round,
-    /// The sketch's own `x` / `y` axis: the symmetry line only.
+    /// The sketch's own `x` / `y` axis, or an origin axis `{axis}`: what the others mirror about only.
     Axis,
     /// A curve Symmetry doesn't mirror (a spline, an ellipse, a conic): no role.
     Other,
@@ -565,6 +565,10 @@ fn symmetry_pick<'a>(pick: &Value, sketch: Option<&Sketch>, other: &dyn Fn(u64) 
     use crate::sketch::CurveKind;
     if pick.get("vertex").is_some() || (pick.get("sketch").is_some() && pick.get("point").is_some()) {
         return SymmetryPick::Point;
+    }
+    // An origin axis the command projects first (#24314).
+    if pick.get("axis").is_some() {
+        return SymmetryPick::Axis;
     }
     let of_curve = |curve: &crate::sketch::Curve| match curve.kind {
         CurveKind::Line { .. } => SymmetryPick::Line,
