@@ -336,7 +336,7 @@ mod weld_tests {
             assert!(butt.validate().is_err());
         }
         let mut fillet = settings.clone();
-        fillet.picks.insert("backing".into(), vec![face]);
+        fillet.picks.insert("backing".into(), vec![face.clone()]);
         fillet.root = "backing_permanent".into();
         assert!(fillet.validate().is_err());
         for typ in crate::weld::TYPES {
@@ -344,6 +344,13 @@ mod weld_tests {
             settings.weld_type = (*typ).into();
             for key in crate::weld::SIZE_KEYS {
                 settings.size = [((*key).into(), 1.)].into_iter().collect();
+                settings.picks.remove("line");
+                // a spot's count and inset are for a row along an edge (W48), with its other size
+                if *typ == "spot" && matches!(*key, "n" | "o") {
+                    let edge = crate::weld::WeldPick { edge: Some([0., -8., 60.]), face: None, ..face.clone() };
+                    settings.picks.insert("line".into(), vec![edge]);
+                    settings.size.insert(if *key == "n" { "o" } else { "e" }.into(), 2.);
+                }
                 if *typ == "butt" {
                     settings.penetration = if *key == "s" { "partial" } else { "full" }.into();
                     // t is a floating groove's thickness: on a butt weld with a path only
@@ -1877,6 +1884,8 @@ fn a_cut_that_takes_a_whole_body_away_says_so() {
     let pattern = doc
         .add_feature(
             FeatureKind::Pattern {
+                faces: Vec::new(),
+                faces_body: None,
                 body_name_template: None,
                 body_name_start: None,
                 features: vec![FeatureId(mirror)],
@@ -3013,6 +3022,7 @@ fn a_fillet_that_cannot_keep_its_edges_rolls_past_and_says_so() {
                     tangent_chain: true,
                     edge_radii: Vec::new(),
                     overflow,
+                    saved_radii: Vec::new(),
                 },
                 None,
             )
@@ -3035,6 +3045,93 @@ fn a_fillet_that_cannot_keep_its_edges_rolls_past_and_says_so() {
     assert_eq!(fell_back, rolled, "the fallback is the roll_past body");
 }
 
+/// The same for a chamfer keeping its edges (#36390), in its own words.
+#[test]
+fn a_chamfer_that_cannot_keep_its_edges_cuts_past_and_says_so() {
+    let chamfer = |overflow| {
+        let (mut doc, _) = plate_doc();
+        let kind = FeatureKind::Chamfer {
+            edges: vec![Position(Vec3::new(0.0, 0.0, 10.0))],
+            distance: "3".into(),
+            distance2: None,
+            angle: None,
+            flip: false,
+            body: None,
+            tangent_chain: true,
+            measure: crate::ChamferMeasure::NEW,
+            corner: crate::ChamferCorner::Mitre,
+            overflow,
+        };
+        let id = doc.add_feature(kind, None).unwrap();
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        no_errors(&m);
+        let warning = m.result(id).and_then(|r| r.warning.clone());
+        let record = m.state().bodies.first().map(|b| b.body.try_record().unwrap().clone()).unwrap();
+        (warning, record)
+    };
+    let (past_warning, past) = chamfer(crate::FilletOverflow::RollPast);
+    assert_eq!(past_warning, None);
+    crate::eval::KEEP_EDGES_FAIL.with(|f| f.set(true));
+    let (fell_back_warning, fell_back) = chamfer(crate::FilletOverflow::KeepEdges);
+    crate::eval::KEEP_EDGES_FAIL.with(|f| f.set(false));
+    assert_eq!(fell_back_warning.as_deref(), Some(crate::eval::KEEP_EDGES_CHAMFER_CUT_PAST));
+    assert_eq!(fell_back, past, "the fallback is the roll_past body");
+}
+
+/// So does one over two bodies, blended side by side, that fails keeping the edge: both are then
+/// cut as `roll_past` cuts them. Both fail here, because this thread may blend either of them, and
+/// one that built on it would count as an edge kept.
+#[test]
+fn a_chamfer_over_two_bodies_that_cannot_keep_an_edge_cuts_past_and_says_so() {
+    let chamfer = |overflow| {
+        let mut doc = Document::new("two");
+        for (x, name) in [(0.0, "A"), (40.0, "B")] {
+            let id = doc
+                .add_feature(
+                    FeatureKind::Box {
+                        corner: crate::point_expr(Vec3::new(x, 0.0, 0.0)),
+                        length: "20".into(),
+                        width: "20".into(),
+                        height: "20".into(),
+                        operation: Operation::NewBody,
+                        centred: false,
+                        turn: None,
+                    },
+                    None,
+                )
+                .unwrap();
+            doc.feature_mut(id).unwrap().body_names = vec![format!("{} {name}", crate::eval::KEEP_EDGES_FAIL_BODY)];
+        }
+        let kind = FeatureKind::Chamfer {
+            edges: vec![Position(Vec3::new(10.0, 0.0, 20.0)), Position(Vec3::new(50.0, 0.0, 20.0))],
+            distance: "3".into(),
+            distance2: None,
+            angle: None,
+            flip: false,
+            body: None,
+            tangent_chain: false,
+            measure: crate::ChamferMeasure::NEW,
+            corner: crate::ChamferCorner::Mitre,
+            overflow,
+        };
+        let id = doc.add_feature(kind, None).unwrap();
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        no_errors(&m);
+        let warning = m.result(id).and_then(|r| r.warning.clone());
+        let records: Vec<_> = m.state().bodies.iter().map(|b| b.body.try_record().unwrap().clone()).collect();
+        (warning, records)
+    };
+    let (past_warning, past) = chamfer(crate::FilletOverflow::RollPast);
+    let (warning, bodies) = chamfer(crate::FilletOverflow::KeepEdges);
+    let warning = warning.unwrap_or_default();
+    assert!(warning.contains(crate::eval::KEEP_EDGES_CHAMFER_CUT_PAST), "{warning}");
+    assert!(!past_warning.unwrap_or_default().contains(crate::eval::KEEP_EDGES_CHAMFER_CUT_PAST));
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(bodies, past, "both bodies as `roll_past` cuts them");
+}
+
 #[test]
 fn box_fillet_cut_timeline() {
     let (mut doc, _) = plate_doc();
@@ -3052,6 +3149,7 @@ fn box_fillet_cut_timeline() {
             tangent_chain: true,
             edge_radii: Vec::new(),
             overflow: crate::FilletOverflow::RollPast,
+            saved_radii: Vec::new(),
         },
         None,
     )
@@ -3155,6 +3253,7 @@ fn errors_are_reported_not_fatal() {
             tangent_chain: true,
             edge_radii: Vec::new(),
             overflow: crate::FilletOverflow::RollPast,
+            saved_radii: Vec::new(),
         },
         None,
     )
@@ -3211,7 +3310,7 @@ fn a_body_reads_the_material_its_mass_is_computed_with() {
     let usable = [("Walnut", 0.65), ("Mote", f64::MIN_POSITIVE), ("Limit", MAX_DENSITY)];
     let unusable = [("Broken", -3.0), ("Weightless", 0.0), ("Beyond", MAX_DENSITY.next_up())];
     for (name, density) in usable.into_iter().chain(unusable) {
-        doc.user_materials.push(UserMaterial { name: name.into(), density, appearance: None, physical_card: None });
+        doc.user_materials.push(UserMaterial { name: name.into(), density, appearance: None, physical_card: None, origin: None });
     }
     // (body, its assignment as stored, the material it reads and weighs, that material's density)
     let cases = [
@@ -3330,6 +3429,8 @@ fn copy_lineage_resolves_seed_material_and_respects_overrides() {
     let pat_id = doc
         .add_feature(
             FeatureKind::Pattern {
+                faces: Vec::new(),
+                faces_body: None,
                 body_name_template: None,
                 body_name_start: None,
                 features: Vec::new(),
@@ -3417,6 +3518,8 @@ fn copy_lineage_resolves_seed_material_and_respects_overrides() {
     let join_id = doc
         .add_feature(
             FeatureKind::Pattern {
+                faces: Vec::new(),
+                faces_body: None,
                 body_name_template: None,
                 body_name_start: None,
                 features: Vec::new(),
@@ -3505,6 +3608,73 @@ fn copy_lineage_resolves_seed_material_and_respects_overrides() {
     assert_eq!(doc.body_material("AB_mir"), DEFAULT_MATERIAL);
 }
 
+/// #12982: a design material and a look copied from a library keep their receipts through a save
+/// and a reopen, and a design without receipts saves no `origin` key at all.
+#[test]
+fn library_receipts_save_and_read_back_exactly() {
+    use crate::appearance::Look;
+    use crate::library_origin::LibraryOrigin;
+    let hex = |c: char| c.to_string().repeat(64);
+    let mut doc = Document::new("receipts");
+    doc.user_materials.push(UserMaterial { name: "Plain".into(), density: 1.0, origin: None, appearance: None, physical_card: None });
+    assert!(!doc.to_json().contains("\"origin\""), "a design without receipts saves none");
+    let origin = LibraryOrigin::new("user.shop/material-s355", &hex('a'), &hex('b')).unwrap();
+    doc.user_materials.push(UserMaterial { name: "Copied".into(), density: 7.85, origin: Some(origin), appearance: None, physical_card: None });
+    let receipt = LibraryOrigin::new("user.shop/appearance-oak", &hex('c'), &hex('d'));
+    let look = Look { origin: receipt, ..Look::custom([180, 120, 70], 1.0) };
+    doc.appearances.bodies.insert("Body1".into(), look.clone());
+    let back = Document::from_json(&doc.to_json()).unwrap();
+    assert_eq!(back.user_materials, doc.user_materials);
+    assert_eq!(back.appearances.bodies.get("Body1"), Some(&look));
+    let entry = back.user_materials.get(1).and_then(|m| m.origin.as_ref()).map(LibraryOrigin::entry);
+    assert_eq!(entry, Some("user.shop/material-s355"));
+    // A look given by its values finds the copy; the copy's receipt is not found in a plain look.
+    assert!(look.matches(&Look::custom([180, 120, 70], 1.0)));
+    assert!(!Look::custom([180, 120, 70], 1.0).matches(&look));
+}
+
+/// #12982: a receipt a file holds in a shape no receipt has (the wrong length or case of a hash, an
+/// entry of another library, a 10 KB id, a missing or unknown key) never stops the design from
+/// opening and is never trusted: it reads as damaged and the next save leaves it out.
+#[test]
+fn a_damaged_library_receipt_reads_as_damaged_and_is_not_saved() {
+    let hex = "a".repeat(64);
+    let good = serde_json::json!({"library": "user.shop", "entry": "user.shop/material-s355", "revision": hex, "values": hex});
+    let mut damaged = vec![serde_json::json!("a receipt"), serde_json::json!({"library": "user.shop"}), serde_json::json!(7)];
+    let changes = [
+        ("revision", serde_json::json!("a".repeat(63))),
+        ("values", serde_json::json!("A".repeat(64))),
+        ("entry", serde_json::json!("user.other/material-s355")),
+        ("library", serde_json::json!("x".repeat(10_000))),
+        ("entry", serde_json::json!(format!("user.shop/{}", "y".repeat(10_000)))),
+        ("values", serde_json::json!(5)),
+        ("extra", serde_json::json!(true)),
+    ];
+    for (key, value) in changes {
+        let mut origin = good.clone();
+        origin[key] = value;
+        damaged.push(origin);
+    }
+    let mut doc = Document::new("damaged");
+    doc.user_materials.push(UserMaterial { name: "Copied".into(), density: 1.0, origin: None, appearance: None, physical_card: None });
+    doc.appearances.bodies.insert("Body1".into(), crate::appearance::Look::custom([1, 2, 3], 1.0));
+    let saved: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
+    for origin in damaged {
+        let mut file = saved.clone();
+        file["user_materials"][0]["origin"] = origin.clone();
+        file["appearances"]["bodies"]["Body1"]["origin"] = origin.clone();
+        let read = Document::from_json(&file.to_string()).unwrap_or_else(|e| panic!("{origin}: {e}"));
+        let material = read.user_materials.first().and_then(|m| m.origin.as_ref());
+        let look = read.appearances.bodies.get("Body1").and_then(|l| l.origin.as_ref());
+        assert!(material.is_some_and(|o| o.is_damaged()) && look.is_some_and(|o| o.is_damaged()), "{origin}");
+        assert!(!read.to_json().contains("\"origin\""), "{origin}: a damaged receipt is not saved");
+    }
+    let mut file = saved;
+    file["user_materials"][0]["origin"] = good;
+    let read = Document::from_json(&file.to_string()).unwrap();
+    assert!(read.user_materials[0].origin.as_ref().is_some_and(|o| !o.is_damaged()), "the well-formed receipt reads");
+}
+
 #[test]
 fn propagate_copy_appearances_follows_seed_changes_and_preserves_overrides() {
     use crate::appearance::Look;
@@ -3518,6 +3688,8 @@ fn propagate_copy_appearances_follows_seed_changes_and_preserves_overrides() {
     let pat_id = doc
         .add_feature(
             FeatureKind::Pattern {
+                faces: Vec::new(),
+                faces_body: None,
                 features: Vec::new(),
                 pattern: PatternKind::Rectangular {
                     dir1: Dir(Vec3::X),
@@ -3786,6 +3958,8 @@ fn copies_of_a_join_that_lands_apart_say_the_body_is_in_pieces() {
         placements: Vec::new(),
     };
     let pattern = |tab: u64, along: Vec3, spacing: f64| FeatureKind::Pattern {
+        faces: Vec::new(),
+        faces_body: None,
         body_name_template: None,
         body_name_start: None,
         features: vec![FeatureId(tab)],
@@ -4045,6 +4219,38 @@ fn feature_inserted_at_a_marker_inside_a_timeline_folder_joins_it() {
     assert_eq!(doc.marker, Some(2));
     assert!(non_contiguous_timeline_group(&doc.features, &doc.timeline_groups).is_none());
     assert!(Document::from_json(&doc.to_json()).is_ok(), "the inserted feature must leave a reopenable design");
+}
+
+/// Folder 1 holds feature 10 and folders 2 (20) and 3 (30); folder 4 (40) stands alone, 5 and 6 are
+/// each other's parent and 7's parent is missing.
+#[test]
+fn the_common_timeline_folder_is_the_innermost_that_holds_everything() {
+    let id = ObjectId::numbered;
+    let folder =
+        |n: u64, parent: Option<u64>| TimelineGroup { id: id(n), name: "f".into(), parent: parent.map(id), features: vec![n * 10], joints: vec![] };
+    let groups =
+        [folder(1, None), folder(2, Some(1)), folder(3, Some(1)), folder(4, None), folder(5, Some(6)), folder(6, Some(5)), folder(7, Some(99))];
+    for (features, inner, expected) in [
+        (vec![20], vec![], Some(2)),
+        (vec![20, 30], vec![], Some(1)),
+        (vec![10, 20, 30], vec![], Some(1)),
+        (vec![], vec![2], Some(1)),
+        (vec![], vec![2, 3], Some(1)),
+        (vec![20], vec![2], Some(1)),
+        (vec![20, 40], vec![], None),
+        (vec![20, 99], vec![], None),
+        (vec![20], vec![4], None),
+        (vec![], vec![1], None),
+        (vec![], vec![], None),
+        (vec![50], vec![], None),
+        (vec![20, 50], vec![], None),
+        (vec![70], vec![], Some(7)),
+        (vec![70, 20], vec![], None),
+        (vec![], vec![7], None),
+    ] {
+        let inner: Vec<ObjectId> = inner.into_iter().map(id).collect();
+        assert_eq!(common_timeline_group(&groups, &features, &inner), expected.map(id), "{features:?} {inner:?}");
+    }
 }
 
 /// #9373: a timeline folder that names a feature or joint the design doesn't have, or a feature
@@ -5056,6 +5262,7 @@ fn fillet_setbacks_default_to_none_and_round_trip() {
         tangent_chain: true,
         edge_radii: Vec::new(),
         overflow: crate::FilletOverflow::RollPast,
+        saved_radii: Vec::new(),
     };
     let back: FeatureKind = serde_json::from_value(serde_json::to_value(&set).unwrap()).unwrap();
     assert_eq!(back, set);
@@ -5154,6 +5361,7 @@ fn fillet_edge_radii_default_to_none_round_trip_and_are_checked() {
         tangent_chain,
         edge_radii: radii.iter().map(|r| (*r).into()).collect(),
         overflow: crate::FilletOverflow::RollPast,
+        saved_radii: Vec::new(),
     };
     let each = fillet(&["1", "2 mm"], false, Default::default());
     let mut doc = Document::new("edge radii");
@@ -6635,6 +6843,7 @@ fn capture_position_walk_and_parameter_references_cover_moves_and_joints() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     });
 
     let mut kind = FeatureKind::CapturePosition {
@@ -7017,6 +7226,7 @@ fn capture_position_world_space_nested_path_rotation_and_adjust_base() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     });
     let rot90 = rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, std::f64::consts::FRAC_PI_2);
     rot_doc
@@ -7347,6 +7557,7 @@ fn capture_position_is_current_saved_adopt_and_adopt_solved_sketches() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     });
 
     let plane_a = doc
@@ -7849,6 +8060,8 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
     let pattern_pre = doc
         .add_feature(
             FeatureKind::Pattern {
+                faces: Vec::new(),
+                faces_body: None,
                 body_name_template: None,
                 body_name_start: None,
                 features: Vec::new(),
@@ -7973,6 +8186,7 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     });
     // Pre-capture feature in timeline (at index before CaptureJ) reading BodyJ's position via ConstructionPlane.
     let plane_j_pre = doc
@@ -8061,6 +8275,7 @@ fn capture_position_hostile_format_decode_bounds_rejected() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     });
     doc.add_feature(
         FeatureKind::CapturePosition {
@@ -8436,7 +8651,9 @@ fn painted_with_faces_matches_per_body_appearance_resolution() {
     // Body 0: explicit body look + two overrides on face 0 (later wins) + one on face 1.
     doc.appearances.bodies.insert(name0.clone(), Look::custom([10, 20, 30], 0.8));
     // Component A (owns body 1): named component look.
-    doc.appearances.components.insert(comp_a, Look { name: "Aluminum - Satin".into(), color: [180, 185, 190], opacity: 1.0, pbr: None });
+    doc.appearances
+        .components
+        .insert(comp_a, Look { name: "Aluminum - Satin".into(), color: [180, 185, 190], opacity: 1.0, pbr: None, origin: None });
     // Body 2 (in comp_b): physical material fallback.
     doc.materials.insert(name2.clone(), "Copper".into());
 
@@ -9418,6 +9635,8 @@ pub(crate) mod copy_lineage {
 
     fn pattern(bodies: Vec<BodyName>, join: bool, components: Vec<u64>) -> FeatureKind {
         FeatureKind::Pattern {
+            faces: Vec::new(),
+            faces_body: None,
             body_name_template: None,
             body_name_start: None,
             features: Vec::new(),
@@ -9786,6 +10005,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
                 tangent_chain: false,
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
+                saved_radii: Vec::new(),
             },
             Some("Round"),
         )
@@ -9827,10 +10047,13 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
     let (mut doc, sk_id) = make_tub();
     doc.add_feature(
         FeatureKind::Rib {
+            new_body: false,
             sketch: crate::SketchId(sk_id),
             curves: vec!["l1".into()],
             thickness: "2 mm".into(),
             depth: None,
+            draft: None,
+            pull: None,
             flip: false,
             web: false,
             normal: true,
@@ -9882,10 +10105,13 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
     doc_legacy
         .add_feature(
             FeatureKind::Rib {
+                new_body: false,
                 sketch: crate::SketchId(sk_legacy),
                 curves: vec!["l1".into()],
                 thickness: "2 mm".into(),
                 depth: None,
+                draft: None,
+                pull: None,
                 flip: false,
                 web: false,
                 normal: true,
@@ -9914,10 +10140,13 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
     doc_web
         .add_feature(
             FeatureKind::Rib {
+                new_body: false,
                 sketch: crate::SketchId(sk_web),
                 curves: vec!["l1".into(), "l2".into()],
                 thickness: "2 mm".into(),
                 depth: None,
+                draft: None,
+                pull: None,
                 flip: false,
                 web: true,
                 normal: true,
@@ -9943,10 +10172,13 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
     doc_depth
         .add_feature(
             FeatureKind::Rib {
+                new_body: false,
                 sketch: crate::SketchId(sk_depth),
                 curves: vec!["l1".into()],
                 thickness: "2 mm".into(),
                 depth: Some("5 mm".into()),
+                draft: None,
+                pull: None,
                 flip: false,
                 web: false,
                 normal: true,
@@ -10300,6 +10532,8 @@ fn knife_chamfer_doc(d: f64, measure: crate::ChamferMeasure) -> Document {
             body: None,
             tangent_chain: true,
             measure,
+            corner: crate::ChamferCorner::Mitre,
+            overflow: crate::FilletOverflow::NEW_CHAMFER,
         },
         None,
     )
@@ -10365,5 +10599,43 @@ fn a_knife_chamfer_saved_before_rebuilds_by_the_ball() {
         } else {
             assert!(m.results[2].error.is_some(), "d {d}: along the faces built past the wall's end");
         }
+    }
+}
+
+/// When the exact solve behind the copied-edge check fails, the mirrored chamfer is still blended,
+/// with a warning. The 40 x 20 x 10 box lies evenly about the mirror plane, so the copy lands on
+/// its opposite top edge. Volume: 8000, less two 40 mm chamfers of 1 x 1 / 2 section (20 each).
+#[test]
+fn a_mirrored_chamfer_whose_edge_check_fails_is_blended_and_warns() {
+    let mut doc = Document::new("unchecked copy");
+    let add = |doc: &mut Document, name: &str, json: serde_json::Value| doc.add_feature(serde_json::from_value(json).unwrap(), Some(name)).unwrap();
+    add(
+        &mut doc,
+        "Block",
+        serde_json::json!({"type": "box", "corner": ["0", "-10", "0"], "length": "40", "width": "20", "height": "10", "operation": "new_body"}),
+    );
+    let lip = add(&mut doc, "Lip", serde_json::json!({"type": "chamfer", "edges": [[20.0, -10.0, 10.0]], "distance": "1"}));
+    let mirror = doc
+        .add_feature(
+            FeatureKind::Mirror {
+                features: vec![FeatureId(lip)],
+                plane: PlaneRef::Origin { name: "XZ".into() },
+                bodies: Vec::new(),
+                combine: false,
+                placements: Vec::new(),
+            },
+            Some("Mirrored"),
+        )
+        .unwrap();
+    for fails in [false, true] {
+        crate::eval::FAIL_PATTERN_EDGE_SOLVES.with(|f| f.set(fails));
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        crate::eval::FAIL_PATTERN_EDGE_SOLVES.with(|f| f.set(false));
+        assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+        let warning = m.result(mirror).and_then(|r| r.warning.clone()).unwrap_or_default();
+        assert_eq!(warning.contains("Lip copy") && warning.contains("its edges could not be checked"), fails, "{warning}");
+        assert!(!warning.contains("skipped"), "{warning}");
+        assert!((measure(&m.state().bodies[0].body).unwrap().volume - 7960.0).abs() < 1e-8, "both 40 mm chamfers are blended");
     }
 }

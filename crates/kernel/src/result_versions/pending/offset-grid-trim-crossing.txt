@@ -1,0 +1,1 @@
+offset: preserve the tangent of a short shell trim where flattening would create a cusp
