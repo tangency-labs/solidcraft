@@ -9860,6 +9860,33 @@ fn closed_control_point_spline_draws_and_extrudes_to_one_profile() {
     assert!(refused.is_err(), "three control points cannot close a cubic spline: {refused:?}");
 }
 
+/// #15301: `extrude-sharp-beside-an-end-refused-0.69.0.sc`, saved by the 0.69.0 release CLI, is a
+/// 4 x 3 x 2 plate (z = -1 to 1) and an outline on z = 0 extruded 2 up and joined to it (`Letter`).
+/// The outline is the 2 x 1 rectangle with the cubic x = 3t - t^3, y = h t^3 for its lower side.
+/// It was drawn with h = 0.5, which builds, and its last control point then moved to h = 0.01,
+/// where the cubic turns tightest just inside its end and 0.69.0 refused the extrude.
+///
+/// Under the cubic lies h/4, so the outline holds 2 - h/4, and the join adds the 1 mm of it above
+/// the plate's 24 mm^3. The design opens as saved, the note says that the plate came out
+/// differently, and Undo shows it with the letter. The bound is the 1e-6 mm modelling tolerance
+/// over the body's area (under 60 mm^2), far below the h/4 taken off.
+#[test]
+fn an_outline_turning_sharply_beside_its_end_refused_by_0_69_0_extrudes_when_opened() {
+    let (plate, joined) = (24.0, 24.0 + 2.0 - 0.01 / 4.0);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extrude-sharp-beside-an-end-refused-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((volume(&mut opened) - plate).abs() < 1e-9, "shown as 0.69.0 saved it: {}", volume(&mut opened));
+    assert!(opened.model.results.iter().any(|r| r.name == "Letter" && r.error.is_some()), "0.69.0 refused the extrude");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Plate came out differently"), "{said}");
+    assert!((volume(&mut opened) - plate).abs() < 1e-9, "kept as saved: {}", volume(&mut opened));
+    run(&mut opened, "edit.undo", json!({}));
+    assert!((volume(&mut opened) - joined).abs() < 6e-5, "rebuilt: {} vs {joined}", volume(&mut opened));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+}
+
 /// #18075: a fillet reaches the corner symmetric to the one it rounds. Two corners tied by a
 /// Symmetry constraint round together: the counterpart gets the same radius held by an Equal
 /// constraint, and both sharp corners stay as virtual corners for the constraint to measure to.
