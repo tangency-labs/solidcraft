@@ -1085,7 +1085,11 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
                 r
             }
             Kind::Open => {
-                let r = app.open_path_with(&request.path, &request.options);
+                let r = if let Some(name) = request.linked_name.take() {
+                    app.open_linked_path_with(&request.path, &request.options, name)
+                } else {
+                    app.open_path_with(&request.path, &request.options)
+                };
                 // Opened in place of the blank tab it made, with no switch to it.
                 crate::edit_in_place::attach(app);
                 r.map(|()| Value::Null)
@@ -1184,7 +1188,10 @@ pub(crate) fn export_command(app: &mut SolveApp, path: &str, command: &'static s
 fn say_export(app: &mut SolveApp, request: &Request, r: &Result<Value, String>) {
     let Kind::Export { status_error, .. } = request.kind else { return };
     match r {
-        Ok(result) => crate::toolbar::exported(app, &request.path, result),
+        Ok(result) => {
+            let visible_only = request.options.get("visible_only").and_then(Value::as_bool).unwrap_or(false);
+            crate::toolbar::exported(app, &request.path, result, visible_only)
+        }
         Err(e) if status_error => app.set_status(e.clone(), true),
         Err(_) => {}
     }
@@ -2532,7 +2539,7 @@ pub(crate) fn run_after_rebuild(app: &mut SolveApp) {
 /// A design just opened from a link is a clean copy under the link's name: its saved state is
 /// the loaded state, so the tab shows no unsaved mark and the autosave (kept only while the
 /// design is dirty) records nothing until the first edit (#17519).
-fn adopt_linked_design(session: &mut solidcraft_engine::Session, name: String) {
+pub(crate) fn adopt_linked_design(session: &mut solidcraft_engine::Session, name: String) {
     session.path = None;
     session.doc_mut().name = name;
     session.mark_saved();
@@ -2796,11 +2803,11 @@ fn again(app: &mut SolveApp, mut running: Running) {
     app.file_load.queued.push_front(request);
 }
 
-/// The `note` of a `doc.open` the Assistant sent while Follow tabs opened by the Assistant is off:
-/// the design opened behind the one shown, and the turn goes on with it there.
+/// The `note` of a `doc.open` or `file.import` the Assistant sent while Follow tabs opened by the
+/// Assistant is off: the design opened behind the one shown, and the turn goes on with it there.
 const OPENED_IN_BACKGROUND: &str = "Opened behind the shown design: Follow tabs opened by the Assistant is off, so the window \
      keeps showing the design the person is on. Your next commands act on this design in its background tab, where commands \
-     that need it on screen (component.insert_design, inserting a file, picking in the viewport, ui.screenshot) are \
+     that need it on screen (inserting a file, picking in the viewport, ui.screenshot) are \
      refused. Ask the person to show this tab, or to turn that setting on, before such a command.";
 
 /// Add `background: true` and its `note` to a `doc.open` reply whose design the Assistant's turn
@@ -3154,6 +3161,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                             }
                         } else if let Some(summary) = crate::timeline::import_warning_status(app, &made.result) {
                             app.set_status(summary, false);
+                            crate::timeline::offer_rebuilt(app, &made.result);
                             if let Some(text) = left_out {
                                 crate::print_face_ui::say_left_out(app, text, false);
                             }

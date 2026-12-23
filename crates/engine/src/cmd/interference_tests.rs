@@ -1,5 +1,5 @@
-//! `inspect.interference`: the mesh pre-filter, the bodies it must not clear, the budget, and the
-//! pairs it keeps from one call to the next.
+//! `inspect.interference`: the contact pre-filter, the bodies it must not clear, the budget, and
+//! the pairs it keeps from one call to the next.
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -30,8 +30,8 @@ fn f(v: &Value) -> f64 {
     v.as_f64().unwrap_or(f64::NAN)
 }
 
-/// Curved bodies whose boxes overlap but which stay apart are answered from their meshes: no
-/// boolean runs. Two cylinders on a diagonal (centres 12.7 mm apart, radii 5), and a torus
+/// Curved bodies whose boxes overlap but which stay apart are cleared by their exact contact
+/// test: no boolean runs. Two cylinders on a diagonal (centres 12.7 mm apart, radii 5), and a torus
 /// beside a sphere that sits in the corner of its box.
 #[test]
 fn separated_curved_bodies_are_cleared_without_a_boolean() {
@@ -60,8 +60,8 @@ fn separated_curved_bodies_are_cleared_without_a_boolean() {
     assert!((got - 10.0 * lens).abs() < 1e-3 * 10.0 * lens, "{got} against {}: {i}", 10.0 * lens);
 }
 
-/// A body wholly inside another has meshes that never meet: it is still intersected, and its
-/// whole volume is the overlap.
+/// A body wholly inside another has a boundary that never meets the other's: it is still
+/// intersected, and its whole volume is the overlap.
 #[test]
 fn a_body_inside_another_is_still_found() {
     let mut s = Session::default();
@@ -76,7 +76,7 @@ fn a_body_inside_another_is_still_found() {
 }
 
 /// A body in two pieces, one of them wholly inside a block and the other outside it: the boxes
-/// are not nested and the meshes never meet, but a point of the inner piece's faces is inside
+/// are not nested and the boundaries never meet, but a point of the inner piece's faces is inside
 /// the block, so the pair is intersected. The whole bodies' boolean comes out empty there, so
 /// the pieces are intersected one by one.
 #[test]
@@ -1629,14 +1629,12 @@ fn old_interference(s: &mut Session, p: &Value) -> Result<Value> {
 
     // Then prune by contact: pairs whose boundaries stay apart and neither encloses the other
     // are clear without a boolean.
-    let need_exact = solidcraft_kernel::map_with_local_pools(&pairs, usize::MAX, |&(i, j)| {
-        let (Some(a), Some(b)) = (bodies.get(i), bodies.get(j)) else {
-            return Ok(true);
-        };
-        if solidcraft_kernel::apart(&a.body, &b.body).unwrap_or(false) {
-            return Ok(false);
-        }
-        a.body.meets(&b.body)
+    // Solids whose faces come near go to the boolean, as the handler sends them.
+    let near = super::NearFaces::new(bodies.len());
+    let need_exact = solidcraft_kernel::map_with_local_pools(&pairs, usize::MAX, |&(i, j)| match near.contact(&bodies, i, j) {
+        super::Contact::Apart => Ok(false),
+        super::Contact::Meets | super::Contact::Near => Ok(true),
+        super::Contact::Undecided | super::Contact::TimedOut => Err(solidcraft_kernel::KernelError::ContactUndecided("contact undecided".into())),
     });
     let mut jobs = Vec::new();
     let mut cleared = 0usize;
@@ -1751,6 +1749,7 @@ fn old_interference(s: &mut Session, p: &Value) -> Result<Value> {
         total_volume_mm3: None,
         omitted: None,
         thread_engagements,
+        assumed_thread_engagements: Vec::new(),
         thread_hand_mismatches,
         interferences: hits,
         // With `against`, the bodies of `bodies` that were solid, as inspect.clearance counts.
@@ -2154,19 +2153,43 @@ fn pinned_plates(n: u32) -> Session {
 }
 
 /// Pins through two plates, each plate in a pair with every pin: answered as the old handler
-/// answers, every pair cleared by its contact test.
+/// answers. A pin 0.3 mm clear of its bore is near on the exact faces, so each pair goes to the
+/// boolean, which finds nothing shared, rather than to the exact contact test.
 #[test]
 fn pins_through_plates_answer_as_the_old_handler_does() {
     let mut s = pinned_plates(6);
     let (cold, _) = same_twice(&mut s, &json!({}));
-    assert_eq!(cold, (12, 0));
+    assert_eq!(cold, (12, 12));
     let v = now(&mut s, &json!({}));
-    assert_eq!((&v["count"], &v["pairs_candidate"], &v["pairs_cleared"]), (&json!(0), &json!(12), &json!(12)), "{v}");
+    assert_eq!(
+        (&v["count"], &v["pairs_candidate"], &v["pairs_cleared"], &v["pairs_intersected"]),
+        (&json!(0), &json!(12), &json!(0), &json!(12)),
+        "{v}"
+    );
 }
 
-/// What the contact tests of one call cost on 30 pins through two plates (32 bodies): the bodies
-/// meshed for them (kernel `mesh` calls and the plans that made a mesh afresh) and the time. Run
-/// with `-- --ignored --nocapture`.
+/// The same pins with bores of Ø12 (3 mm clear, about a tenth of a pin's size): their face boxes
+/// meet, but the exact faces stay further apart than the near reach, so the exact contact test
+/// clears every pair without a boolean.
+#[test]
+fn pins_well_clear_of_their_bores_are_cleared_by_the_contact_test() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 8, "corner": [0, 0, 0], "operation": "new", "body_name": "P1"}));
+    for k in 0..2u32 {
+        let x = 15.0 + 30.0 * f64::from(k);
+        run(&mut s, "solid.cylinder", json!({"radius": 6, "height": 12, "base": [x, 20, -2], "operation": "cut", "targets": ["P1"]}));
+        run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 30, "base": [x, 20, -10], "operation": "new", "body_name": format!("Pin{k}")}));
+    }
+    let (cold, _) = same_twice(&mut s, &json!({}));
+    assert_eq!(cold, (2, 0));
+    let v = now(&mut s, &json!({}));
+    assert_eq!((&v["count"], &v["pairs_candidate"], &v["pairs_cleared"]), (&json!(0), &json!(2), &json!(2)), "{v}");
+}
+
+/// What the contact phase of one call costs on 30 pins through two plates (32 bodies), each pin
+/// 0.3 mm clear of its bores: the bodies meshed for it (kernel `mesh` calls and the plans that
+/// made a mesh afresh), the booleans the near pairs go to, and the time. Run with
+/// `-- --ignored --nocapture`.
 #[test]
 #[ignore]
 fn contact_meshes_bench() {
@@ -2179,7 +2202,7 @@ fn contact_meshes_bench() {
     let ms = t.elapsed().as_secs_f64() * 1000.0;
     let rep = mark.report();
     let count = |name: &str| rep.rows.iter().filter(|r| r.category == "kernel" && r.name == name).map(|r| r.count).sum::<u64>();
-    assert_eq!((&v["count"], &v["pairs_candidate"], &v["pairs_cleared"]), (&json!(0), &json!(60), &json!(60)), "{v}");
+    assert_eq!((&v["count"], &v["pairs_candidate"], &v["pairs_intersected"]), (&json!(0), &json!(60), &json!(60)), "{v}");
     println!(
         "INTERFERENCE_CONTACT_MESHES bodies=32 pairs={} contact_tests={contacts} checks={checks} mesh_calls={} mesh_plans={} ms={ms:.0}",
         v["pairs_candidate"],
