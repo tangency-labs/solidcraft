@@ -540,6 +540,40 @@ fn sketch_on_face_projects_its_edges_and_follows_edits() {
     assert!(w.is_none(), "{w:?}");
 }
 
+/// A plate with a round hole cut through it that touches the plate's side (#34281): the top
+/// face's hole loop is tangent to its outer loop. A sketch put on that face shows its border
+/// with a current link, Project of the face again is refused as already shown, and the link
+/// follows the plate when it gets thicker.
+#[test]
+fn a_face_whose_hole_touches_its_outer_edge_projects_with_a_current_link() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "10 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "h"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [2, 2, 10]}}));
+    run(&mut s, "sketch.circle.center", json!({"center": [15, 15], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": -10, "operation": "cut"}));
+    let r = run(&mut s, "sketch.create", json!({"plane": {"face": [2, 2, 10]}}));
+    let sketch = r["sketch"].as_u64().unwrap();
+    let link = r["projected"].as_str().unwrap().to_string();
+    let refs = run(&mut s, "sketch.references", json!({}));
+    let reference = &refs["references"][0];
+    assert_eq!(reference["status"], "current", "{refs}");
+    assert_eq!(reference["curves"].as_array().unwrap().len(), 5, "four sides and the hole: {refs}");
+    let e = s.execute("sketch.project", &json!({"refs": [{"face": [2, 2, 10]}]})).unwrap_err().to_string();
+    assert!(e.contains("already projected into this sketch"), "{e}");
+    run(&mut s, "sketch.finish", json!({}));
+    // A thicker plate: the face moves up, and the link follows it without being lost.
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "12 mm"}));
+    let sk = evaluated(&s, sketch);
+    assert!(!sk.link(&link).unwrap().lost, "{:?}", sk.link(&link));
+    let st = s.model.state();
+    assert_eq!(st.sketch(sketch).unwrap().profiles.len(), 2, "the plate around the hole, and the hole");
+}
+
 /// A tab drawn from a corner of a projected face, with its side held on the face's edge,
 /// follows the face when the face changes shape (a second hole) and grows: the projection is
 /// rebuilt, and the tab keeps its corner and its edge instead of losing its lines or being left

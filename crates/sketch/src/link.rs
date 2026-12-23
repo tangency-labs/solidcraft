@@ -2286,7 +2286,7 @@ impl Sketch {
     /// nothing in the sketch holds the link's entities (no constraint names them, no curve of the
     /// sketch's own ends on them, no text runs along one, none was made construction, and the
     /// sketch has no pattern, group, offset or 3D constraint that could), so nothing is lost. `names` as there. `Err` when something may hold
-    /// them, or for a face boundary whose loops cross or touch; the sketch is then as it was.
+    /// them, or for a face boundary whose loops cross; the sketch is then as it was.
     pub fn renew_unheld_link(&mut self, id: &str, geom: &[LinkGeom], names: &[String]) -> Result<LinkUpdate> {
         let Some(link) = self.link(id) else {
             return Err(SketchError::Unknown(id.into()));
@@ -2578,8 +2578,9 @@ impl Sketch {
         let one_for_one = partition.is_none() && split.is_none() && halves.is_none() && lay.curves.len() == pieces && lay.lone.is_empty();
         let read = |map: Vec<usize>| one_for_one.then_some(map);
         let in_order = || read((0..lay.curves.len()).collect());
-        // A projected face boundary is a closed loop: crossings and touching points make its
-        // identity ambiguous, and the link keeps the geometry it had. A face taken with
+        // A projected face boundary is a closed loop: crossings make its identity ambiguous,
+        // and the link keeps the geometry it had. Loops touching at a shared vertex or a point of
+        // tangency do not (`loops::valid`). A face taken with
         // `Intersect` is a section: an open chain, which no closed boundary describes. One with
         // members deleted on purpose (`omit_edges`) is open, and is matched like any other geometry.
         if self.link(id).is_some_and(|l| closed_boundary(l) && l.omit_edges.is_empty())
