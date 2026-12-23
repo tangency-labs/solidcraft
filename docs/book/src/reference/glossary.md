@@ -589,6 +589,14 @@ along, and so does a support that Match or a Form Surface follows.
 - **For translators:** not a frozen (suppressed) feature or a frozen view; the point stays editable
   by Unfreeze.
 
+### full round
+
+A fillet that replaces a whole end face with a round tangent to the original end and both sides.
+On a bar with parallel sides, the radius is half the distance between the sides.
+
+In SolidCraft, choose **Full round** in Fillet or use `solid.fillet` with `type: full_round`.
+The three face picks are a side, the end to round and the opposite side, in that order.
+
 ### gather radius
 
 Radius of the surface neighbourhood used to estimate illumination from nearby photon hits.

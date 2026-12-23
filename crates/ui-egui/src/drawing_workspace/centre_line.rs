@@ -8,8 +8,8 @@
 //! tool still in hand; with no set started, Finish puts the tool away. Apply and Enter keep a set
 //! of two or more holes too. What is kept has the Overshoot field's length, even one typed after
 //! the holes were picked. Esc drops the set being made and takes it off the sheet; with none, it
-//! puts the tool away. One hole is the Center Mark tool's (#25430). A hole is a circle or an arc in
-//! the model seen face on, picked and shaded with the drawing tools' shared pick ([`edge_pick`]).
+//! puts the tool away. One hole is the Center Mark tool's (#25430). Both tools pick face-on
+//! circles and open model arcs, including projected ones ([`super::centre_mark::markable`]).
 //!
 //! A set that starts with a straight edge is a centre line between two edges instead (#32487): the
 //! second straight edge places it at once, from `drawing.center_line.between`, and the next click
@@ -120,7 +120,7 @@ pub(crate) fn on_sheet(
     if clicked {
         match edge_pick::pick(app, sheet, point, band, true) {
             Ok(Some((view, pick))) if pick.is_outline() => place_axis(app, &mut draft, view, pick),
-            Ok(Some((view, pick))) => match kind_of(app, &pick) {
+            Ok(Some((view, pick))) => match kind_of(app, view, &pick) {
                 Some(kind) => click_pick(app, &mut draft, (sheet, view), kind, pick),
                 None => app.set_status(tr!("ui.drawing_centre_line_tool.not_a_pick").to_owned(), true),
             },
@@ -131,7 +131,7 @@ pub(crate) fn on_sheet(
     // What a click would take is shaded before the click: a hole or a straight edge of the set's
     // view and kind, not in the set yet, or with no set started, an outline seen from the side.
     if let Some((on, pick)) = edge_pick::hovered(app, at, sheet, point, band, true)
-        && match (kind_of(app, &pick), &draft.picks) {
+        && match (kind_of(app, on, &pick), &draft.picks) {
             (Some(kind), Some(picks)) => picks.view == on && picks.kind == kind && !picks.picked.iter().any(|picked| picked.same(&pick)),
             (Some(_), None) => true,
             (None, picks) => picks.is_none() && pick.is_outline() && matches!(pick.shape, Shape::Straight(_)),
@@ -145,17 +145,11 @@ pub(crate) fn on_sheet(
     app.drawing_workspace.centre_line = Some(draft);
 }
 
-/// Whether a pick is a hole: a round edge seen face on with a centre in the model, as the Center
-/// Mark tool asks. A curved face's round outline (a sphere's) is no edge, and a curve round only as
-/// the view sees it has no centre ([`Picked::has_centre`]).
-fn is_hole(app: &SolveApp, pick: &Picked) -> bool {
-    matches!(pick.shape, Shape::Round(_)) && !pick.is_outline() && pick.has_centre(app)
-}
-
 /// What a set the pick can join is made of: a hole, or a straight edge (an edge-on rim draws as one
-/// too, and is read as the line it draws). `None` for anything else the sheet draws.
-fn kind_of(app: &SolveApp, pick: &Picked) -> Option<SetOf> {
-    if is_hole(app, pick) {
+/// too, and is read as the line it draws). An open arc seen obliquely is a hole even where its stroke
+/// is drawn as a chord, as the Center Mark tool reads it. `None` for anything else the sheet draws.
+fn kind_of(app: &SolveApp, view: u64, pick: &Picked) -> Option<SetOf> {
+    if super::centre_mark::markable(app, view, pick) {
         Some(SetOf::Holes)
     } else if matches!(pick.shape, Shape::Straight(_)) && !pick.is_outline() {
         Some(SetOf::Edges)

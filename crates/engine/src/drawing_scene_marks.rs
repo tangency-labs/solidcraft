@@ -132,15 +132,15 @@ pub(super) fn centre_groups(
         } else {
             match (frames.get(&mark.view), &resolved) {
                 (Some((frame, at)), Ok(found)) => match found.get(i) {
-                    Some(found) => match (found.centre, found.radius_mm) {
-                        (Some(centre), Some(radius)) => {
+                    Some(found) => match (found.centre, found.projected_radii_mm) {
+                        (Some(centre), Some(radii)) => {
                             // The edge it lies along, on paper; one lost or not a line there leaves it on the sheet's axes.
                             let along = match &found.along {
                                 Some(Ok(ends)) => Some(ends.map(|end| frame.to_paper(end) + *at)),
                                 _ => None,
                             };
-                            let (centre, radius) = (frame.to_paper(centre) + *at, radius * frame.scale().factor());
-                            group_ends(mark.id, centre, radius, mark.ends(), line_group, iso, &style, along).map_err(|e| e.to_string())
+                            let (centre, radii) = (frame.to_paper(centre) + *at, radii.map(|r| r * frame.scale().factor()));
+                            group_ends(mark.id, centre, radii, mark.ends(), line_group, iso, &style, along).map_err(|e| e.to_string())
                         }
                         _ => Err(missing(found.status.clone())),
                     },
@@ -368,7 +368,7 @@ fn view_automatic(
     let cross = |mark: &MarkCandidate| {
         let centre = frame.to_paper(view.basis.to_world(mark.center)) + at;
         let radius = mark.radius * frame.scale().factor();
-        let result = group_ends(id, centre, radius, [style.extension_mm; 4], line_group, iso, style, None);
+        let result = group_ends(id, centre, [radius; 2], [style.extension_mm; 4], line_group, iso, style, None);
         let points = mark.sources.first().map(|rim| AutoPoint { at: centre, rim: rim.clone(), reach_mm: radius + style.extension_mm });
         AutoDrawn { mark: automatic(id, result.map_err(|e| e.to_string())), sources: mark.sources.clone(), points: points.into_iter().collect() }
     };
@@ -560,19 +560,19 @@ fn scan(shown: &ShownSet, view: &ResolvedView) -> Result<(Vec<CircularEdge>, Vec
 /// arm `overshoot` past the circle, for the tests that build a mark alone.
 #[cfg(test)]
 pub(super) fn group(id: u64, centre: Vec2, radius: f64, overshoot: f64, line_group: LineGroup, iso: bool) -> Result<Group> {
-    group_ends(id, centre, radius, [overshoot; 4], line_group, iso, &CentreStyle::DEFAULT, None)
+    group_ends(id, centre, [radius; 2], [overshoot; 4], line_group, iso, &CentreStyle::DEFAULT, None)
 }
 
 /// The common paper construction for manual and automatic marks: each arm its own overshoot, in
 /// [`ARMS`] order (a manual mark's [`CentreMark::ends`]), in the drawing's centre `style`
-/// ([`drawing_centre_mark::styled_strokes`]). A manual mark that lies along an edge, whose ends on
-/// paper are `along`, is turned to lie along it ([`drawing_centre_mark::turned_strokes`]).
+/// ([`drawing_centre_mark::projected_styled_strokes`]). A manual mark that lies along an edge, whose ends on
+/// paper are `along`, is turned to lie along it ([`drawing_centre_mark::projected_turned_strokes`]).
 ///
 /// [`CentreMark::ends`]: solidcraft_doc::drawing::centre_mark::CentreMark::ends
 fn group_ends(
     id: u64,
     centre: Vec2,
-    radius: f64,
+    radii: [f64; 2],
     overshoot: [f64; 4],
     line_group: LineGroup,
     iso: bool,
@@ -581,8 +581,8 @@ fn group_ends(
 ) -> Result<Group> {
     let (gap, mark) = (style.gap_mm, style.mark_mm);
     let lines = match along {
-        Some(along) => drawing_centre_mark::turned_strokes(centre, radius, overshoot, gap, mark, along),
-        None => drawing_centre_mark::styled_strokes(centre, radius, overshoot, gap, mark),
+        Some(along) => drawing_centre_mark::projected_turned_strokes(centre, radii, overshoot, gap, mark, along),
+        None => drawing_centre_mark::projected_styled_strokes(centre, radii, overshoot, gap, mark),
     }
     .map_err(|e| bad(CMD, e.to_string()))?;
     let items = lines.into_iter().map(|line| stroke(line, line_group, iso)).collect();

@@ -141,6 +141,14 @@ impl Record for CentreMark {
     }
 }
 
+/// A resolved circular edge, with the two distances to its projected rim before scaling.
+pub(super) struct MarkCircle {
+    pub centre: Vec3,
+    pub radius: f64,
+    pub projected_radii: [f64; 2],
+    pub exact: bool,
+}
+
 /// Current model geometry, not saved in the drawing. The centre is in the design frame and the
 /// radius is in model millimetres. A missing or ambiguous edge keeps its status and no geometry.
 #[derive(Clone, Debug, PartialEq)]
@@ -148,6 +156,9 @@ pub struct Resolved {
     pub status: Status,
     pub centre: Option<Vec3>,
     pub radius_mm: Option<f64>,
+    /// Distances along the mark's two arms to the projected rim, in model mm before view scale: along
+    /// sheet x and y, or for a mark that lies along an edge, along its turned arms.
+    pub projected_radii_mm: Option<[f64; 2]>,
     pub exact: bool,
     /// The straight edge the mark lies along ([`CentreMark::along`]) as its two ends in the design
     /// frame, or why the mark lies on the sheet's axes instead: the edge is lost, isn't straight, or
@@ -156,24 +167,43 @@ pub struct Resolved {
 }
 
 impl Document {
-    /// Resolve marks through the same named-edge and face-on arc rules as radial dimensions. The
-    /// edge a mark lies along is read as an Angle dimension reads a straight edge ([`Lookup::line`]).
+    /// Resolve a named rim or open arc, including an oblique projection of the arc's centre. The edge
+    /// a mark lies along is read as an Angle dimension reads a straight edge ([`Lookup::line`]).
     pub fn resolve_centre_marks(&self, model: &Model, drawing: &Drawing, wanted: &[u64]) -> Result<Vec<Resolved>> {
         let mut lookup = Lookup::new(self, model);
         wanted
             .iter()
             .map(|id| {
                 let mark = drawing.centre_mark(*id).ok_or_else(|| DocError::Unknown(format!("centre mark {}", ids::encode(*id))))?;
-                let basis = drawing.resolve_view(mark.view)?.basis;
-                let found = lookup.whole_arc(&mark.edge, &basis).map(|(radius, points, exact)| (radius, points[0], exact));
+                let basis = drawing.resolve_view(mark.view)?.drawn();
                 let along = mark.along.as_ref().map(|edge| along_in_view(&mut lookup, edge, &basis));
+                // A mark turned to lie along an edge reaches an oblique rim along its own arms.
+                let arms = match &along {
+                    Some(Ok(ends)) => turned_plane(&basis, *ends),
+                    _ => basis,
+                };
+                let found = lookup.mark_circle(&mark.edge, &arms);
                 Ok(match found {
-                    Ok((radius, centre, exact)) => Resolved { status: Status::Ok, centre: Some(centre), radius_mm: Some(radius), exact, along },
-                    Err(status) => Resolved { status, centre: None, radius_mm: None, exact: false, along },
+                    Ok(mark) => Resolved {
+                        status: Status::Ok,
+                        centre: Some(mark.centre),
+                        radius_mm: Some(mark.radius),
+                        projected_radii_mm: Some(mark.projected_radii),
+                        exact: mark.exact,
+                        along,
+                    },
+                    Err(status) => Resolved { status, centre: None, radius_mm: None, projected_radii_mm: None, exact: false, along },
                 })
             })
             .collect()
     }
+}
+
+/// `basis` turned in its own plane so its x runs as the +x arm of a mark that lies along the straight
+/// edge with `ends` ([`cross_turn`]); `basis` itself where the edge has no length on it.
+fn turned_plane(basis: &Plane, ends: [Vec3; 2]) -> Plane {
+    let Some(way) = cross_turn(ends.map(|p| basis.to_local(p)), 0.0) else { return *basis };
+    Plane { origin: basis.origin, x: basis.x * way.x + basis.y * way.y, y: basis.y * way.x - basis.x * way.y }
 }
 
 /// The ends of straight edge `edge` in the design frame, when the view through `basis` sees it as a
