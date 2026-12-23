@@ -3365,9 +3365,9 @@ fn record_row_bound(
 /// points): dropping the weights changes no number, so the certificate reads it as one, with no
 /// tolerance on the weights. A net with a weight other than one is rational, and is itself (#28775:
 /// the certificate covers it, its weights joined to the base's, [`joint_weight`]).
-fn polynomial_form(g: &Nurb) -> Result<std::borrow::Cow<'_, Nurb>> {
+fn polynomial_form(g: &Nurb) -> Result<Cow<'_, Nurb>> {
     if !g.is_rational() || g.cpts().iter().flatten().any(|c| c.w != 1.0) {
-        return Ok(std::borrow::Cow::Borrowed(g));
+        return Ok(Cow::Borrowed(g));
     }
     let rows = g
         .cpts()
@@ -3378,7 +3378,7 @@ fn polynomial_form(g: &Nurb) -> Result<std::borrow::Cow<'_, Nurb>> {
                 .collect()
         })
         .collect();
-    Ok(std::borrow::Cow::Owned(Nurb::new(
+    Ok(Cow::Owned(Nurb::new(
         rows,
         g.p(),
         g.q(),
