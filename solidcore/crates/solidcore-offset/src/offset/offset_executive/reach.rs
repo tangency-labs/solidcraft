@@ -477,14 +477,36 @@ fn arc_share(k: &Kernel, base: &Surface, arc: &Implicit, side: BoxSide) -> Resul
     Ok(Some(share * out.signum()))
 }
 
+/// How many margins an arc is carried on by at most, each half the last ([`arc_carried_on`]).
+const ARC_TRIES: usize = 12;
+
 /// `base`, the revolved `arc`, carried on past its sides by `margin`, along the arc no farther than
-/// [`arc_share`]. `base` itself where it can't be carried on, or doesn't stay on the arc: straight
-/// on is never the arc.
+/// [`arc_share`]. The margin is far more than most moves need, and a wall moved before, whose last
+/// span is a sliver, leaves its arc by a little that far out: it is then carried on half as far, and
+/// so on. `base` itself where it doesn't stay on the arc at all: straight on is never the arc.
 ///
 /// # Errors
 ///
 /// Those of [`arc_share`]; for the extension only a cancellation.
 fn arc_carried_on(k: &Kernel, base: &Surface, arc: &Implicit, margin: f64) -> Result<Surface> {
+    let mut margin = margin;
+    for _ in 0..ARC_TRIES {
+        let grown = arc_carried_by(k, base, arc, margin)?;
+        if stays_on(k, &grown, arc)? {
+            return Ok(grown);
+        }
+        margin *= 0.5;
+    }
+    Ok(base.clone())
+}
+
+/// `base` carried on along `arc` by `margin`, or as far as it goes ([`arc_carried_on`]); not held
+/// against the arc.
+///
+/// # Errors
+///
+/// Those of [`arc_carried_on`].
+fn arc_carried_by(k: &Kernel, base: &Surface, arc: &Implicit, margin: f64) -> Result<Surface> {
     let &Implicit::Torus { minor, .. } = arc else {
         return Ok(base.clone());
     };
@@ -511,11 +533,7 @@ fn arc_carried_on(k: &Kernel, base: &Surface, arc: &Implicit, margin: f64) -> Re
             at = now;
         }
     }
-    Ok(if stays_on(k, &grown, arc)? {
-        grown
-    } else {
-        base.clone()
-    })
+    Ok(grown)
 }
 
 /// How many steps each way of a surface are held against its arc ([`stays_on`]).
