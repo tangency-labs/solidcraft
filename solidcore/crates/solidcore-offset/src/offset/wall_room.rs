@@ -766,7 +766,7 @@ fn wall_room(
     let mut round = 1;
     while !rest.is_empty() {
         k.check_cancelled(OP)?;
-        let (now, later) = rest.split_at(round.min(rest.len()));
+        let (now, later) = rest.split_at_checked(round).unwrap_or((rest, &[]));
         rest = later;
         let made = if alone || now.len() < 2 {
             None
@@ -969,9 +969,12 @@ impl Climbs<'_> {
             let query = BrepQuery::of_brep(&copy);
             let identity = query.effective_identity();
             let objects = LiveBrepObjects::new(&mut copy, &identity, None)?;
-            let climbs = samples.iter().skip(share).step_by(shares);
+            let climbs = samples
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i.checked_rem(shares) == Some(share));
             Ok(climbs
-                .map(|&(s, n, _)| count_apart(k, |k| self.first(k, &objects, s, n)))
+                .map(|(_, &(s, n, _))| count_apart(k, |k| self.first(k, &objects, s, n)))
                 .collect::<Vec<_>>())
         })?;
         // (a copy that cannot be made leaves the round to the caller; what a share counts
@@ -982,7 +985,7 @@ impl Climbs<'_> {
             .collect::<Result<Vec<_>>>()
             .ok()?;
         (0..samples.len())
-            .map(|i| made.get_mut(i % shares)?.next())
+            .map(|i| made.get_mut(i.checked_rem(shares)?)?.next())
             .collect()
     }
 }
