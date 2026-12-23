@@ -9451,6 +9451,52 @@ mod tests {
         met_as_by_hand(build, [[50.0, 4.0, 50.0], [4.0, 50.0, 50.0]], 80.0, [[100.0, 14.0, 50.0], [14.0, 100.0, 50.0]], Some([0.0, 100.0]));
     }
 
+    /// An arch of three flat faces, (−5, 3/2) (−5, 8) (5, 11/5) (5, 2) swept z = 0…10, over a floor
+    /// on y = x²/100, x = −3…3, both short of each other at both ends (#36989): continued, the floor
+    /// runs on along its parabola and meets the legs at x = ±5. Rounded by 1, both ends are
+    /// joined. By 3, which the right leg is too short for, both are extended at their nearest ends
+    /// alone, the left ones, and rounded there: the right leg stays 1/5 and the floor ends at x = 3,
+    /// and the warning names the arch's right end.
+    ///
+    /// A round of radius r against a leg has its axis at 5 − r from the middle, and touches the floor
+    /// at x = t, where its slope is u = t/50 and its normal (−u, 1)/w, w = √(1 + u²): 5 − r = t − ru/w,
+    /// the axis at the height t²/100 + r/w, down to which the leg is kept, and the round turns by
+    /// acos(u/w). The floor from the middle to x is 50 G(x/50) long, G(u) = (u√(1 + u²) + asinh u)/2.
+    #[test]
+    fn a_surface_fillet_of_two_sheets_short_at_both_ends_keeps_the_nearest_where_the_other_does_not_fit() {
+        let floor = |x: f64| 25.0 * (x / 50.0 * (1.0 + x * x / 2500.0).sqrt() + (x / 50.0).det_asinh());
+        let round = |r: f64| {
+            let normal = |t: f64| (1.0 + t * t / 2500.0).sqrt();
+            let t = (0..60).fold(5.0 - r, |t, _| 5.0 - r + r * t / 50.0 / normal(t));
+            (floor(t), t * t / 100.0 + r / normal(t), r * (t / 50.0 / normal(t)).det_acos())
+        };
+        let slant = (100.0_f64 + 5.8 * 5.8).sqrt();
+        let ((on1, up1, turn1), (on3, up3, turn3)) = (round(1.0), round(3.0));
+        let both = 10.0 * (8.0 - up1 + slant + 2.2 - up1 + 2.0 * (on1 + turn1));
+        let left = 10.0 * (8.0 - up3 + slant + 0.2 + on3 + floor(3.0) + turn3);
+        for (radius, faces, want) in [(1, 6, both), (3, 5, left)] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"name": "Bent", "plane": "XY"}));
+            run(&mut s, "sketch.line", json!({"points": [[-5, 1.5], [-5, 8], [5, 2.2], [5, 2]], "closed": false}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "Bent", "curves": ["l1", "l2", "l3"], "distance": 10, "body_name": "Arch"}));
+            run(&mut s, "sketch.create", json!({"name": "Bowl", "plane": "XY"}));
+            run(&mut s, "sketch.spline.control_point", json!({"points": [[-3, 0.09], [0, -0.09], [3, 0.09]], "degree": 2}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "Bowl", "curves": ["s1"], "distance": 10, "body_name": "Floor"}));
+            let (a, b) = (json!({"body": "Arch", "point": [-5, 6, 5]}), json!({"body": "Floor", "point": [0.5, 0.0025, 5]}));
+            let out = run(&mut s, "surface.fillet", json!({"a": a, "b": b, "extend": true, "radius": radius}));
+            one_surface(&s, "Arch", faces, want, &format!("rounded by {radius}"));
+            if radius == 1 {
+                assert!(out["warning"].is_null(), "{out}");
+                continue;
+            }
+            let warning = out["warning"].as_str().unwrap_or_default();
+            assert!(warning.contains("its side at (5.000, 2.000, 5.000) stops short of the other too, as the other does there"), "{out}");
+            assert!(warning.contains("extended there too, the seams can't be blended"), "{out}");
+        }
+    }
+
     /// A floor (z = 0, x −10…10, y from `y0` to 10 − `y0`, as long as the arch with `y0` 2, else
     /// longer) and an arch whose ends stop short of it by very different amounts: radius 5 about
     /// z = 4, from −50° (z = 4 − 5 sin 50° ≈ 0.17) over the top to 150° (z = 6.5), along
