@@ -6927,6 +6927,7 @@ pub(crate) fn restore_archive(app: &mut SolveApp, archive_id: &str) {
     match store.restore_archive(&key, archive_id, current_ref) {
         Ok(Some(loaded)) => {
             apply_loaded_chat(&mut app.agent_chat, loaded);
+            app.agent_chat.reset_scroll();
             app.agent_chat.history_open = false;
             app.agent_chat.history_confirm_open = None;
             app.agent_chat.history_entries = store.list_archives(&key);
@@ -6936,6 +6937,7 @@ pub(crate) fn restore_archive(app: &mut SolveApp, archive_id: &str) {
         }
         Err(e) => {
             log::warn!("agent_chat store: restore archive {archive_id} failed: {e}");
+            app.agent_chat.notice(solidcraft_ui_text::format("ui.agent_chat_restore_failed", &[("error", &e)]), true);
         }
     }
 }

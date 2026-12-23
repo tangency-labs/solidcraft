@@ -126,7 +126,7 @@ pub(crate) fn design_path_key(path: &str) -> String {
 
 fn normalize_path_for_key(raw: &str) -> String {
     let p = Path::new(raw);
-    let resolved = fs::canonicalize(p).unwrap_or_else(|_| lexical_normalize(p));
+    let resolved = resolve_path_for_key(p);
     let mut s = resolved.to_string_lossy().to_string();
     #[cfg(windows)]
     {
@@ -141,6 +141,36 @@ fn normalize_path_for_key(raw: &str) -> String {
         s.pop();
     }
     s
+}
+
+/// Resolve symlinks/mapped prefixes even when the leaf file no longer exists (for example,
+/// right after a rename in a folder reached through a symlink) by canonicalizing the deepest
+/// existing ancestor and re-appending the remaining path segments.
+fn resolve_path_for_key(p: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(p) {
+        return canon;
+    }
+    let normalized = lexical_normalize(p);
+    let mut tail = Vec::new();
+    let mut cur = normalized.as_path();
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        let probe = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+        if let Ok(mut canon_parent) = fs::canonicalize(probe) {
+            for seg in tail.into_iter().rev() {
+                canon_parent.push(seg);
+            }
+            return canon_parent;
+        }
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        cur = parent;
+    }
+    normalized
 }
 
 fn lexical_normalize(path: &Path) -> PathBuf {
@@ -614,19 +644,25 @@ impl Store {
     /// Persist the active conversation for `key`. An empty snapshot is a no-op so an unhydrated or
     /// blank tab can never overwrite a previously saved conversation on disk; clearing `active/`
     /// happens only via explicit [`Self::archive_active`] (New chat) or [`Self::clear_active_draft`].
+    ///
+    /// Ownership rule: `save_active` only replaces an existing `active/` folder whose `meta.json`
+    /// id matches `snapshot.id`. Any other existing `active/` folder (from another design/instance
+    /// or with a missing/unreadable `meta.json`) is archived first so no conversation is ever lost.
     pub(crate) fn save_active(&self, key: &StoreKey, snapshot: &ConversationSnapshot) -> Result<(), String> {
         if snapshot.is_empty() {
             return Ok(());
         }
         let key_dir = key.dir(&self.root);
         create_private_dir_all(&key_dir).map_err(|e| format!("could not create chat folder: {e}"))?;
+        preserve_existing_active_to_archive(&key_dir, Some(&snapshot.id))?;
         let active_dir = key_dir.join("active");
         let staged_dir = key_dir.join(format!(".active-save-tmp-{}-{}", std::process::id(), NEXT_CONV_SEQ.fetch_add(1, Ordering::Relaxed)));
         if staged_dir.exists() {
             let _ = fs::remove_dir_all(&staged_dir);
         }
+        let same_owner = active_dir.is_dir() && active_owned_by(&active_dir, &snapshot.id);
         let existing_assets = active_dir.join("assets");
-        let existing_assets = existing_assets.is_dir().then_some(existing_assets.as_path());
+        let existing_assets = (same_owner && existing_assets.is_dir()).then_some(existing_assets.as_path());
         if let Err(e) = write_conversation_dir(&staged_dir, snapshot, true, existing_assets) {
             let _ = fs::remove_dir_all(&staged_dir);
             return Err(e);
@@ -641,18 +677,14 @@ impl Store {
     /// while the user types or while a turn is streaming.
     ///
     /// Returns `Ok(true)` when `active/draft.json` was updated (or removed) in place, or
-    /// `Ok(false)` when `active/` does not yet exist on disk (or belongs to another conversation)
-    /// so the caller can fall back to [`Self::save_active`] for an initial draft-only folder.
+    /// `Ok(false)` when `active/` does not yet exist on disk, belongs to another conversation,
+    /// or has an unreadable `meta.json`, so the caller falls back to [`Self::save_active`]
+    /// (which preserves any foreign/unreadable `active/` to `archive/` first).
     pub(crate) fn save_active_draft_only(&self, key: &StoreKey, expected_conv_id: &str, draft: &StoredDraft) -> Result<bool, String> {
         let key_dir = key.dir(&self.root);
+        recover_pending_prev(&key_dir);
         let active_dir = key_dir.join("active");
-        if !active_dir.is_dir() {
-            return Ok(false);
-        }
-        if !expected_conv_id.is_empty()
-            && let Some(disk_id) = read_meta_id(&active_dir)
-            && disk_id != expected_conv_id
-        {
+        if !active_dir.is_dir() || !active_owned_by(&active_dir, expected_conv_id) {
             return Ok(false);
         }
         let draft_path = active_dir.join("draft.json");
@@ -673,18 +705,19 @@ impl Store {
     }
 
     /// Remove a previously persisted draft-only `active/` snapshot when the user explicitly clears
-    /// the draft before sending any message. When `expected_conv_id` is provided, leaves disk
-    /// untouched if another instance replaced `active/` with a different conversation.
+    /// the draft before sending any message. Leaves disk untouched unless `active/` is confirmed
+    /// to belong to `expected_conv_id`.
     pub(crate) fn clear_active_draft(&self, key: &StoreKey, expected_conv_id: Option<&str>) -> Result<(), String> {
         let key_dir = key.dir(&self.root);
+        recover_pending_prev(&key_dir);
         let active_dir = key_dir.join("active");
         if !active_dir.is_dir() {
             return Ok(());
         }
-        if let Some(expected) = expected_conv_id
-            && let Some(disk_id) = read_meta_id(&active_dir)
-            && disk_id != expected
-        {
+        let Some(expected) = expected_conv_id else {
+            return Ok(());
+        };
+        if !active_owned_by(&active_dir, expected) {
             return Ok(());
         }
         let draft_path = active_dir.join("draft.json");
@@ -702,21 +735,22 @@ impl Store {
     /// Load the active conversation for `key`, if one exists on disk.
     pub(crate) fn load_active(&self, key: &StoreKey) -> Result<Option<LoadedConversation>, String> {
         let key_dir = key.dir(&self.root);
+        recover_pending_prev(&key_dir);
         let active_dir = key_dir.join("active");
         if !active_dir.is_dir() {
-            // Recover from a crash right between moving `active` aside and moving the new stage in.
-            let prev_dir = key_dir.join(".active-prev");
-            if prev_dir.is_dir() && fs::rename(&prev_dir, &active_dir).is_ok() {
-                return read_conversation_dir(&active_dir, true).map(Some);
-            }
             return Ok(None);
         }
         read_conversation_dir(&active_dir, true).map(Some)
     }
 
     /// Archive a non-empty conversation under `archive/<conv-id>/` and clear `active/`.
+    ///
+    /// Ownership rule: any existing `active/` folder whose id does not match `snapshot.id`
+    /// (including unreadable/corrupt `meta.json` folders with intact transcripts) is preserved to
+    /// `archive/` first before `active/` is removed.
     pub(crate) fn archive_active(&self, key: &StoreKey, snapshot: &ConversationSnapshot) -> Result<Option<ArchiveSummary>, String> {
         let key_dir = key.dir(&self.root);
+        preserve_existing_active_to_archive(&key_dir, Some(&snapshot.id))?;
         let active_dir = key_dir.join("active");
         if !snapshot.has_transcript() {
             if active_dir.exists() {
@@ -736,8 +770,9 @@ impl Store {
         if staged.exists() {
             let _ = fs::remove_dir_all(&staged);
         }
+        let same_owner = active_dir.is_dir() && active_owned_by(&active_dir, &snapshot.id);
         let existing_assets = active_dir.join("assets");
-        let existing_assets = existing_assets.is_dir().then_some(existing_assets.as_path());
+        let existing_assets = (same_owner && existing_assets.is_dir()).then_some(existing_assets.as_path());
         if let Err(e) = write_conversation_dir(&staged, &archived, true, existing_assets) {
             let _ = fs::remove_dir_all(&staged);
             return Err(e);
@@ -818,6 +853,8 @@ impl Store {
             && cur.has_transcript()
         {
             let _ = self.archive_active(key, cur)?;
+        } else {
+            preserve_existing_active_to_archive(&key_dir, current.map(|c| c.id.as_str()))?;
         }
         let active_dir = key_dir.join("active");
         let staged_dir = key_dir.join(".active-restore-tmp");
@@ -858,7 +895,7 @@ impl Store {
         }
         let dst_dir = to.dir(&self.root);
         let dst_active = dst_dir.join("active");
-        preserve_existing_active_to_archive(&dst_dir)?;
+        preserve_existing_active_to_archive(&dst_dir, None)?;
         let staged = dst_dir.join(".active-copy-tmp");
         if staged.exists() {
             let _ = fs::remove_dir_all(&staged);
@@ -982,11 +1019,18 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
+        if let Err(e) = file.sync_all() {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
         drop(file);
         fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
         if let Err(e) = fs::rename(&tmp, path) {
             let _ = fs::remove_file(&tmp);
             return Err(e);
+        }
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
         }
         Ok(())
     }
@@ -1371,18 +1415,119 @@ fn unique_archive_dir(archive_root: &Path, base_id: &str) -> PathBuf {
     archive_root.join(new_conversation_id())
 }
 
-fn preserve_existing_active_to_archive(key_dir: &Path) -> Result<(), String> {
+fn recover_pending_prev(key_dir: &Path) {
+    let active_dir = key_dir.join("active");
+    if !active_dir.is_dir() {
+        let prev_dir = key_dir.join(".active-prev");
+        if prev_dir.is_dir() {
+            let _ = fs::rename(&prev_dir, &active_dir);
+        }
+    }
+}
+
+fn active_owned_by(active_dir: &Path, expected_conv_id: &str) -> bool {
+    !expected_conv_id.is_empty() && read_meta_id(active_dir).as_deref() == Some(expected_conv_id)
+}
+
+fn active_dir_has_content(active_dir: &Path) -> bool {
+    let non_empty_file = |name: &str| fs::metadata(active_dir.join(name)).map(|m| m.len() > 0).unwrap_or(false);
+    if non_empty_file("transcript.jsonl") || non_empty_file("draft.json") || non_empty_file("plan.json") {
+        return true;
+    }
+    let assets_dir = active_dir.join("assets");
+    assets_dir.is_dir() && fs::read_dir(&assets_dir).ok().and_then(|mut it| it.next()).is_some()
+}
+
+fn summarize_transcript_file(transcript_path: &Path) -> (String, usize) {
+    let Ok(raw) = read_bounded(transcript_path, MAX_TRANSCRIPT_BYTES) else {
+        return (String::new(), 0);
+    };
+    let text = String::from_utf8_lossy(&raw);
+    let mut title = String::new();
+    let mut message_count = 0usize;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(parsed) = serde_json::from_str::<TranscriptLine>(trimmed)
+            && let StoredItem::User { text, .. } = parsed.item
+        {
+            message_count = message_count.saturating_add(1);
+            if title.is_empty() {
+                let compact = compact_whitespace(&text);
+                if !compact.is_empty() {
+                    title = truncate_chars(&compact, MAX_TITLE_CHARS);
+                }
+            }
+        }
+    }
+    (title, message_count)
+}
+
+/// Ensure an archived folder has a readable `meta.json` (synthesizing one from `transcript.jsonl`
+/// if `meta.json` was missing, empty, or corrupt on disk) so it appears in Previous chats and can
+/// be restored cleanly.
+fn ensure_archive_meta(dir: &Path, fallback_id: &str) -> Result<(), String> {
+    if read_meta_id(dir).is_some() {
+        return Ok(());
+    }
+    let (title, message_count) = summarize_transcript_file(&dir.join("transcript.jsonl"));
+    let now = unix_ms_now();
+    let meta = MetaFile {
+        version: STORE_VERSION,
+        id: fallback_id.to_string(),
+        title,
+        created_at: now,
+        updated_at: now,
+        message_count,
+        agent_id: None,
+        model: String::new(),
+        mode: String::new(),
+        config_choices: BTreeMap::new(),
+        session_id: None,
+        session_cwd: None,
+        session_agent_id: None,
+        design_fingerprint: None,
+    };
+    let bytes = serde_json::to_vec_pretty(&meta).map_err(|e| format!("encode recovered meta.json: {e}"))?;
+    write_private_atomic(&dir.join("meta.json"), &bytes).map_err(|e| format!("write recovered meta.json: {e}"))
+}
+
+/// Archive an existing `active/` folder under `key_dir/archive/` unless it is owned by
+/// `expected_owner_id` (same valid `meta.json` id) or holds no conversation content.
+fn preserve_existing_active_to_archive(key_dir: &Path, expected_owner_id: Option<&str>) -> Result<(), String> {
+    recover_pending_prev(key_dir);
     let existing_active = key_dir.join("active");
     if !existing_active.is_dir() {
         return Ok(());
     }
-    let has_transcript = fs::metadata(existing_active.join("transcript.jsonl")).map(|m| m.len() > 0).unwrap_or(false);
-    if !has_transcript {
+    if let Some(expected) = expected_owner_id
+        && active_owned_by(&existing_active, expected)
+    {
         return Ok(());
     }
+    if !active_dir_has_content(&existing_active) {
+        return Ok(());
+    }
+    let archive_root = key_dir.join("archive");
+    create_private_dir_all(&archive_root).map_err(|e| format!("create archive folder: {e}"))?;
     let archive_id = read_meta_id(&existing_active).unwrap_or_else(new_conversation_id);
-    let target = unique_archive_dir(&key_dir.join("archive"), &archive_id);
-    copy_dir_recursive(&existing_active, &target)
+    let target = unique_archive_dir(&archive_root, &archive_id);
+    let final_id = target.file_name().and_then(|n| n.to_str()).unwrap_or(&archive_id).to_string();
+    let staged = archive_root.join(format!(".preserve-tmp-{}-{}", std::process::id(), NEXT_CONV_SEQ.fetch_add(1, Ordering::Relaxed)));
+    if staged.exists() {
+        let _ = fs::remove_dir_all(&staged);
+    }
+    if let Err(e) = copy_dir_recursive(&existing_active, &staged).and_then(|()| ensure_archive_meta(&staged, &final_id)) {
+        let _ = fs::remove_dir_all(&staged);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&staged, &target) {
+        let _ = fs::remove_dir_all(&staged);
+        return Err(format!("could not commit preserved archive folder: {e}"));
+    }
+    Ok(())
 }
 
 fn merge_key_dir_move(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
@@ -1398,7 +1543,7 @@ fn merge_key_dir_move(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
     // `dst_dir` before merging incoming active & archives so prior history is never lost.
     let src_active = src_dir.join("active");
     if src_active.is_dir() {
-        preserve_existing_active_to_archive(dst_dir)?;
+        preserve_existing_active_to_archive(dst_dir, None)?;
         let dst_active = dst_dir.join("active");
         let staged = dst_dir.join(".active-merge-tmp");
         if staged.exists() {
@@ -1411,21 +1556,21 @@ fn merge_key_dir_move(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
     if src_archive.is_dir() {
         let dst_archive = dst_dir.join("archive");
         create_private_dir_all(&dst_archive).map_err(|e| format!("create archive folder: {e}"))?;
-        if let Ok(entries) = fs::read_dir(&src_archive) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !path.is_dir() {
-                    continue;
-                }
-                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                if !is_safe_segment(name) {
-                    continue;
-                }
-                let target = unique_archive_dir(&dst_archive, name);
-                copy_dir_recursive(&path, &target)?;
+        let entries = fs::read_dir(&src_archive).map_err(|e| format!("read {}: {e}", src_archive.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("archive dir entry: {e}"))?;
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
             }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !is_safe_segment(name) {
+                continue;
+            }
+            let target = unique_archive_dir(&dst_archive, name);
+            copy_dir_recursive(&path, &target)?;
         }
     }
     let _ = fs::remove_dir_all(src_dir);
@@ -1903,6 +2048,130 @@ mod tests {
         // Foreign conv_id returns Ok(false) without clobbering.
         assert!(!store.save_active_draft_only(&key, "other-conv", &draft).unwrap());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_active_and_archive_active_preserve_foreign_and_unreadable_active_chats() {
+        let (store, dir) = temp_store("ownership-rule");
+        let key = StoreKey::design("/tmp/ownership.sc").unwrap();
+
+        // 1. Foreign conversation on disk (e.g. second instance or Assistant following into a
+        //    design that already had its own chat) must be archived before replacing `active/`.
+        let first = sample_snapshot("conv-first", "Original design chat", 1000);
+        store.save_active(&key, &first).unwrap();
+
+        let second = sample_snapshot("conv-second", "Following or second-instance chat", 2000);
+        store.save_active(&key, &second).unwrap();
+
+        assert_eq!(store.load_active(&key).unwrap().unwrap().id, "conv-second");
+        let archives = store.list_archives(&key);
+        assert_eq!(archives.len(), 1);
+        assert_eq!(archives[0].id, "conv-first");
+        assert_eq!(archives[0].title, "Original design chat");
+
+        // 2. Unreadable / empty `meta.json` (e.g. simulated power cut) with intact
+        //    `transcript.jsonl` must NEVER be deleted by `save_active`, `save_active_draft_only`,
+        //    `clear_active_draft`, or `archive_active`: it is archived with synthesized metadata.
+        let key_corrupt = StoreKey::design("/tmp/powercut.sc").unwrap();
+        let intact = sample_snapshot("conv-intact", "Keep this transcript after power cut", 3000);
+        store.save_active(&key_corrupt, &intact).unwrap();
+        let active_dir = key_corrupt.dir(&dir).join("active");
+        fs::write(active_dir.join("meta.json"), b"").unwrap();
+
+        // Draft-only save and clear must refuse to overwrite/delete an unreadable `active/`.
+        let draft = StoredDraft { input: "x".into(), ..Default::default() };
+        assert!(!store.save_active_draft_only(&key_corrupt, "conv-intact", &draft).unwrap());
+        store.clear_active_draft(&key_corrupt, Some("conv-intact")).unwrap();
+        assert!(active_dir.join("transcript.jsonl").is_file());
+
+        // Saving a new draft-only conversation archives the unreadable `active/` with a readable meta.json.
+        let mut typed = sample_snapshot("conv-new-draft", "", 4000);
+        typed.items.clear();
+        typed.times.clear();
+        typed.draft = draft;
+        store.save_active(&key_corrupt, &typed).unwrap();
+        let recovered_archives = store.list_archives(&key_corrupt);
+        assert_eq!(recovered_archives.len(), 1);
+        assert_eq!(recovered_archives[0].title, "Keep this transcript after power cut");
+        assert_eq!(recovered_archives[0].message_count, 1);
+        let restored = store.restore_archive(&key_corrupt, &recovered_archives[0].id, None).unwrap().expect("restored");
+        assert_eq!(restored.items.len(), intact.items.len());
+
+        // 3. Clicking New chat (`archive_active` with an empty snapshot) when `meta.json` is empty
+        //    also preserves the intact `transcript.jsonl` into `archive/` instead of deleting it.
+        let key_newchat = StoreKey::design("/tmp/powercut-newchat.sc").unwrap();
+        store.save_active(&key_newchat, &intact).unwrap();
+        fs::write(key_newchat.dir(&dir).join("active").join("meta.json"), b"").unwrap();
+        let mut empty_snap = sample_snapshot("conv-blank", "", 5000);
+        empty_snap.items.clear();
+        empty_snap.times.clear();
+        empty_snap.draft = StoredDraft::default();
+        store.archive_active(&key_newchat, &empty_snap).unwrap();
+        let preserved = store.list_archives(&key_newchat);
+        assert_eq!(preserved.len(), 1);
+        assert_eq!(preserved[0].title, "Keep this transcript after power cut");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_design_through_symlinked_folder_preserves_active_and_archives_after_rename() {
+        use std::os::unix::fs::symlink;
+        let (store, dir) = temp_store("symlink-rename");
+        let real_folder = dir.join("real_designs");
+        let link_folder = dir.join("linked_designs");
+        fs::create_dir_all(&real_folder).unwrap();
+        symlink(&real_folder, &link_folder).unwrap();
+
+        let old_real = real_folder.join("bracket.sc");
+        let new_real = real_folder.join("bracket-v2.sc");
+        fs::write(&old_real, b"design").unwrap();
+
+        let old_via_link = link_folder.join("bracket.sc").to_string_lossy().into_owned();
+        let new_via_link = link_folder.join("bracket-v2.sc").to_string_lossy().into_owned();
+
+        let old_key = StoreKey::design(&old_via_link).unwrap();
+        store.archive_active(&old_key, &sample_snapshot("conv-old", "Earlier symlink chat", 1000)).unwrap();
+        store.save_active(&old_key, &sample_snapshot("conv-cur", "Current symlink chat", 2000)).unwrap();
+
+        // Rename the file on disk BEFORE calling `move_design` (matching host rename order).
+        fs::rename(&old_real, &new_real).unwrap();
+        assert!(!old_real.exists());
+
+        store.move_design(&old_via_link, &new_via_link).unwrap();
+
+        let new_key = StoreKey::design(&new_via_link).unwrap();
+        assert_eq!(store.load_active(&new_key).unwrap().unwrap().id, "conv-cur");
+        let archives = store.list_archives(&new_key);
+        assert_eq!(archives.len(), 1);
+        assert_eq!(archives[0].id, "conv-old");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merge_key_dir_move_stops_without_deleting_source_when_archive_is_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+        let (store, dir) = temp_store("merge-unreadable-archive");
+        let src_key = StoreKey::unsaved("rec-src").unwrap();
+        let dst_key = StoreKey::design("/tmp/merge-dst.sc").unwrap();
+        store.archive_active(&src_key, &sample_snapshot("conv-src-arch", "Keep me", 1000)).unwrap();
+        store.save_active(&dst_key, &sample_snapshot("conv-dst", "Existing dst", 1500)).unwrap();
+
+        let src_dir = src_key.dir(&dir);
+        let dst_dir = dst_key.dir(&dir);
+        let src_archive = src_dir.join("archive");
+        fs::set_permissions(&src_archive, fs::Permissions::from_mode(0o000)).unwrap();
+        // Skip permission-denial assertion if running as root where mode 000 is still readable.
+        if fs::read_dir(&src_archive).is_err() {
+            let err = merge_key_dir_move(&src_dir, &dst_dir);
+            assert!(err.is_err(), "unreadable archive folder must return Err");
+            assert!(src_dir.is_dir(), "source folder must not be deleted on archive read error");
+        }
+        let _ = fs::set_permissions(&src_archive, fs::Permissions::from_mode(0o700));
         let _ = fs::remove_dir_all(&dir);
     }
 }

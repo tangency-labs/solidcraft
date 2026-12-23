@@ -10,7 +10,8 @@
     "ui.agent_chat_history_open": "Open",
     "ui.agent_chat_history_open_anyway": "Open anyway",
     "ui.agent_chat_history_title": "Previous chats",
-    "ui.agent_chat_history_untitled": "Untitled conversation"
+    "ui.agent_chat_history_untitled": "Untitled conversation",
+    "ui.agent_chat_restore_failed": "Could not open the selected conversation: {error}"
   },
   "ar": {
     "ui.agent_chat_archive_failed": "تعذر أرشفة المحادثة الحالية قبل بدء محادثة جديدة: {error}",
@@ -23,7 +24,8 @@
     "ui.agent_chat_history_open": "فتح",
     "ui.agent_chat_history_open_anyway": "فتح على أي حال",
     "ui.agent_chat_history_title": "المحادثات السابقة",
-    "ui.agent_chat_history_untitled": "محادثة بدون عنوان"
+    "ui.agent_chat_history_untitled": "محادثة بدون عنوان",
+    "ui.agent_chat_restore_failed": "تعذر فتح المحادثة المحددة: {error}"
   },
   "de": {
     "ui.agent_chat_archive_failed": "Das aktuelle Gespräch konnte vor dem Starten eines neuen Chats nicht archiviert werden: {error}",
@@ -36,7 +38,8 @@
     "ui.agent_chat_history_open": "Öffnen",
     "ui.agent_chat_history_open_anyway": "Trotzdem öffnen",
     "ui.agent_chat_history_title": "Frühere Chats",
-    "ui.agent_chat_history_untitled": "Unbenannte Unterhaltung"
+    "ui.agent_chat_history_untitled": "Unbenannte Unterhaltung",
+    "ui.agent_chat_restore_failed": "Das ausgewählte Gespräch konnte nicht geöffnet werden: {error}"
   },
   "he": {
     "ui.agent_chat_archive_failed": "לא ניתן היה לשמור את השיחה הנוכחית בארכיון לפני התחלת צ'אט חדש: {error}",
@@ -49,7 +52,8 @@
     "ui.agent_chat_history_open": "פתיחה",
     "ui.agent_chat_history_open_anyway": "לפתוח בכל זאת",
     "ui.agent_chat_history_title": "צ'אטים קודמים",
-    "ui.agent_chat_history_untitled": "שיחה ללא כותרת"
+    "ui.agent_chat_history_untitled": "שיחה ללא כותרת",
+    "ui.agent_chat_restore_failed": "לא ניתן היה לפתוח את השיחה שנבחרה: {error}"
   },
   "ja": {
     "ui.agent_chat_archive_failed": "新しいチャットを開始する前に現在の会話をアーカイブできませんでした: {error}",
@@ -62,7 +66,8 @@
     "ui.agent_chat_history_open": "開く",
     "ui.agent_chat_history_open_anyway": "そのまま開く",
     "ui.agent_chat_history_title": "過去のチャット",
-    "ui.agent_chat_history_untitled": "無題の会話"
+    "ui.agent_chat_history_untitled": "無題の会話",
+    "ui.agent_chat_restore_failed": "選択した会話を開けませんでした: {error}"
   },
   "ko": {
     "ui.agent_chat_archive_failed": "새 채팅을 시작하기 전에 현재 대화를 보관하지 못했습니다: {error}",
@@ -75,7 +80,8 @@
     "ui.agent_chat_history_open": "열기",
     "ui.agent_chat_history_open_anyway": "그래도 열기",
     "ui.agent_chat_history_title": "이전 채팅",
-    "ui.agent_chat_history_untitled": "제목 없는 대화"
+    "ui.agent_chat_history_untitled": "제목 없는 대화",
+    "ui.agent_chat_restore_failed": "선택한 대화를 열 수 없습니다: {error}"
   },
   "vi": {
     "ui.agent_chat_archive_failed": "Không thể lưu trữ cuộc trò chuyện hiện tại trước khi bắt đầu cuộc trò chuyện mới: {error}",
@@ -88,7 +94,8 @@
     "ui.agent_chat_history_open": "Mở",
     "ui.agent_chat_history_open_anyway": "Vẫn mở",
     "ui.agent_chat_history_title": "Cuộc trò chuyện trước đó",
-    "ui.agent_chat_history_untitled": "Cuộc trò chuyện chưa đặt tên"
+    "ui.agent_chat_history_untitled": "Cuộc trò chuyện chưa đặt tên",
+    "ui.agent_chat_restore_failed": "Không thể mở cuộc trò chuyện đã chọn: {error}"
   },
   "zh": {
     "ui.agent_chat_archive_failed": "开始新聊天前无法归档当前对话：{error}",
@@ -101,6 +108,7 @@
     "ui.agent_chat_history_open": "打开",
     "ui.agent_chat_history_open_anyway": "仍然打开",
     "ui.agent_chat_history_title": "历史聊天",
-    "ui.agent_chat_history_untitled": "未命名对话"
+    "ui.agent_chat_history_untitled": "未命名对话",
+    "ui.agent_chat_restore_failed": "无法打开所选对话：{error}"
   }
 }

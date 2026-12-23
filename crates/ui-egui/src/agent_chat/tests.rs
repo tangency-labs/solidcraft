@@ -13508,3 +13508,152 @@ fn persistence_failed_save_backs_off_instead_of_retrying_every_frame() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn persistence_following_chat_opening_design_archives_designs_existing_chat() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-chat-follow-open-{}-{}", std::process::id(), store::new_conversation_id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store_dir = dir.join("store");
+    let bracket_path = dir.join("bracket.sc").to_string_lossy().into_owned();
+
+    // Pre-populate `bracket.sc` with its own saved chat.
+    {
+        let mut setup = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        setup.agent_chat.store_root = Some(store_dir.clone());
+        setup.session.path = Some(bracket_path.clone());
+        setup.agent_chat.push(Item::User {
+            text: "Bracket original chat".into(),
+            image: false,
+            pictures: Vec::new(),
+            context: Context::default(),
+            files: Vec::new(),
+            quotes: Vec::new(),
+        });
+        persist_active_now(&mut setup);
+    }
+
+    // Assistant conversation follows into `bracket.sc`: `restore_for_path` keeps the active
+    // conversation because it is non-empty, and saving must archive `bracket.sc`'s prior chat.
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    app.agent_chat.store_root = Some(store_dir.clone());
+    app.agent_chat.following_document = true;
+    app.agent_chat.push(Item::User {
+        text: "Open bracket.sc and make the hole bigger".into(),
+        image: false,
+        pictures: Vec::new(),
+        context: Context::default(),
+        files: Vec::new(),
+        quotes: Vec::new(),
+    });
+    app.session.path = Some(bracket_path.clone());
+    restore_for_path(&mut app, &bracket_path);
+    assert_eq!(app.agent_chat.items.len(), 1);
+    persist_active_now(&mut app);
+
+    let store = store::Store::new(store_dir.clone());
+    let key = store::StoreKey::design(&bracket_path).unwrap();
+    let archives = store.list_archives(&key);
+    assert_eq!(archives.len(), 1, "bracket.sc's original chat must be archived, not lost");
+    assert_eq!(archives[0].title, "Bracket original chat");
+
+    // Restoring that archived chat resets the scroll state so it starts cleanly at its own view.
+    app.agent_chat.conversation_scroll_id = 42;
+    restore_archive(&mut app, &archives[0].id);
+    assert_eq!(app.agent_chat.conversation_scroll_id, 0, "restore_archive must reset scroll state");
+    assert!(matches!(&app.agent_chat.items[0], Item::User { text, .. } if text == "Bracket original chat"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn persistence_second_instance_typing_archives_first_instances_chat() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-chat-two-instances-{}-{}", std::process::id(), store::new_conversation_id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store_dir = dir.join("store");
+    let design_path = dir.join("shared.sc").to_string_lossy().into_owned();
+
+    // Instance 1 opens the design and saves a conversation.
+    let mut inst1 = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    inst1.agent_chat.store_root = Some(store_dir.clone());
+    inst1.session.path = Some(design_path.clone());
+    inst1.agent_chat.push(Item::User {
+        text: "Instance 1 conversation".into(),
+        image: false,
+        pictures: Vec::new(),
+        context: Context::default(),
+        files: Vec::new(),
+        quotes: Vec::new(),
+    });
+    persist_active_now(&mut inst1);
+
+    // Instance 2 had the same design open with a different conversation id and types a letter.
+    let mut inst2 = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    inst2.agent_chat.store_root = Some(store_dir.clone());
+    inst2.session.path = Some(design_path.clone());
+    inst2.agent_chat.conv_id = "conv-instance-2".into();
+    inst2.agent_chat.has_saved_on_disk = true;
+    inst2.agent_chat.input = "a".into();
+    persist_active_now(&mut inst2);
+
+    let store = store::Store::new(store_dir.clone());
+    let key = store::StoreKey::design(&design_path).unwrap();
+    let archives = store.list_archives(&key);
+    assert_eq!(archives.len(), 1, "instance 1's saved chat must be archived instead of overwritten");
+    assert_eq!(archives[0].title, "Instance 1 conversation");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn persistence_empty_meta_json_is_archived_on_typing_or_new_chat() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-chat-empty-meta-{}-{}", std::process::id(), store::new_conversation_id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store_dir = dir.join("store");
+    let design_path = dir.join("powercut.sc").to_string_lossy().into_owned();
+    let key = store::StoreKey::design(&design_path).unwrap();
+
+    // Save a chat, then empty `meta.json` to simulate a truncated metadata file.
+    {
+        let mut setup = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        setup.agent_chat.store_root = Some(store_dir.clone());
+        setup.session.path = Some(design_path.clone());
+        setup.agent_chat.push(Item::User {
+            text: "Survives truncated meta.json".into(),
+            image: false,
+            pictures: Vec::new(),
+            context: Context::default(),
+            files: Vec::new(),
+            quotes: Vec::new(),
+        });
+        persist_active_now(&mut setup);
+    }
+    std::fs::write(key.dir(&store_dir).join("active").join("meta.json"), b"").unwrap();
+
+    // Reopen -> `restore_for_path` logs warning and leaves blank chat; typing one letter saves
+    // without losing the intact transcript.
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    app.agent_chat.store_root = Some(store_dir.clone());
+    app.session.path = Some(design_path.clone());
+    restore_for_path(&mut app, &design_path);
+    assert!(app.agent_chat.items.is_empty());
+    app.agent_chat.input = "x".into();
+    persist_active_now(&mut app);
+
+    let store = store::Store::new(store_dir.clone());
+    let archives = store.list_archives(&key);
+    assert_eq!(archives.len(), 1);
+    assert_eq!(archives[0].title, "Survives truncated meta.json");
+
+    // Re-corrupt and verify clicking New chat also preserves rather than deletes.
+    restore_archive(&mut app, &archives[0].id);
+    std::fs::write(key.dir(&store_dir).join("active").join("meta.json"), b"").unwrap();
+    let mut app2 = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    app2.agent_chat.store_root = Some(store_dir.clone());
+    app2.session.path = Some(design_path.clone());
+    restore_for_path(&mut app2, &design_path);
+    new_chat(&mut app2);
+    let archives2 = store.list_archives(&key);
+    assert!(archives2.iter().any(|a| a.title == "Survives truncated meta.json"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
