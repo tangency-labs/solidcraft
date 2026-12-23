@@ -981,10 +981,10 @@ pub struct MissingCharacters {
 }
 
 /// The fonts a search found: each one's name and the characters it is named for.
-type FontsFound = Vec<(String, Vec<char>)>;
+pub(crate) type FontsFound = Vec<(String, Vec<char>)>;
 
 /// What a search for fonts is asked: the font folders, whose Han the text wants, bold, italic and the characters.
-type FontsWanted = (Vec<PathBuf>, Han, bool, bool, Vec<char>);
+pub(crate) type FontsWanted = (Vec<PathBuf>, Han, bool, bool, Vec<char>);
 
 /// Most answers of [`fonts_with`] kept; past it the table starts again.
 const MAX_FONTS_FOUND: usize = 64;
@@ -1024,7 +1024,7 @@ fn fonts_with(wanted: FontsWanted) -> Option<FontsFound> {
     None
 }
 
-fn search_fonts_with((dirs, han, bold, italic, characters): &FontsWanted) -> FontsFound {
+pub(crate) fn search_fonts_with((dirs, han, bold, italic, characters): &FontsWanted) -> FontsFound {
     let style = TextStyle { bold: *bold, italic: *italic, ..TextStyle::default() };
     let queries: Vec<Query> = characters.iter().map(|ch| Query::new(dirs, *han, *bold, *italic, *ch)).collect();
     let answers = fallback::answers(&queries, true).unwrap_or_default();
@@ -1043,7 +1043,11 @@ fn search_fonts_with((dirs, han, bold, italic, characters): &FontsWanted) -> Fon
         let family = face_family(&face)
             .filter(|name| !name.starts_with('.') && check_family(name).is_ok() && normalize(name) != normalize(DEFAULT_FONT_FAMILY))
             .and_then(|name| {
-                let (chosen, _, _) = find_style_in(dirs, &name, *bold, *italic).ok()??;
+                let (mut chosen, face_bold, _) = find_style_in(dirs, &name, *bold, *italic).ok()??;
+                if *bold && !face_bold && variable_bold(&chosen).is_none() {
+                    // Edit Text turns Bold off for a family without it, which can set the text in another of its faces.
+                    (chosen, _, _) = find_style_in(dirs, &name, false, *italic).ok()??;
+                }
                 has(&chosen, *ch).then_some((name, chosen))
             });
         // A file is set in its first face.

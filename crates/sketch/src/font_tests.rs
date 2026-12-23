@@ -36,6 +36,11 @@ pub(crate) fn build_font(family: &str, glyphs: &[Glyph]) -> Vec<u8> {
 
 /// The same font with explicit hhea ascent, descent and line gap, and format-12 characters mapped to glyph zero.
 fn build_font_with(family: &str, glyphs: &[Glyph], metrics: [i16; 3], notdef: &[char]) -> Vec<u8> {
+    build_font_named(family, &format!("{family} Regular"), glyphs, metrics, notdef)
+}
+
+/// The same font with an explicit full name.
+fn build_font_named(family: &str, full: &str, glyphs: &[Glyph], metrics: [i16; 3], notdef: &[char]) -> Vec<u8> {
     fn u16s(out: &mut Vec<u8>, values: &[u16]) {
         values.iter().for_each(|v| out.extend(v.to_be_bytes()));
     }
@@ -101,7 +106,7 @@ fn build_font_with(family: &str, glyphs: &[Glyph], metrics: [i16; 3], notdef: &[
         u32s(&mut cmap, &[c, c, g]);
     }
     // name: family (1), style (2), full name (4), all Windows Unicode.
-    let strings = [(1u16, family.to_string()), (2, "Regular".to_string()), (4, format!("{family} Regular"))];
+    let strings = [(1u16, family.to_string()), (2, "Regular".to_string()), (4, full.to_string())];
     let (mut name, mut storage) = (Vec::new(), Vec::new());
     u16s(&mut name, &[0, strings.len() as u16, 6 + 12 * strings.len() as u16]);
     for (id, s) in &strings {
@@ -930,6 +935,30 @@ fn missing_characters_are_named_with_the_installed_fonts_that_have_them() {
 
     let drawn = crate::text::text_geometry_styled_in(dirs, None, "A\u{25B6}B", Vec2::ZERO, 10.0, 0.0, &TextStyle::default(), None).unwrap();
     assert_eq!(drawn, text_geometry("A?B", Vec2::ZERO, 10.0, 0.0).unwrap(), "the note changes no outline");
+}
+
+/// A bold text asks a family without a bold face for its nearest one; with Bold turned off the family can give another.
+/// The character is looked for in that one, so a family that would not show it isn't named.
+#[test]
+fn a_family_without_bold_is_checked_in_the_face_it_gives_once_bold_is_off() {
+    use crate::fonts::fallback::Han;
+    let folder = Folder::new("missing-characters-bold");
+    let glyph = |ch: char| Glyph { ch, advance: 700, contours: vec![block(100, 0, 600, 700)] };
+    let metrics = [800, -200, 0];
+    let has = folder.0.join("a.ttf");
+    std::fs::write(&has, build_font_named("Test Pair", "Test Pair Book", &[glyph('\u{2605}')], metrics, &[])).unwrap();
+    std::fs::write(folder.0.join("b.ttf"), build_font_named("Test Pair", "Test Pair", &[glyph('A')], metrics, &[])).unwrap();
+    let dirs = std::slice::from_ref(&folder.0);
+    let star = |bold: bool| {
+        let (face, _, _) = crate::fonts::find_style_in(dirs, "Test Pair", bold, false).unwrap().expect("a face of the family");
+        let metrics = TextMetrics::new(&face, &TextStyle::default()).unwrap();
+        metrics.missing("\u{2605}").is_empty()
+    };
+    assert!(star(true) && !star(false), "the two styles give two faces");
+    for bold in [true, false] {
+        let found = crate::text::search_fonts_with(&(dirs.to_vec(), Han::SimplifiedChinese, bold, false, vec!['\u{2605}']));
+        assert_eq!(found, [(has.display().to_string(), vec!['\u{2605}'])], "bold: {bold}");
+    }
 }
 
 #[test]
