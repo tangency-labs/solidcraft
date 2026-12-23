@@ -1,0 +1,5 @@
+{
+  "issue": "tangency-labs/solidcraft#34345",
+  "reason": "T-7073 (https://tickets.solidcraft.io/t/7073): an equal chamfer on an open tangent chain whose wedge varies (58 to 140 degrees) is built with one wedge for the whole chain and constant offsets (two_offsets prepare_sized_offsets: only closed unanchored chains go stationwise), so its setback runs 0.55 to 4.2 mm for the 3 mm asked and the band pinches towards both ends. The kernel gives the rig result (volume 696108.9, removed 442.6 mm3) where a 3 mm setback removes 492 to 556 mm3 (expected volume [695995.5, 696059.5])",
+  "fails": "volume 696108.8965989627 outside [695995.5, 696059.5]"
+}
