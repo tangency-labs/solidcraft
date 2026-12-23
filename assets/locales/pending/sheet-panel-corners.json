@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.sheet_panel_corners": "Sheet corners",
+    "ui.sheet_panel_corners_tip": "Pick a flat sheet metal face to select its free outer corners instead of its boundary edges."
+  },
+  "ar": {
+    "ui.sheet_panel_corners": "زوايا الصفيحة",
+    "ui.sheet_panel_corners_tip": "اختر وجهاً مستوياً من الصفيحة المعدنية لتحديد زواياه الخارجية الحرة بدلاً من حواف حدوده."
+  },
+  "de": {
+    "ui.sheet_panel_corners": "Blechecken",
+    "ui.sheet_panel_corners_tip": "Eine ebene Blechfläche wählen, um ihre freien Außenecken statt ihrer Randkanten auszuwählen."
+  },
+  "he": {
+    "ui.sheet_panel_corners": "פינות הפח",
+    "ui.sheet_panel_corners_tip": "יש לבחור פאה מישורית של הפח כדי לבחור את הפינות החיצוניות החופשיות שלה במקום את שפות הגבול שלה."
+  },
+  "ja": {
+    "ui.sheet_panel_corners": "板金の角",
+    "ui.sheet_panel_corners_tip": "板金の平面を選ぶと、境界のエッジではなく、曲げにつながっていない外側の角が選択されます。"
+  },
+  "ko": {
+    "ui.sheet_panel_corners": "판금 모서리",
+    "ui.sheet_panel_corners_tip": "판금의 평평한 면을 선택하면 경계 모서리 대신 굽힘에 연결되지 않은 바깥쪽 모퉁이가 선택됩니다."
+  },
+  "vi": {
+    "ui.sheet_panel_corners": "Góc tấm",
+    "ui.sheet_panel_corners_tip": "Chọn một mặt phẳng của tấm kim loại để chọn các góc ngoài tự do thay vì các cạnh biên của mặt đó."
+  },
+  "zh": {
+    "ui.sheet_panel_corners": "钣金外角",
+    "ui.sheet_panel_corners_tip": "拾取钣金平面可选择其未连接折弯的外角，而非该面的边界边。"
+  }
+}

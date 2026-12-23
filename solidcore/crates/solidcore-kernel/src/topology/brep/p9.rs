@@ -2729,15 +2729,19 @@ fn redistribute_inner_loops(
     // Not upstream (WR-527, #1526/#1527): on a plane, or on a cone or cylinder whose outer
     // loop lifts to a disk ([`new_face_outer_box`]), the region a loop bounds lies within the
     // loop's box, so an inner loop sampled outside the box of the new face's outer loop
-    // is not in the new face and stays: only when every edge has a box.
-    let new_outer_box = new_face_outer_box(k, b, face, new_face, missing_new)?;
+    // is not in the new face and stays: only when every edge has a box. On any other surface
+    // the box is that of the surface's patch inside the loop ([`face_patch_box`], #36481).
     // Not upstream (#12063): the same holds for the face that keeps the original record.
     // Each inner loop lies in one of the two faces (the cut runs between the loops, not
     // through them), so a loop sampled outside the box of this face's outer loop is in
     // the new face and moves without being classified. Where the cut takes a small piece
     // off a face holding many loops, the new face is often the large rest: its box holds
     // every loop, and every loop moves, each classified, at every cut.
-    let kept_outer_box = new_face_outer_box(k, b, new_face, face, missing_original)?;
+    // Both boxes are taken at the first inner loop to place: a cut that leaves the face no
+    // other loop (each piece a face is built of, its loop closing on the face's natural
+    // domain) reads neither. They only read the B-rep, and nothing before the first loop
+    // writes it, so they are the boxes the face had here.
+    let mut boxes = None;
 
     // Not upstream (#12063): the C++ starts the scan over after each move. Whether a loop
     // moves is decided from its own sample point against the two faces' outer loops (both
@@ -2758,6 +2762,16 @@ fn redistribute_inner_loops(
                 "inner loop has null vertex",
             )?;
             (b.vertex(v)?.point, b.vertex(v)?.tolerance)
+        };
+        let (new_outer_box, kept_outer_box) = if let Some(both) = boxes {
+            both
+        } else {
+            let both = (
+                new_face_outer_box(k, b, face, new_face, missing_new)?,
+                new_face_outer_box(k, b, new_face, face, missing_original)?,
+            );
+            boxes = Some(both);
+            both
         };
         // (WR-527) no move - the test point is outside the new face's outer loop
         // box, even at the retry tolerance below
@@ -2872,9 +2886,60 @@ fn redistribute_inner_loops(
     Ok(())
 }
 
+/// Not upstream (#36481): the box of the patch of `face`'s surface over the UV hull
+/// ([`WindingHull`]) of its outer loop, which holds the whole face; `None` where that is not
+/// shown.
+///
+/// A face on a curved surface may bulge out of the box of its edges, so the box is the
+/// surface's ([`Surface::certified_bounding_box`]: the control points of the patch alone). The
+/// face lies over the hull where the outer loop's trims all lie inside the surface's natural
+/// domain, close up in both parameters without a step across a seam, and run with the face on
+/// their left ([`cone_outer_loop_lifts_to_disk`] with no period, along each parameter): the
+/// loop then bounds a disk of the domain, and a disk lies in the convex hull of its boundary.
+///
+/// A coil's walls take several hundred holes where its turns touch another body, and each cut
+/// classified every hole made before it.
+///
+/// # Errors
+///
+/// A cancellation, or an unported call.
+///
+/// [`WindingHull`]: crate::query::loop::WindingHull
+fn face_patch_box(
+    k: &Kernel,
+    b: &Brep,
+    face: FaceId,
+) -> Result<Option<crate::geom::extent3d::Extent3d>> {
+    let outer = crate::topology::face::p2::outer_loops(b, face)?;
+    let (Some(surface), [l]) = (b.face(face)?.surface.as_ref(), outer.as_slice()) else {
+        return Ok(None);
+    };
+    let domain = match surface.natural_uv_domain_with_nurb(k) {
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+        Ok(domain) => domain,
+    };
+    let Some(patch) =
+        crate::query::r#loop::WindingHull::of(k, b, *l).and_then(|hull| hull.within(&domain))
+    else {
+        return Ok(None);
+    };
+    for swap_uv in [false, true] {
+        if !cone_outer_loop_lifts_to_disk(k, b, face, swap_uv, false)? {
+            return Ok(None);
+        }
+    }
+    match surface.certified_bounding_box(k, &patch) {
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(_) => Ok(None),
+        Ok(patch_box) => Ok(patch_box),
+    }
+}
+
 /// The box of `new_face`'s outer loop edges, each grown by its tolerance, that holds the
 /// whole face (the fork's `sNewFOuterBox`, WR-527), or `None` where that is not shown: an
-/// edge without a curve or a box, or faces on other surfaces.
+/// edge without a curve or a box. On a surface of another kind than the two below, the box of
+/// the surface's patch over the loop ([`face_patch_box`]).
 ///
 /// - **Planes.** A plane region lies within the convex hull of the loop that bounds it.
 /// - **Cones and cylinders** (#14453), when [`cone_outer_loop_lifts_to_disk`] holds and the
@@ -2915,7 +2980,11 @@ fn new_face_outer_box(
     };
     let kind = ruled(new_face)?;
     let Some(kind) = kind else {
-        return Ok(None);
+        return if missing_new {
+            Ok(None)
+        } else {
+            face_patch_box(k, b, new_face)
+        };
     };
     if ruled(face)? != Some(kind) {
         return Ok(None);
@@ -2990,7 +3059,8 @@ fn new_face_outer_box(
 ///   lower bound above 0 passes.
 ///
 /// `false` (no box) for anything else: not one outer loop, a missing trim, a trim with a
-/// recorded drop failure, no NURBS form or a parameter range other than its edge's, a
+/// recorded drop failure, no NURBS form or a parameter range other than its edge's (but for
+/// rounding), a
 /// period that is not finite and positive, gaps of half a period or more, an undecided
 /// area, or any error but a cancellation or an unported call (which are returned).
 fn cone_outer_loop_lifts_to_disk(
@@ -3063,7 +3133,12 @@ fn cone_outer_loop_lifts_to_disk_or_err(
         let Some(bs) = trim.b_spline_base() else {
             return Ok(false);
         };
-        if failed || range.min() != interval.min() || range.max() != interval.max() {
+        // (a split edge's interval may differ from its trim's by rounding, 2e-12 on a coil's
+        // walls, #36481; what the trim misses at an end is in the gaps below)
+        let rounding = 1e-9 * interval.length();
+        let covers = (range.min() - interval.min()).abs() <= rounding
+            && (range.max() - interval.max()).abs() <= rounding;
+        if failed || !covers {
             return Ok(false);
         }
         let Ok(curve) = NurbsCurve::of(bs) else {
