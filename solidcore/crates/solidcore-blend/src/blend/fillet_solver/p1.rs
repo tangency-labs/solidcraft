@@ -881,7 +881,10 @@ impl FilletSolver {
     /// The station's offset ratio a point found by the solve carries
     /// ([`FilletSolver::stamp_station_ratio`]), where two different station setbacks are held.
     pub(crate) fn station_ratio_of(&self, tsect: &TsectPnt) -> Option<f64> {
-        if !self.station_size().is_some_and(|size| !size.one_offset()) {
+        if self
+            .station_size()
+            .is_none_or(crate::surface::procedural_blend::chamfer::StationSize::one_offset)
+        {
             return None;
         }
         tsect
