@@ -196,6 +196,27 @@ fn a_merged_face_takes_the_shared_stem_or_the_first_name_and_answers_to_the_othe
     assert_eq!(matches(&names, 0, "F9:top"), Some(Match::Alias));
 }
 
+/// Two rounds one fillet made, joined into one face, come in the kernel's face order, which
+/// round-off can turn round (#36546): the name is the first in name order either way, and both
+/// names find the face. A third face's name is still an alias.
+#[test]
+fn two_rounds_of_one_fillet_made_one_face_are_named_the_same_in_either_order() {
+    let (a, b, wall) = ("F3:blend(F2:side:l2|F2:side:l3)", "F3:blend(F2:side:l3|F2:side:l4)", "F8:side:a1");
+    for order in [[a, b, wall], [b, a, wall]] {
+        let m = merged(named(&order)).unwrap();
+        assert_eq!((m.name.as_str(), m.synonyms.as_slice(), m.aliases.as_slice()), (a, [b.to_string()].as_slice(), [wall.to_string()].as_slice()));
+    }
+    // The edge it shares with another face, written with the other name: the sides in order again,
+    // the number after them.
+    let edge = format!("{a}|F8:bottom~2");
+    assert_eq!(edge_written_with(&edge, a, b), Some(format!("{b}|F8:bottom~2")));
+    assert_eq!(edge_written_with(&edge, "F2:top", b), None);
+    // Rounds of two fillets are no twins: the first keeps its name, the other is an alias.
+    let other = "F5:blend(F2:side:l1|F2:side:l2)";
+    let m = merged(named(&[other, a])).unwrap();
+    assert_eq!((m.name.as_str(), m.synonyms.len(), m.aliases.as_slice()), (other, 0, [a.to_string()].as_slice()));
+}
+
 /// A side drawn in two collinear pieces is one face its feature made from both: each piece's role
 /// names that very face, a piece of it once it is split. Joined with another feature's face, it
 /// keeps them, and the other face's names are aliases only.

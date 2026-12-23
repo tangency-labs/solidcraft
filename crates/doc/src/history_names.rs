@@ -588,6 +588,25 @@ impl<'a> OperandNames<'a> {
         }
     }
 
+    /// The other names of edge `edge`, named `name`: those it has by the names of the other rounds
+    /// a face beside it was made of (see [`merged`]).
+    fn edge_twins(&self, edge: usize, name: &str) -> Vec<String> {
+        let mut all = vec![name.to_string()];
+        let uses = self.body.as_ref().and_then(|body| body.body.topology().edge_uses(edge));
+        for face in uses.into_iter().flatten().map(|u| u.face as usize) {
+            let Some((own, info)) = self.names.faces.get(face).zip(self.names.info.get(face)) else { continue };
+            for twin in info.synonyms.iter().filter(|twin| twin_blends(own, twin)) {
+                let more: Vec<String> = all.iter().filter_map(|n| edge_written_with(n, own, twin)).collect();
+                for n in more {
+                    if all.len() <= MAX_EDGE_TWINS && !all.contains(&n) {
+                        all.push(n);
+                    }
+                }
+            }
+        }
+        all.split_off(1)
+    }
+
     /// The name of edge `edge`, and whether it is exact.
     fn edge(&self, edge: usize) -> Option<(String, bool)> {
         match self.operand {
@@ -774,8 +793,11 @@ fn from_origins(face: &FaceProv, operands: &[OperandNames], fid: u64) -> Option<
                 }
             }
             FaceOrigin::Edge { operand, edge } => {
-                let (edge, verified) = operands.get(operand)?.edge(edge)?;
-                Named { name: format!("F{fid}:blend({edge})"), verified, ..Named::default() }
+                let op = operands.get(operand)?;
+                let (name, verified) = op.edge(edge)?;
+                // The blend is named after the edge, so it too answers to the edge's other names.
+                let synonyms = op.edge_twins(edge, &name).iter().map(|twin| format!("F{fid}:blend({twin})")).collect();
+                Named { name: format!("F{fid}:blend({name})"), synonyms, verified, ..Named::default() }
             }
             FaceOrigin::Offset { operand, face } => {
                 let source = operands.get(operand)?.face(face, fid)?;
@@ -810,7 +832,12 @@ fn merged(names: Vec<Named>) -> Option<Named> {
         }
         common = crate::naming::parent_piece(c);
     }
-    let name = common_piece(&names).or_else(|| common.map(str::to_string)).unwrap_or(first);
+    let shared = common_piece(&names).or_else(|| common.map(str::to_string));
+    // Rounds one feature made (two fillet faces a join makes one) come in the kernel's face order,
+    // which round-off far below the tolerance turns round: the first in name order, the order of
+    // the edges they round, gives the face its name, and each of them still names it.
+    let twins = shared.is_none();
+    let name = shared.unwrap_or_else(|| names.iter().map(|n| &n.name).filter(|n| twin_blends(n, &first)).min().cloned().unwrap_or(first));
     let (mut aliases, mut synonyms): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
     // The former name of the face whose name it takes, when only one face has it (see `FaceInfo::former`).
     let former = match names.as_slice() {
@@ -818,7 +845,13 @@ fn merged(names: Vec<Named>) -> Option<Named> {
         _ => None,
     };
     for n in names {
-        let (kept, merged) = if n.name == name { (n.synonyms, n.aliases) } else { (Vec::new(), [vec![n.name], n.synonyms, n.aliases].concat()) };
+        let (kept, merged) = if n.name == name {
+            (n.synonyms, n.aliases)
+        } else if twins && twin_blends(&n.name, &name) {
+            ([vec![n.name], n.synonyms].concat(), n.aliases)
+        } else {
+            (Vec::new(), [vec![n.name], n.synonyms, n.aliases].concat())
+        };
         for synonym in kept {
             if synonym != name && !synonyms.contains(&synonym) {
                 synonyms.push(synonym);
@@ -831,6 +864,27 @@ fn merged(names: Vec<Named>) -> Option<Named> {
         }
     }
     Some(Named { name, aliases, synonyms, verified, origins: None, ordinal, former })
+}
+
+/// Whether `a` and `b` name rounds (or chamfers) one feature made.
+fn twin_blends(a: &str, b: &str) -> bool {
+    use crate::persistent_name::{is_blend, made_by};
+    made_by(a).is_some_and(|feature| made_by(b) == Some(feature)) && is_blend(a) && is_blend(b)
+}
+
+/// The most other names kept for the blend of one edge.
+const MAX_EDGE_TWINS: usize = 8;
+
+/// Edge name `edge` as it reads with face name `from` written as `to`: its sides in order, and its
+/// number after them. `None` when no side is `from`.
+fn edge_written_with(edge: &str, from: &str, to: &str) -> Option<String> {
+    let core = crate::piece_names::strip_edge_number(edge);
+    let number = edge.strip_prefix(core)?;
+    let mut sides = crate::name_lookup::split_top_level_bars(core);
+    let side = sides.iter_mut().find(|side| **side == from)?;
+    *side = to;
+    sides.sort_unstable();
+    Some(format!("{}{number}", sides.join("|")))
 }
 
 /// The name the faces have in common: their stem, the faces their qualifiers share and the

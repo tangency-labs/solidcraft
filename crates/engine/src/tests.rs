@@ -5585,6 +5585,39 @@ fn a_round_about_a_hole_or_a_boss_on_a_flat_face_is_a_torus_also_when_saved_by_0
     assert!(opened.undo.is_empty(), "nothing kept as saved, nothing to undo");
 }
 
+/// Two quarter rounds of one fillet and the half cylinder a later join adds under them make one
+/// face, which a last fillet rounds off (#36546). Which quarter round comes first turns on
+/// round-off: 0.69.0 saved the first design with the face named after the edge at x = 20 (l2|l3),
+/// and the second, its hole's circle moved by 1e-11 mm, after the edge at x = 0 (l3|l4). Both
+/// rebuild whole, with the face named l2|l3 (the first name in order), and each name finds the
+/// face's edges. The designs differ by 1e-11 mm, so their volumes agree far within 1e-5 mm³.
+#[test]
+fn a_merged_round_keeps_its_name_whichever_quarter_round_comes_first() {
+    let (here, there) = ("F3:blend(F2:side:l2|F2:side:l3)", "F3:blend(F2:side:l3|F2:side:l4)");
+    let mut volumes = Vec::new();
+    for file in ["half-round-join-0.69.0.sc", "half-round-join-other-order-0.69.0.sc"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": path}));
+        s.settle_recheck(true);
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{file}: {:?}", s.model.results);
+        let faces = run(&mut s, "model.faces", json!({"body": "Body1"}))["faces"].as_array().cloned().unwrap_or_default();
+        let names: Vec<&str> = faces.iter().filter_map(|f| f["name"].as_str()).collect();
+        assert!(names.contains(&here) && !names.contains(&there), "{file}: {names:?}");
+        // The last round's lower edge: radius 10 - 1 about (10, 20), on the bottom at z = -38.
+        let at = cad_values::Vec3::new(10.0, 29.0, -38.0);
+        let st = s.model.state();
+        let body = st.body("Body1").unwrap();
+        let [first, second] = [here, there].map(|side| {
+            let name = format!("F8:bottom|F9:blend({side}|F8:bottom)");
+            solidcraft_doc::naming::locate_edge(body, &name, at).unwrap_or_else(|e| panic!("{file}: `{name}`: {e}")).edge
+        });
+        assert_eq!(first, second, "{file}");
+        volumes.push(volume(&mut s));
+    }
+    assert!((volumes[0] - volumes[1]).abs() < 1e-5, "{volumes:?}");
+}
+
 /// Switching linked views restores every section plane, its hidden-folder state and hatch,
 /// without turning a passive paint swap into a model, history or display edit.
 #[test]
