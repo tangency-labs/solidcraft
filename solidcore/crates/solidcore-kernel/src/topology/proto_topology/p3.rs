@@ -3325,13 +3325,15 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     }
 
     /// Not upstream (#37299). How far apart an edge's two crossings of a face it grazes are,
-    /// where the vertex definition `vd` is one point of the graze and `pc1`, `pc2`, `dist` from
-    /// it, another. Along a graze the sine between the edge and the face changes in proportion to
-    /// the distance, through 0 halfway between the two crossings. So with the sines at the two
-    /// points, that halfway point lies `dist * new / (new - there)` from the new one, and the
-    /// crossings are twice that apart: `dist` where `vd` is the other crossing (opposite sines),
-    /// `2 * dist` where it is the halfway point (sine 0). `None` where the points are not on one
-    /// edge and one face, the sines do not have opposite signs, or a sine cannot be computed.
+    /// where the vertex definition `vd` is one point of the graze and `pc1`, `pc2` another. Along
+    /// a graze the sine between the edge and the face changes in proportion to the distance,
+    /// through 0 halfway between the two crossings. So with the sines at the two points, `dist`
+    /// apart on the edge, that halfway point lies `dist * new / (new - there)` from the new one,
+    /// and the crossings are twice that apart: `dist` where `vd` is the other crossing (opposite
+    /// sines), `2 * dist` where it is the halfway point (sine 0). Both points are the edge's own
+    /// at the parameters the sines are taken at: a definition's position can be the middle of the
+    /// graze while its parameters are those of one crossing. `None` where the points are not on
+    /// one edge and one face, the sines do not have opposite signs, or one cannot be computed.
     ///
     /// # Errors
     ///
@@ -3344,7 +3346,6 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         vd: VertexDefId,
         pc1: &PointClassification<O>,
         pc2: &PointClassification<O>,
-        dist: f64,
     ) -> Result<Option<f64>> {
         let (on_edge, on_face, edge_side, face_side) = match (pc1.point_class(), pc2.point_class())
         {
@@ -3377,26 +3378,33 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         let (Some(curve), Some(surface)) = (curve, surface) else {
             return Ok(None);
         };
-        let sine = |t: f64, uv: Point2| -> Result<Option<f64>> {
+        let at = |t: f64, uv: Point2| -> Result<Option<(Point3, f64)>> {
             let found = curve.evaluate(k, t, 1, true, true).and_then(|d| {
                 let normal = surface.evaluate_normal(k, uv, Side::Right, Side::Right)?;
-                Ok(d.get(1)
-                    .map(|tangent| tangent.dot(normal) / tangent.length()))
+                let sine = d.get(1).map(|t| t.dot(normal) / t.length());
+                Ok(sine.filter(|s| s.is_finite()))
             });
-            match found {
-                Ok(sine) => Ok(sine.filter(|s| s.is_finite())),
+            let sine = match found {
+                Ok(Some(sine)) => sine,
+                Ok(None) => return Ok(None),
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => return Ok(None),
+            };
+            match curve.evaluate_point(k, t) {
+                Ok(point) => Ok(Some((point, sine))),
                 Err(e) if e.is_unported_or_cancelled() => Err(e),
                 Err(_) => Ok(None),
             }
         };
-        let here = sine(on_edge.t_param(), on_face.uv_param())?;
-        let old = sine(
+        let here = at(on_edge.t_param(), on_face.uv_param())?;
+        let old = at(
             there.brep_t_param(edge_side),
             there.brep_uv_param(face_side),
         )?;
-        let (Some(here), Some(old)) = (here, old) else {
+        let (Some((here_at, here)), Some((old_at, old))) = (here, old) else {
             return Ok(None);
         };
+        let dist = here_at.distance(old_at);
         if here * old >= 0.0 {
             return Ok(None);
         }

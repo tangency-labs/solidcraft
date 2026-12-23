@@ -2839,7 +2839,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                     let within_limit = covers(dist) < limit
                         || (covers(dist) < ceiling
                             && self
-                                .grazing_crossings_apart(k, brep, vd, &pc1_probe, &pc2_probe, dist)?
+                                .grazing_crossings_apart(k, brep, vd, &pc1_probe, &pc2_probe)?
                                 .is_some_and(|apart| covers(apart) < ceiling));
                     if (within_combine || within_limit)
                         && closest.is_none_or(|(best, _)| dist < best)
