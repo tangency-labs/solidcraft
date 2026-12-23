@@ -127,10 +127,13 @@ fn ambiguous_pick(point: cad_values::Vec3, first: &str, second: &str) -> String 
 }
 
 /// The refusal of a pick at `at` whose face index `requested` is not a face holding the point:
-/// the faces that do hold it, each with its body, so the index isn't read as a lost face.
+/// the faces that do hold it, each with its body, so the index isn't read as a lost face. A pick
+/// by its point alone drops `body` too: the two go together.
 fn wrong_index(requested: usize, at: String, holding: &[(String, usize)]) -> String {
     let faces = holding.iter().map(|(body, index)| format!("face {index} of {body}")).collect::<Vec<_>>().join(", ");
-    format!("face index {requested} is not the face at {at}, which is on {faces}; give that index, or leave `index` out to pick by the point")
+    format!(
+        "face index {requested} is not the face at {at}, which is on {faces}; give that body and index, or, where the command takes a point alone, leave out both `body` and `index`"
+    )
 }
 
 fn capture_attempt(s: &Session, value: &Value, cmd: &str, internal: bool, index: IndexMode, centred: bool) -> Result<PlaneRef> {

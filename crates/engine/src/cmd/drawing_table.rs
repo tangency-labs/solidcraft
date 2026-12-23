@@ -417,6 +417,8 @@ fn apply(s: &Session, d: &Drawing, table: &mut SheetTable, set: TableSet, cmd: &
 /// its part number instead is saved under that row's key, when one row has the number; one that
 /// names no row changes nothing on the sheet, so it is kept and said (#29787).
 fn named_rows(s: &Session, d: &Drawing, table: &mut SheetTable, cmd: &str) -> Result<Vec<String>> {
+    // Too many overrides, or too long, are refused before each is looked for among the rows.
+    table.table.validate().map_err(|e| bad(cmd, e.to_string()))?;
     let Ok(rows) = rows_of(s, d, table) else { return Ok(Vec::new()) };
     let mut warnings = Vec::new();
     for o in &mut table.table.overrides {
