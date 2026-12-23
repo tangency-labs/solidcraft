@@ -155,3 +155,22 @@ fn a_chamfer_0_70_0_filled_a_bore_with_says_so_when_opened() {
     let rebuilt = volume(&mut s);
     assert!((rebuilt - before).abs() < 1e-5, "{rebuilt} against {before}");
 }
+
+/// `chamfer-over-hole-nicking-wall-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run
+/// --save`): the block under a wall leaning 50° over its floor, a hole of radius 0.5 right through
+/// the floor 1.25 from the wall's foot, whose cut ends 1 above the floor and nicks the wall, and a
+/// chamfer of 2.5, with the hole open through it. Opened and rebuilt, it stays the part that was
+/// saved: 24545.17288, as `a_chamfer_over_a_hole_that_nicks_the_wall_is_built` works it out.
+#[test]
+fn a_chamfer_0_69_0_built_over_a_hole_that_nicks_the_wall_rebuilds_unchanged() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-over-hole-nicking-wall-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!((volume(&mut s) - 24545.17288).abs() < 1e-4, "as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    run(&mut s, "timeline.compute_all", json!({}));
+    let errors: Vec<&String> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!((volume(&mut s) - 24545.17288).abs() < 1e-4, "rebuilt: {}", volume(&mut s));
+}
