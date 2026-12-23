@@ -2816,3 +2816,38 @@ fn leaning_slot_round_reports_its_curvature_limit_through_commands() {
     let after = volume(&mut s);
     assert!(after > 0.0 && after < want, "{after}, original exact volume {want}");
 }
+
+/// `distance-angle-chamfer-into-a-slanted-rounded-end-then-fillet-0.69.0.sc` was saved by SolidCraft
+/// 0.69.0 (#37076): the 3 degree bar, its straight edge chamfered 0.4 and 45 degrees on round the
+/// end, the distance along the side, and the chamfer's upper edge rounded 0.1. There the chamfer
+/// was the wrong size; at the right one its upper edge turns slightly where the end's round begins.
+/// The design opens as saved and is said to have come out differently, and Undo shows it rebuilt.
+///
+/// Where the chamfer turns the surface by `t` the round takes `r^2 (tan(t / 2) - t / 2)` by the mm.
+/// The chamfer is 45 degrees to the side all along: `t` is 45 degrees over the 17.6 of top, and 42
+/// over the 6 of upright, whose faces meet at 93. The quarter turn of radius 2 between them is
+/// taken at their mean.
+#[test]
+fn a_fillet_after_a_distance_and_angle_chamfer_saved_by_0_69_0_rebuilds() {
+    let file = "src/tests/fixtures/distance-angle-chamfer-into-a-slanted-rounded-end-then-fillet-0.69.0.sc";
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = 2672.222288762264;
+    assert!(rel(volume(&mut s), saved) < 1e-9, "shown as 0.69.0 saved it");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("B came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!(rel(volume(&mut s), saved) < 1e-9, "kept as 0.69.0 saved it");
+    run(&mut s, "edit.undo", json!({}));
+    let failed: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+    assert!(failed.is_empty(), "{failed:?}");
+    let rounded = volume(&mut s);
+    run(&mut s, "timeline.delete", json!({"feature": "Fillet2"}));
+    let taken = volume(&mut s) - rounded;
+    let by_mm = |degrees: f64| {
+        let half = degrees.to_radians() / 2.0;
+        0.01 * (half.det_tan() - half)
+    };
+    let want = 17.6 * by_mm(45.0) + 6.0 * by_mm(42.0) + PI * (by_mm(45.0) + by_mm(42.0)) / 2.0;
+    assert!((taken - want).abs() < 0.01 * want, "the round takes {taken}, not about {want}");
+}
