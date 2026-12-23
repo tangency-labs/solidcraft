@@ -338,7 +338,8 @@ pub struct RevolveParams {
     #[serde(default)]
     pub angle2: Option<AngleExpr>,
     /// `symmetric` splits the angle evenly either side of the profile, whichever way the axis
-    /// points. The handler ignores every other value.
+    /// points. `positive` turns one way, the same as leaving it out. The command refuses every
+    /// other value, `null` aside, whatever the parameter check.
     #[serde(default)]
     pub direction: Option<RevolveDirection>,
     /// When true, the same as `direction: symmetric`.
@@ -1693,7 +1694,7 @@ pub struct PatternCircularParams {
     #[serde(default)]
     pub components: Option<NameList>,
     /// Exact component placement paths from the root to place again. A new pattern whose paths are
-    /// each a root-level placement of a different component, none a copy a pattern places, is a
+    /// each a root-level placement (two of one component too), none a copy a pattern places, is a
     /// pattern of those components (a timeline feature whose copies follow the placements picked),
     /// unless the active component is placed moved or turned. Otherwise they are all placed once,
     /// as free placements, and the reply warns. Not with `components`.
@@ -1979,7 +1980,7 @@ pub struct PatternRectangularParams {
     #[serde(default)]
     pub components: Option<NameList>,
     /// Exact component placement paths from the root to place again. A new pattern whose paths are
-    /// each a root-level placement of a different component, none a copy a pattern places, is a
+    /// each a root-level placement (two of one component too), none a copy a pattern places, is a
     /// pattern of those components (a timeline feature whose copies follow the placements picked),
     /// unless the active component is placed moved or turned. Otherwise they are all placed once,
     /// as free placements, and the reply warns. Not with `components`.
@@ -2257,7 +2258,7 @@ pub struct PatternPathParams {
     #[serde(default)]
     pub components: Option<NameList>,
     /// Exact component placement paths from the root to place again. A new pattern whose paths are
-    /// each a root-level placement of a different component, none a copy a pattern places, is a
+    /// each a root-level placement (two of one component too), none a copy a pattern places, is a
     /// pattern of those components (a timeline feature whose copies follow the placements picked),
     /// unless the active component is placed moved or turned. Otherwise they are all placed once,
     /// as free placements, and the reply warns. Not with `components`.

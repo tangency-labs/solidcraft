@@ -941,6 +941,7 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     if !rule.many {
         v.extend(convert_blend_items(&feature.kind, id));
         v.extend(transfer_items(&feature.kind, id));
+        v.extend(kept_items(doc, id));
     }
     v.extend([
         Item::sep(),
@@ -1275,12 +1276,85 @@ pub(crate) fn tick_open_rebuild(app: &mut SolveApp, ctx: &egui::Context) {
     let said = app.session.settle_recheck(false);
     if !said.is_empty() {
         app.set_status(said.join(" "), false);
+        app.status_use_rebuilt = rebuilt_to_use(app);
     }
     if app.session.recheck_waiting() {
         // A design edited while it rebuilt is rebuilt again from a later idle frame, which nothing
         // else asks for.
         ctx.request_repaint_after(std::time::Duration::from_secs_f32(OPEN_REBUILD_IDLE));
     }
+}
+
+/// Whether a body of the design is kept as it was saved and there is a rebuilt one to use, for each
+/// of those the message names.
+fn rebuilt_to_use(app: &SolveApp) -> bool {
+    let bodies = app.session.rebuilt_to_use();
+    !bodies.is_empty() && app.status_rebuilt_bodies.iter().all(|b| bodies.contains(b))
+}
+
+/// The status line of an open whose `reply` says a body is kept as it was saved offers the
+/// rebuilt one.
+pub(crate) fn offer_rebuilt(app: &mut SolveApp, reply: &Value) {
+    let says = |w: &Value| w.as_str().is_some_and(|w| w.contains("The body as it was saved is kept"));
+    if reply.get("warnings").and_then(Value::as_array).and_then(|w| w.first()).is_some_and(says) {
+        app.status_use_rebuilt = rebuilt_to_use(app);
+        app.notice_frame.status_history = app.undo_history();
+    }
+}
+
+/// An edit of a feature before a body kept as it was saved changes nothing in the body shown: say
+/// so on the status line, with the button that shows the rebuilt body. However the edit was made
+/// (a dialog, a sketch, a parameter), it is seen in the design it left. An error the edit gave
+/// stays in front.
+pub(crate) fn tick_kept_bodies(app: &mut SolveApp) {
+    if app.kept_seen == Some((app.session.uid, app.session.revision)) {
+        return;
+    }
+    app.kept_seen = Some((app.session.uid, app.session.revision));
+    if app.offers_rebuilt() && !rebuilt_to_use(app) {
+        // Switched or undone: there is no rebuilt body to offer any more.
+        app.status = None;
+        app.status_use_rebuilt = false;
+    }
+    let bodies = app.session.take_ignored_edits();
+    if bodies.is_empty() {
+        return;
+    }
+    let names = bodies.iter().map(|b| crate::i18n::tr_name(b)).collect::<Vec<_>>().join(", ");
+    let said = match bodies.len() {
+        1 => tr!("kept_body.edit_ignored_one", body = &names),
+        _ => tr!("kept_body.edit_ignored_other", bodies = &names),
+    };
+    match app.status.take() {
+        Some((failed, _, true)) => app.set_localized_status(format!("{failed} {said}"), true),
+        _ => app.set_localized_status(said, false),
+    }
+    // The button switches the bodies named, not others kept as well.
+    let to_use = app.session.rebuilt_to_use();
+    app.status_rebuilt_bodies = bodies.into_iter().filter(|b| to_use.contains(b)).collect();
+    app.status_use_rebuilt = !app.status_rebuilt_bodies.is_empty();
+}
+
+/// What a feature that keeps a body as it was saved is for, in its tooltip.
+pub(crate) fn kept_tip(doc: &Document, id: u64) -> Option<String> {
+    let feature = doc.feature(id)?;
+    if !matches!(feature.kind, FeatureKind::Import { .. } | FeatureKind::Remove { .. }) {
+        return None;
+    }
+    let kept = solidcraft_engine::cmd::kept_body::kept_as_saved(doc);
+    let k = kept.iter().find(|k| k.base == id || k.remove == Some(id))?;
+    let body = crate::i18n::tr_name(&k.body);
+    Some(if k.base == id { tr!("kept_body.saved_tip", body = &body) } else { tr!("kept_body.remove_tip", body = &body) })
+}
+
+/// Use Rebuilt Body, in the menus of the two features that keep a body as it was saved.
+pub(crate) fn kept_items(doc: &Document, id: u64) -> Vec<Item> {
+    use solidcraft_engine::cmd::kept_body::{kept_as_saved, shown_name};
+    let kept = kept_as_saved(doc);
+    kept.iter()
+        .filter(|k| k.remove.is_some() && (k.base == id || k.remove == Some(id)))
+        .map(|k| Item::action("timeline.use_rebuilt", tr!("cmd.timeline.use_rebuilt"), "compute").with(json!({ "bodies": [shown_name(&kept, k)] })))
+        .collect()
 }
 
 /// SMLib's check of an import's parts runs on after the design shows (#17697). When it ends,
@@ -1985,7 +2059,10 @@ impl history_bar::Contents for BarSteps<'_> {
             let sketch_state = matches!(kind, TimelineKind::Sketch).then(|| sketch_states.get(*id)).flatten();
             let res = results.get(&app.session.model, at, *id);
             let rolled = i >= self.marker_view;
-            let transfer = || app.session.doc.feature(*id).and_then(|f| transfer_tip(&app.session.doc, &f.kind));
+            let transfer = || {
+                let doc = &app.session.doc;
+                doc.feature(*id).and_then(|f| transfer_tip(doc, &f.kind)).or_else(|| kept_tip(doc, *id))
+            };
             let tip = || feature_tooltip(name, ty, res, rolled, sketch_state, transfer());
             let display_name = crate::i18n::tr_name(name);
             let rect = s.step(&history_bar::Step {

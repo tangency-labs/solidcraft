@@ -3817,6 +3817,37 @@ fn screenshot_renders_a_saved_named_view() {
     assert_eq!(shot(&mut s, "iso"), iso);
 }
 
+/// The `camera` of `screenshot` names `view.apply`'s camera keys, both forms of it: agents give a
+/// camera by the point it looks from, and that renders the same picture as its angles.
+#[test]
+fn screenshot_takes_a_camera_by_its_eye_as_view_apply_does() {
+    let mut s = server();
+    let listed = call(&mut s, 1, "tools/list", json!({}));
+    let screenshot = listed["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "screenshot").unwrap().clone();
+    let camera = &screenshot["inputSchema"]["properties"]["camera"];
+    let published = solidcraft_engine::schema::browser::apply_camera_schema();
+    for key in camera["properties"].as_object().unwrap().keys() {
+        assert!(published["properties"].get(key).is_some(), "`{key}` is a key of view.apply's camera");
+    }
+    for key in ["eye", "up", "yaw", "pitch"] {
+        assert!(camera["properties"].get(key).is_some(), "`{key}` is listed: {camera}");
+    }
+    assert!(camera["description"].as_str().unwrap().contains("radians, not degrees"), "{camera}");
+    if !renders() {
+        return;
+    }
+    tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 40, "width": 20, "height": 10}}));
+    let shot = |s: &mut Server, camera: Value| {
+        tool(s, "screenshot", json!({"camera": camera, "width": 96, "height": 64}))["data"].as_str().unwrap_or_default().to_string()
+    };
+    let by_angles = shot(&mut s, json!({"target": [20, 10, 5], "yaw": 0, "pitch": 0, "distance": 150}));
+    let by_eye = shot(&mut s, json!({"eye": [20, -140, 5], "target": [20, 10, 5], "up": [0, 0, 1]}));
+    assert!(by_eye.starts_with("iVBORw0KGgo"), "not a PNG");
+    assert_eq!(by_eye, by_angles);
+    let with_metadata = shot(&mut s, json!({"target":[20,10,5],"yaw":0,"pitch":0,"distance":150,"eye":"metadata","position":[0,0,100]}));
+    assert_eq!(with_metadata, by_angles);
+}
+
 /// `fit: true` frames the whole model from where a camera looks: from far away and from close by
 /// in the same direction, the fitted pictures are the same; without it the far one stays far.
 #[test]
@@ -6118,6 +6149,31 @@ fn batch_runs_a_script_file() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// #34235: a script file's `timeline.add` steps get the design format its `about` names, as
+/// `solidcraft-cli run` and `engine.script` give them, so `batch` with `path` replays the file as
+/// they do; a step that names its own format, and every other step, is left as written.
+#[test]
+fn a_script_file_gives_its_steps_its_format() {
+    use solidcraft_engine::io::vfs::{self, PathScope};
+    let root = vfs::temp_dir().join(format!("solidcraft-mcp-script-format-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let add = json!({"command": "timeline.add", "params": {"feature": {"type": "box"}}});
+    let own = json!({"command": "timeline.add", "params": {"feature": {"type": "box"}, "format": "solidcraft/84"}});
+    let other = json!({"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5}});
+    let about = json!({"format": "solidcraft/80"});
+    let path = root.join("script.json");
+    let steps = |script: &Value| {
+        std::fs::write(&path, script.to_string()).unwrap();
+        vfs::scoped(Some(PathScope::new([root.clone()])), || crate::tools::batch_file_steps(&json!({"path": path.to_string_lossy()}))).unwrap()
+    };
+    let read = steps(&json!({"about": about, "commands": [add, own, other]}));
+    assert_eq!(read[0]["params"], json!({"feature": {"type": "box"}, "format": "solidcraft/80"}));
+    assert_eq!((&read[1], &read[2]), (&own, &other));
+    assert_eq!(steps(&json!({"commands": [add]})), vec![add], "a script that says no format");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Batch steps may name the tools an agent knows: `list_commands` and `set_parameter` run as
 /// engine.commands (filtered as the tool filters) and parameters.change; tools that can't be
 /// steps fail the batch before anything is sent.
@@ -8024,6 +8080,7 @@ fn batch_dry_run_refuses_disk_writing_and_external_steps_without_touching_disk_o
         (json!({"command": "parameters.export", "params": {"path": csv_path.to_string_lossy()}}), "parameters.export"),
         (json!({"command": "assembly.bom", "params": {"path": csv_path.to_string_lossy()}}), "assembly.bom"),
         (json!({"command": "panel.open", "params": {}}), "panel.open"),
+        (json!({"command": "VIEW.QUICK_MEASURE", "params": {"on": true}}), "view.quick_measure"),
     ] {
         let r = raw_tool(&mut s, "batch", json!({"dry_run": true, "commands": [extra_box.clone(), step.clone()]}));
         assert_eq!(r["result"]["isError"], true, "{step}: {r}");
@@ -11219,6 +11276,10 @@ fn run_script_dry_run_returns_the_deltas_and_changes_nothing() {
     assert_eq!(r["error"]["command"], "file.save", "{r}");
     assert!(r["error"]["message"].as_str().is_some_and(|m| m.contains("dry run")), "{r}");
     assert!(!path.exists());
+    let r = failed_script(&mut s, json!({"dry_run": true, "source": "view.quick_measure({})"}));
+    assert_eq!(r["error"]["command"], "view.quick_measure", "{r}");
+    assert!(r["error"]["message"].as_str().is_some_and(|m| m.contains("dry run")), "{r}");
+    assert_eq!(r["steps"], json!([]), "{r}");
     // Bad arguments are refused before anything runs.
     for args in [json!({"source": "1", "dry_run": "maybe"}), json!({"code": "1"})] {
         let r = raw_tool(&mut s, "run_script", args);
