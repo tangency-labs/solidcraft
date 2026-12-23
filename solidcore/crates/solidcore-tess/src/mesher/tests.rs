@@ -681,6 +681,44 @@ fn the_spline_coil_keeps_its_triangles() {
     }
 }
 
+/// A circle's edges are sampled without its direction ([`edges::sample_edge_sized`]): the point
+/// rules alone give the same nodes, to the last bit, as with the direction at every middle, for
+/// arcs from a hundredth of a turn to a whole one, at any place along the parameter (`warp`: the
+/// middle parameter off the arc's middle, as a rational spline's is), from flat to finely
+/// divided, with the facet angle and without it.
+#[test]
+fn an_arc_is_divided_the_same_with_and_without_its_direction() {
+    use crate::tolerance::ToleranceRules as _;
+    let mut most = 0;
+    for r in [0.01, 1.0, 2.5, 400.0] {
+        for tol in [1e-3, 0.03, 0.3, 5.0] {
+            let (chord, facet) = crate::MeshTolerance { chord: tol, angle: Some(crate::DISPLAY_ANGLE) }.rules(0.0);
+            for turn in [facet, facet.and_then(|t| t.relaxed(1)), None] {
+                for share in [0.01, 0.1, 0.25, 0.4, 0.5, 0.7, 0.99, 1.0] {
+                    for warp in [0.0, 0.05, 0.3] {
+                        let angle = |t: f64| std::f64::consts::TAU * share * (t + warp * t * (1.0 - t));
+                        let speed = |t: f64| std::f64::consts::TAU * share * (1.0 + warp * (1.0 - 2.0 * t));
+                        let point = |t: f64| Vec3::new(r * det::cos(angle(t)), r * det::sin(angle(t)), 0.0);
+                        let at = |t: f64| -> Result<Vec3> { Ok(point(t)) };
+                        let along = |t: f64| Some(Vec3::new(-r * det::sin(angle(t)), r * det::cos(angle(t)), 0.0) * speed(t));
+                        let rules = size::Rules { tol: chord, max_len: f64::INFINITY, turn };
+                        let initial = if share == 1.0 { 4 } else { 1 };
+                        let nodes = |direction: &dyn Fn(f64) -> Option<Vec3>| {
+                            let n = edges::bisect(&at, direction, [0.0, 1.0], [point(0.0), point(1.0)], initial, &rules, f64::INFINITY).unwrap();
+                            assert!(n.capped.is_none());
+                            n.params.iter().map(|t| t.to_bits()).collect::<Vec<u64>>()
+                        };
+                        let (with, without) = (nodes(&along), nodes(&|_: f64| None));
+                        assert_eq!(with, without, "radius {r}, chord {tol}, {share} of a turn, warp {warp}, {turn:?}");
+                        most = most.max(with.len());
+                    }
+                }
+            }
+        }
+    }
+    assert!(most > 32, "some arcs are divided finely: {most}");
+}
+
 
 /// A narrow band's finer sampling replaces an edge's first nodes only when no bound stopped it
 /// (#33085 review): a capped pass with more nodes than the first is still coarser at its tail, so
