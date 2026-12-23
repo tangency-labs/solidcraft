@@ -7327,6 +7327,191 @@ fn mirror_combine_open_tube_stays_open() {
     assert!((m.area - 400.0).abs() < 1e-4, "area={}", m.area);
 }
 
+/// The can of #35984: radius 10, z from -20 to 0 (XZ's own y runs down), its bottom, wall and top
+/// turned all the way about Z by Surface Revolve, a surface body that closes on itself; with the
+/// flat square `Knife` of side 30 across it at z = -8.
+fn closed_can_and_knife() -> Session {
+    let mut s = crate::session();
+    let mut run = |cmd: &str, p: serde_json::Value| s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+    run("sketch.create", json!({"plane": "XZ", "name": "S"}));
+    run("sketch.line", json!({"points": [[0, 0], [10, 0], [10, 20], [0, 20]]}));
+    run("sketch.finish", json!({}));
+    run("surface.revolve", json!({"sketch": "S", "axis": "Z", "curves": ["l1", "l2", "l3"], "body_name": "Can"}));
+    run("sketch.create", json!({"plane": "XY", "offset": -8, "name": "K"}));
+    run("sketch.rectangle.two_point", json!({"p0": [-15, -15], "p1": [15, 15]}));
+    run("sketch.finish", json!({}));
+    run("surface.patch", json!({"sketch": "K", "body_name": "Knife"}));
+    assert!(s.model.state().body("Can").unwrap().is_closed_sheet());
+    s
+}
+
+/// Body `name`'s area, face count and whether it is an open surface body.
+fn sheet_of(s: &Session, name: &str) -> (f64, usize, bool) {
+    let state = s.model.state();
+    let b = state.body(name).unwrap_or_else(|| panic!("no body {name}"));
+    (solidcraft_kernel::measure(&b.body).unwrap().area, b.body.face_count(), b.is_surface() && !b.is_closed_sheet())
+}
+
+/// Surface Trim cuts a surface that closes on itself by a whole surface body and in a mutual trim
+/// (#35984). The can's top and 8 of its wall are 100π + 2π·10·8 = 260π, the rest 340π; the square
+/// keeps the disc inside the can, 100π, or the 900 - 100π round it. The trim saves and opens
+/// again, and undoes. Sewn, the 260π and the disc close a solid of 100π·8 = 800π.
+#[test]
+fn a_whole_surface_trims_a_closed_revolved_surface() {
+    use std::f64::consts::PI;
+    let mut s = closed_can_and_knife();
+    let near = |got: (f64, usize, bool), want: f64, faces: usize, what: &str| {
+        assert!((got.0 - want).abs() < want * 1e-9, "{what}: {} vs {want}", got.0);
+        assert_eq!((got.1, got.2), (faces, true), "{what}");
+    };
+    for (keep, want) in [([5, 0, 0], 260.0 * PI), ([5, 0, -20], 340.0 * PI)] {
+        s.execute("surface.trim", &json!({"body": "Can", "tool": {"body": "Knife"}, "keep": keep})).unwrap();
+        near(sheet_of(&s, "Can"), want, 2, "by the whole sheet");
+        near(sheet_of(&s, "Knife"), 900.0, 1, "the cutting sheet stays");
+        let again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        near(sheet_of(&again, "Can"), want, 2, "opened again");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.model.state().body("Can").unwrap().is_closed_sheet(), "undone");
+    }
+    // Every piece kept, the can still closes: the closed surface body it was, its wall in two.
+    s.execute("surface.trim", &json!({"body": "Can", "tool": {"body": "Knife"}, "keep": [[5, 0, 0], [5, 0, -20]]})).unwrap();
+    {
+        let state = s.model.state();
+        let whole = state.body("Can").unwrap();
+        assert!(whole.is_closed_sheet() && !whole.body.is_surface() && whole.body.face_count() == 4);
+        let area = solidcraft_kernel::measure(&whole.body).unwrap().area;
+        assert!((area - 600.0 * PI).abs() < 600.0 * PI * 1e-9, "{area}");
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    for (keep, keep_with, can, knife) in
+        [([5, 0, 0], [1, 1, -8], 260.0 * PI, 100.0 * PI), ([5, 0, -20], [14, 14, -8], 340.0 * PI, 900.0 - 100.0 * PI)]
+    {
+        for with in [json!({"with": "Knife", "keep_with": keep_with}), json!({"with": ["Knife"], "keep_with": [keep_with]})] {
+            let mut p = with.clone();
+            p["body"] = json!("Can");
+            p["keep"] = json!(keep);
+            s.execute("surface.trim", &p).unwrap();
+            near(sheet_of(&s, "Can"), can, 2, "mutual, the can");
+            near(sheet_of(&s, "Knife"), knife, 1, "mutual, the square");
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+    }
+    s.execute("surface.trim", &json!({"body": "Knife", "keep": [1, 1, -8], "with": "Can", "keep_with": [5, 0, 0], "stitch": true})).unwrap();
+    let state = s.model.state();
+    let sewn = state.body("Knife").unwrap();
+    assert!(state.body("Can").is_none() && sewn.is_closed(), "sewn closed");
+    let volume = solidcraft_kernel::measure(&sewn.body).unwrap().volume;
+    assert!((volume - 800.0 * PI).abs() < 800.0 * PI * 1e-9, "{volume}");
+}
+
+/// A mutual trim of three takes a closed surface too: the can, the flat square at z = -8 and an
+/// upright one at x = 0 that stands on it. The can keeps half its top and half of 8 of its wall,
+/// 50π + 80π = 130π, the flat square half its disc inside, 50π, and the upright one the 20 by 8
+/// inside the can, 160.
+#[test]
+fn a_mutual_trim_of_three_takes_a_closed_revolved_surface() {
+    let mut s = closed_can_and_knife();
+    s.execute("sketch.create", &json!({"plane": "YZ", "name": "U"})).unwrap();
+    s.execute("sketch.rectangle.two_point", &json!({"p0": [-30, -8], "p1": [30, 30]})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    s.execute("surface.patch", &json!({"sketch": "U", "body_name": "Upright"})).unwrap();
+    let trim = json!({"body": "Can", "keep": [5, 0, 0], "with": ["Knife", "Upright"], "keep_with": [[5, 1, -8], [0, 1, -4]]});
+    s.execute("surface.trim", &trim).unwrap();
+    let pi = std::f64::consts::PI;
+    for (name, want) in [("Can", 130.0 * pi), ("Knife", 50.0 * pi), ("Upright", 160.0)] {
+        let (area, _, open) = sheet_of(&s, name);
+        assert!((area - want).abs() < want * 1e-9 && open, "{name}: {area} vs {want}");
+    }
+}
+
+/// One surface body of several shells, some closed, is trimmed again and again (#35984). Two cans
+/// of radius 10 and height 20 on one axis are 600π each; the first cut at z = -8 keeps 260π and the
+/// other stays closed, written to STEP as the solid the kernel holds, as an uncut can is. Cut
+/// again, the other one keeps its top and 10 of its wall, 300π, and the first its top and 5, 200π.
+/// The same with the second can made without its top, 500π, and the first closed from the start.
+#[test]
+fn a_surface_of_open_and_closed_shells_is_trimmed_again() {
+    let pi = std::f64::consts::PI;
+    let (top, other) = (json!([5, 0, 0]), json!([10, 0, -31]));
+    for (points, curves, faces, whole) in [
+        (json!([[0, 30], [10, 30], [10, 50], [0, 50]]), json!(["l1", "l2", "l3", "l4", "l5", "l6"]), 3, 600.0 * pi),
+        (json!([[10, 30], [10, 50], [0, 50]]), json!(["l1", "l2", "l3", "l4", "l5"]), 2, 500.0 * pi),
+    ] {
+        let mut s = crate::session();
+        let mut run = |cmd: &str, p: serde_json::Value| s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+        run("sketch.create", json!({"plane": "XZ", "name": "S"}));
+        run("sketch.line", json!({"points": [[0, 0], [10, 0], [10, 20], [0, 20]]}));
+        run("sketch.line", json!({"points": points}));
+        run("sketch.finish", json!({}));
+        run("surface.revolve", json!({"sketch": "S", "axis": "Z", "curves": curves, "body_name": "Can"}));
+        for (z, name) in [(-8, "First"), (-40, "Second"), (-5, "Third")] {
+            run("sketch.create", json!({"plane": "XY", "offset": z, "name": format!("S{name}")}));
+            run("sketch.rectangle.two_point", json!({"p0": [-15, -15], "p1": [15, 15]}));
+            run("sketch.finish", json!({}));
+            run("surface.patch", json!({"sketch": format!("S{name}"), "body_name": name}));
+        }
+        let near = |s: &Session, want: f64, count: usize, what: &str| {
+            let (area, got, open) = sheet_of(s, "Can");
+            assert!((area - want).abs() < want * 1e-9 && got == count && open, "{what}: {area} vs {want}, {got} faces");
+        };
+        s.execute("surface.trim", &json!({"body": "Can", "tool": {"body": "First"}, "keep": [top, other]})).unwrap();
+        near(&s, 260.0 * pi + whole, 2 + faces, "the first cut");
+        let step = solidcraft_kernel::step_export(&[&s.model.state().body("Can").unwrap().body], "SolidCraft").unwrap();
+        assert_eq!(step.matches("ADVANCED_FACE(").count(), 2 + faces, "every face is written");
+        assert_eq!(step.matches("MANIFOLD_SOLID_BREP(").count(), usize::from(faces == 3));
+        // The second can's top (where it has one) and 10 of its wall, by the whole sheet and in a mutual trim.
+        let left = 200.0 * pi + if faces == 3 { 100.0 * pi } else { 0.0 };
+        for trim in [
+            json!({"body": "Can", "tool": {"body": "Second"}, "keep": [top, other]}),
+            json!({"body": "Can", "keep": [top, other], "with": "Second", "keep_with": [1, 1, -40]}),
+        ] {
+            s.execute("surface.trim", &trim).unwrap();
+            near(&s, 260.0 * pi + left, 1 + faces, "the other can");
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        s.execute("surface.trim", &json!({"body": "Can", "tool": {"body": "Third"}, "keep": [top, other]})).unwrap();
+        near(&s, 200.0 * pi + whole, 2 + faces, "the first can again");
+    }
+}
+
+/// A solid is still no surface to trim: as the body to cut, as the cutting body and on either side
+/// of a mutual trim it is refused by name, and the design is left as it was. A saved trim whose
+/// surface an earlier edit closes into a solid is refused in the rebuild, and the solid stays: the
+/// can's Stitch, given its missing lid, makes 100π·20 = 2000π.
+#[test]
+fn a_trim_by_a_whole_surface_refuses_solids() {
+    let mut s = closed_can_and_knife();
+    s.execute("solid.box", &json!({"corner": [-5, -5, -12], "length": 10, "width": 10, "height": 8, "operation": "new", "body_name": "Box"}))
+        .unwrap();
+    let before = s.doc.to_json();
+    for (p, says) in [
+        (json!({"body": "Box", "tool": {"body": "Knife"}, "keep": [0, 0, -4]}), "`Box` is a solid"),
+        (json!({"body": "Knife", "tool": {"body": "Box"}, "keep": [0, 0, -8]}), "takes two surface bodies"),
+        (json!({"body": "Knife", "keep": [0, 0, -8], "with": "Box", "keep_with": [0, 0, -4]}), "`Box` is a solid"),
+        (json!({"body": "Can", "keep": [5, 0, 0], "with": ["Knife", "Box"], "keep_with": [[0, 0, -8], [0, 0, -4]]}), "`Box` is a solid"),
+    ] {
+        let e = s.execute("surface.trim", &p).unwrap_err().to_string();
+        assert!(e.contains(says), "{p}: {e}");
+        assert_eq!(s.doc.to_json(), before, "{p}: the design is as it was");
+    }
+
+    let mut s = closed_can_and_knife();
+    for (curve, name) in [("l1", "Top"), ("l2", "Wall"), ("l3", "Lid")] {
+        s.execute("surface.revolve", &json!({"sketch": "S", "axis": "Z", "curves": [curve], "body_name": name})).unwrap();
+    }
+    s.execute("surface.stitch", &json!({"bodies": ["Top", "Wall"], "name": "Join", "allow_open": true})).unwrap();
+    s.execute("surface.trim", &json!({"body": "Top", "tool": {"body": "Knife"}, "keep": [5, 0, 0], "name": "Cut"})).unwrap();
+    let want = 260.0 * std::f64::consts::PI;
+    assert!((sheet_of(&s, "Top").0 - want).abs() < want * 1e-9, "{}", sheet_of(&s, "Top").0);
+    let closed = json!({"feature": "Join", "command": "surface.stitch", "params": {"bodies": ["Top", "Wall", "Lid"], "allow_open": true}});
+    s.execute("timeline.redefine", &closed).unwrap();
+    let cut = s.doc.find_feature("Cut").unwrap().id;
+    let error = s.model.results.iter().find(|r| r.id == cut).and_then(|r| r.error.clone());
+    assert!(error.as_ref().is_some_and(|e| e.contains("`Top` is a solid")), "{error:?}");
+    let volume = solidcraft_kernel::measure(&s.model.state().body("Top").unwrap().body).unwrap().volume;
+    assert!((volume - 2000.0 * std::f64::consts::PI).abs() < 1e-5, "{volume}");
+}
+
 /// Circular pattern of an open 5-face box (`join: true`, 2 copies over 360 deg around Z) closes
 /// as a surface body, and `surface.stitch` turns it into a valid 10x10x10 solid (#31037).
 #[test]
