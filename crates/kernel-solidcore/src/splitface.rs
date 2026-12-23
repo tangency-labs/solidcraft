@@ -164,34 +164,50 @@ const ON_EDGE: f64 = 1e-5;
 /// `segs`, an open chain swept along `dir`, with each end that stops within [`SHORT_END`] of the
 /// edge of `faces` lengthened along its own curve past that edge. The cut then reaches the edge as
 /// one edge, not as the curve and a sliver of the line it is continued by. A line is left: its
-/// continuation lengthens the line itself.
+/// continuation lengthens the line itself. So is an end whose own curve turns away before the edge.
 fn reach_short_ends(body: &Body, faces: &[usize], mut segs: Vec<PathSeg>, dir: Vec3) -> Vec<PathSeg> {
     let (Some(first), Some(last)) = (segs.first(), segs.last()) else { return segs };
     if solidcore_ops::curve_sweep::closes(a3(first.start()), a3(last.end())) {
         return segs;
     }
-    let start = first.along(0.0).is_some_and(|(_, t)| ends_short(body, faces, first.start(), -t, dir));
-    let end = last.along(1.0).is_some_and(|(_, t)| ends_short(body, faces, last.end(), t, dir));
-    // Twice the longest gap, so the edge is passed, not only reached.
-    let more = 2.0 * SHORT_END;
-    if start
-        && let Some(s) = segs.first_mut()
-        && let Some(longer) = s.lengthened(more, 0.0)
+    if let Some(s) = segs.first_mut()
+        && let Some(longer) = reaching(body, faces, s, true, dir)
     {
         *s = longer;
     }
-    if end
-        && let Some(s) = segs.last_mut()
-        && let Some(longer) = s.lengthened(0.0, more)
+    if let Some(s) = segs.last_mut()
+        && let Some(longer) = reaching(body, faces, s, false, dir)
     {
         *s = longer;
     }
     segs
 }
 
+/// `s` lengthened at its start or its end until it is past the edge of `faces`, where that end
+/// stops within [`SHORT_END`] of it. The length is added to first order only, so the longer curve
+/// is taken only where its end has left the face still heading the same way.
+fn reaching(body: &Body, faces: &[usize], s: &PathSeg, at_start: bool, dir: Vec3) -> Option<PathSeg> {
+    let ending = |s: &PathSeg| {
+        let (p, t) = s.along(if at_start { 0.0 } else { 1.0 })?;
+        Some((p, if at_start { -t } else { t }))
+    };
+    let (end, out) = ending(s)?;
+    if !leaves(body, faces, end, out, end + out * SHORT_END, dir) {
+        return None;
+    }
+    // Twice the longest gap, so the edge is passed, not only reached; less for a short span,
+    // which can't be carried on that far.
+    [2.0, 1.0].into_iter().find_map(|share| {
+        let more = share * SHORT_END;
+        let longer = if at_start { s.lengthened(more, 0.0) } else { s.lengthened(0.0, more) }?;
+        let (past, heading) = ending(&longer)?;
+        (heading.dot(out) > 0.5 && leaves(body, faces, end, out, past, dir)).then_some(longer)
+    })
+}
+
 /// Whether a curve's end at `end`, heading `out`, lies over one of `faces` (as the sweep along
-/// `dir` sees it) and leaves it within [`SHORT_END`].
-fn ends_short(body: &Body, faces: &[usize], end: Vec3, out: Vec3, dir: Vec3) -> bool {
+/// `dir` sees it) and `past`, a point a little further on, does not.
+fn leaves(body: &Body, faces: &[usize], end: Vec3, out: Vec3, past: Vec3, dir: Vec3) -> bool {
     let reach = reach_of(body);
     let (lo, hi) = (a3(reach.min), a3(reach.max));
     // Where the line along the sweep through `p` meets the faces.
@@ -201,7 +217,7 @@ fn ends_short(body: &Body, faces: &[usize], end: Vec3, out: Vec3, dir: Vec3) -> 
         let hits = body.face_hits_by_ray(a3(from), a3(dir)).unwrap_or_default();
         hits.iter().filter(|h| faces.contains(&h.face)).map(|h| (h.face, v3(h.point))).collect()
     };
-    let past = met(end + out * SHORT_END);
+    let past = met(past);
     // A meeting near the one before it: along a sweep at 1° to a face, the least one cuts at, the
     // meeting moves 57 times the step.
     met(end + out * ON_EDGE).iter().any(|(f, p)| !past.iter().any(|(g, q)| g == f && (*p - *q).len() <= 100.0 * SHORT_END))

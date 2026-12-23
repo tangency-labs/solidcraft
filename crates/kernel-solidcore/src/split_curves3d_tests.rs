@@ -298,3 +298,41 @@ fn a_spline_stopping_just_short_of_the_edges_cuts_as_one_edge() {
     assert_eq!(a.len(), 2, "{a:?}");
     assert!(rel(a[0], 333.3) < 1e-5 && rel(a[1], 1200.0 - 333.3) < 1e-5, "{a:?}");
 }
+
+/// Ends of a spline on a box's 40 × 30 top that the full padding does not suit (#37174).
+///
+/// The first curve's end slows down: its last span runs x = 0, 39.945, 39.995 in control points,
+/// so carried on it turns back at x = 39.99506, before the edge. It is left as it is and continued
+/// by the line along its end, which makes one more edge: 12 + 2 + 2 = 16. With `u = 1 - t` the
+/// area under it is `15 · 39.995 - 5 · 39.945 - (5 / 3) · 0.05 = 400.11667`, and the line adds
+/// `0.005 · 15 = 0.075`.
+///
+/// The second ends in a span only 0.01 long, which can be carried on by its own length and no
+/// further: enough for the 0.005 to the edge. A line and that span cut: 12 + 2 + 2 = 16 again, with
+/// no third piece.
+#[test]
+fn a_short_end_is_lengthened_only_where_its_own_curve_reaches_the_edge() {
+    let b = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
+    let top = b.face_within(Vec3::new(20.0, 15.0, 20.0), 1e-6).unwrap().unwrap();
+    let span = |points: [[f64; 2]; 3]| {
+        let ctrl = points.map(|[x, y]| HPoint::weighted(Vec3::new(x, y, 20.0), 1.0));
+        PathSeg::Bezier(SpaceBezier::new(&ctrl).unwrap())
+    };
+    let cut = |wire: Vec<PathSeg>| {
+        let tool = curves3d_tool(&b, &[top], vec![wire], None).unwrap();
+        split_faces_with_map(&b, &[top], &tool).unwrap()
+    };
+    let (split, from) = cut(vec![span([[0.0, 5.0], [39.945, 15.0], [39.995, 15.0]])]);
+    assert_eq!((split.face_count(), split.edge_count()), (7, 16));
+    let form = split.ops_body().unwrap();
+    let least = (0..split.face_count())
+        .filter(|f| from.get(*f) == Some(&top))
+        .map(|f| form.0.face_area(&form.1, f, 1e-9).unwrap())
+        .fold(f64::INFINITY, f64::min);
+    assert!(rel(least, 400.191_67) < 1e-6, "{least}");
+
+    let to = Vec3::new(39.985, 14.999, 20.0);
+    let line = PathSeg::Line { a: Vec3::new(0.0, 14.0, 20.0), b: to };
+    let (split, _) = cut(vec![line, span([[39.985, 14.999], [39.99, 15.0], [39.995, 15.0]])]);
+    assert_eq!((split.face_count(), split.edge_count()), (7, 16));
+}
