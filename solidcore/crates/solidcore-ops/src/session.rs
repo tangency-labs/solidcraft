@@ -48,7 +48,9 @@ use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcore::blend::fillet_section::definition::StationMemo;
-use solidcore::kernel::{CancelToken, ContactReadings, Kernel, KernelOptions, UpstreamFixes};
+use solidcore::kernel::{
+    CancelToken, ContactReading, ContactReadings, Kernel, KernelOptions, UpstreamFixes,
+};
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
 use solidcore::topology::BrepEdit;
@@ -234,29 +236,36 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Runs `f` with the last-resort distinct-vertex-planes boolean retry suppressed so all of
-/// `main`'s own retries (operand order, rebuilt native operands, alternate contact readings)
-/// run first (PR #35114).
-fn deferring_vp_retry<R>(f: impl FnOnce() -> R) -> R {
+/// Runs `f` with the last-resort distinct-vertex-planes boolean retry active (PR #35114),
+/// restoring the previous state on exit or panic.
+fn with_vp_retry<R>(f: impl FnOnce() -> R) -> R {
     struct Restore(bool);
     impl Drop for Restore {
         fn drop(&mut self) {
-            ALLOW_VP_RETRY.with(|c| c.set(self.0));
+            VP_RETRY_ACTIVE.with(|c| c.set(self.0));
         }
     }
-    let _restore = Restore(ALLOW_VP_RETRY.with(|c| c.replace(false)));
+    let _restore = Restore(VP_RETRY_ACTIVE.with(|c| c.replace(true)));
     f()
 }
 
-/// Whether the current thread may run the last-resort distinct-vertex-planes boolean retry.
-pub(crate) fn vp_retry_allowed() -> bool {
-    ALLOW_VP_RETRY.with(Cell::get)
+/// Whether this thread is inside [`settling_contacts`]'s last-resort distinct-vertex-planes pass.
+pub(crate) fn vp_retry_active() -> bool {
+    VP_RETRY_ACTIVE.with(Cell::get)
 }
 
-/// Records that a deferred distinct-vertex-planes retry was available during a failed attempt,
-/// so [`settling_contacts`] can run one final pass after every alternate contact reading fails.
+/// Whether this thread is currently inside [`settling_contacts`].
+pub(crate) fn in_settling_contacts() -> bool {
+    SETTLING_DEPTH.with(|c| c.get() > 0)
+}
+
+/// Records that a boolean inside [`settling_contacts`] failed with a retryable boolean or
+/// non-solid failure, so [`settling_contacts`] can run one final pass after every alternate
+/// contact reading fails without doing any tolerance scan on the first try.
 pub(crate) fn note_vp_retry_candidate() {
-    VP_RETRY_CANDIDATE.with(|c| c.set(true));
+    if in_settling_contacts() && !vp_retry_active() {
+        VP_RETRY_CANDIDATE.with(|c| c.set(true));
+    }
 }
 
 /// `attempt`, an operation whose booleans may fail because an intersection took a narrow strip
@@ -264,35 +273,60 @@ pub(crate) fn note_vp_retry_candidate() {
 /// ([`solidcore::kernel::ContactReading`], tangency-labs/solidcraft#36480). Near the tolerance
 /// the two cannot always be told apart, so where the first answer does not stand (`stands`) and
 /// some contact was in doubt, the operation runs again with every such contact read the other
-/// way. The first answer that stands is returned, and the first of all where none does, with
-/// its failure's words and code for [`take_failure_detail`] and [`take_failure_code`].
+/// way. A coil's wall that only touches a cylinder is first given the exact helix they meet along
+/// ([`ContactReading::Exact`], tangency-labs/solidcraft#36481); where that answer does not stand,
+/// the operation runs again as if that had not been given, and what it answers then is settled as
+/// above. The first answer that stands is returned, and the first of all (not the exact helix's)
+/// where none does, with its failure's words and code for [`take_failure_detail`] and
+/// [`take_failure_code`].
 ///
 /// `stands` is asked of an answer only where a contact was in doubt. It is to be `true` for
 /// stopped work, which is then passed on and not tried again.
 pub fn settling_contacts<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
-    let prev_candidate = VP_RETRY_CANDIDATE.with(|c| c.replace(false));
-    let readings = ContactReadings::default();
-    let first = deferring_vp_retry(|| reading_contacts(readings.clone(), &mut attempt));
+    struct Restore {
+        prev_candidate: bool,
+        prev_depth: u32,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            VP_RETRY_CANDIDATE.with(|c| c.set(self.prev_candidate));
+            SETTLING_DEPTH.with(|c| c.set(self.prev_depth));
+        }
+    }
+    let _restore = Restore {
+        prev_candidate: VP_RETRY_CANDIDATE.with(|c| c.replace(false)),
+        prev_depth: SETTLING_DEPTH.with(|c| {
+            let prev = c.get();
+            c.set(prev.saturating_add(1));
+            prev
+        }),
+    };
+    let mut readings = ContactReadings::by(ContactReading::Exact);
+    let mut first = reading_contacts(readings.clone(), &mut attempt);
+    if readings.gave_exact() {
+        if stands(&first) {
+            return first;
+        }
+        // (its failure's words and code are not the next answer's)
+        let _ = (take_failure_detail(), take_failure_code());
+        VP_RETRY_CANDIDATE.with(|c| c.set(false));
+        readings = ContactReadings::default();
+        first = reading_contacts(readings.clone(), &mut attempt);
+    }
     let mut others = readings.others().peekable();
-    let had_others = others.peek().is_some();
-    if stands(&first) {
-        VP_RETRY_CANDIDATE.with(|c| c.set(prev_candidate));
+    let has_vp_candidate = VP_RETRY_CANDIDATE.with(Cell::get);
+    if (others.peek().is_none() && !has_vp_candidate) || stands(&first) {
         return first;
     }
     let (words, code) = (take_failure_detail(), take_failure_code());
-    if had_others {
-        for other in others {
-            let answer =
-                deferring_vp_retry(|| reading_contacts(ContactReadings::by(other), &mut attempt));
-            if stands(&answer) {
-                VP_RETRY_CANDIDATE.with(|c| c.set(prev_candidate));
-                return answer;
-            }
+    for other in others {
+        let answer = reading_contacts(ContactReadings::by(other), &mut attempt);
+        if stands(&answer) {
+            return answer;
         }
     }
-    let has_vp_candidate = VP_RETRY_CANDIDATE.with(|c| c.replace(prev_candidate));
-    if has_vp_candidate && vp_retry_allowed() {
-        let answer = reading_contacts(ContactReadings::default(), &mut attempt);
+    if VP_RETRY_CANDIDATE.with(Cell::get) && !vp_retry_active() {
+        let answer = with_vp_retry(|| reading_contacts(ContactReadings::default(), &mut attempt));
         if stands(&answer) {
             return answer;
         }
@@ -312,7 +346,7 @@ pub fn fixes() -> Vec<&'static str> {
         .collect()
 }
 
-fn current_fixes() -> UpstreamFixes {
+pub(crate) fn current_fixes() -> UpstreamFixes {
     if let Some(fixes) = THREAD_FIXES.with(Cell::get) {
         return fixes;
     }
@@ -401,6 +435,7 @@ where
     let force_serial = PROFILES.with(|p| p.borrow().is_some());
     #[cfg(not(feature = "profile"))]
     let force_serial = false;
+    let force_serial = force_serial || crate::fuel::is_counting();
     // a panic in `work` is the item's Error::Internal here as on the workers
     let guarded = |item: T| {
         catch_unwind(AssertUnwindSafe(|| work(item))).unwrap_or_else(|p| {
@@ -716,10 +751,12 @@ thread_local! {
     /// How this thread's calls read contacts ([`settling_contacts`]).
     static CONTACTS: std::cell::RefCell<ContactReadings> =
         std::cell::RefCell::new(ContactReadings::default());
-    /// Whether the last-resort distinct-vertex-planes boolean retry is allowed now.
-    static ALLOW_VP_RETRY: Cell<bool> = const { Cell::new(true) };
-    /// Whether a failed boolean inside [`settling_contacts`] had a deferred vertex-plane retry.
+    /// Whether this thread is inside [`settling_contacts`]'s last-resort vertex-plane retry pass.
+    static VP_RETRY_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    /// Whether a failed boolean inside [`settling_contacts`] can try vertex-plane tightening.
     static VP_RETRY_CANDIDATE: Cell<bool> = const { Cell::new(false) };
+    /// Nesting depth of [`settling_contacts`] on this thread.
+    static SETTLING_DEPTH: Cell<u32> = const { Cell::new(0) };
     /// How many kernel calls this thread is inside: a panic now is caught ([`run_on`]).
     static IN_CALL: Cell<u32> = const { Cell::new(0) };
     /// Whether this thread is running the failure callback.
@@ -1097,7 +1134,11 @@ fn run_with<T: Answer>(
     // its own change no result, only the work, so what they hold, which depends on the calls that
     // ran on it before (other threads' among them), would change the count. The memos kernels
     // share it shares as every call does: the application's, or this thread's.
-    let counted = token.as_ref().is_some_and(|c| c.polls().is_some());
+    let counting_fuel = crate::fuel::is_counting();
+    let fuel_limit = crate::fuel::limit(call);
+    let counted = counting_fuel
+        || fuel_limit.is_some()
+        || token.as_ref().is_some_and(|c| c.polls().is_some());
     let mut k = if counted { fresh() } else { take() };
     if let Some(memos) = thread_memos() {
         k.share_memos(&memos);
@@ -1108,7 +1149,11 @@ fn run_with<T: Answer>(
     k.set_contact_readings(CONTACTS.with(|c| c.borrow().clone()));
     // The call's fuel: a tank the kernel's checks spend, joined with the application's token
     // so that either stops it. Counting changes nothing the kernel computes.
-    let tank = crate::fuel::limit(call).map(CancelToken::with_fuel);
+    let tank = match fuel_limit {
+        Some(limit) => Some(CancelToken::with_fuel(limit)),
+        None if counting_fuel => Some(CancelToken::after_polls(u64::MAX)),
+        None => None,
+    };
     k.cancel = match (&tank, &token) {
         (Some(t), Some(c)) => Some(t.either(c)),
         (Some(t), None) => Some(t.clone()),
@@ -1165,6 +1210,11 @@ fn run_with<T: Answer>(
     let empty = EMPTY
         .with(Cell::take)
         .map_or_else(|| tank.as_ref().and_then(CancelToken::out_of_fuel), |e| e.0);
+    if counting_fuel {
+        if let Some(spent) = tank.as_ref().and_then(CancelToken::polls) {
+            crate::fuel::add_spent(spent);
+        }
+    }
     TANK.with(|t| t.replace(None));
     let noted = NOTED.with(Cell::take);
     let words = WORDS.with(std::cell::RefCell::take);

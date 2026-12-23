@@ -20,14 +20,14 @@ use solidcore::boolean::apart::{union_if_apart, Apart};
 use solidcore::boolean::api_brep::{self as sm, Boolean2dOutcome};
 use solidcore::boolean::merge::MergeOptions;
 use solidcore::boolean::operand_tolerances::{
-    distinct_vertex_planes_clearance, matched_tolerances, resolve_distinct_vertex_planes,
-    sized_tolerances,
+    matched_tolerances, resolve_distinct_vertex_planes, sized_tolerances,
 };
 use solidcore::error::boolean::BooleanFailure;
 use solidcore::error::topology::TopologyFailure;
 use solidcore::error::Reason;
 use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::tol::{brep_zone_tol_3d, zone_tol3d, SmallTopoType};
+use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
 use solidcore::kernel::Kernel;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
 use solidcore::query::self_intersection::{
@@ -210,76 +210,37 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
         let [(mut ca, _), (mut cb, _)] = operands;
         sized_tolerances(k, &mut ca, &mut cb)?;
         matched_tolerances(k, &mut ca, &mut cb)?;
-        let vp_backup = if distinct_vertex_planes_clearance(k, &mut ca, &mut cb)?.is_finite() {
-            if crate::session::vp_retry_allowed() {
-                match (ca.snapshot(), cb.snapshot()) {
-                    (Ok(s1), Ok(s2)) => Some((s1, s2)),
-                    (Err(e), _) | (_, Err(e)) if e.is_unported_or_cancelled() => return Err(e),
-                    _ => None,
-                }
-            } else {
-                crate::session::note_vp_retry_candidate();
-                None
-            }
-        } else {
-            None
-        };
+        if crate::session::vp_retry_active()
+            && !resolve_distinct_vertex_planes(k, &mut ca, &mut cb)?
+        {
+            return Ok(Done::Refused(Error::NotSolid));
+        }
         let primary_orig_slots = ca
             .faces()
             .ids()
             .next_back()
             .map_or(0, |f| f.index().saturating_add(1));
         let witnesses = Witnesses::of(k, &ca, &cb, op, expect)?;
+        let held = if op == BooleanOp::Union {
+            Held::of(k, &[&ca, &cb], expect)?
+        } else {
+            Held::default()
+        };
         let res = if op == BooleanOp::Union {
             sm::boolean_union_constrained(k, ca, cb).map(|body| (body, None))
         } else {
             sm::boolean_with_empty_crossing_diagnostic(k, ca, cb, operation(op))
         };
-        let mut done =
-            finish_or_refute_empty(k, res, witnesses, expect, contract, primary_orig_slots);
-        let should_vp_retry = matches!(&done, Err(e) if e.boolean_failure().is_some())
-            || matches!(
-                &done,
-                Ok(Done::Refused(Error::NotSolid | Error::NotSolidBecause(_)))
-            );
-        if should_vp_retry {
-            if let Some((s1, s2)) = vp_backup {
-                let mut ra = Brep::new();
-                ra.restore(s1);
-                let mut rb = Brep::new();
-                rb.restore(s2);
-                if resolve_distinct_vertex_planes(k, &mut ra, &mut rb)? {
-                    let retry_slots = ra
-                        .faces()
-                        .ids()
-                        .next_back()
-                        .map_or(0, |f| f.index().saturating_add(1));
-                    let retry_witnesses = Witnesses::of(k, &ra, &rb, op, expect)?;
-                    let retry_res = if op == BooleanOp::Union {
-                        sm::boolean_union_constrained(k, ra, rb).map(|body| (body, None))
-                    } else {
-                        sm::boolean_with_empty_crossing_diagnostic(k, ra, rb, operation(op))
-                    };
-                    let retry_done = finish_or_refute_empty(
-                        k,
-                        retry_res,
-                        retry_witnesses,
-                        expect,
-                        contract,
-                        retry_slots,
-                    );
-                    if matches!(
-                        retry_done,
-                        Ok(Done::Body(..))
-                            | Err(SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })
-                    ) || retry_done
-                        .as_ref()
-                        .is_err_and(|e| e.root_cause().is_not_certified())
-                    {
-                        done = retry_done;
-                    }
-                }
-            }
+        let done = finish_or_refute_empty(k, res, witnesses, expect, contract, primary_orig_slots)
+            .map(|d| held.refute(k, d));
+        if !crate::session::vp_retry_active()
+            && (matches!(&done, Err(e) if e.boolean_failure().is_some())
+                || matches!(
+                    &done,
+                    Ok(Done::Refused(Error::NotSolid | Error::NotSolidBecause(_)))
+                ))
+        {
+            crate::session::note_vp_retry_candidate();
         }
         if let Err(e) = &done {
             if matches!(
@@ -319,11 +280,33 @@ pub fn union_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
         let mut operands = [(ca, Proof::default()), (cb, Proof::default())];
         let expect = expect_of(k, &mut operands, Contract::Closed)?;
         let [(ca, _), (cb, _)] = operands;
+        if crate::session::vp_retry_active() {
+            drop((source_a, source_b));
+            return match try_union_vp_tightened_breps(k, ca, cb, expect)? {
+                Some(vp_done) => vp_done,
+                None => Ok(Done::Refused(Error::NotSolid)),
+            };
+        }
         let first = union_pair(k, ca, cb, expect, Contract::Closed);
-        let Err(original) = first else { return first };
+        let original = match first {
+            Err(original) => original,
+            Ok(Done::Refused(Error::NotSolid | Error::NotSolidBecause(_))) => {
+                if crate::session::in_settling_contacts() {
+                    crate::session::note_vp_retry_candidate();
+                    return first;
+                }
+                if let Some(vp_done) = try_union_vp_tightened(k, a, b, expect)? {
+                    return vp_done;
+                }
+                return first;
+            }
+            other => return other,
+        };
         if !expect.solid() || !radial_sector_failure(&original) {
             if original.boolean_failure().is_some() {
-                if let Some(vp_done) = try_union_vp_tightened(k, a, b, expect)? {
+                if crate::session::in_settling_contacts() {
+                    crate::session::note_vp_retry_candidate();
+                } else if let Some(vp_done) = try_union_vp_tightened(k, a, b, expect)? {
                     return vp_done;
                 }
             }
@@ -383,7 +366,9 @@ pub fn union_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
             | Err(SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => done,
             Err(e) if e.root_cause().is_not_certified() => Err(e),
             _ => {
-                if let Some(vp_done) = try_union_vp_tightened(k, a, b, expect)? {
+                if crate::session::in_settling_contacts() {
+                    crate::session::note_vp_retry_candidate();
+                } else if let Some(vp_done) = try_union_vp_tightened(k, a, b, expect)? {
                     return vp_done;
                 }
                 Err(diagnose_exhausted_retry(k, a, b, original))
@@ -485,9 +470,11 @@ fn union_pair(
 ) -> KernelResult<Done> {
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
+    let held = Held::of(k, &[&a, &b], expect)?;
     let mut r = sm::boolean_union(k, a, b)?;
     after_boolean(k, &mut r)?;
-    finished(k, r, expect, contract)
+    let done = finished(k, r, expect, contract)?;
+    Ok(held.refute(k, done))
 }
 
 fn union_pair_constrained(
@@ -499,9 +486,11 @@ fn union_pair_constrained(
 ) -> KernelResult<Done> {
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
+    let held = Held::of(k, &[&a, &b], expect)?;
     let mut r = sm::boolean_union_constrained(k, a, b)?;
     after_boolean(k, &mut r)?;
-    finished(k, r, expect, contract)
+    let done = finished(k, r, expect, contract)?;
+    Ok(held.refute(k, done))
 }
 
 /// Last-resort union retry when every try `main` makes has failed: tightens operands for a
@@ -513,24 +502,28 @@ fn try_union_vp_tightened(
     b: &Body,
     expect: Expect,
 ) -> KernelResult<Option<KernelResult<Done>>> {
-    let mut ca = read_locked(a, |a| brep_copy(k, a))?;
-    let mut cb = read_locked(b, |b| brep_copy(k, b))?;
+    let ca = read_locked(a, |a| brep_copy(k, a))?;
+    let cb = read_locked(b, |b| brep_copy(k, b))?;
+    try_union_vp_tightened_breps(k, ca, cb, expect)
+}
+
+fn try_union_vp_tightened_breps(
+    k: &mut Kernel,
+    mut ca: Brep,
+    mut cb: Brep,
+    expect: Expect,
+) -> KernelResult<Option<KernelResult<Done>>> {
     sized_tolerances(k, &mut ca, &mut cb)?;
     matched_tolerances(k, &mut ca, &mut cb)?;
-    if !distinct_vertex_planes_clearance(k, &mut ca, &mut cb)?.is_finite() {
-        return Ok(None);
-    }
-    if !crate::session::vp_retry_allowed() {
-        crate::session::note_vp_retry_candidate();
-        return Ok(None);
-    }
     if !resolve_distinct_vertex_planes(k, &mut ca, &mut cb)? {
         return Ok(None);
     }
     let attempt = (|| {
+        let held = Held::of(k, &[&ca, &cb], expect)?;
         let mut r = sm::boolean_union_constrained(k, ca, cb)?;
         after_boolean(k, &mut r)?;
-        finished(k, r, expect, Contract::Proved)
+        let done = finished(k, r, expect, Contract::Proved)?;
+        Ok(held.refute(k, done))
     })();
     if matches!(
         attempt,
@@ -551,17 +544,19 @@ fn try_intersect_vp_tightened(
     b: &Body,
     expect: Expect,
 ) -> KernelResult<Option<KernelResult<Done>>> {
-    let mut ca = read_locked(a, |a| brep_copy(k, a))?;
-    let mut cb = read_locked(b, |b| brep_copy(k, b))?;
+    let ca = read_locked(a, |a| brep_copy(k, a))?;
+    let cb = read_locked(b, |b| brep_copy(k, b))?;
+    try_intersect_vp_tightened_breps(k, ca, cb, expect)
+}
+
+fn try_intersect_vp_tightened_breps(
+    k: &mut Kernel,
+    mut ca: Brep,
+    mut cb: Brep,
+    expect: Expect,
+) -> KernelResult<Option<KernelResult<Done>>> {
     sized_tolerances(k, &mut ca, &mut cb)?;
     matched_tolerances(k, &mut ca, &mut cb)?;
-    if !distinct_vertex_planes_clearance(k, &mut ca, &mut cb)?.is_finite() {
-        return Ok(None);
-    }
-    if !crate::session::vp_retry_allowed() {
-        crate::session::note_vp_retry_candidate();
-        return Ok(None);
-    }
     if !resolve_distinct_vertex_planes(k, &mut ca, &mut cb)? {
         return Ok(None);
     }
@@ -603,11 +598,33 @@ pub fn intersect_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
         let mut operands = [(ca, Proof::default()), (cb, Proof::default())];
         let expect = expect_of(k, &mut operands, Contract::Closed)?;
         let [(ca, _), (cb, _)] = operands;
+        if crate::session::vp_retry_active() {
+            drop((source_a, source_b));
+            return match try_intersect_vp_tightened_breps(k, ca, cb, expect)? {
+                Some(vp_done) => vp_done,
+                None => Ok(Done::Refused(Error::NotSolid)),
+            };
+        }
         let first = intersect_pair(k, ca, cb, expect, Contract::Closed);
-        let Err(original) = first else { return first };
+        let original = match first {
+            Err(original) => original,
+            Ok(Done::Refused(Error::NotSolid | Error::NotSolidBecause(_))) => {
+                if crate::session::in_settling_contacts() {
+                    crate::session::note_vp_retry_candidate();
+                    return first;
+                }
+                if let Some(vp_done) = try_intersect_vp_tightened(k, a, b, expect)? {
+                    return vp_done;
+                }
+                return first;
+            }
+            other => return other,
+        };
         if !expect.solid() || !radial_sector_failure(&original) {
             if original.boolean_failure().is_some() {
-                if let Some(vp_done) = try_intersect_vp_tightened(k, a, b, expect)? {
+                if crate::session::in_settling_contacts() {
+                    crate::session::note_vp_retry_candidate();
+                } else if let Some(vp_done) = try_intersect_vp_tightened(k, a, b, expect)? {
                     return vp_done;
                 }
             }
@@ -639,7 +656,9 @@ pub fn intersect_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
         if is_settled_intersect(&rebuilt_ba) {
             return rebuilt_ba;
         }
-        if let Some(vp_done) = try_intersect_vp_tightened(k, a, b, expect)? {
+        if crate::session::in_settling_contacts() {
+            crate::session::note_vp_retry_candidate();
+        } else if let Some(vp_done) = try_intersect_vp_tightened(k, a, b, expect)? {
             return vp_done;
         }
         Err(diagnose_exhausted_retry(k, a, b, original))
@@ -836,6 +855,81 @@ impl Witnesses {
     }
 }
 
+/// Not upstream (#35905): the vertices of a union's solid operands, which its result must hold.
+/// A vertex lies on its operand's boundary, so it lies in the union's material or on its
+/// boundary, never in its void: where the result locates one in a void region past the
+/// vertex's tolerance (the same test, and the same tolerances, as [`Witnesses`]), the result
+/// has lost material of that operand, and an intersection of the operands was missed (a tube
+/// whose end lay on a ball came back as the ball alone). Such a result is refused, never
+/// returned. Empty for operands that are not all solids.
+///
+/// A vertex that also lies on another operand's boundary (located there with the same
+/// tolerances) is no witness: there the two operands' faces meet or lie on each other, the
+/// union rebuilds the boundary from both, and the vertex can end inside the result's material
+/// where no vertex of the result is left, located only by the classifier's ray from a point on
+/// geometry both operands shared. A pocket filled with a body whose walls are the pocket's
+/// own walls came back whole, its volume the operands' less their common part to 1e-11 mm^3,
+/// with the seam vertex of two of the pocket's walls located in the result's void, over 1.2 mm
+/// from any face (#20515's run-on of a round across an arched pocket). A lost operand keeps
+/// vertices clear of the other operand, as the tube's far end was.
+#[derive(Default)]
+struct Held {
+    /// Each vertex: point, 3D zone tolerance, and the operand it is a vertex of.
+    points: Vec<([f64; 3], f64, usize)>,
+    /// Copies of the operands, which the boolean consumes.
+    operands: Vec<Brep>,
+}
+
+impl Held {
+    fn of(k: &mut Kernel, operands: &[&Brep], expect: Expect) -> KernelResult<Self> {
+        let mut held = Self::default();
+        if expect.solid() {
+            for (i, b) in operands.iter().enumerate() {
+                held.points
+                    .extend(vertices(k, b)?.into_iter().map(|(p, tol)| (p, tol, i)));
+                held.operands.push(brep_copy(k, b)?);
+            }
+        }
+        Ok(held)
+    }
+
+    /// Whether the vertex `at` (tolerance `tol`) of operand `of` lies on another operand's
+    /// boundary.
+    fn on_another(&self, k: &Kernel, at: [f64; 3], tol: f64, of: usize) -> bool {
+        self.operands.iter().enumerate().any(|(j, b)| {
+            j != of
+                && matches!(
+                    locate_points_with_tolerances(k, b, &[(at, tol)]).first(),
+                    Some(Ok(Located::OnBoundary))
+                )
+        })
+    }
+
+    /// `done` as it is, or [`Error::UnionLostMaterial`] for a result that leaves a vertex of an
+    /// operand, clear of the other operands' boundaries, in its void.
+    fn refute(&self, k: &Kernel, done: Done) -> Done {
+        let Done::Body(result, outward) = done else {
+            return done;
+        };
+        let points: Vec<([f64; 3], f64)> =
+            self.points.iter().map(|&(p, tol, _)| (p, tol)).collect();
+        let located = locate_points_with_tolerances(k, &result, &points);
+        let lost = self.points.iter().zip(located).find(|(&(at, tol, of), l)| {
+            matches!(
+                l,
+                Ok(Located::InRegion {
+                    material: Some(false),
+                    ..
+                })
+            ) && !self.on_another(k, at, tol, of)
+        });
+        match lost {
+            Some((&(at, _, _), _)) => Done::Refused(Error::UnionLostMaterial { at }),
+            None => Done::Body(result, outward),
+        }
+    }
+}
+
 fn vertices(k: &Kernel, b: &Brep) -> KernelResult<Vec<([f64; 3], f64)>> {
     let body_tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
     b.vertex_list()
@@ -874,6 +968,52 @@ pub fn union_all(bodies: Vec<Body>) -> Result<Body> {
     union_all_with(bodies, Contract::Closed)
 }
 
+/// Fit every tool outside all supports before uniting the survivors. The difference
+/// distributes over the union, but only in this order can we name a tool that would
+/// disappear entirely. A single tool keeps its own history without an extra union.
+/// No tools give `None`.
+/// The routed operations carry the caller's body handles and history through each step.
+///
+/// # Errors
+/// The first failed operation, or `consumed` with the zero-based tool index and the
+/// support whose subtraction left it empty.
+pub fn trim_and_union<T, S, E>(
+    mut tools: Vec<T>,
+    supports: &[S],
+    mut cut: impl FnMut(&T, &S) -> std::result::Result<Option<T>, E>,
+    consumed: impl FnOnce(usize, &S) -> E,
+    unite: impl FnOnce(&[&T]) -> std::result::Result<T, E>,
+) -> std::result::Result<Option<T>, E> {
+    for (index, tool) in tools.iter_mut().enumerate() {
+        for support in supports {
+            let Some(remainder) = cut(tool, support)? else {
+                return Err(consumed(index, support));
+            };
+            *tool = remainder;
+        }
+    }
+    if tools.len() < 2 {
+        return Ok(tools.pop());
+    }
+    unite(&tools.iter().collect::<Vec<_>>()).map(Some)
+}
+
+/// Whether the kernel's certified cusp heal ([`kernel_heal_curve_cusps`]) changed `b`: it trims,
+/// splits or refits B-spline edge curves and UV trims that fail `SmBSplineCurve` tests 13 and
+/// 14, within the tolerances `b` already has and raising none.
+///
+/// # Errors
+/// Cancellation; a failed heal is no change.
+fn cusps_healed(k: &mut Kernel, b: &mut Brep) -> KernelResult<bool> {
+    match solidcore::topology::brep::p3::edit_brep(k, b, |k, b, scope| {
+        kernel_heal_curve_cusps(k, b, scope.env)
+    }) {
+        Ok(h) => Ok(h.any_changed()),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(false),
+    }
+}
+
 /// [`union_all`] under `contract`. Each pairwise result gets [`after_boolean`]'s update as
 /// it is made, so a later level unions repaired operands.
 ///
@@ -891,6 +1031,7 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
         let mut held: Vec<(Brep, Proof)> = bodies.iter().map(take).collect();
         let expect = expect_of(k, &mut held, contract)?;
         let breps: Vec<Brep> = held.into_iter().map(|(b, _)| b).collect();
+        let kept = Held::of(k, &breps.iter().collect::<Vec<_>>(), expect)?;
         let booleans = AtomicBool::new(false);
         match sm::union_all_breps_with(k, breps, |kernel, pairs| {
             crate::session::run_parallel(kernel, pairs, |wk, (a, b)| {
@@ -905,10 +1046,17 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
                     && booleans.load(Ordering::Relaxed)
                 {
                     if let Some(test) = validity_failure(k, &mut r)? {
-                        return Ok(Done::Refused(Error::NotSolidBecause(test)));
+                        // a pairwise union's intersection curve can leave a tangent contact
+                        // with a hook inside its tolerance (`SmBSplineCurve` test 14, #34109):
+                        // the certified cusp heal refits such a curve within half its edge's
+                        // tolerance, raising none, and the result is kept only if it then passes
+                        if !cusps_healed(k, &mut r)? || validity_failure(k, &mut r)?.is_some() {
+                            return Ok(Done::Refused(Error::NotSolidBecause(test)));
+                        }
                     }
                 }
-                finished(k, r, expect, contract)
+                let done = finished(k, r, expect, contract)?;
+                Ok(kept.refute(k, done))
             }
             None => Ok(Done::Empty),
         }
@@ -1195,6 +1343,22 @@ mod tests {
 
     fn all_fixes() {
         session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
+    }
+
+    #[test]
+    fn trim_and_union_reports_a_tool_consumed_by_successive_cuts() {
+        // A bit for each region. Only the second tool disappears, on the second cut.
+        let result = trim_and_union(
+            vec![0b111u8, 0b110],
+            &[0b010u8, 0b100],
+            |tool, support| {
+                let rest = *tool & !*support;
+                Ok((rest != 0).then_some(rest))
+            },
+            |index, support| (index, *support),
+            |_| panic!("a lost tool must be reported before the union"),
+        );
+        assert_eq!(result, Err((1, 0b100)));
     }
 
     #[test]
