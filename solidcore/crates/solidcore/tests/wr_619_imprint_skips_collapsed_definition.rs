@@ -560,23 +560,30 @@ mod issue_35699_a_cut_refused_after_an_edge_left_out {
     /// The apex cone cut with the prism's side plane 1e-9 off its apex, on either side and
     /// with the square at 45 or 200 degrees: the Boolean leaves out an edge of the intersection
     /// whose end, continued to its vertex, would lie off its faces past their tolerance, then
-    /// refuses where a radial sector search at a common edge finds no face use. That refusal
+    /// refuses where the merge finds the intersection's loop open across the cut. That refusal
     /// is kept as it was (operation, reason, status, class and words), and the left-out edge,
     /// with the imprint's error, ends its chain of causes.
     #[test]
     fn a_cone_cut_through_its_apex_names_the_edge_it_left_out() {
-        const BEFORE: &str = "boolean::merge::p2::make_faceuse: the radial sector search at a \
-            common edge found no face use of the other operand; caused by topology::edge: no \
-            radial sector lies between the faces";
+        const BEFORE: &str = "boolean::merge::p4::manifold_boolean: the intersection loop is \
+            left open across the cut: the curves where the two bodies meet do not close within a \
+            tolerance the result can carry, so the faces on either side of the gap cannot take \
+            one class";
         for deg in [45.0, 200.0] {
             for r in [1e-9, -1e-9] {
                 let what = format!("apex, r = {r}, square at {deg} degrees");
                 let e = cone_cut(false, r, deg).expect_err(&what);
-                assert_eq!(e.operation(), "boolean::merge::p2::make_faceuse", "{what}");
                 assert_eq!(
-                    e.boolean_failure(),
-                    Some(&BooleanFailure::NoRadialEdgeUse),
+                    e.operation(),
+                    "boolean::merge::p4::manifold_boolean",
                     "{what}"
+                );
+                assert!(
+                    matches!(
+                        e.boolean_failure(),
+                        Some(BooleanFailure::LoopLeftOpenAcrossCut { .. })
+                    ),
+                    "{what}: {e:?}"
                 );
                 assert_eq!(e.sm_status(), Some(SM_ERR), "{what}: {e}");
                 assert!(!e.is_defect() && !e.is_refusal(), "{what}: {e}");
