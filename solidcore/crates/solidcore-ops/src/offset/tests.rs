@@ -53,6 +53,55 @@ fn face(b: &Body, order: &Order, pick: impl Fn(&Extent3d) -> bool) -> usize {
         .unwrap()
 }
 
+/// #36844: a ring (radius 10 to 20, 5 high, its walls one full turn each) with a bore of radius 1 through
+/// one side of it at mid height, shelled 1 with its bottom or its outer wall open. The bore's
+/// wall grows to radius 2 and runs out through the cavity's roof (and floor) by half: the outline
+/// of the inside walls crosses there, away from their seams. The volume is the ring's less the
+/// cavity's, more the tube round the bore inside the cavity, less the bore; the ring made of two
+/// halves has built this before.
+#[test]
+fn a_bored_ring_shells_where_its_bore_runs_out_through_the_cavitys_roof() {
+    all_fixes();
+    let sides = |both: bool| {
+        let ring = make_cylinder([0.0; 3], 20.0, 5.0).unwrap();
+        let middle = make_cylinder([0.0, 0.0, -1.0], 10.0, 7.0).unwrap();
+        let mut ring = crate::boolean::boolean(ring, middle, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let from = if both { -30.0 } else { 0.0 };
+        let bore = make_cylinder([0.0, 0.0, 2.5 + from], 1.0, 30.0 - from).unwrap();
+        let along_y = crate::affine::rotation([0.0, 0.0, 2.5], [1.0, 0.0, 0.0], -PI / 2.0).unwrap();
+        bore.transform(&along_y).unwrap();
+        ring = crate::boolean::boolean(ring, bore, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        ring
+    };
+    for (both, bottom, want) in [
+        (false, true, 1_758.538_541_355),
+        (true, true, 1_820.617_049_771),
+        (false, false, 2_148.464_015_563),
+        (true, false, 2_214.052_101_795),
+    ] {
+        let b = sides(both);
+        let o = order(&b);
+        let open = face(&b, &o, |bx| {
+            let (lo, hi) = (bx.min(), bx.max());
+            let flat = hi.z.abs() < 1e-6;
+            hi.x > 19.9 && lo.z.abs() < 1e-6 && (flat == bottom) && (bottom || hi.z > 4.9)
+        });
+        shell(&b, &o, &[open], -1.0).unwrap_or_else(|e| panic!("{both} {bottom}: {e}"));
+        assert!(b.is_manifold_solid().unwrap(), "{both} {bottom}");
+        assert!(
+            rel(volume(&b), want) < 1e-9,
+            "{both} {bottom}: {} not {want}",
+            volume(&b)
+        );
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "{both} {bottom}: {}", report.text);
+    }
+}
+
 /// #22792's 10 s part: a ball r 20 cut flat at z = 12 (the flat r 16), a notch r 2 from z = 0
 /// up through the flat's rim, its axis 3 along the rim from the sphere's seam on either side
 /// (10.742 degrees), shelled 1.6 inward with the flat open. The notch wall's offset loses its
@@ -6380,6 +6429,85 @@ fn transform_face_refuses_an_inverted_box_and_restores_its_input() {
     assert!(rel(volume(&b), ABC) <= 1e-9);
 }
 
+/// solidcraft#36753: a block of 60 x 50 x 20 with a pocket, a bore through the pocket's floor and a
+/// closed hollow (a ball) under it. The bore keeps the turned floor from closing, so the move
+/// is refused as it is without the hollow; the block's open skin was dropped and the hollow,
+/// filled, came back as the part. A separate piece (a cube beside the block, or one inside a box
+/// hollow) was left the same way, and the move is refused with it too. With no bore and a move that stops short of the ball, the floor
+/// goes down 1 at its middle line and the move builds: the block less the pocket, now
+/// 15.64 + 1 deep on average, and the ball.
+#[test]
+fn transform_face_does_not_keep_a_hollow_as_the_part() {
+    all_fixes();
+    let cut = |a: Body, b: Body| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let pocketed = || {
+        let pocket = make_box([16.44, 10.52, 4.36], [13.86, 11.39, 20.0]).unwrap();
+        cut(make_box([0.0; 3], [60.0, 50.0, 20.0]).unwrap(), pocket)
+    };
+    let hollowed = |b: Body| cut(b, make_sphere([24.49, 16.685, 2.18], 0.45).unwrap());
+    let bored = |b: Body| {
+        let bore = make_cylinder([0.0; 3], 0.91, 52.0).unwrap();
+        let along_y = crate::affine::rotation([0.0; 3], [1.0, 0.0, 0.0], -PI / 2.0).unwrap();
+        bore.transform(&along_y).unwrap();
+        let to = crate::affine::translation([29.79, -1.0, 4.03]).unwrap();
+        bore.transform(&to).unwrap();
+        cut(b, bore)
+    };
+    let middle = [23.37, 16.215, 4.36];
+    let turn = |b: &Body, by: f64, degrees: f64| {
+        let o = order(b);
+        let floor = through(b, &o, middle);
+        transform_face(
+            b,
+            &o,
+            floor,
+            [0.0, 0.0, by],
+            middle,
+            [0.0, 1.0, 0.0],
+            degrees * PI / 180.0,
+        )
+    };
+    let joined = |b: Body, corner: [f64; 3]| {
+        let cube = make_box(corner, [5.0; 3]).unwrap();
+        crate::boolean::boolean(b, cube, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    };
+    let beside = |b: Body| joined(b, [80.0, 0.0, 0.0]);
+    let boxed = |b: Body| {
+        let hollow = make_box([40.0, 34.0, 4.0], [12.0; 3]).unwrap();
+        joined(cut(b, hollow), [43.0, 37.0, 7.0])
+    };
+    for b in [
+        bored(pocketed()),
+        hollowed(bored(pocketed())),
+        beside(bored(pocketed())),
+        beside(hollowed(bored(pocketed()))),
+        boxed(bored(pocketed())),
+    ] {
+        let (whole, counts) = (volume(&b), b.counts().unwrap());
+        let moved = turn(&b, -5.95, 8.64);
+        assert!(moved.is_err(), "{moved:?}: {}", volume(&b));
+        assert_eq!(b.counts().unwrap(), counts);
+        assert!(rel(volume(&b), whole) <= 1e-12);
+        b.check_solid().unwrap();
+    }
+    let ball = 4.0 / 3.0 * PI * 0.45 * 0.45 * 0.45;
+    let block = 60_000.0 - 13.86 * 11.39 * 16.64;
+    for (b, want) in [
+        (hollowed(pocketed()), block - ball),
+        (beside(hollowed(pocketed())), block - ball + 125.0),
+        (boxed(pocketed()), block - 1728.0 + 125.0),
+    ] {
+        assert!(turn(&b, -1.0, 3.0).unwrap());
+        assert!(rel(volume(&b), want) <= 1e-9, "{} not {want}", volume(&b));
+    }
+}
+
 #[test]
 fn transform_face_checks_inputs_before_accepting_identity() {
     all_fixes();
@@ -10743,6 +10871,97 @@ mod drafts {
             "{e:?}"
         );
         assert_eq!(volume(&b), before);
+    }
+
+    /// Two adjacent extruded B-spline walls meeting at sharp vertical edges: drafting both walls
+    /// at a valid angle builds a valid solid, while an invalid second face (or an over-steep fold
+    /// angle) is refused during fast wall preparation before building certified offset nets.
+    #[test]
+    fn draft_prepares_all_spline_walls_before_building_certified_offsets() {
+        use crate::cancel::{within, CancelToken};
+        use crate::sweep::Curve;
+        all_fixes();
+
+        let upper = Curve::Nurbs {
+            degree: 3,
+            points: vec![
+                [0.0, 0.0, 0.0, 1.0],
+                [6.0, 8.0, 0.0, 1.0],
+                [14.0, 8.0, 0.0, 1.0],
+                [20.0, 0.0, 0.0, 1.0],
+            ],
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        };
+        let lower = Curve::Nurbs {
+            degree: 3,
+            points: vec![
+                [20.0, 0.0, 0.0, 1.0],
+                [14.0, -8.0, 0.0, 1.0],
+                [6.0, -8.0, 0.0, 1.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        };
+        let b = crate::sweep::extrude(
+            &[upper, lower],
+            Z,
+            20.0,
+            0.0,
+            crate::sweep::DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let o = order(&b);
+        let (rec, _) = b.to_record().unwrap();
+        let walls: Vec<usize> = (0..rec.faces.len())
+            .filter(|&i| {
+                !matches!(
+                    rec.faces[i].surface,
+                    solidcore_record::brep::Surface::Plane { .. }
+                )
+            })
+            .collect();
+        let cap = (0..rec.faces.len())
+            .find(|&i| !walls.contains(&i))
+            .expect("extrusion has a planar cap");
+        assert_eq!(walls.len(), 2);
+
+        let before = volume(&b);
+        // Selecting a spline wall first and an unsupported perpendicular cap second must refuse
+        // during fast face preparation without building the first wall's certified offset net.
+        let probe = CancelToken::after_polls(u64::MAX);
+        let err = within(&probe, || {
+            draft(&b, &o, &[walls[0], cap], [0.0; 3], Z, Z, THREE)
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Unsupported(_)),
+            "expected perpendicular cap refusal, got {err:?}"
+        );
+        assert_eq!(volume(&b), before);
+        let polls = probe.polls().unwrap();
+        assert!(
+            polls < 40,
+            "expected upfront refusal before certified_offset on earlier wall, spent {polls} polls"
+        );
+
+        // A folding angle on the two walls also refuses before building certified offset nets.
+        let fold_probe = CancelToken::after_polls(u64::MAX);
+        let fold_err =
+            within(&fold_probe, || draft(&b, &o, &walls, [0.0; 3], Z, Z, FORTY)).unwrap_err();
+        assert!(
+            matches!(fold_err, Error::Unsupported(why) if why.contains("fold")),
+            "{fold_err:?}"
+        );
+        assert!(
+            fold_probe.polls().unwrap() < 40,
+            "expected upfront fold refusal before certified_offset"
+        );
+
+        // Drafting both adjacent B-spline walls together at a valid angle still succeeds.
+        draft(&b, &o, &walls, [0.0; 3], Z, Z, THREE).unwrap();
+        b.check_solid().unwrap();
+        assert!(volume(&b) < before);
     }
 
     /// Acid-6's needle: R = 0.5, h = 1000, neutral at z = -1600, theta = 0.02 degrees.

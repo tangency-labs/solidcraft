@@ -84,7 +84,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          b's z against a's as two faces meet - two plane or axis datums mate aligned, each part keeping its side of the datum, and flip mates them; \
          true: b's z along a's, so two origins given at one point with the same z and x stay as they are; \
          a point origin without x takes its x from z, so give x on both, or use joint.as_built, to keep a turned part where it is); \
-         offset_x?, offset_y?: lateral mm in a's frame or an expression the joint follows; offset?: mm or an expression; angle?: deg or an expression (an angle relation's tilt from mated; for other joints the default \
+         offset_x?, offset_y?: lateral mm in a's frame or an expression the joint follows; offset?: mm or an expression; angle?: deg or an expression (an angle relation's tilt from mated; for other joints a fixed turn about the joint's axis that `values` start from and don't include, and the default \
          is none, or a half turn where that turns b less, so faces that already meet stay as they are); name?; quiet?: bool (leave \
          out dof and fixed). An expression for offset, angle or a value is \
          kept with the joint and worked out again whenever the design changes, so the joint follows the parameters it names; a joint whose \
@@ -194,7 +194,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "joint; a?, b?: joint origins as joint.create takes them (a side left out keeps its place; the two must stay on different occurrences); \
              translate_world?: [dx,dy,dz] mm in world coordinates, shifting b relative to a (plain rigid joint only; not with a, b, type or offsets; an offset that follows an expression keeps it, with the shift added), \
              keep_in_place?: bool (default false; true derives flip, offset, offset_x/offset_y, angle and relation values from the current world poses so moving a/b or changing alignment/type keeps the parts in place; refuses if combined with offset/offset_x/offset_y/angle/flip/translate_world, expression-driven offsets/angle, or incompatible origins), \
-             type?, flip? (left out, the joint keeps its own; when a and b both move to other faces and it keeps flip: true, the reply's warnings say so), offset_x?, offset_y? (plain joints only; a number, or an expression the joint then follows), offset?, angle? (a number, or an expression the joint then follows), suppressed?, name?; the joint re-solves, keeping \
+             type?, flip? (left out, the joint keeps its own; when a and b both move to other faces and it keeps flip: true, the reply's warnings say so), offset_x?, offset_y? (plain joints only; a number, or an expression the joint then follows), offset?, angle? (a number, or an expression the joint then follows), suppressed?, name? (left out, an automatic name such as Rigid Joint1 follows a changed type and the reply gives the new one; any other stays); the joint re-solves, keeping \
              its limits and expressions (a relation's values start again where its parts are); an edit that places it again (not a rename alone) \
              meets a loop it closes as joint.create does, turning an angle a half turn where only that meets it",
         ),
@@ -213,7 +213,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "quiet?, filters (a joint is kept when it passes every one given): kinds?: [types], exclude_rigid?, exclude_rigid_groups? (the rigid \
          joints holding a component's contents together, as an imported assembly's placements), moving_only? (no rigid or suppressed joints), \
          occurrences?: [id|name] (an end at one of them or inside one; dof narrowed to them too); dof_free_only? (dof lists only occurrences \
-         that can still move); summary? → joints (type, occurrences, values, limits, offset_xy: [x,y] in mm, offset_axis_world: [x,y,z] (the world direction a positive offset is measured along); expressions: {offset_x?, offset_y?, offset?, angle?, values?} when they were \
+         that can still move); summary? → joints (type, occurrences, values, limits, offset_xy: [x,y] in mm, angle: the fixed turn in deg that `values` start from, offset_axis_world: [x,y,z] (the world direction a positive offset is measured along); expressions: {offset_x?, offset_y?, offset?, angle?, values?} when they were \
          typed as expressions), origins, links, degrees of freedom, conflicts, floating: [{occurrences, joints}] (joint chains joined to \
          nothing grounded: the solver holds one of each where the design has it, so driving them moves nothing), omitted?: {joints, by_type, floating, dof} (what \
          the filters left out), summary?: {joints, by_type, suppressed, rigid_groups: [{component, name, joints, members}] (the 20 largest), more_rigid_groups?: {groups, joints}}",
@@ -2814,27 +2814,49 @@ fn kind_param(p: &Value, cmd: &str) -> Result<JointKind> {
 }
 
 fn new_joint_name(s: &Session, p: &Value, kind: JointKind) -> String {
-    str_(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| {
-        let label = match kind {
-            JointKind::Rigid => "Rigid",
-            JointKind::Revolute => "Revolute",
-            JointKind::Slider => "Slider",
-            JointKind::Cylindrical => "Cylindrical",
-            JointKind::PinSlot => "Pin_slot",
-            JointKind::Planar => "Planar",
-            JointKind::Ball => "Ball",
-            JointKind::Parallel => "Parallel",
-            JointKind::Perpendicular => "Perpendicular",
-            JointKind::Angle => "Angle",
-            JointKind::PointOnPlane => "Point_on_plane",
-            JointKind::PointOnLine => "Point_on_line",
-            JointKind::LineOnPlane => "Line_on_plane",
-        };
-        let prefix = format!("{label} Joint");
-        let names: std::collections::BTreeSet<_> = s.doc.assembly.joints.iter().map(|j| j.name.as_str()).collect();
-        let number = (1..=s.doc.assembly.joints.len().saturating_add(1)).find(|n| !names.contains(format!("{prefix}{n}").as_str())).unwrap_or(1);
-        format!("{prefix}{number}")
-    })
+    str_(p, "name").map(str::trim).filter(|n| !n.is_empty()).map_or_else(|| automatic_joint_name(&s.doc, kind), str::to_string)
+}
+
+/// What an automatic name of a joint of this type has in front of its number: `Rigid Joint`.
+const fn automatic_name_prefix(kind: JointKind) -> &'static str {
+    match kind {
+        JointKind::Rigid => "Rigid Joint",
+        JointKind::Revolute => "Revolute Joint",
+        JointKind::Slider => "Slider Joint",
+        JointKind::Cylindrical => "Cylindrical Joint",
+        JointKind::PinSlot => "Pin_slot Joint",
+        JointKind::Planar => "Planar Joint",
+        JointKind::Ball => "Ball Joint",
+        JointKind::Parallel => "Parallel Joint",
+        JointKind::Perpendicular => "Perpendicular Joint",
+        JointKind::Angle => "Angle Joint",
+        JointKind::PointOnPlane => "Point_on_plane Joint",
+        JointKind::PointOnLine => "Point_on_line Joint",
+        JointKind::LineOnPlane => "Line_on_plane Joint",
+    }
+}
+
+/// The name a joint of this type gets when none is given: its type and the first number no joint
+/// has behind it (`Rigid Joint1`).
+pub fn automatic_joint_name(doc: &Document, kind: JointKind) -> String {
+    let prefix = automatic_name_prefix(kind);
+    let names: std::collections::BTreeSet<_> = doc.assembly.joints.iter().map(|j| j.name.as_str()).collect();
+    let number = (1..=doc.assembly.joints.len().saturating_add(1)).find(|n| !names.contains(format!("{prefix}{n}").as_str())).unwrap_or(1);
+    format!("{prefix}{number}")
+}
+
+/// The name `joint` takes when its type becomes `kind`: a joint that still has the automatic name
+/// of its own type, or of a copy of such a joint (`Rigid Joint1 (2)`), gets the new type's (#36080).
+/// None when the name stays: the type is the same, or somebody named the joint.
+pub fn joint_name_for_kind(doc: &Document, joint: &Joint, kind: JointKind) -> Option<String> {
+    if joint.kind == kind {
+        return None;
+    }
+    let digits = |t: &str| !t.is_empty() && !t.starts_with('0') && t.bytes().all(|b| b.is_ascii_digit());
+    let rest = joint.name.strip_prefix(automatic_name_prefix(joint.kind))?;
+    let (number, copies) = rest.split_once(" (").map_or((rest, None), |(number, copies)| (number, Some(copies)));
+    let automatic = digits(number) && copies.is_none_or(|c| c.split('(').all(|copy| copy.strip_suffix(')').is_some_and(digits)));
+    automatic.then(|| automatic_joint_name(doc, kind))
 }
 
 /// Change only a secondary reference; retain the primary face, round end and occurrence.
@@ -4874,7 +4896,16 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
         Some(v) => Some(value(s, v, true, cmd)?),
         None => None,
     };
-    let name = edited_name(s, id, p, if plain { cmd } else { "assembly.constraint.edit" })?;
+    let mut name = edited_name(s, id, p, if plain { cmd } else { "assembly.constraint.edit" })?;
+    // No name given: an automatic one follows the type. A constraint's names its rule, not a type.
+    let mut followed = None;
+    if plain
+        && let Some(k) = kind
+        && str_(p, "name").is_none_or(|n| n.trim().is_empty())
+    {
+        followed = s.doc.joint(id).and_then(|j| joint_name_for_kind(&s.doc, j, k));
+        name.clone_from(&followed);
+    }
     // `translate_world` (#24112): a shift of b relative to a, given in the world and worked out in
     // a's frame here, before anything changes.
     let world_shift = match p.get("translate_world") {
@@ -5027,6 +5058,9 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
         let mut reply = sol_json(&sol, p);
         if let Some(o) = reply.as_object_mut() {
             o.insert("joint".into(), json!(id));
+            if let Some(name) = followed {
+                o.insert("name".into(), json!(name));
+            }
         }
         return Ok(reply);
     }
@@ -5171,6 +5205,9 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
     let mut reply = sol_json(&sol, p);
     if let Some(o) = reply.as_object_mut() {
         o.insert("joint".into(), json!(id));
+        if let Some(name) = followed {
+            o.insert("name".into(), json!(name));
+        }
         if flip_kept {
             let name = s.doc.assembly.joints.iter().find(|j| j.id == id).map_or_else(|| id.to_string(), |j| j.name.clone());
             let warning = format!(
@@ -5215,6 +5252,11 @@ pub(super) fn delete_joints(doc: &mut solidcraft_doc::Document, ids: &[u64]) {
     }
     doc.assembly.joints.retain(|joint| !ids_set.contains(&joint.id));
     doc.assembly.links.retain(|link| !ids_set.contains(&link.a) && !ids_set.contains(&link.b));
+    // A motion study keeps no key on a joint the design no longer has: listed, it would show the
+    // joint's number for its name and read its angles as millimetres.
+    for study in &mut doc.assembly.studies {
+        study.keys.retain(|key| !ids_set.contains(&key.joint));
+    }
     for group in &mut doc.timeline_groups {
         group.joints.retain(|id| !ids_set.contains(id));
     }
@@ -5265,6 +5307,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, why));
     }
     delete_joints(s.doc_mut(), &[id]);
+    s.visibility.hidden_joints.retain(|hidden| *hidden != id);
     let sol = resolve(s);
     reply(cmd, DeleteJointResult { deleted: JointDeleted::Joint { solved: solve_report(&sol, p), deleted: id }, param_warnings: Vec::new() })
 }
@@ -5317,6 +5360,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
                 flip: j.flip,
                 offset: j.offset,
                 offset_xy: j.offset_xy,
+                angle: expr::round_reported(j.angle.to_degrees()),
                 offset_axis_world: frame_a.as_ref().map(|f| f.z),
                 suppressed: j.suppressed,
                 visible: s.joint_visible(j.id),
