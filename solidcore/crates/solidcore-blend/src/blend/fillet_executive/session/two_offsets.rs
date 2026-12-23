@@ -24,6 +24,7 @@ use crate::blend::chamfer_side::{
     narrowest_wedge_station, widest_wedge_bound, widest_wedge_station,
 };
 use crate::blend::fillet_executive::p2::FilletParametersAccess;
+use crate::blend::fillet_executive::p3::FaceFit;
 use crate::blend::fillet_geom::p1::{FilStatus, FilletErrorType};
 use crate::blend::fillet_solver::p5::is_knife_edge;
 use crate::geom::tol::zone_tol3d;
@@ -1050,7 +1051,11 @@ impl FilletSession<'_> {
             if chamfer
                 .and_then(ChamferDefinition::station_setbacks)
                 .is_some()
-                && self.objects.open_held_chamfers.contains(&id)
+                && self
+                    .objects
+                    .open_held_chamfers
+                    .iter()
+                    .any(|&(held, _)| held == id)
             {
                 self.check_station_room(k, id, solver)?;
             }
@@ -1204,8 +1209,11 @@ impl FilletSession<'_> {
                     .base()
                     .station_setbacks()
                     .map_or(0.0, |[a, b]| a.max(b));
-                let size =
-                    fit.size - 1000.0 * edge::tolerance(self.objects.target, edge)? / setback;
+                let margin = 1000.0 * edge::tolerance(self.objects.target, edge)?;
+                if self.one_offset_leaves_too(k, edge, setback, margin, &fit)? {
+                    super::note_one_offset_leaves_too();
+                }
+                let size = fit.size - margin / setback;
                 if setback.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater)
                     || size.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater)
                 {
@@ -1238,6 +1246,63 @@ impl FilletSession<'_> {
             }
         }
         self.check_station_end_peaks(k, edge, solver)
+    }
+
+    /// Not upstream (solidcraft#38168): whether the chamfer of `edge`, whose band held at `setback`
+    /// has only the room `fit` on a face beside it, has no more with one offset for its chain. An
+    /// offset holds its own share of the setback asked at each station: the one offset over the
+    /// one the size asks for there. So:
+    /// - the boundary point `fit` names lies beside the edge, nearer than `setback`, and farther
+    ///   than that from both ends of the edge, where the end's own faces trim the band;
+    /// - that boundary is a sharp edge, not one the rail rolls over;
+    /// - the one offset's setback is nowhere under the room there, not even at the widest wedge;
+    /// - and somewhere it is more than `margin` from the one asked: an offset within it is the
+    ///   chamfer asked, and what it makes of the boundary stands.
+    ///
+    /// # Errors
+    /// Those of the topology walks, the widest wedge and the closest point.
+    fn one_offset_leaves_too(
+        &mut self,
+        k: &Kernel,
+        edge: EdgeId,
+        setback: f64,
+        margin: f64,
+        fit: &FaceFit<crate::topology::FaceId>,
+    ) -> Result<bool> {
+        let held = &self.objects.open_held_chamfers;
+        let (Some(at), Some(&(_, [one, low]))) =
+            (fit.at, held.iter().find(|&&(held, _)| held == edge))
+        else {
+            return Ok(false);
+        };
+        if fit.smooth_bound {
+            return Ok(false);
+        }
+        let (pieces, ends) = super::fit_size::whole_edge(k, self.objects.target, edge)?;
+        for end in ends {
+            let end = crate::topology::vertex::point(self.objects.target, end)?;
+            if (at - end).length() <= setback {
+                return Ok(false);
+            }
+        }
+        let size = ChamferSize::Distances([setback; 2]);
+        let mut high = low;
+        let mut beside = false;
+        for piece in pieces {
+            let Some(wedge) = widest_wedge(k, self.objects.target, piece, size)? else {
+                return Ok(false);
+            };
+            let Ok([asked, _]) = ChamferDefinition::new(size, wedge).and_then(|c| c.offsets())
+            else {
+                return Ok(false);
+            };
+            high = high.max(asked);
+            let foot = crate::query::edge::closest_point(k, self.objects.target, piece, at)?;
+            beside = beside || foot.is_some_and(|foot| foot.distance < setback);
+        }
+        let (least, most) = (one / high, one / low);
+        let off = setback * (1.0 - least).max(most - 1.0);
+        Ok(beside && fit.size <= least && off > margin)
     }
 
     /// Not upstream (T-7073): at an end of a chamfer held at every station, a side edge of one
@@ -1705,7 +1770,7 @@ impl FilletSession<'_> {
         // (T-7073) the edges of open chains held station by station here, which main keeps on
         // one offset: only their chamfers take the held room checks (`check_station_room`);
         // a closed chain held station by station is main's and keeps main's checks
-        let mut open_held: Vec<EdgeId> = Vec::new();
+        let mut open_held: Vec<(EdgeId, [f64; 2])> = Vec::new();
         let mut widest: Vec<Option<f64>> = vec![None; edges.len()];
         for index in 0..edges.len() {
             if knife.get(index).copied().unwrap_or(false) {
@@ -1914,10 +1979,14 @@ impl FilletSession<'_> {
                 }
                 if !runs_out && low.is_finite() && high.is_finite() && high - low > tol {
                     super::note_open_chain_stationwise();
+                    // the offset the chain has as one, at its measured wedge
+                    let one = ChamferDefinition::new(size, wedge)
+                        .and_then(|c| c.offsets())
+                        .map_or(0.0, |[r, _]| r);
                     // a closed chain has no ends and keeps main's room checks
                     for &other in on_chain.iter().filter(|_| !closed) {
                         if let Some(&e) = edges.get(other) {
-                            open_held.push(e);
+                            open_held.push((e, [one, low]));
                         }
                     }
                     varying_chain = true;

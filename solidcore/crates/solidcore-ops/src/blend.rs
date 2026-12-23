@@ -2057,16 +2057,6 @@ fn pass_on(
             Ok(Ok(set_back)) => match s.do_filleting(k, None) {
                 Ok(()) => s.corner_patch_faces().map(|marked| Ok((set_back, marked))),
                 Err(e) => {
-                    if std::thread::current()
-                        .name()
-                        .is_some_and(|n| n.starts_with("P1 ") || n.starts_with("P2 "))
-                    {
-                        eprintln!(
-                            "PROBE {:?} fillet RAW {e:?} INFO {:?}",
-                            std::thread::current().name(),
-                            s.error_info()
-                        );
-                    }
                     if p.overflow.is_some()
                         && s.error_info().code == FilletErrorType::OverflowFirst as i32
                     {
@@ -2097,16 +2087,6 @@ fn pass_on(
             },
             Ok(Err(refusal)) => Ok(Err(refusal)),
             Err(e) => {
-                if std::thread::current()
-                    .name()
-                    .is_some_and(|n| n.starts_with("P1 ") || n.starts_with("P2 "))
-                {
-                    eprintln!(
-                        "PROBE {:?} corners RAW {e:?} INFO {:?}",
-                        std::thread::current().name(),
-                        s.error_info()
-                    );
-                }
                 if let Some(why) = refused_turn {
                     Ok(Err(Refused::Error(crate::session::noted(&e, why))))
                 } else {
@@ -10226,11 +10206,21 @@ fn chamfer_sides_impl_in(
 /// past its limit as the radius varies (`fillets/chamfer-slot-back-wall-across-a-rounded-groove-0-4`).
 /// There the chamfer keeps main's offset, its setback varying with the wedge, rather than being
 /// refused. A cancellation, a fuel limit or a body changed meanwhile ends it at once.
+///
+/// Where the held chamfer has no room on a face and the one offset runs off that face at the same
+/// place, at another size than the one asked, the refusal stands ([`open_chains_one_offset_leaves_too`]):
+/// a slanted cut that leaves a cylinder's wall 0.003 below its top took from a half to five times
+/// the chamfer asked with one offset, by where the cylinder's seam lay, without a word
+/// (solidcraft#38168).
+///
+/// [`open_chains_one_offset_leaves_too`]: solidcore::blend::fillet_executive::session::open_chains_one_offset_leaves_too
 fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result<T> {
     use solidcore::blend::fillet_executive::session::{
-        open_chains_held_stationwise, with_open_chains_one_offset,
+        open_chains_held_stationwise, open_chains_one_offset_leaves_too,
+        with_open_chains_one_offset,
     };
     let before = open_chains_held_stationwise();
+    let leaving = open_chains_one_offset_leaves_too();
     // the body as the attempt finds it: a failed attempt leaves it so, and the retry keeps a
     // result only on the body still so (another call may change it between the two, and the
     // picks are indices into its lists)
@@ -10238,22 +10228,18 @@ fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result
     let again =
         || crate::body::expecting_unchanged(body, edits, || with_open_chains_one_offset(&attempt));
     let made = attempt();
-    if std::thread::current()
-        .name()
-        .is_some_and(|n| n.starts_with("P1 ") || n.starts_with("P2 "))
-    {
-        eprintln!(
-            "PROBE {:?} held {:?}",
-            std::thread::current().name(),
-            made.as_ref().map(|_| ()).err()
-        );
-    }
     match made {
         Err(Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile) | Ok(_) => made,
         Err(_) if open_chains_held_stationwise() == before => made,
+        // no room for the one offset either, and it is not the size asked
+        Err(Error::NoRoom | Error::TooLarge { .. })
+            if open_chains_one_offset_leaves_too() != leaving =>
+        {
+            made
+        }
         // a refusal as too large for its faces (the room checks of a chamfer held at every
         // station: its band's room, its ends' side edges) stands only where main's one offset
-        // is refused too: a size main builds is never refused here. Then the held chamfer's
+        // is refused too: a size main builds is refused only above. Then the held chamfer's
         // refusal, naming its own fit, is the answer
         Err(Error::TooLarge { .. }) => match again() {
             Ok(built) => Ok(built),
