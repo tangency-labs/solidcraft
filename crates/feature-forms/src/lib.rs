@@ -17,6 +17,7 @@ pub mod projection;
 pub mod pull;
 pub mod smooth;
 pub mod stable_extrusion;
+mod symmetric_tools;
 pub mod symmetry;
 pub mod topology_tools;
 

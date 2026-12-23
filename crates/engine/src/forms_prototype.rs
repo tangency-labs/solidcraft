@@ -624,14 +624,17 @@ impl Form {
         self.adopt_candidate(candidate, true)
     }
     pub(crate) fn insert_points(&mut self, records: &[([usize; 2], f64)], state: Option<&crate::doc::ModelState>, tolerance: f64) -> Result<()> {
-        if self.symmetry.is_some() || !(2..=32).contains(&records.len()) {
-            return Err(error("Insert Point needs 2..32 edge positions with symmetry off"));
+        if !(2..=32).contains(&records.len()) {
+            return Err(error("Insert Point needs 2..32 edge positions"));
         }
-        self.insert_source_points(records, state, tolerance, false)
+        let Some(symmetry) = &self.symmetry else { return self.insert_source_points(records, state, tolerance, false) };
+        // A chain that is its own mirror image names every face twice, which gives one seam.
+        let [chain, mirrored] = topology::mirrored_chain(records, symmetry)?;
+        self.insert_source_chains(&[&chain, &mirrored], state, tolerance, false)
     }
 
     // Independent mirror chains share one topology and Match transaction. The
-    // public point tool retains its separate 32-record, symmetry-off contract.
+    // public point tool retains its separate 32-record contract.
     fn insert_source_points(
         &mut self,
         records: &[InsertRecord],
@@ -747,7 +750,7 @@ impl Form {
                 let mut edges = [canonical(pair[0].0), canonical(pair[1].0)];
                 edges.sort_unstable();
                 if union.insert(face, (axis, edges)).is_some_and(|previous| previous != (axis, edges)) {
-                    return Err(error("mirrored Insert Loop strips overlap with different parent seams"));
+                    return Err(error("the mirrored strips overlap with different parent seams"));
                 }
                 plan.push((face, axis));
             }

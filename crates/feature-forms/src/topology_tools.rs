@@ -369,46 +369,41 @@ impl Cage {
     }
 
     pub fn bridge_transition(&self, vertices: [usize; 2], allow_unequal: bool) -> Result<Self> {
+        let (a, mut b) = self.bridge_loops(vertices, allow_unequal)?;
+        let shift = self.bridge_shifts(&a, &b)?.first().copied().ok_or_else(|| bad("empty bridge boundary"))?;
+        b.rotate_left(shift);
+        self.with_faces(bridge_faces(&a, &b))
+    }
+    /// The two boundaries a bridge joins, the second one against its winding.
+    pub(super) fn bridge_loops(&self, vertices: [usize; 2], allow_unequal: bool) -> Result<(Vec<usize>, Vec<usize>)> {
         let loops = self.boundary_loops()?;
         let first = loops.iter().position(|l| l.contains(&vertices[0])).ok_or_else(|| bad("pick the first boundary"))?;
         let second = loops.iter().position(|l| l.contains(&vertices[1])).ok_or_else(|| bad("pick the second boundary"))?;
-        let a = loops.get(first).ok_or_else(|| bad("missing first boundary"))?;
+        let a = loops.get(first).ok_or_else(|| bad("missing first boundary"))?.clone();
         let mut b = loops.get(second).ok_or_else(|| bad("missing second boundary"))?.clone();
         if first == second || a.len() > 256 || b.len() > 256 || (!allow_unequal && a.len() != b.len()) || (a.len() + b.len()) % 2 != 0 {
             return Err(bad("bridge requires separate compatible boundaries within256 controls"));
         }
         b.reverse();
-        let mut best = None;
+        Ok((a, b))
+    }
+    /// How far to turn `b` against `a`, the shortest bridge first; of equally short ones the least turn.
+    pub(super) fn bridge_shifts(&self, a: &[usize], b: &[usize]) -> Result<Vec<usize>> {
+        let mut scored = Vec::with_capacity(b.len());
         for shift in 0..b.len() {
             let mut score = 0.0;
             for (i, &v) in a.iter().enumerate() {
                 score += self.point(v)?.dist(self.point(b[(i * b.len() / a.len() + shift) % b.len()])?);
             }
-            if best.is_none_or(|(_, old)| score < old) {
-                best = Some((shift, score));
-            }
+            scored.push((shift, score));
         }
-        b.rotate_left(best.ok_or_else(|| bad("empty bridge boundary"))?.0);
+        scored.sort_by(|(_, x), (_, y)| x.total_cmp(y));
+        Ok(scored.into_iter().map(|(shift, _)| shift).collect())
+    }
+    /// This cage with more faces between its points.
+    pub(super) fn with_faces(&self, faces: Vec<Vec<usize>>) -> Result<Self> {
         let mut out = self.clone();
-        let (mut i, mut j) = (0, 0);
-        while i < a.len() || j < b.len() {
-            let (start_i, start_j) = (i, j);
-            let mut steps = [false; 2];
-            for step in &mut steps {
-                *step = i < a.len() && (j == b.len() || (i + 1) * b.len() <= (j + 1) * a.len());
-                if *step {
-                    i += 1
-                } else {
-                    j += 1
-                };
-            }
-            let face = match steps {
-                [true, true] => vec![a[i % a.len()], a[(start_i + 1) % a.len()], a[start_i % a.len()], b[start_j % b.len()]],
-                [false, false] => vec![a[start_i % a.len()], b[start_j % b.len()], b[(start_j + 1) % b.len()], b[j % b.len()]],
-                _ => vec![a[i % a.len()], a[start_i % a.len()], b[start_j % b.len()], b[j % b.len()]],
-            };
-            out.faces.push(face);
-        }
+        out.faces.extend(faces);
         out.edit_budget()?;
         out.finish_edit()
     }
@@ -419,4 +414,32 @@ impl Cage {
         }
         Ok(())
     }
+}
+
+/// The quads, and where the boundaries differ in length the transitions, between boundary `a` and
+/// boundary `b`, which runs against its winding and starts beside `a`'s first point.
+pub(super) fn bridge_faces(a: &[usize], b: &[usize]) -> Vec<Vec<usize>> {
+    let mut faces = Vec::new();
+    if a.is_empty() || b.is_empty() {
+        return faces;
+    }
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() || j < b.len() {
+        let (start_i, start_j) = (i, j);
+        let mut steps = [false; 2];
+        for step in &mut steps {
+            *step = i < a.len() && (j == b.len() || (i + 1) * b.len() <= (j + 1) * a.len());
+            if *step {
+                i += 1
+            } else {
+                j += 1
+            };
+        }
+        faces.push(match steps {
+            [true, true] => vec![a[i % a.len()], a[(start_i + 1) % a.len()], a[start_i % a.len()], b[start_j % b.len()]],
+            [false, false] => vec![a[start_i % a.len()], b[start_j % b.len()], b[(start_j + 1) % b.len()], b[j % b.len()]],
+            _ => vec![a[i % a.len()], a[start_i % a.len()], b[start_j % b.len()], b[j % b.len()]],
+        });
+    }
+    faces
 }
