@@ -2079,37 +2079,43 @@ fn a_round_at_a_spheres_pole_saved_by_0_69_0_rebuilds_as_saved() {
     assert!((volume(&mut fresh) - saved).abs() < 1e-3, "built fresh: {}", volume(&mut fresh));
 }
 
-/// The design of `top-round-ridge-reduce-0.69.0.sc`: a 30 x 20 x 15 block's four top edges
-/// rounded 10, half its width, with fit reduce.
-fn top_round_ridge(s: &mut Session) {
+/// The design of `top-round-ridge-reduce-0.69.0.sc` (at 10, half the width) and of
+/// `top-round-just-under-ridge-reduce-0.69.0.sc` (at 9.999999): a 30 x 20 x 15 block's four top
+/// edges rounded, with fit reduce.
+fn top_round_ridge(s: &mut Session, radius: f64) {
     run(s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 20, "height": 15, "body_name": "Block"}));
     run(
         s,
         "solid.fillet",
-        json!({"edges": [[15, 0, 15], [15, 20, 15], [0, 10, 15], [30, 10, 15]], "radius": 10, "fit": "reduce", "name": "Top round"}),
+        json!({"edges": [[15, 0, 15], [15, 20, 15], [0, 10, 15], [30, 10, 15]], "radius": radius, "fit": "reduce", "name": "Top round"}),
     );
 }
 
-/// SolidCraft 0.69.0 saved `top-round-ridge-reduce-0.69.0.sc` from the design above. It refused
-/// the rounds of 10 (each long side's round takes the top whole) and reduced them to 9.99 (the
-/// block then 7240.603590157383). This build builds the limit (the blend family's pending result
-/// version, `blend-exact-fit-limit.txt`): the top is gone, the long rounds meet along a ridge and
-/// the end rounds mitre into it, nothing reduced. Above z = 5 the section across the length is a
-/// half disc of 10 over the middle 10 and, at each end, the common part of two crossed
-/// cylinders, 2 (100 - t^2) at height t: 600 x 5 + 50 pi x 10 + 2 x 4000 / 3. The saved rounds
-/// keep their size until they are given another.
+/// SolidCraft 0.69.0 saved both files of the design above. It refused the rounds (each long side's
+/// round takes the top whole) and reduced 10 to 9.99 (the block then 7240.603590157383) and
+/// 9.999999 to 9.999 (7237.777142770156). This build builds the limit, and a radius within the
+/// part's tolerance of it as the limit (the blend family's pending result versions,
+/// `blend-exact-fit-limit.txt` and `blend-exact-fit-just-under.txt`): the top is gone, the long
+/// rounds meet along a ridge and the end rounds mitre into it, nothing reduced. Above z = 5 the
+/// section across the length is a half disc of 10 over the middle 10 and, at each end, the common
+/// part of two crossed cylinders, 2 (100 - t^2) at height t: 600 x 5 + 50 pi x 10 + 2 x 4000 / 3.
+/// The saved rounds keep their size until they are given another.
 #[test]
 fn a_reduced_top_round_at_half_the_width_saved_by_0_69_0_keeps_its_size() {
-    let saved_volume = 7240.603590157383;
     let ridge = 30.0 * 20.0 * 5.0 + 50.0 * PI * 10.0 + 2.0 * 4000.0 / 3.0;
-    let mut fresh = Session::default();
-    top_round_ridge(&mut fresh);
-    let now = volume(&mut fresh);
-    assert!((now - ridge).abs() < 1e-6 * ridge, "the ridge: {now} vs {ridge}");
-    let round = fresh.model.results.iter().find(|r| r.name == "Top round").expect("the round");
-    assert!(round.error.is_none() && round.warning.is_none(), "nothing reduced: {:?}", round.warning);
+    for (file, radius, reduced, saved_volume) in [
+        ("top-round-ridge-reduce-0.69.0.sc", 10.0, 9.99, 7240.603590157383),
+        ("top-round-just-under-ridge-reduce-0.69.0.sc", 9.999999, 9.999, 7237.777142770156),
+    ] {
+        let mut fresh = Session::default();
+        top_round_ridge(&mut fresh, radius);
+        let now = volume(&mut fresh);
+        assert!((now - ridge).abs() < 1e-6 * ridge, "{file}, the ridge: {now} vs {ridge}");
+        let round = fresh.model.results.iter().find(|r| r.name == "Top round").expect("the round");
+        assert!(round.error.is_none() && round.warning.is_none(), "{file}, nothing reduced: {:?}", round.warning);
 
-    stays_as_saved_until_its_size_changes("top-round-ridge-reduce-0.69.0.sc", "Top round", 9.99, saved_volume, now);
+        stays_as_saved_until_its_size_changes(file, "Top round", reduced, saved_volume, now);
+    }
 }
 
 /// `top-round-ridge-reduce-then-*-0.69.0.sc`, saved by SolidCraft 0.69.0: the design of

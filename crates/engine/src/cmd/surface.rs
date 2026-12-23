@@ -7129,6 +7129,27 @@ mod tests {
     }
 
     #[cfg(feature = "solidcore")]
+    /// The half disc of radius 10 on a 3D sketch's arc and line is a patch with two edges (#36941).
+    /// Its straight side 3 out adds a 20 x 3 strip, the arc carried straight on at both ends:
+    /// 50 pi + 60 = 217.080. Its arc 3 out, the straight side lengthened: the half disc of radius
+    /// 13, 84.5 pi = 265.465.
+    #[test]
+    fn surface_extend_moves_either_edge_of_a_half_disc() {
+        use std::f64::consts::PI;
+        for (at, want) in [([0, 0, 0], 50.0 * PI + 60.0), ([0, 10, 0], 84.5 * PI)] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create3d", json!({"name": "S"}));
+            run(&mut s, "sketch.arc3d", json!({"start": [-10, 0, 0], "through": [0, 10, 0], "end": [10, 0, 0]}));
+            run(&mut s, "sketch.line3d", json!({"points": [[10, 0, 0], [-10, 0, 0]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": "S", "profiles_3d": [0], "body_name": "P"}));
+            run(&mut s, "surface.extend", json!({"body": "P", "edges": [at], "distance": 3}));
+            let got = area(&s, "P");
+            assert!((got - want).abs() < 1e-6 * want, "{at:?}: {got}, not {want}");
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
     /// #30988, the issue's script: a 20 × 20 floor and a wall 10 tall standing on its back edge
     /// over x 0…10, stitched into one body; the wall's free side x = 10 pushed 5 grows the wall
     /// along the floor's edge: 400 + 150 = 550, one body of two faces and eight edges, the wall's
@@ -8006,6 +8027,41 @@ mod tests {
         let kept = saved.up_to_first_changed(&s.doc).expect("kept");
         let reopened = solidcraft_doc::Model::adopt(&s.doc, &kept).expect("adopted");
         assert_eq!(reopened.last_recomputed, 0, "the saved extension is taken, not made again");
+    }
+
+    /// `surface-offset-onto-each-other-0.69.0.sc` (#34218): a 100 x 60 x 20 block (Block) and a
+    /// Surface Offset of its top and bottom by the parameter `d` (Offset, making Off), saved by
+    /// 0.69.0 with `d` changed from -9 mm to -10 mm (`solidcraft-cli run --save --allow-errors`).
+    /// There the top (z = 20, normal +z) and the bottom (z = 0, normal -z) both land on z = 10
+    /// with the same outline, and 0.69.0 refused the Offset ("SMLib stitch: SMLib failed (status
+    /// 1001)"). This build puts faces whose sources share no edge side by side where their stitch
+    /// fails, so built fresh Off is two faces of 100 x 60: 2 * 6000 = 12000 mm^2. Opened, the
+    /// design is shown as saved at once (the Offset refused, no Off). A refused feature is saved
+    /// without a result tag, so the rebuild beside the window evaluates it again; the saved
+    /// bodies (Block alone) are what it gives too, and Off is new, so nothing came out
+    /// differently and the rebuild is taken: Off is there, as built fresh.
+    #[test]
+    fn an_offset_onto_each_other_refused_by_0_69_0_builds_when_opened() {
+        let error = |s: &Session| s.model.result(s.doc.find_feature("Offset").unwrap().id).unwrap().error.clone();
+        let is_built = |s: &Session| {
+            assert_eq!(error(s), None);
+            let faces = s.world_state().unwrap().body("Off").unwrap().body.face_count();
+            assert!(faces == 2 && (area(s, "Off") - 12000.0).abs() < 1e-5, "{faces} faces, {}", area(s, "Off"));
+        };
+        let mut fresh = Session::default();
+        run(&mut fresh, "parameters.add", json!({"name": "d", "expression": "-10 mm"}));
+        run(&mut fresh, "solid.box", json!({"length": 100, "width": 60, "height": 20, "body_name": "Block"}));
+        let faces = json!([[50, 30, 20], [50, 30, 0]]);
+        run(&mut fresh, "surface.offset", json!({"faces": faces, "body": "Block", "distance": "d", "body_name": "Off", "name": "Offset"}));
+        is_built(&fresh);
+
+        let mut s = opened_0_62_0("surface-offset-onto-each-other-0.69.0.sc");
+        let refused = error(&s);
+        assert!(refused.as_deref().is_some_and(|e| e.contains("status 1001")), "0.69.0 refused it: {refused:?}");
+        assert!(s.world_state().unwrap().body("Off").is_none(), "shown as 0.69.0 saved it");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("came out differently"), "{said}");
+        is_built(&s);
     }
 
     /// #34464's script saved by the 0.67.1 release CLI (`solidcraft-cli run --save`): the issue's
