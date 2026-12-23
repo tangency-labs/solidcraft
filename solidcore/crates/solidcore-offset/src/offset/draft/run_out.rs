@@ -19,8 +19,9 @@
 //! That corner narrows to nothing along both contacts, so the piece joined to the body is wider:
 //! the wedge between the cone and a second one with the same apex and axis that passes outside
 //! the edge, turned from one contact to the other. The rest of the wedge lies behind the walls,
-//! in the material (concave) or in the air (convex), which
-//! [`RunOut::leaves_only_the_corner`] holds it to by its volume.
+//! in the material (concave) or in the air (convex). Nothing else of the part may be in the
+//! wedge: joining or cutting it would fill or cut that away. [`RunOut::reaches_no_other_face`]
+//! looks for a face there, and [`RunOut::leaves_only_the_corner`] checks the volume too.
 //!
 //! Deviations: none. No recursion.
 //!
@@ -28,9 +29,11 @@
 
 use super::definition::cone_draft;
 use super::Draft;
+use crate::geom::extent3d::Extent3d;
 use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec3};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::query::api_queries::{face_bounding_box, face_reach_tolerance};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::face::p2::outer_faceuse;
 use crate::topology::face::p4 as face4;
@@ -92,6 +95,85 @@ impl RunOut {
         let half = 0.5 * self.turn;
         let out = self.radial * det::cos(half) + self.axis.cross(self.radial) * det::sin(half);
         self.apex + out * (0.5 * r) + self.axis * (0.5 * z)
+    }
+
+    /// Whether no face of `b`, the drafted body the wedge is to join or cut, reaches into the
+    /// wedge, its walls and its flat end apart (the faces on their planes). A face is taken to
+    /// reach in where its box meets the box of the wedge, so this can say no of a face that
+    /// only passes near, and never yes of one inside.
+    ///
+    /// # Errors
+    ///
+    /// Those of the surfaces' kinds and of the faces' boxes.
+    pub fn reaches_no_other_face(&self, k: &Kernel, b: &Brep) -> Result<bool> {
+        let [_, [r, z], _] = self.section;
+        let v = self.axis.cross(self.radial);
+        let other = self.radial * det::cos(self.turn) + v * det::sin(self.turn);
+        // the walls pass through the apex and touch the cone, the end lies across the axis
+        let slope = r / z;
+        let end = self.at([0.0, z]);
+        let planes = [
+            (self.apex, self.radial - self.axis * slope),
+            (self.apex, other - self.axis * slope),
+            (end, self.axis),
+        ];
+        let wedge = self.bounds();
+        for &f in b.face_list() {
+            let Some(surface) = b.face(f)?.surface.as_ref() else {
+                return Ok(false);
+            };
+            if let SurfaceKind::Plane(plane) = surface.kind_with_nurb(k)? {
+                let n = plane.position().z_axis();
+                let origin = plane.position().origin();
+                if planes.iter().any(|&(through, m)| {
+                    n.cross(m).length() <= SAME_DIRECTION * m.length()
+                        && (origin - through).dot(m).abs() <= self.tolerance * m.length()
+                }) {
+                    continue;
+                }
+            }
+            let mut face = face_bounding_box(k, b, f, true)?;
+            face.expand_absolute(face_reach_tolerance(b, f)?);
+            if face.min.x <= wedge.max.x
+                && wedge.min.x <= face.max.x
+                && face.min.y <= wedge.max.y
+                && wedge.min.y <= face.max.y
+                && face.min.z <= wedge.max.z
+                && wedge.min.z <= face.max.z
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// A box that holds the wedge: its apex, and at the wide end the axis and the outer arc,
+    /// whose furthest points along a coordinate are its ends or where the arc turns back.
+    fn bounds(&self) -> Extent3d {
+        let [_, [_, z], [outer, _]] = self.section;
+        let (u, v) = (self.radial, self.axis.cross(self.radial));
+        let centre = self.at([0.0, z]);
+        let mut bounds = Extent3d::from_points(self.apex, centre);
+        let mut angles = [0.0, self.turn, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        for (slot, (along, across)) in
+            angles[2..]
+                .chunks_exact_mut(2)
+                .zip([(u.x, v.x), (u.y, v.y), (u.z, v.z)])
+        {
+            let furthest = det::atan2(across, along);
+            slot.copy_from_slice(&[furthest, furthest + std::f64::consts::PI]);
+        }
+        for angle in angles {
+            let angle = if angle < 0.0 {
+                angle + std::f64::consts::TAU
+            } else {
+                angle
+            };
+            if angle <= self.turn {
+                bounds.add_point(centre + (u * det::cos(angle) + v * det::sin(angle)) * outer);
+            }
+        }
+        bounds
     }
 
     /// Whether `behind`, the volume of the wedge's part behind the drafted walls (in the

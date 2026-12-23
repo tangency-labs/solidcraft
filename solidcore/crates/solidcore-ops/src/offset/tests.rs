@@ -11480,6 +11480,65 @@ mod drafts {
         assert_eq!(b.to_smb(false).unwrap(), before);
     }
 
+    /// The block of [`an_inside_round_a_draft_uses_up_half_way_ends_in_a_point`] with a hollow
+    /// 0.01 each way inside it, 0.19 behind the wall x = 12 and 1.26 from the round's axis at
+    /// (12 + r, 12 + r), r = 12 s = 1.0499. The corner's wedge passes 1.25 times as far past
+    /// the round as the edge does: at the height 0.5 it runs from `r - 0.5 s = 1.01` out to
+    /// `1.01 (1 + 1.25 (sqrt 2 - 1)) = 1.53`. Joining it would fill the hollow, whose
+    /// volume, 1e-6, is below what the volume check can tell: refused, the hollow kept.
+    #[test]
+    fn a_round_that_runs_out_beside_a_small_hollow_is_refused_not_filled() {
+        all_fixes();
+        let (b, _, _) = rounded_l(12.0 * TAN_FIVE);
+        let b = crate::boolean::boolean(
+            b,
+            make_box([11.80, 12.83, 0.5], [0.01; 3]).unwrap(),
+            crate::BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        let o = order(&b);
+        let faces = [
+            face(&b, &o, |bx| {
+                (bx.min().x - 12.0).abs() < 1e-9 && (bx.max().x - 12.0).abs() < 1e-9
+            }),
+            face(&b, &o, |bx| {
+                (bx.min().y - 12.0).abs() < 1e-9 && (bx.max().y - 12.0).abs() < 1e-9
+            }),
+            curved(&b, &o),
+        ];
+        let before = b.to_smb(false).unwrap();
+        assert_eq!(
+            draft(&b, &o, &faces, [0.0; 3], Z, Z, -five()).unwrap_err(),
+            Error::OffsetRefused {
+                face: None,
+                why: crate::OffsetRefusal::DraftConeCloses,
+            }
+        );
+        assert_eq!(b.to_smb(false).unwrap(), before);
+    }
+
+    /// The attempt after a refusal leaves the failure reported as the refusal's, whatever
+    /// failed inside it (solidcraft#37939).
+    #[test]
+    fn a_discarded_attempt_leaves_the_first_refusals_failure() {
+        let b = make_box([0.0; 3], [1.0; 3]).unwrap();
+        let refuse = |why: Error| {
+            crate::session::with_body("a try", &b, |_, _| Ok(Err::<(), _>(why.clone())))
+                .and_then(|r| r)
+        };
+        assert_eq!(refuse(Error::NoRoom), Err(Error::NoRoom));
+        let first = crate::session::failed_so_far();
+        assert!(first.0.is_some());
+        let made = crate::offset::run_out::or_as_refused(|| {
+            let failed = refuse(Error::Argument);
+            assert_ne!(crate::session::failed_so_far(), first);
+            failed.map(Some)
+        });
+        assert_eq!(made, Ok(None));
+        assert_eq!(crate::session::failed_so_far(), first);
+    }
+
     /// The outside corner (solidcraft#37939): the four sides of a 20 x 16 x 24 block with its
     /// four upright edges rounded by `r = 12 s`, drafted in 5 degrees about the bottom. The
     /// sharp block's section at z is `(20 - 2 s z)(16 - 2 s z)`, over the height h

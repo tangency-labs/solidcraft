@@ -13,14 +13,14 @@ use super::{draft_with, faces_of};
 use crate::body::{attribute_copies, Body, Contract};
 use crate::boolean::{boolean, boolean_with};
 use crate::order::Order;
-use crate::session::with_body;
+use crate::session::{failed_so_far, failure_back, note, note_back, read_body, with_body};
 use crate::sweep::{revolve, Curve};
 use crate::{BooleanOp, Error, Result};
 
 /// The faces `faces` of `body` (through `order`) drafted by `draft`, where rounds among them run
 /// out between their walls ([`plan`]). Whether `body` was given the result: `false`, `body`
 /// untouched, where the plan does not apply or a step of it is refused, so the caller's own
-/// refusal stands.
+/// refusal stands ([`or_as_refused`]).
 ///
 /// # Errors
 /// [`Error::Cancelled`] and [`Error::OutOfFuel`]; [`Error::ChangedMeanwhile`] where another call
@@ -33,12 +33,30 @@ pub(super) fn draft_past_apexes(
     contract: Contract,
 ) -> Result<bool> {
     let (snapshot, copied, seen) = body.copy_counted_with_order(order)?;
-    match drafted(snapshot, &copied, faces, draft, contract) {
-        Ok(Some(made)) if body.take_from_unchanged(&made, seen) => Ok(true),
-        Ok(Some(_)) => Err(Error::ChangedMeanwhile),
-        Ok(None) => Ok(false),
+    match or_as_refused(|| drafted(snapshot, &copied, faces, draft, contract))? {
+        Some(made) if body.take_from_unchanged(&made, seen) => Ok(true),
+        Some(_) => Err(Error::ChangedMeanwhile),
+        None => Ok(false),
+    }
+}
+
+/// What `attempt`, made after a refusal, makes. `None` where it makes nothing or fails, the
+/// failure's words and code ([`crate::session::take_failure_detail`],
+/// [`crate::session::take_failure_code`]) then those of the refusal before it, not of a call
+/// inside the attempt.
+///
+/// # Errors
+/// [`Error::Cancelled`] and [`Error::OutOfFuel`], as the attempt answers them.
+pub(super) fn or_as_refused<T>(attempt: impl FnOnce() -> Result<Option<T>>) -> Result<Option<T>> {
+    let (noted, failed) = (note(), failed_so_far());
+    match attempt() {
+        Ok(Some(made)) => Ok(Some(made)),
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
-        Err(_) => Ok(false),
+        Ok(None) | Err(_) => {
+            note_back(noted);
+            failure_back(failed);
+            Ok(None)
+        }
     }
 }
 
@@ -102,6 +120,12 @@ fn drafted(
     )?;
     let mut made = body;
     for (out, carried) in outs {
+        // nothing of the part may be in the wedge's way, however small
+        if !read_body("draft_past_apexes", &made, |k, b| {
+            out.reaches_no_other_face(k, b)
+        })? {
+            return Ok(None);
+        }
         let wedge = wedge(&out, carried)?;
         // the wedge behind the walls: in the material, or in the air
         let behind = if out.adds {
