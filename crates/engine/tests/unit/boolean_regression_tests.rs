@@ -8017,7 +8017,9 @@ fn a_hole_across_two_knots_with_a_fast_strip_between_them_is_still_cut() {
 /// #36830: two imported walls crossing where each has two triple knots a hair apart, the tool's pair
 /// 3e-6 mm beside the part's. A trace that has turned on the part's lines has to turn on both of the
 /// tool's: with those passed over, the strip between them was lost and the cut was refused. What is
-/// cut off and what is left add up to the part, 8707 mm³.
+/// cut off and what is left add up to the part, 8707 mm³: 1063.1332 mm³ is the integral of the
+/// region under both walls, and 7643.8668 mm³ is the rest. The same with the check after each
+/// step as with the check at the feature's end.
 #[test]
 fn two_imported_walls_crossing_where_both_have_two_knots_a_hair_apart_are_cut() {
     let dir = std::env::temp_dir().join(format!("sc-walls-crossing-{}", std::process::id()));
@@ -8027,8 +8029,9 @@ fn two_imported_walls_crossing_where_both_have_two_knots_a_hair_apart_are_cut() 
     std::fs::write(&part, text).unwrap();
     let text = include_str!("../../../../examples/regressions/spline_walls_crossing_at_their_breaks_tool.step");
     std::fs::write(&tool, text).unwrap();
-    let volume = |operation: &str| {
+    let volume = |mode: solidcraft_kernel::Validation, operation: &str| {
         let mut s = crate::session();
+        s.set_validation(mode);
         s.execute("doc.open", &json!({"path": part.to_string_lossy()})).unwrap();
         s.execute("file.insert_step", &json!({"path": tool.to_string_lossy()})).unwrap();
         let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
@@ -8049,8 +8052,11 @@ fn two_imported_walls_crossing_where_both_have_two_knots_a_hair_apart_are_cut() 
         assert_eq!(state.bodies.len(), 1);
         solidcraft_kernel::measure(&state.bodies[0].body).unwrap().volume
     };
-    let (left, off) = (volume("cut"), volume("intersect"));
+    for mode in [solidcraft_kernel::Validation::EachFeature, solidcraft_kernel::Validation::EachStep] {
+        let (left, off) = (volume(mode, "cut"), volume(mode, "intersect"));
+        assert!((left - 7643.8668).abs() < 1e-3, "{mode:?}: {left} left");
+        assert!((off - 1063.1332).abs() < 1e-3, "{mode:?}: {off} cut off");
+        assert!((left + off - 8707.0).abs() < 1e-3, "{mode:?}: {left} + {off}");
+    }
     std::fs::remove_dir_all(&dir).unwrap();
-    assert!(left > 0.0 && off > 0.0);
-    assert!((left + off - 8707.0).abs() < 1e-3, "{left} + {off}");
 }

@@ -443,6 +443,15 @@ pub(crate) fn fails_beyond_warnings(failure: &CheckFailure) -> bool {
 /// SMLib's test of a curve or trim with a span whose control points coincide.
 const REPEATED_CPTS_TEST: &str = "SmBSplineCurve::Test #15 Bad Repeated CPts";
 
+/// An operand of a step as [`operand_check`] takes it.
+pub(crate) enum Judged<'a> {
+    /// Open in SMLib. A check edits the body it is given, and this one may be shared with later
+    /// operations, so a copy is checked.
+    Open(&'a solidcraft_smlib::Brep),
+    /// Its record, imported for the check.
+    Record(&'a Record),
+}
+
 /// The check of one operand of a step refused with `detail`, as [`inherited`] and the other
 /// waivers read it.
 ///
@@ -452,8 +461,11 @@ const REPEATED_CPTS_TEST: &str = "SmBSplineCurve::Test #15 Bad Repeated CPts";
 /// an operand's trim, failing by that reading, excused (two walls whose breaks cross, cut).
 /// Without it such a step is refused. So the operand is reported as failing the test too, with
 /// the result's own line.
-fn operand_check(record: &Record, detail: &str) -> solidcraft_smlib::Result<solidcraft_smlib::CheckReport> {
-    let brep = solidcraft_smlib::Brep::from_record(record, true)?;
+pub(crate) fn operand_check(operand: Judged<'_>, detail: &str) -> solidcraft_smlib::Result<solidcraft_smlib::CheckReport> {
+    let brep = match operand {
+        Judged::Open(brep) => brep.try_clone()?,
+        Judged::Record(record) => solidcraft_smlib::Brep::from_record(record, true)?,
+    };
     let line = detail.lines().find(|l| l.contains(REPEATED_CPTS_TEST));
     // (a reading that cannot be made excuses nothing)
     let line = line.filter(|_| matches!(brep.has_trim_pole_at_middle(), Ok(true)));
@@ -808,7 +820,7 @@ pub(crate) fn carried_curve_faults_of_stitch(
     detail: &str,
 ) -> std::result::Result<bool, solidcraft_smlib::Error> {
     let checks: Vec<solidcraft_smlib::Result<solidcraft_smlib::CheckReport>> =
-        operands.iter().map(|r| solidcraft_smlib::Brep::from_record(r, true).and_then(|s| s.check_owned(CheckLevel::All))).collect();
+        operands.iter().map(|r| operand_check(Judged::Record(r), detail)).collect();
     if !carried_curve_faults(detail, &checks) {
         return Ok(false);
     }
@@ -899,7 +911,7 @@ fn verdict(what: &str, body: Option<&Body>, check: Result<DecodedCheck>, operand
     match check? {
         DecodedCheck::Valid => Ok(()),
         DecodedCheck::Refused(detail) => {
-            let checks: Vec<_> = operands.iter().map(|o| operand_check(o.record(), &detail)).collect();
+            let checks: Vec<_> = operands.iter().map(|o| operand_check(Judged::Record(o.record()), &detail)).collect();
             // The operands as bodies, made only for a result that fails no more than warnings.
             let bodies = || operands.iter().filter_map(|o| Body::from_record((**o.record()).clone()).ok()).collect::<Vec<_>>();
             let accepted = inherited(&detail, &checks)

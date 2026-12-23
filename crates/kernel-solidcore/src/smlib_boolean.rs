@@ -10,7 +10,7 @@
 pub(crate) use smlib::{boolean as smlib_boolean, stopped, union_all as smlib_union_all};
 
 mod smlib {
-    use solidcraft_smlib::{BooleanOp, CheckLevel};
+    use solidcraft_smlib::BooleanOp;
 
     use crate::body::Body;
     use crate::history::History;
@@ -263,9 +263,8 @@ mod smlib {
         let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded("SMLib boolean", body.record())? else {
             return Ok(());
         };
-        // Each operand is checked as a copy: a check edits the body it is given, and an operand may
-        // be its body's own form, shared (`crate::native::smlib_operand_ordered`).
-        let checks: Vec<_> = operands.iter().map(|s| s.try_clone().and_then(|c| c.check_owned(CheckLevel::All))).collect();
+        // Each operand may be its body's own form, shared (`crate::native::smlib_operand_ordered`).
+        let checks: Vec<_> = operands.iter().map(|s| crate::validation::operand_check(crate::validation::Judged::Open(s), &detail)).collect();
         if crate::validation::accepts_inherited(Some(body), &detail, &checks, bodies) {
             return Ok(());
         }
