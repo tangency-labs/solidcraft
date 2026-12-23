@@ -1001,6 +1001,9 @@ fn a_sample_opened_again_after_its_tab_closed_rebuilds_after_a_sketch_edit() {
     h.app.finish_sketch();
     assert!(h.app.computing_since().is_some(), "the features after the sketch compute off the window thread");
     until_settled(&mut h);
+    // `until_settled` gives up after a while: the sketch is finished and nothing computes.
+    assert!(h.app.computing_since().is_none(), "the rebuild ended");
+    assert_eq!((h.app.session.active_sketch, marker(&h)), (None, None), "the sketch is finished and the history is at its end");
     let failed: Vec<_> = h.app.session.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| (&r.name, e))).collect();
     assert!(failed.is_empty(), "{failed:?}");
     assert!(!h.app.session.model.is_stale());
