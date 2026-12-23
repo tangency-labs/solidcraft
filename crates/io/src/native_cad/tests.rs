@@ -38,6 +38,11 @@ const KNOB_FCSTD: &[u8] = include_bytes!("fixtures/knob.FCStd");
 /// FreeCAD 26.3).
 const PLATE_FCSTD: &[u8] = include_bytes!("fixtures/plate.FCStd");
 
+/// A PartDesign body that starts from a BaseFeature, a copy of the 40 × 20 × 10 mm Part box
+/// "Blank": a 10 × 10 mm square padded 25 mm through the base, and a 6 mm circle pocketed 4 mm
+/// into the top of the base (`fixtures/make_based_fcstd.py`, FreeCAD 1.0.0).
+const BASED_FCSTD: &[u8] = include_bytes!("fixtures/based.FCStd");
+
 /// STEP text, which these importers refuse.
 const STEP_TEXT: &str = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n";
 
@@ -591,6 +596,66 @@ fn freecad_patterns_and_mirrors_rebuild() {
     let m = measured(&d);
     assert_eq!(m.len(), 1);
     assert!((m[0].volume - 7818.009).abs() < 0.05, "volume {}", m[0].volume);
+}
+
+/// A body that starts from a BaseFeature: the base comes in as the solid the file stores for it,
+/// an Import feature, and the pad and the pocket after it are rebuilt on that solid. The body
+/// has the volume FreeCAD built (8000 + 1500 − 36π mm³) where FreeCAD puts it, 30 mm along y,
+/// beside the box the base copies (8000 mm³).
+#[test]
+fn freecad_features_rebuild_on_a_base_feature() {
+    let d = native_cad_design(BASED_FCSTD, "based.FCStd").unwrap();
+    let names: Vec<&str> = d.doc.features.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["BaseFeature", "PostSketch", "Pad", "HoleSketch", "Pocket", "Blank"]);
+    assert_eq!(types(&d), ["BaseFeature", "Sketch", "ExtrudeFeature", "Sketch", "ExtrudeFeature", "BoxFeature"]);
+    assert_eq!(d.doc.features[0].body_names, ["Bracket"], "the base makes the body FreeCAD calls Bracket");
+    assert!(matches!(&d.doc.features[0].kind, solidcraft_doc::FeatureKind::Import { file, records: Some(_), .. } if file == "based.FCStd"));
+    assert!(d.warnings.is_empty(), "{:?}", d.warnings);
+    let m = measured(&d);
+    assert_eq!(m.len(), 2);
+    let expected = 9500.0 - 36.0 * std::f64::consts::PI;
+    assert!((m[0].volume - expected).abs() < 0.05, "volume {}", m[0].volume);
+    let (lo, hi) = (m[0].bbox.min, m[0].bbox.max);
+    for (got, want) in [(lo.x, 0.0), (lo.y, 30.0), (lo.z, 0.0), (hi.x, 40.0), (hi.y, 50.0), (hi.z, 25.0)] {
+        assert!((got - want).abs() < 1e-6, "{:?}", m[0].bbox);
+    }
+    assert!((m[1].volume - 8000.0).abs() < 1e-6, "volume {}", m[1].volume);
+}
+
+/// A history that cannot be rebuilt says every feature type that stops it, each with its
+/// features, not only the first: here two types that are not rebuilt, and then a pad with no
+/// profile before one of them, which stops the rebuild first.
+#[test]
+fn every_feature_type_that_is_not_rebuilt_is_named() {
+    let feature = |name: &str, kind: &str| {
+        let id = format!("fcstd:design:feature#{name}");
+        serde_json::json!({"id": id, "name": name, "definition": {"operation": {"kind": kind, "value": {}}}})
+    };
+    let bracket = convert::history("bracket.FCStd", BRACKET_FCSTD).unwrap();
+    let mut history = bracket.clone();
+    for (name, kind, tag) in [
+        ("Hole", "hole", "PartDesign::Hole"),
+        ("Shell", "shell", "PartDesign::Thickness"),
+        ("Hole001", "hole", "PartDesign::Hole"),
+        ("Hole002", "hole", "PartDesign::Hole"),
+    ] {
+        history.features.push(feature(name, kind));
+        history.types.insert(format!("fcstd:design:feature#{name}"), tag.to_string());
+    }
+    let e = design::rebuild(&history, "bracket.FCStd").err().unwrap();
+    assert_eq!(
+        e,
+        "Hole, Hole001 and Hole002: FreeCAD PartDesign::Hole (hole) is not rebuilt yet; Shell: FreeCAD PartDesign::Thickness (shell) is not rebuilt yet"
+    );
+    history.features.push(feature("Hole003", "hole"));
+    history.types.insert("fcstd:design:feature#Hole003".to_string(), "PartDesign::Hole".to_string());
+    let e = design::rebuild(&history, "bracket.FCStd").err().unwrap();
+    assert!(e.starts_with("Hole, Hole001 and 2 more: FreeCAD PartDesign::Hole (hole) is not rebuilt yet; "), "{e}");
+    // A feature of a type that is rebuilt stops it first; the types after it are still named.
+    let mut history = bracket;
+    history.features.extend([feature("Pad001", "extrude"), feature("Hole", "hole"), feature("Pad002", "extrude")]);
+    let e = design::rebuild(&history, "bracket.FCStd").err().unwrap();
+    assert_eq!(e, "Pad001: no profile; Hole: FreeCAD feature (hole) is not rebuilt yet");
 }
 
 /// In a file saved from FreeCAD's window the tip feature's shape is shown, and so is a binder;

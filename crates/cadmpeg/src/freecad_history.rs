@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use cad_values::Vec3;
 use cadmpeg_core::decode::{DecodeDepth, WorkBudget};
+use cadmpeg_ir::design::refs::{Evaluated, Member, Position};
 use cadmpeg_ir::document::CadIr;
 use cadmpeg_ir::eval::{admission::EvaluationAdmission, finite_or_refusal, model_curve_point_by_id};
 use cadmpeg_ir::index::ModelIndex;
@@ -23,6 +24,7 @@ const EDGE_WORK: usize = 1 << 22;
 /// model, or of the stored state a pick is anchored in (the shape a fillet or chamfer rounds).
 pub(crate) fn read(name: &str, bytes: &[u8], max_bytes: u64) -> Result<Arenas, String> {
     let (ir, mut arenas) = read_design(name, bytes, max_bytes)?;
+    arenas.stored = stored_shapes(&ir, &arenas);
     let work = WorkBudget::new(EDGE_WORK);
     let mut ids = Vec::new();
     for feature in &arenas.features {
@@ -55,6 +57,41 @@ pub(crate) fn read(name: &str, bytes: &[u8], max_bytes: u64) -> Result<Arenas, S
         place_edges(&stored, &work, &mut ids, &mut arenas.edge_points);
     }
     Ok(arenas)
+}
+
+/// The shape the file stores for each feature that takes another object's shape into its
+/// PartDesign body (an `extract` in a body: a BaseFeature), by feature id: the state the file
+/// keeps after the feature, read into B-rep records as the file's bodies are. A feature with no
+/// stored state has none.
+fn stored_shapes(ir: &CadIr, arenas: &Arenas) -> HashMap<String, solidcraft_kernel::ImportRecords> {
+    let copies: std::collections::HashSet<&str> = arenas
+        .features
+        .iter()
+        .filter(|f| f.pointer("/definition/operation/kind").and_then(Value::as_str) == Some("extract"))
+        .filter_map(|f| f.get("id").and_then(Value::as_str))
+        .filter(|id| arenas.bodies.contains_key(*id))
+        .collect();
+    let mut shapes = HashMap::new();
+    if copies.is_empty() {
+        return shapes;
+    }
+    let limits = cadmpeg_core::decode::ResourceLimits::default();
+    for evaluation in &ir.design.evaluations {
+        let Evaluated::State(Position::After(Member::Feature(feature))) = &evaluation.of else { continue };
+        let id = feature.as_str();
+        if !copies.contains(id) || shapes.contains_key(id) {
+            continue;
+        }
+        let Ok(state) = ir.resolved_evaluation_state(&evaluation.id, &limits) else { continue };
+        // The state's bodies alone, with none of the file's product structure or meshes.
+        let mut stored = CadIr::empty();
+        stored.tolerances = ir.tolerances;
+        stored.geometry = state.records().clone();
+        let product = id.rsplit_once('#').map_or(id, |(_, n)| n);
+        let (records, _, _) = crate::records::traced_records_with(&stored, product, "FreeCAD", false, false, None);
+        shapes.insert(id.to_string(), records);
+    }
+    shapes
 }
 
 /// Puts a point on each edge of `ids` that `ir`'s geometry holds into `points`, and takes it
@@ -182,6 +219,7 @@ fn arenas_of(ir: &CadIr) -> Result<Arenas, String> {
         pattern_axes: HashMap::new(),
         edge_points: HashMap::new(),
         faces: ir.geometry.faces.len(),
+        stored: HashMap::new(),
     })
 }
 

@@ -81,6 +81,11 @@ pub struct DesignHistory {
     /// How many B-rep faces the file's model holds. None: the file has no solid or surface to
     /// import, only sketches or other edges.
     pub faces: usize,
+    /// The shape the file stores for each feature that takes another object's shape into its
+    /// body (a PartDesign BaseFeature), by feature id: B-rep records in the feature's own
+    /// coordinates, to be placed as [`DesignHistory::placements`] places the feature. A feature
+    /// whose stored shape cannot be read is absent.
+    pub stored: std::collections::HashMap<String, solidcraft_kernel::ImportRecords>,
 }
 
 /// A component placement of a [`MeshScene`].
