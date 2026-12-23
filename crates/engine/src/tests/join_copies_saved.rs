@@ -186,27 +186,78 @@ fn a_wheel_saved_by_0_69_0_without_its_model_names_the_step_to_check() {
     named(&run(&mut assembly, "component.insert_design", json!({"path": plain})));
 }
 
-/// #37253: `spoked-wheel-19-0.69.0.sc`, the same wheel with 19 spokes. 0.69.0 missed that they touch the
-/// hub, kept hub and rim as one body and moved both; here they are two, so no piece has the shape
-/// `Wheel` was saved with. Nothing is guessed: the body is kept as saved, no name is stored, and the
-/// step to check is said. The spokes' height then changes behind the kept body, which is said too.
+/// The bodies called `Wheel…`, each by its name and volume.
+fn wheels(s: &Session) -> Vec<(String, f64)> {
+    s.model.state().bodies.iter().filter(|b| b.name.starts_with("Wheel")).map(|b| (b.name.clone(), b.volume().unwrap())).collect()
+}
+
+/// #37253: `spoked-wheel-19-0.69.0.sc`, the same wheel with 19 spokes. 0.69.0 missed that they only
+/// touch the hub, kept hub and rim as one body and moved both. The join and the pattern store that they
+/// make one body, so the design stays one: opened in a window, by a command, as `run --in` reads
+/// it, saved again and linked, and after a size edit and its Undo. One edit sets the pieces apart,
+/// with the same material in all, and Undo makes them one again.
 #[test]
-fn a_wheel_0_69_0_saved_as_one_body_is_kept_and_names_the_step_to_check() {
+fn a_wheel_0_69_0_saved_as_one_body_stays_one_until_it_is_set_apart() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spoked-wheel-19-0.69.0.sc");
+    // Hub and rim as one: pi 12^2 3 and the rim with its 19 spokes.
+    let as_saved = |s: &Session, when: &str| {
+        let got = wheels(s);
+        assert!(got.len() == 1 && got[0].0 == "Wheel" && rel(got[0].1, 9641.257) < 1e-6, "{when}: {got:?}");
+        let low = s.model.state().body("Wheel").unwrap().body.exact_bounds().unwrap().min.y;
+        assert!((low - 10.0).abs() < 1e-6, "{when}: moved as one, to {low}");
+    };
+    let told =
+        |said: &str| said.contains("Wheel stays one body, as it was saved") && !said.contains("came out differently") && !said.contains("check that");
+    let lower = json!({"feature": "SpokeF", "set": {"height": 2.4}});
+
     let mut window = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut window, "doc.open", json!({"path": path}));
     let said = window.settle_recheck(true).join(" ");
-    assert!(said.contains("Wheel came out differently") && said.contains("check that Mv, made on one of them"), "{said}");
-    // The cut's empty record is the file's own; the join and the pattern still have none.
-    let (saved, _) = solidcraft_io::read_design_with_stale_model(&std::fs::read(&path).unwrap()).unwrap();
-    for f in &saved.features {
-        assert_eq!(window.doc.feature(f.id).unwrap().name_kept_by, f.name_kept_by, "{}: nothing guessed", f.name);
+    assert!(told(&said), "{said}");
+    as_saved(&window, "window");
+    assert!(!window.is_dirty() && window.undo.is_empty(), "nothing unsaved and nothing to undo");
+    run(&mut window, "timeline.edit", lower.clone());
+    let one = wheels(&window);
+    assert!(one.len() == 1 && one[0].1 < 9641.0, "one body with lower spokes: {one:?}");
+    let by: Vec<u64> = window.doc.features.iter().filter(|f| f.touching == solidcraft_doc::Touching::OneBody).map(|f| f.id).collect();
+    assert!(!by.is_empty());
+    for id in &by {
+        run(&mut window, "timeline.edit", json!({"feature": id, "set": {"touching": "separate"}}));
     }
-    let wheels: Vec<f64> = window.model.state().bodies.iter().filter(|b| b.name.starts_with("Wheel")).filter_map(|b| b.volume()).collect();
-    // Hub and rim as one: pi 12^2 3 and the rim with its 19 spokes.
-    assert!(wheels.len() == 1 && rel(wheels[0], 9641.257) < 1e-6, "{wheels:?}");
-    let reply = run(&mut window, "timeline.edit", json!({"feature": "SpokeF", "set": {"height": 2.4}}));
-    assert!(reply["warnings"].to_string().contains("Wheel is kept as it was saved"), "{reply}");
+    let apart = wheels(&window);
+    assert!(apart.len() == 2 && rel(apart[0].1 + apart[1].1, one[0].1) < 1e-9, "set apart: {apart:?} against {one:?}");
+    for _ in &by {
+        run(&mut window, "edit.undo", json!({}));
+    }
+    assert_eq!(wheels(&window).len(), 1, "one again");
+    run(&mut window, "edit.undo", json!({}));
+    as_saved(&window, "every edit undone");
+
+    let mut opened = Session::default();
+    let reply = run(&mut opened, "doc.open", json!({"path": path}));
+    assert!(told(&reply["warnings"].to_string()), "{reply}");
+    as_saved(&opened, "opened");
+    let bytes = std::fs::read(&path).unwrap();
+    let (mut headless, warnings) = Session::opened_container_at(&bytes, path.to_str().unwrap(), Default::default(), true).unwrap();
+    assert!(told(&warnings.join(" ")), "{warnings:?}");
+    as_saved(&headless, "--in");
+    run(&mut headless, "timeline.edit", lower);
+    assert_eq!(wheels(&headless).len(), 1, "--in, lower spokes");
+
+    // Saved by this build, it needs no saved bodies to stay one, and says nothing more.
+    let dir = tempfile::tempdir().unwrap();
+    let again = dir.path().join("again.json");
+    run(&mut opened, "file.save_as", json!({"path": again}));
+    let mut reopened = Session::default();
+    let reply = run(&mut reopened, "doc.open", json!({"path": again}));
+    assert!(reply.get("warnings").is_none(), "{reply}");
+    as_saved(&reopened, "saved again");
+
+    let mut assembly = Session::default();
+    run(&mut assembly, "component.insert_design", json!({"path": path}));
+    as_saved(&assembly, "linked");
+    run(&mut assembly, "component.update_links", json!({"force": true}));
+    as_saved(&assembly, "updated");
 }
 
 /// #37253: a file with no room for the state after the pattern doesn't say which piece had which name

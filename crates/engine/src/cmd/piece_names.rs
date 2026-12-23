@@ -8,11 +8,15 @@
 //! does ([`solidcraft_doc::Feature::name_kept_by`]): it holds from then on, whatever is undone or
 //! edited. Where that cannot be told, nothing is stored and the later steps to check
 //! are named.
+//!
+//! An older build could also miss that the pieces only touch, and keep them as one body. Where the
+//! saved body is all the pieces together, the join stores that it makes one body of them
+//! ([`Touching::OneBody`]), as its own option does, so the design goes on as it was saved.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use solidcraft_doc::{Document, ModelState, SavedModel, SplitBody};
+use solidcraft_doc::{Document, ModelState, SavedModel, SplitBody, Touching};
 
 use super::open_saved_model::difference;
 use crate::Session;
@@ -28,6 +32,8 @@ pub(crate) fn settle(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String>
     let ids: Vec<u64> = s.doc.features.iter().map(|f| f.id).collect();
     let splits = |s: &Session| ids.iter().any(|id| s.model.result(*id).is_some_and(|r| !r.state.split_off(*id).is_empty()));
     let mut unsure: Vec<(u64, SplitBody)> = Vec::new();
+    // Each body kept as one, with the features that keep it so.
+    let mut in_one: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     if splits(s) {
         // Without the checks a saved state a build marks unfinished needs, nothing is told from it.
         let states = saved.filter(|m| !m.is_unchecked()).and_then(|m| m.states_after().ok()).unwrap_or_default();
@@ -44,6 +50,13 @@ pub(crate) fn settle(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String>
                 s.model = model;
                 s.refresh();
                 bodies = state_after(s, *id).map(|state| state.bodies_split_by_join(*id)).unwrap_or_default();
+            }
+            if one_as_saved(s, *id, &bodies, states.get(at).and_then(Option::as_deref)) {
+                unsure.retain(|(_, earlier)| !bodies.iter().any(|split| whole(split) == whole(earlier)));
+                for split in &bodies {
+                    in_one.entry(whole(split).to_string()).or_default().push(*id);
+                }
+                continue;
             }
             for split in bodies {
                 let body = whole(&split).to_string();
@@ -67,12 +80,23 @@ pub(crate) fn settle(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String>
         m.final_state()
             .is_ok_and(|was| was.bodies.len() == shown.bodies.len() && was.bodies.iter().all(|b| difference(b, shown.body(&b.name)).is_none()))
     };
+    let mut said: Vec<String> = in_one.iter().map(|(body, by)| kept_in_one(s, body, by)).collect();
     if unsure.is_empty() || saved.filter(|m| !m.is_unchecked()).is_some_and(same) {
-        return Vec::new();
+        return said;
     }
     // One line for each body, however many steps split it.
     let bodies: BTreeSet<&str> = unsure.iter().map(|(_, split)| whole(split)).collect();
-    bodies.iter().filter_map(|body| to_check(s, &unsure.iter().filter(|(_, split)| whole(split) == *body).collect::<Vec<_>>())).collect()
+    said.extend(bodies.iter().filter_map(|body| to_check(s, &unsure.iter().filter(|(_, split)| whole(split) == *body).collect::<Vec<_>>())));
+    said
+}
+
+/// What to say of `body`, which the features `by` keep in one as it was saved.
+fn kept_in_one(s: &Session, body: &str, by: &[u64]) -> String {
+    let by: Vec<&str> = by.iter().filter_map(|id| s.doc.feature(*id)).map(|f| f.name.as_str()).collect();
+    format!(
+        "{body} stays one body, as it was saved, although some of its pieces only touch. To make them separate bodies, right-click {} in the timeline and choose Separate Touching Pieces",
+        listed(&by)
+    )
 }
 
 /// The name of the body that was split, which its first piece has.
@@ -83,6 +107,29 @@ fn whole(split: &SplitBody) -> &str {
 /// The state just after feature `id`, where it ran.
 fn state_after(s: &Session, id: u64) -> Option<Arc<ModelState>> {
     s.model.result(id).filter(|r| !r.skipped && r.error.is_none()).map(|r| r.state.clone())
+}
+
+/// Have the join of feature `id` keep each body of `splits`, which it split, in one, where `was`, the
+/// saved state after it, has none of the pieces apart and the body is then the one saved. `false`, and
+/// nothing stored, where it isn't.
+fn one_as_saved(s: &mut Session, id: u64, splits: &[SplitBody], was: Option<&ModelState>) -> bool {
+    let Some(was) = was.filter(|_| !splits.is_empty()) else { return false };
+    let one = |split: &SplitBody| was.body(whole(split)).is_some() && split.pieces.iter().skip(1).all(|(name, _)| was.body(name).is_none());
+    if !splits.iter().all(one) {
+        return false;
+    }
+    let before = (s.doc.clone(), s.model.clone());
+    let mut doc = (*s.doc).clone();
+    let Some(f) = doc.feature_mut(id) else { return false };
+    f.touching = Touching::OneBody;
+    s.set_doc(doc);
+    s.refresh();
+    let as_saved = state_after(s, id).is_some_and(|now| splits.iter().all(|split| difference_free(was, &now, whole(split))));
+    if !as_saved {
+        (s.doc, s.model) = before;
+        s.refresh();
+    }
+    as_saved
 }
 
 /// Have the pieces of `split`, a body feature `id` split, named as `was`, the saved state after it,
@@ -203,9 +250,20 @@ fn on_a_piece(s: &Session, f: &solidcraft_doc::Feature, names: &BTreeSet<&str>) 
 }
 
 /// Take into `doc` the pieces' names stored in `from`, the same design as it was settled beside
-/// the window, for the joins that have none of their own.
+/// the window, for the joins that have none of their own, and which joins keep them as one body.
 pub(crate) fn take(doc: &mut Document, from: &Document) -> bool {
     let mut taken = false;
+    // Only a design not settled yet: one the user has set apart since stays so.
+    if doc.pieces_named_before {
+        for f in from.features.iter().filter(|f| f.touching == Touching::OneBody) {
+            if let Some(mine) = doc.feature_mut(f.id).filter(|mine| mine.touching != Touching::OneBody) {
+                mine.touching = Touching::OneBody;
+                taken = true;
+            }
+        }
+        // Settled now: a later rebuild beside the window sets nothing back.
+        doc.pieces_named_before &= !taken;
+    }
     for f in &from.features {
         if f.name_kept_by.is_some()
             && !solidcraft_doc::names_pieces_by_size(f)
