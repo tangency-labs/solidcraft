@@ -16107,7 +16107,8 @@ fn a_cut_beside_a_bend_end_keeps_the_strip_it_leaves() {
     assert_eq!(f["outline"].as_array().map(Vec::len), Some(2), "the strip is in the flat too: {f}");
 
     let path = fixture("sheet-cut-beside-bend-end-0.70.0.sc");
-    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let mut s = Session::default();
+    s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
     run(&mut s, "doc.open", json!({"path": path}));
     let without = cut - 48.0 * 2.0 + 2.0 * 2.0;
     holds(&mut s, "opened as 0.70.0 saved it", without, 1, ["outside", "outside"]);
