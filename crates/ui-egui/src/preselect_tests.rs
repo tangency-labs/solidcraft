@@ -4925,6 +4925,9 @@ fn trim_dialog_takes_3d_curves() {
         ("sketch.line3d", json!({"points": [[3, 2, 0], [3, 8, 0]]})),
         ("sketch.line", json!({"points": [[-3, -5], [-3, 15]], "ids": ["flat"]})),
         ("sketch.finish", json!({})),
+        ("sketch.create", json!({"plane": "XY", "name": "Flat"})),
+        ("sketch.line", json!({"points": [[-3, -5], [-3, 15]]})),
+        ("sketch.finish", json!({})),
     ] {
         h.app.run(cmd, p).unwrap();
     }
@@ -4950,7 +4953,7 @@ fn trim_dialog_takes_3d_curves() {
     let both = h.app.session.doc.find_feature("Both").unwrap().id;
     mixed.push(Sel::SketchCurve { id: "flat".into(), sketch: Some(both) });
     set(&mut h, mixed);
-    assert_eq!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err(), h.app.tr("ui.trim_mixed_curves"));
+    assert_eq!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err(), crate::tr!(h.app, "ui.trim_mixed_curves"));
 
     set(&mut h, lines.clone());
     assert!(crate::scenario::handle_at(&row).is_none(), "nothing to choose for 3D curves");
@@ -4966,13 +4969,39 @@ fn trim_dialog_takes_3d_curves() {
     for params in [p, by_hand, every] {
         h.app.run("surface.trim", params).unwrap();
         assert!((area(&h) - 60.0).abs() < 1e-6, "{}", area(&h));
-        let made = h.app.session.doc.features.last().unwrap();
+        let made = h.app.session.doc.features.last().unwrap().clone();
         kinds.push(made.kind.clone());
         let back = crate::dialogs::for_feature(&h.app, made.id, None).unwrap();
         assert_eq!(back.inputs[1].items, lines, "Edit Feature shows the 3D curves");
+        // Confirmed as it is, a trim that names its curves still names them, and one with every
+        // curve still has every one, so a curve added to the sketch later cuts too.
+        let (cmd, same) = apply_commands(&h.app, &back).unwrap().remove(0);
+        h.app.run(&cmd, same).unwrap();
+        assert_eq!(h.app.session.doc.feature(made.id).unwrap().kind, made.kind);
+        h.app.run("edit.undo", json!({})).unwrap();
+        // With one of them taken out of the picks, the other is named.
+        let mut one = crate::dialogs::for_feature(&h.app, made.id, None).unwrap();
+        one.inputs[1].items.pop();
+        let one = apply_commands(&h.app, &one).unwrap().remove(0).1;
+        assert_eq!(one["params"]["curves"]["curves"], json!([ids[0]]), "{one}");
+        // With a plane picked in their place, the curves are gone.
+        let mut plane = crate::dialogs::for_feature(&h.app, made.id, None).unwrap();
+        plane.inputs[1].items = vec![Sel::Plane { name: "YZ".into(), feature: None }];
+        let plane = apply_commands(&h.app, &plane).unwrap().remove(0).1;
+        assert!(plane["params"].get("curves").is_none() && plane["params"].get("plane").is_some(), "{plane}");
         h.app.run("edit.undo", json!({})).unwrap();
     }
     assert_eq!(kinds[0], kinds[1], "the dialog stores what the command stores");
+    assert_ne!(kinds[1], kinds[2], "every curve is stored as every curve");
+
+    // Every curve of a planar sketch is kept so too.
+    h.app.run("surface.trim", json!({"body": "Floor", "curves": {"sketch": "Flat"}, "keep": [0, 5, 0]})).unwrap();
+    let made = h.app.session.doc.features.last().unwrap().clone();
+    let back = crate::dialogs::for_feature(&h.app, made.id, None).unwrap();
+    assert_eq!(back.inputs[1].items.len(), 1);
+    let (cmd, same) = apply_commands(&h.app, &back).unwrap().remove(0);
+    h.app.run(&cmd, same).unwrap();
+    assert_eq!(h.app.session.doc.feature(made.id).unwrap().kind, made.kind);
 }
 
 #[test]

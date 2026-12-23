@@ -2776,7 +2776,12 @@ fn wire_chains(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<Vec<kernel::Path
         return Err(DocError::Invalid(format!("at most {MAX_CHAIN_CURVES} curves")));
     }
     let pieces = split_wires(ss, ids, ["trim", "trimming"])?;
-    Ok(join_end_to_end(pieces, |s| (s.start(), s.end()), kernel::PathSeg::reversed, |p, q| p.dist(q) <= 1e-6))
+    Ok(join_end_to_end(
+        pieces,
+        |s| (s.start(), s.end()),
+        kernel::PathSeg::reversed,
+        |p, q| kernel::points::points_meet(p.into(), q.into(), 1e-6).unwrap_or(false),
+    ))
 }
 
 /// `pieces`, each segments end to end, joined greedily where their ends `meet` into chains that
