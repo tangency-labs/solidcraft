@@ -88,23 +88,39 @@ struct Source {
 #[derive(Clone, Copy)]
 struct Along {
     /// The whole range of the curve picked, which the source may be a part of.
-    whole: [f64; 2],
-    /// Its place among the curves picked, and their number.
-    nth: usize,
-    of: usize,
+    range: [f64; 2],
+    /// Its length (mm), that of the curves picked before it, and that of all of them.
+    length: f64,
+    before: f64,
+    whole: f64,
+    /// Read from its end: an edge its face's loop runs along backward. So an edge that is made anew
+    /// the other way round says the same.
+    back: bool,
 }
 
 impl Along {
-    /// An edge, a piece of its own.
-    fn edge(whole: [f64; 2]) -> Self {
-        Self { whole, nth: 0, of: 1 }
+    /// An edge, a piece of its own, that its face's loop runs along `forward` or not.
+    fn edge(curve: &brep::Curve, range: [f64; 2], forward: bool) -> Result<Self> {
+        let length = length_of(curve, range)?;
+        Ok(Self { range, length, before: 0.0, whole: length, back: !forward })
     }
 
-    /// The place of the curve's parameter `t` along the piece, from 0 to 1, each of the curves
-    /// picked an equal part of it.
-    fn share(&self, t: f64) -> f64 {
-        let [lo, hi] = self.whole;
-        (self.nth as f64 + ((t - lo) / (hi - lo)).clamp(0.0, 1.0)) / self.of as f64
+    /// The part of the piece from the curve's parameter `a` to `b`, and the length of the whole
+    /// piece (mm): the parameter's share of the curve taken for the length's.
+    fn span(&self, a: f64, b: f64) -> [f64; 3] {
+        let [lo, hi] = self.range;
+        let at = |t: f64| self.before + self.length * ((t - lo) / (hi - lo)).clamp(0.0, 1.0);
+        let (from, to) = (at(a), at(b));
+        if self.back { [self.whole - to, self.whole - from, self.whole] } else { [from, to, self.whole] }
+    }
+}
+
+/// The length of `curve` over `range` (mm), its parameter's where the kernel gives none.
+fn length_of(curve: &brep::Curve, range: [f64; 2]) -> Result<f64> {
+    match solidcore_ops::curve::arc_length(curve, Some(range)) {
+        Ok(length) if length > 0.0 => Ok(length),
+        Err(e) if crate::body::ops_stopped(&e) => Err(refused(e)),
+        _ => Ok(range[1] - range[0]),
     }
 }
 
@@ -611,7 +627,12 @@ pub fn offset_on_face_to(
                 return Err(KernelError::Invalid("offset curve: no curve to offset".into()));
             }
             let mut out = Vec::new();
-            for (nth, (curve, range)) in curves.iter().enumerate() {
+            let lengths = curves.iter().map(|(curve, range)| length_of(curve, *range)).collect::<Result<Vec<f64>>>()?;
+            let whole: f64 = lengths.iter().sum();
+            let mut before = 0.0;
+            for ((curve, range), length) in curves.iter().zip(lengths) {
+                let along = Along { range: *range, length, before, whole, back: false };
+                before += length;
                 check_on_faces(&region, curve, *range)?;
                 // each part on the face it lies on (the picked face first): a curve that runs on
                 // across a smooth edge (an offset curve's own wire) is offset from each face
@@ -686,7 +707,6 @@ pub fn offset_on_face_to(
                             (true, OffsetSide::Right) => OffsetSide::Left,
                         };
                         let piece = if f == face { OffsetPiece::Picked } else { OffsetPiece::Face(f) };
-                        let along = Along { whole: *range, nth, of: curves.len() };
                         out.push(Source { curve: curve.clone(), range: run, face: f, side, chained: !whole, piece, along });
                     }
                 }
@@ -773,7 +793,7 @@ pub fn offset_on_face_to(
             }
             for r in pieces {
                 let [lo, hi] = [made.source_at(&s, r[0])?, made.source_at(&s, r[1])?];
-                out.spans.push([s.along.share(lo), s.along.share(hi)]);
+                out.spans.push(s.along.span(lo, hi));
                 out.curves.push((curve.clone(), r));
             }
         }
@@ -952,7 +972,7 @@ fn edge_source(body: &Body, face: usize, at: Vec3, size: f64) -> Result<(Source,
             side,
             chained: false,
             piece: OffsetPiece::Picked,
-            along: Along::edge(edge.interval),
+            along: Along::edge(edge.parameters(), edge.interval, forward)?,
         },
         Vec3::from(p),
         index,
@@ -985,7 +1005,7 @@ fn edge_piece(body: &Body, face: usize, edge: usize) -> Result<Source> {
         side,
         chained: true,
         piece: OffsetPiece::Edge(edge),
-        along: Along::edge(e.interval),
+        along: Along::edge(e.parameters(), e.interval, forward)?,
     })
 }
 

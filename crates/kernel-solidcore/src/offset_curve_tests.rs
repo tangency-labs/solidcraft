@@ -737,37 +737,59 @@ fn a_short_piece_of_an_arcs_offset_is_kept_beside_a_joined_face() {
             assert_eq!((o.curves.len(), &o.pieces[..]), (1, &[OffsetPiece::Picked][..]), "{o:?}");
             assert!(o.clipped && length(&o.curves[0]) < 1e-3, "{o:?}");
             assert!(points(&o.curves[0], 4).iter().all(|p| p.dist(Vec3::new(10.0, 10.0, 0.0)) < 1e-3), "{o:?}");
-            assert!(o.spans.iter().flatten().all(|at| (at - 0.5).abs() < 1e-3), "{o:?}");
+            assert!(o.spans.iter().all(|[from, to, whole]| (from / whole - 0.5).abs() < 1e-3 && (to / whole - 0.5).abs() < 1e-3), "{o:?}");
         }
     }
 }
 
-/// Where along its source each curve comes from. The quarter circle R10 about the corner (0, 0) of a
-/// face whose outline runs from (20, 0) up x = 20 to the ray y = x / 2, in along the ray to 12 from
-/// the corner, (10.7331, 5.3666), and straight to (0, 16). Offset 5 out, the circle R15 is on it from
-/// y = 0 up to the ray, atan(1 / 2) = 0.463648 of the quarter's π / 2, a share of 0.295167; and from
-/// the slanted side to x = 0. That side is y = 16 - 0.990712 x, on the circle at (1.046250,
-/// 14.963467), atan(1.046250 / 14.963467) = 0.069806 short of the quarter's end: from 0.955560 on.
-/// A source of two curves, two parts of the line x + y = 12 over the square [0, 10]², neither cut:
-/// each of theirs comes from a half of it.
+/// Where along its source each curve comes from. The quarter circle R10, 5 π = 15.707963 long, about
+/// the corner (0, 0) of a face whose outline runs from (20, 0) up x = 20 to the ray y = x / 2, in
+/// along the ray to 12 from the corner, (10.7331, 5.3666), and straight to (0, 16). Offset 5 out, the
+/// circle R15 is on it from y = 0 up to the ray, 10 atan(1 / 2) = 4.636476 of the source; and from the
+/// slanted side to x = 0. That side is y = 16 - 0.990712 x, on the circle at (1.046250, 14.963467),
+/// atan(1.046250 / 14.963467) = 0.069806 short of the quarter's end: from 15.009903 on. A source of
+/// two curves, two parts 3 √2 long of the line x + y = 12 over the square [0, 10]², neither cut: the
+/// second's comes after the first's.
 #[test]
 fn each_curve_says_where_along_its_source_it_comes_from() {
+    let near = |spans: &[[f64; 3]], at: &[[f64; 3]], by: f64| {
+        assert_eq!(spans.len(), at.len(), "{spans:?}");
+        assert!(spans.iter().flatten().zip(at.iter().flatten()).all(|(a, b)| (a - b).abs() < by), "{spans:?} {at:?}");
+    };
     let (c, s) = (2.0 / 5.0f64.sqrt(), 1.0 / 5.0f64.sqrt());
     let body = flat(&[[0.0, 0.0], [20.0, 0.0], [20.0, 10.0], [12.0 * c, 12.0 * s], [0.0, 16.0]]);
     let frame = brep::Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
     let source = [(brep::Curve::Circle { frame, radius: 10.0 }, [0.0, PI / 2.0])];
-    let toward = Vec3::new(16.0, 3.0, 0.0);
-    let o = offset_on_face(&body, 0, OffsetFrom::Curves(&source), 5.0, toward, TOL).unwrap();
-    assert_eq!(o.spans.len(), 2, "{o:?}");
-    for (span, at) in o.spans.iter().zip([[0.0, 0.295167], [0.955560, 1.0]]) {
-        assert!((span[0] - at[0]).abs() < 1e-4 && (span[1] - at[1]).abs() < 1e-4, "{span:?} {at:?}");
-    }
+    let o = offset_on_face(&body, 0, OffsetFrom::Curves(&source), 5.0, Vec3::new(16.0, 3.0, 0.0), TOL).unwrap();
+    near(&o.spans, &[[0.0, 4.636476, 5.0 * PI], [15.009903, 5.0 * PI, 5.0 * PI]], 1e-3);
     let square = flat(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]);
     let line = |x: f64| (brep::Curve::Line { start: [x, 12.0 - x, 0.0], end: [x - 3.0, 15.0 - x, 0.0] }, [0.0, 1.0]);
     let o = offset_on_face(&square, 0, OffsetFrom::Curves(&[line(9.0), line(5.5)]), 1.0, Vec3::new(3.0, 3.0, 0.0), TOL).unwrap();
-    assert_eq!(o.spans.len(), 2, "{o:?}");
-    let at = o.spans.iter().flatten().zip([0.0, 0.5, 0.5, 1.0]);
-    assert!(at.into_iter().all(|(span, at)| (span - at).abs() < 1e-9), "{o:?}");
+    let l = 3.0 * 2.0f64.sqrt();
+    near(&o.spans, &[[0.0, l, 2.0 * l], [l, 2.0 * l, 2.0 * l]], 1e-9);
+}
+
+/// An edge is read along its face's loop, whichever way its curve runs. Two sheets sewn along x = 20,
+/// from (20, 0) to (20, 20), their tops falling 10 over the 20 to either side: offset 10 from that
+/// edge into each, the curve goes up from y = 0 to 15, where the top cuts it. The loops run along the
+/// edge opposite ways, up for one sheet and down for the other: 0 to 15 of 20, and 5 to 20.
+#[test]
+fn an_edges_curves_lie_along_it_as_its_faces_loop_runs() {
+    let a = flat(&[[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 10.0]]);
+    let b = flat(&[[20.0, 0.0], [40.0, 0.0], [40.0, 10.0], [20.0, 20.0]]);
+    let body = stitch(&[&a, &b], 1e-6).unwrap();
+    let mut spans: Vec<[f64; 3]> = [10.0, 30.0]
+        .into_iter()
+        .map(|x| {
+            let on = Vec3::new(x, 5.0, 0.0);
+            let o = offset_on_face(&body, face_at(&body, on), OffsetFrom::Edge(Vec3::new(20.0, 8.0, 0.0)), 10.0, on, TOL).unwrap();
+            assert_eq!(o.pieces[0], OffsetPiece::Picked, "{o:?}");
+            o.spans[0]
+        })
+        .collect();
+    spans.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let at = [0.0, 15.0, 20.0, 5.0, 20.0, 20.0];
+    assert!(spans.iter().flatten().zip(at).all(|(span, at)| (span - at).abs() < 1e-3), "{spans:?}");
 }
 
 /// A source curve on a joined face that only touches the picked one is offset whole from its own.

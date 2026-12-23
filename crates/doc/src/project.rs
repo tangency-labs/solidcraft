@@ -679,7 +679,7 @@ fn resolved_bytes(value: &Resolved) -> usize {
         list.capacity().saturating_mul(std::mem::size_of::<String>()).saturating_add(list.iter().map(String::capacity).sum::<usize>())
     };
     let named =
-        |name: &String, spans: &Vec<[f64; 2]>| name.capacity().saturating_add(spans.capacity().saturating_mul(std::mem::size_of::<[f64; 2]>()));
+        |name: &String, spans: &Vec<[f64; 3]>| name.capacity().saturating_add(spans.capacity().saturating_mul(std::mem::size_of::<[f64; 3]>()));
     let edge_names = names(&value.edge_names)
         .saturating_add(value.wire_sources.iter().map(|s| std::mem::size_of_val(s).saturating_add(named(&s.piece, &s.spans))).sum::<usize>())
         .saturating_add(names(&value.notes))
@@ -1794,7 +1794,7 @@ fn joined_wires(curves: Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 
 fn offset_wires(
     curves: Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])>,
     pieces: &[String],
-    spans: &[[f64; 2]],
+    spans: &[[f64; 3]],
     tol: f64,
 ) -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>, Vec<solidcraft_sketch::WireSource>, Vec<Vec<usize>>)> {
     let named = curves.into_iter().enumerate().map(|(i, c)| (c, pieces.get(i).map_or("", String::as_str), i));
@@ -8125,12 +8125,12 @@ mod offset_wires_tests {
     #[test]
     fn the_first_curves_wire_stays_first_when_one_joins_onto_its_start() {
         let curves = vec![line(10.0, 20.0), line(30.0, 40.0), line(0.0, 10.0)];
-        let at = [[0.0, 0.5], [0.25, 0.75], [0.0, 1.0]];
+        let at = [[0.0, 5.0, 10.0], [2.0, 7.0, 10.0], [0.0, 10.0, 10.0]];
         let (wires, exact, sources, joined) = offset_wires(curves.clone(), &["".into(), "F".into(), "N".into()], &at, 1e-9).unwrap();
         assert_eq!(spans(&wires), [[0.0, 20.0], [30.0, 40.0]]);
         assert_eq!(exact[0].len(), 2);
         // where along the piece it is of, not along the one that joined onto it
-        let source = |piece: &str, at: [f64; 2]| solidcraft_sketch::WireSource { piece: piece.into(), spans: vec![at] };
+        let source = |piece: &str, at: [f64; 3]| solidcraft_sketch::WireSource { piece: piece.into(), spans: vec![at] };
         assert_eq!(sources, [source("", at[0]), source("F", at[1])]);
         assert_eq!(joined, [vec![2, 0], vec![1]]);
         let (plain, _) = joined_wires(curves, 1e-9).unwrap();
@@ -8144,7 +8144,7 @@ mod offset_wires_tests {
     #[test]
     fn the_picked_sources_wires_keep_their_places_when_it_runs_on() {
         let ring = vec![line(0.0, 5.0), line(6.0, 9.0), line(-5.0, 0.0)];
-        let at = [[0.0, 0.3], [0.4, 0.6], [0.7, 1.0], [0.0, 1.0]];
+        let at = [[0.0, 3.0, 10.0], [4.0, 6.0, 10.0], [7.0, 10.0, 10.0], [0.0, 10.0, 10.0]];
         let alone = joined_wires(ring.clone(), 1e-9).unwrap().0;
         assert_eq!(spans(&alone), [[6.0, 9.0], [-5.0, 5.0]]);
         let names = |more: &[&str]| ["", "", ""].iter().chain(more).map(ToString::to_string).collect::<Vec<_>>();

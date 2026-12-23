@@ -890,7 +890,11 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
         l.omit_edges.clear();
         l.curve_edges.clear();
     }
-    sk.set_link_wires_from(&link, &wires, &sources)?;
+    // The repaired reference may be another edge, where a place along the old one says nothing: the
+    // ids go by the pieces and their order alone.
+    let placeless: Vec<_> = sources.iter().map(|s| solidcraft_sketch::WireSource { piece: s.piece.clone(), spans: Vec::new() }).collect();
+    sk.set_link_wires_from(&link, &wires, &placeless)?;
+    sk.set_link_wire_sources(&link, &sources)?;
     let update = sk.relink(&link, &geom, &new.curve_edges)?;
     sketch_store::write(&mut doc, id, sk)?;
     s.set_doc(doc);
