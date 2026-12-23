@@ -35,6 +35,34 @@ impl UndoMark {
     }
 }
 
+/// Where the undo history was when a gesture began, so all its steps fold into one. The step that
+/// was on top then is found again by what it is, not by the history's length: a full history drops
+/// its oldest step for each new one and keeps its length (#37132).
+#[derive(Clone, Debug)]
+pub struct GestureStart(Arc<UndoMark>);
+
+impl GestureStart {
+    pub(crate) fn of(undo: &[Snapshot]) -> Self {
+        GestureStart(Arc::new(UndoMark::of(undo)))
+    }
+
+    /// Keep only the first of the steps made since: it goes back to before the gesture.
+    pub(crate) fn fold(&self, undo: &mut Vec<Snapshot>) {
+        let UndoMark { depth, top } = &*self.0;
+        let first = match top {
+            None => 0,
+            Some(top) => (0..undo.len().min(*depth)).rev().find(|&i| undo.get(i).is_some_and(|s| same_step(s, top))).map_or(*depth, |i| i + 1),
+        };
+        undo.truncate(first + 1);
+    }
+}
+
+impl PartialEq for GestureStart {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 fn same_step(a: &Snapshot, b: &Snapshot) -> bool {
     Arc::ptr_eq(&a.doc, &b.doc)
         && a.label == b.label

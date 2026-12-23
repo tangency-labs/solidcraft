@@ -2437,8 +2437,9 @@ fn invalid_multi_band_loop_layouts_are_refused() {
     check_refused("mis-ordered ++--", run_circles(&[(0.0, true), (4.0, true), (6.0, false), (10.0, false)]));
     // Leading - on open cylinder (-, +, -, +).
     check_refused("leading - on cylinder", run_circles(&[(0.0, false), (4.0, true), (6.0, false), (10.0, true)]));
-    // Two same-sign loops (+, +).
-    check_refused("two +u loops", run_circles(&[(0.0, true), (10.0, true)]));
+    // Two same-sign loops (+, +) that nowhere meet bound one band (#36157); on one circle, none.
+    assert_eq!(run_circles(&[(0.0, true), (10.0, true)]).unwrap().brep.faces.len(), 1);
+    check_refused("two +u loops on one circle", run_circles(&[(0.0, true), (0.0, true)]));
     // Coincident rims at the same z = 4.
     check_refused("coincident rims", run_circles(&[(0.0, true), (4.0, false), (4.0, true), (10.0, false)]));
 
@@ -2486,6 +2487,56 @@ fn invalid_multi_band_loop_layouts_are_refused() {
             vec![Bound::Edges(vec![(e0, a0)]), Bound::Edges(vec![(e1, !a1)]), Bound::Edges(vec![(e2, a2)]), Bound::Edges(vec![(e3, !a3)]), hole];
         let f = asm.add_face(1, cyl.clone(), loops, Some(0), true).unwrap();
         check_refused(label, asm.finish(0, "hole".into(), vec![vec![(f, true)]], Kind::Open { voids: false, outer: true }));
+    }
+}
+
+/// Two rims winding alike bound a band only where they are the face's only loops and apart
+/// (#36157): otherwise the face keeps its typed refusal. On a cylinder, and on an elliptic spline
+/// closed around u (semi-axes 3 and 2), above a rim at z = 0:
+/// - a rim in the plane z = 1 - x/3, which touches the first at (3, 0, 0). Its vertex is a 32nd of
+///   a turn on from there, so the 16 samples of its turn lie either side of the touch, none nearer
+///   than 1 - cos(π/16) = 0.019;
+/// - a rim half the tolerance above the first;
+/// - a rim at z = 2 with a third one winding the same way between them.
+#[test]
+fn two_rims_winding_alike_that_meet_or_have_a_third_are_refused() {
+    use std::f64::consts::{PI, TAU};
+    let cylinder = BSurface::Cylinder { frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 3.0 };
+    let (mut oval, _) = crate::kernel::form::surface_within(&cylinder, [[0.0, TAU], [0.0, 2.0]], 0.0).unwrap();
+    let BSurface::RationalSpline { homogeneous, .. } = &mut oval else { panic!("{oval:?}") };
+    for point in homogeneous.iter_mut().flatten() {
+        point[1] *= 2.0 / 3.0;
+    }
+    // A rim's height and its rise towards -x (over the semi-axis 3), and where its vertex is.
+    let level = |z: f64| (z, 0.0, 0.0);
+    let touching = (1.0, 1.0, PI / 16.0);
+    for (wall, y) in [(&cylinder, 3.0), (&oval, 2.0)] {
+        for forward in [true, false] {
+            let seams = |rims: &[(f64, f64, f64)]| {
+                let mut asm = Assembly::new(1e-6, None);
+                let mut loops = Vec::new();
+                for (i, &(z, rise, start)) in rims.iter().enumerate() {
+                    let (s, c) = det::sin_cos(start);
+                    let v = asm.add_vertex([3.0 * c, y * s, z - rise * c]).unwrap();
+                    let long = det::sqrt(9.0 + rise * rise);
+                    let frame = Frame { origin: [0.0, 0.0, z], x_axis: [3.0 / long, 0.0, -rise / long], y_axis: [0.0, 1.0, 0.0] };
+                    let rim = BCurve::Ellipse { frame, radii: [long, y] };
+                    let (e, along) = asm.add_edge(i as u64 + 1, rim, [start, start + TAU], [v, v]).unwrap();
+                    loops.push(Bound::Edges(vec![(e, along == forward)]));
+                }
+                let face = asm.add_face(9, wall.clone(), loops, None, true).unwrap();
+                asm.add_seams(&mut [vec![(face, true)]])
+            };
+            assert_eq!(seams(&[level(0.0), level(2.0)]), Ok((1, 0)), "apart, forward {forward}");
+            for (what, rims) in [
+                ("touching between samples", vec![level(0.0), touching]),
+                ("within the tolerance", vec![level(0.0), level(5e-7)]),
+                ("a third loop", vec![level(0.0), level(2.0), level(1.0)]),
+            ] {
+                let refused = seams(&rims).expect_err(what);
+                assert!(refused.contains("not supported yet: a face with several loops around its axis"), "{what}, forward {forward}: {refused}");
+            }
+        }
     }
 }
 

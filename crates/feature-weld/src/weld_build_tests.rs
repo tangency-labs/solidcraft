@@ -2890,6 +2890,59 @@ fn a_part_found_apart_under_a_one_click_spot_is_not_of_its_stack() {
     }
 }
 
+/// #24180 W49: two spots from one click each on the upper sheet's top, no sheet below named, over
+/// a third sheet flush under the lower one on the left half only (x from -20 to 0). The left spot
+/// goes through three sheets (3T), the right one through two (2T): both build, and the weld tells
+/// the right spot's stack against the first's, each by its parts' names, top sheet first. Spots
+/// that all go through the same sheets tell nothing.
+#[test]
+fn spots_through_different_sheet_stacks_say_so() {
+    let [lower, upper] = sheets(false);
+    let bottom = block([-20.0, -20.0, -1.0], [0.0, 20.0, 0.0]);
+    let parts = [("lower", &lower), ("upper", &upper), ("bottom", &bottom)];
+    let top = face_at(&upper, UP, [0.0, 0.0, 2.5]);
+    let weld = |points: &[[f64; 3]]| {
+        let picks = points.iter().map(|&p| face("upper", top, p)).collect();
+        build_weld(&saved("spot", &[("d", 5.0)], vec![("point", picks)], |_| {}), &parts).unwrap_or_else(|e| panic!("{points:?}: {e}"))
+    };
+    let mixed = weld(&[[-8.0, -6.0, 2.5], [8.0, 6.0, 2.5]]);
+    assert!(!mixed.bodies.is_empty());
+    let differs: Vec<_> = mixed.notices.iter().filter(|n| matches!(n, WeldNotice::StackDiffers { .. })).collect();
+    let names = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    assert_eq!(
+        differs,
+        vec![&WeldNotice::StackDiffers { spot: 2, sheets: names(&["upper", "lower"]), first_spot: 1, first: names(&["upper", "lower", "bottom"]) }],
+        "{:?}",
+        mixed.notices
+    );
+    let told = differs[0].told().expect("told");
+    assert_eq!((told.code, told.values.clone()), ("stack_differs", vec![("spot", 2.0), ("count", 2.0), ("first_spot", 1.0), ("first_count", 3.0)]));
+    for same in [[[-8.0, -6.0, 2.5], [-12.0, 6.0, 2.5]], [[8.0, -6.0, 2.5], [12.0, 6.0, 2.5]]] {
+        let got = weld(&same);
+        assert!(!got.notices.iter().any(|n| matches!(n, WeldNotice::StackDiffers { .. })), "{same:?}: {:?}", got.notices);
+    }
+    // a spot left out keeps its number: the third spot is still told as spot 3
+    let picks = [[-8.0, -6.0, 2.5], [-12.0, 6.0, 2.5], [8.0, 6.0, 2.5]].map(|p| face("upper", top, p)).to_vec();
+    let left_out = saved("spot", &[("d", 5.0)], vec![("point", picks)], |s| {
+        s.sections = vec![WeldSection { number: 2, skip: true, ..WeldSection::default() }];
+    });
+    let got = build_weld(&left_out, &parts).unwrap();
+    assert!(got.notices.iter().any(|n| matches!(n, WeldNotice::StackDiffers { spot: 3, first_spot: 1, .. })), "{:?}", got.notices);
+    // a lone mark picked first, where the lower sheet has ended, joins nothing: spot 3 (2T) is
+    // told against spot 2 (3T), the first that joins a stack
+    let short = block([-20.0, -20.0, 0.0], [15.0, 20.0, 1.0]);
+    let parts = [("lower", &short), ("upper", &upper), ("bottom", &bottom)];
+    let picks = [[18.0, 0.0, 2.5], [-8.0, -6.0, 2.5], [8.0, 6.0, 2.5]].map(|p| face("upper", top, p)).to_vec();
+    let got = build_weld(&saved("spot", &[("d", 5.0)], vec![("point", picks)], |_| {}), &parts).unwrap();
+    let differs: Vec<_> = got.notices.iter().filter(|n| matches!(n, WeldNotice::StackDiffers { .. })).collect();
+    assert_eq!(
+        differs,
+        vec![&WeldNotice::StackDiffers { spot: 3, sheets: names(&["upper", "lower"]), first_spot: 2, first: names(&["upper", "lower", "bottom"]) }],
+        "{:?}",
+        got.notices
+    );
+}
+
 /// #24180 W48: a spot weld picked with the upper sheet's top edge at y = -20 (40 mm long) and a
 /// click on the top face beside it lays its spots in a row 5 mm in from the edge: 4 by count, a
 /// spot in the middle of each quarter of the edge, or one every 15 mm, centred (x = -15,
