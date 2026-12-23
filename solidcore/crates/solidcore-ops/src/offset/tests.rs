@@ -1969,6 +1969,172 @@ fn a_cylinder_notched_on_its_rim_shells_alike_at_every_angle_round_its_axis() {
     }
 }
 
+/// The volume a round of radius `r` takes off the bottom edge of a cylinder of radius `big`
+/// (Pappus: the square of side `r` in the corner less its quarter disc, turned about the axis).
+fn ring_off_a_rim(big: f64, r: f64) -> f64 {
+    2.0 * PI * ((big - r) * (1.0 - PI / 4.0) * r * r + r * r * r / 6.0)
+}
+
+/// The radii of `b`'s round faces, ascending: each on a torus, or on the exact round of a circle
+/// (no other face of the parts below is one).
+fn round_radii(b: &Body) -> Vec<f64> {
+    use solidcore::surface::procedural_blend::{exact::ExactClass, BlendRef};
+    use solidcore::surface::surface::SurfaceKind;
+    let brep = b.lock();
+    let mut radii: Vec<f64> = brep
+        .faces()
+        .iter()
+        .filter_map(|(_, f)| f.surface.as_ref())
+        .filter_map(|s| match (s.procedural_blend(), s.kind()) {
+            (Some(BlendRef::Exact { round, .. }), _) if round.class() == ExactClass::Circle => {
+                Some(round.radius())
+            }
+            (_, SurfaceKind::Torus(t)) => Some(t.minor_radius()),
+            _ => None,
+        })
+        .collect();
+    radii.sort_by(f64::total_cmp);
+    radii
+}
+
+/// Whether `got` is `want` to 1e-9, radius by radius.
+fn same_radii(got: &[f64], want: &[f64]) -> bool {
+    got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9)
+}
+
+/// solidcraft#38034: the notched cylinder with its bottom edge rounded, shelled 1 in and open at
+/// its top, is the notched shell less the ring the round takes off, wherever the notch is round
+/// the axis. A round no larger than the wall leaves the inside corner sharp; one of 1.5 leaves
+/// a round of 0.5 there, which gives its own ring back.
+///
+/// The sharp shell has 9 faces: a side, a bottom, the notch's wall and its floor, outside and
+/// inside, and the rim. Outside there are 9 edges (the bottom's circle, the side's seam, the two
+/// arcs the seam cuts the rim's outline into, and the notch's two uprights, two floor arcs and
+/// top arc) and 6 vertices, and as many inside. With the notch at 200 degrees its wall holds its own
+/// cylinder's seam, which cuts the wall in two: a face, 3 edges and 2 vertices more on each side.
+/// Each round adds a face, a circle, a seam and a vertex.
+///
+/// Before, a round smaller than the wall was refused as "boundary without offset": where the
+/// side's seam goes away from the notched rim, its far end was looked for on the round's inset,
+/// and the round has none.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
+fn a_notched_cylinder_with_a_small_bottom_round_shells_alike_at_every_angle() {
+    crate::test_corpus::rig_fixes();
+    let sharp = PI * 100.0 * 50.0
+        - 10.0 * discs_overlap(10.0, 1.2, 10.0)
+        - (PI * 81.0 * 49.0 - 11.0 * discs_overlap(9.0, 2.2, 10.0));
+    let mut wrong = Vec::new();
+    for (at, plain) in [
+        (0.0, [9, 18, 12]),
+        (90.0, [9, 18, 12]),
+        (200.0, [11, 24, 16]),
+    ] {
+        for round in [0.0, 0.5, 0.9, 1.0, 1.5_f64] {
+            let body = notched_cylinder(at, 0.6131);
+            if round > 0.0 {
+                let rim = edge_at(&body, [-6.0, -8.0, 0.0]);
+                blend(&body, Blend::Round, &[rim], &[round], &[], Corners::Filled).unwrap();
+            }
+            let inside = (round - 1.0).max(0.0);
+            let want = sharp - ring_off_a_rim(10.0, round) + ring_off_a_rim(9.0, inside);
+            let o = order(&body);
+            let top = face(&body, &o, |bx| {
+                (bx.min().z - 50.0).abs() < 1e-9 && (bx.max().z - 50.0).abs() < 1e-9
+            });
+            if let Err(e) = shell(&body, &o, &[top], -1.0) {
+                wrong.push(format!("round {round}, notch at {at}: {e}"));
+                continue;
+            }
+            let mut radii = vec![inside, round];
+            radii.retain(|&r| r > 0.0);
+            let rounds = radii.len();
+            let more = [plain[0] + rounds, plain[1] + 2 * rounds, plain[2] + rounds];
+            let counts = body.counts().unwrap();
+            let shells = body.to_record().unwrap().0.shells.len();
+            let is = round_radii(&body);
+            let got = volume(&body);
+            let failures = body.check(crate::CheckLevel::All).unwrap().failures;
+            let solid = body.is_manifold_solid().unwrap();
+            let built = failures == 0 && solid && shells == 1;
+            let made = counts == more && same_radii(&is, &radii);
+            if rel(got, want) > 1e-9 || !built || !made {
+                wrong.push(format!(
+                    "round {round}, notch at {at}: {got:.10} want {want:.10}, {failures} failures, \
+                     solid {solid}, {shells} shells, {counts:?} want {more:?}, rounds {is:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// solidcraft#38034 on a hollow side: a 40 x 40 x 30 block with a Ø12 bore through it, a Ø2.4 x 6
+/// notch in the bore's bottom rim and the bore's top rim rounded 0.5 or 1, hollowed closed with
+/// a wall of 1. The round has no inset, and the bore's seam ends on it. The hollow is the block
+/// inset by 1 less the bore and the notch grown by 1, so the round takes only its own ring off
+/// the outside (Pappus, the corner's square lying away from the axis here).
+///
+/// Outside and inside each have 9 faces, 21 edges and 14 vertices: the block's 6, 12 and 8, the
+/// bore's side with its top circle, its seam and the two arcs the seam leaves of its bottom rim,
+/// and the notch's wall and floor with two uprights, two floor arcs and a bottom arc. With the
+/// notch at 0 and 45 degrees its wall holds its cylinder's seam, which cuts it in two: a face, 3
+/// edges and 2 vertices more on each.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
+fn a_block_with_a_notched_bore_and_a_small_round_at_its_mouth_is_hollowed() {
+    crate::test_corpus::rig_fixes();
+    // the bore and the part of the notch outside it, over the height `h` of the notch
+    let bored = |bore: f64, notch: f64, deep: f64, h: f64| {
+        PI * bore * bore * deep + h * (PI * notch * notch - discs_overlap(bore, notch, 6.0))
+    };
+    let sharp = (40.0 * 40.0 * 30.0 - bored(6.0, 1.2, 30.0, 6.0))
+        - (38.0 * 38.0 * 28.0 - bored(7.0, 2.2, 28.0, 6.0));
+    for (at, plain) in [
+        (0.0_f64, [20, 48, 32]),
+        (45.0, [20, 48, 32]),
+        (135.0, [18, 42, 28]),
+    ] {
+        let (sa, ca) = det::sin_cos(at.to_radians());
+        for round in [0.0, 0.5, 1.0_f64] {
+            let block = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 30.0]).unwrap();
+            let bore = turned_cylinder([0.0, 0.0, -5.0], 6.0, 40.0);
+            let notch = make_cylinder([6.0 * ca, 6.0 * sa, -10.0], 1.2, 16.0).unwrap();
+            let mut body = block;
+            for tool in [bore, notch] {
+                body = crate::boolean::boolean(body, tool, crate::BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap();
+            }
+            if round > 0.0 {
+                let rim = edge_at(&body, [-3.6, -4.8, 30.0]);
+                blend(&body, Blend::Round, &[rim], &[round], &[], Corners::Filled).unwrap();
+            }
+            let case = format!("round {round}, notch at {at}");
+            shell(&body, &order(&body), &[], -1.0).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            let ring = 2.0
+                * PI
+                * ((6.0 + round) * (1.0 - PI / 4.0) * round * round - round * round * round / 6.0);
+            let got = volume(&body);
+            assert!(
+                rel(got, sharp - ring) < 1e-9,
+                "{case}: {got:.10} want {:.10}",
+                sharp - ring
+            );
+            let report = body.check(crate::CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{case}: {}", report.text);
+            assert!(body.is_manifold_solid().unwrap(), "{case}");
+            assert_eq!(body.to_record().unwrap().0.shells.len(), 2, "{case}");
+            // the round's face, with one more circle, a seam and a vertex
+            let rounds = usize::from(round > 0.0);
+            let want = [plain[0] + rounds, plain[1] + 2 * rounds, plain[2] + rounds];
+            assert_eq!(body.counts().unwrap(), want, "{case}");
+            let radii = round_radii(&body);
+            assert!(same_radii(&radii, &[round][..rounds]), "{case}: {radii:?}");
+        }
+    }
+}
+
 /// `body` through its record, each cylinder face as a file's reader gives it: its NURBS form only
 /// the quarters of the turn that the face covers, and the frame its angles are measured from
 /// turned to the first of them; a piece in all four quarters keeps its form, its seam turned into
