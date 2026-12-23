@@ -114,6 +114,17 @@ fn parting_draft(s: &mut Session, p: &Value) -> Result<Value> {
     if !notes.is_empty() && out.get("warning").is_none_or(Value::is_null) {
         out["warning"] = Value::String(notes.join("; "));
     }
+    // Holes and inside rounds left as drawn through their axis may need a core: said as the
+    // History row says it, after any other note.
+    let core =
+        out.get("feature").and_then(Value::as_u64).and_then(|id| s.model.result(id)).and_then(solidcraft_doc::FeatureResult::parting_draft_note);
+    if let Some(core) = core {
+        let note = match out.get("note").and_then(Value::as_str).filter(|n| !n.is_empty()) {
+            Some(other) => format!("{other} {core}"),
+            None => core,
+        };
+        out["note"] = Value::String(note);
+    }
     // What the feature did with each face.
     let faces = out
         .get("feature")

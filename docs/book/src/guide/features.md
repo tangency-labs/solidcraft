@@ -508,11 +508,14 @@ sides, and the round sides of bosses and holes whose axis runs along the pull. T
 which face along the pull, are left alone. Outside rounds the parting plane cuts through the
 middle (a boss's side, a bent tube, a ring lying in the plane) already draw from the sand, so
 Parting Draft leaves them as they are. It leaves a groove turned into a shaft, parted through
-the shaft's axis, as it is too. A bore the plane cuts through the middle, or a groove round a post parted through its
-middle, doesn't draw: each half of it leans back at the parting plane, so it's refused like a hole
-off the plane.
+the shaft's axis, as it is too. A hole whose axis lies in the parting plane has natural draft too,
+since each half is open at the parting line; a long or small one is often cored when cast. Parting
+Draft leaves it as drawn, and a groove or ball socket the plane cuts through the middle too, and
+says which features may need a core ("Bore may need a core"). A groove round a post, parted
+through its middle, doesn't draw: each half of it leans back at the parting plane, and no core
+along an axis frees it, so it's refused like a hole off the plane.
 Certain shapes are refused, including a face with negative draft
-(an undercut: it widens away from the parting plane, so the mold half can't pull off), a hole or inside round that may need a core (one across the pull, or one the plane cuts through the middle),
+(an undercut: it widens away from the parting plane, so the mold half can't pull off), a hole or inside round that may need a core (one across the pull, off the parting plane, or a groove round a post parted through its middle),
 and a round that can't follow the drafted walls. The refusal, shown in the dialog, names the faces
 and says how to deal with them. **Keep undrafted** leaves a face exactly
 as drawn, which suits a cored bore or a machined face.

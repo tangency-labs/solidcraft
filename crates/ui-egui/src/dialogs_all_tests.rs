@@ -7064,6 +7064,43 @@ fn refused_rows_number_a_feature_s_repeated_kind_in_the_group_s_order() {
     assert_eq!((names[0].as_str(), names[4999].as_str()), ("Knurl · face 1", "Knurl · face 5000"));
 }
 
+/// A Parting Draft through a bore's axis builds, and its dialog says the bore may need a core:
+/// new, and edited (bherbruck's review of #32671, 12-23). Off the axis, the preview is refused
+/// and the note isn't shown.
+#[test]
+fn a_parting_draft_through_a_bore_s_axis_says_it_may_need_a_core() {
+    crate::i18n::install();
+    let colors = crate::preview::Colors::from_tokens(&solidcraft_theme::Tokens::get());
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"corner": [-30, -20, -15], "length": 60, "width": 40, "height": 30, "body_name": "Block"})).unwrap();
+    h.app
+        .run(
+            "solid.cylinder",
+            json!({"base": [-40, 0, 0], "axis": [1, 0, 0], "radius": 8, "height": 80, "operation": "cut", "targets": ["Block"], "name": "Bore"}),
+        )
+        .unwrap();
+    let want = "Bore may need a core: holes and inside rounds the parting plane cuts through their axis are left as drawn.";
+    let mut d = Dialog::for_command(&h.app, "solid.parting_draft").unwrap();
+    d.inputs[0].items = vec![Sel::Plane { name: "XY".into(), feature: None }];
+    let built = crate::preview::compute(&h.app.session, &preview_commands(&h.app, &d).unwrap(), colors).unwrap();
+    assert_eq!(built.report.as_ref().map(|r| r["may_need_core"].clone()), Some(json!(["Bore"])));
+    h.app.preview.report = built.report;
+    assert_eq!(crate::dialogs::parting_draft_core_note(&h.app, &d).as_deref(), Some(want));
+    // a preview refused says nothing of a core
+    h.app.preview.error = Some("refused".into());
+    assert_eq!(crate::dialogs::parting_draft_core_note(&h.app, &d), None);
+    h.app.preview.error = None;
+
+    // edited: the redefine's preview says it too
+    let (command, params) = apply_commands(&h.app, &d).unwrap().remove(0);
+    h.app.run(&command, params).unwrap();
+    let id = h.app.session.doc.features.last().unwrap().id;
+    let d = for_feature(&h.app, id, None).unwrap();
+    let built = crate::preview::compute(&h.app.session, &preview_commands(&h.app, &d).unwrap(), colors).unwrap();
+    h.app.preview.report = built.report;
+    assert_eq!(crate::dialogs::parting_draft_core_note(&h.app, &d).as_deref(), Some(want));
+}
+
 /// Parting Draft's advice names the features to move it before, as the agreed design shows it
 /// ("move Parting Draft before Fillet1 and Fillet2 in the History"), or to draw square, says a
 /// full round can't follow yet, gives the hole group's and the undercuts' plain advice, and tells

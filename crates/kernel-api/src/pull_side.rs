@@ -29,8 +29,10 @@ pub enum Lie {
     /// A plane square to the pull.
     Across,
     /// A cylinder, cone or torus whose axis lies in the plane, a torus about an axis along the
-    /// pull centred on the plane (cut along its tube's core circle), or a sphere centred on it:
-    /// the plane cuts it through its axis or centre, so its two halves pull apart freely.
+    /// pull centred on the plane (cut along its tube's core circle) with its material inside its
+    /// tube, or a sphere centred on it: the plane cuts it through its axis or centre, so its two
+    /// halves pull apart freely. A hole or an inside round among them ([`Catch::Hole`]) has no
+    /// draft of its own: it is left as drawn, and may need a core.
     CutThroughAxis,
     /// A cylinder whose axis is square to the pull, off the plane.
     RoundAcross,

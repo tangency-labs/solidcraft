@@ -293,13 +293,10 @@ fn sort_side_with(facts: &[FaceFacts], angle: f64, kept: &BTreeSet<usize>, prove
             // while that plane tilts, and can't follow it: a boss's top round parted through its
             // axis.
             Lie::CutThroughAxis => {
-                // A hole or inside round (the material outside it) cut through its axis has no
-                // natural draft: each half of it leans back at the plane, and it needs a core
-                // (#35612 QA). It's refused as one not square to the plane is.
-                if f.catch == Catch::Hole {
-                    refused.push((i, Why::HoleAcross));
-                    continue;
-                }
+                // A hole or inside round (the material outside it) cut through its axis is left
+                // as drawn too, as it always was: a core pulled along its axis frees it. The
+                // report names it as one that may need a core (`PartingDraftReport::may_need_core`),
+                // where a hole off the plane is refused (bherbruck's review of #32671, 12-23).
                 // only a wall it meets along an edge: one tangent to its surface elsewhere on the
                 // body tilts without breaking anything of it
                 let beside_a_wall = f.shape == Shape::Torus
@@ -870,10 +867,27 @@ pub struct PartingDraftReport {
     /// Faces that already had the angle's draft, kept as they were: tapered planes, cones
     /// drafted before, domes, and rounds riding drafted planes.
     pub kept_taper: Vec<String>,
-    /// Rounds cut through their axis by the parting plane, which have natural draft.
+    /// Rounds cut through their axis by the parting plane, which have natural draft, and holes
+    /// and inside rounds cut through their axis, left as drawn.
     pub natural_draft: Vec<String>,
     /// Planes across the pull (tops, bottoms, faces in the parting plane), left as they were.
     pub left_alone: Vec<String>,
+    /// The features, in History order, that made the holes and inside rounds the parting plane
+    /// cuts through their axis (a bore, a groove inside one, a ball socket): left as drawn, among
+    /// `natural_draft`, they may need a core ([`core_note`]).
+    pub may_need_core: Vec<String>,
+}
+
+/// What the reply and the feature's History row say of the holes and inside rounds Parting Draft
+/// left as drawn through their axis ([`PartingDraftReport::may_need_core`]): "Bore may need a
+/// core: …". `None` when there are none.
+pub fn core_note(r: &PartingDraftReport) -> Option<String> {
+    (!r.may_need_core.is_empty()).then(|| {
+        format!(
+            "{} may need a core: holes and inside rounds the parting plane cuts through their axis are left as drawn.",
+            and_list(&r.may_need_core)
+        )
+    })
 }
 
 /// The faces kept with their taper in `done` (faces of `mb`), for naming in a refusal: a few
@@ -901,12 +915,23 @@ fn kept_names(doc: &Document, mb: &ModelBody, done: &BTreeMap<usize, Done>) -> S
     }
 }
 
-/// The report for faces `done` of `mb` (faces of the body before the feature).
-fn report(mb: &ModelBody, done: &BTreeMap<usize, Done>) -> PartingDraftReport {
+/// The report for faces `done` of `mb` (faces of the body before the feature, `facts` their
+/// facts against the pull) in `doc`.
+fn report(doc: &Document, mb: &ModelBody, done: &BTreeMap<usize, Done>, facts: &[FaceFacts]) -> PartingDraftReport {
     let names = crate::naming::face_names(mb);
     let mut r = PartingDraftReport::default();
+    let mut cored: BTreeSet<usize> = BTreeSet::new();
     for (&k, &d) in done {
         let name = names.get(k).cloned().unwrap_or_else(|| format!("face {k}"));
+        // a hole or inside round left as drawn through its axis: by the feature that made it,
+        // in History order
+        let hole = facts.get(k).is_some_and(|f| f.lie == Lie::CutThroughAxis && f.catch == Catch::Hole);
+        if d == Done::NaturalDraft
+            && hole
+            && let Some(at) = feature_id(&name).and_then(|id| doc.features.iter().position(|f| f.id == id))
+        {
+            cored.insert(at);
+        }
         match d {
             Done::Kept => r.kept.push(name),
             Done::Drafted => r.drafted.push(name),
@@ -915,6 +940,7 @@ fn report(mb: &ModelBody, done: &BTreeMap<usize, Done>) -> PartingDraftReport {
             Done::LeftAlone => r.left_alone.push(name),
         }
     }
+    r.may_need_core = cored.into_iter().filter_map(|at| doc.features.get(at)).map(|f| f.name.clone()).collect();
     r
 }
 
@@ -1289,7 +1315,7 @@ pub(crate) fn evaluate(
             return Err(refusal_error(doc, &mb, &sorted.refused, a, &mb_facts));
         }
         let done: BTreeMap<usize, Done> = sorted.done.iter().copied().enumerate().collect();
-        let faces = report(&mb, &done);
+        let faces = report(doc, &mb, &done, &mb_facts);
         // Nothing is cut, so every wall keeps its name.
         let kept = kept_names(doc, &mb, &done);
         let made = draft_side(input, true, side, "the walls", &kept, &sorted.done)?;
@@ -1329,7 +1355,7 @@ pub(crate) fn evaluate(
             }
         }
     }
-    st.parting_drafts.insert(f.id, report(&mb, &done));
+    st.parting_drafts.insert(f.id, report(doc, &mb, &done, &mb_facts));
     let kept = kept_names(doc, &mb, &done);
     // The two sides are independent: drafted at the same time (one after the other in the
     // browser build), as the kernel's draft is most of the feature's time.

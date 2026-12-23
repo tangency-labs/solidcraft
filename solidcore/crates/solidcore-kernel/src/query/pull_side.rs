@@ -97,8 +97,10 @@ pub enum Lie {
     /// A plane square to the pull.
     Across,
     /// A cylinder, cone or torus whose axis lies in the plane, a torus about an axis along the
-    /// pull centred on the plane (cut along its tube's core circle), or a sphere centred on it:
-    /// the plane cuts it through its axis or centre, so its two halves pull apart freely.
+    /// pull centred on the plane (cut along its tube's core circle) with its material inside its
+    /// tube, or a sphere centred on it: the plane cuts it through its axis or centre, so its two
+    /// halves pull apart freely. ([`lie`] reads the surface alone, so it gives this for such a
+    /// torus whatever side its material is on; [`faces_on_side`] reads the material too.)
     CutThroughAxis,
     /// A cylinder whose axis is square to the pull, off the plane.
     RoundAcross,
@@ -956,6 +958,19 @@ pub fn faces_on_side(
                 inside_sphere(k, b, face.face, centre)?
             }
             _ => Catch::Free,
+        };
+        // A torus about an axis along the pull, centred on the plane, with its material outside
+        // its tube (a groove round a post, the inside of a ring), leans back at the plane on each
+        // side, and no core along an axis frees it: its halves don't pull apart, so it isn't cut
+        // through its axis in that sense. It stays [`Lie::Other`], as the surface alone read it
+        // before a ring lying in the plane (material inside its tube) was cut through its axis.
+        let lie = match surface {
+            Some(&Analytic::Torus { axis, .. })
+                if lie == Lie::CutThroughAxis && catch == Catch::Hole && along(axis, p) =>
+            {
+                Lie::Other
+            }
+            _ => lie,
         };
         let mut tangents = Vec::new();
         if let Some(a) = surface {

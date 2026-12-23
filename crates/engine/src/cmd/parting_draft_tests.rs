@@ -1925,23 +1925,38 @@ fn a_bent_tube_parted_through_its_middle_has_natural_draft() {
     assert!(e.contains("no walls to draft") && !e.contains("drafted before"), "{e}");
 }
 
-/// #35612 (QA, 12-21): a hole has no natural draft, even cut through its axis: each half of its
-/// wall leans back at the plane, and it needs a core. A 60 × 40 × 10 plate with a Ø10 bore
-/// through it, parted on XZ through the bore's axis, is refused as the same plane off its axis
-/// is, with the advice to keep it undrafted, where it built with the bore as natural draft.
+/// A hole cut through its axis is left as drawn, as main and the releases build it: a core
+/// pulled along its axis frees it, and the reply says it may need one (bherbruck's review of
+/// #32671, 12-23). A 60 × 40 × 10 plate with a Ø10 bore through it, parted on XZ through the
+/// bore's axis, builds with the bore as natural draft and "Bore may need a core"; parted 2 mm off
+/// its axis, it's refused as a hole, with the advice to keep it undrafted.
+///
+/// Changed by that review (Bill's OK): this test was `a_hole_parted_through_its_axis_is_refused_as_off_it`,
+/// and asserted that both planes refuse, with `e.contains("is a hole or inside round") &&
+/// e.contains("Bore") && e.contains("keep undrafted")`.
 #[test]
-fn a_hole_parted_through_its_axis_is_refused_as_off_it() {
-    for y in [20, 22] {
+fn a_hole_parted_through_its_axis_is_left_as_drawn_and_one_off_it_refused() {
+    let plate = || {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "B", "name": "Plate"}));
-        run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 10, "base": [30, 20, 0], "operation": "cut", "targets": ["B"], "name": "Bore"}));
-        let e = s
-            .execute("solid.parting_draft", &json!({"plane": {"origin": [0, y, 0], "normal": [0, 1, 0]}, "angle": 1}))
-            .expect_err("refused")
-            .to_string();
-        // The 12-22 wording review (#32671) reworded this; it read "…: keep them undrafted"
-        assert!(e.contains("is a hole or inside round") && e.contains("Bore") && e.contains("keep undrafted"), "y = {y}: {e}");
-    }
+        let bore = run(
+            &mut s,
+            "solid.cylinder",
+            json!({"radius": 5, "height": 10, "base": [30, 20, 0], "operation": "cut", "targets": ["B"], "name": "Bore"}),
+        );
+        (s, bore["feature"].as_u64().expect("the bore's feature"))
+    };
+    let (mut s, bore) = plate();
+    let r = run(&mut s, "solid.parting_draft", json!({"plane": {"origin": [0, 20, 0], "normal": [0, 1, 0]}, "angle": 1}));
+    assert!(listed(&r, "natural_draft").iter().any(|n| n.starts_with(&format!("F{bore}"))), "the bore is left as drawn: {r}");
+    let note = r["note"].as_str().unwrap_or_default();
+    assert!(note.starts_with("Bore may need a core:"), "{r}");
+    let (mut s, _) = plate();
+    let e = s
+        .execute("solid.parting_draft", &json!({"plane": {"origin": [0, 22, 0], "normal": [0, 1, 0]}, "angle": 1}))
+        .expect_err("refused")
+        .to_string();
+    assert!(e.contains("is a hole or inside round") && e.contains("Bore") && e.contains("keep undrafted"), "{e}");
 }
 
 /// #35612 (QA, 12-21): an inside round cut along its core circle has no natural draft either: a
@@ -2003,7 +2018,12 @@ fn a_round_on_a_shaft_s_end_parted_through_its_axis_is_no_hole() {
 
 /// A groove turned inside a bore, parted through the bore's axis: a torus about an axis in the
 /// parting plane whose normal at its bottom points toward the axis, so each half of it leans back
-/// at the plane, as the bore does: a hole or inside round that may need a core.
+/// at the plane, as the bore does: a hole or inside round that may need a core. Both are left as
+/// drawn, as main builds them, and the reply names both features (bherbruck's review of #32671,
+/// 12-23).
+///
+/// Changed by that review (Bill's OK): this asserted the draft refused, with
+/// `e.contains("that may need a core") && e.contains("Groove") && e.contains("Bore")`.
 #[test]
 fn a_groove_inside_a_bore_parted_through_its_axis_may_need_a_core() {
     let mut s = Session::default();
@@ -2021,8 +2041,151 @@ fn a_groove_inside_a_bore_parted_through_its_axis_may_need_a_core() {
         "solid.revolve",
         json!({"sketch": "Section", "axis": "X", "angle": "360 deg", "operation": "cut", "targets": ["B"], "name": "Groove"}),
     );
-    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused").to_string();
-    assert!(e.contains("that may need a core") && e.contains("Groove") && e.contains("Bore"), "{e}");
+    let r = run(&mut s, "solid.parting_draft", json!({"plane": "XY", "angle": 1}));
+    let note = r["note"].as_str().unwrap_or_default();
+    assert!(note.starts_with("Bore and Groove may need a core:"), "{r}");
+}
+
+/// The volume of an `l` × `w` block from −`h` to `h`, with a bore of radius `r` along its length
+/// on the parting plane, drafted at `deg` either way (bherbruck's case on #32671, 12-23). At a
+/// height z a wall is `g − z·tan` out, `g` = `h·tan` for Enlarge and 0 for Shrink; the bore is
+/// left as drawn, so it runs between the drafted ends, `l + 2(g − |z|·tan)` long: the block's
+/// section integrated, `2(lwh ± (l + w)·tan·h² + 4/3·tan²·h³)`, less the bore's,
+/// `(l + 2g)·πr² − 8/3·tan·r³`.
+fn bored_block_volume(l: f64, w: f64, h: f64, r: f64, deg: f64, enlarge: bool) -> f64 {
+    let tan = t(deg);
+    let sign = if enlarge { 1.0 } else { -1.0 };
+    let g = if enlarge { h * tan } else { 0.0 };
+    let block = 2.0 * (l * w * h + sign * (l + w) * tan * h.det_powi(2) + 4.0 / 3.0 * tan.det_powi(2) * h.det_powi(3));
+    let bore = (l + 2.0 * g) * std::f64::consts::PI * r.det_powi(2) - 8.0 / 3.0 * tan * r.det_powi(3);
+    block - bore
+}
+
+/// bherbruck's case (review of #32671, 12-23): a 60 × 40 × 30 block with a Ø16 bore along X,
+/// parted on XY through the bore's axis at 2°, builds as on main and in 0.69.0, the bore left as
+/// drawn: 61,355.7 mm³ with Enlarge, as 0.69.0 builds it, and the closed form with Shrink; with
+/// Split, the two sides add up to it. Each says "Bore may need a core".
+#[test]
+fn a_block_bored_through_on_the_parting_plane_builds_as_on_main() {
+    let enlarge = bored_block_volume(60.0, 40.0, 15.0, 8.0, 2.0, true);
+    // 0.69.0 builds it at 61,355.735 mm³ (its CLI, 12-23)
+    assert!((enlarge - 61_355.735).abs() < 1e-3, "{enlarge}");
+    for (method, split, want) in
+        [("enlarge", false, enlarge), ("shrink", false, bored_block_volume(60.0, 40.0, 15.0, 8.0, 2.0, false)), ("enlarge", true, enlarge)]
+    {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-30, -20, -15], "length": 60, "width": 40, "height": 30, "body_name": "Block", "name": "Block"}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [-40, 0, 0], "axis": [1, 0, 0], "radius": 8, "height": 80, "operation": "cut", "targets": ["Block"], "name": "Bore"}),
+        );
+        let r = run(&mut s, "solid.parting_draft", json!({"plane": "XY", "angle": "2 deg", "method": method, "split": split}));
+        // (with Split, after the note naming the two bodies)
+        assert!(r["note"].as_str().is_some_and(|n| n.contains("Bore may need a core:")), "{method}, split {split}: {r}");
+        let (v, _, _, n) = measure(&mut s);
+        assert_eq!(n, if split { 2 } else { 1 }, "{method}, split {split}");
+        assert!((v - want).abs() < 1e-6 * want, "{method}, split {split}: {v} against {want}");
+    }
+}
+
+/// bherbruck's other cases (review of #32671, 12-23), each on the parting plane through its axis
+/// or centre: a blind bore, a conical hole, a half bore in a flat back, a ball-shaped dent in an
+/// end wall, and a tube lying in the plane, each in a 60 × 40 × 20 block (the tube Ø20 × 60) on
+/// XY at 2°. Each builds here as the 0.69.0 release CLI builds it (12-23, units mm), to the same
+/// volume, with Shrink, Enlarge and Split, the hole left as drawn and named as one that may need a
+/// core. 0.69.0 refuses the dent with Enlarge ("the kernel can't close the drafted walls around
+/// the faces kept beside them. Try Shrink"), and so does this.
+#[test]
+fn holes_and_sockets_on_the_parting_plane_build_as_in_0_69_0_and_may_need_a_core() {
+    let block = |s: &mut Session, z0: f64| {
+        run(s, "solid.box", json!({"corner": [-30, -20, z0], "length": 60, "width": 40, "height": 20, "body_name": "B", "name": "Block"}));
+    };
+    let hole = |s: &mut Session, radius: f64, height: f64| {
+        run(
+            s,
+            "solid.cylinder",
+            json!({"base": [-40, 0, 0], "axis": [1, 0, 0], "radius": radius, "height": height, "operation": "cut", "targets": ["B"], "name": "Hole"}),
+        );
+    };
+    // (case, the 0.69.0 volumes with Shrink, Enlarge and Split (Shrink); `None` refused)
+    let cases: [(&str, [Option<f64>; 3]); 5] = [
+        ("blind bore", [Some(44_948.642_013_684_424), Some(46_345.472_793_354_325), Some(44_948.642_013_684_424)]),
+        ("conical hole", [Some(40_401.478_928_045_81), Some(41_714.414_220_322_86), Some(40_401.478_928_045_82)]),
+        ("half bore in a flat back", [Some(44_265.802_433_233_25), Some(47_004.610_576_126_6), Some(44_265.802_433_233_25)]),
+        ("ball-shaped dent", [Some(46_862.500_258_251_326), None, Some(46_862.500_258_251_32)]),
+        ("tube lying in the plane", [Some(11_990.708_101_034_046), Some(12_131.132_847_137_094), Some(11_990.708_101_034_059)]),
+    ];
+    for (case, volumes) in cases {
+        for ((method, split), want) in [("shrink", false), ("enlarge", false), ("shrink", true)].into_iter().zip(volumes) {
+            let mut s = Session::default();
+            match case {
+                "blind bore" => {
+                    block(&mut s, -10.0);
+                    hole(&mut s, 5.0, 40.0);
+                }
+                "conical hole" => {
+                    block(&mut s, -10.0);
+                    run(
+                        &mut s,
+                        "solid.cone",
+                        json!({"base": [-40, 0, 0], "axis": "X", "radius": 8, "top_radius": 4, "height": 80, "operation": "cut", "targets": ["B"], "name": "Hole"}),
+                    );
+                }
+                // the flat back: the block stands on the parting plane
+                "half bore in a flat back" => {
+                    block(&mut s, 0.0);
+                    hole(&mut s, 5.0, 80.0);
+                }
+                "ball-shaped dent" => {
+                    block(&mut s, -10.0);
+                    run(&mut s, "solid.sphere", json!({"center": [30, 0, 0], "radius": 6, "operation": "cut", "targets": ["B"], "name": "Hole"}));
+                }
+                _ => {
+                    run(
+                        &mut s,
+                        "solid.cylinder",
+                        json!({"base": [-30, 0, 0], "axis": [1, 0, 0], "radius": 10, "height": 60, "body_name": "B", "name": "Tube"}),
+                    );
+                    hole(&mut s, 6.0, 80.0);
+                }
+            }
+            let r = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": "2 deg", "method": method, "split": split}));
+            let Some(want) = want else {
+                let e = r.expect_err("refused, as 0.69.0 refuses it").to_string();
+                assert!(e.contains("can't close the drafted walls") && e.contains("Try Shrink"), "{case}, {method}: {e}");
+                continue;
+            };
+            let r = r.unwrap_or_else(|e| panic!("{case}, {method}, split {split}: {e}"));
+            assert!(r["note"].as_str().is_some_and(|n| n.contains("Hole may need a core:")), "{case}, {method}, split {split}: {r}");
+            let (v, ..) = measure(&mut s);
+            assert!((v - want).abs() < 1e-6 * want, "{case}, {method}, split {split}: {v} against 0.69.0's {want}");
+        }
+    }
+}
+
+/// `parting-draft-bore-through-axis-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI:
+/// bherbruck's block (review of #32671, 12-23), 60 × 40 × 30 with a Ø16 bore along X, Parting
+/// Draft on XY at 2° with Enlarge, the bore cut through its axis left as drawn: 61,355.735 mm³.
+/// Opened now, it rebuilds the same, with no feature failing and nothing said to come out
+/// differently, and the draft says the bore may need a core.
+#[test]
+fn a_bore_parted_through_its_axis_saved_by_0_69_0_opens_and_builds_the_same() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/parting-draft-bore-through-axis-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let want = bored_block_volume(60.0, 40.0, 15.0, 8.0, 2.0, true);
+    let (saved, ..) = measure(&mut opened);
+    assert!((saved - want).abs() < 1e-6 * want, "as 0.69.0 saved it: {saved} against {want}");
+    let before = opened.model.recomputed;
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(opened.model.recomputed > before, "the saved design must rebuild");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!(opened.model.results.iter().all(|res| res.error.is_none()), "{:?}", opened.model.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+    let note = opened.model.results.iter().find_map(solidcraft_doc::FeatureResult::parting_draft_note).unwrap_or_default();
+    assert!(note.starts_with("Bore may need a core:"), "{note}");
+    let (rebuilt, ..) = measure(&mut opened);
+    assert!((rebuilt - want).abs() < 1e-6 * want, "rebuilt: {rebuilt} against {want}");
 }
 
 /// #35612 (QA, 12-21): a slot (centres ±10, width 20) extruded 15 mm with a 3° taper, parted on

@@ -7025,6 +7025,11 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
     } else {
         ui.data_mut(|m| m.remove::<&'static str>(note_shown_id));
     }
+    // A Parting Draft that left holes or inside rounds as drawn through their axis builds, and
+    // says which features may need a core.
+    if let Some(note) = parting_draft_core_note(app, d) {
+        render_region(ui, [Field::content("may_need_core", Content::Note(&note))]);
+    }
     if let Some(error) = d.error.as_ref().or(app.preview.error.as_ref()).cloned() {
         // "Select the curves to offset first" is not a failure: nothing is picked yet. The header hint
         // and the disabled OK already say so, so it is not drawn as a red error with an issue button.
@@ -7382,6 +7387,18 @@ pub(crate) fn refused_face_now(app: &SolveApp, body: &str, face: usize, name: &s
         return Some(face);
     }
     names.iter().position(|n| n == name)
+}
+
+/// What a Parting Draft dialog says while its preview builds with holes or inside rounds left as
+/// drawn through their axis: "Bore may need a core: …", the features its preview names in
+/// History order. `None` for another dialog, a preview refused or not built, or none left so.
+pub(crate) fn parting_draft_core_note(app: &SolveApp, d: &Dialog) -> Option<String> {
+    if !matches!(d.kind, Kind::PartingDraft { .. }) || d.error.is_some() || app.preview.error.is_some() {
+        return None;
+    }
+    let cores: Vec<String> =
+        app.preview.report.as_ref()?.get("may_need_core")?.as_array()?.iter().filter_map(|f| f.as_str().map(str::to_string)).collect();
+    (!cores.is_empty()).then(|| tr!("parting_draft.may_need_core", features = &refused_feature_list(&cores)).to_string())
 }
 
 /// The faces behind `error`, when it is the preview's refusal of faces: one row per face, named
