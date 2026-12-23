@@ -92,6 +92,18 @@
 //! They are the same split, read by the edge's ruling and the two surfaces' definitions
 //! ([`ruling_split`]).
 //!
+//! A rim need not be a parallel. A plane that leans across a cone's or cylinder's side cuts it
+//! in one closed edge, nearer the other rim at one azimuth and farther at the opposite one: a
+//! drill that breaks out through a drafted wall. The seam runs between the two rims, and where
+//! it is near the nearest azimuth it is short. The offsets of its two ends then pass each other
+//! (a hole r 1.6383 widening 5° a side from z = -4.445, out through a wall leaning 15°, the
+//! seam at the nearest azimuth: the ends meet at a wall of 0.8135), and the seam's offset
+//! closes to nothing (`EdgeVanishes`) though the two rims' offsets still bound the face
+//! elsewhere (#36539). A seam that ends at the farthest azimuth is refused as well: the merge
+//! then relates the rim's two halves to each other. [`Clearance::SlantedRims`] keeps the seam
+//! clear of both ([`nearest_on_a_slanted_rim`]), so with one such rim it runs a quarter turn
+//! from either.
+//!
 //! A sphere's poles are its parameterisation too, as its seam is. A ball standing on a block's
 //! side, its centre on the side and its axis along it, has both poles on the rim where the two
 //! meet: the rim's loop runs through a vertex at each pole, the offset's rim passes beside the
@@ -105,8 +117,8 @@
 //!
 //! The shell tries [`Clearance::Features`] after [`Clearance::Holes`] and, if still
 //! refused, [`Clearance::TorusRims`] on the same working copy, then [`Clearance::SpherePoles`]
-//! on a fresh one (`shell_brep_simple_reporting`, `offset_executive/p2.rs`). Features runs the
-//! half ball's seam across its face, pole to pole, which leaves two faces without the rim's
+//! and [`Clearance::SlantedRims`], each on a fresh one (`shell_brep_simple_reporting`,
+//! `offset_executive/p2.rs`). Features runs the half ball's seam across its face, pole to pole, which leaves two faces without the rim's
 //! axis to place the sphere about. The poles stay on the rim, and the shell of a half-ball
 //! dimple made so can fail the check once its trims are made again from its record, so that
 //! shell stands only where the one with the sphere placed is refused. A seam turned
@@ -133,6 +145,7 @@ use crate::math::{Point3, Vec3, PI};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::edge::closest_point;
+use crate::surface::implicit::{AnalyticSupport, Implicit};
 use crate::surface::sphere::Sphere;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::torus::Torus;
@@ -246,11 +259,17 @@ pub(crate) enum Clearance {
     /// faces' seams are turned as with [`Clearance::Features`], and [`SeamsCleared::features`]
     /// counts the spheres only.
     SpherePoles,
+    /// The rims of a cone's or cylinder's band that a leaning plane cuts
+    /// ([`nearest_on_a_slanted_rim`]), with the holes and features of the same face. Where
+    /// one is, the other faces' seams are turned as with [`Clearance::Features`], and
+    /// [`SeamsCleared::features`] counts the bands with such a rim only.
+    SlantedRims,
 }
 
 /// Turn cone and cylinder seams clear of holes and rim features, and ring-torus meridians
-/// clear of rim features, or a sphere's poles off its rims. Join cone and cylinder seam splits on faces outside `open` first
-/// (module docs). Return the turns made on `b` for [`seams_back`], together with the cause
+/// clear of rim features, a sphere's poles off its rims, or a band's seam clear of where a
+/// slanted rim is nearest and farthest. Join cone and cylinder seam splits on faces outside
+/// `open` first (module docs). Return the turns made on `b` for [`seams_back`], together with the cause
 /// of each failed placement, turn or join.
 ///
 /// # Errors
@@ -268,7 +287,7 @@ pub(crate) fn seams_clear_of_loops(
         join_seam_splits(k, b, open, &mut out)?;
     }
     let placed = turn_faces(k, b, clearance, &[], &mut out)?;
-    if clearance == Clearance::SpherePoles && !placed.is_empty() {
+    if matches!(clearance, Clearance::SpherePoles | Clearance::SlantedRims) && !placed.is_empty() {
         join_seam_splits(k, b, open, &mut out)?;
         turn_faces(k, b, Clearance::Features, &placed, &mut out)?;
         out.features = placed.len();
@@ -558,6 +577,7 @@ fn placement_with(
     let mut seam: Option<EdgeId> = None;
     let mut windows: Vec<(f64, f64)> = Vec::new();
     let mut rim = Rim::Whole;
+    let mut slanted = false;
     let mut loop_edges: Vec<(Vec<EdgeId>, Vec<EdgeId>)> = Vec::new();
     for lu in b.faceuse(fu)?.loopuses.clone() {
         let mut edges: Vec<EdgeId> = Vec::new();
@@ -597,7 +617,9 @@ fn placement_with(
                 // turn or more (a ball through more than half a pin's side)
                 match covered(k, b, &position, &edges)? {
                     Ok(w) => windows.push(w),
-                    Err(Leave::LoopSpansHalfTurn) if clearance == Clearance::Features => {
+                    Err(Leave::LoopSpansHalfTurn)
+                        if matches!(clearance, Clearance::Features | Clearance::SlantedRims) =>
+                    {
                         for &e in &edges {
                             match covered_in_pieces(k, b, &position, e)? {
                                 Ok(w) => windows.extend(w),
@@ -633,6 +655,13 @@ fn placement_with(
                     return leave(Leave::NotABand);
                 };
                 if s == z {
+                    if clearance == Clearance::SlantedRims {
+                        if let Some(a) = nearest_on_a_slanted_rim(k, b, &position, f, e)? {
+                            windows.extend([(a, 0.0), ((a + PI).rem_euclid(TURN), 0.0)]);
+                            rim = Rim::Broken;
+                            slanted = true;
+                        }
+                    }
                     continue;
                 }
                 if clearance == Clearance::Holes {
@@ -747,7 +776,10 @@ fn placement_with(
     } else {
         return leave(Leave::NotABand);
     };
-    if windows.is_empty() || (matches!(clearance, Clearance::TorusRims(_)) && rim == Rim::Whole) {
+    if windows.is_empty()
+        || (matches!(clearance, Clearance::TorusRims(_)) && rim == Rim::Whole)
+        || (clearance == Clearance::SlantedRims && !slanted)
+    {
         return leave(Leave::NoHole);
     }
     let Some(gap) = widest_gap(&mut windows) else {
@@ -1041,6 +1073,53 @@ fn on_a_parallel(
     ))
 }
 
+/// The azimuth about `position`'s axis of the points where closed edge `e`, a rim of face `f`
+/// on a cone or cylinder about that axis, is nearest one end of the axis or farthest from it,
+/// where the face across `e` is a plane that leans to the axis; the other is half a turn round.
+/// `None` where `e` has no single face across it, that face is no plane, or the plane is
+/// square to the axis (within the kernel's angular tolerance: the rim is a parallel).
+///
+/// At azimuth φ the side is r = c + t h, h the height along the axis, and the plane
+/// n · x = m there reads r |d| cos(φ - φ₀) + h (n · a) = m, d the part of n square to the axis a
+/// and φ₀ its azimuth. So h is a function of cos(φ - φ₀) alone, and its extremes are at
+/// φ₀ and φ₀ + π, where the cosine's are.
+///
+/// # Errors
+///
+/// Those of the edge's faces.
+fn nearest_on_a_slanted_rim(
+    k: &Kernel,
+    b: &Brep,
+    position: &Axis2Placement,
+    f: FaceId,
+    e: EdgeId,
+) -> Result<Option<f64>> {
+    let across: Vec<FaceId> = edge::faces(b, e, None)?
+        .into_iter()
+        .filter(|&g| g != f)
+        .collect();
+    let [across] = across.as_slice() else {
+        return Ok(None);
+    };
+    let Some(support) = b
+        .face(*across)?
+        .surface
+        .as_ref()
+        .and_then(AnalyticSupport::of)
+    else {
+        return Ok(None);
+    };
+    let Implicit::Plane { normal, .. } = support.implicit() else {
+        return Ok(None);
+    };
+    let axis = position.z_axis();
+    let lean = normal - axis * normal.dot(axis);
+    if lean.length() <= det::sin(k.tolerances.ang_tol_deg.to_radians()) {
+        return Ok(None);
+    }
+    Ok(angle_about(position, position.origin() + lean))
+}
+
 /// The deepest halving [`covered_in_pieces`] makes of an edge: 2^6 pieces.
 const PIECES_DEPTH: u32 = 6;
 
@@ -1301,6 +1380,55 @@ mod tests {
         let not_restored = seams_back(&mut k, &mut part, &cleared.turned).unwrap();
         assert!(not_restored.is_empty(), "{not_restored:?}");
         assert!(on_cone(&part, cyl_face, &input));
+    }
+
+    /// #36539: a drum r 5 about Z, its seam at +X, cut off by the plane z = 20 - x / 2, which
+    /// leans along X: its side's upper rim is lowest at +X and highest at -X. The side has no
+    /// hole and no feature, so the seam stayed at +X, where the side is shortest. Kept clear of
+    /// both, it runs a quarter turn from them, along Y, and is put back after. A drum with
+    /// parallel rims is left.
+    #[test]
+    fn a_seam_is_turned_a_quarter_turn_from_where_a_slanted_rim_is_nearest() {
+        use crate::primitive::api_primitives::create_box;
+
+        let mut k = Kernel::default();
+        let drum = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 5.0, 30.0).unwrap();
+        let mut plain = drum.clone_standing_for_self().unwrap();
+        let mut cutter =
+            create_box(&mut k, Point3::new(-50.0, -50.0, 20.0), 100.0, 100.0, 50.0).unwrap();
+        let lean = crate::math::det::atan2(0.5, 1.0).to_degrees();
+        let turned = Some(TransformObject::Brep(&mut cutter));
+        let y = Vec3::new(0.0, 1.0, 0.0);
+        api_rotate(&mut k, turned, Point3::new(0.0, 0.0, 20.0), y, lean).unwrap();
+        let mut part = boolean_difference(&mut k, drum, cutter).unwrap();
+        part.refresh_cached_topology();
+        let side = bp1::faces(&part, None)
+            .unwrap()
+            .into_iter()
+            .find(|&f| on_cylinder(&part, f, 5.0))
+            .unwrap();
+        let input = part.face(side).unwrap().surface.clone().unwrap();
+
+        let features = seams_clear_of_loops(&mut k, &mut part, &[], Clearance::Features).unwrap();
+        assert!(features.turned.is_empty());
+        let slanted = Clearance::SlantedRims;
+        let cleared = seams_clear_of_loops(&mut k, &mut part, &[], slanted).unwrap();
+        assert!(cleared.not_cleared.is_empty(), "{:?}", cleared.not_cleared);
+        assert_eq!((cleared.features, cleared.turned.len()), (1, 1));
+        let Some(SurfaceKind::Cone(turned)) =
+            part.face(side).unwrap().surface.as_ref().map(Surface::kind)
+        else {
+            panic!("a cylinder still");
+        };
+        let x = turned.rev().position().x_axis();
+        assert!(x.x.abs() < 1e-9, "the seam runs along Y: {x:?}");
+
+        let not_restored = seams_back(&mut k, &mut part, &cleared.turned).unwrap();
+        assert!(not_restored.is_empty(), "{not_restored:?}");
+        assert!(on_cone(&part, side, &input));
+
+        let left = seams_clear_of_loops(&mut k, &mut plain, &[], slanted).unwrap();
+        assert_eq!((left.features, left.turned.len()), (0, 0));
     }
 
     /// A block with a ball's half standing on its side (solidcraft#31454): the ball's poles are
