@@ -103,6 +103,10 @@ pub(crate) fn mirror(s: &mut Session, p: &Value, cmd: &str, frame: u64) -> Resul
     };
     let st = s.model.state();
     let world = occurrence_mirror::world_plane(&s.doc, Some(&st), &plane, frame).map_err(|e| bad(cmd, e.to_string()))?;
+    // What each source hides, its mirror image hides (#37526).
+    let source_view = s.visibility.clone();
+    let names =
+        if source_view.hidden_bodies.is_empty() && source_view.hidden_folders.is_empty() { Default::default() } else { s.placed_body_names() };
     let mut mirrored = Vec::new();
     for source in sources {
         let Some(src) = s.doc.occurrences.iter().find(|o| o.id == source).cloned() else { continue };
@@ -174,6 +178,27 @@ pub(crate) fn mirror(s: &mut Session, p: &Value, cmd: &str, frame: u64) -> Resul
     s.refresh();
     if let Some(e) = mirrored.iter().filter_map(|m| m.feature).find_map(|f| s.model.result(f).and_then(|r| r.error.clone())) {
         return Err(EngineError::Other(e));
+    }
+    for m in &mirrored {
+        let at = |id: u64| s.doc.occurrences.iter().find(|o| o.id == id).map(|o| [s.doc.first_path(o.parent), vec![id]].concat());
+        let (Some(from), Some(to)) = (at(m.source), at(m.occurrence)) else { continue };
+        let Some(feature) = m.feature else {
+            s.hide_copied_bodies(&names, &source_view.hidden_bodies, (&from, &to), |b| Some(b.to_string()), Some);
+            s.hide_copied_placements(&source_view, (&from, &to), Some, true);
+            continue;
+        };
+        // An opposite-hand part holds the source's bodies, mirrored, and nothing else.
+        let Some(FeatureKind::Mirror { bodies, .. }) = s.doc.feature(feature).map(|f| f.kind.clone()) else { continue };
+        let made: Vec<String> = s.model.state().bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.clone()).collect();
+        let copy = |body: &str| bodies.iter().position(|b| b.0 == body).filter(|_| made.len() == bodies.len()).and_then(|k| made.get(k).cloned());
+        let mut hidden = source_view.hidden_bodies.clone();
+        hidden.extend(s.hidden_in_groups(&names, &from).bodies);
+        s.hide_copied_bodies(&names, &hidden, (&from, &to), copy, Some);
+        let folder = |path: &[u64]| format!("{}/bodies", Session::folder_scope(path));
+        if source_view.hidden_folders.contains(&folder(&from)) {
+            s.visibility.hidden_folders.push(folder(&to));
+            s.refresh_display();
+        }
     }
     let reply = MirrorComponentsResult { occurrences: mirrored.iter().map(|m| m.occurrence).collect(), mirrored, param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
