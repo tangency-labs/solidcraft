@@ -3999,6 +3999,39 @@ fn copies_of_a_join_that_merged_its_targets_join_the_merged_body() {
     }
 }
 
+/// A separate rib is not a support for its own seed. Markers use its fitted height,
+/// and skipped placements reserve their numbers even for a newly fitted copy.
+#[test]
+fn new_body_rib_pattern_reconstructs_the_seed_and_names_its_copies() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":50,"height":3,"corner":[0,0,0],"body_name":"Base"}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","offset":15,"name":"R"}));
+    run(&mut s, "sketch.line", json!({"points":[[5,5],[35,5]],"ids":["a"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.rib",
+        json!({"sketch":"R","curves":["a"],"direction":"normal","thickness":2,
+        "operation":"new","name":"Rib","body_name":"Divider"}),
+    );
+    let command = "solid.pattern.rectangular";
+    // Measure from the seed at y = 5 to 15 short of the plate's far edge at y = 50.
+    let mut params = json!({"features":["Rib"],"dir1":[0,1,0],"reference1":{"edge":[20,50,3]},"offset1":15,"count1":4,
+        "body_name_template":"Wall {i}","body_name_start":7});
+    let markers = s.pattern_markers(command, &params).unwrap();
+    assert_eq!(markers.len(), 3);
+    for (marker, y) in markers.iter().zip([15.0, 25.0, 35.0]) {
+        assert!((marker.positions[0].y - y).abs() < 1e-6);
+        assert!((marker.positions[0].z - 9.0).abs() < 1e-6);
+    }
+    params["skip_members"] = json!([markers[1].member]);
+    run(&mut s, command, params);
+    assert_eq!(body_names(&s), ["Base", "Divider", "Wall 7", "Wall 9"]);
+    for name in ["Divider", "Wall 7", "Wall 9"] {
+        assert!(rel(body_volume(&mut s, name), 30.0 * 2.0 * 12.0) < 1e-8);
+    }
+}
+
 /// #4593: a rib is the source of a pattern or mirror. Each copy is built again where it is, its
 /// walls run until they meet the body there. An 80 × 80 × 5 plate with a 16 × 16 × 30 boss in the
 /// middle; the rib's triangle (8, 5)-(8, 25)-(30, 5) in the XZ plane, 4 thick, is 880 mm³.

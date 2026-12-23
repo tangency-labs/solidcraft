@@ -3,7 +3,7 @@
 //! [`super::p1::fix_boundary_curves`] (not upstream).
 //!
 //! Upstream: `sm_FixBoundaryCurves` (`source/SMLib/src/SmSurfaceDropLib.cpp`), which this
-//! replaces where the surface is a B-spline or an offset of one.
+//! replaces where the surface is a B-spline, a surface of extrusion, or an offset of one.
 //!
 //! | Rust                            | Upstream               |
 //! |---------------------------------|------------------------|
@@ -89,8 +89,9 @@
 //! [`super::p2::add_to_curve_bounded`]) moves the span before the polygon is fixed up
 //! here, and its move is not part of the bound.
 //!
-//! Deviations: not upstream (above). Used for B-spline surfaces and offsets of them;
-//! other nonprocedural surfaces keep upstream's [`super::p1::fix_boundary_curves`].
+//! Deviations: not upstream (above). Used for B-spline surfaces, surfaces of extrusion,
+//! and offsets of them; other nonprocedural surfaces keep upstream's
+//! [`super::p1::fix_boundary_curves`].
 
 use crate::blend::fillet_section::interval::{round_down, round_up, Ivl};
 use crate::blend::fillet_section::series::V3;
@@ -249,13 +250,13 @@ fn plus(a: IV3, b: IV3) -> IV3 {
 
 impl MoveBound {
     /// The bound of a surface evaluated directly from a B-spline net (`BSpline`, `Sphere`,
-    /// `Torus`, `SurfOfRevolution`, `SurfOfExtrusion`), or of an offset of a B-spline (its
-    /// own parameters are its net's); `None` for any other kind, a net that does not agree,
-    /// or a surface (or an offset's base) that carries a procedural definition: the kernel
-    /// evaluates that exactly, not its net, so a bound on the net would not hold for it (as
-    /// `offset_executive::face` guards). The procedural drop preserves its traced jets with
-    /// a whole-polygon domain proof; other surfaces without a bound keep the unbounded
-    /// boundary fix-up.
+    /// `Torus`, `SurfOfRevolution`, `SurfOfExtrusion`), or of an offset of a B-spline or
+    /// surface of extrusion (its own parameters are its net's); `None` for any other kind,
+    /// a net that does not agree, or a surface (or an offset's base) that carries a
+    /// procedural definition: the kernel evaluates that exactly, not its net, so a bound on
+    /// the net would not hold for it (as `offset_executive::face` guards). The procedural
+    /// drop preserves its traced jets with a whole-polygon domain proof; other surfaces
+    /// without a bound keep the unbounded boundary fix-up.
     #[must_use]
     pub fn of(k: &Kernel, surface: &Surface, budget: f64) -> Option<Self> {
         if surface.procedural_definition().is_some() {
@@ -272,6 +273,14 @@ impl MoveBound {
                 exact: None,
             })
         };
+        let offset_base_net = |s: &Surface| match s.kind() {
+            SurfaceKind::BSpline(b) => Nurbs::of(b).ok(),
+            SurfaceKind::SurfOfExtrusion(_) => s
+                .extrusion_base_with_nurb(k)
+                .ok()
+                .and_then(|b| Nurbs::of(&b).ok()),
+            _ => None,
+        };
         match surface.kind() {
             SurfaceKind::BSpline(b) => plain(b),
             SurfaceKind::Sphere(_) | SurfaceKind::Torus(_) | SurfaceKind::SurfOfRevolution(_) => {
@@ -285,13 +294,10 @@ impl MoveBound {
                 if o.base_surface().procedural_definition().is_some() {
                     return None;
                 }
-                let SurfaceKind::BSpline(b) = o.base_surface().kind() else {
-                    return None;
-                };
                 let d = o.offset_distance();
                 let domain = o.base_surface().natural_uv_domain_with_nurb(k).ok()?;
                 (d.is_finite())
-                    .then(|| Nurbs::of(b).ok())
+                    .then(|| offset_base_net(o.base_surface()))
                     .flatten()
                     .map(|net| Self {
                         net,
@@ -2116,6 +2122,65 @@ mod tests {
                 "side {side}: non-monotone turn still flattens"
             );
         }
+    }
+
+    /// A surface of extrusion (and an offset of one) evaluates on its exact NURB net, so
+    /// [`MoveBound::of`] bounds its boundary fix-ups and protects oblique crossings inside
+    /// the tolerance band on uneven domains (tangency-labs/solidcraft#32149).
+    #[test]
+    fn a_surface_of_extrusion_and_its_offset_have_certified_bounds() {
+        use crate::curve::curve::Curve;
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::geom::vector3d::Vec3;
+        use crate::nurbs::b_spline_curve::{BSplineCurve, NurbCircleParam};
+        use crate::surface::offset_surface::OffsetSurface;
+        use crate::surface::surf_of_extrusion::SurfOfExtrusion;
+
+        let k = Kernel::default();
+        let frame = Axis2Placement::new(Point3::ZERO, Vec3::X, Vec3::Y);
+        let arc = BSplineCurve::create_circle_segment(
+            3,
+            &frame,
+            8.0,
+            0.0,
+            90.0,
+            NurbCircleParam::Quadratic,
+        )
+        .expect("quarter arc");
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 150.0);
+        let mut extrusion =
+            SurfOfExtrusion::new(&k, Curve::from(arc), Point3::ZERO, Vec3::Z, domain, false)
+                .expect("extrusion");
+        extrusion.make_nurb(&k).expect("nurb");
+        let surface = Surface::from(extrusion);
+        let dom = surface.natural_uv_domain_with_nurb(&k).expect("domain");
+
+        let b = MoveBound::of(&k, &surface, 1e-3).expect("extrusion bound");
+        let off =
+            Surface::from(OffsetSurface::new(&k, -1.0, surface.clone(), false, 0).expect("offset"));
+        assert!(MoveBound::of(&k, &off, 1e-3).is_some());
+
+        // Short monotone crossing inside the u_min tolerance band (u in [0, 1], v in [0, 150],
+        // so L_u ~ 12.6 vs L_v = 1 -> uv_tol_v / uv_tol_u ~ 6.8 >= UNEVEN_SURFACE_RATIO):
+        // bounded fix-up must keep the crossing instead of flattening it into a cusp.
+        let tol_u = 1e-5 / (12.6 + 1.0);
+        let tol_v = 1e-5 / 2.0;
+        let u0 = dom.min().x;
+        let v_mid = 0.5 * (dom.min().y + dom.max().y);
+        let mut p = vec![
+            Point3::new(u0 + 0.01, v_mid - 1.0, 0.0),
+            Point3::new(u0 + 0.005, v_mid - 0.5, 0.0),
+            Point3::new(u0 + 4e-7, v_mid - 1e-4, 0.0),
+            Point3::new(u0 + 2e-7, v_mid, 0.0),
+            Point3::new(u0, v_mid + 1e-4, 0.0),
+            Point3::new(u0, v_mid + 0.5, 0.0),
+            Point3::new(u0, v_mid + 1.0, 0.0),
+        ];
+        let traced = p.clone();
+        let _ = fix_boundary_curves_bounded(&k, &mut p, &[0.0, 1.0, 2.0], &dom, tol_u, tol_v, &b)
+            .expect("bounded fix");
+        assert_eq!(p, traced, "extrusion crossing must not flatten into a cusp");
+        assert!(!b.refused());
     }
 
     /// #32903: analytic surfaces evaluated directly from their B-spline net (`Sphere`, `Torus`,
