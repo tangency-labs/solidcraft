@@ -445,7 +445,7 @@ pub struct WeldSettings {
     pub tolerances: BTreeMap<String, f64>,
     /// The expressions fields were given that name a parameter (#24180 W35), by field: `size.<key>`,
     /// `spans.length_mm`, `spans.pitch_mm`, `density`, `overlap`, `root_gap`, `root_face`,
-    /// `root_radius` or `pass_height`. The field holds what its expression came to when last
+    /// `root_radius` or `pass_height`, and `other_side.size.<key>` for the other side's own weld. The field holds what its expression came to when last
     /// evaluated, and follows the parameters it names
     /// ([`WeldSettings::followed`]). Left out of the file when empty.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -540,8 +540,18 @@ pub struct WeldSettings {
 }
 /// The fields of [`WeldSettings`] other than sizes that keep an expression (#24180 W35); a size
 /// keeps one as `size.<key>`.
-pub const EXPRESSED: [&str; 9] =
-    ["size.<key>", "spans.length_mm", "spans.pitch_mm", "density", "overlap", "root_gap", "root_face", "root_radius", "pass_height"];
+pub const EXPRESSED: [&str; 10] = [
+    "size.<key>",
+    "other_side.size.<key>",
+    "spans.length_mm",
+    "spans.pitch_mm",
+    "density",
+    "overlap",
+    "root_gap",
+    "root_face",
+    "root_radius",
+    "pass_height",
+];
 /// The longest expression a weld keeps, in bytes.
 pub const MAX_EXPRESSION_LEN: usize = 1000;
 
@@ -559,6 +569,8 @@ pub enum ExpressedKind {
 /// everything else a length. `None` for a field that keeps no expression.
 fn expressed_kind(field: &str) -> Option<ExpressedKind> {
     use ExpressedKind::{Length, Number};
+    // the other side's own weld keeps its sizes' alone
+    let field = field.strip_prefix("other_side.").filter(|f| f.starts_with("size.")).unwrap_or(field);
     match field.split_once('.') {
         Some(("size", "n")) => Some(Number),
         Some(("size", key)) => SIZE_KEYS.contains(&key).then_some(Length),
@@ -1199,6 +1211,7 @@ impl WeldSettings {
             let value = eval(text, expressed_kind(field).ok_or_else(missing)?).map_err(|why| format!("its {field}, {text}, has no value: {why}"))?;
             let slot = match field.split_once('.') {
                 Some(("size", key)) => next.size.get_mut(key),
+                Some(("other_side", key)) => key.strip_prefix("size.").and_then(|key| next.other_side.as_mut()?.size.get_mut(key)),
                 Some(("spans", "length_mm")) => next.spans.as_mut().map(|s| &mut s.length_mm),
                 Some(("spans", "pitch_mm")) => next.spans.as_mut().map(|s| &mut s.pitch_mm),
                 None if field == "density" => next.density.as_mut(),

@@ -198,13 +198,14 @@ fn keep(expressions: &mut serde_json::Map<String, Value>, field: String, expr: &
 
 /// The sizes of the weld `raw` (weld.create's parameters, or its `other_side`) evaluated, and its
 /// face: omitted sizes are just its type's basic fields, never the fillet default.
-/// `expressions` keeps those that name a parameter.
+/// `expressions` keeps those that name a parameter, each under `prefix` and `size.<key>`.
 fn sized(
     s: &Session,
     cmd: &str,
     raw: &mut serde_json::Map<String, Value>,
     tack_mode: Option<&str>,
-    mut expressions: Option<&mut serde_json::Map<String, Value>>,
+    expressions: &mut serde_json::Map<String, Value>,
+    prefix: &str,
 ) -> Result<()> {
     // the defaults in millimetres whatever the design's unit (a bare size is in the design's)
     if !raw.contains_key("size") {
@@ -240,9 +241,7 @@ fn sized(
             let expr = req_expr(cmd, size, key)?;
             let value = if key == "n" { s.doc.eval(&expr, Kind::Unitless).map_err(|e| bad(cmd, e.to_string()))? } else { length(s, cmd, &expr)? };
             evaluated.insert(key.clone(), serde_json::json!(value));
-            if let Some(expressions) = expressions.as_deref_mut() {
-                keep(expressions, format!("size.{key}"), &expr);
-            }
+            keep(expressions, format!("{prefix}size.{key}"), &expr);
         }
         raw.insert("size".into(), Value::Object(evaluated));
     }
@@ -642,12 +641,12 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
         }
     }
     let tack_mode = raw.get("tack_mode").and_then(Value::as_str).map(str::to_owned);
-    sized(s, cmd, &mut raw, tack_mode.as_deref(), Some(&mut expressions))?;
+    sized(s, cmd, &mut raw, tack_mode.as_deref(), &mut expressions, "")?;
     // the other side's own weld: its sizes and face the same way (the tack mode is the weld's)
     if let Some(other) = raw.get_mut("other_side") {
         let other = other.as_object_mut().ok_or_else(|| bad(cmd, "other_side must be an object"))?;
         other.retain(|_, v| !v.is_null());
-        sized(s, cmd, other, tack_mode.as_deref(), None)?;
+        sized(s, cmd, other, tack_mode.as_deref(), &mut expressions, "other_side.")?;
     }
     // spans' keys say millimetres: a bare number there is mm in any design (a unit may be typed)
     if let Some(spans) = raw.get_mut("spans") {
@@ -931,23 +930,32 @@ fn by_leg(s: &Session, settings: &mut WeldSettings) -> std::result::Result<(), S
     let state = s.world_state().map_err(|e| e.to_string())?;
     let parts: Vec<(&str, &solidcraft_kernel::Body)> = state.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
     let throat = settings.size.get("a").copied();
+    let other_throat = settings.other_side.as_ref().and_then(|o| o.size.get("a").copied());
     solidcraft_doc::weld_build::size_by_leg(settings, &parts).map_err(|why| s.weld_text(&why))?;
-    leg_expression(settings, throat);
+    leg_expression(&mut settings.expressions, &settings.size, "", throat);
+    if let Some(other) = &settings.other_side {
+        leg_expression(&mut settings.expressions, &other.size, "other_side.", other_throat);
+    }
     Ok(())
 }
 /// The expression of a throat that became a leg is the leg's now (#24180 W35 and W42): the throat's
 /// times what the leg is to it, so the weld goes on following its parameters. (Only a concave face
 /// of a set depth changes that ratio with the size.) One too long to keep is left out: the weld then
-/// stays at its leg.
-fn leg_expression(settings: &mut WeldSettings, throat: Option<f64>) {
-    if settings.size.contains_key("a") {
+/// stays at its leg. `size` and `prefix` are the side's.
+fn leg_expression(
+    expressions: &mut std::collections::BTreeMap<String, String>,
+    size: &std::collections::BTreeMap<String, f64>,
+    prefix: &str,
+    throat: Option<f64>,
+) {
+    if size.contains_key("a") {
         return;
     }
-    let Some(text) = settings.expressions.remove("size.a") else { return };
-    let (Some(leg), Some(throat)) = (settings.size.get("z"), throat) else { return };
+    let Some(text) = expressions.remove(&format!("{prefix}size.a")) else { return };
+    let (Some(leg), Some(throat)) = (size.get("z"), throat) else { return };
     let text = format!("({text}) * {}", leg / throat);
     if throat > 0.0 && text.len() <= solidcraft_doc::weld::MAX_EXPRESSION_LEN {
-        settings.expressions.insert("size.z".into(), text);
+        expressions.insert(format!("{prefix}size.z"), text);
     }
 }
 /// The first weld of `welds` whose symbol has no callout under the standard `name`, in words:
@@ -1037,7 +1045,17 @@ impl Session {
                     }
                 };
                 let built = record.symbol.is_some() && record.symbol == record.settings.symbol().ok();
-                let symbol = if built { settings.symbol().ok() } else { record.symbol.clone() };
+                let symbol = match settings.symbol() {
+                    Ok(symbol) if built => Some(symbol),
+                    // Sizes no symbol can be made from are not taken either: the weld would lose
+                    // its symbol for good.
+                    Err(why) if built => {
+                        refused
+                            .insert(record.id, format!("it cannot take its parameters' values and keeps its last ones: no symbol shows them: {why}"));
+                        return None;
+                    }
+                    _ => record.symbol.clone(),
+                };
                 Some((index, settings, symbol))
             })
             .collect();

@@ -236,6 +236,53 @@ mod weld_tests {
         s.execute("weld.create", &plain).unwrap();
         assert!(s.doc.welds[2].settings.expressions.is_empty());
     }
+    /// #24180 W35: a value no symbol can be made from (a throat over its penetration depth) is not
+    /// taken: the weld says so, keeps its symbol, and follows again from a value it can take.
+    #[test]
+    fn a_weld_keeps_its_symbol_when_a_parameters_value_does_not_suit_it() {
+        let mut s = Session::default();
+        s.execute("parameters.add", &json!({"name": "plate", "expression": "10 mm"})).unwrap();
+        let weld = crate::tests::tee_weld(&mut s, 0, json!({"size": {"a": "plate * 0.3", "s": 5}}));
+        s.execute("weld.create", &weld).unwrap();
+        let (id, first) = (s.doc.welds[0].id, s.doc.welds[0].clone());
+        assert!(first.symbol.is_some());
+        s.execute("parameters.change", &json!({"name": "plate", "expression": "20 mm"})).unwrap();
+        assert_eq!(s.doc.welds[0], first, "kept as it was");
+        assert!(s.weld_not_following(id).is_some());
+        for (plate, throat) in [(10.0, 3.0), (15.0, 4.5)] {
+            s.execute("parameters.change", &json!({"name": "plate", "expression": format!("{plate} mm")})).unwrap();
+            let now = &s.doc.welds[0];
+            assert_eq!(s.weld_not_following(id), None);
+            assert!((now.settings.size["a"] - throat).abs() < 1e-9, "{:?}", now.settings.size);
+            assert!(now.symbol.is_some() && now.symbol == now.settings.symbol().ok(), "{plate}: {:?}", now.symbol);
+        }
+    }
+    /// #24180 W35: the other side's own weld follows its expressions too, by its throat in an ISO
+    /// design and by the leg made of it in an AWS one, and a parameter it names is not deleted.
+    #[test]
+    fn the_other_sides_own_weld_follows_its_parameter() {
+        for aws in [false, true] {
+            let mut s = Session::default();
+            s.execute("parameters.add", &json!({"name": "plate", "expression": "10 mm"})).unwrap();
+            if aws {
+                s.execute("weld.standard", &json!({"standard": "aws_a2_4_2020"})).unwrap();
+            }
+            let extra = json!({"size": {"a": 3}, "both_sides": true, "other_side": {"weld_type": "fillet", "size": {"a": "plate * 0.3"}}});
+            let weld = crate::tests::tee_weld(&mut s, 0, extra);
+            s.execute("weld.create", &weld).unwrap();
+            let (key, ratio) = if aws { ("z", std::f64::consts::SQRT_2) } else { ("a", 1.0) };
+            for (plate, throat) in [(10.0, 3.0), (15.0, 4.5)] {
+                s.execute("parameters.change", &json!({"name": "plate", "expression": format!("{plate} mm")})).unwrap();
+                let now = &s.doc.welds[0].settings;
+                let other = &now.other_side.as_ref().unwrap().size;
+                assert!((other[key] - throat * ratio).abs() < 1e-9, "aws {aws}: {other:?}");
+                assert!((now.size[key] - 3.0 * ratio).abs() < 1e-9, "aws {aws}: the arrow side stays: {:?}", now.size);
+                assert_eq!(s.doc.welds[0].symbol, now.symbol().ok(), "aws {aws}: the symbol follows");
+            }
+            let deleted = s.execute("parameters.delete", &json!({"name": "plate"}));
+            assert!(deleted.as_ref().is_err_and(|e| e.to_string().contains("other_side.size.")), "aws {aws}: {deleted:?}");
+        }
+    }
     /// #24180 W35 with W42: in an AWS design a fillet's throat becomes its leg, and its expression
     /// the leg's, for a new weld and on a switch: the weld goes on following its parameter.
     #[test]
