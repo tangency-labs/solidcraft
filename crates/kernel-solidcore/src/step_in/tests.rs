@@ -3568,6 +3568,147 @@ fn ap242_unreadable_tessellation_warns_with_product_name() {
     }
 }
 
+/// A box of 1 × 2 × 3 file units given as triangles: its four sides as one strip that goes round
+/// them (#781), its bottom as a strip (#782) and its top as a fan (#783), over one list of points.
+/// Each side of a box is two triangles, so the box has 12.
+const BOX_FACES: &str = "#780=COORDINATES_LIST('',8,((0.,0.,0.),(1.,0.,0.),(1.,2.,0.),(0.,2.,0.),(0.,0.,3.),(1.,0.,3.),(1.,2.,3.),(0.,2.,3.)));\n\
+    #781=COMPLEX_TRIANGULATED_FACE('',#780,8,(),$,(),((5,1,6,2,7,3,8,4,5,1)),());\n\
+    #782=COMPLEX_TRIANGULATED_FACE('',#780,4,((0.,0.,-1.)),$,(1,4,2,3),((1,2,3,4)),());\n\
+    #783=COMPLEX_TRIANGULATED_FACE('',#780,8,(),$,(),(),((5,6,7,8)));\n";
+
+/// An AP242 part 'Plate' in the length unit `unit` whose shape is tessellated item #770 (`item`).
+fn tessellated_plate(unit: &str, item: &str) -> String {
+    let mut t =
+        HEAD.replace("AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }", "AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 1 1 4 }");
+    t += "#8=PRODUCT_DEFINITION_CONTEXT('part definition',#9,'design');\n#9=APPLICATION_CONTEXT('');\n";
+    t += &context(20, unit);
+    t += &product(50, "Plate");
+    t += "#760=TESSELLATED_SHAPE_REPRESENTATION('',(#770),#20);\n#761=SHAPE_DEFINITION_REPRESENTATION(#54,#760);\n";
+    t += &format!("#770={item};\n{BOX_FACES}{TAIL}");
+    t
+}
+
+const MILLIMETRES: &str = "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))";
+const INCHES: &str = "(CONVERSION_BASED_UNIT('INCH',#30)LENGTH_UNIT()NAMED_UNIT(*));\n\
+    #30=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#31);\n#31=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))";
+const BOX_SOLID: &str = "TESSELLATED_SOLID('',(#781,#782,#783),$)";
+
+/// #35861: a part given as a tessellated solid, its faces strips and fans of triangles, comes in
+/// as a closed mesh body in the file's unit, with the part's name and its own colour.
+#[test]
+fn ap242_tessellated_solid_of_strips_and_fans_comes_in_as_a_closed_mesh() {
+    let orange = "#71=PRESENTATION_STYLE_ASSIGNMENT((#72));\n#70=STYLED_ITEM('',(#71),#770);\n#72=SURFACE_STYLE_USAGE(.BOTH.,#73);\n\
+        #73=SURFACE_SIDE_STYLE('',(#74));\n#74=SURFACE_STYLE_FILL_AREA(#75);\n#75=FILL_AREA_STYLE('',(#76));\n\
+        #76=FILL_AREA_STYLE_COLOUR('',#77);\n#77=COLOUR_RGB('',1.,0.5,0.);\n";
+    for (unit, mm) in [(MILLIMETRES, 1.0), (INCHES, 25.4)] {
+        let imp = step_import(&tessellated_plate(unit, BOX_SOLID).replace(TAIL, &format!("{orange}{TAIL}"))).unwrap();
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+        assert_eq!(imp.bodies.len(), 1);
+        let part = &imp.bodies[0];
+        assert!(part.body.is_mesh() && part.closed);
+        assert_eq!(part.name, "Plate");
+        assert_eq!(part.color, Some([1.0, 0.5, 0.0]));
+        let m = measure(&part.body).unwrap();
+        assert_eq!(m.faces, 12);
+        // 1 × 2 × 3 = 6 cubic units, in 2 (1·2 + 1·3 + 2·3) = 22 square units.
+        assert!(rel(m.volume, 6.0 * mm * mm * mm) < 1e-12, "{}", m.volume);
+        assert!(rel(m.area, 22.0 * mm * mm) < 1e-12, "{}", m.area);
+        assert!(m.bbox.min.dist(Vec3::ZERO) < 1e-12 && m.bbox.max.dist(Vec3::new(mm, 2.0 * mm, 3.0 * mm)) < 1e-9, "{:?}", m.bbox);
+    }
+}
+
+/// A tessellated solid of an assembly's part goes where the assembly puts the part, as a
+/// triangulated surface set does: turned 90° about Z and moved 100 mm along X.
+#[test]
+fn ap242_tessellated_solid_keeps_assembly_placement() {
+    let text = tessellated_assembly(BOX_SOLID).replace(TAIL, &format!("{BOX_FACES}{TAIL}"));
+    let imp = step_import(&text).unwrap();
+    assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+    assert_eq!(imp.bodies.len(), 2);
+    assert_eq!(imp.tree[0].children[1].bodies, vec![1]);
+    let mesh = &imp.bodies[1];
+    assert!(mesh.body.is_mesh() && mesh.closed);
+    // In centimetres: 10 × 20 × 30 mm, and (x, y) goes to (100 − y, x).
+    let m = measure(&mesh.body).unwrap();
+    assert!(rel(m.volume, 6000.0) < 1e-12, "{}", m.volume);
+    assert!(m.bbox.min.dist(Vec3::new(80.0, 0.0, 0.0)) < 1e-9 && m.bbox.max.dist(Vec3::new(100.0, 10.0, 30.0)) < 1e-9, "{:?}", m.bbox);
+}
+
+/// A tessellated shell is a surface of its faces: the box without its top is an open mesh of 10
+/// triangles and 22 − 2 = 20 square units, which is no defect to warn about.
+#[test]
+fn ap242_tessellated_shell_comes_in_as_an_open_mesh() {
+    let imp = step_import(&tessellated_plate(MILLIMETRES, "TESSELLATED_SHELL('Tray',(#781,#782),$)")).unwrap();
+    assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+    assert_eq!(imp.bodies.len(), 1);
+    let part = &imp.bodies[0];
+    assert!(part.body.is_mesh() && !part.closed);
+    assert_eq!(part.name, "Tray");
+    let m = measure(&part.body).unwrap();
+    assert_eq!(m.faces, 10);
+    assert!(rel(m.area, 20.0) < 1e-12, "{}", m.area);
+}
+
+/// A face that cannot be read is left out of a tessellated solid and named with the part; with
+/// none left there is no body, and the error says why.
+#[test]
+fn ap242_tessellated_solid_leaves_out_a_broken_face_and_names_it() {
+    let text = tessellated_plate(MILLIMETRES, BOX_SOLID);
+    let imp = step_import(&text.replace("((5,6,7,8))", "((5,6,7,9))")).unwrap();
+    assert_eq!(imp.bodies.len(), 1);
+    assert!(imp.bodies[0].body.is_mesh() && !imp.bodies[0].closed);
+    assert_eq!(measure(&imp.bodies[0].body).unwrap().faces, 10);
+    let left_out = "product 'Plate', tessellated item #770: left out: face #783: tessellated index refers to a missing vertex";
+    assert!(imp.warnings.iter().any(|w| w == left_out), "{:?}", imp.warnings);
+    assert!(imp.report.issues.iter().any(|i| i.kind == IssueKind::FaceLeftOut && i.faces == 1), "{:?}", imp.report.issues);
+
+    let refused = step_import(&text.replace("COORDINATES_LIST('',8", "COORDINATES_LIST('',9")).unwrap_err().to_string();
+    assert!(refused.contains("no bodies") && refused.contains("Plate") && refused.contains("none of its 3 faces"), "{refused}");
+}
+
+/// A file may give a part's exact shape and a tessellation linked to it: the part comes in once,
+/// as its exact solid. A tessellated solid with no such link is a body of its own.
+#[test]
+fn ap242_tessellation_of_an_exact_solid_is_not_imported_twice() {
+    let exact = "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n";
+    let both = |item: &str| {
+        let text = tessellated_plate(MILLIMETRES, item).replace(TAIL, &format!("{}{exact}{TAIL}", cube_entities()));
+        step_import(&text).unwrap()
+    };
+    let once = both("TESSELLATED_SOLID('',(#781,#782,#783),#101)");
+    assert!(once.warnings.is_empty(), "{:?}", once.warnings);
+    assert_eq!(once.bodies.len(), 1);
+    assert!(!once.bodies[0].body.is_mesh());
+    assert_eq!((once.report.parts, once.report.solids), (1, 1));
+    let apart = both(BOX_SOLID);
+    assert_eq!(apart.bodies.len(), 2);
+    assert_eq!(apart.bodies.iter().filter(|b| b.body.is_mesh()).count(), 1);
+    // Only one of the three faces is linked: the other two would be lost with the item.
+    let text = tessellated_plate(MILLIMETRES, BOX_SOLID).replace(TAIL, &format!("{}{exact}{TAIL}", cube_entities()));
+    let face =
+        text.replace("#782=COMPLEX_TRIANGULATED_FACE('',#780,4,((0.,0.,-1.)),$", "#782=COMPLEX_TRIANGULATED_FACE('',#780,4,((0.,0.,-1.)),#411");
+    assert_ne!(face, text);
+    assert_eq!(step_import(&face).unwrap().bodies.len(), 2);
+}
+
+/// Where the exact solid a tessellation is linked to cannot be read, the triangles come in, in the
+/// part's place and with the exact solid's warning. With one worker and with several.
+#[test]
+fn ap242_tessellation_stands_in_for_an_exact_solid_that_cannot_be_read() {
+    let exact = "#101=MANIFOLD_SOLID_BREP('',#102);\n#102=CLOSED_SHELL('',());\n\
+        #60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n";
+    let text = tessellated_plate(MILLIMETRES, "TESSELLATED_SOLID('',(#781,#782,#783),#101)").replace(TAIL, &format!("{exact}{TAIL}"));
+    for workers in [1, 8] {
+        let imp = step_import_with_workers(&text, workers).unwrap();
+        assert_eq!(imp.bodies.len(), 1);
+        assert!(imp.bodies[0].body.is_mesh() && imp.bodies[0].closed);
+        assert_eq!((imp.bodies[0].name.as_str(), imp.bodies[0].source_item), ("Plate", 770));
+        assert!(rel(measure(&imp.bodies[0].body).unwrap().volume, 6.0) < 1e-12);
+        assert_eq!(imp.tree[0].bodies, [0]);
+        assert!(imp.warnings.iter().any(|w| w.contains("not imported")), "{:?}", imp.warnings);
+    }
+}
+
 #[test]
 fn hand_written_assembly() {
     let t = two_instance_assembly();
@@ -4971,7 +5112,7 @@ fn a_face_winding_two_turns_round_its_cylinder_imports_whole() {
     let area = (outer + inner) * height * angle + 2.0 * (outer - inner) * height + 2.0 * angle * (ruled_area(outer) - ruled_area(inner));
     // Each Bezier arc of a helix runs inside its circle, by r(1 − cos h − θ·sin h/4) at its middle
     // (θ = 15°, h = θ/2): 3.666e-5 mm on the outer wall, 2.444e-5 on the inner, where the file
-    // states 1e-6. The four helix edges are raised to twice the gap the reader proves, the most
+    // states 1e-6. The four helix edges are raised to twice the gap the reader proves, the widest
     // on the outer wall. Samples at sixteenths of an edge land on every third knot, where the
     // helix is on its circle, and found no gap (#17740).
     let (theta, h) = (TAU / 24.0, TAU / 48.0);
@@ -4979,12 +5120,14 @@ fn a_face_winding_two_turns_round_its_cylinder_imports_whole() {
     let imp = step_import(&t).unwrap();
     let note = imp.warnings.first().cloned().unwrap_or_default();
     let most: f64 = note
-        .strip_prefix("solid 'Wire': 4 edges lie off their faces' surfaces by more than 0.000001 mm: their tolerances are the gaps they have (up to ")
-        .and_then(|rest| rest.strip_suffix(" mm)"))
+        .strip_prefix("solid 'Wire': 4 edges lie off their faces' surfaces (up to ")
+        .and_then(|rest| rest.split_once(" mm, the edge from "))
+        .filter(|(_, rest)| rest.ends_with(": their tolerances cover the gaps"))
+        .map(|(gap, _)| gap)
         .and_then(|v| v.parse().ok())
         .unwrap_or(f64::NAN);
-    // The note prints three digits: its value is twice the sag, less its rounding, to 1 % over.
-    assert!((2.0 * sag * 0.999..2.0 * sag * 1.01).contains(&most), "{note:?}: twice the sag is {:e}", 2.0 * sag);
+    // The note gives the gap itself, in three digits: the sag, less its rounding, to 1 % over.
+    assert!((sag * 0.999..sag * 1.01).contains(&most), "{note:?}: the sag is {sag:e}");
     // SMLib's check fails the part as the reader makes it (#17706): the import says so.
     assert_closed_measures(&t, volume, area, &[&note], true);
 }
@@ -5375,6 +5518,24 @@ fn a_spline_top_split_by_an_edge_with_a_trim_past_4096_points_imports_closed() {
         let m = measure(&body.body).unwrap();
         assert!(rel(m.volume, 100_000.0) < 1e-9, "{poles}: volume {} vs 100000", m.volume);
     }
+}
+
+/// The same block, its splitting edge of 5,000 control points rippled by 1 µm so that no 4,096 of
+/// them hold it to within half the edge's tolerance. The edge was refused ("cannot be reduced to the
+/// 4096 the record holds"), its two faces were left out and the solid with them. The volume does
+/// not depend on where the top is split: 100,000 mm³ as above.
+#[test]
+fn a_spline_top_split_by_a_plain_edge_that_needs_its_5000_points_imports_closed() {
+    let mut w = Synthetic::default();
+    let block = w.rippled_split_top_block(5_000, 1e-3);
+    let imp = step_import(&w.file(&[block])).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(!imp.warnings.iter().any(|m| m.contains("left out") || m.contains("not imported") || m.contains("as surfaces")), "{:?}", imp.warnings);
+    let body = &imp.bodies[0];
+    assert!(body.closed && !body.body.is_surface(), "{:?}", imp.warnings);
+    assert_eq!(body.body.face_count(), 7);
+    let m = measure(&body.body).unwrap();
+    assert!(rel(m.volume, 100_000.0) < 1e-9, "volume {} vs 100000", m.volume);
 }
 
 /// #28105: a solid whose B-spline top is split by a rational cubic B-spline edge of 5,185 control
@@ -6029,6 +6190,31 @@ fn faces_smaller_than_a_coarse_tolerance_read() {
     let half = std::f64::consts::FRAC_PI_2;
     let area = half * r + 4.0 * std::f64::consts::PI * r * r / 8.0 + half * r * (ring * half + r);
     assert!(rel(m.area, area) < 1e-3, "area {} vs {area}", m.area);
+}
+
+/// `tiny_rounds_stepped_bar` (tests/step-regressions): a stepped bar 1 mm deep with two of its
+/// edges rounded 0.008 mm through 45 degrees, in a file stating 0.01 mm. The round's arcs are
+/// 0.0061 mm long, and at the stated tolerance a round's loop encloses no (u, v) area, so the bar
+/// came in as open surfaces. It is read again at a quarter of that arc, as one closed solid with
+/// all 11 faces and the profile's area times the depth: 8 + 3.5 u - u^2 with sharp corners, where
+/// u = r (sqrt 2 - 1) is the height of the middle step, less r^2 (tan(pi / 8) - pi / 8) for each
+/// round.
+#[test]
+fn a_round_with_no_area_at_the_stated_tolerance_is_read_finer() {
+    let imp = step_import(include_str!("../../../../tests/step-regressions/tiny_rounds_stepped_bar.step")).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    let body = &imp.bodies[0];
+    assert!(body.closed, "{:?}", imp.warnings);
+    assert_eq!(body.body.face_count(), 11);
+    let note = "the file states a tolerance of 0.01 mm, but at it a face with edges as short as 6.123e-3 mm encloses no area: read at 1.531e-3 mm";
+    assert!(imp.warnings.iter().any(|w| w.ends_with(note)), "{:?}", imp.warnings);
+    assert_eq!(crate::validation::failing_check(&body.body).unwrap(), crate::validation::Checked::Passed, "{:?}", imp.warnings);
+    let r = 0.008;
+    let t = std::f64::consts::SQRT_2 - 1.0;
+    let u = r * t;
+    let volume = 8.0 + 3.5 * u - u * u - 2.0 * r * r * (t - std::f64::consts::FRAC_PI_8);
+    let m = measure(&body.body).unwrap();
+    assert!(rel(m.volume, volume) < 1e-9, "volume {} vs {volume}", m.volume);
 }
 
 /// Knot insertion leaves a rational quarter-cylinder unchanged. A ball as wide as
@@ -12156,6 +12342,12 @@ impl Synthetic {
     /// 25 + 10 sin(2π · 2 x / 100) at those abscissae, so its trim on the top is curved. The
     /// bottom and the four walls are planes; the top's edges at y = 0 and 50 quadratic Béziers.
     fn split_top_block(&mut self, poles: usize) -> u64 {
+        self.rippled_split_top_block(poles, 0.0)
+    }
+
+    /// [`Self::split_top_block`] with every other control point of the splitting edge moved
+    /// `ripple` along y. The top runs straight along y, so the edge still lies on it.
+    fn rippled_split_top_block(&mut self, poles: usize, ripple: f64) -> u64 {
         let (l, w, h, c) = (100.0_f64, 50.0_f64, 10.0_f64, 0.003_f64);
         let top = |x: f64| h + c * x * x;
         let spans = poles - 3;
@@ -12164,7 +12356,8 @@ impl Synthetic {
             .map(|i| {
                 let (a, b, k) = (knot(i + 1), knot(i + 2), knot(i + 3));
                 let (x, x2) = ((a + b + k) / 3.0, (a * b + a * k + b * k) / 3.0);
-                [x, 25.0 + 10.0 * (2.0 * std::f64::consts::TAU * x / l).det_sin(), h + c * x2]
+                let side = if i % 2 == 0 { 0.0 } else { ripple };
+                [x, 25.0 + 10.0 * (2.0 * std::f64::consts::TAU * x / l).det_sin() + side, h + c * x2]
             })
             .collect();
         let (p, q) = ([0.0, wavy[0][1], top(0.0)], [l, wavy[poles - 1][1], top(l)]);
@@ -13634,4 +13827,45 @@ fn benchmark_structure_read() {
     }
     solidcraft_profile::set_enabled(false);
     println!("STEP_BENCH structure_read entities={entities} best_structure_less_parse_ms={best:.1}");
+}
+
+/// `loose_step_part.step`: a 9 x 7.2 x 3.6 mm box with a hole of radius 1.5, two of its corners
+/// moved 0.7 mm off their edges. It reads the same whatever the design being evaluated asks for
+/// (Certify geometry off or on), and as a design saved before #35269 reads it. With the setting
+/// off it was read with an edge tolerance of 1.04 mm, over the 1 mm a body may have.
+#[test]
+fn a_loose_part_reads_the_same_with_certify_geometry_off() {
+    use crate::rigor::{Rigor, with_rigor};
+    let text = include_str!("../../tests/fixtures/loose_step_part.step");
+    let read = |rigor, closed_surface_models| {
+        forget_recent_step_imports();
+        with_rigor(rigor, || step_import_selection_shared_mode(text, None, closed_surface_models)).unwrap()
+    };
+    let want = read(Rigor::Certified, true);
+    let [part] = want.bodies.as_slice() else { panic!("{:?}", want.warnings) };
+    for (rigor, mode) in [(Rigor::Fast, true), (Rigor::Certified, false), (Rigor::Fast, false)] {
+        let got = read(rigor, mode);
+        let [body] = got.bodies.as_slice() else { panic!("{rigor:?} {mode}: {:?}", got.warnings) };
+        assert_eq!(body.body.record(), part.body.record(), "{rigor:?} {mode}");
+        // Measured from its record alone, as a design opened from a file has it.
+        let stored = crate::decode_native_body(&crate::encode_native_body(&body.body).unwrap()).unwrap();
+        assert_eq!(measure(&stored).unwrap().faces, 5, "{rigor:?} {mode}");
+    }
+}
+
+/// The queue's workers read the parts of a design saved before #35269 too: the reader takes what
+/// they made and does not read each part a second time.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn parts_of_an_older_design_are_taken_from_the_queue() {
+    let text = boxes_step(3 * MAX_WINDOW, "older design");
+    let mut reading = StepReading::with_workers(&text, 2).unwrap();
+    reading.rd.closed_surface_models = false;
+    let ex = reading.rd.ex.clone();
+    parallel::with_queue(&ex, 2, 0, |queue| {
+        let queue = queue.expect("the STEP worker pool");
+        assert!(reading.rd.convert_window(false, Some(queue)));
+        let taken: Vec<u64> = reading.rd.plan.iter().take(MAX_WINDOW).map(|p| p.item).collect();
+        assert!(taken.iter().all(|item| !queue.pending_contains(*item)), "every part published was taken from the queue");
+    });
 }
