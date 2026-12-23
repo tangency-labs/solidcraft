@@ -1037,6 +1037,17 @@ pub fn swept_volume(b: &Body, motion: &solidcraft_kernel_api::sweep::SolidMotion
     }
 }
 
+/// Bodies that together are [`swept_volume`], not joined: for asking what the motion meets where
+/// they do not join into one solid.
+///
+/// # Errors
+/// The kernel's refusal (a motion it cannot follow).
+pub fn swept_parts(b: &Body, motion: &solidcraft_kernel_api::sweep::SolidMotion) -> Result<Vec<Body>> {
+    match which(OpKind::Sweep) {
+        Which::Solidcore => Solidcore.swept_parts(b, motion),
+    }
+}
+
 /// Everything `b` passes through as it is carried along `path` without turning (its swept
 /// volume): a ball's canal, a solid of revolution upright along a planar path.
 ///

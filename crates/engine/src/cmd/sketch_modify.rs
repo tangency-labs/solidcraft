@@ -270,7 +270,10 @@ fn curve_by_id_with(sk: &Sketch, id: &str, cmd: &str, live: bool) -> Result<usiz
     if sk.is_freeform_offset_output(id)
         || sk.offsets.iter().filter_map(|offset| offset.topology.as_ref()).any(|topology| topology.roles.iter().any(|role| role.output == id))
     {
-        return Err(bad(cmd, "break the offset association before editing its output"));
+        return Err(bad(
+            cmd,
+            "break the offset association before editing its output: run Break Offset Association (sketch.offset.break) on it first",
+        ));
     }
     super::sketch_group::refuse_members(sk, &[id.to_string()], cmd)?;
     Ok(c)
