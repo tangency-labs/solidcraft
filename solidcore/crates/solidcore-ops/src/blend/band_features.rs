@@ -56,6 +56,63 @@ impl BandFeatureKind {
     }
 }
 
+thread_local! {
+    /// [`with_losses_unread`] is running on this thread.
+    static LOSSES_UNREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `f`, with no blend it makes read for a hole or a boss lost from its bands. For a blend that is
+/// a step of a construction ([`super::carry_on()`]) which puts back what the step loses: the
+/// caller reads the finished body instead ([`lost_beside`]).
+pub fn with_losses_unread<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            LOSSES_UNREAD.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(LOSSES_UNREAD.with(|c| c.replace(true)));
+    f()
+}
+
+/// The hole or boss of `body` beside its edge `edge` (an index in `order.edges`) that `made`,
+/// `body` with that edge blended, lost, or lost a piece of: its kind and the middle of its rim.
+/// Watched are those within `reach` of the edge, read as [`round_over`] reads them. `None` where
+/// none is lost, or none can be read.
+///
+/// # Errors
+/// A cancellation, and running out of fuel.
+pub fn lost_beside(
+    body: &Body,
+    order: &Order,
+    edge: usize,
+    reach: f64,
+    made: &Body,
+) -> Result<Option<(BandFeatureKind, [f64; 3])>> {
+    let Ok((copy, input)) = body.copy_with_order(order) else {
+        return Ok(None);
+    };
+    let Some(&e) = input.edges.get(edge) else {
+        return Ok(None);
+    };
+    let islands = crate::session::with_body("blend_band_features", &copy, |k, b| {
+        let mut picked = Vec::new();
+        for kind in [super::Blend::Round, super::Blend::Chamfer] {
+            let bands = round_bands(k, b, kind, &[e], &[reach])?;
+            picked.extend(bands.into_iter().map(|band| (e, band)));
+        }
+        islands_in_band(k, b, &picked)
+    });
+    let islands = match islands {
+        Ok(islands) => islands,
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let watched = watch(&copy, islands)?;
+    Ok(first_lost(made, &watched)?.map(|w| (w.kind, [w.at.x, w.at.y, w.at.z])))
+}
+
 /// The sizes [`round_over`] reads the bands of a round of `kind` from: `sizes` one for every
 /// edge or one each, a radius or a chord's width.
 pub(super) fn round_bands(
@@ -122,6 +179,9 @@ pub(super) fn round_over<T>(
     ) -> solidcore::Result<Option<Vec<BandSize>>>,
     normal: impl Fn(&Body, &Order) -> Result<T>,
 ) -> Result<Option<T>> {
+    if LOSSES_UNREAD.with(std::cell::Cell::get) {
+        return Ok(None);
+    }
     let order = order.cloned().unwrap_or_else(|| body.own_order());
     // first, without a copy: a face the round rolls on that holds more than a plain face's
     // boundary ([`holds_more`]); none, and the blend is made as before
