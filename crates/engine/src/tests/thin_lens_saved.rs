@@ -55,7 +55,7 @@ fn notch(s: &mut Session) -> ([Value; 3], f64) {
 fn a_hair_edge_cut_saved_by_0_69_0_far_from_the_origin_says_it_came_out_differently() {
     let (s, e) = (20.0_f64, 1.5e-5_f64);
     let area = 6.0 * s * s - 2.0 * e * e;
-    let saved = 2399.999_887_5;
+    let saved = 2_399.999_887_5;
     let near = |got: f64, want: f64| (got - want).abs() < 1e-6;
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/hair-edge-cut-far-turned-0.69.0.sc");
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
