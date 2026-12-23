@@ -3797,6 +3797,80 @@ fn dimension_tool_picks_and_dimensions_vertices_on_the_sheet() {
     assert_eq!(read["record"]["kind"]["linear"]["direction"], "horizontal", "{read}");
 }
 
+/// On a view showing another configuration whose edge topology differs from the active row (an
+/// open top slot in `Default` vs a closed window in `Long`), the Dimension tool resolves vertex
+/// and edge picks against the view's configuration session and places the right numbers for
+/// corner-to-corner, corner-to-edge, and edge-length dimensions.
+#[test]
+fn dimension_tool_dimensions_vertices_and_edges_on_a_differing_configuration_view() {
+    use crate::drawing_workspace::{dimension::picked_shapes, edge_pick::Shape};
+
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    h.app.run("parameters.add", json!({"name": "L", "expression": "100 mm"})).unwrap();
+    h.app.run("parameters.add", json!({"name": "H", "expression": "10 mm"})).unwrap();
+    h.app.run("solid.box", json!({"length": "L", "width": 50, "height": 20, "body_name": "Block"})).unwrap();
+    h.app
+        .run("solid.box", json!({"length": 10, "width": 100, "height": "H", "corner": [45, -10, 12], "operation": "cut", "targets": ["Block"]}))
+        .unwrap();
+    h.app
+        .run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [10, 20, 15], "operation": "join", "targets": ["Block"]}))
+        .unwrap();
+    h.app.run("config.configure", json!({"params": ["L", "H"]})).unwrap();
+    h.app.run("config.row", json!({"name": "Long", "values": {"L": "120 mm", "H": "4 mm"}})).unwrap();
+    h.app.run("drawing.create", json!({"first_sheet_paper": {"size": {"standard": "a3"}, "orientation": "landscape", "dpi": 300}})).unwrap();
+    let front = h
+        .app
+        .run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [200, 150], "configuration": "Long"}))
+        .unwrap()["view"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+
+    let known = |h: &Harness| -> Vec<u64> { h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect() };
+
+    // Front view at 1:1 centred at (200, 150) of Long (X in [0, 120], Z in [0, 25]; centre (60, 12.5)):
+    // - bottom-left (0, 0, 0) -> paper (140, 137.5)
+    // - top-right (120, 0, 20) -> paper (260, 157.5)
+    // - unbroken top edge at (80, 0, 20) -> paper (220, 157.5)
+    // - closed window lower edge (10 mm wide) at (50, 0, 12) -> paper (190, 149.5)
+    let _ = front;
+
+    // 1. Corner-to-corner aligned: (0, 0, 0) to (120, 0, 20) -> 121.66 mm.
+    let before = known(&h);
+    click_paper(&mut h, 140.0, 137.5);
+    click_paper(&mut h, 260.0, 157.5);
+    assert!(matches!(picked_shapes(&h.app)[..], [Shape::Point(_), Shape::Point(_)]), "{:?}", picked_shapes(&h.app));
+    click_paper(&mut h, 200.0, 180.0);
+    let read = added_dimension(&mut h, &before);
+    assert!((number(&read["value"]) - 120.0_f64.det_hypot(20.0)).abs() < 1e-6, "Long corner-to-corner: {read}");
+    assert_eq!(read["text"], "121.66", "{read}");
+
+    // 2. Corner-to-edge: bottom-left corner (0, 0, 0) to unbroken top edge (z = 20) -> 20.00 mm.
+    let before = known(&h);
+    click_paper(&mut h, 140.0, 137.5);
+    click_paper(&mut h, 220.0, 157.5);
+    assert!(matches!(picked_shapes(&h.app)[..], [Shape::Point(_), Shape::Straight(_)]), "{:?}", picked_shapes(&h.app));
+    click_paper(&mut h, 120.0, 147.5);
+    let read = added_dimension(&mut h, &before);
+    assert!((number(&read["value"]) - 20.0).abs() < 1e-6, "Long corner-to-edge: {read}");
+    assert_eq!(read["text"], "20.00", "{read}");
+
+    // 3. Edge-alone on the closed window's 10 mm lower edge (must read 10.00, not 120.00).
+    let before = known(&h);
+    click_paper(&mut h, 190.0, 149.5);
+    assert!(matches!(picked_shapes(&h.app)[..], [Shape::Straight(_)]), "{:?}", picked_shapes(&h.app));
+    click_paper(&mut h, 190.0, 125.0);
+    let read = added_dimension(&mut h, &before);
+    assert!((number(&read["value"]) - 10.0).abs() < 1e-6, "Long window lower edge: {read}");
+    assert_eq!(read["text"], "10.00", "{read}");
+}
+
 /// The overall size is offered only for an edge that runs across or up the sheet (#20123): along it, as
 /// the view shows it, a slanted edge has no overall width or height, so the option isn't offered rather
 /// than placing the edge's own length with the option ticked.

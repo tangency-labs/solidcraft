@@ -38,13 +38,13 @@ pub(crate) fn on_sheet(
 ) {
     if clicked {
         match edge_pick::pick(app, sheet, point, band, true) {
-            Ok(Some((view, edge))) if round(app, &edge) => mark(app, view, &edge),
+            Ok(Some((view, edge))) if round(app, view, &edge) => mark(app, view, &edge),
             Ok(Some(_)) => app.set_status(tr!("ui.drawing_centre_mark_tool.not_round").to_owned(), true),
             Ok(None) => say_why_nothing(app, objects, point, band),
             Err(error) => app.set_status(error, true),
         }
     }
-    if let Some((_, edge)) = edge_pick::hovered(app, at, sheet, point, band, true).filter(|(_, edge)| round(app, edge)) {
+    if let Some((_, edge)) = edge_pick::hovered(app, at, sheet, point, band, true).filter(|(view, edge)| round(app, *view, edge)) {
         edge_pick::paint_pick(painter, at, edge.shape, &edge.stroke);
     }
 }
@@ -72,8 +72,8 @@ fn shaded(app: &SolveApp, view: u64) -> bool {
 
 /// Whether `edge` has a centre to mark: a circle or an arc in the model, not a line, an outline,
 /// an ellipse or a curve round only as the view sees it ([`Picked::has_centre`]).
-fn round(app: &SolveApp, edge: &Picked) -> bool {
-    !edge.is_outline() && matches!(edge.shape, Shape::Round(_)) && edge.has_centre(app)
+fn round(app: &SolveApp, view: u64, edge: &Picked) -> bool {
+    !edge.is_outline() && matches!(edge.shape, Shape::Round(_)) && edge.has_centre(app, view)
 }
 
 /// Marks the centre of `edge` in view `view`, one undo step. A refusal (a part the view leaves

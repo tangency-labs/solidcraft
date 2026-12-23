@@ -87,7 +87,7 @@ pub(crate) fn on_sheet(
     }
     if clicked {
         match edge_pick::pick(app, sheet, point, band, true) {
-            Ok(Some((view, hole))) if is_hole(app, &hole) => click_hole(app, &mut draft, (sheet, view), hole),
+            Ok(Some((view, hole))) if is_hole(app, view, &hole) => click_hole(app, &mut draft, (sheet, view), hole),
             Ok(Some(_)) => app.set_status(tr("ui.drawing_centre_line_tool.not_round").to_owned(), true),
             Ok(None) => super::centre_mark::say_why_nothing(app, objects, point, band),
             Err(error) => app.set_status(error, true),
@@ -97,7 +97,7 @@ pub(crate) fn on_sheet(
     // not in the set yet.
     let view = draft.picks.as_ref().map(|picks| picks.view);
     if let Some((on, hole)) = edge_pick::hovered(app, at, sheet, point, band, true)
-        && is_hole(app, &hole)
+        && is_hole(app, on, &hole)
         && view.is_none_or(|view| view == on)
         && !draft.picks.as_ref().is_some_and(|picks| picks.holes.iter().any(|picked| picked.same(&hole)))
     {
@@ -112,8 +112,8 @@ pub(crate) fn on_sheet(
 /// Whether a pick is a hole: a round edge seen face on with a centre in the model, as the Center
 /// Mark tool asks. A curved face's round outline (a sphere's) is no edge, and a curve round only as
 /// the view sees it has no centre ([`Picked::has_centre`]).
-fn is_hole(app: &SolveApp, pick: &Picked) -> bool {
-    matches!(pick.shape, Shape::Round(_)) && !pick.is_outline() && pick.has_centre(app)
+fn is_hole(app: &SolveApp, view: u64, pick: &Picked) -> bool {
+    matches!(pick.shape, Shape::Round(_)) && !pick.is_outline() && pick.has_centre(app, view)
 }
 
 /// A click on a hole of view `view` on sheet `sheet`: a hole of the set leaves it, any other joins

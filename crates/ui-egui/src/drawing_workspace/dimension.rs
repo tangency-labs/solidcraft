@@ -57,8 +57,8 @@ impl ResolvedPick {
     /// Resolves `pick`'s model descriptors once at click time against `view`'s session.
     fn of(app: &SolveApp, view: u64, pick: &Picked) -> ResolvedPick {
         let corner = if pick.is_vertex() { pick.corner(app, view) } else { None };
-        let end = if matches!(pick.shape, Shape::Straight(_)) { pick.end(app) } else { None };
-        let has_centre = matches!(pick.shape, Shape::Round(_)) && pick.has_centre(app);
+        let end = if matches!(pick.shape, Shape::Straight(_)) { pick.end(app, view) } else { None };
+        let has_centre = matches!(pick.shape, Shape::Round(_)) && pick.has_centre(app, view);
         ResolvedPick { corner, end, has_centre }
     }
 }

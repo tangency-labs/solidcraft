@@ -172,6 +172,8 @@ pub use design_link::LinkState;
 pub use design_link::component_link_open_warning;
 pub use drawing_dimension::DimensionDrag;
 pub use drawing_dimension::Outline as DrawingOutline;
+pub use drawing_dimension::picked_edge_end as drawing_picked_edge_end;
+pub use drawing_dimension::picked_edge_is_round as drawing_picked_edge_is_round;
 pub use drawing_dimension::picked_outline as drawing_picked_outline;
 pub use drawing_dimension::picked_vertex_corner as drawing_picked_vertex_corner;
 pub use drawing_dimension::preview_scene as drawing_dimension_preview;

@@ -159,13 +159,10 @@ impl Picked {
         json!({"centre": {"body": self.body, "index": edge}, "path": self.path})
     }
 
-    /// A picked vertex as a `drawing.dimension.add` corner parameter: resolves on the session that
-    /// drew `view` (so configured views match their own model), prefers naming the vertex by its
-    /// body's incident edges so touching bodies stay unambiguous (#25108), and falls back to its
-    /// exact 3D point when two edges share both ends so `which_end` disambiguates.
-    pub(super) fn corner(&self, app: &SolveApp, view: u64) -> Option<Value> {
-        let Of::Vertex { vertex, point } = self.of else { return None };
-        match solidcraft_engine::cmd::drawing_picked_vertex_corner(&app.session, view, &self.body, &self.path, vertex, point)? {
+    /// Serialises a resolved [`CornerPick`] into the `drawing.dimension.add` JSON parameter form
+    /// carrying this pick's occurrence `path`.
+    fn corner_pick_value(&self, pick: CornerPick) -> Option<Value> {
+        match pick {
             CornerPick::Edges(edges) => {
                 let edges: Vec<Value> = edges
                     .into_iter()
@@ -177,17 +174,27 @@ impl Picked {
                 (!edges.is_empty()).then(|| json!({"edges": edges, "path": self.path}))
             }
             CornerPick::Point(p) => Some(json!({"point": [p.x, p.y, p.z], "path": self.path})),
-            CornerPick::Centre(_) | CornerPick::Intersection { .. } | CornerPick::Midpoint(_) => None,
+            CornerPick::Centre(EdgePick::Index { body, index }) => Some(json!({"centre": {"body": body, "index": index}, "path": self.path})),
+            CornerPick::Centre(EdgePick::Point(_)) | CornerPick::Intersection { .. } | CornerPick::Midpoint(_) => None,
         }
     }
 
-    /// Whether the engine finds this edge's centre: it is a circle or an arc in the model. A curve
-    /// round only as the view sees it, such as where two fillets meet (#25975), has a radius the
-    /// engine measures but no centre to measure from.
-    pub(super) fn has_centre(&self, app: &SolveApp) -> bool {
+    /// A picked vertex as a `drawing.dimension.add` corner parameter: resolves on the session that
+    /// drew `view` (so configured views match their own model), prefers naming the vertex by its
+    /// body's incident edges so touching bodies stay unambiguous (#25108), and falls back to its
+    /// exact 3D point when two edges share both ends so `which_end` disambiguates.
+    pub(super) fn corner(&self, app: &SolveApp, view: u64) -> Option<Value> {
+        let Of::Vertex { vertex, point } = self.of else { return None };
+        let pick = solidcraft_engine::cmd::drawing_picked_vertex_corner(&app.session, view, &self.body, &self.path, vertex, point)?;
+        self.corner_pick_value(pick)
+    }
+
+    /// Whether the engine finds this edge's centre in the model that drew `view`: it is a circle
+    /// or an arc in the model. A curve round only as the view sees it, such as where two fillets
+    /// meet (#25975), has a radius the engine measures but no centre to measure from.
+    pub(super) fn has_centre(&self, app: &SolveApp, view: u64) -> bool {
         let (Of::Edge(index) | Of::Outline(index)) = self.of else { return false };
-        let pick = EdgePick::Index { body: self.body.clone(), index };
-        app.session.doc.edge_is_round(&app.session.model, &pick, &self.path)
+        solidcraft_engine::cmd::drawing_picked_edge_is_round(&app.session, view, &self.body, index, &self.path)
     }
 
     /// The edge as a drawing's record names it, found on the model now: `None` when it isn't found
@@ -241,21 +248,14 @@ impl Picked {
             }
     }
 
-    /// One end of a straight edge as a corner: named by the edges of this body that meet there
-    /// so a corner shared with another touching body is unambiguous (#25108), falling back to the
-    /// start point if no unique edge set names an end, or to the circle's centre when the edge is
-    /// a round edge seen edge-on (#25581).
-    pub(super) fn end(&self, app: &SolveApp) -> Option<Value> {
+    /// One end of a straight edge as a corner on the session that drew `view`: named by the edges
+    /// of this body that meet there so a corner shared with another touching body is unambiguous
+    /// (#25108), falling back to the start point if no unique edge set names an end, or to the
+    /// circle's centre when the edge is a round edge seen edge-on (#25581).
+    pub(super) fn end(&self, app: &SolveApp, view: u64) -> Option<Value> {
         let (Of::Edge(index) | Of::Outline(index)) = self.of else { return None };
-        let pick = EdgePick::Index { body: self.body.clone(), index };
-        if let Ok(edges) = app.session.doc.edge_corner_edges(&app.session.model, &pick, &self.path) {
-            let edges: Vec<Value> = edges.into_iter().map(|index| json!({"body": self.body, "index": index})).collect();
-            return Some(json!({"edges": edges, "path": self.path}));
-        }
-        if let Ok([start, _]) = app.session.doc.edge_line(&app.session.model, &pick, &self.path) {
-            return Some(json!({"point": [start.x, start.y, start.z], "path": self.path}));
-        }
-        app.session.doc.edge_is_round(&app.session.model, &pick, &self.path).then(|| self.centre())
+        let pick = solidcraft_engine::cmd::drawing_picked_edge_end(&app.session, view, &self.body, index, &self.path)?;
+        self.corner_pick_value(pick)
     }
 }
 

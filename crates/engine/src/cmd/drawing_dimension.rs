@@ -264,7 +264,7 @@ fn add_record(s: &mut Session, request: AddParams) -> Result<(u64, Option<Resolv
         }
         _ => None,
     };
-    let names = Names { s, drawn: drawn.as_ref(), cmd: ADD, along };
+    let names = Names { s: from, drawn: drawn.as_ref(), cmd: ADD, along };
     let (doc, model) = (&from.doc, &from.model);
     let edge = |e: &EdgeParam| names.edge(e);
     let corner = |c: &CornerParam| names.corner(c);
@@ -2089,19 +2089,47 @@ pub fn picked_outline(s: &Session, view: u64, body: &str, face: usize, path: &[u
     Some(PickedOutline { round, outline, ends })
 }
 
+/// Runs `f` on the session that draws `view` of the open drawing, falling back to `s` when no open
+/// drawing or matching view exists (for example in unit tests without a drawing view).
+fn with_view_session<R>(s: &Session, view: u64, f: impl FnOnce(&Session) -> R) -> R {
+    if let Ok(d) = s.drawing(ADD)
+        && d.view(view).is_some()
+    {
+        let mut sessions = crate::drawing_view::ViewSessions::new(s);
+        return f(sessions.of_view(d, view));
+    }
+    f(s)
+}
+
 /// Names the corner of `body` (placed through `path`) at topological vertex `vertex` or
 /// design-space point `at` on the session that draws `view`, so picking a vertex on a view of a
 /// non-active configuration resolves against that configuration rather than the active design.
 /// Falls back to `s` when no open drawing or matching view is present (for example in unit tests).
 pub fn picked_vertex_corner(s: &Session, view: u64, body: &str, path: &[u64], vertex: Option<usize>, at: Vec3) -> Option<CornerPick> {
-    if let Ok(d) = s.drawing(ADD)
-        && d.view(view).is_some()
-    {
-        let mut sessions = crate::drawing_view::ViewSessions::new(s);
-        let from = sessions.of_view(d, view);
-        return from.doc.vertex_corner_pick(&from.model, body, path, vertex, at).ok();
-    }
-    s.doc.vertex_corner_pick(&s.model, body, path, vertex, at).ok()
+    with_view_session(s, view, |from| from.doc.vertex_corner_pick(&from.model, body, path, vertex, at).ok())
+}
+
+/// Names one end of edge `index` of `body` (placed through `path`) as a [`CornerPick`] on the
+/// session that draws `view`: preferring incident edges (#25108), falling back to the edge's start
+/// point, or to its centre when the edge is a round edge seen edge-on (#25581).
+pub fn picked_edge_end(s: &Session, view: u64, body: &str, index: usize, path: &[u64]) -> Option<CornerPick> {
+    let pick = EdgePick::Index { body: body.to_owned(), index };
+    with_view_session(s, view, |from| {
+        if let Ok(edges) = from.doc.edge_corner_edges(&from.model, &pick, path) {
+            return Some(CornerPick::Edges(edges.into_iter().map(|index| EdgePick::Index { body: body.to_owned(), index }).collect()));
+        }
+        if let Ok([start, _]) = from.doc.edge_line(&from.model, &pick, path) {
+            return Some(CornerPick::Point(start));
+        }
+        from.doc.edge_is_round(&from.model, &pick, path).then_some(CornerPick::Centre(pick))
+    })
+}
+
+/// Whether edge `index` of `body` (placed through `path`) is a circle or an arc with a centre in
+/// the model that draws `view`.
+pub fn picked_edge_is_round(s: &Session, view: u64, body: &str, index: usize, path: &[u64]) -> bool {
+    let pick = EdgePick::Index { body: body.to_owned(), index };
+    with_view_session(s, view, |from| from.doc.edge_is_round(&from.model, &pick, path))
 }
 
 /// The outline of the cylinder `face` lies on, read on `from`, that the view through `basis`, placed
