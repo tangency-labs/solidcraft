@@ -4031,7 +4031,7 @@ fn tolerance_gap(b: &Brep) -> f64 {
 ///
 /// # Errors
 ///
-/// A cancellation of the healing.
+/// A cancellation or a kernel defect of the healing.
 pub(super) fn mend_sharp_trims(k: &mut Kernel, shell: &mut Brep) -> Result<()> {
     let most = tolerance_gap(shell);
     let mended = crate::topology::brep::p3::edit_brep(k, shell, |k, b, scope| {
@@ -4040,8 +4040,11 @@ pub(super) fn mend_sharp_trims(k: &mut Kernel, shell: &mut Brep) -> Result<()> {
         crate::topology::brep::p2::create_missing_uv_trim_curves(k, b)?;
         crate::heal::curve_cusps::heal_trim_cusps(k, b, most, scope.env)
     });
-    crate::error::ignored(mended)?;
-    Ok(())
+    match mended {
+        // a defect of the kernel is no refusal of the geometry: it is passed on (#34749 review)
+        Err(e) if e.is_defect() => Err(e),
+        mended => crate::error::ignored(mended).map(|_| ()),
+    }
 }
 
 /// One gap of an offset face's loop at vertex `v` (at `vertex_point`), as

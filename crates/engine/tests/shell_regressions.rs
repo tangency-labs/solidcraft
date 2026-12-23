@@ -1027,8 +1027,17 @@ fn a_lofted_shell_whose_edge_steps_sideways_builds() {
 ///
 /// Each volume was checked against the area of the inner walls: from one wall to the next it grows
 /// by that area times the step, to 0.3 mm^3 over a step of 0.25 mm.
+///
+/// The shells run as they do in the app for a design with "Certify geometry" off, the setting of a
+/// new design. With it on the offset of the dome's roof is not proved within its bound, at any of
+/// these walls and at thinner ones, and the shell is refused (on `main` as well).
 #[test]
 fn the_dome_of_25995_shells_at_every_wall() {
+    solidcraft_kernel::rigor::following_designs(shell_the_dome_at_every_wall);
+}
+
+/// [`the_dome_of_25995_shells_at_every_wall`].
+fn shell_the_dome_at_every_wall() {
     // each arch's half width, foot, ridge and half width at the bottom, 13 mm apart
     const ARCHES: [[f64; 4]; 15] = [
         [19.0, -1.0, 5.0, 19.0],

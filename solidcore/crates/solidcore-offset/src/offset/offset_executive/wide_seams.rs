@@ -445,6 +445,9 @@ fn take_extension(
         r.uv_trim_curve = Some(c);
         r.drop_curve_fail = fail;
     }
+    // the trims ran along the old surface's sides at most: whether they are the rectangle of
+    // the larger one is found when next asked
+    b.face_mut(f)?.rectangular_trim = crate::topology::face::p2::UNSURE;
     Ok(())
 }
 
@@ -712,7 +715,13 @@ mod tests {
             })
             .expect("the top face");
         let surface = b.face(top).unwrap().surface.clone().unwrap();
+        b.face_mut(top).unwrap().rectangular_trim = 1;
         take_extension(&mut kernel, &mut b, top, surface, &mut notifications).unwrap();
+        assert_eq!(
+            b.face(top).unwrap().rectangular_trim,
+            crate::topology::face::p2::UNSURE,
+            "a face is no longer known to fill the rectangle of its larger surface"
+        );
         assert!(
             heard(named(EntityRef::Face(top))),
             "a kept extension reaches the observers: {:?}",
