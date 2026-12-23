@@ -1,0 +1,1 @@
+offset: a wall joined again after its round comes off keeps no leftover slit, so a round's offset has the right size (#13802, #16349)
