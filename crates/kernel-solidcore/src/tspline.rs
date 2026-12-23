@@ -15,11 +15,12 @@
 //! gives the vertex and edge order the tensor, Bézier and rectangle assemblies it replaces gave.
 //! This module makes the record a body ([`sheet_body`]).
 //!
-//! Tolerances: the sheet carries the kernel's working tolerance at any size, as a planar patch
-//! does (its faces and edges are exact to rounding), and each edge its rounding floor from
-//! solidcore raised to that (validity-and-tolerances.md §5.2), each vertex the largest of its
-//! edges'. They replace `10⁻⁶` of the sheet's diagonal, which grew with the size and covered no
-//! derived gap.
+//! Tolerances: a plain sheet carries what 0.69.0 and 0.70.0 gave it, `10⁻⁶` of its corners'
+//! diagonal and at least the kernel's working tolerance, because the later trims, joins and thickens
+//! of saved designs reach across gaps within it. An attached, filled or replaced sheet carries the
+//! working tolerance at any size, as a planar patch does. Each edge has its rounding floor from
+//! solidcore raised to the sheet's tolerance (validity-and-tolerances.md §5.2), each vertex the
+//! largest of its edges'.
 
 use cad_geom::det::DetMath;
 use std::collections::HashMap;
@@ -30,13 +31,17 @@ use solidcore_record::brep as b;
 use solidcraft_geom::bspline::{NurbsSurface, SplineError};
 
 use crate::body::Body;
-use crate::surfaces::{PATCH_TOLERANCE, Parts, spline_curve, spline_surface, surface_body, uv_line};
+use crate::surfaces::{PATCH_TOLERANCE, Parts, spline_curve, spline_surface, surface_body, tolerance_of, uv_line};
 use crate::{KernelError, Result};
 
 /// A T-spline as a surface body (an open shell of NURBS faces whose normals follow
 /// `∂S/∂s × ∂S/∂t`): one tensor face without T-junctions, else its Bézier elements.
 pub fn tspline_sheet(ts: &TSpline) -> Result<Body> {
-    sheet_body(&ts.sheet_faces().map_err(tspline_err)?)
+    let faces = ts.sheet_faces().map_err(tspline_err)?;
+    // Its corners give the tolerance, so the record is made once to have them.
+    let corners = solidcore_ops::tspline_sheet::sheet_record(&faces, PATCH_TOLERANCE).map_err(fail)?.vertices;
+    let tolerance = tolerance_of(corners.iter().map(|v| solidcore_record::Vec3::new(v.point[0], v.point[1], v.point[2])));
+    surface_body(&solidcore_ops::tspline_sheet::sheet_record(&faces, tolerance).map_err(fail)?)
 }
 
 /// A tensor NURBS surface as an open sheet, retaining its exact rational boundaries
@@ -208,9 +213,9 @@ fn key(s: f64, t: f64) -> Key {
 }
 
 /// A sheet's keyed faces (`solidcore_nurbs::tspline::sheet`) as one sewn open sheet with no
-/// history: a plain T-spline's, or an attached one's core, strips and corners
-/// (`solidcore_ops::tspline_attach`). The record is solidcore's one assembly of a T-spline sheet
-/// (`solidcore_ops::tspline_sheet::sheet_record`, which Fill sews too), at the sheet's working
+/// history: an attached T-spline's core, strips and corners (`solidcore_ops::tspline_attach`). The
+/// record is solidcore's one assembly of a T-spline sheet
+/// (`solidcore_ops::tspline_sheet::sheet_record`, which Fill sews too), at the kernel's working
 /// tolerance.
 pub(crate) fn sheet_body(faces: &[SheetFace]) -> Result<Body> {
     let record = solidcore_ops::tspline_sheet::sheet_record(faces, PATCH_TOLERANCE).map_err(fail)?;
@@ -219,7 +224,7 @@ pub(crate) fn sheet_body(faces: &[SheetFace]) -> Result<Body> {
 
 /// The assemblies the keyed assembly (`solidcore_ops::tspline_sheet::sheet_record`) replaced, as they
 /// were before it: the tensor face, the Bézier faces and the rectangles of an attached sheet. Kept for
-/// the tests only, as the record old designs must keep, tolerance fields aside.
+/// the tests only, as the record old designs must keep (a plain sheet's with its tolerances).
 #[cfg(test)]
 pub(crate) mod before_keys {
     use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -941,11 +946,12 @@ mod tests {
     }
 
     /// Old designs keep their records: the one keyed
-    /// assembly gives, tolerance fields aside, the record of the assembly it replaced, kept as it
-    /// was (`before_keys`), vertex, edge and face order and every curve and pcurve included. Cages:
+    /// assembly gives the record of the assembly it replaced, kept as it was (`before_keys`): vertex,
+    /// edge and face order, every curve and pcurve and every tolerance included. Cages:
     /// flat, rational with uneven knots, split once, split at a corner (lines carried across two
     /// frame bands), split and merged back, and rational with T-junctions; each as one face (lines
-    /// carried across) and as its Bézier elements. Then the rectangles of an attached sheet.
+    /// carried across) and as its Bézier elements. Then the rectangles of an attached sheet, their
+    /// tolerances aside.
     #[test]
     fn the_keyed_assembly_keeps_old_records() {
         let flat = TSpline::flat_cage([100.0, 60.0], [4, 4], 3).unwrap();
@@ -964,7 +970,7 @@ mod tests {
             for one in [ts.as_one_tensor(), ts.clone()] {
                 bezier += usize::from(!one.mesh().is_regular());
                 let (now, before) = (tspline_sheet(&one).unwrap(), before_keys::tspline_sheet(&one).unwrap());
-                assert_eq!(masked(now.record()), masked(before.record()));
+                assert_eq!(now.record(), before.record());
             }
         }
         assert!(bezier >= 3, "the Bézier assembly is compared too");

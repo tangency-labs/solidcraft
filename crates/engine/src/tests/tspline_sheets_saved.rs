@@ -1,9 +1,8 @@
 use super::*;
 
-/// T-spline Surfaces as 0.69.0 and 0.70.0 saved them. Those releases gave a sheet a tolerance of a
-/// millionth of its corner to corner size (5.8e-4 mm for a sheet of 500 x 300); a sheet now carries
-/// 1e-5 mm at any size. A later Trim or Stitch gives the same body; a later Thicken's offset faces
-/// lie closer to exact.
+/// T-spline Surfaces as 0.69.0 and 0.70.0 saved them. A plain sheet's tolerance is a millionth of its
+/// corner to corner size, at least 1e-5 mm: 5.8e-4 mm for a sheet of 500 x 300. Later steps reach
+/// across gaps within it, so a sheet these releases saved must keep it.
 const RELEASES: [&str; 2] = ["0.69.0", "0.70.0"];
 
 fn design(name: &str, release: &str) -> std::path::PathBuf {
@@ -115,7 +114,7 @@ fn tspline_sheets_saved_by_0_69_0_and_0_70_0_open_save_and_rebuild_as_saved() {
 
 /// `tspline-lid-over-gap-<release>.sc`: the walls of a 500 x 300 x 100 box, a flat T-spline floor and
 /// a T-spline lid 0.0003 above the walls, its middle control point pulled up 40. Within the sheets'
-/// old tolerance (5.8e-4), so both releases sewed the lid on (`Close`) and cut a 40 x 40 pocket 50
+/// tolerance (5.8e-4), so both releases sewed the lid on (`Close`) and cut a 40 x 40 pocket 50
 /// deep into the solid (`Pocket`). The later cut needs the solid, so the lid must still close it.
 ///
 /// By hand: 500 x 300 x 100.0003, less 40 x 40 x 50, plus the bump. On a clamped cubic grid of 4
@@ -135,7 +134,7 @@ fn a_tspline_lid_0_69_0_and_0_70_0_sewed_over_a_small_gap_still_closes_the_solid
 }
 
 /// `tspline-sheet-short-of-its-neighbour-<release>.sc`: two later steps that hold only while a
-/// sheet reaches a neighbour less than its old tolerance (5.8e-4) away.
+/// sheet reaches a neighbour less than its tolerance (5.8e-4) away.
 /// - `Skin`: 500 x 300, its middle control point pulled up 40, trimmed (`Trim1`) by the upright
 ///   sheet `Knife`, 299.9999 long and so 0.00005 short of it at each end, then thickened by 3
 ///   (`Thicken1`, body `Shell`).
@@ -151,7 +150,7 @@ fn later_steps_0_69_0_and_0_70_0_built_across_a_small_gap_beside_a_tspline_sheet
             (b["volume_mm3"].as_f64().unwrap_or(0.0), count("faces"), count("shells"))
         };
         let (volume, faces, shells) = body("Shell");
-        // As both releases saved it; its offset face may move by the sheet's old tolerance.
+        // As both releases saved it; its offset face may move by the sheet's tolerance.
         assert!(
             (volume - 316680.0316886676).abs() < 105535.87 * 583.0 * 1e-6 && (faces, shells) == (6, 1),
             "{when}: {volume}, {faces} faces, {shells} shells"
