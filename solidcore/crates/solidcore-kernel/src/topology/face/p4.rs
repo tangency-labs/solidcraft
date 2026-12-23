@@ -745,10 +745,10 @@ impl<'a> TrimmedFace<'a> {
         for i in 0..nu {
             let u = u0 + (f64::from(i) + 0.5) * du;
             for [a, b] in self.v_spans(u)? {
-                self.kernel.check_cancelled(OP)?;
                 let pieces = ((b - a) / longest).ceil().max(1.0).min(f64::from(nv));
                 let dv = (b - a) / pieces;
                 for j in (0..nv).map(f64::from).take_while(|j| *j < pieces) {
+                    self.kernel.check_cancelled(OP)?;
                     let s = self.sample([u, a + (j + 0.5) * dv])?;
                     out.push((s.point, s.jacobian * du * dv));
                 }

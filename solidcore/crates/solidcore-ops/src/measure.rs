@@ -3845,35 +3845,44 @@ impl Body {
     /// inside their trims, no mesh. Faces are record indices through `order`.
     ///
     /// # Errors
-    /// [`Error::Argument`] for a spacing that is not a length above zero or a `max` of zero; the
-    /// kernel's error (a body without faces, cancellation, an unported step); the body is rolled
-    /// back on error, refusal, cancel or panic.
+    /// [`Error::Argument`] for a spacing that is not a length above zero, a `max` of zero or an
+    /// `order` that does not list one of the body's faces; the kernel's error (a body without
+    /// faces, cancellation, an unported step); the body is rolled back on error, refusal, cancel
+    /// or panic.
     pub fn area_samples(&self, order: &Order, spacing: f64, max: usize) -> Result<AreaSamples> {
         if !(spacing.is_finite() && spacing > 0.0) || max == 0 {
             return Err(Error::Argument);
         }
-        let index = |f: FaceId| order.faces.iter().position(|x| *x == f);
+        let index = |f: FaceId| {
+            order
+                .faces
+                .iter()
+                .position(|x| *x == f)
+                .ok_or(Error::Argument)
+        };
         let made = with_body("area_samples", self, |k, b| {
             Ok(Ok(q::area_samples(k, b, spacing, max)?))
         })??;
-        let mut unsampled: Vec<usize> = made.unsampled.into_iter().filter_map(index).collect();
+        let mut unsampled = made
+            .unsampled
+            .into_iter()
+            .map(index)
+            .collect::<Result<Vec<usize>>>()?;
         unsampled.sort_unstable();
         let mut points = Vec::new();
-        let mut last: Option<(FaceId, Option<usize>)> = None;
+        let mut last: Option<(FaceId, usize)> = None;
         for (f, p, area) in made.points {
             // the points come face by face: each face is looked up once
-            let i = match last {
+            let face = match last {
                 Some((g, i)) if g == f => i,
-                _ => index(f),
+                _ => index(f)?,
             };
-            last = Some((f, i));
-            if let Some(face) = i {
-                points.push(AreaSample {
-                    face,
-                    point: array(p),
-                    area,
-                });
-            }
+            last = Some((f, face));
+            points.push(AreaSample {
+                face,
+                point: array(p),
+                area,
+            });
         }
         // face by face in record order, each face's points in the kernel's order
         points.sort_by_key(|p| p.face);
