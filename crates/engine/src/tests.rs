@@ -2306,8 +2306,8 @@ mod native_cad_import;
 mod nudge_slivers;
 mod offset_behind_bend_saved;
 mod offset_blunt_rounds_saved;
-mod offset_corner_on_the_rim_saved;
 mod offset_over_features;
+mod offset_side_on_a_rim_saved;
 mod offset_two_bosses_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
