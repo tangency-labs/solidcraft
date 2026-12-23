@@ -592,6 +592,37 @@ fn an_offset_that_folds_beside_a_smooth_edge_is_made_in_bounded_work() {
     assert!(polls <= 500_000, "{polls} polls");
 }
 
+/// An offset cut where its geodesics leave a solid with many smooth edges is made in bounded work: the
+/// faces they join are read once, not for each of the hundred or so geodesics that look for where it
+/// is cut (22 s before). A box with its uprights rounded and its front top edge, so that 18 faces
+/// join smoothly round corners that are no plane and no cylinder; a spline on its front, 27.444 to the
+/// side of (19.88, 0, 21.13), of which only a short piece in the front's lower left corner is left. Counted in the kernel's own units of work, the same on every machine.
+#[test]
+fn an_offset_beside_many_smooth_edges_is_made_in_bounded_work() {
+    let [l, w, h] = [52.257, 32.684, 38.3];
+    let block = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(l, w, h)).unwrap();
+    let uprights = [[0.0, 0.0], [0.0, w], [l, 0.0], [l, w]].map(|[x, y]| Vec3::new(x, y, 0.5 * h));
+    let posts = fillet(&block, &uprights, 3.724).unwrap();
+    let body = fillet(&posts, &[Vec3::new(0.5 * l, 0.0, h)], 2.789).unwrap();
+    let through = vec![[32.347, 0.0, 21.986], [21.445, 0.0, 24.893], [28.334, 0.0, 15.144]];
+    let source = [(brep::Curve::Spline { knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], points: through }, [0.0, 1.0])];
+    let toward = Vec3::new(19.88, 0.0, 21.13);
+    let made = |body: &Body| {
+        let face = face_at(body, toward);
+        solidcore_ops::fuel::counting(|| offset_on_face(body, face, OffsetFrom::Curves(&source), 27.444, toward, 1e-2).unwrap())
+    };
+    let ((plain, few), (r, units)) = (made(&posts), made(&body));
+    println!("units: {few} without the top edge rounded, {units} with it");
+    assert!(few <= 16_000 && units <= 16_000, "{few} {units}");
+    // the end at the bottom is on both; the other, at the top, is cut off with the rounded edge
+    assert_eq!((plain.curves.len(), r.curves.len()), (2, 1), "{plain:?} {r:?}");
+    for o in [&plain, &r] {
+        assert!(o.clipped && o.warnings.is_empty(), "{o:?}");
+        let c = points(o.curves.last().unwrap(), 1);
+        assert!(c[0].dist(Vec3::new(3.7239, 0.0, 2.6441)) < 1e-3 && c[1].dist(Vec3::new(5.4382, 0.0, 0.0)) < 2e-3, "{c:?}");
+    }
+}
+
 /// The offset of what is picked is refused where none of its own is left, whatever runs on from it
 /// (#34046), as a face alone refuses it. Two coplanar sheets sewn along x = 20: A, x in [0, 20] and
 /// y in [0, 5], and B, x in [20, 40] and y in [0, 20], whose bottom edges run on into each other.
@@ -739,13 +770,38 @@ fn a_short_piece_of_an_arcs_offset_is_kept_beside_a_joined_face() {
     };
     let arc = brep::Curve::Circle { frame, radius: 15.0 };
     let toward = Vec3::new(10.0, 8.0, 0.0);
-    for source in [[(arc, [5.0 - half, 5.0 + half])], [(spline, [0.0, 1.0])]] {
-        for body in [&a, &joined] {
-            let o = offset_on_face(body, face_at(body, toward), OffsetFrom::Curves(&source), 5.0 - 1e-5, toward, 1e-3).unwrap();
+    for (kind, source) in [("arc", [(arc, [5.0 - half, 5.0 + half])]), ("spline", [(spline, [0.0, 1.0])])] {
+        for (name, body) in [("alone", &a), ("joined", &joined)] {
+            let o = offset_on_face(body, face_at(body, toward), OffsetFrom::Curves(&source), 5.0 - 1e-5, toward, 1e-3)
+                .unwrap_or_else(|e| panic!("{kind} {name}: {e}"));
             assert_eq!((o.curves.len(), &o.pieces[..]), (1, &[OffsetPiece::Picked][..]), "{o:?}");
             assert!(o.clipped && length(&o.curves[0]) < 1e-3, "{o:?}");
             assert!(points(&o.curves[0], 4).iter().all(|p| p.dist(Vec3::new(10.0, 10.0, 0.0)) < 1e-3), "{o:?}");
             assert!(o.spans.iter().all(|[from, to, whole]| (from / whole - 0.5).abs() < 1e-3 && (to / whole - 0.5).abs() < 1e-3), "{o:?}");
+        }
+    }
+}
+
+/// An arc whose offset runs off the face between its ends is cut there, not refused. The arc R20 from
+/// 0.3 either side of its top (16, 10), on the rectangle 40 × 20: 11 up it is the circle R31 about
+/// (16, -10), over the top side y = 20 up to acos(30 / 31) = 0.254688 either side, and on the face
+/// from there to its ends, 31 (0.3 - 0.254688) = 1.40467 each. The kernel doesn't take every sliver of
+/// a circle, which the search for where the geodesics stay asks for. Alone and with a square sewn on.
+#[test]
+fn an_arc_whose_offset_runs_off_between_its_ends_is_cut_there() {
+    let a = flat(&[[0.0, 0.0], [40.0, 0.0], [40.0, 20.0], [0.0, 20.0]]);
+    let b = flat(&[[0.0, -10.0], [40.0, -10.0], [40.0, 0.0], [0.0, 0.0]]);
+    let joined = stitch(&[&a, &b], 1e-6).unwrap();
+    let frame = brep::Frame { origin: [16.0, -10.0, 0.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+    let source = [(brep::Curve::Circle { frame, radius: 20.0 }, [PI / 2.0 - 0.3, PI / 2.0 + 0.3])];
+    let toward = Vec3::new(16.0, 15.0, 0.0);
+    for (name, body) in [("alone", &a), ("joined", &joined)] {
+        let o =
+            offset_on_face(body, face_at(body, toward), OffsetFrom::Curves(&source), 11.0, toward, 1e-3).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(o.clipped && o.curves.len() == 2, "{name}: {o:?}");
+        for c in &o.curves {
+            assert!((length(c) - 1.40467).abs() < 5e-3, "{name}: {} {o:?}", length(c));
+            assert!(points(c, 8).iter().all(|p| (p.dist(Vec3::new(16.0, -10.0, 0.0)) - 31.0).abs() < 2e-3 && p.y < 20.0 + 1e-3), "{name}: {o:?}");
         }
     }
 }

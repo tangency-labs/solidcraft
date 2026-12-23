@@ -321,6 +321,54 @@ pub fn nearest_on_polylines(lines: &[Vec<Vec2>], to: Vec2) -> Option<Vec2> {
     best.map(|(_, foot)| foot)
 }
 
+/// The length of the 3D polyline through `points`.
+#[must_use]
+pub fn polyline_length_3d(points: &[Vec3]) -> f64 {
+    points
+        .iter()
+        .zip(points.iter().skip(1))
+        .map(|(a, b)| a.dist(*b))
+        .sum()
+}
+
+/// The points [`length_along_polyline`] reads a polyline at.
+const ALONG_SAMPLES: usize = 64;
+
+/// How much of the 3D polyline `points`, by length, runs along the polyline `other`: within `near`
+/// of it. Read at the middles of 64 equal parts of its length, so to about a 64th of that. Zero for
+/// a polyline with no length, or whose length is not finite.
+#[must_use]
+pub fn length_along_polyline(points: &[Vec3], other: &[Vec3], near: f64) -> f64 {
+    let whole = polyline_length_3d(points);
+    if !(whole.is_finite() && whole > 0.0) {
+        return 0.0;
+    }
+    let close = |p: Vec3| {
+        other.iter().zip(other.iter().skip(1)).any(|(a, b)| {
+            let run = *b - *a;
+            let along = run.dot(run);
+            let part = if along < NO_DIRECTION_SQ {
+                0.0
+            } else {
+                ((p - *a).dot(run) / along).clamp(0.0, 1.0)
+            };
+            (*a + run * part).dist(p) <= near
+        })
+    };
+    let part = whole / ALONG_SAMPLES as f64;
+    let (mut held, mut read, mut before) = (0usize, 0usize, 0.0);
+    for (a, b) in points.iter().zip(points.iter().skip(1)) {
+        let run = a.dist(*b);
+        while read < ALONG_SAMPLES && (read as f64 + 0.5) * part <= before + run {
+            let at = ((read as f64 + 0.5) * part - before) / run;
+            held += usize::from(close(*a + (*b - *a) * at));
+            read += 1;
+        }
+        before += run;
+    }
+    part * held as f64
+}
+
 /// Runs of a polyline outside a rectangle given by its corners in order, with
 /// `gap` extra space on all sides. The boundary itself can be drawn. An empty
 /// rectangle or one with a side too short to give a direction cuts nothing.
@@ -525,6 +573,35 @@ pub fn run_along(start: Vec3, end: Vec3, points: &[Vec3]) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The polyline (0, 0, 0), (10, 0, 0), (10, 10, 0) is 20 long. Of the line from (4, 0, 0) to
+    /// (14, 0, 0), 10 long, the first 6 run along it, and of the polyline the 6 from x = 4 to 10 and
+    /// the first 0.1 of its second piece, within 0.1 of the line: each to a 64th of its length. A line
+    /// 1 away runs along none of it, one that crosses it only within 0.1 of the crossing, and a
+    /// repeated point changes nothing.
+    #[test]
+    fn length_along_a_polyline_is_what_lies_near_it() {
+        let p = |x: f64, y: f64, z: f64| Vec3::new(x, y, z);
+        let bent = [
+            p(0.0, 0.0, 0.0),
+            p(10.0, 0.0, 0.0),
+            p(10.0, 0.0, 0.0),
+            p(10.0, 10.0, 0.0),
+        ];
+        assert_eq!(polyline_length_3d(&bent), 20.0);
+        let line = [p(4.0, 0.0, 0.0), p(14.0, 0.0, 0.0)];
+        assert!((length_along_polyline(&line, &bent, 0.1) - 6.1).abs() < 10.0 / 64.0);
+        assert!((length_along_polyline(&bent, &line, 0.1) - 6.1).abs() < 20.0 / 64.0);
+        assert_eq!(length_along_polyline(&bent, &bent, 1e-9), 20.0);
+        let away = [p(0.0, 0.0, 1.0), p(10.0, 0.0, 1.0)];
+        assert_eq!(length_along_polyline(&away, &bent, 0.1), 0.0);
+        let over = [p(5.0, -5.0, 0.0), p(5.0, 5.0, 0.0)];
+        assert!(length_along_polyline(&over, &bent, 0.1) <= 0.2 + 10.0 / 64.0);
+        for none in [&[] as &[Vec3], &[p(1.0, 0.0, 0.0)]] {
+            assert_eq!(length_along_polyline(none, &bent, 0.1), 0.0);
+            assert_eq!(length_along_polyline(&bent, none, 0.1), 0.0);
+        }
+    }
 
     /// The Z line through (1, 2, 3), seen by a ray along -Y from (5, 10, 7): the nearest point
     /// of the line is level with the ray, (1, 2, 7). Held to a reach of 2 it stops at (1, 2, 5).

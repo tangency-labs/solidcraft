@@ -6,10 +6,7 @@ use solidcore::math::det;
 use solidcore_record::brep::Brep;
 use solidcore_record::Vec3;
 
-use super::{
-    boundary_chain, chain_stops, ends_across_faces, offset_across_faces, offset_across_faces_legs,
-    stays_across_faces, AcrossOffset,
-};
+use super::{boundary_chain, chain_stops, AcrossOffset, SmoothFaces, StationEnd, MAX_LEGS};
 use crate::curve::{arc_length, OffsetMeasure, OffsetSide};
 use crate::query::Query;
 use crate::sweep::{extrude, Curve, DraftCorner};
@@ -18,6 +15,103 @@ use crate::{Body, Error, Order};
 /// SolidCraft's smooth-edge angle: half a degree.
 const ANGLE: f64 = 0.008_726_646_259_971_648;
 const TOL: f64 = 1e-4;
+
+type OnFace<'a> = &'a dyn Fn(usize, [f64; 3]) -> bool;
+
+/// [`super::offset_across_faces_legs`] on the region of `face`, read for it.
+#[allow(clippy::too_many_arguments)]
+fn offset_across_faces_legs(
+    body: &Body,
+    order: &Order,
+    face: usize,
+    curve: &solidcore_record::brep::Curve,
+    range: [f64; 2],
+    distance: f64,
+    side: OffsetSide,
+    tolerance: f64,
+    angle: f64,
+    on_face: OnFace<'_>,
+    max_legs: usize,
+    measure: OffsetMeasure,
+) -> crate::Result<AcrossOffset> {
+    let on = SmoothFaces::of(body, order, face, angle)?;
+    super::offset_across_faces_legs(
+        &on, face, curve, range, distance, side, tolerance, on_face, max_legs, measure,
+    )
+}
+
+/// [`super::offset_across_faces`], likewise.
+#[allow(clippy::too_many_arguments)]
+fn offset_across_faces(
+    body: &Body,
+    order: &Order,
+    face: usize,
+    curve: &solidcore_record::brep::Curve,
+    range: [f64; 2],
+    distance: f64,
+    side: OffsetSide,
+    tolerance: f64,
+    angle: f64,
+    on_face: OnFace<'_>,
+) -> crate::Result<AcrossOffset> {
+    offset_across_faces_legs(
+        body,
+        order,
+        face,
+        curve,
+        range,
+        distance,
+        side,
+        tolerance,
+        angle,
+        on_face,
+        MAX_LEGS,
+        OffsetMeasure::Surface,
+    )
+}
+
+/// [`super::ends_across_faces`], likewise.
+#[allow(clippy::too_many_arguments)]
+fn ends_across_faces(
+    body: &Body,
+    order: &Order,
+    face: usize,
+    curve: &solidcore_record::brep::Curve,
+    range: [f64; 2],
+    params: &[f64],
+    distance: f64,
+    side: OffsetSide,
+    tolerance: f64,
+    angle: f64,
+    on_face: OnFace<'_>,
+    measure: OffsetMeasure,
+) -> crate::Result<Vec<Option<StationEnd>>> {
+    let on = SmoothFaces::of(body, order, face, angle)?;
+    super::ends_across_faces(
+        &on, face, curve, range, params, distance, side, tolerance, on_face, measure,
+    )
+}
+
+/// [`super::stays_across_faces`], likewise.
+#[allow(clippy::too_many_arguments)]
+fn stays_across_faces(
+    body: &Body,
+    order: &Order,
+    face: usize,
+    curve: &solidcore_record::brep::Curve,
+    range: [f64; 2],
+    distance: f64,
+    side: OffsetSide,
+    tolerance: f64,
+    angle: f64,
+    on_face: OnFace<'_>,
+    measure: OffsetMeasure,
+) -> crate::Result<()> {
+    let on = SmoothFaces::of(body, order, face, angle)?;
+    super::stays_across_faces(
+        &on, face, curve, range, distance, side, tolerance, on_face, measure,
+    )
+}
 
 /// Every point on its face: an untrimmed sheet's faces are their parameter boxes.
 fn anywhere(_: usize, _: [f64; 3]) -> bool {

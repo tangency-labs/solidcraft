@@ -1239,9 +1239,10 @@ fn assert_same_wires(now: &[solidcraft_sketch::Wire], was: &[solidcraft_sketch::
 ///   edge of the half circle at x = 200 by 5 (j1) and 8 (j2) at the default tolerance, which 0.69.0
 ///   cut into 17 pieces each on that face: w1 to w17 and w18 to w34. `Hoop` is lofted between the
 ///   first of each (w1, w18), `Chip` between the second (w2, w19). Now each runs on round the belt
-///   and closes: one curve, 40 + 20 π long, under the first id, which still lies on it, and the
-///   other ids are gone rather than given to other curves. Both bodies are said and kept as saved;
-///   Undo shows `Hoop` rebuilt all round, 3 (40 + 20 π), and no `Chip`.
+///   and closes: one curve, 40 + 20 π long, under the id of the longest piece, the fourth (0.788 long,
+///   as the fourteenth is), which still lies on it. The other ids are gone rather than given to other
+///   curves, and the sketch names them. Both bodies are said and kept as saved; Undo shows neither,
+///   for the pieces they were made from are gone.
 /// - `Post`, a solid cylinder (R20 about (280, 20), 300 up) with a 5 mm fillet round its top, so its
 ///   side has a smooth neighbour, and a 4 mm hole through it along y at x = 285, z = 10. The 3D
 ///   sketch `KC` offsets the bottom circle by 9 and 11, which stay on the side: the hole cuts each
@@ -1260,7 +1261,7 @@ fn offset_rings_beside_a_smooth_edge_saved_by_0_69_0_keep_what_their_ids_mean() 
     let collar = 80.0 * (std::f64::consts::PI - ((5.0 - 3f64.sqrt()) / 20.0).det_acos());
     let saved = area(&mut opened, "Collar");
     assert!((saved - collar).abs() < 5e-3, "{saved} vs {collar}");
-    let hoop = area(&mut opened, "Hoop");
+    let made = ["Hoop", "Chip"].map(|body| area(&mut opened, body));
     let ids = |wires: &[solidcraft_sketch::Wire]| wires.iter().map(|w| w.id.clone()).collect::<Vec<_>>();
     let belt = sketch_wires(&opened, "T");
     assert_eq!(belt.len(), 34, "0.69.0 cut each offset into seventeen pieces");
@@ -1271,13 +1272,15 @@ fn offset_rings_beside_a_smooth_edge_saved_by_0_69_0_keep_what_their_ids_mean() 
         assert!(said.contains(&format!("{body} came out differently")) && said.contains(&format!("{body} Saved Model")), "{body}: {said}");
     }
     assert!(!said.contains("Collar"), "the post's rings are 0.69.0's: {said}");
-    assert!((area(&mut opened, "Hoop") - hoop).abs() < 1e-9, "kept as saved");
+    for (body, was) in ["Hoop", "Chip"].into_iter().zip(made) {
+        assert!((area(&mut opened, body) - was).abs() < 1e-9, "{body} kept as saved");
+    }
     assert!((area(&mut opened, "Collar") - saved).abs() < 1e-6, "{}", area(&mut opened, "Collar"));
     run(&mut opened, "edit.undo", json!({}));
     let rebuilt = sketch_wires(&opened, "T");
-    assert_eq!(ids(&rebuilt), ["w1", "w18"], "one closed curve each, under the first id");
+    assert_eq!(ids(&rebuilt), ["w4", "w21"], "one closed curve each, under the longest piece's id");
     let around = 40.0 + 20.0 * std::f64::consts::PI;
-    for (w, was) in rebuilt.iter().zip([&belt[0], &belt[17]]) {
+    for (w, was) in rebuilt.iter().zip([&belt[3], &belt[20]]) {
         assert_eq!(w.id, was.id);
         // the piece the id named lies on the ring it names now: its middle is on a chord of it,
         // both within the default tolerance (0.01) of the true offset
@@ -1286,12 +1289,62 @@ fn offset_rings_beside_a_smooth_edge_saved_by_0_69_0_keep_what_their_ids_mean() 
         assert!(near < 0.05, "{}: {near}", w.id);
     }
     assert!((link_length(&rebuilt, "j1") - around).abs() < 0.05, "{}", link_length(&rebuilt, "j1"));
-    let round = area(&mut opened, "Hoop");
-    assert!((round - 3.0 * around).abs() < 0.2, "rebuilt round the belt: {round}");
-    let m = run(&mut opened, "inspect.measure", json!({}));
-    assert!(m["bodies"].as_array().unwrap().iter().all(|b| b["name"] != "Chip"), "the pieces Chip was made from are gone: {m}");
+    let said = sketch_warning(&opened, "T");
+    assert!(said.contains("no longer gives the 3D curves w1, w2, w3, w5, w6 and 11 more"), "{said}");
+    assert!(!has_body(&mut opened, "Hoop") && !has_body(&mut opened, "Chip"), "the pieces they were made from are gone");
     assert_same_wires(&sketch_wires(&opened, "KC"), &post);
     assert!((area(&mut opened, "Collar") - saved).abs() < 1e-6, "{}", area(&mut opened, "Collar"));
+}
+
+/// `offset-curve-in-pieces-0.70.0.sc`, saved by the 0.70.0 release CLI, has the offset of one arc edge
+/// cut into pieces with gaps between them, and builds on the longest:
+/// - `Sheet`, 10 up from the line (0, 0)-(20, 0) and the quarter circle R20 about (20, 20) from its
+///   end. The 3D sketch `CA` offsets the arc's bottom edge by 5 and by 8, each in three pieces, 0.2,
+///   28.93 and 0.2 long: w1 to w3 and w4 to w6. `Middle` is lofted between w2 and w5.
+/// - `Block`, the same line and arc at x = 100 and on up x = 140, a solid 20 up with a notch from
+///   z = 3 where y is from 17 to 25. `CB` offsets the arc's bottom edge likewise, in two pieces, 0.47
+///   and 27.58 long: w1, w2 and w3, w4. `Last` is lofted between w2 and w4.
+///
+/// Now each is one curve that runs on over the line too, 20 + 10 π long, and 20 + 20 (π / 2 -
+/// asin(3 / 20)) up to the notch, past which the block's side has one of its own. It covers all the
+/// pieces, so it keeps the longest one's id, wherever that is among them, and the lofts are built on
+/// the whole of it, 3 high. The sketches name the short pieces' ids, which are gone.
+#[test]
+fn an_offset_saved_by_0_70_0_in_pieces_keeps_the_id_of_the_longest() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-curve-in-pieces-0.70.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({ "path": path }));
+    let shape = |s: &Session, sketch: &str| {
+        let wires = sketch_wires(s, sketch);
+        wires.iter().map(|w| (w.id.clone(), w.link.clone().unwrap(), (length(&w.pts) * 100.0).round() as i64)).collect::<Vec<_>>()
+    };
+    let row = |id: &str, link: &str, length: i64| (id.to_string(), link.to_string(), length);
+    let three = |link: &str, ids: [&str; 3]| [row(ids[0], link, 20), row(ids[1], link, 2893), row(ids[2], link, 20)];
+    assert_eq!(shape(&opened, "CA"), [three("j1", ["w1", "w2", "w3"]), three("j2", ["w4", "w5", "w6"])].concat());
+    assert_eq!(shape(&opened, "CB"), [row("w1", "j1", 47), row("w2", "j1", 2758), row("w3", "j2", 47), row("w4", "j2", 2758)]);
+    let said = opened.settle_recheck(true).join(" ");
+    for body in ["Middle", "Last"] {
+        assert!(said.contains(&format!("{body} came out differently")) && said.contains(&format!("{body} Saved Model")), "{body}: {said}");
+    }
+    run(&mut opened, "edit.undo", json!({}));
+    let whole = 20.0 + 10.0 * std::f64::consts::PI;
+    let to_notch = 20.0 + 20.0 * (std::f64::consts::FRAC_PI_2 - 0.15f64.det_asin());
+    for (sketch, body, ids, long) in [("CA", "Middle", ["w2", "w5"], whole), ("CB", "Last", ["w2", "w4"], to_notch)] {
+        let wires = sketch_wires(&opened, sketch);
+        for (id, link) in ids.into_iter().zip(["j1", "j2"]) {
+            let w = wires.iter().find(|w| w.id == id).unwrap_or_else(|| panic!("{sketch}: no {id}"));
+            assert_eq!(w.link.as_deref(), Some(link));
+            assert!((length(&w.pts) - long).abs() < 0.05, "{sketch} {id}: {} vs {long}", length(&w.pts));
+        }
+        let made = area(&mut opened, body);
+        assert!((made - 3.0 * long).abs() < 0.1, "{body} on the joined curves: {made} vs {}", 3.0 * long);
+    }
+    assert_eq!(sketch_wires(&opened, "CA").len(), 2);
+    let said = sketch_warning(&opened, "CA");
+    assert!(said.contains("no longer gives the 3D curves w1, w3") && said.contains("no longer gives the 3D curves w4, w6"), "{said}");
+    let said = sketch_warning(&opened, "CB");
+    assert!(said.contains("no longer gives the 3D curve w1") && said.contains("no longer gives the 3D curve w3"), "{said}");
 }
 
 /// A solid 20 tall whose front, right-hand corner and right side are smooth, (0, 0)-(20, 0), the
