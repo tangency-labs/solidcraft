@@ -472,7 +472,8 @@ const STRAY: [f64; 2] = [3.0, 1e-5];
 /// In space, where the distance is never longer than along the face: too far there is too far. Too
 /// near there is so on a plane, within half the distance on any face (nearer only on one folded
 /// tighter than any inset reaches), and otherwise on the curved one-face `sheet` where a geodesic
-/// so short joins the two ([`along_face`]). An edge that can't be measured fails the check
+/// and the gap it leaves to the edge are together so short ([`along_face`]), or none can be
+/// measured. An edge that can't be measured fails the check
 /// ([`nearest_on_edge`]).
 pub(crate) fn lies_the_distance_inside(
     r: &brep::Brep,
@@ -491,9 +492,9 @@ pub(crate) fn lies_the_distance_inside(
         }
         let Some(sheet) = sheet.filter(|_| apart >= 0.5 * distance) else { return Ok(true) };
         match along_face(sheet, e, p, nearest, distance, size) {
-            Ok((along, met)) => Ok(met && along < least),
+            Ok((along, off)) => Ok(along + off < least),
             Err(e @ KernelError::Stopped(_)) => Err(e),
-            Err(_) => Ok(false),
+            Err(_) => Ok(true),
         }
     };
     let own_seams: Vec<usize> = cut.faces.iter().flat_map(self::seams).collect();
@@ -569,13 +570,14 @@ const AIMS: usize = 8;
 /// How far the edge `e` lies from `p` along the one-face `sheet`, `nearest` its point nearest `p`
 /// in space: the length of the geodesic from `p` to where it meets the edge, aimed at `nearest`
 /// and then at the edge's point nearest to where it passed. Where the two distances differ by a
-/// thousandth at most, the geodesic so aimed is the shortest to within about a millionth. Also
-/// whether the last one meets the edge, and so is a way there of that length.
-fn along_face(sheet: &brep::Brep, e: &brep::Edge, p: Vec3, nearest: Vec3, distance: f64, size: f64) -> Result<(f64, bool)> {
+/// thousandth at most, the geodesic so aimed is the shortest to within about a millionth. Also how
+/// far from the edge the last one still passes: nothing where it meets it, a hair where the point
+/// aimed at is the edge's end, more where the face ends on the way.
+fn along_face(sheet: &brep::Brep, e: &brep::Edge, p: Vec3, nearest: Vec3, distance: f64, size: f64) -> Result<(f64, f64)> {
     let fine = size * 1e-9;
     let unmeasured = |e| crate::body::ops_failure(UNMEASURED, e);
     crate::watch::under_stop(|| {
-        let (mut aim, mut along, mut met) = (nearest, 0.0, false);
+        let (mut aim, mut along, mut gap) = (nearest, 0.0, f64::INFINITY);
         for _ in 0..AIMS {
             let line = solidcore_ops::curve::geodesic_toward(sheet, p.into(), aim.into(), 1.01 * distance, size * 1e-7).map_err(unmeasured)?;
             let passes = solidcore_ops::curve::closest_point(&line.curve, aim.into(), fine)
@@ -583,13 +585,13 @@ fn along_face(sheet: &brep::Brep, e: &brep::Edge, p: Vec3, nearest: Vec3, distan
                 .ok_or_else(|| KernelError::Failed(format!("{UNMEASURED}: no point of it is nearest")))?;
             along = passes.parameter;
             let (off, next) = nearest_on_edge(e, Vec3::from(passes.point), size)?;
-            met = off <= size * 1e-7;
-            if met {
+            gap = off;
+            if off <= size * 1e-7 {
                 break;
             }
             aim = next;
         }
-        Ok((along, met))
+        Ok((along, gap))
     })
 }
 

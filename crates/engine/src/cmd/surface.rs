@@ -7183,6 +7183,38 @@ mod tests {
         }
     }
 
+    /// A leaning notch, corners (-30, 0), (-26, 2), (-27, 0) seen from the front, in the bottom edge
+    /// of a quarter wall of radius 50, 38 high, and its mirror image. Further than 11 mm in, the
+    /// kept part's own corner is what lies nearest the notch's: a cut that leaves out the arc about
+    /// (-26, 2) keeps 7.3 and 5.7 mm² too much. The areas are those of the unrolled wall: what lies
+    /// at least the distance from its outline. Such a wall may be refused, never built wrong.
+    #[test]
+    fn inset_never_leaves_out_the_arc_round_a_leaning_notch_in_a_wall() {
+        for (distance, want) in [("13", 623.218), ("14", 499.676)] {
+            for side in [1.0, -1.0] {
+                let mut s = Session::default();
+                run(&mut s, "sketch.create", json!({"name": "F", "plane": "XY"}));
+                let half = 50.0 * std::f64::consts::FRAC_1_SQRT_2;
+                let arc = run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [half, -half], "sweep": 90}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.extrude", json!({"sketch": "F", "distance": "38", "body_name": "S", "curves": arc["curves"]}));
+                run(&mut s, "sketch.create", json!({"name": "H", "plane": {"origin": [50, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}}));
+                let mut notch = [[-40.0 * side, -5.0], [-26.0 * side, 2.0], [-29.5 * side, -5.0]];
+                if side < 0.0 {
+                    notch.reverse();
+                }
+                run(&mut s, "sketch.line", json!({"points": notch}));
+                run(&mut s, "sketch.finish", json!({}));
+                let keep = json!([[50, 0, 19]]);
+                run(&mut s, "surface.trim", json!({"body": "S", "curves": {"sketch": "H"}, "keep": keep}));
+                match s.execute("surface.inset", &json!({"body": "S", "distance": distance, "keep": keep, "name": "In"})) {
+                    Ok(_) => assert!((area(&s, "S") - want).abs() < 0.1, "{distance} {side}: {} vs {want}", area(&s, "S")),
+                    Err(e) => assert!(e.to_string().contains("does not come out that far"), "{distance} {side}: {e}"),
+                }
+            }
+        }
+    }
+
     /// Inset Surface by 2 on a cylinder, a cone and a sphere (#34969), against what each unrolls
     /// or turns to: a quarter wall of radius 10, 20 high, (5 pi - 4) x 16; a cone from radius 4 to
     /// 10 over 8 (10 along its side), the band 2 to 8 along it, pi (5.2 + 8.8) 6; a hemisphere of
