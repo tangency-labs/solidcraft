@@ -231,6 +231,37 @@ fn a_design_saved_with_a_hole_to_a_point_near_a_face_keeps_its_saved_hole_and_sa
     crate::wait_for_kept_designs();
 }
 
+/// #33713: `thread-on-countersink-before-33713.sc`, written by the 0.69.0 release CLI: a 20 x 20 x
+/// 12 Block "B", a Hole 5 mm across with a 10 mm 90 degree countersink at (10, 10), an M5 Thread on
+/// its bore with ends chamfered 1 mm and `cone_tip`. That release left a ring ledge below the
+/// countersink. CLI measurements: the file 4492.7875; each chamfered end of a Thread on a plain
+/// 5 mm hole cuts 2.7157. From geometry, the Hole alone is 4498.9307, so the rebuilt body, without
+/// the ledge, is 4498.9307 - 2.7157 = 4496.2150. This build's kernel result numbers are higher than
+/// that release's, so the file is evaluated again whatever the salt says; the salt, for a design
+/// saved by a build with the same numbers, is checked by the doc test
+/// `a_thread_with_cone_tips_is_salted_and_one_without_is_not`. The window shows the file as saved,
+/// says B came out differently, and Undo shows the rebuilt body (radius 2.5 at 2.55 mm depth).
+#[test]
+fn a_thread_on_a_countersunk_hole_saved_by_the_last_release_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/thread-on-countersink-before-33713.sc");
+    let mut window = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    window.execute("doc.open", &json!({"path": path})).unwrap();
+    let saved = volumes(&window)[0].1;
+    assert!((saved - 4492.7875).abs() < 1e-3, "shown as saved, with the ledge: {saved}");
+    let said = window.settle_recheck(true).join(" ");
+    assert!(said.contains("B came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!((volumes(&window)[0].1 - saved).abs() < 1e-6, "kept as saved");
+    window.execute("edit.undo", &json!({})).unwrap();
+    let rebuilt = volumes(&window)[0].1;
+    assert!((rebuilt - 4496.2150).abs() < 1e-3, "Undo shows the rebuilt body, without the ledge: {rebuilt}");
+    let top = cad_values::Vec3::new(10.0, 10.0, 12.0);
+    let down = cad_values::Vec3::new(0.0, 0.0, -1.0);
+    for r in crate::thread_tests::end_radii(&window, top, down, 2.55, true, 9.0) {
+        assert!((r - 2.5).abs() < 4e-3, "the rebuilt body has no ledge: radius {r} at 2.55 mm depth");
+    }
+    crate::wait_for_kept_designs();
+}
+
 /// A 10 x 20 x 30 `Block` (`w` long) beside a 5 mm cube `Other`, saved by a build that made `Block`
 /// 40 tall: an open here keeps that one. Its path.
 fn block_saved_taller(dir: &std::path::Path) -> std::path::PathBuf {
@@ -845,4 +876,35 @@ fn a_base_body_from_remove_history_is_not_a_kept_one() {
     s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": 30})).unwrap();
     s.execute("body.remove_history", &json!({"body": "Block"})).unwrap();
     assert!(s.kept_as_saved().is_empty());
+}
+
+/// A painted face is said to have lost its look only when the body no longer has that face: not on
+/// the same body, and not on one with the face at the same place under another name, but on one
+/// that lies somewhere else.
+#[test]
+fn a_look_is_lost_only_with_its_face() {
+    let boxed = |x: f64, before: u32| {
+        let mut s = Session::default();
+        // Features before it give the box, and so its faces, another number.
+        for k in 0..before {
+            s.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1, "corner": [900, 50 * k, 0]})).unwrap();
+        }
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "name": "Made", "body_name": "Part"})).unwrap();
+        s
+    };
+    let mut painted = boxed(0., 0);
+    painted.execute("appearance.assign", &json!({"body": "Part", "faces": [[5, 5, 10], [5, 5, 0]], "color": "#cc3300"})).unwrap();
+    let was = painted.model.state();
+    let said = |other: &Session| {
+        // The looks as they are carried over: found by their place, their names are not known here.
+        let mut doc = (*other.doc).clone();
+        doc.appearances.faces.clone_from(&painted.doc.appearances.faces);
+        for face in &mut doc.appearances.faces {
+            face.name = None;
+        }
+        super::remove_history::lost_looks((&painted.doc, was.body("Part").unwrap()), (&doc, other.model.state().body("Part").unwrap()))
+    };
+    assert_eq!(super::remove_history::lost_looks((&painted.doc, was.body("Part").unwrap()), (&painted.doc, was.body("Part").unwrap())), None);
+    assert_eq!(said(&boxed(0., 1)), None, "the same faces, found by their place");
+    assert_eq!(said(&boxed(500., 1)).as_deref(), Some("the appearance of 2 faces could not be kept"));
 }
