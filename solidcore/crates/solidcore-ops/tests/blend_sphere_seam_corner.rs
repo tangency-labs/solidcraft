@@ -213,7 +213,8 @@ fn corner_rounded_about(spin: f64, picks: &[[f64; 3]], r: f64) -> Body {
             )
         })
         .collect();
-    let made = blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+    let made = blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+        .unwrap_or_else(|e| panic!("spin {spin}, r {r}, {picks:?}: {e:?}"));
     assert_eq!(made.dropped, vec![false; picks.len()]);
     b.check_solid().unwrap();
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
