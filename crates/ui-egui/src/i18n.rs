@@ -2525,7 +2525,7 @@ mod tests {
         assert_eq!(de.given_name("Extrude1"), "Extrusion1");
         assert_eq!(de.given_name("Fillet12"), "Verrundung12");
         assert_eq!(de.given_name("RectangularPattern2"), "Rechteckmuster2");
-        assert_eq!(de.dynamic("Hole3"), "Loch3");
+        assert_eq!(de.dynamic("Hole3"), "Bohrung3");
         for name in ["Extrude", "Extrude 1", "MyExtrude1", "42", "Fillet1a"] {
             assert_eq!(de.given_name(name), name);
         }
@@ -2563,6 +2563,22 @@ mod tests {
         assert_eq!(de.command("sketch.fillet", "Fillet"), "Verrunden");
         assert_eq!(de.label("FILLET"), "VERRUNDEN");
         assert_eq!(de.text("ui.weld.type.fillet"), "Kehlnaht");
+    }
+
+    /// These languages have a translation for each of these labels under a message id, which an
+    /// entry under the English text itself would hide.
+    #[test]
+    fn labels_the_german_gaps_name_keep_their_translation_in_other_languages() {
+        install();
+        for id in ["ar", "he", "ja", "vi", "zh"] {
+            let locale = Locale::for_language(id);
+            assert_eq!(locale.catalog().id, id);
+            for label in ["Vertex", "Part"] {
+                assert_ne!(locale.label(label), label, "{id}");
+            }
+            assert_eq!(locale.label("Arc"), locale.text("ui.arc"), "{id}");
+        }
+        assert_eq!(Locale::for_language("zh").label("Projection"), "投影法");
     }
 
     #[test]
