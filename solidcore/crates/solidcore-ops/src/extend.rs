@@ -34,6 +34,12 @@
 //! before, said so ([`ExtendNote::MiddleOnly`]). A caller that grows a sheet's faces one by one
 //! and sews them asks the middle ([`Measure::AtMiddle`]).
 //!
+//! A caller that extends several sides of one such face, one after the other, asks first which of
+//! them grow the surface alike all along ([`side_is_uniform`]). The first to grow its trim
+//! instead leaves the face trimmed within its surface: a side that has to grow the surface comes
+//! before it, and one after it says it was all of a side ([`Measure::AllAlongItsSide`]), as past
+//! that side there is only the surface's continuation, flat where a flat run-off is asked.
+//!
 //! A face on a curved surface that is not its surface's whole box, or whose edge is not all of
 //! one side of it (a trimmed edge), or that has holes, grows its trim within the surface the
 //! same way, the plane's straight lines the surface's geodesics, as the kernel's
@@ -108,6 +114,12 @@ pub enum Measure {
     /// built the surface grows past the side as [`Measure::AtMiddle`] has it, with
     /// [`ExtendNote::MiddleOnly`].
     AllAlong,
+    /// As [`Measure::AllAlong`], for an edge that was all of one side of its surface's box before
+    /// the sides extended ahead of it ([`side_is_uniform`]). Where one of those left the face
+    /// trimmed within its surface, a [`Continuation::Ruled`] extension grows the trim too: past
+    /// that side lies the surface's flat continuation only, not the bending surface that
+    /// [`FLAT_RUN_OFF_OF_A_TRIMMED_EDGE`] is about.
+    AllAlongItsSide,
     /// At the middle of the side of its surface's box the edge runs along, for a curved face
     /// that is that whole box: one extension parameter for the whole side, solved there
     /// ([`Surface::extended_by_distance`]). For a caller that grows the faces of a sheet one
@@ -465,12 +477,7 @@ pub fn extend_sheet_keeping(
         .iter()
         .map(|&e| order.edges.get(e).copied().ok_or(Error::Argument))
         .collect::<Result<Vec<EdgeId>>>()?;
-    let how = match how {
-        Continuation::Natural => Continuity::Natural,
-        Continuation::Tangent => Continuity::Tangent,
-        Continuation::Curvature => Continuity::Curvature,
-        Continuation::Ruled => Continuity::Ruled,
-    };
+    let how = continuity(how);
     // the sheet is only read: the result is a new body, and the record's edge is the sheet's own
     read_body("extend_sheet", sheet, |k, b| {
         let faces = brep_p1::faces(b, None)?;
@@ -493,6 +500,52 @@ pub fn extend_sheet_keeping(
         }
     })
     .and_then(|r| r.map(|(b, note)| (Body::new(b), note)))
+}
+
+/// The kernel's name for `how`.
+fn continuity(how: Continuation) -> Continuity {
+    match how {
+        Continuation::Natural => Continuity::Natural,
+        Continuation::Tangent => Continuity::Tangent,
+        Continuation::Curvature => Continuity::Curvature,
+        Continuation::Ruled => Continuity::Ruled,
+    }
+}
+
+/// Whether record edge `edge` of `sheet`, one curved face that is its surface's whole box, the
+/// edge all of one side of it, extended as `how` says grows the surface by one distance all along
+/// it ([`Surface::distance_is_uniform`]), and so leaves the face its surface's whole box. Where
+/// it does not, [`Measure::AllAlong`] grows its trim, or the surface at the side's middle. `None`
+/// for any other sheet or edge. Nothing is built.
+///
+/// # Errors
+/// [`Error::Argument`] for an edge past the record's list; the kernel's errors.
+pub fn side_is_uniform(
+    sheet: &Body,
+    order: &Order,
+    edge: usize,
+    how: Continuation,
+) -> Result<Option<bool>> {
+    let picked = *order.edges.get(edge).ok_or(Error::Argument)?;
+    let how = continuity(how);
+    read_body("side_is_uniform", sheet, |k, b| {
+        let faces = brep_p1::faces(b, None)?;
+        let [f] = faces.as_slice() else {
+            return Ok(None);
+        };
+        let Some(surf) = face_p2::surface(b, *f)?.cloned() else {
+            return Ok(None);
+        };
+        if surf.reaches_past_trims() {
+            return Ok(None);
+        }
+        let holed = face_p2::loops(b, *f, false, None)?.len() != 1;
+        let dom = face_p2::uv_domain(b, *f)?;
+        match whole_box_side(k, b, *f, &surf, &dom, holed, picked)? {
+            Ok(side) => Ok(Some(surf.distance_is_uniform(k, side, how)?)),
+            Err(_) => Ok(None),
+        }
+    })
 }
 
 /// An extension with nothing to say about it.
@@ -524,10 +577,15 @@ fn one_face(
         // middle is asked); one trimmed within its surface (or with holes) grows its trim
         // within the surface, the surface continued past its box where the trim needs it
         // (a flat run-off is not the trim grown along the bending surface: it is refused with
-        // its own reason, for the caller to build from the edge)
+        // its own reason, for the caller to build from the edge; past what was a side of the box
+        // the surface is its flat continuation)
         let grow = match whole_box_side(k, b, f, &surf, &dom, holed, picked)? {
             Ok(s) => s,
-            Err(e) if trimmed_within(&e) && how == Continuity::Ruled => {
+            Err(e)
+                if trimmed_within(&e)
+                    && how == Continuity::Ruled
+                    && measure != Measure::AllAlongItsSide =>
+            {
                 return Ok(Err(Error::Unsupported(FLAT_RUN_OFF_OF_A_TRIMMED_EDGE)))
             }
             Err(e) if trimmed_within(&e) => {
@@ -980,12 +1038,7 @@ pub fn extend_distances_at_corners(
         .iter()
         .map(|&e| order.edges.get(e).copied().ok_or(Error::Argument))
         .collect::<Result<Vec<EdgeId>>>()?;
-    let how = match how {
-        Continuation::Natural => Continuity::Natural,
-        Continuation::Tangent => Continuity::Tangent,
-        Continuation::Curvature => Continuity::Curvature,
-        Continuation::Ruled => Continuity::Ruled,
-    };
+    let how = continuity(how);
     read_body("extend_distances_at_corners", sheet, |k, b| {
         let faces = brep_p1::faces(b, None)?;
         let mut picks = Vec::new();

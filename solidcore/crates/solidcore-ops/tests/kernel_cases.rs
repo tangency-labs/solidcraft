@@ -698,6 +698,8 @@ fn call_with_copy(
             let measure = match p["measure"].as_str() {
                 None => Measure::AllAlong,
                 Some("middle") => Measure::AtMiddle,
+                // a side extended after another of the same face
+                Some("side") => Measure::AllAlongItsSide,
                 Some(m) => {
                     return Err(Stop::Unsupported(format!(
                         "extend_sheet: measure {m} not ported"

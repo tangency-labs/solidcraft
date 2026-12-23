@@ -136,6 +136,7 @@ impl Brep {
             let edge = trace::picks(self, trace::PickKind::NearestEdge, &[point], tolerance);
             let mut params = match measure {
                 Measure::AllAlong => json!({"edge": edge, "distance": distance, "how": how}),
+                Measure::AllAlongItsSide => json!({"edge": edge, "distance": distance, "how": how, "measure": "side"}),
                 Measure::AtMiddle => json!({"edge": edge, "distance": distance, "how": how, "measure": "middle"}),
             };
             if let (false, Some(params)) = (kept.is_empty(), params.as_object_mut()) {
@@ -144,6 +145,15 @@ impl Brep {
             params
         });
         r.map(|b| (b, note))
+    }
+
+    /// Whether the edge nearest `point` (within `tolerance`), extended as `how` says, grows the
+    /// surface of `self` by one distance all along it, leaving the face its surface's whole box:
+    /// solidcore-ops' [`solidcore_ops::extend::side_is_uniform`]. `None` where the edge is not all of
+    /// one side of the box of a curved one-face sheet. Nothing is built. For a caller that extends
+    /// several sides and has to choose their order.
+    pub fn side_is_uniform(&self, point: [f64; 3], tolerance: f64, how: Continuation) -> Result<Option<bool>> {
+        core::trim::side_is_uniform(self.core(), point, tolerance, how)
     }
 
     /// How far each edge of `self` nearest one of `points` (within `tolerance`) moves across its
