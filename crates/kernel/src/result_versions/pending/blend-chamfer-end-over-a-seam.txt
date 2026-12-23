@@ -1,0 +1,1 @@
+blend: a chamfer whose end runs over the seam of a hole or cylinder beside it has its set size there (#38020)

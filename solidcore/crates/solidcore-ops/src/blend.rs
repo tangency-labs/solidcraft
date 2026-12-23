@@ -86,7 +86,8 @@ use solidcore::blend::pinched_wall::{
 use solidcore::blend::round_room::rounds_cross;
 use solidcore::blend::rounds_run_into::rounds_run_into;
 use solidcore::blend::seam_pieces::{
-    chain_off_short_seam_pieces, short_seam_piece_faces, swept_walls, with_swept_walls, PieceLength,
+    chain_off_short_seam_pieces, chamfer_off_seams, chamfer_seam_piece_faces,
+    short_seam_piece_faces, swept_walls, with_swept_walls, PieceLength,
 };
 use solidcore::blend::touching_faces::{plan as touching_plan, round_face, TouchingRound};
 use solidcore::error::blend::BlendFailure;
@@ -7112,7 +7113,8 @@ fn blend_on_body_inner(
             // a closed face's seam that touches the chain, or cuts off a piece of it no longer
             // than the chamfer reaches: moved off the chain first, on a copy, the pieces joined,
             // as for the rounds below (#19691, solidcore#3474)
-            let off = off_short_seam_pieces(k, b, &picked, &picked, each, trim.pieces)?;
+            // and a seam one of its ends would run over (solidcraft#38020)
+            let off = off_short_seam_pieces(k, b, &picked, &picked, each, trim.pieces, true)?;
             let (picked, each) = match off {
                 Some(off) => {
                     *b = off.body;
@@ -7230,7 +7232,7 @@ fn blend_on_body_inner(
     // off no longer than the blend reaches, or a seam that touches the chain: the seam moved off
     // the chain first, on a copy, the pieces joined (#19691, #23648, #19689, solidcore#3474)
     let (picked, sizes, asked, places, remapped_turns) =
-        match off_short_seam_pieces(k, b, &picked, &asked, &sizes, trim.pieces)? {
+        match off_short_seam_pieces(k, b, &picked, &asked, &sizes, trim.pieces, false)? {
             Some(off) => {
                 *b = off.body;
                 let sizes = off
@@ -7634,7 +7636,8 @@ struct OffSeamPieces {
 /// of closed faces where a seam's vertex cuts off a piece of it no longer than its size (or, for
 /// [`PieceLength::AnyConcave`], a concave piece of any length), or
 /// where a seam touches it at a vertex ([`chain_off_short_seam_pieces`]; a size is how far a
-/// round reaches from its edge at a right wedge), with each pick as it is on the copy and its
+/// round reaches from its edge at a right wedge), and for a `chamfer` off the seams its ends would
+/// run over too ([`chamfer_off_seams`]), with each pick as it is on the copy and its
 /// place in `picked`, and `asked` as the copy's edges.
 /// `None`, nothing copied, where no seam cuts off such a piece or touches the chain; `None` too
 /// where the turn fails: a seam is only the surface's parameterisation, and the body is blended
@@ -7649,11 +7652,17 @@ fn off_short_seam_pieces(
     asked: &[EdgeId],
     sizes: &[f64],
     length: PieceLength,
+    chamfer: bool,
 ) -> solidcore::Result<Option<OffSeamPieces>> {
     if sizes.len() != picked.len() || !sizes.iter().all(|&s| size_ok(s)) {
         return Ok(None);
     }
-    if short_seam_piece_faces(k, b, picked, sizes, length)?.is_empty() {
+    let faces = if chamfer {
+        chamfer_seam_piece_faces(k, b, picked, sizes, length)?
+    } else {
+        short_seam_piece_faces(k, b, picked, sizes, length)?
+    };
+    if faces.is_empty() {
         return Ok(None);
     }
     // a copy's ids are its own: the picks are mapped through the copy
@@ -7675,7 +7684,12 @@ fn off_short_seam_pieces(
                 .unwrap_or(a)
         })
         .collect();
-    match chain_off_short_seam_pieces(k, &mut c, &picks, sizes, &[], length) {
+    let turn = if chamfer {
+        chamfer_off_seams
+    } else {
+        chain_off_short_seam_pieces
+    };
+    match turn(k, &mut c, &picks, sizes, &[], length) {
         Ok(Some(kept)) => Ok(Some(OffSeamPieces {
             body: c,
             kept,
@@ -10215,14 +10229,8 @@ fn chamfer_sides_session(
             // pieces chamfered along different sides stay apart: joined, one edge runs along one
             // face
             let off = if across.iter().all(Option::is_some) {
-                chain_off_short_seam_pieces(
-                    k,
-                    b,
-                    &picked,
-                    std::slice::from_ref(&reach),
-                    &faces,
-                    length,
-                )
+                // and a seam one of its ends would run over (solidcraft#38020)
+                chamfer_off_seams(k, b, &picked, std::slice::from_ref(&reach), &faces, length)
             } else {
                 Ok(None)
             };
