@@ -959,6 +959,14 @@ pub(super) fn stable_profiles(s: &Session, kind: &mut FeatureKind, exact: bool) 
     Ok(())
 }
 
+/// A patch's 3D loops, given by index, are kept by their curves too, so they stay the same loops
+/// when others are deleted (#36913).
+pub(super) fn stable_patch_loops(s: &Session, kind: &mut FeatureKind) {
+    if let FeatureKind::Patch { sketch: Some(sketch), profiles_3d, loops_3d, .. } = kind {
+        *loops_3d = s.model.state().sketch(sketch.0).map(|ss| solidcraft_doc::capture_patch_loops(ss, profiles_3d)).unwrap_or_default();
+    }
+}
+
 /// [`stable_profiles`] for one selection of one sketch. A mixed list keeps each entry as that
 /// entry's own form is kept when it is alone in a list: an index by the curves around its region,
 /// a point by the point, a curve pick by its curves.
@@ -1529,6 +1537,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     // sketch's profiles (a face sketch's projected outline rebuilt), never the curves.
     check_drawn_material(&kind, "profiles")?;
     stable_profiles(s, &mut kind, exact_regions(p))?;
+    stable_patch_loops(s, &mut kind);
     // Blends remember where their edges sat, to find them again after upstream edits.
     let (refs, names) = match &kind {
         FeatureKind::Fillet { edges, body, .. } | FeatureKind::Chamfer { edges, body, .. } | FeatureKind::Dogbone { edges, body, .. }

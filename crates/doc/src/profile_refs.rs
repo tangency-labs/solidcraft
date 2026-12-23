@@ -2,7 +2,7 @@
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 
-use crate::{CurveSide, DocError, ProfileSel, Result, SidedCurve, SolvedSketch, WholeProfileBoundary};
+use crate::{CurveSide, DocError, Loop3d, ProfileSel, Result, SidedCurve, SolvedSketch, WholeProfileBoundary};
 
 const MAX_SELECTIONS: usize = 128;
 /// Grid cells picked together can number in the hundreds (#33081). Only references
@@ -186,6 +186,51 @@ pub fn profile_selection_indices_lenient(ss: &SolvedSketch, selection: &ProfileS
     let mut notes = Vec::new();
     let indices = selection_indices(ss, selection, Some(&mut notes))?;
     Ok((indices, notes))
+}
+
+/// Each planar 3D loop's outer boundary as a set of curves, in the order the loops are listed.
+fn loop_boundaries(ss: &SolvedSketch) -> Vec<BTreeSet<&str>> {
+    ss.profiles_3d.iter().map(|p| p.outer_curves.iter().map(String::as_str).collect()).collect()
+}
+
+/// The curves that name the 3D loops at `indices`, to save with a patch; empty when the sketch
+/// lacks one of them.
+pub fn capture_patch_loops(ss: &SolvedSketch, indices: &[usize]) -> Vec<Loop3d> {
+    let now = loop_boundaries(ss);
+    let named = indices.iter().map(|&i| {
+        let curves = now.get(i)?;
+        let nth = now.iter().take(i).filter(|other| *other == curves).count();
+        Some(Loop3d { curves: curves.iter().map(|id| id.to_string()).collect(), nth })
+    });
+    named.collect::<Option<Vec<_>>>().unwrap_or_default()
+}
+
+/// Where a patch's 3D loops are in the sketch's list now: one entry per index in `indices`, `None`
+/// for a loop that is gone. `saved` names the loops by their curves; without it (a design saved
+/// before it was) the indices stand.
+///
+/// A loop bounded by exactly the saved curves is it. Failing that, the only loop that has all of
+/// them and more (a corner was rounded), or only curves among them (the rounding was taken out).
+/// Anything less could be a neighbour that shares a side, so it is never taken.
+pub fn patch_loops(ss: &SolvedSketch, indices: &[usize], saved: &[Loop3d]) -> Vec<Option<usize>> {
+    if saved.is_empty() {
+        return indices.iter().map(|&i| (i < ss.profiles_3d.len()).then_some(i)).collect();
+    }
+    let now = loop_boundaries(ss);
+    let find = |want: &Loop3d| {
+        let curves: BTreeSet<&str> = want.curves.iter().map(String::as_str).collect();
+        if curves.is_empty() {
+            return None;
+        }
+        let mut same = now.iter().enumerate().filter(|(_, l)| **l == curves).map(|(i, _)| i).peekable();
+        if same.peek().is_some() {
+            return same.nth(want.nth);
+        }
+        let mut near = now.iter().enumerate().filter(|(_, l)| l.is_superset(&curves) || (!l.is_empty() && l.is_subset(&curves))).map(|(i, _)| i);
+        let only = near.next()?;
+        near.next().is_none().then_some(only)
+    };
+    (0..indices.len()).map(|k| saved.get(k).and_then(find)).collect()
 }
 
 /// What a feature's profile selection falls back to when evaluated: one note per curve loop that

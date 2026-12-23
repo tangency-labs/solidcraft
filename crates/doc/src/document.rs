@@ -338,6 +338,18 @@ pub enum ProfileSel {
     Mixed { picks: Vec<ProfileSel> },
 }
 
+/// A planar 3D loop of a sketch by the curves of its outer boundary.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(deny_unknown_fields)]
+pub struct Loop3d {
+    /// The boundary's curve ids, each once, sorted.
+    pub curves: Vec<String>,
+    /// Which one it is among the sketch's loops bounded by exactly these curves, in their order (a
+    /// single curve that crosses itself bounds several).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub nth: usize,
+}
+
 /// The side of a sketch curve a region lies on: inside or outside a circle or arc (toward its
 /// centre or away from it), left or right of a line seen from its start to its end, or both
 /// sides, where the region's outline runs along the curve on one side and on the other (a ring
@@ -3942,6 +3954,11 @@ pub enum FeatureKind {
         /// patched in the plane it lies in (#741).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         profiles_3d: Vec<usize>,
+        /// What each of `profiles_3d` is bounded by, in the same order: the loop is found again by
+        /// these curves on every evaluation, whatever its index has become (#36913). Empty in
+        /// designs saved before, which go by the index until the patch is edited.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        loops_3d: Vec<Loop3d>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<BodyName>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -5721,6 +5738,10 @@ impl CoilEndCut {
 }
 
 fn is_zero_i8(v: &i8) -> bool {
+    *v == 0
+}
+
+fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 

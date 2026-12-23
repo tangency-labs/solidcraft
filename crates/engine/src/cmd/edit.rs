@@ -2955,6 +2955,14 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         }
         super::features::stable_profiles(s, &mut nf.kind, false)?;
     }
+    // A patch's 3D loops picked anew, or saved before their curves were: their curves now.
+    if let FeatureKind::Patch { sketch, profiles_3d, loops_3d, .. } = &nf.kind {
+        let same_sketch = matches!(&f.kind, FeatureKind::Patch { sketch: was, .. } if was == sketch);
+        if !profiles_3d.is_empty() && (loops_3d.is_empty() || !same_sketch || sets_path(set, "profiles_3d")) {
+            s.flush_deferred_edits();
+            super::features::stable_patch_loops(s, &mut nf.kind);
+        }
+    }
     if !nf.kind.same_frame_inputs(&f.kind) {
         s.flush_deferred_edits();
         let st = s.model.state_before(id);
