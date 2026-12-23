@@ -46,7 +46,8 @@ use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
 use crate::topology::face::{
     p1::certified_uv_trim_domain,
-    p2::{interior_line_samples, outer_faceuse},
+    p2::{calculate_an_internal_point, interior_line_samples, outer_faceuse},
+    p4::edges as face_edges_of,
 };
 use crate::topology::trimming_tools::create_uv_trim_curves;
 use crate::topology::{edge, loopuse, Brep, BrepId, EdgeId, EdgeuseId, FaceId};
@@ -743,6 +744,83 @@ pub(crate) fn opening_lost(
         }
     }
     Ok(false)
+}
+
+/// How far, in walls, [`behind_dropped_pieces`] steps off a dropped piece into the hollow it bounded.
+const INTO_THE_HOLLOW: f64 = 0.01;
+
+/// Points of face `f` of a merged inset, for [`behind_dropped_pieces`]: one inside it, and those
+/// halfway from it to the middles of its edges. On a plane these lie on the face's plane, though
+/// not always in the face. Empty where the face gives none.
+///
+/// # Errors
+/// Those of the evaluations but operation failures.
+pub(crate) fn piece_points(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Vec<Point3>> {
+    let inside = match calculate_an_internal_point(k, b, f) {
+        Ok(p) => p,
+        Err(e) if e.is_operation_failure() => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut points = vec![inside];
+    for e in face_edges_of(b, f, None, false, None)? {
+        let Some(curve) = edge::curve(b, e)? else {
+            continue;
+        };
+        let middle = curve.evaluate_point(k, edge::interval(b, e)?.evaluate(0.5))?;
+        points.push(inside + (middle - inside) * 0.5);
+    }
+    Ok(points)
+}
+
+/// (not upstream, solidcraft#32440) Points of the solid `b` just behind the `dropped` ones, the
+/// points of faces a merged inset by `wall` made and did not keep: of those that lie the wall from
+/// the nearest face but the `open` ones, with room for the hollow behind them. Such a piece can
+/// have bounded a pocket of the hollow that did not close and was left solid. The caller proves
+/// it (`cavity::solid_where_hollow`): these are only the places to
+/// look at.
+///
+/// # Errors
+/// Those of the closest-point solves and the cancel token.
+pub(crate) fn behind_dropped_pieces(
+    k: &mut Kernel,
+    b: &Brep,
+    dropped: &[Point3],
+    open: &[FaceId],
+    wall: f64,
+) -> Result<Vec<Point3>> {
+    let mut found = Vec::new();
+    let mut walls = FaceSet::new();
+    for f in brep_p1::faces(b, None)? {
+        if dropped.is_empty() || !open.contains(&f) && !walls.add(k, b, f)? {
+            return Ok(found);
+        }
+    }
+    let on = RESOLUTION * b.tolerance();
+    let into = INTO_THE_HOLLOW * wall;
+    if walls.faces.is_empty() || into <= 2.0 * on {
+        return Ok(found);
+    }
+    let mut read = b.clone_standing_for_self_keeping_definitions()?;
+    let query = BrepQuery::of_brep(&read);
+    let identity = query.effective_identity();
+    let objects = LiveBrepObjects::new(&mut read, &identity, None)?;
+    for &p in dropped {
+        k.check_cancelled(OP)?;
+        if !walls.clear_of(k, &objects, p, wall - on, usize::MAX)? {
+            continue;
+        }
+        let (away, Some(foot)) = walls.nearest(k, &objects, p)? else {
+            continue;
+        };
+        if away > wall + on {
+            continue;
+        }
+        let behind = p + (p - foot) * (into / away);
+        if walls.clear_of(k, &objects, behind, wall + into - on, usize::MAX)? {
+            found.push(behind);
+        }
+    }
+    Ok(found)
 }
 
 /// A wall a shell left thicker than asked, under a feature it kept solid
