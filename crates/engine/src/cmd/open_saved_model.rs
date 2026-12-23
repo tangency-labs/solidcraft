@@ -69,7 +69,7 @@ pub(crate) fn difference(saved: &ModelBody, rebuilt: Option<&ModelBody>) -> Opti
                 parts.push(format!("{x} {what} saved, {y} rebuilt"));
             }
         }
-        if saved.is_closed() && rebuilt.is_closed() && ca.3 == cb.3 && divided_otherwise(a, b) {
+        if saved.is_closed() && rebuilt.is_closed() && ca.3 == cb.3 && divided_otherwise(a, b).is_ok() {
             return None;
         }
         return Some(with_volume(parts.join(", "), saved, rebuilt));
@@ -93,14 +93,20 @@ pub(crate) fn difference(saved: &ModelBody, rebuilt: Option<&ModelBody>) -> Opti
 /// its edges and points inside it, on that face's surface and inside its loops), and the faces
 /// lying on each face must have its whole area together. So the one boundary lies in the other
 /// and leaves none of it over, and they bound the same volume. A face no point inside can be
-/// found for, or that no face of the other holds, leaves the bodies different.
-fn divided_otherwise(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool {
-    let (Ok(ma), Ok(mb)) = (solidcraft_kernel::measure_mass(a), solidcraft_kernel::measure_mass(b)) else { return false };
+/// found for, or that no face of the other holds, leaves the bodies different. The error says
+/// what told them apart.
+pub(crate) fn divided_otherwise(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> std::result::Result<(), String> {
+    let (Ok(ma), Ok(mb)) = (solidcraft_kernel::measure_mass(a), solidcraft_kernel::measure_mass(b)) else {
+        return Err("a body can't be measured".to_owned());
+    };
     let close = |x: f64, y: f64| (x - y).abs() <= 1e-6 * x.abs().max(y.abs()).max(1.0);
     let tol = body_tolerance(a).max(body_tolerance(b));
     let size = ma.bbox.min.dist(ma.bbox.max).max(1.0);
     if !(close(ma.volume, mb.volume) && close(ma.area, mb.area) && ma.centroid.dist(mb.centroid) <= tol + 1e-6 * size) {
-        return false;
+        return Err(format!(
+            "volume {} and {}, area {} and {}, centre {:?} and {:?}",
+            ma.volume, mb.volume, ma.area, mb.area, ma.centroid, mb.centroid
+        ));
     }
     let (fine, coarse) = if b.face_count() > a.face_count() { (b, a) } else { (a, b) };
     let edges = face_edges(fine);
@@ -119,14 +125,25 @@ fn divided_otherwise(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -
         // The inside points first: they are on one face only, where a rim point is on two.
         let mut points = inside_points(fine, i, &edges, tol);
         if points.is_empty() {
-            return false;
+            return Err(format!("no point found inside face {i}"));
         }
+        let inside = points.len();
         points.extend(edges.get(i).into_iter().flatten().flat_map(|e| edge_points(fine, *e)));
-        let Some(on) = (0..coarse.face_count()).find(|m| points.iter().all(|p| holds(*m, p))) else { return false };
-        let (Ok(Some(area)), Some(sum)) = (fine.face_area(i), covered.get_mut(on)) else { return false };
+        let Some(on) = (0..coarse.face_count()).find(|m| points.iter().all(|p| holds(*m, p))) else {
+            let held = |m: usize| points.iter().filter(|p| holds(m, p)).count();
+            let most = (0..coarse.face_count()).map(held).max().unwrap_or(0);
+            return Err(format!("no one face holds face {i}: at most {most} of its {} points, {inside} of them inside it", points.len()));
+        };
+        let (Ok(Some(area)), Some(sum)) = (fine.face_area(i), covered.get_mut(on)) else {
+            return Err(format!("face {i} has no area"));
+        };
         *sum += area;
     }
-    covered.iter().enumerate().all(|(m, sum)| matches!(coarse.face_area(m), Ok(Some(area)) if (area - sum).abs() <= 1e-5 * area.abs()))
+    let whole = |m: usize, sum: f64| matches!(coarse.face_area(m), Ok(Some(area)) if (area - sum).abs() <= 1e-5 * area.abs());
+    match covered.iter().enumerate().find(|(m, sum)| !whole(*m, **sum)) {
+        Some((m, sum)) => Err(format!("the faces on face {m} have an area of {sum}, the face {:?}", coarse.face_area(m).ok().flatten())),
+        None => Ok(()),
+    }
 }
 
 /// The area or volume that differs between bodies `a` and `b` whose corners, edges and faces lie in
