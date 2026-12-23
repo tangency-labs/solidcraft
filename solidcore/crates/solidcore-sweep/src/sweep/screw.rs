@@ -1030,22 +1030,38 @@ fn joined_knots(pieces: &[Stations]) -> (Vec<f64>, Vec<usize>) {
     (knots, mult)
 }
 
-/// Stitches and orients the B-rep under the identities its faces were made with.
-fn stitch(k: &mut Kernel, b: &mut Brep) -> Result<()> {
+/// Stitches and orients the B-rep under the identities its faces were made with. When `exact_tol`
+/// is `Some(t)`, matches edges strictly within `t` so turns near the tolerance boundary stay
+/// separate and thin exposed walls in `(tol, 2 * tol]` are not collapsed; otherwise uses the
+/// standard stitch.
+fn stitch(
+    k: &mut Kernel,
+    b: &mut Brep,
+    exact_tol: Option<f64>,
+    split_edges_with_vertices: bool,
+) -> Result<()> {
     use crate::query::brep::BrepIdentity;
-    use crate::topology::brep::p5::{stitch_and_orient_with_identity, StitchAndOrientOptions};
+    use crate::topology::brep::p5::{
+        stitch_and_orient_exact_sweep_with, stitch_and_orient_with_identity, StitchAndOrientOptions,
+    };
     let key_of: &dyn Fn(EntityRef) -> crate::geom::object::ObjectRef =
         &crate::topology::loopuse::notify_ref;
     let keys = |object| crate::topology::brep::p2::caller_cache_key(key_of, object);
-    stitch_and_orient_with_identity(
-        k,
-        b,
-        &StitchAndOrientOptions::default(),
-        Some(BrepIdentity {
-            keys: &keys,
-            ..BrepIdentity::default()
-        }),
-    )
+    let identity = Some(BrepIdentity {
+        keys: &keys,
+        ..BrepIdentity::default()
+    });
+    match exact_tol {
+        Some(tol) => stitch_and_orient_exact_sweep_with(
+            k,
+            b,
+            identity,
+            Some(tol),
+            split_edges_with_vertices,
+            false,
+        ),
+        None => stitch_and_orient_with_identity(k, b, &StitchAndOrientOptions::default(), identity),
+    }
 }
 
 /// The common checks of both entry points; the unit axis.
@@ -1992,6 +2008,173 @@ fn sweep_pieces(
     Ok(faces)
 }
 
+/// A closed circular section square to the axis has a free seam. If its original
+/// corner is flat under the surface validity check, put it on the
+/// tangential side of the circle: its profile tangent is radial relative to the centre,
+/// transverse to the screw velocity. At the radial extrema the angle is only atan(pitch / TAU r),
+/// which can fail the surface corner check even though the wall is regular.
+/// Rephase before constructing caps, nets and definitions so they share the seam.
+fn section_seam(k: &Kernel, profile: &[Curve], m: &Screw) -> Result<Vec<Curve>> {
+    let mut section = profile.to_vec();
+    let [curve] = profile else {
+        return Ok(section);
+    };
+    let spline = bspline_of(curve)?;
+    if spline.degree()? != 2 || !curve.is_closed(k, &curve.natural_interval(), 0.0)? {
+        return Ok(section);
+    }
+    // Control data chooses which sections benefit from a seam rotation. The
+    // original poles are retained even within the recognition rounding band.
+    let (points, weights) = spline.control_polygon()?;
+    let (_, multiplicities) = spline.knots(None)?;
+    if points.len() < 5
+        || points.len() % 2 != 1
+        || weights.len() != points.len()
+        || multiplicities.first() != Some(&3)
+        || multiplicities.last() != Some(&3)
+        || multiplicities
+            .iter()
+            .skip(1)
+            .take(multiplicities.len().saturating_sub(2))
+            .any(|&n| n != 2)
+        || points
+            .iter()
+            .any(|p| !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite())
+        || weights.iter().any(|w| !w.is_finite())
+    {
+        return Ok(section);
+    }
+    let (Some(&a), Some(&b), Some(&c)) = (points.first(), points.get(2), points.get(4)) else {
+        return Ok(section);
+    };
+    let u = b - a;
+    let v = c - a;
+    let n = u.cross(v);
+    let n2 = n.dot(n);
+    if !(n2 > 0.0 && n2.is_finite()) {
+        return Ok(section);
+    }
+    let centre = a + (n.cross(u) * v.dot(v) + v.cross(n) * u.dot(u)) * (0.5 / n2);
+    let radius = (a - centre).length();
+    if !(radius > 0.0 && radius.is_finite()) {
+        return Ok(section);
+    }
+    let normal = n * (1.0 / n.length());
+    let tol = crate::math::EFF_ZERO;
+    // Lengths carry the rounding of the coordinates they come from: scale by the
+    // section's own size and position, so a far or large circle still certifies.
+    let length_tol = tol * (1.0 + radius + centre.length());
+    let mut angle = 0.0;
+    for (p, w) in points
+        .windows(3)
+        .step_by(2)
+        .zip(weights.windows(3).step_by(2))
+    {
+        let ([a, b, c], [wa, wb, wc]) = (p, w) else {
+            return Ok(section);
+        };
+        let u = *a - centre;
+        let v = *c - centre;
+        let cos2 = (1.0 + u.dot(v) / (radius * radius)) * 0.5;
+        // Rational quadratic arc: endpoint weights agree, middle weight is
+        // cos(half-angle), and its pole is the intersection of endpoint tangents.
+        let sine = u.cross(v).dot(normal);
+        if !(cos2 > 0.0 && sine > 0.0 && *wa > 0.0 && *wb > 0.0 && *wc > 0.0)
+            || (wc / wa - 1.0).abs() > tol
+            || (wb / wa - cos2.sqrt()).abs() > tol
+            || (u.length() - radius).abs() > length_tol
+            || (v.length() - radius).abs() > length_tol
+            || u.dot(normal).abs() > length_tol
+            || v.dot(normal).abs() > length_tol
+            || (*b - (centre + (u + v) * (0.5 / cos2))).length() > length_tol / cos2
+        {
+            return Ok(section);
+        }
+        angle += det::atan2(sine, u.dot(v));
+    }
+    if (angle - TAU).abs() > tol {
+        return Ok(section);
+    }
+    // Exact parallelism only: no new angular tolerance or change of plane.
+    if !crate::surface::procedural_sweep::section_plane_is_square_to_axis(n, m.k) {
+        return Ok(section);
+    }
+    let offset = centre - m.o;
+    let radial = offset - m.k * offset.dot(m.k);
+    let reach = radial.length();
+    if !(reach > 0.0) {
+        return Ok(section);
+    }
+    // A radial law has a different velocity. Leave its chart alone here.
+    if !m.offsets.is_empty() {
+        return Ok(section);
+    }
+    // At the seam the quadratic's first pole gives the profile tangent. The
+    // other surface derivative is the screw velocity per radian. Use the same
+    // angular criterion as Surface's flat-corner validity check; a regular
+    // original corner keeps its parameterisation (and its Boolean contacts).
+    let Some(&pole) = points.get(1) else {
+        return Ok(section);
+    };
+    let tangent = pole - a;
+    let velocity = m.k.cross(a - m.o) + m.k * (m.pitch / TAU);
+    if !tangent.is_parallel_to(velocity, crate::geom::tol::ANG_TOL_DEG) {
+        return Ok(section);
+    }
+    let x = normal.cross(radial * (1.0 / reach));
+    // Rotate whole Bezier spans, including their original homogeneous poles and
+    // knot widths. Recognition only chooses a seam; it never defines the shape.
+    let (knots, _) = spline.knots(None)?;
+    let spans = points.len().saturating_sub(1) / 2;
+    if knots.len() != spans + 1 || points.first() != points.last() {
+        return Ok(section);
+    }
+    let mut start = 0;
+    let mut best = f64::NEG_INFINITY;
+    for (i, p) in points.iter().step_by(2).take(spans).enumerate() {
+        let score = (*p - centre).dot(x);
+        if score > best {
+            best = score;
+            start = i;
+        }
+    }
+    let poles = spline.control_points()?;
+    let mut rotated = Vec::new();
+    let mut widths = Vec::new();
+    for i in (start..spans).chain(0..start) {
+        if let (Some(a), Some(b), Some(lo), Some(hi)) = (
+            poles.get(2 * i),
+            poles.get(2 * i + 1),
+            knots.get(i),
+            knots.get(i + 1),
+        ) {
+            rotated.push(*a);
+            rotated.push(*b);
+            widths.push(hi - lo);
+        }
+    }
+    let Some(first) = rotated.first().copied() else {
+        return Ok(section);
+    };
+    rotated.push(first);
+    let mut u = vec![0.0; 3];
+    let mut t = 0.0;
+    for (i, width) in widths.iter().enumerate() {
+        t += width;
+        u.extend(core::iter::repeat_n(t, if i + 1 == spans { 3 } else { 2 }));
+    }
+    let rebased = BSplineCurve::from_data(
+        3,
+        rotated.len().saturating_sub(1),
+        u.len().saturating_sub(1),
+        2,
+        &rotated,
+        &u,
+    )?;
+    section = vec![Curve::from(rebased)];
+    Ok(section)
+}
+
 /// `screw_sweep` of the fork: both entry points, the motion `m` set but for its radial
 /// direction. Where the turns of the section meet ([`overlap`]), the union is built by
 /// [`sweep_meeting_turns`]; otherwise each wall is built as it always was.
@@ -2005,6 +2188,8 @@ fn sweep(
     if profile.is_empty() {
         return Err(bad("empty profile"));
     }
+    let section = section_seam(k, profile, m)?;
+    let profile = section.as_slice();
     // Each profile curve's wall is built from the motion itself (Stations, screw_wall):
     // turned exactly, lifted within |pitch| / (2 pi) * lift_error(h) of the screw
     // surface, the spans h no wider than that keeps within `tolerance`, nor than an
@@ -2063,6 +2248,34 @@ fn sweep(
     } else {
         overlap::arrange(k, profile, m.o, m.k, m.e, m.pitch, m.turns, tol_b)?
     };
+    let split_edges_with_vertices =
+        (meeting.is_none() && walls_layout == Walls::Joined) || axial.iter().any(|&a| a);
+    // Well-separated non-meeting turns keep the standard stitch. Near-meeting turns (within a few
+    // tolerances of touching) stitch strictly within `0.5 * tol_b` so separate turns never fuse
+    // across `tol_a + tol_b`. Meeting turns with dropped cuts (`<= tol_b`) can leave up to
+    // `tol_b + O(n eps)` between fused turns, so allow `1.25 * tol_b` when every arc spans well
+    // past `2 * tol_b`, and stay below half the shortest kept arc span otherwise so thin exposed
+    // walls are never collapsed.
+    let (z_min, z_max) = walls.iter().flat_map(|w| w.points.iter()).fold(
+        (f64::INFINITY, f64::NEG_INFINITY),
+        |(lo, hi), &p| {
+            let z = (p - m.o).dot(m.k);
+            (min2(lo, z), max2(hi, z))
+        },
+    );
+    let turns_near = m.turns > 1.0 && m.pitch.abs() - (z_max - z_min) <= 4.0 * tol_b;
+    let stitch_tol = match &meeting {
+        None if turns_near => Some(0.5 * tol_b),
+        None => None,
+        Some(section) => {
+            let min_span = section.min_arc_span();
+            Some(if min_span > 2.5 * tol_b {
+                1.25 * tol_b
+            } else {
+                (0.5 * min_span).max(0.1 * tol_b).min(1.25 * tol_b)
+            })
+        }
+    };
     let faces = match meeting {
         None => sweep_pieces(
             k,
@@ -2089,7 +2302,7 @@ fn sweep(
             )?
         }
     };
-    stitch(k, &mut brep)?;
+    stitch(k, &mut brep, stitch_tol, split_edges_with_vertices)?;
     brep.refresh_cached_topology();
     Ok(ScrewSweep { brep, walls: faces })
 }
@@ -2144,6 +2357,78 @@ fn solid(brep: Brep) -> Result<Brep> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_transverse_disc_keeps_its_seam_when_the_corner_is_valid() {
+        use crate::nurbs::b_spline_curve::NurbCircleParam;
+
+        let k = Kernel::default();
+        let circle = BSplineCurve::create_circle_segment(
+            3,
+            &Axis2Placement::new(Point3::new(10.0, 0.0, 0.0), Vec3::X, Vec3::Y),
+            1.0,
+            0.0,
+            360.0,
+            NurbCircleParam::Quadratic,
+        )
+        .unwrap();
+        let original = circle.control_points().unwrap().to_vec();
+        for lead in [4.0, -4.0] {
+            let m = screw_of(Point3::ZERO, Vec3::Z, lead, 0.75, 1e-4).unwrap();
+            let section = section_seam(&k, &[Curve::from(circle.clone())], &m).unwrap();
+            assert_eq!(
+                bspline_of(&section[0]).unwrap().control_points().unwrap(),
+                original
+            );
+        }
+        let m = screw_of(Point3::ZERO, Vec3::Z, 0.5, 0.75, 1e-4).unwrap();
+        let section = section_seam(&k, &[Curve::from(circle)], &m).unwrap();
+        assert_ne!(
+            bspline_of(&section[0]).unwrap().control_points().unwrap()[0],
+            original[0]
+        );
+    }
+
+    /// An ellipse has area pi*a*b, hence screw volume pi*a*b*lead*turns.
+    /// Even below recognition tolerance its poles must survive exactly: the
+    /// non-circular point (10, b, 0) must never become (10, 1, 0).
+    #[test]
+    fn a_closed_non_circular_rational_section_keeps_its_shape() {
+        use crate::nurbs::b_spline_curve::NurbCircleParam;
+
+        let k = Kernel::default();
+        let m = screw_of(Point3::ZERO, Vec3::Z, 0.5, 280.0 / 360.0, 1e-4).unwrap();
+        let circle = BSplineCurve::create_circle_segment(
+            3,
+            &Axis2Placement::new(Point3::new(10.0, 0.0, 0.0), Vec3::X, Vec3::Y),
+            1.0,
+            0.0,
+            360.0,
+            NurbCircleParam::Quadratic,
+        )
+        .unwrap();
+        for b in [1.25, 1.0 + 1e-14] {
+            let mut poles = circle.control_points().unwrap().to_vec();
+            for p in &mut poles {
+                p.y *= b;
+            }
+            let knots = circle.nurb_ref().unwrap().knots();
+            let ellipse =
+                BSplineCurve::from_data(3, poles.len() - 1, knots.len() - 1, 2, &poles, knots)
+                    .unwrap();
+            let section = section_seam(&k, &[Curve::from(ellipse)], &m).unwrap();
+            let result = bspline_of(&section[0]).unwrap();
+            let actual = result.control_points().unwrap();
+            // Seam rotation can only permute original poles. Exact equality,
+            // rather than a geometric tolerance, detects even the tiny ellipse.
+            assert_eq!(actual.len(), poles.len());
+            for p in &poles {
+                assert!(actual.contains(p), "lost original pole {p:?}");
+            }
+            let (points, _) = result.control_polygon().unwrap();
+            assert!(points.iter().any(|p| p.y.abs() > 1.0));
+        }
+    }
 
     #[test]
     fn screw_section_follows_the_cylinder_extension_in_both_orders() {
