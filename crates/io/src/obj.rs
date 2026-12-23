@@ -61,9 +61,8 @@ use crate::{IoError, Result};
 const MAX_VERTICES: usize = 20_000_000;
 const MAX_TRIANGLES: usize = 20_000_000;
 
-/// Most material libraries read for one file, and most materials one body is looked at for.
+/// Most material libraries read for one file.
 const MAX_LIBRARIES: usize = 16;
-const MAX_BODY_MATERIALS: usize = 64;
 
 /// The materials the faces of each object use: `None` for faces before any `usemtl`.
 #[derive(Default)]
@@ -71,9 +70,10 @@ struct Materials {
     names: Vec<String>,
     index: std::collections::HashMap<String, usize>,
     current: Option<usize>,
-    /// What the `mtllib` lines name, each line whole.
+    /// What the `mtllib` lines name, each library once, and whether they name more than we read.
     libraries: Vec<String>,
-    of_object: Vec<Vec<Option<usize>>>,
+    more_libraries: bool,
+    of_object: Vec<std::collections::BTreeSet<Option<usize>>>,
 }
 
 impl Materials {
@@ -90,14 +90,30 @@ impl Materials {
     /// A face of the object at `place` has the current material.
     fn use_on(&mut self, place: usize) {
         if self.of_object.len() <= place {
-            self.of_object.resize_with(place + 1, Vec::new);
+            self.of_object.resize_with(place + 1, Default::default);
         }
-        if let Some(used) = self.of_object.get_mut(place)
-            && used.last() != Some(&self.current)
-            && used.len() <= MAX_BODY_MATERIALS
-            && !used.contains(&self.current)
-        {
-            used.push(self.current);
+        if let Some(used) = self.of_object.get_mut(place) {
+            used.insert(self.current);
+        }
+    }
+
+    /// `mtllib names`: one library or several. A name may hold spaces, so it runs to its `.mtl`.
+    fn look_in(&mut self, names: &str) {
+        let lower = names.to_ascii_lowercase();
+        let ends = lower.match_indices(".mtl").map(|(at, ending)| at + ending.len());
+        let ends = ends.filter(|&end| lower.get(end..).is_some_and(|after| after.chars().next().is_none_or(char::is_whitespace)));
+        let mut start = 0;
+        for end in ends.chain([names.len()]) {
+            let name = names.get(start..end).unwrap_or("").trim();
+            start = end;
+            if name.is_empty() || self.libraries.iter().any(|l| l == name) {
+                continue;
+            }
+            if self.libraries.len() < MAX_LIBRARIES {
+                self.libraries.push(name.to_string());
+            } else {
+                self.more_libraries = true;
+            }
         }
     }
 
@@ -108,23 +124,25 @@ impl Materials {
             return;
         }
         let mut colors = std::collections::HashMap::new();
-        for line in self.libraries.iter().take(MAX_LIBRARIES) {
-            // The name may hold spaces, or the line may name several libraries.
-            let mut read = |name: &str| beside(name).and_then(&mut *load).map(|bytes| library_colors(&bytes, &mut colors));
-            let whole = read(line);
-            let failed = match whole {
-                Ok(()) => None,
-                Err(e) if !line.contains(char::is_whitespace) => Some(e),
-                Err(_) => line.split_whitespace().filter_map(|name| read(name).err()).next(),
-            };
-            if let Some(e) = failed {
-                warnings.push(format!("the material library `{line}` could not be read, so bodies keep the default colour: {e}"));
+        for name in &self.libraries {
+            match beside(name).and_then(&mut *load) {
+                Ok(bytes) => library_colors(&bytes, &mut colors),
+                Err(e) => warnings.push(format!("the material library `{name}` could not be read, so bodies keep the default colour: {e}")),
             }
+        }
+        if self.more_libraries {
+            warnings.push(format!(
+                "only the first {MAX_LIBRARIES} material libraries were read, so bodies with materials of the others keep the default colour"
+            ));
         }
         let mut several = 0usize;
         for (place, object) in objects {
-            let used = self.of_object.get(*place).map_or(&[][..], Vec::as_slice);
-            let mut found = used.iter().map(|m| m.and_then(|m| self.names.get(m)).and_then(|name| colors.get(name)).copied());
+            let mut found = self
+                .of_object
+                .get(*place)
+                .into_iter()
+                .flatten()
+                .map(|m| m.and_then(|m| self.names.get(m)).and_then(|name| colors.get(name)).copied());
             let first = found.next().flatten();
             if found.all(|color| color == first) {
                 object.color = first;
@@ -136,6 +154,13 @@ impl Materials {
             warnings.push(format!("{several} body(ies) have faces of more than one colour and keep the default colour"));
         }
     }
+}
+
+/// The name after `keyword` on a line, without a comment. A `#` with a space on both sides starts
+/// one; any other is part of the name, as in `Material #25`.
+fn named<'a>(line: &'a str, keyword: &str) -> &'a str {
+    let rest = line.trim().strip_prefix(keyword).unwrap_or("");
+    rest.split(" # ").next().unwrap_or("").trim()
 }
 
 /// The library `name` as a file in the OBJ's own folder, wherever the program that wrote it kept it.
@@ -153,7 +178,7 @@ fn library_colors(bytes: &[u8], colors: &mut std::collections::HashMap<String, [
     let mut material = None;
     for line in text.lines().map(str::trim) {
         match line.split_once(char::is_whitespace) {
-            Some(("newmtl", name)) => material = Some(name.trim().to_string()),
+            Some(("newmtl", _)) => material = Some(named(line, "newmtl").to_string()),
             Some(("Kd", values)) => {
                 let kd: Vec<f32> = values.split_whitespace().map_while(|v| v.parse().ok()).filter(|v: &f32| v.is_finite()).collect();
                 // One number stands for all three; `Kd spectral` and `Kd xyz` give no numbers here.
@@ -315,11 +340,11 @@ pub fn read_obj(bytes: &[u8], default_name: &str, load: crate::Loader<'_>) -> Re
             }
             // The name is the rest of the line as written, as an object's is.
             Some(keyword @ ("mtllib" | "usemtl")) => {
-                let name = raw.trim().strip_prefix(keyword).unwrap_or("").trim();
+                let name = named(raw, keyword);
                 if keyword == "usemtl" {
                     materials.select(name);
-                } else if !name.is_empty() && materials.libraries.len() < MAX_LIBRARIES && !materials.libraries.iter().any(|l| l == name) {
-                    materials.libraries.push(name.to_string());
+                } else {
+                    materials.look_in(name);
                 }
             }
             Some("l") => polylines += 1,
@@ -432,6 +457,44 @@ mod tests {
         let (objs, warnings) = super::read_obj(src.as_bytes(), "x", &mut library).unwrap();
         assert_eq!(objs.iter().map(|o| o.color).collect::<Vec<_>>(), [Some([0.5; 3]), Some([1.0, 0.25, 0.0]), None, None]);
         assert_eq!(warnings, ["1 body(ies) have faces of more than one colour and keep the default colour"]);
+    }
+
+    /// The ways an OBJ names its libraries and materials: a library that is missing does not hide the
+    /// next one, a comment is no part of a name, and a `#` in a name is.
+    #[test]
+    fn material_and_library_names_are_read_as_programs_write_them() {
+        let colors = |libraries: &str, materials: &[&str]| {
+            let used: String = materials.iter().map(|m| format!("usemtl {m}\nf 1 2 3\n")).collect();
+            let src = format!("{libraries}\nv 0 0 0\nv 1 0 0\nv 0 1 0\n{used}");
+            let mut asked = Vec::new();
+            let (objs, warnings) = super::read_obj(src.as_bytes(), "x", &mut |name| {
+                asked.push(name.to_string());
+                match name {
+                    "a.mtl" => {
+                        Ok(b"newmtl red # as on the drawing\nKd 1 0 0\nnewmtl Material #25\nKd 0 1 0\nnewmtl Material #26\nKd 0 0 1\n".to_vec())
+                    }
+                    "b one.MTL" => Ok(b"newmtl blue\nKd 0 0 1\n".to_vec()),
+                    _ => Err("no such file".into()),
+                }
+            })
+            .unwrap();
+            (objs[0].color, asked, warnings.len())
+        };
+        let (red, green, blue) = (Some([1.0, 0.0, 0.0]), Some([0.0, 1.0, 0.0]), Some([0.0, 0.0, 1.0]));
+        assert_eq!(colors("mtllib a.mtl # colours", &["red # note"]), (red, vec!["a.mtl".into()], 0));
+        assert_eq!(colors("mtllib a.mtl", &["Material #25"]).0, green);
+        assert_eq!(colors("mtllib a.mtl", &["Material #26"]).0, blue);
+        assert_eq!(colors("mtllib gone.mtl a.mtl", &["red"]), (red, vec!["gone.mtl".into(), "a.mtl".into()], 1));
+        assert_eq!(colors("mtllib a.mtl sub/b one.MTL", &["blue"]), (blue, vec!["a.mtl".into(), "b one.MTL".into()], 0));
+        assert_eq!(colors("mtllib a.mtl sub/b one.MTL", &["red"]).0, red);
+        // Every name on a line counts to the most that are read, and the rest are not passed over in silence.
+        let many: String = (0..20).map(|k| format!(" {k}.mtl")).collect();
+        let (color, asked, warnings) = colors(&format!("mtllib{many}"), &["red"]);
+        assert_eq!((color, asked.len(), warnings), (None, MAX_LIBRARIES, MAX_LIBRARIES + 1));
+        // One colour among many materials is still another colour.
+        let used: Vec<String> = (0..100).map(|k| format!("gone {k}")).chain(["red".into()]).collect();
+        let used: Vec<&str> = used.iter().map(String::as_str).collect();
+        assert_eq!(colors("mtllib a.mtl", &used), (None, vec!["a.mtl".into()], 1));
     }
 
     /// A library that is not there is named in a warning and the bodies still come in; one no face
