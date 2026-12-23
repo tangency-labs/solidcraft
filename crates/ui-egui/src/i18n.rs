@@ -357,7 +357,7 @@ fn left_open_note(locale: Locale, text: &str) -> Option<String> {
                 let (body, other) = (locale.given_name(body), locale.given_name(other));
                 tr!(locale, "diagnostic.sides_left_short", body = &body, at = at, other = &other, other_at = other_at, width = width)
             }
-            LeftOpenText::More("1") => tr!(locale, "diagnostic.more_gap_left_open"),
+            LeftOpenText::More("1") => tr!(locale, "diagnostic.more_gap_left_open").to_owned(),
             LeftOpenText::More(count) => tr!(locale, "diagnostic.more_gaps_left_open", count = count),
         };
         out.push_str(found.before);
