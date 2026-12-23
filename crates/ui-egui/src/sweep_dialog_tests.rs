@@ -993,7 +993,7 @@ fn a_box_in_a_moved_component_is_edited_and_stays_in_its_component() {
 }
 
 /// A sweep made without picking profiles, from a square with a round hole, keeps that default
-/// as a rule (`drawn_material`) that follows the sketch (#33362): an unchanged edit keeps it, and
+/// as a rule (`drawn_material_filled`) that follows the sketch (#33362): an unchanged edit keeps it, and
 /// boxing the region it already has saves that pick instead.
 #[test]
 fn a_sweep_edit_keeps_the_default_profile_rule_until_a_profile_is_picked() {
@@ -1012,11 +1012,11 @@ fn a_sweep_edit_keeps_the_default_profile_rule_until_a_profile_is_picked() {
         FeatureKind::Sweep { profiles, .. } => profiles.clone(),
         k => panic!("{k:?}"),
     };
-    assert_eq!(profiles(&h), ProfileSel::DrawnMaterial);
+    assert_eq!(profiles(&h), ProfileSel::DrawnMaterialFilled);
     h.step(&json!({"call":"ui.editFeature","params":{"feature":"Swept"}})).unwrap();
     h.frames(8);
     let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
-    assert_eq!(commands[0].1["params"]["profiles"], json!({"type": "drawn_material"}), "{:?}", commands[0]);
+    assert_eq!(commands[0].1["params"]["profiles"], json!({"type": "drawn_material_filled"}), "{:?}", commands[0]);
     let plate = h.app.session.model.state().sketch(q).unwrap().profiles.iter().position(|p| !p.region.holes.is_empty()).unwrap();
     let d = h.app.dialog.as_mut().unwrap();
     d.active = 0;
