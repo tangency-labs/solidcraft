@@ -828,8 +828,10 @@ fn surface_patch_matches_reference_across_seams_sharp_multiface_and_disconnected
     assert_eq!(m.surface_patch(15), vec![14, 15]);
     assert_eq!(m.surface_patch(99), vec![99]);
 
+    let patches = m.surface_patches();
     for f in (0..=16).chain([99]) {
         assert_eq!(m.surface_patch(f), reference_surface_patch(&m, f), "full seams face {f}");
+        assert_eq!(patches.patch(f), reference_surface_patch(&m, f), "links read once, face {f}");
     }
 
     // Shorter `seams` than `edge_faces` and longer `seams` than `edge_faces`.

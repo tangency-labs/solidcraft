@@ -12,7 +12,7 @@ use solidcore::curve::from_parameters::{from_parameters, uv_trim_on_edge};
 use solidcore::nurbs::b_spline_curve::BSplineCurve;
 use solidcore::nurbs::crv_basic::Curve as NurbCurve;
 use solidcore::nurbs::math::{CPoint, NOW};
-use solidcore::query::curve_surface_gap::trim_same_parameter_gap_bound_within;
+use solidcore::query::curve_surface_gap::trim_same_parameter_gap_bound_near;
 use solidcore::surface::face_surface::{face_surface, FaceSurface};
 use solidcore::surface::from_parameters::from_parameters as surface_from_parameters;
 use solidcore::SolidError;
@@ -150,8 +150,9 @@ impl GapFace {
     /// A proved upper bound on how far the image of `pcurve` on the face's surface lies from
     /// `curve` at each equal parameter of `interval`, `sup |C(t) - S(W(t))|`: the distance the
     /// kernel holds a trim to, within its edge's zone
-    /// ([`solidcore::query::curve_surface_gap::trim_same_parameter_gap_bound_within`]), with the
-    /// curve and the pcurve made as the kernel makes a record edge's curve and its use's trim
+    /// ([`solidcore::query::curve_surface_gap::trim_same_parameter_gap_bound_near`]: at most
+    /// `enough`, or within `floor` of a gap past it), with the curve and the pcurve made as the
+    /// kernel makes a record edge's curve and its use's trim
     /// ([`solidcore::curve::from_parameters::from_parameters`],
     /// [`solidcore::curve::from_parameters::uv_trim_on_edge`]). `floor`, `enough` and `over`
     /// mean what they mean there: a bound at most `enough` may be any value up to it, and a gap
@@ -240,7 +241,7 @@ impl GapFace {
                     x
                 }
             };
-            let bound = trim_same_parameter_gap_bound_within(
+            let bound = trim_same_parameter_gap_bound_near(
                 k,
                 &self.0.surface,
                 &edge.curve,
@@ -248,7 +249,6 @@ impl GapFace {
                 [edge.interval.min(), edge.interval.max()],
                 floor,
                 [shift(enough, false), shift(over, true)],
-                None,
             )?;
             Ok(bound.map(|b| {
                 if slack > 0.0 {
@@ -263,9 +263,11 @@ impl GapFace {
 
 impl Body {
     /// A proved upper bound on the distance from `curve` over `interval` to the surface of record
-    /// face `face` ([`solidcore::query::curve_surface_gap::curve_face_gap_bound`]); `None` when
-    /// the kernel does not enclose the gap (a face without a surface or whose surface is not a
-    /// NURBS net, an interval past the curve's domain, or a piece the bisection cannot bound).
+    /// face `face` ([`solidcore::query::curve_surface_gap::curve_closed_face_gap_bound`]: a piece
+    /// that ends at the seam of a closed face, or a hair past it, is read on one side of it);
+    /// `None` when the kernel does not enclose the gap (a face without a surface or whose surface
+    /// is not a NURBS net, an interval past the curve's domain, or a piece the bisection cannot
+    /// bound).
     /// `floor` is the scale below which a tighter bound changes nothing. The body is only read.
     ///
     /// # Errors
@@ -290,7 +292,7 @@ impl Body {
             return Err(Error::Argument);
         }
         read_body("curve_face_gap_bound", self, |k, b| {
-            solidcore::query::curve_surface_gap::curve_face_gap_bound(
+            solidcore::query::curve_surface_gap::curve_closed_face_gap_bound(
                 k, b, f, &curve.0, interval, floor,
             )
         })
