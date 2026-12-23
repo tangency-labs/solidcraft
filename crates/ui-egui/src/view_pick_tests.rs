@@ -113,16 +113,23 @@ fn section_pick_follows_the_front_bodys_own_planes() {
     let mut h = top_view();
     h.app.run("solid.box", json!({"body_name":"Cover","length":10,"width":10,"height":10,"corner":[0,0,12]})).unwrap();
     h.app.run("inspect.section", json!({"plane":"XY","at":5,"scope":{"exclude":["Cover"]}})).unwrap();
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960., 600.));
+    let proj = crate::viewport::projection(&h.app, rect);
     let centre = json!({"pixels":[[480,300]]});
     let hit = &pick(&mut h, centre.clone())["hits"][0];
     assert_eq!(hit["body"], "Cover", "{hit}");
     assert!(hit["face"].is_u64(), "{hit}");
     assert_eq!(hit["point"][2].as_f64(), Some(22.0), "{hit}");
+    let anchor = crate::viewport::surface_under(&mut h.app, &proj, rect.center()).unwrap();
+    assert!((anchor.z - 22.0).abs() < 1e-6, "the wheel anchors on the uncut cover: {anchor:?}");
     h.app.run("inspect.section", json!({"plane":"XY","at":17,"add":true,"scope":{"include":["Cover"]}})).unwrap();
     let hit = &pick(&mut h, centre)["hits"][0];
     assert_eq!(hit["body"], "Cover", "{hit}");
     assert_eq!(hit["section_plane"], 2, "{hit}");
     assert_eq!(hit["point"][2].as_f64(), Some(17.0), "{hit}");
+    assert!(crate::viewport::surface_under(&mut h.app, &proj, rect.center()).is_none(), "the cap hides the back face");
+    let cap = crate::view_pick::section_cap_point(&h.app, &proj, rect.center()).unwrap();
+    assert!((cap.z - 17.0).abs() < 1e-6, "orbit uses the cover's own cut: {cap:?}");
 }
 
 /// All hits include the cut faces behind other bodies, at the entry of each body's own cut.
@@ -352,6 +359,47 @@ fn the_mouse_picker_stops_at_a_section_cap() {
         Some(Hit::Face { point, .. }) => assert!((point.z - 10.0).abs() < 1e-6, "{point:?}"),
         other => panic!("the top face: {other:?}"),
     }
+}
+
+/// Orbit around the cursor, for a mouse drag and for the 3D mouse: with the pointer on a section's
+/// cut face, the view turns around the point of the cut under the pointer. The mouse picker
+/// answers no hit on the cut face, so the turn counted as one over empty space and went around
+/// the middle of the bodies in view. Where the section plane crosses no material, nothing answers.
+#[test]
+fn the_point_to_orbit_around_on_a_section_cap_is_the_point_under_the_pointer() {
+    use crate::prefs::{model_point_under, pivot_under};
+    use crate::viewport::projection;
+    let mut h = top_view();
+    h.call(
+        "engine.execute",
+        json!({"command": "solid.box", "params": {"length": 4, "width": 4, "height": 4, "corner": [3, 3, 6], "operation": "cut"}}),
+    );
+    h.call("engine.execute", json!({"command": "inspect.section", "params": {"plane": {"origin": [0, 0, 8], "normal": [0, 0, 1]}}}));
+    let at = |p: Vec3, [x, y, z]: [f64; 3]| (p.x - x).abs() < 1e-6 && (p.y - y).abs() < 1e-6 && (p.z - z).abs() < 1e-6;
+    let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(600.0, 600.0));
+    let proj = projection(&h.app, rect);
+    // Over the cut material, between the pocket and the box's side: the cut's point at z = 8,
+    // not the middle of the box.
+    let on_cut = Vec3::new(1.5, 5.0, 8.0);
+    let pivot = pivot_under(&h.app, &proj, proj.to_screen(on_cut).unwrap());
+    assert!(at(pivot, [1.5, 5.0, 8.0]), "{pivot:?}");
+    // Over the pocket the cut opens: the pocket's floor at z = 6, as before.
+    let floor = pivot_under(&h.app, &proj, proj.to_screen(Vec3::new(5.0, 5.0, 8.0)).unwrap());
+    assert!(at(floor, [5.0, 5.0, 6.0]), "{floor:?}");
+    // Beside the box the section plane cuts nothing: empty space, as before.
+    let beside = proj.to_screen(Vec3::new(-2.0, 5.0, 8.0)).unwrap();
+    assert!(rect.contains(beside), "{beside:?}");
+    assert_eq!(model_point_under(&h.app, &proj, beside), None);
+    // Without the section, the box's top face answers over the same spot.
+    h.call("engine.execute", json!({"command": "inspect.section", "params": {"clear": true}}));
+    let top = pivot_under(&h.app, &proj, proj.to_screen(on_cut).unwrap());
+    assert!(at(top, [1.5, 5.0, 10.0]), "{top:?}");
+    // With another component active the box is drawn faded: its cut face answers all the same.
+    h.call("engine.execute", json!({"command": "inspect.section", "params": {"plane": {"origin": [0, 0, 8], "normal": [0, 0, 1]}}}));
+    h.call("engine.execute", json!({"command": "component.create", "params": {"name": "Other", "grounded": false}}));
+    h.settle();
+    let faded = pivot_under(&h.app, &proj, proj.to_screen(on_cut).unwrap());
+    assert!(at(faded, [1.5, 5.0, 8.0]), "{faded:?}");
 }
 
 /// A closed profile lying on the section's own plane (#20638) stays pickable for a feature, and is

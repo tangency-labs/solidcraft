@@ -596,6 +596,16 @@ impl Document {
         out
     }
 
+    /// How many of the appearances given to faces of `b` find their face on it.
+    pub fn painted_faces_found(&self, b: &crate::ModelBody) -> usize {
+        let finds = |face: &&FaceLook| {
+            let mut found = Vec::new();
+            self.apply_face_overrides_from(b, std::iter::once(*face), &mut found);
+            !found.is_empty()
+        };
+        self.appearances.faces.iter().filter(|face| face.body == b.definition_name()).filter(finds).count()
+    }
+
     fn apply_face_overrides(&self, b: &crate::ModelBody, out: &mut Vec<(usize, Look)>) {
         self.apply_face_overrides_from(b, self.appearances.faces.iter().filter(|f| f.body == b.definition_name()), out);
     }
@@ -645,7 +655,8 @@ impl Document {
                 } else if named.is_empty() {
                     near_pieces(b, lookup.faces_with_stem_slice(n).to_vec(), p)
                 } else {
-                    joined(b, lookup.faces_with_stem_slice(n), named)
+                    let candidates = lookup.faces_with_stem_slice(n);
+                    if isolated_named_face(b, candidates, &named) { named } else { joined(b, candidates, named) }
                 };
                 if !hits.is_empty() {
                     let table = slots.get_or_insert_with(|| FaceColorSlots::from_initial(std::mem::take(out)));
@@ -683,6 +694,25 @@ impl Document {
             Some(index) => index >= limit || self.features.get(index).is_some_and(|f| f.suppressed),
         }
     }
+}
+
+/// Many disjoint caps of one extrude share a stem. If the single face named by the paint
+/// has no edge in common with another candidate, no chain of joined pieces can start there.
+/// Only walk that face's edges. FaceNameLookup indexes each stem in increasing face order.
+fn isolated_named_face(b: &crate::ModelBody, candidates: &[usize], named: &[usize]) -> bool {
+    let [seed] = named else { return false };
+    if candidates.is_empty() || candidates == named {
+        return true;
+    }
+    let topology = b.body.topology();
+    let Some(loops) = topology.face_edge_loops(*seed) else { return false };
+    for (edge, _) in loops.into_iter().flatten() {
+        let Some(mut uses) = topology.edge_uses(edge as usize) else { return false };
+        if uses.any(|u| u.face as usize != *seed && candidates.binary_search(&(u.face as usize)).is_ok()) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Compact slot table maintaining last-writer order for `(face_index, Look)` pairs in `O(1)`
@@ -936,6 +966,22 @@ mod tests {
             let z = if pick == top { 0.1 } else { 0. };
             assert_eq!(near_pieces(&b, vec![pick, other], Vec3::new(5., 5., z)), vec![pick]);
         }
+    }
+
+    #[test]
+    fn disjoint_caps_need_only_the_named_faces_edges() {
+        let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.)).unwrap();
+        let b = crate::ModelBody::new("Box".into(), body, 1);
+        let at = |c: Vec3| one_face_at(&b, c).unwrap();
+        let (top, bottom, side) = (at(Vec3::new(5., 5., 10.)), at(Vec3::new(5., 5., 0.)), at(Vec3::new(10., 5., 5.)));
+        let mut caps = vec![top, bottom];
+        caps.sort_unstable();
+        assert!(isolated_named_face(&b, &caps, &[top]));
+        assert!(!isolated_named_face(&b, &caps, &caps));
+        assert!(!isolated_named_face(&b, &caps, &[side]), "a former name may match outside the stem");
+        caps.push(side);
+        caps.sort_unstable();
+        assert!(!isolated_named_face(&b, &caps, &[top]), "the side joins the caps");
     }
 
     /// `near_pieces` tests only the candidate faces sharing the stem, so another face of the body
