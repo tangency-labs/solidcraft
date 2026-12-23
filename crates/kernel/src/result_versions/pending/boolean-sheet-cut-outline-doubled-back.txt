@@ -1,1 +1,1 @@
-boolean: a sheet metal cut's outline in a bend no longer doubles back where a corner falls beside a point of the rim, so the next cut or fillet on the part builds (#31849)
+boolean: a sheet metal cut's outline in a bend leaves out only a rim point that is on a corner, so it no longer doubles back there (#31849)

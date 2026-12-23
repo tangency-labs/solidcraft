@@ -520,6 +520,13 @@ fn a_hole_at_a_slant_is_cut_from_the_flat_as_its_shadow() {
     let want = (100.0 * 60.0 - hole) * T;
     // The outline is a curve through exact points, within the model's tolerance of them.
     assert!((exact_volume(&s) - want).abs() < 1e-5 * hole * T, "{} vs {want}", exact_volume(&s));
+    // A drill of radius 2 at the same slant, by the same two terms.
+    let mut s = plate();
+    let r = 2.0;
+    run(&mut s, "solid.cylinder", json!({"radius": r, "height": 20, "base": base, "axis": axis, "operation": "cut"}));
+    let hole = PI * r * r / tilt.det_cos() + 2.0 * r * T * tilt.det_tan();
+    let want = (100.0 * 60.0 - hole) * T;
+    assert!((exact_volume(&s) - want).abs() < 1e-4 * hole * T, "{} vs {want}", exact_volume(&s));
 }
 
 /// The same slanted hole in a plate 1500 long: the shadow reads the walls in steps of a hundredth
@@ -2735,10 +2742,10 @@ fn cuts_reaching_sheet_edge_across_bend_succeed_and_refold() {
 
 /// A circle of radius 1 at y = 4, or of radius 0.75 at y = 4.25, touches the bend/web line at
 /// y = 5. Tangency must complete just as the neighbouring crossing and disjoint cuts do, and
-/// leave a body that can be cut again.
+/// leave a body that can be cut again. A circle of radius 1.1 at y = 3.89 stops 0.01 short.
 #[test]
 fn an_extrude_cut_tangent_to_the_bend_line_completes() {
-    for (y, radius) in [(4.0, 1.0), (3.99, 1.0), (4.01, 1.0), (4.25, 0.75)] {
+    for (y, radius) in [(3.89, 1.1), (3.99, 1.0), (4.01, 1.0), (4.0, 1.0), (4.25, 0.75)] {
         let mut s = session();
         let volume = |s: &Session| solidcraft_kernel::measure_mass(&s.model.state().bodies.first().unwrap().body).unwrap().volume;
         run(&mut s, "sketch.create", json!({"plane": "XY"}));
