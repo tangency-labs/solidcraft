@@ -2957,8 +2957,9 @@ mod imp {
         }
         // The check does not see a solid that is inside out. Of every loft that is asked by a
         // ray first, which costs little; one taken instead always has its volume measured. Nor
-        // does it see walls that pass through each other, so that one must also have its sections.
-        let surely = |b: &Body| Ok(passes_its_check(b)? && b.has_positive_volume() && has_its_sections(b, sections)?);
+        // does it see walls that pass through each other, so that one must also have its sections
+        // and not cross itself.
+        let surely = |b: &Body| Ok(passes_its_check(b)? && b.has_positive_volume() && has_its_sections(b, sections)? && !passes_through_itself(b)?);
         first_sound(build, |b| Ok(passes_its_check(b)? && !b.is_inside_out()), surely)
     }
 
@@ -2979,6 +2980,14 @@ mod imp {
             let within = sides.iter().filter(|c| matches!(c, crate::PointClass::Inside)).count();
             within == if i == 0 || i == last { 1 } else { 2 }
         }))
+    }
+
+    /// Whether the faces of `body` pass through each other or themselves, as a mesh within a ten
+    /// thousandth of its size shows it: ten times closer than the display's, in which walls that
+    /// cross by a few tenths of a millimetre do not.
+    fn passes_through_itself(body: &Body) -> Result<bool> {
+        let chord = (body.size() * 1e-4).max(1e-4);
+        Ok(body.mesh(&crate::MeshTolerance { chord, angle: None })?.crosses_itself(chord))
     }
 
     /// How far beside a section's plane (mm) [`has_its_sections`] looks: well over the tolerance a

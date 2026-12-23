@@ -290,6 +290,10 @@ pub trait MeshGeom {
     /// surface of both bodies, and their facets cross by the facetings' error alone.
     fn crosses_except(&self, o: &Mesh, tol: f64, ignored: impl Fn(Vec3, u32, u32) -> bool) -> bool;
 
+    /// Whether the mesh passes through itself by more than `tol`: [`Mesh::crosses`] between two of
+    /// its triangles that have no corner in one place.
+    fn crosses_itself(&self, tol: f64) -> bool;
+
     /// Closest intersection of a ray with the mesh: (distance along `dir`, triangle index).
     ///
     /// Watertight (Woop, Benthin & Wald, "Watertight Ray/Triangle Intersection", JCGT 2(1),
@@ -669,6 +673,22 @@ impl MeshGeom for Mesh {
 
     fn crosses(&self, o: &Mesh, tol: f64) -> bool {
         self.crosses_except(o, tol, |_, _, _| false)
+    }
+
+    fn crosses_itself(&self, tol: f64) -> bool {
+        let boxed: Vec<BoxedTriangle> = self
+            .triangles
+            .iter()
+            .filter_map(|t| {
+                let t = self.tri(t)?;
+                let mut bx = Aabb3::EMPTY;
+                t.iter().for_each(|p| bx.add(*p));
+                (!bx.is_empty()).then_some((t, bx))
+            })
+            .collect();
+        let mut work = usize::MAX;
+        find_close_pair(&boxed, &boxed, 0.0, &mut work, |(t, _), (u, _)| !t.iter().any(|p| u.contains(p)) && triangles_cross(t, u, tol).is_some())
+            .unwrap_or(false)
     }
 
     fn crosses_except(&self, o: &Mesh, tol: f64, ignored: impl Fn(Vec3, u32, u32) -> bool) -> bool {
