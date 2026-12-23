@@ -573,9 +573,9 @@ pub(super) fn report_json(rep: &SolveReport) -> Value {
 pub(super) enum Left {
     /// The sketch, solved from where it is.
     Unsolved,
-    /// The sketch, solved keeping the orientation of these positions (the last solved ones,
-    /// before a drag left a step placed but unsolved).
-    MovedFrom(Vec<Vec2>),
+    /// The sketch, solved keeping the orientation of this geometry (the last solved one, before
+    /// a drag left a step placed but unsolved), which is put back if that solve fails.
+    MovedFrom(drag::Geometry),
     /// The sketch, solved with the dimensions' values (from the parameters) applied.
     Solved,
 }
@@ -733,19 +733,39 @@ impl EditSteps {
             Left::Solved if !offsets => None,
             // A drag left a step placed but unsolved: solve it keeping the orientation of the last
             // solved positions. A drag changes no values, so there is nothing to continue.
-            Left::MovedFrom(reference) => {
+            Left::MovedFrom(last) => {
                 doc.apply_dimension_values(&doc.param_values_with(live_driven.as_ref()).0, sk)?;
                 sk.refresh_offsets()?;
-                let unsolved = sk.clone();
-                let first_analysis = if offsets { Analysis::StatusOnly } else { analysis };
-                let mut rep = counted_solve(sk, &Hold::default(), Some(&reference), first_analysis, None);
-                if offsets {
-                    sk.refresh_offsets()?;
-                    rep = counted_solve(sk, &Hold::default(), Some(&reference), analysis, None);
-                }
-                // The 3D curves' report too, so every reply counts their freedoms alike.
-                if sk.wires.iter().any(|w| w.link.is_none() && !w.fit.is_empty()) {
-                    rep.wires = Some(sk.solve_wires_with(None, analysis != Analysis::StatusOnly));
+                let solve = |sk: &mut Sketch| -> Result<SolveReport> {
+                    let first_analysis = if offsets { Analysis::StatusOnly } else { analysis };
+                    let mut rep = counted_solve(sk, &Hold::default(), Some(&last.pos), first_analysis, None);
+                    if offsets {
+                        sk.refresh_offsets()?;
+                        rep = counted_solve(sk, &Hold::default(), Some(&last.pos), analysis, None);
+                    }
+                    // The 3D curves' report too, so every reply counts their freedoms alike.
+                    if sk.wires.iter().any(|w| w.link.is_none() && !w.fit.is_empty()) {
+                        rep.wires = Some(sk.solve_wires_with(None, analysis != Analysis::StatusOnly));
+                    }
+                    Ok(rep)
+                };
+                // Whether `settle` keeps what the solve made of `before`.
+                let keeps =
+                    |rep: &SolveReport, before: &Sketch, sk: &Sketch| rep.keeps_orientation() && !flung(before, sk) && shrunk(before, sk).is_none();
+                let mut unsolved = sk.clone();
+                let mut rep = solve(sk)?;
+                // `settle` would store the placed step as it is. The last solved state, solved, goes
+                // back instead; a sketch that already failed before the drag doesn't solve from it
+                // either, and keeps the step.
+                if !keeps(&rep, &unsolved, sk) {
+                    let mut back = unsolved.clone();
+                    last.restore(&mut back);
+                    back.refresh_offsets()?;
+                    let before = back.clone();
+                    let again = solve(&mut back)?;
+                    if keeps(&again, &before, &back) {
+                        (*sk, unsolved, rep) = (back, before, again);
+                    }
                 }
                 Some(settle(strictness, rep, sk, unsolved, &pre)?)
             }
@@ -7362,11 +7382,20 @@ fn move_points(s: &mut Session, p: &Value) -> Result<Value> {
                 ));
             }
         }
-        let mut left = Left::Unsolved;
+        // While a move's step is left unsolved, the last solved state is the one before the first
+        // such move: a later move starts from the unsolved sketch.
+        let mut solved_before = None;
         for (q, to) in &picked {
-            left = drag_entity(sk, Ent::Point(*q), &[], *to, *to, false, last).1.solve_again();
+            match drag_entity(sk, Ent::Point(*q), &[], *to, *to, false, last).1 {
+                Left::MovedFrom(geometry) => {
+                    solved_before.get_or_insert(geometry);
+                }
+                Left::Solved => solved_before = None,
+                // The point didn't move.
+                Left::Unsolved => {}
+            }
         }
-        Ok((picked, left))
+        Ok((picked, solved_before.map_or(Left::Unsolved, Left::MovedFrom)))
     })?;
     let solved = sketch_store::read(&s.doc, id).ok();
     let moved: Vec<MovedPoint> = picked
