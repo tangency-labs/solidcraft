@@ -749,7 +749,8 @@ pub fn plan_past_overlapping_strips(
         p.on_end = on_end.max(p.tolerance);
         return Ok(Some(plans));
     }
-    if plans.len() != ends.len() || (kind == RunOutKind::Round && rolls_off_one(k, b, edges, each)?)
+    if plans.len() != ends.len()
+        || (kind == RunOutKind::Round && rolls_off_one(k, b, edges, each, |_| true)?)
     {
         return Ok(None);
     }
@@ -760,11 +761,17 @@ pub fn plan_past_overlapping_strips(
     Ok(Some(plans))
 }
 
-/// Whether two of `edges` rounded at one radius overlap on a strip between them whose corner has
+/// Whether two of `edges`, a pair (by place) that `of` holds for, rounded at one radius overlap on a strip between them whose corner has
 /// room for one round instead: the faces beyond the strip reach as far as its contact lines, clear
 /// of the round of their other edge where that is asked too. In a prism whose uprights are all
 /// rounded wider than any ball fits between its sides, there is no such room.
-fn rolls_off_one(k: &Kernel, b: &mut Brep, edges: &[EdgeId], each: &[f64]) -> Result<bool> {
+fn rolls_off_one(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    each: &[f64],
+    of: impl Fn([usize; 2]) -> bool,
+) -> Result<bool> {
     let size = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
         .size()
         .length();
@@ -777,7 +784,7 @@ fn rolls_off_one(k: &Kernel, b: &mut Brep, edges: &[EdgeId], each: &[f64]) -> Re
             let (Some(&r), Some(&other)) = (each.get(*i), each.get(*j)) else {
                 continue;
             };
-            if (r - other).abs() > tolerance {
+            if (r - other).abs() > tolerance || !of([*i, *j]) {
                 continue;
             }
             let Some((_, corner)) = swallowed_strip([a, c], ra + rc, tolerance) else {
@@ -873,7 +880,8 @@ pub fn leaves_sharp(
     if !pairs.iter().any(|&[i, j]| gone(i) != gone(j)) {
         return Ok(false);
     }
-    if rolls_off_one(k, b, edges, each)? {
+    // of a dropped edge and one still rounded: a strip elsewhere has no part in it
+    if rolls_off_one(k, b, edges, each, |[i, j]| gone(i) != gone(j))? {
         return Ok(true);
     }
     let Some((wedges, tolerance)) = convex_bands(k, b, edges, kind, each)? else {
@@ -4049,6 +4057,62 @@ mod tests {
             }
         }
         assert!(checked_inward && checked_outward);
+        Ok(())
+    }
+
+    /// A 20 x 20 prism with a corner cut 1 x 3 and the opposite one cut 3 x 3, each cut's two edges
+    /// rounded: 8 and 1 on the first, where the round of 8 takes all that of 1 would, 6 and 6 on the
+    /// other, where one ball rounds both. An edge dropped from the first is gone whatever ball fits
+    /// the other; one dropped from the other is left sharp.
+    #[test]
+    fn a_dropped_edge_is_judged_by_its_own_strip() -> Result<()> {
+        use crate::curve::curve::Curve;
+        use crate::primitive::api_curves::create_line_segment;
+        use crate::sweep::api_brep::create_taper_extrude;
+        let ring = [
+            (1.0, 0.0),
+            (20.0, 0.0),
+            (20.0, 17.0),
+            (17.0, 20.0),
+            (0.0, 20.0),
+            (0.0, 3.0),
+        ];
+        let mut k = Kernel::default();
+        let mut sides = Vec::new();
+        for (i, a) in ring.iter().enumerate() {
+            let z = ring[(i + 1) % ring.len()];
+            let (a, z) = (Vec3::new(a.0, a.1, 0.0), Vec3::new(z.0, z.1, 0.0));
+            sides.push(Curve::from(create_line_segment(a, z)?));
+        }
+        let refs: Vec<Option<&Curve>> = sides.iter().map(Some).collect();
+        let mut b = create_taper_extrude(&mut k, &refs, 20.0, 0.0, 3, false)?;
+        let mut picks = Vec::new();
+        for (x, y) in [(1.0, 0.0), (0.0, 3.0), (20.0, 17.0), (17.0, 20.0)] {
+            for e in b.edges().ids().collect::<Vec<_>>() {
+                let (Some(s), Some(t)) = (edge::start_vertex(&b, e)?, edge::end_vertex(&b, e)?)
+                else {
+                    continue;
+                };
+                let ends = [vertex::point(&b, s)?, vertex::point(&b, t)?];
+                if ends
+                    .iter()
+                    .all(|p| (p.x - x).abs() + (p.y - y).abs() < 1e-9)
+                {
+                    picks.push(e);
+                }
+            }
+        }
+        assert_eq!(picks.len(), 4);
+        let sizes = [8.0, 1.0, 6.0, 6.0];
+        for (dropped, sharp) in [
+            ([false, true, false, false], false),
+            ([true, false, false, false], true),
+            ([false, false, true, false], true),
+            ([false, true, false, true], true),
+        ] {
+            let left = leaves_sharp(&k, &mut b, &picks, &sizes, &dropped)?;
+            assert_eq!(left, sharp, "dropped {dropped:?}");
+        }
         Ok(())
     }
 }
