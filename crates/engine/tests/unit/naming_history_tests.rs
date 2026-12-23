@@ -1772,18 +1772,26 @@ fn an_extrude_to_next_keeps_its_face_history_beside_a_moved_component() {
     run(&mut s, "solid.extrude", json!({"sketch": "S", "direction": "negative", "operation": "join", "to_next": true}));
     check(&mut s, "Base", 11, 12_000.0, [2.0, 2.0, 10.0]);
     let mut s = scene(("solid.box", json!({"length": 30, "width": 30, "height": 5, "corner": [5, -50, 50], "body_name": "Lid"})));
-    run(&mut s, "solid.extrude", json!({"sketch": "S", "operation": "new", "to_next": true, "body_name": "Post", "name": "Up"}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "operation": "new", "to_next": true, "body_name": "Post"}));
     check(&mut s, "Post", 6, 4000.0, [10.0, 10.0, 40.0]);
-    run(&mut s, "sketch.finish", json!({}));
-    // The post's end is named after the lid's face it lies on. A design saved while such an extrude
-    // had no exact history calls it the extrude's own cap, and still finds it.
-    run(&mut s, "solid.offset_face", json!({"faces": [[20, 10, 50]], "distance": 2, "body": "Post", "name": "Push"}));
-    let (push, cap) = (id(&s, "Push"), format!("F{}:top", id(&s, "Up")));
-    assert_ne!(s.doc.feature(push).unwrap().face_names, vec![cap.clone()]);
-    s.doc_mut().feature_mut(push).unwrap().face_names = vec![cap];
+    // A design saved while such an extrude had no exact history opens with it built as it was, so
+    // what it picked on the end, here curved, is found again (`format/pending/to-next-end-names.rs`).
+    // The post ends on a ball of radius 30 about z = 80; its end is pushed 1 mm.
+    let mut s = scene(("solid.sphere", json!({"center": [20, -40, 80], "diameter": 60, "body_name": "Ball"})));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "operation": "new", "to_next": true, "body_name": "Post", "name": "Up"}));
+    let up = id(&s, "Up");
+    let solidcraft_doc::FeatureKind::Extrude { extent, .. } = &mut s.doc_mut().feature_mut(up).unwrap().kind else { panic!("extrude") };
+    extent.to_next_guessed_ends = true;
     s.refresh();
+    let named = names(&s, "Post");
+    assert!(named.iter().all(|(n, exact)| !exact && n.starts_with(&format!("F{up}:"))), "{named:?}");
+    run(&mut s, "solid.offset_face", json!({"faces": [[20, 10, 50]], "distance": 1, "body": "Post", "name": "Push"}));
+    let pushed = volume_of(&s, "Post");
+    let mut edit = json!({"feature": up, "command": "solid.extrude"});
+    edit["params"] = json!({"sketch": "S", "operation": "new", "to_next": true, "body_name": "Post"});
+    run(&mut s, "timeline.redefine", edit);
     assert_eq!((error(&s, "Push"), warning(&s, "Push")), (None, None));
-    assert!((volume_of(&s, "Post") - 4400.0).abs() < 1e-6, "{}", volume_of(&s, "Post"));
+    assert!((volume_of(&s, "Post") - pushed).abs() < 1e-6, "an edit of the extrude keeps it");
 }
 
 /// A fillet replaces the edge between two faces with a face of its own, named after that edge: the

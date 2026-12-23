@@ -465,6 +465,7 @@ impl Builder {
                 to2_ref: None,
                 extend_to_face: false,
                 to_snapped_face: false,
+                to_next_guessed_ends: false,
                 to_next: false,
             },
             operation,
