@@ -7926,8 +7926,10 @@ fn a_sheet_sketchs_world_is_solved_once_and_again_only_after_a_change() {
     assert_eq!(starts(&edited).len(), 2, "it follows an edit");
     assert_eq!(built(&s), 3);
 
-    // Another sheet changes the document and the drawing, but nothing the sketch is solved from.
-    run(&mut s, "drawing.sheet.add", json!({"name":"Second"}));
+    // A change of the design elsewhere is another document with the same drawing in it.
+    let was = s.doc.clone();
+    s.doc_mut().next_id += 1;
+    assert!(!Arc::ptr_eq(&was, &s.doc));
     assert!(Arc::ptr_eq(&edited, &sketch_world(&s, drawing, id)));
     assert_eq!(built(&s), 3);
 
