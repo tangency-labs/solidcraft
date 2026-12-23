@@ -608,8 +608,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         placements.push((o.id, o.component));
     }
     // The names the placements show their bodies under, for the display state that goes with them.
-    let placed_before = if placements.is_empty() { Default::default() } else { s.placed_body_names() };
-    let mut removed_bodies: Vec<String> = Vec::new();
+    let placed_before = if placements.is_empty() && bodies.is_empty() { Default::default() } else { s.placed_body_names() };
     let mut done = false;
     if !origins.is_empty() {
         // Check each nested command as for components, then remove the names in one pass.
@@ -669,7 +668,6 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.model.state();
     bodies.retain(|b| st.body(b).is_some());
     bodies.dedup();
-    removed_bodies.clone_from(&bodies);
     // A Remove takes at most 10000 names; a whole-body delete of more is several, in one step.
     for chunk in bodies.chunks(crate::params::MAX_STRING_LIST) {
         sub(s, "solid.remove", json!({ "bodies": chunk }))?;
@@ -751,10 +749,13 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|(id, _)| !left.contains(id))
         .map(|(occurrence, name)| DeletedOccurrence { occurrence, name })
         .collect();
-    // A removed body and the bodies of a deleted placement take their hide, lock and see-through
-    // with them, so a body that later has the name starts as any new one does.
-    let mut taken: BTreeSet<String> = removed_bodies.into_iter().collect();
-    taken.extend(placed_before.into_iter().filter(|((_, path), _)| path.iter().any(|o| !left.contains(o))).map(|(_, name)| name));
+    // A removed body, in every placement of its part, and the bodies of a deleted placement take
+    // their hide, lock and see-through with them, so a body that later has the name starts as any
+    // new one does.
+    let removed: BTreeSet<String> = bodies.iter().cloned().collect();
+    let goes = |source: &String, path: &[u64]| removed.contains(source) || path.iter().any(|o| !left.contains(o));
+    let mut taken: BTreeSet<String> = placed_before.into_iter().filter(|((source, path), _)| goes(source, path)).map(|(_, name)| name).collect();
+    taken.extend(removed);
     s.forget_removed_bodies(taken);
     // Features after a rolled-back marker count too (#3471), except during a
     // sketch-only edit: Finish Sketch reports those failures (#24256).
@@ -1118,6 +1119,71 @@ mod tests {
         run(&mut s, "edit.undo", json!({}));
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(s.visibility, before, "undo gives the placement its state back");
+    }
+
+    /// A body removed from a part placed several times leaves no hide, lock or see-through behind in
+    /// any of the placements, nested ones included, whether Delete runs here or on a copy taken in
+    /// as the window does. The part's other body keeps its own, and Undo gives all of it back.
+    #[test]
+    fn a_new_body_does_not_take_a_removed_bodys_state_in_the_parts_other_placements() {
+        for (nested, on_a_copy) in [(false, false), (false, true), (true, false), (true, true)] {
+            let what = format!("nested={nested} on_a_copy={on_a_copy}");
+            let mut s = Session::default();
+            if nested {
+                run(&mut s, "component.create", json!({"name": "Sub"}));
+                run(&mut s, "component.create", json!({"name": "K", "parent": "Sub"}));
+            } else {
+                run(&mut s, "component.create", json!({"name": "K"}));
+            }
+            run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Lid"}));
+            run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 10, 0], "body_name": "Base"}));
+            run(&mut s, "component.activate", json!({"component": 0}));
+            run(&mut s, "occurrence.copy", json!({"component": "K", "translate": [20, 0, 0]}));
+            if nested {
+                run(&mut s, "occurrence.copy", json!({"component": "Sub", "translate": [0, 0, 40]}));
+            }
+            // Each body's names past the first placement, which shows the body's plain name.
+            let others = |s: &Session, body: &str| -> Vec<String> {
+                let mut names: Vec<String> =
+                    s.placed_body_names().into_iter().filter(|((source, _), name)| source == body && name != body).map(|(_, name)| name).collect();
+                names.sort();
+                names
+            };
+            let (lids, bases) = (others(&s, "Lid"), others(&s, "Base"));
+            assert_eq!(lids.len(), if nested { 3 } else { 1 }, "{what}: {lids:?}");
+            if !nested {
+                assert_eq!(lids, ["Lid (K:2)"]);
+            }
+            let all: Vec<String> = lids.iter().chain(&bases).cloned().collect();
+            run(&mut s, "browser.opacity", json!({"percent": 30, "bodies": all}));
+            run(&mut s, "browser.visibility", json!({"items": all, "visible": false}));
+            s.visibility.locked_bodies = all.clone();
+            let before = s.visibility.clone();
+            let delete = json!({"items": [{"type": "body", "name": "Lid"}]});
+            if on_a_copy {
+                let mut copy = s.scratch();
+                run(&mut copy, "selection.delete", delete);
+                s.accept_computed(copy).unwrap();
+            } else {
+                run(&mut s, "selection.delete", delete);
+            }
+            let only_bases = |s: &Session| {
+                let mut hidden = s.visibility.hidden_bodies.clone();
+                hidden.sort();
+                assert_eq!(hidden, bases, "{what}: hidden");
+                assert_eq!(s.visibility.locked_bodies, bases, "{what}: locked");
+                assert_eq!(s.visibility.opacity.bodies().keys().cloned().collect::<Vec<_>>(), bases, "{what}: see-through");
+            };
+            only_bases(&s);
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.visibility, before, "{what}: undo gives every placement its state back");
+            run(&mut s, "edit.redo", json!({}));
+            only_bases(&s);
+            run(&mut s, "component.activate", json!({"component": "K"}));
+            run(&mut s, "solid.box", json!({"length": 3, "width": 3, "height": 3, "corner": [0, 20, 0], "body_name": "Lid"}));
+            assert_eq!(others(&s, "Lid"), lids, "{what}: the new body takes the freed names");
+            assert!(lids.iter().all(|name| s.body_visible(name)), "{what}: {:?}", s.visibility.hidden_bodies);
+        }
     }
 
     /// Delete as the window runs it, on a copy of the session taken in with `accept_computed`: the
@@ -2412,5 +2478,20 @@ mod tests {
 
     fn curves(s: &Session, sk: u64) -> Vec<String> {
         s.model.state().sketch(sk).unwrap().sketch.curves.iter().map(|c| c.id.clone()).collect()
+    }
+
+    /// #34091: deleting every face of a body says how to delete the body instead.
+    #[test]
+    fn deleting_every_face_of_a_body_says_to_delete_the_body() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 20}));
+        let faces: Vec<Value> = [[50, 50, 20], [50, 100, 10], [0, 50, 10], [50, 0, 10], [100, 50, 10], [50, 50, 0]]
+            .iter()
+            .enumerate()
+            .map(|(i, p)| json!({"type": "face", "body": "Body1", "index": i, "point": p}))
+            .collect();
+        let refused = s.execute("selection.delete", &json!({"items": faces})).unwrap_err().to_string();
+        assert!(refused.contains("select the body itself"), "{refused}");
+        assert_eq!(bodies(&s), 1);
     }
 }

@@ -70,6 +70,9 @@ pub struct RailLoft {
     /// Whether stations warped along three or more rails lean, as in lofts made before that was
     /// mended ([`RailLoftOptions::leaning_warp`]).
     pub leaning_warp: bool,
+    /// Whether the sections and stations are spaced as before tangency-labs/solidcraft#33625
+    /// ([`super::LoftOptions::homogeneous_spacing`]).
+    pub homogeneous_spacing: bool,
 }
 
 impl RailLoft {
@@ -83,6 +86,7 @@ impl RailLoft {
             max_wires: DEFAULT_MAX_WIRES,
             cap: true,
             leaning_warp: false,
+            homogeneous_spacing: false,
         }
     }
 
@@ -150,6 +154,7 @@ pub fn loft_rails(sections: &[RailSection], rails: &[Curve], how: &RailLoft) -> 
             tolerance: how.tolerance,
             max_wires: how.max_wires,
             leaning_warp: how.leaning_warp,
+            homogeneous_spacing: how.homogeneous_spacing,
         };
         match kernel_loft_rails(k, &kernel_sections, &rail_refs, &opts) {
             Ok(made) => finish_closed(
@@ -221,6 +226,7 @@ pub fn loft_rails_space(
             tolerance: how.tolerance,
             max_wires: how.max_wires,
             leaning_warp: how.leaning_warp,
+            homogeneous_spacing: how.homogeneous_spacing,
         };
         match kernel_loft_rails_space(k, &kernel_sections, &rail_refs, &opts) {
             Ok(made) => finish_closed(

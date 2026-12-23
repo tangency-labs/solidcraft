@@ -14,6 +14,8 @@ pub use solidcraft_viewport_gpu::view::{
     extend_runs, level_for, lifted_width, lit_line_style, placement_scale, runs_within, supersampled_size,
 };
 
+pub(crate) mod mesh_picture;
+
 /// The part of a picture (as texture coordinates) that `rect` shows in a window `window`: the
 /// picture covers the window from its centre, so a narrower window keeps the middle of it, and
 /// panels and the view's own size don't move it.
