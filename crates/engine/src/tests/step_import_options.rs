@@ -767,6 +767,53 @@ fn a_rounded_cylinder_with_a_rim_vertex_0_9_mm_off_is_never_refused() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// The same export with a rim vertex moved by (0.546912, -0.059196, 0.712308) mm, 0.9 mm in all. The
+/// move takes each of its three vertices (cylinder to rounding, rounding to top, bottom to
+/// cylinder) 0.824 mm off its rim circle, so each is moved in turn. None may be refused, and at
+/// least one must come in closed as the part itself: its 4 faces (side, bottom, rounding, top), and
+/// its volume. That is the cylinder, `pi 50^2 70`, less the ring the rounding takes off. The ring's
+/// section is a 10 by 10 square less a quarter circle of radius 10. About the axis, the square's
+/// area times its centroid radius is `100 * 45`, and the quarter circle's is
+/// `25 pi (40 + 40 / (3 pi))` = `1000 pi + 1000 / 3`. So the volume is
+/// `pi 50^2 70 - 2 pi (4500 - 1000 pi - 1000 / 3)` = 543 337.98 mm^3.
+#[test]
+fn a_rounded_cylinder_with_a_rim_vertex_moved_0_824_mm_off_its_rim_comes_in_closed() {
+    use std::f64::consts::PI;
+    let exact = PI * 2500.0 * 70.0 - 2.0 * PI * (4500.0 - 1000.0 * PI - 1000.0 / 3.0);
+    let text = include_str!("fixtures/rounded-cylinder-0.69.0.step");
+    let dir = std::env::temp_dir().join(format!("solidcraft-step-moved-rim-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (c, s) = (0.8178681931579773, 0.5754056122601738);
+    let by = [0.546912, -0.059196, 0.712308];
+    let mut as_the_part = Vec::new();
+    let mut replies = Vec::new();
+    for (vertex, point, r, z) in [(25, 24, 50.0, 60.0), (73, 72, 40.0, 70.0), (32, 31, 50.0, 0.0)] {
+        let line = format!("#{vertex}=VERTEX_POINT('',#{point});");
+        assert!(text.contains(&line), "{line}");
+        let p = [r * c + by[0], r * s + by[1], z + by[2]];
+        let moved = format!("#{vertex}=VERTEX_POINT('',#900);\n#900=CARTESIAN_POINT('',({:?},{:?},{:?}));", p[0], p[1], p[2]);
+        let path = dir.join("rounded.step");
+        std::fs::write(&path, text.replace(&line, &moved)).unwrap();
+        let mut session = Session::default();
+        let reply = run(&mut session, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        let m = run(&mut session, "inspect.measure", json!({}));
+        assert_eq!(m["body_count"], 1, "#{vertex}: {reply} {m}");
+        let body = &m["bodies"][0];
+        if body["closed"] == json!(true) {
+            let volume = body["volume_mm3"].as_f64().unwrap();
+            if body["faces"] == json!(4) && (volume - exact).abs() < 0.1 {
+                as_the_part.push(vertex);
+            }
+        } else {
+            let warned = reply["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.contains("surfaces"))));
+            assert!(warned, "#{vertex}: {reply}");
+        }
+        replies.push(format!("#{vertex}: {reply} {m}"));
+    }
+    assert!(!as_the_part.is_empty(), "{replies:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// `ring-torus-step-0.67.1.sc` was saved by SolidCraft 0.67.1 from a STEP import of a complete ring
 /// torus (major radius 7 mm, minor radius 2 mm: the face is a surface of revolution of a closed
 /// rational spline profile whose knots start at 10, not 0). That release already brought the ring
