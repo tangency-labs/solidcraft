@@ -2835,7 +2835,8 @@ impl OffsetExecutive {
     /// (solidcraft#32075) Where the meeting from one crossing leaves both walls before it
     /// reaches the other (a bore's wall moved through a side: the two meet along lines from
     /// the top to the bottom), the meeting from the other crossing must leave them too,
-    /// elsewhere and at no crossing of `f`: each wall is split along both, the part between
+    /// elsewhere and at no crossing of `f` but the two of another of its regions: each wall is
+    /// split along both, the part between
     /// them beyond the other wall goes, and the region of the face where the two end, whose
     /// walls are these, is left as cut (`walls_cut_through`). A region that
     /// is the cavity's floor ([`Self::floor_is_cavity`]), or any other shape, is not this
@@ -2873,7 +2874,7 @@ impl OffsetExecutive {
                 Err(_) => Err(unresolved(LoopCrossing::Unmerged)),
             }
         };
-        for chain in floor_loops {
+        for (region, chain) in floor_loops.iter().enumerate() {
             // the lens: a run of each loop's stretches (more than one where a loop's vertex
             // lies on it), the two runs meeting at the lens's two crossings, each run on one
             // wall
@@ -3044,11 +3045,32 @@ impl OffsetExecutive {
                 // along both, and the region between their far ends, on the other face, has
                 // its walls cut with them
                 let (path, far) = walk(to, None)?;
-                if near(far, end)
-                    || [end, far]
-                        .iter()
-                        .any(|&p| crossings.iter().any(|c| near(c.point, p)))
-                {
+                let mut ends_on_face = 0_usize;
+                for p in [end, far] {
+                    if crossings.iter().any(|c| near(c.point, p)) {
+                        ends_on_face += 1;
+                    }
+                }
+                // (solidcraft#14423) or on `f` itself, at the two crossings of a region still
+                // to come: a hole right through a disc has both its mouths in the one wall
+                // that runs all round
+                let mut another_region = false;
+                if ends_on_face == 2 {
+                    for other in floor_loops.iter().skip(region + 1) {
+                        let mut corners: Vec<Point3> = Vec::new();
+                        for &ss in other {
+                            let node = at(stretches, ss)?.start;
+                            if node >= 0 {
+                                corners.push(crossing_at(node)?.point);
+                            }
+                        }
+                        if let [p, q] = corners.as_slice() {
+                            another_region |= (near(*p, end) && near(*q, far))
+                                || (near(*p, far) && near(*q, end));
+                        }
+                    }
+                }
+                if near(far, end) || (ends_on_face != 0 && !another_region) {
                     return Err(unresolved(LoopCrossing::Unmerged));
                 }
                 paths.push(path);

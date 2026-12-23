@@ -102,6 +102,65 @@ fn a_bored_ring_shells_where_its_bore_runs_out_through_the_cavitys_roof() {
     }
 }
 
+/// solidcraft#14423: a disc of radius 20 and height 10, its wall one face all round, with holes
+/// right through its side, and its top moved down until it cuts them open. Each hole has both its
+/// mouths in that one wall, so the lines the top and the hole meet along run from one crossing of
+/// the wall's loops to another. Refused before, though the same disc in two halves was built. The
+/// volume is the shorter disc's less the part of each hole below the new top.
+#[test]
+fn a_disc_top_moves_into_holes_right_through_its_side() {
+    all_fixes();
+    // the volume of a hole of radius `r` along y at (x, z) = (`at`, 5) below `top`, by Simpson over
+    // the angle round its axis (smooth where the width is cut at the top on both sides)
+    let hole = |at: f64, r: f64, top: f64| {
+        let part = |a0: f64, a1: f64, n: usize| {
+            let h = (a1 - a0) / n as f64;
+            let f = |a: f64| {
+                let (sin, cos) = (det::sin(a), det::cos(a));
+                let x = at + r * sin;
+                let up = (5.0 + r * cos).min(top) - (5.0 - r * cos).min(top);
+                2.0 * (400.0 - x * x).sqrt() * up * r * cos
+            };
+            let odd: f64 = (1..n).step_by(2).map(|i| f(a0 + i as f64 * h)).sum();
+            let even: f64 = (2..n).step_by(2).map(|i| f(a0 + i as f64 * h)).sum();
+            (f(a0) + f(a1) + 4.0 * odd + 2.0 * even) * h / 3.0
+        };
+        let bend = det::acos(((top - 5.0).abs() / r).min(1.0));
+        let whole = |n| part(-PI / 2.0, -bend, n) + part(-bend, bend, n) + part(bend, PI / 2.0, n);
+        assert!((whole(400) - whole(200)).abs() < 1e-7);
+        whole(400)
+    };
+    let one: &[(f64, f64)] = &[(0.0, 1.5)];
+    let off: &[(f64, f64)] = &[(7.0, 1.5)];
+    let two: &[(f64, f64)] = &[(-9.0, 1.5), (9.0, 2.0)];
+    for (holes, by) in [(one, -4.4), (one, -6.0), (off, -4.4), (two, -4.4)] {
+        let mut b = make_cylinder([0.0; 3], 20.0, 10.0).unwrap();
+        let along_y = crate::affine::rotation([0.0, 0.0, 5.0], [1.0, 0.0, 0.0], -PI / 2.0).unwrap();
+        for &(x, r) in holes {
+            let bore = make_cylinder([x, 0.0, -25.0], r, 60.0).unwrap();
+            bore.transform(&along_y).unwrap();
+            b = crate::boolean::boolean(b, bore, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+        }
+        let o = order(&b);
+        let top = face(&b, &o, |e| e.min().z > 10.0 - 1e-9);
+        offset_faces(&b, &o, &[top], by).unwrap_or_else(|e| panic!("{holes:?} {by}: {e}"));
+        let high = 10.0 + by;
+        let mut want = PI * 400.0 * high;
+        for &(x, r) in holes {
+            want -= hole(x, r, high);
+        }
+        let got = volume(&b);
+        assert!(
+            (got - want).abs() < 1e-4,
+            "{holes:?} {by}: {got} not {want}"
+        );
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{holes:?} {by}: {}", report.text);
+    }
+}
+
 /// #22792's 10 s part: a ball r 20 cut flat at z = 12 (the flat r 16), a notch r 2 from z = 0
 /// up through the flat's rim, its axis 3 along the rim from the sphere's seam on either side
 /// (10.742 degrees), shelled 1.6 inward with the flat open. The notch wall's offset loses its
