@@ -6371,15 +6371,7 @@ pub(super) fn normalize_pattern_exclusions(
                 .map(|choice| choice.number);
                 let memberless = features.contains(&selection.1) && catalogue.members.iter().all(|c| c.member.1 != selection.1);
                 if let (Some(number), true, Some(source)) = (number, memberless, s.doc.feature(selection.1.0)) {
-                    // As `tool_keys` reads it: only these take members from sketch profiles.
-                    use solidcraft_doc::FeatureKind as Source;
-                    let split = match &source.kind {
-                        Source::Extrude { sketch, thin: None, .. } | Source::Revolve { sketch, .. } | Source::Sweep { sketch, .. } => {
-                            state.sketch(sketch.0).is_some_and(|sk| sk.profiles.iter().any(|p| p.whole_curve_boundaries().is_none()))
-                        }
-                        _ => false,
-                    };
-                    let why = if split {
+                    let why = if solidcraft_doc::pattern_source_profile_is_split(state, source) {
                         ": its sketch profile is a region split by other sketch lines; draw the splitting lines as construction lines, make the region one closed outline, or"
                     } else {
                         ";"

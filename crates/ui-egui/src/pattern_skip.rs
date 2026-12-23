@@ -48,12 +48,23 @@ pub(crate) struct Cache {
     markers: Vec<PatternMarker>,
     labels: Vec<String>,
     unavailable_members: usize,
+    /// The names of the features those members come from: first the ones whose profile other sketch
+    /// lines split, then the rest.
+    unavailable_sources: [Vec<String>; 2],
     error: Option<String>,
 }
 
 impl Cache {
     fn failed(key: Key, error: String) -> Self {
-        Self { key, groups: Vec::new(), markers: Vec::new(), labels: Vec::new(), unavailable_members: 0, error: Some(error) }
+        Self {
+            key,
+            groups: Vec::new(),
+            markers: Vec::new(),
+            labels: Vec::new(),
+            unavailable_members: 0,
+            unavailable_sources: Default::default(),
+            error: Some(error),
+        }
     }
 }
 
@@ -84,9 +95,16 @@ fn cache_for_dialog<'a>(app: &'a SolveApp, dialog: &Dialog) -> Option<&'a Cache>
 
 fn compute(key: Key, session: solidcraft_engine::Session) -> Cache {
     match session.pattern_marker_info_for_edit(key.command, &key.params, key.editing) {
-        Ok(PatternMarkerInfo { groups, markers, unavailable_members }) => {
+        Ok(PatternMarkerInfo { groups, markers, unavailable_members, unavailable_sources: sources }) => {
             let labels = marker_labels(&session.doc, &key.params, &markers);
-            Cache { key, groups, markers, labels, unavailable_members, error: None }
+            let mut unavailable_sources: [Vec<String>; 2] = Default::default();
+            for source in sources {
+                if let Some(feature) = session.doc.feature(source.feature.0) {
+                    let [split, other] = &mut unavailable_sources;
+                    if source.split_profile { split } else { other }.push(feature.name.clone());
+                }
+            }
+            Cache { key, groups, markers, labels, unavailable_members, unavailable_sources, error: None }
         }
         Err(error) => Cache::failed(key, error.to_string()),
     }
@@ -196,6 +214,24 @@ pub(crate) fn busy(app: &SolveApp) -> bool {
             .is_some_and(|key| app.viewport.pattern_skip_cache.as_ref().is_none_or(|cache| cache.key != key))
 }
 
+/// Which sources have copies that can't be skipped one by one, and what to change where that helps.
+fn unavailable_hints(app: &SolveApp, cache: &Cache) -> Vec<String> {
+    const NAMED: usize = 3;
+    let [split, other] = &cache.unavailable_sources;
+    let hints: Vec<String> = [("ui.pattern_skip_split_profile", split), ("ui.pattern_skip_no_single_copies", other)]
+        .into_iter()
+        .filter(|(_, names)| !names.is_empty())
+        .map(|(id, names)| {
+            let mut features = names.iter().take(NAMED).map(String::as_str).collect::<Vec<_>>().join(", ");
+            if names.len() > NAMED {
+                features.push_str(", …");
+            }
+            solidcraft_ui_text::format(id, &[("features", &features)])
+        })
+        .collect();
+    if hints.is_empty() { vec![tr!(app, "ui.pattern_skip_unavailable").to_owned()] } else { hints }
+}
+
 pub(crate) fn show_status(app: &SolveApp, dialog: &Dialog, host: &mut impl crate::dialogs::tool_body::ToolBody) {
     use crate::tool_form::{Content, Field};
     if let Some(cache) = cache_for_dialog(app, dialog) {
@@ -203,7 +239,9 @@ pub(crate) fn show_status(app: &SolveApp, dialog: &Dialog, host: &mut impl crate
             let message = solidcraft_ui_text::format("ui.pattern_skip_failed", &[("error", error)]);
             host.show([Field::content("pattern_markers", Content::Error(&message))]);
         } else if cache.unavailable_members > 0 {
-            host.show([Field::hint("pattern_markers", tr!(app, "ui.pattern_skip_unavailable"))]);
+            for (hint, id) in unavailable_hints(app, cache).iter().zip(["pattern_markers", "pattern_markers_more"]) {
+                host.show([Field::hint(id, hint)]);
+            }
             if cache.groups.iter().any(|group| dialog.pattern_skipped().0.binary_search(&group.address).is_ok()) {
                 host.show([Field::hint("pattern_group_restore", tr!(app, "ui.pattern_skip_restore_whole_note"))]);
             }
@@ -658,6 +696,40 @@ mod tests {
         // Extra is a 4 mm cube at y=10. Its third instance moves 40 mm along X.
         let centre = copies[0].body.exact_bounds().unwrap().center();
         assert!(centre.dist(Vec3::new(42.0, 12.0, 2.0)) < 1e-9, "{centre:?}");
+    }
+
+    /// #31783: the hint names the feature and what splits its profile, not only that some copies can't be picked.
+    #[test]
+    fn a_source_with_a_split_profile_is_named_in_the_hint_with_the_remedy() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        for (command, params) in [
+            ("sketch.create", json!({"plane":"XY"})),
+            ("sketch.rectangle.center", json!({"center":[0,0],"corner":[40,20]})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"distance":10,"name":"Plate"})),
+            ("sketch.create", json!({"plane":"XY","offset":10})),
+            ("sketch.rectangle.two_point", json!({"p0":[-10,-3],"p1":[10,3]})),
+            ("sketch.line", json!({"points":[[0,-3],[0,3]]})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"distance":-3,"operation":"cut","name":"Slot"})),
+            ("solid.pattern.rectangular", json!({"features":["Slot"],"dir1":[0,1,0],"count1":2,"spacing1":"8 mm","name":"Slots"})),
+        ] {
+            h.app.run(command, params).unwrap();
+        }
+        h.call("ui.editFeature", json!({"feature":"Slots"}));
+        h.settle();
+        let key = key_for_dialog(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let mut cache = compute(key, h.app.session.scratch());
+        assert_eq!(cache.unavailable_sources, [vec!["Slot".to_owned()], Vec::new()]);
+        let hints = unavailable_hints(&h.app, &cache);
+        assert_eq!(hints.len(), 1);
+        assert!(hints[0].contains("Slot") && hints[0].contains("construction lines"), "{hints:?}");
+        // A long list is cut, and a source without a split profile gets no advice about its sketch.
+        cache.unavailable_sources = [Vec::new(), ["Rib1", "Rib2", "Rib3", "Rib4"].map(str::to_owned).to_vec()];
+        let hints = unavailable_hints(&h.app, &cache);
+        assert_eq!(hints.len(), 1);
+        assert!(hints[0].contains("Rib1, Rib2, Rib3, …") && !hints[0].contains("construction"), "{hints:?}");
     }
 
     #[test]

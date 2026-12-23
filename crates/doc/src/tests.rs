@@ -6645,6 +6645,7 @@ fn partial_profile_boundaries_do_not_become_persistent_pattern_members_after_reg
     let preview = pattern_marker_info(&doc, &state, 0, &pattern, &sources, &[], &[]).unwrap();
     assert!(preview.markers.is_empty(), "the preview must not offer a marker without a certified source identity");
     assert_eq!(preview.unavailable_members, 1);
+    assert_eq!(preview.unavailable_sources, [crate::PatternUnavailableSource { feature: FeatureId(source), split_profile: true }]);
 }
 
 /// A closed control-point spline (#19337) is a design the loader accepts: it saves, reopens

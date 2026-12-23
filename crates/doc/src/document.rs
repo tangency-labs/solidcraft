@@ -5978,6 +5978,16 @@ pub struct PatternMarkerInfo {
     pub groups: Vec<PatternGroupChoice>,
     pub markers: Vec<PatternMarker>,
     pub unavailable_members: usize,
+    /// The sources behind `unavailable_members`, each once.
+    pub unavailable_sources: Vec<PatternUnavailableSource>,
+}
+
+/// A pattern source with copies that can't be skipped one by one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PatternUnavailableSource {
+    pub feature: FeatureId,
+    /// Its sketch has a profile that other sketch lines split off, which no member can name.
+    pub split_profile: bool,
 }
 
 /// The selectable positions of one copy. Some cuts have two entrances.

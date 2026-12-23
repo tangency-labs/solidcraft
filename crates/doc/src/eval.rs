@@ -27514,6 +27514,7 @@ pub fn pattern_marker_info_within(
     let groups = slots.iter().map(|slot| crate::PatternGroupChoice { number: slot.number, address: slot.address(0) }).collect();
     let mut markers = Vec::new();
     let mut unavailable_members = 0usize;
+    let mut unavailable_sources = Vec::new();
     let budget = |count: Option<usize>| -> Result<()> {
         if count.is_none_or(|count| count > 100_000) {
             Err(DocError::Invalid("too many selectable pattern members (at most 100000)".into()))
@@ -27533,12 +27534,13 @@ pub fn pattern_marker_info_within(
                 markers.push(slot.marker(FeatureId::DANGLING, index, key, [crate::apply_point(&transform, centre); 2]));
             }
         }
-        return Ok(crate::PatternMarkerInfo { groups, markers, unavailable_members });
+        return Ok(crate::PatternMarkerInfo { groups, markers, unavailable_members, unavailable_sources });
     }
     for (src, copies, _) in copy_plan(doc, &vals, st, component, features, &transforms, Some(pattern), true, Some(100_000), copier)? {
         if copies.is_empty() {
             continue;
         }
+        let unavailable_before = unavailable_members;
         if matches!(src.kind, FeatureKind::Hole { .. }) {
             let keys = pattern_members::hole_keys(st, src);
             budget(copies.len().checked_mul(keys.len()).and_then(|count| count.checked_add(markers.len() + unavailable_members)))?;
@@ -27578,11 +27580,18 @@ pub fn pattern_marker_info_within(
                 }
             }
         }
+        if unavailable_members > unavailable_before {
+            let feature = FeatureId(src.id);
+            let split_profile = pattern_members::pattern_source_profile_is_split(st, src);
+            if unavailable_sources.iter().all(|known: &crate::PatternUnavailableSource| known.feature != feature) {
+                unavailable_sources.push(crate::PatternUnavailableSource { feature, split_profile });
+            }
+        }
     }
     markers.sort_by_key(|marker| marker.slot);
     let mut seen = std::collections::BTreeSet::new();
     markers.retain(|marker| seen.insert(marker.member.clone()));
-    Ok(crate::PatternMarkerInfo { groups, markers, unavailable_members })
+    Ok(crate::PatternMarkerInfo { groups, markers, unavailable_members, unavailable_sources })
 }
 
 fn pattern_source_bounds(
@@ -30676,7 +30685,7 @@ mod pattern_faces;
 mod pattern_markers;
 #[path = "eval_pattern_members.rs"]
 mod pattern_members;
-pub use pattern_members::{pattern_member_catalogue, pattern_member_catalogue_at};
+pub use pattern_members::{pattern_member_catalogue, pattern_member_catalogue_at, pattern_source_profile_is_split};
 
 fn pattern_source_at_faces(
     doc: &Document,

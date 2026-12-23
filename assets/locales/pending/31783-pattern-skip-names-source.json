@@ -1,0 +1,38 @@
+{
+  "en": {
+    "ui.pattern_skip_no_single_copies": "Not every copy of {features} can be skipped on its own.",
+    "ui.pattern_skip_split_profile": "Not every copy of {features} can be skipped on its own, because other sketch lines split the profile. Make those lines construction lines, or draw one closed outline."
+  },
+  "de": {
+    "ui.pattern_skip_no_single_copies": "Nicht jede Kopie von {features} lässt sich einzeln auslassen.",
+    "ui.pattern_skip_split_profile": "Nicht jede Kopie von {features} lässt sich einzeln auslassen, weil andere Skizzenlinien das Profil teilen. Machen Sie diese Linien zu Konstruktionslinien, oder zeichnen Sie eine geschlossene Kontur."
+  },
+  "ko": {
+    "ui.pattern_skip_no_single_copies": "{features}의 일부 복사본은 개별적으로 건너뛸 수 없습니다.",
+    "ui.pattern_skip_split_profile": "다른 스케치 선이 프로파일을 나누기 때문에 {features}의 일부 복사본은 개별적으로 건너뛸 수 없습니다. 그 선을 보조선으로 바꾸거나 닫힌 윤곽 하나로 그리세요."
+  },
+  "ar": {
+    "ui.pattern_skip_no_single_copies": "لا يمكن تخطي كل نسخة من {features} على حدة.",
+    "ui.pattern_skip_split_profile": "لا يمكن تخطي كل نسخة من {features} على حدة، لأن خطوطًا أخرى في الرسم التخطيطي تقسم المقطع. حوّل هذه الخطوط إلى خطوط إنشائية، أو ارسم محيطًا مغلقًا واحدًا."
+  },
+  "he": {
+    "ui.pattern_skip_no_single_copies": "לא ניתן לדלג על כל עותק של {features} בנפרד.",
+    "ui.pattern_skip_split_profile": "לא ניתן לדלג על כל עותק של {features} בנפרד, כי קווי שרטוט אחרים מחלקים את הפרופיל. הפכו את הקווים האלה לקווי עזר, או ציירו קו מתאר סגור אחד."
+  },
+  "ja": {
+    "ui.pattern_skip_no_single_copies": "{features} のコピーには、個別にスキップできないものがあります。",
+    "ui.pattern_skip_split_profile": "ほかのスケッチ線がプロファイルを分割しているため、{features} のコピーには個別にスキップできないものがあります。その線を補助線にするか、閉じた輪郭を 1 つ描いてください。"
+  },
+  "vi": {
+    "ui.pattern_skip_no_single_copies": "Không phải bản sao nào của {features} cũng có thể bỏ qua riêng.",
+    "ui.pattern_skip_split_profile": "Không phải bản sao nào của {features} cũng có thể bỏ qua riêng, vì các đường phác thảo khác chia cắt biên dạng. Hãy chuyển các đường đó thành đường dựng, hoặc vẽ một đường bao khép kín."
+  },
+  "zh": {
+    "ui.pattern_skip_no_single_copies": "{features} 的部分副本无法单独跳过。",
+    "ui.pattern_skip_split_profile": "由于其他草图线分割了轮廓，{features} 的部分副本无法单独跳过。请将这些线改为构造线，或绘制一个封闭轮廓。"
+  },
+  "fr": {
+    "ui.pattern_skip_no_single_copies": "Les copies de {features} ne peuvent pas toutes être ignorées une par une.",
+    "ui.pattern_skip_split_profile": "Les copies de {features} ne peuvent pas toutes être ignorées une par une, car d'autres lignes de l'esquisse divisent le profil. Transformez ces lignes en lignes de construction, ou tracez un seul contour fermé."
+  }
+}

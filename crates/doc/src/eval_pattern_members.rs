@@ -75,6 +75,17 @@ pub(super) fn source_keys(doc: &Document, vals: &BTreeMap<String, Value>, st: &M
     }
 }
 
+/// Whether `src` takes its members from sketch profiles, as [`tool_keys`] reads them, and one of
+/// them is a region that other sketch lines split off, so that it has no whole boundary.
+pub fn pattern_source_profile_is_split(st: &ModelState, src: &Feature) -> bool {
+    match &src.kind {
+        FeatureKind::Extrude { sketch, thin: None, .. } | FeatureKind::Revolve { sketch, .. } | FeatureKind::Sweep { sketch, .. } => {
+            st.sketch(sketch.0).is_some_and(|ss| ss.profiles.iter().any(|profile| profile.whole_curve_boundaries().is_none()))
+        }
+        _ => false,
+    }
+}
+
 /// Exact constructor roles must match one complete source boundary. Partial intersection
 /// fragments cannot identify a profile persistently, even when their curve set is currently
 /// unique. Distinct tools must also have distinct identities before either can be selected.
