@@ -263,12 +263,14 @@ pub(crate) enum Kind {
         directory: bool,
     },
     /// Geometry picked in the viewport: what it takes, how many, and whether it sends body names
-    /// (a `bodies` or `body_ids` list) rather than selection references.
+    /// (a `bodies` or `body_ids` list) rather than selection references. A `route` keeps its points
+    /// in the order clicked, repeats included (`"route": true` in [`SELECTION_KEY`]).
     Selection {
         accept: Accept,
         min: usize,
         max: Option<usize>,
         names: bool,
+        route: bool,
     },
 }
 
@@ -539,7 +541,8 @@ fn field(key: &str, property: &Value, required: bool) -> Option<(Field, Input)> 
 }
 
 /// An array property as a selection field: one annotated with [`SELECTION_KEY`]
-/// (`{"version": 1, "accept": [...]}`, sending selection references), or one of the list inputs
+/// (`{"version": 1, "accept": [...]}`, sending selection references; `"route": true` with it makes
+/// a list of vertex picks an ordered route), or one of the list inputs
 /// the manifest reserves without it: `bodies` and `body_ids` take bodies and send their names;
 /// `selection`, `target` and `targets` take edges, faces and bodies. `minItems` and `maxItems` are
 /// the counts Run checks; `maxItems: 1` makes a pick replace the last one. `None` for any other
@@ -564,11 +567,14 @@ fn selection_field(key: &str, p: &Map<String, Value>, required: bool) -> Option<
     if p.keys().any(|k| !KEYWORDS.contains(&k.as_str())) {
         return None;
     }
-    let (accept, names) = match p.get(SELECTION_KEY) {
-        Some(annotation) => (annotated_accept(annotation)?, false),
+    let (accept, names, route) = match p.get(SELECTION_KEY) {
+        Some(annotation) => {
+            let (accept, route) = annotated_selection(annotation)?;
+            (accept, false, route)
+        }
         None => match key {
-            "bodies" | "body_ids" => (crate::selection::BODIES, true),
-            "selection" | "target" | "targets" => (crate::selection::EDGES | crate::selection::FACES | crate::selection::BODIES, false),
+            "bodies" | "body_ids" => (crate::selection::BODIES, true, false),
+            "selection" | "target" | "targets" => (crate::selection::EDGES | crate::selection::FACES | crate::selection::BODIES, false, false),
             _ => return None,
         },
     };
@@ -584,7 +590,7 @@ fn selection_field(key: &str, p: &Map<String, Value>, required: bool) -> Option<
         Some(v) => v.as_u64().and_then(|n| usize::try_from(n).ok()).map(Some),
     };
     let (min, max) = (count("minItems")?, count("maxItems")?);
-    if max == Some(0) || min.zip(max).is_some_and(|(lo, hi)| lo > hi) {
+    if max == Some(0) || min.zip(max).is_some_and(|(lo, hi)| lo > hi) || (route && max == Some(1)) {
         return None;
     }
     let text = |k: &str| match p.get(k) {
@@ -592,7 +598,7 @@ fn selection_field(key: &str, p: &Map<String, Value>, required: bool) -> Option<
         Some(v) => Some(Some(v.as_str()?.trim()).filter(|s| !s.is_empty()).map(str::to_owned)),
     };
     let (title, tip) = (text("title")?, text("description")?);
-    let kind = Kind::Selection { accept, min: min.unwrap_or(0), max, names };
+    let kind = Kind::Selection { accept, min: min.unwrap_or(0), max, names, route };
     Some((
         Field {
             key: key.to_owned(),
@@ -626,21 +632,27 @@ fn selection_field(key: &str, p: &Map<String, Value>, required: bool) -> Option<
     ))
 }
 
-/// The pick kinds a [`SELECTION_KEY`] annotation takes: version 1, and a non-empty `accept` list
-/// of [`CATEGORIES`] names. `None` for anything else, which this host cannot honour.
-fn annotated_accept(annotation: &Value) -> Option<Accept> {
+/// The pick kinds a [`SELECTION_KEY`] annotation takes, and whether its picks are a route: version
+/// 1, a non-empty `accept` list of [`CATEGORIES`] names, and an optional `route`, which only a field
+/// of `vertex` picks alone may set. `None` for anything else, which this host cannot honour.
+fn annotated_selection(annotation: &Value) -> Option<(Accept, bool)> {
     let annotation = annotation.as_object()?;
-    if annotation.keys().any(|k| !matches!(k.as_str(), "version" | "accept")) || annotation.get("version")?.as_u64()? != 1 {
+    if annotation.keys().any(|k| !matches!(k.as_str(), "version" | "accept" | "route")) || annotation.get("version")?.as_u64()? != 1 {
         return None;
     }
     let list = annotation.get("accept")?.as_array()?;
     if list.is_empty() {
         return None;
     }
-    list.iter().try_fold(0, |accept, category| {
+    let accept = list.iter().try_fold(0, |accept, category| {
         let name = category.as_str()?;
         CATEGORIES.iter().find(|(n, _)| *n == name).map(|(_, bit)| accept | bit)
-    })
+    })?;
+    let route = match annotation.get("route") {
+        None => false,
+        Some(route) => route.as_bool()?,
+    };
+    (!route || list.iter().all(|category| category == "vertex")).then_some((accept, route))
 }
 
 /// A choice's values and the titles shown for them, from `enum` (each value shown as it is) or
@@ -2512,15 +2524,14 @@ fn static_label(label: &str) -> &'static str {
 /// A selection field as the input of a pick dialog, holding `picks`. Its label is marked when
 /// required, as the other fields' are; its description is its tooltip.
 fn selection_input(field: &Field, picks: &[Sel]) -> SelInput {
-    let Kind::Selection { accept, max, .. } = field.kind else { return SelInput::new("", 0, false) };
+    let Kind::Selection { accept, max, route, .. } = field.kind else { return SelInput::new("", 0, false) };
     let label = if field.required { format!("{} *", field.label) } else { field.label.clone() };
     let mut input = SelInput::new(static_label(&label), accept, max != Some(1));
     input.tip = field.tip.as_deref().map(static_label);
     input.vertices_only = accept & crate::selection::VERTICES != 0;
-    // A list of vertex picks is a route: points go in the order clicked and may repeat (the first
-    // one picked again closes a loop); Ctrl+click takes out the last occurrence, as in Frame
-    // Member's path.
-    input.ordered_points = input.vertices_only && input.multi;
+    // In a route points go in the order clicked and may repeat (the first one picked again closes
+    // a loop); Ctrl+click takes out the last occurrence, as in Frame Member's path.
+    input.ordered_points = route;
     input.items = picks.to_vec();
     input
 }
@@ -2973,7 +2984,7 @@ pub(crate) fn preview_commands(app: &SolveApp) -> Option<(u64, String, Vec<(Stri
     Some((dialog.id, dialog.plugin.id.clone(), vec![("plugin.run".to_owned(), run)]))
 }
 
-/// While a route of points is being picked (a list of vertex picks), the point under the pointer
+/// While a route of points is being picked (a field with `"route": true`), the point under the pointer
 /// is previewed as its next one, so the result follows the pointer before the click: the key of
 /// the route's field and that point. Only the preview uses it: the field keeps what was clicked.
 fn next_point(app: &SolveApp, dialog: &EntryDialog) -> Option<(String, Sel)> {
