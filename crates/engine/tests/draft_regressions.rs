@@ -1,4 +1,4 @@
-//! Drafted extrudes whose saved results change on open.
+//! Drafts and drafted extrudes whose saved results change on open.
 use serde_json::json;
 use solidcraft_engine::Session;
 
@@ -65,4 +65,38 @@ fn a_drafted_face_that_cuts_into_a_through_hole_builds() {
 fn a_drafted_face_that_cuts_slightly_less_into_a_through_hole_builds() {
     let got = drafted_into_a_hole(7.9);
     assert!((got - 64254.079157).abs() < 1e-4, "{got}");
+}
+
+/// `draft-into-hole-refused-0.70.0.sc` was saved by the SolidCraft 0.70.0 release CLI: the block
+/// and hole above, drafted by the parameter `taper`, built at 7.9° and then changed to 8°, where
+/// 0.70.0 refused the draft. So the design holds the block with its hole and no draft. Opened
+/// now, the rebuild says the part came out differently and keeps it as saved; Undo shows it
+/// drafted.
+///
+/// As saved: 26.1·55·55.7 − π·4.7²·55.7 = 79957.35 − 3865.456442 = 76091.893558.
+///
+/// Drafted, with t = tan 8° = 0.1405408347: the block is 55·(26.1·55.7 − t·55.7²/2)
+/// = 55·(1453.77 − 218.013267) = 67966.620308. The face stands d = 26.1 − 55.7·t − 14.06
+/// = 4.2118755 from the hole's axis at the top. At each height the part of the hole beyond the
+/// face has the area r²·acos(d/r) − d·√(r² − d²), with r = 4.7, and dz = −dd/t, so over the
+/// heights it is (r²·s − r²·d·acos(d/r) − s³/3)/t with s = √(r² − d²) = 2.0856905 and
+/// acos(d/r) = 0.4597945, which is 1.915098. That volume is missing from the hole, so the part is
+/// 67966.620308 − 3865.456442 + 1.915098 = 64103.078964.
+#[test]
+fn a_draft_into_a_hole_refused_by_0_70_0_builds_on_undo() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/draft-into-hole-refused-0.70.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let near = |got: f64, want: f64| (got - want).abs() < 1e-4;
+    let saved = volume(&opened);
+    assert!(near(saved, 76091.893558), "shown as 0.70.0 saved it at first: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    let kept = volume(&opened);
+    assert!(near(kept, 76091.893558), "kept as saved: {kept}");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    let rebuilt = volume(&opened);
+    assert!(near(rebuilt, 64103.078965), "rebuilt: {rebuilt}");
 }
