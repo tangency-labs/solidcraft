@@ -169,6 +169,7 @@ use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
+use crate::topology::brep::local_operation;
 use crate::topology::brep::p5::{
     remove_splits_of_one_surface, remove_topological_edges_and_vertices, stitch_and_orient,
     StitchAndOrientOptions,
@@ -4412,7 +4413,17 @@ impl OffsetFacesExecutive {
         // (SmTemporaryChangeValue on m_bEditingEnabled)
         let editing = b.editing_enabled();
         b.set_editing_enabled(true);
-        let r = self.offset_faces_editing(k, b, faces, distance);
+        // (not upstream, solidcraft#33860) the move extends the faces beside the moved ones on
+        // their nets: a round among them is its cylinder again at the end
+        let rounds = local_operation::curved_supports(
+            crate::topology::brep::p1::faces(b, None)?
+                .into_iter()
+                .filter_map(|f| b.face(f).ok()?.surface.as_ref()),
+        );
+        let mut r = self.offset_faces_editing(k, b, faces, distance);
+        if r.is_ok() {
+            r = local_operation::keep_analytic(k, b, &rounds);
+        }
         b.set_editing_enabled(editing);
         // (not upstream: the port's cached topology fields, true for the caller)
         b.refresh_cached_topology();
