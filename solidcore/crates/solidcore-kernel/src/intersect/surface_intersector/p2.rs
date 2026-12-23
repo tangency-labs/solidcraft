@@ -105,6 +105,7 @@ use crate::surface::surface_cache::PatchBoundaryBoundingPlanes;
 use super::p1::{flush_crv, IntersectionPointType, SrfIndex, SurfaceIntersector, TsectPnt};
 use super::p4::IntersectorVirtuals;
 use super::sphere_span;
+use super::tangent_tracer::CONTACT_GAP;
 
 const OP_CPV: &str = "intersect::surface_intersector::p2::SurfaceIntersector::compute_point_values";
 const OP_SING: &str =
@@ -821,8 +822,24 @@ impl SurfaceIntersector<'_> {
                     // the values of the parallel point (no previous point: no
                     // further recursion)
                     let uvs_found = [Point2::new(a, b), Point2::new(c, d)];
+                    let crossing = point.clone();
                     point.point_type = IntersectionPointType::Unknown;
                     self.compute_point_values(k, uvs_found, point, None, None)?;
+
+                    // (not upstream, #37154) two branches cross only where the surfaces meet:
+                    // where they are parallel but apart, by the gap up to which the curves
+                    // are split at a branch point (`TangentTracer::solve`), the branches pass
+                    // each other, and the trace stays on its own instead of going straight
+                    // through onto the other
+                    let gap = point
+                        .srf_pos(SrfIndex::First)
+                        .distance(point.srf_pos(SrfIndex::Second));
+                    if point.point_type == IntersectionPointType::Singularity
+                        && gap > CONTACT_GAP * self.this_approx_tol_3d
+                    {
+                        *point = crossing;
+                        return Ok(());
+                    }
 
                     // opposite tangents: invert and recompute the UV tangents
                     if prev.crv_deriv().dot(point.crv_deriv()) < 0.0 {

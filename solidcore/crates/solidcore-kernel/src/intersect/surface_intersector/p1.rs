@@ -2509,6 +2509,34 @@ pub fn is_point_on_tsect_curve(
     next: &TsectPnt,
     approx_tol_3d: f64,
 ) -> Result<bool> {
+    let place = place_on_tsect_curve(k, point_to_test, prev, next, approx_tol_3d)?;
+    Ok(place != SpanPlace::Off)
+}
+
+/// Where a point lies by a traced span ([`place_on_tsect_curve`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SpanPlace {
+    /// The span does not pass the point.
+    Off,
+    /// The span passes the point farther off than the widened tolerance, but within half the
+    /// chord's largest coordinate: upstream takes it for a point of the curve.
+    Beside,
+    /// The span passes the point within the widened tolerance.
+    On,
+}
+
+/// [`is_point_on_tsect_curve`]'s test, telling a point on the span from one beside it.
+///
+/// # Errors
+///
+/// As [`is_point_on_tsect_curve`].
+pub(super) fn place_on_tsect_curve(
+    k: &Kernel,
+    point_to_test: &TsectPnt,
+    prev: &TsectPnt,
+    next: &TsectPnt,
+    approx_tol_3d: f64,
+) -> Result<SpanPlace> {
     let mut tol = approx_tol_3d;
 
     // get max surfNorm/surfNorm angle at XSectCurve Segment endPoints
@@ -2551,7 +2579,7 @@ pub fn is_point_on_tsect_curve(
 
     // Not on curve if the bounding box tests fails.
     if box_3d.are_disjoint(&pnt_box, 0.0) {
-        return Ok(false);
+        return Ok(SpanPlace::Off);
     }
 
     // Do bounding-box checks in the uv-space of both surfaces.
@@ -2590,7 +2618,7 @@ pub fn is_point_on_tsect_curve(
         // If point is not contained by the expanded UVBounding Box - return FALSE.
         let uv = Vec3::from(point_to_test.uv_pos(srf));
         if !uv_box.contains_point(uv, 0.0) {
-            return Ok(false);
+            return Ok(SpanPlace::Off);
         }
     }
 
@@ -2617,19 +2645,25 @@ pub fn is_point_on_tsect_curve(
             let pv = herm_3d.evaluate(t, 1, true)?;
             let tangent = pv.get(1).copied().unwrap_or(Vec3::ZERO);
             if point_to_test.crv_deriv().dot(tangent) < 0.0 {
-                return Ok(true);
+                return Ok(SpanPlace::On);
             }
         }
 
         // Check value on interior.  (Pass negative tol: just excludes end points.)
         if hermite_domain.contains_value(t, -EFF_ZERO) {
             let cbi_dist_limit = length / 2.0;
-            return Ok(dist <= cbi_dist_limit);
+            return Ok(if dist > cbi_dist_limit {
+                SpanPlace::Off
+            } else if dist <= tol {
+                SpanPlace::On
+            } else {
+                SpanPlace::Beside
+            });
         }
     }
 
     // The point is not on the curve.
-    Ok(false)
+    Ok(SpanPlace::Off)
 }
 
 /// Not upstream (#2500): whether `point` lies on the traced span from `prev` to `next`
