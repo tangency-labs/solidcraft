@@ -1856,18 +1856,15 @@ pub fn face_offset(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f64
 /// elsewhere, or another curve, picks its own side.
 pub fn keep_offset_side(st: &ModelState, old: &LinkSource, src: &mut LinkSource) {
     let LinkSource::FaceOffset { body: old_body, at: old_at, from: old_from, side: Some(kept), .. } = old else { return };
-    let LinkSource::FaceOffset { body, at, from, side, .. } = src else { return };
-    if from != old_from {
-        return;
+    let mut keeping = src.clone();
+    match &mut keeping {
+        LinkSource::FaceOffset { from, side, .. } if from == old_from => *side = Some(*kept),
+        _ => return,
     }
-    let Ok((bi, mesh)) = body_mesh(st, body, *at) else { return };
-    if st.bodies.get(bi).is_none_or(|b| b.name != *old_body) {
-        return;
-    }
-    // The link holds its point moved onto the face, so the new one is compared there.
-    let same = nearest_face(&mesh, *at).is_some_and(|(_, q, _)| q.dist(*old_at) <= mesh.bounds().diagonal() * 1e-6);
-    if same {
-        *side = Some(*kept);
+    // The link holds its point moved onto the face, so the new one is compared once it is too.
+    let Ok((LinkSource::FaceOffset { body, at, .. }, size, _)) = face_offset(st, &keeping) else { return };
+    if body == *old_body && at.dist(*old_at) <= size * 1e-6 {
+        *src = keeping;
     }
 }
 
