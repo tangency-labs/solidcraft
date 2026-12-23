@@ -3790,6 +3790,13 @@ mod remedy_tests {
                 },
                 None,
             ),
+            (
+                Error::ChamferFeatureLost {
+                    kind: crate::blend::BandFeatureKind::Hole,
+                    at: p,
+                },
+                None,
+            ),
             (Error::Cancelled, None),
             (
                 Error::OutOfFuel {
