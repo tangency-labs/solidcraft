@@ -4337,6 +4337,45 @@ fn drive_says_which_parts_a_contact_set_stopped() {
     assert!(why.starts_with("Stopped at -1") && why.contains("A:1") && why.contains("B:1") && why.contains("would pass through"), "{why}");
 }
 
+/// A drive of a joint in error moves nothing and says what is wrong with it, as `joint.drive`
+/// words it (#32602); a drive that moved something, or has no reason, says nothing.
+#[test]
+fn drive_says_why_a_joint_in_error_moved_nothing() {
+    let why = "the face of Base no longer exists";
+    assert_eq!(drive_stop(&json!({"moved": false, "reason": why})).as_deref(), Some(why));
+    assert_eq!(drive_stop(&json!({"moved": true, "reason": why})), None);
+    assert_eq!(drive_stop(&json!({"moved": false})), None);
+}
+
+/// The issue's case driven for real: a hinge on a face of B's Foot, whose Foot is then
+/// suppressed, so the hinge's face is gone and the joint is in error. Driving it moves nothing,
+/// its reply's `reason` is the joint's own error, and the dialog's stop line says that same text.
+#[test]
+fn driving_a_joint_whose_face_is_gone_moves_nothing_and_says_why() {
+    let mut s = Session::default();
+    let run = |s: &mut Session, c: &str, p: serde_json::Value| s.execute(c, &p).unwrap_or_else(|e| panic!("{c}: {e}"));
+    for (name, x) in [("A", 0), ("B", 20)] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+    }
+    run(&mut s, "solid.box", json!({"length": 6, "width": 6, "height": 3, "corner": [22, 2, -2], "operation": "join", "name": "Foot"}));
+    let a = s.doc.occurrence_of(s.doc.find_component("A").unwrap()).unwrap().id;
+    run(&mut s, "occurrence.ground", json!({"occurrence": a, "grounded": true}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let hinge =
+        json!({"type": "revolute", "name": "Hinge", "a": {"occurrence": "A", "face": [5, 5, 10]}, "b": {"occurrence": "B", "face": [25, 5, -2]}});
+    run(&mut s, "joint.create", hinge);
+    let moving = run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 30}));
+    assert_eq!(drive_stop(&moving), None, "a hinge that turns says nothing: {moving}");
+    run(&mut s, "timeline.suppress", json!({"feature": "Foot"}));
+    let reply = run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 60}));
+    assert_eq!(reply["moved"], json!(false), "{reply}");
+    let reason = reply["reason"].as_str().unwrap_or_else(|| panic!("a reason: {reply}"));
+    assert!(reason.contains("no longer exists"), "the joint's error: {reply}");
+    assert_eq!(drive_stop(&reply).as_deref(), Some(reason), "the dialog says the same: {reply}");
+}
+
 /// A drive whose joint is joined to nothing grounded moves nothing: the preview row and the
 /// status line name the part that floats.
 #[test]

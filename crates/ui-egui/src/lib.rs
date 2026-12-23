@@ -216,6 +216,8 @@ mod look_at_tests;
 mod manage_dialogs_tests;
 mod material_card_review;
 mod material_editor;
+#[cfg(test)]
+mod patch_dialog_tests;
 
 #[cfg(test)]
 mod measurement_ui_tests;
@@ -1384,6 +1386,9 @@ pub struct SolveApp {
     pub(crate) stand_up_later: Option<stand_up::Later>,
     /// The anti-aliasing sample counts the scene colour/depth formats support (empty without a GPU).
     pub msaa_supported: Vec<u32>,
+    /// The anti-aliasing choice the 3D view was set up with; another one chosen since applies at
+    /// the next start. None: the host did not say (tests), and the choice is taken as the view's.
+    pub msaa_at_setup: Option<u32>,
     /// The startup check selected 1x; Graphics explains the workaround.
     pub msaa_compatibility: bool,
     /// Startup fallback diagnostic, also shown in Graphics preferences.
@@ -1612,9 +1617,11 @@ impl SolveApp {
     }
 
     /// Publish this frame's tab accent from the open tab, the sketch being edited and the active
-    /// tool or dialog, the three values [`theme::publish_tab`] takes.
+    /// tool or dialog, the three values [`theme::publish_tab`] takes, and the text cursor's blink
+    /// for the renderer ([`safe_graphics::steady_cursor`]).
     pub(crate) fn publish_tab_accent(&self, ctx: &egui::Context) {
         theme::publish_tab(&self.ui.tab, self.session.active_sketch.is_some(), self.tool.is_some() || self.dialog.is_some(), ctx);
+        safe_graphics::steady_cursor(self, ctx);
     }
 
     pub fn new(mut session: Session, services: Services) -> Self {
@@ -1834,6 +1841,7 @@ impl SolveApp {
             stand_up_note_since: None,
             stand_up_later: None,
             msaa_supported: Vec::new(),
+            msaa_at_setup: None,
             msaa_compatibility: false,
             graphics_fallback: None,
             settings_reset: Vec::new(),

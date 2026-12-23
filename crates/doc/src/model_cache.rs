@@ -2798,11 +2798,11 @@ fn cache_adopted_result(
         // key without them; one saved before that key, with the other.
         let relative = key.relative.filter(|_| change.relative().is_some());
         if let Some(k) = relative.into_iter().chain([*k]).find(|k| change.made_bodies_stamped(*k)) {
-            let bytes = change.retained_bytes();
-            cache.changes.put(k, whole.with(change), bytes, r.ms);
+            let (bytes, display) = (change.retained_bytes(), change.display_units());
+            cache.changes.put_with_display(k, whole.with(change), bytes, r.ms, &display);
         }
     }
-    cache.states.put(key.whole, whole, r.state.retained_bytes(), r.ms);
+    cache.states.put_with_display(key.whole, whole, r.state.retained_bytes(), r.ms, &r.state.display_units());
     key.reached
 }
 
@@ -2833,6 +2833,7 @@ mod tests {
             height: 8.0,
             angle: 0.0,
             font: None,
+            color: None,
             style: Default::default(),
             exprs: Default::default(),
         };
