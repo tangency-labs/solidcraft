@@ -221,6 +221,29 @@ fn text_that_names_no_parameter_is_kept_as_a_number() {
 }
 
 /// A limit typed as an expression follows its parameter, and the value is held inside the new
+/// In an inch design a slider's value and limit typed as `w + 0.1` and `w + 0.3` read the bare
+/// numbers in inches, as a feature's distance and a plane's offset do (#31221): with `w` at
+/// 0.2 in the slider stands 0.3 in (7.62 mm) out, held at 0.5 in (12.7 mm), and both follow `w`.
+#[test]
+fn in_an_inch_design_a_slider_value_and_limit_read_bare_numbers_in_inches() {
+    let mut s = cubes();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "0.2"}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "slider", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "values": ["w + 0.1"], "limits": [[0, "w + 0.3"]], "name": "Rail"}),
+    );
+    let z = |s: &Session| place(s, "B", Vec3::new(25.0, 5.0, 0.0)).z;
+    let limits = |s: &Session| s.doc.assembly.joints.first().and_then(|j| j.limits.first().copied().flatten());
+    let close = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    assert!(close(z(&s), 10.0 + 7.62), "{}", z(&s));
+    assert!(limits(&s).is_some_and(|(lo, hi)| close(lo, 0.0) && close(hi, 12.7)), "{:?}", limits(&s));
+    run(&mut s, "parameters.change", json!({"name": "w", "expression": "0.5"}));
+    assert!(close(z(&s), 10.0 + 15.24), "{}", z(&s));
+    assert!(limits(&s).is_some_and(|(_, hi)| close(hi, 20.32)), "{:?}", limits(&s));
+}
+
 /// limits (#20242).
 #[test]
 fn a_limit_typed_as_an_expression_follows_its_parameter() {

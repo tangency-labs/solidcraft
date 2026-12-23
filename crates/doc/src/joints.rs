@@ -1289,15 +1289,36 @@ impl<'a> Params<'a> {
         })
     }
 
-    /// What [`Document::eval`] gives for `e`.
+    /// What [`Document::eval`] gives for `e`, but a length as the features read it: in a design in
+    /// other units, a bare number beside a parameter (`1 - w`) is in the design's unit, as a
+    /// plane's offset is (#31221). In millimetres, and for a plain number, nothing changes.
     pub fn eval(&self, e: &str, kind: crate::expr::Kind) -> Result<f64> {
-        crate::expr::eval_with(e, &|n| self.once().get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`"))))?.to_kind(kind)
+        self.eval_with_vars(e, kind, &[])
     }
 
-    /// Evaluate `e` to `kind` with extra local bindings (e.g. `step`, `t`) shadowing parameters.
+    /// [`Params::eval`] with extra local bindings (e.g. `step`, `t`) shadowing parameters.
     pub fn eval_with_vars(&self, e: &str, kind: crate::expr::Kind, vars: &[(&str, crate::expr::Value)]) -> Result<f64> {
+        if let Some(len) = self.design_len(e, kind) {
+            let vals = self.plane_values();
+            let look = |n: &str| match vars.iter().find(|(k, _)| *k == n) {
+                Some((_, v)) => Ok(*v),
+                None => vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`"))),
+            };
+            let defaults = crate::expr::Defaults { len, ..crate::expr::Defaults::default() };
+            return crate::expr::eval_with_defaults_members(e, &look, None, defaults)?.to_kind_in(kind, defaults);
+        }
         crate::expr::eval_with_vars(e, vars, &|n| self.once().get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`"))))?
             .to_kind(kind)
+    }
+
+    /// The design's length unit (in mm) when `e` is a length whose bare numbers take it: a design
+    /// in other units and an expression that isn't a plain number (the rule [`crate::eval::val`]
+    /// follows). `None` reads `e` as before.
+    fn design_len(&self, e: &str, kind: crate::expr::Kind) -> Option<f64> {
+        if kind != crate::expr::Kind::Length || crate::expr::is_literal(e) {
+            return None;
+        }
+        design_length_scale(self.doc)
     }
 }
 
@@ -1516,13 +1537,24 @@ impl Coupling {
     }
 }
 
+/// The design's length unit in millimetres when it isn't millimetres, as
+/// [`crate::eval::evaluation_values`] reads it: a bare number beside a parameter takes it.
+fn design_length_scale(doc: &Document) -> Option<f64> {
+    match crate::expr::unit_info(doc.units.trim()) {
+        Some((crate::expr::Kind::Length, scale)) if scale != 1.0 => Some(scale),
+        _ => None,
+    }
+}
+
 /// Largest length a coupling takes (mm).
 const MAX_SIZE: f64 = 1e7;
 
-/// A coupling length in millimetres: positive and finite.
+/// A coupling length in millimetres: positive and finite. A length like `r + 1` reads its bare
+/// number in the design's unit, as a joint's own expressions do.
 fn size_of(doc: &Document, st: &ModelState, s: &Size) -> Result<f64> {
     let v = match s {
         Size::Length(v) => *v,
+        Size::Expr(e) if design_length_scale(doc).is_some() && !crate::expr::is_literal(e) => Params::new(doc).eval(e, crate::expr::Kind::Length)?,
         Size::Expr(e) => doc.eval(e, crate::expr::Kind::Length)?,
         Size::Circle(o) => circle_at(doc, st, o)?.radius,
     };
@@ -5950,6 +5982,39 @@ mod tests {
         for (e, kind) in [("Q + 1", crate::expr::Kind::Length), ("A", crate::expr::Kind::Length)] {
             assert_eq!(params.eval(e, kind).unwrap_err().to_string(), doc.eval(e, kind).unwrap_err().to_string(), "{e}");
         }
+    }
+
+    /// In a design in inches a joint length like `1 - w` reads its bare number in inches, as the
+    /// features and a plane's offset do (#31221): with `w` at 0.2 in it is 0.8 in. So does a motion
+    /// study key with its `t`, and a coupling's size. A plain number and an angle read as before.
+    #[test]
+    fn in_another_unit_a_joint_length_reads_a_bare_number_beside_a_parameter_in_that_unit() {
+        let mut doc = Document::new("p");
+        doc.units = "in".into();
+        doc.set_param("w", "0.2 in", None, None).unwrap();
+        doc.set_param("A", "30 deg", None, None).unwrap();
+        let params = Params::new(&doc);
+        let length = crate::expr::Kind::Length;
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        for (e, mm) in [("1 - w", 20.32), ("2 * w", 10.16), ("w", 5.08), ("12", 12.0), ("1 in", 25.4)] {
+            let got = params.eval(e, length).unwrap();
+            assert!(close(got, mm), "{e}: {got}");
+        }
+        assert!(close(params.eval("A + 15", crate::expr::Kind::Angle).unwrap(), params.eval("45 deg", crate::expr::Kind::Angle).unwrap()));
+        let t = [("t", crate::expr::Value::num(2.0))];
+        let got = params.eval_with_vars("w * t + 1", length, &t).unwrap();
+        assert!(close(got, 35.56), "a motion key: {got}");
+        let size = size_of(&doc, &ModelState::default(), &Size::Expr("w + 1".into())).unwrap();
+        assert!(close(size, 30.48), "a coupling's size: {size}");
+        // In millimetres the same expressions read as they always did.
+        doc.units = "mm".into();
+        let params = Params::new(&doc);
+        for (e, mm) in [("2 * w", 10.16), ("12", 12.0)] {
+            let got = params.eval(e, length).unwrap();
+            assert!(close(got, mm), "mm {e}: {got}");
+        }
+        let got = params.eval("1 - w", length).unwrap();
+        assert!(close(got, 1.0 - 5.08), "mm 1 - w: {got}");
     }
 
     fn close(a: &Mat, b: &Mat) -> bool {
