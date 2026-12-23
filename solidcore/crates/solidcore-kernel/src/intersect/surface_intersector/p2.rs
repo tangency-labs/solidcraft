@@ -1321,7 +1321,8 @@ impl SurfaceIntersector<'_> {
     /// a corner on each knot line, 8e-8 mm apart): the two corners become one, which comes in as
     /// the first does and goes out as the second does. The spans on either side stay as they were
     /// traced; the second one now starts at the first corner, no farther than the pole tolerance
-    /// from where it did, and that distance joins the deviation.
+    /// from where it did, and that distance joins the deviation. Two corners whose one would be a
+    /// kink stay two ([`Self::corners_merge`]).
     ///
     /// # Errors
     ///
@@ -1347,8 +1348,11 @@ impl SurfaceIntersector<'_> {
                     continue;
                 }
                 if i > 0 && a.corner && pnts.get(i + 2).is_some_and(|next| next.corner) {
-                    merged_corner = Some(i);
-                    break;
+                    if self.corners_merge(k, &pnts, i)? {
+                        merged_corner = Some(i);
+                        break;
+                    }
+                    continue;
                 }
                 // Prefer dropping the interior end of this sub-pole span that merges cleanly
                 // into its neighbour without dropping either trace endpoint or either side of a
@@ -1397,6 +1401,51 @@ impl SurfaceIntersector<'_> {
             dropped += 1;
         }
         Ok((pnts, deviation, angle, dropped))
+    }
+
+    /// Whether the corners on either side of the sub-pole span from `pnts[i]` to `pnts[i + 1]` can
+    /// be one ([`Self::collapse_pole_spans`]): neither the curve nor its trims, each on its
+    /// surface, have a kink there, as the check of a B-spline curve reads it (tests 7 and 8). A
+    /// trim that meets the two knot lines aslant can: it arrives as before the first line and
+    /// leaves as after the second, and at the one point they now share the surface's other side is
+    /// the strip between the lines, whose speed may be neither's.
+    ///
+    /// # Errors
+    ///
+    /// Cancellation and unported operations from the surfaces.
+    fn corners_merge(&self, k: &Kernel, pnts: &[TsectPnt], i: usize) -> Result<bool> {
+        use crate::nurbs::b_spline_curve::p3::{turn_on_surface, COSINE_TOL};
+        let (Some(first), Some(second), Some(next)) = (
+            i.checked_sub(1).and_then(|at| pnts.get(at)),
+            pnts.get(i + 2),
+            pnts.get(i + 3),
+        ) else {
+            return Ok(false);
+        };
+        // the span after the corner as it is flushed: from the first corner's point to the control
+        // point its second end's tangent gives
+        let third = (next.curve_parameter - first.curve_parameter) / 3.0;
+        let leaving = second.crv_pos() + second.crv_deriv() * third - first.crv_pos();
+        let straight = |a: Vec3, b: Vec3| match (a.unitize(), b.unitize()) {
+            (Ok(a), Ok(b)) => a.dot(b) > COSINE_TOL,
+            _ => false,
+        };
+        if !straight(first.crv_deriv(), leaving) {
+            return Ok(false);
+        }
+        for s in [SrfIndex::First, SrfIndex::Second] {
+            let at = first.uv_pos(s);
+            let arriving = first.uv_deriv(s);
+            let leaving = second.uv_pos(s) + second.uv_deriv(s) * third - at;
+            if straight(Vec3::from(arriving), Vec3::from(leaving)) {
+                continue;
+            }
+            let turn = turn_on_surface(k, self.surface(s), at, [arriving, leaving])?;
+            if !turn.is_some_and(|turn| turn > COSINE_TOL) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// [`SurfaceIntersector::span_keeps_accuracy`] for a run: an error other than cancellation or

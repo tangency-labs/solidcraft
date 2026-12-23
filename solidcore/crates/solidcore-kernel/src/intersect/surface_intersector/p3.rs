@@ -5770,12 +5770,14 @@ mod tests {
     }
 
     /// #37162: two `C0` knot lines so close together that the curve between them would be a point.
-    /// The curve turns one corner there, not two with a span of coincident control points between
-    /// them, and its trim follows the locus on both sides. The sheet is flat, `x = u`, with
+    /// Where the strip between them is as fast as the sheet after it, the curve turns one corner
+    /// there, not two with a span of coincident control points between them. Where it is not, the
+    /// one corner would be a kink of the trim's image on the sheet, and the two stay. The trim
+    /// follows the locus on both sides either way. The sheet is flat, `x = u`, with
     /// `y = 2 v` before the first line and `y = y_2 + 10 (v - v_2)` after the second, so the plane
     /// `x = y` meets it in `u = y(v)`.
     #[test]
-    fn two_c0_knot_lines_a_hair_apart_turn_one_corner() {
+    fn two_c0_knot_lines_a_hair_apart_turn_one_corner_unless_it_kinks() {
         use crate::curve::curve::CurveKind;
         use crate::nurbs::b_spline_surface::BSplineSurface;
         use crate::nurbs::math::CPoint;
@@ -5791,8 +5793,14 @@ mod tests {
             &Extent2d::from_bounds(-2.0, -5.0, 20.0, 5.0),
         ));
         // the lines are farther apart than the parameter zero (2.4e-8 here), as an import leaves
-        // them; the sheet is slower between them than on either side
-        for (gap, rise) in [(6e-8, 6e-8), (1e-7, 2e-8), (2e-7, 4e-7)] {
+        // them
+        for (gap, rise, one) in [
+            (3e-8, 3e-7, true),
+            (6e-8, 6e-7, true),
+            (6e-8, 6e-8, false),
+            (1e-7, 2e-8, false),
+            (2e-7, 4e-7, false),
+        ] {
             let (v2, y2) = (1.0 + gap, 2.0 + rise);
             let y_vals = [0.0, 1.0, 2.0, 2.0 + 0.5 * rise, y2, 0.5 * (y2 + 12.0), 12.0];
             let rows: Vec<Vec<CPoint>> = [0.0, 5.0, 10.0]
@@ -5849,11 +5857,12 @@ mod tests {
                 let CurveKind::BSpline(curve) = sols.curves_3d[0].kind() else {
                     panic!("expected a B-spline curve");
                 };
-                assert!(
-                    !curve
+                assert_eq!(
+                    curve
                         .has_internal_pole(&k, ZONE_TOL_3D / 10.0)
                         .expect("pole"),
-                    "gap {gap}: control points coincide between the two lines"
+                    !one,
+                    "gap {gap}, rise {rise}: control points coincide between the two lines"
                 );
                 let trims = if swapped {
                     &sols.surface2_uv_curves
