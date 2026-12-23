@@ -155,7 +155,7 @@ fn description(app: &SolveApp, effect: &Effect) -> Option<(Node, StatusControls)
         StatusSetting::Environment => Text::User(String::new()),
         StatusSetting::Accessibility { direction: from } => formatted("ui.viewport_status_from", "direction", direction(from)),
         StatusSetting::Curvature { radius_mm } => Text::User(format!("R {}", crate::prefs::show_mm(app, radius_mm, 1))),
-        StatusSetting::Thickness { min_mm, max_mm } => Text::User(match max_mm {
+        StatusSetting::Thickness { min_mm, max_mm, .. } => Text::User(match max_mm {
             Some(max) => format!("{} … {}", crate::prefs::show_mm(app, min_mm, 1), crate::prefs::show_mm(app, max, 1)),
             None => format!("≥ {}", crate::prefs::show_mm(app, min_mm, 1)),
         }),
@@ -327,8 +327,15 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, viewport: egui::Rect
     for card in &app.shell.cards {
         free.min.y = free.top().max(card.bottom()).min(free.bottom());
     }
-    if let Some(layout) = &app.viewport.layout {
-        free.max.x = free.right().min(layout.axis_view.left()).max(free.left());
+    if let Some(layout) = &app.viewport.layout
+        && layout.axis_view.is_positive()
+        && app.preferences.navigator_position.is_top()
+    {
+        if app.preferences.navigator_position.is_left() {
+            free.min.x = free.left().max(layout.axis_view.right()).min(free.right());
+        } else {
+            free.max.x = free.right().min(layout.axis_view.left()).max(free.left());
+        }
     }
     if !free.is_finite() || !free.is_positive() {
         return;

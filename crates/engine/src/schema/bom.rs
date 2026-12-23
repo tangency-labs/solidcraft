@@ -389,8 +389,9 @@ pub struct BomParams {
     /// In all levels, a purchased part's contents listed under it too (default false).
     #[serde(default, deserialize_with = "show_purchased_contents")]
     pub show_purchased_contents: Option<bool>,
-    /// A part a configuration switches off (no bodies, a suppressed feature of its own) listed as
-    /// placed (default false: it counts nowhere).
+    /// A part a configuration switches off (no bodies, a suppressed feature of its own), or a
+    /// suppressed linked design with all its parts, listed as placed (default false: it counts
+    /// nowhere).
     #[serde(default, deserialize_with = "show_suppressed_parts")]
     pub show_suppressed_parts: Option<bool>,
     #[serde(default)]
@@ -534,6 +535,9 @@ pub struct Bom {
     pub total_mass_g: Option<Option<f64>>,
     /// Whether the view's item numbers are saved.
     pub numbered: bool,
+    /// Older links whose suppressed parts may be counted until Update Links reads the source.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

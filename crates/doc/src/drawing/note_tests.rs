@@ -39,6 +39,7 @@ fn noted() -> (Drawing, [u64; 3]) {
         breaks: None,
         label: None,
         rotation: 0.0,
+        name: String::new(),
     })]);
     let edge = ModelEdge { body: "Bolt".into(), origin_feature: 4, name: "F1:side|F2:head".into(), path: vec![3] };
     let anchors = [Anchor::Sheet(sheet), Anchor::View(view), Anchor::Edge { view, edge, along: None }];
@@ -130,6 +131,8 @@ fn a_notes_branches_save_by_name_and_read_back() {
         edges: vec!["a".into(), "b".into()],
         centre: false,
         end_of_first: None,
+        extreme: None,
+        extreme_along: None,
         path: vec![],
     });
     let at = d.notes.index_of(on_edge).unwrap();
@@ -160,6 +163,10 @@ fn the_notes_rules_are_kept_on_reading() {
     assert_eq!(refused(&d, |v| note(v, &on_edge)["anchor"]["edge"]["view"] = json!(nothing)), rule(&on_edge, &gone));
     let names = "a name in a reference is 1 to 512 bytes, without control characters";
     assert_eq!(refused(&d, |v| note(v, &on_edge)["anchor"]["edge"]["edge"]["body"] = json!("")), rule(&on_edge, names));
+    // A circle's or an arc's outermost point is only a dimension's, along its direction (#28247).
+    let outermost = json!([{"corner": {"body": "Bolt", "origin_feature": 4, "edges": ["a"], "extreme": "low"}}]);
+    let e = refused(&d, |v| note(v, &on_edge)["branches"] = outermost.clone());
+    assert!(e.contains("an outermost point of a circle or an arc is on a dimension measured horizontally"), "{e}");
     // Its text: some, 4096 bytes and no more, and only fields it can read.
     let content = |c: Value| refused(&d, |v| note(v, &on_view)["content"] = c);
     let words = |n: usize| json!([{"text": "x".repeat(n)}]);

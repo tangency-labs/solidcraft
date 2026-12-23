@@ -299,6 +299,56 @@ fn sketches_with_later_bodies() -> (Harness, Vec<u64>) {
     (h, sketches)
 }
 
+#[test]
+fn palette_plane_finish_waits_behind_another_job_and_opens_the_picker() {
+    let (mut h, sketches) = sketches_with_later_bodies();
+    let sketch = sketches[0];
+    h.app.edit_sketch(sketch);
+    let owner = (h.app.session.uid, sketch);
+    let (job, _hold) = crate::deferred::Deferred::held("parameters.change");
+    let first = job.serial;
+    h.app.deferred = Some(job);
+    h.app.leave_sketch("sketch.finish", Some(owner));
+    assert_eq!(h.app.deferred_queue[0].0, "sketch.finish");
+    assert!(h.app.tree.redefine.is_none());
+
+    // Cancelling the job ahead of Finish must keep the queued plane request.
+    crate::operations::cancel(&mut h.app, &format!("history:{first}")).unwrap();
+    until_settled(&mut h);
+    assert!(h.app.session.active_sketch.is_none());
+    assert_eq!(h.app.tree.redefine, Some(sketch));
+    assert!(h.app.redefine_after_finish.is_none());
+}
+
+#[test]
+fn palette_plane_finish_does_not_survive_cancellation() {
+    for (queued, toast) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (mut h, sketches) = sketches_with_later_bodies();
+        let sketch = sketches[0];
+        h.app.edit_sketch(sketch);
+        let owner = (h.app.session.uid, sketch);
+        let (job, _hold) = crate::deferred::Deferred::held("parameters.change");
+        if queued {
+            h.app.deferred = Some(job);
+        }
+        h.app.leave_sketch("sketch.finish", Some(owner));
+        let serial = h.app.redefine_after_finish.unwrap().0;
+        assert!(h.app.heavy_waiting(serial));
+        if toast {
+            h.app.cancel_computing();
+        } else {
+            crate::operations::cancel(&mut h.app, &format!("history:{serial}")).unwrap();
+        }
+        assert!(h.app.redefine_after_finish.is_none());
+        assert_eq!(h.app.session.active_sketch, Some(sketch));
+        h.app.cancel_computing();
+        h.app.finish_sketch();
+        until_settled(&mut h);
+        assert!(h.app.session.active_sketch.is_none());
+        assert!(h.app.tree.redefine.is_none(), "an ordinary Finish must leave the picker closed");
+    }
+}
+
 /// #5435: switching editors must not leave a background restore from the first sketch that
 /// moves the second editor's marker, or make Finish restore to the first sketch's rollback.
 #[test]
@@ -323,6 +373,56 @@ fn switching_sketches_keeps_the_original_marker_with_background_rebuilds() {
             assert_eq!(h.app.session.model.state().bodies.len(), bodies, "all later bodies return");
         }
     }
+}
+
+/// #35580: Edit Feature from its key while a Cancel Sketch is still rebuilding the history waits
+/// and says so, rather than opening the editor on the sketch as it was: the sketch's changes stay
+/// cancelled.
+#[test]
+fn an_edit_feature_key_waits_for_a_pending_sketch_cancel() {
+    let (mut h, sketches) = sketches_with_later_bodies();
+    let curves = h.app.session.doc.sketch(sketches[0]).unwrap().curves.len();
+    let last = h.app.session.doc.features.last().unwrap().id;
+    h.app.edit_sketch(sketches[0]);
+    h.app.run("sketch.line", json!({"points": [[0, 2], [10, 2]]})).unwrap();
+    h.app.cancel_sketch();
+    assert!(h.app.deferred.is_some());
+    h.app.session.selection = vec![solidcraft_engine::Sel::Feature { id: last }];
+    h.app.start("timeline.edit");
+    assert!(h.app.dialog.is_none(), "no editor opens while the cancel is pending");
+    let (text, _, error) = h.app.status.clone().expect("a status line says to wait");
+    assert!(error && text == h.app.tr_by_id("ui.edit_in_place_wait"), "{text}");
+    until_settled(&mut h);
+    assert_eq!(h.app.session.active_sketch, None);
+    assert_eq!(h.app.session.doc.sketch(sketches[0]).unwrap().curves.len(), curves, "the cancelled line is gone");
+    // the rebuild ends the selection; picking the feature again opens it
+    h.app.session.selection = vec![solidcraft_engine::Sel::Feature { id: last }];
+    h.app.start("timeline.edit");
+    h.frames(2);
+    assert_eq!(h.app.dialog.as_ref().and_then(|d| d.editing).map(|(f, _)| f), Some(last), "once settled, the key edits it");
+}
+
+/// #35580: Edit Feature from the History bar (or any caller of `edit_feature`) while a Cancel
+/// Sketch is still rebuilding waits too, so the cancelled line never comes back.
+#[test]
+fn a_history_bar_edit_waits_for_a_pending_sketch_cancel() {
+    let (mut h, sketches) = sketches_with_later_bodies();
+    let curves = h.app.session.doc.sketch(sketches[0]).unwrap().curves.len();
+    let last = h.app.session.doc.features.last().unwrap().id;
+    h.app.edit_sketch(sketches[0]);
+    h.app.run("sketch.line", json!({"points": [[0, 2], [10, 2]]})).unwrap();
+    h.app.cancel_sketch();
+    assert!(h.app.deferred.is_some());
+    h.app.edit_feature(last);
+    assert!(h.app.dialog.is_none(), "no editor opens while the cancel is pending");
+    let (text, _, error) = h.app.status.clone().expect("a status line says to wait");
+    assert!(error && text == h.app.tr_by_id("ui.edit_in_place_wait"), "{text}");
+    until_settled(&mut h);
+    assert_eq!(h.app.session.active_sketch, None);
+    assert_eq!(h.app.session.doc.sketch(sketches[0]).unwrap().curves.len(), curves, "the cancelled line is gone");
+    h.app.edit_feature(last);
+    h.frames(2);
+    assert_eq!(h.app.dialog.as_ref().and_then(|d| d.editing).map(|(f, _)| f), Some(last), "once settled, it edits");
 }
 
 #[test]
@@ -1446,6 +1546,250 @@ fn the_window_thread_run_reuses_what_was_computed_ahead() {
     }
 }
 
+/// A block, a boss and a hole all placed by the parameter `len` (60 mm), driven over the control
+/// channel with every design change computed ahead: a change of `len` evaluates every feature.
+fn len_driven() -> (Harness, std::sync::mpsc::Sender<crate::ControlRequest>) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("parameters.add", json!({"name": "len", "expression": "60 mm"})).unwrap();
+    for (id, p) in [
+        ("solid.box", json!({"length": "len", "width": 20, "height": 10})),
+        ("solid.box", json!({"corner": ["len / 2", 5, 10], "length": 10, "width": 10, "height": 5, "operation": "join"})),
+        ("solid.cylinder", json!({"base": ["len / 2 + 5", 10, -1], "axis": [0, 0, 1], "radius": 2, "height": 20, "operation": "cut"})),
+    ] {
+        h.app.run(id, p).unwrap();
+    }
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = true;
+    h.app.ui.agent_cursor.show = false;
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+    h.frames(2);
+    (h, tx)
+}
+
+/// An agent's `edit.restore_checkpoint`, sent alone or as a batch's last step, is computed ahead
+/// as an undo is: the copy takes the checkpoint and evaluates the design it goes back to, and the
+/// run on the window thread finds it all, even once the evaluation cache dropped it. The window
+/// thread evaluated the whole design again, and froze for seconds on a large one. The reply (but
+/// for how many features the window thread recomputed or took from the cache), the design and the
+/// history are those of the same request run at once on the window thread.
+#[test]
+fn a_checkpoint_restored_by_an_agent_is_computed_ahead() {
+    // A reply without its times (`ms`, `*_ms`) and without the counts of features the window
+    // thread recomputed or took from the cache (`recomputed`, `restored` of the batch's
+    // `parameters.change`): computed ahead, the window recomputes none, which is the point. The
+    // restore's own `restored` (true) stays.
+    fn comparable(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Object(o) => {
+                o.retain(|k, v| k != "ms" && !k.ends_with("_ms") && !(matches!(k.as_str(), "recomputed" | "restored") && v.is_u64()));
+                o.values_mut().for_each(comparable);
+            }
+            serde_json::Value::Array(list) => list.iter_mut().for_each(comparable),
+            _ => {}
+        }
+    }
+    let restore = |checkpoint: u64| json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": checkpoint}});
+    for batch in [false, true] {
+        let request = |checkpoint: u64| {
+            if batch {
+                let change = json!({"command": "parameters.change", "params": {"name": "len", "expression": "80 mm"}});
+                ("engine.batch", json!({"commands": [change, {"command": "inspect.measure", "params": {}}, restore(checkpoint)]}))
+            } else {
+                ("engine.execute", restore(checkpoint))
+            }
+        };
+        let mut seen = Vec::new();
+        for ahead in [true, false] {
+            let (mut h, tx) = len_driven();
+            let checkpoint = h.app.run("edit.checkpoint", json!({})).unwrap()["checkpoint"].as_u64().unwrap();
+            h.app.run("parameters.change", json!({"name": "len", "expression": "70 mm"})).unwrap();
+            // The same request run at once on the window thread.
+            h.app.preferences.agent_off_thread = ahead;
+            // Nothing of the design it goes back to is left in the cache.
+            *h.app.session.model.cache.lock().unwrap() = Default::default();
+            let doc = h.app.session.doc.clone();
+            let recomputed = h.app.session.model.recomputed;
+            let (method, params) = request(checkpoint);
+            let reply = ask(&tx, method, params);
+            let mut r = if ahead {
+                h.frames(1);
+                assert!(h.app.control_job.is_some(), "batch {batch}: computed ahead");
+                assert!(std::sync::Arc::ptr_eq(&doc, &h.app.session.doc), "batch {batch}: nothing applied while it computes");
+                let mut answered = None;
+                for _ in 0..500 {
+                    // The cache drops everything the evaluation ahead puts there.
+                    *h.app.session.model.cache.lock().unwrap() = Default::default();
+                    h.frames(1);
+                    if let Ok(v) = reply.try_recv() {
+                        answered = Some(v);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let r = answered.expect("answered");
+                assert_eq!(h.app.session.model.recomputed, recomputed, "batch {batch}: nothing computed again on the window thread");
+                r
+            } else {
+                reply_to(&mut h, &reply)
+            };
+            assert_eq!(r["ok"], true, "batch {batch}: {r}");
+            let v = volume(&mut h);
+            let want = 60.0 * 200.0 + 500.0 - std::f64::consts::PI * 4.0 * 15.0;
+            assert!((v - want).abs() < 1.0, "batch {batch}: the design at the checkpoint: {v}");
+            comparable(&mut r);
+            seen.push((r, h.app.session.doc.clone(), h.app.session.undo.len()));
+        }
+        let ((beside, doc, history), (here, twin, twin_history)) = (&seen[0], &seen[1]);
+        assert_eq!(beside, here, "batch {batch}: the same reply");
+        assert!(**doc == **twin, "batch {batch}: the same design");
+        assert_eq!(history, twin_history, "batch {batch}: the same history");
+    }
+}
+
+/// What an agent's `engine.batch` came to on the design [`len_driven`] makes, after a checkpoint
+/// the agent took earlier (`request` is given its id): the reply, without its times and the counts
+/// of features recomputed or taken from the cache, the volume, the design and the history, and
+/// how many features the window thread evaluated running it. `ahead`: the batch is computed ahead
+/// beside the window, and the window thread runs it once the evaluation cache has dropped all of
+/// that; otherwise it runs at once on the window thread.
+fn agent_batch(
+    ahead: bool,
+    request: impl Fn(u64) -> serde_json::Value,
+) -> (serde_json::Value, f64, std::sync::Arc<solidcraft_engine::doc::Document>, usize, usize) {
+    fn comparable(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Object(o) => {
+                o.retain(|k, v| k != "ms" && !k.ends_with("_ms") && !(matches!(k.as_str(), "recomputed" | "restored") && v.is_u64()));
+                o.values_mut().for_each(comparable);
+            }
+            serde_json::Value::Array(list) => list.iter_mut().for_each(comparable),
+            _ => {}
+        }
+    }
+    let (mut h, _tx) = len_driven();
+    h.app.preferences.agent_off_thread = ahead;
+    let checkpoint = h.app.run("edit.checkpoint", json!({})).unwrap()["checkpoint"].as_u64().unwrap();
+    let (req, reply) = crate::ControlRequest::new("engine.batch", request(checkpoint));
+    assert!(req.ticket.take());
+    let doc = h.app.session.doc.clone();
+    let left = h.app.offload_control_into(&h.ctx, req, crate::control_job::JobTarget::App);
+    let recomputed = if ahead {
+        assert!(left.is_none(), "the batch leaves the window thread");
+        assert!(std::sync::Arc::ptr_eq(&doc, &h.app.session.doc), "nothing applied while it computes");
+        h.app.wait_control_job_for_test();
+        // The evaluation cache dropped all the copy computed and the design before the batch: the
+        // window thread finds only what the copy kept.
+        *h.app.session.model.cache.lock().unwrap() = Default::default();
+        let recomputed = h.app.session.model.recomputed;
+        h.app.poll_control_jobs(&h.ctx);
+        h.app.session.model.recomputed - recomputed
+    } else {
+        h.app.run_control(&h.ctx, left.expect("runs at once"));
+        0
+    };
+    let mut r = reply.try_recv().expect("answered");
+    comparable(&mut r);
+    let v = volume(&mut h);
+    (r, v, h.app.session.doc.clone(), h.app.session.undo.len(), recomputed)
+}
+
+/// The volume of the design [`len_driven`] makes with `len` at `len` mm.
+fn len_driven_volume(len: f64) -> f64 {
+    len * 200.0 + 500.0 - std::f64::consts::PI * 4.0 * 15.0
+}
+
+/// #32460: a batch with `rollback` (the default) whose last step fails goes back to the checkpoint
+/// it took before its first step. That restore is computed ahead with the rest: the copy takes the
+/// same checkpoint and goes back to it when the step fails there, so the window thread finds the
+/// design before the batch evaluated and evaluates no feature. It evaluated the whole design again
+/// there, and froze for seconds on a large one. The reply, the design and the history are those of
+/// the batch run at once on the window thread.
+#[test]
+fn a_batch_rolled_back_after_a_failing_step_is_computed_ahead() {
+    let request = |_: u64| {
+        json!({"commands": [
+            {"command": "parameters.change", "params": {"name": "len", "expression": "80 mm"}},
+            {"command": "inspect.measure", "params": {}},
+            {"command": "solid.fillet", "params": {"edges": ["no-such-edge"], "radius": 2}},
+        ]})
+    };
+    let (beside, volume, doc, history, recomputed) = agent_batch(true, request);
+    assert_eq!(beside["ok"], true, "{beside}");
+    assert_eq!(beside["result"]["failed"]["index"], 2, "{beside}");
+    assert_eq!(beside["result"]["rolled_back"], true, "{beside}");
+    assert!((volume - len_driven_volume(60.0)).abs() < 1.0, "the design before the batch: {volume}");
+    assert_eq!(recomputed, 0, "the window thread evaluated no feature");
+    let (here, _, twin, twin_history, _) = agent_batch(false, request);
+    assert_eq!(beside, here, "the same reply");
+    assert!(*doc == *twin, "the same design");
+    assert_eq!(history, twin_history, "the same history");
+}
+
+/// #32460: a batch that takes a checkpoint in a step and goes back to it in a later step has that
+/// restore, and every step after it, computed ahead: the copy takes the batch's own checkpoint
+/// first, then the step's, so the step's gets the id it gets on the window, and the restore finds
+/// it there. The restore failed on the copy, which ended what it computed ahead, and the window
+/// thread evaluated the whole design again for the restore and for each step after it. The reply,
+/// the design and the history are those of the batch run at once on the window thread.
+#[test]
+fn a_checkpoint_taken_and_restored_in_one_batch_is_computed_ahead() {
+    // The batch's own checkpoint (`rollback`) comes after the agent's, then its step's.
+    let request = |earlier: u64| {
+        let len = |expression: &str| json!({"command": "parameters.change", "params": {"name": "len", "expression": expression}});
+        json!({"commands": [
+            {"command": "edit.checkpoint", "params": {}},
+            len("80 mm"),
+            {"command": "inspect.measure", "params": {}},
+            {"command": "edit.restore_checkpoint", "params": {"checkpoint": earlier + 2}},
+            len("70 mm"),
+        ]})
+    };
+    let (beside, volume, doc, history, recomputed) = agent_batch(true, request);
+    assert_eq!(beside["ok"], true, "{beside}");
+    assert_eq!(beside["result"]["completed"], 5, "{beside}");
+    assert_eq!(beside["result"]["results"][3]["restored"], true, "{beside}");
+    assert!((volume - len_driven_volume(70.0)).abs() < 1.0, "the last change on the design at the checkpoint: {volume}");
+    assert_eq!(recomputed, 0, "the window thread evaluated no feature");
+    let (here, _, twin, twin_history, _) = agent_batch(false, request);
+    assert_eq!(beside, here, "the same reply");
+    assert!(*doc == *twin, "the same design");
+    assert_eq!(history, twin_history, "the same history");
+}
+
+/// #32460: a batch that starts with readings answered on a copy of their own, a checkpoint taken
+/// among them, then goes back to that checkpoint in a later step has the restore computed ahead
+/// too: the copy that computes the steps after the readings takes a checkpoint for each one they
+/// took, so the restore finds it there. That copy only moved its next checkpoint id past them: the
+/// restore failed on it, which ended what it computed ahead, and the window thread evaluated the
+/// steps after it. The reply, the design and the history are those of the batch run at once on the
+/// window thread.
+#[test]
+fn a_checkpoint_taken_among_the_first_readings_and_restored_is_computed_ahead() {
+    // The batch's own checkpoint (`rollback`) comes after the agent's, then its step's.
+    let request = |earlier: u64| {
+        let len = |expression: &str| json!({"command": "parameters.change", "params": {"name": "len", "expression": expression}});
+        json!({"commands": [
+            {"command": "inspect.clearance", "params": {}},
+            {"command": "edit.checkpoint", "params": {}},
+            len("80 mm"),
+            {"command": "edit.restore_checkpoint", "params": {"checkpoint": earlier + 2}},
+            len("70 mm"),
+        ]})
+    };
+    let (beside, volume, doc, history, recomputed) = agent_batch(true, request);
+    assert_eq!(beside["ok"], true, "{beside}");
+    assert_eq!(beside["result"]["completed"], 5, "{beside}");
+    assert_eq!(beside["result"]["results"][3]["restored"], true, "{beside}");
+    assert!((volume - len_driven_volume(70.0)).abs() < 1.0, "the last change on the design at the checkpoint: {volume}");
+    assert_eq!(recomputed, 0, "the window thread evaluated no feature");
+    let (here, _, twin, twin_history, _) = agent_batch(false, request);
+    assert_eq!(beside, here, "the same reply");
+    assert!(*doc == *twin, "the same design");
+    assert_eq!(history, twin_history, "the same history");
+}
+
 fn feature_ids(h: &Harness) -> Vec<u64> {
     h.app.session.doc.features.iter().map(|f| f.id).collect()
 }
@@ -1844,6 +2188,33 @@ fn design_notifications_retry_a_failed_worker_spawn_after_the_interval() {
     assert!(app.plugins.events.take_due(0.209).is_none());
     assert_eq!(app.plugins.events.take_due(0.211), Some(Some(token)));
     assert!(app.plugins.events.take_due(1.0).is_none(), "the failed spawn retains one invalidation");
+}
+
+/// The web has no worker threads: the notification runs on the window's frame and is delivered,
+/// rather than failing to spawn and retrying every tenth of a second, which kept the window
+/// repainting at rest.
+#[test]
+fn design_notifications_without_threads_are_delivered_and_come_to_rest() {
+    let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    let ctx = egui::Context::default();
+    crate::plugin_events::observe(&mut app);
+    let token = app.session.design_token();
+    app.now = 0.11;
+    crate::plugin_events::tick_on(&mut app, &ctx, false);
+    assert!(app.plugins.events.take_due(0.11).is_none(), "the notification left the queue");
+    app.now = 0.12;
+    crate::plugin_events::tick_on(&mut app, &ctx, false);
+    assert!(app.plugins.events.take_due(10.0).is_none(), "the answer was taken, nothing to retry");
+    for step in 1..=20 {
+        app.now = 0.12 + f64::from(step) * 0.05;
+        crate::plugin_events::tick_on(&mut app, &ctx, false);
+        assert!(app.plugins.events.take_due(10.0).is_none(), "nothing comes due again at rest ({step})");
+    }
+    assert_eq!(app.session.design_token(), token);
+    app.run("document.metadata.set", json!({"key":"description","value":"An edit"})).unwrap();
+    app.now = 2.0;
+    crate::plugin_events::observe(&mut app);
+    assert_eq!(app.plugins.events.take_due(2.11), Some(Some(app.session.design_token())), "a later edit still notifies");
 }
 
 #[test]
@@ -3293,4 +3664,24 @@ fn listener_panel_adoption_budgets_the_panels_still_open_at_completion() {
     result.panels = before.clone();
     let candidate = crate::plugin_events::panel_candidate(&h.app, &result, &remaining).unwrap();
     assert_eq!(candidate.plugin_state.panels, before);
+}
+
+/// An agent's `timeline.compute_all` builds the design again from nothing beside the window, and
+/// the run on the window thread takes what that rebuild made: it builds nothing again (the whole
+/// rebuild ran on the window, frozen for seconds, minutes on a large assembly).
+#[test]
+fn compute_all_is_built_beside_the_window_and_not_again_on_it() {
+    let mut direct = block_boss_hole();
+    let want = direct.app.run("timeline.compute_all", json!({})).unwrap();
+    let (mut h, tx) = agent_harness();
+    h.frames(2);
+    let rebuild = ask(&tx, "engine.execute", json!({"command": "timeline.compute_all", "params": {}}));
+    let r = reply_to(&mut h, &rebuild);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(h.app.session.model.recomputed, 0, "nothing built again on the window thread");
+    for key in ["features", "errors"] {
+        assert_eq!(r["result"][key], want[key], "{key}: {r}");
+    }
+    assert_eq!(want["features"], 3, "{want}");
+    assert!((volume(&mut h) - volume(&mut direct)).abs() < 1e-6, "the same design");
 }

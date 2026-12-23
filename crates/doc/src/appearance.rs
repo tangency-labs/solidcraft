@@ -20,6 +20,10 @@ pub struct Look {
     pub color: [u8; 3],
     #[serde(default = "opaque")]
     pub opacity: f64,
+    /// The library entry it was copied from (`appearance.assign` with `entry`): a look with a receipt
+    /// equals only a look with the same receipt, so `library.entry.update` replaces exactly its copies.
+    #[serde(default, skip_serializing_if = "crate::library_origin::unsaved")]
+    pub origin: Option<crate::library_origin::LibraryOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pbr: Option<crate::pbr_appearance::PbrParameters>,
 }
@@ -30,6 +34,8 @@ struct LookWire {
     color: [u8; 3],
     #[serde(default = "opaque")]
     opacity: f64,
+    #[serde(default, deserialize_with = "crate::library_origin::read")]
+    origin: Option<crate::library_origin::LibraryOrigin>,
     #[serde(default)]
     pbr: Option<crate::pbr_appearance::PbrParameters>,
 }
@@ -40,7 +46,7 @@ impl TryFrom<LookWire> for Look {
         if value.pbr.is_some() && value.opacity != 1.0 {
             return Err("opaque PBR requires opacity 1; refraction/transmission is not supported".into());
         }
-        Ok(Self { name: value.name, color: value.color, opacity: value.opacity, pbr: value.pbr })
+        Ok(Self { name: value.name, color: value.color, opacity: value.opacity, pbr: value.pbr, origin: value.origin })
     }
 }
 
@@ -69,14 +75,14 @@ pub fn unnamed_colour(color: [u8; 3], opacity: f64) -> String {
 
 impl Look {
     pub fn custom(color: [u8; 3], opacity: f64) -> Look {
-        Look { name: CUSTOM.into(), color, opacity: opacity.clamp(0.0, 1.0), pbr: None }
+        Look { name: CUSTOM.into(), color, opacity: opacity.clamp(0.0, 1.0), pbr: None, origin: None }
     }
 
     /// A colour read from a file: called what the file calls it, else [`unnamed_colour`].
     pub fn imported(color: [u8; 3], opacity: f64, name: Option<&str>) -> Look {
         let opacity = opacity.clamp(0.0, 1.0);
         let name = name.map_or_else(|| unnamed_colour(color, opacity), str::to_string);
-        Look { name, color, opacity, pbr: None }
+        Look { name, color, opacity, pbr: None, origin: None }
     }
 
     /// The name to write with this look's colour in a file (a STEP `COLOUR_RGB` name): its own,
@@ -89,6 +95,12 @@ impl Look {
             return Err(crate::DocError::Invalid("opaque PBR requires opacity 1".into()));
         }
         self.pbr.map(|p| p.surface(self.color).map_err(|e| crate::DocError::Invalid(e.to_string()))).transpose()
+    }
+    /// Whether this look is the one `wanted` describes: equal to it, or equal but for a library receipt
+    /// `wanted` doesn't name. So a look given by its values finds the copies of a library entry too,
+    /// and a look given with its receipt finds only that entry's copies.
+    pub fn matches(&self, wanted: &Look) -> bool {
+        self == wanted || (wanted.origin.is_none() && self.origin.is_some() && Look { origin: None, ..self.clone() } == *wanted)
     }
     /// Colour as 0–1 fractions.
     pub fn rgb(&self) -> [f32; 3] {
@@ -180,7 +192,8 @@ impl Appearances {
     }
 
     /// Build a replacement without changing the source. Equality includes the label and
-    /// every optical value. Physical-material defaults are deliberately outside this scope.
+    /// every optical value, and the library receipt when `from` has one ([`Look::matches`]).
+    /// Physical-material defaults are deliberately outside this scope.
     /// `None` means no change, allowing callers to preserve history and revision.
     pub fn replacing(&self, from: &Look, to: &Look, scope: Option<&AppearanceScope>) -> crate::Result<Option<(Self, usize)>> {
         self.check_budget()?;
@@ -195,25 +208,25 @@ impl Appearances {
         }
         let body_in_scope = |body: &str| scope.is_none_or(|s| s.bodies.contains(body));
         let component_in_scope = |id: &u64| scope.is_none_or(|s| s.components.contains(id));
-        let count = self.bodies.iter().filter(|(body, look)| body_in_scope(body) && *look == from).count()
-            + self.faces.iter().filter(|face| body_in_scope(&face.body) && &face.look == from).count()
-            + self.components.iter().filter(|(id, look)| component_in_scope(id) && *look == from).count();
+        let count = self.bodies.iter().filter(|(body, look)| body_in_scope(body) && look.matches(from)).count()
+            + self.faces.iter().filter(|face| body_in_scope(&face.body) && face.look.matches(from)).count()
+            + self.components.iter().filter(|(id, look)| component_in_scope(id) && look.matches(from)).count();
         if count == 0 {
             return Ok(None);
         }
         let mut replaced = self.clone();
         for (body, look) in &mut replaced.bodies {
-            if body_in_scope(body) && look == from {
+            if body_in_scope(body) && look.matches(from) {
                 *look = to.clone();
             }
         }
         for face in &mut replaced.faces {
-            if body_in_scope(&face.body) && &face.look == from {
+            if body_in_scope(&face.body) && face.look.matches(from) {
                 face.look = to.clone();
             }
         }
         for (id, look) in &mut replaced.components {
-            if component_in_scope(id) && look == from {
+            if component_in_scope(id) && look.matches(from) {
                 *look = to.clone();
             }
         }
@@ -296,11 +309,11 @@ pub fn library(name: &str) -> Option<Look> {
     LIBRARY
         .iter()
         .find(|(n, _, _)| n.eq_ignore_ascii_case(name.trim()))
-        .map(|(n, c, o)| Look { name: n.to_string(), color: *c, opacity: *o, pbr: None })
+        .map(|(n, c, o)| Look { name: n.to_string(), color: *c, opacity: *o, pbr: None, origin: None })
         .or_else(|| {
             let (name, color, metallic, roughness) = OPAQUE_FINISHES.iter().find(|(n, ..)| n.eq_ignore_ascii_case(name.trim()))?;
             let pbr = crate::pbr_appearance::PbrParameters::new(*metallic, *roughness, 1.5).ok()?;
-            Some(Look { name: (*name).to_string(), color: *color, opacity: 1.0, pbr: Some(pbr) })
+            Some(Look { name: (*name).to_string(), color: *color, opacity: 1.0, pbr: Some(pbr), origin: None })
         })
         .or_else(|| crate::appearance_pack::find(name)?.opaque_look().ok())
 }
@@ -311,7 +324,7 @@ pub fn library(name: &str) -> Option<Look> {
 pub fn material_look(material: &str) -> Option<Look> {
     let (name, _, look) = crate::MATERIALS.iter().find(|(n, ..)| n.eq_ignore_ascii_case(material.trim()))?;
     let (color, opacity) = (*look)?;
-    Some(Look { name: name.to_string(), color, opacity, pbr: None })
+    Some(Look { name: name.to_string(), color, opacity, pbr: None, origin: None })
 }
 
 /// Whether a model body has a colour of its own from the file it came from: its kernel paint
@@ -583,6 +596,16 @@ impl Document {
         out
     }
 
+    /// How many of the appearances given to faces of `b` find their face on it.
+    pub fn painted_faces_found(&self, b: &crate::ModelBody) -> usize {
+        let finds = |face: &&FaceLook| {
+            let mut found = Vec::new();
+            self.apply_face_overrides_from(b, std::iter::once(*face), &mut found);
+            !found.is_empty()
+        };
+        self.appearances.faces.iter().filter(|face| face.body == b.definition_name()).filter(finds).count()
+    }
+
     fn apply_face_overrides(&self, b: &crate::ModelBody, out: &mut Vec<(usize, Look)>) {
         self.apply_face_overrides_from(b, self.appearances.faces.iter().filter(|f| f.body == b.definition_name()), out);
     }
@@ -632,7 +655,8 @@ impl Document {
                 } else if named.is_empty() {
                     near_pieces(b, lookup.faces_with_stem_slice(n).to_vec(), p)
                 } else {
-                    joined(b, lookup.faces_with_stem_slice(n), named)
+                    let candidates = lookup.faces_with_stem_slice(n);
+                    if isolated_named_face(b, candidates, &named) { named } else { joined(b, candidates, named) }
                 };
                 if !hits.is_empty() {
                     let table = slots.get_or_insert_with(|| FaceColorSlots::from_initial(std::mem::take(out)));
@@ -670,6 +694,25 @@ impl Document {
             Some(index) => index >= limit || self.features.get(index).is_some_and(|f| f.suppressed),
         }
     }
+}
+
+/// Many disjoint caps of one extrude share a stem. If the single face named by the paint
+/// has no edge in common with another candidate, no chain of joined pieces can start there.
+/// Only walk that face's edges. FaceNameLookup indexes each stem in increasing face order.
+fn isolated_named_face(b: &crate::ModelBody, candidates: &[usize], named: &[usize]) -> bool {
+    let [seed] = named else { return false };
+    if candidates.is_empty() || candidates == named {
+        return true;
+    }
+    let topology = b.body.topology();
+    let Some(loops) = topology.face_edge_loops(*seed) else { return false };
+    for (edge, _) in loops.into_iter().flatten() {
+        let Some(mut uses) = topology.edge_uses(edge as usize) else { return false };
+        if uses.any(|u| u.face as usize != *seed && candidates.binary_search(&(u.face as usize)).is_ok()) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Compact slot table maintaining last-writer order for `(face_index, Look)` pairs in `O(1)`
@@ -727,24 +770,49 @@ fn near_pieces(b: &crate::ModelBody, hits: Vec<usize>, p: Vec3) -> Vec<usize> {
     if hits.len() < 2 {
         return hits;
     }
+    let face_count = b.body.face_count();
+    let mut candidates: Vec<usize> = hits.iter().copied().filter(|&face| face < face_count).collect();
+    candidates.sort_unstable();
+    candidates.dedup();
+    let hit_within = |tolerance: f64| candidates.iter().copied().find(|&face| b.body.point_lies_on_face(face, p, tolerance).ok().flatten().is_some());
     // Tightest tolerance first: on a thin body the face behind the picked one is also within the pick tolerance.
     let size = b.body.size();
-    let seed = [1e-6, 1e-4, 1e-2].iter().find_map(|k| faces_within(b, p, size * k + 1e-9).into_iter().find(|f| hits.contains(f)));
-    let Some(seed) = seed.or_else(|| faces_within(b, p, pick_tolerance(b)).into_iter().find(|f| hits.contains(f))) else { return hits };
+    let seed = [1e-6, 1e-4, 1e-2].into_iter().find_map(|k| hit_within(size * k + 1e-9)).or_else(|| hit_within(pick_tolerance(b)));
+    let Some(seed) = seed else { return hits };
     joined(b, &hits, vec![seed])
 }
 
 /// `group` with every face of `hits` joined to it through shared B-rep edges, sorted.
 fn joined(b: &crate::ModelBody, hits: &[usize], mut group: Vec<usize>) -> Vec<usize> {
+    if group.is_empty() || hits.iter().all(|h| group.contains(h)) {
+        group.sort_unstable();
+        return group;
+    }
+    let relevant: std::collections::HashSet<usize> = hits.iter().chain(&group).copied().collect();
+    let mut adj: HashMap<usize, Vec<usize>> = HashMap::with_capacity(relevant.len());
     let topology = b.body.topology();
-    let touch = |x: usize, y: usize| {
-        (0..topology.edge_count()).any(|e| {
-            let faces = topology.edge_faces(e);
-            faces.contains(&x) && faces.contains(&y)
-        })
-    };
-    while let Some(h) = hits.iter().copied().find(|h| !group.contains(h) && group.iter().any(|&g| touch(g, *h))) {
-        group.push(h);
+    for e in 0..topology.edge_count() {
+        let faces = topology.edge_faces(e);
+        for (idx, &x) in faces.iter().enumerate().filter(|(_, f)| relevant.contains(f)) {
+            for &y in faces.iter().skip(idx + 1).filter(|f| relevant.contains(f)) {
+                if x != y {
+                    adj.entry(x).or_default().push(y);
+                    adj.entry(y).or_default().push(x);
+                }
+            }
+        }
+    }
+    let wanted: std::collections::HashSet<usize> = hits.iter().copied().collect();
+    let mut seen: std::collections::HashSet<usize> = group.iter().copied().collect();
+    let mut queue = group.clone();
+    while let Some(g) = queue.pop() {
+        let Some(neighbours) = adj.get(&g) else { continue };
+        for &h in neighbours {
+            if wanted.contains(&h) && seen.insert(h) {
+                group.push(h);
+                queue.push(h);
+            }
+        }
     }
     group.sort_unstable();
     group
@@ -754,6 +822,53 @@ fn joined(b: &crate::ModelBody, hits: &[usize], mut group: Vec<usize>) -> Vec<us
 pub fn face_index_at(b: &crate::ModelBody, p: Vec3) -> Option<usize> {
     let (d, f) = nearest_face(b, p)?;
     (d <= pick_tolerance(b)).then_some(f)
+}
+
+/// The one face of `b` a pick names where it must name exactly one (a face edited in place):
+/// `Ok` the face that holds `p` exactly on its surface and trim ([`faces_within`] at the body's
+/// tolerance), or, where no face holds it, the face it snaps to: the one whose exact surface
+/// and trim come nearest it within [`pick_tolerance`] (the kernel's minimum-distance solve, each
+/// face as trimmed), when no other face comes as near (within the body's tolerance). `Err` the
+/// faces that hold it, or are as near it, where there are several (a point on or off an edge or
+/// a corner names none of them), and no faces where it snaps to none. The display mesh never
+/// chooses between faces.
+pub fn one_face_at(b: &crate::ModelBody, p: Vec3) -> Result<usize, Vec<usize>> {
+    let tolerance = b.body.tolerance();
+    match faces_within(b, p, tolerance).as_slice() {
+        [] => {}
+        &[face] => return Ok(face),
+        several => return Err(several.to_vec()),
+    }
+    let reach = pick_tolerance(b);
+    let at = [p.x, p.y, p.z];
+    let mut near: Vec<(f64, usize)> = (0..b.body.face_count())
+        .filter_map(|face| b.body.closest_to_point(&[face], &[], at).ok().flatten().map(|c| (c.distance, face)))
+        .filter(|&(d, _)| d <= reach)
+        .collect();
+    near.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let Some(&(nearest, face)) = near.first() else { return Err(Vec::new()) };
+    let mut tied: Vec<usize> = near.iter().take_while(|(d, _)| *d - nearest <= tolerance).map(|&(_, f)| f).collect();
+    if tied.len() == 1 {
+        return Ok(face);
+    }
+    tied.sort_unstable();
+    Err(tied)
+}
+
+/// Why a pick at `at` on body `body` names no one face ([`one_face_at`]): `held` the faces that
+/// hold it (several: an edge or a corner), or none.
+pub fn one_face_problem(body: &str, at: Vec3, held: &[usize]) -> String {
+    if held.is_empty() {
+        format!("no face of `{body}` at [{}, {}, {}]", at.x, at.y, at.z)
+    } else {
+        format!(
+            "the pick at [{}, {}, {}] is on or as near {} faces of `{body}` (an edge or a corner): pick inside one face",
+            at.x,
+            at.y,
+            at.z,
+            held.len()
+        )
+    }
 }
 
 /// The faces of `b` that hold `p` within `tolerance`, in ascending order: one when `p` lies on a
@@ -853,6 +968,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn disjoint_caps_need_only_the_named_faces_edges() {
+        let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.)).unwrap();
+        let b = crate::ModelBody::new("Box".into(), body, 1);
+        let at = |c: Vec3| one_face_at(&b, c).unwrap();
+        let (top, bottom, side) = (at(Vec3::new(5., 5., 10.)), at(Vec3::new(5., 5., 0.)), at(Vec3::new(10., 5., 5.)));
+        let mut caps = vec![top, bottom];
+        caps.sort_unstable();
+        assert!(isolated_named_face(&b, &caps, &[top]));
+        assert!(!isolated_named_face(&b, &caps, &caps));
+        assert!(!isolated_named_face(&b, &caps, &[side]), "a former name may match outside the stem");
+        caps.push(side);
+        caps.sort_unstable();
+        assert!(!isolated_named_face(&b, &caps, &[top]), "the side joins the caps");
+    }
+
+    /// `near_pieces` tests only the candidate faces sharing the stem, so another face of the body
+    /// at the picked point (such as a side wall meeting the picked cap) cannot hide the seed, and
+    /// a point off every candidate leaves `hits` intact.
+    #[test]
+    fn near_pieces_ignores_other_faces_at_the_point_and_keeps_hits_when_off() {
+        let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 0.1)).unwrap();
+        let faces = body.faces(0.01).unwrap();
+        let at_z = |z: f64| faces.iter().find(|f| (f.centroid.z - z).abs() < 1e-6 && f.plane_normal.is_some_and(|n| n.z.abs() > 0.99)).unwrap().index;
+        let (bottom, top) = (at_z(0.), at_z(0.1));
+        let b = crate::ModelBody::new("Thin".into(), body, 1);
+        assert_eq!(near_pieces(&b, vec![top, bottom], Vec3::new(0., 5., 0.1)), vec![top]);
+        assert_eq!(near_pieces(&b, vec![bottom, top], Vec3::new(5., 5., 50.)), vec![bottom, top]);
+    }
+
     /// A face found by its name brings the same-named pieces joined to it through edges (as the
     /// stem lookup did), and not those it does not touch (the cap of another profile).
     #[test]
@@ -866,6 +1011,28 @@ mod tests {
         let mut want = vec![top, bottom, side];
         want.sort_unstable();
         assert_eq!(joined(&b, &[top, bottom, side], vec![top]), want, "the side joins both");
+    }
+
+    /// solidcraft#32569's review: a pick inside a face names it, one off the body near a face
+    /// snaps to it, and one on an edge, which two faces hold, or off it, as near both, names
+    /// neither, whatever order the display mesh lists them in.
+    #[test]
+    fn one_face_at_names_a_face_and_refuses_an_edge() {
+        let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.)).unwrap();
+        let faces = body.faces(0.01).unwrap();
+        let at = |c: Vec3| faces.iter().find(|f| f.centroid.dist(c) < 1e-6).unwrap().index;
+        let (top, side) = (at(Vec3::new(5., 5., 10.)), at(Vec3::new(10., 5., 5.)));
+        let b = crate::ModelBody::new("Box".into(), body, 1);
+        assert_eq!(one_face_at(&b, Vec3::new(5., 5., 10.)), Ok(top));
+        assert_eq!(one_face_at(&b, Vec3::new(5., 5., 10.05)), Ok(top), "snapped from just above");
+        let mut both = vec![top, side];
+        both.sort_unstable();
+        assert_eq!(one_face_at(&b, Vec3::new(10., 5., 10.)), Err(both.clone()));
+        // off the edge, as near the top as the side (both nearest at the edge point (10, 5, 10)):
+        // neither, though the display mesh lists one first
+        assert_eq!(one_face_at(&b, Vec3::new(10.05, 5., 10.05)), Err(both), "off an edge");
+        assert_eq!(one_face_at(&b, Vec3::new(10.05, 5., 5.)), Ok(side), "snapped from just beside");
+        assert_eq!(one_face_at(&b, Vec3::new(50., 50., 50.)), Err(Vec::new()), "far from the body");
     }
 
     fn imported_box() -> crate::ModelBody {
@@ -1088,7 +1255,7 @@ mod tests {
         let (mut doc, mut state) = chain_fixture();
         doc.materials.insert("B".into(), "Brass".into());
         doc.file_materials.insert("B".into(), "Brass".into());
-        let brass = Look { name: "Brass".into(), color: [208, 172, 88], opacity: 1.0, pbr: None };
+        let brass = Look { name: "Brass".into(), color: [208, 172, 88], opacity: 1.0, pbr: None, origin: None };
         // No colour of its own: the material's look.
         assert_eq!(doc.model_body_look(&state.bodies[0]), Some(brass.clone()));
         assert_eq!(doc.model_display_look(&state.bodies[0]), Some(brass.clone()));
@@ -1131,7 +1298,7 @@ mod tests {
     #[test]
     fn a_material_assigned_after_import_shows_over_the_file_colour() {
         let (mut doc, mut state) = chain_fixture();
-        let brass = Look { name: "Brass".into(), color: [208, 172, 88], opacity: 1.0, pbr: None };
+        let brass = Look { name: "Brass".into(), color: [208, 172, 88], opacity: 1.0, pbr: None, origin: None };
         let carried = Look::imported([51, 102, 153], 1.0, None);
         state.bodies[0].imported = Some(std::sync::Arc::new(ImportedLook { color: Some([0.2, 0.4, 0.6]), ..Default::default() }));
         let shown = |doc: &Document, state: &crate::ModelState| doc.model_display_look(&state.bodies[0]);
@@ -1339,7 +1506,7 @@ mod tests {
         assert_eq!(face_count, 22);
         let measured = solid.faces(0.01).unwrap();
         let centroid_of = |fi: usize| measured.iter().find(|f| f.index == fi).unwrap().centroid;
-        let edges = &solid.record().edges;
+        let edges = &solid.try_record().unwrap().edges;
         let touches = |a: usize, b: usize| {
             a != b && edges.iter().any(|e| e.uses.iter().any(|u| u.face as usize == a) && e.uses.iter().any(|u| u.face as usize == b))
         };

@@ -162,8 +162,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::{EvaluateFlags, OrientType};
 use crate::nurbs::math::gamma;
 use crate::surface::implicit::AnalyticSupport;
 use crate::surface::normal_cone::intersection_reach;
-use crate::surface::surface::p1::map_to_2d_on_curve;
-use crate::surface::surface::p2::surface_cache;
+use crate::surface::surface::p1::{cache_tolerances, make_surface_cache, map_to_2d_on_curve};
 use crate::surface::surface::Surface;
 use crate::surface::surface_point_solve::p2::with_out_of_bounds_enabled;
 use crate::EntityRef;
@@ -1271,6 +1270,60 @@ impl<O: ClassObject> CurveClassification<O> {
         Ok(reach.map_or(SourceReach::Unbounded, SourceReach::Across))
     }
 
+    /// Crossing reach of the curve's two intersecting surfaces localized to the ball about
+    /// `point` ([`crate::surface::normal_cone::intersection_reach_at_point`]) when the
+    /// whole-curve reach ([`Self::source_reach_in`]) is wider than the local crossing reach
+    /// beyond [`crate::surface::normal_cone::FINE`]'s piece-cone slack. Keeping a whole-curve
+    /// bound that is already within that discretization slack of the local reach keeps
+    /// pole/seam vertex contacts consistent with seam edge intersections (`edge_solutions`);
+    /// localizing when the curve bends toward tangency elsewhere (e.g. a Viviani equator)
+    /// recovers the tight local reach at the pole.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::source_reach_in`].
+    pub fn source_reach_at_point(
+        &self,
+        k: &Kernel,
+        geometry: &impl ClassGeometry<O>,
+        working: &Curve,
+        point: Point3,
+    ) -> Result<SourceReach> {
+        let curve_reach = self.source_reach_in(k, geometry, working)?;
+        if matches!(curve_reach, SourceReach::Boundary | SourceReach::Own) {
+            return Ok(curve_reach);
+        }
+        let surface_of = |h: O| -> Option<&Surface> {
+            geometry.surface(h).or_else(|| {
+                let (b, EntityRef::Face(f)) = geometry.topology_entity(h)? else {
+                    return None;
+                };
+                b.face(f).ok()?.surface.as_ref()
+            })
+        };
+        let pair = self
+            .surface1
+            .zip(self.surface2)
+            .or_else(|| self.face.zip(self.tangency_partner));
+        if let Some((h1, h2)) = pair {
+            if let (Some(s1), Some(s2)) = (surface_of(h1), surface_of(h2)) {
+                let tolerance = xsect_tol3d(k, src_zone_tol_3d_of(k, Some(self)));
+                if let Some(local) = crate::surface::normal_cone::intersection_reach_at_point(
+                    s1, s2, point, tolerance,
+                ) {
+                    let slack = 1.0 + 2.0 * crate::surface::normal_cone::FINE;
+                    if let SourceReach::Across(whole) = curve_reach {
+                        if whole <= local * slack {
+                            return Ok(curve_reach);
+                        }
+                    }
+                    return Ok(SourceReach::Across(local));
+                }
+            }
+        }
+        Ok(curve_reach)
+    }
+
     /// Sets the fillet data (`SetFilletData`; upstream default `bDoingFillets = TRUE`).
     pub fn set_fillet_data(&mut self, other_classification: Option<O>, doing_fillets: bool) {
         self.other_classification = other_classification;
@@ -1612,6 +1665,25 @@ impl<O: ClassObject> CurveClassification<O> {
                 || ivl.mid.object() == Some(o)
                 || ivl.end.object() == Some(o)
         })
+    }
+
+    /// Every non-null object referenced by any interval start, mid, or end point
+    /// classification, collected once so repeated membership queries avoid scanning `data`.
+    #[must_use]
+    pub fn referenced_objects(&self) -> std::collections::BTreeSet<O>
+    where
+        O: Ord,
+    {
+        let mut out = std::collections::BTreeSet::new();
+        for ivl in &self.data {
+            for obj in [ivl.start.object(), ivl.mid.object(), ivl.end.object()]
+                .into_iter()
+                .flatten()
+            {
+                out.insert(obj);
+            }
+        }
+        out
     }
 
     /// The curve geometry, or an error for no curve.
@@ -2262,8 +2334,14 @@ pub fn get_cci_surface_gaps<S: Copy>(
             let guess = ignored(uv_curve.evaluate_point(k, t_param))?.unwrap_or(Vec3::UNDEF);
             surface_local_point_solve(k, surface, point, Point2::new(guess.x, guess.y))?
         } else {
-            // get classCurvePoint/surf dist without checking trim boundaries
-            let _cache = surface_cache::<()>(k, surface, None)?;
+            // get classCurvePoint/surf dist without checking trim boundaries;
+            // during a Boolean operation match the deferred tree build instead of
+            // building and discarding a subdivision tree before the point solve
+            if k.context.doing_boolean() {
+                cache_tolerances(k, surface)?;
+            } else {
+                let _cache = make_surface_cache::<()>(k, surface, None)?;
+            }
             let size = surface_approximate_size(k, surface)?;
             match surface_global_point_solve(k, surface, size, point)? {
                 Some(s) => Some(s),
@@ -3568,5 +3646,41 @@ mod tests {
         assert!((gaps.curve_surface_gap - 2.0).abs() < 1e-10);
         // A retained point supplies its distance; its mere existence is not a hit.
         assert!(gaps.curve_surface_gap > 1.0);
+    }
+
+    #[test]
+    fn get_cci_surface_gaps_accepts_face_owned_surface() {
+        use crate::geom::assert_array::labels::FACE_TYPE;
+        use crate::geom::attribute::ObjectKey;
+        use crate::geom::extent2d::Extent2d;
+        use crate::geom::object::ObjectRef;
+        use crate::surface::plane::Plane;
+
+        let mut surface = Surface::from(Plane::new(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-10.0, -10.0, 10.0, 10.0),
+        ));
+        surface.set_owner(Some(ObjectRef {
+            type_code: FACE_TYPE,
+            key: ObjectKey(1),
+        }));
+        surface.set_owner_zone_tol_3d(Some(1e-5));
+
+        let point = Point3::new(2.0, 3.0, 0.5);
+        let solution: Solution<()> = Solution::new();
+        for doing_boolean in [false, true] {
+            let mut k = Kernel::default();
+            k.context.set_doing_boolean(doing_boolean);
+            let gaps = get_cci_surface_gaps(&k, point, point, &solution, &[&surface], &[None], 0)
+                .expect("face-owned untrimmed gap drop must not require SmFace");
+            assert!(gaps.success);
+            assert_eq!(gaps.uv_points.len(), 1);
+            assert!((gaps.uv_points[0].x - 2.0).abs() < 1e-12);
+            assert!((gaps.uv_points[0].y - 3.0).abs() < 1e-12);
+            assert!((gaps.curve_surface_gap - 0.5).abs() < 1e-12);
+        }
     }
 }

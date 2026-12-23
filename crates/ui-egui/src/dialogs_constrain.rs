@@ -10,12 +10,13 @@ use crate::dialogs::tool_body::ToolBody;
 use crate::tool_form::{Control, Field};
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
-use solidcraft_engine::doc::Document;
 use solidcraft_engine::doc::joints::{self, Constraint, RefShape};
+use solidcraft_engine::doc::{Document, expr};
 
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
 use crate::dialogs_assembly::{Asm, Hover, SNAPS, SnapKind, SnapPt, between_face_picks, picked_snap, side_pick, snap_in};
+use crate::length_input;
 use crate::selection::{PLANAR_FACES, SelInput, same_item};
 
 #[derive(Clone, Debug, Default)]
@@ -31,10 +32,16 @@ pub struct ConstrainForm {
     mode_inputs: [Option<Vec<SelInput>>; 3],
     /// A mate's or flush's gap, a distance (a length or an expression).
     pub offset: String,
+    /// The Offset a loaded constraint was shown with. While it is unchanged the constraint's own
+    /// value is sent, as the text in the design's unit may round it.
+    loaded_offset: Option<String>,
     /// An angle rule's angle.
     pub angle: String,
     /// Turn the moving part over.
     pub flip: bool,
+    /// The Mate's own option, for a mate between two planar faces: bring the two faces' centres
+    /// together, as a Planar joint does.
+    pub center_faces: bool,
     /// Why the last Apply, Suppress, Delete or Edit was refused.
     pub error: Option<String>,
     /// The two parts (a's occurrence, b's) the last rule was applied to: their rules stay listed
@@ -57,17 +64,43 @@ pub struct ConstrainForm {
 }
 
 /// What a later Constrain reuses of an applied rule (#27345): the rule, and the gap or distance
-/// or the angle it was made with. The picks, the two parts, Flip and Center belong to the rule
-/// just made, so they are never reused.
+/// or the angle it was made with. The picks, the two parts, Flip, Center and a mate's centre
+/// option belong to the rule just made, so they are never reused.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Recalled {
     rule: Constraint,
-    offset: Option<String>,
+    offset: Option<RecalledOffset>,
     angle: Option<String>,
 }
 
-fn start_form() -> ConstrainForm {
-    ConstrainForm { offset: "0 mm".into(), angle: "90 deg".into(), ..Default::default() }
+/// A recalled gap or distance, and what it takes to show it in a design with another unit.
+#[derive(Clone, Debug, PartialEq)]
+struct RecalledOffset {
+    /// As it was typed.
+    text: String,
+    /// The unit of the design it was typed in.
+    unit: String,
+    /// Its length, unless it names a parameter.
+    mm: Option<f64>,
+}
+
+impl RecalledOffset {
+    fn new(doc: &Document, text: &str) -> Self {
+        let mm = expr::references(text).is_empty().then(|| length_input::eval(doc, text, expr::Kind::Length).ok()).flatten();
+        Self { text: text.into(), unit: length_input::unit(doc).into(), mm }
+    }
+
+    /// As typed while the unit is the same, otherwise the same length in the design's unit.
+    fn shown(&self, doc: &Document) -> String {
+        match self.mm {
+            Some(mm) if self.unit != length_input::unit(doc) => length_input::model(doc, mm),
+            _ => self.text.clone(),
+        }
+    }
+}
+
+fn start_form(doc: &Document) -> ConstrainForm {
+    ConstrainForm { offset: length_input::in_design_unit(doc, "0"), angle: "90 deg".into(), ..Default::default() }
 }
 
 /// Whether rule `c` has a gap or a distance (the Offset row).
@@ -82,8 +115,12 @@ pub(crate) fn remember(app: &mut SolveApp, f: &ConstrainForm, inputs: &[SelInput
         return None;
     }
     let rule = f.rule?;
-    let kept = Recalled { rule, offset: has_offset(rule).then(|| f.offset.clone()), angle: (rule == Constraint::Angle).then(|| f.angle.clone()) };
-    let form = ConstrainForm { recalled: Some(kept.clone()), ..start_form() };
+    let kept = Recalled {
+        rule,
+        offset: has_offset(rule).then(|| RecalledOffset::new(&app.session.doc, &f.offset)),
+        angle: (rule == Constraint::Angle).then(|| f.angle.clone()),
+    };
+    let form = ConstrainForm { recalled: Some(kept.clone()), ..start_form(&app.session.doc) };
     crate::dialogs::keep_applied(app, Kind::Assembly(Asm::Constrain(Box::new(form))), Default::default());
     Some(kept)
 }
@@ -100,15 +137,16 @@ fn offer_recalled(app: &SolveApp, f: &mut ConstrainForm, fit: &[Constraint]) {
     f.rule = Some(r.rule);
     f.fallback = false;
     if let Some(offset) = &r.offset {
-        f.offset.clone_from(offset);
+        f.offset = offset.shown(&app.session.doc);
     }
     if let Some(angle) = &r.angle {
         f.angle.clone_from(angle);
     }
 }
 
-pub fn start(_app: &SolveApp) -> Option<(Asm, Vec<SelInput>)> {
-    Some((Asm::Constrain(Box::new(start_form())), vec![SelInput::new("Reference 1", SNAPS, false), SelInput::new("Reference 2", SNAPS, false)]))
+pub fn start(app: &SolveApp) -> Option<(Asm, Vec<SelInput>)> {
+    let f = start_form(&app.session.doc);
+    Some((Asm::Constrain(Box::new(f)), vec![SelInput::new("Reference 1", SNAPS, false), SelInput::new("Reference 2", SNAPS, false)]))
 }
 
 /// The shape of a pick, as the engine sees the joint origin it becomes: a face centre or a datum
@@ -123,6 +161,12 @@ pub(crate) fn shape(s: &SnapPt) -> RefShape {
         SnapKind::EdgeMid | SnapKind::Vertex if s.param.get("edge").is_some() => RefShape::Edge,
         SnapKind::EdgeMid | SnapKind::Vertex => RefShape::Point,
     }
+}
+
+/// Whether a pick is a planar face: the snap at the face's own centre. A datum plane is the same
+/// shape with a `plane`, and has no face centre to meet.
+fn planar_face(s: &SnapPt) -> bool {
+    s.kind == SnapKind::FaceCenter && s.param.get("face").is_some()
 }
 
 /// A rule's name in the user's language.
@@ -188,6 +232,9 @@ fn picks(app: &SolveApp, inputs: &[SelInput]) -> Option<[(Sel, SnapPt); 2]> {
 /// new rule is made with (`None` for a loaded constraint, which keeps its own).
 struct Refs {
     shapes: [RefShape; 2],
+    /// Whether each reference is a pick of a planar face: only a mate between two of them has
+    /// faces to centre.
+    faces: [bool; 2],
     parts: [u64; 2],
     params: Option<[Value; 2]>,
 }
@@ -201,12 +248,18 @@ fn refs(app: &SolveApp, f: &ConstrainForm, inputs: &[SelInput]) -> Option<Refs> 
         let st = app.session.model.state();
         return Some(Refs {
             shapes: [RefShape::of_in(&st, &j.a.snap), RefShape::of_in(&st, &j.b.snap)],
+            faces: [matches!(j.a.snap, joints::Snap::FaceCenter { .. }), matches!(j.b.snap, joints::Snap::FaceCenter { .. })],
             parts: [j.a.part(), j.b.part()],
             params: None,
         });
     }
     let [(_, a), (_, b)] = picks(app, inputs)?;
-    Some(Refs { shapes: [shape(&a), shape(&b)], parts: [part_of(&a), part_of(&b)], params: Some([a.param, b.param]) })
+    Some(Refs {
+        shapes: [shape(&a), shape(&b)],
+        faces: [planar_face(&a), planar_face(&b)],
+        parts: [part_of(&a), part_of(&b)],
+        params: Some([a.param, b.param]),
+    })
 }
 
 /// The part a snap is on: the placement it names (a datum plane's or axis's as well as a face's;
@@ -325,6 +378,20 @@ fn switch_inputs(app: &SolveApp, form: &mut ConstrainForm, inputs: &mut Vec<SelI
     sync_inputs(app, form, inputs, active);
 }
 
+/// Constraint `j`'s gap or distance as the Offset row shows it: an expression that names a parameter
+/// as it was typed, a number in the design's unit. A tangent's number is kept as text in mm, as its
+/// joint's own offset adds the radius.
+fn offset_text(doc: &Document, j: &joints::Joint) -> String {
+    let mm = match &j.exprs.offset {
+        None => j.offset,
+        Some(text) => match doc.eval(text, expr::Kind::Length) {
+            Ok(mm) if expr::references(text).is_empty() => mm,
+            _ => return text.clone(),
+        },
+    };
+    length_input::model(doc, mm)
+}
+
 /// Load the stored origins as picks for highlighting; keep the saved references when unchanged.
 fn load(app: &SolveApp, f: &mut ConstrainForm, inputs: &mut Vec<SelInput>, active: &mut usize, id: u64) {
     let Some(j) = app.session.doc.assembly.joints.iter().find(|j| j.id == id) else { return };
@@ -352,9 +419,11 @@ fn load(app: &SolveApp, f: &mut ConstrainForm, inputs: &mut Vec<SelInput>, activ
         input.from_face.clear();
     }
     *active = 0;
-    f.offset = j.exprs.offset.clone().unwrap_or_else(|| format!("{} mm", crate::dialogs_coupling::trim(j.offset)));
+    f.offset = offset_text(&app.session.doc, j);
+    f.loaded_offset = Some(f.offset.clone());
     f.angle = j.exprs.angle.clone().unwrap_or_else(|| format!("{} deg", crate::dialogs_coupling::trim(j.angle.to_degrees())));
     f.flip = false;
+    f.center_faces = j.center_faces;
     f.error = None;
     f.editing = Some((id, sides));
 }
@@ -399,6 +468,10 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut ConstrainForm,
         options.push(Field::toggle("center_pair", "constrain.center_pair", &mut f.center_pair).target("dialog:center_pair").reveals(&[PART_FACE_2]));
     } else if !fit.is_empty() {
         options.push(Field::toggle("flip", "constrain.flip", &mut f.flip));
+        // The Mate's own option; only a mate between two planar faces has faces to centre.
+        if f.rule == Some(Constraint::Mate) && now.as_ref().is_some_and(|r| r.faces == [true, true]) {
+            options.push(Field::toggle("center_faces", tr!("constrain.center_faces"), &mut f.center_faces).target("dialog:center_faces"));
+        }
     }
     host.show([Field::section("constrain_options", "Options", true, options)]);
     if was != (f.center, f.center_pair) {
@@ -424,7 +497,13 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut ConstrainForm,
                         input.from_face.clear();
                     }
                     *active = 0;
-                    *f = ConstrainForm { pair: parts.or(f.pair), center: f.center, center_pair: f.center_pair, recalled, ..start_form() };
+                    *f = ConstrainForm {
+                        pair: parts.or(f.pair),
+                        center: f.center,
+                        center_pair: f.center_pair,
+                        recalled,
+                        ..start_form(&app.session.doc)
+                    };
                     sync_inputs(app, f, inputs, active);
                 }
             }
@@ -507,6 +586,17 @@ fn command_and_parts(app: &SolveApp, f: &ConstrainForm, inputs: &[SelInput]) -> 
     (ordinary_command(app, f, inputs, now), parts)
 }
 
+/// The gap or distance the command gets: the Offset typed, where a bare number is in the design's
+/// unit, or for a loaded constraint whose Offset is as it was shown, the value it has.
+fn offset_value(app: &SolveApp, f: &ConstrainForm, inputs: &[SelInput]) -> Value {
+    let doc = &app.session.doc;
+    let unchanged = editing(f, inputs).filter(|_| f.loaded_offset.as_ref() == Some(&f.offset));
+    match unchanged.and_then(|id| doc.assembly.joints.iter().find(|j| j.id == id)) {
+        Some(j) => j.exprs.offset.as_ref().map_or_else(|| json!(j.offset), |text| json!(text)),
+        None => json!(length_input::expression(doc, &f.offset, expr::Kind::Length)),
+    }
+}
+
 fn ordinary_command(app: &SolveApp, f: &ConstrainForm, inputs: &[SelInput], refs: Option<Refs>) -> Result<RuleCommand, String> {
     let r = refs.ok_or_else(|| tr!("constrain.pick_hint").to_string())?;
     // The rule chosen, or the likeliest the picks fit (as the Type row shows before it is drawn).
@@ -528,8 +618,11 @@ fn ordinary_command(app: &SolveApp, f: &ConstrainForm, inputs: &[SelInput], refs
     }
     match rule {
         Constraint::Angle => p["angle"] = json!(f.angle.trim()),
-        Constraint::Mate | Constraint::Flush | Constraint::Distance | Constraint::Tangent => p["offset"] = json!(f.offset.trim()),
+        Constraint::Mate | Constraint::Flush | Constraint::Distance | Constraint::Tangent => p["offset"] = offset_value(app, f, inputs),
         _ => {}
+    }
+    if rule == Constraint::Mate && r.faces == [true, true] {
+        p["center_faces"] = json!(f.center_faces);
     }
     let id = if editing(f, inputs).is_some() { "assembly.constraint.edit" } else { "assembly.constraint.create" };
     Ok((id.into(), p))

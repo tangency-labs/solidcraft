@@ -447,6 +447,19 @@ pub(crate) fn check_tangential_edgeuse_at_vertex(
         } else {
             ivl.max()
         };
+        check_tangential_edgeuse_at_parameter(k, target, eu, t, ang_tol_deg)
+    })())
+}
+
+/// Whether the faces of the side edge meet tangentially at the actual rail crossing.
+pub(crate) fn check_tangential_edgeuse_at_parameter(
+    k: &Kernel,
+    target: &mut Brep,
+    eu: EdgeuseId,
+    t: f64,
+    ang_tol_deg: f64,
+) -> Result<bool> {
+    or_false((|| {
         let opts = eu3::BinormalOptions::default();
         let n1 = eu3::evaluate_binormal(k, target, eu, t, false, &opts)?.face_normal;
         let rad = radial(target, eu)?;
@@ -494,7 +507,7 @@ fn tangent_sides_same_convexity(
 /// the cylinder of its round end), not one surface split by a tangent edge; nor is it
 /// the filleted edge's G1 continuation across the vertex, which the rail runs alongside.
 /// Any failed evaluation answers `false`, as the fork's.
-fn is_tangent_seam_at_vertex(
+pub(crate) fn is_tangent_seam_at_vertex(
     k: &Kernel,
     target: &mut Brep,
     filleted: EdgeuseId,
@@ -1159,8 +1172,8 @@ impl FilletCorner {
             .vertex
             .ok_or_else(|| invalid("corner without vertex"))?;
 
-        // for 4 EU case
-        if total == 4 {
+        // for 4 EU case (a pinch's rails meet at the vertex, below)
+        if total == 4 && !self.pinch {
             // check state: to be filleted edgeuses are on list of outward edgeuses
             let (Some(found1), Some(found2)) = (
                 all.iter().position(|&eu| eu == base_eu1),
@@ -1219,7 +1232,7 @@ impl FilletCorner {
         // edge stands between the blends' faces): the blends still meet on their crossing. At four edges it is the two blends mitred, one
         // FILLET_X_FILLET edge; at three the edges' angle and the face corner's convexity
         // choose the mitre's kind.
-        let (angle_deg, mixed_convexity) = if total == 3 {
+        let (angle_deg, mixed_convexity) = if total == 3 && !self.pinch {
             let tangency_tol_deg = crate::math::rad_to_deg(self.tangency_tol_radians);
             let (_, angle_deg) = test_g1_continuity(
                 k,
@@ -1341,8 +1354,8 @@ impl FilletCorner {
             self.bevel = true;
         }
 
-        // Create the topology for the fillet corner.
-        if total == 3 {
+        // Create the topology for the fillet corner (a pinch's is made above).
+        if total == 3 && !self.pinch {
             // Find the side EU -- the un-filleted one.
             let side = all
                 .iter()
@@ -1398,7 +1411,7 @@ impl FilletCorner {
                 fil_solver2,
                 target,
             )?;
-        } else if total == 4 {
+        } else if total == 4 && !self.pinch {
             // Regular BEVEL corner
             self.bevel = true;
             self.blending = false;

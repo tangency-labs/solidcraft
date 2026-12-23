@@ -373,7 +373,8 @@ pub(crate) struct PartialMergeError<O> {
     pub(crate) merged: Box<MergedTopology<O>>,
 }
 
-fn contained_mid(c: PointClassType) -> bool {
+/// A point class inside an object of the classification (an edge, a face or a region).
+pub(super) fn contained_mid(c: PointClassType) -> bool {
     matches!(
         c,
         PointClassType::Edge | PointClassType::Face | PointClassType::Region
@@ -512,7 +513,7 @@ fn vertex_big_gap_tolerance<O: Copy>(
 /// Not upstream: whether `vertex` is a pole of `face`, the face around it on every side
 /// ([`crate::topology::vertex::inside_face`]); `false` where the adapter resolves either
 /// to no topology or the two lie in different B-reps.
-fn pole_of_face<O: ClassObject>(
+pub(super) fn pole_of_face<O: ClassObject>(
     geometry: &impl ClassGeometry<O>,
     vertex: O,
     face: Option<O>,
@@ -937,13 +938,19 @@ impl<O: ClassObject> CurveClassification<O> {
                 k.work_counters.add_seam_test();
                 pole_of_face(geometry, vertex, self.face())?
             };
+            let point = geometry
+                .classification_vertex_point(vertex)
+                .ok_or_else(|| {
+                    SolidError::invalid_input(OP, "unresolved classification vertex point")
+                })?;
             let tolerance = if pole {
                 let working = match &wrapped {
                     Some(lifted) => lifted,
                     None => self.curve_geometry(geometry)?,
                 };
-                let reach = self.source_reach_in(k, geometry, working)?;
-                self.set_source_reach(reach);
+                let curve_reach = self.source_reach_in(k, geometry, working)?;
+                self.set_source_reach(curve_reach);
+                let reach = self.source_reach_at_point(k, geometry, working, point)?;
                 regional = reach.has_region();
                 reach.contact_tolerance(xsect_tol3d(k, source_zone), summed)
             } else {
@@ -965,11 +972,6 @@ impl<O: ClassObject> CurveClassification<O> {
                 None
             };
             let tolerance = contact_bound.map_or(tolerance, |bound| tolerance.min(bound));
-            let point = geometry
-                .classification_vertex_point(vertex)
-                .ok_or_else(|| {
-                    SolidError::invalid_input(OP, "unresolved classification vertex point")
-                })?;
             let big_tolerance = vertex_big_gap_tolerance(
                 k,
                 geometry,
@@ -1079,7 +1081,24 @@ impl<O: ClassObject> CurveClassification<O> {
                 )?;
             }
             // end GWC:CHANGED_SSS
+            // Not upstream (#24694): the largest gap between a loose vertex's point and its
+            // edges' curve ends, when it is a large part of the vertex's tolerance
+            let loose_gap = if ordinary_contact && k.caches.loose_vertex_reach.get() {
+                loose_vertex_end_gap(k, access.geometry(), vertex, point, vertex_zone)?
+            } else {
+                None
+            };
             for solution in solutions.as_slice() {
+                // Not upstream (#24694): the vertex stands for its edges' ends too, so a
+                // point is on it only within its reach (half its tolerance) of those ends
+                // as well. A loose vertex whose edges end a large part of its tolerance from
+                // its point, at a point as far again from it, is not at that point: the
+                // merge could not cover both (`certified_vertex_gaps`).
+                if loose_gap
+                    .is_some_and(|gap| solution.start.solution_value + gap > 0.5 * vertex_zone)
+                {
+                    continue;
+                }
                 // Match IsWithinXSectTol3dOfFaces' strict incidence bound, including
                 // when the legacy large-gap projection would admit this contact.
                 if contact_bound.is_some_and(|bound| solution.start.solution_value >= bound) {
@@ -2044,15 +2063,49 @@ fn edge_end_vertex_snap<O: ClassObject>(
         let source = classification.curve_geometry(geometry)?;
 
         // (GetXSectTol3d(src, vtx) at the start, (vtx, src) at the end: the same sum)
-        let cc_vtx_xsect_tol = xsect_tol_3d_from_zones(k, source_zone, vtx_zone);
+        let summed = xsect_tol_3d_from_zones(k, source_zone, vtx_zone);
 
         // check the EdgeEnd/Vertex distance (EvaluatePoint's status is ignored)
         let edge_end_pt = ignored(edge_curve.evaluate_point(k, param))?.unwrap_or(Point3::UNDEF);
         let vertex_point = super::p3::vertex_point(geometry, vtx)?;
         let dist = edge_end_pt.distance(vertex_point);
 
+        // A pole vertex bounds no material: its tolerance adds nothing, so snap to it
+        // only within the curve's own local reach there (matching `intersect_vertices_in`).
+        let pole = dist < summed
+            && !classification.face_known_seam_free()
+            && pole_of_face(geometry, vtx, classification.face())?;
+        let lifted_source = if pole && source.dim() == 2 {
+            classification
+                .face()
+                .and_then(|f| geometry.topology_entity(f))
+                .and_then(|(fb, ent)| match ent {
+                    EntityRef::Face(face_id) => fb.face(face_id).ok()?.surface.as_ref(),
+                    _ => None,
+                })
+                .map(|surf| super::p9::lifted(k, source, surf))
+                .transpose()?
+        } else {
+            None
+        };
+        let working_source = lifted_source.as_ref().unwrap_or(source);
+        let cc_vtx_xsect_tol = if pole {
+            let reach =
+                classification.source_reach_at_point(k, geometry, working_source, vertex_point)?;
+            reach.contact_tolerance(xsect_tol3d(k, source_zone), summed)
+        } else {
+            summed
+        };
+        let snap_dist = if pole && working_source.dim() == 3 {
+            let src_pt = ignored(working_source.evaluate_point(k, sol.start.param(0)?))?
+                .unwrap_or(Point3::UNDEF);
+            dist.max(src_pt.distance(vertex_point))
+        } else {
+            dist
+        };
+
         // if EdgeEnd/Vertex distance < XSectTol3d(Vtx,ClassCurve) - snap to vertex
-        if dist < cc_vtx_xsect_tol {
+        if snap_dist < cc_vtx_xsect_tol {
             if classification.native_material_contacts() {
                 if let Some(marker) = periodic_trim_witness(k, geometry, vtx)? {
                     if NativeSupport::curve(source, &classification.interval()).is_some_and(
@@ -2160,6 +2213,73 @@ fn counts_differ<O: ClassObject>(
             other: other.size(),
         },
     )
+}
+
+/// Not upstream (#24694): the largest gap between `vertex`'s point and the curve end of
+/// each of its open edges nearer that point, when it passes a quarter of `vertex_zone` (a
+/// loose vertex, as a part read at a coarse stated tolerance holds); `None` otherwise and
+/// for a handle that is no B-rep vertex. A valid vertex keeps these gaps within half its
+/// tolerance; one read at a fine tolerance keeps them near rounding.
+///
+/// # Errors
+///
+/// Those of the topology walks and the curve evaluations.
+fn loose_vertex_end_gap<O: ClassObject>(
+    k: &Kernel,
+    geometry: &impl ClassGeometry<O>,
+    vertex: O,
+    point: Point3,
+    vertex_zone: f64,
+) -> Result<Option<f64>> {
+    let Some((b, EntityRef::Vertex(v))) = geometry.topology_entity(vertex) else {
+        return Ok(None);
+    };
+    let gap = vertex_end_gap(k, b, v, point)?;
+    Ok((gap > 0.25 * vertex_zone).then_some(gap))
+}
+
+/// Not upstream (tangency-labs/solidcraft#24694): whether B-rep `b` has a loose vertex, one
+/// whose edges' curve ends lie more than a quarter of its tolerance from its point
+/// ([`loose_vertex_end_gap`]): only a boolean with such an operand may differ on its second
+/// try ([`crate::kernel::Kernel::with_loose_vertex_reach`]).
+///
+/// # Errors
+///
+/// Those of the topology walks and the curve evaluations.
+pub(crate) fn has_loose_vertex(k: &Kernel, b: &Brep) -> Result<bool> {
+    for (v, vertex) in b.vertices().iter() {
+        if vertex_end_gap(k, b, v, vertex.point)? > 0.25 * vertex.tolerance {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The largest gap between `point` and the curve end nearer it of each open edge of
+/// vertex `v` of `b`.
+fn vertex_end_gap(
+    k: &Kernel,
+    b: &Brep,
+    v: crate::topology::VertexId,
+    point: Point3,
+) -> Result<f64> {
+    let mut gap: f64 = 0.0;
+    for e in crate::topology::vertex::edges(b, v, None)? {
+        let ed = b.edge(e)?;
+        let Some(curve) = ed.curve.as_ref() else {
+            continue;
+        };
+        let start = crate::topology::edge::start_vertex(b, e)?;
+        let end = crate::topology::edge::end_vertex(b, e)?;
+        if start == end {
+            continue;
+        }
+        let near = point
+            .distance(curve.evaluate_point(k, ed.interval.min())?)
+            .min(point.distance(curve.evaluate_point(k, ed.interval.max())?));
+        gap = gap.max(near);
+    }
+    Ok(gap)
 }
 
 #[cfg(test)]
@@ -2766,5 +2886,170 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// On a trim-boundary classification the classification curve is a 2D UV curve while the
+    /// pole vertex lies in 3D world space. `edge_end_vertex_snap` must lift the 2D curve
+    /// through the face surface before computing reach and measuring `src_pt.distance(vertex_point)`,
+    /// otherwise a valid pole snap is skipped.
+    #[test]
+    fn edge_end_vertex_snap_lifts_2d_trim_curve_at_sphere_pole() {
+        use crate::curve::line::Line;
+        use crate::error::EntityRef;
+        use crate::geom::solution_array::{Solution, SolutionEnd};
+        use crate::intersect::curve_class::p4::ClassificationInit;
+        use crate::intersect::point_class::ClassGeometry;
+        use crate::primitive::api_primitives::create_sphere;
+        use crate::topology::brep_cache::CacheObject;
+
+        struct SphereUvGeom<'a> {
+            b: &'a Brep,
+            uv: &'a Curve,
+        }
+        impl ClassGeometry<CacheObject> for SphereUvGeom<'_> {
+            fn curve(&self, o: CacheObject) -> Option<&Curve> {
+                match o {
+                    CacheObject::Other(_) => Some(self.uv),
+                    CacheObject::Edge(e) | CacheObject::Curve(e) => {
+                        self.b.edge(e).ok()?.curve.as_ref()
+                    }
+                    _ => None,
+                }
+            }
+            fn surface(&self, o: CacheObject) -> Option<&Surface> {
+                match o {
+                    CacheObject::Face(f) | CacheObject::Surface(f) => {
+                        self.b.face(f).ok()?.surface.as_ref()
+                    }
+                    _ => None,
+                }
+            }
+            fn volume(&self, _: CacheObject) -> Option<&Volume> {
+                None
+            }
+            fn point(&self, o: CacheObject) -> Option<Point3> {
+                match o {
+                    CacheObject::Vertex(v) => Some(self.b.vertex(v).ok()?.point),
+                    _ => None,
+                }
+            }
+            fn classification_vertex_point(&self, o: CacheObject) -> Option<Point3> {
+                self.point(o)
+            }
+            fn topology_zone_tol_3d(&self, o: CacheObject) -> Option<f64> {
+                match o {
+                    CacheObject::Vertex(v) => Some(self.b.vertex(v).ok()?.tolerance),
+                    CacheObject::Edge(e) => Some(self.b.edge(e).ok()?.tolerance),
+                    CacheObject::Face(f) => Some(self.b.face(f).ok()?.tolerance),
+                    _ => None,
+                }
+            }
+            fn topology_entity(&self, o: CacheObject) -> Option<(&Brep, EntityRef)> {
+                match o {
+                    CacheObject::Vertex(v) => Some((self.b, EntityRef::Vertex(v))),
+                    CacheObject::Edge(e) => Some((self.b, EntityRef::Edge(e))),
+                    CacheObject::Face(f) => Some((self.b, EntityRef::Face(f))),
+                    _ => None,
+                }
+            }
+            fn topology_handle(&self, entity: EntityRef) -> Option<CacheObject> {
+                match entity {
+                    EntityRef::Vertex(v) => Some(CacheObject::Vertex(v)),
+                    EntityRef::Edge(e) => Some(CacheObject::Edge(e)),
+                    EntityRef::Face(f) => Some(CacheObject::Face(f)),
+                    _ => None,
+                }
+            }
+        }
+
+        let mut k = Kernel::default();
+        let b = create_sphere(&mut k, Point3::ZERO, 10.0).unwrap();
+        let face_id = b.faces().ids().next().unwrap();
+        let edge_id = b.edges().ids().next().unwrap();
+        let start_vtx = crate::topology::edge::start_vertex(&b, edge_id)
+            .unwrap()
+            .unwrap();
+        let face_dom = crate::topology::face::p2::uv_domain(&b, face_id).unwrap();
+        let surf = b.face(face_id).unwrap().surface.as_ref().unwrap();
+        let vtx_pt = b.vertex(start_vtx).unwrap().point;
+
+        // Pick the UV boundary (v_min or v_max) that evaluates to `start_vtx`'s pole.
+        let v_min = face_dom.v_interval().min();
+        let v_max = face_dom.v_interval().max();
+        let u_min = face_dom.u_interval().min();
+        let u_mid = face_dom.u_interval().mid();
+        let v_pole = if surf
+            .evaluate_point(&k, Point2::new(u_min, v_min))
+            .unwrap()
+            .distance(vtx_pt)
+            < 1e-6
+        {
+            v_min
+        } else {
+            v_max
+        };
+        let v_mid = face_dom.v_interval().mid();
+        let uv_curve = Curve::from(Line::from_points(
+            Point3::new(u_min, v_pole, 0.0),
+            Point3::new(u_mid, v_mid, 0.0),
+            2,
+        ));
+        assert_eq!(uv_curve.dim(), 2);
+        // Sanity check: the raw 2D UV coordinate is far from the 3D pole in world space.
+        assert!(
+            uv_curve.evaluate_point(&k, 0.0).unwrap().distance(vtx_pt) > 1.0,
+            "UV point must differ from 3D world-space pole"
+        );
+
+        let geom = SphereUvGeom {
+            b: &b,
+            uv: &uv_curve,
+        };
+        let curve_handle = CacheObject::Other(crate::geom::object::ObjectRef {
+            type_code: Line::TYPE,
+            key: crate::geom::attribute::ObjectKey(0),
+        });
+        let ivl = uv_curve.natural_interval();
+        let init = ClassificationInit {
+            curve: Some(curve_handle),
+            interval: ivl,
+            uv_curve: None,
+            src_zone_tol_3d: 1e-5,
+            opt_data_size: 0,
+            is_curve_owned: false,
+            is_curve_current: true,
+            surface1: None,
+            surface2: None,
+            uv_curve2: None,
+            ti: None,
+        };
+        let mut cc = CurveClassification::with_curve(&k, &init).unwrap();
+        cc.set_face(Some(CacheObject::Face(face_id)));
+        let edge_dom = b.edge(edge_id).unwrap().interval;
+        let mut sol = Solution::<CacheObject>::default();
+        let mut end = SolutionEnd::default();
+        end.parameters[0] = ivl.min();
+        end.parameters[1] = edge_dom.min();
+        sol.start = end;
+        sol.objects[0] = Some(curve_handle);
+        sol.objects[1] = Some(CacheObject::Edge(edge_id));
+
+        let snapped = edge_end_vertex_snap(
+            &k,
+            &mut ReadOnly(&geom),
+            &mut cc,
+            &sol,
+            CacheObject::Edge(edge_id),
+            1e-5,
+            2e-5,
+        )
+        .unwrap();
+        assert!(snapped, "2D trim curve meeting sphere pole must snap");
+        let start_pc = cc.at(0).unwrap().start;
+        assert_eq!(start_pc.point_class(), PointClassType::Vertex);
+        assert_eq!(
+            start_pc.vertex_object(),
+            Some(CacheObject::Vertex(start_vtx))
+        );
     }
 }

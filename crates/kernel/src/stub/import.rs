@@ -2,13 +2,14 @@
 //! import's report carries no run ([`ImportChecks::default`]): nothing to check, nothing found,
 //! nothing healed. The tests' runs (an ended run with what it found, a run its caller ends) are
 //! kept as a kernel keeps them, so a window's handling of a run reads the same in this build.
-//! Reading a STEP file is refused: only a kernel makes its bodies.
+//! Reading a STEP file or an import kept as records is refused: only a kernel makes its bodies.
 // The refused reads answer without reading their arguments.
 #![allow(unused_variables)]
 
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
-use solidcraft_kernel_api::import::{ImportCheckProgress, ImportCheckRun, ImportIssue};
+use solidcraft_kernel_api::import::{ImportCheckProgress, ImportCheckRun, ImportCheckWait, ImportIssue, IssueKind};
+use solidcraft_kernel_api::import_records::{ImportRecords, RecordsDigest, SharedRecords};
 
 use crate::{Body, KernelError, Result, StepImport};
 
@@ -176,6 +177,12 @@ impl ImportChecks {
         }
     }
 
+    /// [`Self::wait`] for a caller that may stop waiting: the stub's checks never run on
+    /// past the import, so this is always [`ImportCheckWait::Finished`].
+    pub fn wait_until(&self, _stop: impl FnMut() -> bool) -> ImportCheckWait {
+        ImportCheckWait::Finished(self.wait().unwrap_or_default())
+    }
+
     fn wait_on(run: &Run) -> Ended {
         let mut g = run.ended.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
@@ -224,10 +231,218 @@ pub fn step_import_selection_shared(text: &str, body_index: Option<usize>) -> Re
     unread("STEP import")
 }
 
+/// [`step_import_selection_shared`] choosing whether closed-shell surface models stay surfaces:
+/// refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn step_import_selection_shared_mode(text: &str, body_index: Option<usize>, closed_surface_models: bool) -> Result<Arc<StepImport>> {
+    let _ = (text, body_index, closed_surface_models);
+    unread("STEP import")
+}
+
 /// [`step_import_shared`] on `workers` threads: refused.
 ///
 /// # Errors
 /// Always: no kernel.
 pub fn step_import_shared_with_workers(text: &str, workers: usize) -> Result<Arc<StepImport>> {
     unread("STEP import")
+}
+
+/// [`step_import_shared_with_workers`] choosing whether closed-shell surface models stay
+/// surfaces: refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn step_import_shared_with_workers_mode(text: &str, workers: usize, closed_surface_models: bool) -> Result<Arc<StepImport>> {
+    let _ = (text, workers, closed_surface_models);
+    unread("STEP import")
+}
+
+/// One body packaged directly as an import record, over the stub's body.
+pub type NativeRecordBody<'a> = solidcraft_kernel_api::import_records::NativeRecordBody<'a, Body>;
+
+/// The records' digest: refused. A kernel computes it from the records' serialised form.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn records_digest(records: &ImportRecords) -> Result<&RecordsDigest> {
+    unread("import records digest")
+}
+
+/// The records' serialised form: refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn records_text(records: &ImportRecords) -> Result<String> {
+    unread("import records")
+}
+
+/// The bodies an import kept as records makes: refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn records_import(records: &ImportRecords) -> Result<StepImport> {
+    unread("records import")
+}
+
+/// [`records_import`], shared: refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn records_import_shared(records: &ImportRecords) -> Result<Arc<StepImport>> {
+    unread("records import")
+}
+
+/// [`records_import_shared`] on `workers` threads: refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn records_import_shared_with_workers(records: &ImportRecords, workers: usize) -> Result<Arc<StepImport>> {
+    unread("records import")
+}
+
+/// Records and their import made from evaluated bodies: refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> Result<(SharedRecords, Arc<StepImport>)> {
+    unread("records import")
+}
+
+/// `records` with `notes` added to their warnings, and their import: refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn records_noted(records: ImportRecords, imp: &StepImport, notes: Vec<String>) -> Result<(ImportRecords, Arc<StepImport>)> {
+    unread("records import")
+}
+
+/// A note about a body or the file for the records' warnings: its detail alone, since the stub
+/// build makes no report of an import.
+#[must_use]
+pub fn record_note(_item: Option<u64>, _file: &str, _kind: IssueKind, _faces: usize, detail: &str) -> String {
+    detail.to_string()
+}
+
+/// What [`import_trims`] lends a reader of exact bodies: the stub makes no trim curves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NoTrims;
+
+/// The trim curves an importer's exact bodies are made with: none in the stub build, which reads
+/// no exact body.
+#[must_use]
+pub fn import_trims() -> &'static NoTrims {
+    &NoTrims
+}
+
+/// The native system an IGES global section names: unknown (empty) in the stub build, which
+/// reads no IGES file.
+#[must_use]
+pub fn iges_native_system_bytes(bytes: &[u8], decode: &dyn Fn(&[u8]) -> String) -> String {
+    super::unanswered("iges_native_system_bytes", String::new())
+}
+
+/// The program that wrote an IGES file (`text`), as [`iges_native_system_bytes`] reads it.
+pub fn iges_native_system(text: &str) -> String {
+    super::unanswered("iges_native_system", String::new())
+}
+
+/// Let go of every recent STEP import: the stub keeps none.
+#[doc(hidden)]
+pub fn forget_recent_step_imports() {}
+
+/// Run `f` as if the machine could spare `bytes` for a STEP import: the stub reads no STEP, so
+/// `f` runs as it is.
+pub fn step_with_memory_to_spare<R>(bytes: usize, f: impl FnOnce() -> R) -> R {
+    f()
+}
+
+/// The largest STEP text a read takes: the stub reads none, so there is no parser to tell.
+pub fn set_step_max_bytes(bytes: usize) {}
+
+/// The largest IGES text a read takes: the stub reads none, so there is no parser to tell.
+pub fn set_iges_max_bytes(bytes: usize) {}
+
+/// Whether reading a `len`-byte STEP text may need more memory than the machine can spare: the
+/// stub reads none, so it needs none.
+///
+/// # Errors
+/// Never, in the stub build.
+pub fn step_check_memory(len: usize) -> std::result::Result<(), solidcraft_kernel_api::record::step::p21::Error> {
+    Ok(())
+}
+
+/// Keep this process's converted imports in `store`: the stub converts none, so none are kept or
+/// found.
+pub fn set_import_store(store: Option<Arc<dyn solidcraft_kernel_api::import::ImportStore>>) {}
+
+/// Run `f` with `store` as this thread's import store: the stub converts no import, so `f` runs
+/// as it would without one.
+#[doc(hidden)]
+pub fn with_import_store<R>(store: Arc<dyn solidcraft_kernel_api::import::ImportStore>, f: impl FnOnce() -> R) -> R {
+    f()
+}
+
+/// Wait until every import read so far is kept: the stub reads none, so there is nothing to wait for.
+pub fn wait_for_kept_imports() {}
+
+/// [`wait_for_kept_imports`] for a program about to end: nothing to wait for in the stub build.
+pub fn finish_kept_imports() {}
+
+/// The semantic PMI of `text`, the STEP file `bodies` were imported from.
+///
+/// # Errors
+/// Always, in the stub build: it reads no STEP.
+pub fn step_read_pmi(text: &str, bodies: &[crate::ImportedBody]) -> Result<solidcraft_kernel_api::step_export::ReadPmi> {
+    Err(KernelError::Failed(format!("STEP PMI: {NO_KERNEL}")))
+}
+
+/// A STEP file being read a piece at a time: none in the stub build, which reads no STEP
+/// ([`StepReading::new`] refuses).
+pub struct StepReading(super::Never);
+
+impl StepReading {
+    /// Start reading `text`.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no STEP.
+    pub fn new(text: &str) -> Result<StepReading> {
+        Err(KernelError::Failed(format!("reading a STEP file: {NO_KERNEL}")))
+    }
+
+    /// Start reading body `body_index` of `text` (or all).
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no STEP.
+    pub fn new_selection(text: &str, body_index: Option<usize>) -> Result<StepReading> {
+        Err(KernelError::Failed(format!("reading a STEP file: {NO_KERNEL}")))
+    }
+
+    /// Convert the next few solids; `false` once done.
+    pub fn step(&mut self) -> bool {
+        match self.0 {}
+    }
+
+    /// The solids converted and the solids in all.
+    #[must_use]
+    pub fn progress(&self) -> (usize, usize) {
+        match self.0 {}
+    }
+
+    /// The import.
+    ///
+    /// # Errors
+    /// The read's refusal.
+    pub fn finish(self) -> Result<StepImport> {
+        match self.0 {}
+    }
+
+    /// The import, shared.
+    ///
+    /// # Errors
+    /// The read's refusal.
+    pub fn finish_shared(self) -> Result<Arc<StepImport>> {
+        match self.0 {}
+    }
 }

@@ -27,10 +27,9 @@ use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::section::CurveAccuracy;
 use solidcraft_geom::{Aabb2, EPS, Similarity2};
-use solidcraft_kernel::api::record::brep::Brep;
 use solidcraft_kernel::hlr::{self, HlrError, Source, Visibility};
 
-use super::lines::{LineRequest, Piece, ViewLine, continues, joined_sweep, on_arc, within};
+use super::lines::{LineRequest, Piece, ViewLine, continues, flatten_paper_arc, joined_sweep, on_arc, paper_arc_fits, within};
 use super::{SectionEdges, ShownSet};
 use crate::mesh_lines::{self, Index, KeptMeshes, Placed, Scene, Stage};
 
@@ -72,6 +71,8 @@ pub(super) struct Exact {
     /// The edges of bodies drawn exact that the view draws and `hlr` doesn't, by shown body and edge:
     /// splits between two faces of one surface (#2455). The caller draws them from the mesh.
     pub split: Vec<(usize, usize)>,
+    /// Exact edges omitted under another stroke. Pick-only, in paper coordinates.
+    pub covered_edges: Vec<(usize, Source, Seg2)>,
     /// Pieces drawn by another piece, left out.
     pub covered: usize,
     /// Pieces whose visibility `hlr` couldn't tell, drawn as visible.
@@ -142,11 +143,14 @@ impl KeptKind {
 /// Which hidden-line drawing a view asks `hlr` for: the scene's bodies in its order (each by its
 /// index among the state's bodies, the index of the body its geometry is prepared from, and where
 /// it is from that one, in bits), prepared with their tangent edges left out or not, seen along the
-/// view's axes (their bits), with `hlr`'s options (as they print). Neither the view's scale nor
+/// view's axes (their bits), with `hlr`'s options (as they print), drawing the lines of the bodies
+/// `lines_of` marks (a body drawn from the mesh only hides the others). Neither the view's scale nor
 /// what it shows of the lines comes into it.
 #[derive(Clone, PartialEq, Eq)]
 struct FoundOf {
     bodies: Vec<(usize, usize, Vec<u64>)>,
+    /// Per body of `bodies`, whether its lines were drawn: the others only hide what is behind them.
+    lines_of: Vec<bool>,
     hides: bool,
     axes: [u64; 6],
     opts: String,
@@ -343,9 +347,16 @@ impl PreparedBodies {
 }
 
 /// What a view asks of `hlr`: every edge it can draw (the view's rule picks which are kept), no
-/// freeform faces (their bodies fall back), on the meshes' own worker cap, within `hlr`'s budgets.
+/// freeform faces (their bodies fall back), on [`hlr_workers`], within `hlr`'s budgets.
 pub(super) fn options() -> hlr::Options {
-    hlr::Options { tangent_edges: true, freeform: false, threads: mesh_lines::WORKERS, ..hlr::Options::default() }
+    hlr::Options { tangent_edges: true, freeform: false, threads: hlr_workers(), ..hlr::Options::default() }
+}
+
+/// The threads hidden lines and preparing bodies for them run on: every core the process may use
+/// ([`mesh_lines::every_core`]), at most `hlr`'s own cap. Their work is curves, rays and trims;
+/// the drawing is the same on any number of threads.
+fn hlr_workers() -> usize {
+    mesh_lines::every_core().min(hlr::MAX_THREADS)
 }
 
 /// The exact lines of the bodies `placed` holds, one per shown body of `shown` and in its order, in
@@ -384,7 +395,7 @@ pub(super) fn lines(
         let boxes = || {
             boxes
                 .get_or_init(|| {
-                    solidcraft_kernel::map_on_threads(placed, mesh_lines::WORKERS, |item| view_box(item, &basis))
+                    solidcraft_kernel::map_on_threads(placed, mesh_lines::every_core(), |item| view_box(item, &basis))
                         .into_iter()
                         .map(Option::flatten)
                         .collect::<Vec<ViewBox>>()
@@ -397,6 +408,7 @@ pub(super) fn lines(
         let mut exact = Exact {
             drawn,
             split: Vec::new(),
+            covered_edges: Vec::new(),
             covered: 0,
             uncertain: 0,
             prepared: made,
@@ -549,8 +561,11 @@ impl Calls<'_> {
             refuse(exact, |i| keep.get(i) == Some(&true));
             return Ok(());
         };
+        // Only the lines kept are drawn: the other bodies are in the scene to hide what is behind them.
+        let lines_of: Vec<bool> = shown_at.iter().map(|i| keep.get(*i) == Some(&true)).collect();
         let of = FoundOf {
             bodies,
+            lines_of: lines_of.clone(),
             hides: !self.request.tangent_edges,
             axes: [self.view.x, self.view.y].map(|v| [v.x, v.y, v.z].map(f64::to_bits)).concat().try_into().unwrap_or_default(),
             opts: format!("{:?}", self.opts),
@@ -570,7 +585,7 @@ impl Calls<'_> {
                     refuse(exact, |i| keep.get(i) == Some(&true));
                     return Ok(());
                 };
-                let found = match hlr::hidden_lines(defs, &scene, &self.view, self.opts, cancel) {
+                let found = match hlr::hidden_lines_of(defs, &scene, &lines_of, &self.view, self.opts, cancel) {
                     Ok(found) => Arc::new(found),
                     Err(HlrError::Cancelled) => return Err(DrawError::Cancelled),
                     Err(_) => {
@@ -615,6 +630,25 @@ impl Calls<'_> {
             let mut pieces = Vec::with_capacity(line.pieces.len());
             for piece in &line.pieces {
                 let Some(visibility) = shown_as(piece.visibility, piece.covered, hidden, &mut exact.covered, &mut exact.uncertain) else {
+                    // HLR drops coincident strokes. Keep their model references separate from
+                    // the painted paths, bounded per view. Never pick an end-on edge or a chord.
+                    const MAX_COVERED_EDGES: usize = 8192;
+                    if hidden
+                        && !of_reference
+                        && piece.covered
+                        // A coincident trim can be uncertain even when the cover pass has paired it.
+                        && matches!(piece.visibility, Visibility::Hidden | Visibility::Uncertain)
+                        && exact.covered_edges.len() < MAX_COVERED_EDGES
+                        && matches!(source, Source::Edge { .. })
+                    {
+                        let remaining = MAX_COVERED_EDGES - exact.covered_edges.len();
+                        for seg in covered_segments(piece).take(remaining) {
+                            let paper = self.frame.seg_to_paper(&seg.similar(&self.shift));
+                            if paper_arc_fits(&paper) {
+                                exact.covered_edges.push((i, source, paper));
+                            }
+                        }
+                    }
                     continue;
                 };
                 // An edge seen end on is a point on the lines that meet at its ends, so `hlr` gives it
@@ -635,6 +669,24 @@ impl Calls<'_> {
         }
         Ok(())
     }
+}
+
+/// HLR can split one circular edge into several rational quadratics. Keep each
+/// exact span with its edge, without flattening other conics or accepting chords.
+fn covered_segments(piece: &hlr::Piece) -> impl Iterator<Item = Seg2> {
+    let geometry = match piece.accuracy {
+        CurveAccuracy::Analytic => piece.geometry.as_slice(),
+        _ => &[],
+    };
+    geometry.iter().filter_map(move |&seg| {
+        let seg = match seg {
+            Seg2::Line { .. } if geometry.len() == 1 => seg,
+            Seg2::Arc { .. } => seg,
+            Seg2::Conic { a, apex, b, w } => circular(a, apex, b, w)?,
+            _ => return None,
+        };
+        (seg.length() > EPS).then_some(seg)
+    })
 }
 
 /// The parts of `path` (on the view's plane) inside `area`, each run end to end, and whether it was
@@ -776,7 +828,7 @@ fn prepare(
     let ready = |i| index_of(i).and_then(|index| prepared.bodies.get(&index)).filter(|body| !matches!(body, Ok(Group { def: None, .. })));
     // Classify drawn and tangent edges side by side: on a many-body assembly with cold display
     // meshes, calling `edges(item)` serially tessellates every unique body on one thread (#20484).
-    let results = solidcraft_kernel::map_on_threads(&firsts, mesh_lines::WORKERS, |(i, item)| {
+    let results = solidcraft_kernel::map_on_threads(&firsts, mesh_lines::every_core(), |(i, item)| {
         if cancel() {
             return None;
         }
@@ -807,7 +859,7 @@ fn prepare(
             result => classified.push(result.flatten()),
         }
     }
-    // The records of the classified bodies still to prepare, in order (`None` for a mesh body),
+    // The classified bodies still to prepare, in order (`None` for a mesh body),
     // with the section's edges and the tangent edges left out.
     let wanted: Vec<_> = firsts
         .iter()
@@ -820,23 +872,34 @@ fn prepare(
             } else {
                 Vec::new()
             };
-            Some(((!item.body.body.is_mesh()).then(|| item.body.body.record()), omit, left_out))
+            Some(((!item.body.body.is_mesh()).then_some(&item.body.body), omit, left_out))
         })
         .collect();
-    let mut made = solidcraft_kernel::map_on_threads(&wanted, mesh_lines::WORKERS, |(record, omit, left_out)| {
+    // The bodies with the most faces start first: one large body prepared last would keep the
+    // view waiting on it alone while the other workers have finished.
+    let order = mesh_lines::heaviest_first(wanted.iter().map(|(body, ..)| body.map_or(0, |b| b.face_count())));
+    let jobs: Vec<_> = order.iter().filter_map(|&k| wanted.get(k)).collect();
+    let in_order = solidcraft_kernel::map_on_threads(&jobs, hlr_workers(), |(body, omit, left_out)| {
         // A body not started by the time of a cancel is not prepared at all: the workers take
         // every queued body, and preparing one reads and copies it before the kernel looks.
         if cancel() {
             return None;
         }
-        let made = prepare_body(*record, opts, cancel, *omit, left_out);
+        let made = prepare_body(*body, opts, cancel, *omit, left_out);
         // Only a finished body moves the count; a cancelled one is told by the next check.
         if made.is_some() {
             done();
         }
         made
-    })
-    .into_iter();
+    });
+    // Back in the bodies' order.
+    let mut made: Vec<Option<Option<Made>>> = (0..wanted.len()).map(|_| None).collect();
+    for (k, result) in order.into_iter().zip(in_order) {
+        if let Some(slot) = made.get_mut(k) {
+            *slot = result;
+        }
+    }
+    let mut made = made.into_iter();
     let mut cancelled = false;
     let mut groups = Vec::with_capacity(firsts.len());
     // Groups are numbered in the order of their first bodies.
@@ -885,18 +948,18 @@ enum Made {
     Fallback(Fallback),
 }
 
-/// `record` (`None` for a mesh body) prepared for `hlr` with `opts`. `None` when cancelled.
+/// `body` (`None` for a mesh body) prepared for `hlr` with `opts`. `None` when cancelled.
 ///  `omit` is the section's edges that draw differently ([`SectionEdges`]), `left_out` the tangent
 /// edges a view hiding them leaves out.
 fn prepare_body(
-    record: Option<&Brep>,
+    body: Option<&solidcraft_kernel::Body>,
     opts: &hlr::Options,
     cancel: &(dyn Fn() -> bool + Sync),
     omit: Option<&SectionEdges>,
     left_out: &[usize],
 ) -> Option<Made> {
-    let Some(record) = record else { return Some(Made::Fallback(Fallback::MeshBody)) };
-    Some(match hlr::prepare_unless_freeform(record, opts, cancel) {
+    let Some(body) = body else { return Some(Made::Fallback(Fallback::MeshBody)) };
+    Some(match hlr::prepare_body_unless_freeform(body, opts, cancel) {
         Err(HlrError::Cancelled) => return None,
         Err(_) => Made::Fallback(Fallback::Unread),
         Ok(None) => Made::Fallback(Fallback::Unsupported),
@@ -977,21 +1040,28 @@ fn on_paper(geometry: &[Seg2], accuracy: CurveAccuracy, frame: &ViewFrame, chord
     let (mut flattened, mut proven) = (chorded, !chorded);
     for seg in geometry {
         match frame.seg_to_paper(seg) {
-            seg @ (Seg2::Line { .. } | Seg2::Arc { .. }) => joined(&mut path, seg),
-            Seg2::Conic { a, apex, b, w } => match circular(a, apex, b, w).map(|arc| vec![arc]).or_else(|| edge_on(a, apex, b, w)) {
-                Some(segs) => segs.into_iter().for_each(|seg| joined(&mut path, seg)),
-                None => {
-                    flattened = true;
-                    proven &= chords(Seg2::Conic { a, apex, b, w }, chord, 0, &mut path);
+            seg @ Seg2::Line { .. } => joined(&mut path, seg),
+            seg @ Seg2::Arc { .. } if paper_arc_fits(&seg) => joined(&mut path, seg),
+            seg @ Seg2::Arc { .. } => {
+                flattened = true;
+                proven &= flatten_paper_arc(seg, chord, &mut path);
+            }
+            Seg2::Conic { a, apex, b, w } => {
+                match circular(a, apex, b, w).filter(paper_arc_fits).map(|arc| vec![arc]).or_else(|| edge_on(a, apex, b, w)) {
+                    Some(segs) => segs.into_iter().for_each(|seg| joined(&mut path, seg)),
+                    None => {
+                        flattened = true;
+                        proven &= chords(Seg2::Conic { a, apex, b, w }, chord, 0, &mut path);
+                    }
                 }
-            },
+            }
             other => {
                 (flattened, proven) = (true, false);
                 path.extend(other.polyline(chord).windows(2).filter_map(|w| Some(Seg2::Line { a: *w.first()?, b: *w.get(1)? })));
             }
         }
     }
-    let accuracy = match (hlr::accuracy_on_paper(frame, accuracy), flattened, proven) {
+    let accuracy = match (hlr::scaled(accuracy, frame.paper_map().scale()), flattened, proven) {
         (on_paper, false, _) => on_paper,
         (CurveAccuracy::Analytic, true, true) => CurveAccuracy::Bounded { max_deviation_mm: chord },
         (CurveAccuracy::Bounded { max_deviation_mm }, true, true) => CurveAccuracy::Bounded { max_deviation_mm: max_deviation_mm + chord },
@@ -1046,22 +1116,25 @@ fn edge_on(a: Vec2, apex: Vec2, b: Vec2, w: f64) -> Option<Vec<Seg2>> {
 }
 
 /// The circular arc the conic from `a` round `apex` to `b` with weight `w` is, or `None` when it
-/// is another conic: its legs are equal, and `w` is the cosine of the angle each makes with the
-/// chord, both to 1e-9.
+/// is another conic: its legs are equal, to 1e-9 of their length, and `w` is the cosine of the
+/// angle each makes with the chord, that angle and `w`'s arccosine within 1e-9 of each other.
 fn circular(a: Vec2, apex: Vec2, b: Vec2, w: f64) -> Option<Seg2> {
     let (leg, chord) = (apex - a, b - a);
     let (length, across) = (leg.len(), chord.len());
     if !(length > 0.0 && across > 0.0 && w > 0.0 && w < 1.0) || ((b - apex).len() - length).abs() > 1e-9 * length {
         return None;
     }
-    if (leg.dot(chord) / (length * across) - w).abs() > 1e-9 {
+    // The angles themselves, not their cosines: a cosine is flat near 0, so on a conic that is nearly
+    // straight every weight near 1 matched it, and a long flat ellipse passed for an arc of a circle
+    // far off the sheet (#33502). Angles within 1e-9 have cosines within 1e-9 too.
+    let (half, turn) = (w.det_acos(), leg.perp().dot(chord));
+    if (turn.abs().det_atan2(leg.dot(chord)) - half).abs() > 1e-9 {
         return None;
     }
     // Half the turn is the angle between a leg and the chord, and the centre lies along the normal
     // to the leg at `a`, on the chord's side.
-    let half = w.det_acos();
     let radius = length / half.det_tan();
-    let side = if leg.perp().dot(chord) >= 0.0 { 1.0 } else { -1.0 };
+    let side = if turn >= 0.0 { 1.0 } else { -1.0 };
     let center = a + leg.perp() * (side * radius / length);
     let arc = Seg2::Arc { center, radius, start: (a - center).angle(), sweep: side * 2.0 * half };
     (arc.end().dist(b) <= 1e-9 * (radius + across)).then_some(arc)
@@ -1319,6 +1392,31 @@ mod tests {
         if clockwise { (b, c + Vec2::new(5.0, 5.0), a) } else { (a, c + Vec2::new(5.0, 5.0), b) }
     }
 
+    #[test]
+    fn covered_picks_keep_both_quarters_of_a_circle_but_no_ellipse_or_sampled_path() {
+        let (a, apex, b) = quarter(false);
+        let w = FRAC_1_SQRT_2;
+        let mut piece = hlr::Piece {
+            t: [0.0, 1.0],
+            visibility: Visibility::Hidden,
+            covered: true,
+            geometry: vec![Seg2::Conic { a, apex, b, w }, Seg2::Conic { a: b, apex: Vec2::new(-4.0, 7.0), b: Vec2::new(-4.0, 2.0), w }],
+            accuracy: CurveAccuracy::Analytic,
+        };
+        let arcs: Vec<_> = covered_segments(&piece).collect();
+        assert_eq!(arcs.len(), 2);
+        assert!(arcs[0].start().dist(a) < EPS && arcs[1].end().dist(Vec2::new(-4.0, 2.0)) < EPS);
+        for arc in arcs {
+            let Seg2::Arc { center, radius, sweep, .. } = arc else { panic!("expected an analytic arc") };
+            assert!(center.dist(Vec2::new(1.0, 2.0)) < EPS && (radius - 5.0).abs() < EPS && (sweep - FRAC_PI_2).abs() < EPS);
+        }
+        piece.geometry = vec![Seg2::Conic { a, apex, b: Vec2::new(1.0, 5.0), w }];
+        assert!(covered_segments(&piece).next().is_none());
+        piece.geometry = vec![Seg2::Line { a, b }];
+        piece.accuracy = CurveAccuracy::Sampled { max_sample_deviation_mm: 0.01 };
+        assert!(covered_segments(&piece).next().is_none());
+    }
+
     /// An uncertain piece is drawn as a visible stroke and counted; a covered piece is left out and
     /// counted; a hidden piece is drawn only when hidden lines are asked for. Tested here on the
     /// pieces' values, because no body drawn exact can leave `hlr` uncertain through commands: a
@@ -1352,6 +1450,47 @@ mod tests {
         let (a, apex, b) = quarter(false);
         assert_eq!(circular(squashed(a), squashed(apex), squashed(b), FRAC_1_SQRT_2), None);
         assert_eq!(circular(a, apex, b, 0.8), None);
+    }
+
+    /// A piece of a long, flat ellipse 6 mm across, which bows 0.01 µm off its chord (the edge where a
+    /// hole meets a wall leaning by 2.5 µm, #33502), is no arc: its weight's cosine matched the legs'
+    /// to 1e-9 but not its angle, and the arc it made had a radius past the sheet's limit. It is drawn
+    /// as its chord, which the sheet takes.
+    #[test]
+    fn a_flat_piece_of_ellipse_is_no_arc_of_a_huge_circle() {
+        let (a, apex, b) = (Vec2::new(0.0, 0.0), Vec2::new(3.0, 1e-5), Vec2::new(6.0, 0.0));
+        let w = 1.0 - 1e-10;
+        let basis = solidcraft_geom::drawing_view::NamedView::Front.basis();
+        let frame = ViewFrame::new(basis, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
+        assert_eq!(circular(a, apex, b, w), None);
+        let (path, _) = on_paper(&[Seg2::Conic { a, apex, b, w }], CurveAccuracy::Analytic, &frame, 0.01, false);
+        assert!(solidcraft_geom::paper::check_path(&path, false).is_ok(), "{path:?}");
+        let chord = frame.seg_to_paper(&Seg2::Line { a, b });
+        assert!(path.first().is_some_and(|s| s.start().dist(chord.start()) < 1e-9), "{path:?}");
+        assert!(path.last().is_some_and(|s| s.end().dist(chord.end()) < 1e-9), "{path:?}");
+    }
+
+    /// A genuine circular arc (or circular conic) whose paper centre or radius lies past the paper
+    /// scene's coordinate limit (#34580) is drawn as chords so the sheet accepts it.
+    #[test]
+    fn a_huge_radius_arc_or_circular_conic_draws_as_chords_on_paper() {
+        let basis = solidcraft_geom::drawing_view::NamedView::Front.basis();
+        let frame = ViewFrame::new(basis, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
+        let r = 200_000.0;
+        let sweep = 20.0 / r;
+        let arc = Seg2::Arc { center: Vec2::new(-r, 0.0), radius: r, start: -sweep / 2.0, sweep };
+        let (path, _) = on_paper(&[arc], CurveAccuracy::Analytic, &frame, 0.01, false);
+        assert!(solidcraft_geom::paper::check_path(&path, false).is_ok(), "{path:?}");
+        assert!(path.iter().all(|s| matches!(s, Seg2::Line { .. })), "{path:?}");
+
+        let half = sweep / 2.0;
+        let a = arc.start();
+        let b = arc.end();
+        let apex = Vec2::new(r * (1.0 / half.det_cos() - 1.0), 0.0);
+        let conic = Seg2::Conic { a, apex, b, w: half.det_cos() };
+        let (cpath, _) = on_paper(&[conic], CurveAccuracy::Analytic, &frame, 0.01, false);
+        assert!(solidcraft_geom::paper::check_path(&cpath, false).is_ok(), "{cpath:?}");
+        assert!(cpath.iter().all(|s| matches!(s, Seg2::Line { .. })), "{cpath:?}");
     }
 
     /// A circle of radius 2 seen edge-on, cut into quarters 20 degrees out of phase with the view

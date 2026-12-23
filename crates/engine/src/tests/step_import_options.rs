@@ -20,12 +20,16 @@ fn frame_file(tag: &str) -> String {
     let post = box_solid(Vec3::ZERO, Vec3::new(4.0, 30.0, 4.0)).unwrap();
     let at = |x: f64, y: f64, z: f64| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, y, z, 1.0]];
     let part = |name: &str, label: &str, body| ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
         name: name.into(),
         bodies: vec![ExportBody { name: label.into(), body, color: None }],
         children: Vec::new(),
     };
     let products = vec![
         ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: "Frame".into(),
             bodies: Vec::new(),
             children: vec![
@@ -73,6 +77,8 @@ fn a_step_body_the_file_marks_invisible_comes_in_hidden() {
     std::fs::create_dir_all(&dir).unwrap();
     let body = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
     let products = vec![ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
         name: "Part".into(),
         bodies: vec![ExportBody { name: "Hidden".into(), body: &body, color: Some([0.9, 0.3, 0.3]) }],
         children: Vec::new(),
@@ -334,6 +340,82 @@ fn a_step_file_can_be_inserted_at_a_matrix() {
     assert!(d.doc.features.is_empty() && d.doc.occurrences.is_empty());
 }
 
+/// `translate` moves the inserted file's component, after `up`, in the same command (one undo
+/// step) and with `split_to_files`; combining it with `matrix` or passing a malformed value is
+/// refused before anything is added.
+#[test]
+fn a_step_file_can_be_inserted_with_translate() {
+    let path = frame_file("translate");
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path, "translate": [100.0, -25.0, 10.0]}));
+    // The frame (0..40, 0..34, 0..20) shifted by [100, -25, 10].
+    let (lo, hi) = extent(&s);
+    assert!(near(lo, [100.0, -25.0, 10.0]) && near(hi, [140.0, 9.0, 30.0]), "{lo:?} {hi:?} {r}");
+    assert_eq!(r["transform"][3], json!([100.0, -25.0, 10.0, 1.0]), "{r}");
+    assert_eq!(s.undo.len(), 1);
+
+    // Stood up first ((0..40, -20..0, 0..34)), then translated.
+    let mut d = Session::default();
+    let r = run(&mut d, "file.insert_step", json!({"path": path, "up": "y", "translate": [10.0, 20.0, 30.0]}));
+    let (lo, hi) = extent(&d);
+    assert!(near(lo, [10.0, 0.0, 30.0]) && near(hi, [50.0, 20.0, 64.0]), "{lo:?} {hi:?} {r}");
+    assert_eq!(r["transform"][3], json!([10.0, 20.0, 30.0, 1.0]), "{r}");
+
+    // Object form `{x, y, z}` works as `component.insert_design` accepts it.
+    let mut obj = Session::default();
+    run(&mut obj, "file.insert_step", json!({"path": path, "translate": {"x": 5, "y": -3, "z": 2}}));
+    let (lo, hi) = extent(&obj);
+    assert!(near(lo, [5.0, -3.0, 2.0]) && near(hi, [45.0, 31.0, 22.0]), "{lo:?} {hi:?}");
+
+    // Explicit `null` for the other placement parameter is treated as omitted.
+    let mut m_null = Session::default();
+    run(&mut m_null, "file.insert_step", json!({"path": path, "matrix": null, "translate": [10.0, 0.0, 0.0]}));
+    let (lo, hi) = extent(&m_null);
+    assert!(near(lo, [10.0, 0.0, 0.0]) && near(hi, [50.0, 34.0, 20.0]), "{lo:?} {hi:?}");
+
+    let mut t_null = Session::default();
+    run(&mut t_null, "file.insert_step", json!({"path": path, "matrix": [1, 0, 0, 10, 0, 1, 0, 0, 0, 0, 1, 0], "translate": null}));
+    let (lo, hi) = extent(&t_null);
+    assert!(near(lo, [10.0, 0.0, 0.0]) && near(hi, [50.0, 34.0, 20.0]), "{lo:?} {hi:?}");
+
+    // `split_to_files` forwards the translation placement to `component.insert_design`.
+    let parts = std::path::Path::new(&path).parent().unwrap().join("parts");
+    let _ = std::fs::remove_dir_all(&parts);
+    std::fs::create_dir_all(&parts).unwrap();
+    let mut sp = Session::default();
+    run(
+        &mut sp,
+        "file.insert_step",
+        json!({
+            "path": path,
+            "split_to_files": true,
+            "split_folder": parts.to_string_lossy(),
+            "overwrite": true,
+            "translate": [10.0, 20.0, 30.0],
+        }),
+    );
+    let (lo, hi) = extent(&sp);
+    assert!(near(lo, [10.0, 20.0, 30.0]) && near(hi, [50.0, 54.0, 50.0]), "{lo:?} {hi:?}");
+    let _ = std::fs::remove_dir_all(&parts);
+
+    // Combining `translate` and `matrix` is refused before anything is added.
+    let mut both = Session::default();
+    let e = both
+        .execute("file.insert_step", &json!({"path": path, "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0], "translate": [10, 0, 0]}))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("give either matrix or translate, not both"), "{e}");
+    assert!(both.doc.features.is_empty() && both.doc.occurrences.is_empty());
+
+    // Malformed `translate` values are refused cleanly before anything is added.
+    for bad in [json!([1, 2]), json!("shift"), json!([1, "a", 2]), json!([1e9, 0, 0]), json!([7e8, 7e8, 7e8])] {
+        let mut s = Session::default();
+        let e = s.execute("file.insert_step", &json!({"path": path, "translate": bad})).unwrap_err().to_string();
+        assert!(e.contains("`translate` must be [x, y, z] in mm"), "{bad}: {e}");
+        assert!(s.doc.features.is_empty() && s.doc.occurrences.is_empty(), "{bad}");
+    }
+}
+
 /// Generated body labels become part names, and the saved assembly retains its components
 /// and repeated placements without needing the source file.
 #[test]
@@ -561,12 +643,16 @@ fn an_indexed_step_body_keeps_its_named_root_component() {
     let left = box_solid(Vec3::ZERO, Vec3::new(2.0, 3.0, 4.0)).unwrap();
     let right = box_solid(Vec3::new(12.0, 7.0, 5.0), Vec3::new(17.0, 13.0, 12.0)).unwrap();
     let product = |name: &str, label: &str, body| ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
         name: name.into(),
         bodies: vec![ExportBody { name: label.into(), body, color: None }],
         children: Vec::new(),
     };
     let products = [
         ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: "Container".into(),
             bodies: Vec::new(),
             children: vec![(1, solidcraft_doc::IDENTITY, "Left occurrence".into()), (2, solidcraft_doc::IDENTITY, "Right occurrence".into())],
@@ -610,4 +696,97 @@ fn an_indexed_step_body_keeps_its_named_root_component() {
         assert!(selected_components.iter().all(|node| node["name"] != "Left product"), "{command}: {selected_tree}");
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A hand-written unit box. One face has a zero-support control row at u=0.
+#[test]
+fn step_box_with_zero_support_control_row_is_closed() {
+    let mut entities = Vec::new();
+    let mut add = |body: String| {
+        entities.push(body);
+        entities.len()
+    };
+    let corners = [[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.], [0., 0., 1.], [1., 0., 1.], [1., 1., 1.], [0., 1., 1.]];
+    let mut points = Vec::new();
+    let mut vertices = Vec::new();
+    for [x, y, z] in corners {
+        let p = add(format!("CARTESIAN_POINT('',({x},{y},{z}))"));
+        points.push(p);
+        vertices.push(add(format!("VERTEX_POINT('',#{p})")));
+    }
+    let ghost = add("CARTESIAN_POINT('',(99.,99.,99.))".into());
+    let mut edges = std::collections::HashMap::new();
+    let mut faces = Vec::new();
+    for (fi, cycle) in [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]].iter().enumerate() {
+        let mut uses = Vec::new();
+        for j in 0..4 {
+            let a = cycle[j];
+            let b = cycle[(j + 1) % 4];
+            let key = (a.min(b), a.max(b));
+            let (edge, forward) = if let Some(&(edge, start)) = edges.get(&key) {
+                (edge, start == a)
+            } else {
+                let d = [corners[b][0] - corners[a][0], corners[b][1] - corners[a][1], corners[b][2] - corners[a][2]];
+                let dir = add(format!("DIRECTION('',({},{},{}))", d[0], d[1], d[2]));
+                let v = add(format!("VECTOR('',#{dir},1.)"));
+                let line = add(format!("LINE('',#{},#{v})", points[a]));
+                let e = add(format!("EDGE_CURVE('',#{},#{},#{line},.T.)", vertices[a], vertices[b]));
+                edges.insert(key, (e, a));
+                (e, true)
+            };
+            uses.push(add(format!("ORIENTED_EDGE('',*,*,#{edge},.{}.)", if forward { "T" } else { "F" })));
+        }
+        let list = |ids: &[usize]| ids.iter().map(|i| format!("#{i}")).collect::<Vec<_>>().join(",");
+        let lp = add(format!("EDGE_LOOP('',({}))", list(&uses)));
+        let bound = add(format!("FACE_OUTER_BOUND('',#{lp},.T.)"));
+        // Each square is S(u,v)=(1-u)(1-v)P0+u(1-v)P1+uvP2+(1-u)vP3.
+        let [a, b, c, d] = cycle.map(|i| points[i]);
+        let net = if fi == 1 { format!("(#{ghost},#{ghost}),(#{a},#{d}),(#{b},#{c})") } else { format!("(#{a},#{d}),(#{b},#{c})") };
+        let m = if fi == 1 { 3 } else { 2 };
+        let surf = add(format!("B_SPLINE_SURFACE_WITH_KNOTS('',1,1,({net}),.UNSPECIFIED.,.F.,.F.,.F.,({m},2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.)"));
+        faces.push(add(format!("ADVANCED_FACE('',(#{bound}),#{surf},.T.)")));
+    }
+    let refs = faces.iter().map(|i| format!("#{i}")).collect::<Vec<_>>().join(",");
+    let shell = add(format!("CLOSED_SHELL('',({refs}))"));
+    add(format!("MANIFOLD_SOLID_BREP('UnitBox',#{shell})"));
+    let data = entities.iter().enumerate().map(|(i, e)| format!("#{}={e};", i + 1)).collect::<Vec<_>>().join("\n");
+    let text = format!("ISO-10303-21;HEADER;FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));ENDSEC;DATA;{data}ENDSEC;END-ISO-10303-21;");
+    let dir = std::env::temp_dir().join(format!("solidcraft-zero-support-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("box.step");
+    let imported = solidcraft_kernel::step_import(&text).unwrap();
+    assert!(imported.warnings.is_empty(), "{:?}", imported.warnings);
+    assert_eq!(imported.bodies.len(), 1);
+    assert!(imported.bodies[0].closed);
+    assert_eq!(imported.bodies[0].file_faces, 6);
+    std::fs::write(&path, text).unwrap();
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path":path.to_string_lossy()}));
+    assert_eq!(r["created_bodies"].as_array().unwrap().len(), 1, "{r}");
+    assert!((total_volume(&mut s) - 1.).abs() < 1e-10);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// `ring-torus-step-0.67.1.sc` was saved by SolidCraft 0.67.1 from a STEP import of a complete ring
+/// torus (major radius 7 mm, minor radius 2 mm: the face is a surface of revolution of a closed
+/// rational spline profile whose knots start at 10, not 0). That release already brought the ring
+/// in closed, and this build's exchange result number is higher than the one the file was saved
+/// with, so the import is evaluated again on open. It must come out closed with volume
+/// 2 pi^2 R r^2 = 2 pi^2 * 7 * 4 (Pappus: the profile circle's area pi r^2 times the path 2 pi R),
+/// the same body the file kept, so the open has nothing to say about it.
+#[test]
+fn a_ring_torus_step_import_saved_by_0_67_1_opens_closed_with_nothing_to_say() {
+    use std::f64::consts::PI;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/ring-torus-step-0.67.1.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.is_empty(), "the rebuilt ring matches the saved one: {said}");
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    let bodies = measured["bodies"].as_array().unwrap();
+    assert_eq!(bodies.len(), 1, "{measured}");
+    assert_eq!(bodies[0]["closed"], json!(true), "{measured}");
+    let want = 2.0 * PI * PI * 7.0 * 4.0;
+    let got = measured["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((got - want).abs() < 1e-6, "{got} against {want}");
 }

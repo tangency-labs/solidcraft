@@ -1182,6 +1182,16 @@ impl OffsetBrep<Handle> for EdgeBrep<'_> {
         eu2::is_tangent_sector(k, self.brep_mut(arena), u, tol_deg, false, true)
     }
 
+    fn edgeuse_is_coincident_tangent_sector(
+        &mut self,
+        k: &Kernel,
+        u: Handle,
+        tol_deg: f64,
+    ) -> Result<bool> {
+        let (arena, u) = u.edgeuse()?;
+        eu2::is_tangent_sector(k, self.brep_mut(arena), u, tol_deg, true, true)
+    }
+
     fn edgeuse_is_convex_radial_sector(
         &mut self,
         k: &Kernel,
@@ -1457,12 +1467,29 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         self.inner.operation() == OffsetOperation::LocalOperation
     }
 
+    fn moves_face_surface(&self, face: Handle) -> bool {
+        match face.object {
+            Object::Topology(Arena::Original, EntityRef::Face(f)) => {
+                self.inner.moved_faces.contains(&f)
+            }
+            _ => false,
+        }
+    }
+
     fn refines_thread_corners(&self) -> bool {
         self.inner.has_thread_reach()
     }
 
     fn refines_rounded_thread_corners(&self) -> bool {
         self.inner.refined_rounded_thread_corners()
+    }
+
+    fn exact_blunt_ends(&self) -> bool {
+        self.inner.exact_blunt_ends()
+    }
+
+    fn note_blunt_end(&mut self) {
+        self.inner.note_blunt_end();
     }
 
     fn keeps_edge(&self, original: Handle) -> bool {
@@ -1771,7 +1798,10 @@ struct MateAhead<'a> {
 /// not made yet is made on the worker for its mate only ([`super::p1::extension_of`]), and
 /// the faces' surfaces are only read. Pairs of one face, faces whose extension is their
 /// own surface (whose mate solves on the face's own cache), faces met again and a
-/// thread's offsets are left to their mates. `offset_key_of` names
+/// thread's offsets are left to their mates. A kept edge's pair is not worked out at all
+/// ([`OffsetExecutive::keeps_edgeuse`]): its mate keeps the faces' own curves and
+/// intersects nothing (#27064: a hole wall moved in a body of earlier threads mated 2 of
+/// up to 174 pairs, and the other 168 intersections were made for nothing). `offset_key_of` names
 /// the offset faces as the mates' executive does.
 ///
 /// # Errors
@@ -1786,10 +1816,7 @@ pub(super) fn work_out_mates_ahead(
 ) -> Result<()> {
     executive.mate_ssis_ahead.clear();
     // (a thread's supports are extended and marched otherwise: left to their mates)
-    if !executive.extend_convex_edges()
-        || executive.has_thread_reach()
-        || solidcore_kernel::works_alone(kernel)
-    {
+    if !executive.extend_convex_edges() || executive.has_thread_reach() {
         return Ok(());
     }
     let tangency = executive.geometry_creator().tangency_tol_radians();
@@ -1800,6 +1827,11 @@ pub(super) fn work_out_mates_ahead(
         let mut seen = BTreeSet::new();
         let mut mates = Vec::new();
         for &(edgeuse, radial) in pairs {
+            // (a kept edge's mate returns before it intersects: `EdgeuseOffset` in
+            // offset_geometry_creation.rs; every use of a kept edge is kept)
+            if exec.keeps_edgeuse(edgeuse) {
+                continue;
+            }
             let (Some(off1), Some(off2)) =
                 (exec.offset_edgeuse(edgeuse), exec.offset_edgeuse(radial))
             else {
@@ -1839,6 +1871,12 @@ pub(super) fn work_out_mates_ahead(
             }
         }
         if mates.len() < 2 {
+            return Ok(());
+        }
+        // counted as listed, before the machine decides whether a worker takes them, so the
+        // count is the offset's on any machine (the work counters do not follow the load)
+        kernel.work_counters.add_mates_worked_ahead(mates.len());
+        if solidcore_kernel::works_alone(kernel) {
             return Ok(());
         }
         let Some(made) = solidcore_kernel::work_out_beside(kernel, mates.len(), |wk, i| {
@@ -2448,6 +2486,141 @@ mod tests {
                     assert!(t.length() < 1.0, "{case}");
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mated_collapsed_rail_ends_and_span_resolve_marked_corner() -> Result<()> {
+        use crate::curve::line::Line;
+        use crate::geom::solution_array::SolutionArray;
+        use crate::offset::offset_geometry_creation::{CollapsedAcross, OffsetBrep};
+
+        let mut k = Kernel::default();
+        let mut original = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0)?;
+        let mut offset = create_box(&mut k, Point3::new(1.0, 1.0, 1.0), 8.0, 8.0, 8.0)?;
+
+        // Pick an edge of `original` and its corresponding edge of `offset`.
+        let orig_edge = crate::topology::brep::p1::edges(&original, None)?[0];
+        let orig_eus = edge::edgeuses(&original, orig_edge, None, None)?;
+        let across_eu = orig_eus[0];
+        let across_mate = eu::mate(&original, across_eu)?.unwrap();
+        let across_v0 = edge::vertex(&original, orig_edge)?.unwrap();
+        let across_v1 = edge::other_vertex(&original, orig_edge, Some(across_v0))?.unwrap();
+        let p0 = original.vertex(across_v0)?.point;
+        let p1 = original.vertex(across_v1)?.point;
+
+        // Pick an original vertex distinct from `across_v0` and `across_v1`.
+        let base_v = crate::topology::brep::p1::vertices(&original, None)?
+            .into_iter()
+            .find(|&v| v != across_v0 && v != across_v1)
+            .unwrap();
+        let base_pt = original.vertex(base_v)?.point;
+        let expected_span = base_pt.distance(p0).min(base_pt.distance(p1));
+
+        // Pick an offset edge and build a 3D line passing through ONLY its start vertex `ov0`.
+        let off_edge = crate::topology::brep::p1::edges(&offset, None)?[0];
+        let off_eu = edge::edgeuses(&offset, off_edge, None, None)?[0];
+        let ov0 = edge::vertex(&offset, off_edge)?.unwrap();
+        let ov1 = edge::other_vertex(&offset, off_edge, Some(ov0))?.unwrap();
+        let op0 = offset.vertex(ov0)?.point;
+        let op1 = offset.vertex(ov1)?.point;
+        // Direction perpendicular to `(op1 - op0)` so only `op0` lies on the line.
+        let edge_dir = (op1 - op0).unitize()?;
+        let perp = if edge_dir.x.abs() < 0.9 {
+            Vec3::X
+        } else {
+            Vec3::Y
+        };
+        let line_dir = edge_dir.cross(perp).unitize()?;
+        let curve = Curve::from(Line::from_points(
+            op0 - line_dir * 5.0,
+            op0 + line_dir * 5.0,
+            3,
+        ));
+
+        let mut records = NotifyRecords::new();
+        let mut attributes = AttributeStore::default();
+        let marked_set: BTreeSet<EdgeuseId> = [across_eu, across_mate].into_iter().collect();
+        let empty_set: BTreeSet<EdgeuseId> = BTreeSet::new();
+
+        let creator = OffsetGeometryCreation::new(1.5, 1e-5);
+        let across_h = Handle::topology(Arena::Original, EntityRef::Edgeuse(across_eu));
+        let off_across_h = Handle::topology(Arena::Offset, EntityRef::Edgeuse(off_eu));
+        let base_v_h = Handle::topology(Arena::Original, EntityRef::Vertex(base_v));
+
+        // Unmarked `across`: must yield zero solutions; span must match exact nearer distance.
+        {
+            let mut backend = EdgeBrep {
+                kernel: &k,
+                original: &mut original,
+                offset: &mut offset,
+                curves: Vec::new(),
+                surfaces: Vec::new(),
+                records: &mut records,
+                attributes: &mut attributes,
+                context: None,
+                original_key_of: &dummy_key,
+                offset_key_of: &dummy_key,
+                marks: MarkSource::Set(&empty_set),
+            };
+            let curve_h = backend.insert_curve(curve.clone()).unwrap();
+            let span = OffsetGeometryCreation::collapsed_across_span(&backend, base_v_h, across_h)?;
+            assert!((span - expected_span).abs() <= 1e-12);
+            let mut sols = SolutionArray::with_capacity(4);
+            let entry = CollapsedAcross {
+                across: across_h,
+                off_across: off_across_h,
+                span,
+            };
+            creator.mated_collapsed_rail_ends(
+                &k,
+                &mut backend,
+                curve_h,
+                MarkType::Mark,
+                &[entry],
+                &mut sols,
+            )?;
+            assert!(sols.is_empty(), "unmarked rail must not be used");
+        }
+
+        // Marked `across` (passed twice to test deduplication): must return exactly `op0`.
+        {
+            let mut backend = EdgeBrep {
+                kernel: &k,
+                original: &mut original,
+                offset: &mut offset,
+                curves: Vec::new(),
+                surfaces: Vec::new(),
+                records: &mut records,
+                attributes: &mut attributes,
+                context: None,
+                original_key_of: &dummy_key,
+                offset_key_of: &dummy_key,
+                marks: MarkSource::Set(&marked_set),
+            };
+            let curve_h = backend.insert_curve(curve.clone()).unwrap();
+            let mut sols = SolutionArray::with_capacity(4);
+            let entry = CollapsedAcross {
+                across: across_h,
+                off_across: off_across_h,
+                span: expected_span,
+            };
+            creator.mated_collapsed_rail_ends(
+                &k,
+                &mut backend,
+                curve_h,
+                MarkType::Mark,
+                &[entry, entry],
+                &mut sols,
+            )?;
+            assert_eq!(sols.len(), 1, "expected deduplicated single corner match");
+            let t = sols.get(0).unwrap().start.param(0)?;
+            let found_pt = curve.evaluate_point(&k, t)?;
+            assert!(
+                found_pt.distance(op0) <= 1e-9,
+                "expected {op0:?}, got {found_pt:?}"
+            );
         }
         Ok(())
     }

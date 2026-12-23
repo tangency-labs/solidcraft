@@ -167,6 +167,26 @@ fn a_shell_that_opens_no_face_seals_its_void() {
     }
 }
 
+/// #29727: a cone from R2 down to R1, 3 mm tall, with a variable round (0.14 to 0.28 mm) on its
+/// top rim, shelled 0.12 mm with no face opened. The shell came back as the solid it started from
+/// (21.96 mm³) with no error. The kernel does not build this hollow yet, so the shell is refused
+/// and the solid stays. When it builds, expect two shells and between 4 and 5.46 mm³: the outside
+/// is about 45.5 mm² (base 4π, top under π, side 3π√10) and the wall 0.12 mm.
+#[test]
+fn a_closed_shell_of_a_cone_with_a_variable_rim_round_is_never_the_solid_unchanged() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cone", json!({"radius": 2, "top_radius": 1, "height": 3, "base": [0, 0, 0], "body_name": "Part"}));
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": [[0, -1, 3]], "radius": 0.14, "type": "variable", "radius2": 0.14, "start": [1, 0, 3], "mid": [[0.5, 0.28]]}),
+    );
+    let solid = volume(&s);
+    let error = s.execute("solid.shell", &json!({"faces": [], "thickness": 0.12, "body": "Part"})).unwrap_err().to_string();
+    assert!(error.contains("cavity"), "{error}");
+    assert_eq!(volume(&s), solid, "the solid stays as it was");
+}
+
 /// #17158: a box with a round pocket cut into its top through two of its sides, and the two
 /// edges where the pocket's wall meets those sides rounded, so each round is tangent to the
 /// pocket's wall. An outside shell moves the round and the wall out together: they stay
@@ -449,6 +469,87 @@ fn cut_into_shelled_spline_extrusion_void() {
     assert!(state.bodies[0].body.validity().is_empty(), "{:?}", state.bodies[0].body.validity());
 }
 
+/// Refs #2178: removing the top after a negative-taper extrusion used to lose the face pick.
+/// The comment's reduced recipe keeps the reported 12 mm wall and off-centre top pick.
+#[test]
+fn shell_after_negative_taper_keeps_the_top_face_pick() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Sketch1"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [90, 0], [90, 110], [0, 110]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Sketch1", "distance": 50, "taper": "-20 deg"}));
+    run(
+        &mut s,
+        "solid.shell",
+        json!({"faces": [[44.98294169942642, 56.071878467707336, 49.99999999999997]], "tangent_chain": true, "thickness": "12 mm"}),
+    );
+    sound(&s);
+
+    // At height z, the outside rectangle is (90 - 2kz) × (110 - 2kz), k = tan(20°).
+    // An inward normal offset t moves each sloping wall horizontally by t/cos(20°).
+    // The cavity begins at z = t and reaches the open top at z = 50. Integrate the
+    // two quadratic cross-sections, then subtract the cavity from the outside.
+    let angle = 20.0_f64.to_radians();
+    let k = cad_geom::det::tan(angle);
+    let inset = 12.0 / cad_geom::det::cos(angle);
+    let integral = |a: f64, b: f64, z: f64| a * b * z - k * (a + b) * z * z + 4.0 * k * k * (z * z * z) / 3.0;
+    let cavity = integral(90.0 - 2.0 * inset, 110.0 - 2.0 * inset, 50.0) - integral(90.0 - 2.0 * inset, 110.0 - 2.0 * inset, 12.0);
+    let want = integral(90.0, 110.0, 50.0) - cavity;
+    let got = volume(&s);
+    assert!((got - want).abs() < 1e-6 * want, "shell volume {got}, want {want}");
+}
+
+/// Refs #18574: the step between touching pads must survive a closed shell.
+#[test]
+fn closed_shell_keeps_touching_pads_of_different_heights_solid() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 25, "corner": [-30, -20, 0], "body_name": "Part"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 4.8, "width": 4.8, "height": 4.8, "corner": [-2.4, -2.4, 25], "operation": "join", "targets": ["Part"]}),
+    );
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 4.8, "width": 4.8, "height": 5.8, "corner": [-2.4, 2.4, 25], "operation": "join", "targets": ["Part"]}),
+    );
+    run(&mut s, "solid.shell", json!({"faces": [], "thickness": 3, "body": "Part"}));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.bodies[0].body;
+    // A closed shell has the outer boundary and a separate inner cavity boundary.
+    assert_eq!(body.shell_count(), 2);
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    // Both pads are narrower than twice the wall, so they remain solid. Only
+    // the block contributes a cavity: (60-6) × (40-6) × (25-6).
+    let want = 60.0 * 40.0 * 25.0 + 4.8 * 4.8 * (4.8 + 5.8) - 54.0 * 34.0 * 19.0;
+    let got = volume(&s);
+    assert!((got - want).abs() < 1e-6, "volume {got}, expected {want}");
+}
+
+/// Refs #5412: deleting a thin shell must allow a thicker shell on the same prism.
+#[test]
+fn triangle_shell_can_be_deleted_and_reapplied_thicker() {
+    let mut s = crate::session();
+    let root3 = 1.7320508075688772_f64;
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0.0, 0.0], [20.0, 0.0], [10.0, 10.0 * root3]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "10 mm"}));
+    run(&mut s, "solid.shell", json!({"faces": [[10.0, 5.0, 10.0]], "thickness": "0.5 mm", "name": "FirstShell"}));
+    sound(&s);
+    run(&mut s, "timeline.delete", json!({"feature": "FirstShell"}));
+    run(&mut s, "solid.shell", json!({"faces": [[10.0, 5.0, 10.0]], "thickness": "2 mm"}));
+    sound(&s);
+    // An inward offset t shortens each side by 2 sqrt(3) t; the floor is t thick.
+    let inner_side = 20.0 - 4.0 * root3;
+    let want = 1000.0 * root3 - root3 / 4.0 * inner_side * inner_side * 8.0;
+    assert!((volume(&s) - want).abs() < 1e-6 * want);
+}
+
 /// Refs #9722: shell the attached design's two cylinders joined by a conical loft.
 /// The recreated attachment uses a 6.35 mm gap (the original prose says 12.7).
 #[test]
@@ -504,5 +605,158 @@ fn revolved_spline_shell_distinguishes_wall_pole_from_cap() {
             body.classify_point(cad_values::Vec3::new(22.0, 20.0, 0.0)).unwrap(),
             if opens_wall { solidcraft_kernel::PointClass::Outside } else { solidcraft_kernel::PointClass::Inside }
         );
+    }
+}
+
+/// #32524: a block 40 × 40 × 20 (23000 less its cavity) with a closed cavity in it. The Shell
+/// took the outer shell's inset and the cavity's together and left the cavity's own walls out,
+/// so the cavity came back full of material. The body is shelled shell by shell now: the block's
+/// own shell, a skin of the wall's thickness round the cavity as far as the block reaches, and
+/// the cavity empty.
+///
+/// Box cavity 30 × 30 × 10 with 5 mm round it (cavity 9000):
+/// - wall 1, closed: outer wall 32000 − 38 · 38 · 18 = 6008, skin 32 · 32 · 12 − 9000 = 3288,
+///   together 9296;
+/// - wall 1, top open: outer wall 32000 − 38 · 38 · 19 = 4564, with the skin 7852;
+/// - wall 3, top open: the skin (36 × 36 × 16 from z 2 to 18) and the wall (hollow 34 × 34 from
+///   z 3 to 20) run into each other; only the layer z 18 to 20 of the hollow is farther than
+///   3 mm from every face that stays: 23000 − 34 · 34 · 2 = 20688.
+///
+/// Ball cavity R 3 at the block's middle, wall 1, top open: outer wall 4564 and a skin
+/// 4π/3 · (4³ − 3³) = 154.98524…, 4718.98524….
+#[test]
+fn shell_keeps_a_closed_cavity_of_the_body_empty() {
+    // Each disconnected material region becomes a valid body; cavity voids stay empty.
+    let valid = |s: &Session| {
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        let st = s.model.state();
+        for body in &st.bodies {
+            assert!(body.body.validity().is_empty(), "{:?}", body.body.validity());
+            assert_eq!(body.body.material_region_count(), 1);
+        }
+    };
+    let block = |s: &mut Session| {
+        run(s, "solid.box", json!({"corner": [-20, -20, 0], "length": 40, "width": 40, "height": 20, "operation": "new", "body_name": "Part"}))
+    };
+    let top = json!([[0, 0, 20]]);
+    for (wall, faces, want) in [(1.0, json!([]), 9296.0), (1.0, top.clone(), 7852.0), (3.0, top.clone(), 20688.0)] {
+        let mut s = crate::session();
+        block(&mut s);
+        run(&mut s, "solid.box", json!({"corner": [-15, -15, 5], "length": 30, "width": 30, "height": 10, "operation": "cut", "targets": ["Part"]}));
+        run(&mut s, "solid.shell", json!({"faces": faces, "thickness": wall}));
+        valid(&s);
+        assert_eq!(s.model.state().bodies.len(), if wall < 3.0 { 2 } else { 1 });
+        let got = volume(&s);
+        assert!((got - want).abs() < 1e-6 * want, "wall {wall}, open {faces}: shell volume {got}, want {want}");
+        // The middle of the old cavity is empty.
+        let state = s.model.state();
+        let body = &state.bodies[0].body;
+        assert_eq!(body.classify_point(cad_values::Vec3::new(0.0, 0.0, 10.0)).unwrap(), solidcraft_kernel::PointClass::Outside, "wall {wall}");
+    }
+    // Two cavities 1 mm apart, each 14.5 × 30 × 10, and a wall of 1.5 with no face open: the
+    // skin of each reaches 0.5 mm into the other, and both stay empty. Outer wall
+    // 32000 − 37 · 37 · 17 = 8727; the two skins together fill 33 × 33 × 13 = 14157 less the
+    // cavities' 8700, 5457, clear of the wall: 14184.
+    let mut s = crate::session();
+    block(&mut s);
+    for x in [-15.0, 0.5] {
+        run(&mut s, "solid.box", json!({"corner": [x, -15, 5], "length": 14.5, "width": 30, "height": 10, "operation": "cut", "targets": ["Part"]}));
+    }
+    run(&mut s, "solid.shell", json!({"faces": [], "thickness": 1.5}));
+    valid(&s);
+    let got = volume(&s);
+    assert!((got - 14184.0).abs() < 1e-6 * 14184.0, "two cavities: shell volume {got}, want 14184");
+    for (x, want) in [
+        (-0.75, solidcraft_kernel::PointClass::Outside),
+        (-8.0, solidcraft_kernel::PointClass::Outside),
+        (0.75, solidcraft_kernel::PointClass::Outside),
+        (8.0, solidcraft_kernel::PointClass::Outside),
+        (0.0, solidcraft_kernel::PointClass::Inside),
+    ] {
+        let state = s.model.state();
+        let class = if state
+            .bodies
+            .iter()
+            .any(|b| b.body.classify_point(cad_values::Vec3::new(x, 0.0, 10.0)).unwrap() == solidcraft_kernel::PointClass::Inside)
+        {
+            solidcraft_kernel::PointClass::Inside
+        } else {
+            solidcraft_kernel::PointClass::Outside
+        };
+        assert_eq!(class, want, "x {x}");
+    }
+
+    let mut s = crate::session();
+    block(&mut s);
+    run(&mut s, "solid.sphere", json!({"center": [0, 0, 10], "radius": 3, "operation": "cut", "targets": ["Part"]}));
+    run(&mut s, "solid.shell", json!({"faces": top, "thickness": 1}));
+    valid(&s);
+    let want = 4564.0 + 4.0 * std::f64::consts::PI / 3.0 * (64.0 - 27.0);
+    let got = volume(&s);
+    assert!((got - want).abs() < 1e-6 * want, "ball cavity: shell volume {got}, want {want}");
+}
+
+/// `shell-cavity-0.64.0.sc` was saved by the SolidCraft 0.64.0 release CLI: the 40 × 40 × 20
+/// block with the 30 × 30 × 10 cavity, shelled 1 mm with no face open, when the shell filled the
+/// cavity (#32524): 18296 mm³. Opened now, the rebuild says the part came out differently and
+/// keeps it as saved; Undo shows it rebuilt, the cavity empty, 9296 mm³.
+#[test]
+fn a_shell_over_a_cavity_saved_by_0_64_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-cavity-0.64.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let near = |got: f64, want: f64| (got - want).abs() < 1e-6 * want;
+    let saved = volume(&opened);
+    assert!(near(saved, 18296.0), "shown as 0.64.0 saved it at first: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Part came out differently"), "{said}");
+    assert_eq!(opened.model.state().bodies.len(), 1, "only the saved whole remains");
+    let kept = volume(&opened);
+    assert!(near(kept, 18296.0), "kept as saved: {kept}");
+    run(&mut opened, "edit.undo", json!({}));
+    assert_eq!(opened.model.state().bodies.len(), 2, "outer wall and disconnected cavity skin");
+    let rebuilt = volume(&opened);
+    assert!(near(rebuilt, 9296.0), "{rebuilt}");
+}
+
+/// #32234: a 60 m × 40 m × 25 m block with every edge rounded at 5 m, hollowed to 3 m walls with
+/// no face open. With its corner at the origin or 10 mm from it, the shell was refused ("Control
+/// Net doubles back on itself"): the pole of the cavity's corner patch, one point, was noise of
+/// 7e-12 the check read as the patch folding. It built 1000 mm out.
+///
+/// The volume by hand: a block a × b × c with every edge and corner rounded at r holds
+/// ABC + 2r(AB + BC + CA) + πr²(A + B + C) + 4πr³/3 with A = a − 2r, B = b − 2r, C = c − 2r. The
+/// outside is that at r = 5000, the cavity that of 54000 × 34000 × 19000 at r = 2000:
+/// 16200000000000 + 2151000000000π.
+#[test]
+fn shell_rounded_block_at_the_origin_with_a_noisy_corner_pole() {
+    let want = 16_200_000_000_000.0 + 2_151_000_000_000.0 * std::f64::consts::PI;
+    for o in [0.0, 10.0, 1000.0] {
+        let at = |x: f64, y: f64, z: f64| [x + o, y + o, z + o];
+        let mut edges = Vec::new();
+        for (y, z) in [(0.0, 0.0), (0.0, 25000.0), (40000.0, 0.0), (40000.0, 25000.0)] {
+            edges.push(at(30000.0, y, z));
+        }
+        for (x, z) in [(0.0, 0.0), (0.0, 25000.0), (60000.0, 0.0), (60000.0, 25000.0)] {
+            edges.push(at(x, 20000.0, z));
+        }
+        for (x, y) in [(0.0, 0.0), (0.0, 40000.0), (60000.0, 0.0), (60000.0, 40000.0)] {
+            edges.push(at(x, y, 12500.0));
+        }
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 60000.0, "width": 40000.0, "height": 25000.0, "corner": at(0.0, 0.0, 0.0)}));
+        run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 5000.0}));
+        run(&mut s, "solid.shell", json!({"faces": [], "thickness": 3000.0}));
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "corner at {o}: {errors:?}");
+        let st = s.model.state();
+        assert_eq!(st.bodies.len(), 1, "corner at {o}: one body");
+        let body = &st.bodies[0].body;
+        assert_eq!(body.shell_count(), 2, "corner at {o}: the outside and the cavity");
+        assert!(body.validity().is_empty(), "corner at {o}: {:?}", body.validity());
+        let got = volume(&s);
+        assert!((got - want).abs() < 1e-9 * want, "corner at {o}: shell volume {got}, want {want}");
     }
 }

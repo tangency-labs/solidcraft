@@ -43,21 +43,23 @@ use solidcore::topology::brep::p3::{
     brep_copy, delete_face, merge_brep, notify_serial, orient_trimmed_surfaces, topology_ref,
     with_kernel_callbacks, DeleteFaceOptions,
 };
-use solidcore::topology::brep::p4::stitch_faces;
+use solidcore::topology::brep::p4::{stitch_faces, stitch_faces_at_requested_tolerance};
 use solidcore::topology::brep::p5::{
     find_and_set_infinite_region, remove_topological_edges_and_vertices,
+    remove_topological_joins_between_curves,
 };
 use solidcore::topology::brep::validation::{validate_and_update_tolerances, CheckLevel};
 use solidcore::topology::edgeuse::p1::edge_is_lamina;
 use solidcore::topology::face::p2::{self as face_p2, face_side_regions};
 use solidcore::topology::topology_traverser::Marks;
-use solidcore::topology::{edge, Brep, EdgeId, FaceId, FaceuseId, RegionId};
+use solidcore::topology::{edge, Brep, EdgeId, FaceId, FaceuseId, RegionId, VertexId};
 
 use crate::body::{finish, finish_under, Body, Contract, Expect, Proof};
 use crate::error::status;
+use crate::history::{self, History, Made};
 use crate::order::{self, Order};
 use crate::pick::{self, Miss};
-use crate::session::{run_on, run_taking};
+use crate::session::{run_on, run_taking, with_body};
 use crate::{Error, Result};
 
 type Out<T> = std::result::Result<T, Error>;
@@ -76,7 +78,15 @@ type Out<T> = std::result::Result<T, Error>;
 // The body is consumed: its B-rep is taken out under the kernel's lock.
 #[allow(clippy::needless_pass_by_value)]
 pub fn stitch(body: Body, tolerance: f64) -> Result<(Body, bool)> {
-    stitch_with(body, tolerance, true)
+    stitch_with(body, tolerance, true, false)
+}
+
+/// Sew a body with the requested tolerance as a hard pairing distance.
+///
+/// # Errors
+/// Those of [`stitch`].
+pub fn stitch_at_requested_tolerance(body: Body, tolerance: f64) -> Result<(Body, bool)> {
+    stitch_with(body, tolerance, true, true)
 }
 
 /// [`stitch`] without raising the body's tolerance to cover the widest sewn item
@@ -87,12 +97,13 @@ pub fn stitch(body: Body, tolerance: f64) -> Result<(Body, bool)> {
 /// Those of [`stitch`].
 #[allow(clippy::needless_pass_by_value)]
 pub fn stitch_uncovered(body: Body, tolerance: f64) -> Result<(Body, bool)> {
-    stitch_with(body, tolerance, false)
+    stitch_with(body, tolerance, false, false)
 }
 
 /// [`stitch`], raising the body's tolerance over its widest item when `cover`.
+/// Explicit Sew (`requested`) uses the gap limit rather than entity uncertainty in both passes.
 #[allow(clippy::needless_pass_by_value)]
-fn stitch_with(body: Body, tolerance: f64, cover: bool) -> Result<(Body, bool)> {
+fn stitch_with(body: Body, tolerance: f64, cover: bool, requested: bool) -> Result<(Body, bool)> {
     if !positive(tolerance) {
         return Err(Error::Argument);
     }
@@ -103,12 +114,17 @@ fn stitch_with(body: Body, tolerance: f64, cover: bool) -> Result<(Body, bool)> 
     }
     run_taking("SmBrep::StitchFaces", &[("body", &body)], |k| {
         let mut b = std::mem::replace(&mut *body.lock(), Brep::new());
-        let mut lamina = match stitch_faces(k, &mut b, tolerance, None, false) {
+        let outcome = if requested {
+            stitch_faces_at_requested_tolerance(k, &mut b, tolerance, false)
+        } else {
+            stitch_faces(k, &mut b, tolerance, None, false)
+        };
+        let mut lamina = match outcome {
             Ok(o) => o.lamina_edges,
             Err(e) => return Ok(Err(status(e))),
         };
         if lamina != 0 {
-            b = match close_onto_shared_edges(k, b, tolerance, &mut lamina)? {
+            b = match close_onto_shared_edges(k, b, tolerance, &mut lamina, requested)? {
                 Ok(b) => b,
                 Err(e) => return Ok(Err(e)),
             };
@@ -372,12 +388,18 @@ fn close_onto_shared_edges(
     b: Brep,
     tolerance: f64,
     lamina: &mut u32,
+    requested: bool,
 ) -> solidcore::Result<Out<Brep>> {
     let mut c = brep_copy(k, &b)?;
     let sides = material_sides(&c)?;
     let partitions = faces_between_material(&c)?;
     let spines = spine_edges(&c)?;
-    let outcome = match stitch_faces(k, &mut c, tolerance, None, true) {
+    let stitched = if requested {
+        stitch_faces_at_requested_tolerance(k, &mut c, tolerance, true)
+    } else {
+        stitch_faces(k, &mut c, tolerance, None, true)
+    };
+    let outcome = match stitched {
         Ok(o) => o,
         Err(e) => return Ok(Err(status(e))),
     };
@@ -579,6 +601,118 @@ pub fn merge_faces_with(
     )?
 }
 
+/// Most vertices one [`join_edges_at`] takes.
+pub const MAX_JOINS: usize = 4096;
+
+/// A copy of `body` with the two edges at each record vertex `vertices` names (`order`: the
+/// record's) joined into one edge and the vertex taken out, with the result's history in its
+/// record order: each face the one it was, a joined edge from both edges. Every other face,
+/// edge and vertex stays as it is, and so does `body`.
+///
+/// What joins (the kernel's `remove_topological_joins_between_curves`, upstream's
+/// `IsTopologicalVertex` and `RemoveTopologicalEdgesAndVertices` on those vertices alone, but
+/// for the test that two curved edges meet at one parameter of their curves):
+/// - only those two edges meet at the vertex, and it marks no pole or seam;
+/// - they leave it in one direction, to the kernel's angle tolerance (`tol::ANG_TOL_DEG`);
+/// - two straight edges lie in one line; two edges that are not both straight are pieces of
+///   one curve, split at a point or sewn from two sheets with each curve held its own way (two
+///   pieces of one arc): at any parameters they must agree to second order there, to within
+///   the joined edge's tolerance over the shorter edge, so a line running tangent into an arc
+///   stays two edges;
+/// - each is the vertex of exactly two edges (a vertex that only marks a point on a face, a
+///   vertex loop, is none);
+/// - joining them grows no tolerance, nor does writing the result out (its history's export
+///   builds the UV trims a use lacks, as [`Body::to_record`] does, which may raise an edge):
+///   every edge and vertex keeps its tolerance.
+///
+/// For an application that sews a face along part of a longer edge: Surface Extend's side
+/// lengthened along part of the edge of the face next to it (tangency-labs/solidcraft#30988)
+/// joins that face's two edges where the side used to end, before the side is sewn to it again.
+///
+/// # Errors
+/// [`Error::Argument`] for no vertices, more than [`MAX_JOINS`] or an index past the vertices;
+/// [`Error::Unsupported`] where a vertex is not joined (any of the above does not hold); the
+/// kernel's.
+pub fn join_edges_at(body: &Body, order: &Order, vertices: &[usize]) -> Result<(Body, History)> {
+    if vertices.is_empty() || vertices.len() > MAX_JOINS {
+        return Err(Error::Argument);
+    }
+    let (result, mapped) = body.copy_with_order(order)?;
+    let mut picked: Vec<VertexId> = Vec::with_capacity(vertices.len());
+    for &i in vertices {
+        let v = order::vertex(&mapped, i)?;
+        if !picked.contains(&v) {
+            picked.push(v);
+        }
+    }
+    let before = with_body("join_edges_at", &result, |_, b| Ok(Some(tolerances(b))))?;
+    let history = history::recorded(&result, &mapped, Made::Plain, || {
+        let joined = with_body("join_edges_at", &result, |k, b| joined_at(k, b, &picked))?;
+        if joined {
+            Ok(())
+        } else {
+            Err(Error::Unsupported(
+                "joining two edges at a vertex where they turn, or where more than two edges meet",
+            ))
+        }
+    })?;
+    // the history's export builds the UV trims a use lacks, which may raise its edge: checked
+    // after it, on every edge and vertex the join kept
+    let widened = with_body("join_edges_at", &result, |_, b| {
+        Ok(before.as_ref().is_some_and(|before| widened(b, before)))
+    })?;
+    if widened {
+        return Err(Error::Unsupported(
+            "joining edges of a body whose written-out result widens an edge or a vertex",
+        ));
+    }
+    Ok((result, history))
+}
+
+/// [`join_edges_at`]'s edit: the edges at each of `vertices` joined; whether every one was.
+/// Each must be the vertex of exactly two edges, and each join takes one edge out: a vertex
+/// that only marks a point on a face (a vertex loop), which the kernel's join deletes with its
+/// loop, is no join.
+fn joined_at(k: &mut Kernel, b: &mut Brep, vertices: &[VertexId]) -> solidcore::Result<bool> {
+    b.refresh_cached_topology();
+    for &v in vertices {
+        if solidcore::topology::vertex::edges(b, v, None)?.len() != 2 {
+            return Ok(false);
+        }
+    }
+    let edges = b.edge_list().len();
+    remove_topological_joins_between_curves(k, b, vertices)?;
+    b.refresh_cached_topology();
+    Ok(vertices.iter().all(|&v| b.vertex(v).is_err())
+        && b.edge_list().len() + vertices.len() == edges)
+}
+
+/// The tolerances of a B-rep's edges and vertices, by id.
+struct Tolerances {
+    edges: Vec<(EdgeId, f64)>,
+    vertices: Vec<(VertexId, f64)>,
+}
+
+/// The tolerances of `b`'s edges and vertices.
+fn tolerances(b: &Brep) -> Tolerances {
+    Tolerances {
+        edges: b.edges().iter().map(|(e, r)| (e, r.tolerance)).collect(),
+        vertices: b.vertices().iter().map(|(v, r)| (v, r.tolerance)).collect(),
+    }
+}
+
+/// Whether an edge or vertex of `b` that `before` holds has a larger tolerance now.
+fn widened(b: &Brep, before: &Tolerances) -> bool {
+    before
+        .edges
+        .iter()
+        .any(|&(e, t)| b.edge(e).is_ok_and(|r| r.tolerance > t))
+        || before
+            .vertices
+            .iter()
+            .any(|&(v, t)| b.vertex(v).is_ok_and(|r| r.tolerance > t))
+}
+
 /// The edges at `indices` in `b`'s native edge list, each once, in the order first named;
 /// `None` for an index past the list.
 fn native_edges(b: &Brep, indices: &[usize]) -> Option<Vec<EdgeId>> {
@@ -598,6 +732,8 @@ fn native_edges(b: &Brep, indices: &[usize]) -> Option<Vec<EdgeId>> {
 }
 
 #[cfg(test)]
+// The tests build their sheets and pick split points (an edge's middle); ops itself computes none.
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use crate::boolean::{boolean, BooleanOp};
@@ -1069,5 +1205,195 @@ mod tests {
             (merged_volume - volume).abs() <= 2.0 * accuracy * volume,
             "{merged_volume} != {volume}"
         );
+    }
+
+    /// The square sheet [0, 10]^2 in z = 0 (one face, four edges, four vertices), each edge
+    /// `split` (by its index in the kernel's list) cut at the middle of its interval: a vertex
+    /// put there, on the edge's own line. With the record indices of those vertices.
+    fn square(split: &[usize]) -> (Body, Vec<usize>) {
+        square_edited(split, |_, _| {})
+    }
+
+    /// [`square`], its B-rep then edited by `edit` before it is made a body.
+    fn square_edited(
+        split: &[usize],
+        edit: impl FnOnce(&mut Kernel, &mut Brep),
+    ) -> (Body, Vec<usize>) {
+        let mut k = Kernel::default();
+        let p = Plane::new(
+            Point3::new(0.0, 0.0, 0.0),
+            solidcore::Vec3::new(1.0, 0.0, 0.0),
+            solidcore::Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(0.0, 0.0, 10.0, 10.0),
+        );
+        let (mut b, _) =
+            solidcore::topology::brep::sheet::sheet_on(&mut k, Surface::from(p), 1e-6).unwrap();
+        let edges = b.edge_list().to_vec();
+        let corners = b.vertex_list().to_vec();
+        for &i in split {
+            let e = edges[i];
+            let t = b.edge(e).unwrap().interval.mid();
+            b.set_editing_enabled(true);
+            with_kernel_callbacks(&mut k, &mut b, |k, b, env| {
+                solidcore::topology::brep::p9::make_vertex_split_edge(
+                    k,
+                    b,
+                    e,
+                    t,
+                    env,
+                    &crate::split::curve_ref,
+                )
+            })
+            .unwrap();
+            b.set_editing_enabled(false);
+            b.refresh_cached_topology();
+        }
+        edit(&mut k, &mut b);
+        b.refresh_cached_topology();
+        let sheet = Body::new(b);
+        let cut = sheet
+            .own_order()
+            .vertices
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| !corners.contains(v))
+            .map(|(i, _)| i)
+            .collect();
+        (sheet, cut)
+    }
+
+    /// A corner of the square, where its two edges turn, is no join: refused, the sheet as it
+    /// was. No vertex, or one past the list, is a bad ask.
+    #[test]
+    fn a_corner_where_the_edges_turn_is_not_joined() {
+        all_fixes();
+        let (sheet, _) = square(&[]);
+        let order = sheet.own_order();
+        assert_eq!(sheet.counts().unwrap(), [1, 4, 4]);
+        assert!(matches!(
+            join_edges_at(&sheet, &order, &[0]),
+            Err(Error::Unsupported(_))
+        ));
+        assert_eq!(
+            join_edges_at(&sheet, &order, &[]).err(),
+            Some(Error::Argument)
+        );
+        assert_eq!(
+            join_edges_at(&sheet, &order, &[99]).err(),
+            Some(Error::Argument)
+        );
+        assert_eq!(sheet.counts().unwrap(), [1, 4, 4]);
+    }
+
+    /// A vertex that only marks a point inside the square (a vertex loop) has no two edges to
+    /// join: refused, the loop kept. (The kernel's join deletes such a vertex with its loop, and
+    /// the vertex gone read as a join.)
+    #[test]
+    fn a_point_on_the_face_is_no_join() {
+        use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
+        all_fixes();
+        let (sheet, point) = square_edited(&[], |k, b| {
+            let face = b.face_list()[0];
+            b.set_editing_enabled(true);
+            with_kernel_callbacks(k, b, |_, b, env| {
+                solidcore::topology::brep::p9::make_vertex_loop(
+                    b,
+                    face,
+                    Point3::new(5.0, 5.0, 0.0),
+                    OrientType::Opposite,
+                    env,
+                )
+            })
+            .unwrap();
+            b.set_editing_enabled(false);
+        });
+        assert_eq!(sheet.counts().unwrap(), [1, 4, 5]);
+        assert_eq!(point.len(), 1);
+        let order = sheet.own_order();
+        assert!(matches!(
+            join_edges_at(&sheet, &order, &point),
+            Err(Error::Unsupported(_))
+        ));
+        assert_eq!(sheet.counts().unwrap(), [1, 4, 5]);
+    }
+
+    /// A square cut on one side, another side (two corners its ends) without its UV trims and its
+    /// line lifted 1e-5 off the plane, the sheet's tolerance 1e-6: joining the cut side again
+    /// touches no other edge, but writing the result out builds the lifted side's trims and
+    /// raises it. Refused: every edge and vertex keeps its tolerance.
+    #[test]
+    fn a_join_whose_written_result_widens_another_edge_is_refused() {
+        use solidcore::curve::curve::Curve;
+        use solidcore::curve::line::Line;
+        all_fixes();
+        let corners = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(10.0, 0.0, 0.0),
+            Point3::new(10.0, 10.0, 0.0),
+            Point3::new(0.0, 10.0, 0.0),
+        ];
+        let (sheet, cut) = square_edited(&[0], |k, b| {
+            let ends = |b: &Brep, e: EdgeId| {
+                let [a, z] = b.edge(e).unwrap().vertices;
+                [b.vertex(a).unwrap().point, b.vertex(z).unwrap().point]
+            };
+            let side = b
+                .edge_list()
+                .iter()
+                .copied()
+                .find(|&e| ends(b, e).iter().all(|p| corners.contains(p)))
+                .unwrap();
+            let [a, z] = ends(b, side);
+            let line = Curve::from(Line::from_points(
+                Point3::new(a.x, a.y, 1e-5),
+                Point3::new(z.x, z.y, 1e-5),
+                3,
+            ));
+            // its old curve and, through the change notification, its uses' UV trims deleted
+            b.set_editing_enabled(true);
+            with_kernel_callbacks(k, b, |_, b, env| {
+                edge::replace_3d_curve(b, side, Some(line), env)
+            })
+            .unwrap();
+            b.set_editing_enabled(false);
+            for eu in b.edge(side).unwrap().edgeuses.clone() {
+                b.edgeuse_mut(eu).unwrap().uv_trim_curve = None;
+            }
+        });
+        assert_eq!(sheet.counts().unwrap(), [1, 5, 5]);
+        let order = sheet.own_order();
+        assert!(matches!(
+            join_edges_at(&sheet, &order, &cut),
+            Err(Error::Unsupported(_))
+        ));
+        assert_eq!(sheet.counts().unwrap(), [1, 5, 5]);
+    }
+
+    /// A straight edge cut in two is joined back where it was cut: one face (kept, the sheet's
+    /// own), four edges, four vertices; the joined edge comes from both pieces, every other
+    /// edge from itself. Two cut edges are joined in one call. The sheet itself is unchanged.
+    #[test]
+    fn a_straight_edge_cut_in_two_is_joined_again() {
+        all_fixes();
+        let (sheet, cut) = square(&[0]);
+        assert_eq!(sheet.counts().unwrap(), [1, 5, 5]);
+        let order = sheet.own_order();
+        assert_eq!(cut.len(), 1);
+        let (joined, history) = join_edges_at(&sheet, &order, &cut).unwrap();
+        assert_eq!(joined.counts().unwrap(), [1, 4, 4]);
+        assert_eq!(sheet.counts().unwrap(), [1, 5, 5]);
+        assert_eq!(history.faces.len(), 1);
+        assert_eq!(history.faces[0].origins, vec![history::FaceOrigin::Face(0)]);
+        let mut from: Vec<usize> = history.edges.iter().map(Vec::len).collect();
+        from.sort_unstable();
+        assert_eq!(from, vec![1, 1, 1, 2], "{:?}", history.edges);
+
+        let (two, cut) = square(&[0, 2]);
+        assert_eq!(two.counts().unwrap(), [1, 6, 6]);
+        let order = two.own_order();
+        assert_eq!(cut.len(), 2);
+        let (joined, _) = join_edges_at(&two, &order, &cut).unwrap();
+        assert_eq!(joined.counts().unwrap(), [1, 4, 4]);
     }
 }

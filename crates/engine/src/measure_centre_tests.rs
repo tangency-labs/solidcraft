@@ -643,6 +643,75 @@ fn two_bodies_measure_the_distance_between_the_bodies() {
     assert!(r.get("closest_exact").is_none(), "{r}");
 }
 
+/// A point and a whole body measure to the body's exact faces, not to its display mesh (#34560).
+/// The point (20, 10, 20) is 30 from the centre of a ball of radius 10, so 20 from the ball at a
+/// third of the way out; the mesh puts it at 20.0139. It is (30, 40) across from the axis of a post
+/// of radius 10, so 50 - 10 = 40 from its side. A corner inside the ball, 5 from its centre, is 5
+/// from its surface. Each reads the same from either end, for a construction point and a vertex.
+#[test]
+fn a_point_measures_to_the_exact_faces_of_a_whole_body() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 10, "center": [0, 0, 0], "operation": "new", "body_name": "Ball"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 40, "base": [50, 50, 0], "operation": "new", "body_name": "Post"}));
+    run(&mut s, "solid.box", json!({"corner": [20, 10, 20], "length": 1, "width": 1, "height": 1, "operation": "new", "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 3, 4], "length": 1, "width": 1, "height": 1, "operation": "new", "body_name": "Inner"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 20, "name": "PX"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": 10, "name": "PY"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 20, "name": "PZ"}));
+    run(&mut s, "construct.point.three_planes", json!({"a": "PX", "b": "PY", "c": "PZ", "name": "Q"}));
+    let body = |name: &str| json!({"type": "body", "name": name});
+    let construction = json!({"type": "construction_point", "name": "Q"});
+    let vertex = json!({"type": "vertex", "body": "Block", "point": [20, 10, 20]});
+    let inner = json!({"type": "vertex", "body": "Inner", "point": [0, 3, 4]});
+    let ball_face = json!({"type": "face", "body": "Ball", "point": [0, 0, 10]});
+    let q = Vec3::new(20.0, 10.0, 20.0);
+    let on_post = Vec3::new(44.0, 42.0, 20.0);
+    for (point, at, other, want, nearest) in [
+        (&construction, q, body("Ball"), 20.0, q * (1.0 / 3.0)),
+        (&vertex, q, body("Ball"), 20.0, q * (1.0 / 3.0)),
+        (&construction, q, body("Post"), 40.0, on_post),
+        (&vertex, q, body("Post"), 40.0, on_post),
+        (&inner, Vec3::new(0.0, 3.0, 4.0), body("Ball"), 5.0, Vec3::new(0.0, 6.0, 8.0)),
+        // A construction point reads one face exactly too, as a vertex does.
+        (&construction, q, ball_face, 20.0, q * (1.0 / 3.0)),
+    ] {
+        for (items, from, to) in [(vec![point.clone(), other.clone()], at, nearest), (vec![other.clone(), point.clone()], nearest, at)] {
+            let r = measure(&mut s, items);
+            assert!(close(&r["distance_mm"], want, 1e-9) && close(&r["min"], want, 1e-9), "{r}");
+            assert!(r.get("closest_exact").is_none(), "{r}");
+            let end = |key: &str| serde_json::from_value::<Vec3>(r[key].clone()).unwrap();
+            assert!(end("from").dist(from) < 1e-6 && end("to").dist(to) < 1e-6, "{r}");
+        }
+    }
+    // Where the kernel's solve can't answer, the mesh does, and the reply says so.
+    let r = {
+        let _failing = crate::cmd::measure_sel::forced::fail();
+        measure(&mut s, vec![construction.clone(), body("Ball")])
+    };
+    assert!(close(&r["distance_mm"], 20.0, 0.05) && r["closest_exact"] == false, "{r}");
+}
+
+/// A mesh body's triangles are its geometry, so a point measures to them: the corner (20, 10, 20)
+/// comes nearest a 10 mm cube inserted from an STL at its corner (10, 10, 10), √(10² + 10²) away
+/// (#34560).
+#[test]
+fn a_point_measures_to_a_mesh_bodys_triangles() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-measure-point-mesh-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let stl = dir.join("cube.stl");
+    let mut cube = Session::default();
+    run(&mut cube, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0]}));
+    run(&mut cube, "file.export", json!({"path": stl.to_string_lossy()}));
+    let mut s = Session::default();
+    run(&mut s, "file.insert_mesh", json!({"path": stl.to_string_lossy()}));
+    let _ = std::fs::remove_dir_all(&dir);
+    run(&mut s, "solid.box", json!({"corner": [20, 10, 20], "length": 1, "width": 1, "height": 1, "operation": "new", "body_name": "Block"}));
+    let name = s.model.state().bodies.iter().find(|b| b.body.is_mesh()).map(|b| b.name.clone()).unwrap();
+    let vertex = json!({"type": "vertex", "body": "Block", "point": [20, 10, 20]});
+    let r = measure(&mut s, vec![vertex, json!({"type": "body", "name": name})]);
+    assert!(close(&r["distance_mm"], 200f64.sqrt(), 1e-5) && r.get("closest_exact").is_none(), "{r}");
+}
+
 /// A cylinder's top circle is as long as its circumference, in the same reply: the length
 /// comes from the exact circle, not from the polyline drawn for it, which runs inside it
 /// (#9086, the report's own cylinder).
@@ -914,6 +983,52 @@ fn volume_totals_skip_open_surfaces_and_keep_closed_box_properties() {
     }
 }
 
+/// #35999: a closed surface body in a part is still a surface once the part is moved: no
+/// volume, no mass, the same area (the can's 600π: its bottom 100π, its side 400π, its top 100π).
+/// A solid in a moved part still measures as a solid (2000π).
+#[test]
+fn a_closed_surface_in_a_moved_part_stays_a_surface() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0], [10, 20], [0, 20]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.revolve", json!({"sketch": "S", "axis": "Z", "curves": ["l1", "l2", "l3"], "body_name": "Can"}));
+    run(&mut s, "solid.cylinder", json!({"base": [50, 0, 0], "radius": 10, "height": 20, "body_name": "Rod"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let check = |s: &mut Session| {
+        let r = run(s, "inspect.measure", json!({"bodies": ["Can"]}));
+        let can = &r["bodies"][0];
+        assert_eq!(can["closed"], false, "{r}");
+        for key in ["volume_mm3", "mass_g", "center_of_mass"] {
+            assert!(can[key].is_null(), "{key}: {r}");
+        }
+        assert!(close(&can["area_mm2"], 600.0 * PI, 1e-6), "{r}");
+        assert_eq!(r["total"]["open_bodies_skipped"], 1, "{r}");
+        assert_eq!(r["total"]["mass_g"], 0.0, "{r}");
+        let rod = run(s, "inspect.measure", json!({"bodies": ["Rod"]}));
+        assert_eq!(rod["bodies"][0]["closed"], true, "{rod}");
+        assert!(close(&rod["bodies"][0]["volume_mm3"], 2000.0 * PI, 1e-6), "{rod}");
+        assert!(rod["bodies"][0]["mass_g"].as_f64().is_some_and(|m| m > 0.0), "{rod}");
+        let props = run(s, "component.properties", json!({"component": "root"}));
+        assert_eq!(props["total"]["open_bodies_skipped"], 1, "{props}");
+        assert!(close(&props["total"]["volume_mm3"], 2000.0 * PI, 1e-6), "{props}");
+    };
+    check(&mut s);
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [40, 0, 0]}));
+    check(&mut s);
+    // Interference reads the same placed body: a block through the moved can's wall (x = 50) is
+    // an open-body pair, not checked, as for a can that was never moved; no volume is counted.
+    run(&mut s, "solid.box", json!({"corner": [45, -5, -15], "length": 10, "width": 10, "height": 5, "body_name": "Block"}));
+    let i = run(&mut s, "inspect.interference", json!({}));
+    assert_eq!(i["count"], 0, "{i}");
+    let unchecked = i["unchecked"].as_array().cloned().unwrap_or_default();
+    assert!(
+        unchecked.iter().any(|u| u["reason"].as_str().is_some_and(|r| r.starts_with("open body")) && (u["a"] == "Can" || u["b"] == "Can")),
+        "{i}"
+    );
+}
+
 /// #6173: Center of Mass reports the volume and centre Measure does. It measured the display
 /// mesh, whose flat facets cut curved faces short: a sphere of radius 10 came out 0.13 % small.
 #[test]
@@ -1164,4 +1279,190 @@ fn a_sketch_spline_is_refused_by_name() {
     assert!(!id.is_empty(), "{spline}");
     let err = s.execute("inspect.measure", &json!({"items": [{"type": "sketch_curve", "id": id}]})).unwrap_err().to_string();
     assert!(err.contains("a sketch spline can't be measured yet"), "{err}");
+}
+
+/// Two sketches with a point `corner5` each, a `corner1` in the first only and a `corner9` in the
+/// second only.
+pub(crate) fn two_sketches_sharing_a_point_id(s: &mut Session) -> (u64, u64) {
+    let first = run(s, "sketch.create", json!({"plane": "XY", "name": "First"}))["sketch"].as_u64().unwrap();
+    run(s, "sketch.point", json!({"point": [10, 20], "id": "corner1", "connect": false}));
+    run(s, "sketch.point", json!({"point": [30, 40], "id": "corner5", "connect": false}));
+    run(s, "sketch.finish", json!({}));
+    let second = run(s, "sketch.create", json!({"plane": "XY", "offset": 50, "name": "Second"}))["sketch"].as_u64().unwrap();
+    run(s, "sketch.point", json!({"point": [70, 80], "id": "corner5", "connect": false}));
+    run(s, "sketch.point", json!({"point": [90, 10], "id": "corner9", "connect": false}));
+    run(s, "sketch.finish", json!({}));
+    (first, second)
+}
+
+/// A sketch point measured with its `sketch` is that sketch's point: never the point of the same
+/// id in another sketch, and a point the sketch doesn't have is refused, naming the sketch.
+#[test]
+fn a_sketch_point_measured_with_its_sketch_is_that_sketchs_point() {
+    let mut s = Session::default();
+    let (first, second) = two_sketches_sharing_a_point_id(&mut s);
+    let point = |sketch: Value, id: &str| json!({"type": "sketch_point", "sketch": sketch, "id": id});
+    let at = |s: &mut Session, item: Value| measure(s, vec![item])["items"][0]["position"].clone();
+    let near = |v: &Value, want: [f64; 3]| v.as_array().is_some_and(|a| a.len() == 3 && a.iter().zip(want).all(|(x, w)| close(x, w, 1e-9)));
+
+    let own = at(&mut s, point(json!(first), "corner5"));
+    assert!(near(&own, [30.0, 40.0, 0.0]), "the first sketch's corner5, not the second's: {own}");
+    let other = at(&mut s, point(json!(second), "corner5"));
+    assert!(near(&other, [70.0, 80.0, 50.0]), "{other}");
+    // An id that already names the same sketch is taken as it is.
+    let named = at(&mut s, point(json!(first), &format!("{first}:corner5")));
+    assert!(near(&named, [30.0, 40.0, 0.0]), "{named}");
+    // Without a sketch, the point is found as before: the latest sketch that has it.
+    let found = at(&mut s, json!({"type": "sketch_point", "id": "corner5"}));
+    assert!(near(&found, [70.0, 80.0, 50.0]), "{found}");
+
+    // A sketch without that point refuses it; the first sketch's corner1 does not stand in.
+    let measure_err = |s: &mut Session, item: Value| s.execute("inspect.measure", &json!({"items": [item]})).unwrap_err().to_string();
+    let err = measure_err(&mut s, point(json!(second), "corner1"));
+    assert!(err.contains(&format!("sketch {second} has no point `corner1`")), "{err}");
+    let err = measure_err(&mut s, point(json!(999_999), "corner1"));
+    assert!(err.contains("no sketch 999999"), "{err}");
+    let err = measure_err(&mut s, point(json!("first"), "corner1"));
+    assert!(err.contains("`sketch` must be a sketch id"), "{err}");
+    // An id naming another sketch than `sketch` is refused, not read as a point of `sketch`.
+    let err = measure_err(&mut s, point(json!(first), &format!("{second}:corner5")));
+    assert!(err.contains(&format!("`sketch` {first} and id `{second}:corner5` name different sketches")), "{err}");
+}
+
+/// A circle against a datum plane is measured along its drawn polyline, and says so: a sketch
+/// circle and a body's rim alike, standing off the plane or cut by it.
+#[test]
+fn a_circle_measures_to_the_datum_plane_and_is_marked_approximate() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let mut circle = |centre: [f64; 2]| {
+        let c = run(&mut s, "sketch.circle.center", json!({"center": centre, "radius": 5}));
+        json!({"type": "sketch_curve", "id": c["curves"][0]})
+    };
+    let (off, across) = (circle([30.0, 40.0]), circle([80.0, 2.0]));
+    run(&mut s, "solid.cylinder", json!({"base": [-30, 1, 10], "radius": 5, "height": 10, "operation": "new", "body_name": "Pin"}));
+    let rim = json!({"type": "edge", "body": "Pin", "point": [-25, 1, 10]});
+    let mut to = |item: &Value, plane: &str| run(&mut s, "inspect.measure", json!({"items": [item, {"type": "plane", "name": plane}]}));
+    let value = |r: &Value, key: &str, i: usize| r[key][i].as_f64().unwrap_or(f64::NAN);
+    for (item, plane, want) in [(&off, "XZ", 35.0), (&rim, "XY", 10.0), (&rim, "YZ", 25.0)] {
+        let r = to(item, plane);
+        assert!(close(&r["distance_mm"], want, 0.05) && r["closest_exact"] == false, "{plane} {r}");
+    }
+    // Cut by XZ: 0, at one point on the plane and on the circle (within the polyline's chords).
+    for (item, x, y) in [(&across, 80.0, 2.0), (&rim, -30.0, 1.0)] {
+        let r = to(item, "XZ");
+        assert!(close(&r["distance_mm"], 0.0, 1e-9) && r["closest_exact"] == false, "{r}");
+        assert_eq!(r["from"], r["to"], "{r}");
+        assert!(value(&r, "from", 1).abs() < 1e-9, "{r}");
+        let from_axis = (value(&r, "from", 0) - x).det_hypot(value(&r, "from", 1) - y);
+        assert!((from_axis - 5.0).abs() < 0.05, "{from_axis} {r}");
+    }
+}
+
+/// A datum plane runs on for ever: a body, a cylinder face or a sphere face measured against it
+/// is as far from it as its nearest point, not as far as the point where the plane is drawn
+/// (the origin). Each part stands well off the origin, so the two answers differ.
+#[test]
+fn a_body_or_a_curved_face_measures_to_the_datum_plane_not_to_its_origin() {
+    let mut s = Session::default();
+    let cube = |s: &mut Session, name: &str, z: f64| {
+        run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 40, z], "operation": "new", "body_name": name}));
+    };
+    cube(&mut s, "Above", 5.0);
+    cube(&mut s, "Across", -5.0);
+    run(&mut s, "solid.sphere", json!({"radius": 5, "center": [30, -40, 20], "operation": "new", "body_name": "Ball"}));
+    run(&mut s, "solid.cylinder", json!({"base": [-30, 40, 10], "radius": 3, "height": 10, "operation": "new", "body_name": "Pin"}));
+    let to = |s: &mut Session, item: Value, plane: &str| {
+        let r = run(s, "inspect.measure", json!({"items": [item, {"type": "plane", "name": plane}]}));
+        (r["distance_mm"].as_f64().unwrap_or(f64::NAN), r)
+    };
+    let body = |name: &str| json!({"type": "body", "name": name});
+    // The box's underside is 5 above XY; its far side of the plane is nothing.
+    let (d, r) = to(&mut s, body("Above"), "XY");
+    assert!((d - 5.0).abs() < 1e-9, "{r}");
+    assert!((r["from"][2].as_f64().unwrap_or(f64::NAN) - 5.0).abs() < 1e-9 && r["to"][2].as_f64().unwrap_or(f64::NAN).abs() < 1e-9, "{r}");
+    // A box the plane passes through touches it; the plane named first reads the same.
+    let (d, r) = to(&mut s, body("Across"), "XY");
+    assert!(d.abs() < 1e-9, "{r}");
+    let r = run(&mut s, "inspect.measure", json!({"items": [{"type": "plane", "name": "XY"}, body("Above")]}));
+    assert!((r["distance_mm"].as_f64().unwrap_or(f64::NAN) - 5.0).abs() < 1e-9, "{r}");
+    assert!(r["from"][2].as_f64().unwrap_or(f64::NAN).abs() < 1e-9 && (r["to"][2].as_f64().unwrap_or(f64::NAN) - 5.0).abs() < 1e-9, "{r}");
+    let at = |r: &Value, key: &str| {
+        let k = |i: usize| r[key][i].as_f64().unwrap_or(f64::NAN);
+        Vec3::new(k(0), k(1), k(2))
+    };
+    // The ball (centre 20 above XY): its lowest point is 15 above XY, on its exact surface.
+    let (d, r) = to(&mut s, body("Ball"), "XY");
+    assert!((d - 15.0).abs() < 1e-6 && r["closest_exact"].is_null(), "{r}");
+    let ball = Vec3::new(30.0, -40.0, 20.0);
+    assert!((at(&r, "from").dist(ball) - 5.0).abs() < 1e-6 && (at(&r, "from").z - 15.0).abs() < 1e-6, "{r}");
+    assert!(at(&r, "to").z.abs() < 1e-9, "{r}");
+    // A face is read off the display mesh, and says so.
+    let (d, r) = to(&mut s, json!({"type": "face", "body": "Ball", "point": [30, -40, 25]}), "XY");
+    assert!((d - 15.0).abs() < 0.1 && r["closest_exact"] == false, "{r}");
+    // The pin's side stands 40 - 3 from the XZ plane.
+    let (d, r) = to(&mut s, json!({"type": "face", "body": "Pin", "point": [-27, 40, 15]}), "XZ");
+    assert!((d - 37.0).abs() < 0.1 && r["closest_exact"] == false, "{r}");
+    let (d, r) = to(&mut s, body("Pin"), "XZ");
+    assert!((d - 37.0).abs() < 1e-6 && r["closest_exact"].is_null(), "{r}");
+    // Turned, the ball's lowest point is no corner of its display mesh.
+    run(&mut s, "solid.sphere", json!({"radius": 5, "center": [90, -40, 20], "operation": "new", "body_name": "Turned"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Turned"], "axis": [1, 0, 0], "angle": "17.3 deg"}));
+    let (sin, cos) = 17.3_f64.to_radians().det_sin_cos();
+    let (d, r) = to(&mut s, body("Turned"), "XY");
+    let x = at(&r, "from");
+    assert!((d - (20.0 * cos - 40.0 * sin - 5.0)).abs() < 1e-6 && r["closest_exact"].is_null(), "{r}");
+    assert!((x.z - d).abs() < 1e-6 && at(&r, "to").z.abs() < 1e-9, "{r}");
+    // A ball the plane cuts: 0, at a point that is on the ball and on the plane.
+    run(&mut s, "solid.sphere", json!({"radius": 5, "center": [-60, -60, 3], "operation": "new", "body_name": "Cut"}));
+    let (d, r) = to(&mut s, body("Cut"), "XY");
+    let x = at(&r, "from");
+    assert!(d.abs() < 1e-9 && r["closest_exact"].is_null() && x == at(&r, "to"), "{r}");
+    assert!(x.z.abs() < 1e-6 && (x.dist(Vec3::new(-60.0, -60.0, 3.0)) - 5.0).abs() < 1e-6, "{r}");
+    // One body in two pieces, one each side of the plane, meets it nowhere.
+    cube(&mut s, "Split", 100.0);
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 40, -18], "operation": "new", "body_name": "Under"}));
+    run(&mut s, "solid.combine", json!({"target": "Split", "tools": ["Under"], "operation": "join"}));
+    let (d, r) = to(&mut s, body("Split"), "XY");
+    assert!((d - 8.0).abs() < 1e-6 && (at(&r, "from").z + 8.0).abs() < 1e-6, "{r}");
+}
+
+/// The greatest distance to a datum plane is the height of the item's farthest point off it, not
+/// the way to where the plane is drawn (its origin).
+#[test]
+fn the_farthest_distance_to_a_datum_plane_is_the_height_above_it() {
+    let mut s = Session::default();
+    let cube = |s: &mut Session, name: &str, z: f64| {
+        run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 40, z], "operation": "new", "body_name": name}));
+    };
+    cube(&mut s, "Above", 5.0);
+    cube(&mut s, "Below", -18.0);
+    run(&mut s, "solid.sphere", json!({"radius": 5, "center": [90, -40, 20], "operation": "new", "body_name": "Turned"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Turned"], "axis": [1, 0, 0], "angle": "17.3 deg"}));
+    run(&mut s, "solid.cylinder", json!({"base": [-30, 40, 10], "radius": 3, "height": 10, "operation": "new", "body_name": "Pin"}));
+    let measure = |s: &mut Session, a: Value, b: Value| run(s, "inspect.measure", json!({"items": [a, b]}));
+    let body = |name: &str| json!({"type": "body", "name": name});
+    let plane = |name: &str| json!({"type": "plane", "name": name});
+    let at = |r: &Value, key: &str| {
+        let k = |i: usize| r[key][i].as_f64().unwrap_or(f64::NAN);
+        Vec3::new(k(0), k(1), k(2))
+    };
+    let max = |r: &Value| r["max"].as_f64().unwrap_or(f64::NAN);
+    let (sin, cos) = 17.3_f64.to_radians().det_sin_cos();
+    for (name, on, want) in [("Above", "XY", 15.0), ("Below", "XY", 18.0), ("Turned", "XY", 20.0 * cos - 40.0 * sin + 5.0), ("Pin", "XZ", 43.0)] {
+        let r = measure(&mut s, body(name), plane(on));
+        assert!((max(&r) - want).abs() < 1e-6, "{name}: {r}");
+        // Both ends are on their items: one on the plane, straight below or above the other.
+        let (from, to) = (at(&r, "max_from"), at(&r, "max_to"));
+        assert!((from.dist(to) - want).abs() < 1e-6, "{name}: {r}");
+        assert!(if on == "XY" { to.z.abs() < 1e-9 } else { to.y.abs() < 1e-9 }, "{name}: {r}");
+        // The plane named first reads the same, its end first.
+        let back = measure(&mut s, plane(on), body(name));
+        assert!((max(&back) - want).abs() < 1e-6 && at(&back, "max_to").dist(from) < 1e-6, "{name}: {back}");
+    }
+    // A face and a corner against the plane, read the same way.
+    let r = measure(&mut s, json!({"type": "face", "body": "Pin", "point": [-27, 40, 15]}), plane("XZ"));
+    assert!((max(&r) - 43.0).abs() < 0.1, "{r}");
+    let r = measure(&mut s, json!({"type": "vertex", "body": "Above", "point": [40, 50, 15]}), plane("XY"));
+    assert!((max(&r) - 15.0).abs() < 1e-9, "{r}");
 }

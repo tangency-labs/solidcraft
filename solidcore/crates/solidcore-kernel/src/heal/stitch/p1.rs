@@ -1028,8 +1028,9 @@ pub struct Stitch<'c> {
     /// A face use the caller knows to lie outside the one solid whose faces are stitched,
     /// which are alone in the B-rep. The glue that closes the solid's shell splits the
     /// infinite region and makes the half this face use is in the infinite one, with no
-    /// ray fired ([`InfiniteHalf::Of`]); the stitch's end searches as ever
-    /// (`do_region_nesting`). Not upstream, whose closing glue searches for the half.
+    /// ray fired ([`InfiniteHalf::Of`]); the stitch's end (`do_region_nesting`) reads the
+    /// infinite region off it too where the B-rep is then that one closed solid, and
+    /// searches as ever otherwise. Not upstream, whose closing glue and end search.
     pub(crate) outside: Option<FaceuseId>,
     /// Validate pointers after stitching in validating builds (`m_bValidateResult`).
     pub validate_result: bool,
@@ -1060,6 +1061,12 @@ pub struct Stitch<'c> {
     /// When true, vertex/edge matching uses `tol_3d` directly instead of widening to
     /// `max(tol_3d, tol_a + tol_b)` (for sweeps whose walls and caps share exact curves).
     pub(crate) strict_tolerance: bool,
+    /// Not upstream: a pair of vertices within their two tolerances added and not within
+    /// `tol_3d`, where an edge longer than its own tolerance runs from the place of one to the
+    /// place of the other, is not glued (`edge_joins`; default `FALSE`, and only where small
+    /// edges are not squeezed). For sheets that are each the image of a face of one valid
+    /// body (the offset executive's), whose vertices an edge joins are two by construction.
+    pub(crate) keep_edge_ends: bool,
     /// When `Some`, the stitch records what it closed: the entities, the gap it
     /// enclosed, and the tolerance growth its editing applied (not upstream,
     /// solidcore#2975). Nothing else changes.
@@ -1440,6 +1447,7 @@ impl<'c> Stitch<'c> {
             making_manifold_solid: true,
             remove_laminar_slivers: false,
             strict_tolerance: false,
+            keep_edge_ends: false,
             report_gaps: None,
             pending_covers: Vec::new(),
         }

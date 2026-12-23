@@ -349,6 +349,43 @@ fn a_chamfer_where_two_lines_lie_in_line_is_refused() {
     }
 }
 
+/// A chamfer distance of zero or less is refused as a wrong size, not as "too large for these
+/// lines" (which is what a corner too short for the distance says), for each of the three chamfers.
+#[test]
+fn a_chamfer_distance_of_zero_or_less_is_refused_as_not_positive() {
+    let mut s = new_sketch();
+    let c = curves(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})));
+    let n = sk(&s).curves.len();
+    let cases = [
+        ("sketch.chamfer.equal_distance", json!({"distance": 0}), "distance"),
+        ("sketch.chamfer.equal_distance", json!({"distance": -1}), "distance"),
+        ("sketch.chamfer.two_distance", json!({"distance": 0, "distance2": 2}), "distance"),
+        ("sketch.chamfer.two_distance", json!({"distance": 2, "distance2": 0}), "distance2"),
+        ("sketch.chamfer.two_distance", json!({"distance": 2, "distance2": -3}), "distance2"),
+        ("sketch.chamfer.distance_angle", json!({"distance": 0, "angle": 45}), "distance"),
+        ("sketch.chamfer.distance_angle", json!({"distance": -2, "angle": 45}), "distance"),
+    ];
+    for (cmd, mut p, name) in cases {
+        p["a"] = json!(c[0]);
+        p["b"] = json!(c[1]);
+        let e = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(e.contains(&format!("`{name}` must be positive")), "{cmd} {p}: {e}");
+        assert_eq!(sk(&s).curves.len(), n, "{cmd} {p}");
+        // The same distances on several corners at once are refused alike.
+        let mut many = p.clone();
+        many["points"] = json!([{"a": c[0], "b": c[1]}, {"a": c[1], "b": c[2]}]);
+        if let Some(o) = many.as_object_mut() {
+            o.remove("a");
+            o.remove("b");
+        }
+        let e = s.execute(cmd, &many).unwrap_err().to_string();
+        assert!(e.contains("must be positive"), "{cmd} {many}: {e}");
+    }
+    // A corner too short for a positive distance still says so.
+    let e = s.execute("sketch.chamfer.equal_distance", &json!({"a": c[0], "b": c[1], "distance": 25})).unwrap_err().to_string();
+    assert!(e.contains("too large"), "{e}");
+}
+
 /// A round that would use up a whole arc is refused, as one too large for two lines is: a
 /// quarter arc of radius 5 running into a line along it, rounded with radius 5, was left as an
 /// arc of no length (found by a local trim fuzzer).
@@ -654,6 +691,50 @@ fn a_fillet_brings_two_offset_lines_that_do_not_meet_to_their_corner() {
     run(&mut s, "edit.undo", json!({}));
     let (u0, u1) = line_at(&s, &up);
     assert!(u0.dist(Vec2::new(-50.0, 10.0)) < 1e-6 || u1.dist(Vec2::new(-50.0, 10.0)) < 1e-6, "undo: {u0:?} {u1:?}");
+}
+
+/// #34795: a square stands on a plate whose top edge runs past the square's corner on both sides.
+/// A solved sketch leaves the square's corner a few millionths of a millimetre off the plate's
+/// top edge (the solver accepts such a residual, and profiles count the end as touching), and
+/// Sketch Fillet refused the corner as if the two lines did not meet: "doesn't reach the other
+/// line, and its end that would move there is held by other geometry". It refused the same way
+/// after Break split the plate's edge at the corner. The corner is rounded, the plate's edge is
+/// split there and its far piece is kept.
+#[test]
+fn a_fillet_rounds_a_corner_standing_a_hair_off_an_edge_that_runs_past_it() {
+    let off = 5e-6;
+    let side = |r: &Value, k: &str| r["sides"][k].as_str().unwrap().to_string();
+    for broken in [false, true] {
+        let mut s = new_sketch();
+        let sq = run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [17, 17]}));
+        let plate = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-45, -21], "p1": [35, -17.0 - off]}));
+        let (left, top) = (side(&sq, "left"), side(&plate, "top"));
+        if broken {
+            run(&mut s, "sketch.break", json!({"curve": top, "points": [[-17.0, -17.0 - off]]}));
+        }
+        let r = s.execute("sketch.fillet", &json!({"a": top, "b": left, "end": "start", "radius": 2}));
+        let r = r.unwrap_or_else(|e| panic!("broken {broken}: {e}"));
+        assert!(solved(&s), "broken {broken}: {r}");
+        let k = sk(&s);
+        let arc = k.curve_index(&curves(&r)[0]).unwrap();
+        let CurveKind::Arc { c, .. } = k.curves[arc].kind else { panic!("an arc") };
+        assert!((k.radius(arc).unwrap() - 2.0).abs() < 1e-7, "broken {broken}");
+        assert!(k.point(c).unwrap().dist(Vec2::new(-15.0, -15.0)) < 1e-4, "broken {broken}: centre {:?}", k.point(c));
+        // The plate's edge still reaches its far corner (-45, -17): its piece past the corner is kept.
+        let reaches = k.curves.iter().any(|cv| {
+            matches!(cv.kind, CurveKind::Line { a, b } if [a, b].iter().any(|&e| k.point(e).is_some_and(|q| q.dist(Vec2::new(-45.0, -17.0)) < 1e-4))
+                && [a, b].iter().any(|&e| k.point(e).is_some_and(|q| q.dist(Vec2::new(-17.0, -17.0)) < 1e-4)))
+        });
+        assert!(reaches, "broken {broken}: the plate's edge from the corner to (-45, -17) is kept");
+    }
+    // An end exactly on a line, 5e-6 mm from the line's held end (the origin): still a T-junction
+    // split there, as before, though that end lies within `END_TOL` of the origin.
+    let mut s = new_sketch();
+    let line = |s: &mut Session, pts: Value| curves(&run(s, "sketch.line", json!({"points": pts, "connect": false, "infer": false})))[0].clone();
+    let bar = line(&mut s, json!(["origin", [10, 0]]));
+    let stem = line(&mut s, json!([[5e-6, 0], [5e-6, 10]]));
+    let r = run(&mut s, "sketch.fillet", json!({"a": bar, "b": stem, "end": "end", "radius": 0.1}));
+    assert!(solved(&s), "{r}");
 }
 
 /// Two parallel lines are joined by a half circle at the chosen end, tangent to both, and each
@@ -1552,12 +1633,28 @@ fn a_fillet_of_two_crossing_circles_rounds_both_crossings() {
         assert!(e.contains(why), "{circles}: {e}");
         assert_eq!(s.doc.to_json(), before, "{circles}");
     }
-    // A circle and a line are still not a corner.
+    // A crossing circle and line now form a supported corner; the circle opens into an arc.
     let mut s = new_sketch();
     let c = curves(&run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 30})))[0].clone();
     let l = curves(&run(&mut s, "sketch.line", json!({"points": [[-40, 10], [40, 10]], "connect": false})))[0].clone();
-    let e = s.execute("sketch.fillet", &json!({"a": l, "b": c, "radius": 5})).unwrap_err().to_string();
-    assert!(e.contains(&format!("`{c}` is a circle")), "{e}");
+    let before = s.doc.to_json();
+    let f = run(&mut s, "sketch.fillet", json!({"a": l, "b": c, "radius": 5}));
+    assert_eq!(curves(&f).len(), 1);
+    assert!(solved(&s));
+    let k = sk(&s);
+    let ci = k.curve_index(&c).unwrap();
+    assert!(matches!(k.curves[ci].kind, CurveKind::Arc { .. }));
+    assert!((k.radius(ci).unwrap() - 30.0).abs() < 1e-7);
+    let fi = k.curve_index(&curves(&f)[0]).unwrap();
+    assert!((k.radius(fi).unwrap() - 5.0).abs() < 1e-7);
+    // Tangency to y=10 places the round's centre exactly 5 mm from that line.
+    let centre = k.center(fi).unwrap();
+    assert!(((centre.y - 10.0).abs() - 5.0).abs() < 1e-7);
+    // Tangency to R30 requires an internal R25 or external R35 centre distance.
+    let distance = centre.dist(k.center(ci).unwrap());
+    assert!((distance - 25.0).abs().min((distance - 35.0).abs()) < 1e-7);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before);
 }
 
 /// A small circle that lies mostly inside a large one keeps its inner piece, its longer one
@@ -1893,4 +1990,28 @@ fn a_3d_filleted_route_tied_to_moving_parts_solves_and_sweeps_across_hinge_angle
         let measured = solidcraft_kernel::measure(body).unwrap();
         assert!((measured.volume - expected_vol).abs() < 0.05, "deg={deg}: measured={} vs expected={expected_vol}", measured.volume);
     }
+}
+
+/// #31467: a fillet by corner point leaves out a projected line. The refusal names it and says to
+/// use Break Link, and nothing changes. After Break Link the corner rounds.
+#[test]
+fn a_fillet_by_point_names_the_projected_line_it_left_out() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "10 mm", "operation": "new"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": "10 mm"}));
+    let link = run(&mut s, "sketch.project", json!({"refs": [{"edge": [20, 0, 10]}]}))["links"][0]["link"].as_str().unwrap().to_string();
+    let k = sk(&s);
+    let edge = k.curves.iter().enumerate().find(|(i, _)| k.is_linked_curve(*i)).map(|(_, c)| c.id.clone()).expect("the edge is projected");
+    let corner = k.points.iter().find(|p| p.link.is_some() && p.pos.dist(Vec2::new(40.0, 0.0)) < 1e-6).map(|p| p.id.clone()).expect("its end");
+    run(&mut s, "sketch.line", json!({"points": [corner, [40, -20]]}));
+    let before = s.doc.to_json();
+    let e = s.execute("sketch.fillet", &json!({"points": [corner], "radius": "3 mm"})).unwrap_err().to_string();
+    assert!(e.contains(&format!("`{edge}` is projected")) && e.contains("Break Link"), "{e}");
+    assert_eq!(s.doc.to_json(), before, "nothing changed");
+    run(&mut s, "sketch.break_link", json!({"link": link}));
+    let f = run(&mut s, "sketch.fillet", json!({"points": [corner], "radius": "3 mm"}));
+    assert_eq!(curves(&f).len(), 1, "{f}");
 }

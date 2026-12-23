@@ -319,7 +319,7 @@ fn show_objects(app: &mut SolveApp, rows: &mut Rows<'_>, drawing: &Drawing, shee
                 Some(table::Kind::Revision) => tr!(app, "ui.drawing_browser_revision_table").to_string(),
                 None => solidcraft_ui_text::format(&format!("ui.drawing_browser_{kind}"), &[("number", &(index + 1).to_string())]),
             };
-            let editor = matches!(kind, "table" | "dimension" | "note").then(|| page_for(drawing, object)).flatten();
+            let editor = matches!(kind, "table" | "dimension" | "note" | "balloon" | "revision_tag").then(|| page_for(drawing, object)).flatten();
             let hit = row(
                 rows,
                 Node {
@@ -587,6 +587,16 @@ pub(crate) fn name_of(app: &SolveApp, id: u64) -> Option<String> {
 }
 
 pub(crate) fn view_name(app: &SolveApp, drawing: &Drawing, view: &View, number: usize) -> String {
+    // What the person named it comes first (#24734).
+    if let Some(name) = view.saved_name() {
+        return name.to_string();
+    }
+    given_view_name(app, drawing, view, number)
+}
+
+/// What view `view` is called when nobody has named it: the name Edit View's Name field shows
+/// greyed out.
+pub(crate) fn given_view_name(app: &SolveApp, drawing: &Drawing, view: &View, number: usize) -> String {
     // A view with a label is called what its label says: its name, else what the sheet label
     // calls it (`DETAIL A`, a section `A-A`), never nothing.
     if let Some(label) = &view.label {

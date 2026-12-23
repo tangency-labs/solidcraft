@@ -104,6 +104,12 @@ pub enum IssueKind {
     NeedsRepair,
     /// Something was repaired on the way (edges split at a pole, faces turned, gaps covered).
     Repaired,
+    /// The file's length unit is one the reader does not know: its sizes were taken as millimetres.
+    /// In an assembly of several files, [`ImportIssue::part`] names the part's file.
+    UnitAssumed,
+    /// The same of an assembly file ([`ImportIssue::part`]) whose parts are files of their own: the
+    /// places it puts them in were taken as millimetres, and their sizes do not depend on it.
+    PositionUnitAssumed,
     /// The file as a whole: its assembly structure, its limits, its entity ids.
     File,
 }
@@ -115,7 +121,8 @@ pub struct ImportIssue {
     /// The STEP item of the part (`None`: the file as a whole).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item: Option<u64>,
-    /// The part's name in the file (empty: it has none).
+    /// The part's name in the file (empty: it has none), or the name of the file the issue is about
+    /// when the import is made of several.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub part: String,
     /// For each place the file puts the part, the product names from the root to the product
@@ -151,6 +158,17 @@ pub struct ImportCheckProgress {
     pub total: usize,
     /// A token stopped the run: it is finishing, and nothing it finds is kept.
     pub cancelled: bool,
+}
+
+/// How a caller's interruptible wait for an import's check ended (`ImportChecks::wait_until`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ImportCheckWait {
+    /// The checks ran to the end, finding these issues.
+    Finished(Arc<Vec<ImportIssue>>),
+    /// The check run itself was stopped (Cancel); nothing it found is kept.
+    Cancelled,
+    /// The caller's stop fired while the checks are still running; the run itself was left running.
+    Stopped,
 }
 
 /// A kernel's check of an import's parts, which may still run after the import: what an
@@ -377,4 +395,16 @@ impl<B> ImportHeals<B> {
             }
         }
     }
+}
+
+/// Where a kernel keeps the imports it converted between runs, and who computed them: the
+/// application's store (the folder of its cached imports and the model cache's identity), which
+/// the kernel asks for bytes by key. Plain bytes in and out, so a build with no kernel names it too.
+pub trait ImportStore: Send + Sync {
+    /// Who computes what this store keeps: an entry is found only by the same identity.
+    fn identity(&self) -> &str;
+    /// The bytes kept under `key` (64 lowercase hex digits), if any.
+    fn read(&self, key: &str) -> Option<Vec<u8>>;
+    /// Keep `bytes` under `key`; a failure is only an import read again next time.
+    fn write(&self, key: &str, bytes: &[u8]);
 }

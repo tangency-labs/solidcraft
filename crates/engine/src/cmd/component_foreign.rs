@@ -54,14 +54,17 @@ pub(super) fn paste_from_design(s: &mut Session, p: &Value) -> Result<Value> {
     // component (a body seen in another placement without that placement) where that name is
     // free here, else numbered.
     let state = s.model.state();
+    // With the history rolled back, the names bodies get after the marker are taken too.
+    let later = crate::cmd::clipboard::later_body_names(s);
     let mut names: Vec<String> = Vec::new();
     let mut shapes = Vec::new();
     for (i, seen) in copy.bodies.iter().enumerate() {
         let body = copy.world.body(seen).ok_or_else(|| bad(cmd, format!("no body `{seen}` in {}", copy.design)))?;
         let name = copy.names.get(i).unwrap_or(seen);
-        let taken = |n: &str| state.body(n).is_some() || names.iter().any(|x| x == n);
+        let taken = |n: &str| state.body(n).is_some() || later.contains(n) || names.iter().any(|x| x == n);
         let new = if taken(name) { solidcraft_doc::copy_name(name, taken) } else { name.clone() };
-        shapes.push(solidcraft_kernel::transform_matrix(&body.body, into_target)?);
+        let base = body.exchange_body()?;
+        shapes.push(solidcraft_kernel::transform_matrix(&base, into_target)?);
         names.push(new);
     }
     drop(state);
@@ -69,6 +72,8 @@ pub(super) fn paste_from_design(s: &mut Session, p: &Value) -> Result<Value> {
         names.iter().zip(&shapes).map(|(name, body)| solidcraft_kernel::ExportBody { name: name.clone(), body, color: body.color() }).collect();
     let header = solidcraft_kernel::StepHeader { organization: "SolidCraft".into(), ..Default::default() };
     let step = solidcraft_kernel::step_export_bodies(&list, &header)?;
+    let read = solidcraft_kernel::step_import_shared(&step)?;
+    let in_file: Vec<String> = read.bodies.iter().map(|b| b.name.clone()).collect();
     let mut scratch = s.scratch();
     let kind = FeatureKind::Import {
         file: format!("{} (pasted)", copy.design),
@@ -83,7 +88,7 @@ pub(super) fn paste_from_design(s: &mut Session, p: &Value) -> Result<Value> {
     let feature = scratch.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
     if let Some(f) = scratch.doc_mut().feature_mut(id) {
         f.component = to;
-        f.body_names = names.clone();
+        f.body_names = in_file;
     }
     scratch.refresh();
     if let Some(error) = scratch.model.result(id).and_then(|r| r.error.as_ref()) {

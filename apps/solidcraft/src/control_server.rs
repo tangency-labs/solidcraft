@@ -31,8 +31,9 @@ impl Wake {
 
     /// Run the app's logic pass now, so a request just sent is served without waiting for a GUI
     /// frame: a window the compositor has stopped giving frames to (off-screen, another
-    /// workspace) would otherwise answer each request once per second (#743).
-    fn run_logic_now(&self) {
+    /// workspace) would otherwise answer each request once per second (#743). A stop signal wakes
+    /// the window the same way (`system_quit`, #35638).
+    pub(crate) fn run_logic_now(&self) {
         let waker = self.waker.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         if let Some(waker) = waker {
             waker();
@@ -115,6 +116,7 @@ impl Protocol for SolidCraft {
             "param_check": solidcraft_engine::schema::ParamCheck::ALL.map(|l| l.name()),
             "plugin_tools": true,
             "screenshot_labels": ["bodies"],
+            "screenshot_shown": solidcraft_engine::view::PICTURE_SHOWN_KEYS,
             "joint_drive": true,
             "joint_pose": true,
             "assistant_bridge": true,
@@ -160,7 +162,7 @@ pub fn start(listen_on: auth::Listen, ctx: egui::Context, wake: Wake) -> Result<
     let (tx, rx) = channel::<ControlRequest>();
     // Every connection must show the token before anything runs (docs/control-protocol.md).
     let Some(token) = APP.env_token().or_else(server::new_token) else {
-        solidcraft_engine::note!("solidcraft: control server not started: no random token available");
+        solidcraft_engine::note!("SolidCraft: control server not started: no random token available");
         return Err(StartError::Failed("no random token available".into()));
     };
     let listener = match listen_on {
@@ -168,7 +170,7 @@ pub fn start(listen_on: auth::Listen, ctx: egui::Context, wake: Wake) -> Result<
         auth::Listen::Default => auth::bind_with_fallback(APP.default_port, auth::PORT_TRIES),
     };
     let listener = listener.map_err(|e| {
-        solidcraft_engine::note!("solidcraft: control server failed to bind 127.0.0.1: {e}");
+        solidcraft_engine::note!("SolidCraft: control server failed to bind 127.0.0.1: {e}");
         match (listen_on, e.kind()) {
             // In use; Windows reports a port another program holds exclusively as denied.
             (auth::Listen::Exact(port), std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied) => StartError::PortTaken(port),
@@ -179,7 +181,7 @@ pub fn start(listen_on: auth::Listen, ctx: egui::Context, wake: Wake) -> Result<
     let (port, stop) =
         listen_on_listener(listener, token.clone(), tx, ctx, false, wake).ok_or_else(|| StartError::Failed("the listener did not start".into()))?;
     if matches!(listen_on, auth::Listen::Default) {
-        solidcraft_engine::note!("solidcraft: control channel on the default port 127.0.0.1:{port} (Preferences > Assistant turns it off)");
+        solidcraft_engine::note!("SolidCraft: control channel on the default port 127.0.0.1:{port} (Preferences > Assistant turns it off)");
     }
     // The discovery file: where `solidcraft-cli mcp` finds this app with no arguments.
     match APP.write_current_port(port) {
@@ -188,7 +190,7 @@ pub fn start(listen_on: auth::Listen, ctx: egui::Context, wake: Wake) -> Result<
                 *p = Some((port, token.clone()));
             }
         }
-        Err(e) => solidcraft_engine::note!("solidcraft: could not write the control discovery file ({e})"),
+        Err(e) => solidcraft_engine::note!("SolidCraft: could not write the control discovery file ({e})"),
     }
     let stop = Box::new(move || {
         stop.stop();
@@ -204,7 +206,7 @@ pub fn start(listen_on: auth::Listen, ctx: egui::Context, wake: Wake) -> Result<
                 files.retain(|(p, _)| *p != path);
             }
         }
-        solidcraft_engine::note!("solidcraft: control channel on 127.0.0.1:{port} closed");
+        solidcraft_engine::note!("SolidCraft: control channel on 127.0.0.1:{port} closed");
     });
     Ok(control_switch::Started { port, requests: rx, stop })
 }
@@ -215,13 +217,13 @@ pub fn start(listen_on: auth::Listen, ctx: egui::Context, wake: Wake) -> Result<
 /// requests go to `tx`, where the chat's gate reads them; one may wait long for the user's Allow.
 pub fn listen_agent(tx: Sender<ControlRequest>, ctx: egui::Context, wake: &Wake) -> Option<u16> {
     let Some(token) = server::new_token() else {
-        solidcraft_engine::note!("solidcraft: agent chat endpoint not started: no random token available");
+        solidcraft_engine::note!("SolidCraft: agent chat endpoint not started: no random token available");
         return None;
     };
     let listener = match TcpListener::bind(("127.0.0.1", 0)) {
         Ok(l) => l,
         Err(e) => {
-            solidcraft_engine::note!("solidcraft: control server failed to bind 127.0.0.1: {e}");
+            solidcraft_engine::note!("SolidCraft: control server failed to bind 127.0.0.1: {e}");
             return None;
         }
     };
@@ -243,27 +245,27 @@ fn listen_on_listener(
     match APP.token_path(port) {
         Some(path) => match APP.write_token_file(&path, &token) {
             Ok(()) => {
-                solidcraft_engine::note!("solidcraft: control server listening on 127.0.0.1:{port} (token in {})", path.display());
+                solidcraft_engine::note!("SolidCraft: control server listening on 127.0.0.1:{port} (token in {})", path.display());
                 if let Ok(mut files) = TOKEN_FILES.lock() {
                     files.push((path, token.clone()));
                 }
             }
             Err(e) => solidcraft_engine::note!(
-                "solidcraft: control server listening on 127.0.0.1:{port}, but its token file {} could not be written ({e}); \
+                "SolidCraft: control server listening on 127.0.0.1:{port}, but its token file {} could not be written ({e}); \
                  clients need SOLIDCRAFT_CONTROL_TOKEN",
                 path.display()
             ),
         },
         None => {
             solidcraft_engine::note!(
-                "solidcraft: control server listening on 127.0.0.1:{port}; no data folder for its token, clients need SOLIDCRAFT_CONTROL_TOKEN"
+                "SolidCraft: control server listening on 127.0.0.1:{port}; no data folder for its token, clients need SOLIDCRAFT_CONTROL_TOKEN"
             )
         }
     }
     match hub(ctx, wake).listen_stoppable(listener, token, tx, patient) {
         Ok(stop) => Some((port, stop)),
         Err(e) => {
-            solidcraft_engine::note!("solidcraft: control server not started: {e}");
+            solidcraft_engine::note!("SolidCraft: control server not started: {e}");
             None
         }
     }
@@ -356,6 +358,7 @@ mod tests {
         let r = watcher(json!({"id": 0, "method": "control.capabilities", "token": token}));
         assert_eq!((&r["ok"], &r["result"]["param_check"]), (&json!(true), &json!(["off", "warn", "strict"])), "{r}");
         assert_eq!(r["result"]["screenshot_labels"], json!(["bodies"]), "{r}");
+        assert_eq!(r["result"]["screenshot_shown"], json!(["isolate", "hide", "opacity"]), "{r}");
         // The Assistant bridge's methods (#23624) are advertised, so a client need not probe them.
         assert_eq!(r["result"]["assistant_bridge"], true, "{r}");
         // The app's version (#25220), so a client can check it before it changes anything.

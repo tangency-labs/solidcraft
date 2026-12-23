@@ -93,12 +93,7 @@ pub fn chart_parameters(
     near: Option<[f64; 2]>,
     tolerance: f64,
 ) -> Option<[f64; 2]> {
-    solidcore::eval::plan::uv::qualified_parameters(
-        surface,
-        solidcore_convert::vec3(point),
-        near,
-        tolerance,
-    )
+    solidcore::eval::plan::uv::qualified_parameters(surface, point, near, tolerance)
 }
 
 /// Verify that one outer trim follows all sides of the chart rectangle.
@@ -279,6 +274,20 @@ impl FaceSurface {
     pub fn normal(&self, uv: [f64; 2]) -> Result<[f64; 3]> {
         run("face_surface::normal", |k| {
             fe::normal(k, &self.face, uv).map(triple)
+        })
+    }
+
+    /// The two principal curvatures `[k1, k2]` (1/mm, `k1 >= k2`) at the face's (u, v), signed
+    /// positive where the surface bends towards [`Self::normal`]: the exact surface's, so a
+    /// blend's are its definition's, not its net's.
+    ///
+    /// # Errors
+    ///
+    /// The kernel's refusal at a singular point (a pole, an apex), where the fundamental forms
+    /// degenerate, or of the evaluation.
+    pub fn principal_curvatures(&self, uv: [f64; 2]) -> Result<[f64; 2]> {
+        run("face_surface::principal_curvatures", |k| {
+            fe::principal_curvatures(k, &self.face, uv)
         })
     }
 
@@ -478,33 +487,44 @@ pub fn analytic_on_written_form(
     form: solidcore::nurbs::b_spline_surface::BSplineSurface,
     found: &solidcore::surface::surface::Surface,
 ) -> solidcore::Result<Option<solidcore::surface::surface::Surface>> {
-    match solidcore::surface::implicit::AnalyticSupport::of(found) {
+    match AnalyticSupport::of(found) {
         Some(support) => support.build(k, form).map(Some),
         None => Ok(None),
     }
 }
 
-/// The cone of `placement`, `base_radius` and signed `semi_angle_deg` (degrees), a reader's own
-/// numbers for a face it wrote as a cone, on `form`, that face's NURBS as written: the kernel's
-/// `AnalyticSupport::build`, which proves that `form` lies on the cone and evaluates as it at its
-/// own parameters, and takes `form` as its NURB. For a form too narrow to give the cone back by
-/// recognition (#29944: a band 0.008 mm wide 14 m from the axis).
+/// The cone `found` a reader recognised in a face's NURBS `form`, with its own numbers and
+/// generator heights, carrying `form` as its NURB where it evaluates as that form, so the face
+/// writes the same form again and the next read finds the same cone: the kernel's
+/// `found_cone_on_form`. `None` for another surface, or where the cone does not so evaluate.
+///
+/// # Errors
+/// The kernel's: those of the form's knots and of the evaluations, a cancellation.
+pub fn found_cone_on_form(
+    k: &Kernel,
+    found: &solidcore::surface::surface::Surface,
+    form: &solidcore::nurbs::b_spline_surface::BSplineSurface,
+) -> solidcore::Result<Option<solidcore::surface::surface::Surface>> {
+    solidcore::surface::implicit::found_cone_on_form(k, found, form)
+}
+
+/// A sphere, cone, torus, cylinder or plane given by its numbers, as a reader's label names it.
+pub use solidcore::surface::implicit::AnalyticSupport;
+
+/// The surface of a reader's own numbers `label` on `form`, the face's NURBS as written, where
+/// the reader needs it: the kernel's `AnalyticSupport::build_unless_found_stands`. `found` is the
+/// surface the reader worked back out of the form; `None` is returned where the form proves it,
+/// and where the label gives no surface.
 ///
 /// # Errors
 /// The kernel's, as [`analytic_on_written_form`]'s.
-pub fn cone_on_written_form(
+pub fn label_unless_found_stands(
     k: &Kernel,
-    form: solidcore::nurbs::b_spline_surface::BSplineSurface,
-    placement: solidcore::geom::axis2_placement::Axis2Placement,
-    base_radius: f64,
-    semi_angle_deg: f64,
-) -> solidcore::Result<solidcore::surface::surface::Surface> {
-    solidcore::surface::implicit::AnalyticSupport::Cone {
-        placement,
-        base_radius,
-        semi_angle_deg,
-    }
-    .build(k, form)
+    label: &AnalyticSupport,
+    form: &solidcore::nurbs::b_spline_surface::BSplineSurface,
+    found: Option<&solidcore::surface::surface::Surface>,
+) -> solidcore::Result<Option<solidcore::surface::surface::Surface>> {
+    label.build_unless_found_stands(k, form, found)
 }
 
 use solidcore::query::walls_square::Wall;

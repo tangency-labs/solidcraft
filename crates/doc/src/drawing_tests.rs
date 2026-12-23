@@ -49,6 +49,9 @@ pub(crate) fn plate() -> Drawing {
         documents: Some(SheetComponent { source: plate_id, component: 0 }),
         excluded: Excluded { count: false, print: true },
         line_group: None,
+        terminator: None,
+        saved_zones: false,
+        scale: None,
     }));
     Arc::make_mut(&mut d.sheets[0]).documents = Some(SheetComponent { source: plate_id, component: 7 });
     Arc::make_mut(&mut d.properties).set(crate::metadata::Owner::Design, "author", json!("Jane Doe")).unwrap();
@@ -67,6 +70,7 @@ pub(crate) fn plate() -> Drawing {
             breaks: None,
             label: None,
             rotation: 0.0,
+            name: String::new(),
         })]);
         id
     };
@@ -88,6 +92,8 @@ pub(crate) fn plate() -> Drawing {
             edges: edges.map(String::from).to_vec(),
             centre: false,
             end_of_first: None,
+            extreme: None,
+            extreme_along: None,
             path: Vec::new(),
         })
     };
@@ -100,7 +106,7 @@ pub(crate) fn plate() -> Drawing {
             reading: Reading::Projected,
         },
         DimensionKind::Length { edge: edge("F1:front|F1:top"), direction: LinearDirection::Along(Vec2::new(1.0, 1.0)), reading: Reading::Projected },
-        DimensionKind::Angle { a: edge("F1:front|F1:top"), b: edge("F2:chamfer|F1:front"), reading: Reading::True, other_side: true },
+        DimensionKind::Angle { a: edge("F1:front|F1:top").into(), b: edge("F2:chamfer|F1:front").into(), reading: Reading::True, other_side: true },
     ];
     let texts = [(TextPlace::Centred, None), (TextPlace::At([0.0, -20.0]), None), (TextPlace::At([12.5, 30.0]), Some("≈45°".to_string()))];
     for (kind, (text, override_text)) in measures.into_iter().zip(texts) {
@@ -114,10 +120,14 @@ pub(crate) fn plate() -> Drawing {
             decimals: 1,
             override_text,
             tolerance: None,
+            role: Default::default(),
             last_good: None,
             from_model: None,
             text_height: None,
             length_format: None,
+            first_end: None,
+            second_end: None,
+            extension_from_point: false,
         })]);
     }
     let id = d.allocate_id(&mut id_source).unwrap();
@@ -158,6 +168,45 @@ fn refused(d: &Drawing, edit: impl FnOnce(&mut Value)) -> String {
     let mut v = file(d);
     edit(&mut v);
     refusal(&v)
+}
+
+/// An ANSI sheet's border stays where the default zones put it until the drawing is set to ASME, whose
+/// wider strip then moves only the drawing border in. A drafting profile saved with the drawing goes
+/// before that setting. (A drawing 0.69.0 saved as ASME keeps its border:
+/// `an_asme_drawing_saved_by_0_69_0_keeps_its_border_until_asme_is_set_again`, in the engine.)
+#[test]
+fn saved_ansi_borders_only_move_for_explicit_asme_zones() {
+    use crate::drafting_profile::DraftingProfile;
+    use solidcraft_geom::drawing_sheet::LabelAlign;
+
+    let mut drawing = bare();
+    let sheet = Arc::make_mut(&mut drawing.sheets[0]);
+    sheet.sheet = drawing_sheet::Sheet::standard(PaperSize::AnsiB, Orientation::Landscape);
+    sheet.border = Some(DrawingBorderProfile::iso());
+
+    let assert_zone_cap = |layout: &SheetLayout, cap_mm| {
+        let labels = layout.frame_labels();
+        assert!(labels.iter().any(|label| label.align == LabelAlign::Centre));
+        assert!(labels.iter().filter(|label| label.align == LabelAlign::Centre).all(|label| label.cap_mm == cap_mm));
+    };
+    let original = sheet.border_layout().unwrap().unwrap();
+    let saved = read(&file(&drawing)).unwrap();
+    let sheet = &saved.sheets[0];
+    assert_eq!(saved.sheet_border_layout(sheet).unwrap().as_ref(), Some(&original));
+    assert_eq!(saved.sheet_drawing_space(sheet).unwrap(), original.drawing_border);
+    assert_zone_cap(&original, 3.5);
+
+    drawing.gdt_standard = Some(solidcraft_geom::gdt::Standard::AsmeY14_5_2018);
+    let saved = read(&file(&drawing)).unwrap();
+    let sheet = &saved.sheets[0];
+    let asme = saved.sheet_border_layout(sheet).unwrap().unwrap();
+    assert!(asme.drawing_border.min.x > original.drawing_border.min.x);
+    assert_eq!(asme.grid_border, original.grid_border);
+    assert_zone_cap(&asme, 6.0);
+
+    drawing.drafting_profile = Some(DraftingProfile::default());
+    let saved = read(&file(&drawing)).unwrap();
+    assert_eq!(saved.sheet_border_layout(&saved.sheets[0]).unwrap().as_ref(), Some(&original));
 }
 
 /// A drawing reads back as it was saved, and save, open and save again writes the same bytes, as
@@ -617,7 +666,7 @@ fn damaged_files_are_refused_and_never_patched() {
     let unknown: [fn(&mut Value); 8] = [
         |v| v["annotations"] = json!([]),
         |v| v["sources"][0]["name"] = json!("Plate"),
-        |v| v["sheets"][0]["scale"] = json!(1),
+        |v| v["sheets"][0]["zoom"] = json!(1),
         |v| v["sheets"][0]["sheet"]["colour"] = json!("white"),
         |v| v["sheets"][0]["border"]["style"] = json!("iso"),
         |v| v["sheets"][0]["documents"]["view"] = json!(1),
@@ -1102,6 +1151,55 @@ fn a_custom_drafting_profile_keeps_trailing_zeros_outside_mm() {
     built_in.gdt_standard = Some(solidcraft_geom::gdt::Standard::AsmeY14_5_2018);
     assert!(!built_in.dimension_number_format("mm").trailing_zeros);
     assert!(built_in.dimension_number_format("in").trailing_zeros);
+}
+
+#[test]
+fn a_sheet_border_uses_saved_zone_dimensions_not_the_profile_name() {
+    use crate::drafting_profile::{BorderZones, DraftingProfile};
+    use solidcraft_geom::drawing_sheet::LabelAlign;
+
+    let mut drawing = bare();
+    let record = Arc::make_mut(&mut drawing.sheets[0]);
+    record.sheet = drawing_sheet::Sheet::standard(PaperSize::A3, Orientation::Landscape);
+    record.border = Some(DrawingBorderProfile::iso());
+    let base = record.border.unwrap();
+    let iso = base.layout(&record.sheet).unwrap();
+    let profile = DraftingProfile {
+        id: "house_border".into(),
+        border_zones: Some(BorderZones { cap_mm: 6.0, min_cap_mm: 6.0, strip_mm: 10.0, tight_strip_mm: 8.5 }),
+        ..DraftingProfile::default()
+    };
+    drawing.drafting_profile = Some(profile);
+    let opened = read(&file(&drawing)).unwrap();
+    let sheet = &opened.sheets[0];
+    let resolved = opened.sheet_border_layout(sheet).unwrap().unwrap();
+    assert_eq!(sheet.border, Some(base));
+    assert_eq!(resolved.grid_border, iso.grid_border);
+    assert!(resolved.drawing_border.min.x > iso.drawing_border.min.x);
+    let labels = resolved.frame_labels();
+    assert!(labels.iter().any(|label| label.align == LabelAlign::Centre));
+    assert!(labels.iter().filter(|label| label.align == LabelAlign::Centre).all(|label| label.cap_mm == 6.0));
+}
+
+#[test]
+fn a_title_block_keeps_its_space_with_the_tighter_zone_strip() {
+    use solidcraft_geom::drawing_sheet::{LabelAlign, SheetSize};
+    use solidcraft_geom::gdt::Standard;
+
+    let mut drawing = bare();
+    drawing.gdt_standard = Some(Standard::AsmeY14_5_2018);
+    let sheet = Arc::make_mut(&mut drawing.sheets[0]);
+    sheet.sheet = drawing_sheet::Sheet { size: SheetSize::Custom { sides_mm: [205.0, 90.0] }, orientation: Orientation::Landscape };
+    sheet.border = Some(DrawingBorderProfile::iso());
+    sheet.title_block = Some(solidcraft_geom::title_block::default_block());
+    let original = sheet.border.unwrap().layout(&sheet.sheet).unwrap();
+    let sheet = &drawing.sheets[0];
+    let tight = drawing.sheet_border_layout(sheet).unwrap().unwrap();
+    assert_eq!(tight.drawing_border, original.drawing_border);
+    assert!(drawing.sheet_title_block_layout(sheet).unwrap().is_some());
+    let labels = tight.frame_labels();
+    assert!(labels.iter().any(|label| label.align == LabelAlign::Centre));
+    assert!(labels.iter().filter(|label| label.align == LabelAlign::Centre).all(|label| label.cap_mm == 6.0));
 }
 
 #[test]
@@ -2202,6 +2300,52 @@ fn sheet_fill_records_keep_sorted_snapshots_global_ids_and_sheet_ownership() {
     assert_eq!(file(&reopened), value);
 }
 
+/// A template's format sketches bring their fills, on the copies, and a hatch's pattern once: the
+/// drawing's own when it has one just like it. The same format, its sketches in another order or
+/// read back from a file, changes nothing; another fill is another format.
+#[test]
+fn a_templates_format_brings_its_fills_and_compares_in_any_order() {
+    use crate::drawing::template;
+    use crate::ids::IdSource;
+    let (doc, id, _) = w38d_record_fixture(false);
+    let source = (**doc.drawing(id).unwrap()).clone();
+    let mut chosen = template::built_in("iso-a3-part").unwrap().unwrap();
+    let on = chosen.sheets[0].id;
+    let framed = SheetSketch { id: 41, owner: Owner::Sheet(on), format: true, ..(*source.sketches[0]).clone() };
+    let other = SheetSketch { id: 42, name: "Second frame".into(), ..framed.clone() };
+    chosen.sketches.extend([Arc::new(framed), Arc::new(other)]);
+    chosen.patterns.push(source.patterns[0].clone());
+    let solid = (*source.fills[0]).clone();
+    let hatched = SketchFill { id: 73, paint: FillPaint::Hatch { pattern: 71, pen_width_mm: 0.25 }, ..solid.clone() };
+    let second = SketchFill { id: 74, sketch: 42, ..hatched.clone() };
+    chosen.fills.extend([solid, hatched, second].map(Arc::new));
+    template::check(&chosen).unwrap();
+    let target =
+        template::instantiate(&template::built_in("iso-a3-part").unwrap().unwrap(), "Filled", &BTreeSet::new(), &mut IdSource::seeded(1)).unwrap();
+    let mut ids = IdSource::seeded(2);
+    let (applied, changed) = template::apply(&target, &chosen, &mut ids).unwrap();
+    assert!(changed[0].format, "{changed:?}");
+    assert_eq!((applied.sketches.len(), applied.fills.len(), applied.patterns.len()), (2, 3, 1), "one pattern for both hatches");
+    let copies: BTreeSet<u64> = applied.sketches.iter().map(|s| s.id).collect();
+    assert!(applied.fills.iter().all(|f| copies.contains(&f.sketch) && ![70, 73, 74].contains(&f.id)), "{:?}", applied.fills);
+    let pattern = applied.patterns[0].id;
+    let hatches = applied.fills.iter().filter(|f| matches!(f.paint, FillPaint::Hatch { .. }));
+    assert!(hatches.clone().count() == 2 && hatches.into_iter().all(|f| f.paint == FillPaint::Hatch { pattern, pen_width_mm: 0.25 }));
+    let mut turned = applied.clone();
+    turned.sketches.reverse();
+    let reopened = read(&file(&applied)).unwrap();
+    for d in [&applied, &turned, &reopened] {
+        let (again, changed) = template::apply(d, &chosen, &mut ids).unwrap();
+        assert!(changed.is_empty(), "{changed:?}");
+        assert_eq!(again.patterns.len(), 1);
+    }
+    let mut refilled = chosen.clone();
+    Arc::make_mut(&mut refilled.fills[0]).paint = FillPaint::Hatch { pattern: 71, pen_width_mm: 0.5 };
+    let (again, changed) = template::apply(&applied, &refilled, &mut ids).unwrap();
+    assert!(changed[0].format, "{changed:?}");
+    assert_eq!((again.fills.len(), again.patterns.len()), (3, 1), "the old fills go, and the pattern is the one it has");
+}
+
 /// A fill's region is in its sketch's units and goes on paper as it is. A view sketch's are model
 /// millimetres in its view, so a fill on one is refused until fills are placed through their view.
 #[test]
@@ -2443,12 +2587,13 @@ fn sheet_fill_profile_search_refuses_shared_conic_clamping_and_tiny_arc_widening
 }
 
 #[test]
-fn sheet_sketch_unsupported_equations_and_centerlines_are_refused_before_solving_or_saving() {
+fn sheet_sketch_equations_and_construction_centerlines_are_refused_before_solving_or_saving() {
     for centerline in [false, true] {
         let mut drawing = read(&paper_sketch_file()).unwrap();
         let record = Arc::make_mut(&mut drawing.sketches[0]);
         let expected = if centerline {
             record.sketch.curves[0].centerline = true;
+            record.sketch.curves[0].construction = true;
             "centerline"
         } else {
             record.sketch.equations.push(solidcraft_sketch::EquationCurve {
@@ -2597,4 +2742,28 @@ fn the_streamed_reader_reads_every_field_a_drawing_saves() {
     wire.sort_unstable();
     record.sort_unstable();
     assert_eq!(wire, record, "DrawingWire reads exactly RECORD_FIELDS");
+}
+
+/// A design whose drawings alone changed is told from one that changed more by one field-by-field
+/// compare that leaves the named parts out (#30731), with no copy of either design.
+#[test]
+fn a_design_differs_only_in_its_drawings_when_nothing_else_changed() {
+    use crate::DesignPart;
+    let mut before = crate::Document::new("Plate");
+    before.drawings = vec![Arc::new(plate())];
+    let mut after = before.clone();
+    after.drawings = vec![Arc::new(Drawing { name: "Details".into(), ..plate() })];
+    assert!(after.differs_only_in_drawings(&before));
+    assert!(after.same_apart_from(&before, &[DesignPart::Drawings]));
+    assert!(after != before && !after.same_apart_from(&before, &[]), "the drawings differ");
+    assert!(!after.same_apart_from(&before, &[DesignPart::Render]), "only the parts named are left out");
+    let mut more = after.clone();
+    more.name = "Plate 2".into();
+    assert!(!more.differs_only_in_drawings(&before), "its name changed too");
+    assert!(!more.same_apart_from(&before, &[DesignPart::Drawings]));
+    let mut id = before.clone();
+    id.next_id += 1;
+    assert!(id.same_apart_from(&before, &[DesignPart::Browser]), "a new browser group takes an id");
+    assert!(!id.same_apart_from(&before, &[DesignPart::Drawings]));
+    assert!(before.clone() == before, "a copy is the same design");
 }

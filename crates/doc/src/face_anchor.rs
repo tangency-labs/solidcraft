@@ -1,5 +1,5 @@
-//! Exact ordinary face attachments. Missing identities never invoke a proximity fallback; the one
-//! fallback is an extrude cap whose sketch loop changed (`Document::anchored_face_indices`).
+//! Exact face attachments. Explicit linked updates may recover a face on the same surface at
+//! its stored pick; ordinary evaluation never uses a proximity fallback.
 use crate::config::ConfigFaceTarget;
 use crate::{DocError, Document, EmbossFace, FeatureKind, Model, ModelBody, ModelState, PlaneRef, Result};
 use cad_geom::det::DetMath;
@@ -7,6 +7,9 @@ use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use solidcraft_geom::prelude::*;
+
+/// What [`Document::rebind_faces`] calls a face painted in this design while it works.
+const OWN_LOOK: &str = "painted face";
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -27,6 +30,10 @@ pub struct FaceAnchor {
     /// Origin and x direction in the exact canonical face plane's coordinates.
     pub coordinates: [f64; 2],
     pub x_axis: [f64; 2],
+    /// Saved in format 48 or before: on a reversed plane face of an imported body, `coordinates`
+    /// and `x_axis` are in 0.30.1's frame, the surface's axes swapped (#15891).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub old_kernel_frame: bool,
     /// The frame of a face named by its history ([`crate::config::FaceCertificate::Lineage`])
     /// takes the in-place Moves of its body too, as 0.52 and 0.53 measured it (formats 75 and 76,
     /// T-2073). Such an anchor of those designs gets it as they open, so it stays where it was
@@ -112,6 +119,12 @@ impl FaceAnchor {
         if doc.model_body_component(body) != self.component {
             return Err(DocError::Invalid("attached face's component ownership changed; reattach explicitly".into()));
         }
+        // In one component, through one placement, no placement comes between the two: the
+        // attachment holds wherever the component is placed, also once that placement has moved
+        // into another component.
+        if author == self.component && self.path == self.author_path && self.placement.is_none() {
+            return Ok(doc.model_body_offset(body).copied().unwrap_or(crate::IDENTITY));
+        }
         let inverse = crate::mat_inverse(&self.author_frame(doc, author)?)
             .ok_or_else(|| DocError::Invalid("attached sketch author frame is invalid".into()))?;
         // Resolve both paths even with a captured placement: a missing or reparented source
@@ -151,9 +164,58 @@ fn has_face_reference(plane: &PlaneRef) -> bool {
     }
 }
 
+// Resolve a replacement only from the old surface and this reference's own pick.
+// The kernel checks both surface membership and the trimmed boundary.
+fn linked_face_at(old: &ModelBody, new: &ModelBody, name: &str, point: Vec3) -> Option<usize> {
+    let old_indices = crate::naming::faces_with_stem(old, name);
+    let old_index = if old_indices.len() == 1 {
+        *old_indices.first()?
+    } else {
+        let mut exact = old_indices.into_iter().filter(|&index| old.body.point_lies_on_face(index, point, 1e-6).ok().flatten().is_some());
+        let index = exact.next()?;
+        if exact.next().is_some() {
+            return None;
+        }
+        index
+    };
+    let surface = old.body.face_exact(old_index)?;
+    let region = new.body.exact_bounds().ok()?;
+    let tolerance = 1e-6;
+    // A lemon (a turned barrel's side, #34092) is compared by its exact surface, as before it was
+    // read as a torus.
+    let analytic = solidcraft_kernel::face_surface(&old.body, old_index).filter(|s| !s.is_lemon());
+    let mut candidates = (0..new.body.face_count()).filter(|&index| {
+        let same = match (analytic.as_ref(), solidcraft_kernel::face_surface(&new.body, index).filter(|s| !s.is_lemon())) {
+            (Some(a), Some(b)) => solidcraft_kernel::same_surface(a, &b, tolerance, &region),
+            _ => new.body.face_exact(index).is_some_and(|b| solidcraft_kernel::same_exact_surface(&surface, &b, tolerance)),
+        };
+        same && new.body.point_lies_on_face(index, point, tolerance).ok().flatten().is_some()
+    });
+    let found = candidates.next()?;
+    candidates.next().is_none().then_some(found)
+}
+
+// Each wall of a between-faces origin has its own pick, independent of the inner snap.
+fn joint_face_picks(snap: &mut crate::joints::Snap) -> Vec<(&mut String, Vec3)> {
+    use crate::joints::Snap;
+    match snap {
+        Snap::FaceCenter { pick, face, .. } | Snap::CircleCenter { pick, face, .. } | Snap::Edge { pick, face, .. } => {
+            face.iter_mut().map(|name| (name, *pick)).collect()
+        }
+        Snap::BetweenFaces { a, b, snap } => {
+            let mut picks = vec![(&mut a.face, a.pick), (&mut b.face, b.pick)];
+            if let Some(inner) = snap {
+                picks.extend(joint_face_picks(inner));
+            }
+            picks
+        }
+        _ => Vec::new(),
+    }
+}
+
 impl Document {
     /// Renew exact import certificates after an explicit linked-source replacement. Match
-    /// only the old face's persistent name, as linked joints do; never use its picked point.
+    /// the persistent name first, then the same surface at the reference’s stored pick.
     /// Persisting the renewed certificate also keeps the attachment valid after Break Link.
     /// One source: [`Document::rebind_linked_faces_batch`] of one.
     pub fn rebind_linked_faces(&mut self, feature: u64, before: &ModelState, after: &ModelState) -> Vec<String> {
@@ -167,9 +229,9 @@ impl Document {
     ///
     /// One copy for all the sources reads what a copy of its own, taken after the sources before
     /// it, read. A renewal writes only face attachments: the anchors inside the features' kinds
-    /// (`PlaneRef::Face { anchor }`, their target, coordinates and axis), the configured face
-    /// appearances, the print faces and the face appearances (the design's and those its links
-    /// inherit). The copy is read, through [`Document::configuration_face_indices`],
+    /// (`PlaneRef::Face { anchor }`, their target, coordinates and axis) and the canvases'
+    /// planes, the configured face appearances, the print faces and the face appearances (the
+    /// design's and those its links inherit). The copy is read, through [`Document::configuration_face_indices`],
     /// [`Document::configuration_face_certificate`] and `anchor_canonical_plane` (whose anchor is
     /// the design's own, never the copy's), only for: the features' ids, names, components,
     /// `suppressed` and kinds apart from their face anchors (which kind made a face, an extrude's
@@ -186,8 +248,35 @@ impl Document {
             }
             None
         };
+        // A joint face that Update Links split follows the piece at its own pick, per source.
+        for &(feature, before, after) in links {
+            for origin in self
+                .assembly
+                .joints
+                .iter_mut()
+                .flat_map(|joint| [&mut joint.a, &mut joint.b])
+                .chain(self.assembly.origins.iter_mut().map(|named| &mut named.origin))
+            {
+                let Some(component) = self.occurrences.iter().find(|o| o.id == origin.part()).map(|o| o.component) else { continue };
+                for (name, pick) in joint_face_picks(&mut origin.snap) {
+                    for old in before.bodies.iter().filter(|b| b.component == component && b.feature == feature) {
+                        let Some(new) = after.bodies.iter().find(|b| b.definition_name() == old.definition_name()) else { continue };
+                        if crate::naming::faces_with_stem(new, name).len() == 1 {
+                            continue;
+                        }
+                        let local =
+                            self.body_offsets.get(old.definition_name()).and_then(crate::mat_inverse).map_or(pick, |m| crate::apply_point(&m, pick));
+                        if let Some(index) = linked_face_at(old, new, name, local)
+                            && let Some(replacement) = crate::naming::face_names(new).get(index)
+                        {
+                            *name = replacement.clone();
+                        }
+                    }
+                }
+            }
+        }
         // The same walk as the renewal, which renews nothing without a design to read.
-        self.rebind_faces(None, None, 0, &ModelState::default(), &ModelState::default(), &seen, &|_| true);
+        self.rebind_faces(None, None, Become::Feature(0), &ModelState::default(), After::Now(&ModelState::default()), &seen, &|_| true);
         let held = held.into_inner();
         if held.is_empty() {
             return notes;
@@ -203,8 +292,33 @@ impl Document {
                 (target.origin_feature == feature && matches!(target.certificate, Some(crate::config::FaceCertificate::Imported { .. })))
                     .then(|| target.name.clone())
             };
-            *note = self.rebind_faces(Some(&snapshot), None, feature, before, after, &pick, &|_| true);
+            *note = self.rebind_faces(Some(&snapshot), None, Become::Feature(feature), before, After::Now(after), &pick, &|_| true);
         }
+        notes
+    }
+
+    /// Whether a canvas or decal is attached to a face of the bodies linked Import `feature` makes.
+    pub fn has_canvas_on_linked_face(&self, feature: u64) -> bool {
+        self.canvases.iter().any(|c| plane_face_anchor(&c.plane).is_some_and(|anchor| anchor.target.origin_feature == feature))
+    }
+
+    /// [`Document::rebind_linked_faces`] for the canvases and decals alone: what else is on the
+    /// linked faces stays as it is.
+    pub fn rebind_linked_canvases(&mut self, feature: u64, before: &ModelState, after: &ModelState) -> Vec<String> {
+        if !self.has_canvas_on_linked_face(feature) {
+            return Vec::new();
+        }
+        let mut images = self.clone();
+        images.configs.columns.clear();
+        images.print_faces.clear();
+        images.appearances.faces.clear();
+        images.links.clear();
+        let pick = |target: &ConfigFaceTarget| {
+            (target.origin_feature == feature && matches!(target.certificate, Some(crate::config::FaceCertificate::Imported { .. })))
+                .then(|| target.name.clone())
+        };
+        let notes = images.rebind_faces(Some(self), None, Become::Feature(feature), before, After::Now(after), &pick, &|_| false);
+        self.canvases = images.canvases;
         notes
     }
 
@@ -222,6 +336,55 @@ impl Document {
         before: &ModelState,
         after: &ModelState,
     ) -> Vec<String> {
+        self.rebind_frozen_faces_with(before_doc, body, feature, renamed, before, After::Now(after))
+    }
+
+    /// [`Document::rebind_frozen_faces`] with the state after given as `After`: Remove History
+    /// passes how to build it ([`After::Later`]), since most bodies have no attachment on their
+    /// faces and that build is a whole evaluation of the design.
+    pub fn rebind_frozen_faces_with(
+        &mut self,
+        before_doc: &Document,
+        body: &str,
+        feature: u64,
+        renamed: &std::collections::BTreeMap<String, String>,
+        before: &ModelState,
+        after: After<'_>,
+    ) -> Vec<String> {
+        self.rebind_body_faces(before_doc, body, feature, Become::Feature(feature), renamed, before, after)
+    }
+
+    /// The other way round: the base feature `base` goes, and the body the features before it build
+    /// takes its place again. That body is called `rebuilt` in `after`; the attachments keep the
+    /// name `body`. `renamed` gives each of the base feature's face names the full name of the face
+    /// it is on that body, whichever feature made it. An attachment moves only where its face lies
+    /// in the same plane in `after`, so that what is on it stays in place; any other is left as it
+    /// is and said.
+    #[expect(clippy::too_many_arguments, reason = "the arguments of `rebind_frozen_faces_with`, and the body's name")]
+    pub fn rebind_unfrozen_faces_with(
+        &mut self,
+        before_doc: &Document,
+        body: &str,
+        base: u64,
+        rebuilt: &str,
+        renamed: &std::collections::BTreeMap<String, String>,
+        before: &ModelState,
+        after: After<'_>,
+    ) -> Vec<String> {
+        self.rebind_body_faces(before_doc, body, base, Become::Body(rebuilt), renamed, before, after)
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "the two public forms, and which feature the faces become")]
+    fn rebind_body_faces(
+        &mut self,
+        before_doc: &Document,
+        body: &str,
+        feature: u64,
+        becomes: Become<'_>,
+        renamed: &std::collections::BTreeMap<String, String>,
+        before: &ModelState,
+        after: After<'_>,
+    ) -> Vec<String> {
         let pick = |target: &ConfigFaceTarget| {
             if target.body != body {
                 return None;
@@ -235,10 +398,10 @@ impl Document {
         #[cfg(test)]
         rebind_tests::count(|c| c.clones += 1);
         let doc = self.clone();
-        self.rebind_faces(Some(&doc), Some(before_doc), feature, before, after, &pick, &|id| later.contains(&id))
+        self.rebind_faces(Some(&doc), Some(before_doc), becomes, before, after, &pick, &|id| later.contains(&id))
     }
 
-    /// The face attachments `pick` names a face of `feature`'s for (by its name there), given that
+    /// The face attachments `pick` names a face of `becomes`'s for (by its name there), given that
     /// face's certificate in `after`, with sketches on them kept where they were in `before`.
     /// `doc` is a copy of this design to read while its attachments are written, `before_doc` the
     /// design `before` was evaluated from, when it is not this one. Only the features `moves`
@@ -248,22 +411,30 @@ impl Document {
         &mut self,
         doc: Option<&Document>,
         before_doc: Option<&Document>,
-        feature: u64,
+        becomes: Become<'_>,
         before: &ModelState,
-        after: &ModelState,
+        after: After<'_>,
         pick: &dyn Fn(&ConfigFaceTarget) -> Option<String>,
         moves: &dyn Fn(u64) -> bool,
     ) -> Vec<String> {
+        // Built at the first face that needs it, then kept.
+        let later = std::cell::OnceCell::new();
+        let after = || -> &ModelState {
+            match &after {
+                After::Now(state) => state,
+                After::Later(make) => later.get_or_init(make).as_ref(),
+            }
+        };
         use crate::config::FaceCertificate;
         use crate::feature_geometry::Geo;
         use crate::walk::Walk;
 
-        fn plane<'a>(p: &'a mut PlaneRef, depth: usize, targets: &mut Vec<&'a mut FaceAnchor>) {
+        fn plane<'a>(p: &'a mut PlaneRef, depth: usize, targets: &mut Vec<(&'a mut FaceAnchor, Vec3)>) {
             if depth > 64 {
                 return;
             }
             match p {
-                PlaneRef::Face { anchor: Some(anchor), .. } => targets.push(anchor),
+                PlaneRef::Face { anchor: Some(anchor), at, .. } => targets.push((anchor, *at)),
                 PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => plane(base, depth + 1, targets),
                 PlaneRef::ThroughPoint { base, point } => {
                     plane(base, depth + 1, targets);
@@ -297,7 +468,7 @@ impl Document {
                 _ => {}
             }
         }
-        fn geometry<'a>(g: &'a mut crate::construct::GeoRef, depth: usize, targets: &mut Vec<&'a mut FaceAnchor>) {
+        fn geometry<'a>(g: &'a mut crate::construct::GeoRef, depth: usize, targets: &mut Vec<(&'a mut FaceAnchor, Vec3)>) {
             if let crate::construct::GeoRef::Plane { plane: p } = g {
                 plane(p, depth + 1, targets);
             }
@@ -321,22 +492,43 @@ impl Document {
         let (old_bodies, new_bodies) = (std::cell::OnceCell::new(), std::cell::OnceCell::new());
         let mut warnings = Vec::new();
         let mut flat_lost: Vec<String> = Vec::new();
-        let mut renew = |target: &mut ConfigFaceTarget, label: &str| -> bool {
-            let Some(name) = pick(target) else {
+        let mut renew = |target: &mut ConfigFaceTarget, label: &str, point: Option<Vec3>| -> bool {
+            let Some(mut name) = pick(target) else {
                 return false;
             };
             let Some(doc) = doc else {
                 return false;
             };
             let old_doc = before_doc.unwrap_or(doc);
-            let certificate = || -> Result<FaceCertificate> {
+            let mut certificate = || -> Result<(u64, Option<FaceCertificate>)> {
                 let missing = || {
                     let what = if linked { "linked face" } else { "face" };
                     DocError::Unknown(format!("{what} `{}` on `{}` no longer exists", target.name, target.body))
                 };
                 let old = old_bodies.get_or_init(|| by_name(before)).get(target.body.as_str()).copied().ok_or_else(missing)?;
                 old_doc.configuration_face_indices(old, target)?;
-                let new = new_bodies.get_or_init(|| by_name(after)).get(target.body.as_str()).copied().ok_or_else(missing)?;
+                let now = match becomes {
+                    Become::Feature(_) => target.body.as_str(),
+                    Become::Body(rebuilt) => rebuilt,
+                };
+                let new = new_bodies.get_or_init(|| by_name(after())).get(now).copied().ok_or_else(missing)?;
+                let feature = match becomes {
+                    Become::Feature(feature) => feature,
+                    Become::Body(_) => {
+                        // Any feature may have made the face: it is held as one picked now is.
+                        let names = crate::naming::face_names(new);
+                        let mut named = (0..names.len()).filter(|&index| names.get(index) == Some(&name));
+                        let (Some(index), None) = (named.next(), named.next()) else { return Err(missing()) };
+                        let found = match doc.flat_face_target(new, index) {
+                            Ok(found) => found,
+                            // A sketch needs a flat face; a face's appearance does not.
+                            Err(_) if point.is_none() => doc.strong_face_target(new, index, target.point)?,
+                            Err(error) => return Err(error),
+                        };
+                        name = found.name;
+                        return Ok((found.origin_feature, found.certificate));
+                    }
+                };
                 // A linked face told from its siblings only by a positional tie number (`#k`)
                 // must be that exact face after the update, never a sibling sharing its stem.
                 let tie_numbered = linked && crate::naming::is_tie_numbered_link_face(&name, feature);
@@ -344,6 +536,23 @@ impl Document {
                     .into_iter()
                     .filter(|&index| !tie_numbered || crate::naming::face_has_name(new, index, &name))
                     .collect();
+                // Only attachments with their own pick select a single split piece.
+                // Styles and print faces keep main's shared-certificate acceptance.
+                let indices = if linked && point.is_some() && indices.len() != 1 {
+                    if let Some(index) = linked_face_at(old, new, &target.name, point.unwrap_or(target.point)) {
+                        // Imported targets retain the lineage stem; their renewed certificate
+                        // identifies the selected piece exactly. Joints keep the full piece name.
+                        let names = crate::naming::face_names(new);
+                        name = crate::naming::strip_piece(names.get(index).ok_or_else(missing)?).to_string();
+                        vec![index]
+                    } else if indices.len() > 1 {
+                        return Err(DocError::Invalid("linked face name is ambiguous after update".into()));
+                    } else {
+                        return Err(missing());
+                    }
+                } else {
+                    indices
+                };
                 let mut certificate = None;
                 for index in indices {
                     if !matches!(new.body.face_sources().and_then(|sources| sources.get(index)), Some(Some(solidcraft_kernel::FaceSource::Imported { producer: Some(id), .. })) if *id == feature)
@@ -356,11 +565,11 @@ impl Document {
                     }
                     certificate = Some(current);
                 }
-                certificate.ok_or_else(missing)
+                Ok((feature, Some(certificate.ok_or_else(missing)?)))
             };
             match certificate() {
-                Ok(certificate) => {
-                    target.certificate = Some(certificate);
+                Ok((feature, certificate)) => {
+                    target.certificate = certificate;
                     target.name = name;
                     target.origin_feature = feature;
                     if linked && target.name.starts_with(&format!("F{feature}:face:")) {
@@ -379,6 +588,9 @@ impl Document {
                 }
             }
         };
+        // Each feature's attachments, then, for a linked source, each canvas's and decal's: what
+        // they are said to be, the component they are in, and the anchors with their picks.
+        let mut attached: Vec<(String, u64, Vec<(&mut FaceAnchor, Vec3)>)> = Vec::new();
         for f in self.features.iter_mut().filter(|f| moves(f.id)) {
             let mut targets = Vec::new();
             f.kind.walk_geometry_mut(&mut |g| match g {
@@ -386,27 +598,60 @@ impl Document {
                 Geo::Construct(g) => geometry(g, 0, &mut targets),
                 _ => {}
             });
-            for anchor in targets {
+            if !targets.is_empty() {
+                attached.push((format!("feature {}", f.name), f.component, targets));
+            }
+        }
+        for c in self.canvases.iter_mut().filter(|_| linked) {
+            let mut targets = Vec::new();
+            plane(&mut c.plane, 0, &mut targets);
+            if !targets.is_empty() {
+                attached.push((format!("image {}", c.name), c.component, targets));
+            }
+        }
+        for (label, component, targets) in attached {
+            for (anchor, at) in targets {
                 // The anchor's coordinates are measured from the face's own plane, whose origin
                 // moves with the source. Keep the sketch where it was when the face stays in its plane.
-                let old = match doc {
-                    Some(doc) if pick(&anchor.target).is_some() => before_doc.unwrap_or(doc).anchor_canonical_plane(anchor, f.component, before),
-                    _ => None,
-                };
-                if renew(&mut anchor.target, &format!("feature {}", f.name))
-                    && let Some(old) = old
-                {
-                    let Some(new) = doc.and_then(|doc| doc.anchor_canonical_plane(anchor, f.component, after)) else {
+                let old_doc = doc.filter(|_| pick(&anchor.target).is_some()).map(|doc| before_doc.unwrap_or(doc));
+                let old = old_doc.and_then(|old_doc| old_doc.anchor_canonical_plane(anchor, component, before));
+                let point = old_doc.and_then(|old_doc| {
+                    before.bodies.iter().find(|b| b.definition_name() == anchor.target.body).and_then(|body| {
+                        anchor
+                            .source_to_author(old_doc, component, body)
+                            .ok()
+                            .and_then(|m| crate::mat_inverse(&m))
+                            .map(|m| crate::apply_point(&m, at))
+                    })
+                });
+                // The place on a rebuilt body's face is carried over below or not at all: with the
+                // new face's name alone, the coordinates would put the sketch somewhere else.
+                let untouched = matches!(becomes, Become::Body(_)).then(|| anchor.clone());
+                if !renew(&mut anchor.target, &label, point) {
+                    continue;
+                }
+                let mut carried = false;
+                if let Some(old) = old {
+                    let mut today = FaceAnchor { old_kernel_frame: false, ..anchor.clone() };
+                    // A rebuilt body's faces were matched by place, within its tolerance.
+                    let mut scale = 0.;
+                    if let Become::Body(rebuilt) = becomes {
+                        today.target.body = rebuilt.to_string();
+                        scale = 100.;
+                    }
+                    let Some(new) = doc.and_then(|doc| doc.anchor_canonical_plane(&today, component, after())) else {
                         flat_lost.push(format!(
-                            "feature {}: {} `{}` on `{}` no longer exists as a flat face",
-                            f.name,
+                            "{label}: {} `{}` on `{}` no longer exists as a flat face",
                             if linked { "linked face" } else { "face" },
                             anchor.target.name,
                             anchor.target.body
                         ));
+                        if let Some(untouched) = untouched {
+                            *anchor = untouched;
+                        }
                         continue;
                     };
-                    if crate::config::same_oriented_plane(&new, &old, 0.) {
+                    if crate::config::same_oriented_plane(&new, &old, scale) {
                         // Same plane: carry the point and axis through world space with the
                         // planes' own maps, so no geometry is computed here.
                         let origin = old.to_world(cad_values::Vec2::new(anchor.coordinates[0], anchor.coordinates[1]));
@@ -415,23 +660,31 @@ impl Document {
                         let along = new.to_local(new.origin + x);
                         anchor.coordinates = [at.x, at.y];
                         anchor.x_axis = [along.x, along.y];
+                        anchor.old_kernel_frame = false;
+                        carried = true;
                     }
+                }
+                if !carried && let Some(untouched) = untouched {
+                    flat_lost.push(format!("{label}: face `{}` on `{}` is not where it was", untouched.target.name, untouched.target.body));
+                    *anchor = untouched;
                 }
             }
         }
         for column in &mut self.configs.columns {
             if let crate::config::Column::FaceAppearance(target) = column {
-                renew(target, "configured face appearance");
+                renew(target, "configured face appearance", None);
             }
         }
         for (name, target) in &mut self.print_faces {
-            renew(target, &format!("print face {name}"));
+            renew(target, &format!("print face {name}"), None);
         }
-        let faces =
-            self.appearances.faces.iter_mut().chain(
-                self.links.values_mut().flat_map(|link| link.inherited.iter_mut().flat_map(|properties| properties.faces.iter_mut().flatten())),
-            );
-        for face in faces {
+        // A face painted in this design is also found by its place, so one that isn't renewed can
+        // still have its look. Who rebuilds the body says which are lost, on the body it is then
+        // ([`Document::painted_faces_found`]).
+        let own = self.appearances.faces.iter_mut().map(|face| (face, if linked { "face appearance" } else { OWN_LOOK }));
+        let inherited =
+            self.links.values_mut().flat_map(|link| link.inherited.iter_mut().flat_map(|properties| properties.faces.iter_mut().flatten()));
+        for (face, label) in own.chain(inherited.map(|face| (face, "face appearance"))) {
             if let Some(name) = &face.name {
                 let mut target = ConfigFaceTarget {
                     body: face.body.clone(),
@@ -440,7 +693,7 @@ impl Document {
                     point: face.point,
                     certificate: face.certificate.clone(),
                 };
-                if renew(&mut target, "face appearance") {
+                if renew(&mut target, label, None) {
                     face.name = Some(target.name);
                 }
                 // A painted face (not strict, with no certificate) follows its face by name and
@@ -452,6 +705,7 @@ impl Document {
                 }
             }
         }
+        warnings.retain(|warning| !warning.starts_with(OWN_LOOK));
         warnings.extend(flat_lost);
         warnings
     }
@@ -830,6 +1084,7 @@ impl Document {
             placement: None,
             coordinates: [0., 0.],
             x_axis: [1., 0.],
+            old_kernel_frame: false,
             moved_frame: false,
         };
         let canonical = map_plane(&anchor.source_to_author(self, author, body)?, &source)?;
@@ -1001,8 +1256,24 @@ impl Document {
     fn anchor_canonical_plane(&self, anchor: &FaceAnchor, author: u64, state: &ModelState) -> Option<Plane> {
         let body = self.anchored_body(state, &anchor.target)?;
         let (indices, _) = self.anchored_face_indices(state, body, &anchor.target).ok()?;
-        let plane = self.anchor_face_plane(body, *indices.first()?, anchor.target.certificate.as_ref(), anchor.moved_frame)?;
-        map_plane(&anchor.source_to_author(self, author, body).ok()?, &plane).ok()
+        let first = *indices.first()?;
+        let plane = self.anchor_face_plane(body, first, anchor.target.certificate.as_ref(), anchor.moved_frame)?;
+        self.anchor_frame(anchor, author, body, first, &plane).ok()
+    }
+
+    /// The face plane `plane` of the anchor's face `first` in the author's frame, in the frame its
+    /// coordinates were saved in ([`FaceAnchor::old_kernel_frame`]).
+    fn anchor_frame(&self, anchor: &FaceAnchor, author: u64, body: &ModelBody, first: usize, plane: &Plane) -> Result<Plane> {
+        let canonical = map_plane(&anchor.source_to_author(self, author, body)?, plane)?;
+        if anchor.old_kernel_frame
+            && matches!(anchor.target.certificate, Some(crate::config::FaceCertificate::Imported { .. }))
+            && !body.body.face_forward(first)
+        {
+            // 0.30.1 read the reversed plane (u, v) as (v, u); today's reads it as (u, -v).
+            return Plane::new(canonical.origin, -canonical.y, canonical.x)
+                .ok_or_else(|| DocError::Invalid("attached sketch basis is degenerate".into()));
+        }
+        Ok(canonical)
     }
 
     pub fn resolve_face_anchor(&self, anchor: &FaceAnchor, author: u64, state: &ModelState) -> Result<Plane> {
@@ -1096,7 +1367,7 @@ impl Document {
                 return Err(DocError::Invalid("attached face pieces no longer share one oriented plane".into()));
             }
         }
-        let canonical = map_plane(&anchor.source_to_author(self, author, body)?, &plane)?;
+        let canonical = self.anchor_frame(anchor, author, body, first, &plane)?;
         let origin = canonical.origin + canonical.x * anchor.coordinates[0] + canonical.y * anchor.coordinates[1];
         let x = canonical.x * anchor.x_axis[0] + canonical.y * anchor.x_axis[1];
         let plane =
@@ -1204,14 +1475,38 @@ impl Document {
                     .is_some_and(|selected| self.occurrences.iter().filter(|o| o.component == selected.component).count() == 1)
             });
             let world = unique.then(|| EmbossFace::component_frame(self, feature.component, &path).ok()).flatten();
-            let current = model.state().sketch(feature.id).map(|sketch| sketch.plane).or_else(|| {
-                let (vals, _) = self.param_values();
-                self.resolve_plane(&vals, plane, 0).ok()
-            });
+            let current =
+                model.state().sketch(feature.id).map(|sketch| sketch.plane).or_else(|| self.resolve_plane(&self.evaluation_values(), plane, 0).ok());
             let current = world.and_then(|world| current.and_then(|plane| map_plane(&world, &plane).ok()));
             // Attached by the sheet's name for a face, which no sheet gives a face now.
-            if crate::sheet::plane_sheet_face(plane).is_some() {
-                return FaceAttachmentStatus::Lost { message: crate::eval::lost_sheet_face(plane).to_string(), repair_plane: current };
+            if crate::sheet::plane_sheet_face(plane).is_some()
+                && crate::eval::state_in_frame(self, &model.state_before(feature.id), feature.component)
+                    .and_then(|framed| crate::eval::legacy_sheet_plane(self, &self.evaluation_values(), &framed, plane, feature.component))
+                    .is_err()
+            {
+                // The saved plane is a repair guide only: it must not make evaluation or
+                // the Legacy path accept an unresolved sheet face. Keep outer offsets and
+                // rotations, and use the same unique author occurrence as the solved guide.
+                let repair_plane = current.or_else(|| {
+                    let mut saved = plane.clone();
+                    let mut base = &mut saved;
+                    for _ in 0..=32 {
+                        match base {
+                            PlaneRef::Face { name, .. } => {
+                                *name = None;
+                                break;
+                            }
+                            PlaneRef::Offset { base: inner, .. }
+                            | PlaneRef::ThroughPoint { base: inner, .. }
+                            | PlaneRef::AtAngle { base: inner, .. }
+                            | PlaneRef::Flipped { base: inner, .. } => base = inner,
+                            _ => return None,
+                        }
+                    }
+                    let saved = self.resolve_plane(&self.evaluation_values(), &saved, 0).ok()?;
+                    map_plane(&world?, &saved).ok()
+                });
+                return FaceAttachmentStatus::Lost { message: crate::eval::lost_sheet_face(plane).to_string(), repair_plane };
             }
             return if has_face_reference(plane) {
                 FaceAttachmentStatus::Legacy { plane: current }
@@ -1219,7 +1514,7 @@ impl Document {
                 FaceAttachmentStatus::Fixed { plane: current }
             };
         };
-        let (vals, _) = self.param_values();
+        let vals = self.evaluation_values();
         let picked = self.resolve_plane(&vals, plane, 0).ok();
         let world = anchor.author_frame(self, feature.component);
         let repair_plane = world.as_ref().ok().and_then(|matrix| picked.as_ref().and_then(|picked| map_plane(matrix, picked).ok()));
@@ -1236,10 +1531,12 @@ impl Document {
 
 pub fn validate_face_anchor_json(value: &Value) -> Result<()> {
     let fields = value.as_object().ok_or_else(|| DocError::Invalid("face anchor must be an object".into()))?;
-    if !(6..=8).contains(&fields.len())
-        || fields
-            .keys()
-            .any(|key| !["target", "component", "path", "author_path", "placement", "coordinates", "x_axis", "moved_frame"].contains(&key.as_str()))
+    if !(6..=9).contains(&fields.len())
+        || fields.keys().any(|key| {
+            !["target", "component", "path", "author_path", "placement", "coordinates", "x_axis", "old_kernel_frame", "moved_frame"]
+                .contains(&key.as_str())
+        })
+        || fields.get("old_kernel_frame").is_some_and(|flag| !flag.is_boolean())
         || fields.get("moved_frame").is_some_and(|moved| !moved.is_boolean())
     {
         return Err(DocError::Invalid("unknown or missing face anchor fields".into()));
@@ -1422,6 +1719,23 @@ pub fn feature_face_anchor_bodies(feature: &crate::Feature) -> Vec<String> {
     feature_face_anchor_targets(feature).into_iter().map(|(body, _)| body).collect()
 }
 
+/// What the faces of a rebinding become.
+#[derive(Clone, Copy)]
+enum Become<'a> {
+    /// Faces of this base or linked feature.
+    Feature(u64),
+    /// Faces of the body of this name, each the face of whichever feature made it.
+    Body(&'a str),
+}
+
+/// The design state after a face rebinding: at hand, or built only if a face needs it.
+pub enum After<'a> {
+    /// The state, already evaluated.
+    Now(&'a ModelState),
+    /// How to evaluate it; called at most once, and not at all when no attachment is moved.
+    Later(&'a dyn Fn() -> std::sync::Arc<ModelState>),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1575,6 +1889,7 @@ mod tests {
                     extent,
                     operation: crate::Operation::NewBody,
                     targets: vec![],
+                    target_features: Vec::new(),
                 },
                 None,
             )
@@ -1686,6 +2001,7 @@ mod tests {
                     extent,
                     operation: crate::Operation::NewBody,
                     targets: vec![],
+                    target_features: Vec::new(),
                 },
                 Some("Boss"),
             )

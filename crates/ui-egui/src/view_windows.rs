@@ -886,12 +886,15 @@ fn options_command(app: &mut SolveApp, command: &str, request: Value) -> Result<
     use solidcraft_engine::schema::tab_windows::{TabWindowOptionsReply, TabWindowSetOptionsParams};
     let change: TabWindowSetOptionsParams = serde_json::from_value(request).map_err(|error| error.to_string())?;
     let tab = app.docs.current_tab();
+    if change.window == Some(0) {
+        return Err("main_window_has_no_options".into());
+    }
     let window = change
         .window
         .or(app.view_windows.painting)
         .or_else(|| app.view_windows.last_focus.filter(|(owner, _)| *owner == tab).map(|(_, id)| id))
         .filter(|id| *id != 0)
-        .ok_or("window_not_found")?;
+        .ok_or("no_pop_out_window")?;
     let current = if app.view_windows.painting == Some(window) {
         app.view_windows.painting_options.as_mut()
     } else {
@@ -956,6 +959,9 @@ pub(crate) fn command(app: &mut SolveApp, command: &str, request: Value) -> Resu
         }
         "tab.window.rename" => {
             let name = request.get("name").and_then(Value::as_str).ok_or("invalid_window_name")?;
+            if id == 0 {
+                return Err("cannot_rename_main_window".into());
+            }
             with_strip(app, Some(id), |app| {
                 if !app.docs.views.rename_window(name) {
                     return Err("invalid_window_name".into());
@@ -1801,6 +1807,28 @@ impl Host {
         });
     }
 
+    /// Runs a view window's pass with no Search commands slot but the one its own ribbon draws
+    /// in that pass (#26848), then gives the main window back its slot. The slot is egui
+    /// temporary data, which all windows share: with the main window's slot, a view window drew
+    /// a second Search commands box at the main window's place, and its own slot then replaced
+    /// the main window's.
+    fn with_own_search_slot<R>(ctx: &Context, pass: impl FnOnce() -> R) -> R {
+        let key = egui::Id::unique("sc_ribbon_search");
+        let main = ctx.data_mut(|data| {
+            let slot = data.get_temp::<egui::Rect>(key);
+            data.remove::<egui::Rect>(key);
+            slot
+        });
+        let out = pass();
+        ctx.data_mut(|data| {
+            data.remove::<egui::Rect>(key);
+            if let Some(slot) = main {
+                data.insert_temp(key, slot);
+            }
+        });
+        out
+    }
+
     fn swap(&mut self, app: &mut SolveApp) {
         self.viewport.gpu = app.viewport.gpu;
         self.viewport.gpu_unavailable = app.viewport.gpu_unavailable;
@@ -2012,14 +2040,17 @@ pub fn show(app: &mut SolveApp, ctx: &Context, render_state: Option<&egui_wgpu::
             }
             crate::workspace::sync_context(app);
             app.view_window_logic(ui.ctx());
-            window_content(
-                app,
-                ui,
-                id,
-                chrome,
-                had_dialog,
-                PanelContext { workspace: panel_workspace.as_ref(), tab: &panel_tab, layout: &window.panel_layout },
-            );
+            let ctx = ui.ctx().clone();
+            Host::with_own_search_slot(&ctx, || {
+                window_content(
+                    app,
+                    ui,
+                    id,
+                    chrome,
+                    had_dialog,
+                    PanelContext { workspace: panel_workspace.as_ref(), tab: &panel_tab, layout: &window.panel_layout },
+                )
+            });
             if app.docs.current_tab() == tab {
                 host.panels.save(app, &mut window.panel_layout);
             }

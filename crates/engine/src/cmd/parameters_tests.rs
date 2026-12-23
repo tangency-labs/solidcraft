@@ -513,6 +513,81 @@ fn completion_matches_parameters_anywhere_in_their_name() {
     assert_eq!(each, asked);
 }
 
+/// #29569: the driving dimension, its measured diagonal and the extrusion each belong to
+/// the feature that defines them. The user parameter supplies 3 cm and the sketch reads 30 mm.
+#[test]
+fn export_include_model_reports_owners_expressions_and_values_in_each_rows_unit() {
+    let mut s = Session::default();
+    let sketch = "@Base, \"XY\"";
+    run(&mut s, "parameters.add", json!({"name": "span", "expression": "3 cm", "unit": "cm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": sketch}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 40]}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "p1", "b": "origin"}));
+    let width = run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "span"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": 40}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["p1", "p3"], "driven": true, "name": "diag"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.rename", json!({"name": width["param"], "new_name": "panel_width"}));
+    run(&mut s, "solid.extrude", json!({"distance": "diag / 2", "body_name": "Block"}));
+    let before = s.doc.to_json();
+
+    let plain = run(&mut s, "parameters.export", json!({"format": "json"}));
+    let user: Vec<Value> = serde_json::from_str(plain["text"].as_str().unwrap()).unwrap();
+    assert_eq!(user, [json!({"name": "span", "expression": "3 cm", "unit": "cm", "value": 3.0, "comment": "", "favorite": false})]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("report.json");
+    let report = run(&mut s, "parameters.export", json!({"include_model": true, "path": path}));
+    assert_eq!(report["text"], std::fs::read_to_string(path).unwrap());
+    let rows: Vec<Value> = serde_json::from_str(report["text"].as_str().unwrap()).unwrap();
+    let named = |name: &str| rows.iter().find(|r| r["name"] == name).unwrap();
+    let span = named("span");
+    assert_eq!(span["source"], "user");
+    assert!(span["owner"].is_null());
+    assert_eq!(span["unit"], "cm");
+    assert_eq!(span["value"], 3.0);
+    let width = named("panel_width");
+    assert_eq!(width["source"], "sketch");
+    assert_eq!(width["owner"], sketch);
+    assert_eq!(width["expression"], "span");
+    assert_eq!(width["value"], 30.0);
+    assert_eq!(width["unit"], "mm");
+    let diag = named("diag");
+    assert_eq!(diag["source"], "driven");
+    assert_eq!(diag["owner"], sketch);
+    assert_eq!(diag["expression"], "(driven)");
+    assert_eq!(diag["value"], 50.0);
+    let depth = rows.iter().find(|r| r["input"] == "Distance").unwrap();
+    assert_eq!(depth["source"], "feature");
+    assert_eq!(depth["owner"], "Extrude1");
+    assert_eq!(depth["expression"], "diag / 2");
+    assert_eq!(depth["value"], 25.0);
+    let name = depth["name"].as_str().unwrap();
+
+    let table = run(&mut s, "parameters.export", json!({"include_model": true}));
+    let csv = table["text"].as_str().unwrap();
+    assert!(csv.starts_with("name,unit,expression,value,comment,favorite,source,owner,input\n"));
+    assert!(csv.contains("span,cm,3 cm,3,,false,user,,\n"), "{csv}");
+    // Owners get the same formula guard and quoting as the other text columns.
+    assert!(csv.contains(r#"panel_width,mm,span,30,,false,sketch,"'@Base, ""XY""","#), "{csv}");
+    assert!(csv.contains(r#"diag,mm,(driven),50,,false,driven,"'@Base, ""XY""",Driven Dimension"#), "{csv}");
+    assert!(csv.contains(&format!("{name},mm,diag / 2,25,,false,feature,Extrude1,Distance\n")), "{csv}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
+#[test]
+fn export_include_model_is_opt_in_even_without_user_parameters() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30}));
+    for (format, empty) in [("csv", "name,unit,expression,value,comment,favorite\n"), ("json", "[]")] {
+        assert_eq!(run(&mut s, "parameters.export", json!({"format": format}))["text"], empty);
+        assert_eq!(run(&mut s, "parameters.export", json!({"format": format, "include_model": false}))["text"], empty);
+        let full = run(&mut s, "parameters.export", json!({"format": format, "include_model": true}));
+        assert!(full["text"].as_str().unwrap().contains("Box1"), "{full}");
+    }
+    assert!(err(&mut s, "parameters.export", json!({"include_model": "all"})).contains("include_model"));
+}
+
 #[test]
 fn csv_and_json_round_trip() {
     let mut s = Session::default();
@@ -545,6 +620,106 @@ fn csv_and_json_round_trip() {
     run(&mut v, "parameters.import", json!({"path": path.to_string_lossy()}));
     assert_eq!(v.doc.param("len").map(|p| p.expr.as_str()), Some("80 mm"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Export writes a `favorite` column and field; import reads it back, so a favourite stays one.
+#[test]
+fn favorites_survive_export_and_import() {
+    let mut s = Session::default();
+    block(&mut s);
+    run(&mut s, "parameters.favorite", json!({"name": "len", "favorite": false}));
+    run(&mut s, "parameters.add", json!({"name": "note", "expression": "len / 4", "favorite": true}));
+    let csv = run(&mut s, "parameters.export", json!({"format": "csv"}))["text"].as_str().unwrap_or_default().to_string();
+    let json_text = run(&mut s, "parameters.export", json!({"format": "json"}))["text"].as_str().unwrap_or_default().to_string();
+    for (format, text) in [("csv", csv.clone()), ("json", json_text)] {
+        let mut t = Session::default();
+        run(&mut t, "parameters.import", json!({"text": text}));
+        let marked: Vec<_> = t.doc.param_rows().into_iter().filter(|r| r.favorite).map(|r| r.name).collect();
+        assert_eq!(marked, ["note"], "{format}");
+    }
+    // A column that says `false` clears a mark; a table without the column leaves marks alone.
+    run(&mut s, "parameters.import", json!({"text": "name,expression,favorite\nnote,len / 4,false\n"}));
+    assert!(!s.doc.param_rows().iter().any(|r| r.favorite));
+    run(&mut s, "parameters.favorite", json!({"name": "note"}));
+    run(&mut s, "parameters.import", json!({"text": "name,expression\nnote,len / 5\n"}));
+    assert!(s.doc.param_rows().iter().any(|r| r.name == "note" && r.favorite));
+    // A mark that is neither true nor false is refused, and nothing changes.
+    let refused = err(&mut s, "parameters.import", json!({"text": "name,expression,favorite\nnote,len / 6,maybe\n"}));
+    assert!(refused.contains("favorite"), "{refused}");
+    assert_eq!(s.doc.param("note").map(|p| p.expr.as_str()), Some("len / 5"));
+}
+
+/// A design whose only parameters are its dimensions (a sketch's dimensions, an extrude's
+/// distance) exports an empty table, since export writes user parameters only. The reply says
+/// so: how many dimension parameters were left out, and a note on what to do (#28815). With
+/// `include_model` none is left out and there is no note. With a user parameter in the design
+/// the export has rows and no note, and the count is the same.
+#[test]
+fn an_export_with_only_dimension_parameters_says_why_it_is_empty() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 40}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": 30}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "body_name": "Block"}));
+    let count = |s: &mut Session, filter: &str| run(s, "parameters.list", json!({"filter": filter}))["count"].as_u64().unwrap_or(0);
+    assert_eq!(count(&mut s, "user"), 0);
+    // The extrude's distance at least.
+    let dimensions = count(&mut s, "feature") + count(&mut s, "sketch");
+    assert!(dimensions >= 1, "{dimensions}");
+    let note = format!(
+        "No user parameters to export. This design has {dimensions} dimension parameters (feature or sketch), which export \
+         writes only with `include_model` (a report, not for import); add user parameters in the Parameters window to export \
+         them."
+    );
+    let csv = run(&mut s, "parameters.export", json!({"format": "csv"}));
+    assert_eq!(csv["text"], "name,unit,expression,value,comment,favorite\n", "{csv}");
+    assert_eq!(csv["not_exported"], dimensions, "{csv}");
+    assert_eq!(csv["note"], note.as_str(), "{csv}");
+    let json_text = run(&mut s, "parameters.export", json!({"format": "json"}));
+    assert_eq!(json_text["text"], "[]", "{json_text}");
+    assert_eq!(json_text["note"], note.as_str(), "{json_text}");
+    // The report writes them all: nothing is left out and there is nothing to explain.
+    for format in ["csv", "json"] {
+        let r = run(&mut s, "parameters.export", json!({"format": format, "include_model": true}));
+        assert_eq!(r["not_exported"], 0, "{r}");
+        assert!(r.get("note").is_none(), "{r}");
+    }
+
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "2 mm"}));
+    for format in ["csv", "json"] {
+        let r = run(&mut s, "parameters.export", json!({"format": format}));
+        assert!(r["text"].as_str().is_some_and(|t| t.contains("gap")), "{r}");
+        assert!(r.get("note").is_none(), "{r}");
+        assert_eq!(r["not_exported"], dimensions, "{r}");
+    }
+}
+
+/// A named driven dimension is a dimension parameter too: a design whose only parameter is one
+/// exports an empty table and says why, counting it (#28815).
+#[test]
+fn an_export_with_only_a_driven_dimension_says_why_it_is_empty() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["p1", "p3"], "driven": true, "name": "diag"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let count = |s: &mut Session, filter: &str| run(s, "parameters.list", json!({"filter": filter}))["count"].as_u64().unwrap_or(0);
+    assert_eq!(count(&mut s, "user"), 0);
+    assert_eq!(count(&mut s, "driven"), 1);
+    let dimensions = count(&mut s, "feature") + count(&mut s, "sketch") + 1;
+    let csv = run(&mut s, "parameters.export", json!({"format": "csv"}));
+    assert_eq!(csv["text"], "name,unit,expression,value,comment,favorite\n", "{csv}");
+    assert_eq!(csv["not_exported"], dimensions, "{csv}");
+    assert!(csv["note"].as_str().is_some_and(|n| n.starts_with("No user parameters to export.")), "{csv}");
+}
+
+/// One dimension parameter is named in the singular.
+#[test]
+fn the_export_note_counts_one_dimension_parameter_in_the_singular() {
+    assert!(super::export_note(1).contains("This design has 1 dimension parameter (feature or sketch)"));
+    assert!(super::export_note(2).contains("This design has 2 dimension parameters (feature or sketch)"));
 }
 
 #[test]
@@ -713,6 +888,24 @@ fn csv_import_with_an_unclosed_quote_leaves_parameters_alone() {
     let csv = "name,expression,comment\nL,30,updated\nW,5,\"unfinished\n";
     assert!(s.execute("parameters.import", &json!({"text": csv})).is_err());
     assert_eq!(s.doc.to_json(), before);
+}
+
+/// A spreadsheet set to German, French or Spanish saves a CSV with `;` between columns and a decimal
+/// comma inside numbers. It is read, and a `;` or `,` inside a quoted comment stays in the comment.
+#[test]
+fn a_semicolon_separated_csv_is_imported_with_its_decimal_commas() {
+    let mut s = Session::default();
+    let csv = "name;expression;comment\nlen;2,5 mm;\"a; b, c\"\nwide;len * 2;\n";
+    run(&mut s, "parameters.import", json!({"text": csv}));
+    assert_eq!(expr_of(&mut s, "len"), "2,5 mm");
+    assert_eq!(expr_of(&mut s, "wide"), "len * 2");
+    assert_eq!(s.doc.param("len").map(|p| p.comment.as_str()), Some("a; b, c"));
+    let (values, errors) = s.doc.param_values();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(
+        values.get("wide").and_then(|v| v.to_kind(solidcraft_doc::expr::Kind::Length).ok()).is_some_and(|mm| (mm - 5.0).abs() < 1e-9),
+        "{values:?}"
+    );
 }
 
 /// #8960: the text marker accepts ASCII case variants without changing numeric units.
@@ -1726,6 +1919,49 @@ fn a_definition_of_the_parameter_a_value_names_changes_it() {
     assert_eq!((r["ok"].as_bool(), r["value"].as_f64(), r["defines"].as_str()), (Some(true), Some(60.0), Some("q")), "{r}");
 }
 
+/// A diameter typed as `name = expression` into Cylinder, Sphere or Cone defines the parameter
+/// as Height and Radius do, and the size follows it, also when the feature is redefined
+/// (#34233). The diameter is kept as the radius `(name) / 2`, which the dialog shows as `name`.
+#[test]
+fn a_diameter_typed_as_a_definition_defines_the_parameter() {
+    use std::f64::consts::PI;
+    let radius_of = |s: &Session, name: &str| -> String {
+        match s.doc.features.iter().find(|f| f.name == name).map(|f| &f.kind) {
+            Some(solidcraft_doc::FeatureKind::Cylinder { radius, .. } | solidcraft_doc::FeatureKind::Sphere { radius, .. }) => radius.to_string(),
+            other => panic!("{name}: {other:?}"),
+        }
+    };
+    let mut s = Session::default();
+    let r = run(&mut s, "solid.cylinder", json!({"diameter": "D1 = 8", "height": 20, "name": "Post"}));
+    assert_eq!(r["defined"], "D1", "{r}");
+    assert_eq!(r["definitions"], json!([{"name": "D1", "expression": "8", "unit": "mm"}]), "{r}");
+    assert_eq!(radius_of(&s, "Post"), "(D1) / 2");
+    assert!(rel(volume(&mut s), PI * 16.0 * 20.0) < 1e-6, "{}", volume(&mut s));
+    run(&mut s, "parameters.change", json!({"name": "D1", "expression": "10 mm"}));
+    assert!(rel(volume(&mut s), PI * 25.0 * 20.0) < 1e-6, "{}", volume(&mut s));
+
+    // Redefining the cylinder with a new diameter definition makes that parameter too.
+    let r =
+        run(&mut s, "timeline.redefine", json!({"feature": "Post", "command": "solid.cylinder", "params": {"diameter": "D2 = 12", "height": 20}}));
+    assert_eq!(r["defined"], "D2", "{r}");
+    assert_eq!(radius_of(&s, "Post"), "(D2) / 2");
+    assert!(rel(volume(&mut s), PI * 36.0 * 20.0) < 1e-6, "{}", volume(&mut s));
+
+    // A sphere's diameter, and a cone's top diameter, likewise.
+    let r = run(&mut s, "solid.sphere", json!({"diameter": "Ball = 6", "center": [50, 0, 0], "operation": "new", "name": "B"}));
+    assert_eq!(r["defined"], "Ball", "{r}");
+    assert_eq!(radius_of(&s, "B"), "(Ball) / 2");
+    let r = run(&mut s, "solid.cone", json!({"diameter": 10, "top_diameter": "Tip = 4", "height": 10, "base": [100, 0, 0], "operation": "new"}));
+    assert_eq!(r["defined"], "Tip", "{r}");
+    assert_eq!(expr_of(&mut s, "Tip"), "4");
+
+    // A taken name is refused as in any other field, and the design stays as it was.
+    let before = s.doc.features.len();
+    let e = err(&mut s, "solid.cylinder", json!({"diameter": "D1 = 3", "height": 5, "base": [0, 50, 0], "operation": "new"}));
+    assert!(e.contains("already a parameter `D1`"), "{e}");
+    assert_eq!(s.doc.features.len(), before);
+}
+
 /// The error of the feature named `name` in the last evaluation.
 fn feature_error(s: &Session, name: &str) -> Option<String> {
     s.model.results.iter().find(|r| r.name == name).and_then(|r| r.error.clone())
@@ -2318,4 +2554,474 @@ mod param_lookup {
             }
         }
     }
+}
+
+/// A length that adds a bare number to a parameter (`w + 1`) keeps its size through a change of
+/// the design's units, as a plain `w` and `10/2` do: the bare number is 1 mm in a millimetre
+/// design and was 1 in once the design read inches, so the part grew.
+#[test]
+fn a_length_that_adds_a_bare_number_keeps_its_size_through_a_unit_change() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "8 mm"}));
+    run(&mut s, "solid.box", json!({"length": "w + 2", "width": "w * 2 - 1", "height": "(w + 1) / 2"}));
+    let before = volume(&mut s);
+    assert!(rel(before, 10.0 * 15.0 * 4.5) < 1e-9, "{before}");
+    for unit in ["in", "cm", "mm"] {
+        run(&mut s, "document.units", json!({"units": unit}));
+        assert!(rel(volume(&mut s), before) < 1e-9, "{unit}: {}", volume(&mut s));
+        let reopened = &mut Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!(rel(volume(reopened), before) < 1e-9, "{unit} reopened");
+    }
+    // A number that scales is not given a unit: it would make an area.
+    let lengths: Vec<String> = s.doc.features.iter().flat_map(|f| f.kind.inputs().into_iter().map(|(_, e, _)| e.to_string())).collect();
+    assert!(lengths.iter().any(|e| e.contains("w * 2")), "{lengths:?}");
+}
+
+/// The rewrite holds in every unit a design can be in, not only mm and in: a bare number left in
+/// a call (`max(30 mm, 1)`) reads 1 m in a metre design, so such a length is left as typed. A
+/// signed multiplier (`w * -2`) is a multiplier, so the number added beside it gets its unit.
+#[test]
+fn a_unit_change_writes_a_length_only_when_it_reads_the_same_in_every_unit() {
+    let w = |name: &str| match name {
+        "w" => Ok(solidcraft_doc::expr::Value::length(8.0)),
+        _ => Err(solidcraft_doc::DocError::Expr(format!("unknown parameter `{name}`"))),
+    };
+    let rewritten = |e: &str| solidcraft_doc::expr::with_unit_on_added_numbers(e, "mm", 1.0, &w);
+    assert_eq!(rewritten("w + 1 + max(30 mm, 1)"), None);
+    assert_eq!(rewritten("max(w, 1) + 2"), None);
+    assert_eq!(rewritten("w + 2*3"), None);
+    assert_eq!(rewritten("w * -2 + 20").as_deref(), Some("w * -2 + 20 mm"));
+    assert_eq!(rewritten("w + max(30 mm, w * 2) + 1").as_deref(), Some("w + max(30 mm, w * 2) + 1 mm"));
+
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "8 mm"}));
+    run(&mut s, "solid.box", json!({"length": "w * -2 + 20", "width": "w + 2", "height": "w + max(30 mm, w * 2) + 1"}));
+    let before = volume(&mut s);
+    assert!(rel(before, 4.0 * 10.0 * 39.0) < 1e-9, "{before}");
+    for unit in ["m", "ft", "cm", "in", "mm"] {
+        run(&mut s, "document.units", json!({"units": unit}));
+        assert!(rel(volume(&mut s), before) < 1e-9, "{unit}: {}", volume(&mut s));
+    }
+}
+
+/// #9015: a feature command checks a size as the rebuild reads it. In an inch design with `w`
+/// at 0.2 in, `1 - w` is 0.8 in, not 1 mm less 5.08 mm.
+#[test]
+fn feature_commands_read_bare_numbers_beside_a_parameter_as_the_rebuild_does() {
+    let boxed = || {
+        let mut s = Session::default();
+        run(&mut s, "document.units", json!({"units": "in"}));
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": "0.2"}));
+        run(&mut s, "parameters.add", json!({"name": "v", "expression": "1 mm"}));
+        run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 1, "corner": [0, 0, 0]}));
+        s
+    };
+    for (command, params) in [
+        // A 0.1965 in (4.99 mm) drill for an M6 thread.
+        ("solid.hole", json!({"position": [50, 50, 25.4], "thread": "M6", "depth": 22, "diameter": "w - 0.0035"})),
+        ("solid.vertex_chamfer", json!({"vertices": [[101.6, 101.6, 25.4]], "distance": "1 - w"})),
+        ("solid.hole", json!({"position": [50, 50, 25.4], "thread": "M6", "depth": 22, "thread_depth": "1 - w"})),
+        // A formula naming no parameter reads its bare numbers in inches too: 0.1965 in again.
+        ("solid.hole", json!({"position": [50, 50, 25.4], "thread": "M6", "depth": 22, "diameter": "0.1965 + 0"})),
+        // The size is checked as the rebuild reads it: 1 in less 1 mm, not 1 mm less 1 mm (division by zero).
+        ("solid.vertex_chamfer", json!({"vertices": [[101.6, 101.6, 25.4]], "distance": "1 mm + 1 mm * 1 mm / (1 - v)"})),
+    ] {
+        let mut s = boxed();
+        run(&mut s, command, params.clone());
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{command} {params}");
+    }
+}
+
+/// A part whose early base sketch has width `w` capped at 50 mm by two 25 mm construction legs,
+/// followed by an extrude and four boolean holes downstream.
+fn part_with_conflicting_base_sketch() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "40 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "p1", "b": "origin"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "w"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": 20}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 15]], "ids": ["leg_a"], "construction": true, "connect": false}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 15], [40, 0]], "ids": ["leg_b"], "construction": true, "connect": false}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "leg_a.start", "b": "l1.start"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "leg_a.end", "b": "leg_b.start"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "leg_b.end", "b": "l1.end"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["leg_a"], "value": 25}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["leg_b"], "value": 25}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "body_name": "Block"}));
+    for x in [6.0, 14.0, 22.0, 30.0] {
+        run(&mut s, "solid.hole", json!({"position": [x, 10, 10], "diameter": 4, "depth": 10}));
+    }
+    s
+}
+
+/// Refusing a parameter change that makes an early self-contained sketch conflict must happen
+/// before rebuilding downstream 3D features (0 recomputed, 0 restored, 0 kernel booleans).
+#[test]
+fn conflicting_parameter_change_refuses_before_rebuilding_downstream_3d_features() {
+    let mut s = part_with_conflicting_base_sketch();
+    let doc_before = s.doc.clone();
+    let undo_before = s.undo.len();
+    let redo_before = s.redo.len();
+    let vol_before = volume(&mut s);
+
+    // Single parameter change.
+    let (res, work) = crate::kernel::profile::capture(|| s.execute("parameters.change", &json!({"name": "w", "expression": "60 mm"})));
+    let e = res.unwrap_err().to_string();
+    assert!(e.contains("sketch `Base`:") && e.contains("its constraints would conflict") && e.contains("the values were not changed"), "{e}");
+    assert_eq!(s.doc.as_ref(), doc_before.as_ref());
+    assert_eq!(s.undo.len(), undo_before);
+    assert_eq!(s.redo.len(), redo_before);
+    assert_eq!(s.model.last_recomputed, 0, "refused edit should recompute 0 features");
+    assert_eq!(s.model.last_restored, 0, "refused edit should not disturb or restore downstream results");
+    assert_eq!(work.boolean_ms, 0.0, "refused edit must run 0 downstream booleans, got {} ms", work.boolean_ms);
+    assert!(rel(volume(&mut s), vol_before) < 1e-9);
+
+    // Batch parameter change.
+    let (res, work) = crate::kernel::profile::capture(|| s.execute("parameters.change", &json!({"changes": {"w": "60 mm"}})));
+    let e = res.unwrap_err().to_string();
+    assert!(e.contains("sketch `Base`:") && e.contains("its constraints would conflict") && e.contains("the values were not changed"), "{e}");
+    assert_eq!(s.model.last_recomputed, 0);
+    assert_eq!(s.model.last_restored, 0);
+    assert_eq!(work.boolean_ms, 0.0);
+
+    // Direct settle_value_edit check without execute's rollback refresh: 0 features evaluated.
+    let mut direct = part_with_conflicting_base_sketch();
+    let solved = direct.solved_sketches();
+    direct.model.last_recomputed = 0;
+    direct.doc_mut().change_param("w", "60 mm", None, None).unwrap();
+    let e = direct.settle_value_edit(&solved).unwrap_err().to_string();
+    assert!(e.contains("sketch `Base`:") && e.contains("its constraints would conflict"), "{e}");
+    assert_eq!(direct.model.last_recomputed, 0, "settle_value_edit rebuilt {} features before refusing", direct.model.last_recomputed);
+}
+
+/// The pre-check preserves valid edits, pre-existing sketch conflicts, and sketches placed on
+/// upstream faces or projecting upstream geometry.
+#[test]
+fn conflicting_parameter_precheck_preserves_valid_edits_preexisting_conflicts_and_projected_sketches() {
+    // 1. Valid edit of the same parameter still rebuilds downstream 3D geometry normally.
+    let mut s = part_with_conflicting_base_sketch();
+    let vol_before = volume(&mut s);
+    let r = run(&mut s, "parameters.change", json!({"name": "w", "expression": "45 mm"}));
+    assert_eq!(r["errors"].as_array().map(Vec::len), Some(0), "{r}");
+    assert!(s.model.last_recomputed > 0);
+    assert!(rel(volume(&mut s), vol_before + 1000.0) < 1e-4, "before={vol_before} after={}", volume(&mut s));
+
+    // 2. A sketch already in conflict before the edit does not block an unrelated parameter edit.
+    let mut pre = Session::default();
+    run(&mut pre, "parameters.add", json!({"name": "w", "expression": "10 mm"}));
+    run(&mut pre, "parameters.add", json!({"name": "h", "expression": "10 mm"}));
+    run(&mut pre, "sketch.create", json!({"plane": "XY", "name": "Guide"}));
+    run(&mut pre, "sketch.line", json!({"points": [[10, -30], [10, 30]], "ids": ["guide"], "connect": false}));
+    run(&mut pre, "sketch.constraint.horizontal_vertical", json!({"line": "guide", "mode": "vertical"}));
+    run(&mut pre, "sketch.dimension", json!({"entities": ["origin", "guide.start"], "type": "horizontal", "value": "w"}));
+    run(&mut pre, "sketch.finish", json!({}));
+    let reach_id = run(&mut pre, "sketch.create", json!({"plane": "XY", "name": "Reach"}))["sketch"].as_u64().unwrap();
+    let projected = run(&mut pre, "sketch.project", json!({"refs": [{"sketch": "Guide", "curve": "guide"}]}))["links"][0]["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let line = run(&mut pre, "sketch.line", json!({"points": [[0, 0], [10, -6.6332495807108]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut pre, "sketch.dimension", json!({"entities": [line], "value": 12}));
+    run(&mut pre, "sketch.constraint.coincident", json!({"a": format!("{line}.end"), "b": projected}));
+    run(&mut pre, "sketch.finish", json!({}));
+    run(&mut pre, "solid.box", json!({"length": 10, "width": 10, "height": "h"}));
+    // Put `Reach` into conflict via upstream `Guide` movement (applies with warning).
+    run(&mut pre, "parameters.change", json!({"name": "w", "expression": "20 mm"}));
+    assert!(!pre.model.state().sketch(reach_id).unwrap().report.ok());
+    // Editing `h` succeeds even though `Reach` is already in conflict.
+    let vol_pre = volume(&mut pre);
+    run(&mut pre, "parameters.change", json!({"name": "h", "expression": "15 mm"}));
+    assert!(rel(volume(&mut pre), vol_pre * 1.5) < 1e-6);
+
+    // 3. A sketch on an upstream face with a projected curve still refuses its own conflict.
+    let mut face = Session::default();
+    run(&mut face, "parameters.add", json!({"name": "w", "expression": "40 mm"}));
+    run(&mut face, "parameters.add", json!({"name": "slot", "expression": "16 mm"}));
+    run(&mut face, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut face, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+    run(&mut face, "sketch.constraint.coincident", json!({"a": "p1", "b": "origin"}));
+    run(&mut face, "sketch.dimension", json!({"entities": ["l1"], "value": "w"}));
+    run(&mut face, "sketch.dimension", json!({"entities": ["l2"], "value": 20}));
+    run(&mut face, "sketch.finish", json!({}));
+    run(&mut face, "solid.extrude", json!({"distance": 10, "body_name": "Block"}));
+    let top_id = run(&mut face, "sketch.create", json!({"plane": {"face": [20, 10, 10]}, "name": "Top"}))["sketch"].as_u64().unwrap();
+    let has_projected_links =
+        matches!(face.doc.feature(top_id).map(|f| &f.kind), Some(solidcraft_doc::FeatureKind::Sketch { sketch, .. }) if !sketch.links.is_empty());
+    assert!(has_projected_links, "sketch `Top` on extruded face must auto-project upstream face edges");
+    run(&mut face, "sketch.line", json!({"points": [[4, 4], [20, 4]], "ids": ["span"], "connect": false}));
+    run(&mut face, "sketch.line", json!({"points": [[4, 4], [12, 10]], "ids": ["a"], "construction": true, "connect": false}));
+    run(&mut face, "sketch.line", json!({"points": [[12, 10], [20, 4]], "ids": ["b"], "construction": true, "connect": false}));
+    run(&mut face, "sketch.constraint.coincident", json!({"a": "a.start", "b": "span.start"}));
+    run(&mut face, "sketch.constraint.coincident", json!({"a": "a.end", "b": "b.start"}));
+    run(&mut face, "sketch.constraint.coincident", json!({"a": "b.end", "b": "span.end"}));
+    run(&mut face, "sketch.dimension", json!({"entities": ["span"], "value": "slot"}));
+    run(&mut face, "sketch.dimension", json!({"entities": ["a"], "value": 10}));
+    run(&mut face, "sketch.dimension", json!({"entities": ["b"], "value": 10}));
+    run(&mut face, "sketch.finish", json!({}));
+    run(&mut face, "parameters.change", json!({"name": "w", "expression": "46 mm"}));
+    let e = err(&mut face, "parameters.change", json!({"name": "slot", "expression": "30 mm"}));
+    assert!(e.contains("sketch `Top`:") && e.contains("its constraints would conflict") && e.contains("the values were not changed"), "{e}");
+}
+
+/// #gel-paramconflict A/B benchmark (`--release --ignored --nocapture`):
+/// 1. Refused conflicting edit (`w = 60 mm`) with 30 and 100 downstream 3D features (holes, fillets, pattern).
+/// 2. Accepted edit (`w = 45 mm`) on those same 30/100-feature parts, plus a 20-sketch part where
+///    all 20 self-contained sketches depend on `w`.
+#[test]
+#[ignore = "bench: refused vs accepted parameter edits with 30/100 features and 20 sketches"]
+fn bench_param_conflict_precheck() {
+    let build_part = |hole_cols: usize, hole_rows: usize| {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": "40 mm"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 80]}));
+        run(&mut s, "sketch.constraint.coincident", json!({"a": "p1", "b": "origin"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "w"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": 80}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 15]], "ids": ["leg_a"], "construction": true, "connect": false}));
+        run(&mut s, "sketch.line", json!({"points": [[20, 15], [40, 0]], "ids": ["leg_b"], "construction": true, "connect": false}));
+        run(&mut s, "sketch.constraint.coincident", json!({"a": "leg_a.start", "b": "l1.start"}));
+        run(&mut s, "sketch.constraint.coincident", json!({"a": "leg_a.end", "b": "leg_b.start"}));
+        run(&mut s, "sketch.constraint.coincident", json!({"a": "leg_b.end", "b": "l1.end"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["leg_a"], "value": 25}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["leg_b"], "value": 25}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 10, "body_name": "Block"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 10]], "radius": 0.5, "body": "Block"}));
+        for r in 0..hole_rows {
+            for c in 0..hole_cols {
+                let x = 4.0 + (c as f64) * (32.0 / (hole_cols.max(2) - 1) as f64);
+                let y = 6.0 + (r as f64) * (66.0 / (hole_rows.max(2) - 1) as f64);
+                run(&mut s, "solid.hole", json!({"position": [x, y, 10], "diameter": 1.0, "depth": 10}));
+            }
+        }
+        // Extra boss + rectangular pattern so holes, fillets, and pattern are all represented.
+        run(&mut s, "solid.box", json!({"length": 3, "width": 3, "height": 4, "corner": [2, 74, 10], "operation": "new_body", "body_name": "Boss"}));
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"bodies": ["Boss"], "dir1": [1, 0, 0], "count1": 4, "spacing1": 6, "dir2": [0, 1, 0], "count2": 1, "spacing2": 1}),
+        );
+        s
+    };
+
+    let build_20_sketches = || {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": "40 mm"}));
+        for k in 0..20 {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": format!("S{k:02}")}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+            run(&mut s, "sketch.constraint.coincident", json!({"a": "p1", "b": "origin"}));
+            run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "w"}));
+            run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": 20}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        run(&mut s, "solid.box", json!({"length": "w", "width": 10, "height": 10}));
+        s
+    };
+
+    let measure_edit = |label: &str, mut s: Session, expr: &str, expect_ok: bool| {
+        let features = s.doc.features.len();
+        s.model.last_recomputed = 0;
+        let evals_before = s.evaluation_count();
+        let t0 = std::time::Instant::now();
+        let res = s.execute("parameters.change", &json!({"name": "w", "expression": expr}));
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(res.is_ok(), expect_ok, "{label}: {res:?}");
+        let recomputed = s.model.last_recomputed;
+        let evals = s.evaluation_count() - evals_before;
+        println!("PARAMCONFLICT_BENCH case={label} features={features} ok={expect_ok} recomputed={recomputed} evals={evals} ms={ms:.2}");
+    };
+
+    let p30_ref = build_part(5, 5);
+    assert!(p30_ref.doc.features.len() >= 30, "expected >= 30 features, got {}", p30_ref.doc.features.len());
+    measure_edit("refused_30", p30_ref, "60 mm", false);
+    measure_edit("accepted_30", build_part(5, 5), "45 mm", true);
+
+    let p100_ref = build_part(8, 12);
+    assert!(p100_ref.doc.features.len() >= 100, "expected >= 100 features, got {}", p100_ref.doc.features.len());
+    measure_edit("refused_100", p100_ref, "60 mm", false);
+    measure_edit("accepted_100", build_part(8, 12), "45 mm", true);
+
+    let p20sk = build_20_sketches();
+    measure_edit("accepted_20sketches", p20sk, "45 mm", true);
+}
+
+#[test]
+fn parameter_group_paths_drive_geometry_and_survive_history() {
+    let mut s = Session::default();
+    let root = run(&mut s, "parameters.group.create", json!({"name":"servo","namespace":true}))["group"]["id"].clone();
+    let mount = run(&mut s, "parameters.group.create", json!({"name":"mounting","parent":root}))["group"]["id"].clone();
+    run(&mut s, "parameters.add", json!({"name":"servo.width", "expression":"25 mm","favorite":true}));
+    assert_eq!(s.doc.user_parameter_groups.membership("servo.width"), root.as_u64());
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.param("servo.width").is_none());
+    assert_eq!(s.doc.user_parameter_groups.membership("servo.width"), None);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.user_parameter_groups.membership("servo.width"), root.as_u64());
+    run(&mut s, "parameters.add", json!({"name":"servo.clearance","expression":"1 mm"}));
+    let formula = "servo.width + 2 * servo.clearance";
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,27]}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a":"p1","b":"origin"}));
+    run(&mut s, "sketch.dimension", json!({"entities":["l1"],"value":40}));
+    run(&mut s, "sketch.dimension", json!({"entities":["l2"],"value":formula}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":"10 * servo.clearance","body_name":"Gauge"}));
+    let span = |s: &mut Session| volume(s) / (40.0 * 10.0);
+    assert!((span(&mut s) - 27.).abs() < 1e-6);
+    run(&mut s, "parameters.change", json!({"name":"servo.width","expression":"30 mm"}));
+    assert!((span(&mut s) - 32.).abs() < 1e-6);
+    s.evaluations = 0;
+    run(&mut s, "parameters.group.rename", json!({"group":mount,"name":"empty","parent":null}));
+    assert_eq!(s.evaluations, 0);
+    run(&mut s, "config.configure", json!({"params":["servo.width"]}));
+    run(&mut s, "config.row", json!({"name":"small","values":{"servo.width":"25 mm"}}));
+    s.evaluations = 0;
+    run(&mut s, "parameters.group.rename", json!({"group":root,"name":"motor","parent":mount}));
+    assert!(s.evaluations > 0, "renaming a populated namespace triggers a normal rebuild");
+    assert!(s.doc.favorites.contains("empty.motor.width"));
+    assert!((span(&mut s) - 32.).abs() < 1e-6);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.param("servo.width").is_some());
+    run(&mut s, "edit.redo", json!({}));
+    let bytes = solidcraft_io::write_design_container(&s.doc).unwrap();
+    let mut s = Session::new(solidcraft_io::read_design(&bytes).unwrap());
+    assert!((span(&mut s) - 32.).abs() < 1e-6);
+    run(&mut s, "config.activate", json!({"row":"small"}));
+    assert!((span(&mut s) - 27.).abs() < 1e-6);
+    err(&mut s, "parameters.delete", json!({"name":"empty.motor.width"}));
+    err(&mut s, "parameters.group.delete", json!({"group":root}));
+}
+
+#[test]
+fn parameter_group_conversion_and_interchange_are_explicit() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"servo_width","expression":"25 mm"}));
+    run(&mut s, "parameters.add", json!({"name":"twice","expression":"2 * servo_width"}));
+    run(&mut s, "parameters.group.create", json!({"name":"servo","namespace":true}));
+    assert_eq!(expr_of(&mut s, "twice"), "2 * servo_width");
+    run(&mut s, "parameters.rename", json!({"name":"servo_width","new_name":"servo.width"}));
+    assert_eq!(expr_of(&mut s, "twice"), "2 * servo.width");
+    for format in ["csv", "json"] {
+        let text = run(&mut s, "parameters.export", json!({"format":format}))["text"].clone();
+        let mut other = Session::default();
+        err(&mut other, "parameters.import", json!({"text":text}));
+        assert!(other.doc.params.is_empty());
+        run(&mut other, "parameters.group.create", json!({"name":"servo","namespace":true}));
+        run(&mut other, "parameters.import", json!({"text":text}));
+        assert_eq!(expr_of(&mut other, "twice"), "2 * servo.width");
+    }
+    let before = s.doc.clone();
+    err(&mut s, "parameters.change", json!({"name":"servo.width","expression":"twice"}));
+    err(&mut s, "parameters.add", json!({"name":"servo.bad","expression":"unknown.path"}));
+    assert_eq!(s.doc, before);
+}
+
+#[test]
+fn parameter_groups_keep_values_and_geometry_through_history() {
+    let mut s = Session::default();
+    block(&mut s);
+    run(&mut s, "parameters.add", json!({"name": "width", "expression": "len / 2"}));
+    run(&mut s, "parameters.add", json!({"name": "label", "unit": "text", "expression": "'W-' + number(width, 0)"}));
+    let before = run(&mut s, "parameters.list", json!({}));
+    let expected_volume = volume(&mut s);
+    s.evaluations = 0;
+    let servo = run(&mut s, "parameters.group.create", json!({"name": "Servo"}))["group"]["id"].clone();
+    let pcb = run(&mut s, "parameters.group.create", json!({"name": "PCB"}))["group"]["id"].clone();
+    for (name, group) in [("len", &servo), ("width", &pcb), ("label", &pcb)] {
+        run(&mut s, "parameters.group.assign", json!({"name": name, "group": group}));
+    }
+    let grouped = run(&mut s, "parameters.list", json!({"include_user_groups": true}));
+    assert_eq!(grouped["user_groups"].as_array().unwrap().len(), 2);
+    assert_eq!(row(&grouped, "label")["user_group"], pcb);
+    assert_eq!(row(&grouped, "len")["user_group"], servo);
+    assert_eq!(run(&mut s, "parameters.list", json!({})), before);
+
+    let no_change = s.doc.as_ref().clone();
+    for input in [json!({"name": "label"}), json!({"name": "label", "group": u64::MAX}), json!({"name": "no_such_parameter", "group": pcb})] {
+        err(&mut s, "parameters.group.assign", input);
+        assert_eq!(*s.doc, no_change);
+    }
+    run(&mut s, "parameters.group.rename", json!({"group": pcb, "name": "Board"}));
+    let removed = run(&mut s, "parameters.group.delete", json!({"group": pcb}));
+    assert_eq!(removed["unassigned"], 2);
+    assert!(s.doc.text_param("label").is_some());
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.user_parameter_groups.membership("label"), pcb.as_u64());
+    run(&mut s, "parameters.group.assign", json!({"name": "label", "group": pcb}));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.user_parameter_groups.membership("label"), None);
+    assert_eq!(s.evaluations, 0);
+    assert!(rel(volume(&mut s), expected_volume) < 1e-9);
+}
+
+#[test]
+fn parameter_groups_survive_reopening_and_follow_parameter_lifecycle() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "width", "expression": "20 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "tag", "unit": "text", "expression": "servo"}));
+    let group = run(&mut s, "parameters.group.create", json!({"name": "Mount"}))["group"]["id"].clone();
+    run(&mut s, "parameters.group.create", json!({"name": "Empty"}));
+    for name in ["width", "tag"] {
+        run(&mut s, "parameters.group.assign", json!({"name": name, "group": group}));
+    }
+    let bytes = solidcraft_io::write_design_container(&s.doc).unwrap();
+    let reopened = solidcraft_io::read_design(&bytes).unwrap();
+    assert_eq!(reopened.user_parameter_groups, s.doc.user_parameter_groups);
+    assert_eq!(reopened.user_parameter_groups.groups()[1].name, "Empty");
+    let json = s.doc.to_json_checked().unwrap();
+    assert_eq!(solidcraft_doc::Document::from_json(&json).unwrap().user_parameter_groups, s.doc.user_parameter_groups);
+
+    run(&mut s, "parameters.change", json!({"name": "width", "new_name": "span"}));
+    run(&mut s, "parameters.rename", json!({"name": "tag", "new_name": "label"}));
+    for name in ["span", "label"] {
+        assert_eq!(s.doc.user_parameter_groups.membership(name), group.as_u64());
+    }
+    run(&mut s, "parameters.change", json!({"delete": "span"}));
+    run(&mut s, "parameters.delete", json!({"name": "label"}));
+    run(&mut s, "parameters.add", json!({"name": "span", "expression": "10 mm"}));
+    for name in ["span", "label", "width", "tag"] {
+        assert_eq!(s.doc.user_parameter_groups.membership(name), None);
+    }
+}
+
+#[test]
+fn namespace_dimensions_define_qualified_users_and_reserve_roots_for_driven_names() {
+    let mut s = Session::default();
+    let group = run(&mut s, "parameters.group.create", json!({"name":"servo","namespace":true}))["group"]["id"].as_u64().unwrap();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    let error = err(&mut s, "sketch.dimension", json!({"entities":["p1","p3"],"driven":true,"name":"servo"}));
+    assert!(error.contains("namespace"), "{error}");
+    run(&mut s, "sketch.dimension", json!({"entities":["l1"],"value":"servo.width = 40 mm"}));
+    assert_eq!(s.doc.user_parameter_groups.membership("servo.width"), Some(group));
+    let opened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    assert_eq!(opened.user_parameter_groups.membership("servo.width"), Some(group));
+}
+
+/// A group id is kept only up to the format's largest id. An explicit id near it left no room,
+/// and a later group was accepted, then dropped when the design was reopened.
+#[test]
+fn a_group_that_reopening_would_drop_is_refused() {
+    let top = solidcraft_doc::MAX_FEATURE_ID;
+    let mut s = Session::default();
+    for id in [top, top - 1, top / 2 + 1] {
+        let error = err(&mut s, "parameters.group.create", json!({"name":"A","id":id}));
+        assert!(error.contains("out of range"), "{id}: {error}");
+    }
+    run(&mut s, "parameters.group.create", json!({"name":"A","id":top / 2}));
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10}));
+    run(&mut s, "parameters.group.create", json!({"name":"B"}));
+    let opened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    assert_eq!(opened.user_parameter_groups.groups().len(), 2, "{:?}", opened.load_warnings);
+
+    // A design whose ids already reach the limit refuses the group instead of losing it.
+    s.doc_mut().next_id = top + 1;
+    let error = err(&mut s, "parameters.group.create", json!({"name":"C"}));
+    assert!(error.contains("too many items"), "{error}");
+    assert_eq!(s.doc.user_parameter_groups.groups().len(), 2);
 }
