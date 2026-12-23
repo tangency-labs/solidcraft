@@ -17081,16 +17081,10 @@ fn slim_cut_cone_near_seam_keeps_single_wall_and_single_round() {
     all_fixes();
     let cone = make_cone([0.0, 0.0, 0.0], 5.0, 2.5, 5.0).unwrap();
     let cutter = make_box([2.0, -5e-6, -5.0], [98.0, 100.0, 15.0]).unwrap();
-    let angle = 0.005_729_577_951_308_232_3_f64.to_radians();
-    let (sn, cs) = (det::sin(angle), det::cos(angle));
-    let z0 = 1.5_f64;
     cutter
-        .transform(&[
-            [1.0, 0.0, 0.0, 0.0],
-            [0.0, cs, sn, 0.0],
-            [0.0, -sn, cs, 0.0],
-            [0.0, z0 * sn, z0 * (1.0 - cs), 1.0],
-        ])
+        .transform(
+            &solidcore_ops::affine::rotation([0.0, 0.0, 1.5], [1.0, 0.0, 0.0], 1e-4).unwrap(),
+        )
         .unwrap();
     let cut = boolean(cone, cutter, BooleanOp::Subtract)
         .expect("slim cut cone must succeed")
