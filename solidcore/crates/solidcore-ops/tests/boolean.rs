@@ -15546,6 +15546,177 @@ fn issue_32310_trimmed_surf_of_extrusion_union_within_boundary_tol() {
     );
 }
 
+/// A block with a twisted leg on top, and a cut behind the block whose lower front edge lies on
+/// the block's upper back edge, end for end.
+///
+/// The block is the hexagon (0, 0), (94.5, 0), (94.5, 20), (57.25, 21), (37.25, 21), (0, 20)
+/// extruded from z = 0 to 50. The leg is the ruled loft from the rectangle 47 × 21 about
+/// c = (47.25, 10.5) at z = 50 to the same rectangle at z = 80 turned by a = 5° about c (its
+/// x axis along (cos a, -sin a)). The cut is the box x 37.25..57.25, y 21..30, z 50..85: its
+/// edge from (37.25, 21, 50) to (57.25, 21, 50) is the edge between the block's back face and
+/// the leg's back face.
+///
+/// At the height fraction s (z = 50 + 30 s) the point (u, v) of the rectangle, measured from c,
+/// stands at
+///
+/// ```text
+/// x = 47.25 + κ u + s v sin a,    y = 10.5 - s u sin a + κ v,    κ(s) = 1 - s + s cos a
+/// ```
+///
+/// On the leg's back face (v = 10.5), y - 21 = s sin a (u* - u) with u* = -10.5 tan(a / 2): the
+/// face crosses the cut's front plane y = 21 along the edge (s = 0) and along the ruling u = u*,
+/// which starts at (47.25 + u*, 21, 50) = (46.7916, 21, 50), inside the edge. The leg stands
+/// behind y = 21 for u < u*, and the cut takes that part from x = 37.25 on, where
+/// u = `u_L(s)` = (-10 - 10.5 s sin a) / κ. With dx = κ du along the back face, the section the
+/// cut removes at s has the area
+///
+/// ```text
+/// A(s) = ∫ (y - 21) dx = s sin a κ (u* - u_L)² / 2    (u from u_L to u*)
+/// ```
+///
+/// and the cut removes 30 ∫₀¹ A(s) ds = 67.584454 mm³ (Simpson's rule on 1024 intervals; 64
+/// intervals agree to 4e-11). The block's back face stops at z = 50 and the leg's other faces
+/// stay in front of y = 21 or left of x = 37.25, so nothing else is removed. The body before
+/// the cut is the block, 1947.25 × 50, and the leg, 47 × 21 × 30 × (2 + cos a) / 3 (the
+/// section's area is 47 × 21 × ((1 - s)² + 2 s (1 - s) cos a + s²)).
+///
+/// The ruling ends on the cut's edge and on the body's edge, a coincident line edge pair, which
+/// it crosses at 88°. Without a vertex there the leg's back face was not split along the ruling,
+/// one class was given to the whole face and the cut was refused ("the intersection loop is left
+/// open across the cut").
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form
+fn a_cut_along_a_body_edge_splits_the_twisted_face_that_crosses_its_front_plane() {
+    all_fixes();
+    let removed = leg_part_behind(0.0, 0.0);
+    assert!((removed - 67.584_454).abs() < 1e-6, "{removed}");
+    let (before, cut) = twisted_leg_on_block_cut(0.0, 0.0);
+    let cut = cut.unwrap();
+    let report = cut.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert_eq!(cut.solid_count().unwrap(), 1);
+    // (the integrator at 1e-10 of 126 935 mm³ is good to 1.3e-5 mm³)
+    let got = cut.volume(1e-10).unwrap();
+    println!("removed {:.6}, closed form {removed:.6}", before - got);
+    assert!(
+        (before - got - removed).abs() < 1e-4,
+        "removed {}, closed form {removed}",
+        before - got
+    );
+}
+
+/// The block with the twisted leg of
+/// [`a_cut_along_a_body_edge_splits_the_twisted_face_that_crosses_its_front_plane`], its
+/// closed-form volume, and what the cut by the box x 37.25..57.25, y 21 + `dy`..30,
+/// z 50 + `dz`..85 gives.
+#[allow(clippy::disallowed_methods)] // the test's operand geometry
+fn twisted_leg_on_block_cut(dy: f64, dz: f64) -> (f64, Result<Body, Error>) {
+    let (sin_a, cos_a) = 5f64.to_radians().sin_cos();
+    let closed = |points: &[[f64; 3]]| -> Vec<Curve> {
+        (0..points.len())
+            .map(|i| Curve::Line {
+                start: points[i],
+                end: points[(i + 1) % points.len()],
+            })
+            .collect()
+    };
+    let block = extrude(
+        &closed(&[
+            [0.0, 0.0, 0.0],
+            [94.5, 0.0, 0.0],
+            [94.5, 20.0, 0.0],
+            [57.25, 21.0, 0.0],
+            [37.25, 21.0, 0.0],
+            [0.0, 20.0, 0.0],
+        ]),
+        [0.0, 0.0, 1.0],
+        50.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let corners = [[-23.5, -10.5], [23.5, -10.5], [23.5, 10.5], [-23.5, 10.5]];
+    let bottom = corners.map(|[u, v]| [47.25 + u, 10.5 + v, 50.0]);
+    let top = corners.map(|[u, v]| {
+        [
+            47.25 + u * cos_a + v * sin_a,
+            10.5 - u * sin_a + v * cos_a,
+            80.0,
+        ]
+    });
+    let leg = solidcore_ops::sweep::loft(&[closed(&bottom), closed(&top)], 1, true).unwrap();
+    let body = boolean(block, leg, BooleanOp::Union).unwrap().unwrap();
+    let before = 1947.25 * 50.0 + 47.0 * 21.0 * 30.0 * (2.0 + cos_a) / 3.0;
+    assert!(near(volume(&body), before), "{}, {before}", volume(&body));
+    let tool = make_box([37.25, 21.0 + dy, 50.0 + dz], [20.0, 9.0 - dy, 35.0 - dz]).unwrap();
+    let cut = boolean(body, tool, BooleanOp::Subtract).map(|b| b.unwrap());
+    (before, cut)
+}
+
+/// The volume of that leg behind y = 21 + `dy`, from x = 37.25 to 57.25 and above
+/// z = 50 + `dz`: what the cut removes. With g(u) = s sin a (u* - u) - `dy` the leg's back
+/// face stands g(u) behind the cut's front plane, and the section at s is
+///
+/// ```text
+/// A(s) = ∫ max(g, 0) κ du = κ (g(u_L)² - max(g(u_R), 0)²) / (2 s sin a),    g(u_L) > 0
+/// ```
+///
+/// between `u_L` and `u_R`, where x is 37.25 and 57.25 (u = (x - 47.25 - 10.5 s sin a) / κ), and
+/// 0 where `g(u_L)` <= 0. A(0) is 20 max(-`dy`, 0). The integral over s from max(`dz`, 0) / 30
+/// to 1 is the midpoint rule on 200 000 intervals graded as t³ towards the lower end, where A
+/// has a kink for `dy` other than 0; 400 000 intervals agree to 2e-10 mm³.
+#[allow(clippy::disallowed_methods)] // the test's closed form
+fn leg_part_behind(dy: f64, dz: f64) -> f64 {
+    let a = 5f64.to_radians();
+    let (sin_a, cos_a) = a.sin_cos();
+    let u_star = -10.5 * (a / 2.0).tan();
+    let area = |s: f64| {
+        let kappa = 1.0 - s + s * cos_a;
+        let u_at = |x: f64| (x - 47.25 - 10.5 * s * sin_a) / kappa;
+        let g = |u: f64| s * sin_a * (u_star - u) - dy;
+        let left = g(u_at(37.25));
+        if left <= 0.0 {
+            return 0.0;
+        }
+        let right = g(u_at(57.25)).max(0.0);
+        kappa * (left * left - right * right) / (2.0 * s * sin_a)
+    };
+    let s0 = (dz / 30.0).max(0.0);
+    let n = 200_000;
+    let at = |i: i32| s0 + (1.0 - s0) * (f64::from(i) / f64::from(n)).powi(3);
+    30.0 * (0..n)
+        .map(|i| area(0.5 * (at(i) + at(i + 1))) * (at(i + 1) - at(i)))
+        .sum::<f64>()
+}
+
+/// The same cut moved by less than the intersection tolerance (2e-5 mm here): back in y, where
+/// the cut's front plane leaves the block's back face and the two edges are no pair, and down
+/// in z, where the two edges are still a pair and the leg's ruling still ends on it. The
+/// removed volume is [`leg_part_behind`]'s, worked out before the run: 67.584304 and 67.579954
+/// for 5e-7 and 1.5e-5 back, 67.584454 for both moves down.
+#[test]
+fn a_cut_a_fraction_of_the_tolerance_off_a_body_edge_splits_the_twisted_face() {
+    all_fixes();
+    for (dy, dz, want) in [
+        (5e-7, 0.0, 67.584_304),
+        (1.5e-5, 0.0, 67.579_954),
+        (0.0, -5e-7, 67.584_454),
+        (0.0, -1.5e-5, 67.584_454),
+    ] {
+        let removed = leg_part_behind(dy, dz);
+        assert!((removed - want).abs() < 1e-6, "{dy} {dz}: {removed}");
+        let (before, cut) = twisted_leg_on_block_cut(dy, dz);
+        let cut = cut.unwrap();
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{dy} {dz}: {}", report.text);
+        assert_eq!(cut.solid_count().unwrap(), 1);
+        let got = before - cut.volume(1e-10).unwrap();
+        println!("dy {dy:e} dz {dz:e}: removed {got:.6}, closed form {removed:.6}");
+        assert!((got - removed).abs() < 1e-4, "{dy} {dz}: {got}, {removed}");
+    }
+}
+
 /// SolidCraft #32272: cutting a scale-1000 torus (`R = 30000, r = 8000`) with a plane a
 /// small distance `g` (`-0.00002` to `+0.001`) off its seam meridian plane `y = 0` must
 /// succeed and pass `CheckLevel::All` without tying the cut curve onto the seam circle.

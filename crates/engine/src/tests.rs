@@ -2300,6 +2300,7 @@ mod narrow_bevelled_end_chamfer_saved;
 mod native_cad_import;
 mod nudge_slivers;
 mod nut_chamfer_saved;
+mod offset_behind_bend_saved;
 mod offset_blunt_rounds_saved;
 mod offset_over_features;
 mod offset_two_bosses_saved;

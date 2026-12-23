@@ -324,8 +324,8 @@ fn a_curved_face_crossing_itself_is_filled_on_its_surface() {
     let size = size::face_size(&s, &uv::domain(&s), &rules);
     let loops = std::slice::from_ref(&l);
     let mut stats = PlanStats::default();
-    assert!(plan_face(0, "spline", &poles::Face::new(s.clone(), 0.0), loops, &rules, size, 0.0, &mut stats, Lenient::No, Purpose::Display).is_err());
-    let Ok(Planned::Face(fp)) = plan_face(0, "spline", &poles::Face::new(s.clone(), 0.0), loops, &rules, size, 0.0, &mut stats, Lenient::Yes, Purpose::Display) else { panic!("a lenient fill") };
+    assert!(plan_face(0, "spline", &poles::Face::new(s.clone(), 0.0), loops, &[], &rules, size, 0.0, &mut stats, Lenient::No, Purpose::Display).is_err());
+    let Ok(Planned::Face(fp)) = plan_face(0, "spline", &poles::Face::new(s.clone(), 0.0), loops, &[], &rules, size, 0.0, &mut stats, Lenient::Yes, Purpose::Display) else { panic!("a lenient fill") };
     assert!(!fp.triangles.is_empty());
     assert!(fp.uv.len() > fp.fixed.len(), "{} points, {} on the boundary", fp.uv.len(), fp.fixed.len());
     // Each point inside the face on the surface where its parameters put it.
@@ -342,7 +342,7 @@ fn a_curved_face_crossing_itself_is_filled_on_its_surface() {
 fn a_face_filled_leniently_is_named_in_the_stats() {
     let (s, l, rules) = a_face_crossing_itself();
     let size = size::face_size(&s, &uv::domain(&s), &rules);
-    let Ok((Planned::Face(fp), stats)) = plan_or_fill(7, "spline", &poles::Face::new(s.clone(), 0.0), std::slice::from_ref(&l), &rules, size, 0.0, None, Purpose::Display) else { panic!("filled leniently") };
+    let Ok((Planned::Face(fp), stats)) = plan_or_fill(7, "spline", &poles::Face::new(s.clone(), 0.0), std::slice::from_ref(&l), &[], &rules, size, 0.0, None, Purpose::Display) else { panic!("filled leniently") };
     assert!(!fp.triangles.is_empty());
     assert_eq!((stats.planar, stats.structured, stats.delaunay), (0, 0, 0));
     let [lenient] = stats.lenient.as_slice() else { panic!("one lenient face: {:?}", stats.lenient) };
@@ -359,7 +359,7 @@ fn a_face_untangling_cannot_resolve_is_filled_leniently_and_named() {
     let (s, l, rules) = a_face_crossing_itself();
     let size = size::face_size(&s, &uv::domain(&s), &rules);
     let why = "face 7 (spline): boundary crosses itself: edges [1, 2] run closer together than their chords can follow";
-    let Ok((Planned::Face(fp), stats)) = plan_or_fill(7, "spline", &poles::Face::new(s.clone(), 0.0), std::slice::from_ref(&l), &rules, size, 0.0, Some(why), Purpose::Display) else { panic!("filled leniently") };
+    let Ok((Planned::Face(fp), stats)) = plan_or_fill(7, "spline", &poles::Face::new(s.clone(), 0.0), std::slice::from_ref(&l), &[], &rules, size, 0.0, Some(why), Purpose::Display) else { panic!("filled leniently") };
     assert!(!fp.triangles.is_empty());
     let [lenient] = stats.lenient.as_slice() else { panic!("one lenient face: {:?}", stats.lenient) };
     assert_eq!(lenient.face, 7);
@@ -983,7 +983,7 @@ fn a_sliver_whose_vertices_come_twice_is_still_drawn() {
     pts[5] = pts[4];
     let l = seam::Loop { uv, pts: pts.clone() };
     let size = size::face_size(&s, &uv::domain(&s), &rules);
-    let Ok((Planned::Face(fp), stats)) = plan_or_fill(7, "spline", &poles::Face::new(s.clone(), 0.0), std::slice::from_ref(&l), &rules, size, 0.0, None, Purpose::Display) else { panic!("planned") };
+    let Ok((Planned::Face(fp), stats)) = plan_or_fill(7, "spline", &poles::Face::new(s.clone(), 0.0), std::slice::from_ref(&l), &[], &rules, size, 0.0, None, Purpose::Display) else { panic!("planned") };
     assert!(!fp.triangles.is_empty(), "the face has triangles");
     assert_eq!(stats.lenient.len(), 1, "{:?}", stats.lenient);
     for t in &fp.triangles {
@@ -1314,7 +1314,7 @@ fn a_threads_crest_cut_off_obliquely_is_not_cut_into_patches() {
         let rules = size::Rules::new(chord, size, turn);
         let face_size = size::face_size(&face, &uv::domain(&face), &rules);
         let (planned, stats) =
-            plan_or_fill(0, "spline", &face, &loops, &rules, face_size, 0.0, None, Purpose::Display).expect("plans");
+            plan_or_fill(0, "spline", &face, &loops, &[], &rules, face_size, 0.0, None, Purpose::Display).expect("plans");
         assert!(stats.lenient.is_empty() && stats.unmeshed.is_empty(), "{t:?}: {stats:?}");
         let Planned::Face(fp) = planned else { panic!("display plan") };
         // Two triangles a boundary node is a fan of the strip; the refinement across it as many
@@ -1396,7 +1396,7 @@ fn dense_trimmed_periodic_bspline_face_plans_at_display_tolerance() {
             .collect();
         loops.push(sample_uv(hole));
     }
-    let (planned, stats) = plan_or_fill(0, "spline", &face, &loops, &rules, face_size, 0.0, None, Purpose::Display).expect("plans");
+    let (planned, stats) = plan_or_fill(0, "spline", &face, &loops, &[], &rules, face_size, 0.0, None, Purpose::Display).expect("plans");
     assert!(stats.lenient.is_empty(), "lenient: {:?}", stats.lenient);
     let Planned::Face(fp) = planned else { panic!("display plan") };
     assert!(!fp.triangles.is_empty());
@@ -1460,7 +1460,7 @@ fn a_face_is_divided_only_along_the_directions_its_layout_reads() {
         let rules = size::Rules::new(0.01, 40.0, None);
         let size = size::face_size(&face, &uv::domain(&face), &rules);
         let before = face.evaluated();
-        let (_, stats) = plan_or_fill(0, "quarter", &face, &[seam::Loop { uv, pts }], &rules, size, 0.0, None, Purpose::Display).expect("plans");
+        let (_, stats) = plan_or_fill(0, "quarter", &face, &[seam::Loop { uv, pts }], &[], &rules, size, 0.0, None, Purpose::Display).expect("plans");
         assert!(stats.lenient.is_empty() && stats.over_tolerance.is_empty(), "{stats:?}");
         println!("divided {:?}, {} evaluations", face.divided(), face.evaluated() - before);
         (face.divided(), stats.structured, stats.planar)
@@ -1564,6 +1564,7 @@ fn inverted_pinch_cycles_detects_inside_out_lobe_and_ignores_valid_pinches() {
             pts: uv.iter().map(|q| Vec3::new(q[0], q[1], 0.0)).collect(),
         }],
         segments: vec![vec![(0, 0); uv.len()]],
+        lines: Vec::new(),
         reach: 0.0,
     };
 

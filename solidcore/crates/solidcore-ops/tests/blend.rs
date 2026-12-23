@@ -35142,6 +35142,211 @@ fn an_open_edge_whose_wedge_varies_keeps_both_its_chamfer_setbacks_everywhere() 
     }
 }
 
+/// #32149: an equal-distance chamfer around the closed top outline of an extruded rounded
+/// rectangle (60 x 30 mm, corner radius R = 8 mm) cut by a plane tilted `tilt_deg` about X
+/// through (0, 0, 140) builds cleanly for every setback below the rolling-ball fold limit
+/// `d_max(tilt) = R / tan((90 deg + tilt) / 2)` (4.712 mm at 29 deg), and refuses with
+/// `NoRoom` beyond it. Previously:
+/// - extruded walls (`SurfOfExtrusion`) fell back to the unbounded boundary fix-up during UV
+///   trim dropping, flattening oblique crossings on the uneven domain into Test #13 cusps
+///   (`NotSolidBecause(Invalid)` at 10 deg w=5..6, 20 deg w=4, 29 deg w=3.5);
+/// - `ConstantDistanceFs` omitted `first_offset_rate` and seeded every station solve at the
+///   middle-wedge radius, failing Newton convergence near the tight `-Y` corner hairpin
+///   (`BlendFailed(1001)` at 15 deg w=6, 20 deg w=5.5, 25 deg w=5, 29 deg w=4.5).
+#[test]
+fn equal_chamfer_around_sloped_rounded_top_builds_up_to_fold_limit() {
+    use solidcore_record::brep::{Loop as RecLoop, Surface as RecSurface};
+    use std::f64::consts::FRAC_PI_2;
+
+    let build_prism = |tilt_deg: f64| {
+        let (hw, hh, r) = (30.0, 15.0, 8.0);
+        let (cx, cy) = (hw - r, hh - r);
+        let z = [0.0, 0.0, 1.0];
+        let profile = vec![
+            Curve::Line {
+                start: [-cx, -hh, 0.0],
+                end: [cx, -hh, 0.0],
+            },
+            Curve::Arc {
+                center: [cx, -cy, 0.0],
+                axis: z,
+                reference: [0.0, -1.0, 0.0],
+                radius: r,
+                start: 0.0,
+                end: FRAC_PI_2,
+            },
+            Curve::Line {
+                start: [hw, -cy, 0.0],
+                end: [hw, cy, 0.0],
+            },
+            Curve::Arc {
+                center: [cx, cy, 0.0],
+                axis: z,
+                reference: [1.0, 0.0, 0.0],
+                radius: r,
+                start: 0.0,
+                end: FRAC_PI_2,
+            },
+            Curve::Line {
+                start: [cx, hh, 0.0],
+                end: [-cx, hh, 0.0],
+            },
+            Curve::Arc {
+                center: [-cx, cy, 0.0],
+                axis: z,
+                reference: [0.0, 1.0, 0.0],
+                radius: r,
+                start: 0.0,
+                end: FRAC_PI_2,
+            },
+            Curve::Line {
+                start: [-hw, cy, 0.0],
+                end: [-hw, -cy, 0.0],
+            },
+            Curve::Arc {
+                center: [-cx, -cy, 0.0],
+                axis: z,
+                reference: [-1.0, 0.0, 0.0],
+                radius: r,
+                start: 0.0,
+                end: FRAC_PI_2,
+            },
+        ];
+        let prism = extrude(&profile, z, 150.0, 0.0, DraftCorner::Curvature, true).unwrap();
+
+        let t = tilt_deg.to_radians();
+        let n = [0.0, -t.sin(), t.cos()];
+        let x = [1.0, 0.0, 0.0];
+        let y = [0.0, t.cos(), t.sin()];
+        let origin = [0.0, 0.0, 140.0];
+        let pt = |u: f64, v: f64| {
+            [
+                origin[0] + u * x[0] + v * y[0],
+                origin[1] + u * x[1] + v * y[1],
+                origin[2] + u * x[2] + v * y[2],
+            ]
+        };
+        let corners = [
+            pt(-200.0, -200.0),
+            pt(200.0, -200.0),
+            pt(200.0, 200.0),
+            pt(-200.0, 200.0),
+        ];
+        let cutter_prof: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 4],
+            })
+            .collect();
+        let cutter = extrude(&cutter_prof, n, 300.0, 0.0, DraftCorner::Curvature, true).unwrap();
+        let body = solidcore_ops::boolean::boolean(
+            prism,
+            cutter,
+            solidcore_ops::boolean::BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+
+        let (rec, order) = body.to_record().unwrap();
+        let top_face = rec
+            .faces
+            .iter()
+            .position(|f| match f.surface {
+                RecSurface::Plane {
+                    origin: o,
+                    u_axis,
+                    v_axis,
+                } => {
+                    let fn_ = [
+                        u_axis[1] * v_axis[2] - u_axis[2] * v_axis[1],
+                        u_axis[2] * v_axis[0] - u_axis[0] * v_axis[2],
+                        u_axis[0] * v_axis[1] - u_axis[1] * v_axis[0],
+                    ];
+                    let dot = (fn_[0] * n[0] + fn_[1] * n[1] + fn_[2] * n[2]).abs();
+                    let dist = ((o[0] - origin[0]) * n[0]
+                        + (o[1] - origin[1]) * n[1]
+                        + (o[2] - origin[2]) * n[2])
+                        .abs();
+                    dot > 0.9999 && dist < 1e-4
+                }
+                _ => false,
+            })
+            .unwrap();
+        let mut edges: Vec<usize> = rec.faces[top_face]
+            .loops
+            .iter()
+            .flat_map(|lp| match lp {
+                RecLoop::Edges { edges } => edges.iter().map(|ce| ce.edge as usize).collect(),
+                RecLoop::Vertex { .. } => Vec::new(),
+            })
+            .collect();
+        edges.sort_unstable();
+        edges.dedup();
+        (body, order, edges)
+    };
+
+    // Representative cases from both previously-failing classes plus reverse edge order and
+    // opposite tilt sign, checked against independently integrated rolling-ball volumes.
+    let regular_cases = [
+        (10.0, 6.0, false, 241_560.018),
+        (15.0, 6.0, false, 241_581.744),
+        (20.0, 4.0, false, 243_075.037),
+        (20.0, 5.5, false, 242_025.385),
+        (25.0, 5.0, false, 242_431.937),
+        (29.0, 3.5, false, 243_378.693),
+        (29.0, 4.5, false, 242_794.112),
+        (29.0, 4.5, true, 242_794.112),
+        (-29.0, 4.5, false, 242_794.112),
+    ];
+    for (tilt, w, rev, want_vol) in regular_cases {
+        let (body, order, mut edges) = build_prism(tilt);
+        if rev {
+            edges.reverse();
+        }
+        blend_ordered(
+            &body,
+            &order,
+            Blend::Chamfer,
+            &edges,
+            &vec![w; edges.len()],
+            &[],
+            Corners::Filled,
+            BlendOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("tilt={tilt} w={w} rev={rev} failed: {e:?}"));
+        assert!(
+            body.check(CheckLevel::All).unwrap().is_valid(),
+            "tilt={tilt} w={w} rev={rev} invalid"
+        );
+        let vol = body.volume(1e-6).unwrap();
+        assert!(
+            (vol - want_vol).abs() < 1e-2,
+            "tilt={tilt} w={w} rev={rev}: volume {vol} != {want_vol}"
+        );
+    }
+
+    // Past the rolling-ball fold limit d_max = 8 / tan((90 + tilt) / 2): must refuse cleanly
+    // with NoRoom (OffsetFolds), never BlendFailed.
+    for (tilt, w) in [(20.0, 6.0), (25.0, 5.5), (29.0, 5.0), (29.0, 6.0)] {
+        let (body, order, edges) = build_prism(tilt);
+        let err = blend_ordered(
+            &body,
+            &order,
+            Blend::Chamfer,
+            &edges,
+            &vec![w; edges.len()],
+            &[],
+            Corners::Filled,
+            BlendOptions::default(),
+        )
+        .expect_err("past fold limit must refuse");
+        assert!(
+            matches!(err, Error::NoRoom),
+            "tilt={tilt} w={w}: expected NoRoom, got {err:?}"
+        );
+    }
+}
+
 /// #36151: as [`an_open_edge_whose_wedge_varies_keeps_its_chamfer_setback_everywhere`] and its
 /// two-distance twin, on a closed rim of one edge: the hole leans through the block's middle,
 /// its rim a whole ellipse whose wedge runs from 60 to 120 degrees and back. A closed chain was
