@@ -1,1 +1,1 @@
-blend: a round whose end moves its neighbours' faces opens a corner of four faces, one of them curved, by the faces' outward sides and only where the corner is convex, and closes a gap on a plane with the section the curved face beside it has (solidcore#3776)
+blend: a round whose end moves its neighbours' faces opens a corner of four faces, one of them curved, by the side its edges leave to, only where they are all convex or all concave, and closes a gap on a plane with the section the curved face beside it has (solidcore#3776)
