@@ -1716,6 +1716,9 @@ fn sketch_scene_keys(app: &SolveApp, proj: &Proj, model_key: u64) -> (u64, Optio
         if sketch_plane.is_none() && !has_failed && !lost_guide {
             let mut coarse = h.clone();
             coarse_view_key(proj, app.viewport.pixels_per_point()).hash(&mut coarse);
+            // A held scene is drawn again where the dashes change length, or a selected curve's
+            // dashes, drawn apart from it, would not lie on its own (#37053).
+            dash_unit(app.cam.half_height()).to_bits().hash(&mut coarse);
             held = Some(coarse.finish());
         }
         crate::sketch_display::projection_key(proj, app.viewport.pixels_per_point()).hash(&mut h);
@@ -30896,6 +30899,26 @@ mod grid_plane_tests {
             refresh_sketch_scene(&mut app, &proj);
         }
         assert_eq!(app.viewport.sketch_scenes_built, 3, "a change of what the scene shows builds it");
+    }
+
+    /// #37053: a held sketch scene is built again at the zoom where its dashes change length, as the
+    /// highlight's do, also within one step of the zoom it is held for.
+    #[test]
+    fn a_held_sketch_scene_goes_where_the_dashes_change_length() {
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        app.run("sketch.rectangle.two_point", json!({"p0": [-10, -10], "p1": [10, 10]})).unwrap();
+        app.run("sketch.finish", json!({})).unwrap();
+        let mut held = |half_height: f64| {
+            app.cam.distance *= half_height / app.cam.half_height();
+            let proj = projection(&app, rect);
+            (coarse_view_key(&proj, 1.0), sketch_scene_keys(&app, &proj, 0).1.expect("only finished sketches"))
+        };
+        let [far, near, past] = [19.5, 19.9, 20.1].map(&mut held);
+        assert!(far.0 == near.0 && near.0 == past.0, "one zoom step");
+        assert_eq!(far.1, near.1, "the same dashes: the scene is kept");
+        assert_ne!(near.1, past.1, "longer dashes: it is built again");
     }
 
     /// #22709: a slow sketch scene is kept while only the camera moves, and built for the view
