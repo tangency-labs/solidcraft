@@ -3900,7 +3900,7 @@ const TOLERANCE_GAP_FACTOR: f64 = 64.0;
 /// times its edges' or the approximation's and would let a vertex swallow millimetres (#34749).
 /// Pinned by the engine's `shells_of_a_loft_with_nearly_tangent_sides_build_at_every_wall`: by
 /// the loop's tolerance, the loft's 1, 3.8 and 4 mm walls were refused.
-fn tolerance_gap(b: &Brep) -> f64 {
+pub(crate) fn tolerance_gap(b: &Brep) -> f64 {
     TOLERANCE_GAP_FACTOR * b.tolerance()
 }
 

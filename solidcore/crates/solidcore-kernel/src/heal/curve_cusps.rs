@@ -173,6 +173,21 @@ pub fn heal_curve_cusps(
     Ok(out)
 }
 
+/// [`heal_curve_cusps`] for the UV trims alone (`SmBSplineCurve::Test #13`): no edge is split or
+/// refitted, so the body keeps every face, edge and vertex, and only trims change.
+///
+/// # Errors
+/// Cancellation and arena/geometry evaluation failures.
+pub fn heal_trim_cusps(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+) -> Result<CurveCuspHealed> {
+    let mut out = CurveCuspHealed::default();
+    heal_2d_uv_trim_cusps(k, b, env, &mut out)?;
+    Ok(out)
+}
+
 /// What [`split_sharp_edge_at`] did with its edge.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SharpEdgeSplit {
@@ -2604,8 +2619,9 @@ fn rebuild_smooth_uv_trim(
         }
     }
 
-    // Fallback: when `edge_curve` has non-uniform knot spans, fit a C2 cubic with matching
-    // interior breaks and dense per-span samples along the projected trace.
+    // Fallback: fit a C2 cubic with the interior breaks of `edge_curve` and dense per-span samples
+    // along the projected trace, then halve every span until such a fit is proved: its error
+    // falls sixteenfold each time (#21312).
     if let CurveKind::BSpline(edge_bs) = edge_curve.kind() {
         if let Ok((raw_knots, _)) = edge_bs.knots(None) {
             let scaled_zero = EFF_ZERO_PARAM * (1.0 + t0.abs().max(t1.abs()));
@@ -2619,7 +2635,8 @@ fn rebuild_smooth_uv_trim(
                 }
             }
             breaks.push(t1);
-            if breaks.len() >= 3 && breaks.len() <= 65 {
+            while (3..=MOST_BREAKS).contains(&breaks.len()) {
+                k.check_cancelled(OP)?;
                 let mut nu_params = Vec::new();
                 let mut nu_p3s = Vec::new();
                 for pair in breaks.windows(2) {
@@ -2683,12 +2700,34 @@ fn rebuild_smooth_uv_trim(
                         }
                     }
                 }
+                let halved = halve_spans(&breaks, 2.0 * scaled_zero);
+                if best.is_some() || halved.len() == breaks.len() {
+                    break;
+                }
+                breaks = halved;
             }
         }
     }
 
     let _ = UNDEF_DOUBLE;
     Ok(best)
+}
+
+/// (#21312) The most breaks [`rebuild_smooth_uv_trim`] fits a trim on.
+///
+/// The edges of an outward shell of 2.5 mm on lofts some 60 mm long have 30 to 37 breaks of their
+/// own, where no fit of 48 even spans stays within their tolerance of 1e-5 mm and one on halved
+/// spans does: three halvings are left beyond that.
+const MOST_BREAKS: usize = 257;
+
+/// `breaks` with the middle added of each span wider than `least`.
+fn halve_spans(breaks: &[f64], least: f64) -> Vec<f64> {
+    let spans = breaks.iter().zip(breaks.iter().skip(1));
+    spans
+        .flat_map(|(&a, &b)| [Some(a), (b - a > least).then_some(0.5 * (a + b))])
+        .flatten()
+        .chain(breaks.last().copied())
+        .collect()
 }
 
 /// Fits a clamped cubic B-spline (`dim == 2` or `3`) over explicit knot slice `knots`.

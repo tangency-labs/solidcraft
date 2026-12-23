@@ -918,7 +918,9 @@ fn an_outward_shell_of_a_loft_from_a_rounded_rectangle_to_a_circle_builds() {
 ///   saddle at its waist, whose concave radius is at least its smallest section's corner,
 ///   6 mm, so at least `A t (1 − t / 6)`. Every point of the outward offset lies within
 ///   `t / cos(φ / 2) < 3 t` of the body (`φ` under 136° at its rims, as in the test above), so
-///   the shell lies inside the body's box grown by `3 t` on every side, less the body.
+///   the shell lies inside the body's box grown by `3 t` on every side, less the body. The flat
+///   loft's wall leans out by 29 mm over its 9 mm of height, 17.2° from its bottom, so there it
+///   is `t / sin(17.2° / 2) < 7 t`.
 ///
 /// The bodies: the issue's rounded rectangle to a circle, a waisted loft of three sections, and a
 /// leaning ellipse to a circle; a hexagon, a square and a long flat rectangle to a circle; the
@@ -975,7 +977,7 @@ fn every_hard_loft_shell_this_pr_builds_keeps_building_with_its_volume() {
         ("issue", [70.0, 50.0, 17.5], None, 70.0 * 50.0 - (4.0 - pi) * 144.0, pi * 400.0),
         ("waist", [60.0, 40.0, 40.0], Some(6.0), 60.0 * 40.0 - (4.0 - pi) * 64.0, 44.0 * 44.0 - (4.0 - pi) * 36.0),
         ("lean", [60.0, 36.0, 35.0], None, pi * 30.0 * 18.0, pi * 100.0),
-        // shelled to both sides only: their boxes are not used
+        // hexagon and square are shelled to both sides only: their boxes are not used
         ("hex", [50.0, 50.0, 30.0], None, 1.5 * 3f64.sqrt() * 625.0, pi * 225.0),
         ("square", [50.0, 50.0, 25.0], None, 50.0 * 50.0 - (4.0 - pi) * 25.0, pi * 225.0),
         ("flat", [90.0, 40.0, 9.0], None, 90.0 * 40.0 - (4.0 - pi) * 36.0, pi * 256.0),
@@ -1018,7 +1020,11 @@ fn every_hard_loft_shell_this_pr_builds_keeps_building_with_its_volume() {
         ("hex_top_both_1", "hex", "[[0, 0, 30]]", "both", "1", true),
         ("hex_top_both_3", "hex", "[[0, 0, 30]]", "both", "3", true),
         ("square_top_both_1", "square", "[[0, 0, 25]]", "both", "1", true),
+        ("square_top_both_2.5", "square", "[[0, 0, 25]]", "both", "2.5", true),
         ("flat_top_both_1", "flat", "[[0, 0, 9]]", "both", "1", true),
+        ("flat_top_outside_1", "flat", "[[0, 0, 9]]", "outside", "1", true),
+        ("flat_closed_outside_1", "flat", "[]", "outside", "1", true),
+        ("flat_bottom_outside_2.5", "flat", "[[0, 0, 0]]", "outside", "2.5", true),
         ("off_top_both_2.5", "off", "[[8, 5, 17.5]]", "both", "2.5", true),
         ("tilt_top_both_2.5", "tilt", "[[8.75, 0, 15.155444566227677]]", "both", "2.5", true),
         ("far_top_both_2.5", "far", "[[500, -300, 217.5]]", "both", "2.5", true),
@@ -1087,7 +1093,7 @@ fn every_hard_loft_shell_this_pr_builds_keeps_building_with_its_volume() {
                     let (low, high) = if direction == "both" {
                         (0.95 * a * t, 1.05 * a * t)
                     } else {
-                        let r = 3.0 * t;
+                        let r = if body == "flat" { 7.0 } else { 3.0 } * t;
                         let low = concave.map_or(a * t, |c| a * t * (1.0 - t / c));
                         (low, (l + 2.0 * r) * (w + 2.0 * r) * (h + 2.0 * r) - before.volume)
                     };
@@ -1179,6 +1185,66 @@ fn volume_and_area(s: &Session) -> (f64, f64) {
     let st = s.model.state();
     let m = solidcraft_kernel::measure(&st.bodies[0].body).unwrap();
     (m.volume, m.area)
+}
+
+/// #20056, #21312: a loft between two rounded rectangles, shelled outward or to both sides of its
+/// surface, was refused ("how far its neighbours extend to meet it has no certified bound"): its
+/// flat walls are true planes, tangent to the curved walls at the corners, and the rule for
+/// tangent walls knew two curved ones only.
+///
+/// Four lofts, shelled closed and with the top open: the plain one, one that keeps its corners'
+/// radius, one leaning to a side, and one that widens upward to larger corners. The volumes do
+/// not come from a shell of the app: at a height `z` the shell's section lies between two
+/// outlines, each the curved walls' own points moved along their normals (`x + d n`, from the
+/// loft's control points) joined by straight lines, and the area between them is integrated
+/// over the height by a script outside the app. The same script gives the volumes of the eight
+/// inward shells of these lofts, which already built, to 0.0002 mm³.
+#[test]
+fn a_loft_between_two_rounded_rectangles_shells_outward() {
+    /// A rectangle's two corners and its corners' radius.
+    type Rounded = ([i32; 2], [i32; 2], i32);
+    // the two sections, the height, a point on the top, and the volumes of a 2 mm wall: outward
+    // closed and open at the top, both sides closed and open at the top
+    let lofts: [(Rounded, Rounded, i32, [i32; 2], [f64; 4]); 4] = [
+        (([-30, -20], [30, 20], 6), ([-20, -15], [20, 15], 8), 25, [0, 0], [17123.5647, 14362.2965, 15352.1241, 13057.1084]),
+        (([-25, -25], [25, 25], 5), ([-17, -17], [17, 17], 5), 20, [0, 0], [15968.8949, 13234.5246, 14168.2154, 11894.2924]),
+        (([-30, -20], [30, 20], 6), ([-14, -11], [26, 19], 8), 25, [6, 4], [17283.1330, 14513.0475, 15479.6190, 13184.4341]),
+        (([-20, -15], [20, 15], 5), ([-40, -30], [40, 30], 14), 30, [0, 0], [27741.7964, 16918.9695, 25186.7689, 15908.5774]),
+    ];
+    let shell = |(bottom, top, height, at, volumes): &(Rounded, Rounded, i32, [i32; 2], [f64; 4])| {
+        let mut wrong = Vec::new();
+        let ways = [("outside", false), ("outside", true), ("both", false), ("both", true)];
+        for ((direction, open), want) in ways.into_iter().zip(volumes) {
+            let mut s = Session::default();
+            for (z, (p0, p1, radius)) in [(0, bottom), (*height, top)] {
+                run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": format!("At {z}")}));
+                run(&mut s, "sketch.rectangle.rounded", json!({"p0": p0, "p1": p1, "radius": radius}));
+                run(&mut s, "sketch.finish", json!({}));
+            }
+            let sections = json!([{"sketch": "At 0"}, {"sketch": format!("At {height}")}]);
+            run(&mut s, "solid.loft", json!({"sections": sections, "body_name": "Body1"}));
+            let faces = if open { json!([[at[0], at[1], height]]) } else { json!([]) };
+            let case = format!("{bottom:?} to {top:?}, {direction}, top open {open}");
+            let p = json!({"body": "Body1", "faces": faces, "thickness": "2 mm", "direction": direction});
+            if let Err(e) = s.execute("solid.shell", &p) {
+                wrong.push(format!("{case}: {e}"));
+                continue;
+            }
+            let (volume, _) = volume_and_area(&s);
+            let st = s.model.state();
+            let body = &st.bodies[0].body;
+            let shells = if open { 1 } else { 2 };
+            if (volume - want).abs() > 2e-3 || body.shell_count() != shells || !body.validity().is_empty() {
+                wrong.push(format!("{case}: volume {volume}, not {want}; {} shells; {:?}", body.shell_count(), body.validity()));
+            }
+        }
+        wrong
+    };
+    let wrong: Vec<String> = std::thread::scope(|scope| {
+        let runs: Vec<_> = lofts.iter().map(|loft| scope.spawn(|| shell(loft))).collect();
+        runs.into_iter().flat_map(|r| r.join().unwrap_or_else(|_| vec!["panicked".into()])).collect()
+    });
+    assert!(wrong.is_empty(), "{} of 16 shells: {wrong:#?}", wrong.len());
 }
 
 /// #32234: a 60 m × 40 m × 25 m block with every edge rounded at 5 m, hollowed to 3 m walls with

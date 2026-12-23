@@ -1,0 +1,1 @@
+blend: a trim that turns too sharply is refitted on its edge's spans halved where no fit on its own spans is proved, so some blends past an opening get a smoother trim where the sharp one was left (#21312)

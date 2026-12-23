@@ -2773,10 +2773,13 @@ fn cylinder_section(
 /// The certified upper bound of the reach over a piece where a plane `(o, ν)` and a bare
 /// net meet in the edge's normal sections ([`local_extension_reach`]): the plane's trace
 /// `x0(s) + τ u(s)` there meets the net (or its extension) at a `τ` proved for every section
-/// of the piece (by linear-predictor Krawczyk [`net::line_meets_piece`] on closed nets, and
-/// [`net::line_meets`] on open nets), `√(|x0 − p|² + τ²)` from the edge point; the same at
-/// the middle is the value that steers the halving. `guess` carries Newton's last root from
-/// piece to piece.
+/// of the piece (by linear-predictor Krawczyk, [`net::line_meets_piece`]),
+/// `√(|x0 − p|² + τ²)` from the edge point; the same at the middle is the value that steers
+/// the halving. `guess` carries Newton's last root from piece to piece.
+///
+/// The predictor's excess over the meeting shrinks with the square of the piece, where a box
+/// round the whole piece ([`net::line_meets`]) shrinks with its length: beside a wall leaning
+/// far from the plane's normal an edge was halved down to [`MAX_INTERVALS`] that way.
 fn plane_net_piece(
     over: (Dv, Dv),
     mid: (Dv, Dv),
@@ -2805,47 +2808,31 @@ fn plane_net_piece(
         let along = round_up(tau.mag() * net::length_bound(u));
         round_up(sqrt(round_up(foot2.hi.max(0.0) + round_up(along * along))))
     };
-    let (upper, lower) = if net.is_closed() {
-        let derivs = |a: Dv| [a.x.d, a.y.d, a.z.d];
-        let deriv_numbers = |a: Dv| Vec3::new(a.x.d.mid(), a.y.d.mid(), a.z.d.mid());
-        let u_over = centred(line.u, mline.u);
-        let piece = net::LinePiece {
-            x0_mid: values(mline.x0),
-            u_mid: values(mline.u),
-            x0_over: centred(line.x0, mline.x0),
-            dx0_over: derivs(line.x0),
-            u_over,
-            du_over: derivs(line.u),
-            mid_x0: numbers(mline.x0),
-            mid_u: numbers(mline.u),
-            mid_dx0: deriv_numbers(mline.x0),
-            mid_du: deriv_numbers(mline.u),
-            dt,
-        };
-        let Ok(Some((tau, tau_mid))) = net::line_meets_piece(net, &piece, guess) else {
-            return PieceBound::Unknown;
-        };
-        let upper = reach(mean_value(line.foot2, mline.foot2, dt), tau, u_over);
-        let lower = match tau_mid {
-            Some(tau) => sqrt(mline.foot2.v.lo.max(0.0) + tau.mig() * tau.mig()),
-            None => 0.0,
-        };
-        (upper, lower)
-    } else {
-        let at_middle = (numbers(mline.x0), numbers(mline.u));
-        let piece = (centred(line.x0, mline.x0), centred(line.u, mline.u));
-        let Ok(Some(tau)) = net::line_meets(net, piece, at_middle, guess) else {
-            return PieceBound::Unknown;
-        };
-        let upper = reach(mean_value(line.foot2, mline.foot2, dt), tau, piece.1);
-        // a meeting at the middle, from its own box: its distance only steers the halving (it
-        // need not be the nearest meeting there, nor rounded down)
-        let lower =
-            match net::line_meets(net, (values(mline.x0), values(mline.u)), at_middle, guess) {
-                Ok(Some(tau)) => sqrt(mline.foot2.v.lo.max(0.0) + tau.mig() * tau.mig()),
-                _ => 0.0,
-            };
-        (upper, lower)
+    let derivs = |a: Dv| [a.x.d, a.y.d, a.z.d];
+    let deriv_numbers = |a: Dv| Vec3::new(a.x.d.mid(), a.y.d.mid(), a.z.d.mid());
+    let u_over = centred(line.u, mline.u);
+    let piece = net::LinePiece {
+        x0_mid: values(mline.x0),
+        u_mid: values(mline.u),
+        x0_over: centred(line.x0, mline.x0),
+        dx0_over: derivs(line.x0),
+        u_over,
+        du_over: derivs(line.u),
+        mid_x0: numbers(mline.x0),
+        mid_u: numbers(mline.u),
+        mid_dx0: deriv_numbers(mline.x0),
+        mid_du: deriv_numbers(mline.u),
+        dt,
+    };
+    let Ok(Some((tau, tau_mid))) = net::line_meets_piece(net, &piece, guess) else {
+        return PieceBound::Unknown;
+    };
+    let upper = reach(mean_value(line.foot2, mline.foot2, dt), tau, u_over);
+    // a meeting at the middle, from its own box: its distance only steers the halving (it need
+    // not be the nearest meeting there, nor rounded down)
+    let lower = match tau_mid {
+        Some(tau) => sqrt(mline.foot2.v.lo.max(0.0) + tau.mig() * tau.mig()),
+        None => 0.0,
     };
     if upper.is_finite() {
         PieceBound::Value {
@@ -2964,6 +2951,74 @@ fn tangent_offsets(
         }
     }
     Ok(tangent_reach(da, sine, tol))
+}
+
+/// The reach across the edge `e` between a flat wall moved onto `plane` and the net `n`, an offset
+/// that touches the plane along the row `e` runs along ([`net::Net::tangent_rows_on`]): a loft's
+/// wall between two straight sides of its profiles beside the one between their rounded corners,
+/// both moved by one distance (#21312). [`tangent_offsets`] for a net beside a plane, and the same
+/// bound: they meet on the row's offset, `|d|` from the row, which the executive mates and does
+/// not intersect. `None` where they are not so.
+///
+/// Pinned by the engine's
+/// `shell_regressions::a_loft_between_two_rounded_rectangles_shells_outward`: without it, every
+/// wall of such a loft moved outward is refused as having no certified reach.
+///
+/// # Errors
+///
+/// A cancel; those of the row's extraction.
+fn tangent_plane_offset(
+    k: &Kernel,
+    b: &Brep,
+    e: crate::topology::EdgeId,
+    plane: Tangent,
+    n: &net::Net,
+    sine: f64,
+    tolerance: f64,
+) -> Result<Option<f64>> {
+    let Some(d) = n.offset_distance() else {
+        return Ok(None);
+    };
+    let Some(curve) = edge::curve(b, e)? else {
+        return Ok(None);
+    };
+    let tol = edge::tolerance(b, e)?;
+    let interval = edge::interval(b, e)?;
+    for side in n.tangent_rows_on(k, plane, sine, tolerance)? {
+        if n.row_runs_along(k, side, (curve, &interval, tol))? {
+            return Ok(tangent_reach(d, sine, tol));
+        }
+    }
+    Ok(None)
+}
+
+/// Where the planes `a` and `b` meet the offset net `n` at the vertex `p`, for one of the planes
+/// touched by the net along a row through the vertex ([`net::Net::tangent_rows_on`]): where that
+/// row crosses the other plane ([`net::Net::row_meets`]), within the returned distance of `p`. The
+/// planes' line touches the net there, so [`corner_with_net`] proves no meeting (#21312). `None`
+/// where no row is so or its crossing is not proved.
+///
+/// # Errors
+///
+/// A cancel.
+fn tangent_plane_corner(
+    k: &Kernel,
+    p: Vec3,
+    (a, b): (Tangent, Tangent),
+    n: &net::Net,
+    sine: f64,
+    tolerance: f64,
+) -> Result<Option<f64>> {
+    for (flat, other) in [(a, b), (b, a)] {
+        for side in n.tangent_rows_on(k, flat, sine, tolerance)? {
+            if n.base_row_passes(side, p, tolerance)? {
+                if let Some(reach) = n.row_meets(side, other.point, other.raw, p)? {
+                    return Ok(reach.is_finite().then_some(reach));
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// (#35649 review) The reach from a point of an edge to the meeting of two offsets by one
@@ -4943,7 +4998,31 @@ pub fn local_extension_reach_across(
                         b.extend(n.bits());
                         b
                     });
-                    pieces(&piece, bounds, pair, surfaces.as_deref())?
+                    // a moved net's reach to within the move ([`Slack::Attained`])
+                    let slack = if net_moved {
+                        Slack::Attained
+                    } else {
+                        Slack::Tolerance
+                    };
+                    let met = edge_interval_maximum_to(
+                        k,
+                        b,
+                        e,
+                        &piece,
+                        tolerance,
+                        slack,
+                        bounds,
+                        pair,
+                        surfaces.as_deref(),
+                    )?;
+                    k.check_cancelled(LOCAL_OP)?;
+                    if let Some(met) = met {
+                        met
+                    } else {
+                        // a net that touches the plane all along the edge crosses it nowhere
+                        let d = tangent_plane_offset(k, b, e, plane, n, tangent_sine, tolerance)?;
+                        (d.ok_or_else(uncertified)?, false, false)
+                    }
                 }
                 (Exact::Quadric(q), Exact::Net(n)) | (Exact::Net(n), Exact::Quadric(q)) => {
                     let guess = std::cell::Cell::new(None);
@@ -5837,7 +5916,11 @@ fn corner(
                     match hit {
                         CornerMeeting::Within(reach) => Some(reach),
                         CornerMeeting::Nowhere => None,
-                        CornerMeeting::Uncertified => return Err(refuse()),
+                        // a flat wall the net touches along their edge, both moved
+                        CornerMeeting::Uncertified => Some(
+                            tangent_plane_corner(k, p, (x, y), n, at.tangent_sine, at.tolerance)?
+                                .ok_or_else(refuse)?,
+                        ),
                     }
                 }
                 (&[x], [q], [n]) => {
@@ -9105,6 +9188,92 @@ mod tests {
         }
     }
 
+    /// (#21312) The wall of a loft between the rounded corners of two rectangles, ruled from an
+    /// arc of radius 6 about (24, 14, 0) to one of radius 8 about (12, 7, 25), is tangent to the
+    /// flat walls beside it: the planes through (30, 14, 0) and (20, 7, 25) of normal
+    /// `(5, 0, 2) / sqrt 29`, and through (24, 20, 0) and (12, 15, 25) of normal
+    /// `(0, 5, 1) / sqrt 26`. Moved out by 2 with it, each plane holds the wall's row beside it
+    /// ([`net::Net::tangent_rows_on`]); a plane that stays, one moved by 2.1, and one turned by
+    /// 0.002 about the row hold none, the last though the row stands 2 below it to 4e-6.
+    ///
+    /// At the corner with the end moved to z = -2 the row, `(30 - 10 s, 14 - 7 s, 25 s)` moved by
+    /// `2 (5, 0, 2) / sqrt 29`, crosses it at `25 s = -2 - 4 / sqrt 29`, `sqrt(4 + (0.28 z)^2 +
+    /// (10 / sqrt 29 - 0.4 z)^2)` from (30, 14, 0) for `z = 25 s`. The planes' line touches the
+    /// wall there, and [`corner_with_net`] proves no meeting of it.
+    #[test]
+    fn a_curved_walls_row_is_on_the_flat_wall_it_is_tangent_to() {
+        use crate::surface::offset_surface::OffsetSurface;
+        let k = Kernel::default();
+        let w = core::f64::consts::FRAC_1_SQRT_2;
+        let row = |cx: f64, cy: f64, r: f64, z: f64| {
+            [(r, 0.0, 1.0), (r, r, w), (0.0, r, 1.0)]
+                .map(|(x, y, w)| CPoint::new((cx + x) * w, (cy + y) * w, z * w, w))
+                .to_vec()
+        };
+        let patch = crate::nurbs::srf_basic::Surface::new(
+            vec![row(24.0, 14.0, 6.0, 0.0), row(12.0, 7.0, 8.0, 25.0)],
+            1,
+            2,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let base =
+            Surface::from(crate::nurbs::b_spline_surface::BSplineSurface::from_gw_nurb(&patch));
+        // which way the wall's normal runs: out of the loft, or into it
+        let inward = net::Net::of(&k, &base, 1e-5).unwrap().unwrap();
+        let flat = |point: Vec3, normal: Vec3, d: f64| {
+            let normal = normal * (1.0 / normal.length());
+            Tangent {
+                point: point + normal * d,
+                normal,
+                raw: normal,
+            }
+        };
+        let (east, north) = (Vec3::new(5.0, 0.0, 2.0), Vec3::new(0.0, 5.0, 1.0));
+        let (p, q) = (Vec3::new(30.0, 14.0, 0.0), Vec3::new(24.0, 20.0, 0.0));
+        let rows = |n: &net::Net, plane: Tangent| n.tangent_rows_on(&k, plane, 1e-2, 1e-5).unwrap();
+        assert!(rows(&inward, flat(p, east, 0.0)).is_empty(), "no offset");
+        // the one of the two offsets by 2 that lies outside holds the rows
+        let moved = [2.0, -2.0].map(|d| {
+            let s = Surface::from(OffsetSurface::new(&k, d, base.clone(), true, 0).unwrap());
+            net::Net::of(&k, &s, 1e-5).unwrap().unwrap()
+        });
+        let outside: Vec<&net::Net> = moved
+            .iter()
+            .filter(|n| !rows(n, flat(p, east, 2.0)).is_empty())
+            .collect();
+        assert_eq!(outside.len(), 1);
+        for n in outside {
+            assert_eq!(rows(n, flat(p, east, 2.0)), vec![2], "beside the east");
+            assert_eq!(rows(n, flat(q, north, 2.0)), vec![3], "beside the north");
+            assert!(rows(n, flat(p, east, 0.0)).is_empty(), "a wall that stays");
+            assert!(rows(n, flat(p, east, 2.1)).is_empty(), "another distance");
+            // about the row's direction (-10, -7, 25), which the turned plane still holds
+            let along = Vec3::new(-10.0, -7.0, 25.0);
+            let side = along.cross(east) * (0.002 / along.length());
+            assert!(rows(n, flat(p, east + side, 2.0)).is_empty(), "turned");
+
+            let cap = flat(Vec3::ZERO, -Vec3::Z, 2.0);
+            let wall = flat(p, east, 2.0);
+            let met = corner_with_net(p, wall, cap, n, 1e-2, 1e-5, &mut Vec::new()).unwrap();
+            assert_eq!(met, CornerMeeting::Uncertified);
+            let root = sqrt(29.0);
+            let z = -2.0 - 4.0 / root;
+            let (x, y) = (10.0 / root - 0.4 * z, -0.28 * z);
+            let want = sqrt(x * x + y * y + 4.0);
+            for planes in [(wall, cap), (cap, wall)] {
+                let found = tangent_plane_corner(&k, p, planes, n, 1e-2, 1e-5)
+                    .unwrap()
+                    .unwrap_or(f64::NAN);
+                assert!(
+                    found >= want - 1e-12 && found <= want + 1e-5,
+                    "{found} against {want}"
+                );
+            }
+        }
+    }
+
     /// (#35649 review) A cancel is answered in the scan of the edge's pieces, whose endpoint
     /// checks take no kernel: with a token that stops at the last poll of a whole run, which is
     /// that scan's (the edge is one piece), [`tangent_offsets`] is stopped. Two flat walls
@@ -10032,5 +10201,79 @@ mod tests {
             first_calls,
             "second plane-net lookup must hit EdgeBounds with 0 piece evaluations"
         );
+    }
+
+    /// The quarter round of the cube made to lean, its points moved by `1.5 z` in x, beside
+    /// the bottom plane moved down by 2. The bottom edge stays where it was (`z = 0`), and at
+    /// `z = -2` the wall's section is that arc 3 back in x, so at the angle `θ` along the edge
+    /// the two meet `5 - s` in from it, `s² + 6 s cos θ = 16`, and 2 below: `√(3² + 2²)` away
+    /// at most, at `θ = 0`. The bound is found in few pieces, the meeting enclosed about its
+    /// linear part along the edge ([`net::line_meets_piece`]), as on a closed wall.
+    ///
+    /// Pinned: with a box round the whole piece ([`net::line_meets`]) on an open wall the edge
+    /// is halved over and over, which is most of the time of a shell to both sides of a loft
+    /// (#21312).
+    #[test]
+    fn a_plane_beside_an_open_leaning_wall_is_bounded_in_few_pieces() {
+        let mut k = Kernel::default();
+        let (b, round, _, bottom) = rounded_cube(&mut k);
+        let upright = bare_net(&k, &b, round);
+        let SurfaceKind::BSpline(form) = upright.kind() else {
+            panic!("the round's net");
+        };
+        let mut nurb = form.gw_nurb().unwrap().clone();
+        // the points are homogeneous, and the lean is linear in them
+        let net: Vec<Vec<CPoint>> = nurb
+            .cpts()
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|c| CPoint {
+                        x: c.x + 1.5 * c.z,
+                        ..c
+                    })
+                    .collect()
+            })
+            .collect();
+        let (u, v) = (nurb.u_knots().to_vec(), nurb.v_knots().to_vec());
+        nurb.set_cpts_and_knots(net, u, v).unwrap();
+        let leaning = Surface::from(crate::nurbs::b_spline_surface::BSplineSurface::from_nurb(
+            nurb, false,
+        ));
+        let Some(Exact::Net(net)) = exact_class(&k, &leaning, b.tolerance()).unwrap() else {
+            panic!("a leaning wall is a bare net");
+        };
+        assert!(!net.is_closed());
+        let plane = Tangent {
+            point: Vec3::new(0.0, 0.0, -2.0),
+            normal: Vec3::Z,
+            raw: Vec3::Z,
+        };
+        let mut surfaces = exact_bits(&Exact::Plane(plane)).unwrap();
+        surfaces.extend(exact_bits(&Exact::Net(net.clone())).unwrap());
+        let calls = std::cell::Cell::new(0_usize);
+        let guess = std::cell::Cell::new(None);
+        let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
+            calls.set(calls.get() + 1);
+            Ok(plane_net_piece(over, mid, dt, plane, &net, &guess))
+        };
+        let (reach, apart, _) = edge_interval_maximum(
+            &k,
+            &b,
+            edge_between(&b, bottom, round),
+            &piece,
+            1e-3,
+            &mut EdgeBounds::default(),
+            EdgeQuantity::Meeting(Some(bottom.min(round)), Some(bottom.max(round))),
+            Some(&surfaces),
+        )
+        .unwrap()
+        .unwrap();
+        let want = 13f64.sqrt();
+        assert!(
+            reach >= want - 1e-9 && reach <= want + 1e-3 + 1e-6 && !apart,
+            "{reach}, not {want}"
+        );
+        assert!(calls.get() <= 200, "took {} pieces", calls.get());
     }
 }

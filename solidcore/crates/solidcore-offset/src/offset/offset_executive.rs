@@ -40,7 +40,7 @@ mod periodic_boundary;
 pub mod reach;
 mod spline_seams;
 mod spurs;
-mod step_gaps;
+pub(crate) mod step_gaps;
 pub mod tube_pinch;
 mod vertex;
 mod wide_seams;
