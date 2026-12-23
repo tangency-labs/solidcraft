@@ -807,3 +807,26 @@ fn a_narrow_bump_in_a_spline_side_is_in_the_display_mesh() {
     let bumped = mesh.edges.iter().filter(|e| e.iter().any(|p| (p.y - 0.2).abs() < 0.02)).count();
     assert_eq!(bumped, 2, "the side's top and bottom edges");
 }
+
+/// PROBE38217 (temporary, fails on purpose): the block of solidcraft#38217, to print what
+/// its Shell's imprint decides on.
+#[test]
+fn probe_38217_prints_the_turned_slot_s_merged_vertices() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [0, 0, 0], "length": 3.0, "width": 2.4000000000000004, "height": 2.0, "operation": "new", "body_name": "P"}),
+    );
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0.0, 0.0, 0.8], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "K0"}));
+    run(
+        &mut s,
+        "sketch.line",
+        json!({"points": [[0.9056939, -1.0182164], [0.7652798, 1.3275957], [-0.0232989, 1.1128643], [0.1071233, -1.0660167]], "closed": true}),
+    );
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "K0", "distance": 0.2, "operation": "cut"}));
+    run(&mut s, "solid.shell", json!({"faces": [[1.5, 1.2, 0.0]], "thickness": 0.2, "name": "SH"}));
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    panic!("PROBE38217 built: {measured}");
+}

@@ -3760,6 +3760,17 @@ fn crossing_region<O: ClassObject>(
             worst = Some((along, reach, edge, s));
         }
     }
+    // PROBE38217 (temporary): what fixes each point and how far its region reaches
+    #[allow(clippy::print_stderr)]
+    {
+        eprintln!(
+            "PROBE38217 region at {position:?} tol {tolerance:e} limit {limit:e} curve {} between_edges {between_edges} pc {:?} {:?} along {along:?} reach {:?}",
+            crossing.is_some(),
+            pc1.point_class(),
+            pc2.point_class(),
+            worst.map(|(dir, reach, _, s)| (dir, reach, s)),
+        );
+    }
     let Some((along, reach, edge, s)) = worst else {
         return Ok(DeclaredContact::of_point(position, tolerance));
     };

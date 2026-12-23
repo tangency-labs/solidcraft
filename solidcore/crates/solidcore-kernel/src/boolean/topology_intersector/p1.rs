@@ -2779,6 +2779,11 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                 let ((b0, id0), (b1, id1)) = (entity(v0)?, entity(v1)?);
                 let growths = absorbed_pair_growths([(b0, id0, raised0), (b1, id1, raised1)])?;
                 if let Some((_, needed, fits_below)) = first_reaching(&growths) {
+                    // PROBE38217 (temporary)
+                    #[allow(clippy::print_stderr)]
+                    {
+                        eprintln!("PROBE38217 absorbed pair {p0:?} {p1:?} needed {needed:e}");
+                    }
                     return Err(Failure::new(
                         OP_ABSORBED_PAIR,
                         BooleanFailure::MergedVertexReaches { needed, fits_below },
@@ -2930,6 +2935,31 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             merged_reach(&*brep, m, mates)
         })?);
         if let Some((_, needed, fits_below)) = first_reaching(&growths) {
+            // PROBE38217 (temporary): the merged vertices and what their balls reach
+            #[allow(clippy::print_stderr)]
+            {
+                let at = |v: O| ClassGeometry::classification_vertex_point(&*brep, v);
+                eprintln!("PROBE38217 refused needed {needed:e} fits below {fits_below:?}");
+                for mates in merged_with.values().filter(|m| m.len() > 1) {
+                    let points: Vec<_> = mates.iter().map(|&v| at(v)).collect();
+                    eprintln!("PROBE38217 merged {points:?}");
+                }
+                for g in &growths {
+                    let near: Vec<_> = g
+                        .reach
+                        .iter()
+                        .filter(|&&(_, apart, stored)| apart <= g.tolerance + stored)
+                        .map(|&(far, apart, stored)| (far.and_then(at), apart, stored))
+                        .collect();
+                    if !near.is_empty() {
+                        eprintln!(
+                            "PROBE38217 ball at {:?} tol {:e} reaches {near:?}",
+                            at(g.vertex),
+                            g.tolerance
+                        );
+                    }
+                }
+            }
             return Err(Failure::new(
                 OP_CERTIFIED_GAPS,
                 BooleanFailure::MergedVertexReaches { needed, fits_below },
