@@ -137,7 +137,7 @@ const VERTICES: [(f64, f64, f64, f64); 18] = [
         2.511523290570555,
         0.008471199218126113,
         6.615215094454005,
-        1.0736511129039172e-5,
+        1.073651476701798e-5,
     ),
     (
         2.252231146648178,
@@ -228,7 +228,7 @@ fn end_gap(k: &Kernel, b: &Brep, p: Point3) -> f64 {
 }
 
 /// The trimmed body: its vertices and their tolerances (the step's vertex at twice its
-/// gap, past the 1e-5 it had without the step), and a clean level-2 check where the
+/// gap and the pad for measuring it again, past the 1e-5 it had without the step), and a clean level-2 check where the
 /// body without the step reported the gap.
 #[test]
 fn the_projected_arcs_end_vertex_covers_its_gap() {
@@ -267,12 +267,14 @@ fn the_projected_arcs_end_vertex_covers_its_gap() {
     // without the step the vertex keeps 1e-5, under twice the gap: AssertValid's half
     // tolerance (5e-6) is short of the gap
     assert!(gap > STEPPED_WITHOUT / 2.0, "gap {gap:e}");
-    // with it the tolerance is twice the gap (the step's own value; it only grows one).
+    // with it the tolerance is twice the gap padded by 2048 ulp of the vertex's largest
+    // coordinate, z 6.6, whose ulp is 2^-50: 3.64e-12 in all (the step only grows one).
     // Allowance relative 1e-12: the gap is one distance, which rounding moves by a few ulp
     // (about 1e-16 relative), and doubling is exact; without the step the tolerance is
     // 1e-5, 7.4e-7 (7%) under twice the gap
+    let pad = 2048.0 * 4.0 * f64::EPSILON;
     assert!(
-        (tolerance - 2.0 * gap).abs() <= 1e-12 * tolerance,
+        (tolerance - 2.0 * (gap + pad)).abs() <= 1e-12 * tolerance,
         "gap {gap:e}"
     );
 
