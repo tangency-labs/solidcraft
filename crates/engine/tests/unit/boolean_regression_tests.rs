@@ -300,6 +300,73 @@ fn a_two_sided_cut_on_a_bore_half_filled_by_a_plate_clears_the_bore() {
     assert!((volume(&s, "Part") - want).abs() < 1e-6 * want, "{} vs {want}", volume(&s, "Part"));
 }
 
+/// #35905, #35904: a tube of radius 1 swept 20 along x from a circle on a plane turned `deg` about
+/// z from square to the path, and a sphere of radius 1 joined at the path's far end, (20, 0, 0).
+/// At 0.5°, 0.75°, 1.5° and 2° the join reported success and left the ball alone, 4 pi / 3: the
+/// kernel missed where the tube's side crosses the ball beside the far cap's circle, which lies on
+/// the ball, and dropped every face of the tube. Each row builds the closed form or is refused
+/// with the tube as it was; never a body smaller than the tube. The tube is an oblique cylinder,
+/// 20 pi cos a; the union adds the ball less its overlap with the tube,
+/// `cos a Int_0^2pi (1 - |sin a sin th|^3) / (3 (1 - sin^2 a sin^2 th)) dth` (the part of the
+/// ball on the tube's side of the cap's plane that lies within the tube; half the ball at 0),
+/// by Simpson's rule over a quarter turn, which is smooth there (solidcore-ops'
+/// `tilted_tube_and_ball` derives it).
+#[test]
+fn a_ball_joined_on_the_end_of_a_tilted_tube_builds_or_leaves_the_tube() {
+    let pi = std::f64::consts::PI;
+    for deg in [0.0, 0.1, 0.5, 0.75, 1.0, 1.5, 2.0, 5.0_f64] {
+        let (s_a, c_a) = deg.to_radians().det_sin_cos();
+        let f = |th: f64| {
+            let q = s_a * th.det_sin();
+            (1.0 - q.det_powi(3)) / (3.0 * (1.0 - q * q))
+        };
+        let n: u32 = 2000;
+        let h = pi / 2.0 / f64::from(n);
+        let mut sum = f(0.0) + f(pi / 2.0);
+        for i in 1..n {
+            sum += f(f64::from(i) * h) * if i % 2 == 1 { 4.0 } else { 2.0 };
+        }
+        let tube = 20.0 * pi * c_a;
+        let joined = tube + 4.0 * pi / 3.0 - c_a * 4.0 * sum * h / 3.0;
+        let y_dir = [-s_a, c_a, 0.0];
+        let mut s = crate::session();
+        let steps = [
+            ("sketch.create", json!({"plane": "XY", "name": "Path"})),
+            ("sketch.line", json!({"points": [[0, 0], [20, 0]]})),
+            ("sketch.finish", json!({})),
+            ("sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 0, 1], "y_dir": y_dir}, "name": "Section"})),
+            ("sketch.circle.center", json!({"center": [0, 0], "radius": 1})),
+            ("sketch.finish", json!({})),
+            (
+                "solid.sweep",
+                json!({"sketch": "Section", "path_sketch": "Path", "path": ["l1"], "operation": "new", "name": "Tube", "body_name": "Tube"}),
+            ),
+        ];
+        for (id, p) in steps {
+            if let Err(e) = s.execute(id, &p) {
+                panic!("{deg}°: {id} {p}: {e}");
+            }
+        }
+        let before = volume(&s, "Tube");
+        assert!((before - tube).abs() < 1e-9 * tube, "{deg}°: tube {before} vs {tube}");
+        let ball = s.execute("solid.sphere", &json!({"radius": 1, "center": [20, 0, 0], "operation": "join", "targets": ["Tube"], "name": "Ball"}));
+        let after = volume(&s, "Tube");
+        match ball {
+            Ok(_) if (after - joined).abs() <= 1e-6 * joined => {
+                let st = s.model.state();
+                assert_eq!(st.bodies.len(), 1, "{deg}°");
+                assert!(st.bodies[0].body.validity().is_empty(), "{deg}°: {:?}", st.bodies[0].body.validity());
+            }
+            // refused with an error, and the tube alone is left as it was
+            Err(e) if (after - tube).abs() < 1e-9 * tube => {
+                assert_eq!(s.model.state().bodies.len(), 1, "{deg}°: {e:?}");
+                println!("{deg}°: refused: {e:?}");
+            }
+            _ => panic!("{deg}°: the join made {after}, neither {joined} nor the tube's {tube}: {ball:?}"),
+        }
+    }
+}
+
 /// #25935: a circle lofted to a 100 x 25 rectangle 100 mm above it, shelled 2 mm with both ends
 /// open, and a 70 x 25 x 29.5 block joined across its top: the block's top lies in the rim's
 /// plane and its sides through the rectangle's long top edges. A ruling of the loft's corner wall

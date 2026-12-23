@@ -1546,12 +1546,15 @@ pub enum FeatureKind {
         to_ref: Option<ObjectRef>,
     },
     Fillet {
-        /// Faces whose current boundary edges are rounded on every replay. Empty in older designs.
+        /// Full round takes a side, the end to round and the opposite side, in order.
+        /// Other styles round the faces' current boundary edges on every replay.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         faces: Vec<FacePick>,
         /// Reference points on the edges to round (each re-finds the nearest edge).
         edges: Vec<Position>,
-        #[walk(length = style.radius_label())]
+        /// A full round takes its radius from the current walls and has no size input.
+        #[serde(default, skip_serializing_if = "str::is_empty")]
+        #[walk(length = style.radius_label(), when = !matches!(style, FilletStyle::FullRound))]
         radius: Expr,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<BodyName>,
@@ -5202,6 +5205,8 @@ pub struct FilletMid(pub FilletPosition, #[walk(length = "Mid radius")] pub Expr
 pub enum FilletStyle {
     #[default]
     Constant,
+    /// Replace a flat end with a round tangent to the end and both parallel sides.
+    FullRound,
     /// `radius` is the chord: the width across the blend.
     Chord,
     /// The feature's `radius` stores Distance 1. Both distances are measured along
@@ -5270,7 +5275,7 @@ impl FilletStyle {
     /// What the feature's `radius` is in this style (the label of its parameter).
     pub fn radius_label(&self) -> &'static str {
         match self {
-            FilletStyle::Constant => "Radius",
+            FilletStyle::Constant | FilletStyle::FullRound => "Radius",
             FilletStyle::Curvature => "Equivalent radius",
             FilletStyle::Chord => "Chord length",
             FilletStyle::TwoDistance { .. } => "Distance 1",
@@ -7316,6 +7321,9 @@ pub struct Feature {
 fn read_feature_kind<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<FeatureKind, D::Error> {
     let mut kind = FeatureKind::deserialize(d)?;
     let (continuity, curvature) = match &mut kind {
+        FeatureKind::Fillet { style: FilletStyle::FullRound, continuity: Some(_), .. } => {
+            return Err(serde::de::Error::custom("a full round is always tangent. Omit `continuity`"));
+        }
         FeatureKind::Fillet { style, continuity, .. } => (continuity, matches!(style, FilletStyle::Curvature)),
         FeatureKind::SurfaceFillet { section, continuity, .. } => (continuity, matches!(section, SurfaceFilletType::Curvature)),
         _ => return Ok(kind),
@@ -8140,6 +8148,10 @@ pub struct Document {
     /// Weld graphics, independent of timeline features and bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::weld::deserialize_records")]
     pub welds: Vec<crate::weld::WeldRecord>,
+    /// The design's weld symbol standard (#24180 W42), one of [`crate::weld::SYMBOL_STANDARDS`]:
+    /// what a new weld takes when it names none. None: the app's preference, as before.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::weld::deserialize_design_standard")]
+    pub weld_standard: Option<String>,
     /// The welds converted to bodies (#24180 W78), each with a base feature holding a copy of one
     /// of its beads. Left out of the file when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -8788,6 +8800,7 @@ impl Document {
             notes: Vec::new(),
             annotations: Default::default(),
             welds: Vec::new(),
+            weld_standard: None,
             weld_bodies: Vec::new(),
             weld_symbol_look: None,
             weld_execution_class: None,
@@ -9273,6 +9286,7 @@ impl Document {
             notes,
             annotations,
             welds,
+            weld_standard,
             weld_bodies,
             weld_execution_class,
             weld_symbol_look,
@@ -9304,6 +9318,7 @@ impl Document {
             && *notes == other.notes
             && *annotations == other.annotations
             && *welds == other.welds
+            && *weld_standard == other.weld_standard
             && *weld_bodies == other.weld_bodies
             && *weld_execution_class == other.weld_execution_class
             && *weld_symbol_look == other.weld_symbol_look

@@ -566,7 +566,8 @@ fn run_command(args: &[String]) -> Result<(), String> {
         Some("licences" | "licenses") => {
             // Written, not print!ed: a closed pipe (`| head`) is not a crash.
             use std::io::Write as _;
-            let _ = std::io::stdout().lock().write_all(solidcraft_engine::licences::all().as_bytes());
+            let text = solidcraft_engine::licences::all().map_err(|e| e.to_string())?;
+            let _ = std::io::stdout().lock().write_all(text.as_bytes());
             Ok(())
         }
         // Hidden, for the kill-mid-save test: save a large design over and over.

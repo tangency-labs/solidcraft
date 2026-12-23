@@ -11522,6 +11522,94 @@ mod tests {
         assert!(shell(&s).is_manifold_solid().unwrap());
     }
 
+    /// #37180: `edit-face-certified-offset-0.69.2.sc`, written by the 0.69.2 release CLI with
+    /// "Certify geometry" on: `Skin` lofted between two splines that bulge to opposite sides,
+    /// offset by 2 mm as `Off`, and Edit Face moving every point of one side of `Off` by -2 in x.
+    /// The edit is stored point by point of the fitted offset's net as 0.69.2 had it; the offset is
+    /// fitted to another net now, and the side's edge is this face's alone, so the edit follows.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn an_edit_face_on_a_certified_offset_saved_by_0_69_2_opens_the_same() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/edit-face-certified-offset-0.69.2.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        assert!(s.doc.certify_geometry);
+        let said = s.settle_recheck(true).join(" ");
+        assert!(s.model.recomputed > 0, "the rebuild evaluates the design again");
+        assert!(!said.contains("failed") && !said.contains("refused"), "{said}");
+        // where the rebuild came out differently the saved bodies are shown again: Undo gives the
+        // rebuilt ones, so what is checked below is always the rebuild
+        if said.contains("came out differently") {
+            run(&mut s, "edit.undo", json!({}));
+        }
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "the rebuild fails: {errors:?}");
+        // the splines run from x = 0 to x = 30, so no point of `Skin` has x < 0 and no point of its
+        // 2 mm offset has x < -2: only the edit takes `Off` past that
+        let edited = bbox(&s, "Off");
+        assert!(edited.min.x < -2.0, "the edit is kept: {edited:?}");
+    }
+
+    /// The point at `t` of the boundary curve along v at `net`'s u index `row`: de Boor on that
+    /// row of control points (NURBS Book A4.1 along one row).
+    #[cfg(feature = "solidcore")]
+    fn u_side_point(net: &solidcraft_kernel::nets::FaceNet, row: usize, t: f64) -> [f64; 3] {
+        let (p, n, knots) = (net.degree[1], net.count[1], &net.knots[1]);
+        let k = (p..n - 1).find(|&k| t < knots[k + 1]).unwrap_or(n - 1);
+        let mut d: Vec<[f64; 3]> = (k - p..=k).map(|j| net.point(row, j).unwrap()).collect();
+        for r in 1..=p {
+            for j in (r..=p).rev() {
+                let i = k - p + j;
+                let a = (t - knots[i]) / (knots[i + p - r + 1] - knots[i]);
+                d[j] = std::array::from_fn(|c| (1.0 - a) * d[j - 1][c] + a * d[j][c]);
+            }
+        }
+        d[p]
+    }
+
+    /// #37180: a surface loft between the splines through (0, 0), (10, 6), (20, 2), (30, 0) at
+    /// z = 0 and (0, 0), (10, 4.5), (20, -1), (30, 0) at z = 30, offset by 0.5 mm with "Certify
+    /// geometry" on, and Edit Face moving every point of the offset's side at u = 0 by -1 in x.
+    /// Saved by 0.69.2, which fitted the offset with 62 x 15 points, and by 0.70.0, which fitted
+    /// it with 61 x 17. Either way the rebuilt edit moves the side's edge by exactly -1 in x (all
+    /// its points move alike, and the basis functions sum to 1) and leaves the opposite edge.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn an_edit_face_on_an_offset_follows_it_to_either_releases_net() {
+        for release in ["0.69.2", "0.70.0"] {
+            let path =
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/edit-face-certified-offset-loft-{release}.sc"));
+            let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+            run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+            let said = s.settle_recheck(true).join(" ");
+            assert!(s.model.recomputed > 0, "{release}: the rebuild evaluates the design again");
+            assert!(!said.contains("failed") && !said.contains("refused"), "{release}: {said}");
+            if said.contains("came out differently") {
+                run(&mut s, "edit.undo", json!({}));
+            }
+            let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+            assert!(errors.is_empty(), "{release}: the rebuild fails: {errors:?}");
+            let net = |s: &Session| {
+                let body = s.world_state().unwrap().body("Off").unwrap().body.clone();
+                solidcraft_kernel::nets::face_net(&body, 0, usize::MAX).unwrap()
+            };
+            let edited = net(&s);
+            run(&mut s, "timeline.suppress", json!({"feature": "EditFace1", "suppressed": true}));
+            let plain = net(&s);
+            let [v0, v1] = plain.domain[1];
+            assert_eq!(edited.domain, plain.domain, "{release}");
+            for (row_edited, row_plain, by) in [(0, 0, -1.0), (edited.count[0] - 1, plain.count[0] - 1, 0.0)] {
+                for k in 0..=40 {
+                    let t = v0 + (v1 - v0) * f64::from(k) / 40.0;
+                    let (a, b) = (u_side_point(&plain, row_plain, t), u_side_point(&edited, row_edited, t));
+                    for (c, by) in [by, 0.0, 0.0].into_iter().enumerate() {
+                        assert!((b[c] - a[c] - by).abs() < 1e-9, "{release}: row {row_edited} at {t}: {a:?} -> {b:?}");
+                    }
+                }
+            }
+        }
+    }
+
     /// `thicken-cut-moved-part-0.62.0.sc`: the cut of
     /// `thicken_cuts_and_joins_a_solid_in_a_placed_component_where_it_is_shown`, made before the
     /// block's part was moved 7 mm along x and saved by SolidCraft 0.62.0, which cut the block at
