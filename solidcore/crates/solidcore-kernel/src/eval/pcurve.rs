@@ -43,6 +43,7 @@ use crate::nurbs::math::{gamma, CPoint, NOW, UNIT};
 use crate::nurbs::srf_basic::{Direction, Surface as NlSurface};
 use crate::nurbs::srf_tool::p1::extract_iso_crv;
 use crate::SolidError;
+use std::collections::HashMap;
 
 /// Whether the oriented pcurves wind clockwise, using a certified signed area. `None`
 /// means the bounds on the signed area could not establish its sign.
@@ -1208,8 +1209,9 @@ fn each_pcurve(
     tolerance: f64,
 ) -> Result<Vec<Vec<Result<Curve2>>>> {
     super::check::surface(surface_record).map_err(|e| Error::Invalid(e.to_string()))?;
-    // A seam edge used twice is worked out once.
-    let mut done: Vec<(u32, Result<Curve2>)> = Vec::new();
+    // A seam edge used twice is worked out once: each edge's use worked out so far, by edge (a
+    // perforated plate's face has an edge or more for every hole).
+    let mut done: HashMap<u32, Result<Curve2>> = HashMap::new();
     let mut out = Vec::new();
     for (w, l) in loops.iter().enumerate() {
         let mut pcs = Vec::new();
@@ -1228,7 +1230,7 @@ fn each_pcurve(
                     .map_err(|e| Error::Invalid(format!("loop {w} use {i}: {e}")))?));
                 continue;
             }
-            if let Some((_, pc)) = done.iter().find(|(e, _)| *e == u.edge) {
+            if let Some(pc) = done.get(&u.edge) {
                 pcs.push(pc.clone());
                 continue;
             }
@@ -1258,7 +1260,7 @@ fn each_pcurve(
             if let Err(e @ (Error::Invalid(_) | Error::TooLarge(_))) = pc {
                 return Err(e);
             }
-            done.push((u.edge, pc.clone()));
+            done.insert(u.edge, pc.clone());
             pcs.push(pc);
         }
         out.push(pcs);
@@ -2106,15 +2108,15 @@ pub fn eval_d1(c: &Curve2, t: f64) -> Option<([f64; 2], [f64; 2])> {
     let p = knots.len().checked_sub(count + 1)?;
     // Outside its interval, past the rounding `eval` allows at its ends, it has no point.
     find_span(knots, p, count, t)?;
-    let (first, ders) = super::plan::basis::basis_derivatives(knots, p, count, t, 1)?;
+    let (first, [values, slopes]) =
+        super::plan::basis::basis_derivatives_array::<2>(knots, p, count, t, 1)?;
     // The homogeneous point and its derivative, then the quotient rule: C' = (A' − w′C) / w.
     let (mut a, mut d) = ([0.0; 3], [0.0; 3]);
-    for (j, n) in ders.iter().enumerate() {
+    for (j, (&n0, &n1)) in values.iter().zip(&slopes).take(p + 1).enumerate() {
         let q = match c {
             Curve2::Spline { points, .. } => points.get(first + j).map(|&[u, v]| [u, v, 1.0])?,
             Curve2::RationalSpline { homogeneous, .. } => *homogeneous.get(first + j)?,
         };
-        let (n0, n1) = (*n.first()?, n.get(1).copied().unwrap_or(0.0));
         for ((ak, dk), qk) in a.iter_mut().zip(d.iter_mut()).zip(q) {
             *ak += n0 * qk;
             *dk += n1 * qk;

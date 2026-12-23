@@ -520,7 +520,18 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
     {
         i = cs.iter().position(|(b, _)| *b > eq).unwrap_or(cs.len());
     }
-    while let Some(&(_, c)) = cs.get(i) {
+    // So is one kept halved, `(name = expression) / 2` (a diameter kept as a radius, #34233):
+    // the bytes from the name to its `=` are left out.
+    let named = halved_definition(s).and_then(|_| {
+        let open = s.len() - s.trim_start().len();
+        let eq = s.get(open + 1..)?.find('=')? + open + 1;
+        Some(open + 1..=eq)
+    });
+    while let Some(&(byte, c)) = cs.get(i) {
+        if named.as_ref().is_some_and(|r| r.contains(&byte)) {
+            i += 1;
+            continue;
+        }
         if c.is_whitespace() {
             i += 1;
         } else if c.is_ascii_digit() || c == '.' || leading_decimal_comma(&cs, i, in_call(&parens), out.last()) {
@@ -578,17 +589,33 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
             while cs.get(i).is_some_and(|(_, c)| c.is_alphanumeric() || *c == '_') {
                 i += 1;
             }
-            out.push((Tok::Id(s.get(at(st)..at(i)).unwrap_or_default().to_string()), at(st), at(i)));
-            // A name with dots: a point's coordinate (`p1.x`, `l1.start.x`). The dots are part
-            // of the name, so the name is never a parameter's.
+            // Only .x and .y select sketch coordinates. Keep those as member tokens
+            // even outside sketches. A qualified parameter is one identifier and one
+            // source span for lookup, dependency scans and reference rewrites.
+            let first_end = i;
+            let mut leaf = st;
             while cs.get(i).is_some_and(|(_, c)| *c == '.') && cs.get(i + 1).is_some_and(|(_, c)| c.is_alphabetic() || *c == '_') {
-                out.push((Tok::Op('.'), at(i), at(i + 1)));
                 i += 1;
-                let st = i;
+                leaf = i;
                 while cs.get(i).is_some_and(|(_, c)| c.is_alphanumeric() || *c == '_') {
                     i += 1;
                 }
-                out.push((Tok::Id(s.get(at(st)..at(i)).unwrap_or_default().to_string()), at(st), at(i)));
+            }
+            let id = |a, b| (Tok::Id(s.get(at(a)..at(b)).unwrap_or_default().to_string()), at(a), at(b));
+            if leaf != st && matches!(s.get(at(leaf)..at(i)), Some("x" | "y")) {
+                out.push(id(st, first_end));
+                let mut dot = first_end;
+                while dot < i {
+                    out.push((Tok::Op('.'), at(dot), at(dot + 1)));
+                    let start = dot + 1;
+                    dot = start;
+                    while dot < i && cs.get(dot).is_some_and(|(_, c)| *c != '.') {
+                        dot += 1;
+                    }
+                    out.push(id(start, dot));
+                }
+            } else {
+                out.push(id(st, i));
             }
         } else if c == '°' {
             out.push((Tok::Id("deg".into()), at(i), at(i + 1)));
@@ -759,7 +786,7 @@ fn scan_references(s: &str) -> Vec<String> {
 }
 
 /// The points an expression reads the coordinate of: the point's name and the coordinate
-/// (`x` or `y`), each once. A name with dots is never a parameter's.
+/// (`x` or `y`), each once. A coordinate is never a parameter reference.
 pub fn point_members(s: &str) -> Vec<(String, String)> {
     // The points are looked up on every solve, over the same expressions: the answers are kept
     // (per thread, bounded) as [`references`] keeps its.
@@ -814,13 +841,18 @@ fn scan_point_members(s: &str) -> Vec<(String, String)> {
 
 /// The expression with every reference to `old` renamed to `new` (text otherwise kept).
 pub fn rename_reference(s: &str, old: &str, new: &str) -> String {
-    rename_where(s, old, new, is_reference)
+    rename_references(s, &|name| (name == old).then_some(new))
+}
+
+/// Substitute original references simultaneously, retaining token boundaries.
+pub fn rename_references<'a>(s: &str, lookup: &dyn Fn(&str) -> Option<&'a str>) -> String {
+    rename_where(s, lookup, is_reference)
 }
 
 /// Render a diagnostic formula with its parameter names replaced. A definition or point
 /// member has additional user text, and an unknown function name is not safe to share.
 pub fn share_formula(s: &str, mut replace: impl FnMut(&str) -> String) -> Option<String> {
-    if definition(s).is_some() {
+    if definition(s).is_some() || halved_definition(s).is_some() {
         return None;
     }
     let spans = lex_spans(s).ok()?;
@@ -846,18 +878,18 @@ pub fn share_formula(s: &str, mut replace: impl FnMut(&str) -> String) -> Option
 /// `old` that isn't called is renamed (`2 g` was 2 × the parameter `g`). It renames an older
 /// design's parameter named after what is now a unit.
 pub fn rename_word(s: &str, old: &str, new: &str) -> String {
-    rename_where(s, old, new, |toks, i, _| !is_call(toks, i))
+    rename_where(s, &|name| (name == old).then_some(new), |toks, i, _| !is_call(toks, i))
 }
 
 /// `s` with each identifier `old` that `rename` (tokens, its index, `old`) picks replaced by `new`.
-fn rename_where(s: &str, old: &str, new: &str, rename: impl Fn(&[Tok], usize, &str) -> bool) -> String {
+fn rename_where<'a>(s: &str, lookup: &dyn Fn(&str) -> Option<&'a str>, rename: impl Fn(&[Tok], usize, &str) -> bool) -> String {
     let Ok(spans) = lex_spans(s) else { return s.to_string() };
     let toks: Vec<Tok> = spans.iter().map(|(t, _, _)| t.clone()).collect();
     let mut out = String::with_capacity(s.len());
     let mut last = 0;
     for (i, (t, a, b)) in spans.iter().enumerate() {
         if let Tok::Id(id) = t
-            && id == old
+            && let Some(new) = lookup(id)
             && rename(toks.as_slice(), i, id.as_str())
         {
             out.push_str(s.get(last..*a).unwrap_or_default());
@@ -998,6 +1030,12 @@ pub(crate) fn is_name_shaped(s: &str) -> bool {
     matches!(cs.next(), Some(c) if c.is_alphabetic() || c == '_') && cs.all(|c| c.is_alphanumeric() || c == '_')
 }
 
+/// The spelling of a parameter path. The two coordinate suffixes always
+/// belong to sketch points, independent of the contents of a design.
+pub(crate) fn parameter_path(s: &str) -> bool {
+    !s.ends_with(".x") && !s.ends_with(".y") && s.split('.').all(is_name_shaped)
+}
+
 /// A value typed as a definition, `name = expression` (or `#name = expression`, #2371): the name
 /// without the `#` and the text after the first `=`, both trimmed (the text may be empty). `None` for anything else, including text whose
 /// left side is not shaped like a name (`2 = 3`), which stays an ordinary expression and fails
@@ -1009,7 +1047,30 @@ pub fn definition(s: &str) -> Option<(&str, &str)> {
     let rhs = rhs.trim();
     let name = name.strip_prefix('#').unwrap_or(name);
     // `w == 3` is not a definition: a second `=` would read as a formula marker (#4681).
-    (is_name_shaped(name) && !rhs.starts_with('=')).then_some((name, rhs))
+    (parameter_path(name) && !rhs.starts_with('=')).then_some((name, rhs))
+}
+
+/// A diameter typed as a definition and kept as a radius, `(name = expression) / 2` (#34233):
+/// the definition's name and expression, as [`definition`] gives them. Until
+/// `Document::define_inline` stores the parameter, the text evaluates as `(expression) / 2`, and
+/// is then kept as `(name) / 2`. `None` for anything else.
+pub fn halved_definition(s: &str) -> Option<(&str, &str)> {
+    let inner = s.trim().strip_prefix('(')?.strip_suffix(") / 2")?;
+    // The parenthesis the text starts with is the one `) / 2` closes. SolidCraft writes that
+    // wrapper in ASCII; the typed text inside may use full-width parentheses, which the lexer
+    // reads as ASCII ones (`ascii_form`), so they count here too.
+    let mut depth = 0usize;
+    for c in inner.chars() {
+        match ascii_form(c) {
+            '(' => depth = depth.saturating_add(1),
+            ')' => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    definition(inner)
 }
 
 /// The expression without the `=` that may mark it as a formula (#4681): `=w / 2` is `w / 2`.
@@ -1351,6 +1412,14 @@ fn quarter_turns(a: f64) -> Option<i64> {
     (n != 0.0 && n.abs() < 1e12 && (q - n).abs() <= 4.0 * f64::EPSILON * n.abs()).then_some(n as i64)
 }
 
+/// `x`, or 1 or -1 when it is one of them up to rounding. A ratio of equal lengths written in two
+/// units (`76.2 mm / 3 in`) comes out an ulp or two off 1, and `asin` or `acos` of it was refused
+/// as outside -1 to 1, or gave an angle of 1e-6 degrees for 0. Within 4 ulps of 1, as the
+/// quarter-turn and rounding checks count it; an angle that small is below what a design holds.
+fn snap_to_one(x: f64) -> f64 {
+    if (x.abs() - 1.0).abs() <= 4.0 * f64::EPSILON { x.signum() } else { x }
+}
+
 fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
     let one = || match args {
         [a] => Ok(*a),
@@ -1397,7 +1466,7 @@ fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
             })
         }
         "asin" | "acos" => {
-            let x = num(one()?)?;
+            let x = snap_to_one(num(one()?)?);
             if !(-1.0..=1.0).contains(&x) {
                 return Err(DocError::Expr(format!("`{f}` needs a number between -1 and 1")));
             }
@@ -1456,7 +1525,7 @@ fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
         "tanh" => Value::num(num(one()?)?.det_tanh()),
         "asinh" => Value::num(num(one()?)?.det_asinh()),
         "acosh" => {
-            let x = num(one()?)?;
+            let x = snap_to_one(num(one()?)?);
             if !(x >= 1.0) {
                 return Err(DocError::Expr("`acosh` needs a number of at least 1".into()));
             }
@@ -2663,6 +2732,28 @@ mod tests {
     }
 
     #[test]
+    fn qualified_parameters_are_single_references_but_point_coordinates_are_not() {
+        let e = "servo.width + 2 * servo.mounting.hole + .5 mm + servo.width";
+        assert_eq!(references(e), ["servo.width", "servo.mounting.hole"]);
+        assert!(point_members(e).is_empty());
+        assert_eq!(rename_reference(e, "width", "other"), e);
+        let mixed = "servo.width + servo.x + line.start.y";
+        assert_eq!(references(mixed), ["servo.width"]);
+        assert_eq!(point_members(mixed), [("servo".into(), "x".into()), ("line.start".into(), "y".into())]);
+        assert_eq!(rename_reference(mixed, "servo.width", "pcb.width"), "pcb.width + servo.x + line.start.y");
+        let defs = [def("servo.width", "2.5 cm", "mm"), def("servo.mounting.hole", "1 mm", "mm"), def("answer", e, "mm")];
+        let (values, errors) = eval_params(&defs, 1.0);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(values["answer"], Value::length(52.5));
+        let cycle = [def("a.width", "b.width", "mm"), def("b.width", "a.width", "mm")];
+        assert_eq!(eval_params(&cycle, 1.0).1.len(), 2);
+        assert_eq!(definition("servo.width = 1"), Some(("servo.width", "1")));
+        for bad in ["servo.", "servo..width", ".servo.width", "servo.missing"] {
+            assert!(eval_with(bad, &|_| Err(DocError::Expr("unknown".into()))).is_err());
+        }
+    }
+
+    #[test]
     fn rename_and_literals() {
         assert_eq!(rename_reference("width*2 + widths + width(1) + sin(width)", "width", "w"), "w*2 + widths + width(1) + sin(w)");
         assert_eq!(rename_reference("10 mm", "mm", "x"), "10 mm");
@@ -2792,6 +2883,22 @@ mod tests {
         for bad in ["w = = 3", "2 = 3", "w == 3", "w = 3 = 4", "= 5 ="] {
             assert!(ev(bad).is_err(), "{bad}");
         }
+        // A diameter definition kept as a radius, `(D = 8) / 2`, is worth half its expression
+        // (#34233); only that whole shape, so other text with an `=` inside still fails.
+        assert_eq!(ev("(D = 8) / 2").ok(), Some(4.0));
+        assert_eq!(ev("(#D = (a + 4)) / 2").ok(), Some(4.0));
+        assert_eq!(halved_definition("(D = (a + 4)) / 2"), Some(("D", "(a + 4)")));
+        // Full-width parentheses inside count as the lexer reads them, and the slices stay in
+        // the text as typed.
+        assert_eq!(halved_definition("(D = (8\u{FF09}) / 2"), Some(("D", "(8\u{FF09}")));
+        assert_eq!(ev("(D = (8\u{FF09}) / 2").ok(), Some(4.0));
+        assert_eq!(halved_definition("(D = \u{FF08}8\u{FF09}) / 2"), Some(("D", "\u{FF08}8\u{FF09}")));
+        assert_eq!(ev("(D = \u{FF08}a + 4\u{FF09}) / 2").ok(), Some(4.0));
+        assert_eq!(references("(D = a * 2) / 2"), ["a"]);
+        assert_eq!(rename_reference("(a = a * 2) / 2", "a", "len"), "(a = len * 2) / 2");
+        for bad in ["(D = 8) / 3", "(D = 8) + (1) / 2", "2 * (D = 8) / 2", "(2 = 8) / 2", "(D == 8) / 2"] {
+            assert!(halved_definition(bad).is_none() && ev(bad).is_err(), "{bad}");
+        }
     }
 
     /// A micrometre typed with the Greek letter mu (U+03BC) is the same unit as with the micro sign
@@ -2888,6 +2995,26 @@ mod tests {
         assert_eq!(reported_value(Value::length(50.8)), 50.8);
         assert_eq!(round_reported(reported_value(Value::angle(30f64.to_radians()))), 30.0);
         assert_eq!(reported_value(Value::num(4.0)), 4.0);
+    }
+
+    #[test]
+    fn inverse_trig_of_a_ratio_that_is_one_up_to_rounding_is_the_edge() {
+        let look = |_: &str| Err(DocError::Expr("no parameters".into()));
+        let deg = |e: &str| eval_with(e, &look).unwrap().v.to_degrees();
+        let near = |e: &str, want: f64| assert!((deg(e) - want).abs() < 1e-9, "{e} gave {} degrees", deg(e));
+        // 3 in is 76.19999999999999 mm: each ratio is an ulp or two off 1.
+        near("asin(76.2 mm / 3 in)", 90.0);
+        near("asin(3 in / 76.2 mm)", 90.0);
+        near("asin(-76.2 mm / 3 in)", -90.0);
+        near("acos(76.2 mm / 3 in)", 0.0);
+        near("acos(3 in / 76.2 mm)", 0.0);
+        near("acos(-76.2 mm / 3 in)", 180.0);
+        assert_eq!(eval_with("acosh(3 in / 76.2 mm)", &look).unwrap().v, 0.0);
+        // A real step outside, or a small one inside, is still what it was.
+        for e in ["asin(1.000000001)", "acos(-1.000000001)", "acosh(0.999999999)"] {
+            assert!(eval_with(e, &look).is_err(), "{e}");
+        }
+        assert!(deg("acos(0.999999)") > 0.0);
     }
 
     /// `sin`, `cos` and `tan` at a whole number of quarter turns are exact: a quarter turn as radians

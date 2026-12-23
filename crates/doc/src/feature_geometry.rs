@@ -51,6 +51,12 @@ impl FeatureKind {
     /// The points that pick faces (shell, draft, offset and replace faces, a hole's placement and
     /// `to`, an extrude's `to` and `from`…), in the order of the feature's persistent face names.
     pub fn face_points_mut(&mut self) -> Vec<&mut Vec3> {
+        // Decide first, then borrow: a borrow returned from one match arm would stay live in the
+        // fall-through arm too (E0505).
+        if matches!(self, FeatureKind::SplitFace { face_bodies, tool: Some(_), .. } if !face_bodies.is_empty()) {
+            let FeatureKind::SplitFace { faces, tool: Some(tool), .. } = self else { return Vec::new() };
+            return faces.iter_mut().map(|face| &mut face.0).chain(std::iter::once(&mut tool.point.0)).collect();
+        }
         let mut v = Vec::new();
         self.walk_geometry_mut(&mut |g| {
             if let Geo::Pick(p) | Geo::Pinned(p) = g {
@@ -68,6 +74,11 @@ impl FeatureKind {
                 v.push(*p);
             }
         });
+        if let FeatureKind::SplitFace { face_bodies, tool: Some(tool), .. } = self
+            && !face_bodies.is_empty()
+        {
+            v.push(tool.point.0);
+        }
         v
     }
 
@@ -87,8 +98,11 @@ impl FeatureKind {
             | FeatureKind::SurfaceMidsurface { .. }
             | FeatureKind::SurfaceMatch { .. }
             | FeatureKind::SurfaceFair { .. }
-            | FeatureKind::SurfaceMorph { .. } => &["faces"],
-            FeatureKind::SplitFace { .. } => &["faces", "tool"],
+            | FeatureKind::SurfaceRebuild { .. }
+            | FeatureKind::SurfaceMorph { .. }
+            | FeatureKind::Pattern { .. } => &["faces"],
+            FeatureKind::PartingDraft { .. } => &["exclude"],
+            FeatureKind::SplitFace { .. } => &["faces", "face_bodies", "tool"],
             FeatureKind::Split { .. } => &["tool", "tool_faces"],
             FeatureKind::SurfaceTrim { .. } => &["tool"],
             FeatureKind::SurfaceFillet { .. } | FeatureKind::SurfaceChamfer { .. } => &["a", "b"],
@@ -100,6 +114,7 @@ impl FeatureKind {
                 &["face"]
             }
             FeatureKind::Emboss { .. } | FeatureKind::Dome { .. } | FeatureKind::TransformFace { .. } => &["face"],
+            FeatureKind::EditFace { .. } => &["face"],
             FeatureKind::Revolve { .. } => &["to"],
             FeatureKind::Extrude { .. } | FeatureKind::SurfaceExtrude { .. } => &["extent.to", "extent.from", "extent.to2"],
             FeatureKind::SurfaceExtend { .. } => &["up_to"],
@@ -117,8 +132,8 @@ impl FeatureKind {
             | FeatureKind::Shell { body, .. }
             | FeatureKind::Dome { body, .. }
             | FeatureKind::Draft { body, .. }
+            | FeatureKind::PartingDraft { body, .. }
             | FeatureKind::Dogbone { body, .. }
-            | FeatureKind::SplitFace { body, .. }
             | FeatureKind::OffsetFace { body, .. }
             | FeatureKind::DeleteFace { body, .. }
             | FeatureKind::ReplaceFace { body, .. }
@@ -128,12 +143,16 @@ impl FeatureKind {
             | FeatureKind::Lip { body, .. }
             | FeatureKind::SnapFit { body, .. }
             | FeatureKind::Rest { body, .. } => body.as_deref(),
+            FeatureKind::SplitFace { body, face_bodies, .. } if face_bodies.is_empty() => body.as_deref(),
             FeatureKind::TransformFace { body, .. }
             | FeatureKind::SheetConvert { body, .. }
             | FeatureKind::SheetSurfaceConvert { body, .. }
             | FeatureKind::SheetRecognize { body, .. }
-            | FeatureKind::SurfaceRuled { body, .. } => Some(body.as_ref()),
+            | FeatureKind::SurfaceRuled { body, .. }
+            | FeatureKind::SurfaceRebuild { body, .. }
+            | FeatureKind::EditFace { body, .. } => Some(body.as_ref()),
             FeatureKind::SurfaceUntrim { face, .. } | FeatureKind::Split { tool: Some(face), .. } => Some(face.body.as_ref()),
+            FeatureKind::Pattern { faces, faces_body, .. } if !faces.is_empty() => faces_body.as_deref(),
             _ => None,
         }
     }
@@ -166,7 +185,7 @@ impl FeatureKind {
     }
 
     /// The body a face point slot picks a face of, when each slot names its own body: a Thread's
-    /// target faces, and the `a` and `b` faces of Surface Fillet and Surface Chamfer. The point is
+    /// target faces, Split Face across bodies, and the `a` and `b` faces of Surface Fillet and Surface Chamfer. The point is
     /// named, and found again, on that body only.
     pub fn face_slot_body(&self, slot: usize) -> Option<&str> {
         match self {
@@ -175,6 +194,13 @@ impl FeatureKind {
                 1 => Some(b.body.0.as_str()),
                 _ => None,
             },
+            FeatureKind::SplitFace { face_bodies, tool, .. } if !face_bodies.is_empty() => {
+                if slot == face_bodies.len() {
+                    tool.as_ref().map(|tool| tool.body.as_ref())
+                } else {
+                    face_bodies.get(slot).map(AsRef::as_ref)
+                }
+            }
             _ => self.thread_target_body(slot),
         }
     }
@@ -199,6 +225,21 @@ impl FeatureKind {
             }
         });
         v
+    }
+
+    /// Whether a pick inside the feature's definition (a construction's reference, a plane, an
+    /// axis on the model, a To object) stands on a point or curve of sketch `sketch`, which it
+    /// holds by that point's or curve's id, or on a face, edge or vertex whose persistent name
+    /// contains `face`. Neither is among [`FeatureKind::input_sketches`] or the feature's own
+    /// face and edge names. A pick nested too deep to read counts as one.
+    pub fn picks_named(&self, sketch: u64, face: &str) -> bool {
+        let mut found = false;
+        self.walk_geometry(&mut |g| match g {
+            Geo::Construct(g) => found |= g.picks_named(sketch, face, 0),
+            Geo::Plane(p) => found |= p.picks_named(sketch, face, 0),
+            _ => {}
+        });
+        found
     }
 
     /// A primitive's placement point (length expressions). Its coordinates are not inputs:

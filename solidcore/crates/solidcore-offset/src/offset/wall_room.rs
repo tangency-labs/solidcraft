@@ -71,12 +71,9 @@ const STEPS: usize = 48;
 /// a climb also ends once its stride is under a tenth of the tolerance.
 const HALVINGS: usize = 64;
 
-/// The thinnest cavity a shell keeps, in multiples of the body's tolerance (`ZONE_TOL_3D`, so
-/// 1e-4 mm): the same for every part and every wall. A witness is certified more than half of
-/// it beyond the wall, so the points farther than the wall hold a ball at least this wide
-/// about it. The margin was the larger of this and a thousandth of the wall, so a
-/// 60 x 40 x 25 block refused a wall of 12.49 that leaves a 0.02 cavity, and the block 100
-/// times larger one that leaves 2 (solidcraft#27213).
+/// The room test's wider clearance for open shells, face offsets and internal offset checks,
+/// in multiples of the body's tolerance. A shell with no open faces can certify room at one
+/// zone tolerance across. Feature removal also uses this multiple as its absolute floor.
 const RESOLUTION: f64 = 10.0;
 
 /// What the search asks of a witness beyond the wall.
@@ -92,13 +89,17 @@ struct Margin {
 }
 
 impl Margin {
-    /// A shell's: a cavity at least [`RESOLUTION`] tolerances across, whatever the part's
-    /// size or the wall. A witness is found and certified more than half of it beyond the
-    /// wall; the direct step goes the whole of it, so it lands past that by half of it.
+    /// Ask for a cavity [`RESOLUTION`] tolerances across.
     fn resolution(wall: f64, tol: f64) -> Self {
-        let half = 0.5 * RESOLUTION * tol;
+        Self::cavity_width(wall, RESOLUTION * tol)
+    }
+
+    /// A witness past half the minimum width leaves room for a ball of that width. The direct
+    /// step goes the full width past the wall so it can clear the claim despite rounding.
+    fn cavity_width(wall: f64, width: f64) -> Self {
+        let half = 0.5 * width;
         Self {
-            step: wall + 2.0 * half,
+            step: wall + width,
             found: wall + half,
             claim: wall + half,
         }
@@ -254,8 +255,8 @@ fn box_distance((lo, hi): &(Point3, Point3), p: Point3) -> f64 {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum WallRoom {
     /// Room, with its witness: `centre` is at least `clearance` (a certified lower bound,
-    /// above the wall and half the thinnest cavity kept, `5 tol`, for [`shell_wall_room`])
-    /// from every offset face. It is reached from a face sample, a step along
+    /// above the wall and half the requested cavity width) from every offset face.
+    /// It is reached from a face sample, a step along
     /// the inward normal of the face's outer faceuse (so into the closed solid's material)
     /// and then balls proved free of the boundary: the whole path is proved free of the
     /// boundary but its first `gap` (rounded up) at the sample, where the first ball touches
@@ -273,8 +274,7 @@ pub enum WallRoom {
     /// it reached, for the refusal's words: neither is a proof.
     NotShown {
         /// How far in from every offset face a witness had to be shown to be (more than this):
-        /// for [`shell_wall_room`] the wall and half the thinnest cavity kept (five times the
-        /// body's tolerance), so a cavity at least ten tolerances across.
+        /// the wall plus half the requested cavity width.
         needs: f64,
         /// The greatest depth reached in the search, from the offset faces or the single
         /// offset plane. `None` where the search did not reach a point.
@@ -358,10 +358,129 @@ pub(crate) fn feature_wall_room(
     wall_room(k, b, open, wall, false, None, Margin::wall_fraction)
 }
 
+/// A wall a shell left thicker than asked, under a feature it kept solid
+/// ([`thicker_under_a_cap`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThickWall {
+    /// The point of the hollow's wall where the wall was measured.
+    pub at: Point3,
+    /// The point of the feature nearest to it.
+    pub outside: Point3,
+    /// How far apart the hollow and the outside of the body are there.
+    pub thickness: f64,
+}
+
+/// Where taking the feature `feature` off `b` leaves the wall under it thickest, when that is
+/// thicker than asked, `None` when no such place is found (solidcraft#36479): `base` is `b`
+/// without the feature, closed by the faces `caps` over its footprint. The hollow of `base` ends `wall` under a cap, as if the outside were there. That
+/// is the hollow of `b` only under a footprint no wider than two walls, where the walls of the
+/// feature's own sides meet. Under a wider one the hollow rises into the feature.
+///
+/// Shown by a point of a cap farther than the wall from every face of `b` but the feature's
+/// (the footprint's rim, where the face the feature stands on ends), with the point `wall`
+/// under it farther than the wall from every face of `b`: the hollow of `b` reaches past the
+/// hollow of `base` there. "Farther" is by the larger of [`RESOLUTION`] tolerances and a
+/// thousandth of the wall, as in [`feature_wall_room`]. The points are samples of the caps,
+/// each moved along its cap away from the nearest of those faces, and the thickest place met
+/// is the one given. A search, not a proof: `None` is no claim, and the wall can be thicker
+/// still elsewhere.
+///
+/// # Errors
+/// Those of the classifications, evaluations and closest-point solves but operation failures,
+/// whose samples and faces are skipped.
+pub(crate) fn thicker_under_a_cap(
+    k: &mut Kernel,
+    b: &Brep,
+    feature: &[FaceId],
+    base: &Brep,
+    caps: &[FaceId],
+    wall: f64,
+) -> Result<Option<ThickWall>> {
+    let tol = b.tolerance();
+    let past = Margin::wall_fraction(wall, tol).found;
+    let (mut own, mut rest) = (FaceSet::new(), FaceSet::new());
+    for f in brep_p1::faces(b, None)? {
+        let set = if feature.contains(&f) {
+            &mut own
+        } else {
+            &mut rest
+        };
+        if !set.add(k, b, f)? {
+            return Ok(None);
+        }
+    }
+    let mut samples: Vec<(Point3, Vec3, usize)> = Vec::new();
+    // the classifications may make UV trims on the body they read
+    let mut probe = base.clone_standing_for_self_keeping_definitions()?;
+    for &f in caps {
+        let Some(fu) = outer_faceuse(&probe, f)? else {
+            continue;
+        };
+        let inward = if probe.faceuse(fu)?.orientation == OrientType::Same {
+            -1.0
+        } else {
+            1.0
+        };
+        let domain = probe.face(f)?.uv_domain;
+        let first = samples.len();
+        sample_wall(k, &mut probe, f, domain, inward, 0, &mut samples)?;
+        if samples.len() == first {
+            sample_planar_trim(k, &probe, f, domain, inward, 0, &mut samples)?;
+        }
+    }
+    // the closest-point solves read the body through a mutable view; its ids are `b`'s
+    let mut read = b.clone_standing_for_self_keeping_definitions()?;
+    let query = BrepQuery::of_brep(&read);
+    let identity = query.effective_identity();
+    let objects = LiveBrepObjects::new(&mut read, &identity, None)?;
+    let k: &Kernel = k;
+    let mut found: Option<ThickWall> = None;
+    for (mut at, inward, _) in samples {
+        k.check_cancelled(OP)?;
+        let (mut d, mut rim) = rest.nearest(k, &objects, at)?;
+        let mut stride = 0.9;
+        for _ in 0..STEPS {
+            if d >= past {
+                let under = at + inward * wall;
+                let (up, outside) = own.nearest(k, &objects, under)?;
+                let thickness = up.min(rest.nearest(k, &objects, under)?.0);
+                let thickest = found.map_or(past, |w| w.thickness);
+                if let Some(outside) = outside.filter(|_| thickness >= thickest) {
+                    found = Some(ThickWall {
+                        at: under,
+                        outside,
+                        thickness,
+                    });
+                }
+            }
+            let Some(from) = rim.filter(|_| d.is_finite()) else {
+                break;
+            };
+            let away = at - from;
+            let Some((_, along)) = (away - inward * inward.dot(away)).length_and_unit() else {
+                break;
+            };
+            // shorter than the distance to the rim, so the point stays over the cap
+            let next = at + along * (stride * d);
+            let (dn, rn) = rest.nearest(k, &objects, next)?;
+            if above(dn, d + 1e-9 * d) {
+                (at, d, rim) = (next, dn, rn);
+            } else {
+                stride *= 0.5;
+                if stride * d < 0.1 * tol {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// [`shell_wall_room`] for a body its caller has proved a valid solid facing out
 /// ([`is_outward_solid`] answered true, or a proof that stands in for it) and not changed
-/// since: the proof is not made a second time. Everything else, and every answer, is
-/// [`shell_wall_room`]'s.
+/// since, so it does not prove the orientation again. With no open faces, the minimum witness
+/// ball diameter is the body's zone tolerance, the resolution at which the kernel separates
+/// vertices. The constructed shell still has to pass the result checks.
 ///
 /// # Errors
 /// As [`shell_wall_room`], but for the solid test's.
@@ -371,7 +490,12 @@ pub fn shell_wall_room_of_proved(
     open: &[FaceId],
     wall: f64,
 ) -> Result<WallRoom> {
-    wall_room(k, b, open, wall, true, None, Margin::resolution)
+    let margin = if open.is_empty() {
+        Margin::cavity_width
+    } else {
+        Margin::resolution
+    };
+    wall_room(k, b, open, wall, true, None, margin)
 }
 
 /// Room behind the selected faces of a face offset on a solid whose orientation the caller

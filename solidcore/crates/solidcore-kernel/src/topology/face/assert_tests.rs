@@ -47,6 +47,7 @@ use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
 use crate::geom::tol::xsect_tol_3d_from_zones;
+use crate::intersect::curve_class::p3::curve_runs_along;
 use crate::kernel::Kernel;
 use crate::math::{EFF_ZERO, EFF_ZERO_SQ};
 use crate::nurbs::b_spline_curve::BoundingBoxRequest;
@@ -322,9 +323,15 @@ pub fn has_coincident_edges(
 
                 // check for coincidence
                 let range = |i: usize| types.get(i) == Some(&SolutionType::RangeOfValues);
-                if !additional_work_needed
+                if (!additional_work_needed
                     || (types.len() == 1 && range(0))
-                    || (types.len() == 2 && range(0) && range(1))
+                    || (types.len() == 2 && range(0) && range(1)))
+                    && !enclosures_part(
+                        k,
+                        (survive_curve, &survive_ivl),
+                        (delete_curve, &delete_ivl),
+                        xsect_tol,
+                    )?
                 {
                     out.found = true;
                     done = quit_early;
@@ -335,6 +342,37 @@ pub fn has_coincident_edges(
         }
     }
     Ok(out)
+}
+
+/// Not upstream (#30012): whether two edge curves the sampled coincidence check read as one
+/// place are not one by the enclosures the boolean decides it with. Both curves have certified
+/// hulls over their intervals ([`Curve::piece_hull_points`]: lines, B-splines and the conics
+/// on them), and [`curve_runs_along`] does not prove them within `tol` of each other as wholes.
+///
+/// The check samples the gap between the curves at a few points
+/// ([`Curve::curve_max_distance_between`]) and finds the curves coincident when no sample is
+/// past `tol`; a sample beside the largest gap reads it short. The boolean merges an
+/// intersection curve into an edge only when [`curve_runs_along`] proves it (the run along an
+/// edge of `classify_edge_interval`), so the edges it keeps apart are the ones that proof
+/// refuses. A boss overhanging a block's edge by 2e-5 at a tolerance sum of 2e-5 left the
+/// sliver of its bottom face (the arc 2.0000000000131e-5 from the block's edge at its apex),
+/// and the check, whose samples missed the apex by 1.7e-6 along the edge, read the gap as
+/// 1.99999997e-5 and refused the face (`SmFace` test 33). A pair either curve has no hull
+/// for keeps the sampled answer.
+///
+/// # Errors
+///
+/// Those of the evaluations and of the drops of [`curve_runs_along`].
+fn enclosures_part(
+    k: &Kernel,
+    (a, a_ivl): (&Curve, &Extent1d),
+    (b, b_ivl): (&Curve, &Extent1d),
+    tol: f64,
+) -> Result<bool> {
+    if a.piece_hull_points(a_ivl).is_none() || b.piece_hull_points(b_ivl).is_none() {
+        return Ok(false);
+    }
+    Ok(!curve_runs_along(k, a, a_ivl, b, b_ivl, tol)?)
 }
 
 /// `sm_AssertTestFace32` (no output lists): `true` when the face has no coincident
@@ -596,9 +634,16 @@ pub fn assert_test_face38_counted(
 ) -> Result<(bool, Face38Counts)> {
     let mut counts = Face38Counts::default();
     let loops = crate::topology::face::p2::loops(b, f, false, None)?;
-    let surface = crate::topology::face::p2::surface(b, f)?
-        .ok_or_else(|| null("sm_AssertTestFace38: face without surface"))?
-        .clone();
+    let (surface, zone_tol_3d) = {
+        let s = crate::topology::face::p2::surface(b, f)?
+            .ok_or_else(|| null("sm_AssertTestFace38: face without surface"))?;
+        let copy = s.clone();
+        // Use the face's own zone tolerance only when finer than the copy's (main's) zone, so
+        // coarser-than-default imported parts do not get a stricter loop-touch check than main.
+        let zt = crate::surface::surface::p1::zone_tol_3d(k, s)?
+            .min(crate::surface::surface::p1::zone_tol_3d(k, &copy)?);
+        (copy, zt)
+    };
 
     // no work - a Face with fewer than 2 Loops has no Loop pair to intersect
     if loops.len() < 2 {
@@ -627,7 +672,6 @@ pub fn assert_test_face38_counted(
             } else {
                 // UVTrimCurves are measured in UVSpace, so the 3d ZoneTol has to be
                 // mapped there
-                let zone_tol_3d = crate::surface::surface::p1::zone_tol_3d(k, &surface)?;
                 let mid = surface.natural_uv_domain_with_nurb(k)?.mid();
                 let tol = crate::surface::surface::p1::map_to_2d(k, zone_tol_3d, mid, &surface)?;
                 *uv_tol.insert(tol)
@@ -667,9 +711,16 @@ pub fn assert_test_face38_counted(
 /// tolerance and intersection computations ([`SolidError::Unported`] included).
 pub fn loop_crosses_itself(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<bool> {
     let loops = crate::topology::face::p2::loops(b, f, false, None)?;
-    let surface = crate::topology::face::p2::surface(b, f)?
-        .ok_or_else(|| null("loop_crosses_itself: face without surface"))?
-        .clone();
+    let (surface, zone_tol_3d) = {
+        let s = crate::topology::face::p2::surface(b, f)?
+            .ok_or_else(|| null("loop_crosses_itself: face without surface"))?;
+        let copy = s.clone();
+        // Use the face's own zone tolerance only when finer than the copy's (main's) zone, so
+        // coarser-than-default imported parts do not get a stricter loop-touch check than main.
+        let zt = crate::surface::surface::p1::zone_tol_3d(k, s)?
+            .min(crate::surface::surface::p1::zone_tol_3d(k, &copy)?);
+        (copy, zt)
+    };
     let mut uv_tol = None;
     for l in loops {
         let mut trims = LoopTrims::new(b, l)?;
@@ -689,7 +740,6 @@ pub fn loop_crosses_itself(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<bool> 
         let tol = if let Some(tol) = uv_tol {
             tol
         } else {
-            let zone_tol_3d = crate::surface::surface::p1::zone_tol_3d(k, &surface)?;
             let mid = surface.natural_uv_domain_with_nurb(k)?.mid();
             let tol = crate::surface::surface::p1::map_to_2d(k, zone_tol_3d, mid, &surface)?;
             *uv_tol.insert(tol)
@@ -872,5 +922,46 @@ mod tests {
             assert!(!assert_test_face38(&k, &mut b, f).unwrap(), "{f:?}");
         }
         assert_eq!(two_loop_faces, 2);
+    }
+
+    /// Two disjoint face loops 5e-6 apart fail test 38 at the default 1e-5 zone tolerance
+    /// and pass when the face's own zone tolerance is tightened to 1e-6 (cloning the face
+    /// surface before reading `zone_tol_3d` drops `owner_zone_tol_3d` and fell back to 1e-5).
+    #[test]
+    fn face38_honors_tightened_face_zone_tolerance() {
+        let mut k = Kernel::default();
+        let a = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+        let c = create_cylinder(&mut k, Point3::new(5.0, 5.0, -1.0), 2.0, 12.0).unwrap();
+        let b = boolean_difference(&mut k, a, c).unwrap();
+        let two_loop: Vec<FaceId> = crate::topology::brep::p1::faces(&b, None)
+            .unwrap()
+            .into_iter()
+            .filter(|&f| p2::loops(&b, f, false, None).unwrap().len() == 2)
+            .collect();
+        assert_eq!(two_loop.len(), 2);
+        // Move the inner circle (radius 2 centred at x = 5) to x = 2.000005, leaving a
+        // 5e-6 gap to the outer boundary x = 0.
+        let dx = -2.999995;
+        let shift = Axis2Placement::new(Point3::new(dx, 0.0, 0.0), Vec3::X, Vec3::Y);
+        for f in two_loop {
+            let mut b = b.clone_standing_for_self().unwrap();
+            let loops = p2::loops(&b, f, false, None).unwrap();
+            let inner = loopuse::loop_edges(&b, loops[1]).unwrap();
+            for e in inner.into_iter().flatten() {
+                let mut curve = b.edge(e).unwrap().curve.clone().unwrap();
+                curve.transform(&k, &shift, None).unwrap();
+                b.edge_mut(e).unwrap().curve = Some(curve);
+                for v in b.edge(e).unwrap().vertices {
+                    let p = b.vertex(v).unwrap().point;
+                    b.vertex_mut(v).unwrap().point = Point3::new(p.x + dx, p.y, p.z);
+                }
+                for eu in b.edge(e).unwrap().edgeuses.clone() {
+                    b.edgeuse_mut(eu).unwrap().uv_trim_curve = None;
+                }
+            }
+            assert!(!assert_test_face38(&k, &mut b, f).unwrap(), "{f:?} at 1e-5");
+            crate::topology::face::p3::set_tolerance(&mut b, f, 1e-6, false, false).unwrap();
+            assert!(assert_test_face38(&k, &mut b, f).unwrap(), "{f:?} at 1e-6");
+        }
     }
 }
