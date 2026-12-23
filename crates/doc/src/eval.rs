@@ -12652,6 +12652,10 @@ impl Model {
                 if f.suppressed && !rolled_back {
                     reserved.extend(f.body_names.iter().map(|n| n.trim()).filter(|n| !n.is_empty()).map(str::to_string));
                 }
+                // Whether `f` reads none of the bodies a pose-only feature before it moved. A left-out
+                // state is evaluated again, and the bodies it changes are moved too, so this holds for
+                // it as for a kept result: a later one must not take the bodies from before it (#37136).
+                let reads_no_moved = moved.is_empty() || reads_none_of(f, &state, &moved, feature_component);
                 // A feature that names its pieces as later features pick them (saved before format 14)
                 // has a result only while those picks are what they were.
                 if reuse
@@ -12661,7 +12665,7 @@ impl Model {
                         .results
                         .get(i)
                         .filter(current)
-                        .filter(|old| moved.is_empty() || old.skipped || reads_none_of(f, &state, &moved, feature_component))
+                        .filter(|old| old.skipped || reads_no_moved)
                         .filter(|old| old.skipped || legacy_current(eval_doc, f, &state, &old.state))
                         .filter(|old| old.skipped || stamps.hold(&old.state, feature_component))
                         // A failed feature's error may name the components it reaches
@@ -12696,7 +12700,7 @@ impl Model {
                 }
                 // Reuse goes on past a pose-only feature evaluated again for its pose alone.
                 let reusing = reuse && !unkept && pose.is_some();
-                reuse = unkept && !cancelled;
+                reuse = unkept && !cancelled && reads_no_moved;
                 if f.suppressed || rolled_back || cancelled {
                     out.push(FeatureResult {
                         id: f.id,
