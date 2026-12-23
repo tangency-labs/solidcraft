@@ -420,6 +420,8 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
                 detail,
             });
         }
+        // As [`records_import`] reads it back from the note.
+        let refused = issues.iter().rfind(|i| i.kind == IssueKind::ImportedAsSurfaces && i.item == Some(item)).map(|i| i.detail.clone());
         record_bodies.push(RecordBody {
             name: entry.name.clone(),
             path: path.clone(),
@@ -446,7 +448,7 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
             instance: None,
             closed: !sheet,
             file_faces: face_count,
-            refused: None,
+            refused,
             hidden: false,
             layer: None,
             material: None,
@@ -713,7 +715,9 @@ fn part_of(r: &RecordBody) -> std::result::Result<Part, String> {
     if let Some(note) = note {
         part.body = part.body.with_import_note(note);
     }
-    Ok(part)
+    // A record with a closed region can have open shells beside it: the body is then a surface.
+    let closed = part.closed && !part.body.is_surface();
+    Ok(Part { closed, ..part })
 }
 
 /// The mesh body of a body kept as triangles, checked first: no more vertices and triangles than
