@@ -13826,3 +13826,44 @@ fn benchmark_structure_read() {
     solidcraft_profile::set_enabled(false);
     println!("STEP_BENCH structure_read entities={entities} best_structure_less_parse_ms={best:.1}");
 }
+
+/// `loose_step_part.step`: a 9 x 7.2 x 3.6 mm box with a hole of radius 1.5, two of its corners
+/// moved 0.7 mm off their edges. It reads the same whatever the design being evaluated asks for
+/// (Certify geometry off or on), and as a design saved before #35269 reads it. With the setting
+/// off it was read with an edge tolerance of 1.04 mm, over the 1 mm a body may have.
+#[test]
+fn a_loose_part_reads_the_same_with_certify_geometry_off() {
+    use crate::rigor::{Rigor, with_rigor};
+    let text = include_str!("../../tests/fixtures/loose_step_part.step");
+    let read = |rigor, closed_surface_models| {
+        forget_recent_step_imports();
+        with_rigor(rigor, || step_import_selection_shared_mode(text, None, closed_surface_models)).unwrap()
+    };
+    let want = read(Rigor::Certified, true);
+    let [part] = want.bodies.as_slice() else { panic!("{:?}", want.warnings) };
+    for (rigor, mode) in [(Rigor::Fast, true), (Rigor::Certified, false), (Rigor::Fast, false)] {
+        let got = read(rigor, mode);
+        let [body] = got.bodies.as_slice() else { panic!("{rigor:?} {mode}: {:?}", got.warnings) };
+        assert_eq!(body.body.record(), part.body.record(), "{rigor:?} {mode}");
+        // Measured from its record alone, as a design opened from a file has it.
+        let stored = crate::decode_native_body(&crate::encode_native_body(&body.body).unwrap()).unwrap();
+        assert_eq!(measure(&stored).unwrap().faces, 5, "{rigor:?} {mode}");
+    }
+}
+
+/// The queue's workers read the parts of a design saved before #35269 too: the reader takes what
+/// they made and does not read each part a second time.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn parts_of_an_older_design_are_taken_from_the_queue() {
+    let text = boxes_step(3 * MAX_WINDOW, "older design");
+    let mut reading = StepReading::with_workers(&text, 2).unwrap();
+    reading.rd.closed_surface_models = false;
+    let ex = reading.rd.ex.clone();
+    parallel::with_queue(&ex, 2, 0, |queue| {
+        let queue = queue.expect("the STEP worker pool");
+        assert!(reading.rd.convert_window(false, Some(queue)));
+        let taken: Vec<u64> = reading.rd.plan.iter().take(MAX_WINDOW).map(|p| p.item).collect();
+        assert!(taken.iter().all(|item| !queue.pending_contains(*item)), "every part published was taken from the queue");
+    });
+}

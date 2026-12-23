@@ -123,6 +123,7 @@ mod tangent_rollover;
 mod touching_rails;
 mod trace_reach;
 mod trim_at_creases;
+pub(in crate::blend) use trim_at_creases::straight_seam;
 mod two_offsets;
 
 thread_local! {
