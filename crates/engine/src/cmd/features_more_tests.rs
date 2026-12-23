@@ -7007,11 +7007,11 @@ fn a_surface_thickened_past_its_bends_radius_fills_behind_the_bend() {
 /// #36364: a Surface Loft between two fit-point splines of one wave, y = 3 sin(2πx/19) over
 /// x = 0…100, through 61 points at z = 0 and 25 at z = 20, thickens. Both splines pass through
 /// x = 100/3, a third of the way along each to 4.5e-7 of its length: near enough for the loft to
-/// give them one knot there, too far apart for its wall to stay C1 across it, so the sheet is two
-/// faces, and only the second holds the first section's middle. (The issue's 201 and 151 points
-/// have several such places.) The faces face the wave's direction crossed with +z, its right.
-/// Thickened by 1 there, a sheet of area A with sections that turn by θ (left positive) is
-/// A + 20 θ / 2: both sections start rising at about 45° and end rising less, so they turn right
+/// give them one knot there, too far apart for its wall to stay C1 across it, so the sheet is
+/// split there, and the face before it does not hold the first section's middle. (The issue's 201
+/// and 151 points have several such places.) The faces face the wave's direction crossed with
+/// +z, its right. Thickened by 1 there, a sheet of area A with sections that turn by θ (left
+/// positive) is A + 20 θ / 2: both sections start rising at about 45° and end rising less, so they turn right
 /// by less than a quarter turn, and the volume is under A by less than 5π.
 #[test]
 fn a_surface_loft_between_splines_of_many_points_thickens() {
@@ -7031,7 +7031,11 @@ fn a_surface_loft_between_splines_of_many_points_thickens() {
         sections.push(json!({"sketch": name, "curves": [made["created"]["curves"][0]]}));
     }
     run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Wave"}));
-    let area = solidcraft_kernel::measure(&s.model.state().body("Wave").unwrap().body).unwrap().area;
+    let wave = s.model.state().body("Wave").unwrap().body.clone();
+    // One face would thicken whatever its side, and test nothing here. If lofts come to be split
+    // less for a good reason, drop this: the kernel's `loft_sheet_…_one_way` tests hold the sides.
+    assert!(wave.face_count() > 1, "the loft is no longer split into several faces");
+    let area = solidcraft_kernel::measure(&wave).unwrap().area;
     run(&mut s, "surface.thicken", json!({"bodies": ["Wave"], "thickness": 1, "body_name": "Slab"}));
     let over = body_volume(&s, "Slab") - area;
     assert!(over < 0.0 && over > -5.0 * std::f64::consts::PI, "{over} over an area of {area}");

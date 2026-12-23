@@ -3351,7 +3351,8 @@ fn closed_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool
 /// faces, and only the one at the curve's middle is judged (#36364); walls can also leave the
 /// section's plane to both sides. Turning just the faces judged would then leave neighbours
 /// facing apart. The faces are cut from one skin, which faces one way as built, so there the
-/// sheet is turned whole or not at all, as the face at the section's first sample asks.
+/// sheet is turned whole or not at all, as the first sampled wall asks that does not lie in the
+/// section's own plane (one that does has no side to compare).
 fn faced_at_section(sheet: Body, first: &crate::loft_rails::Section, closed: bool) -> Result<Body> {
     let Some(plane) = first.plane else {
         return Ok(sheet);
@@ -3392,8 +3393,13 @@ fn faced_at_section(sheet: Body, first: &crate::loft_rails::Section, closed: boo
     if !apart(judged.record()) || apart(r) {
         return Ok(judged);
     }
-    let first = samples.iter().find_map(|(p, _)| query.faces_at(*p, accept).first().map(|(_, f)| *f));
-    if first.is_some_and(|f| against.contains(&f)) { turned(&|_| true) } else { Ok(sheet) }
+    let asks = |p: Vec3| {
+        let (_, f) = *query.faces_at(p, accept).first()?;
+        let n = query.face_normal(f, query.face_uv(f, p, accept)?)?;
+        let in_plane = cad_geom::affine::directions_parallel(n.into(), plane.normal().into(), cad_geom::affine::PARALLEL_ANGLE);
+        (!in_plane).then(|| against.contains(&f))
+    };
+    if samples.iter().find_map(|(p, _)| asks(*p)) == Some(true) { turned(&|_| true) } else { Ok(sheet) }
 }
 
 /// Closed sections matched as the solid loft matches them ([`crate::build::loft_numbered_loops`]),
@@ -5602,6 +5608,34 @@ mod tests {
         // only the first wall lies in y = 0 there
         let normals: Vec<Vec3> = (0..2).filter_map(|f| faces.normal_at(f, Vec3::new(5.0, 0.0, 2.5), 1e-6)).collect();
         assert!(matches!(normals[..], [n] if n.dist(Vec3::new(0.0, -1.0, 0.0)) < 1e-9), "{normals:?}");
+    }
+
+    /// A first wall in the section's own plane has no side, so the next one decides (#36364).
+    /// (0, 0, 0) to (10, 0, 0) to (10, 10, 0) is lofted to (0, -5, 0), (15, -5, 0), (15, 5, ±10):
+    /// the first wall is flat in z = 0. The second runs along +y, so it is to face +y crossed with
+    /// +z, +x. At its middle, (12.5, 2.5, ±2.5), it runs (5, -5, ±5) across and (0, 10, ±5)
+    /// along, whose cross product is (-75, -25, 50) where it rises and (75, 25, 50) where it falls.
+    /// So the skin faces -x where it rises, and is turned, to (3, 1, -2)/√14, and faces +x where it
+    /// falls, and stays, (3, 1, 2)/√14. The same in a tilted plane, where rounding leaves the first
+    /// wall's normal not quite square to the side asked for.
+    #[test]
+    fn loft_sheet_first_wall_in_the_sections_plane_leaves_the_side_to_the_next() {
+        let line = |a: [f64; 2], b: [f64; 2]| Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) };
+        for plane in [Plane::XY, Plane::from_normal(Vec3::ZERO, Vec3::new(1.0, 2.0, 3.0)).unwrap()] {
+            let world = |x: f64, y: f64, z: f64| plane.x * x + plane.y * y + plane.normal() * z;
+            for up in [1.0, -1.0] {
+                let tilted = Plane::new(world(0.0, -5.0, 0.0), plane.x, world(0.0, 1.0, up).normalized().unwrap()).unwrap();
+                let first = vec![line([0.0, 0.0], [10.0, 0.0]), line([10.0, 0.0], [10.0, 10.0])];
+                let second = vec![line([0.0, 0.0], [15.0, 0.0]), line([15.0, 0.0], [15.0, 200f64.sqrt()])];
+                let sheet = loft_sheet(&[(plane, first), (tilted, second)]).unwrap();
+                assert_eq!(sheet.face_count(), 2);
+                assert_eq!(solidcore_ops::record_check::faces_facing_apart(sheet.record()), None);
+                let faces = crate::blend::Faces::of(&sheet).unwrap();
+                let normals: Vec<Vec3> = (0..2).filter_map(|f| faces.normal_at(f, world(12.5, 2.5, 2.5 * up), 1e-6)).collect();
+                let want = world(3.0, 1.0, -2.0 * up) * (1.0 / 14f64.sqrt());
+                assert!(matches!(normals[..], [n] if n.dist(want) < 1e-6), "{up}: {normals:?} against {want:?}");
+            }
+        }
     }
 
     /// Sheets lofted between open lines and closed loops: a ruled strip (even when the second
