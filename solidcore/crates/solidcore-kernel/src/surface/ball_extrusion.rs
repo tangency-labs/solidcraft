@@ -79,7 +79,7 @@ fn conic_chain(knots: &[f64], points: usize) -> bool {
         && end_triple(knots.get(..3))
         && end_triple(knots.get(points..))
         && interior.len() >= 2
-        && interior.len().is_multiple_of(2)
+        && interior.len() % 2 == 0
         && interior
             .iter()
             .step_by(2)
