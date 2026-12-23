@@ -2087,6 +2087,63 @@ fn rectangular_pattern_refuses_unusable_extents_atomically() {
     }
 }
 
+/// #9088: a spacing of zero, given with more than one copy, put every copy on the original: a
+/// rectangular pattern by count and spacing built with only a warning that its copies removed no
+/// material, and a path pattern built them all in one place. Both are refused when given, also
+/// through a parameter, and leave the design as it was. A negative spacing still runs the other
+/// way, and one copy needs no spacing.
+#[test]
+fn a_pattern_spacing_of_zero_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "0 mm"}));
+    let before = s.doc.to_json();
+    let undo = s.undo.len();
+    let cases = [
+        (json!({"count1": 3, "spacing1": 0}), "`spacing1` must not be zero"),
+        (json!({"count1": 3, "spacing1": "0 mm"}), "`spacing1` must not be zero"),
+        (json!({"count1": 3, "spacing1": "gap"}), "`spacing1` must not be zero"),
+        (json!({"distance1": "count_spacing", "count1": 2, "spacing1": 0}), "`spacing1` must not be zero"),
+        (json!({"count1": 2, "spacing1": 20, "dir2": [0, 1, 0], "count2": 2, "spacing2": 0}), "`spacing2` must not be zero"),
+    ];
+    for (mut p, message) in cases {
+        p["bodies"] = json!(["Cube"]);
+        p["dir1"] = json!([1, 0, 0]);
+        let error = s.execute("solid.pattern.rectangular", &p).err().map(|e| e.to_string());
+        assert!(error.as_deref().is_some_and(|e| e.contains(message)), "{p}: {error:?}");
+        assert_eq!(s.doc.to_json(), before, "{p}");
+        assert_eq!(s.undo.len(), undo, "{p}");
+    }
+    // One copy needs no spacing, and a negative one runs the other way.
+    for spacing in [0, -20] {
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&before).unwrap());
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"bodies": ["Cube"], "dir1": [1, 0, 0], "count1": if spacing == 0 { 1 } else { 2 }, "spacing1": spacing}),
+        );
+    }
+
+    let mut s = plate_with_hole();
+    let before = s.doc.to_json();
+    let undo = s.undo.len();
+    for (extra, message) in [
+        (json!({"spacing": 0}), "`spacing` must not be zero"),
+        (json!({"spacing": "0 mm"}), "`spacing` must not be zero"),
+        (json!({"distance": 0}), "`distance` must not be zero"),
+    ] {
+        let mut p = json!({"features": ["Hole1"], "path_sketch": "Path", "path": ["l1"], "count": 3});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        let error = s.execute("solid.pattern.path", &p).err().map(|e| e.to_string());
+        assert!(error.as_deref().is_some_and(|e| e.contains(message)), "{p}: {error:?}");
+        assert_eq!(s.doc.to_json(), before, "{p}");
+        assert_eq!(s.undo.len(), undo, "{p}");
+    }
+    run(&mut s, "solid.pattern.path", json!({"features": ["Hole1"], "path_sketch": "Path", "path": ["l1"], "count": 1, "spacing": 0}));
+}
+
 /// A construction axis picked in the dialog comes as its name (#2885): the copies turn about it,
 /// and follow it when it is edited.
 #[test]
@@ -5677,6 +5734,59 @@ fn circular_pattern_of_a_hole_and_its_chamfers_copies_all_of_them() {
     let hole = pi * 9.0 * 10.0 + 2.0 * 2.0 * pi * (3.0 + 0.5 / 3.0) * 0.125;
     assert!((v1 - (pi * 900.0 * 10.0 - hole)).abs() < 4e-7 * v1, "{v1}");
     assert!((v - (v1 - 5.0 * hole)).abs() < 4e-7 * v1, "{v1} -> {v}, expected {}", v1 - 5.0 * hole);
+}
+
+/// The volume of a disc r 24, 10 high, with `n` notches r 5 round centres 25 out, cut from
+/// z 2 up, each top edge chamfered 1 mm: the disc, less the notches (`n` lenses of the two
+/// circles, 8 deep) and the chamfers. A chamfer takes 6 - ρ above the point ρ from its notch's
+/// axis, for 5 ≤ ρ < 6; where two chamfers overlap (on a tooth narrower than 2 mm) the nearer
+/// notch's takes more, so each notch's share is the ring 5 ≤ ρ < 6 inside the disc and on its
+/// side of the bisector with its neighbour, ±α(ρ) round the direction to the disc's centre:
+/// 25² + ρ² - 2·25·ρ·cos α ≤ 24² (the disc), and sin(α + π/n) ≤ 25·sin(π/n)/ρ (the bisector).
+fn chamfered_notch_ring_volume(n: f64) -> f64 {
+    let (big, small, apart) = (24.0_f64, 5.0_f64, 25.0_f64);
+    let lens = small * small * ((apart * apart + small * small - big * big) / (2.0 * apart * small)).det_acos()
+        + big * big * ((apart * apart + big * big - small * small) / (2.0 * apart * big)).det_acos()
+        - 0.5 * ((-apart + small + big) * (apart + small - big) * (apart - small + big) * (apart + small + big)).sqrt();
+    let half = PI / n;
+    let reach = |rho: f64| {
+        let disc = ((apart * apart - big * big + rho * rho) / (2.0 * apart * rho)).det_acos();
+        let s = apart * half.det_sin() / rho;
+        if s < 1.0 { disc.min(s.det_asin() - half) } else { disc }
+    };
+    // Simpson's rule over 5 ≤ ρ ≤ 6 (the integrand has one kink, where the bisector takes over)
+    let steps = 20_000;
+    let h = 1.0 / f64::from(steps);
+    let f = |rho: f64| (6.0 - rho) * rho * 2.0 * reach(rho);
+    let mut sum = f(5.0) + f(6.0);
+    for i in 1..steps {
+        sum += if i % 2 == 1 { 4.0 } else { 2.0 } * f(5.0 + f64::from(i) * h);
+    }
+    let chamfer = sum * h / 3.0;
+    PI * big * big * 10.0 - n * 8.0 * lens - n * chamfer
+}
+
+/// A circular pattern of 15 of a notch and its top edge's chamfer (14 built): the teeth between
+/// the notches narrow to 0.44 mm, under the 1 mm chamfer, so each chamfer runs past its
+/// neighbour's onto the rim. The last copy, between two chamfered notches, was refused
+/// ("the chamfer is larger than the faces beside its edges allow ... 0.564649 mm"), and before
+/// that the first copy's trim took the whole body ("would take off part of the body beyond its
+/// sheet"): the crease where the chamfer crosses the rim past the tooth was never cut.
+#[test]
+fn a_ring_of_chamfered_notches_builds_when_the_teeth_are_narrower_than_the_chamfer() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 24, "height": 10, "axis": "Z", "name": "disc"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [0, 25, 2], "radius": 5, "height": 9, "axis": "Z", "operation": "cut", "targets": ["Body1"], "name": "pocket"}),
+    );
+    run(&mut s, "solid.chamfer", json!({"edges": [[0, 20, 10]], "distance": 1, "name": "chamfer", "body": "Body1"}));
+    run(&mut s, "solid.pattern.circular", json!({"features": ["pocket", "chamfer"], "axis": "Z", "count": 15, "name": "pockets"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let expected = chamfered_notch_ring_volume(15.0);
+    let v = volume(&mut s);
+    assert!(rel(v, expected) < 1e-8, "{v}, expected {expected}");
 }
 
 /// The features are copied in timeline order, not in the order they were picked in: a chamfer

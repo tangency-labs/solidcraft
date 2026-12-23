@@ -54,11 +54,12 @@ fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
     // browser_color_tabs (#27671) are two more portable Layout preferences.
     // 124 -> 125 because navigator_position (#28233) is one more portable Navigation preference.
     // 125 -> 126 because the Keep level key (level_key, #29141) is one more portable Navigation preference.
-    // 126 -> 127 because selection_click_adds (a plain click adds to the selection, #24826) is one
+    // 126 -> 127 because radial_tools adds one portable Navigation preference (the radial menu tool lists).
+    // 127 -> 128 because selection_click_adds (a plain click adds to the selection, #24826) is one
     // more portable input preference.
     assert_eq!(
         keys.len(),
-        127,
+        128,
         "include the repeated-shortcut preference, the browser scroll wheel preferences and the centred command search among the current portable settings"
     );
     for key in [
@@ -66,6 +67,7 @@ fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
         "maya_horizontal_zoom",
         "mouse_gestures",
         "radial_context_menu",
+        "radial_tools",
         "zoom_reverse",
         "theme",
         "theme_day",
@@ -891,6 +893,7 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "project_options_dialog",
         "quick_measure",
         "radial_context_menu",
+        "radial_tools",
         "ribbon_click_ends_tool",
         "ribbon_help",
         "ribbon_icon_grid",
@@ -974,7 +977,8 @@ fn profile_keys_cover_the_current_portable_preferences() {
     // Test change: one more portable key, navigator_position (which corner of the viewport shows the view navigator, #28233).
     // Test change: one more portable key, level_key.
     // Test change: one more portable key, selection_click_adds (a plain click adds to the selection, #24826).
-    assert_eq!(expected.len(), 127);
+    // Test change: one more portable key, radial_tools.
+    assert_eq!(expected.len(), 128);
     assert_eq!(actual, expected);
 }
 

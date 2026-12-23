@@ -359,6 +359,13 @@ fn bad_end_stops_and_dampers_are_refused_with_the_field_named() {
         (json!({"dampers": [damper(json!({})), damper(json!({}))]}), "already has a damper"),
         (json!({"dampers": [damper(json!({"stroke": 60, "bound": "min"})), damper(json!({"stroke": 60, "bound": "max"}))]}), "overlap"),
         (json!({"dampers": [damper(json!({"index": 2}))]}), "no value 2"),
+        // Past 1e12 as given, the message names that limit and not only the lower one.
+        (json!({"end_stops": {"stiffness": 1e12}}), "above 0 and below 1e12"),
+        (json!({"end_stops": {"stiffness": 5, "damping": 1e12}}), "0 or more and below 1e12"),
+        (json!({"dampers": [damper(json!({"c": 1e12}))]}), "`c` must be 0 or more and below 1e12"),
+        (json!({"dampers": [damper(json!({"return_spring": {"stiffness": 1e12}}))]}), "each be 0 or more and below 1e12"),
+        (json!({"dampers": [damper(json!({"return_spring": {"stiffness": 1, "preload": 1e12}}))]}), "each be 0 or more and below 1e12"),
+        (json!({"dampers": [damper(json!({"c": null, "model": "table", "table": [[0, 1e12], [1, 1e12]]}))]}), "and below 1e12"),
         // Past 1e12 once in the solver's units (mN·mm per rad): refused, not turned into infinity.
         (json!({"end_stops": {"stiffness": 1e7}}), "too large"),
         (json!({"dampers": [damper(json!({"c": 1e7}))]}), "too large"),
