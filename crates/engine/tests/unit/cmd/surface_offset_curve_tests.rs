@@ -1117,6 +1117,67 @@ fn an_offset_curves_id_is_not_given_to_another_curve_of_its_piece() {
     }
 }
 
+/// How long each of `wires` is, in hundredths of a mm, with its id: the shortest first.
+fn by_length(wires: &[solidcraft_sketch::Wire]) -> Vec<(i64, String)> {
+    let mut all: Vec<_> = wires.iter().map(|w| ((length(&w.pts) * 100.0).round() as i64, w.id.clone())).collect();
+    all.sort();
+    all
+}
+
+/// The curves of an edge keep their ids with the edge's other face picked, whose loop runs along it
+/// the other way (#34046). A cube of 20 has a pocket from x = 4 to 10 in its front, z from 5 to
+/// 15, and one in its bottom, y from 5 to 15: the edge the two share offset by 8 into the front is
+/// two curves, x from 0 to 4 and from 10 to 20, and into the bottom the same two.
+#[test]
+fn an_offset_curve_picked_on_its_edges_other_face_keeps_its_curves_ids() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "B"}));
+    for corner in [[4, -5, 5], [4, 5, -5]] {
+        let (width, height) = if corner[1] < 0 { (8, 10) } else { (10, 8) };
+        run(&mut s, "solid.box", json!({"corner": corner, "length": 6, "width": width, "height": height, "operation": "cut", "body": "B"}));
+    }
+    run(&mut s, "sketch.create3d", json!({"name": "C"}));
+    let mut pick = json!({"face": [2, 0, 2], "body": "B", "from": {"edge": [2, 0, 0]}, "distance": 8});
+    let drawn = |s: &Session| by_length(&s.doc.sketch(s.active_sketch.unwrap()).unwrap().wires);
+    run(&mut s, "surface.offset_curve", pick.clone());
+    let made = drawn(&s);
+    assert!(matches!(&made[..], [(400, _), (1000, _)]), "{made:?}");
+    pick["face"] = json!([2, 2, 0]);
+    pick["link"] = json!("j1");
+    let r = run(&mut s, "surface.offset_curve", pick);
+    assert!(wire_points(&s, &r, 4).iter().flatten().all(|p| (p.y - 8.0).abs() < 1e-3 && p.z.abs() < 1e-3), "{r}");
+    assert_eq!(drawn(&s), made);
+}
+
+/// So they do when the face is turned over before the sketch. A sheet 20 by 10 with a hole R2 about
+/// (8, 4): its bottom edge offset by 4 is two curves, x from 0 to 6 and from 10 to 20, with the
+/// sheet turned over and, that suppressed, not.
+#[test]
+fn an_offset_curves_ids_stay_when_its_face_is_turned_over() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": 10, "body_name": "W"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "H", "offset": -10}));
+    run(&mut s, "sketch.circle.center", json!({"center": [8, -4], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "H", "curves": ["c1"], "distance": 20, "body_name": "T"}));
+    run(&mut s, "surface.trim", json!({"body": "W", "with": "T", "keep": [15, 0, 2], "keep_with": [8, -5, 6]}));
+    run(&mut s, "surface.reverse_normal", json!({"body": "W"}));
+    let turned = s.doc.features.last().unwrap().name.clone();
+    run(&mut s, "sketch.create3d", json!({"name": "C"}));
+    run(&mut s, "surface.offset_curve", json!({"face": [1, 0, 1], "body": "W", "from": {"edge": [1, 0, 0]}, "distance": 4}));
+    run(&mut s, "sketch.finish", json!({}));
+    let made = by_length(&sketch_wires(&s, "C"));
+    assert!(matches!(&made[..], [(600, _), (1000, _)]), "{made:?}");
+    for suppressed in [true, false] {
+        run(&mut s, "timeline.suppress", json!({"feature": turned, "suppressed": suppressed}));
+        assert_eq!(by_length(&sketch_wires(&s, "C")), made);
+        assert_eq!(sketch_warning(&s, "C"), "");
+    }
+}
+
 /// A curve of a piece the source runs on along keeps its own id while that piece is there (#34046).
 /// Made with the notch from x = 8 to 20, the second curve is the corner's and the right side's
 /// alone, `Two` 2 (5 π + 20). With the notch from x = 4 the front's own is 4 long, `One` 2 · 4, and
