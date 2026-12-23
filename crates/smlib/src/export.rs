@@ -654,7 +654,7 @@ fn curves(flat: View, n_edges: usize) -> Res<(Vec<(b::Curve, Option<b::Curve>, [
                 if forms.get(e) == Some(&1) {
                     let form = next_nurbs()?.record();
                     (b::Curve::Ellipse { frame: along(f, &form, r)?, radii }, Some(form), r, Some([1.0, 0.0]))
-                } else if let Some(piece) = far_piece(f, radii, r, flat, e)? {
+                } else if let Some(piece) = far_piece(f.clone(), radii, r, flat, e)? {
                     (piece, None, [0.0, 1.0], None)
                 } else {
                     (b::Curve::Ellipse { frame: f, radii }, None, r, None)
