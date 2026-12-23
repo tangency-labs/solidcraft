@@ -31,3 +31,43 @@ fn a_thin_lens_union_refused_by_0_69_0_builds_on_open() {
     let b = state.body("Ball").unwrap();
     assert!(b.body.is_manifold_solid().unwrap_or(false), "one closed solid");
 }
+
+/// #32156: `cylinders-overlap-a-hair-refused-0.69.0.sc`, saved by the 0.69.0 release CLI: two
+/// upright cylinders of radius 5000 and height 20000, `Post` at (100000, -200000, 50000) and `Pin`
+/// 10000 - 2e-5 along x from it, intersected (Combine1). `Pin`'s radius, `Size`, was then changed
+/// from 6000 to 5000, so the two overlap by 2e-5, which 0.69.0 refused, and it saved them apart.
+///
+/// The lens they share is two circular segments, each `r^2 (t - sin t cos t)` with `t` half its
+/// angle and `sin(t / 2) = sqrt(overlap / (4 r))`. `t - sin t cos t = 2 t^3 / 3 - 2 t^5 / 15 + ...`:
+/// `t` is 6.3e-5 here, so the first term leaves out under 1e-9 of it, and has none of the
+/// cancellation the closed form has. A few units in the last place of the coordinates (each 2.9e-11
+/// near 200000) move the overlap by up to 1e-5 of it, and the lens by 3/2 of that: 2e-5 is allowed.
+#[test]
+fn cylinders_overlapping_a_hair_far_out_refused_by_0_69_0_intersect_on_open() {
+    let (r, height) = (5000.0_f64, 20000.0_f64);
+    let overlap = 2.0 * r - (109_999.999_98 - 100_000.0);
+    let t = 2.0 * (overlap / (4.0 * r)).sqrt().det_asin();
+    let lens = 2.0 * r * r * height * (2.0 / 3.0 * t * t * t);
+    let whole = PI * r * r * height;
+    let volumes = |s: &mut Session| -> Vec<f64> {
+        let m = run(s, "inspect.measure", json!({}));
+        m["bodies"].as_array().unwrap().iter().map(|b| b["volume_mm3"].as_f64().unwrap()).collect()
+    };
+    let apart = |got: &[f64]| got.len() == 2 && got.iter().all(|v| rel(*v, whole) < 1e-9);
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/cylinders-overlap-a-hair-refused-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({ "path": path }));
+    let shown = volumes(&mut opened);
+    assert!(apart(&shown), "shown as 0.69.0 saved them: {shown:?} against {whole} each");
+    let refused = opened.model.results.iter().find(|r| r.name == "Combine1").unwrap();
+    assert!(refused.error.is_some(), "0.69.0 refused it");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Post came out differently"), "{said}");
+    let kept = volumes(&mut opened);
+    assert!(apart(&kept), "kept as saved: {kept:?} against {whole} each");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    let rebuilt = volumes(&mut opened);
+    assert!(rebuilt.len() == 1 && rel(rebuilt[0], lens) < 2e-5, "{rebuilt:?} against {lens}");
+}
