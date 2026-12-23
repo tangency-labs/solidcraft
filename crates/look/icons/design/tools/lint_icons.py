@@ -9,7 +9,8 @@ light = {r.get('source', r['light']) for r in pal['roles'].values()}
 OK_TAGS = {'svg', 'title', 'path', 'circle', 'defs', 'mask', 'clipPath', 'g'}
 FAMILIES = {'model', 'small', 'flat', 'workspace', 'help'}
 bad = []
-def err(f, m): bad.append('%s: %s' % (os.path.relpath(f, d), m))
+def relative_name(f): return Path(os.path.relpath(f, d)).as_posix()
+def err(f, m): bad.append('%s: %s' % (relative_name(f), m))
 files = sorted(glob.glob(d + '/svg/*/*.svg'))
 # A master's picture: its elements with their attributes (in any order) and children, without
 # <title> and ids. A url(#id) points at the number of its element among those referred to, in the
@@ -75,7 +76,7 @@ for f in files:
     drawings[f] = drawing(t, ns)
 first = {}
 for f, picture in drawings.items():
-    if picture in first: err(f, 'draws the same picture as %s; use an alias in aliases.toml' % os.path.relpath(first[picture], d))
+    if picture in first: err(f, 'draws the same picture as %s; use an alias in aliases.toml' % relative_name(first[picture]))
     else: first[picture] = f
 # every small/ master has a model/ counterpart; aliases point at real masters
 names = {os.path.basename(f)[:-4] for f in files if '/small/' not in f}
