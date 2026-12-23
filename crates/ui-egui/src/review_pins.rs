@@ -1584,13 +1584,25 @@ fn history_controls(app: &mut SolveApp, ui: &mut egui::Ui, row: &Row) {
         if let Some(i) = app.review.history
             && n > 1
         {
-            let prev = ui.add_enabled_ui(i > 0, |ui| ui_kit::button(ui, "◀", ui_kit::Button::Small)).inner;
+            const STEP_ICON: &str = "chevron_right";
+            let step_rect = |ui: &mut egui::Ui| ui.allocate_exact_size(Vec2::splat(t.control_height), Sense::hover()).0;
+            let prev = ui
+                .add_enabled_ui(i > 0, |ui| {
+                    let rect = step_rect(ui);
+                    ui_kit::mirrored_icon_button_at(ui, rect, STEP_ICON, tr!(app, "review.previous_change"))
+                })
+                .inner;
             solidcraft_ui_registry::publish_handle("review:previous", prev.rect.center());
             if prev.clicked() {
                 app.review.history = i.checked_sub(1);
             }
             ui.label(format!("{} / {n}", i + 1));
-            let next = ui.add_enabled_ui(i + 1 < n, |ui| ui_kit::button(ui, "▶", ui_kit::Button::Small)).inner;
+            let next = ui
+                .add_enabled_ui(i + 1 < n, |ui| {
+                    let rect = step_rect(ui);
+                    ui_kit::icon_button_at(ui, rect, STEP_ICON, tr!(app, "review.next_change"))
+                })
+                .inner;
             solidcraft_ui_registry::publish_handle("review:next", next.rect.center());
             if next.clicked() {
                 app.review.history = Some(i + 1);

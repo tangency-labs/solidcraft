@@ -441,7 +441,14 @@ fn pin_history_compares_saved_steps_without_changing_the_selection() {
     let row = &listed(&h)[0];
     assert_eq!(row.after(0), vec![[10., 15., 10.]]);
     assert_eq!(row.after(1), vec![[30., 15., 10.]]);
-    for (button, expected) in [("review:history", Some(1)), ("review:previous", Some(0)), ("review:next", Some(1)), ("review:exit_history", None)] {
+    for (button, expected) in [
+        ("review:history", Some(1)),
+        ("review:next", Some(1)),
+        ("review:previous", Some(0)),
+        ("review:previous", Some(0)),
+        ("review:next", Some(1)),
+        ("review:exit_history", None),
+    ] {
         crate::test_support::click(&mut h, button);
         h.frames(4);
         assert_eq!(h.app.review.history, expected);
