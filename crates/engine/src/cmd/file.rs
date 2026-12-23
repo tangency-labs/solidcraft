@@ -13243,6 +13243,34 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!((wider[0].1 - 1730.541662).abs() < 1e-5, "the block follows w: {wider:?}");
     }
 
+    /// `combine-cut-cones-0.69.0.sc`, saved by the 0.69.0 release with its model: a cone frustum
+    /// `A` (radius 7.4167701846236325 at z = -6, 3.0472465482640554 at its top, 10.30351358956114
+    /// tall), less the same frustum `B` moved 0.001 along X. This version refuses that Combine. The
+    /// design opens with `A` alone, as saved, says that the Combine no longer builds, and Undo shows
+    /// the rebuild with `B` back.
+    ///
+    /// What is left of `A` is the shift times the frustum's area seen along X, a trapezium:
+    /// 0.001 (R + r) h = 0.001 × 10.4640167 × 10.3035136 = 0.10782 mm³, to terms in the shift
+    /// squared. The whole frustum is π h (R² + R r + r²) / 3 = 937.580 mm³.
+    #[test]
+    fn a_refused_combine_saved_by_0_69_0_opens_without_the_tool_it_used_up() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/combine-cut-cones-0.69.0.sc");
+        let mut opened = Session::default();
+        let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
+        let said = format!("{reply} {}", opened.settle_recheck(true).join(" "));
+        assert!(said.contains("Combine1 built when this design was saved and no longer builds"), "{said}");
+        assert!(said.contains("B is left out"), "{said}");
+        let kept = volumes(&opened);
+        assert_eq!(kept.len(), 1, "{kept:?} {said}");
+        assert!(kept[0].0 == "A" && (kept[0].1 - 0.10782).abs() < 1e-4, "{kept:?}");
+        assert_eq!(opened.undo.len(), 1, "one undo step");
+
+        opened.execute("edit.undo", &json!({})).unwrap();
+        let rebuilt = volumes(&opened);
+        assert_eq!(rebuilt.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["A", "B"]);
+        assert!(rebuilt.iter().all(|(_, volume)| (volume - 937.580).abs() < 1e-2), "{rebuilt:?}");
+    }
+
     /// #33627 / PR #33858 review: `step-1e-7-gap-2e-6-join-0.69.0.sc`, saved by the 0.69.0
     /// release with its model: a 60 x 40 x 10 plate with 24 holes exported to STEP at stated
     /// tolerance 1e-7 mm and joined to a 20 x 40 x 10 box sitting 2e-6 mm from its side.
