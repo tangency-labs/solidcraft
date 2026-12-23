@@ -4603,6 +4603,109 @@ mod tests {
         }
     }
 
+    /// Three straight sides from (5, 11) round to (35, 16), closed by tops of cubic splines.
+    fn box_under(tops: &[Vec<[(f64, f64); 4]>]) -> Sketch {
+        let mut sk = Sketch::new();
+        let mut made: Vec<((f64, f64), usize)> = Vec::new();
+        let mut point = |sk: &mut Sketch, p: (f64, f64)| match made.iter().find(|(q, _)| *q == p) {
+            Some((_, i)) => *i,
+            None => {
+                let i = sk.add_point(Vec2::new(p.0, p.1), None).unwrap();
+                made.push((p, i));
+                i
+            }
+        };
+        for w in [(5.0, 11.0), (5.0, 4.0), (35.0, 4.0), (35.0, 16.0)].windows(2) {
+            let (a, b) = (point(&mut sk, w[0]), point(&mut sk, w[1]));
+            sk.add_curve(CurveKind::Line { a, b }, None).unwrap();
+        }
+        for controls in tops.iter().flatten() {
+            let pts = controls.iter().map(|p| point(&mut sk, *p)).collect();
+            sk.add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
+        }
+        sk
+    }
+
+    /// The areas under the lower and under the upper of two tops, above y = 4.
+    fn areas_under(tops: &[Vec<[(f64, f64); 4]>; 2]) -> (f64, f64) {
+        const N: usize = 3000;
+        let heights = |top: &Vec<[(f64, f64); 4]>| -> Vec<f64> {
+            let line: Vec<(f64, f64)> = top
+                .iter()
+                .flat_map(|c| {
+                    (0..=N).map(|i| {
+                        let t = i as f64 / N as f64;
+                        let u = 1.0 - t;
+                        let w = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
+                        (0..4).fold((0.0, 0.0), |p, k| (p.0 + w[k] * c[k].0, p.1 + w[k] * c[k].1))
+                    })
+                })
+                .collect();
+            (0..N)
+                .map(|i| {
+                    let x = 5.0 + 30.0 * (i as f64 + 0.5) / N as f64;
+                    let k = line.partition_point(|p| p.0 < x).clamp(1, line.len() - 1);
+                    let (a, b) = (line[k - 1], line[k]);
+                    a.1 + (b.1 - a.1) * (x - a.0) / (b.0 - a.0).max(1e-300) - 4.0
+                })
+                .collect()
+        };
+        let (a, b) = (heights(&tops[0]), heights(&tops[1]));
+        let dx = 30.0 / N as f64;
+        (a.iter().zip(&b).map(|(x, y)| x.min(*y) * dx).sum(), a.iter().zip(&b).map(|(x, y)| x.max(*y) * dx).sum())
+    }
+
+    /// #38165: a side drawn twice, a few hundredths of a millimetre apart and split at other
+    /// points (an SVG's fill and line), leaves the area it closes: the first case is the
+    /// report's, the others are one top split at two places with its points moved a little.
+    #[test]
+    fn a_side_drawn_twice_keeps_the_area_it_closes() {
+        let reported = [
+            vec![
+                [(5.0, 11.0), (8.364, 18.153), (12.428, 23.16), (16.752, 25.329)],
+                [(16.752, 25.329), (22.74, 28.306), (29.21, 25.854), (35.0, 16.0)],
+            ],
+            vec![
+                [(5.0, 11.0), (9.87, 21.359), (16.243, 27.284), (22.743, 26.445)],
+                [(22.743, 26.445), (26.887, 25.916), (31.104, 22.626), (35.0, 16.0)],
+            ],
+        ];
+        let mut cases = vec![reported];
+        let mut seed = 38165_u64;
+        let mut random = |lo: f64, hi: f64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            lo + (hi - lo) * ((seed >> 33) as f64 / (1_u64 << 31) as f64)
+        };
+        for _ in 0..300 {
+            let whole = [(5.0, 11.0), (random(9.0, 15.0), random(20.0, 34.0)), (random(22.0, 28.0), random(20.0, 34.0)), (35.0, 16.0)];
+            let apart = random(0.0, 0.03);
+            let mut top = || {
+                let t = random(0.25, 0.75);
+                let mid = |a: (f64, f64), b: (f64, f64)| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+                let (a, b, c) = (mid(whole[0], whole[1]), mid(whole[1], whole[2]), mid(whole[2], whole[3]));
+                let (d, e) = (mid(a, b), mid(b, c));
+                let mut off = |p: (f64, f64)| (p.0 + random(-apart, apart), p.1 + random(-apart, apart));
+                let m = off(mid(d, e));
+                vec![[whole[0], off(a), off(d), m], [m, off(e), off(c), whole[3]]]
+            };
+            cases.push([top(), top()]);
+        }
+        let mut lost = Vec::new();
+        for (i, tops) in cases.iter().enumerate() {
+            let (inner, outer) = areas_under(tops);
+            let profiles = find_profiles(&box_under(tops));
+            let largest = profiles.iter().map(|p| p.area).fold(0.0, f64::max);
+            let all: f64 = profiles.iter().map(|p| p.area).sum();
+            // Slivers thinner than the chords' tolerance are no areas of their own: along a top
+            // of about 45 mm they and the chords make up to 0.07 mm² together.
+            if largest < inner - 0.07 || (all - outer).abs() > 0.07 {
+                lost.push(format!("{i}: largest {largest:.4}, all {all:.4} of {}, drawn {inner:.4} to {outer:.4}", profiles.len()));
+            }
+        }
+        assert!(lost.is_empty(), "{} of {} lost area:\n{}", lost.len(), cases.len(), lost.join("\n"));
+        islands_match_whole(&box_under(&cases[0]));
+    }
+
     #[test]
     fn moving_a_duplicate_cubic_outline_updates_cached_profiles() {
         let mut sk = Sketch::new();
