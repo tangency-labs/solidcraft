@@ -251,7 +251,7 @@ fn construction_ids_follow_copies_in_every_definition() {
         json!({"type": "two_edges", "a": axis, "b": axis}),
         json!({"type": "axis_point", "axis": axis, "point": point}),
         json!({"type": "three_points", "a": point, "b": point, "c": point}),
-        json!({"type": "tangent", "face": plane, "at": [0, 0, 0]}),
+        json!({"type": "tangent", "face": plane, "at": [0, 0, 0], "point": point}),
         json!({"type": "along_path", "path": axis, "t": "0.5"}),
         json!({"type": "perpendicular", "plane": plane, "line": axis}),
     ];
@@ -310,6 +310,66 @@ fn construction_reference_walk_keeps_its_depth_limit_across_geometry() {
         }
     });
     assert_eq!(changed, seen.len());
+}
+
+/// A pick holds a sketch's point or curve by its id, or a face, edge or vertex by its name, inside
+/// the definition, where neither `input_sketches` nor the feature's own names list it.
+/// `picks_named` finds both through every nesting, leaves alone what names something else, and
+/// counts a pick nested too deep to read.
+#[test]
+fn picks_on_sketch_geometry_or_a_named_face_are_found_inside_the_definition() {
+    use crate::construct::GeoRef;
+    use serde_json::json;
+
+    let curve = json!({"type": "sketch_curve", "sketch": 3, "curve": "l60"});
+    let point = json!({"type": "sketch_point", "sketch": 3, "point": "p540"});
+    let edge = json!({"type": "edge", "at": [0, 0, 0], "name": "F4:side:l60|F4:start"});
+    let vertex = json!({"type": "vertex", "at": [0, 0, 0], "edges": ["F4:side:l60|F4:top", "F4:side:s60|F4:top"]});
+    let top = json!({"type": "face", "at": [0, 0, 20], "name": "F4:top"});
+    let through = json!({"type": "plane", "plane": {"type": "through_point", "base": {"type": "origin", "name": "XY"}, "point": point}});
+    let found = [
+        json!({"type": "construction_axis", "def": {"type": "edge", "edge": curve}}),
+        json!({"type": "construction_axis", "def": {"type": "edge", "edge": edge}}),
+        json!({"type": "construction_axis", "def": {"type": "normal_to_face", "face": top, "point": point}}),
+        json!({"type": "construction_point", "def": {"type": "at", "point": point}}),
+        json!({"type": "construction_point", "def": {"type": "at", "point": vertex}}),
+        json!({"type": "construction_point", "def": {"type": "center", "of": {"type": "snap", "of": curve, "kind": "middle", "at": [0, 0, 0]}}}),
+        json!({"type": "construction_plane", "plane": {"type": "flipped", "base": {
+            "type": "offset", "distance": "10", "base": {"type": "along_path", "path": curve, "t": "0.5"}}}}),
+        json!({"type": "construction_plane", "plane": {"type": "midplane", "a": top, "b": through}}),
+        json!({"type": "construction_plane", "plane": {"type": "tangent", "face": top, "at": [0, 0, 20], "point": point}}),
+    ];
+    let other_curve = json!({"type": "sketch_curve", "sketch": 5, "curve": "l60"});
+    let left = [
+        json!({"type": "construction_axis", "def": {"type": "normal_to_face", "face": top, "point": {"type": "point", "p": [5, 0, 20]}}}),
+        json!({"type": "construction_axis", "def": {"type": "edge", "edge": other_curve}}),
+        json!({"type": "construction_plane", "plane": {"type": "perpendicular", "plane": {"type": "sketch_plane", "sketch": 3}, "line": other_curve}}),
+        json!({"type": "construction_plane", "plane": {"type": "offset", "distance": "5", "base": {"type": "sketch", "sketch": 3}}}),
+    ];
+    let picks = |definition: &serde_json::Value| {
+        let kind: FeatureKind = serde_json::from_value(definition.clone()).unwrap_or_else(|e| panic!("{definition}: {e}"));
+        kind.picks_named(3, "F4:side")
+    };
+    for definition in &found {
+        assert!(picks(definition), "{definition}");
+    }
+    for definition in &left {
+        assert!(!picks(definition), "{definition}");
+    }
+
+    // Nothing in this nest names the sketch or the face: 20 deep it is read, 80 deep it is not.
+    let nested = |depth: usize| {
+        let mut plane = crate::PlaneRef::Construction { feature: crate::FeatureId(7), placement: None };
+        for _ in 0..depth {
+            plane = crate::PlaneRef::Perpendicular {
+                plane: Box::new(GeoRef::Plane { plane }),
+                line: Box::new(GeoRef::Axis { feature: crate::FeatureId(9) }),
+            };
+        }
+        FeatureKind::ConstructionPlane { plane }.picks_named(3, "F4:side")
+    };
+    assert!(!nested(20));
+    assert!(nested(80));
 }
 
 #[test]
