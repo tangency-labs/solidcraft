@@ -3257,13 +3257,7 @@ mod tests {
         h.frames(2);
         assert_eq!(crate::scenario::handle_at("forms_finish"), Some(finish), "new rows must not move Finish Form");
         h.frame_with(vec![pointer(false)]);
-        for _ in 0..600 {
-            if h.app.session.forms_prototype.is_none() {
-                break;
-            }
-            h.frames(1);
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        settle(&mut h);
         assert!(h.app.session.forms_prototype.is_none(), "the held click finished the Form: {:?}", h.app.status);
     }
     #[test]
