@@ -2192,7 +2192,8 @@ fn same_frame(s: &Session, o: &JointOrigin, at: Vec3, z: Vec3, allow_opposite: b
 fn border_pick(s: &Session, key: &str, v: Option<&Value>, o: &JointOrigin) -> Option<String> {
     let given = v?.get("face").and_then(vec3)?;
     let (Snap::FaceCenter { pick, face: Some(face), .. } | Snap::CircleCenter { pick, face: Some(face), .. }) = &o.snap else { return None };
-    let (st, component) = (s.model.state(), component_of(s, o.occurrence));
+    // The pick and its face are the part's, which a sub-assembly may place (`JointOrigin::inside`).
+    let (st, component) = (s.model.state(), component_of(s, o.part()));
     let mut others = joints::face_names_holding(&s.doc, &st, component, *pick);
     if !others.contains(face) {
         return None;
@@ -5106,6 +5107,9 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
             o.insert("joint".into(), json!(id));
             if let Some(name) = followed {
                 o.insert("name".into(), json!(name));
+            }
+            if !warnings.is_empty() {
+                o.insert("warnings".into(), json!(warnings));
             }
         }
         return Ok(reply);

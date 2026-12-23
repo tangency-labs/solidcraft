@@ -2130,3 +2130,51 @@ fn a_rim_whose_faces_give_the_same_origin_says_nothing() {
     let made = run(&mut s, "joint.origin", json!({"name": "Hole rim", "face": [120, 15, 5]}));
     assert_eq!(made["warnings"].as_array().map_or(0, Vec::len), 1, "{made}");
 }
+
+/// `keep_in_place` leaves the parts where they are and still says which face was taken.
+#[test]
+fn an_edit_that_keeps_the_parts_in_place_says_a_border_pick_too() {
+    let mut s = base_and_lid();
+    let made = run(&mut s, "joint.create", json!({"type": "rigid", "a": {"face": [20, 20, 5]}, "b": {"face": [30, 10, 60]}}));
+    let lid = occ(&s, "Lid");
+    let stood = solidcraft_doc::joints::occurrence_world(&s.doc, lid);
+    let mut edit = |face: Value| run(&mut s, "joint.edit", json!({"joint": made["joint"], "a": {"face": face}, "keep_in_place": true}));
+
+    let edge = edit(json!([0, 20, 5]));
+    let said = edge["warnings"].as_array().cloned().unwrap_or_default();
+    assert_eq!(said.len(), 1, "{edge}");
+    assert!(said[0].as_str().unwrap().starts_with("a: the point [0, 20, 5] is on the border"), "{edge}");
+    let inside = edit(json!([20, 20, 5]));
+    assert!(inside.get("warnings").is_none(), "{inside}");
+
+    let stands = solidcraft_doc::joints::occurrence_world(&s.doc, lid);
+    assert!(solidcraft_doc::joints::transform_mismatch(&stood, &stands).0 < 1e-6, "the lid stays where it was");
+}
+
+/// A part in the second placement of a sub-assembly is picked through that placement: its faces are
+/// the part's there as well, so a border pick says the same as on the first.
+#[test]
+fn a_border_pick_on_a_part_in_a_copied_sub_assembly_says_it_too() {
+    let nested = || {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Base", "parent": "root"}));
+        run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 5, "corner": [0, 0, 0], "body_name": "Base"}));
+        run(&mut s, "component.create", json!({"name": "Sub", "parent": "root", "grounded": false}));
+        run(&mut s, "component.create", json!({"name": "Lid", "parent": "Sub"}));
+        run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 4, "corner": [0, 0, 60], "body_name": "Lid"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let sub = occ(&s, "Sub");
+        run(&mut s, "occurrence.copy", json!({"occurrence": sub, "translate": [200, 0, 0]}));
+        s
+    };
+    for (x, copied) in [(0, false), (200, true)] {
+        for (dx, warnings) in [(0, 1), (30, 0)] {
+            let mut s = nested();
+            let made = run(&mut s, "joint.create", json!({"type": "rigid", "a": {"face": [20, 20, 5]}, "b": {"face": [x + dx, 10, 60]}}));
+            if copied {
+                assert!(!s.doc.assembly.joints[0].b.inside.is_empty(), "picked through the copy: {made}");
+            }
+            assert_eq!(made["warnings"].as_array().map_or(0, Vec::len), warnings, "x {x} + {dx}: {made}");
+        }
+    }
+}
