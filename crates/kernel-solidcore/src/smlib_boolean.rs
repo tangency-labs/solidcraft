@@ -7,7 +7,7 @@
 //! (`crate::native::smlib_shared_operand_ordered`); where that fails, the operation is done again
 //! with the operands as the record keeps them, as before.
 
-pub(crate) use smlib::{boolean as smlib_boolean, union_all as smlib_union_all};
+pub(crate) use smlib::{boolean as smlib_boolean, stopped, union_all as smlib_union_all};
 
 mod smlib {
     use solidcraft_smlib::{BooleanOp, CheckLevel};
@@ -58,7 +58,7 @@ mod smlib {
     }
 
     /// Whether `e` is work that was stopped, not an answer about the bodies.
-    fn stopped(e: &KernelError) -> bool {
+    pub(crate) fn stopped(e: &KernelError) -> bool {
         matches!(e, KernelError::Stopped(_)) || crate::watch::cancelled() || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped())
     }
 
