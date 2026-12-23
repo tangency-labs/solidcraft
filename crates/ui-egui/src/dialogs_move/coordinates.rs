@@ -1,0 +1,429 @@
+//! Free Move can describe the placement of a chosen pivot, in a frame picked
+//! independently. Only the resulting rigid move goes to the existing commands.
+//! A change of reference re-expresses the current preview, never the geometry.
+use super::*;
+use crate::selection::{AXES, OCCURRENCES, PLANES};
+use solidcraft_engine::doc::IDENTITY;
+
+const MODE: &str = "move_coordinates";
+const PIVOT: &str = "move_anchor";
+const HANDLES: &str = "move_handles";
+const BASIS: &str = "move_basis";
+const SOURCE: &str = "move_source";
+const SELECTION: &str = "move_subject";
+const PICKS: &str = "move_frame_picks";
+const WAIT: &str = "move_wait_for_frame";
+const DRAG: &str = "move_coordinate_drag";
+const LAST: &str = "move_frame_display";
+const DELTA: &str = "move_frame_delta";
+
+const OFFSETS: usize = 0;
+pub(super) const WORLD: usize = 1;
+pub(super) const PARENT: usize = 2;
+pub(super) const LOCAL: usize = 3;
+pub(super) const REFERENCE: usize = 4;
+pub(super) const ORIGIN_PIVOT: usize = 0;
+pub(super) const MASS: usize = 1;
+pub(super) const CUSTOM: usize = 2;
+
+fn index(d: &Dialog, key: &str) -> usize {
+    d.extra.get(key).and_then(Value::as_u64).unwrap_or_default() as usize
+}
+
+pub(super) fn active(d: &Dialog) -> bool {
+    matches!(d.kind, Kind::Move { mode: FREE, .. }) && index(d, MODE) != OFFSETS
+}
+
+fn read(d: &Dialog, key: &str) -> Option<Mat> {
+    serde_json::from_value(d.extra.get(key)?.clone()).ok()
+}
+
+pub(super) fn clear(d: &mut Dialog) {
+    for k in [MODE, PIVOT, HANDLES, BASIS, SOURCE, SELECTION, PICKS, WAIT, DRAG, LAST, DELTA] {
+        d.extra.remove(k);
+    }
+}
+
+fn object_frame(app: &SolveApp, pick: &Sel) -> Option<Mat> {
+    let s = &app.session;
+    match pick {
+        Sel::Occurrence { path } => s.occurrence_placement(path).ok().map(|p| p.world),
+        Sel::Body { name } => s.doc.body_frames(&s.model.state()).into_iter().find(|f| f.0 == *name).map(|f| f.3),
+        _ => None,
+    }
+}
+
+fn parent_frame(app: &SolveApp, sel: &Sel) -> Option<Mat> {
+    let path = match sel {
+        Sel::Occurrence { path } => return Some(app.session.occurrence_placement(path).ok()?.parent_world),
+        Sel::Body { name } => crate::dialogs::body_placement_path(&app.session, name).unwrap_or_default(),
+        _ => return None,
+    };
+    if path.is_empty() { Some(IDENTITY) } else { Some(app.session.occurrence_placement(&path).ok()?.world) }
+}
+
+/// Resolve the same occurrence the user picked. A bare vertex has no direction.
+/// A straight edge supplies its tangent even when used at one of its ends.
+pub(super) fn picked_frame(app: &SolveApp, d: &Dialog, pick: &Sel) -> Option<Mat> {
+    let s = &app.session;
+    let frame = match pick {
+        Sel::Occurrence { .. } | Sel::Body { .. } => object_frame(app, pick)?,
+        Sel::Plane { name, feature } => {
+            let pl = crate::dialogs::plane_of_pick(s, name, *feature)?;
+            joints::frame_of(pl.origin, pl.normal(), Some(pl.x))?
+        }
+        Sel::Axis { .. } | Sel::SketchCurve { .. } => {
+            let (o, z) = crate::dialogs::picked_axis(app, pick)?;
+            joints::frame_of(o, z, Some(Vec3::X))?
+        }
+        Sel::Edge { body, index, point } => {
+            let world = crate::open_meshing::session_world(s);
+            let edge = &world.body(body)?.body;
+            if let Some(circle) = solidcraft_engine::kernel::edge_circle(edge, *index) {
+                joints::frame_of(circle.center, circle.axis.vec(), Some(Vec3::X))?
+            } else {
+                let line = edge.edge_line(*index)?;
+                let near = (line.end - line.start).len() * 0.15;
+                let origin = if (*point - line.start).len() < near {
+                    line.start
+                } else if (*point - line.end).len() < near {
+                    line.end
+                } else {
+                    line.start.lerp(line.end, 0.5)
+                };
+                joints::frame_of(origin, line.direction, Some(Vec3::X))?
+            }
+        }
+        Sel::Face { .. } => {
+            let snap = crate::dialogs_assembly::picked_snap(app, pick)?;
+            joints::frame_of(snap.at, snap.z, Some(Vec3::X))?
+        }
+        _ => return joints::frame_of(sel_point(app, d, Some(pick))?, Vec3::Z, Some(Vec3::X)),
+    };
+    if let Some(c) = chain(d)
+        && (on_moved(&bodies_of(app, d), pick) || items(d, 0).contains(pick))
+    {
+        return Some(mat_mul(&c, &frame));
+    }
+    Some(frame)
+}
+
+fn source(app: &mut SolveApp, d: &Dialog, anchor: usize) -> Option<Mat> {
+    let first = items(d, 0).first()?;
+    if anchor == CUSTOM {
+        return picked_frame(app, d, items(d, 1).first()?);
+    }
+    if !matches!(anchor, ORIGIN_PIVOT | MASS) {
+        return None;
+    }
+    let mut origin = object_frame(app, first)?;
+    if anchor == MASS {
+        let bodies: Vec<_> = bodies_of(app, d).into_iter().filter(|name| app.body_visible(name)).collect();
+        if bodies.is_empty() {
+            return None;
+        }
+        let answer = app.session.execute("inspect.center_of_mass", &json!({"bodies":bodies})).ok()?;
+        let [x, y, z]: [f64; 3] = serde_json::from_value(answer.get("center")?.clone()).ok()?;
+        origin[3] = [x, y, z, 1.0];
+    }
+    Some(chain(d).map_or(origin, |c| mat_mul(&c, &origin)))
+}
+
+fn fields(app: &SolveApp, d: &Dialog) -> Result<Mat, String> {
+    let Kind::Move { x, y, z, .. } = &d.kind else { return Err(tr!("move.frame_missing").into()) };
+    let p = Vec3::new(len(app, x)?, len(app, y)?, len(app, z)?);
+    let r = gizmo::turn_of(angles(app, d)?, gizmo::ANGLE_ORDER);
+    let column = |i: usize| Vec3::new(r[0][i], r[1][i], r[2][i]);
+    joints::frame_of(p, column(2), Some(column(0))).ok_or_else(|| tr!("move.frame_missing").into())
+}
+
+fn display(app: &SolveApp, d: &mut Dialog, m: &Mat) {
+    if let Kind::Move { x, y, z, rx, ry, rz, .. } = &mut d.kind {
+        let (a, b, c) = euler_from_rows(rows_of(m));
+        let distance = |v: f64| crate::length_input::model(&app.session.doc, if v.abs() < 1e-11 { 0.0 } else { v });
+        let angle = |v: f64| format!("{} deg", (v.to_degrees() * 1e10).round() / 1e10 + 0.0);
+        [*x, *y, *z] = [m[3][0], m[3][1], m[3][2]].map(distance);
+        [*rx, *ry, *rz] = [a, b, c].map(angle);
+    }
+}
+
+/// Each of these frames maps into world space. Work back from the requested
+/// pivot placement to the rigid displacement of the selection.
+pub(super) fn motion(app: &SolveApp, d: &Dialog) -> Result<Mat, String> {
+    let missing = || tr!("move.frame_missing").to_string();
+    let base = read(d, BASIS).ok_or_else(missing)?;
+    let inv = read(d, SOURCE).and_then(|m| mat_inverse(&m)).ok_or_else(missing)?;
+    let values = fields(app, d)?;
+    // Reproject from the unrounded motion when only the reference changed.
+    // Repeated frame changes must never accumulate display rounding or add an Undo.
+    if read(d, LAST) == Some(values)
+        && let Some(delta) = read(d, DELTA)
+    {
+        return Ok(delta);
+    }
+    let m = mat_mul(&mat_mul(&base, &values), &inv);
+    if !m.iter().flatten().all(|v| v.is_finite()) {
+        return Err(missing());
+    }
+    Ok(m)
+}
+
+pub(super) fn total(app: &SolveApp, d: &Dialog) -> Result<Mat, String> {
+    let m = motion(app, d)?;
+    Ok(chain(d).map_or(m, |c| mat_mul(&m, &c)))
+}
+
+pub(super) fn params(app: &SolveApp, d: &Dialog) -> Result<Value, String> {
+    if d.extra.contains_key(WAIT)
+        || d.extra.get(PICKS) != Some(&json!([items(d, 1), items(d, 2)]))
+        || d.extra.get(SELECTION) != Some(&json!(items(d, 0)))
+    {
+        return Err(tr!("move.frame_missing").into());
+    }
+    check_no_inline_defs(d)?;
+    let m = motion(app, d)?;
+    Ok(with_motion(targets_json(app, d), &m))
+}
+
+pub(super) fn with_motion(mut p: Value, m: &Mat) -> Value {
+    let (axis, angle) = gizmo::axis_angle(&rows_of(m));
+    p["translate"] = json!([m[3][0], m[3][1], m[3][2]].map(|v| format!("{v} mm")));
+    if angle.abs() > 1e-12 {
+        p["origin"] = json!(["0 mm", "0 mm", "0 mm"]);
+        p["axis"] = json!([axis.x, axis.y, axis.z]);
+        p["angle"] = json!(format!("{angle} rad"));
+    }
+    p
+}
+
+fn input(label: &'static str) -> SelInput {
+    SelInput::new(label, PLACEMENT_POINTS | AXES | PLANES | BODIES | OCCURRENCES, false).tip("move.frame_pick")
+}
+
+pub(super) fn set(app: &mut SolveApp, d: &mut Dialog, mode: usize, anchor: usize) {
+    let old = index(d, MODE);
+    let was = index(d, PIVOT);
+    let before = if active(d) { motion(app, d).ok() } else { made(app, d) };
+    let Some(delta) = before else { return };
+    if mode == OFFSETS {
+        let picks = items(d, 0).to_vec();
+        let total = chain(d).map_or(delta, |c| mat_mul(&delta, &c));
+        d.extra.insert("chain".into(), json!(total));
+        d.kind = kind(FREE, &app.session.doc);
+        d.inputs = inputs(FREE);
+        if let Some(row) = d.inputs.first_mut() {
+            row.items = picks;
+        }
+        d.active = 0;
+        clear(d);
+        return;
+    }
+    if old == OFFSETS {
+        d.extra.insert(SELECTION.into(), json!(items(d, 0)));
+        d.extra.remove("order");
+        d.extra.insert(BASIS.into(), json!(IDENTITY));
+        d.extra.insert(SOURCE.into(), json!(IDENTITY));
+        display(app, d, &delta);
+        let pivot = items(d, 1).to_vec();
+        d.inputs.truncate(1);
+        let mut i = input("Pivot");
+        if anchor == CUSTOM {
+            i.items = pivot;
+        }
+        d.inputs.push(i);
+    }
+    if mode == REFERENCE && old != REFERENCE {
+        d.inputs.push(input("material.editor.reference"));
+        d.active = 2;
+    } else if mode != REFERENCE {
+        d.inputs.truncate(2);
+        if d.active == 2 {
+            d.active = 0;
+        }
+    }
+    if anchor == CUSTOM && was != CUSTOM && items(d, 1).is_empty() {
+        d.active = 1;
+    } else if anchor != CUSTOM {
+        if let Some(i) = d.inputs.get_mut(1) {
+            i.items.clear();
+        }
+        if d.active == 1 {
+            d.active = 0;
+        }
+    }
+    d.extra.insert(MODE.into(), json!(mode));
+    d.extra.insert(PIVOT.into(), json!(anchor));
+    let picks = json!([items(d, 1), items(d, 2)]);
+    d.extra.insert(PICKS.into(), picks);
+    let Some(origin) = source(app, d, anchor) else {
+        d.extra.insert(WAIT.into(), json!(true));
+        return;
+    };
+    let base = match mode {
+        REFERENCE => items(d, 2).first().and_then(|s| picked_frame(app, d, s)),
+        PARENT => items(d, 0).first().and_then(|s| parent_frame(app, s)),
+        LOCAL => Some(origin),
+        WORLD => Some(IDENTITY),
+        _ => None,
+    };
+    let Some((frame, inv)) = base.and_then(|m| Some((m, mat_inverse(&m)?))) else {
+        d.extra.insert(WAIT.into(), json!(true));
+        return;
+    };
+    d.extra.remove(WAIT);
+    d.extra.insert(BASIS.into(), json!(frame));
+    d.extra.insert(SOURCE.into(), json!(origin));
+    display(app, d, &mat_mul(&inv, &mat_mul(&delta, &origin)));
+    if let Ok(values) = fields(app, d) {
+        d.extra.insert(LAST.into(), json!(values));
+        d.extra.insert(DELTA.into(), json!(delta));
+    }
+}
+
+pub(crate) fn pivot_input(d: &Dialog) -> bool {
+    !active(d) || index(d, PIVOT) == CUSTOM
+}
+
+pub(crate) fn pick_active(d: &Dialog) -> bool {
+    active(d) && d.active > 0 && d.active_input().is_some_and(|i| i.accept & OCCURRENCES != 0)
+}
+
+pub(crate) fn options(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
+    if active(d) && (d.extra.get(SELECTION) != Some(&json!(items(d, 0))) || !matches!(constraint(app, d), MoveConstraint::Free)) {
+        // Never reinterpret another part's absolute coordinates as an offset.
+        let selection = items(d, 0).to_vec();
+        d.kind = kind(FREE, &app.session.doc);
+        d.inputs = inputs(FREE);
+        if let Some(row) = d.inputs.first_mut() {
+            row.items = selection;
+        }
+        d.active = 0;
+        d.extra.remove("chain");
+        clear(d);
+    }
+    if !matches!(d.kind, Kind::Move { mode: FREE, .. })
+        || d.editing.is_some()
+        || items(d, 0).is_empty()
+        || !items(d, 0).iter().all(|p| matches!(p, Sel::Occurrence { .. } | Sel::Body { .. }))
+        || !matches!(constraint(app, d), MoveConstraint::Free)
+    {
+        return;
+    }
+    let old = index(d, MODE);
+    // Offsets can retain parameter references in the feature. An absolute
+    // placement is numeric, so do not silently flatten a linked offset.
+    let linked = old == OFFSETS
+        && matches!(&d.kind, Kind::Move{x,y,z,rx,ry,rz,..}
+        if [x,y,z,rx,ry,rz].iter().any(|v| !solidcraft_engine::doc::expr::references(v).is_empty() || solidcraft_engine::doc::expr::definition(v).is_some()));
+    let mut next = old;
+    let mut anchor = index(d, PIVOT);
+    let labels = [tr!("move.offsets"), tr!("move.world_xyz"), tr!("Parent"), tr!("move.local_uvw"), tr!("move.reference_xyz")];
+    render(
+        host,
+        [Field::choice("move_coordinates", tr!("move.coordinates"), &mut next, &labels).enabled(!linked).with_help(if linked {
+            tr!("move.linked_offset")
+        } else {
+            tr!("move.coordinates_help")
+        })],
+    );
+    if old == OFFSETS && next != OFFSETS && !items(d, 1).is_empty() {
+        anchor = CUSTOM;
+    }
+    if next != OFFSETS {
+        let options = [tr!("ui.origin"), tr!("cmd.inspect_center_of_mass"), tr!("move.picked")];
+        render(host, [Field::choice("move_anchor", tr!("Pivot"), &mut anchor, &options).with_help(tr!("move.anchor_help"))]);
+    }
+    if next != old || (next != OFFSETS && (index(d, PIVOT) != anchor || d.extra.get(PICKS) != Some(&json!([items(d, 1), items(d, 2)])))) {
+        set(app, d, next, anchor);
+    }
+    if !active(d) {
+        return;
+    }
+    let mut handles = index(d, HANDLES);
+    let choices = [tr!("move.coordinates"), tr!("move.pivot_axes"), tr!("render.environment.world")];
+    render(host, [Field::choice("move_handles", tr!("move.handles"), &mut handles, &choices).with_help(tr!("move.handles_help"))]);
+    if handles != index(d, HANDLES) {
+        d.extra.insert(HANDLES.into(), json!(handles));
+    }
+    if d.extra.contains_key(WAIT) {
+        let msg = if anchor == MASS && index(d, MODE) != REFERENCE { "move.mass_missing" } else { "move.frame_pick" };
+        render(host, [Field::hint("move_frame_help", solidcraft_ui_text::tr_by_id(msg))]);
+    }
+}
+
+pub(crate) fn labels(d: &Dialog) -> Option<[&'static str; 6]> {
+    if !active(d) {
+        return None;
+    }
+    Some(match index(d, MODE) {
+        LOCAL => ["U", "V", "W", tr!("move.angle_u"), tr!("move.angle_v"), tr!("move.angle_w")],
+        REFERENCE => ["X′", "Y′", "Z′", tr!("move.angle_xp"), tr!("move.angle_yp"), tr!("move.angle_zp")],
+        _ => ["X", "Y", "Z", "X Angle", "Y Angle", "Z Angle"],
+    })
+}
+
+/// Let the preview and the picker keep the last valid placement while the
+/// next frame is incomplete. Only the preview may use this copy. Apply stays
+/// disabled on the real dialog until the frame is complete.
+pub(crate) fn held_preview(d: &Dialog) -> Option<Dialog> {
+    if !waiting(d) {
+        return None;
+    }
+    let mut held = d.clone();
+    held.extra.remove(WAIT);
+    Some(held)
+}
+
+pub(super) fn dragging(d: &Dialog) -> bool {
+    d.extra.contains_key(DRAG)
+}
+
+pub(super) fn waiting(d: &Dialog) -> bool {
+    active(d) && d.extra.contains_key(WAIT)
+}
+
+fn handles(d: &Dialog) -> Option<Mat> {
+    match index(d, HANDLES) {
+        1 => read(d, SOURCE),
+        2 => Some(IDENTITY),
+        _ => read(d, BASIS),
+    }
+}
+
+pub(super) fn triad(app: &SolveApp, d: &Dialog) -> Option<gizmo::Triad> {
+    if waiting(d) {
+        return None;
+    }
+    let pos = mat_mul(&read(d, BASIS)?, &fields(app, d).ok()?);
+    let mut t = gizmo::Triad::world(apply_point(&pos, Vec3::ZERO), true, true);
+    let axes = handles(d)?;
+    t.frame = [Vec3::X, Vec3::Y, Vec3::Z].map(|a| apply_vector(&axes, a));
+    Some(t)
+}
+
+/// Drag values are total travel since press. Rotate around the pivot in world
+/// space, then express the result back in the coordinate fields.
+pub(super) fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
+    if waiting(d) {
+        return;
+    }
+    let (Some(basis), Some(axes)) = (read(d, BASIS), handles(d)) else { return };
+    let Some(inv) = mat_inverse(&basis) else { return };
+    if g.started || !d.extra.contains_key(DRAG) {
+        let Ok(start) = fields(app, d) else { return };
+        d.extra.insert(DRAG.into(), json!(start));
+    }
+    let Some(start) = read(d, DRAG) else { return };
+    let world = mat_mul(&basis, &start);
+    let change = match g.change {
+        Change::Translate(t) => rigid(t, Vec3::ZERO, Vec3::Z, 0.0),
+        Change::Rotate { axis, angle } => {
+            let Some(&v) = [Vec3::X, Vec3::Y, Vec3::Z].get(axis) else { return };
+            rigid(Vec3::ZERO, apply_point(&world, Vec3::ZERO), apply_vector(&axes, v), angle)
+        }
+    };
+    display(app, d, &mat_mul(&inv, &mat_mul(&change, &world)));
+    if g.done {
+        d.extra.remove(DRAG);
+    }
+}
