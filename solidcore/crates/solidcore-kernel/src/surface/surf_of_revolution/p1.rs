@@ -2797,21 +2797,23 @@ mod tests {
     /// #32353: a cone whose tip lies on a slanted axis, `h` along it from the axis point. The tip
     /// rounds to within `h eps` of the axis (1e-10 at 1e6), which leaves its direction from the
     /// axis to rounding alone, or none at all. Every such cone builds, about the axis given: the
-    /// product with the whole vector tilted it by up to a radian.
+    /// product with the whole vector tilted it by up to 54 degrees.
     #[test]
     fn a_cone_with_its_tip_on_a_slanted_axis_keeps_the_axis() {
-        let (z, x) = (
-            Vec3::new(2.0, -3.0, 6.0) / 7.0,
-            Vec3::new(3.0, 6.0, 2.0) / 7.0,
-        );
-        for i in 1..=200 {
-            let h = f64::from(i) * 5000.1;
-            let mut l = Line::from_points(z * h, x * h, 3);
-            l.make_nurb().unwrap();
-            let s = SurfOfRevolution::create_canonical(&k(), Curve::from(l), Vec3::ZERO, z, false)
-                .unwrap_or_else(|e| panic!("a tip {h} along the axis: {e:?}"));
-            let tilt = s.position.z_axis().cross(z).length();
-            assert!(tilt < 4.0 * f64::EPSILON, "{h}: turned by {tilt:e}");
+        // the axis, and a direction square to it
+        let z = Vec3::new(2.0, 3.0, 5.0).unitize().unwrap();
+        let x = Vec3::new(3.0, -2.0, 0.0).unitize().unwrap();
+        for p in [Vec3::ZERO, Vec3::new(100_000.1, -200_000.2, 50_000.3)] {
+            for i in 1..=200 {
+                let h = f64::from(i) * 5000.1;
+                let mut l = Line::from_points(p + z * h, p + x * h, 3);
+                l.make_nurb().unwrap();
+                let s = SurfOfRevolution::create_canonical(&k(), Curve::from(l), p, z, false)
+                    .unwrap_or_else(|e| panic!("a tip {h} along the axis: {e:?}"));
+                let tilt = s.position.z_axis().cross(z).length();
+                // the frame is remade where its Y is more than `EFF_ZERO` from square
+                assert!(tilt < 2.0 * EFF_ZERO, "{h}: turned by {tilt:e}");
+            }
         }
     }
 
