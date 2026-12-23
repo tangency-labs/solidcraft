@@ -3678,9 +3678,12 @@ fn split_edges_at_vertices<O: ClassObject + SolutionObject + Ord>(
                 // cylinder lies on neither of the cylinder seam's faces; split there, the base's
                 // circle was tied to the cylinder, and the ring between them, the tolerance wide,
                 // lost its volume (#33513, `a_ring_a_tolerance_wide_keeps_its_volume`). There the
-                // strict test stays.
-                let within = dropped.distance + rounding < tol
-                    || (dropped.distance - rounding <= tol
+                // strict test stays, as it does when the caller asks for it because the body with
+                // the edge split was refused (`ContactReadings::strict`).
+                let strictly = dropped.distance + rounding < tol;
+                let within = strictly
+                    || (!k.contact_readings().is_strict()
+                        && dropped.distance - rounding <= tol
                         && on_a_face_of(k, &*brep, e, point, tol, rounding)?);
                 if dropped.success
                     && !exact
@@ -3709,12 +3712,15 @@ fn split_edges_at_vertices<O: ClassObject + SolutionObject + Ord>(
                     if on_end {
                         break 'lines;
                     }
-                    found = Some((ii, e, dropped.parameter));
+                    found = Some((ii, e, dropped.parameter, strictly));
                     break 'lines;
                 }
             }
         }
-        if let Some((ii, e, t)) = found {
+        if let Some((ii, e, t, strictly)) = found {
+            if !strictly {
+                k.contact_readings().note_split_at_tolerance();
+            }
             let (a, z, nv) = brep.make_vertex_split_edge(k, edge_brep, e, t)?;
             if let Some((subs, _)) = pieces.get_mut(ii) {
                 subs.retain(|&x| x != e);

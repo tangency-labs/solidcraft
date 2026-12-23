@@ -179,6 +179,80 @@ fn a_pocket_a_tolerance_short_of_a_blocks_side_is_cut_on_both_sides_of_the_toler
     );
 }
 
+/// Two blocks with a pocket cut into the top that stops exactly the tolerance, 0.00002, short of
+/// the block's side (tangency-labs/solidcraft#27209). The pocket's rim corners split the block's
+/// top edge, as in the pockets above, but here the full check refuses the body: the cut runs once
+/// more with that edge left whole, and is right (the block less the pocket). They are cut as a
+/// design that does not certify its geometry is, the app's default. A cut whose first answer
+/// stands (a stopped cut's does) and one that splits no edge so run once.
+#[test]
+fn a_cut_refused_after_a_split_at_the_tolerance_runs_again_without_the_split() {
+    all_fixes();
+    // a box as the app makes it: a rectangle extruded from its foot, read back
+    let made = |lo: [f64; 3], hi: [f64; 3]| {
+        let ([x0, y0, z], [x1, y1, top]) = (lo, hi);
+        let p = [[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]];
+        let rectangle: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: p[i],
+                end: p[(i + 1) % 4],
+            })
+            .collect();
+        let up = [0.0, 0.0, 1.0];
+        let body = extrude(&rectangle, up, top - z, 0.0, DraftCorner::Curvature, true).unwrap();
+        let (record, _) = body.to_record().unwrap();
+        Body::from_record(&record, true).unwrap().0
+    };
+    let valid = |cut: &Body| {
+        let (record, _) = cut.to_record().unwrap();
+        let read = Body::from_record(&record, true).unwrap().0;
+        read.check(CheckLevel::All).unwrap().is_valid()
+    };
+    let runs = std::cell::Cell::new(0);
+    for (block, lo, hi) in [
+        ([4.5, 6.0, 2.8], [0.45, 1.8, 1.12], [3.375, 5.99998, 2.8]),
+        (
+            [0.82, 0.82, 0.11],
+            [0.205, 0.41, 0.044],
+            [0.492, 0.41 + 0.40998, 0.11],
+        ),
+    ] {
+        let cut = |hi: [f64; 3]| {
+            runs.set(runs.get() + 1);
+            session::certifying(false, || {
+                boolean(made([0.0; 3], block), made(lo, hi), BooleanOp::Subtract)
+            })
+        };
+        let whole: f64 = block.iter().product();
+        runs.set(0);
+        let body =
+            session::settling_contacts(|| cut(hi), |r| matches!(r, Ok(Some(body)) if valid(body)))
+                .unwrap()
+                .unwrap();
+        assert_eq!(runs.get(), 2, "block {block:?}");
+        assert!(valid(&body), "block {block:?}");
+        assert_eq!(body.counts().unwrap()[0], 11, "block {block:?}");
+        let pocket: f64 = (0..3).map(|i| hi[i] - lo[i]).product();
+        let (want, got) = (whole - pocket, volume(&body));
+        assert!((got - want).abs() <= 1e-12 * whole, "{got} != {want}");
+
+        // the first answer kept where it stands
+        runs.set(0);
+        session::settling_contacts(|| cut(hi), |_| true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(runs.get(), 1, "block {block:?}");
+
+        // the pocket half as long: nothing near the side, so nothing to do another way
+        runs.set(0);
+        let half = [hi[0], (lo[1] + hi[1]) / 2.0, hi[2]];
+        session::settling_contacts(|| cut(half), |_| false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(runs.get(), 1, "block {block:?}");
+    }
+}
+
 /// A ring cut out of a cone's base (radius 30000, height 40000) by a coaxial cylinder of radius
 /// 30000 - d, with the made bodies' own tolerances (tangency-labs/solidcraft#33013's ring):
 /// its volume is pi (4 r d^2 / 3 + 4 d^3 / 9), r = 30000 - d (pi times the integral of

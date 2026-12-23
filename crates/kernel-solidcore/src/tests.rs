@@ -3294,6 +3294,32 @@ fn booleans_found_by_the_survey() {
     assert!(vu > PI * 64.0 * 20.0 && vu < PI * 64.0 * 20.0 + 1620.0, "{vu}");
 }
 
+/// #27209: a pocket in a block's top that stops 0.00002 mm, the bodies' tolerance, short of the
+/// block's side. With the block's top edge split at the pocket's corners the full check refuses
+/// these two in a design that does not certify its geometry, the default; the cut then runs again
+/// without the split, whether each step is checked or the feature's end is, and is the block less
+/// the pocket.
+#[test]
+fn a_pocket_a_tolerance_short_of_a_side_is_cut_where_the_split_edge_is_refused() {
+    use crate::validation::{Validation, check_kept, validating};
+    for (block, lo, hi) in [
+        (Vec3::new(4.5, 6.0, 2.8), Vec3::new(0.45, 1.8, 1.12), Vec3::new(3.375, 5.99998, 2.8)),
+        (Vec3::new(0.82, 0.82, 0.11), Vec3::new(0.205, 0.41, 0.044), Vec3::new(0.492, 0.41 + 0.40998, 0.11)),
+    ] {
+        let (part, pocket) = (box_solid(Vec3::ZERO, block).unwrap(), box_solid(lo, hi).unwrap());
+        let size = hi - lo;
+        let want = block.x * block.y * block.z - size.x * size.y * size.z;
+        for mode in [Validation::EachStep, Validation::EachFeature] {
+            let (cut, _) = crate::with_rigor(crate::rigor::Rigor::Fast, || validating(mode, || boolean(&part, &pocket, BoolOp::Cut)));
+            let cut = cut.unwrap().unwrap();
+            check_kept(&cut).unwrap();
+            assert_eq!(cut.face_count(), 11, "{mode:?}");
+            let got = cut.volume_at(1e-9).unwrap();
+            assert!((got - want).abs() <= 1e-12 * want.max(1.0), "{mode:?}: {got} is not {want}");
+        }
+    }
+}
+
 #[test]
 fn fillet_two_edges_meeting_at_a_corner() {
     // Two top edges of a box meeting at a corner (the vertical edge there stays sharp): the

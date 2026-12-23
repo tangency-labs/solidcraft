@@ -236,26 +236,43 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
 
 /// `attempt`, an operation whose booleans may fail because an intersection took a narrow strip
 /// where two surfaces coincide for a line along which they touch, or the other way round
-/// ([`solidcore::kernel::ContactReading`], tangency-labs/solidcraft#36480). Near the tolerance
-/// the two cannot always be told apart, so where the first answer does not stand (`stands`) and
-/// some contact was in doubt, the operation runs again with every such contact read the other
-/// way. The first answer that stands is returned, and the first of all where none does, with
-/// its failure's words and code for [`take_failure_detail`] and [`take_failure_code`].
+/// ([`solidcore::kernel::ContactReading`], tangency-labs/solidcraft#36480), or because an edge
+/// was split at a vertex exactly the tolerance off it ([`ContactReadings::strict`],
+/// tangency-labs/solidcraft#27209). Near the tolerance neither can always be decided from the
+/// place alone, so where the first answer does not stand (`stands`) and some contact was in
+/// doubt, the operation runs again with every such contact read the other way; and where an
+/// edge was split so, as it would run without such splits (once more, and again for each
+/// reading a contact was in doubt about). The first answer that stands is returned, and the
+/// first of all where none does, with its failure's words and code for
+/// [`take_failure_detail`] and [`take_failure_code`].
 ///
-/// `stands` is asked of an answer only where a contact was in doubt. It is to be `true` for
-/// stopped work, which is then passed on and not tried again.
+/// `stands` is asked of an answer only where a contact was in doubt or an edge was split so.
+/// It is to be `true` for stopped work, which is then passed on and not tried again.
 pub fn settling_contacts<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
     let readings = ContactReadings::default();
     let first = reading_contacts(readings.clone(), &mut attempt);
-    let mut others = readings.others().peekable();
-    if others.peek().is_none() || stands(&first) {
+    let split = readings.split_at_tolerance();
+    if (!split && readings.others().next().is_none()) || stands(&first) {
         return first;
     }
     let (words, code) = (take_failure_detail(), take_failure_code());
-    for other in others {
+    for other in readings.others() {
         let answer = reading_contacts(ContactReadings::by(other), &mut attempt);
         if stands(&answer) {
             return answer;
+        }
+    }
+    if split {
+        let strict = ContactReadings::default().strict();
+        let answer = reading_contacts(strict.clone(), &mut attempt);
+        if stands(&answer) {
+            return answer;
+        }
+        for other in strict.others() {
+            let answer = reading_contacts(ContactReadings::by(other).strict(), &mut attempt);
+            if stands(&answer) {
+                return answer;
+            }
         }
     }
     DETAIL.with(|d| d.replace(words));

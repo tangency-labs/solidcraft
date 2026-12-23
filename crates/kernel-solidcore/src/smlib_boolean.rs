@@ -37,14 +37,16 @@ mod smlib {
     /// `a` and `b` combined by `op` in SMLib, with the history SMLib's tags give (none where a
     /// body's face and edge order cannot be matched to SMLib's). `None`: the result is empty.
     /// Where it fails and a contact of the two could be read otherwise, it is tried again with
-    /// that reading ([`solidcore_ops::session::settling_contacts`], #36480).
+    /// that reading, and where it split an edge at a corner exactly the tolerance off it, without
+    /// that split ([`solidcore_ops::session::settling_contacts`], #36480, #27209).
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         solidcore_ops::session::settling_contacts(|| boolean_as_read(a, b, op), |r| stands(r.as_ref().map(Option::as_ref)))
     }
 
-    /// Whether the answer of a boolean stands, asked where a contact in it was in doubt: a body
-    /// the full check accepts, an empty result, or stopped work. A step that leaves its check to
-    /// the end of the feature is checked here, while the operation can still be done another way.
+    /// Whether the answer of a boolean stands, asked where a contact in it was in doubt or an
+    /// edge was split at a corner exactly the tolerance off it: a body the full check accepts, an
+    /// empty result, or stopped work. A step that leaves its check to the end of the feature is
+    /// checked here, while the operation can still be done another way.
     fn stands(r: std::result::Result<Option<&Body>, &KernelError>) -> bool {
         match r {
             // (at [`Step::Check`] the operation has checked its result already)

@@ -146,25 +146,61 @@ pub enum ContactReading {
 }
 
 /// The [`ContactReading`] an operation's intersections use, and which readings
-/// [`ContactReading::Measured`] gave. A clone notes into the same record, so what an
-/// operation's worker threads read is known to the caller that made it.
+/// [`ContactReading::Measured`] gave; and whether a vertex exactly the tolerance off an edge
+/// of the other body may split that edge ([`ContactReadings::strict`],
+/// tangency-labs/solidcraft#27209), and whether one did. A clone notes into the same record,
+/// so what an operation's worker threads read is known to the caller that made it.
 #[derive(Clone, Debug, Default)]
 pub struct ContactReadings {
     reading: ContactReading,
+    strict: bool,
     given: Arc<AtomicU8>,
 }
 
 impl ContactReadings {
     const COINCIDENT: u8 = 1;
     const TOUCHING: u8 = 2;
+    const SPLIT_AT_TOLERANCE: u8 = 4;
 
     /// Readings by `reading`, with none given yet.
     #[must_use]
     pub fn by(reading: ContactReading) -> Self {
         Self {
             reading,
+            strict: false,
             given: Arc::default(),
         }
+    }
+
+    /// These readings with an edge split only at a vertex of the other body strictly within
+    /// the tolerance of it, never at one exactly the tolerance off, with nothing noted yet.
+    #[must_use]
+    pub fn strict(&self) -> Self {
+        Self {
+            reading: self.reading,
+            strict: true,
+            given: Arc::default(),
+        }
+    }
+
+    /// Whether an edge is split only at a vertex strictly within the tolerance of it
+    /// ([`Self::strict`]).
+    #[must_use]
+    pub const fn is_strict(&self) -> bool {
+        self.strict
+    }
+
+    /// Notes that an edge was split at a vertex exactly the tolerance off it, which
+    /// [`Self::strict`] readings would have left whole.
+    pub(crate) fn note_split_at_tolerance(&self) {
+        self.given
+            .fetch_or(Self::SPLIT_AT_TOLERANCE, Ordering::Relaxed);
+    }
+
+    /// Whether an edge was split at a vertex exactly the tolerance off it.
+    #[must_use]
+    pub fn split_at_tolerance(&self) -> bool {
+        self.given.load(Ordering::Relaxed) & Self::SPLIT_AT_TOLERANCE != 0
     }
 
     /// How contacts are read.
