@@ -52,10 +52,7 @@ pub fn store_exact_seam_curves(k: &mut Kernel, b: &mut Brep) -> Result<()> {
     let mut seams = Vec::new();
     for e in b.edge_list().to_vec() {
         if matches!(
-            b.edge(e)?
-                .curve
-                .as_ref()
-                .map(crate::curve::curve::Curve::kind),
+            b.edge(e)?.curve.as_ref().map(Curve::kind),
             Some(CurveKind::CrvOnSurf(_))
         ) && edge::faces(b, e, None)?.len() == 1
             && edge::is_seam(k, b, e)?
@@ -95,7 +92,7 @@ pub(crate) fn store_exact_iso_edges(
     for e in b.edge_list().to_vec() {
         let record = b.edge(e)?;
         if !matches!(
-            record.curve.as_ref().map(crate::curve::curve::Curve::kind),
+            record.curve.as_ref().map(Curve::kind),
             Some(CurveKind::CrvOnSurf(_))
         ) {
             continue;
@@ -249,10 +246,7 @@ pub fn turn_seam(k: &mut Kernel, b: &mut Brep, f: FaceId, turned: Surface) -> Re
         // extrusion's seam; an analytic surface's seam is a line or a conic already)
         for e in face4::edges(b, f, None, false, None)? {
             let on_surface = matches!(
-                b.edge(e)?
-                    .curve
-                    .as_ref()
-                    .map(crate::curve::curve::Curve::kind),
+                b.edge(e)?.curve.as_ref().map(Curve::kind),
                 Some(CurveKind::CrvOnSurf(_))
             );
             if on_surface && edge::faces(b, e, None)?.as_slice() == [f] && edge::is_seam(k, b, e)? {
@@ -617,7 +611,7 @@ pub fn ruling_split(
     if f == g || open.contains(&f) || open.contains(&g) {
         return Ok(None);
     }
-    let straight = edge::curve(b, e)?.map(crate::curve::curve::Curve::kind);
+    let straight = edge::curve(b, e)?.map(Curve::kind);
     if !matches!(straight, Some(CurveKind::Line(_))) {
         return Ok(None);
     }
