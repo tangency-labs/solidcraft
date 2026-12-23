@@ -628,8 +628,9 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   vertex that holds both ends, a plane before a curved one (the offsets of a round and its side,
   tangent, cross a third face's offset at two points:
   `a_tube_joined_to_a_flared_loft_shells_open_at_both_ends`, `solidcore-ops/src/offset/tests.rs`).
-  It is straight where a proved bound puts the whole segment on the face's extended surface and,
-  within the edges' tolerance, on the holding face too. Where it lies on the face and no section
+  It is straight where a proved bound puts the whole segment within the gap's tolerance of the
+  face's extended surface and of the holding face's, one tolerance for both, so that the two
+  faces close the gap alike. Where it lies on the face and no section
   through both ends is found it is taken as well, and the result is judged with it. A section in
   a segment's place is made to a quarter of the edges' tolerance, not of the gap's, ten times
   wider: its ends are corners of the face, which the merge matches with the other faces'. Lying

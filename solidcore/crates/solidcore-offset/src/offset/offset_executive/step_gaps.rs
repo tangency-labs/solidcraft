@@ -1196,26 +1196,18 @@ impl OffsetExecutive {
 
         // The segment, from the vertex to the gap end, joined at the gap end: the face's
         // section by the offset face that holds both ends (#21215), straight where the chord
-        // lies on both or no offset face holds both ends.
+        // lies on both within the gap's tolerance or no offset face holds both ends.
         //
         // The chord on this face alone is not enough (solidcore#3776): on a plane it always
         // lies. Where four faces meet at a vertex, the opened corner's edge is this face's and
         // the holding face's, and that face closes its own gap there with the section; on a
         // block's plane beside a loft's curved wall the chord stood 0.003 off it, two edges
-        // where there is one.
+        // where there is one. Both faces take the chord within the same tolerance, so that they
+        // close the gap alike.
         let section = if pinched {
             // a face's outline touches itself at the vertex: no section is sought there
             None
         } else {
-            let on_face = straight
-                && chord_on_surface(
-                    kernel,
-                    &ext,
-                    &ext_domain,
-                    &chord,
-                    EDGE_OF_GAP_TOL * tol,
-                    exact,
-                )?;
             let made = self.section_bridge(
                 kernel,
                 original,
@@ -1224,7 +1216,7 @@ impl OffsetExecutive {
                 &ext,
                 original_vertex,
                 [vertex_point, gap_end],
-                on_face.then_some(&chord),
+                straight.then_some(&chord),
                 tol,
                 notifications,
             );
@@ -1484,7 +1476,7 @@ impl OffsetExecutive {
     /// through both ends is found ([`held_section`]); a face whose section is empty
     /// (`IntersectFailure::NoIntersection`) is passed over for the next. Returns `None` too
     /// where `chord`, the straight segment between the ends, given where it lies on `ext`
-    /// within the edges' tolerance, lies on the holding face within it: it is the section.
+    /// within `tol`, lies on the holding face within it: it is the section.
     ///
     /// # Errors
     ///
@@ -1548,8 +1540,8 @@ impl OffsetExecutive {
             if off(from) > tol || off(to) > tol {
                 continue;
             }
-            let edge_tol = EDGE_OF_GAP_TOL * tol;
-            if chord.is_some() && off(from) <= edge_tol && off(to) <= edge_tol {
+            // a plane that holds both ends holds the segment between them
+            if chord.is_some() {
                 return Ok(None);
             }
             let surface = surface.clone();
@@ -1635,7 +1627,7 @@ impl OffsetExecutive {
             }
             if let Some(c) = chord {
                 let exact = self.create_offset_solid();
-                if chord_on_surface(kernel, &g_ext, &g_dom, c, EDGE_OF_GAP_TOL * tol, exact)? {
+                if chord_on_surface(kernel, &g_ext, &g_dom, c, tol, exact)? {
                     return Ok(None);
                 }
             }
