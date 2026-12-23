@@ -123,6 +123,9 @@ pub struct ModelBody {
     pub body: Body,
     /// Feature that created it.
     pub feature: u64,
+    /// The corners near which the Patch that made this body is only tangent (G1) although
+    /// curvature (G2) or more was asked ([`kernel::PatchReport::tangent_corners`]); 0 else.
+    pub tangent_corners: usize,
     /// Sketch line that produced this frame member, independent of its current body name.
     pub(crate) frame_member_line: Option<Arc<str>>,
     // Timeline snapshots are cloned before meshes are requested. Share the cell itself so
@@ -578,6 +581,7 @@ impl ModelBody {
             support_frame: None,
             body,
             feature,
+            tangent_corners: 0,
             frame_member_line: None,
             mesh: Arc::new(OnceLock::new()),
             bounds: Arc::new(OnceLock::new()),

@@ -57,7 +57,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_patch")
         .contract(&PATCH_CONTRACT)
         .output(output_schema_for::<PatchResult>)
-        .params(concat!("sketch?: id|name and profiles? (planar patches of sketch regions) or profiles_3d: [indices] (the sketch's planar 3D-sketch loops, each patched in its own plane, as listed by sketch.inspect) | edges: [[x,y,z]] (points on a closed loop of a body's edges: one face on them, planar when the loop is, else a smooth B-spline surface) and body?; continuity?: g0|g1|g2|g3|g4 (edges only, default g0: how the patch meets the faces beside the loop — g1 their tangent planes, g2 also their curvature across the edges, g3 also its rate of change, g4 the change of that rate) or [{edge: [x,y,z], g: g0|g1|g2|g3|g4}] (those edges so, the rest g0) or {all, edges}; points?: [[x,y,z]] (edges only, up to 64: points the patch passes through); crown?: number −0.9…3 (default 0: only a fitted patch, whose middle becomes fuller by this many times the loop's size — the bump vanishes on the loop, so the face still meets the picked edges and the continuity across them; a loop that is planar and g0 is the exact plane whatever the crown; with points, crown needs a g1 or higher edge)", feature_common_doc!())),
+        .params(concat!("sketch?: id|name and profiles? (planar patches of sketch regions) or profiles_3d: [indices] (the sketch's planar 3D-sketch loops, each patched in its own plane, as listed by sketch.inspect) | edges: [[x,y,z]] (points on a closed loop of a body's edges: one face on them, planar when the loop is, else a smooth B-spline surface) and body?; continuity?: g0|g1|g2|g3|g4 (edges only, default g0: how the patch meets the faces beside the loop — g1 their tangent planes, g2 also their curvature across the edges, g3 also its rate of change, g4 the change of that rate) or [{edge: [x,y,z], g: g0|g1|g2|g3|g4}] (those edges so, the rest g0) or {all, edges}; points?: [[x,y,z]] (edges only, up to 64: points the patch passes through); crown?: number −0.9…3 (default 0: only a fitted patch, whose middle becomes fuller by this many times the loop's size — the bump vanishes on the loop, so the face still meets the picked edges and the continuity across them; a loop that is planar and g0 is the exact plane whatever the crown; with points, crown needs a g1 or higher edge). The reply's `continuity` is what was asked; where an edge asked only g0 curves differently from the face beside its neighbour, so that no surface is g2 to both, the patch may be only tangent near that corner: `tangent_corners` counts such corners (left out when there are none) and `warning` says so", feature_common_doc!())),
     CommandSpec::new("surface.stitch", "Stitch", crate::checked!("surface.stitch", stitch)).begins_edit()
         .at("SURFACE", "EDIT")
         .icon("surface_stitch")
@@ -225,9 +225,16 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
         };
         add_feature(s, p, kind)?
     };
+    let tangent_corners: usize = v
+        .get("feature")
+        .and_then(Value::as_u64)
+        .map_or(0, |id| s.model.state().bodies.iter().filter(|b| b.feature == id).map(|b| b.tangent_corners).sum());
     if let Some(o) = v.as_object_mut() {
         o.insert("crown".into(), serde_json::json!(crown));
         o.insert("continuity".into(), serde_json::to_value(&continuity).unwrap_or(Value::Null));
+        if tangent_corners > 0 {
+            o.insert("tangent_corners".into(), serde_json::json!(tangent_corners));
+        }
     }
     Ok(v)
 }
@@ -4076,7 +4083,7 @@ mod tests {
         ]"#;
         // The wide one's patch is tangent only near its two G0 corners, and says so.
         let said = "Curvature (G2) can't be met at 2 corners where an edge asked only for position (G0) curves differently from the face beside it; the patch is tangent (G1) there.";
-        for (name, script, warned) in [("wide", wide, Some(said)), ("narrow", narrow, None)] {
+        for (name, script, warned, corners) in [("wide", wide, Some(said), Some(2)), ("narrow", narrow, None, None)] {
             let script: Value = serde_json::from_str(script).unwrap();
             let mut s = Session::default();
             for step in script.as_array().unwrap() {
@@ -4084,10 +4091,43 @@ mod tests {
                 let reply = run(&mut s, command, step[1].clone());
                 if command == "surface.patch" {
                     assert_eq!(reply["warning"].as_str(), warned, "{name}: {reply}");
+                    assert_eq!(reply.get("tangent_corners").and_then(Value::as_u64), corners, "{name}: {reply}");
+                    if corners.is_some() {
+                        meets_the_crown_with_curvature_halfway(&s);
+                    }
                 }
             }
             let st = s.world_state().unwrap();
             assert!(!st.body("Corner").unwrap().body.is_surface(), "{name}");
+        }
+    }
+
+    /// Halfway along the wide plate's side over x's crown, clear of the capped corner, the patch
+    /// still bends as the crown beside it does. The side is the cubic (−150, 25), (−115, 30),
+    /// (−102, 30), (−90, 30) in (x, z) over the line y = −110 + ⅔·(x + 150): at s = ½ it is at
+    /// (−111.375, −84.25, 29.375) with x′ = 219/4, z′ = 15/4, x″ = −69, z″ = −15, so the crown's
+    /// curvature is |x′z″ − z′x″| / |(x′, z′)|³ there, and 0 along y.
+    ///
+    /// The difference allowed is the fill's own bound for G2 (`within_order` in `fill_iso`): a
+    /// curvature jump j turns the normal by j·d at a distance d, d half the loop's size, and that
+    /// is held to the 0.05° a patch's normal may turn. The size is the diagonal of the box of
+    /// the edges' control points, 80 × 80 × 5.
+    fn meets_the_crown_with_curvature_halfway(s: &Session) {
+        use cad_geom::vec_geom::Vec3Geom;
+        let at = cad_values::Vec3::new(-111.375, -84.25, 29.375);
+        let (dx, dz, ddx, ddz) = (219.0 / 4.0, 15.0 / 4.0, -69.0, -15.0);
+        let speed = cad_values::Vec3::new(dx, 0.0, dz).len();
+        let crown = (dx * ddz - dz * ddx).abs() / (speed * speed * speed);
+        let allowed = 0.05_f64.to_radians() / (0.5 * cad_values::Vec3::new(80.0, 80.0, 5.0).len());
+        let st = s.world_state().unwrap();
+        // The crown's face of the plate, then the patch.
+        for name in ["Body1", "Corner"] {
+            let body = &st.body(name).unwrap().body;
+            let found: Vec<[f64; 2]> = (0..body.face_count()).filter_map(|f| body.face_principal_curvatures_at(f, at).unwrap()).collect();
+            assert_eq!(found.len(), 1, "{name}: {found:?}");
+            // A sheet's side is its surface's own: compare the sizes.
+            let [a, b] = found[0].map(f64::abs);
+            assert!((a.max(b) - crown).abs() <= allowed && a.min(b) <= allowed, "{name}: {found:?}, crown {crown}");
         }
     }
 

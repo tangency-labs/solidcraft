@@ -655,9 +655,11 @@ fn a_g0_edge_that_curves_off_the_face_beside_caps_its_corner_at_g1() {
     let mut beside = crown_beside(&edges);
     let angle = 0.05f64.to_radians();
     let at = beside(3, &[1.0]).unwrap()[0].unwrap();
-    let (_, curvature) = edges[0].bending(edges[0].domain()[0]).unwrap();
-    let want = -1.0 / (40.0 * Vec3::new(1.0, 0.0, 7.0).len());
-    assert!((at.normal.dot(curvature) - want).abs() < 1e-12, "{}", at.normal.dot(curvature));
+    let points = edges[0].ring_points();
+    let ring = RingEdge { degree: edges[0].degree, knots: &edges[0].knots, points: &points };
+    let got = ring.curvature_beside(edges[0].domain()[0], &at.jet.unwrap(), at.normal, at.leave).unwrap();
+    assert!(got.out_of_plane < 1e-12, "{got:?}");
+    assert!((got.excess - 1.0 / (40.0 * Vec3::new(1.0, 0.0, 7.0).len())).abs() < 1e-12, "{got:?}");
     assert_eq!(edge_agreement(&at, &edges[0], edges[0].domain()[0], 100.0, angle), 1);
     let at = beside(3, &[0.0]).unwrap()[0].unwrap();
     assert_eq!(edge_agreement(&at, &edges[2], edges[2].domain()[1], 100.0, angle), usize::MAX);

@@ -1522,10 +1522,15 @@ pub struct PatchResult {
     pub feature: FeatureResult,
     /// How much fuller a fitted patch's middle was made (the call's `crown`, 0 by default).
     pub crown: f64,
-    /// How the patch meets the faces beside its loop: `all` when it is not g0, and the edges
-    /// picked with their own `g`; `{}` when every edge is g0.
+    /// How the patch was asked to meet the faces beside its loop: `all` when it is not g0, and
+    /// the edges picked with their own `g`; `{}` when every edge is g0.
     #[schemars(schema_with = "patch_continuity_reply_schema")]
     pub continuity: solidcraft_doc::PatchContinuity,
+    /// The corners near which the patch is only tangent (g1) although g2 or higher was asked:
+    /// an edge asked only g0 curves differently there from the face beside the other edge. Left
+    /// out when there are none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tangent_corners: Option<usize>,
 }
 
 fn patch_continuity_reply_schema(generator: &mut SchemaGenerator) -> Schema {
@@ -1535,7 +1540,7 @@ fn patch_continuity_reply_schema(generator: &mut SchemaGenerator) -> Schema {
         "required": ["edge", "g"]
     });
     json_schema!({
-        "description": "How the patch meets the faces beside its loop: `all` when it is not g0, and the edges picked with their own `g`; `{}` when every edge is g0.",
+        "description": "How the patch was asked to meet the faces beside its loop: `all` when it is not g0, and the edges picked with their own `g`; `{}` when every edge is g0.",
         "type": "object",
         "properties": {"all": patch_word(), "edges": {"type": "array", "items": entry}}
     })

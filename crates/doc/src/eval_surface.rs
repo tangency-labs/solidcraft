@@ -121,6 +121,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
     match &f.kind {
         FeatureKind::Patch { sketch, profiles, profiles_3d, body, edges, crown, continuity, points, shown_pick } => {
             let mut made = Vec::new();
+            let mut tangent_corners = 0;
             if let Some(sk) = sketch {
                 let ss = super::require_sketch(doc, st, sk.0, "sketch")?;
                 // An empty index list means the caller asked only for 3D loops (#741).
@@ -160,7 +161,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     let others = st.bodies.iter().enumerate().filter(|(k, o)| *k != i && o.body.is_surface()).map(|(_, o)| &o.body);
                     let bodies: Vec<&kernel::Body> = std::iter::once(&b.body).chain(others).collect();
                     let (patch, report) = kernel::patch_edges_across(&bodies, &edges, &spec)?;
-                    say_tangent_corners(report.tangent_corners, warning);
+                    tangent_corners = report.tangent_corners;
+                    say_tangent_corners(tangent_corners, warning);
                     Ok(patch)
                 })?);
             }
@@ -169,7 +171,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             for (k, b) in made.into_iter().enumerate() {
                 let name = new_name(st, f, k);
-                st.bodies.push(ModelBody::traced_new(name, numbered(b), f.id));
+                let mut body = ModelBody::traced_new(name, numbered(b), f.id);
+                body.tangent_corners = tangent_corners;
+                st.bodies.push(body);
             }
             Ok(())
         }
