@@ -121,7 +121,7 @@ pub(crate) fn layout(fonts: &mut FontsImpl, pixels_per_point: f32, job: Arc<Layo
     let mut paragraphs = vec![Paragraph::from_section_index(0)];
     {
         let mut shape_buffer = fonts.take_shape_buffer();
-        let mut han_face = None;
+        let mut han_faces = HanFaces::default();
         for (section_index, section) in job.sections.iter().enumerate() {
             layout_section(
                 fonts,
@@ -130,7 +130,7 @@ pub(crate) fn layout(fonts: &mut FontsImpl, pixels_per_point: f32, job: Arc<Layo
                 &job,
                 section_index as u32,
                 section,
-                &mut han_face,
+                &mut han_faces,
                 &mut paragraphs,
             );
         }
@@ -214,54 +214,58 @@ impl ShapingContext {
     }
 }
 
-/// `SolidCraft`: the one face that draws the Chinese and Japanese text of a paragraph.
+/// `SolidCraft`: the one face that draws the Chinese and Japanese text of a paragraph,
+/// for each font family used in it.
 ///
 /// Chosen char by char, a Chinese word would mix faces: a Japanese font earlier in the
 /// fallback chain has some of its chars, and a Chinese font the rest.
-struct HanFace {
+#[derive(Default)]
+struct HanFaces {
     /// Byte range of the paragraph within the job's text.
     paragraph: Range<usize>,
-    family: FamilyKey,
 
-    /// `None` if no single face has all of it: each char then picks its own.
-    face: Option<FontFaceKey>,
+    /// `None` if no single face of the family has all of it: each char then picks its own.
+    faces: Vec<(FamilyKey, Option<FontFaceKey>)>,
 }
 
-impl HanFace {
-    /// The face for the paragraph of `job` around the byte `start`, reusing `last` if it is the same one.
+impl HanFaces {
+    /// The face for the paragraph of `job` around the byte `start`.
     fn find(
-        last: &mut Option<Self>,
+        &mut self,
         fonts: &mut FontsImpl,
         job: &LayoutJob,
         family: FamilyKey,
         start: usize,
     ) -> Option<FontFaceKey> {
-        if let Some(last) = last
-            && last.family == family
-            && last.paragraph.contains(&start)
-        {
-            return last.face;
+        use unicode_segmentation::UnicodeSegmentation as _;
+
+        if !self.paragraph.contains(&start) {
+            self.faces.clear();
+            self.paragraph = if job.break_on_newline {
+                let begin = job.text[..start].rfind('\n').map_or(0, |i| i + 1);
+                let end = job.text[start..]
+                    .find('\n')
+                    .map_or(job.text.len(), |i| start + i);
+                begin..end
+            } else {
+                0..job.text.len()
+            };
         }
-        let paragraph = if job.break_on_newline {
-            let begin = job.text[..start].rfind('\n').map_or(0, |i| i + 1);
-            let end = job.text[start..]
-                .find('\n')
-                .map_or(job.text.len(), |i| start + i);
-            begin..end
-        } else {
-            0..job.text.len()
-        };
-        let chars = job.text[paragraph.clone()]
-            .chars()
-            .filter(|c| is_han_or_kana_text(*c));
-        let face = fonts.resolve_shared_face(family, &chars);
-        *last = Some(Self {
-            paragraph,
-            family,
-            face,
-        });
+        if let Some((_, face)) = self.faces.iter().find(|(key, _)| *key == family) {
+            return *face;
+        }
+        let clusters: Vec<&str> = job.text[self.paragraph.clone()]
+            .graphemes(true)
+            .filter(|cluster| starts_with_han_or_kana(cluster))
+            .collect();
+        let face = fonts.resolve_shared_face(family, &clusters);
+        self.faces.push((family, face));
         face
     }
+}
+
+fn starts_with_han_or_kana(cluster: &str) -> bool {
+    cluster.chars().next().is_some_and(is_han_or_kana_text)
 }
 
 /// Produced by [`segment_into_runs`] for text shaping.
@@ -573,7 +577,7 @@ fn emit_continuation_glyphs(
 }
 
 // Ignores the Y coordinate.
-#[expect(clippy::too_many_arguments)] // SolidCraft: `han_face`
+#[expect(clippy::too_many_arguments)] // SolidCraft: `han_faces`
 fn layout_section(
     fonts: &mut FontsImpl,
     shape_buffer: &mut harfrust::Buffer,
@@ -581,7 +585,7 @@ fn layout_section(
     job: &LayoutJob,
     section_index: u32,
     section: &LayoutSection,
-    han_face: &mut Option<HanFace>,
+    han_faces: &mut HanFaces,
     out_paragraphs: &mut Vec<Paragraph>,
 ) {
     let LayoutSection {
@@ -643,7 +647,7 @@ fn layout_section(
         }
 
         let shared_face = if segment.chars().any(is_han_or_kana_text) {
-            HanFace::find(han_face, fonts, job, family, segment_start)
+            han_faces.find(fonts, job, family, segment_start)
         } else {
             None
         };
@@ -1637,7 +1641,7 @@ impl RowBreakCandidates {
 /// This is acceptable for scripts with similar shaping rules, but would
 /// need script-aware splitting once RTL/bidi support is added.
 ///
-/// `SolidCraft`: `han_face`, if any, draws the Chinese and Japanese text (see [`HanFace`]).
+/// `SolidCraft`: `han_face`, if any, draws the Chinese and Japanese text (see [`HanFaces`]).
 ///
 /// Results are appended to `out` (which is cleared first) to allow
 /// the caller to reuse the allocation across calls.
@@ -1671,9 +1675,12 @@ fn segment_into_runs(
             continue;
         }
 
-        let font_key = han_face
-            .filter(|_| grapheme_str.chars().next().is_some_and(is_han_or_kana_text))
-            .unwrap_or_else(|| fonts.resolve_cluster_face(ctx.family, grapheme_str));
+        let font_key = match han_face {
+            Some(shared) if starts_with_han_or_kana(grapheme_str) => {
+                fonts.resolve_cluster_with_shared_face(ctx.family, grapheme_str, shared)
+            }
+            _ => fonts.resolve_cluster_face(ctx.family, grapheme_str),
+        };
 
         if fonts.face(font_key).is_none() {
             // The family has no font at all, so there is nothing to shape with.

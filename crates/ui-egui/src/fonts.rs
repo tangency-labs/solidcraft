@@ -1809,13 +1809,13 @@ mod tests {
         install(&ctx, fonts);
         ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
 
-        let format = egui::TextFormat::simple(FontId::proportional(14.0), egui::Color32::WHITE);
         // The ascent each Chinese or Japanese character's face has, line by line.
         let ascents = |parts: &[&str]| -> Vec<Vec<f32>> {
             let mut job = egui::text::LayoutJob::default();
-            for part in parts {
-                job.append(part, 0.0, format.clone());
+            for (part, color) in parts.iter().zip([egui::Color32::WHITE, egui::Color32::RED]) {
+                job.append(part, 0.0, egui::TextFormat::simple(FontId::proportional(14.0), color));
             }
+            assert_eq!(job.sections.len(), parts.len(), "each part is a section of its own");
             let galley = ctx.fonts_mut(|f| f.layout_job(job));
             let of_row = |row: &egui::epaint::text::PlacedRow| {
                 row.row.glyphs.iter().filter(|g| has_cjk(&g.chr.to_string())).map(|g| g.font_face_ascent).collect()
@@ -1830,6 +1830,10 @@ mod tests {
         assert_eq!(ascents(&["Body 中文文本", "测试 1"]), [vec![chinese; 6]], "a highlight splits the name");
         assert_eq!(ascents(&["部品テスト"]), [vec![japanese; 5]], "Japanese keeps its own face");
         assert_eq!(ascents(&["部品\n中文测试"]), [vec![japanese; 2], vec![chinese; 4]], "each line picks its own");
+        assert_eq!(ascents(&["中文ｱ测试"]), [vec![chinese; 5]], "half-width katakana joins in");
+        // The Chinese face has no combining accent, so the accented character keeps the Japanese one.
+        assert_eq!(ascents(&["中\u{301}测"])[0].first(), Some(&japanese), "the accent is kept");
+        assert_eq!(ascents(&["中\u{301}测"])[0].last(), Some(&chinese));
     }
 }
 

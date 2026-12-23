@@ -638,13 +638,28 @@ impl FontsImpl {
         self.families[family.0].resolve_cluster(&mut self.faces, &mut self.font_providers, cluster)
     }
 
-    /// `SolidCraft`: the first face of `family` that has every one of `chars`, if any.
+    /// `SolidCraft`: see [`Family::resolve_shared`].
     pub fn resolve_shared_face(
         &mut self,
         family: FamilyKey,
-        chars: &(impl Iterator<Item = char> + Clone),
+        clusters: &[&str],
     ) -> Option<FontFaceKey> {
-        self.families[family.0].resolve_shared(&mut self.faces, &mut self.font_providers, chars)
+        self.families[family.0].resolve_shared(&mut self.faces, &mut self.font_providers, clusters)
+    }
+
+    /// `SolidCraft`: see [`Family::resolve_cluster_with_shared`].
+    pub fn resolve_cluster_with_shared_face(
+        &mut self,
+        family: FamilyKey,
+        cluster: &str,
+        shared: FontFaceKey,
+    ) -> FontFaceKey {
+        self.families[family.0].resolve_cluster_with_shared(
+            &mut self.faces,
+            &mut self.font_providers,
+            cluster,
+            shared,
+        )
     }
 
     /// Resolve `c` to its (face, [`GlyphInfo`]) at the given face's location.
