@@ -191,6 +191,11 @@ pub enum Error {
     FaceClosesToPoint {
         /// The vertex's point, where the kernel's session notes it.
         at: Option<[f64; 3]>,
+        /// Where that face lies between two walls that touch along a line through the vertex
+        /// (a rib's end face tangent to a boss), the widest the face gets beside the blend: the
+        /// walls pinch it to nothing at the line, so no size fits, and the remedy is in the
+        /// model (make the walls overlap, or part them).
+        walls_gap: Option<f64>,
     },
     /// A dome the kernel refuses, and why (a non-planar face, holes, a non-star outline, a
     /// height not positive and finite, a spherical dome on a face that is not a circle, a
@@ -1988,7 +1993,19 @@ impl std::fmt::Display for Error {
                 }
                 Ok(())
             }
-            Error::FaceClosesToPoint { at } => {
+            Error::FaceClosesToPoint { at, walls_gap } => {
+                if let Some(gap) = walls_gap {
+                    write!(f, "the walls on either side of a face beside the blend's edge touch only along a line")?;
+                    if let Some([x, y, z]) = at {
+                        write!(f, " through ({x:.3}, {y:.3}, {z:.3})")?;
+                    }
+                    return write!(
+                        f,
+                        ", so that face narrows to a point there (it is at most {} wide beside the edge) and no blend of any size fits there; \
+                         make the walls overlap there, or move them apart by more than twice the blend's size",
+                        Length(*gap)
+                    );
+                }
                 write!(f, "a face beside the blend's edge narrows to a point")?;
                 if let Some([x, y, z]) = at {
                     write!(f, " at ({x:.3}, {y:.3}, {z:.3})")?;
@@ -3444,7 +3461,20 @@ mod remedy_tests {
                 },
                 UNSUPPORTED,
             ),
-            (Error::FaceClosesToPoint { at: Some(p) }, None),
+            (
+                Error::FaceClosesToPoint {
+                    at: Some(p),
+                    walls_gap: None,
+                },
+                None,
+            ),
+            (
+                Error::FaceClosesToPoint {
+                    at: Some(p),
+                    walls_gap: Some(0.15),
+                },
+                None,
+            ),
             (Error::Dome(DomeRefusal::ReverseNotSupported), UNSUPPORTED),
             (Error::Dome(DomeRefusal::NotStar), None),
             (
