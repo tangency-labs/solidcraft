@@ -92,7 +92,7 @@ fn a_chamfer_0_70_0_filled_a_bore_with_says_so_when_opened() {
 /// behind the wall's plane.
 #[test]
 fn both_edges_of_a_low_step_are_rounded_where_the_rounds_meet() {
-    for (w, h, r) in [(1.742, 7.558, 4.355), (2.409, 6.598, 4.818)] {
+    for (w, h, r) in [(1.742_f64, 7.558_f64, 4.355_f64), (2.409, 6.598, 4.818)] {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 20, "height": 10, "body_name": "A"}));
         run(&mut s, "solid.box", json!({"corner": [0, w, 10], "length": 30, "width": 20.0 - w, "height": h, "operation": "join", "targets": ["A"]}));
