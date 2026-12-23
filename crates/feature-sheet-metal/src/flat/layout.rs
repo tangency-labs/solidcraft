@@ -1449,7 +1449,7 @@ fn add_zone(
         let origins = out.panels.get(panel).and_then(Option::as_ref).and_then(|flat| flat.origins.first()).map(Vec::as_slice).unwrap_or_default();
         let overhang = |u: f64, out_dir: f64, slot_depth: f64| {
             let inner = line - sign * (slot_depth + 2.0 * EDGE_TOL);
-            Overhang::of(region, origins, region_place, frame, (inner, line + depth), u, out_dir)
+            Overhang::of(region, origins, region_place, frame, (inner, line + depth), line, u, out_dir)
         };
         let supported = |r: &Relief, u: f64, out_dir: f64| {
             let (w, slot_depth) = match *r {
@@ -2427,7 +2427,7 @@ fn gap_span(a: &Zone, b: &Zone, c: Vec2, r: f64) -> Option<[f64; 2]> {
 struct Overhang {
     /// It is a strip with an end of its own: an edge runs across it with both ends in the band, as
     /// beside a cut-out next to the bend (#37295). A corner that widens towards the bend has none:
-    /// its side runs on into the panel.
+    /// its side runs on into the panel, or starts at the bend's end on the tangent line.
     strip: bool,
     /// An edge that a rip gave the panel bounds it towards the panel: a corner closed against
     /// another flange. Such a corner is no strip, whatever its edges further out are (a flange set
@@ -2437,8 +2437,9 @@ struct Overhang {
 
 impl Overhang {
     /// Of `region` (its outer loop's edges from `origins`) past `u` the way of `out_dir`, between
-    /// the two lines `band` across the bend, the one on the panel's side first.
-    fn of(region: &Region2, origins: &[EdgeFrom], place: &Rigid2, frame: &JointFrame, band: (f64, f64), u: f64, out_dir: f64) -> Self {
+    /// the two lines `band` across the bend, the one on the panel's side first; `line` is the
+    /// panel's tangent line.
+    fn of(region: &Region2, origins: &[EdgeFrom], place: &Rigid2, frame: &JointFrame, band: (f64, f64), line: f64, u: f64, out_dir: f64) -> Self {
         let depth = (band.0 - band.1).abs();
         // How far into the band a place across the bend lies, from the line away from the panel.
         let inward = |v: f64| (v - band.1) * (band.0 - band.1).signum();
@@ -2454,7 +2455,9 @@ impl Overhang {
             if !(past(ua) || past(ub)) || da.max(db) < -EDGE_TOL || da.min(db) > depth + EDGE_TOL {
                 continue;
             }
-            ends |= (da - db).abs() > EDGE_TOL && within(da) && within(db);
+            let (inner, inner_u) = if da > db { (da, ua) } else { (db, ub) };
+            let from_the_end = inner > inward(line) - EDGE_TOL && !past(inner_u);
+            ends |= (da - db).abs() > EDGE_TOL && within(da) && within(db) && !from_the_end;
             let reach = if matches!(origins.get(k), Some(EdgeFrom::Rip(_))) { &mut rip } else { &mut own };
             *reach = reach.max(da.max(db).min(depth));
         }

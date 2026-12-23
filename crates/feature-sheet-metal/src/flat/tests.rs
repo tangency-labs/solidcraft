@@ -1890,4 +1890,10 @@ fn a_strip_beside_a_cut_out_stays_past_a_bends_end() {
         let reaches = dev.trims.iter().filter(|t| t.panel == 0).flat_map(|t| &t.region.outer.segs).map(|s| s.start().x).fold(0.0, f64::max);
         assert!((reaches - 102.0).abs() < 1e-9, "{what}: nothing is taken past the 2 mm slot: {reaches}");
     }
+    // A corner that starts at the bend's end on its tangent line (y = 3) and widens towards the bend,
+    // the panel stepping back past it: no strip, but cut away whole (#34871).
+    let corner = build(&past(&[(105.0, 0.0), (100.0, 3.0), (102.0, 3.0), (102.0, 40.0)]));
+    assert_eq!(corner.trimmed_corners, [(0, 0, 100.0)]);
+    let reaches = corner.trims.iter().filter(|t| t.panel == 0).flat_map(|t| &t.region.outer.segs).map(|s| s.start().x).fold(0.0, f64::max);
+    assert!(reaches > 105.0, "the corner goes with the band: {reaches}");
 }
