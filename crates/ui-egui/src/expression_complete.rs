@@ -451,6 +451,8 @@ mod tests {
         id: egui::Id,
         accepted: bool,
         leaked: Vec<Key>,
+        /// A box of words, as sketch Text's: [`complete_text`].
+        words: bool,
     }
 
     impl Editor {
@@ -463,7 +465,7 @@ mod tests {
             params_dialog::publish(&mut app, &ctx);
             let id = egui::Id::unique("completion_test_editor");
             ctx.memory_mut(|m| m.request_focus(id));
-            let mut editor = Self { ctx, app, text: text.into(), id, accepted: false, leaked: Vec::new() };
+            let mut editor = Self { ctx, app, text: text.into(), id, accepted: false, leaked: Vec::new(), words: false };
             editor.frame(Vec::new());
             let mut state = egui::TextEdit::load_state(&editor.ctx, id).unwrap();
             state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(text.chars().count()))));
@@ -486,6 +488,7 @@ mod tests {
                     params_dialog::publish(&mut self.app, ui.ctx());
                     egui::CentralPanel::default().show(ui, |ui| {
                         let response = ui.add(egui::TextEdit::singleline(&mut self.text).id(self.id));
+                        let complete = if self.words { complete_text } else { complete };
                         self.accepted = complete(ui, &response, &mut self.text);
                         for key in [Key::ArrowUp, Key::ArrowDown, Key::Enter, Key::Tab, Key::Escape] {
                             if ui.input(|i| {
@@ -996,6 +999,15 @@ mod tests {
             assert_eq!((e.text.as_str(), e.accepted), (want, true), "{text:?} at {caret}");
             assert_eq!(e.cursor(), want.find(pick).unwrap() + pick.len(), "{text:?} at {caret}");
         }
+        // Sketch Text's expression keeps its `=` too, and with it follows the parameter.
+        let (mut e, row) = open("=5 mm", 3, "width");
+        e.words = true;
+        for _ in 0..row {
+            e.key(Key::ArrowDown);
+        }
+        e.key(Key::Enter);
+        assert_eq!((e.text.as_str(), e.accepted), ("=width", true));
+
         let (mut e, row) = open("5 mm", 2, "width");
         e.frame(Vec::new());
         let pos = e.ctx.data(|d| d.get_temp::<Popup>(popup_id())).unwrap().rows[row].center();
