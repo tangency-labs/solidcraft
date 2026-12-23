@@ -1,7 +1,73 @@
 //! Points on a cylinder's wall, and the frame it was built on, on `[x, y, z]` points.
 
 use crate::det::DetMath;
-use crate::vector::{add, cross, dot, length_squared, scaled, sub};
+use crate::vector::{add, cross, dot, length_and_unit, length_squared, scaled, sub, unit};
+
+/// Enclose distances from the line `origin + t axis` over an axis-aligned box.
+/// Every operation rounds outward. Component dependencies may widen the enclosure,
+/// especially for tilted axes; it is a bound, not a closest-point solve.
+/// Invalid inputs, a zero axis, and arithmetic overflow return `None`.
+#[must_use]
+pub fn box_axis_distances(
+    origin: [f64; 3],
+    axis: [f64; 3],
+    lo: [f64; 3],
+    hi: [f64; 3],
+) -> Option<crate::interval::Interval> {
+    use crate::interval::Interval as I;
+    let mut v = [I::ZERO; 3];
+    for (((out, low), high), o) in v.iter_mut().zip(lo).zip(hi).zip(origin) {
+        if !low.is_finite() || !high.is_finite() || low > high || !o.is_finite() {
+            return None;
+        }
+        *out = I { lo: low, hi: high }.sub(I::point(o));
+    }
+    if axis.iter().any(|a| !a.is_finite()) {
+        return None;
+    }
+    let [x, y, z] = v;
+    let [a, b, c] = axis.map(I::point);
+    let cross = [
+        y.mul(c).sub(z.mul(b)),
+        z.mul(a).sub(x.mul(c)),
+        x.mul(b).sub(y.mul(a)),
+    ];
+    let norm = |v: [I; 3]| {
+        let sum = v.into_iter().fold(I::ZERO, |sum, x| sum.add(x.square()));
+        I {
+            lo: sum.lo.max(0.0),
+            hi: sum.hi,
+        }
+        .sqrt()
+    };
+    let denominator = norm([a, b, c]);
+    if denominator.lo <= 0.0 {
+        return None;
+    }
+    let distance = norm(cross).div(denominator);
+    distance.is_finite().then_some(distance)
+}
+
+/// The range of distances from the line `origin + t axis` that a face round it keeps within.
+#[derive(Clone, Copy, Debug)]
+pub struct RadiusBand {
+    /// A point of the line.
+    pub origin: [f64; 3],
+    /// The line's direction, of any length but zero.
+    pub axis: [f64; 3],
+    /// The distances, rounded outward.
+    pub range: crate::interval::Interval,
+}
+
+impl RadiusBand {
+    /// Prove that a box lies wholly inside or wholly outside the range. Only a strict separation
+    /// from the outward-rounded distances proves it; an uncertain input never does.
+    #[must_use]
+    pub fn excludes_box(&self, lo: [f64; 3], hi: [f64; 3]) -> bool {
+        box_axis_distances(self.origin, self.axis, lo, hi)
+            .is_some_and(|d| d.hi < self.range.lo || d.lo > self.range.hi)
+    }
+}
 
 /// A point of the generator in the unit radial direction `way`, and the normal of the plane
 /// through that generator and the cylinder axis. `axis` and `way` are in the same frame.
@@ -42,6 +108,29 @@ pub fn wall_point(
         add(axis_point, scaled(axis, along_on)),
         scaled(radial, radius / r_len),
     ))
+}
+
+/// The point of the circle of `radius` round `axis` (any length) about `centre` that lies
+/// farthest along `along` (any length): the centre moved by `radius` along `along`'s part square
+/// to the axis. A drawing's dimension to the outermost point of a round edge ends there. `None`
+/// when `along` runs along the axis, so every point of the circle is as far along it, or when a
+/// direction has no length, the radius isn't over 0 or a number isn't finite.
+#[must_use]
+pub fn circle_extreme(
+    centre: [f64; 3],
+    axis: [f64; 3],
+    radius: f64,
+    along: [f64; 3],
+) -> Option<[f64; 3]> {
+    let finite = centre.iter().all(|c| c.is_finite()) && radius.is_finite();
+    let (_, axis) = length_and_unit(axis)?;
+    let (_, along) = length_and_unit(along)?;
+    if !(finite && radius > 0.0) {
+        return None;
+    }
+    let square = sub(along, scaled(axis, dot(along, axis)));
+    let way = unit(square)?;
+    Some(add(centre, scaled(way, radius)))
 }
 
 /// The vector from `point` square towards the line through `origin` along unit `axis`.
@@ -161,7 +250,6 @@ pub fn hull_round_axis(
     tangent: [f64; 3],
     near: f64,
 ) -> Option<[f64; 4]> {
-    let tau = std::f64::consts::TAU;
     if points.is_empty() || !near.is_finite() {
         return None;
     }
@@ -179,18 +267,156 @@ pub fn hull_round_axis(
         if !(len > 0.0 && len.is_finite() && h.is_finite()) {
             return None;
         }
-        let a = dot(off, tangent).det_atan2(dot(off, radial)) - near;
-        let a = near + (a - tau * (a / tau).round());
+        let a = angle_near(off, radial, tangent, near);
         b = [b[0].min(a), b[1].max(a), b[2].min(h), b[3].max(h)];
     }
     (b[1] - b[0] < std::f64::consts::PI && b.iter().all(|v| v.is_finite())).then_some(b)
 }
 
+/// The angle of `off` (square to the axis) from the unit `radial` towards the unit `tangent`, on
+/// the turn about the angle `near`: within a half turn of it.
+fn angle_near(off: [f64; 3], radial: [f64; 3], tangent: [f64; 3], near: f64) -> f64 {
+    let tau = std::f64::consts::TAU;
+    let a = dot(off, tangent).det_atan2(dot(off, radial)) - near;
+    near + (a - tau * (a / tau).round())
+}
+
+/// Where the three corners `points` of a triangle on the wall round the unit `axis` through
+/// `axis_point` lie on a schematic helical hatch: the height along the axis past `start` in
+/// units of `spacing`, less `turns` times the part of a turn round the axis (the angle from the
+/// unit `radial`, square to the axis, towards `axis × radial`, over 2π). The points where this is
+/// one whole number make one stroke, a helix rising `turns × spacing` a turn: right-handed for a
+/// positive `turns`, left-handed for a negative one, whichever way `axis` points. The corners'
+/// angles are taken on the turn about the first corner's, so a triangle across the seam at the
+/// half turn keeps its phases together; with a whole number of `turns`, a stroke leaving one
+/// triangle across the seam goes on into the next. `None` when a corner is on the axis or a
+/// number is not finite.
+#[must_use]
+pub fn helix_phases(
+    points: [[f64; 3]; 3],
+    axis_point: [f64; 3],
+    axis: [f64; 3],
+    radial: [f64; 3],
+    start: f64,
+    spacing: f64,
+    turns: f64,
+) -> Option<[f64; 3]> {
+    // These two can be infinite and still give finite phases, so the check on the phase below
+    // would miss them.
+    if !spacing.is_finite() || !radial.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let tangent = cross(axis, radial);
+    let mut near = 0.0;
+    let mut phases = [0.0; 3];
+    for (k, p) in points.into_iter().enumerate() {
+        let v = sub(p, axis_point);
+        let h = dot(v, axis);
+        let off = sub(v, scaled(axis, h));
+        // On the axis (or not a number): no angle.
+        let across = length_squared(off);
+        if across.is_nan() || across <= 0.0 {
+            return None;
+        }
+        let a = angle_near(off, radial, tangent, near);
+        if k == 0 {
+            near = a;
+        }
+        let phase = (h - start) / spacing - turns * a / std::f64::consts::TAU;
+        if !phase.is_finite() {
+            return None;
+        }
+        if let Some(slot) = phases.get_mut(k) {
+            *slot = phase;
+        }
+    }
+    Some(phases)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vector::length;
 
     const Z: [f64; 3] = [0.0, 0.0, 1.0];
+
+    fn band(axis: [f64; 3], lo: f64, hi: f64) -> RadiusBand {
+        RadiusBand {
+            origin: [0.0; 3],
+            axis,
+            range: crate::interval::Interval { lo, hi },
+        }
+    }
+
+    #[test]
+    fn radius_band_boxes_straddling_inside_and_outside() {
+        // About z, [3,4] x [0,0] has radial range [3,4].
+        let d = box_axis_distances([0.0; 3], Z, [3.0, 0.0, -8.0], [4.0, 0.0, 9.0]).unwrap();
+        assert!(d.lo <= 3.0 && d.lo > 2.9999999999999);
+        assert!(d.hi >= 4.0 && d.hi < 4.0000000000001);
+        for (lo, hi, rejected) in [
+            ([3.0, 0.0, -8.0], [4.0, 0.0, 9.0], false),
+            ([-1.0; 3], [1.0; 3], true), // maximum sqrt(2), inside radius 3.5
+            ([5.0, 0.0, 0.0], [6.0, 1.0, 1.0], true),
+        ] {
+            assert_eq!(band(Z, 3.4, 3.6).excludes_box(lo, hi), rejected);
+        }
+        // Equality at either edge of the tolerance band must survive.
+        for x in [3.0, 4.0] {
+            assert!(!band(Z, 3.0, 4.0).excludes_box([x, 0.0, 0.0], [x, 0.0, 0.0]));
+        }
+    }
+
+    #[test]
+    fn tilted_axis_box_distance_encloses_hand_derived_range() {
+        // The line (t,t,0); points (x,0,0), 2 <= x <= 4, have distance x/sqrt(2).
+        let d = box_axis_distances([0.0; 3], [1.0, 1.0, 0.0], [2.0, 0.0, 0.0], [4.0, 0.0, 0.0])
+            .unwrap();
+        assert!(d.lo <= 2.0_f64.sqrt() && d.lo > 2.0_f64.sqrt() - 1e-12);
+        assert!(d.hi >= 8.0_f64.sqrt() && d.hi < 8.0_f64.sqrt() + 1e-12);
+        assert!(band([1.0, 1.0, 0.0], 3.9, 4.1).excludes_box([2.0, 0.0, 0.0], [4.0, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn radius_band_uncertain_inputs_never_reject() {
+        for axis in [[0.0; 3], [f64::NAN; 3], [f64::MAX; 3]] {
+            assert!(!band(axis, 3.9, 4.1).excludes_box([0.0; 3], [1.0; 3]));
+        }
+    }
+
+    #[test]
+    fn a_circles_extreme_is_its_radius_out_along_the_direction_square_to_its_axis() {
+        // A circle of radius 50 round z about (10, 0, 5) reaches x = 60 and x = -40.
+        let centre = [10.0, 0.0, 5.0];
+        assert_eq!(
+            circle_extreme(centre, Z, 50.0, [1.0, 0.0, 0.0]),
+            Some([60.0, 0.0, 5.0])
+        );
+        assert_eq!(
+            circle_extreme(centre, Z, 50.0, [-3.0, 0.0, 0.0]),
+            Some([-40.0, 0.0, 5.0])
+        );
+        // A direction tilted out of the circle's plane keeps only its part in that plane.
+        let tilted = circle_extreme(centre, [0.0, 0.0, 2.0], 50.0, [0.0, 1.0, 1.0]);
+        let off = tilted.map(|p| length(sub(p, [10.0, 50.0, 5.0])));
+        assert!(off.is_some_and(|d| d < 1e-12), "{tilted:?}");
+        // Along the axis every point is as far; no length, no radius or not finite: none.
+        assert_eq!(circle_extreme(centre, Z, 50.0, Z), None);
+        assert_eq!(circle_extreme(centre, Z, 50.0, [0.0; 3]), None);
+        assert_eq!(
+            circle_extreme(centre, [0.0; 3], 50.0, [1.0, 0.0, 0.0]),
+            None
+        );
+        assert_eq!(circle_extreme(centre, Z, 0.0, [1.0, 0.0, 0.0]), None);
+        assert_eq!(
+            circle_extreme([f64::NAN, 0.0, 0.0], Z, 50.0, [1.0, 0.0, 0.0]),
+            None
+        );
+        assert_eq!(
+            circle_extreme(centre, Z, f64::INFINITY, [1.0, 0.0, 0.0]),
+            None
+        );
+    }
 
     #[test]
     fn a_point_beside_the_wall_lands_on_it_and_a_rim_pick_moves_in() {
@@ -345,5 +571,75 @@ mod tests {
         assert!(hull_round_axis(&[], o, Z, x, y, 0.0).is_none());
         assert!(hull_round_axis(&[[f64::NAN, 1.0, 0.0]], o, Z, x, y, 0.0).is_none());
         assert!(hull_round_axis(&pts, o, Z, x, y, f64::INFINITY).is_none());
+    }
+
+    #[test]
+    fn helix_phases_rise_with_the_turn_for_a_right_hand_and_stay_together_across_the_seam() {
+        let tau = std::f64::consts::TAU;
+        let (x, o) = ([1.0, 0.0, 0.0], [0.0; 3]);
+        let at = |turn: f64, h: f64| {
+            [
+                2.0 * (tau * turn).det_cos(),
+                2.0 * (tau * turn).det_sin(),
+                h,
+            ]
+        };
+        // radius 2 round z, from height 1 in steps of 0.5: a quarter turn anticlockwise seen
+        // from +z takes a quarter of `turns` off the phase, so the stroke through a point rises
+        // there for a right hand (3) and falls for a left hand (-3); a step up adds 2
+        for turns in [3.0, -3.0] {
+            let got = helix_phases(
+                [at(0.0, 1.0), at(0.25, 1.0), at(0.0, 2.0)],
+                o,
+                Z,
+                x,
+                1.0,
+                0.5,
+                turns,
+            )
+            .unwrap();
+            let want = [0.0, -turns / 4.0, 2.0];
+            assert!(
+                got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-12),
+                "{turns}: {got:?}"
+            );
+        }
+        // the hand does not depend on which way the axis points: about -z, heights measured
+        // down from -1, every phase is the negative of the one about +z, so the strokes (whole
+        // numbers) are the same helices
+        let pts = [at(0.1, 1.3), at(0.35, 1.1), at(-0.2, 2.4)];
+        let up = helix_phases(pts, o, Z, x, 1.0, 0.5, 3.0).unwrap();
+        let down = helix_phases(pts, o, [0.0, 0.0, -1.0], x, -1.0, 0.5, 3.0).unwrap();
+        assert!(
+            up.iter().zip(down).all(|(u, d)| (u + d).abs() < 1e-12),
+            "{up:?} {down:?}"
+        );
+        // a triangle across the half turn: the corners keep together, not a whole turn apart
+        let seam = helix_phases(
+            [at(0.49, 1.0), at(0.51, 1.0), at(0.5, 1.5)],
+            o,
+            Z,
+            x,
+            1.0,
+            0.5,
+            1.0,
+        )
+        .unwrap();
+        assert!(
+            (seam[1] - seam[0] + 0.02).abs() < 1e-9 && (seam[2] - seam[0] - 0.99).abs() < 1e-9,
+            "{seam:?}"
+        );
+        // a corner on the axis or a number not finite: none
+        assert!(helix_phases([o, at(0.0, 1.0), at(0.1, 1.0)], o, Z, x, 0.0, 1.0, 1.0).is_none());
+        let nan = [at(0.0, f64::NAN), at(0.0, 1.0), at(0.1, 1.0)];
+        assert!(helix_phases(nan, o, Z, x, 0.0, 1.0, 1.0).is_none());
+        let flat = [at(0.0, 1.0), at(0.0, 1.0), at(0.1, 1.0)];
+        assert!(helix_phases(flat, o, Z, x, 0.0, 0.0, 1.0).is_none());
+        // nor for an infinite spacing or direction, though the phases would come out finite
+        let inf = f64::INFINITY;
+        assert!(helix_phases(pts, o, Z, x, 0.0, inf, 1.0).is_none());
+        assert!(helix_phases(pts, o, Z, x, 0.0, -inf, 1.0).is_none());
+        let (tilted, off) = ([0.6, 0.48, 0.64], [[-2.0; 3]; 3]);
+        assert!(helix_phases(off, o, tilted, [inf, 0.0, 0.0], 0.0, 1.0, 1.0).is_none());
     }
 }

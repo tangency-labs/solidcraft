@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use solidcore::eval::plan::EvalSurface;
+use solidcore::eval::plan::{EvalCurve, EvalSurface};
 use solidcore_ops::boolean::boolean;
 use solidcore_ops::{BooleanOp, make_box, make_cylinder, make_sphere, make_torus};
 use solidcore_record::Vec3 as P;
@@ -101,6 +101,225 @@ fn a_sphere_on_the_mesh_path_keeps_its_angle_at_its_poles() {
     let stats = shaped_in_3d(&b, 20.0 * 3f64.sqrt(), "sphere");
     // Each pole is its cap's fan: nothing left short there.
     assert!(stats.unshaped.is_empty(), "{:?}", stats.unshaped);
+}
+
+/// The mesh of a body whose curved faces are parts of balls round `centre`, at chord `tol`: how
+/// many triangles. Closed, nothing folded, every curved face's facets at 25 degrees or more in 3D
+/// and nowhere farther off their ball than the chord: the farthest point of a flat facet inside a ball is the one nearest
+/// the centre, measured in closed form.
+fn balls_within_their_chord(b: &brep::Brep, centre: [f64; 3], size: f64, tol: f64, what: &str) -> usize {
+    let (plan, stats) = meshed(b, &MeshSpec::chord(tol), size, None);
+    assert!(stats.unmeshed.is_empty(), "{what}: {:?}", stats.unmeshed);
+    let (m, refused) = plan.evaluate();
+    assert!(refused.is_empty(), "{what}: {refused:?}");
+    assert_nothing_folds(&m, what);
+    let (w, refused) = plan.welded().unwrap();
+    assert!(refused.is_empty(), "{what}: {refused:?}");
+    assert_closed(&w, what);
+    let (mut count, mut under, mut deepest) = (0, 0, 0.0f64);
+    for (t, f) in m.triangles.iter().zip(&m.tri_face) {
+        if matches!(plan.surfaces[*f as usize], EvalSurface::Plane { .. }) {
+            continue;
+        }
+        count += 1;
+        let ps = corners(&m, t);
+        under += usize::from(smallest_angle(ps) < 25.0 - 1e-6);
+        let [a, b, c] = ps.map(|p| [p.x - centre[0], p.y - centre[1], p.z - centre[2]]);
+        let radius = length(a);
+        // The facet's point nearest the centre: the foot of the perpendicular where that is inside
+        // the facet, else on one of its sides.
+        let n = cross([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
+        let foot = n.map(|x| x * dot(n, a) / dot(n, n));
+        let inside = [(a, b), (b, c), (c, a)].iter().all(|(p, q)| {
+            dot(cross([q[0] - p[0], q[1] - p[1], q[2] - p[2]], [foot[0] - p[0], foot[1] - p[1], foot[2] - p[2]]), n) >= 0.0
+        });
+        let nearest = if inside {
+            length(foot)
+        } else {
+            [(a, b), (b, c), (c, a)]
+                .iter()
+                .map(|(p, q)| {
+                    let d = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+                    let t = (-dot(*p, d) / dot(d, d)).clamp(0.0, 1.0);
+                    length([p[0] + d[0] * t, p[1] + d[1] * t, p[2] + d[2] * t])
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        deepest = deepest.max(radius - nearest);
+    }
+    eprintln!("{what}: {count} curved triangles, {under} under 25 degrees, {} of the chord deep, unshaped {:?}", deepest / tol, stats.unshaped);
+    assert!(under == 0, "{what}: {under} of {count} facets under 25 degrees; unshaped {:?}", stats.unshaped);
+    assert!(deepest <= tol * (1.0 + 1e-6), "{what}: a facet {deepest} off a chord of {tol}");
+    count
+}
+
+/// A whole ball takes about as many triangles as its chord needs (it took four times as many, and
+/// its face was planned a dozen times over): equilateral ones whose middles sag the chord are
+/// `sqrt(6 r tol)` a side, 4 pi r² / (sqrt(3) / 4 · 6 r tol) of them.
+#[test]
+fn a_ball_takes_the_triangles_its_chord_needs() {
+    for (r, at) in [(12.5, [0.0; 3]), (0.4, [3.0, -2.0, 7.0]), (900.0, [-5e3, 20.0, 1e3])] {
+        let b = record(&make_sphere(at, r).expect("sphere"));
+        let size = 2.0 * r * 3f64.sqrt();
+        for q in [1e-3, 2e-4, 5e-5] {
+            let tol = size * q;
+            let count = balls_within_their_chord(&b, at, size, tol, &format!("a ball of {r} at {q:e}"));
+            let least = 16.0 * std::f64::consts::PI * r / (6.0 * 3f64.sqrt() * tol);
+            assert!((count as f64) < 1.7 * least, "{count} triangles where {least} would do");
+        }
+    }
+}
+
+/// A ball inside a ball, balls cut by planes (through the poles, across them, clear of them, a
+/// corner of one) and a plate with a ball's dimple: the faces' boundaries are not all seams.
+#[test]
+fn parts_of_a_ball_keep_their_chord_and_angle() {
+    let ball = |r: f64| make_sphere([0.0; 3], r).expect("ball");
+    let cut = |r: f64, from: [f64; 3], by: [f64; 3], op: BooleanOp| {
+        record(&boolean(ball(r), make_box(from, by).expect("box"), op).expect("cut").expect("a body"))
+    };
+    let hollow = record(&boolean(ball(12.5), ball(10.0), BooleanOp::Subtract).expect("cut").expect("a body"));
+    let parts = [
+        ("a hollow ball", hollow),
+        ("half a ball through its poles", cut(12.5, [0.0, -20.0, -20.0], [20.0, 40.0, 40.0], BooleanOp::Intersect)),
+        ("half a ball across its poles", cut(12.5, [-20.0, -20.0, 0.0], [40.0, 40.0, 20.0], BooleanOp::Intersect)),
+        ("an eighth of a ball", cut(12.5, [0.0; 3], [20.0; 3], BooleanOp::Intersect)),
+        ("a ball less a corner", cut(12.5, [1.0, 2.0, 3.0], [20.0; 3], BooleanOp::Subtract)),
+        ("a slice of a ball", cut(12.5, [-20.0, -20.0, 3.0], [40.0, 40.0, 2.0], BooleanOp::Intersect)),
+        ("a thin slice of a ball", cut(12.5, [-20.0, 4.0, -20.0], [40.0, 0.05, 40.0], BooleanOp::Intersect)),
+        ("a dimple", {
+            let plate = make_box([-20.0, -20.0, 11.0], [40.0, 40.0, 5.0]).expect("plate");
+            record(&boolean(plate, ball(12.5), BooleanOp::Subtract).expect("cut").expect("a body"))
+        }),
+    ];
+    for (what, b) in &parts {
+        for q in [2e-4, 5e-5] {
+            let _ = balls_within_their_chord(b, [0.0; 3], 43.3, 43.3 * q, &format!("{what} at {q:e}"));
+        }
+    }
+}
+
+/// A quarter by a quarter turn of a ball of 12.5 as a rational spline of degree 2 by 2, cut into
+/// `n` by `n` pieces that change nothing, with control point `at` then moved `bump` away from the
+/// centre: a ball but for three by three of its pieces.
+fn bumped_ball(n: u32, at: usize, bump: f64) -> EvalSurface {
+    let q = std::f64::consts::FRAC_1_SQRT_2;
+    // The arc from -45 to 45 degrees: homogeneous (cos, sin, weight).
+    let arc = [[q, -q, 1.0], [1.0, 0.0, q], [q, q, 1.0]];
+    let cut = |k: u32| f64::from(k) / f64::from(n);
+    // The control points of the arc on the knots 0 0 0 1/n .. 1 1 1, by its blossom.
+    let fine: Vec<[f64; 3]> = (0..n + 2)
+        .map(|i| {
+            let (s, t) = (cut(i.saturating_sub(1)), cut(i.min(n)));
+            std::array::from_fn(|c| (1.0 - s) * (1.0 - t) * arc[0][c] + ((1.0 - s) * t + s * (1.0 - t)) * arc[1][c] + s * t * arc[2][c])
+        })
+        .collect();
+    let mut ctrl = Vec::new();
+    for (j, [cj, sj, wj]) in fine.iter().enumerate() {
+        for (i, [ci, si, wi]) in fine.iter().enumerate() {
+            let w = wi * wj;
+            let p = [ci * cj / w, si * cj / w, sj * wi / w].map(|x| 12.5 * x);
+            let out = if (i, j) == (at, at) { 1.0 + bump / length(p) } else { 1.0 };
+            ctrl.push([p[0] * out * w, p[1] * out * w, p[2] * out * w, w]);
+        }
+    }
+    let mut knots = vec![0.0; 2];
+    knots.extend((0..=n).map(cut));
+    knots.extend([1.0; 2]);
+    let count = fine.len();
+    EvalSurface::nurbs([2, 2], [knots.clone(), knots], [count, count], ctrl)
+}
+
+/// The triangles of the part of `s` in the box `from` to `to` of its parameters, at chord `tol`: how
+/// many, each one's middle within the chord of the surface by `off`: how far a point lies off it, given
+/// the surface's own point at the middle of the triangle's parameters.
+fn patch_within_its_chord(s: &EvalSurface, from: [f64; 2], to: [f64; 2], tol: f64, off: impl Fn(Vec3, Vec3) -> f64, what: &str) -> usize {
+    let point = |q: [f64; 2]| s.derivs(q[0], q[1]).map(crate::vec::k3).expect("evaluates").0;
+    let corner = [from, [to[0], from[1]], to, [from[0], to[1]]];
+    let nodes: Vec<[f64; 2]> = (0..4)
+        .flat_map(|k| {
+            let (a, b) = (corner[k], corner[(k + 1) % 4]);
+            (0..60).map(|i| f64::from(i) / 60.0).map(move |t| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t])
+        })
+        .collect();
+    let border = seam::Loop { pts: nodes.iter().map(|q| point(*q)).collect(), uv: nodes };
+    let face = poles::Face::new(s.clone(), 0.0);
+    let rules = size::Rules::new(tol, 25.0, None);
+    let (h, speed) = size::face_size(s, &uv::domain(s), &rules);
+    let shape = Shape { min_angle: 25.0, side: None, size_at: None, sides: Sides::Kept, planar: Planar::Shaped, curved: CurvedFaces::Shaped };
+    let mut stats = PlanStats::default();
+    let plan = plan_face(0, "spline", &face, std::slice::from_ref(&border), &[], &rules, (h, speed), 1e-6, &mut stats, Lenient::No, Purpose::Mesh(shape));
+    let Ok(Planned::Face(fp)) = plan else { panic!("{what}: no face") };
+    let mut worst = 0.0f64;
+    for t in &fp.triangles {
+        let q = t.map(|i| fp.uv[i as usize]);
+        let middle = [(q[0][0] + q[1][0] + q[2][0]) / 3.0, (q[0][1] + q[1][1] + q[2][1]) / 3.0];
+        worst = worst.max(off((point(q[0]) + point(q[1]) + point(q[2])) * (1.0 / 3.0), point(middle)));
+    }
+    assert!(worst <= tol * (1.0 + 1e-6), "{what}: a triangle's middle {worst} off the surface");
+    fp.triangles.len()
+}
+
+/// A ball but for a small bump is no ball, wherever the bump is: its triangles are measured from
+/// the surface itself, bump and all. (Told by 25 samples of the whole face, a bump between them was
+/// missed and its triangles, never near the ball, were split to the bound of points: 390,000.)
+#[test]
+fn a_ball_with_a_bump_between_the_samples_is_no_ball() {
+    let (whole, tol) = ([(0.0, 1.0); 2], 0.005);
+    let clean = bumped_ball(40, 0, 0.0);
+    let p = clean.derivs(0.31, 0.77).map(crate::vec::k3).expect("evaluates").0;
+    assert!((p.len() - 12.5).abs() < 1e-12, "the pieces change nothing: {}", p.len());
+    assert!(super::ball_seeds::ball(&clean, whole, tol).is_some(), "a ball in pieces is a ball");
+    for at in 0..42 {
+        for bump in [1.0, -1.0, 1e-3] {
+            assert!(super::ball_seeds::ball(&bumped_ball(40, at, bump), whole, tol).is_none(), "a bump of {bump} at point {at}");
+        }
+    }
+    let bumped = bumped_ball(40, 17, 1.0);
+    // Clear of the bump, a trimmed part of the same surface is a ball still.
+    assert!(super::ball_seeds::ball(&bumped, [(0.6, 0.9), (0.55, 0.95)], tol).is_some());
+    let count = patch_within_its_chord(&bumped, [0.0; 2], [1.0; 2], tol, |p, at| p.dist(at), "a bump");
+    assert!(count < 20_000, "{count} triangles");
+}
+
+/// Half a ball of 12.5 that runs into a straight wall as one turned surface is no ball, however
+/// low the wall and wherever its knots put it. (A wall of 1 mm lay past the last of 25 samples: 526,156
+/// triangles, where the surface needs 21,400.)
+#[test]
+fn a_dome_that_runs_into_a_wall_is_no_ball() {
+    let q = std::f64::consts::FRAC_1_SQRT_2;
+    let tol = 0.005;
+    // The profile in the xz plane: a quarter arc from the pole, then the wall down.
+    let dome = |wall: f64, last: f64, swap: bool| {
+        let ctrl = vec![
+            [0.0, 0.0, 12.5, 1.0],
+            [12.5 * q, 0.0, 12.5 * q, q],
+            [12.5, 0.0, 0.0, 1.0],
+            [12.5, 0.0, -0.5 * wall, 1.0],
+            [12.5, 0.0, -wall, 1.0],
+        ];
+        EvalSurface::Revolved {
+            profile: EvalCurve { degree: 2, knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0 + last, 1.0 + last, 1.0 + last], ctrl },
+            origin: Vec3::ZERO.into(),
+            axis: Vec3::Z.into(),
+            transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+            swap,
+        }
+    };
+    let turn = (0.0, std::f64::consts::TAU);
+    for swap in [false, true] {
+        let over = |to: f64| if swap { [turn, (0.0, to)] } else { [(0.0, to), turn] };
+        for (wall, last) in [(1.0, 0.08), (1.0, 1e-3), (0.01, 1e-4), (30.0, 1e-6)] {
+            let s = dome(wall, last, swap);
+            assert!(super::ball_seeds::ball(&s, over(1.0 + last), tol).is_none(), "a wall of {wall} over {last}");
+            assert!(super::ball_seeds::ball(&s, over(1.0), tol).is_some(), "the dome above it is a ball");
+        }
+    }
+    // The exact distance: from the ball above the wall's top, from the cylinder below it. (Where the profile's
+    // speed jumps, at the wall's top, the middle of the parameters is not the nearest point.)
+    let off = |p: Vec3, _: Vec3| (if p.z >= 0.0 { p.len() } else { (p.x * p.x + p.y * p.y).sqrt() } - 12.5).abs();
+    let count = patch_within_its_chord(&dome(1.0, 0.08, false), [0.2, 0.0], [1.08, 2.0], tol, off, "a dome and its wall");
+    assert!(count < 20_000, "{count} triangles");
 }
 
 /// A torus 20 / 5: its speed round the tube varies by 3 / 5 to 5 / 3 of the mean between its
@@ -794,7 +1013,7 @@ fn a_loop_collapsed_at_a_pole_bounds_no_area_on_the_mesh_path() {
     let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
     let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Split, planar: Planar::Shaped, curved: CurvedFaces::Shaped };
     let mut stats = PlanStats::default();
-    let plan = plan_face(3, "rational spline", &face, std::slice::from_ref(&collapsed), &rules, (h, speed), 1e-6, &mut stats, Lenient::No, Purpose::Mesh(shape));
+    let plan = plan_face(3, "rational spline", &face, std::slice::from_ref(&collapsed), &[], &rules, (h, speed), 1e-6, &mut stats, Lenient::No, Purpose::Mesh(shape));
     let Ok(Planned::Face(fp)) = plan else { panic!("the collapsed loop is left out") };
     assert_eq!(fp.face, 3);
     assert!(fp.triangles.is_empty() && fp.uv.is_empty());
@@ -814,7 +1033,7 @@ fn a_loop_collapsed_at_a_pole_with_the_patch_on_its_left_is_refused() {
     let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
     let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Split, planar: Planar::Shaped, curved: CurvedFaces::Shaped };
     let mut stats = PlanStats::default();
-    let plan = plan_face(3, "rational spline", &face, std::slice::from_ref(&collapsed), &rules, (h, speed), 1e-6, &mut stats, Lenient::No, Purpose::Mesh(shape));
+    let plan = plan_face(3, "rational spline", &face, std::slice::from_ref(&collapsed), &[], &rules, (h, speed), 1e-6, &mut stats, Lenient::No, Purpose::Mesh(shape));
     match plan {
         Err(why) => {
             let why = format!("{why:?}");
@@ -1009,7 +1228,7 @@ fn a_cusp_at_a_pole_is_fanned_on_the_mesh_path() {
     for (before, after) in [(true, false), (false, true), (true, true)] {
         let l = cusp_loop(&s, 0.0, before, after);
         let mut stats = PlanStats::default();
-        let plan = plan_face(0, "rational spline", &face, std::slice::from_ref(&l), &rules, (h, speed), 3.6e-3, &mut stats, Lenient::No, Purpose::Mesh(shape));
+        let plan = plan_face(0, "rational spline", &face, std::slice::from_ref(&l), &[], &rules, (h, speed), 3.6e-3, &mut stats, Lenient::No, Purpose::Mesh(shape));
         let fp = match plan {
             Ok(Planned::Face(fp)) => fp,
             Ok(Planned::Split(_)) => panic!("before {before}, after {after}: sides split though they are kept"),
@@ -1057,7 +1276,7 @@ fn a_sliver_narrower_than_the_reach_is_meshed_by_its_boundary_nodes() {
     let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
     let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept, planar: Planar::Shaped, curved: CurvedFaces::Shaped };
     let mut stats = PlanStats::default();
-    let plan = plan_face(7, "spline", &face, std::slice::from_ref(&sliver), &rules, (h, speed), 1e-3, &mut stats, Lenient::No, Purpose::Mesh(shape));
+    let plan = plan_face(7, "spline", &face, std::slice::from_ref(&sliver), &[], &rules, (h, speed), 1e-3, &mut stats, Lenient::No, Purpose::Mesh(shape));
     let fp = match plan {
         Ok(Planned::Face(fp)) => fp,
         Ok(Planned::Split(sides)) => panic!("the sliver asked for {} sides split", sides.len()),
@@ -1084,7 +1303,7 @@ fn a_tiny_open_patch_within_the_reach_is_never_given_an_empty_plan() {
     let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
     let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept, planar: Planar::Shaped, curved: CurvedFaces::Shaped };
     let mut stats = PlanStats::default();
-    let plan = plan_face(9, "spline", &face, std::slice::from_ref(&tiny), &rules, (h, speed), 1e-3, &mut stats, Lenient::No, Purpose::Mesh(shape));
+    let plan = plan_face(9, "spline", &face, std::slice::from_ref(&tiny), &[], &rules, (h, speed), 1e-3, &mut stats, Lenient::No, Purpose::Mesh(shape));
     if let Ok(Planned::Face(fp)) = plan {
         assert!(!fp.triangles.is_empty(), "a face with area was given an empty plan");
     }
@@ -1106,7 +1325,7 @@ fn an_open_patch_with_a_span_under_a_billionth_of_its_domain_is_never_given_an_e
     let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
     let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept, planar: Planar::Shaped, curved: CurvedFaces::Shaped };
     let mut stats = PlanStats::default();
-    let plan = plan_face(9, "spline", &face, std::slice::from_ref(&thin), &rules, (h, speed), 1e-3, &mut stats, Lenient::No, Purpose::Mesh(shape));
+    let plan = plan_face(9, "spline", &face, std::slice::from_ref(&thin), &[], &rules, (h, speed), 1e-3, &mut stats, Lenient::No, Purpose::Mesh(shape));
     if let Ok(Planned::Face(fp)) = plan {
         assert!(!fp.triangles.is_empty(), "a face with area was given an empty plan");
     }
@@ -2192,5 +2411,345 @@ fn a_thin_patch_with_a_pole_and_a_bent_trim_meshes_at_a_fine_chord() {
         let (area, enclosed) = assert_bent_pole_patch_meshes(0.0, 0.3, 0.0, chord, &what);
         assert!((area - enclosed).abs() <= 1e-9 * enclosed, "{what}: the mesh's area {area}, its boundary polygon's {enclosed}");
         assert_bent_pole_patch_meshes(0.03, 0.3, 0.0, chord, &format!("bent, chord {chord}"));
+    }
+}
+
+/// A face with a pole at one corner (tangency-labs/solidcraft#35859) meshed alone to `chord`, a
+/// side of `side` asked of it (the part it came from asks for sides longer than the face, so its
+/// sides into the pole take no node): every side of its edges' nodes is in exactly as many
+/// triangles as the face uses the edge (one; a seam, used twice, two), every other side in two,
+/// no side run the same way by two triangles, nothing folded. Its triangles' corners.
+fn pole_corner_face_meshes(b: &brep::Brep, chord: f64, side: f64, what: &str) -> Vec<[P; 3]> {
+    let spec = MeshSpec { chord, size: Some(side), min_angle: crate::MESH_MIN_ANGLE };
+    let (plan, _) = meshed(b, &spec, side, None);
+    let (m, refused) = plan.evaluate();
+    assert!(refused.is_empty(), "{what}: {refused:?}");
+    assert_nothing_folds(&m, what);
+    let (w, refused) = plan.welded().expect("welded");
+    assert!(refused.is_empty(), "{what}: {refused:?}");
+    let mut sides: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+    let mut directed: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+    for t in &w.triangles {
+        assert!(t[0] != t[1] && t[1] != t[2] && t[2] != t[0], "{what}: triangle {t:?} has two corners on one vertex");
+        for k in 0..3 {
+            let (p, q) = (t[k], t[(k + 1) % 3]);
+            *sides.entry((p.min(q), p.max(q))).or_default() += 1;
+            *directed.entry((p, q)).or_default() += 1;
+        }
+    }
+    let mut uses: BTreeMap<usize, u32> = BTreeMap::new();
+    for l in &b.faces[0].loops {
+        if let brep::Loop::Edges { edges } = l {
+            for oe in edges {
+                *uses.entry(oe.edge as usize).or_default() += 1;
+            }
+        }
+    }
+    let mut boundary: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+    for (&e, &n) in &uses {
+        for p in w.edges[e].windows(2) {
+            *boundary.entry((p[0].min(p[1]), p[0].max(p[1]))).or_default() += n;
+        }
+    }
+    for (s, n) in &boundary {
+        assert_eq!(sides.get(s).copied().unwrap_or(0), *n, "{what}: the side {s:?} of its edges' nodes is not in {n} triangle(s)");
+    }
+    assert!(sides.iter().all(|(s, n)| boundary.contains_key(s) || *n == 2), "{what}: a side inside the face not in two triangles");
+    assert!(directed.values().all(|n| *n == 1), "{what}: a side run the same way by two triangles");
+    w.triangles.iter().map(|t| t.map(|i| w.positions[i as usize])).collect()
+}
+
+/// The area of the triangles `tris`, and the largest angle any of their corners makes, seen from
+/// `o` (or, with an `axis`, from the line through `o` along it, in the plane across it), with the
+/// mean direction of its triangle's corners (a corner on `o` or the line has no direction and is
+/// left out).
+fn area_and_spread(tris: &[[P; 3]], o: [f64; 3], axis: Option<[f64; 3]>) -> (f64, f64) {
+    let (mut area, mut spread) = (0.0, 0.0_f64);
+    for &[a, b, c] in tris {
+        area += 0.5 * length(cross(sub(b, a), sub(c, a)));
+        let dirs: Vec<[f64; 3]> = [a, b, c]
+            .iter()
+            .map(|p| {
+                let full = [p.x - o[0], p.y - o[1], p.z - o[2]];
+                let d = match axis {
+                    Some(z) => {
+                        let h = dot(full, z);
+                        [full[0] - h * z[0], full[1] - h * z[1], full[2] - h * z[2]]
+                    }
+                    None => full,
+                };
+                let l = length(d);
+                // On `o` or the axis to its coordinates' rounding: no direction.
+                if l <= 1e-9 * (1.0 + length(full) + length([o[0], o[1], o[2]])) {
+                    return [f64::NAN; 3];
+                }
+                [d[0] / l, d[1] / l, d[2] / l]
+            })
+            .filter(|d| d.iter().all(|x| x.is_finite()))
+            .collect();
+        let sum = dirs.iter().fold([0.0; 3], |s, d| [s[0] + d[0], s[1] + d[1], s[2] + d[2]]);
+        for d in &dirs {
+            spread = spread.max(det::atan2(length(cross(*d, sum)), dot(*d, sum)));
+        }
+    }
+    (area, spread)
+}
+
+/// The octant of the sphere of radius `r` about the origin with x, y, z ≥ 0 as one face, an open
+/// shell: the rational biquadratic patch of two quarter circles (weights 1, √2/2, 1), u round the
+/// z axis from x to y, v from the equator up to the pole (0, 0, r), where the row v = 1 is one point.
+/// Its three edges are quarter circles on the patch's own parameter, each pcurve a straight line:
+/// the equator v = 0, the meridian u = 1 up to the pole, and the meridian u = 0 down from it.
+fn sphere_octant(r: f64) -> brep::Brep {
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let w = [1.0, s, 1.0];
+    let round = [[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    let homogeneous: Vec<Vec<[f64; 4]>> = (0..3)
+        .map(|i| {
+            (0..3)
+                .map(|j| {
+                    let wt = w[i] * w[j];
+                    let p = [round[i][0] * round[j][0] * r, round[i][1] * round[j][0] * r, round[j][1] * r];
+                    [p[0] * wt, p[1] * wt, p[2] * wt, wt]
+                })
+                .collect()
+        })
+        .collect();
+    let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let arc = |a: [f64; 3], m: [f64; 3], b: [f64; 3]| brep::Curve::RationalSpline {
+        knots: knots.clone(),
+        homogeneous: vec![[a[0], a[1], a[2], 1.0], [m[0] * s, m[1] * s, m[2] * s, s], [b[0], b[1], b[2], 1.0]],
+    };
+    let (x, y, z) = ([r, 0.0, 0.0], [0.0, r, 0.0], [0.0, 0.0, r]);
+    let tol = 1e-7;
+    let edge = |curve: brep::Curve, vertices: [u32; 2], position: u32, forward: bool| brep::Edge {
+        curve,
+        nurbs: None,
+        interval: [0.0, 1.0],
+        vertices,
+        tolerance: tol,
+        uses: vec![brep::EdgeUseRef { face: 0, r#loop: 0, position, upper: !forward }],
+    };
+    let edges = vec![
+        edge(arc(x, [r, r, 0.0], y), [0, 1], 0, true),
+        edge(arc(y, [0.0, r, r], z), [1, 2], 1, true),
+        edge(arc(x, [r, 0.0, r], z), [0, 2], 2, false),
+    ];
+    let uses = vec![
+        brep::OrientedEdge { edge: 0, forward: true, pcurve: straight([0.0, 1.0], [0.0, 0.0], [1.0, 0.0]) },
+        brep::OrientedEdge { edge: 1, forward: true, pcurve: straight([0.0, 1.0], [1.0, 0.0], [1.0, 1.0]) },
+        brep::OrientedEdge { edge: 2, forward: false, pcurve: straight([0.0, 1.0], [0.0, 0.0], [0.0, 1.0]) },
+    ];
+    brep::Brep {
+        version: brep::VERSION,
+        tolerance: tol,
+        regions: vec![brep::Region { shells: vec![0], void: false }],
+        shells: vec![brep::Shell::Faces { faces: vec![brep::OrientedFace { face: 0, forward: true }], wires: Vec::new() }],
+        faces: vec![brep::Face {
+            surface: brep::Surface::RationalSpline { u_knots: knots.clone(), v_knots: knots.clone(), homogeneous },
+            nurbs: None,
+            domain: [[0.0, 1.0], [0.0, 1.0]],
+            loops: vec![brep::Loop::Edges { edges: uses }],
+        }],
+        edges,
+        vertices: [x, y, z].into_iter().map(|point| brep::Vertex { point, tolerance: tol }).collect(),
+    }
+}
+
+/// tangency-labs/solidcraft#35859: a sphere octant of radius 1 as one face (as STEP files write
+/// one, `nist_stc_10_asme1_ap242-e2.stp` face 150), its pole at a corner, failed to mesh at the
+/// chords 0.5 and 2 mm, "triangulation does not follow the boundary": the pole was fanned from a
+/// ring on the straight (u, v) line between the boundary nodes beside it, which is its third side
+/// (the equator, its 90 degree arc sagging 0.29 mm, with no node between its ends), so the rest of
+/// the face had no area and the equator's side no triangle. It meshes, every side of its edges in
+/// one triangle. Its area against the octant's, π r² / 2: no more (every corner is on the sphere,
+/// so every triangle lies inside it: a convex surface over its inscribed polyhedral surface), and
+/// no less than cos² β of it, β the largest angle a corner makes from its triangle's mean direction
+/// seen from the centre: a point of the triangle is then at least r cos β from the centre, so the
+/// projection from the centre onto the sphere grows no area more than 1 / cos² β, and it takes the
+/// mesh onto the face (its boundary chords lie in the planes of the face's great circles).
+#[test]
+fn a_sphere_octant_with_its_pole_at_a_corner_meshes() {
+    let r = 1.0;
+    let b = sphere_octant(r);
+    let exact = std::f64::consts::PI * r * r / 2.0;
+    for chord in [0.5, 2.0] {
+        let what = format!("sphere octant, chord {chord}");
+        let tris = pole_corner_face_meshes(&b, chord, 20.0, &what);
+        let (area, spread) = area_and_spread(&tris, [0.0; 3], None);
+        assert!(area <= exact * (1.0 + 1e-9), "{what}: area {area}, the octant's {exact}");
+        let least = exact * det::powi(det::cos(spread), 2);
+        assert!(area >= least, "{what}: area {area}, under {least} (the octant's {exact}, spread {spread} rad)");
+    }
+}
+
+/// The area a cone's mesh may take, from the cone of apex `apex`, unit `axis` and a rim of radius
+/// `r` at slant length `l`, `share` of the whole round: at most the exact area, share · π r l (an
+/// inscribed polyhedral surface of a convex one), and at least (2 − 1 / cos β) of it less the rim's
+/// sliver, β the largest angle of [`area_and_spread`] round the axis. A point of a triangle with
+/// its corners on the cone lies at a radius of at least ρ cos β, ρ the cone's at its height (the
+/// cone's radius is linear in the height, the corners' directions within β of their mean): at most
+/// ρ (1 − cos β) inside, and its nearest point on the cone, at a radius of at least ρ cos β, has
+/// the curvature cos α / ρ round the axis (α the half angle), so the map to it grows area by at
+/// most 1 / (1 − (1 − cos β) / cos β). That map takes the rim's chords a little inside the rim:
+/// the sliver left is under the rim's length times ρ (1 − cos β).
+fn cone_area_band(tris: &[[P; 3]], apex: [f64; 3], axis: [f64; 3], r: f64, l: f64, share: f64) -> (f64, f64, f64) {
+    let (area, spread) = area_and_spread(tris, apex, Some(axis));
+    let exact = share * std::f64::consts::PI * r * l;
+    let sliver = share * std::f64::consts::TAU * r * r * (1.0 - det::cos(spread));
+    let least = (2.0 - 1.0 / det::cos(spread)) * (exact - sliver);
+    (area, exact, least)
+}
+
+/// tangency-labs/solidcraft#35859: a whole cone from its apex to a circle of radius 2.75, one
+/// face with the seam its importer added (`nist_ftc_10_asme1_rb.stp` face 174, its record frozen
+/// alone), failed to mesh in its part at the chords 0.5 and 2 mm, "triangulation does not follow
+/// the boundary". Its pole's ring ran on the straight (u, v) line between the seam's two ends at
+/// the circle, which is the circle's own pcurve, so the rest of the face had no area: the
+/// circle's nodes lay a rounding past that line (the seam's pcurve ends at v =
+/// 0.8261833527807957, the circle's at 0.826183352780796), and the test for a boundary node on the
+/// ring read them as outside it. Meshed alone the face does not reach this: the longest side is
+/// a share of the body's extent, 1.32 mm for the face alone (38.9 mm in its part), so the seam
+/// (3.21 mm) takes nodes and the ring runs inside. Here the planner gets the boundary the part
+/// gave it at the chord 0.5 mm, bit for bit (the part's sides up to 9.72 mm leave the seam
+/// without a node), and splits the seam's two sides into the pole. With those nodes on it the
+/// face is planned, its sides kept: every side of the circle in one triangle, of the seam in two,
+/// nothing overlapping round the axis, and its area within [`cone_area_band`].
+#[test]
+fn a_cones_pole_ring_on_its_circles_pcurve_splits_the_seam() {
+    let b = crate::fixtures::fixture("issue_35859_whole_cone");
+    let (eval, _) = super::surface::eval_face(&b.faces[0]).expect("the cone evaluates");
+    let s = poles::Face::new(eval, 0.01);
+    let rules = size::Rules { tol: 0.5, max_len: 38.89360919881287, turn: None };
+    let size = (9.723402299703217, [2.1574987446005616, 1.941604022608147]);
+    let shape = Shape { min_angle: 25.0, side: None, size_at: None, sides: Sides::Split, planar: Planar::Shaped, curved: CurvedFaces::Shaped };
+    let z = -25.00000000000004;
+    let (apex, vertex) = (Vec3::new(25.847633295472193, 15.0, z), Vec3::new(27.5, 15.0, -27.75000000000004));
+    let (v_rim, v_seam, v_apex) = (0.826183352780796, 0.8261833527807957, -0.8261833533649116);
+    // The circle's nodes from u = -0.5 to its vertex at u = -4 (its pcurve run backwards), the
+    // apex, and the vertex again at u = 0: as the part gave the planner the loop.
+    let (a, c) = (13.055456351736996, 16.944543648263007);
+    let rim = [
+        Vec3::new(27.5, a, -26.944543648263046),
+        Vec3::new(27.5, 12.25, z),
+        Vec3::new(27.5, a, -23.055456351737035),
+        Vec3::new(27.5, 15.0, -22.25000000000004),
+        Vec3::new(27.5, c, -23.055456351737035),
+        Vec3::new(27.5, 17.75, z),
+        Vec3::new(27.5, c, -26.94454364826305),
+    ];
+    let mut uv: Vec<[f64; 2]> = (1..=7).map(|k| [-0.5 * f64::from(k), v_rim]).collect();
+    uv.extend([[-4.0, v_seam], [0.0, v_apex], [0.0, v_rim]]);
+    let mut pts = rim.to_vec();
+    pts.extend([vertex, apex, vertex]);
+    let circle: Vec<Vec3> = std::iter::once(vertex).chain(rim).chain(std::iter::once(vertex)).collect();
+    let lines = vec![circle.clone(), vec![vertex, apex], vec![apex, vertex]];
+    let plan = |uv: Vec<[f64; 2]>, pts: Vec<Vec3>, lines: &[Vec<Vec3>]| {
+        let mut stats = PlanStats::default();
+        let l = seam::Loop { uv, pts };
+        plan_face(174, "rational spline", &s, std::slice::from_ref(&l), lines, &rules, size, 0.01, &mut stats, Lenient::No, Purpose::Mesh(shape))
+    };
+    let sides = match plan(uv.clone(), pts.clone(), &lines) {
+        Ok(Planned::Split(sides)) => sides,
+        Ok(Planned::Face(_)) => panic!("planned with the ring on the circle"),
+        Err(why) => panic!("{why:?}"),
+    };
+    let ends: Vec<(Vec3, Vec3, Vec<f64>)> = sides.iter().map(|sd| (sd.from, sd.to, sd.at.clone())).collect();
+    assert_eq!(ends, vec![(vertex, apex, vec![0.5]), (apex, vertex, vec![0.5])], "the seam's two sides split into the pole");
+    // The seam's middle on both its sides (the patch is linear in v along it), as the part puts
+    // it on the seam edge, and the face planned again, its sides kept whole (the part's later
+    // rounds split the circle's sides for shaping, which is not this case).
+    let mid = Vec3::new(0.5 * (vertex.x + apex.x), 15.0, 0.5 * (vertex.z + apex.z));
+    let v_mid = 0.5 * (v_seam + v_apex);
+    uv.splice(8..8, [[-4.0, v_mid]]);
+    uv.splice(10..10, [[0.0, v_mid]]);
+    pts.splice(8..8, [mid]);
+    pts.splice(10..10, [mid]);
+    let lines = vec![circle, vec![vertex, mid, apex], vec![apex, mid, vertex]];
+    let kept = Shape { sides: Sides::Kept, ..shape };
+    let mut stats = PlanStats::default();
+    let l = seam::Loop { uv, pts };
+    let fp = match plan_face(174, "rational spline", &s, std::slice::from_ref(&l), &lines, &rules, size, 0.01, &mut stats, Lenient::No, Purpose::Mesh(kept)) {
+        Ok(Planned::Face(fp)) => fp,
+        Ok(Planned::Split(sides)) => panic!("{} sides split again", sides.len()),
+        Err(why) => panic!("{why:?}"),
+    };
+    // Corners welded by their points: the polygon's nodes are the plan's first, in loop order.
+    let at = |i: u32| -> P {
+        let i = i as usize;
+        match fp.fixed.get(i) {
+            Some(p) => P::new(p.x, p.y, p.z),
+            None => {
+                let q = fp.uv[i];
+                let p = s.derivs(q[0], q[1]).expect("evaluates").0;
+                P::new(p.x, p.y, p.z)
+            }
+        }
+    };
+    let key = |i: u32| {
+        let p = at(i);
+        [p.x, p.y, p.z].map(f64::to_bits)
+    };
+    let side = |p: u32, q: u32| {
+        let (a, b) = (key(p), key(q));
+        if a < b { (a, b) } else { (b, a) }
+    };
+    let n = u32::try_from(fp.fixed.len()).expect("few nodes");
+    let mut boundary: BTreeMap<_, u32> = BTreeMap::new();
+    for k in 0..n {
+        let (p, q) = (k, (k + 1) % n);
+        if key(p) != key(q) {
+            *boundary.entry(side(p, q)).or_default() += 1;
+        }
+    }
+    assert_eq!(boundary.values().filter(|c| **c == 2).count(), 2, "the seam's two halves, each run both ways");
+    let mut used: BTreeMap<_, u32> = BTreeMap::new();
+    let axis = [1.0, 0.0, 0.0];
+    // Seen along the axis the cone is one sheet over its circle's disc: every triangle turns
+    // the same way round it but the fan's one on the pole's two copies, which is no triangle in 3D.
+    let mut turn = 0.0_f64;
+    for t in &fp.triangles {
+        let [p, q, r] = t.map(at);
+        if key(t[0]) == key(t[1]) || key(t[1]) == key(t[2]) || key(t[2]) == key(t[0]) {
+            continue;
+        }
+        let across = dot(cross(sub(q, p), sub(r, p)), axis);
+        if turn == 0.0 {
+            turn = across.signum();
+        }
+        assert!(across * turn > 0.0, "triangle {t:?} turns {across} round the axis, the first {turn}");
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            if key(a) != key(b) {
+                *used.entry(side(a, b)).or_default() += 1;
+            }
+        }
+    }
+    for (sd, count) in &boundary {
+        assert_eq!(used.get(sd).copied().unwrap_or(0), *count, "a boundary side in {:?} triangle(s), not {count}", used.get(sd));
+    }
+    assert!(used.iter().all(|(sd, c)| boundary.contains_key(sd) || *c == 2), "a side inside the face not in two triangles");
+    let tris: Vec<[P; 3]> = fp.triangles.iter().map(|t| t.map(at)).collect();
+    let (r, h) = (2.75, 27.5 - apex.x);
+    let l: f64 = (h * h + r * r).sqrt();
+    let (area, exact, least) = cone_area_band(&tris, [apex.x, apex.y, apex.z], axis, r, l, 1.0);
+    assert!(area <= exact * (1.0 + 1e-9) && area >= least, "area {area}, the cone's {exact}, at least {least}");
+}
+
+/// A cone clipped by a square must stay inside the four planes, even where an
+/// almost straight cut crosses a large angle in the cone's parameter space.
+#[test]
+fn shallow_cone_stays_inside_its_side_planes() {
+    let cone = solidcore_ops::make_cone([0.; 3], 22., 37., 1.5).expect("cone");
+    let block = make_box([-28., -28., -1.], [56., 56., 4.]).expect("block");
+    let body = record(&boolean(cone, block, BooleanOp::Intersect).expect("clip").expect("solid"));
+    for chord in [0.4, 0.08, 0.02] {
+        let tol = crate::MeshTolerance { chord, angle: Some(crate::DISPLAY_ANGLE) };
+        let (plan, _) = crate::plan(&body, &tol, 80.).expect("display plan");
+        let (mesh, missing) = plan.welded().expect("welded mesh");
+        assert!(missing.is_empty() && !mesh.triangles.is_empty());
+        assert_closed(&mesh, "clipped cone");
+        let extent = mesh.positions.iter().map(|p| p.x.abs().max(p.y.abs())).fold(0., f64::max);
+        assert!((extent - 28.).abs() < 0.01, "chord {chord}: extent {extent}");
     }
 }

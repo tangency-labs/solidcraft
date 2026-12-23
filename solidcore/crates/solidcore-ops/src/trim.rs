@@ -46,12 +46,14 @@ use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::tol::are_same_to_tol;
 use solidcore::kernel::Kernel;
 use solidcore::query::api_queries::face_internal_point;
+use solidcore::topology::brep::p1 as brep_p1;
 use solidcore::topology::brep::p10::merge_curves_on_surface;
 use solidcore::topology::brep::p2::{is_manifold_solid, is_sheets};
 use solidcore::topology::brep::p3::{
     brep_copy, brep_copy_mapped, edit_brep, with_kernel_callbacks,
 };
 use solidcore::topology::brep::p5::remove_faces_notified;
+use solidcore::topology::edgeuse::p1::edge_is_lamina;
 use solidcore::topology::face::p4 as face_p4;
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
 use solidcore::topology::{edge, vertex, Brep, EdgeId, FaceId, NamingScheme, VertexId};
@@ -98,7 +100,7 @@ pub const REGION_ON_BOTH_SIDES: &str =
 /// What cuts a sheet in [`sheet_regions`]: one or more sheets, or a closed solid's boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cutter {
-    /// One or more sheets ([`is_sheets`]).
+    /// One or more sheets, open or closed ([`is_sheets_open_or_closed`]).
     Sheets,
     /// A closed manifold solid ([`is_manifold_solid`]): its faces as they are.
     Solid,
@@ -313,14 +315,44 @@ pub fn split_face_by_curves(
     Ok((b, regions))
 }
 
+/// Whether `b` is one or more sheets, each open or closed: [`is_sheets`], or a body whose edges
+/// are lamina or manifold and that bounds empty space only (every region beside the infinite one
+/// void), as open sheets joined all round make one, alone or beside open ones. A body with
+/// material is neither.
+fn is_sheets_open_or_closed(k: &mut Kernel, b: &Brep) -> solidcore::Result<bool> {
+    if is_sheets(k, b)? {
+        return Ok(true);
+    }
+    let infinite = b.infinite_region();
+    let regions = brep_p1::regions(b, None)?;
+    if regions.len() < 2 {
+        return Ok(false);
+    }
+    for r in regions {
+        if Some(r) != infinite && b.region(r)?.is_void() != 1 {
+            return Ok(false);
+        }
+    }
+    if is_manifold_solid(b)? {
+        return Ok(true);
+    }
+    for e in brep_p1::edges(b, None)? {
+        if !edge_is_lamina(b, e)? && !edge::is_manifold(b, e)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Sheet `body` imprinted with the complete bounded cutting `sheet` in a copy: the copy, its
 /// record order, the connected region of each record face (named by the region's lowest
 /// face), and the copy's tolerance. Faces are in one region when they meet at an edge the
 /// imprint did not make; the imprint's common edges delimit the regions. Original face joins
-/// remain traversable unless the cutter meets them. With `closed`, `body` may also be one
-/// closed manifold shell (a closed sheet), whose regions are cut the same way. `cutter` says
-/// what `sheet` must be: one or more sheets, or a closed manifold solid, whose faces cut as a
-/// sheet's do. Both operands are unchanged.
+/// remain traversable unless the cutter meets them. `body` may be a closed sheet
+/// ([`is_sheets_open_or_closed`]). With `closed`, it may also be a closed manifold body that
+/// holds material (a closed sheet a caller keeps as one), whose regions are cut the same way.
+/// `cutter` says what `sheet` must be: one or more sheets, open or closed, or a closed manifold
+/// solid, whose faces cut as a sheet's do. Both operands are unchanged.
 ///
 /// # Errors
 /// [`Error::Argument`] for the same operand twice, a `body` that is not one or more sheets
@@ -349,7 +381,7 @@ fn sheet_regions(
     let (cut, common, tolerance) = run_on(name, &[("brep", body), ("sheet", sheet)], |k| {
         let mut a = {
             let b = body.lock();
-            if !(is_sheets(k, &b)? || (closed && is_manifold_solid(&b)?)) {
+            if !(is_sheets_open_or_closed(k, &b)? || (closed && is_manifold_solid(&b)?)) {
                 return Ok(Err(Error::Argument));
             }
             brep_copy(k, &b)?
@@ -357,7 +389,7 @@ fn sheet_regions(
         let mut t = {
             let b = sheet.lock();
             let fits = match cutter {
-                Cutter::Sheets => is_sheets(k, &b)?,
+                Cutter::Sheets => is_sheets_open_or_closed(k, &b)?,
                 Cutter::Solid => is_manifold_solid(&b)?,
             };
             if !fits {
@@ -418,7 +450,8 @@ fn sheet_regions(
 /// connected regions nearest `points`. Intersections are the boolean's common edges, not
 /// extended face surfaces; original face joins remain traversable unless the cutter meets
 /// them ([`sheet_regions`]). Picks use distances to exact trimmed faces, with the body's own
-/// tolerance deciding an ambiguous pick on the cut. Both operands and their provenance are
+/// tolerance deciding an ambiguous pick on the cut. Either may be a closed sheet (a closed
+/// body with nothing inside), which a trim opens. Both operands and their provenance are
 /// preserved.
 ///
 /// # Errors

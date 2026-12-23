@@ -1,1 +1,0 @@
-blend: a curve intersection past a split earlier in the same pair of proto edges goes to the piece that holds it: an overlap there is split and combined instead of refused, a point there is split (proto-edge pieces)
