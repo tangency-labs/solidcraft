@@ -87,6 +87,11 @@ pub struct FilletLaw {
     pub extended: Option<BSplineCurve>,
     /// Not upstream: the round the law builds ([`RoundSection::RollingBall`] by default).
     pub section: RoundSection,
+    /// Not upstream: the law is one of a chain joined at its joints
+    /// ([`FilletLaw::joined_chain_of_radii`]): its round keeps its own side of the law at a
+    /// joint and at a closed edge's seam, and two such rounds are built to a corner there.
+    /// `false` by default.
+    pub joined: bool,
 }
 
 impl FilletLaw {
@@ -100,6 +105,7 @@ impl FilletLaw {
             edge_arc_length: 0.0,
             extended: None,
             section: RoundSection::RollingBall,
+            joined: false,
         }
     }
 

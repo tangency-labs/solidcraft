@@ -1,1 +1,1 @@
-blend: a variable fillet refused on one edge of a closed smooth rim runs its law round the rim where its first and last radii are equal (#29649)
+blend: a variable fillet whose picked edge is refused alone runs its law along the tangent chain with the rounds joined at the joints, round a closed smooth rim too where its first and last radii are equal (#29649)

@@ -1,1 +1,0 @@
-blend: retain variable radius laws at closed edge seams instead of flattening them as free ends

@@ -29714,7 +29714,7 @@ fn rounded_sphere_rim_volume(r: f64) -> f64 {
 
 #[test]
 fn variable_sphere_rim_closed_chain() {
-    use solidcore_ops::blend::fillet_variable_chain_from;
+    use solidcore_ops::blend::fillet_variable_joined_from;
     use solidcore_ops::boolean::boolean;
     use solidcore_ops::{make_sphere, BooleanOp};
     all_fixes();
@@ -29753,7 +29753,7 @@ fn variable_sphere_rim_closed_chain() {
         let edges = tangent_chain(&b, None, &[e], &[], 2.0_f64.to_radians())
             .unwrap()
             .members;
-        fillet_variable_chain_from(&b, &edges, [12.0, 16.0, 15.0], 1, &knots, &radii).unwrap();
+        fillet_variable_joined_from(&b, &edges, [12.0, 16.0, 15.0], 1, &knots, &radii).unwrap();
         b.check_solid().unwrap();
         let v = b.volume(1e-9).unwrap();
         // Partition of unity makes equal control radii constant. The peaked law's
@@ -29772,7 +29772,7 @@ fn variable_sphere_rim_closed_chain() {
 /// removes, short of terms in the square of the radius's slope (under 0.3 % here).
 #[test]
 fn variable_sphere_rim_whose_radius_dips_at_a_joint() {
-    use solidcore_ops::blend::fillet_variable_chain_from;
+    use solidcore_ops::blend::fillet_variable_joined_from;
     use solidcore_ops::boolean::boolean;
     use solidcore_ops::{make_sphere, BooleanOp};
     all_fixes();
@@ -29790,7 +29790,7 @@ fn variable_sphere_rim_whose_radius_dips_at_a_joint() {
         let edges = tangent_chain(&b, None, &[e], &[], 2.0_f64.to_radians())
             .unwrap()
             .members;
-        fillet_variable_chain_from(
+        fillet_variable_joined_from(
             &b,
             &edges,
             [20.0, 0.0, 15.0],
@@ -29814,7 +29814,7 @@ fn variable_sphere_rim_whose_radius_dips_at_a_joint() {
 /// The command's box is an extruded polygon, rather than the box primitive.
 #[test]
 fn variable_sphere_rim_with_extruded_cut_tool() {
-    use solidcore_ops::blend::fillet_variable_chain_from;
+    use solidcore_ops::blend::fillet_variable_joined_from;
     use solidcore_ops::boolean::boolean;
     use solidcore_ops::{make_sphere, BooleanOp, SolidTest};
 
@@ -29847,7 +29847,7 @@ fn variable_sphere_rim_with_extruded_cut_tool() {
         .unwrap()
         .unwrap(),
     );
-    fillet_variable_chain_from(
+    fillet_variable_joined_from(
         &sphere,
         &[0, 1],
         [20.0, 0.0, 15.0],
@@ -29873,7 +29873,7 @@ fn variable_sphere_rim_with_extruded_cut_tool() {
             .unwrap()
             .unwrap(),
         );
-        let refused = fillet_variable_chain_from(
+        let refused = fillet_variable_joined_from(
             &sphere,
             &edges,
             [20.0, 0.0, 15.0],
@@ -29898,7 +29898,7 @@ fn variable_sphere_rim_with_extruded_cut_tool() {
 
 #[test]
 fn variable_sphere_rim_closed_chain_endpoint_law() {
-    use solidcore_ops::blend::fillet_variable_chain_from;
+    use solidcore_ops::blend::fillet_variable_joined_from;
     use solidcore_ops::boolean::boolean;
     use solidcore_ops::{make_sphere, BooleanOp};
     all_fixes();
@@ -29919,7 +29919,7 @@ fn variable_sphere_rim_closed_chain_endpoint_law() {
             .unwrap()
             .members;
         if variable {
-            let error = fillet_variable_chain_from(
+            let error = fillet_variable_joined_from(
                 &b,
                 &edges,
                 [12.0, 16.0, 15.0],
@@ -29932,7 +29932,7 @@ fn variable_sphere_rim_closed_chain_endpoint_law() {
                 error.to_string().contains("matching start and end radii"),
                 "{error}"
             );
-            fillet_variable_chain_from(
+            fillet_variable_joined_from(
                 &b,
                 &edges,
                 [12.0, 16.0, 15.0],
@@ -32117,7 +32117,7 @@ fn a_cancel_during_the_chamfer_through_a_bore_stands() {
 /// faces, four rails and four cross-rib edges: F=10, E=20.
 #[test]
 fn variable_round_respects_explicit_tangent_propagation() {
-    use solidcore_ops::blend::fillet_variable_chain_from;
+    use solidcore_ops::blend::fillet_variable_joined_from;
     all_fixes();
     for propagate in [false, true] {
         let b = slot();
@@ -32127,7 +32127,7 @@ fn variable_round_respects_explicit_tangent_propagation() {
             .members;
         assert_eq!(chain.len(), 4);
         if propagate {
-            fillet_variable_chain_from(
+            fillet_variable_joined_from(
                 &b,
                 &chain,
                 [0.0, 0.0, 2.0],

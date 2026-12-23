@@ -14534,6 +14534,87 @@ fn a_variable_closed_sphere_rim_saved_by_0_69_0_says_it_came_out_differently() {
     assert!(rebuilt > rounded(2.0) && rebuilt < rounded(1.0), "{rebuilt} between the R2 and R1 envelopes");
 }
 
+/// #29649: two arcs of R10 running into each other, the radius turning (1, 1.5, 1) where the
+/// law along both would have them meet. The law cannot run along that chain as built before, so
+/// the picked edge is rounded alone and the other can be rounded by a later fillet. 4994.2193 mm3
+/// is what main and released 0.69.0 build.
+const OPEN_ARCS_VOLUME: f64 = 4994.2193;
+
+#[test]
+fn a_variable_round_on_an_open_chain_takes_the_picked_edge_where_that_builds() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [-10, 0], "end": [0, 10], "clockwise": true}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 20], "start": [0, 10], "end": [10, 20], "clockwise": false}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 20], [30, -10]]}));
+    run(&mut s, "sketch.line", json!({"points": [[30, -10], [-10, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 10, "operation": "new", "body_name": "P"}));
+    let out = run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": [[-7.0710678, 7.0710678, 10]], "radius": 1, "type": "variable", "radius2": 1,
+               "mid": [[0.5, 1.5]], "start": [-10, 0, 10], "body": "P"}),
+    );
+    let warning = out["feature"].as_u64().and_then(|id| s.model.result(id)).and_then(|r| r.warning.clone()).unwrap_or_default();
+    assert!(warning.contains("takes that edge alone"), "{warning}");
+    run(&mut s, "solid.fillet", json!({"edges": [[7.0710678, 12.9289322, 10]], "radius": 0.4, "body": "P", "tangent_chain": false}));
+    let made = volume(&mut s);
+    assert!((made - OPEN_ARCS_VOLUME).abs() < 1e-3, "{made}");
+}
+
+/// Saved by released 0.69.0: the design of
+/// `a_variable_round_on_an_open_chain_takes_the_picked_edge_where_that_builds`, its second
+/// fillet referring to `F2:side:a2|F2:top`. Worked out again when opened, both fillets build
+/// and the body is the one saved.
+#[test]
+fn a_variable_round_on_an_open_chain_saved_by_0_69_0_stays_as_saved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/variable-fillet-open-chain-one-edge-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = volume(&mut opened);
+    assert!((saved - OPEN_ARCS_VOLUME).abs() < 1e-3, "{saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    let rebuilt = volume(&mut opened);
+    assert!((rebuilt - saved).abs() < 1e-6, "{rebuilt} vs {saved}");
+}
+
+/// A round of radius 0.05, 0.045, 0.05 on one end arc of a stadium (straight sides 24, end
+/// radius 7, height 14.5) builds on that arc alone, so it stays there. 7104.0909 mm3 is what main
+/// and 0.69.0 build; rounding the whole rim would give 7104.0570.
+/// By hand: the stadium is (24 * 14 + pi * 7^2) * 14.5. The round takes r^2 (1 - pi / 4) off the
+/// corner, its centroid r (10 - 3 pi) / (12 - 3 pi) in from the edge, along half a turn; r runs
+/// straight between 0.05 and 0.045, so r^2 averages (a^2 + a b + b^2) / 3.
+#[test]
+fn a_small_variable_round_on_a_stadium_end_stays_on_that_edge() {
+    let (a, b) = (0.05_f64, 0.045_f64);
+    let mean_square = (a * a + a * b + b * b) / 3.0;
+    let inset = 0.5 * (a + b) * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI);
+    let removed = mean_square * (1.0 - PI / 4.0) * PI * (7.0 - inset);
+    let expected = (24.0 * 14.0 + PI * 49.0) * 14.5 - removed;
+    assert!((expected - 7104.0909).abs() < 1e-4, "{expected}");
+    for tangent_chain in [true, false] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[-12, -7], [12, -7]]}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [12, 0], "start": [12, -7], "end": [12, 7], "clockwise": false}));
+        run(&mut s, "sketch.line", json!({"points": [[12, 7], [-12, 7]]}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [-12, 0], "start": [-12, 7], "end": [-12, -7], "clockwise": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 14.5, "operation": "new", "body_name": "P"}));
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges": [[-16.9497, 4.9497, 14.5]], "body": "P", "type": "variable", "radius": 0.05, "radius2": 0.05,
+                   "mid": [[0.5, 0.045]], "start": [0, -7, 14.5], "tangent_chain": tangent_chain}),
+        );
+        let made = volume(&mut s);
+        assert!((made - 7104.0909).abs() < 1e-3, "tangent_chain {tangent_chain}: {made}");
+    }
+}
+
 #[test]
 fn variable_fillet_runs_its_radius_along_a_rounded_corner_chain() {
     // #6473: the same line, R10 quarter arc and line, rounded from R2 at the far end of the first

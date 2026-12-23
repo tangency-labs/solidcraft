@@ -1601,14 +1601,19 @@ fn tapered_note(tapers: &[Option<kernel::Taper>]) -> Option<String> {
 /// chain an earlier pick took is that chain, rounded once. Without `tangent_chain` the picked
 /// edge alone is rounded.
 ///
+/// A chain the kernel cannot round with the law (SMLib refuses some laws that vary
+/// along a chain through a curved edge) takes the
+/// picked edge alone, as before chains were followed, and `warning` says so with the reason.
+/// Only where that edge is refused too is the chain rounded with its rounds joined at the
+/// joints ([`kernel::fillet_variable_spline_joined`]); refused again, the edge's refusal
+/// comes back.
+///
 /// A chain that closes on itself (a rim) is rounded one picked edge at a time. Only where a picked
 /// edge's own round is refused, and the first and last radii are equal, does the feature start
-/// again with the law round that edge's whole rim, from the vertex nearest `start`: what builds
-/// edge by edge stays as it is. If that is refused too, the first refusal comes back.
+/// again with the law joined round that edge's whole rim, from the vertex nearest `start`. If that
+/// is refused too, the first refusal comes back.
 ///
-/// A chain the kernel cannot round with the law (SMLib refuses some laws that vary
-/// along a chain through a curved edge) also takes the
-/// picked edge alone, as before chains were followed, and `warning` says so with the reason.
+/// Both joined rounds come only after a refusal, so what builds without them stays as it is.
 fn law_by_law(
     input: Traced,
     edges: &[Vec3],
@@ -1691,8 +1696,8 @@ fn law_pass(
             continue;
         }
         let rim = chain.iter().any(|e| whole.contains(e));
-        let chained =
-            if along || rim { Some(kernel::fillet_variable_spline_chain(&b.body, &kernel::tangent_chain(&b.body, &[p])?, start, law)) } else { None };
+        let run = if rim { kernel::fillet_variable_spline_joined } else { kernel::fillet_variable_spline_chain };
+        let chained = if along || rim { Some(run(&b.body, &kernel::tangent_chain(&b.body, &[p])?, start, law)) } else { None };
         let made = match chained {
             Some(Ok(made)) => {
                 taken.extend(chain);
@@ -1700,20 +1705,28 @@ fn law_pass(
             }
             Some(Err(e @ kernel::KernelError::Internal(_))) => return Err(e.into()),
             Some(Err(error)) if rim => return Ok(Err(LawRefused { error, pick: p, chain })),
-            Some(Err(e)) => {
-                let made = match kernel::fillet_variable_spline(&b.body, p, start, law) {
-                    Ok(made) => made,
-                    Err(error) => return Ok(Err(LawRefused { error, pick: p, chain })),
-                };
-                append_warning(
-                    warning,
-                    format!(
-                        "the radius could not run along the tangent chain of the edge at ({:.3}, {:.3}, {:.3}), so the round takes that edge alone ({e})",
-                        p.x, p.y, p.z
-                    ),
-                );
-                made
-            }
+            Some(Err(e)) => match kernel::fillet_variable_spline(&b.body, p, start, law) {
+                Ok(made) => {
+                    append_warning(
+                        warning,
+                        format!(
+                            "the radius could not run along the tangent chain of the edge at ({:.3}, {:.3}, {:.3}), so the round takes that edge alone ({e})",
+                            p.x, p.y, p.z
+                        ),
+                    );
+                    made
+                }
+                Err(error) if no_answer(&error) => return Ok(Err(LawRefused { error, pick: p, chain })),
+                // neither builds: the chain with its rounds joined at the joints
+                Err(error) => match kernel::fillet_variable_spline_joined(&b.body, &kernel::tangent_chain(&b.body, &[p])?, start, law) {
+                    Ok(made) => {
+                        taken.extend(chain);
+                        made
+                    }
+                    Err(e) if no_answer(&e) => return Err(e.into()),
+                    Err(_) => return Ok(Err(LawRefused { error, pick: p, chain })),
+                },
+            },
             None => match kernel::fillet_variable_spline(&b.body, p, start, law) {
                 Ok(made) => made,
                 Err(error) => return Ok(Err(LawRefused { error, pick: p, chain })),

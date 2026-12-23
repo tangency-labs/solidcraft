@@ -619,6 +619,41 @@ impl Brep {
         r
     }
 
+    /// [`Brep::fillet_variable_chain`] with the rounds joined at the joints, for the chains it
+    /// refuses: the chain may close on itself, and where the radius turns at a joint each
+    /// round keeps its own side of the law.
+    pub fn fillet_variable_joined(
+        &self,
+        edges: &[[f64; 3]],
+        tolerance: f64,
+        start: [f64; 3],
+        degree: usize,
+        knots: &[f64],
+        radii: &[f64],
+    ) -> Result<Brep> {
+        let r = core::blend::fillet_variable_joined(self.core(), edges, tolerance, start, degree, knots, radii).map(Brep::made_core);
+        trace::made(
+            "fillet_variable_joined",
+            &[self],
+            &r,
+            || json!({"edges": trace::picks(self, PickKind::Edge, edges, tolerance), "start": start, "degree": degree, "knots": knots, "radii": radii}),
+        );
+        r
+    }
+
+    /// [`Brep::fillet_variable_joined`] taking edge indices directly in SMLib's edge order
+    /// instead of picking by 3D proximity.
+    pub fn fillet_variable_joined_edges(&self, edges: &[usize], start: [f64; 3], degree: usize, knots: &[f64], radii: &[f64]) -> Result<Brep> {
+        let r = core::blend::fillet_variable_joined_edges(self.core(), edges, start, degree, knots, radii).map(Brep::made_core);
+        trace::made(
+            "fillet_variable_joined",
+            &[self],
+            &r,
+            || json!({"edges": traced_edge_indices(edges), "start": start, "degree": degree, "knots": knots, "radii": radii}),
+        );
+        r
+    }
+
     /// The edges nearest to `edges` (each within `tolerance`), exactly those, cut by
     /// a chamfer `distance` back along the face whose outward normal leans most along `first`,
     /// and by `second` on the other, with bevelled corners (setbacks measured at each edge's

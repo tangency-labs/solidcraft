@@ -1731,8 +1731,10 @@ impl<O: ClassObject + SolutionObject + Ord> TemporaryRadiusChange<O> {
     /// `SetUp`: for a variable-radius solver whose offset radii can change and whose
     /// law is linear or B-spline, finds the end of the edge the side edge meets (flipped
     /// for a reversed law) and, when the law's edge
-    /// map ends there, makes the law constant at its radius there. Closed edges have
-    /// no free end and retain their law at the seam.
+    /// map ends there, makes the law constant at its radius there. A closed edge counts
+    /// as met at its start, and an edge the side edge does not meet is read as upstream
+    /// reads `UNSURE`. A joined law ([`FilletLaw::joined`](crate::blend::fillet_standard_solver::p1::FilletLaw))
+    /// is left as it is in both cases: a closed edge's seam is no free end.
     ///
     /// # Errors
     ///
@@ -1761,6 +1763,7 @@ impl<O: ClassObject + SolutionObject + Ord> TemporaryRadiusChange<O> {
             return Ok(());
         }
         let law_orientation = vrfs.fillet_law_orientation();
+        let joined = law.joined;
         let edge_map = law.edge_map;
         let edge_ivl = vrfs.fillet_law_interval();
 
@@ -1780,18 +1783,22 @@ impl<O: ClassObject + SolutionObject + Ord> TemporaryRadiusChange<O> {
         let (side_v1, side_v2) = access.edge_vertices(side_edge)?;
 
         if edge_v1 == edge_v2 {
-            // A closed edge has a seam, not a free end. Flattening the law here
+            // A closed edge has a seam, not a free end. Flattening a joined law here
             // gives the seam rail a different section from the varying round.
-            return Ok(());
-        }
-        if edge_v1 == side_v1 || edge_v1 == side_v2 {
+            if joined {
+                return Ok(());
+            }
             at_start = 1;
-        }
-        if edge_v2 == side_v1 || edge_v2 == side_v2 {
-            at_start = 0;
+        } else {
+            if edge_v1 == side_v1 || edge_v1 == side_v2 {
+                at_start = 1;
+            }
+            if edge_v2 == side_v1 || edge_v2 == side_v2 {
+                at_start = 0;
+            }
         }
 
-        if at_start == crate::topology::brep_data::UNSURE {
+        if joined && at_start == crate::topology::brep_data::UNSURE {
             return Ok(());
         }
         if law_orientation {
@@ -1997,6 +2004,7 @@ impl DirectTemporaryRadiusChange {
             return Ok(());
         }
         let law_orientation = vrfs.fillet_law_orientation();
+        let joined = law.joined;
         let edge_map = law.edge_map;
         let edge_ivl = vrfs.fillet_law_interval();
 
@@ -2022,17 +2030,21 @@ impl DirectTemporaryRadiusChange {
         };
 
         if edge_v1 == edge_v2 {
-            // The shared vertex is a seam, not an end to extend at constant radius.
-            return Ok(());
-        }
-        if edge_v1 == side_v1 || edge_v1 == side_v2 {
+            // The shared vertex is a seam: no end to extend a joined law at constant radius.
+            if joined {
+                return Ok(());
+            }
             at_start = 1;
-        }
-        if edge_v2 == side_v1 || edge_v2 == side_v2 {
-            at_start = 0;
+        } else {
+            if edge_v1 == side_v1 || edge_v1 == side_v2 {
+                at_start = 1;
+            }
+            if edge_v2 == side_v1 || edge_v2 == side_v2 {
+                at_start = 0;
+            }
         }
 
-        if at_start == crate::topology::brep_data::UNSURE {
+        if joined && at_start == crate::topology::brep_data::UNSURE {
             return Ok(());
         }
         if law_orientation {

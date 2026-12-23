@@ -1068,6 +1068,19 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// [`HeldKernel::fillet_variable_chain`] with the rounds joined at the joints, for the
+    /// chains it refuses: the chain may close on itself, and where the radius turns at a joint
+    /// each edge keeps its own side of the law. `None`: the router runs solidcore's.
+    fn fillet_variable_joined(
+        &self,
+        _body: &dyn HeldBody,
+        _edges: &[crate::Vec3],
+        _start: crate::Vec3,
+        _law: &crate::op_values::RadiusSpline,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
     /// A constant round of the edges of `body` nearest `edges` at `radius`; where that is too
     /// large, each edge it does not fit on alone tapered to the room along it. The result held by
     /// this kernel, with its history over `[body]`, and the taper of each edge in `edges`' order

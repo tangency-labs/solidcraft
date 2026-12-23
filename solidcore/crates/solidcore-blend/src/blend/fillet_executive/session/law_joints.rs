@@ -61,7 +61,9 @@ struct JointSide {
 }
 
 impl FilletSession<'_> {
-    /// Notes the surfaces of the variable rounds, as the merge copies them into the target.
+    /// Notes the surfaces of the variable rounds whose laws are joined
+    /// ([`FilletLaw::joined`](crate::blend::fillet_standard_solver::p1::FilletLaw)), as the
+    /// merge copies them into the target.
     ///
     /// # Errors
     /// Those of the geometries' surfaces.
@@ -71,6 +73,9 @@ impl FilletSession<'_> {
             let SolverObject::VariableRadius(vr) = solver else {
                 continue;
             };
+            if !vr.fillet_law().joined {
+                continue;
+            }
             let base = &vr.curve_based.solver;
             for geom in base.fillet_geoms() {
                 if let Some(surface) = self.objects.fillet_surface(geom)? {

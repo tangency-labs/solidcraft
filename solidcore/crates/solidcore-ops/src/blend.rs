@@ -8967,10 +8967,8 @@ pub fn fillet_variable_from_section(
 /// # Errors
 /// [`Error::Argument`] for a law as [`fillet_variable`] refuses it, no edges, an index past
 /// the list, an edge given twice or a start point that is not finite; [`Error::Unsupported`]
-/// for a law whose radius is zero inside the chain, and for edges that are not one
-/// chain (a branch, edges apart, an edge no longer than the zone tolerance).
-/// A closed chain requires matching start and end radii; its law starts at the vertex
-/// nearest `start`. The kernel refuses mismatched endpoint radii with that reason;
+/// for a law whose radius is zero inside the chain, and for edges that are not one open
+/// chain (a closed loop, a branch, edges apart, an edge no longer than the zone tolerance);
 /// the refusals of [`blend`]; those of the result contract ([`Contract::Closed`]).
 pub fn fillet_variable_chain_from(
     body: &Body,
@@ -9005,6 +9003,46 @@ pub fn fillet_variable_chain_from_section(
     radii: &[f64],
     section: RoundSection,
 ) -> Result<()> {
+    chain_round(body, edges, start, (degree, knots, radii), section, false)
+}
+
+/// [`fillet_variable_chain_from`] with the rounds joined at the chain's joints, for chains
+/// that one refuses (`FilletLaw::joined_chain_of_radii`): the chain may close on itself, and
+/// where the radius turns at a joint each round keeps its own side of the law, with a corner
+/// built between the two where one edge cannot cover it.
+///
+/// A closed chain requires matching start and end radii; its law starts at the vertex
+/// nearest `start`.
+///
+/// # Errors
+/// As [`fillet_variable_chain_from`], a closed chain not being one of them; the kernel
+/// refuses mismatched endpoint radii on a closed chain, naming them.
+pub fn fillet_variable_joined_from(
+    body: &Body,
+    edges: &[usize],
+    start: [f64; 3],
+    degree: usize,
+    knots: &[f64],
+    radii: &[f64],
+) -> Result<()> {
+    chain_round(
+        body,
+        edges,
+        start,
+        (degree, knots, radii),
+        RoundSection::RollingBall,
+        true,
+    )
+}
+
+fn chain_round(
+    body: &Body,
+    edges: &[usize],
+    start: [f64; 3],
+    (degree, knots, radii): (usize, &[f64], &[f64]),
+    section: RoundSection,
+    joined: bool,
+) -> Result<()> {
     let contract = Contract::Closed;
     if !law_ok(degree, knots, radii) || edges.is_empty() {
         return Err(Error::Argument);
@@ -9031,9 +9069,12 @@ pub fn fillet_variable_chain_from_section(
                 ids.push(e);
             }
             let [x, y, z] = start;
-            let Some(laws) =
-                FilletLaw::chain_of_radii(k, b, &ids, Vec3::new(x, y, z), degree, knots, radii)?
-            else {
+            let chain = if joined {
+                FilletLaw::joined_chain_of_radii
+            } else {
+                FilletLaw::chain_of_radii
+            };
+            let Some(laws) = chain(k, b, &ids, Vec3::new(x, y, z), degree, knots, radii)? else {
                 return Ok(Err(Error::Unsupported(
                     "a radius law along edges that are not one open tangent chain",
                 )));

@@ -131,7 +131,13 @@ pub(crate) fn fillet_variable(body: &Body, edge_at: Vec3, start: Vec3, spline: &
 /// caller) along the whole chain from its end nearest `start`
 /// ([`crate::fillet_variable_spline_chain`]).
 pub(crate) fn fillet_variable_chain(body: &Body, edges: &[Vec3], start: Vec3, spline: &RadiusSpline) -> Result<Body> {
-    imp::variable_chain(body, edges, start, spline)
+    imp::variable_chain(body, edges, start, spline, false)
+}
+
+/// [`fillet_variable_chain`] with the rounds joined at the joints
+/// ([`crate::fillet_variable_spline_joined`]).
+pub(crate) fn fillet_variable_joined(body: &Body, edges: &[Vec3], start: Vec3, spline: &RadiusSpline) -> Result<Body> {
+    imp::variable_chain(body, edges, start, spline, true)
 }
 
 /// How a pick near no edge is refused ([`picked_edges`]): the start of its message, for a caller
@@ -696,16 +702,22 @@ mod imp {
         .map_err(|e| crate::blend::noting_continuation(e, body, &picked.edges, &picked.hidden))
     }
 
-    pub(super) fn variable_chain(body: &Body, edges: &[Vec3], start: Vec3, spline: &RadiusSpline) -> Result<Body> {
+    pub(super) fn variable_chain(body: &Body, edges: &[Vec3], start: Vec3, spline: &RadiusSpline, joined: bool) -> Result<Body> {
         body.require_brep("fillet")?;
         if !start.is_finite() {
             return Err(KernelError::Invalid("the start point must be finite".into()));
         }
         let picked = resolve(body, edges)?;
         let tol = pick_tolerance(body);
-        run(body, "variable fillet", &picked.edges, |b, edge_ids| match edge_ids {
-            Some(edge_ids) => b.fillet_variable_chain_edges(edge_ids, [start.x, start.y, start.z], spline.degree, &spline.knots, &spline.radii),
-            None => b.fillet_variable_chain(&picked.points, tol, [start.x, start.y, start.z], spline.degree, &spline.knots, &spline.radii),
+        run(body, "variable fillet", &picked.edges, |b, edge_ids| {
+            let at = [start.x, start.y, start.z];
+            let RadiusSpline { degree, knots, radii } = spline;
+            match (edge_ids, joined) {
+                (Some(edge_ids), false) => b.fillet_variable_chain_edges(edge_ids, at, *degree, knots, radii),
+                (None, false) => b.fillet_variable_chain(&picked.points, tol, at, *degree, knots, radii),
+                (Some(edge_ids), true) => b.fillet_variable_joined_edges(edge_ids, at, *degree, knots, radii),
+                (None, true) => b.fillet_variable_joined(&picked.points, tol, at, *degree, knots, radii),
+            }
         })
     }
 

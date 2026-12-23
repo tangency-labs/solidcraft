@@ -6,6 +6,7 @@
 //! G2 rounds: [`fillet_g2`], [`fillet_g2_corners`], [`fillet_g2_with_g2_corners`]. Other
 //! sections: [`fillet_two_distances`], [`fillet_chord`]. Varying radii: [`fillet_variable`],
 //! [`fillet_variable_points`], [`fillet_variable_spline`], [`fillet_variable_spline_chain`],
+//! [`fillet_variable_spline_joined`],
 //! [`fillet_tapered`]. A radius per edge: [`fillet_radii`]. Corners cut off:
 //! [`chamfer_vertices`].
 
@@ -173,6 +174,24 @@ pub fn fillet_variable_spline_chain(body: &Body, edges: &[Vec3], start: Vec3, sp
     }
     match which(op) {
         Which::Solidcore => crate::held_kernel::reran(op.name(), || adapter::fillet_variable_spline_chain(body, edges, start, spline)),
+    }
+}
+
+/// [`fillet_variable_spline_chain`] with the rounds joined at the joints, for the chains it
+/// refuses: the chain may close on itself, and where the radius turns at a joint each edge
+/// keeps its own side of the law.
+///
+/// # Errors
+/// As [`fillet_variable_spline`], a chain that does not join end to end, and a closed chain
+/// whose first and last radii differ.
+pub fn fillet_variable_spline_joined(body: &Body, edges: &[Vec3], start: Vec3, spline: &RadiusSpline) -> Result<Body> {
+    let op = OpKind::Fillet;
+    let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| k.fillet_variable_joined(h, edges, start, spline);
+    if let Some(made) = held_body(body, op, || checks::fillet_variable_chain(edges, start, spline), ask) {
+        return made;
+    }
+    match which(op) {
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || adapter::fillet_variable_spline_joined(body, edges, start, spline)),
     }
 }
 
