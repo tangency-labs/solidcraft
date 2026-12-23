@@ -510,15 +510,16 @@ fn meets_across_at_rail(
     Ok(a.cross(b).length() > tangency_tol)
 }
 
-/// Whether the crease piece `crease` lies along the boundary of sheet face `s` its whole length:
-/// the face's classification of it ([`face::p2::classify_free_curve_on_face`]) runs over its
-/// whole interval, every run along an edge of the face, each classified so through its two ends
+/// Whether the crease piece `crease` never enters sheet face `s`: the face's classification of it
+/// ([`face::p2::classify_free_curve_on_face`]) runs over its whole interval, every run along an
+/// edge of the face or off the face. A run along an edge is classified so through its two ends
 /// (on an edge or a vertex of the face), not by the classifier's one point inside a run whose
 /// ends it could not classify. Such a piece is the sheet's own boundary (the rail a face
-/// holds), crossing nothing. A crossing taken for such a piece is dropped, and the trim is then
-/// refused as taking off the body past the sheet (`takes_off_past_the_sheet`): never a wrong
-/// body.
-fn runs_along_sheet_boundary(
+/// holds), carried on past the sheet's corner where the target face is larger than the sheet
+/// (tangency-labs/solidcraft#37609), and crosses nothing. A crossing taken for such a piece is
+/// dropped, and the trim is then refused as taking off the body past the sheet
+/// (`takes_off_past_the_sheet`): never a wrong body.
+fn stays_out_of_sheet_face(
     k: &Kernel,
     sheet: &mut Brep,
     s: FaceId,
@@ -540,8 +541,10 @@ fn runs_along_sheet_boundary(
         )
     };
     Ok(covers
-        && runs.iter().all(|r| {
-            r.mid == PointClassType::Edge && on_boundary(r.start.0) && on_boundary(r.end.0)
+        && runs.iter().all(|r| match r.mid {
+            PointClassType::Edge => on_boundary(r.start.0) && on_boundary(r.end.0),
+            PointClassType::Unknown => true,
+            _ => false,
         }))
 }
 
@@ -3532,21 +3535,22 @@ impl FilletSession<'_> {
                 }
                 // A face that holds a rail is creased only where the sheet crosses it away
                 // from its own boundary: a crease piece that lies along the sheet face's
-                // edges its whole length (the rail the face holds) is the sheet's boundary,
-                // never split along. The sheet of a chamfer wider than the tooth between two
-                // notches ends on the rim at one end and crosses the same rim again past the
-                // tooth; that crossing is a crease like any other.
+                // edges, or off the sheet, its whole length (the rail the face holds, and its
+                // line past the sheet's corner) crosses no sheet, and is never split along.
+                // The sheet of a chamfer wider than the tooth between two notches ends on the
+                // rim at one end and crosses the same rim again past the tooth; that crossing
+                // is a crease like any other.
                 if held_across.contains(&f) && !continues && !is_obstacle {
                     let mut kept = Vec::new();
                     for c in in_face {
-                        if !runs_along_sheet_boundary(k, &mut sheet, s, &c, on_tol)? {
+                        if !stays_out_of_sheet_face(k, &mut sheet, s, &c, on_tol)? {
                             kept.push(c);
                         }
                     }
                     in_face = kept;
                     let mut kept = Vec::new();
                     for (c, taken) in along {
-                        if !runs_along_sheet_boundary(k, &mut sheet, s, &c, on_tol)? {
+                        if !stays_out_of_sheet_face(k, &mut sheet, s, &c, on_tol)? {
                             kept.push((c, taken));
                         }
                     }
