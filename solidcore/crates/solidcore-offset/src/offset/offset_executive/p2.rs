@@ -5289,8 +5289,9 @@ pub fn shell_brep_simple_reporting(
 }
 
 /// The polls a shell's fold trimming may make before it is given up: a count of work, so
-/// the same on every machine.
-const FOLD_TRIM_FUEL: u64 = 1 << 20;
+/// the same on every machine. A wall 1.1 times a spline tip's radius takes about 176,000
+/// with "Certify geometry" on.
+const FOLD_TRIM_FUEL: u64 = 1 << 18;
 
 /// The shell `refused` for a fold, with the fold trimmed, or `refused` again.
 ///

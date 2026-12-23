@@ -833,15 +833,52 @@ fn assert_spline_tip_shell(s: &Session, k: f64, want: f64) {
     assert!(got.is_some_and(|v| (v - want).abs() <= 5e-5 * k * k), "shell volume {got:?}, want {want}");
 }
 
-/// Walls of 1.05 and 1.15 times the tip radius, and 1.15 at ten times the size. The volumes
-/// are the closed form of the test above at walls of 0.105 and 0.115, times `k³`.
+/// Walls of 1.15 times the tip radius, also at ten times the size. The volume is the closed
+/// form of the test above at a wall of 0.115, times `k³`.
 #[test]
 fn shell_trims_spline_tips_at_other_walls_and_sizes() {
-    for (k, wall, want) in [(1.0, 0.105, 0.104_612_735_474_926), (1.0, 0.115, 0.111_040_226_896_123), (10.0, 1.15, 111.040_226_896_123)] {
+    for (k, wall, want) in [(1.0, 0.115, 0.111_040_226_896_123), (10.0, 1.15, 111.040_226_896_123)] {
         let (s, shelled) = shell_spline_tip(k, wall);
         assert_eq!(shelled, Ok(()), "size {k}, wall {wall}");
         assert_spline_tip_shell(&s, k, want);
     }
+}
+
+/// A wall of 1.05 times the tip radius builds with "Certify geometry" off, as a new design has
+/// it. With it on, one trimmed piece's distance is not proved, and the shell is refused for
+/// the fold with the wall that works.
+#[test]
+fn shell_of_a_spline_tip_just_past_its_radius_builds_only_uncertified() {
+    let (_, shelled) = shell_spline_tip(1.0, 0.105);
+    let limit = "the face's offset would fold there; on that side the wall must be thinner than 0.1 mm";
+    assert!(shelled.as_ref().is_err_and(|e| e.contains(limit)), "{shelled:?}");
+    solidcraft_kernel::rigor::following_designs(|| {
+        let (s, shelled) = shell_spline_tip(1.0, 0.105);
+        assert_eq!(shelled, Ok(()));
+        assert_spline_tip_shell(&s, 1.0, 0.104_612_735_474_926);
+    });
+}
+
+/// A loft with no spline tip whose fold the trimming cannot certify: each box of the proof
+/// splits many patches, so the second attempt's work limit must count them. It is refused
+/// as without the trimming.
+#[test]
+fn shell_of_a_folding_loft_is_refused_with_the_wall_limit() {
+    let mut s = crate::session();
+    let spline = [[2.1189, 0.0], [1.0877, 2.3796], [-1.0443, 1.7633], [-2.7097, 0.0], [-0.873, -2.1247], [1.3906, -1.7223]];
+    run(&mut s, "sketch.create", json!({"name":"A","plane":"XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":2.427_301_861_059_554_7}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"name":"Bm","plane":"XY","offset":4}));
+    run(&mut s, "sketch.spline.control_point", json!({"points":spline,"degree":3,"periodic":true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"name":"Ct","plane":"XY","offset":8}));
+    run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.loft", json!({"sections":[{"sketch":"A"},{"sketch":"Bm"},{"sketch":"Ct"}],"operation":"new","body_name":"B"}));
+    let shelled = s.execute("solid.shell", &json!({"body":"B","faces":[[0,0,8]],"thickness":1.6,"direction":"inside"}));
+    let limit = "the face's offset would fold there; on that side the wall must be thinner than 1.04 mm";
+    assert!(shelled.as_ref().is_err_and(|e| e.to_string().contains(limit)), "{:?}", shelled.err());
 }
 
 /// A wall past the tip radius that may not be trimmed: the shell is either right, or refused

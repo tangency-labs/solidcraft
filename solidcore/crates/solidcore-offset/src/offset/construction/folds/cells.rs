@@ -241,7 +241,13 @@ pub fn classify_cell(
         };
         if radius.is_finite() && radius < tolerance * 0.5 {
             let wanted = (Ivl::from(target) + Ivl::from(radius)).hi;
-            let lower = source.distance_lower_bound(Some(original_domain), centre, wanted)?;
+            // One box can split thousands of patches: each counts as work.
+            let lower = source.distance_lower_bound_with_poll(
+                Some(original_domain),
+                centre,
+                wanted,
+                || kernel.check_cancelled(OP),
+            )?;
             if (Ivl::from(lower) - Ivl::from(radius)).lo >= target {
                 continue;
             }
