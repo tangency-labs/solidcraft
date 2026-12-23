@@ -1076,6 +1076,14 @@ stays on its wall, a round wider than both its faces (no ball tangent to one fac
 the other's rim), and every other configuration (a round of several, curved end faces) is trimmed
 at its crease as above. Tests: `round_past_its_wall_on_the_continued_wall.rs`.
 
+A round or chamfer of a whole circular rim between a plane square to its axis and a coaxial
+cylinder, wider than one of the two faces whose far side is a concave coaxial circle (a short
+boss's top rim, a shallow counterbore's rim), is the straight edge's case in the rim's half plane:
+its section past the narrow side, kept at the far circle or rolled past it and trimmed by the
+floor, turned a whole turn about the axis and cut from the part (`blend::rim_run_out`). Every
+face is a turn of the section's pieces (a torus, a cone, the floor), so the result is exact. Test:
+`blend_room.rs` `a_rim_blended_wider_than_a_short_face_beside_it_keeps_or_rolls_past_its_far_edge`.
+
 A lone convex chamfer wider than a face beside its edge whose far edge is concave (a low step's
 top edge), asked to keep edges (`EdgeOverflow::KeepEdges`), keeps that far edge: it runs from its
 distance on the wider face to the far edge, the triangle of the edge, that contact and the far

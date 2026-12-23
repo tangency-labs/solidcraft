@@ -2731,6 +2731,14 @@ pub struct Kernel {
     /// ([`crate::blend::definition_check`]), for the check that every blend face is a
     /// definition. `None` (the default) marks and keeps nothing; it changes no result.
     pub blend_face_log: Option<crate::blend::definition_check::BlendFaceLog>,
+    /// Not upstream: while a round's seam split pass runs (`blend::contact_crossings`), the
+    /// creases of the round's faces that the ball's contacts lie past, each edge with its turn
+    /// (radians) as the roll-over's tangency test measures it. That test takes such an edge as
+    /// tangent where the faces turn by no more than that ([`crate::blend::fillet_solver::p1`]);
+    /// the corners at the rolled rails' ends ask the same test, so they take these creases as
+    /// tangent too, as the rails that end there do. Every other edge keeps its tolerance. Empty
+    /// (the default) changes nothing.
+    pub rolled_creases: Vec<(crate::topology::EdgeId, f64)>,
     /// Not upstream; diagnostic, tests only: while `Some`, each Coons corner patch made
     /// tangent to its sides appends the record of its refinement (every candidate, its
     /// stations and side angles, and the one kept), for tests that replay the choice.
@@ -2930,6 +2938,8 @@ impl Kernel {
             work_counters: WorkCounters::default(),
             // (building cache trees makes no blend faces)
             blend_face_log: None,
+            // (building cache trees rolls no round)
+            rolled_creases: Vec::new(),
             // (building cache trees makes no corner patches)
             coons_tangency_log: RefCell::new(None),
             // (the caller's profiler: the copy's scopes record into its tree)
@@ -3071,6 +3081,7 @@ impl Kernel {
             blend_operation_scopes: Arc::default(),
             work_counters: WorkCounters::default(),
             blend_face_log: None,
+            rolled_creases: Vec::new(),
             coons_tangency_log: RefCell::new(None),
             #[cfg(feature = "profile")]
             profiler: crate::profile::Profiler::default(),
