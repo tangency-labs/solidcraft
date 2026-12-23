@@ -356,12 +356,10 @@ fn extend_side_world(
                 "the extension moved the source's net",
             ));
         }
-        if !super::knot_fixup_preserves(out.u_knots())
-            || !super::knot_fixup_preserves(out.v_knots())
-        {
+        let Some(made) = super::extension_surface(net, &out) else {
             return Ok(Built::NotExact);
-        }
-        Ok(Built::Surface(BSplineSurface::from_gw_nurb(&out), bound))
+        };
+        Ok(Built::Surface(made, bound))
     };
     // the iso across the side at its middle, from the side (0) to the extension's end (1)
     let from_end = side.at(&dom);
@@ -605,7 +603,8 @@ fn extend_side_local(
     };
     // The probes that steer the solve for an extension parameter are plain evaluations in
     // the local frame: they may be asked far past what is certified, and nothing is accepted
-    // from them. The extension finally built is measured by `measure`.
+    // from them. The extension finally built is measured by `measure`, and where the two
+    // lengths differ by more than the stop the parameter is settled on `measure`'s ([`settle`]).
     let probe = |s: &BSplineSurface| -> Result<Measure> {
         let x0 = s.evaluate_point(at(s, 0.0))?;
         let x1 = s.evaluate_point(at(s, 1.0))?;
@@ -684,20 +683,47 @@ fn extend_side_local(
             }
         }
     };
-    let g = made(e)?.ok_or_else(|| {
-        SolidError::surface(
-            OP,
-            SurfaceFailure::Defect {
-                why: "the extension at the distance the solve reached could not be made, though the solve returns only an ask it made and measured, and making an ask is deterministic",
-            },
-        )
-    })?;
-    let across = across_of(&g)?;
-    let bound = g.bound;
-    let grown = g.world;
+    let extension = |e: f64| -> Result<(super::local_iso::Made, Across)> {
+        let g = made(e)?.ok_or_else(|| {
+            SolidError::surface(
+                OP,
+                SurfaceFailure::Defect {
+                    why: "the extension at the distance the solve reached could not be made, though the solve returns only an ask it made and measured, and making an ask is deterministic",
+                },
+            )
+        })?;
+        let across = across_of(&g)?;
+        Ok((g, across))
+    };
+    let (mut e, (mut g, mut across)) = (e, extension(e)?);
     // the points' size, as in the world frame: the centre's distance from the origin and
     // the radius
     let size = c.length() + r;
+    // The probe turns the side's own radius through the angle between the iso's ends; the
+    // acceptance measures the chord between them. Where the stored points are off the sphere
+    // by their rounding (`d` at the extension's end) the two differ by `d tan(angle / 2)`,
+    // which far from the origin is past the stop (solidcraft#32235): the parameter is then
+    // settled on the length that is accepted. An ask the probe's length already meets is kept.
+    if let Some(goal) = goal {
+        if !solved_length_met(&across, g.bound, goal, size, e <= least) {
+            let measured = |e: f64| -> Result<Probe> {
+                let Some(g) = made(e)? else {
+                    return Ok(Probe::WeightVanishes);
+                };
+                match measure(&g) {
+                    Ok(m) => Ok(Probe::Value(m.length)),
+                    Err(SolidError::ExtendRefused { .. }) => Ok(Probe::NotExact),
+                    Err(other) => Err(other),
+                }
+            };
+            if let Some(settled) = settle(&measured, goal, e, least)? {
+                e = settled;
+                (g, across) = extension(e)?;
+            }
+        }
+    }
+    let bound = g.bound;
+    let grown = g.world;
     // a length solved for is met, or the extension is refused naming a length that works
     if goal.is_some_and(|goal| !solved_length_met(&across, bound, goal, size, e <= least)) {
         return Err(refused(
@@ -705,7 +731,7 @@ fn extend_side_local(
             super::workable(Some(&across), bound),
         ));
     }
-    // The certificate is sized on the sphere's own radius, not the centre's position.
+    // The certificate is sized on the ball and its extension, not the centre's position.
     certify_circle_local(&grown, side, middle, c)?;
     Ok(Some((grown, across, capped, bound)))
 }
@@ -899,6 +925,63 @@ fn bisect(
     Ok(hi)
 }
 
+/// The parameter near `e` where `f` (increasing) is within `MEET` of `target`, for an `e`
+/// solved on another measure of the same length: bracketed from `e` by the share of the target
+/// `f` misses it by, doubled until it is on the other side, then bisected ([`bisect`]). `None`
+/// where the bracket meets an ask that cannot be made or measured, or `least` with `f` still
+/// past the target: `e` stays the answer there.
+pub(super) fn settle(
+    f: &dyn Fn(f64) -> Result<Probe>,
+    target: f64,
+    e: f64,
+    least: f64,
+) -> Result<Option<f64>> {
+    let Probe::Value(v) = f(e)? else {
+        return Ok(None);
+    };
+    let short = v < target;
+    let mut step = 2.0 * e * ((v - target).abs() / target).max(f64::EPSILON);
+    for _ in 0..BRACKET_TRIES {
+        let m = if short {
+            e + step
+        } else {
+            (e - step).max(least)
+        };
+        let Probe::Value(w) = f(m)? else {
+            return Ok(None);
+        };
+        if short && w >= target {
+            return within_bracket(bisect(f, target, e, m, least));
+        }
+        if !short && w < target {
+            return within_bracket(bisect(f, target, m, e, least));
+        }
+        if !short && m <= least {
+            return Ok(None);
+        }
+        step *= 2.0;
+    }
+    Ok(None)
+}
+
+/// [`settle`]'s answer from its [`bisect`]: an ask inside the bracket that cannot be made or
+/// measured leaves `e` the answer (`None`), as a bracket end that cannot does, so the length is
+/// refused naming one that works rather than failing; any other error is passed on.
+fn within_bracket(found: Result<f64>) -> Result<Option<f64>> {
+    match found {
+        Ok(e) => Ok(Some(e)),
+        Err(e)
+            if matches!(
+                e.surface_failure(),
+                Some(SurfaceFailure::ExtensionNotMadeInBracket)
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Whether the iso across `side` of `s` at the side's middle `middle` lies in a plane:
 /// every determinant of three spread homogeneous control points (from the centre `c`) and
 /// a fourth is zero within its rounding (`size` the points' absolute size), and the three
@@ -981,9 +1064,12 @@ fn certify_circle(
     Ok(())
 }
 
-/// The local-frame certificate: the extraction's world-sized input budget is kept
-/// separate from the local determinant's arithmetic, so a far-away, perfectly spread
-/// plane is not read as rank-deficient.
+/// The local-frame certificate: the net is moved into the ball's own frame (centre `c` at
+/// the origin) before the iso is extracted, so the extraction's rounding, like the
+/// determinant's, is sized on the ball and its extension and not on the centre's distance
+/// from the origin. Far out, a budget sized on the world coordinates covered the plane's own
+/// minor and a perfectly spread plane was refused as not exact (solidcraft#32235). The stored
+/// points' own rounding stays sized on where they are stored, once.
 fn certify_circle_local(s: &BSplineSurface, side: BoxSide, middle: Point2, c: Vec3) -> Result<()> {
     let net = s.gw_nurb().ok_or_else(|| {
         SolidError::surface(
@@ -999,35 +1085,36 @@ fn certify_circle_local(s: &BSplineSurface, side: BoxSide, middle: Point2, c: Ve
     } else {
         (middle.x, Direction::V)
     };
-    let iso = extract_iso_crv(net, t, dir)?;
-    // Extraction happens BEFORE translation and therefore still has a
-    // world-sized input budget. Keep it separate from the local determinant's
-    // arithmetic; using world-sized row magnitudes also for its rank test would
-    // incorrectly declare a far-away, perfectly spread plane rank-deficient.
-    let degree = if side.is_u() { net.q() } else { net.p() };
-    let mut input = 0.0_f64;
-    for p in net.cpts().iter().flatten() {
-        let w = if p.w == NOW { 1.0 } else { p.w };
-        input = input.max(
-            p.x.abs().max(p.y.abs()).max(p.z.abs())
-                + (1.0 + c.x.abs().max(c.y.abs()).max(c.z.abs())) * w.abs(),
-        );
+    // The net in the ball's frame: each homogeneous point `(w x, w y, w z, w)` moved to
+    // `(w (x - c), w)`, each coordinate one fused rounding of its exact local value, so its
+    // error is a rounding of the local coordinate and never of `c w` at the centre's size.
+    let mut local_net = net.clone();
+    let (mut input, mut stored) = (0.0_f64, 0.0_f64);
+    for (i, row) in net.cpts().iter().enumerate() {
+        for (j, p) in row.iter().enumerate() {
+            let w = if p.w == NOW { 1.0 } else { p.w };
+            stored = stored.max(p.x.abs().max(p.y.abs()).max(p.z.abs()));
+            let q = local_net.cpt_mut(i, j)?;
+            q.x = (-c.x).mul_add(w, p.x);
+            q.y = (-c.y).mul_add(w, p.y);
+            q.z = (-c.z).mul_add(w, p.z);
+            input = input.max(q.x.abs().max(q.y.abs()).max(q.z.abs()) + w.abs());
+        }
     }
-    // Convex de Boor extraction: <=12q+4 operations on a path; the extra
-    // four cover input/translation and evaluating this bound (Higham §3).
-    let error = gamma(12 * degree + 8) * input * (1.0 + gamma(8));
+    let iso = extract_iso_crv(&local_net, t, dir)?;
+    let degree = if side.is_u() { net.q() } else { net.p() };
+    // Convex de Boor extraction: <=12q+4 operations on a path; the extra five cover the
+    // translation's rounding (relative to the local coordinate) and evaluating this bound
+    // (Higham §3). Every input is local, so that budget is the ball's size, not the world's.
+    // The stored points themselves are known only to their rounding where they are stored, as
+    // `lies_on` reads a net (`|H| + |O| W`): far out a few ulps of the world coordinates, which
+    // no frame they are read in makes smaller. That is the one place the world's size enters.
+    let error = (gamma(12 * degree + 9) * input + gamma(4) * stored) * (1.0 + gamma(8));
     let mut rows: Vec<[f64; 4]> = Vec::new();
     let mut mags: Vec<f64> = Vec::new();
     for p in iso.cpts() {
         let w = if p.w == NOW { 1.0 } else { p.w };
-        // One fused rounding per local coordinate, already covered by the
-        // determinant's `gamma_32` below; never round C w separately at |C|.
-        let local = [
-            (-c.x).mul_add(w, p.x),
-            (-c.y).mul_add(w, p.y),
-            (-c.z).mul_add(w, p.z),
-            w,
-        ];
+        let local = [p.x, p.y, p.z, w];
         mags.push(local.iter().fold(0.0_f64, |m, x| m.max(x.abs())));
         rows.push(local);
     }
@@ -1141,5 +1228,59 @@ mod tests {
         let q = Vec3::new(-1.0, 1.0, 0.0);
         let theta = farthest_from_pole(q, a, b);
         assert!((theta - 0.75 * PI).abs() <= 1e-15, "{theta}");
+    }
+
+    /// The circle certificate in the ball's frame (solidcraft#32235) still refuses an iso off
+    /// its plane. A half circle of radius 10 round `c` (two rational quarter arcs along u, their
+    /// middle points of weight 1/sqrt 2), lofted along v from `z = c.z` to `c.z + 2`, so its
+    /// u-iso at `v = 0.5` lies in the plane `z = c.z + 1`: certified at the origin and far out.
+    /// Then the first arc's middle point on the `v = 0` row is raised by `d`, so the iso's sits
+    /// `d / 2` off the plane: refused. By hand, the iso's ends and middle (10, 0, 1, 1),
+    /// (0, 10, 1, 1), (-10, 0, 1, 1) in the ball's frame give the minors m012 = 200 and
+    /// m013 = 200 (m023 = m123 = 0), so the raised point's determinant is -100 d w. The
+    /// budget it is held to is under 6e-9 at the origin and under 1e-5 far out (the stored
+    /// points' rounding, near 2e5 there), so d = 1e-8 at the origin and 1e-4 at both are past it
+    /// a hundred times or more.
+    #[test]
+    fn an_iso_off_its_plane_is_still_refused_in_the_balls_frame() {
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as Net;
+        let half = |c: Vec3, d: f64| -> BSplineSurface {
+            let h = std::f64::consts::FRAC_1_SQRT_2;
+            let arc = [
+                (10.0, 0.0, 1.0),
+                (10.0, 10.0, h),
+                (0.0, 10.0, 1.0),
+                (-10.0, 10.0, h),
+                (-10.0, 0.0, 1.0),
+            ];
+            let rows: Vec<Vec<CPoint>> = arc
+                .iter()
+                .enumerate()
+                .map(|(i, &(x, y, w))| {
+                    [0.0, 2.0]
+                        .iter()
+                        .enumerate()
+                        .map(|(j, &z)| {
+                            let z = if i == 1 && j == 0 { z + d } else { z };
+                            CPoint::new((c.x + x) * w, (c.y + y) * w, (c.z + z) * w, w)
+                        })
+                        .collect()
+                })
+                .collect();
+            let u = vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0];
+            let net = Net::new(rows, 2, 1, u, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+            BSplineSurface::from_gw_nurb(&net)
+        };
+        let middle = Point2::new(0.5, 0.5);
+        let far = Vec3::new(100_000.0, -200_000.0, 50_000.0);
+        for (c, raised) in [(Vec3::ZERO, &[1e-8, 1e-4][..]), (far, &[1e-4][..])] {
+            let flat = certify_circle_local(&half(c, 0.0), BoxSide::UMin, middle, c);
+            assert!(flat.is_ok(), "{c:?}: {flat:?}");
+            for &d in raised {
+                let off = certify_circle_local(&half(c, d), BoxSide::UMin, middle, c);
+                assert!(off.is_err(), "{c:?}, raised {d}: certified");
+            }
+        }
     }
 }
