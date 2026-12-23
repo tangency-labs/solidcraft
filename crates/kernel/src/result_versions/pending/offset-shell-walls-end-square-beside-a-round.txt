@@ -1,0 +1,1 @@
+offset: a shell open at a round, its wall too thick for the walls beside it to reach the round, builds with them ending square where it was refused (#36737)

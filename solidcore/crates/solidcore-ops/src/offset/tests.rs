@@ -3747,6 +3747,72 @@ fn a_block_open_at_a_split_round_shells_with_its_walls_cut_square() {
     }
 }
 
+/// A 60 x 40 x 20 block with the upright edge at the origin rounded 5, shelled inward and open
+/// at the round (#36737). The insets x = t and y = t of the two walls beside it meet on the
+/// round's side of the opening while t < 5 (1 - 1 / sqrt 2) = 1.4645: both walls run on to the
+/// round, and the cavity's section is the rectangle (60 - 2t)(40 - 2t) less what of the square
+/// [t, 5]^2 lies outside the circle about (5, 5): with a = 5 - t and b = sqrt(25 - a^2),
+///
+/// A = a (a - b) - 25 / 2 (asin(a / 5) - asin(b / 5)).
+///
+/// Past that they would meet each other before they reach the round, so each ends square where
+/// the round begins: the section is the rectangle and what of the round's quarter circle lies
+/// outside it, (60 - 2t)(40 - 2t) + 25 pi / 4 - (5 - t)^2, and the shell says so. The height of
+/// the cavity is 20 - 2t either way, so a wall of 10 leaves none.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_block_open_at_a_round_too_far_for_its_walls_shells_with_them_cut_square() {
+    all_fixes();
+    let quarter = 25.0 * PI / 4.0;
+    let whole = 20.0 * (2400.0 - 25.0 + quarter);
+    let block = || {
+        let b = make_box([0.0; 3], [60.0, 40.0, 20.0]).unwrap();
+        let edge = edge_at(&b, [0.0, 0.0, 10.0]);
+        blend(&b, Blend::Round, &[edge], &[5.0], &[], Corners::Filled).unwrap();
+        let o = order(&b);
+        let k = Kernel::default();
+        let round: Vec<usize> = (0..o.faces.len())
+            .filter(|&i| {
+                let at = face_bounding_box(&k, &b.lock(), o.faces[i], true).unwrap();
+                at.max().x < 5.0 + 1e-6 && at.max().y < 5.0 + 1e-6
+            })
+            .collect();
+        assert_eq!(round.len(), 1);
+        (b, o, round)
+    };
+    for t in [1.45, 1.46, 1.47, 1.48, 1.6, 3.0] {
+        let (b, o, open) = block();
+        let notes = match super::shell_with_walls(&b, &o, &open, -t, Contract::Proved) {
+            Ok(notes) => notes,
+            Err(e) => panic!("wall {t}: {e:?}"),
+        };
+        assert!(b.is_manifold_solid().unwrap(), "wall {t}");
+        assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+        let rect = (60.0 - 2.0 * t) * (40.0 - 2.0 * t);
+        let a: f64 = 5.0 - t;
+        let square = t > 5.0 * (1.0 - 0.5f64.sqrt());
+        let section = if square {
+            rect + quarter - a * a
+        } else {
+            let c = (25.0 - a * a).sqrt();
+            rect - (a * (a - c) - 12.5 * ((a / 5.0).asin() - (c / 5.0).asin()))
+        };
+        let v = whole - (20.0 - 2.0 * t) * section;
+        assert!(rel(volume(&b), v) < 1e-9, "wall {t}: {} {v}", volume(&b));
+        let said: &[super::ShellNote] = if square {
+            &[super::ShellNote::SquareEnds]
+        } else {
+            &[]
+        };
+        assert_eq!(notes, said, "wall {t}");
+    }
+    let (b, o, open) = block();
+    assert!(matches!(
+        shell(&b, &o, &open, -10.0),
+        Err(Error::WallLeavesNoRoom { .. })
+    ));
+}
+
 /// The capsule with its ball turned 70 degrees first, so that the sphere's pole lies 1.7 from
 /// the edge where the dome begins and its seam runs across the dome, the dome split across and
 /// upright (#33991): the same solid as the capsule, so 124 pi for a wall of 1. The joined

@@ -293,7 +293,7 @@ pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
 
 /// [`crate::shell`] through SMLib, with each place where a feature it left solid leaves the wall
 /// thicker than asked.
-pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Body, Vec<solidcraft_kernel_api::ThickWall>)> {
+pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Body, Vec<solidcraft_kernel_api::ShellNote>)> {
     if !(thickness.is_finite() && thickness > 1e-6) {
         return Err(KernelError::Invalid("shell thickness must be positive".into()));
     }
@@ -349,11 +349,14 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     };
     let h = h.and_then(|h| with_offsets(&r, b, h, thickness));
     let point = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
-    let walls = walls.into_iter().map(|w| solidcraft_kernel_api::ThickWall {
-        face: b.nearest_face(point(w.outside)).map(|(_, face)| face),
-        at: point(w.at),
-        thickness: w.thickness,
-        asked: thickness,
+    let walls = walls.into_iter().map(|note| match note {
+        solidcraft_smlib::ShellNote::ThickWall(w) => solidcraft_kernel_api::ShellNote::ThickWall(solidcraft_kernel_api::ThickWall {
+            face: b.nearest_face(point(w.outside)).map(|(_, face)| face),
+            at: point(w.at),
+            thickness: w.thickness,
+            asked: thickness,
+        }),
+        solidcraft_smlib::ShellNote::SquareEnds => solidcraft_kernel_api::ShellNote::SquareEnds { asked: thickness },
     });
     let walls = walls.collect();
     Ok((r.with_checked_history(h, &record::counts(&[b])), walls))

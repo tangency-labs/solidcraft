@@ -54,6 +54,10 @@ pub(super) enum OpenSplits {
     Joined,
     /// Takes them as they were picked.
     Apart,
+    /// As [`Self::Apart`], and no wall ends on an open face it runs smoothly into: each ends
+    /// square at the edge there. For a shell refused because such walls meet each other before
+    /// they reach the face.
+    Square,
 }
 
 /// An edge between two open faces on one surface, and the two faces.
@@ -134,6 +138,24 @@ fn improves(before: &[Met], after: &[Met], pieces: &BTreeSet<FaceId>) -> bool {
     };
     let (was, is) = (lacking(before), lacking(after));
     is.is_subset(&was) && (is.len() < was.len() || was.is_empty())
+}
+
+/// Whether a wall of `b`'s inward shell by `wall` > 0, open at `open`, would end on an open
+/// face it runs smoothly into, rather than square at the edge there.
+///
+/// # Errors
+///
+/// Those of copying `b` and of the tangency test; a cancellation, or an unported step.
+pub(super) fn any_wall_ends_on_an_opening(
+    k: &Kernel,
+    b: &Brep,
+    open: &[FaceId],
+    wall: f64,
+) -> Result<bool> {
+    let mut copy = b.clone_standing_for_self_keeping_definitions()?;
+    Ok(crossings(k, &mut copy, open, wall)?
+        .iter()
+        .any(|met| met.held))
 }
 
 /// Each wall of `b` beside a face of `open` that it runs smoothly into, whose offset by `wall`

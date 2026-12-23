@@ -253,6 +253,8 @@ pub struct OffsetExecutive {
     merge_results: bool,
     create_offset_solid: bool,
     shell_faces: Vec<FaceId>,
+    /// Not upstream (solidcraft#36737): no wall is mated to an open face it runs smoothly into.
+    square_openings: bool,
     /// The cavity source's collapsed triangles were given planar charts.
     pub(super) recharted_shell_triangles: bool,
     offset_brep: Option<Brep>,
@@ -437,6 +439,7 @@ impl OffsetExecutive {
             merge_results: false,
             create_offset_solid: false,
             shell_faces: Vec::new(),
+            square_openings: false,
             recharted_shell_triangles: false,
             offset_brep: None,
             closing_faces: Vec::new(),
@@ -576,6 +579,13 @@ impl OffsetExecutive {
                 *f = new;
             }
         }
+    }
+
+    /// Not upstream (solidcraft#36737): a wall that runs smoothly into an open face ends square
+    /// at the edge there, whether or not its offset crosses the face
+    /// ([`Self::record_open_face_crossings`] records none).
+    pub(super) fn set_square_openings(&mut self, value: bool) {
+        self.square_openings = value;
     }
 
     /// Sets `m_bInset`.
@@ -1186,6 +1196,7 @@ impl OffsetExecutive {
         original: &mut Brep,
     ) -> Result<()> {
         if self.shell_faces.is_empty()
+            || self.square_openings
             || !self.local_faces.is_empty()
             || !self.inset
             || !self.extend_convex_edges

@@ -54,7 +54,8 @@ use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
 use crate::offset::offset_executive::consumed::{beyond_shoulder, plane, within_width};
 use crate::offset::offset_executive::p2::{
-    inset_face_collapses, inset_face_folds, shell_brep_simple, ShellOptions,
+    inset_face_collapses, inset_face_folds, shell_brep_simple, shell_brep_simple_reporting,
+    ShellOptions,
 };
 use crate::offset::wall_room::{feature_wall_room, thicker_under_a_cap, WallRoom};
 use crate::primitive::api_primitives::create_sphere;
@@ -875,11 +876,13 @@ pub fn shell_brep(
     options: ShellOptions,
     open: &[FaceId],
 ) -> Result<Brep> {
-    shell_brep_with_walls(k, b, options, open).map(|(made, _)| made)
+    shell_brep_with_walls(k, b, options, open).map(|(made, ..)| made)
 }
 
 /// [`shell_brep`], with each place where a feature it left solid leaves the wall thicker than
-/// asked ([`ThickWall`], solidcraft#36479): one for each such feature, none for most shells.
+/// asked ([`ThickWall`], solidcraft#36479): one for each such feature, none for most shells;
+/// and whether walls end square at an open face they run smoothly into
+/// (`SimpleShell::square_ends`, solidcraft#36737).
 ///
 /// # Errors
 ///
@@ -889,7 +892,7 @@ pub fn shell_brep_with_walls(
     b: &Brep,
     options: ShellOptions,
     open: &[FaceId],
-) -> Result<(Brep, Vec<ThickWall>)> {
+) -> Result<(Brep, Vec<ThickWall>, bool)> {
     // (solidcraft#22788) a dome whose inset ball is a void of its own is decided up front from
     // the geometry: the shell's own construction keeps the dome's rim edge, which has no image
     // there, and refuses the body as no manifold solid
@@ -910,21 +913,21 @@ pub fn shell_brep_with_walls(
             .into_error());
         }
         if !found.is_empty() {
-            if let Some(made) = shell_taking_off_thin_features(k, b, options, None)? {
-                return Ok(made);
+            if let Some((made, walls)) = shell_taking_off_thin_features(k, b, options, None)? {
+                return Ok((made, walls, false));
             }
         }
     }
     let closed_inward = options.offset.distance < 0.0 && open.is_empty();
-    let refused = match shell_brep_simple(k, b, options, open) {
+    let refused = match shell_brep_simple_reporting(k, b, options, open) {
         Err(e) if closed_inward && refused_for_a_thin_feature(&e) => {
             match shell_taking_off_thin_features(k, b, options, Some(&e))? {
-                Some(made) => return Ok(made),
+                Some((made, walls)) => return Ok((made, walls, false)),
                 None => e,
             }
         }
         Err(e) => e,
-        Ok(made) => return Ok((made, Vec::new())),
+        Ok(made) => return Ok((made.shell, Vec::new(), made.square_ends)),
     };
     // (solidcraft#18284) a refusal where two crossing bosses' insets miss each other names
     // that cause and the wall the shell must stay under, in place of what the unmated edge

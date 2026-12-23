@@ -87,7 +87,8 @@ use crate::boolean::merge::p4::{
 };
 use crate::error::offset::OffsetFailure;
 use crate::error::{
-    EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_INVALID_INPUT, SM_ERR_NULL_POINTER,
+    EntityRef, Failure, Reason, Result, SolidError, SM_ERR, SM_ERR_INVALID_INPUT,
+    SM_ERR_NULL_POINTER,
 };
 use crate::geom::a_object::BooleanOperation;
 use crate::geom::attribute::AttributeStore;
@@ -2028,9 +2029,14 @@ impl OffsetExecutive {
                 && bp1::num_faces(&shell) > 0
                 && !brep_is_manifold_solid(&shell)?
             {
-                if let Some(again) =
-                    shell_cutting_necks(kernel, source, options, faces, notifications)?
-                {
+                if let Some(again) = shell_cutting_necks(
+                    kernel,
+                    source,
+                    options,
+                    faces,
+                    splits == OpenSplits::Square,
+                    notifications,
+                )? {
                     shell = again;
                 }
             }
@@ -5425,6 +5431,9 @@ pub struct SimpleShell {
     /// The faces whose seam was not turned clear of their holes before the shell, or not
     /// turned back after it, each with its cause ([`SeamReport`]).
     pub seams: SeamReport,
+    /// Whether walls that run smoothly into an open face end square at its edges because they
+    /// meet each other before they reach it ([`shell_brep_simple_reporting`]).
+    pub square_ends: bool,
 }
 
 /// (not upstream) [`api_shell_brep_full`] with notification identities of its own,
@@ -5452,6 +5461,12 @@ pub struct SimpleShell {
 /// meet each other before they reach the opening (a block open at a round along its edge) build
 /// with the round in two pieces and are refused with it in one (solidcraft#33991).
 ///
+/// Where an edge of the wall still closes to nothing and walls were to end on an open face
+/// they run smoothly into, the shell is made once more with those walls ending square at the
+/// face's edges ([`OpenSplits::Square`]), kept only where it passes the full check, and
+/// reported so ([`SimpleShell::square_ends`]): a block open at a round along its edge, the
+/// wall too thick for the two walls beside it to reach the round (solidcraft#36737).
+///
 /// # Errors
 ///
 /// Those of [`api_shell_brep_full`]; a cancellation, or an unported step, of a seam's turn.
@@ -5470,15 +5485,42 @@ pub fn shell_brep_simple_reporting(
     if options.offset.distance >= 0.0 {
         return Err(refused);
     }
-    match super::open_splits::any(kernel, original, faces) {
-        Ok(false) => return Err(refused),
+    let split = match super::open_splits::any(kernel, original, faces) {
         Err(e) if e.is_cancelled() => return Err(e),
         // where even finding them fails, it fails the join too
-        Ok(true) | Err(_) => {}
+        r => r.unwrap_or(true),
+    };
+    if split {
+        match shell_trying_clearances(kernel, original, options, faces, OpenSplits::Apart) {
+            Err(e) if !e.is_cancelled() => {}
+            r => return r,
+        }
     }
-    match shell_trying_clearances(kernel, original, options, faces, OpenSplits::Apart) {
-        Err(e) if !e.is_cancelled() => Err(refused),
-        r => r,
+    if !matches!(
+        refused.failure().map(|f| &f.reason),
+        Some(Reason::Offset(OffsetFailure::EdgeVanishes { .. }))
+    ) {
+        return Err(refused);
+    }
+    let wall = -options.offset.distance;
+    match super::open_splits::any_wall_ends_on_an_opening(kernel, original, faces, wall) {
+        Ok(true) => {}
+        Err(e) if e.is_cancelled() => return Err(e),
+        Ok(false) | Err(_) => return Err(refused),
+    }
+    match shell_trying_clearances(kernel, original, options, faces, OpenSplits::Square) {
+        Ok(mut made) => {
+            let mut copy = made.shell.clone_standing_for_self()?;
+            let checked = crate::error::ignored(standing(kernel, &mut copy))?;
+            if checked.is_some_and(|s| s.check.failures().next().is_none()) {
+                made.square_ends = true;
+                Ok(made)
+            } else {
+                Err(refused)
+            }
+        }
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Err(refused),
     }
 }
 
@@ -5648,6 +5690,7 @@ fn shell_of_cleared(
             not_cleared: core::mem::take(&mut cleared.not_cleared),
             not_restored,
         },
+        square_ends: false,
     })
 }
 
@@ -5818,6 +5861,7 @@ fn shell_cutting_necks(
     original: &Brep,
     options: ShellOptions,
     faces: &[FaceId],
+    square_openings: bool,
     notifications: &mut OffsetNotifications<'_>,
 ) -> Result<Option<Brep>> {
     let t = -options.offset.distance;
@@ -5832,7 +5876,15 @@ fn shell_cutting_necks(
     else {
         return Ok(None);
     };
-    match super::isolated::shell_offset(kernel, &mut source, options, &open, false, notifications) {
+    match super::isolated::shell_offset(
+        kernel,
+        &mut source,
+        options,
+        &open,
+        false,
+        square_openings,
+        notifications,
+    ) {
         Ok(made) if brep_is_manifold_solid(&made)? => Ok(Some(made)),
         Err(e) if e.is_cancelled() => Err(e),
         _ => Ok(None),
@@ -5894,6 +5946,7 @@ fn run_shell_offset(
             executive.set_approximation_tol_3d(coarse);
         }
         executive.use_creator_tangency_tol(kernel);
+        executive.set_square_openings(splits == OpenSplits::Square);
         return executive.do_solid_offset(
             kernel,
             Some(original),
@@ -5907,6 +5960,7 @@ fn run_shell_offset(
         options,
         &open,
         triangles,
+        splits == OpenSplits::Square,
         notifications,
     )
 }

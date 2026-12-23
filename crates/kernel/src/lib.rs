@@ -275,7 +275,7 @@ pub use solidcraft_kernel_api::watch;
 /// solidcore adapter re-exports, so the stub build has them too.
 pub use solidcraft_kernel_api::{
     ChamferCorner, ChamferSide, Construction, Continuity, DraftCorner, EndChamfer, ErrorCode, FilletOverflow, FilletTurn, OffsetCause, OffsetCorners,
-    OffsetKeptApart, RailFit, SweepOrientation, ThickWall, TrimKeep,
+    OffsetKeptApart, RailFit, ShellNote, SweepOrientation, ThickWall, TrimKeep,
 };
 /// What a body's check found, kernel-api's, in every build.
 pub use solidcraft_kernel_api::{Checked, NotChecked};

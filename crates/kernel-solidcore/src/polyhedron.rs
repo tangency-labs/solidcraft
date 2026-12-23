@@ -206,7 +206,7 @@ pub fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
 }
 
 /// [`shell`], with each place where a feature it left solid leaves the wall thicker than asked.
-pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Body, Vec<solidcraft_kernel_api::ThickWall>)> {
+pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Body, Vec<solidcraft_kernel_api::ShellNote>)> {
     let _span = solidcraft_profile::span("kernel", "shell");
     // SMLib's limit, which it reports only as "invalid argument".
     if thickness.is_finite() && thickness > 1e6 {

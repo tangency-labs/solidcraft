@@ -799,9 +799,10 @@ impl Brep {
         self.shell_faces_with_walls(open, thickness).map(|(made, _)| made)
     }
 
-    /// [`Brep::shell_faces`], with each place where a feature the shell left solid leaves the
-    /// wall thicker than asked (its faces cannot be offset by the wall): none for most shells.
-    pub fn shell_faces_with_walls(&self, open: &[usize], thickness: f64) -> Result<(Brep, Vec<crate::ThickWall>)> {
+    /// [`Brep::shell_faces`], with what the shell has to say: each place where a feature it left
+    /// solid leaves the wall thicker than asked (its faces cannot be offset by the wall), and
+    /// walls ending square at an opening. Nothing for most shells.
+    pub fn shell_faces_with_walls(&self, open: &[usize], thickness: f64) -> Result<(Brep, Vec<crate::ShellNote>)> {
         let mut walls = Vec::new();
         let r = core::offset::shell_faces(self.core(), open, thickness).map(|(made, thick)| {
             walls = thick;

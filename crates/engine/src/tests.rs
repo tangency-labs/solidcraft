@@ -1096,6 +1096,27 @@ fn rel(a: f64, b: f64) -> f64 {
     (a - b).abs() / b.abs().max(1e-12)
 }
 
+/// #36737: a shell open at a round of radius 5, the wall too thick for the two walls beside it to
+/// reach the round (past 5 (1 - 1 / sqrt 2) = 1.4645), builds with them ending square at the
+/// round's edges and says so. The part is 20 (2400 - 25 + 25 pi / 4) less a cavity 20 - 2t high of
+/// section (60 - 2t)(40 - 2t) + 25 pi / 4 - (5 - t)^2: 11694.49 mm3 for t = 1.47.
+#[test]
+fn a_shell_open_at_a_round_its_walls_cannot_reach_ends_them_square_and_says_so() {
+    for t in [1.47, 1.48, 1.6] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 20, "operation": "new"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 10]], "radius": 5}));
+        run(&mut s, "solid.shell", json!({"faces": [[1.4645, 1.4645, 10]], "thickness": t}));
+        let quarter = 25.0 * std::f64::consts::PI / 4.0;
+        let section = (60.0 - 2.0 * t) * (40.0 - 2.0 * t) + quarter - (5.0 - t) * (5.0 - t);
+        let want = 20.0 * (2400.0 - 25.0 + quarter) - (20.0 - 2.0 * t) * section;
+        let got = volume(&mut s);
+        assert!(rel(got, want) < 1e-9, "wall {t}: {got} {want}");
+        let said = s.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
+        assert!(said.contains("end square at its edges"), "wall {t}: {said}");
+    }
+}
+
 #[test]
 fn round_as_tall_as_a_disc_uses_up_its_wall() {
     // #190: a disc 13 in radius and 2 high, its top edge rounded by 2.
