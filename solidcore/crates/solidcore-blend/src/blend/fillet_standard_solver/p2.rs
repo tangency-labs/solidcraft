@@ -4213,7 +4213,8 @@ impl super::p1::LinearCrossSectionFsg {
         let held = ball.chamfer.and_then(ChamferDefinition::station_size);
         // a distance and an angle held at every station have no record: that chamfer's face is
         // its net wherever it lies
-        let mut on_net = matches!(held, Some(StationSize::Angle(_)));
+        let on_angle = matches!(held, Some(StationSize::Angle(_)));
+        let mut on_net = on_angle;
         let held = held.is_some();
         let rolled = [rolled_on(o1), rolled_on(o2)].map(|face| match face.kind() {
             SurfaceKind::ProceduralBlend(round) if held && round.def.bound <= approx_tol_3d => {
@@ -4248,17 +4249,22 @@ impl super::p1::LinearCrossSectionFsg {
         let m = center_line.evaluate_point(s0)?;
         // each face's unit normal at its foot, turned towards the centre
         let mut inward = [Vec3::ZERO; 2];
-        for (((n, face), rail), w) in inward
+        let across = [rail2.evaluate_point(s0)?, rail1.evaluate_point(s0)?];
+        for ((((n, face), rail), w), across) in inward
             .iter_mut()
             .zip(bases)
             .zip([&*rail1, &*rail2])
             .zip([&*uv[0], &*uv[1]])
+            .zip(across)
         {
             let p = w.evaluate_point(s0)?;
             let normal = face
                 .evaluate_normal(k, Point2::new(p.x, p.y), Side::Left, Side::Left)?
                 .unitize()?;
-            let off = m - rail.evaluate_point(s0)?;
+            // a held angle's centre may lie on or behind the distance's face (`HeldAngle`); the
+            // other foot is always on the face's inward side
+            let to = if on_angle { across } else { m };
+            let off = to - rail.evaluate_point(s0)?;
             *n = if off.dot(normal) >= 0.0 {
                 normal
             } else {

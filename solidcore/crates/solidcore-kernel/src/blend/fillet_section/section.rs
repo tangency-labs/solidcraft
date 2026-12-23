@@ -52,7 +52,7 @@ use crate::nurbs::b_spline_surface::p1::CanonicalSurfaceData;
 use crate::nurbs::b_spline_surface::{BSplineSurface, BSplineSurfaceForm};
 use crate::nurbs::knots::Side;
 use crate::surface::offset_surface::OffsetSurface;
-use crate::surface::procedural_blend::chamfer::ChamferDefinition;
+use crate::surface::procedural_blend::chamfer::{ChamferDefinition, StationSize};
 use crate::surface::procedural_blend::{
     count_area_root, BlendCounts, BlendDefinitionInput, ProceduralBlend,
 };
@@ -1830,17 +1830,37 @@ impl GnSectionFsg {
                 None => 0.0,
             };
             let rl: [&BSplineCurve; 2] = [&*rail1, &*rail2];
+            // a held distance and angle: the centre may lie on or behind the distance's face
+            // (`HeldAngle`), so a face's side is the other foot's, and its offset may be 0
+            let on_angle = matches!(
+                chamfer.and_then(ChamferDefinition::station_size),
+                Some(StationSize::Angle(_))
+            );
+            let across = [
+                rail2.evaluate_point(s_first)?,
+                rail1.evaluate_point(s_first)?,
+            ];
             let rows = r
                 .iter_mut()
                 .zip(side.iter_mut())
                 .zip(rl)
                 .zip(uvs.iter())
                 .zip(faces)
-                .zip(radii);
-            for (((((rf, sf), rail), uv), face), radius) in rows {
+                .zip(radii)
+                .zip(across);
+            for ((((((rf, sf), rail), uv), face), radius), across) in rows {
                 let rho = rail.evaluate_point(s_first)?;
                 let w = uv.evaluate_point(s_first)?;
                 let nrm = unit_normal(k, face, Point2::new(w.x, w.y))?;
+                if on_angle {
+                    *rf = radius.abs();
+                    *sf = if (across - rho).dot(nrm) >= 0.0 {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    continue;
+                }
                 let off = m - rho;
                 // the ball's radius where the solver gives it (its offsets'), else as the
                 // rails stand off

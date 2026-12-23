@@ -32,7 +32,7 @@ use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::math::det;
 use crate::query::face::p1::{point_3d_classify, Point3dClassifyOptions};
 use crate::surface::implicit::{AnalyticSupport, Implicit};
-use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
+use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize, StationSize};
 use crate::surface::surface::SurfaceKind;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
@@ -956,14 +956,21 @@ impl FilletSession<'_> {
                 value(OP, chamfers, index)?
             };
             let r1 = value(OP, first, index)?;
+            let station = chamfer
+                .zip(chamfer.and_then(ChamferDefinition::station_size))
+                .map(|(c, size)| size.scale(-det::cos(c.wedge)));
             let angle = 20.0 * (crate::math::PI / 180.0);
-            let solver = if chamfer.and_then(ChamferDefinition::station_size).is_some() {
+            let solver = if let Some(scale) = &station {
                 // The constant-distance solver seeds a radius of chord / sqrt(2).
                 // Use the radius from this edge's reference wedge as the seed.
+                let seed = match (chamfer.and_then(ChamferDefinition::station_size), scale) {
+                    (Some(StationSize::Angle(_)), Ok(scale)) => scale.radius,
+                    _ => r1,
+                };
                 self.new_constant_distance_solver(
                     k,
                     edgeuse,
-                    r1 * std::f64::consts::SQRT_2,
+                    seed * std::f64::consts::SQRT_2,
                     approx_tol,
                     angle,
                     TANGENCY,
@@ -993,6 +1000,11 @@ impl FilletSession<'_> {
                     }
                 }
                 retained.base_mut().chamfer = Some(definition);
+                if let (Some(StationSize::Angle(_)), Some(Ok(scale))) =
+                    (definition.station_size(), &station)
+                {
+                    retained.base_mut().station_weights = scale.weights;
+                }
                 retained.base_mut().chamfer_keeps_own_offset = keeps_own_offset;
                 retained.base_mut().chamfer_on_curves =
                     on_curves.get(index).copied().unwrap_or(false);
@@ -1760,7 +1772,8 @@ impl FilletSession<'_> {
                     }),
                     // a distance and an angle, between planes whose wedges ask for different
                     // offsets: both held at every station of the edges between them (#37076),
-                    // where every edge has positive offsets for them
+                    // where the angle fits every edge. The offset on the distance's face may be
+                    // 0 or negative (`HeldAngle`: an angle at or below a wall's lean)
                     ChamferSize::DistanceAngle { .. } => {
                         !conic
                             && conflicting_planes
@@ -1769,7 +1782,7 @@ impl FilletSession<'_> {
                                 wedges.get(other).copied().is_some_and(|w| {
                                     matches!(
                                         ChamferDefinition::new(size, w).and_then(|c| c.offsets()),
-                                        Ok([r1, r2]) if r1 > 0.0 && r2 > 0.0
+                                        Ok([_, r2]) if r2 > 0.0
                                     )
                                 })
                             })

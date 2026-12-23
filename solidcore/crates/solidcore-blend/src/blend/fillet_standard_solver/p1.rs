@@ -324,8 +324,9 @@ impl SolverRails for FilletSolver {
 
     fn set_offsets(&mut self, radius: f64) -> Result<()> {
         self.check_station_radius(radius, OP)?;
-        // the radius is rail 0's offset; rail 1's is it times the station's ratio (T-7073)
-        for (rail, r) in [(0, radius), (1, radius * self.station_ratio)] {
+        // each rail's offset is the radius times the station's weight for it (T-7073)
+        let [w0, w1] = self.station_weights;
+        for (rail, r) in [(0, radius * w0), (1, radius * w1)] {
             let d = r * self.orientation(rail)?;
             self.rail_mut(rail)?.set_offset_distance(d);
         }
@@ -1308,10 +1309,10 @@ impl ConstantDistanceFs {
             .copied()
             .ok_or_else(|| SolidError::invalid_input(OP, "no user doubles"))?;
 
-        // Not upstream (T-7073): two different station setbacks put rail 1's offset at the
-        // ratio the solve that found the point stamped on it
-        if let Some(ratio) = self.solver.station_ratio_of(tsect_pnt) {
-            self.solver.station_ratio = ratio;
+        // Not upstream (T-7073): two different station offsets are the radius times the
+        // multiples the solve that found the point stamped on it
+        if let Some(weights) = self.solver.station_weights_of(tsect_pnt) {
+            self.solver.station_weights = weights;
         }
         // save fillet radius and set OffsetSurface Offset distances
         self.solver.set_offsets(radius)?;
@@ -1434,9 +1435,9 @@ impl ConstantDistanceFs {
         // set sDiff1 = vector between current rail points (desire sDiff1.Length == m_dDistance
         let diff1 = p_f - p_g;
 
-        // Not upstream (T-7073): two different setbacks held at every station. The radius is
-        // rail 0's offset, `r1(p)`, and rail 1's is `rho(p)` times it, `p = nF . nG`; `rho` and
-        // its derivative `drho` enter the centre's rows (`(1, 0)` otherwise).
+        // Not upstream (T-7073): two different offsets held at every station. The radius is the
+        // one that stays positive, and each rail's offset is `w(p)` times it, `p = nF . nG`; the
+        // weights and their derivatives enter the centre's rows (`(1, 0)` otherwise).
         let unequal = self.solver.station_size().filter(|size| !size.one_offset());
         let tangent = |_| {
             SolidError::blend_trace(
@@ -1446,28 +1447,23 @@ impl ConstantDistanceFs {
                 },
             )
         };
-        let (rho, drho) = match unequal {
-            Some(StationSize::Angle(held)) => {
-                let ([r0, r1], [d0, d1]) = held.station_offsets(n_f.dot(n_g)).map_err(tangent)?;
-                (r1 / r0, (d1 * r0 - r1 * d0) / (r0 * r0))
-            }
-            Some(StationSize::Setbacks([a, b])) => {
-                let p = n_f.dot(n_g);
-                let den = b + p * a;
-                ((a + p * b) / den, (b * b - a * a) / (den * den))
-            }
-            None => (1.0, 0.0),
+        let scaled = match unequal {
+            Some(size) => Some((size, size.scale(n_f.dot(n_g)).map_err(tangent)?)),
+            None => None,
         };
+        let ([w0, w1], [dw0, dw1]) = scaled
+            .as_ref()
+            .map_or(([1.0; 2], [0.0; 2]), |(_, s)| (s.weights, s.d_weights));
 
         // set sDiff2 = vector between points on the fillet center curve (desire sDiff2.Length == 0.0)
-        let diff2 = diff1 + radius * (n_f - rho * n_g);
+        let diff2 = diff1 + radius * (w0 * n_f - w1 * n_g);
 
-        let (value, row, diverged) = if let Some(size) = unequal {
-            let ([target, other], [dr_dp, _]) = size.offsets(n_f.dot(n_g)).map_err(tangent)?;
+        let (value, row, diverged) = if let Some((size, scale)) = scaled {
+            let (target, dr_dp) = (scale.radius, scale.d_radius);
             let widest = match size {
                 StationSize::Setbacks([a, b]) => a.max(b),
-                // the chord is no longer than the ball's two radii together
-                StationSize::Angle(held) => held.distance.max(target + other),
+                // the chord is no longer than the two offsets' lengths together
+                StationSize::Angle(held) => held.distance.max(target * (w0.abs() + w1.abs())),
             };
             (
                 radius - target,
@@ -1514,14 +1510,14 @@ impl ConstantDistanceFs {
             let s1 = add(surf1_off, 1, OP)?;
             let s2 = add(surf2_off, 1, OP)?;
 
-            // the centre's columns: with rail 1's offset `rho(p) R`, moving a foot also turns
-            // `rho` through `p` (`drho = 0` for equal offsets, upstream's rows)
-            let g = radius * drho;
-            let c_uf = du_f + radius * unit_n_f_du - n_g * (g * n_g.dot(unit_n_f_du));
-            let c_vf = dv_f + radius * unit_n_f_dv - n_g * (g * n_g.dot(unit_n_f_dv));
-            let c_ug = -du_g - radius * rho * unit_n_g_du - n_g * (g * n_f.dot(unit_n_g_du));
-            let c_vg = -dv_g - radius * rho * unit_n_g_dv - n_g * (g * n_f.dot(unit_n_g_dv));
-            let c_r = n_f - rho * n_g;
+            // the centre's columns: with the offsets `w(p) R`, moving a foot also turns the
+            // weights through `p` (`dw = 0` for equal offsets, upstream's rows)
+            let turn = radius * dw0 * n_f - radius * dw1 * n_g;
+            let c_uf = du_f + radius * w0 * unit_n_f_du + turn * n_g.dot(unit_n_f_du);
+            let c_vf = dv_f + radius * w0 * unit_n_f_dv + turn * n_g.dot(unit_n_f_dv);
+            let c_ug = -du_g - radius * w1 * unit_n_g_du + turn * n_f.dot(unit_n_g_du);
+            let c_vg = -dv_g - radius * w1 * unit_n_g_dv + turn * n_f.dot(unit_n_g_dv);
+            let c_r = w0 * n_f - w1 * n_g;
             for (a, b, c, d, e) in [
                 (c_uf.x, c_vf.x, c_ug.x, c_vg.x, c_r.x),
                 (c_uf.y, c_vf.y, c_ug.y, c_vg.y, c_r.y),
@@ -1557,7 +1553,7 @@ impl ConstantDistanceFs {
         }
 
         // set offset surface distances = current radius solution
-        self.solver.station_ratio = rho;
+        self.solver.station_weights = [w0, w1];
         self.solver.set_offsets(radius)?;
 
         // See if we have converged

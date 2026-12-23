@@ -1031,8 +1031,8 @@ fn equal_setback_radius<T: GnScalar>(
 /// The two offsets of a chamfer whose distance and angle hold at the current normals
 /// ([`HeldAngle`]), as [`equal_setback_radius`] gives two setbacks': on the distance's face
 /// `d (s sin a + q cos a) / D`, on the other `d cos a / D`, `D = s cos a - q sin a`,
-/// `s = sqrt((1 - q) (1 + q))`. `D` and both offsets must be positive over the station or
-/// enclosure.
+/// `s = sqrt((1 - q) (1 + q))`. `D` must be positive over the station or enclosure, so the
+/// other face's offset is; the distance's face's is signed ([`HeldAngle`]).
 fn held_angle_radius<T: GnScalar>(
     normals: &[VSer<T>; 2],
     side: [f64; 2],
@@ -1055,7 +1055,7 @@ fn held_angle_radius<T: GnScalar>(
     let s = square.mul(&square.inv_sqrt(tr)?, tr);
     let across = s.scale(cos, tr).sub(&q.scale(sin, tr), tr);
     let own = s.scale(sin, tr).add(&q.scale(cos, tr), tr);
-    if !(across.at(0, 0).is_positive() && own.at(0, 0).is_positive()) {
+    if !across.at(0, 0).is_positive() {
         return Err(radius_not_positive());
     }
     let root = across.inv_sqrt(tr)?;
@@ -2339,7 +2339,7 @@ fn held_angle_radius_dual<T: GnScalar>(
     let s = square.mul(square.inv_sqrt()?);
     let across = s.scale(cos).sub(q.scale(sin));
     let own = s.scale(sin).add(q.scale(cos));
-    if !(across.c0.is_positive() && own.c0.is_positive()) {
+    if !across.c0.is_positive() {
         return Err(radius_not_positive());
     }
     let root = across.inv_sqrt()?;
@@ -2370,7 +2370,7 @@ fn held_angle_point<T: GnScalar>(
     let s = zero + square * inv_sqrt_scalar(square)?;
     let across = s * cos - q * sin;
     let own = s * sin + q * cos;
-    if !(across.is_positive() && own.is_positive()) {
+    if !across.is_positive() {
         return Err(radius_not_positive());
     }
     let root = inv_sqrt_scalar(across)?;
@@ -3493,21 +3493,28 @@ mod tests {
     fn a_held_angle_uses_the_oriented_wedge_and_its_derivative() {
         let tr = Trunc::new(1, 0).unwrap();
         let normal = |x, y| VSer::constant(V3 { x, y, z: 0.0 });
-        for second in [false, true] {
+        // (at the last wedge the angle is below its lean: the distance's offset is negative)
+        for (second, [c, s]) in [
+            (false, [0.28, 0.96]),
+            (true, [0.28, 0.96]),
+            (false, [-0.96, 0.28]),
+            (true, [-0.96, 0.28]),
+        ] {
             let held = HeldAngle {
                 distance: 0.4,
                 angle: 0.5,
                 second,
             };
-            let mut turned = normal(0.28, 0.96);
+            let mut turned = normal(c, s);
             let [cosine, sine, _] = &mut turned.a;
-            cosine.set(1, 0, 0.96);
-            sine.set(1, 0, -0.28);
+            cosine.set(1, 0, s);
+            sine.set(1, 0, -c);
             let r = held_angle_radius(&[normal(1.0, 0.0), turned], [1.0, 1.0], held, tr).unwrap();
-            let (want, slope) = held.station_offsets(0.28).unwrap();
+            let (want, slope) = held.station_offsets(c).unwrap();
+            assert_eq!(want[usize::from(second)] > 0.0, c > 0.0);
             for i in 0..2 {
                 assert!((r[i].at(0, 0) - want[i]).abs() < 1e-14);
-                assert!((r[i].at(1, 0) - 0.96 * slope[i]).abs() < 1e-13);
+                assert!((r[i].at(1, 0) - s * slope[i]).abs() < 1e-12);
             }
             let wide = |x, y| {
                 VSer::constant(V3 {
@@ -3518,7 +3525,7 @@ mod tests {
             };
             let normals = [
                 wide(Ivl::from(1.0), Ivl::from(0.0)),
-                wide(Ivl::new(0.27, 0.29), Ivl::new(0.95, 0.97)),
+                wide(Ivl::new(c - 0.01, c + 0.01), Ivl::new(s - 0.01, s + 0.01)),
             ];
             let r = held_angle_radius(&normals, [1.0, 1.0], held, Trunc::new(0, 0).unwrap());
             for (r, want) in r.unwrap().iter().zip(want) {

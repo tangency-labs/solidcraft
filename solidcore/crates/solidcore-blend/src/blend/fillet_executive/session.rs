@@ -3020,12 +3020,15 @@ impl<'target> FilletSession<'target> {
                         continue;
                     };
                     let p = -crate::math::det::cos(wedge);
-                    let Ok(([r0, r1], _)) = size.offsets(p) else {
+                    let Ok(scale) = size.scale(p) else {
                         continue;
                     };
                     let base = solver.base_mut();
-                    base.station_ratio = r1 / r0;
-                    crate::blend::fillet_standard_solver::p1::SolverRails::set_offsets(base, r0)?;
+                    base.station_weights = scale.weights;
+                    crate::blend::fillet_standard_solver::p1::SolverRails::set_offsets(
+                        base,
+                        scale.radius,
+                    )?;
                 }
                 let noted_before = roll_overs.len();
                 let made = FilletCorner::create_noting_roll_overs(

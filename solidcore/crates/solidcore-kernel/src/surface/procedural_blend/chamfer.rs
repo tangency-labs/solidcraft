@@ -96,8 +96,11 @@ impl ChamferSize {
 /// `r = d (s sin theta + p cos theta) / D` on the distance's support,
 /// `r = d cos theta / D` on the other, `D = sin(w + theta) = s cos theta - p sin theta`.
 ///
-/// The first is positive only past `w + theta = pi / 2`, the second only below
-/// `theta = pi / 2`: elsewhere no ball touches both feet from inside the wedge.
+/// The second is positive below `theta = pi / 2`. The first is positive only past
+/// `w + theta = pi / 2`: at it the chamfer is square to the other support, so the normals at the
+/// feet meet on the distance's support, and below it they meet behind that support. The chamfer
+/// is the same finite chord all along, so its offset there is 0, then negative (away from the
+/// other support).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HeldAngle {
     /// The setback along the support the angle is measured from.
@@ -116,7 +119,7 @@ impl HeldAngle {
     /// # Errors
     ///
     /// `InvalidInput` where the normals are parallel, the angle does not fit in the wedge or
-    /// an offset is not positive.
+    /// is not below a right one.
     pub fn station_offsets(self, p: f64) -> Result<([f64; 2], [f64; 2])> {
         let (sin, cos) = det::sin_cos(self.angle);
         let d = self.distance;
@@ -127,11 +130,11 @@ impl HeldAngle {
         let other = d * cos / across;
         let d_own = d / (s * across * across);
         let d_other = d * cos * (sin + p * cos / s) / (across * across);
-        let fits = q > 0.0 && across > 0.0 && own > 0.0 && other > 0.0;
+        let fits = q > 0.0 && across > 0.0 && other > 0.0;
         if !(fits && [own, other, d_own, d_other].iter().all(|v| v.is_finite())) {
             return Err(SolidError::invalid_input(
                 OP,
-                "a station's distance and angle have positive offsets only where the chamfer meets both tangent planes",
+                "a station's distance and angle have offsets only where the chamfer meets both tangent planes",
             ));
         }
         Ok(if self.second {
@@ -140,6 +143,20 @@ impl HeldAngle {
             ([own, other], [d_own, d_other])
         })
     }
+}
+
+/// A station's two offsets as one positive radius and each support's signed multiple of it
+/// ([`StationSize::scale`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StationScale {
+    /// The offset that is positive at every station.
+    pub radius: f64,
+    /// Its derivative with respect to the inward unit normals' dot.
+    pub d_radius: f64,
+    /// Each support's offset over the radius, one of them 1.
+    pub weights: [f64; 2],
+    /// Their derivatives with respect to that dot.
+    pub d_weights: [f64; 2],
 }
 
 /// What a chamfer holds at every station, where its offsets follow the local wedge.
@@ -163,6 +180,59 @@ impl StationSize {
             Self::Setbacks(d) => ChamferDefinition::station_offsets(d, p),
             Self::Angle(held) => held.station_offsets(p),
         }
+    }
+
+    /// The support (0 or 1) whose offset is positive wherever the size fits, the radius of
+    /// [`Self::scale`]: support 1's for setbacks, the one the angle is not measured from for a
+    /// distance and an angle ([`HeldAngle`]).
+    #[must_use]
+    pub const fn radius_support(self) -> usize {
+        match self {
+            Self::Angle(HeldAngle { second: false, .. }) => 1,
+            _ => 0,
+        }
+    }
+
+    /// [`Self::offsets`] as multiples of the offset of [`Self::radius_support`]. For a distance
+    /// and an angle the other one's multiple is `s tan theta + p`, its derivative
+    /// `1 - p tan theta / s`.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::offsets`].
+    pub fn scale(self, p: f64) -> Result<StationScale> {
+        let ([r1, r2], [d1, d2]) = self.offsets(p)?;
+        Ok(match self {
+            Self::Setbacks([a, b]) => {
+                let den = b + p * a;
+                StationScale {
+                    radius: r1,
+                    d_radius: d1,
+                    weights: [1.0, (a + p * b) / den],
+                    d_weights: [0.0, (b * b - a * a) / (den * den)],
+                }
+            }
+            Self::Angle(held) => {
+                let (sin, cos) = det::sin_cos(held.angle);
+                let (tan, s) = (sin / cos, (1.0 - p * p).sqrt());
+                let (w, dw) = (s * tan + p, 1.0 - p * tan / s);
+                if held.second {
+                    StationScale {
+                        radius: r1,
+                        d_radius: d1,
+                        weights: [1.0, w],
+                        d_weights: [0.0, dw],
+                    }
+                } else {
+                    StationScale {
+                        radius: r2,
+                        d_radius: d2,
+                        weights: [w, 1.0],
+                        d_weights: [dw, 0.0],
+                    }
+                }
+            }
+        })
     }
 
     /// Whether both offsets are the same at every station (equal setbacks).
@@ -622,7 +692,9 @@ mod tests {
     #[test]
     fn a_held_angle_s_offsets_are_its_setbacks_at_the_wedge() {
         for second in [false, true] {
-            for wedge in [70.0_f64, 87.0, 90.0, 120.0].map(f64::to_radians) {
+            // (the angle is 34 degrees: at the first two wedges the chamfer leans back past
+            // square to the other support, and the offset on the distance's is negative)
+            for wedge in [35.0_f64, 55.0, 70.0, 87.0, 90.0, 120.0].map(f64::to_radians) {
                 let (distance, angle) = (0.4, 0.6);
                 let size = ChamferSize::DistanceAngle { distance, angle };
                 let held = ChamferDefinition::new(size, wedge)
@@ -644,25 +716,36 @@ mod tests {
                 for (a, b) in r.into_iter().zip(by_setbacks.offsets().unwrap()) {
                     assert!(close(a, b), "{a} {b}");
                 }
+                assert_eq!(r[usize::from(second)] > 0.0, wedge + angle > PI / 2.0);
+                let scale = station.scale(p).unwrap();
+                assert_eq!(scale.radius, r[station.radius_support()]);
+                assert_eq!(scale.d_radius, dr[station.radius_support()]);
                 let h = 1e-6;
                 let (up, down) = (
                     station.offsets(p + h).unwrap().0,
                     station.offsets(p - h).unwrap().0,
                 );
+                let (wider, sharper) = (
+                    station.scale(p + h).unwrap().weights,
+                    station.scale(p - h).unwrap().weights,
+                );
                 for i in 0..2 {
                     let slope = (up[i] - down[i]) / (2.0 * h);
                     assert!((slope - dr[i]).abs() < 1e-7, "{slope} {}", dr[i]);
+                    assert!(close(scale.weights[i] * scale.radius, r[i]));
+                    let slope = (wider[i] - sharper[i]) / (2.0 * h);
+                    assert!((slope - scale.d_weights[i]).abs() < 1e-7);
                 }
             }
         }
-        // no ball touches both feet from inside a wedge sharper than a right angle less the
-        // chamfer's, and no chamfer meets both faces past pi less it
-        let held = HeldAngle {
-            distance: 0.4,
-            angle: 0.5,
-            second: false,
-        };
-        for wedge in [1.0, PI - 0.4] {
+        // no chamfer meets both faces past pi less its angle, and from a right angle on no
+        // offset is positive all along
+        for (angle, wedge) in [(0.5, PI - 0.4), (1.7, 1.0)] {
+            let held = HeldAngle {
+                distance: 0.4,
+                angle,
+                second: false,
+            };
             assert!(held.station_offsets(-det::cos(wedge)).is_err(), "{wedge}");
         }
     }

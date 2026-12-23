@@ -2458,14 +2458,26 @@ fn a_distance_and_angle_chamfer_into_a_leaning_end_keeps_its_size() {
 /// with rounded corners, chamfered by a distance and an angle. Its four flat walls meet the slab
 /// at 90 degrees less `q`, 90 and 90 plus `q`, so no one pair of offsets holds the size on them
 /// all: it was refused at every size. The size asked holds on each wall now: by the mm the
-/// chamfer takes `d^2 sin a sin w / (2 sin(w + a))` at the wedge `w`.
+/// chamfer takes `d^2 sin a sin w / (2 sin(w + a))` at the wedge `w`. So too for a boss of that
+/// section, and for an angle at the slant or below it, where at the sharpest wall the normals at
+/// the chamfer's two edges meet on the distance's face or behind it.
 #[test]
 fn a_distance_and_angle_chamfer_round_a_slanted_pocket_s_mouth_keeps_its_size_on_every_wall() {
     use solidcore_ops::BooleanOp;
     all_fixes();
     let (half_x, half_y, r, d) = (7.0, 6.0, 2.5, 0.4);
     let right = std::f64::consts::FRAC_PI_2;
-    for (q, angle) in [(10.0_f64, 45.0_f64), (30.0, 40.0)] {
+    for (q, angle, boss) in [
+        (10.0_f64, 45.0_f64, false),
+        (30.0, 40.0, false),
+        (30.0, 40.0, true),
+        (30.0, 30.0, false),
+        (30.0, 30.0, true),
+        (30.0, 29.5, false),
+        (30.0, 25.0, false),
+        (30.0, 25.0, true),
+        (36.0, 10.0, false),
+    ] {
         let (q, angle) = (q.to_radians(), angle.to_radians());
         let (sin, cos) = (det::sin(q), det::cos(q));
         // the pocket's section square to its axis (0, sin q, cos q), 15 below the mouth's plane
@@ -2493,11 +2505,16 @@ fn a_distance_and_angle_chamfer_round_a_slanted_pocket_s_mouth_keeps_its_size_on
         let corner = DraftCorner::Curvature;
         let tool = extrude(&profile, [0.0, sin, cos], 60.0, 0.0, corner, true).unwrap();
         let slab = make_box([-30.0, -30.0, 0.0], [60.0, 60.0, 14.0]).unwrap();
-        let before = solidcore_ops::boolean::boolean(slab, tool, BooleanOp::Subtract)
+        let op = if boss {
+            BooleanOp::Intersect
+        } else {
+            BooleanOp::Subtract
+        };
+        let before = solidcore_ops::boolean::boolean(slab, tool, op)
             .unwrap()
             .unwrap();
         for facing in [[0.0, 0.0, 1.0], [0.0, 0.0, -1.0]] {
-            let what = format!("slant {q}, angle {angle}, from {facing:?}");
+            let what = format!("slant {q}, angle {angle}, boss {boss}, from {facing:?}");
             let after = before.copy().unwrap();
             let picked = edge_at(&after, [half_x, 0.0, 0.0]);
             let chain = solidcore_ops::tangent_chain(&after, None, &[picked], &[], 0.17).unwrap();
@@ -2517,10 +2534,11 @@ fn a_distance_and_angle_chamfer_round_a_slanted_pocket_s_mouth_keeps_its_size_on
             };
             let wall = half_y / cos;
             // up the +y wall runs (0, sin q, cos q), which leans towards the slab beside it: its
-            // wedge is the narrower
+            // wedge is the narrower, and a boss's the wider
+            let q = if boss { -q } else { q };
             for (corner, size, length, wedge) in [
-                ([-2.0, wall - 3.0, 0.0], [4.0, 9.0, 5.0], 4.0, right - q),
-                ([-2.0, -wall - 6.0, 0.0], [4.0, 9.0, 5.0], 4.0, right + q),
+                ([-2.0, wall - 4.0, 0.0], [4.0, 10.0, 5.0], 4.0, right - q),
+                ([-2.0, -wall - 6.0, 0.0], [4.0, 10.0, 5.0], 4.0, right + q),
                 ([half_x - 3.0, -1.0, 0.0], [6.0, 2.0, 5.0], 2.0, right),
                 ([-half_x - 3.0, -1.0, 0.0], [6.0, 2.0, 5.0], 2.0, right),
             ] {
