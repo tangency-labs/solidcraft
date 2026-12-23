@@ -759,6 +759,73 @@ fn screw_sweep_meets_a_coaxial_cylinder_along_exact_helices() {
     );
 }
 
+/// A coil whose section is one closed cubic spline with its first span straight along the
+/// wall of a rod of radius 11 (#37418), coiled about the rod's axis at pitch 4 and bulging
+/// 1.5 into the rod (`s = -1`) or out of it (`s = 1`), at radius 11 + s x and height z: the
+/// straight span (0, 0) to (0, 1), then the cubics (0, 1) (0, 1.6) (1.5, 1.6) (1.5, 0.5) and
+/// (1.5, 0.5) (1.5, -0.6) (0, -0.6) (0, 0) in (x, z).
+///
+/// By hand: round the section, its area is `A = -∮ x dz` and its moment about the wall
+/// `M = -∮ x²/2 dz`; the straight span has x = 0. On the first cubic x = 1.5 (3t² - 2t³) and
+/// dz/dt = 1.8 - 3.6t - 1.5t², so ∫ x dz = 1.5 (-0.76) and ∫ x²/2 dz = 1.125 (-1481/2100).
+/// The second is its mirror in z = 0.5. So A = 2.28 and M = 2.25 · 1481/2100. A coil of
+/// angle θ that meets no turn of itself holds `θ ∫ r dA = θ (11 A + s M)` (Pappus). The coil
+/// outside the rod only touches it along the wall, and the coil inside lies within it.
+#[test]
+fn a_coil_of_a_spline_section_lying_along_a_rod_is_joined_and_cut() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    let section = |s: f64| {
+        let x = [0.0, 0.0, 0.0, 0.0, 0.0, 1.5, 1.5, 1.5, 0.0, 0.0];
+        let z = [
+            0.0,
+            1.0 / 3.0,
+            2.0 / 3.0,
+            1.0,
+            1.6,
+            1.6,
+            0.5,
+            -0.6,
+            -0.6,
+            0.0,
+        ];
+        [Curve::Nurbs {
+            degree: 3,
+            points: x
+                .iter()
+                .zip(z)
+                .map(|(x, z)| [11.0 + s * x, 0.0, z, 1.0])
+                .collect(),
+            knots: vec![
+                0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0, 3.0,
+            ],
+        }]
+    };
+    let (area, moment) = (2.28, 2.25 * 1481.0 / 2100.0);
+    let rod = PI * 121.0 * 8.0;
+    for turns in [0.2, 0.9] {
+        for (s, op) in [
+            (-1.0, BooleanOp::Subtract),
+            (-1.0, BooleanOp::Intersect),
+            (1.0, BooleanOp::Union),
+        ] {
+            let coil = screw_sweep(&section(s), [0.0; 3], Z, 4.0, turns, None, 1e-5).unwrap();
+            let held = TAU * turns * (11.0 * area + s * moment);
+            let want = match op {
+                BooleanOp::Subtract => rod - held,
+                BooleanOp::Intersect => held,
+                _ => rod + held,
+            };
+            let body = solidcore_ops::make_cylinder([0.0, 0.0, -1.5], 11.0, 8.0).unwrap();
+            let got = boolean(body, coil, op).unwrap().unwrap();
+            let got = got.volume(1e-9).unwrap();
+            assert!(
+                rel(got, want) < 1e-6,
+                "{turns} {s} {op:?}: {got}, want {want}"
+            );
+        }
+    }
+}
+
 /// A fine thread's tooth cut from an annulus whose bore its flanks start on. The tooth is
 /// brep-bench's fine thread with sharp crests (a bar 0.9 wide screwed past a rod at pitch 1)
 /// seen in one half-plane: past radius 4.5 it is |ζ| ≤ 0.05 - acos(4.5 / ρ) / 2π about its
