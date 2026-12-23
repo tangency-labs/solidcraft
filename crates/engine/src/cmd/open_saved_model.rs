@@ -23,6 +23,10 @@
 //! that are not the same surface in the same place must have the same area together, and a solid the
 //! same volume: a face folded over itself inside its own outline covers the same points. Rounding that
 //! differs between builds and operating systems stays far inside the tolerances.
+//!
+//! Where the face, edge or vertex counts differ, a solid may still be the same shape with its
+//! surface divided into other faces ([`divided_otherwise`]); it is then shown as rebuilt, unless
+//! a feature fails in the rebuild or a face's appearance would be lost with it.
 
 use cad_geom::det::DetMath;
 use solidcraft_doc::display_quality::DisplayQuality;
@@ -65,6 +69,9 @@ pub(crate) fn difference(saved: &ModelBody, rebuilt: Option<&ModelBody>) -> Opti
                 parts.push(format!("{x} {what} saved, {y} rebuilt"));
             }
         }
+        if saved.is_closed() && rebuilt.is_closed() && ca.3 == cb.3 && divided_otherwise(a, b) {
+            return None;
+        }
         return Some(with_volume(parts.join(", "), saved, rebuilt));
     }
     if let Some(moved) = moved_vertex(a, b, [&split.0, &split.1]) {
@@ -77,6 +84,49 @@ pub(crate) fn difference(saved: &ModelBody, rebuilt: Option<&ModelBody>) -> Opti
         return Some(with_volume(what, saved, rebuilt));
     }
     changed_size(a, b, tol)
+}
+
+/// Whether solids `a` and `b` are one shape whose surface is only divided into other faces.
+///
+/// The volume, area and centre must agree first, which costs little and ends most comparisons.
+/// Then every face of the body with more faces must lie on one face of the other (the points of
+/// its edges and points inside it, on that face's surface and inside its loops), and the faces
+/// lying on each face must have its whole area together. So the one boundary lies in the other
+/// and leaves none of it over, and they bound the same volume. A face no point inside can be
+/// found for, or that no face of the other holds, leaves the bodies different.
+fn divided_otherwise(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool {
+    let (Ok(ma), Ok(mb)) = (solidcraft_kernel::measure_mass(a), solidcraft_kernel::measure_mass(b)) else { return false };
+    let close = |x: f64, y: f64| (x - y).abs() <= 1e-6 * x.abs().max(y.abs()).max(1.0);
+    let tol = body_tolerance(a).max(body_tolerance(b));
+    let size = ma.bbox.min.dist(ma.bbox.max).max(1.0);
+    if !(close(ma.volume, mb.volume) && close(ma.area, mb.area) && ma.centroid.dist(mb.centroid) <= tol + 1e-6 * size) {
+        return false;
+    }
+    let (fine, coarse) = if b.face_count() > a.face_count() { (b, a) } else { (a, b) };
+    let edges = face_edges(fine);
+    let query = solidcraft_kernel::query::Query::of(coarse);
+    let boxes = coarse.face_boxes().filter(|boxes| boxes.len() == coarse.face_count());
+    let reach = tol + BASE_TOL;
+    let near = |m: usize, p: [f64; 3]| {
+        boxes.as_ref().and_then(|boxes| boxes.get(m)).is_none_or(|b| {
+            let (lo, hi) = ([b.min.x, b.min.y, b.min.z], [b.max.x, b.max.y, b.max.z]);
+            (0..3).all(|k| !(p[k] < lo[k] - reach || p[k] > hi[k] + reach))
+        })
+    };
+    let holds = |m: usize, p: &[f64; 3]| near(m, *p) && query.face_contains(m, solidcraft_kernel::api::record::Vec3::new(p[0], p[1], p[2]), reach);
+    let mut covered = vec![0.0_f64; coarse.face_count()];
+    for i in 0..fine.face_count() {
+        // The inside points first: they are on one face only, where a rim point is on two.
+        let mut points = inside_points(fine, i, &edges, tol);
+        if points.is_empty() {
+            return false;
+        }
+        points.extend(edges.get(i).into_iter().flatten().flat_map(|e| edge_points(fine, *e)));
+        let Some(on) = (0..coarse.face_count()).find(|m| points.iter().all(|p| holds(*m, p))) else { return false };
+        let (Ok(Some(area)), Some(sum)) = (fine.face_area(i), covered.get_mut(on)) else { return false };
+        *sum += area;
+    }
+    covered.iter().enumerate().all(|(m, sum)| matches!(coarse.face_area(m), Ok(Some(area)) if (area - sum).abs() <= 1e-5 * area.abs()))
 }
 
 /// The area or volume that differs between bodies `a` and `b` whose corners, edges and faces lie in
@@ -325,13 +375,20 @@ fn moved_edge(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64
 /// its edges' points (a quarter, half and three quarters along each), put on its surface and
 /// kept when they lie on the face itself; its edges' points when none does.
 fn face_points(body: &solidcraft_kernel::Body, face: usize, edges_of: &[Vec<usize>], tol: f64) -> Vec<[f64; 3]> {
-    let rim: Vec<[f64; 3]> = edges_of.get(face).into_iter().flatten().flat_map(|e| edge_points(body, *e)).collect();
-    let inside: Vec<[f64; 3]> = on_surface(body, face, edges_of, true)
+    let inside = inside_points(body, face, edges_of, tol);
+    if !inside.is_empty() {
+        return inside;
+    }
+    edges_of.get(face).into_iter().flatten().flat_map(|e| edge_points(body, *e)).collect()
+}
+
+/// The points of [`face_points`] inside the face: none when none of those spread lies on it.
+fn inside_points(body: &solidcraft_kernel::Body, face: usize, edges_of: &[Vec<usize>], tol: f64) -> Vec<[f64; 3]> {
+    on_surface(body, face, edges_of, true)
         .into_iter()
         .filter_map(|p| body.point_lies_on_face(face, solidcraft_kernel::api::record::Vec3::new(p[0], p[1], p[2]), tol).ok().flatten())
         .map(|p| [p.x, p.y, p.z])
-        .collect();
-    if inside.is_empty() { rim } else { inside }
+        .collect()
 }
 
 /// Points spread over face `face`'s surface, exactly: the centre of its edges' points and points
@@ -578,13 +635,24 @@ pub(super) fn lies_in(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) 
 
 /// The bodies a design's saved model has, each with how the rebuild in `rebuilt` differs from it:
 /// those that differ only, in the saved model's order.
-fn differing<'a>(saved: &'a ModelState, rebuilt: &ModelState) -> Vec<(&'a ModelBody, Option<String>, bool)> {
+///
+/// A body of the same shape divided into other faces is one of them where showing it as rebuilt
+/// would lose something: a feature of `doc` fails in the rebuild `model` (a Split Face that no
+/// longer divides leaves the shape as it was), or a face's appearance finds no face on it.
+fn differing<'a>(saved: &'a ModelState, model: &solidcraft_doc::Model, doc: &Document) -> Vec<(&'a ModelBody, Option<String>, bool)> {
+    let rebuilt = model.state();
+    let failed = model.results.iter().any(|r| r.error.is_some());
     saved
         .bodies
         .iter()
         .filter_map(|body| {
             let now = rebuilt.body(&body.name);
-            difference(body, now).map(|why| (body, Some(why), now.is_some()))
+            let lost = |now: &ModelBody| {
+                let (was, is) = (body.body.face_count(), now.body.face_count());
+                (was != is && (failed || doc.painted_faces_found(now) < doc.painted_faces_found(body)))
+                    .then(|| format!("{was} faces saved, {is} rebuilt"))
+            };
+            difference(body, now).or_else(|| now.and_then(lost)).map(|why| (body, Some(why), now.is_some()))
         })
         .collect()
 }
@@ -709,7 +777,7 @@ fn keep_edited(s: &mut Session, early: &Early) -> (Vec<String>, BTreeMap<u64, Mo
 fn keep_bodies(s: &mut Session, saved_state: &ModelState, edited: Option<&[(String, String)]>) -> (Vec<String>, BTreeMap<String, u64>) {
     let rebuilt = s.model.state();
     let changes = match edited {
-        None => differing(saved_state, &rebuilt),
+        None => differing(saved_state, &s.model, &s.doc),
         Some(bodies) => {
             bodies.iter().filter_map(|(name, why)| Some((saved_state.body(name)?, Some(why.clone()), rebuilt.body(name).is_some()))).collect()
         }
@@ -1107,7 +1175,7 @@ impl Recheck {
             let model = opened.model;
             // A cancelled rebuild may have been cut short: it is never taken.
             let rebuilt = (!watched.is_cancelled()).then(|| {
-                let differs: Vec<(String, u64, String)> = differing(&shown, &model.state())
+                let differs: Vec<(String, u64, String)> = differing(&shown, &model, &design)
                     .into_iter()
                     .map(|(body, why, _)| (body.name.clone(), body.feature, why.unwrap_or_default()))
                     .collect();
