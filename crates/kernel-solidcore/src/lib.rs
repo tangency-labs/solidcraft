@@ -73,7 +73,7 @@ pub use splitface::{
 pub use surface_trim::trim_keep;
 pub use surfaces::thicken;
 pub use surfaces::{loft_sheet_end_frames, loft_shown};
-pub use swept_volume::{swept_volume, swept_volume_along};
+pub use swept_volume::{swept_parts, swept_volume, swept_volume_along};
 #[cfg(test)]
 mod chamfer_sides_curved_tests;
 #[cfg(test)]
@@ -336,6 +336,7 @@ pub use body::COLOUR_NAME_MAX;
 pub use body::CapSignature;
 pub use body::DISPLAY_ANGLE;
 pub use body::DisplayShare;
+pub use body::EdgeBox;
 pub use body::EdgeCurve;
 pub use body::EdgeInfo;
 pub use body::FaceInfo;
@@ -518,6 +519,7 @@ pub use iso::iso_grid;
 pub use loft_blend::loft_blend;
 pub use loft_centerline::loft_along_centerline;
 pub use loft_centerline::loft_rail_runs_through_middles;
+pub use loft_centerline::loft_sheet_along_centerline;
 pub use loft_shape::{
     LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, loft_arrow_angle, loft_end_arrows, loft_outline_lengths,
     loft_outline_place, loft_paired_points, loft_section_point, profile_curve_fraction, profile_curve_point,
@@ -634,6 +636,7 @@ pub use sew::sew_touching;
 pub use sew::sew_touching_traced;
 /// What [`chamfers_as_before_scope`] holds.
 pub use solidcore_ops::ChamfersAsBeforeScope;
+pub use solidcore_ops::boolean::trim_and_union;
 pub use solidcore_ops::edge_contacts::{EdgeOnFace, FlushEdges, SideEdges, flush_edges};
 pub use solidcore_ops::error::{DomeRefusal, DomeShape};
 pub use solidcore_ops::measure::angle_between_deg;
@@ -892,6 +895,7 @@ pub use tolerance_heal::CurveCuspHeal;
 pub use tolerance_heal::GapRepair;
 pub use tolerance_heal::HealFailure;
 pub use tolerance_heal::HealPreferenceForTests;
+pub use tolerance_heal::LoopHeal;
 pub use tolerance_heal::SeamHeal;
 pub use tolerance_heal::ToleranceHeal;
 pub use tolerance_heal::heal_curve_cusps;
