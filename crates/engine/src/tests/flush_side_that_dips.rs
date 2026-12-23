@@ -122,26 +122,46 @@ fn an_overlap_beside_a_touch_and_a_shallow_crossing_is_whole_or_refused() {
     assert!(volume.as_ref().is_ok_and(|v| (v - 23.986544).abs() < 1e-4), "{volume:?}");
 }
 
-/// #36862: a side 0.036 below a box's top that rises 0.0003 above it and dips again. With the crossings
-/// beside the rise split, the overlap is refused; it is then made as before, without them: the integral,
-/// 0.168395 mm³, but for the thin gap the rise leaves.
-#[test]
-fn an_overlap_refused_with_the_crossings_split_is_made_without() {
-    let low = -0.03572132473552633;
+/// A plate whose side starts `low` below a box's top, runs flush with it, rises above it at control
+/// point 9 (`rise`) and dips again: the volume of the two's overlap.
+fn overlap_beside_a_low_rise(low: f64, rise: f64, degree: usize) -> std::result::Result<f64, String> {
     let mut points: Vec<[f64; 2]> = (0..14).map(|x| [f64::from(x), 0.0]).collect();
     points[0][1] = low;
     points[1][1] = low;
-    points[9][1] = 0.0068798870580812025;
+    points[9][1] = rise;
     points[10][1] = -0.3;
-    let knots: Vec<f64> = [0.0; 5].into_iter().chain((0..10).map(f64::from)).chain([9.0; 5]).collect();
-    let volume = combined(&[
+    let last = (14 - degree) as f64;
+    let knots: Vec<f64> = vec![0.0; degree].into_iter().chain((0..=14 - degree).map(|k| k as f64)).chain(vec![last; degree]).collect();
+    combined(&[
         ("sketch.create", json!({"plane": "XY", "name": "S"})),
-        ("sketch.spline.control_knots", json!({"points": points, "degree": 5, "knots": knots})),
+        ("sketch.spline.control_knots", json!({"points": points, "degree": degree, "knots": knots})),
         ("sketch.line", json!({"points": [[0.0, low], [0, 3], [13, 3], [13.0, 0.0]]})),
         ("sketch.finish", json!({})),
         ("solid.extrude", json!({"sketch": "S", "distance": 0.5, "operation": "new", "body_name": "Plate"})),
         ("solid.box", json!({"corner": [-1, -5, -1], "length": 15, "width": 5, "height": 2.5, "operation": "new", "body_name": "Box"})),
         ("solid.combine", json!({"target": "Plate", "tools": ["Box"], "operation": "intersect"})),
-    ]);
+    ])
+}
+
+/// #36862: a side that rises 0.0003 above a box's top and dips again. With the crossings beside the
+/// rise split, the overlap is refused; it is then made as before, without them: the integral,
+/// 0.168395 mm³, but for the thin gap the rise leaves.
+#[test]
+fn an_overlap_refused_with_the_crossings_split_is_made_without() {
+    let volume = overlap_beside_a_low_rise(-0.03572132473552633, 0.0068798870580812025, 5);
     assert!(volume.as_ref().is_ok_and(|v| (v - 0.168395).abs() < 2e-4), "{volume:?}");
+}
+
+/// #36862: where the rise is 0.0033, the overlap made without the crossings leaves out more of the gap,
+/// and in the app's own mode ("Certify geometry" off) the check refuses it, as before. The answer is
+/// that refusal, not the one with the crossings split: the app runs an operation refused in that way
+/// again, certified, and showed the body then, 0.142115 mm³. It is the integral, 0.143195 mm³, or
+/// refused.
+#[test]
+fn an_overlap_refused_both_ways_gives_the_refusal_there_was_before() {
+    let volume = solidcraft_kernel::rigor::following_designs(|| overlap_beside_a_low_rise(-0.01, 0.02, 4));
+    match volume {
+        Ok(volume) => assert!((volume - 0.143195).abs() < 1e-4, "{volume}"),
+        Err(why) => assert!(why.contains("SMLib's check refuses the result"), "{why}"),
+    }
 }

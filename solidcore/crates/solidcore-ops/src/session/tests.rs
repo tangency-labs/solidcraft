@@ -1200,7 +1200,7 @@ fn a_call_not_kept_takes_back_the_rings_it_counted() {
 }
 
 /// #36862: an operation refused after a crossing was added is done once more with none added, and
-/// the first refusal stands where that is refused too. A result, a refusal without such a crossing
+/// its answer then is the answer, a refusal too. A result, a refusal without such a crossing
 /// and stopped work are final.
 #[test]
 fn an_operation_refused_with_an_added_crossing_is_done_again_without() {
@@ -1220,7 +1220,7 @@ fn an_operation_refused_with_an_added_crossing_is_done_again_without() {
     assert!(matches!(runs(true, [refused(), Ok(2)]), (Ok(2), 2)));
     assert!(matches!(
         runs(true, [refused(), Err(Error::Argument)]),
-        (Err(Error::Empty), 2)
+        (Err(Error::Argument), 2)
     ));
     assert!(matches!(
         runs(true, [refused(), Err(Error::Cancelled)]),

@@ -251,7 +251,8 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
 ///
 /// Where a curve's solve left a plane's crossing out and it was added ([`AddedCrossings`],
 /// tangency-labs/solidcraft#36862), and no answer stands, all of that is done once more without
-/// such crossings.
+/// such crossings, and what it answers then is returned, a refusal too: the answer there was before
+/// crossings were added, which a caller may act on.
 ///
 /// `stands` is asked of an answer only where a contact was in doubt or a crossing was added. It is
 /// to be `true` for stopped work, which is then passed on and not tried again.
@@ -261,14 +262,9 @@ pub fn settling_contacts<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) 
     if !crossings.any() || stood.unwrap_or_else(|| stands(&first)) {
         return first;
     }
-    let (words, code) = (take_failure_detail(), take_failure_code());
-    let (again, stood) = settled(&AddedCrossings::left_out(), &mut attempt, &stands);
-    if stood.unwrap_or_else(|| stands(&again)) {
-        return again;
-    }
-    DETAIL.with(|d| d.replace(words));
-    CODE.with(|c| c.set(code));
-    first
+    // (its failure's words and code are not the next answer's)
+    let _ = (take_failure_detail(), take_failure_code());
+    settled(&AddedCrossings::left_out(), &mut attempt, &stands).0
 }
 
 /// [`settling_contacts`] with the crossings a curve's solve left out taken as `crossings` says: the
@@ -337,14 +333,13 @@ fn settling<T>(
 
 /// `attempt`, an operation that reads its bodies or puts them back when it is refused, done once
 /// more without the plane's crossings that a curve's solve left out ([`AddedCrossings`],
-/// tangency-labs/solidcraft#36862) where it was refused after some were added. The first refusal
-/// stands where the second attempt is refused too; stopped work is passed on.
+/// tangency-labs/solidcraft#36862) where it was refused after some were added; what it answers then
+/// is returned, as [`settling_contacts`] does. Stopped work is passed on.
 ///
 /// # Errors
 /// Those of `attempt`.
 pub fn settling_crossings<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
     let own = CONTACTS.with(|c| c.borrow().clone());
-    let stopped = |r: &Result<T>| matches!(r, Err(Error::Cancelled | Error::OutOfFuel { .. }));
     let crossings = own.crossings().watched();
     let first = reading_contacts(own.clone().with_crossings(&crossings), &mut attempt);
     if !crossings.any() {
@@ -352,18 +347,16 @@ pub fn settling_crossings<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T
     }
     // (an attempt this one is part of adds them too)
     own.crossings().note();
-    if first.is_ok() || stopped(&first) {
+    if matches!(
+        first,
+        Ok(_) | Err(Error::Cancelled | Error::OutOfFuel { .. })
+    ) {
         return first;
     }
-    let (words, code) = (take_failure_detail(), take_failure_code());
+    // (its failure's words and code are not the next answer's)
+    let _ = (take_failure_detail(), take_failure_code());
     let without = own.with_crossings(&AddedCrossings::left_out());
-    let again = reading_contacts(without, &mut attempt);
-    if again.is_ok() || stopped(&again) {
-        return again;
-    }
-    DETAIL.with(|d| d.replace(words));
-    CODE.with(|c| c.set(code));
-    first
+    reading_contacts(without, &mut attempt)
 }
 
 /// The names of the fixes the kernel runs with now.
