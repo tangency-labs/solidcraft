@@ -53,6 +53,55 @@ fn face(b: &Body, order: &Order, pick: impl Fn(&Extent3d) -> bool) -> usize {
         .unwrap()
 }
 
+/// #36844: a ring (radius 10 to 20, 5 high, its walls one full turn each) with a bore of radius 1 through
+/// one side of it at mid height, shelled 1 with its bottom or its outer wall open. The bore's
+/// wall grows to radius 2 and runs out through the cavity's roof (and floor) by half: the outline
+/// of the inside walls crosses there, away from their seams. The volume is the ring's less the
+/// cavity's, more the tube round the bore inside the cavity, less the bore; the ring made of two
+/// halves has built this before.
+#[test]
+fn a_bored_ring_shells_where_its_bore_runs_out_through_the_cavitys_roof() {
+    all_fixes();
+    let sides = |both: bool| {
+        let ring = make_cylinder([0.0; 3], 20.0, 5.0).unwrap();
+        let middle = make_cylinder([0.0, 0.0, -1.0], 10.0, 7.0).unwrap();
+        let mut ring = crate::boolean::boolean(ring, middle, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let from = if both { -30.0 } else { 0.0 };
+        let bore = make_cylinder([0.0, 0.0, 2.5 + from], 1.0, 30.0 - from).unwrap();
+        let along_y = crate::affine::rotation([0.0, 0.0, 2.5], [1.0, 0.0, 0.0], -PI / 2.0).unwrap();
+        bore.transform(&along_y).unwrap();
+        ring = crate::boolean::boolean(ring, bore, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        ring
+    };
+    for (both, bottom, want) in [
+        (false, true, 1_758.538_541_355),
+        (true, true, 1_820.617_049_771),
+        (false, false, 2_148.464_015_563),
+        (true, false, 2_214.052_101_795),
+    ] {
+        let b = sides(both);
+        let o = order(&b);
+        let open = face(&b, &o, |bx| {
+            let (lo, hi) = (bx.min(), bx.max());
+            let flat = hi.z.abs() < 1e-6;
+            hi.x > 19.9 && lo.z.abs() < 1e-6 && (flat == bottom) && (bottom || hi.z > 4.9)
+        });
+        shell(&b, &o, &[open], -1.0).unwrap_or_else(|e| panic!("{both} {bottom}: {e}"));
+        assert!(b.is_manifold_solid().unwrap(), "{both} {bottom}");
+        assert!(
+            rel(volume(&b), want) < 1e-9,
+            "{both} {bottom}: {} not {want}",
+            volume(&b)
+        );
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "{both} {bottom}: {}", report.text);
+    }
+}
+
 /// #22792's 10 s part: a ball r 20 cut flat at z = 12 (the flat r 16), a notch r 2 from z = 0
 /// up through the flat's rim, its axis 3 along the rim from the sphere's seam on either side
 /// (10.742 degrees), shelled 1.6 inward with the flat open. The notch wall's offset loses its
@@ -1647,6 +1696,69 @@ fn a_plate_with_a_cone_boss_as_high_as_the_wall_is_hollowed() {
             let what = format!("boss {foot} at the foot, its seam along ({x}, {y})");
             shells_to(&b, &[open], wall, want, &what);
         }
+    }
+}
+
+/// solidcraft#37004: a 60 x 60 x 12 plate with a hole of radius 8 and a rectangular one, x 7.1 to
+/// 14.1 and y `from` to 13.1, that runs into it and leaves less than 1.7 of its side x = 7.1
+/// below it, shelled 3.6 with the top open. Moved in, that side is empty: its ends have
+/// changed places, and the wall round the hole was cut 5.2 before it meets the wall beside it, 0.23
+/// thick there. The cavity is 8.4 high on the 52.8 square less the disc of radius 11.6 and
+/// the rectangle grown by 3.6, their common part (x past 3.8 from the disc's axis, y past `b`)
+/// given back.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_short_side_between_a_corner_and_a_hole_leaves_the_whole_wall() {
+    all_fixes();
+    let (t, r) = (3.6_f64, 8.0_f64);
+    let big = r + t;
+    let under = |x: f64| 0.5 * (x * (big * big - x * x).sqrt() + big * big * det::asin(x / big));
+    for from in [-1.0_f64, -0.5, 0.0, 0.3, 0.6] {
+        let cut = |b: Body, tool: Body| {
+            crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap()
+        };
+        let plate = make_box([-30.0, -30.0, 0.0], [60.0, 60.0, 12.0]).unwrap();
+        let hole = make_cylinder([-0.3, 3.7, -1.0], r, 14.0).unwrap();
+        let slot = make_box([7.1, from, -1.0], [7.0, 13.1 - from, 14.0]).unwrap();
+        let b = cut(cut(plate, hole), slot);
+        let before = volume(&b);
+        let open = face(&b, &order(&b), |x| {
+            (x.min.z - 12.0).abs() < 1e-6 && (x.max.z - 12.0).abs() < 1e-6
+        });
+        let below = 3.7 - from + t;
+        let reach = (big * big - below * below).sqrt();
+        let common = under(reach) - under(3.8) + below * (reach - 3.8) + disc_segment(big, reach);
+        let holes = PI * big * big + 14.2 * (13.1 - from + 2.0 * t) - common;
+        let want = before - 8.4 * (52.8 * 52.8 - holes);
+        shells_to(&b, &[open], t, want, &format!("the slot from {from}"));
+    }
+}
+
+/// Where the hole's wall, moved in, comes back out past the slot's next side, the outline is not
+/// made right with the short side left out, and the shell is refused. The hole's seam is on the
+/// part of its wall that is left, so that the wall is two faces, and with the part mirrored it is
+/// off it: the first was built with 3.42 mm³ too little wall beside the hole.
+#[test]
+fn a_hole_that_comes_back_out_is_refused_with_its_wall_in_two_faces_too() {
+    all_fixes();
+    for (hole_x, slot_x) in [(-5.674, -13.117919), (5.674, 13.117919 - 5.317919)] {
+        let cut = |b: Body, tool: Body| {
+            crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap()
+        };
+        let plate = make_box([-30.0, -30.0, 0.0], [60.0, 60.0, 12.0]).unwrap();
+        let hole = make_cylinder([hole_x, -0.307, -1.0], 7.673, 14.0).unwrap();
+        let slot = make_box([slot_x, 3.130504, -1.0], [5.317919, 4.069496, 14.0]).unwrap();
+        let b = cut(cut(plate, hole), slot);
+        let o = order(&b);
+        let open = face(&b, &o, |x| {
+            (x.min.z - 12.0).abs() < 1e-6 && (x.max.z - 12.0).abs() < 1e-6
+        });
+        let made = shell(&b, &o, &[open], -4.2).map(|()| volume(&b));
+        assert!(made.is_err(), "hole at {hole_x}: {made:?}");
     }
 }
 
@@ -6380,6 +6492,85 @@ fn transform_face_refuses_an_inverted_box_and_restores_its_input() {
     assert!(rel(volume(&b), ABC) <= 1e-9);
 }
 
+/// solidcraft#36753: a block of 60 x 50 x 20 with a pocket, a bore through the pocket's floor and a
+/// closed hollow (a ball) under it. The bore keeps the turned floor from closing, so the move
+/// is refused as it is without the hollow; the block's open skin was dropped and the hollow,
+/// filled, came back as the part. A separate piece (a cube beside the block, or one inside a box
+/// hollow) was left the same way, and the move is refused with it too. With no bore and a move that stops short of the ball, the floor
+/// goes down 1 at its middle line and the move builds: the block less the pocket, now
+/// 15.64 + 1 deep on average, and the ball.
+#[test]
+fn transform_face_does_not_keep_a_hollow_as_the_part() {
+    all_fixes();
+    let cut = |a: Body, b: Body| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let pocketed = || {
+        let pocket = make_box([16.44, 10.52, 4.36], [13.86, 11.39, 20.0]).unwrap();
+        cut(make_box([0.0; 3], [60.0, 50.0, 20.0]).unwrap(), pocket)
+    };
+    let hollowed = |b: Body| cut(b, make_sphere([24.49, 16.685, 2.18], 0.45).unwrap());
+    let bored = |b: Body| {
+        let bore = make_cylinder([0.0; 3], 0.91, 52.0).unwrap();
+        let along_y = crate::affine::rotation([0.0; 3], [1.0, 0.0, 0.0], -PI / 2.0).unwrap();
+        bore.transform(&along_y).unwrap();
+        let to = crate::affine::translation([29.79, -1.0, 4.03]).unwrap();
+        bore.transform(&to).unwrap();
+        cut(b, bore)
+    };
+    let middle = [23.37, 16.215, 4.36];
+    let turn = |b: &Body, by: f64, degrees: f64| {
+        let o = order(b);
+        let floor = through(b, &o, middle);
+        transform_face(
+            b,
+            &o,
+            floor,
+            [0.0, 0.0, by],
+            middle,
+            [0.0, 1.0, 0.0],
+            degrees * PI / 180.0,
+        )
+    };
+    let joined = |b: Body, corner: [f64; 3]| {
+        let cube = make_box(corner, [5.0; 3]).unwrap();
+        crate::boolean::boolean(b, cube, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    };
+    let beside = |b: Body| joined(b, [80.0, 0.0, 0.0]);
+    let boxed = |b: Body| {
+        let hollow = make_box([40.0, 34.0, 4.0], [12.0; 3]).unwrap();
+        joined(cut(b, hollow), [43.0, 37.0, 7.0])
+    };
+    for b in [
+        bored(pocketed()),
+        hollowed(bored(pocketed())),
+        beside(bored(pocketed())),
+        beside(hollowed(bored(pocketed()))),
+        boxed(bored(pocketed())),
+    ] {
+        let (whole, counts) = (volume(&b), b.counts().unwrap());
+        let moved = turn(&b, -5.95, 8.64);
+        assert!(moved.is_err(), "{moved:?}: {}", volume(&b));
+        assert_eq!(b.counts().unwrap(), counts);
+        assert!(rel(volume(&b), whole) <= 1e-12);
+        b.check_solid().unwrap();
+    }
+    let ball = 4.0 / 3.0 * PI * 0.45 * 0.45 * 0.45;
+    let block = 60_000.0 - 13.86 * 11.39 * 16.64;
+    for (b, want) in [
+        (hollowed(pocketed()), block - ball),
+        (beside(hollowed(pocketed())), block - ball + 125.0),
+        (boxed(pocketed()), block - 1728.0 + 125.0),
+    ] {
+        assert!(turn(&b, -1.0, 3.0).unwrap());
+        assert!(rel(volume(&b), want) <= 1e-9, "{} not {want}", volume(&b));
+    }
+}
+
 #[test]
 fn transform_face_checks_inputs_before_accepting_identity() {
     all_fixes();
@@ -10345,7 +10536,7 @@ mod drafts {
     /// sides are all within the tolerance, to rounding (32 roundings of the largest coordinate,
     /// about 7e-14 at 20), is dropped before the stitch and the block ends in a point: read
     /// sharply, the sides of a top of 0.00001 fell on either side of it. A strip 10 long and
-    /// 0.00001 wide stays, as before. The rows of [`DRAFTED_TOPS_STILL_REFUSED`] are left out.
+    /// 0.00001 wide ends in a ridge the same way (#33059).
     /// (The block, then per top its width, the angle atan((b - width) / 2c), and its faces.)
     #[test]
     fn four_sides_drafted_until_the_top_is_a_square_of_about_a_tolerance() {
@@ -10408,7 +10599,7 @@ mod drafts {
                 [30.0, 20.0, 20.0],
                 vec![
                     (9.9e-6, 0.463_647_411_000_786_55, 5),
-                    (10.0e-6, 0.463_647_409_000_786_16, 6),
+                    (10.0e-6, 0.463_647_409_000_786_16, 5),
                     (10.1e-6, 0.463_647_407_000_785_7, 6),
                     (12.0e-6, 0.463_647_369_000_777_24, 6),
                 ],
@@ -10432,12 +10623,6 @@ mod drafts {
             let s = (w - top) / (2.0 * h);
             let want = a * w * h - s * h * h * (a + w) + 4.0 / 3.0 * s * s * h * h * h;
             for c in [[0.0; 3], [1000.0, -2000.0, 500.0]] {
-                let refused = DRAFTED_TOPS_STILL_REFUSED
-                    .iter()
-                    .any(|&(size, t, place, _)| size == [a, w, h] && t == top && place == c);
-                if refused {
-                    continue;
-                }
                 let at = format!("{a} x {w} x {h}, top {top} at {c:?}");
                 let b = match draft_to_a_top([a, w, h], c, angle) {
                     Ok(b) => b,
@@ -10471,68 +10656,119 @@ mod drafts {
         draft(&b, &o, &sides, c, Z, Z, angle).map(|()| b)
     }
 
-    /// The rows of [`four_sides_drafted_until_the_top_is_a_square_of_about_a_tolerance`] that are
-    /// refused, as on main, by causes not found yet: the strip exactly a tolerance wide at the
-    /// far place, and a top 5e-6 longer than wide at three widths. (The block, the top's width,
-    /// the place, the angle.)
-    const DRAFTED_TOPS_STILL_REFUSED: [([f64; 3], f64, [f64; 3], f64); 7] = [
-        (
-            [30.0, 20.0, 20.0],
-            10.0e-6,
-            [1000.0, -2000.0, 500.0],
-            0.463_647_409_000_786_16,
-        ),
-        (
-            [30.000_005, 30.0, 20.0],
-            7.0e-6,
-            [0.0; 3],
-            0.643_500_996_793_275,
-        ),
-        (
-            [30.000_005, 30.0, 20.0],
-            7.0e-6,
-            [1000.0, -2000.0, 500.0],
-            0.643_500_996_793_275,
-        ),
-        (
-            [30.000_005, 30.0, 20.0],
-            9.9e-6,
-            [0.0; 3],
-            0.643_500_950_393_265_6,
-        ),
-        (
-            [30.000_005, 30.0, 20.0],
-            9.9e-6,
-            [1000.0, -2000.0, 500.0],
-            0.643_500_950_393_265_6,
-        ),
-        (
-            [30.000_005, 30.0, 20.0],
-            10.0e-6,
-            [0.0; 3],
-            0.643_500_948_793_265_1,
-        ),
-        (
-            [30.000_005, 30.0, 20.0],
-            10.0e-6,
-            [1000.0, -2000.0, 500.0],
-            0.643_500_948_793_265_1,
-        ),
-    ];
-
-    /// The rows of [`DRAFTED_TOPS_STILL_REFUSED`], which should build: refused as on main by the
-    /// body's check (16002 test 34, 16011), cause not found.
+    /// #33059: a top at most a tolerance wide and longer than that closes to a ridge along its
+    /// middle line, wherever the block stands and however it is turned. Each end wall used to keep
+    /// the corner of one side or the other, by the order its short edge closed: on a top with
+    /// a diagonal under 0.00002 the two corners across it were glued, and the ridge, on one side,
+    /// was off the other wall by more than its own length allows. A strip exactly a tolerance wide
+    /// was kept or closed by the last digits of its coordinates, and refused at 22 of 54 places.
+    /// (The block, then per top its width, the angle atan((b - width) / 2c), and its faces.)
     #[test]
-    #[ignore = "refused as on main (#32548): the strip at the far place and the oblong top, cause not found"]
-    fn drafted_tops_still_refused_as_on_main_build() {
+    fn four_sides_drafted_until_the_top_is_a_strip_within_a_tolerance_wide_end_in_a_ridge() {
         all_fixes();
+        let blocks = [
+            (
+                [30.000_005, 30.0, 20.0],
+                vec![
+                    (6.0e-6, 0.643_501_012_793_277_5, 5),
+                    (7.0e-6, 0.643_500_996_793_275, 5),
+                    (9.9e-6, 0.643_500_950_393_265_6, 5),
+                    (10.0e-6, 0.643_500_948_793_265_1, 5),
+                    (10.01e-6, 0.643_500_948_633_265_1, 6),
+                ],
+            ),
+            (
+                [30.000_002, 30.0, 20.0],
+                vec![
+                    (9.9e-6, 0.643_500_950_393_265_6, 5),
+                    (10.0e-6, 0.643_500_948_793_265_1, 5),
+                ],
+            ),
+            (
+                [0.300_005, 0.3, 0.2],
+                vec![
+                    (9.9e-6, 0.643_485_268_605_104_2, 5),
+                    (10.0e-6, 0.643_485_108_601_283_4, 5),
+                ],
+            ),
+            (
+                [30_000.000_005, 30_000.0, 20_000.0],
+                vec![
+                    (9.9e-6, 0.643_501_108_634_884_3, 5),
+                    (10.0e-6, 0.643_501_108_633_284_4, 5),
+                ],
+            ),
+            (
+                [30.0, 20.0, 20.0],
+                vec![
+                    (10.0e-6, 0.463_647_409_000_786_16, 5),
+                    (10.01e-6, 0.463_647_408_800_786_1, 6),
+                ],
+            ),
+        ];
+        let places = [
+            [0.0; 3],
+            [1000.0, -2000.0, 500.0],
+            [0.14, 0.6, -0.87],
+            [-97.09, 51.12, -50.09],
+            [40.53, -0.7, -77.16],
+        ];
         let mut failed = Vec::new();
-        for ([a, w, h], top, c, angle) in DRAFTED_TOPS_STILL_REFUSED {
-            if let Err(e) = draft_to_a_top([a, w, h], c, angle) {
-                failed.push(format!("{a} x {w} x {h}, top {top} at {c:?}: {e:?}"));
+        for (size, tops) in &blocks {
+            let [a, w, h] = *size;
+            for &(top, angle, faces) in tops {
+                let s = (w - top) / (2.0 * h);
+                let want = a * w * h - s * h * h * (a + w) + 4.0 / 3.0 * s * s * h * h * h;
+                for (c, turned) in places.iter().flat_map(|&c| [(c, false), (c, true)]) {
+                    let at = format!("{a} x {w} x {h}, top {top} at {c:?}, turned {turned}");
+                    let b = match draft_to_a_turned_top(*size, c, angle, turned) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            failed.push(format!("{at}: {e:?}"));
+                            continue;
+                        }
+                    };
+                    let report = b.check(crate::CheckLevel::All).unwrap();
+                    let (got, v) = (b.counts().unwrap()[0], volume(&b));
+                    if !(report.is_valid() && got == faces && rel(v, want) < 1e-9) {
+                        failed.push(format!("{at}: {got} faces, {v} for {want} {}", report.text));
+                    }
+                }
             }
         }
         assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    /// [`draft_to_a_top`], the block first turned (`turned`) about its corner `c` by the turn that
+    /// takes z to (2, 1, 2) / 3, x to (1, 2, -2) / 3 and y to (-2, 2, 1) / 3.
+    fn draft_to_a_turned_top(
+        size: [f64; 3],
+        c: [f64; 3],
+        angle: f64,
+        turned: bool,
+    ) -> Result<crate::Body, Error> {
+        if !turned {
+            return draft_to_a_top(size, c, angle);
+        }
+        let [a, w, h] = size;
+        let b = make_box([0.0; 3], [a, w, h]).unwrap();
+        let o = order(&b);
+        let sides = [
+            side(&b, &o, 0, 0.0),
+            side(&b, &o, 0, a),
+            side(&b, &o, 1, 0.0),
+            side(&b, &o, 1, w),
+        ];
+        let (one, two) = (1.0 / 3.0, 2.0 / 3.0);
+        b.transform(&[
+            [one, two, -two, 0.0],
+            [-two, two, one, 0.0],
+            [two, one, two, 0.0],
+            [c[0], c[1], c[2], 1.0],
+        ])
+        .unwrap();
+        let up = [two, one, two];
+        draft(&b, &o, &sides, c, up, up, angle).map(|()| b)
     }
 
     /// A block's four sides drafted about its base until the top face is 0.00002 wide: twice the
@@ -10743,6 +10979,97 @@ mod drafts {
             "{e:?}"
         );
         assert_eq!(volume(&b), before);
+    }
+
+    /// Two adjacent extruded B-spline walls meeting at sharp vertical edges: drafting both walls
+    /// at a valid angle builds a valid solid, while an invalid second face (or an over-steep fold
+    /// angle) is refused during fast wall preparation before building certified offset nets.
+    #[test]
+    fn draft_prepares_all_spline_walls_before_building_certified_offsets() {
+        use crate::cancel::{within, CancelToken};
+        use crate::sweep::Curve;
+        all_fixes();
+
+        let upper = Curve::Nurbs {
+            degree: 3,
+            points: vec![
+                [0.0, 0.0, 0.0, 1.0],
+                [6.0, 8.0, 0.0, 1.0],
+                [14.0, 8.0, 0.0, 1.0],
+                [20.0, 0.0, 0.0, 1.0],
+            ],
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        };
+        let lower = Curve::Nurbs {
+            degree: 3,
+            points: vec![
+                [20.0, 0.0, 0.0, 1.0],
+                [14.0, -8.0, 0.0, 1.0],
+                [6.0, -8.0, 0.0, 1.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        };
+        let b = crate::sweep::extrude(
+            &[upper, lower],
+            Z,
+            20.0,
+            0.0,
+            crate::sweep::DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let o = order(&b);
+        let (rec, _) = b.to_record().unwrap();
+        let walls: Vec<usize> = (0..rec.faces.len())
+            .filter(|&i| {
+                !matches!(
+                    rec.faces[i].surface,
+                    solidcore_record::brep::Surface::Plane { .. }
+                )
+            })
+            .collect();
+        let cap = (0..rec.faces.len())
+            .find(|&i| !walls.contains(&i))
+            .expect("extrusion has a planar cap");
+        assert_eq!(walls.len(), 2);
+
+        let before = volume(&b);
+        // Selecting a spline wall first and an unsupported perpendicular cap second must refuse
+        // during fast face preparation without building the first wall's certified offset net.
+        let probe = CancelToken::after_polls(u64::MAX);
+        let err = within(&probe, || {
+            draft(&b, &o, &[walls[0], cap], [0.0; 3], Z, Z, THREE)
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Unsupported(_)),
+            "expected perpendicular cap refusal, got {err:?}"
+        );
+        assert_eq!(volume(&b), before);
+        let polls = probe.polls().unwrap();
+        assert!(
+            polls < 40,
+            "expected upfront refusal before certified_offset on earlier wall, spent {polls} polls"
+        );
+
+        // A folding angle on the two walls also refuses before building certified offset nets.
+        let fold_probe = CancelToken::after_polls(u64::MAX);
+        let fold_err =
+            within(&fold_probe, || draft(&b, &o, &walls, [0.0; 3], Z, Z, FORTY)).unwrap_err();
+        assert!(
+            matches!(fold_err, Error::Unsupported(why) if why.contains("fold")),
+            "{fold_err:?}"
+        );
+        assert!(
+            fold_probe.polls().unwrap() < 40,
+            "expected upfront fold refusal before certified_offset"
+        );
+
+        // Drafting both adjacent B-spline walls together at a valid angle still succeeds.
+        draft(&b, &o, &walls, [0.0; 3], Z, Z, THREE).unwrap();
+        b.check_solid().unwrap();
+        assert!(volume(&b) < before);
     }
 
     /// Acid-6's needle: R = 0.5, h = 1000, neutral at z = -1600, theta = 0.02 degrees.
