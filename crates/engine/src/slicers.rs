@@ -656,6 +656,12 @@ fn s(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
+/// The id of a desktop entry SolidCraft does not know by name (`desktop-fancyslicer`). A slicer
+/// added to [`TARGETS`] later still answers to it, so a choice saved before keeps working.
+pub fn desktop_id(name: &str) -> String {
+    format!("desktop-{}", normalize(name))
+}
+
 fn known_slicer(k: &Target, command: Vec<String>, icon: Option<IconSource>) -> Slicer {
     Slicer { id: k.id.into(), name: k.name.into(), command, icon, prusa_major: None }
 }
@@ -747,7 +753,7 @@ fn desktop_entries(env: &Env, add: &mut impl FnMut(Slicer, &Path)) {
             let icon = entry.get("Icon").and_then(|i| theme_icon(env, i));
             match known {
                 Some(k) => add(known_slicer(k, command, icon), &file),
-                None => add(Slicer { id: format!("desktop-{}", normalize(name)), name: name.clone(), command, icon, prusa_major: None }, &file),
+                None => add(Slicer { id: desktop_id(name), name: name.clone(), command, icon, prusa_major: None }, &file),
             }
         }
     }
@@ -1053,8 +1059,12 @@ fn same_program(command: &str, spec: &str) -> bool {
 fn resolve_in(detected: Vec<Slicer>, chosen: &[String], spec: &str) -> Option<Slicer> {
     let wanted = normalize(spec);
     let named = |s: &Slicer| normalize(&s.name) == wanted;
-    // An exact id or name first; else the slicer without saying which install: the first one.
-    let plain = |d: &Slicer| normalize(d.base_id()) == wanted || known_by_id(d.base_id()).is_some_and(|k| normalize(k.name) == wanted);
+    // An exact id or name first; else the slicer without saying which install: the first one. A
+    // known slicer also answers to the id its desktop entry had before SolidCraft knew it.
+    let plain = |d: &Slicer| {
+        normalize(d.base_id()) == wanted
+            || known_by_id(d.base_id()).is_some_and(|k| normalize(k.name) == wanted || normalize(&desktop_id(k.name)) == wanted)
+    };
     if !wanted.is_empty()
         && let Some(i) = detected.iter().position(|d| normalize(&d.id) == wanted || named(d)).or_else(|| detected.iter().position(plain))
     {
@@ -1704,7 +1714,9 @@ mod tests {
         assert!(snapmaker.target().accepts("step"));
         // By id and by name, without saying which install.
         assert_eq!(resolve_in(found.clone(), &[], "snapmaker").map(|s| s.base_id().to_string()), Some("snapmaker".into()));
-        assert_eq!(resolve_in(found, &[], "Snapmaker Orca").map(|s| s.base_id().to_string()), Some("snapmaker".into()));
+        assert_eq!(resolve_in(found.clone(), &[], "Snapmaker Orca").map(|s| s.base_id().to_string()), Some("snapmaker".into()));
+        // By the id its desktop entry had before it was known (a script or setting saved then).
+        assert_eq!(resolve_in(found, &[], "desktop-snapmakerorca").map(|s| s.base_id().to_string()), Some("snapmaker".into()));
         std::fs::remove_dir_all(root).unwrap();
     }
 
