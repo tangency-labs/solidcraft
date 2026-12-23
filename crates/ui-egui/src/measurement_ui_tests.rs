@@ -1034,6 +1034,60 @@ fn measure_takes_the_design_row_clicked_in_the_browser_as_one_item() {
     assert!((r["items"][0]["volume_mm3"].as_f64().unwrap() - 6000.0).abs() < 1e-6, "{r}");
 }
 
+/// #26379: Measure holds two items, so the bodies of a folder or group clicked while it is open
+/// are not handed to it one by one (the last would stay): the click does what it does without
+/// Measure, and a single body is still picked from what it opens.
+#[test]
+fn measure_leaves_a_folder_or_group_click_to_the_browser() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    h.app.set_origin_shown(false);
+    for (name, x) in [("R1", 0), ("R2", 20), ("R3", 40)] {
+        let cube = json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": name, "operation": "new"});
+        h.app.run("solid.box", cube).unwrap();
+    }
+    let mut parts = Vec::new();
+    for (name, x) in [("P1", 0), ("P2", 20), ("P3", 40)] {
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        let made = h.app.run("component.create", json!({"name": name})).unwrap();
+        parts.push(made["occurrence"].as_u64().unwrap().to_string());
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 30, 0]})).unwrap();
+    }
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let group = h.app.run("browser.group", json!({"folder": "components", "name": "Trio", "items": parts})).unwrap()["group"].as_u64().unwrap();
+    h.frames(2);
+    h.call("ui.key", json!({"key": "I"}));
+    h.frames(2);
+    let picked = |h: &Harness| {
+        let d = h.app.dialog.as_ref().expect("Measure stays open");
+        assert!(matches!(d.kind, Kind::Measure { .. }));
+        d.inputs[0].items.clone()
+    };
+    assert_eq!(picked(&h), Vec::new());
+
+    // A component group of three bodies: nothing for Measure, and the group folds as it does
+    // without it.
+    let key = format!("c0/g{group}");
+    let open = crate::browser::is_open(&h.app, &key, true);
+    h.step(&json!({"click": {"browser": "Trio"}})).unwrap();
+    h.frames(2);
+    assert_eq!(picked(&h), Vec::new());
+    assert_ne!(crate::browser::is_open(&h.app, &key, true), open, "the group folds");
+
+    // The Bodies folder, closed with its arrow: its label opens it, and a body in it is picked.
+    h.step(&json!({"click": {"chevron": "Bodies"}})).unwrap();
+    h.frames(2);
+    assert!(!crate::browser::is_open(&h.app, "c0/bodies", true));
+    h.step(&json!({"click": {"browser": "Bodies"}})).unwrap();
+    h.frames(2);
+    assert_eq!(picked(&h), Vec::new());
+    assert!(crate::browser::is_open(&h.app, "c0/bodies", true), "the folder opens");
+    h.step(&json!({"click": {"browser": "R1"}})).unwrap();
+    h.frames(2);
+    assert_eq!(picked(&h), vec![Sel::Body { name: "R1".into() }]);
+}
+
 /// Optional full-size evidence of the spacing measurement's panel and view labels.
 fn spacing_evidence(h: &mut Harness, name: &str) {
     let Ok(dir) = std::env::var("SOLIDCRAFT_MEASURE_SPACING_EVIDENCE") else { return };

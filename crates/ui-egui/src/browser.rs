@@ -811,6 +811,12 @@ fn offer_bodies(app: &mut SolveApp, names: &[String], take: Take) -> bool {
     if picked.is_empty() {
         return false;
     }
+    // Measure holds two items, or more round edges and holes with spacing on, never three bodies:
+    // a folder's, a group's or a range's bodies offered one by one would leave only the last
+    // (#26379). The click keeps its ordinary meaning, which opens a group to one of its bodies.
+    if picked.len() > 1 && app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Measure { .. })) {
+        return false;
+    }
     // The chat's picker takes them into Bodies whichever list is active (#11318).
     if let Some(d) = app.dialog.as_mut() {
         d.activate_input_taking(crate::selection::BODIES);
@@ -3210,7 +3216,10 @@ fn occurrence_rows_inner(
     let selected = on_screen
         && (app.session.selection.iter().any(|s| matches!(s, Sel::Occurrence { path: selected } if selected == path))
             || crate::dialogs_move::picked(app, &Sel::Occurrence { path: path.to_vec() })
-            || app.dialog.as_ref().is_some_and(|d| d.items().iter().any(|s| matches!(s, Sel::Occurrence { path: selected } if selected == path))));
+            // The inputs themselves, not `items()`: that copies every pick, for each row drawn.
+            || app.dialog.as_ref().is_some_and(|d| {
+                d.inputs.iter().any(|i| i.items.iter().any(|s| matches!(s, Sel::Occurrence { path: selected } if selected == path)))
+            }));
     let faded = crate::viewport::outside_work(app, crate::viewport::WorkItem::Placement(path));
     let link = app.tree.links.get(placement.component).cloned();
     // A placement a linked design made is locked where that design has it. A top-level placement
