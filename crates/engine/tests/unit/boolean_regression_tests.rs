@@ -119,6 +119,88 @@ fn a_thin_hole_revolved_far_from_the_origin_measures() {
     }
 }
 
+/// #29904: a hole whose rim ends a hair inside a round's edge. A round plate (radius 40 m, 8 m
+/// thick) with a tapered boss (radius 20 m to 14.6 m, 24 m high), its foot rounded to 4 m and its
+/// top rim to 3 m, which leaves a flat of radius 12200, drilled down the axis with a hole `ring`
+/// smaller in radius than that flat. At (100000, -200000, 50000) the 0.00002 and 0.00003 rings
+/// were refused ("Bad Gap", 2e-11 over the tolerance): the hole's cylinder was worked back out of
+/// its NURBS form with its axis tilted by rounding, and the rim's vertex then sat 1.9e-10 farther
+/// from it than written. The same part at the origin built. The rows replay the issue's script
+/// with only the ring and the place changed. #32351's second script (the rounds, then the hole,
+/// at scale 1000 at the same place) is the first row. The last two drill the hole up from the
+/// plate's base instead, so its cylinder is written with the axis reversed: far out it was
+/// refused the same way; at the origin it built.
+///
+/// The volume by hand, a solid of revolution: pi times the integral of r² dz round the profile.
+/// The boss's side leans in by 5400 over 24000, beta = atan(9/40) from the axis (sin 9/41, cos
+/// 40/41), so a round of radius r meets both its faces 0.8 r from their corner. The foot round's
+/// centre is at radius 23200, 12000 above the plate's base, its arc from -90° to beta - 180°; the
+/// top round's is at radius 12200, 29000 up, its arc from beta to 90°. The plate's wall adds
+/// 40000² 8000, and the hole takes (12200 - ring)² 32000. A ring 0.00001 wider adds 24529 mm³, 500
+/// times what the check allows.
+#[test]
+fn a_hole_a_hair_inside_a_rounds_edge_far_from_the_origin_builds() {
+    let far = [100000.0, -200000.0, 50000.0];
+    for (at, ring, up, by_hand) in [
+        (far, 0.00002, false, 48156636807227.806),
+        (far, 0.00003, false, 48156636831757.36),
+        (far, 0.0001, false, 48156637003464.25),
+        ([0.0; 3], 0.00002, false, 48156636807227.806),
+        (far, 0.00002, true, 48156636807227.806),
+        ([0.0; 3], 0.00002, true, 48156636807227.806),
+    ] {
+        let [x, y, z] = at;
+        let (from, down) = if up { (z, 1.0) } else { (z + 32000.0, -1.0) };
+        let script = json!({"commands": [
+            {"command": "solid.cylinder", "params": {"radius": 40000.0, "height": 8000.0, "base": at, "axis": [0, 0, 1], "operation": "new", "name": "A", "body_name": "A"}},
+            {"command": "solid.cone", "params": {"radius": 20000.0, "top_radius": 14600.0, "height": 24000.0, "base": [x, y, z + 8000.0], "axis": [0, 0, 1], "operation": "join", "name": "B", "targets": ["A"]}},
+            {"command": "solid.fillet", "params": {"edges": [[x + 12000.0, y + 16000.0, z + 8000.0]], "radius": 4000.0, "body": "A"}},
+            {"command": "solid.fillet", "params": {"edges": [[x + 8760.0, y + 11680.0, z + 32000.0]], "radius": 3000.0, "body": "A"}},
+            {"command": "solid.hole", "params": {"position": [x, y, from], "direction": [0.0, 0.0, down], "diameter": 24400.0 - 2.0 * ring, "targets": ["A"], "type": "simple"}}
+        ]});
+        let mut s = crate::session();
+        if let Err(e) = s.run_script(&script) {
+            panic!("ring {ring} at {at:?}, drilled up {up}: {e}");
+        }
+        assert_eq!(s.model.state().bodies.len(), 1, "ring {ring} at {at:?}, drilled up {up}");
+        let got = volume(&s, "A");
+        assert!((got - by_hand).abs() <= 1e-12 * by_hand, "ring {ring} at {at:?}, drilled up {up}: volume {got}, by hand {by_hand}");
+    }
+}
+
+/// Beside #29904: ordinary round features in a 60 by 60 by 10 plate build at the origin and about
+/// 100 m out, as they did before a cylinder read back could keep its written axis. The holes of
+/// diameter 3 at the first two far places are ones whose written cylinder the kernel's own check of
+/// a surface refuses there, so the cylinder worked out of the NURBS form has to stay. The volume by
+/// hand: 36000, less pi d²/4 10 for a hole, less pi 10 (4² + 4 6 + 6²) / 3 for the tapered hole,
+/// plus pi 7² 12 for the boss.
+#[test]
+fn ordinary_round_features_far_from_the_origin_still_build() {
+    use std::f64::consts::PI;
+    for [x, y, z] in [[0.0; 3], [100400.0, -200000.0, 50000.0], [100000.0, -200000.0, 50000.0], [-73210.5, 41234.7, 88000.3]] {
+        let hole = |diameter: f64| json!({"command": "solid.hole", "params": {"position": [x + 10.0, y + 10.0, z + 10.0], "direction": [0, 0, -1], "diameter": diameter, "targets": ["A"], "type": "simple"}});
+        let taper = json!({"command": "solid.cone", "params": {"radius": 4.0, "top_radius": 6.0, "height": 10.0, "base": [x + 15.0, y + 45.0, z], "axis": [0, 0, 1], "operation": "cut", "targets": ["A"]}});
+        let boss = json!({"command": "solid.cylinder", "params": {"radius": 7.0, "height": 12.0, "base": [x + 45.0, y + 45.0, z + 10.0], "axis": [0, 0, 1], "operation": "join", "targets": ["A"]}});
+        for (what, feature, by_hand) in [
+            ("hole of 3", hole(3.0), 36000.0 - PI * 22.5),
+            ("hole of 10", hole(10.0), 36000.0 - PI * 250.0),
+            ("tapered hole", taper, 36000.0 - PI * 760.0 / 3.0),
+            ("boss", boss, 36000.0 + PI * 588.0),
+        ] {
+            let script = json!({"commands": [
+                {"command": "solid.box", "params": {"length": 60, "width": 60, "height": 10, "corner": [x, y, z], "operation": "new", "name": "A", "body_name": "A"}},
+                feature
+            ]});
+            let mut s = crate::session();
+            if let Err(e) = s.run_script(&script) {
+                panic!("{what} at {:?}: {e}", [x, y, z]);
+            }
+            let got = volume(&s, "A");
+            assert!((got - by_hand).abs() <= 1e-9 * by_hand, "{what} at {:?}: volume {got}, by hand {by_hand}", [x, y, z]);
+        }
+    }
+}
+
 /// #29709: a post lofted from a 4 mm square at z 60 to a circle of radius 2 at z 76 stands on
 /// a body's top beside a 4.8 mm square pad; the closed shell of wall 2.4 was refused ("the wall
 /// is thicker than the face curves"), though the post, narrower than two walls, stays solid on
@@ -216,6 +298,73 @@ fn a_two_sided_cut_on_a_bore_half_filled_by_a_plate_clears_the_bore() {
     assert!(st.bodies[0].body.validity().is_empty(), "{:?}", st.bodies[0].body.validity());
     let want = joined - std::f64::consts::PI * 100.0 / 2.0 * 28.0;
     assert!((volume(&s, "Part") - want).abs() < 1e-6 * want, "{} vs {want}", volume(&s, "Part"));
+}
+
+/// #35905, #35904: a tube of radius 1 swept 20 along x from a circle on a plane turned `deg` about
+/// z from square to the path, and a sphere of radius 1 joined at the path's far end, (20, 0, 0).
+/// At 0.5°, 0.75°, 1.5° and 2° the join reported success and left the ball alone, 4 pi / 3: the
+/// kernel missed where the tube's side crosses the ball beside the far cap's circle, which lies on
+/// the ball, and dropped every face of the tube. Each row builds the closed form or is refused
+/// with the tube as it was; never a body smaller than the tube. The tube is an oblique cylinder,
+/// 20 pi cos a; the union adds the ball less its overlap with the tube,
+/// `cos a Int_0^2pi (1 - |sin a sin th|^3) / (3 (1 - sin^2 a sin^2 th)) dth` (the part of the
+/// ball on the tube's side of the cap's plane that lies within the tube; half the ball at 0),
+/// by Simpson's rule over a quarter turn, which is smooth there (solidcore-ops'
+/// `tilted_tube_and_ball` derives it).
+#[test]
+fn a_ball_joined_on_the_end_of_a_tilted_tube_builds_or_leaves_the_tube() {
+    let pi = std::f64::consts::PI;
+    for deg in [0.0, 0.1, 0.5, 0.75, 1.0, 1.5, 2.0, 5.0_f64] {
+        let (s_a, c_a) = deg.to_radians().det_sin_cos();
+        let f = |th: f64| {
+            let q = s_a * th.det_sin();
+            (1.0 - q.det_powi(3)) / (3.0 * (1.0 - q * q))
+        };
+        let n: u32 = 2000;
+        let h = pi / 2.0 / f64::from(n);
+        let mut sum = f(0.0) + f(pi / 2.0);
+        for i in 1..n {
+            sum += f(f64::from(i) * h) * if i % 2 == 1 { 4.0 } else { 2.0 };
+        }
+        let tube = 20.0 * pi * c_a;
+        let joined = tube + 4.0 * pi / 3.0 - c_a * 4.0 * sum * h / 3.0;
+        let y_dir = [-s_a, c_a, 0.0];
+        let mut s = crate::session();
+        let steps = [
+            ("sketch.create", json!({"plane": "XY", "name": "Path"})),
+            ("sketch.line", json!({"points": [[0, 0], [20, 0]]})),
+            ("sketch.finish", json!({})),
+            ("sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 0, 1], "y_dir": y_dir}, "name": "Section"})),
+            ("sketch.circle.center", json!({"center": [0, 0], "radius": 1})),
+            ("sketch.finish", json!({})),
+            (
+                "solid.sweep",
+                json!({"sketch": "Section", "path_sketch": "Path", "path": ["l1"], "operation": "new", "name": "Tube", "body_name": "Tube"}),
+            ),
+        ];
+        for (id, p) in steps {
+            if let Err(e) = s.execute(id, &p) {
+                panic!("{deg}°: {id} {p}: {e}");
+            }
+        }
+        let before = volume(&s, "Tube");
+        assert!((before - tube).abs() < 1e-9 * tube, "{deg}°: tube {before} vs {tube}");
+        let ball = s.execute("solid.sphere", &json!({"radius": 1, "center": [20, 0, 0], "operation": "join", "targets": ["Tube"], "name": "Ball"}));
+        let after = volume(&s, "Tube");
+        match ball {
+            Ok(_) if (after - joined).abs() <= 1e-6 * joined => {
+                let st = s.model.state();
+                assert_eq!(st.bodies.len(), 1, "{deg}°");
+                assert!(st.bodies[0].body.validity().is_empty(), "{deg}°: {:?}", st.bodies[0].body.validity());
+            }
+            // refused with an error, and the tube alone is left as it was
+            Err(e) if (after - tube).abs() < 1e-9 * tube => {
+                assert_eq!(s.model.state().bodies.len(), 1, "{deg}°: {e:?}");
+                println!("{deg}°: refused: {e:?}");
+            }
+            _ => panic!("{deg}°: the join made {after}, neither {joined} nor the tube's {tube}: {ball:?}"),
+        }
+    }
 }
 
 /// #25935: a circle lofted to a 100 x 25 rectangle 100 mm above it, shelled 2 mm with both ends
@@ -7580,4 +7729,45 @@ fn a_spline_side_combines_whichever_way_its_contact_reads() {
         let points: Vec<[f64; 2]> = [a, -a, a, -a, a].iter().zip(-2..).map(|(&y, i)| [10.0 * f64::from(i), y]).collect();
         near(spline_plate_and_box(&points, 4, &knots, 30.0, height, false, turned, op), want, &format!("{op} {a}"));
     }
+}
+
+/// Opens the STEP text `file`, cuts the cylinder of radius `r` along `y` through (`x`, 5) and returns
+/// the volume of the one body left, and whether it is valid.
+fn imported_wall_drilled(name: &str, file: &str, x: f64, r: f64) -> (f64, bool) {
+    let path = std::env::temp_dir().join(format!("solidcraft-{name}-{}.step", std::process::id()));
+    std::fs::write(&path, file).unwrap();
+    let mut s = crate::session();
+    let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()}));
+    std::fs::remove_file(&path).unwrap();
+    opened.unwrap();
+    s.execute("solid.cylinder", &json!({"base": [x, -5, 5], "axis": [0, 1, 0], "radius": r, "height": 50, "operation": "cut"})).unwrap();
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.bodies[0].body;
+    (solidcraft_kernel::measure(body).unwrap().volume, body.validity().is_empty())
+}
+
+/// #37162: a wall imported as a cubic with two triple knots 2e-9 apart, and a hole across that
+/// place. The hole's rim turned a corner at each of the two, with a span too short to be a curve
+/// between them, and was refused. The wall is the same cubic without the extra knots: the part has
+/// 870.7 mm² under it, 10 mm thick, and the 4 mm hole takes the integral of its chord times the
+/// wall's height, 255.252736 mm³.
+#[test]
+fn a_hole_across_two_knots_a_hair_apart_in_an_imported_wall_is_cut() {
+    let wall = include_str!("../../../../examples/regressions/spline_wall_two_breaks_a_hair_apart.step");
+    let (volume, valid) = imported_wall_drilled("two-breaks", wall, 20.0, 2.0);
+    assert!(valid);
+    assert!((volume - (8707.0 - 255.252736)).abs() < 1e-5, "{volume}");
+}
+
+/// #37162: the same kind of wall with the strip between the two knots (8.3e-10 apart, 5.7e-7 mm) far
+/// faster than the wall on either side of it. One corner in place of the two would be a kink of the
+/// rim's trim there, which the check refuses, so the two stay and the hole is cut as before. The part
+/// under the wall has 7989.561931 mm³; the hole of radius 1.097 at x = 17.254 leaves 7913.565900 mm³
+/// (the integral of its chord times the wall's height).
+#[test]
+fn a_hole_across_two_knots_with_a_fast_strip_between_them_is_still_cut() {
+    let wall = include_str!("../../../../examples/regressions/spline_wall_two_breaks_fast_strip.step");
+    let (volume, _) = imported_wall_drilled("fast-strip", wall, 17.254, 1.097);
+    assert!((volume - 7913.565900279562).abs() < 1e-4, "{volume}");
 }
