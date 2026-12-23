@@ -1820,6 +1820,7 @@ fn slanted_overhang_unsupported_outside_band_is_trimmed_without_relief_slot() {
         let max_x = trims_a[0].region.outer.segs.iter().map(|s| s.start().x).fold(f64::NEG_INFINITY, f64::max);
         assert!(max_x > 130.0, "bend_end={bend_end}: band trim must extend past x = 130, got {max_x}");
         assert_eq!(unsupported.overhangs, [(0, 0, 1)], "bend_end={bend_end}: the trimmed overhang is listed");
+        assert_eq!(unsupported.trimmed_corners, [(0, 0, bend_end)], "bend_end={bend_end}: a corner of the panel's own");
         // Left there by a cut (#37295), the overhang stays: the band stops at the bend's end, and the
         // relief slot is cut beside it.
         let kept = build(bend_end, true);
@@ -1834,4 +1835,66 @@ fn slanted_overhang_unsupported_outside_band_is_trimmed_without_relief_slot() {
     let supported = build(120.0, false);
     let trims_a: Vec<_> = supported.trims.iter().filter(|tr| tr.panel == 0).collect();
     assert_eq!(trims_a.len(), 2, "supported panel keeps its relief slot: {trims_a:?}");
+}
+
+/// #37295: a cut-out beside the bend's end leaves a strip of the panel under the bend's band, made
+/// before the bend. The strip has an end of its own there, so it stays, with the bend's relief slot
+/// beside it, where a corner that widens towards the bend is trimmed.
+#[test]
+fn a_strip_beside_a_cut_out_stays_past_a_bends_end() {
+    let build = |outline: &[Vec2]| {
+        let panel_a =
+            Panel { name: "plate".into(), surface: Surface::Plane, region: Region2 { outer: Loop2::polygon(outline).ccw(), holes: Vec::new() } };
+        let panel_b = Panel { name: "flange".into(), surface: Surface::Plane, region: rect(0.0, -12.0, 100.0, 0.0) };
+        let b = Bend {
+            angle: FRAC_PI_2,
+            radius: 1.0,
+            toward_material: true,
+            datum: Datum::Sharp,
+            length: 100.0,
+            ends: ZoneEnds { near: (0.0, 100.0), far: (0.0, 100.0) },
+            tails: (Tail::Keep, Tail::Keep),
+            relief: (Relief::Outline, Relief::Slot { width: 2.0, depth: 1.0 }),
+            k_factor: None,
+            keeps_overhang: [[false; 2]; 2],
+        };
+        let sheet = Sheet {
+            thickness: 2.0,
+            k_factor: 0.44,
+            panels: vec![panel_a, panel_b],
+            joints: vec![Joint {
+                a: Anchor { panel: 0, origin: Vec2::ZERO, dir: Vec2::X },
+                b: Anchor { panel: 1, origin: Vec2::ZERO, dir: Vec2::X },
+                kind: JointKind::Bend(b),
+            }],
+            ..Sheet::default()
+        };
+        develop(&sheet, &[(0, Rigid2::IDENTITY)]).unwrap()
+    };
+    // The band is 3 mm deep (radius and thickness): strips 1 mm deep, square, cut slanting at
+    // their tip, and running out to a point.
+    let past = |strip: &[(f64, f64)]| {
+        let mut outline = vec![Vec2::new(0.0, 0.0)];
+        outline.extend(strip.iter().map(|&(x, y)| Vec2::new(x, y)));
+        outline.extend([Vec2::new(100.0, 40.0), Vec2::new(0.0, 40.0)]);
+        outline
+    };
+    for (what, strip) in [
+        ("square", &[(150.0, 0.0), (150.0, 1.0), (100.0, 1.0)][..]),
+        ("slanting", &[(150.0, 0.0), (148.0, 1.0), (100.0, 1.0)][..]),
+        ("pointed", &[(150.0, 0.0), (100.0, 1.0)][..]),
+    ] {
+        let dev = build(&past(strip));
+        assert!(dev.overhangs.is_empty() && dev.trimmed_corners.is_empty(), "{what}: {:?}", dev.overhangs);
+        assert_eq!(dev.trims.iter().filter(|t| t.panel == 0).count(), 2, "{what}: the band to the bend's end, and the slot");
+        let reaches = dev.trims.iter().filter(|t| t.panel == 0).flat_map(|t| &t.region.outer.segs).map(|s| s.start().x).fold(0.0, f64::max);
+        assert!((reaches - 102.0).abs() < 1e-9, "{what}: nothing is taken past the 2 mm slot: {reaches}");
+    }
+    // A corner that starts at the bend's end on its tangent line (y = 3) and widens towards the bend,
+    // the panel stepping back past it: no strip, but cut away whole (#34871).
+    let corner = build(&past(&[(105.0, 0.0), (100.0, 3.0), (102.0, 3.0), (102.0, 40.0)]));
+    assert_eq!(corner.overhangs, [(0, 0, 1)]);
+    assert!(corner.trimmed_corners.is_empty(), "nothing to say of a corner closed at the bend's end");
+    let reaches = corner.trims.iter().filter(|t| t.panel == 0).flat_map(|t| &t.region.outer.segs).map(|s| s.start().x).fold(0.0, f64::max);
+    assert!(reaches > 105.0, "the corner goes with the band: {reaches}");
 }
