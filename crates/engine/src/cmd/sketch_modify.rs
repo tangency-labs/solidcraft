@@ -3658,11 +3658,60 @@ fn not_two_lines(sk: &Sketch, q: usize, cmd: &str) -> crate::EngineError {
     }
     let at = counted;
     let lines = at.iter().all(|i| sk.curves.get(*i).is_some_and(|c| matches!(c.kind, CurveKind::Line { .. })));
+    let meet = what_meets(sk, q, &at, if lines { "lines" } else { "curves" });
     match at.into_iter().find(|i| !takes_side(sk, *i, cmd)) {
         Some(wrong) => wrong_side(sk, wrong, cmd),
-        None if !lines => bad(cmd, format!("the corner must join exactly two curves (or give the two curves as `a` and `b`){left_out}")),
-        None => bad(cmd, format!("the corner must join exactly two lines (or give the two lines as `a` and `b`){left_out}")),
+        None if !lines => bad(cmd, format!("the corner must join exactly two curves (or give the two curves as `a` and `b`){meet}{left_out}")),
+        None => bad(cmd, format!("the corner must join exactly two lines (or give the two lines as `a` and `b`){meet}{left_out}")),
     }
+}
+
+/// What a refused corner `q` joins where the sketch looks right (#37206), to follow the refusal:
+/// the `at` of more than two, with one that lies on another and so can't be seen, or the only
+/// one, with the ends that touch it without being tied to it. Empty where neither is so.
+fn what_meets(sk: &Sketch, q: usize, at: &[usize], what: &str) -> String {
+    /// Curves named at most.
+    const NAMED: usize = 6;
+    let id = |i: usize| sk.curves.get(i).map(|c| format!("`{}`", c.id)).unwrap_or_default();
+    let names = |is: &[usize]| {
+        let more = if is.len() > NAMED { ", …" } else { "" };
+        is.iter().take(NAMED).map(|i| id(*i)).collect::<Vec<_>>().join(", ") + more
+    };
+    let Some((pq, corner)) = sk.point(q).zip(sk.points.get(q).map(|p| p.id.as_str())) else { return String::new() };
+    if at.len() > 2 {
+        let mut out = format!("; {} {what} meet at `{corner}`: {}", at.len(), names(at));
+        // Two lines from the corner the same way: the shorter lies on the longer.
+        let along = |i: usize| match sk.curves.get(i)?.kind {
+            CurveKind::Line { a, b } => sk.point(if a == q { b } else { a }).map(|far| (i, far - pq)),
+            _ => None,
+        };
+        let lines: Vec<(usize, Vec2)> = at.iter().take(50).filter_map(|i| along(*i)).collect();
+        let hidden = lines.iter().enumerate().find_map(|(k, &(i, u))| {
+            lines.iter().skip(k + 1).find_map(|&(j, v)| {
+                let (long, short, on, under) = if v.len() > u.len() { (v, u, i, j) } else { (u, v, j, i) };
+                (u.dot(v) > 0.0 && long.cross(short).abs() <= END_TOL * long.len()).then_some((on, under))
+            })
+        });
+        if let Some((on, under)) = hidden {
+            out += &format!("; {} lies on {}", id(on), id(under));
+        }
+        return out;
+    }
+    let &[only] = at else { return String::new() };
+    let tied =
+        |e: usize| sk.constraints.iter().any(|k| matches!(k.kind, ConstraintKind::Coincident { p, q: r } if (p, r) == (e, q) || (p, r) == (q, e)));
+    let touches =
+        |i: usize| {
+            sk.curves.get(i).filter(|c| !c.construction).and_then(|c| c.kind.ends()).is_some_and(|(a, b)| {
+                a != q && b != q && [a, b].into_iter().any(|e| sk.point(e).is_some_and(|pe| pe.dist(pq) <= END_TOL) && !tied(e))
+            })
+        };
+    let untied: Vec<usize> = (0..sk.curves.len()).filter(|i| !sk.is_linked_curve(*i) && !sk.is_ellipse_axis(*i) && touches(*i)).collect();
+    if untied.is_empty() {
+        return String::new();
+    }
+    let (end, be) = if untied.len() == 1 { ("ends", "isn't") } else { ("end", "aren't") };
+    format!("; only {} ends at `{corner}`: {} {end} at the same place but {be} tied to it (use Tie Loose Ends first)", id(only), names(&untied))
 }
 
 /// A corner of two lines: (line a, line b, corner point, far end of a, far end of b). A fillet
