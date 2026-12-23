@@ -1426,7 +1426,8 @@ fn add_zone(
         Relief::Slot { width, .. } | Relief::Obround { width, .. } => width > 0.0 && run_on < width + EDGE_TOL,
         _ => false,
     };
-    for (panel, place, (u0, u1), line, depth, tail) in bands {
+    for (side_no, (panel, place, (u0, u1), line, depth, tail)) in bands.into_iter().enumerate() {
+        let keeps = bend.keeps_overhang.get(side_no).copied().unwrap_or_default();
         // The band's ends run on past the panel wherever nothing of the panel lies beyond them
         // in the band: always for a trimmed tail, which goes the same way, and for a kept one
         // where the panel ends with the zone. Either way the cut is the same, and an end left
@@ -1442,7 +1443,7 @@ fn add_zone(
         // Material in the band past an end (and its bend relief slot) only stays attached to the
         // panel if the post-rip panel also reaches past it beyond the full relief footprint (both
         // width and depth); otherwise keeping it and cutting the slot severs a loose triangular
-        // corner (#34871).
+        // corner (#34871). What a later cut left there is not the bend's to trim (#37295).
         let far_outside = band_extent(region, region_place, frame, line + depth + sign * 2.0 * EDGE_TOL, 0.0);
         let supported = |r: &Relief, u: f64, out_dir: f64| {
             let (w, slot_depth) = match *r {
@@ -1455,7 +1456,8 @@ fn add_zone(
                 (Some(x), None) | (None, Some(x)) => Some(x),
                 (None, None) => None,
             };
-            outside.is_some_and(|(klo, khi)| if out_dir < 0.0 { klo < u - w - EDGE_TOL } else { khi > u + w + EDGE_TOL })
+            (if out_dir < 0.0 { keeps[0] } else { keeps[1] })
+                || outside.is_some_and(|(klo, khi)| if out_dir < 0.0 { klo < u - w - EDGE_TOL } else { khi > u + w + EDGE_TOL })
         };
         // At an end that follows the panels' outlines, the panel's side there bounds what the
         // zone takes: the band runs just past that side, square across, and no further, so that
@@ -1467,6 +1469,17 @@ fn add_zone(
             _ => None,
         };
         let sides = (side(&bend.relief.0, u0, -1.0), side(&bend.relief.1, u1, 1.0));
+        if let (Tail::Keep, Some((lo, hi))) = (tail, extent) {
+            let trimmed = |relief: &Relief, run_on: f64, u: f64, out_dir: f64| {
+                run_on > EDGE_TOL && !relieved(relief) && !narrow(relief, run_on) && !supported(relief, u, out_dir)
+            };
+            if trimmed(&bend.relief.0, u0 - lo, u0, -1.0) {
+                out.overhangs.push((j, side_no, 0));
+            }
+            if trimmed(&bend.relief.1, hi - u1, u1, 1.0) {
+                out.overhangs.push((j, side_no, 1));
+            }
+        }
         let (s0, s1) = match (tail, extent) {
             (Tail::Trim, _) => (u0.min(u1) - reach, u0.max(u1) + reach),
             (Tail::Keep, None) => continue,
