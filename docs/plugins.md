@@ -1206,10 +1206,12 @@ budgets are at most 10,000,000 fuel, 16 MiB memory and 250 ms, further capped by
 Compilation and execution happen on the command worker, outside the window thread.
 
 The dialog debounces changes for 120 ms. It remains interactive while waiting and drops replies
-from older generations. Run uses the current fields: valid inputs remain runnable while the hook
-is pending, and an invalid or missing value keeps Run off. A user's edited field is
-never overwritten by the hook's `value` or `default`. A timeout, trap or error leaves the
-declarative fields in place with a quiet note.
+from older generations. Run pressed while the hook is pending waits for its reply and then sends
+the fields with the hook's values in them; Cancel gives up that run. An invalid or missing value
+keeps Run off. A user's edited field is never overwritten by the hook's `value` or `default`. A
+timeout, trap or error leaves the declarative fields in place with a quiet note. Run then says
+that the plugin did not send its values and runs nothing; pressed again, it sends the fields as
+shown.
 
 Scripts, `plugin.run` and namespaced MCP plugin tools call the same hook once before executing
 the entry. Tool schemas accept omitted keys for hook defaults; the original required fields are
