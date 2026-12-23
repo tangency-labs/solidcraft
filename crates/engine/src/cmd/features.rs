@@ -5078,7 +5078,7 @@ fn move_bodies_as_given(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(paths) = copied_components(p)? {
             return copy_components(s, p, paths);
         }
-        if let Some(plan) = crate::frames::placements_moved(s, p) {
+        if let Some(plan) = crate::frames::placements_moved(s, p)? {
             return move_placements(s, p, plan);
         }
         // Bodies in differently placed frames: one Move feature per frame, each moving its bodies
@@ -5261,7 +5261,12 @@ fn move_placements(s: &mut Session, p: &Value, plan: crate::frames::PlacementMov
     if !plan.bodies.is_empty() {
         let mut rest = p.clone();
         rest["bodies"] = json!(plan.bodies);
-        out["bodies"] = move_body_feature(s, &rest)?;
+        out["bodies"] = if let Some(moves) = crate::frames::split_move(s, &rest)? {
+            move_split(s, &moves)?
+        } else {
+            let local = crate::frames::to_local(s, "solid.move", &rest)?.unwrap_or(rest);
+            move_body_feature(s, &local)?
+        };
     }
     Ok(out)
 }

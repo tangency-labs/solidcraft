@@ -595,6 +595,7 @@ struct ConstraintCache {
     doc_ptr: usize,
     revision: u64,
     places: Vec<Vec<u64>>,
+    body_mode: bool,
     result: MoveConstraint,
 }
 
@@ -630,26 +631,80 @@ fn clamp_single_joint_delta(base_values: &[f64], limits: &[Option<(f64, f64)>], 
     }
 }
 
-/// How the picked components are constrained by grounding, rigid groups, or joints.
+/// How the picked components (or repeated-part bodies routed through `occurrence.move`) are
+/// constrained by grounding, rigid groups, linked subassemblies, or joints.
 /// Cached per `(doc pointer, session revision, picked placements)` so `joints::solve` runs at
 /// most once per edit/selection instead of multiple times per frame.
 pub(crate) fn constraint(app: &SolveApp, d: &Dialog) -> MoveConstraint {
     let places = placements(d);
-    if places.is_empty() {
+    let (places, body_mode) = if !places.is_empty() {
+        (places, false)
+    } else if !copies(d) && d.editing.is_none() {
+        let body_places = match app.session.move_body_placements(&items(d, 0).body_names()) {
+            Ok(Some(body_places)) => body_places,
+            Ok(None) => return MoveConstraint::Free,
+            Err(why) => {
+                return MoveConstraint::FullyConstrained {
+                    reason: solidcraft_ui_text::format("dialog.move_constraint_fixed", &[("reason", why.to_string().as_str())]),
+                };
+            }
+        };
+        (body_places, true)
+    } else {
         return MoveConstraint::Free;
-    }
+    };
     let doc_ptr = std::sync::Arc::as_ptr(&app.session.doc) as usize;
     let revision = app.session.revision;
-    if let Some(cached) = CONSTRAINT_CACHE
-        .with(|c| c.borrow().as_ref().filter(|e| e.doc_ptr == doc_ptr && e.revision == revision && e.places == places).map(|e| e.result.clone()))
-    {
+    if let Some(cached) = CONSTRAINT_CACHE.with(|c| {
+        c.borrow()
+            .as_ref()
+            .filter(|e| e.doc_ptr == doc_ptr && e.revision == revision && e.body_mode == body_mode && e.places == places)
+            .map(|e| e.result.clone())
+    }) {
         return cached;
     }
-    let result = compute_constraint(app, &places);
+    let result = if body_mode { compute_body_placement_constraint(app, &places) } else { compute_constraint(app, &places) };
     CONSTRAINT_CACHE.with(|c| {
-        *c.borrow_mut() = Some(ConstraintCache { doc_ptr, revision, places, result: result.clone() });
+        *c.borrow_mut() = Some(ConstraintCache { doc_ptr, revision, places, body_mode, result: result.clone() });
     });
     result
+}
+
+/// Bodies mode moving repeated placements of one part routes through `occurrence.move`
+/// (`frames::placements_moved`): if any target placement is held inside a rigid group, linked
+/// subassembly, or 0-DOF joint (so `solid.move` will refuse or revert it), report it up front
+/// instead of previewing a body-only move that cannot execute (#33161).
+fn compute_body_placement_constraint(app: &SolveApp, places: &[Vec<u64>]) -> MoveConstraint {
+    let s = &app.session;
+    let mut blocked: Vec<(u64, String)> = Vec::new();
+    for path in places {
+        let Some(&occ_id) = path.last() else { continue };
+        if is_grounded(app, occ_id) && s.held_by_rigid_group(occ_id).is_none() {
+            continue;
+        }
+        if let Err(err) = s.drag_group(path) {
+            blocked.push((occ_id, err.to_string()));
+        }
+    }
+    if blocked.is_empty() {
+        return MoveConstraint::Free;
+    }
+    for &(occ_id, ref why) in &blocked {
+        if s.held_by_rigid_group(occ_id).is_some() {
+            return MoveConstraint::FullyConstrained {
+                reason: solidcraft_ui_text::format("dialog.move_constraint_fixed", &[("reason", why.as_str())]),
+            };
+        }
+    }
+    let sol = joints::solve(&s.doc, &s.model.state());
+    for &(occ_id, ref why) in &blocked {
+        if sol.dof.get(&occ_id).copied().unwrap_or(6) == 0 {
+            return MoveConstraint::FullyConstrained {
+                reason: solidcraft_ui_text::format("dialog.move_constraint_zero_dof", &[("reason", why.as_str())]),
+            };
+        }
+    }
+    MoveConstraint::Free
 }
 
 fn compute_constraint(app: &SolveApp, places: &[Vec<u64>]) -> MoveConstraint {
@@ -986,6 +1041,10 @@ fn expanded_placements(app: &SolveApp, places: &[Vec<u64>]) -> Vec<Vec<u64>> {
 /// is hidden is left out of the preview (it still moves on OK), so hiding a body or a component
 /// while it moves hides it; with everything hidden there is nothing to preview.
 pub(crate) fn preview(app: &SolveApp, d: &Dialog, cmds: &mut Vec<(String, Value)>) {
+    if matches!(constraint(app, d), MoveConstraint::FullyConstrained { .. } | MoveConstraint::ComplexConstrained { .. }) {
+        cmds.clear();
+        return;
+    }
     let places = placements(d);
     if !places.is_empty() {
         match constraint(app, d) {

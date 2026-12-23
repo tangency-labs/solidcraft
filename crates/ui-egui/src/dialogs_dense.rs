@@ -2167,7 +2167,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
     }
     // Move/Copy of a component without Create Copy moves its placement (`dialogs_move::placements`).
     let placing = !crate::dialogs_move::placements(d).is_empty();
-    let move_constraint = if placing { crate::dialogs_move::constraint(app, d) } else { crate::dialogs_move::MoveConstraint::Free };
+    let move_constraint =
+        if matches!(d.kind, Kind::Move { .. }) { crate::dialogs_move::constraint(app, d) } else { crate::dialogs_move::MoveConstraint::Free };
     let offers_handles = crate::dialogs_move::offers_handles(d, &move_constraint);
     let mut handles = false;
     let shared = placing && crate::dialogs_move::moves_shared(app, d);
