@@ -1441,7 +1441,9 @@ pub struct SketchCopy {
 /// for each group of edges sharing a face; the radius per edge is returned. With
 /// [`FilletFit::Taper`](crate::FilletFit::Taper) it tapers along each edge it doesn't fit. With
 /// the exact fit a radius too large is refused directly with the largest size SMLib reports
-/// without searching by retrying builds (#10849).
+/// without searching by retrying builds (#10849), after the two rounds of a step that use up its
+/// riser were tried as a pair ([`kernel::paired_riser_rounds`]): the other fits take a smaller
+/// radius there.
 /// Also the picks whose edges a round overflowing its faces removed whole ([`kernel::fillet_removing`]).
 fn fillet_fitted(
     body: &kernel::Body,
@@ -1471,6 +1473,15 @@ fn fillet_as_fitted(
 ) -> std::result::Result<(kernel::Body, Option<Vec<f64>>, Vec<Vec3>), kernel::KernelError> {
     match kernel::fillet_removing(body, edges, r, turn) {
         Ok((b, gone)) => Ok((b, None, gone)),
+        Err(e @ (kernel::KernelError::TooLarge(_) | kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. }))
+            if fit == crate::FilletFit::Exact && edges.len() > 1 =>
+        {
+            match kernel::paired_riser_rounds(e, body, edges, r, turn) {
+                Ok((b, gone)) => Ok((b, None, gone)),
+                Err(kernel::KernelError::TooLarge(why)) => Err(kernel::KernelError::TooLarge(without_unusable_fit(&why, r))),
+                Err(e) => Err(e),
+            }
+        }
         // SMLib's refusal already computes the largest fitting radius from the cause's own
         // geometry (never by retrying builds): return it directly instead of running a search,
         // dropping any fit note naming a radius at or above the one just refused (#431).
@@ -6160,6 +6171,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         name_kept_by,
         section_face_order,
         pattern_names_in_order,
+        pattern_names_by_place,
         made_component,
         link_faces,
         link_threads,
@@ -6199,6 +6211,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *name_kept_by == b.name_kept_by
         && *section_face_order == b.section_face_order
         && *pattern_names_in_order == b.pattern_names_in_order
+        && *pattern_names_by_place == b.pattern_names_by_place
         && *made_component == b.made_component
         && *link_faces == b.link_faces
         && *link_threads == b.link_threads
@@ -15306,6 +15319,8 @@ fn join_pattern_copies(
             st.bodies.remove(*i);
         }
     }
+    let places = joined_name_places(st, f, bodies.len(), pieces.len().saturating_sub(1));
+    let mut names = BodyNames::new(st);
     let mut output = 0;
     for (k, (piece, lineage)) in pieces.into_iter().zip(lineages).enumerate() {
         if k == 0 {
@@ -15315,7 +15330,12 @@ fn join_pattern_copies(
                 *slot = body;
             }
         } else {
-            let name = copy_body_name(st, f, output, &kept.name);
+            // A copy that is back with no name stored for it is numbered after the stored ones, so it
+            // never takes the name of another piece.
+            let name = match places.get(output) {
+                Some(place) => pattern_copy_name(&mut names, f, Some(*place), &kept.name),
+                None => copy_body_name(st, f, output, &kept.name),
+            };
             outputs.push(name.clone());
             let mut body = ModelBody::new(name, piece, f.id).with_lineage(lineage);
             body.sheet = all_surfaces;
@@ -15324,6 +15344,45 @@ fn join_pattern_copies(
         }
     }
     joined_threads(st, &sources, &outputs)
+}
+
+/// Where in `f.body_names` the names of the `made` separate pieces a pattern's Join leaves are
+/// stored, for a pattern of `sources` picked bodies: the places the session stored them at
+/// (`Feature::pattern_pins`, marked `pattern_names_by_place`), past those of skipped copies
+/// (#36370). While copies touch, a piece has the place of one of them
+/// (`Feature::touching_places`). A piece with no place there gets a new name. Empty when they are read one after
+/// another: the join left another number of pieces, or an older build stored them so, which shows
+/// as a different name in every place up to the last.
+fn joined_name_places(st: &ModelState, f: &Feature, sources: usize, made: usize) -> Vec<usize> {
+    let layout = st.pattern_body_layouts.get(&f.id);
+    // With no copy skipped the places are the pieces' own order.
+    if layout.is_none() && f.pattern_names_by_place {
+        return (0..made).collect();
+    }
+    if let Some(places) = f.touching_places(made, st.pattern_body_layout(f.id)) {
+        return places.to_vec();
+    }
+    let Some(layout) = layout.filter(|layout| layout.made_slots.len() == made && !f.pattern_names_in_order) else {
+        return Vec::new();
+    };
+    let (sources, copies) = (sources.max(1), layout.copies_per_source);
+    if f.pattern_names_by_place {
+        let place = |slot: usize| {
+            let (s, k) = if sources == 1 { (0, slot) } else { (slot.checked_div(copies)?, slot.checked_rem(copies)?) };
+            pattern_name_slot(f.body_names.len(), sources, copies, s, k, false)
+        };
+        return layout.made_slots.iter().map(|slot| place(*slot).unwrap_or(usize::MAX)).collect();
+    }
+    let all = copies.saturating_mul(sources);
+    if sources > 1 && f.body_names.len() != all {
+        return Vec::new();
+    }
+    let Some(names) = layout.made_slots.iter().max().and_then(|last| f.body_names.get(..=*last)) else { return Vec::new() };
+    let mut seen = std::collections::BTreeSet::new();
+    if names.iter().all(|name| !name.trim().is_empty() && seen.insert(name.trim())) {
+        return Vec::new();
+    }
+    layout.made_slots.clone()
 }
 
 fn copy_body_name(state: &ModelState, f: &Feature, k: usize, source: &str) -> String {
@@ -29234,7 +29293,7 @@ fn skipped_instances(pattern: &crate::PatternKind) -> &[PatternAddress] {
     pattern.skips()
 }
 
-fn skipped_members(pattern: &crate::PatternKind) -> &[crate::PatternMember] {
+pub(crate) fn skipped_members(pattern: &crate::PatternKind) -> &[crate::PatternMember] {
     match pattern {
         PatternKind::Rectangular { skip_members, .. } | PatternKind::Circular { skip_members, .. } | PatternKind::Path { skip_members, .. } => {
             skip_members
