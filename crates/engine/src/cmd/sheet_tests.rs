@@ -15365,6 +15365,7 @@ fn a_plate_saved_with_a_flange_lying_on_it_says_it_came_out_differently() {
     let mut s = Session::default();
     let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
     assert!(opened.to_string().contains("came out differently"), "{opened}");
+    run(&mut s, "timeline.use_rebuilt", json!({}));
     let area = flat_area(&flat(&mut s));
     assert!(rel(area * 1.5, exact_volume(&s)) < 1e-6, "{area}");
 }
