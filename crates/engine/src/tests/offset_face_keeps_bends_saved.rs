@@ -11,8 +11,8 @@ fn bends(s: &mut Session) -> (usize, f64) {
 /// `offset-face-bend-spline-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run --save`):
 /// an 80 x 50 sheet with one bent flange, its end face moved 1 mm in. The kernel extends the bend
 /// as it moves the face, and the bend's two cylinders came out as splines. The section stays the
-/// same over the length, so the volume is 79 / 80 of what it was. Opened, it is shown as saved and
-/// said to come out differently; undo shows the rebuild, with its two cylinders.
+/// same over the length, so the volume is 79 / 80 of what it was. Opened, it is shown as saved
+/// until the rebuild, which has the same size and faces, takes its place with its two cylinders.
 #[test]
 fn a_bend_beside_a_moved_face_is_a_cylinder_again() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-face-bend-spline-0.69.0.sc");
@@ -20,10 +20,8 @@ fn a_bend_beside_a_moved_face_is_a_cylinder_again() {
     run(&mut s, "doc.open", json!({"path": path}));
     let (cylinders, saved) = bends(&mut s);
     assert_eq!(cylinders, 0, "as 0.69.0 saved it");
-    let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently"), "{said}");
-    assert_eq!(bends(&mut s).0, 0, "kept as saved");
-    run(&mut s, "edit.undo", json!({}));
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty(), "nothing to say of a sheet of the same shape: {said:?}");
     let (cylinders, rebuilt) = bends(&mut s);
     assert_eq!(cylinders, 2, "rebuilt");
     assert!((rebuilt - saved).abs() < 1e-6 * saved, "{rebuilt}, not {saved}");
