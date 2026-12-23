@@ -383,7 +383,7 @@ fn weight_section(c: &mut Curve, wt: f64, rat_c: bool) {
 ///
 /// # Errors
 ///
-/// [`NurbsFailure::Input`] for a degree-1 trajectory that is not a line; errors of the
+/// [`NurbsFailure::BentLinearTrajectory`] for a degree-1 trajectory that is not a line; errors of the
 /// called routines; `InvalidInput` for the cases listed in the module notes.
 pub fn create_sweep_scale(
     cur_t: &Curve,
@@ -508,7 +508,7 @@ fn sweep_scale(
     let seg_pbnds: Vec<LinearSeg> = if pt == 1 {
         // Error check: curT better be linear.
         if !cur_t.is_line(MODEL_TOL) {
-            return Err(SolidError::nurbs(OP, NurbsFailure::Input));
+            return Err(SolidError::nurbs(OP, NurbsFailure::BentLinearTrajectory));
         }
         let (start, end) = cur_t.param_bounds();
         match cur_s {
@@ -932,6 +932,7 @@ fn sweep_scale(
                 dir: Direction::V,
                 ts: Some(sp.clone()),
                 kns: None,
+                homogeneous_spacing: false,
             };
             let s2 = skin_sweep_stations(&mut sects1, &mut o1)?;
             let mut o2 = SkinBoundaryOptions {
@@ -945,6 +946,7 @@ fn sweep_scale(
                 dir: Direction::V,
                 ts: Some(sp.clone()),
                 kns: None,
+                homogeneous_spacing: false,
             };
             let s3 = skin_sweep_stations(&mut sects2, &mut o2)?;
             join(&s2, &s3, Direction::U, MODEL_TOL)?
@@ -998,6 +1000,7 @@ fn sweep_scale(
                 dir: Direction::V,
                 ts,
                 kns: None,
+                homogeneous_spacing: false,
             };
             skin_sweep_stations(&mut sects1, &mut o)?
         };
@@ -2008,7 +2011,7 @@ mod tests {
         let r = create_sweep_scale(&t, &section(), Vec3::Z, &SweepScaleOptions::default());
         assert!(matches!(
             r,
-            Err(ref e) if matches!(e.nurbs_failure(), Some(NurbsFailure::Input))
+            Err(ref e) if matches!(e.nurbs_failure(), Some(NurbsFailure::BentLinearTrajectory))
         ));
     }
 

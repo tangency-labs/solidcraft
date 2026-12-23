@@ -7,7 +7,7 @@
 //! (`crate::native::smlib_shared_operand_ordered`); where that fails, the operation is done again
 //! with the operands as the record keeps them, as before.
 
-pub(crate) use smlib::{boolean as smlib_boolean, union_all as smlib_union_all};
+pub(crate) use smlib::{boolean as smlib_boolean, stopped, union_all as smlib_union_all};
 
 mod smlib {
     use solidcraft_smlib::{BooleanOp, CheckLevel};
@@ -36,7 +36,34 @@ mod smlib {
 
     /// `a` and `b` combined by `op` in SMLib, with the history SMLib's tags give (none where a
     /// body's face and edge order cannot be matched to SMLib's). `None`: the result is empty.
+    /// Where it fails and a contact of the two could be read otherwise, it is tried again with
+    /// that reading ([`solidcore_ops::session::settling_contacts`], #36480).
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
+        solidcore_ops::session::settling_contacts(|| boolean_as_read(a, b, op), |r| stands(r.as_ref().map(Option::as_ref)))
+    }
+
+    /// Whether the answer of a boolean stands, asked where a contact in it was in doubt: a body
+    /// the full check accepts, an empty result, or stopped work. A step that leaves its check to
+    /// the end of the feature is checked here, while the operation can still be done another way.
+    fn stands(r: std::result::Result<Option<&Body>, &KernelError>) -> bool {
+        match r {
+            // (at [`Step::Check`] the operation has checked its result already)
+            Ok(Some(body)) if crate::validation::step() == Step::Defer => match crate::validation::check_decoded("SMLib boolean", body.record()) {
+                Ok(check) => matches!(check, crate::validation::DecodedCheck::Valid),
+                Err(e) => stopped(&e),
+            },
+            Ok(_) => true,
+            Err(e) => stopped(e),
+        }
+    }
+
+    /// Whether `e` is work that was stopped, not an answer about the bodies.
+    pub(crate) fn stopped(e: &KernelError) -> bool {
+        matches!(e, KernelError::Stopped(_)) || crate::watch::cancelled() || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped())
+    }
+
+    /// [`boolean`] with the contacts read as this thread's calls read them.
+    fn boolean_as_read(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         a.require_brep("a boolean")?;
         b.require_brep("a boolean")?;
         let shaft = if op == BoolOp::Cut
@@ -160,8 +187,14 @@ mod smlib {
     }
 
     /// The union of `bodies` in one SMLib call, each tagged as its own operand, checked once:
-    /// the result's history is over `bodies` in order. At least one body.
+    /// the result's history is over `bodies` in order. At least one body. Tried again as
+    /// [`boolean`] is.
     pub(crate) fn union_all(bodies: &[&Body]) -> Result<Body> {
+        solidcore_ops::session::settling_contacts(|| union_all_as_read(bodies), |r| stands(r.as_ref().map(Some)))
+    }
+
+    /// [`union_all`] with the contacts read as this thread's calls read them.
+    fn union_all_as_read(bodies: &[&Body]) -> Result<Body> {
         if bodies.len() > solidcraft_smlib::MAX_UNION_BREPS {
             return Err(KernelError::Invalid(format!("a union takes at most {} bodies", solidcraft_smlib::MAX_UNION_BREPS)));
         }
