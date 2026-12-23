@@ -1159,6 +1159,20 @@ fn a_study_leaves_a_suppressed_joint_as_it_was() {
     assert!((b_x(&s) - 40.0).abs() < 1e-6, "{}", b_x(&s));
 }
 
+/// A plot of a study that keys a suppressed joint names the joint, as playing it does: its series
+/// stand still, and nothing said why.
+#[test]
+fn a_plot_names_a_keyed_joint_that_can_move_nothing() {
+    let mut s = rail();
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 10], [10, 30]]}]}));
+    let moving = run(&mut s, "motion.plot", json!({"study": "Push", "joints": ["Rail"]}));
+    assert!(moving.get("unmoved").is_none(), "a joint that moves is not listed: {moving}");
+    run(&mut s, "joint.edit", json!({"joint": "Rail", "suppressed": true}));
+    let r = run(&mut s, "motion.plot", json!({"study": "Push", "joints": ["Rail"]}));
+    assert_eq!(r["unmoved"][0]["name"], "Rail", "{r}");
+    assert_eq!(r["unmoved"][0]["reason"], "Rail is suppressed", "{r}");
+}
+
 /// Two keys for one joint value used to be taken, the later winning without a word, however the
 /// joint was named. The refusal names the study and the two keys, and a saved study stays as it was.
 #[test]
@@ -6938,6 +6952,28 @@ fn a_ribbons_body_rounds_its_sharp_corners_at_the_corner_radius() {
 }
 
 #[test]
+fn an_animation_frame_lays_the_cable_where_its_anchors_stand() {
+    let mut s = lid();
+    let made = run(&mut s, "route.create", json!({"name": "Lid cable", "anchors": lid_cable(false), "cut_length": 62.2, "od": 4}));
+    run(&mut s, "route.body", json!({"route": made["route"], "body_name": "Cable"}));
+    let mut centroids = Vec::new();
+    let selector = json!({"joint": "Hinge", "from": 0, "to": 90});
+    s.visit_animation_poses(
+        &selector,
+        5,
+        0..5,
+        || false,
+        |_, t| {
+            centroids.push(cable_measure(t).1);
+            Ok(())
+        },
+    )
+    .unwrap();
+    // The lid's tie turns with the lid, so the cable of the last frame is not the first one's.
+    assert!((centroids[4] - centroids[0]).len() > 5.0, "{centroids:?}");
+}
+
+#[test]
 fn motion_interference_checks_a_cable_where_each_pose_lays_it() {
     let mut s = lid();
     // A root box inside the lid plate at every step: found by default and when the root is named.
@@ -7396,6 +7432,149 @@ fn explode_show_keeps_a_move_equal_to_a_saved_views() {
     assert_eq!(s.pending_moves, moved);
 }
 
+/// #33064: refusing a sweep or interference check past the 256-body cap reports the total,
+/// largest-first per-member counts and limit, and only tells the caller to list `occurrences`
+/// when `occurrences` was not given.
+#[test]
+fn contact_sweep_too_many_bodies_reports_counts_limit_and_advice() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Base", "grounded": true}));
+    run(&mut s, "solid.box", json!({"length": 400, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Rail"}));
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [10, 5, 20], "operation": "new", "body_name": "BaseCube"}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"bodies": ["BaseCube"], "dir1": [1, 0, 0], "count1": 16, "spacing1": 5, "dir2": [0, 1, 0], "count2": 10, "spacing2": 5}),
+    );
+
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Carriage"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 100], "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [2, 2, 120], "operation": "new", "body_name": "CarriageCube"}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"bodies": ["CarriageCube"], "dir1": [1, 0, 0], "count1": 10, "spacing1": 3, "dir2": [0, 1, 0], "count2": 10, "spacing2": 3}),
+    );
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    assert_eq!(s.model.state().bodies.len(), 262);
+
+    run(
+        &mut s,
+        "joint.create",
+        json!({
+            "type": "slider",
+            "name": "X",
+            "a": {"occurrence": "Base:1", "point": [0, 0, 0], "z": [1, 0, 0]},
+            "b": {"occurrence": "Carriage:1", "point": [0, 0, 100], "z": [1, 0, 0]}
+        }),
+    );
+    run(&mut s, "motion.study", json!({"name": "Slide", "steps": 4, "keys": [{"joint": "X", "points": [[0, 0], [4, 50]]}]}));
+
+    let expected_counts = "too many bodies for a contact sweep: 262 (Base:1: 161, Carriage:1: 101), at most 256";
+
+    // Explicit `occurrences` + `against`: counts largest first, limit, and advice about narrowing them (not "list the `occurrences`").
+    let with_against = s
+        .execute("joint.sweep", &json!({"joint": "X", "from": 0, "to": 50, "step": 5, "occurrences": ["Carriage:1"], "against": ["Base:1"]}))
+        .unwrap_err()
+        .to_string();
+    assert!(with_against.contains(expected_counts), "{with_against}");
+    assert!(!with_against.contains("list the `occurrences`"), "{with_against}");
+    assert!(with_against.contains("(list fewer or smaller parts in `occurrences` or `against`)"), "{with_against}");
+
+    // Explicit `occurrences` without `against`: advises narrowing `occurrences`.
+    let with_occurrences = s
+        .execute("joint.sweep", &json!({"joint": "X", "from": 0, "to": 50, "step": 5, "occurrences": ["Carriage:1", "Base:1"]}))
+        .unwrap_err()
+        .to_string();
+    assert!(with_occurrences.contains(expected_counts), "{with_occurrences}");
+    assert!(!with_occurrences.contains("list the `occurrences`"), "{with_occurrences}");
+    assert!(with_occurrences.contains("(list fewer or smaller parts in `occurrences`)"), "{with_occurrences}");
+
+    // Omitted `occurrences`: keeps the "list the `occurrences`" advice alongside the counts and limit.
+    let without_occurrences = s.execute("joint.sweep", &json!({"joint": "X", "from": 0, "to": 50, "step": 5})).unwrap_err().to_string();
+    assert!(without_occurrences.contains(expected_counts), "{without_occurrences}");
+    assert!(without_occurrences.contains("(check fewer parts: list the `occurrences`)"), "{without_occurrences}");
+
+    // `joint.find_limits` and `motion.interference` share `checked_pairs` and format the refusal the same way.
+    let find_limits =
+        s.execute("joint.find_limits", &json!({"joint": "X", "occurrences": ["Carriage:1"], "against": ["Base:1"]})).unwrap_err().to_string();
+    assert!(find_limits.contains(expected_counts), "{find_limits}");
+    assert!(!find_limits.contains("list the `occurrences`"), "{find_limits}");
+    assert!(find_limits.contains("(list fewer or smaller parts in `occurrences` or `against`)"), "{find_limits}");
+
+    let interf_given =
+        s.execute("motion.interference", &json!({"study": "Slide", "occurrences": ["Carriage:1"], "against": ["Base:1"]})).unwrap_err().to_string();
+    assert!(interf_given.contains(expected_counts), "{interf_given}");
+    assert!(!interf_given.contains("list the `occurrences`"), "{interf_given}");
+    assert!(interf_given.contains("(list fewer or smaller parts in `occurrences` or `against`)"), "{interf_given}");
+
+    let interf_all = s.execute("motion.interference", &json!({"study": "Slide"})).unwrap_err().to_string();
+    assert!(interf_all.contains(expected_counts), "{interf_all}");
+    assert!(interf_all.contains("(check fewer parts: list the `occurrences`)"), "{interf_all}");
+}
+
+/// #33064: when more than five members contribute past the 256-body cap, only the five largest
+/// are named followed by a summary, `route.check` reports the same breakdown, and a listed subset
+/// within the cap is still accepted.
+#[test]
+fn contact_sweep_too_many_bodies_truncates_many_members_and_accepts_within_limit() {
+    let mut s = Session::default();
+    let specs = [("P1", 30), ("P2", 50), ("P3", 40), ("P4", 35), ("P5", 45), ("P6", 60), ("P7", 20)];
+    for (idx, (name, count)) in specs.iter().enumerate() {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name, "grounded": idx == 0}));
+        let y = (idx as i64) * 200;
+        let seed = format!("{name}Seed");
+        run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [0, y, 0], "body_name": seed}));
+        run(&mut s, "solid.pattern.rectangular", json!({"bodies": [seed], "dir1": [1, 0, 0], "count1": count, "spacing1": 5}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    assert_eq!(s.model.state().bodies.len(), 280);
+
+    run(
+        &mut s,
+        "joint.create",
+        json!({
+            "type": "slider",
+            "name": "Slide",
+            "a": {"occurrence": "P1:1", "point": [0, 0, 0], "z": [1, 0, 0]},
+            "b": {"occurrence": "P2:1", "point": [0, 200, 0], "z": [1, 0, 0]}
+        }),
+    );
+
+    let err = s.execute("joint.sweep", &json!({"joint": "Slide", "from": 0, "to": 10, "step": 5})).unwrap_err().to_string();
+    assert!(
+        err.contains("too many bodies for a contact sweep: 280 (P6:1: 60, P2:1: 50, P5:1: 45, P3:1: 40, P4:1: 35, ... (+2 more)), at most 256"),
+        "{err}"
+    );
+    assert!(err.contains("(check fewer parts: list the `occurrences`)"), "{err}");
+
+    let route_err = s
+        .execute(
+            "route.check",
+            &json!({
+                "anchors": [{"occurrence": "P1:1", "point": [0, 0, 10]}, {"occurrence": "P2:1", "point": [0, 200, 10]}],
+                "od": 4,
+                "against": ["P1:1", "P2:1", "P3:1", "P4:1", "P5:1", "P6:1", "P7:1"],
+                "joint": "Slide",
+                "from": 0,
+                "to": 10,
+                "samples": 2
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        route_err.contains("too many bodies for a route check: 280 (P6:1: 60, P2:1: 50, P5:1: 45, P3:1: 40, P4:1: 35, ... (+2 more)), at most 256"),
+        "{route_err}"
+    );
+
+    // Listing a subset within the 256-body cap (50 + 30 = 80 bodies) still succeeds.
+    let ok = run(&mut s, "joint.sweep", json!({"joint": "Slide", "from": 0, "to": 10, "step": 5, "occurrences": ["P2:1"], "against": ["P1:1"]}));
+    assert!(ok["stopped_at"].is_null(), "{ok}");
+}
+
 /// #26898: a view is still reported as shown beside a move not captured yet (#32484), and Undo
 /// reports the view whose placements it brings back.
 #[test]
@@ -7420,4 +7599,71 @@ fn the_view_shown_is_reported_beside_a_move_and_after_undo() {
         assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], low, "after {view} and Undo");
         run(&mut s, "edit.redo", json!({}));
     }
+}
+
+/// Undo of the step that made the view just shown brings back the placements of the view shown
+/// before it: the list names that view, and Redo names the view it brings back.
+#[test]
+fn undo_names_the_view_it_brings_back_when_the_view_last_shown_is_gone() {
+    let mut s = rail();
+    let view = |s: &mut Session, name: &str, z: i32| {
+        run(s, "explode.create", json!({"name": name, "moves": [{"occurrence": "B", "translate": [0, 0, z]}]}))["view"].clone()
+    };
+    let low = view(&mut s, "Low", 20);
+    run(&mut s, "explode.show", json!({"view": "Low"}));
+    let extra = view(&mut s, "Extra", 70);
+    run(&mut s, "explode.show", json!({"view": "Extra"}));
+    assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], extra);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, "explode.list", json!({}))["views"].as_array().map(Vec::len), Some(1), "Extra is gone");
+    assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], low, "Low's placements are back");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], extra, "Extra's placements are back");
+}
+
+/// Undo can restore the id of a view that has been deleted since (the step before its deletion
+/// kept it as the view shown). The list then names the view that matches the placements, as it did
+/// before the id was restored, and not nothing.
+#[test]
+fn undo_to_a_step_that_kept_a_deleted_view_as_shown_still_names_the_view_that_matches() {
+    let mut s = rail();
+    let view = |s: &mut Session, name: &str, z: i32| {
+        run(s, "explode.create", json!({"name": name, "moves": [{"occurrence": "B", "translate": [0, 0, z]}]}))["view"].clone()
+    };
+    let _a = view(&mut s, "A", 20);
+    let b = view(&mut s, "B", 20);
+    run(&mut s, "explode.show", json!({"view": "A"}));
+    run(&mut s, "explode.delete", json!({"view": "A"}));
+    view(&mut s, "C", 70);
+    run(&mut s, "explode.show", json!({"view": "B"}));
+    assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], b);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, "explode.list", json!({}))["views"].as_array().map(Vec::len), Some(1), "C is gone, A was deleted");
+    assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], b, "B still places the parts as shown");
+}
+
+/// Finishing the edit of a sketch that is not the last feature folds its steps into one that Undo
+/// takes back; the step keeps the view shown when the edit began, also when two views place
+/// alike, and does not fall back to the first of them.
+#[test]
+fn undo_of_an_edited_earlier_sketch_names_the_view_shown_when_the_edit_began() {
+    let mut s = rail();
+    let view = |s: &mut Session, name: &str| {
+        run(s, "explode.create", json!({"name": name, "moves": [{"occurrence": "B", "translate": [0, 0, 20]}]}))["view"].clone()
+    };
+    let first = view(&mut s, "First");
+    let second = view(&mut s, "Second");
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [100, 0], "p1": [110, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S1", "distance": 2, "operation": "new", "body_name": "Slab"}));
+    run(&mut s, "explode.show", json!({"view": "First"}));
+    run(&mut s, "explode.show", json!({"view": "Second"}));
+    assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], second);
+    run(&mut s, "sketch.edit", json!({"sketch": "S1"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [105, 5], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    let shown = run(&mut s, "explode.list", json!({}))["shown"].clone();
+    assert_eq!(shown, second, "the view shown when the edit began, not the first that places alike ({first})");
 }

@@ -3,11 +3,12 @@ use crate::weld_panel::WeldType;
 use crate::{
     SolveApp,
     dialogs::{Dialog, Kind},
-    weld_panel::{Face, NoticeKind, Picks, WeldNotice, WeldPanelEvent, WeldPanelState, curved},
+    weld_panel::{Face, NoticeKind, Picks, SpotRow, WeldNotice, WeldPanelEvent, WeldPanelState, curved},
 };
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::kernel::Body;
+use solidcraft_engine::doc::weld::{WeldPick, WeldSettings};
 use solidcraft_engine::doc::weld_build::{WeldEdit, WeldTask};
 use solidcraft_engine::doc::{ModelBody, ModelState};
 use std::sync::{Arc, Mutex, Weak};
@@ -52,6 +53,9 @@ pub struct WeldDialog {
     /// The edited weld's saved `start` picks (where its From/To and intermittent lengths start,
     /// T345): sent back with the picks, never shown as one.
     start: Option<Value>,
+    /// The edited weld as it was saved, for what the panel has no control for ([`keep_unshown`])
+    /// and the groups its picks were in ([`saved_picks`]).
+    saved: Option<Box<WeldSettings>>,
     /// One of the view's From/To or intermittent drag arrows is being dragged this frame: the
     /// preview's beads are lit ghostly yellow while it is (W87).
     pub(crate) arrow_dragged: bool,
@@ -647,7 +651,9 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
     // the pointer, painted over the view (no weld is built and no body made for it, so it never
     // lags and the model is not drawn again); the spots already clicked are the built preview
     let hover = match (&d.kind, &app.viewport.hover) {
-        (Kind::Weld(state), Some(crate::viewport::Hit::Face { body, index, point })) if state.panel.weld_type == WeldType::Spot => {
+        (Kind::Weld(state), Some(crate::viewport::Hit::Face { body, index, point }))
+            if state.panel.weld_type == WeldType::Spot && state.panel.spot_row.is_none() =>
+        {
             let snap = |v: f64| (v * 4.0).round() / 4.0;
             let across = state.panel.mm(&state.panel.size.d).filter(|v| *v > 0.0).unwrap_or(5.0);
             // the snapped point only says when to redraw: the disc sits at the point on the face
@@ -872,7 +878,9 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<crate::selection::Se
         let doc = &app.session.doc;
         let unit = crate::length_input::unit(doc).to_owned();
         state.panel.in_unit(unit_of(doc), |mm| crate::length_input::default(doc, mm).trim_end_matches(unit.as_str()).trim().to_owned());
-        state.panel.symbol_standard = if solidcraft_engine::doc::weld::SYMBOL_STANDARDS.contains(&app.preferences.weld_symbol_standard.as_str()) {
+        state.panel.symbol_standard = if let Some(standard) = &app.session.doc.weld_standard {
+            standard.clone()
+        } else if solidcraft_engine::doc::weld::SYMBOL_STANDARDS.contains(&app.preferences.weld_symbol_standard.as_str()) {
             app.preferences.weld_symbol_standard.clone()
         } else {
             "iso2553_2019_a".into()
@@ -952,6 +960,8 @@ fn collect_for_type(d: &mut Dialog) {
             // no part (T79)
             WeldType::Surfacing => FACES | SKETCHED,
             WeldType::Plug => FACES | EDGES,
+            // (a saved row's edge)
+            WeldType::Spot if state.panel.spot_row.is_some() => FACES | EDGES | VERTICES | POINTS,
             WeldType::Spot => FACES | VERTICES | POINTS,
             WeldType::Stud => FACES | EDGES | VERTICES | POINTS,
             WeldType::Tack if state.panel.tack_mode == 2 => FACES | EDGES | VERTICES | POINTS,
@@ -1094,6 +1104,7 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
         ("e", &p.size.e),
         ("t", &p.size.t),
         ("w", &p.size.w),
+        ("o", &p.size.o),
     ] {
         use crate::weld_panel::WeldType;
         let visible = match p.weld_type {
@@ -1122,13 +1133,19 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
                 _ => true,
             },
             WeldType::Tack => key == "l" || (key == "e" && p.tack_mode == 0) || (key == "n" && p.tack_mode == 1),
-            // a spot's count belongs to a row along a picked edge, which this panel cannot pick yet
-            WeldType::Spot => key != "n",
+            // a row along an edge has its inset, and its pitch or its count
+            WeldType::Spot => match p.spot_row {
+                Some(SpotRow::Count) => key != "e",
+                Some(SpotRow::Pitch) => key != "n",
+                None => !matches!(key, "n" | "o"),
+            },
             // one smooth layer has no row width
             WeldType::Surfacing => key != "w" || p.surfacing_rows,
             WeldType::Seam | WeldType::Plug | WeldType::Stud | WeldType::Edge => true,
         };
-        if visible && solidcraft_engine::doc::weld::size_keys(weld_type).contains(&key) && !value.trim().is_empty() {
+        // a row's inset goes along also when it is empty, which the weld refuses: without it the row
+        // would be laid as single spots
+        if visible && solidcraft_engine::doc::weld::size_keys(weld_type).contains(&key) && (key == "o" || !value.trim().is_empty()) {
             size.insert(key.into(), json!(value));
         }
     }
@@ -1336,8 +1353,12 @@ fn pick_of(sel: &Sel) -> Option<Value> {
 /// point; a stud's first pick is its stud (`ring`), later picks the face it stands on (`area`).
 fn grouped(state: &WeldDialog, items: &[Sel]) -> serde_json::Map<String, Value> {
     let mut out = serde_json::Map::new();
-    for (sel, group) in items.iter().zip(groups(state, items)) {
-        let (Some(pick), Some(group)) = (pick_of(sel), group) else { continue };
+    for ((sel, group), saved) in items.iter().zip(groups(state, items)).zip(saved_picks(state, items)) {
+        let (Some(mut pick), Some(group)) = (pick_of(sel), group) else { continue };
+        // the id a spot has in the system it came from stays with it
+        if let Some(source) = saved.and_then(|(_, saved)| saved.source.as_ref()) {
+            pick["source"] = json!(source);
+        }
         if let Some(list) = out.entry(group).or_insert_with(|| json!([])).as_array_mut() {
             list.push(pick);
         }
@@ -1351,14 +1372,22 @@ fn groups(state: &WeldDialog, items: &[Sel]) -> Vec<Option<&'static str>> {
     let mut ring_taken = false;
     items
         .iter()
-        .map(|sel| {
+        .zip(saved_picks(state, items))
+        .map(|(sel, saved)| {
             pick_of(sel)?;
+            // a pick the edited weld was saved with stays what it was saved as
+            if let Some((group, _)) = saved {
+                ring_taken |= group == "ring";
+                return Some(group);
+            }
             let body = match sel {
                 Sel::Face { body, .. } | Sel::Edge { body, .. } => Some(body.as_str()),
                 _ => None,
             };
             Some(match (state.panel.weld_type, body) {
                 (_, None) => "point",
+                // the edge a row of spots is laid along
+                (WeldType::Spot, Some(_)) if matches!(sel, Sel::Edge { .. }) => "line",
                 (WeldType::Stud, Some(_)) if ring_taken => "area",
                 (WeldType::Stud, Some(_)) => {
                     ring_taken = true;
@@ -1370,6 +1399,39 @@ fn groups(state: &WeldDialog, items: &[Sel]) -> Vec<Option<&'static str>> {
             })
         })
         .collect()
+}
+
+/// For each of `items`, the pick the edited weld was saved with that it is, and its group: none for
+/// a pick made since, or once the panel shows another weld type. A backing strip's is left out: it
+/// is no longer offered (8a).
+fn saved_picks<'a>(state: &'a WeldDialog, items: &[Sel]) -> Vec<Option<(&'static str, &'a WeldPick)>> {
+    use solidcraft_engine::doc::weld::PICK_KINDS;
+    let saved = state.saved.as_ref().filter(|s| type_named(&s.weld_type) == Some(state.panel.weld_type));
+    // each one once, so two spots at one point keep their own ids
+    let mut left: Vec<(Sel, &'static str, &WeldPick)> = saved
+        .into_iter()
+        .flat_map(|s| s.picks.iter())
+        .filter_map(|(group, picks)| Some((PICK_KINDS.iter().copied().find(|k| *k == group.as_str() && !matches!(*k, "start" | "backing"))?, picks)))
+        .flat_map(|(group, picks)| picks.iter().filter_map(move |pick| Some((sel_of(pick)?, group, pick))))
+        .collect();
+    items
+        .iter()
+        .map(|sel| {
+            let at = left.iter().position(|(saved, ..)| saved == sel)?;
+            let (_, group, pick) = left.remove(at);
+            Some((group, pick))
+        })
+        .collect()
+}
+
+/// A saved pick as the view picks it.
+fn sel_of(pick: &WeldPick) -> Option<Sel> {
+    match (pick.edge, pick.face, pick.point, pick.body.clone(), pick.index) {
+        (Some(at), _, _, Some(body), Some(index)) => Some(Sel::Edge { body, index, point: at.into() }),
+        (_, Some(at), _, Some(body), Some(index)) => Some(Sel::Face { body, index, point: at.into() }),
+        (_, _, Some(at), ..) => Some(Sel::Vertex { body: String::new(), point: at.into() }),
+        _ => None,
+    }
 }
 
 /// The panel's box a pick of `group` is listed in: the plate a stud stands on has its own (1);
@@ -1399,6 +1461,7 @@ pub(crate) fn coloured_picks(app: &SolveApp) -> Vec<(Sel, egui::Color32)> {
 pub(crate) fn request(d: &Dialog) -> Result<Value, String> {
     let Kind::Weld(state) = &d.kind else { return Err(tr!("ui.weld.create.invalid_type").into()) };
     let mut p = params(state)?;
+    keep_unshown(&mut p, state);
     // a size box left empty takes the type's basic size (as weld.create does for a weld with no
     // sizes at all), so a weld builds before any size is typed
     let basic: &[(&str, f64)] = match state.panel.weld_type {
@@ -1469,6 +1532,52 @@ pub(crate) fn request(d: &Dialog) -> Result<Value, String> {
         p["replace"] = json!(id);
     }
     Ok(p)
+}
+
+/// What the edited weld was saved with and the panel has no control for, put into the request `p`
+/// as it was saved: an edit changes what the panel shows and nothing else. What belongs to the
+/// weld's type goes when another type is chosen.
+fn keep_unshown(p: &mut Value, state: &WeldDialog) {
+    let Some(s) = state.saved.as_deref() else { return };
+    // (saved lengths are mm, whatever the design's unit)
+    let mm = |v: f64| json!(format!("{v} mm"));
+    p["merge_crossing"] = json!(s.merge_crossing);
+    p["sheet_picked"] = json!(s.sheet_picked);
+    if let Some(treatment) = &s.treatment {
+        p["treatment"] = json!(treatment);
+    }
+    if type_named(&s.weld_type) != Some(state.panel.weld_type) {
+        return;
+    }
+    if let Some(depth) = s.nugget_depth {
+        p["nugget_depth"] = json!(depth);
+    }
+    let mut sizes: Vec<&str> = Vec::new();
+    match state.panel.weld_type {
+        WeldType::Butt => {
+            p["penetration_shown"] = json!(s.penetration_shown);
+            p["add_fillet"] = json!(s.add_fillet);
+            if s.add_fillet {
+                sizes.extend(["a", "z"]);
+            }
+            // (a floating groove's gap has its box)
+            if let Some(gap) = s.root_gap.filter(|_| !state.panel.floating) {
+                p["root_gap"] = mm(gap);
+            }
+        }
+        // drawn only where the weld still has its depth
+        WeldType::Fillet => p["penetration_shown"] = json!(s.penetration_shown && p["size"].get("s").is_some()),
+        WeldType::Edge => {
+            p["penetration_shown"] = json!(s.penetration_shown && p["size"].get("s").is_some());
+            sizes.push("c");
+        }
+        _ => {}
+    }
+    for key in sizes {
+        if let Some(value) = s.size.get(key) {
+            p["size"][key] = mm(*value);
+        }
+    }
 }
 
 /// A pick as its chip in the panel.
@@ -1553,6 +1662,8 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
     p.both_sides = s.both_sides;
     p.side = if s.both_sides { 0 } else { usize::from(s.side == "other") };
     p.spots_grouped = s.spots_grouped;
+    p.spot_look = ["marks", "ball", "marks_ball", "marks_pin", "pin", "dent"].iter().position(|l| *l == s.spot_look).unwrap_or(p.spot_look);
+    p.tack_mode = ["pitch", "count", "points"].iter().position(|m| *m == s.tack_mode).unwrap_or(p.tack_mode);
     let look = s.symbol_look.clone().unwrap_or_default();
     p.symbol_colour = look.colour.map(crate::weld_panel::symbol::hex).unwrap_or_default();
     p.symbol_look = solidcraft_engine::doc::weld_symbol_place::Look { colour: None, ..look };
@@ -1616,22 +1727,14 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
     }
     p.staggered = s.staggered;
     state.editing = Some(id);
+    state.saved = Some(Box::new(s.clone()));
     // the saved start is kept apart: it is no pick of the user's
     state.start = s.picks.get("start").and_then(|start| serde_json::to_value(start).ok());
     // the groups in the order the builder reads them, so a stud's stud and a butt's plates come first
     let order = ["ring", "groove", "line", "hole", "point", "area", "backing"];
     let mut groups: Vec<_> = s.picks.iter().filter(|(g, _)| g.as_str() != "start").collect();
     groups.sort_by_key(|(g, _)| order.iter().position(|o| *o == g.as_str()).unwrap_or(order.len()));
-    let mut items: Vec<Sel> = groups
-        .into_iter()
-        .flat_map(|(_, list)| list)
-        .filter_map(|k| match (k.edge, k.face, k.point, k.body.clone(), k.index) {
-            (Some(at), _, _, Some(body), Some(index)) => Some(Sel::Edge { body, index, point: at.into() }),
-            (_, Some(at), _, Some(body), Some(index)) => Some(Sel::Face { body, index, point: at.into() }),
-            (_, _, Some(at), ..) => Some(Sel::Vertex { body: String::new(), point: at.into() }),
-            _ => None,
-        })
-        .collect();
+    let mut items: Vec<Sel> = groups.into_iter().flat_map(|(_, list)| list).filter_map(sel_of).collect();
     // a floating weld (T79): its sketch curves and contours, its preparation and its side of the
     // sketch
     if let Some(path) = &s.path {
@@ -1691,6 +1794,7 @@ fn shape_from(p: &mut WeldPanelState, s: &solidcraft_engine::doc::weld::WeldSett
             "e" => &mut p.size.e,
             "t" => &mut p.size.t,
             "w" => &mut p.size.w,
+            "o" => &mut p.size.o,
             _ => continue,
         };
         // a count stays a count; the lengths in the panel's unit (item 18)
@@ -1701,6 +1805,8 @@ fn shape_from(p: &mut WeldPanelState, s: &solidcraft_engine::doc::weld::WeldSett
     // separate rows
     p.unequal_legs = s.size.contains_key("z1") || s.size.contains_key("z2");
     p.surfacing_rows = s.size.contains_key("w");
+    // an inset opens a spot weld as a row along its edge
+    p.spot_row = (s.weld_type == "spot" && s.size.contains_key("o")).then(|| if s.size.contains_key("n") { SpotRow::Count } else { SpotRow::Pitch });
     p.face = face_named(&s.face);
     p.blend_toes = s.blend_toes;
     p.groove = solidcraft_engine::doc::weld::ALL_GROOVES.iter().position(|g| *g == s.groove).unwrap_or(p.groove);
@@ -1934,7 +2040,6 @@ pub(crate) fn event(app: &mut SolveApp, d: &mut Dialog, event: WeldPanelEvent) -
                         {
                             state.made.push(id);
                         }
-                        state.editing = None;
                         applied_again(app, state);
                         state.panel.notices = told;
                     }
@@ -2165,6 +2270,11 @@ pub(crate) fn built_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> 
                     let text = tr!(app, "ui.weld.notice.hole_under_toe", part = part);
                     Some(WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.hole_under_toe", text: Some(text), action: None })
                 }
+                "clash" => {
+                    let part = told.words.iter().find(|(n, _)| *n == "part").map(|(_, w)| w.as_str())?;
+                    let text = tr!(app, "ui.weld.notice.clash_part", part = part);
+                    Some(WeldNotice { kind: NoticeKind::Clash, message: "ui.weld.notice.clash_part", text: Some(text), action: None })
+                }
                 code @ ("row_end_gap" | "row_inset" | "row_spacing") => {
                     let source = told.words.iter().find(|(n, _)| *n == "source").map(|(_, w)| w.as_str())?;
                     let (value, passes) = (format!("{:.1}", value("value")?), format!("{:.1}", value("passes")?));
@@ -2192,6 +2302,24 @@ pub(crate) fn built_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> 
                     let (throat, size) = (format!("{:.1}", value("throat")?), format!("{:.1}", value("size")?));
                     let text = tr!(app, "ui.weld.notice.concavity_past_standard", throat = &throat, size = &size, source = source);
                     Some(WeldNotice { kind: NoticeKind::Warn, message: "ui.weld.notice.concavity_past_standard", text: Some(text), action: None })
+                }
+                "stack_differs" => {
+                    let word = |name: &str| told.words.iter().find(|(n, _)| *n == name).map(|(_, w)| w.as_str());
+                    let (sheets, first) = (word("sheets")?, word("first")?);
+                    let number = |name: &str| value(name).map(|v| format!("{v:.0}"));
+                    let (spot, count) = (number("spot")?, number("count")?);
+                    let (first_spot, first_count) = (number("first_spot")?, number("first_count")?);
+                    let text = tr!(
+                        app,
+                        "ui.weld.notice.stack_differs",
+                        spot = &spot,
+                        sheets = sheets,
+                        count = &count,
+                        first_spot = &first_spot,
+                        first = first,
+                        first_count = &first_count
+                    );
+                    Some(WeldNotice { kind: NoticeKind::Warn, message: "ui.weld.notice.stack_differs", text: Some(text), action: None })
                 }
                 "angle_outside_standard" => {
                     let source = told.words.iter().find(|(n, _)| *n == "source").map(|(_, w)| w.as_str())?;
@@ -2229,6 +2357,9 @@ pub(crate) fn built_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> 
 }
 
 pub(crate) fn applied_again(app: &SolveApp, state: &mut WeldDialog) {
+    // the next weld is a new one: nothing the edited one was saved with goes along unseen
+    (state.editing, state.saved, state.start) = (None, None, None);
+    state.panel.spot_row = None;
     state.panel.picks = Picks::default();
     state.panel.notices.clear();
     state.panel.number = next_number(app);
