@@ -690,6 +690,33 @@ fn report_save_all_status(
     app.set_localized_status(status, false);
 }
 
+/// Report Save All, and say what each saved design's reply warned of, as a single Save does, with
+/// the design's name. A failed save stays on the status line.
+fn report_save_all(
+    app: &mut SolveApp,
+    saved: &[(String, Value)],
+    saved_paths: &[String],
+    skipped: &[SaveAllSkippedEntry],
+    errors: &[(String, String)],
+    cancelled_count: usize,
+) {
+    if errors.is_empty() {
+        report_save_all_status(app, saved_paths, skipped, errors, cancelled_count);
+    }
+    for (name, reply) in saved {
+        if let Some(bodies) = crate::print_face_ui::left_out_names(app, reply) {
+            let text = tr!(app, "ui.print_faces_not_saved", bodies = &bodies);
+            app.set_localized_status(format!("{name}: {text}"), false);
+        }
+        for warning in reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            app.set_localized_status(format!("{name}: {}", crate::i18n::tr_diagnostic(warning)), true);
+        }
+    }
+    if !errors.is_empty() {
+        report_save_all_status(app, saved_paths, skipped, errors, cancelled_count);
+    }
+}
+
 fn collect_save_all_targets(app: &mut SolveApp) -> (Vec<SaveAllTarget>, Vec<SaveAllSkippedEntry>) {
     let refreshing_assembly = app.edit_in_place.refreshing_assembly_path().map(str::to_owned);
     let pending_uids: Vec<u64> = app.host_saves.iter().map(|s| s.copy.uid).collect();
@@ -763,11 +790,13 @@ fn adopt_saved_metadata(app: &mut SolveApp, uid: u64, document_id: &str, previou
 
 fn finish_save_all(app: &mut SolveApp, outcomes: Vec<SaveAllOutcome>, skipped: Vec<SaveAllSkippedEntry>) {
     let mut saved_paths = Vec::new();
+    let mut replies = Vec::new();
     let mut errors = Vec::new();
     let mut cancelled_count = 0usize;
     for item in outcomes {
         match item.result {
-            Ok(_) => {
+            Ok(reply) => {
+                replies.push((item.name, reply));
                 if let Some((_, owner)) = crate::documents::session_by_uid_mut(app, item.uid, &item.document_id) {
                     owner.adopt_save(&item.copy);
                 }
@@ -788,7 +817,7 @@ fn finish_save_all(app: &mut SolveApp, outcomes: Vec<SaveAllOutcome>, skipped: V
         crate::operations::Outcome::Done
     };
     crate::operations::ended(app, "save:file.save_all", op_outcome);
-    report_save_all_status(app, &saved_paths, &skipped, &errors, cancelled_count);
+    report_save_all(app, &replies, &saved_paths, &skipped, &errors, cancelled_count);
 }
 
 fn start_all_host(app: &mut SolveApp, targets: Vec<SaveAllTarget>, mut skipped: Vec<SaveAllSkippedEntry>, params: &Value) -> bool {
@@ -954,6 +983,7 @@ pub(crate) fn run_save_all(app: &mut SolveApp, p: &Value) -> Result<Value, Strin
     let mut recent_paths: Vec<String> = Vec::new();
     let mut active_saved = false;
     let mut errors: Vec<(String, String)> = Vec::new();
+    let mut replies: Vec<(String, Value)> = Vec::new();
 
     crate::documents::for_each_session_mut(app, |_, is_active, session| {
         let refreshing =
@@ -991,6 +1021,7 @@ pub(crate) fn run_save_all(app: &mut SolveApp, p: &Value) -> Result<Value, Strin
                             recent_paths.push(path);
                         }
                         saved_events.push((session.document_id.clone(), session.path.clone(), session.disk, previous_path));
+                        replies.push((session.doc.name.clone(), v.clone()));
                         if let Ok(res) = serde_json::from_value::<SaveResult>(v) {
                             saved.push(res);
                         }
@@ -1030,7 +1061,7 @@ pub(crate) fn run_save_all(app: &mut SolveApp, p: &Value) -> Result<Value, Strin
         crate::control::post_design_saved_for(app, &doc_id, path, disk, previous);
     }
     let saved_paths: Vec<String> = saved.iter().map(|s| s.path.clone()).collect();
-    report_save_all_status(app, &saved_paths, &skipped_entries, &errors, 0);
+    report_save_all(app, &replies, &saved_paths, &skipped_entries, &errors, 0);
     let result = SaveAllResult { saved_count: saved.len(), skipped_count: skipped.len(), saved, skipped, param_warnings: Vec::new() };
     serde_json::to_value(result).map_err(|e| format!("file.save_all: {e}"))
 }
@@ -2122,6 +2153,39 @@ mod tests {
         super::tick(&mut bh.app, false);
         assert!(!crate::documents::open_sessions(&bh.app)[0].is_dirty());
         assert!(bh.app.session.is_dirty(), "untitled active tab remains dirty");
+    }
+
+    /// Save All says what each design's save warned of, naming the design, as Save does.
+    #[test]
+    fn save_all_says_each_designs_save_warnings_by_name() {
+        for window in [true, false] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.run("solid.box", json!({"length": 20, "width": 10, "height": 5, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+            h.app.run("file.save_as", json!({"path": h.dir.join("block.sc").to_string_lossy()})).unwrap();
+            h.app.run("body.print_face", json!({"body": "Block", "point": [20, 5, 2.5]})).unwrap();
+            // A save during a sketch edit leaves the model cache out and says so.
+            h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+            crate::documents::new_tab(&mut h.app);
+            h.app.run("solid.box", json!({"length": 4, "width": 4, "height": 4})).unwrap();
+            h.app.run("file.save_as", json!({"path": h.dir.join("plain.sc").to_string_lossy()})).unwrap();
+            h.app.run("solid.sphere", json!({"diameter": 3})).unwrap();
+            h.app.messages.clear();
+
+            if window {
+                assert!(super::start_all(&mut h.app));
+                super::tick(&mut h.app, true);
+            } else {
+                assert_eq!(h.app.run("file.save_all", json!({})).unwrap()["saved_count"], 2);
+            }
+
+            let log: Vec<(&str, bool)> = h.app.messages.iter().map(|m| (m.text.as_str(), m.error)).collect();
+            assert!(log.iter().any(|(m, error)| m.starts_with("block: ") && m.contains("print faces of Block") && !error), "{window}: {log:?}");
+            assert!(log.iter().any(|(m, error)| m.starts_with("block: ") && m.contains("a sketch is being edited") && *error), "{window}: {log:?}");
+            assert!(!log.iter().any(|(m, _)| m.starts_with("plain: ")), "{window}: {log:?}");
+            let (text, _, error) = h.app.status.clone().unwrap_or_default();
+            assert!(text.starts_with("block: ") && error, "{window}: {text}");
+        }
     }
 
     /// An assembly whose links are one past the link graph limit, opened in the window.
