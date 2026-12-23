@@ -3832,109 +3832,6 @@ fn ball_on_wall_inside(r: f64, h: f64, big: f64, z: f64) -> f64 {
         .sum()
 }
 
-/// The round post of [`ball_on_wall_failures`], its own seam clear of the ball's poles.
-fn ball_on_wall_post(r: f64, h: f64) -> Body {
-    let circle = [Curve::Arc {
-        center: [0.0; 3],
-        axis: [0.0, 0.0, 1.0],
-        reference: [1.0, 0.0, 0.0],
-        radius: r,
-        start: 0.6131,
-        end: 0.6131 + TAU,
-    }];
-    let up = [0.0, 0.0, 1.0];
-    extrude(&circle, up, h, 0.0, DraftCorner::Curvature, true).unwrap()
-}
-
-/// For a failure's message: every edge use of the sphere face's loops after the post is joined
-/// to the ball, in loop order, with its ends on the body and in the sphere's parameters and the
-/// tolerances they are judged by, whether the boolean's seam repair takes the face up (an edge
-/// of it runs along the seam), and what that repair and the whole seam healing then do with it
-/// (#32499). Read from the result's record, built again here.
-fn ball_on_wall_loops(r: f64, h: f64, big: f64, y: f64) -> String {
-    use solidcore::heal::periodic_seams::{heal_periodic_seams, move_seams_of, runs_along_seam};
-    use solidcore::surface::surface::SurfaceKind;
-    use solidcore::topology::{edgeuse, face, trimming_tools, vertex, vertexuse};
-    use std::fmt::Write as _;
-
-    let mut text = format!("post r {r} h {h}, ball r {big} at y {y}: sphere loops\n");
-    let ball = make_sphere([0.0, y, big + 1.0], big).unwrap();
-    let body = match boolean(ball_on_wall_post(r, h), ball, BooleanOp::Union) {
-        Ok(Some(body)) => body,
-        other => return format!("{text}no body: {other:?}"),
-    };
-    let record = match body.to_record() {
-        Ok((record, _)) => record,
-        Err(e) => return format!("{text}no record: {e:?}"),
-    };
-    let mut k = solidcore::Kernel {
-        fixes: solidcore::kernel::UpstreamFixes::all(),
-        ..solidcore::Kernel::default()
-    };
-    let mut b = match solidcore_convert::brep::to_kernel(&mut k, &record, true) {
-        Ok((b, _)) => b,
-        Err(e) => return format!("{text}not rebuilt: {e:?}"),
-    };
-    for f in solidcore::topology::brep::p1::faces(&b, None).unwrap() {
-        let surface = b.face(f).unwrap().surface.as_ref().unwrap();
-        if !matches!(surface.kind(), SurfaceKind::Sphere(_)) {
-            continue;
-        }
-        let tolerance = b.face(f).unwrap().tolerance;
-        let _ = writeln!(text, "face {f:?}, tolerance {tolerance:e}");
-        for lu in face::p4::upward_loopuses(&b, f, false, None).unwrap() {
-            let uses = match edgeuse::p1::loopuse_edgeuses(&b, lu) {
-                Ok(uses) => uses,
-                Err(e) => {
-                    let _ = writeln!(text, " loop {lu:?}: no edge uses: {e:?}");
-                    continue;
-                }
-            };
-            let _ = writeln!(text, " loop {lu:?}");
-            for eu in uses {
-                let e = edgeuse::p1::edge(&b, eu).unwrap().unwrap();
-                let edge_tolerance = b.edge(e).unwrap().tolerance;
-                let along = runs_along_seam(&k, &b, e, f);
-                let _ = writeln!(
-                    text,
-                    "  edge {e:?}, tolerance {edge_tolerance:e}, along the seam: {along:?}"
-                );
-                let mate = edgeuse::p1::mate(&b, eu).unwrap().unwrap();
-                for (end, at) in [("start", eu), ("end", mate)] {
-                    let vu = edgeuse::p1::vertexuse(&b, at).unwrap().unwrap();
-                    let v = vertexuse::vertex(&b, vu).unwrap().unwrap();
-                    let p = vertex::point(&b, v).unwrap();
-                    let vertex_tolerance = vertex::tolerance(&b, v).unwrap();
-                    let _ = writeln!(
-                        text,
-                        "   {end} {v:?} ({:.9}, {:.9}, {:.9}), tolerance {vertex_tolerance:e}",
-                        p.x, p.y, p.z
-                    );
-                }
-                match trimming_tools::edge_uv_extremes(&k, &mut b, eu) {
-                    Ok(uv) => {
-                        let _ = writeln!(
-                            text,
-                            "   uv ({:.9}, {:.9}) to ({:.9}, {:.9})",
-                            uv.start.x, uv.start.y, uv.end.x, uv.end.y
-                        );
-                    }
-                    Err(e) => {
-                        let _ = writeln!(text, "   no uv: {e:?}");
-                    }
-                }
-            }
-        }
-        // the boolean drops this report, so ask again: first its own repair, which only moves
-        // a seam, then the whole healing
-        let moved = move_seams_of(&mut k, &mut b, &[f]);
-        let _ = writeln!(text, " seam move on {f:?}: {moved:?}");
-    }
-    let healed = heal_periodic_seams(&mut k, &mut b);
-    let _ = writeln!(text, "whole seam healing: {healed:?}");
-    text
-}
-
 /// The cases of the r `r` post of height `h` about the z axis, extruded from a whole circle that
 /// starts 0.6131 rad past +x (as SolidCraft makes a cylinder), with the r `big` ball about
 /// (0, `y`, `big` + 1), for each of `ops` (with `true`, the ball first), that do not give a
@@ -3949,7 +3846,18 @@ fn ball_on_wall_failures(
     counts: Option<[usize; 3]>,
 ) -> Vec<String> {
     let z = big + 1.0;
-    let post = || ball_on_wall_post(r, h);
+    let post = || {
+        let circle = [Curve::Arc {
+            center: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: r,
+            start: 0.6131,
+            end: 0.6131 + TAU,
+        }];
+        let up = [0.0, 0.0, 1.0];
+        extrude(&circle, up, h, 0.0, DraftCorner::Curvature, true).unwrap()
+    };
     let shared = ball_on_wall_inside(r, h, big, z);
     let (post_volume, ball_volume) = (PI * r * r * h, 4.0 / 3.0 * PI * big * big * big);
     ops.iter()
@@ -4033,8 +3941,13 @@ fn a_ball_whose_pole_lies_on_a_posts_wall_joins_it_at_every_size() {
     assert!(failed.is_empty(), "{} failed: {failed:#?}", failed.len());
 }
 
-/// #32499: the remaining minus-Y pole contacts. The reference integrates the circular
-/// section overlap independently of the boolean; the rounded volumes are from the report.
+/// #32499: the ball of #31802 on the post's -y side. From the pole the wall leaves the ball's
+/// seam by x²/2r at x along it, and the end of the piece the two share lies at x²/2r = 1.33e-5
+/// mm (post r 2, x = 0.0073), 1.34e-5 (r 2.5, x = 0.0082) and 1.009e-5 (r 1.5, x = 0.0055):
+/// past the joined edge's 1e-5, within the 2e-5 of both edges by which they were made one. The
+/// edge's trim on the ball stayed at the far end of the period (a gap in U of 0.9997 in the
+/// loop) though the volume was right. The reference integrates the circular section overlap
+/// independently of the boolean; the rounded volumes are from the report.
 #[test]
 fn a_ball_on_the_minus_y_wall_joins_at_the_four_remaining_sizes() {
     all_fixes();
@@ -4052,7 +3965,6 @@ fn a_ball_on_the_minus_y_wall_joins_at_the_four_remaining_sizes() {
             "post r {r} h {h}, ball r {big}: integral {want}, report {rounded}"
         );
         // both orders on this side, and the other side; every size is reported
-        let before = failed.len();
         failed.extend(ball_on_wall_failures(
             r,
             h,
@@ -4069,13 +3981,8 @@ fn a_ball_on_the_minus_y_wall_joins_at_the_four_remaining_sizes() {
             &[(BooleanOp::Union, false)],
             None,
         ));
-        if failed.len() > before {
-            // the failing side and the passing one, to compare
-            failed.push(ball_on_wall_loops(r, h, big, -r));
-            failed.push(ball_on_wall_loops(r, h, big, r));
-        }
     }
-    assert!(failed.is_empty(), "{}", failed.join("\n"));
+    assert!(failed.is_empty(), "{} failed: {failed:#?}", failed.len());
 }
 
 /// The post and ball of #31802 on either side of the post, the wall running through one pole or
