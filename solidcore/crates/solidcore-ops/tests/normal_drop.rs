@@ -12,7 +12,7 @@
 )]
 
 use solidcore::math::det;
-use solidcore_ops::sweep::{drop_curves, Curve};
+use solidcore_ops::sweep::{drop_curves, drop_path, Curve, DroppedPath};
 use solidcore_ops::{make_box, make_cylinder, Body, Error, Order};
 use solidcore_record::brep::Curve as RecordCurve;
 
@@ -108,6 +108,53 @@ fn a_curve_over_nothing_of_the_face_is_refused() {
         drop_curves(&cube, &order, 99, &[line], 1e-6).err(),
         Some(Error::Argument)
     );
+}
+
+/// A path partly beside a box's top runs off it, whether the drop gives the part that is over the
+/// top (a line) or nothing at all (a circle past the edge, #35035); one wholly beside it is empty
+/// as before, and one that leaves by 0.02 between two of the places looked at is found too.
+#[test]
+fn a_path_partly_beside_the_face_runs_off_it() {
+    let cube = make_box([0.0; 3], [40.0, 40.0, 10.0]).unwrap();
+    let (_, order) = cube.to_record().unwrap();
+    let top = face(&cube, &order, Some(10.0));
+    let line = |start: f64, end: f64| Curve::Line {
+        start: [start, 5.0, 15.0],
+        end: [end, 5.0, 15.0],
+    };
+    let circle = |x: f64, radius: f64| Curve::Arc {
+        center: [x, 20.0, 15.0],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius,
+        start: 0.0,
+        end: std::f64::consts::TAU,
+    };
+    let made = |c: Curve| drop_path(&cube, &order, top, &[c], 1e-5);
+    assert_eq!(made(line(30.0, 60.0)), Ok(DroppedPath::RunsOff));
+    assert_eq!(made(circle(39.836, 4.152)), Ok(DroppedPath::RunsOff));
+    assert_eq!(made(line(50.0, 60.0)), Err(Error::Empty));
+    // a line square to the top drops to a point, which is no curve
+    let square = Curve::Line {
+        start: [20.0, 20.0, 15.0],
+        end: [20.0, 20.0, 25.0],
+    };
+    assert_eq!(made(square), Err(Error::Empty));
+    assert!(matches!(made(circle(20.0, 8.0)), Ok(DroppedPath::Whole(_))));
+    assert!(matches!(
+        made(circle(30.0, 9.99)),
+        Ok(DroppedPath::Whole(_))
+    ));
+    // its easternmost point turned a sixty-fourth of the circle, midway between two places
+    let past = Curve::Arc {
+        center: [30.0, 20.0, 15.0],
+        axis: [0.0, 0.0, 1.0],
+        reference: [0.995_184_726_672_196_9, 0.098_017_140_329_560_6, 0.0],
+        radius: 10.02,
+        start: 0.0,
+        end: std::f64::consts::TAU,
+    };
+    assert_eq!(made(past), Ok(DroppedPath::RunsOff));
 }
 
 /// A quarter circle of radius 10 as a rational quadratic: its record is the rational spline of

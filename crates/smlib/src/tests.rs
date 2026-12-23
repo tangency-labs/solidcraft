@@ -266,7 +266,7 @@ const ANSWERING: &[&str] = &[
     "sweep",
     "sweep_placed",
     "project_curves",
-    "drop_curves",
+    "drop_path",
     "face_section",
     "loft",
     "loft_with",
@@ -465,7 +465,7 @@ fn every_entry_point_answers() {
     says("sweep", Brep::sweep(&lines, &run, SweepFrame::Follow, true));
     says("sweep_placed", Brep::sweep_placed(&lines, &run, SweepFrame::Follow, true));
     says("project_curves", a.project_curves(top[0], 0.1, &lines, p(0.0, 0.0, -1.0), 0.01));
-    says("drop_curves", a.drop_curves(top[0], 0.1, &lines, 0.01));
+    says("drop_path", a.drop_path(top[0], 0.1, &lines, 0.01));
     says("face_section", a.face_section(top[0], 0.1, top[0], p(1.0, 0.0, 0.0), 0.01));
     let lifted: Vec<Curve> = (0..4)
         .map(|i| Curve::Line { start: [square[i][0], square[i][1], 9.0], end: [square[(i + 1) % 4][0], square[(i + 1) % 4][1], 9.0] })

@@ -36,6 +36,7 @@ use solidcore::geom::extent1d::Extent1d;
 use solidcore::geom::tol::{context_zone_tol_3d, SmallTopoType, USE_DEFAULT, ZONE_TOL_3D};
 use solidcore::geom::vector3d::{Point3, Vec3};
 use solidcore::heal::stitch::p1::api_stitch_into_solid;
+use solidcore::intersect::surface_drop_lib::whole_path;
 use solidcore::kernel::Kernel;
 use solidcore::math::Transform;
 use solidcore::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
@@ -4389,6 +4390,57 @@ pub fn drop_curves(
             Err(Error::Empty)
         } else {
             Ok(out)
+        })
+    })?
+}
+
+/// What [`drop_path`] makes of a path.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum DroppedPath {
+    /// The path's feet, as the curves the kernel made of them with their intervals. They run over
+    /// the face's parameter box: a trim of the face can still cut them.
+    Whole(Vec<(Curve, [f64; 2])>),
+    /// Some of the path's feet lie on the face and others do not.
+    RunsOff,
+    /// The feet lie on the face, but the drop gives no curve through some of them.
+    Incomplete,
+}
+
+/// `curves`, the spans of a path, dropped onto record face `face` of `body` (through `order`, its
+/// record's [`Order`]) square to its surface, as [`drop_curves`] drops them, and checked by the
+/// kernel against the feet of points along each of them ([`whole_path::drop_path`]): a path
+/// partly beside the face, or one whose drop lost a stretch, is told from one dropped whole.
+///
+/// # Errors
+/// As [`drop_curves`]: [`Error::Empty`] when no point looked at has its foot on the face and the
+/// drop gives no curve either.
+pub fn drop_path(
+    body: &Body,
+    order: &Order,
+    face: usize,
+    curves: &[Curve],
+    tolerance: f64,
+) -> Result<DroppedPath> {
+    if !tolerance_ok(tolerance) {
+        return Err(Error::Argument);
+    }
+    with_body("drop_path", body, |k, b| {
+        let given = parsed!(parse(k, curves));
+        let face = parsed!(face_of(b, order, face));
+        let made = match whole_path::drop_path(k, b, face, &given.curves, tolerance)? {
+            whole_path::DroppedPath::Whole(made) => made,
+            whole_path::DroppedPath::RunsOff => return Ok(Ok(DroppedPath::RunsOff)),
+            whole_path::DroppedPath::Incomplete => return Ok(Ok(DroppedPath::Incomplete)),
+        };
+        let mut out = Vec::new();
+        for c in &made {
+            out.push(parsed!(put_curve(c)?));
+        }
+        Ok(if out.is_empty() {
+            Err(Error::Empty)
+        } else {
+            Ok(DroppedPath::Whole(out))
         })
     })?
 }

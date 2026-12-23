@@ -3267,6 +3267,49 @@ fn project_to_surface_along_the_face_normal_keeps_to_the_face() {
     assert!(error.contains("runs off the face's edge"), "{error}");
 }
 
+/// Project to Surface along the face's normal gives the whole curve or refuses it (#35035): of this
+/// 3D spline, dropped onto a ball of radius 20 far from the origin, 25.2 mm of 52.2 came out and
+/// nothing said so. The length is that of the feet, each `centre + 20 (p - centre) / |p - centre|`
+/// of a point `p` of the spline, summed over the spline's own points.
+#[test]
+fn project_to_surface_along_the_face_normal_keeps_the_whole_curve() {
+    let centre = cad_values::Vec3::new(602.326842257846, -653.0831785150001, 137.15128423073676);
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"center": [centre.x, centre.y, centre.z], "radius": 20, "body_name": "T"}));
+    let source = run(&mut s, "sketch.create3d", json!({"name": "Src"}))["sketch"].as_u64().unwrap();
+    let points = json!([
+        [607.4355579532697, -647.9754857698139, 111.68025096527475],
+        [604.2347437036881, -654.2351858657133, 101.9263365165559],
+        [624.7004364528125, -654.4560330907668, 123.81785508236975],
+        [594.591415884548, -653.1702097744601, 113.35530500962723]
+    ]);
+    let spline = run(&mut s, "sketch.spline3d", json!({"points": points}))["curves"][0].as_str().unwrap().to_string();
+    let drawn = |s: &Session, wires: &[usize]| -> Vec<Vec<cad_values::Vec3>> {
+        let st = s.model.state();
+        let sk = &st.sketch(s.active_sketch.unwrap()).unwrap().sketch;
+        wires.iter().map(|w| sk.wires[*w].pts.clone()).collect()
+    };
+    let length = |pts: &[cad_values::Vec3]| pts.windows(2).map(|p| p[0].dist(p[1])).sum::<f64>();
+    let own = drawn(&s, &[0]).remove(0);
+    let feet: Vec<cad_values::Vec3> = own.iter().map(|p| centre + (*p - centre) * (20.0 / p.dist(centre))).collect();
+    let want = length(&feet);
+    assert!((want - 52.2).abs() < 0.1, "{want}");
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create3d", json!({"name": "P"}));
+    let r = run(
+        &mut s,
+        "sketch.project_to_surface",
+        json!({"curves": [{"sketch": source, "curve": spline}], "face": [centre.x, centre.y, centre.z - 20.0], "body": "T", "direction": "face_normal"}),
+    );
+    let link = r["links"][0]["link"].as_str().unwrap().to_string();
+    let wires = {
+        let st = s.model.state();
+        st.sketch(s.active_sketch.unwrap()).unwrap().sketch.link_wires(&link).to_vec()
+    };
+    let got: f64 = drawn(&s, &wires).iter().map(|w| length(w)).sum();
+    assert!((got - want).abs() < 0.05, "{got} of {want} drawn");
+}
+
 /// Project to Surface with a rectangle wider than the cylinder it is projected onto: its two
 /// upright sides, at x = ±30, run beside the radius-20 wall and miss it, and are left out and
 /// named; its two level sides land, each across the whole near half of the wall, from x = -20

@@ -440,14 +440,23 @@ mod imp {
     /// The path spans `path` dropped onto the face of `body` at `face_at` square to its surface:
     /// SMLib's surface drop (each point to its foot on the surface, over the face's parameter
     /// box), each curve within a millionth of the body's size, as record curves on their
-    /// intervals.
+    /// intervals. A path only partly over the face, or dropped only in part, is refused.
     pub(crate) fn drop_path_onto_face(body: &Body, face_at: Vec3, path: &[crate::PathSeg]) -> Result<Vec<(solidcore_record::brep::Curve, [f64; 2])>> {
         let c = path.iter().map(path_curve).collect::<Result<Vec<_>>>()?;
         let out = body
             .smlib()?
-            .drop_curves(p(face_at), pick_reach(body), &c, curve_tolerance(body))
+            .drop_path(p(face_at), pick_reach(body), &c, curve_tolerance(body))
             .map_err(|e| curves_error("curve drop along the face's normal", e))?;
-        record_curves(out, "curve drop along the face's normal")
+        match out {
+            solidcraft_smlib::sweeps::DroppedPath::Whole(out) => record_curves(out, "curve drop along the face's normal"),
+            solidcraft_smlib::sweeps::DroppedPath::RunsOff => Err(KernelError::Invalid(
+                "the curve dropped along the face's normal runs off the face's edge; project it along a direction, or pick a face it lies over".into(),
+            )),
+            solidcraft_smlib::sweeps::DroppedPath::Incomplete => Err(KernelError::Invalid(
+                "the curve could not be dropped whole along the face's normal: a part of it would be missing; project it along a direction, or split the curve"
+                    .into(),
+            )),
+        }
     }
 
     /// The face of `body` at `face_at` cut by the plane through `plane_point` square to `normal`,
