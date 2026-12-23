@@ -2940,9 +2940,10 @@ fn edge_faces_map(b: &brep::Brep, edges: usize) -> (Vec<Vec<usize>>, Vec<Vec<usi
 
 /// Every curved edge's gap: the least distance, up to `reach`, from one of its nodes to a chord of
 /// another edge of a face it bounds, leaving out the edges that share a vertex with it (they
-/// meet it there); `reach` for a line and for an edge with nothing nearer. Each face's chords are
-/// indexed once ([`ChordIndex`]) and every curved edge of the face asks that index, so the work
-/// grows with the face's chords, not with their square (a plate with thousands of round holes).
+/// meet it there); `reach` for a line and for an edge with nothing nearer. Most edges have nothing
+/// near: only an edge whose box comes within `reach` of another's ([`near_edges`]) is measured.
+/// A face with such edges indexes their chords once ([`ChordIndex`]), so the work grows with the
+/// face's chords, not with their square (a plate with thousands of round holes).
 fn edge_gaps(b: &brep::Brep, nodes: &[edges::Nodes], reach: f64) -> Vec<f64> {
     let mut gaps = vec![reach; nodes.len()];
     if reach.is_nan() || reach <= 0.0 {
@@ -2950,6 +2951,8 @@ fn edge_gaps(b: &brep::Brep, nodes: &[edges::Nodes], reach: f64) -> Vec<f64> {
     }
     let curved = |e: usize| b.edges.get(e).is_some_and(|x| !matches!(x.curve, Curve::Line { .. }));
     let ends = |k: usize| b.edges.get(k).map_or(&[][..], |x| &x.vertices[..]);
+    let meet = |e: usize, k: usize| ends(k).iter().any(|v| ends(e).contains(v));
+    let boxes: Vec<EdgeBox> = nodes.iter().map(|n| EdgeBox::new(&n.points, reach)).collect();
     let (boundaries, _) = edge_faces_map(b, nodes.len());
     for es in &boundaries {
         let mut es = es.clone();
@@ -2958,18 +2961,77 @@ fn edge_gaps(b: &brep::Brep, nodes: &[edges::Nodes], reach: f64) -> Vec<f64> {
         if !es.iter().any(|&e| curved(e)) {
             continue;
         }
-        let index = ChordIndex::new(&es, nodes, reach);
-        for &e in es.iter().filter(|&&e| curved(e)) {
-            let own = ends(e);
-            let gap = index.nearest(nodes.get(e).map_or(&[][..], |n| &n.points[..]), reach, |k| {
-                k != e && !ends(k).iter().any(|v| own.contains(v))
-            });
+        // Each edge to measure, and every edge near one: the only chords that can be the nearest.
+        let (mut asking, mut near) = (Vec::new(), Vec::new());
+        for (e, k) in near_edges(&es, &boxes) {
+            if (curved(e) || curved(k)) && !meet(e, k) {
+                asking.extend([e, k].into_iter().filter(|&x| curved(x)));
+                near.extend([e, k]);
+            }
+        }
+        if asking.is_empty() {
+            continue;
+        }
+        for list in [&mut asking, &mut near] {
+            list.sort_unstable();
+            list.dedup();
+        }
+        let index = ChordIndex::new(&near, nodes, reach);
+        for e in asking {
+            let gap = index.nearest(nodes.get(e).map_or(&[][..], |n| &n.points[..]), reach, |k| k != e && !meet(e, k));
             if let Some(slot) = gaps.get_mut(e) {
                 *slot = slot.min(gap);
             }
         }
     }
     gaps
+}
+
+/// The box of an edge's nodes, grown on every side by a little over half the search reach: the
+/// chords of two edges can come within the reach of each other only where their boxes meet.
+#[derive(Clone, Copy, Debug)]
+struct EdgeBox {
+    lo: [f64; 3],
+    hi: [f64; 3],
+}
+
+impl EdgeBox {
+    fn new(points: &[Vec3], reach: f64) -> EdgeBox {
+        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for p in points {
+            for ((l, h), x) in lo.iter_mut().zip(hi.iter_mut()).zip([p.x, p.y, p.z]) {
+                *l = l.min(x);
+                *h = h.max(x);
+            }
+        }
+        // The share past half covers the rounding of a distance measured at these coordinates.
+        let size = lo.iter().chain(&hi).fold(0.0f64, |m, x| if x.is_finite() { m.max(x.abs()) } else { m });
+        let grow = 0.5 * reach * (1.0 + 1e-6) + 1e-12 * size;
+        EdgeBox { lo: lo.map(|x| x - grow), hi: hi.map(|x| x + grow) }
+    }
+
+    fn meets(&self, o: &EdgeBox) -> bool {
+        self.lo.iter().zip(&o.hi).all(|(l, h)| l <= h) && o.lo.iter().zip(&self.hi).all(|(l, h)| l <= h)
+    }
+}
+
+/// The pairs of `edges` whose boxes (indexed by edge) meet, each once: the boxes in order along
+/// the axis they spread over most, each against those that start before it ends.
+fn near_edges(edges: &[usize], boxes: &[EdgeBox]) -> Vec<(usize, usize)> {
+    let mut order: Vec<(usize, EdgeBox)> = edges.iter().filter_map(|&e| boxes.get(e).map(|x| (e, *x))).collect();
+    let along = |axis: usize, x: &EdgeBox| x.lo.get(axis).copied().unwrap_or(0.0);
+    let spread = |axis: usize| {
+        let (lo, hi) = order.iter().map(|(_, x)| along(axis, x)).filter(|v| v.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), v| (l.min(v), h.max(v)));
+        hi - lo
+    };
+    let axis = (0..3).max_by(|&i, &j| spread(i).total_cmp(&spread(j))).unwrap_or(0);
+    order.sort_by(|(_, p), (_, q)| along(axis, p).total_cmp(&along(axis, q)));
+    let mut pairs = Vec::new();
+    for (i, (e, p)) in order.iter().enumerate() {
+        let after = order.iter().skip(i + 1).take_while(|(_, q)| along(axis, q) <= p.hi.get(axis).copied().unwrap_or(f64::INFINITY));
+        pairs.extend(after.filter(|(_, q)| p.meets(q)).map(|(k, _)| (*e, *k)));
+    }
+    pairs
 }
 
 /// Most cells one chord is filed under in a [`ChordIndex`]: a chord is filed every half cell
@@ -2980,7 +3042,7 @@ const MAX_CHORD_CELLS: f64 = 4096.0;
 /// A face's boundary chords, each filed under every cell of a grid it passes through (sampled
 /// every half cell along it). Cells are no smaller than the search reach and than the face's
 /// mean chord, so one long chord does not coarsen the cells of the short ones, and a point within
-/// `reach` of a chord lies within two cells of one of its filings.
+/// `reach` of a chord lies within `reach` and a quarter cell of one of its filings.
 struct ChordIndex {
     cell: f64,
     chords: Vec<(Vec3, Vec3, usize)>,
@@ -3049,16 +3111,20 @@ impl ChordIndex {
                 (a + d * (along / d.dot(d)) - p).length()
             }
         };
+        // A chord is filed every half cell, so its nearest point to `p` lies within a quarter cell
+        // of a filing: only the cells this near `p` can hold a chord within the reach.
+        let r = reach + 0.2501 * self.cell;
+        let around = Vec3::new(r, r, r);
         let mut gap = reach;
         for &p in points {
             for &(a, b, _) in self.long.iter().filter_map(|&c| self.chords.get(c)).filter(|ch| keep(ch.2)) {
                 gap = gap.min(to_chord(p, a, b));
             }
-            let (i, j, k) = Self::key(self.cell, p);
-            for di in -2..=2 {
-                for dj in -2..=2 {
-                    for dk in -2..=2 {
-                        for &c in self.grid.get(&(i + di, j + dj, k + dk)).map_or(&[][..], |v| &v[..]) {
+            let (from, to) = (Self::key(self.cell, p - around), Self::key(self.cell, p + around));
+            for i in from.0..=to.0 {
+                for j in from.1..=to.1 {
+                    for k in from.2..=to.2 {
+                        for &c in self.grid.get(&(i, j, k)).map_or(&[][..], |v| &v[..]) {
                             if let Some(&(a, b, _)) = self.chords.get(c).filter(|ch| keep(ch.2)) {
                                 gap = gap.min(to_chord(p, a, b));
                             }
