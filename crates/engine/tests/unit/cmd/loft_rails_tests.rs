@@ -455,6 +455,27 @@ fn a_fuselage_lofted_along_four_rails_can_be_shelled() {
     assert!(hollow > 0.0 && hollow < 0.1 * solid, "{hollow} of {solid}");
 }
 
+/// Lofts through circles and ellipses along three and four rails, saved by the 0.69.0 release:
+/// they rebuild to its volumes, with nothing kept as a fixed saved body, so an edit reaches them.
+/// Their sections are spaced as 0.69.0 spaced them, by homogeneous control points; the spacing
+/// since #33625 moves these volumes by 7e-5 and 3e-5 of themselves. The volumes are 0.69.0's own
+/// measures: the walls between the sections have no closed form.
+#[test]
+fn curved_lofts_along_rails_saved_by_0_69_0_rebuild_as_they_were() {
+    for (file, saved) in [("loft-circles-three-rails", 337166.153861), ("loft-ellipses-four-rails", 446908.254513)] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/{file}-0.69.0.sc"));
+        let mut s = crate::session();
+        run(&mut s, "doc.open", json!({"path": path}));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("differently"), "{file}: {said}");
+        let mut again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for s in [&mut s, &mut again] {
+            let volume = measure(s, "L").volume;
+            assert!((volume - saved).abs() < 1e-9 * saved, "{file}: {volume}, 0.69.0 made {saved}");
+        }
+    }
+}
+
 /// The fuselage with its ellipses drawn as four conics each, every one ending `gap` mm past the
 /// point the next starts at (short of it, for a gap below zero): the loft is the one through the
 /// conics that meet exactly. Where a section closes, a gap past the start was read as a step back

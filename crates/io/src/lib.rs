@@ -146,6 +146,7 @@ pub use native_cad::native_cad_to_step;
 pub use native_cad::read_usd;
 pub use native_cad::usd_from_design;
 pub use native_cad::usd_records;
+pub use native_cad::{dialog_extensions, dialog_last_extensions, dialog_patterns};
 pub mod paper;
 mod pat;
 mod pcd;
@@ -228,7 +229,7 @@ pub use dxf_out::write_dxf_drawing_units;
 pub use dxf_out::write_dxf_file;
 pub use dxf_out::write_dxf_file_as;
 pub use dxf_out::write_dxf_file_with_text_bounds;
-pub use dxf3d::{Entity3, Geom3, flatten_closed_loops, layers_3d, place_entities, read_dxf_3d, read_dxf_3d_counting, spans_z, xy_bounds_3d};
+pub use dxf3d::{Entity3, Geom3, bounds_3d, flatten_closed_loops, layers_3d, place_entities, read_dxf_3d, read_dxf_3d_counting, spans_z};
 pub use excellon::DrillArc;
 pub use excellon::DrillHit;
 pub use excellon::DrillSlot;
@@ -939,6 +940,14 @@ fn records_import_feature(read: RecordsRead, file: &str, names: StepNames) -> Re
         _ => stem,
     };
     let file_name = std::path::Path::new(file).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| file.to_string());
+    // A part that came in as surfaces and an assumed unit come before what the decoder says, which
+    // can be hundreds of notes: a caller that shows only the first warning shows one that matters.
+    let main = |w: &String| {
+        use solidcraft_kernel::IssueKind::{ImportedAsSurfaces, PositionUnitAssumed, UnitAssumed};
+        imp.report.issues.iter().any(|i| matches!(i.kind, ImportedAsSurfaces | UnitAssumed | PositionUnitAssumed) && i.detail == *w)
+    };
+    let (first, rest): (Vec<String>, Vec<String>) = imp.warnings.iter().cloned().partition(main);
+    let warnings = first.into_iter().chain(decode_warnings).chain(rest).collect();
     Ok(StepFeature {
         name,
         body_names,
@@ -951,7 +960,7 @@ fn records_import_feature(read: RecordsRead, file: &str, names: StepNames) -> Re
             records: Some(solidcraft_kernel::SharedRecords::new(records)),
             body_index: None,
         },
-        warnings: decode_warnings.into_iter().chain(imp.warnings.iter().cloned()).collect(),
+        warnings,
         import: imp,
     })
 }
