@@ -102,6 +102,7 @@ use crate::kernel::Kernel;
 use crate::math::Vec3;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::api_queries::{brep_is_closed_manifold, brep_is_manifold_solid, BrepRef};
+use crate::query::trim_onto_domain::trim_onto_domain;
 
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::p3 as bp3;
@@ -213,6 +214,60 @@ fn thread_cylinder_extension_trims(
     }
     Ok(trims)
 }
+
+/// Whether the trims of `face`, on its extended surface, pass its original domain `original` by
+/// no more than its coordinates' rounding: put back on the domain they are proved to move, over
+/// their whole length, by at most [`ROUNDING_ULPS`] of the largest coordinate at the domain's
+/// corners, the smaller of two opposite ones ([`trim_onto_domain`]). `false` where that is not proved, and where no trim passes a side
+/// across which the net of `own`, the face's surface before it was extended, is curved.
+///
+/// Such a trim is on the side: far from the origin the curve is stored no closer. Kept on the
+/// extension it would run in the first strip past the side, 1e-5 of the domain wide, whose
+/// derivatives are differences of points stored to the same rounding: at 2e5 they are off by 4e-4
+/// of their size there, and the body's volume, though right, did not converge at the 1e-8 the
+/// applications ask (solidcraft#32235). Across a side where the net is of degree 1 (a plane's, a
+/// cylinder's ends) the extension is the same line made longer, with no such strip, and the face
+/// stays on it.
+///
+/// # Errors
+///
+/// Those of the face's trims, its surface and its net.
+fn passes_by_rounding(
+    k: &Kernel,
+    b: &Brep,
+    face: FaceId,
+    own: &crate::surface::surface::Surface,
+    original: &Extent2d,
+) -> Result<bool> {
+    use crate::nurbs::b_spline_surface::p1::SurfParamType;
+    let surface = present(
+        b.face(face)?.surface.as_ref(),
+        OP_EXTENDED,
+        OFFSET_FACE_NO_SURFACE,
+    )?;
+    let (lo, hi) = (
+        surface.evaluate_point(k, original.min())?,
+        surface.evaluate_point(k, original.max())?,
+    );
+    let size = |p: crate::math::Point3| p.x.abs().max(p.y.abs()).max(p.z.abs());
+    let allowed = ROUNDING_ULPS * f64::EPSILON * size(lo).min(size(hi));
+    let mut past = [false; 2];
+    for (_, trim) in face_trims(b, face, |_| true)? {
+        match trim_onto_domain(k, surface, &trim, original)? {
+            Some(onto) if onto.shift <= allowed => {
+                past = [past[0] || onto.past[0], past[1] || onto.past[1]];
+            }
+            _ => return Ok(false),
+        }
+    }
+    Ok((past[0] && own.degree_with_nurb(k, SurfParamType::U)? > 1)
+        || (past[1] && own.degree_with_nurb(k, SurfParamType::V)? > 1))
+}
+
+/// The rounding [`passes_by_rounding`] allows, in units of the largest coordinate's last place:
+/// a point of a rational surface is a quotient of sums of nine or more rounded products, each
+/// stored to half a unit, and two such points are compared.
+const ROUNDING_ULPS: f64 = 8.0;
 
 /// Recover the trims on a certified thread-end round when the fitted UV
 /// curve extends past the original net. A clamped nonrational control
@@ -3695,6 +3750,7 @@ impl OffsetExecutive {
         }
         let surfaces = &self.local_surfaces;
         let faces = &self.local_faces;
+        let round = self.carries_round;
         let mut moves = |k: &Kernel, b: &Brep, f: FaceId, v: VertexId| -> Result<f64> {
             let Some(surface) = faces
                 .iter()
@@ -3745,7 +3801,8 @@ impl OffsetExecutive {
                             None => return Ok(false),
                         },
                     };
-                    let extended = match super::reach::extended_by_margin(k, wall, margin) {
+                    let extended = match super::reach::carried_on_by_margin(k, wall, margin, round)
+                    {
                         Ok(extended) => extended,
                         Err(e) if e.is_unported_or_cancelled() => return Err(e),
                         Err(_) => return Ok(false),
@@ -5001,8 +5058,22 @@ impl OffsetExecutive {
                 } else {
                     None
                 };
+                // (not upstream, solidcraft#32235: trims that pass the original domain by their
+                // rounding alone are on its side, and are made again on it)
                 let (trim_domain, kept_trims) = match &round_trims {
                     Some(trims) => (&original_domain, trims),
+                    None if trim_domain
+                        .is_contained_by(&extension_domain, crate::math::EFF_ZERO)
+                        && passes_by_rounding(
+                            kernel,
+                            &temporary,
+                            id,
+                            &original_surface,
+                            &original_domain,
+                        )? =>
+                    {
+                        (&original_domain, &kept_trims)
+                    }
                     None => (&trim_domain, &kept_trims),
                 };
                 let _ = choose_extended_domain(

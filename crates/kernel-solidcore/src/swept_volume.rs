@@ -17,6 +17,15 @@ pub fn swept_volume(b: &Body, motion: &SolidMotion) -> Result<Body> {
     swept(b, motion, solidcore_ops::swept_volume::swept_volume).and_then(|s| held(&s))
 }
 
+/// [`swept_volume`] where the kernel joins it directly (`solidcore_ops`' `swept_volume_direct`):
+/// refused where only a slower way round would join it.
+///
+/// # Errors
+/// As [`swept_volume`].
+pub fn swept_volume_direct(b: &Body, motion: &SolidMotion) -> Result<Body> {
+    swept(b, motion, solidcore_ops::swept_volume::swept_volume_direct).and_then(|s| held(&s))
+}
+
 /// The parts of [`swept_volume`], apart (`solidcore_ops`' `swept_parts`): `b` where it starts and
 /// what each of its leading faces sweeps, whether or not they join into one solid.
 ///

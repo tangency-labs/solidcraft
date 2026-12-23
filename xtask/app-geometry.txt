@@ -708,7 +708,7 @@ crates/engine/src/cmd/view_dxf_arcs.rs:circle components=2
 crates/engine/src/cmd/view_navigation.rs:navigate normalized=1
 crates/engine/src/cmd/view_navigation.rs:normal_to dot=1
 crates/engine/src/cmd/view_pick.rs:kept_material_from dot=2,normalized=1
-crates/engine/src/cosmetic_threads.rs:segments_with_budget components=1,cross=2,dot=6,normalized=1,triangles=1
+crates/engine/src/cosmetic_threads.rs:segments_with_budget cross=2,dot=4,normalized=1,triangles=1
 crates/engine/src/cosmetic_threads.rs:trim dot=2
 crates/engine/src/drawing_balloon_paper.rs:leader normalized=1
 crates/engine/src/drawing_dimension_paper.rs:Turn::on components=2
@@ -1548,10 +1548,8 @@ crates/kernel-solidcore/src/fair.rs:Net::fair solve=1
 crates/kernel-solidcore/src/fill.rs:Beside::across cross=2,normalized=3
 crates/kernel-solidcore/src/fill.rs:Projection::pcurve dot=2
 crates/kernel-solidcore/src/fill.rs:Side::direction normalized=1
-crates/kernel-solidcore/src/fill.rs:conic_on dot=1
 crates/kernel-solidcore/src/fill.rs:matched_patch dot=1
 crates/kernel-solidcore/src/fill.rs:normal_curvature dot=6
-crates/kernel-solidcore/src/fill.rs:planar cross=3,dot=5,normalized=3
 crates/kernel-solidcore/src/helix.rs:check_turns_clear cross=1,dot=4,normalized=1
 crates/kernel-solidcore/src/helix.rs:helix_profile normalized=1
 crates/kernel-solidcore/src/iso.rs:iso_record cross=1
