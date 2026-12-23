@@ -114,7 +114,8 @@
 //! this says what else the other operand has beyond `g`: a tube whose bore lies 0.001 inside its
 //! outer wall has no material a hundred tolerances in. So the witness steps no more than half the
 //! way to the nearest other face of that operand, and where that is under the intersection
-//! tolerance the patch is left to the radial sector ([`step_short_of_other_faces`]).
+//! tolerance the patch is left to the radial sector ([`step_short_of_other_faces`]). So is every
+//! patch of axes that cross at under 5 degrees ([`CROSSING`]): the loop is long and thin there.
 //!
 //! | Rust | What |
 //! |------|------|
@@ -143,6 +144,10 @@ use crate::topology::{edge, Brep, FaceId, VertexId};
 /// The length of the cross product of two unit axes, or of a unit axis and a ruling's unit
 /// direction, within which they are parallel.
 const PARALLEL: f64 = 1.0e-9;
+
+/// The sine of 5 degrees, the least angle at which two axes count as crossing. At less, some
+/// cuts the radial sector builds were refused with the witness: measured, not derived.
+const CROSSING: f64 = 0.087_155_742_747_658_17;
 
 /// How far in from the strip the witness lies, in intersection tolerances.
 const WITNESS_STEP: f64 = 100.0;
@@ -564,7 +569,7 @@ fn crossed_strip_witness(
         };
         let normal = own.axis.cross(wall.axis);
         let sine = normal.length();
-        if sine.is_nan() || sine <= PARALLEL {
+        if sine.is_nan() || sine < CROSSING {
             continue;
         }
         let between = wall.origin - own.origin;

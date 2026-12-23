@@ -1,4 +1,4 @@
-//! Two rods whose axes cross at 20 degrees, a hair into each other, joined.
+//! Two rods whose axes cross, a hair into each other, joined at 20 degrees and cut at 0.7.
 //!
 //! One rod has radius `R` = 5 and length 200, the other radius `r` = 2 and length 300, together
 //! `pi 25 200 + pi 4 300`, 19477.874, less what the two share. Take `x` along the axes' common
@@ -35,7 +35,7 @@ fn joined(s: &mut Session, when: &str) {
 }
 
 /// Joins that SolidCraft 0.70.0 refused, in both orders, by how far the walls run into each
-/// other. Crossings at smaller angles are only partly helped, so none is here.
+/// other. Crossings under 5 degrees are as before, so no join of one is here.
 #[test]
 fn two_rods_crossing_a_hair_into_each_other_join() {
     for gap in [1.5e-5, 2e-5] {
@@ -48,6 +48,31 @@ fn two_rods_crossing_a_hair_into_each_other_join() {
             joined(&mut s, &format!("{order}, gap {gap}"));
         }
     }
+}
+
+/// A cut 0.70.0 builds: a rod of radius 1 and length `h` less one of radius 1 that crosses it at 0.7
+/// degrees, 0.00002 mm into it. By the bound above they share at most `4 (2e-5)^2 / sin 0.7`,
+/// 1.4e-7 mm^3, so the volume stays `pi h`, 78.26925.
+#[test]
+fn a_rod_cut_by_one_crossing_it_at_under_a_degree_still_builds() {
+    let h = 24.913876293997404;
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [0, 0, -8.636651663135511], "axis": [0, 0, 1], "radius": 1, "height": 13.565482527018299, "body_name": "A"}),
+    );
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [1.99998, -0.14190459564563196, -11.614471274168883], "axis": [0, 0.012217000835247169, 0.999925369660452],
+            "radius": 1, "height": h, "operation": "new_body", "body_name": "B"}),
+    );
+    run(&mut s, "solid.combine", json!({"target": "B", "tools": ["A"], "operation": "cut"}));
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["body_count"], 1, "{m}");
+    let got = m["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    assert!(m["bodies"][0]["closed"] == true && (got - PI * h).abs() < 1e-6, "{got} against {}: {m}", PI * h);
 }
 
 /// SolidCraft 0.69.0 saved `crossed-rods-join-refused-0.69.0.sc`: the rods of radius 5 and 2
