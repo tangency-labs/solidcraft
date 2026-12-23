@@ -775,6 +775,23 @@ pub fn calculate_uv_domain_from_uv_trim_curves_into(
 ///
 /// [`SolidError::NotFound`] for a dangling id; those of the loop traversal and the boxes.
 pub fn certified_uv_trim_domain(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Extent2d>> {
+    certified_uv_trim_domain_in_parts(k, b, f, 1)
+}
+
+/// [`certified_uv_trim_domain`] with each trim curve boxed in `parts` stretches of its interval,
+/// one after the other. The box of a stretch is that of its own control points, which lie closer to
+/// it the shorter it is: over a quarter of a circle they stand off by up to 0.41 of its radius, over
+/// a sixteenth of a turn by 0.02.
+///
+/// # Errors
+///
+/// Those of [`certified_uv_trim_domain`].
+pub fn certified_uv_trim_domain_in_parts(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    parts: u32,
+) -> Result<Option<Extent2d>> {
     let mut domain: Option<Extent2d> = None;
     for lu in upward_loopuses(b, f)? {
         for eu in eu1::loopuse_edgeuses(b, lu)? {
@@ -782,11 +799,20 @@ pub fn certified_uv_trim_domain(k: &Kernel, b: &Brep, f: FaceId) -> Result<Optio
             let Some(curve) = eu1::uv_trim_curve(b, eu)?.0 else {
                 return Ok(None);
             };
-            let Some(bx) = curve.certified_bounding_box(k, &curve.natural_interval())? else {
-                return Ok(None);
-            };
-            let bx = Extent2d::from_extent3d(&bx);
-            domain = Some(domain.map_or(bx, |d| d.union(&bx)));
+            let whole = curve.natural_interval();
+            for part in 0..parts {
+                let at = |i: u32| whole.evaluate(f64::from(i) / f64::from(parts));
+                let stretch = if parts == 1 {
+                    whole
+                } else {
+                    Extent1d::from_min_max(at(part), at(part + 1))
+                };
+                let Some(bx) = curve.certified_bounding_box(k, &stretch)? else {
+                    return Ok(None);
+                };
+                let bx = Extent2d::from_extent3d(&bx);
+                domain = Some(domain.map_or(bx, |d| d.union(&bx)));
+            }
         }
     }
     Ok(domain)

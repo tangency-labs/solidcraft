@@ -4911,6 +4911,24 @@ impl OffsetExecutive {
                         false,
                     )?
                     .domain;
+                // Not upstream (solidcraft#14423): that box holds the trims' control points, which
+                // stand off an arc that starts between the quarters of its circle, as one merged
+                // from parts of a turn does, by more than the extension of the plane it lies on.
+                let fits = |trims: &Extent2d| {
+                    trims.is_contained_by(&original_domain, crate::math::EFF_ZERO)
+                        || trims.is_contained_by(&extension_domain, crate::math::EFF_ZERO)
+                };
+                let closer = if fits(&trim_domain) {
+                    None
+                } else {
+                    crate::topology::face::p1::certified_uv_trim_domain_in_parts(
+                        kernel,
+                        &temporary,
+                        id,
+                        TRIM_STRETCHES,
+                    )?
+                };
+                let trim_domain = closer.filter(fits).unwrap_or(trim_domain);
                 let original_surface =
                     present(original_surface, OP_EXTENDED, OLD_SURFACE_NOT_KEPT)?;
                 let round_trims = if self.has_thread_reach()
@@ -6512,6 +6530,9 @@ enum ExtendedDomainChoice {
     Original,
     Extension,
 }
+
+/// The stretches each trim is boxed in where the box of its control points is not in its surface.
+const TRIM_STRETCHES: u32 = 16;
 
 fn choose_extended_domain(
     trim: &Extent2d,
