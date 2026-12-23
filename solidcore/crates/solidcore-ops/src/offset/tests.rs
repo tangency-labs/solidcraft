@@ -108,6 +108,7 @@ fn a_bored_ring_shells_where_its_bore_runs_out_through_the_cavitys_roof() {
 /// the wall's loops to another. Refused before, though the same disc in two halves was built. The
 /// volume is the shorter disc's less the part of each hole below the new top.
 #[test]
+#[allow(clippy::disallowed_methods)] // the volumes' integral, not ops geometry
 fn a_disc_top_moves_into_holes_right_through_its_side() {
     all_fixes();
     // the volume of a hole of radius `r` along y at (x, z) = (`at`, 5) below `top`, by Simpson over
