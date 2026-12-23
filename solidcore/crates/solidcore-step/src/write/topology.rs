@@ -11,6 +11,7 @@
 //! uses it twice) carrying the PCURVEs of its uses where representable, in the STEP
 //! surface's parameters. For an oblique circle on a sphere held on its rational form, the
 //! supplementary angular pcurve is a bounded cubic approximation of the exact 3D master.
+//! In a STEP product its error is at most half the body's stated distance uncertainty.
 //!
 //! Parameters: every record curve keeps its parameter in STEP (a line's runs from its start to
 //! its end as the record's does), except an ellipse with `radii[0] < radii[1]`, which is turned a
@@ -537,7 +538,7 @@ impl SphericalArc {
     }
 }
 
-fn spherical_trim(b: &Brep, edge: &Edge, face: &Face) -> R<Option<Curve>> {
+fn spherical_trim(b: &Brep, edge: &Edge, face: &Face, uncertainty: Option<f64>) -> R<Option<Curve>> {
     let (BSurface::Sphere { .. }, BCurve::Circle { frame: circle, .. }) = (&face.surface, &edge.curve) else {
         return Ok(None);
     };
@@ -559,13 +560,26 @@ fn spherical_trim(b: &Brep, edge: &Edge, face: &Face) -> R<Option<Curve>> {
     } else {
         end
     };
-    spherical_pcurve(edge, face, [start, stop], b.tolerance).map(|c| pcurve(&c, Map::IDENTITY)).transpose()
+    let trim = match uncertainty {
+        Some(mm) => fit_spherical_pcurve(edge, face, [start, stop], mm / 2.0),
+        None => spherical_pcurve(edge, face, [start, stop], b.tolerance),
+    };
+    trim.map(|c| pcurve(&c, Map::IDENTITY)).transpose()
 }
 
 /// An optional angular trim on a sphere, shared with CADIR. The interval
 /// is the one written on the analytic circle, increasing in radians.
 /// Omit meridian seams, polar singularities and fits outside tolerance.
-pub fn spherical_pcurve(edge: &Edge, face: &Face, [start, stop]: [f64; 2], tolerance: f64) -> Option<Curve2> {
+/// Without a STEP representation context (including CADIR), retain the
+/// stricter limit from the record, the edge and the kernel minimum.
+pub fn spherical_pcurve(edge: &Edge, face: &Face, interval: [f64; 2], tolerance: f64) -> Option<Curve2> {
+    if !tolerance.is_finite() {
+        return None;
+    }
+    fit_spherical_pcurve(edge, face, interval, tolerance.min(edge.tolerance).min(crate::topology::MIN_TOLERANCE))
+}
+
+fn fit_spherical_pcurve(edge: &Edge, face: &Face, [start, stop]: [f64; 2], tolerance: f64) -> Option<Curve2> {
     if !(tolerance.is_finite() && edge.tolerance.is_finite() && start.is_finite() && start < stop && stop - start <= TAU + gamma(8) * TAU) {
         return None;
     }
@@ -599,7 +613,7 @@ pub fn spherical_pcurve(edge: &Edge, face: &Face, [start, stop]: [f64; 2], toler
     // transforms, angle evaluation and conversion to Bezier controls.
     let gap = norm(sub(offset, scale(normal, axial))) + (radius - r).abs();
     let rounding = gamma(128) * (norm(frame.origin) + norm(circle.origin) + r + cr);
-    let budget = tolerance.min(edge.tolerance).min(crate::topology::MIN_TOLERANCE) - gap;
+    let budget = tolerance - gap;
     if !(cr > rounding && r > rounding && budget > rounding) {
         return None;
     }
@@ -745,7 +759,7 @@ pub fn brep(g: &mut GeomWriter<'_>, b: &Brep, name: &str) -> R<Written> {
 /// As [`brep`], but keep the parameter surface of faces whose analytic label the target
 /// format cannot express. Do this after analytic recognition, before orienting any trims.
 pub fn brep_with_forms(g: &mut GeomWriter<'_>, b: &Brep, name: &str, use_form: fn(&BSurface) -> bool) -> R<Written> {
-    named_brep(g, b, name, use_form, &|_| String::new(), &|_| false)
+    named_brep(g, b, name, None, use_form, &|_| String::new(), &|_| false)
 }
 
 /// Write the supplied name on each record face used by a STEP shell, and as an EDGE_CURVE each
@@ -754,16 +768,18 @@ pub(super) fn brep_with_face_names(
     g: &mut GeomWriter<'_>,
     b: &Brep,
     name: &str,
+    uncertainty: f64,
     face_name: &dyn Fn(usize) -> String,
     keep_edge: &dyn Fn(usize) -> bool,
 ) -> R<Written> {
-    named_brep(g, b, name, |_| false, face_name, keep_edge)
+    named_brep(g, b, name, Some(uncertainty), |_| false, face_name, keep_edge)
 }
 
 fn named_brep(
     g: &mut GeomWriter<'_>,
     b: &Brep,
     name: &str,
+    uncertainty: Option<f64>,
     use_form: fn(&BSurface) -> bool,
     face_name: &dyn Fn(usize) -> String,
     keep_edge: &dyn Fn(usize) -> bool,
@@ -777,6 +793,7 @@ fn named_brep(
     let b = record.as_ref();
     let layout = layout(b)?;
     let mut w = BrepWriter {
+        uncertainty,
         face_name,
         keep_edge,
         met: met_vertices(b),
@@ -855,6 +872,8 @@ fn met_vertices(b: &Brep) -> Vec<u32> {
 }
 
 struct BrepWriter<'g, 'w, 'b> {
+    /// This body's representation context, which can be finer than the assembly's.
+    uncertainty: Option<f64>,
     face_name: &'b dyn Fn(usize) -> String,
     /// Whether something in the file refers to a record edge, which is then always written.
     keep_edge: &'b dyn Fn(usize) -> bool,
@@ -964,7 +983,7 @@ impl BrepWriter<'_, '_, '_> {
         for u in &edge.uses {
             let face = face_of(b, u.face)?;
             if face.nurbs.is_some() && !as_form(face, b.tolerance) {
-                if let Some(trim) = spherical_trim(b, edge, face)? {
+                if let Some(trim) = spherical_trim(b, edge, face, self.uncertainty)? {
                     pcurves.push((u.face, trim));
                 }
                 continue;

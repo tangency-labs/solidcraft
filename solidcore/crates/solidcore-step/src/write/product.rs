@@ -432,7 +432,8 @@ fn products_naming(
         let mut product_vertices = Vec::new();
         for (bi, b) in p.bodies.iter().enumerate() {
             let before = w.non_finite();
-            let written = topology::brep_with_face_names(&mut GeomWriter::new(&mut w), b.record, &b.name, &|fi| face_name(pi, bi, fi), &|e| {
+            let own = accuracy(b.record);
+            let written = topology::brep_with_face_names(&mut GeomWriter::new(&mut w), b.record, &b.name, own, &|fi| face_name(pi, bi, fi), &|e| {
                 keep_edge(pi, bi, e)
             })
             .map_err(|reason| ExportError::Body { name: b.name.clone(), reason })?;
@@ -461,7 +462,6 @@ fn products_naming(
             product_faces.push(written.faces);
             product_edges.push(written.edges);
             product_vertices.push(written.vertices);
-            let own = accuracy(b.record);
             let body_ctx = if own < uncertainty {
                 match finer.iter().find(|(bits, _)| *bits == own.to_bits()) {
                     Some(&(_, c)) => c,
