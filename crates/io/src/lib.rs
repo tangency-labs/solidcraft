@@ -3326,11 +3326,25 @@ pub fn read_stl(bytes: &[u8]) -> Result<Vec<[[f32; 3]; 3]>> {
     // with "solid" too); ASCII when the text has facets.
     let count = bytes.get(80..84).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
     let binary_size = count.is_some_and(|n| bytes.len() == 84 + n.saturating_mul(50));
+    // A text file saved as UTF-16 (Notepad's "Unicode", a PowerShell redirect) starts with its byte
+    // order mark: read it as the text it is.
+    if !binary_size && (bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF])) {
+        let big = bytes.starts_with(&[0xFE, 0xFF]);
+        let units = bytes[2..].as_chunks::<2>().0.iter().map(|c| if big { u16::from_be_bytes(*c) } else { u16::from_le_bytes(*c) });
+        let text: String = char::decode_utf16(units).map(|c| c.unwrap_or('\u{FFFD}')).collect();
+        // Only text that says it is an STL: a binary header may start with the same two bytes, and
+        // spell `solid` after them.
+        if text.trim_start().get(..5).is_some_and(|word| word.eq_ignore_ascii_case("solid")) && has_facet_line(text.as_bytes()) {
+            return read_stl(text.as_bytes());
+        }
+    }
     // A text file saved as "UTF-8 with BOM" (Windows Notepad) starts with the byte order mark,
     // which is not whitespace (#33776). The binary test above reads the file as it is.
     let text = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     let head = String::from_utf8_lossy(text.get(..text.len().min(512)).unwrap_or_default()).to_string();
-    let ascii = !binary_size && head.trim_start().starts_with("solid") && String::from_utf8_lossy(text).contains("facet");
+    // Keywords are lower case in the format and some writers use capitals (`SOLID`, `FACET NORMAL`).
+    // A line that starts with `facet` is what makes it text: a binary header may say `solid facet`.
+    let ascii = !binary_size && head.trim_start().get(..5).is_some_and(|word| word.eq_ignore_ascii_case("solid")) && has_facet_line(text);
     let mut tris = Vec::new();
     let ok = |v: &[f32; 3]| v.iter().all(|x| x.is_finite() && x.abs() < 1e9);
     if ascii {
@@ -3338,7 +3352,7 @@ pub fn read_stl(bytes: &[u8]) -> Result<Vec<[[f32; 3]; 3]>> {
         let mut cur: Vec<[f32; 3]> = Vec::new();
         for l in s.lines() {
             let mut it = l.split_whitespace();
-            match it.next() {
+            match it.next().map(stl_keyword) {
                 Some("vertex") => {
                     let v: Vec<f32> = it.filter_map(|x| x.parse().ok()).collect();
                     if let [x, y, z] = v[..] {
@@ -3362,7 +3376,12 @@ pub fn read_stl(bytes: &[u8]) -> Result<Vec<[[f32; 3]; 3]>> {
         }
         return Ok(tris);
     }
-    let n = count.ok_or_else(|| IoError::Invalid("short STL".into()))?;
+    let n = count.ok_or_else(|| {
+        IoError::Invalid(format!(
+            "the file is {} byte(s), too short for an STL: a binary STL has an 84 byte header, and an ASCII one starts with `solid` and holds `facet` lines",
+            bytes.len()
+        ))
+    })?;
     // A wrong count in the header (some writers leave 0): use the triangles that are there.
     let room = bytes.len().saturating_sub(84) / 50;
     let n = if n == 0 || n > room { room } else { n };
@@ -3384,6 +3403,19 @@ pub fn read_stl(bytes: &[u8]) -> Result<Vec<[[f32; 3]; 3]>> {
         }
     }
     Ok(tris)
+}
+
+/// Whether some line of `text` starts with the word `facet`, in any case.
+fn has_facet_line(text: &[u8]) -> bool {
+    text.split(|b| matches!(b, b'\n' | b'\r')).any(|line| {
+        let line = line.trim_ascii_start();
+        line.get(..5).is_some_and(|word| word.eq_ignore_ascii_case(b"facet")) && line.get(5).is_none_or(u8::is_ascii_whitespace)
+    })
+}
+
+/// An ASCII STL's keyword in the lower case the format writes it, whatever case the file uses.
+fn stl_keyword(word: &str) -> &str {
+    ["vertex", "endfacet"].into_iter().find(|keyword| word.eq_ignore_ascii_case(keyword)).unwrap_or(word)
 }
 
 /// Most triangles we read from one STL file.
@@ -3720,6 +3752,62 @@ mod tests {
         for b in [&b""[..], b"solid", &[0u8; 83], &[0xff; 200], &cube_stl(&[], b"x", Some(u32::MAX), [0.0; 3])[..]] {
             let r = std::panic::catch_unwind(|| read_stl(b).map(|t| t.len()));
             assert!(r.is_ok());
+        }
+    }
+
+    /// An ASCII STL is read whatever case its keywords are in and whether it is saved as UTF-8 or
+    /// as UTF-16 (with its byte order mark), and a file too short to be an STL says how long it is.
+    #[test]
+    fn ascii_stl_in_capitals_or_utf16_is_read() {
+        let facet =
+            |a: &str, b: &str, c: &str| format!("facet normal 0 0 1\n outer loop\n  vertex {a}\n  vertex {b}\n  vertex {c}\n endloop\nendfacet\n");
+        let lower = format!("solid t\n{}{}endsolid t\n", facet("0 0 0", "1 0 0", "0 1 0"), facet("0 0 1", "1 0 1", "0 1 1"));
+        let want = read_stl(lower.as_bytes()).unwrap();
+        assert_eq!(want.len(), 2);
+        // Capitals, and a mixture of the two.
+        assert_eq!(read_stl(lower.to_uppercase().as_bytes()).unwrap(), want);
+        assert_eq!(read_stl(lower.replace("vertex", "Vertex").replace("solid", "Solid").as_bytes()).unwrap(), want);
+        // UTF-16 in both byte orders, as Notepad and PowerShell write it.
+        let little: Vec<u8> = [0xFEFF_u16].into_iter().chain(lower.encode_utf16()).flat_map(u16::to_le_bytes).collect();
+        let big: Vec<u8> = [0xFEFF_u16].into_iter().chain(lower.encode_utf16()).flat_map(u16::to_be_bytes).collect();
+        assert_eq!(read_stl(&little).unwrap(), want);
+        assert_eq!(read_stl(&big).unwrap(), want);
+        // Through the import, with the volume of the cube it is.
+        let mut cube = String::from("SOLID cube\n");
+        for t in read_stl(&cube_stl(&[], b"x", None, [0.0; 3])).unwrap() {
+            let v = |k: usize| format!("{} {} {}", t[k][0], t[k][1], t[k][2]);
+            cube += &facet(&v(0), &v(1), &v(2)).to_uppercase();
+        }
+        assert!((mesh_volume(cube.as_bytes()) - 1000.0).abs() < 1e-6);
+        // A binary file whose header starts with `SOLID`, or with the bytes of a byte order mark, is still binary.
+        for header in [&b"SOLID exported by something"[..], b"\xFF\xFEbinary header"] {
+            for count in [None, Some(0)] {
+                assert!((mesh_volume(&cube_stl(&[], header, count, [0.0; 3])) - 1000.0).abs() < 1e-6);
+            }
+        }
+        // So is one whose header says `solid facet` or starts with a byte order mark and spells `solid`, with a count
+        // of 0: only a line that starts with `facet` makes a file text.
+        let triangle = |header: &[u8]| {
+            let mut file = header.to_vec();
+            file.resize(80, 0);
+            file.extend([0; 4 + 12]);
+            for v in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+                file.extend(v.iter().flat_map(|x| x.to_le_bytes()));
+            }
+            file.extend([0; 2]);
+            file
+        };
+        let utf16_solid: Vec<u8> = [0xFEFF_u16].into_iter().chain("solid".encode_utf16()).flat_map(u16::to_le_bytes).collect();
+        for header in [&utf16_solid[..], b"SOLID facet normals", b"solid facet normals"] {
+            assert_eq!(read_stl(&triangle(header)).unwrap().len(), 1, "{header:?}");
+            assert!((mesh_volume(&cube_stl(&[], header, Some(0), [0.0; 3])) - 1000.0).abs() < 1e-6, "{header:?}");
+        }
+        // The text of a file too short to be an STL says its length.
+        for (bytes, length) in
+            [(&b""[..], "0 byte(s)"), (&b"solid"[..], "5 byte(s)"), (&b"solid x\nendsolid x\n"[..], "19 byte(s)"), (&utf16_solid[..], "12 byte(s)")]
+        {
+            let error = read_stl(bytes).unwrap_err().to_string();
+            assert!(error.contains(length) && error.contains("too short for an STL"), "{error}");
         }
     }
 
