@@ -1520,7 +1520,7 @@ fn bends_the_other_way<O: ClassObject + Copy>(
         s.evaluate_normal(k, Point2::new(uv.x, uv.y), Side::Right, Side::Right)
     };
     // the edge: its points, and at each the faces' normals and the signed sine between them
-    let mut points = Vec::with_capacity(BEND_SAMPLES);
+    let mut points = Vec::new();
     for i in 0..BEND_SAMPLES {
         points.push(edgeuse_normalized_evaluate(
             k,
@@ -1539,7 +1539,7 @@ fn bends_the_other_way<O: ClassObject + Copy>(
         );
         (*b - *a).unitize().ok()
     };
-    let mut edge = Vec::with_capacity(BEND_SAMPLES);
+    let mut edge = Vec::new();
     for (i, &point) in points.iter().enumerate() {
         let mut normals = [Vec3::ZERO; 2];
         for (normal, eu) in normals.iter_mut().zip(uses) {
