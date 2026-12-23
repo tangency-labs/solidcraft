@@ -13867,3 +13867,43 @@ fn parts_of_an_older_design_are_taken_from_the_queue() {
         assert!(taken.iter().all(|item| !queue.pending_contains(*item)), "every part published was taken from the queue");
     });
 }
+
+/// Two free curves and the sets listing them: a trimmed line with no name of its own, in a
+/// set named "Guides", and a line named "Spine" that two sets list. The set also lists a point.
+const FREE_CURVES: &str = "#101=CARTESIAN_POINT('',(0.,0.,0.));\n\
+     #102=DIRECTION('',(1.,0.,0.));\n\
+     #103=VECTOR('',#102,1.);\n\
+     #104=LINE('',#101,#103);\n\
+     #105=TRIMMED_CURVE('',#104,(PARAMETER_VALUE(0.)),(PARAMETER_VALUE(10.)),.T.,.PARAMETER.);\n\
+     #106=LINE('Spine',#101,#103);\n\
+     #107=GEOMETRIC_CURVE_SET('Guides',(#101,#105,#106));\n\
+     #108=GEOMETRIC_SET('',(#106));\n\
+     #109=SHAPE_REPRESENTATION('',(#107,#108),$);\n";
+
+#[test]
+fn a_file_of_free_curves_alone_is_refused_saying_so() {
+    // Two curves by hand: #105 (its basis #104 is not listed itself) and #106, listed twice and
+    // counted once. #101 is a point.
+    let text = format!("{HEAD}{FREE_CURVES}{TAIL}");
+    let error = step_import(&text).expect_err("nothing to build").to_string();
+    assert!(error.contains("STEP import: no bodies (the file holds only free curves"), "{error}");
+    assert!(error.contains("2 free curve(s) (\"Guides\", \"Spine\")"), "{error}");
+}
+
+#[test]
+fn free_curves_beside_a_solid_are_warned_of_and_an_edges_curve_is_not_counted() {
+    let ball = seam_sphere_step(Vec3::ZERO, 2.0, Vec3::Z, Vec3::X, 0.0, false, std::f64::consts::PI);
+    // #13 is the circle the ball's one edge lies on: listed in a set, it is still the edge's.
+    let edges_only = "#110=GEOMETRIC_CURVE_SET('Seam',(#13));\n#111=SHAPE_REPRESENTATION('',(#110),$);\n";
+    let plain = step_import(&ball.replace(TAIL, &format!("{edges_only}{TAIL}"))).unwrap();
+    assert!(!plain.warnings.iter().any(|w| w.contains("free curve")), "{:?}", plain.warnings);
+
+    let imp = step_import(&ball.replace(TAIL, &format!("{edges_only}{FREE_CURVES}{TAIL}"))).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    // 4/3 pi 2^3
+    let volume = measure(&imp.bodies[0].body).unwrap().volume;
+    assert!(rel(volume, 32.0 * std::f64::consts::PI / 3.0) < 1e-6, "volume {volume}");
+    let said: Vec<&String> = imp.warnings.iter().filter(|w| w.contains("free curve")).collect();
+    assert_eq!(said.len(), 1, "{:?}", imp.warnings);
+    assert!(said[0].starts_with("2 free curve(s) (\"Guides\", \"Spine\") not imported"), "{said:?}");
+}
