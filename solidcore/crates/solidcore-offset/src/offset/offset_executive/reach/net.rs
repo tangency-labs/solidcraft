@@ -1814,12 +1814,16 @@ fn solve_line_root(
             None => return Ok(None),
         },
     };
-    let mut root = newton(start, &at, &inverse_of_columns3)?;
-    // Newton stops where its steps no longer shrink, which from a start carried from a distant
-    // piece can be where the line does not meet the net at all: no root, and no start to carry on
-    if let (Some(y), true) = (root, carried.is_some()) {
+    // Newton stops where its steps no longer shrink, which from a start far from any crossing can
+    // be where the line does not meet the net at all: no root
+    let meets = |y: [f64; 3]| -> Result<bool> {
         let off = at(y)?.map(|([x, y, z], _)| Vec3::new(x, y, z).length());
-        if !off.is_some_and(|off| off <= net.tolerance) {
+        Ok(off.is_some_and(|off| off <= net.tolerance))
+    };
+    let mut root = newton(start, &at, &inverse_of_columns3)?;
+    // (a start carried from a distant piece that leads nowhere is no start to carry on either)
+    if let (Some(y), true) = (root, carried.is_some()) {
+        if !meets(y)? {
             root = None;
         }
     }
@@ -1846,7 +1850,7 @@ fn solve_line_root(
                         newton([a, b, (p - mx0).dot(mu)], &at, &inverse_of_columns3)?
                     {
                         let [_, _, tau_n] = near;
-                        if tau_n.abs() < tau_r.abs() {
+                        if tau_n.abs() < tau_r.abs() && meets(near)? {
                             root = Some(near);
                         }
                     }
