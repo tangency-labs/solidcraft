@@ -1359,12 +1359,17 @@ pub(super) fn check_count(s: &Session, e: &str, cmd: &str, what: &str) -> Result
 
 /// Transform of `consumer` relative to the lowest common ancestor of `consumer` and the profile
 /// sketch's component at authoring time, when the two components differ and `consumer` is not an
-/// ancestor of the sketch's component. Stored on `Feature::profile_frame` so later moves or joints
+/// ancestor of the sketch's component. For a Boundary Fill, the first tool or plane of another
+/// component takes the sketch's part; `st` is the model the feature starts from. Stored on `Feature::profile_frame` so later moves or joints
 /// on `consumer` carry the built body rigidly with it while moves of the sketch's own component
 /// still propagate.
-pub(super) fn cross_component_profile_frame_for(s: &Session, consumer: u64, kind: &FeatureKind) -> Option<solidcraft_doc::Mat> {
-    let sketch = kind.constructor_profile_sketch()?;
-    let owner = s.doc.feature(sketch)?.component;
+pub(super) fn cross_component_profile_frame_for(
+    s: &Session,
+    consumer: u64,
+    kind: &FeatureKind,
+    st: &solidcraft_doc::ModelState,
+) -> Option<solidcraft_doc::Mat> {
+    let owner = solidcraft_doc::frame_source(&s.doc, st, consumer, kind)?.component;
     if owner == consumer {
         return None;
     }
@@ -1400,7 +1405,7 @@ pub(crate) fn active_ancestor_frame(s: &Session, placed: &solidcraft_doc::Docume
 }
 
 fn cross_component_profile_frame(s: &Session, kind: &FeatureKind) -> Option<solidcraft_doc::Mat> {
-    cross_component_profile_frame_for(s, s.active_component, kind)
+    cross_component_profile_frame_for(s, s.active_component, kind, &s.model.state())
 }
 
 pub(super) fn add_feature(s: &mut Session, p: &Value, kind: FeatureKind) -> Result<Value> {
@@ -1659,6 +1664,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         f.edge_names = names;
         f.face_names = face_names;
         f.plain_face_names = false;
+        f.piece_face_names = false;
         f.profile_frame = profile_frame;
     }
     s.doc_mut().name_feature_inputs(id);
@@ -3522,8 +3528,8 @@ pub(crate) fn edge_reach(size: f64) -> f64 {
 /// means is decided on the exact curves.
 pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks> {
     let a = p.get("edges").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`edges` must be a list"))?;
-    if a.is_empty() || a.len() > 1000 {
-        return Err(bad(cmd, "select 1…1000 edges"));
+    if a.is_empty() || a.len() > crate::schema::MAX_EDGE_PICKS {
+        return Err(bad(cmd, crate::schema::edge_count_message(a.len())));
     }
     let verb = match cmd {
         "solid.chamfer" => "chamfer",

@@ -5679,6 +5679,59 @@ fn circular_pattern_of_a_hole_and_its_chamfers_copies_all_of_them() {
     assert!((v - (v1 - 5.0 * hole)).abs() < 4e-7 * v1, "{v1} -> {v}, expected {}", v1 - 5.0 * hole);
 }
 
+/// The volume of a disc r 24, 10 high, with `n` notches r 5 round centres 25 out, cut from
+/// z 2 up, each top edge chamfered 1 mm: the disc, less the notches (`n` lenses of the two
+/// circles, 8 deep) and the chamfers. A chamfer takes 6 - ρ above the point ρ from its notch's
+/// axis, for 5 ≤ ρ < 6; where two chamfers overlap (on a tooth narrower than 2 mm) the nearer
+/// notch's takes more, so each notch's share is the ring 5 ≤ ρ < 6 inside the disc and on its
+/// side of the bisector with its neighbour, ±α(ρ) round the direction to the disc's centre:
+/// 25² + ρ² - 2·25·ρ·cos α ≤ 24² (the disc), and sin(α + π/n) ≤ 25·sin(π/n)/ρ (the bisector).
+fn chamfered_notch_ring_volume(n: f64) -> f64 {
+    let (big, small, apart) = (24.0_f64, 5.0_f64, 25.0_f64);
+    let lens = small * small * ((apart * apart + small * small - big * big) / (2.0 * apart * small)).det_acos()
+        + big * big * ((apart * apart + big * big - small * small) / (2.0 * apart * big)).det_acos()
+        - 0.5 * ((-apart + small + big) * (apart + small - big) * (apart - small + big) * (apart + small + big)).sqrt();
+    let half = PI / n;
+    let reach = |rho: f64| {
+        let disc = ((apart * apart - big * big + rho * rho) / (2.0 * apart * rho)).det_acos();
+        let s = apart * half.det_sin() / rho;
+        if s < 1.0 { disc.min(s.det_asin() - half) } else { disc }
+    };
+    // Simpson's rule over 5 ≤ ρ ≤ 6 (the integrand has one kink, where the bisector takes over)
+    let steps = 20_000;
+    let h = 1.0 / f64::from(steps);
+    let f = |rho: f64| (6.0 - rho) * rho * 2.0 * reach(rho);
+    let mut sum = f(5.0) + f(6.0);
+    for i in 1..steps {
+        sum += if i % 2 == 1 { 4.0 } else { 2.0 } * f(5.0 + f64::from(i) * h);
+    }
+    let chamfer = sum * h / 3.0;
+    PI * big * big * 10.0 - n * 8.0 * lens - n * chamfer
+}
+
+/// A circular pattern of 15 of a notch and its top edge's chamfer (14 built): the teeth between
+/// the notches narrow to 0.44 mm, under the 1 mm chamfer, so each chamfer runs past its
+/// neighbour's onto the rim. The last copy, between two chamfered notches, was refused
+/// ("the chamfer is larger than the faces beside its edges allow ... 0.564649 mm"), and before
+/// that the first copy's trim took the whole body ("would take off part of the body beyond its
+/// sheet"): the crease where the chamfer crosses the rim past the tooth was never cut.
+#[test]
+fn a_ring_of_chamfered_notches_builds_when_the_teeth_are_narrower_than_the_chamfer() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 24, "height": 10, "axis": "Z", "name": "disc"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [0, 25, 2], "radius": 5, "height": 9, "axis": "Z", "operation": "cut", "targets": ["Body1"], "name": "pocket"}),
+    );
+    run(&mut s, "solid.chamfer", json!({"edges": [[0, 20, 10]], "distance": 1, "name": "chamfer", "body": "Body1"}));
+    run(&mut s, "solid.pattern.circular", json!({"features": ["pocket", "chamfer"], "axis": "Z", "count": 15, "name": "pockets"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let expected = chamfered_notch_ring_volume(15.0);
+    let v = volume(&mut s);
+    assert!(rel(v, expected) < 1e-8, "{v}, expected {expected}");
+}
+
 /// The features are copied in timeline order, not in the order they were picked in: a chamfer
 /// picked before its hole used to find no edge ("no edge near ...").
 #[test]
@@ -13668,4 +13721,146 @@ fn invalid_component_pattern_reports_transform_reason() {
     assert!(warning.contains("no copy was placed:"), "{reply}");
     assert!(warning.contains(&format!("component pattern {id}:")), "{reply}");
     assert!(warning.contains("the pattern's extent must be greater than zero"), "{reply}");
+}
+
+/// A round side (r 20, 10 high) with 18 round pockets (r 2.5) cut through it 20° apart by a
+/// circular pattern whose count is a parameter; Offset Faces moves every strip of the side left
+/// between the pockets, and the top, 0.3 mm in: a cylinder r 19.7, 9.7 high, less the 18 pockets.
+/// With a count of 16 the strips round copies 16 and 17 are gone; the strips that are left should
+/// still be offset rather than the feature asking for the gone ones to be picked again.
+#[test]
+fn offset_faces_on_strips_between_pattern_copies_follow_a_lower_count() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "n", "expression": "18", "unit": "none"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 10, "body_name": "Ring"}));
+    let (c, sn) = (10f64.to_radians().det_cos(), 10f64.to_radians().det_sin());
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 2.5, "height": 12, "base": [20.0 * c, 20.0 * sn, -1], "operation": "cut", "targets": ["Ring"], "name": "Pocket"}),
+    );
+    run(&mut s, "solid.pattern.circular", json!({"features": ["Pocket"], "axis": "Z", "count": "n", "angle": "20 deg * (n - 1)", "name": "Pockets"}));
+    let mut faces: Vec<Value> = (0..18)
+        .map(|k| {
+            let a = (20.0 + 20.0 * f64::from(k)).to_radians();
+            json!([20.0 * a.det_cos(), 20.0 * a.det_sin(), 5])
+        })
+        .collect();
+    faces.push(json!([0, 0, 10]));
+    run(&mut s, "solid.offset_face", json!({"faces": faces, "distance": -0.3, "name": "Skin"}));
+    // The area a disk r 2.5 centred on the circle r 20 cuts from a disk of radius r about the axis.
+    let lens = |r: f64| {
+        let (p, d) = (2.5f64, 20.0f64);
+        p * p * ((d * d + p * p - r * r) / (2.0 * d * p)).det_acos() + r * r * ((d * d + r * r - p * p) / (2.0 * d * r)).det_acos()
+            - 0.5 * ((-d + p + r) * (d + p - r) * (d - p + r) * (d + p + r)).sqrt()
+    };
+    // Every strip and the top moved 0.3 mm in: a cylinder r 19.7, 9.7 high, less `count` pockets.
+    let skinned = |count: f64| 9.7 * (PI * 19.7 * 19.7 - count * lens(19.7));
+    assert!(rel(volume(&mut s), skinned(18.0)) < 1e-6, "{} mm³, expected {} mm³", volume(&mut s), skinned(18.0));
+    for count in [16, 12, 18] {
+        run(&mut s, "parameters.change", json!({"name": "n", "expression": count.to_string()}));
+        let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "count {count}: {errors:?}");
+        let want = skinned(f64::from(count));
+        assert!(rel(volume(&mut s), want) < 1e-6, "count {count}: {} mm³, expected {want} mm³", volume(&mut s));
+    }
+}
+
+/// As above, with one strip left out of Offset Faces: the list is not every piece of the side, so
+/// it keeps naming each strip, and a lower count still asks for the strips that are gone.
+#[test]
+fn offset_faces_on_some_strips_between_pattern_copies_still_ask_after_a_lower_count() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "n", "expression": "18", "unit": "none"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 10, "body_name": "Ring"}));
+    let (c, sn) = (10f64.to_radians().det_cos(), 10f64.to_radians().det_sin());
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 2.5, "height": 12, "base": [20.0 * c, 20.0 * sn, -1], "operation": "cut", "targets": ["Ring"], "name": "Pocket"}),
+    );
+    run(&mut s, "solid.pattern.circular", json!({"features": ["Pocket"], "axis": "Z", "count": "n", "angle": "20 deg * (n - 1)", "name": "Pockets"}));
+    let faces: Vec<Value> = (0..17)
+        .map(|k| {
+            let a = (20.0 + 20.0 * f64::from(k)).to_radians();
+            json!([20.0 * a.det_cos(), 20.0 * a.det_sin(), 5])
+        })
+        .collect();
+    run(&mut s, "solid.offset_face", json!({"faces": faces, "distance": -0.3, "name": "Skin"}));
+    run(&mut s, "parameters.change", json!({"name": "n", "expression": "16"}));
+    let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.iter().any(|e| e.contains("Skin") && e.contains("no longer exists as it was picked")), "{errors:?}");
+}
+
+/// The ring of the tests above: r 20, 10 high, with `count` (parameter `n`) pockets r 2.5 cut
+/// through its side 20° apart, the first at 10°.
+fn ring_of_pockets(s: &mut Session, count: u32) {
+    run(s, "parameters.add", json!({"name": "n", "expression": count.to_string(), "unit": "none"}));
+    run(s, "solid.cylinder", json!({"radius": 20, "height": 10, "body_name": "Ring", "name": "RingF"}));
+    let (c, sn) = (10f64.to_radians().det_cos(), 10f64.to_radians().det_sin());
+    run(s, "solid.cylinder", json!({"radius": 2.5, "height": 12, "base": [20.0 * c, 20.0 * sn, -1], "operation": "cut", "name": "Pocket"}));
+    run(s, "solid.pattern.circular", json!({"features": ["Pocket"], "axis": "Z", "count": "n", "angle": "20 deg * (n - 1)", "name": "Pockets"}));
+}
+
+/// A point on each of the first `strips` strips between the pockets of a ring centred at x =
+/// `centre`, then one on its top.
+fn offset_picks(centre: f64, strips: u32) -> Vec<Value> {
+    let mut faces: Vec<Value> = (0..strips)
+        .map(|k| {
+            let a = (20.0 + 20.0 * f64::from(k)).to_radians();
+            json!([centre + 20.0 * a.det_cos(), 20.0 * a.det_sin(), 5])
+        })
+        .collect();
+    faces.push(json!([centre, 0, 10]));
+    faces
+}
+
+/// A ring r 20, `h` high, cut by `count` pockets r 2.5 centred on the circle r 20, with its side
+/// moved in to radius `r` (`h` = 10 and `r` = 20 when nothing is offset).
+fn ring_volume(r: f64, h: f64, count: u32) -> f64 {
+    let (p, d) = (2.5f64, 20.0f64);
+    let lens = p * p * ((d * d + p * p - r * r) / (2.0 * d * p)).det_acos() + r * r * ((d * d + r * r - p * p) / (2.0 * d * r)).det_acos()
+        - 0.5 * ((-d + p + r) * (d + p - r) * (d - p + r) * (d + p + r)).sqrt();
+    h * (PI * r * r - f64::from(count) * lens)
+}
+
+/// A pattern and a mirror of the ring with its pockets and its Offset Faces on every strip: when the
+/// count grows from 16 to 18, each copy offsets the two new strips too, as the ring does.
+#[test]
+fn copies_of_offset_faces_on_every_strip_follow_a_higher_count() {
+    for mirror in [false, true] {
+        let mut s = Session::default();
+        ring_of_pockets(&mut s, 16);
+        run(&mut s, "solid.offset_face", json!({"faces": offset_picks(0.0, 16), "distance": -2, "name": "Skin"}));
+        let features = json!(["RingF", "Pocket", "Pockets", "Skin"]);
+        if mirror {
+            run(&mut s, "solid.mirror", json!({"features": features, "plane": {"origin": [25, 0, 0], "normal": [1, 0, 0]}, "name": "Twin"}));
+        } else {
+            run(&mut s, "solid.pattern.rectangular", json!({"features": features, "dir1": [1, 0, 0], "count1": 2, "spacing1": 50, "name": "Copies"}));
+        }
+        for count in [16, 18] {
+            run(&mut s, "parameters.change", json!({"name": "n", "expression": count.to_string()}));
+            let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+            assert!(errors.is_empty(), "mirror {mirror}, count {count}: {errors:?}");
+            let want = 2.0 * ring_volume(18.0, 8.0, count);
+            assert!(rel(volume(&mut s), want) < 1e-6, "mirror {mirror}, count {count}: {} mm³, expected {want} mm³", volume(&mut s));
+        }
+    }
+}
+
+/// Offset Faces on every strip of a ring's copy (a body pattern): the copy's strips are named with
+/// the copy's instance, and the pick still follows a lower count.
+#[test]
+fn offset_faces_on_every_strip_of_a_copied_ring_follow_a_lower_count() {
+    let mut s = Session::default();
+    ring_of_pockets(&mut s, 18);
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Ring"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 50, "name": "Copies"}));
+    run(&mut s, "solid.offset_face", json!({"faces": offset_picks(50.0, 18), "distance": -2, "name": "Skin"}));
+    for count in [18, 16] {
+        run(&mut s, "parameters.change", json!({"name": "n", "expression": count.to_string()}));
+        let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "count {count}: {errors:?}");
+        let want = ring_volume(20.0, 10.0, count) + ring_volume(18.0, 8.0, count);
+        assert!(rel(volume(&mut s), want) < 1e-6, "count {count}: {} mm³, expected {want} mm³", volume(&mut s));
+    }
 }
