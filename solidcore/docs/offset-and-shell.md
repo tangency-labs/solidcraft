@@ -954,6 +954,16 @@ edge's other end. Such a face can be a bottom round of radius r ≤ t. It collap
 offset. The one face behind it has, and the side's inset is mated with that one across the
 round (`support_beyond`). Where no single face is found behind it, the shell is refused.
 
+**A collapsed round whole round an axis.** A cup's bottom round of radius r ≤ t has
+no inset, and the insets of the side and the bottom are mated across it, rail to rail.
+Each rail is a circle, cut where a seam ends on it: the round's own seam cuts both, and the
+side's seam cuts only the side's rail. They cut it at one place until the side's seam is
+turned clear of a notch. Then one rail has two arcs and the other one, so no arc
+has one opposite. `pair_ring_rounds` (`p2.rs`) cuts both rails at the same angles and
+pairs their arcs, as it is done for a chamfer's band (`band_pairs`). It does so for a round
+tangent to two planes, cylinders, cones or spheres about one axis
+(`eliminated_strip::ring_round`).
+
 **A collapsed rim on a collapsing round.** A section of a cap's rim can run
 along a round that also disappears in the inset. The ordinary collapse mating
 then finds no surviving face opposite the cap along that section's rails.
