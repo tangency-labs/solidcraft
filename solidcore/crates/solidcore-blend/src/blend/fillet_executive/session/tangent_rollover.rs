@@ -372,7 +372,8 @@ impl FilletSession<'_> {
                         self.objects.rolled_ends_unbuilt.push((id, limit));
                     }
                 }
-                rails_wholly_past(k, on, solver, inputs, onto_edge_only, &mut tangency)?
+                let alone = lone || apart != Apart::No;
+                rails_wholly_past(k, on, solver, inputs, onto_edge_only, alone, &mut tangency)?
             };
             for (rail, rollover) in rollovers.into_iter().enumerate() {
                 if let Some(rollover) = rollover {
@@ -1283,7 +1284,9 @@ fn rolled_end_unbuilt(
     }
     // a side so placed whose rail lies past its face all along the edge
     let saved = solver.base().clone();
-    let off = probe(sides_wholly_off(k, target, solver, inputs, false, tangency));
+    let off = probe(sides_wholly_off(
+        k, target, solver, inputs, false, false, tangency,
+    ));
     *solver.base_mut() = saved.clone();
     let Some(Some(sides)) = off? else {
         return Ok(None);
@@ -1309,7 +1312,9 @@ fn rolled_end_unbuilt(
             chamfer: inputs.chamfer,
             seam_split: inputs.seam_split,
         };
-        let off = probe(sides_wholly_off(k, target, solver, &trial, false, tangency));
+        let off = probe(sides_wholly_off(
+            k, target, solver, &trial, false, false, tangency,
+        ));
         *solver.base_mut() = saved.clone();
         let rolls = matches!(off?, Some(Some(ref s)) if s.wholly_off.get(rail) == Some(&true));
         if rolls {
@@ -1338,7 +1343,7 @@ const LIMIT_BISECTIONS: usize = 40;
 /// over, the ball rolled on both faces beyond together must be carried too, or neither side
 /// rolls. The ball is solved only while a side with a tangent edge may still roll over (none
 /// where neither face has one), a probe that fails finds no rollover ([`probe`]), and the solver
-/// is as before after.
+/// is as before after. `alone` as in [`sides_wholly_off`].
 ///
 /// # Errors
 /// [`SolidError::Unported`] and a cancellation from the probes; those of restoring the solver
@@ -1349,6 +1354,7 @@ fn rails_wholly_past(
     solver: &mut SolverObject,
     inputs: &Inputs,
     onto_edge_only: bool,
+    alone: bool,
     tangency: &mut Tangency,
 ) -> Result<[Option<Rollover>; 2]> {
     let none = [None, None];
@@ -1360,6 +1366,7 @@ fn rails_wholly_past(
         solver,
         inputs,
         onto_edge_only,
+        alone,
         tangency,
     ));
     *solver.base_mut() = saved;
@@ -1524,7 +1531,8 @@ fn sharp_far_edge(k: &Kernel, target: &Brep, inputs: &Inputs) -> Result<bool> {
 
 /// [`rails_wholly_past`]'s first probe: each side's candidates, and whether its contact lies
 /// off its face at every section; `None` where no side with a candidate has it so (or the edge
-/// has no curve, or a section is not found or is not the ball there, [`is_ball_at`]).
+/// has no curve, or a section is not found or is not the ball there, [`is_ball_at`]). `alone`:
+/// the round is the blend's only one, or meets no other ([`FilletSession::round_apart`]).
 ///
 /// # Errors
 /// Those of the section solves, the classifications and the topology queries.
@@ -1534,6 +1542,7 @@ fn sides_wholly_off(
     solver: &mut SolverObject,
     inputs: &Inputs,
     onto_edge_only: bool,
+    alone: bool,
     tangency: &mut Tangency,
 ) -> Result<Option<Sides>> {
     let Some(curve) = edge::evaluation_curve(target, inputs.edge)? else {
@@ -1696,7 +1705,21 @@ fn sides_wholly_off(
         else {
             return Ok(None);
         };
-        let past = read_past(solver, inputs, onto)?;
+        let mut past = read_past(solver, inputs, onto)?;
+        // a side of a round that meets no other (`alone`) that may roll over a smooth edge,
+        // on a plane, cone, sphere or torus: its contact is read on that surface past its box,
+        // exactly ([`extends_as_itself`]). A ball larger than a boss is high touches the
+        // boss's wall above the wall's end; held to the box, no section there is the ball
+        // and nothing is proposed. A round of a chain keeps the box (#26014, [`contact_at`])
+        if alone {
+            for (rail, (past, found)) in past.iter_mut().zip(&candidates).enumerate() {
+                if found.iter().any(|r| !r.onto_edge) {
+                    if let Some(s) = solver.base().surface(rail)? {
+                        *past = *past || extends_as_itself(s.surface.base_surface());
+                    }
+                }
+            }
+        }
         if !is_ball_at(k, on, solver, &inputs.offsets, past, &curve, t, &section)? {
             return Ok(None);
         }
@@ -4078,7 +4101,7 @@ mod tests {
             .edges()
             .ids()
             .find(|&e| {
-                crate::topology::edge::evaluation_curve(&b, e)
+                edge::evaluation_curve(&b, e)
                     .unwrap()
                     .and_then(|curve| {
                         crate::blend::fillet_executive::session::fit_size::circle_of(&curve)
@@ -4114,7 +4137,7 @@ mod tests {
         let uv_box = [domain.min.x, domain.max.x, domain.min.y, domain.max.y];
         let proved = |d: f64| offset_proved_on_meridian(&k, surface, nurb, d, uv_box).unwrap();
         assert!(proved(0.3) && proved(-0.3));
-        assert!(proved(0.6) != proved(-0.6));
+        assert_ne!(proved(0.6), proved(-0.6));
     }
 
     /// A non-finite offset, control point or knot is not proved (the enclosures' folds would
