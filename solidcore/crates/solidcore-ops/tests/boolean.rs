@@ -18481,6 +18481,33 @@ fn rib_side_slab_joins(slab: &[u8]) {
     );
 }
 
+/// tangency-labs/solidcraft#17597: Press Pull -1 mm (a cut) on the flat strip of the same part at
+/// (79.137, -180.450, 20.089), 3 mm wide between rounds that leave it smoothly on every side,
+/// its slab as SolidCraft hands it to the cut. The curve of the torus round at one end with the
+/// slab's top runs beside their common edge, whose vertex stands 3.4e-3 off the slab; the round's
+/// curve with the slab's side wall ends at that vertex 2.8e-4 short of the slab's corner. Dropped
+/// as a copy of the edge, the first curve left the second's end unrelated to the corner, and the
+/// cut was refused ("a merged vertex needs tolerance 0.0138"). The cut is one closed solid, the
+/// part less the slab.
+#[test]
+fn a_slab_cut_out_of_a_strip_between_rounds_is_cut_out_of_the_part() {
+    all_fixes();
+    let part = smb_gz(include_bytes!("data/issue_17597_ribbed_part.smb.gz"));
+    let slab = smb_gz(include_bytes!("data/issue_17597_strip_slab.smb.gz"));
+    let (vp, vs) = (volume(&part), volume(&slab));
+    // the strip's 165.30 mm² by 1 mm
+    assert!((vs - 165.3).abs() < 0.05, "{vs}");
+    // (a band of the edges' largest tolerance along the strip, 2.0e-3, over the slab's surface)
+    let band = slab.area(1e-8).unwrap() * 2e-3;
+    let cut = boolean(part, slab, BooleanOp::Subtract).unwrap().unwrap();
+    assert_eq!(cut.solid_count().unwrap(), 1);
+    let v = volume(&cut);
+    assert!(
+        (v - (vp - vs)).abs() <= band,
+        "{v} vs {vp} - {vs} within {band}"
+    );
+}
+
 /// A block joined on the side of a box, its foot inside the box's face: the rule that drops a
 /// second copy of an edge beside a coincident pair's copy on an edge of the other face
 /// (`coincident_copy_run`, "Tangent along E") does not act, as the foot lies on no edge of that

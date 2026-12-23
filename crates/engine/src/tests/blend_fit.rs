@@ -179,9 +179,8 @@ fn a_fast_g2_round_keeps_its_faces_names_as_its_radius_changes() {
         let faces = run(s, "model.faces", json!({"body": "Part"}));
         faces["faces"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_owned()).collect()
     };
-    let errors = |s: &Session| -> Vec<(String, String)> {
-        s.model.results.iter().filter_map(|x| x.error.clone().map(|e| (x.name.clone(), e))).collect()
-    };
+    let errors =
+        |s: &Session| -> Vec<(String, String)> { s.model.results.iter().filter_map(|x| x.error.clone().map(|e| (x.name.clone(), e))).collect() };
     solidcraft_kernel::rigor::following_designs(|| {
         for certify in [false, true] {
             let (mut threaded, _) = boss(certify);

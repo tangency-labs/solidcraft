@@ -472,6 +472,12 @@ whole chain is dropped from the pair, on both faces, when:
   the pair's copy of E runs along, are ends the coincident pair places there (as for a run);
 - no other interval of the intersection ends on E strictly inside the chain's stretch of E,
   where the drop would leave it with nothing to meet;
+- every other interval that ends where the chain does on F (at the same vertex of E, or at the
+  same point of E) is read by the other body at the chain's end there. Where one is read
+  elsewhere, such as the curve of F with T's side wall ending inside T's edge a little short of
+  the corner the chain ends at, the chain's end is what makes E's vertex and that corner one
+  vertex, and without it the merge would place the vertex a second time beside the corner (test
+  `boolean.rs` `a_slab_cut_out_of_a_strip_between_rounds_is_cut_out_of_the_part`);
 - every detour is certified tangent: the strip of F between the detour and E's trim between
   its two ends lies within the intersection tolerance of T's surface (a plane or a cone),
   by the certificate of a curve over a strip of a curved face within the tolerance of a
@@ -492,8 +498,8 @@ falls on that lies within the tolerance of T everywhere. F leaving T between E a
 by more than the tolerance fails the enclosure, and the curve is kept. A curved coincident pair is covered where `same_analytic_surface`
 proves B and T one cone or cylinder (the strip is enclosed against a cone); spheres and tori
 are not (the enclosure takes planes and cones only). F must be a B-spline face or a procedural
-blend whose net's bound is proved (`net_of`; not one built with "Certify geometry" off,
-whose bound is a sampled estimate); an analytic F meets a plane or a cone in a curve
+blend whose net's bound is proved (`detour_faces` asks for the proof; a blend built with
+"Certify geometry" off has a net too, but its bound is a sampled estimate); an analytic F meets a plane or a cone in a curve
 computed from the two definitions, which does not stray, and any other F is intersected as
 before. A detour from one vertex of E to the other, with no end classified to E itself, is
 not covered: the certificate names E from such an end, so that chain is refused as before. A curve that never leaves E's band and that T reads on its edges all along is the run

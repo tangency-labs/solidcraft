@@ -67,6 +67,10 @@
 //! - no interval of it is vertex/edge/vertex on T;
 //! - no other interval of the intersection ends on E strictly inside the chain's stretch of
 //!   E (between its outer ends): that end would be left with nothing to meet;
+//! - every other interval of the intersection that ends where the chain does on F (at the same
+//!   vertex of E, or on E at the chain's outer parameter) is read by the other body at the
+//!   chain's end there, the same vertex or edge ([`outer_end_read_elsewhere`]). Where one is
+//!   not, the chain's end is what ties that curve's end to the copy's (below);
 //! - a coincident pair (B, T) as above (B the other face of E, the same sides) has a curve
 //!   that is E whole on B, whatever it is on T (the copy of E it imprints);
 //! - B and T are one surface over E's box: one plane by [`same_surface`]'s plane test (every
@@ -94,11 +98,25 @@
 //! the enclosure, and the curve is kept. Curved pairs are covered where B
 //! and T are one cone or cylinder (the enclosure takes planes and cones); spheres and tori
 //! are not, nor an F whose net is not certified (only B-spline faces and procedural blends
-//! have one, and only with a proved bound: not one built with "Certify geometry" off; an
+//! have one, and the rule takes it only with a proved bound ([`detour_faces`] asks for the
+//! proof, not [`net_of`](super::curved_strip::net_of), which the older strip rule reads with a
+//! stated bound too): not one built with "Certify geometry" off; an
 //! analytic F meets T in a curve from the two definitions, which does not stray). Nor is a
 //! detour whose two ends are both at E's vertices, none classified to E itself: the
 //! certificate names E from such an end, so that chain is refused and the curve kept. A curve that stays in E's band throughout and that T reads on its edges all along
 //! is left to the run rule above.
+//!
+//! **A chain whose end another curve needs.** A vertex V of an imported edge can stand well off
+//! the curves that end there (2.8e-2 its tolerance, 3.4e-3 its distance from T, on a torus round
+//! beside a flat strip pressed inwards). The curve of (F, T) then runs from V to a corner of T
+//! at E's end, as the copy does, while the curve of F with T's neighbour, the wall along the
+//! copy, ends at V too but is read on T's edge 2.8e-4 short of that corner. The chain's end is
+//! the first to say that V is the corner, and the wall's end joins it. With the chain dropped
+//! the wall's end is met first and V is placed inside T's edge, a second point beside the
+//! corner, which the copy's end at the corner cannot join without a tolerance that reaches past
+//! it ("a merged vertex needs tolerance 0.0138"). The chain itself is the copy (its middle
+//! 3.3e-4 from E, within E's 2.0e-3), so its closeness is not what decides this: the drop is
+//! refused because its end is one the other curves still need.
 //!
 //! | Rust | Upstream |
 //! |------|----------|
@@ -597,18 +615,84 @@ fn other_end_on_stretch<O: ClassObject>(
     Ok(false)
 }
 
+/// How the bodies read an end of an interval: `on_f` on the body of the chain's face, `on_t` on
+/// the other.
+type EndPair<'a, O> = (&'a PointClassification<O>, &'a PointClassification<O>);
+
+/// Whether `end` lies, on F's body, where the chain's outer end `outer` does: at the same vertex,
+/// or on E (`ends`) at the same parameter.
+fn same_place_on_edge<O: ClassObject>(
+    g: &impl ClassGeometry<O>,
+    ends: EdgeEnds<'_>,
+    end: &PointClassification<O>,
+    outer: &PointClassification<O>,
+) -> bool {
+    let class = outer.point_class();
+    if end.point_class() != class
+        || !end_on_edge(g, ends, class, end.object())
+        || !end_on_edge(g, ends, class, outer.object())
+    {
+        return false;
+    }
+    match (class, end.object(), outer.object()) {
+        (PointClassType::Vertex, Some(x), Some(y)) => {
+            vertex_of(g, ends.0, x) == vertex_of(g, ends.0, y)
+        }
+        // (a parameter that is not a number is read as the chain's: the drop is then refused
+        // unless T reads both ends alike)
+        _ => end.t_param() == outer.t_param() || end.t_param().is_nan(),
+    }
+}
+
+/// Whether another interval of the intersection than the chain's own (`own`: pair, curve, side
+/// and the chain's first and last index) ends on F's body where the chain's outer end does
+/// ([`same_place_on_edge`]), but is read by the other body elsewhere: another class or another
+/// object than the chain's end. The two ends are one point of E and two places of the other
+/// body; the chain's end is what ties them, so the chain is not a mere copy there.
+fn outer_end_read_elsewhere<O: ClassObject>(
+    g: &impl ClassGeometry<O>,
+    all: &[FacePairIntersection<O>],
+    own: (usize, usize, usize, [usize; 2]),
+    ends: EdgeEnds<'_>,
+    outer: [EndPair<'_, O>; 2],
+) -> Result<bool> {
+    let (pi, ci, side, [first, last]) = own;
+    for (pj, (_, _, _, fi, _)) in all.iter().enumerate() {
+        for (cj, (c1, c2)) in fi.cc1.iter().zip(&fi.cc2).enumerate() {
+            let (on_f, on_t) = if side == 0 { (c1, c2) } else { (c2, c1) };
+            for l in 0..on_f.size().min(on_t.size()) {
+                if (pj, cj) == (pi, ci) && first <= l && l <= last {
+                    continue;
+                }
+                let (x, y) = (on_f.at(l)?, on_t.at(l)?);
+                for (end, end_t) in [(&x.start, &y.start), (&x.end, &y.end)] {
+                    for (chain_end, chain_t) in outer {
+                        if same_place_on_edge(g, ends, end, chain_end)
+                            && (end_t.point_class() != chain_t.point_class()
+                                || end_t.object() != chain_t.object())
+                        {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Whether the intervals `chain` (from the first to the last, consecutive in the curve's
 /// classifications) of a pair's curve `own` (pair, curve, side), `run_cc` on face `f` and
 /// `t_cc` on face `t`, are one copy of an edge E of `f` that a coincident pair copies onto
 /// `t`, though some of them leave E's band over a strip of `f` tangent to `t`, or T reads them
 /// inside `t` (module docs,
 /// "Tangent along E"): none is vertex/edge/vertex on T; no other interval ends on E inside
-/// the chain's stretch; a coincident pair (B, T) with B the other face of E copies E whole,
-/// B and T are one surface over E's box (one plane, or
-/// [`Surface::same_analytic_surface`]), and every end of the chain's intervals that T reads
-/// on a vertex of T or on an edge of T the copy does not run along is an end that pair
-/// places on T ([`CoincidentSide::keeps_ends`]); and every detour's strip is certified by
-/// [`detour_within`].
+/// the chain's stretch, and none that ends where the chain does is read elsewhere on the other
+/// body ([`outer_end_read_elsewhere`]); a coincident pair (B, T) with B the other face of E
+/// copies E whole, B and T are one surface over E's box (one plane, or
+/// [`Surface::same_analytic_surface`]), and every end of the chain's intervals that T reads on a
+/// vertex of T or on an edge of T the copy does not run along is an end that pair places on T
+/// ([`CoincidentSide::keeps_ends`]); and every detour's strip is certified by [`detour_within`].
 #[allow(clippy::too_many_arguments)]
 fn tangent_chain_copied<O: ClassObject + SolutionObject + Ord>(
     k: &Kernel,
@@ -699,6 +783,14 @@ fn tangent_chain_copied<O: ClassObject + SolutionObject + Ord>(
         ends,
         [e0.min(e1), e0.max(e1)],
     )? {
+        return Ok(false);
+    }
+    // nor is an outer end of the chain what ties another curve's end on E to the copy's
+    let outer = [
+        (&run_cc.at(first)?.start, &t_cc.at(first)?.start),
+        (&run_cc.at(last)?.end, &t_cc.at(last)?.end),
+    ];
+    if outer_end_read_elsewhere(g, all, (pi, ci, side, chain), ends, outer)? {
         return Ok(false);
     }
     // every detour's strip certified (A's net and B's equation looked up once for the
