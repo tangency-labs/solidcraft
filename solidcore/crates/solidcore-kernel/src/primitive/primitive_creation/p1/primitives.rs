@@ -1759,21 +1759,26 @@ impl PrimitiveCreation {
                         // Keep the underlying plane's natural UV patch wider than 2 * tol so
                         // `assert_valid` does not reject a narrow wall in `(tol, 2 * tol]` as
                         // having coincident opposite iso-boundaries; trim the face to `[0, u_max]`.
-                        let (scale_x, u_max) = if tol > 0.0 && len > 0.0 && len <= 2.0 * tol {
-                            let sx = 10.0 * tol;
-                            (sx, len / sx)
-                        } else {
-                            (len, 1.0)
+                        // The same along the sweep (#37262), trimmed to `[0, v_max]`.
+                        let patch = |size: f64| {
+                            if tol > 0.0 && size > 0.0 && size <= 2.0 * tol {
+                                let scale = 10.0 * tol;
+                                (scale, size / scale)
+                            } else {
+                                (size, 1.0)
+                            }
                         };
+                        let (scale_x, u_max) = patch(len);
+                        let (scale_y, v_max) = patch(distance);
                         Some((
                             Surface::from(Plane::new(
                                 ends.start,
                                 tangent,
                                 sweep_dir,
-                                Vec2::new(scale_x, distance),
+                                Vec2::new(scale_x, scale_y),
                                 &Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
                             )),
-                            Extent2d::from_bounds(0.0, 0.0, u_max, 1.0),
+                            Extent2d::from_bounds(0.0, 0.0, u_max, v_max),
                         ))
                     } else if oblique_line_wall(
                         k,

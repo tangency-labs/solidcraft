@@ -6604,6 +6604,25 @@ fn an_extrusion_shorter_than_the_tolerance_is_refused_and_a_longer_one_keeps_its
     }
 }
 
+/// #37262: a wall of a straight side between one and two tolerances high had its plane patch's
+/// opposite boundaries within the tolerance, which the validity check refuses. The patch is now
+/// larger than the wall, as it already was for a side that short along the profile.
+#[test]
+fn an_extrusion_just_over_the_tolerance_passes_the_check() {
+    rig_fixes();
+    for (name, profile, sides_and_caps) in thin_profiles() {
+        if !["square", "triangle"].contains(&name) {
+            continue;
+        }
+        for distance in [1.1e-5, 1.5e-5, 2e-5] {
+            let b = extrude(&profile, Z, distance, 0.0, DraftCorner::Tangent, true).unwrap();
+            assert_eq!(faces(&b), sides_and_caps, "{name}, {distance} mm");
+            let check = b.check(CheckLevel::All).unwrap();
+            assert_eq!(check.failures, 0, "{name}, {distance} mm: {}", check.text);
+        }
+    }
+}
+
 /// #37262: a drafted circle shorter than the tolerance came back as its two discs too.
 #[test]
 fn a_drafted_circle_shorter_than_the_tolerance_is_refused() {
