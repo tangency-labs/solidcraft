@@ -1,1 +1,0 @@
-exchange: where two surfaces cross at less than 30 degrees and their traced crossing curve leaves the true one by more than the tolerance, its spans get their arcs' lengths (tangency-labs/solidcore#3781)
