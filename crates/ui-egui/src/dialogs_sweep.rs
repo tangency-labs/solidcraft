@@ -114,8 +114,8 @@ const RAIL_LABELS: &[&str] = &[
 pub const SWEEP_RAIL_TIP: &str = "ui.sweep_rail_tip";
 /// What a Loft's rail rows say on hover, as a message id: they pick its centerline too.
 pub const LOFT_RAIL_TIP: &str = "ui.loft_rail_tip";
-/// What a Surface Loft's rail rows say on hover, as a message id: with rails it takes fewer kinds
-/// of section and end than a Loft.
+/// What a Surface Loft's rail rows say on hover, as a message id: with rails or a centerline it
+/// takes fewer kinds of section and end than a Loft.
 pub const SURFACE_LOFT_RAIL_TIP: &str = "ui.surface_loft_rail_tip";
 
 /// The input that picks rail `k`'s curves (from 0), in order along the rail; optional. `tip` is
