@@ -23,6 +23,9 @@
 //! extended by growing its trim within the surface instead, as the kernel's
 //! [`extend_trim`] makes it: the edge moved outward by the distance, its neighbours carried
 //! along their tangents to meet it, its holes kept; every continuation is the plane itself.
+//! With the extension's sides square to the edge ([`extend_sheet_square`], one plane face
+//! only), the kernel's [`extend_trim_square`] keeps the neighbours and adds a straight side
+//! from each end of the edge instead.
 //!
 //! A curved face that is its surface's whole box, the edge all of one side of it, grows its
 //! surface past that side by one extension parameter, solved so the distance is met at the
@@ -64,7 +67,7 @@ use solidcore::topology::brep::sheet::{merged_faces, one_surface, sheet_of, shee
 use solidcore::topology::brep::side_extend::extended_side;
 use solidcore::topology::brep::trim_extend::corner::corner_distances;
 use solidcore::topology::brep::trim_extend::curved::extend_trim_on_surface;
-use solidcore::topology::brep::trim_extend::extend_trim;
+use solidcore::topology::brep::trim_extend::{extend_trim, extend_trim_square};
 use solidcore::topology::face::{p1 as face_p1, p2 as face_p2, p4 as face_p4};
 use solidcore::topology::{Brep, EdgeId, FaceId};
 use solidcore::{EntityRef, SolidError};
@@ -72,6 +75,7 @@ use solidcore_convert::brep::Order;
 
 use crate::body::{copy_attributes, finish, upward, Body, Expect};
 use crate::error::status;
+use crate::history::{recorded_into, History, Made};
 use crate::session::{read_body, with_body};
 use crate::{Error, Result};
 
@@ -470,6 +474,55 @@ fn plain(b: Brep) -> (Brep, Option<ExtendNote>) {
     (b, None)
 }
 
+/// The sheet `sheet`, one face on a plane, continued `distance` past record edge `edge` (on its
+/// face's outer loop) with the extension's sides square to the edge, as the kernel's
+/// [`extend_trim_square`] makes it: the edge moved `distance` outward within the plane, the
+/// edges next to it kept as they are, and a straight side added from each of its ends along the
+/// edge's in-plane normal there to the moved edge. A new sheet and its history over `sheet`
+/// (the face modified, each old edge kept or moved, the two sides new); `sheet` unchanged.
+/// [`extend_sheet`] lengthens the neighbours instead.
+///
+/// # Errors
+/// - [`Error::Argument`]: a distance not finite and positive, an edge past the record's list or
+///   not on the face's outer loop;
+/// - [`Error::Unsupported`] (with what): a sheet of no face or of several, a face not on a
+///   plane (sides square to the edge across a curved surface are not built yet), the trim
+///   refused ([`extend_trim_square`]: an outer loop of two edges, a side that crosses or runs
+///   along the face's other edges at a reflex corner);
+/// - the kernel's errors.
+pub fn extend_sheet_square(
+    sheet: &Body,
+    order: &Order,
+    edge: usize,
+    distance: f64,
+) -> Result<(Body, History)> {
+    if !(distance.is_finite() && distance > 0.0) {
+        return Err(Error::Argument);
+    }
+    let picked = *order.edges.get(edge).ok_or(Error::Argument)?;
+    recorded_into(sheet, order, Made::Local { moved: &[0] }, || {
+        read_body("extend_sheet_square", sheet, |k, b| {
+            let faces = brep_p1::faces(b, None)?;
+            let f = match faces.as_slice() {
+                [] => return Ok(Err(Error::Unsupported("a sheet with no faces"))),
+                [f] => *f,
+                _ => {
+                    return Ok(Err(Error::Unsupported(
+                        "sides square to the edge on a sheet of several faces",
+                    )))
+                }
+            };
+            if !face_p2::surface(b, f)?.is_some_and(Surface::reaches_past_trims) {
+                return Ok(Err(Error::Unsupported(
+                    "sides square to the edge on a face that is not on a plane",
+                )));
+            }
+            square_trim_grown(k, b, f, picked, distance)
+        })
+        .and_then(|r| r.map(Body::new))
+    })
+}
+
 /// [`extend_sheet`] on a sheet of one face `f`, the distance met where `measure` says.
 fn one_face(
     k: &mut Kernel,
@@ -586,6 +639,32 @@ fn trim_grown(
                 "the moved edge or a corner's geodesic does not settle within a tenth of the body's tolerance",
             )))
         }
+        Err(e) => return Ok(Err(refused(e))),
+    };
+    let mut r = made.brep;
+    copy_attributes(b, EntityRef::Face(f), &mut r, EntityRef::Face(made.face))?;
+    for (from, to) in made.edges {
+        copy_attributes(b, EntityRef::Edge(from), &mut r, EntityRef::Edge(to))?;
+    }
+    finish(k, r, Expect::FACES)
+}
+
+/// [`extend_sheet_square`] on plane face `f` by its trim ([`extend_trim_square`]), the face's
+/// and the kept edges' attributes carried as [`trim_grown`] carries them.
+fn square_trim_grown(
+    k: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    picked: EdgeId,
+    distance: f64,
+) -> solidcore::Result<Result<Brep>> {
+    // the trim grows past an edge of its outer loop, not of a hole
+    if !face_p4::edges(b, f, None, true, None)?.contains(&picked) {
+        return Ok(Err(Error::Argument));
+    }
+    let made = match extend_trim_square(k, b, f, picked, distance) {
+        Ok(made) => made,
+        Err(e) if e.is_unported() || e.is_cancelled() => return Err(e),
         Err(e) => return Ok(Err(refused(e))),
     };
     let mut r = made.brep;
