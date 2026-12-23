@@ -421,3 +421,37 @@ fn a_hole_at_a_link_s_large_end_does_not_move_its_small_end() {
     assert!(rel(drilled_first.0, moved_first.0) < 1e-6 && drilled_first.1 == moved_first.1, "{drilled_first:?} {moved_first:?}");
     assert!((drilled_first.0 - 4734.703).abs() < 2e-3, "{drilled_first:?}");
 }
+
+/// A block with one upright edge rounded and a hole through that round: the side beside the round
+/// moved in takes the round along, or is refused, the block as it was. With the hole filled the
+/// round once stayed where it was and the side cut into it, with no message: 15195.910 mm³ for the first
+/// block moved by 1.382, where the block drawn at its new width, rounded and drilled the same way,
+/// has 15171.559.
+#[test]
+fn a_rounded_edge_with_a_hole_through_it_is_not_left_behind() {
+    let diagonal = std::f64::consts::FRAC_1_SQRT_2;
+    let blocks = [
+        ([28.898, 28.839, 19.519], 2.667, 1.553, [-184.015199, -184.074199, 9.7595], [diagonal, diagonal, 0.0], [-0.276, -0.553, -1.382]),
+        ([29.261, 31.954, 10.952], 2.905, 2.192, [-100.0, 29.7066, 5.476], [1.0, 0.0, 0.0], [-0.03, -0.06, -0.8]),
+    ];
+    let mut made = 0;
+    for ([x, y, z], round, bore, at, axis, moves) in blocks {
+        let block = |y: f64| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": x, "width": y, "height": z, "body_name": "A"}));
+            run(&mut s, "solid.fillet", json!({"edges": [[x, y, z / 2.0]], "radius": round}));
+            run(&mut s, "solid.cylinder", json!({"base": at, "axis": axis, "radius": bore, "height": 600, "operation": "cut", "targets": ["A"]}));
+            s
+        };
+        for d in moves {
+            let mut s = block(y);
+            let before = sheet(&mut s).0;
+            let out = s.execute("solid.offset_face", &json!({"faces": [[5, y, 0.9 * z]], "distance": d}));
+            let (now, want) = (sheet(&mut s).0, sheet(&mut block(y + d)).0);
+            let kept = if out.is_ok() { want } else { before };
+            assert!(rel(now, kept) < 1e-6, "{y} {d}: {now} against {kept}, {out:?}");
+            made += usize::from(out.is_ok());
+        }
+    }
+    assert!(made > 0, "no move is made");
+}

@@ -5458,7 +5458,9 @@ impl OffsetFacesExecutive {
             |b| self.move_past_plain_holes(k, b, faces, distance, tol),
             Result::is_ok,
         ) {
-            Err(e) if !e.is_unported_or_cancelled() => {
+            // (not where rounds are left behind: with its hole filled the moved face would cut into a
+            // round the lug's tip rule is not for)
+            Err(e) if !e.is_unported_or_cancelled() && self.trimmed != TrimmedRounds::Stay => {
                 self.past_through_holes(k, b, distance, tol, e)
             }
             r => r,
