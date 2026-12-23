@@ -752,11 +752,11 @@ mod tests {
                     if (got - exact).abs() > 1e-12 * exact + 6.0 * (a + l) * (a + l) * rounding {
                         wrong.push(format!("{what}: volume {got} against {exact}"));
                     }
-                    // The deep check's tests of single lines and surfaces, not of the solid,
-                    // still find fault with some under twice the tolerance long, and with the
-                    // plane of an unturned rectangle 30000 across at wider caps too (its two
-                    // domains are held to 1e-12).
-                    if top < 2e-5 || (scale > 1.0 && l > 0.0 && u == Vec3::X) {
+                    // The deep check still finds fault with two kinds of plane: a square cap
+                    // whose opposite sides are all but within the tolerance of each other
+                    // (partly coincident), and that of an unturned rectangle 30000 across at
+                    // wider caps too (its two domains are held to 1e-12).
+                    if top < 1.5e-5 || (scale > 1.0 && l > 0.0 && u == Vec3::X) {
                         continue;
                     }
                     let check = check_brep(&mut k, &mut body, CheckLevel::Level2).unwrap();
