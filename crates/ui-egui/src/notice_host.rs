@@ -132,14 +132,15 @@ pub(crate) fn report_status(app: &mut SolveApp) {
 }
 
 /// Place the described notices in the free rectangle supplied by the owning surface.
-pub(crate) fn paint(app: &mut SolveApp, ui: &egui::Ui, free: egui::Rect, only: Option<&str>) -> Vec<egui::Rect> {
+pub(crate) fn paint(app: &mut SolveApp, ui: &egui::Ui, free: egui::Rect, fallback: Option<egui::Rect>, only: Option<&str>) -> Vec<egui::Rect> {
     let mut shown = Vec::new();
     if let Some(module) = app.ui_runtime.placement(app, "notices", None) {
         let place = match crate::viewport::ToastPlace::current(ui.ctx()) {
             crate::viewport::ToastPlace::Corner => crate::ui_kit::toast::Place::Corner,
             crate::viewport::ToastPlace::Centre => crate::ui_kit::toast::Place::Centre,
         };
-        let (cards, clicked) = notices::stack(ui, free, place, &module, &app.ui_runtime.post(), only, |name| remaining(app, ui.ctx(), name));
+        let (cards, clicked) =
+            notices::stack(ui, free, fallback, place, &module, &app.ui_runtime.post(), only, |name| remaining(app, ui.ctx(), name));
         for card in cards {
             shown.push(card.toast.rect);
             record(app, ui.ctx(), card);
