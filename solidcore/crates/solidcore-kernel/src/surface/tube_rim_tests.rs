@@ -403,6 +403,15 @@ fn a_pair_that_is_not_plainly_a_rim_is_marched() {
             },
         ),
         (
+            "a tube from less than a nanometre before the rim",
+            Pair {
+                heights: [-1e-10, 5.0],
+                sweep: whole,
+                at: 75.0,
+                ..h
+            },
+        ),
+        (
             "a ring to a hair past the rim",
             Pair {
                 sweep: [0.0, 180.0 + 1e-3],

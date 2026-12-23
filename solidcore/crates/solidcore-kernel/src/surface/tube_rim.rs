@@ -159,8 +159,6 @@ pub(crate) fn rim_contact(
 ) -> Result<Option<SurfaceIntersection>> {
     /// How far below the tolerance the rounding is to be, and how far above it an arc's length.
     const CLEAR: f64 = 100.0;
-    /// How far below the tolerance an end that lies on the rim may be off it.
-    const ON: f64 = 1e4;
     /// The least opening of an arc that is no whole circle, degrees: twice what
     /// [`Ellipse::new_circle`] closes.
     const OPEN_DEG: f64 = 0.02;
@@ -210,7 +208,7 @@ pub(crate) fn rim_contact(
     // `z² / 2(R + r)` apart
     let beside = |end: f64| {
         let off = end.abs();
-        off > rim.rounding.max(tol / ON) && off < (2.0 * (rim.major + rim.minor) * tol).sqrt()
+        off > rim.rounding && off < (2.0 * (rim.major + rim.minor) * tol).sqrt()
     };
     let along_ring = |angle: f64| (angle - at).to_radians() * rim.major;
     if [heights.min() - height, heights.max() - height]
