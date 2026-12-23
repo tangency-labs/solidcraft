@@ -58,6 +58,8 @@ pub(super) struct LiveGeometryInsertion<'a> {
     pub(super) ti: &'a mut TopologyIntersector<FilletObject>,
     pub(super) intermediate: &'a mut Brep,
     pub(super) curves: &'a mut super::curves::InsertionCurves,
+    /// `SessionObjects::split_faces`.
+    pub(super) split_faces: &'a mut std::collections::BTreeMap<FaceId, FaceId>,
     pub(super) attributes: &'a mut AttributeStore,
     pub(super) records: &'a mut crate::topology::topology::NotifyRecords,
     pub(super) solvers: &'a [Option<SolverObject>],
@@ -187,7 +189,69 @@ impl LiveGeometryInsertion<'_> {
             &mut access,
             FilletObject::Attribute(marker.attribute()),
             FilletObject::Topology(FilletBody::Target, EntityRef::Face(face)),
-        )
+        )?;
+        let split_off = access.split_off_faces(marker.attribute(), face)?;
+        self.register_rolled_rounds(pseudo, target, face, &split_off)
+    }
+    /// Not upstream (solidcore-native, #36528): registers the rounds rolled onto a face
+    /// (`FilletSolver::rolled_faces`) with every piece of it, where a merged edge has just split
+    /// `split_off` off its piece `face`.
+    ///
+    /// The ball of such a round touches the face along the round's rail only, and the round
+    /// lies inside its balls, so the two surfaces have no intersection but the rail, which the
+    /// insertion merges. The insertion registers that with the one piece the rail's face handle
+    /// names after the split, and with the faces at the ends of the filleted edge. A face the
+    /// edge lies on has its other piece among those; a face rolled onto does not reach the edge,
+    /// so its other piece was left out. The global merge then intersected the round with it
+    /// again: a tangency, whose traced curve can stand off the rail by far more than the
+    /// tolerance, and split a scrap off beside the rail or left the body open.
+    fn register_rolled_rounds(
+        &mut self,
+        pseudo: &FilletBrep,
+        target: &mut Brep,
+        face: FaceId,
+        split_off: &[FaceId],
+    ) -> Result<()> {
+        // The faces of a surface/surface fillet's two base B-reps have ids of their own, and
+        // its solver rolls onto no other face.
+        if split_off.is_empty()
+            || self.second_base.is_some()
+            || self.base_label == FilletBody::SecondBase
+        {
+            return Ok(());
+        }
+        let whole = self.split_faces.get(&face).copied().unwrap_or(face);
+        for &piece in split_off {
+            self.split_faces.insert(piece, whole);
+        }
+        let mut rounds = Vec::new();
+        for solver in self.solvers.iter().flatten() {
+            // a chamfer is no ball's, and a ball on a sharp edge does not touch the face beyond
+            if !matches!(
+                solver,
+                SolverObject::ConstantRadius(_) | SolverObject::VariableRadius(_)
+            ) {
+                continue;
+            }
+            let base = solver.base();
+            if base
+                .rolled_faces
+                .iter()
+                .zip(&base.rolled_edges)
+                .any(|(onto, edge)| *onto == Some(whole) && edge.is_none())
+            {
+                rounds.extend_from_slice(&base.fillet_geoms);
+            }
+        }
+        for round in rounds {
+            let Some(InsertionSurface::Face(surface)) = self.surface_binding(pseudo, round)? else {
+                continue;
+            };
+            for &piece in std::iter::once(&face).chain(split_off) {
+                self.register_bound_intersection(target, piece, Some(&surface))?;
+            }
+        }
+        Ok(())
     }
     pub(super) fn register_bound_intersection(
         &mut self,
@@ -553,6 +617,7 @@ impl LiveInsertionAccess<'_, '_> {
             ti: &mut executive.intersector,
             intermediate,
             curves: &mut self.objects.insertion_curves,
+            split_faces: &mut self.objects.split_faces,
             attributes: &mut self.objects.attributes,
             records: &mut self.objects.notification_records,
             solvers: &self.objects.solvers,

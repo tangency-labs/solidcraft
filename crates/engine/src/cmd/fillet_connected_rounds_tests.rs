@@ -1924,3 +1924,34 @@ fn a_g2_round_at_two_close_bosses_saved_by_0_69_0_reopens_as_saved_and_takes_ano
         is(&mut opened, radius, want);
     }
 }
+
+/// `rim-rounds-past-a-side-boss-0.69.0.sc` was saved by SolidCraft 0.69.0: a 20 x 20 mm cylinder with
+/// a side boss whose foot is rounded 4 mm, both of the cylinder's rims rounded 3.9 mm (#36528).
+/// 0.69.0 left scraps of the boss's round beside the rims' rounds, each under 0.002 mm² and lying
+/// within 0.005 mm of the round that now covers it, so the body rebuilt without them keeps its
+/// volume within 0.0001 mm³ for them, and within 0.01 mm³ with the refitted edges. The rims then
+/// take 3.5 mm and 3.7 mm, which 0.69.0 refused: a larger round takes more, so each volume lies
+/// between those of its neighbours.
+#[test]
+fn rim_rounds_past_a_side_boss_saved_by_0_69_0_rebuild_and_take_the_refused_sizes() {
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": fixture("rim-rounds-past-a-side-boss-0.69.0.sc")}));
+    let sound = |s: &mut Session, when: &str| {
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{when}: {:?}", s.model.results);
+        let measured = run(s, "inspect.measure", json!({}));
+        assert!(measured["body_count"] == 1 && measured["bodies"][0]["closed"] == true, "{when}: {measured}");
+        measured["total"]["volume_mm3"].as_f64().unwrap()
+    };
+    let saved = sound(&mut opened, "shown as saved");
+    opened.settle_recheck(true);
+    let rebuilt = sound(&mut opened, "rebuilt");
+    assert!((rebuilt - saved).abs() < 1e-2, "{rebuilt}, saved {saved}");
+    let rounds = opened.doc.features.last().map(|f| f.id).unwrap();
+    let mut larger = rebuilt;
+    for radius in ["3.7 mm", "3.5 mm", "3 mm"] {
+        run(&mut opened, "timeline.edit", json!({"feature": rounds, "set": {"radius": radius}}));
+        let volume = sound(&mut opened, radius);
+        assert!(volume > larger, "{radius}: {volume}, the larger round {larger}");
+        larger = volume;
+    }
+}

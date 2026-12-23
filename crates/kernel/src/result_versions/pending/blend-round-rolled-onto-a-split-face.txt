@@ -1,0 +1,1 @@
+blend: a round rolled onto the face beyond a tangent edge is not intersected again with the piece of that face its contact line cuts off, which left scraps beside the round (#36528)

@@ -1116,6 +1116,127 @@ fn a_rim_round_partly_on_the_top_rolls_onto_the_foot_round_partway() {
     }
 }
 
+/// A cylinder of radius 10 from z = 0 to 20 with a side boss of radius 5.8 about the line x = 0,
+/// z = 10, out to y = -20, and the boss's foot rounded 4 (SolidCraft #36528). The foot round's
+/// ball rolls outside both cylinders, so its centre runs along [`side_boss_spine`], and the foot
+/// round is the tube of radius 4 about that curve.
+fn cylinder_and_side_boss() -> Body {
+    use solidcore_ops::affine::{rotation, translation};
+    let boss = make_cylinder([0.0; 3], 5.8, 20.0).unwrap();
+    // +Z turned to -Y
+    boss.transform(&rotation([0.0; 3], [1.0, 0.0, 0.0], PI / 2.0).unwrap())
+        .unwrap();
+    boss.transform(&translation([0.0, 0.0, 10.0]).unwrap())
+        .unwrap();
+    let post = make_cylinder([0.0; 3], 10.0, 20.0).unwrap();
+    let b = boolean(post, boss, BooleanOp::Union).unwrap().unwrap();
+    let foot = edge_near(&b, [5.8, -(100.0_f64 - 5.8 * 5.8).sqrt(), 10.0]);
+    blend(&b, Blend::Round, &[foot], &[4.0], &[], Corners::Filled).unwrap();
+    b
+}
+
+/// The foot round's centres on [`cylinder_and_side_boss`], by the angle `t` about the boss: 10 + 4
+/// from the post's axis and 5.8 + 4 from the boss's.
+fn side_boss_spine(t: f64) -> [f64; 3] {
+    let x = 9.8 * det::cos(t);
+    [x, -(196.0 - x * x).sqrt(), 10.0 + 9.8 * det::sin(t)]
+}
+
+/// How far `p` is from the foot round of [`cylinder_and_side_boss`], and from the height 20 - `r`
+/// the centre of the ball of radius `r` touching the foot round at `p`: on the line from the
+/// spine's nearest point through `p`, 4 + `r` from the spine.
+fn off_foot_round_and_ball_height(p: [f64; 3], r: f64) -> (f64, f64) {
+    let distance = |t: f64| {
+        let s = side_boss_spine(t);
+        (det::powi(p[0] - s[0], 2) + det::powi(p[1] - s[1], 2) + det::powi(p[2] - s[2], 2)).sqrt()
+    };
+    let step = PI / 360.0;
+    let nearest = (0..720)
+        .map(|i| f64::from(i) * step)
+        .min_by(|a, b| distance(*a).total_cmp(&distance(*b)))
+        .unwrap();
+    let (mut from, mut to) = (nearest - step, nearest + step);
+    for _ in 0..60 {
+        let (a, b) = (from + (to - from) / 3.0, to - (to - from) / 3.0);
+        if distance(a) < distance(b) {
+            to = b;
+        } else {
+            from = a;
+        }
+    }
+    let t = (from + to) / 2.0;
+    let s = side_boss_spine(t);
+    let centre = s[2] + (p[2] - s[2]) * (4.0 + r) / 4.0;
+    ((distance(t) - 4.0).abs(), (centre - (20.0 - r)).abs())
+}
+
+/// SolidCraft #36528: both rims of [`cylinder_and_side_boss`] rounded `r`. The ball's centre stays
+/// at z = 20 - r (and at z = r for the lower rim, its mirror image in z = 10). It rolls on the post
+/// until its contact there, at that height, reaches the foot round's edge on the post: the spine's
+/// point at that height drawn in to the post, 10 / 14 of the way out, so at z = 20 - r
+///
+///   x = 10 / 14 sqrt(9.8^2 - (10 - r)^2),  y = -10 / 14 sqrt(196 - 9.8^2 + (10 - r)^2).
+///
+/// Between the two crossings it rolls on the foot round. At x = 0 the spine is at (0, -14, 19.8),
+/// so the centre is at y = -14 + sqrt((4 + r)^2 - (r - 0.2)^2) and the contact r / (4 + r) of the
+/// way from it to the spine (r 3: centre y -7.5844, contact (0, -10.3339, 18.2)).
+///
+/// The rounds meet the foot round along that contact line only. The merge also intersected them
+/// with the piece of the foot round the line cuts off, a tangency, and took a second curve up to
+/// 0.005 beside the line: at 3.5 the body was left open, at 3.7 it did not sew, and at 3 and 3.9 a
+/// scrap face lay between the two curves. So every vertex on the foot round above the crossings
+/// must be the contact of a ball of the round.
+#[test]
+fn rim_rounds_past_a_side_boss_meet_its_foot_round_along_the_ball_s_contact_only() {
+    fixes();
+    for r in [3.0_f64, 3.5, 3.7, 3.9] {
+        let b = cylinder_and_side_boss();
+        let rims = [
+            edge_at(&b, [-8.0, -6.0, 20.0]),
+            edge_at(&b, [-8.0, -6.0, 0.0]),
+        ];
+        blend(&b, Blend::Round, &rims, &[r, r], &[], Corners::Filled)
+            .unwrap_or_else(|err| panic!("r {r}: {err:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "r {r}: {report}");
+        let rise = 10.0 - r;
+        let x = 10.0 / 14.0 * (9.8 * 9.8 - rise * rise).sqrt();
+        let y = -10.0 / 14.0 * (196.0 - 9.8 * 9.8 + rise * rise).sqrt();
+        let reach = 4.0 + r;
+        let centre = -14.0 + (reach * reach - det::powi(r - 0.2, 2)).sqrt();
+        let middle = [
+            0.0,
+            centre + r / reach * (-14.0 - centre),
+            20.0 - r + r / reach * (r - 0.2),
+        ];
+        for lower in [false, true] {
+            let at = |p: [f64; 3]| [p[0], p[1], if lower { 20.0 - p[2] } else { p[2] }];
+            for side in [-x, x] {
+                let crossing = at([side, y, 20.0 - r]);
+                let off = nearest_vertex(&b, crossing);
+                assert!(off < 1e-4, "r {r}: no vertex at {crossing:?} ({off})");
+            }
+            edge_near(&b, at(middle));
+        }
+        let (_, brep) = common::kernel_copy(&b);
+        for &v in brep.vertex_list() {
+            let p = solidcore::topology::vertex::point(&brep, v).unwrap();
+            // the lower half mirrored onto the upper
+            let p = [p.x, p.y, 10.0 + (p.z - 10.0).abs()];
+            if p[1] > 0.0 || p[2] < 20.0 - r - 1e-6 || p[2] > 20.0 - 1e-6 {
+                continue;
+            }
+            let (off, height) = off_foot_round_and_ball_height(p, r);
+            if off < 1e-3 {
+                assert!(
+                    height < 2e-4,
+                    "r {r}: {p:?} is {height} off the contact line"
+                );
+            }
+        }
+    }
+}
+
 /// A real miss between the sections that propose the rollover (#15767 review): the foot round
 /// is cut by a slot 0.04 wide and 2 deep, from the top z = 5 up through the foot round, across
 /// x = -38.6 to -36.3 at y = `ys`, halfway between two of the 17 sections along x = -36 (0.105

@@ -485,6 +485,9 @@ struct SessionObjects<'target> {
     pseudo: FilletBrep,
     intermediate: Option<Brep>,
     insertion_curves: insertion::curves::InsertionCurves,
+    /// Not upstream (solidcore-native, #36528): each target face a merged fillet edge split off,
+    /// with the target's own face it is a piece of (`LiveGeometryInsertion::register_rolled_rounds`).
+    split_faces: BTreeMap<FaceId, FaceId>,
     notification_records: crate::topology::topology::NotifyRecords,
     solvers: Vec<Option<SolverObject>>,
     corners: Vec<FilletCorner>,
@@ -2319,6 +2322,7 @@ impl<'target> FilletSession<'target> {
                 pseudo,
                 intermediate: None,
                 insertion_curves: insertion::curves::InsertionCurves::default(),
+                split_faces: BTreeMap::new(),
                 notification_records: crate::topology::topology::NotifyRecords::new(),
                 solvers: Vec::new(),
                 corners: Vec::new(),

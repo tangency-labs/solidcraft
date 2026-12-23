@@ -393,6 +393,21 @@ impl<'a> TargetTopologyChanges<'a> {
         }
         self.new_face_box(k, new)
     }
+    /// The live target faces the marker `attribute` was copied to when `original` was split,
+    /// in the marker's user order.
+    fn split_off_faces(&self, attribute: AttributeHandle, original: FaceId) -> Result<Vec<FaceId>> {
+        let mut faces = Vec::new();
+        for user in self.attributes.users(attribute)? {
+            if let Some(FilletObject::Topology(FilletBody::Target, EntityRef::Face(face))) =
+                self.change_face(user)?
+            {
+                if face != original {
+                    faces.push(face);
+                }
+            }
+        }
+        Ok(faces)
+    }
     fn target_face(&self, face: FilletObject) -> Result<FaceId> {
         let FilletObject::Topology(FilletBody::Target, EntityRef::Face(face)) = face else {
             return Err(invalid("split-face update needs actual target faces"));
