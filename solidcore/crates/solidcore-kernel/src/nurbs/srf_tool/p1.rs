@@ -1846,12 +1846,8 @@ mod tests {
     fn the_nearest_inner_knot_is_never_an_end() {
         let knots = [0.0, 0.0, 1.0, 2.0, 3.0, 3.0];
         for (value, want) in [(1.75, 2.0), (1.5, 1.0), (0.1, 1.0), (2.9, 2.0)] {
-            assert_eq!(
-                super::nearest_inner_knot(&knots, value),
-                Some(want),
-                "{value}"
-            );
+            assert_eq!(nearest_inner_knot(&knots, value), Some(want), "{value}");
         }
-        assert_eq!(super::nearest_inner_knot(&[0.0, 0.0, 3.0, 3.0], 1.0), None);
+        assert_eq!(nearest_inner_knot(&[0.0, 0.0, 3.0, 3.0], 1.0), None);
     }
 }
