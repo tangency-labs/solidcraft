@@ -14,7 +14,9 @@ use crate::{
         face_store::FontFaceKey,
         fonts::FontsImpl,
         styled_metrics::StyledMetrics,
-        unicode::{is_breaking_space, is_cjk, is_cjk_break_allowed, is_combining_mark},
+        unicode::{
+            is_breaking_space, is_cjk, is_cjk_break_allowed, is_combining_mark, is_han_or_kana_text,
+        },
     },
 };
 
@@ -119,6 +121,7 @@ pub(crate) fn layout(fonts: &mut FontsImpl, pixels_per_point: f32, job: Arc<Layo
     let mut paragraphs = vec![Paragraph::from_section_index(0)];
     {
         let mut shape_buffer = fonts.take_shape_buffer();
+        let mut han_face = None;
         for (section_index, section) in job.sections.iter().enumerate() {
             layout_section(
                 fonts,
@@ -127,6 +130,7 @@ pub(crate) fn layout(fonts: &mut FontsImpl, pixels_per_point: f32, job: Arc<Layo
                 &job,
                 section_index as u32,
                 section,
+                &mut han_face,
                 &mut paragraphs,
             );
         }
@@ -207,6 +211,56 @@ impl ShapingContext {
             section_index: self.section_index,
             first_vertex: 0,
         }
+    }
+}
+
+/// SolidCraft: the one face that draws the Chinese and Japanese text of a paragraph.
+///
+/// Chosen char by char, a Chinese word would mix faces: a Japanese font earlier in the
+/// fallback chain has some of its chars, and a Chinese font the rest.
+struct HanFace {
+    /// Byte range of the paragraph within the job's text.
+    paragraph: Range<usize>,
+    family: FamilyKey,
+
+    /// `None` if no single face has all of it: each char then picks its own.
+    face: Option<FontFaceKey>,
+}
+
+impl HanFace {
+    /// The face for the paragraph of `job` around the byte `start`, reusing `last` if it is the same one.
+    fn find(
+        last: &mut Option<Self>,
+        fonts: &mut FontsImpl,
+        job: &LayoutJob,
+        family: FamilyKey,
+        start: usize,
+    ) -> Option<FontFaceKey> {
+        if let Some(last) = last
+            && last.family == family
+            && last.paragraph.contains(&start)
+        {
+            return last.face;
+        }
+        let paragraph = if job.break_on_newline {
+            let begin = job.text[..start].rfind('\n').map_or(0, |i| i + 1);
+            let end = job.text[start..]
+                .find('\n')
+                .map_or(job.text.len(), |i| start + i);
+            begin..end
+        } else {
+            0..job.text.len()
+        };
+        let chars = job.text[paragraph.clone()]
+            .chars()
+            .filter(|c| is_han_or_kana_text(*c));
+        let face = fonts.resolve_shared_face(family, chars);
+        *last = Some(Self {
+            paragraph,
+            family,
+            face,
+        });
+        face
     }
 }
 
@@ -526,6 +580,7 @@ fn layout_section(
     job: &LayoutJob,
     section_index: u32,
     section: &LayoutSection,
+    han_face: &mut Option<HanFace>,
     out_paragraphs: &mut Vec<Paragraph>,
 ) {
     let LayoutSection {
@@ -565,9 +620,16 @@ fn layout_section(
         prev_cluster: None,
     };
     let mut runs = Vec::new();
+    let mut segment_end = byte_range.start.0;
 
     // Process each paragraph segment (split on newlines — the shaper can't handle them).
     for (seg_idx, segment) in SplitOrWhole::new(section_text, job.break_on_newline).enumerate() {
+        if 0 < seg_idx {
+            segment_end += 1; // The newline
+        }
+        let segment_start = segment_end;
+        segment_end += segment.len();
+
         if 0 < seg_idx {
             paragraph = out_paragraphs.push_mut(Paragraph::from_section_index(section_index));
             paragraph.empty_paragraph_height = line_height;
@@ -579,7 +641,12 @@ fn layout_section(
             continue;
         }
 
-        segment_into_runs(fonts, &ctx, segment, &mut runs);
+        let shared_face = if segment.chars().any(is_han_or_kana_text) {
+            HanFace::find(han_face, fonts, job, family, segment_start)
+        } else {
+            None
+        };
+        segment_into_runs(fonts, &ctx, segment, shared_face, &mut runs);
 
         let num_runs = runs.len();
         for (run_idx, run) in runs.iter().enumerate() {
@@ -1569,12 +1636,15 @@ impl RowBreakCandidates {
 /// This is acceptable for scripts with similar shaping rules, but would
 /// need script-aware splitting once RTL/bidi support is added.
 ///
+/// SolidCraft: `han_face`, if any, draws the Chinese and Japanese text (see [`HanFace`]).
+///
 /// Results are appended to `out` (which is cleared first) to allow
 /// the caller to reuse the allocation across calls.
 fn segment_into_runs(
     fonts: &mut FontsImpl,
     ctx: &ShapingContext,
     text: &str,
+    han_face: Option<FontFaceKey>,
     out: &mut Vec<TextRun>,
 ) {
     use unicode_segmentation::UnicodeSegmentation as _;
@@ -1600,7 +1670,9 @@ fn segment_into_runs(
             continue;
         }
 
-        let font_key = fonts.resolve_cluster_face(ctx.family, grapheme_str);
+        let font_key = han_face
+            .filter(|_| grapheme_str.chars().next().is_some_and(is_han_or_kana_text))
+            .unwrap_or_else(|| fonts.resolve_cluster_face(ctx.family, grapheme_str));
 
         if fonts.face(font_key).is_none() {
             // The family has no font at all, so there is nothing to shape with.

@@ -638,6 +638,15 @@ impl FontsImpl {
         self.families[family.0].resolve_cluster(&mut self.faces, &mut self.font_providers, cluster)
     }
 
+    /// SolidCraft: the first face of `family` that has every one of `chars`, if any.
+    pub fn resolve_shared_face(
+        &mut self,
+        family: FamilyKey,
+        chars: impl Iterator<Item = char> + Clone,
+    ) -> Option<FontFaceKey> {
+        self.families[family.0].resolve_shared(&mut self.faces, &mut self.font_providers, chars)
+    }
+
     /// Resolve `c` to its (face, [`GlyphInfo`]) at the given face's location.
     ///
     /// `\n` will (intentionally) show up as the `.notdef` glyph ("tofu").

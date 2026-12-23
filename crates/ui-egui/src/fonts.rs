@@ -925,7 +925,7 @@ pub(crate) fn test_context() -> egui::Context {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui_kit::type_face::{RichTextExt as _, SYMBOL_FALLBACK, bold, medium, semibold};
+    use crate::ui_kit::type_face::{RichTextExt as _, SYMBOL_FALLBACK, bold, has_cjk, medium, semibold};
     use egui::{FontId, RichText};
 
     #[cfg(target_os = "linux")]
@@ -1794,6 +1794,43 @@ mod tests {
             assert_eq!(cao.logical_rect().y_range(), tu.logical_rect().y_range(), "{label}");
             assert_eq!(cao.logical_rect().y_range(), latin.logical_rect().y_range(), "{label}");
         }
+    }
+
+    /// #37066: in an English UI, 中文文本测试 took 中文文本 from the Japanese face and 测试, which that
+    /// face lacks, from the Chinese one. One face now draws all of a line's Chinese, also where a
+    /// highlight splits the line, and Japanese text keeps the Japanese face.
+    #[test]
+    fn a_line_of_chinese_draws_with_one_face_in_an_english_ui() {
+        let chinese = include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/fonts/craft-ui-sc/CraftUI-SC.otf")).to_vec();
+        let mut fonts = look::definitions();
+        for (name, bytes) in [(CJK_FALLBACK, japanese_font_bytes()), (CHINESE_FALLBACK, chinese)] {
+            fonts = with_fallback(fonts, name, bytes).unwrap();
+        }
+        let ctx = test_context();
+        install(&ctx, fonts);
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+
+        let format = egui::TextFormat::simple(FontId::proportional(14.0), egui::Color32::WHITE);
+        // The ascent each Chinese or Japanese character's face has, line by line.
+        let ascents = |parts: &[&str]| -> Vec<Vec<f32>> {
+            let mut job = egui::text::LayoutJob::default();
+            for part in parts {
+                job.append(part, 0.0, format.clone());
+            }
+            let galley = ctx.fonts_mut(|f| f.layout_job(job));
+            let of_row = |row: &egui::epaint::text::PlacedRow| {
+                row.row.glyphs.iter().filter(|g| has_cjk(&g.chr.to_string())).map(|g| g.font_face_ascent).collect()
+            };
+            galley.rows.iter().map(of_row).collect()
+        };
+        let japanese = ascents(&["日本語テスト"])[0][0];
+        let chinese = ascents(&["测试"])[0][0];
+        assert_ne!(japanese, chinese, "the two faces can be told apart");
+
+        assert_eq!(ascents(&["中文文本测试"]), [vec![chinese; 6]]);
+        assert_eq!(ascents(&["Body 中文文本", "测试 1"]), [vec![chinese; 6]], "a highlight splits the name");
+        assert_eq!(ascents(&["部品テスト"]), [vec![japanese; 5]], "Japanese keeps its own face");
+        assert_eq!(ascents(&["部品\n中文测试"]), [vec![japanese; 2], vec![chinese; 4]], "each line picks its own");
     }
 }
 

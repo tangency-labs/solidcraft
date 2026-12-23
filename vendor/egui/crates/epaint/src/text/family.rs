@@ -188,6 +188,32 @@ impl Family {
         })
     }
 
+    /// SolidCraft: the first face in the fallback chain that has every one of `chars`, if any.
+    ///
+    /// `None` when `chars` is empty.
+    pub fn resolve_shared(
+        &mut self,
+        faces: &mut FaceStore,
+        providers: &mut FontProviders,
+        chars: impl Iterator<Item = char> + Clone,
+    ) -> Option<FontFaceKey> {
+        // Asks the providers for the chars that no face has yet, so the chain is complete below.
+        let mut first = None;
+        let mut mixed = false;
+        for c in chars.clone() {
+            let key = self.resolve(faces, providers, c);
+            mixed |= *first.get_or_insert(key) != key;
+        }
+        if !mixed {
+            return first;
+        }
+        self.chain.iter().copied().find(|&key| {
+            faces
+                .get_mut(key)
+                .is_some_and(|face| chars.clone().all(|c| face.glyph_id_resolution(c).is_some()))
+        })
+    }
+
     /// The names of the faces in the fallback chain, in priority order.
     pub fn face_names(&self, faces: &FaceStore) -> Vec<String> {
         self.chain
