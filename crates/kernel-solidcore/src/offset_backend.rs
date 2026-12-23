@@ -118,6 +118,28 @@ pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
                 },
             ..
         } if op == "offset faces" => KernelError::Invalid(format!("{op}: {why}; a smaller distance may work")),
+        // The faces beside the moved one could not be carried on to meet it, or not to make a sound
+        // solid: some of a ring's flat's moves after earlier ones (#36429).
+        SmError::Refused(solidcore_ops::Error::OffsetRefused {
+            why:
+                solidcore_ops::OffsetRefusal::LoopGapUncertified
+                | solidcore_ops::OffsetRefusal::ReachUncertified
+                | solidcore_ops::OffsetRefusal::Unsound { .. },
+            ..
+        })
+        | SmError::RefusedWithDiagnostic {
+            refusal:
+                solidcore_ops::Error::OffsetRefused {
+                    why:
+                        solidcore_ops::OffsetRefusal::LoopGapUncertified
+                        | solidcore_ops::OffsetRefusal::ReachUncertified
+                        | solidcore_ops::OffsetRefusal::Unsound { .. },
+                    ..
+                },
+            ..
+        } if matches!(op, "offset faces" | "transform face") => {
+            KernelError::Invalid(format!("{op}: the face can't be moved by this amount; another distance may work, or one move in place of several"))
+        }
         // A drafted cone or cylinder whose angle closes it within the face, or whose neutral plane
         // lies at or past its apex (#22807): a geometric refusal, not an unsupported feature.
         SmError::Refused(solidcore_ops::Error::OffsetRefused {
