@@ -25,7 +25,7 @@ macro_rules! reading_json {
 
 static ENGLISH: Catalog = Catalog::numbered(
     "en",
-    "English",
+    "English (US)",
     include_str!(concat!(env!("OUT_DIR"), "/locales/en.json")),
     include_bytes!(concat!(env!("OUT_DIR"), "/locales/en.tbl.z")),
 );
@@ -1756,7 +1756,7 @@ mod tests {
     fn english_uk_shows_uk_spelling_and_english_for_the_rest() {
         install();
         let (uk, english) = (Locale::for_language("en-GB"), Locale::for_language("en"));
-        assert_eq!(uk.name(), "English (UK)");
+        assert_eq!((Locale::for_language("en").name(), uk.name()), ("English (US)", "English (UK)"));
         assert_eq!(uk.label("Center X"), "Centre X");
         assert_eq!(uk.label("Customize Toolbar"), "Customise Toolbar");
         assert_eq!(uk.text("ui.design_properties.organization"), "Organisation");
