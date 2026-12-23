@@ -33506,7 +33506,7 @@ fn issue_34107_round_cut_rim_through_sphere_past_seam() {
     }
 }
 
-/// tangency-labs/solidcraft#ISSUE: a pocket of radius `R` and depth `h` under half a turn of a
+/// tangency-labs/solidcraft#37447: a pocket of radius `R` and depth `h` under half a turn of a
 /// plate, its rim rounded by `t` and then its floor's edge by `f`, the ball rolling on past what is
 /// left of the wall (`h - t < f`) onto the rim's round. The wall's seam lies inside the floor
 /// round's band, and no contact line crosses it; the round builds with the seam left where it is,
