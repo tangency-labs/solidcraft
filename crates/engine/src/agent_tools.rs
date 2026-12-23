@@ -61,7 +61,7 @@ pub fn commands_instead(tool: &str) -> Option<&'static str> {
         "check_parameters" => "`inspect.parameter_variants` {variants: [{name, set}]}",
         "compare_picture" => "`inspect.compare_picture` {reference}",
         "describe_command" => "`engine.describe` {command}",
-        "documents" => "`document.list` and `document.activate` {document_id}",
+        "documents" => "`document.list`",
         "find_commands" | "list_commands" => "`engine.commands`",
         _ => return None,
     })
