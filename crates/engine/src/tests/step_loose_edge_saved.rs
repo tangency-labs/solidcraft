@@ -22,10 +22,16 @@ fn body_of(s: &mut Session, name: &str) -> ([usize; 3], [f64; 2], Vec<f64>) {
 /// 1e-5 mm over the gap, so the two tolerances are at most 2e-5 mm apart.
 ///
 /// Opened, the design is shown as saved and then rebuilt from its STEP file. A tolerance is no
-/// difference in shape, so nothing is said, and the rebuilt bodies have the saved ones' faces,
-/// edges, vertices, area and volume. Only the loose arc's tolerance moves.
+/// difference in shape, so nothing is said. Recomputed with Certify geometry as the design has it
+/// (off; the rebuild on open runs on a thread of its own, which certifies in tests), the bodies
+/// have the saved ones' faces, edges, vertices, area and volume. The loose arc's tolerance moves
+/// in both bodies, and with it that of the plate's edge 11, whose tolerance holds the arc's.
 #[test]
 fn an_import_with_a_loose_edge_saved_by_0_69_0_reopens_the_same() {
+    solidcraft_kernel::rigor::following_designs(reopens_the_same);
+}
+
+fn reopens_the_same() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/step-loose-edge-patch-0.69.0.sc");
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({"path": path}));
@@ -33,12 +39,19 @@ fn an_import_with_a_loose_edge_saved_by_0_69_0_reopens_the_same() {
     assert_eq!((saved[0].0, saved[1].0), ([1, 4, 4], [6, 12, 8]));
     let said = opened.settle_recheck(true);
     assert!(said.is_empty(), "nothing came out differently: {said:?}");
+    // (else the recompute takes the read the rebuild made)
+    solidcraft_kernel::forget_recent_step_imports();
+    run(&mut opened, "timeline.compute_all", json!({}));
     let rebuilt = ["patch", "Plate"].map(|name| body_of(&mut opened, name));
-    for ((counts, size, _), (counts_now, size_now, _)) in saved.iter().zip(&rebuilt) {
+    let moving: [&[usize]; 2] = [&[2], &[1, 11]];
+    for (((counts, size, tolerances), (counts_now, size_now, tolerances_now)), moving) in saved.iter().zip(&rebuilt).zip(moving) {
         assert_eq!(counts, counts_now);
         assert!(size.iter().zip(size_now).all(|(a, b)| (a - b).abs() <= 1e-9 * a), "{size:?} rebuilt {size_now:?}");
+        let moves: Vec<f64> = tolerances.iter().zip(tolerances_now).map(|(a, b)| (a - b).abs()).collect();
+        assert!(moves.iter().all(|m| *m <= 2e-5), "{tolerances:?} rebuilt {tolerances_now:?}");
+        // (the thickened edges' tolerances come out a rounding apart, 3e-10 mm)
+        let moved: Vec<usize> = (0..moves.len()).filter(|e| moves[*e] > 1e-8).collect();
+        assert_eq!(moved, moving, "{tolerances:?} rebuilt {tolerances_now:?}");
     }
-    let moves: Vec<f64> = saved[0].2.iter().zip(&rebuilt[0].2).map(|(a, b)| (a - b).abs()).filter(|m| *m > 0.0).collect();
-    assert!(moves.len() == 1 && moves[0] <= 2e-5, "one edge's tolerance is this build's: {:?} rebuilt {:?}", saved[0].2, rebuilt[0].2);
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
 }
