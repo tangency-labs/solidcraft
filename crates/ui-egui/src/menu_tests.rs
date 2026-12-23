@@ -4868,3 +4868,70 @@ fn show_hide_on_a_plane_row_tells_a_selected_namesake_apart() {
     act(&mut app, &Target::Plane { id: mids[0] }, "Show/Hide");
     assert!(!app.session.visibility.hidden_origin.iter().any(|n| n == "Upper"), "{:?}", app.session.visibility.hidden_origin);
 }
+
+/// The menu row `label` of a component's Browser menu (in flyout `flyout`, if given): the key it
+/// shows, read from the open menu as `ui.menu` reports it.
+fn component_row_key(h: &mut crate::scenario::Harness, component: u64, flyout: Option<&str>, label: &str) -> String {
+    context_menu::open_for(&mut h.app, pos2(300.0, 200.0), Target::Component { id: component });
+    h.frames(2);
+    let menu = context_menu::describe(&h.app);
+    context_menu::close(&mut h.app);
+    let top = menu["items"].as_array().cloned().unwrap_or_default();
+    let rows = match flyout {
+        Some(f) => top.iter().find(|r| r["label"] == f).and_then(|r| r["children"].as_array().cloned()).unwrap_or_default(),
+        None => top,
+    };
+    let row = rows.iter().find(|r| r["label"] == label).unwrap_or_else(|| panic!("no `{label}` in {menu}"));
+    row["shortcut"].as_str().unwrap_or_default().to_string()
+}
+
+/// #35620: a menu row names the key that runs its command now, never the key the command is
+/// registered with. With M given to Measure, a component's Move/Copy in the Browser has no key and
+/// its row names none; with V given to Move/Copy the row names V. The Appearance row likewise.
+#[test]
+fn a_component_menu_names_the_keys_the_user_bound() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 10, "width": 20, "height": 30})).unwrap();
+    let b = body(&h.app);
+    h.app.run("component.from_bodies", json!({"bodies": [b]})).unwrap();
+    let c = h.app.session.doc.components[0].id;
+    assert_eq!(component_row_key(&mut h, c, None, "Move/Copy"), "M", "out of the box Move/Copy is on M");
+
+    let bound = h.call("ui.shortcut", json!({"command": "inspect.measure", "key": "M", "replace": true}));
+    assert!(bound["error"].is_null(), "{bound}");
+    assert_eq!(crate::keymap::keys(&h.app, "solid.move"), Vec::<String>::new(), "Move/Copy lost M to Measure");
+    assert_eq!(component_row_key(&mut h, c, None, "Move/Copy"), "", "Move/Copy has no key left: its row names none");
+
+    let bound = h.call("ui.shortcut", json!({"command": "solid.move", "key": "V", "replace": true}));
+    assert!(bound["error"].is_null(), "{bound}");
+    assert_eq!(component_row_key(&mut h, c, None, "Move/Copy"), "V", "the row names the key the user gave Move/Copy");
+
+    assert_eq!(component_row_key(&mut h, c, Some("Component"), "Appearance"), "A");
+    let bound = h.call("ui.shortcut", json!({"command": "appearance.assign", "key": "Shift+P", "replace": true}));
+    assert!(bound["error"].is_null(), "{bound}");
+    assert_eq!(component_row_key(&mut h, c, Some("Component"), "Appearance"), crate::ui_kit::chord_label("Shift+P"));
+}
+
+/// #35620: the key a row shows is the one that runs the command where the view is. In a sketch M
+/// runs Sketch Move, so the model's Move/Copy names no M there; with Keep model keys out of
+/// sketches on, that preference keeps a model command's key from running in a sketch, so it is not
+/// shown there either. A key whose command is merely not available here still shows, as on a
+/// greyed row (Erase Stroke's Shift+W outside the 3D Brush, `sketch_shortcut_tests`).
+#[test]
+fn a_rows_key_is_the_one_that_runs_it_where_the_view_is() {
+    use crate::keymap::{command_for, display_for};
+    let mut h = crate::scenario::Harness::new();
+    assert_eq!(display_for(&h.app, "solid.move").as_deref(), Some("M"));
+    assert_eq!(display_for(&h.app, "solid.extrude").as_deref(), Some("E"));
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.settle();
+    assert_eq!(command_for(&h.app, "M"), Some("sketch.move"));
+    assert_eq!(display_for(&h.app, "sketch.move").as_deref(), Some("M"));
+    assert_eq!(display_for(&h.app, "solid.move"), None, "M runs Sketch Move here");
+    assert_eq!(display_for(&h.app, "solid.extrude").as_deref(), Some("E"), "E still extrudes from a sketch");
+    h.app.preferences.sketch_keys_only = true;
+    assert_eq!(command_for(&h.app, "E"), None);
+    assert_eq!(display_for(&h.app, "solid.extrude"), None, "a key the preference keeps out of the sketch is not shown");
+    assert_eq!(display_for(&h.app, "inspect.measure").as_deref(), Some("I"), "Measure's key works in a sketch too");
+}
