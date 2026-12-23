@@ -124,6 +124,8 @@ pub(crate) fn export_writer(value: Option<&Value>, format: Format) -> Result<Opt
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum StepStructureParam {
+    /// Use the sole, untransformed top-level occurrence as the root, keeping its assembly tree.
+    Component,
     /// One product per placed body under a single assembly.
     Products,
 }
@@ -163,7 +165,11 @@ pub struct ExportStepParams {
     #[serde(default)]
     pub pmi: Option<bool>,
     /// `products` writes each placed body as a separate product named after it under one assembly.
-    /// Face names, PMI and `instance_suffix: false` are refused with `products`.
+    /// `component` exports the only top-level occurrence as the root. It must have no rotation
+    /// or translation, the design must have no root bodies, no bodies may be selected, and with
+    /// `visible_only` no body may be hidden. Face names, named selections and PMI need a flat
+    /// export, so omit them with either choice.
+    /// `instance_suffix: false` is refused with `products`.
     #[serde(default)]
     pub structure: Option<StepStructureParam>,
     /// Keep the `:1`, `:2`, ... occurrence index suffix on exported STEP assembly occurrence names.
@@ -1421,7 +1427,7 @@ impl JsonSchema for ReaderParam {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "solidcraft (the default) is SolidCraft's own STEP or IGES reader, which keeps the STEP text (an IGES file is restated as STEP; a FreeCAD or Rhino file is restated as STEP by cadmpeg's STEP writer first); cadmpeg reads cadmpeg's model straight into B-rep records, with no STEP text in between (a STEP or IGES file decoded by cadmpeg's STEP or IGES decoder), to compare the two. Matching ignores case and surrounding spaces.",
+            "description": "solidcraft (the default) is SolidCraft's own STEP or IGES reader, which keeps the STEP text (an IGES file is restated as STEP; a FreeCAD or Rhino file is restated as STEP by cadmpeg's STEP writer first); cadmpeg reads cadmpeg's model straight into B-rep records, with no STEP text in between (a STEP or IGES file decoded by cadmpeg's STEP or IGES decoder), to compare the two. A Creo file is always read by cadmpeg straight into B-rep records. Matching ignores case and surrounding spaces.",
             "type": "string",
             "enum": ["solidcraft", "cadmpeg"]
         })
@@ -1434,7 +1440,8 @@ fn linked_bodies_schema(_: &mut SchemaGenerator) -> Schema {
 
 /// The names of the KiCad board options `doc.open` takes (for a `.kicad_pcb` or `.kicad_pro`
 /// file), in the order [`kicad_open_properties`] lists them.
-pub const KICAD_OPEN_OPTIONS: &[&str] = &["thickness", "components", "copper", "silkscreen", "holes", "color", "representation"];
+pub const KICAD_OPEN_OPTIONS: &[&str] =
+    &["thickness", "components", "copper", "silkscreen", "holes", "color", "representation", "component_bodies", "solder_mask"];
 
 /// The KiCad board options of `doc.open` as JSON Schema properties. `OpenParams` publishes these
 /// and the MCP `open` tool lists the same ones, so the two cannot name or describe them apart.
@@ -1446,7 +1453,13 @@ pub fn kicad_open_properties() -> Map<String, Value> {
             "anyOf": [{"type": "string", "enum": ["none", "overlay", "mesh"]}, {"type": "boolean"}],
             "description": "KiCad board only: overlay (default: flat copper just above the board), none (leave the traces out) or mesh (modelled with thickness; true also means mesh, false none). Pads are included whenever copper is enabled",
         },
+        "solder_mask": {
+            "type": "string",
+            "enum": ["none", "mesh"],
+            "description": "KiCad board only: none (default) or mesh (front and back solder mask with pad, via and graphic openings)",
+        },
         "silkscreen": {"type": "boolean", "description": "KiCad board only: the silkscreen shapes and text (default true)"},
+        "component_bodies": {"type": "string", "enum": ["mesh", "solid"], "description": "KiCad STEP component models: mesh (default) or exact solid bodies; VRML stays mesh"},
         "holes": {
             "type": "string",
             "enum": ["none", "mounting", "pads", "all"],
@@ -1479,8 +1492,14 @@ fn kicad_components_schema(_: &mut SchemaGenerator) -> Schema {
 fn kicad_copper_schema(_: &mut SchemaGenerator) -> Schema {
     kicad_option_schema("copper")
 }
+fn kicad_solder_mask_schema(_: &mut SchemaGenerator) -> Schema {
+    kicad_option_schema("solder_mask")
+}
 fn kicad_silkscreen_schema(_: &mut SchemaGenerator) -> Schema {
     kicad_option_schema("silkscreen")
+}
+fn kicad_component_bodies_schema(_: &mut SchemaGenerator) -> Schema {
+    kicad_option_schema("component_bodies")
 }
 fn kicad_holes_schema(_: &mut SchemaGenerator) -> Schema {
     kicad_option_schema("holes")
@@ -1622,6 +1641,10 @@ pub struct OpenParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "kicad_copper_schema")]
     pub copper: Option<Value>,
+    /// For a KiCad board only: `none` (default) or `mesh`, front and back solder mask with openings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "kicad_solder_mask_schema")]
+    pub solder_mask: Option<String>,
     /// For a KiCad board only (ignored for other files): the silkscreen. Default: true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "kicad_silkscreen_schema")]
@@ -1631,6 +1654,10 @@ pub struct OpenParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "kicad_holes_schema")]
     pub holes: Option<String>,
+    /// For a KiCad board only: mesh (default) or solid STEP component models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "kicad_component_bodies_schema")]
+    pub component_bodies: Option<String>,
     /// For a KiCad board only (ignored for other files): the substrate colour.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "kicad_color_schema")]
@@ -1697,6 +1724,10 @@ pub struct ReusedDesign {
     /// True when the tab is read-only. Left out otherwise.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool,
+    /// True when the tab is read-only because its file is read-only on disk, not because the open
+    /// asked for it. Left out otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only_on_disk: bool,
 }
 
 /// What `doc.open` returns when it loads a design from its file.
@@ -1710,9 +1741,13 @@ pub struct OpenedDesign {
     pub errors: usize,
     /// The design's name.
     pub name: String,
-    /// Only with `read_only`: true.
+    /// Only with `read_only`, or when the file is read-only on disk: true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_only: Option<bool>,
+    /// Only when the design opened read-only because its file is read-only on disk (a file a PDM
+    /// checked in, mode 444, or the read-only attribute on Windows): true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only_on_disk: Option<bool>,
     /// Only when another SolidCraft has the design open (its lock file is fresh).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_elsewhere: Option<OpenElsewhere>,

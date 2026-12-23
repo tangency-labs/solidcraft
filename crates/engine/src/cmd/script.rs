@@ -28,7 +28,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
         "feature: a feature as the design file and timeline.inspect hold it ({type, name?, id?, …}; the name is kept even when another \
          feature has it, the id is kept and refused when another feature has it, so later steps can refer to them); params?: [{name, expression, unit?, comment?}] (the model parameters its sketch \
-         dimensions use); the feature goes at the marker → feature, name, error, warning",
+         dimensions use); format?: the design format the feature is written in (solidcraft/N, default this build's; the format steps \
+         from it run on the feature as they run on a design of that format as it opens; a replayed script gives each step its \
+         about.format; a newer format is read as this build's); format_pending?: [names] (the pending changes that format has, \
+         as a design file's format_pending; only with format); the feature goes at the marker → feature, name, error, warning",
     ),
     CommandSpec::new("timeline.export_script", "Export Command Script", crate::checked!("timeline.export_script", export_script))
         .icon("export")
@@ -38,9 +41,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<ExportScriptResult>)
         .params(
         "path?: write the script to this file → script: {commands: [...]} that rebuilds the design (solidcraft-cli eval/run), \
-         steps, path (as given), absolute_path (with path: the file written as an absolute path, left out when it can't be worked out), bytes (with path: the size of the file written), omitted: what the script leaves out (appearances, folders, views, configurations a replay cannot rebuild, print-face assignments). \
+         steps, path (as given), absolute_path (with path: the file written as an absolute path, left out when it can't be worked out), bytes (with path: the size of the file written), omitted: what the script leaves out (appearances, folders, views, configurations a replay cannot rebuild, print-face assignments, cable routes). \
          Components, their placements and joints are exported. Refused as not supported yet: nested components or a nested \
-         occurrence path; bodies moved between components; a model parameter outside a sketch dimension; a timeline reordered \
+         occurrence path; bodies moved between components; a Cable body; a model parameter outside a sketch dimension; a timeline reordered \
          relative to creation order in a design with components or placements; an occurrence the replay would name differently; \
          a component whose first placement is missing or another's; a joint made as an assembly constraint; a joint whose snap \
          the export cannot express; a motion link on a joint the design does not keep; a gear, rack-and-pinion, screw or cam \
@@ -65,20 +68,30 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     // cage in a field of its own named `definition`, beside its other fields, as the design file and
     // the exported script have it (#24962). Unwrapping that field loses the cage, so a feature that
     // is refused unwrapped is read again as written, and kept when its kind holds the `definition`.
-    let (mut feature, step_raw) = {
-        let unwrapped = step_feature(raw, true, &s.doc);
-        match recorded_feature(cmd, &unwrapped) {
-            Ok(f) => (f, unwrapped),
+    let format = recorded_format(cmd, p)?;
+    let params = step_params(cmd, p.get("params"))?;
+    let read = |format: &RecordedFormat| -> Result<Option<((Feature, Vec<Param>), Map<String, Value>)>> {
+        let unwrapped = step_feature(raw, true, &s.doc, format);
+        match recorded_feature(cmd, &unwrapped, format, &params) {
+            Ok(f) => Ok(f.map(|f| (f, unwrapped))),
             Err(e) => {
-                let verbatim = step_feature(raw, false, &s.doc);
-                match recorded_feature(cmd, &verbatim) {
-                    Ok(f) if raw.contains_key("definition") && serde_json::to_value(&f).is_ok_and(|v| v.get("definition").is_some()) => (f, verbatim),
-                    _ => return Err(e),
+                let verbatim = step_feature(raw, false, &s.doc, format);
+                match recorded_feature(cmd, &verbatim, format, &params) {
+                    Ok(Some(f)) if raw.contains_key("definition") && serde_json::to_value(&f.0).is_ok_and(|v| v.get("definition").is_some()) => {
+                        Ok(Some((f, verbatim)))
+                    }
+                    _ => Err(e),
                 }
             }
         }
     };
-    let params = step_params(cmd, p.get("params"))?;
+    // A step whose format's steps leave a name they could not resolve is read as this build's
+    // format, as every step was before #34235 (`recorded_feature`).
+    let read = match read(&format)? {
+        Some(read) => read,
+        None => read(&RecordedFormat::current())?.ok_or_else(|| bad(cmd, "invalid feature"))?,
+    };
+    let ((mut feature, params), step_raw) = read;
     capture_pick_names(s, &step_raw, &mut feature);
     let id = s.doc_mut().insert_feature(feature, params)?;
     s.refresh();
@@ -97,7 +110,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
 /// A `timeline.add` step's feature, with what `timeline.inspect` reports beside it dropped, its type
 /// as the design file names it, and legacy name references resolved. With `unwrap`, the fields of
 /// a `definition` object join the feature's own; a field the feature already has keeps its value.
-fn step_feature(raw: &Map<String, Value>, unwrap: bool, doc: &Document) -> Map<String, Value> {
+fn step_feature(raw: &Map<String, Value>, unwrap: bool, doc: &Document, format: &RecordedFormat) -> Map<String, Value> {
     let mut raw = raw.clone();
     if unwrap && let Some(Value::Object(def)) = raw.remove("definition") {
         for (k, v) in def {
@@ -113,7 +126,12 @@ fn step_feature(raw: &Map<String, Value>, unwrap: bool, doc: &Document) -> Map<S
         raw.insert("type".into(), json!(canonical));
     }
     resolve_legacy_names(&mut raw, doc);
-    drop_legacy_reference_point_names(&mut raw);
+    // A step whose format gets `v85/extrude-reference-points-name-no-face.rs` as it is read
+    // (`recorded_feature`) has the names taken out there, once; this stands in for it where that
+    // step doesn't run, by the step's format and `format_pending` both.
+    if !format.runs(REFERENCE_POINTS_NAME_NO_FACE) {
+        drop_legacy_reference_point_names(&mut raw);
+    }
     raw
 }
 
@@ -199,9 +217,82 @@ fn resolve_plane_refs(v: &mut Value, doc: &Document) {
     }
 }
 
+/// The format change that takes the names of extrude reference points out
+/// (`format/v85/extrude-reference-points-name-no-face.rs`), which
+/// [`drop_legacy_reference_point_names`] does for a step that doesn't run it.
+const REFERENCE_POINTS_NAME_NO_FACE: &str = "extrude-reference-points-name-no-face";
+
+/// The design format a `timeline.add` step's feature is written in (#34235): the header of the
+/// one-feature design [`recorded_feature`] reads it through.
+struct RecordedFormat {
+    /// `format`, and `format_pending` when the step gave one, as a design file holds them.
+    header: Map<String, Value>,
+    /// Whether reading a design with this header runs format steps (`Family::needs_upgrade`).
+    upgrades: bool,
+    /// The format number the header says, this build's when the step says none or a newer one.
+    version: u32,
+    /// The changes of that format the step says it has (`format_pending`).
+    applied: Option<Vec<String>>,
+}
+
+impl RecordedFormat {
+    /// This build's format: what a step that says none is read as.
+    fn current() -> Self {
+        use solidcraft_doc::format::{FORMAT, format_string};
+        RecordedFormat {
+            header: Map::from_iter([("format".to_string(), json!(format_string(FORMAT)))]),
+            upgrades: false,
+            version: FORMAT,
+            applied: None,
+        }
+    }
+
+    /// Whether reading a design with this header runs the step of the format change `name`
+    /// (`Family::runs_change`).
+    fn runs(&self, name: &str) -> bool {
+        solidcraft_doc::format::DESIGN.runs_change(self.version, self.applied.as_deref(), name)
+    }
+}
+
+/// The step's `format` and `format_pending`, read by the design reader's own
+/// [`Family::take_version`](solidcraft_doc::format::Family): a refusal names what is wrong with
+/// them as it would in a design file. A format this build has no steps for because a newer build
+/// wrote it ([`Family::newer`](solidcraft_doc::format::Family)) is read as this build's own:
+/// `upgrade` runs nothing for it either way, and reading it as a newer design would keep a
+/// feature this build can't read as a placeholder that fails later, where the step is refused
+/// now, as it always was.
+fn recorded_format(cmd: &str, p: &Value) -> Result<RecordedFormat> {
+    use solidcraft_doc::format::DESIGN;
+    let given = |k: &str| p.get(k).filter(|v| !v.is_null());
+    let Some(format) = given("format") else {
+        if given("format_pending").is_some() {
+            return Err(bad(cmd, "`format_pending` needs the `format` it belongs to"));
+        }
+        return Ok(RecordedFormat::current());
+    };
+    let mut header = Map::from_iter([("format".to_string(), format.clone())]);
+    if let Some(pending) = given("format_pending") {
+        header.insert("format_pending".into(), pending.clone());
+    }
+    let mut said = Value::Object(header.clone());
+    let (version, applied) = DESIGN
+        .take_version(&mut said)
+        .map_err(|e| bad(cmd, format!("`format` and `format_pending` must name a design format as a design file does: {e}")))?;
+    if DESIGN.newer(version, applied.as_deref()).is_some() {
+        return Ok(RecordedFormat::current());
+    }
+    let upgrades = DESIGN.needs_upgrade(version, applied.as_deref());
+    Ok(RecordedFormat { header, upgrades, version, applied })
+}
+
 /// The feature, through the checks a design file gets when it opens (numbers, sketch sizes, 3D
-/// curves, face attachments…), so a script step can hold nothing a design could not.
-fn recorded_feature(cmd: &str, raw: &Map<String, Value>) -> Result<Feature> {
+/// curves, face attachments…), so a script step can hold nothing a design could not. The design
+/// says the step's `format`: a feature recorded at an older one gets the steps a design of that
+/// format gets as it opens (`DESIGN.upgrade`), so it keeps the result it was recorded with. The
+/// model parameters the step brings (`params`) are that design's then, and come back as the
+/// steps left them, so a parameter a step renames is renamed where the feature uses it too.
+/// `None` when the steps leave a name they could not resolve: see below.
+fn recorded_feature(cmd: &str, raw: &Map<String, Value>, format: &RecordedFormat, params: &[Param]) -> Result<Option<(Feature, Vec<Param>)>> {
     let mut raw = raw.clone();
     // A hand-written step may leave out the id and the name: they are then given new ones.
     raw.entry("id").or_insert(json!(0));
@@ -215,16 +306,32 @@ fn recorded_feature(cmd: &str, raw: &Map<String, Value>) -> Result<Feature> {
         }
         Some(_) => return Err(bad(cmd, "`param_names` must be a list of names")),
     };
-    let design = json!({
-        "format": solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT),
-        "name": "",
-        "params": [],
-        "features": [Value::Object(raw)],
-    });
+    // Only an upgrade reads them: a step at this build's format keeps its parameters as it gave them.
+    let brought = if format.upgrades { serde_json::to_value(params).map_err(|e| bad(cmd, e.to_string()))? } else { json!([]) };
+    let mut design = format.header.clone();
+    design.extend([("name".into(), json!("")), ("params".into(), brought), ("features".into(), json!([Value::Object(raw)]))]);
+    let design = Value::Object(design);
     let mut d = Document::from_json(&design.to_string()).map_err(|e| bad(cmd, format!("invalid feature: {e}")))?;
+    // A name an older format kept where this one keeps a feature id (`v85/construction-refs-by-id.rs`)
+    // resolves against the design being read. This one-feature design has no other feature, so
+    // the step gives the name an id no feature here has, which a feature of the replayed design may
+    // have. The caller reads such a step as it always did instead.
+    if !d.deleted_feature_names.is_empty() {
+        return Ok(None);
+    }
     let mut f = d.features.pop().ok_or_else(|| bad(cmd, "invalid feature"))?;
-    f.param_names = inputs;
-    Ok(f)
+    // An input the step names keeps the name the steps gave it; one it leaves unnamed is named
+    // by the real design.
+    f.param_names = inputs
+        .into_iter()
+        .zip(f.param_names.into_iter().map(Some).chain(std::iter::repeat(None)))
+        .map(|(given, read)| match read {
+            Some(read) if !given.is_empty() => read,
+            _ => given,
+        })
+        .collect();
+    let params = if format.upgrades { std::mem::take(&mut d.params) } else { params.to_vec() };
+    Ok(Some((f, params)))
 }
 
 fn has_edge_picks(kind: &FeatureKind) -> bool {
@@ -347,6 +454,52 @@ fn capture_pick_names(s: &mut Session, step_raw: &Map<String, Value>, f: &mut Fe
     }
 }
 
+/// Give a replayed script's `timeline.add` step (command `id`, parameters `params`) the design
+/// format its feature is written in: the script's `about.format` and `about.format_pending`, unless
+/// the step names its own `format` or `format_pending` (#34235). An `about.format` that names no design format is
+/// left out, as every script's `about` was before, so a script that replayed then still does.
+pub(crate) fn recorded_step_params(script: &Value, id: &str, params: &mut Value) {
+    let Some(about) = script.get("about") else { return };
+    let Some(format) = about.get("format").filter(|f| f.as_str().and_then(solidcraft_doc::format::version_of).is_some_and(|v| v > 0)) else {
+        return;
+    };
+    if super::find_command(id).is_none_or(|c| c.id != "timeline.add") {
+        return;
+    }
+    let Some(p) = params.as_object_mut() else { return };
+    if ["format", "format_pending"].iter().any(|k| p.get(*k).is_some_and(|f| !f.is_null())) {
+        return;
+    }
+    // As for `about.format`: a list that is no list of names is left out, as `about` was before,
+    // and so is one beside a format that isn't made of changes, where it means nothing.
+    let version = format.as_str().and_then(solidcraft_doc::format::version_of).unwrap_or(0);
+    let pending = about
+        .get("format_pending")
+        .and_then(Value::as_array)
+        .filter(|a| a.iter().all(Value::is_string) && solidcraft_doc::format::DESIGN.has_changes(version));
+    let Some(pending) = pending else {
+        p.insert("format".into(), format.clone());
+        return;
+    };
+    // A list naming a change this build doesn't have is a newer build's, and such a step is read
+    // as this build's own format (`recorded_format`): it is left without one, as before. Every
+    // other name is a change this build has, given once, so what each step gets is as short as
+    // this build's history, however long the script's list is.
+    let mut names: Vec<String> = Vec::new();
+    for name in pending.iter().filter_map(Value::as_str) {
+        if names.iter().any(|n| n == name) {
+            continue;
+        }
+        let name = [name.to_string()];
+        if solidcraft_doc::format::DESIGN.newer(version, Some(&name)).is_some() {
+            return;
+        }
+        names.extend(name);
+    }
+    p.insert("format".into(), format.clone());
+    p.insert("format_pending".into(), json!(names));
+}
+
 /// The model parameters of a `timeline.add` step. The reader the command's contract uses too.
 pub(crate) fn step_params(cmd: &str, v: Option<&Value>) -> Result<Vec<Param>> {
     let Some(v) = v.filter(|v| !v.is_null()) else { return Ok(Vec::new()) };
@@ -378,6 +531,7 @@ fn export_script(s: &mut Session, p: &Value) -> Result<Value> {
         about: ScriptAbout {
             design: s.doc.name.clone(),
             format: solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT),
+            format_pending: solidcraft_doc::format::pending_names(),
             replay: "solidcraft-cli eval script.json (timeline.add steps need a build that reads this design format)".into(),
             version: env!("CARGO_PKG_VERSION").into(),
         },
@@ -462,6 +616,10 @@ fn timeline_steps(
     required_ns: &BTreeSet<u64>,
     allow_aliases: bool,
 ) -> Result<(Vec<Value>, Vec<String>)> {
+    // No step makes a saved route, so a Cable body would replay with no route to follow.
+    if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::CableBody { .. })) {
+        return Err(not_supported("a Cable body (route.body)"));
+    }
     let mut omitted = Vec::new();
     for (empty, what) in [
         (doc.appearances.is_empty(), "appearances (colours of bodies and faces)"),
@@ -471,6 +629,7 @@ fn timeline_steps(
         (doc.named_views.is_empty(), "named views"),
         (doc.home_view.is_none(), "the Home view"),
         (doc.saved_sections.is_empty(), "saved section analyses"),
+        (doc.cable_routes.is_empty(), "cable routes (route.create)"),
         (doc.browser_groups.is_empty() && doc.browser_order.is_empty(), "Browser folders and order"),
         (doc.timeline_groups.is_empty(), "timeline folders"),
         (!doc.user_parameter_groups.groups().iter().any(|g| !required_ns.contains(&g.id)), "user parameter groups"),
@@ -1266,6 +1425,7 @@ fn config_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, omitted: &mut V
             Column::Material(body) => json!({"material": body}),
             Column::Appearance(body) => json!({"appearance": body}),
             Column::ComponentAppearance(_) | Column::FaceAppearance(_) => return Err("component or face appearance columns".into()),
+            Column::SuppressOccurrence(_) => return Err("occurrence suppression columns".into()),
             Column::SuppressFolder(_) => return Err("timeline folder suppression columns".into()),
         };
         out.push(step("config.column", params));

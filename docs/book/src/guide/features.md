@@ -62,6 +62,11 @@ does the same.
 | Construct | offset plane (at a distance or through a point), plane at angle, plane along path |
 | Inspect | measure, section analysis, interference, compare bodies, curvature comb and map, zebra, draft, minimum radius, isocurves, centre of mass, surface types |
 
+**Move/Copy** (M) can move several parts in succession. Select a body or component, position it
+and click **Apply**. The window stays open with the selection cleared, ready for the next part.
+To move the same part again, select it again. **Done** applies the last move and closes the
+window. **Cancel** discards the current preview and keeps moves and copies already applied.
+
 **Surface Types** (Solid › Inspect) colours every face by the surface the kernel stores it on, in
 the same colours as Component Colors: a plane keeps the body grey, and a cylinder, cone, sphere,
 torus, B-spline, NURBS surface, revolved profile, blend or sweep each has a colour of its own. Use
@@ -74,21 +79,25 @@ it with how long that feature took to build (the kernel keeps no time per face).
 its own setting, as with Component Colors. Scripts and agents use `inspect.surface_types` to turn
 it on or off and `inspect.face_kernel_info` for the same data.
 
-**Quick measurement** (off by default; turn it on under Preferences › Interface): with edges,
-faces, sketch curves or points selected, the view's bottom right corner, above History, shows
-what they measure: an edge's length (Ø and R for a round one), a face's area and perimeter, a point's
-position, two items' distance and angle, several edges' or faces' total. A click copies it. The Measure tool
-(I) does more. With its **Spacing of several holes** option ticked, three or more round edges or
+**Quick measurement** shows the size of your selection in the bottom right corner of the view,
+above History. It is off by default. To turn it on, open Measure (**I**), tick
+**Quick measurement on selection** and close Measure. You can also use **Display › Show › Quick measurement**
+on the navigation bar, press **S** and search for **Quick Measurement**, or use
+**Preferences › Graphics › In the view › Quick measurement**. All four controls change the same setting.
+
+Select an edge for its length, a circle for its diameter and radius, a face for its area and
+perimeter, or a point for its position. Select two items for their distance or angle. Click the
+readout to copy it. For a distance, the click also shows or hides the X, Y and Z offsets.
+
+The Measure tool (**I**) does more. With its **Spacing of several holes** option ticked, three or more round edges or
 holes measure together: the gap between each neighbouring pair in order along the row, the span,
 whether the spacing is even (and the gap that differs when a hole is left out), and for a bolt
 circle its pitch-circle diameter and the angle between holes.
 
-To measure the total length of a mixed chain of three or more lines, arcs or other sketch curves,
-turn on Quick measurement, then add the curves to the selection with Shift-click. The readout
-shows their count and combined length, including arc lengths, and updates as the selection changes.
-The curves need not be connected. Selecting only faces or sketch regions instead totals their area.
-For one or two items, use the readout or the Measure tool (I); two items show their distance and
-angle rather than a cumulative path length.
+With Quick measurement on, Shift-click two or more edges or sketch curves to see their count
+and combined length, including arc lengths. The curves need not be connected. Two edges also
+show their distance or angle when available. Selecting three or more faces or sketch regions
+shows their total area.
 
 **Scale bar** (off by default; turn it on in the View menu at the right end of the navigation bar): the view's
 bottom left corner shows a bar and the length it stands for, such as `20 mm`. The length is a round
@@ -437,6 +446,12 @@ Fillets and chamfers handle straight edges between planar faces, whole smooth lo
 neighbouring edges with mitred or spherical corners, and closed chains of curved edges (a rolling
 ball). See the roadmap's [known limitations](https://github.com/tangency-labs/solidcraft/blob/main/docs/roadmap-detail.md#known-limitations) for the rest.
 
+**Corners** in the Chamfer dialog shows when three or more of the picked edges meet at a corner
+and every edge that meets there is picked, such as all three edges of a box corner. It sets how the chamfers close that corner. **Mitre**, the
+default, runs the chamfers on until they meet in a point. **Chamfer** cuts the corner itself off
+with a flat face through the ends of the chamfers. A chamfered corner is made for equal-distance
+chamfers only, so the row is greyed out for a chamfer with two distances or an angle.
+
 **Continuity** in the Fillet dialog controls how the round meets the adjacent faces.
 **Tangent (G1)**, the default, uses a circular section. **Curvature (G2)** matches both
 the tangent plane and the curvature of each face along the join. Where the round meets
@@ -491,7 +506,9 @@ need to pick faces. It is meant for a pattern or a casting that splits at a part
 are the faces that run along the direction of pull, which is square to the parting plane: flat
 sides, and the round sides of bosses and holes whose axis runs along the pull. Tops and bottoms,
 which face along the pull, are left alone, and so are rounds the parting plane cuts through their
-axis, which have natural draft. Certain shapes are refused, including a face that leans back
+axis, which have natural draft. A hole whose axis lies in the parting plane has natural draft too,
+since each half is open at the parting line; a long or small one is often cored when cast.
+Certain shapes are refused, including a face that leans back
 toward the parting plane (an undercut), a hole or inside round not square to the parting plane,
 and a round that can't follow the drafted walls. The refusal, shown in the dialog, names the faces
 and says how to deal with them. **Keep undrafted** leaves a face exactly
@@ -798,7 +815,7 @@ still be added through `set`. The fields of the common features:
 | Extrude | `extent`: {`distance`, `direction`: positive\|negative\|symmetric, `distance2`, `start_offset`, `through_all`, `taper`, `taper2`, `to`, `to_offset`, `from`}; `operation`: new_body\|join\|cut\|intersect; `targets`; `profiles`; `sketch`; `thin`: {`curves`, `thickness`, `side`: center\|inside\|outside\|two_sides, `thickness2`} |
 | Revolve | `angle`, `angle2`, `symmetric`, `axis`, `to`, `operation`, `targets`, `profiles`, `sketch` |
 | Fillet | `radius`, `edges` (a point on each edge), `body`, `style`, `edge_radii` (one radius per edge) |
-| Chamfer | `distance`, `distance2` or `angle`, `flip`, `edges`, `body` |
+| Chamfer | `distance`, `distance2` or `angle`, `flip`, `edges`, `body`, `corner` (mitre\|chamfer) |
 | Box | `length`, `width`, `height`, `corner`, `operation` |
 | Cylinder | `radius`, `height`, `base`, `axis`, `operation`, `references` (an `edge` point and a `distance` each, as a hole's) |
 | Hole | `diameter`, `depth`, `position`, `direction`, `hole` (simple, drilled, counterbore, countersink), `thread`, `to`, `references` (an `edge` point and a `distance` each), `far` (a counterbore or countersink on the far side) |
