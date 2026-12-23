@@ -9249,6 +9249,37 @@ fn a_waiter_runs_deferred_checks_and_a_cancel_or_a_drop_ends_them() {
     assert!(!ImportChecks::run_deferred(|| true) && !ImportChecks::run_deferred(|| true), "checks nobody holds are not run");
 }
 
+/// A waiter whose own stop token stops while it runs deferred checks stops after that part, as
+/// it would while waiting for a thread: it returns Stopped, the rest is left for the frames, and
+/// the run goes on. The deferred checks run under the run's own tokens, not the waiter's.
+#[test]
+fn a_waiter_stopped_by_its_own_token_leaves_the_deferred_checks() {
+    let hair = hair_step_body(3e-4, 1e-3);
+    let at = [IDENTITY, translation([20.0, 0.0, 0.0])];
+    let (want, _) = heal_run(&hair, &at, 2);
+
+    let _defer = DeferredHere::on();
+    let (jobs, heals) = part_jobs(&hair, &at);
+    let checks = ImportChecks::start(jobs, heals, 2, None);
+    let token = solidcraft_smlib::stop::Stop::new();
+    let stopper = token.clone();
+    let mut asked = 0;
+    // The waiter's closure never says stop: its token stops when the first part is done.
+    let waited = token.within(|| {
+        checks.wait_until(|| {
+            asked += 1;
+            if asked > 1 {
+                stopper.stop();
+            }
+            false
+        })
+    });
+    assert_eq!(waited, ImportCheckWait::Stopped, "the waiter's own token stops it");
+    assert_eq!(checks.progress().map(|p| p.done), Some(1), "the rest is left for the frames");
+    assert!(!checks.cancelling(), "the run goes on");
+    assert_eq!(checks.wait().as_deref(), Some(&want), "a waiter runs the rest");
+}
+
 /// The model that shows an import may let its bodies' kernel forms go before their deferred
 /// checks run (#19629). The checks and the heal run on the forms the read left, as they would
 /// have in the read, not on forms made again from the record, which are not always the same

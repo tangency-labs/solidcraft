@@ -730,8 +730,11 @@ impl Shared {
     /// returns `None` without stopping a run other sessions share.
     fn wait_until(&self, mut stop: impl FnMut() -> bool) -> Option<Settled> {
         // Deferred checks have no thread to wait for: the waiter runs them, a part at a time,
-        // until they end or it stops (leaving the rest deferred).
-        if self.is_deferred() && (stop() || !self.run_deferred(&mut || !stop())) {
+        // until they end or it stops (leaving the rest deferred). They run under the run's own
+        // tokens, which replace the waiter's, so the waiter's token is read here first.
+        let waiter = solidcraft_smlib::stop::current();
+        let waiter_stopped = || waiter.as_ref().is_some_and(|s| s.is_stopped());
+        if self.is_deferred() && (stop() || !self.run_deferred(&mut || !stop() && !waiter_stopped())) {
             return None;
         }
         let mut g = self.settled.lock().unwrap_or_else(PoisonError::into_inner);
