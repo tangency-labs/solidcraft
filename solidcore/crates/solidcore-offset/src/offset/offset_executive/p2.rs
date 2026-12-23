@@ -3062,6 +3062,18 @@ impl OffsetExecutive {
             // among them, which filled the cavity in. The regions kept are the material
             // ones, read from the faces ([`p5::alternating_void_flags`]); the cavity's
             // walls stay, between a kept region and one that is not.
+            // (not upstream, #37378) where a skin moved over another whole, the material is what
+            // the winding says; the caller asks for it once the body with every skin passed
+            let nested = super::breakthrough::material_past_swallowed_skins(
+                kernel,
+                &mut result,
+                &void_sides,
+            )?;
+            if nested.is_some() {
+                self.set_skin_swallowed();
+            }
+            let nested = nested.filter(|_| self.drop_swallowed());
+            let dropped = nested.is_some();
             let (material, has_winding) = if !select
                 && self.operation() == OffsetOperation::LocalOperation
             {
@@ -3070,13 +3082,7 @@ impl OffsetExecutive {
                         super::breakthrough::material_regions_by_winding(&result, notifications);
                     super::breakthrough::clear_void_side_orientations(&result, notifications)?;
                     (winding?, true)
-                } else if let Some(material) = super::breakthrough::material_past_swallowed_skins(
-                    kernel,
-                    &mut result,
-                    &void_sides,
-                )? {
-                    // (not upstream, #37378) a skin moved over another whole
-                    self.set_skin_swallowed();
+                } else if let Some(material) = nested {
                     (material, true)
                 } else {
                     let alt = crate::topology::brep::p5::alternating_void_flags(&result)?
@@ -3145,9 +3151,7 @@ impl OffsetExecutive {
                 // (not upstream) the outer skin did not close and was dropped, and the hollows
                 // of the body or its other pieces were kept as the body: refused as the same skin
                 // alone is (not one that closed and lies inside another piece's material now)
-                if !self.skin_swallowed()
-                    && super::breakthrough::moved_skin_lost(&result, &moved_skin)?
-                {
+                if !dropped && super::breakthrough::moved_skin_lost(&result, &moved_skin)? {
                     let what = crate::error::offset::Unsoundness::NotManifoldSolid;
                     return Err(SolidError::offset(
                         OP_EXTENDED,
