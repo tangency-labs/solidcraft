@@ -271,7 +271,8 @@ pub enum ExtendNote {
     /// Said beside [`ExtendNote::StandsAlone`]: no reference face was given ([`ExtendOptions::face`])
     /// and the picked edges don't settle it, two faces lying beside equally many of them (one
     /// picked edge's always do). The strip leaves the one, its angle measured from it; the other
-    /// would turn it another way.
+    /// would turn it another way. Not said along a fixed direction ([`ExtendOptions::direction`]),
+    /// which takes nothing from the face.
     ReferenceFaceTaken {
         /// A point on the face taken, clear of its edges, in the body's frame, and one on the
         /// other face: what `face` takes to use it instead. `None` where the kernel finds none.

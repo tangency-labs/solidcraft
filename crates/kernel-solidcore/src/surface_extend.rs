@@ -3232,11 +3232,16 @@ fn lies_however_short(
     let mut reach = longest;
     let mut lies = false;
     for halved in 0..=PROBE_HALVINGS {
-        if let Ok(strip) = build(reach) {
-            lies = on_the_body(&strip, reach)?;
-            if !lies {
-                break;
+        match build(reach) {
+            Ok(strip) => {
+                lies = on_the_body(&strip, reach)?;
+                if !lies {
+                    break;
+                }
             }
+            // Stopped, not refused: no answer.
+            Err(e @ KernelError::Stopped(_)) => return Err(e),
+            Err(_) => {}
         }
         if halved == PROBE_HALVINGS || reach / 2.0 < PROBE_CLEARANCE * tol {
             break;
