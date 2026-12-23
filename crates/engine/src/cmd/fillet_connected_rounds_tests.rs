@@ -31,6 +31,67 @@ fn volume(s: &mut Session) -> f64 {
     value["total"]["volume_mm3"].as_f64().unwrap()
 }
 
+/// #36397. Only the edge common to both faces may be passed to the blend.
+#[test]
+fn between_faces_rounds_only_the_shared_edge_of_a_cube() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":30,"width":30,"height":30,"body_name":"Block"}));
+    let reply = run(&mut s, "solid.fillet", json!({"between_faces":[[15,15,30],[15,0,15]],"radius":3}));
+    let picks = reply["picks"].as_array().unwrap();
+    assert_eq!(picks.len(), 1);
+    assert_eq!(picks[0]["edge"], "F1:+z|F1:-y");
+    assert_eq!(picks[0]["pick"], json!([15., 0., 30.]));
+}
+
+#[test]
+fn between_faces_saves_only_the_common_edge() {
+    for faces in [json!([[20, 15, 10], [20, 0, 5]]), json!(["F1:-y", "F1:+z"])] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Block"}));
+        run(&mut s, "solid.fillet", json!({"between_faces":faces,"radius":2}));
+        let f = s.doc.features.last().unwrap();
+        let FeatureKind::Fillet { faces, edges, tangent_chain, .. } = &f.kind else { panic!() };
+        assert!(faces.is_empty() && !tangent_chain);
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].0, Vec3::new(20., 0., 10.));
+        assert_eq!(f.edge_names.len(), 1);
+        assert!(!f.edge_names[0].is_empty());
+        let bytes = crate::io::write_design_container(&s.doc).unwrap();
+        let reopened = Session::new(crate::io::read_design(&bytes).unwrap());
+        let saved = reopened.doc.features.last().unwrap();
+        assert_eq!(saved.edge_names, f.edge_names);
+        let FeatureKind::Fillet { faces, edges, tangent_chain, .. } = &saved.kind else { panic!() };
+        assert!(faces.is_empty() && !tangent_chain);
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].0, Vec3::new(20., 0., 10.));
+    }
+}
+
+#[test]
+fn between_faces_refuses_invalid_pairs_without_changing_the_design() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Block"}));
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10,"corner":[50,0,0],"body_name":"Other","operation":"new"}));
+    let before = s.doc.to_json();
+    for (args, reason) in [
+        (json!({"between_faces":[[20,15,10],[20,15,0]]}), "share an edge"),
+        (json!({"between_faces":[[20,15,10],[10,15,10]]}), "different faces"),
+        (json!({"between_faces":[[20,15,10],[60,15,10]]}), "one solid"),
+        (json!({"between_faces":[[20,15,10]]}), "two faces"),
+        (json!({"between_faces":[[20,15,10],[20,0,5]],"faces":[[20,15,10]]}), "without"),
+        (json!({"between_faces":true,"faces":[[20,15,10],[20,0,5]]}), "two faces"),
+        (json!({"between_faces":[[20,15,10],[20,0,5]],"edges":[[40,0,5]]}), "edges"),
+        (json!({"between_faces":[[20,15,10],[20,0,5]],"tangent_chain":true}), "tangent_chain"),
+        (json!({"between_faces":[[20,15,10],[20,0,10]]}), "inside one face"),
+    ] {
+        let mut p = args;
+        p["radius"] = json!(2);
+        let err = s.execute("solid.fillet", &p).unwrap_err().to_string();
+        assert!(err.contains(reason), "{p}: {err}");
+        assert_eq!(s.doc.to_json(), before);
+    }
+}
+
 /// Refs #9582: replay the reported two vertical edges, rather than a different round.
 #[test]
 fn reported_two_edge_round_on_a_74_by_50_by_45_block() {
@@ -1862,4 +1923,29 @@ fn a_g2_round_at_two_close_bosses_saved_by_0_69_0_reopens_as_saved_and_takes_ano
         run(&mut opened, "timeline.edit", json!({"feature": round, "set": {"radius": radius}}));
         is(&mut opened, radius, want);
     }
+}
+
+/// #37479: a cylinder's rim with two round notches side by side, a variable fillet of one radius
+/// all along what is left of it. The round touches the cylinder's side along its rail and meets
+/// the same side at an angle where it ends, past the notch, and slivers of the side along the
+/// rail were taken for creases, so it was refused ("lies on the body's boundary away from its
+/// creases"). A variable fillet whose radius does not vary is the constant fillet.
+#[test]
+fn a_variable_fillet_of_one_radius_along_a_twice_notched_rim_is_the_constant_fillet() {
+    let volume_with = |fillet: serde_json::Value| {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 8, "height": 10, "base": [0, 0, 0], "operation": "new", "body_name": "Block"}));
+        for at in [[8.0, 0.0], [4.972879746165315, 6.266615277019867]] {
+            run(&mut s, "solid.cylinder", json!({"radius": 3.2, "height": 6, "base": [at[0], at[1], 5], "operation": "cut", "targets": ["Block"]}));
+        }
+        run(&mut s, "solid.fillet", fillet);
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        volume(&mut s)
+    };
+    let rim = [-7.999934255296356, 0.03243317647002506, 10.0];
+    let edges = json!([rim, [4.8, 0, 10]]);
+    let constant = volume_with(json!({"edges": edges, "radius": 2}));
+    let variable = volume_with(json!({"edges": edges, "type": "variable", "radius": 2, "radius2": 2, "start": rim}));
+    println!("constant {constant}, variable {variable}");
+    assert!((variable - constant).abs() < 1e-6 * constant, "{variable}, constant {constant}");
 }
