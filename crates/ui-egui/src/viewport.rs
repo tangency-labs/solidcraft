@@ -10830,6 +10830,8 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     if !matches!(&app.viewport.hover, Some(Hit::Face { .. })) || !brush_face_hover(app) {
         hover_drawn(&app.viewport.hover).hash(&mut h);
     }
+    // The same face is lit under one tool and not under another.
+    app.viewport.hover.as_ref().is_some_and(|hit| crate::pick_policy::lights(app, hit)).hash(&mut h);
     app.viewport.hover_profile_behind.hash(&mut h);
     if let Some(input) = app.dialog.as_ref().and_then(|d| d.coplanar_face_profiles(0)) {
         for item in input.items.iter().filter(|item| matches!(item, Sel::Face { .. })) {
@@ -11585,7 +11587,8 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     // Component hover expands through the same occurrence selection as a Browser row.
     // Render's appearance drop target; a whole-object selection mode lights its pick below.
     let component_hover = crate::render_workspace::assign::hover(app).map(|sel| displayed_selection(app, sel));
-    let hover = app.viewport.hover.as_ref().filter(|_| component_hover.is_none());
+    // A face the running sketch tool does nothing with is not lit (`pick_policy::lights`).
+    let hover = app.viewport.hover.as_ref().filter(|hit| component_hover.is_none() && crate::pick_policy::lights(app, hit));
     // The faces, edges and planes of the joint whose row or symbol is under the pointer (#27919).
     let joint_refs = crate::joint_references::hovered_joint(app).map(|id| crate::joint_references::references(app, id)).unwrap_or_default();
     // What the model scene sizes its reference geometry by (construction axes and points), at the target.

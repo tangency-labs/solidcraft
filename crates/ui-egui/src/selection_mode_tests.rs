@@ -518,3 +518,23 @@ fn pick_only_in_this_sketch_takes_its_own_profile_under_a_smaller_one() {
     h.app.preferences.sketch_picks_inside_only = true;
     assert_eq!(profile(&h), Some(own), "on: the sketch's own profile");
 }
+
+/// A sketch tool that does nothing with a model face leaves the face under the pointer unlit; an
+/// edge, and a face under a tool that takes faces, light as before.
+#[test]
+fn a_face_is_lit_under_a_sketch_tool_only_when_the_tool_takes_faces() {
+    let mut h = Harness::new();
+    stacked(&mut h);
+    let top = face(&h, "Base", true);
+    let edge = Hit::Edge { body: "Base".into(), index: 0, mid: Vec3::ZERO, point: Vec3::ZERO };
+    let lights = |h: &Harness, hit: &Hit| crate::pick_policy::lights(&h.app, hit);
+    assert!(lights(&h, &top), "no tool");
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    assert!(lights(&h, &top), "a sketch with no tool");
+    for (cmd, lit) in [("sketch.line", false), ("sketch.trim", false), ("sketch.dimension", false), ("sketch.project", true)] {
+        h.app.start(cmd);
+        h.frames(1);
+        assert_eq!(lights(&h, &top), lit, "{cmd}");
+        assert!(lights(&h, &edge), "{cmd}");
+    }
+}

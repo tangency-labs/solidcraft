@@ -1644,6 +1644,13 @@ pub fn places_points(t: &Tool) -> bool {
     }
 }
 
+/// Whether a click with tool `id` can take model geometry as such (a face to project, to
+/// intersect or to draw on), not only points and curves of the sketch. A tool with no mode of
+/// its own counts as one that can.
+pub(crate) fn picks_model(id: &str) -> bool {
+    matches!(mode(id), None | Some(Mode::ModelRef | Mode::Steps))
+}
+
 fn mode(id: &str) -> Option<Mode> {
     if solidcraft_engine::cmd::construction_line_mode(id).is_some() {
         return Some(Mode::Construction);

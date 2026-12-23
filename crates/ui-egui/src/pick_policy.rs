@@ -8,6 +8,9 @@
 //! - the running tool ([`tool_kinds`], a table keyed by command id);
 //! - the selection mode and its pick filters ([`crate::selection_mode::kinds`]).
 //!
+//! What is lit is asked separately ([`lights`]): the hover stays what the pointer is on, which
+//! snapping reads, and the highlight leaves out what the running tool does nothing with.
+//!
 //! Nothing is stored: the sets are read from the app whenever a pick is asked for, so they can't
 //! fall behind a tool, a filter or an environment that changed. A dialog's active input still
 //! decides its own picks ([`crate::dialogs::Dialog::candidate_on`]), and Pick only in this sketch
@@ -15,6 +18,7 @@
 
 use crate::SolveApp;
 use crate::selection::{self, Accept};
+use crate::tools::{Kind, Tool};
 use crate::viewport::Hit;
 
 /// The handles a dialog or an editor draws in the view (a member end, a centreline, a pattern
@@ -78,6 +82,28 @@ pub(crate) fn tool_takes(app: &SolveApp, cmd: &str, hit: &Hit) -> bool {
 pub(crate) fn idle_takes(app: &SolveApp, hit: &Hit) -> bool {
     let kind = kind_of(hit);
     kind & crate::selection_mode::kinds(app) != 0 && kind & environment_kinds(app) != 0
+}
+
+/// Whether a click with the running `tool` can act on a model face. Tools outside a sketch keep
+/// their faces, and so does every tool of a 3D sketch, where a face gives a point its depth.
+fn tool_takes_faces(app: &SolveApp, tool: &Tool) -> bool {
+    if !tool.cmd.starts_with("sketch.") || crate::sketch3d::active(app) {
+        return true;
+    }
+    match tool.kind {
+        Kind::Brush3d => true,
+        Kind::Draw(_) | Kind::HorizontalVertical | Kind::Dimension => false,
+        // Parallel, Perpendicular and Tangent take a face as a plane.
+        Kind::Pick(_) => crate::tools::takes_plane_pick(tool.cmd),
+        Kind::Ext => crate::sketch_tools::picks_model(tool.cmd),
+    }
+}
+
+/// Whether the hovered `hit` is lit. A face under a sketch tool that takes no face is not: the
+/// tool does nothing with it, and lit whole it hides the sketch drawn on it. It stays the hover,
+/// so its snap points still wake and show ([`crate::snap_wake`]): those are what the tool takes.
+pub(crate) fn lights(app: &SolveApp, hit: &Hit) -> bool {
+    !matches!(hit, Hit::Face { .. }) || app.tool.as_ref().is_none_or(|tool| tool_takes_faces(app, tool))
 }
 
 #[cfg(test)]
