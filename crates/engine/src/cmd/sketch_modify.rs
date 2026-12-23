@@ -4957,7 +4957,7 @@ fn chain(sk: &Sketch, start: usize, pool: &[usize], picks: &[usize]) -> (Vec<(us
             let others: Vec<usize> = near(at)
                 .into_iter()
                 .filter(|c| *c != from && meets(*c, at))
-                .filter(|c| picked.contains(c) || *c == start || !(runs_across(*c, from) || runs_across(*c, start)))
+                .filter(|c| picks.contains(c) || *c == start || !(runs_across(*c, from) || runs_across(*c, start)))
                 .collect();
             let chosen = match others.as_slice() {
                 [only] => *only,

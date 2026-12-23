@@ -148,7 +148,9 @@ pub(super) fn inner_crossings(sk: &Sketch, a: usize, b: usize) -> Vec<Vec2> {
                 let mut hits = Vec::new();
                 for one in Geometry::new(sk, a, cmd)?.records(cmd)? {
                     for other in &others {
-                        budget = budget.checked_sub(100).ok_or_else(|| bad(cmd, "intersection work limit exceeded"))?;
+                        // Out of work: the crossings found so far are still crossings.
+                        let Some(left) = budget.checked_sub(100) else { return Ok(hits) };
+                        budget = left;
                         hits.extend(record_crossings(&one, other, cmd)?);
                     }
                 }

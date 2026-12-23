@@ -212,6 +212,23 @@ fn offset_chain_passes_over_a_helper_line_that_crosses_the_spline() {
     assert_eq!(offset(json!([[0, 96], [-20, 130]]), false).unwrap(), (4, 2), "a line that goes on from the end is taken along");
 }
 
+/// #37106: a picked construction curve that crosses the first pick is not passed over, whichever
+/// way the shape could close without it.
+#[test]
+fn offset_chain_never_leaves_out_a_picked_curve_that_crosses_the_first() {
+    let mut s = new_sketch();
+    let sides = run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]], "construction": true}));
+    let points = json!([[10, 0], [8, -10], [5, 5], [0, 10]]);
+    let made = run(&mut s, "sketch.spline.control_point", json!({"points": points, "construction": true, "connect": false}));
+    let (side, spline) = (ids(&sides["curves"])[0].clone(), ids(&made["curves"])[0].clone());
+    let sk = sketch(&s);
+    let at = |id: &str| sk.curve_index(id).unwrap();
+    let pool: Vec<usize> = (0..sk.curves.len()).collect();
+    let (order, closed, strays) = chain(&sk, at(&side), &pool, &[at(&side), at(&spline)]);
+    assert!(closed && order.iter().any(|(c, _)| *c == at(&spline)), "{order:?}");
+    assert!(strays.is_empty(), "{strays:?}");
+}
+
 /// #29333: `construction: true` makes every offset curve construction, on both sides and in every
 /// instance, so the offsets add no profile. The curves stay construction when the distance
 /// changes and the offset is rebuilt. Without it, the offset curves are normal geometry.
