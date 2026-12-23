@@ -491,8 +491,9 @@ pub fn patch_region(plane: &Plane, region: &Region2) -> Result<Body> {
     with_history(body, same, h, &[])
 }
 
-/// The record tolerance of a planar patch (mm): the kernel's working tolerance.
-const PATCH_TOLERANCE: f64 = 1e-5;
+/// The record tolerance of a sheet whose faces and edges are exact to rounding, a planar patch or
+/// a T-spline sheet (mm): the kernel's working tolerance, at any size.
+pub(crate) const PATCH_TOLERANCE: f64 = 1e-5;
 
 /// A record tolerance for geometry spanning `points`: 10⁻⁶ of its size, at least 10⁻⁵ mm (the
 /// kernel's working tolerance).

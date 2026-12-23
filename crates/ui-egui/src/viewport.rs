@@ -7181,16 +7181,19 @@ fn edge_pickable(app: &SolveApp, mesh: &solidcraft_engine::geom::Mesh, index: us
 /// What is under `pos`, reusing the last answer while the cursor, the camera and the model are
 /// unchanged.
 pub(crate) fn pick_cached(app: &mut SolveApp, proj: &Proj, pos: Pos2) -> Vec<Hit> {
-    pick_cached_with(app, proj, pos, None)
+    let hits = pick_cached_with(app, proj, pos, None);
+    crate::tspline_edit::past_own_sheet(app, pos, hits)
 }
 
 /// Hover should not scan a whole large mesh while its index is being built.
 pub(crate) fn pick_hover(app: &mut SolveApp, proj: &Proj, pos: Pos2, ctx: &egui::Context) -> Vec<Hit> {
-    pick_cached_with(app, proj, pos, Some(ctx))
+    let hits = pick_cached_with(app, proj, pos, Some(ctx));
+    crate::tspline_edit::past_own_sheet(app, pos, hits)
 }
 
 fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option<&egui::Context>) -> Vec<Hit> {
-    // The T-spline net editor picks its own markers and nothing else.
+    // The T-spline net editor picks its own markers and nothing else; while it picks the edges a
+    // side attaches to, the model's, as any edge input does (`pick_cached` leaves the sheet out).
     if crate::tspline_edit::active(app) {
         return crate::tspline_edit::hit(app, proj, pos).map(|handle| Hit::TsplineMarker { handle }).into_iter().collect();
     }
@@ -13999,6 +14002,15 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 // A note's callout: selected, or edited in place on a double-click.
             } else if app.tool.is_none() && app.dialog.is_none() && crate::model_weld_symbols::click(app, p, resp.double_clicked()) {
                 // A weld's symbol: its weld selected, or opened in the Weld panel on a double-click.
+            } else if crate::tspline_edit::owns_pointer(app, &proj, p) {
+                // A click on a T-spline weight ring's band or a fill's rim marker is the ring's or
+                // the marker's: it picks nothing under it and keeps the cage picks.
+            } else if crate::tspline_edit::rim_click(app, &proj, p, add) {
+                // A plain click on a fill's rim in the cage editor marks the rim there.
+            } else if crate::dialogs_tspline::click(app, &proj, p, cand.as_ref().map(|(hit, _)| hit), add) {
+                // T-spline Fill's Opening: a click on a rim marker is the marker's, and a plain
+                // click on a rim edge already picked marks the rim at the point clicked, from this
+                // same edge pick (Ctrl or Shift+click still unpicks it, below).
             } else if let Some((Hit::TsplineMarker { handle }, None)) = &cand {
                 // A control point or grid square of the T-spline net editor.
                 crate::tspline_edit::apply_picks(app, std::iter::once(*handle), add, allow_toggle);
@@ -14396,6 +14408,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 // A centreline of the Frame Member being made: its Remove Tube menu (#15705).
             } else if crate::loft_handles::open_menu(app, p) {
                 // A section's outline in a loft dialog: its Add Connector menu (#16528).
+            } else if crate::dialogs_tspline::open_menu(app, p) {
+                // A rim marker of T-spline Fill's Opening: Corner, Straight, Remove.
             } else if crate::tspline_edit::open_menu(app, p) {
                 // The T-spline cage editor: its menu, on the hovered point, line or square.
             } else if app.preferences.right_click_confirms {

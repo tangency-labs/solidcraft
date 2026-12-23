@@ -2676,7 +2676,9 @@ impl Dialog {
             Kind::Part(_) | Kind::PartSize(_) | Kind::InsertDrawing(_) | Kind::InsertAirfoil(_) => return true,
             Kind::PartingDraft { .. } => return !cfg!(target_arch = "wasm32"),
             Kind::Pulley(_) => return true,
-            // Nothing shows until the plane is picked: the grid has no place before it.
+            // Nothing shows until the plane is picked (the grid has no place before it), or for an
+            // Opening the rim's first edge: until the rim closes, the preview's refusal is the tool's
+            // message.
             Kind::Tspline(_) => return self.inputs.first().is_some_and(|i| !i.items.is_empty()),
             Kind::TsplineEdit(_) => return false,
             // Web previews run synchronously; a modelled thread can take seconds.
@@ -4031,7 +4033,7 @@ impl Dialog {
                 }
             } else if !inp.items.iter().any(|y| selection::same_item(y, &x)) {
                 inp.items.push(x);
-            } else if inp.chain == Some(true)
+            } else if inp.chained()
                 && inp.chain_written.iter().any(|y| selection::same_item(y, &x))
                 && !inp.chain_seeds.iter().any(|(y, _)| selection::same_item(y, &x))
             {
@@ -4117,9 +4119,10 @@ impl Dialog {
         let weld = matches!(self.kind, Kind::Weld(_));
         let boundary = matches!(self.kind, Kind::Surface(crate::dialogs_surface::Surf::Boundary { .. }));
         for (index, inp) in self.inputs.iter_mut().enumerate() {
-            if inp.chain != Some(true) || inp.items == inp.chain_written {
+            if !inp.chained() || inp.items == inp.chain_written {
                 continue;
             }
+            let (tangent, loops) = (inp.chain == Some(true), inp.open_loops);
             let listed = selection::ItemSet::of(&inp.items);
             let written = selection::ItemSet::of(&inp.chain_written);
             let gone = selection::ItemSet::of(inp.chain_written.iter().filter(|x| !listed.contains(x)));
@@ -4143,7 +4146,7 @@ impl Dialog {
                         continue;
                     }
                     None if weld => crate::dialogs_weld::tangent_curves(s, &x),
-                    None => input_curve_chain(s, &x, boundary && index == 0),
+                    None => seed_chain(s, &x, tangent, loops, boundary && index == 0),
                 };
                 if old && chain.iter().any(|y| gone.contains(y)) {
                     continue;
@@ -4360,6 +4363,34 @@ fn fillet_edges(s: &Session, sel: &Sel, chain: bool) -> Vec<Sel> {
         }
     }
     picked
+}
+
+/// What a pick `sel` brings into an input whose chains are `tangent` (Tangent Chain) and `loops`
+/// (the open-loop chain, [`selection::SelInput::open_loops`]): an open edge's whole closed loop
+/// first; otherwise its curve chain with Tangent Chain on
+/// (`loop_order` as [`input_curve_chain`] takes it); otherwise the pick alone.
+fn seed_chain(s: &Session, sel: &Sel, tangent: bool, loops: bool, loop_order: bool) -> Vec<Sel> {
+    if loops && let Some(open) = open_loop_edges(s, sel) {
+        return open;
+    }
+    if tangent { input_curve_chain(s, sel, loop_order) } else { vec![sel.clone()] }
+}
+
+/// The open loop an edge pick lies on (`ModelBody::open_loop`, the record's topology): the pick
+/// first, then each edge round the loop. `None` for any other pick, an edge of two faces, and open
+/// edges that branch or end before the loop closes.
+fn open_loop_edges(s: &Session, sel: &Sel) -> Option<Vec<Sel>> {
+    let Sel::Edge { body, index, .. } = sel else { return None };
+    let st = crate::open_meshing::session_world(s);
+    let b = st.body(body)?;
+    let m = b.mesh();
+    let mut out = vec![sel.clone()];
+    for i in b.open_loop(*index)? {
+        if i != *index {
+            out.push(Sel::Edge { body: body.clone(), index: i, point: polyline_mid(m.edges.get(i)?) });
+        }
+    }
+    Some(out)
 }
 
 /// What a pick into an input with Tangent Chain on stands for: an edge with every edge that

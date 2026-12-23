@@ -1206,6 +1206,8 @@ pub struct Tokens {
     pub sketch_mode_tint: f32,
     /// Footer navigation icon size.
     pub sketch_footer_icon_size: f32,
+    /// A T-spline cage point's weight ring radius at weight 1, on screen: weight 8 doubles it.
+    pub weight_ring_radius: f32,
     /// Extra section heading letter spacing as a fraction of font size.
     pub font_section_tracking: f32,
     pub app_bar: Color32,

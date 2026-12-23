@@ -1,0 +1,1 @@
+make: a T-spline sheet's record carries the kernel's working tolerance (1e-5 mm) at any size, as a planar patch does, instead of a millionth of its corner diagonal: the same faces and edges, but a join, trim or thicken of a sheet over 10 mm across works to the tighter tolerance

@@ -72,7 +72,16 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
             json!({"type":"surface_tspline","definition":{
                 "placement":{"origin":[2,3,4],"axes":[[1,0,0],[0,1,0],[0,0,1]]},
                 "degree":[1,1],"s":[0,1],"t":[0,1],"runs":[{"column":[0,0,1]},{"column":[1,0,1]},{"row":[0,0,1]},{"row":[1,0,1]}],
-                "points":[[0,0,0],[10,0,0],[0,10,0],[10,10,0]],"weights":[1,1,1,1]}}),
+                "points":[[0,0,0],[10,0,0],[0,10,0],[10,10,0]],"weights":[1,1,1,1]},
+                "attached":[{"side":"t0","body":"B","edges":[[5,0,0]],"order":"g1","pins":[{"edge":[5,0,0],"face":[5,-1,0]}]}]}),
+        ),
+        (
+            "surface_tspline_curves",
+            json!({"type":"surface_tspline","definition":{
+                "placement":{"origin":[2,3,4],"axes":[[1,0,0],[0,1,0],[0,0,1]]},
+                "degree":[1,1],"s":[0,1],"t":[0,1],"runs":[{"column":[0,0,1]},{"column":[1,0,1]},{"row":[0,0,1]},{"row":[1,0,1]}],
+                "points":[[0,0,0],[10,0,0],[0,10,0],[10,10,0]],"weights":[1,1,1,1]},
+                "attached":[{"side":"t1","curves":[{"sketch":1,"curve":"w1"}],"order":"g0"}]}),
         ),
         (
             "dogbone",
