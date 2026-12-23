@@ -327,8 +327,12 @@ mod imp {
         if sizes.is_empty() || sizes.len() > solidcraft_smlib::MAX_POINTS {
             return Err(KernelError::Invalid(format!("{what}: select 1…{} edges", solidcraft_smlib::MAX_POINTS)));
         }
-        if sizes.iter().any(|s| !(s.is_finite() && *s > 1e-6 && *s < 1e6)) {
-            return Err(KernelError::Invalid(format!("{what}: the size must be positive and finite")));
+        if let Some(bad) = sizes.iter().find(|s| !crate::checks::blend_size_ok(**s)) {
+            return Err(crate::checks::blend_size_refusal(
+                *bad,
+                &format!("{what}: the size"),
+                &format!("{what}: the size must be positive and finite"),
+            ));
         }
         Ok(())
     }
@@ -793,9 +797,11 @@ mod imp {
             let edge_ids = smlib_edges_for_blend(edges, order.as_ref());
             let tagged = sb.tagged(0).map_err(|e| failed(what, "tag", e))?;
             // The body's own SMLib form passed its whole check (its feature's end check, kept with
-            // its record): the blend takes it as checked rather than checking it again. Only a
-            // pass is told, and only of the form the check was of (not a shaft's copy).
-            let checked = own_form && crate::validation::known_now(body).is_some_and(|c| c.is_valid());
+            // its record), or is valid by construction (a straight prism over a region proven
+            // simple, whose step skipped the check): the blend takes it as checked rather than
+            // checking it again. Only a pass is told, and only of the form the check was of (not a
+            // shaft's copy).
+            let checked = own_form && (crate::validation::known_now(body).is_some_and(|c| c.is_valid()) || crate::validation::constructed_now(body));
             let blended = if checked { tagged.with_input_checked(|| op(&tagged, edge_ids.as_deref())) } else { op(&tagged, edge_ids.as_deref()) };
             let (r, extra) = blended.map_err(|e| crate::failure::translated(e, |e| match e {
                 SmError::Unsupported => super::unsupported(&format!("this {what}, which SMLib cannot build exactly")),

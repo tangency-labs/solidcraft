@@ -320,7 +320,7 @@ fn inspector(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
         return;
     };
     inspector_header(app, ui, state, index, slot);
-    if !slot.value_icons.is_empty() {
+    if navigation_bar_view::has_value_display(slot) {
         let mut selected = usize::from(app.preferences.navigation_bar.menu_display(slot.id) == MenuDisplay::IconOnly);
         segments(ui, "shows", &mut selected, &["navbar.custom.icon_value", "navbar.custom.icon_only"], |index| {
             app.preferences

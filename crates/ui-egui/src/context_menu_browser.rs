@@ -272,21 +272,19 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
         }
         "ui.moveOccurrence" => {
             if let Some(o) = id_of(p, "occurrence") {
+                // Move/Copy on the components: the panel, on a jointed part too (its Joint Handles
+                // button shows the handles for one move).
                 let path: Vec<u64> =
                     p.get("path").and_then(Value::as_array).map(|p| p.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
                 let path = if path.last() == Some(&o) { path } else { crate::dialogs_move::first_path(app, o) };
                 let paths = crate::browser::selected_occurrence_paths(app, &path);
-                if paths.len() > 1 {
-                    crate::joint_handles::close(app);
-                } else if crate::joint_handles::begin(app, o) {
-                    return true;
-                }
+                crate::joint_handles::close(app);
                 crate::dialogs_move::open_on_occurrences(app, paths, false);
             }
         }
         "ui.canvasVisible" | "ui.canvasLocked" => {
             // One `canvas.edit` for each canvas, merged into one undo step.
-            let (doc, mark) = (app.session.doc.clone(), crate::agent_chat::UndoMark::of(&app.session.undo));
+            let (doc, mark) = (app.session.doc.clone(), crate::undo_merge::UndoMark::of(&app.session.undo));
             for canvas in p.get("canvases").and_then(Value::as_array).into_iter().flatten() {
                 let mut params = p.clone();
                 if let Some(params) = params.as_object_mut() {
@@ -295,7 +293,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 }
                 let _ = app.run("canvas.edit", params);
             }
-            crate::agent_chat::merge_undo(&mut app.session.undo, &doc, &mark, "Edit Canvas");
+            crate::undo_merge::merge_undo(&mut app.session.undo, &doc, &mark, "Edit Canvas");
         }
         "ui.editJoint" | "ui.editJointLimits" | "ui.driveJoint" | "ui.animateJoint" => {
             if let Some(id) = id_of(p, "joint") {
