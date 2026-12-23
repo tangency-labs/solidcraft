@@ -497,6 +497,81 @@ mod tests {
         assert!(notices.iter().any(|n| n.as_str().is_some_and(|t| t.contains("0.50 mm") && t.contains("off the sheet before it"))), "{reply}");
         assert_eq!(s.execute("weld.status", &json!({"id":id})).unwrap()["welds"][0]["notices"].as_array().map(Vec::len), Some(notices.len()));
     }
+    /// #24180 W60: a fillet with legs of 4 along a web 400 long (its bead x from 4 to 8, z from 8
+    /// to 12) runs into a rib standing on the base at x from 6 to 10, y from -2 to 2: they share
+    /// 4 × 2 = 8 mm³ around x 7, y 0, z 9, under the share of the bead that is cut out of it, and
+    /// the note names the rib. The rib moved clear, or only touching the bead's toe, nothing is
+    /// told; moved back, the note is back; suppressed, it is gone.
+    #[test]
+    fn weld_status_names_a_part_the_bead_runs_into() {
+        let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
+        s.execute("solid.box", &json!({"length":60,"width":400,"height":8,"corner":[-30,-200,0],"operation":"new","body_name":"Base"})).unwrap();
+        s.execute("solid.box", &json!({"length":8,"width":400,"height":32,"corner":[-4,-200,8],"operation":"new","body_name":"Web"})).unwrap();
+        s.execute("solid.box", &json!({"length":4,"width":4,"height":6,"corner":[6,-2,8],"operation":"new","body_name":"Rib"})).unwrap();
+        let rib = s.doc.features.last().unwrap().id;
+        let state = s.model.state();
+        let (web, base) = (&state.body("Web").unwrap().body, &state.body("Base").unwrap().body);
+        let side = web.face_hits_by_ray([20.0, 15.0, 20.0], [-1.0, 0.0, 0.0]).unwrap().into_iter().find(|h| (h.point[0] - 4.0).abs() < 1e-6).unwrap();
+        let top = base.face_hits_by_ray([20.0, 15.0, 50.0], [0.0, 0.0, -1.0]).unwrap().into_iter().find(|h| (h.point[2] - 8.0).abs() < 1e-6).unwrap();
+        let weld = json!({"weld_type":"fillet","size":{"z":4},"face":"flat","picks":{"line":[
+            {"face":side.point,"body":"Web","index":side.face},
+            {"face":top.point,"body":"Base","index":top.face}
+        ]}});
+        let id = s.execute("weld.create", &weld).unwrap()["id"].as_u64().unwrap();
+        let schema = serde_json::to_value(output_schema_for::<WeldStatuses>()).unwrap();
+        let notes = |s: &mut Session| {
+            let reply = s.execute("weld.status", &json!({"id":id})).unwrap();
+            assert!(conforms(&schema, &schema, &reply), "{reply}");
+            assert_eq!(reply["welds"][0]["status"], "built", "{reply}");
+            reply["welds"][0].get("notes").and_then(serde_json::Value::as_array).cloned().unwrap_or_default()
+        };
+        let clashes = |s: &mut Session| {
+            let notes = notes(s);
+            let [note] = notes.as_slice() else { panic!("{notes:?}") };
+            assert_eq!((&note["code"], &note["words"]["part"]), (&json!("clash"), &json!("Rib")), "{note}");
+            let near = |key: &str, want: f64| note["values"][key].as_f64().is_some_and(|v| (v - want).abs() < 1e-3);
+            assert!(near("volume", 8.0) && near("x", 7.0) && near("y", 0.0) && near("z", 9.0), "{note}");
+        };
+        clashes(&mut s);
+        // clear of the bead, then with its foot's edge on the bead's toe
+        for corner in [[20, -2, 8], [8, -2, 8]] {
+            s.execute("timeline.edit", &json!({"feature":rib,"set":{"corner":corner}})).unwrap();
+            assert!(notes(&mut s).is_empty(), "the rib at {corner:?}");
+        }
+        s.execute("timeline.edit", &json!({"feature":rib,"set":{"corner":[6,-2,8]}})).unwrap();
+        clashes(&mut s);
+        s.execute("timeline.suppress", &json!({"feature":rib,"suppressed":true})).unwrap();
+        assert!(notes(&mut s).is_empty(), "the rib suppressed");
+    }
+    /// #24180 W60: a weldment moved as one onto a standing part is built again there, so its bead's
+    /// clash is told: carried along, it would keep what was told where it stood.
+    #[test]
+    fn a_weldment_moved_onto_a_part_tells_the_clash_there() {
+        let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
+        s.execute("solid.box", &json!({"length":60,"width":400,"height":8,"corner":[-30,-200,0],"operation":"new","body_name":"Base"})).unwrap();
+        s.execute("solid.box", &json!({"length":8,"width":400,"height":32,"corner":[-4,-200,8],"operation":"new","body_name":"Web"})).unwrap();
+        // where the bead of the parts moved 100 along x runs, and far from it before
+        s.execute("solid.box", &json!({"length":4,"width":4,"height":6,"corner":[106,-2,8],"operation":"new","body_name":"Rib"})).unwrap();
+        let state = s.model.state();
+        let (web, base) = (&state.body("Web").unwrap().body, &state.body("Base").unwrap().body);
+        let side = web.face_hits_by_ray([20.0, 15.0, 20.0], [-1.0, 0.0, 0.0]).unwrap().into_iter().find(|h| (h.point[0] - 4.0).abs() < 1e-6).unwrap();
+        let top = base.face_hits_by_ray([20.0, 15.0, 50.0], [0.0, 0.0, -1.0]).unwrap().into_iter().find(|h| (h.point[2] - 8.0).abs() < 1e-6).unwrap();
+        let weld = json!({"weld_type":"fillet","size":{"z":4},"face":"flat","picks":{"line":[
+            {"face":side.point,"body":"Web","index":side.face},
+            {"face":top.point,"body":"Base","index":top.face}
+        ]}});
+        let id = s.execute("weld.create", &weld).unwrap()["id"].as_u64().unwrap();
+        s.tie_welds_to_model();
+        assert!(!s.weld_notices(id).unwrap().iter().any(|n| matches!(n, solidcraft_doc::weld_build::WeldNotice::Clash { .. })));
+        s.execute("solid.move", &json!({"bodies":["Base","Web"],"translate":[100,0,0]})).unwrap();
+        s.tie_welds_to_model();
+        let told = s.weld_notices(id).unwrap();
+        let at = told.iter().find_map(|n| match n {
+            solidcraft_doc::weld_build::WeldNotice::Clash { part, at, .. } if part == "Rib" => Some(*at),
+            _ => None,
+        });
+        assert!(at.is_some_and(|[x, y, z]| (x - 107.0).abs() < 1e-3 && y.abs() < 1e-3 && (z - 9.0).abs() < 1e-3), "{told:?}");
+    }
     /// #24180 W19: a built weld's notices the panel words come back as notes, a code and its
     /// numbers: a slot through the base under the web's foot (y from -5 to 5) splits the fillet
     /// into two stretches, 30 in all. The panel reads the same notice from the beads the
@@ -1898,7 +1973,8 @@ pub struct WeldStatusEntry {
     /// stops_past_fillet_angle: round a tube on a tube joint `joint`'s bead stops where the faces
     /// open past `degrees`, per `source`, and a groove weld is needed beyond;
     /// stops_where_leg_leaves_face: round a tube on a tube joint `joint`'s bead stops where a leg
-    /// runs off its face, the faces meeting at `degrees`;
+    /// runs off its face, the faces meeting at `degrees`; clash: a bead runs into the part `part`,
+    /// which the weld does not join, sharing `volume` mm³ of material around `x`, `y`, `z`;
     /// stack_differs: spot `spot` goes through `count` sheets, spot `first_spot`,
     /// the first that joins a stack, through `first_count`, 2T or 3T, #24180 W49).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1915,7 +1991,8 @@ pub struct WeldStatusNote {
     pub values: std::collections::BTreeMap<String, f64>,
     /// Words the note names (hole_under_toe: `part`, the part the hole is in;
     /// concavity_past_standard: `source`, the standard's rows; joints_lost: `why`, the first lost
-    /// joint's reason; stack_differs: `sheets` and `first`, the parts of that spot's stack and of
+    /// joint's reason; clash: `part`, the part the bead runs into;
+    /// stack_differs: `sheets` and `first`, the parts of that spot's stack and of
     /// spot `first_spot`'s, top sheet first).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub words: std::collections::BTreeMap<String, String>,

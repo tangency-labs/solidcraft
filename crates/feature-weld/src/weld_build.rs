@@ -152,6 +152,16 @@ pub enum WeldNotice {
         joint: usize,
         part: String,
     },
+    /// The weld's beads run into the part named `part`, one the weld does not join (#24180 W60):
+    /// they share `volume` mm³ of material, in the box from `from` to `to`, the stretch of the
+    /// weld that clashes, around `at` ([`clashes`]).
+    Clash {
+        part: String,
+        volume: f64,
+        from: [f64; 3],
+        to: [f64; 3],
+        at: [f64; 3],
+    },
     /// The weld asks for its passes, which are shown on straight grooves, straight fillets and
     /// fillet rings only for now.
     PassesNotShown,
@@ -667,6 +677,9 @@ impl std::fmt::Display for WeldNotice {
             Self::HoleUnderToe { joint, part } => {
                 write!(f, "a hole lies under a toe of joint {joint}'s bead in {part}, without crossing the joint: the bead is built over it")
             }
+            Self::Clash { part, volume, at: [x, y, z], .. } => {
+                write!(f, "the bead runs into {part}, a part this weld does not join: {volume:.2} mm³ of it, around [{x:.2}, {y:.2}, {z:.2}]")
+            }
             Self::PassesNotShown => write!(f, "the weld's passes are drawn on straight grooves only for now"),
             Self::FitUp { part, projection, notice } => {
                 let (sheet, what) = match notice {
@@ -739,6 +752,9 @@ impl WeldNotice {
             }
             WeldNotice::HoleUnderToe { joint, part } => {
                 Some(Told { code: "hole_under_toe", values: vec![("joint", *joint as f64)], words: vec![("part", part.clone())] })
+            }
+            WeldNotice::Clash { part, volume, at: [x, y, z], .. } => {
+                Some(Told { code: "clash", values: vec![("volume", *volume), ("x", *x), ("y", *y), ("z", *z)], words: vec![("part", part.clone())] })
             }
             WeldNotice::StackDiffers { spot, sheets, first_spot, first } => Some(Told {
                 code: "stack_differs",
@@ -943,6 +959,7 @@ fn build(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<(BuiltWeld,
 /// [`build`], for an open weld editor's `task`: the joints [`curved::chosen`] gives the curved bead
 /// builder are built by it, and with `curved` every joint it can take at all (tests). A fillet's beads are kept out of the parts
 /// ([`out_of_parts`]) and, with `merge_crossing`, those that cross are one ([`crossings_joined`]).
+/// A part the finished beads still run into is told ([`clashes`]).
 fn build_with(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&WeldTask>, curved: bool) -> Result<(BuiltWeld, Option<WeldPick>)> {
     let (mut built, start) = build_any(settings, parts, task, curved)?;
     if settings.weld_type == "fillet" {
@@ -954,7 +971,44 @@ fn build_with(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&We
             built.bodies = crossings_joined(built.bodies);
         }
     }
+    // (a weld put together from builds of its own is checked as one, each part told once)
+    built.notices.retain(|n| !matches!(n, WeldNotice::Clash { .. }));
+    let clashing = clashes(settings, &built.bodies, parts);
+    built.notices.extend(clashing);
     Ok((built, start))
+}
+
+/// The weld types checked for clashes: a spot, seam, plug or projection weld finds the sheets it
+/// joins under its pick, and nothing names them here.
+const CLASH_CHECKED: [&str; 3] = ["fillet", "butt", "edge"];
+
+/// The parts the finished `beads` of a weld run into and do not join (#24180 W60), a
+/// [`WeldNotice::Clash`] each, the shared material summed over the beads. The parts its picks name
+/// are the ones it joins; a weld whose picks name fewer than two finds the other itself, so it is
+/// not checked. Boxes first, then the exact shared material, counted where it is more than
+/// [`TOUCH`] thick every way: a bead may touch a part. Where the kernel cannot say, nothing is told.
+fn clashes(settings: &WeldSettings, beads: &[Body], parts: &[(&str, &Body)]) -> Vec<WeldNotice> {
+    let joined: std::collections::BTreeSet<&str> = settings.picks.values().flatten().filter_map(|p| p.body.as_deref()).collect();
+    if joined.len() < 2 || !CLASH_CHECKED.contains(&settings.weld_type.as_str()) {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    for (name, part) in parts.iter().filter(|(name, _)| !joined.contains(name)) {
+        let mut sum: Option<(f64, solidcraft_geom::Aabb3)> = None;
+        for bead in beads.iter().filter(|bead| boxes_cross(bead, part)) {
+            let Ok(Some(common)) = solidcraft_kernel::boolean(bead, part, BoolOp::Intersect) else { continue };
+            let (Ok(bounds), Some(volume)) = (common.exact_bounds(), common.volume_at(1e-9)) else { continue };
+            let size = bounds.size();
+            if volume > 0.0 && size.x.min(size.y).min(size.z) > TOUCH {
+                sum = Some(sum.map_or((volume, bounds), |(v, b)| (v + volume, b.union(&bounds))));
+            }
+        }
+        if let Some((volume, b)) = sum {
+            let (from, to, at) = (b.min.into(), b.max.into(), b.center().into());
+            found.push(WeldNotice::Clash { part: (*name).to_owned(), volume, from, to, at });
+        }
+    }
+    found
 }
 
 /// How much of a bead (a share of its volume) may lie inside a part before that part is cut out

@@ -2268,6 +2268,11 @@ pub(crate) fn built_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> 
                     let text = tr!(app, "ui.weld.notice.hole_under_toe", part = part);
                     Some(WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.hole_under_toe", text: Some(text), action: None })
                 }
+                "clash" => {
+                    let part = told.words.iter().find(|(n, _)| *n == "part").map(|(_, w)| w.as_str())?;
+                    let text = tr!(app, "ui.weld.notice.clash_part", part = part);
+                    Some(WeldNotice { kind: NoticeKind::Clash, message: "ui.weld.notice.clash_part", text: Some(text), action: None })
+                }
                 code @ ("row_end_gap" | "row_inset" | "row_spacing") => {
                     let source = told.words.iter().find(|(n, _)| *n == "source").map(|(_, w)| w.as_str())?;
                     let (value, passes) = (format!("{:.1}", value("value")?), format!("{:.1}", value("passes")?));
