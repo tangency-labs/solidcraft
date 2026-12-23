@@ -1208,7 +1208,7 @@ impl Stitch<'_> {
         out: &mut Stitching,
     ) -> Result<()> {
         let tol_3d = self.stitch_tol_3d();
-        let bound = bp1::edges(b, None)?.len().saturating_add(2);
+        let bound = b.edge_list().len().saturating_add(2);
         let mut passes = 0usize;
         let mut done_with_vertex = false;
 
