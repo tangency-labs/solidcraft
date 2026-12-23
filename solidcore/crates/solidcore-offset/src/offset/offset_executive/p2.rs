@@ -4163,7 +4163,7 @@ impl OffsetExecutive {
         extended: bool,
         refused: SolidError,
     ) -> Result<SolidError> {
-        let Some(crate::error::Reason::Offset(OffsetFailure::Folds {
+        let Some(Reason::Offset(OffsetFailure::Folds {
             distance, largest, ..
         })) = refused.failure().map(|f| &f.reason)
         else {
