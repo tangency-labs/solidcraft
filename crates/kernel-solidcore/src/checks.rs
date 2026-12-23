@@ -26,19 +26,21 @@ pub(crate) fn blend_size_refusal(x: f64, subject: &str, positive: &str) -> Kerne
     }
 }
 
-/// The most edges one fillet or chamfer takes.
+/// The most edges of one body that a blend following tangent chains takes, and a chamfer or a
+/// chord, two-distance or curvature fillet with or without them. Other fillets of exactly the
+/// picked edges take [`solidcraft_smlib::MAX_POINTS`].
 pub(crate) const BLEND_EDGES_MAX: usize = 1000;
 
-/// Refuses a blend of `count` edges when that is none or more than `most`. Too many are refused
-/// with both numbers and the way out: one picked face stands for every edge around it and its
-/// holes, more than a thousand on a perforated plate (#38247).
+/// Refuses a blend of `count` edges of one body when that is none or more than `most`, what the
+/// asking blend takes. Too many are refused with both numbers and the way out: one picked face
+/// stands for every edge around it and its holes, over a thousand on a perforated plate (#38247).
 pub(crate) fn blend_edge_count(count: usize, most: usize) -> Result<()> {
     if count == 0 {
         return Err(KernelError::Invalid(format!("select 1…{most} edges")));
     }
     if count > most {
         return Err(KernelError::Invalid(format!(
-            "the selection has {count} edges and one feature takes at most {most}: a picked face counts every edge around it and its holes, so pick edges instead and split them over two or more features"
+            "this blend has {count} edges on one body and takes at most {most} with these settings: pick fewer edges and blend the rest in another feature (a picked face counts every edge around it and its holes)"
         )));
     }
     Ok(())
@@ -342,7 +344,7 @@ mod tests {
             let none = at(0).unwrap_err().to_string();
             assert!(none.contains("select 1…1000 edges"), "{what}: {none}");
             let over = at(1379).unwrap_err().to_string();
-            assert!(over.contains("the selection has 1379 edges") && over.contains("at most 1000"), "{what}: {over}");
+            assert!(over.contains("this blend has 1379 edges") && over.contains("at most 1000"), "{what}: {over}");
         }
         let nowhere = fillet_g2(&[Vec3::new(f64::NAN, 0.0, 0.0)], 1.0).unwrap_err().to_string();
         assert!(nowhere.contains("must be finite"), "{nowhere}");

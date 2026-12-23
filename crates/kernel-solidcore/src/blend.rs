@@ -1895,10 +1895,9 @@ pub fn tangent_chain_closes(body: &Body, pick: Vec3) -> Result<bool> {
 /// checks which of those edges a blend left as they were: a blend may take part of an edge it
 /// runs past the end of, so its middle alone does not tell. Picks that find no edge are
 /// refused; a mesh body has no chain.
-/// Takes as many picks as a blend of exactly those edges does, more than one that follows the
-/// chains, so the check can run after every blend that built.
+/// Takes any number of picks: how many edges a blend takes is that blend's own to say.
 pub fn tangent_chain_beyond_points(body: &Body, picks: &[Vec3], per_edge: usize) -> Result<Vec<Vec<Vec3>>> {
-    let (chain, picked) = picked_chain_up_to(body, picks, solidcraft_smlib::MAX_POINTS)?;
+    let (chain, picked) = walk_picked(body, picks)?;
     if chain.len() <= picked {
         // Nothing beyond the picks: no edge to look along, and no form of the body asked for.
         return Ok(Vec::new());
@@ -1922,12 +1921,15 @@ pub fn tangent_chain_beyond_points(body: &Body, picks: &[Vec3], per_edge: usize)
 /// The picked edges' tangent chain as the body's edge indices (the picked edges first, each
 /// once), and how many of those the picks took.
 fn picked_chain(body: &Body, picks: &[Vec3]) -> Result<(Vec<usize>, usize)> {
-    picked_chain_up_to(body, picks, crate::checks::BLEND_EDGES_MAX)
+    crate::checks::blend_edge_count(picks.len(), crate::checks::BLEND_EDGES_MAX)?;
+    walk_picked(body, picks)
 }
 
-/// [`picked_chain`] of at most `most` picks.
-fn picked_chain_up_to(body: &Body, picks: &[Vec3], most: usize) -> Result<(Vec<usize>, usize)> {
-    crate::checks::blend_edge_count(picks.len(), most)?;
+/// [`picked_chain`] of any number of picks.
+fn walk_picked(body: &Body, picks: &[Vec3]) -> Result<(Vec<usize>, usize)> {
+    if picks.is_empty() {
+        return Err(KernelError::Invalid("select an edge".into()));
+    }
     if picks.iter().any(|p| !p.is_finite()) {
         return Err(KernelError::Invalid("the edge points must be finite".into()));
     }
@@ -4682,6 +4684,18 @@ mod tests {
         let body = crate::extrude(&Plane::XY, &[Region2 { outer, holes: vec![] }], 0.0, 5.0).unwrap().pop().unwrap();
         let (a, b) = (at(0), at(1));
         (body, Vec3::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0, 5.0))
+    }
+
+    /// The check for edges left sharp follows fillets of more edges than a chain walk for a blend
+    /// takes, so it has no limit of its own (#38247).
+    #[test]
+    fn the_left_sharp_check_takes_more_picks_than_a_blend_along_chains() {
+        let body = crate::build::box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 20.0)).unwrap();
+        let picks = vec![Vec3::new(10.0, 0.0, 20.0); crate::checks::BLEND_EDGES_MAX + 1];
+        assert!(tangent_chain_beyond_points(&body, &picks, 3).unwrap().is_empty(), "a box edge runs on into none");
+        let e = tangent_chain(&body, &picks).unwrap_err().to_string();
+        assert!(e.contains("this blend has 1001 edges"), "{e}");
+        assert!(tangent_chain_beyond_points(&body, &[], 3).is_err());
     }
 
     /// A tangent chain continues through an outline turning 2° or less at a vertex (the one angle

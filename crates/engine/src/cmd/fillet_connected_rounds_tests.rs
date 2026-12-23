@@ -1253,12 +1253,17 @@ fn a_picked_face_of_too_many_edges_names_the_count_and_the_limit() {
         json!({"faces": top, "radius": 0.5, "type": "chord", "tangent_chain": false}),
     ] {
         let e = s.execute("solid.fillet", &p).unwrap_err().to_string();
-        assert!(e.contains("the selection has 1001 edges") && e.contains("at most 1000"), "{p}: {e}");
-        assert!(e.contains("a picked face counts every edge") && e.contains("two or more features"), "{p}: the way out: {e}");
+        assert!(e.contains("this blend has 1001 edges on one body") && e.contains("at most 1000"), "{p}: {e}");
+        assert!(e.contains("a picked face counts every edge") && e.contains("in another feature"), "{p}: the way out: {e}");
     }
+    // One picked edge whose tangent chain (the sides turn by 0.36°) is the whole rim.
+    let side = std::f64::consts::PI / 1001.0;
+    let edge = json!([[100.0 * side.cos() * side.cos(), 100.0 * side.cos() * side.sin(), 5]]);
+    let e = s.execute("solid.fillet", &json!({"edges": edge, "radius": 0.5, "type": "chord"})).unwrap_err().to_string();
+    assert!(e.contains("this blend has 1001 edges on one body") && e.contains("tangent_chain: false"), "a chain: {e}");
     let mut s = many_sided(501);
     let e = s.execute("solid.fillet", &json!({"faces": [[0, 0, 5], [0, 0, 0]], "radius": 0.5})).unwrap_err().to_string();
-    assert!(e.contains("the selection has 1002 edges") && e.contains("at most 1000"), "two faces: {e}");
+    assert!(e.contains("this blend has 1002 edges on one body") && e.contains("at most 1000"), "two faces: {e}");
 }
 
 #[test]
