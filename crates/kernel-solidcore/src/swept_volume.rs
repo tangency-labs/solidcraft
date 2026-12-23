@@ -14,6 +14,20 @@ use crate::{KernelError, Result};
 /// [`KernelError::Invalid`] for a motion or a face solidcore refuses by name (its reason kept);
 /// [`KernelError::Failed`] when the kernel cannot take the body or the build fails.
 pub fn swept_volume(b: &Body, motion: &SolidMotion) -> Result<Body> {
+    swept(b, motion, solidcore_ops::swept_volume::swept_volume).and_then(|s| held(&s))
+}
+
+/// The parts of [`swept_volume`], apart (`solidcore_ops`' `swept_parts`): `b` where it starts and
+/// what each of its leading faces sweeps, whether or not they join into one solid.
+///
+/// # Errors
+/// As [`swept_volume`], but for joining the parts.
+pub fn swept_parts(b: &Body, motion: &SolidMotion) -> Result<Vec<Body>> {
+    swept(b, motion, solidcore_ops::swept_volume::swept_parts)?.iter().map(held).collect()
+}
+
+/// `sweep` of `b` under `motion`, its refusals made the kernel's own error.
+fn swept<T>(b: &Body, motion: &SolidMotion, sweep: fn(&solidcore_ops::Body, &Motion) -> solidcore_ops::Result<T>) -> Result<T> {
     b.require_brep("swept volume")?;
     let form = b.ops_body().ok_or_else(|| KernelError::Failed("swept volume: the kernel could not take the body".into()))?;
     let (ops, _) = &*form;
@@ -23,10 +37,14 @@ pub fn swept_volume(b: &Body, motion: &SolidMotion) -> Result<Body> {
         SolidMotion::Turn { point, axis, angle } => Motion::Turn { point: xyz(point), axis: xyz(axis), angle },
         SolidMotion::Screw { point, axis, angle, rise } => Motion::Screw { point: xyz(point), axis: xyz(axis), angle, rise },
     };
-    let swept = solidcore_ops::swept_volume::swept_volume(ops, &motion).map_err(|e| match e {
+    sweep(ops, &motion).map_err(|e| match e {
         solidcore_ops::Error::Unsupported(why) => KernelError::Invalid(why.into()),
         e => KernelError::Failed(format!("swept volume: {e}")),
-    })?;
+    })
+}
+
+/// A swept body as the app holds it.
+fn held(swept: &solidcore_ops::Body) -> Result<Body> {
     let (record, _) = swept.to_record().map_err(|e| KernelError::Failed(format!("swept volume: {e}")))?;
     Body::from_record(record)
 }

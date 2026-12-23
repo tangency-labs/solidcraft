@@ -55,6 +55,7 @@ pub(super) fn source_keys(doc: &Document, vals: &BTreeMap<String, Value>, st: &M
         FeatureKind::Move { copy: true, .. } | FeatureKind::FrameMember { .. } => {
             Ok(st.bodies.iter().filter(|body| body.feature == src.id).map(|body| Some(body_key(&body.name, &[]))).collect())
         }
+        FeatureKind::Rib { new_body: true, .. } => Ok(tool_keys(st, src, &more::rib_source_tools(doc, vals, st, src)?)),
         FeatureKind::Rib { .. } => Ok(vec![
             None;
             match st.limited_rib_bounds(src)? {
@@ -136,6 +137,7 @@ pub(super) fn tool_keys(st: &ModelState, src: &Feature, tools: &[Traced]) -> Vec
                 | FeatureKind::SurfaceLoft { .. }
                 | FeatureKind::SurfaceNetwork { .. }
                 | FeatureKind::Pipe { .. }
+                | FeatureKind::Rib { new_body: true, .. }
                 | FeatureKind::Coil { sketch: None, .. }
         )
     {
