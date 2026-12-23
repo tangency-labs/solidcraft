@@ -889,11 +889,20 @@ pub fn trim_keep(body: &Body, tool: &SplitTool, keep: TrimKeep) -> Result<Body> 
 /// # Errors
 /// The kernel's refusal (a solid, surfaces that don't meet, a point to keep on the cut).
 pub fn mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, extend: bool) -> Result<(Body, Body)> {
-    mutual_trim_noted(a, b, keep_a, keep_b, extend).map(|(ta, tb, _)| (ta, tb))
+    if let Some(made) = held_mutual_trim(a, b, keep_a, keep_b, extend) {
+        return made;
+    }
+    match which(OpKind::Split) {
+        Which::Solidcore => {
+            crate::held_kernel::reran(OpKind::Split.name(), || solidcraft_kernel_solidcore::mutual_trim(a, b, keep_a, keep_b, extend))
+        }
+    }
 }
 
-/// [`mutual_trim`], saying of `a` and of `b` whether a side of it that heads toward the other
-/// could not be extended to it and was left as it was. A held kernel says neither.
+/// [`mutual_trim`] as the Mutual Trim tool runs it
+/// (`solidcraft_kernel_solidcore::mutual_trim_noted`): also saying of `a` and of `b` whether a
+/// side of it that heads toward the other could not be extended to it and was left as it was. A
+/// held kernel says neither.
 ///
 /// # Errors
 /// As [`mutual_trim`].
