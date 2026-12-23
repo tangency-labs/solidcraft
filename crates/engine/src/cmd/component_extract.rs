@@ -1755,7 +1755,15 @@ pub(super) fn break_link(s: &mut Session, comp: u64, link: &DesignLink) -> Resul
     // link unsuppressed, and then suppressed as the link was. Suppressing a link leaves its
     // meshes, a feature of their own, shown: when they were, the meshes brought in stay shown.
     let meshes_shown = link_mesh_feature(s, comp, link).and_then(|(id, _)| s.doc.feature(id)).is_some_and(|f| !f.suppressed);
-    let shown = s.doc.feature(link.feature).is_some_and(|f| f.suppressed).then(|| {
+    let hidden = s.doc.feature(link.feature).is_some_and(|f| f.suppressed);
+    // A configuration that switches the link switches its feature, and the column would go with
+    // it: the features brought in suppressed would stay so in every configuration.
+    let switched = hidden && {
+        let driven = s.doc.configuration_suppression_targets();
+        let meshes = link_mesh_feature(s, comp, link).map(|(id, _)| id);
+        [Some(link.feature), meshes].into_iter().flatten().any(|id| driven.contains(&id))
+    };
+    let shown = (hidden && !switched).then(|| {
         let mut t = s.scratch();
         t.path = s.path.clone();
         if let Some(f) = t.doc_mut().feature_mut(link.feature) {
@@ -1764,10 +1772,21 @@ pub(super) fn break_link(s: &mut Session, comp: u64, link: &DesignLink) -> Resul
         t.refresh();
         t
     });
-    match bring_history(shown.as_ref().unwrap_or(s), comp, link, &mut stack, &mut out) {
+    let brought = if switched {
+        Err("a configuration switches it on and off".to_string())
+    } else {
+        bring_history(shown.as_ref().unwrap_or(s), comp, link, &mut stack, &mut out)
+    };
+    match brought {
         Ok(mut next) => {
             if shown.is_some() {
                 let added: Vec<u64> = next.doc.features.iter().map(|f| f.id).filter(|id| s.doc.feature(*id).is_none()).collect();
+                // Those the linked design had suppressed itself look like the rest afterwards.
+                let already: Vec<String> =
+                    next.doc.features.iter().filter(|f| f.suppressed && added.contains(&f.id)).map(|f| format!("`{}`", f.name)).collect();
+                if !already.is_empty() {
+                    out.notices.push(format!("{name}: already suppressed in the linked design: {}", already.join(", ")));
+                }
                 for id in added {
                     if let Some(f) = next.doc_mut().feature_mut(id)
                         && !(meshes_shown && matches!(f.kind, FeatureKind::MeshImport { .. }))
@@ -3122,6 +3141,55 @@ mod tests {
         let r = run(&mut s, "component.break_link", json!({"component": inserted["component"]}));
         assert_eq!((&r["history"], &r["warnings"]), (&json!(true), &json!([])), "{r}");
         assert_eq!(names(&s), shown);
+    }
+
+    /// The configuration table's column for a link is its feature's: a suppressed link that a
+    /// configuration switches keeps its bodies and the column, so the other one still shows it.
+    #[test]
+    fn break_link_of_a_link_a_configuration_leaves_out_keeps_the_configurations() {
+        let dir = folder("break-configured");
+        let part = dir.join("part.sc");
+        let mut p = Session::default();
+        run(&mut p, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+        run(&mut p, "file.save", json!({"path": part}));
+        let mut s = Session::default();
+        run(&mut s, "file.save", json!({"path": dir.join("host.sc")}));
+        let inserted = run(&mut s, "component.insert_design", json!({"path": part}));
+        let shown = shapes(&s);
+        let column = format!("suppress:{}", inserted["feature"]);
+        run(&mut s, "config.column", json!({"feature": inserted["feature"]}));
+        run(&mut s, "config.row", json!({"name": "Default", "values": {column.clone(): false}}));
+        run(&mut s, "config.row", json!({"name": "Without", "values": {column: true}}));
+        run(&mut s, "config.activate", json!({"row": "Without"}));
+        assert!(shapes(&s).is_empty(), "{:?}", shapes(&s));
+
+        let r = run(&mut s, "component.break_link", json!({"component": inserted["component"]}));
+        assert_eq!(r["history"], json!(false), "{r}");
+        assert!(r["warnings"].to_string().contains("a configuration switches it on and off"), "{r}");
+        assert!(shapes(&s).is_empty(), "{:?}", shapes(&s));
+        run(&mut s, "config.activate", json!({"row": "Default"}));
+        assert_eq!(shapes(&s), shown);
+    }
+
+    /// Unsuppressing everything brought in would also unsuppress what the linked design had
+    /// suppressed itself, so the reply names those.
+    #[test]
+    fn break_link_of_a_suppressed_link_names_what_the_design_had_suppressed() {
+        let dir = folder("break-suppressed-notice");
+        let part = dir.join("part.sc");
+        let mut p = Session::default();
+        run(&mut p, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+        run(&mut p, "solid.fillet", json!({"edges": [[5, 0, 10]], "radius": 2, "name": "Round"}));
+        run(&mut p, "timeline.suppress", json!({"feature": "Round", "suppressed": true}));
+        run(&mut p, "file.save", json!({"path": part}));
+        let mut s = Session::default();
+        run(&mut s, "file.save", json!({"path": dir.join("host.sc")}));
+        let inserted = run(&mut s, "component.insert_design", json!({"path": part}));
+        run(&mut s, "timeline.suppress", json!({"feature": inserted["feature"], "suppressed": true}));
+
+        let r = run(&mut s, "component.break_link", json!({"component": inserted["component"]}));
+        assert_eq!(r["history"], json!(true), "{r}");
+        assert!(r["notices"].to_string().contains("already suppressed in the linked design: `Round`"), "{r}");
     }
 
     #[test]
