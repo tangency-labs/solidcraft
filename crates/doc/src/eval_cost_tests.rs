@@ -13956,6 +13956,60 @@ fn an_edge_flange_on_a_sheet_with_a_cut_across_a_bend_is_salted_and_one_before_t
     assert!(Model::adopt(&doc, &saved).is_err(), "an edge flange saved under the old fingerprint is evaluated again");
 }
 
+/// #35449: a Refold on a sheet with flat cuts is salted so a saved design rebuilds once and keeps
+/// a bend whose tangent edge a cut corner nudged within boolean tolerance; a Refold with no cut
+/// keeps its unsalted fingerprint.
+#[test]
+fn a_refold_on_a_sheet_with_a_flat_cut_is_salted_and_a_refold_without_a_cut_is_not() {
+    let mut doc = Document::new("refold with and without flat cut");
+    flat_sheet(&mut doc, Vec2::new(0.0, 0.0), 200.0, 100.0);
+    doc.add_feature(edge_flange(Vec3::new(100.0, 100.0, 2.5), "30 mm"), None).unwrap();
+    let unfold_plain = doc.add_feature(FeatureKind::SheetUnfold { body: None, refold: false, fixed: None }, None).unwrap();
+    let refold_plain = doc.add_feature(FeatureKind::SheetUnfold { body: None, refold: true, fixed: None }, None).unwrap();
+    let unfold_cut = doc.add_feature(FeatureKind::SheetUnfold { body: None, refold: false, fixed: None }, None).unwrap();
+    let cutter = FeatureKind::Box {
+        corner: point_expr(Vec3::new(150.0, 80.0, -1.0)),
+        length: "51".into(),
+        width: "80".into(),
+        height: "4".into(),
+        operation: Operation::Cut,
+        centred: false,
+        turn: None,
+    };
+    doc.add_feature(cutter, None).unwrap();
+    let refold_cut = doc.add_feature(FeatureKind::SheetUnfold { body: None, refold: true, fixed: None }, None).unwrap();
+    let model = built(&doc);
+    let refold_cut_idx = doc.features.iter().position(|f| f.id == refold_cut).unwrap();
+    let before_refold_cut = &model.results[refold_cut_idx - 1].state;
+    assert!(before_refold_cut.surface_sheets.iter().any(|s| !s.sheet.cuts.is_empty()), "the cut crosses the wall's bend");
+
+    assert_eq!(
+        model.result(unfold_plain).unwrap().fingerprint,
+        fingerprint_before_salts(&doc, unfold_plain, &model),
+        "no cut yet: unfold not salted"
+    );
+    assert_eq!(
+        model.result(refold_plain).unwrap().fingerprint,
+        fingerprint_before_salts(&doc, refold_plain, &model),
+        "no cut yet: refold not salted"
+    );
+    assert_eq!(
+        model.result(unfold_cut).unwrap().fingerprint,
+        fingerprint_before_salts(&doc, unfold_cut, &model),
+        "no cut yet: second unfold not salted"
+    );
+
+    let old = fingerprint_before_salts(&doc, refold_cut, &model);
+    let now = model.result(refold_cut).unwrap().fingerprint;
+    assert_eq!(now, old ^ super::refold_cut_salt());
+    assert_ne!(now, old);
+
+    let mut saved = model.saved(&doc).unwrap();
+    assert!(Model::adopt(&doc, &saved).is_ok(), "a result saved with the salt is kept");
+    saved.records["features"].as_array_mut().unwrap().last_mut().unwrap()["fingerprint"] = serde_json::json!(format!("{old:016x}"));
+    assert!(Model::adopt(&doc, &saved).is_err(), "a refold saved under the old fingerprint is evaluated again");
+}
+
 // Reproduce the previous hash without the tapped hole's thread marker.
 fn fingerprint_before_hole_thread_note(
     doc: &Document,
