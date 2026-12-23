@@ -13,7 +13,7 @@
 //! The concave case is narrower (tangency-labs/solidcraft#22150): a flat strip whose two long
 //! edges are both picked, parallel and concave, such as the floor of a V groove. A ball too
 //! large to touch the strip touches both sides instead, on the part with the strip taken out,
-//! where the sides meet behind it. [`plan`] decides that from the planes: see [`groove`]. The
+//! where the sides meet behind it. [`plan`] decides that from the planes (`groove`). The
 //! result holds the whole of the part as it was, the other way round from the convex case.
 
 use std::collections::BTreeSet;
