@@ -362,7 +362,12 @@ fn restore_exact(segs: Vec<Seg2>, tags: &[Option<(Piece, bool)>], exact: &std::c
         // ending on a curve within the join tolerance, or a chord of the polyline): where the
         // search finds none near the junction, the junction itself is the crossing, moved onto
         // the exact curve.
-        let crossing = refine_crossing(ra, rb, p0).filter(|(p, ..)| p.dist(p0) < 1e-2).or_else(|| project_junction(ra, rb, p0));
+        // So is one past an end of the exact segment: a line that runs almost along an ellipse at
+        // the end of its quarter meets the ellipse again on the next one, and moved there the
+        // line has no length and the loop is open (#36009).
+        let crossing = refine_crossing(ra, rb, p0)
+            .filter(|(p, ta, tb)| p.dist(p0) < 1e-2 && ra.holds(*ta) && rb.holds(*tb))
+            .or_else(|| project_junction(ra, rb, p0));
         match crossing {
             Some((p, ta, tb)) if p.dist(p0) < 1e-2 => {
                 if let Some(x) = runs.get_mut(a) {
@@ -434,6 +439,11 @@ impl Run {
             Run::Plain(v) => v.first().map(|s| (*s, 0.0)),
             Run::Exact { seg, t0, .. } => Some((*seg, *t0)),
         }
+    }
+    /// Whether `t`, a parameter on the segment at one of the run's ends, is on that segment where
+    /// it is an exact one. A plain segment's end moves along the line or circle past it.
+    fn holds(&self, t: f64) -> bool {
+        matches!(self, Run::Plain(_)) || (-1e-9..=1.0 + 1e-9).contains(&t)
     }
     fn set_end(&mut self, p: Vec2, t: f64) {
         match self {

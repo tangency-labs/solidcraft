@@ -6468,7 +6468,13 @@ fn areas_round_a_touching_ellipse(center: Vec2, major: Vec2, minor: f64, lines: 
     for i in 0..4 {
         sk.add_line_pts(corners[i], corners[(i + 1) % 4], None).unwrap();
     }
-    let mut areas: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
+    let profiles = find_profiles(&sk);
+    // Every outline can be built: it is closed, and no piece of it is a point.
+    for p in &profiles {
+        let segs = &p.region.outer.segs;
+        assert!(p.region.outer.is_closed(1e-6) && segs.iter().all(|s| s.length() > 1e-6), "{segs:?}");
+    }
+    let mut areas: Vec<f64> = profiles.iter().map(|p| p.area).collect();
     areas.sort_by(f64::total_cmp);
     areas
 }
