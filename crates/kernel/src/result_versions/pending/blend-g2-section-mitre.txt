@@ -1,0 +1,1 @@
+blend: two curvature-continuous (G2) rounds of one radius on one plane, their walls square to it, are mitred section by section where they turn round each other (a half disc's top arc and straight edge rounded together builds instead of being left open); a G2 pair whose section mitre is not proved keeps its trace

@@ -1,1 +1,0 @@
-sketch: a text built from a parameter shown with fixed decimals that rounds to zero reads 0, not -0, so its profile drops the minus sign (#34212)

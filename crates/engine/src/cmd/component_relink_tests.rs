@@ -40,6 +40,33 @@ fn remove_first_hole_point(plate: &mut Session) {
     run(plate, "sketch.finish", json!({}));
 }
 
+/// A component linked already is not replaced with another link: the refusal names Relink
+/// Source, which changes the file a link reads. Extract to File, which takes no link, does not.
+#[test]
+fn replace_with_link_on_a_linked_component_names_relink() {
+    let dir = folder("linked-target");
+    let file = dir.join("board.sc");
+    part(&file, 2);
+    let mut s = Session::default();
+    let first = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+    let second = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+    assert_ne!(first, second);
+    let before = s.doc.clone();
+    let err = s.execute("component.replace_with_link", &json!({"component": first, "with": second})).unwrap_err().to_string();
+    assert!(err.contains("is linked to a design file already: to point it at another file, use Relink Source (component.relink)"), "{err}");
+    assert_eq!(s.doc, before, "nothing changed");
+    let err = s.execute("component.extract", &json!({"component": first, "path": dir.join("again.sc")})).unwrap_err().to_string();
+    assert!(err.ends_with("is linked to a design file already"), "{err}");
+    // Relink Source refuses the link of an imported file, so its refusal does not name it.
+    let step = dir.join("block.step");
+    step_block(&step, 10);
+    run(&mut s, "file.insert_step", json!({"path": step}));
+    let imported = *s.doc.links.iter().find(|(_, link)| !link.is_design()).expect("the STEP file is linked").0;
+    let err = s.execute("component.replace_with_link", &json!({"component": imported, "with": second})).unwrap_err().to_string();
+    assert!(err.ends_with("is linked to a design file already"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn deleting_a_hole_point_keeps_surviving_linked_joints() {
     let dir = folder("hole-point-deletion");
@@ -360,6 +387,49 @@ fn linked_designs_bring_their_canvases_and_decals() {
     }
 }
 
+/// A square image stretched to twice its width (`canvas.edit` `height`) and then anchored to a
+/// frame sketch drawn round it comes in through Insert Design from the frame's bottom-left
+/// corner at its picture's own shape, square, as an anchored image does (told as stretched):
+/// the stretch set before the anchor gives it no other height in the assembly.
+#[test]
+fn a_stretched_image_anchored_to_a_frame_comes_in_at_its_own_shape() {
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend(10u32.to_be_bytes());
+    png.extend(10u32.to_be_bytes());
+    png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    let dir = folder("stretched-anchored-insert");
+    let file = dir.join("tag.sc");
+    let mut source = Session::default();
+    run(&mut source, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0,0,0]}));
+    let tag = run(
+        &mut source,
+        "canvas.insert",
+        json!({"path": crate::tests::image_file(&png), "plane": "XY", "center": [20,20], "width": 8, "name": "Tag"}),
+    )["canvas"]
+        .as_u64()
+        .unwrap();
+    run(&mut source, "canvas.edit", json!({"canvas": tag, "height": 16}));
+    run(&mut source, "canvas.frame_sketch", json!({"canvas": tag}));
+    let corners = |s: &Session, name: &str| {
+        let (vals, _) = s.doc.param_values();
+        let c = s.doc.canvases.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("no image `{name}`"));
+        s.doc.canvas_corners(&vals, c, &s.model.state()).unwrap()
+    };
+    let len = |v: cad_values::Vec3| (v.x * v.x + v.y * v.y + v.z * v.z).sqrt();
+    let frame = corners(&source, "Tag");
+    run(&mut source, "file.save", json!({"path": file}));
+    let mut s = Session::default();
+    let inserted = run(&mut s, "component.insert_design", json!({"path": file, "translate": [100,0,0]}));
+    let [bl, br, _, tl] = corners(&s, "Tag");
+    let (wide, high) = (len(br - bl), len(tl - bl));
+    assert!((wide - high).abs() < 1e-6, "square, as its picture: {wide} by {high}");
+    assert!((bl.x - frame[0].x - 100.0).abs() < 1e-6 && (bl.y - frame[0].y).abs() < 1e-6, "{bl:?} from {:?}", frame[0]);
+    if len(frame[3] - frame[0]) > len(frame[1] - frame[0]) + 1e-6 {
+        assert!(inserted["warnings"].to_string().contains("stretched"), "{inserted}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// #29582: Update Links follows the linked design's canvases and decals, as Insert Design brings
 /// them: one the design no longer has leaves the assembly with it, one the design gained arrives,
 /// and a canvas added to the linked component by hand stays, since the link never brought it. A
@@ -414,6 +484,216 @@ fn update_links_follows_the_canvases_a_linked_design_brings() {
     let mut text = saved.clone();
     text["canvases"][0][0] = json!("00000000000000000000000034");
     assert!(serde_json::from_value::<solidcraft_doc::DesignLink>(text).is_err(), "a text canvas id in a link is refused");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A decal of a linked design stays part of its body's look: it is attached to the linked body's
+/// face, so it goes when the link's feature is suppressed (as a configuration does), follows the
+/// face through Update Links, and stays on it when the part moves into another component. An
+/// image a link brought on a fixed plane before is attached by Update Links, and a decal added
+/// here on the linked body follows its face too. A canvas on a plane stays on it.
+#[test]
+fn a_linked_designs_decals_stay_on_their_faces() {
+    let png = || {
+        let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        b.extend(20u32.to_be_bytes());
+        b.extend(10u32.to_be_bytes());
+        b.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        crate::tests::image_file(&b)
+    };
+    let dir = folder("images-on-faces");
+    let file = dir.join("board.sc");
+    let save_board = |thickness: f64| {
+        let mut board = Session::default();
+        run(&mut board, "solid.box", json!({"length": 40, "width": 20, "height": thickness, "name": "Board"}));
+        run(&mut board, "canvas.decal", json!({"path": png(), "face": [20, 10, thickness], "width": 10, "name": "Top"}));
+        run(&mut board, "canvas.decal", json!({"path": png(), "face": [20, 10, 0], "width": 10, "flip": true, "name": "Bottom"}));
+        run(&mut board, "canvas.decal", json!({"path": png(), "face": [20, 10, thickness], "width": 10, "offset": 0.5, "name": "Lifted"}));
+        run(&mut board, "canvas.insert", json!({"path": png(), "plane": "XY", "width": 10, "name": "Reference"}));
+        run(&mut board, "file.save", json!({"path": file}));
+        board
+    };
+    // Each image's corners in the world, or nothing when it has no place to be drawn at.
+    let corners = |s: &Session, name: &str| {
+        let (vals, _) = s.doc.param_values();
+        let c = s.doc.canvases.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("no image `{name}`"));
+        s.doc.canvas_corners(&vals, c, &s.model.state()).ok()
+    };
+    let same = |s: &Session, board: &Session, moved: [f64; 3], when: &str| {
+        for name in ["Top", "Bottom", "Lifted", "Reference"] {
+            let (got, want) = (corners(s, name).unwrap_or_else(|| panic!("{when}: `{name}` is lost")), corners(board, name).unwrap());
+            for (g, w) in got.iter().zip(want) {
+                let off = [g.x - w.x - moved[0], g.y - w.y - moved[1], g.z - w.z - moved[2]];
+                assert!(off.iter().all(|d| d.abs() < 1e-6), "{when}: {name}: {got:?} vs {want:?}");
+            }
+        }
+    };
+    let on_face = |s: &Session, name: &str| s.doc.canvases.iter().find(|c| c.name == name).unwrap().on_face();
+
+    let board = save_board(5.0);
+    let mut s = Session::default();
+    let inserted = run(&mut s, "component.insert_design", json!({"path": file, "translate": [100, 0, 0]}));
+    let (component, feature) = (inserted["component"].as_u64().unwrap(), inserted["feature"].as_u64().unwrap());
+    same(&s, &board, [100.0, 0.0, 0.0], "inserted");
+    assert!(on_face(&s, "Top") && on_face(&s, "Bottom") && !on_face(&s, "Lifted") && !on_face(&s, "Reference"));
+    run(&mut s, "canvas.decal", json!({"path": png(), "face": [120, 10, 5], "width": 4, "name": "By hand"}));
+
+    // Suppressed, the board has no faces: what was on them has no place, the reference keeps its.
+    run(&mut s, "timeline.suppress", json!({"feature": feature, "suppressed": true}));
+    assert!(["Top", "Bottom", "Lifted", "By hand"].iter().all(|name| corners(&s, name).is_none()));
+    assert!(corners(&s, "Reference").is_some());
+    run(&mut s, "timeline.suppress", json!({"feature": feature, "suppressed": false}));
+    same(&s, &board, [100.0, 0.0, 0.0], "unsuppressed");
+
+    // A thicker board: its images follow its faces, and so does the decal added here.
+    let board = save_board(8.0);
+    run(&mut s, "component.update_links", json!({}));
+    same(&s, &board, [100.0, 0.0, 0.0], "updated");
+    assert!(corners(&s, "By hand").unwrap().iter().all(|p| (p.z - 8.0).abs() < 1e-6), "the decal added here follows its face");
+
+    // Updated while a configuration leaves the board out, they are on its faces when it is back.
+    run(&mut s, "timeline.suppress", json!({"feature": feature, "suppressed": true}));
+    let board = save_board(7.0);
+    run(&mut s, "component.update_links", json!({}));
+    assert!(["Top", "Bottom", "Lifted", "By hand"].iter().all(|name| corners(&s, name).is_none()));
+    run(&mut s, "timeline.suppress", json!({"feature": feature, "suppressed": false}));
+    same(&s, &board, [100.0, 0.0, 0.0], "updated while suppressed");
+    assert!(corners(&s, "By hand").unwrap().iter().all(|p| (p.z - 7.0).abs() < 1e-6), "the decal added here, updated while suppressed");
+
+    // Saved and opened again, then moved into another component.
+    let assembly = dir.join("assembly.sc");
+    run(&mut s, "file.save", json!({"path": assembly}));
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": assembly}));
+    same(&s, &board, [100.0, 0.0, 0.0], "opened again");
+    let outer = run(&mut s, "component.create", json!({"name": "Outer", "activate": false}))["component"].as_u64().unwrap();
+    let occurrence = s.doc.occurrences.iter().find(|o| o.component == component).unwrap().id;
+    run(&mut s, "occurrence.reparent", json!({"occurrence": occurrence, "parent": outer}));
+    same(&s, &board, [100.0, 0.0, 0.0], "in another component");
+
+    // Relinked to a thinner copy, they follow its faces.
+    let board = save_board(3.0);
+    run(&mut s, "component.relink", json!({"component": component, "path": file}));
+    same(&s, &board, [100.0, 0.0, 0.0], "relinked");
+
+    // The images as a link brought them before: each on a fixed plane.
+    let mut old = Session::default();
+    run(&mut old, "component.insert_design", json!({"path": file}));
+    let fixed: Vec<_> = {
+        let (vals, _) = old.doc.param_values();
+        old.doc.canvases.iter().map(|c| old.doc.canvas_plane_local(&vals, c, &old.model.state()).unwrap()).collect()
+    };
+    for (c, plane) in old.doc_mut().canvases.iter_mut().zip(fixed) {
+        c.plane = solidcraft_doc::PlaneRef::Custom { plane };
+    }
+    // The link is updated while its feature is suppressed, where the images are seen to stay.
+    let board = save_board(6.0);
+    let feature = old.doc.links.values().next().unwrap().feature;
+    run(&mut old, "timeline.suppress", json!({"feature": feature, "suppressed": true}));
+    run(&mut old, "component.update_links", json!({}));
+    assert!(corners(&old, "Top").is_none() && corners(&old, "Reference").is_some());
+    run(&mut old, "timeline.suppress", json!({"feature": feature, "suppressed": false}));
+    same(&old, &board, [0.0; 3], "attached by Update Links");
+    assert!(on_face(&old, "Top") && on_face(&old, "Bottom") && !on_face(&old, "Reference"));
+
+    // The same with a design file that was read before and has not changed since.
+    let plane = {
+        let (vals, _) = old.doc.param_values();
+        let top = old.doc.canvases.iter().find(|c| c.name == "Top").unwrap();
+        old.doc.canvas_plane_local(&vals, top, &old.model.state()).unwrap()
+    };
+    old.doc_mut().canvases.iter_mut().find(|c| c.name == "Top").unwrap().plane = solidcraft_doc::PlaneRef::Custom { plane };
+    run(&mut old, "component.update_links", json!({}));
+    same(&old, &board, [0.0; 3], "attached without reading the design again");
+    assert!(on_face(&old, "Top"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A linked design made again by a script gives its images the ids they had before, though they
+/// show other pictures: Update Links takes the picture, its name and its place from the design,
+/// also when the bodies are the same and another design read the file first.
+#[test]
+fn update_links_takes_another_picture_under_the_same_id() {
+    let png = |w: u32, h: u32| {
+        let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        b.extend(w.to_be_bytes());
+        b.extend(h.to_be_bytes());
+        b.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        crate::tests::image_file(&b)
+    };
+    let dir = folder("images-same-id");
+    let file = dir.join("board.sc");
+    let save_board = |picture: String, name: &str, width: f64| {
+        let mut board = Session::default();
+        run(&mut board, "solid.box", json!({"length": 40, "width": 20, "height": 5, "name": "Board"}));
+        run(&mut board, "canvas.decal", json!({"path": picture, "face": [20, 10, 5], "width": width, "name": name}));
+        run(&mut board, "file.save", json!({"path": file}));
+        board.doc.canvases[0].clone()
+    };
+    let first = save_board(png(20, 10), "Copper", 10.0);
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": file}));
+    let here = s.doc.canvases[0].id;
+    run(&mut s, "canvas.edit", json!({"canvas": here, "visible": false}));
+
+    let second = save_board(png(30, 10), "All layers", 30.0);
+    assert_eq!(first.id, second.id, "the design made again gives its image the same id");
+    // Another design reads the file first, so this one could take it as read.
+    run(&mut Session::default(), "component.insert_design", json!({"path": file}));
+    let updated = run(&mut s, "component.update_links", json!({}));
+    assert_eq!(updated["updated"].as_array().map(Vec::len), Some(1), "{updated}");
+    let [image] = s.doc.canvases.as_slice() else { panic!("one image: {:?}", s.doc.canvases.len()) };
+    assert_eq!((image.id, image.name.as_str(), image.width, image.pixels), (here, "All layers", 30.0, [30, 10]));
+    assert!(image.data == second.data && image.on_face() && !image.visible, "the new picture, on its face, still hidden here");
+    let again = run(&mut s, "component.update_links", json!({}));
+    assert_eq!(again["updated"], json!([]), "{again}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A decal whose body is only suppressed in the linked design is still that design's: Update Links
+/// keeps it, not shown, and it is back as it was here, hidden and locked, when the body is.
+#[test]
+fn update_links_keeps_a_decal_whose_body_is_suppressed_in_the_linked_design() {
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend(20u32.to_be_bytes());
+    png.extend(10u32.to_be_bytes());
+    png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    let dir = folder("images-suppressed-between");
+    let (board, middle) = (dir.join("board.sc"), dir.join("middle.sc"));
+    let mut b = Session::default();
+    run(&mut b, "solid.box", json!({"length": 40, "width": 20, "height": 5, "name": "Board"}));
+    run(&mut b, "canvas.decal", json!({"path": crate::tests::image_file(&png), "face": [20, 10, 5], "width": 10, "name": "Top"}));
+    run(&mut b, "file.save", json!({"path": board}));
+    let mut m = Session::default();
+    run(&mut m, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Post"}));
+    let feature = run(&mut m, "component.insert_design", json!({"path": board, "translate": [100, 0, 0]}))["feature"].as_u64().unwrap();
+    run(&mut m, "file.save", json!({"path": middle}));
+
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": middle}));
+    let corners = |s: &Session| {
+        let [image] = s.doc.canvases.as_slice() else { panic!("one image: {}", s.doc.canvases.len()) };
+        let (vals, _) = s.doc.param_values();
+        (image.id, image.visible, image.locked, s.doc.canvas_corners(&vals, image, &s.model.state()).ok())
+    };
+    let (here, _, _, placed) = corners(&s);
+    let placed = placed.expect("the decal is on the board");
+    run(&mut s, "canvas.edit", json!({"canvas": here, "visible": false, "locked": true}));
+
+    run(&mut m, "timeline.suppress", json!({"feature": feature, "suppressed": true}));
+    run(&mut m, "file.save", json!({"path": middle}));
+    run(&mut s, "component.update_links", json!({}));
+    assert_eq!(corners(&s), (here, false, true, None), "kept, with no place while its board is out");
+    let again = run(&mut s, "component.update_links", json!({}));
+    assert_eq!(again["updated"], json!([]), "{again}");
+
+    run(&mut m, "timeline.suppress", json!({"feature": feature, "suppressed": false}));
+    run(&mut m, "file.save", json!({"path": middle}));
+    run(&mut s, "component.update_links", json!({}));
+    let (id, visible, locked, back) = corners(&s);
+    assert_eq!((id, visible, locked), (here, false, true), "the same image, as it was here");
+    let back = back.expect("the decal is back on the board");
+    assert!(back.iter().zip(placed).all(|(p, q)| [p.x - q.x, p.y - q.y, p.z - q.z].iter().all(|d| d.abs() < 1e-6)), "{back:?} vs {placed:?}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -475,7 +755,13 @@ fn properties_part(path: &Path, material: &str, density: Option<f64>, color: [u8
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
     if let Some(density) = density {
-        s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial { name: material.into(), density, appearance: None, physical_card: None });
+        s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
+            name: material.into(),
+            origin: None,
+            density,
+            appearance: None,
+            physical_card: None,
+        });
     }
     run(&mut s, "material.assign", json!({"bodies": ["Cube"], "material": material}));
     s.doc_mut().appearances.bodies.insert("Cube".into(), solidcraft_doc::appearance::Look::custom(color, 0.4));
@@ -549,6 +835,7 @@ fn linked_design_properties_do_not_replace_conflicting_custom_materials() {
     let mut s = Session::default();
     s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
         name: "Custom alloy".into(),
+        origin: None,
         density: 9.0,
         appearance: None,
         physical_card: None,
@@ -573,6 +860,7 @@ fn linked_bodies_with_one_conflicting_material_share_its_copy() {
     let mut s = Session::default();
     s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
         name: "Custom alloy".into(),
+        origin: None,
         density: 9.0,
         appearance: None,
         physical_card: None,
@@ -604,6 +892,7 @@ fn legacy_duplicate_linked_materials_consolidate_on_insert_and_keep_tracking_upd
     let mut s = Session::default();
     s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
         name: "Custom alloy".into(),
+        origin: None,
         density: 9.0,
         appearance: None,
         physical_card: None,
@@ -661,6 +950,7 @@ fn update_links_consolidates_pinned_duplicates_and_remaps_configuration_cells() 
     let mut s = Session::default();
     s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
         name: "Custom alloy".into(),
+        origin: None,
         density: 9.0,
         appearance: None,
         physical_card: None,
@@ -700,6 +990,7 @@ fn orphaned_linked_materials_are_pruned_on_update_and_component_delete() {
     let mut s = Session::default();
     s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
         name: "Custom alloy".into(),
+        origin: None,
         density: 9.0,
         appearance: None,
         physical_card: None,
@@ -740,18 +1031,21 @@ fn user_created_material_with_linked_suffix_is_never_pruned_or_consolidated() {
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "LocalBox"}));
     s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
         name: "Workshop alloy".into(),
+        origin: None,
         density: 4.2,
         appearance: None,
         physical_card: None,
     });
     s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
         name: "Workshop alloy (linked 1)".into(),
+        origin: None,
         density: 4.2,
         appearance: None,
         physical_card: None,
     });
     s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
         name: "Unused authored (linked 1)".into(),
+        origin: None,
         density: 2.5,
         appearance: None,
         physical_card: None,
@@ -788,8 +1082,20 @@ fn truncated_64_char_prefix_does_not_consolidate_unrelated_long_material_names()
     properties_part(&file, &name_pb, Some(4.2), [12, 34, 56]);
 
     let mut s = Session::default();
-    s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial { name: name_pa.clone(), density: 4.2, appearance: None, physical_card: None });
-    s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial { name: name_pb.clone(), density: 9.0, appearance: None, physical_card: None });
+    s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
+        name: name_pa.clone(),
+        origin: None,
+        density: 4.2,
+        appearance: None,
+        physical_card: None,
+    });
+    s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
+        name: name_pb.clone(),
+        origin: None,
+        density: 9.0,
+        appearance: None,
+        physical_card: None,
+    });
     let c = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
     let p = run(&mut s, "component.properties", json!({"component": c}));
     let assigned = p["bodies"][0]["material"].as_str().unwrap().to_string();
@@ -817,6 +1123,7 @@ fn deleting_subcomponent_of_surviving_import_clears_its_material_and_prunes_link
     run(&mut part, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "Second"}));
     part.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
         name: "Custom alloy".into(),
+        origin: None,
         density: 4.2,
         appearance: None,
         physical_card: None,
@@ -828,6 +1135,7 @@ fn deleting_subcomponent_of_surviving_import_clears_its_material_and_prunes_link
     let mut s = Session::default();
     s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
         name: "Custom alloy".into(),
+        origin: None,
         density: 9.0,
         appearance: None,
         physical_card: None,
@@ -859,6 +1167,7 @@ fn linked_design_properties_keep_distinct_names_for_equal_material_properties() 
     let mut s = Session::default();
     s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
         name: "Different alloy".into(),
+        origin: None,
         density: 4.2,
         appearance: None,
         physical_card: None,
@@ -1474,6 +1783,63 @@ fn linked_part_with_large_float_design_metadata_saves_and_reopens_in_assembly() 
         let local_comp = cold.doc.components.iter().find(|comp| comp.id == local).unwrap();
         assert_eq!(local_comp.metadata.get("com.example.local"), Some(&json!({"resistivity": 1.0e12})), "{file}");
     }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What a PDM keeps in a design goes with it (#35307). Its key under `document.metadata` reaches
+/// the component that links the design, follows the design through Update Links, and stays
+/// through Save As and through Package with and without history. Its `storage@0.1` files stay with
+/// the design that holds them: an assembly's own files are kept by Save As and Package with
+/// history, Package without history leaves them out and says so, and a linked design's files
+/// stay in that design's file rather than reaching the assembly.
+#[test]
+fn pdm_keys_and_plugin_files_go_with_the_design_through_insert_save_as_and_package() {
+    const KEY: &str = "com.example.pdm";
+    const FILE: &str = "example-pdm/item.json";
+    let dir = folder("pdm-keys");
+    let part_path = dir.join("part.sc");
+    let mut part = numbered_part(&part_path, json!({KEY: {"item": "P-1"}}));
+    part.doc_mut().plugin_data.insert(FILE.into(), br#"{"item":"P-1"}"#.as_slice().into());
+    run(&mut part, "file.save", json!({}));
+
+    let mut s = Session::default();
+    let c = run(&mut s, "component.insert_design", json!({"path": part_path}))["component"].as_u64().unwrap();
+    let key_of = |s: &Session| s.doc.components.iter().find(|comp| comp.id == c).and_then(|comp| comp.metadata.get(KEY).cloned());
+    assert_eq!(key_of(&s), Some(json!({"item": "P-1"})));
+    assert!(s.doc.plugin_data.is_empty(), "the part's plugin files stay in the part's file");
+
+    run(&mut part, "document.metadata.set", json!({"values": {KEY: {"item": "P-2"}}}));
+    run(&mut part, "file.save", json!({}));
+    run(&mut s, "component.update_links", json!({}));
+    assert_eq!(key_of(&s), Some(json!({"item": "P-2"})), "Update Links refreshes the key");
+
+    run(&mut s, "document.metadata.set", json!({"values": {KEY: {"item": "A-1"}}}));
+    s.doc_mut().plugin_data.insert(FILE.into(), br#"{"item":"A-1"}"#.as_slice().into());
+    run(&mut s, "file.save", json!({"path": dir.join("assembly.sc")}));
+    let check = |path: &Path, plugin_files: bool| {
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": path}));
+        let name = path.display();
+        assert_eq!(opened.doc.metadata.get(KEY), Some(&json!({"item": "A-1"})), "{name}");
+        let parts: Vec<_> = opened.doc.components.iter().filter_map(|comp| comp.metadata.get(KEY)).collect();
+        assert_eq!(parts, [&json!({"item": "P-2"})], "{name}: the component keeps the part's key");
+        let stored = opened.doc.plugin_data.get(FILE).map(|bytes| bytes.as_bytes().to_vec());
+        assert_eq!(stored, plugin_files.then(|| br#"{"item":"A-1"}"#.to_vec()), "{name}");
+    };
+
+    let copy = dir.join("assembly copy.sc");
+    run(&mut s, "file.save_as", json!({"path": copy}));
+    check(&copy, true);
+
+    let packaged = dir.join("packaged.sc");
+    run(&mut s, "file.package", json!({"path": packaged}));
+    check(&packaged, true);
+
+    let flat = dir.join("flat.sc");
+    let reply = run(&mut s, "file.package", json!({"path": flat, "keep_history": false}));
+    let said = reply["left_out"].to_string();
+    assert!(said.contains("plugin data (example-pdm)"), "{reply}");
+    check(&flat, false);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -5273,6 +5639,109 @@ fn update_links_keeps_references_off_the_body_that_took_a_deleted_bodys_number()
         }
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+/// A later Remove takes the link's bodies out of the model (as a frozen saved copy does): Relink
+/// and Update Links read the new source but show none of it, and each says so.
+#[test]
+fn relink_and_update_links_warn_when_a_later_feature_removes_the_linked_bodies() {
+    let dir = folder("masked-link");
+    let source = dir.join("source.sc");
+    let other = dir.join("other.sc");
+    let write = |path: &Path, height: u32| {
+        let mut p = Session::default();
+        run(&mut p, "solid.box", json!({"length": 10, "width": 10, "height": height, "body_name": "Bracket"}));
+        run(&mut p, "file.save", json!({"path": path}));
+    };
+    write(&source, 10);
+    write(&other, 20);
+
+    let mut s = Session::default();
+    let component = run(&mut s, "component.insert_design", json!({"path": source, "name": "Housing"}))["component"].as_u64().unwrap();
+    // Linked and not removed: nothing to say.
+    let plain = run(&mut s, "component.relink", json!({"component": component, "path": other}));
+    assert_eq!(plain["warnings"], json!([]), "{plain}");
+
+    run(&mut s, "component.activate", json!({"component": component}));
+    let remove = run(&mut s, "solid.remove", json!({"bodies": ["Bracket"]}))["feature"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let told = |reply: &Value| -> String {
+        reply["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.contains("not shown")).collect::<Vec<_>>().join(" ")
+    };
+
+    // A Remove that is suppressed, or past the timeline marker, hides nothing.
+    let link_feature = s.doc.links.get(&component).unwrap().feature;
+    run(&mut s, "timeline.suppress", json!({"feature": remove.to_string(), "suppressed": true}));
+    assert_eq!(told(&run(&mut s, "component.relink", json!({"component": component, "path": source}))), "");
+    run(&mut s, "timeline.suppress", json!({"feature": remove.to_string(), "suppressed": false}));
+    let at = s.doc.features.iter().position(|f| f.id == remove).unwrap();
+    assert!(super::masked_link_warning(&s, component, link_feature).is_some());
+    run(&mut s, "timeline.rollback", json!({"position": at}));
+    assert!(super::masked_link_warning(&s, component, link_feature).is_none(), "past the marker");
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+
+    let relinked = run(&mut s, "component.relink", json!({"component": component, "path": source}));
+    let said = told(&relinked);
+    assert!(said.contains("Housing") && said.contains("Bracket") && said.contains("timeline.delete"), "{relinked}");
+    assert!(said.contains("all the linked bodies"), "the only body is removed: {relinked}");
+
+    write(&source, 30);
+    let updated = run(&mut s, "component.update_links", json!({}));
+    assert_eq!(updated["updated"], json!(["Housing"]), "{updated}");
+    assert!(told(&updated).contains("Bracket"), "{updated}");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A STEP or IGES file given to Insert Design is not read as a design, whose reader answered
+/// only "HDR resource admission: expected value at line 1 column 1": the refusal names
+/// file.insert_step, which inserts it, and leaves the design as it was. A file of another kind
+/// keeps its own refusal, and `reuse` still places one more occurrence of the link
+/// file.insert_step keeps to a STEP file.
+#[test]
+fn insert_design_refuses_a_step_file_and_names_file_insert_step() {
+    let dir = folder("insert-design-step");
+    let mut part = Session::default();
+    run(&mut part, "solid.box", json!({"length": 10, "width": 20, "height": 5, "corner": [0, 0, 0]}));
+    let step = dir.join("bracket.step");
+    run(&mut part, "file.export", json!({"path": step}));
+    let bytes = std::fs::read(&step).unwrap();
+    for name in ["bracket.stp", "bracket.igs"] {
+        std::fs::write(dir.join(name), &bytes).unwrap();
+    }
+    std::fs::write(dir.join("bracket.dat"), &bytes).unwrap();
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0]}));
+    let undo = s.undo.len();
+    let components = s.doc.components.len();
+    for (name, kind) in [("bracket.step", "a STEP file"), ("bracket.stp", "a STEP file"), ("bracket.igs", "an IGES file")] {
+        let path = dir.join(name);
+        let refused = s.execute("component.insert_design", &json!({"path": path, "translate": [0, 40, 0]})).unwrap_err().to_string();
+        assert!(refused.contains(&format!("{name} is {kind}")), "{name}: {refused}");
+        assert!(refused.contains("file.insert_step"), "{name}: {refused}");
+        assert!(!refused.contains("HDR"), "{name}: {refused}");
+        assert_eq!((s.undo.len(), s.doc.components.len(), s.doc.links.len()), (undo, components, 0), "{name}: nothing changed");
+    }
+    // Another kind of file keeps the refusal it had: it is no CAD file file.insert_step reads.
+    let other = s.execute("component.insert_design", &json!({"path": dir.join("bracket.dat")})).unwrap_err().to_string();
+    assert!(!other.contains("file.insert_step"), "{other}");
+    assert_eq!(s.undo.len(), undo);
+
+    // The command the refusal names inserts the same file, and Insert Design reuses its link.
+    let inserted = run(&mut s, "file.insert_step", json!({"path": step}));
+    let component = inserted["component"].as_u64().unwrap();
+    assert_eq!(s.doc.links.len(), 1, "file.insert_step keeps a link to the STEP file");
+    let reused = run(&mut s, "component.insert_design", json!({"path": step, "reuse": true, "translate": [0, 40, 0]}));
+    assert_eq!(reused["component"].as_u64(), Some(component), "{reused}");
+    assert!(reused["occurrence"].as_u64().is_some(), "{reused}");
+    // Without a link to reuse, the STEP file is refused as above.
+    let stp = s.execute("component.insert_design", &json!({"path": dir.join("bracket.stp"), "reuse": true})).unwrap_err().to_string();
+    assert!(stp.contains("file.insert_step"), "{stp}");
+    let with_cfg = s.execute("component.insert_design", &json!({"path": step, "reuse": true, "configuration": "Default"})).unwrap_err().to_string();
+    assert!(with_cfg.contains("file.insert_step"), "{with_cfg}");
+    assert!(!with_cfg.contains("HDR"), "{with_cfg}");
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 fn body_volume(s: &Session, name: &str) -> f64 {
