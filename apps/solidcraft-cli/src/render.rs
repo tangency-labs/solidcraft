@@ -193,6 +193,5 @@ fn render(session: &mut Session, mut params: Value, fit_camera: bool, out: &str,
         return Err(status.error.map_or_else(|| "render cancelled".into(), |e| e.to_string()));
     }
     let exported = session.execute("render.export", &json!({"job":id,"path":out,"overwrite":overwrite})).map_err(|e| e.to_string())?;
-    println!("{}", crate::pretty(&json!({"preflight":preflight,"export":exported})));
-    Ok(())
+    crate::print_line(&crate::pretty(&json!({"preflight":preflight,"export":exported})))
 }

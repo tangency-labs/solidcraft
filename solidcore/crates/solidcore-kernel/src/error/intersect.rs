@@ -68,9 +68,9 @@ pub enum IntersectFailure {
         /// The number of UV curves the drop gave.
         found: usize,
     },
-    /// The boundary fix-up refused the dropped UV curve (an empty domain, a number not
-    /// finite, or a span's move not proved within the tolerance left: the fix-up's own
-    /// cause is chained), and the drop of the curve stops. Class `failed`.
+    /// The dropped UV curve could not be kept within its domain and distance
+    /// budget, including any alignment with the model interval. When the
+    /// boundary fix-up fails, its cause is chained. Class `failed`.
     BoundaryFixRefused,
     /// An item of the face's trimmed surface cache (a vertex use or an edge use) has no
     /// handle, or no record among the boundary loops of the face given, so the cache and the
@@ -552,7 +552,8 @@ impl IntersectFailure {
     /// The failure's stable [`ErrorKind`]: [`ErrorKind::StageFailed`] for
     /// [`IntersectFailure::StageFailed`] and [`IntersectFailure::Defect`], a defect;
     /// [`ErrorKind::Missing`] for [`IntersectFailure::Missing`],
-    /// [`IntersectFailure::NoEndSector`], [`IntersectFailure::NoSectorEdgeuse`] and
+    /// [`ErrorKind::StageFailed`] for [`IntersectFailure::NoEndSector`] and
+    /// [`IntersectFailure::NoSectorEdgeuse`], [`ErrorKind::Failed`] for
     /// [`IntersectFailure::SurfaceCacheNotBuilt`], [`ErrorKind::OutsideDomain`] for
     /// [`IntersectFailure::OutsideDomain`], [`IntersectFailure::SeamJumpNotSnapped`] and
     /// [`IntersectFailure::ParameterOffClassifiedCurve`],
@@ -635,16 +636,17 @@ impl IntersectFailure {
             | Self::Tangent
             | Self::ThroughPointNotEvaluated
             | Self::TouchesUnpaired { .. }
-            | Self::UvPolygonNotInDomain => ErrorKind::Failed,
+            | Self::UvPolygonNotInDomain
+            | Self::SurfaceCacheNotBuilt => ErrorKind::Failed,
             Self::DegenerateDomain
             | Self::DegenerateTangent
             | Self::NoSurfaceNormal
             | Self::PointAtEye
             | Self::TangentAlongNormal { .. } => ErrorKind::Degenerate,
-            Self::Missing(_)
-            | Self::NoEndSector
-            | Self::NoSectorEdgeuse
-            | Self::SurfaceCacheNotBuilt => ErrorKind::Missing,
+            Self::Missing(_) => ErrorKind::Missing,
+            Self::NoEndSector | Self::NoSectorEdgeuse | Self::StageFailed | Self::Defect { .. } => {
+                ErrorKind::StageFailed
+            }
             Self::OutsideDomain(_)
             | Self::ParameterOffClassifiedCurve { .. }
             | Self::PointOutsideDomain { .. }
@@ -652,7 +654,6 @@ impl IntersectFailure {
             Self::PointsWhereAPlaneCrosses { .. } | Self::MoveNotProved { .. } => {
                 ErrorKind::NotWithinTolerance
             }
-            Self::StageFailed | Self::Defect { .. } => ErrorKind::StageFailed,
         }
     }
 }
@@ -972,6 +973,11 @@ pub(super) mod tests {
     /// recorded with (#21871).
     #[test]
     fn intersect_causes_have_their_class_whatever_their_status() {
+        crate::error::tests::assert_reviewed_class(&[
+            (IntersectFailure::NoEndSector, ErrorKind::StageFailed),
+            (IntersectFailure::NoSectorEdgeuse, ErrorKind::StageFailed),
+            (IntersectFailure::SurfaceCacheNotBuilt, ErrorKind::Failed),
+        ]);
         crate::error::tests::assert_kind_of_cause(&[
             (IntersectFailure::ApproachHitBoundary, ErrorKind::Failed),
             (
@@ -1004,11 +1010,9 @@ pub(super) mod tests {
                 IntersectFailure::NoDeltaStep { tries: 3 },
                 ErrorKind::Failed,
             ),
-            (IntersectFailure::NoEndSector, ErrorKind::Missing),
             (IntersectFailure::NoFoot, ErrorKind::Failed),
             (IntersectFailure::NoIntersection, ErrorKind::Failed),
             (IntersectFailure::NoKnots, ErrorKind::Failed),
-            (IntersectFailure::NoSectorEdgeuse, ErrorKind::Missing),
             (
                 IntersectFailure::NotClassifiedWithinSamples { limit: 8 },
                 ErrorKind::Failed,
@@ -1051,7 +1055,6 @@ pub(super) mod tests {
             ),
             (IntersectFailure::SqueezeStalled, ErrorKind::Failed),
             (IntersectFailure::StepTangentTooShort, ErrorKind::Failed),
-            (IntersectFailure::SurfaceCacheNotBuilt, ErrorKind::Missing),
             (IntersectFailure::Tangent, ErrorKind::Failed),
             (
                 IntersectFailure::ThroughPointNotEvaluated,
@@ -1432,7 +1435,7 @@ pub(super) mod tests {
                 SM_ERR,
                 K::InvalidInput,
             ),
-            (F::SurfaceCacheNotBuilt, SM_ERR_NULL_POINTER, K::Missing),
+            (F::SurfaceCacheNotBuilt, SM_ERR_NULL_POINTER, K::Failed),
             (
                 F::TouchesUnpaired { count: 3 },
                 SM_ERR_ASSERT_FAILURE,
@@ -1440,12 +1443,12 @@ pub(super) mod tests {
             ),
             (F::SeamTouchOffSeam, SM_ERR, K::Failed),
             (F::SectionNotClosed, SM_ERR, K::Failed),
-            (F::NoSectorEdgeuse, SM_ERR_NULL_POINTER, K::Missing),
+            (F::NoSectorEdgeuse, SM_ERR_NULL_POINTER, K::StageFailed),
             (F::SqueezeStalled, SM_ERR, K::Failed),
             (F::RepairDidNotSettle { restarts: 4 }, SM_ERR, K::Failed),
             (F::IntervalEndMisplaced, SM_ERR, K::Failed),
             (F::PointClassNotInserted, SM_ERR, K::Failed),
-            (F::NoEndSector, SM_ERR_NULL_POINTER, K::Missing),
+            (F::NoEndSector, SM_ERR_NULL_POINTER, K::StageFailed),
             (
                 F::IntervalCountsDiffer { this: 2, other: 3 },
                 SM_ERR,
@@ -1493,7 +1496,12 @@ pub(super) mod tests {
             );
             assert_eq!(e.kind(), kind, "{failure:?}");
             assert_eq!(e.intersect_failure(), Some(&failure));
-            assert!(!e.is_defect() && !e.is_refusal(), "{failure:?}");
+            assert_eq!(
+                e.is_defect(),
+                matches!(failure, F::NoEndSector | F::NoSectorEdgeuse),
+                "{failure:?}"
+            );
+            assert!(!e.is_refusal(), "{failure:?}");
         }
         // a cache or squeeze failure keeps the error it chains as its cause
         let why = "a step the kernel got wrong";
