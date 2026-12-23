@@ -3572,6 +3572,62 @@ fn transform_stretch_refuses_only_the_dimensions_it_changes() {
     assert!(err.contains("dimension") && err.contains("factor"), "{err}");
 }
 
+/// The Sketch Scale command scales a text as a unit, as Transform and Move take it, instead of
+/// refusing its outline points as projected. The text stays one editable text.
+#[test]
+fn scale_scales_a_text_as_a_unit() {
+    let mut s = new_sketch();
+    let r = run(&mut s, "sketch.text", json!({"text": "I", "at": [10, 0], "height": 10}));
+    let link = r["link"].as_str().unwrap().to_string();
+    let curves = ids(&r["curves"]);
+    let line = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 30], [10, 30]]}))["curves"])[0].clone();
+    let before = s.doc.to_json();
+    // Three times as big about (10, -10): the baseline start (10, 0) goes to (10, 20).
+    let mut picked = curves.clone();
+    picked.push(line.clone());
+    let out = run(&mut s, "sketch.scale", json!({"entities": picked, "factor": 3, "base": [10, -10]}));
+    assert_eq!(ids(&out["curves"]).len(), picked.len(), "{out}");
+    let sk = sketch(&s);
+    let Some(LinkSource::Text { at, height, angle, .. }) = sk.link(&link).map(|l| l.source.clone()) else {
+        panic!("the text keeps its link: {:?}", sk.links);
+    };
+    assert!(at.dist(Vec2::new(10.0, 20.0)) < 1e-9, "{at:?}");
+    assert!(close(height, 30.0) && close(angle, 0.0), "{height} {angle}");
+    let end = sk.point(sk.resolve_point(&format!("{line}.end")).unwrap()).unwrap();
+    assert!(end.dist(Vec2::new(10.0, 110.0)) < 1e-9, "the line scales with the text: {end:?}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before, "one undo restores the text");
+}
+
+/// A picked text's points move with it, so a driving dimension from one of them to other picked
+/// geometry scales as any dimension inside the selection does, and one to geometry that stays is
+/// let go. Left as it was, the solve pulled the picked geometry back.
+#[test]
+fn a_dimension_on_a_scaled_texts_point_scales_or_is_let_go() {
+    for (cmd, base) in [("sketch.scale", "base"), ("sketch.transform", "center")] {
+        let mut s = new_sketch();
+        let r = run(&mut s, "sketch.text", json!({"text": "I", "at": [10, 0], "height": 10}));
+        let link = r["link"].as_str().unwrap().to_string();
+        let (t, at) = sketch(&s).points.iter().find(|q| q.link.as_deref() == Some(link.as_str())).map(|q| (q.id.clone(), q.pos)).unwrap();
+        run(&mut s, "sketch.line", json!({"points": [[40, 0], [40, 10]], "ids": ["picked"]}));
+        run(&mut s, "sketch.line", json!({"points": [[60, 0], [60, 10]], "ids": ["left"]}));
+        run(&mut s, "sketch.dimension", json!({"entities": [t.clone(), "picked.start"], "type": "horizontal"}));
+        run(&mut s, "sketch.dimension", json!({"entities": [t.clone(), "left.start"], "type": "horizontal"}));
+        assert_eq!(sketch(&s).constraints.len(), 2, "{cmd}");
+        let mut picked = ids(&r["curves"]);
+        picked.push("picked".into());
+        let mut p = json!({"entities": picked, "factor": 3});
+        p.as_object_mut().unwrap().insert(base.into(), json!([0, 0]));
+        let out = run(&mut s, cmd, p);
+        assert_eq!(out["sketch"]["solved"], true, "{cmd}: {out}");
+        let sk = sketch(&s);
+        let start = sk.point(sk.resolve_point("picked.start").unwrap()).unwrap();
+        assert!(start.dist(Vec2::new(120.0, 0.0)) < 1e-6, "{cmd}: {start:?}");
+        let values: Vec<f64> = sk.constraints.iter().filter_map(|c| c.kind.value()).collect();
+        assert!(values.len() == 1 && close(values[0].abs(), 3.0 * (40.0 - at.x).abs()), "{cmd}: {values:?}");
+    }
+}
+
 /// #14411: Scale takes the driving dimensions of what it scales with it, as Transform does: a
 /// 40 × 20 rectangle filleted r5, scaled 2× about the origin, is 80 × 40 with r10 corners, not a
 /// skewed shape the solver bent to keep the old radius.
