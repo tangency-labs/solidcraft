@@ -264,9 +264,12 @@ impl CjkFontLoader {
         }
     }
 
-    /// Whether Japanese text can request its own face, independently of other installed faces.
+    /// Watch for CJK text until a CJK face is installed or Japanese has already been requested.
+    /// Persian's Arabic-script face does not settle this watch.
     pub fn watching_text(&self) -> bool {
-        self.in_flight.is_none() && !self.states.contains_key("ja")
+        self.in_flight.is_none()
+            && !self.states.contains_key("ja")
+            && !CJK_LANGUAGES.iter().any(|kind| self.states.get(kind) == Some(&CjkFontStatus::Installed))
     }
 
     /// Record the outcome of the only in-flight fetch. Hosts with tagged completions use
@@ -480,6 +483,20 @@ mod tests {
         assert!(!loader.tick(&mut language, true));
         assert_eq!(language, "fa");
         assert_eq!(loader.status(), CjkFontStatus::Installed);
+    }
+
+    #[test]
+    fn installed_cjk_faces_stop_text_downloads_but_persian_does_not() {
+        crate::test_support::install_catalog();
+        for kind in ["zh", "zh-TW", "ko", "fa"] {
+            let mut loader = CjkFontLoader::default();
+            let mut language = kind.to_owned();
+            assert!(loader.tick(&mut language, false), "{kind}");
+            loader.finished_for(kind, true, &mut language);
+            assert_eq!(loader.watching_text(), kind == "fa", "{kind}");
+            assert_eq!(loader.text_needs_font(), kind == "fa", "{kind}");
+            assert!(!loader.text_needs_font(), "no repeated Japanese request for {kind}");
+        }
     }
 
     #[test]
