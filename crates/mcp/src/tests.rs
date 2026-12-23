@@ -629,12 +629,13 @@ fn an_auto_bridge_follows_the_app_to_its_new_port() {
     use crate::Backend;
     use std::cell::Cell;
     use std::rc::Rc;
+    // The app is bound first, so the free port picked for `gone` can never be its port.
+    let (addr, seen) = scripted_app(|_| json!({"ok": true, "result": {"version": "0.52.0", "commit": "abc1234"}}));
+    let moved = addr.parse::<std::net::SocketAddr>().unwrap().port();
     let gone = {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.local_addr().unwrap().port()
     };
-    let (addr, seen) = scripted_app(|_| json!({"ok": true, "result": {"version": "0.52.0", "commit": "abc1234"}}));
-    let moved = addr.parse::<std::net::SocketAddr>().unwrap().port();
     let port = Rc::new(Cell::new(Some(gone)));
     let discover = port.clone();
     let token = Some("0123456789abcdef0123456789abcdef");
@@ -3817,6 +3818,37 @@ fn screenshot_renders_a_saved_named_view() {
     assert_eq!(shot(&mut s, "iso"), iso);
 }
 
+/// The `camera` of `screenshot` names `view.apply`'s camera keys, both forms of it: agents give a
+/// camera by the point it looks from, and that renders the same picture as its angles.
+#[test]
+fn screenshot_takes_a_camera_by_its_eye_as_view_apply_does() {
+    let mut s = server();
+    let listed = call(&mut s, 1, "tools/list", json!({}));
+    let screenshot = listed["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "screenshot").unwrap().clone();
+    let camera = &screenshot["inputSchema"]["properties"]["camera"];
+    let published = solidcraft_engine::schema::browser::apply_camera_schema();
+    for key in camera["properties"].as_object().unwrap().keys() {
+        assert!(published["properties"].get(key).is_some(), "`{key}` is a key of view.apply's camera");
+    }
+    for key in ["eye", "up", "yaw", "pitch"] {
+        assert!(camera["properties"].get(key).is_some(), "`{key}` is listed: {camera}");
+    }
+    assert!(camera["description"].as_str().unwrap().contains("radians, not degrees"), "{camera}");
+    if !renders() {
+        return;
+    }
+    tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 40, "width": 20, "height": 10}}));
+    let shot = |s: &mut Server, camera: Value| {
+        tool(s, "screenshot", json!({"camera": camera, "width": 96, "height": 64}))["data"].as_str().unwrap_or_default().to_string()
+    };
+    let by_angles = shot(&mut s, json!({"target": [20, 10, 5], "yaw": 0, "pitch": 0, "distance": 150}));
+    let by_eye = shot(&mut s, json!({"eye": [20, -140, 5], "target": [20, 10, 5], "up": [0, 0, 1]}));
+    assert!(by_eye.starts_with("iVBORw0KGgo"), "not a PNG");
+    assert_eq!(by_eye, by_angles);
+    let with_metadata = shot(&mut s, json!({"target":[20,10,5],"yaw":0,"pitch":0,"distance":150,"eye":"metadata","position":[0,0,100]}));
+    assert_eq!(with_metadata, by_angles);
+}
+
 /// `fit: true` frames the whole model from where a camera looks: from far away and from close by
 /// in the same direction, the fitted pictures are the same; without it the far one stays far.
 #[test]
@@ -6118,6 +6150,31 @@ fn batch_runs_a_script_file() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// #34235: a script file's `timeline.add` steps get the design format its `about` names, as
+/// `solidcraft-cli run` and `engine.script` give them, so `batch` with `path` replays the file as
+/// they do; a step that names its own format, and every other step, is left as written.
+#[test]
+fn a_script_file_gives_its_steps_its_format() {
+    use solidcraft_engine::io::vfs::{self, PathScope};
+    let root = vfs::temp_dir().join(format!("solidcraft-mcp-script-format-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let add = json!({"command": "timeline.add", "params": {"feature": {"type": "box"}}});
+    let own = json!({"command": "timeline.add", "params": {"feature": {"type": "box"}, "format": "solidcraft/84"}});
+    let other = json!({"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5}});
+    let about = json!({"format": "solidcraft/80"});
+    let path = root.join("script.json");
+    let steps = |script: &Value| {
+        std::fs::write(&path, script.to_string()).unwrap();
+        vfs::scoped(Some(PathScope::new([root.clone()])), || crate::tools::batch_file_steps(&json!({"path": path.to_string_lossy()}))).unwrap()
+    };
+    let read = steps(&json!({"about": about, "commands": [add, own, other]}));
+    assert_eq!(read[0]["params"], json!({"feature": {"type": "box"}, "format": "solidcraft/80"}));
+    assert_eq!((&read[1], &read[2]), (&own, &other));
+    assert_eq!(steps(&json!({"commands": [add]})), vec![add], "a script that says no format");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Batch steps may name the tools an agent knows: `list_commands` and `set_parameter` run as
 /// engine.commands (filtered as the tool filters) and parameters.change; tools that can't be
 /// steps fail the batch before anything is sent.
@@ -8024,6 +8081,7 @@ fn batch_dry_run_refuses_disk_writing_and_external_steps_without_touching_disk_o
         (json!({"command": "parameters.export", "params": {"path": csv_path.to_string_lossy()}}), "parameters.export"),
         (json!({"command": "assembly.bom", "params": {"path": csv_path.to_string_lossy()}}), "assembly.bom"),
         (json!({"command": "panel.open", "params": {}}), "panel.open"),
+        (json!({"command": "VIEW.QUICK_MEASURE", "params": {"on": true}}), "view.quick_measure"),
     ] {
         let r = raw_tool(&mut s, "batch", json!({"dry_run": true, "commands": [extra_box.clone(), step.clone()]}));
         assert_eq!(r["result"]["isError"], true, "{step}: {r}");
@@ -11219,11 +11277,328 @@ fn run_script_dry_run_returns_the_deltas_and_changes_nothing() {
     assert_eq!(r["error"]["command"], "file.save", "{r}");
     assert!(r["error"]["message"].as_str().is_some_and(|m| m.contains("dry run")), "{r}");
     assert!(!path.exists());
+    let r = failed_script(&mut s, json!({"dry_run": true, "source": "view.quick_measure({})"}));
+    assert_eq!(r["error"]["command"], "view.quick_measure", "{r}");
+    assert!(r["error"]["message"].as_str().is_some_and(|m| m.contains("dry run")), "{r}");
+    assert_eq!(r["steps"], json!([]), "{r}");
     // Bad arguments are refused before anything runs.
     for args in [json!({"source": "1", "dry_run": "maybe"}), json!({"code": "1"})] {
         let r = raw_tool(&mut s, "run_script", args);
         assert!(r.get("error").is_some() || r["result"]["isError"] == json!(true), "{r}");
     }
+}
+
+/// #35343: a `run_script` that only reads before failing (or in `dry_run: true`) forgets its
+/// checkpoint without restoring it, so the design revision and dirty state stay untouched and the
+/// reply reports `commands: 0`, `rolled_back: false`, `undone: 0`. When a mutating step ran before
+/// the failure, the checkpoint is restored and `undone` counts only the mutating command.
+#[test]
+fn run_script_readonly_failure_and_dry_run_do_not_restore_checkpoint() {
+    struct Spy {
+        headless: Headless,
+        calls: Vec<(String, Value)>,
+    }
+    impl crate::Backend for Spy {
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+            if method == "engine.execute" {
+                let cmd = params["command"].as_str().unwrap_or_default().to_owned();
+                self.calls.push((cmd, params.get("params").cloned().unwrap_or(Value::Null)));
+            }
+            crate::Backend::call(&mut self.headless, method, params)
+        }
+        fn has_ui(&self) -> bool {
+            false
+        }
+        fn in_process(&self) -> bool {
+            true
+        }
+        fn step_state(&mut self) -> Option<std::sync::Arc<solidcraft_engine::step_delta::StepState>> {
+            crate::Backend::step_state(&mut self.headless)
+        }
+        fn param_check(&self) -> solidcraft_engine::schema::ParamCheck {
+            crate::Backend::param_check(&self.headless)
+        }
+        fn describe(&self) -> String {
+            "run_script rollback spy".into()
+        }
+    }
+    let restored_checkpoint = |calls: &[(String, Value)]| {
+        calls.iter().any(|(cmd, params)| cmd == "edit.restore_checkpoint" && params.get("forget").and_then(Value::as_bool) != Some(true))
+    };
+    let forgot_checkpoint = |calls: &[(String, Value)]| {
+        calls.iter().any(|(cmd, params)| cmd == "edit.restore_checkpoint" && params.get("forget").and_then(Value::as_bool) == Some(true))
+    };
+    let run = |spy: &mut Spy, args: Value| -> (bool, Value) {
+        spy.calls.clear();
+        let reply = crate::tools::call_tool(spy, "run_script", &args);
+        let is_error = reply["isError"] == json!(true);
+        let body = serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+        (is_error, body)
+    };
+    let state = |spy: &mut Spy| {
+        (
+            spy.headless.session.design_token().revision,
+            spy.headless.session.design_revision(),
+            spy.headless.session.doc_revision(),
+            spy.headless.session.revision,
+            spy.headless.session.undo.len(),
+            spy.headless.session.is_dirty(),
+        )
+    };
+
+    let mut spy = Spy { headless: Headless::default(), calls: Vec::new() };
+    let before = state(&mut spy);
+
+    // Reads followed by a failure (default rollback: true): no restore, design unchanged.
+    let (is_error, r) = run(&mut spy, json!({"source": "inspect.measure({});\ninspect.holes({});\nthrow new Error('boom');"}));
+    assert!(is_error, "{r}");
+    assert_eq!((r["commands"].as_u64(), r["reads"].as_u64()), (Some(0), Some(2)), "{r}");
+    assert_eq!((r["rolled_back"].as_bool(), r["undone"].as_u64()), (Some(false), Some(0)), "{r}");
+    assert!(!restored_checkpoint(&spy.calls), "read-only failure restored a checkpoint: {:?}", spy.calls);
+    assert!(forgot_checkpoint(&spy.calls), "checkpoint was not forgotten: {:?}", spy.calls);
+    assert_eq!(state(&mut spy), before);
+
+    // Reads followed by a failure with rollback: false: no restore and no misleading stay note.
+    let (is_error, r) = run(&mut spy, json!({"rollback": false, "source": "inspect.measure({});\ninspect.holes({});\nthrow new Error('boom');"}));
+    assert!(is_error, "{r}");
+    assert_eq!((r["commands"].as_u64(), r["reads"].as_u64()), (Some(0), Some(2)), "{r}");
+    assert!(r.get("rolled_back").is_none() && r.get("note").is_none(), "{r}");
+    assert!(!restored_checkpoint(&spy.calls), "read-only failure restored a checkpoint: {:?}", spy.calls);
+    assert!(forgot_checkpoint(&spy.calls), "checkpoint was not forgotten: {:?}", spy.calls);
+    assert_eq!(state(&mut spy), before);
+
+    // Read-only dry_run: no restore, design unchanged.
+    let (is_error, r) = run(&mut spy, json!({"dry_run": true, "source": "inspect.measure({});\ninspect.holes({}).holes.length"}));
+    assert!(!is_error, "{r}");
+    assert_eq!(r["dry_run"], true, "{r}");
+    assert_eq!((r["commands"].as_u64(), r["reads"].as_u64()), (Some(0), Some(2)), "{r}");
+    assert_eq!((r["rolled_back"].as_bool(), r["undone"].as_u64()), (Some(false), Some(0)), "{r}");
+    assert!(!restored_checkpoint(&spy.calls), "read-only dry_run restored a checkpoint: {:?}", spy.calls);
+    assert!(forgot_checkpoint(&spy.calls), "checkpoint was not forgotten: {:?}", spy.calls);
+    assert_eq!(state(&mut spy), before);
+
+    // Mixed read + mutation + failure: checkpoint IS restored, mutation is undone, undone counts only the mutation.
+    let mixed = "inspect.measure({});\n\
+        solid.box({ length: 10, width: 10, height: 10 });\n\
+        solid.hole({ position: [5, 5, 10], diameter: '2 kg' });";
+    let (is_error, r) = run(&mut spy, json!({"source": mixed}));
+    assert!(is_error, "{r}");
+    assert_eq!((r["commands"].as_u64(), r["reads"].as_u64()), (Some(1), Some(1)), "{r}");
+    assert_eq!((r["rolled_back"].as_bool(), r["undone"].as_u64()), (Some(true), Some(1)), "{r}");
+    assert!(restored_checkpoint(&spy.calls), "mutating failure did not restore its checkpoint: {:?}", spy.calls);
+    let m = crate::Backend::call(&mut spy.headless, "engine.execute", json!({"command": "inspect.measure", "params": {}})).unwrap();
+    assert_eq!(m["body_count"], 0, "{m}");
+
+    // Non-undoable mutating commands (edit.undo, sketch.edit) still count as requiring rollback even with commands == 0.
+    crate::Backend::call(&mut spy.headless, "engine.execute", json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}}))
+        .unwrap();
+    let (is_error, r) = run(&mut spy, json!({"source": "edit.undo({});\nthrow new Error('boom');"}));
+    assert!(is_error, "{r}");
+    assert_eq!((r["commands"].as_u64(), r["reads"].as_u64()), (Some(0), Some(1)), "{r}");
+    assert_eq!((r["rolled_back"].as_bool(), r["undone"].as_u64()), (Some(true), Some(1)), "{r}");
+    assert!(restored_checkpoint(&spy.calls), "edit.undo failure did not restore its checkpoint: {:?}", spy.calls);
+    let m = crate::Backend::call(&mut spy.headless, "engine.execute", json!({"command": "inspect.measure", "params": {}})).unwrap();
+    assert_eq!(m["body_count"], 1, "{m}");
+
+    let (is_error, r) = run(&mut spy, json!({"dry_run": true, "source": "edit.undo({});"}));
+    assert!(!is_error, "{r}");
+    assert_eq!(r["dry_run"], true, "{r}");
+    assert_eq!((r["commands"].as_u64(), r["reads"].as_u64()), (Some(0), Some(1)), "{r}");
+    assert_eq!((r["rolled_back"].as_bool(), r["undone"].as_u64()), (Some(true), Some(1)), "{r}");
+    assert!(restored_checkpoint(&spy.calls), "edit.undo dry_run did not restore its checkpoint: {:?}", spy.calls);
+    let m = crate::Backend::call(&mut spy.headless, "engine.execute", json!({"command": "inspect.measure", "params": {}})).unwrap();
+    assert_eq!(m["body_count"], 1, "{m}");
+
+    let (is_error, r) = run(&mut spy, json!({"rollback": false, "source": "edit.undo({});\nthrow new Error('boom');"}));
+    assert!(is_error, "{r}");
+    assert_eq!((r["commands"].as_u64(), r["reads"].as_u64()), (Some(0), Some(1)), "{r}");
+    assert!(r.get("rolled_back").is_none() && r["note"].is_string(), "{r}");
+    assert!(!restored_checkpoint(&spy.calls), "rollback: false should not restore: {:?}", spy.calls);
+    let m = crate::Backend::call(&mut spy.headless, "engine.execute", json!({"command": "inspect.measure", "params": {}})).unwrap();
+    assert_eq!(m["body_count"], 0, "{m}");
+
+    crate::Backend::call(&mut spy.headless, "engine.execute", json!({"command": "sketch.create", "params": {"plane": "XY", "name": "Base"}}))
+        .unwrap();
+    crate::Backend::call(&mut spy.headless, "engine.execute", json!({"command": "sketch.finish", "params": {}})).unwrap();
+    assert_eq!(spy.headless.session.active_sketch, None);
+
+    let (is_error, r) = run(&mut spy, json!({"source": "sketch.edit({ sketch: 'Base' });\nthrow new Error('boom');"}));
+    assert!(is_error, "{r}");
+    assert_eq!((r["commands"].as_u64(), r["reads"].as_u64()), (Some(0), Some(1)), "{r}");
+    assert_eq!((r["rolled_back"].as_bool(), r["undone"].as_u64()), (Some(true), Some(1)), "{r}");
+    assert!(restored_checkpoint(&spy.calls), "sketch.edit failure did not restore its checkpoint: {:?}", spy.calls);
+    assert_eq!(spy.headless.session.active_sketch, None);
+
+    let (is_error, r) = run(&mut spy, json!({"dry_run": true, "source": "sketch.edit({ sketch: 'Base' });"}));
+    assert!(!is_error, "{r}");
+    assert_eq!(r["dry_run"], true, "{r}");
+    assert_eq!((r["commands"].as_u64(), r["reads"].as_u64()), (Some(0), Some(1)), "{r}");
+    assert_eq!((r["rolled_back"].as_bool(), r["undone"].as_u64()), (Some(true), Some(1)), "{r}");
+    assert!(restored_checkpoint(&spy.calls), "sketch.edit dry_run did not restore its checkpoint: {:?}", spy.calls);
+    assert_eq!(spy.headless.session.active_sketch, None);
+}
+
+/// #35445 review: a failing non-read command such as `sketch.edit({ sketch: 'missing' })` closes
+/// an active sketch before returning `Err`, and a JS `catch` clears `steps.failed`. Track whether
+/// any non-read command reached execution so rollback still restores the checkpoint (reporting
+/// `rolled_back: true, undone: 0`), while failing pure reads still skip rollback and `Undo::None`
+/// never falsely reports `rolled_back: true`.
+#[test]
+fn run_script_failed_non_read_command_restores_checkpoint() {
+    struct Spy {
+        headless: Headless,
+        calls: Vec<(String, Value)>,
+        no_undo: bool,
+    }
+    impl crate::Backend for Spy {
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+            if self.no_undo {
+                if method == "document.inspect" {
+                    return Err("no undo depth".into());
+                }
+                if method == "engine.execute" && params["command"] == "edit.checkpoint" {
+                    return Err("no checkpoint".into());
+                }
+            }
+            if method == "engine.execute" {
+                let cmd = params["command"].as_str().unwrap_or_default().to_owned();
+                self.calls.push((cmd, params.get("params").cloned().unwrap_or(Value::Null)));
+            }
+            crate::Backend::call(&mut self.headless, method, params)
+        }
+        fn has_ui(&self) -> bool {
+            false
+        }
+        fn in_process(&self) -> bool {
+            true
+        }
+        fn step_state(&mut self) -> Option<std::sync::Arc<solidcraft_engine::step_delta::StepState>> {
+            crate::Backend::step_state(&mut self.headless)
+        }
+        fn param_check(&self) -> solidcraft_engine::schema::ParamCheck {
+            crate::Backend::param_check(&self.headless)
+        }
+        fn describe(&self) -> String {
+            "run_script attempted_write spy".into()
+        }
+    }
+    let restored_checkpoint = |calls: &[(String, Value)]| {
+        calls.iter().any(|(cmd, params)| cmd == "edit.restore_checkpoint" && params.get("forget").and_then(Value::as_bool) != Some(true))
+    };
+    let forgot_checkpoint = |calls: &[(String, Value)]| {
+        calls.iter().any(|(cmd, params)| cmd == "edit.restore_checkpoint" && params.get("forget").and_then(Value::as_bool) == Some(true))
+    };
+    let ran_command = |calls: &[(String, Value)], id: &str| calls.iter().any(|(cmd, _)| cmd == id);
+    let run = |spy: &mut Spy, args: Value| -> (bool, Value) {
+        spy.calls.clear();
+        let reply = crate::tools::call_tool(spy, "run_script", &args);
+        let is_error = reply["isError"] == json!(true);
+        let body = serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+        (is_error, body)
+    };
+    let state = |spy: &mut Spy| {
+        (
+            spy.headless.session.design_token().revision,
+            spy.headless.session.design_revision(),
+            spy.headless.session.doc_revision(),
+            spy.headless.session.revision,
+            spy.headless.session.undo.len(),
+            spy.headless.session.is_dirty(),
+        )
+    };
+
+    let mut spy = Spy { headless: Headless::default(), calls: Vec::new(), no_undo: false };
+    let clean = state(&mut spy);
+    assert!(!spy.headless.session.is_dirty());
+
+    // Failing pure-read command on a clean design: no restore, design stays clean.
+    let (is_error, r) = run(&mut spy, json!({"source": "timeline.inspect({ feature: 'missing' });"}));
+    assert!(is_error, "{r}");
+    assert!(ran_command(&spy.calls, "timeline.inspect"), "expected timeline.inspect to execute: {:?}", spy.calls);
+    assert_eq!((r["commands"].as_u64(), r["reads"].as_u64()), (Some(0), Some(0)), "{r}");
+    assert_eq!((r["rolled_back"].as_bool(), r["undone"].as_u64()), (Some(false), Some(0)), "{r}");
+    assert!(!restored_checkpoint(&spy.calls), "pure-read failure restored a checkpoint: {:?}", spy.calls);
+    assert!(forgot_checkpoint(&spy.calls), "checkpoint was not forgotten: {:?}", spy.calls);
+    assert_eq!(state(&mut spy), clean);
+
+    crate::Backend::call(&mut spy.headless, "engine.execute", json!({"command": "sketch.create", "params": {"plane": "XY", "name": "Active"}}))
+        .unwrap();
+    let active = spy.headless.session.active_sketch.expect("sketch.create leaves the sketch active");
+    let before = state(&mut spy);
+
+    // Failing pure-read command with an active sketch: still no restore, active sketch untouched.
+    let (is_error, r) = run(&mut spy, json!({"source": "timeline.inspect({ feature: 'missing' });"}));
+    assert!(is_error, "{r}");
+    assert!(ran_command(&spy.calls, "timeline.inspect"), "expected timeline.inspect to execute: {:?}", spy.calls);
+    assert_eq!((r["commands"].as_u64(), r["reads"].as_u64()), (Some(0), Some(0)), "{r}");
+    assert_eq!((r["rolled_back"].as_bool(), r["undone"].as_u64()), (Some(false), Some(0)), "{r}");
+    assert!(!restored_checkpoint(&spy.calls), "pure-read failure restored a checkpoint: {:?}", spy.calls);
+    assert!(forgot_checkpoint(&spy.calls), "checkpoint was not forgotten: {:?}", spy.calls);
+    assert_eq!(spy.headless.session.active_sketch, Some(active));
+    assert_eq!(state(&mut spy), before);
+
+    // Uncaught failing `sketch.edit` with rollback: true restores the active sketch and reports undone: 0.
+    let (is_error, r) = run(&mut spy, json!({"source": "sketch.edit({ sketch: 'missing' });"}));
+    assert!(is_error, "{r}");
+    assert!(ran_command(&spy.calls, "sketch.edit"), "expected sketch.edit to execute: {:?}", spy.calls);
+    assert_eq!((r["commands"].as_u64(), r["reads"].as_u64()), (Some(0), Some(0)), "{r}");
+    assert_eq!((r["rolled_back"].as_bool(), r["undone"].as_u64()), (Some(true), Some(0)), "{r}");
+    assert!(restored_checkpoint(&spy.calls), "failing sketch.edit did not restore its checkpoint: {:?}", spy.calls);
+    assert_eq!(spy.headless.session.active_sketch, Some(active));
+
+    // Caught failing `sketch.edit` followed by a read (clears `steps.failed`) and a later throw still rolls back.
+    let caught_then_fail = "try { sketch.edit({ sketch: 'missing' }); } catch (e) {}\n\
+        inspect.measure({});\n\
+        throw new Error('boom');";
+    let (is_error, r) = run(&mut spy, json!({"source": caught_then_fail}));
+    assert!(is_error, "{r}");
+    assert!(ran_command(&spy.calls, "sketch.edit"), "expected sketch.edit to execute: {:?}", spy.calls);
+    assert_eq!((r["commands"].as_u64(), r["reads"].as_u64()), (Some(0), Some(1)), "{r}");
+    assert_eq!((r["rolled_back"].as_bool(), r["undone"].as_u64()), (Some(true), Some(0)), "{r}");
+    assert!(restored_checkpoint(&spy.calls), "caught sketch.edit before failure did not restore its checkpoint: {:?}", spy.calls);
+    assert_eq!(spy.headless.session.active_sketch, Some(active));
+
+    // Caught failing `sketch.edit` in dry_run: true still restores the active sketch.
+    let (is_error, r) = run(&mut spy, json!({"dry_run": true, "source": "try { sketch.edit({ sketch: 'missing' }); } catch (e) {}\n'ok'"}));
+    assert!(!is_error, "{r}");
+    assert_eq!(r["dry_run"], true, "{r}");
+    assert!(ran_command(&spy.calls, "sketch.edit"), "expected sketch.edit to execute: {:?}", spy.calls);
+    assert_eq!((r["commands"].as_u64(), r["reads"].as_u64()), (Some(0), Some(0)), "{r}");
+    assert_eq!((r["rolled_back"].as_bool(), r["undone"].as_u64()), (Some(true), Some(0)), "{r}");
+    assert!(restored_checkpoint(&spy.calls), "caught sketch.edit dry_run did not restore its checkpoint: {:?}", spy.calls);
+    assert_eq!(spy.headless.session.active_sketch, Some(active));
+
+    // Uncaught failing `sketch.edit` with rollback: false leaves the sketch closed and notes it.
+    let (is_error, r) = run(&mut spy, json!({"rollback": false, "source": "sketch.edit({ sketch: 'missing' });"}));
+    assert!(is_error, "{r}");
+    assert!(ran_command(&spy.calls, "sketch.edit"), "expected sketch.edit to execute: {:?}", spy.calls);
+    assert_eq!((r["commands"].as_u64(), r["reads"].as_u64()), (Some(0), Some(0)), "{r}");
+    assert!(r.get("rolled_back").is_none() && r["note"].is_string(), "{r}");
+    assert!(!restored_checkpoint(&spy.calls), "rollback: false should not restore: {:?}", spy.calls);
+    assert!(forgot_checkpoint(&spy.calls), "checkpoint was not forgotten: {:?}", spy.calls);
+    assert_eq!(spy.headless.session.active_sketch, None);
+
+    // Caught failing `sketch.edit` in a successful non-dry run keeps the script's outcome (no rollback).
+    crate::Backend::call(&mut spy.headless, "engine.execute", json!({"command": "sketch.edit", "params": {"sketch": "Active"}})).unwrap();
+    assert_eq!(spy.headless.session.active_sketch, Some(active));
+    let (is_error, r) = run(&mut spy, json!({"source": "try { sketch.edit({ sketch: 'missing' }); } catch (e) {}\n'ok'"}));
+    assert!(!is_error, "{r}");
+    assert_eq!(r["value"], "ok", "{r}");
+    assert!(ran_command(&spy.calls, "sketch.edit"), "expected sketch.edit to execute: {:?}", spy.calls);
+    assert!(r.get("rolled_back").is_none(), "{r}");
+    assert!(!restored_checkpoint(&spy.calls), "successful script should not restore: {:?}", spy.calls);
+    assert!(forgot_checkpoint(&spy.calls), "checkpoint was not forgotten: {:?}", spy.calls);
+    assert_eq!(spy.headless.session.active_sketch, None);
+
+    // Without checkpoints or undo depth (`Undo::None`), a failing non-read command reports rolled_back: false.
+    crate::Backend::call(&mut spy.headless, "engine.execute", json!({"command": "sketch.edit", "params": {"sketch": "Active"}})).unwrap();
+    assert_eq!(spy.headless.session.active_sketch, Some(active));
+    spy.no_undo = true;
+    let (is_error, r) = run(&mut spy, json!({"source": "sketch.edit({ sketch: 'missing' });"}));
+    assert!(is_error, "{r}");
+    assert!(ran_command(&spy.calls, "sketch.edit"), "expected sketch.edit to execute: {:?}", spy.calls);
+    assert_eq!((r["rolled_back"].as_bool(), r["undone"].as_u64()), (Some(false), Some(0)), "{r}");
+    assert_eq!(spy.headless.session.active_sketch, None);
 }
 
 /// A dry run never writes a file (review of #33429): every command that writes one, by batch's
@@ -11404,5 +11779,63 @@ fn strict_mcp_suggestions_guide_common_agent_mistakes_without_fuzzing() {
 
     // Degree-valued FOV on screenshot is rejected with a radians hint.
     let e = err_text(&mut s, "screenshot", json!({"camera": {"target": [0, 0, 0], "yaw": 0.5, "pitch": 0.5, "distance": 50, "fov": 32}}));
-    assert!(e.contains("radians") && e.contains("0.56"), "{e}");
+    assert!(e.contains("`fov` is 32,") && e.contains("radians") && e.contains("0.56"), "{e}");
+}
+
+/// `docs/mcp.md` says which tools the server lists and documents each tool's parameters in one
+/// table row. A tool listed without being named there, a parameter added to a tool without being
+/// named in its row, and a row pasted twice by a merge all fail here.
+#[test]
+fn docs_mcp_md_names_the_core_tools_and_gives_each_tool_one_row_with_every_parameter() {
+    let doc = include_str!("../../../docs/mcp.md");
+
+    let start = doc.find("### Core tools").expect("docs/mcp.md has a Core tools section");
+    let section = &doc[start..start + doc[start..].find("```").expect("the Core tools section ends in a code block")];
+    let words = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen"];
+    let count = words.get(crate::CORE_TOOLS.len()).expect("the test knows the count in words");
+    assert!(section.contains(&format!("lists {count} tools")), "the Core tools section should say it lists {count} tools:\n{section}");
+    // The names are looked for in the opening enumeration, not the whole section: `screenshot` is
+    // explained again further down, so dropping it from the list would otherwise go unseen.
+    let from = section.find(&format!("lists {count} tools")).expect("the section says how many tools it lists");
+    let enumeration =
+        &section[from..from + section[from..].find("(when connected").expect("the enumeration is followed by the note on assistant tools")];
+    for name in crate::CORE_TOOLS {
+        assert!(enumeration.contains(&format!("`{name}`")), "the Core tools enumeration does not name `{name}`:\n{enumeration}");
+    }
+
+    let mut s = server();
+    let listed = call(&mut s, 1, "tools/list", json!({}));
+    let tools: Vec<&Value> = listed["result"]["tools"].as_array().unwrap().iter().collect();
+    // The table's rows: the tool names in the first cell and the arguments cell.
+    let rows: Vec<(Vec<&str>, &str)> = doc
+        .lines()
+        .filter(|l| l.starts_with("| `"))
+        .filter_map(|l| {
+            let mut cells = l[2..].splitn(3, " | ");
+            let (first, args) = (cells.next()?, cells.next()?);
+            cells.next()?;
+            let names: Vec<&str> = first.split('`').skip(1).step_by(2).collect();
+            (!names.is_empty() && names.iter().all(|n| tools.iter().any(|t| t["name"] == *n))).then_some((names, args))
+        })
+        .collect();
+    let names_param = |args: &str, param: &str| {
+        args.match_indices(&format!("`{param}")).any(|(at, m)| !args[at + m.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
+    };
+    for tool in &tools {
+        let name = tool["name"].as_str().unwrap();
+        let own: Vec<&str> = rows.iter().filter(|(names, _)| names.contains(&name)).map(|(_, args)| *args).collect();
+        assert!(own.len() <= 1, "docs/mcp.md has {} table rows for `{name}`: a merge pasted its row twice", own.len());
+        let Some(args) = own.first() else {
+            // The core tools, and the two the table gives the longest rows, must have a row; the
+            // other tools are documented in their own sections.
+            assert!(!crate::CORE_TOOLS.contains(&name) && !["export", "cancel"].contains(&name), "docs/mcp.md has no table row for `{name}`");
+            continue;
+        };
+        for param in tool["inputSchema"]["properties"].as_object().into_iter().flatten().map(|(k, _)| k.as_str()) {
+            // `document` is explained once for every tool that takes it, in the section on several open designs.
+            if param != "document" {
+                assert!(names_param(args, param), "the docs/mcp.md row of `{name}` does not name its parameter `{param}`: {args}");
+            }
+        }
+    }
 }

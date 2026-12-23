@@ -334,6 +334,9 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
     if !(0.0..=frame::MAX_TRIM_GAP).contains(&gap) {
         return Err(DocError::Invalid(format!("the gap must be 0…{} mm", frame::MAX_TRIM_GAP)));
     }
+    // Copes (to a body or a face's surface) move their target by the gap only when the trim
+    // offsets at all: the one test a saved trim's offset family is required by.
+    let offset_by = frame::trim_offsets(to, gap).then_some(gap);
     // Each member feature laid out once.
     let mut layouts: BTreeMap<u64, Layout> = BTreeMap::new();
     // Points and lines are found as a Frame Member's pairs find theirs: in this feature's frame.
@@ -522,7 +525,7 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             body
         };
         for (c, run) in &runs {
-            body = cope(body, c, gap, run.cut.normal, run.keep, run.past, &m.name)?;
+            body = cope(body, c, offset_by, run.cut.normal, run.keep, run.past, &m.name)?;
         }
         let i = st.bodies.iter().position(|b| b.name == rec.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", rec.body)))?;
         let Some(mb) = st.bodies.get(i) else { return Err(DocError::Unknown(format!("body `{}`", rec.body))) };
@@ -548,12 +551,13 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
 /// `member` coped to `c`: cut by its face's surface (extended), or by the whole body (a solid cut
 /// out, a surface body cutting it), keeping the piece that holds `keep`. Refused when the target
 /// does not cut across the member (the piece kept still holds `past`, in the run-on material past
-/// the target) or leaves nothing at `keep`.
-fn cope(member: Traced, c: &Cope, gap: f64, out: Vec3, keep: Vec3, past: Vec3, name: &str) -> Result<Traced> {
+/// the target) or leaves nothing at `keep`. `offset_by` is the weld gap when the trim offsets its
+/// targets ([`frame::trim_offsets`]), `None` otherwise.
+fn cope(member: Traced, c: &Cope, offset_by: Option<f64>, out: Vec3, keep: Vec3, past: Vec3, name: &str) -> Result<Traced> {
     let across = || DocError::Invalid(format!("{} doesn't cut across `{name}`: it must reach across the member's whole section", c.name));
     // With a gap, the target moved `gap` towards the member: a face's or a surface body's offset
     // sheet on the side of the piece kept, a solid grown all round.
-    let offset = || -> Result<(Body, Option<usize>)> {
+    let offset = |gap: f64| -> Result<(Body, Option<usize>)> {
         if c.face.is_none() && !c.body.is_surface() {
             return Ok((kernel::offset_tool(&c.body, None, gap, None)?, None));
         }
@@ -575,8 +579,8 @@ fn cope(member: Traced, c: &Cope, gap: f64, out: Vec3, keep: Vec3, past: Vec3, n
     // More solids cut from the member with the target (a solid's fallback below).
     let mut also = Vec::new();
     let grown;
-    let (body, face) = if gap > 0.0 {
-        let offset = match offset() {
+    let (body, face) = if let Some(gap) = offset_by {
+        let offset = match offset(gap) {
             Ok(g) => Some(g),
             // A solid that can't be grown (a channel's root rounds) is cut again by copies of
             // itself moved out off its flat faces and the corners between them
