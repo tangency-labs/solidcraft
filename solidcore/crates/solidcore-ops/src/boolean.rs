@@ -214,12 +214,18 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
             .next_back()
             .map_or(0, |f| f.index().saturating_add(1));
         let witnesses = Witnesses::of(k, &ca, &cb, op, expect)?;
+        let held = if op == BooleanOp::Union {
+            Held::of(k, &[&ca, &cb], expect)?
+        } else {
+            Held::default()
+        };
         let res = if op == BooleanOp::Union {
             sm::boolean_union_constrained(k, ca, cb).map(|body| (body, None))
         } else {
             sm::boolean_with_empty_crossing_diagnostic(k, ca, cb, operation(op))
         };
-        let done = finish_or_refute_empty(k, res, witnesses, expect, contract, primary_orig_slots);
+        let done = finish_or_refute_empty(k, res, witnesses, expect, contract, primary_orig_slots)
+            .map(|d| held.refute(k, d));
         if let Err(e) = &done {
             if matches!(
                 e.boolean_failure(),
@@ -414,9 +420,11 @@ fn union_pair(
 ) -> KernelResult<Done> {
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
+    let held = Held::of(k, &[&a, &b], expect)?;
     let mut r = sm::boolean_union(k, a, b)?;
     after_boolean(k, &mut r)?;
-    finished(k, r, expect, contract)
+    let done = finished(k, r, expect, contract)?;
+    Ok(held.refute(k, done))
 }
 
 fn union_pair_constrained(
@@ -428,9 +436,11 @@ fn union_pair_constrained(
 ) -> KernelResult<Done> {
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
+    let held = Held::of(k, &[&a, &b], expect)?;
     let mut r = sm::boolean_union_constrained(k, a, b)?;
     after_boolean(k, &mut r)?;
-    finished(k, r, expect, contract)
+    let done = finished(k, r, expect, contract)?;
+    Ok(held.refute(k, done))
 }
 
 /// Intersect copies of two bodies under [`Contract::Closed`]. For a failed radial search at a
@@ -674,6 +684,81 @@ impl Witnesses {
     }
 }
 
+/// Not upstream (#35905): the vertices of a union's solid operands, which its result must hold.
+/// A vertex lies on its operand's boundary, so it lies in the union's material or on its
+/// boundary, never in its void: where the result locates one in a void region past the
+/// vertex's tolerance (the same test, and the same tolerances, as [`Witnesses`]), the result
+/// has lost material of that operand, and an intersection of the operands was missed (a tube
+/// whose end lay on a ball came back as the ball alone). Such a result is refused, never
+/// returned. Empty for operands that are not all solids.
+///
+/// A vertex that also lies on another operand's boundary (located there with the same
+/// tolerances) is no witness: there the two operands' faces meet or lie on each other, the
+/// union rebuilds the boundary from both, and the vertex can end inside the result's material
+/// where no vertex of the result is left, located only by the classifier's ray from a point on
+/// geometry both operands shared. A pocket filled with a body whose walls are the pocket's
+/// own walls came back whole, its volume the operands' less their common part to 1e-11 mm^3,
+/// with the seam vertex of two of the pocket's walls located in the result's void, over 1.2 mm
+/// from any face (#20515's run-on of a round across an arched pocket). A lost operand keeps
+/// vertices clear of the other operand, as the tube's far end was.
+#[derive(Default)]
+struct Held {
+    /// Each vertex: point, 3D zone tolerance, and the operand it is a vertex of.
+    points: Vec<([f64; 3], f64, usize)>,
+    /// Copies of the operands, which the boolean consumes.
+    operands: Vec<Brep>,
+}
+
+impl Held {
+    fn of(k: &mut Kernel, operands: &[&Brep], expect: Expect) -> KernelResult<Self> {
+        let mut held = Self::default();
+        if expect.solid() {
+            for (i, b) in operands.iter().enumerate() {
+                held.points
+                    .extend(vertices(k, b)?.into_iter().map(|(p, tol)| (p, tol, i)));
+                held.operands.push(brep_copy(k, b)?);
+            }
+        }
+        Ok(held)
+    }
+
+    /// Whether the vertex `at` (tolerance `tol`) of operand `of` lies on another operand's
+    /// boundary.
+    fn on_another(&self, k: &Kernel, at: [f64; 3], tol: f64, of: usize) -> bool {
+        self.operands.iter().enumerate().any(|(j, b)| {
+            j != of
+                && matches!(
+                    locate_points_with_tolerances(k, b, &[(at, tol)]).first(),
+                    Some(Ok(Located::OnBoundary))
+                )
+        })
+    }
+
+    /// `done` as it is, or [`Error::UnionLostMaterial`] for a result that leaves a vertex of an
+    /// operand, clear of the other operands' boundaries, in its void.
+    fn refute(&self, k: &Kernel, done: Done) -> Done {
+        let Done::Body(result, outward) = done else {
+            return done;
+        };
+        let points: Vec<([f64; 3], f64)> =
+            self.points.iter().map(|&(p, tol, _)| (p, tol)).collect();
+        let located = locate_points_with_tolerances(k, &result, &points);
+        let lost = self.points.iter().zip(located).find(|(&(at, tol, of), l)| {
+            matches!(
+                l,
+                Ok(Located::InRegion {
+                    material: Some(false),
+                    ..
+                })
+            ) && !self.on_another(k, at, tol, of)
+        });
+        match lost {
+            Some((&(at, _, _), _)) => Done::Refused(Error::UnionLostMaterial { at }),
+            None => Done::Body(result, outward),
+        }
+    }
+}
+
 fn vertices(k: &Kernel, b: &Brep) -> KernelResult<Vec<([f64; 3], f64)>> {
     let body_tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
     b.vertex_list()
@@ -775,6 +860,7 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
         let mut held: Vec<(Brep, Proof)> = bodies.iter().map(take).collect();
         let expect = expect_of(k, &mut held, contract)?;
         let breps: Vec<Brep> = held.into_iter().map(|(b, _)| b).collect();
+        let kept = Held::of(k, &breps.iter().collect::<Vec<_>>(), expect)?;
         let booleans = AtomicBool::new(false);
         match sm::union_all_breps_with(k, breps, |kernel, pairs| {
             crate::session::run_parallel(kernel, pairs, |wk, (a, b)| {
@@ -798,7 +884,8 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
                         }
                     }
                 }
-                finished(k, r, expect, contract)
+                let done = finished(k, r, expect, contract)?;
+                Ok(kept.refute(k, done))
             }
             None => Ok(Done::Empty),
         }

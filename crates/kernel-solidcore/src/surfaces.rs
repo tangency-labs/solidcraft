@@ -858,6 +858,35 @@ pub fn as_surface(body: &Body) -> Result<Body> {
     with_history(result, same, h, &record::counts(&[body]))
 }
 
+/// [`as_surface`] undone: the same faces, edges, vertices, shells and regions in the same order,
+/// the space inside each closed shell material again, or empty where it lies in a shell around
+/// material (a cavity), as the kernel holds a closed surface. Open shells stay as they are. Its
+/// history is over `[body]`: each face and edge the body's, kept.
+pub fn fill_closed_shells(body: &Body) -> Result<Body> {
+    body.require_brep("fill closed shells")?;
+    let mut out = body.record().clone();
+    // A bounded region's first shell is its outer one; the region around it lists it further on
+    // (the infinite region lists it anywhere).
+    let around: Vec<Option<usize>> = out
+        .regions
+        .iter()
+        .enumerate()
+        .map(|(i, region)| {
+            let outer = region.shells.first().filter(|_| i > 0)?;
+            out.regions.iter().enumerate().position(|(j, r)| j != i && r.shells.iter().skip(usize::from(j > 0)).any(|s| s == outer))
+        })
+        .collect();
+    for (i, region) in out.regions.iter_mut().enumerate().skip(1) {
+        // No more shells lie round a region than there are regions.
+        let depth = std::iter::successors(around.get(i).copied().flatten(), |j| around.get(*j).copied().flatten()).take(around.len()).count();
+        region.void = depth % 2 == 0;
+    }
+    let faces = (0..out.faces.len()).map(|f| record::from_face(0, f, Change::Kept)).collect();
+    let h = record_history(&out, 1, faces, |e, _, _| vec![EdgeOrigin::Edge { operand: 0, edge: e }]);
+    let (result, same) = record_body(&out)?;
+    with_history(result, same, h, &record::counts(&[body]))
+}
+
 /// Face `face` of a body alone, as a surface body of one face (its edges and vertices only).
 pub(crate) fn face_sheet(body: &Body, face: usize) -> Result<Body> {
     body.require_brep("face sheet")?;
@@ -1777,13 +1806,26 @@ pub fn thicken_opposite_sides(body: &Body, thickness: f64) -> Result<(Body, Hist
 /// an edge (#33587): one whose moved edge or corner only lands on another's is not welded to it
 /// ([`Sewing`]). Where the stitch sews otherwise, the faces are stitched again in the groups its
 /// sound seams join, put side by side unsewn; where that fails, the first stitch stands.
+///
+/// Faces whose sources share no edge are not meant to be sewn. Where the stitch of all the moved
+/// faces fails, the picked faces in two or more such components are offset component by
+/// component and put side by side unsewn (`components_apart`): a block's top and bottom moved
+/// in by half its height land exactly on each other, which the stitch refuses (#34218).
 pub fn offset_faces(body: &Body, picked: &[usize], distance: f64, tolerance: f64) -> Result<Body> {
-    offset_faces_sewn(body, picked, distance, tolerance, true)
+    offset_faces_sewn(body, picked, distance, tolerance, true, true)
+}
+
+/// [`offset_faces`] whose failed stitch is the answer, as before #34218: no component is offset
+/// on its own. For [`crate::offset_surface`], whose callers have their own way past a refused
+/// offset (Frame Trim's cope moves the member back along itself instead).
+pub(crate) fn offset_faces_as_stitched(body: &Body, picked: &[usize], distance: f64, tolerance: f64) -> Result<Body> {
+    offset_faces_sewn(body, picked, distance, tolerance, true, false)
 }
 
 /// [`offset_faces`]; a stitch that sews faces their sources do not join is stitched again in the
-/// groups of its sound seams when `regroup`, else face by face.
-fn offset_faces_sewn(body: &Body, picked: &[usize], distance: f64, tolerance: f64, regroup: bool) -> Result<Body> {
+/// groups of its sound seams when `regroup`, else face by face. A stitch that fails is an error,
+/// or with `apart_on_refusal` the components offset apart ([`components_apart`]).
+fn offset_faces_sewn(body: &Body, picked: &[usize], distance: f64, tolerance: f64, regroup: bool, apart_on_refusal: bool) -> Result<Body> {
     let r = body.record();
     if distance == 0.0 {
         return taken(body, r, &picked.iter().map(|f| (*f, false)).collect::<Vec<_>>());
@@ -1793,7 +1835,11 @@ fn offset_faces_sewn(body: &Body, picked: &[usize], distance: f64, tolerance: f6
     let (parts, offsets) = Parts::joined(&moved.iter().collect::<Vec<_>>())?;
     let c = parts.canonical()?;
     let tol = tolerance.max(c.brep.tolerance);
-    let (result, h) = imp::stitched_offsets(&c.brep, tol)?;
+    let (result, h) = match imp::stitched_offsets(&c.brep, tol) {
+        Ok(stitched) => stitched,
+        Err(e) if apart_on_refusal => return components_apart(e, body, picked, distance, tolerance),
+        Err(e) => return Err(e),
+    };
     if picked.len() > 1 {
         let sewing = Sewing::of(body, picked, distance, tol, &c, &offsets, result.record(), h.as_ref());
         if !sewing.faithful {
@@ -1817,6 +1863,30 @@ fn offset_faces_sewn(body: &Body, picked: &[usize], distance: f64, tolerance: f6
     Ok(result.with_checked_history(h, &record::counts(&[body])))
 }
 
+/// [`offset_faces`] after the stitch of all the moved faces failed on `e`: the picked faces in
+/// the components their shared edges join in `body` (as [`offset_faces_joined`] takes them), each
+/// component offset on its own and the components put side by side unsewn ([`side_by_side`]). The
+/// components share no edge in `body`, so their offsets are not to be sewn; where they lie on each
+/// other (exactly, as a block's top and bottom moved in by half its height) SMLib's stitch refuses
+/// them all at once (#34218), though each component alone stitches. A component whose own stitch
+/// fails gives its own error. A stop or cancel, faces in one component, or faces that can't be
+/// grouped give `e`: main's refusal, as before.
+fn components_apart(e: KernelError, body: &Body, picked: &[usize], distance: f64, tolerance: f64) -> Result<Body> {
+    if matches!(e, KernelError::Stopped(_)) {
+        return Err(e);
+    }
+    let components = Parts::of(body.record(), &picked.iter().map(|f| (*f, false)).collect::<Vec<_>>()).and_then(|parts| parts.shells());
+    let components = match components {
+        Ok(components) if components.len() > 1 => components,
+        _ => return Err(e),
+    };
+    let made = components
+        .iter()
+        .map(|shell| offset_faces(body, &shell.iter().filter_map(|i| picked.get(*i).copied()).collect::<Vec<_>>(), distance, tolerance))
+        .collect::<Result<Vec<_>>>()?;
+    side_by_side(body, made)
+}
+
 /// The offsets of the faces of `picked` in `groups` (positions in `picked`), each group stitched
 /// on its own ([`offset_faces_sewn`], face by face where that stitch sews what the sources do not
 /// join either), and the groups put side by side unsewn: no group's faces share an edge with
@@ -1828,12 +1898,12 @@ fn offsets_apart(body: &Body, picked: &[usize], groups: &[Vec<usize>], distance:
     let mut made = Vec::new();
     for g in groups {
         let faces: Vec<usize> = g.iter().filter_map(|k| picked.get(*k).copied()).collect();
-        match offset_faces_sewn(body, &faces, distance, tolerance, false) {
+        match offset_faces_sewn(body, &faces, distance, tolerance, false, false) {
             Ok(m) => made.push(m),
             Err(e) if faces.len() > 1 => {
                 unless_stopped(e)?;
                 for f in &faces {
-                    made.push(offset_faces_sewn(body, &[*f], distance, tolerance, false)?);
+                    made.push(offset_faces_sewn(body, &[*f], distance, tolerance, false, false)?);
                 }
             }
             Err(e) => return Err(e),
@@ -4786,6 +4856,27 @@ mod tests {
         assert!(matches!(stopped, Err(KernelError::Stopped(_))));
         let body = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
         assert!(matches!(apart_after(KernelError::Stopped("stopped".into()), &body, &[0], 1.0, 0.01), Err(KernelError::Stopped(_))));
+    }
+
+    /// The fallback after a failed stitch of moved faces (#34218) keeps main's refusal where it
+    /// has nothing to offer: a stop or cancel passes on as a stop, and faces in one component (a
+    /// box's top alone, or its top and a side sharing an edge) give the stitch's own error back,
+    /// never another try. Faces in two components that each stitch (a 10 cube's top and bottom
+    /// by 1, which the stitch takes anyway) come out side by side: 2 faces, 2 shells, the two
+    /// 10 × 10 squares moved out to z = 11 and z = −1, 2 · 100 = 200 mm².
+    #[test]
+    fn a_failed_stitch_regroups_only_faces_in_two_components() {
+        let body = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let at = |p: Vec3| nearest_face(&body, p).unwrap();
+        let (top, bottom, side) = (at(Vec3::new(5.0, 5.0, 10.0)), at(Vec3::new(5.0, 5.0, 0.0)), at(Vec3::new(5.0, 0.0, 5.0)));
+        let stitch = || KernelError::Failed("SMLib stitch: SMLib failed (status 1001)".into());
+        assert!(matches!(components_apart(KernelError::Stopped("stopped".into()), &body, &[top, bottom], 1.0, 0.01), Err(KernelError::Stopped(_))));
+        assert_eq!(components_apart(stitch(), &body, &[top], 1.0, 0.01).unwrap_err(), stitch());
+        assert_eq!(components_apart(stitch(), &body, &[top, side], 1.0, 0.01).unwrap_err(), stitch());
+        let apart = components_apart(stitch(), &body, &[top, bottom], 1.0, 0.01).unwrap();
+        assert_eq!((apart.face_count(), apart.shell_count()), (2, 2));
+        let m = crate::measure(&apart).unwrap();
+        assert!((m.area - 200.0).abs() < 1e-9 && (m.bbox.min.z + 1.0).abs() < 1e-9 && (m.bbox.max.z - 11.0).abs() < 1e-9, "{m:?}");
     }
 
     /// kernel-api's morph options are a copy of solidcore's: the default the app builds (every
