@@ -47,6 +47,34 @@ fn budgets_are_kept_when_writing() {
     assert!(!writer.room(1, 0, 1 << 20), "no room for an entry past the limit");
 }
 
+/// A name that is not UTF-8 is read as code page 437. Looking up such names, or names the
+/// container lacks, takes no longer for the other parts it holds: with a search through all of
+/// them for each, this took minutes.
+#[test]
+fn parts_with_old_names_are_found_at_once() {
+    const COUNT: usize = 30_000;
+    let limits = Limits { max_entries: 65_534, max_expanded: || 64 << 20, check_size: |_| Ok(()), ..LIMITS };
+    let mut writer = Writer::new(limits);
+    for i in 0..COUNT {
+        writer.part(&format!("future/#{i}"), i.to_string().as_bytes(), false).unwrap();
+    }
+    let mut bytes = writer.finish().unwrap();
+    let names: Vec<_> = bytes.windows(8).enumerate().filter_map(|(at, v)| (v == b"future/#").then_some(at)).collect();
+    assert_eq!(names.len(), 2 * COUNT, "in front of each part and in the directory");
+    for at in names {
+        bytes[at + 7] = 0x82;
+    }
+    let mut reader = Reader::new(Cursor::new(bytes), limits).unwrap();
+    let start = std::time::Instant::now();
+    for i in 0..COUNT {
+        assert_eq!(reader.limited_part(&format!("future/é{i}"), 16).unwrap(), i.to_string().as_bytes());
+        assert!(!reader.has_part(&format!("future/#{i}")));
+    }
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+    let missing = reader.limited_part("missing", 16).unwrap_err().to_string();
+    assert!(missing.starts_with("required part `missing`: "), "{missing}");
+}
+
 #[test]
 fn a_refused_part_does_not_consume_space_or_reserve_its_name() {
     let limits = Limits { max_expanded: || 8, ..LIMITS };
