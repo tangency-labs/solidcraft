@@ -4902,6 +4902,79 @@ fn trim_dialog_chooses_a_projection_along_the_surface_normal() {
     assert!((area - 70.0).abs() < 1e-6, "{area}");
 }
 
+/// The Trim dialog takes 3D curves as the tool (#37083): two lines along a 20 × 10 sheet at
+/// x = -3 and x = 3 keep the strip between them, 6 × 10 = 60, and the feature is the one the
+/// command makes. There is no "Project along the surface's normal" row, which has nothing to say
+/// about them. Edit Feature brings the picks back, named or not, and a planar curve picked with
+/// them is refused in the user's words.
+#[test]
+fn trim_dialog_takes_3d_curves() {
+    let mut h = crate::scenario::Harness::new();
+    for (cmd, p) in [
+        ("sketch.create", json!({"plane": "XY", "name": "F"})),
+        ("sketch.rectangle.two_point", json!({"p0": [-10, 0], "p1": [10, 10]})),
+        ("sketch.finish", json!({})),
+        ("surface.patch", json!({"sketch": "F", "body_name": "Floor"})),
+        ("sketch.create", json!({"plane": "XY", "name": "Marks"})),
+        ("sketch.options", json!({"sketch_3d": true})),
+        ("sketch.line3d", json!({"points": [[-3, 2, 0], [-3, 8, 0]]})),
+        ("sketch.line3d", json!({"points": [[3, 2, 0], [3, 8, 0]]})),
+        ("sketch.finish", json!({})),
+        ("sketch.create", json!({"plane": "XY", "name": "Both"})),
+        ("sketch.options", json!({"sketch_3d": true})),
+        ("sketch.line3d", json!({"points": [[3, 2, 0], [3, 8, 0]]})),
+        ("sketch.line", json!({"points": [[-3, -5], [-3, 15]], "ids": ["flat"]})),
+        ("sketch.finish", json!({})),
+    ] {
+        h.app.run(cmd, p).unwrap();
+    }
+    h.frames(4);
+    let picks = |h: &crate::scenario::Harness, name: &str| -> Vec<Sel> {
+        let sketch = h.app.session.doc.find_feature(name).unwrap().id;
+        let st = h.app.session.model.state();
+        st.sketch(sketch).unwrap().sketch.wires.iter().map(|w| Sel::SketchCurve { id: w.id.clone(), sketch: Some(sketch) }).collect()
+    };
+    let lines = picks(&h, "Marks");
+    assert_eq!(lines.len(), 2);
+    h.app.start("surface.trim");
+    let set = |h: &mut crate::scenario::Harness, tool: Vec<Sel>| {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = vec![Sel::Body { name: "Floor".into() }];
+        d.inputs[1].items = tool;
+        d.inputs[2].items = vec![Sel::Face { body: "Floor".into(), index: 0, point: Vec3::new(0.0, 5.0, 0.0) }];
+        h.frames(2);
+    };
+    let row = format!("dialog:{}", solidcraft_ui_text::tr_by_id("ui.trim_face_normal"));
+
+    let mut mixed = picks(&h, "Both");
+    let both = h.app.session.doc.find_feature("Both").unwrap().id;
+    mixed.push(Sel::SketchCurve { id: "flat".into(), sketch: Some(both) });
+    set(&mut h, mixed);
+    assert_eq!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err(), h.app.tr("ui.trim_mixed_curves"));
+
+    set(&mut h, lines.clone());
+    assert!(crate::scenario::handle_at(&row).is_none(), "nothing to choose for 3D curves");
+    let (cmd, p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    assert_eq!(cmd, "surface.trim");
+    assert!(p["curves"].get("direction").is_none(), "{p}");
+    h.app.dialog = None;
+    let area = |h: &crate::scenario::Harness| h.app.session.world_state().unwrap().body("Floor").unwrap().mesh().measure().area;
+    let ids = crate::selection::SelectionExt::curve_ids(lines.as_slice());
+    let by_hand = json!({"body": "Floor", "curves": {"sketch": "Marks", "curves": ids}, "keep": [0, 5, 0]});
+    let every = json!({"body": "Floor", "curves": {"sketch": "Marks"}, "keep": [0, 5, 0]});
+    let mut kinds = Vec::new();
+    for params in [p, by_hand, every] {
+        h.app.run("surface.trim", params).unwrap();
+        assert!((area(&h) - 60.0).abs() < 1e-6, "{}", area(&h));
+        let made = h.app.session.doc.features.last().unwrap();
+        kinds.push(made.kind.clone());
+        let back = crate::dialogs::for_feature(&h.app, made.id, None).unwrap();
+        assert_eq!(back.inputs[1].items, lines, "Edit Feature shows the 3D curves");
+        h.app.run("edit.undo", json!({})).unwrap();
+    }
+    assert_eq!(kinds[0], kinds[1], "the dialog stores what the command stores");
+}
+
 #[test]
 fn untrim_dialog_takes_a_face_its_holes_and_the_outer_boundary() {
     // A 40 × 20 × 2 plate with three holes: its top untrimmed (every hole) is the whole 800 mm²

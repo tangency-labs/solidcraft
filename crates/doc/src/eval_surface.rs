@@ -463,24 +463,33 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 }
                 (None, None, Some(c)) => {
                     let ss = super::require_sketch(doc, st, c.sketch.0, "sketch")?;
-                    let ss = sketch_in_feature_frame(doc, ss, f.component)?;
-                    let ids: Vec<String> = if c.curves.is_empty() {
-                        ss.sketch.curves.iter().filter(|k| !k.construction).map(|k| k.id.clone()).collect()
+                    if trims_with_wires(ss, &c.curves)? {
+                        // 3D curves cut as Split Face's do: along the surface's own normal at each,
+                        // or `direction`.
+                        let ss = path_in_frame(doc, ss, f.component)?;
+                        let faces: Vec<usize> = (0..sheet.face_count()).collect();
+                        let tool = kernel::curves3d_tool(sheet, &faces, wire_chains(&ss, &c.curves)?, c.direction.map(|d| d.0))?;
+                        kernel::trim_keep(sheet, &tool, keeps)?
                     } else {
-                        c.curves.clone()
-                    };
-                    let chains = curve_chains(&ss, &ids)?;
-                    if chains.is_empty() {
-                        return Err(DocError::Invalid(format!("sketch `{}` has no curves to trim with", ss.name)));
-                    }
-                    if c.face_normal {
-                        kernel::trim_dropped_keep(sheet, &ss.plane, &chains, keeps)?
-                    } else {
-                        kernel::trim_keep(
-                            sheet,
-                            &kernel::SplitTool::Curves { plane: ss.plane, curves: chains, along: c.direction.map(|d| d.0) },
-                            keeps,
-                        )?
+                        let ss = sketch_in_feature_frame(doc, ss, f.component)?;
+                        let ids: Vec<String> = if c.curves.is_empty() {
+                            ss.sketch.curves.iter().filter(|k| !k.construction).map(|k| k.id.clone()).collect()
+                        } else {
+                            c.curves.clone()
+                        };
+                        let chains = curve_chains(&ss, &ids)?;
+                        if chains.is_empty() {
+                            return Err(DocError::Invalid(format!("sketch `{}` has no curves to trim with", ss.name)));
+                        }
+                        if c.face_normal {
+                            kernel::trim_dropped_keep(sheet, &ss.plane, &chains, keeps)?
+                        } else {
+                            kernel::trim_keep(
+                                sheet,
+                                &kernel::SplitTool::Curves { plane: ss.plane, curves: chains, along: c.direction.map(|d| d.0) },
+                                keeps,
+                            )?
+                        }
                     }
                 }
                 (None, None, None) => {
@@ -2732,25 +2741,61 @@ pub(super) fn curve_chains(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<Vec<
     if ids.len() > MAX_CHAIN_CURVES {
         return Err(DocError::Invalid(format!("at most {MAX_CHAIN_CURVES} curves")));
     }
-    let mut pieces: std::collections::VecDeque<Vec<Seg2>> = ids
+    let pieces = ids
         .iter()
         .map(|id| {
             let ci = ss.sketch.curve_index(id).ok_or_else(|| DocError::Unknown(format!("curve `{id}`")))?;
             Ok(ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci)))
         })
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .filter(|p| !p.is_empty())
-        .collect();
-    let reversed = |p: Vec<Seg2>| -> Vec<Seg2> { p.iter().rev().map(Seg2::reversed).collect() };
-    let near = chain_ends_meet;
+        .collect::<Result<Vec<_>>>()?;
+    Ok(join_end_to_end(pieces, |s| (s.start(), s.end()), Seg2::reversed, chain_ends_meet))
+}
+
+/// Whether a trim with the curves `ids` of `ss` cuts with its 3D curves: they are named, or none
+/// is named and the sketch has 3D curves and no planar curve to trim with (as Split Face takes
+/// such a sketch). Planar and 3D curves together are refused: each kind is swept its own way.
+pub fn trims_with_wires(ss: &SolvedSketch, ids: &[String]) -> Result<bool> {
+    if ids.is_empty() {
+        return Ok(only_wires(ss));
+    }
+    let planar = |id: &String| ss.sketch.curve_index(id).is_some();
+    let in_space = |id: &String| !planar(id) && ss.sketch.wire_index(id).is_some();
+    let some = ids.iter().any(in_space);
+    if some && ids.iter().any(planar) {
+        return Err(DocError::Invalid(format!("trim with planar curves or with 3D curves of sketch `{}`, not both", ss.name)));
+    }
+    Ok(some)
+}
+
+/// The 3D curves `ids` of `ss` (every one when empty) as chains that meet end to end, joined as
+/// [`curve_chains`] joins planar ones, so a corner of two curves cuts as one line and only the
+/// chain's own ends are continued past it.
+fn wire_chains(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<Vec<kernel::PathSeg>>> {
+    let picked = if ids.is_empty() { ss.sketch.wires.len() } else { ids.len() };
+    if picked > MAX_CHAIN_CURVES {
+        return Err(DocError::Invalid(format!("at most {MAX_CHAIN_CURVES} curves")));
+    }
+    let pieces = split_wires(ss, ids, ["trim", "trimming"])?;
+    Ok(join_end_to_end(pieces, |s| (s.start(), s.end()), kernel::PathSeg::reversed, |p, q| p.dist(q) <= 1e-6))
+}
+
+/// `pieces`, each segments end to end, joined greedily where their ends `meet` into chains that
+/// run one way each ([`curve_chains`]). `ends` gives a segment's start and end.
+fn join_end_to_end<S, P: Copy>(
+    pieces: Vec<Vec<S>>,
+    ends: impl Fn(&S) -> (P, P),
+    reversed: impl Fn(&S) -> S,
+    near: impl Fn(P, P) -> bool,
+) -> Vec<Vec<S>> {
+    let mut pieces: std::collections::VecDeque<Vec<S>> = pieces.into_iter().filter(|p| !p.is_empty()).collect();
+    let reversed = |p: Vec<S>| -> Vec<S> { p.iter().rev().map(&reversed).collect() };
+    let ends = |p: &Vec<S>| p.first().map(|s| ends(s).0).zip(p.last().map(|s| ends(s).1));
     let mut chains = Vec::new();
     while let Some(mut chain) = pieces.pop_front() {
-        while let (Some(head), Some(tail)) = (chain.first().map(Seg2::start), chain.last().map(Seg2::end)) {
+        while let Some((head, tail)) = ends(&chain) {
             if near(head, tail) {
                 break;
             }
-            let ends = |p: &Vec<Seg2>| p.first().map(Seg2::start).zip(p.last().map(Seg2::end));
             let Some(i) = pieces.iter().position(|p| ends(p).is_some_and(|(s, e)| near(s, tail) || near(e, tail) || near(s, head) || near(e, head)))
             else {
                 break;
@@ -2769,7 +2814,7 @@ pub(super) fn curve_chains(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<Vec<
         }
         chains.push(chain);
     }
-    Ok(chains)
+    chains
 }
 
 /// Whether a loft section names a curve of a 3D sketch (a wire), not only planar curves.

@@ -81,7 +81,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_trim")
         .contract(&SURFACE_TRIM_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("body: surface name; plane: XY|XZ|YZ|plane name|{origin, normal} or tool: {body} (the whole bounded cutting sheet) | {body, point} (a face, its surface extended) or curves: {sketch, curves?: [curve ids] (chains of curves meeting end to end; default every curve), direction?: normal|face_normal|[x,y,z] (swept onto the surface along the sketch's normal, the default, or this direction; face_normal: projected along the surface's own normal, each point of a curve to its nearest point of the surface, and `keep` picks regions)}; keep: [x,y,z] (a point on the side to keep) or [[x,y,z], ...] (points on the regions to keep: the pieces that hang together once cut). Mutual trim: with: another surface (either or both may have several faces; leave out plane, tool and curves), or a list of surfaces [names] (every surface, `body` included, trimmed by each of the others as two are), keep_with: [x,y,z] or [[x,y,z], ...] (what to keep of it, as `keep` says of `body`; with a list in `with`, one such entry per surface, in order; where the other has faces on several surfaces, each point keeps the connected piece nearest it, and a point on the cut is refused); each is cut where the other meets it: by the other's surface (extended) when the other is one face or all its faces lie on one surface (coplanar stitched patches), else by the other's whole bounded sheet as it is, which must cut it through (a sheet that meets it only inside is refused); extend?: bool (default false; only with `with`: the side of a surface that stops short of the other, nearest the other, is continued naturally up to the other's surface, or up to its sheet as it is where its faces lie on several surfaces, which is refused where part of the extension would pass beside that sheet); stitch?: bool (default false; only with `with`: the kept pieces sewn into `body`, `with` then gone; refused where they share no edge, or where several surfaces don't all join into one)", feature_common_doc!())),
+        .params(concat!("body: surface name; plane: XY|XZ|YZ|plane name|{origin, normal} or tool: {body} (the whole bounded cutting sheet) | {body, point} (a face, its surface extended) or curves: {sketch, curves?: [curve ids] (chains of curves meeting end to end: planar curves, or 3D curves such as an offset, intersection, projected or included curve, not both; default every planar curve, or every 3D curve of a sketch with no planar curves), direction?: normal|face_normal|[x,y,z] (planar curves: swept onto the surface along the sketch's normal, the default, or this direction; face_normal: projected along the surface's own normal, each point of a curve to its nearest point of the surface, and `keep` picks regions. 3D curves: swept along the surface's mean normal at each, the default and face_normal, or this direction, an open chain continued past its ends along its end tangents, as solid.split_face does)}; keep: [x,y,z] (a point on the side to keep) or [[x,y,z], ...] (points on the regions to keep: the pieces that hang together once cut). Mutual trim: with: another surface (either or both may have several faces; leave out plane, tool and curves), or a list of surfaces [names] (every surface, `body` included, trimmed by each of the others as two are), keep_with: [x,y,z] or [[x,y,z], ...] (what to keep of it, as `keep` says of `body`; with a list in `with`, one such entry per surface, in order; where the other has faces on several surfaces, each point keeps the connected piece nearest it, and a point on the cut is refused); each is cut where the other meets it: by the other's surface (extended) when the other is one face or all its faces lie on one surface (coplanar stitched patches), else by the other's whole bounded sheet as it is, which must cut it through (a sheet that meets it only inside is refused); extend?: bool (default false; only with `with`: the side of a surface that stops short of the other, nearest the other, is continued naturally up to the other's surface, or up to its sheet as it is where its faces lie on several surfaces, which is refused where part of the extension would pass beside that sheet); stitch?: bool (default false; only with `with`: the kept pieces sewn into `body`, `with` then gone; refused where they share no edge, or where several surfaces don't all join into one)", feature_common_doc!())),
     CommandSpec::new("surface.extrude", "Surface Extrude", crate::checked!("surface.extrude", surface_extrude)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_extrude")
@@ -1681,7 +1681,18 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
             };
             let (direction, face_normal) = match c.get("direction").filter(|v| !v.is_null()) {
                 None => (None, false),
-                Some(Value::String(d)) if d.trim() == "normal" => (None, false),
+                Some(Value::String(d)) if d.trim() == "normal" => {
+                    // A 3D curve has no sketch normal of its own: without a direction it cuts along
+                    // the surface's, so the word would say one thing and do another.
+                    // (Curves the trim itself refuses keep its message.)
+                    if s.model.state().sketch(sketch).is_some_and(|ss| solidcraft_doc::trims_with_wires(ss, &ids).unwrap_or(false)) {
+                        return Err(bad(
+                            cmd,
+                            "`curves.direction` normal is for planar curves: leave `curves.direction` out to cut along the surface's normal at the 3D curves, or give [x, y, z]",
+                        ));
+                    }
+                    (None, false)
+                }
                 Some(Value::String(d)) if d.trim() == "face_normal" => (None, true),
                 Some(v) => {
                     let d = direction3(v).ok_or_else(|| bad(cmd, "`curves.direction` must be normal, face_normal or [x, y, z]"))?;
@@ -9441,6 +9452,258 @@ mod tests {
             .to_string();
         assert!(e.contains("normal, face_normal or [x, y, z]"), "{e}");
         assert_eq!(s.doc.to_json(), before);
+    }
+
+    /// A half cylinder `Half` (radius 10 about Z, y ≥ 0, 40 high; area 400π) and the sketch
+    /// `Marks`, with 3D Sketch on, left open for the curves.
+    fn half_cylinder_with_marks() -> Session {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        let arc =
+            run(&mut s, "sketch.arc.three_point", json!({"start": [10, 0], "end": [-10, 0], "through": [0, 10]}))["created"]["curves"][0].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": [arc], "distance": 40, "body_name": "Half"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Marks"}));
+        run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+        s
+    }
+
+    /// The ids of the 3D curves of the sketch `name`, in order.
+    fn wires(s: &Session, name: &str) -> Vec<String> {
+        let id = s.doc.find_feature(name).unwrap().id;
+        s.model.state().sketch(id).unwrap().sketch.wires.iter().map(|w| w.id.clone()).collect()
+    }
+
+    /// A 3D line that lies on the half cylinder at (6, 8), from z = 10 to z = 30, trims it along
+    /// itself (#37083): it is continued along its ends to the edges at z = 0 and 40. The side of
+    /// (10, 0) turns by acos(0.6) of the cylinder, 10 · acos(0.6) · 40 = 370.918; the other side
+    /// is the rest of 400π. Naming the curve, or `face_normal`, is the same trim. The piece keeps
+    /// the face's name, and undo and reopening rebuild it.
+    #[test]
+    fn trim_a_cylinder_by_a_3d_line_on_it() {
+        let mut s = half_cylinder_with_marks();
+        run(&mut s, "sketch.line3d", json!({"points": [[6, 8, 10], [6, 8, 30]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let (all, side) = (400.0 * std::f64::consts::PI, 400.0 * 0.6_f64.det_acos());
+        let (source, line) = (names(&s, "Half"), wires(&s, "Marks"));
+        assert_eq!(line.len(), 1);
+        for curves in [
+            json!({"sketch": "Marks"}),
+            json!({"sketch": "Marks", "curves": line}),
+            json!({"sketch": "Marks", "curves": line, "direction": "face_normal"}),
+            json!({"sketch": "Marks", "curves": line, "direction": [0.6, 0.8, 0]}),
+        ] {
+            for (keep, kept) in [([10, 0, 20], side), ([-10, 0, 20], all - side)] {
+                run(&mut s, "surface.trim", json!({"body": "Half", "curves": curves, "keep": keep}));
+                assert!((area(&s, "Half") - kept).abs() < 1e-6, "{curves}: {} vs {kept}", area(&s, "Half"));
+                assert_eq!(names(&s, "Half"), source, "the piece is the cylinder's face");
+                let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+                assert!((area(&cold, "Half") - kept).abs() < 1e-6, "{curves}, reopened: {}", area(&cold, "Half"));
+                run(&mut s, "edit.undo", json!({}));
+                assert!((area(&s, "Half") - all).abs() < 1e-6, "{}", area(&s, "Half"));
+            }
+        }
+    }
+
+    /// Two 3D lines on the half cylinder, at (6, 8) and (−6, 8), in one trim: the strip between
+    /// them turns by 2 · asin(0.6), 10 · 2 · asin(0.6) · 40 = 514.801. A point keeps the region it
+    /// is on, and two points outside the strip keep both sides of it.
+    #[test]
+    fn trim_keeps_the_strip_between_two_3d_curves() {
+        let mut s = half_cylinder_with_marks();
+        for x in [6, -6] {
+            run(&mut s, "sketch.line3d", json!({"points": [[x, 8, 10], [x, 8, 30]]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let (all, strip) = (400.0 * std::f64::consts::PI, 800.0 * 0.6_f64.det_asin());
+        for (keep, kept) in [(json!([0, 10, 20]), strip), (json!([[0, 10, 20]]), strip), (json!([[10, 0, 20], [-10, 0, 20]]), all - strip)] {
+            run(&mut s, "surface.trim", json!({"body": "Half", "curves": {"sketch": "Marks"}, "keep": keep}));
+            assert!((area(&s, "Half") - kept).abs() < 1e-6, "{keep}: {} vs {kept}", area(&s, "Half"));
+            run(&mut s, "edit.undo", json!({}));
+        }
+    }
+
+    /// 3D curves that meet end to end cut as one line, as flat curves do: (1, 4) to (4, 4) and
+    /// (4, 1) to (4, 4) on a 10 × 10 sheet, drawn towards each other, take off the 4 × 4 corner
+    /// at the origin (16) and leave the rest (84). Each on its own, continued past the corner,
+    /// would leave 6 × 6 there.
+    #[test]
+    fn trim_joins_3d_curves_that_meet_end_to_end() {
+        let mut s = Session::default();
+        sheet(&mut s, "XY", "Floor", [0.0, 0.0], [10.0, 10.0]);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Marks"}));
+        run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+        run(&mut s, "sketch.line3d", json!({"points": [[1, 4, 0], [4, 4, 0]]}));
+        run(&mut s, "sketch.line3d", json!({"points": [[4, 1, 0], [4, 4, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        assert_eq!(wires(&s, "Marks").len(), 2);
+        for (keep, kept) in [([1, 1, 0], 16.0), ([8, 8, 0], 84.0)] {
+            run(&mut s, "surface.trim", json!({"body": "Floor", "curves": {"sketch": "Marks"}, "keep": keep}));
+            assert!((area(&s, "Floor") - kept).abs() < 1e-9, "{keep:?}: {} vs {kept}", area(&s, "Floor"));
+            run(&mut s, "edit.undo", json!({}));
+        }
+    }
+
+    /// Every 3D curve made from the surface trims it (#37083): the line at (6, 8) on the half
+    /// cylinder as a box edge brought in with Include 3D Geometry, as the Intersection Curve with
+    /// a flat line's extrusion and as a flat line put on it by Project to Surface, each leaving
+    /// 400 · acos(0.6) on the side of (10, 0); and an Offset Curve 10 from the edge at (10, 0),
+    /// leaving a strip 10 wide and 40 high, 400. The offset's and the projection's own tolerance
+    /// (a thousandth of a mm at most, along 40) bounds their areas.
+    #[test]
+    fn trim_by_each_kind_of_3d_curve_made_from_the_surface() {
+        let side = 400.0 * 0.6_f64.det_acos();
+        type Draw = fn(&mut Session);
+        let include: Draw = |s| {
+            run(s, "sketch.include_3d", json!({"refs": [{"edge": [6, 8, 20], "body": "Post"}]}));
+        };
+        let intersect: Draw = |s| {
+            run(s, "sketch.intersection_curve", json!({"a": {"body": "Half"}, "b": {"sketch": "Plan", "curve": "p1"}}));
+        };
+        let project: Draw = |s| {
+            run(
+                s,
+                "sketch.project_to_surface",
+                json!({"curves": [{"sketch": "Front", "curve": "f1"}], "face": [0, 10, 20], "body": "Half", "direction": "curve"}),
+            );
+        };
+        let offset: Draw = |s| {
+            run(
+                s,
+                "surface.offset_curve",
+                json!({"face": [0, 10, 20], "body": "Half", "from": {"edge": [10, 0, 20], "body": "Half"}, "distance": 10}),
+            );
+        };
+        for (what, draw, kept, bound) in [
+            ("included", include, side, 1e-6),
+            ("intersection", intersect, side, 0.04),
+            ("projected", project, side, 0.04),
+            ("offset", offset, 400.0, 0.04),
+        ] {
+            let mut s = half_cylinder_with_marks();
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.box", json!({"corner": [6, 8, 0], "length": 5, "width": 5, "height": 40, "body_name": "Post"}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plan"}));
+            run(&mut s, "sketch.line", json!({"points": [[6, 1], [6, 12]], "ids": ["p1"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            // XZ sketches have v along −Z.
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Front"}));
+            run(&mut s, "sketch.line", json!({"points": [[6, 0], [6, -40]], "ids": ["f1"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Seam"}));
+            draw(&mut s);
+            run(&mut s, "sketch.finish", json!({}));
+            let made = wires(&s, "Seam");
+            assert!(!made.is_empty(), "{what}");
+            run(&mut s, "surface.trim", json!({"body": "Half", "curves": {"sketch": "Seam", "curves": made}, "keep": [10, 0, 20]}));
+            assert!((area(&s, "Half") - kept).abs() < bound, "{what}: {} vs {kept}", area(&s, "Half"));
+        }
+    }
+
+    /// #37083's own script: a lofted sheet of 254 × 254 and a flat spline put on it by Project to
+    /// Surface. The side Trim keeps is the face Split Face makes with the same curve, and the two
+    /// sides together are the whole sheet.
+    #[test]
+    fn trim_a_lofted_sheet_by_a_projected_spline_as_split_face_cuts_it() {
+        let mut s = Session::default();
+        let rise = |a: f64, b: f64, c: f64| json!([[-127.0, a], [-63.5, b], [0, c], [63.5, b], [127.0, a]]);
+        let rows = [
+            (-127.0, 0.0, -9.525, -12.7),
+            (-63.5, -9.525, -19.05, -22.225),
+            (0.0, -12.7, -22.225, -25.4),
+            (63.5, -9.525, -19.05, -22.225),
+            (127.0, 0.0, -9.525, -12.7),
+        ];
+        for (i, (offset, a, b, c)) in rows.into_iter().enumerate() {
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": offset, "name": format!("Row{i}")}));
+            run(&mut s, "sketch.spline.fit_point", json!({"points": rise(a, b, c)}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let sections: Vec<Value> = (0..5).map(|i| json!({"sketch": format!("Row{i}"), "curves": ["s1"]})).collect();
+        run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Sheet"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Flat"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": rise(-14.0, 5.0, 12.0)}));
+        run(&mut s, "sketch.finish", json!({}));
+        let keep = json!([0, -60, 22.56535433070866]);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Seam"}));
+        run(&mut s, "sketch.project_to_surface", json!({"curves": [{"sketch": "Flat", "curve": "s1"}], "face": keep, "body": "Sheet"}));
+        run(&mut s, "sketch.finish", json!({}));
+        let (all, seam) = (area(&s, "Sheet"), wires(&s, "Seam"));
+        run(&mut s, "solid.split_face", json!({"faces": [keep], "body": "Sheet", "sketch": "Seam", "wires": seam}));
+        let halves: Vec<f64> = {
+            let st = s.world_state().unwrap();
+            let b = &st.body("Sheet").unwrap().body;
+            let near = b.nearest_face(cad_values::Vec3::new(0.0, -60.0, 22.56535433070866)).unwrap().1;
+            assert_eq!(b.face_count(), 2);
+            [near, 1 - near].iter().map(|f| b.face_area(*f).unwrap().unwrap()).collect()
+        };
+        assert!((halves[0] + halves[1] - all).abs() < all * 1e-8, "{halves:?} of {all}");
+        run(&mut s, "edit.undo", json!({}));
+        for (point, half) in [(keep, halves[0]), (json!([0, 60, 22.56535433070866]), halves[1])] {
+            let curves = json!({"sketch": "Seam", "curves": seam, "direction": "face_normal"});
+            run(&mut s, "surface.trim", json!({"body": "Sheet", "curves": curves, "keep": point}));
+            assert!((area(&s, "Sheet") - half).abs() < half * 1e-8, "{} vs {half}", area(&s, "Sheet"));
+            run(&mut s, "edit.undo", json!({}));
+        }
+    }
+
+    /// A 3D curve cuts a 10 × 10 floor where both are shown, with the curve's part or the floor's
+    /// part placed 50 mm along X: the line is shown at x = 3, so the side x > 3 is 70. Read where
+    /// it was drawn (x = -47, or the floor at x -50…-40) it would miss the floor.
+    #[test]
+    fn trim_by_a_3d_curve_cuts_where_it_is_shown_in_a_placed_component() {
+        for moved in ["Marks", "Floor"] {
+            let mut s = Session::default();
+            let at = |part: &str| if part == moved { -50.0 } else { 0.0 };
+            for part in ["Marks", "Floor"] {
+                if part == moved {
+                    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+                }
+                let x = at(part);
+                if part == "Floor" {
+                    sheet(&mut s, "XY", "Floor", [x, 0.0], [x + 10.0, 10.0]);
+                } else {
+                    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Marks"}));
+                    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+                    run(&mut s, "sketch.line3d", json!({"points": [[x + 3.0, 2, 0], [x + 3.0, 8, 0]]}));
+                    run(&mut s, "sketch.finish", json!({}));
+                }
+                run(&mut s, "component.activate", json!({"component": "root"}));
+            }
+            run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [50, 0, 0]}));
+            run(&mut s, "surface.trim", json!({"body": "Floor", "curves": {"sketch": "Marks"}, "keep": [6, 5, 0]}));
+            for s in [&s, &Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap())] {
+                assert!((area(s, "Floor") - 70.0).abs() < 1e-6, "{moved} moved: {}", area(s, "Floor"));
+            }
+        }
+    }
+
+    /// Trims by 3D curves that make no sense are refused, say why, and leave the design as it was:
+    /// flat and 3D curves together, the sketch's normal as the direction of a 3D curve, an id that
+    /// is no curve, a direction along the surface, and a curve that lies on no part of the surface.
+    #[test]
+    fn trim_by_3d_curves_says_why_it_refuses() {
+        let mut s = half_cylinder_with_marks();
+        run(&mut s, "sketch.line3d", json!({"points": [[6, 8, 10], [6, 8, 30]]}));
+        run(&mut s, "sketch.line", json!({"points": [[-12, 5], [12, 5]], "ids": ["flat"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Point"}));
+        run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+        run(&mut s, "sketch.point3d", json!({"point": [6, 8, 10]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let line = wires(&s, "Marks").remove(0);
+        let before = s.doc.to_json();
+        for (curves, why) in [
+            (json!({"sketch": "Marks", "curves": [line, "flat"]}), "not both"),
+            (json!({"sketch": "Marks", "curves": [line], "direction": "normal"}), "leave `curves.direction` out"),
+            (json!({"sketch": "Marks", "curves": [line, "nope"]}), "nope"),
+            (json!({"sketch": "Marks", "curves": [line], "direction": [0.8, -0.6, 0]}), "along the face"),
+            (json!({"sketch": "Point"}), "cannot trim"),
+        ] {
+            let e = s.execute("surface.trim", &json!({"body": "Half", "curves": curves, "keep": [10, 0, 20]})).unwrap_err().to_string();
+            assert!(e.contains(why), "{curves}: {e}");
+            assert_eq!(s.doc.to_json(), before);
+        }
     }
 
     /// The cutter bends at (5, 3): the lower part of a 10 × 10 square is
