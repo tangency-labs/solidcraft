@@ -8026,6 +8026,34 @@ fn a_variable_fillet_round_a_cylinder_rim_may_turn_where_the_rim_closes() {
     assert!((v - both).abs() < 0.075 + 0.376, "{v}, want {both}");
 }
 
+/// `variable-round-turning-at-the-rims-start-refused-0.69.0.sc` was saved by the 0.69.0 release
+/// CLI (`file.save`) from the cylinder above with the fillet's radius halfway round a parameter,
+/// `peak`: made at 1 mm, a constant law, then `peak` changed to 2 mm, where 0.69.0 refused it ("a
+/// law corner piece has no face") and saved the cylinder sharp. Opened, it is shown as saved, the
+/// rebuild says the cylinder came out differently and keeps it, and Undo shows it filleted, the
+/// volume worked out as above.
+#[test]
+fn a_variable_fillet_turning_where_a_rim_closes_refused_by_0_69_0_builds_on_open() {
+    let (a, b) = (1.0 - PI / 4.0, 5.0 / 6.0 - PI / 4.0);
+    let sharp = 24000.0 * PI;
+    let rounded = sharp - 2.0 * PI * (20.0 * a * 7.0 / 3.0 - b * 15.0 / 4.0);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/variable-round-turning-at-the-rims-start-refused-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let refused = |s: &Session| s.model.results.iter().any(|r| r.error.as_deref().is_some_and(|e| e.contains("a law corner piece has no face")));
+    assert!(refused(&opened), "0.69.0 refused it: {:?}", opened.model.results);
+    let v = volume(&mut opened);
+    assert!(rel(v, sharp) < 1e-9, "shown as 0.69.0 saved it: {v}, want {sharp}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("C came out differently") && said.contains("Undo"), "{said}");
+    let v = volume(&mut opened);
+    assert!(rel(v, sharp) < 1e-9, "kept as saved: {v}, want {sharp}");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    let v = volume(&mut opened);
+    assert!((v - rounded).abs() < 0.075, "{v}, want {rounded}");
+}
+
 /// Fillet types: chord length (radius from the face angle) and a radius varying along the
 /// edge; volumes from the removed material.
 #[test]
