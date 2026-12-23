@@ -137,7 +137,7 @@ use crate::geom::pseudo_box::PseudoBox;
 use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
 use crate::geom::tol::{are_same, is_zero, ZONE_TOL_3D};
 use crate::geom::vector2d::Point2;
-use crate::geom::vector3d::{Point3, Vec3};
+use crate::geom::vector3d::{sqrt, Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{rad_to_deg, EFF_ZERO, EFF_ZERO_DEG, EFF_ZERO_SQRT, PI};
@@ -652,12 +652,6 @@ impl SurfOfRevolution {
             x_vec = pnt - axis_point;
         }
 
-        // Not upstream (#32353): the part of it along the axis is taken out before the product,
-        // whose rounding is a part of its factors' size: with the point `h` along the axis and `r`
-        // off it, Y was `eps h / r` from square to the axis (2e-8 for 4000 and 2e-5), and the
-        // frame's Z, made from X and Y, was tilted from the axis given by as much
-        let x_vec = x_vec - z_vec * z_vec.dot(x_vec);
-
         // Y vec of rotCoordSystem
         let y_vec = z_vec.cross(x_vec);
 
@@ -668,7 +662,25 @@ impl SurfOfRevolution {
                 SurfaceFailure::GeneratorOnAxis,
             ));
         }
-        let y_vec = y_vec.unitize()?;
+        let mut y_vec = y_vec.unitize()?;
+        // Not upstream (#32353): a product's rounding is a part of its factors' size, so with the
+        // point `h` along the axis and `r` off it, Y is up to `eps h / r` from square to the axis
+        // (2e-8 for 4000 and 2e-5), and the frame's Z, made from X and Y, is tilted from the axis
+        // given by as much. Where that is more than rounding, the part along the axis is taken
+        // out before the product. A cone's tip rounded to `r` near nothing leaves a part of any
+        // length, which still has a direction; with none left, the 45% point gives it
+        if y_vec.dot(z_vec).abs() > EFF_ZERO {
+            let square = |v: Vec3| z_vec.cross(v - z_vec * z_vec.dot(v)).length_and_unit();
+            let mut unit = square(x_vec);
+            if unit.is_none() {
+                let mid = crv_ivl.evaluate(0.45);
+                let mid = first(&gen_evaluate_step(k, &swept_curve, mid, 0)?)?;
+                unit = square(mid - axis_point);
+            }
+            if let Some((_, unit)) = unit {
+                y_vec = unit;
+            }
+        }
 
         // Z vec of rotCoordSystem
         let x_vec = y_vec.cross(z_vec);
@@ -1425,11 +1437,16 @@ impl SurfOfRevolution {
         // use distance between circle and refFrame centers to get radius and circle center
         let disp = revolution_z_axis.dot(vec_min);
         let circle_center = center + disp * revolution_z_axis;
-        // Not upstream (#32353): the radius is the length of the part of `vec_min` square to
-        // the axis. Upstream's `sqrt(|v|^2 - disp^2)` rounds in units of `disp^2`: a circle far
-        // smaller than its distance along the axis from the frame's origin came out too wide or
-        // of no radius at all (7e-5 at 4000 along the axis read 7.475e-5, 2e-5 read 0)
-        let radius = (vec_min - disp * revolution_z_axis).length();
+        let mut radius = sqrt((vec_min.length_squared() - disp * disp).abs());
+        // Not upstream (#32353): that difference rounds in units of `disp^2`, so a circle far
+        // smaller than its distance along the axis from the frame's origin comes out too wide or
+        // with no radius at all (7e-5 at 4000 along the axis reads 7.475e-5, 2e-5 reads 0). Where
+        // it is off by more than a point's rounding, the radius is the length of the part of
+        // `vec_min` square to the axis
+        let square = (vec_min - disp * revolution_z_axis).length();
+        if (radius - square).abs() > EFF_ZERO * (1.0 + vec_min.length()) {
+            radius = square;
+        }
 
         // create the circle using the isoCurve parameterization
         let circle = Ellipse::new_circle(
@@ -2774,6 +2791,27 @@ mod tests {
             };
             let off = (e.radius() - r).abs();
             assert!(off < 4.0 * h * f64::EPSILON, "radius {:e}", e.radius());
+        }
+    }
+
+    /// #32353: a cone whose tip lies on a slanted axis, `h` along it from the axis point. The tip
+    /// rounds to within `h eps` of the axis (1e-10 at 1e6), which leaves its direction from the
+    /// axis to rounding alone, or none at all. Every such cone builds, about the axis given: the
+    /// product with the whole vector tilted it by up to a radian.
+    #[test]
+    fn a_cone_with_its_tip_on_a_slanted_axis_keeps_the_axis() {
+        let (z, x) = (
+            Vec3::new(2.0, -3.0, 6.0) / 7.0,
+            Vec3::new(3.0, 6.0, 2.0) / 7.0,
+        );
+        for i in 1..=200 {
+            let h = f64::from(i) * 5000.1;
+            let mut l = Line::from_points(z * h, x * h, 3);
+            l.make_nurb().unwrap();
+            let s = SurfOfRevolution::create_canonical(&k(), Curve::from(l), Vec3::ZERO, z, false)
+                .unwrap_or_else(|e| panic!("a tip {h} along the axis: {e:?}"));
+            let tilt = s.position.z_axis().cross(z).length();
+            assert!(tilt < 4.0 * f64::EPSILON, "{h}: turned by {tilt:e}");
         }
     }
 
