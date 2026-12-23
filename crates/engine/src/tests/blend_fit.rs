@@ -1713,6 +1713,37 @@ fn a_reduced_tunnel_round_saved_by_0_69_0_keeps_its_size_and_the_steps_after_it(
     }
 }
 
+/// The designs above made 3.675 wide, so the round's size is worked out again and is the 0.3 asked
+/// for. The step after it builds on the whole round: a face moved in 0.01 takes its area times that.
+/// - top: a trapezium 4.2 long, its ends 1.675 and 1.675 + 0.15722 less 0.06289 at the other.
+/// - side: the 5 high wall opposite, 1.83222 wide, less the sliver the slanted wall beside it leaves.
+/// - bottom: five corners about the floor and the round's circular segment.
+///
+/// The shell's 0.1 walls were measured on its mesh (chord 0.001): every inner point is 0.1 from the
+/// outside within 0.001, and the mesh's own volume agrees with 4.10562 to 7e-5.
+#[test]
+fn the_steps_after_a_whole_tunnel_round_build() {
+    let taper = 0.157_223_337_849_123_9 + 0.062_889_335_139_649_12;
+    let top = (1.832_223_337_849_123_9 + 1.675 - 0.062_889_335_139_649_12) / 2.0 * 4.2;
+    let side = 5.0 * 1.832_223_337_849_123_9 - 0.005 * 5.0 * taper / 4.2;
+    let bottom = 3.542_553_946_343_4;
+    for (file, area) in [("offset-top", top), ("offset-side", side), ("offset-bottom", bottom)] {
+        let (mut s, _) = opened_as_saved(&format!("reduced-tunnel-round-{file}-0.69.0.sc"));
+        run(&mut s, "parameters.change", json!({"name": "d1", "expression": "3.675"}));
+        let failed: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(failed.is_empty(), "{file}: {failed:?}");
+        let moved = volume(&mut s);
+        run(&mut s, "timeline.suppress", json!({"feature": "OffsetFace1", "suppressed": true}));
+        let taken = volume(&mut s) - moved;
+        assert!((taken - 0.01 * area).abs() < 1e-6, "{file}: {taken} vs {}", 0.01 * area);
+    }
+    let (mut s, _) = opened_as_saved("reduced-tunnel-round-shell-wall-0.69.0.sc");
+    run(&mut s, "parameters.change", json!({"name": "d1", "expression": "3.675"}));
+    let failed: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(failed.is_empty(), "shell: {failed:?}");
+    assert!((volume(&mut s) - 4.105_62).abs() < 1e-4, "shell: {}", volume(&mut s));
+}
+
 /// `reduced-round-over-{bore,blind-bore}-0.69.0.sc`, saved by SolidCraft 0.69.0: a 40 x 20 x 20
 /// block with a bore of radius 1 along it, `p` in from both faces of an edge asked for 9: 7.828 fits
 /// over the bore at 3, all 9 at 6. The bore touches neither face beside the edge in the blind one,
