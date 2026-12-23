@@ -1453,6 +1453,13 @@ struct ComputedCommand {
 }
 
 impl ComputedCommands {
+    /// The result of a single command before acceptance. A review dialog can disclose skipped
+    /// inputs and let the user decline the entire transaction without touching the live design.
+    pub fn single_reply(&self, command: &str) -> Option<&Value> {
+        let [step] = self.steps.as_slice() else { return None };
+        (step.id == command).then_some(&step.reply)
+    }
+
     /// Read-only Forms feedback from this exact, still-unaccepted transaction.
     /// Displaying it does not change the source design or its recovery journal.
     pub fn form_preview(&self) -> Option<&forms_prototype::Form> {

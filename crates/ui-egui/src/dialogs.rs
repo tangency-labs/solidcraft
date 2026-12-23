@@ -471,6 +471,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             },
             /// Halfway between two planes or planar faces.
             Midplane,
+            /// Choose holes and rounds to rebuild as ordinary timeline features.
+            Recognize(Box<crate::dialogs_recognize::Review>),
             /// An imported mesh body rebuilt as editable faces (#3001).
             MeshConvert {
                 tolerance: String,
@@ -1297,7 +1299,10 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
         let edited = (id == "timeline.redefine" && reply["rolled_back"] != json!(true))
             .then(|| crate::tools::result_note(&reply).map(str::to_string))
             .flatten();
-        app.command_completed(&id, Ok(reply))?;
+        let result = app.command_completed(&id, Ok(reply))?;
+        if id == crate::dialogs_recognize::COMMAND {
+            crate::dialogs_recognize::reveal(app, &result);
+        }
         if let Some(why) = stop.or(offset).or(edited) {
             app.set_status(why, false);
         }
@@ -1820,6 +1825,9 @@ impl Dialog {
                     d.active = 1;
                 }
                 d
+            }
+            crate::dialogs_recognize::COMMAND | crate::dialogs_recognize::INSPECT if crate::dialogs_recognize::registered() => {
+                Dialog::new(Kind::Recognize(Box::default()), vec![SelInput::new("Faces/Body", FACES | BODIES, false)])
             }
             "scan.align" => crate::dialogs_scan_align::start(s),
             "solid.remove" => Dialog::new(Kind::Remove, vec![SelInput::new("Bodies", selection::BODY_OR_FEATURE, true)]),
@@ -3139,6 +3147,9 @@ impl Dialog {
     }
 
     pub(crate) fn highlighted(&self, s: &Session) -> Vec<Sel> {
+        if let Kind::Recognize(form) = &self.kind {
+            return form.highlighted(s);
+        }
         if let Some(faces) = self.shell_faces(s) {
             return faces.to_vec();
         }
@@ -5303,6 +5314,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::ReplaceFace => "REPLACE FACE",
         Kind::DeleteFaces { .. } => "DELETE FACE",
         Kind::Align { .. } => "ALIGN",
+        Kind::Recognize(_) => "recognize.title",
         Kind::ScanAlign(_) => "scan_align.title",
         Kind::BoundaryFill { .. } => "BOUNDARY FILL",
         Kind::Remove => "REMOVE",
@@ -8356,6 +8368,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     targets::sync(&app.session, &mut d);
     d.sync_thread(&app.session);
     d.sync_material(&app.session);
+    if let Kind::Recognize(form) = &mut d.kind {
+        form.update(&app.session, selection::items(&d.inputs, 0), ctx, display_quality(app));
+    }
     update_measure(app, &mut d);
     update_fill_cells(app, &mut d);
     // A refused OK's error is about the inputs it ran with (#641). Once a value (in the dialog,
@@ -8444,7 +8459,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         Kind::Sketch => false,
         // Nothing picked is an answer too: OK adds no pill.
         Kind::ChatContext => true,
-        Kind::ScaleInk { .. } | Kind::EditInk(_) => apply_commands(app, &d).is_ok(),
+        Kind::Recognize(_) | Kind::ScaleInk { .. } | Kind::EditInk(_) => apply_commands(app, &d).is_ok(),
         Kind::Material { editor, .. } => !editor.editing() && apply_commands(app, &d).is_ok(),
         Kind::SaveMesh(k) => crate::dialogs_save_mesh::ready_for(k, &d.inputs),
         Kind::StepExport { .. } => crate::toolbar::FileAction::Export("step").enabled(app),
@@ -10551,6 +10566,10 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
     if let Kind::SaveMesh(k) = &d.kind {
         return crate::dialogs_save_mesh::run(app, k, &d.inputs);
     }
+    if let Kind::Recognize(form) = &d.kind {
+        let prepared = form.take(&app.session, sels(d, 0))?;
+        return adopt_dialog(app, prepared, d);
+    }
     if computes_on_ok(d) {
         let prepared = DialogComputation::new(app, d)?.compute()?;
         return adopt_dialog(app, prepared, d);
@@ -12475,6 +12494,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             ("face.delete", with_single_body(json!({"faces": face_points(0), "heal": heal}), sels(d, 0)))
         }
         Kind::Align { .. } => crate::dialogs_align::command(app, d)?,
+        Kind::Recognize(form) => (crate::dialogs_recognize::COMMAND, form.params(&app.session, sels(d, 0))?),
         Kind::ScanAlign(form) => crate::dialogs_scan_align::command(app, d, form)?,
         Kind::Remove => {
             need(0, "bodies")?;
