@@ -199,10 +199,14 @@ pub(crate) const GAP_PROOF_FLOOR: f64 = 1e-2;
 /// is measured at the samples, as before, as a vertex past [`VERTEX_GROWTH_RATIO`] keeps its
 /// tolerance.
 pub(crate) const EDGE_GROWTH_RATIO: f64 = solidcore::geom::tol::LARGE_SMALL_SIZE_RATIO;
-/// The gap, in body tolerances, from which the record check refuses an edge off its face: the
+/// An edge's tolerance over its gap once the kernel attaches a trim to it: the zone, half the
+/// tolerance, is raised to at least twice the gap (`set_uv_trim_curve`), more than the
+/// [`pcurve::SURFACE_GAP_MARGIN`] the reader gives it.
+pub(crate) const TRIMMED_GAP_FACTOR: f64 = 4.0;
+/// The gap, in body tolerances, from which an edge off its face can't be modelled on: the record
 /// check takes no edge tolerance of `LARGE_SMALL_SIZE_RATIO` times the body's or more (`SmBrep`
-/// Test #59), and the reader gives such an edge [`pcurve::SURFACE_GAP_MARGIN`] times its gap.
-pub(crate) const REFUSED_GAP_RATIO: f64 = solidcore::geom::tol::LARGE_SMALL_SIZE_RATIO / pcurve::SURFACE_GAP_MARGIN;
+/// Test #59), and an edge the kernel trims has [`TRIMMED_GAP_FACTOR`] times its gap (#37379).
+pub(crate) const REFUSED_GAP_RATIO: f64 = solidcore::geom::tol::LARGE_SMALL_SIZE_RATIO / TRIMMED_GAP_FACTOR;
 
 /// A body (a solid or a sheet) assembled into a record ([`Assembly::finish`]).
 #[derive(Clone, Debug)]
@@ -1114,8 +1118,8 @@ impl<'t> Assembly<'t> {
 
     /// What the body's notes say of the edges off their faces' surfaces: how many, the largest gap
     /// and where that edge runs. From a gap of [`REFUSED_GAP_RATIO`] times the body's tolerance on,
-    /// the tolerance the reader gives the edge is one the check refuses: the faces themselves have
-    /// to be put right, and the note says so.
+    /// the tolerance the edge has once it is trimmed is one the check refuses: the faces themselves
+    /// have to be put right, and the note says so.
     fn raised_edges_note(&self) -> Option<String> {
         // The first edge of the largest gap.
         let (&worst, &most) = self.raised_edges.iter().reduce(|a, b| if b.1 > a.1 { b } else { a })?;

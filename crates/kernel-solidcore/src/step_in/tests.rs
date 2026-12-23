@@ -2803,6 +2803,20 @@ fn a_part_smlibs_check_fails_is_reported_at_import_by_name() {
     assert!(clean.report.issues.iter().all(|i| i.kind != IssueKind::NeedsRepair), "{:?}", clean.warnings);
 }
 
+/// #37379: the advice for edges too far off their faces comes with the refusal, from the same gap:
+/// the check takes edge tolerances under 1000 times the part's accuracy (1e-6 mm here), and a
+/// trimmed edge has four times its gap, so from 1000 / 4 x 1e-6 = 2.5e-4 mm. At 2.51e-4 and
+/// 3.2e-4 mm the part was refused without a word on what to do.
+#[test]
+fn a_part_refused_for_its_gaps_says_what_to_change_in_the_file() {
+    for (gap, refused) in [(2.4e-4, false), (2.49e-4, false), (2.51e-4, true), (3.2e-4, true), (3.4e-4, true)] {
+        let imp = step_import(&lifted_bezier_block(gap)).unwrap();
+        let needs_repair = imp.report.issues.iter().any(|i| i.kind == IssueKind::NeedsRepair);
+        let advised = imp.warnings.iter().any(|w| w.contains("rebuild the faces there so that they meet, then export it again"));
+        assert_eq!((needs_repair, advised), (refused, refused), "{gap}: {:?}", imp.warnings);
+    }
+}
+
 /// The pocket rim lies 0.3 mm from the floor, inside its 0.45 mm edge zone.
 #[test]
 fn an_imported_pocket_within_its_edge_tolerance_can_be_measured() {
