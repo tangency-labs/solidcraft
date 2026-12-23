@@ -1754,15 +1754,13 @@ pub(super) fn relink<T>(
             return Err(bad(cmd, format!("{what} makes sketch curves, which this change does not keep")));
         }
         let before: Vec<String> = sk.link_wires(link).iter().filter_map(|w| sk.wires.get(*w).map(|w| w.id.clone())).collect();
-        // What the link read until now, in the same model: another pick on the same faces makes
-        // some of the same curves, which keep their ids.
-        let was = state_for_sketch(s, &doc, id, &s.model.state_before(id), &old.source.bodies()).ok().and_then(|st| {
-            let st = solidcraft_doc::project::state_for_link(captured, &st, &old, frame.as_ref()).ok()?;
-            resolve_at(&doc, &vals, &st, &plane, old.kind, &old.source, frame.as_ref()).ok()
-        });
-        let repicked = solidcraft_doc::project::repicked_offset(was.as_ref(), &r);
-        if let Some([was, now]) = repicked {
-            sk.set_link_wires_repicked(link, &r.wires, &r.wire_sources, was, now)?;
+        // Another pick on the same faces makes some of the same curves, which keep their ids: they
+        // are found by what the link read until now, in the same model.
+        let picks = matches!(r.source, LinkSource::FaceOffset { .. }) && !solidcraft_doc::project::same_offset_pick(&old.source, &src);
+        let was = if picks { reading_before(s, &doc, captured, id, &old, (&vals, &plane, frame.as_ref()))? } else { None };
+        if picks && solidcraft_doc::project::offset_repicked(was.as_ref(), &r) {
+            let held = was.map(|was| was.wire_pieces).unwrap_or_default();
+            sk.set_link_wires_repicked(link, &r.wires, &r.wire_sources, &held, &r.wire_pieces)?;
         } else {
             sk.set_link_wires_from(link, &r.wires, &r.wire_sources)?;
         }
@@ -1781,6 +1779,28 @@ pub(super) fn relink<T>(
         let (curves, points) = link_parts(sk, link);
         Ok((LinkMade { link: link.to_string(), curves, points, wires }, checked))
     })
+}
+
+/// The link `old` of sketch `id` read in the model as it is now, or none where it no longer reads. A
+/// stop is passed on.
+fn reading_before(
+    s: &Session,
+    doc: &Document,
+    captured: &Document,
+    id: u64,
+    old: &solidcraft_sketch::Link,
+    (vals, plane, frame): (&std::collections::BTreeMap<String, solidcraft_doc::expr::Value>, &Plane, Option<&(u64, solidcraft_doc::Mat)>),
+) -> Result<Option<solidcraft_doc::project::Resolved>> {
+    let before = s.model.state_before(id);
+    let read = state_for_sketch(s, doc, id, &before, &old.source.bodies()).and_then(|st| {
+        let st = solidcraft_doc::project::state_for_link(captured, &st, old, frame)?;
+        resolve_at(doc, vals, &st, plane, old.kind, &old.source, frame)
+    });
+    match read {
+        Ok(read) => Ok(Some(read)),
+        Err(e @ solidcraft_doc::DocError::Kernel(solidcraft_kernel::KernelError::Stopped(_))) => Err(e.into()),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Whether `e`, a Project to Surface link's refusal, says the curve misses the face: the

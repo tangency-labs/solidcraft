@@ -1093,3 +1093,54 @@ fn an_offset_curve_picked_anew_along_its_chain_keeps_its_curves_ids() {
     assert!((area(&mut s, "One") - 16.0).abs() < 1e-2, "{}", area(&mut s, "One"));
     assert!((area(&mut s, "Two") - 2.0 * on).abs() < 1e-2, "{}", area(&mut s, "Two"));
 }
+
+/// Two curves of an offset that are both still made after another pick on the same chain keep their
+/// own ids where each runs over several pieces of it, whichever of them its name says. The solid of
+/// [`notched_front`] with its notch elsewhere, offset by 8:
+/// - through the side from y = 14 to 18, picked on the side, then on the front: one curve is the
+///   front, the corner and the side up to the notch, 20 + 5 π + 4 = 39.708, the other the rest of
+///   the side, 12;
+/// - through the corner from x = 24 to 27, picked on the front, then on the side: one is the front
+///   and the corner up to the notch, 20 + 10 asin 0.4 = 24.115, the other the rest of the corner
+///   and the side, 10 acos 0.7 + 20 = 27.954.
+#[test]
+fn an_offset_curve_picked_anew_keeps_the_ids_of_curves_over_several_pieces() {
+    let front = json!({"face": [2, 0, 2], "from": {"edge": [2, 0, 0]}});
+    let side = json!({"face": [30, 20, 2], "from": {"edge": [30, 20, 0]}});
+    for (corner, size, first, then, lengths) in
+        [([25, 14, 5], [10, 4], &side, &front, [12.0, 39.708]), ([24, -5, 5], [3, 10], &front, &side, [24.115, 27.954])]
+    {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
+        let a = arc();
+        run(&mut s, a["command"].as_str().unwrap(), a["params"].clone());
+        run(&mut s, "sketch.line", json!({"points": [[30, 10], [30, 30], [0, 30], [0, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "P", "distance": 20, "body_name": "B"}));
+        run(&mut s, "solid.box", json!({"corner": corner, "length": size[0], "width": size[1], "height": 20, "operation": "cut", "body": "B"}));
+        run(&mut s, "sketch.create3d", json!({"name": "C"}));
+        // each curve's length and id, the shorter first
+        let mut offset = |pick: &Value, link: Option<&str>| {
+            let mut params = json!({"face": pick["face"], "from": pick["from"], "body": "B", "distance": 8, "tolerance": 1e-4});
+            if let Some(link) = link {
+                params["link"] = json!(link);
+            }
+            let r = run(&mut s, "surface.offset_curve", params);
+            let mut curves: Vec<(f64, String)> = r["wires"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|id| (wire_points(&s, &json!({"wires": [id]}), 400).iter().map(|p| length(p)).sum(), id.as_str().unwrap().to_string()))
+                .collect();
+            curves.sort_by(|a, b| a.0.total_cmp(&b.0));
+            assert_eq!(curves.len(), 2, "{r}");
+            for ((long, _), expected) in curves.iter().zip(lengths) {
+                assert!((long - expected).abs() < 1e-2, "{curves:?}");
+            }
+            curves.into_iter().map(|(_, id)| id).collect::<Vec<_>>()
+        };
+        let made = offset(first, None);
+        assert_eq!(offset(then, Some("j1")), made, "notch at {corner:?}");
+    }
+}
