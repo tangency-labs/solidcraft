@@ -142,7 +142,7 @@ fn each_format_offers_these_options() {
     let expected = [
         "design | SolidCraft design | ",
         "drawing | SolidCraft drawing | ",
-        "step | STEP | up names split_to_files split_folder structure",
+        "step | STEP | up names pmi split_to_files split_folder structure",
         "iges | IGES | up names",
         "fcstd | FreeCAD | up names history",
         "3dm | Rhino | up names",

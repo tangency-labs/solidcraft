@@ -1556,6 +1556,11 @@ pub struct OpenParams {
     /// past the last, or a file or reader that cannot select, is refused. Default: every body.
     #[serde(default)]
     pub body_index: Option<usize>,
+    /// For a STEP file (`.step`, `.stp`) read by SolidCraft's own reader (ignored for other files):
+    /// true brings in its semantic PMI, datums and geometric tolerances, as model annotations on a
+    /// new annotation plane, as `file.insert_step` does. Default: false.
+    #[serde(default)]
+    pub pmi: Option<bool>,
     /// For an OpenUSD file only (refused for any other): what it brings in, `meshes` (its meshes
     /// as mesh bodies) or `exact` (its exact B-rep where it has one as B-rep bodies of an Import
     /// feature, its other meshes as mesh bodies). Default: meshes.
@@ -1969,6 +1974,9 @@ pub struct OpenedFile {
     /// saved-model cache, false when the file was imported afresh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import_reused: Option<bool>,
+    /// A STEP file opened with `pmi: true`: what of its semantic PMI came in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pmi: Option<super::insert_step::PmiRead>,
     /// A FreeCAD file only: `"features"` when its sketches and features were rebuilt;
     /// `"sketches"` when its sketches came in beside its solids, or alone when it has none;
     /// absent when its solids came in alone as one Import feature.

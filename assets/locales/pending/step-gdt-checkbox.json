@@ -1,0 +1,21 @@
+{
+  "en": {
+    "Include GD&T and dimensions": "Include GD&T and dimensions",
+    "import_options.pmi_help": "Brings the file's datums and geometric tolerances in as annotations on the model, read by SolidCraft's own reader. Dimensions can't be read in yet: each one left out is listed in Messages.",
+    "import_options.pmi_split": "Not available with Save as separate files.",
+    "step_export.pmi": "Include GD&T and dimensions",
+    "step_export.pmi_help": "Writes the datums, geometric tolerances and dimensions on the model as AP242 data on their faces and edges, with SolidCraft's writer. Anything left out is listed in Messages.",
+    "step_export.pmi_components": "This design has components: the file will hold all its placed bodies side by side, without the component tree. GD&T on parts placed in an assembly is left out and listed in Messages.",
+    "step_export.pmi_none": "This design has no GD&T or dimensions on the model.",
+    "ui.exported_pmi": "GD&T written: datums {datums}, tolerances {tolerances}, dimensions {dimensions}.",
+    "ui.imported_pmi": "GD&T read in: datums {datums}, tolerances {tolerances}.",
+    "ui.pmi_left_out": "Left out: {count}, listed in Messages.",
+    "ui.pmi_not_read": "GD&T not read in: {item}",
+    "ui.pmi_not_written": "GD&T not written: {item}"
+  },
+  "de": {
+    "Include GD&T and dimensions": "Form- und Lagetoleranzen und Maße einschließen",
+    "step_export.pmi": "Form- und Lagetoleranzen und Maße einschließen",
+    "step_export.pmi_none": "Dieses Design hat keine Form- und Lagetoleranzen oder Maße am Modell."
+  }
+}

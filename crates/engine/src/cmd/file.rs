@@ -84,6 +84,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "units?: for an STL or OBJ file (see file.insert_mesh); ",
             "origin?: bool for a mesh file (see file.insert_mesh); ",
             "folder?: bool for a STEP, IGES, FreeCAD, Rhino or Creo file (see file.insert_step); ",
+            "pmi?: bool for a STEP file (see file.insert_step; → pmi: {plane?, datums, tolerances, not_read?}); ",
             "split_to_files?: bool for a STEP file (see file.insert_step; opens the written top `.sc`); ",
             "split_folder?: folder path with `split_to_files` (default: the file's directory); ",
             "overwrite?: bool with `split_to_files` (default false: refuse when a target `.sc` already exists); ",
@@ -2637,6 +2638,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
             moved_to_origin: r.moved_to_origin,
             content_sha256: r.content_sha256,
             import_reused: r.import_reused,
+            pmi: r.pmi,
             history: r.history,
             features_added: r.features_added,
             board_path: r.board_path,
@@ -3247,6 +3249,8 @@ struct ImportedFile {
     content_sha256: Option<String>,
     #[serde(default)]
     import_reused: Option<bool>,
+    #[serde(default)]
+    pmi: Option<crate::schema::insert_step::PmiRead>,
     /// FreeCAD only: the rebuilt history (`features`) or the sketches (`sketches`) came in.
     #[serde(default)]
     history: Option<String>,
@@ -5859,7 +5863,8 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`structure: products` cannot be combined with `instance_suffix: false`"));
     }
     if pmi {
-        if !selections && bodies.is_empty() && !s.doc.occurrences.is_empty() {
+        // `visible_only` says which bodies too, also when that is every one of them.
+        if !selections && bodies.is_empty() && !s.doc.occurrences.is_empty() && !visible_only(p, cmd)? {
             return Err(bad(cmd, "supply bodies to export PMI in a flat STEP file for an assembly"));
         }
         let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
@@ -8902,6 +8907,33 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(open(false), (vec![], json!(true)), "no folder, reused import");
         cache.wait_for_writes();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `doc.open` with `pmi: true` says what of the file's PMI came in and what did not, as
+    /// `file.insert_step` does, also when the import is reused; without it the reply has no `pmi`.
+    /// The design it opens has a component, so its flat export names bodies or `visible_only`.
+    #[test]
+    fn doc_open_says_what_pmi_came_in_and_a_visible_only_export_writes_it_again() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-open-pmi-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sample = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/formats/samples/pmi-block.step");
+        for _ in 0..2 {
+            let mut s = Session::default();
+            let opened = s.execute("doc.open", &json!({"path": sample, "pmi": true})).unwrap();
+            assert_eq!((opened["pmi"]["datums"].as_u64(), opened["pmi"]["tolerances"].as_u64()), (Some(2), Some(3)), "{opened}");
+            assert_eq!(opened["pmi"]["not_read"].as_array().map(Vec::len), Some(1), "the position tolerance is listed: {opened}");
+            assert!(s.doc.annotations.has_pmi());
+            let out = dir.join("again.step");
+            let path = out.to_string_lossy();
+            let refused = s.execute("file.export_step", &json!({"path": path, "pmi": true})).unwrap_err().to_string();
+            assert!(refused.contains("supply bodies") && !out.exists(), "{refused}");
+            let wrote = s.execute("file.export_step", &json!({"path": path, "pmi": true, "visible_only": true})).unwrap();
+            assert_eq!((wrote["pmi"]["datums"].as_u64(), wrote["pmi"]["tolerances"].as_u64()), (Some(2), Some(3)), "{wrote}");
+        }
+        let mut s = Session::default();
+        let opened = s.execute("doc.open", &json!({"path": sample})).unwrap();
+        assert!(opened.get("pmi").is_none() && !s.doc.annotations.has_pmi(), "{opened}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// `doc.open` brings a STEP file's PMI in exactly when `pmi: true` is given, whether the import

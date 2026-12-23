@@ -5687,6 +5687,7 @@ impl SolveApp {
         } else if let Some(text) = left_out {
             print_face_ui::say_left_out(self, text, true);
         }
+        toolbar::say_pmi_read(self, &r);
         self.say_newer_file();
         self.say_plugin_data();
         self.say_signature(&r);
@@ -5820,6 +5821,7 @@ impl SolveApp {
         if let Some(summary) = timeline::import_warning_status(self, &r) {
             self.set_status(summary, false);
         }
+        toolbar::say_pmi_read(self, &r);
         Ok(())
     }
 
