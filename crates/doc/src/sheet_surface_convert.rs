@@ -5862,22 +5862,28 @@ impl SurfaceSheet {
     }
 
     /// Where `dev` cut no bend relief past a bend's end that a panel runs on past, the relief
-    /// having no width: a note for each, at the end on that panel's tangent line.
+    /// having no width, and where it cut away a corner of a panel that the bend would have left
+    /// loose: a note for each, at the end on that panel's tangent line.
     fn unrelieved(&self, dev: &Development) -> Result<Vec<String>> {
-        if dev.unrelieved.is_empty() {
+        if dev.unrelieved.is_empty() && dev.trimmed_corners.is_empty() {
             return Ok(Vec::new());
         }
         let places = fold_onto(&self.sheet, dev, &self.places)?.places;
         let t = self.sheet.thickness;
         let mut notes = Vec::new();
-        for &(j, panel, u) in &dev.unrelieved {
+        let unrelieved = dev.unrelieved.iter().map(|end| (end, false));
+        for (&(j, panel, u), trimmed) in unrelieved.chain(dev.trimmed_corners.iter().map(|end| (end, true))) {
             let Some(Joint { a, b, kind: JointKind::Bend(bend) }) = self.sheet.joints.get(j) else { continue };
             // The `a` panel's material lies left of its anchor, the `b` panel's right.
             let (an, side) = if a.panel == panel { (a, 1.0) } else { (b, -1.0) };
             let c = an.origin + an.dir * u + an.dir.perp() * (side * bend.setback(t));
             let Some(place) = places.get(panel).copied().flatten() else { continue };
-            let note =
-                format!("no bend relief at {}: the relief width {:.4} mm leaves nothing to cut", at(place.point(c.extend(0.0))), self.reliefs.width);
+            let end = at(place.point(c.extend(0.0)));
+            let note = if trimmed {
+                format!("the corner past the bend's end at {end} was cut away: the bend leaves nothing to hold it")
+            } else {
+                format!("no bend relief at {end}: the relief width {:.4} mm leaves nothing to cut", self.reliefs.width)
+            };
             if !notes.contains(&note) {
                 notes.push(note);
             }
