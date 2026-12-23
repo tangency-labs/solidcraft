@@ -830,7 +830,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                     .max(brep_tol)
                     .min(stored)
             };
-            let approx_tol = TOL_FACTOR * accuracy;
+            let approx_tol = TOL_FACTOR * accuracy * self.tolerance_factor;
 
             let spec = match radius_type {
                 FilletSolverType::ConstRadius => {
