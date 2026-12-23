@@ -47,7 +47,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&ADD_CONTRACT)
         .output(output_schema_for::<BalloonResult>)
         .params(
-            "view: a saved view's id; give either face: {point, path} for a filled dot inside a visible face, or edge: the edge its arrow points at, a point on it [x, y, z] in the design's frame, {point} or \
+            "view: a saved view's id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); give either face: {point, path} for a filled dot inside a visible face, or edge: the edge its arrow points at, a point on it [x, y, z] in the design's frame, {point} or \
              {body, index}, and `path` INSIDE it (not a top-level field), the occurrences its body is placed through, from the top (the part the \
              balloon numbers; at least one; a design of one part has none, so place it as a component first), e.g. \
              edge: {point: [40, 0, 0], path: [3]}; at: [x, y], the balloon's centre on paper in mm from the view's centre; parts_list?: the table it reads \
@@ -104,7 +104,7 @@ pub static COMMANDS: &[CommandSpec] = &[
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let request: AddParams = crate::schema::read(ADD, p)?;
     let record = s.drawing(ADD)?.clone();
-    let view = request.view.0;
+    let view = request.view.resolve(s, ADD)?;
     record.view(view).ok_or_else(|| bad(ADD, format!("the drawing has no view {}", ids::encode(view))))?;
     let (edge, surface, along) = match (request.edge, request.face) {
         (Some(pick), None) => {

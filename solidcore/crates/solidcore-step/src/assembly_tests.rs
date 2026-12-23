@@ -1765,6 +1765,22 @@ fn a_ball_cut_flat_whose_flat_has_no_pcurves_is_left_as_read() {
     assert_eq!((asm.faces[ball].surface.clone(), asm.faces[ball].loops.clone()), before, "the sphere face is kept as read");
 }
 
+/// A void the reader leaves out (a flat sheet written on both sides, [`Assembly::drop_flat_voids`])
+/// keeps its faces in the assembly, out of every shell, and they settle nothing (#34575). On the
+/// ball cut flat, such a face on the cut's circle that runs it the same way as the sphere face
+/// does not stop the flat in the ball's shell from settling the loop; and the flat, left out of
+/// the shell, does not settle it alone.
+#[test]
+fn faces_left_out_of_the_shells_neither_confirm_nor_stop_a_completion() {
+    let plane = BSurface::Plane { origin: [6.0, 0.0, 0.0], u_axis: [0.0, 1.0, 0.0], v_axis: [0.0, 0.0, 1.0] };
+    let (mut asm, ball) = ball_cut_flat(4);
+    let rim = asm.faces[ball].loops.clone();
+    asm.add_face(3, plane, rim, Some(0), true).unwrap();
+    assert_eq!(asm.complete_outsides(&[vec![(0, true), (1, true)]]), Ok(1), "a face out of the shells runs the rim the same way");
+    let (mut asm, _) = ball_cut_flat(4);
+    assert_eq!(asm.complete_outsides(&[vec![(0, true)]]), Ok(0), "the flat is out of the shells");
+}
+
 /// A ball of radius 10.5 about the origin (axis +z, seam towards +x) as OpenCASCADE writes its
 /// sphere when holes miss the seam (#7075): one face bounded by `pole` as a vertex loop and by
 /// one circle of radius 3 for each of `rims`, about the unit direction it is given (`true`:
@@ -2316,6 +2332,30 @@ fn a_three_band_cylinder_with_inner_window_assigns_window_to_its_band() {
     assert_eq!(loop_counts, vec![1, 2, 1], "middle band carries the window hole, outer bands have 1 loop each");
 }
 
+/// Faces with one circle each around a cylinder, which has no pole to close them at: one refusal
+/// names all of them, and a band between two circles is not among them. One such face alone is
+/// named as before.
+#[test]
+fn every_face_with_one_bound_around_an_open_surface_is_named_in_one_refusal() {
+    let refusal = |faces: u64| {
+        let mut asm = Assembly::new(1e-6, None);
+        let cylinder = BSurface::Cylinder { frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 3.0 };
+        let (low, l) = add_circle_edge(&mut asm, 101, 3.0, -2.0, 0.0);
+        let (high, h) = add_circle_edge(&mut asm, 102, 3.0, -1.0, 0.0);
+        let band = vec![Bound::Edges(vec![(low, l)]), Bound::Edges(vec![(high, !h)])];
+        let mut shell = vec![(asm.add_face(100, cylinder.clone(), band, None, true).unwrap(), true)];
+        for k in 1..=faces {
+            let (e, forward) = add_circle_edge(&mut asm, k, 3.0, k as f64, 0.0);
+            shell.push((asm.add_face(k, cylinder.clone(), vec![Bound::Edges(vec![(e, forward)])], None, true).unwrap(), true));
+        }
+        asm.add_seams(&mut [shell]).unwrap_err()
+    };
+    assert_eq!(refusal(1), "face #1: a face around an open surface of revolution with one bound");
+    let named = refusal(3);
+    assert!(named.starts_with("face #1: a face around an open surface of revolution with one bound"), "{named}");
+    assert!(named.ends_with("(3 such faces: face #1, face #2, face #3)"), "{named}");
+}
+
 /// The rim's winding and height range also come from its whole spline, even though it has no
 /// analytic circle record. Construct it as the exact rational form of the upper circle.
 #[test]
@@ -2437,8 +2477,9 @@ fn invalid_multi_band_loop_layouts_are_refused() {
     check_refused("mis-ordered ++--", run_circles(&[(0.0, true), (4.0, true), (6.0, false), (10.0, false)]));
     // Leading - on open cylinder (-, +, -, +).
     check_refused("leading - on cylinder", run_circles(&[(0.0, false), (4.0, true), (6.0, false), (10.0, true)]));
-    // Two same-sign loops (+, +).
-    check_refused("two +u loops", run_circles(&[(0.0, true), (10.0, true)]));
+    // Two same-sign loops (+, +) that nowhere meet bound one band (#36157); on one circle, none.
+    assert_eq!(run_circles(&[(0.0, true), (10.0, true)]).unwrap().brep.faces.len(), 1);
+    check_refused("two +u loops on one circle", run_circles(&[(0.0, true), (0.0, true)]));
     // Coincident rims at the same z = 4.
     check_refused("coincident rims", run_circles(&[(0.0, true), (4.0, false), (4.0, true), (10.0, false)]));
 
@@ -2486,6 +2527,56 @@ fn invalid_multi_band_loop_layouts_are_refused() {
             vec![Bound::Edges(vec![(e0, a0)]), Bound::Edges(vec![(e1, !a1)]), Bound::Edges(vec![(e2, a2)]), Bound::Edges(vec![(e3, !a3)]), hole];
         let f = asm.add_face(1, cyl.clone(), loops, Some(0), true).unwrap();
         check_refused(label, asm.finish(0, "hole".into(), vec![vec![(f, true)]], Kind::Open { voids: false, outer: true }));
+    }
+}
+
+/// Two rims winding alike bound a band only where they are the face's only loops and apart
+/// (#36157): otherwise the face keeps its typed refusal. On a cylinder, and on an elliptic spline
+/// closed around u (semi-axes 3 and 2), above a rim at z = 0:
+/// - a rim in the plane z = 1 - x/3, which touches the first at (3, 0, 0). Its vertex is a 32nd of
+///   a turn on from there, so the 16 samples of its turn lie either side of the touch, none nearer
+///   than 1 - cos(π/16) = 0.019;
+/// - a rim half the tolerance above the first;
+/// - a rim at z = 2 with a third one winding the same way between them.
+#[test]
+fn two_rims_winding_alike_that_meet_or_have_a_third_are_refused() {
+    use std::f64::consts::{PI, TAU};
+    let cylinder = BSurface::Cylinder { frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 3.0 };
+    let (mut oval, _) = crate::kernel::form::surface_within(&cylinder, [[0.0, TAU], [0.0, 2.0]], 0.0).unwrap();
+    let BSurface::RationalSpline { homogeneous, .. } = &mut oval else { panic!("{oval:?}") };
+    for point in homogeneous.iter_mut().flatten() {
+        point[1] *= 2.0 / 3.0;
+    }
+    // A rim's height and its rise towards -x (over the semi-axis 3), and where its vertex is.
+    let level = |z: f64| (z, 0.0, 0.0);
+    let touching = (1.0, 1.0, PI / 16.0);
+    for (wall, y) in [(&cylinder, 3.0), (&oval, 2.0)] {
+        for forward in [true, false] {
+            let seams = |rims: &[(f64, f64, f64)]| {
+                let mut asm = Assembly::new(1e-6, None);
+                let mut loops = Vec::new();
+                for (i, &(z, rise, start)) in rims.iter().enumerate() {
+                    let (s, c) = det::sin_cos(start);
+                    let v = asm.add_vertex([3.0 * c, y * s, z - rise * c]).unwrap();
+                    let long = det::sqrt(9.0 + rise * rise);
+                    let frame = Frame { origin: [0.0, 0.0, z], x_axis: [3.0 / long, 0.0, -rise / long], y_axis: [0.0, 1.0, 0.0] };
+                    let rim = BCurve::Ellipse { frame, radii: [long, y] };
+                    let (e, along) = asm.add_edge(i as u64 + 1, rim, [start, start + TAU], [v, v]).unwrap();
+                    loops.push(Bound::Edges(vec![(e, along == forward)]));
+                }
+                let face = asm.add_face(9, wall.clone(), loops, None, true).unwrap();
+                asm.add_seams(&mut [vec![(face, true)]])
+            };
+            assert_eq!(seams(&[level(0.0), level(2.0)]), Ok((1, 0)), "apart, forward {forward}");
+            for (what, rims) in [
+                ("touching between samples", vec![level(0.0), touching]),
+                ("within the tolerance", vec![level(0.0), level(5e-7)]),
+                ("a third loop", vec![level(0.0), level(2.0), level(1.0)]),
+            ] {
+                let refused = seams(&rims).expect_err(what);
+                assert!(refused.contains("not supported yet: a face with several loops around its axis"), "{what}, forward {forward}: {refused}");
+            }
+        }
     }
 }
 
