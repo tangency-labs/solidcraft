@@ -310,6 +310,9 @@ fn span_of(len: usize, at: &impl Fn(usize) -> Option<f64>, p: usize, n: usize, u
         return None;
     }
     let (lo, hi) = (at(p)?, at(n)?);
+    if !(lo.is_finite() && hi.is_finite() && lo <= hi) {
+        return None;
+    }
     let slack = DOMAIN_ROUNDING * f64::EPSILON * lo.abs().max(hi.abs()).max(1.0);
     if u < lo - slack || u > hi + slack {
         return None;
@@ -1174,8 +1177,29 @@ impl<const N: usize> CurveN<N> {
         if n <= p || self.knots.len() != n + p + 1 || !t.is_finite() {
             return None;
         }
-        let t = t.clamp(*self.knots.get(p)?, *self.knots.get(n)?);
+        if !self.knots.iter().all(|k| k.is_finite()) || self.knots.windows(2).any(|w| w[0] > w[1]) {
+            return None;
+        }
+        self.eval_unchecked_knots(t)
+    }
+
+    /// Evaluates at `t` assuming the caller has already validated `self.knots`
+    /// is finite and non-decreasing (used by `ArcLength`, which checks once upfront).
+    fn eval_unchecked_knots(&self, t: f64) -> Option<([f64; N], [f64; N])> {
+        let (p, n) = (self.degree, self.ctrl.len());
+        if n <= p || self.knots.len() != n + p + 1 || !t.is_finite() {
+            return None;
+        }
+        let (lo, hi) = (*self.knots.get(p)?, *self.knots.get(n)?);
+        if !(lo.is_finite() && hi.is_finite() && lo <= hi) {
+            return None;
+        }
+        let t = t.clamp(lo, hi);
         let span = crate::span_of(&self.knots, p, n, t);
+        let (k_lo, k_hi) = (*self.knots.get(span)?, *self.knots.get(span + 1)?);
+        if !(t >= k_lo && t <= k_hi) {
+            return None;
+        }
         let b = crate::basis_ders(&self.knots, span, p, t)?;
         let (mut x, mut dx) = ([0.0; N], [0.0; N]);
         let ctrl = self.ctrl.get(span - p..=span)?;
@@ -1185,12 +1209,15 @@ impl<const N: usize> CurveN<N> {
                 *dk += dn * ck;
             }
         }
+        if !x.iter().chain(&dx).all(|v| v.is_finite()) {
+            return None;
+        }
         Some((x, dx))
     }
 
     /// The speed in space (the length of the first three coordinates' derivative) at `t`.
     fn speed(&self, t: f64) -> Option<f64> {
-        let (_, d) = self.eval(t)?;
+        let (_, d) = self.eval_unchecked_knots(t)?;
         Some(d.iter().take(3).map(|x| x * x).sum::<f64>().sqrt())
     }
 
@@ -1232,6 +1259,9 @@ impl ArcLength {
     pub fn of<const N: usize>(c: &CurveN<N>) -> Option<ArcLength> {
         let (p, n) = (c.degree, c.ctrl.len());
         if n <= p || c.knots.len() != n + p + 1 || n > MAX_KNOTS {
+            return None;
+        }
+        if !c.knots.iter().all(|k| k.is_finite()) || c.knots.windows(2).any(|w| w[0] > w[1]) {
             return None;
         }
         let mut pieces = Vec::new();
@@ -1344,5 +1374,68 @@ mod curve_n_tests {
                 assert!(dv.dist(fv) <= 1e-4 * (1.0 + dv.len()), "dv at ({u}, {v}): {dv:?} vs {fv:?}");
             }
         }
+    }
+
+    #[test]
+    fn hostile_curve_n_and_span_of_bounds_return_none_without_panicking() {
+        for knots in [
+            vec![0.0, f64::NAN, 1.0, 1.0],
+            vec![0.0, 0.0, f64::NAN, 1.0],
+            vec![0.0, 1.0, 0.0, 1.0],
+        ] {
+            let c = CurveN {
+                degree: 1,
+                knots,
+                ctrl: vec![[0.0; 3], [1.0; 3]],
+            };
+            assert_eq!(c.eval(0.5), None);
+        }
+        let nan_knots = [0.0, f64::NAN, 1.0, 1.0];
+        assert_eq!(span_of(nan_knots.len(), &|i| nan_knots.get(i).copied(), 1, 2, 0.5), None);
+        let slightly_inverted = [0.0, 1.0, 1.0 - f64::EPSILON, 1.0];
+        assert_eq!(
+            span_of(slightly_inverted.len(), &|i| slightly_inverted.get(i).copied(), 1, 2, 1.0),
+            None
+        );
+
+        let interior_nan = CurveN {
+            degree: 2,
+            knots: vec![0.0, 0.0, 0.0, f64::NAN, 1.0, 1.0, 1.0],
+            ctrl: vec![[0.0; 3]; 4],
+        };
+        assert_eq!(interior_nan.eval(0.5), None);
+        assert_eq!(ArcLength::of(&interior_nan), None);
+
+        let decreasing_interior = CurveN {
+            degree: 2,
+            knots: vec![0.0, 0.0, 0.0, 0.8, 0.2, 1.0, 1.0, 1.0],
+            ctrl: vec![[0.0; 3]; 5],
+        };
+        assert_eq!(decreasing_interior.eval(0.5), None);
+        assert_eq!(ArcLength::of(&decreasing_interior), None);
+
+        let distant_nan = CurveN {
+            degree: 1,
+            knots: vec![0.0, 0.0, 0.2, 0.3, 0.4, 0.5, 0.6, f64::NAN, 0.8, 0.9, 1.0, 1.0],
+            ctrl: vec![[0.0; 3]; 10],
+        };
+        assert_eq!(distant_nan.eval(0.1), None);
+        assert_eq!(ArcLength::of(&distant_nan), None);
+
+        let distant_decreasing = CurveN {
+            degree: 1,
+            knots: vec![0.0, 0.0, 0.2, 0.3, 0.4, 0.5, 0.7, 0.6, 0.8, 0.9, 1.0, 1.0],
+            ctrl: vec![[0.0; 3]; 10],
+        };
+        assert_eq!(distant_decreasing.eval(0.1), None);
+        assert_eq!(ArcLength::of(&distant_decreasing), None);
+
+        let valid = CurveN {
+            degree: 2,
+            knots: vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0],
+            ctrl: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [3.0, 0.0, 0.0]],
+        };
+        assert!(valid.eval(0.5).is_some());
+        assert!(ArcLength::of(&valid).is_some());
     }
 }
