@@ -1428,10 +1428,15 @@ fn bake_turn(app: &SolveApp, d: &mut Dialog) {
     }
 }
 
-/// An angle in radians as the text a dialog field shows: degrees to four decimals, trailing
-/// zeros dropped, so a snapped ring turn reads "30 deg" rather than "29.999999999999996 deg".
+/// The field is also the command input. Keep 15 significant digits even for
+/// small steps, without showing conversion noise such as 29.999999999999996.
 pub(crate) fn deg(v: f64) -> String {
-    let s = format!("{:.4}", v.to_degrees());
+    let degrees = v.to_degrees();
+    if degrees == 0.0 {
+        return "0 deg".into();
+    }
+    let places = (14 - degrees.abs().det_log10().floor() as i32).clamp(1, 18) as usize;
+    let s = format!("{degrees:.places$}");
     let s = s.trim_end_matches('0').trim_end_matches('.');
     format!("{} deg", if s == "-0" || s.is_empty() { "0" } else { s })
 }

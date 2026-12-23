@@ -865,6 +865,25 @@ fn move_handle_increments_ignore_hidden_fields_and_refuse_invalid_steps() {
 }
 
 #[test]
+fn move_handle_increments_preserve_small_angle_steps_in_the_command() {
+    let (h, _) = turning_box();
+    for step in ["0.0001 deg", "0.00014 deg", "0.000123456789012345 deg", "7.5 deg", "30 deg"] {
+        let mut d = move_dialog(FREE);
+        d.extra.insert("move_steps".into(), json!(2));
+        d.extra.insert("move_step_distance".into(), json!("1 mm"));
+        d.extra.insert("move_step_angle".into(), json!(step));
+        let angle = read_steps(&h.app, &d).unwrap().rotation();
+        let change = Change::Rotate { axis: 0, angle };
+        let ring = gizmo::Drag { handle: gizmo::Handle::Ring(0), change, started: true, done: true };
+        drag(&h.app, &mut d, ring, solidcraft_engine::view::GridDrawContext::default());
+        assert_eq!(params(&h.app, &d).unwrap()["angle"], step);
+        // Rotate converts the snapped degrees back to radians before writing the field.
+        assert_eq!(deg(-angle.to_degrees().to_radians()), format!("-{step}"));
+    }
+    assert_eq!(deg(-0.0), "0 deg");
+}
+
+#[test]
 fn move_handle_increments_snap_real_arrow_and_ring_drags() {
     fn fixed(h: &mut crate::scenario::Harness) {
         let d = h.app.dialog.as_mut().unwrap();
