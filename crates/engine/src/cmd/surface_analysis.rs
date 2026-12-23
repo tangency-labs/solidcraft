@@ -374,8 +374,10 @@ fn accessibility(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn curvature_map(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.curvature_map";
-    let radius = match num(p, "radius") {
+    // A number of 1e9 or more is no `num`: it is out of range, not left out.
+    let radius = match num(p, "radius").or_else(|| p.get("radius").and_then(Value::as_f64)) {
         Some(r) if r.is_finite() && r > 1e-6 && r < 1e9 => r,
+        Some(r) if r.is_finite() && r > 0.0 => return Err(bad(cmd, "`radius` must be between 1e-6 and 1e9 (more than 1e-6, less than 1e9)")),
         Some(_) => return Err(bad(cmd, "`radius` must be positive")),
         None => {
             // The box each body keeps: a pattern copy's mesh, its source's every triangle moved,
@@ -1837,6 +1839,21 @@ mod tests {
                 assert!(e.contains(message), "{id} {key} {huge}: {e}");
             }
         }
+    }
+
+    #[test]
+    fn a_curvature_map_radius_outside_the_limits_is_named_as_out_of_range_not_as_not_positive() {
+        let mut s = Session::default();
+        boxed(&mut s, 10.0);
+        for radius in [0.0, -5.0, 1e-7, 1e9, 1e12] {
+            let e = s.execute("inspect.curvature_map", &json!({"radius": radius})).unwrap_err().to_string();
+            if radius <= 0.0 {
+                assert!(e.contains("`radius` must be positive"), "{radius}: {e}");
+            } else {
+                assert!(e.contains("`radius` must be between 1e-6 and 1e9"), "{radius}: {e}");
+            }
+        }
+        assert!(s.execute("inspect.curvature_map", &json!({"radius": 1e-6 * 2.0})).is_ok(), "a radius inside the limits is still taken");
     }
 
     #[test]
