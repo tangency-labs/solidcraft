@@ -23,6 +23,8 @@ fn grazing_cylinders_saved_by_0_69_0_and_0_70_0_open_and_rebuild() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/grazing-cylinders-{name}.sc"));
         let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
         run(&mut s, "doc.open", json!({"path": path}));
+        assert_eq!(s.model.recomputed, 0, "{name}: the saved bodies are shown, nothing is rebuilt");
+        assert!(s.rechecking(), "{name}: the rebuild beside them is still to come");
         let saved = measured(&mut s, name);
         assert!(rel(saved.0, v) < 2e-8 && (saved.1 - a).abs() < 6e-5, "{name} as saved: {saved:?} against {v} and {a}");
         let said = s.settle_recheck(true);
