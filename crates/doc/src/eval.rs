@@ -30808,9 +30808,9 @@ struct ReplayBuilt {
     instances: Vec<std::ops::Range<usize>>,
     axes: Vec<Vec<(Vec3, Vec3)>>,
     reaches: Vec<Vec<f64>>,
-    /// The numbers of the copies of a separate rib or web that lie entirely inside the part
-    /// and are left out, the original being copy 1.
-    buried: Vec<usize>,
+    /// The copies of a separate rib or web that lie entirely inside the part and are left out:
+    /// the number of each, the original being copy 1, and how many of `copies` come before it.
+    buried: Vec<(usize, usize)>,
     /// Whether each copy's drill ends on the face it leaves, aligned with `reaches` (#34136).
     exits: Vec<Vec<bool>>,
     /// Extra regions read while building this source's copies (source tools before moving, or
@@ -31438,7 +31438,7 @@ fn replay_planned(
         let mut axes: Vec<Vec<(Vec3, Vec3)>> = Vec::new();
         let mut reaches: Vec<Vec<f64>> = Vec::new();
         let mut exits: Vec<Vec<bool>> = Vec::new();
-        let mut buried: Vec<usize> = Vec::new();
+        let mut buried: Vec<(usize, usize)> = Vec::new();
         let mut probe_boxes = Vec::new();
         let mut probe_rays = Vec::new();
         if let FeatureKind::Hole { diameter, depth, hole, measure_from, far, .. } = &src.kind {
@@ -31693,7 +31693,7 @@ fn replay_planned(
                 let walls = match more::rib_walls(vals, &shown, src, Some(&m), &narrows)? {
                     Ok(walls) => walls,
                     Err(why) => {
-                        buried.push(placement.slot.number);
+                        buried.push((placement.slot.number, copies.len()));
                         why_buried.get_or_insert(why);
                         continue;
                     }
@@ -31838,7 +31838,7 @@ fn replay_planned(
         }
         let _frames = ToolFrames::install(doc, src, st);
         let f = &scoped;
-        let ReplayBuilt { copies, output_seeds, cut_slots, instances, axes, reaches, exits, .. } = built;
+        let ReplayBuilt { copies, output_seeds, cut_slots, instances, axes, reaches, exits, buried, .. } = built;
         // A Combine whose tools are all left out (their features are suppressed) changes nothing,
         // and neither do its copies.
         if copies.is_empty() && matches!(src.kind, FeatureKind::Combine { .. }) {
@@ -31875,13 +31875,17 @@ fn replay_planned(
             if !rest.is_empty() {
                 apply_traced(doc, st, f, rest, op, &scope_targets)?;
             }
-        } else if f.body_names.is_empty() {
-            apply_traced_slotted(doc, st, f, copies, op, &targets, &output_seeds, cut_slots)?;
         } else {
-            let start = st.bodies.iter().filter(|b| b.feature == f.id).count();
-            let mut named = f.clone();
-            named.body_names = f.body_names.iter().skip(start).cloned().collect();
-            apply_traced_slotted(doc, st, &named, copies, op, &targets, &output_seeds, cut_slots)?;
+            // A buried copy's stored name is passed over, so the copies after it keep theirs.
+            let name_slots: Vec<usize> = (0..copies.len()).map(|k| k + buried.iter().filter(|&&(_, at)| at <= k).count()).collect();
+            if f.body_names.is_empty() {
+                apply_traced_with(doc, st, f, copies, op, &targets, &[], &name_slots, &output_seeds, cut_slots)?;
+            } else {
+                let start = st.bodies.iter().filter(|b| b.feature == f.id).count();
+                let mut named = f.clone();
+                named.body_names = f.body_names.iter().skip(start).cloned().collect();
+                apply_traced_with(doc, st, &named, copies, op, &targets, &[], &name_slots, &output_seeds, cut_slots)?;
+            }
         }
         if let Some((shown, before, count, copies)) = miss_check {
             // A copy whose tool left a wall in a target took material: the cut says so itself
@@ -31992,6 +31996,9 @@ fn replay_planned(
     // counted from the first source on; they are recorded only when a copy is left out.
     let keep_output_slots = output_slots && (skips || plan.iter().any(|(src, _, _)| matches!(src.kind, FeatureKind::Rib { .. })));
     let mut any_buried = false;
+    // In a mixed plan the copies take the stored names in the order they are made. For each
+    // buried copy, how many bodies of this feature come before the name it passes over.
+    let mut gaps: Vec<usize> = Vec::new();
     let number_members = output_slots && produced.is_some();
     let mut next_output = 0usize;
     let mut made_slots = Vec::new();
@@ -32450,6 +32457,17 @@ fn replay_planned(
                     }
                 }
             }
+            // So does the place of a removed copy among the stored names a mixed plan passes over.
+            if !gaps.is_empty() {
+                let made: Vec<usize> = st.bodies.iter().enumerate().filter(|(_, b)| b.feature == f.id && !b.kept_removed).map(|(i, _)| i).collect();
+                for i in gone.iter().rev() {
+                    if let Some(k) = made.iter().position(|m| m == i) {
+                        for at in gaps.iter_mut().filter(|at| **at > k) {
+                            *at -= 1;
+                        }
+                    }
+                }
+            }
             for i in gone.into_iter().rev() {
                 st.bodies.remove(i);
             }
@@ -32809,7 +32827,8 @@ fn replay_planned(
         )?;
         if !built.buried.is_empty() {
             any_buried = true;
-            append_warning(warning, buried_copies_note(&src.name, &built.buried));
+            let numbers: Vec<usize> = built.buried.iter().map(|&(number, _)| number).collect();
+            append_warning(warning, buried_copies_note(&src.name, &numbers));
         }
         if op == Operation::Join {
             let frame = tools_frame(doc, src);
@@ -32973,25 +32992,18 @@ fn replay_planned(
             first_member += per_copy;
             continue;
         }
+        let earlier = gaps.len();
+        if !built.buried.is_empty() {
+            let made = st.bodies.iter().filter(|b| b.feature == f.id && !b.kept_removed).count();
+            gaps.extend(built.buried.iter().map(|&(_, at)| made + at));
+        }
         if built.copies.is_empty() {
             continue;
         }
+        let mut scoped = scoped.into_owned();
+        scoped.body_names.drain(..earlier.min(scoped.body_names.len()));
         let before = st.bodies.len();
-        apply_single_entry(
-            doc,
-            vals,
-            f,
-            st,
-            &inputs,
-            own,
-            src,
-            mats,
-            Some((op, targets, scoped.into_owned(), built)),
-            &mut missed,
-            &mut total,
-            warning,
-            sources,
-        )?;
+        apply_single_entry(doc, vals, f, st, &inputs, own, src, mats, Some((op, targets, scoped, built)), &mut missed, &mut total, warning, sources)?;
         stay_surfaces(st, src, op, before);
     }
     if let Some(batch) = pending.take() {
@@ -32999,6 +33011,12 @@ fn replay_planned(
     }
     if keep_output_slots && (skips || any_buried) {
         st.pattern_body_layouts.insert(f.id, PatternBodyLayout { copies_per_source: next_output, made_slots });
+    }
+    // Recorded so that the session keeps a buried copy's name in its place when it stores them.
+    if !gaps.is_empty() {
+        let made = st.bodies.iter().filter(|b| b.feature == f.id && !b.kept_removed).count();
+        let slots = (0..made).map(|k| k + gaps.iter().filter(|&&at| at <= k).count()).collect();
+        st.pattern_body_layouts.insert(f.id, PatternBodyLayout { copies_per_source: made + gaps.len(), made_slots: slots });
     }
     record(&mut previous, &mut produced, st);
     if missed > 0 {

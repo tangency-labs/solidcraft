@@ -7376,8 +7376,12 @@ impl Feature {
     /// places, and its copies the next source's names once it is back. `None` when the pattern
     /// left none out (or `made` does not split evenly into the sources it copied).
     pub fn pattern_pins(&self, made: &[String], left_out: &[usize], layout: Option<&crate::PatternBodyLayout>) -> Option<(Vec<String>, Vec<usize>)> {
-        let FeatureKind::Pattern { bodies, .. } = &self.kind else { return None };
-        let sources = bodies.len();
+        // A feature mirror has a layout only when it left a buried rib copy out.
+        let sources = match &self.kind {
+            FeatureKind::Pattern { bodies, .. } => bodies.len(),
+            FeatureKind::Mirror { .. } => 0,
+            _ => return None,
+        };
         if let Some(layout) = layout.filter(|layout| {
             layout.made_slots.len() == made.len()
                 && layout.copies_per_source <= made.len().saturating_add(self.body_names.len()).saturating_add(crate::MAX_PATTERN_INSTANCES)
