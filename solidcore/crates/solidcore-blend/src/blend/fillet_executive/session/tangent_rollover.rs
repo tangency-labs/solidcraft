@@ -526,7 +526,16 @@ impl FilletSession<'_> {
         if !matches!(object, SolverObject::ConstantRadius(_)) || !rolls {
             return Ok(None);
         }
-        let tangency = base.tangency_tolerance;
+        let chamfer = section == Some(FilletSurfaceGeneratorType::Linear);
+        // A ball rolls on over a crease, its radius the same on the face beyond. A chamfer's
+        // offsets give its distances at its own edge's angle only: carried over a crease they
+        // are other distances from another corner (tangency-labs/solidcraft#37509), so it rolls
+        // over an edge smooth within the kernel's angle tolerance alone
+        let tangency = if chamfer {
+            base.tangency_tolerance.min(ANG_TOL_RAD)
+        } else {
+            base.tangency_tolerance
+        };
         let uses = base.edgeuses;
         let mut offsets = [0.0; 2];
         for (offset, rail) in offsets.iter_mut().zip(0..2) {
@@ -562,7 +571,7 @@ impl FilletSession<'_> {
             faces,
             offsets,
             tangency,
-            chamfer: section == Some(FilletSurfaceGeneratorType::Linear),
+            chamfer,
             seam_split: self.executive.seam_split,
         }))
     }

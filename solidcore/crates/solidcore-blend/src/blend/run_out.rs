@@ -2908,8 +2908,10 @@ fn reversed(section: RunOutSection) -> RunOutSection {
 /// past an end of its edge into a further flat face (its plane crossing that face), cutting that
 /// prism trims the further face along the plane, the chamfer the faces' planes and its distance
 /// define, which the executives refuse where the rail leaves its face and the blend ends on more
-/// than one face. A plan is made only where each edge's band lies on its own two faces along
-/// its middle ([`band_on_its_faces`]), every face at its ends is flat, and no two edges' sections
+/// than one face. The same holds where the band leaves a face of the edge along its whole length,
+/// the distance measured on along that face's plane: the chamfer's plane then crosses the face
+/// beyond (tangency-labs/solidcraft#37509). A plan is made only where no other edge goes on from
+/// a picked one ([`band_on_its_faces`]), every face at its ends is flat, and no two edges' sections
 /// come near each other (as [`plan`]).
 ///
 /// The prism runs the part's whole length, so the part must be convex along all of it, not only at
@@ -2931,6 +2933,33 @@ pub fn plan_chamfer_cut(
     edges: &[EdgeId],
     each: &[f64],
 ) -> Result<Option<Vec<RunOut>>> {
+    chamfer_cut(k, b, edges, each, false)
+}
+
+/// [`plan_chamfer_cut`] only where a chamfer's band leaves a face of its edge: the executives
+/// carry the chamfer's offsets on to the face beyond as a ball's where the crease between turns
+/// little, which puts its plane elsewhere (tangency-labs/solidcraft#37509), so the cut goes
+/// before them, not after a refusal.
+///
+/// # Errors
+/// As [`plan_chamfer_cut`].
+pub fn plan_chamfer_past_side(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    each: &[f64],
+) -> Result<Option<Vec<RunOut>>> {
+    chamfer_cut(k, b, edges, each, true)
+}
+
+/// [`plan_chamfer_cut`], or with `past_side` [`plan_chamfer_past_side`].
+fn chamfer_cut(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    each: &[f64],
+    past_side: bool,
+) -> Result<Option<Vec<RunOut>>> {
     if edges.len() != each.len() || edges.is_empty() {
         return Ok(None);
     }
@@ -2943,6 +2972,7 @@ pub fn plan_chamfer_cut(
     let tolerance = (size * 1e-9).max(1e-9);
     let mut wedges = Vec::new();
     let mut plans = Vec::new();
+    let mut leaves = false;
     for (&e, &d) in edges.iter().zip(each) {
         let Some(w) = straight_wedge(k, b, e, tolerance)? else {
             return Ok(None);
@@ -2960,13 +2990,23 @@ pub fn plan_chamfer_cut(
         let Some(p) = one(&w, RunOutKind::Chamfer, d, size, tolerance) else {
             return Ok(None);
         };
-        if !band_on_its_faces(k, b, &w, p.reach, tolerance, &[])?
-            || !convex_within(k, b, &p, tolerance)?
-        {
-            return Ok(None);
+        if !band_on_its_faces(k, b, &w, p.reach, tolerance, &[])? {
+            // the faces aside, no edge may go on from this one
+            if !band_on_its_faces(k, b, &w, p.reach, tolerance, &w.faces)? {
+                return Ok(None);
+            }
+            leaves = true;
         }
         wedges.push(w);
         plans.push(p);
+    }
+    if past_side && !leaves {
+        return Ok(None);
+    }
+    for p in &plans {
+        if !convex_within(k, b, p, tolerance)? {
+            return Ok(None);
+        }
     }
     for (i, ((a, pa), &da)) in wedges.iter().zip(&plans).zip(each).enumerate() {
         for ((c, pc), &dc) in wedges.iter().zip(&plans).zip(each).skip(i + 1) {

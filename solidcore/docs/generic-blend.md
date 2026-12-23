@@ -891,6 +891,14 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   endpoint's evaluation rounding encloses the cut in the existing vertex and edge zones. This permits squeezing the cut at the
   point chosen during imprinting. The regression is
   `a_round_along_a_chamfer_round_a_drafted_rounded_tray_builds` in the blend ops tests.
+- **A chamfer wider than a face beside its edge.** Its distance is measured on along that face's
+  plane, so its flat crosses the face beyond. Where all the chamfer reaches is flat and convex, that
+  is the half-space it cuts, and it is cut so before the executives (`plan_chamfer_past_side`,
+  tangency-labs/solidcraft#37509). Elsewhere a chamfer rolls over an edge smooth within the
+  kernel's angle tolerance only. A ball rolls over a crease of up to 10 degrees with the same radius;
+  a chamfer's offsets give its distances at its own edge's angle alone, so carried over a crease its
+  flat is off by the ratio of the half-angles' tangents. Tested by
+  `a_chamfer_wider_than_the_side_before_a_slight_crease_is_where_its_distance_puts_it`.
 - **Swept.** Each round ends on its own section in the plane through the side edge square to its
   edge; the section is revolved about the side edge through the corner's turn. Between planes at a
   straight side edge this is an exact torus segment (a horn torus touching the axis at the side

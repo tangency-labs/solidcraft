@@ -5339,3 +5339,40 @@ fn a_rim_chamfer_near_the_short_face_s_height_is_the_executives_until_they_refus
         }
     }
 }
+
+/// A chamfer wider than the short side next to its edge, where the side after that one turns
+/// only slightly (tangency-labs/solidcraft#37509). The block is 12 high over (0, 0), (20, 0),
+/// (20, 23), (20 m, 23), (0, 3): past the short side of 3 the outline leans in by `m` a unit.
+/// The chamfer of `d` on the edge at the origin is the flat through (d, 0) and (0, d), its
+/// distance measured on along the short side. It takes the triangle of area `d^2 / 2` less the
+/// part of it past the leaning side: that has its corners at (0, 3), (0, d) and where
+/// `x + y = d` meets `x = m (y - 3)`, so its area is `(d - 3)^2 m / (1 + m) / 2`. The executives
+/// rolled such a chamfer over the crease as a ball, and the flat lay elsewhere.
+#[test]
+fn a_chamfer_wider_than_the_side_before_a_slight_crease_is_where_its_distance_puts_it() {
+    all_fixes();
+    for lean in [0.002, 0.02, 0.1, 0.17] {
+        for d in [2.9, 3.1, 4.2, 8.0] {
+            let outline = [
+                (0.0, 0.0),
+                (20.0, 0.0),
+                (20.0, 23.0),
+                (20.0 * lean, 23.0),
+                (0.0, 3.0),
+            ];
+            let b = prism(&outline, 12.0);
+            let edge = edge_at(&b, [0.0, 0.0, 6.0]);
+            blend(&b, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("lean {lean}, {d}: {e}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid());
+            let past = (d - 3.0_f64).max(0.0);
+            let taken = 0.5 * d * d - 0.5 * past * past * lean / (1.0 + lean);
+            let want = 12.0 * (460.0 - 200.0 * lean - taken);
+            let got = b.volume(1e-12).unwrap();
+            assert!(
+                (got - want).abs() < 1e-9 * want,
+                "lean {lean}, {d}: {got} vs {want}"
+            );
+        }
+    }
+}

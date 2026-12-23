@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/chamfer-past-short-side-0.70.0.sc` | SolidCraft | made for the test, not from anyone's model: an eight-sided block with one upright edge chamfered wider than the short side next to it, saved with SolidCraft 0.70.0 | MIT OR Apache-2.0 |

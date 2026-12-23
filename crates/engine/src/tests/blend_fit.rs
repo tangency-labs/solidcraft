@@ -2203,6 +2203,25 @@ fn strip_blends_saved_wrong_and_refused_now_are_kept_and_say_so() {
     }
 }
 
+/// A design saved by the 0.70.0 release (#37509): an eight-sided block, 12 high, one upright edge
+/// between a side of 20.141 and one of 1.423 chamfered 2. The flat lies through the points 2 from
+/// the edge along its two sides, the short one extended; 0.70.0 put it elsewhere and took 5.119
+/// too much. The design opens as saved, the rebuild says it came out differently and keeps it,
+/// and Undo gives the right flat, its volume the outline clipped by that line, times 12.
+#[test]
+fn a_chamfer_past_a_short_side_saved_by_0_70_0_says_it_came_out_differently() {
+    let (saved, want) = (4658.998470884748, 4664.1176588380495);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-past-short-side-0.70.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "shown as saved at first: {}", volume(&mut opened));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!((volume(&mut opened) - want).abs() < 1e-6, "rebuilt: {} vs {want}", volume(&mut opened));
+}
+
 /// A strip's end edge picked besides its two sides (#36478: a 20 cube's upright edge chamfered 1,
 /// rounds of 1.722, which the strip is too narrow for). Taking the strip out takes its end edge
 /// with it, and the corner's round alone (8000 - 20 (1 - pi/4) 1.722^2 = 7987.273) left that pick

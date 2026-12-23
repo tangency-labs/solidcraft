@@ -9174,9 +9174,9 @@ fn blend_running_out(
     which: RunOutPlan,
 ) -> Result<Option<Vec<usize>>> {
     use solidcore::blend::run_out::{
-        plan, plan_chamfer_cut, plan_past_narrow_ends, plan_past_narrow_side,
-        plan_past_overlapping_strips, plan_past_swallowed_chain, plan_past_swallowed_strip,
-        plan_past_swallowed_strips, RunOutKind,
+        plan, plan_chamfer_cut, plan_chamfer_past_side, plan_past_narrow_ends,
+        plan_past_narrow_side, plan_past_overlapping_strips, plan_past_swallowed_chain,
+        plan_past_swallowed_strip, plan_past_swallowed_strips, RunOutKind,
     };
     let kind = match kind {
         Blend::Chamfer => RunOutKind::Chamfer,
@@ -9205,7 +9205,10 @@ fn blend_running_out(
             }
         }
         let planned = match which {
-            RunOutPlan::PastNarrowEnds => plan_past_narrow_ends(k, b, &picked, kind, each)?,
+            RunOutPlan::PastNarrowEnds => match plan_past_narrow_ends(k, b, &picked, kind, each)? {
+                None if kind == RunOutKind::Chamfer => plan_chamfer_past_side(k, b, &picked, each)?,
+                planned => planned,
+            },
             // bands that overlap on a strip are the strip plans' to hold to what they take
             RunOutPlan::PastSwallowedEdges => plan_past_swallowed_chain(k, b, &picked, kind, each)?,
             RunOutPlan::PastOverlappingStrips => {
@@ -9661,7 +9664,8 @@ fn strips_then_the_rest(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RunOutPlan {
     /// Before the executives: edges ending on a flat face narrower than the band that turns
-    /// into a curved one ([`solidcore::blend::run_out::plan_past_narrow_ends`]).
+    /// into a curved one ([`solidcore::blend::run_out::plan_past_narrow_ends`]), or chamfers wider
+    /// than a face beside their edge ([`solidcore::blend::run_out::plan_chamfer_past_side`]).
     PastNarrowEnds,
     /// Before the executives: a convex chain whose mitred bands swallow one of its edges
     /// ([`solidcore::blend::run_out::plan_past_swallowed_chain`]).
