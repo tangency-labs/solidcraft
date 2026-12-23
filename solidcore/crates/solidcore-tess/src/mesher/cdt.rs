@@ -206,8 +206,8 @@ pub(crate) struct Meshed {
 /// [`triangulate`]): constrained Delaunay of the boundary with the lattice `seeds`, refined where
 /// a triangle sags off the surface, has a side longer than [`LONG`] times the side asked at its
 /// middle (`sag.h`, or less where `size_at` asks for less) or turns more than the facet angle,
-/// adding at most `budget` points. Constraint edges are never split, so the boundary stays the
-/// shared edge nodes; the triangles are shaped after, in 3D ([`super::shape`]). `None` when a loop
+/// adding at most `budget` points (`None`: not refined here, the seeds as they are). Constraint
+/// edges are never split, so the boundary stays the shared edge nodes; the triangles are shaped after, in 3D ([`super::shape`]). `None` when a loop
 /// cannot be kept as constraints. Nothing is filled leniently.
 pub(crate) fn mesh(
     boundary: &[[f64; 2]],
@@ -215,7 +215,7 @@ pub(crate) fn mesh(
     seeds: &[[f64; 2]],
     sag: &Sag,
     size_at: Option<SizeAt<'_>>,
-    budget: usize,
+    budget: Option<usize>,
 ) -> Option<Meshed> {
     if boundary.iter().flatten().any(|x| !x.is_finite()) {
         return None;
@@ -243,7 +243,7 @@ pub(crate) fn mesh(
         }
     }
     let constraints = cdt.num_constraints();
-    let (_, settled) = refine_sag(&mut cdt, sag, size_at, budget, &from, &slits);
+    let settled = budget.is_none_or(|most| refine_sag(&mut cdt, sag, size_at, most, &from, &slits).1);
     // A split constraint would put a point on the boundary the neighbour does not have.
     if cdt.num_constraints() != constraints {
         return None;
@@ -1389,11 +1389,18 @@ fn refine_sag(
     // shared interior edge is evaluated once across both adjacent triangles and across rounds.
     let mut edge_split: crate::hash::BitsMap<(usize, usize), bool> =
         crate::hash::BitsMap::default();
-    // The widest turn between two corner normals.
-    let spread = |n: [Option<Vec3>; 3]| match n {
+    // The widest turn between two corner normals, over the sides that are not the boundary's
+    // (`boundary`, per side a–b, b–c, c–a). The turn along a boundary side is the edge's own
+    // sampling's to keep (a crowded face's edges are sampled at a coarser angle on purpose):
+    // no point inside the face changes it, so a triangle on a boundary side that turns past the
+    // facet angle was split again and again toward that side, up to the face's whole budget,
+    // leaving slivers standing across it (a ball screw's crest, 20 000 points; #33085).
+    let spread = |n: [Option<Vec3>; 3], boundary: [bool; 3]| match n {
         [Some(a), Some(b), Some(c)] => [(a, b), (b, c), (c, a)]
             .iter()
-            .map(|(x, y)| det::acos(x.dot(*y).clamp(-1.0, 1.0)))
+            .zip(boundary)
+            .filter(|(_, on)| !on)
+            .map(|((x, y), _)| det::acos(x.dot(*y).clamp(-1.0, 1.0)))
             .fold(0.0, f64::max),
         _ => 0.0,
     };
@@ -1461,7 +1468,7 @@ fn refine_sag(
                 || folds
                 || sag
                     .turn
-                    .is_some_and(|t| t.exceeds(spread([na, nb, nd]), middle))
+                    .is_some_and(|t| t.exceeds(spread([na, nb, nd], face.adjacent_edges().map(|e| e.is_constraint_edge())), middle))
             {
                 // A triangle's centroid is inside it, but for a sliver whose corners lie on one line
                 // to rounding: an ear on consecutive boundary nodes of a nearly straight stretch. Its
