@@ -30061,17 +30061,22 @@ fn setback_corners(body: &Body, f: &Feature, picks: &[(usize, Vec3)]) -> Vec<Opt
         .iter()
         .map(|c| {
             let v = c.vertex.0;
-            let met: Vec<[Vec3; 2]> = now
+            let met: Vec<&(usize, [Vec3; 2])> = now
                 .iter()
                 .filter(|(i, _)| {
                     let (Some(p), Some(r)) = (edges.get(*i), f.edge_refs.get(*i)) else { return false };
                     r.dir.len() > 0.5 && cad_geom::vec_geom::line_point_distance(p.0, r.dir, v) <= (r.min.dist(r.max) * 2e-3).max(1e-3)
                 })
-                .map(|(_, ends)| *ends)
                 .collect();
-            let reaching = |at: Vec3| met.iter().filter(|e| e.iter().any(|x| x.dist(at) <= tight)).count();
+            // How many of the saved picks reach `at`. One pick can be several pieces of an edge
+            // now, and where two of those meet is no corner.
+            let reaching = |at: Vec3| {
+                let on: std::collections::BTreeSet<usize> =
+                    met.iter().filter(|(_, ends)| ends.iter().any(|x| x.dist(at) <= tight)).map(|(i, _)| *i).collect();
+                on.len()
+            };
             met.iter()
-                .flatten()
+                .flat_map(|(_, ends)| ends)
                 .map(|&at| (reaching(at), at))
                 .filter(|(n, _)| *n >= 2)
                 .min_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.dist(v).total_cmp(&b.1.dist(v))))
