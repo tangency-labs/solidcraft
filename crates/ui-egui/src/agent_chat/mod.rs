@@ -341,6 +341,8 @@ pub enum Item {
         options: Vec<PermissionOption>,
         answer: Option<String>,
         plan: Option<String>,
+        /// The tool call it asks about, when the backend names one.
+        call: Option<String>,
     },
     /// A request of the agent's that SolidCraft holds for the user (files, replacing the design,
     /// or any change while the mode is "ask"); `tool`: what "Always allow" remembers.
@@ -1275,27 +1277,100 @@ impl AgentChat {
         self.prepare_stop_backend().and_then(|mut b| b.shutdown_async())
     }
 
-    /// Answer the agent's own permission question at `index` (`None`: cancelled).
-    pub fn answer(&mut self, index: usize, option: Option<&str>) {
-        let Some(Item::Permission { key, options, answer, plan, .. }) = self.items.get_mut(index) else { return };
-        if answer.is_some() {
+    /// Exclude an approval/permission wait from the targeted tool call's start time, or mark it
+    /// declined so it records no run duration. When `call` is `None` (or empty), fall back to the
+    /// latest open tool call (approximate if multiple calls overlap).
+    fn adjust_tool_for_approval(&mut self, call: Option<&str>, since: f64, allow: bool) {
+        let call = call.filter(|id| !id.is_empty());
+        let is_open = |status: &Option<ToolStatus>| !matches!(status, Some(ToolStatus::Completed | ToolStatus::Failed));
+        let idx = match call {
+            Some(target) => self.items.iter().rposition(|item| matches!(item, Item::Tool { id, status, .. } if id == target && is_open(status))),
+            None => self.items.iter().rposition(|item| matches!(item, Item::Tool { status, .. } if is_open(status))),
+        };
+        let Some(idx) = idx else {
+            return;
+        };
+        if self.times.len() != self.items.len() {
             return;
         }
-        let chosen = option.and_then(|o| options.iter().find(|x| x.id == o));
-        let label = chosen.map_or_else(|| tr!("ui.agent_chat_cancel").to_string(), |o| o.name.clone());
-        *answer = Some(label);
-        let key = *key;
+        let Some(stamp) = self.times.get_mut(idx) else { return };
+        if !allow {
+            stamp.declined = true;
+            stamp.elapsed = None;
+        } else {
+            stamp.allowed = true;
+            if stamp.known() && since.is_finite() && since > 0.0 {
+                let now = crate::now_ms();
+                let wait = (now - since).max(0.0);
+                stamp.at = (stamp.at + wait).min(now);
+            }
+        }
+    }
+
+    /// Mark open tool calls waiting on unanswered permissions or held approvals as declined.
+    fn decline_waiting_tools(&mut self) {
+        let permission_calls: Vec<Option<String>> = self
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Permission { answer: None, plan: None, call, .. } => Some(call.clone()),
+                _ => None,
+            })
+            .collect();
+        let has_held = !self.held.is_empty();
+        for call in permission_calls {
+            self.adjust_tool_for_approval(call.as_deref(), 0.0, false);
+        }
+        if has_held {
+            self.adjust_tool_for_approval(None, 0.0, false);
+        }
+    }
+
+    /// True if another tool call in the current turn was `InProgress` during `[from, now]`.
+    fn other_call_running_during(&self, idx: usize, from: f64, now: f64) -> bool {
+        let turn_start = self.items.iter().rposition(|i| matches!(i, Item::User { .. })).map_or(0, |i| i + 1);
+        (turn_start..self.items.len()).any(|other_idx| {
+            if other_idx == idx {
+                return false;
+            }
+            let Item::Tool { status, .. } = &self.items[other_idx] else {
+                return false;
+            };
+            if *status == Some(ToolStatus::InProgress) {
+                return true;
+            }
+            matches!(status, Some(ToolStatus::Completed | ToolStatus::Failed))
+                && self.times.get(other_idx).is_some_and(|s| s.in_progress && s.known() && s.at <= now && s.elapsed.is_some_and(|e| s.at + e > from))
+        })
+    }
+
+    /// Answer the agent's own permission question at `index` (`None`: cancelled).
+    pub fn answer(&mut self, index: usize, option: Option<&str>) {
+        let (key, chosen_kind, is_plan, call) = {
+            let Some(Item::Permission { key, options, answer, plan, call, .. }) = self.items.get_mut(index) else { return };
+            if answer.is_some() {
+                return;
+            }
+            let chosen = option.and_then(|o| options.iter().find(|x| x.id == o));
+            let label = chosen.map_or_else(|| tr!("ui.agent_chat_cancel").to_string(), |o| o.name.clone());
+            *answer = Some(label);
+            (*key, chosen.map(|o| o.kind.clone()), plan.is_some(), call.clone())
+        };
+        if !is_plan && let Some(since) = self.times.get(index).filter(|s| s.known()).map(|s| s.at) {
+            let allow = chosen_kind.as_deref().is_some_and(|k| k.starts_with("allow"));
+            self.adjust_tool_for_approval(call.as_deref(), since, allow);
+        }
         // A plan approved with its "allow once" answer, the one that promises the user approves
         // each change: SolidCraft asks before each from now on ([`ManualEdits`]). Another yes
         // (auto-accept, auto mode) leaves it to the permission setting again.
         // Only the plan of the message in progress: a card left from an earlier message can't
         // approve the next plan.
-        if plan.is_some()
+        if is_plan
             && self.turn.is_some()
-            && let Some(chosen) = chosen
-            && chosen.kind.starts_with("allow")
+            && let Some(kind) = chosen_kind.as_deref()
+            && kind.starts_with("allow")
         {
-            self.manual_edits = (chosen.kind == "allow_once").then(|| ManualEdits { from: self.mode.clone(), to: None });
+            self.manual_edits = (kind == "allow_once").then(|| ManualEdits { from: self.mode.clone(), to: None });
             self.plan_approved = true;
         }
         if let Some(b) = self.backend.as_mut() {
@@ -1396,31 +1471,79 @@ impl AgentChat {
                     self.push(Item::Agent { thought, text });
                 }
             }
-            Event::Tool { id, title, kind, status, input, output } => {
+            Event::Tool { id, title, kind, status, input, output, elapsed_ms } => {
                 if let Some(turn) = self.turn.as_mut() {
                     turn.tool_called = true;
                 }
                 // Arguments too large to show or read are left with the agent.
                 let input = input.filter(|v| serde_json::to_string(v).is_ok_and(|s| s.len() <= MAX_TOOL_INPUT));
-                let existing = self.items.iter_mut().rev().find(|i| matches!(i, Item::Tool { id: x, .. } if *x == id));
-                if let Some(Item::Tool { title: t, kind: k, status: s, input: i, output: o, .. }) = existing {
-                    if let Some(v) = title {
-                        *t = v;
-                    }
-                    if let Some(v) = kind {
-                        *k = v;
-                    }
-                    if status.is_some() {
-                        *s = status;
-                    }
-                    if input.is_some() {
-                        *i = input;
-                    }
-                    if output.is_some() {
-                        *o = output;
+                let existing = self.items.iter().rposition(|i| matches!(i, Item::Tool { id: x, .. } if *x == id));
+                if let Some(idx) = existing
+                    && self.items.get(idx).is_some()
+                {
+                    let prev_status = if let Some(Item::Tool { title: t, kind: k, status: s, input: i, output: o, .. }) = self.items.get_mut(idx) {
+                        let prev = *s;
+                        if let Some(v) = title {
+                            *t = v;
+                        }
+                        if let Some(v) = kind {
+                            *k = v;
+                        }
+                        if status.is_some() {
+                            *s = status;
+                        }
+                        if input.is_some() {
+                            *i = input;
+                        }
+                        if output.is_some() {
+                            *o = output;
+                        }
+                        prev
+                    } else {
+                        None
+                    };
+                    if self.times.len() == self.items.len()
+                        && let Some(stamp_copy) = self.times.get(idx).copied()
+                    {
+                        if status == Some(ToolStatus::InProgress) && prev_status != Some(ToolStatus::InProgress) {
+                            let now = crate::now_ms();
+                            // Backdate start by heartbeat `elapsedTimeSeconds`, clamped so it never predates card arrival or approval.
+                            let start = if stamp_copy.known() {
+                                elapsed_ms.filter(|ms| ms.is_finite() && *ms > 0.0).map_or(now, |ms| (now - ms).max(stamp_copy.at))
+                            } else {
+                                now
+                            };
+                            if let Some(stamp) = self.times.get_mut(idx) {
+                                stamp.at = start;
+                                stamp.elapsed = None;
+                                stamp.declined = false;
+                                stamp.allowed = false;
+                                stamp.in_progress = true;
+                            }
+                        } else if matches!(status, Some(ToolStatus::Completed | ToolStatus::Failed))
+                            && !matches!(prev_status, Some(ToolStatus::Completed | ToolStatus::Failed))
+                            // A call declined while it waited never ran: its wait is no run time.
+                            && ((status, prev_status) != (Some(ToolStatus::Failed), Some(ToolStatus::Pending)) || stamp_copy.allowed)
+                            && !stamp_copy.declined
+                            && stamp_copy.known()
+                        {
+                            let now = crate::now_ms();
+                            // When a call skips `in_progress` without approval, keep arrival-to-done only if no sibling call in the turn ran meanwhile.
+                            let blocked_by_peer = prev_status == Some(ToolStatus::Pending)
+                                && status == Some(ToolStatus::Completed)
+                                && !stamp_copy.allowed
+                                && self.other_call_running_during(idx, stamp_copy.at, now);
+                            if !blocked_by_peer && let Some(stamp) = self.times.get_mut(idx) {
+                                stamp.elapsed = Some((now - stamp.at).max(0.0));
+                            }
+                        }
                     }
                 } else {
+                    let started_running = status == Some(ToolStatus::InProgress);
                     self.push(Item::Tool { id, title: title.unwrap_or_default(), kind: kind.unwrap_or_default(), status, input, output });
+                    if started_running && let Some(stamp) = self.times.last_mut() {
+                        stamp.in_progress = true;
+                    }
                 }
             }
             Event::Plan(entries) => {
@@ -1441,8 +1564,8 @@ impl AgentChat {
                     self.push(Item::Plan(entries));
                 }
             }
-            Event::Permission { key, title, kind, options, reads, writes, plan, claude_tool } => {
-                return Some(Outcome::Permission(Question { key, title, kind, options, reads, writes, plan, claude_tool }));
+            Event::Permission { key, title, kind, options, reads, writes, plan, call, claude_tool } => {
+                return Some(Outcome::Permission(Question { key, title, kind, options, reads, writes, plan, call, claude_tool }));
             }
             Event::Unasked { tool } => return Some(Outcome::Unasked { tool }),
             Event::Modes { current, available } => {
@@ -1591,11 +1714,24 @@ impl AgentChat {
                 self.state = Some(if matches!(self.state(), State::Starting | State::Failed) { State::Failed } else { State::Exited });
                 self.queued = None;
                 self.steering = false;
-                for item in &mut self.items {
+                self.decline_waiting_tools();
+                let now = crate::now_ms();
+                let aligned = self.times.len() == self.items.len();
+                for (idx, item) in self.items.iter_mut().enumerate() {
                     if let Item::Tool { status, .. } = item
                         && !matches!(status, Some(ToolStatus::Completed | ToolStatus::Failed))
                     {
+                        let prev = *status;
                         *status = Some(ToolStatus::Failed);
+                        if aligned
+                            && let Some(stamp) = self.times.get_mut(idx)
+                            && (prev == Some(ToolStatus::InProgress) || (prev == Some(ToolStatus::Pending) && stamp.allowed))
+                            && !stamp.declined
+                            && stamp.known()
+                            && stamp.elapsed.is_none()
+                        {
+                            stamp.elapsed = Some((now - stamp.at).max(0.0));
+                        }
                     }
                 }
                 let last: Vec<String> = tail.into_iter().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect();
@@ -1629,6 +1765,8 @@ struct Question {
     reads: Option<std::path::PathBuf>,
     writes: Option<std::path::PathBuf>,
     plan: Option<String>,
+    /// The tool call it asks about, when the backend names one.
+    call: Option<String>,
     /// Which of Claude Code's own tools it is about, when its adapter says ([`acp::ClaudeCalls`]).
     claude_tool: Option<String>,
 }
@@ -3716,6 +3854,7 @@ fn decline_all(app: &mut SolveApp, why: &str) {
 }
 
 fn decline_all_on(chat: &mut AgentChat, why: &str) {
+    chat.decline_waiting_tools();
     let held = std::mem::take(&mut chat.held);
     for h in held {
         for item in &mut chat.items {
@@ -3807,7 +3946,7 @@ fn in_allowed_folders(path: &std::path::Path, allowed: &[String]) -> bool {
 }
 
 fn on_permission_on(chat: &mut AgentChat, question: Question, preferences: &crate::prefs::Prefs, policy: &crate::policy::Policy, claude: bool) {
-    let Question { key, title, kind, options, reads, writes, plan, claude_tool } = question;
+    let Question { key, title, kind, options, reads, writes, plan, call, claude_tool } = question;
     let agent = chat.running_id.clone();
     let locked = policy.locks("ai_permissions");
     let attached = reads.as_deref().is_some_and(|path| chat.attached_by_path(path));
@@ -3873,7 +4012,7 @@ fn on_permission_on(chat: &mut AgentChat, question: Question, preferences: &crat
             // Nothing for the user to do, so nothing in the chat; the log keeps it.
             log::debug!("agent chat: auto-allowed {title} ({why})");
         }
-        _ => chat.push(Item::Permission { key, title, options, answer: None, plan }),
+        _ => chat.push(Item::Permission { key, title, options, answer: None, plan, call }),
     }
 }
 
@@ -3984,6 +4123,7 @@ fn approve_with_on(chat: &mut AgentChat, out_held: &mut std::collections::VecDeq
             *answer = Some(allow);
         }
     }
+    chat.adjust_tool_for_approval(None, h.since, allow);
     if allow {
         out_held.push_back(h.req);
     } else {

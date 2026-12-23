@@ -204,6 +204,34 @@ pub(crate) fn lit_alike_around(h: &Harness, at: egui::Pos2, skip: impl Fn(egui::
 thread_local! {
     /// How far [`skip_wall_clock`] moved this test's wall clock on.
     static WALL_CLOCK_SKIPPED_MS: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+    /// Frozen base wall clock (in ms since the epoch) for this test's thread when set.
+    static WALL_CLOCK_FROZEN_MS: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Restores this thread's wall clock state when dropped.
+pub(crate) struct FrozenWallClock {
+    prev_frozen: Option<f64>,
+    prev_skipped: f64,
+}
+
+impl Drop for FrozenWallClock {
+    fn drop(&mut self) {
+        WALL_CLOCK_FROZEN_MS.with(|f| f.set(self.prev_frozen));
+        WALL_CLOCK_SKIPPED_MS.with(|s| s.set(self.prev_skipped));
+    }
+}
+
+/// Freeze [`crate::now_ms`] on this test's thread at `base_ms` and reset the skipped offset so
+/// later [`skip_wall_clock`] calls advance deterministically without reading the OS clock.
+pub(crate) fn freeze_wall_clock(base_ms: f64) -> FrozenWallClock {
+    let prev_frozen = WALL_CLOCK_FROZEN_MS.with(|f| f.replace(Some(base_ms)));
+    let prev_skipped = WALL_CLOCK_SKIPPED_MS.with(|s| s.replace(0.0));
+    FrozenWallClock { prev_frozen, prev_skipped }
+}
+
+/// The frozen wall clock base for this test's thread, if [`freeze_wall_clock`] is held.
+pub(crate) fn frozen_wall_clock_ms() -> Option<f64> {
+    WALL_CLOCK_FROZEN_MS.with(std::cell::Cell::get)
 }
 
 /// Move the wall clock ([`crate::now_ms`]) on by `ms` for this test's thread, as a machine so

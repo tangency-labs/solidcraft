@@ -265,9 +265,9 @@ impl AcpBackend {
                 }
             }
             Incoming::Text { thought, text } => out.push(Event::Text { thought, text }),
-            Incoming::Tool { id, title, kind, status, input, output, claude_tool } => {
+            Incoming::Tool { id, title, kind, status, input, output, claude_tool, elapsed_ms } => {
                 let unasked = self.calls.update(&id, claude_tool.as_deref(), status);
-                out.push(Event::Tool { id, title, kind, status, input, output });
+                out.push(Event::Tool { id, title, kind, status, input, output, elapsed_ms });
                 if let Some(tool) = unasked {
                     out.push(Event::Unasked { tool });
                 }
@@ -281,10 +281,11 @@ impl AcpBackend {
             }
             Incoming::Plan { .. } => {}
             Incoming::Permission { rpc, title, kind, options, reads, writes, plan, call, claude_tool } => {
+                let call = call.filter(|id| !id.is_empty());
                 let claude_tool = self.calls.question(call.as_deref(), claude_tool.as_deref());
                 self.next_key += 1;
                 self.permissions.insert(self.next_key, rpc);
-                out.push(Event::Permission { key: self.next_key, title, kind, options, reads, writes, plan, claude_tool });
+                out.push(Event::Permission { key: self.next_key, title, kind, options, reads, writes, plan, call, claude_tool });
             }
             Incoming::AuthStatus(s) => out.push(Event::AuthStatus(s)),
             Incoming::ModeChanged(m) if !self.modern_config => out.push(Event::Modes { current: m, available: Vec::new() }),
@@ -936,5 +937,45 @@ done
         assert_eq!(prompts[2], format!("{}\n\nthird", acp::instructions_update_note("Use M4 bolts.")));
         assert_eq!(prompts[3], "fourth");
         assert_eq!(prompts[4], format!("{}\n\nfifth", acp::instructions_update_note("")));
+    }
+
+    #[test]
+    fn permission_event_carries_non_empty_tool_call_id() {
+        let mut backend = ready_backend().unwrap();
+        let mut events = Vec::new();
+        let perm = |id: u64, tool_call: Value| {
+            let msg = json!({"jsonrpc": "2.0", "id": id, "method": "session/request_permission", "params": {
+                "sessionId": "s1",
+                "toolCall": tool_call,
+                "options": [],
+            }});
+            acp::parse(&msg.to_string()).unwrap()
+        };
+        backend.handle(perm(1, json!({"toolCallId": "t1", "title": "Read"})), &mut events);
+        backend.handle(perm(2, json!({"toolCallId": "", "title": "Read"})), &mut events);
+        backend.handle(perm(3, json!({"title": "Read"})), &mut events);
+        backend.handle(
+            Incoming::Permission {
+                rpc: json!(4),
+                title: "Read".into(),
+                kind: None,
+                options: Vec::new(),
+                reads: None,
+                writes: None,
+                plan: None,
+                call: Some(String::new()),
+                claude_tool: None,
+            },
+            &mut events,
+        );
+        let calls: Vec<Option<String>> = events
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::Permission { call, .. } => Some(call),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls, vec![Some("t1".into()), None, None, None]);
+        backend.shutdown(true);
     }
 }

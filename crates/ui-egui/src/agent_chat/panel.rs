@@ -2872,6 +2872,21 @@ fn time_label(ui: &mut egui::Ui, n: usize, stamp: &times::Stamp, now: f64) {
     crate::scenario::publish_rect(&format!("agent_chat:time:{n}"), r.rect);
 }
 
+/// How long a finished tool call ran beside its relative age ("3 s · 2 min ago"); its exact time on hover.
+#[cfg(not(target_arch = "wasm32"))]
+fn duration_label(ui: &mut egui::Ui, n: usize, stamp: &times::Stamp, duration: String, now: f64) {
+    let t = Tokens::get();
+    let label = match times::ago(stamp, now) {
+        Some(ago) => format!("{duration} · {ago}"),
+        None => duration,
+    };
+    let mut r = ui.add(egui::Label::new(RichText::new(label).size(t.font_small).color(t.text_dim)).selectable(false));
+    if let Some(exact) = times::exact(stamp) {
+        r = r.backing_on_hover_text(exact);
+    }
+    crate::scenario::publish_rect(&format!("agent_chat:time:{n}"), r.rect);
+}
+
 /// After the last item of an answer: how long it took ("Answered in 23 min").
 #[cfg(not(target_arch = "wasm32"))]
 fn took_line(ui: &mut egui::Ui, stamp: &times::Stamp) {
@@ -4143,7 +4158,11 @@ fn tool_card(ui: &mut egui::Ui, n: usize, call: &ToolCall) {
                     ui.label(RichText::new(call.kind).size(t.font_small).color(t.text_dim));
                 }
                 if running.is_none() {
-                    time_label(ui, n, &call.stamp, call.now);
+                    if let Some(duration) = times::duration(&call.stamp) {
+                        duration_label(ui, n, &call.stamp, duration, call.now);
+                    } else {
+                        time_label(ui, n, &call.stamp, call.now);
+                    }
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     let (label, monospace) = tool_label(call.title, call.summary);
@@ -4653,6 +4672,7 @@ mod tests {
                 title: "Run solid.fillet".into(),
                 answer: None,
                 plan: None,
+                call: None,
                 options: vec![
                     PermissionOption { id: "reject".into(), name: "Deny".into(), kind: "reject_once".into() },
                     PermissionOption { id: "remember".into(), name: "Always allow".into(), kind: "allow_always".into() },
@@ -4691,6 +4711,7 @@ mod tests {
                 title: "Ready to code?".into(),
                 answer: None,
                 plan: Some("# Plan: a block with a hole\n\n1. `solid.box` 40 x 20 x 10 mm, named Block.\n2. A 5 mm hole through its centre.".into()),
+                call: None,
                 options: vec![
                     PermissionOption { id: "exit-plan-default".into(), name: "Yes, manually approve edits".into(), kind: "allow_once".into() },
                     PermissionOption { id: "reject".into(), name: "No, keep planning".into(), kind: "reject_once".into() },

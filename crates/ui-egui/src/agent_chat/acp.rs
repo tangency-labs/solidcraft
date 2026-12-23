@@ -818,6 +818,8 @@ pub enum Incoming {
         /// Which of Claude Code's own tools it is (`_meta.claudeCode.toolName`), when the Claude
         /// adapter says.
         claude_tool: Option<String>,
+        /// Elapsed run time reported by a heartbeat (`_meta.claudeCode.toolResponse.elapsedTimeSeconds`), in ms.
+        elapsed_ms: Option<f64>,
     },
     /// The agent's plan: each entry with its status.
     Plan {
@@ -938,7 +940,7 @@ pub fn parse(line: &str) -> Option<Incoming> {
                 .unwrap_or_default();
             let reads = call.and_then(read_path);
             let text = |pointer: &str| call.and_then(|c| c.pointer(pointer)).and_then(Value::as_str).map(str::to_string);
-            let (claude_tool, call_id) = (text("/_meta/claudeCode/toolName"), text("/toolCallId"));
+            let (claude_tool, call_id) = (text("/_meta/claudeCode/toolName"), text("/toolCallId").filter(|id| !id.is_empty()));
             let writes = call.and_then(write_path);
             let plan = call.and_then(plan_text);
             Some(Incoming::Permission { rpc: id.clone(), title, kind, options, reads, writes, plan, call: call_id, claude_tool })
@@ -969,6 +971,11 @@ fn update(u: &Value, session: &str) -> Incoming {
                 input: u.get("rawInput").filter(|v| v.is_object()).cloned(),
                 output: tool_output(u),
                 claude_tool: u.pointer("/_meta/claudeCode/toolName").and_then(Value::as_str).map(str::to_string),
+                elapsed_ms: u
+                    .pointer("/_meta/claudeCode/toolResponse/elapsedTimeSeconds")
+                    .and_then(Value::as_f64)
+                    .filter(|s| s.is_finite() && *s > 0.0)
+                    .map(|s| s * 1000.0),
             },
             None => Incoming::Ignored,
         },
@@ -1541,6 +1548,7 @@ mod tests {
                 input: None,
                 output: Some("ok".into()),
                 claude_tool: None,
+                elapsed_ms: None,
             })
         );
         let perm = r#"{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"t1","title":"batch"},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"reject","name":"Reject","kind":"reject_once"}]}}"#;
@@ -1558,6 +1566,26 @@ mod tests {
         assert_eq!(parse(mode), Some(Incoming::ModeChanged("plan".into())));
         let new = json!({"sessionId": "s", "modes": {"currentModeId": "default", "availableModes": [{"id": "default", "name": "Default"}, {"id": "acceptEdits", "name": "Accept Edits"}]}});
         assert_eq!(modes(&new), Some(("default".into(), vec![("default".into(), "Default".into()), ("acceptEdits".into(), "Accept Edits".into())])));
+    }
+
+    #[test]
+    fn heartbeat_elapsed_time_seconds_is_parsed_into_ms_when_finite_and_positive() {
+        let u = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "t1",
+            "status": "in_progress",
+            "_meta": {"claudeCode": {"toolResponse": {"elapsedTimeSeconds": 12.5}}}
+        });
+        assert!(matches!(update(&u, "s"), Incoming::Tool { elapsed_ms: Some(ms), .. } if (ms - 12_500.0).abs() < 1e-6));
+        for bad in [json!(0), json!(-3.0), json!("12"), json!(null)] {
+            let u = json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "t1",
+                "status": "in_progress",
+                "_meta": {"claudeCode": {"toolResponse": {"elapsedTimeSeconds": bad}}}
+            });
+            assert!(matches!(update(&u, "s"), Incoming::Tool { elapsed_ms: None, .. }));
+        }
     }
 
     #[test]

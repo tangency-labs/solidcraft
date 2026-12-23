@@ -7889,6 +7889,10 @@ pub fn friendly_error(id: &str, e: &str) -> String {
 }
 
 pub fn now_ms() -> f64 {
+    #[cfg(test)]
+    if let Some(base) = test_support::frozen_wall_clock_ms() {
+        return base + test_support::wall_clock_skipped_ms();
+    }
     use web_time::{SystemTime, UNIX_EPOCH};
     let ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0);
     #[cfg(test)]
