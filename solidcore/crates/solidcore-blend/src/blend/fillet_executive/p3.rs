@@ -790,6 +790,12 @@ pub struct FilletExecutive<O> {
     /// intersected (the caller's to build: the session reads it with
     /// [`super::session::FilletSession::polygons_taken_at_their_limit`]).
     pub polygons_at_their_limit: bool,
+    /// Not the fork's: set where the blends take some polygon face nearly whole, within the
+    /// fit margin of its limit but past the tolerance under it, and none past it: the face is
+    /// kept, a strip narrower than the margin, which the traced build may fail to make. The
+    /// caller then builds each blend alone and intersects the bodies, keeping that strip
+    /// ([`super::session::FilletSession::polygons_near_their_limit`]).
+    pub polygons_near_their_limit: bool,
 }
 
 /// Not the fork's (#29989): a held-back refusal of a rail below the solvers' resolution
@@ -3913,17 +3919,25 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         let sized = access.creation_polygons_taken_whole(k, &solvers)?;
         let mut taken = false;
         // every face taken is taken at its limit: its least ball within the tolerance of the
-        // bound either way, one coincidence (the face a point or a segment), not past it
+        // bound either way, one coincidence (the face a point or a segment), not past it. The
+        // bound is the deepest point of a linear programme over the face's edges, a few hundred
+        // roundings of its size off (10.00000000000019 for a 20 wide face's 10): that much
+        // more is still the tolerance, so a ball the tolerance under the bound is at it
         let mut at_limit = true;
+        let mut near = false;
         for &(best, solver, least) in &sized {
             if let Some(fit) = access.creation_solver_fit(solver)? {
-                if best - least <= fit.tolerance {
+                let within = fit.tolerance + crate::nurbs::math::gamma(1024) * best.abs();
+                if best - least <= within {
                     taken = true;
-                    at_limit = at_limit && least - best <= fit.tolerance;
+                    at_limit = at_limit && least - best <= within;
+                } else if best - least <= fit.fit_margin {
+                    near = true;
                 }
             }
         }
         if !taken {
+            self.polygons_near_their_limit = near;
             return Ok(());
         }
         self.polygons_at_their_limit = at_limit;
