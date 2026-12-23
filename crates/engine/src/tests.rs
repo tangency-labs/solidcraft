@@ -2298,6 +2298,7 @@ mod narrow_bevelled_end_chamfer_saved;
 mod native_cad_import;
 mod nudge_slivers;
 mod offset_blunt_rounds_saved;
+mod offset_flanged_plate;
 mod offset_two_bosses_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
