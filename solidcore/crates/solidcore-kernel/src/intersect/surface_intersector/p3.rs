@@ -5468,14 +5468,9 @@ mod tests {
                 .to_vec();
             let mut si = intersector(&k, &a, &b);
             let mut out = TsectCurves::default();
-            si.find_boundary_start_points_under(
-                &k,
-                &mut caches,
-                [boundary; 2],
-                &all,
-                &mut out,
-                None,
-            )
+            read_caches(&mut caches, |caches| {
+                si.find_boundary_start_points_under(&k, caches, [boundary; 2], &all, &mut out, None)
+            })
             .expect("boundary start points");
             assert!(!si.start_points().is_empty(), "{shift}: no start found");
             for &id in si.start_points() {
