@@ -80,7 +80,7 @@ fn a_pending_move_the_joints_will_not_keep_is_said_by_the_move_and_the_capture()
     assert!(r.get("warning").is_none(), "nothing holds this one: {r}");
 
     let r = run(&mut s, "component.capture_position", json!({}));
-    assert_eq!((&r["captured"], &r["reverted"]), (&json!(2), &json!(["HoldB"])), "{r}");
+    assert_eq!((&r["captured"], &r["reverted"]), (&json!(2), &json!(["HoldB:1"])), "{r}");
     assert!(r["warning"].as_str().is_some_and(|w| w.contains("joint.edit")), "{r}");
     assert!(near(at(&s, b), shifted(from, [0.0; 3])) && near(at(&s, free), [0.0, 7.0, 0.0]), "{:?} {:?}", at(&s, b), at(&s, free));
 
@@ -92,7 +92,7 @@ fn a_pending_move_the_joints_will_not_keep_is_said_by_the_move_and_the_capture()
     // Moves given to Capture Position itself are told of in the same way.
     let given = json!({"moves": [{"occurrence": b, "translate": ["5 mm", "0", "0"]}, {"occurrence": free, "translate": ["0", "2 mm", "0"]}]});
     let r = run(&mut s, "component.capture_position", given);
-    assert_eq!(r["reverted"], json!(["HoldB"]), "{r}");
+    assert_eq!(r["reverted"], json!(["HoldB:1"]), "{r}");
     assert!(near(at(&s, free), [0.0, 10.0, 0.0]), "{:?}", at(&s, free));
 
     // Where a drag shows the part at each step is not told of.
