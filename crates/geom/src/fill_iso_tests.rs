@@ -735,7 +735,7 @@ fn a_near_break_of_the_opposite_side_moves_onto_it_without_changing_the_points()
         knots.extend(std::iter::repeat_n(x, m));
         knots.extend([1.0; 3]);
         let points = (0..3 + m).map(|i| HPoint::weighted(Vec3::new(i as f64, 0.0, 0.0), 1.0)).collect();
-        Curve { space: Space::new(2, knots).unwrap(), points }
+        super::Curve { space: Space::new(2, knots).unwrap(), points }
     };
     let (moved, map) = aligned(&curve(0.5, 2), &curve(0.50002, 2)).unwrap();
     assert_eq!(moved.space.knots(), &[0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0]);
