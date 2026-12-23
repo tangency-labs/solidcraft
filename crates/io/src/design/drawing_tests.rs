@@ -254,6 +254,25 @@ fn a_drawing_file_round_trips_through_both_forms_byte_for_byte() {
     assert_eq!((again.to_json().unwrap(), &again), (json, &d));
 }
 
+/// A design or drawing saved as plain JSON by an editor that puts a UTF-8 byte order mark in
+/// front (Windows Notepad) opens as the same file without it, and is still told apart.
+#[test]
+fn a_json_design_or_drawing_with_a_byte_order_mark_opens() {
+    let mark = b"\xEF\xBB\xBF";
+    let doc = Document::new("Plate");
+    let design = [&mark[..], write_design(&doc).unwrap().as_slice()].concat();
+    assert_eq!(read_design(&design).unwrap(), doc);
+    assert_eq!(file_kind(&design).unwrap(), FileKind::Design);
+    assert!(error(read_drawing(&design)).contains("is a SolidCraft design, not a drawing"));
+    let d = drawing();
+    let sheet = [&mark[..], d.to_json().unwrap().as_bytes()].concat();
+    assert_eq!(read_drawing(&sheet).unwrap(), d);
+    assert_eq!(file_kind(&sheet).unwrap(), FileKind::Drawing);
+    assert!(error(read_design(&sheet)).contains("is a SolidCraft drawing, not a design"));
+    // The mark alone is an empty file, not a design.
+    assert!(read_design(mark).is_err());
+}
+
 /// Each file is the kind it says: a design container's `container.json` has no `content`, a
 /// drawing's says `drawing`, and plain JSON is a drawing when its format is one.
 #[test]
@@ -281,7 +300,7 @@ fn file_kind_tells_designs_and_drawings_apart() {
 fn a_design_is_never_read_as_a_drawing_nor_a_drawing_as_a_design() {
     let d = drawing();
     for bytes in [write_drawing_container(&d).unwrap(), d.to_json().unwrap().into_bytes()] {
-        assert!(error(read_design(&bytes)).contains("is a SolidCraft drawing, not a design"));
+        assert!(error(read_design(&bytes)).contains("is a SolidCraft drawing, not a design: give it a .scdwg name"));
     }
     let doc = Document::new("Plate");
     for bytes in [write_design_container(&doc).unwrap(), write_design(&doc).unwrap()] {

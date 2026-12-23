@@ -17,6 +17,7 @@ use solidcraft_engine::{
 use solidcraft_kernel::hlr::Source;
 use solidcraft_theme::Tokens;
 
+use super::centre_mark::markable;
 use crate::{SolveApp, drawing_sheet_page::OnScreen};
 
 /// How far the pointer moves on paper, in screen points, before what is under it is looked up again
@@ -35,6 +36,7 @@ pub(super) struct Hover {
     want: Want,
     /// Whether places of a flat pattern view's flat were picked too ([`pick_with_flat`]).
     flat: bool,
+    prefer_hidden: bool,
     hit: Option<(u64, Picked)>,
 }
 
@@ -43,7 +45,7 @@ pub(super) struct Hover {
 pub(super) enum Want {
     /// The nearest.
     Nearest,
-    /// The nearest circle or arc with a centre to mark ([`Picked::marks_centre`]), or when there is
+    /// The nearest circle or arc with a centre to mark ([`markable`]), or when there is
     /// none the nearest stroke: a filleted edge draws several strokes almost on top of each other,
     /// and the nearest may be an outline.
     Centre,
@@ -189,12 +191,6 @@ impl Picked {
         }
     }
 
-    /// Whether it has a centre to mark: a circle or an arc in the model, not a line, an outline, an
-    /// ellipse or a curve round only as the view sees it ([`Picked::has_centre`]).
-    pub(super) fn marks_centre(&self, app: &SolveApp) -> bool {
-        !self.is_outline() && matches!(self.shape, Shape::Round(_)) && self.has_centre(app)
-    }
-
     pub(crate) fn is_outline(&self) -> bool {
         matches!(self.of, Of::Outline(_))
     }
@@ -220,15 +216,18 @@ impl Picked {
     /// One end of a straight edge as a corner: named by the edges of this body that meet there
     /// so a corner shared with another touching body is unambiguous (#25108), falling back to the
     /// start point if no unique edge set names an end, or to the circle's centre when the edge is
-    /// a round edge seen edge-on (#25581).
-    pub(super) fn end(&self, app: &SolveApp) -> Option<Value> {
+    /// a round edge seen edge-on (#25581). In detail view `view`, an end its region shows (#37054).
+    pub(super) fn end(&self, app: &SolveApp, view: u64) -> Option<Value> {
+        let ends = solidcraft_engine::cmd::drawing_ends_to_measure(&app.session, view, &self.body, self.index(), &self.path);
         let pick = EdgePick::Index { body: self.body.clone(), index: self.index() };
-        if let Ok(edges) = app.session.doc.edge_corner_edges(&app.session.model, &pick, &self.path) {
+        if let Ok(edges) = app.session.doc.edge_corner_edges(&app.session.model, &pick, &self.path, &ends) {
             let edges: Vec<Value> = edges.into_iter().map(|index| json!({"body": self.body, "index": index})).collect();
             return Some(json!({"edges": edges, "path": self.path}));
         }
-        if let Ok([start, _]) = app.session.doc.edge_line(&app.session.model, &pick, &self.path) {
-            return Some(json!({"point": [start.x, start.y, start.z], "path": self.path}));
+        if let Ok(line) = app.session.doc.edge_line(&app.session.model, &pick, &self.path)
+            && let Some(at) = ends.first().and_then(|&end| line.get(end))
+        {
+            return Some(json!({"point": [at.x, at.y, at.z], "path": self.path}));
         }
         app.session.doc.edge_is_round(&app.session.model, &pick, &self.path).then(|| self.centre())
     }
@@ -239,44 +238,61 @@ impl Picked {
 /// a hover reads the sheet as it shows, so moving the pointer never draws a view on the window's
 /// thread.
 pub(super) fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool) -> Result<Option<(u64, Picked)>, String> {
-    pick_want(app, sheet, point, band, draw, Want::Nearest)
+    pick_line(app, sheet, point, band, draw, false)
 }
 
 /// [`pick`], taking among the lines within `band` the one `want` says.
 pub(super) fn pick_want(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool, want: Want) -> Result<Option<(u64, Picked)>, String> {
+    if want == Want::Nearest {
+        return pick(app, sheet, point, band, draw);
+    }
     let hits = drawing_scene::lines_at(&mut app.session, sheet, point, band, draw).map_err(|error| error.to_string())?;
-    let picked = |hit: drawing_scene::LineHit| {
-        let of = match hit.source {
-            Source::Edge { edge, .. } => Of::Edge(edge),
-            Source::Silhouette { face } => Of::Outline(face),
-        };
-        (
-            hit.view,
-            Picked {
-                body: hit.body.body,
-                of,
-                path: hit.body.path,
-                shape: shape_of(&hit.path),
-                stroke: hit.path,
-                turn: hit.turn,
-                outline: None,
-                round: None,
-                ends: None,
-            },
-        )
-    };
-    let mut hits = hits.into_iter();
-    let Some(nearest) = hits.next().map(picked) else { return Ok(None) };
-    if want == Want::Nearest || nearest.1.marks_centre(app) {
+    let mut hits = hits.into_iter().map(picked);
+    let Some(nearest) = hits.next() else { return Ok(None) };
+    if markable(app, nearest.0, &nearest.1) {
         return Ok(Some(nearest));
     }
-    Ok(Some(hits.map(picked).find(|(_, p)| p.marks_centre(app)).unwrap_or(nearest)))
+    Ok(Some(hits.find(|(view, line)| markable(app, *view, line)).unwrap_or(nearest)))
+}
+
+fn pick_line(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool, prefer_hidden: bool) -> Result<Option<(u64, Picked)>, String> {
+    let line = if prefer_hidden {
+        drawing_scene::line_preferring_hidden(&mut app.session, sheet, point, band, draw)
+    } else if draw {
+        drawing_scene::line_at(&mut app.session, sheet, point, band)
+    } else {
+        drawing_scene::line_shown_at(&mut app.session, sheet, point, band)
+    };
+    Ok(line.map_err(|error| error.to_string())?.map(picked))
+}
+
+/// The view a line was found on, and the line as the drawing tools name it.
+fn picked(hit: drawing_scene::LineHit) -> (u64, Picked) {
+    let of = match hit.source {
+        Source::Edge { edge, .. } => Of::Edge(edge),
+        Source::Silhouette { face } => Of::Outline(face),
+    };
+    (
+        hit.view,
+        Picked {
+            body: hit.body.body,
+            of,
+            path: hit.body.path,
+            shape: shape_of(&hit.path),
+            stroke: hit.path,
+            turn: hit.turn,
+            outline: None,
+            round: None,
+            ends: None,
+        },
+    )
 }
 
 /// [`pick`], and on a flat pattern view, which draws no model lines, a place of its body's flat
 /// (#19754): what the Dimension tool picks. The other tools never pick a flat's place.
 pub(super) fn pick_with_flat(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool) -> Result<Option<(u64, Picked)>, String> {
-    if let Some(hit) = pick(app, sheet, point, band, draw)? {
+    let prefer_hidden = app.drawing_workspace.prefer_hidden_dimension;
+    if let Some(hit) = pick_line(app, sheet, point, band, draw, prefer_hidden)? {
         return Ok(Some(hit));
     }
     let flat = drawing_scene::flat_line_at(&mut app.session, sheet, point, band, draw).map_err(|error| error.to_string())?;
@@ -344,6 +360,7 @@ fn hovered_in(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f
     }
     let revision = app.session.revision;
     let drawn = drawing_scene::drawn_serial(&app.session);
+    let prefer_hidden = flat && app.drawing_workspace.prefer_hidden_dimension;
     let kept = app
         .drawing_workspace
         .edge_hover
@@ -357,12 +374,13 @@ fn hovered_in(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f
                 && h.revision == revision
                 && h.drawn == drawn
                 && h.flat == flat
+                && h.prefer_hidden == prefer_hidden
                 && h.hit.is_some()
                 && h.at.dist(point) * at_scale(at) <= RELAYOUT_PX
         });
     let looked_up =
         |app: &mut SolveApp| if flat { pick_with_flat(app, sheet, point, band, false) } else { pick_want(app, sheet, point, band, false, want) };
-    let hover = kept.unwrap_or_else(|| Hover { sheet, revision, drawn, at: point, want, flat, hit: looked_up(app).ok().flatten() });
+    let hover = kept.unwrap_or_else(|| Hover { sheet, revision, drawn, at: point, want, flat, prefer_hidden, hit: looked_up(app).ok().flatten() });
     let hit = hover.hit.clone();
     app.drawing_workspace.edge_hover = Some(hover);
     hit
