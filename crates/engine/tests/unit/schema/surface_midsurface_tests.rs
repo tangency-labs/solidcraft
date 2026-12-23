@@ -17,6 +17,7 @@ fn schemas_and_the_key_check_agree() {
             "body",
             "body_name",
             "body_names",
+            "bridge_root_fillets",
             "carry_holes",
             "exclude",
             "include_review_pairs",
