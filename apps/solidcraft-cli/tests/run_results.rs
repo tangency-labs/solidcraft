@@ -888,14 +888,22 @@ fn param_check_reaches_every_script_run_takes() {
     assert!(off.status.success() && !String::from_utf8_lossy(&off.stderr).contains("operaton"), "{off:?}");
     assert_eq!(body_count(&saved), 1);
 
-    // Not given (#37632): stderr names the key on each path; stdout is as with `off`.
+    // Not given (#37632): stderr names the key on each path; stdout is as with `off`, but for the
+    // time each step took.
+    let printed = |out: &std::process::Output| {
+        let mut v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        for step in v.as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut) {
+            step.remove("ms");
+        }
+        v
+    };
     for extra in paths {
         let (off, output) = (run(Some("off"), extra), run(None, extra));
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success() && saved.exists(), "{extra:?}: {stderr}");
         assert!(stderr.contains("step 1: unknown key `operaton`; did you mean `operation`?"), "{extra:?}: {stderr}");
         if !extra.contains(&"--timings") {
-            assert_eq!(String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&off.stdout), "{extra:?}");
+            assert_eq!(printed(&output), printed(&off), "{extra:?}");
         }
         assert!(!String::from_utf8_lossy(&output.stdout).contains("param_warnings"), "{extra:?}");
     }
