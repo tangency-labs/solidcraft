@@ -3230,6 +3230,11 @@ impl SurfaceIntersector<'_> {
     /// parameter), and a stop on the second right after the first's leaves a span shorter than
     /// the tolerance, which no edge can be built on (tangency-labs/solidcraft#36654). The next
     /// span is held to the tolerance as any other.
+    ///
+    /// Not where `prev_tsp` is on a line of the same surface, in the same direction: that surface
+    /// turns at both (an imported wall with two triple knots 2e-9 apart, #37162), and a span that
+    /// bends at the second gets no nearer than the turn allows, however short. The trace stops
+    /// on both, and [`SurfaceIntersector::collapse_pole_spans`] makes the two corners one.
     fn cross_knot_line(
         &mut self,
         k: &Kernel,
@@ -3246,6 +3251,10 @@ impl SurfaceIntersector<'_> {
         let prev_uvs = [
             prev_tsp.uv_pos(SrfIndex::First),
             prev_tsp.uv_pos(SrfIndex::Second),
+        ];
+        let left_lines = [
+            lines[0].within_zero(prev_uvs[0]),
+            lines[1].within_zero(prev_uvs[1]),
         ];
         let mut target_uvs = next_uvs;
         let mut solved_pos = None;
@@ -3282,7 +3291,12 @@ impl SurfaceIntersector<'_> {
                         SrfIndex::First => on_uvs[0],
                         SrfIndex::Second => on_uvs[1],
                     };
-                    if on_pos.distance(prev_tsp.crv_pos()) > self.this_approx_tol_3d
+                    let left_beside = at(&left_lines, srf)
+                        .iter()
+                        .flatten()
+                        .any(|left| left.direction == line.direction);
+                    if (left_beside
+                        || on_pos.distance(prev_tsp.crv_pos()) > self.this_approx_tol_3d)
                         && line.jumps_at(k, self.surface(srf), on_uv)?
                     {
                         solved_this_round = Some((on_uvs, on_pos));
