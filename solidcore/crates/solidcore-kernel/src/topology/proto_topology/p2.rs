@@ -2860,7 +2860,17 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     ) -> Result<(VertexDefId, bool)> {
         // PROBE37808 (temporary)
         let probing = crate::probe37808::on() && self.probe_add(k, brep, pv, pc1, pc2);
+        let crossing = if crate::probe37808::on() {
+            self.probe_hold(pv);
+            let (mut copy1, mut copy2) = (*pc1, *pc2);
+            find_position_from_pcs(k, brep, &mut copy1, &mut copy2).ok()
+        } else {
+            None
+        };
         let made = self.add_vertex_definition_unprobed(k, brep, pv, pc1, pc2);
+        if let (Some(found), Ok((vd, _))) = (crossing, &made) {
+            crate::probe37808::hold(vd.index(), found.position);
+        }
         if probing {
             self.probe_added(pv, &made);
         }
@@ -2907,21 +2917,16 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                     } else {
                         VD_TOL_FACTOR
                     };
-                // PROBE37808 (temporary): the ratio limit itself, the rule before the change, when
-                // the probe asks for it
-                let ceiling = if crate::probe37808::old_rule() {
-                    self.result_wide_vertex_limit()
-                } else {
-                    crate::topology::brep::validation::GROWTH_PAST_RATIO
-                        * self.result_wide_vertex_limit()
-                };
+                let ceiling = crate::topology::brep::validation::GROWTH_PAST_RATIO
+                    * self.result_wide_vertex_limit();
                 let mut closest: Option<(f64, VertexDefId)> = None;
                 for &vd in &matching {
                     let v = self.vd_ref(vd)?;
                     let dist = new_pos.distance(v.position());
                     let within_combine = dist <= factor * (v.tolerance(k) + new_tol);
                     let under_ceiling =
-                        crate::geom::tol::vertex_tol_covering_gap(dist, v.position()) < ceiling;
+                        crate::geom::tol::vertex_tol_covering_gap(dist, v.position()) < ceiling
+                            && self.probe_rule_reuses(k, vd, new_pos, ceiling)?; // PROBE37808 (temporary)
                     if (within_combine || under_ceiling)
                         && closest.is_none_or(|(best, _)| dist < best)
                     {
@@ -3977,7 +3982,11 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
         let pv = self.new_proto_vertex_with_pcs(k, brep, pc1, pc2, found.position, tol)?;
         self.add_proto_vertex(pv);
-        self.probe_proto_vertex(k, brep, pv, "created"); // PROBE37808 (temporary)
+        // PROBE37808 (temporary)
+        if pv.index() == 0 {
+            crate::probe37808::forget();
+        }
+        self.probe_proto_vertex(k, brep, pv, "created");
         Ok(Some(pv))
     }
 

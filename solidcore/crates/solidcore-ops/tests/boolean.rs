@@ -45,6 +45,185 @@ fn smb_gz(gz: &[u8]) -> Body {
     Body::from_smb(smb, false).unwrap()
 }
 
+/// Temporary, for CI runs of #37808 and never to be merged: prints, in lines starting with
+/// `PROBE37808`, which definitions the crossings of a grazing cylinder are given, for the cut of
+/// #33617 at a tilt of 1e-6 and for the barrel joins of #37536, each by every rule of
+/// `solidcore::probe37808`. It fails on purpose, because a passing test's output is not shown.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands, not ops computing geometry
+fn probe_37808() {
+    use solidcore::probe37808 as probe;
+    use solidcore::topology::vertex;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    type Operands = Result<(Body, Body, BooleanOp), Error>;
+    type Corners3 = [[f64; 2]; 3];
+    type Places = [[[f64; 3]; 2]; 2];
+
+    /// The cut of `issue_33617_tilted_grazing_cylinder_cut_produces_valid_solid` at `t` = 1e-6.
+    fn tilted_cut() -> Operands {
+        let block = make_box([0.0, 0.0, 0.0], [31.0, 29.0, 10.0])?;
+        let cylinder = solidcore_ops::make_cylinder([0.0, 0.0, 0.0], 25.0, 12.0)?;
+        let (sn, cs) = det::sin_cos(1e-6);
+        cylinder.transform(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, cs, -sn, 0.0],
+            [0.0, sn, cs, 0.0],
+            [18.5, 4.0, -1.0, 1.0],
+        ])?;
+        Ok((block, cylinder, BooleanOp::Subtract))
+    }
+
+    /// The barrel join of the application's test
+    /// `a_barrel_grazing_a_sloping_face_joins_and_meshes`: the triangle `corners` 60 up, and a
+    /// cylinder along x from `x` at z = 25, its seam where the application puts it.
+    fn barrel_join(corners: Corners3, radius: f64, height: f64, x: f64) -> Operands {
+        let [a, b, c] = corners.map(|[x, y]| [x, y, 0.0]);
+        let line = |start, end| Curve::Line { start, end };
+        let prism = extrude(
+            &[line(a, b), line(b, c), line(c, a)],
+            [0.0, 0.0, 1.0],
+            60.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )?;
+        let circle = Curve::Arc {
+            center: [x, 0.0, 25.0],
+            axis: [1.0, 0.0, 0.0],
+            reference: [0.0, 1.0, 0.0],
+            radius,
+            start: 0.6131,
+            end: 0.6131 + TAU,
+        };
+        let barrel = extrude(
+            &[circle],
+            [1.0, 0.0, 0.0],
+            height,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )?;
+        Ok((prism, barrel, BooleanOp::Union))
+    }
+
+    /// The box 0.1 round `p` on every side.
+    fn round(p: [f64; 3]) -> [[f64; 3]; 2] {
+        [p.map(|x| x - 0.1), p.map(|x| x + 0.1)]
+    }
+
+    /// The boxes round the barrel's lowest line at the sloping face's two corners.
+    fn at_corners(corners: Corners3) -> Places {
+        let [[ax, ay], [bx, by], _] = corners;
+        [round([ax, ay, 25.0]), round([bx, by, 25.0])]
+    }
+
+    /// Prints the result's check and its vertices in `places`.
+    fn report(name: &str, places: &Places, made: Result<Option<Body>, Error>) {
+        let body = match made {
+            Ok(Some(body)) => body,
+            Ok(None) => {
+                eprintln!("PROBE37808 {name} | RESULT empty");
+                return;
+            }
+            Err(e) => {
+                eprintln!("PROBE37808 {name} | RESULT refused: {e:?}");
+                return;
+            }
+        };
+        match body.check(CheckLevel::All) {
+            Ok(check) => {
+                eprintln!(
+                    "PROBE37808 {name} | RESULT valid {}, {} failures",
+                    check.is_valid(),
+                    check.failures
+                );
+                for text in check.text.lines().take(20) {
+                    eprintln!("PROBE37808 {name} |   check: {text}");
+                }
+            }
+            Err(e) => eprintln!("PROBE37808 {name} | RESULT check failed: {e:?}"),
+        }
+        eprintln!(
+            "PROBE37808 {name} | RESULT counts [faces, edges, vertices] {:?}, volume {:?}",
+            body.counts(),
+            body.volume(1e-8)
+        );
+        let brep = body.lock();
+        for &v in brep.vertex_list() {
+            let (Ok(p), Ok(tolerance)) = (vertex::point(&brep, v), vertex::tolerance(&brep, v))
+            else {
+                continue;
+            };
+            let inside = places.iter().any(|[lo, hi]| {
+                (lo[0]..=hi[0]).contains(&p.x)
+                    && (lo[1]..=hi[1]).contains(&p.y)
+                    && (lo[2]..=hi[2]).contains(&p.z)
+            });
+            if inside {
+                eprintln!(
+                    "PROBE37808 {name} | FINAL {v:?} at ({:.10}, {:.10}, {:.10}) tolerance {tolerance:.9e}, edges {:?}",
+                    p.x,
+                    p.y,
+                    p.z,
+                    vertex::edges(&brep, v, None)
+                );
+            }
+        }
+    }
+
+    let first = [
+        [-1.7013989, -11.0962461],
+        [5.4349401, -11.0962619],
+        [13.0311431, 4.6911518],
+    ];
+    let second = [
+        [-1.6083227, -5.6508139],
+        [1.6559398, -5.6508803],
+        [6.2721431, 3.962115],
+    ];
+    // the first with its second corner raised to pass 2e-6 inside the barrel
+    let neighbour = [first[0], [5.4349401, -11.096261], first[2]];
+    let first_join = || barrel_join(first, 11.096263, 21.732542, -5.701399);
+    let second_join = || barrel_join(second, 5.650882, 14.880466, -5.608323);
+    let neighbour_join = || barrel_join(neighbour, 11.096263, 21.732542, -5.701399);
+    let cases: [(&str, Places, &dyn Fn() -> Operands); 4] = [
+        (
+            "33617 t=1e-6",
+            [round([18.5, 29.0, 0.0]), round([18.5, 29.0, 10.0])],
+            &tilted_cut,
+        ),
+        ("barrel 0", at_corners(first), &first_join),
+        ("barrel 1", at_corners(second), &second_join),
+        ("barrel neighbour", at_corners(neighbour), &neighbour_join),
+    ];
+
+    all_fixes();
+    for (case, places, operands) in &cases {
+        for (rule, by) in [
+            ("new rule", probe::Rule::New),
+            ("old rule", probe::Rule::Old),
+            ("spread rule", probe::Rule::Spread),
+        ] {
+            let name = format!("{case}, {rule}");
+            let ran = catch_unwind(AssertUnwindSafe(|| {
+                let made = operands().and_then(|(a, b, op)| {
+                    probe::start(&name, by, places);
+                    let made = boolean(a, b, op);
+                    probe::stop();
+                    made
+                });
+                report(&name, places, made);
+            }));
+            if ran.is_err() {
+                probe::stop();
+                eprintln!("PROBE37808 {name} | RESULT panicked");
+            }
+        }
+    }
+    panic!("PROBE37808 done: this test fails on purpose, to show its output");
+}
+
 #[test]
 fn two_overlapping_boxes() {
     all_fixes();
@@ -17869,179 +18048,4 @@ fn stacked_bspline_extrusions_with_short_end_leg_merge_without_spurious_continua
         let report = joined.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "leg={leg}: {}", report.text);
     }
-}
-
-/// Temporary, for one CI run of #37808 and never to be merged: prints, in lines starting with
-/// `PROBE37808`, which definitions the crossings of a grazing cylinder are given, for the cut of
-/// #33617 at a tilt of 1e-6 and for the barrel joins of #37536, each with the pull request's rule
-/// and with the rule before it. It fails on purpose, because a passing test's output is not shown.
-#[test]
-#[allow(clippy::disallowed_methods)] // the test's operands, not ops computing geometry
-fn probe_37808() {
-    use solidcore::probe37808 as probe;
-    use solidcore::topology::vertex;
-    use std::panic::{catch_unwind, AssertUnwindSafe};
-
-    type Operands = Result<(Body, Body, BooleanOp), Error>;
-    type Corners3 = [[f64; 2]; 3];
-    type Places = [[[f64; 3]; 2]; 2];
-
-    /// The cut of `issue_33617_tilted_grazing_cylinder_cut_produces_valid_solid` at `t` = 1e-6.
-    fn tilted_cut() -> Operands {
-        let block = make_box([0.0, 0.0, 0.0], [31.0, 29.0, 10.0])?;
-        let cylinder = solidcore_ops::make_cylinder([0.0, 0.0, 0.0], 25.0, 12.0)?;
-        let (sn, cs) = det::sin_cos(1e-6);
-        cylinder.transform(&[
-            [1.0, 0.0, 0.0, 0.0],
-            [0.0, cs, -sn, 0.0],
-            [0.0, sn, cs, 0.0],
-            [18.5, 4.0, -1.0, 1.0],
-        ])?;
-        Ok((block, cylinder, BooleanOp::Subtract))
-    }
-
-    /// The barrel join of the application's test
-    /// `a_barrel_grazing_a_sloping_face_joins_and_meshes`: the triangle `corners` 60 up, and a
-    /// cylinder along x from `x` at z = 25, its seam where the application puts it.
-    fn barrel_join(corners: Corners3, radius: f64, height: f64, x: f64) -> Operands {
-        let [a, b, c] = corners.map(|[x, y]| [x, y, 0.0]);
-        let line = |start, end| Curve::Line { start, end };
-        let prism = extrude(
-            &[line(a, b), line(b, c), line(c, a)],
-            [0.0, 0.0, 1.0],
-            60.0,
-            0.0,
-            DraftCorner::Curvature,
-            true,
-        )?;
-        let circle = Curve::Arc {
-            center: [x, 0.0, 25.0],
-            axis: [1.0, 0.0, 0.0],
-            reference: [0.0, 1.0, 0.0],
-            radius,
-            start: 0.6131,
-            end: 0.6131 + TAU,
-        };
-        let barrel = extrude(
-            &[circle],
-            [1.0, 0.0, 0.0],
-            height,
-            0.0,
-            DraftCorner::Curvature,
-            true,
-        )?;
-        Ok((prism, barrel, BooleanOp::Union))
-    }
-
-    /// The box 0.1 round `p` on every side.
-    fn round(p: [f64; 3]) -> [[f64; 3]; 2] {
-        [p.map(|x| x - 0.1), p.map(|x| x + 0.1)]
-    }
-
-    /// The boxes round the barrel's lowest line at the sloping face's two corners.
-    fn at_corners(corners: Corners3) -> Places {
-        let [[ax, ay], [bx, by], _] = corners;
-        [round([ax, ay, 25.0]), round([bx, by, 25.0])]
-    }
-
-    /// Prints the result's check and its vertices in `places`.
-    fn report(name: &str, places: &Places, made: Result<Option<Body>, Error>) {
-        let body = match made {
-            Ok(Some(body)) => body,
-            Ok(None) => {
-                eprintln!("PROBE37808 {name} | RESULT empty");
-                return;
-            }
-            Err(e) => {
-                eprintln!("PROBE37808 {name} | RESULT refused: {e:?}");
-                return;
-            }
-        };
-        match body.check(CheckLevel::All) {
-            Ok(check) => {
-                eprintln!(
-                    "PROBE37808 {name} | RESULT valid {}, {} failures",
-                    check.is_valid(),
-                    check.failures
-                );
-                for text in check.text.lines().take(20) {
-                    eprintln!("PROBE37808 {name} |   check: {text}");
-                }
-            }
-            Err(e) => eprintln!("PROBE37808 {name} | RESULT check failed: {e:?}"),
-        }
-        eprintln!(
-            "PROBE37808 {name} | RESULT counts [faces, edges, vertices] {:?}, volume {:?}",
-            body.counts(),
-            body.volume(1e-8)
-        );
-        let brep = body.lock();
-        for &v in brep.vertex_list() {
-            let (Ok(p), Ok(tolerance)) = (vertex::point(&brep, v), vertex::tolerance(&brep, v))
-            else {
-                continue;
-            };
-            let inside = places.iter().any(|[lo, hi]| {
-                (lo[0]..=hi[0]).contains(&p.x)
-                    && (lo[1]..=hi[1]).contains(&p.y)
-                    && (lo[2]..=hi[2]).contains(&p.z)
-            });
-            if inside {
-                eprintln!(
-                    "PROBE37808 {name} | FINAL {v:?} at ({:.10}, {:.10}, {:.10}) tolerance {tolerance:.9e}, edges {:?}",
-                    p.x,
-                    p.y,
-                    p.z,
-                    vertex::edges(&brep, v, None)
-                );
-            }
-        }
-    }
-
-    let first = [
-        [-1.7013989, -11.0962461],
-        [5.4349401, -11.0962619],
-        [13.0311431, 4.6911518],
-    ];
-    let second = [
-        [-1.6083227, -5.6508139],
-        [1.6559398, -5.6508803],
-        [6.2721431, 3.962115],
-    ];
-    // the first with its second corner raised to pass 2e-6 inside the barrel
-    let neighbour = [first[0], [5.4349401, -11.096261], first[2]];
-    let first_join = || barrel_join(first, 11.096263, 21.732542, -5.701399);
-    let second_join = || barrel_join(second, 5.650882, 14.880466, -5.608323);
-    let neighbour_join = || barrel_join(neighbour, 11.096263, 21.732542, -5.701399);
-    let cases: [(&str, Places, &dyn Fn() -> Operands); 4] = [
-        (
-            "33617 t=1e-6",
-            [round([18.5, 29.0, 0.0]), round([18.5, 29.0, 10.0])],
-            &tilted_cut,
-        ),
-        ("barrel 0", at_corners(first), &first_join),
-        ("barrel 1", at_corners(second), &second_join),
-        ("barrel neighbour", at_corners(neighbour), &neighbour_join),
-    ];
-
-    all_fixes();
-    for (case, places, operands) in &cases {
-        for (rule, old_rule) in [("new rule", false), ("old rule", true)] {
-            let name = format!("{case}, {rule}");
-            let ran = catch_unwind(AssertUnwindSafe(|| {
-                let made = operands().and_then(|(a, b, op)| {
-                    probe::start(&name, old_rule, places);
-                    let made = boolean(a, b, op);
-                    probe::stop();
-                    made
-                });
-                report(&name, places, made);
-            }));
-            if ran.is_err() {
-                probe::stop();
-                eprintln!("PROBE37808 {name} | RESULT panicked");
-            }
-        }
-    }
-    panic!("PROBE37808 done: this test fails on purpose, to show its output");
 }

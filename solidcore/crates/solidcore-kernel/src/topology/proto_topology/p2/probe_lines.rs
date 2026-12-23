@@ -1,4 +1,4 @@
-//! Temporary, for one CI run of #37808 and never to be merged: the lines
+//! Temporary, for CI runs of #37808 and never to be merged: the lines
 //! [`crate::probe37808`] prints of the proto vertices.
 
 use super::{
@@ -7,7 +7,7 @@ use super::{
     VertexDefId, VertexDefinition, EXACT_TOL_FACTOR, VD_TOL_FACTOR,
 };
 use crate::geom::tol::vertex_tol_covering_gap;
-use crate::probe37808::{at, line, near, on};
+use crate::probe37808::{at, farthest_held, hold, line, near, on, uses, Rule};
 use crate::topology::brep::validation::GROWTH_PAST_RATIO;
 
 /// The entity behind the handle `o`.
@@ -32,6 +32,59 @@ fn object_point<O: ClassObject>(
 }
 
 impl<O: ClassObject> ProtoTopologyManager<O> {
+    /// Notes where each definition of `pv` lies as a crossing it was given.
+    pub(super) fn probe_hold(&self, pv: ProtoVertexId) {
+        let Some(p) = self.proto_vertex(pv) else {
+            return;
+        };
+        for &vd in p.vertex_definitions() {
+            if let Some(v) = self.vertex_def(vd) {
+                hold(vd.index(), v.position());
+            }
+        }
+    }
+
+    /// Whether the rule in force lets a crossing at `new_pos`, which `vd` covers under the
+    /// `ceiling`, reuse `vd`.
+    pub(super) fn probe_rule_reuses(
+        &self,
+        k: &Kernel,
+        vd: VertexDefId,
+        new_pos: Point3,
+        ceiling: f64,
+    ) -> Result<bool> {
+        if uses(Rule::New) {
+            return Ok(true);
+        }
+        let Some(v) = self.vertex_def(vd) else {
+            return Ok(false);
+        };
+        let covering = vertex_tol_covering_gap(new_pos.distance(v.position()), v.position());
+        if covering < self.result_wide_vertex_limit() {
+            return Ok(true);
+        }
+        if uses(Rule::Old) {
+            return Ok(false);
+        }
+        let spread = vertex_tol_covering_gap(farthest_held(vd.index(), new_pos), new_pos);
+        let reaches = self.growth_reaches_another(
+            k,
+            v.position(),
+            v.tolerance(k),
+            v.position(),
+            covering,
+            v.proto_vertex(),
+            &[vd],
+        )?;
+        if near(new_pos) {
+            line(format!(
+                "  SPREAD vd{}: covering every crossing it was given from the new one {spread:.9e} (ceiling {ceiling:.3e}), growth_reaches_another {reaches}",
+                vd.index()
+            ));
+        }
+        Ok(spread < ceiling && !reaches)
+    }
+
     /// The point `pc1`, `pc2` about to be added at `pv`, and how far it is from each definition
     /// there on the same objects, with what would let that one be reused. `false`, printing
     /// nothing, away from the run's places.
