@@ -202,6 +202,21 @@ fn a_chamfer_over_a_tapered_hole_under_a_leaning_wall_keeps_it() {
     assert!((added - expected).abs() < 1e-4, "{added} against {expected}");
 }
 
+/// A tube of radius 0.4 standing 0.2 out of the block 1 from the wall, its bore of radius 0.2 closed
+/// 5 down, under a chamfer that is 1.5 high there: covered whole, bore and all, as before #36808.
+/// Taken for a hole to keep, the tube left an empty space of its own width up through the chamfer.
+#[test]
+fn a_chamfer_covers_a_tube_lower_than_it() {
+    let mut s = Session::default();
+    block(&mut s, 0.0, "B");
+    let plain = volume(&mut s);
+    run(&mut s, "solid.cylinder", json!({"radius": 0.4, "height": 2.2, "base": [10, -11, 10], "axis": [0, 0, 1], "operation": "join"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 0.2, "height": 40, "base": [10, -11, 7], "axis": [0, 0, 1], "operation": "cut"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[5, -10, 12]], "distance": 2.5}));
+    let added = volume(&mut s) - plain;
+    assert!((added - 0.5 * 2.5 * 2.5 * 20.0).abs() < 1e-6, "{added}");
+}
+
 /// #36808: a chamfer 3 by 1 over a blind hole under a wall that leans 30° over the floor, which
 /// neither the kernel nor the ways past the floor's edge can build with the hole kept: refused
 /// naming the hole, and the part stays as it was. The hole was filled with no message.

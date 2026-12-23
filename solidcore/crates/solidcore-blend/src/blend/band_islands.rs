@@ -259,6 +259,9 @@ pub struct BandIsland {
     /// More of them, by the far face's own rim: a round can cover the middle of a short boss's
     /// top and not its far side (solidcraft#36825).
     pub around: Vec<Point3>,
+    /// A point a little above the highest of its faces that stand out of the face its rim is on:
+    /// over a boss's top, or the end of a tube with a bore. `None` for a plain hole.
+    pub over: Option<Point3>,
     /// Whether the band is a concave edge's, whose blend adds material.
     pub fills: bool,
     /// Its far face, which the probe was stepped off.
@@ -368,11 +371,16 @@ fn probe(
     };
     let up = frame.normal.value;
     let mut far: Option<(f64, Point3, FaceId)> = None;
+    let mut top: Option<(f64, Point3)> = None;
     for &f in &faces {
         let Ok(p) = face_internal_point(k, b, f) else {
             continue;
         };
-        let d = (p - middle).dot(up).abs();
+        let height = (p - middle).dot(up);
+        if height > 0.0 && top.is_none_or(|(best, _)| height > best) {
+            top = Some((height, p));
+        }
+        let d = height.abs();
         if far.is_none_or(|(best, _, _)| d > best) {
             far = Some((d, p, f));
         }
@@ -395,6 +403,9 @@ fn probe(
     }
     let zone = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
     let off = normal.value * (toward.signum() * probe_step(depth, zone));
+    let over = top
+        .filter(|&(height, _)| height > 2.0 * zone)
+        .map(|(height, p)| p + up * probe_step(height, zone));
     // (where they cannot be read the island is still watched by its first probe)
     let around = match around(k, b, f, (p, off), (middle, up)) {
         Ok(around) => around,
@@ -406,6 +417,7 @@ fn probe(
         at: middle,
         probe: p + off,
         around,
+        over,
         fills: false,
         far: f,
         off,
