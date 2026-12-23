@@ -829,7 +829,11 @@ fn a_cancelled_computation_stops_promptly_and_is_never_cached() {
         let r = scratch.stop_token().within(|| watch(watching, || scratch.compute_commands(&commands, None)));
         (r.map(|_| ()).map_err(|e| e.to_string()), Instant::now())
     });
-    std::thread::sleep(Duration::from_millis(300));
+    // Cancelled once the cut, the third feature, has begun: how long it takes is the machine's and the kernel's.
+    while progress.features().0 < 2 && !worker.is_finished() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_millis(20));
     let cancelled = Instant::now();
     progress.cancel();
     let (r, returned) = worker.join().unwrap();
