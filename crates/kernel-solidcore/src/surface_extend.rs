@@ -380,12 +380,9 @@ fn on_an_outline(e: &brep::Edge) -> bool {
     matches!(e.uses.as_slice(), [only] if only.r#loop == 0)
 }
 
-/// The picks `at`, one moved where an edge that can't be extended and an outline edge both end at
-/// it (where a full cylinder's seam meets its rim, [r, 0, h]): to the middle of the outline edge,
-/// so that every later pick from the point finds it. Which of the two is nearest there hangs on
-/// the last digit, so [`picked_edges`] taking the outline edge does not mean the kernel's own
-/// pick ([`one_face`]) takes it too. Where [`picked_edges`] takes an outline edge and another
-/// ends there as well (a corner), the pick stays: the kernel may build from either.
+/// The picks `at`, one moved where [`picked_edges`] would take an edge that can't be extended at a
+/// point where an outline edge ends too (where a full cylinder's seam meets its rim, [r, 0, h]):
+/// to the middle of that outline edge, so that every later pick from the point finds it.
 fn off_seams(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<Vec3>> {
     let on = size * 1e-9 + 1e-9;
     let curves = edge_curves(record)?;
@@ -393,18 +390,13 @@ fn off_seams(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<Vec3>> {
     for p in &mut out {
         let Some((d, taken)) = nearest_edge(record, &curves, *p) else { continue };
         let ends_here = |(e, c): (&brep::Edge, &ExactCurve)| e.interval.into_iter().filter_map(|t| c.point(t)).any(|q| q.dist(*p) <= on);
-        // Only a pick at an end of the edge taken moves: one along its middle is on it.
-        let Some((edge, curve)) = record.edges.get(taken).zip(curves.get(taken)) else { continue };
-        if d > on || !ends_here((edge, curve)) {
+        // Only a pick at an end of the unextendable edge moves: one along its middle is on it.
+        let at_its_end = record.edges.get(taken).zip(curves.get(taken)).is_some_and(|(e, c)| !on_an_outline(e) && ends_here((e, c)));
+        if d > on || !at_its_end {
             continue;
         }
-        // The edges that end at the pick, and whether each is an outline edge.
-        let ending: Vec<(usize, bool)> =
-            record.edges.iter().zip(&curves).enumerate().filter(|(_, pair)| ends_here(*pair)).map(|(i, (e, _))| (i, on_an_outline(e))).collect();
-        let mut rims = ending.iter().filter(|(_, outline)| *outline).map(|(i, _)| *i);
-        let first = rims.next();
-        let settled = !on_an_outline(edge) || (rims.next().is_none() && ending.len() > 1);
-        if let Some(rim) = first.filter(|_| settled) {
+        let rim = record.edges.iter().zip(&curves).position(|(e, c)| on_an_outline(e) && ends_here((e, c)));
+        if let Some(rim) = rim {
             *p = edge_middle(record, rim)?;
         }
     }
@@ -434,6 +426,40 @@ fn picked_edges(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<(usiz
         picked.push((index, only.face as usize));
     }
     Ok(picked)
+}
+
+/// The picks `at` on a one-face `body`, as the kernel's own nearest-edge pick ([`one_face`]) is to
+/// read them. That pick can take the face's seam where [`picked_edges`] took a rim: at the corner
+/// the two share, where the last digit decides, or a little way off it along the seam. A pick no
+/// farther from a seam than from the outline edge nearest it (the kernel's closest points) is
+/// moved to that outline edge's middle; any other finds an outline edge by itself and stays.
+fn past_seams(body: &Body, at: &[Vec3]) -> Result<Vec<Vec3>> {
+    let r = body.record();
+    // An edge the one face uses twice is a seam.
+    let is_seam = |e: &brep::Edge| e.uses.len() > 1;
+    let form = if r.edges.iter().any(is_seam) { body.ops_body() } else { None };
+    let Some(form) = form else { return Ok(at.to_vec()) };
+    let (ops, order) = &*form;
+    let on = body.size() * 1e-9 + 1e-9;
+    let mut out = at.to_vec();
+    for p in &mut out {
+        let mut seam = f64::INFINITY;
+        let mut outline: Option<(f64, usize)> = None;
+        for (i, e) in r.edges.iter().enumerate() {
+            let Some(c) = ops.edge_closest_point(order, i, [p.x, p.y, p.z]).map_err(|err| failed("pick", err.to_string()))? else { continue };
+            if is_seam(e) {
+                seam = seam.min(c.distance);
+            } else if on_an_outline(e) && outline.is_none_or(|(d, _)| c.distance < d) {
+                outline = Some((c.distance, i));
+            }
+        }
+        if let Some((d, e)) = outline
+            && seam <= d + on
+        {
+            *p = edge_middle(r, e)?;
+        }
+    }
+    Ok(out)
 }
 
 /// The faces of `body` continued `distance` past the picked edges (`at`, which `picked` names
@@ -477,7 +503,7 @@ fn continued(
         // one built long to be trimmed back to a target is measured at the middle, as before:
         // the target, not the length, sets where it ends
         let measure = if exact { Measure::AllAlong } else { Measure::AtMiddle };
-        let (out, notes) = one_face(body, at, distance, mode, measure)?;
+        let (out, notes) = one_face(body, &past_seams(body, at)?, distance, mode, measure)?;
         return Ok((out, vec![0], BTreeSet::new(), notes));
     }
     let r = body.record();
@@ -3081,37 +3107,54 @@ mod tests {
         assert_eq!(off_seams(&record, tube.size(), &[mid]).unwrap(), vec![mid]);
     }
 
-    /// A pick where a tube's seam meets its rim moves to the rim's middle whichever of the two is
-    /// found first (#37398): half a turn from [5, 0, 10], at [-5, 0, 10]. Where a second outline
-    /// edge ends there too, a pick that takes an outline edge stays.
-    #[test]
-    fn a_pick_where_a_seam_meets_a_rim_moves_whichever_is_found_first() {
+    /// A tube of radius 5 about z, 10 high, its seam at x = 5.
+    fn tube() -> Body {
         let circle = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 5.0, start: 0.0, sweep: 2.0 * PI }];
-        let tube = crate::extrude_sheet(&Plane::XY, &[circle], 0.0, 10.0).unwrap();
-        let mut record = crate::native::brep_record(&tube).unwrap();
-        // The rim's own first point, so that no edge is nearer than the rim.
-        let top = record.edges.iter().find(|e| on_an_outline(e) && edge_curve_point(e, 0.5).z > 5.0).unwrap();
-        let end = edge_curve_point(top, 0.0);
-        assert!(end.dist(Vec3::new(5.0, 0.0, 10.0)) < 1e-9, "{end}");
-        for outlines_first in [true, false] {
-            record.edges.sort_by_key(|e| on_an_outline(e) != outlines_first);
-            let moved = off_seams(&record, tube.size(), &[end]).unwrap();
-            assert!(moved[0].dist(Vec3::new(-5.0, 0.0, 10.0)) < 1e-9, "outlines first {outlines_first}: {}", moved[0]);
-        }
-        // A corner: another outline edge ends there (only its curve and use matter).
-        let mut fin = record.edges.iter().find(|e| on_an_outline(e)).unwrap().clone();
-        fin.curve = brep::Curve::Line { start: [end.x, end.y, end.z], end: [8.0, 0.0, 10.0] };
-        fin.nurbs = None;
-        fin.interval = [0.0, 1.0];
-        record.edges.push(fin);
-        record.edges.sort_by_key(|e| !on_an_outline(e));
-        assert_eq!(off_seams(&record, tube.size(), &[end]).unwrap(), vec![end]);
+        crate::extrude_sheet(&Plane::XY, &[circle], 0.0, 10.0).unwrap()
     }
 
-    /// The point of edge `e` at `fraction` of its interval.
-    fn edge_curve_point(e: &brep::Edge, fraction: f64) -> Vec3 {
-        let [t0, t1] = e.interval;
-        ExactCurve::read(e.parameters()).unwrap().point(t0 + (t1 - t0) * fraction).unwrap()
+    /// A pick no farther from a tube's seam than from its rim, at their corner or a little below
+    /// or above it, extends the rim (#37398): it is read half a turn round, at x = -5. By 3 the
+    /// tube is 13 high, by 2 at both rims 14, up to z = 15 it is 15: 2π·5 times each.
+    #[test]
+    fn a_pick_on_a_seam_by_a_rim_extends_the_rim() {
+        let tube = tube();
+        let r = tube.record();
+        let top = (0..r.edges.len()).find(|&i| on_an_outline(&r.edges[i]) && edge_middle(r, i).unwrap().z > 5.0).unwrap();
+        let tool = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, 15.0), Vec3::Z).unwrap());
+        for z in [10.0, 9.99, 10.01] {
+            let at = [Vec3::new(5.0, 0.0, z)];
+            let read = past_seams(&tube, &at).unwrap();
+            assert!(read[0].dist(Vec3::new(-5.0, 0.0, 10.0)) < 1e-9, "{z}: {}", read[0]);
+            for mode in [ExtendMode::Natural, ExtendMode::Tangent, ExtendMode::Curvature] {
+                let (out, ..) = continued(&tube, &at, &[], 3.0, mode, true).unwrap();
+                assert!(rel(area(&out), 130.0 * PI) < 1e-7, "{mode:?} {z}: {}", area(&out));
+            }
+            let both = [at[0], Vec3::new(5.0, 0.0, 10.0 - z)];
+            let (out, ..) = continued(&tube, &both, &[], 2.0, ExtendMode::Natural, true).unwrap();
+            assert!(rel(area(&out), 140.0 * PI) < 1e-7, "both {z}: {}", area(&out));
+            let out = up_to(&tube, &at, &[(top, 0)], &tool, ExtendMode::Natural).unwrap();
+            assert!(rel(area(&out), 150.0 * PI) < 1e-7, "up to {z}: {}", area(&out));
+        }
+    }
+
+    /// A tube cut by the plane z = 10 + x: its top is the half circle on x > 0, in two pieces that
+    /// meet at the seam, and an arc of an ellipse. A pick at the seam's end, or a little below it,
+    /// is read inside one of the two pieces. One on a piece, however near the seam, or at a corner
+    /// away from the seam stays, as every pick on a sheet with no seam does.
+    #[test]
+    fn a_pick_by_a_seam_is_read_on_a_rim_in_two_pieces_and_no_other_moves() {
+        let slant = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, 10.0), Vec3::new(-1.0, 0.0, 1.0)).unwrap());
+        let cut = crate::trim(&tube(), &slant, Vec3::new(5.0, 0.0, 1.0)).unwrap();
+        assert_eq!((cut.face_count(), edges(&cut)), (1, 5), "the seam, the bottom rim, two arcs and the cut");
+        for z in [10.0, 9.99] {
+            let p = past_seams(&cut, &[Vec3::new(5.0, 0.0, z)]).unwrap()[0];
+            assert!((p.z - 10.0).abs() < 1e-9 && p.x > 0.5 && p.y.abs() > 0.5, "{z}: {p}");
+        }
+        let stay = [Vec3::new(5.0 * 0.01f64.det_cos(), 5.0 * 0.01f64.det_sin(), 10.0), Vec3::new(0.0, 5.0, 10.0), Vec3::new(-5.0, 0.0, 0.0)];
+        assert_eq!(past_seams(&cut, &stay).unwrap(), stay.to_vec());
+        let corner = [Vec3::new(10.0, 10.0, 0.0)];
+        assert_eq!(past_seams(&square(), &corner).unwrap(), corner.to_vec());
     }
 
     /// The kernel's refusal of `distance` as too far for `why`, naming no length.

@@ -1814,6 +1814,16 @@ mod tests {
                 let got = area(&s, "Tube");
                 assert!((got / want - 1.0).abs() < 1e-6, "{mode} {edges}: {got} != {want}");
             }
+            // The rim's height rounded, down or up: just off the corner the pick may still be
+            // refused as one on the seam, but the seam is never carried on instead of the rim.
+            for z in [58.96, 58.963] {
+                let mut s = tube();
+                let want = area(&s, "Tube") * (h + d) / h;
+                match s.execute("surface.extend", &json!({"body": "Tube", "edges": [[30.273, 0, z]], "distance": d, "mode": mode})) {
+                    Ok(_) => assert!((area(&s, "Tube") / want - 1.0).abs() < 1e-6, "{mode} {z}: {} != {want}", area(&s, "Tube")),
+                    Err(e) => assert!(e.to_string().contains("between two faces"), "{mode} {z}: {e}"),
+                }
+            }
         }
     }
 
