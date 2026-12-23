@@ -19,7 +19,6 @@
     "ui.agent_tool.cross_section": "Inspeccionar una vista de sección",
     "ui.agent_tool.finalize_part": "Validar y exportar una pieza terminada",
     "ui.pattern_faces_tip": "Elige las caras de un vaciado, un agujero o un saliente: cada copia se corta o se une a su cuerpo.",
-    "ui.surface_corner_miter": "Inglete",
     "ui.trim_face_normal": "Proyectar según la normal de la superficie",
     "ui.trim_face_normal_tip": "Activado: las curvas del boceto se proyectan sobre la superficie según su normal en cada punto. Desactivado: según la normal del boceto"
   }
