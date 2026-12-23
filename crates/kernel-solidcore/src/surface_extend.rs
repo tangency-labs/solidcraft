@@ -380,9 +380,12 @@ fn on_an_outline(e: &brep::Edge) -> bool {
     matches!(e.uses.as_slice(), [only] if only.r#loop == 0)
 }
 
-/// The picks `at`, one moved where [`picked_edges`] would take an edge that can't be extended at a
-/// point where an outline edge ends too (where a full cylinder's seam meets its rim, [r, 0, h]):
-/// to the middle of that outline edge, so that every later pick from the point finds it.
+/// The picks `at`, one moved where an edge that can't be extended and an outline edge both end at
+/// it (where a full cylinder's seam meets its rim, [r, 0, h]): to the middle of the outline edge,
+/// so that every later pick from the point finds it. Which of the two is nearest there hangs on
+/// the last digit, so [`picked_edges`] taking the outline edge does not mean the kernel's own
+/// pick ([`one_face`]) takes it too. Where [`picked_edges`] takes an outline edge and another
+/// ends there as well (a corner), the pick stays: the kernel may build from either.
 fn off_seams(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<Vec3>> {
     let on = size * 1e-9 + 1e-9;
     let curves = edge_curves(record)?;
@@ -390,13 +393,18 @@ fn off_seams(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<Vec3>> {
     for p in &mut out {
         let Some((d, taken)) = nearest_edge(record, &curves, *p) else { continue };
         let ends_here = |(e, c): (&brep::Edge, &ExactCurve)| e.interval.into_iter().filter_map(|t| c.point(t)).any(|q| q.dist(*p) <= on);
-        // Only a pick at an end of the unextendable edge moves: one along its middle is on it.
-        let at_its_end = record.edges.get(taken).zip(curves.get(taken)).is_some_and(|(e, c)| !on_an_outline(e) && ends_here((e, c)));
-        if d > on || !at_its_end {
+        // Only a pick at an end of the edge taken moves: one along its middle is on it.
+        let Some((edge, curve)) = record.edges.get(taken).zip(curves.get(taken)) else { continue };
+        if d > on || !ends_here((edge, curve)) {
             continue;
         }
-        let rim = record.edges.iter().zip(&curves).position(|(e, c)| on_an_outline(e) && ends_here((e, c)));
-        if let Some(rim) = rim {
+        // The edges that end at the pick, and whether each is an outline edge.
+        let ending: Vec<(usize, bool)> =
+            record.edges.iter().zip(&curves).enumerate().filter(|(_, pair)| ends_here(*pair)).map(|(i, (e, _))| (i, on_an_outline(e))).collect();
+        let mut rims = ending.iter().filter(|(_, outline)| *outline).map(|(i, _)| *i);
+        let first = rims.next();
+        let settled = !on_an_outline(edge) || (rims.next().is_none() && ending.len() > 1);
+        if let Some(rim) = first.filter(|_| settled) {
             *p = edge_middle(record, rim)?;
         }
     }
@@ -3071,6 +3079,39 @@ mod tests {
         fin.interval = [0.0, 1.0];
         record.edges.push(fin);
         assert_eq!(off_seams(&record, tube.size(), &[mid]).unwrap(), vec![mid]);
+    }
+
+    /// A pick where a tube's seam meets its rim moves to the rim's middle whichever of the two is
+    /// found first (#37398): half a turn from [5, 0, 10], at [-5, 0, 10]. Where a second outline
+    /// edge ends there too, a pick that takes an outline edge stays.
+    #[test]
+    fn a_pick_where_a_seam_meets_a_rim_moves_whichever_is_found_first() {
+        let circle = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 5.0, start: 0.0, sweep: 2.0 * PI }];
+        let tube = crate::extrude_sheet(&Plane::XY, &[circle], 0.0, 10.0).unwrap();
+        let mut record = crate::native::brep_record(&tube).unwrap();
+        // The rim's own first point, so that no edge is nearer than the rim.
+        let top = record.edges.iter().find(|e| on_an_outline(e) && edge_curve_point(e, 0.5).z > 5.0).unwrap();
+        let end = edge_curve_point(top, 0.0);
+        assert!(end.dist(Vec3::new(5.0, 0.0, 10.0)) < 1e-9, "{end}");
+        for outlines_first in [true, false] {
+            record.edges.sort_by_key(|e| on_an_outline(e) != outlines_first);
+            let moved = off_seams(&record, tube.size(), &[end]).unwrap();
+            assert!(moved[0].dist(Vec3::new(-5.0, 0.0, 10.0)) < 1e-9, "outlines first {outlines_first}: {}", moved[0]);
+        }
+        // A corner: another outline edge ends there (only its curve and use matter).
+        let mut fin = record.edges.iter().find(|e| on_an_outline(e)).unwrap().clone();
+        fin.curve = brep::Curve::Line { start: [end.x, end.y, end.z], end: [8.0, 0.0, 10.0] };
+        fin.nurbs = None;
+        fin.interval = [0.0, 1.0];
+        record.edges.push(fin);
+        record.edges.sort_by_key(|e| !on_an_outline(e));
+        assert_eq!(off_seams(&record, tube.size(), &[end]).unwrap(), vec![end]);
+    }
+
+    /// The point of edge `e` at `fraction` of its interval.
+    fn edge_curve_point(e: &brep::Edge, fraction: f64) -> Vec3 {
+        let [t0, t1] = e.interval;
+        ExactCurve::read(e.parameters()).unwrap().point(t0 + (t1 - t0) * fraction).unwrap()
     }
 
     /// The kernel's refusal of `distance` as too far for `why`, naming no length.

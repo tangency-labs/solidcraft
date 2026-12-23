@@ -1785,6 +1785,55 @@ mod tests {
         }
     }
 
+    /// #37398: a closed spline's tube, 58.9626 high, picked where its seam meets a rim. Its walls
+    /// are straight along z, so in every mode each rim moves straight on and the area grows as the
+    /// height: by (h + d) / h. The seam carried on sideways gives d·h more instead (4 % here, not
+    /// 12 %).
+    #[test]
+    fn extend_takes_the_rim_when_the_point_is_where_a_spline_tubes_seam_meets_it() {
+        let (h, d) = (58.9626, 7.13725);
+        let tube = || {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "T"}));
+            let points = json!([[30.273, 0], [0, 21.1911], [-30.273, 0], [0, -21.1911]]);
+            run(&mut s, "sketch.spline.fit_point", json!({"points": points, "periodic": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "T", "distance": h, "body_name": "Tube"}));
+            s
+        };
+        for mode in ["natural", "tangent", "curvature"] {
+            for (edges, rims) in [
+                (json!([[30.273, 0, h]]), 1.0),
+                (json!([[30.273, 0, 0]]), 1.0),
+                (json!([[-30.273, 0, h]]), 1.0),
+                (json!([[30.273, 0, h], [30.273, 0, 0]]), 2.0),
+            ] {
+                let mut s = tube();
+                let want = area(&s, "Tube") * (h + rims * d) / h;
+                run(&mut s, "surface.extend", json!({"body": "Tube", "edges": edges, "distance": d, "mode": mode}));
+                let got = area(&s, "Tube");
+                assert!((got / want - 1.0).abs() < 1e-6, "{mode} {edges}: {got} != {want}");
+            }
+        }
+    }
+
+    /// The same on a cone (#37398): the line (10, 0) to (20, 24), 26 long, turned about y, picked
+    /// at the wide rim, where the line ends. Carried on by 13, half its length, its rim's radius
+    /// is 25 and its slant 39: π·(10 + 25)·39 = 1365π.
+    #[test]
+    fn extend_takes_the_rim_when_the_point_is_where_a_cones_seam_meets_it() {
+        for mode in ["natural", "tangent", "curvature"] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            run(&mut s, "sketch.line", json!({"points": [[10, 0], [20, 24]], "ids": ["slant"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.revolve", json!({"sketch": "S", "curves": ["slant"], "axis": "y", "body_name": "Cone"}));
+            run(&mut s, "surface.extend", json!({"body": "Cone", "edges": [[20, 24, 0]], "distance": 13, "mode": mode}));
+            let (got, want) = (area(&s, "Cone"), 1365.0 * std::f64::consts::PI);
+            assert!((got / want - 1.0).abs() < 1e-6, "{mode}: {got} != {want}");
+        }
+    }
+
     #[test]
     fn offset_recovers_numbered_sides_of_an_unchanged_cylinder() {
         let mut s = Session::default();
