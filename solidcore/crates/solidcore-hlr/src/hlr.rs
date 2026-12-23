@@ -1402,7 +1402,8 @@ fn lines_of_within(
     // it stands: placements that share both (repeated parts turned alike) share one tracing.
     let key = |p: &Placement| {
         let dl = p.local_dir(view.d);
-        (p.body, dl.x.to_bits(), dl.y.to_bits(), dl.z.to_bits())
+        let bits = |x: f64| if x == 0.0 { 0 } else { x.to_bits() };
+        (p.body, bits(dl.x), bits(dl.y), bits(dl.z))
     };
     // Per tracing, how many placements share it and the faces whose silhouettes are needed: all
     // of them (`None`) when one of its placements' lines are wanted, else those whose screen box
@@ -3236,6 +3237,11 @@ fn piece_geometry(
 /// A cell of the crossing grid holding more chords than this finds its pairs through a finer
 /// grid of its own ([`crossings`]): below it, testing every pair costs less than the grid.
 const CROWDED: usize = 32;
+/// The groups crossings are gathered in by pair, each on its own worker ([`crossings`]).
+const PAIR_GROUPS: usize = 64;
+/// A crossing of two tracks: the first track, its chord and the fraction along it, then the
+/// second track's.
+type Crossing = (usize, usize, f64, usize, usize, f64);
 /// The entries a crowded cell's finer grid holds at most, for each chord on it.
 const CROWD_ENTRIES: usize = 16;
 
@@ -4013,21 +4019,32 @@ fn crossings_past_of(
     let tests = found
         .iter()
         .fold(0usize, |n, (_, tests)| n.saturating_add(*tests));
-    let found: Vec<(usize, usize, f64, usize, usize, f64)> =
-        found.into_iter().flat_map(|(found, _)| found).collect();
+    let rows_found: Vec<Vec<Crossing>> = found.into_iter().map(|(found, _)| found).collect();
     // Curves that nearly coincide in projection (two fitted copies of one intersection, say)
     // cross each other again and again within their tolerance; visibility changes only where
     // the coincidence starts or ends, so such a pair keeps only its outermost crossings.
-    let mut by_pair: std::collections::BTreeMap<
-        (usize, usize),
-        Vec<(usize, usize, f64, usize, usize, f64)>,
-    > = std::collections::BTreeMap::new();
-    for c in found {
-        by_pair
-            .entry((c.0.min(c.3), c.0.max(c.3)))
-            .or_default()
-            .push(c);
-    }
+    //
+    // Each pair's crossings are gathered in the order found (row by row), into one of
+    // [`PAIR_GROUPS`] groups by pair, every group on its own worker. Which order the pairs come in
+    // changes nothing: a track's cuts are sorted before they are read ([`classify_track`]).
+    let pair = |c: &Crossing| (c.0.min(c.3), c.0.max(c.3));
+    let group_of = |c: &Crossing| {
+        let (a, b) = pair(c);
+        // In u64, so the mix is the same where usize is 32 bits wide (wasm).
+        let mix = (a as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (b as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+        mix.checked_rem(PAIR_GROUPS as u64).unwrap_or(0) as usize
+    };
+    let parted = ctx.map(&rows_found, 1, |row| {
+        let mut parts: Vec<Vec<Crossing>> = vec![Vec::new(); PAIR_GROUPS];
+        for c in row {
+            if let Some(part) = parts.get_mut(group_of(c)) {
+                part.push(*c);
+            }
+        }
+        Ok(parts)
+    })?;
+    drop(rows_found);
     // Each curve's largest chord sag, read by every pair of crossings tested below: worked out
     // once here instead of over all its chords for each pair.
     let max_sag: Vec<f64> = tracks_ro
@@ -4035,49 +4052,73 @@ fn crossings_past_of(
         .map(|t| t.sags.iter().fold(0., |m: f64, v| m.max(*v)))
         .collect();
     let sag = |t: usize| max_sag.get(t).copied().unwrap_or(0.);
-    let mut found = Vec::new();
-    for (_, mut list) in by_pair {
-        if list.len() > 8 {
-            list.sort_by(|a, b| (a.1 as f64 + a.2).total_cmp(&(b.1 as f64 + b.2)));
-            // Collapse only when the curves stay within their sag of each other between every
-            // pair of consecutive crossings (one curve seen twice); a curve that weaves across
-            // another keeps all its crossings.
-            let together = list.windows(2).all(|w| {
-                let (Some(x), Some(y)) = (w.first(), w.get(1)) else {
-                    return false;
-                };
-                let (Some(ta), Some(tb)) = (tracks_ro.get(x.0), tracks_ro.get(x.3)) else {
-                    return false;
-                };
-                let mid = 0.5
-                    * (sample_param(tracks_ro, x.0, x.1, x.2)
-                        + sample_param(tracks_ro, y.0, y.1, y.2));
-                let Some(pa) = ctx.scene.get(ta.placement) else {
-                    return false;
-                };
-                let q = ctx.view.screen(pa.apply(ta.c3().at(mid)));
-                let reach = 4. * (sag(x.0) + sag(x.3)) + tol;
-                // Only the other curve's chords between its two crossings (and one either side).
-                let (j0, j1) = (x.4.min(y.4).saturating_sub(1), x.4.max(y.4) + 2);
-                tb.samples
-                    .get(j0..j1.min(tb.samples.len()))
-                    .is_some_and(|run| {
-                        run.windows(2).any(|w| match (w.first(), w.get(1)) {
-                            (Some(a), Some(b)) => point_segment(q, a.1, b.1) <= reach,
-                            _ => false,
+    let groups: Vec<usize> = (0..PAIR_GROUPS).collect();
+    let kept = ctx.map(&groups, 1, |&g| {
+        // The group's crossings, in the order found, then by pair (a stable sort keeps each
+        // pair's in the order found).
+        let mut all: Vec<Crossing> = parted
+            .iter()
+            .flat_map(|parts| parts.get(g).into_iter().flatten().copied())
+            .collect();
+        all.sort_by_key(pair);
+        let mut kept = Vec::new();
+        let mut from = 0usize;
+        while let Some(first) = all.get(from) {
+            let key = pair(first);
+            let to = all
+                .get(from..)
+                .and_then(|rest| rest.iter().position(|d| pair(d) != key))
+                .map_or(all.len(), |n| from + n);
+            let mut list = all.get(from..to).unwrap_or(&[]).to_vec();
+            from = to;
+            if list.len() > 8 {
+                if ctx.cancelled() {
+                    return Err(HlrError::Cancelled);
+                }
+                list.sort_by(|a, b| (a.1 as f64 + a.2).total_cmp(&(b.1 as f64 + b.2)));
+                // Collapse only when the curves stay within their sag of each other between every
+                // pair of consecutive crossings (one curve seen twice); a curve that weaves across
+                // another keeps all its crossings.
+                let together = list.windows(2).all(|w| {
+                    let (Some(x), Some(y)) = (w.first(), w.get(1)) else {
+                        return false;
+                    };
+                    let (Some(ta), Some(tb)) = (tracks_ro.get(x.0), tracks_ro.get(x.3)) else {
+                        return false;
+                    };
+                    let mid = 0.5
+                        * (sample_param(tracks_ro, x.0, x.1, x.2)
+                            + sample_param(tracks_ro, y.0, y.1, y.2));
+                    let Some(pa) = ctx.scene.get(ta.placement) else {
+                        return false;
+                    };
+                    let q = ctx.view.screen(pa.apply(ta.c3().at(mid)));
+                    let reach = 4. * (sag(x.0) + sag(x.3)) + tol;
+                    // Only the other curve's chords between its two crossings (and one either side).
+                    let (j0, j1) = (x.4.min(y.4).saturating_sub(1), x.4.max(y.4) + 2);
+                    tb.samples
+                        .get(j0..j1.min(tb.samples.len()))
+                        .is_some_and(|run| {
+                            run.windows(2).any(|w| match (w.first(), w.get(1)) {
+                                (Some(a), Some(b)) => point_segment(q, a.1, b.1) <= reach,
+                                _ => false,
+                            })
                         })
-                    })
-            });
-            if together {
-                let (Some(first), Some(last)) = (list.first().copied(), list.last().copied())
-                else {
-                    continue;
-                };
-                list = vec![first, last];
+                });
+                if together {
+                    let (Some(first), Some(last)) = (list.first().copied(), list.last().copied())
+                    else {
+                        continue;
+                    };
+                    list = vec![first, last];
+                }
             }
+            kept.extend(list);
         }
-        found.extend(list);
-    }
+        Ok(kept)
+    })?;
+    drop(parted);
+    let found: Vec<Crossing> = kept.into_iter().flatten().collect();
     let count = found.len();
     let refined = ctx.map(&found, 256, |&(ta, ia, u, tb, ib, v)| {
         Ok(refine(

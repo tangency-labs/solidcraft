@@ -196,6 +196,24 @@ pub enum ExtendRefusal {
     /// reaches it was not bracketed or not found, or the arc lengths' certified enclosures
     /// were not narrow enough. Names no distance.
     LengthNotMet,
+    /// A trimmed edge moved across its surface past its radius of curvature on the surface:
+    /// its offset's geodesics cross and the offset folds over itself
+    /// ([`crate::topology::brep::trim_extend::curved`]). A shorter distance may not fold.
+    /// Names no distance.
+    Folds,
+    /// A trimmed edge's offset, or a geodesic carrying a neighbour to it, runs out of the
+    /// surface's parameter box past a side that is not continued
+    /// ([`crate::topology::brep::trim_extend::curved`]). A shorter distance may stay on it.
+    /// Names no distance.
+    LeavesSurface,
+    /// A trimmed face's grown trim runs past the sides its surface was continued across
+    /// ([`crate::topology::brep::trim_extend::curved`]). A shorter distance may not. Names no
+    /// distance.
+    PastContinuation,
+    /// A trimmed face's grown trim crosses the face's own outline
+    /// ([`crate::topology::brep::trim_extend::curved`]). A shorter distance may not. Names no
+    /// distance.
+    CrossesOutline,
 }
 
 /// An extended surface and its certified bounds.
@@ -390,13 +408,10 @@ impl Surface {
             }
             let bound = grown.bound();
             let out = grown.surface(side)?;
-            if !knot_fixup_preserves(out.u_knots()) || !knot_fixup_preserves(out.v_knots()) {
+            let Some(made) = extension_surface(net, &out) else {
                 return Ok(Some((None, f64::INFINITY)));
-            }
-            Ok(Some((
-                Some(Surface::from(BSplineSurface::from_gw_nurb(&out))),
-                bound,
-            )))
+            };
+            Ok(Some((Some(Surface::from(made)), bound)))
         };
         // a length past the measure's leaf budget is no measurement, as a leaf not converged
         let across = |m: &Option<Surface>| match m
@@ -450,7 +465,7 @@ impl Surface {
         // length across at the turn; where that is not proved, the ask goes on as before. A
         // distance below the side's resolution is no extension, as on every path.
         if how == Continuity::Natural {
-            let named = match turn_across(k, &source, at, side)? {
+            let named = match turn_across(k, net, &source, at, side)? {
                 Some(Turn::Closed) => Some(None),
                 Some(Turn::Across(lower, upper)) if distance > upper => Some(Some(lower)),
                 _ => None,
@@ -588,7 +603,10 @@ impl Surface {
         let SurfaceKind::BSpline(b) = self.kind() else {
             return Ok(None);
         };
-        let Some(Ok(source)) = b.gw_nurb().map(|net| Local::of(net, side)) else {
+        let Some(net) = b.gw_nurb() else {
+            return Ok(None);
+        };
+        let Ok(source) = Local::of(net, side) else {
             return Ok(None);
         };
         let end = if side.is_high() {
@@ -599,7 +617,7 @@ impl Surface {
         if side.at(dom) != end {
             return Ok(None);
         }
-        turn_across(k, &source, at, side)
+        turn_across(k, net, &source, at, side)
     }
 }
 
@@ -609,7 +627,13 @@ impl Surface {
 /// the extension there is not made or its length not measured to a converged enclosure. The
 /// probe's own failures are that too (it decides nothing the ask did not), but for a
 /// cancellation or an unported path.
-fn turn_across(k: &Kernel, source: &Local, at: &Extent2d, side: BoxSide) -> Result<Option<Turn>> {
+fn turn_across(
+    k: &Kernel,
+    net: &Net,
+    source: &Local,
+    at: &Extent2d,
+    side: BoxSide,
+) -> Result<Option<Turn>> {
     let probe = || -> Result<Option<Turn>> {
         let Some(e) = source.natural_turn()? else {
             return Ok(None);
@@ -624,11 +648,10 @@ fn turn_across(k: &Kernel, source: &Local, at: &Extent2d, side: BoxSide) -> Resu
             return Ok(None);
         }
         let out = grown.surface(side)?;
-        if !knot_fixup_preserves(out.u_knots()) || !knot_fixup_preserves(out.v_knots()) {
+        let Some(made) = extension_surface(net, &out) else {
             return Ok(None);
-        }
-        let a = Surface::from(BSplineSurface::from_gw_nurb(&out))
-            .length_across_side(k, at, side, REL)?;
+        };
+        let a = Surface::from(made).length_across_side(k, at, side, REL)?;
         let (lower, upper) = (a.enclosure.lower, a.enclosure.upper);
         Ok((a.converged && lower > 0.0 && upper.is_finite()).then_some(Turn::Across(lower, upper)))
     };
@@ -1195,27 +1218,40 @@ fn sub(x: H, y: H) -> H {
     lin(1.0, x, -1.0, y)
 }
 
-/// The smallest product magnitude whose fused remainder ([`exact_leg`]) is a normal number:
-/// below it the remainder may underflow to 0 and read as exact when it is not.
+/// The smallest product magnitude whose fused remainder ([`leg_rounding`]) is a normal
+/// number: below it the remainder may underflow to 0 and read as exact when it is not.
 const EXACT_PRODUCT_FLOOR: f64 = f64::MIN_POSITIVE / (f64::EPSILON * f64::EPSILON);
 
-/// Whether [`lin`]`(a, x, -1, y)`'s coordinate `fl(fl(a x) - y)` is `a x - y` exactly: the
-/// product exact (its fused remainder 0, the product past [`EXACT_PRODUCT_FLOOR`] or `a` or `x`
-/// zero) and the difference exact, by Sterbenz's lemma (`y / 2 <= a x <= 2 y`, of one sign) or
-/// a zero operand. Equal end weights give `a` 1 and a difference of exactly 0.
-fn exact_leg(a: f64, x: f64, y: f64) -> bool {
+/// A bound on how far `l`, [`lin`]`(a, x, -1, y)`'s coordinate `fl(fl(a x) - y)`, is from
+/// `a x - y`: the product's rounding `|a x - fl(a x)|`, which its fused remainder gives
+/// exactly (the product past [`EXACT_PRODUCT_FLOOR`], or `a` or `x` zero), and the
+/// difference's, none where it is exact by Sterbenz's lemma (`y / 2 <= a x <= 2 y`, of one
+/// sign) or a zero operand, else one rounding of `l`. `0` for a leg computed exactly: rows
+/// straight in that coordinate, or equal end weights (`a` 1, a difference of exactly 0).
+/// `None` where the remainder is not exact: a product not finite, or below the floor.
+fn leg_rounding(a: f64, x: f64, y: f64, l: f64) -> Option<f64> {
     let ax = a * x;
-    let product_exact = if ax == 0.0 {
-        a == 0.0 || x == 0.0
+    let product = if ax == 0.0 {
+        if a == 0.0 || x == 0.0 {
+            0.0
+        } else {
+            return None;
+        }
+    } else if ax.is_finite() && ax.abs() >= EXACT_PRODUCT_FLOOR {
+        a.mul_add(x, -ax).abs()
     } else {
-        ax.is_finite() && ax.abs() >= EXACT_PRODUCT_FLOOR && a.mul_add(x, -ax) == 0.0
+        return None;
     };
-    product_exact
-        && (ax == 0.0
-            || y == 0.0
-            || (ax.is_sign_negative() == y.is_sign_negative()
-                && ax.abs() <= 2.0 * y.abs()
-                && y.abs() <= 2.0 * ax.abs()))
+    let exact_difference = ax == 0.0
+        || y == 0.0
+        || (ax.is_sign_negative() == y.is_sign_negative()
+            && ax.abs() <= 2.0 * y.abs()
+            && y.abs() <= 2.0 * ax.abs());
+    Some(if exact_difference {
+        product
+    } else {
+        product + gamma(1) * l.abs()
+    })
 }
 
 fn dot4(x: H, y: H) -> f64 {
@@ -1992,9 +2028,10 @@ impl Local {
     /// written by degree elevation over `[b, b + e]`: the points `H_n + (i e / h) (rho H_n -
     /// H_(n-1))`, all four coordinates. Its bound: the points' rounding, each coordinate's from
     /// that coordinate's terms (the weight's too, alone), and where a leg coordinate `rho
-    /// H_n - H_(n-1)` is computed exactly ([`exact_leg`]: rows straight in it, or equal end
-    /// weights, make it exactly 0), from that leg as computed: only `t`'s and the point's
-    /// roundings are left (#13714).
+    /// H_n - H_(n-1)` is computed exactly (rows straight in it, or equal end weights, make it
+    /// exactly 0), from that leg as computed: only `t`'s and the point's roundings are left
+    /// (#13714); where it is not, from the leg's own rounding ([`leg_rounding`]) carried out
+    /// to `t`, where that is smaller than its terms' (#30027).
     fn ruled(&self, e: f64) -> Result<Self> {
         let b = self.end()?;
         let h = b - self.before_end(0)?;
@@ -2018,6 +2055,31 @@ impl Local {
         } else {
             1.0
         };
+        // How far that rho is from the rows' largest ratio itself (module docs): one division's
+        // rounding, read off the fused remainder `w_(n-1) - rho w_n` (exact, a division's
+        // residual) of each row whose ratio rounds to it, the largest ratio among them; 0
+        // where those divide exactly (and on polynomial rows). Each leg coordinate is off its
+        // construction's by this times `|H_n|` besides its own rounding.
+        #[allow(clippy::float_cmp)] // the same division as rho's, not a tolerance
+        let rho_off = if self.rational {
+            ends.iter()
+                .filter(|(pn, pn1)| pn1[3] / pn[3] == rho)
+                .map(|(pn, pn1)| {
+                    // (the residual is exact only past underflow: below the floor, one
+                    // division's relative rounding instead)
+                    let off = ((-rho).mul_add(pn[3], pn1[3]) / pn[3]).abs() * (1.0 + gamma(2));
+                    let exact =
+                        pn[3].abs() >= EXACT_PRODUCT_FLOOR && pn1[3].abs() >= EXACT_PRODUCT_FLOOR;
+                    if exact && off.is_finite() {
+                        off
+                    } else {
+                        gamma(1) * rho.abs()
+                    }
+                })
+                .fold(0.0_f64, f64::max)
+        } else {
+            0.0
+        };
         let (mut err, mut err_w, mut ext) = (0.0_f64, 0.0_f64, Vec::new());
         for (pn, pn1) in ends {
             let leg = lin(rho, pn, -1.0, pn1);
@@ -2036,13 +2098,25 @@ impl Local {
             // coordinate's terms at the largest coordinate's size instead made the bound of a
             // side extended after another the grown net's size times `p e / h`, growing as
             // the distance squared (#13714)
+            // A leg coordinate whose product rounds carries that rounding, which its fused
+            // remainder gives exactly ([`leg_rounding`]), out to `t` and no more: the bound is
+            // that times `p e / h` and the rest as for an exact leg, or the terms' where they
+            // are smaller. Taking the leg's rounding at its terms' size instead held a side of
+            // a short rational arc far from the origin (a 1e-4 round at 17000, ruled 3000:
+            // `p e / h` about 4e7) to `gamma_6` of the part's size times that, a bound of
+            // 4.9e-3 against the distance's 3e-3 allowance; its own rounding (and rho's)
+            // bounds it by 5.0e-4 (#30027). The rounding of rho itself (`rho_off`) is carried
+            // out the same way, on both bounds (the terms' `gamma_6` counts the leg's, `t`'s
+            // and the point's roundings, not the division that made rho).
             let coordinate = |((pj, p1j), lj): ((&f64, &f64), &f64)| {
-                let leg_size = if exact_leg(rho, *pj, *p1j) {
-                    lj.abs()
-                } else {
-                    rho.abs() * pj.abs() + p1j.abs()
-                };
-                gamma(6) * (pj.abs() + c * pf * leg_size)
+                let terms = gamma(6) * (pj.abs() + c * pf * (rho.abs() * pj.abs() + p1j.abs()))
+                    + c * pf * rho_off * pj.abs() * (1.0 + gamma(3));
+                leg_rounding(rho, *pj, *p1j, *lj).map_or(terms, |r| {
+                    let leg = r + rho_off * pj.abs();
+                    terms.min(
+                        c * pf * leg * (1.0 + gamma(3)) + gamma(6) * (pj.abs() + c * pf * lj.abs()),
+                    )
+                })
             };
             let coordinates = || pn.iter().zip(pn1.iter()).zip(leg.iter());
             err = coordinates().fold(err, |m, x| m.max(coordinate(x)));
@@ -2338,6 +2412,50 @@ fn merge_scale(a: f64, end: f64) -> f64 {
     EFF_ZERO_PARAM.max(scaled_zero2(&a, &end))
 }
 
+/// The surface of `out`, an extension of `net`: `None` where one of its spans is one the knot
+/// fixup would merge or spread, unless `net` already carries so short a span of its own. A
+/// spline keeps such breaks as it was built with them, and its extension keeps them too, on
+/// its own knots (moving a knot without the control points makes another surface).
+fn extension_surface(net: &Net, out: &Net) -> Option<BSplineSurface> {
+    if knot_fixup_preserves(out.u_knots()) && knot_fixup_preserves(out.v_knots()) {
+        return Some(BSplineSurface::from_gw_nurb(out));
+    }
+    (knots_carried(net.u_knots(), out.u_knots()) && knots_carried(net.v_knots(), out.v_knots()))
+        .then(|| BSplineSurface::keeping_knots(out))
+}
+
+/// Whether the knots `out` of an extension can stand as they are: the fixup leaves them
+/// ([`knot_fixup_preserves`]), or `source` has a distinct span shorter than the fixup's scale
+/// and none of `out`'s is shorter than the shortest of those (a span of the source, or its
+/// mirror image, each within the rounding of its two ends).
+fn knots_carried(source: &[f64], out: &[f64]) -> bool {
+    if knot_fixup_preserves(out) {
+        return true;
+    }
+    let (Some((&a, &b)), Some((&first, &last))) = (
+        source.first().zip(source.last()),
+        out.first().zip(out.last()),
+    ) else {
+        return false;
+    };
+    let own = source
+        .windows(2)
+        .filter_map(|pair| match pair {
+            [x, y] if y > x => Some(y - x),
+            _ => None,
+        })
+        .fold(f64::INFINITY, f64::min);
+    if own >= merge_scale(a, b) {
+        return false;
+    }
+    let floor = own - 4.0 * f64::EPSILON * first.abs().max(last.abs());
+    out.iter().all(|knot| knot.is_finite())
+        && out.windows(2).all(|pair| match pair {
+            [x, y] => x.to_bits() == y.to_bits() || (y > x && y - x >= floor),
+            _ => false,
+        })
+}
+
 /// Every distinct span must survive both knot fixup passes at the scale of the final ends.
 /// The two tests use the same floating-point subtraction and scale as the fixup. Check the
 /// actual result knots, including any interior spans made by the extension.
@@ -2623,7 +2741,7 @@ mod measure;
 mod sides;
 mod uniform;
 pub use sides::round_the_axis;
-pub use sides::{ExtendedSides, SideExtension};
+pub use sides::{AxisRun, ExtendedSides, SideExtension};
 
 #[cfg(any(test, feature = "test-support"))]
 #[allow(

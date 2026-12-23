@@ -1353,6 +1353,7 @@ mod tests {
     #[test]
     fn a_mirrored_ring_cuts_its_image_too_wherever_the_mirror_plane_lies() {
         use super::super::symmetry::Symmetry;
+        use cad_geom::symmetry::SymmetryMap;
         let sheet = |points: &[[f64; 2]], faces: &[[usize; 4]]| Cage {
             points: points.iter().map(|&[x, y]| Vec3::new(x, y, 0.0)).collect(),
             faces: faces.iter().map(|f| f.to_vec()).collect(),
@@ -1399,7 +1400,7 @@ mod tests {
         // A plane through two opposite corners: the image crosses the ring and splits its seam.
         let square = sheet(&[[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]], &[[0, 1, 2, 3]]);
         let diagonal = cad_geom::symmetry::MirrorPlane::new(Vec3::new(1.0, -1.0, 0.0).normalized().unwrap(), 0.0).unwrap();
-        let symmetry = Symmetry::of(diagonal, vec![0, 3, 2, 1]);
+        let symmetry = Symmetry::of(SymmetryMap::Mirror(diagonal), vec![0, 3, 2, 1]);
         let expected = (
             vec![[0.0, 1.0], [1.0, 0.0], [1.0, 1.0], [1.0, 4.0], [4.0, 1.0]],
             vec![[[0.0, 1.0], [1.0, 1.0]], [[1.0, 0.0], [1.0, 1.0]], [[1.0, 1.0], [1.0, 4.0]], [[1.0, 1.0], [4.0, 1.0]]],

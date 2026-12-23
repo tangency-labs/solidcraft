@@ -8,7 +8,7 @@
 //! name, unit or expression is valid, stays the document's to check, with its messages.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
@@ -567,6 +567,32 @@ impl FailedFeature {
     }
 }
 
+/// A feature whose warning a change changed: its name and its warning now.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WarnedFeature {
+    /// The feature's name.
+    pub feature: String,
+    /// Its warning after the change; `null` when the change ended the warning it had.
+    pub warning: Option<String>,
+}
+
+impl WarnedFeature {
+    /// Each feature's warning by id, kept before a change to compare with after it.
+    pub fn before(results: &[solidcraft_doc::FeatureResult]) -> HashMap<u64, Option<String>> {
+        results.iter().map(|r| (r.id, r.warning.clone())).collect()
+    }
+
+    /// The features of `results` whose warning is not the one they had `before`, in timeline
+    /// order. A feature that fails is left out: `errors` names it.
+    pub fn changed(before: &HashMap<u64, Option<String>>, results: &[solidcraft_doc::FeatureResult]) -> Vec<WarnedFeature> {
+        results
+            .iter()
+            .filter(|r| before.get(&r.id).map_or(r.warning.is_some(), |w| *w != r.warning) && FailedFeature::message(r).is_none())
+            .map(|r| WarnedFeature { feature: r.name.clone(), warning: r.warning.clone() })
+            .collect()
+    }
+}
+
 /// A feature a configuration rule switched on or off.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SwitchedFeature {
@@ -619,6 +645,9 @@ pub enum ParamChangedBody {
         restored: usize,
         /// The features that failed to rebuild.
         errors: Vec<FailedFeature>,
+        /// The features whose warning the change gave, changed or ended, when there are any.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        warnings: Vec<WarnedFeature>,
         /// The features the configuration rules switched, when they did.
         #[serde(skip_serializing_if = "Vec::is_empty")]
         switched: Vec<SwitchedFeature>,
@@ -658,6 +687,9 @@ pub struct ParamChangedOne {
     pub restored: usize,
     /// The features that failed to rebuild.
     pub errors: Vec<FailedFeature>,
+    /// The features whose warning the change gave, changed or ended, when there are any.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<WarnedFeature>,
 }
 
 /// List the parameters: the user's, the sketch dimensions' and the feature inputs', favourites
