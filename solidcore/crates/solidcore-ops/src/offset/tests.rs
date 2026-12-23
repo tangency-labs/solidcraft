@@ -21363,3 +21363,88 @@ fn in_line_slots_whose_bridge_is_thinner_than_two_walls_shell_with_the_bridge_so
         assert!(rel(got, want) < 1e-9, "w={w}: {got} != {want}");
     }
 }
+
+/// solidcraft#37984: a 30 x 12 x 5 block with a pocket 15 long (x 6..21, y `y0`..8) from its top,
+/// the floor tilted along x by `tilt` degrees from `step` under the top at x = 6, shelled `wall`
+/// inward open at the bottom. The offset took the floor and the top, less than half a degree
+/// apart, for one smooth face.
+///
+/// In section the pocket's floor is `s(x) = step + (x - 6) tan a` under the top, so
+/// the pocket holds `(8 - max(0, y0)) (s(21)^2 - max(0, s(6))^2) / (2 tan a)`. Grown by the
+/// wall `t` the floor is `s(x) + t (1 / cos a - 1)` under the cavity's top, over x from 6 - t to
+/// 21 + t where that is positive, and the grown pocket runs in y from the wall's own `t` to
+/// 8 + t: 8 again. The cavity is `(30 - 2t)(12 - 2t)(5 - t)` less that.
+#[test]
+#[allow(clippy::disallowed_methods)] // the closed form, not ops geometry
+fn a_pocket_tilted_by_less_than_half_a_degree_shells() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    all_fixes();
+    let wall = 0.3;
+    let mut failures = Vec::new();
+    for (y0, step, tilt) in [
+        // open at y = 0, the floor starting outside the top, on it, and just under it
+        (-1.0, -1.5e-5, 0.46),
+        (-1.0, 0.0, 0.46),
+        (0.0, 0.0, 0.46),
+        (-1.0, 1.0e-3, 0.2),
+        (-1.0, 1.0e-3, 0.46),
+        // 1.5e-5 of the block left along y = 0
+        (1.5e-5, -1.5e-5, 0.2),
+        (1.5e-5, 0.0, 0.46),
+        (1.5e-5, 1.1e-5, 0.46),
+        (1.5e-5, 1.0e-3, 0.2),
+        // tilts the shell built before
+        (-1.0, 0.0, 0.2),
+        (-1.0, 1.0e-3, 0.55),
+        (-1.0, 0.02, 0.2),
+        // almost nothing
+        (-1.0, 0.0, 0.05),
+        (-1.0, 1.0e-3, 0.02),
+    ] {
+        let (sin, cos) = det::sin_cos(f64::to_radians(tilt));
+        let tan = sin / cos;
+        let section = [
+            (6.0, 5.0 - step),
+            (21.0, 5.0 - step - 15.0 * tan),
+            (21.0, 9.0),
+            (6.0, 9.0),
+        ];
+        let lines = [0, 1, 2, 3].map(|i| {
+            let ((x, z), (u, w)) = (section[i], section[(i + 1) % 4]);
+            Curve::Line {
+                start: [x, y0, z],
+                end: [u, y0, w],
+            }
+        });
+        let along = [0.0, 1.0, 0.0];
+        let tool = extrude(&lines, along, 8.0 - y0, 0.0, DraftCorner::Curvature, true).unwrap();
+        let b = make_box([0.0; 3], [30.0, 12.0, 5.0]).unwrap();
+        let b = crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let under = |a: f64, b: f64| (b * b - a.max(0.0) * a.max(0.0)) / (2.0 * tan);
+        let pocket = (8.0 - y0.max(0.0)) * under(step, step + 15.0 * tan);
+        let what = format!("y {y0}, step {step}, {tilt} degrees");
+        let solid = 1800.0 - pocket;
+        assert!(rel(volume(&b), solid) < 1e-9, "{what}: {}", volume(&b));
+        let more = step + wall * (1.0 / cos - 1.0);
+        let grown = 8.0 * under(more - wall * tan, more + (15.0 + wall) * tan);
+        let cavity = (30.0 - 2.0 * wall) * (12.0 - 2.0 * wall) * (5.0 - wall) - grown;
+        let o = order(&b);
+        let open = face(&b, &o, |bx| {
+            bx.min().z.abs() < 1e-8 && bx.max().z.abs() < 1e-8
+        });
+        if let Err(e) = shell(&b, &o, &[open], -wall) {
+            failures.push(format!("{what}: {e}"));
+            continue;
+        }
+        let (got, want) = (volume(&b), solid - cavity);
+        if rel(got, want) > 1e-9
+            || !b.is_manifold_solid().unwrap()
+            || b.check(crate::CheckLevel::All).unwrap().failures > 0
+        {
+            failures.push(format!("{what}: {got} {want}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

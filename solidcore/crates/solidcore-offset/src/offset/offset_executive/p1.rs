@@ -536,6 +536,14 @@ impl OffsetExecutive {
         self.tangency_tol_radians = OffsetGeometryCreation::default_tangency_tol_radians();
     }
 
+    /// Counts faces as smooth only within `tangency` radians, where a shell's try gives its own
+    /// angle ([`super::open_splits::ShellTry`]).
+    pub(super) fn use_finer_tangency(&mut self, tangency: Option<f64>) {
+        if let Some(tangency) = tangency {
+            self.tangency_tol_radians = tangency;
+        }
+    }
+
     /// Offset distance supplied by the geometry creator.
     pub const fn offset_distance(&self) -> f64 {
         self.offset_distance
