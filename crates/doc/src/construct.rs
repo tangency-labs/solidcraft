@@ -773,18 +773,22 @@ pub(crate) fn point(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
             if let Some(v) = edges.as_deref().and_then(|names| named_vertex(ctx.st, *at, names)) {
                 return Ok(v);
             }
+            // An edge of the corner that is gone (its feature suppressed or deleted) takes the
+            // corner with it: only a vertex still at the pick stands in, never one elsewhere.
+            let lost =
+                edges.as_deref().and_then(|names| names.iter().find(|n| bodies(ctx.st).all(|b| crate::name_lookup::locate_edge(b, n, *at).is_err())));
             let mut best: Option<(f64, Vec3)> = None;
             for b in bodies(ctx.st) {
                 let tol = (b.body.size() * 1e-3).max(1e-3);
                 let Ok(ends) = b.body.edge_ends(tol) else { continue };
                 for v in ends.into_iter().flatten() {
                     let d = v.dist(*at);
-                    if best.is_none_or(|(bd, _)| d < bd) {
+                    if (lost.is_none() || d <= tol) && best.is_none_or(|(bd, _)| d < bd) {
                         best = Some((d, v));
                     }
                 }
             }
-            best.map(|(_, v)| v).ok_or_else(|| bad("there is no vertex"))
+            best.map(|(_, v)| v).ok_or_else(|| lost.map_or_else(|| bad("there is no vertex"), |n| DocError::reselect(n.as_str())))
         }
         GeoRef::ConstructPoint { feature } => match construct(ctx, *feature)? {
             ConstructGeom::Point(p) => Ok(*p),

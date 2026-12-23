@@ -1868,6 +1868,28 @@ fn a_vertex_where_another_bodys_edge_runs_past_stays_its_corner() {
     }
 }
 
+/// A vertex whose box is suppressed or deleted is gone: the point and plane on it say to pick
+/// again, instead of moving to the nearest corner of another body.
+#[test]
+fn a_vertex_whose_body_is_gone_does_not_move_to_another_bodys_corner() {
+    for gone in ["timeline.suppress", "timeline.delete"] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Base"}));
+        run(&mut s, "solid.box", json!({"corner": [50, 0, 0], "length": 10, "width": 10, "height": 20, "body_name": "Post"}));
+        let pin = run(&mut s, "construct.point.vertex", json!({"point": {"vertex": [60, 10, 20]}, "name": "Pin"}))["feature"].as_u64().unwrap();
+        let top = run(&mut s, "construct.plane.offset", json!({"base": "XY", "through": {"vertex": [60, 10, 20]}, "name": "Cap"}))["feature"]
+            .as_u64()
+            .unwrap();
+        run(&mut s, gone, json!({"feature": "Box2"}));
+        for (name, id) in [("Pin", pin), ("Cap", top)] {
+            let error = s.model.result(id).and_then(|r| r.error.clone()).unwrap_or_default();
+            assert!(error.contains("reselect it"), "{gone} {name}: {error:?}");
+        }
+        assert!(construction_points(&s).iter().all(|p| p.1 != "Pin"), "{gone}: the point moved");
+        assert!(construction_planes(&s).iter().all(|p| p.1 != "Cap"), "{gone}: the plane moved");
+    }
+}
+
 /// In a component moved 50 mm along X, picks given in the world land on its geometry, and the
 /// axis and point move with the occurrence.
 #[test]
