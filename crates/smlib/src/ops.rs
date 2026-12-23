@@ -451,6 +451,51 @@ impl Brep {
         r
     }
 
+    /// [`Brep::blend_dropping`] as a caller's last try (solidcore#3466): a blend refused as running
+    /// into an open run of walls square to its face, that its edge runs into at its end, built
+    /// cut off by those walls carried on (`solidcore_ops::BlendOptions::square_wall_runs`).
+    pub fn blend_dropping_into_square_walls(
+        &self,
+        kind: Blend,
+        turn: Turn,
+        edges: &[[f64; 3]],
+        sizes: &[f64],
+        tolerance: f64,
+    ) -> Result<(Brep, Vec<bool>)> {
+        if edges.len() > MAX_POINTS || edges.is_empty() || sizes.len() != edges.len() {
+            return Err(Error::Argument);
+        }
+        let r =
+            core::blend::blend_dropping_into_square_walls(self.core(), kind, turn, core::blend::Edges::Nearest { points: edges, tolerance }, sizes)
+                .map(|(b, d)| (Brep::made_core(b), d));
+        trace::call(
+            "blend_dropping_into_square_walls",
+            &[self],
+            &r,
+            |(b, _)| vec![b.id],
+            || json!({"kind": kind.word(), "turn": turn.word(), "edges": trace::picks(self, PickKind::Edge, edges, tolerance), "sizes": sizes}),
+        );
+        r
+    }
+
+    /// [`Brep::blend_dropping_into_square_walls`] taking edge indices directly in SMLib's edge
+    /// order instead of picking them by 3D proximity.
+    pub fn blend_dropping_edges_into_square_walls(&self, kind: Blend, turn: Turn, edges: &[usize], sizes: &[f64]) -> Result<(Brep, Vec<bool>)> {
+        if edges.len() > MAX_POINTS || edges.is_empty() || sizes.len() != edges.len() {
+            return Err(Error::Argument);
+        }
+        let r = core::blend::blend_dropping_into_square_walls(self.core(), kind, turn, core::blend::Edges::Native(edges), sizes)
+            .map(|(b, d)| (Brep::made_core(b), d));
+        trace::call(
+            "blend_dropping_into_square_walls",
+            &[self],
+            &r,
+            |(b, _)| vec![b.id],
+            || json!({"kind": kind.word(), "turn": turn.word(), "edges": traced_edge_indices(edges), "sizes": sizes}),
+        );
+        r
+    }
+
     /// [`Brep::blend_dropping`] taking edge indices directly in SMLib's edge order instead of
     /// picking them by 3D proximity.
     pub fn blend_dropping_edges(&self, kind: Blend, turn: Turn, edges: &[usize], sizes: &[f64]) -> Result<(Brep, Vec<bool>)> {
@@ -796,9 +841,19 @@ impl Brep {
     /// Hollow the solid as in [`Brep::shell`], opening the faces at the given indices in this
     /// body's face order. An empty selection gives a closed hollow body.
     pub fn shell_faces(&self, open: &[usize], thickness: f64) -> Result<Brep> {
-        let r = core::offset::shell_faces(self.core(), open, thickness).map(Brep::made_core);
+        self.shell_faces_with_walls(open, thickness).map(|(made, _)| made)
+    }
+
+    /// [`Brep::shell_faces`], with each place where a feature the shell left solid leaves the
+    /// wall thicker than asked (its faces cannot be offset by the wall): none for most shells.
+    pub fn shell_faces_with_walls(&self, open: &[usize], thickness: f64) -> Result<(Brep, Vec<crate::ThickWall>)> {
+        let mut walls = Vec::new();
+        let r = core::offset::shell_faces(self.core(), open, thickness).map(|(made, thick)| {
+            walls = thick;
+            Brep::made_core(made)
+        });
         trace::made("shell", &[self], &r, || json!({"open_faces": traced_face_indices(open), "thickness": thickness}));
-        r
+        r.map(|made| (made, walls))
     }
 
     /// The solid with the faces nearest to `faces` (each within `tolerance`) moved `distance`
