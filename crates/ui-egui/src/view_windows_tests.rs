@@ -52,10 +52,10 @@ fn install_renderer() {
 }
 
 fn install_renderer_with_output(observe: impl Fn(egui::ViewportId, &egui::PlatformOutput) + 'static) {
-    install_renderer_at(|| None, observe);
+    install_renderer_at(|_| {}, observe);
 }
 
-fn install_renderer_at(position: impl Fn() -> Option<egui::Pos2> + 'static, observe: impl Fn(egui::ViewportId, &egui::PlatformOutput) + 'static) {
+fn install_renderer_at(configure: impl Fn(&mut egui::ViewportInfo) + 'static, observe: impl Fn(egui::ViewportId, &egui::PlatformOutput) + 'static) {
     egui::Context::set_immediate_viewport_renderer(move |ctx, viewport| {
         let id = viewport.ids.this;
         assert_eq!(viewport.builder.native_owner, Some(egui::ViewportId::ROOT), "immediate view has the main window as its owner");
@@ -74,7 +74,7 @@ fn install_renderer_at(position: impl Fn() -> Option<egui::Pos2> + 'static, obse
             ..Default::default()
         };
         let mut view = info(focused);
-        view.outer_rect = position().map(|pos| egui::Rect::from_min_size(pos, SIZES.get().1));
+        configure(&mut view);
         raw.viewports.insert(id, view);
         let mut cb = viewport.viewport_ui_cb;
         let mut out = ctx.run_ui(raw, |ui| {
@@ -457,7 +457,12 @@ fn history_window_resizes_independently_of_the_bottom_dock() {
     let grid_origin = egui::pos2(40.0, 60.0);
     let origin = Rc::new(Cell::new(grid_origin));
     let observed = origin.clone();
-    let position = move || Some(observed.get());
+    let maximized = Rc::new(Cell::new(false));
+    let full = maximized.clone();
+    let position = move |view: &mut egui::ViewportInfo| {
+        view.outer_rect = Some(egui::Rect::from_min_size(observed.get(), SIZES.get().1));
+        view.maximized = Some(full.get());
+    };
     install_renderer_at(position, move |id, output| {
         if let Some(update) = &output.accesskit_update {
             let named = update.nodes.iter().filter(|(_, node)| node.role() == Role::Button);
@@ -563,6 +568,7 @@ fn history_window_resizes_independently_of_the_bottom_dock() {
         SIZES.set((WINDOW_SIZES.0, size + egui::vec2(0.0, 8.0)));
         frame(h, vec![]);
         assert_eq!(targets(), before);
+        maximized.set(false);
         origin.set(position);
         SIZES.set((WINDOW_SIZES.0, size));
         settle(h);
@@ -572,6 +578,10 @@ fn history_window_resizes_independently_of_the_bottom_dock() {
     assert!(controls().iter().all(|(_, at)| at.x > WINDOW_SIZES.1.x - 110.0 && at.y < 30.0));
     let minimum = frame_output(&mut h, vec![]).viewport_output[&window].builder.min_inner_size.unwrap();
     assert!(minimum.y >= crate::panel_runtime::native_window_chrome(&h.ctx, true) + 40.0);
+    // The first switch must preserve the grid's normal placement even if it is maximized.
+    maximized.set(true);
+    SIZES.set((WINDOW_SIZES.0, egui::vec2(1920.0, 1080.0)));
+    settle(&mut h);
     assert_eq!(change(&mut h, 0).0.y, minimum.y);
     assert_eq!(targets(), [grid, column, list]);
     // A fractional width must not wrap the last action onto another row.

@@ -16395,11 +16395,20 @@ fn desktop_panel_windows_reserve_ids_only_after_commit_and_fit_the_current_monit
     let saved = adapter.placement(&instance).unwrap();
     adapter.place(&ctx, &instance, outer.translate(egui::vec2(50.0, 20.0)));
     let out = ctx.run_ui(Default::default(), |ui| {
-        adapter.resize(ui.ctx(), &instance, Some(&saved), egui::vec2(240.0, 300.0), (min, max));
+        adapter.plan_resize(ui.ctx(), &instance, Some(&saved), egui::vec2(240.0, 300.0), (min, max)).unwrap().send(ui.ctx());
     });
     let commands = &out.viewport_output[&egui::ViewportId::ROOT].commands;
     assert!(commands.iter().any(|c| matches!(c, egui::ViewportCommand::OuterPosition(pos) if *pos == corner)));
     assert!(commands.iter().any(|c| matches!(c, egui::ViewportCommand::InnerSize(s) if *s == egui::vec2(custom.width, custom.height))));
+
+    // A window on a 1x display must send the 2x monitor's physical corner.
+    let mut input = egui::RawInput::default();
+    input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.0);
+    let out = ctx.run_ui(input, |ui| {
+        adapter.plan_resize(ui.ctx(), &instance, Some(&saved), egui::vec2(240.0, 300.0), (min, max)).unwrap().send(ui.ctx());
+    });
+    let commands = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+    assert!(commands.iter().any(|c| matches!(c, egui::ViewportCommand::OuterPosition(pos) if *pos == corner * 2.0)));
 
     adapter.commit(&[HostEffect::ReleaseNative { host: host.clone() }]);
     assert!(adapter.viewport_id(&host).is_none());

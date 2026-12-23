@@ -3,14 +3,19 @@
 use solidcraft_engine::panels::{Flow, InstanceId, Size, Zone, responsive};
 use solidcraft_theme::Tokens;
 
-use super::{DesktopNativeAdapter, NativePlacement, native_window_chrome, production};
-use crate::ui_kit::{HostChrome, panel_host_control};
+use super::{DesktopNativeAdapter, NativePlacement, NativeResize, native_window_chrome, production};
+use crate::ui_kit::{Container, HostChrome, Surface, panel_host_control};
+
+fn frame_margin(ctx: &egui::Context) -> egui::Vec2 {
+    Container::new(ctx, Surface::Panel).edge_frame(Tokens::get().dialog_body).total_margin().sum()
+}
 
 pub(super) fn constrain(ctx: &egui::Context, min: &mut Size, max: Size) {
     // Keep room for two controls even at the narrowest column width.
     let width = 2.0 * Tokens::get().form_close_size + ctx.global_style().spacing.item_spacing.x;
-    min.width = min.width.max(width).min(max.width);
-    min.height = min.height.max(native_window_chrome(ctx, true) + production::strip_height()).min(max.height);
+    let margin = frame_margin(ctx);
+    min.width = min.width.max(width + margin.x).min(max.width);
+    min.height = min.height.max(native_window_chrome(ctx, true) + production::strip_height() + margin.y).min(max.height);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -22,11 +27,11 @@ enum View {
 }
 
 impl View {
-    fn current(size: Size) -> Self {
+    fn current(size: Size, body_width: f32) -> Self {
         match responsive(Zone::Window, size, None) {
             Ok((Flow::Wide, _)) if production::tall_height(size.height) => Self::Grid,
             Ok((Flow::Wide, _)) => Self::Strip,
-            _ if crate::timeline_left::names_fit(size.width) => Self::List,
+            _ if crate::timeline_left::names_fit(body_width) => Self::List,
             _ => Self::Column,
         }
     }
@@ -45,6 +50,7 @@ impl View {
 pub(super) struct HistoryWindow {
     order: Option<(View, [View; 3])>,
     placements: [Option<NativePlacement>; 4],
+    list: Option<NativeResize>,
     requested: Option<View>,
     waiting: Option<(egui::Vec2, f64)>,
     header_height: f32,
@@ -61,23 +67,45 @@ impl HistoryWindow {
         self.waiting = None;
     }
 
-    pub(super) fn header(&mut self, ui: &mut egui::Ui, outer: Size, min: Size) {
-        let current = View::current(outer);
-        // Ignore the old or intermediate shape until the OS completes a resize.
-        // If a window manager refuses the request, use the actual shape again.
-        // The layout can change before the final size arrives. Allow for pixel rounding.
-        let size = egui::vec2(outer.width, outer.height);
-        let waiting = self.waiting.is_some_and(|(target, until)| (target - size).abs().max_elem() > 1.0 && ui.input(|i| i.time) < until);
-        if !waiting {
+    /// Only a confirmed resize supersedes a pending automatic fit after a drop.
+    pub(super) fn prepare(&mut self, ctx: &egui::Context, desktop: &DesktopNativeAdapter, active: &InstanceId, bounds: (Size, Size)) -> bool {
+        let saved = self.placements[View::List as usize].as_ref();
+        let plan = |bounds| desktop.plan_resize(ctx, active, saved, egui::vec2(360.0, 440.0), bounds);
+        self.list = plan(bounds).and_then(|list| {
+            let size = list.size();
+            if size.x < size.y {
+                return Some(list);
+            }
+            // A short monitor can turn a list into a grid. Narrow it and refit
+            // the corner, unless another tab needs more width than that.
+            let mut max = bounds.1;
+            max.width = max.width.min(size.y - 2.0);
+            plan((bounds.0, max))
+        });
+        let Some((target, until)) = self.waiting else { return false };
+        let arrived = (target - ctx.content_rect().size()).abs().max_elem() <= 1.0;
+        if arrived || ctx.input(|i| i.time) >= until {
             self.waiting = None;
         }
+        arrived
+    }
+
+    pub(super) fn resizing(&self) -> bool {
+        self.waiting.is_some()
+    }
+
+    pub(super) fn header(&mut self, ui: &mut egui::Ui, outer: Size, min: Size) {
+        let body_width = ui.max_rect().width();
+        let inset = outer.width - body_width;
+        let current = View::current(outer, body_width);
+        let waiting = self.resizing();
         let (previous, buttons) = self.order.get_or_insert_with(|| (current, current.buttons()));
         if !waiting && let Some(slot) = buttons.iter_mut().find(|view| **view == current) {
             std::mem::swap(previous, slot);
         }
         let side = Tokens::get().form_close_size;
         let width = 3.0 * side + 2.0 * ui.spacing().item_spacing.x;
-        if ui.available_size_before_wrap().x < width && outer.width >= width {
+        if ui.available_size_before_wrap().x < width && body_width >= width {
             ui.end_row();
         }
         // Rounding the spacer up at fractional DPI can wrap the last button.
@@ -91,7 +119,8 @@ impl HistoryWindow {
             };
             // Another tab in this window can require a wider or taller panel.
             let fits = match view {
-                View::Column => !crate::timeline_left::names_fit(min.width),
+                View::Column => !crate::timeline_left::names_fit(min.width - inset),
+                View::List => self.list.as_ref().is_some_and(|list| crate::timeline_left::names_fit(list.size().x - inset)),
                 View::Strip => !production::tall_height(min.height),
                 _ => true,
             };
@@ -119,7 +148,7 @@ impl HistoryWindow {
                 self.requested = Some(view);
             }
         }
-        let height = ui.min_rect().height() + ui.spacing().item_spacing.y;
+        let height = ui.min_rect().height() + ui.spacing().item_spacing.y + frame_margin(ui.ctx()).y;
         if !waiting && self.header_height != height {
             self.header_height = height;
             // The parent builds the viewport before this row is measured.
@@ -134,30 +163,79 @@ impl HistoryWindow {
         active: &InstanceId,
         parent_width: f32,
         bounds: (Size, Size),
-    ) -> bool {
-        let Some((current, _)) = self.order else { return false };
-        let Some(target) = self.requested.take() else { return false };
-        // The adapter ignores maximized windows. Its last sample could be a different view.
-        if ctx.input(|i| i.viewport().maximized != Some(true) && i.viewport().fullscreen != Some(true)) {
+    ) {
+        let Some((current, _)) = self.order else { return };
+        // Maximizing can change views. Remember each normal window before that
+        // happens, leaving intermediate frames of an OS resize out.
+        if !self.resizing() && ctx.input(|i| i.viewport().maximized != Some(true) && i.viewport().fullscreen != Some(true)) {
             self.placements[current as usize] = desktop.placement(active);
         }
+        let Some(target) = self.requested.take() else { return };
         let width = parent_width.max(production::tall_standard_height());
-        let default = match target {
-            View::Strip => egui::vec2(width, bounds.0.height),
-            View::Grid => egui::vec2(width, production::tall_standard_height()),
-            View::Column => egui::vec2(3.0 * Tokens::get().form_close_size + 2.0 * ctx.global_style().spacing.item_spacing.x, 440.0),
-            View::List => egui::vec2(360.0, 440.0),
+        let plan = |size| desktop.plan_resize(ctx, active, self.placements[target as usize].as_ref(), size, bounds);
+        let resize = match target {
+            View::Strip => plan(egui::vec2(width, bounds.0.height)),
+            View::Grid => plan(egui::vec2(width, production::tall_standard_height())),
+            View::Column => {
+                plan(egui::vec2(3.0 * Tokens::get().form_close_size + 2.0 * ctx.global_style().spacing.item_spacing.x + frame_margin(ctx).x, 440.0))
+            }
+            View::List => self.list.take(),
         };
+        let Some(resize) = resize else { return };
         // A wide target can be shorter than the source's wrapped header.
         if self.minimum_height() > bounds.0.height {
             ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(bounds.0.width, bounds.0.height)));
             self.header_height = 0.0;
         }
-        let Some(size) = desktop.resize(ctx, active, self.placements[target as usize].as_ref(), default, bounds) else {
-            return false;
-        };
-        self.waiting = Some((size, ctx.input(|i| i.time) + 0.5));
+        self.waiting = Some((resize.size(), ctx.input(|i| i.time) + 0.5));
+        resize.send(ctx);
         ctx.request_repaint_after(std::time::Duration::from_millis(500));
-        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::panel_runtime::NativeMonitor;
+
+    #[test]
+    fn history_window_fits_the_list_and_waits_for_the_actual_resize() {
+        let ctx = egui::Context::default();
+        let desktop = DesktopNativeAdapter::default();
+        let active = InstanceId::new("history").unwrap();
+        let min = Size { width: 58.0, height: 74.0 };
+        let max = Size { width: 2000.0, height: 1200.0 };
+        desktop.landing(&ctx, &active, egui::Pos2::ZERO, min, (min, max)).unwrap();
+        desktop.update_monitors(|| {
+            vec![NativeMonitor {
+                name: None,
+                bounds: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0)),
+                scale: 2.0,
+                primary: true,
+            }]
+        });
+        let mut window = HistoryWindow::default();
+        window.prepare(&ctx, &desktop, &active, (min, max));
+        let list = window.list.as_ref().unwrap().size();
+        assert!(list.x < list.y && list.y <= 360.0 && crate::timeline_left::names_fit(list.x));
+        let wide_tab = Size { width: 360.0, ..min };
+        window.prepare(&ctx, &desktop, &active, (wide_tab, max));
+        assert!(window.list.is_none());
+
+        // The layout is tall, but the frame can leave too little room for names.
+        let outer = Size { width: crate::ui_kit::history_width(true) - 10.0, height: 440.0 };
+        assert!(matches!(View::current(outer, outer.width), View::List));
+        assert!(matches!(View::current(outer, outer.width - 1.0), View::Column));
+
+        window.waiting = Some((list, 0.5));
+        assert!(!window.prepare(&ctx, &desktop, &active, (min, max)));
+        assert!(window.resizing());
+        let _ = ctx.run_ui(egui::RawInput { time: Some(1.0), ..Default::default() }, |ui| {
+            assert!(!window.prepare(ui.ctx(), &desktop, &active, (min, max)));
+            assert!(!window.resizing(), "a refused resize releases the automatic fit");
+        });
+        window.waiting = Some((ctx.content_rect().size(), 1.5));
+        assert!(window.prepare(&ctx, &desktop, &active, (min, max)));
+        assert!(!window.resizing());
     }
 }

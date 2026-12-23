@@ -737,6 +737,11 @@ impl AppPanelRuntime {
                                 return Err(error(Rule::Capability, "desktop viewport became unavailable"));
                             }
                             desktop.observe(ui.ctx(), &host, active);
+                            if let Some(window) = &mut content.history_window
+                                && window.prepare(ui.ctx(), &desktop, active, (min, max))
+                            {
+                                self.fit_window.take_if(|(fit, _)| fit == active);
+                            }
                             let _blur = content.app.blur.begin(ui.ctx());
                             let before = crate::semantic_content::presented_owners(content.app);
                             let painted = solidcraft_ui_registry::isolated(|| {
@@ -751,14 +756,14 @@ impl AppPanelRuntime {
                                 }
                                 Ok(action)
                             });
-                            if let Some(window) = &mut content.history_window
-                                && window.apply(ui.ctx(), &desktop, active, parent_width, (min, max))
-                            {
-                                self.fit_window.take_if(|(fit, _)| fit == active);
+                            if let Some(window) = &mut content.history_window {
+                                window.apply(ui.ctx(), &desktop, active, parent_width, (min, max));
                             }
                             // A window dropped before its panel measured its content fits
                             // it once measured, as the app's side cards do.
-                            if self.fit_window.as_ref().is_some_and(|(fit, _)| fit == active) {
+                            if self.fit_window.as_ref().is_some_and(|(fit, _)| fit == active)
+                                && !content.history_window.as_ref().is_some_and(|window| window.resizing())
+                            {
                                 let actions = self
                                     .runtime
                                     .layout()
