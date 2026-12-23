@@ -3552,6 +3552,8 @@ fn missing_save_cache(
         first_error().unwrap_or_else(|| "there are no evaluated bodies to cache".into())
     } else if let Some(refusal) = solidcraft_io::take_last_cache_refusal() {
         refusal
+    } else if !s.model.final_sketches_fit(solidcraft_io::max_model_records()) {
+        format!("its sketches alone are over the {} MB allowed", solidcraft_io::max_model_records() >> 20)
     } else if let Some(reason) = skip_reason.or_else(|| s.model.cache_skip_reason(&s.doc)) {
         reason.into()
     } else if !s.model.results.iter().any(|r| !r.skipped && r.error.is_none())
@@ -4633,7 +4635,17 @@ fn rolled_back_feature_needs_body_names(f: &solidcraft_doc::Feature) -> bool {
 /// window shows at once while it rebuilds the design
 /// ([`solidcraft_doc::Model::saved_unchecked`]).
 fn saved_geometry(s: &Session, design: &Document) -> Option<solidcraft_doc::SavedModel> {
+    saved_geometry_within(s, design, solidcraft_io::max_model_records())
+}
+
+/// [`saved_geometry`] for a model whose records can take `limit` bytes as text.
+fn saved_geometry_within(s: &Session, design: &Document, limit: usize) -> Option<solidcraft_doc::SavedModel> {
     if s.active_sketch.is_some() || s.moved_uncaptured() || s.model.state().bodies.is_empty() {
+        return None;
+    }
+    // Its sketches alone are more than a file's saved model holds: putting the model together took
+    // many times the memory of the design, and then it was left out (#37011).
+    if !s.model.final_sketches_fit(limit) {
         return None;
     }
     s.model.saved_if_checked(design).or_else(|| s.model.saved_unchecked(design))
@@ -10133,6 +10145,9 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(!sketches.is_empty() && text > 0);
         assert!(kept_copy(&s, &s.doc, text).is_some(), "the sketches are just what the limit allows");
         assert!(kept_copy(&s, &s.doc, text - 1).is_none(), "the sketches alone are past the limit");
+        // Nor does a save put such a model together: its file has none, as before.
+        assert!(saved_geometry_within(&s, &s.doc, text).is_some());
+        assert!(saved_geometry_within(&s, &s.doc, text - 1).is_none());
     }
 
     /// A design whose file keeps no model this build takes (saved without one, or another build
