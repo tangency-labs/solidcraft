@@ -10626,6 +10626,15 @@ mod tests {
         let mut s = cone("90 deg");
         let e = s.execute("surface.thicken", &json!({"bodies": ["Cone"], "thickness": -1, "body_name": "T"})).unwrap_err().to_string();
         assert!(e.contains("not a closed solid"), "{e}");
+        // and so is half each way, where one half folds
+        for (angle, thickness) in [("90 deg", 1.0), ("90 deg", -1.0), ("59.1244 deg", 1.5168)] {
+            let mut s = cone(angle);
+            let e = s
+                .execute("surface.thicken", &json!({"bodies": ["Cone"], "thickness": thickness, "symmetric": true, "body_name": "T"}))
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("not a closed solid"), "{angle} {thickness}: {e}");
+        }
 
         let mut s = cone("360 deg");
         run(&mut s, "surface.thicken", json!({"bodies": ["Cone"], "thickness": 1, "body_name": "T"}));

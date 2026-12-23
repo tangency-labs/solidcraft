@@ -3217,7 +3217,7 @@ impl OffsetExecutive {
     ) -> Result<()> {
         use crate::math::Point2;
         use crate::surface::surface::SurfaceKind;
-        use crate::topology::{edge, vertex};
+        use crate::topology::edge;
         if self.operation() == OffsetOperation::LocalOperation {
             return Ok(());
         }
@@ -3227,38 +3227,7 @@ impl OffsetExecutive {
             let Some(source) = original.faceuse(faceuse)?.face else {
                 continue;
             };
-            let Some(SurfaceKind::Cone(cone)) =
-                face::surface(original, source)?.map(crate::surface::surface::Surface::kind)
-            else {
-                continue;
-            };
-            let apex = cone.apex(kernel)?;
-            if apex.is_cylinder {
-                continue;
-            }
-            // the tip: a vertex of the face at the apex, on the sheet's rim
-            let mut tip = None;
-            for e in crate::topology::face::p4::edges(original, source, None, false, None)? {
-                let (Some(v), Some(w)) = (
-                    edge::start_vertex(original, e)?,
-                    edge::end_vertex(original, e)?,
-                ) else {
-                    continue;
-                };
-                for (at, far) in [(v, w), (w, v)] {
-                    if original.vertex(at)?.point.distance(apex.point) > tol {
-                        continue;
-                    }
-                    let mut rim = false;
-                    for beside in vertex::edges(original, at, None)? {
-                        rim |= eu::edge_is_lamina(original, beside)?;
-                    }
-                    if rim {
-                        tip = Some(original.vertex(far)?.point);
-                    }
-                }
-            }
-            let Some(far) = tip else {
+            let Some((apex, far)) = cone_tip_on_rim(kernel, original, source)? else {
                 continue;
             };
             let mut arcs = Vec::new();
@@ -3269,7 +3238,7 @@ impl OffsetExecutive {
                 else {
                     continue;
                 };
-                if (moved.apex(kernel)?.point - apex.point).dot(far - apex.point) >= 0.0 {
+                if (moved.apex(kernel)?.point - apex).dot(far - apex) >= 0.0 {
                     continue;
                 }
                 for e in crate::topology::face::p4::edges(offset, made, None, false, None)? {
@@ -3315,7 +3284,7 @@ impl OffsetExecutive {
                     kernel,
                     &curve,
                     interval,
-                    apex.point,
+                    apex,
                     Some(&mut NotifyState::from_kernel_stores(&mut stores)),
                 ))?;
             }
@@ -5303,6 +5272,52 @@ fn update_result_tolerances(kernel: &mut Kernel, result: &mut Brep) -> Result<()
         kernel, result, false, None, 0,
     )?;
     Ok(())
+}
+
+/// Not upstream (solidcraft#36969): the tip of `face`, a face on a cone, where a vertex of the
+/// face stands at the cone's apex on the rim of the sheet `brep` (a part turn's tip): the apex,
+/// and the other end of an edge of the face that ends there. `None` for any other face, a tip
+/// with no open edge (a whole turn's) among them.
+///
+/// # Errors
+///
+/// Those of the topology queries and the cone's apex.
+pub fn cone_tip_on_rim(
+    kernel: &mut Kernel,
+    brep: &Brep,
+    face: FaceId,
+) -> Result<Option<(crate::math::Point3, crate::math::Point3)>> {
+    use crate::surface::surface::SurfaceKind;
+    use crate::topology::{edge, vertex};
+    let Some(SurfaceKind::Cone(cone)) =
+        face::surface(brep, face)?.map(crate::surface::surface::Surface::kind)
+    else {
+        return Ok(None);
+    };
+    let apex = cone.apex(kernel)?;
+    if apex.is_cylinder {
+        return Ok(None);
+    }
+    let tol = brep.tolerance();
+    let mut tip = None;
+    for e in crate::topology::face::p4::edges(brep, face, None, false, None)? {
+        let (Some(v), Some(w)) = (edge::start_vertex(brep, e)?, edge::end_vertex(brep, e)?) else {
+            continue;
+        };
+        for (at, far) in [(v, w), (w, v)] {
+            if brep.vertex(at)?.point.distance(apex.point) > tol {
+                continue;
+            }
+            let mut rim = false;
+            for beside in vertex::edges(brep, at, None)? {
+                rim |= eu::edge_is_lamina(brep, beside)?;
+            }
+            if rim {
+                tip = Some((apex.point, brep.vertex(far)?.point));
+            }
+        }
+    }
+    Ok(tip)
 }
 
 /// (not upstream) [`api_offset_brep_full`] with notification identities of its own:
