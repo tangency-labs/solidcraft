@@ -18,7 +18,7 @@ use super::config::NameList;
 use super::motion::require;
 use super::types::{
     AngleExpr, AxisDirExpr, ChamferCornerParam, ChamferOverflowParam, CombineOperation, ConventionParam, Direction3, DirectionParam,
-    DraftCornerParam, EdgeRefs, ExtentKeyword, ExtrudeOperation, FaceRefs, FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam,
+    DraftCornerParam, EdgeRefs, ExtentKeyword, ExtrudeOperation, FaceRef, FaceRefs, FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam,
     FilletOverflowParam, FilletTurnParam, FilletTypeParam, FromObject, GeoRefParam, IdOrName, LengthExpr, NumberExpr, OffsetBase, OffsetEdgesParam,
     OperationParam, PathList, PatternAxis, PlaneAxis, PlaneCommon, PlaneOrFace, PlaneParam, Point3, PointExpr3, ProfilesParam, ScaleFactors,
     SketchRef, StringList, ThinSideParam, ThreadFromPoint, ToObject, ToObject2, ToolFacesParam, TouchingParam, feature_common, present,
@@ -1420,7 +1420,15 @@ pub struct MirrorParams {
 /// Faces or edges, and the size the fillet's `type` needs ([`fillet_size`]).
 fn fillet_selection(schema: &mut Schema) {
     fillet_size(schema);
-    schema.insert("anyOf".into(), json!([{"required": ["faces"]}, {"required": ["edges"]}]));
+    // Keep the alternatives as required keys so find_commands can list them.
+    schema.insert("anyOf".into(), json!([{"required": ["faces"]}, {"required": ["edges"]}, {"required": ["between_faces"]}]));
+    schema.insert(
+        "not".into(),
+        json!({
+            "required": ["between_faces"],
+            "anyOf": [{"required": ["faces"]}, {"required": ["edges"]}, {"required": ["edge_radii"]}]
+        }),
+    );
 }
 
 /// Round edges of a body: a constant radius by default, or a chord, a curvature-continuous
@@ -1428,14 +1436,20 @@ fn fillet_selection(schema: &mut Schema) {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = fillet_selection)]
 pub struct FilletParams {
-    /// Faces whose boundary edges are found again on replay.
+    /// With `type: full_round`, pick three flat faces of one prism in order. Pick a side,
+    /// the end to round and the parallel side. Other types round each face's eligible boundary
+    /// edges, found again on replay.
     #[serde(default)]
     pub faces: Option<FaceRefs>,
+    /// Round only the edges shared by two adjacent faces on one solid. Saves the edges.
+    /// Omit `faces`, `edges` and `edge_radii`. Tangent propagation must be off.
+    #[serde(default)]
+    pub between_faces: Option<[FaceRef; 2]>,
     /// The edges to round: a point on each, or `{body, index}`.
     #[serde(default)]
     pub edges: Option<EdgeRefs>,
     /// The radius; the chord's width with `type: chord`, the equivalent circular setback with
-    /// `type: curvature`, the start radius with `type: variable` or `spline`.
+    /// `type: curvature`, the start radius with `type: variable` or `spline`. Omit for a full round.
     #[serde(default)]
     pub radius: Option<LengthExpr>,
     /// `type: two_distance`: the setback on the more upward-facing face.
@@ -1451,8 +1465,8 @@ pub struct FilletParams {
     /// body, shown or hidden, and a point on edges of 2 bodies is refused, naming them.
     #[serde(default)]
     pub body: Option<String>,
-    /// Round each picked edge's tangent chain with it. Default: true; false rounds exactly the
-    /// picked edges.
+    /// Round each picked edge's tangent chain with it. Defaults to true except with `between_faces`,
+    /// which rounds exactly the shared edges.
     #[serde(default)]
     pub tangent_chain: Option<bool>,
     /// Each picked edge's own radius, one per edge in the order of `edges`, all rounded in one
@@ -1500,10 +1514,41 @@ pub struct FilletParams {
     pub common: FeatureCommon,
 }
 
+/// A full round takes only its three faces and the usual body and feature settings.
+pub(crate) const FULL_ROUND_FORBIDDEN: &[&str] = &[
+    "edges",
+    "between_faces",
+    "radius",
+    "distance",
+    "distance2",
+    "flip",
+    "tangent_chain",
+    "edge_radii",
+    "radius2",
+    "start",
+    "mid",
+    "smooth",
+    "radii",
+    "knots",
+    "fit",
+    "corner",
+    "setbacks",
+    "turn",
+    "overflow",
+];
+
 fn fillet_size(schema: &mut Schema) {
     schema.insert("if".into(), json!({"required": ["type"], "properties": {"type": {"pattern": "^[tT][wW][oO]_[dD][iI][sS][tT][aA][nN][cC][eE]$"}}}));
     schema.insert("then".into(), json!({"required": ["distance", "distance2"]}));
-    schema.insert("else".into(), json!({"required": ["radius"]}));
+    let excluded: Vec<_> = FULL_ROUND_FORBIDDEN.iter().map(|key| json!({"required": [key]})).collect();
+    schema.insert(
+        "else".into(),
+        json!({
+            "if": {"required": ["type"], "properties": {"type": {"pattern": "^[fF][uU][lL][lL]_[rR][oO][uU][nN][dD]$"}}},
+            "then": {"required": ["faces"], "properties": {"faces": {"type": "array", "minItems": 3, "maxItems": 3}}, "not": {"anyOf": excluded}},
+            "else": {"required": ["radius"]}
+        }),
+    );
 }
 
 fn face_or_edges(schema: &mut Schema) {
@@ -1613,7 +1658,7 @@ pub struct ChamferParams {
     pub common: FeatureCommon,
 }
 
-/// The radius `fit: reduce` gave one edge.
+/// The radius applied to one edge.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct AppliedRadius {
     /// A point on the edge.
@@ -1622,15 +1667,15 @@ pub struct AppliedRadius {
     pub radius: f64,
 }
 
-/// What `solid.fillet` returns: a feature command's reply, with the radii `fit: reduce` used.
+/// What `solid.fillet` returns: a feature command's reply, with any automatically chosen radii.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct FilletResult {
     #[serde(flatten)]
     pub feature: FeatureResult,
-    /// With `fit: reduce` where it reduced the radius: the smallest radius used.
+    /// The automatic full round radius, or the smallest radius used by `fit: reduce` if reduced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radius_applied: Option<f64>,
-    /// With `fit: reduce` where it reduced the radius: each edge's radius.
+    /// The radius of each edge in a full round or a reduced fillet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radii_applied: Option<Vec<AppliedRadius>>,
 }
@@ -1696,8 +1741,8 @@ pub struct PatternCircularParams {
     #[serde(default)]
     pub components: Option<NameList>,
     /// Exact component placement paths from the root to place again. A new pattern whose paths are
-    /// each a root-level placement (two of one component too), none a copy a pattern places, is a
-    /// pattern of those components (a timeline feature whose copies follow the placements picked),
+    /// each a root-level placement (two of one component too), or all inside one subassembly's first
+    /// placement, none a copy a pattern places, is a pattern of those components (a timeline feature whose copies follow the placements picked),
     /// unless the active component is placed moved or turned. Otherwise they are all placed once,
     /// as free placements, and the reply warns. Not with `components`.
     #[serde(default)]
@@ -1982,8 +2027,8 @@ pub struct PatternRectangularParams {
     #[serde(default)]
     pub components: Option<NameList>,
     /// Exact component placement paths from the root to place again. A new pattern whose paths are
-    /// each a root-level placement (two of one component too), none a copy a pattern places, is a
-    /// pattern of those components (a timeline feature whose copies follow the placements picked),
+    /// each a root-level placement (two of one component too), or all inside one subassembly's first
+    /// placement, none a copy a pattern places, is a pattern of those components (a timeline feature whose copies follow the placements picked),
     /// unless the active component is placed moved or turned. Otherwise they are all placed once,
     /// as free placements, and the reply warns. Not with `components`.
     #[serde(default)]
@@ -2260,8 +2305,8 @@ pub struct PatternPathParams {
     #[serde(default)]
     pub components: Option<NameList>,
     /// Exact component placement paths from the root to place again. A new pattern whose paths are
-    /// each a root-level placement (two of one component too), none a copy a pattern places, is a
-    /// pattern of those components (a timeline feature whose copies follow the placements picked),
+    /// each a root-level placement (two of one component too), or all inside one subassembly's first
+    /// placement, none a copy a pattern places, is a pattern of those components (a timeline feature whose copies follow the placements picked),
     /// unless the active component is placed moved or turned. Otherwise they are all placed once,
     /// as free placements, and the reply warns. Not with `components`.
     #[serde(default)]

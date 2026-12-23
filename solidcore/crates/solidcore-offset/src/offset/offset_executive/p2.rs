@@ -625,11 +625,75 @@ fn face_regularity(
     uv_box: [f64; 4],
     least: Option<crate::offset::construction::sheets::LeastWall>,
 ) -> Result<crate::offset::construction::sheets::Regularity> {
-    use crate::offset::construction::sheets::{certify_regular_knowing, certify_regular_on};
-    Ok(match TrimmedFace::of(kernel, original, face, uv_box)? {
-        Some(region) => certify_regular_on(kernel, base, distance, Some(uv_box), &region, None)?,
-        None => certify_regular_knowing(kernel, base, distance, Some(uv_box), least)?,
-    })
+    use crate::offset::construction::sheets::{
+        certify_regular_knowing, certify_regular_on, fold_at_least_wall, FaceRegion,
+    };
+    let trimmed = TrimmedFace::of(kernel, original, face, uv_box)?;
+    let region = trimmed.as_ref().map(|t| t as &dyn FaceRegion);
+    // the box's least radius, where its point is the face's own and the offset is proved to fold
+    // there, is the whole answer: neither the forms nor a second search for the radius
+    if let Some(folds) = least.and_then(|least| fold_at_least_wall(base, distance, region, least)) {
+        return Ok(folds);
+    }
+    match region {
+        Some(region) => certify_regular_on(kernel, base, distance, Some(uv_box), region, None),
+        None => certify_regular_knowing(kernel, base, distance, Some(uv_box), least),
+    }
+}
+
+/// Not upstream (#36794): whether the offset of `face` by an executive's `distance` (negative
+/// inwards) is a sheet proved to fold at the point where the face curves tightest on that side.
+/// Such an offset is refused ([`refuse_singular_or_folding_offset`]), so a net fitted to it is work
+/// thrown away. A face that gets no sheet (a round thinner than the wall, which closes and is mated
+/// across) is `false`: its body is still built. `false` says nothing more.
+///
+/// # Errors
+///
+/// A cancel or an empty fuel tank. A face that cannot be tested here is `false`.
+pub(super) fn offset_proved_to_fold(
+    kernel: &Kernel,
+    original: &Brep,
+    face: FaceId,
+    distance: f64,
+    extended: bool,
+) -> Result<bool> {
+    use crate::offset::construction::sheets::{fold_at_least_wall, least_wall_at, FaceRegion};
+    let test = || -> Result<bool> {
+        let creator = crate::offset::offset_geometry_creation::OffsetGeometryCreation::new(
+            distance.abs(),
+            original.tolerance(),
+        );
+        let faceuse = select_offset_faceuse(original, face, extended, distance < 0.0, OP_EXTENDED)?;
+        let (surface, _) = super::face::build(kernel, &creator, original, faceuse, true)?;
+        let Some(crate::surface::surface::SurfaceKind::OffsetSurface(offset)) =
+            surface.as_ref().map(crate::surface::surface::Surface::kind)
+        else {
+            return Ok(false);
+        };
+        let Some(nurb) = crate::topology::brep::p3::with_nurb(kernel, offset.base_surface())?
+        else {
+            return Ok(false);
+        };
+        let Some(base) = nurb.gw_nurb() else {
+            return Ok(false);
+        };
+        let signed = offset.offset_distance();
+        let domain = crate::topology::face::p2::uv_domain(original, face)?;
+        let uv_box = [domain.min.x, domain.max.x, domain.min.y, domain.max.y];
+        let Some(least) = least_wall_at(kernel, base, signed, Some(uv_box))?
+            .filter(|least| least.radius < signed.abs())
+        else {
+            return Ok(false);
+        };
+        // as [`face_regularity`] takes it: the whole box where the trims cannot be bounded
+        let trimmed = TrimmedFace::of(kernel, original, face, uv_box)?;
+        let region = trimmed.as_ref().map(|t| t as &dyn FaceRegion);
+        Ok(fold_at_least_wall(base, signed, region, least).is_some())
+    };
+    match test() {
+        Err(e) if e.is_cancelled() || e.is_out_of_fuel() => Err(e),
+        tested => Ok(tested.unwrap_or(false)),
+    }
 }
 
 /// Not upstream (solidcraft#36479): whether the inset by `wall` (> 0) of face `face` of the
@@ -1782,7 +1846,13 @@ pub fn offset_brep(
     let mut executive = configured_executive(original, options);
     // (not upstream) a runaway fit's offset is built to a coarser tolerance, which its result
     // states ([`super::p1::runaway_fit_tolerance`]); any other keeps the body's
-    let runaway = super::p1::runaway_fit_tolerance(kernel, original, options.distance, &[])?;
+    let runaway = super::p1::runaway_fit_tolerance(
+        kernel,
+        original,
+        options.distance,
+        options.extend_convex_edges,
+        &[],
+    )?;
     if let Some(coarse) = runaway {
         executive.set_approximation_tol_3d(coarse);
     }
@@ -5888,9 +5958,13 @@ fn run_shell_offset(
         let mut executive = configured_shell_executive(original, options, faces);
         // (not upstream) a runaway fit's offset is built to a coarser tolerance, which its
         // result states ([`super::p1::runaway_fit_tolerance`]); any other keeps the body's
-        if let Some(coarse) =
-            super::p1::runaway_fit_tolerance(kernel, original, options.offset.distance, faces)?
-        {
+        if let Some(coarse) = super::p1::runaway_fit_tolerance(
+            kernel,
+            original,
+            options.offset.distance,
+            options.offset.extend_convex_edges,
+            faces,
+        )? {
             executive.set_approximation_tol_3d(coarse);
         }
         executive.use_creator_tangency_tol(kernel);
