@@ -251,6 +251,52 @@ pub fn line_point_distance(line_point: Vec3, line_dir: Vec3, point: Vec3) -> f64
     foot.distance(point)
 }
 
+/// The point of the line through `through` along `axis` nearest the line of the ray from
+/// `origin` along `direction`, no farther than `reach` from `through`: where a pointer's ray
+/// through the view crosses an axis line drawn through a point. `axis` and `direction` need not
+/// be unit. `None` for an axis or a direction of no length ([`Vec3Geom::normalized`]), for an
+/// axis whose direction is within `end_on` of the ray's (the absolute cosine of the angle
+/// between them is `end_on` or more: the axis is seen end on, as a dot), and for numbers that
+/// are not finite.
+///
+/// With unit `a` and `d`, `c = a·d` and `w = through - origin`, the squared distance
+/// `|w + s·a - t·d|²` is least where `s = (c·(d·w) - a·w) / (1 - c²)`; `s` is held to
+/// `[-reach, reach]`.
+#[must_use]
+pub fn axis_line_nearest_ray(
+    through: Vec3,
+    axis: Vec3,
+    origin: Vec3,
+    direction: Vec3,
+    end_on: f64,
+    reach: f64,
+) -> Option<Vec3> {
+    let a = axis.normalized()?;
+    let d = direction.normalized()?;
+    let c = a.dot(d);
+    // Also refuses a cosine that is not finite, and an `end_on` that is not a number.
+    if !c.is_finite() || end_on.is_nan() || c.abs() >= end_on {
+        return None;
+    }
+    let w = through - origin;
+    let s = (c * d.dot(w) - a.dot(w)) / (1.0 - c * c);
+    (s.is_finite() && reach.is_finite()).then(|| through + a * s.clamp(-reach.abs(), reach.abs()))
+}
+
+/// The key of the point of `points` nearest `to` (each given with its key): of points equally
+/// near, the first; points whose distance is not finite are passed over. None when none is left.
+#[must_use]
+pub fn nearest_point<K>(points: impl IntoIterator<Item = (K, Vec3)>, to: Vec3) -> Option<K> {
+    let mut best: Option<(f64, K)> = None;
+    for (key, p) in points {
+        let away = p.dist(to);
+        if away.is_finite() && best.as_ref().is_none_or(|(least, _)| away < *least) {
+            best = Some((away, key));
+        }
+    }
+    best.map(|(_, key)| key)
+}
+
 /// The point of the runs of points `lines` nearest `to`: each run is a line through its points
 /// in order, and the nearest point of its nearest piece is the answer. Pieces whose squared length
 /// is below `1e-24` have no direction and are passed over. None when no run has a piece with
@@ -444,9 +490,213 @@ pub fn end_directions(points: &[Vec2], chord: Vec2) -> (Vec2, Vec2) {
     (first.unwrap_or(chord * -1.0), last.unwrap_or(chord))
 }
 
+/// The point `local` in the frame at `origin` whose x runs along `along` and whose y runs along
+/// `along`'s left perpendicular ([`Vec2Geom::perp`]): where a run of text, laid out on its own axes,
+/// lies on paper.
+#[must_use]
+pub fn in_frame(origin: Vec2, along: Vec2, local: Vec2) -> Vec2 {
+    origin + along * local.x + along.perp() * local.y
+}
+
+/// `p` turned about `centre` by `quarters` quarter turns anticlockwise (3 is one clockwise),
+/// exactly: its offset from `centre` swapped and negated, with no trigonometry. Two quarter turns
+/// mirror `p` through `centre`.
+#[must_use]
+pub fn turned_quarters(p: Vec2, centre: Vec2, quarters: u8) -> Vec2 {
+    let d = p - centre;
+    match quarters % 4 {
+        0 => p,
+        1 => centre + Vec2::new(-d.y, d.x),
+        2 => centre + Vec2::new(-d.x, -d.y),
+        _ => centre + Vec2::new(d.y, -d.x),
+    }
+}
+
+/// `by` split into its part along the line from `a` to `b` and its part square to it: how far a
+/// point on the line slides along it, and how far the line itself moves sideways. The two add up
+/// to `by`. None for a line whose ends are not apart.
+#[must_use]
+pub fn split_along(by: Vec2, a: Vec2, b: Vec2) -> Option<(Vec2, Vec2)> {
+    let along = (b - a).normalized()?;
+    let slide = along * by.dot(along);
+    Some((slide, by - slide))
+}
+
+/// The scale and the turn (radians, anticlockwise positive, at most half a turn either way) about
+/// `centre` that take `from` to `to`: how much a handle dragged from `from` to `to` stretches and
+/// turns what it holds. None when either point is not apart from `centre`.
+#[must_use]
+pub fn scale_and_turn_about(centre: Vec2, from: Vec2, to: Vec2) -> Option<(f64, f64)> {
+    let (a, b) = (from - centre, to - centre);
+    let apart = |d: Vec2| d.len() > EPS && d.len().is_finite();
+    (apart(a) && apart(b)).then(|| (b.len() / a.len(), det::atan2(a.cross(b), a.dot(b))))
+}
+
+/// `dir`, or its reverse when `to` lies behind `from` along it (by more than [`EPS`]): the way of
+/// `dir` that points from `from` toward `to`. A `to` level with `from` keeps `dir`.
+#[must_use]
+pub fn toward(dir: Vec3, from: Vec3, to: Vec3) -> Vec3 {
+    if (to - from).dot(dir) < -EPS {
+        dir * -1.0
+    } else {
+        dir
+    }
+}
+
+/// Whether a face whose unit normal is `normal` is seen side on along the unit direction `view`:
+/// the cosine between them is at most `tol` either way.
+#[must_use]
+pub fn side_on(normal: Vec3, view: Vec3, tol: f64) -> bool {
+    normal.dot(view).abs() <= tol
+}
+
+/// How far the points `points`, seen along the line from `start` to `end`, run along the stretch
+/// between the two: the part of their span along the line that lies between `start` and `end`.
+/// Negative when their span misses it. `None` when the stretch has no length or there are no points.
+#[must_use]
+pub fn run_along(start: Vec3, end: Vec3, points: &[Vec3]) -> Option<f64> {
+    let along = (end - start).normalized()?;
+    let length = (end - start).len();
+    let at = points.iter().map(|p| (*p - start).dot(along));
+    let (low, high) = at.fold(None, |span: Option<(f64, f64)>, at| {
+        Some(span.map_or((at, at), |(l, h)| (l.min(at), h.max(at))))
+    })?;
+    Some(high.min(length) - low.max(0.0))
+}
+
+/// The middle of a label set out from `anchor` along the unit `out`, each axis of `out` scaled by
+/// the label's half size on that axis (`half`: half its width, half its height). Along an axis,
+/// the middle of its nearest side sits on `anchor`: a detail or section letter past its mark.
+#[must_use]
+pub fn label_beyond(anchor: Vec2, out: Vec2, half: Vec2) -> Vec2 {
+    anchor + Vec2::new(out.x * half.x, out.y * half.y)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A handle dragged about a centre gives the stretch and the turn that take it there:
+    /// anticlockwise positive, clockwise negative, half a turn at most; a point on the centre gives
+    /// neither.
+    #[test]
+    fn a_drag_about_a_centre_gives_its_scale_and_turn() {
+        use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+        let (c, from) = (Vec2::new(2.0, 1.0), Vec2::new(4.0, 1.0));
+        let (s, t) = scale_and_turn_about(c, from, Vec2::new(2.0, 5.0)).unwrap();
+        assert!(
+            (s - 2.0).abs() < 1e-12 && (t - FRAC_PI_2).abs() < 1e-12,
+            "{s} {t}"
+        );
+        let (s, t) = scale_and_turn_about(c, from, Vec2::new(3.0, 0.0)).unwrap();
+        assert!(
+            (s - 0.5f64.sqrt()).abs() < 1e-12 && (t + FRAC_PI_4).abs() < 1e-12,
+            "clockwise: {s} {t}"
+        );
+        let (s, t) = scale_and_turn_about(c, from, Vec2::new(0.0, 1.0)).unwrap();
+        assert!(
+            (s - 1.0).abs() < 1e-12 && (t - PI).abs() < 1e-12,
+            "half a turn: {s} {t}"
+        );
+        assert_eq!(
+            scale_and_turn_about(c, from, from),
+            Some((1.0, 0.0)),
+            "no move"
+        );
+        assert_eq!(scale_and_turn_about(c, c, from), None);
+        assert_eq!(scale_and_turn_about(c, from, c), None);
+        assert_eq!(
+            scale_and_turn_about(c, from, Vec2::new(f64::INFINITY, 1.0)),
+            None
+        );
+    }
+
+    /// A move splits into its part along a line and its part square to it, which add up to the
+    /// move, whichever way the line runs; a line whose ends meet splits nothing.
+    #[test]
+    fn a_move_splits_along_and_across_a_line() {
+        let (a, b) = (Vec2::new(1.0, 1.0), Vec2::new(5.0, 1.0));
+        assert_eq!(
+            split_along(Vec2::new(3.0, -2.0), a, b),
+            Some((Vec2::new(3.0, 0.0), Vec2::new(0.0, -2.0)))
+        );
+        assert_eq!(
+            split_along(Vec2::new(3.0, -2.0), b, a),
+            Some((Vec2::new(3.0, 0.0), Vec2::new(0.0, -2.0))),
+            "either way along"
+        );
+        let (slide, side) =
+            split_along(Vec2::new(2.0, 0.0), Vec2::ZERO, Vec2::new(1.0, 1.0)).unwrap();
+        assert!((slide - Vec2::new(1.0, 1.0)).len() < 1e-12, "{slide:?}");
+        assert!((side - Vec2::new(1.0, -1.0)).len() < 1e-12, "{side:?}");
+        assert_eq!(split_along(Vec2::new(1.0, 0.0), a, a), None);
+    }
+
+    /// A point turned about a centre by quarter turns lands exactly where each turn puts it, even
+    /// where a turn by an angle would round (0.1 and 0.2 are not binary fractions); a whole turn
+    /// leaves it, and two half turns bring a mirrored point back.
+    #[test]
+    fn a_point_turns_about_a_centre_by_exact_quarter_turns() {
+        let (p, c) = (Vec2::new(5.0, 3.0), Vec2::new(2.0, 1.0));
+        assert_eq!(turned_quarters(p, c, 0), p);
+        assert_eq!(turned_quarters(p, c, 1), Vec2::new(0.0, 4.0));
+        assert_eq!(
+            turned_quarters(p, c, 2),
+            Vec2::new(-1.0, -1.0),
+            "mirrored through the centre"
+        );
+        assert_eq!(
+            turned_quarters(p, c, 3),
+            Vec2::new(4.0, -2.0),
+            "one clockwise"
+        );
+        assert_eq!(turned_quarters(p, c, 4), p, "a whole turn");
+        assert_eq!(turned_quarters(turned_quarters(p, c, 2), c, 2), p);
+        assert_eq!(
+            turned_quarters(Vec2::new(0.1, 0.2), Vec2::ZERO, 1),
+            Vec2::new(-0.2, 0.1)
+        );
+    }
+
+    /// The Z line through (1, 2, 3), seen by a ray along -Y from (5, 10, 7): the nearest point
+    /// of the line is level with the ray, (1, 2, 7). Held to a reach of 2 it stops at (1, 2, 5).
+    /// A ray along Z sees the line end on; so does one within the cosine limit of it.
+    #[test]
+    fn an_axis_line_meets_the_ray_where_the_two_pass_nearest() {
+        let v = Vec3::new;
+        let (through, z) = (v(1., 2., 3.), v(0., 0., 2.));
+        let near = |o, d, reach| axis_line_nearest_ray(through, z, o, d, 0.999, reach);
+        assert_eq!(
+            near(v(5., 10., 7.), v(0., -3., 0.), 1e6),
+            Some(v(1., 2., 7.))
+        );
+        assert_eq!(
+            near(v(5., 10., 7.), v(0., -3., 0.), 2.),
+            Some(v(1., 2., 5.))
+        );
+        assert_eq!(near(v(5., 10., 7.), v(0., 0., -1.), 1e6), None);
+        assert_eq!(near(v(5., 10., 7.), v(0.01, 0., 1.), 1e6), None);
+        assert_eq!(near(v(5., 10., 7.), v(0., 0., 0.), 1e6), None);
+        assert_eq!(near(v(f64::NAN, 10., 7.), v(0., -1., 0.), 1e6), None);
+    }
+
+    #[test]
+    fn a_label_sits_out_past_its_anchor() {
+        let half = Vec2::new(2.0, 1.0);
+        let anchor = Vec2::new(10.0, 10.0);
+        // Out to the right: the middle of its left side on the anchor.
+        assert_eq!(
+            label_beyond(anchor, Vec2::new(1.0, 0.0), half),
+            Vec2::new(12.0, 10.0)
+        );
+        // Down: the middle of its top side on the anchor.
+        assert_eq!(
+            label_beyond(anchor, Vec2::new(0.0, -1.0), half),
+            Vec2::new(10.0, 9.0)
+        );
+        // No way out: the label on the anchor.
+        assert_eq!(label_beyond(anchor, Vec2::ZERO, half), anchor);
+    }
 
     #[test]
     fn a_polyline_breaks_only_where_it_enters_the_padded_rectangle() {
@@ -471,6 +721,21 @@ mod tests {
         let runs = polyline_outside_rect(&[v * 3., Vec2::ZERO, -v * 3.], tilted, 1.);
         assert_eq!(runs.len(), 2);
         assert!(runs[0][1].dist(v * 2.) < 1e-12 && runs[1][0].dist(-v * 2.) < 1e-12);
+    }
+
+    /// A frame turned a quarter: its x runs up the paper and its y to the left.
+    #[test]
+    fn a_point_in_a_turned_frame() {
+        let p = in_frame(
+            Vec2::new(10.0, 5.0),
+            Vec2::new(0.0, 1.0),
+            Vec2::new(3.0, 2.0),
+        );
+        assert_eq!(p, Vec2::new(8.0, 8.0));
+        assert_eq!(
+            in_frame(Vec2::ZERO, Vec2::new(1.0, 0.0), Vec2::new(-4.0, 1.5)),
+            Vec2::new(-4.0, 1.5)
+        );
     }
 
     /// A point 3 off the z axis is 3 from it whatever the direction's length, and a direction of
@@ -621,6 +886,59 @@ mod tests {
         assert_eq!(nearest_on_polylines(&[], Vec2::new(4.0, 7.0)), None);
     }
 
+    /// `toward` keeps a direction that points from one point to the other, reverses one that points
+    /// away, and keeps it for points level along it (within EPS).
+    #[test]
+    fn a_direction_turns_toward_the_other_point() {
+        let v = Vec3::new;
+        let dir = v(0., 1., 0.);
+        assert_eq!(toward(dir, v(0., 0., 0.), v(5., 3., 0.)), dir);
+        assert_eq!(toward(dir, v(0., 0., 0.), v(5., -3., 0.)), v(0., -1., 0.));
+        assert_eq!(
+            toward(dir, v(0., 0., 0.), v(5., -1e-10, 0.)),
+            dir,
+            "level within EPS"
+        );
+        assert_eq!(toward(dir, v(0., 2., 0.), v(9., 2., 4.)), dir);
+    }
+
+    /// A face is side on along a view square to its normal, and within the tolerance either way;
+    /// one tipped past it, or facing the view, is not.
+    #[test]
+    fn a_face_square_to_the_view_is_side_on() {
+        let v = Vec3::new;
+        let view = v(0., 0., 1.);
+        assert!(side_on(v(1., 0., 0.), view, 1e-6));
+        assert!(side_on(v(1., 0., 1e-7), view, 1e-6));
+        assert!(side_on(v(1., 0., -1e-7), view, 1e-6));
+        assert!(!side_on(v(1., 0., 1e-5), view, 1e-6));
+        assert!(!side_on(v(0., 0., -1.), view, 1e-6));
+    }
+
+    /// Points run along a stretch only as far as the stretch reaches: a span inside it, one past
+    /// each end, one that misses it (negative), and none for no points or a stretch of no length.
+    #[test]
+    fn points_run_along_a_stretch_only_inside_it() {
+        let v = Vec3::new;
+        let (a, b) = (v(0., 0., 0.), v(10., 0., 0.));
+        assert_eq!(run_along(a, b, &[v(2., 5., 0.), v(6., -1., 3.)]), Some(4.));
+        assert_eq!(
+            run_along(a, b, &[v(-3., 0., 0.), v(14., 0., 0.)]),
+            Some(10.)
+        );
+        assert_eq!(
+            run_along(b, a, &[v(8., 0., 0.), v(20., 0., 0.)]),
+            Some(2.),
+            "measured from start"
+        );
+        assert_eq!(
+            run_along(a, b, &[v(12., 0., 0.), v(15., 0., 0.)]),
+            Some(-2.)
+        );
+        assert_eq!(run_along(a, b, &[]), None);
+        assert_eq!(run_along(a, a, &[v(1., 0., 0.)]), None);
+    }
+
     /// A 100 by 60 rectangle: a vertical line through (40, 20) leaves it at y 0 and y 60, the
     /// stretch between them; a point outside reaches back to the far side; a horizontal line meets
     /// the two upright sides only, not the sides it runs along.
@@ -677,6 +995,18 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn nearest_point_takes_the_first_of_the_nearest_and_skips_what_is_not_finite() {
+        let pts = [
+            (0, Vec3::new(3.0, 0.0, 0.0)),
+            (1, Vec3::new(f64::NAN, 0.0, 0.0)),
+            (2, Vec3::new(0.0, 1.0, 0.0)),
+            (3, Vec3::new(0.0, -1.0, 0.0)),
+        ];
+        assert_eq!(nearest_point(pts, Vec3::ZERO), Some(2));
+        assert_eq!(nearest_point(Vec::<(usize, Vec3)>::new(), Vec3::ZERO), None);
+    }
 }
 
 /// How far the points of a cylinder's chart (x along the axis in mm, y the angle round it in
@@ -720,5 +1050,67 @@ mod off_unrolled_chord_tests {
         );
         assert!(off_unrolled_chord(&helix[..1], 150.0).is_none());
         assert!(off_unrolled_chord(&[helix[0], helix[0]], 150.0).is_none());
+    }
+
+    /// Fuzz (#32741): over points anywhere from tiny to huge, a quarter turn keeps the distance to
+    /// the centre and four make a whole turn; a move split along a line adds back up to itself with
+    /// its part across square to the line; and the scale and turn about a centre take the pressed
+    /// point onto the pointer, the turn at most half a turn.
+    #[test]
+    fn turns_splits_and_stretches_hold_for_any_points() {
+        let mut rng = crate::test_rng::Rng::new(0x3274_1003);
+        for case in 0..4000 {
+            let size = rng.wide();
+            let (centre, p) = (rng.point(1e4), rng.point(size));
+            let tol = 1e-9 * (1.0 + centre.len() + p.len());
+            let quarters = u8::try_from(rng.pick(8)).unwrap();
+            let turned = turned_quarters(p, centre, quarters);
+            assert!(
+                (turned.dist(centre) - p.dist(centre)).abs() <= tol,
+                "case {case}: quarter turn distance"
+            );
+            let back = turned_quarters(turned, centre, (4 - quarters % 4) % 4);
+            assert!(back.dist(p) <= tol, "case {case}: four quarter turns");
+
+            let wide = rng.wide();
+            let (a, b, by) = (rng.point(size), rng.point(size), rng.point(wide));
+            match split_along(by, a, b) {
+                Some((along, across)) => {
+                    let tol = 1e-9 * (1.0 + by.len());
+                    assert!(
+                        (along + across).dist(by) <= tol,
+                        "case {case}: split adds back up"
+                    );
+                    let way = (b - a).normalized().unwrap();
+                    assert!(
+                        across.dot(way).abs() <= tol,
+                        "case {case}: across is square"
+                    );
+                    assert!(along.cross(way).abs() <= tol, "case {case}: along is along");
+                }
+                None => assert!((b - a).normalized().is_none(), "case {case}: no split"),
+            }
+
+            let wide = rng.wide();
+            let (from, to) = (centre + rng.point(size), centre + rng.point(wide));
+            match scale_and_turn_about(centre, from, to) {
+                Some((stretch, turn)) => {
+                    assert!(
+                        turn.abs() <= std::f64::consts::PI + 1e-12,
+                        "case {case}: turn {turn}"
+                    );
+                    let (sin, cos) = det::sin_cos(turn);
+                    let d = from - centre;
+                    let landed =
+                        centre + Vec2::new(d.x * cos - d.y * sin, d.x * sin + d.y * cos) * stretch;
+                    let tol = 1e-9 * (1.0 + centre.len() + (to - centre).len());
+                    assert!(
+                        landed.dist(to) <= tol,
+                        "case {case}: stretch and turn land on the pointer"
+                    );
+                }
+                None => assert!(from == centre || to == centre, "case {case}: no stretch"),
+            }
+        }
     }
 }

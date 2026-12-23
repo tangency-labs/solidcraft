@@ -51,6 +51,7 @@ fn run() -> TextRun {
         text: "AB".into(),
         clusters: vec![Cluster { glyphs: 0..1, text: 0..1 }, Cluster { glyphs: 1..2, text: 1..2 }],
         rtl: false,
+        ink: None,
     }
 }
 

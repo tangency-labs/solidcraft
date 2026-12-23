@@ -86,7 +86,7 @@ impl From<&Item> for Shape {
         match item {
             Item::Stroke { pattern, .. } => Shape::Stroke { dashes: pattern.as_ref().map(|p| p.lengths_mm.len()) },
             Item::Fill { .. } => Shape::Fill,
-            Item::Text(_) => Shape::Text,
+            Item::Text(_) | Item::Rule { .. } => Shape::Text,
             Item::Picture(_) => Shape::Picture,
         }
     }
@@ -97,7 +97,7 @@ impl From<&GridItem> for Shape {
         match item {
             GridItem::Stroke { dashes, .. } => Shape::Stroke { dashes: dashes.as_ref().map(|d| d.lengths.len()) },
             GridItem::Fill { .. } => Shape::Fill,
-            GridItem::Text { .. } => Shape::Text,
+            GridItem::Text { .. } | GridItem::Rule { .. } => Shape::Text,
             GridItem::Picture { .. } => Shape::Picture,
         }
     }
@@ -158,7 +158,7 @@ pub fn line_role(kind: ObjectKind, shape: Shape) -> LineRole {
 pub enum Lines {
     /// Each kind of line in its colour in this set: [`SheetLines::LIGHT`], or a person's own.
     Kinds(SheetLines),
-    /// Every mark in black.
+    /// Every mark in black, words given a colour of their own too.
     Black,
 }
 
@@ -177,6 +177,16 @@ impl Lines {
             Lines::Black => None,
         }
     }
+}
+
+/// A file's one ink on white paper, and the colour a PDF starts in.
+const BLACK: [u8; 3] = [0; 3];
+
+/// The colour of `item`, in a group of `kind`, on white paper: black when a file's lines are all one
+/// ink, words included; else the colour a person gave its words ([`GridItem::ink`]), or its kind of
+/// line's in `lines`.
+fn mark_colour(kind: ObjectKind, item: &GridItem, lines: Option<[[u8; 3]; 4]>) -> [u8; 3] {
+    lines.map_or(BLACK, |lines| item.ink().map_or_else(|| line_role(kind, item.into()).colour(BLACK, lines), |ink| ink.0))
 }
 
 /// Grid steps written as millimetres onto `out`, on a grid of 10^`decimals` steps a millimetre:
@@ -231,3 +241,7 @@ pub fn writer_grids() -> Result<[Grid; 2]> {
 #[cfg(test)]
 #[path = "paper_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "paper/ink_tests.rs"]
+mod ink_tests;

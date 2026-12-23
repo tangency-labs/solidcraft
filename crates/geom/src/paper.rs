@@ -33,7 +33,7 @@
 //!   within ±2e5 mm;
 //! - a stroke's pieces meeting end to start within [`EPS`], and its ends too when it is closed;
 //!   every loop of a fill closed the same way;
-//! - a line width above 0 and at most [`MAX_LINE_MM`];
+//! - a line width above 0 and at most [`MAX_LINE_MM`], a rule's too, and a rule's two ends apart;
 //! - the text and its fonts by [`text`]'s rules.
 //! - a picture's rectangle within the coordinate bound and above 0 on each side, and its opacity
 //!   above 0 and at most 1.
@@ -57,7 +57,7 @@
 //! clip's edge isn't supported yet.
 
 use crate::prelude::*;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -175,6 +175,34 @@ pub enum ObjectKind {
 }
 
 impl ObjectKind {
+    /// Whether it is a table on the sheet (a parts list, a revision table, and any table kind added
+    /// later): what snaps to the drawing border, the title block and the other tables when placed or
+    /// dragged. Every kind is named, with no catch-all, so a new kind can't build until it says
+    /// whether it is a table.
+    pub fn is_table(self) -> bool {
+        match self {
+            ObjectKind::PartsList | ObjectKind::RevisionTable => true,
+            ObjectKind::SheetBorder
+            | ObjectKind::DrawingBorder
+            | ObjectKind::TitleBlock
+            | ObjectKind::View
+            | ObjectKind::Sketch
+            | ObjectKind::Fill
+            | ObjectKind::PlacedSymbol
+            | ObjectKind::Dimension
+            | ObjectKind::Note
+            | ObjectKind::CentreMark
+            | ObjectKind::CentreLine
+            | ObjectKind::ViewLabel
+            | ObjectKind::Balloon
+            | ObjectKind::RevisionTag
+            | ObjectKind::SheetImage
+            | ObjectKind::FeatureFrame
+            | ObjectKind::DatumFeature
+            | ObjectKind::Provenance => false,
+        }
+    }
+
     /// The layer DXF and PDF put this kind's groups on: its name in capitals, as DXF layers are
     /// named.
     pub fn layer(self) -> &'static str {
@@ -239,6 +267,36 @@ pub enum DrawnFor {
     Sheet,
 }
 
+/// A colour, saved as `"#rrggbb"`: one a person gave some words, beside the sheet's own inks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Rgb(pub [u8; 3]);
+
+impl Serialize for Rgb {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let [r, g, b] = self.0;
+        serializer.serialize_str(&format!("#{r:02x}{g:02x}{b:02x}"))
+    }
+}
+
+impl<'de> Deserialize<'de> for Rgb {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Rgb::parse(&text).ok_or_else(|| serde::de::Error::custom(format!("a colour is \"#rrggbb\", not {text:?}")))
+    }
+}
+
+impl Rgb {
+    /// `"#rrggbb"`, six hex digits.
+    pub fn parse(text: &str) -> Option<Rgb> {
+        let hex = text.strip_prefix('#')?;
+        if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let byte = |at: usize| hex.get(at..at + 2).and_then(|pair| u8::from_str_radix(pair, 16).ok());
+        Some(Rgb([byte(0)?, byte(2)?, byte(4)?]))
+    }
+}
+
 /// One mark on the paper.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -256,6 +314,16 @@ pub enum Item {
     Fill { region: Region2 },
     /// A run of text, filled with its glyphs' outlines.
     Text(TextRun),
+    /// A straight line that belongs to words, under or through them: `width_mm` wide from `a` to
+    /// `b`, in its words' `ink` (none: the text's own). It is text wherever a mark's kind picks its
+    /// colour or layer, where a stroke beside words is a leader.
+    Rule {
+        a: Vec2,
+        b: Vec2,
+        width_mm: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ink: Option<Rgb>,
+    },
     /// Pixels drawn into a rectangle.
     Picture(Picture),
 }
@@ -266,9 +334,19 @@ impl Item {
             Self::Stroke { path, .. } => path.len(),
             Self::Fill { region } => region.loops().fold(0usize, |n, l| n.saturating_add(1).saturating_add(l.segs.len())),
             Self::Text(run) => run.records(),
+            Self::Rule { .. } => 1,
             Self::Picture(_) => 0,
         };
         content.saturating_add(1)
+    }
+
+    /// The colour a person gave the words this is part of; none for every other mark.
+    pub fn ink(&self) -> Option<Rgb> {
+        match self {
+            Self::Text(run) => run.ink,
+            Self::Rule { ink, .. } => *ink,
+            Self::Stroke { .. } | Self::Fill { .. } | Self::Picture(_) => None,
+        }
     }
 }
 
@@ -533,6 +611,10 @@ impl Scene {
                     }
                 }
                 Item::Text(_) => {}
+                Item::Rule { a, b, width_mm, .. } => {
+                    require(*width_mm > 0.0 && *width_mm <= MAX_LINE_MM, "a line is above 0 and at most 10 mm wide")?;
+                    check_path(&[Seg2::Line { a: *a, b: *b }], false)?;
+                }
                 Item::Picture(Picture { rect, opacity, clip, .. }) => {
                     let within = |v: f64| v.abs() <= MAX_COORDINATE_MM;
                     let corners = [rect.min.x, rect.min.y, rect.max.x, rect.max.y];

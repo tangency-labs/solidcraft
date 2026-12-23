@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 
 use solidcraft_doc::display_units::unit_scale;
 use solidcraft_doc::drawing::Drawing;
-use solidcraft_doc::drawing::gdt::Controls;
+use solidcraft_doc::drawing::gdt::{Controls, DatumFeature, FeatureFrame};
 use solidcraft_feature_drawing::gdt_leader::{datum_box_point, datum_triangle, foot_on_dimension, foot_on_line};
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::gdt::{self, DatumIdentifier, Style};
@@ -26,6 +26,7 @@ use solidcraft_kernel::api::record::Vec2;
 
 use super::marks::Mark;
 use crate::Session;
+use crate::drawing_dimension_paper::text_box;
 
 /// The lettering height of frames and datum boxes, in millimetres of paper: the drawing's text height
 /// (D27), so a frame is 7 mm high.
@@ -102,6 +103,37 @@ fn nearest_side(min: Vec2, max: Vec2, to: Vec2) -> Vec2 {
     }
 }
 
+/// Frame `f` laid out in `standard` with its numbers in `units`, and its box's lower-left corner on a
+/// view centred at `at`: where [`groups`] draws it and [`text_boxes`] reads its box.
+fn placed_frame(f: &FeatureFrame, standard: gdt::Standard, units: &str, at: Vec2) -> std::result::Result<(gdt::Layout, Vec2), String> {
+    let layout = frame_items_in(&f.frame(standard), units).map_err(|e| e.0.to_owned())?;
+    Ok((layout, Vec2::new(f.at[0], f.at[1]) + at))
+}
+
+/// Datum feature `d` laid out in `standard`, and its box's lower-left corner on a view centred at
+/// `at` (its own `at` is the middle of the box's lower side), as [`placed_frame`] places a frame.
+fn placed_datum(d: &DatumFeature, standard: gdt::Standard, at: Vec2) -> std::result::Result<(gdt::Layout, Vec2), String> {
+    let label = DatumIdentifier { standard, letters: d.letters.clone() };
+    let layout = label.layout(Style { text_height_mm: TEXT_HEIGHT_MM }).map_err(|e| e.0.to_owned())?;
+    let foot = Vec2::new(d.at[0], d.at[1]) + at;
+    let corner = foot - Vec2::new(layout.size_mm.x / 2.0, 0.0);
+    Ok((layout, corner))
+}
+
+/// The box of every frame and datum feature in the views of `frames` that lays out, each with its
+/// kind, as [`crate::drawing_dimension_paper::Layout::text_boxes`] has a text's: what a centre style
+/// that breaks at text breaks centre marks and lines at. Their leaders are left out.
+pub(super) fn text_boxes(s: &Session, drawing: &Drawing, frames: &BTreeMap<u64, (ViewFrame, Vec2)>) -> Vec<(ObjectKind, [Vec2; 4])> {
+    let standard = drawing.gdt_standard_in_use();
+    let units = s.doc.drawing_units(drawing);
+    let at = |view: u64| frames.get(&view).map(|(_, at)| *at);
+    let feature_frames =
+        drawing.feature_frames.iter().filter_map(|f| Some((ObjectKind::FeatureFrame, placed_frame(f, standard, units, at(f.view)?).ok()?)));
+    let datums = drawing.datum_features.iter().filter_map(|d| Some((ObjectKind::DatumFeature, placed_datum(d, standard, at(d.view)?).ok()?)));
+    let half = |layout: &gdt::Layout| layout.size_mm * 0.5;
+    feature_frames.chain(datums).map(|(kind, (layout, corner))| (kind, text_box(corner + half(&layout), Vec2::X, half(&layout)))).collect()
+}
+
 /// Every frame and datum feature in the views of `frames`, by kind then id.
 pub(super) fn groups(s: &Session, drawing: &Drawing, frames: &BTreeMap<u64, (ViewFrame, Vec2)>, dimensions: &DimensionLines) -> Vec<Mark> {
     let standard = drawing.gdt_standard_in_use();
@@ -110,8 +142,7 @@ pub(super) fn groups(s: &Session, drawing: &Drawing, frames: &BTreeMap<u64, (Vie
     for f in drawing.feature_frames.iter().filter(|f| frames.contains_key(&f.view)) {
         let Some((view, at)) = frames.get(&f.view) else { continue };
         let result = (|| -> std::result::Result<Vec<Item>, String> {
-            let layout = frame_items_in(&f.frame(standard), units).map_err(|e| e.0.to_owned())?;
-            let corner = Vec2::new(f.at[0], f.at[1]) + *at;
+            let (layout, corner) = placed_frame(f, standard, units, *at)?;
             let mut items = shifted(layout.items, corner);
             if let Some(end) = leader_end(s, drawing, view, &f.controls, corner + layout.size_mm * 0.5 - *at, None).map(|p| p + *at) {
                 let start = nearest_side(corner, corner + layout.size_mm, end);
@@ -128,11 +159,7 @@ pub(super) fn groups(s: &Session, drawing: &Drawing, frames: &BTreeMap<u64, (Vie
     for d in drawing.datum_features.iter().filter(|d| frames.contains_key(&d.view)) {
         let Some((view, at)) = frames.get(&d.view) else { continue };
         let result = (|| -> std::result::Result<Vec<Item>, String> {
-            let label = DatumIdentifier { standard, letters: d.letters.clone() };
-            let layout = label.layout(Style { text_height_mm: TEXT_HEIGHT_MM }).map_err(|e| e.0.to_owned())?;
-            // `at` is the middle of the box's lower side.
-            let foot = Vec2::new(d.at[0], d.at[1]) + *at;
-            let corner = foot - Vec2::new(layout.size_mm.x / 2.0, 0.0);
+            let (layout, corner) = placed_datum(d, standard, *at)?;
             let mut items = shifted(layout.items, corner);
             let lines = d.controls.dimension().and_then(|id| dimensions.get(&id)).map(Vec::as_slice);
             if let Some(end) = leader_end(s, drawing, view, &d.controls, corner + layout.size_mm * 0.5 - *at, lines).map(|p| p + *at) {

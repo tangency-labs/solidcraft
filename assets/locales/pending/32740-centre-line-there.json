@@ -1,0 +1,29 @@
+{
+  "en": {
+    "ui.drawing_centre_line_tool.already": "This view already has this center line."
+  },
+  "ar": {
+    "ui.drawing_centre_line_tool.already": "خط المركز هذا موجود بالفعل في هذا المسقط."
+  },
+  "he": {
+    "ui.drawing_centre_line_tool.already": "קו המרכז הזה כבר קיים בתצוגה הזו."
+  },
+  "ja": {
+    "ui.drawing_centre_line_tool.already": "この中心線はすでにこのビューにあります。"
+  },
+  "vi": {
+    "ui.drawing_centre_line_tool.already": "Hình chiếu này đã có đường tâm này."
+  },
+  "zh": {
+    "ui.drawing_centre_line_tool.already": "此视图中已有这条中心线。"
+  },
+  "en-GB": {
+    "ui.drawing_centre_line_tool.already": "This view already has this centre line."
+  },
+  "de": {
+    "ui.drawing_centre_line_tool.already": "Diese Ansicht hat diese Mittellinie bereits."
+  },
+  "ko": {
+    "ui.drawing_centre_line_tool.already": "이 뷰에는 이 중심선이 이미 있습니다."
+  }
+}

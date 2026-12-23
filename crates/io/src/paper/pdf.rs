@@ -58,7 +58,7 @@ use solidcraft_geom::prelude::*;
 use self::text::{PageFonts, RunText, TextBook};
 use super::flatten::{seg, vec};
 use super::png::{BAND_BYTES, PICTURE_DPI, ask};
-use super::{Lines, TEN_NANOMETRES, line_role, push_mm};
+use super::{BLACK, Lines, TEN_NANOMETRES, mark_colour, push_mm};
 use crate::{IoError, MAX_DRAWING_BYTES, Result};
 
 mod text;
@@ -140,12 +140,13 @@ pub fn paper_pdf(scene: &Prepared, options: &PdfOptions) -> Result<(Vec<u8>, Pdf
     Ok((bytes, report))
 }
 
-/// Where a PDF's pictures get their pixels: one source for each page, in page order, and the
-/// resolution they are embedded at, in dots per inch ([`PICTURE_DPI`]).
+/// Where a PDF's pictures get their pixels: one source for each page, in page order, and for each
+/// page the resolution its pictures are embedded at, in dots per inch ([`PICTURE_DPI`]), so each
+/// sheet keeps its own.
 #[derive(Clone, Copy)]
 pub struct PdfPictures<'a> {
     pub pages: &'a [&'a dyn Pictures],
-    pub dpi: f64,
+    pub dpi: &'a [f64],
 }
 
 /// Scenes as the pages of one PDF document, in order, each page its scene's size, and what
@@ -200,11 +201,11 @@ pub fn paper_pdf_pages_with_metadata(
         return Err(IoError::Invalid(format!("a sheet PDF has 1 to {MAX_PAGES} pages")));
     }
     if let Some(pictures) = pictures {
-        if pictures.pages.len() != scenes.len() {
-            return Err(IoError::Invalid("a sheet PDF needs one picture source for each page".into()));
+        if pictures.pages.len() != scenes.len() || pictures.dpi.len() != scenes.len() {
+            return Err(IoError::Invalid("a sheet PDF needs one picture source and one resolution for each page".into()));
         }
-        if !PICTURE_DPI.contains(&pictures.dpi) {
-            return Err(IoError::Invalid(format!("a PDF's pictures are 25 to 1200 dpi, not {}", pictures.dpi)));
+        if let Some(dpi) = pictures.dpi.iter().find(|dpi| !PICTURE_DPI.contains(*dpi)) {
+            return Err(IoError::Invalid(format!("a PDF's pictures are 25 to 1200 dpi, not {dpi}")));
         }
     }
     let draws_pictures = pictures.is_some();
@@ -276,7 +277,7 @@ pub fn paper_pdf_pages_with_metadata(
             return Err(IoError::Invalid("the sheet PDF: a page's groups changed on the grid".into()));
         }
         let groups = scene.groups().iter().zip(&on.groups).filter(|(group, _)| painted(group, draws_pictures)).map(|(_, on)| on);
-        let source = pictures.and_then(|p| p.pages.get(index).map(|page| (*page, p.dpi)));
+        let source = pictures.and_then(|p| Some((*p.pages.get(index)?, *p.dpi.get(index)?)));
         let mut page_fonts = PageFonts::new();
         let mut runs = BTreeMap::new();
         if options.text == PdfText::Text {
@@ -427,7 +428,7 @@ fn collect_layers(kinds: impl IntoIterator<Item = ObjectKind>, refs: &mut Refs) 
 /// of the prepared scene, whose items each stay one on the grid.
 fn painted(group: &Group, draws_pictures: bool) -> bool {
     group.items.iter().any(|item| match item {
-        Item::Stroke { .. } | Item::Fill { .. } | Item::Text(_) => true,
+        Item::Stroke { .. } | Item::Fill { .. } | Item::Text(_) | Item::Rule { .. } => true,
         Item::Picture(_) => draws_pictures,
     })
 }
@@ -505,23 +506,9 @@ fn page_content<'a>(
             }
         }
         for item in &group.items {
-            let colour = lines.map_or(BLACK, |lines| line_role(group.kind, item.into()).colour(BLACK, lines));
+            let colour = mark_colour(group.kind, item, lines);
             match item {
-                GridItem::Stroke { width, path, dashes } => {
-                    w.colour(colour, Paint::Stroke)?;
-                    if w.width != Some(*width) {
-                        w.number(*width)?;
-                        w.append(" w\n")?;
-                        w.width = Some(*width);
-                    }
-                    if w.dashes.as_ref() != dashes.as_ref() {
-                        w.dashes(dashes.as_ref())?;
-                        w.dashes.clone_from(dashes);
-                    }
-                    w.path(path)?;
-                    // A closed path's closing line, then the stroke: `s`.
-                    w.append(if path.closed { "s\n" } else { "S\n" })?;
-                }
+                GridItem::Stroke { width, path, dashes } => w.stroke(colour, *width, path, dashes.as_ref())?,
                 GridItem::Fill { loops } => {
                     w.colour(colour, Paint::Fill)?;
                     for l in loops {
@@ -530,7 +517,7 @@ fn page_content<'a>(
                     }
                     w.append("f*\n")?;
                 }
-                GridItem::Text { item, loops } => {
+                GridItem::Text { item, loops, .. } => {
                     // Outlines and real text alike fill in the current colour.
                     w.colour(colour, Paint::Fill)?;
                     let set = runs.and_then(|runs| runs.get(&(gi, *item)));
@@ -545,6 +532,7 @@ fn page_content<'a>(
                         w.append(&set.content)?;
                     }
                 }
+                GridItem::Rule { width, path, .. } => w.stroke(colour, *width, path, None)?,
                 GridItem::Picture { picture, clip, visible } => {
                     let Some((source, dpi)) = pictures else { continue };
                     let room = w.max_bytes.saturating_sub(w.out.len()).saturating_sub(images.iter().map(Image::bytes).sum());
@@ -638,9 +626,6 @@ struct Content {
     colours: [[u8; 3]; 2],
 }
 
-/// PDF's starting colour, and a mark's when its lines are one ink.
-const BLACK: [u8; 3] = [0, 0, 0];
-
 /// Which of a PDF's two colours an operator sets.
 #[derive(Clone, Copy)]
 enum Paint {
@@ -657,6 +642,23 @@ impl Content {
 
     fn append(&mut self, text: &str) -> Result<()> {
         append_bounded(&mut self.out, text, self.max_bytes)
+    }
+
+    /// Strokes `path` in `colour`, `width` steps wide, in `dashes`: what changes is written first.
+    fn stroke(&mut self, colour: [u8; 3], width: i64, path: &GridPath, dashes: Option<&GridDashes>) -> Result<()> {
+        self.colour(colour, Paint::Stroke)?;
+        if self.width != Some(width) {
+            self.number(width)?;
+            self.append(" w\n")?;
+            self.width = Some(width);
+        }
+        if self.dashes.as_ref() != dashes {
+            self.dashes(dashes)?;
+            self.dashes = dashes.cloned();
+        }
+        self.path(path)?;
+        // A closed path's closing line, then the stroke: `s`.
+        self.append(if path.closed { "s\n" } else { "S\n" })
     }
 
     /// `colour` as the stroke (`RG`) or fill (`rg`) colour, written only when it changes: each

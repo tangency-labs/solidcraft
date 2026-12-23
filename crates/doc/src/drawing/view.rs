@@ -42,6 +42,7 @@ use std::sync::Arc;
 
 use cad_values::{Plane, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
+use solidcraft_geom::PlaneGeom;
 use solidcraft_geom::cell::{Projection, check_label};
 use solidcraft_geom::drawing_break::{Band, BreakMap, MAX_BREAKS};
 use solidcraft_geom::drawing_detail::Boundary;
@@ -51,7 +52,7 @@ use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::paper::line::LineGroup;
 use solidcraft_render::VisualStyle;
 
-use super::cutting_line::CuttingLine;
+use super::cutting_line::{CuttingLine, PARALLEL};
 use super::dimension::{DimensionKind, ModelEdge, check_edge};
 use super::fold::{Axonometry, auxiliary_basis, looking_basis, pictorial_basis};
 use super::{Drawing, add_by_id, in_id_order, require};
@@ -173,6 +174,10 @@ pub struct AutoMarks {
     /// Persistent source edges excluded from this view. Lost references remain here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude: Vec<ModelEdge>,
+    /// The kinds and sizes of marks it draws, its own; none: its parent's, then the drawing's
+    /// ([`Drawing::auto_kinds`]). Saved only when set, so a view without saves as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kinds: Option<super::auto_marks::AutoKinds>,
 }
 
 /// The most bytes a view's name has, as a sheet's name has.
@@ -205,6 +210,10 @@ pub struct ViewLabel {
     pub name: String,
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub show_letter: bool,
+    /// Whether a section view's cutting line is drawn on its parent, its arrows and letters with it.
+    /// Only a section view's label sets it; a label that isn't `shown` hides the line too.
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    pub show_cutting_line: bool,
     /// Its view's scale, shown when it isn't its sheet's ([`Drawing::sheet_scale`]).
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub show_scale: bool,
@@ -226,6 +235,7 @@ impl ViewLabel {
             scale_words: SCALE_WORDS.into(),
             name: String::new(),
             show_letter: true,
+            show_cutting_line: true,
             show_scale: true,
             shown: true,
             offset: None,
@@ -354,6 +364,26 @@ pub enum ViewKind {
 }
 
 impl ViewKind {
+    /// Keeps what it saves on its parent's plane on the same part of the model, once the parent, seen on
+    /// `was`, is seen on `now`: a detail's region, a section's cutting line, the side an auxiliary view is
+    /// on. Nothing for a kind that saves none.
+    fn carry(&mut self, was: &Plane, now: &Plane) {
+        match self {
+            ViewKind::Detail { boundary, .. } => *boundary = boundary.carried(was, now),
+            ViewKind::Section { line, .. } => {
+                if let Ok(carried) = line.carried(was, now) {
+                    *line = carried;
+                }
+            }
+            ViewKind::Auxiliary { toward, .. } | ViewKind::Looking { toward, .. } => {
+                let side = now.dir_to_local(was.dir_to_world(Vec2::from(*toward)));
+                // Rounding can take a unit's part just past 1, which the view's rule refuses.
+                *toward = [side.x.clamp(-1.0, 1.0), side.y.clamp(-1.0, 1.0)];
+            }
+            ViewKind::Base { .. } | ViewKind::Projected { .. } | ViewKind::Pictorial { .. } | ViewKind::Flat { .. } => {}
+        }
+    }
+
     /// Its name in replies: `base`, `projected`, `section`, `pictorial`, `auxiliary` or `flat`.
     pub fn name(&self) -> &'static str {
         match self {
@@ -694,6 +724,20 @@ impl DetailBoundary {
         }
     }
 
+    /// The region round the same model point once the view it is drawn on, seen on `was`, is seen on
+    /// `now`: its centre goes with the model and its size stays.
+    fn carried(self, was: &Plane, now: &Plane) -> DetailBoundary {
+        let to = |x: f64, y: f64| now.to_local(was.to_world(Vec2::new(x, y)));
+        match self {
+            DetailBoundary::Circle { centre: [x, y], radius } => DetailBoundary::Circle { centre: to(x, y).into(), radius },
+            DetailBoundary::Rectangle { min, max } => {
+                let centre = to((min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5);
+                let half = Vec2::new(max[0] - min[0], max[1] - min[1]) * 0.5;
+                DetailBoundary::Rectangle { min: (centre - half).into(), max: (centre + half).into() }
+            }
+        }
+    }
+
     /// The region as geometry, refused when it isn't one ([`Boundary`]'s rules).
     pub fn geometry(&self) -> Result<Boundary> {
         let made = match *self {
@@ -891,6 +935,37 @@ impl Drawing {
         all
     }
 
+    /// Makes `change`, an edit of view `id`, and keeps each view made from it, directly or through other
+    /// views, on the same part of the model when the edit turns the view it is made from round
+    /// ([`PlaneGeom::shown_turned_round`]): a section flipped to look the other way (#32740), a front view
+    /// made the back view. A detail's region, a section's cutting line and an auxiliary view's side are
+    /// saved on that view's plane, so left as they were they would show another part ([`ViewKind::carry`]).
+    ///
+    /// # Errors
+    ///
+    /// Only `change`'s own.
+    pub fn keeping_children<T, E>(&mut self, id: u64, change: impl FnOnce(&mut Drawing) -> std::result::Result<T, E>) -> std::result::Result<T, E> {
+        let plane = |d: &Drawing, child: u64| match d.view(child)?.kind {
+            ViewKind::Detail { parent, .. }
+            | ViewKind::Section { parent, .. }
+            | ViewKind::Auxiliary { parent, .. }
+            | ViewKind::Looking { parent, .. } => Some(d.resolve_view(parent).ok()?.basis),
+            _ => None,
+        };
+        let mut below: Vec<u64> = self.with_projected(&BTreeSet::from([id])).into_iter().collect();
+        // Each before those made from it, whose plane follows from where it was carried.
+        below.sort_by_key(|view| self.chain_of(*view).map_or(0, |chain| chain.len()));
+        let before: Vec<(u64, Plane)> = below.into_iter().filter_map(|view| Some((view, plane(self, view)?))).collect();
+        let made = change(self)?;
+        for (child, was) in before {
+            let Some(now) = plane(self, child).filter(|now| was.shown_turned_round(now, PARALLEL)) else { continue };
+            if let Some(view) = self.view_index(child).and_then(|at| self.views.get_mut(at)).map(Arc::make_mut) {
+                view.kind.carry(&was, &now);
+            }
+        }
+        Ok(made)
+    }
+
     /// Where view `id` is in [`Drawing::views`].
     pub fn view_index(&self, id: u64) -> Option<usize> {
         self.views.binary_search_by_key(&id, |v| v.id).ok()
@@ -925,6 +1000,7 @@ impl Drawing {
                 check_edge(edge)?;
                 require(seen.insert((&edge.body, edge.origin_feature, &edge.path, &edge.name)), || "a centre mark exclusion is listed twice".into())?;
             }
+            rule.kinds.as_ref().map_or(Ok(()), super::auto_marks::AutoKinds::check)?;
         }
         let place = match view.place {
             ViewPlace::At([x, y]) => is_paper_coordinate(x) && is_paper_coordinate(y),
@@ -1047,26 +1123,27 @@ impl Drawing {
                 && child.kind.parent().is_some_and(|id| broken.binary_search(&id).is_ok())
         });
         require(!marked_child, || "not supported yet: a section trace or detail marker on a broken parent view".into())?;
-        let linear = self.dimensions.iter().filter(|dimension| broken.binary_search(&dimension.view).is_ok()).all(|dimension| {
+        let mapped = self.dimensions.iter().filter(|dimension| broken.binary_search(&dimension.view).is_ok()).all(|dimension| {
             // Each of these is laid out between its anchors, which the break moves with the
             // geometry; a shaft's length between its end faces and its diameter between its
-            // silhouettes are among them.
+            // silhouettes are among them. An angle is laid out on its two edges' lines, which a
+            // break moves without turning while neither crosses it at a slant: the commands that
+            // add a dimension or a break check that on the model (#34337).
             matches!(
                 dimension.kind,
                 DimensionKind::Linear { .. }
                     | DimensionKind::Length { .. }
+                    | DimensionKind::Angle { .. }
                     | DimensionKind::Faces { .. }
                     | DimensionKind::Silhouettes { .. }
                     | DimensionKind::Cylinder { .. }
             )
         });
-        require(linear, || {
-            "not supported yet: a non-linear dimension (an angle, radial, sphere, cone, chain, baseline or ordinate one) on a broken view".into()
-        })?;
+        require(mapped, || "not supported yet: a radial, sphere, cone, chain, baseline or ordinate dimension on a broken view".into())?;
         let mut contents = self.with_contents(broken);
         contents.views.clear();
         contents.dimensions.clear();
-        require(contents.is_empty(), || "not supported yet: annotations or sketches on a broken view, other than linear dimensions".into())
+        require(contents.is_empty(), || "not supported yet: annotations or sketches on a broken view, other than linear and angle dimensions".into())
     }
 
     /// Whether a view can be made from view `parent`, the one rule a new view, a saved one and a
@@ -1245,6 +1322,35 @@ impl Drawing {
         self.give_letter(id)?;
         let went = lined.iter().zip(before.into_iter().zip(centres(self))).filter(|(_, (b, a))| b != a).map(|(v, _)| *v);
         Ok(std::iter::once(id).chain(went).collect())
+    }
+
+    /// The view `object` sits on, which a move of the view takes it along with: a dimension's, a
+    /// balloon's, a centre mark's, line's or circle's, a GD&T frame's or datum feature's, a note's or
+    /// placed symbol's anchored to a view, and a view's sketch. None for a view and for what is placed
+    /// on the sheet.
+    pub fn view_under(&self, object: u64) -> Option<u64> {
+        self.dimension(object)
+            .map(|d| d.view)
+            .or_else(|| self.balloons.by_id(object).map(|b| b.view))
+            .or_else(|| self.centre_mark(object).map(|m| m.view))
+            .or_else(|| self.centre_line(object).map(|l| l.view))
+            .or_else(|| self.centre_circle(object).map(|c| c.view))
+            .or_else(|| self.feature_frame(object).map(|f| f.view))
+            .or_else(|| self.datum_feature(object).map(|f| f.view))
+            .or_else(|| self.notes.by_id(object).and_then(|n| n.anchor.view()))
+            .or_else(|| self.placed_symbols.by_id(object).and_then(|p| p.anchor.view()))
+            .or_else(|| self.sketches.iter().find(|sketch| sketch.id == object).and_then(|sketch| sketch.owner.view()))
+    }
+
+    /// Whether `object` is one a move never takes by itself, as `drawing.object.move` refuses it: a
+    /// centre mark, line or circle sits on what it marks, and a sketch or a fill moves by editing it.
+    /// One on a view still goes with its view ([`Self::view_under`]).
+    pub fn never_moved_alone(&self, object: u64) -> bool {
+        self.centre_mark(object).is_some()
+            || self.centre_line(object).is_some()
+            || self.centre_circle(object).is_some()
+            || self.sketches.iter().any(|sketch| sketch.id == object)
+            || self.fills.iter().any(|fill| fill.id == object)
     }
 
     /// View `id` placed apart at `to`, and the views lined up with it where they keep their places

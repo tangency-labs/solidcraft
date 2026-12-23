@@ -78,7 +78,7 @@ fn each_kind_of_line_is_on_its_own_layer() {
     ];
     let scene = Scene::new(p(297.0, 210.0), vec![Group { object: 1, kind: ObjectKind::View, items }]);
     let (text, report) = paper_dxf(&scene.prepare().unwrap(), &|_| 0.5).unwrap();
-    assert_eq!(report, DxfReport { pictures_left_out: 1 });
+    assert_eq!(report, DxfReport { pictures_left_out: 1, colours_rounded: 0 });
     let (entities, layers) = read(&text);
     let names: Vec<&str> = layers.iter().map(|(n, ..)| n.as_str()).collect();
     assert_eq!(names, ["0", "VISIBLE", "THIN", "HIDDEN", "DASHED", "FILL"], "{layers:?}");
@@ -209,6 +209,7 @@ fn text_glyph_outline_with_zero_length_and_sliver_exports_on_text_layer() {
         text: "A".into(),
         clusters: vec![Cluster { glyphs: 0..1, text: 0..1 }],
         rtl: false,
+        ink: None,
     };
     let placed_outlines: Vec<Loop2> = run.outlines(&font).collect();
     assert!(matches!(placed_outlines[0].segs[0], Seg2::Line { a, b } if a == b));
@@ -336,6 +337,7 @@ fn a_sheet_of_dense_text_within_the_scene_budget_is_written() {
         text: "O".repeat(PER_RUN as usize),
         clusters: (0..PER_RUN).map(|i| Cluster { glyphs: i..i + 1, text: i..i + 1 }).collect(),
         rtl: false,
+        ink: None,
     };
     let items = (0..RUNS).map(|row| Item::Text(run(row))).collect();
     let mut scene = Scene::new(p(431.8, 279.4), vec![Group { object: 1, kind: ObjectKind::Note, items }]);

@@ -62,6 +62,9 @@ pub struct DimSizes {
     pub arrow: f64,
     /// The gap between what is measured and an extension line.
     pub gap: f64,
+    /// The gap between the text and its dimension line or leader, and round the text where the
+    /// line breaks for it.
+    pub text_gap: f64,
     /// How far an extension line runs past the dimension line.
     pub overshoot: f64,
     /// How far across a linear dimension's text sits when it has no place of its own. The other
@@ -73,12 +76,12 @@ pub struct DimSizes {
 }
 
 impl DimSizes {
-    /// On screen, where one pixel is `px` long in the sketch: a 9 px arrowhead, a 3 px gap, a 4 px
+    /// On screen, where one pixel is `px` long in the sketch: a 9 px arrowhead, 3 px gaps, a 4 px
     /// overshoot and the text 22 px across, level in the line. A `px` that isn't a finite number
     /// above 0 counts as 1.
     pub fn screen(px: f64) -> DimSizes {
         let px = if px.is_finite() && px > 0.0 { px } else { 1.0 };
-        DimSizes { arrow: 9.0 * px, gap: 3.0 * px, overshoot: 4.0 * px, offset: 22.0 * px, above: false }
+        DimSizes { arrow: 9.0 * px, gap: 3.0 * px, text_gap: 3.0 * px, overshoot: 4.0 * px, offset: 22.0 * px, above: false }
     }
 
     /// Each size as on a screen of 1 px unless it is a finite number above 0 and at most
@@ -90,6 +93,7 @@ impl DimSizes {
         DimSizes {
             arrow: or(self.arrow, one.arrow),
             gap: or(self.gap, one.gap),
+            text_gap: or(self.text_gap, one.text_gap),
             overshoot: or(self.overshoot, one.overshoot),
             offset: or(self.offset, one.offset),
             above: self.above,
@@ -535,8 +539,6 @@ pub fn extension_start(p: Vec2, q: Vec2, gap: f64) -> Vec2 {
 
 /// How close to a gap clear of its view's lines an ordinate leader's start counts as clear: rounding.
 const CLEAR_MM: f64 = 1e-6;
-/// How near a straight line of its view an ordinate leader runs along it: drawn over it.
-const ALONG_MM: f64 = 0.01;
 /// The fewest millimetres a leader's start moves on along it in each step of [`clear_start`]'s search,
 /// and the most steps: a leader across a whole sheet in its smallest steps.
 const CLEAR_STEP_MM: f64 = 1e-4;
@@ -560,14 +562,7 @@ pub fn clear_start(p: Vec2, u: Vec2, across: f64, lines: &[Seg2], gap: f64) -> V
         return first;
     }
     // A straight line it runs along, from the leader's point: past its far end.
-    let side = u.perp();
-    let along = |seg: &&Seg2| match **seg {
-        Seg2::Line { a, b } => {
-            let parallel = (b - a).normalized().is_some_and(|v| v.perp().dot(u).abs() <= 1e-9);
-            (parallel && side.dot(a - p).abs() <= ALONG_MM && side.dot(b - p).abs() <= ALONG_MM).then(|| u.dot(a - p).max(u.dot(b - p)))
-        }
-        _ => None,
-    };
+    let along = |seg: &&Seg2| cad_geom::in_line::along_line(p, u, seg).map(|(a, b)| a.max(b));
     let mut t = near.iter().filter_map(along).fold(p.dist(first), f64::max);
     // Then on until it is a gap clear of every line: no nearer start can be, as a point moved by `d`
     // along the leader comes at most `d` nearer a line.
@@ -627,10 +622,10 @@ const TAIL: f64 = 1.8;
 const ARC_TAIL: f64 = 2.0;
 
 /// Half a dimension's text along its line where that runs along the unit `dir` (level, or running
-/// along it when `above`), and a gap.
+/// along it when `above`), and its text gap.
 fn half_along(sizes: &DimSizes, dir: Vec2, half: Vec2) -> f64 {
     let text = if sizes.above { half.x } else { half.x * dir.x.abs() + half.y * dir.y.abs() };
-    text + sizes.gap
+    text + sizes.text_gap
 }
 
 /// Whether a dimension's arrows go inside its `span` (a length along its line or arc): it holds them and
@@ -652,6 +647,43 @@ pub enum DimText {
     /// fits there, or else beyond the arrow at the arc's counter-clockwise end, a gap past the arrow's tail
     /// along the arc's tangent there. The other kinds take their default place.
     Across(f64),
+    /// A linear dimension's text this far across its line, near its `end`: its box twice an arrow
+    /// and its text gap in from that end's extension line. An angle's this far out from its vertex,
+    /// on its arc, as far in from that end's ray. Where it can't be so near that end and still fit
+    /// between the arrows it is in the middle, and where it doesn't fit there either it goes beyond
+    /// that end's arrow ([`DimText::Beyond`]). The other kinds take their default place (#27222).
+    Near(DimEnd, f64),
+    /// A linear dimension's or an angle's text as [`DimText::Across`] puts one that doesn't fit, but
+    /// beyond the arrow at its `end`, whether it fits between the arrows or not (#27222). The other
+    /// kinds take their default place.
+    Beyond(DimEnd, f64),
+}
+
+/// One end of a linear dimension's line or of an angle's arc.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DimEnd {
+    /// A linear dimension's end its line's `dir` points away from; an angle's clockwise end, its `d0`.
+    Low,
+    /// A linear dimension's end its line's `dir` points to; an angle's counter-clockwise end.
+    High,
+}
+
+impl DimEnd {
+    /// The other end.
+    pub fn other(self) -> DimEnd {
+        match self {
+            DimEnd::Low => DimEnd::High,
+            DimEnd::High => DimEnd::Low,
+        }
+    }
+
+    /// -1 at the low end, 1 at the high.
+    fn sign(self) -> f64 {
+        match self {
+            DimEnd::Low => -1.0,
+            DimEnd::High => 1.0,
+        }
+    }
 }
 
 /// Lay a dimension out. `text` is the stored text position (None: the default place), `px`
@@ -674,12 +706,12 @@ pub fn dim_layout_sized(f: &DimFrame, text: DimText, sizes: &DimSizes, half: Vec
     // The text's place from the frame's origin, given its default place.
     let place = |default: Vec2| match (text, *f) {
         (DimText::At(t), _) => t,
-        (DimText::Across(h), DimFrame::Linear { .. }) => Vec2::new(0.0, h),
-        (DimText::Across(h), DimFrame::Angular { d0, sweep, .. }) => bisector(d0, sweep) * h,
-        (DimText::Default | DimText::Across(_), _) => default,
+        (DimText::Across(h) | DimText::Near(_, h) | DimText::Beyond(_, h), DimFrame::Linear { .. }) => Vec2::new(0.0, h),
+        (DimText::Across(h) | DimText::Near(_, h) | DimText::Beyond(_, h), DimFrame::Angular { d0, sweep, .. }) => bisector(d0, sweep) * h,
+        (DimText::Default | DimText::Across(_) | DimText::Near(..) | DimText::Beyond(..), _) => default,
     };
     let sizes = sizes.usable();
-    let (arrow, gap, over) = (sizes.arrow, sizes.gap, sizes.overshoot);
+    let (arrow, gap, text_gap, over) = (sizes.arrow, sizes.gap, sizes.text_gap, sizes.overshoot);
     // The default text places as on screen, in 22nds of the offset: a linear one 22 across, the
     // others 18, 48 and 20 out.
     let px = sizes.offset / 22.0;
@@ -715,20 +747,25 @@ pub fn dim_layout_sized(f: &DimFrame, text: DimText, sizes: &DimSizes, half: Vec
             // A text with no place along the line that doesn't fit between the arrows goes beyond the one
             // at the `dir` end, a gap past its tail.
             let beyond = span * 0.5 + arrow * TAIL + along;
+            // A text near an end stands twice an arrow and its gap in from that end's extension line,
+            // or nearer the middle when the line is too short for that.
+            let near = (span * 0.5 - 2.0 * arrow - along).max(0.0);
             let s = match text {
                 DimText::Across(_) if !fits(span, 0.0, along, arrow) && beyond.is_finite() => beyond,
+                DimText::Near(end, _) if fits(span, 0.0, along, arrow) => end.sign() * near,
+                DimText::Near(end, _) | DimText::Beyond(end, _) if beyond.is_finite() => end.sign() * beyond,
                 _ => t.x,
             };
             out.text = m + n * h + dir * s;
             if sizes.above {
                 // Along the line, read from the bottom of the sheet or, for a vertical line, from
-                // the right, `gap` clear of the line on its upper side.
+                // the right, `text_gap` clear of the line on its upper side.
                 out.text_dir = if dir.x.abs() > 1e-9 { dir * dir.x.signum() } else { Vec2::new(0.0, 1.0) };
-                out.text += out.text_dir.perp() * (gap + half.y);
+                out.text += out.text_dir.perp() * (text_gap + half.y);
             }
             // The line stops where it meets the text box (`meet`): `along` for text above it, the box's
             // edge along the line for level text.
-            let meet = if sizes.above { along } else { box_exit(half, dir) + gap };
+            let meet = if sizes.above { along } else { box_exit(half, dir) + text_gap };
             if fits(span, s, along, arrow) {
                 // Arrows inside, pointing out, the line broken around level text.
                 out.arrows.push((lo, -dir));
@@ -775,7 +812,7 @@ pub fn dim_layout_sized(f: &DimFrame, text: DimText, sizes: &DimSizes, half: Vec
             }
             out.extensions = out.lines.len();
             // The leader stops where it meets the (level) text box.
-            let rim = box_exit(half, u) + gap;
+            let rim = box_exit(half, u) + text_gap;
             let from = if diameter { center - u * radius } else { center };
             if d > radius {
                 // Leader from the far side (or centre) out to the text, arrows on the rim.
@@ -826,12 +863,30 @@ pub fn dim_layout_sized(f: &DimFrame, text: DimText, sizes: &DimSizes, half: Vec
             let end = Vec2::from_angle(a0 + sweep);
             let out_dir = end.perp();
             let level = DimSizes { above: false, ..sizes };
+            // Beyond the arrow at either end, out of the angle along the arc's tangent there.
+            let beyond_at = |e: DimEnd| {
+                let (tip, out) = match e {
+                    DimEnd::High => (end, out_dir),
+                    DimEnd::Low => (Vec2::from_angle(a0), -Vec2::from_angle(a0).perp()),
+                };
+                vertex + tip * r + out * (ARC_TAIL * arrow + half_along(&level, out, half))
+            };
+            let along = half_along(&level, bisector(d0, sweep).perp(), half);
+            let fits_arc = fits(arc_len, 0.0, along, arrow);
             let beyond = match text {
-                DimText::Across(_) if !fits(arc_len, 0.0, half_along(&level, bisector(d0, sweep).perp(), half), arrow) => {
-                    Some(vertex + end * r + out_dir * (ARC_TAIL * arrow + half_along(&level, out_dir, half)))
-                }
+                DimText::Across(_) if !fits_arc => Some(beyond_at(DimEnd::High)),
+                DimText::Near(e, _) if !fits_arc => Some(beyond_at(e)),
+                DimText::Beyond(e, _) => Some(beyond_at(e)),
                 _ => None,
             };
+            // Near an end: twice an arrow and its gap along the arc in from that end's ray, or nearer
+            // the middle when the arc is too short for that.
+            if let DimText::Near(e, _) = text
+                && fits_arc
+            {
+                let near = (arc_len * 0.5 - 2.0 * arrow - along).max(0.0) / r;
+                out.text = vertex + Vec2::from_angle(a0 + sweep * 0.5 + e.sign() * near) * r;
+            }
             if arc_len > 2.5 * arrow && beyond.is_none() {
                 out.lines.push(arc_pts(vertex, r, a0, sweep));
                 out.arrows.push((vertex + Vec2::from_angle(a0) * r, -Vec2::from_angle(a0).perp()));
@@ -1126,7 +1181,7 @@ mod tests {
     }
 
     /// Example paper sizes in millimetres, round numbers rather than any standard's.
-    const PAPER: DimSizes = DimSizes { arrow: 3.0, gap: 1.0, overshoot: 2.0, offset: 10.0, above: false };
+    const PAPER: DimSizes = DimSizes { arrow: 3.0, gap: 1.0, text_gap: 1.0, overshoot: 2.0, offset: 10.0, above: false };
 
     /// One frame of each kind.
     fn each_kind() -> [DimFrame; 4] {
@@ -1199,6 +1254,29 @@ mod tests {
         let lay = dim_layout_sized(&edge(0.05), DimText::Default, &PAPER, half, [None, None]);
         assert!(close(lay.arrows[0].1, Vec2::X) && close(lay.arrows[1].1, -Vec2::X), "{lay:?}");
         assert!(close(lay.lines[2][0], Vec2::new(-5.4, 10.0)) && close(lay.lines[2][1], Vec2::new(10.4, 10.0)), "{lay:?}");
+    }
+
+    /// The text's own gap moves only what stands round the text: every extension line, on every
+    /// kind, stays where the measured gap puts it (#32090).
+    #[test]
+    fn the_text_gap_moves_the_text_and_never_an_extension_line() {
+        let half = Vec2::new(4.0, 1.75);
+        for sizes in [PAPER, DimSizes { above: true, ..PAPER }] {
+            let wide = DimSizes { text_gap: 3.0, ..sizes };
+            for f in each_kind() {
+                let a = dim_layout_sized(&f, DimText::Default, &sizes, half, [None, None]);
+                let b = dim_layout_sized(&f, DimText::Default, &wide, half, [None, None]);
+                assert_eq!(a.extensions, b.extensions, "{f:?}");
+                assert_eq!(a.lines[..a.extensions], b.lines[..b.extensions], "{f:?}");
+            }
+        }
+        // A level text breaks its line 2 mm further off on each side; a text above stands 2 mm higher.
+        let f = DimFrame::Linear { p0: Vec2::ZERO, p1: Vec2::new(100.0, 0.0), dir: Vec2::X };
+        let at = DimText::At(Vec2::new(0.0, 10.0));
+        let level = dim_layout_sized(&f, at, &DimSizes { text_gap: 3.0, ..PAPER }, half, [None, None]);
+        assert!(close(level.lines[2][1], Vec2::new(43.0, 10.0)) && close(level.lines[3][0], Vec2::new(57.0, 10.0)), "{level:?}");
+        let above = dim_layout_sized(&f, at, &DimSizes { text_gap: 3.0, above: true, ..PAPER }, half, [None, None]);
+        assert!(close(above.text, Vec2::new(50.0, 14.75)), "{above:?}");
     }
 
     #[test]
@@ -1297,6 +1375,78 @@ mod tests {
             let lay = dim_layout_sized(&far, DimText::Across(-1e308), &sizes, half, [None, None]);
             assert!(lay.text.x.is_finite() && lay.text.y.is_finite(), "{lay:?}");
         }
+    }
+
+    /// A text near an end stands twice an arrow and its gap in from that end's extension line, the
+    /// arrows inside and the line broken round it, or above it unbroken; one beyond an end goes past
+    /// that end's arrow, the arrows outside, whether it fits in the middle or not (#27222).
+    #[test]
+    fn a_text_near_or_beyond_an_end_stands_by_that_end() {
+        let half = Vec2::new(4.0, 1.75);
+        let f = DimFrame::Linear { p0: Vec2::ZERO, p1: Vec2::new(100.0, 0.0), dir: Vec2::X };
+        let lay = |text: DimText, sizes: &DimSizes| dim_layout_sized(&f, text, sizes, half, [None, None]);
+        // Half the text and its gap is 5 along the line: its box's edge 2 arrows and the gap (7) in.
+        for (end, x) in [(DimEnd::Low, 11.0), (DimEnd::High, 89.0)] {
+            let level = lay(DimText::Near(end, 10.0), &PAPER);
+            assert!(close(level.text, Vec2::new(x, 10.0)), "{end:?}: {level:?}");
+            assert!(close(level.arrows[0].1, -Vec2::X) && close(level.arrows[1].1, Vec2::X), "inside: {level:?}");
+            // The line breaks round it: two strokes after the extension lines.
+            assert_eq!(level.lines.len(), 4, "{level:?}");
+            assert!(close(level.lines[2][1], Vec2::new(x - 5.0, 10.0)) && close(level.lines[3][0], Vec2::new(x + 5.0, 10.0)), "{level:?}");
+            let above = lay(DimText::Near(end, 10.0), &DimSizes { above: true, ..PAPER });
+            assert!(close(above.text, Vec2::new(x, 12.75)) && above.lines.len() == 3, "{end:?}: {above:?}");
+        }
+        // Beyond: 50 to the end, a 5.4 tail and 5, with the arrows outside pointing in.
+        for (end, x) in [(DimEnd::Low, -10.4), (DimEnd::High, 110.4)] {
+            let beyond = lay(DimText::Beyond(end, 10.0), &PAPER);
+            assert!(close(beyond.text, Vec2::new(x, 10.0)), "{end:?}: {beyond:?}");
+            assert!(close(beyond.arrows[0].1, Vec2::X) && close(beyond.arrows[1].1, -Vec2::X), "outside: {beyond:?}");
+        }
+        // Too short to stand 2 arrows in, it stays in the middle while it fits there, and goes beyond its
+        // own end where it doesn't.
+        let short = |span: f64, end: DimEnd| {
+            let f = DimFrame::Linear { p0: Vec2::ZERO, p1: Vec2::new(span, 0.0), dir: Vec2::X };
+            dim_layout_sized(&f, DimText::Near(end, 10.0), &PAPER, half, [None, None]).text
+        };
+        assert!(close(short(20.0, DimEnd::Low), Vec2::new(10.0, 10.0)) && close(short(20.0, DimEnd::High), Vec2::new(10.0, 10.0)));
+        assert!(close(short(15.0, DimEnd::Low), Vec2::new(-10.4, 10.0)) && close(short(15.0, DimEnd::High), Vec2::new(25.4, 10.0)));
+        // Radii and arc lengths take their default place.
+        for o in [
+            DimFrame::Radial { center: Vec2::ZERO, radius: 1.0, diameter: true, arc: None },
+            DimFrame::ArcLength { center: Vec2::ZERO, radius: 1.0, start: 0.0, sweep: 0.1 },
+        ] {
+            for text in [DimText::Near(DimEnd::Low, 10.0), DimText::Beyond(DimEnd::High, 10.0)] {
+                assert_eq!(
+                    dim_layout_sized(&o, text, &PAPER, half, [None, None]),
+                    dim_layout_sized(&o, DimText::Default, &PAPER, half, [None, None])
+                );
+            }
+        }
+    }
+
+    /// An angle's text near an end stands on its arc, twice an arrow and its gap in from that end's
+    /// ray; one beyond an end goes past that end's arrow out of the angle (#27222).
+    #[test]
+    fn an_angle_text_near_or_beyond_an_end_stands_by_that_end() {
+        use std::f64::consts::FRAC_PI_2;
+        let half = Vec2::new(4.0, 1.75);
+        let f = DimFrame::Angular { vertex: Vec2::ZERO, d0: Vec2::X, sweep: FRAC_PI_2 };
+        let level = DimSizes { above: false, ..PAPER };
+        let along = half_along(&level, bisector(Vec2::X, FRAC_PI_2).perp(), half);
+        let ends: [(DimEnd, fn(f64) -> f64); 2] = [(DimEnd::Low, |a| a), (DimEnd::High, |a| FRAC_PI_2 - a)];
+        for (end, from_ray) in ends {
+            let lay = dim_layout_sized(&f, DimText::Near(end, 20.0), &PAPER, half, [None, None]);
+            assert!((lay.text.len() - 20.0).abs() < 1e-9, "on the arc: {lay:?}");
+            assert!((from_ray(lay.text.angle()) * 20.0 - (6.0 + along)).abs() < 1e-9, "{end:?}: {lay:?}");
+            assert!(lay.arrows[0].1.dot(Vec2::new(0.0, 1.0)) < 0.0, "inside: {lay:?}");
+        }
+        // Beyond the clockwise end: its tip at (20, 0), then down out of the angle a tail of 2 arrows,
+        // the gap and half the box's height.
+        let lay = dim_layout_sized(&f, DimText::Beyond(DimEnd::Low, 20.0), &PAPER, half, [None, None]);
+        assert!(close(lay.text, Vec2::new(20.0, -8.75)), "{lay:?}");
+        assert!(lay.arrows[0].1.dot(Vec2::new(0.0, 1.0)) > 0.0, "outside, pointing in: {lay:?}");
+        let lay = dim_layout_sized(&f, DimText::Beyond(DimEnd::High, 20.0), &PAPER, half, [None, None]);
+        assert!(close(lay.text, Vec2::new(-(6.0 + 5.0), 20.0)), "{lay:?}");
     }
 
     /// Whether any line of `lay`, or a ray from `vertex` along `rays`, comes into the level text box of

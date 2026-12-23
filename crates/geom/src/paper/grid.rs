@@ -22,7 +22,7 @@
 //!   is its whole outline here.
 
 use super::cubic_pieces::cubic_pieces;
-use super::{Clip, Invalid, Item, ObjectKind, Picture, Prepared, Result, arc_pieces, require};
+use super::{Clip, Invalid, Item, ObjectKind, Picture, Prepared, Result, Rgb, arc_pieces, require};
 use crate::Aabb2;
 use crate::prelude::*;
 use cad_values::{Seg2, Vec2};
@@ -145,8 +145,29 @@ pub enum GridItem {
     /// what of it can show, the same for every writer: its rectangle on the sheet, inside its clip.
     Picture { picture: Picture, clip: Option<Clip>, visible: Aabb2 },
     /// A text run's glyph outlines, each loop closed, filled nonzero; `item` is the run's index
-    /// among its group's items.
-    Text { item: usize, loops: Vec<GridPath> },
+    /// among its group's items, `ink` its words' own colour.
+    Text { item: usize, loops: Vec<GridPath>, ink: Option<Rgb> },
+    /// A straight line under or through words ([`Item::Rule`]), `width` steps wide, at least one.
+    Rule { width: i64, path: GridPath, ink: Option<Rgb> },
+}
+
+impl GridItem {
+    /// The colour a person gave the words this is part of, as [`Item::ink`] says.
+    pub fn ink(&self) -> Option<Rgb> {
+        match self {
+            Self::Text { ink, .. } | Self::Rule { ink, .. } => *ink,
+            Self::Stroke { .. } | Self::Fill { .. } | Self::Picture { .. } => None,
+        }
+    }
+
+    /// What a writer strokes: the width, the path and its dashes, of a stroke or a rule under words.
+    pub fn stroked(&self) -> Option<(i64, &GridPath, Option<&GridDashes>)> {
+        match self {
+            Self::Stroke { width, path, dashes } => Some((*width, path, dashes.as_ref())),
+            Self::Rule { width, path, .. } => Some((*width, path, None)),
+            Self::Fill { .. } | Self::Text { .. } | Self::Picture { .. } => None,
+        }
+    }
 }
 
 /// Which parts of a fill's loops are inside: a text run fills as a fill does, by another rule, so
@@ -248,7 +269,13 @@ impl Prepared<'_> {
                         for l in run.outlines(font) {
                             loops.extend(walk(grid, &l.segs, true, &mut report, &mut placed)?);
                         }
-                        items.push(GridItem::Text { item: at, loops });
+                        items.push(GridItem::Text { item: at, loops, ink: run.ink });
+                    }
+                    Item::Rule { a, b, width_mm, ink } => {
+                        let line = [Seg2::Line { a: *a, b: *b }];
+                        let Some(path) = walk(grid, &line, false, &mut report, &mut placed)? else { continue };
+                        let width = at_least_one(grid.steps(*width_mm)?, &mut report.widths_snapped);
+                        items.push(GridItem::Rule { width, path, ink: *ink });
                     }
                 }
             }

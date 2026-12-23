@@ -38,7 +38,7 @@ use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pi
 use solidcraft_doc::drawing::{DEFAULT_DPI, MAX_DPI, MIN_DPI};
 
 use super::flatten::flatten;
-use super::{Lines, NANOMETRES, PaperColour, line_role};
+use super::{Lines, NANOMETRES, PaperColour, mark_colour};
 use crate::{IoError, Result};
 
 /// The resolutions a sheet PNG may have, in dots per inch: a sheet's.
@@ -120,17 +120,18 @@ fn write(scene: &Prepared, options: PngOptions, lines: Lines, pictures: &dyn Pic
     let pixels = [grid.width, grid.height];
     let mut sheet = Sheet { px, height: on.size.y as f64, tolerance: 0.125 / px, points: 0 };
     let ink = if matches!(colour, PngColour::On(_)) { solid(PaperColour::INK) } else { Color::BLACK };
-    let tints = lines.on_white().filter(|_| matches!(colour, PngColour::Rgb | PngColour::Transparent)).map(|all| all.map(solid));
+    let tints = lines.on_white().filter(|_| matches!(colour, PngColour::Rgb | PngColour::Transparent));
     // Each shape with the colour it is painted in.
     let mut shapes: Vec<(Shape, Color)> = Vec::new();
     for group in &on.groups {
         for item in &group.items {
             let made = match item {
-                GridItem::Stroke { width, path, dashes } => {
+                GridItem::Stroke { .. } | GridItem::Rule { .. } => {
+                    let Some((width, path, dashes)) = item.stroked() else { continue };
                     let mut builder = PathBuilder::new();
                     sheet.trace(&mut builder, path)?;
                     let Some(mut line) = builder.finish() else { continue };
-                    let width = (*width as f64 * px) as f32;
+                    let width = (width as f64 * px) as f32;
                     let painted_width = if colour == PngColour::BlackWhite { width.max(1.0) } else { width };
                     if let Some(dashes) = dashes {
                         let extra_cap_mm = f64::from(painted_width - width) * 25.4 / dpi;
@@ -148,7 +149,7 @@ fn write(scene: &Prepared, options: PngOptions, lines: Lines, pictures: &dyn Pic
                 GridItem::Text { loops, .. } => sheet.traced(loops)?.map(Shape::Fill),
                 GridItem::Picture { picture, clip, visible } => grid.window(*visible).map(|window| Shape::Picture(*picture, window, *clip)),
             };
-            let tint = tints.map_or(ink, |tints| line_role(group.kind, item.into()).colour(ink, tints));
+            let tint = if tints.is_some() { solid(mark_colour(group.kind, item, tints)) } else { ink };
             shapes.extend(made.map(|shape| (shape, tint)));
         }
     }

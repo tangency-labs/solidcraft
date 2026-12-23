@@ -112,7 +112,9 @@ pub fn through(group: &Group, frame: &ViewFrame, rotation: f64) -> std::result::
             };
             Ok(Item::Stroke { path, closed: *closed, width_mm: *width_mm, pattern })
         }
-        Item::Fill { .. } | Item::Text(_) | Item::Picture(_) => Err("not supported yet: a fill, text or picture in a view's sketch".to_string()),
+        Item::Fill { .. } | Item::Text(_) | Item::Rule { .. } | Item::Picture(_) => {
+            Err("not supported yet: a fill, text or picture in a view's sketch".to_string())
+        }
     };
     let items = group.items.iter().map(item).collect::<std::result::Result<_, _>>()?;
     Ok(Group { items, ..*group })

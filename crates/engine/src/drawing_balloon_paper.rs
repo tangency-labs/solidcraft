@@ -15,7 +15,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::{Loop2, Vec2};
 use solidcraft_sketch::{PaperFonts, TextStyle};
 
-use crate::drawing_dimension_paper::{GAP_MM, Layout, LineRole, OnPaper, TEXT_MM, Text, placed, terminator};
+use crate::drawing_dimension_paper::{GAP_MM, Layout, LineRole, OnPaper, TEXT_MM, Text, placed, terminator, text_box};
 
 /// A balloon's radius, or more when its number needs it.
 const RADIUS_MM: f64 = 5.0;
@@ -29,7 +29,9 @@ pub fn balloon_group(balloon: &Balloon, item: Option<&str>, tip: Option<Vec2>, l
     let radius = RADIUS_MM.max(text.half.len() + GAP_MM);
     let mut items = vec![Item::Stroke { path: Loop2::circle(centre, radius).segs, closed: true, width_mm: line_mm, pattern: None }];
     let mut why = text.why;
-    let mut layout = Layout::default();
+    // Its box is the square round its circle, which holds its number: what a centre style that
+    // breaks at text keeps its centre lines out of.
+    let mut layout = Layout { text_boxes: vec![text_box(centre, Vec2::X, Vec2::new(radius, radius))], ..Layout::default() };
     if let Some(tip) = tip {
         match leader(tip, centre, radius, line_mm, style) {
             Some((leader_items, rim, dir)) => {

@@ -301,6 +301,62 @@ fn a_logo_sits_in_its_cells_value_box_under_the_lines() {
     assert_eq!(block_group(&gone.scene).items, block_group(&plain.scene).items);
 }
 
+/// The title block's window draws the logos the sheet does, each in the place and the pixels the export has,
+/// and lets its cell be picked; a file chosen and not saved yet, or a logo taken away, draws as it will once
+/// it is (#19010). Pixels the sheet's page has made are the ones used.
+#[test]
+fn the_title_blocks_own_picture_draws_the_sheets_logos_and_chosen_ones() {
+    use crate::drawing_scene::{BlockPicture, build, extract, step, title_block_picture, with_logos};
+    let folder = Folder::new("logo-in-the-window");
+    let (mut s, sheet) = with_a_block();
+    logo(&mut s, &folder, &red_blue(), "legal_owner");
+    let picture = |s: &Session, d: &Drawing| -> BlockPicture {
+        let state = s.model.state();
+        let cells = crate::title_block_text::shown(s, &mut solidcraft_doc::bom::Tree::new(&s.doc, &state), d, 0);
+        title_block_picture(s, d, sheet, &cells, &cells).unwrap().unwrap()
+    };
+    let same_as_the_sheet = |s: &Session, d: &Drawing, drawn: &BlockPicture| {
+        let built = build(s, d, sheet).unwrap();
+        assert_eq!(drawn.scene.groups[0].items, block_group(&built.scene).items);
+    };
+    let d = s.drawing("test").unwrap().clone();
+    assert_eq!(d.sheets[0].id, sheet);
+    let drawn = picture(&s, &d);
+    same_as_the_sheet(&s, &d, &drawn);
+    assert!(drawn.cells.iter().any(|(name, _)| name == "legal_owner"), "its cell can be picked");
+    let [one] = drawn.logos.as_slice() else { panic!("{:?}", drawn.logos) };
+    let (grid, missing) = (one.picture.grid, one.missing.as_ref().expect("the page hasn't drawn it"));
+    let whole = GridWindow { x0: 0, y0: 0, x1: grid.width, y1: grid.height };
+    let exported = Provider::new(&d, sheet).unwrap().rows(one.picture.source, &grid, whole).unwrap();
+    assert_eq!(missing.make().unwrap().to_vec(), exported);
+
+    // Chosen and not saved: as it draws once it is.
+    let chosen = ImageFile::from_file(0, &photo(1, true)).unwrap();
+    let trial = with_logos(&d, sheet, [("title", Some(&chosen)), ("legal_owner", None)]).unwrap();
+    let unsaved = picture(&s, &trial);
+    assert_eq!(unsaved.logos.len(), 1);
+    assert!(!unsaved.logos[0].missing.as_ref().unwrap().same(missing), "another file in another place");
+    logo(&mut s, &folder, &photo(1, true), "title");
+    run(&mut s, "drawing.title_block.logo", json!({"cell": "legal_owner", "file": null}));
+    let saved = s.drawing("test").unwrap().clone();
+    same_as_the_sheet(&s, &saved, &unsaved);
+    let again = picture(&s, &saved);
+    assert!(again.logos[0].missing.as_ref().unwrap().same(unsaved.logos[0].missing.as_ref().unwrap()), "the same pixels: not made twice");
+    assert!(with_logos(&d, sheet, [("projection", Some(&chosen))]).unwrap_err().to_string().contains("isn't a text cell"));
+
+    // Drawn on the page, its pixels are used.
+    extract(&mut s, sheet).unwrap();
+    while step(&mut s) {}
+    let kept = picture(&s, &saved);
+    assert!(kept.logos[0].missing.is_none() && kept.logos[0].picture.rows.is_some());
+
+    // A file that won't decode says why, and isn't a panic.
+    let broken = ImageFile::from_file(0, &png(20, 10)).unwrap();
+    let drawn = picture(&s, &with_logos(&d, sheet, [("title", Some(&broken))]).unwrap());
+    let why = drawn.logos.iter().filter_map(|logo| logo.missing.as_ref()).find_map(|missing| missing.make().err());
+    assert!(why.is_some_and(|why| why.contains("whole PNG or JPEG")));
+}
+
 /// One file in two cells and placed on the sheet: three sources, each with its own window on the same
 /// pixels, one file decoded; no source is a placement's.
 #[test]

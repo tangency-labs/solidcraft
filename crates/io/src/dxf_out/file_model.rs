@@ -188,6 +188,8 @@ impl DxfTextSource {
 pub struct Entity<G> {
     layer: LayerId,
     weight: Option<EntityWeight>,
+    /// Its own colour index; none: its layer's.
+    colour: Option<u8>,
     geometry: G,
     source_text: Option<DxfTextSource>,
 }
@@ -198,6 +200,10 @@ impl<G> Entity<G> {
     }
     pub fn weight(&self) -> Option<EntityWeight> {
         self.weight
+    }
+    /// Its own colour, an index from 1 to 255, or `None` for its layer's.
+    pub fn colour(&self) -> Option<u8> {
+        self.colour
     }
     pub fn geometry(&self) -> &G {
         &self.geometry
@@ -425,7 +431,7 @@ impl<G> DxfFile<G> {
             return Err(invalid("source record requires its SketchImport layer"));
         }
         self.source_layer_name(layer)?;
-        Ok(Entity { layer, weight: None, geometry, source_text })
+        Ok(Entity { layer, weight: None, colour: None, geometry, source_text })
     }
 
     pub(crate) fn push_import_record(&mut self, entity: Entity<G>) -> Result<()> {
@@ -553,6 +559,18 @@ impl<G> DxfFile<G> {
         self.push_with_source(layer, geometry, weight, None)
     }
 
+    /// [`Self::push`] in a colour of its own, an index from 1 to 255, in place of its layer's.
+    pub fn push_coloured(&mut self, layer: LayerId, geometry: G, weight: Option<EntityWeight>, colour: u8) -> Result<usize> {
+        if colour == 0 {
+            return Err(invalid("DXF entity color must be an index from 1 to 255"));
+        }
+        let index = self.push(layer, geometry, weight)?;
+        if let Some(entity) = self.entities.get_mut(index) {
+            entity.colour = Some(colour);
+        }
+        Ok(index)
+    }
+
     pub(crate) fn push_with_source(
         &mut self,
         layer: LayerId,
@@ -569,7 +587,7 @@ impl<G> DxfFile<G> {
         }
         self.entities.try_reserve(1).map_err(|_| invalid("DXF entity allocation failed"))?;
         let index = self.entities.len();
-        self.entities.push(Entity { layer, weight, geometry, source_text });
+        self.entities.push(Entity { layer, weight, colour: None, geometry, source_text });
         Ok(index)
     }
 

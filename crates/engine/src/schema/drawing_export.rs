@@ -262,6 +262,9 @@ pub struct ExportReport {
     /// A DXF's pictures (shaded views, images), left out: it holds only lines.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pictures_left_out: Option<usize>,
+    /// How many colours given to words a DXF wrote as the nearest its palette holds; left out when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub colours_rounded: Option<usize>,
 }
 
 /// What `drawing.export` returns.

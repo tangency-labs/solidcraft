@@ -1,0 +1,55 @@
+{
+  "en": {
+    "ui.drawing_section.make_horizontal": "Make Horizontal",
+    "ui.drawing_section.make_vertical": "Make Vertical",
+    "ui.drawing_section.through_view_centre": "Through View Center"
+  },
+  "en-GB": {
+    "ui.drawing_section.through_view_centre": "Through View Centre"
+  },
+  "ar": {
+    "ui.drawing_section.make_horizontal": "جعله أفقيًا",
+    "ui.drawing_section.make_vertical": "جعله رأسيًا",
+    "ui.drawing_section.through_view_centre": "عبر مركز المسقط"
+  },
+  "de": {
+    "ui.drawing_section.make_horizontal": "Horizontal ausrichten",
+    "ui.drawing_section.make_vertical": "Vertikal ausrichten",
+    "ui.drawing_section.through_view_centre": "Durch Ansichtsmitte"
+  },
+  "es": {
+    "ui.drawing_section.make_horizontal": "Hacer horizontal",
+    "ui.drawing_section.make_vertical": "Hacer vertical",
+    "ui.drawing_section.through_view_centre": "Por el centro de la vista"
+  },
+  "fr": {
+    "ui.drawing_section.make_horizontal": "Rendre horizontal",
+    "ui.drawing_section.make_vertical": "Rendre vertical",
+    "ui.drawing_section.through_view_centre": "Par le centre de la vue"
+  },
+  "he": {
+    "ui.drawing_section.make_horizontal": "הפוך לאופקי",
+    "ui.drawing_section.make_vertical": "הפוך לאנכי",
+    "ui.drawing_section.through_view_centre": "דרך מרכז המבט"
+  },
+  "ja": {
+    "ui.drawing_section.make_horizontal": "水平にする",
+    "ui.drawing_section.make_vertical": "垂直にする",
+    "ui.drawing_section.through_view_centre": "ビューの中心を通す"
+  },
+  "ko": {
+    "ui.drawing_section.make_horizontal": "수평으로 만들기",
+    "ui.drawing_section.make_vertical": "수직으로 만들기",
+    "ui.drawing_section.through_view_centre": "뷰 중심 통과"
+  },
+  "vi": {
+    "ui.drawing_section.make_horizontal": "Đặt nằm ngang",
+    "ui.drawing_section.make_vertical": "Đặt thẳng đứng",
+    "ui.drawing_section.through_view_centre": "Qua tâm hình chiếu"
+  },
+  "zh": {
+    "ui.drawing_section.make_horizontal": "设为水平",
+    "ui.drawing_section.make_vertical": "设为竖直",
+    "ui.drawing_section.through_view_centre": "穿过视图中心"
+  }
+}

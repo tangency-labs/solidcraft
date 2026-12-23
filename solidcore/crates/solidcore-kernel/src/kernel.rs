@@ -157,6 +157,10 @@ pub struct Caches {
     /// [`Self::uv_drop_memo`] is. Off when [`Kernel::memoize_curve_caches`] is false; clearing it
     /// changes no result, only speed.
     pub(crate) face_box_memo: Arc<Mutex<crate::query::face::bounds_memo::FaceBoxMemo>>,
+    /// Not upstream (#33805): a memo a higher layer keeps through the kernel, typed by that
+    /// layer (the offset's sampled nets, `offset::construction::sheets::SampledNetMemo`, which
+    /// this base layer cannot name). Clearing it changes no result, only speed.
+    pub(crate) layer_memo: Arc<Mutex<Option<Box<dyn std::any::Any + Send>>>>,
     /// Not upstream (#18166): whether a lazily built UV trim raises its edge's tolerance by
     /// the trim's proved distance from the edge (`topology::edgeuse::p3::trim_raise_distance`),
     /// as it does by default, or by upstream's sampled distance, as a file's translation asks
@@ -220,6 +224,7 @@ impl Default for Caches {
             fit_gap_memo: Arc::default(),
             uv_drop_memo: Arc::default(),
             face_box_memo: Arc::default(),
+            layer_memo: Arc::default(),
             prove_lazy_trim_raise: true,
             hold_trim_raise: Cell::new(false),
             refit_raising_trims: Cell::new(false),
@@ -251,7 +256,7 @@ impl Caches {
 }
 
 /// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 82;
+const COUNTERS: usize = 91;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
@@ -288,6 +293,7 @@ pub struct WorkCounters {
     feet_tm_coefficients: Cell<u64>,
     mass_iso_evaluations: Cell<u64>,
     mass_closure_evaluations: Cell<u64>,
+    mass_turned_passes: Cell<u64>,
     coincident_curves_classified: Cell<u64>,
     containment_edge_drops: Cell<u64>,
     loop_walks: Cell<u64>,
@@ -334,6 +340,10 @@ pub struct WorkCounters {
     band_face_solves: Cell<u64>,
     band_edge_solves: Cell<u64>,
     band_pairs_sampled: Cell<u64>,
+    tangent_rollover_tests: Cell<u64>,
+    fillet_record_visits: Cell<u64>,
+    rollover_edge_visits: Cell<u64>,
+    meeting_target_reads: Cell<u64>,
     shells: Cell<u64>,
     booleans: Cell<u64>,
     cylinder_rings: Cell<u64>,
@@ -343,6 +353,7 @@ pub struct WorkCounters {
     move_trim_bisection_pieces: Cell<u64>,
     trim_bisection_pieces: Cell<u64>,
     moved_trims_proved: Cell<u64>,
+    intersection_trims_carried: Cell<u64>,
     edge_tight_box_solves: Cell<u64>,
     fit_gap_calcs: Cell<u64>,
     ball_sections: Cell<u64>,
@@ -353,6 +364,9 @@ pub struct WorkCounters {
     boundary_solve_cache_copies: Cell<u64>,
     derived_cache_tree_builds: Cell<u64>,
     face_trim_domains: Cell<u64>,
+    flat_wall_snapshots: Cell<u64>,
+    heal_candidate_snapshots: Cell<u64>,
+    heal_candidate_checks: Cell<u64>,
 }
 
 impl WorkCounters {
@@ -496,6 +510,13 @@ impl WorkCounters {
     #[must_use]
     pub fn mass_closure_evaluations(&self) -> u64 {
         self.mass_closure_evaluations.get()
+    }
+
+    /// Bodies the precise mass properties measured a second time, turned so that the one
+    /// direction they are thin along is z (`turned_pass`). Not the fork's.
+    #[must_use]
+    pub fn mass_turned_passes(&self) -> u64 {
+        self.mass_turned_passes.get()
     }
 
     /// Edge curves of two coincident faces that `FaceIntersect` classifies on both: those
@@ -874,6 +895,36 @@ impl WorkCounters {
         self.band_pairs_sampled.get()
     }
 
+    /// Edges asked whether the faces beside them meet tangentially, for a blend's rail to
+    /// roll over them (`blend::fillet_solver::test_manifold_tangent_rollover`). Not the
+    /// fork's (#6478).
+    #[must_use]
+    pub fn tangent_rollover_tests(&self) -> u64 {
+        self.tangent_rollover_tests.get()
+    }
+
+    /// Records a blend's face shrinks and solver faces visited to give every object of the
+    /// fillet body a notification record before their edits (`seed_records`). Not the fork's
+    /// (#6478).
+    #[must_use]
+    pub fn fillet_record_visits(&self) -> u64 {
+        self.fillet_record_visits.get()
+    }
+
+    /// Edges of the faces beside a blend's rounds that its roll-over pass listed to find the
+    /// smooth edges a rail may roll over. Not the fork's (#6478).
+    #[must_use]
+    pub fn rollover_edge_visits(&self) -> u64 {
+        self.rollover_edge_visits.get()
+    }
+
+    /// Asked vertices a shell's meeting walk read to know whether every one is joined to its
+    /// start (`topology_traverser::shell_meeting_walk`). Not the fork's (#6478).
+    #[must_use]
+    pub fn meeting_target_reads(&self) -> u64 {
+        self.meeting_target_reads.get()
+    }
+
     /// Shells made of a whole body (`offset::offset_executive::p2::shell_brep_simple`), built
     /// or refused: an inward shell refused for a thin feature makes one more for each step
     /// that takes features off (`offset::thin_features`), each as costly as the first. Not
@@ -921,7 +972,9 @@ impl WorkCounters {
 
     /// Signs of a closed body's volume decided from its enclosure: the calls of
     /// `mass::enclosure::volume_sign`, the step that ends a proof that a body is valid and
-    /// faces out (`topology::brep::valid_and_outward_failure`). Not the fork's.
+    /// faces out (`topology::brep::valid_and_outward_failure`), its `volume_sign_within_cells`,
+    /// and `faces_volume_sign` (a closed shell's part, as a record's cavities are read). Not
+    /// the fork's.
     #[must_use]
     pub fn volume_sign_decisions(&self) -> u64 {
         self.volume_sign_decisions.get()
@@ -960,6 +1013,15 @@ impl WorkCounters {
     #[must_use]
     pub fn moved_trims_proved(&self) -> u64 {
         self.moved_trims_proved.get()
+    }
+
+    /// Trims a boolean carried onto an edge its intersection made on a cylinder or a torus
+    /// (`boolean::merge::p2`'s `copy_uv_trim_curves_of_other_face`), each after its gap from
+    /// the edge at equal parameters was proved within the edge's tolerance, so a test can
+    /// check that the carry happens. Not the fork's.
+    #[must_use]
+    pub fn intersection_trims_carried(&self) -> u64 {
+        self.intersection_trims_carried.get()
     }
 
     /// Tight boxes of edge curves solved
@@ -1035,6 +1097,31 @@ impl WorkCounters {
         self.face_trim_domains.get()
     }
 
+    /// Snapshots of a skin's B-rep that its pass making flat walls planes took
+    /// (`flat_walls_as_planes`, #32999): one for the pass when every flat wall is replaced, so
+    /// this grows with the skins made, not with their walls. Not the fork's.
+    #[must_use]
+    pub fn flat_wall_snapshots(&self) -> u64 {
+        self.flat_wall_snapshots.get()
+    }
+
+    /// Copies of a whole B-rep that the partial-coincidence heal took to try a candidate edit
+    /// and roll it back if refused (`heal::partial_coincidence`'s rollback guard). A candidate
+    /// its certification refuses takes none (#32995): with one copy each, the heal grew with
+    /// the candidates times the body's size. Not the fork's.
+    #[must_use]
+    pub fn heal_candidate_snapshots(&self) -> u64 {
+        self.heal_candidate_snapshots.get()
+    }
+
+    /// Checks of a B-rep as it was before a candidate edit of the partial-coincidence heal
+    /// (its local check, loop crossings and seams), made only for an edit that is kept up to
+    /// them (#32995). Not the fork's.
+    #[must_use]
+    pub fn heal_candidate_checks(&self) -> u64 {
+        self.heal_candidate_checks.get()
+    }
+
     /// Zeroes every count (`SmWorkCounters::Reset`).
     pub fn reset(&self) {
         self.face_pairs.set(0);
@@ -1054,6 +1141,7 @@ impl WorkCounters {
         self.feet_tm_coefficients.set(0);
         self.mass_iso_evaluations.set(0);
         self.mass_closure_evaluations.set(0);
+        self.mass_turned_passes.set(0);
         self.coincident_curves_classified.set(0);
         self.containment_edge_drops.set(0);
         self.loop_walks.set(0);
@@ -1100,6 +1188,10 @@ impl WorkCounters {
         self.band_face_solves.set(0);
         self.band_edge_solves.set(0);
         self.band_pairs_sampled.set(0);
+        self.tangent_rollover_tests.set(0);
+        self.fillet_record_visits.set(0);
+        self.rollover_edge_visits.set(0);
+        self.meeting_target_reads.set(0);
         self.shells.set(0);
         self.booleans.set(0);
         self.cylinder_rings.set(0);
@@ -1109,6 +1201,7 @@ impl WorkCounters {
         self.move_trim_bisection_pieces.set(0);
         self.trim_bisection_pieces.set(0);
         self.moved_trims_proved.set(0);
+        self.intersection_trims_carried.set(0);
         self.edge_tight_box_solves.set(0);
         self.fit_gap_calcs.set(0);
         self.ball_sections.set(0);
@@ -1119,6 +1212,9 @@ impl WorkCounters {
         self.boundary_solve_cache_copies.set(0);
         self.derived_cache_tree_builds.set(0);
         self.face_trim_domains.set(0);
+        self.flat_wall_snapshots.set(0);
+        self.heal_candidate_snapshots.set(0);
+        self.heal_candidate_checks.set(0);
     }
 
     /// Counts one solve of an edge curve's tight box.
@@ -1131,6 +1227,12 @@ impl WorkCounters {
     pub(crate) fn add_moved_trim_proved(&self) {
         self.moved_trims_proved
             .set(self.moved_trims_proved.get().saturating_add(1));
+    }
+
+    /// Counts one trim carried onto an intersection edge on a cylinder or a torus.
+    pub(crate) fn add_intersection_trim_carried(&self) {
+        self.intersection_trims_carried
+            .set(self.intersection_trims_carried.get().saturating_add(1));
     }
 
     /// Counts `pieces` bisection pieces evaluated while certifying a moved trim's gap.
@@ -1174,6 +1276,33 @@ impl WorkCounters {
     pub fn add_band_pair_sampled(&self) {
         self.band_pairs_sampled
             .set(self.band_pairs_sampled.get().saturating_add(1));
+    }
+
+    /// Counts one edge asked whether a rail may roll over it.
+    pub fn add_tangent_rollover_test(&self) {
+        self.tangent_rollover_tests
+            .set(self.tangent_rollover_tests.get().saturating_add(1));
+    }
+
+    /// Counts `visits` records a blend's seeding before an edit visited.
+    pub fn add_fillet_record_visits(&self, visits: u64) {
+        self.fillet_record_visits
+            .set(self.fillet_record_visits.get().saturating_add(visits));
+    }
+
+    /// Counts `edges` listed by a blend's roll-over pass.
+    pub fn add_rollover_edge_visits(&self, edges: u64) {
+        self.rollover_edge_visits
+            .set(self.rollover_edge_visits.get().saturating_add(edges));
+    }
+
+    /// Counts `reads` of asked vertices by a meeting walk.
+    pub(crate) fn add_meeting_target_reads(&self, reads: usize) {
+        self.meeting_target_reads.set(
+            self.meeting_target_reads
+                .get()
+                .saturating_add(u64::try_from(reads).unwrap_or(u64::MAX)),
+        );
     }
 
     /// Counts one shell of a whole body.
@@ -1433,6 +1562,24 @@ impl WorkCounters {
             .set(self.face_trim_domains.get().saturating_add(1));
     }
 
+    /// Counts one snapshot a pass making a skin's flat walls planes took.
+    pub fn add_flat_wall_snapshot(&self) {
+        self.flat_wall_snapshots
+            .set(self.flat_wall_snapshots.get().saturating_add(1));
+    }
+
+    /// Counts one copy of a B-rep taken to try a partial-coincidence heal candidate.
+    pub(crate) fn add_heal_candidate_snapshot(&self) {
+        self.heal_candidate_snapshots
+            .set(self.heal_candidate_snapshots.get().saturating_add(1));
+    }
+
+    /// Counts one check of a B-rep as it was before a partial-coincidence heal candidate.
+    pub(crate) fn add_heal_candidate_check(&self) {
+        self.heal_candidate_checks
+            .set(self.heal_candidate_checks.get().saturating_add(1));
+    }
+
     /// Counts one evaluation of a mass-property iso-curve integrand.
     pub(crate) fn add_mass_iso_evaluation(&self) {
         self.mass_iso_evaluations
@@ -1443,6 +1590,12 @@ impl WorkCounters {
     pub(crate) fn add_mass_closure_evaluation(&self) {
         self.mass_closure_evaluations
             .set(self.mass_closure_evaluations.get().saturating_add(1));
+    }
+
+    /// Counts one body measured again turned ([`WorkCounters::mass_turned_passes`]).
+    pub(crate) fn add_mass_turned_pass(&self) {
+        self.mass_turned_passes
+            .set(self.mass_turned_passes.get().saturating_add(1));
     }
 
     /// Every counter, in the order the struct declares them ([`Counted`] names them by it).
@@ -1466,6 +1619,7 @@ impl WorkCounters {
             feet_tm_coefficients,
             mass_iso_evaluations,
             mass_closure_evaluations,
+            mass_turned_passes,
             coincident_curves_classified,
             containment_edge_drops,
             loop_walks,
@@ -1512,6 +1666,10 @@ impl WorkCounters {
             band_face_solves,
             band_edge_solves,
             band_pairs_sampled,
+            tangent_rollover_tests,
+            fillet_record_visits,
+            rollover_edge_visits,
+            meeting_target_reads,
             shells,
             booleans,
             cylinder_rings,
@@ -1521,6 +1679,7 @@ impl WorkCounters {
             move_trim_bisection_pieces,
             trim_bisection_pieces,
             moved_trims_proved,
+            intersection_trims_carried,
             edge_tight_box_solves,
             fit_gap_calcs,
             ball_sections,
@@ -1531,6 +1690,9 @@ impl WorkCounters {
             boundary_solve_cache_copies,
             derived_cache_tree_builds,
             face_trim_domains,
+            flat_wall_snapshots,
+            heal_candidate_snapshots,
+            heal_candidate_checks,
         } = self;
         [
             face_pairs,
@@ -1550,6 +1712,7 @@ impl WorkCounters {
             feet_tm_coefficients,
             mass_iso_evaluations,
             mass_closure_evaluations,
+            mass_turned_passes,
             coincident_curves_classified,
             containment_edge_drops,
             loop_walks,
@@ -1596,6 +1759,10 @@ impl WorkCounters {
             band_face_solves,
             band_edge_solves,
             band_pairs_sampled,
+            tangent_rollover_tests,
+            fillet_record_visits,
+            rollover_edge_visits,
+            meeting_target_reads,
             shells,
             booleans,
             cylinder_rings,
@@ -1605,6 +1772,7 @@ impl WorkCounters {
             move_trim_bisection_pieces,
             trim_bisection_pieces,
             moved_trims_proved,
+            intersection_trims_carried,
             edge_tight_box_solves,
             fit_gap_calcs,
             ball_sections,
@@ -1615,6 +1783,9 @@ impl WorkCounters {
             boundary_solve_cache_copies,
             derived_cache_tree_builds,
             face_trim_domains,
+            flat_wall_snapshots,
+            heal_candidate_snapshots,
+            heal_candidate_checks,
         ]
     }
 
@@ -1871,6 +2042,29 @@ macro_rules! upstream_fixes {
                     _ => None,
                 }
             }
+
+            /// Calls `emit` for each 64-bit word of packed flag bits (in the sorted field
+            /// order of [`Self::NAMES`]) and returns the total number of flags.
+            pub(crate) fn for_each_flag_word(&self, mut emit: impl FnMut(u64)) -> usize {
+                let flags = [$(self.$field),*];
+                let mut word = 0u64;
+                let mut bit = 0u32;
+                for on in flags {
+                    if on {
+                        word |= 1u64 << bit;
+                    }
+                    bit += 1;
+                    if bit == 64 {
+                        emit(word);
+                        word = 0;
+                        bit = 0;
+                    }
+                }
+                if bit > 0 {
+                    emit(word);
+                }
+                flags.len()
+            }
         }
     };
 }
@@ -1920,7 +2114,7 @@ impl Default for KernelOptions {
 #[inline(never)]
 fn stopped_error(token: &CancelToken, operation: &'static str) -> SolidError {
     match token.out_of_fuel() {
-        Some((spent, limit)) if !token.flagged() => SolidError::OutOfFuel {
+        Some((spent, limit)) if !token.is_explicitly_cancelled() => SolidError::OutOfFuel {
             operation,
             spent,
             limit,
@@ -1961,8 +2155,14 @@ pub struct CancelToken {
     /// Not upstream: the polls counted, and the one it turns cancelled at
     /// ([`Self::after_polls`]); `None` for a token that counts nothing.
     polls: Option<Arc<PollCount>>,
-    /// Private query view; ordinary public tokens retain their old polling behavior.
-    proof_observer: Option<crate::geom::context::ProofWork>,
+    /// Optional work observes the caller's stop without advancing its poll count.
+    observer: Option<CancelObserver>,
+}
+
+#[derive(Clone, Debug)]
+enum CancelObserver {
+    Diagnostic,
+    Proof(crate::geom::context::ProofWork),
 }
 
 /// The polls a [`CancelToken::after_polls`] or [`CancelToken::with_fuel`] token counts.
@@ -2055,7 +2255,7 @@ impl CancelToken {
     /// another order, so such work runs on one thread.
     pub(crate) fn counts_polls(&self) -> bool {
         self.polls.is_some()
-            || self.proof_observer.is_some()
+            || self.observer.is_some()
             || self.also.as_deref().is_some_and(CancelToken::counts_polls)
     }
 
@@ -2075,9 +2275,7 @@ impl CancelToken {
     /// change a counted work budget, including either component of a token.
     pub(crate) fn requires_work_polls(&self) -> bool {
         std::iter::successors(Some(self), |token| token.also.as_deref()).any(|token| {
-            token.flag.load(Ordering::Relaxed)
-                || token.polls.is_some()
-                || token.proof_observer.is_some()
+            token.flag.load(Ordering::Relaxed) || token.polls.is_some() || token.observer.is_some()
         })
     }
 
@@ -2094,7 +2292,7 @@ impl CancelToken {
             })),
             // a poll of the joined token is a poll of self: counted, and cancelling, as self's
             polls: self.polls.clone(),
-            proof_observer: self.proof_observer.clone(),
+            observer: self.observer.clone(),
         }
     }
 
@@ -2108,14 +2306,17 @@ impl CancelToken {
             flag: Arc::clone(&self.flag),
             also: self.also.clone(),
             polls: self.polls.clone(),
-            proof_observer: Some(work.clone()),
+            observer: Some(CancelObserver::Proof(work.clone())),
         })
     }
 
     // Visit the original flat chain without incrementing any PollCount. Real
     // cancellation dominates already-spent fuel, as stopped_error does normally.
     fn observed_stop(&self, operation: &'static str) -> Option<SolidError> {
-        let work = self.proof_observer.as_ref()?;
+        let work = match self.observer.as_ref()? {
+            CancelObserver::Diagnostic => None,
+            CancelObserver::Proof(work) => Some(work),
+        };
         let mut token = Some(self);
         let mut fuel = None;
         let mut counted_stop = false;
@@ -2123,9 +2324,9 @@ impl CancelToken {
             if current.flag.load(Ordering::Relaxed) {
                 return Some(SolidError::Cancelled { operation });
             }
-            if !work.charge(Some(1)) {
+            if let Some(work) = work.filter(|work| !work.charge(Some(1))) {
                 // Real stop signals remain observable after optional analysis stops.
-                return Some(if current.flagged() {
+                return Some(if current.is_explicitly_cancelled() {
                     SolidError::Cancelled { operation }
                 } else {
                     work.stopped(operation)
@@ -2154,10 +2355,15 @@ impl CancelToken {
         }
     }
 
-    /// Whether [`Self::cancel`] was called on this token or one it was joined with, without
-    /// polling (spending) anything.
-    fn flagged(&self) -> bool {
-        self.flag.load(Ordering::Relaxed) || self.also.as_deref().is_some_and(CancelToken::flagged)
+    /// Whether [`Self::cancel`] was signalled on this token or one it was joined with.
+    /// Reading the flag does not spend fuel or advance a poll count.
+    #[must_use]
+    pub fn is_explicitly_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Relaxed)
+            || self
+                .also
+                .as_deref()
+                .is_some_and(CancelToken::is_explicitly_cancelled)
     }
 
     /// Whether [`Self::cancel`] has been called since construction or the last
@@ -2169,7 +2375,7 @@ impl CancelToken {
     #[must_use]
     #[inline]
     pub fn is_cancelled(&self) -> bool {
-        if self.proof_observer.is_some() {
+        if self.observer.is_some() {
             return self.observed_stop("kernel::optional_proof_poll").is_some();
         }
         let counted = self.polls.as_deref().is_some_and(PollCount::poll);
@@ -2187,7 +2393,7 @@ impl CancelToken {
     /// [`SolidError::OutOfFuel`] when the token's fuel ran out.
     #[inline]
     pub fn check(&self, operation: &'static str) -> crate::Result<()> {
-        if self.proof_observer.is_some() {
+        if self.observer.is_some() {
             return self.observed_stop(operation).map_or(Ok(()), Err);
         }
         if self.is_cancelled() {
@@ -2197,11 +2403,12 @@ impl CancelToken {
     }
 }
 
-/// Not upstream: the derived (`Debug`) text of the last curve memo key a memo digest wrote,
-/// with that key ([`Kernel::memo_key_text`]). Opaque: only the memo digests read or fill it;
-/// the key is held as `Any`, so this base layer names no curve type.
+/// Not upstream: legacy holder retained for public [`Kernel::memo_key_text`] compatibility;
+/// curve memo keys now hash their fields directly in structured binary form.
 #[derive(Debug, Default)]
-pub struct MemoKeyText(pub(crate) RefCell<Option<(Box<dyn core::any::Any + Send>, String)>>);
+pub struct MemoKeyText(
+    #[allow(dead_code)] pub(crate) RefCell<Option<(Box<dyn core::any::Any + Send>, String)>>,
+);
 
 /// Per-session kernel state passed to operations (upstream `SmContext`).
 ///
@@ -2566,6 +2773,23 @@ impl Kernel {
         view.context.set_proof_work(Some(work.clone()));
         Some(view)
     }
+
+    /// Runs a bounded diagnostic query with the caller's cancellation signals and spent
+    /// budget visible. Polls inside the diagnostic do not spend the operation's fuel.
+    pub fn with_diagnostic_query<T>(&self, query: impl FnOnce(&Self) -> T) -> T {
+        let Some(token) = self
+            .cancel
+            .as_ref()
+            .filter(|token| token.observer.is_none() && token.counts_polls())
+        else {
+            return query(self);
+        };
+        let mut view = self.metadata_view(&self.context);
+        let mut observer = token.clone();
+        observer.observer = Some(CancelObserver::Diagnostic);
+        view.cancel = Some(observer);
+        query(&view)
+    }
 }
 
 impl Kernel {
@@ -2796,7 +3020,11 @@ impl Kernel {
     /// # Errors
     /// [`SolidError::Cancelled`] when a real cancellation flag has been set.
     pub(crate) fn check_real_cancelled(&self, operation: &'static str) -> crate::Result<()> {
-        if self.cancel.as_ref().is_some_and(CancelToken::flagged) {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(CancelToken::is_explicitly_cancelled)
+        {
             return Err(SolidError::Cancelled { operation });
         }
         Ok(())
@@ -3207,6 +3435,32 @@ mod tests {
             .check_cancelled("query")
             .is_err_and(|e| matches!(e, SolidError::Cancelled { .. })));
         assert_eq!(token.polls(), Some(0));
+    }
+
+    #[test]
+    fn diagnostic_query_observes_external_cancel_without_spending_fuel() {
+        let fuel = CancelToken::with_fuel(1);
+        let stop = CancelToken::new();
+        let mut kernel = Kernel::default();
+        kernel.set_cancel_token(fuel.either(&stop));
+        kernel.with_diagnostic_query(|query| {
+            for _ in 0..3 {
+                assert!(query.check_cancelled("diagnostic").is_ok());
+            }
+            assert!(kernel.check_cancelled("geometry").is_ok());
+            assert!(kernel
+                .check_cancelled("geometry")
+                .is_err_and(|e| e.is_out_of_fuel()));
+            assert!(query
+                .check_cancelled("diagnostic")
+                .is_err_and(|e| e.is_out_of_fuel()));
+            stop.cancel();
+            assert!(matches!(
+                query.check_cancelled("diagnostic"),
+                Err(SolidError::Cancelled { .. })
+            ));
+        });
+        assert_eq!(fuel.polls(), Some(2));
     }
 
     #[test]

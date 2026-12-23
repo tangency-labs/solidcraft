@@ -1,0 +1,109 @@
+{
+  "en": {
+    "ui.drawing_dimension_window.text_beyond_left": "Beyond left end",
+    "ui.drawing_dimension_window.text_beyond_right": "Beyond right end",
+    "ui.drawing_dimension_window.text_centred": "Centered",
+    "ui.drawing_dimension_window.text_dragged": "Where dragged",
+    "ui.drawing_dimension_window.text_line": "Text line",
+    "ui.drawing_dimension_window.text_line_above": "Above the line",
+    "ui.drawing_dimension_window.text_line_in": "In the line",
+    "ui.drawing_dimension_window.text_line_standard": "As the standard",
+    "ui.drawing_dimension_window.text_near_left": "Near left end",
+    "ui.drawing_dimension_window.text_near_right": "Near right end",
+    "ui.drawing_dimension_window.text_position": "Text position"
+  },
+  "en-GB": {
+    "ui.drawing_dimension_window.text_centred": "Centred"
+  },
+  "ar": {
+    "ui.drawing_dimension_window.text_beyond_left": "بعد الطرف الأيسر",
+    "ui.drawing_dimension_window.text_beyond_right": "بعد الطرف الأيمن",
+    "ui.drawing_dimension_window.text_centred": "في المنتصف",
+    "ui.drawing_dimension_window.text_dragged": "حيث سُحب",
+    "ui.drawing_dimension_window.text_line": "خط النص",
+    "ui.drawing_dimension_window.text_line_above": "فوق الخط",
+    "ui.drawing_dimension_window.text_line_in": "داخل الخط",
+    "ui.drawing_dimension_window.text_line_standard": "حسب المعيار",
+    "ui.drawing_dimension_window.text_near_left": "قرب الطرف الأيسر",
+    "ui.drawing_dimension_window.text_near_right": "قرب الطرف الأيمن",
+    "ui.drawing_dimension_window.text_position": "موضع النص"
+  },
+  "de": {
+    "ui.drawing_dimension_window.text_beyond_left": "Hinter linkem Ende",
+    "ui.drawing_dimension_window.text_beyond_right": "Hinter rechtem Ende",
+    "ui.drawing_dimension_window.text_centred": "Zentriert",
+    "ui.drawing_dimension_window.text_dragged": "Wo gezogen",
+    "ui.drawing_dimension_window.text_line": "Textlage",
+    "ui.drawing_dimension_window.text_line_above": "Über der Linie",
+    "ui.drawing_dimension_window.text_line_in": "In der Linie",
+    "ui.drawing_dimension_window.text_line_standard": "Wie die Norm",
+    "ui.drawing_dimension_window.text_near_left": "Nahe linkem Ende",
+    "ui.drawing_dimension_window.text_near_right": "Nahe rechtem Ende",
+    "ui.drawing_dimension_window.text_position": "Textposition"
+  },
+  "he": {
+    "ui.drawing_dimension_window.text_beyond_left": "מעבר לקצה השמאלי",
+    "ui.drawing_dimension_window.text_beyond_right": "מעבר לקצה הימני",
+    "ui.drawing_dimension_window.text_centred": "במרכז",
+    "ui.drawing_dimension_window.text_dragged": "היכן שנגרר",
+    "ui.drawing_dimension_window.text_line": "קו הטקסט",
+    "ui.drawing_dimension_window.text_line_above": "מעל הקו",
+    "ui.drawing_dimension_window.text_line_in": "בתוך הקו",
+    "ui.drawing_dimension_window.text_line_standard": "לפי התקן",
+    "ui.drawing_dimension_window.text_near_left": "ליד הקצה השמאלי",
+    "ui.drawing_dimension_window.text_near_right": "ליד הקצה הימני",
+    "ui.drawing_dimension_window.text_position": "מיקום הטקסט"
+  },
+  "ja": {
+    "ui.drawing_dimension_window.text_beyond_left": "左端の外側",
+    "ui.drawing_dimension_window.text_beyond_right": "右端の外側",
+    "ui.drawing_dimension_window.text_centred": "中央",
+    "ui.drawing_dimension_window.text_dragged": "ドラッグした位置",
+    "ui.drawing_dimension_window.text_line": "文字と寸法線",
+    "ui.drawing_dimension_window.text_line_above": "寸法線の上",
+    "ui.drawing_dimension_window.text_line_in": "寸法線の中",
+    "ui.drawing_dimension_window.text_line_standard": "規格どおり",
+    "ui.drawing_dimension_window.text_near_left": "左端の近く",
+    "ui.drawing_dimension_window.text_near_right": "右端の近く",
+    "ui.drawing_dimension_window.text_position": "文字の位置"
+  },
+  "ko": {
+    "ui.drawing_dimension_window.text_beyond_left": "왼쪽 끝 바깥",
+    "ui.drawing_dimension_window.text_beyond_right": "오른쪽 끝 바깥",
+    "ui.drawing_dimension_window.text_centred": "가운데",
+    "ui.drawing_dimension_window.text_dragged": "끌어 놓은 위치",
+    "ui.drawing_dimension_window.text_line": "텍스트 선",
+    "ui.drawing_dimension_window.text_line_above": "선 위",
+    "ui.drawing_dimension_window.text_line_in": "선 안",
+    "ui.drawing_dimension_window.text_line_standard": "표준대로",
+    "ui.drawing_dimension_window.text_near_left": "왼쪽 끝 근처",
+    "ui.drawing_dimension_window.text_near_right": "오른쪽 끝 근처",
+    "ui.drawing_dimension_window.text_position": "텍스트 위치"
+  },
+  "vi": {
+    "ui.drawing_dimension_window.text_beyond_left": "Ngoài đầu trái",
+    "ui.drawing_dimension_window.text_beyond_right": "Ngoài đầu phải",
+    "ui.drawing_dimension_window.text_centred": "Ở giữa",
+    "ui.drawing_dimension_window.text_dragged": "Nơi đã kéo",
+    "ui.drawing_dimension_window.text_line": "Dòng chữ",
+    "ui.drawing_dimension_window.text_line_above": "Trên đường",
+    "ui.drawing_dimension_window.text_line_in": "Trong đường",
+    "ui.drawing_dimension_window.text_line_standard": "Theo tiêu chuẩn",
+    "ui.drawing_dimension_window.text_near_left": "Gần đầu trái",
+    "ui.drawing_dimension_window.text_near_right": "Gần đầu phải",
+    "ui.drawing_dimension_window.text_position": "Vị trí chữ"
+  },
+  "zh": {
+    "ui.drawing_dimension_window.text_beyond_left": "左端之外",
+    "ui.drawing_dimension_window.text_beyond_right": "右端之外",
+    "ui.drawing_dimension_window.text_centred": "居中",
+    "ui.drawing_dimension_window.text_dragged": "拖动到的位置",
+    "ui.drawing_dimension_window.text_line": "文字与尺寸线",
+    "ui.drawing_dimension_window.text_line_above": "在线上方",
+    "ui.drawing_dimension_window.text_line_in": "在线中",
+    "ui.drawing_dimension_window.text_line_standard": "按标准",
+    "ui.drawing_dimension_window.text_near_left": "靠近左端",
+    "ui.drawing_dimension_window.text_near_right": "靠近右端",
+    "ui.drawing_dimension_window.text_position": "文字位置"
+  }
+}

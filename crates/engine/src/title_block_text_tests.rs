@@ -533,8 +533,8 @@ fn a_box_narrower_than_the_ellipsis_draws_nothing_and_notes_it() {
     };
     let value_box = Aabb2 { min: Vec2::new(10.0, 10.0), max: Vec2::new(10.2, 14.0) };
     let mut notes = Vec::new();
-    let (lines, _) = value_lines(text, value_box, &fonts, "WWWWW", &mut notes).unwrap();
-    assert!(lines.lines.iter().all(|(t, _)| t.is_empty()), "{:?}", lines.lines);
+    let (lines, _) = value_lines(text, value_box, &fonts, Says::Plain("WWWWW"), LineBreaks::AtSpaces, &mut notes).unwrap();
+    assert!(lines.widths().iter().all(|(t, _)| t.is_empty()), "{:?}", lines.widths());
     assert!(notes.contains(&Note::Fit(Warning::Width)) && notes.contains(&Note::Fit(Warning::Clipped)), "{notes:?}");
 }
 
@@ -706,4 +706,257 @@ fn a_label_too_wide_for_its_cell_stays_inside_it() {
         }
         assert_eq!(notes(&mut s, name), said, "{name}");
     }
+}
+
+/// The block's items: its runs, and what styles draw beside them.
+fn block_items(s: &Session, sheet: u64) -> Vec<Item> {
+    let d = s.drawing("test").unwrap().clone();
+    let scene = build(s, &d, sheet).unwrap().scene;
+    scene.groups.iter().find(|g| g.kind == ObjectKind::TitleBlock).unwrap().items.clone()
+}
+
+/// Cell `name` as `drawing.inspect` lists it.
+fn cell(s: &mut Session, name: &str) -> Value {
+    cells(s).into_iter().find(|c| c["name"] == name).unwrap()
+}
+
+/// A field linked into a cell with no style is set as the same words typed plain are, and follows the
+/// design; typing over it changes that cell alone, is one undo step, and `null` gives the cell its own
+/// value back (#19010).
+#[test]
+fn a_linked_cell_draws_as_its_words_do_and_follows_the_design() {
+    let (mut s, sheet) = drawing();
+    let linked = json!([{"text": "Made from "}, {"field": {"source": "component", "key": "name"}}]);
+    let name = s.doc.name.clone();
+    typed(&mut s, json!({"title": format!("Made from {name}")}));
+    let same = block_items(&s, sheet);
+    let (others, steps) = (cells(&mut s), s.undo.len());
+    typed(&mut s, json!({"title": linked}));
+    assert_eq!(s.undo.len(), steps + 1);
+    assert_eq!(block_items(&s, sheet), same, "the same words, the same runs");
+    let now = cell(&mut s, "title");
+    assert_eq!((now["text"].as_str(), &now["content"]), (Some(format!("Made from {name}").as_str()), &linked));
+    for (was, is) in others.iter().zip(cells(&mut s)).filter(|(was, _)| was["name"] != "title") {
+        assert_eq!(*was, is, "no other cell changed");
+    }
+    run(&mut s, "edit.undo", json!({}));
+    assert!(cell(&mut s, "title").get("content").is_none());
+    run(&mut s, "edit.redo", json!({}));
+    typed(&mut s, json!({"title": null}));
+    let own = cell(&mut s, "title");
+    assert!(own.get("content").is_none() && own.get("value").is_none(), "{own}");
+}
+
+/// A cell's styles are drawn: a colour, a size of its own and an underline, all inside its box; saved
+/// and opened again it is the same block (#19010).
+#[test]
+fn a_styled_cell_draws_its_styles_inside_its_box() {
+    let (mut s, sheet) = drawing();
+    typed(
+        &mut s,
+        json!({"title": [{"runs": [
+            {"content": {"text": "PUMP "}},
+            {"content": {"text": "BODY"}, "style": {"colour": "#c01020", "size_mm": 3.0, "underline": true}}
+        ]}]}),
+    );
+    let items = block_items(&s, sheet);
+    let boxed = placed(&s, "title").value_box;
+    let red = Some(solidcraft_sketch::Rgb([0xc0, 0x10, 0x20]));
+    let runs = runs(&s, sheet);
+    let (plain, styled) = (find(&runs, "PUMP "), find(&runs, "BODY"));
+    assert_eq!((plain.ink, styled.ink), (None, red));
+    assert!(styled.scale < plain.scale && styled.origin.x > plain.origin.x && (styled.origin.y - plain.origin.y).abs() < 1e-9);
+    let rules: Vec<_> = items.iter().filter_map(|item| if let Item::Rule { a, b, ink, .. } = item { Some((*a, *b, *ink)) } else { None }).collect();
+    assert!(matches!(rules.as_slice(), [(a, b, ink)] if *ink == red && a.x >= styled.origin.x - 1e-6 && b.x <= boxed.max.x + 1e-6), "{rules:?}");
+    assert!(plain.origin.x >= boxed.min.x - 1e-6 && styled.origin.x + styled.reach() <= boxed.max.x + 1e-6);
+    let d = s.drawing("test").unwrap().clone();
+    let again = Drawing::from_json(&d.to_json().unwrap()).unwrap();
+    assert_eq!(build(&s, &again, sheet).unwrap().scene.groups, build(&s, &d, sheet).unwrap().scene.groups);
+}
+
+/// A styled value too wide is set smaller as a whole, its own sizes with it, then clipped with dots in
+/// the style of its last letter; what it does is noted as a plain value's is (#19010).
+#[test]
+fn a_styled_value_too_wide_shrinks_as_a_whole_then_clips() {
+    let (mut s, sheet) = drawing();
+    let long = |words: &str| json!([{"runs": [{"content": {"text": words}}, {"content": {"text": "TAIL"}, "style": {"colour": "#c01020", "size_mm": 3.0}}]}]);
+    let boxed = placed(&s, "title").value_box;
+    let own = width("W", 5.0) / 5.0;
+    let fits = (boxed.size().x / (own * 5.0)).floor() as usize;
+    typed(&mut s, json!({"title": long(&"W".repeat(fits))}));
+    assert_eq!(notes(&mut s, "title"), json!([{"fit": "width"}]));
+    let runs_now = runs(&s, sheet);
+    let end = |r: &TextRun| r.origin.x + r.reach();
+    assert!(end(find(&runs_now, "TAIL")) <= boxed.max.x + 1e-6);
+    typed(&mut s, json!({"title": long(&"W".repeat(400))}));
+    assert_eq!(notes(&mut s, "title"), json!([{"fit": "width"}, {"fit": "clipped"}]));
+    let clipped = runs(&s, sheet).into_iter().find(|r| r.text.ends_with("W...")).unwrap();
+    assert!(end(&clipped) <= boxed.max.x + 1e-6 && clipped.ink.is_none());
+}
+
+/// Japanese typed over a cell now breaks between its characters to the cell's width. The same text in a
+/// drawing saved before it could keeps the one line it had, through an edit of another cell, until its own
+/// text is edited (#19010). Only on a computer with a font for Japanese.
+#[test]
+fn japanese_typed_over_a_cell_breaks_in_it_and_an_older_cells_line_stays() {
+    let words = "すべての角を面取りすることバリなきこと".repeat(3);
+    if paper_lines(&words, None, "en", 2.5, None, &TextStyle::default()).is_err() {
+        return;
+    }
+    let (mut s, sheet) = drawing();
+    let boxed = placed(&s, "general_tolerances").value_box;
+    let set = |s: &Session| -> Vec<TextRun> { runs(s, sheet).into_iter().filter(|r| boxed.inflated(1e-6).contains(r.origin)).collect() };
+    let rows = |s: &Session| {
+        let mut downs: Vec<f64> = set(s).iter().map(|r| r.origin.y).collect();
+        downs.sort_by(f64::total_cmp);
+        downs.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+        downs.len()
+    };
+    typed(&mut s, json!({"general_tolerances": words}));
+    assert!(rows(&s) > 1, "{:?}", set(&s));
+    // As a drawing saved before has it.
+    s.edit_drawing("drawing.sheet.set", |d| {
+        std::sync::Arc::make_mut(&mut d.sheets[0]).title_block_breaks.clear();
+        Ok(())
+    })
+    .unwrap();
+    let before = set(&s);
+    assert_eq!(rows(&s), 1, "one line, as it was: {before:?}");
+    typed(&mut s, json!({"title": "PUMP"}));
+    typed(&mut s, json!({"general_tolerances": words}));
+    assert_eq!(set(&s), before, "an edit of another cell, and the same text again, change nothing");
+    typed(&mut s, json!({"general_tolerances": format!("{words}。")}));
+    assert!(rows(&s) > 1, "{:?}", set(&s));
+}
+
+/// A paragraph with an alignment of its own lines up in the cell, not at the cell's own side.
+#[test]
+fn a_cells_paragraph_lines_up_in_its_box() {
+    let (mut s, sheet) = drawing();
+    typed(&mut s, json!({"title": [{"runs": [{"content": {"text": "RIGHT"}}], "align": "right"}]}));
+    let boxed = placed(&s, "title").value_box;
+    let runs = runs(&s, sheet);
+    let end = find(&runs, "RIGHT").origin.x + width("RIGHT", 1.0) * (find(&runs, "RIGHT").scale / find_scale("RIGHT"));
+    assert!((end - boxed.max.x).abs() < 1e-6, "{end} at {}", boxed.max.x);
+}
+
+/// The scale of `text` set 1 mm high.
+fn find_scale(text: &str) -> f64 {
+    paper_lines(text, None, "", 1.0, None, &TextStyle::default()).unwrap().set(Vec2::ZERO, 0.0).unwrap().unwrap().0[0].scale
+}
+
+/// The picture's notes are of what a cell prints, not of what the picture says in its place: a link's long name
+/// over a value that fits says nothing, and a value cut on paper says so under a name that fits.
+#[test]
+fn the_block_pictures_notes_are_of_the_printed_text() {
+    let (s, sheet) = drawing();
+    let d = s.drawing("test").unwrap().clone();
+    let text = |name: &str, text: &str| CellText { name: name.into(), text: text.into(), styled: None, breaks: LineBreaks::AtSpaces, replaced: None };
+    let notes = |shown: &str, printed: &str| {
+        let (shown, printed) = ([text("title", shown)], [text("title", printed)]);
+        crate::drawing_scene::title_block_picture(&s, &d, sheet, &shown, &printed).unwrap().unwrap().notes
+    };
+    assert_eq!(notes(&"(A long property name)".repeat(6), "PUMP"), []);
+    let cut = notes("(Title)", &"W".repeat(60));
+    assert!(cut.contains(&("title".into(), Note::Fit(Warning::Clipped))), "{cut:?}");
+}
+
+/// Content no cell can take is refused with why, and changes nothing.
+#[test]
+fn a_cells_content_is_held_to_its_rules() {
+    let (mut s, _) = drawing();
+    let steps = s.undo.len();
+    for (content, why) in [
+        (json!([{"field": {"source": "component", "key": "weight"}}]), "no field `weight`"),
+        (json!([{"runs": [{"content": {"text": "x"}, "style": {"size_mm": -1}}]}]), "size"),
+        (json!([{"runs": [{"content": {"text": "x"}, "style": {"colour": "red"}}]}]), "title_block_overrides"),
+        (json!([{"runs": [{"content": {"text": "a\nb"}, "style": {"bold": true}}]}]), "line break"),
+        (json!({"text": "x"}), "is text, content or null"),
+    ] {
+        let p = json!({"sheet": "Sheet 1", "title_block_overrides": {"title": content}});
+        let refused = s.execute("drawing.sheet.set", &p).unwrap_err().to_string();
+        assert!(refused.contains(why), "{refused}");
+    }
+    let unknown = json!({"sheet": "Sheet 1", "title_block_overrides": {"projection": [{"text": "x"}]}});
+    assert!(s.execute("drawing.sheet.set", &unknown).unwrap_err().to_string().contains("no text cell `projection`"));
+    assert_eq!(s.undo.len(), steps);
+}
+
+/// The design's own drawing with `content` in the first text cell of its sheet's block, and that
+/// cell's name.
+fn with_cell(s: &mut Session, content: solidcraft_geom::cell::Content) -> String {
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().drawings[0]);
+    let block = std::sync::Arc::make_mut(&mut d.sheets[0]).title_block.as_mut().unwrap();
+    let cell = block.cells.iter_mut().find(|cell| matches!(cell.kind, CellKind::Text(ref text) if text.image.is_none())).unwrap();
+    let CellKind::Text(text) = &mut cell.kind else { panic!("the cell is a text cell") };
+    text.content = content;
+    cell.name.clone()
+}
+
+/// What cell `name` of the design's drawing shows now.
+fn cell_text(s: &Session, name: &str) -> String {
+    let state = s.model.state();
+    let d = s.doc.drawings[0].clone();
+    shown(s, &mut Tree::new(&s.doc, &state), &d, 0).into_iter().find(|cell| cell.name == name).unwrap().text
+}
+
+fn parameter(key: &str) -> solidcraft_geom::cell::Content {
+    solidcraft_geom::cell::Content(vec![Part::Field { source: Source::Parameter, key: key.into(), format: Default::default() }])
+}
+
+/// A cell reading a parameter shows the design's value in its unit, and follows it: a new value,
+/// a rename (the field is renamed with the design's formulas), and a deletion, after which it shows
+/// missing, never the value it had.
+#[test]
+fn a_parameter_field_follows_the_designs_parameter_through_a_change_a_rename_and_a_deletion() {
+    let (mut s, _) = drawing();
+    run(&mut s, "parameters.add", json!({"name": "Width", "expression": "40 mm"}));
+    let cell = with_cell(&mut s, parameter("Width"));
+    assert_eq!(cell_text(&s, &cell), "40 mm");
+    run(&mut s, "parameters.change", json!({"name": "Width", "expression": "45 mm"}));
+    assert_eq!(cell_text(&s, &cell), "45 mm", "a new value, never the one kept");
+    run(&mut s, "parameters.rename", json!({"name": "Width", "new_name": "Breadth"}));
+    let block = s.doc.drawings[0].sheets[0].title_block.clone().unwrap();
+    let content = block
+        .cells
+        .iter()
+        .find(|c| c.name == cell)
+        .map(|c| if let CellKind::Text(text) = &c.kind { text.content.clone() } else { panic!("the cell is a text cell") });
+    assert_eq!(content, Some(parameter("Breadth")), "the field follows the rename");
+    assert_eq!(cell_text(&s, &cell), "45 mm");
+    run(&mut s, "parameters.delete", json!({"name": "Breadth"}));
+    assert_eq!(cell_text(&s, &cell), solidcraft_geom::cell::MISSING, "a deleted parameter shows missing");
+}
+
+/// Design Info's rows for the sheet: the design's fields (its name, its mass weighed), the sheet's,
+/// and its parameters by kind, each reading what the field on paper would; the parameters are read
+/// once per design change.
+#[test]
+fn design_info_lists_the_sheets_fields_and_the_designs_parameters() {
+    let (mut s, _) = drawing();
+    run(&mut s, "parameters.add", json!({"name": "Width", "expression": "40 mm"}));
+    let rows = |s: &Session| {
+        let state = s.model.state();
+        let d = s.doc.drawings[0].clone();
+        design_info(s, &mut Tree::new(&s.doc, &state), &d, 0)
+    };
+    use solidcraft_doc::drawing::design_info::InfoGroup;
+    use solidcraft_doc::drawing::fields::ParamGroup;
+    let found = rows(&s);
+    let row = |token: &str| found.iter().find(|r| r.token == token).unwrap_or_else(|| panic!("no {token} in {found:?}"));
+    assert_eq!((row("{parameter.Width}").group, row("{parameter.Width}").value.as_str()), (InfoGroup::Parameter(ParamGroup::User), "40 mm"));
+    assert_eq!(row("{sheet.number}").value, "1");
+    assert_eq!(row("{component.name}").value, s.doc.name);
+    assert!(!row("{component.mass}").value.is_empty(), "the design is weighed for its mass row");
+    assert!(
+        found.iter().any(|r| r.group == InfoGroup::Parameter(ParamGroup::Feature) && r.value == "100 mm"),
+        "the box's length is a feature input: {found:?}"
+    );
+    // Read once per design change: the same list until the design changes.
+    let first = design_parameters(&s);
+    assert!(std::sync::Arc::ptr_eq(&first, &design_parameters(&s)), "kept while nothing changes");
+    run(&mut s, "parameters.change", json!({"name": "Width", "expression": "45 mm"}));
+    let now = design_parameters(&s);
+    assert!(!std::sync::Arc::ptr_eq(&first, &now));
+    assert_eq!(now.iter().find(|p| p.name == "Width").and_then(|p| p.shown.as_deref()), Some("45 mm"));
 }

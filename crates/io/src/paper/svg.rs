@@ -75,24 +75,17 @@ pub fn paper_svg_on(
         let kind = serde_json::to_value(group.kind).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
         let _ = writeln!(w.out, "<g data-object=\"{}\" data-kind=\"{kind}\">", group.object);
         for item in &group.items {
-            let colour = colours.as_ref().and_then(|c| match line_role(group.kind, item.into()) {
-                LineRole::Ink => None,
-                role => Some(role.colour("", c.each_ref().map(String::as_str))),
+            // Words a person coloured keep that colour, unless the whole file is one ink.
+            let own = item.ink().filter(|_| colours.is_some()).map(|ink| hex(ink.0));
+            let colour = own.as_deref().or_else(|| {
+                colours.as_ref().and_then(|c| match line_role(group.kind, item.into()) {
+                    LineRole::Ink => None,
+                    role => Some(role.colour("", c.each_ref().map(String::as_str))),
+                })
             });
             match item {
-                GridItem::Stroke { width, path, dashes } => {
-                    w.out.push_str("<path ");
-                    if let Some(colour) = colour {
-                        let _ = write!(w.out, "stroke=\"{colour}\" ");
-                    }
-                    w.out.push_str("stroke-width=\"");
-                    push_number(&mut w.out, *width);
-                    if let Some(dashes) = dashes {
-                        w.dashes(dashes);
-                    }
-                    w.out.push_str("\" d=\"");
-                    w.path(path);
-                }
+                GridItem::Stroke { width, path, dashes } => w.stroke(*width, path, dashes.as_ref(), colour),
+                GridItem::Rule { width, path, .. } => w.stroke(*width, path, None, colour),
                 GridItem::Fill { loops } => w.fill(loops, FillRule::EvenOdd, colour),
                 GridItem::Text { loops, .. } => w.fill(loops, FillRule::NonZero, colour),
                 GridItem::Picture { picture, clip, visible } => {
@@ -145,6 +138,22 @@ fn on_lines(p: Vec2) -> Result<GridPoint> {
 }
 
 impl Writer {
+    /// `path` as a `<path>` stroked `width` steps wide in `dashes`, in `colour`, else the root's
+    /// stroke, up to the end of its `d`.
+    fn stroke(&mut self, width: i64, path: &GridPath, dashes: Option<&GridDashes>, colour: Option<&str>) {
+        self.out.push_str("<path ");
+        if let Some(colour) = colour {
+            let _ = write!(self.out, "stroke=\"{colour}\" ");
+        }
+        self.out.push_str("stroke-width=\"");
+        push_number(&mut self.out, width);
+        if let Some(dashes) = dashes {
+            self.dashes(dashes);
+        }
+        self.out.push_str("\" d=\"");
+        self.path(path);
+    }
+
     /// Closed `loops` as one `<path>` in `colour`, else the ink, up to its `d`, filled by `rule`
     /// (nonzero is SVG's default).
     fn fill(&mut self, loops: &[GridPath], rule: FillRule, colour: Option<&str>) {

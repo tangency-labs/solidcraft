@@ -2259,6 +2259,50 @@ fn placed_mirror_by_plane_name_lands_where_the_unplaced_copy_does() {
     }
 }
 
+/// Parting Draft with no `body` drafts the only body, so a parting plane given in world
+/// coordinates goes into that body's frame: a block in a component placed 100 up, parted at
+/// its middle in world terms, drafts as the unplaced block parted at its middle does.
+#[test]
+fn placed_parting_draft_without_a_body_maps_its_plane_into_the_blocks_frame() {
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({"summary": true}))["total"]["volume_mm3"].as_f64().unwrap();
+    let mut flat = Session::default();
+    run(&mut flat, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut flat, "solid.parting_draft", json!({"plane": {"origin": [10, 10, 5], "normal": [0, 0, 1]}, "angle": 3}));
+    let mut placed = Session::default();
+    let part = run(&mut placed, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut placed, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut placed, "occurrence.move", json!({"occurrence": part["occurrence"], "translate": [0, 0, 100]}));
+    run(&mut placed, "component.activate", json!({"component": "root"}));
+    run(&mut placed, "solid.parting_draft", json!({"plane": {"origin": [10, 10, 105], "normal": [0, 0, 1]}, "angle": 3}));
+    let (a, b) = (volume(&mut flat), volume(&mut placed));
+    assert!((a - b).abs() < 1e-6 * a, "{a} vs {b}");
+}
+
+/// Parting Draft's Keep undrafted faces given in world coordinates are found in the placed
+/// body's frame: the block placed 100 up, parted at its middle with its +X wall kept, drafts as
+/// the unplaced block with the same wall kept, and differently from it with nothing kept.
+#[test]
+fn placed_parting_draft_keeps_the_wall_picked_in_world_coordinates() {
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({"summary": true}))["total"]["volume_mm3"].as_f64().unwrap();
+    let flat = |exclude: Value| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
+        run(&mut s, "solid.parting_draft", json!({"plane": {"origin": [10, 10, 5], "normal": [0, 0, 1]}, "angle": 3, "exclude": exclude}));
+        s
+    };
+    let mut kept = flat(json!([[20, 10, 5]]));
+    let mut all = flat(json!([]));
+    let mut placed = Session::default();
+    let part = run(&mut placed, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut placed, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut placed, "occurrence.move", json!({"occurrence": part["occurrence"], "translate": [0, 0, 100]}));
+    run(&mut placed, "component.activate", json!({"component": "root"}));
+    run(&mut placed, "solid.parting_draft", json!({"plane": {"origin": [10, 10, 105], "normal": [0, 0, 1]}, "angle": 3, "exclude": [[20, 10, 105]]}));
+    let (a, b, c) = (volume(&mut kept), volume(&mut placed), volume(&mut all));
+    assert!((a - b).abs() < 1e-6 * a, "kept {a} vs placed {b}");
+    assert!((a - c).abs() > 1e-3, "keeping the wall changes the draft: {a} vs {c}");
+}
+
 /// a draft's neutral plane with its origin in the air, on a block placed three ways, drafts
 /// as the unplaced block does with the same local values.
 #[test]
@@ -3128,6 +3172,19 @@ fn moving_repeated_placements_held_by_a_rigid_group_in_a_grounded_assembly_works
     assert!(s.doc.occurrences.iter().any(|o| o.name.starts_with("Asm") && o.grounded), "Asm stays grounded");
 }
 
+/// Parting Draft's Split check for a body picked by its second placement's world name: mapped to
+/// its definition's name with the plane, as the command maps it. Upper:2 (2 thick, shown from
+/// z = -2 to 0) crosses the plane at z = -1 and only touches the one at its bottom.
+#[test]
+fn parting_draft_split_check_maps_a_second_placement_s_body_name() {
+    let (s, _) = lower_and_uppers();
+    let body = Some("Upper block (Upper:2)");
+    let middle = json!({"origin": [20, 15, -1], "normal": [0, 0, 1]});
+    let bottom = json!({"origin": [20, 15, -2], "normal": [0, 0, 1]});
+    assert!(!s.parting_draft_flat_back_shown(&middle, body, None));
+    assert!(s.parting_draft_flat_back_shown(&bottom, body, None));
+}
+
 /// Surface Trim on a part moved and turned, with the part, the root or another component active,
 /// the moves captured or not: the points to keep and a cutting plane are read where the part is
 /// shown. A 20 x 10 floor (XY, x -10…10) and a 10 x 20 wall (YZ, z -10…10) cut by each other keep
@@ -3699,4 +3756,23 @@ fn every_body_key_of_the_frames_table_is_looked_up_without_its_spaces() {
             assert!(!matches!(kind, K::Body) || BODY_NAME_KEYS.contains(key), "{}: `{key}` names bodies", spec.id);
         }
     }
+}
+
+/// #34092: a turned barrel's side, an arc of radius 50 whose centre lies 30 past the axis, is read
+/// as a torus with a negative ring radius (a lemon) where before it had no analytic surface. A
+/// construction axis through it or a point at its centre is still refused, as it was then.
+#[test]
+fn a_barrels_side_gives_no_construction_axis_or_centre_as_before_it_was_a_torus() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Profile"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, -15], [17.69696, -15]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [17.69696, -15], "through": [20, 0], "end": [17.69696, 15]}));
+    run(&mut s, "sketch.line", json!({"points": [[17.69696, 15], [0, 15], [0, -15]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Profile", "axis": "Z", "angle": "360 deg", "operation": "new", "body_name": "Barrel"}));
+    let axis = s.execute("construct.axis.through_cylinder", &json!({"face": {"face": [20, 0, 0]}, "name": "Spin"}));
+    assert!(axis.is_err(), "{axis:?}");
+    let centre = s.execute("construct.point.center", &json!({"of": {"face": [20, 0, 0]}, "name": "Middle"}));
+    assert!(centre.is_err(), "{centre:?}");
+    eprintln!("barrel side: axis {:?}; centre {:?}", axis.err().map(|e| e.to_string()), centre.err().map(|e| e.to_string()));
 }

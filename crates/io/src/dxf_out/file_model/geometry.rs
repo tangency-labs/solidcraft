@@ -502,7 +502,10 @@ impl DxfFile<DxfShape> {
             self.layer(entity.layer())?;
             let layer = layers.get(entity.layer().index).copied().ok_or_else(|| invalid("missing DXF layer remap"))?;
             let source_text = entity.source_text().map(|source| source.transformed(translation, scale)).transpose()?;
-            output.push_with_source(layer, transformed_shape(entity.geometry(), scale, translation)?, entity.weight(), source_text)?;
+            let index = output.push_with_source(layer, transformed_shape(entity.geometry(), scale, translation)?, entity.weight(), source_text)?;
+            if let Some(copy) = output.entities.get_mut(index) {
+                copy.colour = entity.colour;
+            }
         }
         Ok(output)
     }

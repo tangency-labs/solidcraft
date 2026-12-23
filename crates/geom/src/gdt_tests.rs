@@ -523,7 +523,7 @@ fn provisional_characteristics_do_not_cross_the_frame_ink() {
                     let (path, allowance) = match item {
                         Item::Stroke { path, width_mm, .. } => (path.as_slice(), 2.0 * width_mm),
                         Item::Fill { region } => (region.outer.segs.as_slice(), 0.0),
-                        Item::Text(_) | Item::Picture(_) => panic!("GD&T symbols use original vector strokes and fills only"),
+                        Item::Text(_) | Item::Rule { .. } | Item::Picture(_) => panic!("GD&T symbols use original vector strokes and fills only"),
                     };
                     // A stroke's worst miter reach plus the frame's half-width.
                     let margin = allowance + h / 20.0;

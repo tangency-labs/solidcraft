@@ -92,6 +92,18 @@ impl DimensionOrientation {
         }
     }
 
+    /// The axis a linear dimension measures along under this choice: Auto's is `auto`'s, which reads
+    /// where the text is; the others are the one chosen. The sketch's and the drawing's Dimension
+    /// tools share it, so a choice means the same in both (#32740).
+    pub fn axis(self, auto: impl FnOnce() -> LinearAxis) -> LinearAxis {
+        match self {
+            Self::Auto => auto(),
+            Self::Aligned => LinearAxis::Aligned,
+            Self::Horizontal => LinearAxis::Horizontal,
+            Self::Vertical => LinearAxis::Vertical,
+        }
+    }
+
     /// The message id of the choice's label.
     pub fn label_id(self) -> &'static str {
         match self {
@@ -201,10 +213,6 @@ struct VariableOffer {
 /// What on a drawing's sheet the inline editor's text belongs to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SheetText {
-    /// A text cell of a sheet's title block, by the sheet and the cell's name:
-    /// `drawing.sheet.set`'s `title_block_overrides` (nothing, or the cell's own value typed back,
-    /// shows that value again).
-    TitleCell { sheet: u64, cell: String },
     /// A dimension's text: `drawing.dimension.edit`'s `override_text` (nothing, or its measured
     /// number typed back, shows the number again).
     Dimension(u64),
@@ -1473,21 +1481,6 @@ fn change_sheet_text(app: &mut SolveApp, target: SheetText, typed: &str) -> Resu
             app.run("drawing.dimension.edit", json!({"dimension": encode(id), "set": {"override_text": wanted}}))
                 .map_err(|err| shown_error("drawing.dimension.edit", &err))
         }
-        SheetText::TitleCell { sheet, cell } => {
-            use crate::drawing_workspace::title_block::{shown_cells, typed_over};
-            // As the sheet shows the cell now, and the value a typed text hides.
-            let shown = shown_cells(app, sheet)?.into_iter().find(|c| c["name"].as_str() == Some(cell.as_str())).unwrap_or_default();
-            let own = shown["value"].as_str().or(shown["text"].as_str()).unwrap_or_default();
-            let now = shown["value"].is_string().then(|| shown["text"].as_str()).flatten();
-            let wanted = typed_over(own, typed);
-            if wanted == now {
-                return Ok(shown);
-            }
-            let mut texts = serde_json::Map::new();
-            texts.insert(cell, wanted.map_or(serde_json::Value::Null, |text| json!(text)));
-            app.run("drawing.sheet.set", json!({"sheet": encode(sheet), "title_block_overrides": texts}))
-                .map_err(|err| shown_error("drawing.sheet.set", &err))
-        }
         SheetText::Note(id) => {
             app.run("drawing.note.edit", json!({"note": encode(id), "set": {"content": typed}})).map_err(|err| shown_error("drawing.note.edit", &err))
         }
@@ -1685,6 +1678,14 @@ pub(crate) enum Dragged {
     /// dragged in the model view on its plane: `annotation.frame.edit` or `annotation.datum.edit`
     /// with its new place, `at`.
     Annotation { id: u64, frame: bool, plane: solidcraft_kernel::api::record::Plane },
+    /// A weld's symbol on the model (RFC 0025 §4.6), by the weld's id, dragged on the plane of two
+    /// of its joint's axes: `weld.symbol.place` with the elbow's new offset in the joint's frame.
+    /// `axes` are the frame's axes along the plane's x, its y and across it; `across` the offset
+    /// along the last, which the drag keeps.
+    Weld { id: u64, plane: solidcraft_kernel::api::record::Plane, axes: [usize; 3], across: f64 },
+    /// A weld symbol's arrowhead, slid along its joint on a plane holding the run (the plane's x):
+    /// `weld.symbol.place` with `along`, the arrow's place over the run's `length`.
+    WeldArrow { id: u64, plane: solidcraft_kernel::api::record::Plane, length: f64 },
 }
 
 /// A drag in progress: everything it moves, each from where it was (a sketch dimension's text; a
@@ -1696,11 +1697,18 @@ struct Drag {
     items: Vec<(Dragged, Vec2)>,
     depth: usize,
     press: Vec2,
+    /// The way so far, snapped: what the sheet shows and the release moves.
     moved: Vec2,
-    /// Shown where it goes ([`begin_preview_drag`]): `moved` is then the pointer's whole way, of
-    /// which `applied` has moved so far, while the pointer rested ([`PAUSE`]). The rest moves on
-    /// release.
+    /// The pointer's own way so far, unsnapped: [`Drag::still`] counts by it, since a snap can hold
+    /// a table on a line while the pointer goes on moving.
+    pointer: Vec2,
+    snap: Option<TableSnap>,
+    /// Shown where it goes ([`begin_preview_drag`]): of `moved`, `applied` has moved so far, while
+    /// the pointer rested ([`PAUSE`]). The rest moves on release.
     preview: bool,
+    /// Whether a drag shown where it goes moves there while the pointer rests: one that shows a
+    /// dimension laid out where it goes doesn't, and moves only on release.
+    rests: bool,
     applied: Vec2,
     /// Frames the pointer has stayed where it is.
     still: u8,
@@ -1716,6 +1724,23 @@ impl Drag {
     fn on_top(&self, app: &SolveApp) -> bool {
         self.owned == undo_top(app)
     }
+
+    /// Where the steps this drag adds next fold to ([`fold_above`]): into its own step while that is
+    /// still on top, else into the first new step, above whatever ran since.
+    fn fold_point(&self, app: &SolveApp) -> (usize, usize) {
+        if self.stepped && self.on_top(app) { (self.owned.1, 0) } else { (undo_top(app).1, 1) }
+    }
+}
+
+/// A dragged table's snap: the lines it snaps to and its box when the drag began, both worked out
+/// once ([`snap_drag`]), so each step is a few comparisons and nothing on the sheet is rebuilt.
+#[derive(Clone, Debug)]
+struct TableSnap {
+    lines: cad_geom::EdgeSnap,
+    moving: cad_geom::Aabb2,
+    reach: f64,
+    /// The suppress-snap keys are held ([`hold_snap`]).
+    off: bool,
 }
 
 /// The undo depth, and which step is on top (by the design it keeps).
@@ -1724,8 +1749,21 @@ fn undo_top(app: &SolveApp) -> (usize, usize) {
     (undo.len(), undo.last().map_or(0, |step| Arc::as_ptr(&step.doc) as usize))
 }
 
-/// Frames a sheet drag's pointer rests before what the drag shows moves there: while it rests the
-/// sheet shows the real result, and while it moves the drag runs nothing.
+/// Drops the undo steps above the one that keeps `design` (an [`undo_top`]'s second; 0: the
+/// history was empty), all but the first `keep` of them. Steps are found by the design they keep,
+/// not by depth: a command run in between stays below them, and a full history, which drops its
+/// oldest step for each new one, folds as well. A design no longer in the history leaves it alone.
+fn fold_above(app: &mut SolveApp, design: usize, keep: usize) {
+    let undo = &mut app.session.undo;
+    let from = if design == 0 { Some(0) } else { undo.iter().rposition(|step| Arc::as_ptr(&step.doc) as usize == design).map(|at| at + 1) };
+    if let Some(from) = from {
+        undo.truncate(from + keep);
+    }
+}
+
+/// Frames a sheet drag's pointer rests before what the drag shows moves there, when the drag rests
+/// ([`begin_preview_drag`]): while it rests the sheet shows the real result, and while it moves the
+/// drag runs nothing.
 const PAUSE: u8 = 2;
 
 /// Start dragging the text of the dimension under `press` (true: a dimension took the drag).
@@ -1750,24 +1788,57 @@ pub(crate) fn begin_drag(app: &SolveApp, dragged: Dragged, text: Vec2, press: Ve
 /// Start dragging several things at once, each from where it is now (`items`), by the pointer's
 /// way from `press`: a drawing's selection moves together, one undo step for the whole drag.
 pub(crate) fn begin_group_drag(app: &SolveApp, items: Vec<(Dragged, Vec2)>, press: Vec2) {
-    begin(app, items, press, false);
+    begin(app, items, press, false, false);
 }
 
 /// Start dragging things on a drawing's sheet as a view drags: the sheet shows them where they go
 /// ([`preview`]) and nothing changes until the pointer lets go ([`drag_finish`]), so a drag costs
-/// one command however long it is.
-pub(crate) fn begin_preview_drag(app: &SolveApp, items: Vec<(Dragged, Vec2)>, press: Vec2) {
-    begin(app, items, press, true);
+/// one command however long it is. With `rests`, what the sheet shows also moves there while the
+/// pointer rests ([`PAUSE`]), in the drag's one undo step.
+pub(crate) fn begin_preview_drag(app: &SolveApp, items: Vec<(Dragged, Vec2)>, press: Vec2, rests: bool) {
+    begin(app, items, press, true, rests);
 }
 
-fn begin(app: &SolveApp, items: Vec<(Dragged, Vec2)>, press: Vec2, preview: bool) {
+fn begin(app: &SolveApp, items: Vec<(Dragged, Vec2)>, press: Vec2, preview: bool, rests: bool) {
     if items.is_empty() {
         return;
     }
     let depth = app.session.undo.len();
     let owned = undo_top(app);
     DRAG.with(|g| {
-        *g.borrow_mut() = Some(Drag { items, depth, press, moved: Vec2::ZERO, preview, applied: Vec2::ZERO, still: 0, owned, stepped: false })
+        *g.borrow_mut() = Some(Drag {
+            items,
+            depth,
+            press,
+            moved: Vec2::ZERO,
+            pointer: Vec2::ZERO,
+            snap: None,
+            preview,
+            rests,
+            applied: Vec2::ZERO,
+            still: 0,
+            owned,
+            stepped: false,
+        })
+    });
+}
+
+/// Snap the drag just begun, of a table whose box is `moving`, onto `lines` (the drawing border's
+/// inside, the title block, the other tables), within `reach` millimetres.
+pub(crate) fn snap_drag(lines: cad_geom::EdgeSnap, moving: cad_geom::Aabb2, reach: f64) {
+    DRAG.with(|g| {
+        if let Some(drag) = g.borrow_mut().as_mut() {
+            drag.snap = Some(TableSnap { lines, moving, reach, off: false });
+        }
+    });
+}
+
+/// Whether the table being dragged leaves its lines alone for now: the suppress-snap keys are held.
+pub(crate) fn hold_snap(off: bool) {
+    DRAG.with(|g| {
+        if let Some(snap) = g.borrow_mut().as_mut().and_then(|drag| drag.snap.as_mut()) {
+            snap.off = off;
+        }
     });
 }
 
@@ -1785,20 +1856,24 @@ pub(crate) fn dragged() -> Option<Dragged> {
 /// drawing's sheet); one undo step for the whole drag.
 pub fn drag_to(app: &mut SolveApp, to: Vec2) {
     let Some(drag) = DRAG.with(|g| g.borrow().clone()) else { return };
-    let by = to - drag.press;
+    let way = to - drag.press;
+    // Back where it was pressed, nothing has moved, however near a line the table lay.
+    let snap = drag.snap.as_ref().filter(|s| !s.off && way != Vec2::ZERO);
+    let by = snap.map_or(way, |s| s.lines.snap(s.moving, way, s.reach).by);
     if drag.preview {
         // While the pointer moves, only the way: the sheet shows it. Once it rests, the way so far
-        // moves, in the drag's one undo step.
-        let still = if by == drag.moved { drag.still.saturating_add(1) } else { 0 };
+        // moves, in the drag's one undo step, unless the drag doesn't rest.
+        let still = if way == drag.pointer { drag.still.saturating_add(1) } else { 0 };
         let mut drag = drag;
         // A provisional design (its tab still rebuilding) queues commands to run after the
         // rebuild, where Esc can't take them back: only the release moves it, once.
-        if still == PAUSE && by != drag.applied && !app.session.provisional && move_sheet_items(app, &mut drag, by, false) {
+        if drag.rests && still == PAUSE && by != drag.applied && !app.session.provisional && move_sheet_items(app, &mut drag, by, false) {
             drag.applied = by;
         }
         DRAG.with(|g| {
             if let Some(going) = g.borrow_mut().as_mut() {
-                (going.moved, going.still, going.applied, going.owned, going.stepped) = (by, still, drag.applied, drag.owned, drag.stepped);
+                (going.moved, going.pointer, going.still, going.applied, going.owned, going.stepped) =
+                    (by, way, still, drag.applied, drag.owned, drag.stepped);
             }
         });
         return;
@@ -1820,6 +1895,18 @@ pub fn drag_to(app: &mut SolveApp, to: Vec2) {
                 let at = *from + by;
                 let (command, key) = if *frame { ("annotation.frame.edit", "frame") } else { ("annotation.datum.edit", "datum") };
                 let _ = app.session.execute(command, &json!({key: id, "set": {"at": [at.x, at.y]}}));
+            }
+            Dragged::Weld { id, axes, across, .. } => {
+                let at = *from + by;
+                let mut offset = [0.0; 3];
+                offset[axes[0]] = at.x;
+                offset[axes[1]] = at.y;
+                offset[axes[2]] = *across;
+                let _ = app.session.execute("weld.symbol.place", &json!({"id": id, "offset": offset}));
+            }
+            Dragged::WeldArrow { id, length, .. } => {
+                let along = ((*from + by).x / length).clamp(0.0, 1.0);
+                let _ = app.session.execute("weld.symbol.place", &json!({"id": id, "along": along}));
             }
             Dragged::Drawing(id) => objects.push(encode(*id)),
             Dragged::Label(view) => labels.push(encode(*view)),
@@ -1857,6 +1944,19 @@ pub(crate) fn plane_drag_start(app: &SolveApp, proj: &Proj, press: Pos2) -> bool
         begin_drag(app, Dragged::Plane { sketch: d.sketch, id: d.id, plane }, text, at);
         return true;
     }
+    // A weld symbol's arrowhead before the symbol: it sits under the leader's end, off the ink.
+    if let Some((id, plane, from, length)) = crate::model_weld_symbols::arrow_drag(proj, press)
+        && let Some(at) = on_plane(proj, &plane, press)
+    {
+        begin_drag(app, Dragged::WeldArrow { id, plane, length }, from, at);
+        return true;
+    }
+    if let Some((id, plane, axes, from, across)) = crate::model_weld_symbols::symbol_drag(proj, press)
+        && let Some(at) = on_plane(proj, &plane, press)
+    {
+        begin_drag(app, Dragged::Weld { id, plane, axes, across }, from, at);
+        return true;
+    }
     let Some((id, kind)) = crate::model_annotations::hit(app, proj, press) else { return false };
     let Some((plane, [x, y])) = crate::model_annotations::place_of(app, id) else { return false };
     let Some(at) = on_plane(proj, &plane, press) else { return false };
@@ -1868,7 +1968,9 @@ pub(crate) fn plane_drag_start(app: &SolveApp, proj: &Proj, press: Pos2) -> bool
 /// The plane of the annotation plane dimension being dragged, if one is.
 pub(crate) fn dragged_plane() -> Option<solidcraft_kernel::api::record::Plane> {
     match dragged()? {
-        Dragged::Plane { plane, .. } | Dragged::Annotation { plane, .. } => Some(plane),
+        Dragged::Plane { plane, .. } | Dragged::Annotation { plane, .. } | Dragged::Weld { plane, .. } | Dragged::WeldArrow { plane, .. } => {
+            Some(plane)
+        }
         _ => None,
     }
 }
@@ -1883,6 +1985,24 @@ pub(crate) fn on_plane(proj: &Proj, plane: &solidcraft_kernel::api::record::Plan
 /// (Esc, or navigation taking the pointer).
 pub fn drag_end() {
     DRAG.with(|g| *g.borrow_mut() = None);
+}
+
+/// Stop dragging as [`drag_finish`] does, then run `command` as the drag's last step, inside its one
+/// undo step: a preview's move lands first, so the command sees the dimension where it was let go.
+pub(crate) fn finish_drag_with(app: &mut SolveApp, command: &str, params: &serde_json::Value) -> Result<(), String> {
+    let Some(mut drag) = DRAG.with(|g| g.borrow_mut().take()) else { return Ok(()) };
+    // Taken before the move lands: the move and the command fold together, above what ran meanwhile.
+    let fold = drag.preview.then(|| drag.fold_point(app));
+    if drag.preview && drag.moved != drag.applied {
+        let to = drag.moved;
+        move_sheet_items(app, &mut drag, to, true);
+    }
+    let done = app.session.execute(command, params).map(|_| ()).map_err(|e| e.to_string());
+    match fold {
+        Some((design, keep)) => fold_above(app, design, keep),
+        None => app.session.undo.truncate(drag.depth + 1),
+    }
+    done
 }
 
 /// What a sheet drag shown as a preview moves, each from where it was when the drag began, how much
@@ -1921,8 +2041,9 @@ pub(crate) fn drag_finish(app: &mut SolveApp) {
 /// step, that step is no longer on top: this move is a step of its own, and the other command's
 /// stays.
 fn move_sheet_items(app: &mut SolveApp, drag: &mut Drag, to: Vec2, report: bool) -> bool {
-    // The undo depth this move's steps fold back to, keeping one step for the drag.
-    let base = if drag.on_top(app) && drag.stepped { drag.owned.0.saturating_sub(1) } else { app.session.undo.len() };
+    // Where this move's steps fold to, keeping one step for the drag.
+    let before = undo_top(app);
+    let (design, keep) = drag.fold_point(app);
     let encode = solidcraft_engine::doc::ids::encode;
     let run = |app: &mut SolveApp, id: &str, params: serde_json::Value| match app.run(id, params) {
         Ok(_) => true,
@@ -1943,7 +2064,7 @@ fn move_sheet_items(app: &mut SolveApp, drag: &mut Drag, to: Vec2, report: bool)
                 moved &= run(app, "drawing.balloon.edit", json!({"balloon": encode(*id), "set": {"tip": [at.x, at.y]}}));
             }
             // Never shown as a preview: they move as the pointer goes ([`drag_to`]).
-            Dragged::Sketch(_) | Dragged::Plane { .. } | Dragged::Annotation { .. } => {}
+            Dragged::Sketch(_) | Dragged::Plane { .. } | Dragged::Annotation { .. } | Dragged::Weld { .. } | Dragged::WeldArrow { .. } => {}
         }
     }
     let step = to - drag.applied;
@@ -1951,8 +2072,8 @@ fn move_sheet_items(app: &mut SolveApp, drag: &mut Drag, to: Vec2, report: bool)
         moved &= run(app, "drawing.object.move", json!({"objects": objects, "labels": labels, "by_mm": [step.x, step.y]}));
     }
     // Each move keeps the design as it was before the drag: one undo step for the whole drag.
-    app.session.undo.truncate(base + 1);
-    drag.stepped |= app.session.undo.len() > base;
+    fold_above(app, design, keep);
+    drag.stepped |= undo_top(app) != before;
     drag.owned = undo_top(app);
     moved
 }
@@ -2418,6 +2539,7 @@ fn insert_reference(ctx: &egui::Context, edit: &mut Edit, name: &str, selection:
     state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(start + name.chars().count()))));
     edit.selection = state.cursor.char_range();
     state.store(ctx, id);
+    crate::ui_kit::keep_caret(ctx, id);
     ctx.memory_mut(|m| m.request_focus(id));
     edit.fresh = FRESH - 1;
     edit.owned = true;
@@ -2622,6 +2744,13 @@ fn edit_anchor_in(at: Pos2, drawable: Option<egui::Rect>, usable: Option<&crate:
     edit_anchor(at, drawable, size)
 }
 
+/// Where a box of `size` opens for a pointer at `at`: clear of the pointer and, where there is room,
+/// of every panel, as the dimension value box is. It stays in `within`, whose free part is `usable`.
+pub(crate) fn beside_pointer(at: Pos2, size: egui::Vec2, within: Rect, usable: Option<&crate::panel_runtime::HostUsableRegion>) -> Rect {
+    let opens = edit_anchor_in(at, Some(within), usable, size);
+    Rect::from_min_size(kept_in_usable(opens, size, Some(within), usable), size)
+}
+
 /// How far the dimension value box or window was dragged. Kept only while it stays open, so the
 /// next opens beside its own dimension.
 fn moved_id() -> egui::Id {
@@ -2802,6 +2931,11 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                         // caret before it); from then on the caret is the person's.
                         let focused = ui.memory(|m| m.has_focus(id));
                         e.owned = focused && ui.input(|i| i.events.iter().any(|ev| matches!(ev, egui::Event::Key { pressed: true, .. })));
+                    }
+                    if e.owned {
+                        // The caret is the person's: the keyboard coming back (after a name
+                        // prompt, say) leaves it where it was.
+                        crate::ui_kit::keep_caret(ui.ctx(), id);
                     }
                     let prefix = radial_prefix(app, &e);
                     let r = if let Some(prefix) = prefix {
@@ -3142,16 +3276,13 @@ fn point_circle_choice(
     let circle = picks.curve(sk, c);
     let click = circle.and_then(|pick| pick.at);
     let far_along = |axis| click.is_some_and(|click| solidcraft_engine::sketch::picked_far_edge_from_point(sk, c, p, click, axis));
-    let axis = match (orientation, at) {
-        (DimensionOrientation::Horizontal, _) => LinearAxis::Horizontal,
-        (DimensionOrientation::Vertical, _) => LinearAxis::Vertical,
-        (DimensionOrientation::Auto, Some(at)) => {
+    let axis = orientation.axis(|| {
+        at.map_or(LinearAxis::Aligned, |at| {
             let far = far_along(LinearAxis::Aligned);
             let aligned = ConstraintKind::PointCircleDistance { p, c, value: 0.0, inside: false, far, axis: LinearAxis::Aligned };
             solidcraft_engine::sketch::circles_axis(sk, &aligned, at)
-        }
-        _ => LinearAxis::Aligned,
-    };
+        })
+    });
     let far = far_along(axis);
     (far || axis != tried).then(|| (circle.filter(|_| far).map(|pick| pick.entity.clone()).into_iter().collect(), axis))
 }

@@ -381,6 +381,14 @@ impl Metadata {
         ALSO_EXPORT_FORMATS.iter().copied().filter(|f| asked.iter().any(|a| a == f)).collect()
     }
 
+    /// Every property that holds text, with its text, in key order: not the settings kept beside
+    /// them (a part's bill of materials type and quantity, a design's cache level and exports, the
+    /// part number's expression).
+    pub fn texts(&self) -> impl Iterator<Item = (&str, &str)> {
+        let setting = |key: &str| PART_ONLY.contains(&key) || DESIGN_ONLY.contains(&key) || key == PART_NUMBER_EXPRESSION;
+        self.0.iter().filter(move |(key, _)| !setting(key)).filter_map(|(key, value)| Some((key.as_str(), value.as_str()?)))
+    }
+
     /// The keys SolidCraft doesn't read (other tools' data, or keys a newer SolidCraft added),
     /// kept as they are.
     pub fn others(&self) -> impl Iterator<Item = (&String, &Value)> {

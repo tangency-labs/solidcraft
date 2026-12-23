@@ -183,6 +183,11 @@ impl From<solidcraft_format::FormatError> for IoError {
     }
 }
 
+/// What opening a drawing file as a design says. Which kind a file is comes from its name, so a
+/// drawing saved under a design's name opens once it has a drawing's (#34211).
+pub(crate) const DRAWING_NOT_A_DESIGN: &str =
+    "this file is a SolidCraft drawing, not a design: give it a .scdwg name and open that (the design it draws opens with it)";
+
 /// Detect the package signature independently of the file name.
 pub fn is_design_container(bytes: &[u8]) -> bool {
     solidcraft_format::container::is_container(bytes)
@@ -1410,6 +1415,12 @@ pub fn design_content_sha256(bytes: &[u8]) -> Result<String> {
 #[derive(serde::Deserialize)]
 struct LinkPath {
     path: String,
+    /// The fingerprint of the file as the design last read it (`DesignLink::file_sha256`).
+    #[serde(default)]
+    file_sha256: Option<String>,
+    /// Present when an importer read the file (`DesignLink::importer`).
+    #[serde(default)]
+    importer: Option<serde::de::IgnoredAny>,
 }
 
 /// Serde skips the rest of the document, including any inline geometry.
@@ -1419,6 +1430,22 @@ struct ComponentLinks {
     format: Option<String>,
     #[serde(default)]
     links: std::collections::BTreeMap<u64, LinkPath>,
+    /// The design was saved without its linked bodies (`Document::linked_bodies_left_out`).
+    #[serde(default)]
+    linked_bodies_left_out: bool,
+}
+
+/// A component link of a design that keeps its linked bodies in its own file
+/// ([`read_design_kept_links_bytes`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptLink {
+    /// The file the link names, as the design stores it (relative to its own folder once saved).
+    pub path: String,
+    /// The fingerprint of that file as the design last read it; `None` for a link made before
+    /// one was kept.
+    pub file_sha256: Option<String>,
+    /// An importer read the file, which then has no content fingerprint.
+    pub importer: bool,
 }
 
 fn design_format_tag<'de, D: serde::Deserializer<'de>>(input: D) -> std::result::Result<Option<String>, D::Error> {
@@ -1426,12 +1453,16 @@ fn design_format_tag<'de, D: serde::Deserializer<'de>>(input: D) -> std::result:
 }
 
 impl ComponentLinks {
-    fn paths(self) -> Result<Vec<String>> {
+    fn checked(self) -> Result<Self> {
         // The design reader also accepts untagged format 1 documents.
         if self.format.as_deref().is_some_and(|tag| solidcraft_doc::format::version_of(tag).is_none_or(|n| n == 0)) {
             return Err(invalid("this file is not a SolidCraft design"));
         }
-        Ok(self.links.into_values().map(|link| link.path).collect())
+        Ok(self)
+    }
+
+    fn paths(self) -> Result<Vec<String>> {
+        Ok(self.checked()?.links.into_values().map(|link| link.path).collect())
     }
 }
 
@@ -1442,13 +1473,33 @@ fn read_package_component_links(reader: &mut PackageReader<impl Read + Seek>) ->
 /// Read only the component links from an already read design. There is no evaluation or blob
 /// hydration.
 pub fn read_design_link_paths_bytes(bytes: &[u8]) -> Result<Vec<String>> {
+    component_links_bytes(bytes)?.paths()
+}
+
+fn component_links_bytes(bytes: &[u8]) -> Result<ComponentLinks> {
     crate::limits::check(crate::limits::Kind::Design, bytes.len() as u64).map_err(invalid)?;
-    let links: ComponentLinks = if is_design_container(bytes) {
-        read_package_component_links(&mut PackageReader::new(Cursor::new(bytes))?)?
+    if is_design_container(bytes) {
+        read_package_component_links(&mut PackageReader::new(Cursor::new(bytes))?)
     } else {
-        serde_json::from_slice(bytes).map_err(invalid)?
-    };
-    links.paths()
+        serde_json::from_slice(bytes).map_err(invalid)
+    }
+}
+
+/// The component links of an already read design whose bodies the design holds in its own file,
+/// each with the fingerprint of the file it read them from, read from `document.json` alone. A
+/// design saved without its linked bodies reads them from their files again as it opens, so it
+/// gives none; so does a link to a design that came from the session (no file).
+pub fn read_design_kept_links_bytes(bytes: &[u8]) -> Result<Vec<KeptLink>> {
+    let links = component_links_bytes(bytes)?.checked()?;
+    if links.linked_bodies_left_out {
+        return Ok(Vec::new());
+    }
+    Ok(links
+        .links
+        .into_values()
+        .filter(|link| !link.path.is_empty())
+        .map(|link| KeptLink { path: link.path, file_sha256: link.file_sha256, importer: link.importer.is_some() })
+        .collect())
 }
 
 /// Inspect a design's component link paths and authored content SHA-256 fingerprint in a single
@@ -1580,10 +1631,31 @@ pub fn read_design_file(path: &str, notify: Option<impl FnOnce(DesignPreview)>) 
 /// evaluated from its timeline, never from a cache its signature does not cover. The entry and
 /// the model come from the same bytes, so the decision is about the file the model came from.
 pub fn read_design_with_model(bytes: &[u8]) -> Result<(Document, Option<solidcraft_doc::SavedModel>)> {
+    let (doc, model, _) = read_design_for_rebuild(bytes, false)?;
+    Ok((doc, model))
+}
+
+/// As [`read_design_with_model`], optionally identifying a rebuild for reuse. The key
+/// comes from the same reader as the document. Signed containers never supply either
+/// a model or a key, even when their provenance cannot be decoded.
+pub fn read_design_for_rebuild(bytes: &[u8], identify: bool) -> Result<(Document, Option<solidcraft_doc::SavedModel>, Option<String>)> {
     let _span = solidcraft_profile::span("io", "read_design_file");
     let mut reader = DesignContainerReader::new(Cursor::new(bytes))?;
-    let model = if reader.has_provenance() { None } else { reader.geometry_before_document() };
-    Ok((reader.read_document()?, model))
+    if reader.has_provenance() {
+        return Ok((reader.read_document()?, None, None));
+    }
+    let model = reader.geometry_before_document();
+    let read = if identify && model.is_none() { reader.content_digest().ok() } else { None };
+    // A rebuild that ignores a file's older geometry must never satisfy an Open
+    // that compares the two and keeps differing saved bodies. Separate their keys
+    // without decoding obsolete geometry (#32539). With no model, both can share.
+    let separate = reader.has_model_cache();
+    let doc = reader.read_document()?;
+    let key = read.map(|read| {
+        let content = content_digest(&read, &doc);
+        if separate { format!("rebuild:{content}") } else { content }
+    });
+    Ok((doc, model, key))
 }
 
 /// A design container already in memory, with the model cache another build wrote for exactly
@@ -2096,7 +2168,7 @@ fn read_document<R: Read + Seek>(reader: &mut PackageReader<R>) -> Result<Docume
 /// (tests read with fewer than [`MAX_RECORD_BODIES`]).
 fn read_document_within<R: Read + Seek>(reader: &mut PackageReader<R>, record_bodies: usize) -> Result<Document> {
     if drawing::container_kind(reader)? == FileKind::Drawing {
-        return Err(IoError::Invalid("this file is a SolidCraft drawing, not a design: open it as a drawing".into()));
+        return Err(IoError::Invalid(crate::design::DRAWING_NOT_A_DESIGN.into()));
     }
     let bytes = reader.document(max_design())?;
     let container: Value = serde_json::from_slice(&reader.limited_part("container.json", 4096)?).map_err(invalid)?;
@@ -4520,6 +4592,38 @@ mod tests {
     }
 
     #[test]
+    fn a_second_save_encodes_only_the_bodies_changed_since_the_first() -> Result<()> {
+        use cad_values::Vec3;
+
+        let encoded = |model: &solidcraft_doc::SavedModel| -> Result<(usize, Vec<u8>, Vec<u8>)> {
+            let before = native_cache::ENCODED_UNIQUE.with(std::cell::Cell::get);
+            let (manifest, payload) = native_cache::encode_model(model, b"{}", usize::MAX)?;
+            Ok((native_cache::ENCODED_UNIQUE.with(std::cell::Cell::get) - before, manifest, payload))
+        };
+        let a = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0))?;
+        let b = solidcraft_kernel::box_solid(Vec3::new(20.0, 0.0, 0.0), Vec3::new(30.0, 5.0, 5.0))?;
+        let model = saved_model(vec![a.clone(), b.clone()]);
+        let (first, manifest, payload) = encoded(&model)?;
+        assert_eq!(first, 2);
+        let (second, manifest_again, payload_again) = encoded(&model)?;
+        assert_eq!(second, 0, "a save of unchanged bodies encodes none of them again");
+        assert_eq!((manifest_again, payload_again), (manifest.clone(), payload.clone()), "and writes the same bytes");
+
+        // One body recoloured: only it is encoded again.
+        let recoloured = saved_model(vec![a.clone(), b.clone().with_color(Some([0.2, 0.4, 0.6]))]);
+        let (third, _, payload_recoloured) = encoded(&recoloured)?;
+        assert_eq!(third, 1);
+        assert_ne!(payload_recoloured, payload);
+
+        // The cache keeps the last save only: `b` as it was is encoded again, and the bytes are
+        // those of a save that kept nothing.
+        let (fourth, manifest_back, payload_back) = encoded(&model)?;
+        assert_eq!(fourth, 1);
+        assert_eq!((manifest_back, payload_back), (manifest, payload));
+        Ok(())
+    }
+
+    #[test]
     fn native_cache_prededup_encodes_unique_bodies_once_and_preserves_metadata() -> Result<()> {
         use cad_values::Vec3;
         use solidcraft_kernel::{DisplayShare, FacePaint, Paint};
@@ -5539,6 +5643,7 @@ mod tests {
             plane: solidcraft_doc::PlaneRef::Origin { name: "XY".into() },
             center: Vec2::new(0.0, 0.0),
             width: 10.0,
+            height: None,
             angle: 0.0,
             opacity: 0.5,
             flip: false,
@@ -7294,6 +7399,7 @@ mod tests {
             round: false,
             direction: None,
             slides: false,
+            normal: None,
             sources: vec![],
         };
         doc.cable_routes.push(CableRoute {
@@ -7302,6 +7408,7 @@ mod tests {
             anchors: vec![anchor(Vec3::ZERO), anchor(Vec3::new(25.0, 0.0, 0.0))],
             od: Some(3.0),
             lengths: None,
+            section: None,
             accepted: None,
         });
         let plain = crate::write_design(&doc).unwrap();

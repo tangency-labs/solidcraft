@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use solidcraft_engine::cmd::DrawingOutline;
 use solidcraft_engine::{
     doc::drawing::{
-        dimension::{EdgePick, RoundFace},
+        dimension::{EdgePick, ModelEdge, RoundFace},
         flat_ref::FlatRef,
     },
     drawing_dimension_paper::Turn,
@@ -20,8 +20,8 @@ use solidcraft_theme::Tokens;
 use crate::{SolveApp, drawing_sheet_page::OnScreen};
 
 /// How far the pointer moves on paper, in screen points, before what is under it is looked up again
-/// (and the Dimension tool's preview laid out again).
-pub(super) const RELAYOUT_PX: f64 = 1.0;
+/// (and the Dimension tool's preview, or a dragged dimension, laid out again).
+pub(crate) const RELAYOUT_PX: f64 = 1.0;
 
 /// What a click would pick where the pointer is, looked up once for each place the pointer rests:
 /// it is shaded before the click, as a sketch shades the curve under the pointer.
@@ -35,6 +35,13 @@ pub(super) struct Hover {
     /// Whether places of a flat pattern view's flat were picked too ([`pick_with_flat`]).
     flat: bool,
     hit: Option<(u64, Picked)>,
+}
+
+impl Hover {
+    /// Whether a line is under the pointer, for the Dimension tool's Tab ([super::dimension::cycle_pick]).
+    pub(super) fn has_line(&self) -> bool {
+        self.hit.is_some()
+    }
 }
 
 /// A line picked on a view: what drew it, how the drawing commands name that, and its shape on
@@ -157,6 +164,13 @@ impl Picked {
     pub(super) fn has_centre(&self, app: &SolveApp) -> bool {
         let pick = EdgePick::Index { body: self.body.clone(), index: self.index() };
         app.session.doc.edge_is_round(&app.session.model, &pick, &self.path)
+    }
+
+    /// The edge as a drawing's record names it, found on the model now: `None` when it isn't found
+    /// as one edge.
+    pub(super) fn reference(&self, app: &SolveApp) -> Option<ModelEdge> {
+        let pick = EdgePick::Index { body: self.body.clone(), index: self.index() };
+        app.session.doc.edge_reference(&app.session.model, &pick, &self.path).ok()
     }
 
     /// Its shape on the view's own axes, before the view's turn on the sheet: what

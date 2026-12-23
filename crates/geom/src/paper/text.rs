@@ -37,7 +37,7 @@ use std::sync::Arc;
 use serde::ser::{SerializeSeq, SerializeStruct};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::{Budget, Invalid, MAX_COORDINATE_MM, Result, Scene, pieces, require};
+use super::{Budget, Invalid, MAX_COORDINATE_MM, Result, Rgb, Scene, pieces, require};
 use crate::EPS;
 use crate::prelude::*;
 use cad_values::{Loop2, Seg2, Vec2};
@@ -165,6 +165,8 @@ pub struct TextRun {
     pub clusters: Vec<Cluster>,
     /// The run reads right to left: its text runs backwards along its glyphs.
     pub rtl: bool,
+    /// The colour a person gave these words; none: the text's own.
+    pub ink: Option<Rgb>,
 }
 
 // Keep the explicit cluster table in the public paper-scene reply.
@@ -184,7 +186,7 @@ impl Serialize for TextRun {
                 seq.end()
             }
         }
-        let mut run = serializer.serialize_struct("TextRun", 9)?;
+        let mut run = serializer.serialize_struct("TextRun", 9 + usize::from(self.ink.is_some()))?;
         run.serialize_field("font", &self.font)?;
         run.serialize_field("scale", &self.scale)?;
         run.serialize_field("origin", &self.origin)?;
@@ -194,6 +196,9 @@ impl Serialize for TextRun {
         run.serialize_field("text", &self.text)?;
         run.serialize_field("clusters", &Clusters(self))?;
         run.serialize_field("rtl", &self.rtl)?;
+        if let Some(ink) = &self.ink {
+            run.serialize_field("ink", ink)?;
+        }
         run.end()
     }
 }
@@ -212,6 +217,8 @@ impl<'de> Deserialize<'de> for TextRun {
             text: String,
             clusters: Vec<Cluster>,
             rtl: bool,
+            #[serde(default)]
+            ink: Option<Rgb>,
         }
 
         let mut run = WireRun::deserialize(deserializer)?;

@@ -64,6 +64,15 @@ fn button_appearance(ui: &Ui, response: Option<&Response>, tone: ButtonTone) -> 
         ButtonTone::Selected => selected_button_palette(&t),
         ButtonTone::Normal | ButtonTone::Ghost => (t.control_fill, t.form_ink),
     };
+    // A primary action keeps the theme's on-accent ink when a slightly deeper accent lets it read
+    // (white on Dark's blue rather than black on it); such a fill darkens on hover and press.
+    let deepened = match solidcraft_theme::deepened_for(ink, fill) {
+        Some(deeper) if accented && matches!(tone, ButtonTone::Primary) && deeper != fill => {
+            fill = deeper;
+            true
+        }
+        _ => false,
+    };
     if enabled {
         if accented {
             let amount = if pressed {
@@ -73,7 +82,7 @@ fn button_appearance(ui: &Ui, response: Option<&Response>, tone: ButtonTone) -> 
             } else {
                 0.0
             };
-            fill = fill.lerp_to_gamma(t.form_ink, amount);
+            fill = if deepened { solidcraft_theme::darkened(fill, amount) } else { fill.lerp_to_gamma(t.form_ink, amount) };
         } else if pressed {
             (fill, ink) = (t.selected_bg, t.selected_ink);
             // Some built-in themes share their hover and selection colours.
@@ -132,6 +141,14 @@ fn styled_button(ui: &Ui, label: egui::WidgetText, tone: ButtonTone) -> egui::Bu
 /// Icon action inside an existing rectangle. Tokens: `form_icon_inset, text, text_dim; icon palette`.
 pub fn icon_button_at(ui: &mut Ui, rect: egui::Rect, icon: &str, label: &str) -> Response {
     icon_button_colored(ui, rect, icon, label, None)
+}
+
+/// [`icon_button_at`] that stays lit while `on`: the selected fill behind its icon, and it reports
+/// itself selected (`on`) to screen readers, like a toggle in a toolbar. Tokens: icon button
+/// tokens; `selected_bg, selected_ink`.
+pub fn icon_toggle_at(ui: &mut Ui, rect: egui::Rect, icon: &str, label: &str, on: bool) -> Response {
+    let id = ui.make_persistent_id(("icon_toggle", icon, label));
+    icon_button_with_state(ui, id, rect, icon, label, None, IconPresentation::Normal, Some(on))
 }
 
 /// What [`filter_button_at`] drew: the button, its badge (when something is picked) and what the
@@ -217,12 +234,38 @@ fn icon_button_with_id(
     ink: Option<egui::Color32>,
     presentation: IconPresentation,
 ) -> Response {
+    icon_button_with_state(ui, id, rect, icon, label, ink, presentation, None)
+}
+
+/// An icon button; with `on` given, a toggle that paints and reports its state.
+#[allow(clippy::too_many_arguments)]
+fn icon_button_with_state(
+    ui: &mut Ui,
+    id: egui::Id,
+    rect: egui::Rect,
+    icon: &str,
+    label: &str,
+    ink: Option<egui::Color32>,
+    presentation: IconPresentation,
+    on: Option<bool>,
+) -> Response {
     let t = Tokens::get();
     let response = ui.interact(rect, id, egui::Sense::click());
-    if response.clicked() {
-        response.request_focus();
+    // A pointer click is the action. Holding the keyboard on the icon made the next
+    // shortcut look like typing, so Isolate did nothing after Select (#33830).
+    // Enter or Space on an icon that already has the keyboard still keeps it, so Tab
+    // continues from that icon.
+    if response.clicked_by(egui::PointerButton::Primary) {
+        ui.memory_mut(|memory| {
+            if let Some(focused) = memory.focused() {
+                memory.surrender_focus(focused);
+            }
+        });
     }
-    if response.hovered() && presentation != IconPresentation::Bare {
+    let lit = on == Some(true);
+    if lit {
+        ui.painter().rect_filled(rect, t.control_radius, t.selected_bg);
+    } else if response.hovered() && presentation != IconPresentation::Bare {
         ui.painter().rect_filled(rect, t.control_radius, t.hover);
     }
     let paint = if presentation == IconPresentation::Mirrored { crate::icons::paint_ink_mirrored } else { crate::icons::paint_ink };
@@ -234,7 +277,9 @@ fn icon_button_with_id(
             _ => rect.shrink(t.form_icon_inset),
         },
         icon,
-        ink.unwrap_or(if response.hovered() || response.has_focus() {
+        ink.unwrap_or(if lit {
+            t.selected_ink
+        } else if response.hovered() || response.has_focus() {
             t.form_ink
         } else if presentation == IconPresentation::Quiet {
             t.form_dim.lerp_to_gamma(t.control_fill, 0.35)
@@ -242,7 +287,10 @@ fn icon_button_with_id(
             t.form_dim
         }),
     );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), solidcraft_ui_text::tr_label(label)));
+    match on {
+        Some(on) => response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, solidcraft_ui_text::tr_label(label))),
+        None => response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), solidcraft_ui_text::tr_label(label))),
+    }
     pointer_on_hover(ui, &response);
     response.backing_on_hover_text(solidcraft_ui_text::tr_label(label))
 }
@@ -826,6 +874,35 @@ pub fn button(ui: &mut Ui, label: impl Into<egui::WidgetText>, options: Button) 
     let key = if matches!(options, Button::Enabled(_)) { solidcraft_ui_text::tr_label(&key) } else { &key };
     publish_button(ui, &response, key);
     response
+}
+
+/// [`button`] as a square that shows a picture instead of a label: `icon` paints it in the button's
+/// ink, as a [`super::search_picker`] row paints its symbol ([`super::SearchIcon`]), for a symbol no
+/// font draws. `name`, already in the user's language, is what it is called: its hover, its
+/// accessible label and its handle, as a labelled button's text is. Tokens: the shared button
+/// colours and bevel; `control_height` for its side, `space_4` round the picture.
+pub fn painted_button(ui: &mut Ui, name: &str, icon: super::SearchIcon<'_>, options: Button) -> Response {
+    if super::settings_search::suppress_chrome(ui) && !super::settings_search::texts_hit(ui, &[name]) {
+        return super::settings_search::hidden_response(ui);
+    }
+    let t = Tokens::get();
+    let side = vec2(t.control_height, t.control_height);
+    let enabled = !matches!(options, Button::Enabled(false));
+    let response = ui.add_enabled_ui(enabled, |ui| ui.add_sized(side, button_widget(egui::WidgetText::default(), options))).inner;
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name));
+    if !matches!(options, Button::Ghost) {
+        t.button_bevel(ui, &response, matches!(options, Button::SmallSelected));
+    }
+    let tone = match options {
+        Button::SmallSelected => ButtonTone::Selected,
+        Button::Primary => ButtonTone::Primary,
+        Button::DangerOutlined => ButtonTone::DangerOutlined,
+        _ => ButtonTone::Normal,
+    };
+    icon(ui.painter(), response.rect.shrink(t.space_4), button_appearance(ui, Some(&response), tone).ink);
+    pointer_on_hover(ui, &response);
+    publish_button(ui, &response, name);
+    response.on_hover_text(name)
 }
 
 /// A named icon on the standard button, including its selected and disabled appearances.

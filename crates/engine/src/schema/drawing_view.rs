@@ -689,6 +689,11 @@ pub struct ViewSet {
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "CuttingLineParam")]
     pub line: Option<CuttingLineParam>,
+    /// Resolve once: a full section view's cutting line turned about its middle to lie horizontal or
+    /// vertical on the sheet, or moved across itself through its parent's centre, saving only `line`.
+    #[serde(deserialize_with = "super::present")]
+    #[schemars(with = "LineAlignment")]
+    pub line_align: Option<LineAlignment>,
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "PlaceParam")]
     pub place: Option<PlaceParam>,
@@ -749,6 +754,10 @@ pub struct LabelSet {
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "bool")]
     pub show_letter: Option<bool>,
+    /// A section view's only: its cutting line on its parent, arrows and letters with it.
+    #[serde(deserialize_with = "super::present")]
+    #[schemars(with = "bool")]
+    pub show_cutting_line: Option<bool>,
     /// Its scale, shown when it isn't its sheet's.
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "bool")]
@@ -770,6 +779,9 @@ pub struct LabelResult {
     pub scale_words: String,
     pub name: String,
     pub show_letter: bool,
+    /// Whether its cutting line is drawn on its parent; left out for a view that isn't a section.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_cutting_line: Option<bool>,
     pub show_scale: bool,
     pub shown: bool,
     /// From the view's centre; none: above the view.
@@ -1313,6 +1325,18 @@ pub struct FlatParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "FlatAlignment")]
     pub align: Option<FlatAlignment>,
+}
+
+/// Where `drawing.view.edit`'s `line_align` puts a full section view's cutting line (#33230).
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LineAlignment {
+    /// Horizontal on the sheet, turned about its middle.
+    Horizontal,
+    /// Vertical on the sheet, turned about its middle.
+    Vertical,
+    /// Through its parent view's centre, in the direction it has.
+    ParentCentre,
 }
 
 /// A flat view's resolve-once alignment. No flat reference is saved.

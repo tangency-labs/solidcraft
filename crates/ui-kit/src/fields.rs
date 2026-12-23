@@ -39,12 +39,11 @@ pub trait Expressions: Send + Sync {
     /// Returns true when either changed the text; that frame's Enter then accepts the change
     /// instead of submitting.
     fn complete(&self, ui: &mut Ui, response: &Response, text: &mut String) -> bool;
-    /// This frame's wheel notches, signed (scrolling up is positive), for the drag-or-type number
-    /// field `id` while it is being edited, with `hovered` for the pointer over it. The field
-    /// steps its value by that many arrow presses, so the wheel steps it as Up and Down do. A
-    /// host that does not step with the wheel answers 0.
-    fn wheel_steps(&self, _ui: &Ui, _id: egui::Id, _hovered: bool) -> i64 {
-        0
+    /// This frame's step count (1.0 per arrow/notch, 10.0 with Shift, 0.1 with Alt) for a
+    /// drag-or-type number field `id`, handling focused arrow/wheel stepping and hovered wheel
+    /// stepping. A host that does not step answers `0.0`.
+    fn numeric_step_delta(&self, _ui: &Ui, _id: egui::Id, _hovered: bool) -> f64 {
+        0.0
     }
     /// The display unit for the design unit name `units`: units per millimetre and the unit's
     /// name, as a length field's suffix shows it.
@@ -538,6 +537,21 @@ pub(super) fn scrub(ui: &Ui, label: &Response, value: &mut String, clamp_positiv
 pub fn text_field(ui: &mut Ui, value: &mut String, hint: &str) -> (bool, bool) {
     let (enter, changed, _) = editor(ui, value, hint, false);
     (enter, changed)
+}
+
+/// A date's text field with a month calendar ([`crate::calendar`]) that opens under it when it is
+/// clicked: the date can be typed or picked. `selected` is the date the text reads, if any; the
+/// calendar opens on its month, or on `today`'s. Returns the day picked this frame, for the caller to
+/// write as its dates are written. Tokens: `same as field`; the calendar's.
+pub fn date_field(
+    ui: &mut Ui,
+    value: &mut String,
+    key: &str,
+    selected: Option<crate::calendar::Day>,
+    today: crate::calendar::Day,
+) -> Option<crate::calendar::Day> {
+    let (_, _, response) = editor(ui, value, "", false);
+    crate::calendar::popup(ui, &response, key, selected, today)
 }
 
 /// Plain single-line field that also accepts horizontal wheel and trackpad input.
@@ -1458,6 +1472,7 @@ fn editor_with(
     if response.has_focus() {
         ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique("sc_focused_editor"), response.id));
     }
+    super::keyboard_focus::note_selects_on_arrival(ui.ctx(), response.id);
     super::text_menu::menu(ui, &mut response, value, super::text_menu::Field::LINE);
     if response.has_focus() {
         super::settings_search::note_key_sink(ui.ctx());
@@ -1480,10 +1495,14 @@ fn editor_with(
     });
     super::layout::publish_geometry(ui, &response);
     // A completion's Enter accepts the suggestion, rather than submitting the dialog.
+    let edited = response.changed();
     let completed = completion && expressions(ui.ctx()).is_some_and(|e| e.complete(ui, &response, value));
     if completion {
-        super::note_numeric_edit(ui, &response, Some(value), response.changed(), completed);
+        super::note_numeric_edit(ui, &response, Some(value), edited, completed);
         super::note_value_focus(ui.ctx(), &response);
+    }
+    if completed {
+        response.mark_changed();
     }
     (!completed && response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)), response.changed(), response)
 }
@@ -1962,7 +1981,11 @@ pub fn number_pair_preserving<T: egui::emath::Numeric>(
 /// Retains the established 0.01 step, fractional range and locale parser.
 /// Locale-aware variable-radius position editor. Tokens: `scope control/font tokens`.
 pub fn fraction_field(ui: &mut Ui, value: &mut f64) -> Response {
-    let response = super::add_plain_number(ui, egui::DragValue::new(value).speed(0.01).range(0.01..=0.99).fixed_decimals(2), parse_number);
+    let step_changed = super::step_f64(ui, value, Some(0.01..=0.99), 0.01);
+    let mut response = super::add_plain_number(ui, egui::DragValue::new(value).speed(0.01).range(0.01..=0.99).fixed_decimals(2), parse_number);
+    if step_changed {
+        response.mark_changed();
+    }
     solidcraft_ui_registry::publish_target(&format!("dialog:fraction:{}", label(ui)), response.rect);
     response
 }
@@ -2067,6 +2090,7 @@ fn cell_editor_frame(
         editor.frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(t.space_8 as i8, 0)))
     };
     let mut response = ui.add_sized(vec2(dimension(ui.available_width()), height), editor);
+    super::keyboard_focus::note_selects_on_arrival(ui.ctx(), response.id);
     super::text_menu::menu(ui, &mut response, value, super::text_menu::Field::LINE.limited(limit));
     if frame {
         publish(ui, &response, egui::Role::TextInput);
@@ -2813,14 +2837,19 @@ fn scalar_field_impl(ui: &mut Ui, value: &mut f64, range: std::ops::RangeInclusi
         parsed.set(value.is_some());
         value
     };
-    let field = egui::DragValue::new(value).range(range).speed(0.01);
-    let field = if plain { field.fixed_decimals(2) } else { field };
     let mut response = ui.add_sized(vec2(dimension(ui.available_width()), row_height()), |ui: &mut Ui| {
-        if let Some(mixed) = mixed.filter(|_| !ui.ctx().is_being_dragged(ui.next_auto_id())) {
+        let step_changed = super::step_f64(ui, value, Some(range.clone()), 0.01);
+        let field = egui::DragValue::new(value).range(range).speed(0.01);
+        let field = if plain { field.fixed_decimals(2) } else { field };
+        let mut resp = if let Some(mixed) = mixed.filter(|_| !ui.ctx().is_being_dragged(ui.next_auto_id())) {
             super::add_number(ui, field, move |_, _| mixed.to_owned(), parse)
         } else {
             super::add_plain_number(ui, field, parse)
+        };
+        if step_changed {
+            resp.mark_changed();
         }
+        resp
     });
     // Entering the first target's existing number still sets every mixed target.
     // Merely focusing and leaving the translated placeholder is inert.
@@ -2837,8 +2866,12 @@ fn scalar_field_impl(ui: &mut Ui, value: &mut f64, range: std::ops::RangeInclusi
 /// Length held in millimetres, dragged or typed in the design's units ("0.5 in", "2 cm + 3 mm" parse).
 /// Tokens: control_height, scope control/font tokens.
 pub fn length_field(ui: &mut Ui, value: &mut f64, units: &str, decimals: u8) -> Response {
+    let step_changed = super::step_f64(ui, value, None, 0.5);
     let typed = std::cell::Cell::new(None);
-    let response = add_length(ui, egui::DragValue::new(value).speed(0.5), units, decimals, &typed);
+    let mut response = add_length(ui, egui::DragValue::new(value).speed(0.5), units, decimals, &typed);
+    if step_changed {
+        response.mark_changed();
+    }
     let typed = typed.take();
     super::note_numeric_edit(ui, &response, typed.as_deref(), typed.is_some(), typed.is_none() && response.changed());
     Tokens::get().input_bevel(ui, &response);
@@ -2848,8 +2881,12 @@ pub fn length_field(ui: &mut Ui, value: &mut f64, units: &str, decimals: u8) -> 
 
 /// A model-space length with tool-specific bounds and drag step, shown in design units.
 pub fn bounded_length_field(ui: &mut Ui, value: &mut f64, units: &str, decimals: u8, range: std::ops::RangeInclusive<f64>, speed: f64) -> Response {
+    let step_changed = super::step_f64(ui, value, Some(range.clone()), speed);
     let typed = std::cell::Cell::new(None);
-    let response = add_length(ui, egui::DragValue::new(value).range(range).speed(speed), units, decimals, &typed);
+    let mut response = add_length(ui, egui::DragValue::new(value).range(range).speed(speed), units, decimals, &typed);
+    if step_changed {
+        response.mark_changed();
+    }
     let typed = typed.take();
     super::note_numeric_edit(ui, &response, typed.as_deref(), typed.is_some(), typed.is_none() && response.changed());
     solidcraft_ui_registry::publish_target(&format!("dialog:length:{}", label(ui)), response.rect);
@@ -2867,7 +2904,11 @@ pub fn angle_field(ui: &mut Ui, value: &mut f64) -> Response {
     if let Some(last) = ui.data(|d| d.get_temp::<f64>(set)).filter(|last| (last - shown).abs() <= 1e-9 * last.abs().max(1.0)) {
         shown = last;
     }
-    let response = super::add_plain_number(ui, egui::DragValue::new(&mut shown).speed(1.0).suffix("°"), parse_number);
+    let step_changed = super::step_f64(ui, &mut shown, None, 1.0);
+    let mut response = super::add_plain_number(ui, egui::DragValue::new(&mut shown).speed(1.0).suffix("°"), parse_number);
+    if step_changed {
+        response.mark_changed();
+    }
     if response.changed() {
         *value = shown;
         ui.data_mut(|d| d.insert_temp(set, shown));
@@ -2898,6 +2939,316 @@ pub fn text_area(ui: &mut Ui, label: &str, id: egui::Id, value: &mut String, row
         info
     });
     response
+}
+
+/// A template text for [`token_text_area`]. `{name}` is a token for each name the caller gives
+/// (a dimension's `{value}`, `{qty}`), or each name the caller's rule takes (its fields, such as
+/// `{sheet.number}`), and `{{` and `}}` are literal braces, as the template reads them. Every edit
+/// egui makes goes through this buffer: typing, Backspace and Delete, word deletes, cut, paste,
+/// middle-click paste, input methods and undo. So each keeps tokens whole: a deletion that touches a
+/// token takes all of it, and text put inside one goes after it. The text never grows past
+/// `max_bytes` (the template's cap); an insert that would pass it is cut before any token it would
+/// split. Two are equal when they hold the same text under the same cap: the tokens say how it is
+/// edited, not what it says.
+#[derive(Clone, Debug)]
+pub struct TokenText {
+    text: String,
+    tokens: TokenNames,
+    max_bytes: usize,
+}
+
+impl PartialEq for TokenText {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.text, self.max_bytes) == (&other.text, other.max_bytes)
+    }
+}
+
+impl Eq for TokenText {}
+
+/// Which `{name}`s a [`TokenText`] holds as tokens: the caller's names, or each name its rule takes.
+/// A name never holds a brace.
+#[derive(Clone, Copy, Debug)]
+enum TokenNames {
+    Listed(&'static [&'static str]),
+    Ruled(fn(&str) -> bool),
+}
+
+impl TokenNames {
+    fn take(self, name: &str) -> bool {
+        match self {
+            TokenNames::Listed(names) => names.contains(&name),
+            TokenNames::Ruled(rule) => rule(name),
+        }
+    }
+}
+
+impl TokenText {
+    /// `text`, cut to `max_bytes`, whose `{name}` for each of `tokens` is a token.
+    pub fn new(text: &str, tokens: &'static [&'static str], max_bytes: usize) -> Self {
+        Self::with(text, TokenNames::Listed(tokens), max_bytes)
+    }
+
+    /// `text`, cut to `max_bytes`, whose `{name}` is a token for each name `rule` takes: names the
+    /// caller can't list, such as a template's fields.
+    pub fn ruled(text: &str, rule: fn(&str) -> bool, max_bytes: usize) -> Self {
+        Self::with(text, TokenNames::Ruled(rule), max_bytes)
+    }
+
+    fn with(text: &str, tokens: TokenNames, max_bytes: usize) -> Self {
+        let mut this = Self { text: String::new(), tokens, max_bytes };
+        egui::TextBuffer::insert_text(&mut this, text, egui::text::CharIndex(0));
+        this
+    }
+
+    /// The text as typed.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Where each token is, in characters (the end is not part of it), in reading order.
+    pub fn spans(&self) -> Vec<std::ops::Range<usize>> {
+        let (mut spans, mut chars, mut seen) = (Vec::new(), 0, 0);
+        for bytes in token_bytes(&self.text, self.tokens) {
+            chars += self.text.get(seen..bytes.start).map_or(0, |s| s.chars().count());
+            let len = self.text.get(bytes.clone()).map_or(0, |s| s.chars().count());
+            spans.push(chars..chars + len);
+            chars += len;
+            seen = bytes.end;
+        }
+        spans
+    }
+
+    /// Where text put at character `at` goes: after the token `at` falls inside, else `at`.
+    fn insert_point(&self, at: usize) -> usize {
+        self.spans().into_iter().find(|t| t.start < at && at < t.end).map_or(at, |t| t.end)
+    }
+
+    /// Remove the characters of `range` (within the text), grown to take whole every token it
+    /// touches. Returns what went; an empty range removes nothing.
+    fn remove(&mut self, range: std::ops::Range<usize>) -> std::ops::Range<usize> {
+        let len = self.text.chars().count();
+        let (mut start, mut end) = (range.start.min(len), range.end.min(len));
+        if start >= end {
+            return start..start;
+        }
+        // Tokens never overlap, so one pass in reading order grows the range far enough.
+        for t in self.spans() {
+            if t.start < end && start < t.end {
+                (start, end) = (start.min(t.start), end.max(t.end));
+            }
+        }
+        self.text.replace_range(byte_at(&self.text, start)..byte_at(&self.text, end), "");
+        start..end
+    }
+
+    /// `range` with no end resting inside a token. A caret a key moved into one steps over it
+    /// the way it was going (`before` is the selection before this frame's keys); a click goes
+    /// to the nearer edge; a selection grows to take the token whole, so Cut and Copy take the
+    /// characters a deletion takes. `pointer`: a pointer button is down, so `before` says nothing
+    /// about direction.
+    fn clamp(&self, range: egui::text::CCursorRange, before: Option<egui::text::CCursorRange>, pointer: bool) -> egui::text::CCursorRange {
+        let spans = self.spans();
+        let inside = |at: usize| spans.iter().find(|t| t.start < at && at < t.end);
+        let (p, s) = (range.primary.index.0, range.secondary.index.0);
+        let primary = inside(p).map_or(p, |t| match before.filter(|_| !pointer).map(|b| b.primary.index.0) {
+            Some(from) if from <= t.start => t.end,
+            Some(from) if from >= t.end => t.start,
+            _ if p < s => t.start,
+            _ if p > s => t.end,
+            _ if p - t.start < t.end - p => t.start,
+            _ => t.end,
+        });
+        let secondary = if s == p { primary } else { inside(s).map_or(s, |t| if s < p { t.start } else { t.end }) };
+        if (primary, secondary) == (p, s) {
+            return range;
+        }
+        let at = |c: egui::text::CCursor, index| egui::text::CCursor { index: egui::text::CharIndex(index), ..c };
+        egui::text::CCursorRange { primary: at(range.primary, primary), secondary: at(range.secondary, secondary), h_pos: None }
+    }
+}
+
+/// Where each `{name}` `tokens` takes is in `text`, in bytes, read as a template reads it: `{{` and
+/// `}}` are literal braces, and a brace that starts no token is plain text. A name runs to the next
+/// brace, which must close it, and is looked at once, so a hostile run of braces costs no more than
+/// reading the text twice.
+fn token_bytes(text: &str, tokens: TokenNames) -> Vec<std::ops::Range<usize>> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(brace) = text.get(at..).and_then(|rest| rest.find(['{', '}'])) {
+        let start = at + brace;
+        let tail = text.get(start..).unwrap_or_default();
+        // The name after an opening brace, when the next brace closes it.
+        let name = tail.strip_prefix('{').and_then(|rest| {
+            let end = rest.find(['{', '}'])?;
+            (rest.as_bytes().get(end) == Some(&b'}')).then(|| rest.get(..end)).flatten()
+        });
+        at = if tail.starts_with("{{") || tail.starts_with("}}") {
+            start + 2
+        } else if let Some(name) = name.filter(|name| tokens.take(name)) {
+            found.push(start..start + name.len() + 2);
+            start + name.len() + 2
+        } else {
+            start + 1
+        };
+    }
+    found
+}
+
+/// The longest head of `text` within `max_bytes` that splits none of its tokens.
+fn head_within(text: &str, max_bytes: usize, tokens: TokenNames) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let cut = text.floor_char_boundary(max_bytes);
+    let cut = token_bytes(text, tokens).into_iter().find(|t| t.start < cut && cut < t.end).map_or(cut, |t| t.start);
+    text.get(..cut).unwrap_or_default()
+}
+
+/// The byte index of character `n` in `text` (its end past the last character).
+fn byte_at(text: &str, n: usize) -> usize {
+    text.char_indices().nth(n).map_or(text.len(), |(b, _)| b)
+}
+
+impl egui::TextBuffer for TokenText {
+    fn is_mutable(&self) -> bool {
+        true
+    }
+
+    fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    fn insert_text(&mut self, text: &str, at: egui::text::CharIndex) -> usize {
+        let at = self.insert_point(at.0.min(self.text.chars().count()));
+        let text = head_within(text, self.max_bytes.saturating_sub(self.text.len()), self.tokens);
+        self.text.insert_str(byte_at(&self.text, at), text);
+        text.chars().count()
+    }
+
+    fn delete_char_range(&mut self, range: std::ops::Range<egui::text::CharIndex>) {
+        self.remove(range.start.0..range.end.0);
+    }
+
+    // egui puts the caret where these three return, so each says where the text really went.
+
+    fn insert_text_at(&mut self, ccursor: &mut egui::text::CCursor, text: &str, char_limit: usize) {
+        let at = self.insert_point(ccursor.index.0.min(self.text.chars().count()));
+        let room = char_limit.saturating_sub(self.text.chars().count());
+        let text = text.char_indices().nth(room).map_or(text, |(cut, _)| head_within(text, cut, self.tokens));
+        ccursor.index = egui::text::CharIndex(at + self.insert_text(text, egui::text::CharIndex(at)));
+    }
+
+    /// An empty range removes nothing and gives the insert point: every edit that replaces the
+    /// selection (typing, paste, an input method) then inserts outside a token.
+    fn delete_selected_ccursor_range(&mut self, [min, max]: [egui::text::CCursor; 2]) -> egui::text::CCursor {
+        let at = if min.index == max.index {
+            self.insert_point(min.index.0.min(self.text.chars().count()))
+        } else {
+            self.remove(min.index.0..max.index.0).start
+        };
+        egui::text::CCursor { index: egui::text::CharIndex(at), prefer_next_row: true }
+    }
+
+    fn delete_surrounding_chars(&mut self, range: egui::text::CCursorRange, before: usize, after: usize) -> egui::text::CCursorRange {
+        // Each cursor follows the characters removed before it.
+        let moved = |range: egui::text::CCursorRange, gone: std::ops::Range<usize>| {
+            let at = |c: egui::text::CCursor| {
+                let i = c.index.0;
+                let i = if i >= gone.end { i - (gone.end - gone.start) } else { i.min(gone.start) };
+                egui::text::CCursor { index: egui::text::CharIndex(i), ..c }
+            };
+            egui::text::CCursorRange { primary: at(range.primary), secondary: at(range.secondary), ..range }
+        };
+        let mut range = range;
+        if after > 0 {
+            let [_, max] = range.sorted_cursors();
+            range = moved(range, self.remove(max.index.0..max.index.0.saturating_add(after)));
+        }
+        if before > 0 {
+            let [min, _] = range.sorted_cursors();
+            range = moved(range, self.remove(min.index.0.saturating_sub(before)..min.index.0));
+        }
+        range
+    }
+
+    fn type_id(&self) -> std::any::TypeId {
+        std::any::TypeId::of::<Self>()
+    }
+}
+
+/// Clamp the selection egui keeps for the field `id` with `clamp`; returns the selection after.
+fn clamp_stored_selection(
+    ctx: &egui::Context,
+    id: egui::Id,
+    clamp: impl FnOnce(egui::text::CCursorRange) -> egui::text::CCursorRange,
+) -> Option<egui::text::CCursorRange> {
+    let mut state = egui::text_edit::TextEditState::load(ctx, id)?;
+    let range = state.cursor.char_range()?;
+    let clamped = clamp(range);
+    if clamped != range {
+        state.cursor.set_char_range(Some(clamped));
+        state.store(ctx, id);
+    }
+    Some(clamped)
+}
+
+/// [`text_area`] for a template ([`TokenText`]): its tokens are drawn as chips and edited whole,
+/// and no caret rests inside one. The window around it owns the layout; this is only the field.
+/// Tokens: control_height/fill, form_inset, font_label, form_ink, accent_soft, selected_ink.
+pub fn token_text_area(ui: &mut Ui, label: &str, id: egui::Id, text: &mut TokenText, rows: usize, limit: usize) -> Response {
+    let t = Tokens::get();
+    let font = egui::FontId::monospace(t.font_label);
+    let plain = egui::TextFormat { font_id: font.clone(), color: t.form_ink, ..Default::default() };
+    let chip = egui::TextFormat { color: t.selected_ink, background: t.accent_soft, ..plain.clone() };
+    let tokens = text.tokens;
+    // A selection made since the last frame (a drag, the owner) takes its tokens whole before egui
+    // reads it, so a cut puts on the clipboard what the buffer deletes. A caret is left where it
+    // is: what is typed there goes after the token.
+    let before = clamp_stored_selection(ui.ctx(), id, |range| if range.is_empty() { range } else { text.clamp(range, None, true) });
+    let mut layouter = |ui: &Ui, buffer: &dyn egui::TextBuffer, wrap_width: f32| {
+        ui.fonts_mut(|fonts| fonts.layout_job(token_job(buffer.as_str(), tokens, &plain, &chip, wrap_width)))
+    };
+    let rows = rows.clamp(1, 16);
+    let mut response = ui.add_sized(
+        vec2(dimension(ui.available_width()), row_height() * rows as f32),
+        text_input(egui::TextEdit::multiline(text))
+            .id(id)
+            .desired_rows(rows)
+            .char_limit(limit)
+            .font(font)
+            .background_color(t.input_fill())
+            .layouter(&mut layouter),
+    );
+    let pointer = ui.input(|i| i.pointer.any_down());
+    clamp_stored_selection(ui.ctx(), id, |range| text.clamp(range, before, pointer));
+    super::text_menu::menu(ui, &mut response, text, super::text_menu::Field::LINES.limited(limit));
+    t.input_bevel(ui, &response);
+    response.widget_info(|| {
+        let mut info = egui::WidgetInfo::labeled(egui::Role::MultilineTextInput, ui.is_enabled(), label);
+        info.current_text_value = Some(text.text().to_owned());
+        info
+    });
+    response
+}
+
+/// `text` as a layout job with each token drawn as a chip. Every character stays, so the caret and
+/// the selection are the editor's own.
+fn token_job(text: &str, tokens: TokenNames, plain: &egui::TextFormat, chip: &egui::TextFormat, wrap_width: f32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = wrap_width;
+    job.keep_trailing_whitespace = true;
+    let mut at = 0;
+    for token in token_bytes(text, tokens) {
+        if let Some(words) = text.get(at..token.start).filter(|w| !w.is_empty()) {
+            job.append(words, 0.0, plain.clone());
+        }
+        job.append(text.get(token.clone()).unwrap_or_default(), 0.0, chip.clone());
+        at = token.end;
+    }
+    if let Some(rest) = text.get(at..).filter(|rest| !rest.is_empty() || job.sections.is_empty()) {
+        job.append(rest, 0.0, plain.clone());
+    }
+    job
 }
 
 /// Secret input with a stable ID. Never publishes its value in accessibility/scenario metadata.
@@ -2951,9 +3302,36 @@ fn bounded_number_field<T: egui::emath::Numeric>(
     clamp_existing: bool,
     compact: bool,
 ) -> Response {
+    let id = ui.next_auto_id();
+    let rem_key = id.with("sc_int_step_rem");
+    if T::INTEGRAL && !ui.memory(|m| m.has_focus(id)) && !super::hovered_number(ui, id) {
+        ui.data_mut(|d| d.remove::<f64>(rem_key));
+    }
+    let mut step_changed = false;
+    let delta = super::take_numeric_step_delta(ui) * speed;
+    if delta != 0.0 && delta.is_finite() {
+        let step = if T::INTEGRAL {
+            let mut total = ui.data(|d| d.get_temp::<f64>(rem_key)).unwrap_or(0.0) + delta;
+            let whole = total.trunc();
+            total -= whole;
+            ui.data_mut(|d| d.insert_temp(rem_key, total));
+            whole
+        } else {
+            delta
+        };
+        if step != 0.0 {
+            let next = (value.to_f64() + step).clamp(range.start().to_f64(), range.end().to_f64());
+            let converted = T::from_f64(next);
+            if converted.to_f64() != value.to_f64() {
+                *value = converted;
+                step_changed = true;
+            } else if T::INTEGRAL {
+                ui.data_mut(|d| d.remove::<f64>(rem_key));
+            }
+        }
+    }
     let widget = egui::DragValue::new(value).range(range).clamp_existing_to_range(clamp_existing).speed(speed).suffix(suffix);
-    let response = if compact {
-        let id = ui.next_auto_id();
+    let mut response = if compact {
         let ctx = ui.ctx().clone();
         let format = move |value: f64, decimals| {
             if ctx.memory(|memory| memory.has_focus(id)) {
@@ -2968,6 +3346,9 @@ fn bounded_number_field<T: egui::emath::Numeric>(
     } else {
         super::add_plain_number(ui, widget, parse_number)
     };
+    if step_changed {
+        response.mark_changed();
+    }
     if response.has_focus() {
         super::settings_search::note_key_sink(ui.ctx());
     }
@@ -3072,7 +3453,12 @@ pub fn track_number(ui: &mut Ui, value: &mut f64, speed: f64, decimals: usize) -
     } else {
         ui.data_mut(|d| d.remove_temp::<f64>(start));
     }
-    let response = super::add_plain_number(ui, egui::DragValue::new(value).speed(speed).fixed_decimals(decimals), move |s| relative_number(s, now));
+    let step_changed = super::step_f64(ui, value, None, speed);
+    let mut response =
+        super::add_plain_number(ui, egui::DragValue::new(value).speed(speed).fixed_decimals(decimals), move |s| relative_number(s, now));
+    if step_changed {
+        response.mark_changed();
+    }
     Tokens::get().input_bevel(ui, &response);
     super::layout::publish_geometry(ui, &response);
     response

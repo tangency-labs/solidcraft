@@ -101,6 +101,51 @@ fn footer_clicks_and_keyboard_respect_validation_and_editor_focus() {
     assert_eq!(action, Action::None);
 }
 
+/// #33830: a click on a row icon does the action and leaves the keyboard free, so the
+/// next shortcut is not swallowed as typing.
+#[test]
+fn clicking_an_icon_button_leaves_the_keyboard_free() {
+    let ctx = crate::test_support::context();
+    let mut text = "note".to_string();
+    let clicked = std::cell::Cell::new(false);
+    let rect = egui::Rect::from_min_size(egui::pos2(240.0, 80.0), egui::vec2(24.0, 24.0));
+    frame(&ctx, vec![], |ui| {
+        ui.text_edit_singleline(&mut text).request_focus();
+        quiet_icon_button_at(ui, rect, "select", "Select");
+    });
+    assert!(ctx.memory(|memory| memory.focused().is_some()), "the text box starts with the keyboard");
+    frame(&ctx, pointer(rect.center(), true), |ui| {
+        ui.text_edit_singleline(&mut text);
+        quiet_icon_button_at(ui, rect, "select", "Select");
+    });
+    frame(&ctx, pointer(rect.center(), false), |ui| {
+        ui.text_edit_singleline(&mut text);
+        clicked.set(quiet_icon_button_at(ui, rect, "select", "Select").clicked());
+    });
+    assert!(clicked.get(), "the icon still clicks");
+    assert!(ctx.memory(|memory| memory.focused().is_none()), "the icon does not keep the keyboard");
+}
+
+/// Enter on an icon that already has the keyboard activates it and stays there, so Tab
+/// continues from that icon (#33830 review).
+#[test]
+fn enter_on_a_focused_icon_keeps_the_keyboard() {
+    let ctx = crate::test_support::context();
+    let rect = egui::Rect::from_min_size(egui::pos2(240.0, 80.0), egui::vec2(24.0, 24.0));
+    let id = std::cell::Cell::new(None);
+    frame(&ctx, vec![], |ui| {
+        id.set(Some(quiet_icon_button_at(ui, rect, "select", "Select").id));
+    });
+    let icon = id.get().expect("the icon was drawn");
+    ctx.memory_mut(|memory| memory.request_focus(icon));
+    let clicked = std::cell::Cell::new(false);
+    frame(&ctx, key(egui::Key::Enter), |ui| {
+        clicked.set(quiet_icon_button_at(ui, rect, "select", "Select").clicked());
+    });
+    assert!(clicked.get(), "Enter activates the focused icon");
+    assert!(ctx.memory(|memory| memory.has_focus(icon)), "Enter leaves the keyboard on the icon");
+}
+
 #[test]
 fn enabled_buttons_show_the_pointing_hand_and_disabled_ones_do_not() {
     for (enabled, expected) in [(true, egui::CursorIcon::PointingHand), (false, egui::CursorIcon::Default)] {
@@ -202,6 +247,46 @@ fn apply_with_nothing_to_apply_is_disabled_for_pointer_keyboard_and_accessibilit
     }
 }
 
+/// A painted button (#32090) is a square as high as a control, its picture painted inside it; it
+/// gives its name to accessibility and its handle, and a click presses it unless it is disabled.
+#[test]
+fn a_painted_button_paints_its_icon_and_publishes_its_name() {
+    use solidcraft_theme::Tokens;
+    for enabled in [true, false] {
+        let ctx = context();
+        ctx.enable_accesskit();
+        let painted = std::cell::Cell::new(None);
+        let clicks = std::cell::Cell::new(0_usize);
+        let icon = |_: &egui::Painter, rect: egui::Rect, _: egui::Color32| painted.set(Some(rect));
+        let run = |events| {
+            raw_frame(&ctx, egui::RawInput { events, focused: true, ..Default::default() }, |ui| {
+                scope(ui, |ui| {
+                    let response = painted_button(ui, "Position", &icon, Button::Enabled(enabled));
+                    registry::publish_target("test:painted", response.rect);
+                    if response.clicked() {
+                        clicks.set(clicks.get() + 1);
+                    }
+                });
+            })
+        };
+        run(vec![]);
+        let output = run(vec![]);
+        let rect = registry::rect_of("test:painted").unwrap();
+        let side = Tokens::get().control_height;
+        assert!((rect.width() - side).abs() < 0.5 && (rect.height() - side).abs() < 0.5, "enabled {enabled}: {rect:?}");
+        let inside = painted.get().unwrap_or_else(|| panic!("enabled {enabled}: the picture is painted"));
+        assert!(rect.contains_rect(inside) && inside.width() < rect.width(), "enabled {enabled}: {inside:?} in {rect:?}");
+        assert_eq!(registry::rect_of("dialog:button::Position"), Some(rect), "enabled {enabled}: its name is its handle");
+        let update = output.platform_output.accesskit_update.as_ref().unwrap();
+        let named = update.nodes.iter().find(|(_, node)| node.label() == Some("Position")).map(|(_, node)| node.clone());
+        let node = named.unwrap_or_else(|| panic!("enabled {enabled}: an accessible button named Position"));
+        assert_eq!((node.role(), node.is_disabled()), (egui::accesskit::Role::Button, !enabled));
+        run(pointer(rect.center(), true));
+        run(pointer(rect.center(), false));
+        assert_eq!(clicks.get(), usize::from(enabled), "enabled {enabled}");
+    }
+}
+
 #[test]
 fn positioned_shared_buttons_center_text_and_respect_disabled_clicks_in_both_themes() {
     use egui::{Pos2, RawInput, Rect, RichText, Shape, vec2};
@@ -252,7 +337,17 @@ fn positioned_shared_buttons_center_text_and_respect_disabled_clicks_in_both_the
                     .expect("native button label is painted");
                 if enabled && index == 0 {
                     let ink = text.galley.job.sections.first().expect("primary text format").format.color;
-                    assert!(solidcraft_theme::contrast_ratio(ink, Tokens::get().form_primary) >= 4.5, "primary label remains legible in both themes");
+                    let fill = output
+                        .shapes
+                        .iter()
+                        .find_map(|shape| match &shape.shape {
+                            Shape::Rect(rect) if rect.rect.intersects(rects[0]) && rect.fill.a() == 255 => Some(rect.fill),
+                            _ => None,
+                        })
+                        .expect("primary button fill is painted");
+                    assert!(solidcraft_theme::contrast_ratio(ink, fill) >= 4.5, "primary label remains legible in both themes");
+                    // The built-in themes keep their white ink on the accent; Dark's blue deepens for it.
+                    assert_eq!(ink, Tokens::get().on_accent, "dark={dark}: primary label keeps the theme's on-accent ink");
                 }
                 let center = text.pos + text.galley.size() / 2.0;
                 assert!((center.x - rects[index].center().x).abs() <= 1.0, "{label} horizontal center: {center:?}");
@@ -266,4 +361,37 @@ fn positioned_shared_buttons_center_text_and_respect_disabled_clicks_in_both_the
         }
     }
     solidcraft_theme::set_dark(previous);
+}
+
+#[test]
+fn icon_toggle_paints_and_reports_its_on_state() {
+    let t = solidcraft_theme::Tokens::get();
+    let rect = egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(32.0, 32.0));
+    for on in [false, true] {
+        let ctx = context();
+        ctx.enable_accesskit();
+        let clicked = std::cell::Cell::new(false);
+        let run = |events| {
+            raw_frame(&ctx, egui::RawInput { events, focused: true, ..Default::default() }, |ui| {
+                clicked.set(icon_toggle_at(ui, rect, "close", "Show the Browser", on).clicked());
+            })
+        };
+        run(vec![]);
+        let output = run(vec![]);
+        let lit = output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(r) if r.rect == rect && r.fill == t.selected_bg));
+        assert_eq!(lit, on, "on {on}: the selected fill shows exactly while on");
+        let update = output.platform_output.accesskit_update.as_ref().unwrap();
+        let node = update
+            .nodes
+            .iter()
+            .map(|(_, node)| node)
+            .find(|node| node.label() == Some("Show the Browser"))
+            .expect("the toggle is in the accessibility tree");
+        assert_eq!(node.role(), egui::accesskit::Role::Button);
+        let toggled = if on { egui::accesskit::Toggled::True } else { egui::accesskit::Toggled::False };
+        assert_eq!(node.toggled(), Some(toggled), "on {on}: it reports its state");
+        run(pointer(rect.center(), true));
+        run(pointer(rect.center(), false));
+        assert!(clicked.get(), "on {on}: a click reaches the caller");
+    }
 }

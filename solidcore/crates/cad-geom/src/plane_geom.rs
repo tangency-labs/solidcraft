@@ -26,6 +26,9 @@ pub trait PlaneGeom {
     fn dir_to_world(&self, d: Vec2) -> Vec3;
     /// The sketch point under `p`, projected along the normal.
     fn to_local(&self, p: Vec3) -> Vec2;
+    /// The sketch direction of space direction `d`, projected along the normal: its parts along
+    /// the plane's two axes ([`dir_to_world`](Self::dir_to_world) the other way).
+    fn dir_to_local(&self, d: Vec3) -> Vec2;
     /// Signed distance of `p` above the plane (along the normal).
     fn height(&self, p: Vec3) -> f64;
     /// Whether a planar face point and unit normal agree with this oriented plane.
@@ -42,6 +45,10 @@ pub trait PlaneGeom {
     /// The plane turned about its normal by `angle` (radians, from its x axis towards its y axis):
     /// the same origin and normal.
     fn turned(&self, angle: f64) -> Plane;
+    /// Whether `now`, parallel to this plane, shows it turned round: from behind, or turned about
+    /// its normal. Two directions count as one when their cosine is within `near` of 1. A plane
+    /// that looks another way shows other things, and one that only moved is as it was: false.
+    fn shown_turned_round(&self, now: &Plane, near: f64) -> bool;
     /// Intersection of the ray `o + t·dir` with the plane (t may be negative).
     fn intersect_ray(&self, o: Vec3, dir: Vec3) -> Option<Vec3>;
 }
@@ -84,7 +91,9 @@ impl PlaneGeom for Plane {
         crate::sketch::plane_dir_to_world(self, d)
     }
     fn to_local(&self, p: Vec3) -> Vec2 {
-        let d = p - self.origin;
+        self.dir_to_local(p - self.origin)
+    }
+    fn dir_to_local(&self, d: Vec3) -> Vec2 {
         Vec2::new(d.dot(self.x), d.dot(self.y))
     }
     fn height(&self, p: Vec3) -> f64 {
@@ -112,6 +121,11 @@ impl PlaneGeom for Plane {
             x: self.x * c + self.y * s,
             y: self.y * c - self.x * s,
         }
+    }
+    fn shown_turned_round(&self, now: &Plane, near: f64) -> bool {
+        let along = 1.0 - near;
+        self.normal().dot(now.normal()).abs() >= along
+            && (self.x.dot(now.x) < along || self.y.dot(now.y) < along)
     }
     fn intersect_ray(&self, o: Vec3, dir: Vec3) -> Option<Vec3> {
         let n = self.normal();
@@ -285,7 +299,9 @@ pub fn same_cut(a: (Vec3, Vec3), b: (Vec3, Vec3)) -> bool {
 /// The point of a shape given as points (its corners, or samples along it) farthest from a plane
 /// that runs on for ever (through `point`, facing the unit `normal`), on either side. Returns the
 /// distance, the point on the plane and the point on the shape. `None` for no points or one that
-/// isn't finite.
+/// isn't finite, or a distance past the largest double. A point whose coordinates differ from
+/// the plane's point by more than the largest double still gives its distance where that is a
+/// double ([`height_above`]).
 pub fn farthest_from_plane(
     point: Vec3,
     normal: Vec3,
@@ -293,7 +309,7 @@ pub fn farthest_from_plane(
 ) -> Option<(f64, Vec3, Vec3)> {
     let mut farthest: Option<(f64, Vec3)> = None;
     for v in points {
-        let h = (v - point).dot(normal);
+        let h = height_above(point, normal, v);
         if !h.is_finite() {
             return None;
         }
@@ -302,6 +318,22 @@ pub fn farthest_from_plane(
         }
     }
     farthest.map(|(h, v)| (h.abs(), v - normal * h, v))
+}
+
+/// The height of `v` above the plane through `point` facing the unit `normal`, `(v - point) .
+/// normal`, worked on quarters: each `v / 4 - point / 4` is at most half the largest double `M`
+/// for any two finite points (where `v - point` can pass `M`), and with a unit normal
+/// (`|n_x| + |n_y| + |n_z| <= sqrt 3`) every partial sum of the products is at most
+/// `sqrt 3 / 2 M < M`, so nothing overflows before the last product by 4. Quartering and the
+/// product by 4 are exact, so the height is the plain one's bit for bit wherever that is finite
+/// and nothing in it is subnormal. Not finite only for a height past `M`, or a point that is not
+/// finite.
+fn height_above(point: Vec3, normal: Vec3, v: Vec3) -> f64 {
+    let quarter = |a: f64, b: f64| a * 0.25 - b * 0.25;
+    let h = quarter(v.x, point.x) * normal.x
+        + quarter(v.y, point.y) * normal.y
+        + quarter(v.z, point.z) * normal.z;
+    h * 4.0
 }
 
 /// [`farthest_from_plane`] of a surface inside the box `min`..`max` that reaches from level `low`
@@ -476,6 +508,53 @@ pub fn face_onto_plane(at: Vec3, normal: Vec3, target: &Plane) -> Option<FaceOnt
         angle,
         translate: to * (target.origin - at).dot(to),
     })
+}
+
+#[cfg(test)]
+mod shown_turned_round_tests {
+    use super::*;
+
+    /// Fuzz (#32741): any plane is shown turned round from behind and turned about its normal, and
+    /// not as it is, moved, turned by less than counts, tilted, or by a plane that isn't a number.
+    #[test]
+    fn a_plane_is_shown_turned_round_from_behind_or_turned_about_its_normal() {
+        let near = 1e-9;
+        let mut rng = crate::test_rng::Rng::new(0x3274_1003);
+        for case in 0..4000 {
+            let n = Vec3::new(
+                rng.range(-1.0, 1.0),
+                rng.range(-1.0, 1.0),
+                rng.range(-1.0, 1.0),
+            );
+            let origin = Vec3::new(rng.range(-1e6, 1e6), rng.range(-1e6, 1e6), 3.0);
+            let Some(was) = Plane::from_normal(origin, n) else {
+                continue;
+            };
+            let was = was.turned(rng.range(-3.0, 3.0));
+            let some = rng.range(1e-3, 3.0);
+            for (what, now, want) in [
+                ("from behind", was.flipped(false), true),
+                ("from behind, the other way", was.flipped(true), true),
+                ("upside down", was.turned(std::f64::consts::PI), true),
+                ("turned", was.turned(some), true),
+                ("as it was", was, false),
+                ("moved", was.offset(some), false),
+                ("hardly turned", was.turned(1e-6), false),
+            ] {
+                assert_eq!(was.shown_turned_round(&now, near), want, "{case}: {what}");
+            }
+            let tilted = Plane {
+                y: was.normal(),
+                ..was
+            };
+            assert!(!was.shown_turned_round(&tilted, near), "{case}: tilted");
+            let lost = Plane {
+                x: Vec3::new(f64::NAN, 0.0, 0.0),
+                ..was
+            };
+            assert!(!was.shown_turned_round(&lost, near), "{case}: no number");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -737,6 +816,30 @@ mod gap_to_plane_tests {
         assert!(
             farthest_from_plane(Vec3::ZERO, Vec3::Z, [Vec3::new(0.0, 0.0, f64::NAN)]).is_none()
         );
+        // coordinates the largest double apart along x, 1 apart along the normal y: 1 off
+        let wide = farthest_from_plane(
+            Vec3::new(-f64::MAX, 0.0, 0.0),
+            Vec3::Y,
+            [Vec3::new(f64::MAX, 1.0, 0.0)],
+        );
+        assert_eq!(wide.map(|(d, _, _)| d), Some(1.0));
+        // the largest double apart on every axis, the normal (1, 1, -1.2) made unit: the first
+        // two products alone pass the largest double, the third brings the height back under it
+        // (2 M (2 - 1.2) / sqrt(3.44) = 0.8627 M)
+        let m = f64::MAX;
+        let n = Vec3::new(1.0, 1.0, -1.2).normalized().expect("a direction");
+        let (d, _, _) = farthest_from_plane(Vec3::new(-m, -m, -m), n, [Vec3::new(m, m, m)])
+            .expect("a height under the largest double");
+        assert!((d / m - 1.6 / 3.44f64.sqrt()).abs() < 1e-12, "{}", d / m);
+        // a height past the largest double
+        assert!(
+            farthest_from_plane(
+                Vec3::new(-f64::MAX, 0.0, 0.0),
+                Vec3::X,
+                [Vec3::new(f64::MAX, 0.0, 0.0)]
+            )
+            .is_none()
+        );
         // A ball of radius 5 about (0, 0, -20), and one farther off than the search's step.
         for (centre, want) in [
             (Vec3::new(0.0, 0.0, -20.0), 25.0),
@@ -867,6 +970,37 @@ mod gap_to_plane_tests {
         assert!(lowest_point_in_box(Vec3::ZERO, Vec3::Z, around(20.0), 1.0, ball(20.0)).is_none());
         let x = point_on_both_in_box(Vec3::ZERO, Vec3::Z, around(3.0), ball(3.0));
         assert!(x.is_some_and(|x| x.z.abs() <= 1e-7), "{x:?}");
+    }
+}
+
+#[cfg(test)]
+mod dir_to_local_tests {
+    use super::*;
+
+    /// A direction's sketch parts don't depend on where the plane is: on a level plane far from the
+    /// origin they are its x and y; on a tilted plane they undo `dir_to_world`, match the
+    /// difference of two points' `to_local`, and drop the part along the normal.
+    #[test]
+    fn a_directions_sketch_parts_are_its_parts_along_the_axes() {
+        let level = Plane::from_normal(Vec3::new(5.0, 6.0, 7.0), Vec3::Z).expect("plane");
+        assert_eq!(
+            level.dir_to_local(Vec3::new(3.0, 4.0, 9.0)),
+            Vec2::new(3.0, 4.0)
+        );
+        let tilted = Plane::new(Vec3::new(-2.0, 1.0, 4.0), Vec3::X, Vec3::new(0.0, 1.0, 1.0))
+            .expect("plane");
+        let near = |a: Vec2, b: Vec2| (a.x - b.x).abs() <= 1e-12 && (a.y - b.y).abs() <= 1e-12;
+        let v = Vec2::new(7.5, -3.25);
+        assert!(near(tilted.dir_to_local(tilted.dir_to_world(v)), v));
+        let (a, b) = (Vec3::new(1.0, 2.0, 3.0), Vec3::new(-4.0, 8.0, 0.5));
+        assert!(near(
+            tilted.dir_to_local(b - a),
+            tilted.to_local(b) - tilted.to_local(a)
+        ));
+        assert!(near(
+            tilted.dir_to_local(tilted.normal() * 9.0),
+            Vec2::new(0.0, 0.0)
+        ));
     }
 }
 

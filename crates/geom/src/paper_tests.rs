@@ -416,6 +416,7 @@ fn boxed_text() -> (text::TextRun, text::Font) {
         text: "AA".into(),
         clusters: vec![text::Cluster { glyphs: 0..1, text: 0..1 }, text::Cluster { glyphs: 1..2, text: 1..2 }],
         rtl: false,
+        ink: None,
     };
     (run, font)
 }
@@ -428,7 +429,7 @@ fn text_on_the_grid_is_its_placed_outlines() {
     let outlines: Vec<Loop2> = run.outlines(&font).collect();
     let scene = Scene { fonts: vec![font], ..sheet(vec![stroke(vec![line(p(0.0, 0.0), p(5.0, 0.0))], false, 0.35), Item::Text(run)]) };
     let on = scene.prepare().unwrap().on_grid(Grid::NANOMETRE).unwrap();
-    let GridItem::Text { item, loops } = &on.groups[0].items[1] else { panic!("{:?}", on.groups[0].items[1]) };
+    let GridItem::Text { item, loops, .. } = &on.groups[0].items[1] else { panic!("{:?}", on.groups[0].items[1]) };
     assert_eq!(*item, 1);
     // By hand, the first glyph's box: (0, 0) at the origin; along the baseline (x + 0.2 y) * 0.005 mm
     // and up y * 0.005 mm, turned a quarter, so along is up the page and up is to the left.

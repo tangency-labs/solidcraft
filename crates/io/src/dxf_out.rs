@@ -23,6 +23,8 @@ use cad_values::{Loop2, MAX_BEZIER_DEGREE, Seg2, Vec2};
 
 use crate::{IoError, Result};
 
+mod colour_index;
+pub(crate) use colour_index::{index_rgb, nearest_index};
 mod export_compatibility;
 mod export_profile;
 pub use export_profile::{DXF_PROFILE_FORMAT, DXF_PROFILE_VERSION, DxfExportProfile, DxfRole, DxfRoleStyle, MAX_DXF_PROFILE_BYTES};
@@ -900,7 +902,7 @@ pub fn write_dxf_drawing_units(layers: &[DxfLayer], entities: &[DxfEntity], insu
         }
     }
     let layers = layer_list.iter().map(|l| LayerView { name: &l.name, color: l.color, linetype: l.linetype, weight: None });
-    let entities = entities.iter().map(|e| Ok(EntityView { layer: &e.layer, shape: &e.shape, weight: None, source_text: None }));
+    let entities = entities.iter().map(|e| Ok(EntityView { layer: &e.layer, shape: &e.shape, weight: None, colour: None, source_text: None }));
     write_drawing_views(layers, entities, None, extents.unwrap_or((Vec2::ZERO, Vec2::ZERO)), insunits)
 }
 
@@ -922,6 +924,7 @@ struct EntityView<'a> {
     layer: &'a str,
     shape: &'a DxfShape,
     weight: Option<DxfEntityWeight>,
+    colour: Option<u8>,
     source_text: Option<&'a DxfTextSource>,
 }
 
@@ -1037,6 +1040,7 @@ where
             layer: file.layer(entity.layer())?.name(),
             shape: entity.geometry(),
             weight: entity.weight(),
+            colour: entity.colour(),
             source_text: entity.source_text(),
         })
     });
@@ -1559,6 +1563,9 @@ where
         o.code(330, &model);
         o.code(100, "AcDbEntity");
         o.code(8, if e.layer.trim().is_empty() { "0" } else { e.layer });
+        if let Some(colour) = e.colour {
+            o.code(62, colour);
+        }
         if let Some(weight) = e.weight {
             o.code(370, weight.group370());
         }

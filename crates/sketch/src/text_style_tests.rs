@@ -245,6 +245,7 @@ fn a_style_is_saved_only_when_it_is_not_plain_and_reads_back() {
             line_spacing: 1.5,
             path: Some("l3".into()),
             reverse: true,
+            breaks: crate::LineBreaks::AtSpaces,
         },
         exprs: Default::default(),
     };

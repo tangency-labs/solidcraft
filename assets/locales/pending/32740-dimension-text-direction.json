@@ -1,0 +1,62 @@
+{
+  "en": {
+    "ui.drawing_panel.text_way": "Text direction",
+    "ui.drawing_panel.text_way_aligned": "Aligned",
+    "ui.drawing_panel.text_way_drawing": "As the drawing",
+    "ui.drawing_panel.text_way_horizontal": "Horizontal"
+  },
+  "ar": {
+    "ui.drawing_panel.text_way": "اتجاه النص",
+    "ui.drawing_panel.text_way_aligned": "محاذٍ",
+    "ui.drawing_panel.text_way_drawing": "كما في الرسم",
+    "ui.drawing_panel.text_way_horizontal": "أفقي"
+  },
+  "de": {
+    "ui.drawing_panel.text_way": "Textrichtung",
+    "ui.drawing_panel.text_way_aligned": "Ausgerichtet",
+    "ui.drawing_panel.text_way_drawing": "Wie die Zeichnung",
+    "ui.drawing_panel.text_way_horizontal": "Horizontal"
+  },
+  "es": {
+    "ui.drawing_panel.text_way": "Dirección del texto",
+    "ui.drawing_panel.text_way_aligned": "Alineado",
+    "ui.drawing_panel.text_way_drawing": "Como el dibujo",
+    "ui.drawing_panel.text_way_horizontal": "Horizontal"
+  },
+  "fr": {
+    "ui.drawing_panel.text_way": "Direction du texte",
+    "ui.drawing_panel.text_way_aligned": "Aligné",
+    "ui.drawing_panel.text_way_drawing": "Comme le dessin",
+    "ui.drawing_panel.text_way_horizontal": "Horizontal"
+  },
+  "he": {
+    "ui.drawing_panel.text_way": "כיוון הטקסט",
+    "ui.drawing_panel.text_way_aligned": "מיושר",
+    "ui.drawing_panel.text_way_drawing": "כמו בשרטוט",
+    "ui.drawing_panel.text_way_horizontal": "אופקי"
+  },
+  "ja": {
+    "ui.drawing_panel.text_way": "文字の向き",
+    "ui.drawing_panel.text_way_aligned": "平行",
+    "ui.drawing_panel.text_way_drawing": "図面に従う",
+    "ui.drawing_panel.text_way_horizontal": "水平"
+  },
+  "ko": {
+    "ui.drawing_panel.text_way": "문자 방향",
+    "ui.drawing_panel.text_way_aligned": "정렬",
+    "ui.drawing_panel.text_way_drawing": "도면 설정",
+    "ui.drawing_panel.text_way_horizontal": "수평"
+  },
+  "vi": {
+    "ui.drawing_panel.text_way": "Hướng chữ",
+    "ui.drawing_panel.text_way_aligned": "Thẳng hàng",
+    "ui.drawing_panel.text_way_drawing": "Theo bản vẽ",
+    "ui.drawing_panel.text_way_horizontal": "Ngang"
+  },
+  "zh": {
+    "ui.drawing_panel.text_way": "文字方向",
+    "ui.drawing_panel.text_way_aligned": "对齐",
+    "ui.drawing_panel.text_way_drawing": "按图纸",
+    "ui.drawing_panel.text_way_horizontal": "水平"
+  }
+}

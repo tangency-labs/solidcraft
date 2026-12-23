@@ -8,9 +8,10 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+use solidcraft_doc::drawing::rich_content::RichContent;
 use solidcraft_geom::cell::{Content, HAlign, Part, Source};
 
-use super::drawing_dimension::{ArrowResult, CandidateResult, CornerParam, EdgeParam};
+use super::drawing_dimension::{ArrowResult, CandidateResult, CentrePickParam, CornerParam, EdgeParam};
 use super::drawing_sheet::sheet_ref;
 use super::drawing_view::ViewIdParam;
 
@@ -36,22 +37,25 @@ impl JsonSchema for NoteIdParam {
     }
 }
 
-/// What a note says: plain text, or a list of text and field parts.
+/// What a note says: plain text, a list of text and field parts, or paragraphs of styled runs of
+/// them (#27221), as a note saves them.
 #[derive(Clone, Debug, PartialEq)]
-pub struct ContentParam(pub Content);
+pub struct ContentParam(pub RichContent);
 
 impl<'de> Deserialize<'de> for ContentParam {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        match Value::deserialize(d)? {
-            Value::String(text) => Ok(ContentParam(Content(vec![Part::Text(text)]))),
-            parts => {
-                let content: Content = serde_json::from_value(parts).map_err(D::Error::custom)?;
-                // Refused when given; a drawing saved with one still opens, and the field reads unknown.
-                match solidcraft_doc::drawing::fields::unknown_field(&content) {
-                    Some(why) => Err(D::Error::custom(why)),
-                    None => Ok(ContentParam(content)),
-                }
-            }
+        let content = match Value::deserialize(d)? {
+            Value::String(text) => return Ok(ContentParam(Content(vec![Part::Text(text)]).into())),
+            // Plain parts or paragraphs of styled runs, as a note saves them.
+            saved => serde_json::from_value::<RichContent>(saved).map_err(D::Error::custom)?,
+        };
+        // Its limits, as a note read from a file is held to them; and a field it names that no
+        // sheet reads is refused when given (a drawing saved with one still opens, the field
+        // reading unknown).
+        content.check().map_err(D::Error::custom)?;
+        match solidcraft_doc::drawing::fields::unknown_field(&content.joined()) {
+            Some(why) => Err(D::Error::custom(why)),
+            None => Ok(ContentParam(content)),
         }
     }
 }
@@ -62,7 +66,7 @@ impl JsonSchema for ContentParam {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "What a note says: plain text, or a list of {text} and {field: {source: component|drawing|sheet|revision, key, format?}}.",
+            "description": "What a note says: plain text, a list of {text} and {field: {source: component|drawing|sheet|revision|parameter (key: the parameter's name), key, format?}}, or a list of paragraphs [{runs: [{content: {text} or {field}, style?: {bold?, italic?, underline?, strike?, size_mm?, colour?: \"#rrggbb\", baseline?: super|sub}}], align?: left|center|right, list?: bullet|number|letter, indent?: 0..8 steps, line_spacing?: a multiple of a line}].",
             "anyOf": [{"type": "string"}, {"type": "array"}]
         })
     }
@@ -101,9 +105,16 @@ pub enum AnchorParam {
         view: ViewIdParam,
         corner: CornerParam,
     },
+    /// A centre annotation of the view, by its id: {mark}, {line}, {line_end: {line, end: a or b}}
+    /// or {circle}. Its leader ends on the mark's or the circle's centre, the line's own end, or the
+    /// line's middle.
+    Centre {
+        view: ViewIdParam,
+        centre: CentrePickParam,
+    },
 }
 
-/// Another leader of a note on a view, picked as its anchor's edge or corner is.
+/// Another leader of a note on a view, picked as its anchor's edge, corner or centre annotation is.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum BranchParam {
@@ -111,6 +122,8 @@ pub enum BranchParam {
     Edge(EdgeParam),
     /// Its leader ends on the corner or the centre.
     Corner(CornerParam),
+    /// Its leader ends on a centre annotation of the note's view, as an anchor's does.
+    Centre(CentrePickParam),
 }
 
 /// What `drawing.note.add` takes.
@@ -127,7 +140,8 @@ pub struct AddParams {
     #[schemars(with = "f64")]
     pub cap_mm: Option<f64>,
     /// The width its lines wrap to on paper, in millimetres: 1 to 5000. A line longer than that breaks
-    /// between words; a word wider stands on a line of its own. None: each line is as long as its text.
+    /// between words, and between the characters of Japanese and Chinese text; a word wider stands on a
+    /// line of its own. None: each line is as long as its text.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "f64")]
     pub wrap_mm: Option<f64>,

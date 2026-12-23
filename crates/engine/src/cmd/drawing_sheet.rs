@@ -10,18 +10,18 @@
 //! size it was, with the scale as its own. A sheet with anything on it is
 //! deleted only with what is on it, when asked, in the same undo step.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::Value;
 use solidcraft_doc::drawing::{Drawing, Excluded, OnSheet, Sheet, SheetComponent};
 use solidcraft_doc::ids;
-use solidcraft_geom::drawing_sheet::{Orientation, SheetSize};
+use solidcraft_geom::drawing_sheet::{Margins, Orientation, SheetSize};
 use solidcraft_geom::drawing_view::Scale;
 use solidcraft_geom::title_block::{self, TitleBlock};
 
 use super::CommandSpec;
 use crate::params::{bad, num, str_};
+use crate::schema::drawing_note::ContentParam;
 use crate::schema::drawing_sheet::{SheetAddParams, SheetDeleteParams, SheetName, SheetReorderParams, SheetSetParams, SheetsResult};
 use crate::schema::drawing_view::OutsideResult;
 use crate::schema::{TypedContract, output_schema_for};
@@ -42,7 +42,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "after?: a sheet (id or name; default the last); name?; size?: {standard: a3} or {custom: {sides_mm: [w, h]}}; \
              orientation?: landscape|portrait; title_block?: a definition, \"built-in\" or null; dpi?: 25..2400; scale?: \"paper:model\" its views follow, or null for none; line_group?: 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2, or null for the drawing's; terminator?: how its dimension lines and leaders end, filled_arrow, closed_arrow, open_arrow, oblique, dot, open_circle or none, or null for filled_arrow (each defaulting to the sheet it follows); documents?: {source: id, \
-             component: id (0 the design)}; excluded?: {count?, print?}; title_block_overrides?: {cell: text} (none of these unless given) → sheet: the new sheet's id, sheets. \
+             component: id (0 the design)}; excluded?: {count?, print?}; title_block_overrides?: {cell: text or styled content, as drawing.note.add takes it} (none of these unless given) → sheet: the new sheet's id, sheets. \
              One undo step.",
         ),
     CommandSpec::new("drawing.sheet.set", "Sheet Settings", crate::checked!("drawing.sheet.set", set)).begins_edit_when(crate::edit_start::changes_editor_fields)
@@ -52,13 +52,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SET)
         .output(output_schema_for::<SheetsResult>)
         .params(
-            "sheet: id or name; name?, size?, orientation?, title_block?: a definition, \"built-in\" or \"compact\" (the built-in block's older 49 mm form, without scale, type, status, language, revision, units and department; its general tolerances empty) or null \
+            "sheet: id or name; name?, size?, orientation?, margins?: {left_mm?, right_mm?, top_mm?, bottom_mm?} on an existing border; filing_margin?: true for a 20 mm left margin or false to use the saved left margin; title_block?: a definition, \"built-in\" or \"compact\" (the built-in block's older 49 mm form, without scale, type, status, language, revision, units and department; its general tolerances empty) or null \
              (a new block keeps the overrides of the text cells it still has), dpi?, scale?: \"paper:model\" such as \"1:2\", which its views with no scale of their own draw at, or null for none \
              (each view then keeps the scale it had as its own), line_group?: the ISO 128 line group its views are drawn in \
              (0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2), or null for the drawing's; terminator?: how its dimension lines, leaders and \
              balloons' leaders end, filled_arrow, closed_arrow, open_arrow, oblique, dot, open_circle or none, or null for filled_arrow, what every drawing had before; \
-             documents?: {source: id, component: id (0 the design)} or null; excluded?: {count?, print?}; title_block_overrides?: {cell: text, shown in place of \
-             its value, or null to drop it} or null to drop them all → the drawing's sheets, and after a change of paper, title block or scale `outside`: the sheet's views, and those the scale redraws on other sheets, whose \
+             documents?: {source: id, component: id (0 the design)} or null; excluded?: {count?, print?}; title_block_overrides?: {cell: text, or styled content as drawing.note.add takes it, shown in place of \
+             its value, or null to drop it} or null to drop them all → the drawing's sheets, and after a change of paper, border margins, title block or scale `outside`: the sheet's views, and those the scale redraws on other sheets, whose \
              boundary leaves its drawing space or lies over its title block (none is moved), and after a new title block `lost`: the cells whose typed text \
              it drops. One undo step, none when nothing changes.",
         ),
@@ -161,17 +161,23 @@ fn apply(cmd: &str, sheet: &mut Sheet, p: &Value) -> Result<Vec<String>> {
     };
     match p.get("title_block_overrides") {
         None => {}
-        Some(Value::Null) => sheet.title_block_overrides.clear(),
+        Some(Value::Null) => sheet.clear_typed(),
         Some(Value::Object(cells)) => {
-            for (cell, text) in cells {
-                match text {
-                    Value::Null => sheet.title_block_overrides.remove(cell),
-                    Value::String(text) => sheet.title_block_overrides.insert(cell.clone(), text.clone()),
-                    _ => return Err(bad(cmd, format!("`title_block_overrides.{cell}` is text or null"))),
-                };
+            for (cell, typed) in cells {
+                match typed {
+                    Value::Null => sheet.type_over(cell, None),
+                    Value::String(text) => sheet.type_text(cell, text.clone()),
+                    // Read as a note's content is, its limits and its fields included.
+                    content if content.is_array() => {
+                        let content: ContentParam =
+                            serde_json::from_value(content.clone()).map_err(|e| bad(cmd, format!("`title_block_overrides.{cell}`: {e}")))?;
+                        sheet.type_over(cell, Some(content.0));
+                    }
+                    _ => return Err(bad(cmd, format!("`title_block_overrides.{cell}` is text, content or null"))),
+                }
             }
         }
-        Some(_) => return Err(bad(cmd, "`title_block_overrides` is {cell: text or null} or null")),
+        Some(_) => return Err(bad(cmd, "`title_block_overrides` is {cell: text, content or null} or null")),
     }
     if p.get("dpi").is_some() {
         sheet.dpi = num(p, "dpi").ok_or_else(|| bad(cmd, "`dpi` must be a number"))?;
@@ -241,13 +247,37 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         let after = if p.get("after").is_some() { sheet_at(cmd, d, p, "after")? } else { d.sheets.len().saturating_sub(1) };
         let model = d.sheets.get(after).ok_or_else(|| bad(cmd, "the drawing has no sheet to follow"))?;
         let free = (d.sheets.len() + 1..).map(|n| format!("Sheet {n}")).find(|name| d.sheets.iter().all(|s| s.name != *name)).unwrap_or_default();
-        let mut sheet =
-            Sheet { id, name: free, documents: None, excluded: Excluded::default(), title_block_overrides: BTreeMap::new(), ..(**model).clone() };
+        // A new sheet has the profile's border zones, also after one that keeps those it was saved with.
+        let mut sheet = Sheet { id, name: free, documents: None, excluded: Excluded::default(), saved_zones: false, ..(**model).clone() };
+        // It documents another part: nothing typed over the cells of the sheet it follows is its own.
+        sheet.clear_typed();
         apply(cmd, &mut sheet, p)?;
         d.sheets.insert(after + 1, Arc::new(sheet));
         Ok(())
     })?;
     answer(s, cmd, Some(id), Vec::new(), Vec::new())
+}
+
+/// A partial edit of the existing border: keep its grid, marks, line and unedited sides.
+fn set_border(cmd: &str, sheet: &mut Sheet, p: &Value) -> Result<()> {
+    if p.get("margins").is_none() && p.get("filing_margin").is_none() {
+        return Ok(());
+    }
+    let edit: SheetSetParams = crate::schema::read(cmd, p)?;
+    let border = sheet.border.as_mut().ok_or_else(|| bad(cmd, "this sheet has no drawing border to change"))?;
+    if let Some(patch) = edit.margins {
+        let old = border.margins;
+        border.margins = Margins {
+            left_mm: patch.left_mm.unwrap_or(old.left_mm),
+            right_mm: patch.right_mm.unwrap_or(old.right_mm),
+            top_mm: patch.top_mm.unwrap_or(old.top_mm),
+            bottom_mm: patch.bottom_mm.unwrap_or(old.bottom_mm),
+        };
+    }
+    if let Some(filing) = edit.filing_margin {
+        border.filing_margin = filing;
+    }
+    Ok(())
 }
 
 fn set(s: &mut Session, p: &Value) -> Result<Value> {
@@ -257,10 +287,12 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     let (id, room, lost) = s.edit_drawing(cmd, |d| {
         let at = sheet_at(cmd, d, p, "sheet")?;
         let sheet = Arc::make_mut(d.sheets.get_mut(at).ok_or_else(|| bad(cmd, "no such sheet"))?);
-        let was = (sheet.sheet, sheet.title_block.clone());
+        let room = |s: &Sheet| (s.sheet, s.title_block.clone(), s.border.map(|b| b.laid_out_margins()));
+        let was = room(sheet);
         let was_scale = sheet.scale;
         let lost = apply(cmd, sheet, p)?;
-        let changed = (sheet.id, (sheet.sheet, sheet.title_block.clone()) != was, lost);
+        set_border(cmd, sheet, p)?;
+        let changed = (sheet.id, room(sheet) != was, lost);
         if let (Some(scale), None) = (was_scale, sheet.scale) {
             d.keep_scale(changed.0, scale);
         }
@@ -268,8 +300,8 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         d.drop_unused_images();
         Ok(changed)
     })?;
-    // Only a change of paper or block changes the room views have, and only a change of scale their
-    // size, on whichever sheet they are; each view measured once.
+    // Only a change of paper, laid-out margins or block changes the room views have, and only a change
+    // of scale their size, on whichever sheet they are; each view measured once.
     let d = s.drawing(cmd)?;
     let mut on: Vec<u64> = if room { d.on_sheet(id).views } else { Vec::new() };
     if before.own_scale(id) != d.own_scale(id) {

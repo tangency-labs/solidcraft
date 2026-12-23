@@ -6,7 +6,8 @@
 //! file is held, and let go once its rows are made. The rows are the export's own (the same
 //! [`SheetImage::rows`]), and the sheet is held to the export's caps: its files' pixels together from
 //! their headers ([`Provider::new`]), before anything decodes. What the page holds of one sheet's
-//! images is capped together too ([`SHEET_IMAGE_PIXELS`]).
+//! images is capped together too ([`SHEET_IMAGE_PIXELS`]). The title block's own window draws its logos by
+//! the same rules, a logo not saved yet included ([`logos`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -16,7 +17,7 @@ use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::image::ImageFile;
 use solidcraft_doc::ids;
 use solidcraft_geom::Aabb2;
-use solidcraft_geom::paper::Picture;
+use solidcraft_geom::paper::{Item, Picture};
 use solidcraft_geom::pixel_grid::{GridWindow, PixelGrid};
 use solidcraft_render::sheet_image::SheetImage;
 
@@ -120,6 +121,54 @@ fn wanted(d: &Drawing, sheet: u64, dpi: Option<f64>) -> Vec<Wanted> {
         out.push(Wanted { source: place.source, named: place.named, from, grid });
     }
     out
+}
+
+/// One logo in the picture of a title block alone ([`super::title_block_picture`]).
+#[derive(Clone, Debug)]
+pub struct BlockLogo {
+    /// What its picture in the scene names, with its pixels when the sheet's page has made them, or why
+    /// it can't be drawn.
+    pub picture: SheetPicture,
+    /// The work that makes its pixels, when the page hasn't.
+    pub missing: Option<LogoPixels>,
+}
+
+/// The pixels of a logo, still to be made: [`Self::make`] does it on any thread.
+#[derive(Clone, Debug)]
+pub struct LogoPixels {
+    from: ImageFrom,
+    grid: PixelGrid,
+}
+
+impl LogoPixels {
+    /// Whether both make the same pixels: the same file's bytes in the same place on the same grid.
+    pub fn same(&self, other: &LogoPixels) -> bool {
+        self.grid == other.grid && self.from.rect == other.from.rect && self.from.file.data == other.from.file.data
+    }
+
+    /// Decodes the file and makes its pixels, as the export does, or says why it has none. A large file
+    /// takes a good part of a second.
+    pub fn make(&self) -> Result<Arc<[u8]>, String> {
+        let whole = GridWindow { x0: 0, y0: 0, x1: self.grid.width, y1: self.grid.height };
+        decode(&self.from.file)?.rows(self.from.rect, &self.grid, whole).map(Arc::from)
+    }
+}
+
+/// The logos among `items`, the pictures of sheet `sheet`'s title block in `d`, at `dpi`: each with the
+/// pixels the page made for the same file and place, or the work that makes them.
+pub(super) fn logos(s: &Session, d: &Drawing, sheet: u64, items: &[Item], dpi: f64) -> Vec<BlockLogo> {
+    let named: BTreeSet<u64> = items.iter().filter_map(|item| if let Item::Picture(picture) = item { Some(picture.source) } else { None }).collect();
+    let logo = |w: Wanted| {
+        let made = s.drawing_scenes.images.values().find(|made| made.from.same(&w.from));
+        let source = w.source;
+        let picture = |grid, rows, why| SheetPicture { source, view: 0, grid, rows, stale: false, why };
+        match (w.grid, made) {
+            (Err((grid, why)), _) => BlockLogo { picture: picture(grid, None, Some(why)), missing: None },
+            (Ok(_), Some(p)) => BlockLogo { picture: picture(p.grid, p.rows.as_ref().ok().cloned(), p.rows.as_ref().err().cloned()), missing: None },
+            (Ok(grid), None) => BlockLogo { picture: picture(grid, None, None), missing: Some(LogoPixels { from: w.from, grid }) },
+        }
+    };
+    wanted(d, sheet, Some(dpi)).into_iter().filter(|w| named.contains(&w.source)).map(logo).collect()
 }
 
 /// The images of the sheet shown that have a grid and no pixels made for what they show now.

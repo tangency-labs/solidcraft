@@ -1,0 +1,82 @@
+{
+  "en": {
+    "ui.drawing_text_symbols.spherical_radius": "Spherical radius",
+    "ui.drawing_text_symbols.spherical_diameter": "Spherical diameter",
+    "ui.drawing_text_symbols.square": "Square",
+    "ui.drawing_text_symbols.degrees": "Degrees",
+    "ui.drawing_text_symbols.plus_minus": "Plus or minus",
+    "ui.drawing_text_symbols.times": "Times (2×)",
+    "ui.drawing_text_symbols.through": "Through",
+    "ui.drawing_text_symbols.equally_spaced": "Equally spaced"
+  },
+  "ar": {
+    "ui.drawing_text_symbols.spherical_radius": "نصف قطر كروي",
+    "ui.drawing_text_symbols.spherical_diameter": "قطر كروي",
+    "ui.drawing_text_symbols.square": "مربع",
+    "ui.drawing_text_symbols.degrees": "درجات",
+    "ui.drawing_text_symbols.plus_minus": "زائد أو ناقص",
+    "ui.drawing_text_symbols.times": "مرات (2×)",
+    "ui.drawing_text_symbols.through": "نافذ",
+    "ui.drawing_text_symbols.equally_spaced": "متساوية التباعد"
+  },
+  "de": {
+    "ui.drawing_text_symbols.spherical_radius": "Kugelradius",
+    "ui.drawing_text_symbols.spherical_diameter": "Kugeldurchmesser",
+    "ui.drawing_text_symbols.square": "Quadrat",
+    "ui.drawing_text_symbols.degrees": "Grad",
+    "ui.drawing_text_symbols.plus_minus": "Plus oder minus",
+    "ui.drawing_text_symbols.times": "Mal (2×)",
+    "ui.drawing_text_symbols.through": "Durchgehend",
+    "ui.drawing_text_symbols.equally_spaced": "Gleichmäßig verteilt"
+  },
+  "he": {
+    "ui.drawing_text_symbols.spherical_radius": "רדיוס כדורי",
+    "ui.drawing_text_symbols.spherical_diameter": "קוטר כדורי",
+    "ui.drawing_text_symbols.square": "ריבוע",
+    "ui.drawing_text_symbols.degrees": "מעלות",
+    "ui.drawing_text_symbols.plus_minus": "פלוס או מינוס",
+    "ui.drawing_text_symbols.times": "פעמים (2×)",
+    "ui.drawing_text_symbols.through": "חודר",
+    "ui.drawing_text_symbols.equally_spaced": "במרווחים שווים"
+  },
+  "ja": {
+    "ui.drawing_text_symbols.spherical_radius": "球の半径",
+    "ui.drawing_text_symbols.spherical_diameter": "球の直径",
+    "ui.drawing_text_symbols.square": "正方形",
+    "ui.drawing_text_symbols.degrees": "度",
+    "ui.drawing_text_symbols.plus_minus": "プラスマイナス",
+    "ui.drawing_text_symbols.times": "個数 (2×)",
+    "ui.drawing_text_symbols.through": "貫通",
+    "ui.drawing_text_symbols.equally_spaced": "等間隔"
+  },
+  "ko": {
+    "ui.drawing_text_symbols.spherical_radius": "구 반지름",
+    "ui.drawing_text_symbols.spherical_diameter": "구 지름",
+    "ui.drawing_text_symbols.square": "정사각형",
+    "ui.drawing_text_symbols.degrees": "도",
+    "ui.drawing_text_symbols.plus_minus": "플러스 마이너스",
+    "ui.drawing_text_symbols.times": "개수 (2×)",
+    "ui.drawing_text_symbols.through": "관통",
+    "ui.drawing_text_symbols.equally_spaced": "등간격"
+  },
+  "vi": {
+    "ui.drawing_text_symbols.spherical_radius": "Bán kính cầu",
+    "ui.drawing_text_symbols.spherical_diameter": "Đường kính cầu",
+    "ui.drawing_text_symbols.square": "Hình vuông",
+    "ui.drawing_text_symbols.degrees": "Độ",
+    "ui.drawing_text_symbols.plus_minus": "Cộng hoặc trừ",
+    "ui.drawing_text_symbols.times": "Số lần (2×)",
+    "ui.drawing_text_symbols.through": "Xuyên suốt",
+    "ui.drawing_text_symbols.equally_spaced": "Cách đều"
+  },
+  "zh": {
+    "ui.drawing_text_symbols.spherical_radius": "球半径",
+    "ui.drawing_text_symbols.spherical_diameter": "球直径",
+    "ui.drawing_text_symbols.square": "正方形",
+    "ui.drawing_text_symbols.degrees": "度",
+    "ui.drawing_text_symbols.plus_minus": "正负",
+    "ui.drawing_text_symbols.times": "数量 (2×)",
+    "ui.drawing_text_symbols.through": "贯穿",
+    "ui.drawing_text_symbols.equally_spaced": "均布"
+  }
+}

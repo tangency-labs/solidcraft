@@ -14,7 +14,9 @@
 //!   style): lines and circular arcs become polylines with bulges, other curves keep their exact
 //!   form.
 //! - **Text** is its glyph outlines as closed polylines, as SVG and PDF draw it, so it stands where
-//!   the sheet shows it without the font.
+//!   the sheet shows it without the font. Words a person coloured, and the lines under or through
+//!   them, are in the nearest colour of DXF's own palette ([`nearest_index`]) in place of the
+//!   layer's: this version of DXF holds no other. The report counts the colours that aren't in it.
 //! - **Fills** are their boundary loops as closed polylines: DXF has no fill this writer uses.
 //! - **Pictures** (shaded views, images) can't be lines: they are left out and counted in the
 //!   report.
@@ -22,13 +24,15 @@
 //!   piece it draws at the most one piece can cost), not the fixed one of a DXF built from other
 //!   input. The 64 MiB output and 1,000,000-entity limits stay.
 
+use std::collections::BTreeMap;
+
 use cad_values::Seg2;
-use solidcraft_geom::paper::{Item, ObjectKind, Prepared};
+use solidcraft_geom::paper::{Item, ObjectKind, Prepared, Rgb};
 
 use super::{LineRole, dashed_role};
 use crate::dxf_out::{
     DxfEntityWeight as EntityWeight, DxfFile, DxfLayerId as LayerId, DxfLinetype, DxfPath, DxfPathStyle, DxfShape,
-    DxfStandardWeight as StandardWeight, path_shapes, write_scene_dxf_file,
+    DxfStandardWeight as StandardWeight, index_rgb, nearest_index, path_shapes, write_scene_dxf_file,
 };
 use crate::{IoError, Result};
 
@@ -37,6 +41,8 @@ use crate::{IoError, Result};
 pub struct DxfReport {
     /// Pictures left out: a DXF holds only lines.
     pub pictures_left_out: usize,
+    /// The colours a person gave words that DXF's palette doesn't hold, each written as its nearest.
+    pub colours_rounded: usize,
 }
 
 /// A sheet DXF's layers, in the order they are declared: (name, colour, linetype).
@@ -113,12 +119,19 @@ pub fn paper_dxf(scene: &Prepared, wide_mm: &dyn Fn(u64) -> f64) -> Result<(Stri
         declared[at] = Some(id);
         Ok(id)
     };
-    let push = |file: &mut DxfFile<DxfShape>, layer: LayerId, shapes: Vec<DxfShape>, weight: Option<EntityWeight>| -> Result<()> {
-        for shape in shapes {
-            file.push(layer, shape, weight)?;
-        }
-        Ok(())
-    };
+    let push =
+        |file: &mut DxfFile<DxfShape>, layer: LayerId, shapes: Vec<DxfShape>, weight: Option<EntityWeight>, colour: Option<u8>| -> Result<()> {
+            for shape in shapes {
+                match colour {
+                    Some(colour) => file.push_coloured(layer, shape, weight, colour)?,
+                    None => file.push(layer, shape, weight)?,
+                };
+            }
+            Ok(())
+        };
+    // Each colour a person gave words, with its index: found once however many words are in it.
+    let mut indices: BTreeMap<[u8; 3], u8> = BTreeMap::new();
+    let mut index_of = |ink: Option<Rgb>| ink.map(|Rgb(rgb)| *indices.entry(rgb).or_insert_with(|| nearest_index(rgb)));
     for group in scene.groups() {
         let wide = wide_mm(group.object);
         if !(wide.is_finite() && wide > 0.0) {
@@ -139,30 +152,38 @@ pub fn paper_dxf(scene: &Prepared, wide_mm: &dyn Fn(u64) -> f64) -> Result<(Stri
                     } else {
                         path_shapes(DxfPath::Open(path), DxfPathStyle::Polyline)?
                     };
-                    push(&mut file, on, shapes, weight(*width_mm))?;
+                    push(&mut file, on, shapes, weight(*width_mm), None)?;
                 }
                 Item::Fill { region } => {
                     let on = layer(&mut file, Layer::Fill, wide)?;
                     for lp in region.loops() {
                         pieces = pieces.saturating_add(lp.segs.len());
-                        push(&mut file, on, path_shapes(DxfPath::Closed(lp), DxfPathStyle::Polyline)?, None)?;
+                        push(&mut file, on, path_shapes(DxfPath::Closed(lp), DxfPathStyle::Polyline)?, None, None)?;
                     }
                 }
                 Item::Text(run) => {
                     let font = scene.font(run).ok_or_else(|| IoError::Invalid("a sheet DXF: a text run's font is missing".into()))?;
                     let on = layer(&mut file, Layer::Text, wide)?;
+                    let colour = index_of(run.ink);
                     for lp in run.outlines(font) {
                         if lp.segs.iter().all(|s| matches!(s, Seg2::Line { a, b } if a == b)) {
                             continue;
                         }
                         pieces = pieces.saturating_add(lp.segs.len());
-                        push(&mut file, on, path_shapes(DxfPath::Closed(&lp), DxfPathStyle::Polyline)?, None)?;
+                        push(&mut file, on, path_shapes(DxfPath::Closed(&lp), DxfPathStyle::Polyline)?, None, colour)?;
                     }
+                }
+                Item::Rule { a, b, width_mm, ink } => {
+                    pieces = pieces.saturating_add(1);
+                    let on = layer(&mut file, Layer::Text, wide)?;
+                    let shapes = path_shapes(DxfPath::Open(&[Seg2::Line { a: *a, b: *b }]), DxfPathStyle::Polyline)?;
+                    push(&mut file, on, shapes, weight(*width_mm), index_of(*ink))?;
                 }
                 Item::Picture(_) => report.pictures_left_out += 1,
             }
         }
     }
+    report.colours_rounded = indices.iter().filter(|(rgb, index)| index_rgb(**index) != Some(**rgb)).count();
     Ok((write_scene_dxf_file(&file, pieces)?, report))
 }
 

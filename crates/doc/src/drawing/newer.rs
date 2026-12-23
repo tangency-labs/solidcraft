@@ -7,12 +7,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 use solidcraft_geom::revision::{self, RevisionRow, Tag};
 
+use super::cell_content;
 use super::image::{self, ImageFile, SheetImage};
 use super::table::{Kind, SheetTable};
 use super::view::{View, ViewKind};
 use super::{
-    Anchor, Balloon, Dimension, Drawing, FillPaint, Note, Owner, PatternSnapshot, PlacedSymbol, RECORD_FIELDS, RevisionRecord, Sheet, SheetSketch,
-    SketchFill, Source, Symbol, damaged, ids,
+    Anchor, Balloon, Drawing, FillPaint, Note, Owner, PatternSnapshot, PlacedSymbol, RECORD_FIELDS, RevisionRecord, Sheet, SheetSketch, SketchFill,
+    Source, Symbol, damaged, ids,
 };
 use crate::blob::{self, Blob};
 use crate::format::{CheckNumbers as _, DRAWING, Newer};
@@ -44,8 +45,11 @@ struct Retained {
 }
 
 impl PartialEq for Retained {
+    /// The same record when it holds the same value. Its text, kept only when it reads as that value
+    /// ([`Retained::new`]), decides how it is written: a record an upgrade rewrote keeps none until
+    /// it is saved, then reads back with the saved text, and is still the same record.
     fn eq(&self, other: &Self) -> bool {
-        self.value == other.value && self.raw.as_deref().map(RawValue::get) == other.raw.as_deref().map(RawValue::get)
+        self.value == other.value
     }
 }
 
@@ -132,7 +136,11 @@ impl NewerDrawing {
     }
 
     pub(super) fn has_unread_profile(&self) -> bool {
-        self.fields.iter().any(|(field, _)| field == "drafting_profile")
+        self.has_unread("drafting_profile")
+    }
+
+    fn has_unread(&self, key: &str) -> bool {
+        self.fields.iter().any(|(field, _)| field == key)
     }
 
     /// What to tell the user.
@@ -155,14 +163,16 @@ impl NewerDrawing {
             }
         }
 
-        // Keep a future profile whole, including fields this version cannot interpret.
-        if let Some(profile) = top.get("drafting_profile")
-            && !profile.is_null()
-            && crate::drafting_profile::DraftingProfile::from_record(profile.clone()).is_err()
-            && let Some(profile) = top.remove("drafting_profile")
-        {
-            self.not_understood.push("drafting profile".into());
-            self.fields.push(("drafting_profile".into(), Retained::new(profile, raw.get("drafting_profile").copied())));
+        // Keep a future drawing-wide setting whole, including fields this version cannot interpret.
+        for &(key, what) in WHOLE_SETTINGS {
+            if let Some(setting) = top.get(key)
+                && !setting.is_null()
+                && !readable_setting(key, setting)
+                && let Some(setting) = top.remove(key)
+            {
+                self.not_understood.push(what.into());
+                self.fields.push((key.into(), Retained::new(setting, raw.get(key).copied())));
+            }
         }
 
         // Accept the older inline image representation too. Keep all image records in the form
@@ -182,7 +192,7 @@ impl NewerDrawing {
             };
             [Some(view.sheet), model]
         })?;
-        plan.read(value, "dimensions", "dimension", super::dimension::MAX_DIMENSIONS, |d: Dimension| [Some(d.view), None])?;
+        plan.read(value, "dimensions", "dimension", super::dimension::MAX_DIMENSIONS, |d: super::dimension::Readable| [Some(d.0.view), None])?;
         plan.read(value, "balloons", "balloon", super::balloon::MAX_BALLOONS, |b: Balloon| [Some(b.view), b.parts_list])?;
         plan.read(value, "notes", "note", super::note::MAX_NOTES, |note: Note| [owner(&note.anchor), None])?;
         plan.read(value, "tables", "table", super::table::MAX_TABLES, |table: SheetTable| {
@@ -228,6 +238,20 @@ impl NewerDrawing {
         plan.read(value, image::LOGOS, "title block logo", super::MAX_SHEETS * solidcraft_geom::title_block::MAX_CELLS, |logo: image::LogoCell| {
             [Some(logo.sheet), Some(logo.image)]
         })?;
+        plan.read(
+            value,
+            cell_content::FIELD,
+            "title block cell",
+            super::MAX_SHEETS * solidcraft_geom::title_block::MAX_CELLS,
+            |cell: cell_content::Readable| [Some(cell.0.sheet), None],
+        )?;
+        plan.read(
+            value,
+            cell_content::BREAKS,
+            "title block cell's line breaks",
+            super::MAX_SHEETS * solidcraft_geom::title_block::MAX_CELLS,
+            |cell: cell_content::SavedBreaks| [Some(cell.sheet), None],
+        )?;
         plan.read(value, "/revisions/rows", "revision row", revision::MAX_ROWS, |row: RevisionRow| [row.sheet, None])?;
         plan.read(value, "/revisions/issued", "issued revision", revision::MAX_ISSUED, |row: RevisionRow| [row.sheet, None])?;
         plan.read(value, "/revisions/tags", "revision tag", revision::MAX_ISSUED, |tag: Tag| {
@@ -291,8 +315,11 @@ impl NewerDrawing {
         if self.fields.iter().any(|(field, _)| field == "revisions") && !super::no_revisions(&drawing.revisions) {
             return Err(DocError::Invalid("the revision record was saved by a newer SolidCraft. Update SolidCraft to edit it".into()));
         }
-        if self.has_unread_profile() && drawing.drafting_profile.is_some() {
-            return Err(DocError::Invalid("the drafting profile was saved by a newer SolidCraft; update SolidCraft to edit it".into()));
+        let set = [drawing.drafting_profile.is_some(), drawing.centre_style.is_some(), drawing.auto_centres.is_some()];
+        for (&(key, what), set) in WHOLE_SETTINGS.iter().zip(set) {
+            if set && self.has_unread(key) {
+                return Err(DocError::Invalid(format!("the {what} was saved by a newer SolidCraft; update SolidCraft to edit it")));
+            }
         }
         for (&path, list) in &self.elements {
             let count = editable_count(drawing, path) + list.held.len();
@@ -364,6 +391,20 @@ impl NewerDrawing {
     }
 }
 
+/// The drawing-wide settings a newer build may extend, in `check_edits`' order: one this version
+/// can't read is kept whole, and an edit here must not replace it.
+const WHOLE_SETTINGS: &[(&str, &str)] =
+    &[("drafting_profile", "drafting profile"), ("centre_style", "centre style"), ("auto_centres", "automatic centre marks rule")];
+
+fn readable_setting(key: &str, setting: &Value) -> bool {
+    match key {
+        "drafting_profile" => crate::drafting_profile::DraftingProfile::from_record(setting.clone()).is_ok(),
+        "centre_style" => super::centre_mark::CentreStyle::deserialize(setting).is_ok(),
+        "auto_centres" => super::auto_marks::AutoCentres::deserialize(setting).is_ok(),
+        _ => true,
+    }
+}
+
 fn merge_fields<'a>(value: Value, fields: &mut BTreeMap<String, SavedValue<'a>>) {
     if let Value::Object(object) = value {
         for (key, value) in object {
@@ -398,6 +439,8 @@ fn editable_count(d: &Drawing, path: &str) -> usize {
         image::FILES => d.images.len(),
         image::PLACED => d.sheet_images.len(),
         image::LOGOS => d.logos().count(),
+        cell_content::FIELD => d.sheets.iter().map(|sheet| sheet.title_block_content.len()).sum(),
+        cell_content::BREAKS => d.sheets.iter().map(|sheet| sheet.title_block_breaks.len()).sum(),
         "/revisions/rows" => d.revisions.rows().len(),
         "/revisions/issued" => d.revisions.issued().len(),
         "/revisions/tags" => d.revisions.tags().len(),

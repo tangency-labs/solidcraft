@@ -378,7 +378,9 @@ pub(super) fn write(file: &DxfFile<DxfShape>, budget: Budget, profile: Option<&D
             Some(written) => file.layer_index(e.layer()).map(|index| written.get(index).and_then(Option::as_ref).map(|(name, ..)| name.as_ref())),
         };
         match layer {
-            Ok(Some(layer)) => Some(Ok(EntityView { layer, shape: e.geometry(), weight: e.weight(), source_text: e.source_text() })),
+            Ok(Some(layer)) => {
+                Some(Ok(EntityView { layer, shape: e.geometry(), weight: e.weight(), colour: e.colour(), source_text: e.source_text() }))
+            }
             Ok(None) => None,
             Err(error) => Some(Err(error)),
         }

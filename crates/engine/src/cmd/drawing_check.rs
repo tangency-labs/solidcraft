@@ -208,11 +208,12 @@ fn drawn_over(item: &Item, fonts: &[Font], area: &Aabb2) -> bool {
 /// Check Drawing holds automatic labels to the drawing space, too. Preserve the paper-edge rule
 /// for labels placed by hand and reuse the existing finding if a label is already off the paper.
 fn automatic_labels_outside_room(d: &Drawing, sheet: u64, objects: &[SheetObject], outside: &[Finding]) -> Result<Vec<Finding>> {
-    let room = Room::on(crate::drawing_view::sheet(d, sheet, CHECK)?, CHECK)?;
+    let room = Room::on(crate::drawing_view::paper(d, sheet, CHECK)?.as_ref(), CHECK)?;
     let off_paper: HashSet<_> =
         outside.iter().filter(|f| f.object.kind == CheckedKind::ViewLabel).filter_map(|f| ids::decode(&f.object.id)).collect();
     let mut findings = Vec::new();
-    for placed in objects.iter().filter(|object| object.kind == ObjectKind::ViewLabel) {
+    // A detail's outline shares the ViewLabel kind but has a boundary of its own.
+    for placed in objects.iter().filter(|object| object.kind == ObjectKind::ViewLabel && object.boundary_mm.is_none()) {
         if room.holds(&placed.bounds_mm) || off_paper.contains(&placed.object) {
             continue;
         }
@@ -237,7 +238,7 @@ pub(super) fn outside_sheet(d: &Drawing, sheet: u64, shown: &SheetScene, cmd: &s
     // else is held to the paper, whose box is display data, as the scene's boxes are: it decides
     // nothing in the model.
     let record = crate::drawing_view::sheet(d, sheet, cmd)?;
-    let room = Room::on(record, cmd)?;
+    let room = Room::on(d.resolved_sheet(record).map_err(|error| bad(cmd, error.to_string()))?.as_ref(), cmd)?;
     let size = record.sheet.size_mm().map_err(|e| bad(cmd, e.to_string()))?;
     let paper = Aabb2 { min: Vec2::ZERO, max: size }.inflated(EPS);
     let off = |bounds: Aabb2| !(paper.contains(bounds.min) && paper.contains(bounds.max));
@@ -410,19 +411,16 @@ fn fields_and_rows(s: &Session, d: &Drawing, sheets: &[u64]) -> Vec<Finding> {
     for (at, sheet) in d.sheets.iter().enumerate().filter(|(_, sheet)| sheets.contains(&sheet.id)) {
         title_block_text::shown_with(s, &mut tree, d, at, |cell, content, values| {
             let block = object(CheckedKind::TitleBlock, sheet.id);
-            match cell.replaced {
-                // Typed text over an empty value fills the cell: nothing is hidden.
-                Some(hidden) if !hidden.is_empty() => {
-                    let why = format!("its typed text \"{}\" hides its value \"{hidden}\"", cell.text);
-                    out.push(Finding { cell: Some(cell.name), ..finding(FindingKind::Overridden, sheet.id, block, why) });
-                }
-                Some(_) => {}
-                // Read only here: the sheet itself never needs them.
-                None => out.extend(values.empty_fields(content).into_iter().map(|field| {
-                    let why = format!("{field} has no value");
-                    Finding { cell: Some(cell.name.clone()), field: Some(field), ..finding(FindingKind::EmptyField, sheet.id, block.clone(), why) }
-                })),
+            // Typed text over an empty value fills the cell: nothing is hidden.
+            if let Some(hidden) = cell.replaced.filter(|hidden| !hidden.is_empty()) {
+                let why = format!("its typed text \"{}\" hides its value \"{hidden}\"", cell.text);
+                out.push(Finding { cell: Some(cell.name.clone()), ..finding(FindingKind::Overridden, sheet.id, block.clone(), why) });
             }
+            // Read only here: the sheet itself never needs them.
+            out.extend(values.empty_fields(content).into_iter().map(|field| {
+                let why = format!("{field} has no value");
+                Finding { cell: Some(cell.name.clone()), field: Some(field), ..finding(FindingKind::EmptyField, sheet.id, block.clone(), why) }
+            }));
         });
     }
     // A placement's texts read their sheet's fields as a note's do, and its prompts from its answers:

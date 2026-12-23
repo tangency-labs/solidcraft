@@ -649,7 +649,9 @@ fn a_meeting_top_edge_that_runs_straight_on_stays_in_its_chain() {
 /// chamfered at the distance `2 sqrt(2 / 3)` (the kernel's `pyramid_apex_of_four_equal_chamfers_
 /// is_a_facet`: radius `2 sqrt 2` across the 120 degree edges, `r / sqrt 3` along each face). The
 /// crossings `(+-2, 0, 8)`, `(0, +-2, 8)` lie in the plane `z = 8`, so the Facet builds; the
-/// solid left is `3776 / 3`. Four chamfers' mitre is not designed and is refused.
+/// solid left is `3776 / 3`. Four chamfers' mitre is not designed: asked for it (ops' default
+/// corner), the corner is the same facet (tangency-labs/solidcore#2345: four or more chamfers
+/// close in the patch through their crossings whichever type was asked, flat here).
 #[test]
 fn a_pyramid_apex_s_four_chamfers_take_the_facet() {
     all_fixes();
@@ -675,7 +677,67 @@ fn a_pyramid_apex_s_four_chamfers_take_the_facet() {
     assert!((v - want).abs() <= 1e-9 * want, "{v} vs {want}");
     let b = pyramid();
     let (order, e) = pick(&b);
-    assert!(chamfer(&b, &order, &e, d, ChamferCorner::Mitre).is_err());
+    chamfer(&b, &order, &e, d, ChamferCorner::Mitre).unwrap();
+    let v = b.volume(1e-10).unwrap();
+    assert!(
+        (v - want).abs() <= 1e-9 * want,
+        "mitre asked: {v} vs {want}"
+    );
+    assert_eq!(
+        b.counts().unwrap()[0],
+        10,
+        "five faces, four chamfers and the facet"
+    );
+}
+
+/// brep-bench `chamfer/octahedron-all-edges` (MIT OR Apache-2.0): the octahedron
+/// `|x| + |y| + |z| <= 10` (the square through its waist lofted to each of its other corners,
+/// the two pyramids united), its twelve edges chamfered `sqrt 6` back along both faces at once,
+/// as ops chamfers with no corner type asked (the Mitre). The chamfer of the edge from
+/// (10, 0, 0) to (0, 10, 0) is the plane `x + y = 8`: across the face `x + y + z = 10` the
+/// line `z = 2` is `sqrt 6` from the edge (the face's in-plane normal to the edge,
+/// (-1, -1, 2) / sqrt 6, from the edge's middle (5, 5, 0) reaches (4, 4, 2)). The four
+/// chamfers at a corner cross the four faces there at (6, +-2, +-2), in the plane `x = 6`, so
+/// the corner is the facet, a square of side 4. The solid is the octahedron cut by
+/// `|x| + |y| <= 8` (and the other two pairs) and `|x| <= 6` (and y, z): in each octant the
+/// three wedges past the chamfers, `3 int_8^10 s (10 - s) ds = 3 (52 / 3) = 52`, overlap
+/// pairwise in `k^3 = 8` (`k = 2`, three pairs), and each of the six corners loses
+/// `(4 / 3) k^3` more past its facet (the brep-bench case's own derivation). So
+/// `V = 4000 / 3 - 8 (3 * 52 / 3 - 8) - 6 (4 / 3) 8 = 4000 / 3 - 352 - 64 = 2752 / 3`, as the
+/// bench derives. Area: eight triangles of side `4 sqrt 2`, twelve rectangles `4 sqrt 2` by 4,
+/// six squares of side 4: `64 sqrt 3 + 192 sqrt 2 + 96`. 26 faces.
+#[test]
+fn an_octahedron_s_twelve_chamfers_close_each_corner_of_four_with_a_square() {
+    all_fixes();
+    let a = 10.0_f64;
+    let waist = [[a, 0.0, 0.0], [0.0, a, 0.0], [-a, 0.0, 0.0], [0.0, -a, 0.0]];
+    let section: Vec<Curve> = (0..4)
+        .map(|i| Curve::Line {
+            start: waist[i],
+            end: waist[(i + 1) % 4],
+        })
+        .collect();
+    let upper = loft_to_point(&section, [0.0, 0.0, a]).unwrap();
+    let lower = loft_to_point(&section, [0.0, 0.0, -a]).unwrap();
+    let octahedron =
+        solidcore_ops::boolean::boolean(upper, lower, solidcore_ops::boolean::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+    let (record, _) = octahedron.to_record().unwrap();
+    let (b, order) = Body::from_record(&record, true).unwrap();
+    let e: Vec<usize> = (0..order.edges.len()).collect();
+    assert_eq!(e.len(), 12);
+    chamfer(&b, &order, &e, 6.0_f64.sqrt(), ChamferCorner::Mitre).unwrap();
+    let v = b.volume(1e-10).unwrap();
+    let want = 2752.0 / 3.0;
+    assert!((v - want).abs() <= 1e-9 * want, "{v} vs {want}");
+    let area = b.area(1e-10).unwrap();
+    let want_area = 64.0 * 3.0_f64.sqrt() + 192.0 * 2.0_f64.sqrt() + 96.0;
+    assert!(
+        (area - want_area).abs() <= 1e-9 * want_area,
+        "{area} vs {want_area}"
+    );
+    assert_eq!(b.counts().unwrap()[0], 26);
 }
 
 /// The blend corner's chamfer event is the only chamfer corner: with no fix turned on, the box
@@ -1730,4 +1792,128 @@ fn chamfers_of_a_notch_through_a_rounded_straight_rim_take_the_closed_form() {
         let (removed, _) = chamfer_notch(&b, &picks);
         assert!((removed - want).abs() <= 1e-7, "{removed} vs {want}");
     }
+}
+
+/// Part of tangency-labs/solidcraft#33620: picking an existing round's end arc explicitly (either
+/// alongside the adjoining upright edge or on its own) builds the spherical corner ball via the
+/// open degenerate-pole handling in `fillet_geom/p6.rs`, while picking only the upright edge keeps
+/// the clean mitre so downstream chamfers and shells continue to build.
+#[test]
+fn issue_33620_explicit_end_arc_builds_corner_ball_while_upright_alone_keeps_mitre() {
+    use solidcore_ops::offset::shell;
+    use std::f64::consts::{FRAC_PI_4, PI};
+
+    all_fixes();
+
+    let r = 2.0_f64;
+    let arc_mid = [
+        20.0,
+        r - r * std::f64::consts::FRAC_1_SQRT_2,
+        20.0 - r + r * std::f64::consts::FRAC_1_SQRT_2,
+    ];
+    let make_first_round = || {
+        let bx = make_box([0.0, 0.0, 0.0], [20.0, 20.0, 20.0]).unwrap();
+        let e1 = edge_at(&bx, [10.0, 0.0, 20.0]);
+        blend(&bx, Blend::Round, &[e1], &[r], &[], Corners::Filled).unwrap();
+        bx
+    };
+
+    // 1. Explicit upright + end arc: builds the corner ball (7965.2861 mm³, 10 faces).
+    let bx_both = make_first_round();
+    let e_up = edge_at(&bx_both, [20.0, 0.0, 10.0]);
+    let e_arc = edge_at(&bx_both, arc_mid);
+    blend(
+        &bx_both,
+        Blend::Round,
+        &[e_up, e_arc],
+        &[r, r],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let rep = bx_both.check(CheckLevel::All).unwrap();
+    assert!(rep.is_valid(), "upright+arc invalid:\n{}", rep.text);
+    assert_eq!(bx_both.counts().unwrap()[0], 10);
+    let want_both = 8000.0 - (1.0 - FRAC_PI_4) * r * r * 36.0 - (1.0 - PI / 6.0) * r * r * r;
+    let got_both = common::volume(&bx_both);
+    assert!(
+        (got_both - want_both).abs() < 1e-6,
+        "upright+arc: got={got_both:.9} want={want_both:.9}"
+    );
+
+    // 2. Explicit end arc alone: builds the spherical ball on the arc (7980.7375 mm³).
+    let bx_arc = make_first_round();
+    let e_arc_only = edge_at(&bx_arc, arc_mid);
+    blend(
+        &bx_arc,
+        Blend::Round,
+        &[e_arc_only],
+        &[r],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let rep = bx_arc.check(CheckLevel::All).unwrap();
+    assert!(rep.is_valid(), "arc alone invalid:\n{}", rep.text);
+    let want_arc = 8000.0 - (1.0 - FRAC_PI_4) * r * r * 18.0 - (1.0 - PI / 6.0) * r * r * r;
+    let got_arc = common::volume(&bx_arc);
+    assert!(
+        (got_arc - want_arc).abs() < 1e-6,
+        "arc alone: got={got_arc:.9} want={want_arc:.9}"
+    );
+
+    // 3. Upright alone keeps the clean mitre (7966.4307 mm³, 8 faces), and both a subsequent
+    //    2 mm chamfer on the top right edge and a 1 mm open-bottom shell build cleanly.
+    let make_mitre = || {
+        let bx = make_first_round();
+        let e_up = edge_at(&bx, [20.0, 0.0, 10.0]);
+        blend(&bx, Blend::Round, &[e_up], &[r], &[], Corners::Filled).unwrap();
+        bx
+    };
+    let bx_mitre = make_mitre();
+    let rep = bx_mitre.check(CheckLevel::All).unwrap();
+    assert!(rep.is_valid(), "mitre invalid:\n{}", rep.text);
+    assert_eq!(bx_mitre.counts().unwrap()[0], 8);
+    let want_mitre = want_both + (2.0 / 3.0 - PI / 6.0) * r * r * r;
+    let got_mitre = common::volume(&bx_mitre);
+    assert!(
+        (got_mitre - want_mitre).abs() < 1e-6,
+        "mitre: got={got_mitre:.9} want={want_mitre:.9}"
+    );
+
+    // Downstream 2 mm chamfer on the top right edge.
+    let e_top_right = edge_at(&bx_mitre, [20.0, 10.0, 20.0]);
+    blend(
+        &bx_mitre,
+        Blend::Chamfer,
+        &[e_top_right],
+        &[r],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let rep = bx_mitre.check(CheckLevel::All).unwrap();
+    assert!(rep.is_valid(), "mitre + chamfer invalid:\n{}", rep.text);
+
+    // Downstream 1 mm shell open at the bottom face (z = 0).
+    let bx_shell = make_mitre();
+    let (rec, order) = bx_shell.to_record().unwrap();
+    let bottom_face = rec
+        .faces
+        .iter()
+        .enumerate()
+        .find(|(_, f)| match f.parameters() {
+            solidcore_record::brep::Surface::Plane {
+                origin,
+                u_axis,
+                v_axis,
+            } => origin[2].abs() < 1e-6 && u_axis[2].abs() < 1e-6 && v_axis[2].abs() < 1e-6,
+            _ => false,
+        })
+        .expect("bottom face")
+        .0;
+    shell(&bx_shell, &order, &[bottom_face], -1.0).unwrap();
+    let rep = bx_shell.check(CheckLevel::All).unwrap();
+    assert!(rep.is_valid(), "mitre + shell invalid:\n{}", rep.text);
+    assert_eq!(bx_shell.solid_count().unwrap(), 1);
 }
