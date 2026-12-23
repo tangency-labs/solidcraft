@@ -1657,10 +1657,10 @@ fn projected_wires(
                 .collect(),
             TurnsTold::OnTheFit | TurnsTold::None => {
                 let mut curves = uncut(crate::kernel::project_onto_face(&target.body, at, &ss.plane, segs, toward)?, &smooth);
-                if let (TurnsTold::OnTheFit, Some(dir)) = (turns, toward.normalized()) {
+                if turns == TurnsTold::OnTheFit {
                     for ((curve, interval), folds) in &mut curves {
                         // Turns that could not all be found left the curve whole.
-                        *folds = crate::kernel::projection_folds(curve, *interval, dir).unwrap_or_default();
+                        *folds = crate::kernel::projection_folds(curve, *interval, toward).unwrap_or_default();
                     }
                 }
                 curves
