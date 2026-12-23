@@ -8066,6 +8066,27 @@ fn a_ball_join_that_comes_out_without_a_volume_is_done_the_other_way() {
     assert!((got - want).abs() < 1e-6 * want, "{got} expected {want}");
 }
 
+/// The joins of #38360: balls of one size and centre, turned against each other, each with a
+/// wedge cut out through the poles, the wedges with nothing in common, so together they are the
+/// whole ball, 4/3 pi r^3. The joined body passed every check and held almost nothing (1e-8 mm3);
+/// a join can't hold less than its largest piece, so such an answer is made the other way.
+#[test]
+fn joined_ball_pieces_hold_the_whole_ball() {
+    for (case, script, r) in [
+        ("two pieces", include_str!("../../../../examples/regressions/ball_pieces_join_1.json"), 120.0_f64),
+        ("two pieces turned otherwise", include_str!("../../../../examples/regressions/ball_pieces_join_2.json"), 120.0),
+        ("three pieces", include_str!("../../../../examples/regressions/ball_pieces_join_3.json"), 6.0),
+    ] {
+        let s = replay(script);
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "{case}");
+        assert!(state.bodies[0].body.validity().is_empty(), "{case}: {:?}", state.bodies[0].body.validity());
+        let want = 4.0 / 3.0 * std::f64::consts::PI * (r * r * r);
+        let got = volume(&s, "A");
+        assert!((got - want).abs() < 1e-6 * want, "{case}: {got} expected {want}");
+    }
+}
+
 /// Opens the STEP text `file`, cuts the cylinder of radius `r` along `y` through (`x`, 5) and returns
 /// the volume of the one body left, and whether it is valid.
 fn imported_wall_drilled(name: &str, file: &str, x: f64, r: f64) -> (f64, bool) {
