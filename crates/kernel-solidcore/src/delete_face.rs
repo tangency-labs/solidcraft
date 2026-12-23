@@ -1672,6 +1672,11 @@ fn cone_run(body: &Body, faces: &[usize], past_floor: bool) -> Result<ConeRun> {
     if added > plug_volume + slack {
         return plug_way(body, &tool);
     }
+    // On a large part the slack for measuring the part twice can hide a small tip's overlap: what
+    // the two share is measured on its own then. Where that fails, the union's answer stands.
+    if 1e-9 * before > 1e-6 * plug_volume && matches!(plug_way(body, &tool)?, ConeRun::Blocked) {
+        return Ok(ConeRun::Blocked);
+    }
     // The tool's cone lies on the chamfer's, the plug's end on the face the wall ended on.
     let own_faces = |tool: &Body, result: Body| -> Result<Option<Body>> {
         let tool_rec = crate::native::brep_record(tool)?;
@@ -4282,6 +4287,31 @@ mod tests {
         sound(&pointed);
         let b = pointed.exact_bounds().unwrap();
         assert!((b.max.z - 19.0).abs() < 1e-6, "{:?}", b.max);
+    }
+
+    /// A small tip on a larger part: a pin of radius 2 chamfered by 1 has a tip 1 high, and a roof
+    /// 0.975 over its top is reached by its last 0.025 only, pi 0.025³ / 3 mm³, less than the
+    /// slack the part's own volume gives the union's check. It is refused all the same, and under
+    /// a roof 1.025 over the top the pin gets its tip.
+    #[test]
+    fn a_small_tip_just_reaching_the_roof_of_a_larger_part_is_refused() {
+        let under_roof = |gap: f64| {
+            let plate = box_solid(Vec3::ZERO, Vec3::new(60.0, 50.0, 5.0)).unwrap();
+            let pin = cylinder(Vec3::new(30.0, 25.0, 5.0), Vec3::Z, 2.0, 10.0).unwrap();
+            let pinned = boolean(&plate, &pin, BoolOp::Union).unwrap().unwrap();
+            let chamfered = chamfer(&pinned, &[Vec3::new(32.0, 25.0, 15.0)], 1.0).unwrap();
+            let wall = box_solid(Vec3::new(0.0, 0.0, 5.0), Vec3::new(5.0, 50.0, 18.0 + gap)).unwrap();
+            let roof = box_solid(Vec3::new(0.0, 0.0, 15.0 + gap), Vec3::new(60.0, 50.0, 18.0 + gap)).unwrap();
+            let part = boolean(&boolean(&chamfered, &wall, BoolOp::Union).unwrap().unwrap(), &roof, BoolOp::Union).unwrap().unwrap();
+            let top = faces_where(&part, |p| (p.z - 15.0).abs() < 1e-6);
+            assert_eq!(top.len(), 1, "{top:?}");
+            let added = delete_faces(&part, &top).map(|b| b.volume_at(1e-3).unwrap() - part.volume_at(1e-3).unwrap());
+            added.map_err(|e| e.to_string())
+        };
+        let refused = under_roof(0.975).unwrap_err();
+        assert!(refused.ends_with(super::CONE_OVERLAP), "{refused}");
+        let added = under_roof(1.025).unwrap();
+        assert!((added - std::f64::consts::PI / 3.0).abs() < 1e-3, "{added}");
     }
 
     /// The plug's union fails on a chamfered pin. Under a roof 3 over its top the neighbours'
