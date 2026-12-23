@@ -689,7 +689,13 @@ mod imp {
                 })
                 .collect();
             let nearest = ds.iter().map(|(_, d, _)| *d).fold(f64::INFINITY, f64::min);
-            matched.extend(ds.iter().filter(|(_, d, reach)| *d <= *reach && *d <= nearest + tol).map(|(i, ..)| (*i, s.piece)));
+            // A point on its edge but for rounding is on another line edge only where it is as near
+            // that one (SMLib split the line there): one farther off belongs to a neighbour, however
+            // close (a box 0.1 µm thin). The edges' own tolerances are wider than such a wall.
+            let rounding = ((size + s.at.len()) * 1e-12).min(tol);
+            let line = |i: usize| r.edges.get(i).is_some_and(|e| matches!(e.parameters(), RecordCurve::Line { .. }));
+            let tie = |i: usize| if nearest <= rounding && line(i) { rounding } else { tol };
+            matched.extend(ds.iter().filter(|(i, d, reach)| *d <= *reach && *d <= nearest + tie(*i)).map(|(i, ..)| (*i, s.piece)));
         }
         let faces_on = |e: usize| r.edges.get(e).into_iter().flat_map(|e| e.uses.iter().map(|u| u.face as usize));
         let touched: BTreeSet<usize> = matched.iter().flat_map(|(e, _)| faces_on(*e)).collect();
