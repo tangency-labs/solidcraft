@@ -1226,11 +1226,14 @@ What the port does today:
   `touch_on_a_side`), the section is taken instead with the cone moved along its axis by
   `lens / tan(a)` (`section_touching_a_rim`, `surface/cone/p3.rs`): on the plane exactly,
   `lens` inside the wall, its vertex the touch both edges read, the foot of the axis on
-  the plane at the rim, where the branch is split in two, so each edge meets it at a
-  piece's end. Where the wall's sweep ends within the contact tolerance of the touch, the
-  branch stays whole and ends there. A plane face that runs on past the rim keeps the exact section in one
-  piece: a vertex there, at an exact tangency with the face's own curve, is one the face
-  narrows to (a chamfer between walls tangent to a round shoulder).
+  the plane at the rim. The branch is trimmed to the plane's domain whole, and a piece that
+  runs through the touch is split there, so each edge meets it at a piece's end. Where the
+  wall's sweep ends within the contact tolerance of the touch, the piece stays whole and
+  ends there; where the plane's patch lies beyond the side, so the branch only grazes it
+  from outside, the section is that one point, a touch (#33610). A plane face that runs on
+  past the rim keeps the exact section in one piece: a vertex there, at an exact tangency
+  with the face's own curve, is one the face narrows to (a chamfer between walls tangent to
+  a round shoulder).
   A plane that leans a hair off a cylinder's axis direction, past the parallel test's angle
   (3.6e-8 rad), is read as a cone's generator is: where a face's wall and the plane meet and
   both ends of the wall's generator under the normal lie within the zone tolerance of the

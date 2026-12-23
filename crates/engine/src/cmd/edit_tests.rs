@@ -1112,6 +1112,50 @@ fn automatic_folder_names_skip_names_in_use() {
     assert_eq!(name.as_deref(), Some("Folder4"));
 }
 
+/// #33072. The window can evaluate a timeline move on a copy before running it
+/// on the session. A large history can evict the rebuilt states between runs.
+#[test]
+fn timeline_moves_reuse_the_results_evaluated_ahead() {
+    for cmd in ["timeline.move_many", "timeline.reorder_many", "timeline.reorder"] {
+        let mut s = Session::default();
+        for (i, name) in ["First", "Second", "Third", "Fourth"].into_iter().enumerate() {
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length":10,"width":10,"height":10,"corner":[i * 20,0,0],"operation":"new_body","name":name,"body_name":format!("{name}Body")}),
+            );
+        }
+        let args = match cmd {
+            "timeline.move_many" => {
+                let folder = run(&mut s, "timeline.group", json!({"name":"Parts","features":["First","Second","Third","Fourth"]}));
+                json!({"features":["First","Second"],"group":folder["group"],"position":4,"active":true})
+            }
+            "timeline.reorder_many" => json!({"features":["First","Second"],"position":4}),
+            _ => json!({"feature":"Third","position":0}),
+        };
+        let before = (*s.doc).clone();
+        *s.model.cache.lock().unwrap() = solidcraft_doc::EvalCache::with_budget(1);
+        let ahead = s.ahead();
+        let kept = ahead.kept();
+        let predicted = ahead.replies(&[(cmd.to_string(), args.clone())]);
+        assert!(predicted.iter().all(Result::is_ok), "{cmd}: {predicted:?}");
+        assert!(!kept.is_empty(), "{cmd} kept nothing from the move");
+        // Evict the shared cache so this replay can only use the retained results.
+        *s.model.cache.lock().unwrap() = solidcraft_doc::EvalCache::with_budget(1);
+        let builds = s.model.recomputed;
+        s.model.keep(Some(kept.clone()));
+        let actual = run(&mut s, cmd, args);
+        assert_eq!(&actual, predicted[0].as_ref().unwrap(), "{cmd}");
+        assert_eq!(s.model.recomputed, builds, "{cmd} built the move again");
+        assert!(s.model.kept().is_some_and(|k| std::sync::Arc::ptr_eq(&k, &kept)), "{cmd} lost the remaining batch's results");
+        s.model.keep(None);
+        assert_eq!(s.doc.features[0].name, "Third", "{cmd}");
+        assert_eq!(s.model.state().bodies.len(), 4);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(*s.doc, before, "{cmd}");
+    }
+}
+
 #[test]
 fn timeline_move_many_is_atomic_and_one_undo_step() {
     let mut s = Session::default();
@@ -1325,6 +1369,156 @@ fn timeline_folders_can_nest_and_reject_cycles() {
     assert_eq!(reopened.timeline_groups, s.doc.timeline_groups);
     run(&mut s, "timeline.ungroup", json!({"group": root}));
     assert_eq!(s.doc.timeline_groups.iter().find(|group| group.id == child).unwrap().parent, None, "deleting a folder promotes its children");
+}
+
+/// Boxes named `names` along x, each apart from the others.
+fn boxes(names: &[&str]) -> Session {
+    let mut s = Session::default();
+    for (i, name) in names.iter().enumerate() {
+        let corner = [20 * i, 0, 0];
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": corner, "operation": "new_body", "name": name}));
+    }
+    s
+}
+
+/// The names of the features the folder `id` itself holds.
+fn folder_names(s: &Session, id: ObjectId) -> Vec<String> {
+    let folder = s.doc.timeline_groups.iter().find(|folder| folder.id == id).unwrap();
+    folder.features.iter().map(|feature| s.doc.feature(*feature).unwrap().name.clone()).collect()
+}
+
+/// #36205: features taken out of the middle of a folder go right after it, as `timeline.move_many`
+/// with `after` puts them, instead of being refused because the folder would be in two pieces.
+#[test]
+fn features_moved_out_of_the_middle_of_a_folder_go_right_after_it() {
+    let mut s = boxes(&["A", "B", "C", "D", "E", "F", "G", "H", "I", "Outside"]);
+    run(&mut s, "timeline.suppress", json!({"feature": "I", "suppressed": true}));
+    let folder = new_folder(&mut s, json!({"name": "X", "features": ["A", "B", "C", "D", "E", "F", "G", "H", "I"]}));
+    let before = s.doc.clone();
+    let undo = s.undo.len();
+    for (block, order, kept) in [
+        (vec!["D", "E", "F", "G", "H"], "A B C I D E F G H Outside", "A B C I"),
+        (vec!["D"], "A B C E F G H I D Outside", "A B C E F G H I"),
+        (vec!["H"], "A B C D E F G I H Outside", "A B C D E F G I"),
+        // B is in the way and I is not; both keep their order after the folder.
+        (vec!["I", "B"], "A C D E F G H B I Outside", "A C D E F G H"),
+        // A already stands ahead of what the folder keeps, so it stays there.
+        (vec!["A", "D"], "A B C E F G H I D Outside", "B C E F G H I"),
+    ] {
+        let reply = run(&mut s, "timeline.move_to_group", json!({"features": block, "group": null}));
+        assert_eq!(reply["features"].as_array().map(Vec::len), Some(block.len()), "{reply}");
+        assert_eq!(feature_names(&s).join(" "), order, "{block:?}");
+        assert_eq!(folder_names(&s, folder).join(" "), kept, "{block:?}");
+        assert!(s.doc.find_feature("I").unwrap().suppressed, "{block:?}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{block:?}");
+        assert_eq!(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().timeline_groups, s.doc.timeline_groups);
+        let moved = s.doc.clone();
+        assert_eq!(s.undo.len(), undo + 1, "{block:?}: one undo step");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc, before, "{block:?}: one undo restores order and folder");
+        if !block.contains(&"I") && !block.contains(&"A") {
+            run(&mut s, "timeline.move_many", json!({"features": block, "group": null, "after": "I"}));
+            assert_eq!(s.doc, moved, "{block:?}: the same design as timeline.move_many");
+            run(&mut s, "edit.undo", json!({}));
+        }
+    }
+}
+
+/// #36205: the move is refused, naming the feature in the way, when one the folder keeps needs a
+/// feature that would now come after it. The design and the undo steps stay as they were.
+#[test]
+fn features_a_later_folder_feature_needs_do_not_move_out_of_the_folder() {
+    let mut s = boxes(&["Plate"]);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10, "name": "Outline"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [2, 2], "p1": [8, 8]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 5, "operation": "join", "name": "Boss"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 5]], "radius": 1, "name": "Round"}));
+    let folder = new_folder(&mut s, json!({"name": "X", "features": ["Plate", "Outline", "Boss", "Round"]}));
+    new_folder(&mut s, json!({"name": "Around", "groups": [folder]}));
+    // At the end, and with everything after Plate rolled back.
+    for marker in [json!("end"), json!(1)] {
+        run(&mut s, "timeline.roll_to", json!({"position": marker}));
+        let before = s.doc.clone();
+        let undo = s.undo.len();
+        let error = s.execute("timeline.move_to_group", &json!({"features": ["Outline"], "group": null})).unwrap_err().to_string();
+        assert!(error.contains("after timeline folder `Around`") && error.contains("Boss"), "marker {marker}: {error}");
+        assert_eq!((&s.doc, s.undo.len()), (&before, undo), "marker {marker}: a refused move changes nothing");
+    }
+}
+
+/// #36205: out of a nested folder, features go after the outermost one; a nested folder taken out
+/// of the middle goes there whole. Joints leave a folder only when the call names them.
+#[test]
+fn moving_out_of_the_middle_of_nested_folders_keeps_every_folder_and_joint() {
+    let mut s = boxes(&["A", "B", "C", "D", "E", "F", "G", "H"]);
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    let joint = run(&mut s, "joint.as_built", json!({"type": "revolute", "a": 0, "b": "Part", "name": "Hinge"}))["joint"].as_u64().unwrap();
+    let inner = new_folder(&mut s, json!({"name": "Inner", "features": ["B", "C", "D"], "joints": [joint]}));
+    let outer = new_folder(&mut s, json!({"name": "Outer", "features": ["A", "E"], "groups": [inner]}));
+    let other = new_folder(&mut s, json!({"name": "Other", "features": ["F", "G", "H"]}));
+    let before = s.doc.clone();
+    let undo = s.undo.len();
+    for (params, order, inside, parent, joints) in [
+        (json!({"features": ["C"]}), "A B D E C F G H", "B D", Some(outer), vec![joint]),
+        (json!({"features": ["C"], "joints": [joint]}), "A B D E C F G H", "B D", Some(outer), vec![]),
+        (json!({"groups": [inner]}), "A E B C D F G H", "B C D", None, vec![joint]),
+        (json!({"groups": [inner], "features": ["C"]}), "A E B D C F G H", "B D", None, vec![joint]),
+        // Out of two folders at once: each feature goes after its own.
+        (json!({"features": ["C", "G"]}), "A B D E C F H G", "B D", Some(outer), vec![joint]),
+    ] {
+        run(&mut s, "timeline.move_to_group", params.clone());
+        assert_eq!(feature_names(&s).join(" "), order, "{params}");
+        assert_eq!(folder_names(&s, inner).join(" "), inside, "{params}");
+        assert_eq!(folder_names(&s, outer).join(" "), "A E", "{params}");
+        assert!(folder_names(&s, other).join(" ").starts_with("F"), "{params}");
+        let folder = s.doc.timeline_groups.iter().find(|folder| folder.id == inner).unwrap();
+        assert_eq!((folder.parent, &folder.joints), (parent, &joints), "{params}");
+        assert!(solidcraft_doc::Document::from_json(&s.doc.to_json()).is_ok(), "{params}");
+        assert_eq!(s.undo.len(), undo + 1, "{params}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc, before, "{params}");
+    }
+}
+
+/// #36205: a move out of the middle of a folder never switches a feature on or off. When the
+/// history marker is where an active feature would end up behind it, the move is refused, saying
+/// what to do, and changes nothing.
+#[test]
+fn moving_out_of_the_middle_of_a_folder_never_moves_a_feature_across_the_history_marker() {
+    let active = |s: &Session| {
+        let mut names = feature_names(s);
+        names.truncate(s.doc.marker.unwrap_or(names.len()));
+        names.sort();
+        names
+    };
+    for (marker, refused) in [
+        (0, None),
+        (1, None),
+        (2, Some("moving `B` out of timeline folder `X` would put it after the history marker, which rolls it back")),
+        (3, Some("moving `B` and `C` out of timeline folder `X` would put them after the history marker, which rolls them back")),
+        (4, Some("moving `B` and `C` out of timeline folder `X` would put them after the history marker, which rolls them back")),
+        (5, None),
+        (6, None),
+    ] {
+        let mut s = boxes(&["A", "B", "C", "D", "E", "Outside"]);
+        new_folder(&mut s, json!({"name": "X", "features": ["A", "B", "C", "D", "E"]}));
+        run(&mut s, "timeline.roll_to", json!({"position": marker}));
+        let (before, was_active, undo) = (s.doc.clone(), active(&s), s.undo.len());
+        let result = s.execute("timeline.move_to_group", &json!({"features": ["B", "C"], "group": null}));
+        if let Some(why) = refused {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(why) && error.contains("move the history marker past the folder first"), "marker {marker}: {error}");
+            assert_eq!((&s.doc, s.undo.len()), (&before, undo), "marker {marker}: a refused move changes nothing");
+            continue;
+        }
+        assert!(result.is_ok(), "marker {marker}: {result:?}");
+        assert_eq!(feature_names(&s).join(" "), "A D E B C Outside", "marker {marker}");
+        assert_eq!(active(&s), was_active, "marker {marker}: every feature stays on or off");
+        assert_eq!(s.model.state().bodies.len(), was_active.len(), "marker {marker}: the active boxes are built");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc, before, "marker {marker}: one undo restores the order");
+    }
 }
 
 /// Four separate boxes, `First`…`Fourth`, for the timeline folder tests.
@@ -3631,6 +3825,93 @@ fn sketch_entities_name_their_sketch() {
     assert_eq!(it["entity"], "midpoint", "{it}");
     assert!(close3(&it["position"], [7.0, 7.0, 0.0]), "{it}");
     assert_eq!(it["sketch"], json!(s.active_sketch.unwrap()), "{it}");
+}
+
+/// A sketch point selected with its `sketch` is that sketch's point, not one of the same id in
+/// another sketch. In the sketch being edited, a point it has named with it is its own point, as
+/// before; a point it hasn't keeps the sketch named and is never taken from another sketch.
+#[test]
+fn a_sketch_point_selected_with_its_sketch_is_that_sketchs_point() {
+    let mut s = Session::default();
+    let (first, second) = crate::measure_centre_tests::two_sketches_sharing_a_point_id(&mut s);
+    let point = |sketch: u64, id: &str| json!({"items": [{"type": "sketch_point", "sketch": sketch, "id": id}]});
+
+    run(&mut s, "select.set", point(first, "corner5"));
+    let it = run(&mut s, "selection.get", json!({}))["items"][0].clone();
+    let named = format!("{first}:corner5");
+    assert_eq!((&it["id"], &it["sketch"]), (&json!(named), &json!(first)), "{it}");
+    assert!(close3(&it["position"], [30.0, 40.0, 0.0]), "the first sketch's corner5, not the second's: {it}");
+    // What it returns goes back in as it is.
+    run(&mut s, "select.set", json!({"items": [it.clone()]}));
+    assert_eq!(run(&mut s, "selection.get", json!({}))["items"][0], it);
+
+    run(&mut s, "sketch.edit", json!({"sketch": first}));
+    run(&mut s, "select.set", point(first, "corner5"));
+    assert_eq!(s.selection, [Sel::SketchPoint { id: "corner5".into() }]);
+    run(&mut s, "select.set", point(first, "corner9"));
+    assert_eq!(s.selection, [Sel::SketchPoint { id: format!("{first}:corner9") }], "not the second sketch's corner9");
+    // The second sketch has no corner1: Delete refuses it and the first's stays.
+    let has = |s: &Session, id: &str| s.doc.sketch(first).is_ok_and(|sk| sk.point_index(id).is_some());
+    let err = s.execute("selection.delete", &point(second, "corner1")).unwrap_err().to_string();
+    assert!(err.contains("unknown sketch entity") && has(&s, "corner1"), "{err}");
+    run(&mut s, "selection.delete", point(first, "corner1"));
+    assert!(!has(&s, "corner1"));
+}
+
+/// A point selected with its `sketch` while editing that sketch in place keeps its sketch id
+/// after `sketch.finish` instead of staying bare and resolving to a later sketch's point of the
+/// same id (#32101).
+#[test]
+fn a_sketch_point_selected_during_in_place_edit_stays_that_sketchs_point_after_finish() {
+    let mut s = Session::default();
+    let (first, second) = crate::measure_centre_tests::two_sketches_sharing_a_point_id(&mut s);
+    let named = format!("{first}:corner5");
+
+    run(&mut s, "sketch.edit", json!({"sketch": first, "restore_marker": false}));
+    run(&mut s, "select.set", json!({"items": [{"type": "sketch_point", "sketch": first, "id": "corner5"}]}));
+    assert_eq!(s.selection, [Sel::SketchPoint { id: "corner5".into() }]);
+    run(&mut s, "sketch.finish", json!({}));
+
+    let it = run(&mut s, "selection.get", json!({}))["items"][0].clone();
+    assert_eq!((&it["id"], &it["sketch"]), (&json!(named), &json!(first)), "{it}");
+    assert!(close3(&it["position"], [30.0, 40.0, 0.0]), "the first sketch's corner5, not the second's: {it}");
+    assert_eq!(s.selection, [Sel::SketchPoint { id: named.clone() }]);
+
+    let measured = s.measure_items(&s.selection);
+    assert!(close3(&measured["items"][0]["position"], [30.0, 40.0, 0.0]), "measured selection must be the first sketch's corner5: {measured}");
+    let measured_cmd = run(&mut s, "inspect.measure", json!({"items": [it]}));
+    assert!(close3(&measured_cmd["items"][0]["position"], [30.0, 40.0, 0.0]), "inspect.measure must be the first sketch's corner5: {measured_cmd}");
+
+    // Re-entering the sketch in place turns its qualified points back into bare ids so selection-driven
+    // sketch commands keep resolving them, while another sketch's point stays qualified.
+    run(&mut s, "sketch.edit", json!({"sketch": first, "restore_marker": false}));
+    assert_eq!(s.selection, [Sel::SketchPoint { id: "corner5".into() }]);
+
+    // A point already naming another sketch stays qualified for that sketch across re-entry and finish.
+    run(&mut s, "select.set", json!({"items": [{"type": "sketch_point", "sketch": second, "id": "corner5"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(s.selection, [Sel::SketchPoint { id: format!("{second}:corner5") }]);
+
+    // `sketch.finish_auto_constrain` qualifies bare points of the finished sketch as `sketch.finish` does.
+    run(&mut s, "sketch.edit", json!({"sketch": first, "restore_marker": false}));
+    run(&mut s, "select.set", json!({"items": [{"type": "sketch_point", "sketch": first, "id": "corner5"}]}));
+    assert_eq!(s.selection, [Sel::SketchPoint { id: "corner5".into() }]);
+    run(&mut s, "sketch.finish_auto_constrain", json!({}));
+    assert_eq!(s.selection, [Sel::SketchPoint { id: named.clone() }]);
+    let measured = s.measure_items(&s.selection);
+    assert!(close3(&measured["items"][0]["position"], [30.0, 40.0, 0.0]), "{measured}");
+
+    // Implicitly closing an open sketch via another view/edit transition (`finish_open_edits`)
+    // when another view is focused also keeps its bare points qualified instead of restoring raw ids.
+    run(&mut s, "sketch.edit", json!({"sketch": first, "restore_marker": false}));
+    run(&mut s, "select.set", json!({"items": [{"type": "sketch_point", "sketch": first, "id": "corner5"}]}));
+    assert_eq!(s.selection, [Sel::SketchPoint { id: "corner5".into() }]);
+    let view = s.sketching_view.unwrap_or(1) + 99;
+    s.sketching_view = Some(view);
+    s.prepare_view_close(view).unwrap();
+    assert_eq!(s.selection, [Sel::SketchPoint { id: named }]);
+    let measured = s.measure_items(&s.selection);
+    assert!(close3(&measured["items"][0]["position"], [30.0, 40.0, 0.0]), "{measured}");
 }
 
 /// #18233: Select All takes every shown body; in an open sketch, every curve of the sketch
