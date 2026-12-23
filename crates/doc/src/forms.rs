@@ -3678,6 +3678,39 @@ mod tests {
         assert_eq!(after.cage, before.cage);
         assert_eq!(after.hierarchy.as_ref().unwrap().details, hierarchy.details);
     }
+    /// #37130, at Finish Form's default tolerance.
+    #[test]
+    fn a_cylinder_with_a_deleted_and_filled_end_finishes_as_a_valid_cad_solid() {
+        use solidcraft_feature_forms::topology_tools::FillMode;
+        let tolerance = 0.05;
+        let cylinder = Parameters { kind: "cylinder".into(), dimensions: [40.0, 40.0, 60.0], ..Default::default() };
+        let open = cylinder.build().unwrap().delete_faces(&(32..48).collect::<Vec<_>>()).unwrap();
+        let rim = open.boundary_loops().unwrap().remove(0);
+        for mode in [FillMode::Automatic, FillMode::Minimal] {
+            let cage = open.fill_boundaries(&[[rim[0], rim[1]]], mode).unwrap();
+            // The limit surface's own volume, from its fine mesh.
+            let mesh = cage.mesh(3).unwrap();
+            let (volume, _) = cad_geom::mass::closed_surface_volume(&mesh.positions, mesh.triangle_indices()).unwrap();
+            let definition = Definition {
+                placement: Default::default(),
+                cage,
+                parameters: cylinder.clone(),
+                symmetry: None,
+                hierarchy: None,
+                imported: None,
+                pipe: None,
+                profile: None,
+                matching: None,
+                frozen: Default::default(),
+                result: None,
+            };
+            let (body, report) = convert(&definition, tolerance).unwrap();
+            assert!(report.solid && report.sampled_deviation_mm <= tolerance, "{report:?}");
+            assert!(body.validity().is_empty(), "{:?}", body.validity());
+            let measured = crate::kernel::measure(&body).unwrap();
+            assert!((measured.volume - volume).abs() <= tolerance * measured.area, "{} against {volume}", measured.volume);
+        }
+    }
     #[test]
     fn a_basic_extruded_face_finishes_as_a_valid_cad_solid() {
         let parameters = Parameters::default();
