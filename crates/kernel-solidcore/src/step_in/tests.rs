@@ -3425,6 +3425,34 @@ fn a_length_unit_the_file_cannot_state_is_named_in_the_warnings() {
     assert!(none.iter().any(|w| w.contains("names no length unit") && w.contains("1 mm per unit")), "{none:?}");
 }
 
+/// An angle unit the file leaves out is named in the warnings only where an angle is read: a
+/// cube has none, a cone among the items has its semi angle.
+#[test]
+fn a_missing_angle_unit_is_named_only_where_an_angle_is_read() {
+    let part = |angle: &str, items: &str| {
+        let mut t = String::from(HEAD);
+        t += "#8=PRODUCT_DEFINITION_CONTEXT('part definition',#9,'design');\n#9=APPLICATION_CONTEXT('');\n";
+        t += &cube_entities();
+        t += "#20=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#21,#22))REPRESENTATION_CONTEXT('',''));\n";
+        t += &format!("#21=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n#22={angle};\n");
+        t += "#900=CONICAL_SURFACE('',#901,1.,0.5);\n#901=AXIS2_PLACEMENT_3D('',#200,$,$);\n";
+        t += &product(50, "Widget");
+        t += &format!(
+            "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',({items}),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#62);\n#62=SHAPE_REPRESENTATION('',(),#20);\n#63=SHAPE_REPRESENTATION_RELATIONSHIP('','',#62,#60);\n"
+        );
+        t += TAIL;
+        let warnings = step_import(&t).unwrap().warnings;
+        warnings.into_iter().filter(|w| w.contains("angle unit")).collect::<Vec<_>>()
+    };
+    let radian = "(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))";
+    let none = "(NAMED_UNIT(*)SOLID_ANGLE_UNIT()SI_UNIT($,.STERADIAN.))";
+    assert!(part(radian, "#101,#900").is_empty());
+    assert!(part(none, "#101").is_empty());
+    let noted = part(none, "#101,#900");
+    assert_eq!(noted.len(), 1, "{noted:?}");
+    assert!(noted[0].contains("representation context #20") && noted[0].ends_with("angles are read as radians"), "{noted:?}");
+}
+
 /// A cube part (in cm) placed twice in a millimetre assembly: the file asks one brep item for
 /// two bodies.
 fn two_instance_assembly() -> String {

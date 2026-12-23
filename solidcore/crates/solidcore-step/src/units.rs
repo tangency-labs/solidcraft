@@ -5,6 +5,7 @@
 
 use crate::p21::{Exchange, Param};
 use crate::read::Units;
+use std::collections::HashSet;
 
 /// What a representation context says about its numbers.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -223,6 +224,103 @@ pub fn length_unit_note(ex: &Exchange, id: u64) -> Option<String> {
         .then(|| format!("length unit #{unit} has no size this reader can read, so lengths are read as {} mm per unit", c.units.len))
 }
 
+/// Whether plane angle unit `#id` states its size: an `SI_UNIT` of the radian with no prefix or one
+/// STEP defines, or a conversion based unit, readable by [`unit_factor`], of such a unit.
+fn angle_stated(ex: &Exchange, id: u64, depth: usize) -> bool {
+    let Some(e) = ex.get(id).filter(|_| depth <= 4) else {
+        return false;
+    };
+    if let Some(si) = e.record("SI_UNIT") {
+        return si.get(1).and_then(Param::as_enum) == Some("RADIAN") && si.first().is_none_or(|p| matches!(p, Param::Null) || is_si_prefix(p));
+    }
+    let base = e
+        .record("CONVERSION_BASED_UNIT")
+        .and_then(|cb| cb.get(1))
+        .and_then(Param::as_ref_id)
+        .and_then(|m| ex.get(m))
+        .and_then(|m| m.params().get(1))
+        .and_then(Param::as_ref_id);
+    unit_factor(ex, id).is_some() && base.is_some_and(|b| angle_stated(ex, b, depth + 1))
+}
+
+/// As [`length_unit_note`], for the plane angle unit of the representation context `id`: `None`
+/// when the context names one whose size is stated, and for a context that is missing (which
+/// [`length_unit_note`] says). Only worth saying where an angle is read ([`reads_angle`]).
+pub fn angle_unit_note(ex: &Exchange, id: u64) -> Option<String> {
+    let e = ex.get(id)?;
+    let ang = context(ex, id).units.ang;
+    let read_as = if ang.to_bits() == 1f64.to_bits() { "radians".to_string() } else { format!("{ang} radians per unit") };
+    // The last plane angle unit the context lists.
+    let unit = e
+        .record("GLOBAL_UNIT_ASSIGNED_CONTEXT")
+        .and_then(|r| r.first())
+        .and_then(Param::as_list)
+        .and_then(|l| l.iter().rev().filter_map(Param::as_ref_id).find(|u| ex.get(*u).is_some_and(|e| e.has("PLANE_ANGLE_UNIT"))));
+    match unit {
+        None => Some(format!("it names no plane angle unit, so angles are read as {read_as}")),
+        Some(u) if !angle_stated(ex, u, 0) => {
+            Some(format!("plane angle unit #{u} has no size this reader can read, so angles are read as {read_as}"))
+        }
+        Some(_) => None,
+    }
+}
+
+/// Whether reading the representation items `items` reads a number as an angle: a cone's semi
+/// angle, a parameter that trims a circle or an ellipse, or a bound of a trimmed surface of
+/// revolution. A mapped item is not followed: its representation has its own context. `seen`
+/// holds the entities already looked at, and is not looked at again.
+pub fn reads_angle(ex: &Exchange, items: &[u64], seen: &mut HashSet<u64>) -> bool {
+    fn refs(p: &Param, out: &mut Vec<u64>, depth: usize) {
+        match p {
+            Param::Ref(r) => out.push(*r),
+            Param::List(v) | Param::Typed(_, v) if depth < 4 => v.iter().for_each(|x| refs(x, out, depth + 1)),
+            _ => {}
+        }
+    }
+    let named = |p: Option<&Param>, names: &[&str]| p.and_then(Param::as_ref_id).and_then(|id| ex.get(id)).is_some_and(|e| names.contains(&e.name()));
+    let mut queue = items.to_vec();
+    while let Some(id) = queue.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(e) = ex.get(id) else { continue };
+        let p = e.params();
+        let angle = match e.name() {
+            "MAPPED_ITEM" => continue,
+            "CONICAL_SURFACE" => true,
+            "TRIMMED_CURVE" => {
+                // A trim that also gives its point, where the curve prefers points, is read
+                // from the point.
+                let cartesian = p.get(5).and_then(Param::as_enum) == Some("CARTESIAN");
+                named(p.get(1), &["CIRCLE", "ELLIPSE"])
+                    && p.iter().skip(2).take(2).filter_map(Param::as_list).any(|trim| {
+                        let point = trim.iter().any(|t| matches!(t, Param::Ref(_)));
+                        trim.iter().any(|t| !matches!(t, Param::Ref(_))) && !(cartesian && point)
+                    })
+            }
+            "RECTANGULAR_TRIMMED_SURFACE" => named(
+                p.get(1),
+                &[
+                    "CYLINDRICAL_SURFACE",
+                    "CONICAL_SURFACE",
+                    "SPHERICAL_SURFACE",
+                    "TOROIDAL_SURFACE",
+                    "DEGENERATE_TOROIDAL_SURFACE",
+                    "SURFACE_OF_REVOLUTION",
+                ],
+            ),
+            _ => false,
+        };
+        if angle {
+            return true;
+        }
+        for p in e.records.iter().flat_map(|r| &r.params) {
+            refs(p, &mut queue, 0);
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,6 +410,55 @@ mod tests {
         .unwrap();
         assert_eq!(context(&ex, 9).units.len, 1000.0);
         assert_eq!(length_unit_note(&ex, 9), None);
+    }
+
+    /// A context says when its angle unit is missing or cannot be sized; radians and degrees say
+    /// nothing.
+    #[test]
+    fn an_angle_unit_the_file_leaves_unreadable_is_noted() {
+        let note = |unit: &str| {
+            let ex = crate::p21::parse(&format!(
+                "ISO-10303-21;HEADER;FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));ENDSEC;DATA;
+                 #1={unit};
+                 #2=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));
+                 #3=PLANE_ANGLE_MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE(0.0174532925),#2);
+                 #9=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#1))REPRESENTATION_CONTEXT('',''));
+                 ENDSEC;END-ISO-10303-21;"
+            ))
+            .unwrap();
+            angle_unit_note(&ex, 9)
+        };
+        assert_eq!(note("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))"), None);
+        assert_eq!(note("(CONVERSION_BASED_UNIT('DEGREE',#3)NAMED_UNIT(*)PLANE_ANGLE_UNIT())"), None);
+        let none = note("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))").unwrap();
+        assert!(none.contains("names no plane angle unit") && none.ends_with("read as radians"), "{none}");
+        let unsized_unit = note("(CONTEXT_DEPENDENT_UNIT('DEGREE')NAMED_UNIT(*)PLANE_ANGLE_UNIT())").unwrap();
+        assert!(unsized_unit.contains("plane angle unit #1") && unsized_unit.ends_with("read as radians"), "{unsized_unit}");
+    }
+
+    /// Angles are read for a cone and for a circle trimmed by parameter, not for a plane, a
+    /// circle trimmed by preferred points, or a mapped item's representation.
+    #[test]
+    fn only_angle_entities_read_an_angle() {
+        let ex = crate::p21::parse(
+            "ISO-10303-21;HEADER;FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));ENDSEC;DATA;
+             #1=CONICAL_SURFACE('',$,1.,0.5);
+             #2=ADVANCED_FACE('',(),#1,.T.);
+             #3=PLANE('',$);
+             #4=CIRCLE('',$,1.);
+             #5=TRIMMED_CURVE('',#4,(PARAMETER_VALUE(0.)),(PARAMETER_VALUE(1.)),.T.,.PARAMETER.);
+             #6=TRIMMED_CURVE('',#4,(#8,PARAMETER_VALUE(0.)),(#8,PARAMETER_VALUE(1.)),.T.,.CARTESIAN.);
+             #7=MAPPED_ITEM('',#2,#3);
+             #8=CARTESIAN_POINT('',(1.,0.,0.));
+             ENDSEC;END-ISO-10303-21;",
+        )
+        .unwrap();
+        let reads = |item: u64| reads_angle(&ex, &[item], &mut HashSet::new());
+        assert!(reads(2));
+        assert!(reads(5));
+        assert!(!reads(3));
+        assert!(!reads(6));
+        assert!(!reads(7));
     }
 
     /// A context whose length unit is missing or cannot be sized says what its lengths are read
