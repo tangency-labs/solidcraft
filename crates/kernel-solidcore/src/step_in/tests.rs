@@ -6280,6 +6280,37 @@ fn a_bar_whose_stepped_end_has_sloped_half_turn_spline_rims_keeps_its_wall() {
     assert!(rel(m.volume, volume) < 1e-6, "volume {} vs {volume}", m.volume);
 }
 
+/// `bar_pocket_*` (tests/step-regressions): a bar of height 20 whose section is a square of side
+/// 20 with its corners rounded by parabolas, one closed quadratic spline, with a round pocket of
+/// radius 3 and depth 2 in a flat side. The wall is one face on the spline swept up, with no seam
+/// in the file, and the pocket's mouth lies on the line where the spline starts: across it as one
+/// circle, across it as two half circles that meet on it, and touching it from one side. The
+/// wall's seam was put along that line without a look at the mouth. It cut the mouth in two (the
+/// wall was left out: "the imported face's seam edit left a trim crossing the base period"), ran
+/// through the halves' ends, or touched the mouth (loops that meet, which no valid face has).
+#[test]
+fn a_spline_walled_bar_with_a_pocket_on_the_splines_start_line_reads_whole() {
+    // The square less what its four corners' parabolas cut off (8/3 in all), less the pocket.
+    let volume = (400.0 - 8.0 / 3.0) * 20.0 - std::f64::consts::PI * 9.0 * 2.0;
+    for (name, text) in [
+        ("across", include_str!("../../../../tests/step-regressions/bar_pocket_across_spline_start.step")),
+        ("halves", include_str!("../../../../tests/step-regressions/bar_pocket_halves_meet_on_spline_start.step")),
+        ("touching", include_str!("../../../../tests/step-regressions/bar_pocket_touching_spline_start.step")),
+    ] {
+        let imp = step_import(text).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(
+            !imp.warnings.iter().any(|w| ["left out", "not imported", "as surfaces", "not completed", "needs repair"].iter().any(|x| w.contains(x))),
+            "{name}: {:?}",
+            imp.warnings
+        );
+        assert_eq!(imp.bodies.len(), 1, "{name}");
+        assert!(imp.bodies[0].closed && !imp.bodies[0].body.is_surface(), "{name}: {:?}", imp.warnings);
+        let m = measure(&imp.bodies[0].body).unwrap();
+        assert_eq!(m.faces, 5, "{name}");
+        assert!(rel(m.volume, volume) < 1e-6, "{name}: volume {} vs {volume}", m.volume);
+    }
+}
+
 /// `cylinder_rim_two_edges_at_spline_seam` (tests/step-regressions): a cylinder of radius 10
 /// about z from z = 0 up to the plane z = 20 + x / 2, whose upper rim (an ellipse, a closed
 /// rational cubic spline) is two edges between two vertices 1.1 µm and 3.3 µm before the
