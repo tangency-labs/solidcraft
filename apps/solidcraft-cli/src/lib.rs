@@ -1726,7 +1726,7 @@ fn export_face_modes<'a>(cmd: &str, args: &'a [String]) -> Result<Vec<(&'static 
 /// files `flat_faces` and `curved_faces` apply to.
 fn writes_mesh(out: &str) -> bool {
     use solidcraft_engine::io::Format;
-    matches!(Format::from_name(out), Ok(Format::StlBinary | Format::StlAscii | Format::ThreeMf | Format::ThreeMfTagged | Format::Obj))
+    Format::from_name(out).is_ok_and(|f| f.takes("flat_faces"))
 }
 
 /// `--validation MODE` (`diagnostics.validation`): the default, each_feature, when not given.

@@ -5170,7 +5170,7 @@ fn a_thread_on_an_extruded_circle_or_an_imported_rod_starts_where_it_did_and_off
         run(s, "solid.extrude", json!({"distance": 8, "body_name": "T"}));
     }
     fn imported(source: &Session) -> Session {
-        let step = solidcraft_io::export(&source.model.state(), &[], solidcraft_io::Format::Step, "T").unwrap();
+        let step = solidcraft_io::export(&source.model.state(), &[], solidcraft_io::Format::STEP, "T").unwrap();
         let imported = solidcraft_io::step_import_feature(&step, "rod.step").unwrap();
         let mut doc = solidcraft_doc::Document::new("Imported rod");
         let import = doc.add_feature(imported.kind, None).unwrap();
