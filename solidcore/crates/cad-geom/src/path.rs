@@ -333,12 +333,14 @@ impl PathSpan {
     /// one before it ends), it first lies more than `clear` beyond the plane through `corner`
     /// square to the unit `normal`, on the side the normal points to: arc length from the
     /// corner, exact on a line and over by at most a sixteenth of `clear` on a curve, and the whole
-    /// length where the path never gets there. So a profile reaching no further than `clear` from the path cannot cross the
-    /// plane at the first point found, which bounds where a mitre at the corner cuts its walls.
+    /// length where the path never gets there. So a profile reaching no further than `clear` from
+    /// the path cannot cross the plane at the first point found, which bounds where a mitre at the
+    /// corner cuts its walls.
     ///
     /// Along a line the distance beyond the plane changes evenly, so the point is solved for. Along
     /// a curve it changes no faster than the arc length, so each step goes as far as the path
-    /// still needs and cannot pass the first such point by more than the least step. `None` where a span does not evaluate or `clear` is not positive.
+    /// still needs and cannot pass the first such point by more than the least step. `None` where a
+    /// span does not evaluate or `clear` is not positive.
     #[must_use]
     pub fn length_until_beyond(
         spans: impl IntoIterator<Item = PathSpan>,
@@ -398,7 +400,7 @@ impl PathSpan {
     /// away of a wall, whose path may cross the plane again further off.
     #[must_use]
     pub fn beyond_corner(p: Vec3, corner: Vec3, normal: Vec3, reach: f64) -> bool {
-        crate::vector::dot((p - corner).into(), normal.into()) >= 0.0 && p.dist(corner) <= reach
+        crate::vector::dot((p - corner).into(), normal.into()) >= 0.0 && len3(p - corner) <= reach
     }
 
     /// The segment the other way round.
