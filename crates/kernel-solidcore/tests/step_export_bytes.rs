@@ -179,8 +179,14 @@ const NO_READ_BACK: &[&str] = &[];
 /// 0.21407085951831023 -> 0.2140708595187045 (3.9e-13 mm, 1.8e-12 relative). It is the widest edge
 /// tolerance, three times a measured gap, so the change is rounding in that measurement. Every
 /// point, curve, surface and face is the same text.
+///
+/// `dome.step` and `tiny_rounds_coarse_tolerance.step` each have one arc along a sphere's meridian,
+/// whose circle is now measured from the sphere's equator (solidcore#3780). That writes one more
+/// DIRECTION, the circle's reference direction, and numbers the lines after it one higher. The
+/// circle's centre, axis and radius, and every point and surface, are the same text.
 #[rustfmt::skip]
 const DIGESTS: &[(&str, &str)] = &[
+    ("solidcore/crates/solidcore-step/tests/fixtures/ball-seam-in-two-arcs.step", "49e061c0f07fcd59"),
     ("solidcore/crates/solidcore-step/tests/fixtures/closed-spline-cylinder.step", "5d02991369dbe395"),
     ("solidcore/crates/solidcore-step/tests/fixtures/cone-wall-side-edge-bulging-into-its-gap.step", "a163efa94dec6023"),
     ("solidcore/crates/solidcore-step/tests/fixtures/cone-wall-starting-at-a-vertex-coarse-tolerance.step", "d24337364b1c676a"),
@@ -213,7 +219,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-conformance/cylinder_placed.step", "898478a133dce315"),
     ("tests/step-conformance/cylinder_seam.step", "b60a283129af5519"),
     ("tests/step-conformance/cylinder_twice.step", "ab4a283074f75fd2"),
-    ("tests/step-conformance/dome.step", "29849c064c61dc14"),
+    ("tests/step-conformance/dome.step", "f14c4bac32009f2d"),
     ("tests/step-conformance/dome_nurbs.step", "df9b43d1a59d00af"),
     ("tests/step-conformance/far_cylinder.step", "c7182d0fc34571b0"),
     ("tests/step-conformance/grooved_shaft.step", "75ca9b64939ad7e6"),
@@ -252,7 +258,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/swept_tube_last_wall.step", "494ad0f1276b7b4b"),
     ("tests/step-regressions/thin_plate_spline_round.step", "3d6cea157efd7d9c"),
     ("tests/step-regressions/thread_crest_band.step", "31553eedc077cfad"),
-    ("tests/step-regressions/tiny_rounds_coarse_tolerance.step", "e5d0198ee2d623fa"),
+    ("tests/step-regressions/tiny_rounds_coarse_tolerance.step", "9bcf972684b247cc"),
     ("tests/step-regressions/tiny_rounds_stepped_bar.step", "24875908e23e31b1"),
     ("tests/step-regressions/torus_patch_and_rest.step", "9a92bc1a8809cd08"),
     ("tests/step-regressions/torus_patch_and_rest_revolved.step", "7372e950882b5490"),
