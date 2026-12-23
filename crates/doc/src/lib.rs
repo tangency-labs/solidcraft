@@ -358,6 +358,8 @@ pub use eval::world_state_reusing;
 pub use eval::{BlendPick, blend_picks};
 pub use eval::{KeptEvaluation, STEP_EVALUATION_BYTES, StepEvaluationLedger, step_evaluation_bytes};
 #[doc(hidden)]
+pub use eval::{SpoiledImports, with_spoiled_imports};
+#[doc(hidden)]
 pub use eval::{edge_flange_cut_salt, mirror_torus_salt};
 pub use eval::{feature_operation, keeps_removed_material, names_pieces_by_size};
 pub use eval::{installation_now, solved_shape};

@@ -4147,7 +4147,9 @@ impl Session {
     /// and the run that follows here takes it rather than building it all again on the window.
     pub(crate) fn rebuild_from_nothing(&mut self, kept: Option<Arc<solidcraft_doc::KeptResults>>) {
         let validation = self.validation();
-        self.model = Model::new();
+        let last = std::mem::replace(&mut self.model, Model::new());
+        self.model.take_last_imports(&last);
+        drop(last);
         self.model.keep(kept);
         self.row_models.clear();
         if let Ok(mut cache) = self.clearance_cache.lock() {

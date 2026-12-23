@@ -4694,6 +4694,11 @@ pub struct FeatureResult {
 }
 
 impl FeatureResult {
+    /// It is the feature's own result, evaluated on the current inputs without failing.
+    fn stands(&self) -> bool {
+        self.error.is_none() && !(self.skipped || self.stale || self.unkept)
+    }
+
     /// The digest of the feature's inputs: its definition, the values it reads and every feature
     /// before it. A saved result is taken only by a feature with the same fingerprint.
     pub fn fingerprint(&self) -> u64 {
@@ -5707,9 +5712,121 @@ struct ImportDigests {
     /// their fingerprints ([`fingerprint`]), so turning the preference either way evaluates them
     /// again. Nothing is added with it on, so the fingerprints saved before it stand.
     heal_off: bool,
+    /// Each import as the model had it before this evaluation, read from the same file: what it
+    /// keeps where reading the file again gives a body nothing can use ([`LastImport`]). Between
+    /// evaluations, only those with no result of their own. Not in a fingerprint: the file is the
+    /// same.
+    last: std::collections::HashMap<u64, LastImport>,
     /// The texts the evaluator's features were last written out as ([`FingerprintTexts`]),
     /// carried from one evaluation's digests to the next and shared with the evaluator's copies.
     texts: Arc<FingerprintTexts>,
+}
+
+/// An import as last evaluated: the state after it, and what it was read from (the digest of its
+/// text and the body it selects, and of its records), so it only stands in for the same file.
+#[derive(Clone, Debug)]
+struct LastImport {
+    of: ImportSource,
+    state: Arc<ModelState>,
+}
+
+/// What an import is read from: the digest of its text, the body it selects, and the digest of
+/// its records.
+type ImportSource = (u64, Option<usize>, Option<u64>);
+
+impl LastImport {
+    /// The bodies import `feature` had, in the file's order (without those it skips).
+    fn bodies(&self, feature: u64) -> impl Iterator<Item = &ModelBody> {
+        self.state.bodies.iter().filter(move |b| b.feature == feature)
+    }
+}
+
+/// Why nothing can be done with a body just read from a file: it has no faces, or the kernel
+/// refuses its record, so it has no volume and no operation takes it. `None` for a usable one.
+fn unusable_import(body: &Body) -> Option<String> {
+    if body.is_mesh() {
+        return None;
+    }
+    if body.face_count() == 0 {
+        return Some("it has no faces".into());
+    }
+    body.smlib_refusal().map(|refusal| refusal.why.to_string())
+}
+
+/// What an import says of its body `name`, of the file's part `part`, which stays `was` because
+/// the one read again is no use (`why`).
+fn kept_import_note(name: &str, part: &str, was: &Body, why: &str) -> kernel::ImportIssue {
+    kernel::ImportIssue {
+        kind: kernel::IssueKind::Repaired,
+        item: crate::import_defects::imported_items(was).first().map(|(_, item)| *item),
+        part: part.into(),
+        paths: Vec::new(),
+        faces: 0,
+        times: 1,
+        detail: format!("`{name}` keeps the shape it had: read again, the file gave a body nothing can use ({why})"),
+    }
+}
+
+/// Adds the bodies import `f` had to `st`, where reading its file again failed with `e`: what the
+/// import says of it. `None`, `st` unchanged, where the run was stopped, a body it had is no use
+/// or its name is taken now.
+fn keep_import(last: &LastImport, f: &Feature, e: &DocError, st: &mut ModelState) -> Option<String> {
+    let stopped = matches!(e, DocError::Kernel(kernel::KernelError::Stopped(_))) || kernel::watch::cancelled() || crate::progress::cancelled();
+    let bodies: Vec<&ModelBody> = last.bodies(f.id).collect();
+    let taken: std::collections::HashSet<&str> = st.bodies.iter().map(|b| b.name.as_str()).collect();
+    if stopped || bodies.is_empty() || bodies.iter().any(|b| taken.contains(b.name.as_str()) || unusable_import(&b.body).is_some()) {
+        return None;
+    }
+    st.threads.extend(last.state.threads.iter().filter(|t| t.feature == f.id).cloned());
+    for was in bodies {
+        let mut body = ModelBody::new(was.name.clone(), was.body.clone(), f.id);
+        body.made = was.made.clone();
+        st.bodies.push(body);
+    }
+    Some(format!("this import keeps the shape it had: its file could not be read again ({e})"))
+}
+
+/// For tests of what an import keeps: how the files imports read come out ([`with_spoiled_imports`]).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpoiledImports {
+    /// Each body with an edge looser than the 1 mm a body's record can hold, as in #37093.
+    LooseEdge,
+    /// The file fails to read.
+    File,
+}
+
+thread_local! {
+    static SPOILED_IMPORTS: std::cell::Cell<Option<SpoiledImports>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests: runs `f` with every import evaluated on this thread read as `how`.
+#[doc(hidden)]
+pub fn with_spoiled_imports<R>(how: SpoiledImports, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<SpoiledImports>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SPOILED_IMPORTS.set(self.0);
+        }
+    }
+    let _restore = Restore(SPOILED_IMPORTS.replace(Some(how)));
+    f()
+}
+
+fn spoiled_import(body: &Body) -> Option<Body> {
+    if SPOILED_IMPORTS.get() != Some(SpoiledImports::LooseEdge) {
+        return None;
+    }
+    let mut record = body.try_record().ok()?.clone();
+    record.edges.first_mut()?.tolerance = 1.2;
+    Body::from_record(record).ok()
+}
+
+fn spoiled_file() -> Result<()> {
+    match SPOILED_IMPORTS.get() {
+        Some(SpoiledImports::File) => Err(DocError::Invalid("spoiled for a test".into())),
+        _ => Ok(()),
+    }
 }
 
 /// The texts features were last written out as to be fingerprinted, by feature id:
@@ -5791,6 +5908,7 @@ impl ImportDigests {
             meshes: std::collections::HashMap::new(),
             heals: std::collections::HashMap::new(),
             heal_off: false,
+            last: std::collections::HashMap::new(),
             texts,
         }
     }
@@ -5843,6 +5961,12 @@ impl ImportDigests {
             }
         }
         out
+    }
+
+    /// What import `id` is read from; `None` for a feature that is no import.
+    fn source(&self, id: u64) -> Option<ImportSource> {
+        let (_, digest, body_index) = self.steps.get(&id)?;
+        Some((*digest, *body_index, self.records.get(&id).map(|(_, digest)| *digest)))
     }
 
     /// The heals the import `id` is evaluated with, if its checks healed its parts in memory.
@@ -12247,6 +12371,27 @@ impl Model {
     pub fn evaluate(&mut self, doc: &Document) {
         let rigor = kernel::rigor::for_design(doc.certify_geometry);
         kernel::with_rigor(rigor, || self.evaluate_at(doc, rigor));
+        // An import with no result now (its evaluation was stopped or failed, or it is suppressed)
+        // keeps what it had for the next one.
+        let results = &self.results;
+        self.import_digests.last.retain(|id, _| results.iter().find(|r| r.id == *id).is_none_or(|r| !r.stands()));
+    }
+
+    /// Each import of this model as it was evaluated ([`LastImport`]), where its result stands.
+    fn last_imports(&self) -> std::collections::HashMap<u64, LastImport> {
+        self.results
+            .iter()
+            .filter(|r| r.stands())
+            .filter_map(|r| Some((r.id, LastImport { of: self.import_digests.source(r.id)?, state: r.state.clone() })))
+            .collect()
+    }
+
+    /// Take the imports `from` has, before this model first evaluates the same design from
+    /// nothing (Compute All): an import whose file reads as something nothing can use keeps the
+    /// shape it has in `from`, and says so.
+    pub fn take_last_imports(&mut self, from: &Model) {
+        self.import_digests.last = from.import_digests.last.clone();
+        self.import_digests.last.extend(from.last_imports());
     }
 
     /// [`Model::evaluate`] at `rigor`, which the calling thread's kernel work already runs at.
@@ -12318,8 +12463,14 @@ impl Model {
         // Components are stamped on bodies as they are built; kept results built before the design
         // recorded a body elsewhere do not stand.
         let stamps = Stamps::since(self.stamped_records.as_ref(), &doc.body_components);
-        let prev_import_digests = std::mem::take(&mut self.import_digests);
+        let mut last_imports = self.last_imports();
+        let mut prev_import_digests = std::mem::take(&mut self.import_digests);
+        for (id, last) in std::mem::take(&mut prev_import_digests.last) {
+            last_imports.entry(id).or_insert(last);
+        }
         self.import_digests = ImportDigests::of(doc, &prev_import_digests, heal);
+        last_imports.retain(|id, last| self.import_digests.source(*id) == Some(last.of));
+        self.import_digests.last = last_imports;
         let mut import_layouts: BTreeMap<_, _> = doc
             .features
             .iter()
@@ -13090,6 +13241,7 @@ impl Model {
                                     }
                                     let (r, steps) = kernel::validating_recorded(validation, records, || {
                                         IMPORT_HEALS.with(|h| *h.borrow_mut() = self.import_digests.heals(f.id).cloned());
+                                        IMPORT_LAST.with(|l| *l.borrow_mut() = self.import_digests.last.get(&f.id).cloned());
                                         let meshes = prepared_meshes.as_ref().filter(|(id, _)| *id == f.id).map(|(_, meshes)| meshes);
                                         let r = eval_feature(
                                             eval_doc,
@@ -13110,6 +13262,7 @@ impl Model {
                                             Some(&before_states),
                                         );
                                         IMPORT_HEALS.with(|h| *h.borrow_mut() = None);
+                                        IMPORT_LAST.with(|l| *l.borrow_mut() = None);
                                         r
                                     });
                                     recorded = Some(steps);
@@ -16083,6 +16236,9 @@ thread_local! {
     /// The heals of the import being evaluated, as its fingerprint has them
     /// ([`ImportDigests::heals`]); set by [`Model::evaluate`] for that one feature.
     static IMPORT_HEALS: std::cell::RefCell<Option<Arc<kernel::ImportHeals>>> = const { std::cell::RefCell::new(None) };
+    /// The import being evaluated as it was before ([`ImportDigests::last`]), set like
+    /// [`IMPORT_HEALS`].
+    static IMPORT_LAST: std::cell::RefCell<Option<LastImport>> = const { std::cell::RefCell::new(None) };
     /// The reads [`ImportReads`] collects for the evaluation running on this thread.
     static IMPORT_READS: std::cell::RefCell<Option<ImportsRead>> = const { std::cell::RefCell::new(None) };
 }
@@ -38137,9 +38293,11 @@ fn eval_feature_kind(
                     "the bodies of the linked file {file} are not in this design: it was saved without them, and they have not been read from the file since; Update Links reads them"
                 )));
             }
-            let (imp, digest) = match prepared_import {
-                Some((imp, digest)) => (imp.clone(), digest.clone()),
-                None => match (records, body_index) {
+            // The bodies this import had, read from the same file, one for each it gives now.
+            let last = IMPORT_LAST.with(|l| l.borrow().clone());
+            let read = || {
+                spoiled_file()?;
+                Ok::<_, DocError>(match (records, body_index) {
                     (Some(r), None) => (kernel::records_import_shared(r)?, kernel::records_digest(r)?.sha256.clone()),
                     (None, index) => {
                         (kernel::step_import_selection_shared_mode(step, *index, f.closed_surface_models)?, crate::config::payload_digest(step))
@@ -38147,6 +38305,20 @@ fn eval_feature_kind(
                     (Some(_), Some(_)) => {
                         return Err(DocError::Invalid("a body_index selects from STEP text, which this import does not hold".into()));
                     }
+                })
+            };
+            let (imp, digest) = match prepared_import {
+                Some((imp, digest)) => (imp.clone(), digest.clone()),
+                None => match read() {
+                    Ok(read) => read,
+                    // The file gives nothing now: the import stays as it was.
+                    Err(e) => match last.as_ref().and_then(|last| keep_import(last, f, &e, st)) {
+                        Some(said) => {
+                            *warning = Some(said);
+                            return Ok(());
+                        }
+                        None => return Err(e),
+                    },
                 },
             };
             // Its check may heal parts after it shows: the model holds the read until then.
@@ -38155,12 +38327,28 @@ fn eval_feature_kind(
             let mut built_names: Vec<String> = Vec::new();
             // The parts the import's checks healed, when the model has them ([`ImportDigests::heals`]).
             let heals = IMPORT_HEALS.with(|h| h.borrow().clone());
+            let last: Vec<&ModelBody> = last.as_ref().map(|l| l.bodies(f.id).collect()).unwrap_or_default();
+            let last = if last.iter().map(|b| b.name.as_str()).eq(names.iter().flatten().map(String::as_str)) { last } else { Vec::new() };
+            let mut last = last.into_iter();
+            let mut kept: Vec<kernel::ImportIssue> = Vec::new();
             for (k, (b, name)) in imp.bodies.iter().zip(names).enumerate() {
                 let Some(name) = name else { continue };
                 let carried = f.link_faces.get(k).map_or(&[][..], Vec::as_slice);
                 let healed = heals.as_ref().and_then(|h| h.body(k));
                 let body = healed.map_or(&b.body, |h| &h.body);
                 let source = healed.map(|h| h.face_source.as_slice());
+                // Read again as something nothing can use (it measures as nothing): the body
+                // stays as it was, where that one is usable.
+                let spoiled = spoiled_import(body);
+                let body = spoiled.as_ref().unwrap_or(body);
+                let was = last.next().filter(|_| healed.is_none()).and_then(|was| {
+                    let why = unusable_import(body)?;
+                    unusable_import(&was.body).is_none().then(|| {
+                        kept.push(kept_import_note(&name, &b.name, &was.body, &why));
+                        was
+                    })
+                });
+                let body = was.map_or(body, |was| &was.body);
                 let imported = kernel::rigor::with_fast_blend_faces(body.clone().with_import_certificate(&digest, f.id)?);
                 let b = crate::lineage::linked_tool_from(imported, f.id, carried, source);
                 for record in f.link_threads.get(k).into_iter().flatten() {
@@ -38179,8 +38367,25 @@ fn eval_feature_kind(
                     st.threads.push(thread);
                 }
                 built_names.push(name.clone());
-                st.bodies.push(ModelBody::traced_new(name, b, f.id));
+                let mut made = ModelBody::traced_new(name, b, f.id);
+                if let Some(was) = was.filter(|was| matches!(was.made, crate::lineage::Made::Traced(_))) {
+                    made.made = was.made.clone();
+                }
+                st.bodies.push(made);
             }
+            // What is said of a part that stays as it was takes the place of what is wrong with
+            // the one read again.
+            let kept_report = (!kept.is_empty()).then(|| {
+                let mut report = imp.report.clone();
+                report.issues.retain(|i| i.kind != kernel::IssueKind::NeedsRepair || !kept.iter().any(|k| k.item.is_some() && k.item == i.item));
+                report.issues.splice(0..0, kept);
+                report
+            });
+            let read_report = kept_report.as_ref().unwrap_or(&imp.report);
+            let read_warnings = match &kept_report {
+                Some(report) => report.issues.iter().map(|i| i.detail.clone()).collect(),
+                None => imp.warnings.clone(),
+            };
             // An assembly STEP import saved under the earlier 10,000-body cap only created
             // occurrences for those first 10,000 bodies. Re-reading the file under the raised
             // cap no longer triggers the reader's own cap warning, so warn here when saved
@@ -38205,10 +38410,10 @@ fn eval_feature_kind(
                 })
                 .flatten();
             if let Some((missing, detail)) = cut_warning {
-                let mut warnings = imp.warnings.clone();
+                let mut warnings = read_warnings;
                 warnings.push(detail.clone());
                 *warning = import_warning(&warnings);
-                let mut report = imp.report.clone();
+                let mut report = read_report.clone();
                 report.issues.push(kernel::ImportIssue {
                     kind: kernel::IssueKind::NotImported,
                     item: None,
@@ -38222,9 +38427,9 @@ fn eval_feature_kind(
             } else {
                 // SMLib's check of the parts may still be running: the report holds it, and what it
                 // finds joins the warning when it ends ([`Model::settle_import_checks`]).
-                *warning = import_warning(&imp.warnings);
-                if warning.is_some() || !imp.report.issues.is_empty() || !imp.report.checks.is_empty() {
-                    *import_report = Some(Arc::new(imp.report.clone()));
+                *warning = import_warning(&read_warnings);
+                if warning.is_some() || !read_report.issues.is_empty() || !read_report.checks.is_empty() {
+                    *import_report = Some(Arc::new(read_report.clone()));
                 }
             }
             Ok(())
