@@ -152,8 +152,9 @@ fn both_edges_of_a_low_step_are_rounded_where_the_rounds_meet() {
 }
 
 /// The part of [`a_fillet_over_a_tube_leaves_nothing_in_its_bores`] with the wall's top edge
-/// rounded first, so that the wall runs on into a face that turns back: the fillet over the tube
-/// at the wall's foot would still fill the bores, and is still refused.
+/// rounded by 3 first, so that the wall runs on into a face that turns back. The fillet over the
+/// tube at the wall's foot adds what it adds there without that round: the tip stays whole and both
+/// bores stay open.
 #[test]
 fn a_round_on_the_wall_s_top_does_not_let_the_bores_be_filled() {
     let mut s = Session::default();
@@ -161,12 +162,46 @@ fn a_round_on_the_wall_s_top_does_not_let_the_bores_be_filled() {
     run(&mut s, "sketch.line", json!({"points": [[-30, 0], [0, 0], [0, 22], [-5.2, 22], [-10, 10], [-30, 10]], "closed": true}));
     run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 40, "body_name": "B"}));
     run(&mut s, "solid.fillet", json!({"edges": [[3, -5.2, 22]], "radius": 3}));
-    run(&mut s, "solid.cylinder", json!({"radius": 0.628, "height": 1.0544, "base": [8.7405, -11.8487, 9], "axis": [0, 0, 1], "operation": "join"}));
+    let (tube, bore, tip) = (0.628_f64, 0.1884_f64, 0.0544);
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": tube, "height": 1.0 + tip, "base": [8.7405, -11.8487, 9], "axis": [0, 0, 1], "operation": "join"}),
+    );
     for x in [8.4265, 9.0545] {
-        run(&mut s, "solid.cylinder", json!({"radius": 0.1884, "height": 65, "base": [x, -11.8487, -5], "axis": [0, 0, 1], "operation": "cut"}));
+        run(&mut s, "solid.cylinder", json!({"radius": bore, "height": 65, "base": [x, -11.8487, -5], "axis": [0, 0, 1], "operation": "cut"}));
     }
-    let before = volume(&mut s);
-    let said = s.execute("solid.fillet", &json!({"edges": [[3, -10, 10]], "radius": 3.672})).unwrap_err().to_string();
-    assert!(said.contains("boss inside its band"), "{said}");
-    assert!((volume(&mut s) - before).abs() < 1e-9, "the part is as it was");
+    // the wall goes 4.8 out for each 12 up, so the round at its top and the fillet at its foot turn
+    // through the same angle, `turn`, and touch the two faces `half` times their radius from the edge
+    let slope = (4.8_f64 * 4.8 + 12.0 * 12.0).sqrt();
+    let turn = (4.8 / slope).det_acos();
+    let half = (12.0 / slope) / (1.0 + 4.8 / slope);
+    let bores = 2.0 * PI * bore * bore;
+    let before = (391.2 - 9.0 * (half - turn / 2.0)) * 40.0 + PI * tube * tube * tip - bores * (10.0 + tip);
+    let built = volume(&mut s);
+    assert!((built - before).abs() < 1e-5, "{built} against {before}");
+
+    run(&mut s, "solid.fillet", json!({"edges": [[3, -10, 10]], "radius": 3.672}));
+    let r = 3.672_f64;
+    let reach = r * half;
+    let section = r * r * (half - turn / 2.0);
+    // the fill over the tube, in strips along the wall, each `y` from the foot
+    let strips = 20_000_u32;
+    let over_tube: f64 = (0..strips)
+        .map(|i| {
+            let across = tube * (2.0 * (f64::from(i) + 0.5) / f64::from(strips) - 1.0);
+            let y = 1.8487 + across;
+            let height = r - (r * r - (reach - y) * (reach - y)).sqrt();
+            height * 2.0 * (tube * tube - across * across).sqrt() * 2.0 * tube / f64::from(strips)
+        })
+        .sum();
+    let expected = before + 40.0 * section - over_tube;
+    let filleted = volume(&mut s);
+    assert!((filleted - expected).abs() < 1e-5, "{filleted} against {expected}");
+
+    // inside a column of 0.6 around the tube's axis, which holds both bores: the tube up to its own
+    // top less the bores, and nothing else
+    run(&mut s, "solid.cylinder", json!({"radius": 0.6, "height": 13, "base": [8.7405, -11.8487, -1], "axis": [0, 0, 1], "operation": "intersect"}));
+    let (inside, column) = (volume(&mut s), (PI * 0.36 - bores) * (10.0 + tip));
+    assert!((inside - column).abs() < 1e-6, "{inside} against {column}");
 }
