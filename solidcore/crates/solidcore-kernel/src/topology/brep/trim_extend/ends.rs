@@ -808,10 +808,6 @@ pub(super) fn crosses(k: &Kernel, curves: &[(NewCurve, bool)], tol: f64) -> Resu
                 Err(e) => return searched(Err(e)),
             };
             let adjoin = apart == 1 || apart + 1 == n;
-            // met, but at no parameters: along a stretch of both
-            if !adjoin && found.params1.is_empty() {
-                return Ok(true);
-            }
             for (&on_a, &on_b) in found.params1.iter().zip(&found.params2) {
                 let again = if adjoin {
                     meet_again(k, &a.curve, &b.curve, on_a, on_b, tol)?
@@ -834,7 +830,8 @@ const HOLD_STEPS: u32 = 16;
 /// The meeting `met` of `line` and `target` the intersector found (the point, its parameter on
 /// `target` and on `line`), within the tolerance of both: the intersector takes two curves a
 /// thousandth apart for meeting (one that passes just beyond the other's end), so one not within
-/// it is settled on both curves, and `None` where they do not come that near.
+/// it is settled on both curves: where they meet, else where they came nearest on the way there (two
+/// that only touch have no point to settle on). `None` where they do not come that near.
 pub(super) fn held(
     k: &Kernel,
     line: &Curve,
@@ -847,29 +844,38 @@ pub(super) fn held(
         return Ok(Some(met));
     }
     let (on_target, on_line) = (target.natural_interval(), line.natural_interval());
+    // the nearest within the tolerance so far, and how near
+    let mut nearest: Option<(f64, (Point3, f64, f64))> = None;
+    let mut keep = |p: Point3, q: Point3, t: f64, along: f64| {
+        let gap = (q - p).length();
+        if gap <= tol && nearest.is_none_or(|(least, _)| gap < least) {
+            nearest = Some((gap, (p, t, along)));
+        }
+    };
     for _ in 0..HOLD_STEPS {
         let a = line.evaluate(k, along, 1, along >= on_line.max(), true)?;
         let b = target.evaluate(k, t, 1, t >= on_target.max(), true)?;
         let (Some(&p), Some(&u), Some(&q), Some(&v)) = (a.first(), a.get(1), b.first(), b.get(1))
         else {
-            return Ok(None);
+            break;
         };
+        keep(p, q, t, along);
         // the least squares step to where the two tangents come nearest
         let gap = q - p;
         let (uu, uv, vv) = (u.dot(u), u.dot(v), v.dot(v));
         let den = uu * vv - uv * uv;
         #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
         if !(den > 0.0) {
-            return Ok(None);
+            break;
         }
         let on_u = (gap.dot(u) * vv - gap.dot(v) * uv) / den;
         let on_v = (gap.dot(u) * uv - gap.dot(v) * uu) / den;
         along = on_line.clamp_value(along + on_u);
         t = on_target.clamp_value(t + on_v);
     }
-    let p = line.evaluate_point(k, along)?;
-    let near = (target.evaluate_point(k, t)? - p).length() <= tol;
-    Ok(near.then_some((p, t, along)))
+    let (p, q) = (line.evaluate_point(k, along)?, target.evaluate_point(k, t)?);
+    keep(p, q, t, along);
+    Ok(nearest.map(|(_, met)| met))
 }
 
 /// Whether `a` and `b`, which share a corner, meet away from it at their parameters `on_a` and

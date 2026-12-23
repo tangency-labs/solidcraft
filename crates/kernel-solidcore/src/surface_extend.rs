@@ -1614,8 +1614,8 @@ fn one_face(body: &Body, at: &[Vec3], kept: &[Vec3], distance: f64, mode: Extend
     let mut notes = Vec::new();
     let kept: Vec<[f64; 3]> = kept.iter().map(|p| [p.x, p.y, p.z]).collect();
     for (i, p) in at.iter().enumerate() {
-        let p = &if i == 0 { *p } else { still_there(body, &sheet, at.get(..i).unwrap_or_default(), *p)? };
-        let (next, note) = sheet.extend_sheet_measured([p.x, p.y, p.z], &kept, reach, distance, how, measure).map_err(|e| match e {
+        let on = if i == 0 { *p } else { still_there(body, &sheet, at.get(..i).unwrap_or_default(), *p)? };
+        let (next, note) = sheet.extend_sheet_measured([on.x, on.y, on.z], &kept, reach, distance, how, measure).map_err(|e| match e {
             // too far for the surface: the kernel's reason and the longest that works, kept
             // whole for a search for a length, worded where it is said ([`Refusal::error`])
             solidcraft_smlib::Error::ExtendTooFar { largest, why } => Refusal::TooFar { at: Some(*p), distance, why, largest },
@@ -1642,9 +1642,9 @@ fn one_face(body: &Body, at: &[Vec3], kept: &[Vec3], distance: f64, mode: Extend
 
 /// Where to pick, on `now`, the edge of one-face `body` that `p` picks: `now` is `body` with the
 /// edges picked ahead of it (at `ahead`) extended, which can cut an edge back at an inside corner.
-/// `p` itself where the edge still runs there, or is one of those itself (picked twice); else the
-/// middle of what is left of it, as the edge nearest `p` can be the one that cut it back by now.
-/// Refused where nothing is left.
+/// The middle of what is left of it, as by now the edge nearest `p` can be the one that cut it back,
+/// also where the picked edge still runs by `p`. `p` itself where the edge is one of those ahead
+/// (picked twice). Refused where nothing is left.
 fn still_there(body: &Body, now: &solidcraft_smlib::Brep, ahead: &[Vec3], p: Vec3) -> Result<Vec3> {
     let record = crate::native::brep_record(body)?;
     // What cannot be picked or read here is left to the extension to say.
@@ -1653,7 +1653,8 @@ fn still_there(body: &Body, now: &solidcraft_smlib::Brep, ahead: &[Vec3], p: Vec
     let Ok(curve) = ExactCurve::read(edge.parameters()) else { return Ok(p) };
     let (now, _) = body_from_smlib_ordered(now)?;
     let outline: Vec<usize> = (0..now.edge_count()).collect();
-    let slack = body.size() * 1e-5 + 1e-6;
+    // A neighbour carried on can be replaced by the line it runs along, a tolerance away.
+    let slack = (body.size() * 1e-5 + 1e-6).max(on_tolerance(&now, body));
     let [t0, t1] = edge.interval;
     let point = |f: f64| curve.point(t0 + (t1 - t0) * f);
     let on = |f: f64| -> Result<bool> {
@@ -1661,11 +1662,6 @@ fn still_there(body: &Body, now: &solidcraft_smlib::Brep, ahead: &[Vec3], p: Vec
         Ok(crate::distance::point_closest(q, &now, crate::distance::Members::Edges(&outline))?.is_none_or(|d| d.distance <= slack))
     };
     let samples: Vec<f64> = (0..=PICK_SAMPLES).map(|i| i as f64 / PICK_SAMPLES as f64).collect();
-    let off = |f: &f64| point(*f).map_or(f64::INFINITY, |q| q.dist(p));
-    let Some(nearest) = samples.iter().copied().min_by(|a, b| off(a).total_cmp(&off(b))) else { return Ok(p) };
-    if on(nearest)? {
-        return Ok(p);
-    }
     // Where the edge ends now, between a part that is `gone` and one that is `left`.
     let end = |mut gone: f64, mut left: f64| -> Result<f64> {
         for _ in 0..PICK_HALVINGS {
