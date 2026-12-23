@@ -175,10 +175,41 @@ fn a_wall_built_along_the_wrong_crossing_by_0_70_0_is_right_when_rebuilt() {
     run(&mut s, "edit.undo", json!({}));
     let rebuilt = volume(&mut s);
     assert!((rebuilt - 412.9331).abs() < 2e-4, "{rebuilt}");
-    // the issue's other walls that came out wrong the first time
-    for (wall, want) in [(0.4536383, 407.1733), (0.4649229, 416.7678)] {
+    // the issue's other walls that came out wrong the first time, and one 0.70.0 refuses
+    for (wall, want) in [(0.4536383, 407.1733), (0.4649229, 416.7678), (0.442, 397.2513)] {
         run(&mut s, "timeline.edit", json!({"feature": "Shell1", "set": {"thickness": wall}}));
         let got = volume(&mut s);
         assert!((got - want).abs() < 2e-4, "{wall} mm: {got} mm³, not {want}");
+    }
+}
+
+/// #37881: two lofts whose shells the SolidCraft 0.70.0 release CLI saved with part of a wall too
+/// thick, by up to 0.029 and 0.040 mm, with nothing said. Along the seam of two of the walls their
+/// angle changes sign, and past that their inside faces cross three times side by side; the
+/// intersection did not give the crossing at the seam, the right one. Opened, each part is shown as
+/// saved, and the rebuild behind Undo is right, as are walls beside it. The right volumes were
+/// measured on the solids: every point of the inside lies one wall from the outside.
+#[test]
+fn a_wall_built_beside_its_seam_by_0_70_0_is_right_when_rebuilt() {
+    for (file, was, want, others) in [
+        // (0.70.0 refuses 0.3 mm)
+        ("loft-shell-seam-crossing-0.70.0.sc", 482.1529, 482.0339, [(0.3, 455.6913), (0.33, 499.5338)]),
+        ("loft-shell-seam-crossing-slot-0.70.0.sc", 1324.7206, 1324.4569, [(0.77787, 1312.1934), (0.79, 1331.4059)]),
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut s = crate::session();
+        let said = run(&mut s, "doc.open", json!({"path": path})).to_string();
+        let volume = |s: &mut crate::Session| run(s, "inspect.measure", json!({}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+        let saved = volume(&mut s);
+        assert!((saved - was).abs() < 2e-4, "{file}: {saved}");
+        assert!(said.contains("came out differently") && said.contains("Undo"), "{file}: {said}");
+        run(&mut s, "edit.undo", json!({}));
+        let rebuilt = volume(&mut s);
+        assert!((rebuilt - want).abs() < 2e-4, "{file}: {rebuilt}");
+        for (wall, want) in others {
+            run(&mut s, "timeline.edit", json!({"feature": "Shell1", "set": {"thickness": wall}}));
+            let got = volume(&mut s);
+            assert!((got - want).abs() < 2e-4, "{file}, {wall} mm: {got} mm³, not {want}");
+        }
     }
 }

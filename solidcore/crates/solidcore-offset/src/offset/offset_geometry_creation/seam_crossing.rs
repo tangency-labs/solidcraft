@@ -556,3 +556,71 @@ pub(super) fn seam_intersection<O: ClassObject + Copy>(
         deviations: vec![deviation],
     }))
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::surface::plane::Plane;
+
+    /// Two planes through the `y` axis, each at `half` radians to the horizontal, and the plane
+    /// across the edge `x = z = 0` at `y = 2`, with the edge's images `shift` off it.
+    fn crossing(half: f64, shift: f64) -> Option<SeamCrossing> {
+        let k = Kernel::default();
+        let y = Vec3::new(0.0, 1.0, 0.0);
+        let domain = Extent2d::from_bounds(-10.0, -10.0, 10.0, 10.0);
+        let tilted = |s: f64| {
+            let x = Vec3::new(
+                crate::math::det::cos(half),
+                0.0,
+                s * crate::math::det::sin(half),
+            );
+            Surface::from(Plane::new(
+                Point3::ZERO,
+                x,
+                y,
+                crate::geom::vector2d::Vec2::new(1.0, 1.0),
+                &domain,
+            ))
+        };
+        let (a, b) = (tilted(1.0), tilted(-1.0));
+        let across = Across {
+            point: Point3::new(0.0, 2.0, 0.0),
+            along: y,
+            uv: [Point2::new(shift, 2.0), Point2::new(-shift, 2.0)],
+        };
+        SeamCrossing::solve(&k, [&a, &b], [&domain, &domain], &across).unwrap()
+    }
+
+    /// The crossing of two planes is found from points beside it, runs the way the edge does and
+    /// is no farther from them than they are apart; planes parallel to rounding have none.
+    #[test]
+    fn two_planes_cross_at_their_edge() {
+        let c = crossing(0.05, 0.01).unwrap();
+        assert!(
+            distance(c.point, Point3::new(0.0, 2.0, 0.0)) < 1e-12,
+            "{c:?}"
+        );
+        assert!(
+            distance(c.direction, Vec3::new(0.0, 1.0, 0.0)) < 1e-12,
+            "{c:?}"
+        );
+        assert!((c.sine - crate::math::det::sin(0.1)).abs() < 1e-12, "{c:?}");
+        assert!(c.beside_edge(0.0), "{c:?}");
+        assert!(crossing(1e-6, 0.01).is_none());
+    }
+
+    /// Curves drawn through solved points of a straight crossing lie on both surfaces.
+    #[test]
+    fn a_drawn_crossing_keeps_its_length_as_parameter() {
+        let c = crossing(0.05, 0.01).unwrap();
+        let mut next = c;
+        next.point = c.point + c.direction * 3.0;
+        next.uv = c.uv.map(|p| Point2::new(p.x, p.y + 3.0));
+        let [c3, uv1, _] = through(&[c, next]).unwrap();
+        let k = Kernel::default();
+        assert_eq!(c3.natural_interval(), uv1.natural_interval());
+        let p = c3.evaluate_point(&k, 1.0).unwrap();
+        assert!(distance(p, Point3::new(0.0, 3.0, 0.0)) < 1e-12, "{p:?}");
+    }
+}
