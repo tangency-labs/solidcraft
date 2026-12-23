@@ -6660,6 +6660,471 @@ fn a_sheet_moved_part_of_a_pixel_is_painted_where_it_now_is() {
     assert!(near(&stroked(&further), &vertices(&moved), 0.0), "where stroking it there paints");
 }
 
+/// The still sheet drawn once into a texture by the window's GPU and shown as one mesh (#32723).
+#[cfg(not(target_arch = "wasm32"))]
+mod still_sheet_on_the_gpu {
+    use super::*;
+    use crate::gpu::mesh_picture::test_window::Window;
+
+    /// A sheet whose ink is wider than the test's 400 × 300 point screen at 4 points a millimetre:
+    /// a 300 mm frame, a dashed line, an arc and a filled box in view 1, a small frame in view 2.
+    fn wide_sheet() -> Marks {
+        let ring =
+            |x: f64, width: f64| Loop2::polygon(&[Vec2::new(x, 0.0), Vec2::new(x + width, 0.0), Vec2::new(x + width, 20.0), Vec2::new(x, 20.0)]);
+        let stroke = |ring: Loop2| Item::Stroke { path: ring.segs.clone(), closed: true, width_mm: 0.5, pattern: None };
+        let dashed = Item::Stroke {
+            path: vec![Seg2::Line { a: Vec2::new(0.0, 30.0), b: Vec2::new(300.0, 30.0) }],
+            closed: false,
+            width_mm: 0.35,
+            pattern: Some(Dashes { lengths_mm: vec![5.0, 2.0], phase_mm: 0.0 }),
+        };
+        let arc = Item::Stroke {
+            path: vec![Seg2::Arc { center: Vec2::new(60.0, 10.0), radius: 8.0, start: 0.0, sweep: std::f64::consts::PI }],
+            closed: false,
+            width_mm: 0.25,
+            pattern: None,
+        };
+        let fill = Item::Fill { region: Region2 { outer: ring(100.0, 15.0), holes: vec![] } };
+        let scene = Scene {
+            size_mm: Vec2::new(300.0, 40.0),
+            groups: vec![
+                Group { object: 1, kind: ObjectKind::View, items: vec![stroke(ring(0.0, 300.0)), dashed, arc, fill] },
+                Group { object: 2, kind: ObjectKind::View, items: vec![stroke(ring(20.0, 30.0))] },
+            ],
+            fonts: Vec::new(),
+            clips: Vec::new(),
+        };
+        let marks = Marks::of(&scene, 7, 0.01);
+        assert!(marks.error.is_none(), "{:?}", marks.error);
+        marks
+    }
+
+    const SCREEN: egui::Vec2 = egui::vec2(400.0, 300.0);
+
+    fn visible() -> Aabb2 {
+        Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) }
+    }
+
+    /// 4 points a millimetre, the paper's origin at (20, 230): its ink reaches x 1220.
+    fn at() -> OnScreen {
+        OnScreen { centre: egui::Pos2::new(20.0, 230.0), target: Vec2::ZERO, scale: 4.0 }
+    }
+
+    /// `at` moved `points` whole points left on screen.
+    fn panned(at: &OnScreen, points: f64) -> OnScreen {
+        OnScreen { target: Vec2::new(at.target.x + points / at.scale, at.target.y), ..*at }
+    }
+
+    /// One frame of `paint` on a `screen` at one pixel a point, painted by `window` as a runner paints
+    /// it (callbacks prepared first): its shapes and its pixels.
+    fn frame(
+        ctx: &egui::Context,
+        window: &Window,
+        screen: egui::Vec2,
+        mut paint: impl FnMut(&egui::Painter),
+    ) -> (Vec<egui::epaint::ClippedShape>, Vec<u8>) {
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)), ..Default::default() };
+        // The frame's textures go to the window, as a runner hands them over: a CPU picture is one.
+        let mut out = ctx.run_ui(input, |ui| paint(ui.painter()));
+        window.textures(&out.textures_delta);
+        out.textures_delta.clear();
+        let jobs = ctx.tessellate(out.shapes.clone(), out.pixels_per_point);
+        let pixels = window.paint(&jobs, [screen.x as u32, screen.y as u32], out.pixels_per_point, true);
+        (out.shapes, pixels)
+    }
+
+    /// The texture of each mesh in `shapes`.
+    fn mesh_textures(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::TextureId> {
+        shapes.iter().filter_map(|clipped| if let egui::Shape::Mesh(mesh) = &clipped.shape { Some(mesh.texture_id) } else { None }).collect()
+    }
+
+    /// Whether `shapes` show the still ink as one GPU picture and none of its runs' meshes.
+    fn one_gpu_picture(shapes: &[egui::epaint::ClippedShape]) -> bool {
+        let textures = mesh_textures(shapes);
+        textures.len() == 1 && matches!(textures[0], egui::TextureId::User(_))
+    }
+
+    fn largest_difference(a: &[u8], b: &[u8]) -> u8 {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0)
+    }
+
+    /// The still sheet drawn on the GPU looks as its kept meshes do, within one 8-bit step: all of it
+    /// on screen (as at fit), and zoomed in with most of it off screen.
+    #[test]
+    fn a_still_sheet_drawn_on_the_gpu_looks_as_its_meshes_do() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        let pictures = PictureTextures::default();
+        for at in [OnScreen { scale: 1.2, ..at() }, OnScreen { scale: 10.0, ..at() }] {
+            let marks = wide_sheet();
+            let ctx = egui::Context::default();
+            let (_, meshes) =
+                frame(&ctx, &window, SCREEN, |painter| marks.paint_with(painter, &at, visible(), [Color32::WHITE; 5], 1.0, &pictures, &[], None));
+            let (shapes, gpu) = frame(&ctx, &window, SCREEN, |painter| {
+                marks.paint_with(painter, &at, visible(), [Color32::WHITE; 5], 1.0, &pictures, &[], Some(&maker))
+            });
+            assert!(one_gpu_picture(&shapes), "at {} points a millimetre the ink is one picture: {:?}", at.scale, mesh_textures(&shapes));
+            assert!(meshes.as_chunks::<4>().0.iter().any(|p| p[..3] != [0, 0, 0]), "the ink shows");
+            let difference = largest_difference(&meshes, &gpu);
+            assert!(difference <= 1, "at {} points a millimetre: {difference}", at.scale);
+        }
+    }
+
+    /// Held still or panned within its margin, the sheet asks the GPU for its picture once (on the
+    /// first frame): each frame after that sends the picture's one mesh and none of the runs'.
+    #[test]
+    fn a_pan_within_the_picture_draws_nothing_again() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        let (marks, ctx, pictures) = (wide_sheet(), egui::Context::default(), PictureTextures::default());
+        let mut at = at();
+        for n in 0..90 {
+            if n < 60 {
+                at = panned(&at, 1.0);
+            }
+            let (shapes, _) = frame(&ctx, &window, SCREEN, |painter| {
+                marks.paint_with(painter, &at, visible(), [Color32::BLACK; 5], 1.0, &pictures, &[], Some(&maker))
+            });
+            assert!(one_gpu_picture(&shapes), "frame {n}: {:?}", mesh_textures(&shapes));
+        }
+        assert_eq!(maker.asks(), 1, "drawn once over 60 panned and 30 held frames");
+    }
+
+    /// A pan that shows ink past the picture's margin draws it again, once.
+    #[test]
+    fn a_pan_past_the_picture_draws_it_again_once() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        let (marks, ctx, pictures) = (wide_sheet(), egui::Context::default(), PictureTextures::default());
+        let paint = |at: &OnScreen| {
+            frame(&ctx, &window, SCREEN, |painter| marks.paint_with(painter, at, visible(), [Color32::BLACK; 5], 1.0, &pictures, &[], Some(&maker))).0
+        };
+        paint(&at());
+        // The margin is a quarter of the screen each way: 100 points across.
+        let past = panned(&at(), 150.0);
+        let shapes = paint(&past);
+        assert!(one_gpu_picture(&shapes));
+        assert_eq!(maker.asks(), 2, "drawn again for the pan past it");
+        for points in 1..=10 {
+            paint(&panned(&past, f64::from(points)));
+        }
+        assert_eq!(maker.asks(), 2, "and not for the small pans after it");
+    }
+
+    /// A pan by parts of a pixel draws the GPU picture again only once the sheet rests, and then once,
+    /// at the sheet's place within a pixel (#32725): not at each step, as a phase change alone did.
+    #[test]
+    fn a_pan_by_parts_of_a_pixel_draws_the_picture_again_once_at_rest() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        let (marks, ctx, pictures) = (wide_sheet(), egui::Context::default(), PictureTextures::default());
+        let paint = |at: &OnScreen| {
+            frame(&ctx, &window, SCREEN, |painter| marks.paint_with(painter, at, visible(), [Color32::BLACK; 5], 1.0, &pictures, &[], Some(&maker))).0
+        };
+        let mut at = at();
+        paint(&at);
+        for step in 0..30 {
+            at = panned(&at, 0.37);
+            assert!(one_gpu_picture(&paint(&at)), "step {step}");
+        }
+        assert_eq!(maker.asks(), 1, "30 pan steps of 0.37 pixels draw nothing again");
+        // Each frame is a sixtieth of a second on the context's clock: 30 frames rest half a second.
+        for _ in 0..30 {
+            paint(&at);
+        }
+        assert_eq!(maker.asks(), 2, "the rest draws it once");
+        let phase = marks.ink.lock().unwrap().as_ref().map(|ink| ink.key.phase);
+        assert_eq!(phase, Some(phase_of(at.screen(Vec2::ZERO), 1.0)), "at the sheet's place within a pixel");
+    }
+
+    /// Where the GPU takes no picture, a pan by parts of a pixel makes the sheet's meshes again at each
+    /// place within a pixel, as before #32725: a place is kept until a rest only while a picture shows it.
+    #[test]
+    fn a_pan_by_parts_of_a_pixel_without_a_picture_makes_the_meshes_at_each_phase() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        maker.refuse_pictures();
+        let (marks, ctx, pictures) = (wide_sheet(), egui::Context::default(), PictureTextures::default());
+        let mut at = at();
+        for step in 0..10 {
+            let (shapes, _) = frame(&ctx, &window, SCREEN, |painter| {
+                marks.paint_with(painter, &at, visible(), [Color32::BLACK; 5], 1.0, &pictures, &[], Some(&maker))
+            });
+            let textures = mesh_textures(&shapes);
+            assert!(!textures.is_empty() && textures.iter().all(|id| *id == egui::TextureId::default()), "step {step}: the meshes: {textures:?}");
+            let phase = marks.ink.lock().unwrap().as_ref().map(|ink| ink.key.phase);
+            assert_eq!(phase, Some(phase_of(at.screen(Vec2::ZERO), 1.0)), "step {step}: made at the sheet's place within a pixel");
+            at = panned(&at, 0.37);
+        }
+        assert_eq!(maker.asks(), 0);
+    }
+
+    /// A draw the device refuses once its texture exists falls back: the next frame paints the sheet's
+    /// meshes, not the texture as wgpu left it, and the picture isn't asked for again.
+    #[test]
+    fn a_refused_draw_paints_the_meshes_from_the_next_frame_and_asks_no_more() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        maker.refuse_draws();
+        let (marks, ctx, pictures) = (wide_sheet(), egui::Context::default(), PictureTextures::default());
+        let paint = || {
+            frame(&ctx, &window, SCREEN, |painter| {
+                marks.paint_with(painter, &at(), visible(), [Color32::BLACK; 5], 1.0, &pictures, &[], Some(&maker))
+            })
+            .0
+        };
+        assert!(one_gpu_picture(&paint()), "the first frame asks for the picture");
+        assert_eq!((maker.textures_made(), maker.asks()), (1, 1), "its texture was made");
+        for n in 0..5 {
+            let textures = mesh_textures(&paint());
+            assert!(!textures.is_empty() && textures.iter().all(|id| *id == egui::TextureId::default()), "frame {n}: the meshes: {textures:?}");
+        }
+        assert_eq!(maker.asks(), 1, "not asked again");
+    }
+
+    /// The sheet's marks but those of `except` painted as meshes, from marks that kept nothing: what the
+    /// GPU's picture must look like.
+    fn as_meshes(ctx: &egui::Context, window: &Window, at: &OnScreen, except: &[u64]) -> Vec<u8> {
+        let (marks, pictures) = (wide_sheet(), PictureTextures::default());
+        frame(ctx, window, SCREEN, |painter| marks.paint_with(painter, at, visible(), [Color32::WHITE; 5], 1.0, &pictures, except, None)).1
+    }
+
+    /// How many pictures the ink set aside holds, and whether the ink shown holds one.
+    fn pictures_kept(marks: &Marks) -> (usize, bool) {
+        let aside = marks.ink_before.lock().unwrap().iter().filter(|ink| ink.picture.is_some()).count();
+        (aside, marks.ink.lock().unwrap().as_ref().is_some_and(|ink| ink.picture.is_some()))
+    }
+
+    /// What a drag lays out where it goes is out of the sheet's GPU picture from the first frame that
+    /// leaves it out, and back in it on the first frame after the drag: the picture made without it is
+    /// not shown again. Each is drawn once however long it shows, and the ink set aside holds none.
+    #[test]
+    fn a_dragged_object_leaves_the_gpu_picture_and_comes_back_after_the_drag() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        let (marks, ctx, pictures) = (wide_sheet(), egui::Context::default(), PictureTextures::default());
+        let (whole, without) = (as_meshes(&ctx, &window, &at(), &[]), as_meshes(&ctx, &window, &at(), &[2]));
+        assert!(largest_difference(&whole, &without) > 100, "the dragged object shows on the sheet");
+        let steps: [(&str, &[u64], &[u8]); 4] =
+            [("still", &[], &whole), ("dragged", &[2], &without), ("after the drag", &[], &whole), ("dragged again", &[2], &without)];
+        for (n, (step, except, want)) in steps.into_iter().enumerate() {
+            for held in 0..5 {
+                let (shapes, pixels) = frame(&ctx, &window, SCREEN, |painter| {
+                    marks.paint_with(painter, &at(), visible(), [Color32::WHITE; 5], 1.0, &pictures, except, Some(&maker))
+                });
+                assert!(one_gpu_picture(&shapes), "{step}, frame {held}: {:?}", mesh_textures(&shapes));
+                let difference = largest_difference(want, &pixels);
+                assert!(difference <= 1, "{step}, frame {held}: {difference}");
+                assert_eq!(pictures_kept(&marks), (0, true), "{step}, frame {held}: only the ink shown holds a picture");
+            }
+            assert_eq!(maker.asks(), n as u64 + 1, "{step}: drawn once, on its first frame");
+        }
+    }
+
+    /// An object picked up before a pan by parts of a pixel has rested leaves the picture at once: the
+    /// ink kept through the pan still has it. The pan rule then holds for the sheet without it too.
+    #[test]
+    fn an_object_dragged_before_a_pan_rests_leaves_the_gpu_picture_at_once() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        let (marks, ctx, pictures) = (wide_sheet(), egui::Context::default(), PictureTextures::default());
+        let paint = |at: &OnScreen, except: &[u64]| {
+            frame(&ctx, &window, SCREEN, |painter| {
+                marks.paint_with(painter, at, visible(), [Color32::WHITE; 5], 1.0, &pictures, except, Some(&maker))
+            })
+        };
+        paint(&at(), &[]);
+        let mut at = panned(&at(), 0.37);
+        paint(&at, &[]);
+        assert_eq!(maker.asks(), 1, "the pan keeps the picture");
+        let (shapes, pixels) = paint(&at, &[2]);
+        assert!(one_gpu_picture(&shapes), "{:?}", mesh_textures(&shapes));
+        let difference = largest_difference(&as_meshes(&ctx, &window, &at, &[2]), &pixels);
+        assert!(difference <= 1, "drawn without it, at the sheet's place within a pixel: {difference}");
+        for _ in 0..5 {
+            at = panned(&at, 0.37);
+            paint(&at, &[2]);
+        }
+        assert_eq!(maker.asks(), 2, "the pan keeps the picture without it as well");
+    }
+
+    /// The device refusing the draw a drag's pickup asks for: from the next frame the sheet's meshes
+    /// show, without the dragged object, and with it again after the drag. Nothing is asked again.
+    #[test]
+    fn a_draw_refused_during_a_drag_paints_the_meshes_without_the_dragged_object() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        let (marks, ctx, pictures) = (wide_sheet(), egui::Context::default(), PictureTextures::default());
+        let paint = |except: &[u64]| {
+            frame(&ctx, &window, SCREEN, |painter| {
+                marks.paint_with(painter, &at(), visible(), [Color32::WHITE; 5], 1.0, &pictures, except, Some(&maker))
+            })
+        };
+        assert!(one_gpu_picture(&paint(&[]).0), "the still sheet's picture");
+        maker.refuse_draws();
+        assert!(one_gpu_picture(&paint(&[2]).0), "the pickup's frame asks for the picture without it");
+        let steps: [(&str, &[u64]); 2] = [("dragged", &[2]), ("after the drag", &[])];
+        for (step, except) in steps {
+            let want = as_meshes(&ctx, &window, &at(), except);
+            for held in 0..3 {
+                let (shapes, pixels) = paint(except);
+                let textures = mesh_textures(&shapes);
+                assert!(
+                    !textures.is_empty() && textures.iter().all(|id| *id == egui::TextureId::default()),
+                    "{step}, frame {held}: the meshes: {textures:?}"
+                );
+                let difference = largest_difference(&want, &pixels);
+                assert!(difference <= 1, "{step}, frame {held}: {difference}");
+            }
+        }
+        assert_eq!(maker.asks(), 2, "the refused picture is not asked for again");
+    }
+
+    /// In the app, a dimension dragged on a sheet the GPU draws is out of the sheet's picture for the
+    /// whole drag, and in the picture made after the release.
+    #[test]
+    fn a_dimension_drag_leaves_it_out_of_the_apps_gpu_picture() {
+        let Some(window) = Window::new() else { return };
+        let (mut h, id, from) = plate_dimension_selected();
+        h.app.mesh_pictures = window.pictures();
+        settle(&mut h);
+        let shown = |h: &Harness| {
+            let marks = h.app.drawing_workspace.page.marks.as_ref().unwrap();
+            let kept = marks.ink.lock().unwrap();
+            let ink = kept.as_ref().expect("the sheet's ink is kept");
+            let gpu = ink.picture.as_ref().is_some_and(|picture| matches!(picture.texture, PictureTexture::Gpu(_)));
+            (gpu, ink.key.except.clone())
+        };
+        assert_eq!(shown(&h), (true, vec![]), "the still sheet is the GPU's picture");
+        let by = egui::vec2(60.0, -40.0);
+        drag_in_frames(&mut h, from, by, 20);
+        assert_eq!(shown(&h), (true, vec![id]), "dragged, it is out of the picture");
+        release(&mut h, from + by);
+        settle(&mut h);
+        assert_eq!(shown(&h), (true, vec![]), "let go, it is in the picture again");
+    }
+
+    /// A zoom, another colour, a larger canvas or another pixel density draws the picture again, once each.
+    #[test]
+    fn a_zoom_a_colour_a_scale_or_a_resize_draws_the_picture_again() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        let (marks, ctx, pictures) = (wide_sheet(), egui::Context::default(), PictureTextures::default());
+        let zoomed = OnScreen { scale: 5.0, ..at() };
+        let red = [Color32::RED; 5];
+        let steps: [(&str, OnScreen, [Color32; 5], f32, egui::Vec2); 5] = [
+            ("first", at(), [Color32::BLACK; 5], 1.0, SCREEN),
+            ("zoom", zoomed, [Color32::BLACK; 5], 1.0, SCREEN),
+            ("colour", zoomed, red, 1.0, SCREEN),
+            ("resize", zoomed, red, 1.0, egui::vec2(800.0, 300.0)),
+            ("pixels a point", zoomed, red, 2.0, egui::vec2(800.0, 300.0)),
+        ];
+        for (n, (step, at, colours, ppp, screen)) in steps.into_iter().enumerate() {
+            for _ in 0..2 {
+                frame(&ctx, &window, screen, |painter| marks.paint_with(painter, &at, visible(), colours, ppp, &pictures, &[], Some(&maker)));
+            }
+            assert_eq!(maker.asks(), n as u64 + 1, "{step}: drawn once more, on its first frame only");
+        }
+    }
+
+    /// A sheet with a shaded view's picture is painted mark by mark, as before: no GPU picture.
+    #[test]
+    fn a_sheet_with_pictures_keeps_its_meshes_path() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        let rect = Aabb2 { min: Vec2::new(10.0, 10.0), max: Vec2::new(30.0, 30.0) };
+        let marks = Marks::of(&picture_scene(7, rect, 1.0, None), 1, 0.01);
+        let (ctx, pictures) = (egui::Context::default(), PictureTextures::default());
+        frame(&ctx, &window, SCREEN, |painter| marks.paint_with(painter, &at(), visible(), [Color32::BLACK; 5], 1.0, &pictures, &[], Some(&maker)));
+        assert_eq!(maker.asks(), 0);
+    }
+
+    /// When the device is lost the sheet paints its kept meshes; the maker for the new device draws the
+    /// picture again on it, never showing the old device's texture.
+    #[test]
+    fn a_lost_device_falls_back_then_draws_on_the_new_one() {
+        let (Some(old), Some(new)) = (Window::new(), Window::new()) else { return };
+        let (old_maker, new_maker) = (old.pictures().unwrap(), new.pictures().unwrap());
+        let (marks, ctx, pictures) = (wide_sheet(), egui::Context::default(), PictureTextures::default());
+        let paint = |window: &Window, gpu: Option<&crate::gpu::mesh_picture::MeshPictures>| {
+            frame(&ctx, window, SCREEN, |painter| marks.paint_with(painter, &at(), visible(), [Color32::BLACK; 5], 1.0, &pictures, &[], gpu)).0
+        };
+        assert!(one_gpu_picture(&paint(&old, Some(&old_maker))));
+        let between = mesh_textures(&paint(&new, None));
+        assert!(!between.is_empty() && between.iter().all(|id| *id == egui::TextureId::default()), "the kept meshes: {between:?}");
+        let shapes = paint(&new, Some(&new_maker));
+        assert!(one_gpu_picture(&shapes));
+        assert_eq!((old_maker.asks(), new_maker.asks()), (1, 1), "drawn again on the new device");
+        let id = mesh_textures(&shapes)[0];
+        assert!(new.renderer.read().texture(&id).is_some(), "the picture's texture is the new device's");
+    }
+
+    /// While a view is dragged, each frame sends the dragged view's picture and the still sheet's one
+    /// mesh, and nothing of the still runs: the still sheet adds no tessellation to a moving frame.
+    #[test]
+    fn a_dragged_section_view_tessellates_only_its_own_shapes() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        let (marks, ctx, pictures) = (wide_sheet(), egui::Context::default(), PictureTextures::default());
+        for step in 0..20 {
+            let dragged = panned(&at(), -f64::from(step));
+            let (shapes, _) = frame(&ctx, &window, SCREEN, |painter| {
+                marks.paint_with(painter, &at(), visible(), [Color32::BLACK; 5], 1.0, &pictures, &[], Some(&maker));
+                marks.paint_dragged(painter, &dragged, visible(), 1.0, &pictures, &[], &[2], &[], Color32::RED);
+            });
+            let textures = mesh_textures(&shapes);
+            let still = textures.iter().filter(|id| matches!(id, egui::TextureId::User(_))).count();
+            let drag = textures.iter().filter(|id| matches!(id, egui::TextureId::Managed(id) if *id != 0)).count();
+            assert_eq!((still, drag, textures.len()), (1, 1, 2), "step {step}: {textures:?}");
+        }
+        assert_eq!(maker.asks(), 1, "the still sheet is drawn once");
+    }
+
+    /// A dragged object's picture drawn on the GPU looks as the CPU's picture of it does, within one
+    /// 8-bit step, held and moved: one maker draws the still sheet and the drag (#32723).
+    #[test]
+    fn a_drag_picture_from_the_gpu_equals_the_cpu_picture() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        let pictures = PictureTextures::default();
+        for step in [0.0, 7.0] {
+            let dragged = panned(&at(), -step);
+            let paint = |gpu: Option<&crate::gpu::mesh_picture::MeshPictures>| {
+                let marks = wide_sheet();
+                let ctx = egui::Context::default();
+                frame(&ctx, &window, SCREEN, |painter| {
+                    marks.paint_dragged_group(painter, &dragged, visible(), 1.0, &pictures, &[], &[1, 2], &[], Color32::RED, 0, gpu);
+                })
+            };
+            let (_, cpu) = paint(None);
+            let (shapes, gpu) = paint(Some(&maker));
+            assert!(one_gpu_picture(&shapes), "moved {step}: the drag is one GPU picture: {:?}", mesh_textures(&shapes));
+            assert!(cpu.as_chunks::<4>().0.iter().any(|p| p[..3] != [0, 0, 0]), "the drag shows");
+            let difference = largest_difference(&cpu, &gpu);
+            assert!(difference <= 1, "moved {step}: {difference}");
+        }
+    }
+
+    /// With no GPU maker a drag's picture is still one picture, drawn on the CPU and uploaded as
+    /// egui's own texture, and the maker is never asked.
+    #[test]
+    fn a_drag_picture_without_a_gpu_is_drawn_by_the_cpu() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        let (marks, ctx, pictures) = (wide_sheet(), egui::Context::default(), PictureTextures::default());
+        for step in 0..5 {
+            let dragged = panned(&at(), -f64::from(step));
+            let (shapes, _) = frame(&ctx, &window, SCREEN, |painter| {
+                marks.paint_dragged_group(painter, &dragged, visible(), 1.0, &pictures, &[], &[2], &[], Color32::RED, 0, None);
+            });
+            let textures = mesh_textures(&shapes);
+            assert!(matches!(textures.as_slice(), [egui::TextureId::Managed(id)] if *id != 0), "step {step}: one CPU picture: {textures:?}");
+        }
+        assert_eq!(maker.asks(), 0);
+    }
+}
+
 /// What a sheet drag moves is tessellated once, on the drag's first frame: the frames after it
 /// paint the same meshes moved as far as the drag has gone, as one picture of them (#30733), which
 /// shows what stroking its marks there paints, and nothing of what stays put (#30731).
