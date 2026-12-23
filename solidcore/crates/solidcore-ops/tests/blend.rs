@@ -36057,6 +36057,102 @@ fn a_cancel_during_the_chamfer_through_a_bore_stands() {
     assert_eq!(volume(&b), before, "cancelled, yet changed");
 }
 
+/// The whole foot of a loft from a circle to a hexagon on a plate, rounded 1 mm
+/// (tangency-labs/solidcraft#36654). Neighbouring walls have knot lines 3e-7 apart in the
+/// parameter, and the intersection of their offsets stopped on both, 3.1e-5 mm apart, within its
+/// own tolerance of 4e-5: the round came out open and was refused. 0.69.0 builds it.
+///
+/// The round adds, at each point of the foot, the area between the plate, the wall and the ball's
+/// arc, `r^2 (cot(h) - (pi/2 - h))` for the half angle `h` between plate and wall, carried round at
+/// its centroid. The walls twist, so the sum is near and not exact: 20.483 against 20.451 mm^3.
+#[test]
+fn a_circle_to_hexagon_loft_s_foot_is_rounded() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+    let hex = [
+        [12.5, -7.5],
+        [12.5, 7.5],
+        [0.0, 15.0],
+        [-12.5, 7.5],
+        [-12.5, -7.5],
+        [0.0, -15.0],
+    ];
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: [a[0], a[1], 20.0],
+        end: [b[0], b[1], 20.0],
+    };
+    let top = (0..6).map(|i| line(hex[i], hex[(i + 1) % 6])).collect();
+    // each arc of the circle runs between the directions of its side's two corners
+    let spans: Vec<(f64, f64)> = (0..6)
+        .map(|i| {
+            let [a, b] = [hex[i], hex[(i + 1) % 6]].map(|p| p[1].atan2(p[0]));
+            (a, if b < a { b + 2.0 * PI } else { b })
+        })
+        .collect();
+    let circle = spans
+        .iter()
+        .map(|&(start, end)| Curve::Arc {
+            center: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 10.0,
+            start,
+            end,
+        })
+        .collect();
+    let post = solidcore_ops::sweep::loft_leaving(
+        &[circle, top],
+        1,
+        true,
+        [solidcore_ops::sweep::LoftLeave::default(); 2],
+        // spaced as 0.69.0 did: its volume is held below
+        true,
+    )
+    .unwrap();
+    let plate = make_box([-40., -25., -10.], [80., 50., 10.]).unwrap();
+    let body = boolean(plate, post, BooleanOp::Union).unwrap().unwrap();
+    let edges: Vec<usize> = spans
+        .iter()
+        .map(|(start, end)| 0.5 * (start + end))
+        .map(|a| edge_at(&body, [10.0 * a.cos(), 10.0 * a.sin(), 0.0]))
+        .collect();
+    let before = body.volume(1e-10).unwrap();
+    let made = blend(&body, Blend::Round, &edges, &[1.0], &[], Corners::Filled).unwrap();
+    assert_eq!(made.dropped, vec![false; 6]);
+    body.check_solid().unwrap();
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+
+    let mut sections = 0.0;
+    let steps = 200;
+    for (i, &(start, end)) in spans.iter().enumerate() {
+        let (a, b) = (hex[i], hex[(i + 1) % 6]);
+        for j in 0..steps {
+            let t = (f64::from(j) + 0.5) / f64::from(steps);
+            let (s, c) = (start + (end - start) * t).sin_cos();
+            let above = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+            let lean = ((above[0] * c + above[1] * s - 10.0) / 20.0).atan();
+            let h = 0.5 * (0.5 * PI - lean);
+            let (tangent, beside) = (1.0 / h.tan(), 0.5 * PI - h);
+            let area = tangent - beside;
+            // the centroids of the kite to the ball's centre and of the ball's sector in it, along
+            // the bisector from the foot
+            let to_centre = 1.0 / h.sin();
+            let kite = (tangent * h.cos() + to_centre) / 3.0;
+            let sector = to_centre - 2.0 * beside.sin() / (3.0 * beside);
+            let out = (tangent * kite - beside * sector) / area * h.cos();
+            sections += area * (10.0 + out) * (end - start) / f64::from(steps);
+        }
+    }
+    let volume = body.volume(1e-10).unwrap();
+    let added = volume - before;
+    assert!(
+        (added - sections).abs() < 0.005 * sections,
+        "{added} vs {sections} by sections"
+    );
+    // 0.69.0's own
+    assert!((volume - 48_672.627_963).abs() < 1e-3, "{volume}");
+}
+
 /// A planar link between two tangent bends. The R20 wall and R5 ramp
 /// change support at y = -9.603 and -9.024 respectively. The ball centre
 /// reaches them at -9.172 and -9.377 for R1.5, in the opposite order.
