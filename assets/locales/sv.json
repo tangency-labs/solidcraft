@@ -1169,7 +1169,7 @@
   "cmd.sketch_copy": "Kopiera skissobjekt",
   "cmd.sketch_cut": "Klipp ut skissobjekt",
   "cmd.sketch_delete": "Ta bort skissobjekt",
-  "cmd.sketch_dimension_text": "Flytta mått-text",
+  "cmd.sketch_dimension_text": "Flytta måttext",
   "cmd.sketch_drag": "Dra skissgeometri",
   "cmd.sketch_drag_end": "Avsluta skissdragning",
   "cmd.sketch_draw_dimensioned": "Rita måttsatt skissgeometri",
