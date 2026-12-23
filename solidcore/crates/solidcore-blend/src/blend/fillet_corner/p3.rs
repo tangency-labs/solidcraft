@@ -1264,7 +1264,13 @@ impl FilletCorner {
                                     BlendCornerEvent::Join,
                                     BlendEnd::OnEndFace,
                                 ))
-                            } else if p1::check_nx1_degeneracy(k, b, vertex, eu0)? {
+                            } else if p1::check_nx1_degeneracy_status_tol(
+                                k,
+                                b,
+                                vertex,
+                                eu0,
+                                tan_tol_deg.min(crate::geom::tol::ANG_TOL_DEG),
+                            )?? {
                                 // Not upstream (#16654): two edges of one pair of faces meet
                                 // at an angle only where those faces touch tangentially (two
                                 // tubes of one radius), and both blends shrink to the vertex
@@ -1382,11 +1388,21 @@ impl FilletCorner {
                                         reason: MIXED_CORNER_RAILS_CROSS,
                                     });
                                 }
-                                // Not upstream (SolidCraft #23136): between planes, two
-                                // chamfers' corner is closed by the plane through its
-                                // three vertices
+                                // Not upstream (SolidCraft #23136, #35737): two chamfers'
+                                // corner gets its closing face (`create_planar_surface` of
+                                // the start vertices of its fillet edges) where the faces at
+                                // the vertex other than the chamfered edges' common face are
+                                // planes. Measured with a cylinder as the common face
+                                // (#35737's hollowed quarter cylinder): the body checks and
+                                // the volume gained is the integral's within 1e-9
                                 let mut c = make(FilletCornerKind::ThreeByTwoMixed);
-                                c.chamfer = is_chamfer_corner && faces_are_planes(b, vertex)?;
+                                c.chamfer = is_chamfer_corner
+                                    && faces_off_the_common_one_are_planes(
+                                        b,
+                                        vertex,
+                                        edge_of(b, eu0)?,
+                                        edge_of(b, eu1_)?,
+                                    )?;
                                 Some(c)
                             } else if pinched_across_smooth_edges(
                                 k,
@@ -2916,12 +2932,23 @@ pub const MIXED_CORNER_OF_FOUR_EDGES: &str = "a convex and a concave round meeti
 pub const MIXED_CORNER_RAILS_CROSS: &str =
     "a corner whose edges differ in convexity, where the rails cross, is not supported (#2256)";
 
-/// Not upstream (SolidCraft #23136): whether every face at `vertex` is a plane.
+/// Not upstream (SolidCraft #23136, #35737): whether the faces at `vertex` are planes,
+/// a face that both `edge1` and `edge2` bound (their common face) left out of the test.
 ///
 /// # Errors
 /// Those of the topology reads.
-fn faces_are_planes(b: &Brep, vertex: VertexId) -> Result<bool> {
+fn faces_off_the_common_one_are_planes(
+    b: &Brep,
+    vertex: VertexId,
+    edge1: EdgeId,
+    edge2: EdgeId,
+) -> Result<bool> {
+    let of1 = edge::faces(b, edge1, None)?;
+    let of2 = edge::faces(b, edge2, None)?;
     for face in vertex_of::faces(b, vertex)? {
+        if of1.contains(&face) && of2.contains(&face) {
+            continue;
+        }
         let surface = b.face(face)?.surface.as_ref();
         if !surface.is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_))) {
             return Ok(false);
@@ -3191,8 +3218,10 @@ fn pinched_across_smooth_edges(
             return Ok(false);
         }
     }
+    let normal_tol_deg = tol_deg.min(crate::geom::tol::ANG_TOL_DEG);
     for eu in blended {
-        if !p1::check_nx1_degeneracy_status(k, b, vertex, eu)?.unwrap_or(false) {
+        if !p1::check_nx1_degeneracy_status_tol(k, b, vertex, eu, normal_tol_deg)?.unwrap_or(false)
+        {
             return Ok(false);
         }
     }
