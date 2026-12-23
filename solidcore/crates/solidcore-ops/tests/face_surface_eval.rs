@@ -284,18 +284,34 @@ fn an_offset_sheets_curvature_is_its_definitions() {
         .flat_map(|&(x, y)| [[x, y, 0.0], [x, y, 20.0]])
         .collect();
     let (u_knots, v_knots) = (vec![0., 0., 0., 1., 1., 1.], vec![0., 0., 1., 1.]);
-    // the face's net is the parabola itself, 2 off the definition, so a reading of the net shows
+    // the face's net is the parabola itself, 2 off the definition, so a reading of the net shows;
+    // it is raised to degree 3 each way, the least an offset's proof takes
+    let third = 1.0 / 3.0;
+    let cubic = vec![0., 0., 0., 0., 1., 1., 1., 1.];
     let net = Surface::Spline {
-        u_knots: u_knots.clone(),
-        v_knots: v_knots.clone(),
-        points: points.chunks(2).map(<[[f64; 3]]>::to_vec).collect(),
+        u_knots: cubic.clone(),
+        v_knots: cubic,
+        points: [
+            (-10.0, 0.0),
+            (-10.0 * third, 20.0 * third),
+            (10.0 * third, 20.0 * third),
+            (10.0, 0.0),
+        ]
+        .iter()
+        .map(|&(x, y)| {
+            [0.0, 20.0 * third, 40.0 * third, 20.0]
+                .iter()
+                .map(|&z| [x, y, z])
+                .collect()
+        })
+        .collect(),
     };
     let (mut record, _) = make_box([0.0; 3], [1.0; 3]).unwrap().to_record().unwrap();
     let f = &mut record.faces[0];
     f.nurbs = Some(net);
     f.domain = [[0.0, 1.0], [0.0, 1.0]];
     f.surface = Surface::Blend {
-        definition: BlendDefinition::Offset(Box::new(OffsetDefinitionRecord {
+        definition: Box::new(BlendDefinition::Offset(Box::new(OffsetDefinitionRecord {
             base: NurbsSurfaceRecord {
                 u_degree: 2,
                 v_degree: 1,
@@ -313,7 +329,7 @@ fn an_offset_sheets_curvature_is_its_definitions() {
                 b: [1.0, 1.0],
                 swapped: false,
             },
-        })),
+        }))),
     };
     // a reader that proves the net refuses this one; one that takes its bound as stated reads it
     assert!(matches!(
