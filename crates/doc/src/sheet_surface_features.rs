@@ -3250,6 +3250,17 @@ impl SurfaceSheet {
         out.body = body.to_string();
         out.places = self.places.iter().map(|p| p.map(place)).collect();
         out.flat = place(self.flat);
+        out.frames = self
+            .frames
+            .iter()
+            .map(|f| {
+                f.and_then(|p| {
+                    let x = crate::apply_vector(m, p.x);
+                    let y = crate::apply_vector(m, p.y);
+                    Plane::new(crate::apply_point(m, p.origin), if mirror { x * -1.0 } else { x }, y)
+                })
+            })
+            .collect();
         // Scaled before the copy moved it: the same scale about where the copy has it.
         out.scaled = match &self.scaled {
             None => None,

@@ -152,6 +152,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     // with the body still at its old position (#20288).
                     *mb = mb.remade(Traced::step(nb, &[&mb.traced()]));
                 }
+                super::move_sheet_in_place(st, n, &m);
             }
             Ok(())
         }

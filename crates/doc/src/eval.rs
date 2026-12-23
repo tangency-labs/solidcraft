@@ -5253,6 +5253,12 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // the cached sheet lacks it, and its holes would be measured unscaled.
         "sheet-perforation-scale-32359".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::Move { copy: false, .. } | FeatureKind::Align { .. }) && doc.features.iter().any(|x| x.kind.is_sheet()) {
+        // Saved in-place moves and aligns in a design with sheet metal predating moving the
+        // sheet's frames with its body (#24453) rebuild once: the cached sheet stays at the old
+        // place, so later cuts or flanges would read the wrong frame.
+        "sheet-move-in-place-24453".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::SheetFlange { .. }) {
         // Saved flanges predating a return turned outward keeping the rule's gap off the wall
         // beside (#31196) rebuild once, so a design that comes out differently says so.
@@ -26369,6 +26375,34 @@ fn copy_sheet(st: &mut ModelState, from: &str, to: &str, m: &crate::Mat) {
     st.surface_sheets.push(sheet);
 }
 
+/// Moves sheet-metal metadata (`surface_sheets` and `fold_runs`) with an in-place rigid body move
+/// (`Move` without `copy`, or `Align`) so later cuts, chamfers, flanges, unfolds and folds stay
+/// where the body moved (#24453).
+pub(super) fn move_sheet_in_place(st: &mut ModelState, name: &str, m: &crate::Mat) {
+    if crate::is_identity(m) {
+        return;
+    }
+    for i in 0..st.surface_sheets.len() {
+        if st.surface_sheets.get(i).is_some_and(|s| s.body == name)
+            && let Some(moved) = st.surface_sheets.get(i).and_then(|s| s.copied(name, m))
+        {
+            st.surface_sheets.set(i, moved);
+        }
+    }
+    for run in st.fold_runs.values_mut() {
+        if run.body == name {
+            let a = crate::apply_point(m, run.a);
+            let b = crate::apply_point(m, run.b);
+            let markers = [crate::apply_point(m, run.markers[0]), crate::apply_point(m, run.markers[1]), crate::apply_point(m, run.markers[2])];
+            if a.is_finite() && b.is_finite() && markers.iter().all(|p| p.is_finite()) {
+                run.a = a;
+                run.b = b;
+                run.markers = markers;
+            }
+        }
+    }
+}
+
 /// A perforated sheet's holes are not in its body, so scaling the body does not scale them: each
 /// sheet among `bodies` keeps the scale for them (see [`crate::SurfaceSheet::scaled`]).
 fn scale_sheet_holes(st: &mut ModelState, bodies: &[crate::BodyName], m: &crate::Mat) {
@@ -38948,6 +38982,7 @@ fn eval_feature_kind(
                         st.bodies.push(copy_mb);
                     } else if let Some(slot) = st.bodies.get_mut(i) {
                         *slot = moved_in_place(&mb, nb, &motion);
+                        move_sheet_in_place(st, &mb.name, &motion);
                     }
                 }
             } else {
@@ -38958,6 +38993,7 @@ fn eval_feature_kind(
                     let nb = kernel::transform(&mb.body, t, origin, axis, ang)?;
                     if let Some(slot) = st.bodies.get_mut(i) {
                         *slot = moved_in_place(&mb, nb, &base_motion);
+                        move_sheet_in_place(st, &mb.name, &base_motion);
                     }
                 }
             }
