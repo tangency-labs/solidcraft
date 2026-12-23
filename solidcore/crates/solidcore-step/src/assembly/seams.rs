@@ -17,6 +17,8 @@
 //! circles about it, a half torus bounded by its rims) gets a seam round the tube at a vertex's
 //! angle, on the face's side of the tube; one winding round its tube (an elbow's wall) a circle
 //! about the axis. A spline closed both ways is refused for now.
+//! Two loops alone on a surface closed in the direction they wind in only, written winding the
+//! same way, bound the band between them: one is turned round ([`Assembly::band_rims`]).
 //!
 //! A face bounded by a slit alone (a loop out along edges and straight back, of no (u, v) area)
 //! on a closed surface is all of that surface less a cut of none: its slit is made its seams
@@ -694,18 +696,19 @@ impl Assembly<'_> {
                 return Err(format!("face #{step}: {}", unsupported("a face winding around a surface with no seam frame")));
             };
             if let ([a, b], []) | ([], [a, b]) = (up.as_slice(), down.as_slice())
-                && let Some([lower, upper]) = self.cone_band_rims(face, &ax, [*a, *b])
+                && let Some([lower, upper]) = self.band_rims(face, &ax, [*a, *b], periods, &eval)?
             {
-                // The whole bounds each wind once. Between their disjoint height ranges the
-                // interior is above the lower rim and below the upper rim.
-                let reverse = if up.is_empty() { lower } else { upper };
+                // The face is between the rims. It lies above a loop running +u and on the side
+                // of lower u of one running +v, so the rim that runs the other way is turned.
+                let (runs_up, runs_down) = if ax.kind.winds_in() == 1 { (upper, lower) } else { (lower, upper) };
+                let reverse = if up.is_empty() { runs_up } else { runs_down };
                 let Some(Bound::Edges(rim)) = self.faces.get_mut(fi).and_then(|f| f.loops.get_mut(reverse)) else {
                     return Err("loop reference".into());
                 };
                 super::reverse(rim);
                 self.inner_loops_turned += 1;
-                up = vec![lower];
-                down = vec![upper];
+                up = vec![runs_up];
+                down = vec![runs_down];
             }
             // The face lies to the left of its loops in (u, v): above a loop running +u, and on
             // the side of lower u of a loop running +v.
@@ -727,36 +730,62 @@ impl Assembly<'_> {
         Ok((added, split_faces))
     }
 
-    /// Identify the lower and upper rims of one conical band. The winding walk has already
-    /// counted one turn over each complete bound. Only order the rims when their axial ranges
-    /// are disjoint, accounting for the whole span of every constituent edge and its tolerance.
-    fn cone_band_rims(&self, face: &super::FaceB, ax: &Axis, [a, b]: [usize; 2]) -> Option<[usize; 2]> {
-        if !matches!(face.surface, BSurface::Cone { .. }) || face.loops.len() != 2 {
-            return None;
+    /// The rims of the one band that two loops winding alike can bound, the one at the lower
+    /// across-seam parameter first: `None` unless they are the face's only loops, the surface
+    /// closes in the direction they wind in alone (on a torus two rims bound a band on either
+    /// side), and they are apart. The winding walk has already counted one turn over each complete
+    /// bound, so rims that nowhere meet have one region between them, and one of the two is
+    /// written the wrong way round.
+    ///
+    /// On a cylinder, cone or sphere the rims are ordered by their certified height ranges along
+    /// the axis, the whole span of every edge with its tolerance. On a revolution or a spline
+    /// they are ordered by their sampled ranges ([`Self::loop_across_range`]), and what lies
+    /// between the samples is held off by a proof that no edges of the two come within their
+    /// tolerances of each other.
+    fn band_rims(&self, face: &super::FaceB, ax: &Axis, [a, b]: [usize; 2], periods: [Option<f64>; 2], eval: &SurfaceEval) -> R<Option<[usize; 2]>> {
+        let across = 1 - ax.kind.winds_in();
+        if face.loops.len() != 2 || periods.get(across).copied().flatten().is_some() {
+            return Ok(None);
         }
-        let height = |i| {
-            let Bound::Edges(edges) = face.loops.get(i)? else { return None };
-            let mut height: Option<Ivl> = None;
-            for &(edge, _) in edges {
-                let edge = self.edges.get(edge as usize)?;
-                let range = crate::kernel::curve_axis_range(&edge.curve, edge.interval, ax.origin, ax.z)?;
-                let reach = self.tol.max(edge.tolerance).max(edge.pcurve_tolerance);
-                let range = range + Ivl::new(-reach, reach);
-                if !range.is_finite() {
-                    return None;
-                }
-                height = Some(height.map_or(range, |h| h.hull(range)));
-            }
-            height
+        let (Some(a_bound @ Bound::Edges(a_uses)), Some(b_bound @ Bound::Edges(b_uses))) = (face.loops.get(a), face.loops.get(b)) else {
+            return Ok(None);
         };
-        let (a_height, b_height) = (height(a)?, height(b)?);
-        if a_height.hi < b_height.lo {
-            Some([a, b])
-        } else if b_height.hi < a_height.lo {
-            Some([b, a])
+        let edges = |uses: &[(u32, bool)]| -> Option<Vec<(&BCurve, [f64; 2], f64)>> {
+            uses.iter()
+                .map(|&(edge, _)| {
+                    let edge = self.edges.get(edge as usize)?;
+                    Some((&edge.curve, edge.interval, self.tol.max(edge.tolerance).max(edge.pcurve_tolerance)))
+                })
+                .collect()
+        };
+        let (Some(a_edges), Some(b_edges)) = (edges(a_uses), edges(b_uses)) else { return Ok(None) };
+        let (a_range, b_range) = if matches!(face.surface, BSurface::Cylinder { .. } | BSurface::Cone { .. } | BSurface::Sphere { .. }) {
+            let height = |edges: &[(&BCurve, [f64; 2], f64)]| -> Option<[f64; 2]> {
+                let mut height: Option<Ivl> = None;
+                for &(curve, interval, reach) in edges {
+                    let range = crate::kernel::curve_axis_range(curve, interval, ax.origin, ax.z)? + Ivl::new(-reach, reach);
+                    if !range.is_finite() {
+                        return None;
+                    }
+                    height = Some(height.map_or(range, |h| h.hull(range)));
+                }
+                height.map(|h| [h.lo, h.hi])
+            };
+            (height(&a_edges), height(&b_edges))
         } else {
-            None
-        }
+            let poles: Vec<Vec3> = ax.poles.iter().flatten().copied().collect();
+            let range = |bound: &Bound| self.loop_across_range(bound, ax, across, periods, eval, &poles);
+            let ranges = (range(a_bound)?, range(b_bound)?);
+            if !crate::kernel::curves_apart(&a_edges, &b_edges)? {
+                return Ok(None);
+            }
+            ranges
+        };
+        Ok(match (a_range, b_range) {
+            (Some([_, a_hi]), Some([b_lo, _])) if a_hi < b_lo => Some([a, b]),
+            (Some([a_lo, _]), Some([_, b_hi])) if b_hi < a_lo => Some([b, a]),
+            _ => None,
+        })
     }
 
     /// Split face `fi`, whose loops wind around its periodic surface more than once (e.g. both

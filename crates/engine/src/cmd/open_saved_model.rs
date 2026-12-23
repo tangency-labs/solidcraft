@@ -19,7 +19,9 @@
 //! put to the exact closest-point solve against all of them. Both ways round, so a face or edge
 //! held another way (a plane by another of its points) still matches while a moved hole, a mirrored
 //! feature or a body turned in place does not. Members are found near a point through a grid of
-//! their sample points, so the comparison stays near linear in the number of faces. Rounding that
+//! their sample points, so the comparison stays near linear in the number of faces. Last, the faces
+//! that are not the same surface in the same place must have the same area together, and a solid the
+//! same volume: a face folded over itself inside its own outline covers the same points. Rounding that
 //! differs between builds and operating systems stays far inside the tolerances.
 
 use cad_geom::det::DetMath;
@@ -74,7 +76,42 @@ pub(crate) fn difference(saved: &ModelBody, rebuilt: Option<&ModelBody>) -> Opti
     if let Some(what) = moved_edge(a, b, tol).or_else(|| changed_face(a, b, tol)) {
         return Some(with_volume(what, saved, rebuilt));
     }
-    None
+    changed_size(a, b, tol)
+}
+
+/// The area or volume that differs between bodies `a` and `b` whose corners, edges and faces lie in
+/// the same places, said in plain words. Only the faces that are not the same surface in the same
+/// place in the order are measured, and none where all of those are planes, cylinders, cones,
+/// spheres and tori, which cannot fold between the same edges. A body that cannot be measured is
+/// not said to differ.
+///
+/// What may differ follows from the faces lying within `tol` of each other. Moving a face's rim by
+/// `tol` changes its area by up to `tol` times the rim's length. Moving the face itself changes it
+/// by `tol` times the turn of its surface: for a round along an edge that is at most a half turn, π
+/// times its length, less than π times its rim. A face that turns more, and the rounding of the
+/// integral, have the hundred-thousandth [`same_area`] allows. Moving the whole boundary by `tol`
+/// changes the volume by up to `tol` times its area, with a millionth for the rounding, as in
+/// [`with_volume`].
+fn changed_size(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64) -> Option<String> {
+    let surface_tol = body_tolerance(a);
+    let same = |i: usize| a.face_exact(i).zip(b.face_exact(i)).is_some_and(|(x, y)| solidcraft_kernel::same_exact_surface(&x, &y, surface_tol));
+    let (of_a, of_b): (Vec<usize>, Vec<usize>) =
+        ((0..a.face_count()).filter(|i| !same(*i)).collect(), (0..b.face_count()).filter(|i| !same(*i)).collect());
+    if of_a.iter().all(|i| analytic(a, *i)) && of_b.iter().all(|i| analytic(b, *i)) {
+        return None;
+    }
+    let area = |x: &solidcraft_kernel::Body, faces: &[usize]| faces.iter().map(|i| x.face_area(*i).ok().flatten()).sum::<Option<f64>>();
+    let (area_a, area_b) = (area(a, &of_a)?, area(b, &of_b)?);
+    // An edge's length by its points at a quarter, half and three quarters of it.
+    let length = |e: &usize| edge_points(a, *e).windows(2).map(|w| if let [p, q] = w { 2.0 * dist(*p, *q) } else { 0.0 }).sum::<f64>();
+    let edges = face_edges(a);
+    let around: f64 = of_a.iter().filter_map(|i| edges.get(*i)).flatten().map(length).sum();
+    if (area_a - area_b).abs() > tol * (1.0 + std::f64::consts::PI) * around + 1e-5 * area_a.max(area_b) {
+        return Some(format!("its changed faces have an area of {area_a:.3} mm² saved, {area_b:.3} mm² rebuilt"));
+    }
+    let (ma, mb) = (solidcraft_kernel::measure_mass(a).ok()?, solidcraft_kernel::measure_mass(b).ok()?);
+    let volume_tol = tol * ma.area.max(mb.area) + 1e-6 * ma.volume.abs().max(mb.volume.abs()).max(1.0);
+    ((ma.volume - mb.volume).abs() > volume_tol).then(|| format!("volume {:.3} mm³ saved, {:.3} mm³ rebuilt", ma.volume, mb.volume))
 }
 
 /// The vertices of `body` that only split one curve in two: two edges end there, each once, and
@@ -703,6 +740,11 @@ fn keep_bodies(s: &mut Session, saved_state: &ModelState, edited: Option<&[(Stri
                  not kept as saved, so the linked component {component} still follows its file",
                 body.name
             ));
+            continue;
+        }
+        // Its faces have other numbers than the design now uses: a joint on it would go to another face.
+        if before.doc.faces_renumbered {
+            warnings.push(not_kept(&body.name, &why, "faces something else in the design is on have new names"));
             continue;
         }
         match freeze(s, body) {
