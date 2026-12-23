@@ -131,13 +131,23 @@ planes work as in Align from the model. It is one undo step, made with `occurren
 (`from_face`, `to_face`, `flip`). Flat faces with round edges (discs, rings) meet flush by their
 rims, too.
 
-**Move along the joint's free axes.** Select a face or a single assembly part, then choose
-**Assemble → Move**, or right-click the selected face and choose **Move**. Thick straight
+**Move a jointed part.** Select a face or a single assembly part, then choose **Assemble →
+Move**, **Move/Copy**, or right-click the selected face and choose **Move/Copy**: the panel
+opens on the part, the same as on a part no joint holds. Under **Constrained by joint** it names
+the joint that holds the part, which then moves only along that joint's free axes; a coordinate a
+parameter expression controls stays locked. To swing or slide a jointed part by hand, drag it in
+Assemble mode, or drag a part that joints hold to something grounded anywhere.
+
+**Joint motion handles.** For a jointed part the Move/Copy panel has a **Joint Handles** button:
+it closes the panel and shows handles for the joint's free axes in the view, for this move only;
+the next Move opens the panel again. A part inside a flexible linked subassembly, which Move/Copy
+can't place, gets the handles straight from **Assemble → Move**. Thick straight
 arrows move along the allowed axes; circular arrows turn about them. Grounded parts, rigid
 joints, fixed coordinates and coordinates controlled by parameter expressions have no handle.
 The handles appear only after Move is started and disappear when Measure or another command
 starts. A face selected for measurement does not open Move.
-If the selected part has no free joint value, Move shows a warning instead of handles.
+If the part has no free joint value, **Joint Handles** shows a warning instead of handles, and
+so does Move on a grounded part.
 Check rigid joints, grounding, joint limits and parameter-driven values; OK or Escape
 dismisses the warning without changing those constraints.
 
@@ -145,12 +155,9 @@ While dragging, a readout shows the actual distance or angle from the drag's sta
 including when a joint limit or contact stops the part. Distances use the design's display
 units. Rotation uses 10° steps near the ring; pull the pointer outside the dashed guide to
 use 0.1° steps. Crossing the guide changes precision without jumping to another angle.
-Change both step sizes under **Preferences → Design → Assembly Move**. Each drag is one
+Change both step sizes under **Preferences → Tools → Assembly Move**. Each drag is one
 undo step; Escape while dragging restores its starting pose. **Done** (or Escape when idle)
-closes the handles.
-
-To use the previous Move panel, turn off **Use joint motion handles for assembly Move**
-in the same settings section.
+closes the handles. The next Move opens the panel again.
 
 **Place a part from parameters.** `occurrence.move` takes its `translate` as numbers or as length
 expressions over the design's parameters (`"translate": ["0 mm", "tube_front_y", 0]`), as
@@ -471,8 +478,10 @@ without `x` takes its x from z alone, so a part turned about z turns back when i
 `x` on both origins, or use `joint.as_built`, to keep it where it is. Without an
 `angle`, a new joint (other than a relation, which starts where its parts are) takes no turn or a half turn about its axis, whichever turns B less: two
 faces that already meet, a plate under a panel, stay as they are instead of B spinning about
-their shared normal. For scripts that drive many steps, `quiet: true` leaves the per-part
-degrees of freedom out of joint answers, and
+their shared normal. That `angle` is a fixed turn, as `offset` is a fixed distance. The joint's
+values start from there and don't include it: a hinge made with `"angle": 30` stands at 30° with its
+value at 0, and driving it to 30 turns it to 60°. `joint.list` gives both. For scripts that drive
+many steps, `quiet: true` leaves the per-part degrees of freedom out of joint answers, and
 `motion.play` with `quiet: true` gives the poses of only the parts that moved. To play a study live
 from a script, step after step, add `preview: true`: each step is only shown, as a joint drag shows
 its frames, with no undo step and no autosave; a last `motion.play` without it applies the step.
@@ -589,7 +598,10 @@ already touching at `from`, such as parts joined face to face or a door resting 
 listed in `touching_at_start` and stop the sweep only once they pass into each other, deeper than
 they start. Of those, a part that only turns about its own axis of revolution, such as a shaft in
 its bearing, stands as it started: it is not measured, and the pair is listed in
-`turning_in_place`. The sweep runs on a copy (closed loops follow, contact sets don't stop it) and
+`turning_in_place`. A pair of bodies declared intended, for the session (`inspect.interference`'s
+`exclude_pairs` with a reason) or saved in the design (`assembly.intended_contact.add`), such as a
+bolt threaded into a horn of another part, never stops it: only those two bodies are left out, and
+the pair is listed in `intended` with its reason. The sweep runs on a copy (closed loops follow, contact sets don't stop it) and
 leaves the design as it was unless `apply` is true.
 
 **Find Limits.** In **Edit Joint**, the **Limits** section's **Find Limits** button fills in each
@@ -609,7 +621,8 @@ its `min` and `max` (`null` where a distance meets nothing), what stopped each s
 `max_by`: the two parts and where they touch, or `"loop"`, `"limit"` (the limit of
 another of its values, or of another joint through a motion link), `"turn"` or `"range"`), the `range` searched, and the parts `touching_at_start`
 and `overlapping_at_start` (with `depth_mm`). The joint's own limits are left out of the search,
-closed loops follow, and each side is bisected to `refine` as `joint.sweep` does.
+closed loops follow, each side is bisected to `refine` as `joint.sweep` does, and pairs declared
+intended are left out and listed in `intended`, as there.
 
 **Insert Design** (`component.insert_design {path, translate?}`, on the **ASSEMBLE** panel and
 in the **File** menu) adds a component linked to another saved design, so each part can live in
@@ -998,6 +1011,7 @@ designation) and a description; **Change Part Size** renumbers them, keeping a f
   its row too. The part is still one row, weighed whole.
 - A part a configuration switches off (it has no bodies and a suppressed feature of its own) is
   left out of every list, parts list and balloon; `show_suppressed_parts: true` lists it as placed.
+  The same goes for a linked design that is suppressed, with all its parts.
 - `group_by: ["part_number"]` (the default) puts definitions with the same part number in one
   row; a definition without a part number gets a row of its own. `["definition"]` gives every
   definition its own row.

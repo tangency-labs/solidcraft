@@ -917,7 +917,7 @@ pub fn sketch_lines_with_sampler(
     determined: &[bool],
     sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
 ) -> Vec<(Vec<Vec3>, Rgb, bool)> {
-    sketch_lines_in(sk, plane, active, determined, None, sampler, &Palette::DEFAULT)
+    sketch_lines_in(sk, plane, active, determined, None, &[], sampler, &Palette::DEFAULT)
 }
 
 /// [`sketch_lines_with_sampler`] for a sketch given a colour of its own (#18115), `own`, which
@@ -931,7 +931,39 @@ pub fn sketch_lines_in_own_color(
     own: Option<[u8; 3]>,
     sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
 ) -> Vec<(Vec<Vec3>, Rgb, bool)> {
-    sketch_lines_in(sk, plane, active, determined, own, sampler, &Palette::DEFAULT)
+    sketch_lines_in(sk, plane, active, determined, own, &[], sampler, &Palette::DEFAULT)
+}
+
+/// The colour each curve of `drawn`, a solved copy of the design's sketch `id`, takes from its
+/// text (#28108); `None` for a text without one and for every other curve. Read from the design by
+/// the text's link: the solved copy may still hold an older colour, as a colour rebuilds nothing.
+pub fn sketch_text_colors(doc: &solidcraft_doc::Document, id: u64, drawn: &Sketch) -> Vec<Option<[u8; 3]>> {
+    let colors: std::collections::HashMap<&str, [u8; 3]> = doc
+        .sketch(id)
+        .into_iter()
+        .flat_map(|sketch| &sketch.links)
+        .filter_map(|link| match &link.source {
+            solidcraft_sketch::LinkSource::Text { color, .. } => color.map(|color| (link.id.as_str(), color)),
+            _ => None,
+        })
+        .collect();
+    if colors.is_empty() {
+        return Vec::new();
+    }
+    drawn.curves.iter().map(|curve| colors.get(curve.link.as_deref()?).copied()).collect()
+}
+
+/// [`sketch_lines_in_own_color`] with individual colours for text curves.
+pub fn sketch_lines_in_own_color_and_text(
+    sk: &Sketch,
+    plane: &Plane,
+    active: bool,
+    determined: &[bool],
+    own: Option<[u8; 3]>,
+    text_colors: &[Option<[u8; 3]>],
+    sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
+) -> Vec<(Vec<Vec3>, Rgb, bool)> {
+    sketch_lines_in(sk, plane, active, determined, own, text_colors, sampler, &Palette::DEFAULT)
 }
 
 /// [`sketch_lines_with_sampler`] in the colours of `p`. A sketch's own colour `own` (#18115)
@@ -945,6 +977,7 @@ fn sketch_lines_in(
     active: bool,
     determined: &[bool],
     own: Option<[u8; 3]>,
+    text_colors: &[Option<[u8; 3]>],
     mut sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
     p: &Palette,
 ) -> Vec<(Vec<Vec3>, Rgb, bool)> {
@@ -985,6 +1018,13 @@ fn sketch_lines_in(
             p.sketch_fixed
         } else {
             p.sketch
+        };
+        // Custom text colours apply only to finished, ordinary text curves.
+        // While editing, sketch state colours retain priority.
+        let col = if !active && sk.is_text_curve(i) && !c.fixed && !c.centerline && !c.construction {
+            text_colors.get(i).copied().flatten().map_or(col, |[r, g, b]| Rgb(r, g, b))
+        } else {
+            col
         };
         for part in sampler(sk, i, plane) {
             out.push((part, col, c.construction || c.centerline));
@@ -1252,6 +1292,72 @@ impl Default for Guides {
     fn default() -> Self {
         Guides { grid: true, axes: true, viewport_height_px: 0, ladder: GridLadder::DEFAULT }
     }
+}
+
+/// What a model render (`ui.render`, the MCP `screenshot`) takes to show bodies differently in
+/// that one picture: `isolate` and `hide` (body names, as `browser.visibility`'s `items`, or
+/// occurrence paths, as its `paths`) and `opacity` (a list of `browser.opacity` parameters).
+pub const PICTURE_SHOWN_KEYS: [&str; 3] = ["isolate", "hide", "opacity"];
+
+/// Whether `p` asks a model render to show bodies differently ([`PICTURE_SHOWN_KEYS`]).
+pub fn picture_shown_asked(p: &serde_json::Value) -> bool {
+    PICTURE_SHOWN_KEYS.iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()))
+}
+
+/// A copy of `s` to draw one picture from ([`Session::drawn_copy`]), showing what `p` asks
+/// ([`PICTURE_SHOWN_KEYS`]): `isolate` first (as `browser.visibility` with `isolate: true`), then
+/// `hide` (as `browser.visibility` with `visible: false`), then each `opacity` (as
+/// `browser.opacity`). Only the copy changes: the design, what it shows and its undo history stay
+/// as they are. `None` when `p` asks for none of them; a target that names nothing is the error.
+pub fn picture_shown(s: &Session, p: &serde_json::Value) -> Result<Option<Session>> {
+    use serde_json::{Value, json};
+    const CMD: &str = "ui.render";
+    if !picture_shown_asked(p) {
+        return Ok(None);
+    }
+    let asked = |k: &str| p.get(k).filter(|v| !v.is_null());
+    // Body names (or other Browser items) and occurrence paths, apart.
+    let targets = |k: &str| -> Result<Option<(Vec<Value>, Vec<Value>)>> {
+        let Some(v) = asked(k) else { return Ok(None) };
+        let list = v
+            .as_array()
+            .filter(|a| !a.is_empty() && a.len() <= 10_000)
+            .ok_or_else(|| crate::params::bad(CMD, format!("`{k}` must list 1..10000 body names or occurrence paths ([ids])")))?;
+        let (paths, items): (Vec<Value>, Vec<Value>) = list.iter().cloned().partition(Value::is_array);
+        Ok(Some((items, paths)))
+    };
+    let mut copy = s.drawn_copy();
+    let mut run =
+        |k: &str, id: &str, q: Value| -> Result<()> { copy.execute(id, &q).map(|_| ()).map_err(|e| crate::params::bad(CMD, format!("`{k}`: {e}"))) };
+    if let Some((items, paths)) = targets("isolate")? {
+        let q = match (items.is_empty(), paths.is_empty()) {
+            (false, true) => json!({"visible": true, "isolate": true, "items": items}),
+            (true, false) => json!({"visible": true, "isolate": true, "paths": paths}),
+            _ => return Err(crate::params::bad(CMD, "`isolate` takes body names or occurrence paths, not both")),
+        };
+        run("isolate", "browser.visibility", q)?;
+    }
+    if let Some((items, paths)) = targets("hide")? {
+        if !items.is_empty() {
+            run("hide", "browser.visibility", json!({"visible": false, "items": items}))?;
+        }
+        if !paths.is_empty() {
+            run("hide", "browser.visibility", json!({"visible": false, "paths": paths}))?;
+        }
+    }
+    if let Some(v) = asked("opacity") {
+        let list = v
+            .as_array()
+            .filter(|a| !a.is_empty() && a.len() <= 1_000)
+            .ok_or_else(|| crate::params::bad(CMD, "`opacity` must list 1..1000 browser.opacity parameter sets ({percent, bodies?, paths?})"))?;
+        for q in list {
+            if !q.is_object() {
+                return Err(crate::params::bad(CMD, "each `opacity` entry is browser.opacity's parameters: {percent, bodies?, paths?}"));
+            }
+            run("opacity", "browser.opacity", q.clone())?;
+        }
+    }
+    Ok(Some(copy))
 }
 
 /// [`scene_with_section`] with the grid and the axes shown or left out.
@@ -1616,7 +1722,8 @@ fn build_scene(
             tracked_ok = false;
         }
         let own = s.doc.sketch_color(ss.feature);
-        for (pts, col, cons) in sketch_lines_in(&ss.sketch, &ss.plane, active, &ss.report.curve_determined, own, &mut sampler, p) {
+        let text_colors = sketch_text_colors(&s.doc, ss.feature, &ss.sketch);
+        for (pts, col, cons) in sketch_lines_in(&ss.sketch, &ss.plane, active, &ss.report.curve_determined, own, &text_colors, &mut sampler, p) {
             sc.lines.push(SceneLine { points: pts, color: col, alpha: 1.0, width: if cons { 1.0 } else { 1.6 }, on_top: active, motion_slot: 0 });
         }
         for wire in &ss.sketch.wires {
@@ -2168,12 +2275,14 @@ pub fn construction_points(s: &Session) -> Vec<(u64, String, Vec3)> {
 fn constructs(s: &Session) -> Vec<(u64, String, solidcraft_doc::construct::ConstructGeom)> {
     use solidcraft_doc::construct::ConstructGeom;
     let st = s.model.state();
+    // Each component's frame once: finding it reads the whole design.
+    let mut frames = std::collections::HashMap::new();
     st.construct
         .iter()
         .filter_map(|c| {
             let f = s.doc.feature(c.feature).filter(|f| !f.suppressed)?;
             // With a joint drag's shown frame, so it follows its part while that is dragged.
-            let m = s.shown_component_transform(f.component);
+            let m = *frames.entry(f.component).or_insert_with(|| s.shown_component_transform(f.component));
             if solidcraft_doc::is_identity(&m) {
                 return Some((c.feature, c.name.clone(), c.geom.clone()));
             }
@@ -2295,6 +2404,60 @@ mod tests {
         assert_eq!((count(&no_axes, &grid), count(&no_axes, &axes), count(&no_axes, &[colors::EDGE])), (grid_lines, 0, edges));
         let bare = render(Guides { grid: false, axes: false, viewport_height_px: 0, ladder: GridLadder::DEFAULT });
         assert_eq!((bare.lines.len(), bare.grid.len()), (edges, 0));
+    }
+
+    /// A model render's own `isolate`, `hide` and `opacity` change what that one picture shows
+    /// (hardware inside a printed part, without making its material see-through), and leave the
+    /// design, what it shows and its undo history as they were.
+    #[test]
+    fn a_render_hides_isolates_and_fades_bodies_for_that_picture_only() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 40, "width": 40, "height": 20, "body_name": "Housing"})).unwrap();
+        s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0], "operation": "new", "body_name": "Screw"}))
+            .unwrap();
+        s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [80, 0, 0], "operation": "new", "body_name": "Nut"})).unwrap();
+        let cam = home_camera(&s).unwrap();
+        // The bodies a scene draws, and how opaque.
+        let drawn = |s: &Session| -> Vec<f64> {
+            let sc = scene(s, &cam).unwrap();
+            sc.meshes.iter().map(|m| (m.alpha() * 100.0).round()).collect()
+        };
+        let shown = |p: serde_json::Value| picture_shown(&s, &p).unwrap().unwrap();
+        let vis = |s: &Session| format!("{:?}", crate::schema::browser::VisibilityState::from(&s.visibility));
+        let (undo, dirty, visibility) = (s.undo.len(), s.is_dirty(), vis(&s));
+        assert_eq!(drawn(&s), [100.0, 100.0, 100.0]);
+        assert!(picture_shown(&s, &json!({"grid": false, "hide": null})).unwrap().is_none(), "nothing asked: the design itself");
+
+        let hidden = shown(json!({"hide": ["Housing"]}));
+        assert_eq!(drawn(&hidden), [100.0, 100.0]);
+        assert!(!hidden.body_visible("Housing") && hidden.body_visible("Screw"));
+        let isolated = shown(json!({"isolate": ["Screw"]}));
+        assert!(!isolated.body_visible("Housing") && isolated.body_visible("Screw") && !isolated.body_visible("Nut"));
+        assert_eq!(drawn(&isolated), [100.0]);
+        let both = shown(json!({"isolate": ["Screw", "Nut"], "hide": ["Nut"]}));
+        assert!(both.body_visible("Screw") && !both.body_visible("Nut"), "hide applies after isolate");
+        let faded = shown(json!({"opacity": [{"percent": 25, "bodies": ["Housing"]}]}));
+        assert_eq!(drawn(&faded), [25.0, 100.0, 100.0]);
+
+        // The design is as it was: everything shown, opaque, no undo step, nothing to save.
+        assert_eq!(drawn(&s), [100.0, 100.0, 100.0]);
+        assert_eq!((s.undo.len(), s.is_dirty(), vis(&s)), (undo, dirty, visibility));
+
+        for (bad, says) in [
+            (json!({"hide": ["Nothing"]}), "`hide`"),
+            (json!({"hide": []}), "`hide` must list"),
+            (json!({"hide": "Housing"}), "`hide` must list"),
+            (json!({"isolate": ["Screw", [1]]}), "not both"),
+            (json!({"opacity": [{"percent": 25, "bodies": ["Nothing"]}]}), "`opacity`"),
+            (json!({"opacity": [25]}), "browser.opacity's parameters"),
+        ] {
+            let e = picture_shown(&s, &bad).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(e.contains(says), "{bad}: {e}");
+        }
+        // A section's plain cut faces stay plain in the copy.
+        s.section_hatch = false;
+        let copy = picture_shown(&s, &json!({"hide": ["Nut"]})).unwrap().unwrap();
+        assert!(!copy.section_hatch);
     }
 
     /// An origin axis hidden with `browser.visibility` stays out of headless renders, as it does

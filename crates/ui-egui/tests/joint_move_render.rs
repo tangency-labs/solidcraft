@@ -12,6 +12,8 @@ use solidcraft_ui_egui::{
 };
 use std::collections::HashMap;
 
+/// A bearing in a grounded housing on a `kind` joint along Y, with the bearing's face at y = -20
+/// selected, in Japanese. Returns the joint.
 fn bearing(kind: &str) -> (Harness, u64) {
     let mut h = Harness::new();
     h.app.home.open = false;
@@ -92,7 +94,10 @@ fn joint_move_has_readable_rotation_and_translation_in_both_themes() {
             solidcraft_theme::apply(&h.ctx);
             let mut textures = HashMap::new();
             raster::paint(&mut h, &mut textures, vec![]);
+            // Move opens the Move/Copy panel; its Joint Handles button shows the handles.
             h.app.start("occurrence.move");
+            h.frames(3);
+            h.step(&json!({"click":{"handle":"dialog:joint_handles"}})).unwrap();
             for _ in 0..8 {
                 frame(&mut h, &mut textures, vec![]);
             }
@@ -168,7 +173,9 @@ fn joint_move_zero_degree_warning_is_readable_in_both_themes() {
     let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/joint-move-review");
     std::fs::create_dir_all(&dir).unwrap();
     for dark in [false, true] {
-        let (mut h, _) = bearing("rigid");
+        // A grounded part: Move/Copy can't take it and it has no joint axis, so Move warns.
+        let (mut h, _) = bearing("revolute");
+        h.app.run("occurrence.ground", json!({"occurrence":"Bearing:1","grounded":true})).unwrap();
         let before = h.app.session.doc.to_json();
         h.app.ui.dark = dark;
         h.app.preferences.theme = if dark { "dark" } else { "light" }.into();
@@ -186,7 +193,6 @@ fn joint_move_zero_degree_warning_is_readable_in_both_themes() {
         }
         let out = frame(&mut h, &mut textures, vec![]);
         assert!(out.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("この部品は移動できません"))));
-        assert!(out.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("Rigid合致"))));
         assert_eq!(h.app.session.doc.to_json(), before);
         let rect = scenario::rect_of("dialog:window").unwrap();
         let image = raster::raster(&mut h, &textures, out);
