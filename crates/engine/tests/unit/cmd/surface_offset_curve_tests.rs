@@ -637,18 +637,29 @@ fn offset_curve_says_why_it_was_not_carried_on() {
 }
 
 /// An offset that is no longer carried on after a change of the model says so on its sketch, as the
-/// command says it of one just made. On a block 200 x 100 x 200 with its vertical edge at (200, 0)
-/// rounded R`r`, the line (100, 0, 50)-(160, 0, 130) on the front, offset 80 along (4, -3) / 5, is
-/// (164, 0, 2)-(224, 0, 82) unrolled. With r = 10 it runs on round the corner onto the side, 100
-/// long, and nothing is said. With r = 0.25 no fit follows it round the corner within 1e-4 (as in
-/// [`offset_curve_says_why_it_was_not_carried_on`]): it stops where the front does, at x = 199.75,
-/// (199.75 - 164) / 0.6 = 59.583 long, the same curve under the same id. Back at 10 it is as it was.
+/// command says it of one just made. The sheet is extruded 200 up from the lines (0, 0)-(200, 0) and
+/// (200, 0)-(200, 100) with their corner rounded R`r`, so each face's surface ends at the smooth edge
+/// (a fillet of a solid leaves the faces beside it their whole surfaces, and an offset does not cross
+/// onto it yet, #35318). The line (100, 0, 50)-(160, 0, 130) on the front, offset 80 along
+/// (4, -3) / 5, is (164, 0, 2)-(224, 0, 82) unrolled, √(60² + 80²) = 100 long.
+/// - With r = 10 the front ends at x = 190 and the corner is 5 π = 15.708 round, so the offset runs
+///   over both and 224 - 190 - 15.708 = 18.292 along the side: all 100 of it, and nothing is said.
+/// - With r = 0.25 no fit follows it round the corner within 1e-4 (as in
+///   [`offset_curve_says_why_it_was_not_carried_on`]): it stops where the front does, at x = 199.75,
+///   (199.75 - 164) / 0.6 = 59.583 long, the same curve under the same id.
+/// - Back at 10 it is as it was.
 #[test]
 fn an_offset_curve_a_change_cuts_short_says_so_on_its_sketch() {
     let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "r", "expression": 10}));
-    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 200, "width": 100, "height": 200}));
-    run(&mut s, "solid.fillet", json!({"edges": [[200, 0, 100]], "radius": "r"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [200, 0], [200, 100]]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["l1.start", "l2.end"]}));
+    run(&mut s, "sketch.constraint.horizontal", json!({"line": "l1"}));
+    run(&mut s, "sketch.constraint.vertical", json!({"line": "l2"}));
+    run(&mut s, "sketch.fillet", json!({"points": ["l1.end"], "radius": "r"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "P", "curves": ["l1", "a1", "l2"], "distance": 200, "body_name": "W"}));
     run(&mut s, "sketch.create3d", json!({"name": "L"}));
     let curve = run(&mut s, "sketch.spline3d.control_point", json!({"points": [[100, 0, 50], [130, 0, 90], [160, 0, 130]]}))["curves"][0]
         .as_str()
@@ -671,7 +682,7 @@ fn an_offset_curve_a_change_cuts_short_says_so_on_its_sketch() {
     let whole = |s: &Session| {
         let (ids, long) = wires(s);
         assert_eq!(ids, r["wires"]);
-        assert!((long - 100.0).abs() < 0.05, "{long}");
+        assert!((long - 100.0).abs() < 1e-2, "{long}");
         assert_eq!(sketch_warning(s, "O"), "");
     };
     whole(&s);
@@ -679,7 +690,7 @@ fn an_offset_curve_a_change_cuts_short_says_so_on_its_sketch() {
     run(&mut s, "parameters.change", json!({"name": "r", "expression": "0.25"}));
     let (ids, long) = wires(&s);
     assert_eq!(ids, r["wires"]);
-    assert!((long - 35.75 / 0.6).abs() < 0.05, "{long}");
+    assert!((long - 35.75 / 0.6).abs() < 1e-2, "{long}");
     let said = sketch_warning(&s, "O");
     assert!(said.contains("offset curve 80 mm") && said.contains("not carried on across a smooth edge"), "{said}");
 
