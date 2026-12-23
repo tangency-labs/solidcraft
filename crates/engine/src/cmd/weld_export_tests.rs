@@ -12,7 +12,16 @@ fn refused(s: &mut Session, p: Value) -> String {
 
 fn weld(s: &mut Session, id: u64, number: u32, settings: WeldSettings) {
     settings.validate().unwrap();
-    s.doc_mut().welds.push(WeldRecord { id, number, label: None, settings, symbol: None, symbol_place: None });
+    s.doc_mut().welds.push(WeldRecord {
+        id,
+        number,
+        label: None,
+        settings,
+        symbol: None,
+        symbol_place: None,
+        suppressed: false,
+        symbol_deleted: false,
+    });
 }
 
 /// A fillet on both sides of its joint, five 40 mm elements a side, with every manufacturing field
@@ -124,7 +133,7 @@ fn the_csv_list_has_one_row_a_side_in_fixed_columns() {
     let header = "id,number,label,side,side_count,weld_type,size_a_mm,size_z_mm,size_z1_mm,size_z2_mm,size_h_mm,size_s_mm,size_d_mm,\
                   size_w_mm,size_t_mm,size_l_mm,size_e_mm,size_c_mm,size_n,spans_count,spans_length_mm,spans_pitch_mm,joint_length_mm,\
                   deposited_length_mm,passes,layer_count,pass_total,process,position,wps,execution_class,quality,ndt_vt_percent,\
-                  ndt_pt_percent,ndt_mt_percent,ndt_ut_percent,ndt_rt_percent,ndt_note,filler,tail_text,status,status_reason";
+                  ndt_pt_percent,ndt_mt_percent,ndt_ut_percent,ndt_rt_percent,ndt_note,filler,tail_text,status,status_reason,size_h2_mm,size_o_mm";
     let rows = records(text);
     assert_eq!(rows[0], header.split(',').collect::<Vec<_>>());
     assert!(text.starts_with("\"id\",\"number\"") && text.ends_with("\"\"\n") && !text.contains('\r'), "{text}");
@@ -276,6 +285,26 @@ fn a_continuous_fillet_has_no_deposited_length() {
     }
 }
 
+/// pg2 group 5b: a weld with no layout saved lists the passes its beads were laid in by
+/// themselves: a fillet of leg 12 in GMAW, past the single-pass fillet of 10 in PB (AWS
+/// D1.1:2025 Table 5.3), laid 1, 2.
+#[test]
+fn a_weld_laid_in_passes_by_itself_lists_its_passes() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length":60,"width":40,"height":8,"corner":[-30,-20,0],"operation":"new","body_name":"Base"})).unwrap();
+    s.execute("solid.box", &json!({"length":8,"width":40,"height":32,"corner":[-4,-20,8],"operation":"new","body_name":"Web"})).unwrap();
+    let state = s.model.state();
+    let (web, base) = (&state.body("Web").unwrap().body, &state.body("Base").unwrap().body);
+    let side = web.face_hits_by_ray([20.0, 0.0, 20.0], [-1.0, 0.0, 0.0]).unwrap().into_iter().find(|h| (h.point[0] - 4.0).abs() < 1e-6).unwrap();
+    let top = base.face_hits_by_ray([20.0, 0.0, 50.0], [0.0, 0.0, -1.0]).unwrap().into_iter().find(|h| (h.point[2] - 8.0).abs() < 1e-6).unwrap();
+    let line = serde_json::json!([{"face":side.point,"body":"Web","index":side.face}, {"face":top.point,"body":"Base","index":top.face}]);
+    let weld = serde_json::json!({"weld_type":"fillet","size":{"z":12},"size_by_leg":true,"face":"flat","process":"135","picks":{"line":line}});
+    s.execute("weld.create", &weld).unwrap();
+    let list: Value = serde_json::from_str(run(&mut s, json!({}))["text"].as_str().unwrap()).unwrap();
+    let weld = &list["welds"][0];
+    assert_eq!((&weld["passes"], &weld["layer_count"], &weld["pass_total"]), (&json!([1, 2]), &json!(2), &json!(3)), "{list}");
+}
+
 /// A weld on the other side only is one side and one row, named `other`, with its own deposit.
 #[test]
 fn a_weld_on_the_other_side_alone_is_one_other_row() {
@@ -302,13 +331,14 @@ fn a_weld_on_the_other_side_alone_is_one_other_row() {
 #[test]
 fn every_size_key_and_ndt_method_has_a_column_and_the_first_columns_stay() {
     for key in solidcraft_doc::weld::SIZE_KEYS {
-        assert!(SIZE_COLUMNS.contains(key), "size key `{key}` has no CSV column: add it after the last column");
+        assert!(SIZE_COLUMNS.contains(key) || LATER_SIZE_COLUMNS.contains(key), "size key `{key}` has no CSV column: add it after the last column");
     }
     for method in solidcraft_doc::weld::NDT_METHODS {
         assert!(NDT_COLUMNS.contains(method), "NDT method `{method}` has no CSV column: add it after the last column");
     }
     assert_eq!(NDT_COLUMNS[..5], ["VT", "PT", "MT", "UT", "RT"]);
     assert_eq!(SIZE_COLUMNS[..13], ["a", "z", "z1", "z2", "h", "s", "d", "w", "t", "l", "e", "c", "n"]);
+    assert_eq!(LATER_SIZE_COLUMNS[..2], ["h2", "o"]);
 }
 
 /// W54: asked for, the list fills each weld's status as weld.status gives it, and `statuses` keeps

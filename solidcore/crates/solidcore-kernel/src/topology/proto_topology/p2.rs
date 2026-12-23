@@ -152,6 +152,8 @@
 //!   coincident proto edges are made.
 //! - **Recursion.** None.
 
+use cad_geom::interval::{box3, Ivl};
+
 use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::p2::BSPLINE_CURVE_TYPE;
 use crate::curve::curve::p2::{Curve, CurveKind};
@@ -175,7 +177,7 @@ use crate::kernel::Kernel;
 use crate::math::{max2, max3, max4, min2, Point2, Point3, Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
-use crate::nurbs::math::gamma;
+use crate::nurbs::math::{gamma, NOW, NOZ};
 use crate::surface::surface::exact_pieces::{common_trim_interval, trim_unsnapped};
 use crate::surface::surface::p2::SurfaceKind;
 use crate::topology::brep::p5::{make_edge_in_face_in, EdgeInFace};
@@ -184,7 +186,7 @@ use crate::topology::VertexId;
 mod imprint_ends;
 
 use super::p1::proto::{
-    are_connected, can_imprint, find_position_from_pcs, topo_dimension, ED_TOL_FACTOR,
+    are_connected, can_imprint, find_position_from_pcs, seam_curve, topo_dimension, ED_TOL_FACTOR,
 };
 use super::p1::{
     EdgeDefId, EdgeDefinition, ProtoEdgeId, ProtoGeometry, ProtoTopology, ProtoTopologyManager,
@@ -206,6 +208,47 @@ const OP_RESOLVE_PE: &str =
     "topology::proto_topology::p2::ProtoTopologyManager::resolve_proto_edge";
 const OP_RESOLVE_PV: &str =
     "topology::proto_topology::p2::ProtoTopologyManager::resolve_proto_vertex";
+
+/// A unit direction enclosed from the definition of a straight seam. A polynomial
+/// degree-one span with two control points is the same segment as an analytic line.
+fn straight_seam_axis(curve: &Curve) -> Option<box3::Box3> {
+    let direction = match curve.kind() {
+        CurveKind::Line(line) => box3::boxed(line.line_vector().to_array()),
+        CurveKind::BSpline(spline) => {
+            let nurb = spline.nurb_ref().ok()?;
+            let [a, b] = nurb.cpts() else {
+                return None;
+            };
+            if nurb.degree() != 1 || a.w != NOW || b.w != NOW || a.z == NOZ || b.z == NOZ {
+                return None;
+            }
+            box3::subtract(box3::boxed([b.x, b.y, b.z]), box3::boxed([a.x, a.y, a.z]))
+        }
+        _ => return None,
+    };
+    let scale = direction
+        .into_iter()
+        .map(|x| x.lo.abs().max(x.hi.abs()))
+        .fold(0.0, f64::max);
+    if !(direction.iter().all(|x| x.is_finite()) && scale.is_finite() && scale > 0.0) {
+        return None;
+    }
+    let scaled = direction.map(|x| x.div_ulp(Ivl::from(scale)));
+    let length = box3::norm(scaled);
+    (length.is_finite() && length.lo > 0.0).then(|| scaled.map(|x| x.div_ulp(length)))
+}
+
+/// Twice this bound, maximised over the hull points, bounds the projected diameter.
+fn seam_projection_offset(axis: box3::Box3, centre: Point3, point: Point3, error: f64) -> f64 {
+    let delta = box3::subtract(
+        box3::boxed(point.to_array()),
+        box3::boxed(centre.to_array()),
+    );
+    // The error encloses each coordinate. Widen in the vertex's frame before projecting.
+    let delta = delta.map(|x| x + Ivl::new(-error, error));
+    let projection = box3::dot(delta, axis);
+    projection.lo.abs().max(projection.hi.abs())
+}
 
 /// `sdTolFactor` of `CanCombineVertexDefinitions`: the distance allowed between two
 /// combinable vertex definitions, in units of their summed tolerances. Upstream's, kept
@@ -424,6 +467,28 @@ pub trait ProtoBrep<O>: ProtoGeometry<O> + ProtoTopology<O> {
         tolerance: f64,
         boundary_intersections: bool,
     ) -> Result<PointClassification<O>>;
+    /// Not upstream (#34101): `point` classified on the face or edge `topo` alone: the
+    /// face, one of its edges or vertices, or the edge or one of its ends. Read by
+    /// [`ProtoTopologyManager::edge_definition_split`] when the whole B-rep's
+    /// classification found `found`, an object `topo` is not connected to. `None` unless
+    /// `found` lies on another shell of the B-rep than `topo` (two solids touching
+    /// there), or when the point is not on `topo` within `tolerance`; the default (an
+    /// owner with no B-rep behind its handles) has no such classification.
+    ///
+    /// # Errors
+    ///
+    /// Those of the face classification; [`SolidError::InvalidInput`] for a handle
+    /// that names no face or edge.
+    fn source_point_3d_classify(
+        &mut self,
+        _k: &Kernel,
+        _topo: O,
+        _found: Option<O>,
+        _point: Point3,
+        _tolerance: f64,
+    ) -> Result<Option<PointClassification<O>>> {
+        Ok(None)
+    }
     /// `pBrep->MakeEdgeInFace(pFace, pStartVtx, pEndVtx, pCurve, pTempUV, ivl, eOrient,
     /// dTol, rpNewEdge, rpNewLoop, rpNewFace)` of `SmEdgeDefinition::Imprint` on the
     /// B-rep `brep` (`GetWhichBrep`): the owner of real B-reps runs
@@ -671,8 +736,8 @@ fn xsect_tol_of<O: ClassObject>(
 /// distance from `vertex` together with the curve's start and end points.
 ///
 /// Decided on an enclosure, never on samples: the curve over `interval` lies in the convex
-/// hull of the points `Curve::hull_points_over` gives (a line's ends, a B-spline's control
-/// points of the knot spans that meet `interval`), and the distance from `vertex` is convex,
+/// hull of the points `Curve::piece_hull_points` gives (a line's ends, the trimmed piece's
+/// control points of a B-spline or conic), and the distance from `vertex` is convex,
 /// so its largest value over those points is its largest value over the curve. Every hull
 /// point must be within `tol` (the tolerance comparison itself, like every capture of an end
 /// by its vertex, is on the computed distance: the ends of a speck between two corners
@@ -685,14 +750,14 @@ fn xsect_tol_of<O: ClassObject>(
 /// # Errors
 ///
 /// Those of the end evaluations.
-fn speck_on_vertex(
+pub(super) fn speck_on_vertex(
     k: &Kernel,
     curve: &Curve,
     interval: Extent1d,
     vertex: Point3,
     tol: f64,
 ) -> Result<Option<(f64, Point3, Point3)>> {
-    let Some(hull) = curve.hull_points_over(&interval) else {
+    let Some(hull) = curve.piece_hull_points(&interval) else {
         return Ok(None);
     };
     let mut max_gap = 0.0_f64;
@@ -1119,14 +1184,45 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             {
                 continue;
             }
-            if self.can_combine_vertex_definitions_within(k, brep, vd, other, factor)? == 0 {
+            let [on1, on2] = on;
+            // Not upstream (#30355): `other` is already imprinted at `(v1, v2)`, so its
+            // original `src_topo` may be the pre-split edge half while `vd` (created by
+            // `edge_definition_split` at `v1`/`v2`) classified onto `v1`/`v2` itself or the
+            // sibling split edge half meeting `other`'s edge at `v1`/`v2`. `are_connected`
+            // does not connect two distinct edges sharing a vertex, and `can_combine`'s
+            // dimension order rejects `(Face, Vertex)` against pre-imprint `(Edge, Edge)`
+            // even though `other`'s imprinted vertex `v1`/`v2` already lies on `vd`'s
+            // topology in both B-reps.
+            let side_related = |a: Option<O>, b: Option<O>, v: O| -> Result<bool> {
+                if are_connected(brep, a, b)? {
+                    return Ok(true);
+                }
+                let both_edges = a.is_some_and(|x| x.class_kind() == ClassObjectKind::Edge)
+                    && b.is_some_and(|x| x.class_kind() == ClassObjectKind::Edge);
+                Ok(both_edges
+                    && are_connected(brep, a, Some(v))?
+                    && are_connected(brep, b, Some(v))?)
+            };
+            let split_sibling_match = dist <= pair_tol
+                && (on1 == Some(v1)
+                    || on2 == Some(v2)
+                    || (on1.is_some_and(|x| x.class_kind() == ClassObjectKind::Edge)
+                        && o.src_topo(1)
+                            .is_some_and(|x| x.class_kind() == ClassObjectKind::Edge))
+                    || (on2.is_some_and(|x| x.class_kind() == ClassObjectKind::Edge)
+                        && o.src_topo(2)
+                            .is_some_and(|x| x.class_kind() == ClassObjectKind::Edge)))
+                && side_related(on1, o.src_topo(1), v1)?
+                && side_related(on2, o.src_topo(2), v2)?;
+            if !split_sibling_match
+                && self.can_combine_vertex_definitions_within(k, brep, vd, other, factor)? == 0
+            {
                 continue;
             }
             // the edge definitions split at `vd` find their end vertex among the proto
             // vertex's final vertices by its connection to their own topology
             // (`proto_vertex_final_vertex`), so the vertices taken over must lie on the
             // topology `vd` is on; otherwise `vd` is imprinted
-            let [on1, on2] = on;
             if are_connected(brep, on1, Some(v1))? && are_connected(brep, on2, Some(v2))? {
                 nearest = Some((dist, [v1, v2]));
             }
@@ -1507,6 +1603,161 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         Ok(None)
     }
 
+    /// The existing edge of B-rep `which`'s face for a face-sourced definition `ed` between
+    /// `start` and `end`, before checking mirror-pair agreement (`face_edge_proved_to_be`,
+    /// WR-580's `along_face_edge` on B-rep 2, and `#17098`'s `sibling_edge_in_face`), with
+    /// any tolerance bound that WR-580 proved.
+    fn existing_edge_for_face_def(
+        &self,
+        k: &Kernel,
+        brep: &impl ProtoBrep<O>,
+        ed: EdgeDefId,
+        which: i32,
+        (start, end): (O, O),
+    ) -> Result<Option<(O, Option<f64>)>> {
+        let mut found = self
+            .face_edge_proved_to_be(k, brep, ed, which, start, end)?
+            .map(|edge| (edge, None));
+        let d = self.ed_ref(ed)?;
+        let src_type = d.src_topo_type(which);
+        if found.is_none() && which == 2 && src_type == PointClassType::Face && start != end {
+            found = self
+                .along_face_edge(k, brep, ed, start, end)?
+                .map(|(edge, bound)| (edge, Some(bound)));
+        }
+        if found.is_none() && src_type == PointClassType::Face {
+            let d = self.ed_ref(ed)?;
+            if let Some(face) = as_kind(d.src_topo(which), ClassObjectKind::Face) {
+                let face_tol = brep
+                    .topology_tolerance(face)
+                    .ok_or(dangling("face handle is unknown"))?;
+                let along_tol = max2(face_tol, d.raw_tolerance());
+                found = self
+                    .sibling_edge_in_face(k, brep, ed, which, face, (start, end), along_tol)?
+                    .map(|edge| (edge, None));
+            }
+        }
+        Ok(found)
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#35263): keeps a mirror pair of edge-vs-face
+    /// definitions between the same two proto vertices on one consistent "one edge or two"
+    /// decision across both operands.
+    ///
+    /// When `ed` is sourced on `(Face(face), Edge(own_edge))` and a sibling definition `other`
+    /// between the same proto vertices is its mirror `(Edge(edge), Face(other_face))` (with
+    /// `edge` bounding `face` between `start` and `end`, and `own_edge` bounding `other_face`),
+    /// the two must either both reuse each other (one edge: `(edge, own_edge)`) or both
+    /// imprint new edges (two edges: `(new_e, own_edge)` and `(edge, new_other)`). Reusing on
+    /// only one side while imprinting on the other relates one edge to two distinct edges in
+    /// the other B-rep (`relate` conflict: "another entity is already related to the other
+    /// one") or leaves coincident duplicate edges on one face (`SmFace` tests 33 and 34).
+    ///
+    /// Symmetric AND rule: `ed` reuses `edge` only if every such mirror `other` either already
+    /// reused `own_edge` or (when not yet imprinted) also proves `own_edge` on `other_face`.
+    /// Never invents a reuse when `ed` itself found no existing edge (`candidate` is `None`).
+    fn reconcile_mirror_edge(
+        &self,
+        k: &Kernel,
+        brep: &impl ProtoBrep<O>,
+        ed: EdgeDefId,
+        which: i32,
+        (start, end): (O, O),
+        candidate: Option<(O, Option<f64>)>,
+    ) -> Result<Option<(O, Option<f64>)>> {
+        let Some((cand_edge, _)) = candidate else {
+            return Ok(None);
+        };
+        if start == end {
+            return Ok(candidate);
+        }
+        let across = 3 - which;
+        let d = self.ed_ref(ed)?;
+        if d.src_topo_type(which) != PointClassType::Face
+            || d.src_topo_type(across) != PointClassType::Edge
+        {
+            return Ok(candidate);
+        }
+        let (Some(face), Some(own_edge)) = (
+            as_kind(d.src_topo(which), ClassObjectKind::Face),
+            as_kind(d.src_topo(across), ClassObjectKind::Edge),
+        ) else {
+            return Ok(candidate);
+        };
+        let ends = (
+            self.pv_live(self.edge_def_start_proto_vertex(ed)?)?,
+            self.pv_live(self.edge_def_end_proto_vertex(ed)?)?,
+        );
+        let proto_edges = self
+            .proto_vertex(ends.0)
+            .ok_or(dangling("proto vertex is deleted"))?
+            .proto_edges()
+            .to_vec();
+        for pe in proto_edges {
+            k.check_cancelled(OP_IMPRINT_ED)?;
+            let siblings = self
+                .proto_edge(pe)
+                .ok_or(dangling("proto edge is deleted"))?
+                .edge_definitions()
+                .to_vec();
+            for other in siblings.into_iter().filter(|&o| o != ed) {
+                k.check_cancelled(OP_IMPRINT_ED)?;
+                let o = self.ed_ref(other)?;
+                if o.src_topo_type(which) != PointClassType::Edge
+                    || o.src_topo_type(across) != PointClassType::Face
+                {
+                    continue;
+                }
+                let (Some(other_edge), Some(other_face)) = (
+                    as_kind(o.src_topo(which), ClassObjectKind::Edge),
+                    as_kind(o.src_topo(across), ClassObjectKind::Face),
+                ) else {
+                    continue;
+                };
+                if cand_edge != other_edge {
+                    continue;
+                }
+                let other_start_pv = self.pv_live(self.edge_def_start_proto_vertex(other)?)?;
+                let other_end_pv = self.pv_live(self.edge_def_end_proto_vertex(other)?)?;
+                let other_ends = (other_start_pv, other_end_pv);
+                if other_ends != ends && other_ends != (ends.1, ends.0) {
+                    continue;
+                }
+                // Already-imprinted mirror: if `other` already committed `cand_edge` on `which`
+                // paired with a different edge on `across` (for example, it imprinted a new edge
+                // on `other_face` and may have split `other_face` away from `own_edge`), drop
+                // `cand_edge` here so both sides imprint instead of conflicting in `relate`.
+                match o.final_edge(across) {
+                    Some(final_across) if final_across != own_edge => return Ok(None),
+                    Some(_) => continue,
+                    None => {}
+                }
+                let s = brep.edge_start_vertex(other_edge)?;
+                let e = brep.edge_other_vertex(other_edge, s)?;
+                let between =
+                    (s, e) == (Some(start), Some(end)) || (s, e) == (Some(end), Some(start));
+                if !between
+                    || !brep.edge_is_connected_to_face(other_edge, face)?
+                    || !brep.edge_is_connected_to_face(own_edge, other_face)?
+                {
+                    continue;
+                }
+                let (Some(other_s), Some(other_e)) = (
+                    self.proto_vertex_final_vertex(k, brep, other_start_pv, across, other, true)?,
+                    self.proto_vertex_final_vertex(k, brep, other_end_pv, across, other, false)?,
+                ) else {
+                    return Ok(None);
+                };
+                let mirror_found =
+                    self.existing_edge_for_face_def(k, brep, other, across, (other_s, other_e))?;
+                if mirror_found.map(|(edge, _)| edge) != Some(own_edge) {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(candidate)
+    }
+
     /// The body of [`ProtoTopologyManager::imprint_edge_definition`]; `edited` is set
     /// before the first B-rep edit.
     fn imprint_edge_definition_inner(
@@ -1592,32 +1843,16 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         let mut old_f1 = None;
         let mut constructed_target = None;
 
-        // Not upstream (docs/booleans.md, "One edge or two"): an edge Brep1's face already
-        // has between the two vertices that is proved to be the curve is this edge there.
-        let mut along_edge1 =
-            self.face_edge_proved_to_be(k, &*brep, ed, 1, start_vtx1, end_vtx1)?;
-
-        // Not upstream (#17098): a face that already has this curve as the edge another
-        // definition between the same proto vertices is sourced on keeps that edge, when the
-        // search above found none.
-        if along_edge1.is_none() && type1 == PointClassType::Face {
-            let d = self.ed_ref(ed)?;
-            if let Some(face) = as_kind(d.src_topo(1), ClassObjectKind::Face) {
-                let face_tol = brep
-                    .topology_tolerance(face)
-                    .ok_or(dangling("face handle is unknown"))?;
-                let along_tol = max2(face_tol, d.raw_tolerance());
-                along_edge1 = self.sibling_edge_in_face(
-                    k,
-                    &*brep,
-                    ed,
-                    1,
-                    face,
-                    (start_vtx1, end_vtx1),
-                    along_tol,
-                )?;
-            }
-        }
+        // Not upstream (docs/booleans.md, "One edge or two"; #17098; #35263): an edge Brep1's
+        // face already has between the two vertices that is proved to be the curve is this edge
+        // there, reconciled with any mirror edge-vs-face definition so both sides agree on one
+        // edge or two.
+        let along_edge1 = self
+            .existing_edge_for_face_def(k, &*brep, ed, 1, (start_vtx1, end_vtx1))?
+            .map(|(edge, _)| (edge, None));
+        let along_edge1 = self
+            .reconcile_mirror_edge(k, &*brep, ed, 1, (start_vtx1, end_vtx1), along_edge1)?
+            .map(|(edge, _)| edge);
         let d = self.ed_ref(ed)?;
 
         if let Some(edge) = along_edge1 {
@@ -1682,43 +1917,17 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         // 33 and 34). The fork takes it on `SmTools::FindCoincidentEdge`'s 30 samples; here
         // only an enclosure of the two whole curves takes it.
         //
-        // Not upstream (docs/booleans.md, "One edge or two"): first an edge proved to be the
-        // curve within the two's tolerance plus the edge's own (each of the other over its
-        // whole length, `face_edge_proved_to_be`), which keeps its tolerance; else WR-580's
-        // control-point bound (`along_face_edge`), whose edge then carries the bound it
-        // proved, as the edge it stands for would have (`this_tol` below): relating it to
-        // Brep1's edge only raises both to the larger of their own tolerances.
-        let mut along_edge2 = self
-            .face_edge_proved_to_be(k, &*brep, ed, 2, start_vtx2, end_vtx2)?
-            .map(|edge| (edge, None));
-        if along_edge2.is_none() && type2 == PointClassType::Face && start_vtx2 != end_vtx2 {
-            along_edge2 = self
-                .along_face_edge(k, brep, ed, start_vtx2, end_vtx2)?
-                .map(|(edge, bound)| (edge, Some(bound)));
-        }
-
-        // Not upstream (#17098): as in Brep1, the edge another definition between the same
-        // proto vertices is sourced on, when the search above found none.
-        if along_edge2.is_none() && type2 == PointClassType::Face {
-            let d = self.ed_ref(ed)?;
-            if let Some(face2) = as_kind(d.src_topo(2), ClassObjectKind::Face) {
-                let face_tol = brep
-                    .topology_tolerance(face2)
-                    .ok_or(dangling("face handle is unknown"))?;
-                let along_tol = max2(face_tol, d.raw_tolerance());
-                along_edge2 = self
-                    .sibling_edge_in_face(
-                        k,
-                        &*brep,
-                        ed,
-                        2,
-                        face2,
-                        (start_vtx2, end_vtx2),
-                        along_tol,
-                    )?
-                    .map(|edge| (edge, None));
-            }
-        }
+        // Not upstream (docs/booleans.md, "One edge or two"; WR-580; #17098; #35263): first an
+        // edge proved to be the curve within the two's tolerance plus the edge's own (each of
+        // the other over its whole length, `face_edge_proved_to_be`), which keeps its tolerance;
+        // else WR-580's control-point bound (`along_face_edge`), whose edge then carries the
+        // bound it proved, as the edge it stands for would have (`this_tol` below); else a
+        // sibling edge (`sibling_edge_in_face`); reconciled with any mirror edge-vs-face
+        // definition so both sides agree on one edge or two.
+        let along_edge2 =
+            self.existing_edge_for_face_def(k, &*brep, ed, 2, (start_vtx2, end_vtx2))?;
+        let along_edge2 =
+            self.reconcile_mirror_edge(k, &*brep, ed, 2, (start_vtx2, end_vtx2), along_edge2)?;
 
         // Now do Brep 2.
         let d = self.ed_ref(ed)?;
@@ -2583,11 +2792,56 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         let topo1 = as_topology(pc1.object()).ok_or_else(off)?;
         let topo2 = as_topology(pc2.object()).ok_or_else(off)?;
 
-        // no work - VertexDefintion with input Tgt SrcTopos already exists
-        if let Some(vd) = self.find_matching_vertex_definition(pv, Some(topo1), Some(topo2))? {
-            // Not upstream: the point may be the existing definition's across a seam
-            self.note_if_across_seam(k, brep, pv, vd, pc1, pc2)?;
-            return Ok((vd, false));
+        // Reuse an existing VertexDefinition on the same source topology only when keeping
+        // the proto vertex at that definition's position can still cover the incoming point
+        // within `Test #82`'s ratio limit (`LARGE_SMALL_SIZE_RATIO * max(tol1, tol2)`), or
+        // when they lie within the vertex-definition combine tolerance, or either side is a
+        // fixed Vertex, or both points belong to one proved edge-face band crossing (#17595).
+        // Otherwise a distinct grazing crossing captured into this proto vertex via
+        // overlapping uncertainty regions gets its own definition so `resolve_proto_vertex`
+        // can recenter/merge them cleanly (#27975) or leave both vertices separate (#33617).
+        let matching = self.matching_vertex_definitions(pv, Some(topo1), Some(topo2))?;
+        if !matching.is_empty() {
+            let is_vertex = |t: O| t.class_kind() == ClassObjectKind::Vertex;
+            let reuse = if is_vertex(topo1) || is_vertex(topo2) {
+                matching.first().copied()
+            } else {
+                let mut pc1_probe = *pc1;
+                let mut pc2_probe = *pc2;
+                let found = find_position_from_pcs(k, brep, &mut pc1_probe, &mut pc2_probe)?;
+                let new_pos = found.position;
+                let new_tol = max3(pc1.tolerance(), pc2.tolerance(), self.raw_tolerance());
+                let factor =
+                    if exactly_placed(brep, Some(topo1)) && exactly_placed(brep, Some(topo2)) {
+                        EXACT_TOL_FACTOR
+                    } else {
+                        VD_TOL_FACTOR
+                    };
+                let limit = self.result_wide_vertex_limit();
+                let mut closest: Option<(f64, VertexDefId)> = None;
+                for &vd in &matching {
+                    let v = self.vd_ref(vd)?;
+                    let dist = new_pos.distance(v.position());
+                    let within_combine = dist <= factor * (v.tolerance(k) + new_tol);
+                    let within_limit =
+                        crate::geom::tol::vertex_tol_covering_gap(dist, v.position()) < limit;
+                    if (within_combine || within_limit)
+                        && closest.is_none_or(|(best, _)| dist < best)
+                    {
+                        closest = Some((dist, vd));
+                    }
+                }
+                if closest.is_none() && self.is_same_edge_face_crossing(k, brep, pv, pc1, pc2)? {
+                    matching.first().copied()
+                } else {
+                    closest.map(|(_, vd)| vd)
+                }
+            };
+            if let Some(vd) = reuse {
+                // Not upstream: the point may be the existing definition's across a seam
+                self.note_if_across_seam(k, brep, pv, vd, pc1, pc2)?;
+                return Ok((vd, false));
+            }
         }
 
         // create Vertex definition for input PointClassifications
@@ -2778,16 +3032,10 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         let c3 = brep
             .insert_curve(copy)
             .ok_or(dangling("curve store is full"))?;
-        let new_ed = self.insert_edge_definition(EdgeDefinition::new(
-            Some(c3),
-            ivl,
-            topo1,
-            topo2,
-            tol,
-            None,
-            None,
-            Some(pe),
-        ))?;
+        let new_ed = self.insert_edge_definition(
+            EdgeDefinition::new(Some(c3), ivl, topo1, topo2, tol, None, None, Some(pe))
+                .cut_from(cc1.curve(), ci1.interval),
+        )?;
         // status ignored upstream; passed on as the fork does (bcc6f01)
         self.add_edge_definition(k, brep, pe, new_ed)?;
         Ok(())
@@ -2960,13 +3208,14 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
     /// Not upstream (#29332): whether a self-loop proto edge `pe` at `pv` that would otherwise
     /// split `vd0` (`add_vtx_def`) into two definitions at `pt0` and `pt1` is a grazing-contact
-    /// stretch on a face that must be absorbed into `vd0` instead of creating a dangling degree-1
-    /// spur on that face.
+    /// stretch that must be absorbed into `vd0` to avoid a dangling degree-1 spur on a face
+    /// or a spurious closed loop on a seam (tangency-labs/solidcore#3651).
     ///
     /// Absorbs only when:
-    /// - `vd0` lies on a face in at least one B-rep (sharp edge-edge crossings stay split),
-    /// - at most one other proto edge meets `pv` (so splitting `vd0` into two vertices joined by
-    ///   `pe` cannot close a face loop: at least one end would have no other edge on the face),
+    /// - `vd0` lies on a face and at most one other proto edge meets `pv` (at least one end
+    ///   would have no other edge on the face), or a trim meets a straight seam at `vd0`,
+    ///   the whole analytic stretch lies in the trim's tolerance tube, and the stretch
+    ///   projects to one point on the seam within tolerance,
     /// - `pt0` and `pt1` are not proved apart by `pv`'s grazing uncertainty regions
     ///   ([`Self::points_not_proved_apart_at`]),
     /// - every edge definition's certified convex hull stays within the grazing span around
@@ -2988,25 +3237,53 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         let v0 = self.vd_ref(vd0)?;
         let on_face = v0.src_topo_type(1) == PointClassType::Face
             || v0.src_topo_type(2) == PointClassType::Face;
-        if !on_face {
-            return Ok(None);
-        }
-        let mut other_pes: Vec<ProtoEdgeId> = self
-            .proto_vertex(pv)
-            .ok_or(dangling("proto vertex is deleted"))?
-            .proto_edges()
-            .iter()
-            .copied()
-            .filter(|&other| other != pe)
-            .collect();
-        other_pes.sort_unstable();
-        other_pes.dedup();
-        if other_pes.len() > 1 {
-            return Ok(None);
-        }
         let centre = v0.position();
         let vd_tol = v0.tolerance(k);
-        if !self.points_not_proved_apart_at(k, pv, pt0, vd_tol, pt1, vd_tol) {
+        let seam = if on_face {
+            let mut other_pes: Vec<ProtoEdgeId> = self
+                .proto_vertex(pv)
+                .ok_or(dangling("proto vertex is deleted"))?
+                .proto_edges()
+                .iter()
+                .copied()
+                .filter(|&other| other != pe)
+                .collect();
+            other_pes.sort_unstable();
+            other_pes.dedup();
+            if other_pes.len() > 1 {
+                return Ok(None);
+            }
+            None
+        } else {
+            // Both copies would inherit the seam classification. If they split the
+            // seam at one place, the imprint closes a loop on the periodic face
+            // while the other operand gets two vertices on its trim.
+            if v0.src_topo_type(1) != PointClassType::Edge
+                || v0.src_topo_type(2) != PointClassType::Edge
+                || min2(centre.distance(pt0), centre.distance(pt1)) > vd_tol
+            {
+                return Ok(None);
+            }
+            let a = seam_curve(brep, v0.brep_point_classif(1))?;
+            let b = seam_curve(brep, v0.brep_point_classif(2))?;
+            let Some(axis) = a.xor(b).and_then(straight_seam_axis) else {
+                return Ok(None);
+            };
+            let trim_side = if a.is_some() { 2 } else { 1 };
+            let Some(trim) = v0.src_topo(trim_side) else {
+                return Ok(None);
+            };
+            let (Some(trim_interval), Some(Some(trim_curve))) =
+                (brep.edge_interval(trim), brep.edge_curve(trim))
+            else {
+                return Ok(None);
+            };
+            let Some(trim_curve) = brep.curve(trim_curve) else {
+                return Ok(None);
+            };
+            Some((axis, trim_curve, trim_interval))
+        };
+        if !self.points_not_proved_apart_at(k, pv, pt0, vd_tol, pt1, vd_tol)? {
             return Ok(None);
         }
         let end_dist = pt0.distance(pt1);
@@ -3015,6 +3292,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         let mut hull = Vec::new();
         let mut max_cover = vd_tol;
         for &ed in eds {
+            k.check_cancelled(OP_RESOLVE_PE)?;
             let d = self.ed_ref(ed)?;
             let ivl = d.xsect_interval();
             let curve = curve_of(brep, d.xsect_curve_3d())?;
@@ -3022,6 +3300,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 return Ok(None);
             };
             for (hp, err) in pts {
+                k.check_cancelled(OP_RESOLVE_PE)?;
                 let r = centre.distance(hp) + err;
                 let from_ends = max2(pt0.distance(hp), pt1.distance(hp)) + err;
                 let needed = hp.distance(centre) * (1.0 + gamma(8)) + 2.0 * err;
@@ -3033,8 +3312,38 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 {
                     return Ok(None);
                 }
+                if let Some((axis, _, _)) = seam {
+                    let offset = seam_projection_offset(axis, centre, hp, err);
+                    if !(offset.is_finite() && 2.0 * offset <= min2(vd_tol, pe_tol)) {
+                        return Ok(None);
+                    }
+                }
                 max_cover = max2(max_cover, needed);
                 hull.push((hp, err));
+            }
+            if let Some((_, trim, trim_interval)) = seam {
+                // A collapsed projection alone does not distinguish an arc across
+                // the trim from a second representation of the trim at the contact.
+                // The hull of a traced spline would only prove where its fit lies.
+                let analytic = matches!(
+                    curve.kind(),
+                    CurveKind::Line(_)
+                        | CurveKind::Ellipse(_)
+                        | CurveKind::Hyperbola(_)
+                        | CurveKind::Parabola(_)
+                );
+                if !analytic
+                    || !curve.proved_near(
+                        k,
+                        &ivl,
+                        trim,
+                        &trim_interval,
+                        min2(vd_tol, pe_tol),
+                        &[],
+                    )?
+                {
+                    return Ok(None);
+                }
             }
         }
         if hull.is_empty() {
@@ -3777,16 +4086,10 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         // Create it.
         let new_pe = self.new_proto_edge(k, start, end, domain)?;
         let tol = self.raw_tolerance();
-        let new_ed = self.insert_edge_definition(EdgeDefinition::new(
-            Some(c3),
-            domain,
-            topo1,
-            topo2,
-            tol,
-            u1,
-            u2,
-            Some(new_pe),
-        ))?;
+        let new_ed = self.insert_edge_definition(
+            EdgeDefinition::new(Some(c3), domain, topo1, topo2, tol, u1, u2, Some(new_pe))
+                .cut_from(p3d_curve, ci1.interval),
+        )?;
 
         // Hook up pointers (status ignored upstream, passed on as the fork does).
         self.add_edge_definition(k, brep, new_pe, new_ed)?;
@@ -4145,7 +4448,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
             let uv = v.brep_uv_param(which);
             let zone_tol = zone_tol_for_xsect_result(k, brep, old_face, new_face)?;
-            let which_face = classify_param_on_faces(
+            let mut which_face = classify_param_on_faces(
                 k,
                 brep,
                 uv,
@@ -4155,6 +4458,12 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 new_face,
                 &new_domain,
             )?;
+            // Not upstream (tangency-labs/solidcore#3700): on no child's interior, the child
+            // its imprinted vertex is on (`final_vertices_child`).
+            if which_face == 0 {
+                which_face =
+                    self.final_vertices_child(brep, which, &[&[vd]], old_face, new_face)?;
+            }
             if which_face == 2 {
                 // move the VertexDefinition (passed on as the
                 // fork does, bcc6f01)
@@ -4197,7 +4506,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             let Some(face_uv) = face_uv else { continue };
 
             let zone_tol = zone_tol_for_xsect_result(k, brep, old_face, new_face)?;
-            let which_face = classify_param_on_faces(
+            let mut which_face = classify_param_on_faces(
                 k,
                 brep,
                 face_uv,
@@ -4207,6 +4516,21 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 new_face,
                 &new_domain,
             )?;
+            // Not upstream (tangency-labs/solidcore#3700): on no child's interior, the child
+            // the imprinted vertices at its ends are on (`final_vertices_child`).
+            if which_face == 0 && self.ed_ref(ed)?.proto_edge().is_some() {
+                let ends = [
+                    self.edge_def_start_proto_vertex(ed)?,
+                    self.edge_def_end_proto_vertex(ed)?,
+                ];
+                if let [Some(start), Some(end)] =
+                    ends.map(|pv| pv.and_then(|pv| self.proto_vertex(pv)))
+                {
+                    let ends = [start.vertex_definitions(), end.vertex_definitions()];
+                    which_face =
+                        self.final_vertices_child(brep, which, &ends, old_face, new_face)?;
+                }
+            }
             if which_face == 2 && in_face == Some(old_face) {
                 self.ed_mut(ed)?
                     .set_src_topo(which, PointClassType::Face, new_face);
@@ -4226,6 +4550,50 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         // each doubling of the strips.
         let _ = (splitting_edge, other_edge);
         Ok(())
+    }
+
+    /// Not upstream (tangency-labs/solidcore#3700): which child of a split face the B-rep
+    /// `which` vertices already imprinted for a definition are on, for a definition that
+    /// `classify_param_on_faces` finds on neither child's interior. `ends` holds the vertex
+    /// definitions at each of its ends (one end for a vertex definition, two for an edge
+    /// definition). 2 when every end has an imprinted vertex on `new_face`, one of them is on
+    /// `new_face` only and none is on `old_face` only; else 0 (it stays on `old_face`, as
+    /// upstream). A definition within the tolerance of the splitting edge is on neither
+    /// interior, but the vertex imprinted for it, or at its ends, was put on one child by
+    /// the split itself; the definition has to follow it, because its edge is later looked
+    /// up by the vertices connected to its face (`proto_vertex_final_vertex`). A cut on a
+    /// faceted body's facet made a 7e-7 crossing from a vertex imprinted inside the face to
+    /// one 7e-7 away on the edge that split the face: the vertex went to the new child, the
+    /// crossing stayed on the old one, and its imprint found no vertex connected to it.
+    fn final_vertices_child(
+        &self,
+        brep: &impl ProtoBrep<O>,
+        which: i32,
+        ends: &[&[VertexDefId]],
+        old_face: O,
+        new_face: O,
+    ) -> Result<i32> {
+        let (mut old_only, mut new_only) = (false, false);
+        for &vds in ends {
+            let mut end_on_new = false;
+            for &vd in vds {
+                let Some(vtx) = self.vd_ref(vd)?.final_vertex(which) else {
+                    continue;
+                };
+                let faces = brep.vertex_use_faces(vtx)?;
+                let (old, new) = (
+                    faces.contains(&Some(old_face)),
+                    faces.contains(&Some(new_face)),
+                );
+                old_only |= old && !new;
+                new_only |= new && !old;
+                end_on_new |= new;
+            }
+            if !end_on_new {
+                return Ok(0);
+            }
+        }
+        Ok(if new_only && !old_only { 2 } else { 0 })
     }
 
     /// Whether two vertex definitions can be combined, and which to delete
@@ -4324,7 +4692,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                             v1.tolerance(k),
                             v2.position(),
                             v2.tolerance(k),
-                        )
+                        )?
                     }
                     _ => false,
                 }
@@ -4416,6 +4784,67 @@ mod tests {
     use crate::surface::volume::Volume;
     use crate::topology::Brep;
 
+    #[test]
+    fn a_diagonal_seam_projects_the_error_in_every_coordinate() {
+        // The hull point's box projects to ±sqrt(3) times its coordinate error.
+        // The same bound applies at a large translation, where forming the box in
+        // world coordinates would lose the coordinate error to rounding.
+        let line = Curve::from(Line::from_points(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0), 3));
+        let axis = straight_seam_axis(&line).unwrap();
+        let tolerance = 3e-7;
+        for centre in [Vec3::ZERO, Vec3::new(1e12, 1e12, 1e12)] {
+            let offset = seam_projection_offset(axis, centre, centre, 1e-7);
+            assert!(offset.is_finite());
+            assert!(2.0 * offset > tolerance);
+            let offset = seam_projection_offset(axis, centre, centre, 5e-8);
+            assert!(2.0 * offset <= tolerance);
+        }
+    }
+
+    #[test]
+    fn a_straight_spline_seam_has_the_same_projection_as_its_line() {
+        let k = Kernel::default();
+        let line = Curve::from(Line::from_points(Vec3::ZERO, Vec3::new(1.0, 1.0, 0.0), 3));
+        let spline = Curve::from(
+            crate::curve::from_parameters::b_spline_part(&k, &line)
+                .unwrap()
+                .unwrap()
+                .into_owned(),
+        );
+        // A displacement perpendicular to (1, 1, 0) has zero projection.
+        for seam in [&line, &spline] {
+            let axis = straight_seam_axis(seam).unwrap();
+            let offset = seam_projection_offset(axis, Vec3::ZERO, Vec3::new(1.0, -1.0, 0.0), 0.0);
+            assert!(offset < 1e-14);
+        }
+    }
+
+    #[test]
+    fn grazing_region_search_polls_during_the_overlap_walk() {
+        use super::super::p1::DeclaredContact;
+        use crate::kernel::CancelToken;
+
+        let mut k = Kernel::default();
+        let mut m = manager();
+        let origin = Vec3::ZERO;
+        let far = Vec3::new(1.0, 0.0, 0.0);
+        let pv = m.new_proto_vertex(origin, 1e-5).unwrap();
+        m.add_proto_vertex(pv);
+        for point in [origin, Vec3::new(0.05, 0.0, 0.0), far] {
+            m.note_region(pv, DeclaredContact::of_point(point, 0.1));
+        }
+        assert!(!m
+            .points_not_proved_apart_at(&k, pv, origin, 1e-5, far, 1e-5)
+            .unwrap());
+        // Three polls collect the regions and three initialise the walk. The
+        // seventh poll is inside the overlap walk, before it can return false.
+        k.set_cancel_token(CancelToken::after_polls(7));
+        let err = m
+            .points_not_proved_apart_at(&k, pv, origin, 1e-5, far, 1e-5)
+            .unwrap_err();
+        assert!(err.is_cancelled());
+    }
+
     /// #16640: the contract's `edge_tol + vertex_tol` at each end makes a closed edge's ends
     /// up to twice that apart; only a gap beyond it is a stretch.
     #[test]
@@ -4465,6 +4894,12 @@ mod tests {
         classify_fails: bool,
         /// `(vertex, face)` index pairs: the faces each vertex handle is used in
         vertex_faces: Vec<(usize, usize)>,
+        /// `(edge, face)` index pairs: the faces each edge handle is used in
+        edge_faces: Vec<(usize, usize)>,
+        /// `(edge, start_vertex, end_vertex)` index triples for edges
+        edge_verts: Vec<(usize, usize, usize)>,
+        /// optional real B-rep entity map for `topology_entity`
+        brep_edge: Option<(Brep, crate::topology::EdgeId)>,
     }
 
     impl ClassGeometry<H> for Geo {
@@ -4491,9 +4926,23 @@ mod tests {
                 .flatten()
                 .copied()
         }
+        fn topology_entity(&self, object: H) -> Option<(&Brep, EntityRef)> {
+            if object.1 == ClassObjectKind::Edge {
+                self.brep_edge
+                    .as_ref()
+                    .map(|(b, e)| (b, EntityRef::Edge(*e)))
+            } else {
+                None
+            }
+        }
         fn topology_zone_tol_3d(&self, object: H) -> Option<f64> {
-            self.vertex_tol
-                .filter(|_| object.1 == ClassObjectKind::Vertex)
+            if object.1 == ClassObjectKind::Vertex {
+                self.vertex_tol
+            } else if object.1 == ClassObjectKind::Edge {
+                self.edge_ivl.iter().find(|e| e.0 == object.0).map(|e| e.2)
+            } else {
+                None
+            }
         }
     }
 
@@ -4516,13 +4965,40 @@ mod tests {
                 .map(|&(_, f)| Some(H(f, ClassObjectKind::Face)))
                 .collect())
         }
-        fn edge_use_faces(&self, _edge: H) -> Result<Vec<Option<H>>> {
-            Ok(Vec::new())
+        fn edge_use_faces(&self, edge: H) -> Result<Vec<Option<H>>> {
+            Ok(self
+                .edge_faces
+                .iter()
+                .filter(|&&(e, _)| edge.1 == ClassObjectKind::Edge && e == edge.0)
+                .map(|&(_, f)| Some(H(f, ClassObjectKind::Face)))
+                .collect())
         }
-        fn edge_start_vertex(&self, _edge: H) -> Result<Option<H>> {
+        fn edge_start_vertex(&self, edge: H) -> Result<Option<H>> {
+            if let Some(&(_, s, _)) = self
+                .edge_verts
+                .iter()
+                .find(|&&(e, _, _)| edge.1 == ClassObjectKind::Edge && e == edge.0)
+            {
+                return Ok(Some(H(s, ClassObjectKind::Vertex)));
+            }
             Err(SolidError::invalid_input("test", "no primary edge use"))
         }
-        fn edge_other_vertex(&self, _edge: H, _vertex: Option<H>) -> Result<Option<H>> {
+        fn edge_other_vertex(&self, edge: H, vertex: Option<H>) -> Result<Option<H>> {
+            if let Some(&(_, s, e)) = self
+                .edge_verts
+                .iter()
+                .find(|&&(id, _, _)| edge.1 == ClassObjectKind::Edge && id == edge.0)
+            {
+                return Ok(match vertex {
+                    Some(v) if v == H(s, ClassObjectKind::Vertex) => {
+                        Some(H(e, ClassObjectKind::Vertex))
+                    }
+                    Some(v) if v == H(e, ClassObjectKind::Vertex) => {
+                        Some(H(s, ClassObjectKind::Vertex))
+                    }
+                    _ => None,
+                });
+            }
             Ok(None)
         }
         fn vertex_point(&self, _vertex: H) -> Result<Point3> {
@@ -7626,5 +8102,236 @@ mod tests {
             let pt = curve.evaluate_point(&k, f64::from(i) / 64.0).unwrap();
             assert!(pt.distance(vertex) <= gap);
         }
+    }
+
+    /// #30355: a short sub-interval of a long B-spline (whose outer span control points sit
+    /// millimetres away) is still proved a speck via `Curve::piece_hull_points`.
+    #[test]
+    fn a_speck_on_a_short_subinterval_of_a_long_bspline_is_proved() {
+        use crate::nurbs::b_spline_curve::{
+            BSplineCurve, BSplineCurveForm, CanonicalData, KnotType,
+        };
+        let k = Kernel::default();
+        let pts = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(3.0, 1.0, 0.0),
+            Point3::new(6.0, -1.0, 0.0),
+            Point3::new(10.0, 0.0, 0.0),
+        ];
+        let curve = Curve::from(
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 3,
+                control_points: &pts,
+                form: BSplineCurveForm::Unspecified,
+                knot_multiplicities: &[4, 4],
+                knots: &[0.0, 1.0],
+                knot_type: KnotType::Unspecified,
+                weights: None,
+                trim: None,
+            })
+            .unwrap(),
+        );
+        let ivl = Extent1d::from_min_max(0.5 - 5e-7, 0.5 + 5e-7);
+        let mid = curve.evaluate_point(&k, 0.5).unwrap();
+        let tol = 1.5e-5;
+        let (gap, p0, p1) = speck_on_vertex(&k, &curve, ivl, mid, tol)
+            .unwrap()
+            .expect("trimmed sub-curve hull must stay within tol");
+        assert!(gap <= tol, "gap {gap}");
+        assert!(p0.distance(mid) <= tol && p1.distance(mid) <= tol);
+    }
+
+    /// #30355: when an already-imprinted sibling on `(E1, E2_old)` split `E2_old` at `v2`
+    /// into `E2_old` and `E2_new`, a late vertex definition on `(F1, E2_new)` (or `(F1, v2)`)
+    /// within the combine tolerance takes the sibling's `(v1, v2)` instead of imprinting a
+    /// duplicate vertex in `F1`.
+    #[test]
+    fn a_late_definition_on_a_split_edge_half_takes_its_imprinted_siblings_vertices() {
+        let k = Kernel::default();
+        let e1 = H(30, ClassObjectKind::Edge);
+        let e2_old = H(31, ClassObjectKind::Edge);
+        let e2_new = H(32, ClassObjectKind::Edge);
+        let v1 = vertex(0);
+        let v2 = vertex(1);
+        let geo = Geo {
+            vertex_faces: vec![(0, 20), (1, 21)],
+            edge_faces: vec![(30, 20), (31, 21), (32, 21)],
+            edge_verts: vec![(30, 0, 10), (31, 11, 1), (32, 1, 12)],
+            ..Geo::default()
+        };
+        let make_pc = |obj: H| {
+            let mut pc = PointClassification::new(1e-5);
+            let class = match obj.1 {
+                ClassObjectKind::Vertex => PointClassType::Vertex,
+                ClassObjectKind::Edge => PointClassType::Edge,
+                ClassObjectKind::Face => PointClassType::Face,
+                _ => PointClassType::Region,
+            };
+            pc.set_class_object(class, Some(obj));
+            pc.set_t_param(0.5, false);
+            pc
+        };
+        for late_b2 in [e2_new, v2] {
+            let mut m = manager();
+            let pv = m.new_proto_vertex(P, 1e-5).unwrap();
+            m.add_proto_vertex(pv);
+            let p1 = make_pc(e1);
+            let p2 = make_pc(e2_old);
+            let mut sib_vd =
+                VertexDefinition::new(&k, &geo, &p1, &p2, P, 1e-5, 1e-6, None).unwrap();
+            sib_vd.set_final_vertex(1, Some(v1));
+            sib_vd.set_final_vertex(2, Some(v2));
+            let sib = m.insert_vertex_definition(sib_vd).unwrap();
+            m.add_vertex_definition(pv, sib).unwrap();
+
+            let q = P + Vec3::new(1e-5, 0.0, 0.0);
+            let q1 = make_pc(F0);
+            let q2 = make_pc(late_b2);
+            let late_vd = VertexDefinition::new(&k, &geo, &q1, &q2, q, 1e-5, 1e-6, None).unwrap();
+            let late = m.insert_vertex_definition(late_vd).unwrap();
+            m.add_vertex_definition(pv, late).unwrap();
+
+            assert!(
+                m.combine_with_imprinted(&k, &geo, late).unwrap(),
+                "late_b2={late_b2:?}"
+            );
+            assert_eq!(finals(&m, late), [Some(v1), Some(v2)]);
+        }
+    }
+
+    /// solidcraft#33617: when a second grazing crossing on the same `(Edge, Edge)` /
+    /// `(Edge, Face)` topology lands in an existing proto vertex at a distance whose covering
+    /// tolerance reaches `Test #82`'s ceiling (`GROWTH_PAST_RATIO * wide_vertex_limit`),
+    /// `add_vertex_definition_from_pcs` creates a distinct vertex definition instead of
+    /// silently pinning the proto vertex to the first crossing's position, and `add_crossing`
+    /// updates only the closest matching definition.
+    #[test]
+    fn add_vertex_definition_keeps_distinct_grazing_crossing_beyond_ceiling() {
+        let mut k = Kernel::default();
+        let box_brep = crate::primitive::api_primitives::create_box(
+            &mut k,
+            Point3::new(-1.0, 0.0, 0.0),
+            2.0,
+            2.0,
+            2.0,
+        )
+        .unwrap();
+        let box_edge = box_brep
+            .edge_list()
+            .iter()
+            .copied()
+            .find(|&e| {
+                let Ok((Some(s), Some(t))) =
+                    crate::topology::edge::start_end_vertices(&box_brep, e)
+                else {
+                    return false;
+                };
+                let (ps, pt) = (
+                    box_brep.vertex(s).unwrap().point,
+                    box_brep.vertex(t).unwrap().point,
+                );
+                ps.y.abs() < 1e-9
+                    && pt.y.abs() < 1e-9
+                    && ps.z.abs() < 1e-9
+                    && pt.z.abs() < 1e-9
+                    && (ps.x - pt.x).abs() > 1.5
+            })
+            .unwrap();
+        let (ivl, x0, x1) = {
+            let box_edge_curve = box_brep.edge(box_edge).unwrap().curve.as_ref().unwrap();
+            let ivl = box_edge_curve.natural_interval();
+            let p0 = box_edge_curve.evaluate_point(&k, ivl.min()).unwrap();
+            let p1 = box_edge_curve.evaluate_point(&k, ivl.max()).unwrap();
+            (ivl, p0.x, p1.x)
+        };
+        let param_for_x = |x: f64| -> f64 {
+            let frac = (x - x0) / (x1 - x0);
+            ivl.min() + frac * (ivl.max() - ivl.min())
+        };
+        let e0 = H(30, ClassObjectKind::Edge);
+        let e1 = H(31, ClassObjectKind::Edge);
+        let geo = Geo {
+            curves: vec![line([-1.0, 0.0, 0.0], [1.0, 0.0, 0.0])],
+            edge_ivl: vec![(e0.0, ivl, 1e-5, 0), (e1.0, ivl, 1e-5, 0)],
+            brep_edge: Some((box_brep, box_edge)),
+            ..Geo::default()
+        };
+        let mut m = manager();
+        let edge_pc = |e: H, x: f64| {
+            let mut pc = PointClassification::new(1e-5);
+            pc.set_class_object(PointClassType::Edge, Some(e));
+            pc.set_t_param(param_for_x(x), false);
+            pc
+        };
+
+        // First crossing at x = 0.0.
+        let mut pc1_a = edge_pc(e0, 0.0);
+        let mut pc2_a = edge_pc(e1, 0.0);
+        let pv = m
+            .create_proto_vertex(&k, &geo, &mut pc1_a, &mut pc2_a)
+            .unwrap()
+            .unwrap();
+        let d1 = m.proto_vertex(pv).unwrap().vertex_definitions()[0];
+
+        // Within wide-vertex ratio limit (dist = 0.004 -> covering tol ~ 0.008 < 0.01): reuses d1.
+        let mut pc1_near = edge_pc(e0, 0.004);
+        let mut pc2_near = edge_pc(e1, 0.004);
+        let (reused, created) = m
+            .add_vertex_definition_from_pcs(&k, &geo, pv, &mut pc1_near, &mut pc2_near)
+            .unwrap();
+        assert!(!created);
+        assert_eq!(reused, d1);
+
+        // Past wide-vertex ratio limit (dist = 0.015 -> covering tol ~ 0.03 >= 0.01): creates d2.
+        let mut pc1_far = edge_pc(e0, 0.015);
+        let mut pc2_far = edge_pc(e1, 0.015 + 1e-7);
+        let (d2, created) = m
+            .add_vertex_definition_from_pcs(&k, &geo, pv, &mut pc1_far, &mut pc2_far)
+            .unwrap();
+        assert!(created);
+        assert_ne!(d2, d1);
+        assert_eq!(m.proto_vertex(pv).unwrap().vertex_definitions(), &[d1, d2]);
+        assert!((m.proto_vertex(pv).unwrap().position().x - 0.0075).abs() < 1e-6);
+
+        // A third point near d2 reuses d2, not d1.
+        let mut pc1_d2 = edge_pc(e0, 0.0151);
+        let mut pc2_d2 = edge_pc(e1, 0.0151);
+        let (reused_d2, created_d2) = m
+            .add_vertex_definition_from_pcs(&k, &geo, pv, &mut pc1_d2, &mut pc2_d2)
+            .unwrap();
+        assert!(!created_d2);
+        assert_eq!(reused_d2, d2);
+
+        // add_crossing arriving near d2 updates only d2 (first records the grazing sine,
+        // then a steeper crossing moves d2 while leaving d1's position untouched).
+        let d1_before = m.vertex_def(d1).unwrap().position();
+        let pc1_graze = edge_pc(e0, 0.015);
+        let pc2_graze = edge_pc(e1, 0.015 + 1e-7);
+        let crv0 = H(0, ClassObjectKind::Curve);
+        m.add_crossing(
+            &k,
+            &geo,
+            pv,
+            &pc1_graze,
+            &pc2_graze,
+            0.02,
+            Some((crv0, (0.015 + 1.0) * 0.5)),
+        )
+        .unwrap();
+        let pc1_cross = edge_pc(e0, 0.0152);
+        let pc2_cross = edge_pc(e1, 0.0152);
+        m.add_crossing(
+            &k,
+            &geo,
+            pv,
+            &pc1_cross,
+            &pc2_cross,
+            1.0,
+            Some((crv0, (0.0152 + 1.0) * 0.5)),
+        )
+        .unwrap();
+        assert_eq!(m.vertex_def(d1).unwrap().position(), d1_before);
+        assert!((m.vertex_def(d2).unwrap().position().x - 0.0152).abs() < 1e-12);
     }
 }

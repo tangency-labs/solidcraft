@@ -24,12 +24,18 @@
 //! | [`OffsetFacesExecutive::take_off`]    | `OffsetFaces` step 3 (the blends taken off)       |
 //! | [`OffsetFacesExecutive::offset_faces`] | `OffsetFaces`                                    |
 //! | [`OffsetFacesExecutive::move_onto`]   | (not in the fork) `OffsetFaces` with step 4 a move onto given surfaces |
+//! | [`OffsetFacesExecutive::move_draft_onto`] | (not in the fork) Draft rim-transition dispatch |
 //!
 //! Deviations:
 //! - **Moves onto given surfaces** (not in the fork): a draft's faces go onto the surfaces it
 //!   gives them ([`OffsetFacesExecutive::move_onto`]), the blends on them following through
 //!   steps 1 to 6 as a face offset's do; each moved face carries a [`MARK_ONTO`] code naming
 //!   its surface, so a piece of it the removals leave goes onto the same one.
+//!   A plane a face goes onto is continued, before step 4, over the extent the face's own
+//!   plane has once its blends are off, or once a feature the move passes whole is off
+//!   (`continued_as_far`): the surface given was made from the face before, and a plane made
+//!   only as far as its face (an extruded profile's side) would stop short of where the face
+//!   grew to.
 //! - **Scope.** The marks, the collection of the followed blends, the
 //!   kept attributes and their restoring (steps 1, 2 and 6 of `OffsetFaces`), the move
 //!   (step 4), the re-blend (step 5), taking the blends off (step 3) and `OffsetFaces`.
@@ -137,6 +143,8 @@ use crate::error::offset::OffsetFailure;
 use crate::error::{
     EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_INVALID_INPUT, SM_ERR_NULL_POINTER,
 };
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::geom::attribute::{
     ids, ApplicationValue, Attribute, AttributeHandle, AttributeHandlers, AttributeValue,
     AttributeView, Behavior, ObjectKey, Placement,
@@ -162,14 +170,17 @@ use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
 use crate::topology::brep::p5::{
-    remove_topological_edges_and_vertices, stitch_and_orient, StitchAndOrientOptions,
+    remove_splits_of_one_surface, remove_topological_edges_and_vertices, stitch_and_orient,
+    StitchAndOrientOptions,
 };
 use crate::topology::brep::validation::assert_valid;
 use crate::topology::edgeuse::p1::primary_edgeuse;
 use crate::topology::edgeuse::p3::normalized_evaluate;
-use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, FaceuseId, VertexId};
+use crate::topology::{edge, vertex, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, VertexId};
 
 mod holes;
+pub mod lumps;
+mod pockets;
 
 pub use crate::error::offset::OffsetFacesRefusal;
 
@@ -441,6 +452,33 @@ fn face_edges(b: &Brep, f: FaceId) -> Result<Vec<EdgeId>> {
     crate::topology::face::p4::edges(b, f, None, false, None)
 }
 
+/// (not in the fork, tangency-labs/solidcraft#36575) Joins the faces the take-off extended
+/// across the edges not in `keep`, by the join every other removal uses, and keeps that only
+/// where it leaves no split of one surface: where the wider join
+/// ([`remove_splits_of_one_surface`]) finds no two faces more to join on a copy of the result.
+/// Returns whether it was kept; if not, `b` is as it came in. An error other than a
+/// cancellation of the first join is a split left, one of the second is none found.
+///
+/// # Errors
+///
+/// A cancellation or an unported call; those of the copies and the topology queries.
+fn joined_without_splits(k: &mut Kernel, b: &mut Brep, keep: &[EdgeId]) -> Result<bool> {
+    let joined = b.with_rollback(
+        |b| {
+            remove_topological_edges_and_vertices(k, b, Some(keep), None)?;
+            let faces = crate::topology::brep::p1::faces(b, None)?.len();
+            let mut probe = b.clone_standing_for_self()?;
+            match remove_splits_of_one_surface(k, &mut probe, Some(keep), None) {
+                Ok(()) => Ok(crate::topology::brep::p1::faces(&probe, None)?.len() == faces),
+                Err(e) if e.is_unported_or_cancelled() => Err(e),
+                Err(_) => Ok(true),
+            }
+        },
+        |r| matches!(r, Ok(true)),
+    );
+    Ok(crate::error::ignored(joined)?.unwrap_or(false))
+}
+
 /// (not in the fork, #22810) One contact line of `blend` from `pieces`, the outer-loop edges
 /// `IdentifyFillet` found on one of its rails: the first piece, standing for them all, when
 /// it is the only one, or when every piece has the same face across and the pieces join one
@@ -567,6 +605,12 @@ pub struct OffsetFacesExecutive {
     reason: String,
     /// `m_lFollowed`.
     followed: usize,
+    /// (not in the fork, tangency-labs/solidcraft#36575) Whether [`Self::take_off`] joins the
+    /// extended faces by the wider join at once ([`Self::follow`]'s second pass).
+    join_splits: bool,
+    /// (not in the fork, tangency-labs/solidcraft#36575) Whether [`Self::take_off`] kept the
+    /// plain join of the extended faces, where the wider one can still build a refused move.
+    joined_plainly: bool,
 }
 
 /// What a face `IdentifyFillet` found a fillet is to the face move
@@ -1244,6 +1288,13 @@ fn on_target(k: &Kernel, b: &Brep, f: FaceId, targets: &[Surface], tol: f64) -> 
         if all {
             return Ok(true);
         }
+        match lies_on_extension(k, s, t, tol) {
+            Ok(true) => return Ok(true),
+            Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
+                return Err(e);
+            }
+            Ok(false) | Err(_) => {}
+        }
     }
     Ok(false)
 }
@@ -1313,8 +1364,22 @@ fn lies_on_offset(k: &Kernel, s: &Surface, target: &OffsetSurface, tol: f64) -> 
     {
         return Ok(false);
     }
-    // (the certificate is of bicubic polynomial nets, as every certified sheet's is)
-    if net.is_rational() || net.degrees() != (3, 3) {
+    // (the certificate is of the nets a certified sheet has: bicubic polynomial ones, or a
+    // turned net's, rational on its circles with positive weights, up to `MAX_NET_DEGREE`
+    // along its profile)
+    let certified_degree = |deg: usize| {
+        (crate::offset::construction::sheets::DEGREE
+            ..=crate::offset::construction::sheets::MAX_NET_DEGREE)
+            .contains(&deg)
+    };
+    let weighted = !net.is_rational()
+        || net
+            .cpts()
+            .iter()
+            .flatten()
+            .all(|c| c.w > 0.0 && c.w.is_finite());
+    let (p, q) = net.degrees();
+    if !weighted || !certified_degree(p) || !certified_degree(q) {
         return Ok(false);
     }
     let part = crate::nurbs::b_spline_surface::p1::BSplineSurface::from_nurb(
@@ -1322,6 +1387,453 @@ fn lies_on_offset(k: &Kernel, s: &Surface, target: &OffsetSurface, tol: f64) -> 
         false,
     );
     Ok(sheet_bound(k, target.base_surface(), &part, d)? <= tol)
+}
+
+/// For a planar face `f` whose boundary edges are all straight lines, proves whether every
+/// vertex of `f` lies strictly beyond planar `surface` on `outward`'s side (#33411).
+///
+/// A planar polygon lies inside the convex hull of its vertices and a half-space of a plane is
+/// convex, so checking each vertex through [`crate::offset::offset_executive::reach::beyond_surface`]
+/// (which applies interval-arithmetic rounding with `tol`) certifies slanted faces such as
+/// chamfers whose axis-aligned bounding box has an empty corner on the unpassed side.
+fn planar_face_beyond_plane(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    surface: &Surface,
+    at: crate::math::Vec3,
+    outward: crate::math::Vec3,
+    tol: f64,
+) -> Result<bool> {
+    use crate::offset::offset_executive::reach;
+    if !matches!(surface.kind(), SurfaceKind::Plane(_)) {
+        return Ok(false);
+    }
+    if !matches!(
+        b.face(f)?.surface.as_ref().map(Surface::kind),
+        Some(SurfaceKind::Plane(_))
+    ) {
+        return Ok(false);
+    }
+    let edges = face_edges(b, f)?;
+    if edges.is_empty() {
+        return Ok(false);
+    }
+    for e in edges {
+        if !matches!(
+            edge::curve(b, e)?.map(crate::curve::curve::Curve::kind),
+            Some(CurveKind::Line(_))
+        ) {
+            return Ok(false);
+        }
+    }
+    let verts = crate::topology::face::p4::vertices(b, f, None, false, None)?;
+    if verts.is_empty() {
+        return Ok(false);
+    }
+    for v in verts {
+        let p = vertex::point(b, v)?;
+        let pt_box = crate::geom::extent3d::Extent3d::from_points(p, p);
+        if !reach::beyond_surface(k, surface, at, outward, &pt_box, tol)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether `s` is proved to coincide with `target` (e.g., an extension of `target` built by
+/// `Surface::extended_sides` during a local operation, which preserves `target`'s exact
+/// parameterisation over `target`'s natural domain while extending past its ends) everywhere
+/// on the non-degenerate box their two NURBS natural domains share (#34110).
+///
+/// Nothing is sampled and no existing knot is moved: both NURBS forms are restricted to their
+/// shared rectangle (verified bit-for-bit at the boundaries so any boundary knot snap is
+/// rejected), brought to a common degree (`elevate_degree`) and exact bit-for-bit knot union
+/// (`insert_knots`), and bounded by the exact convex-hull identity for positive-weight NURBS:
+///
+/// `W(u, v) (P(u, v) - Q(u, v)) = sum N w_i (P_i - Q_i) + sum N (w_i - c v_i) (Q_i - Q(u, v))`
+///
+/// which yields `||P(u, v) - Q(u, v)|| <= max_i ||P_i - Q_i|| + (max_i |1 - c v_i / w_i|) * diam(Q)`
+/// at every parameter `(u, v)` in the shared box, plus any certified procedural net bounds and
+/// outward-rounded arithmetic / refinement rounding enclosures.
+fn lies_on_extension(k: &Kernel, s: &Surface, target: &Surface, tol: f64) -> Result<bool> {
+    use crate::geom::certified::{gamma, next_up, product_bounds, quotient_bounds, sum_bounds};
+    use crate::nurbs::math::NOW;
+    use crate::nurbs::srf_basic::Direction;
+    use crate::nurbs::srf_tool::p1::insert_knots;
+    use crate::nurbs::srf_tool::p2::elevate_degree;
+
+    if !(tol.is_finite() && tol >= 0.0) {
+        return Ok(false);
+    }
+    if (s.net_is_fitted() && s.procedural_definition().is_none())
+        || (target.net_is_fitted() && target.procedural_definition().is_none())
+    {
+        return Ok(false);
+    }
+    let s_bound = s.procedural_definition().map_or(0.0, |d| d.bound());
+    let t_bound = target.procedural_definition().map_or(0.0, |d| d.bound());
+    if !(s_bound.is_finite() && t_bound.is_finite() && s_bound >= 0.0 && t_bound >= 0.0) {
+        return Ok(false);
+    }
+    let net_bound_hi = sum_bounds(s_bound, t_bound).1;
+    if !(net_bound_hi.is_finite() && net_bound_hi <= tol) {
+        return Ok(false);
+    }
+    let (Some(s_form), Some(t_form)) = (as_b_spline(k, s)?, as_b_spline(k, target)?) else {
+        return Ok(false);
+    };
+    let (Some(s_nurb), Some(t_nurb)) = (s_form.gw_nurb(), t_form.gw_nurb()) else {
+        return Ok(false);
+    };
+    let ends = |knots: &[f64]| -> Option<(f64, f64)> {
+        let (&a, &b) = (knots.first()?, knots.last()?);
+        (a.is_finite() && b.is_finite() && a < b).then_some((a, b))
+    };
+    let (Some((su0, su1)), Some((sv0, sv1)), Some((tu0, tu1)), Some((tv0, tv1))) = (
+        ends(s_nurb.u_knots()),
+        ends(s_nurb.v_knots()),
+        ends(t_nurb.u_knots()),
+        ends(t_nurb.v_knots()),
+    ) else {
+        return Ok(false);
+    };
+    let (ul, ur) = (su0.max(tu0), su1.min(tu1));
+    let (vb, vt) = (sv0.max(tv0), sv1.min(tv1));
+    let u_eps = 1e-12 * (tu1 - tu0).abs().max(1.0);
+    let v_eps = 1e-12 * (tv1 - tv0).abs().max(1.0);
+    if !(ur - ul > u_eps && vt - vb > v_eps) {
+        return Ok(false);
+    }
+    // Validate homogeneous nets and capture pre-refinement Cartesian/weight scales for
+    // bounding any floating-point rounding introduced by patch extraction, degree elevation,
+    // or knot insertion.
+    let net_scale = |nurb: &crate::nurbs::srf_basic::Surface| -> Option<(f64, f64)> {
+        let mut saw_now = false;
+        let mut saw_rat = false;
+        let mut max_coord = 0.0_f64;
+        let mut w_min = f64::INFINITY;
+        let mut w_max = 0.0_f64;
+        for row in nurb.cpts() {
+            for cp in row {
+                let (bx, by, bz, w) = if cp.w == NOW {
+                    saw_now = true;
+                    if !(cp.x.is_finite() && cp.y.is_finite() && cp.z.is_finite()) {
+                        return None;
+                    }
+                    (cp.x.abs(), cp.y.abs(), cp.z.abs(), 1.0)
+                } else if cp.w.is_finite() && cp.w > 0.0 {
+                    saw_rat = true;
+                    let qx = quotient_bounds(cp.x, cp.w);
+                    let qy = quotient_bounds(cp.y, cp.w);
+                    let qz = quotient_bounds(cp.z, cp.w);
+                    let bx = qx.0.abs().max(qx.1.abs());
+                    let by = qy.0.abs().max(qy.1.abs());
+                    let bz = qz.0.abs().max(qz.1.abs());
+                    if !(bx.is_finite() && by.is_finite() && bz.is_finite()) {
+                        return None;
+                    }
+                    (bx, by, bz, cp.w)
+                } else {
+                    return None;
+                };
+                max_coord = max_coord.max(bx).max(by).max(bz);
+                w_min = w_min.min(w);
+                w_max = w_max.max(w);
+            }
+        }
+        if (saw_now && saw_rat) || !(w_min.is_finite() && w_min > 0.0 && w_max.is_finite()) {
+            return None;
+        }
+        let w_ratio_hi = quotient_bounds(w_max, w_min).1;
+        w_ratio_hi.is_finite().then_some((max_coord, w_ratio_hi))
+    };
+    let (Some((s_max_c, s_w_ratio)), Some((t_max_c, t_w_ratio))) =
+        (net_scale(s_nurb), net_scale(t_nurb))
+    else {
+        return Ok(false);
+    };
+    k.check_cancelled(OP)?;
+
+    let rect = Rectangle { ul, ur, vb, vt };
+    let mut steps_p = 0_usize;
+    let mut steps_q = 0_usize;
+    let mut p = if su0 == ul && su1 == ur && sv0 == vb && sv1 == vt {
+        s_nurb.clone()
+    } else {
+        let (du, dv) = s_nurb.degrees();
+        steps_p = steps_p.saturating_add(
+            usize::from(su0 != ul || su1 != ur)
+                .saturating_mul(du.saturating_add(1).saturating_mul(2))
+                .saturating_add(
+                    usize::from(sv0 != vb || sv1 != vt)
+                        .saturating_mul(dv.saturating_add(1).saturating_mul(2)),
+                ),
+        );
+        extract_patch(s_nurb, rect)?
+    };
+    let mut q = if tu0 == ul && tu1 == ur && tv0 == vb && tv1 == vt {
+        t_nurb.clone()
+    } else {
+        let (du, dv) = t_nurb.degrees();
+        steps_q = steps_q.saturating_add(
+            usize::from(tu0 != ul || tu1 != ur)
+                .saturating_mul(du.saturating_add(1).saturating_mul(2))
+                .saturating_add(
+                    usize::from(tv0 != vb || tv1 != vt)
+                        .saturating_mul(dv.saturating_add(1).saturating_mul(2)),
+                ),
+        );
+        extract_patch(t_nurb, rect)?
+    };
+    // Verify boundary knots match `rect` bit-for-bit (reject if `extract_patch` snapped).
+    let clamped_ends = |knots: &[f64], deg: usize, lo: f64, hi: f64| -> bool {
+        let m = deg.saturating_add(1);
+        knots.len() >= m.saturating_mul(2)
+            && knots.iter().take(m).all(|&x| x == lo)
+            && knots.iter().rev().take(m).all(|&x| x == hi)
+    };
+    let (pu, pv) = p.degrees();
+    let (qu, qv) = q.degrees();
+    if !(clamped_ends(p.u_knots(), pu, ul, ur)
+        && clamped_ends(p.v_knots(), pv, vb, vt)
+        && clamped_ends(q.u_knots(), qu, ul, ur)
+        && clamped_ends(q.v_knots(), qv, vb, vt))
+    {
+        return Ok(false);
+    }
+
+    // Geometry-preserving degree elevation to common `(du, dv)`.
+    let du = pu.max(qu);
+    let dv = pv.max(qv);
+    if du > pu {
+        steps_p = steps_p.saturating_add(du.saturating_mul(du - pu));
+        p = elevate_degree(&p, du - pu, Direction::U)?;
+    }
+    if dv > pv {
+        steps_p = steps_p.saturating_add(dv.saturating_mul(dv - pv));
+        p = elevate_degree(&p, dv - pv, Direction::V)?;
+    }
+    if du > qu {
+        steps_q = steps_q.saturating_add(du.saturating_mul(du - qu));
+        q = elevate_degree(&q, du - qu, Direction::U)?;
+    }
+    if dv > qv {
+        steps_q = steps_q.saturating_add(dv.saturating_mul(dv - qv));
+        q = elevate_degree(&q, dv - qv, Direction::V)?;
+    }
+
+    // Exact bit-for-bit interior knot union (no knot snapping or averaging).
+    let exact_interior_diffs =
+        |a: &[f64], b: &[f64], deg: usize, lo: f64, hi: f64| -> Option<(Vec<f64>, Vec<f64>)> {
+            let m = deg.saturating_add(1);
+            if a.len() < m.saturating_mul(2) || b.len() < m.saturating_mul(2) {
+                return None;
+            }
+            let a_int = a.get(m..a.len() - m)?;
+            let b_int = b.get(m..b.len() - m)?;
+            let valid_int = |ks: &[f64]| -> bool {
+                let mut prev = lo;
+                for &x in ks {
+                    if !(x.is_finite() && x > lo && x < hi && x >= prev) {
+                        return false;
+                    }
+                    prev = x;
+                }
+                true
+            };
+            if !valid_int(a_int) || !valid_int(b_int) {
+                return None;
+            }
+            let mut to_a = Vec::new();
+            let mut to_b = Vec::new();
+            let (mut i, mut j) = (0_usize, 0_usize);
+            while let (Some(&ka), Some(&kb)) = (a_int.get(i), b_int.get(j)) {
+                if ka == kb {
+                    i += 1;
+                    j += 1;
+                } else if ka < kb {
+                    to_b.push(ka);
+                    i += 1;
+                } else {
+                    to_a.push(kb);
+                    j += 1;
+                }
+            }
+            if let Some(rest) = a_int.get(i..) {
+                to_b.extend_from_slice(rest);
+            }
+            if let Some(rest) = b_int.get(j..) {
+                to_a.extend_from_slice(rest);
+            }
+            Some((to_a, to_b))
+        };
+
+    let Some((u_to_p, u_to_q)) = exact_interior_diffs(p.u_knots(), q.u_knots(), du, ul, ur) else {
+        return Ok(false);
+    };
+    if !u_to_p.is_empty() {
+        steps_p = steps_p.saturating_add(du.saturating_mul(u_to_p.len()));
+        p = insert_knots(&p, &u_to_p, Direction::U)?;
+    }
+    if !u_to_q.is_empty() {
+        steps_q = steps_q.saturating_add(du.saturating_mul(u_to_q.len()));
+        q = insert_knots(&q, &u_to_q, Direction::U)?;
+    }
+    let Some((v_to_p, v_to_q)) = exact_interior_diffs(p.v_knots(), q.v_knots(), dv, vb, vt) else {
+        return Ok(false);
+    };
+    if !v_to_p.is_empty() {
+        steps_p = steps_p.saturating_add(dv.saturating_mul(v_to_p.len()));
+        p = insert_knots(&p, &v_to_p, Direction::V)?;
+    }
+    if !v_to_q.is_empty() {
+        steps_q = steps_q.saturating_add(dv.saturating_mul(v_to_q.len()));
+        q = insert_knots(&q, &v_to_q, Direction::V)?;
+    }
+    // Confirm the refined knot vectors match bit-for-bit after exact insertion.
+    if p.u_knots() != q.u_knots() || p.v_knots() != q.v_knots() {
+        return Ok(false);
+    }
+
+    // Derived outward-rounded allowance for floating-point rounding in any extraction, degree
+    // elevation, or knot insertion performed above (zero when no refinement occurred).
+    let refine_err = |steps: usize, max_c: f64, w_ratio: f64| -> Option<f64> {
+        if steps == 0 {
+            return Some(0.0);
+        }
+        let k_ops = steps.saturating_mul(8);
+        if k_ops > 100_000 {
+            return None;
+        }
+        let g = gamma(k_ops);
+        let scale = sum_bounds(max_c, 1.0).1;
+        let scaled = product_bounds(w_ratio, scale).1;
+        let err = product_bounds(g, scaled).1;
+        err.is_finite().then_some(next_up(err))
+    };
+    let (Some(err_p), Some(err_q)) = (
+        refine_err(steps_p, s_max_c, s_w_ratio),
+        refine_err(steps_q, t_max_c, t_w_ratio),
+    ) else {
+        return Ok(false);
+    };
+    let refine_bound_hi = sum_bounds(err_p, err_q).1;
+    if !refine_bound_hi.is_finite() {
+        return Ok(false);
+    }
+
+    let (p_cpts, q_cpts) = (p.cpts(), q.cpts());
+    if p_cpts.is_empty() || p_cpts.len() != q_cpts.len() {
+        return Ok(false);
+    }
+    // Outward-rounded Cartesian coordinate intervals `[(x_lo, x_hi), (y_lo, y_hi), (z_lo, z_hi)]`
+    // and exact stored positive weight for a homogeneous control point.
+    let decode_bounds = |cp: crate::nurbs::math::CPoint| -> Option<([(f64, f64); 3], f64)> {
+        if cp.w == NOW {
+            (cp.x.is_finite() && cp.y.is_finite() && cp.z.is_finite())
+                .then_some(([(cp.x, cp.x), (cp.y, cp.y), (cp.z, cp.z)], 1.0))
+        } else if cp.w.is_finite() && cp.w > 0.0 {
+            let bx = quotient_bounds(cp.x, cp.w);
+            let by = quotient_bounds(cp.y, cp.w);
+            let bz = quotient_bounds(cp.z, cp.w);
+            let ok = bx.0.is_finite()
+                && bx.1.is_finite()
+                && by.0.is_finite()
+                && by.1.is_finite()
+                && bz.0.is_finite()
+                && bz.1.is_finite();
+            ok.then_some(([bx, by, bz], cp.w))
+        } else {
+            None
+        }
+    };
+    let mut scale: Option<f64> = None;
+    let mut max_pt_diff_hi = 0.0_f64;
+    let mut max_weight_rel_hi = 0.0_f64;
+    let mut q_min = [f64::INFINITY; 3];
+    let mut q_max = [f64::NEG_INFINITY; 3];
+    for (p_row, q_row) in p_cpts.iter().zip(q_cpts.iter()) {
+        if p_row.is_empty() || p_row.len() != q_row.len() {
+            return Ok(false);
+        }
+        for (&pc, &qc) in p_row.iter().zip(q_row.iter()) {
+            let (Some((bp, wp)), Some((bq, wq))) = (decode_bounds(pc), decode_bounds(qc)) else {
+                return Ok(false);
+            };
+            // Any positive scalar `c` is valid in the identity; choose `wp / wq` at the first
+            // control point (exact `1.0` when `wp == wq`).
+            let s_factor = *scale.get_or_insert_with(|| if wp == wq { 1.0 } else { wp / wq });
+            if !(s_factor.is_finite() && s_factor > 0.0) {
+                return Ok(false);
+            }
+            let diff_hi = if pc.x == qc.x && pc.y == qc.y && pc.z == qc.z && pc.w == qc.w {
+                0.0
+            } else {
+                let axis_hi = |a: (f64, f64), b: (f64, f64)| -> f64 {
+                    let lo = sum_bounds(a.0, -b.1).0;
+                    let hi = sum_bounds(a.1, -b.0).1;
+                    lo.abs().max(hi.abs())
+                };
+                let dx = axis_hi(bp[0], bq[0]);
+                let dy = axis_hi(bp[1], bq[1]);
+                let dz = axis_hi(bp[2], bq[2]);
+                let sq_x = product_bounds(dx, dx).1;
+                let sq_y = product_bounds(dy, dy).1;
+                let sq_z = product_bounds(dz, dz).1;
+                let sum_xy = sum_bounds(sq_x, sq_y).1;
+                let sum_xyz = sum_bounds(sum_xy, sq_z).1;
+                if sum_xyz == 0.0 {
+                    0.0
+                } else {
+                    next_up(sum_xyz.sqrt())
+                }
+            };
+            let w_rel_hi = if s_factor == 1.0 && wp == wq {
+                0.0
+            } else {
+                let prod = product_bounds(s_factor, wq);
+                let ratio_lo = quotient_bounds(prod.0, wp).0;
+                let ratio_hi = quotient_bounds(prod.1, wp).1;
+                let delta_lo = sum_bounds(1.0, -ratio_hi).0;
+                let delta_hi = sum_bounds(1.0, -ratio_lo).1;
+                delta_lo.abs().max(delta_hi.abs())
+            };
+            if !(diff_hi.is_finite() && w_rel_hi.is_finite()) {
+                return Ok(false);
+            }
+            max_pt_diff_hi = max_pt_diff_hi.max(diff_hi);
+            max_weight_rel_hi = max_weight_rel_hi.max(w_rel_hi);
+            for ((lo, hi), &(b_lo, b_hi)) in q_min.iter_mut().zip(q_max.iter_mut()).zip(&bq) {
+                *lo = lo.min(b_lo);
+                *hi = hi.max(b_hi);
+            }
+        }
+    }
+    let [qx0, qy0, qz0] = q_min;
+    let [qx1, qy1, qz1] = q_max;
+    let span_x = sum_bounds(qx1, -qx0).1;
+    let span_y = sum_bounds(qy1, -qy0).1;
+    let span_z = sum_bounds(qz1, -qz0).1;
+    let diam_sq = sum_bounds(
+        sum_bounds(
+            product_bounds(span_x, span_x).1,
+            product_bounds(span_y, span_y).1,
+        )
+        .1,
+        product_bounds(span_z, span_z).1,
+    )
+    .1;
+    let q_diam_hi = if diam_sq == 0.0 {
+        0.0
+    } else {
+        next_up(diam_sq.sqrt())
+    };
+    let weight_term_hi = product_bounds(max_weight_rel_hi, q_diam_hi).1;
+    let sum1_hi = sum_bounds(max_pt_diff_hi, weight_term_hi).1;
+    let sum2_hi = sum_bounds(sum1_hi, net_bound_hi).1;
+    let total_hi = sum_bounds(sum2_hi, refine_bound_hi).1;
+    Ok(q_diam_hi.is_finite() && total_hi.is_finite() && total_hi <= tol)
 }
 
 /// (not in the fork, #18252) The features the move of `faces` onto `surfaces` passes whole,
@@ -1334,14 +1846,17 @@ fn lies_on_offset(k: &Kernel, s: &Surface, target: &OffsetSurface, tol: f64) -> 
 /// and the face beside it has no image (the moved surface and its wall share no point there),
 /// which the local operation refuses (`OffsetFailure::SideMissesFace`). Faces of a surface the
 /// proof does not cover (a net, a torus), or a feature only partly past the surface, are not
-/// taken.
+/// taken. Nor is a feature that meets the moved face along a concave edge (solidcraft#33729): it
+/// stands out from the face (a boss on a drafted side), material the move does not take away,
+/// which stays and runs on to the face's new surface. A passed feature is cut into the
+/// material: it meets the moved face only along convex edges.
 ///
 /// # Errors
 ///
 /// Those of the topology walk, the boxes, the normals and the proof.
 fn passed_features(
     k: &Kernel,
-    b: &Brep,
+    b: &mut Brep,
     faces: &[FaceId],
     surfaces: &[Surface],
     excluded: &[FaceId],
@@ -1360,7 +1875,9 @@ fn passed_features(
                 continue;
             }
             let extent = crate::query::api_queries::face_bounding_box(k, b, f, true)?;
-            if reach::beyond_surface(k, surface, at, outward, &extent, tol)? {
+            if reach::beyond_surface(k, surface, at, outward, &extent, tol)?
+                || planar_face_beyond_plane(k, b, f, surface, at, outward, tol)?
+            {
                 beyond.push(f);
             }
         }
@@ -1382,10 +1899,695 @@ fn passed_features(
                     }
                 }
             }
-            found.push(feature);
+            if cut_into(k, b, moved, &feature, convex_on_moved)? {
+                found.push(feature);
+            }
         }
     }
     Ok(found)
+}
+
+/// (not in the fork, solidcraft#33729) Whether every edge between the moved face `moved` and
+/// the faces of `feature` is convex on `moved`'s side (`convex` on `moved`'s use of the edge;
+/// [`convex_on_moved`] in the move): the feature is cut into the material (a notch), not
+/// standing out from the face (a boss). A feature with no such edge, or an edge `moved` has
+/// no use of, is not shown cut in.
+///
+/// The test only chooses between taking a feature off as passed and leaving it to the local
+/// operation, so where it fails (an edge use with no radial partner, a binormal that cannot be
+/// evaluated) the answer is main's before #33729: passed. Only a cancel goes on up.
+///
+/// # Errors
+///
+/// [`SolidError::is_cancelled`] errors of the topology walk and of `convex`.
+fn cut_into(
+    k: &Kernel,
+    b: &mut Brep,
+    moved: FaceId,
+    feature: &[FaceId],
+    convex: impl FnMut(&Kernel, &mut Brep, EdgeuseId) -> Result<bool>,
+) -> Result<bool> {
+    match edges_cut_in(k, b, moved, feature, convex) {
+        Err(e) if !e.is_cancelled() => Ok(true),
+        r => r,
+    }
+}
+
+/// [`cut_into`]'s walk, its errors not yet read.
+fn edges_cut_in(
+    k: &Kernel,
+    b: &mut Brep,
+    moved: FaceId,
+    feature: &[FaceId],
+    mut convex: impl FnMut(&Kernel, &mut Brep, EdgeuseId) -> Result<bool>,
+) -> Result<bool> {
+    let Some(own) = crate::topology::face::p2::outer_faceuse(b, moved)? else {
+        return Ok(false);
+    };
+    let mut met = false;
+    for e in crate::topology::face::p4::edges(b, moved, None, false, None)? {
+        if !edge::faces(b, e, None)?.iter().any(|g| feature.contains(g)) {
+            continue;
+        }
+        let mut used = None;
+        for u in edge::edgeuses(b, e, None, None)? {
+            if crate::topology::edgeuse::p1::faceuse(b, u)? == Some(own) {
+                used = Some(u);
+            }
+        }
+        let Some(used) = used else {
+            return Ok(false);
+        };
+        if !convex(k, b, used)? {
+            return Ok(false);
+        }
+        met = true;
+    }
+    Ok(met)
+}
+
+/// The sector test [`passed_features`] gives [`cut_into`]: [`is_convex_radial_sector`] at
+/// five points, within [`TANGENCY_TOL_DEG`].
+///
+/// [`is_convex_radial_sector`]: crate::topology::edgeuse::p2::is_convex_radial_sector
+fn convex_on_moved(k: &Kernel, b: &mut Brep, u: EdgeuseId) -> Result<bool> {
+    crate::topology::edgeuse::p2::is_convex_radial_sector(k, b, u, 5, false, TANGENCY_TOL_DEG)
+}
+
+// One boundary can have two shells: each owns one use of every face.
+fn draft_single_boundary(b: &Brep) -> Result<bool> {
+    use crate::topology::face::p2::faceuses;
+    use crate::topology::shell::shell_region;
+
+    if b.shells().len() == 1 {
+        return Ok(true);
+    }
+    if b.shells().len() != 2 {
+        return Ok(false);
+    }
+    let (mut inside, mut outside) = (None, None);
+    for (id, shell) in b.shells().iter() {
+        let Some(region) = shell_region(b, id)? else {
+            return Ok(false);
+        };
+        let uses = shell.get_faceuses()?;
+        if uses.len() != b.face_list().len() {
+            return Ok(false);
+        }
+        let slot = if Some(region) == b.infinite_region() {
+            &mut outside
+        } else {
+            &mut inside
+        };
+        if slot.replace(uses).is_some() {
+            return Ok(false);
+        }
+    }
+    let (Some(inside), Some(outside)) = (inside, outside) else {
+        return Ok(false);
+    };
+    for &f in b.face_list() {
+        let (Some(a), Some(z)) = faceuses(b, f)? else {
+            return Ok(false);
+        };
+        if a == z
+            || !((inside.contains(&a) && outside.contains(&z))
+                || (inside.contains(&z) && outside.contains(&a)))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+// A cap/flat edge is eligible only if it is an entire, bounded line segment.
+fn draft_chord_endpoints(
+    b: &Brep,
+    edge: EdgeId,
+    tol: f64,
+) -> Result<Option<[crate::math::Vec3; 2]>> {
+    if !matches!(
+        edge::curve(b, edge)?.map(crate::curve::curve::Curve::kind),
+        Some(CurveKind::Line(_))
+    ) {
+        return Ok(None);
+    }
+    let (Some(a), Some(z)) = edge::start_end_vertices(b, edge)? else {
+        return Ok(None);
+    };
+    let (a, z) = (vertex::point(b, a)?, vertex::point(b, z)?);
+    Ok(((a - z).length() > tol).then_some([a, z]))
+}
+
+/// Exact cylindrical stock and the side of its flat to fill. Selected
+/// before editing, only for an unbroken cylindrical wall and two plain caps.
+struct DraftCylinderCompletion {
+    frame: crate::geom::axis2_placement::Axis2Placement,
+    radius: f64,
+    height: f64,
+    flat_out: crate::math::Vec3,
+}
+
+impl DraftCylinderCompletion {
+    fn add_missing_segment(
+        self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        chord_point: crate::math::Vec3,
+    ) -> Result<bool> {
+        use crate::boolean::api_brep::{boolean_union, boolean_with_options};
+        use crate::boolean::merge::MergeOptions;
+        use crate::geom::a_object::BooleanOperation;
+        use crate::primitive::api_primitives::create_cylinder_on;
+        use crate::query::api_queries::brep_bounding_box;
+        use crate::topology::brep::planar_section::create_plane_from_bbox;
+        use crate::topology::brep::sheet::sheet_on;
+
+        let tol = b.tolerance();
+        let stock = create_cylinder_on(k, &self.frame, self.radius, self.height)?;
+        let bbox = brep_bounding_box(k, &stock, true)?;
+        let Some(tool) = create_plane_from_bbox(k, &bbox, chord_point, self.flat_out, tol)? else {
+            return Ok(false);
+        };
+        let (sheet, _) = sheet_on(k, tool, tol)?;
+        // Keep only stock on the removed side of the original flat. Union
+        // it onto the original, so its cap and wall ancestry can be carried.
+        let options = MergeOptions::new(false, false, false, false, false);
+        let segment =
+            boolean_with_options(k, stock, sheet, BooleanOperation::Slice, options)?.result;
+        *b = boolean_union(k, std::mem::take(b), segment)?;
+        Ok(true)
+    }
+}
+
+/// The topology required to restore the selected wall and its neutral chord after slicing.
+struct DraftRim {
+    normal: crate::math::Vec3,
+    walls: Vec<FaceId>,
+    chord: EdgeId,
+    cap: FaceId,
+    ends: [crate::math::Vec3; 2],
+    completion: Option<DraftCylinderCompletion>,
+}
+
+/// Select the slice route before editing: one cap's cylinder section is entirely
+/// kept, and the tilted plane crosses the other along the original neutral chord.
+/// A cap within the tolerance band is not classified as having lost its corner.
+fn draft_rim(
+    k: &Kernel,
+    b: &Brep,
+    face: FaceId,
+    point: crate::math::Vec3,
+    raw_normal: crate::math::Vec3,
+) -> Result<Option<DraftRim>> {
+    use crate::blend::fillet_section::interval::Ivl;
+    use crate::geom::interval_vector::{cross, dot, norm};
+    use crate::query::api_queries::{brep_bounding_box, face_bounding_box};
+    use crate::query::same_surface::{same_surface, Analytic};
+    use crate::topology::brep::p2::is_manifold_solid;
+    use crate::topology::face::p2::{loops, surface};
+
+    if !matches!(
+        surface(b, face)?.as_ref().map(|s| s.kind()),
+        Some(SurfaceKind::Plane(_))
+    ) || loops(b, face, false, None)?.len() != 1
+    {
+        return Ok(None);
+    }
+    let Some((_, old_out)) = outward_normal(k, b, face)? else {
+        return Ok(None);
+    };
+    let normal = if raw_normal.dot(old_out) > 0.0 {
+        raw_normal
+    } else {
+        -raw_normal
+    };
+    let around = neighbours(b, face)?;
+    let mut caps = Vec::new();
+    let mut walls = Vec::new();
+    let mut cylinders = Vec::new();
+    for &side in &around {
+        match surface(b, side)?.as_ref().map(|s| s.kind()) {
+            Some(SurfaceKind::Plane(p)) => {
+                let Some((_, cap_normal)) = outward_normal(k, b, side)? else {
+                    return Ok(None);
+                };
+                caps.push((side, p.position().origin(), cap_normal));
+            }
+            Some(SurfaceKind::Cone(c)) if c.is_cylinder() => {
+                let pos = c.rev().position();
+                let Ok(axis) = pos.z_axis().unitize() else {
+                    return Ok(None);
+                };
+                walls.push(side);
+                cylinders.push(Analytic::Cylinder {
+                    origin: pos.origin(),
+                    axis,
+                    radius: c.base_radius(),
+                });
+            }
+            _ => return Ok(None),
+        }
+    }
+    let [first, second] = caps.as_slice() else {
+        return Ok(None);
+    };
+    let Some(reference) = cylinders.first() else {
+        return Ok(None);
+    };
+    let ivl = |v: crate::math::Vec3| [Ivl::from(v.x), Ivl::from(v.y), Ivl::from(v.z)];
+    let sub = |[ax, ay, az]: [Ivl; 3], [bx, by, bz]: [Ivl; 3]| [ax - bx, ay - by, az - bz];
+    let tol = b.tolerance();
+    let bounds = brep_bounding_box(k, b, true)?;
+    let scale = norm(sub(ivl(bounds.max()), ivl(bounds.min())));
+    let parallel = |a, b| (norm(cross(ivl(a), ivl(b))) * scale).hi <= tol;
+    if !parallel(first.2, second.2) || dot(ivl(first.2), ivl(second.2)).hi >= 0.0 {
+        return Ok(None);
+    }
+    let mut neutral_cap = None;
+    for cylinder in &cylinders {
+        if !same_surface(reference, cylinder, tol, &bounds)? {
+            return Ok(None);
+        }
+        let Analytic::Cylinder {
+            origin,
+            axis,
+            radius,
+        } = *cylinder
+        else {
+            return Ok(None);
+        };
+        let lean = dot(ivl(old_out), ivl(axis)) * scale;
+        if !(lean.lo >= -tol && lean.hi <= tol) {
+            return Ok(None);
+        }
+        // Signed extent of the cap's full cylinder section against the draft
+        // plane. Project the normal along the cylinder's axis onto the cap:
+        // that accounts for the cap plane's small residual tilt as well.
+        let extent =
+            |(_, cap_point, cap_normal): (FaceId, crate::math::Vec3, crate::math::Vec3)| {
+                let n = ivl(cap_normal);
+                let a = ivl(axis);
+                let axial = dot(n, a);
+                if !parallel(cap_normal, axis) || (axial.lo <= 0.0 && axial.hi >= 0.0) {
+                    return None;
+                }
+                let p = ivl(normal);
+                let ratio = dot(p, a) / axial;
+                let middle = dot(sub(ivl(origin), ivl(point)), p)
+                    + dot(sub(ivl(cap_point), ivl(origin)), n) * ratio;
+                let radial = sub(p, n.map(|component| component * ratio));
+                let reach = Ivl::from(radius) * norm(radial);
+                let (lo, hi) = (middle - reach, middle + reach);
+                (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+            };
+        let (Some((a_lo, a_hi)), Some((b_lo, b_hi))) = (extent(*first), extent(*second)) else {
+            return Ok(None);
+        };
+        let cap = if a_hi.hi < -tol && b_lo.hi < -tol && b_hi.lo > tol {
+            second.0
+        } else if b_hi.hi < -tol && a_lo.hi < -tol && a_hi.lo > tol {
+            first.0
+        } else {
+            return Ok(None);
+        };
+        if neutral_cap.replace(cap).is_some_and(|other| other != cap) {
+            return Ok(None);
+        }
+    }
+    let Some(cap) = neutral_cap else {
+        return Ok(None);
+    };
+    if !draft_single_boundary(b)? || !is_manifold_solid(b)? {
+        return Ok(None);
+    }
+    // Other faces must be disjoint from the cut and cylindrical (e.g. a
+    // through-bore). A second flat is not handled by this specialized route.
+    for &other in b.face_list() {
+        if other == face || around.contains(&other) {
+            continue;
+        }
+        if !matches!(surface(b, other)?.as_ref().map(|s| s.kind()), Some(SurfaceKind::Cone(c)) if c.is_cylinder())
+            || !face_bounding_box(k, b, other, true)?
+                .corners()
+                .iter()
+                .all(|&p| (p - point).dot(normal) < -tol)
+        {
+            return Ok(None);
+        }
+    }
+    let mut neutral_chord = None;
+    for chord in face_edges(b, face)? {
+        if face_across(b, chord, face)? != Some(cap) {
+            continue;
+        }
+        let Some(ends) = draft_chord_endpoints(b, chord, tol)? else {
+            continue;
+        };
+        if ends.iter().all(|&p| (p - point).dot(normal).abs() <= tol)
+            && neutral_chord.replace((chord, ends)).is_some()
+        {
+            return Ok(None);
+        }
+    }
+    // One continuous cylindrical skin and two simply bounded caps, with
+    // no other faces, define a plain cylinder clipped by the selected
+    // plane. The cap/axis and cylinder tests above certify its supports.
+    // Do not construct stock for a split skin, an internal bore, or other
+    // faces: those continue to use the existing feature-repair route.
+    let completion = if let (
+        [wall],
+        Analytic::Cylinder {
+            origin,
+            axis,
+            radius,
+        },
+    ) = (walls.as_slice(), *reference)
+    {
+        if b.face_list()
+            .iter()
+            .all(|f| [face, *wall, first.0, second.0].contains(f))
+            && loops(b, first.0, false, None)?.len() == 1
+            && loops(b, second.0, false, None)?.len() == 1
+        {
+            let lo = (first.1 - origin).dot(axis);
+            let hi = (second.1 - origin).dot(axis);
+            let height = (hi - lo).abs();
+            // Put the temporary stock's seam on the kept side. The missing
+            // segment then contributes no seam of its own to the cylindrical wall.
+            let radial = axis * old_out.dot(axis) - old_out;
+            if let Ok(x) = radial.unitize() {
+                (height > tol).then(|| DraftCylinderCompletion {
+                    frame: crate::geom::axis2_placement::Axis2Placement::new(
+                        origin + axis * lo.min(hi),
+                        x,
+                        axis.cross(x),
+                    ),
+                    radius,
+                    height,
+                    flat_out: old_out,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok(neutral_chord.map(|(chord, ends)| DraftRim {
+        normal,
+        walls,
+        chord,
+        cap,
+        ends,
+        completion,
+    }))
+}
+
+fn recut_drafted_flat(
+    k: &mut Kernel,
+    b: &mut Brep,
+    face: FaceId,
+    point: crate::math::Vec3,
+    plan: DraftRim,
+    definition: Option<&crate::offset::draft::definition::DraftDefinition>,
+) -> Result<bool> {
+    use crate::boolean::api_brep::boolean_with_options;
+    use crate::boolean::merge::MergeOptions;
+    use crate::geom::a_object::BooleanOperation;
+    use crate::query::api_queries::brep_bounding_box;
+    use crate::query::same_surface::{same_surface, Analytic};
+    use crate::topology::brep::p2::is_manifold_solid;
+    use crate::topology::brep::planar_section::create_plane_from_bbox;
+    use crate::topology::brep::sheet::sheet_on;
+    use crate::topology::face::p2::surface;
+
+    // The chord uses a negative code and faces use unique positive codes.
+    // This temporary namespace is used only when no FollowedBlend marks exist.
+    const CHORD_MARK: i64 = -100_000;
+    const FIRST_FACE_MARK: i64 = 100_000;
+    let DraftRim {
+        normal,
+        walls,
+        chord,
+        cap,
+        ends: [a, z],
+        completion,
+    } = plan;
+    let tol = b.tolerance();
+    let chord_attributes = keep(b, EntityRef::Edge(chord));
+
+    // Keep the selected wall's attributes, including its draft and history marks.
+    let wall_attributes: Vec<_> = b
+        .entity_attributes(EntityRef::Face(face))
+        .into_iter()
+        .map(|(_, a)| a.clone())
+        .collect();
+    let original: Vec<_> = b
+        .face_list()
+        .iter()
+        .copied()
+        .filter(|&f| f != face)
+        .collect();
+    // Reuse the kernel's merge-aware, temporary face marks to prove ancestry
+    // even for callers that haven't requested ops history. Never overwrite
+    // an existing mark; rollback discards our marks on any refusal.
+    if b.attributed_entities().into_iter().any(|e| {
+        b.entity_attributes(e)
+            .into_iter()
+            .any(|(_, a)| a.attribute_id() == ids::FOLLOWED_BLEND)
+    }) {
+        return Ok(false);
+    }
+    FollowedBlendMark::add(b, Some(EntityRef::Edge(chord)), CHORD_MARK)?;
+    let mut cap_code = None;
+    let mut wall = Vec::new();
+    let mut other = Vec::new();
+    for (&f, code) in original.iter().zip(FIRST_FACE_MARK..) {
+        FollowedBlendMark::add(b, Some(EntityRef::Face(f)), code)?;
+        if f == cap {
+            cap_code = Some(code);
+        }
+        if walls.contains(&f) {
+            wall.push(code);
+        } else {
+            other.push(code);
+        }
+    }
+    // Healing may merge co-cylindrical pieces but may not lose or duplicate
+    // an origin. Caps and unrelated faces must remain one-to-one.
+    let carried_groups = |body: &Brep, exclude: Option<FaceId>| {
+        let mut groups = Vec::new();
+        let mut seen = Vec::new();
+        for &f in body.face_list() {
+            if Some(f) == exclude {
+                continue;
+            }
+            let (_, mark) = FollowedBlendMark::on(body, EntityRef::Face(f))?;
+            let mut codes = mark.codes.clone();
+            codes.sort_unstable();
+            let valid = match codes.as_slice() {
+                [id] => other.contains(id) || wall.contains(id),
+                [] => false,
+                ids => ids.iter().all(|id| wall.contains(id)),
+            };
+            if !valid {
+                return None;
+            }
+            seen.extend(codes.iter().copied());
+            groups.push(codes);
+        }
+        seen.sort_unstable();
+        if !seen
+            .into_iter()
+            .eq(FIRST_FACE_MARK..FIRST_FACE_MARK + i64::try_from(original.len()).ok()?)
+        {
+            return None;
+        }
+        groups.sort_unstable();
+        Some(groups)
+    };
+    let analytic_completion = completion.is_some();
+    if let Some(completion) = completion {
+        if !completion.add_missing_segment(k, b, a)? {
+            return Ok(false);
+        }
+    } else {
+        let mut heal = FeatureExecutive::new(k, b)?;
+        let Some(index) = heal.add_feature(
+            k,
+            &[face],
+            RebuildBrepType::ExtendSurface,
+            RebuildBrepType::FromOtherBrep,
+        )?
+        else {
+            return Ok(false);
+        };
+        if !heal
+            .features()
+            .get(index)
+            .is_some_and(|f| f.loops.len() == 1 && f.faces.as_slice() == [face])
+            || !heal.do_defeature(k)?.is_empty()
+        {
+            return Ok(false);
+        }
+        drop(heal);
+        let patches: Vec<_> = b
+            .face_list()
+            .iter()
+            .copied()
+            .filter(|f| !original.contains(f))
+            .collect();
+        remove_patch_rims(k, b, &original, &patches)?;
+    }
+    let Some(expected_groups) = carried_groups(b, None) else {
+        return Ok(false);
+    };
+    if !is_manifold_solid(b)? {
+        return Ok(false);
+    }
+    let bbox = brep_bounding_box(k, b, true)?;
+    // Slice keeps the front of its sheet; point its normal into the kept side.
+    let Some(tool) = create_plane_from_bbox(k, &bbox, point, -normal, tol)? else {
+        return Ok(false);
+    };
+    let (sheet, _) = sheet_on(k, tool, tol)?;
+    let options = MergeOptions::new(false, false, false, false, false);
+    let mut result = boolean_with_options(
+        k,
+        std::mem::take(b),
+        sheet,
+        BooleanOperation::Slice,
+        options,
+    )?
+    .result;
+    if !draft_single_boundary(&result)? || !is_manifold_solid(&result)? {
+        return Ok(false);
+    }
+    let target = Analytic::Plane { point, normal };
+    let mut section = None;
+    for &f in result.face_list() {
+        let Some(s) = surface(&result, f)? else {
+            return Ok(false);
+        };
+        let SurfaceKind::Plane(p) = s.kind() else {
+            continue;
+        };
+        let candidate = Analytic::Plane {
+            point: p.position().origin(),
+            normal: p.evaluate_normal(),
+        };
+        if !same_surface(&target, &candidate, tol, &bbox)? {
+            continue;
+        }
+        let Some((_, out)) = outward_normal(k, &result, f)? else {
+            return Ok(false);
+        };
+        if out.dot(normal) <= 0.0 || section.replace(f).is_some() {
+            return Ok(false);
+        }
+    }
+    let Some(section) = section else {
+        return Ok(false);
+    };
+    if FollowedBlendMark::on(&result, EntityRef::Face(section)).is_some()
+        || carried_groups(&result, Some(section)).as_ref() != Some(&expected_groups)
+    {
+        return Ok(false);
+    }
+
+    // Prove that the rebuilt chord joins the replacement section to the
+    // original cap and covers the same bounded segment, in either orientation.
+    let Some(cap_code) = cap_code else {
+        return Ok(false);
+    };
+    let mut replacement = None;
+    for e in face_edges(&result, section)? {
+        let Some(cap) = face_across(&result, e, section)? else {
+            continue;
+        };
+        if FollowedBlendMark::on(&result, EntityRef::Face(cap))
+            .is_none_or(|(_, mark)| mark.codes.as_slice() != [cap_code])
+        {
+            continue;
+        }
+        let Some([start, end]) = draft_chord_endpoints(&result, e, tol)? else {
+            continue;
+        };
+        let near = |u: crate::math::Vec3, v: crate::math::Vec3| (u - v).length() <= tol;
+        if ((near(a, start) && near(z, end)) || (near(a, end) && near(z, start)))
+            && replacement.replace(e).is_some()
+        {
+            return Ok(false);
+        }
+    }
+    let Some(replacement) = replacement else {
+        return Ok(false);
+    };
+    let target = EntityRef::Edge(replacement);
+    let mut already_carried = false;
+    for &e in result.edge_list() {
+        if FollowedBlendMark::has(&result, Some(EntityRef::Edge(e)), CHORD_MARK) {
+            if e != replacement {
+                return Ok(false);
+            }
+            already_carried = true;
+        }
+    }
+    if !already_carried {
+        // Never overwrite history belonging to a different original edge.
+        if result
+            .entity_attributes(target)
+            .into_iter()
+            .any(|(_, old)| {
+                chord_attributes
+                    .iter()
+                    .any(|attr| attr.attribute_id() == old.attribute_id())
+            })
+        {
+            return Ok(false);
+        }
+        put(&mut result, &chord_attributes, Some(target))?;
+    }
+    FollowedBlendMark::remove_from_topology(&mut result)?;
+    for a in wall_attributes {
+        result.add_attribute(EntityRef::Face(section), a)?;
+    }
+    if let Some(definition) = definition {
+        let face = result.face_mut(section)?;
+        let Some(surface) = face.surface.as_mut() else {
+            return Ok(false);
+        };
+        definition.recertify(k, surface)?;
+        surface.set_draft_definition(definition.clone());
+    }
+    if analytic_completion {
+        crate::topology::brep::seam_turn::store_exact_seam_curves(k, &mut result)?;
+    }
+    *b = result;
+    Ok(true)
+}
+
+/// Keep the certified rim edit only after all geometry and ancestry checks pass.
+fn apply_draft_rim(
+    k: &mut Kernel,
+    b: &mut Brep,
+    face: FaceId,
+    point: crate::math::Vec3,
+    plan: DraftRim,
+    definition: Option<&crate::offset::draft::definition::DraftDefinition>,
+) -> Result<()> {
+    if b.with_rollback_untouched(
+        |b| recut_drafted_flat(k, b, face, point, plan, definition),
+        |r| matches!(r, Ok(true)),
+    )? {
+        Ok(())
+    } else {
+        Err(Failure::new(OP, OffsetFailure::ReachUncertified { face }).into_error())
+    }
 }
 
 /// The faces of `b` that share an edge with face `f` (not `f`).
@@ -1424,6 +2626,511 @@ fn outward_normal(
     };
     let same = b.faceuse(fu)?.orientation == OrientType::Same;
     Ok(Some((at, if same { normal } else { normal * -1.0 })))
+}
+
+/// On the private source of an open shell, take off convex rounds whose two walls
+/// move inward together and leave a positive radius too small for a fillet (#30027).
+/// Also remove an entire collapsed rim when it rides onto another collapsing round:
+/// remove the outermost chain first so the offset can then mate across the lower
+/// rounds. The outer operand keeps the original faces in both cases.
+pub(super) fn sharpen_inside_rounds(
+    k: &mut Kernel,
+    b: &mut Brep,
+    open: &[FaceId],
+    wall: f64,
+) -> Result<bool> {
+    if open.is_empty() {
+        return Ok(false);
+    }
+    let faces = crate::topology::brep::p1::faces(b, None)?;
+    let collapsed_rim = collapsed_round_rim(k, b, &faces, open, wall)?;
+    let removed_rim = if collapsed_rim.is_empty() {
+        false
+    } else {
+        let members: Vec<_> = collapsed_rim.into_iter().collect();
+        match remove_cavity_rounds(k, b, open, &members) {
+            Ok(()) => true,
+            // Chain removal plans the sharp intersections and rolls back an
+            // unremovable edit. Such a rim cannot supply a cavity operand.
+            Err(e) if e.kind() == crate::error::ErrorKind::NotARemovableFillet => false,
+            Err(e) => return Err(e),
+        }
+    };
+    let faces = if removed_rim {
+        crate::topology::brep::p1::faces(b, None)?
+    } else {
+        faces
+    };
+    let mut rounds = Vec::new();
+    for f in faces {
+        k.check_cancelled(OP)?;
+        if !open.contains(&f) && inside_round_supports(k, b, f, open, wall, false)?.is_some() {
+            rounds.push(f);
+        }
+    }
+    if rounds.is_empty() {
+        return Ok(removed_rim);
+    }
+    // Only the faces bordering the whole selection need to grow. A section at
+    // the end of another section goes away with it.
+    for &f in &rounds {
+        k.check_cancelled(OP)?;
+        let edges = face_edges(b, f)?;
+        let mut joins = 0;
+        for &e in &edges {
+            k.check_cancelled(OP)?;
+            let Some(other) = face_across(b, e, f)? else {
+                continue; // the round's own seam
+            };
+            if rounds.contains(&other) {
+                joins += 1;
+                continue;
+            }
+            let Some(s) = crate::topology::face::p2::surface(b, other)? else {
+                return Ok(removed_rim);
+            };
+            if !grows_exactly(s)? {
+                return Ok(removed_rim);
+            }
+        }
+        // The chain edit joins opposite ends of four-sided sections. A lone
+        // ring has no joins and uses the ordinary ring edit instead.
+        if joins > 0 && (edges.len() != 4 || joins > 2) {
+            return Ok(removed_rim);
+        }
+    }
+
+    // At a smooth corner all four edges of a section can be tangent. Remove
+    // adjoining sections together so the chain identifies each section's ends.
+    remove_cavity_rounds(k, b, open, &rounds)?;
+    Ok(true)
+}
+
+fn remove_cavity_rounds(
+    k: &mut Kernel,
+    b: &mut Brep,
+    open: &[FaceId],
+    rounds: &[FaceId],
+) -> Result<()> {
+    let editing = b.editing_enabled();
+    b.set_editing_enabled(true);
+    let result = crate::blend::fillet_removal::delete_fillet_faces(k, b, rounds, None);
+    b.set_editing_enabled(editing);
+    result?;
+    // A cap at a round's end may disappear if no area remains. Each selected
+    // opening must still be a face of the cavity source.
+    let remaining = crate::topology::brep::p1::faces(b, None)?;
+    if open.iter().any(|f| !remaining.contains(f)) {
+        return Err(defect(
+            "sharpening the shell cavity removed a selected opening",
+            SM_ERR,
+        ));
+    }
+    Ok(())
+}
+
+/// Find whole planar rims made of collapsing round sections. At least one section
+/// must ride on a collapsing support. A strip whose other support survives is
+/// already handled by mating its rails in the offset executive.
+fn collapsed_round_rim(
+    k: &mut Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    open: &[FaceId],
+    wall: f64,
+) -> Result<BTreeSet<FaceId>> {
+    use crate::surface::procedural_blend::{exact::ExactClass, BlendRef};
+
+    // A straight section only has plane supports. Inspect possible nested
+    // collapses only when a circular-spine round can reach its collapse.
+    let mut has_circular_section = false;
+    for &f in faces {
+        k.check_cancelled(OP)?;
+        let definition =
+            crate::topology::face::p2::surface(b, f)?.and_then(Surface::procedural_blend);
+        if matches!(definition, Some(BlendRef::Exact { round, .. })
+            if round.order() == 1 && round.class() == ExactClass::Circle && round.radius() <= wall)
+        {
+            has_circular_section = true;
+            break;
+        }
+    }
+    if !has_circular_section {
+        return Ok(BTreeSet::new());
+    }
+
+    let mut rounds = BTreeMap::new();
+    for &f in faces {
+        k.check_cancelled(OP)?;
+        if !open.contains(&f) {
+            match inside_round_supports(k, b, f, open, wall, true) {
+                Ok(Some(section)) => {
+                    rounds.insert(f, section);
+                }
+                Err(e) if e.is_defect() || e.is_unported_or_cancelled() => return Err(e),
+                _ => {}
+            }
+        }
+    }
+    let mut has_nested_round = false;
+    for support in rounds.values().flat_map(|section| section.supports) {
+        k.check_cancelled(OP)?;
+        if rounds.contains_key(&support) {
+            has_nested_round = true;
+            break;
+        }
+    }
+    let mut rims = BTreeSet::new();
+    if !has_nested_round {
+        return Ok(rims);
+    }
+    for &cap in faces {
+        k.check_cancelled(OP)?;
+        if open.contains(&cap)
+            || !crate::topology::face::p2::surface(b, cap)?
+                .is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_)))
+            || crate::topology::face::p2::loops(b, cap, false, None)?.len() != 1
+        {
+            continue;
+        }
+        let edges = face_edges(b, cap)?;
+        let mut members = BTreeSet::new();
+        let mut has_collapsed_support = false;
+        for &edge in &edges {
+            k.check_cancelled(OP)?;
+            let Some(neighbour) = face_across(b, edge, cap)? else {
+                break;
+            };
+            let Some(InsideRound {
+                supports: [a, z], ..
+            }) = rounds.get(&neighbour).copied()
+            else {
+                break;
+            };
+            let other = if a == cap {
+                z
+            } else if z == cap {
+                a
+            } else {
+                break;
+            };
+            if !members.insert(neighbour) {
+                break;
+            }
+            has_collapsed_support |= rounds.contains_key(&other);
+        }
+        if has_collapsed_support
+            && members.len() == edges.len()
+            && rim_contacts_proved(k, b, &members, &rounds)?
+        {
+            rims.extend(members);
+        }
+    }
+    Ok(rims)
+}
+
+#[derive(Clone, Copy)]
+struct InsideRound {
+    supports: [FaceId; 2],
+    rails: [EdgeId; 2],
+}
+
+/// Recognition only nominates the rails. Prove the contacts on the actual
+/// support faces before allowing the round to stop bounding the cavity.
+fn rim_contacts_proved(
+    k: &mut Kernel,
+    b: &mut Brep,
+    rim: &BTreeSet<FaceId>,
+    rounds: &BTreeMap<FaceId, InsideRound>,
+) -> Result<bool> {
+    use crate::query::tangent_edge::{tangent_all_along, Tangency};
+
+    let certify = std::mem::replace(&mut k.certify_geometry, true);
+    let answer = (|| {
+        let mut sections = rim.clone();
+        for f in rim {
+            k.check_cancelled(OP)?;
+            let Some(section) = rounds.get(f) else {
+                return Ok(false);
+            };
+            let edges = face_edges(b, *f)?;
+            let [first, second, third, fourth] = edges.as_slice() else {
+                return Ok(false);
+            };
+            let opposite_rails = [[first, third], [second, fourth]]
+                .into_iter()
+                .any(|pair| pair.into_iter().all(|edge| section.rails.contains(edge)));
+            if !opposite_rails {
+                return Ok(false);
+            }
+            for edge in edges.iter().filter(|e| !section.rails.contains(e)) {
+                if !face_across(b, *edge, *f)?.is_some_and(|other| rim.contains(&other)) {
+                    return Ok(false);
+                }
+            }
+            sections.extend(
+                section
+                    .supports
+                    .into_iter()
+                    .filter(|support| rounds.contains_key(support)),
+            );
+        }
+        for f in sections {
+            k.check_cancelled(OP)?;
+            let Some(section) = rounds.get(&f) else {
+                return Ok(false);
+            };
+            if !recorded_round_supports_match(k, b, f, section.supports)? {
+                return Ok(false);
+            }
+            for edge in section.rails {
+                let angle = TANGENCY_TOL_DEG * crate::math::PI / 180.0;
+                match tangent_all_along(k, b, edge, angle) {
+                    Ok(Some(Tangency::Tangent)) => {}
+                    Err(e) if e.is_defect() || e.is_unported_or_cancelled() => return Err(e),
+                    _ => return Ok(false),
+                }
+            }
+        }
+        Ok(true)
+    })();
+    k.certify_geometry = certify;
+    answer
+}
+
+/// An exact round's copied supports give its section and common axis.
+/// Compare them with the current neighbours over the section's reach.
+/// A cylindrical section without a definition has two planar supports,
+/// whose tangency is proved separately over its rails.
+fn recorded_round_supports_match(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    neighbours: [FaceId; 2],
+) -> Result<bool> {
+    use crate::query::same_surface::{same_surface, Analytic};
+    use crate::surface::procedural_blend::BlendRef;
+    use crate::topology::face::p2::surface;
+
+    let Some(source) = surface(b, f)? else {
+        return Ok(false);
+    };
+    let Some(BlendRef::Exact { round, .. }) = source.procedural_blend() else {
+        return Ok(true);
+    };
+    let [Some(a), Some(z)] = [surface(b, neighbours[0])?, surface(b, neighbours[1])?] else {
+        return Ok(false);
+    };
+    let [Some(first), Some(last)] = [round.support(0), round.support(1)] else {
+        return Ok(false);
+    };
+    let bounds = crate::query::api_queries::face_bounding_box(k, b, f, true)?;
+    let tolerance = b.tolerance();
+    let agrees = |one: &Surface, other: &Surface| -> Result<bool> {
+        let as_plane = |s: &Surface| match AnalyticSupport::of(s).map(|a| a.implicit()) {
+            Some(Implicit::Plane { origin, normal }) => Some(Analytic::Plane {
+                point: origin,
+                normal,
+            }),
+            _ => None,
+        };
+        match (as_plane(one), as_plane(other)) {
+            (Some(one), Some(other)) => same_surface(&one, &other, tolerance, &bounds),
+            _ => Ok(one.same_analytic_surface(other, tolerance, &bounds) == Some(true)),
+        }
+    };
+    Ok((agrees(first, a)? && agrees(last, z)?) || (agrees(first, z)? && agrees(last, a)?))
+}
+
+/// Read the radius from the cylinder or the exact rolling-ball definition. The
+/// radius alone cannot distinguish a fillet from a boss, a hole or a half round.
+fn inside_round_supports(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    open: &[FaceId],
+    wall: f64,
+    collapsed: bool,
+) -> Result<Option<InsideRound>> {
+    use crate::blend::fillet_section::interval::Ivl;
+    use crate::surface::procedural_blend::{exact::ExactClass, BlendRef};
+
+    let Some(s) = crate::topology::face::p2::surface(b, f)? else {
+        return Ok(None);
+    };
+    let (radius, straight_spine) = match (s.procedural_blend(), s.kind()) {
+        (Some(BlendRef::Exact { round, .. }), _)
+            if round.order() == 1
+                && matches!(round.class(), ExactClass::Line | ExactClass::Circle) =>
+        {
+            (round.radius(), round.class() == ExactClass::Line)
+        }
+        (None, SurfaceKind::Cone(c)) if c.is_cylinder() => (c.base_radius(), true),
+        _ => return Ok(None),
+    };
+    let tol = b.tolerance();
+    let residual = Ivl::from(radius) - Ivl::from(wall);
+    let removes_round = if collapsed {
+        // Comparing the stored radii needs no subtraction or rounding.
+        radius <= wall
+    } else {
+        residual.is_positive() && !is_radius_supported(residual.hi, tol)
+    };
+    let resolved = tol.is_finite() && tol > 0.0 && wall >= 2.0 * tol && residual.is_finite();
+    if !(resolved && removes_round && inside_round_turn_fits(k, s, radius, tol)?) {
+        return Ok(None);
+    }
+    let id = identify_fillet(
+        k,
+        b,
+        f,
+        &IdentifyFilletOptions {
+            tol_3d: tol,
+            tangency_tol_deg: TANGENCY_TOL_DEG,
+            require_tangent: true,
+            require_manifold: true,
+            want_min_max_radii: false,
+        },
+    )?;
+    let ([first], [last]) = (id.rail_edges_min.as_slice(), id.rail_edges_max.as_slice()) else {
+        return Ok(None);
+    };
+    if !id.is_fillet || first == last {
+        return Ok(None);
+    }
+    let [Some(a), Some(z)] = [face_across(b, *first, f)?, face_across(b, *last, f)?] else {
+        return Ok(None);
+    };
+    if a == z || open.contains(&a) || open.contains(&z) {
+        return Ok(None);
+    }
+    // The reach proof uses straight supports in the section. A line spine
+    // needs planar walls. In the exact circle class the same section turns
+    // about the common axis, so a revolved line is also a straight support.
+    for wall_face in [a, z] {
+        let Some(support) = crate::topology::face::p2::surface(b, wall_face)? else {
+            return Ok(None);
+        };
+        match support.kind() {
+            SurfaceKind::Plane(_) => {}
+            SurfaceKind::Cone(_) if !straight_spine => {}
+            _ => return Ok(None),
+        }
+    }
+    let Recognised::Blend(round, bulge) = OffsetFacesExecutive::recognised(k, b, f, &id, tol)?
+    else {
+        return Ok(None);
+    };
+    let Some(outer) = crate::topology::face::p2::outer_faceuse(b, f)? else {
+        return Ok(None);
+    };
+    let with_surface = b.faceuse(outer)?.orientation == OrientType::Same;
+    if !bulge.is_finite()
+        || bulge == 0.0
+        || (bulge > 0.0) != with_surface
+        || round.solver != FilletSolverType::ConstRadius
+    {
+        return Ok(None);
+    }
+    if !round.size.is_finite() || (round.size - radius).abs() > tol {
+        return Ok(None);
+    }
+    Ok(Some(InsideRound {
+        supports: [a, z],
+        rails: [*first, *last],
+    }))
+}
+
+/// Bound the section's turn from its analytic chart. For a turn a the
+/// continuation on each inset wall is (r - wall) tan(a/2). Requiring
+/// 2r cos(a) >= -tol bounds that continuation by the residual radius plus
+/// tol: tan(a/2) <= sqrt((2r+tol)/(2r-tol)) <= 1 + tol/(2r-tol).
+fn inside_round_turn_fits(k: &Kernel, s: &Surface, radius: f64, tol: f64) -> Result<bool> {
+    use crate::blend::fillet_section::interval::{sin_cos_certified, Ivl};
+
+    let cosine = match s.kind() {
+        SurfaceKind::Cone(c) if c.is_cylinder() => {
+            let rev = c.rev();
+            let degrees = Ivl::from(rev.end_angle_deg()) - Ivl::from(rev.start_angle_deg());
+            if !(degrees.is_positive() && degrees.hi < 180.0) {
+                return Ok(false);
+            }
+            let radians =
+                degrees * Ivl::checked(crate::math::PI, crate::math::PI) / Ivl::from(180.0);
+            sin_cos_certified(radians).1
+        }
+        SurfaceKind::SurfOfRevolution(rev) => {
+            let Some(cosine) = round_generator_cosine(k, rev)? else {
+                return Ok(false);
+            };
+            cosine
+        }
+        SurfaceKind::Torus(torus) => {
+            let Some(cosine) = round_generator_cosine(k, torus.base())? else {
+                return Ok(false);
+            };
+            cosine
+        }
+        _ => return Ok(false),
+    };
+    let bound = cosine * Ivl::from(radius).mul_f64(2.0);
+    Ok(bound.is_finite() && bound.lo >= -tol)
+}
+
+/// The exact circle class uses a rational quadratic arc as its meridian.
+/// For each Bézier span, its middle weight divided by the geometric mean of
+/// its end weights is the cosine of half its turn. Compose these rotations
+/// to bound the complete arc using the weights alone.
+fn round_generator_cosine(
+    k: &Kernel,
+    rev: &crate::surface::surf_of_revolution::SurfOfRevolution,
+) -> Result<Option<crate::blend::fillet_section::interval::Ivl>> {
+    use crate::blend::fillet_section::interval::Ivl;
+    use crate::curve::curve::Curve;
+    use crate::nurbs::math::NOW;
+
+    let Some(CurveKind::BSpline(arc)) = rev.gen_curve().map(Curve::kind) else {
+        return Ok(None);
+    };
+    let (_, multiplicities) = arc.knots(None)?;
+    let [3, inner @ .., 3] = multiplicities.as_slice() else {
+        return Ok(None);
+    };
+    if arc.degree()? != 2 || !inner.iter().all(|&count| count == 2) {
+        return Ok(None);
+    }
+    let points = arc.control_points()?;
+    if points.len() != 2 * inner.len() + 3 {
+        return Ok(None);
+    }
+    let mut cosine = Ivl::from(1.0);
+    let mut sine = Ivl::from(0.0);
+    let weight = |w: f64| Ivl::from(if w == NOW { 1.0 } else { w });
+    for span in points.windows(3).step_by(2) {
+        k.check_cancelled(OP)?;
+        let [first, middle, last] = span else {
+            return Ok(None);
+        };
+        let [w0, w1, w2] = [first.w, middle.w, last.w].map(weight);
+        if ![w0, w1, w2]
+            .into_iter()
+            .all(|w| w.is_finite() && w.is_positive())
+        {
+            return Ok(None);
+        }
+        let c = w1 / (w0 * w2).sqrt();
+        if !(c.is_positive() && c.hi < 1.0) {
+            return Ok(None);
+        }
+        let s = (Ivl::from(1.0) - c.square()).sqrt();
+        (cosine, sine) = (cosine * c - sine * s, sine * c + cosine * s);
+        // The accumulated half-angle must stay below 90 degrees. Each new
+        // half-angle is below 90 degrees, so no sum can wrap around.
+        if !cosine.is_positive() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(cosine.square() - sine.square()))
 }
 
 /// The faces marked [`MARK_MOVED`].
@@ -1899,37 +3606,8 @@ impl OffsetFacesExecutive {
     fn move_by(&mut self, k: &mut Kernel, b: &mut Brep, distance: f64, tol: f64) -> Result<()> {
         let moved = marked_moved(b)?;
         let make = OffsetGeometryCreation::new(distance.abs(), tol);
-        let exact = super::screw_reach::prepare_offset(k, b, &moved, distance, |id| {
-            ordinary_face_offset(k, b, &make, id, distance)
-        });
-        match exact {
-            Ok(Some(replacements)) => {
-                let targets = replacements
-                    .iter()
-                    .filter(|(id, _)| moved.contains(id))
-                    .map(|(_, surface)| surface.clone())
-                    .collect::<Vec<_>>();
-                let (faces, surfaces): (Vec<_>, Vec<_>) = replacements.into_iter().unzip();
-                let refusal = self.refusal;
-                let reason = self.reason.clone();
-                let result = b.with_rollback(
-                    |body| {
-                        local_operation_simple(k, body, &faces, surfaces)?;
-                        self.join_across_closed_walls(k, body, &targets, tol)
-                    },
-                    Result::is_ok,
-                );
-                match result {
-                    Ok(()) => return Ok(()),
-                    Err(e) if super::screw_reach::refuses_move(&e) => return Err(e),
-                    Err(_) => {
-                        self.refusal = refusal;
-                        self.reason = reason;
-                    }
-                }
-            }
-            Err(e) if super::screw_reach::refuses_move(&e) => return Err(e),
-            Ok(None) | Err(_) => {}
+        if self.try_prepared_screw_offset(k, b, &moved, distance, tol)? {
+            return Ok(());
         }
         let mut faces = Vec::new();
         let mut surfaces = Vec::new();
@@ -1943,6 +3621,145 @@ impl OffsetFacesExecutive {
         local_operation_simple(k, b, &faces, surfaces)?;
 
         self.join_across_closed_walls(k, b, &targets, tol)
+    }
+
+    /// Try the prepared screw operation transactionally. A refusal leaves the
+    /// existing face-offset algorithms a body in its original state.
+    fn try_prepared_screw_offset(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        moved: &[FaceId],
+        distance: f64,
+        tol: f64,
+    ) -> Result<bool> {
+        let geometry = OffsetGeometryCreation::new(distance.abs(), tol);
+        let make = &geometry;
+        let exact = super::screw_reach::prepare_offset(k, b, moved, distance, |id| {
+            ordinary_face_offset(k, b, make, id, distance)
+        });
+        match exact {
+            Ok(Some(replacements)) => {
+                let seam =
+                    crate::error::ignored(super::screw_reach::rounded_seam::RoundedSeam::crossed(
+                        k,
+                        b,
+                        moved,
+                        &replacements,
+                    ))?
+                    .flatten();
+                let refusal = self.refusal;
+                let reason = self.reason.clone();
+                if let Some(seam) = seam {
+                    let rejoined = b.with_rollback(
+                        |body| self.offset_across_rounded_seam(k, body, seam, moved, distance, tol),
+                        |result| matches!(result, Ok(true)),
+                    );
+                    match rejoined {
+                        Ok(true) => return Ok(true),
+                        Ok(false) => {
+                            self.refusal = refusal;
+                            self.reason.clone_from(&reason);
+                        }
+                        Err(error) => {
+                            self.refusal = refusal;
+                            self.reason = reason;
+                            return Err(error);
+                        }
+                    }
+                }
+                let result = b.with_rollback(
+                    |body| self.apply_prepared_screw(k, body, replacements, moved, tol, false),
+                    Result::is_ok,
+                );
+                match result {
+                    Ok(()) => return Ok(true),
+                    Err(e) if super::screw_reach::refuses_move(&e) => return Err(e),
+                    Err(_) => {
+                        self.refusal = refusal;
+                        self.reason = reason;
+                    }
+                }
+            }
+            Err(e) if super::screw_reach::refuses_move(&e) => return Err(e),
+            Ok(None) | Err(_) => {}
+        }
+        Ok(false)
+    }
+
+    fn offset_across_rounded_seam(
+        &mut self,
+        k: &mut Kernel,
+        body: &mut Brep,
+        seam: super::screw_reach::rounded_seam::RoundedSeam,
+        moved: &[FaceId],
+        distance: f64,
+        tol: f64,
+    ) -> Result<bool> {
+        const PICKED: i64 = -6;
+        let Some(&first_moved) = moved.first() else {
+            return Ok(false);
+        };
+        for &face in moved {
+            FollowedBlendMark::add(body, Some(EntityRef::Face(face)), PICKED)?;
+        }
+        let joined = seam.joins_charts();
+        if !seam.rechart(k, body)? {
+            return Ok(false);
+        }
+        let mut selected = Vec::new();
+        for face in crate::topology::brep::p1::faces(body, None)? {
+            let id = EntityRef::Face(face);
+            let Some((handle, mark)) = FollowedBlendMark::on(body, id) else {
+                continue;
+            };
+            if mark.codes.contains(&PICKED) {
+                let mut codes = mark.codes.clone();
+                codes.retain(|&code| code != PICKED);
+                body.remove_attribute(id, handle)?;
+                if !codes.is_empty() {
+                    body.add_attribute(id, FollowedBlendMark::attribute(codes))?;
+                }
+                selected.push(face);
+            }
+        }
+        let geometry = OffsetGeometryCreation::new(distance.abs(), tol);
+        let Some(replacements) =
+            super::screw_reach::prepare_offset(k, body, &selected, distance, |id| {
+                ordinary_face_offset(k, body, &geometry, id, distance)
+            })?
+        else {
+            return Err(failed(OffsetFailure::ReachUncertified {
+                face: first_moved,
+            }));
+        };
+        self.apply_prepared_screw(k, body, replacements, &selected, tol, joined)?;
+        Ok(true)
+    }
+
+    fn apply_prepared_screw(
+        &mut self,
+        k: &mut Kernel,
+        body: &mut Brep,
+        replacements: Vec<(FaceId, Surface)>,
+        moved: &[FaceId],
+        tol: f64,
+        rounded_seam_joined: bool,
+    ) -> Result<()> {
+        let targets = replacements
+            .iter()
+            .filter(|(id, _)| moved.contains(id))
+            .map(|(_, surface)| surface.clone())
+            .collect::<Vec<_>>();
+        let (faces, surfaces): (Vec<_>, Vec<_>) = replacements.into_iter().unzip();
+        super::offset_executive::p2::local_operation_simple_for_thread(
+            k,
+            body,
+            &faces,
+            surfaces,
+            rounded_seam_joined,
+        )?;
+        self.join_across_closed_walls(k, body, &targets, tol)
     }
 
     /// The end of step 4 (fork 9504880, WR-566 addendum): the faces on the new surfaces collected, and the
@@ -2148,6 +3965,62 @@ enum Move<'s> {
 }
 
 // ---- step 3 and OffsetFaces ------------------------------------------------------------
+
+/// (not in the fork) `onto`, the plane the moved faces `faces` go onto (the pieces of one
+/// moved face, which name the same surface), continued over the natural domains their own
+/// planes have now, which may reach past the faces (after a passed feature comes off, a
+/// face's plane can be the removal's patch, widened on every side). Taking a blend off grows
+/// a face over the blend's place, and its plane with it
+/// ([`FilletRemoval`] continues a plane past its domain, which is the same plane); so does
+/// taking off a feature the move passes whole (a ledge drawn in the profile). But `onto`
+/// was made from the face before (a draft turns a copy of the face's plane), so it ends where
+/// the face ended. A plane is made only as far as its face where the face was made at that
+/// size (an extruded profile's side ends where the profile's arc begins), and the local
+/// operation works within each surface's natural domain: a wall moved onto a plane that stops
+/// short of the corner it grew to was refused (its offset's loops cross, or the body built is
+/// no manifold solid). The draft's plane is the face's plane turned, so the two share their
+/// parameters, and a plane continued is the same plane: any other surface, a face on another
+/// kind of surface, or a domain that could not be read (degenerate) is left as it is. One
+/// continued plane serves every piece, so the pieces still go onto the same surface. A
+/// definition `onto` carries (a draft's) is re-certified on the continued plane.
+///
+/// # Errors
+///
+/// Those of the domains, the copy and the re-certification.
+fn continued_as_far(k: &Kernel, b: &Brep, faces: &[FaceId], onto: &Surface) -> Result<Surface> {
+    let planes = |s: &Surface| matches!(s.kind(), SurfaceKind::Plane(_));
+    if !planes(onto) {
+        return Ok(onto.clone());
+    }
+    let had = onto.natural_uv_domain_with_nurb(k)?;
+    if had.is_degenerate(0.0) {
+        return Ok(onto.clone());
+    }
+    let mut wanted = had;
+    for &f in faces {
+        let Some(own) = crate::topology::face::p2::surface(b, f)? else {
+            continue;
+        };
+        if !planes(own) {
+            continue;
+        }
+        let grown = own.natural_uv_domain_with_nurb(k)?;
+        if !grown.is_degenerate(0.0) {
+            wanted = wanted.union(&grown);
+        }
+    }
+    if wanted == had {
+        return Ok(onto.clone());
+    }
+    let mut continued = onto.copy(k)?;
+    if let SurfaceKind::Plane(p) = continued.kind_mut() {
+        p.update_analytical_domain(&wanted);
+    }
+    if let Some(definition) = continued.procedural_blend() {
+        definition.recertify(k)?;
+    }
+    Ok(continued)
+}
 
 /// Whether a face on `s` can grow to wherever a group of blends beside it comes off without
 /// its surface being continued inexactly: a plane (continued, the same plane), or a sphere
@@ -2398,14 +4271,30 @@ impl OffsetFacesExecutive {
                     refused,
                 ));
             }
-            // the extended faces were split where the blends had been: join them again
+            // the extended faces were split where the blends had been: join them again. Every
+            // edge from before the take-off has MARK_BEFORE and is kept.
             let mut keep = Vec::new();
             for e in crate::topology::brep::p1::edges(b, None)? {
                 if FollowedBlendMark::has(b, Some(EntityRef::Edge(e)), MARK_BEFORE) {
                     keep.push(e);
                 }
             }
-            remove_topological_edges_and_vertices(k, b, Some(&keep), None)?;
+            // Not upstream (tangency-labs/solidcore#3752): a face's extension is a B-spline
+            // on its analytic surface, which comes back as that analytic only when its net has
+            // the analytic's own parameters. A cone an earlier offset rebuilt does not, so its
+            // extension stays a B-spline beside the cone face, and the plain join leaves the
+            // split. There every edge let go is a split of one surface, and the analytic face
+            // covers the spline (`remove_splits_of_one_surface`). That call also joins two
+            // pieces of one cone, torus or surface of revolution across their sweeps
+            // (`remove_splits_of_one_sweep`), which turns the seam of a cylinder that is whole
+            // already and can split or lose the round put back on it: it is used only where the
+            // plain join leaves a split, or where the move is refused after the plain join
+            // (`follow`; tangency-labs/solidcraft#36575).
+            if !self.join_splits && joined_without_splits(k, b, &keep)? {
+                self.joined_plainly = true;
+            } else {
+                remove_splits_of_one_surface(k, b, Some(&keep), None)?;
+            }
             b.refresh_cached_topology();
             // as SmApiRemoveFillet's defeature: the rebuilt body valid, and taken in afresh
             let valid = {
@@ -2541,7 +4430,10 @@ impl OffsetFacesExecutive {
     /// blend to follow, the move is the local operation alone. Each surface is that of the
     /// face as it stands, extended or trimmed by the local operation, so it is the same
     /// surface for the face once its blends are off (their removal extends the face on its
-    /// own surface). A boss or pad standing on a plane that stays, across the contact line of
+    /// own surface). A plane given for a face on a plane must share that plane's parameters
+    /// (a draft's is the face's plane turned): it is continued over the face's own plane's
+    /// natural domain before the move, as that domain stands once the blends, or a feature
+    /// the move passes whole, are off. A boss or pad standing on a plane that stays, across the contact line of
     /// a round between that plane and a moved face (#24990), comes off first and goes back on
     /// where it was after (`standing_features` with `StandsOn::Stays`): the body as
     /// modelled with the round before the feature. On failure the B-rep is left in an
@@ -2646,6 +4538,13 @@ impl OffsetFacesExecutive {
         // 1. The blends that follow.
         let blends = self.collect(k, b, faces, tol)?;
         if blends.is_empty() {
+            // a face a passed feature's removal grew (`move_onto_past`) goes onto its plane
+            // continued as far, as after its blends come off (`move_marked_onto`)
+            let surfaces = faces
+                .iter()
+                .zip(surfaces)
+                .map(|(&f, s)| continued_as_far(k, b, &[f], &s))
+                .collect::<Result<Vec<_>>>()?;
             return local_operation_simple(k, b, faces, surfaces);
         }
         for (i, &f) in faces.iter().enumerate() {
@@ -2658,6 +4557,98 @@ impl OffsetFacesExecutive {
         b.set_editing_enabled(editing);
         b.refresh_cached_topology();
         r
+    }
+
+    /// Move Draft faces onto their new surfaces. A certified capped-cylinder
+    /// rim transition is rebuilt by slicing instead of extending the old corner.
+    ///
+    /// (not in the fork, #32349) A draft that refuses is made again from the body as it was,
+    /// with the plain pockets opening on a face beside the drafted faces filled first and cut
+    /// again after ([`pockets`]): drafted faces leaning in past such a pocket's walls close off
+    /// the face it opens on, which the local operation cannot take away. That failing too,
+    /// the first refusal stands.
+    ///
+    /// # Errors
+    ///
+    /// The selected route's error, or a reach refusal if slicing cannot preserve
+    /// the input face ancestry and the neutral chord.
+    pub fn move_draft_onto(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        faces: &[FaceId],
+        surfaces: Vec<Surface>,
+    ) -> Result<()> {
+        // without a pocket to fill, the draft as it always was (and the body as it came in on
+        // an error, untouched)
+        let tol = b.tolerance();
+        let pockets = match Self::closed_pockets(k, b, faces, tol) {
+            Ok(found) => !found.is_empty(),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => false,
+        };
+        if !pockets {
+            return self.move_draft_onto_once(k, b, faces, surfaces);
+        }
+        let tried = b.with_rollback(
+            |b| self.move_draft_onto_once(k, b, faces, surfaces.clone()),
+            Result::is_ok,
+        );
+        let first = match tried {
+            Ok(()) => return Ok(()),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(e) => e,
+        };
+        let (refusal, reason, followed) = (self.refusal, self.reason.clone(), self.followed);
+        self.refusal = OffsetFacesRefusal::None;
+        self.reason.clear();
+        self.followed = 0;
+        match b.with_rollback(
+            |b| self.draft_without_pockets(k, b, faces, &surfaces, tol),
+            Result::is_ok,
+        ) {
+            Ok(()) => Ok(()),
+            Err(e) if e.is_unported_or_cancelled() => Err(e),
+            Err(_) => {
+                self.refusal = refusal;
+                self.reason = reason;
+                self.followed = followed;
+                Err(first)
+            }
+        }
+    }
+
+    /// [`Self::move_draft_onto`] once, the pockets left as they are: one plane face with a
+    /// certified rim transition by slicing ([`draft_rim`]), any other by [`Self::move_onto`].
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::move_draft_onto`].
+    fn move_draft_onto_once(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        faces: &[FaceId],
+        surfaces: Vec<Surface>,
+    ) -> Result<()> {
+        let ([face], [surface]) = (faces, surfaces.as_slice()) else {
+            return self.move_onto(k, b, faces, surfaces);
+        };
+        let SurfaceKind::Plane(plane) = surface.kind() else {
+            return self.move_onto(k, b, faces, surfaces);
+        };
+        self.refusal = OffsetFacesRefusal::None;
+        self.reason.clear();
+        self.followed = 0;
+        let point = plane.position().origin();
+        let Some(plan) = draft_rim(k, b, *face, point, plane.evaluate_normal())? else {
+            return self.move_onto(k, b, faces, surfaces);
+        };
+        let definition = match surface.procedural_blend() {
+            Some(crate::surface::procedural_blend::BlendRef::Draft { draft, .. }) => Some(draft),
+            _ => None,
+        };
+        apply_draft_rim(k, b, *face, point, plan, definition)
     }
 
     /// [`Self::move_onto`] with `feature`, which the move passes whole
@@ -2736,6 +4727,27 @@ impl OffsetFacesExecutive {
                 .find(|(i, _)| FollowedBlendMark::has(b, e, onto_code(*i)))
                 .map(|(_, s)| s.clone())
                 .ok_or_else(|| defect(MOVED_FACE_WITHOUT_SURFACE, SM_ERR))?;
+            // Removing a passed feature can extend `f` past its pre-defeature UV domain; rebuild
+            // a drafted replacement surface from the extended face so `local_operation` does not
+            // clamp the lifted loop back to the pre-defeature boundary (#33411).
+            let surface = match surface.procedural_blend() {
+                Some(crate::surface::procedural_blend::BlendRef::Draft { draft, .. }) => {
+                    match crate::offset::draft::draft_surface(k, b, f, draft.draft())? {
+                        Ok(redrafted) => redrafted,
+                        Err(why) => {
+                            FollowedBlendMark::remove_from_topology(b)?;
+                            b.refresh_cached_topology();
+                            return Err(self.refuse_after(
+                                OffsetFacesRefusal::Unsupported,
+                                "a drafted face's surface could not be rebuilt after taking off a passed feature",
+                                Some(&format!("{why:?}")),
+                                None,
+                            ));
+                        }
+                    }
+                }
+                _ => surface,
+            };
             moved.push(f);
             onto.push(surface);
         }
@@ -2781,21 +4793,38 @@ impl OffsetFacesExecutive {
     /// A defect for a moved face that names no surface; those of the local operation.
     fn move_marked_onto(k: &mut Kernel, b: &mut Brep, surfaces: &[Surface]) -> Result<()> {
         let mut faces = Vec::new();
-        let mut onto = Vec::new();
+        let mut codes = Vec::new();
         for f in crate::topology::brep::p1::faces(b, None)? {
             let e = Some(EntityRef::Face(f));
             if !FollowedBlendMark::has(b, e, MARK_MOVED) {
                 continue;
             }
-            let surface = surfaces
-                .iter()
-                .enumerate()
-                .find(|(i, _)| FollowedBlendMark::has(b, e, onto_code(*i)))
-                .map(|(_, s)| s.clone())
+            let i = (0..surfaces.len())
+                .find(|&i| FollowedBlendMark::has(b, e, onto_code(i)))
                 .ok_or_else(|| defect(MOVED_FACE_WITHOUT_SURFACE, SM_ERR))?;
             faces.push(f);
-            onto.push(surface);
+            codes.push(i);
         }
+        // each surface continued over all the pieces that go onto it
+        let mut continued = Vec::new();
+        for (i, s) in surfaces.iter().enumerate() {
+            let pieces: Vec<FaceId> = faces
+                .iter()
+                .zip(&codes)
+                .filter(|&(_, &c)| c == i)
+                .map(|(&f, _)| f)
+                .collect();
+            continued.push(continued_as_far(k, b, &pieces, s)?);
+        }
+        let onto = codes
+            .iter()
+            .map(|&i| {
+                continued
+                    .get(i)
+                    .cloned()
+                    .ok_or_else(|| defect(MOVED_FACE_WITHOUT_SURFACE, SM_ERR))
+            })
+            .collect::<Result<Vec<_>>>()?;
         local_operation_simple(k, b, &faces, onto)
     }
 
@@ -2807,6 +4836,23 @@ impl OffsetFacesExecutive {
         distance: f64,
     ) -> Result<()> {
         let tol = b.tolerance();
+        // A circular thread end can retain its round directly on the two
+        // supporting surfaces. Its trimmed faces need not be taken off first.
+        let mut picked_round = false;
+        let mut picked_screw = false;
+        for &face in faces {
+            if let Some(surface) = b.face(face)?.surface.as_ref() {
+                picked_screw |= surface.kept_sweep().is_some();
+                picked_round |=
+                    crate::surface::procedural_blend::exact::circle_round_torus(surface)?.is_some();
+            }
+        }
+        if picked_round
+            && picked_screw
+            && self.try_prepared_screw_offset(k, b, faces, distance, tol)?
+        {
+            return Ok(());
+        }
 
         // (not in the fork, solidcraft#23043) a picked face that is a clean round is no face
         // to move: it is taken off and put back at a new radius; every other picked face moves
@@ -3086,8 +5132,43 @@ impl OffsetFacesExecutive {
     }
 
     /// Steps 2 to 6 for the blends `blends` that follow the faces marked [`MARK_MOVED`],
-    /// step 4 the move `how`; every mark removed at the end.
+    /// step 4 the move `how`; every mark removed at the end ([`Self::follow_once`]).
+    ///
+    /// (not in the fork, tangency-labs/solidcraft#36575) A move refused after the plain join of
+    /// the faces extended over the mitred blends is made again from the body as it was with the
+    /// wider join ([`Self::take_off`]); that failing too, the first refusal stands.
     fn follow(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        blends: Vec<Followed>,
+        how: Move<'_>,
+    ) -> Result<()> {
+        self.join_splits = false;
+        self.joined_plainly = false;
+        let again = blends.clone();
+        let first = match b.with_rollback(|b| self.follow_once(k, b, blends, how), Result::is_ok) {
+            Err(e) if self.joined_plainly && !e.is_unported_or_cancelled() => e,
+            r => return r,
+        };
+        let (refusal, reason) = (self.refusal, self.reason.clone());
+        self.refusal = OffsetFacesRefusal::None;
+        self.reason.clear();
+        self.join_splits = true;
+        let second = self.follow_once(k, b, again, how);
+        self.join_splits = false;
+        match second {
+            Err(e) if !e.is_unported_or_cancelled() => {
+                self.refusal = refusal;
+                self.reason = reason;
+                Err(first)
+            }
+            r => r,
+        }
+    }
+
+    /// One pass of [`Self::follow`].
+    fn follow_once(
         &mut self,
         k: &mut Kernel,
         b: &mut Brep,
@@ -3927,6 +6008,149 @@ mod tests {
         b
     }
 
+    /// solidcraft#33729 review: `cut_into`'s sector test only chooses between passing a feature
+    /// and keeping it, so where the test fails the answer is main's (passed) and the move goes
+    /// on; a cancel still goes up. On a block every edge of the top is convex, so its side is
+    /// cut in by the real test, and one sector the test calls concave keeps the feature.
+    #[test]
+    fn a_failing_sector_test_passes_the_feature_as_main_did() {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0, 20.0, 10.0).unwrap();
+        let top = face_where(&b, |p| (p.z - 10.0).abs() < 1e-9);
+        let side = face_where(&b, |p| (p.x - 20.0).abs() < 1e-9);
+        let feature = [side];
+
+        assert!(cut_into(&k, &mut b, top, &feature, convex_on_moved).unwrap());
+        assert!(!cut_into(&k, &mut b, top, &feature, |_, _, _| Ok(false)).unwrap());
+
+        let mut asked = 0;
+        let failing = |_: &Kernel, _: &mut Brep, _: EdgeuseId| -> Result<bool> {
+            asked += 1;
+            Err(SolidError::null_pointer(
+                "IsConvexRadialSector: edge use without radial",
+            ))
+        };
+        assert!(cut_into(&k, &mut b, top, &feature, failing).unwrap());
+        assert_eq!(asked, 1, "the shared edge is tested");
+
+        let cancelled = |_: &Kernel, _: &mut Brep, _: EdgeuseId| -> Result<bool> {
+            Err(SolidError::cancelled("is_convex_radial_sector"))
+        };
+        assert!(cut_into(&k, &mut b, top, &feature, cancelled)
+            .unwrap_err()
+            .is_cancelled());
+    }
+
+    fn draft_rim_fixture() -> (Kernel, Brep, FaceId, Surface) {
+        use crate::boolean::api_brep::boolean_difference;
+        use crate::kernel::UpstreamFixes;
+        use crate::offset::draft::{draft_surface, Draft};
+        use crate::query::api_queries::face_bounding_box;
+
+        let mut k = Kernel::default();
+        for name in UpstreamFixes::NAMES {
+            *k.fixes.flag_mut(name).unwrap() = true;
+        }
+        let cylinder = create_cylinder(&mut k, Vec3::ZERO, 20.5, 36.0).unwrap();
+        let cutter = create_box(&mut k, Point3::new(-30.0, 11.0, -5.0), 60.0, 20.0, 50.0).unwrap();
+        let b = boolean_difference(&mut k, cylinder, cutter).unwrap();
+        let face = *b
+            .face_list()
+            .iter()
+            .find(|&&face| {
+                let bounds = face_bounding_box(&k, &b, face, true).unwrap();
+                (bounds.min().y - 11.0).abs() <= b.tolerance()
+                    && (bounds.max().y - 11.0).abs() <= b.tolerance()
+            })
+            .unwrap();
+        let draft = Draft::new(
+            Vec3::new(0.0, 0.0, 36.0),
+            Vec3::Z,
+            Vec3::Z,
+            std::f64::consts::PI / 9.0,
+        )
+        .unwrap();
+        let surface = draft_surface(&k, &b, face, &draft).unwrap().unwrap();
+        (k, b, face, surface)
+    }
+
+    #[test]
+    fn draft_rim_classification_error_clears_previous_diagnostics() {
+        let (mut k, mut b, _, surface) = draft_rim_fixture();
+        let mut executive = OffsetFacesExecutive::new();
+        let _ = executive.refuse(OffsetFacesRefusal::Unsupported, "previous refusal", None);
+        executive.followed = 1;
+        let stamps = b.write_stamps();
+        assert!(executive
+            .move_draft_onto(&mut k, &mut b, &[FaceId::from_index(999)], vec![surface])
+            .is_err());
+        assert_eq!(executive.refusal(), OffsetFacesRefusal::None);
+        assert!(executive.reason().is_empty());
+        assert_eq!(executive.followed_blends(), 0);
+        assert_eq!(b.write_stamps(), stamps);
+    }
+
+    #[test]
+    fn draft_rim_keeps_a_certified_definition_on_the_recut_face() {
+        use crate::surface::procedural_blend::convert::{draft_rebuild, draft_to_record};
+
+        let (mut k, mut b, face, surface) = draft_rim_fixture();
+        let original = draft_to_record(&k, &surface).unwrap();
+        OffsetFacesExecutive::new()
+            .move_draft_onto(&mut k, &mut b, &[face], vec![surface])
+            .unwrap();
+        let mut records = b.face_list().iter().filter_map(|&f| {
+            let s = crate::topology::face::p2::surface(&b, f).unwrap()?;
+            s.procedural_blend()
+                .map(|_| draft_to_record(&k, s).unwrap())
+        });
+        let actual = records
+            .next()
+            .expect("the recut face lost its Draft definition");
+        assert!(records.next().is_none());
+        assert_eq!(actual.source, original.source);
+        assert_eq!(actual.outward, original.outward);
+        assert_eq!(actual.angle, original.angle);
+        assert_eq!(actual.neutral_origin, original.neutral_origin);
+        assert_eq!(actual.neutral_normal, original.neutral_normal);
+        assert_eq!(actual.pull, original.pull);
+        let rebuilt = draft_rebuild(&k, &actual).unwrap();
+        assert_eq!(draft_to_record(&k, &rebuilt).unwrap(), actual);
+    }
+
+    #[test]
+    fn a_certified_draft_rim_restores_the_body_on_late_chord_refusal() {
+        let (mut k, mut b, face, surface) = draft_rim_fixture();
+        let SurfaceKind::Plane(plane) = surface.kind() else {
+            panic!("the drafted flat must remain planar");
+        };
+        let point = plane.position().origin();
+        let normal = plane.evaluate_normal();
+        let mut trial = Brep::default();
+        trial.restore(b.snapshot().unwrap());
+        let mut plan = draft_rim(&k, &trial, face, point, normal).unwrap().unwrap();
+        // Force only the final chord check to refuse: keep the certified slice plane, but
+        // ask for a chord endpoint off the cap. The unwrapped edit must reach Slice, which
+        // takes its input B-rep; an earlier gate would leave the trial's faces in place.
+        plan.ends[0].z -= 1.0;
+        assert!(!recut_drafted_flat(&mut k, &mut trial, face, point, plan, None).unwrap());
+        assert!(trial.face_list().is_empty(), "refused before slicing");
+
+        let mut plan = draft_rim(&k, &b, face, point, normal).unwrap().unwrap();
+        plan.ends[0].z -= 1.0;
+        let stamps = b.write_stamps();
+        let refusal = apply_draft_rim(&mut k, &mut b, face, point, plan, None).unwrap_err();
+        assert!(matches!(
+            refusal.offset_failure(),
+            Some(OffsetFailure::ReachUncertified { face: refused }) if *refused == face
+        ));
+        assert_eq!(
+            b.write_stamps(),
+            stamps,
+            "late refusal changed the original body"
+        );
+    }
+
     #[test]
     fn merged_marks_keep_both_objects_codes() {
         let mut store = AttributeStore::new();
@@ -4158,6 +6382,56 @@ mod tests {
             panic!("the target is an offset surface");
         };
         assert!(!lies_on_offset(&k, &h, offset, tol).unwrap());
+    }
+
+    /// #28775 (review): a turned net is rational (its circles' weights), and lies on its
+    /// target as a polynomial net does: the certificate takes its weights. The base is a
+    /// quarter of the circle of radius 10 about the z axis, extruded 20 along it; its offset by
+    /// 1 is built as a turn (`circle_joints`) and lies on the target. The same net moved 0.01
+    /// along z does not.
+    #[test]
+    fn a_turned_net_lies_on_its_offset() {
+        use crate::nurbs::b_spline_surface::p1::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as Nurb;
+        use crate::offset::construction::sheets::certified_offset;
+        use crate::surface::offset_definition::certified_sheet_surface;
+        use crate::surface::offset_surface::SS_UNKNOWN;
+        let k = Kernel::default();
+        let (d, tol) = (1.0, 1e-6);
+        let c = core::f64::consts::FRAC_1_SQRT_2;
+        let net = [(10.0, 0.0, 1.0), (10.0, 10.0, c), (0.0, 10.0, 1.0)]
+            .iter()
+            .map(|&(x, y, w)| {
+                [0.0, 20.0]
+                    .iter()
+                    .map(|&z| CPoint::new(x * w, y * w, z * w, w))
+                    .collect()
+            })
+            .collect();
+        let base = Nurb::new(
+            net,
+            2,
+            1,
+            vec![0., 0., 0., 1., 1., 1.],
+            vec![0., 0., 1., 1.],
+        )
+        .unwrap();
+        let base_surface = || Surface::from(BSplineSurface::from_nurb(base.clone(), false));
+        let target = OffsetSurface::new(&k, d, base_surface(), true, SS_UNKNOWN).unwrap();
+        let made = certified_offset(&k, &base, d, tol).unwrap();
+        assert!(made.circle_joints && made.surface.is_rational());
+        let sheet = |g: Nurb| certified_sheet_surface(g, base_surface(), d, made.bound).unwrap();
+        assert!(lies_on_offset(&k, &sheet(made.surface.clone()), &target, tol).unwrap());
+        let mut moved = made.surface.clone();
+        let (rows, columns, _, _) = moved.array_sizes();
+        for i in 0..rows {
+            for j in 0..columns {
+                let cp = moved.cpt_mut(i, j).unwrap();
+                cp.z += 0.01 * cp.w;
+            }
+        }
+        assert!(!lies_on_offset(&k, &sheet(moved), &target, tol).unwrap());
     }
 
     fn volume(k: &Kernel, b: &mut Brep) -> f64 {
@@ -4455,5 +6729,106 @@ mod tests {
         assert!(on_target(&k, &b, top, std::slice::from_ref(&plane), 1e-6).unwrap());
         let bottom = face_where(&b, |p| p.z.abs() < 1e-6);
         assert!(!on_target(&k, &b, bottom, &[plane], 1e-6).unwrap());
+    }
+
+    /// #34110: `lies_on_extension` recognises a surface of revolution whose generator was
+    /// extended past both ends of the target surface (preserving the target's parameterisation
+    /// over their shared rectangle), and rejects a surface shifted away by `0.25`.
+    #[test]
+    fn lies_on_extension_recognises_extended_revolved_surface_and_rejects_shifted() {
+        use crate::curve::curve::Curve;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::surface::extend::Continuity;
+        use crate::surface::side::BoxSide;
+        use crate::surface::surf_of_revolution::SurfOfRevolution;
+
+        let k = Kernel::default();
+        let make_rev = |shift: f64| -> Surface {
+            let cpts = vec![
+                CPoint::new(2.0 + shift, 0.0, 0.0, NOW),
+                CPoint::new(4.0 + shift, 2.0, 0.0, NOW),
+                CPoint::new(2.0 + shift, 4.0, 0.0, NOW),
+            ];
+            let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+            let nurb = crate::nurbs::crv_basic::Curve::new(cpts, 2, knots).unwrap();
+            let gen = Curve::from(BSplineCurve::from_nurb(nurb, 3, false));
+            Surface::from(
+                SurfOfRevolution::create_canonical(
+                    &k,
+                    gen,
+                    Point3::new(0.0, 0.0, 0.0),
+                    Vec3::new(0.0, 1.0, 0.0),
+                    false,
+                )
+                .unwrap(),
+            )
+        };
+        let target = make_rev(0.0);
+        let extended = target
+            .extended_sides(
+                &k,
+                &[BoxSide::VMin, BoxSide::VMax],
+                Continuity::Natural,
+                0.5,
+            )
+            .unwrap()
+            .surface;
+        let shifted = make_rev(0.25);
+
+        assert!(lies_on_extension(&k, &extended, &target, 1e-6).unwrap());
+        assert!(!lies_on_extension(&k, &shifted, &target, 1e-6).unwrap());
+    }
+
+    /// Regression for exact knot union and outward-rounded acceptance bounds in
+    /// `lies_on_extension`:
+    /// 1. Two quadratic surfaces with identical control polygons but distinct interior knots
+    ///    `0.5` vs `0.500000005` differ by ~0.01118 and must not be merged by knot snapping.
+    /// 2. Two rational surfaces with homogeneous x/weight pairs `(1, 3)` vs
+    ///    `(2.333333333333333, 7)` differ by ~4.23e-17 even though nearest-rounded division is
+    ///    equal, so `tol = 0.0` must reject them.
+    #[test]
+    fn lies_on_extension_preserves_nearby_knots_and_bounds_rational_rounding() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+
+        let k = Kernel::default();
+
+        // 1. Nearby distinct knots `0.5` vs `0.500000005` with large control polygon.
+        let make_quad = |mid_knot: f64| -> Surface {
+            let pts = [(0.0, 0.0), (1e6, 2e6), (2e6, 0.0), (3e6, 1e6)];
+            let cpts: Vec<Vec<CPoint>> = pts
+                .into_iter()
+                .map(|(x, y)| vec![CPoint::new(x, y, 0.0, NOW), CPoint::new(x, y, 1.0, NOW)])
+                .collect();
+            let u_knots = vec![0.0, 0.0, 0.0, mid_knot, 1.0, 1.0, 1.0];
+            let v_knots = vec![0.0, 0.0, 1.0, 1.0];
+            let nurb = NurbSurface::new(cpts, 2, 1, u_knots, v_knots).unwrap();
+            Surface::from(BSplineSurface::from_nurb(nurb, false))
+        };
+        let s_a = make_quad(0.5);
+        let s_b = make_quad(0.500_000_005);
+        assert!(
+            !lies_on_extension(&k, &s_a, &s_b, 1e-6).unwrap(),
+            "distinct nearby knots 0.5 vs 0.500000005 must not be snapped together"
+        );
+
+        // 2. Homogeneous rounding probe at `tol = 0.0`: `(1, 3)` vs `(2.333333333333333, 7)`.
+        let make_rat = |x: f64, w: f64| -> Surface {
+            let row0 = vec![CPoint::new(x, 0.0, 0.0, w), CPoint::new(x + w, 0.0, 0.0, w)];
+            let row1 = vec![CPoint::new(x, w, 0.0, w), CPoint::new(x + w, w, 0.0, w)];
+            let knots = vec![0.0, 0.0, 1.0, 1.0];
+            let nurb = NurbSurface::new(vec![row0, row1], 1, 1, knots.clone(), knots).unwrap();
+            Surface::from(BSplineSurface::from_nurb(nurb, false))
+        };
+        let r_a = make_rat(1.0, 3.0);
+        let r_b = make_rat(2.333_333_333_333_333, 7.0);
+        assert!(
+            !lies_on_extension(&k, &r_a, &r_b, 0.0).unwrap(),
+            "rational rounding error must be enclosed at tol = 0.0"
+        );
+        // Exact bit-identical non-rational surface still passes at `tol = 0.0`.
+        assert!(lies_on_extension(&k, &s_a, &s_a, 0.0).unwrap());
     }
 }

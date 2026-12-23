@@ -11,7 +11,6 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 use solidcraft_kernel::api::record::Vec3;
 
-use crate::pick_pieces::grouped_selection;
 use crate::{Sel, Session};
 
 /// Model picks retain an on-surface point, but their identity is the body and topology index.
@@ -354,6 +353,7 @@ pub fn is_gone(session: &Session, entry: &Entry, names: &mut NameCache) -> bool 
     match sel {
         Sel::Body { name } => state.body(name).is_none(),
         Sel::Feature { id } => session.doc.feature(*id).is_none(),
+        Sel::JointOrigin { name } => !session.doc.assembly.origins.iter().any(|origin| &origin.name == name),
         Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => {
             let Some(model_body) = state.body(body) else { return true };
             if entry.names.is_empty() {
@@ -424,13 +424,19 @@ pub fn selection_count(session: &Session, selection: &[Sel]) -> usize {
 pub fn clicked(session: &Session, selection: &[Sel]) -> Vec<Vec<Sel>> {
     let mut groups: Vec<Vec<Sel>> = Vec::new();
     let mut taken = vec![false; selection.len()];
+    // one world and each body's whole-edge table for the whole selection, not per item, the
+    // world taken only when an item needs grouping (#30729 review): an empty, bodies-only or
+    // very long selection places nothing
+    let mut world = None;
+    let mut grouping = crate::pick_pieces::Grouping::default();
     for (i, sel) in selection.iter().enumerate() {
         if taken[i] {
             continue;
         }
         let mut group = vec![sel.clone()];
         if selection.len() <= MAX_GROUPING && matches!(sel, Sel::Edge { .. } | Sel::Face { .. }) {
-            for piece in grouped_selection(session, sel) {
+            let world = world.get_or_insert_with(|| session.world_state().unwrap_or_default());
+            for piece in grouping.group(world, sel) {
                 if let Some(j) = selection.iter().enumerate().position(|(j, x)| j != i && !taken[j] && same_item(x, &piece)) {
                     taken[j] = true;
                     group.push(selection[j].clone());

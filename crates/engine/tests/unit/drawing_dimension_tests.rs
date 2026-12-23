@@ -73,6 +73,7 @@ fn boxed() -> Fixture {
             breaks: None,
             label: None,
             rotation: 0.0,
+            name: String::new(),
         }),
         Arc::new(View {
             id: right,
@@ -85,6 +86,7 @@ fn boxed() -> Fixture {
             breaks: None,
             label: None,
             rotation: 0.0,
+            name: String::new(),
         }),
     ]);
     d.validate().unwrap();
@@ -143,6 +145,8 @@ impl Fixture {
             edges,
             centre: false,
             end_of_first: None,
+            extreme: None,
+            extreme_along: None,
             path: Vec::new(),
         }
     }
@@ -164,8 +168,14 @@ impl Fixture {
             decimals: 2,
             override_text,
             tolerance: None,
+            role: Default::default(),
             last_good: None,
             from_model: None,
+            text_height: None,
+            length_format: None,
+            first_end: None,
+            second_end: None,
+            extension_from_point: false,
         })]);
         self.d.validate().unwrap();
         id
@@ -270,8 +280,12 @@ fn an_angle_between_two_edges() {
     run(&mut f.s, "solid.chamfer", json!({"edges": [[40, 0, 30]], "distance": 10, "body": "Box"}));
     let chamfer = f.edge([80.0, 0.0, 20.0], [80.0, 10.0, 30.0]);
     let top = f.edge([80.0, 10.0, 30.0], [80.0, 40.0, 30.0]);
-    let angle =
-        |a: &ModelEdge, b: &ModelEdge, other_side| DimensionKind::Angle { a: a.clone(), b: b.clone(), reading: Reading::Projected, other_side };
+    let angle = |a: &ModelEdge, b: &ModelEdge, other_side| DimensionKind::Angle {
+        a: a.clone().into(),
+        b: b.clone().into(),
+        reading: Reading::Projected,
+        other_side,
+    };
     let (right, front) = (f.right, f.front);
     let near = f.add(right, angle(&chamfer, &top, false), None);
     let far = f.add(right, angle(&chamfer, &top, true), None);
@@ -411,7 +425,7 @@ fn a_variable_fillets_end_arcs_read_their_radius_face_on() {
     // A centre mark on the R3 end, through the same reading.
     let mark = f.d.allocate_id(&mut f.ids).unwrap();
     let edge = f.edge([80.0, 0.0, 27.0], [80.0, 3.0, 30.0]);
-    f.d.add_centre_marks([Arc::new(CentreMark { id: mark, view: right, edge, overshoot_mm: 2.0 })]);
+    f.d.add_centre_marks([Arc::new(CentreMark { id: mark, view: right, edge, overshoot_mm: 2.0, end_overshoot_mm: None })]);
     f.d.validate().unwrap();
     let m = f.s.doc.resolve_centre_marks(&f.s.model, &f.d, &[mark]).unwrap().remove(0);
     assert_eq!(m.status, Status::Ok, "{m:?}");
@@ -460,6 +474,8 @@ fn one_piece_of_a_name_is_that_edge() {
         edges: vec![rim.name],
         centre: true,
         end_of_first: None,
+        extreme: None,
+        extreme_along: None,
         path: Vec::new(),
     });
     let up = DimensionKind::Linear { a: f.corner([0.0, 0.0, 0.0]), b: centre, direction: LinearDirection::Vertical, reading: Reading::Projected };
@@ -567,7 +583,7 @@ fn a_split_edge_is_ambiguous_for_its_length_and_its_ends_still_meet() {
     let top = f.edge([0.0, 0.0, 30.0], [80.0, 0.0, 30.0]);
     let length = f.add(f.front, DimensionKind::Length { edge: top.clone(), direction: LinearDirection::Aligned, reading: Reading::True }, None);
     let left = f.edge([0.0, 0.0, 0.0], [0.0, 0.0, 30.0]);
-    let square = f.add(f.front, DimensionKind::Angle { a: top, b: left, reading: Reading::Projected, other_side: false }, None);
+    let square = f.add(f.front, DimensionKind::Angle { a: top.into(), b: left.into(), reading: Reading::Projected, other_side: false }, None);
     let ends = f.linear(f.front, [0.0, 0.0, 30.0], [80.0, 0.0, 30.0], LinearDirection::Horizontal, Reading::Projected);
     run(&mut f.s, "solid.box", json!({"length": 10, "width": 5, "height": 5, "corner": [35, -1, 26], "operation": "cut", "targets": ["Box"]}));
     let r = f.resolve(length);
@@ -598,6 +614,8 @@ fn a_holes_centre_is_found_through_its_rim() {
         edges: vec![rim.name],
         centre: true,
         end_of_first: None,
+        extreme: None,
+        extreme_along: None,
         path: Vec::new(),
     });
     let to_centre = |f: &mut Fixture, direction| {
@@ -634,6 +652,8 @@ fn a_suppressed_or_failed_feature_is_not_lost() {
         edges: vec![rim.name.clone()],
         centre: true,
         end_of_first: None,
+        extreme: None,
+        extreme_along: None,
         path: Vec::new(),
     });
     let to_centre =
@@ -825,6 +845,7 @@ fn a_spheres_size_reads_on_its_contour_where_its_faces_are() {
         breaks: None,
         label: None,
         rotation: 0.0,
+        name: String::new(),
     })]);
     let from_above = f.add(top, sphere(&cap), None);
     let r = f.resolve(from_above);
@@ -903,7 +924,7 @@ fn a_pieces_angle_on_the_whole_edge_again_is_not_exact() {
     let piece = f.edge([0.0, 0.0, 30.0], [35.0, 0.0, 30.0]);
     assert!(piece.name.contains('#'), "a piece's name: {}", piece.name);
     let back = f.edge([0.0, 40.0, 0.0], [0.0, 40.0, 30.0]);
-    let square = f.add(f.front, DimensionKind::Angle { a: piece, b: back, reading: Reading::Projected, other_side: false }, None);
+    let square = f.add(f.front, DimensionKind::Angle { a: piece.into(), b: back.into(), reading: Reading::Projected, other_side: false }, None);
     let slot = f.s.doc.features.last().unwrap().name.clone();
     run(&mut f.s, "timeline.suppress", json!({"feature": slot, "suppressed": true}));
     let r = f.resolve(square);
@@ -1015,6 +1036,7 @@ fn base_view(f: &mut Fixture, direction: ViewDirection, at: [f64; 2]) -> u64 {
         breaks: None,
         label: None,
         rotation: 0.0,
+        name: String::new(),
     })]);
     id
 }

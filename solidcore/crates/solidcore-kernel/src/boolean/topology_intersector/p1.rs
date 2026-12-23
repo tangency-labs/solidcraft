@@ -230,6 +230,7 @@ use crate::surface::surface_cache::face_context::{
 };
 use crate::surface::surface_cache::{SurfaceCache, SurfaceCacheState};
 use crate::surface::trim_srf_cache::TrimSrfCache;
+use crate::topology::brep::p2::is_closed_manifold;
 use crate::topology::proto_topology::p2::exactly_placed;
 use crate::topology::proto_topology::{ProtoBrep, ProtoTopologyManager, VertexDefId};
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
@@ -303,6 +304,9 @@ pub(super) fn split_soft<T>(r: Result<T>) -> Result<core::result::Result<T, Soli
         Ok(v) => Ok(Ok(v)),
         // (not upstream, #23570) a merge the kernel's check would refuse is never soft
         Err(e) if e.is_edge_merge_overreach() => Err(e),
+        // (not upstream, #30139) a drop that gave up: merging on without its curve would
+        // build a different result
+        Err(e) if e.is_drop_work_limit() => Err(e),
         Err(
             e @ (SolidError::Unported { .. }
             | SolidError::Cancelled { .. }
@@ -317,6 +321,34 @@ pub(super) fn split_soft<T>(r: Result<T>) -> Result<core::result::Result<T, Soli
 /// `SmTArray::FindElement`.
 pub(super) fn contains<O: PartialEq>(list: &[O], item: &O) -> bool {
     list.iter().any(|x| x == item)
+}
+
+/// Update `processed_faces` when `del_face` is merged into `sav_face`: replace the first
+/// occurrence of `del_face` (if present) with `sav_face`, then append `sav_face`. Backed by
+/// `positions` (`face -> sorted indices`) so lookup stays O(log P) while preserving exact
+/// `Vec` contents.
+fn record_coincident_survivor<O: Ord + Copy>(
+    processed_faces: &mut Vec<O>,
+    positions: &mut BTreeMap<O, BTreeSet<usize>>,
+    del_face: O,
+    sav_face: O,
+) {
+    let (first_pos, remove_key) = match positions.get_mut(&del_face) {
+        Some(set) => (set.pop_first(), set.is_empty()),
+        None => (None, false),
+    };
+    if remove_key {
+        positions.remove(&del_face);
+    }
+    if let Some(pos) = first_pos {
+        if let Some(slot) = processed_faces.get_mut(pos) {
+            *slot = sav_face;
+        }
+        positions.entry(sav_face).or_default().insert(pos);
+    }
+    let push_pos = processed_faces.len();
+    processed_faces.push(sav_face);
+    positions.entry(sav_face).or_default().insert(push_pos);
 }
 
 /// `SmTArray::AddUnique`.
@@ -337,6 +369,39 @@ pub(super) fn find_common_elements<O: Copy + PartialEq>(this: &[O], other: &[O])
         .filter(|x| contains(this, x))
         .copied()
         .collect()
+}
+
+/// Not upstream (#29959): whether `v` lies on a singular pole of any face incident to it.
+fn vertex_is_on_pole<O: Copy>(
+    k: &Kernel,
+    brep: &impl IntersectorBrep<O>,
+    v: O,
+    point: Point3,
+) -> Result<bool> {
+    let Some((b, EntityRef::Vertex(vid))) = brep.topology_entity(v) else {
+        return Ok(false);
+    };
+    Ok(!vertex::poles_at(k, b, vid, point)?.is_empty())
+}
+
+/// Not upstream (#29959): target point when gluing `v_keep` and `v_drop`. Takes the
+/// midpoint unless exactly one vertex lies on a surface pole, in which case the pole
+/// position is preserved so gluing does not pull a pole vertex off its pole along a seam.
+fn glued_vertex_point<O: Copy>(
+    k: &Kernel,
+    brep: &impl IntersectorBrep<O>,
+    v_keep: O,
+    v_drop: O,
+) -> Result<Point3> {
+    let p_keep = brep.vertex_point(v_keep)?;
+    let p_drop = brep.vertex_point(v_drop)?;
+    let keep_pole = vertex_is_on_pole(k, brep, v_keep, p_keep)?;
+    let drop_pole = vertex_is_on_pole(k, brep, v_drop, p_drop)?;
+    Ok(match (keep_pole, drop_pole) {
+        (true, false) => p_keep,
+        (false, true) => p_drop,
+        _ => 0.5 * (p_keep + p_drop),
+    })
 }
 
 // ---- what the intersector needs from its B-reps -------------------------------------------
@@ -2457,6 +2522,20 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             deleted.extend(d);
         }
 
+        // Not upstream (tangency-labs/solidcraft#30859): where both operands are closed and
+        // manifold, their intersection is closed loops, and a piece of a face pair's curve on
+        // an edge and in a face that ends where nothing else does is no part of one. Other
+        // bodies' curves may end on an open boundary, so there the pieces stay.
+        let closed = match (self.brep, self.other) {
+            (Some(a), Some(b)) => {
+                is_closed_manifold(brep.brep_arena(a)?)? && is_closed_manifold(brep.brep_arena(b)?)?
+            }
+            _ => false,
+        };
+        if closed {
+            deleted.extend(mgr.drop_loose_edge_in_face_pieces(k)?);
+        }
+
         // all done
         Ok(deleted)
     }
@@ -2961,11 +3040,11 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
 
                     // First set the position of the surviving vertex to be
                     // the midpoint of the two ... this should help to keep tolerances
-                    // from growing excessively.
-                    let new_point = brep.vertex_point(new_vertex)?;
-                    let v_point = brep.vertex_point(v)?;
-                    let mid = 0.5 * (v_point + new_point);
-                    brep.set_vertex_point(k, v, mid)?;
+                    // from growing excessively. Not upstream (#29959): keep a pole
+                    // vertex on its surface pole so it does not expose a missing seam
+                    // stub (`SmFace::Test #31`).
+                    let target = glued_vertex_point(k, brep, v, new_vertex)?;
+                    brep.set_vertex_point(k, v, target)?;
 
                     brep.glue_vertices(k, v_brep, v, new_vertex, None)?;
                     add_unique(&mut out.processed_verts, v);
@@ -3467,11 +3546,10 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             if let (Some(ev), Some(fv)) = (new_edge_vtx, new_face_vtx) {
                 // First set the position of the surviving vertex to be
                 // the midpoint of the two ... this should help to keep tolerances
-                // from growing excessively.
-                let ev_pt = brep.vertex_point(ev)?;
-                let fv_pt = brep.vertex_point(fv)?;
-                let mid = 0.5 * (ev_pt + fv_pt);
-                brep.set_vertex_point(k, ev, mid)?;
+                // from growing excessively. Not upstream (#29959): keep a pole
+                // vertex on its surface pole.
+                let target = glued_vertex_point(k, brep, ev, fv)?;
+                brep.set_vertex_point(k, ev, target)?;
 
                 brep.glue_vertices(k, f_brep, ev, fv, None)?;
 
@@ -4059,6 +4137,8 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
 
         // Locals
         let mut gap = 0.0;
+        let faces_to_delete_set: BTreeSet<O> = faces_to_delete.iter().copied().collect();
+        let mut processed_positions: BTreeMap<O, BTreeSet<usize>> = BTreeMap::new();
 
         for &edge in input_edges {
             let Some(edge) = edge else {
@@ -4166,7 +4246,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                         // Delete one face, and add pointers to lists.
                         let mut del_face = face1;
                         let mut sav_face = face2;
-                        if contains(faces_to_delete, &face2) {
+                        if faces_to_delete_set.contains(&face2) {
                             del_face = face2;
                             sav_face = face1;
                         }
@@ -4200,13 +4280,12 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                         // In the case of three or more faces all coincident (or
                         // certain error conditions), pDelFace could be contained in
                         // rProcessedFaces.  In that case, set that entry to pSavFace.
-                        if let Some(pos) = out.processed_faces.iter().position(|f| *f == del_face) {
-                            if let Some(slot) = out.processed_faces.get_mut(pos) {
-                                *slot = sav_face;
-                            }
-                        }
-
-                        out.processed_faces.push(sav_face);
+                        record_coincident_survivor(
+                            &mut out.processed_faces,
+                            &mut processed_positions,
+                            del_face,
+                            sav_face,
+                        );
                         out.deleted_faces.push(del_face);
 
                         brep.update_object_tolerance(
@@ -7210,5 +7289,30 @@ mod tests {
         );
         assert!(r.is_ok(), "{r:?}");
         assert!(vertex::tolerance(&b, v).unwrap() >= 1.001e-3);
+    }
+
+    #[test]
+    fn record_coincident_survivor_matches_linear_position_across_chains() {
+        let steps = [
+            (1u32, 2u32),
+            (2, 3),
+            (4, 3),
+            (3, 5),
+            (3, 6),
+            (5, 7),
+            (6, 7),
+            (7, 8),
+        ];
+        let mut fast = Vec::new();
+        let mut positions: BTreeMap<u32, BTreeSet<usize>> = BTreeMap::new();
+        let mut reference = Vec::new();
+        for (del, sav) in steps {
+            record_coincident_survivor(&mut fast, &mut positions, del, sav);
+            if let Some(pos) = reference.iter().position(|&f| f == del) {
+                reference[pos] = sav;
+            }
+            reference.push(sav);
+            assert_eq!(fast, reference);
+        }
     }
 }

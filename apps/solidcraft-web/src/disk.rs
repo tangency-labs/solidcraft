@@ -185,12 +185,14 @@ pub fn open_route(api: bool, extensions: &[&str]) -> OpenRoute {
 }
 
 /// The `accept` list of a file input for `extensions` (with or without their dot): ".dxf,.svg".
+/// It takes no wildcards, so a Creo file's versions are listed (`.prt.1`).
 pub fn accept_list(extensions: &[&str]) -> String {
     let list: Vec<String> = extensions
         .iter()
         .map(|e| e.trim().trim_start_matches('.'))
         .filter(|e| !e.is_empty())
-        .map(|e| format!(".{}", e.to_ascii_lowercase()))
+        .flat_map(|e| solidcraft_engine::io::dialog_extensions(&e.to_ascii_lowercase()))
+        .map(|e| format!(".{e}"))
         .collect();
     list.join(",")
 }
@@ -211,7 +213,12 @@ pub fn input_accept(extensions: &[&str], apple_touch: bool) -> String {
 pub fn picker_extensions() -> Vec<String> {
     let suffix_ok =
         |s: &str| s.starts_with('.') && !s.ends_with('.') && s.len() <= 16 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'.');
-    solidcraft_engine::io::formats::open_extensions(true).into_iter().map(|e| format!(".{e}")).filter(|e| suffix_ok(e)).collect()
+    solidcraft_engine::io::formats::open_extensions(true)
+        .into_iter()
+        .flat_map(solidcraft_engine::io::dialog_extensions)
+        .map(|e| format!(".{e}"))
+        .filter(|e| suffix_ok(e))
+        .collect()
 }
 
 /// The browser runs on an iPhone or iPad (every browser there is WebKit), from its
@@ -263,6 +270,40 @@ pub fn stored_name_refusal(name: &str, reserved: &[&str]) -> Option<String> {
         return Some(format!("`{name}` is a name SolidCraft keeps for its own files"));
     }
     None
+}
+
+/// Does a stored-design rename still being stored (`pending`, as old and new names) involve `name`?
+fn renaming(pending: &[(String, String)], name: &str) -> bool {
+    pending.iter().any(|(from, to)| from == name || to == name)
+}
+
+/// Why renaming `from` to `to` must wait, if it must: a rename still being stored has one of
+/// them as its old or new name. Two renames to one new name would store both under it and
+/// remove both originals.
+pub fn rename_waits(pending: &[(String, String)], from: &str, to: &str) -> Option<String> {
+    if renaming(pending, to) {
+        return Some(format!("{to} is being renamed: try again in a moment"));
+    }
+    renaming(pending, from).then(|| format!("{from} is being renamed: try again in a moment"))
+}
+
+/// Why a save to the stored design `name` must wait, if it must: a rename still being stored has
+/// it as its old or new name. The save would bring back the old file after the rename removes
+/// it, or overwrite the copy.
+pub fn save_waits(pending: &[(String, String)], name: &str) -> Option<String> {
+    renaming(pending, name).then(|| format!("{name} is being renamed: save again in a moment"))
+}
+
+/// Why the stored file `from` can't be renamed to `to`, if the new extension would change what
+/// it is read as: a design keeps a design's extension and a drawing a drawing's, as the desktop
+/// library's rename requires. Other files take any name.
+pub fn rename_kind_refusal(from: &str, to: &str) -> Option<String> {
+    use solidcraft_engine::io;
+    if io::is_design_path(from) && !io::is_design_path(to) {
+        let extensions = io::DESIGN_EXTS.iter().copied().chain(["json"]).map(|ext| format!(".{ext}")).collect::<Vec<_>>().join(", ");
+        return Some(format!("keep a design's extension ({extensions})"));
+    }
+    (io::is_drawing_path(from) && !io::is_drawing_path(to)).then(|| format!("keep a drawing's extension (.{})", io::DRAWING_EXT))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -688,6 +729,22 @@ mod tests {
         }
     }
 
+    /// While A.sc is being renamed to C.sc, nothing else may rename to or from either name, or
+    /// save to either: a second rename to C.sc would store over the first and remove both
+    /// originals, and a save to A.sc would bring it back after the rename removes it.
+    #[test]
+    fn a_rename_being_stored_holds_both_its_names() {
+        let pending = [("A.sc".to_string(), "C.sc".to_string())];
+        assert!(rename_waits(&pending, "B.sc", "C.sc").is_some(), "a second rename to the same name");
+        assert!(rename_waits(&pending, "C.sc", "D.sc").is_some(), "renaming the copy before it is stored");
+        assert!(rename_waits(&pending, "A.sc", "D.sc").is_some(), "renaming the original again");
+        assert!(rename_waits(&pending, "B.sc", "A.sc").is_some(), "taking the original's name");
+        assert_eq!(rename_waits(&pending, "B.sc", "D.sc"), None, "other designs rename freely");
+        assert!(save_waits(&pending, "A.sc").is_some() && save_waits(&pending, "C.sc").is_some());
+        assert_eq!(save_waits(&pending, "B.sc"), None);
+        assert_eq!((rename_waits(&[], "A.sc", "C.sc"), save_waits(&[], "A.sc")), (None, None), "nothing pending");
+    }
+
     #[test]
     fn a_file_picked_twice_is_listed_once_under_its_newest_entry() {
         // #23033: the same file opened twice from the computer has two handles, so two paths.
@@ -704,6 +761,21 @@ mod tests {
         assert_eq!(same_file_repeats(&recent, same), [("/disk/b/Flute key.sc".to_string(), "/disk/a/Flute key.sc".to_string())]);
         // Nothing is one file when the handles say no.
         assert!(same_file_repeats(&recent, |_, _| false).is_empty());
+    }
+
+    /// A design renamed to `part.step` or `part.scdwg` no longer opens: it is read as what its
+    /// new name says.
+    #[test]
+    fn a_renamed_design_or_drawing_keeps_its_kind() {
+        for to in ["part.step", "part.STL", "part.dxf", "part.scdwg", "part v2", "part v1.2"] {
+            assert!(rename_kind_refusal("part.sc", to).is_some(), "a design is not renamed to {to}");
+        }
+        for to in ["other.sc", "OTHER.SC", "other.scprt", "other.scasm", "other.solidcraft", "other.json"] {
+            assert_eq!(rename_kind_refusal("part.sc", to), None, "{to} is a design's name");
+        }
+        assert!(rename_kind_refusal("plate.scdwg", "plate.sc").is_some(), "a drawing is not renamed to a design");
+        assert_eq!(rename_kind_refusal("plate.scdwg", "sheet.scdwg"), None);
+        assert_eq!(rename_kind_refusal("notes.txt", "notes"), None, "other files take any name");
     }
 
     #[test]
@@ -814,6 +886,8 @@ mod tests {
         assert_eq!(accept_list(&["dxf"]), ".dxf");
         assert_eq!(accept_list(&["png", ".JPG", "", "jpeg"]), ".png,.jpg,.jpeg");
         assert_eq!(accept_list(&[]), "");
+        let creo = accept_list(&["prt"]);
+        assert!(creo.starts_with(".prt,.prt.1,.prt.2,") && creo.ends_with(",.prt.99"), "{creo}");
         assert!(upload_limit(&["png", "jpg", "jpeg"]).is_some());
         assert_eq!(upload_limit(&["dxf"]), None);
     }
@@ -825,7 +899,7 @@ mod tests {
         let offered = picker_extensions();
         let designs: Vec<String> = solidcraft_engine::io::DESIGN_EXTS.iter().map(|e| format!(".{e}")).collect();
         assert_eq!(offered.get(..designs.len()), Some(designs.as_slice()), "designs first: {offered:?}");
-        for e in [".json", ".step", ".igs", ".iges", ".fcstd", ".3dm", ".ply", ".e57", ".usdz", ".dxf", ".svg"] {
+        for e in [".json", ".step", ".igs", ".iges", ".fcstd", ".3dm", ".ply", ".e57", ".usdz", ".dxf", ".svg", ".prt", ".prt.3", ".asm.12"] {
             assert!(offered.iter().any(|x| x == e), "{e} missing from {offered:?}");
         }
         assert!(!offered.iter().any(|x| x.starts_with(".kicad")), "the picker refuses `_`: {offered:?}");

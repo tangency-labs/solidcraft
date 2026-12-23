@@ -1,7 +1,7 @@
 //! Feature-specific field declarations. Draft bindings are disjoint, including across mode changes.
 use super::{Dialog, Kind, offset_through_point};
 use crate::tool_form::Field;
-use solidcraft_panel_layout::form::Quantity;
+use solidcraft_ui_intent::form::Quantity;
 
 pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
     let through_point = offset_through_point(d).is_some();
@@ -9,7 +9,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         Kind::Dome { height, spherical, reverse } => vec![
             Field::positive("height", "Height", height, "").with_quantity(Quantity::Length),
             Field::binary("shape", "Shape", spherical, ["ui.dome_elliptical", "ui.dome_spherical"]),
-            Field::section("feature_options", "Options", true, vec![Field::toggle("reverse", "ui.dome_reverse", reverse)]),
+            Field::options("feature_options", vec![Field::toggle("reverse", "ui.dome_reverse", reverse)]),
         ],
         Kind::VertexChamfer { distance, distance2, distance3 } => vec![
             Field::expr("distance", "Distance", distance, "").with_quantity(Quantity::Length),
@@ -39,15 +39,18 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             }
             fields
         }
-        Kind::Rib { thickness, depth, flip, normal, extend, symmetric, .. } => {
+        Kind::Rib { thickness, depth, draft, pull, flip, normal, extend, symmetric, .. } => {
             let mut options = vec![Field::toggle("flip", "Flip", flip), Field::toggle("symmetric", "ui.symmetric", symmetric)];
             if !*normal {
                 options.push(Field::toggle("extend", "ui.rib_extend_ends", extend));
             }
+            let has_draft = !draft.trim().is_empty();
             vec![
                 Field::binary("direction", "Direction", normal, ["In plane", "Normal"]),
                 Field::positive("thickness", "Thickness", thickness, ""),
                 Field::positive("depth", "Depth", depth, solidcraft_ui_text::tr_label("to the next face")),
+                Field::expr("draft", "ui.rib.draft_angle", draft, solidcraft_ui_text::tr_label("none")).with_quantity(Quantity::Angle),
+                Field::text("pull", "ui.pull_direction", pull, tr!("ui.rib.auto_pull")).enabled(has_draft),
                 Field::section("feature_options", "Options", true, options),
             ]
         }
@@ -153,6 +156,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::Align { .. }
         | Kind::ScanAlign { .. }
         | Kind::PathPattern { .. }
+        | Kind::PartingDraft { .. }
         | Kind::Material { .. }
         | Kind::Section { .. }
         | Kind::Measure { .. }
@@ -172,6 +176,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::ViewNavigator { .. }
         | Kind::UrdfExport { .. }
         | Kind::SdfExport(_)
+        | Kind::StepExport { .. }
         | Kind::ViewDxf { .. }
         | Kind::InsertDrawing { .. }
         | Kind::InsertAirfoil { .. }
@@ -185,6 +190,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::Dogbone { .. }
         | Kind::TabSlot { .. }
         | Kind::CellGrid { .. }
+        | Kind::LivingHinge { .. }
         | Kind::RotateMember { .. }
         | Kind::FrameTrim { .. }
         | Kind::Gusset { .. }
@@ -196,6 +202,8 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::Part { .. }
         | Kind::PartSize { .. }
         | Kind::Pulley { .. }
+        | Kind::Tspline { .. }
+        | Kind::TsplineEdit { .. }
         | Kind::Gear(_)
         | Kind::Generator(_)
         | Kind::Note(_)

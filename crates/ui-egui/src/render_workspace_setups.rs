@@ -462,8 +462,40 @@ fn load_values(view: &mut super::ViewState, setup: RenderSetup) {
     view.draft = setup;
 }
 
-/// Compare the complete authoring source, excluding saved Render settings, drawings and review
-/// pictures.
+/// Creating or undoing a user parameter group allocates from `Document.next_id` without changing
+/// model geometry or materials. Because undo keeps the engine's issued-ID floor, recreating a
+/// group can skip undone IDs in `start..later.next_id`; require the highest allocated ID to belong
+/// to a newly allocated parameter group (possibly deleted before refresh) and every newly added group in the span to be absent in
+/// `earlier`, while still rejecting unrelated `next_id` advances.
+fn group_only_next_id_change(source: &solidcraft_engine::doc::Document, current: &solidcraft_engine::doc::Document) -> bool {
+    let (earlier, later) = match source.next_id.cmp(&current.next_id) {
+        std::cmp::Ordering::Equal => return true,
+        std::cmp::Ordering::Less => (source, current),
+        std::cmp::Ordering::Greater => (current, source),
+    };
+    let Ok(start) = earlier.next_item_id() else {
+        return false;
+    };
+    let Some(last_id) = later.next_id.checked_sub(1) else {
+        return false;
+    };
+    if last_id < start {
+        return false;
+    }
+    let added_last = later.user_parameter_groups.allocated_group_id(last_id) && !earlier.user_parameter_groups.allocated_group_id(last_id);
+    if !added_last {
+        return false;
+    }
+    later
+        .user_parameter_groups
+        .groups()
+        .iter()
+        .filter(|g| g.id >= start)
+        .all(|g| g.id < later.next_id && earlier.user_parameter_groups.group(g.id).is_err())
+}
+
+/// Compare the complete authoring source, excluding saved Render settings, drawings, review
+/// pictures and user parameter groups.
 /// Stable body labels alone do not prove that geometry or its material is unchanged.
 pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solidcraft_engine::doc::Document>) -> bool {
     if app.session.model.is_stale() {
@@ -477,8 +509,25 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
     // deleted features only label error messages.
     macro_rules! compare_authoring_fields {
         ($($field:ident),* $(,)?) => {{
-            let solidcraft_engine::doc::Document { render: _, drawings: _, markup_images: _, view_frame: _, load_warnings: _, container_generator: _, kernel: _, deleted_feature_names: _, $($field),* } = source.as_ref();
-            true $(&& $field == &app.session.doc.$field)*
+            let solidcraft_engine::doc::Document {
+                render: _,
+                drawings: _,
+                markup_images: _,
+                view_frame: _,
+                load_warnings: _,
+                faces_renumbered: _,
+                weld_touches: _,
+                body_name_log: _,
+                container_generator: _,
+                kernel: _,
+                deleted_feature_names: _,
+                user_parameter_groups: _,
+                weld_symbol_look: _,
+                next_id,
+                $($field),*
+            } = source.as_ref();
+            (*next_id == app.session.doc.next_id || group_only_next_id_change(source.as_ref(), app.session.doc.as_ref()))
+                $(&& $field == &app.session.doc.$field)*
         }};
     }
     compare_authoring_fields!(
@@ -493,8 +542,8 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         text_params,
         features,
         marker,
-        next_id,
         reserved_body_names,
+        first_box_picks,
         components,
         next_component_color_index,
         occurrences,
@@ -512,11 +561,13 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         point_clouds,
         param_comments,
         materials,
+        file_materials,
         print_faces,
         plugin_screens,
         collision_shapes,
         edgeless_bodies,
         triangle_edge_bodies,
+        massless_bodies,
         user_materials,
         appearances,
         body_components,
@@ -532,9 +583,11 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         notes,
         annotations,
         welds,
+        weld_bodies,
         weld_execution_class,
         bend_notes,
         visibility,
+        weld_sequence,
         plugin_data,
         plugin_data_omissions,
     )

@@ -29,6 +29,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 use crate::kernel::{CurveEval, SurfaceEval};
+use solidcore_ops::curve_gap::GapFace;
 use solidcore_ops::pcurve::{self, EdgeUse, TrimEdge, TrimFace, TrimUse, Trims};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{
@@ -176,6 +177,25 @@ pub(crate) const MAX_NAMED_FAILURES: usize = 64;
 /// as the record check measures it, where the edge's tolerance already holds that gap: with
 /// margin, as a vertex's.
 pub(crate) const EDGE_GAP_MARGIN: f64 = 1.5;
+/// An edge's tolerance over its pcurve gap where the kernel proves the gap at every parameter
+/// (`Assembly::raise_edges`): the kernel holds a trim's distance from its edge within the zone,
+/// half the tolerance (a pcurve is accepted within half its edge's tolerance,
+/// [`pcurve::SURFACE_GAP_MARGIN`]; a trim the kernel attaches raises its edge to at least twice
+/// its proved distance, `trim_raise_distance`), and a proved bound needs no margin over it.
+pub(crate) const PROVED_GAP_FACTOR: f64 = 2.0;
+/// The scale, as a fraction of what an edge already holds, below which a tighter proof of its
+/// pcurve gap changes nothing ([`GapFace::same_parameter_gap`]'s `floor`: a hundredth of the
+/// gap the caller expects, here the allowance the proof is asked against). The bisection may
+/// stop that far above the gap, so a raised tolerance may be up to 2 % of that allowance above
+/// twice the gap.
+pub(crate) const GAP_PROOF_FLOOR: f64 = 1e-2;
+/// The most an edge's tolerance is given over the body's where the kernel proves its pcurve
+/// gap: the record check refuses an edge whose tolerance passes `LARGE_SMALL_SIZE_RATIO` times
+/// the body's (`SmBrep` Test #59; #29195's `knot_line_slab.step`, a body of 1e-7 mm whose
+/// dropped trim lies 8.7e-5 mm off its edge between the samples). A proved gap that needs more
+/// is measured at the samples, as before, as a vertex past [`VERTEX_GROWTH_RATIO`] keeps its
+/// tolerance.
+pub(crate) const EDGE_GROWTH_RATIO: f64 = solidcore::geom::tol::LARGE_SMALL_SIZE_RATIO;
 
 /// A body (a solid or a sheet) assembled into a record ([`Assembly::finish`]).
 #[derive(Clone, Debug)]
@@ -208,10 +228,11 @@ pub struct Solid {
     /// The record faces turned over because their outer loop runs clockwise about the side the
     /// reader gave them, in increasing order.
     pub turned: Vec<u32>,
-    /// A solid with voids whose outer shell was certified to face out and every void into its
-    /// cavity: its region lists the enclosing shell first, as the file declares it. A kernel
-    /// importing it may keep that order rather than prove it again; whether each void lies inside
-    /// the outer shell is still the modelling check's to say.
+    /// A solid with voids whose outer shell faces out and every void into its cavity, each side
+    /// certified or met by the volume estimate on the side its place gives it: its region lists
+    /// the enclosing shell first, as the file declares it. A kernel importing it may keep that
+    /// order rather than prove it again; whether each void lies inside the outer shell is still
+    /// the modelling check's to say.
     pub enclosing_shell_first: bool,
 }
 
@@ -226,6 +247,10 @@ pub enum Kind {
     /// A surface model: open shells in the infinite region, and closed ones each bounding a
     /// region of its own.
     Model,
+    /// A declared surface model (`SHELL_BASED_SURFACE_MODEL`): open shells in the infinite
+    /// region, and closed shells each bounding a void region so they remain surface bodies
+    /// rather than solids (#35269).
+    Surface,
     /// A region of a general body (CADIR's, a solid's regions beside a sheet's): a solid with
     /// voids ([`Kind::Voids`]) when it has several shells and every one is closed, else a
     /// surface model ([`Kind::Model`]).
@@ -263,22 +288,33 @@ impl EdgeB {
     /// A full circle whose seam is just off the face's quarter grid can have a clipped
     /// fifth span that the spline check sees as a pole. Put the seam on the grid before
     /// making the pcurves. The circle, its winding and its sole vertex stay the same.
-    fn circle_seam_on_grid(&self, vertices: &[Vertex]) -> Option<[f64; 2]> {
+    /// An arc (or a full circle of four spans) with an end a rounding off the grid gets that
+    /// end on it too: its form's interval would start or end a rounding inside a knot span,
+    /// and the kernel's structured bound on the gap of its pcurves, which takes the curve's
+    /// spans as they are, does not apply there, so each use's proof bisects (#17740: a
+    /// spline circle labelled on a face's frame 1e-16 rad off its quarter line, 0.3 to 0.5 s
+    /// for each use instead of under 1 ms).
+    fn circle_ends_on_grid(&self, vertices: &[Vertex]) -> Option<[f64; 2]> {
         let BCurve::Circle { radius, .. } = &self.curve else { return None };
         let Some((BCurve::RationalSpline { knots, .. }, _)) = &self.form else { return None };
-        // Five quadratic spans have two knots per interior join and three at each end.
         let [first, last] = self.vertices;
-        if first != last || knots.len() != 14 {
-            return None;
-        }
-
         let [lo, hi] = self.interval;
         let rounding = 4.0 * f64::EPSILON * lo.abs().max(hi.abs()).max(TAU);
-        if (hi - lo - TAU).abs() > rounding {
+        let quarter = |x: f64| (x / FRAC_PI_2).round() * FRAC_PI_2;
+        // Five quadratic spans have two knots per interior join and three at each end.
+        let (start, end) = if first == last && knots.len() == 14 {
+            if (hi - lo - TAU).abs() > rounding {
+                return None;
+            }
+            let start = quarter(lo);
+            (start, start + TAU)
+        } else {
+            let on = |x: f64| if (quarter(x) - x).abs() <= rounding { quarter(x) } else { x };
+            (on(lo), on(hi))
+        };
+        if start == lo && end == hi {
             return None;
         }
-        let start = (lo / FRAC_PI_2).round() * FRAC_PI_2;
-        let end = start + TAU;
         // Arc length bounds the end displacement and the clipped span's control distances.
         // Round both the angular difference and the product outward before testing the budgets.
         let angular_shift = (start - lo).abs().max((end - hi).abs()).next_up();
@@ -289,12 +325,12 @@ impl EdgeB {
             return None;
         }
 
-        let vertex = vertices.get(first as usize)?;
         let curve = CurveEval::new(&self.curve).ok()?;
-        let point = Vec3::from(vertex.point);
-        let vertex_budget = vertex.tolerance / CHECKED_GAP_FACTOR;
-        if !(curve.point(start)?.dist(point).max(curve.point(end)?.dist(point)) <= vertex_budget) {
-            return None;
+        for (t, v) in [(start, first), (end, last)] {
+            let vertex = vertices.get(v as usize)?;
+            if !(curve.point(t)?.dist(Vec3::from(vertex.point)) <= vertex.tolerance / CHECKED_GAP_FACTOR) {
+                return None;
+            }
         }
 
         Some([start, end])
@@ -325,6 +361,9 @@ pub(crate) struct FaceB {
     pub(crate) forward: bool,
     /// A round face's box on its label (`crate::kernel::form::extent`), once measured.
     pub(crate) extent: Option<[[f64; 2]; 2]>,
+    /// The faces beside it settle which side of its loops the face is on
+    /// ([`Assembly::settle_lunes`]): its box is that side's, not the nearest way round.
+    pub(crate) sided: bool,
     /// The producer's own pcurves ([`Assembly::add_face_with_pcurves`]): the face's surface and
     /// edge loops as they were given, and each use's pcurve. Taken only while the surface and
     /// the loops are still those (a seam moved round a closed patch moves its parameters).
@@ -426,6 +465,18 @@ pub struct Assembly<'t> {
     pub(crate) poles_made_exact: usize,
     /// Edges whose tolerance was raised to the gap their curve has to a face's surface.
     pub(crate) raised_edges: HashSet<u32>,
+    /// Line edges whose LINE is held by points so far from the edge that a move would round the
+    /// line into the edge's tolerance, held from the edge's own start instead ([`anchored_line`]).
+    pub(crate) anchored_edges: HashSet<u32>,
+    /// Whether [`Assembly::add_edge`] holds a far-held line from its edge's start
+    /// ([`Assembly::anchoring_lines`]): the CADIR reader, which makes every pcurve after the edges
+    /// are added. Off for a caller that gives pcurves on the edges' own parameters
+    /// ([`Assembly::add_face_with_pcurves`]), which a line held anew would no longer match.
+    anchor_lines: bool,
+    /// Whether a cone face within the file's tolerance of its cylinder is simplified to that
+    /// cylinder (#33823): a file read from STEP is, a record read back keeps its stored surface
+    /// ([`Assembly::cones_as_stored`]).
+    pub(crate) cone_simplification: bool,
 }
 
 impl<'t> Assembly<'t> {
@@ -456,7 +507,27 @@ impl<'t> Assembly<'t> {
             points_unfolded: 0,
             poles_made_exact: 0,
             raised_edges: HashSet::new(),
+            anchored_edges: HashSet::new(),
+            anchor_lines: false,
+            cone_simplification: true,
         }
+    }
+
+    /// This assembly, holding each line edge whose LINE is held by points far from it from the
+    /// edge's own start ([`anchored_line`], noted): for a file reader, whose pcurves are all made
+    /// after its edges are added, on the parameters the edges have then.
+    pub fn anchoring_lines(mut self) -> Self {
+        self.anchor_lines = true;
+        self
+    }
+
+    /// This assembly, keeping a cone face that is within the tolerance of its cylinder as the
+    /// cone it is stored as, instead of simplifying it to that cylinder: for a reader of
+    /// records, whose stored surfaces read back as stored (#33823). A cone that is nearly a
+    /// plane is still read as that plane.
+    pub fn cones_as_stored(mut self) -> Self {
+        self.cone_simplification = false;
+        self
     }
 
     /// The assembly's tolerance (mm).
@@ -492,6 +563,12 @@ impl<'t> Assembly<'t> {
             }
             None => curve,
         };
+        // A line held by points far from the edge is held from the edge's start, before anything
+        // is measured on it: the record's own rounding of the far points would otherwise grow
+        // into the edge each time the body is moved.
+        let anchored = if self.anchor_lines { anchored_line(&curve, interval, self.tol) } else { None };
+        let held_anew = anchored.is_some();
+        let (curve, interval) = anchored.unwrap_or((curve, interval));
         let eval = CurveEval::new(&curve).map_err(|m| format!("edge #{origin}: {m}"))?;
         let mut at = [Vec3::new(0.0, 0.0, 0.0); 2];
         for (slot, t) in at.iter_mut().zip(interval) {
@@ -511,6 +588,9 @@ impl<'t> Assembly<'t> {
             self.raise_vertex(v, t.dist(p), origin)?;
         }
         let i = index(self.edges.len())?;
+        if held_anew {
+            self.anchored_edges.insert(i);
+        }
         self.edges.push(EdgeB {
             curve,
             interval,
@@ -529,9 +609,90 @@ impl<'t> Assembly<'t> {
     /// seam. The sphere is about `origin`, `axis` its north, `reference` its meridian's plane. A
     /// vertex bound away from either pole is refused.
     pub(crate) fn whole_sphere(&mut self, origin: P3, axis: P3, reference: P3, radius: f64, loops: &[Bound]) -> R<Vec<Bound>> {
-        let unsupported_here = || unsupported("a face without an edge loop");
         let (o, z, x) = (v3(origin), v3(axis), v3(reference));
-        let poles = [o - z * radius, o + z * radius];
+        let frame = Frame { origin, x_axis: [x.x, x.y, x.z], y_axis: [z.x, z.y, z.z] };
+        let half = FRAC_PI_2;
+        self.seam_between([o - z * radius, o + z * radius], BCurve::Circle { frame, radius }, [-half, half], loops)
+    }
+
+    /// A spline face bounded by vertex loops alone (#8269), or with no explicit bounds
+    /// (#35356), may represent the whole surface. Open CASCADE writes an ellipsoid with
+    /// the surface closed on itself in u, each of its v sides drawn to a pole, and each
+    /// vertex at one of the poles. The same construction applies with u and v exchanged.
+    ///
+    /// For a surface closed in one direction, the loop follows the first control line
+    /// from one pole to the other and back, as a sphere's meridian ([`Assembly::whole_sphere`]).
+    ///
+    /// The surface is clamped ([`spline_surface`]), so its boundary control lines define
+    /// exact isocurves. Closure requires corresponding control points to coincide within
+    /// tolerance and their weights to differ by one common factor. A pole requires all
+    /// control points along its side to lie within tolerance of one point. The two poles
+    /// must be distinct, and any supplied vertex loops must lie at those poles.
+    ///
+    /// Construct the seam in the original parameter frame to preserve the face's normal.
+    pub(crate) fn whole_spline(&mut self, surface: &BSurface, loops: &[Bound]) -> R<Vec<Bound>> {
+        let unsupported_here = || unsupported("a face without an edge loop");
+        let (u_knots, v_knots, rows) = match surface {
+            BSurface::Spline { u_knots, v_knots, points } => {
+                (u_knots, v_knots, points.iter().map(|row| row.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect()).collect())
+            }
+            BSurface::RationalSpline { u_knots, v_knots, homogeneous } => (u_knots, v_knots, homogeneous.clone()),
+            _ => return Err(unsupported_here()),
+        };
+        let point = |h: &[f64; 4]| (h[3] > 0.0).then(|| v3([h[0] / h[3], h[1] / h[3], h[2] / h[3]]));
+        let (Some(first), Some(last)) = (rows.first(), rows.last()) else { return Err(unsupported_here()) };
+        if rows.len() < 2 || first.len() < 2 || rows.iter().any(|row| row.len() != first.len()) {
+            return Err(unsupported_here());
+        }
+        let column = |j| rows.iter().map(|row| row.get(j).copied()).collect::<Option<Vec<_>>>().ok_or_else(unsupported_here);
+        let left = column(0)?;
+        let right = column(first.len().checked_sub(1).ok_or_else(unsupported_here)?)?;
+        let tol = self.tol;
+        // Equal rational boundary curves can have weights differing by a common factor.
+        let coincident = |a: &[[f64; 4]], b: &[[f64; 4]]| {
+            let (Some(p), Some(q)) = (a.first(), b.first()) else { return false };
+            let ratio = q[3] / p[3];
+            ratio.is_finite()
+                && ratio > 0.0
+                && a.iter().zip(b).all(|(x, y)| {
+                    let r = y[3] / x[3];
+                    r > 0.0 && (r - ratio).abs() <= 1e-9 * ratio && point(x).zip(point(y)).is_some_and(|(p, q)| p.dist(q) <= tol)
+                })
+        };
+        let pole = |line: &[[f64; 4]]| {
+            let p = point(line.first()?)?;
+            line.iter().all(|h| point(h).is_some_and(|q| q.dist(p) <= tol)).then_some(p)
+        };
+        let closed_u = rows.len() >= 3 && coincident(first, last);
+        let closed_v = first.len() >= 3 && coincident(&left, &right);
+        let (sides, line, knots) = match (closed_u, closed_v) {
+            (true, false) => ([left.as_slice(), right.as_slice()], first.as_slice(), v_knots),
+            (false, true) => ([first.as_slice(), last.as_slice()], left.as_slice(), u_knots),
+            _ => return Err(unsupported_here()),
+        };
+        let [a, b] = sides;
+        let poles = [pole(a).ok_or_else(unsupported_here)?, pole(b).ok_or_else(unsupported_here)?];
+        if !(poles[0].dist(poles[1]) > tol) {
+            return Err(unsupported_here());
+        }
+        // spline_surface clamps both directions, so the boundary is an exact isocurve.
+        let degree = knots.len().checked_sub(line.len() + 1).ok_or_else(unsupported_here)?;
+        let interval = match (knots.get(degree), knots.get(line.len())) {
+            (Some(&lo), Some(&hi)) if lo < hi => [lo, hi],
+            _ => return Err(unsupported_here()),
+        };
+        let curve = match surface {
+            BSurface::Spline { .. } => BCurve::Spline { knots: knots.clone(), points: line.iter().map(|h| [h[0], h[1], h[2]]).collect() },
+            _ => BCurve::RationalSpline { knots: knots.clone(), homogeneous: line.to_vec() },
+        };
+        self.seam_between(poles, curve, interval, loops)
+    }
+
+    /// The loop of a whole closed surface bounded by vertices at its `poles`: one edge on `curve`
+    /// over `interval` from the first pole to the second, used both ways (its seam). Each vertex
+    /// bound must lie at a pole; a pole no bound names gets a vertex of its own.
+    fn seam_between(&mut self, poles: [Vec3; 2], curve: BCurve, interval: [f64; 2], loops: &[Bound]) -> R<Vec<Bound>> {
+        let unsupported_here = || unsupported("a face without an edge loop");
         let mut at = [None, None];
         for l in loops {
             let Bound::Vertex(v) = l else { return Err(unsupported_here()) };
@@ -550,11 +711,9 @@ impl<'t> Assembly<'t> {
             };
         }
         let e = index(self.edges.len())?;
-        let frame = Frame { origin, x_axis: [x.x, x.y, x.z], y_axis: [z.x, z.y, z.z] };
-        let half = std::f64::consts::FRAC_PI_2;
         self.edges.push(EdgeB {
-            curve: BCurve::Circle { frame, radius },
-            interval: [-half, half],
+            curve,
+            interval,
             vertices: ends,
             tolerance: self.tol,
             pcurve_tolerance: self.pcurve_tolerance(),
@@ -620,7 +779,10 @@ impl<'t> Assembly<'t> {
             self.points_unfolded += moved;
             surface = unfolded;
         }
+        // A face that has the sphere's own seam, beside a hole's rim or a point it touches something
+        // at, keeps the axis that seam is a meridian of (#31933).
         if bounds.len() == 2
+            && !bounds.iter().any(|b| matches!(b, Bound::Edges(es) if seam_only(es)))
             && let BSurface::Sphere { frame, .. } = &mut surface
         {
             let edges: Vec<&EdgeB> = bounds
@@ -642,7 +804,7 @@ impl<'t> Assembly<'t> {
             }
         }
         let i = index(self.faces.len())?;
-        self.faces.push(FaceB { origin, surface, loops: bounds, outer, forward, extent: None, given: None });
+        self.faces.push(FaceB { origin, surface, loops: bounds, outer, forward, extent: None, sided: false, given: None });
         Ok(i)
     }
 
@@ -676,6 +838,10 @@ impl<'t> Assembly<'t> {
         if loops.len() != pcurves.len() || loops.iter().zip(&pcurves).any(|(l, p)| l.len() != p.len()) {
             return Err(format!("face #{origin}: its pcurves are not one for each use of its bounds"));
         }
+        // A pcurve given on an edge whose line was held anew is on the parameter the edge had.
+        if loops.iter().zip(&pcurves).any(|(l, p)| l.iter().zip(p).any(|((e, _), c)| c.is_some() && self.anchored_edges.contains(e))) {
+            return Err(format!("face #{origin}: a pcurve given on an edge whose line was held from its own start"));
+        }
         let f = self.add_face(origin, surface, bounds, outer, forward)?;
         if let Some(face) = self.faces.get_mut(f as usize) {
             face.given = Some(Given { surface: face.surface.clone(), loops, pcurves });
@@ -683,8 +849,10 @@ impl<'t> Assembly<'t> {
         Ok(f)
     }
     /// Points along a face's bounds (each edge at nine points, and its vertex bounds), along the
-    /// edges its bounds use twice (its seams), and each edge bound walked as it runs: where the
-    /// face lies on a surface whose record form depends on it ([`Assembly::swept_surface`]).
+    /// edges its bounds use twice (its seams), each edge bound walked as it runs, and each
+    /// boundary edge's curve with its parameter range: where the face lies on a surface whose
+    /// record form depends on it ([`Assembly::swept_surface`]), whose heights a sample cannot
+    /// bound between samples.
     pub(crate) fn extent(&self, loops: &[Bound]) -> R<Extent> {
         let mut ext = Extent::default();
         let mut count: HashMap<u32, usize> = HashMap::new();
@@ -716,6 +884,7 @@ impl<'t> Assembly<'t> {
             let edge = self.edges.get(e as usize).ok_or("edge reference")?;
             let c = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
             let [lo, hi] = edge.interval;
+            ext.curves.push((edge.curve.clone(), edge.interval));
             for k in 0..=8 {
                 let p = c.point(lo + (hi - lo) * f64::from(k) / 8.0).ok_or("edge point")?;
                 ext.points.push(p);
@@ -736,7 +905,7 @@ impl<'t> Assembly<'t> {
     /// that stays within the tolerance of the plane across its axis over the boundary is that
     /// plane. The STEP reader reads its swept surfaces and cones by the same code.
     pub fn swept_surface(&self, surface: &SweptSurface, bounds: &[Bound]) -> R<(BSurface, bool)> {
-        crate::topology::swept::map_neutral(surface, &self.extent(bounds)?, self.tol)
+        crate::topology::swept::map_neutral(surface, &self.extent(bounds)?, self.tol, self.cone_simplification)
     }
 
     pub(crate) fn point(&self, v: u32) -> R<P3> {
@@ -963,16 +1132,38 @@ impl<'t> Assembly<'t> {
 
     /// An edge's curve as the file has it may lie off a face's surface by more than the file's
     /// uncertainty states (an intersection curve written looser than its context). Each use's
-    /// gap, between its pcurve on the surface and its edge's curve, is measured along the edge as
-    /// the record check measures it, and the edge's tolerance covers it, as a vertex's covers its
-    /// gap: the pcurves are as made and the record says how far its geometry agrees. The check
-    /// takes half the tolerance (the zone): an edge whose zone holds its gap keeps its tolerance,
-    /// and one past it is raised with [`pcurve::SURFACE_GAP_MARGIN`], as an edge off its face's
-    /// surface is (solidcore#3388: a margin of 1.5 left the zone at 0.75 of the gap), or with
-    /// [`EDGE_GAP_MARGIN`] where that margin would pass [`MAX_TOLERANCE`]. Only an edge whose gap
-    /// its tolerance did not cover is named in the body's note.
-    fn raise_edges(&mut self, surface: &BSurface, edge_loops: &[Vec<(u32, bool)>], pcs: &[Vec<Curve2>]) -> R<()> {
+    /// gap, between its pcurve on the surface and its edge's curve at each parameter of the edge,
+    /// is covered by the edge's tolerance, as a vertex's covers its gap: the pcurves are as made
+    /// and the record says how far its geometry agrees. The kernel holds that gap to half the
+    /// tolerance (the zone, [`PROVED_GAP_FACTOR`]), so an edge whose zone holds its gap keeps its
+    /// tolerance (a proved gap within [`GAP_PROOF_FLOOR`] of the zone may raise it by that much).
+    /// Where the kernel proves the gap over the whole edge
+    /// ([`GapFace::same_parameter_gap`], #17740) the tolerance covers the bound
+    /// [`PROVED_GAP_FACTOR`] times, with no margin: the bound holds between any two parameters.
+    /// Elsewhere (a face whose trims the kernel builds itself, a pair it has no exact data for, a
+    /// gap it does not enclose or one whose cover would pass [`MAX_TOLERANCE`] or
+    /// [`EDGE_GROWTH_RATIO`] times the body's tolerance) the gap is measured at
+    /// [`EDGE_GAP_SAMPLES`] intervals, and one past the zone is raised with
+    /// [`pcurve::SURFACE_GAP_MARGIN`], as an edge off its face's surface is (solidcore#3388: a
+    /// margin of 1.5 left the zone at 0.75 of the gap), or with [`EDGE_GAP_MARGIN`] where that
+    /// margin would pass [`MAX_TOLERANCE`]. Only an edge whose gap its tolerance did not cover is
+    /// named in the body's note.
+    fn raise_edges(&mut self, surface: &BSurface, edge_loops: &[Vec<(u32, bool)>], pcs: &[Vec<Curve2>], producers: bool) -> R<()> {
         let on = SurfaceEval::new(surface).map_err(|m| m.to_string())?;
+        // The surface the record's face evaluates as (its spline, its NURBS form or its plane),
+        // made once for all the face's pcurves, over its natural box or, on a plane, the box the
+        // record gives the face ([`face_domain`]: the pcurves' box with room round it). A box
+        // that only just holds the pcurves would leave a circle's corner points on its edge,
+        // where the kernel's structured bound on a plane does not take them as inside and the
+        // proof bisects the circle instead (#17740). A surface the kernel does not take (or
+        // whose trims it builds itself) leaves every gap to the samples, as a proof the reader
+        // asks for elsewhere does (`measure_boundary_edges`); a cancelled read stops.
+        let proving = match natural_box(surface).or_else(|| face_domain(surface, pcs).ok()).map(|domain| GapFace::new(surface, domain)) {
+            Some(Ok(face)) => face,
+            Some(Err(solidcore_ops::Error::Cancelled)) => return Err(solidcore_ops::Error::Cancelled.to_string()),
+            Some(Err(_)) | None => None,
+        };
+        let most = MAX_TOLERANCE.min(EDGE_GROWTH_RATIO * self.tol);
         for (l, pc) in edge_loops.iter().zip(pcs) {
             for (&(e, _), c) in l.iter().zip(pc) {
                 let edge = self.edges.get(e as usize).ok_or("edge reference")?;
@@ -980,28 +1171,59 @@ impl<'t> Assembly<'t> {
                     Some((c, i)) => (c, *i),
                     None => (&edge.curve, edge.interval),
                 };
-                let eval = CurveEval::new(curve).map_err(|m| m.to_string())?;
-                let mut gap = 0.0f64;
-                for k in 0..=EDGE_GAP_SAMPLES {
-                    let t = if k == EDGE_GAP_SAMPLES { t1 } else { t0 + (t1 - t0) * (k as f64 / EDGE_GAP_SAMPLES as f64) };
-                    // A point a pcurve or surface lacks is the record check's to name.
-                    let (Some(q), Some(p)) = (solidcore_ops::pcurve::eval(c, t), eval.point(t)) else { continue };
-                    if let Some(s) = on.point(q) {
-                        gap = gap.max(s.dist(p));
-                    }
-                }
-                let tolerance = self.edges.get(e as usize).map_or(0.0, |x| x.tolerance);
-                let margin = if gap <= 0.5 * tolerance {
-                    EDGE_GAP_MARGIN
-                } else if pcurve::SURFACE_GAP_MARGIN * gap <= MAX_TOLERANCE {
-                    pcurve::SURFACE_GAP_MARGIN
-                } else {
-                    // Past what SMLib takes with the full margin: the most it takes, as before.
-                    EDGE_GAP_MARGIN
+                let tolerance = edge.tolerance;
+                // A bound within half of what the edge already holds (its tolerance and its
+                // pcurve allowance) raises neither, whatever its value; one that would take the
+                // tolerance past the most an edge is given is not one the edge can cover. A pair
+                // the kernel does not take (an error other than a cancel is its refusal of the
+                // records) is measured as one it does not enclose. The cutoff is checked again on
+                // the bound: a line's adds its segment's slack after the kernel's cutoff, so it
+                // may come back just past it, and is measured then, as a gap past it is.
+                let held = tolerance.min(edge.pcurve_tolerance);
+                let asked = proving
+                    .as_ref()
+                    .map(|f| f.same_parameter_gap(curve, [t0, t1], c, GAP_PROOF_FLOOR * held, [0.5 * held, most / PROVED_GAP_FACTOR]));
+                let proved = match asked {
+                    Some(Ok(Some(bound))) if PROVED_GAP_FACTOR * bound <= most => Some(bound),
+                    Some(Err(solidcore_ops::Error::Cancelled)) => return Err(solidcore_ops::Error::Cancelled.to_string()),
+                    _ => None,
                 };
-                // The note names edges whose gap is past their tolerance, not ones raised only
-                // so the zone holds a gap the tolerance already covers.
-                let noted = self.raised_edges.contains(&e) || EDGE_GAP_MARGIN * gap > tolerance;
+                let (gap, margin) = match proved {
+                    Some(bound) => (bound, PROVED_GAP_FACTOR),
+                    None => {
+                        let eval = CurveEval::new(curve).map_err(|m| m.to_string())?;
+                        let mut gap = 0.0f64;
+                        for k in 0..=EDGE_GAP_SAMPLES {
+                            let t = if k == EDGE_GAP_SAMPLES { t1 } else { t0 + (t1 - t0) * (k as f64 / EDGE_GAP_SAMPLES as f64) };
+                            // A point a pcurve or surface lacks is the record check's to name.
+                            let (Some(q), Some(p)) = (solidcore_ops::pcurve::eval(c, t), eval.point(t)) else { continue };
+                            if let Some(s) = on.point(q) {
+                                gap = gap.max(s.dist(p));
+                            }
+                        }
+                        let margin = if gap <= 0.5 * tolerance {
+                            EDGE_GAP_MARGIN
+                        } else if pcurve::SURFACE_GAP_MARGIN * gap <= MAX_TOLERANCE {
+                            pcurve::SURFACE_GAP_MARGIN
+                        } else {
+                            // Past what SMLib takes with the full margin: the most it takes, as before.
+                            EDGE_GAP_MARGIN
+                        };
+                        (gap, margin)
+                    }
+                };
+                // The note names edges that lie off their faces' surfaces: found so by
+                // `measure_edges` (the file's geometry), or a pcurve past its edge's tolerance
+                // that the producer gave, or one this reader made (a closed form, a wound
+                // pcurve, the kernel's trim) more than PROVED_GAP_FACTOR times the tolerance it
+                // was made to off: past that, what the gap says is the edge's own distance from
+                // the surface (a helix of Bezier arcs that sags inside its cylinder by 37 times
+                // the fit). Within it, it is the fit's slack between the points it was checked
+                // at, which the raise covers and which says nothing about the file (#35256:
+                // 39-tee-pipe's intersection edge, its trim on the cylinder's form proved 2.87e-5
+                // mm off when fitted to 2e-5, the pcurve the export wrote within 5.8e-6 of it).
+                let made_slack = !producers && gap <= PROVED_GAP_FACTOR * self.pcurve_tolerance();
+                let noted = self.raised_edges.contains(&e) || (!made_slack && EDGE_GAP_MARGIN * gap > tolerance);
                 self.cover_edge(e, gap, margin)?;
                 if !noted {
                     self.raised_edges.remove(&e);
@@ -1039,10 +1261,8 @@ impl<'t> Assembly<'t> {
         // it was, never by what the collapse made of it.
         let wide = dropped.iter().any(|(_, wide)| *wide);
         let mut note = format!("{} faces narrower than {} mm left out, their two sides made one edge", dropped.len(), self.tol);
-        if wide {
-            let faces = dropped.iter().map(|(origin, _)| format!("#{origin}")).collect::<Vec<_>>().join(", ");
-            note += &format!(" (face {faces}: it encloses no area; the faces beside it meet where it was)");
-        }
+        let faces = dropped.iter().map(|(origin, _)| format!("#{origin}")).collect::<Vec<_>>().join(", ");
+        note += &format!(" (face {faces}: it encloses no area; the faces beside it meet where it was)");
         let mut solid = match self.finish_as_given(item, name, shells, kind, &mut Vec::new(), &mut Vec::new()) {
             Ok(solid) => solid,
             Err(_) if wide => return Err(refusal),
@@ -1066,11 +1286,29 @@ impl<'t> Assembly<'t> {
     ) -> R<Solid> {
         let mut notes = Vec::new();
         let mut shells = shells;
+        let before_shells = shells.clone();
         let flat_voids = self.drop_flat_voids(&mut shells, kind)?;
+        let retained: HashSet<u32> = shells.iter().flatten().map(|(f, _)| *f).collect();
+        for (f, _) in before_shells.iter().flatten() {
+            if !retained.contains(f) {
+                if let Some(face) = self.faces.get(*f as usize) {
+                    notes.push(format!("face #{} not imported: its flat void shell encloses no volume", face.origin));
+                } else {
+                    notes.push(format!("face index {f} not imported: no face at the discarded flat void reference"));
+                }
+            }
+        }
         if flat_voids > 0 {
             notes.push(format!("{flat_voids} voids of no volume left out (each a flat sheet written on both sides, all its faces in one plane)"));
         }
+        let before: Vec<u64> = self.faces.iter().map(|f| f.origin).collect();
         let hairpins = self.drop_hairpin_faces(&mut shells)?;
+        let retained: HashSet<u64> = self.faces.iter().map(|f| f.origin).collect();
+        for origin in before {
+            if !retained.contains(&origin) {
+                notes.push(format!("face #{origin} not imported: a hairpin wall or its cap has no area within tolerance"));
+            }
+        }
         if hairpins > 0 {
             notes.push(format!("{hairpins} walls no wider than {} mm left out (an outline running out and back along itself)", self.tol));
         }
@@ -1110,6 +1348,9 @@ impl<'t> Assembly<'t> {
         if at_poles > 0 {
             notes.push(format!("{at_poles} edges split where they pass through a face's pole"));
         }
+        // A face past both poles of its surface, wider than half a turn where the faces beside
+        // it say so, before its box is measured.
+        self.settle_lunes(&shells, kind)?;
         self.reduce_pole_closed_seams()?;
         self.start_splines_clear_of_faces()?;
         let (seams, split_bands) = self.add_seams(&mut shells)?;
@@ -1156,6 +1397,12 @@ impl<'t> Assembly<'t> {
         if self.edges_turned > 0 {
             notes.push(format!("{} edges whose vertices lie at the other ends of their intervals turned round", self.edges_turned));
         }
+        if !self.anchored_edges.is_empty() {
+            notes.push(format!(
+                "{} line edges whose LINE is held by points far from them held from their own start instead, so a move of the body rounds them no more than their vertices",
+                self.anchored_edges.len()
+            ));
+        }
         if self.sense_mismatches > 0 {
             notes.push(format!("{} edges run against their same_sense (read by their vertices)", self.sense_mismatches));
         }
@@ -1187,7 +1434,7 @@ impl<'t> Assembly<'t> {
             let (label, interval, form) = crate::kernel::form::edge_on(&edge.curve, edge.interval, fr, tr, self.tol)
                 .ok_or_else(|| unsupported("an arc of more than one turn"))?;
             (edge.curve, edge.interval, edge.form) = (label, interval, form);
-            if let Some(interval) = edge.circle_seam_on_grid(&self.vertices)
+            if let Some(interval) = edge.circle_ends_on_grid(&self.vertices)
                 && let Some(form) = crate::kernel::form::curve(&edge.curve, interval)
             {
                 edge.interval = interval;
@@ -1196,7 +1443,14 @@ impl<'t> Assembly<'t> {
         }
         // A face between two edges that run alongside each other within the tolerance is left
         // out, where the read's own pcurves take it so, decided before it is made.
+        let before: Vec<u64> = self.faces.iter().map(|f| f.origin).collect();
         let lenses = self.collapse_coincident_pairs(&mut shells)?;
+        let retained: HashSet<u64> = self.faces.iter().map(|f| f.origin).collect();
+        for origin in before {
+            if !retained.contains(&origin) {
+                notes.push(format!("face #{origin} not imported: its coincident boundary edges were collapsed within tolerance"));
+            }
+        }
         if lenses > 0 {
             notes.push(format!(
                 "{lenses} faces between two edges that lie within {} mm of each other left out, the two edges made one (SMLib's check fails such a face)",
@@ -1210,7 +1464,27 @@ impl<'t> Assembly<'t> {
         let mut turned = vec![false; self.faces.len()];
         let (mut failed, mut first_failure, mut failed_faces) = (0usize, None, Vec::new());
         for fi in 0..self.faces.len() {
-            match self.face_pcurves(fi) {
+            let mut read = self.face_pcurves(fi);
+            // A spline face refused while its edges run past its patch is read on the patch
+            // continued to them; where that is refused too, it stays as it was.
+            if read.is_err()
+                && let Some(longer) = self.patch_to_edges(fi)
+                && let Some(face) = self.faces.get_mut(fi)
+            {
+                let given = std::mem::replace(&mut face.surface, longer);
+                match self.face_pcurves(fi) {
+                    Ok(made) => {
+                        self.patches_extended += 1;
+                        read = Ok(made);
+                    }
+                    Err(_) => {
+                        if let Some(face) = self.faces.get_mut(fi) {
+                            face.surface = given;
+                        }
+                    }
+                }
+            }
+            match read {
                 Ok((pc, domain, flipped, form)) => {
                     face_forms.push(form);
                     if flipped && let Some(t) = turned.get_mut(fi) {
@@ -1328,6 +1602,16 @@ impl<'t> Assembly<'t> {
                     }
                 }
             }
+            Kind::Surface => {
+                if let Some(r) = regions.first_mut() {
+                    r.shells = (0..index(shells.len())?).collect();
+                }
+                for (k, c) in closed.iter().enumerate() {
+                    if *c {
+                        regions.push(Region { shells: vec![index(k)?], void: true });
+                    }
+                }
+            }
             Kind::Model | Kind::General => {
                 if let Some(r) = regions.first_mut() {
                     r.shells = (0..index(shells.len())?).collect();
@@ -1339,7 +1623,7 @@ impl<'t> Assembly<'t> {
                 }
             }
         }
-        let sheet = matches!(kind, Kind::Open { .. }) || !closed.iter().any(|c| *c);
+        let sheet = matches!(kind, Kind::Open { .. } | Kind::Surface) || !closed.iter().any(|c| *c);
 
         // Canonical order: faces walking regions → shells → oriented faces.
         let nf = self.faces.len();
@@ -1534,13 +1818,14 @@ impl<'t> Assembly<'t> {
         }
         let mut brep = Brep { version: brep::VERSION, tolerance: self.tol, regions, shells: out_shells, faces, edges, vertices };
         let mut flipped_shells = false;
-        let mut signs_certified = false;
+        let mut sides_known = false;
         if reoriented {
-            // Parity fixes relative sides only. Certify every shell's absolute side,
-            // including cavities: the traversal's starting face may itself be reversed.
+            // Parity fixes relative sides only. Every shell's absolute side is then certified,
+            // including a cavity's: the traversal's starting face may itself be reversed, and a
+            // repaired shell is not settled by the volume estimate (import-assembly.md, stage 13).
             for shell in 0..brep.shells.len() {
-                let positive = crate::kernel::shell_volume_positive(&brep, shell)?;
                 let cavity = kind == Kind::Voids && shell > 0;
+                let positive = crate::kernel::shell_volume_positive(&brep, shell)?;
                 if positive == cavity {
                     let Some(Shell::Faces { faces, .. }) = brep.shells.get_mut(shell) else { return Err("shell reference".into()) };
                     for side in faces {
@@ -1549,7 +1834,7 @@ impl<'t> Assembly<'t> {
                     flipped_shells = true;
                 }
             }
-            signs_certified = true;
+            sides_known = true;
         } else if matches!(kind, Kind::Solid | Kind::Voids) {
             // The outer shell faces out (encloses positive volume) even where the file writes it
             // consistently: an inside-out solid (#21738) is turned outward. A void's faces face
@@ -1557,11 +1842,12 @@ impl<'t> Assembly<'t> {
             // the outer shell's. The ORIENTED_CLOSED_SHELL flag alone doesn't say so: some
             // exporters write .F. over a shell already facing into the cavity (#3730), SolidCraft
             // .T.; read by the flag, such a void added its cavity's volume to the solid's.
-            // Certify each shell's volume sign via the kernel's translation-invariant interval
-            // enclosure instead of world-origin `face_flux` quadrature (#23913). A shell whose
+            // Each shell's side is settled by the kernel's translation-invariant volume estimate
+            // where it supports the side the shell's place gives it, and by its interval enclosure
+            // otherwise, instead of world-origin `face_flux` quadrature (#23913). A shell whose
             // sign cannot be certified is left as read, and with it the body where the outer
             // shell's is not.
-            signs_certified = true;
+            sides_known = true;
             for shell in 0..brep.shells.len() {
                 let cavity = shell > 0;
                 // A solid without voids already has consistent sides. Checking whether it
@@ -1571,10 +1857,10 @@ impl<'t> Assembly<'t> {
                 let sign = if kind == Kind::Solid {
                     crate::kernel::solid_faces_out(&brep, shell)
                 } else {
-                    crate::kernel::shell_volume_positive(&brep, shell)
+                    crate::kernel::shell_volume_positive_at_its_place(&brep, shell, cavity)
                 };
                 let Ok(positive) = sign else {
-                    signs_certified = false;
+                    sides_known = false;
                     if cavity {
                         continue;
                     }
@@ -1666,7 +1952,7 @@ impl<'t> Assembly<'t> {
             }
             disagreement(&e, &face_origin)
         })?;
-        let enclosing_shell_first = kind == Kind::Voids && signs_certified && brep.shells.len() > 1;
+        let enclosing_shell_first = kind == Kind::Voids && sides_known && brep.shells.len() > 1;
         Ok(Solid { item, name, product: None, brep, face_origin, edge_origin, sheet, notes, turned: turned_faces, enclosing_shell_first })
     }
 
@@ -2124,7 +2410,7 @@ impl<'t> Assembly<'t> {
             }
             boundary.push(b);
         }
-        Ok(crate::kernel::form::extent(&face.surface, &boundary, reach))
+        Ok(crate::kernel::form::extent(&face.surface, &boundary, reach, face.sided))
     }
 
     /// The pcurves of a face's edge loops (in its edge-loop order), its domain, whether it was
@@ -2251,7 +2537,13 @@ impl<'t> Assembly<'t> {
         let missing = exact.iter().flatten().any(Option::is_none);
         // Closed forms taken on the uncut form, and the producer's pcurves, are given as they
         // are: made again on the form, they would have none.
-        let made = match self.trims {
+        // A maker that does not take every such use is as none.
+        let trims = self.trims.filter(|t| {
+            exact.iter().zip(&edge_loops).all(|(pcs, es)| {
+                pcs.iter().zip(es).all(|(pc, &(e, _))| pc.is_some() || self.edges.get(e as usize).is_some_and(|x| t.takes(&label, &x.curve)))
+            })
+        });
+        let made = match trims {
             _ if (uncut_forms || took_given) && !missing => {
                 Some(exact.iter().map(|l| l.iter().cloned().collect::<Option<Vec<_>>>()).collect::<Option<Vec<_>>>().ok_or("a closed form")?)
             }
@@ -2332,7 +2624,7 @@ impl<'t> Assembly<'t> {
         // On a surface that closes on itself a pcurve may run past the seam by its fit's
         // rounding while the uses beside it end on it: put on the range ([`onto_seam`]).
         onto_seam(&surface, &edge_loops, &mut pcs);
-        self.raise_edges(&surface, &edge_loops, &pcs)?;
+        self.raise_edges(&surface, &edge_loops, &pcs, took_given)?;
         // Signed areas of the loops that close in (u, v).
         let periods = natural_periods(&surface);
         // Each use starts near where the one before it ends, along a bounded direction that
@@ -2602,6 +2894,50 @@ impl<'t> Assembly<'t> {
         Ok((pcs, domain, flip, if wound { None } else { form }))
     }
 
+    /// Face `fi`'s spline patch continued ([`extend`]) just far enough to hold the edges that
+    /// run off it. A producer may write a face bigger than its patch, its edges on the patch's
+    /// polynomial continuation. `None` for another surface, where every edge is on the patch, or
+    /// where one lies off the continued patch too.
+    fn patch_to_edges(&self, fi: usize) -> Option<BSurface> {
+        let face = self.faces.get(fi)?;
+        let wide = extend::widest(&face.surface, self.tol)?;
+        let (on, longer) = (SurfaceEval::new(&face.surface).ok()?, SurfaceEval::new(&wide).ok()?);
+        let (starts, longer_starts) = (crate::kernel::Starts::default(), crate::kernel::Starts::default());
+        let mut need = natural_box(&face.surface)?;
+        let mut off = false;
+        for l in &face.loops {
+            let Bound::Edges(es) = l else { continue };
+            for &(e, _) in es {
+                let edge = self.edges.get(e as usize)?;
+                let (curve, interval) = match &edge.form {
+                    Some((c, i)) => (c, *i),
+                    None => (&edge.curve, edge.interval),
+                };
+                let eval = CurveEval::new(curve).ok()?;
+                let reach = edge.tolerance.max(self.tol).max(crate::topology::DEFAULT_TOLERANCE);
+                for t in gap_samples(curve, interval, false) {
+                    let p = eval.point(t)?;
+                    let near = on.project_with(&starts, p, None, f64::INFINITY).and_then(|q| on.point(q));
+                    if near.is_some_and(|s| s.dist(p) <= reach) {
+                        continue;
+                    }
+                    let q = longer.project_with(&longer_starts, p, None, f64::INFINITY)?;
+                    if !(longer.point(q)?.dist(p) <= reach) {
+                        return None;
+                    }
+                    off = true;
+                    for (range, x) in need.iter_mut().zip(q) {
+                        *range = [range[0].min(x), range[1].max(x)];
+                    }
+                }
+            }
+        }
+        if !off {
+            return None;
+        }
+        extend::extended(&face.surface, need, self.tol)
+    }
+
     /// Split each spline edge of a face that winds round its axis (a thread's helix, round it
     /// dozens of times) whose pcurve there ([`wound::pcurve`]) would take more control points than
     /// [`WOUND_PCURVE_PART`]: into the fewest parts of at most that many each, at ends of its pieces
@@ -2756,6 +3092,92 @@ fn plane_frame(surface: &BSurface) -> Option<(Vec3, Vec3)> {
 
 pub(crate) fn v3(p: P3) -> Vec3 {
     Vec3::new(p[0], p[1], p[2])
+}
+
+/// How many roundings of a coordinate a move of the record puts on each of a line's two points:
+/// a rotation sums three products per coordinate and a translation adds one more term, each
+/// rounded to half an ulp; four keeps the bound above that with room.
+const LINE_MOVE_ROUNDINGS: f64 = 4.0;
+/// The share of the tolerance a line's rounding under a move may take before the line is held
+/// from its edge's start ([`anchored_line`]): far below what the record check notices.
+const LINE_ANCHOR_SHARE: f64 = 0.01;
+
+/// A line edge's `curve` (`start + t (end - start)`) over `interval`, held from the edge's own
+/// start instead when its points are so far from the edge that rounding them could move the
+/// edge by more than [`LINE_ANCHOR_SHARE`] of `tolerance`: the same line, its `start` the
+/// point at the interval's start, its `end` one direction on from there, and the interval
+/// `[0, t1 - t0]`. `None` (keep it as given) for any other curve, an interval that is not finite,
+/// and a line already held near its edge.
+///
+/// A producer that measures a line's parameter from a point anywhere along it (OCCT, and so
+/// FreeCAD's files, hold lines that way) can hold a short edge from a point hundreds of metres
+/// away, at a parameter of the same size. Each coordinate of the line's points rounds by up to
+/// ε times its size whenever the record is moved (a placement), and the parameter multiplies that
+/// rounding into the edge: a 0.14 mm edge held from 705 m away at t ≈ −7·10⁵ came out 2.4·10⁻⁵
+/// mm off its vertex after a rotation, past the 1.5·10⁻⁵ mm the record held it to, and the record
+/// was then refused. Held from its own start, the parameter is at most the edge's length over the
+/// direction's, and a move rounds the edge by no more than it rounds any vertex.
+///
+/// The bound is `LINE_MOVE_ROUNDINGS · ε · reach · (1 + 2 |t|)`, `reach` the larger distance of
+/// the two points from the origin: a point at `t` is `(1 − t) start + t end`, so the rounding of
+/// `start` and `end` reaches it `|1 − t| + |t| ≤ 1 + 2 |t|` times. Only the record's coordinates
+/// are rounded: the direction `end - start` is taken as the line has it.
+pub(crate) fn anchored_line(curve: &BCurve, [t0, t1]: [f64; 2], tolerance: f64) -> Option<(BCurve, [f64; 2])> {
+    let BCurve::Line { start, end } = curve else { return None };
+    if !(t0.is_finite() && t1.is_finite() && t0 < t1) {
+        return None;
+    }
+    let (s, e) = (v3(*start), v3(*end));
+    let reach = s.len().max(e.len());
+    let rounding = LINE_MOVE_ROUNDINGS * f64::EPSILON * reach * (1.0 + 2.0 * t0.abs().max(t1.abs()));
+    if !(rounding > LINE_ANCHOR_SHARE * tolerance) {
+        return None;
+    }
+    let direction = e - s;
+    let from = s + direction * t0;
+    let to = from + direction;
+    let length = t1 - t0;
+    // Both new points must be numbers, and the edge must still run forward: a line whose points
+    // coincide has no direction to keep, and is left as given for the record check to name.
+    if ![from.x, from.y, from.z, to.x, to.y, to.z, length].iter().all(|x| x.is_finite()) || !(length > 0.0) || !(direction.len() > 0.0) {
+        return None;
+    }
+    // The line held anew must be the edge it was: both its ends within the share of the tolerance
+    // the anchoring is for, of where the given line puts them, with every rounding made in holding
+    // it anew bounded (comparing rounded ends could find them equal where the lines differ). Where
+    // that bound is past the share (a direction too small for the points it is taken from, a
+    // parameter so large its rounding alone is), the line is kept as given.
+    if !(anchoring_bound(direction, from, to, t0, length) <= LINE_ANCHOR_SHARE * tolerance) {
+        return None;
+    }
+    Some((BCurve::Line { start: [from.x, from.y, from.z], end: [to.x, to.y, to.z] }, [0.0, length]))
+}
+
+/// An upper bound (mm) on how far the line `from + u (to - from)`, `u` in `[0, length]`, has its
+/// ends from those of the given line `start + t (end - start)`, `t` in `[t0, t0 + length]`, where
+/// `direction`, `from`, `to` and `length` are [`anchored_line`]'s, each computed in floating point
+/// from the given line: `direction = end - start`, `from = start + direction · t0`,
+/// `to = from + direction`, `length = t1 - t0`.
+///
+/// Each rounding is within `u = ε/2` of its rounded result. Per coordinate, with `d` the direction's,
+/// the direction is off `end - start` by `δ = u |d| (1 + 2u)`, so the start is off by
+/// `|t0| δ + u |t0 d| + u |from|` (the direction's error `t0` times, the product's rounding and the
+/// sum's). The far end is `from + length (to - from)` against `start + t1 (end - start)`: the start's
+/// error, the direction's over the edge (`length δ`), `to`'s rounding over the edge
+/// (`length u |to|`), and `length`'s own rounding along the new direction
+/// (`u length (|d| + u |to|)`). The sum of the three squares is taken for each end, and the
+/// larger end's distance, from those few operations, is raised by 16 ε for their own rounding.
+fn anchoring_bound(direction: Vec3, from: Vec3, to: Vec3, t0: f64, length: f64) -> f64 {
+    let u = f64::EPSILON / 2.0;
+    let (mut start, mut end) = (0.0_f64, 0.0_f64);
+    for (d, f, t) in [(direction.x, from.x, to.x), (direction.y, from.y, to.y), (direction.z, from.z, to.z)] {
+        let off = u * d.abs() * (1.0 + 2.0 * u);
+        let near = t0.abs() * off + u * (t0 * d).abs() + u * f.abs();
+        let far = near + length * off + length * u * t.abs() + u * length * (d.abs() + u * t.abs());
+        start += near * near;
+        end += far * far;
+    }
+    start.sqrt().max(end.sqrt()) * (1.0 + 16.0 * f64::EPSILON)
 }
 
 /// A face's uses on their edges' NURBS forms, with `given` pcurves where a kernel made them.
@@ -3987,22 +4409,10 @@ pub fn hyperbola_curve(center: P3, axis: P3, reference: P3, radii: [f64; 2], int
 /// A B-spline curve of `degree` on its full knot vector `knots` (one knot per entry, `points`
 /// plus `degree` plus one of them) over `points`, rational with `weights` when given: the
 /// record's spline, an unclamped knot vector (a periodic spline written with uniform knots)
-/// clamped exactly ([`clamped`]).
+/// clamped by knot insertion ([`clamped`]). The conversion is `solidcore_nurbs::net::curve_net`, which a
+/// net given to the kernel shares.
 pub fn spline_curve(degree: usize, knots: Vec<f64>, points: &[[f64; 3]], weights: Option<&[f64]>) -> R<BCurve> {
-    check_spline(degree, knots.len(), points.len())?;
-    check_values(degree, points.len(), &knots, points.iter(), weights.into_iter().flatten().copied())?;
-    let homogeneous: Vec<[f64; 4]> = match weights {
-        None => points.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect(),
-        Some(w) => {
-            if w.len() != points.len() {
-                return Err("B-spline weights and points differ in number".into());
-            }
-            points.iter().zip(w).map(|(p, w)| [p[0] * w, p[1] * w, p[2] * w, *w]).collect()
-        }
-    };
-    finite_homogeneous(&homogeneous)?;
-    let (knots, homogeneous) = clamped(degree, knots, homogeneous).map_err(|e| format!("an unclamped B-spline curve: {e}"))?;
-    finite_homogeneous(&homogeneous)?;
+    let (knots, homogeneous) = solidcore_nurbs::net::curve_net(degree, knots, points, weights).map_err(|e| e.to_string())?;
     Ok(match weights {
         None => BCurve::Spline { knots, points: homogeneous.iter().map(|h| [h[0], h[1], h[2]]).collect() },
         Some(_) => BCurve::RationalSpline { knots, homogeneous },
@@ -4011,141 +4421,29 @@ pub fn spline_curve(degree: usize, knots: Vec<f64>, points: &[[f64; 3]], weights
 
 /// A B-spline surface of degrees `[u, v]` on full knot vectors `[u, v]` over `points` (row i
 /// along u, entry j along v), rational with `weights` when given: the record's spline surface,
-/// unclamped knots in either direction clamped exactly, line by line.
-pub fn spline_surface(
-    [u_degree, v_degree]: [usize; 2],
-    [u_knots, v_knots]: [Vec<f64>; 2],
-    points: &[Vec<[f64; 3]>],
-    weights: Option<&[Vec<f64>]>,
-) -> R<BSurface> {
+/// unclamped knots in either direction clamped by knot insertion, line by line. Within the reader's budget
+/// of points, the conversion is `solidcore_nurbs::net::tensor_net`, which a net given to the
+/// kernel (`surface.from_net`) shares, so one net makes one record either way.
+pub fn spline_surface(degrees: [usize; 2], knots: [Vec<f64>; 2], points: &[Vec<[f64; 3]>], weights: Option<&[Vec<f64>]>) -> R<BSurface> {
     let nu = points.len();
     let nv = points.first().map_or(0, Vec::len);
     let net = solidcore::eval::MAX_EVAL_POINTS.min(crate::read::MAX_CTRL);
     if nu.checked_mul(nv).is_none_or(|n| n > net) {
         return Err(unsupported(format!("a B-spline surface with {nu} × {nv} control points")));
     }
-    check_spline(u_degree, u_knots.len(), nu)?;
-    check_spline(v_degree, v_knots.len(), nv)?;
-    check_values(u_degree, nu, &u_knots, std::iter::empty(), std::iter::empty())?;
-    check_values(v_degree, nv, &v_knots, points.iter().flatten(), weights.into_iter().flatten().flatten().copied())?;
-    if points.iter().any(|r| r.len() != nv) {
-        return Err("ragged B-spline surface".into());
-    }
-    if let Some(w) = weights
-        && (w.len() != nu || w.iter().any(|r| r.len() != nv))
-    {
-        return Err("B-spline surface weights and points differ in number".into());
-    }
-    // Control point (i, j) is row i (along u), entry j (along v), homogeneous.
-    let weight = |i: usize, j: usize| weights.and_then(|w| w.get(i)?.get(j).copied()).unwrap_or(1.0);
-    let homogeneous = |i: usize, j: usize, p: &[f64; 3]| {
-        let w = weight(i, j);
-        [p[0] * w, p[1] * w, p[2] * w, w]
-    };
-    let rows: Vec<Vec<[f64; 4]>> =
-        points.iter().enumerate().map(|(i, r)| r.iter().enumerate().map(|(j, p)| homogeneous(i, j, p)).collect()).collect();
-    // Unclamped knots in either direction are clamped exactly, line by line: every row is a
-    // spline in v on the v knots, every column one in u on the u knots, and inserting the same
-    // knots into each gives the surface's.
-    finite_homogeneous(rows.iter().flatten())?;
-    let (v_knots, rows) = clamped_lines(v_degree, v_knots, rows)?;
-    let (u_knots, columns) = clamped_lines(u_degree, u_knots, transposed(&rows))?;
-    let rows = transposed(&columns);
-    finite_homogeneous(rows.iter().flatten())?;
-    Ok(match weights {
-        None => BSurface::Spline { u_knots, v_knots, points: rows.iter().map(|r| r.iter().map(|h| [h[0], h[1], h[2]]).collect()).collect() },
-        Some(_) => BSurface::RationalSpline { u_knots, v_knots, homogeneous: rows },
-    })
-}
-
-/// Every homogeneous control point a finite number: finite coordinates times finite weights can
-/// still overflow (`f64::MAX` times 2), and so can clamping's knot insertion.
-fn finite_homogeneous<'a>(points: impl IntoIterator<Item = &'a [f64; 4]>) -> R<()> {
-    if points.into_iter().any(|h| h.iter().any(|x| !x.is_finite())) {
-        return Err("a B-spline whose weighted control points are not finite numbers".into());
-    }
-    Ok(())
-}
-
-/// Knots that do not decrease and leave the spline of `degree` over `count` points a domain of
-/// some width, control points and weights that are finite numbers, and weights above zero.
-fn check_values<'a>(
-    degree: usize,
-    count: usize,
-    knots: &[f64],
-    points: impl Iterator<Item = &'a [f64; 3]>,
-    weights: impl Iterator<Item = f64>,
-) -> R<()> {
-    if knots.iter().any(|k| !k.is_finite()) || knots.windows(2).any(|w| matches!(w, [a, b] if b < a)) {
-        return Err("a B-spline whose knots are not finite and increasing".into());
-    }
-    if !matches!((knots.get(degree), knots.get(count)), (Some(a), Some(b)) if a < b) {
-        return Err("a B-spline whose parameter domain is empty".into());
-    }
-    let mut points = points;
-    if points.any(|p| p.iter().any(|x| !x.is_finite())) {
-        return Err("a B-spline control point that is not a finite number".into());
-    }
-    let mut weights = weights;
-    if weights.any(|w| !(w.is_finite() && w > 0.0)) {
-        return Err("a B-spline weight that is not a positive number".into());
-    }
-    Ok(())
-}
-
-/// A spline of `degree` with `knots` knots over `count` control points, within the record's
-/// budgets.
-fn check_spline(degree: usize, knots: usize, count: usize) -> R<()> {
-    if !(1..=MAX_SPLINE_DEGREE).contains(&degree) {
-        return Err(unsupported(format!("a B-spline of degree {degree}")));
-    }
-    if !(2..=MAX_SPLINE_POINTS).contains(&count) {
-        return Err(unsupported(format!("a B-spline with {count} control points")));
-    }
-    if Some(knots) != count.checked_add(degree + 1) {
-        return Err(format!("B-spline with {knots} knots for {count} points of degree {degree}"));
-    }
-    Ok(())
+    solidcore_nurbs::net::tensor_net(degrees, knots, points, weights).map_err(|e| e.to_string())
 }
 
 /// A spline of `degree` on `knots` over `homogeneous` control points with an unclamped knot
-/// vector (a periodic spline written with uniform knots, its first points repeated at its end) as
-/// the same spline over [knots[degree], knots[n]] clamped there, exactly (knot insertion): its
-/// parameters unchanged, its ends its own points, as every evaluator and pcurve takes a spline,
-/// and a closed one's first and last points one. A clamped one comes back as it is.
+/// vector as the same spline clamped at its domain's ends, exactly (knot insertion); a clamped
+/// one comes back as it is (`solidcore_nurbs::net::clamped`).
 pub(crate) fn clamped(degree: usize, knots: Vec<f64>, homogeneous: Vec<[f64; 4]>) -> Result<(Vec<f64>, Vec<[f64; 4]>), String> {
-    let (p, n) = (degree, homogeneous.len());
-    let (lo, hi) = (knots.get(p).copied(), knots.get(n).copied());
-    let repeats = |at: &[f64], x: Option<f64>| x.is_some_and(|x| at.iter().all(|k| *k == x));
-    match (knots.get(..=p), knots.get(n..), lo, hi) {
-        (Some(head), Some(tail), Some(a), Some(z)) if !(repeats(head, lo) && repeats(tail, hi)) => {
-            let (knots, controls) = solidcore::eval::pcurve::segment(p, &knots, &homogeneous, a, z).map_err(|e| e.to_string())?;
-            if controls.len() > MAX_SPLINE_POINTS {
-                return Err(unsupported(format!("a B-spline with {} control points", controls.len())));
-            }
-            Ok((knots, controls))
-        }
-        _ => Ok((knots, homogeneous)),
-    }
-}
-
-/// Each of `lines`, a spline of `degree` on `knots`, clamped ([`clamped`]), and the knots they
-/// share after it.
-fn clamped_lines(degree: usize, knots: Vec<f64>, lines: Vec<Vec<[f64; 4]>>) -> R<(Vec<f64>, Vec<Vec<[f64; 4]>>)> {
-    let mut out = Vec::new();
-    let mut shared = None;
-    for line in lines {
-        let (k, c) = clamped(degree, knots.clone(), line).map_err(|e| format!("an unclamped B-spline surface: {e}"))?;
-        shared = Some(k);
-        out.push(c);
-    }
-    Ok((shared.unwrap_or(knots), out))
+    solidcore_nurbs::net::clamped(degree, knots, homogeneous).map_err(|e| e.to_string())
 }
 
 /// `grid`'s columns as rows.
 pub(crate) fn transposed(grid: &[Vec<[f64; 4]>]) -> Vec<Vec<[f64; 4]>> {
-    let width = grid.first().map_or(0, Vec::len);
-    (0..width).map(|j| grid.iter().filter_map(|r| r.get(j).copied()).collect()).collect()
+    solidcore_nurbs::net::transposed(grid)
 }
 
 #[cfg(test)]

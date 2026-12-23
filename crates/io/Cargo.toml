@@ -11,13 +11,14 @@ license.workspace = true
 workspace = true
 
 [features]
-default = ["solidcore"]
+default = ["solidcore", "cadir"]
 # solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
 # (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
 solidcore = ["solidcraft-kernel/solidcore"]
 # FreeCAD, Rhino, OpenUSD and IGES bodies as exact shapes (solidcraft-cadmpeg's `cadir`, which
-# needs solidcore-cadir). Not a default: the app roots turn it on, the kernel stub build leaves it
-# out; io's own tests turn it on through the dev-dependency below.
+# needs solidcore-cadir). A default, so io's own build and tests have it; the workspace dependency
+# leaves the defaults off, the app roots turn it on, and the kernel stub build
+# (`--no-default-features`, its `--tests` pass included) leaves it out.
 cadir = ["solidcraft-cadmpeg/cadir"]
 # Tests only: preserve frozen legacy DXF byte/error baselines during migration.
 dxf-legacy-baseline-tests = []
@@ -44,6 +45,8 @@ serde_bytes = { workspace = true }
 coset = { workspace = true }
 ed25519-dalek = { workspace = true }
 pgp = { workspace = true }
+# The clock a signing key's expiry is read against (src/design/provenance.rs); `std`'s panics in the browser.
+web-time = { workspace = true }
 solidcraft-profile = { workspace = true }
 solidcraft-sketch = { workspace = true }
 thiserror = { workspace = true }
@@ -63,10 +66,14 @@ png = { workspace = true }
 tiny-skia = { workspace = true }
 # Gerber (RS-274X) parsing for PCB import (src/gerber.rs); pure Rust, MIT OR Apache-2.0, and
 # gives the full command set (apertures, regions, macros) later slices need for copper layers.
-gerber_parser = { version = "0.5.0", default-features = false }
+# Vendored with gerber-types (vendor/README.md), without lazy-regex and strum.
+gerber_parser = { path = "../../vendor/gerber_parser" }
 # Exact area of Gerber copper, mask and silkscreen layers (src/gerber_area.rs): closed polylines
 # with arc segments and booleans on them; pure Rust, no unsafe, MIT OR Apache-2.0.
-cavalier_contours = { version = "0.9.0", default-features = false }
+cavalier_contours = { workspace = true, default-features = false }
+# Names SolidCraft makes for library files hide no format characters (src/vfs.rs, `invisible`);
+# already in the tree through stringprep.
+unicode-properties = { workspace = true, default-features = false, features = ["general-category"] }
 # Sheet PDFs (src/paper/pdf.rs); flate2 also reads gzip-framed Blender documents (src/blend).
 pdf-writer = { workspace = true }
 flate2 = { workspace = true }
@@ -74,7 +81,7 @@ flate2 = { workspace = true }
 ruzstd = { workspace = true }
 # Exported mesh file names in NFC, so one name in two Unicode forms is one file (src/urdf.rs);
 # MIT OR Apache-2.0.
-unicode-normalization = { version = "0.1.26", default-features = false }
+unicode-normalization = { workspace = true, default-features = false }
 
 # The model cache's key (build.rs).
 [build-dependencies]
@@ -83,25 +90,23 @@ sha2 = { workspace = true }
 # A plain fsync where a network share refuses Apple's full flush (src/safe_write.rs); already in
 # the tree through tempfile.
 [target.'cfg(target_vendor = "apple")'.dependencies]
-rustix = { version = "1", default-features = false, features = ["std", "fs"] }
+rustix = { workspace = true, default-features = false, features = ["std", "fs"] }
 
 # The computer's name for a design's lock file (src/design_lock.rs; the browser keeps no lock files).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 gethostname = { workspace = true }
 # A temporary file in its target folder; also a rename that never replaces a file (src/safe_write.rs, create_atomic).
-tempfile = "3.27"
-same-file = "1.0.6"
+tempfile = { workspace = true }
+same-file = { workspace = true }
 # Whether the process named in a lock is still running (src/design_lock.rs); the workspace's
 # MIT-licensed process lookup, safe API.
 sysinfo = { workspace = true }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
-trash = "5.2.9"
+trash = { workspace = true }
 
 [dev-dependencies]
-# The native CAD tests read and write exact shapes (`cadir` above).
-solidcraft-cadmpeg = { workspace = true, features = ["cadir"] }
 solidcraft-sketch = { workspace = true }
 solidcraft-testkit = { workspace = true }
 # Provenance tests sign with a software OpenPGP key, so they need no GnuPG or smartcard.
-rand = "0.8"
+rand = { workspace = true }

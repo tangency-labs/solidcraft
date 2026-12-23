@@ -24,7 +24,13 @@
 //!   point, `2 P_n - C(b - s)`, which is C1 on the homogeneous row too. An extension longer than
 //!   the surface's parameter range mirrors in steps, each step the last. The mirror is made in
 //!   each row's local frame (translated by its end point), so its rounding bound is that of the
-//!   rows' own extent, not of the part's distance from the origin.
+//!   rows' own extent, not of the part's distance from the origin. Straight rows (degree 1,
+//!   every leg on one line and pointing one way) would mirror onto their own lines, with
+//!   weights that can grow so that the length tends to a limit: they are extended as Ruled
+//!   instead, the same lines. This is decided from the rows, so a side extended before as
+//!   Ruled, with a leg more on the same line, is straight too. Where several sides are
+//!   extended in turn it is decided on the source, since a side extended past the rows'
+//!   reach is in Ruled's product form. Degree 1 rows that bend are mirrored.
 //! - **Curvature:** the Tangent construction with the extension's second row solved from the C2
 //!   condition on the homogeneous rows (linear, in closed form): the homogeneous surface is C2
 //!   across the side, so the surface is curvature continuous.
@@ -144,6 +150,10 @@ const LEAST_STEP_TRIES: usize = 8;
 /// Tangent (each step mirrors the whole piece, doubling it), `ceil(e / h)` for Curvature (one
 /// span of the last span's length `h` a step).
 const MAX_STEPS: usize = 4096;
+/// A budget on the net points one Tangent or Curvature extension adds to its source (32 MB of
+/// them): each Tangent step doubles the net, so [`MAX_STEPS`] does not bound its size. It is
+/// checked before a step, so an extension adds at most this many and as many as its source has.
+const MAX_MIRROR_POINTS: usize = 1 << 20;
 
 /// How a surface continues past its side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -186,6 +196,24 @@ pub enum ExtendRefusal {
     /// reaches it was not bracketed or not found, or the arc lengths' certified enclosures
     /// were not narrow enough. Names no distance.
     LengthNotMet,
+    /// A trimmed edge moved across its surface past its radius of curvature on the surface:
+    /// its offset's geodesics cross and the offset folds over itself
+    /// ([`crate::topology::brep::trim_extend::curved`]). A shorter distance may not fold.
+    /// Names no distance.
+    Folds,
+    /// A trimmed edge's offset, or a geodesic carrying a neighbour to it, runs out of the
+    /// surface's parameter box past a side that is not continued
+    /// ([`crate::topology::brep::trim_extend::curved`]). A shorter distance may stay on it.
+    /// Names no distance.
+    LeavesSurface,
+    /// A trimmed face's grown trim runs past the sides its surface was continued across
+    /// ([`crate::topology::brep::trim_extend::curved`]). A shorter distance may not. Names no
+    /// distance.
+    PastContinuation,
+    /// A trimmed face's grown trim crosses the face's own outline
+    /// ([`crate::topology::brep::trim_extend::curved`]). A shorter distance may not. Names no
+    /// distance.
+    CrossesOutline,
 }
 
 /// An extended surface and its certified bounds.
@@ -307,6 +335,26 @@ impl Surface {
         how: Continuity,
         distance: f64,
     ) -> Result<Option<Extended>> {
+        self.extended_by_distance_from(k, dom, at, side, how, distance, None)
+    }
+
+    /// [`Surface::extended_by_distance_at`] with the bound of a procedural blend's extension
+    /// measured on `from`: the surface as it stood before the sides of this side's direction
+    /// grew ([`Surface::extended_sides`] extends the two sides of a direction in turn). Its
+    /// net is this surface's over its own box, bit for bit, so its bound holds there; the
+    /// bound past this side grows from it ([`blend::blend_extended`]), not from the bound the
+    /// opposite side's extension proved, which already grew once. `None`: this surface.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn extended_by_distance_from(
+        &self,
+        k: &Kernel,
+        dom: &Extent2d,
+        at: &Extent2d,
+        side: BoxSide,
+        how: Continuity,
+        distance: f64,
+        from: Option<&Surface>,
+    ) -> Result<Option<Extended>> {
         if !(distance.is_finite() && distance > 0.0) {
             return Err(SolidError::invalid_input(
                 OP,
@@ -314,10 +362,14 @@ impl Surface {
             ));
         }
         if let SurfaceKind::OffsetSurface(o) = self.kind() {
-            return offset_extended(k, o, dom, at, side, how, distance);
+            return offset_extended(k, o, dom, at, side, how, distance, from);
         }
         if let SurfaceKind::ProceduralBlend(pb) = self.kind() {
-            return blend::blend_extended(k, pb, dom, at, side, distance);
+            let from = match from.map(Surface::kind) {
+                Some(SurfaceKind::ProceduralBlend(source)) => source,
+                _ => pb,
+            };
+            return blend::blend_extended(k, pb, from, dom, at, side, distance);
         }
         let analytic = AnalyticSupport::of(self).is_some();
         let form = crate::blend::fillet_section::station::as_b_spline(k, self)?.ok_or(
@@ -334,6 +386,12 @@ impl Surface {
         })?;
         let degree = if side.is_u() { net.p() } else { net.q() };
         let local = Local::of(net, side);
+        // straight rows: the mirror and Ruled are the same lines, and Ruled's form of them is
+        // not held back by growing weights
+        let how = match &local {
+            Ok(source) if how == Continuity::Tangent && source.is_straight() => Continuity::Ruled,
+            _ => how,
+        };
         let fixed = side.at(dom);
         let made = |source: &Local, product: bool, e: f64| -> Result<Option<Made>> {
             let grown = if product {
@@ -499,6 +557,30 @@ impl Surface {
     }
 }
 
+impl Surface {
+    /// `how`, for side `side` of this surface: Ruled for Tangent where the form's rows are
+    /// straight (module docs), `how` itself anywhere else. Read on the source where several
+    /// sides are extended in turn: a side extended as Ruled past the rows' reach is in the
+    /// product form, whose rows across are not each straight, though its lines are.
+    pub(super) fn continuity_at(
+        &self,
+        k: &Kernel,
+        side: BoxSide,
+        how: Continuity,
+    ) -> Result<Continuity> {
+        if how != Continuity::Tangent {
+            return Ok(how);
+        }
+        let form = crate::blend::fillet_section::station::as_b_spline(k, self)?;
+        let straight = form
+            .as_ref()
+            .and_then(|f| f.gw_nurb())
+            .and_then(|net| Local::of(net, side).ok())
+            .is_some_and(|source| source.is_straight());
+        Ok(if straight { Continuity::Ruled } else { how })
+    }
+}
+
 /// Where Natural closes a full turn on a side's edge rows ([`turn_across`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Turn {
@@ -582,7 +664,9 @@ fn turn_across(k: &Kernel, source: &Local, at: &Extent2d, side: BoxSide) -> Resu
 /// source's box (0, or the base's own for the Ruled product form), the extension's
 /// construction bound, and the length across the side measured on the base (the offset's own
 /// length across differs from it by the offset's curvature term, which this does not
-/// measure).
+/// measure). `from`, the offset as it stood before this direction's sides grew, is measured
+/// on its base, as the offset is.
+#[allow(clippy::too_many_arguments)]
 fn offset_extended(
     k: &Kernel,
     o: &OffsetSurface,
@@ -591,10 +675,15 @@ fn offset_extended(
     side: BoxSide,
     how: Continuity,
     distance: f64,
+    from: Option<&Surface>,
 ) -> Result<Option<Extended>> {
+    let from = from.map(|f| match f.kind() {
+        SurfaceKind::OffsetSurface(fo) => fo.base_surface(),
+        _ => f,
+    });
     let Some(base) = o
         .base_surface()
-        .extended_by_distance_at(k, dom, at, side, how, distance)?
+        .extended_by_distance_from(k, dom, at, side, how, distance, from)?
     else {
         return Ok(None);
     };
@@ -945,7 +1034,23 @@ fn solve(
     let mut reach: Option<f64> = None;
     let mut overshoot = 1e-6;
     for _ in 0..BRACKET_TRIES {
-        let Some((made_ask, s, b)) = try_ask(ask)? else {
+        let asked = match try_ask(ask) {
+            // the asks grew past the net's budget with every length short of d (it saturates):
+            // refused, naming the longest reached, or the longest workable below the last ask
+            Err(SolidError::ExtendRefused {
+                refusal: ExtendRefusal::NotExact,
+                distance: None,
+                ..
+            }) if past.is_none() => {
+                let named = match (reach, short) {
+                    (None, Some((e, _))) => longest_workable(e)?.map(|(_, l, _)| l),
+                    (r, _) => r,
+                };
+                return Err(not_exact(named));
+            }
+            other => other?,
+        };
+        let Some((made_ask, s, b)) = asked else {
             break;
         };
         ask = made_ask;
@@ -1108,27 +1213,40 @@ fn sub(x: H, y: H) -> H {
     lin(1.0, x, -1.0, y)
 }
 
-/// The smallest product magnitude whose fused remainder ([`exact_leg`]) is a normal number:
-/// below it the remainder may underflow to 0 and read as exact when it is not.
+/// The smallest product magnitude whose fused remainder ([`leg_rounding`]) is a normal
+/// number: below it the remainder may underflow to 0 and read as exact when it is not.
 const EXACT_PRODUCT_FLOOR: f64 = f64::MIN_POSITIVE / (f64::EPSILON * f64::EPSILON);
 
-/// Whether [`lin`]`(a, x, -1, y)`'s coordinate `fl(fl(a x) - y)` is `a x - y` exactly: the
-/// product exact (its fused remainder 0, the product past [`EXACT_PRODUCT_FLOOR`] or `a` or `x`
-/// zero) and the difference exact, by Sterbenz's lemma (`y / 2 <= a x <= 2 y`, of one sign) or
-/// a zero operand. Equal end weights give `a` 1 and a difference of exactly 0.
-fn exact_leg(a: f64, x: f64, y: f64) -> bool {
+/// A bound on how far `l`, [`lin`]`(a, x, -1, y)`'s coordinate `fl(fl(a x) - y)`, is from
+/// `a x - y`: the product's rounding `|a x - fl(a x)|`, which its fused remainder gives
+/// exactly (the product past [`EXACT_PRODUCT_FLOOR`], or `a` or `x` zero), and the
+/// difference's, none where it is exact by Sterbenz's lemma (`y / 2 <= a x <= 2 y`, of one
+/// sign) or a zero operand, else one rounding of `l`. `0` for a leg computed exactly: rows
+/// straight in that coordinate, or equal end weights (`a` 1, a difference of exactly 0).
+/// `None` where the remainder is not exact: a product not finite, or below the floor.
+fn leg_rounding(a: f64, x: f64, y: f64, l: f64) -> Option<f64> {
     let ax = a * x;
-    let product_exact = if ax == 0.0 {
-        a == 0.0 || x == 0.0
+    let product = if ax == 0.0 {
+        if a == 0.0 || x == 0.0 {
+            0.0
+        } else {
+            return None;
+        }
+    } else if ax.is_finite() && ax.abs() >= EXACT_PRODUCT_FLOOR {
+        a.mul_add(x, -ax).abs()
     } else {
-        ax.is_finite() && ax.abs() >= EXACT_PRODUCT_FLOOR && a.mul_add(x, -ax) == 0.0
+        return None;
     };
-    product_exact
-        && (ax == 0.0
-            || y == 0.0
-            || (ax.is_sign_negative() == y.is_sign_negative()
-                && ax.abs() <= 2.0 * y.abs()
-                && y.abs() <= 2.0 * ax.abs()))
+    let exact_difference = ax == 0.0
+        || y == 0.0
+        || (ax.is_sign_negative() == y.is_sign_negative()
+            && ax.abs() <= 2.0 * y.abs()
+            && y.abs() <= 2.0 * ax.abs());
+    Some(if exact_difference {
+        product
+    } else {
+        product + gamma(1) * l.abs()
+    })
 }
 
 fn dot4(x: H, y: H) -> f64 {
@@ -1498,6 +1616,13 @@ impl Local {
         Ok(2.0 * gamma(6 * inserted) + gamma(self.q + 6))
     }
 
+    /// How many net points the rows hold.
+    fn points(&self) -> usize {
+        self.rows
+            .iter()
+            .fold(0, |n, r| usize::saturating_add(n, r.len()))
+    }
+
     /// Whether every weight is positive.
     fn is_positive(&self) -> bool {
         !self.rational
@@ -1506,6 +1631,42 @@ impl Local {
                 .iter()
                 .flatten()
                 .all(|x| x[3] > 0.0 && x[3].is_finite())
+    }
+
+    /// Whether every row is straight: degree 1, and its points on one line, each leg pointing
+    /// the way of the whole row. A row of one leg always is, even one shrunk to a point; a row
+    /// that an extension already continued as Ruled is too, its new leg on the old one's line
+    /// up to rounding, which the tolerance (64 roundings of the row's largest coordinate)
+    /// takes. A row that bends, or turns back on its line, is not.
+    fn is_straight(&self) -> bool {
+        let at = |x: &H| {
+            let w = if self.rational { x[3] } else { 1.0 };
+            Vec3::new(x[0] / w, x[1] / w, x[2] / w)
+        };
+        self.p == 1
+            && self.rows.iter().all(|row| {
+                if row.len() == 2 {
+                    return true;
+                }
+                let points: Vec<Vec3> = row.iter().map(at).collect();
+                let (Some(&first), Some(&last)) = (points.first(), points.last()) else {
+                    return false;
+                };
+                let whole = last - first;
+                let size = points.iter().fold(0.0_f64, |m, x| {
+                    m.max(x.x.abs()).max(x.y.abs()).max(x.z.abs())
+                });
+                let tol = 64.0 * f64::EPSILON * size;
+                whole.length() > tol
+                    && points
+                        .iter()
+                        .zip(points.iter().skip(1))
+                        .all(|(&from, &to)| {
+                            let run = to - from;
+                            run.dot(whole) > 0.0
+                                && run.cross(whole).length() <= tol * whole.length()
+                        })
+            })
     }
 
     /// Whether Ruled has a form past the rows' reach: their end weight ratios differ past
@@ -1653,6 +1814,10 @@ impl Local {
                     operation: OP,
                     reason: "the extension needs more mirror steps than its budget",
                 });
+            }
+            // a step can double the net: one that could pass the budget is not made
+            if cur.points().saturating_sub(self.points()) > MAX_MIRROR_POINTS / 2 {
+                return Err(not_exact(None));
             }
             // Curvature mirrors at most the last Bezier span a step, so its C2 point is
             // that span's end and the extension is continuous in e; Tangent mirrors
@@ -1858,9 +2023,10 @@ impl Local {
     /// written by degree elevation over `[b, b + e]`: the points `H_n + (i e / h) (rho H_n -
     /// H_(n-1))`, all four coordinates. Its bound: the points' rounding, each coordinate's from
     /// that coordinate's terms (the weight's too, alone), and where a leg coordinate `rho
-    /// H_n - H_(n-1)` is computed exactly ([`exact_leg`]: rows straight in it, or equal end
-    /// weights, make it exactly 0), from that leg as computed: only `t`'s and the point's
-    /// roundings are left (#13714).
+    /// H_n - H_(n-1)` is computed exactly (rows straight in it, or equal end weights, make it
+    /// exactly 0), from that leg as computed: only `t`'s and the point's roundings are left
+    /// (#13714); where it is not, from the leg's own rounding ([`leg_rounding`]) carried out
+    /// to `t`, where that is smaller than its terms' (#30027).
     fn ruled(&self, e: f64) -> Result<Self> {
         let b = self.end()?;
         let h = b - self.before_end(0)?;
@@ -1884,6 +2050,31 @@ impl Local {
         } else {
             1.0
         };
+        // How far that rho is from the rows' largest ratio itself (module docs): one division's
+        // rounding, read off the fused remainder `w_(n-1) - rho w_n` (exact, a division's
+        // residual) of each row whose ratio rounds to it, the largest ratio among them; 0
+        // where those divide exactly (and on polynomial rows). Each leg coordinate is off its
+        // construction's by this times `|H_n|` besides its own rounding.
+        #[allow(clippy::float_cmp)] // the same division as rho's, not a tolerance
+        let rho_off = if self.rational {
+            ends.iter()
+                .filter(|(pn, pn1)| pn1[3] / pn[3] == rho)
+                .map(|(pn, pn1)| {
+                    // (the residual is exact only past underflow: below the floor, one
+                    // division's relative rounding instead)
+                    let off = ((-rho).mul_add(pn[3], pn1[3]) / pn[3]).abs() * (1.0 + gamma(2));
+                    let exact =
+                        pn[3].abs() >= EXACT_PRODUCT_FLOOR && pn1[3].abs() >= EXACT_PRODUCT_FLOOR;
+                    if exact && off.is_finite() {
+                        off
+                    } else {
+                        gamma(1) * rho.abs()
+                    }
+                })
+                .fold(0.0_f64, f64::max)
+        } else {
+            0.0
+        };
         let (mut err, mut err_w, mut ext) = (0.0_f64, 0.0_f64, Vec::new());
         for (pn, pn1) in ends {
             let leg = lin(rho, pn, -1.0, pn1);
@@ -1902,13 +2093,25 @@ impl Local {
             // coordinate's terms at the largest coordinate's size instead made the bound of a
             // side extended after another the grown net's size times `p e / h`, growing as
             // the distance squared (#13714)
+            // A leg coordinate whose product rounds carries that rounding, which its fused
+            // remainder gives exactly ([`leg_rounding`]), out to `t` and no more: the bound is
+            // that times `p e / h` and the rest as for an exact leg, or the terms' where they
+            // are smaller. Taking the leg's rounding at its terms' size instead held a side of
+            // a short rational arc far from the origin (a 1e-4 round at 17000, ruled 3000:
+            // `p e / h` about 4e7) to `gamma_6` of the part's size times that, a bound of
+            // 4.9e-3 against the distance's 3e-3 allowance; its own rounding (and rho's)
+            // bounds it by 5.0e-4 (#30027). The rounding of rho itself (`rho_off`) is carried
+            // out the same way, on both bounds (the terms' `gamma_6` counts the leg's, `t`'s
+            // and the point's roundings, not the division that made rho).
             let coordinate = |((pj, p1j), lj): ((&f64, &f64), &f64)| {
-                let leg_size = if exact_leg(rho, *pj, *p1j) {
-                    lj.abs()
-                } else {
-                    rho.abs() * pj.abs() + p1j.abs()
-                };
-                gamma(6) * (pj.abs() + c * pf * leg_size)
+                let terms = gamma(6) * (pj.abs() + c * pf * (rho.abs() * pj.abs() + p1j.abs()))
+                    + c * pf * rho_off * pj.abs() * (1.0 + gamma(3));
+                leg_rounding(rho, *pj, *p1j, *lj).map_or(terms, |r| {
+                    let leg = r + rho_off * pj.abs();
+                    terms.min(
+                        c * pf * leg * (1.0 + gamma(3)) + gamma(6) * (pj.abs() + c * pf * lj.abs()),
+                    )
+                })
             };
             let coordinates = || pn.iter().zip(pn1.iter()).zip(leg.iter());
             err = coordinates().fold(err, |m, x| m.max(coordinate(x)));
@@ -2086,6 +2289,9 @@ impl Local {
                 return Err(op_err());
             };
             let (g1, g2) = (v1 - b, v2 - b);
+            // the mirrored points' bound, every row's: a row's second point carries its own
+            // row's errors, not those of the rows solved before it
+            let mirrored = err;
             for (row, q) in self.rows.iter().zip(ext.iter_mut()) {
                 let mut back = row.iter().rev();
                 let (Some(&pn), Some(&pn1), Some(&pn2)) = (back.next(), back.next(), back.next())
@@ -2108,7 +2314,7 @@ impl Local {
                     .flatten()
                     .fold(0.0_f64, |m, c| m.max(c.abs()));
                 let gain = 1.0 + g2 * (2.0 * g1 / h1 * (1.0 / h1 + 1.0 / h2) + 2.0 / g1);
-                err = err.max(gain * (err + self.err) + gamma(12) * gain * m);
+                err = err.max(gain * (mirrored + self.err) + gamma(12) * gain * m);
             }
         }
         let mut out = self.joined(ext, &knots)?;
@@ -2484,8 +2690,9 @@ mod blend;
 pub mod local_iso;
 mod measure;
 mod sides;
+mod uniform;
 pub use sides::round_the_axis;
-pub use sides::{ExtendedSides, SideExtension};
+pub use sides::{AxisRun, ExtendedSides, SideExtension};
 
 #[cfg(any(test, feature = "test-support"))]
 #[allow(

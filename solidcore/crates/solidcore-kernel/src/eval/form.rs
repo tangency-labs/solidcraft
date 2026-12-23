@@ -23,9 +23,10 @@
 //! quarters as it winds, up to 511 turns ([`wound_quarters`]): it does not close on itself, and a
 //! turn more is four more form parameters.
 //!
-//! The quarter grid, its arcs and the forms of lines, circles and ellipses are `cad-geom`'s
-//! ([`cad_geom::forms`]), the one implementation the kernel interface's forms use too; this
-//! module reads the record's curves into them and builds the faces' forms on the same arcs.
+//! The quarter grid, its arcs, the angles a tolerance reaches, a face's quarter count about its
+//! axis and the forms of lines, circles and ellipses are `cad-geom`'s ([`cad_geom::forms`]), the
+//! one implementation the kernel interface's forms use too; this module reads the record's curves
+//! and surfaces into them and builds the faces' forms on the same arcs.
 
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing tests
 #![allow(clippy::type_complexity)] // knots with weighted arc points
@@ -33,6 +34,7 @@
 use super::geometry::{Curve, Frame, Surface};
 use super::vec::VecExt;
 use super::{CurveEval, EvalError, SurfaceEval};
+use crate::geom::tol::ZONE_TOL_3D;
 use crate::math::det;
 use crate::math::Vec3;
 use cad_geom::forms::{self, arcs, arcs_between, on_quarter_line, params, quarter_of, quarters};
@@ -42,6 +44,10 @@ pub use cad_geom::forms::{angle, param};
 
 /// Rounding room on an angle at a quarter's end.
 const SLACK: f64 = 1e-12;
+
+// The pole tolerance [`turn_quarters`] keeps a face's arcs clear of ([`forms::POLE`]) is the
+// check's test #15's (`SM_ZONE_TOL_3D / 10`, `SmBSplineCurve::Assert`).
+const _: () = assert!(forms::POLE == ZONE_TOL_3D / 10.0);
 
 /// Rounding room on a turn, as a fraction of it: the one [`extent`] and [`face_arcs`] already
 /// use to tell a whole turn from less.
@@ -199,46 +205,38 @@ pub fn surface(s: &Surface, domain: [[f64; 2]; 2]) -> Option<(Surface, [[f64; 2]
     surface_within(s, domain, 0.0)
 }
 
-/// The angles `tolerance` (mm) makes along a face's two directions ([`surface_within`]): on the
-/// widest circle of the face about the axis (over `v`, the height of a cylinder or cone), and on
-/// a sphere's meridian or a torus's tube.
-fn reaches(s: &Surface, v: [f64; 2], tolerance: f64) -> (f64, f64) {
-    // The angle `tolerance` makes on a circle of `radius`.
-    let reach = |radius: f64| {
-        if tolerance > 0.0 && radius > 0.0 && radius.is_finite() {
-            tolerance / radius
-        } else {
-            0.0
-        }
-    };
-    match s {
-        Surface::Cylinder { radius, .. } => (reach(radius.abs()), 0.0),
+/// A cylinder, cone, sphere or torus as `cad-geom`'s round surface on its frame (the frame
+/// aside); `None` for another surface.
+fn round(s: &Surface) -> Option<forms::Round> {
+    Some(match s {
+        Surface::Cylinder { radius, .. } => forms::Round::Cylinder { radius: *radius },
         Surface::Cone {
             radius_at_origin,
             half_angle,
             ..
-        } => {
-            let slope = det::tan(*half_angle);
-            (
-                reach(
-                    v.iter()
-                        .map(|h| (radius_at_origin + h * slope).abs())
-                        .fold(0.0, f64::max),
-                ),
-                0.0,
-            )
-        }
-        Surface::Sphere { radius, .. } => (reach(radius.abs()), reach(radius.abs())),
+        } => forms::Round::Cone {
+            radius_at_origin: *radius_at_origin,
+            half_angle: *half_angle,
+        },
+        Surface::Sphere { radius, .. } => forms::Round::Sphere { radius: *radius },
         Surface::Torus {
             major_radius,
             minor_radius,
+            tube_start,
             ..
-        } => (
-            reach(major_radius.abs() + minor_radius.abs()),
-            reach(minor_radius.abs()),
-        ),
-        _ => (0.0, 0.0),
-    }
+        } => forms::Round::Torus {
+            major_radius: *major_radius,
+            minor_radius: *minor_radius,
+            tube_start: *tube_start,
+        },
+        _ => return None,
+    })
+}
+
+/// The angles `tolerance` (mm) makes along a face's two directions ([`forms::reaches`]); none on
+/// a surface that is not round.
+fn reaches(s: &Surface, v: [f64; 2], tolerance: f64) -> (f64, f64) {
+    round(s).map_or((0.0, 0.0), |r| forms::reaches(&r, v, tolerance))
 }
 
 /// A cone face's height range `v` with the end that lies within `tolerance` (mm) of the apex put
@@ -275,30 +273,11 @@ fn on_apex(s: &Surface, [lo, hi]: [f64; 2], tolerance: f64) -> ([f64; 2], [bool;
 }
 
 /// How many quarters a cylinder, cone, sphere or torus face over `[u, v]` (its box on the label,
-/// as for [`surface_within`]) spans about the axis on its frame's quarter grid: five when the face
-/// does not start on a quarter line and more than three quarters are left to it. A face of less
-/// than one turn then has a form past one turn (a NURBS that covers part of its surface twice); a
-/// whole turn has a form of four quarters from the one it starts in, which ends short of the
-/// face's seam, so the seam's second use lies off the form. [`turned`] puts its start on a quarter
-/// line. A whole turn's start is on a quarter line only as its seam circle's is ([`conic`], no
-/// tolerance reach): its seam is a whole-turn circle on the same grid, whose form needs a fifth
-/// quarter whenever it starts off the line, however close. `None` for another surface.
-pub fn turn_quarters(s: &Surface, [u, v]: [[f64; 2]; 2], tolerance: f64) -> Option<usize> {
-    if !matches!(
-        s,
-        Surface::Cylinder { .. }
-            | Surface::Cone { .. }
-            | Surface::Sphere { .. }
-            | Surface::Torus { .. }
-    ) {
-        return None;
-    }
-    let reach = if u[1] - u[0] >= TAU * (1.0 - TURN_ROUNDING) {
-        0.0
-    } else {
-        reaches(s, v, tolerance).0
-    };
-    Some(quarters(u, reach)?.1)
+/// as for [`surface_within`]) spans about the axis on its frame's quarter grid
+/// ([`forms::turn_quarters`]): five when the face's frame is to be turned ([`turned`]) before it
+/// has a form. `None` for another surface.
+pub fn turn_quarters(s: &Surface, domain: [[f64; 2]; 2], tolerance: f64) -> Option<usize> {
+    forms::turn_quarters(&round(s)?, domain, tolerance)
 }
 
 /// A cylinder, cone, sphere or torus with its frame turned by `angle` about its own axis (its x
@@ -476,6 +455,16 @@ fn surface_on(
         let (p_knots, h) = profile_nurbs(profile, Some(along))?;
         let fp = match profile.as_ref() {
             Curve::Circle { .. } | Curve::Ellipse { .. } => curve(profile, along)?.1,
+            // profile_nurbs retains a spline's complete net and original knots. The
+            // boundary window may be lifted around a closed profile to another period;
+            // it is not the domain of that retained net. Request trims on the net's
+            // own interval, leaving the boundary loops to delimit the face on it.
+            Curve::Spline { .. } | Curve::RationalSpline { .. } => {
+                match super::label::knot_domain(&p_knots, h.len()) {
+                    super::label::Natural::Range(a, b) if a < b => [a, b],
+                    _ => return None,
+                }
+            }
             _ => along,
         };
         let (o, x, y, k) = revolution_frame(&h, *origin, *axis)?;
@@ -822,24 +811,21 @@ fn profile_nurbs(profile: &Curve, range: Option<[f64; 2]>) -> Option<(Vec<f64>, 
     }
 }
 
-/// A revolution's frame: the origin and unit axis, x the radial direction of the profile's
-/// first control point off the axis (angle zero), y = axis × x.
+/// A revolution's frame: a point of the axis and the unit axis, x the radial direction of the
+/// profile's first control point off the axis (angle zero), y = axis × x
+/// ([`forms::revolution_axes_of`]).
+///
+/// Not upstream: the frame is cad-geom's, which the app's forms of the same record use too, so
+/// the two agree. Its point is the axis point nearest the profile's first control point, not the
+/// record's origin, and x is made square to the axis a second time, so a revolution placed far
+/// from the world origin keeps its rings on its axis.
 fn revolution_frame(
     h: &[[f64; 4]],
     origin: [f64; 3],
     axis: [f64; 3],
 ) -> Option<(Vec3, Vec3, Vec3, Vec3)> {
-    let (o, k) = (v3(origin), v3(axis).normalized()?);
-    let x = h.iter().find_map(|h| {
-        let d = Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]) - o;
-        let r = d - k * d.dot(k);
-        if r.len() > 1e-12 * (1.0 + d.len()) {
-            r.normalized()
-        } else {
-            None
-        }
-    })?;
-    Some((o, x, k.cross(x), k))
+    let [o, x, y, k] = forms::revolution_axes_of(h, origin, axis)?;
+    Some((v3(o), v3(x), v3(y), v3(k)))
 }
 
 /// An edge's label and NURBS form: a circle about the axis of one of `frames` (the cylinder,
@@ -940,6 +926,29 @@ pub fn extent(
     loops: &[Vec<(&Curve, [f64; 2], bool)>],
     reach: f64,
 ) -> Result<Option<[[f64; 2]; 2]>, EvalError> {
+    extent_of(label, loops, reach, false)
+}
+
+/// [`extent`] of a face whose loops are known to run the right way round: the face is on their
+/// left in (u, v), and a loop through two poles turns past each the way that keeps it there, so a
+/// lune wider than half a turn keeps its width. [`extent`] takes the nearest way round instead,
+/// because from the face alone a wide lune and a narrow one whose loop is written the wrong way
+/// round are the same; who calls this has settled which of the two it is.
+pub fn extent_by_side(
+    label: &Surface,
+    loops: &[Vec<(&Curve, [f64; 2], bool)>],
+    reach: f64,
+) -> Result<Option<[[f64; 2]; 2]>, EvalError> {
+    extent_of(label, loops, reach, true)
+}
+
+/// [`extent`], or with `sided` [`extent_by_side`].
+fn extent_of(
+    label: &Surface,
+    loops: &[Vec<(&Curve, [f64; 2], bool)>],
+    reach: f64,
+    sided: bool,
+) -> Result<Option<[[f64; 2]; 2]>, EvalError> {
     let mut refused = None;
     // On a cylinder or cone the box depends on which loop is placed first: a hole across the
     // seam, placed before the loop that goes round the axis, pulls the box a turn to the wrong
@@ -951,7 +960,7 @@ pub fn extent(
             .map(|l| {
                 // The raw box: a circle round the axis at one height has no height but a turn's width.
                 let mut ignored = None;
-                extent_raw(label, std::slice::from_ref(l), reach, &mut ignored)
+                extent_raw(label, std::slice::from_ref(l), reach, sided, &mut ignored)
                     .map_or(0.0, |(lo, hi)| (hi[0] - lo[0]).max(0.0))
             })
             .collect();
@@ -967,27 +976,28 @@ pub fn extent(
             .iter()
             .filter_map(|i| loops.get(*i).cloned())
             .collect();
-        let out = extent_in(label, &ordered, reach, &mut refused);
+        let out = extent_in(label, &ordered, reach, sided, &mut refused);
         return match refused {
             Some(e) => Err(e),
             None => Ok(out),
         };
     }
-    let out = extent_in(label, loops, reach, &mut refused);
+    let out = extent_in(label, loops, reach, sided, &mut refused);
     match refused {
         Some(e) => Err(e),
         None => Ok(out),
     }
 }
 
-/// [`extent`]'s body: the classifier's refusal goes to `refused`.
+/// [`extent_of`]'s body: the classifier's refusal goes to `refused`.
 fn extent_in(
     label: &Surface,
     loops: &[Vec<(&Curve, [f64; 2], bool)>],
     reach: f64,
+    sided: bool,
     refused: &mut Option<EvalError>,
 ) -> Option<[[f64; 2]; 2]> {
-    let (lo, hi) = extent_raw(label, loops, reach, refused)?;
+    let (lo, hi) = extent_raw(label, loops, reach, sided, refused)?;
     (lo[0] < hi[0] && lo[1] < hi[1]).then_some([[lo[0], hi[0]], [lo[1], hi[1]]])
 }
 
@@ -997,6 +1007,7 @@ fn extent_raw(
     label: &Surface,
     loops: &[Vec<(&Curve, [f64; 2], bool)>],
     reach: f64,
+    sided: bool,
     refused: &mut Option<EvalError>,
 ) -> Option<([f64; 2], [f64; 2])> {
     let eval = SurfaceEval::new(label).ok()?;
@@ -1265,10 +1276,12 @@ fn extent_raw(
         // half a turn wide (a half sphere whose rim is a meridian circle, both its halves a lune
         // of the same width) shows no width of its own: the nearest branch past each pole is a
         // tie that rounding settles, and either half could come out. It turns the way the
-        // face's side says too.
+        // face's side says too, and so does every such loop known to run the right way round
+        // (`sided`), however wide its lune is.
         wraps |= on_pole;
         let by_side = crossings + usize::from(wraps) >= 2
-            && (half
+            && (sided
+                || half
                 || l.iter().enumerate().any(|(i, (c, t, f))| {
                     l.iter()
                         .skip(i + 1)

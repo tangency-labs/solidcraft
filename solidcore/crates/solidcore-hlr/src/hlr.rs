@@ -197,6 +197,9 @@ pub struct Prepared {
     offset: Vec3,
     lo: Vec3,
     hi: Vec3,
+    /// Every edge is used twice by the faces (a seam twice by its one face) and there is one:
+    /// the faces bound a solid, so a ray that runs inside it leaves it again through them.
+    closed: bool,
     /// What preparing found.
     pub report: PrepareReport,
 }
@@ -392,6 +395,70 @@ pub fn prepare_unless_freeform(
     prepare_until(b, opts, cancel, !opts.freeform)
 }
 
+/// Whether the face on `s` meets itself at an angle along its seam `c`: at a quarter, the
+/// middle and three quarters of the seam, the point's two (u, v) on opposite ends of the chart's
+/// domain, and the chart's normals there, which are one-sided at the domain's ends. The seam is
+/// a crease when at one of them the normals are more than 1e-4 rad apart. Anything that does
+/// not evaluate (a point not on the chart, a chart without ends there, as a plane's or a full
+/// turn's) says it is not, so the seam stays one, as it was.
+fn seam_is_a_crease(s: &S3, c: &C3) -> bool {
+    let dom = s.domain();
+    if !dom.iter().flatten().all(|x| x.is_finite()) {
+        return false;
+    }
+    let [t0, t1] = c.domain();
+    [0.25, 0.5, 0.75].iter().any(|k| {
+        let m = c.at(t0 + (t1 - t0) * k);
+        let Some(uv) = s.inverse(m, None) else {
+            return false;
+        };
+        // The other end of the domain in the direction the point is at an end of.
+        let other = (0..2).find_map(|i| {
+            let [lo, hi] = vec::at(dom, i);
+            let at = vec::at(uv, i);
+            let near = 1e-6 * (hi - lo);
+            let mut o = uv;
+            if (at - lo).abs() <= near {
+                vec::set(&mut o, i, hi);
+            } else if (hi - at).abs() <= near {
+                vec::set(&mut o, i, lo);
+            } else {
+                return None;
+            }
+            (vec::at(s.periods(), i).is_none()).then_some((i, o))
+        });
+        let Some((i, other)) = other else {
+            return false;
+        };
+        let size = 1e-6 * (1. + m.len());
+        let on = |uv: [f64; 2]| (s.point(uv) - m).len() <= size;
+        // The same other coordinate, or, where the two ends are parametrised differently, the
+        // point found from it on that end.
+        let other = if on(other) {
+            other
+        } else {
+            match s.inverse(m, Some(other)) {
+                Some(q)
+                    if (vec::at(q, i) - vec::at(other, i)).abs()
+                        <= 1e-6 * (1. + vec::at(other, i).abs()) =>
+                {
+                    q
+                }
+                _ => return false,
+            }
+        };
+        if !(on(uv) && on(other)) {
+            return false;
+        }
+        // The chart's normals at the domain's ends are one-sided differences, which tilt by
+        // about 2e-6 rad on a curved wall: a crease is an angle well past that, 1e-4 rad
+        // (0.006°), which no drawing would show as a corner anyway.
+        s.normal(uv)
+            .zip(s.normal(other))
+            .is_some_and(|(a, b)| a.cross(b).len() >= 1e-4 || a.dot(b) < 0.)
+    })
+}
+
 /// [`prepare_cancellable`], or `None` before the trims when `stop_at_freeform` and a face is
 /// freeform.
 fn prepare_until(
@@ -533,7 +600,18 @@ fn prepare_until(
         distinct.sort_unstable();
         distinct.dedup();
         let kind = if list.len() >= 2 && distinct.len() == 1 {
-            EdgeKind::Seam
+            // A face's own seam is a crease where the face's two sides meet at an angle there:
+            // a closed spline wall whose profile starts at a corner (#31051). It is drawn as
+            // the same corner between two faces would be.
+            let creased = distinct
+                .first()
+                .and_then(|f| surfaces.get(*f))
+                .is_some_and(|(s, _): &(S3, Analytic)| seam_is_a_crease(s, &c));
+            if creased {
+                EdgeKind::Sharp
+            } else {
+                EdgeKind::Seam
+            }
         } else if let [f1, f2] = distinct.as_slice() {
             let [t0, t1] = c.domain();
             let normals_parallel = [0.25, 0.5, 0.75].iter().all(|k| {
@@ -634,6 +712,7 @@ fn prepare_until(
     if stop_at_freeform && !report.freeform_faces.is_empty() {
         return Ok(None);
     }
+    let closed = !users.is_empty() && users.iter().all(|u| u.len() == 2);
     let shapes = surfaces.into_iter().zip(groups);
     for (fi, (f, ((surface, analytic), group))) in b.faces.iter().zip(shapes).enumerate() {
         if cancel() {
@@ -691,6 +770,7 @@ fn prepare_until(
         offset,
         lo,
         hi,
+        closed,
         report,
     }))
 }
@@ -1213,8 +1293,60 @@ pub fn hidden_lines_on(
     cancel: &(dyn Fn() -> bool + Sync),
     workers: &dyn Workers,
 ) -> Result<Drawing, HlrError> {
+    hidden_lines_of_on(defs, scene, &[], view, opts, cancel, workers)
+}
+
+/// [`hidden_lines_on`] drawing the lines of only the placements `lines_of` marks (one flag per
+/// placement of `scene`; empty marks every one). The others are in the scene to hide what lies
+/// behind them: their lines come back with no pieces, or are left out (those of a placement whose
+/// screen box is apart from every wanted one's). The lines drawn are the same as in the whole
+/// drawing, in the same order: each is cut where any curve of the scene crosses it, classified by
+/// rays against every face, and covered by any coincident line. What is left out is the work only
+/// the other lines needed: tracing and sampling their curves whose screen boxes meet no wanted
+/// placement's (silhouettes per face), their crossings with each other, their classification (but
+/// for curves near enough to a drawn one to cover it), and their coverage.
+///
+/// # Errors
+/// As [`hidden_lines`], and a `lines_of` that is neither empty nor one flag per placement.
+pub fn hidden_lines_of_on(
+    defs: &[Prepared],
+    scene: &[Placement],
+    lines_of: &[bool],
+    view: &View,
+    opts: &Options,
+    cancel: &(dyn Fn() -> bool + Sync),
+    workers: &dyn Workers,
+) -> Result<Drawing, HlrError> {
+    lines_of_within(
+        defs,
+        scene,
+        lines_of,
+        view,
+        opts,
+        cancel,
+        workers,
+        NEEDED_WORK,
+    )
+}
+
+/// [`hidden_lines_of_on`] with at most `needed_work` cells walked and chord pairs tested to
+/// choose the curves the drawing needs ([`needed_tracks`]).
+#[allow(clippy::too_many_arguments)]
+fn lines_of_within(
+    defs: &[Prepared],
+    scene: &[Placement],
+    lines_of: &[bool],
+    view: &View,
+    opts: &Options,
+    cancel: &(dyn Fn() -> bool + Sync),
+    workers: &dyn Workers,
+    needed_work: usize,
+) -> Result<Drawing, HlrError> {
     if scene.len() > MAX_ITEMS {
         return Err(HlrError::Budget("placement"));
+    }
+    if !lines_of.is_empty() && lines_of.len() != scene.len() {
+        return Err(HlrError::Invalid("lines wanted (one flag per placement)"));
     }
     // Work in a frame centred on the scene: coordinates stay small, so rounding does not grow
     // with the distance from the origin (W05a finding 7). Results are shifted back at the end.
@@ -1231,6 +1363,19 @@ pub fn hidden_lines_on(
     let shift = view.screen(origin);
     let ctx = context(defs, scene, view, opts, cancel, workers)?;
     let scale = ctx.scale;
+    // A placement whose lines are not wanted and whose screen box is apart from every wanted
+    // one's can neither cut, hide on screen nor cover a wanted line: its curves are not traced.
+    // Its faces still hide what is behind them (rays test every placement).
+    let wanted_boxes = WantedBoxes::new(lines_of, &ctx);
+    let wanted_at = |i: usize| lines_of.get(i) != Some(&false);
+    let apart: Vec<bool> = ctx
+        .boxes
+        .iter()
+        .enumerate()
+        .map(|(i, (lo, hi, _))| {
+            !wanted_at(i) && wanted_boxes.as_ref().is_some_and(|w| !w.meet(*lo, *hi))
+        })
+        .collect();
     let mut stats = Stats::default();
     let mut unsupported = Vec::new();
     let clock = Clock::start();
@@ -1257,39 +1402,79 @@ pub fn hidden_lines_on(
     // it stands: placements that share both (repeated parts turned alike) share one tracing.
     let key = |p: &Placement| {
         let dl = p.local_dir(view.d);
-        (p.body, dl.x.to_bits(), dl.y.to_bits(), dl.z.to_bits())
+        let bits = |x: f64| if x == 0.0 { 0 } else { x.to_bits() };
+        (p.body, bits(dl.x), bits(dl.y), bits(dl.z))
     };
-    let mut uses: std::collections::BTreeMap<(usize, u64, u64, u64), usize> =
+    // Per tracing, how many placements share it and the faces whose silhouettes are needed: all
+    // of them (`None`) when one of its placements' lines are wanted, else those whose screen box
+    // meets a wanted placement's under one of its placements.
+    type Uses = (usize, Option<Vec<bool>>);
+    let mut uses: std::collections::BTreeMap<(usize, u64, u64, u64), Uses> =
         std::collections::BTreeMap::new();
-    for p in scene {
-        *uses.entry(key(p)).or_insert(0) += 1;
+    for (pi, p) in scene.iter().enumerate() {
+        if apart.get(pi) == Some(&true) {
+            continue;
+        }
+        let entry = uses.entry(key(p)).or_insert_with(|| (0, Some(Vec::new())));
+        entry.0 += 1;
+        match (&wanted_boxes, &mut entry.1, defs.get(p.body)) {
+            (Some(boxes), Some(faces), Some(def)) if !wanted_at(pi) => {
+                faces.resize(def.faces.len(), false);
+                for (slot, f) in faces.iter_mut().zip(&def.faces) {
+                    if !*slot {
+                        let (lo, hi) = WantedBoxes::screen(f.lo, f.hi, p, view);
+                        *slot = boxes.meet(lo, hi);
+                    }
+                }
+            }
+            (_, faces, _) => *faces = None,
+        }
     }
     let uses: Vec<_> = uses.into_iter().collect();
     // The curves each tracing adds, once per placement sharing it, are counted as they are
     // found, so the budget holds while the workers trace.
     let curves = AtomicUsize::new(edge_tracks);
-    let parallel_sets = uses.len() < 2;
-    let traced = ctx.map(&uses, 1, |&((body, x, y, z), placements)| {
-        let Some(def) = defs.get(body) else {
+    // Each tracing's sets of curved faces, then every set of every tracing traced on its own
+    // worker: one body with hundreds of curved faces no longer traces them all on one thread while
+    // the others wait. The curves come back in the order of the tracings and their sets, as before.
+    let sets_of = ctx.map(&uses, 16, |((body, ..), (_, faces))| {
+        defs.get(*body)
+            .map(|def| silhouette_sets(def, faces.as_deref(), opts, &ctx))
+            .transpose()
+    })?;
+    let items: Vec<(usize, &(usize, Vec<usize>))> = sets_of
+        .iter()
+        .enumerate()
+        .flat_map(|(u, sets)| sets.iter().flatten().map(move |set| (u, set)))
+        .collect();
+    let curves_of = ctx.map(&items, 1, |&(u, set)| {
+        let Some(((body, x, y, z), (placements, _))) = uses.get(u) else {
             return Ok(None);
         };
-        let sets = body_silhouettes(
-            def,
-            Vec3::new(f64::from_bits(x), f64::from_bits(y), f64::from_bits(z)),
-            opts,
-            &ctx,
-            parallel_sets,
-        )?;
-        let n = sets
+        let Some(def) = defs.get(*body) else {
+            return Ok(None);
+        };
+        let dl = Vec3::new(f64::from_bits(*x), f64::from_bits(*y), f64::from_bits(*z));
+        let traced = trace_silhouette_set(def, dl, set, &ctx)?;
+        let n = traced
             .iter()
             .flat_map(|(_, _, _, sils)| sils)
             .fold(0usize, |n, s| n.saturating_add(s.ranges.len()))
-            .saturating_mul(placements);
+            .saturating_mul(*placements);
         if curves.fetch_add(n, Ordering::Relaxed).saturating_add(n) > opts.max_tracks {
             return Err(HlrError::Budget("curve"));
         }
-        Ok(Some(sets))
+        Ok(traced)
     })?;
+    let mut traced: Vec<Option<Vec<(usize, f64, f64, Vec<silhouette::Sil>)>>> = sets_of
+        .iter()
+        .map(|sets| sets.as_ref().map(|_| Vec::new()))
+        .collect();
+    for ((u, _), found) in items.iter().zip(curves_of) {
+        if let (Some(Some(list)), Some(found)) = (traced.get_mut(*u), found) {
+            list.push(found);
+        }
+    }
     let traced: std::collections::BTreeMap<_, _> =
         uses.into_iter().map(|(k, _)| k).zip(traced).collect();
     let mut tracks: Vec<Track> = Vec::new();
@@ -1310,7 +1495,13 @@ pub fn hidden_lines_on(
                 .abs()
                 .max(def.offset.y.abs())
                 .max(def.offset.z.abs());
-        for (ei, e) in def.edges.iter().enumerate().filter(|(_, e)| drawable(e)) {
+        let traced_here = !apart.get(pi).copied().unwrap_or(false);
+        for (ei, e) in def
+            .edges
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| traced_here && drawable(e))
+        {
             let domain = e.curve.domain();
             let ranges = e
                 .ranges
@@ -1370,7 +1561,8 @@ pub fn hidden_lines_on(
                 });
             }
         }
-        for (fi, size, bound, sils) in traced.get(&key(p)).into_iter().flatten().flatten() {
+        let traced_sets = traced.get(&key(p)).filter(|_| traced_here);
+        for (fi, size, bound, sils) in traced_sets.into_iter().flatten().flatten() {
             let Some(f) = def.faces.get(*fi) else {
                 continue;
             };
@@ -1407,28 +1599,78 @@ pub fn hidden_lines_on(
     }
     stats.tracks = tracks.len();
     // 2. Screen samples.
-    let sampled = ctx.map(&tracks, 16, |t| screen_samples(t, &ctx))?;
+    // An unwanted curve whose own screen box meets no wanted placement's is left unsampled: with
+    // no chords it crosses, covers and is classified against nothing.
+    let sampled = ctx.map(&tracks, 16, |t| {
+        if let Some(boxes) = &wanted_boxes {
+            if !wanted_at(t.placement) {
+                if let Some(p) = scene.get(t.placement) {
+                    let (lo, hi) = screen_box(t.c3(), t.range, p, view);
+                    if !boxes.meet(lo, hi) {
+                        return Ok((Vec::new(), Vec::new()));
+                    }
+                }
+            }
+        }
+        screen_samples(t, &ctx)
+    })?;
     for (t, (samples, sags)) in tracks.iter_mut().zip(sampled) {
         t.samples = samples;
         t.sags = sags;
     }
+    // The tracks whose pieces the drawing needs: those of the lines wanted, and the others near
+    // enough to one of them on screen to cover it.
+    let wanted: Vec<bool> = tracks
+        .iter()
+        .map(|t| lines_of.get(t.placement) != Some(&false))
+        .collect();
+    let needed = needed_tracks(&tracks, &wanted, &ctx, needed_work)?;
     stats.phase_ms[0] = clock.lap();
-    // 3. Crossings between projected curves (and each curve with itself).
-    (stats.crossings, stats.crossing_tests) = crossings(&mut tracks, &ctx)?;
+    // 3. Crossings between projected curves (and each curve with itself), but for those
+    // between two curves whose pieces nothing needs.
+    (stats.crossings, stats.crossing_tests) = crossings(&mut tracks, &ctx, &needed)?;
+    // A silhouette ends on an edge of its own faces where the face turns from facing the eye to
+    // facing away (a cylinder's side line on its rim): the edge's visibility can change there
+    // with no crossing to cut it at, so it is cut at the silhouette's end (#2455).
+    contact_splits(&mut tracks, &ctx, &needed);
     // Faces left out (freeform or with an unsupported trim) draw no silhouettes to cut at, so
     // the curves are cut where they cross each such face's screen box instead, and below a
     // piece inside a box and behind its nearest point is uncertain: it may be hidden.
     let shadows = ShadowIndex::new(shadow_boxes(defs, scene, view, &unsupported))?;
     if !shadows.list.is_empty() {
         let checks = AtomicUsize::new(0);
-        let cuts = ctx.map(&tracks, 16, |t| shadow_cuts(t, &ctx, &shadows, &checks))?;
+        let indexed: Vec<(usize, &Track)> = tracks.iter().enumerate().collect();
+        let cuts = ctx.map(&indexed, 16, |&(ti, t)| {
+            if needed.get(ti) == Some(&false) {
+                return Ok(Vec::new());
+            }
+            shadow_cuts(t, &ctx, &shadows, &checks)
+        })?;
         for (t, c) in tracks.iter_mut().zip(cuts) {
             t.splits.extend(c);
         }
     }
     stats.phase_ms[1] = clock.lap();
+    // An arc seen edge-on turns back on screen where it passes from its near half to its far
+    // half: cut it there, so each half is classified on its own (#19078).
+    for (t, _) in tracks
+        .iter_mut()
+        .zip(&needed)
+        .filter(|(_, needed)| **needed)
+    {
+        if let Some(p) = scene.get(t.placement) {
+            let folds = fold_cuts(t.c3(), t.range, p, view);
+            t.splits.extend(folds);
+        }
+    }
     // 4. Classify pieces between splits.
-    let classified = ctx.map(&tracks, 16, |t| classify_track(t, &ctx, &shadows))?;
+    let indexed: Vec<(usize, &Track)> = tracks.iter().enumerate().collect();
+    let classified = ctx.map(&indexed, 16, |&(ti, t)| {
+        if needed.get(ti) == Some(&false) {
+            return Ok(Vec::new());
+        }
+        classify_track(t, &ctx, &shadows)
+    })?;
     let mut lines = Vec::new();
     for (t, pieces) in tracks.iter().zip(classified) {
         stats.pieces += pieces.len();
@@ -1447,11 +1689,16 @@ pub fn hidden_lines_on(
     // in a coincident line is not seen.
     cover(
         &mut lines,
+        &wanted,
         1e-7 + 1e-9 * scale,
         (1e-4 * scale).clamp(0.005, 0.5),
         &ctx,
     )?;
     stats.phase_ms[3] = clock.lap();
+    // The pieces of lines not wanted were classified only to cover wanted ones.
+    for (l, _) in lines.iter_mut().zip(&wanted).filter(|(_, w)| !**w) {
+        l.pieces.clear();
+    }
     for p in lines.iter().flat_map(|l| l.pieces.iter()) {
         stats.covered_pieces += usize::from(p.covered);
         stats.uncertain_uncovered +=
@@ -1472,6 +1719,10 @@ pub fn hidden_lines_on(
             piece.geometry = geometry.into_iter().map(|g| shift_seg(g, shift)).collect();
             piece.accuracy = accuracy;
             piece.points = piece.points.iter().map(|q| shifted(*q)).collect();
+        }
+        // An exact circle or ellipse seen edge-on: one line on paper, drawn once (#19078).
+        if t.acc == CurveAccuracy::Analytic && !matches!(t.c3(), C3::Line { .. }) {
+            join_edge_on(l, 1e-7 + 1e-9 * scale);
         }
     }
     Ok(Drawing {
@@ -1568,7 +1819,7 @@ pub fn silhouettes_on(
     let Some(placed) = local.first() else {
         return Ok(Vec::new());
     };
-    let sets = body_silhouettes(def, placed.local_dir(view.d), opts, &ctx, true)?;
+    let sets = body_silhouettes(def, placed.local_dir(view.d), None, opts, &ctx, true)?;
     let mut tracks = Vec::new();
     for (face, _, bound, sils) in &sets {
         for s in sils {
@@ -1671,10 +1922,36 @@ pub fn silhouettes_on(
 fn body_silhouettes(
     def: &Prepared,
     dl: Vec3,
+    needed: Option<&[bool]>,
     opts: &Options,
     ctx: &Ctx,
     parallel: bool,
 ) -> Result<Vec<(usize, f64, f64, Vec<silhouette::Sil>)>, HlrError> {
+    let sets = silhouette_sets(def, needed, opts, ctx)?;
+    let trace_set = |set: &(usize, Vec<usize>)| trace_silhouette_set(def, dl, set, ctx);
+    let traced = if parallel {
+        ctx.map(&sets, 4, trace_set)?
+    } else {
+        sets.iter()
+            .map(|s| {
+                if ctx.cancelled() {
+                    return Err(HlrError::Cancelled);
+                }
+                trace_set(s)
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    Ok(traced.into_iter().flatten().collect())
+}
+
+/// A body's supported curved faces in sets on one surface, keyed by the set's first face, the
+/// sets with a face `needed` only (all when `None`): what [`body_silhouettes`] traces.
+fn silhouette_sets(
+    def: &Prepared,
+    needed: Option<&[bool]>,
+    opts: &Options,
+    ctx: &Ctx,
+) -> Result<Vec<(usize, Vec<usize>)>, HlrError> {
     let supported: Vec<bool> = def
         .faces
         .iter()
@@ -1709,66 +1986,70 @@ fn body_silhouettes(
             .or_default()
             .push(fi);
     }
-    let sets: Vec<(usize, Vec<usize>)> = sets.into_iter().collect();
-    let trace_set = |(fi, members): &(usize, Vec<usize>)| -> Result<Option<(usize, f64, f64, Vec<silhouette::Sil>)>, HlrError> {
-        let Some(f) = def.faces.get(*fi) else {
-            return Ok(None);
-        };
-        let parts: Vec<(&S3, &Trim)> = members
-            .iter()
-            .filter_map(|j| def.faces.get(*j))
-            .map(|m| (&m.surface, &m.trim))
-            .collect();
-        let size = members
-            .iter()
-            .filter_map(|j| def.faces.get(*j))
-            .map(|m| (m.hi - m.lo).len())
-            .fold(0., f64::max);
-        let bound = members
-            .iter()
-            .filter_map(|j| def.faces.get(*j))
-            .map(|m| m.bound)
-            .fold(0., f64::max);
-        let mut sils = Vec::new();
-        // Once cancellation is seen the tracing stops and its partial curves are dropped, even
-        // if the callback would answer false later.
-        let stopped = std::cell::Cell::new(false);
-        let stop = || {
-            if !stopped.get() && ctx.cancelled() {
-                stopped.set(true);
-            }
-            stopped.get()
-        };
-        silhouette::silhouettes(&parts, f.analytic, dl, &mut sils, &stop);
-        if !def.silhouette_clips.is_empty() {
-            for sil in &mut sils {
-                if let C3::Line { a, b } = sil.curve {
-                    let mut ranges = std::mem::take(&mut sil.ranges);
-                    for clip in &def.silhouette_clips {
-                        ranges = clip.remaining(a, b, ranges);
-                    }
-                    sil.ranges = ranges;
+    // A set is traced whole when any of its faces is `needed` (all are when that is `None`), so
+    // its curves are the same.
+    let sets: Vec<(usize, Vec<usize>)> = sets
+        .into_iter()
+        .filter(|(_, members)| {
+            needed.is_none_or(|n| members.iter().any(|j| n.get(*j) == Some(&true)))
+        })
+        .collect();
+    Ok(sets)
+}
+
+/// The silhouettes of one set of [`silhouette_sets`] seen along `dl`: the set's first face, its
+/// largest face's size, its largest bound and the traced curves (`None` for a face index the
+/// body lacks).
+fn trace_silhouette_set(
+    def: &Prepared,
+    dl: Vec3,
+    (fi, members): &(usize, Vec<usize>),
+    ctx: &Ctx,
+) -> Result<Option<(usize, f64, f64, Vec<silhouette::Sil>)>, HlrError> {
+    let Some(f) = def.faces.get(*fi) else {
+        return Ok(None);
+    };
+    let parts: Vec<(&S3, &Trim)> = members
+        .iter()
+        .filter_map(|j| def.faces.get(*j))
+        .map(|m| (&m.surface, &m.trim))
+        .collect();
+    let size = members
+        .iter()
+        .filter_map(|j| def.faces.get(*j))
+        .map(|m| (m.hi - m.lo).len())
+        .fold(0., f64::max);
+    let bound = members
+        .iter()
+        .filter_map(|j| def.faces.get(*j))
+        .map(|m| m.bound)
+        .fold(0., f64::max);
+    let mut sils = Vec::new();
+    // Once cancellation is seen the tracing stops and its partial curves are dropped, even
+    // if the callback would answer false later.
+    let stopped = std::cell::Cell::new(false);
+    let stop = || {
+        if !stopped.get() && ctx.cancelled() {
+            stopped.set(true);
+        }
+        stopped.get()
+    };
+    silhouette::silhouettes(&parts, f.analytic, dl, &mut sils, &stop);
+    if !def.silhouette_clips.is_empty() {
+        for sil in &mut sils {
+            if let C3::Line { a, b } = sil.curve {
+                let mut ranges = std::mem::take(&mut sil.ranges);
+                for clip in &def.silhouette_clips {
+                    ranges = clip.remaining(a, b, ranges);
                 }
+                sil.ranges = ranges;
             }
         }
-        if stopped.get() {
-            return Err(HlrError::Cancelled);
-        }
-        Ok(Some((*fi, size, bound, sils)))
-    };
-    let traced = if parallel {
-        ctx.map(&sets, 4, trace_set)?
-    } else {
-        sets.iter()
-            .map(|s| {
-                if ctx.cancelled() {
-                    return Err(HlrError::Cancelled);
-                }
-                trace_set(s)
-            })
-            .collect::<Result<Vec<_>, _>>()?
-    };
-    Ok(traced.into_iter().flatten().collect())
+    }
+    if stopped.get() {
+        return Err(HlrError::Cancelled);
+    }
+    Ok(Some((*fi, size, bound, sils)))
 }
 
 /// A track's screen samples and, per chord between them, the distance of the exact projected
@@ -2098,6 +2379,40 @@ fn classify_track(t: &Track, ctx: &Ctx, shadows: &ShadowIndex) -> Result<Vec<Pie
             .fold(0., f64::max);
     }
     Ok(pieces)
+}
+
+/// Where an arc seen edge-on turns back on screen, inside `range`: at base + k pi, where its
+/// screen image `centre + U cos t + V sin t` along its line is furthest from the centre. None for
+/// anything else. The rotation alone: a far translation would round the directions.
+fn fold_cuts(c: &C3, range: [f64; 2], p: &Placement, view: &View) -> Vec<f64> {
+    let C3::Arc { x, y, r, .. } = c else {
+        return Vec::new();
+    };
+    let [rx, ry, rz] = p.rotation;
+    let lin = |w: Vec3| view.screen(rx * w.x + ry * w.y + rz * w.z);
+    let (u, v) = (lin(*x * r[0]), lin(*y * r[1]));
+    let long = if det::hypot(u[0], u[1]) >= det::hypot(v[0], v[1]) {
+        u
+    } else {
+        v
+    };
+    let len = det::hypot(long[0], long[1]);
+    let cross = (u[0] * v[1] - u[1] * v[0]).abs();
+    if !(len > 0. && cross <= 1e-12 * len * len) {
+        return Vec::new();
+    }
+    let along = |w: [f64; 2]| (w[0] * long[0] + w[1] * long[1]) / len;
+    let base = det::atan2(along(v), along(u));
+    let pi = std::f64::consts::PI;
+    let (lo, hi) = (range[0].min(range[1]), range[0].max(range[1]));
+    if !(lo.is_finite() && hi.is_finite()) || hi - lo > 4. * pi {
+        return Vec::new();
+    }
+    let first = ((lo - base) / pi).ceil();
+    (0..6)
+        .map(|k| base + (first + f64::from(k)) * pi)
+        .filter(|t| *t > lo && *t < hi)
+        .collect()
 }
 
 /// Cuts the hidden pieces of an arc seen edge-on where it turns back on screen and where the
@@ -2615,6 +2930,127 @@ fn widened(accuracy: CurveAccuracy, bound: f64) -> CurveAccuracy {
     }
 }
 
+/// A circle or ellipse seen edge-on is one straight line on paper, but its pieces come out of
+/// [`classify_track`] and [`cover`] as they lie along the curve: one each side of its seam, and
+/// the far half's pieces lying over the near half's (#19078). On paper a point of that line is the
+/// image of two points of the curve, and it is drawn as the more visible of them. So the line's
+/// uncovered pieces are laid on it as intervals, joined per visibility (Visible over Uncertain over
+/// Hidden, each less the ones above it), and drawn as one piece per run. Covered pieces stay as
+/// they are; a line that is not one straight line of uncovered segments is left alone.
+fn join_edge_on(line: &mut Line, tol: f64) {
+    type Span<'a> = (f64, f64, &'a Piece);
+    // Each visibility's union, runs closer than `tol` joined, each run with the piece that lies
+    // most along it (whose other fields it keeps).
+    fn union<'a>(mut list: Vec<Span<'a>>, tol: f64) -> Vec<Span<'a>> {
+        list.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let mut out: Vec<(f64, f64, &'a Piece, f64)> = Vec::new();
+        for (lo, hi, piece) in list {
+            match out.last_mut() {
+                Some(run) if lo <= run.1 + tol => {
+                    if hi - lo > run.3 {
+                        run.2 = piece;
+                        run.3 = hi - lo;
+                    }
+                    run.1 = run.1.max(hi);
+                }
+                _ => out.push((lo, hi, piece, hi - lo)),
+            }
+        }
+        out.into_iter()
+            .map(|(lo, hi, piece, _)| (lo, hi, piece))
+            .collect()
+    }
+    // `runs` less every run of `above`, parts no longer than `tol` dropped.
+    fn less<'a>(runs: Vec<Span<'a>>, above: &[Span<'_>], tol: f64) -> Vec<Span<'a>> {
+        let mut out = Vec::new();
+        for (lo, hi, piece) in runs {
+            let mut rest = vec![(lo, hi)];
+            for &(alo, ahi, _) in above {
+                rest = rest
+                    .into_iter()
+                    .flat_map(|(l, h)| {
+                        if ahi <= l || alo >= h {
+                            vec![(l, h)]
+                        } else {
+                            vec![(l, alo.max(l)), (ahi.min(h), h)]
+                        }
+                    })
+                    .filter(|(l, h)| h - l > tol)
+                    .collect();
+            }
+            out.extend(rest.into_iter().map(|(l, h)| (l, h, piece)));
+        }
+        out
+    }
+    let segment = |piece: &Piece| match piece.geometry.as_slice() {
+        [Seg2::Line { a, b }] => Some((*a, *b)),
+        _ => None,
+    };
+    // The uncovered pieces with their segments; any other shape leaves the line as it is.
+    let mut open: Vec<(&Piece, Vec2, Vec2)> = Vec::new();
+    for piece in line.pieces.iter().filter(|p| !p.covered) {
+        let Some((a, b)) = segment(piece) else {
+            return;
+        };
+        open.push((piece, a, b));
+    }
+    if open.len() < 2 {
+        return;
+    }
+    // The line they lie on: through the longest segment.
+    let len = |a: Vec2, b: Vec2| det::hypot(b.x - a.x, b.y - a.y);
+    let Some(&(_, a, b)) = open
+        .iter()
+        .max_by(|x, y| len(x.1, x.2).total_cmp(&len(y.1, y.2)))
+    else {
+        return;
+    };
+    let length = len(a, b);
+    if !(length > tol) {
+        return;
+    }
+    let dir = Vec2::new((b.x - a.x) / length, (b.y - a.y) / length);
+    let along = |q: Vec2| (q.x - a.x) * dir.x + (q.y - a.y) * dir.y;
+    let off = |q: Vec2| ((q.x - a.x) * dir.y - (q.y - a.y) * dir.x).abs();
+    let (mut visible, mut uncertain, mut hidden) = (Vec::new(), Vec::new(), Vec::new());
+    for &(piece, p, q) in &open {
+        if off(p) > tol || off(q) > tol {
+            return;
+        }
+        let (s0, s1) = (along(p), along(q));
+        let span = (s0.min(s1), s0.max(s1), piece);
+        match piece.visibility {
+            Visibility::Visible => visible.push(span),
+            Visibility::Uncertain => uncertain.push(span),
+            Visibility::Hidden => hidden.push(span),
+        }
+    }
+    let visible = union(visible, tol);
+    let uncertain = less(union(uncertain, tol), &visible, tol);
+    let mut above = visible.clone();
+    above.extend(uncertain.iter().copied());
+    let hidden = less(union(hidden, tol), &above, tol);
+    let at = |s: f64| Vec2::new(a.x + dir.x * s, a.y + dir.y * s);
+    let mut pieces: Vec<Piece> = line.pieces.iter().filter(|p| p.covered).cloned().collect();
+    pieces.extend(
+        visible
+            .into_iter()
+            .chain(uncertain)
+            .chain(hidden)
+            .map(|(lo, hi, piece)| {
+                let (p, q) = (at(lo), at(hi));
+                Piece {
+                    geometry: vec![Seg2::Line { a: p, b: q }],
+                    points: vec![[p.x, p.y], [q.x, q.y]],
+                    sag: 0.,
+                    ..piece.clone()
+                }
+            }),
+    );
+    pieces.sort_by(|x, y| x.t[0].total_cmp(&y.t[0]));
+    line.pieces = pieces;
+}
+
 /// A piece's screen geometry: a line for a straight source, exact conic arcs for a circle or
 /// ellipse (an orthographic projection is affine, so it maps them to ellipses exactly), chords
 /// between its exact points otherwise.
@@ -2801,27 +3237,50 @@ fn piece_geometry(
 /// A cell of the crossing grid holding more chords than this finds its pairs through a finer
 /// grid of its own ([`crossings`]): below it, testing every pair costs less than the grid.
 const CROWDED: usize = 32;
+/// The groups crossings are gathered in by pair, each on its own worker ([`crossings`]).
+const PAIR_GROUPS: usize = 64;
+/// A crossing of two tracks: the first track, its chord and the fraction along it, then the
+/// second track's.
+type Crossing = (usize, usize, f64, usize, usize, f64);
 /// The entries a crowded cell's finer grid holds at most, for each chord on it.
 const CROWD_ENTRIES: usize = 16;
 
-/// Finds where projected tracks cross or touch and records the split parameters on both.
+/// Finds where projected tracks cross or touch and records the split parameters on both, but
+/// for pairs of two tracks `needed` leaves out ([`crossings_past_of`]; empty needs every track).
 /// Says how many crossings it found, and how many pairs of chords it tested for one.
-fn crossings(tracks: &mut [Track], ctx: &Ctx) -> Result<(usize, usize), HlrError> {
-    crossings_past(tracks, ctx, CROWDED, true)
+fn crossings(tracks: &mut [Track], ctx: &Ctx, needed: &[bool]) -> Result<(usize, usize), HlrError> {
+    crossings_past_of(tracks, ctx, CROWDED, true, needed)
 }
 
 /// [`crossings`], a cell holding more than `crowded` chords finding its pairs through a finer
 /// grid of its own, and with `together` no chord tested against a chord of another curve that
 /// lies on its own from end to end: the same splits whatever the two are, but for those at a
 /// curve's own ends, which the tests check against testing every pair of every cell.
+#[cfg(test)]
 fn crossings_past(
     tracks: &mut [Track],
     ctx: &Ctx,
     crowded: usize,
     together: bool,
 ) -> Result<(usize, usize), HlrError> {
+    crossings_past_of(tracks, ctx, crowded, together, &[])
+}
+
+/// [`crossings_past`] with no chord of a track `needed` leaves out (`false`) tested against
+/// another such chord: their crossings would cut only pieces nothing reads. A pair with a needed
+/// track is tested as before, so a needed track gets the same splits. An empty `needed` needs
+/// every track.
+fn crossings_past_of(
+    tracks: &mut [Track],
+    ctx: &Ctx,
+    crowded: usize,
+    together: bool,
+    needed: &[bool],
+) -> Result<(usize, usize), HlrError> {
     struct Seg {
         track: usize,
+        /// Whether the track's crossings are needed (see [`crossings_past_of`]).
+        needed: bool,
         i: usize,
         a: [f64; 2],
         b: [f64; 2],
@@ -2926,6 +3385,7 @@ fn crossings_past(
             hi = [hi[0].max(shi[0]), hi[1].max(shi[1])];
             segs.push(Seg {
                 track: ti,
+                needed: needed.get(ti) != Some(&false),
                 i,
                 a: a.1,
                 b: b.1,
@@ -3382,7 +3842,7 @@ fn crossings_past(
                 if s.cells[0].max(t.cells[0]) != x || s.cells[1].max(t.cells[1]) != y {
                     return Ok(());
                 }
-                if s.track == t.track && s.i.abs_diff(t.i) <= 1 {
+                if (s.track == t.track && s.i.abs_diff(t.i) <= 1) || !(s.needed || t.needed) {
                     return Ok(());
                 }
                 tests += 1;
@@ -3559,65 +4019,106 @@ fn crossings_past(
     let tests = found
         .iter()
         .fold(0usize, |n, (_, tests)| n.saturating_add(*tests));
-    let found: Vec<(usize, usize, f64, usize, usize, f64)> =
-        found.into_iter().flat_map(|(found, _)| found).collect();
+    let rows_found: Vec<Vec<Crossing>> = found.into_iter().map(|(found, _)| found).collect();
     // Curves that nearly coincide in projection (two fitted copies of one intersection, say)
     // cross each other again and again within their tolerance; visibility changes only where
     // the coincidence starts or ends, so such a pair keeps only its outermost crossings.
-    let mut by_pair: std::collections::BTreeMap<
-        (usize, usize),
-        Vec<(usize, usize, f64, usize, usize, f64)>,
-    > = std::collections::BTreeMap::new();
-    for c in found {
-        by_pair
-            .entry((c.0.min(c.3), c.0.max(c.3)))
-            .or_default()
-            .push(c);
-    }
-    let mut found = Vec::new();
-    for (_, mut list) in by_pair {
-        if list.len() > 8 {
-            list.sort_by(|a, b| (a.1 as f64 + a.2).total_cmp(&(b.1 as f64 + b.2)));
-            // Collapse only when the curves stay within their sag of each other between every
-            // pair of consecutive crossings (one curve seen twice); a curve that weaves across
-            // another keeps all its crossings.
-            let together = list.windows(2).all(|w| {
-                let (Some(x), Some(y)) = (w.first(), w.get(1)) else {
-                    return false;
-                };
-                let (Some(ta), Some(tb)) = (tracks_ro.get(x.0), tracks_ro.get(x.3)) else {
-                    return false;
-                };
-                let mid = 0.5
-                    * (sample_param(tracks_ro, x.0, x.1, x.2)
-                        + sample_param(tracks_ro, y.0, y.1, y.2));
-                let Some(pa) = ctx.scene.get(ta.placement) else {
-                    return false;
-                };
-                let q = ctx.view.screen(pa.apply(ta.c3().at(mid)));
-                let sag = |t: &Track| t.sags.iter().fold(0., |m: f64, v| m.max(*v));
-                let reach = 4. * (sag(ta) + sag(tb)) + tol;
-                // Only the other curve's chords between its two crossings (and one either side).
-                let (j0, j1) = (x.4.min(y.4).saturating_sub(1), x.4.max(y.4) + 2);
-                tb.samples
-                    .get(j0..j1.min(tb.samples.len()))
-                    .is_some_and(|run| {
-                        run.windows(2).any(|w| match (w.first(), w.get(1)) {
-                            (Some(a), Some(b)) => point_segment(q, a.1, b.1) <= reach,
-                            _ => false,
-                        })
-                    })
-            });
-            if together {
-                let (Some(first), Some(last)) = (list.first().copied(), list.last().copied())
-                else {
-                    continue;
-                };
-                list = vec![first, last];
+    //
+    // Each pair's crossings are gathered in the order found (row by row), into one of
+    // [`PAIR_GROUPS`] groups by pair, every group on its own worker. Which order the pairs come in
+    // changes nothing: a track's cuts are sorted before they are read ([`classify_track`]).
+    let pair = |c: &Crossing| (c.0.min(c.3), c.0.max(c.3));
+    let group_of = |c: &Crossing| {
+        let (a, b) = pair(c);
+        // In u64, so the mix is the same where usize is 32 bits wide (wasm).
+        let mix = (a as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (b as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+        mix.checked_rem(PAIR_GROUPS as u64).unwrap_or(0) as usize
+    };
+    let parted = ctx.map(&rows_found, 1, |row| {
+        let mut parts: Vec<Vec<Crossing>> = vec![Vec::new(); PAIR_GROUPS];
+        for c in row {
+            if let Some(part) = parts.get_mut(group_of(c)) {
+                part.push(*c);
             }
         }
-        found.extend(list);
-    }
+        Ok(parts)
+    })?;
+    drop(rows_found);
+    // Each curve's largest chord sag, read by every pair of crossings tested below: worked out
+    // once here instead of over all its chords for each pair.
+    let max_sag: Vec<f64> = tracks_ro
+        .iter()
+        .map(|t| t.sags.iter().fold(0., |m: f64, v| m.max(*v)))
+        .collect();
+    let sag = |t: usize| max_sag.get(t).copied().unwrap_or(0.);
+    let groups: Vec<usize> = (0..PAIR_GROUPS).collect();
+    let kept = ctx.map(&groups, 1, |&g| {
+        // The group's crossings, in the order found, then by pair (a stable sort keeps each
+        // pair's in the order found).
+        let mut all: Vec<Crossing> = parted
+            .iter()
+            .flat_map(|parts| parts.get(g).into_iter().flatten().copied())
+            .collect();
+        all.sort_by_key(pair);
+        let mut kept = Vec::new();
+        let mut from = 0usize;
+        while let Some(first) = all.get(from) {
+            let key = pair(first);
+            let to = all
+                .get(from..)
+                .and_then(|rest| rest.iter().position(|d| pair(d) != key))
+                .map_or(all.len(), |n| from + n);
+            let mut list = all.get(from..to).unwrap_or(&[]).to_vec();
+            from = to;
+            if list.len() > 8 {
+                if ctx.cancelled() {
+                    return Err(HlrError::Cancelled);
+                }
+                list.sort_by(|a, b| (a.1 as f64 + a.2).total_cmp(&(b.1 as f64 + b.2)));
+                // Collapse only when the curves stay within their sag of each other between every
+                // pair of consecutive crossings (one curve seen twice); a curve that weaves across
+                // another keeps all its crossings.
+                let together = list.windows(2).all(|w| {
+                    let (Some(x), Some(y)) = (w.first(), w.get(1)) else {
+                        return false;
+                    };
+                    let (Some(ta), Some(tb)) = (tracks_ro.get(x.0), tracks_ro.get(x.3)) else {
+                        return false;
+                    };
+                    let mid = 0.5
+                        * (sample_param(tracks_ro, x.0, x.1, x.2)
+                            + sample_param(tracks_ro, y.0, y.1, y.2));
+                    let Some(pa) = ctx.scene.get(ta.placement) else {
+                        return false;
+                    };
+                    let q = ctx.view.screen(pa.apply(ta.c3().at(mid)));
+                    let reach = 4. * (sag(x.0) + sag(x.3)) + tol;
+                    // Only the other curve's chords between its two crossings (and one either side).
+                    let (j0, j1) = (x.4.min(y.4).saturating_sub(1), x.4.max(y.4) + 2);
+                    tb.samples
+                        .get(j0..j1.min(tb.samples.len()))
+                        .is_some_and(|run| {
+                            run.windows(2).any(|w| match (w.first(), w.get(1)) {
+                                (Some(a), Some(b)) => point_segment(q, a.1, b.1) <= reach,
+                                _ => false,
+                            })
+                        })
+                });
+                if together {
+                    let (Some(first), Some(last)) = (list.first().copied(), list.last().copied())
+                    else {
+                        continue;
+                    };
+                    list = vec![first, last];
+                }
+            }
+            kept.extend(list);
+        }
+        Ok(kept)
+    })?;
+    drop(parted);
+    let found: Vec<Crossing> = kept.into_iter().flatten().collect();
     let count = found.len();
     let refined = ctx.map(&found, 256, |&(ta, ia, u, tb, ib, v)| {
         Ok(refine(
@@ -3638,6 +4139,301 @@ fn crossings_past(
         }
     }
     Ok((count, tests))
+}
+
+/// The screen boxes of the placements whose lines are wanted, each grown by 1e-4 of the scene:
+/// a curve of another placement whose own screen box meets none of them can neither cross nor
+/// cover a wanted line, so it needs no tracing, sampling or classifying. `None` when every
+/// placement's lines are wanted (`lines_of` empty or all set).
+struct WantedBoxes(Vec<([f64; 2], [f64; 2])>);
+
+impl WantedBoxes {
+    fn new(lines_of: &[bool], ctx: &Ctx) -> Option<WantedBoxes> {
+        if lines_of.iter().all(|w| *w) {
+            return None;
+        }
+        let grow = 1e-4 * ctx.scale;
+        Some(WantedBoxes(
+            ctx.boxes
+                .iter()
+                .zip(lines_of)
+                .filter(|(_, w)| **w)
+                .map(|((lo, hi, _), _)| {
+                    ([lo[0] - grow, lo[1] - grow], [hi[0] + grow, hi[1] + grow])
+                })
+                .collect(),
+        ))
+    }
+
+    /// Whether the screen box `lo`..`hi` meets a wanted placement's.
+    fn meet(&self, lo: [f64; 2], hi: [f64; 2]) -> bool {
+        self.0.iter().any(|(wlo, whi)| {
+            lo[0] <= whi[0] && wlo[0] <= hi[0] && lo[1] <= whi[1] && wlo[1] <= hi[1]
+        })
+    }
+
+    /// The screen box of the box `lo`..`hi` placed by `p`.
+    fn screen(lo: Vec3, hi: Vec3, p: &Placement, view: &View) -> ([f64; 2], [f64; 2]) {
+        let (mut slo, mut shi) = ([f64::MAX; 2], [f64::MIN; 2]);
+        for k in 0..8 {
+            let c = Vec3::new(
+                if k & 1 == 0 { lo.x } else { hi.x },
+                if k & 2 == 0 { lo.y } else { hi.y },
+                if k & 4 == 0 { lo.z } else { hi.z },
+            );
+            let s = view.screen(p.apply(c));
+            slo = [slo[0].min(s[0]), slo[1].min(s[1])];
+            shi = [shi[0].max(s[0]), shi[1].max(s[1])];
+        }
+        (slo, shi)
+    }
+}
+
+/// The most grid entries, and the most cells walked and chord pairs tested (its `budget`), that
+/// choosing the needed tracks ([`needed_tracks`]) may take: past either every track is needed, as
+/// without a choice.
+const NEEDED_WORK: usize = 50_000_000;
+
+/// Which tracks the drawing needs cut and classified: the `wanted` ones, and the others that
+/// come near enough to a wanted one on screen for [`cover`] to weigh their pieces against it (a
+/// wanted piece lying on another line's visible piece is covered by it). Near is within the
+/// coverage tolerance and the sags of both curves' chords, with room to spare: a piece's points
+/// lie within its track's sag of the track's chords, and a coincidence `cover` finds between two
+/// pieces is within that tolerance and the pieces' sags.
+fn needed_tracks(
+    tracks: &[Track],
+    wanted: &[bool],
+    ctx: &Ctx,
+    budget: usize,
+) -> Result<Vec<bool>, HlrError> {
+    if wanted.iter().all(|w| *w) {
+        return Ok(wanted.to_vec());
+    }
+    let sag = tracks
+        .iter()
+        .flat_map(|t| t.sags.iter())
+        .fold(0., |m: f64, s| m.max(*s));
+    let tol = 1e-7 + 1e-9 * ctx.scale;
+    let reach = 2. * tol + 8. * sag + 1e-9 * ctx.scale;
+    let chords = |t: &Track| {
+        t.samples
+            .windows(2)
+            .filter_map(|w| Some((w.first()?.1, w.get(1)?.1)))
+            .collect::<Vec<_>>()
+    };
+    let mut near: Vec<([f64; 2], [f64; 2])> = Vec::new();
+    for (t, _) in tracks.iter().zip(wanted).filter(|(_, w)| **w) {
+        near.extend(chords(t));
+    }
+    if near.is_empty() {
+        return Ok(wanted.to_vec());
+    }
+    let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+    for (a, b) in &near {
+        for p in [a, b] {
+            lo = [lo[0].min(p[0]), lo[1].min(p[1])];
+            hi = [hi[0].max(p[0]), hi[1].max(p[1])];
+        }
+    }
+    lo = [lo[0] - reach, lo[1] - reach];
+    hi = [hi[0] + reach, hi[1] + reach];
+    let n = ((near.len() as f64).sqrt().ceil() as usize).clamp(1, 1024);
+    let cell = [
+        ((hi[0] - lo[0]) / n as f64).max(1e-12),
+        ((hi[1] - lo[1]) / n as f64).max(1e-12),
+    ];
+    let at = |x: f64, k: usize| {
+        (((x - vec::at(lo, k)) / vec::at(cell, k)).floor().max(0.) as usize).min(n - 1)
+    };
+    let mut grid: Vec<Vec<usize>> = vec![Vec::new(); n * n];
+    // Per wanted chord, the first column and row of the cells it is in: a pair is tested only in
+    // the first cell both are in, so once whatever cells they share.
+    let mut firsts: Vec<[usize; 2]> = Vec::new();
+    let mut entries = 0usize;
+    for (i, (a, b)) in near.iter().enumerate() {
+        if i % 65536 == 0 && ctx.cancelled() {
+            return Err(HlrError::Cancelled);
+        }
+        let (x0, x1) = (at(a[0].min(b[0]) - reach, 0), at(a[0].max(b[0]) + reach, 0));
+        let (y0, y1) = (at(a[1].min(b[1]) - reach, 1), at(a[1].max(b[1]) + reach, 1));
+        firsts.push([x0, y0]);
+        entries = entries.saturating_add((x1 - x0 + 1).saturating_mul(y1 - y0 + 1));
+        if entries > NEEDED_WORK {
+            // Too many to sort out: every track is needed, as without a choice.
+            return Ok(vec![true; tracks.len()]);
+        }
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                if let Some(c) = grid.get_mut(y * n + x) {
+                    c.push(i);
+                }
+            }
+        }
+    }
+    // The query's work (cells walked and pairs tested) over all workers. Past the budget the
+    // choice is given up and every track is needed, as without one: the crossings' own budget
+    // then refuses a scene too large, as it always did.
+    let work = AtomicUsize::new(0);
+    // Work is added to the shared count in blocks, never larger than the budget.
+    let flush = budget.saturating_add(1).min(4096);
+    let over = AtomicBool::new(false);
+    let indexed: Vec<(usize, &Track)> = tracks.iter().enumerate().collect();
+    let flags = ctx.map(&indexed, 16, |&(ti, t)| {
+        if wanted.get(ti) != Some(&false) {
+            return Ok(true);
+        }
+        let mut pending = 0usize;
+        // Adds the work done since the last call; true when the call should stop: the budget
+        // is spent (by any worker) or the caller cancelled.
+        let mut spend = |done: usize| -> Result<bool, HlrError> {
+            pending += done;
+            if pending < flush {
+                return Ok(over.load(Ordering::Relaxed));
+            }
+            let add = std::mem::take(&mut pending);
+            if work.fetch_add(add, Ordering::Relaxed).saturating_add(add) > budget {
+                over.store(true, Ordering::Relaxed);
+            }
+            if ctx.cancelled() {
+                return Err(HlrError::Cancelled);
+            }
+            Ok(over.load(Ordering::Relaxed))
+        };
+        for (a, b) in chords(t) {
+            if spend(1)? {
+                return Ok(true);
+            }
+            // Outside the wanted chords' grown box: near none of them.
+            if a[0].max(b[0]) < lo[0]
+                || a[0].min(b[0]) > hi[0]
+                || a[1].max(b[1]) < lo[1]
+                || a[1].min(b[1]) > hi[1]
+            {
+                continue;
+            }
+            let (x0, y0) = (at(a[0].min(b[0]), 0), at(a[1].min(b[1]), 1));
+            for y in y0..=at(a[1].max(b[1]), 1) {
+                for x in x0..=at(a[0].max(b[0]), 0) {
+                    let Some(c) = grid.get(y * n + x) else {
+                        continue;
+                    };
+                    if spend(1 + c.len())? {
+                        return Ok(true);
+                    }
+                    for i in c {
+                        let (Some((c0, c1)), Some(first)) = (near.get(*i), firsts.get(*i)) else {
+                            continue;
+                        };
+                        // Tested in an earlier cell both are in.
+                        if x0.max(first[0]) != x || y0.max(first[1]) != y {
+                            continue;
+                        }
+                        if seg_hits(a, b, *c0, *c1, tol, false).1 > 0
+                            || seg_gap(a, b, *c0, *c1) <= reach
+                        {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(false)
+    })?;
+    if over.load(Ordering::Relaxed) {
+        return Ok(vec![true; tracks.len()]);
+    }
+    Ok(flags)
+}
+
+/// Cuts each edge at the ends of the silhouettes of its own faces that lie on it: there the
+/// face turns from facing the eye to facing away along the edge, and the edge's visibility can
+/// change where nothing crosses it (the silhouette only touches it). The parameter is the
+/// edge's nearest to the silhouette's end (within `1e-7 + 1e-9` of the scene of it), found by
+/// sampling and then golden-section search on the distance. Without the cut the change is
+/// found only by sampling a piece between other cuts, which misses one in a piece's first or
+/// last tenth (by a rim's seam) and places the others at the classifier's own-face margin.
+/// Edges whose pieces nothing needs (`needed`) are left alone.
+fn contact_splits(tracks: &mut [Track], ctx: &Ctx, needed: &[bool]) {
+    let tol = 1e-7 + 1e-9 * ctx.scale;
+    let mut found: Vec<(usize, f64)> = Vec::new();
+    // the edges each placement draws, so a silhouette looks at its own placement's alone
+    let mut edges_of: std::collections::BTreeMap<usize, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (ei, edge) in tracks.iter().enumerate() {
+        if matches!(edge.source, Source::Edge { .. }) && needed.get(ei) != Some(&false) {
+            edges_of.entry(edge.placement).or_default().push(ei);
+        }
+    }
+    for sil in tracks.iter() {
+        if !matches!(sil.source, Source::Silhouette { .. }) {
+            continue;
+        }
+        let ends = [sil.c3().at(sil.range[0]), sil.c3().at(sil.range[1])];
+        let Some(place) = ctx.scene.get(sil.placement) else {
+            continue;
+        };
+        let on_screen = ends.map(|p| ctx.view.screen(place.apply(p)));
+        for &ei in edges_of.get(&sil.placement).into_iter().flatten() {
+            let Some(edge) = tracks.get(ei) else {
+                continue;
+            };
+            if !edge.own.iter().any(|f| sil.own.contains(f)) {
+                continue;
+            }
+            // the edge's screen box, grown by its chords' sag and the tolerance: an end outside
+            // it is not on the edge, and no search is made for it
+            let sag = edge.sags.iter().fold(0., |m: f64, v| m.max(*v)) + tol;
+            let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+            for (_, [x, y]) in &edge.samples {
+                lo = [lo[0].min(*x), lo[1].min(*y)];
+                hi = [hi[0].max(*x), hi[1].max(*y)];
+            }
+            for (&p, [x, y]) in ends.iter().zip(on_screen) {
+                let inside =
+                    x >= lo[0] - sag && x <= hi[0] + sag && y >= lo[1] - sag && y <= hi[1] + sag;
+                if !inside {
+                    continue;
+                }
+                if let Some(t) = nearest_param(edge.c3(), edge.range, p, tol) {
+                    found.push((ei, t));
+                }
+            }
+        }
+    }
+    for (ei, t) in found {
+        if let Some(edge) = tracks.get_mut(ei) {
+            // a cut at the edge's own end changes nothing
+            let span = edge.range[1] - edge.range[0];
+            if t > edge.range[0] + 1e-12 * span && t < edge.range[1] - 1e-12 * span {
+                edge.splits.push(t);
+            }
+        }
+    }
+}
+
+/// The parameter in `range` of `c`'s point nearest `p`, where that point is within `tol` of it:
+/// the best of 64 samples, then golden-section search on the distance between its neighbours.
+fn nearest_param(c: &C3, range: [f64; 2], p: Vec3, tol: f64) -> Option<f64> {
+    const N: u32 = 64;
+    let (a, b) = (range[0], range[1]);
+    if !(a.is_finite() && b.is_finite() && b > a) {
+        return None;
+    }
+    let at = |i: u32| a + (b - a) * f64::from(i) / f64::from(N);
+    let dist = |t: f64| c.at(t).dist(p);
+    let best = (0..=N).min_by(|&i, &j| dist(at(i)).total_cmp(&dist(at(j))))?;
+    let (mut lo, mut hi) = (at(best.saturating_sub(1)), at((best + 1).min(N)));
+    let g = 0.5 * (5f64.sqrt() - 1.);
+    for _ in 0..80 {
+        let (m1, m2) = (hi - g * (hi - lo), lo + g * (hi - lo));
+        if dist(m1) <= dist(m2) {
+            hi = m2;
+        } else {
+            lo = m1;
+        }
+    }
+    let t = 0.5 * (lo + hi);
+    (dist(t) <= tol).then_some(t)
 }
 
 fn sample_param(tracks: &[Track], t: usize, i: usize, f: f64) -> f64 {
@@ -3698,8 +4494,15 @@ fn refine(tracks: &[Track], ctx: &Ctx, ta: usize, sa: f64, tb: usize, sb: f64) -
     }
 }
 
-/// Marks hidden and uncertain pieces lying within `tol` of a visible piece of another line.
-fn cover(lines: &mut [Line], tol: f64, step: f64, ctx: &Ctx) -> Result<(), HlrError> {
+/// Marks hidden and uncertain pieces lying within `tol` of a visible piece of another line: of the
+/// lines `wanted` marks (all when it is short of them), every line's pieces covering them.
+fn cover(
+    lines: &mut [Line],
+    wanted: &[bool],
+    tol: f64,
+    step: f64,
+    ctx: &Ctx,
+) -> Result<(), HlrError> {
     // Chords of visible and hidden pieces, keyed by (line, piece) so a piece never covers
     // itself; another piece of the same line may (a circle seen edge-on folds over itself).
     // `tol` is the base; each chord adds its own sag, each query point the sag of its chord.
@@ -3782,6 +4585,9 @@ fn cover(lines: &mut [Line], tol: f64, step: f64, ctx: &Ctx) -> Result<(), HlrEr
         let Some(l) = lines_ro.get(li) else {
             return Ok(Vec::new());
         };
+        if wanted.get(li) == Some(&false) {
+            return Ok(vec![false; l.pieces.len()]);
+        }
         let mut flags = Vec::new();
         for (pi, p) in l.pieces.iter().enumerate() {
             if pi % 16 == 0 && ctx.cancelled() {
@@ -4220,13 +5026,104 @@ fn classify_point_counted(
             _ => (0..ctx.scene.len()).any(check),
         }
     };
-    if hidden {
+    // A point the rays left uncertain is still hidden where its ray runs inside its own body.
+    if hidden || (uncertain && runs_inside_its_body(ctx, placement, world, toward, tests)) {
         Visibility::Hidden
     } else if uncertain {
         Visibility::Uncertain
     } else {
         Visibility::Visible
     }
+}
+
+/// Whether the ray toward the viewer from `world`, a point on placement `placement`'s body,
+/// certainly runs inside that body for a while: a point of it a short way along is inside the
+/// body, by the parity of the body's faces a ray from there crosses (#31049). The body's faces
+/// then bound a solid ([`Prepared::closed`]) the ray has to leave again before the viewer, so
+/// the point is hidden whatever an occluder's edge leaves undecided further along (a back edge
+/// whose ray leaves the body exactly through a front edge). It is used only where the visibility
+/// rays left the point uncertain, and says no wherever anything is unsure: a body that is not
+/// closed, a face within a bound of its surface or one that is not a plane, quadric or torus
+/// (whose crossings are all found in closed form), or, in each of three directions tried, a
+/// crossing that grazes, lies near a face's boundary or cannot be placed in or out of its face.
+/// The first direction with none of those answers.
+fn runs_inside_its_body(
+    ctx: &Ctx,
+    placement: usize,
+    world: Vec3,
+    toward: Vec3,
+    tests: &mut usize,
+) -> bool {
+    let Some(q) = ctx.scene.get(placement) else {
+        return false;
+    };
+    let Some(def) = ctx.defs.get(q.body) else {
+        return false;
+    };
+    // Parity needs every crossing: only a plane, quadric or torus is crossed in closed form,
+    // with all its roots. A spline face's grid solve may find one of two crossings in a cell,
+    // and one missed flips the answer, so a body with one is left uncertain.
+    let exact = |f: &FaceData| match f.analytic {
+        Analytic::Other => false,
+        Analytic::Plane => matches!(f.surface, S3::Plane { .. }),
+        _ => true,
+    };
+    if !def.closed || def.faces.iter().any(|f| f.bound > 0. || !exact(f)) {
+        return false;
+    }
+    // A short way along the ray: far past the hits the visibility rays leave out as the point's
+    // own (`eps_own`), and small beside the body.
+    let size = (def.hi - def.lo).len();
+    let step = (1e3 * ctx.eps_own).min(1e-3 * size).max(10. * ctx.eps_own);
+    let inside = q.local(world + toward * step);
+    // Directions no face of a modelled body is likely to run along.
+    let directions = [
+        Vec3::new(0.537_7, 0.329_1, 0.776_1),
+        Vec3::new(-0.612_3, 0.701_9, -0.363_8),
+        Vec3::new(0.243_6, -0.857_2, 0.453_9),
+    ];
+    let mut hits: Vec<Hit> = Vec::new();
+    // The first direction whose every crossing is clear answers; one that is not is left.
+    let parity = directions.iter().find_map(|d| {
+        let d = d.normalized()?;
+        let mut crossings = 0usize;
+        // Each face's box grown by the step, so a face the point lies on or beside is not cut
+        // off by its box's side through the point.
+        let pad = Vec3::new(step, step, step);
+        for f in &def.faces {
+            let Some([l0, l1]) = slab(inside, d, f.lo - pad, f.hi + pad) else {
+                continue;
+            };
+            // From a step behind the point (`slab` starts at it): a surface it lies on, or
+            // within rounding of, is crossed near it on one side or the other, and is seen.
+            let range = [l0.min(-step), l1];
+            if !(range[1] >= range[0]) {
+                continue;
+            }
+            *tests += 1;
+            hits.clear();
+            f.surface.ray_as(&f.analytic, inside, d, range, &mut hits);
+            for h in &hits {
+                // Nearer than half the step, the point may be on either side of the surface.
+                if h.grazing || h.lam.abs() <= 0.5 * step {
+                    return None;
+                }
+                if h.lam < 0. {
+                    continue;
+                }
+                let p = f.surface.point(h.uv);
+                let tol = 2. * f.trim.chord_error + 1e-7 * (f.hi - f.lo).len();
+                if f.trim.near(p, tol) {
+                    return None;
+                }
+                if f.trim.contains(h.uv)? {
+                    crossings += 1;
+                }
+            }
+        }
+        Some(crossings % 2 == 1)
+    });
+    parity == Some(true)
 }
 
 /// Phase timing where a clock exists.

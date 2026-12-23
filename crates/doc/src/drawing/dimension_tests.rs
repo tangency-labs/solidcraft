@@ -26,6 +26,8 @@ fn body_corner(edges: &[&str]) -> BodyPoint {
         edges: edges.iter().map(|e| e.to_string()).collect(),
         centre: false,
         end_of_first: None,
+        extreme: None,
+        extreme_along: None,
         path: Vec::new(),
     }
 }
@@ -61,6 +63,7 @@ fn measured() -> (Drawing, [u64; 3]) {
         breaks: None,
         label: None,
         rotation: 0.0,
+        name: String::new(),
     })]);
     let kinds = [
         DimensionKind::Linear {
@@ -70,7 +73,12 @@ fn measured() -> (Drawing, [u64; 3]) {
             reading: Reading::Projected,
         },
         DimensionKind::Length { edge: edge("F1:front|F1:top"), direction: LinearDirection::Aligned, reading: Reading::True },
-        DimensionKind::Angle { a: edge("F1:front|F1:top"), b: edge("F2:chamfer|F1:front"), reading: Reading::Projected, other_side: true },
+        DimensionKind::Angle {
+            a: edge("F1:front|F1:top").into(),
+            b: edge("F2:chamfer|F1:front").into(),
+            reading: Reading::Projected,
+            other_side: true,
+        },
     ];
     let texts = [TextPlace::Centred, TextPlace::At([0.0, -20.0]), TextPlace::At([12.5, 30.0])];
     let mut added = [0; 3];
@@ -85,8 +93,14 @@ fn measured() -> (Drawing, [u64; 3]) {
             decimals: 2,
             override_text: None,
             tolerance: None,
+            role: Default::default(),
             last_good: None,
             from_model: None,
+            text_height: None,
+            length_format: None,
+            first_end: None,
+            second_end: None,
+            extension_from_point: false,
         })]);
     }
     d.validate().unwrap();
@@ -109,8 +123,63 @@ fn refused(d: &Drawing, edit: impl FnOnce(&mut Value)) -> String {
     Drawing::from_json(&v.to_string()).map_or_else(|e| e.to_string(), |_| "read".into())
 }
 
+/// A dimension saves its text height only when it sets one of its own; otherwise it follows the
+/// drawing's, an older dimension having no key reads the same, and anything but a height in 1 to
+/// 50 mm is refused.
 #[test]
-fn broken_views_keep_linear_dimensions_and_refuse_unmapped_dimension_kinds() {
+fn a_dimensions_text_height_is_saved_only_when_it_sets_one() {
+    let (d, added) = measured();
+    let id = ids::encode(added[0]);
+    let v = file(&d);
+    assert!(v["dimensions"][0].get("text_height").is_none(), "unset keeps the drawing's");
+    let mut taller = d.clone();
+    Arc::make_mut(&mut taller.dimensions[0]).text_height = Some(7.0);
+    let mut v = file(&taller);
+    dim(&mut v, &id)["text_height"] = json!(7.0);
+    assert_eq!(Drawing::from_json(&v.to_string()).unwrap().dimensions[0].text_height, Some(7.0));
+    for hostile in [json!(0.5), json!(50.5)] {
+        let why = refused(&d, |v| dim(v, &id)["text_height"] = hostile.clone());
+        assert_ne!(why, "read", "{hostile}");
+        assert!(why.contains("1 to 50"), "{why}");
+    }
+    for hostile in [json!("7"), json!([7.0])] {
+        assert_ne!(refused(&d, |v| dim(v, &id)["text_height"] = hostile.clone()), "read", "{hostile}");
+    }
+}
+
+/// A dimension saves its length format only when it sets one of its own (#27833), as the drawing
+/// writes its own; otherwise it follows the drawing's, an older dimension having no key reads the
+/// same, and a fraction no drawing rounds to, or anything but a format, is refused.
+#[test]
+fn a_dimensions_length_format_is_saved_only_when_it_sets_one() {
+    use crate::drawing::length_format::LengthFormat;
+    let (d, added) = measured();
+    let id = ids::encode(added[0]);
+    assert!(dim(&mut file(&d), &id).get("length_format").is_none(), "unset follows the drawing's");
+    for (format, saved) in [
+        (LengthFormat::Decimal, json!("decimal")),
+        (LengthFormat::FractionalInch { denominator: 64 }, json!({"fractional_inch": {"denominator": 64}})),
+    ] {
+        let mut own = d.clone();
+        let at = own.dimension_index(added[0]).unwrap();
+        Arc::make_mut(&mut own.dimensions[at]).length_format = Some(format);
+        let mut v = file(&own);
+        assert_eq!(dim(&mut v, &id)["length_format"], saved);
+        let read = Drawing::from_json(&v.to_string()).unwrap();
+        assert_eq!(read.dimension(added[0]).map(|d| d.length_format), Some(Some(format)));
+    }
+    let why = refused(&d, |v| dim(v, &id)["length_format"] = json!({"fractional_inch": {"denominator": 12}}));
+    assert!(why.contains("1/2, 1/4"), "{why}");
+    for hostile in [json!("thirds"), json!(16), json!({"fractional_inch": {}}), json!({"fractional_inch": {"denominator": 300}})] {
+        assert_ne!(refused(&d, |v| dim(v, &id)["length_format"] = hostile.clone()), "read", "{hostile}");
+    }
+}
+
+/// A broken view keeps its linear, length and angle dimensions (#34337: an angle on a broken view
+/// was refused whatever its edges), through a save and a read, and still refuses a kind the break
+/// can't lay out yet, a radius.
+#[test]
+fn broken_views_keep_linear_and_angle_dimensions_and_refuse_unmapped_dimension_kinds() {
     use crate::drawing::view::ViewBreaks;
     use solidcraft_geom::drawing_break::Band;
 
@@ -120,11 +189,14 @@ fn broken_views_keep_linear_dimensions_and_refuse_unmapped_dimension_kinds() {
         shortening_axis: [1.0, 0.0],
         bands: vec![Band { start: 40.0, end: 80.0, gap_mm: 6.0 }],
     });
-    assert!(drawing.validate().unwrap_err().to_string().contains("non-linear dimension"));
-    drawing.dimensions.retain(|dimension| matches!(dimension.kind, DimensionKind::Linear { .. } | DimensionKind::Length { .. }));
-    assert_eq!(drawing.dimensions.len(), 2);
     drawing.validate().unwrap();
+    assert_eq!(drawing.dimensions.len(), 3);
     assert_eq!(Drawing::from_json(&drawing.to_json().unwrap()).unwrap(), drawing);
+    let mut radial = drawing.clone();
+    let angle = radial.dimensions.iter().position(|dimension| matches!(dimension.kind, DimensionKind::Angle { .. })).unwrap();
+    Arc::make_mut(&mut radial.dimensions[angle]).kind = DimensionKind::Radial { edge: edge("F3:hole"), diameter: false };
+    let why = radial.validate().unwrap_err().to_string();
+    assert!(why.contains("a radial, sphere, cone, chain, baseline or ordinate dimension on a broken view"), "{why}");
 }
 
 /// A dimension saves what it measures by name, its offset, its text's place and its decimals, and
@@ -182,6 +254,59 @@ fn dimensions_save_what_they_measure_and_read_back_as_saved() {
     assert!(Drawing::from_json(&older.to_string()).unwrap().dimensions.is_empty());
 }
 
+/// A drawing saved before end styles reads with none, ends every line in a filled arrow and saves
+/// the same bytes again. A sheet's style and those of a dimension's two ends save by name and read
+/// back; an end's own wins over its sheet's, alone, and a name no style has is refused.
+#[test]
+fn end_styles_save_by_name_and_older_drawings_keep_filled_arrows() {
+    use solidcraft_geom::paper::annotate::EndStyle;
+    let (d, [linear, length, angle]) = measured();
+    let saved = d.to_json().unwrap();
+    assert!(["terminator", "first_end", "second_end"].iter().all(|key| !saved.contains(key)), "no end style, none written");
+    let reopened = Drawing::from_json(&saved).unwrap();
+    assert_eq!(reopened.to_json().unwrap(), saved);
+    assert!(reopened.dimensions.iter().all(|one| reopened.dimension_ends(one) == [EndStyle::FilledArrow; 2]));
+    assert_eq!(reopened.sheet_terminator(0), EndStyle::FilledArrow);
+
+    let mut v = file(&d);
+    v["sheets"][0]["terminator"] = json!("oblique");
+    dim(&mut v, &ids::encode(linear))["first_end"] = json!("dot");
+    dim(&mut v, &ids::encode(angle))["second_end"] = json!("none");
+    let styled = Drawing::from_json(&v.to_string()).unwrap();
+    assert_eq!(styled.sheet_terminator(0), EndStyle::Oblique);
+    let ends = |id| styled.dimension_ends(styled.dimension(id).unwrap());
+    assert_eq!(ends(linear), [EndStyle::Dot, EndStyle::Oblique], "only its first end is its own");
+    assert_eq!(ends(angle), [EndStyle::Oblique, EndStyle::None], "only its second end is its own");
+    assert_eq!(ends(length), [EndStyle::Oblique; 2], "the sheet's");
+    assert_eq!(Drawing::from_json(&styled.to_json().unwrap()).unwrap(), styled);
+    assert_eq!(file(&styled)["sheets"][0]["terminator"], json!("oblique"));
+
+    let unknown = refused(&d, |v| v["sheets"][0]["terminator"] = json!("arrow"));
+    assert!(unknown.contains("arrow"), "{unknown}");
+    let unknown = refused(&d, |v| dim(v, &ids::encode(linear))["second_end"] = json!(3));
+    assert_ne!(unknown, "read");
+}
+
+/// A dimension placed now saves no `extension_from_point` mark, so its extension lines start past a
+/// visible edge in line with them (#32542). A drawing saved before then (its `format_pending` without
+/// this change) marks its linear and length dimensions as it opens, but not its angle, so each draws
+/// as it did; the mark is saved and read back.
+#[test]
+fn an_older_drawings_extension_lines_keep_starting_from_their_points() {
+    let (d, [linear, length, angle]) = measured();
+    assert!(d.dimensions.iter().all(|one| !one.extension_from_point));
+    assert!(!d.to_json().unwrap().contains("extension_from_point"), "a dimension placed now saves no mark");
+    let mut v = file(&d);
+    let before: Vec<String> = DRAWING.pending_names().into_iter().filter(|name| name != "dimension-extension-from-point").collect();
+    v["format_pending"] = json!(before);
+    let older = Drawing::from_json(&v.to_string()).unwrap();
+    let marked = |id| older.dimension(id).unwrap().extension_from_point;
+    assert_eq!([marked(linear), marked(length), marked(angle)], [true, true, false]);
+    let saved = older.to_json().unwrap();
+    assert_eq!(dim(&mut serde_json::from_str::<Value>(&saved).unwrap(), &ids::encode(linear))["extension_from_point"], json!(true), "{saved}");
+    assert_eq!(Drawing::from_json(&saved).unwrap(), older, "and keeps it");
+}
+
 /// What reading refuses, each rule by name, on both sides of every cap: the view a dimension is
 /// on, the names, the feature and the path of its references, a corner's edges, its direction and
 /// reading, its offset and text place, its decimals and its text, its id, how many there are, and
@@ -219,6 +344,58 @@ fn the_dimensions_rules_are_kept_on_reading() {
     };
     let meet = rule(&linear_id, "a corner is where 2 to 16 named edges meet");
     assert_eq!([edges(0), edges(1), edges(2), edges(16), edges(17)], [meet.clone(), meet.clone(), "read".into(), "read".into(), meet]);
+    // One named edge with `end_of_first` alone: the end of it no other edge reaches (#30320).
+    let alone = |n: usize, centre: bool| {
+        refused(&d, |v| {
+            let b = &mut dim(v, &linear_id)["kind"]["linear"]["b"];
+            b["edges"] = json!((0..n).map(|i| format!("F1:e{i}")).collect::<Vec<_>>());
+            b["end_of_first"] = json!("alone");
+            if centre {
+                b["centre"] = json!(true);
+            }
+        })
+    };
+    let one = rule(&linear_id, "the end no other edge reaches is of a corner of one named edge");
+    let of_two = rule(&linear_id, "the end of the first edge is of a corner of two edges");
+    assert_eq!([alone(0, false), alone(1, false), alone(2, false), alone(1, true)], [one.clone(), "read".into(), one, of_two]);
+    // One named circle or arc with `extreme`: its outermost point along the dimension's own
+    // direction (#28247), never with a centre, an end or another edge, nor on an aligned dimension.
+    let outermost = |n: usize, also: &str, direction: &str| {
+        refused(&d, |v| {
+            let linear = &mut dim(v, &linear_id)["kind"]["linear"];
+            linear["direction"] = json!(direction);
+            let b = &mut linear["b"];
+            b["edges"] = json!((0..n).map(|i| format!("F3:e{i}")).collect::<Vec<_>>());
+            b["extreme"] = json!("high");
+            match also {
+                "centre" => b["centre"] = json!(true),
+                "end" => b["end_of_first"] = json!("start"),
+                "unit" => b["extreme_along"] = json!([0.6, 0.8, 0]),
+                "long" => b["extreme_along"] = json!([3, 4, 0]),
+                "no side" => {
+                    b["extreme_along"] = json!([1, 0, 0]);
+                    b["extreme"] = Value::Null;
+                }
+                _ => {}
+            }
+        })
+    };
+    // The direction it was picked along (#36404) is a unit direction, of an outermost point only.
+    let long = rule(&linear_id, "the direction an outermost point was picked along is a unit direction");
+    let no_side = rule(&linear_id, "only an outermost point has a direction it was picked along");
+    assert_eq!(
+        [outermost(1, "unit", "horizontal"), outermost(1, "long", "horizontal"), outermost(1, "no side", "horizontal")],
+        ["read".to_string(), long, no_side]
+    );
+    let one = rule(&linear_id, "an outermost point is of one named circle or arc");
+    let aligned =
+        rule(&linear_id, "an outermost point of a circle or an arc is on a dimension measured horizontally, vertically or along a direction");
+    let read = || "read".to_string();
+    assert_eq!(
+        [outermost(1, "", "horizontal"), outermost(1, "", "vertical"), outermost(0, "", "horizontal"), outermost(2, "", "horizontal")],
+        [read(), read(), one.clone(), one.clone()]
+    );
+    assert_eq!([outermost(1, "centre", "horizontal"), outermost(1, "end", "horizontal"), outermost(1, "", "aligned")], [one.clone(), one, aligned]);
     // A centre is of one named circle or arc, and saves as `centre`.
     let centred = |n: usize| {
         let mut v = file(&d);
@@ -327,8 +504,14 @@ fn a_radial_dimension_saves_its_edge_and_whether_it_is_a_diameter() {
         decimals: 1,
         override_text: None,
         tolerance: None,
+        role: Default::default(),
         last_good: None,
         from_model: None,
+        text_height: None,
+        length_format: None,
+        first_end: None,
+        second_end: None,
+        extension_from_point: false,
     })]);
     d.validate().unwrap();
     let radial_id = ids::encode(id);
@@ -368,8 +551,14 @@ fn a_chain_saves_its_points_in_order_and_keeps_its_rules() {
         decimals: 1,
         override_text: None,
         tolerance: None,
+        role: Default::default(),
         last_good: None,
         from_model: None,
+        text_height: None,
+        length_format: None,
+        first_end: None,
+        second_end: None,
+        extension_from_point: false,
     })]);
     d.validate().unwrap();
     let chain_id = ids::encode(id);
@@ -396,6 +585,8 @@ fn a_chain_saves_its_points_in_order_and_keeps_its_rules() {
     assert_eq!(zero, rule("the direction to measure along is zero or not finite"));
     let instead = refused(&d, |v| dim(v, &chain_id)["override_text"] = json!("60"));
     assert_eq!(instead, rule("a chain shows its members' numbers, never a text instead"));
+    let auxiliary = refused(&d, |v| dim(v, &chain_id)["role"] = json!("auxiliary"));
+    assert_eq!(auxiliary, rule("a chain's members are normal dimensions, never auxiliary or exact"));
     let reading = refused(&d, |v| dim(v, &chain_id)["kind"]["chain"]["reading"] = json!("projected"));
     assert!(reading.starts_with("damaged drawing: "), "{reading}");
 }
@@ -423,8 +614,14 @@ fn a_baseline_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         decimals: 1,
         override_text: None,
         tolerance: None,
+        role: Default::default(),
         last_good: None,
         from_model: None,
+        text_height: None,
+        length_format: None,
+        first_end: None,
+        second_end: None,
+        extension_from_point: false,
     };
     d.add_dimensions([Arc::new(dimension)]);
     d.validate().unwrap();
@@ -483,8 +680,14 @@ fn an_ordinate_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         decimals: 1,
         override_text: None,
         tolerance: None,
+        role: Default::default(),
         last_good: None,
         from_model: None,
+        text_height: None,
+        length_format: None,
+        first_end: None,
+        second_end: None,
+        extension_from_point: false,
     };
     d.add_dimensions([Arc::new(dimension)]);
     d.validate().unwrap();
@@ -534,8 +737,14 @@ fn a_cylinder_sphere_or_cone_dimension_saves_its_face() {
             decimals: 1,
             override_text: None,
             tolerance: None,
+            role: Default::default(),
             last_good: None,
             from_model: None,
+            text_height: None,
+            length_format: None,
+            first_end: None,
+            second_end: None,
+            extension_from_point: false,
         })]);
         d.validate().unwrap();
         let encoded = ids::encode(id);
@@ -600,6 +809,18 @@ fn a_half_way_value_rounds_to_even_whatever_its_conversion_left() {
     }
     // What the shared formatter can't show is written as it always was.
     assert_eq!(reading_label(LabelKind::Length, 1e13, "mm", 1), "10000000000000.0");
+}
+
+#[test]
+fn a_profile_formats_half_way_dimensions_on_their_decimal_digits() {
+    use crate::display_units::DecimalMarker;
+
+    let number = NumberFormat { marker: DecimalMarker::Comma, trailing_zeros: false, ..NumberFormat::default() };
+    let label = |kind, value, places| profiled_label(kind, value, "in", places, LengthFormat::Decimal, number);
+    assert_eq!(label(LabelKind::Length, 9.525, 2), "0,38");
+    assert_eq!(label(LabelKind::Length, 12.7, 2), "0,5");
+    assert_eq!(label(LabelKind::Angle, 7.5_f64.to_radians(), 0), "8°");
+    assert_eq!(label(LabelKind::Angle, 22.5_f64.to_radians(), 2), "22,50°");
 }
 
 /// Fractional inches change a length only where the unit is the inch. The decimal format, and
@@ -676,8 +897,14 @@ fn a_silhouettes_dimension_saves_each_face_and_side() {
         decimals: 1,
         override_text: None,
         tolerance: None,
+        role: Default::default(),
         last_good: None,
         from_model: None,
+        text_height: None,
+        length_format: None,
+        first_end: None,
+        second_end: None,
+        extension_from_point: false,
     })]);
     d.validate().unwrap();
     let silhouettes = ids::encode(id);
@@ -988,6 +1215,118 @@ fn less(a: solidcraft_kernel::Body, b: solidcraft_kernel::Body) -> solidcraft_ke
     solidcraft_kernel::boolean(&a, &b, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap()
 }
 
+fn dimension_cylinder(cut: bool, frame: Mat) -> (Document, Model, ModelBody) {
+    let mut doc = Document::new("Face dimensions");
+    let feature = doc
+        .add_feature(
+            crate::FeatureKind::Cylinder {
+                base: crate::point_expr(Vec3::ZERO),
+                axis: crate::dir_expr(Vec3::Z),
+                radius: "5".into(),
+                height: "8".into(),
+                operation: crate::Operation::NewBody,
+                references: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+    let mut body = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 8.0).unwrap();
+    if cut {
+        // The chord at x = 3 leaves the round at x = -5 and a flat at x = 3.
+        let tool = solidcraft_kernel::box_solid(Vec3::new(3.0, -6.0, -1.0), Vec3::new(6.0, 6.0, 9.0)).unwrap();
+        body = less(body, tool);
+    }
+    let mut b = ModelBody::new(BODY.into(), body, feature);
+    b.names = crate::naming::NameCell::known(Arc::new((0..b.body.face_count()).map(|i| format!("F{feature}:face:{i}")).collect()));
+    doc.body_offsets.insert(BODY.into(), frame);
+    let state = crate::ModelState::default().with_bodies(vec![b.clone()]);
+    let model = Model::showing(&doc, Arc::new(state));
+    (doc, model, b)
+}
+
+fn dimension_frames() -> [Mat; 2] {
+    [crate::IDENTITY, [[0.6, 0.8, 0.0, 0.0], [-0.48, 0.36, 0.8, 0.0], [0.64, -0.48, 0.6, 0.0], [17.0, 2.0, 3.0, 1.0]]]
+}
+
+fn dimension_face(body: &ModelBody, index: usize) -> ModelFace {
+    // Model dimensions already have a saved face name when they reach the measurement code.
+    let name = face_names(body)[index].clone();
+    ModelFace { body: body.name.clone(), origin_feature: body.feature, name, path: Vec::new() }
+}
+
+fn dimension_points(found: &Found, value: f64, expected: &[Vec3]) {
+    assert!((found.measured.value - value).abs() < 1e-8, "value: {:?}", found.measured);
+    assert_eq!(found.points.len(), expected.len());
+    for point in expected {
+        assert!(found.points.iter().any(|p| p.dist(*point) < 1e-8), "expected {point:?} in {:?}", found.points);
+    }
+}
+
+#[test]
+fn exact_face_dimensions_pick_the_round_and_flat_overall_bounds() {
+    for frame in dimension_frames() {
+        let (doc, model, _) = dimension_cylinder(true, frame);
+        let basis = Plane::new(Vec3::ZERO, apply_vector(&frame, Vec3::X), apply_vector(&frame, Vec3::Z)).unwrap();
+        let DimensionKind::Faces { a, b, direction } = doc.overall_kind(&model, BODY, &[], &basis, false).unwrap() else {
+            panic!("expected a face-to-face overall dimension");
+        };
+        let got = Lookup::new(&doc, &model).faces(&a, &b, direction, &basis).unwrap();
+        let points = [(-5.0, 0.0), (-5.0, 8.0), (3.0, 0.0), (3.0, 8.0)].map(|(x, z)| apply_point(&frame, Vec3::new(x, 0.0, z)));
+        // The flat face is 8 mm tall on paper. Its two endpoint depths may be either side of the chord.
+        let on_view = |p: Vec3| Vec3::new(p.dot(basis.x), 0.0, p.dot(basis.y));
+        let got = Found { points: got.points.into_iter().map(on_view).collect(), ..got };
+        dimension_points(&got, 8.0, &points.map(on_view));
+    }
+}
+
+#[test]
+fn exact_face_dimensions_read_both_cylinder_silhouettes() {
+    for frame in dimension_frames() {
+        let (doc, model, body) = dimension_cylinder(false, frame);
+        let basis = Plane::new(Vec3::ZERO, apply_vector(&frame, Vec3::X), apply_vector(&frame, Vec3::Z)).unwrap();
+        let index = curved_of(&body).iter().position(|c| matches!(c, Some(Curved::Cylinder(_)))).unwrap();
+        let face = dimension_face(&body, index);
+        assert!(body.cached_mesh().is_none());
+        assert_eq!(doc.seen_cylinder(&model, &face, &basis).unwrap().on, [true; 2]);
+        let got = Lookup::new(&doc, &model).cylinder(&face, &basis).unwrap();
+        let points = [(-5.0, 0.0), (-5.0, 8.0), (5.0, 0.0), (5.0, 8.0)].map(|(x, z)| apply_point(&frame, Vec3::new(x, 0.0, z)));
+        dimension_points(&got, 10.0, &points);
+        assert!(body.cached_mesh().is_none(), "cylinder dimension tessellated the body");
+    }
+}
+
+#[test]
+fn exact_face_dimensions_keep_silhouettes_far_from_the_origin() {
+    let mut frame = crate::IDENTITY;
+    frame[3] = [1e12, 1e12, 0.0, 1.0];
+    let (doc, model, body) = dimension_cylinder(false, frame);
+    let basis = Plane::new(Vec3::ZERO, Vec3::new(0.28, 0.96, 0.0), Vec3::Z).unwrap();
+    let index = curved_of(&body).iter().position(|c| matches!(c, Some(Curved::Cylinder(_)))).unwrap();
+    let face = dimension_face(&body, index);
+    assert!(body.cached_mesh().is_none());
+    assert_eq!(doc.seen_cylinder(&model, &face, &basis).unwrap().on, [true; 2]);
+    assert!(body.cached_mesh().is_none(), "silhouette selection tessellated the body");
+}
+
+#[test]
+fn exact_face_dimensions_reach_the_extrema_of_round_planar_rims() {
+    for frame in dimension_frames() {
+        let (doc, model, body) = dimension_cylinder(false, frame);
+        // The view's horizontal is independent of the seam angle of the circular edges.
+        let across = Vec3::new(0.6, 0.8, 0.0);
+        let basis = Plane::new(Vec3::ZERO, apply_vector(&frame, across), apply_vector(&frame, Vec3::Z)).unwrap();
+        let faces: Vec<_> = (0..body.body.face_count()).filter(|&i| body.body.planar_face(i).is_some()).map(|i| dimension_face(&body, i)).collect();
+        let [a, b] = faces.as_slice() else {
+            panic!("expected two planar caps");
+        };
+        assert!(body.cached_mesh().is_none());
+        let got = Lookup::new(&doc, &model).faces(a, b, LinearDirection::Vertical, &basis).unwrap();
+        let points = [(-5.0, 0.0), (-5.0, 8.0), (5.0, 0.0), (5.0, 8.0)].map(|(x, z)| apply_point(&frame, across * x + Vec3::Z * z));
+        dimension_points(&got, 8.0, &points);
+        assert!(body.cached_mesh().is_none(), "flat face dimension tessellated the body");
+    }
+}
+
 /// The cone with its base of `radius` at z = 0 and its top of `top` (0: an apex) `height` above,
 /// revolved about z as a design's cone is.
 fn cone_solid(radius: f64, top: f64, height: f64) -> solidcraft_kernel::Body {
@@ -1048,7 +1387,7 @@ fn silhouette_piece(b: &solidcraft_kernel::Body, apex: Vec3, towards: Vec3) -> O
 /// where the surfaces meet.
 fn rim_tolerance(b: &solidcraft_kernel::Body, which: fn(&Curved) -> bool) -> f64 {
     let (b, _, rim) = rimmed(b, which);
-    rim.iter().filter_map(|e| b.body.record().edges.get(*e)).map(|e| e.tolerance).fold(0.0, f64::max)
+    rim.iter().filter_map(|e| b.body.try_record().unwrap().edges.get(*e)).map(|e| e.tolerance).fold(0.0, f64::max)
 }
 
 fn reads(got: Option<(f64, f64)>, want: (f64, f64), within: f64) -> bool {
@@ -1254,6 +1593,87 @@ fn a_corner_reads_its_saved_end_of_first_old_or_new() {
     );
 }
 
+/// A midpoint (#32542) is a corner of one named straight edge saved with `end_of_first: midpoint`:
+/// it saves and reads back as it was, and a midpoint of two edges, or of a centre, is refused. It is
+/// a drawing-format change, so a release that reads up to format 26 knows a drawing with one is newer,
+/// not damaged: a point this build can't read, in a newer drawing, sets only its dimension aside. The
+/// rest opens, the notice names it, and a save puts it back as it was.
+#[test]
+fn a_midpoint_saves_and_a_newer_point_is_set_aside_and_kept() {
+    assert!(DRAWING.current() > 26, "a drawing with a midpoint is numbered as one format 26 can read");
+    let middle = |point: BodyPoint| ModelPoint::Body(BodyPoint { end_of_first: Some(EdgeEnd::Midpoint), ..point });
+    let point = middle(body_corner(&["F1:front|F1:top"]));
+    let saved = serde_json::to_value(&point).unwrap();
+    assert_eq!(saved["end_of_first"], "midpoint", "{saved}");
+    assert_eq!(serde_json::from_value::<ModelPoint>(saved).unwrap(), point);
+    check_point(&point).unwrap();
+    assert!(check_point(&middle(body_corner(&["a", "b"]))).is_err(), "a midpoint is of one edge");
+    assert!(check_point(&middle(BodyPoint { centre: true, ..body_corner(&["a"]) })).is_err(), "a centre isn't a midpoint");
+
+    let (mut d, [linear, length, angle]) = measured();
+    let i = d.dimension_index(linear).unwrap();
+    if let DimensionKind::Linear { b, .. } = &mut Arc::make_mut(&mut d.dimensions[i]).kind {
+        *b = point;
+    }
+    d.validate().unwrap();
+    assert_eq!(Drawing::from_json(&d.to_json().unwrap()).unwrap(), d, "it reads back as it was saved");
+
+    let mut future = file(&d);
+    dim(&mut future, &ids::encode(linear))["kind"]["linear"]["b"]["end_of_first"] = json!("future_point");
+    assert!(Drawing::from_json(&future.to_string()).is_err(), "this build's own file refuses a point it can't read");
+    future["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
+    let opened = Drawing::from_json(&future.to_string()).unwrap();
+    assert!(opened.dimension(linear).is_none(), "the dimension with the point is set aside");
+    assert!(opened.dimension(length).is_some() && opened.dimension(angle).is_some(), "the others open");
+    let notice = &opened.newer_file.as_ref().unwrap().not_understood;
+    assert!(notice.iter().any(|entry| entry.starts_with("dimension")), "{notice:?}");
+    assert_eq!(file(&opened)["dimensions"], future["dimensions"], "the dimension goes back as it was");
+}
+
+/// #32542 Q1: a drawing's dimension spacing defaults to the 10 mm every new dimension has always
+/// taken, and is saved only when set: back at the default, the drawing saves as before. A spacing
+/// that is 0, negative, longer than a sheet or not a number is refused, in the record and in a file,
+/// and so is a key the spacing doesn't have. It is a drawing-format change, so a release that reads up
+/// to format 26 knows a drawing with one is newer: a field it doesn't read, in a newer drawing, is set
+/// aside and named, the drawing places at the default, and a save keeps the field as it was.
+#[test]
+fn a_dimension_spacing_saves_only_when_set_and_a_newer_field_is_kept() {
+    assert!(DRAWING.current() > 26, "a drawing with a spacing is numbered as one format 26 can read");
+    let (mut d, [linear, ..]) = measured();
+    let before = d.to_json().unwrap();
+    assert_eq!((d.dimension_spacing(), DimensionSpacing::DEFAULT.offset_mm), (DimensionSpacing::DEFAULT, 10.0));
+    assert!(file(&d).get("dimension_spacing").is_none(), "none saved");
+
+    let wide = DimensionSpacing { offset_mm: 14.0 };
+    d.set_dimension_spacing(wide);
+    d.validate().unwrap();
+    assert_eq!(file(&d)["dimension_spacing"], json!({"offset_mm": 14.0}));
+    assert_eq!(Drawing::from_json(&d.to_json().unwrap()).unwrap().dimension_spacing(), wide, "it reads back");
+    d.set_dimension_spacing(DimensionSpacing::DEFAULT);
+    assert_eq!((d.dimension_spacing, d.to_json().unwrap()), (None, before), "back at the default it saves as before");
+
+    for offset_mm in [0.0, -1.0, MAX_SIDE_MM * 2.0, f64::NAN, f64::INFINITY] {
+        let mut bad = d.clone();
+        bad.dimension_spacing = Some(DimensionSpacing { offset_mm });
+        assert!(bad.validate().is_err(), "{offset_mm}");
+    }
+    for spacing in [json!({"offset_mm": -5.0}), json!({"offset_mm": "wide"}), json!({"offset_mm": 12.0, "gap_mm": 1.0}), json!(12.0)] {
+        let mut bad = file(&d);
+        bad["dimension_spacing"] = spacing.clone();
+        assert!(Drawing::from_json(&bad.to_string()).is_err(), "{spacing}");
+    }
+
+    // The last release reads `dimension_spacing` as this build reads a field it doesn't know.
+    let mut future = file(&d);
+    future["future_spacing"] = json!({"offset_mm": 14.0});
+    assert!(Drawing::from_json(&future.to_string()).is_err(), "this build's own file refuses a field it doesn't read");
+    future["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
+    let opened = Drawing::from_json(&future.to_string()).unwrap();
+    assert_eq!(opened.newer_file.as_ref().unwrap().not_understood, ["field `future_spacing`"]);
+    assert_eq!((opened.dimension_spacing(), opened.dimension(linear).is_some()), (DimensionSpacing::DEFAULT, true), "the rest opens");
+    assert_eq!(file(&opened)["future_spacing"], future["future_spacing"], "a save keeps it as it was");
+}
+
 /// A dimension's tolerance or fit code saves only when set, roundtrips across save/reopen,
 /// leaves older drawings without `tolerance` unchanged, and enforces its validation rules.
 #[test]
@@ -1297,6 +1717,74 @@ fn a_dimension_tolerance_saves_validates_and_formats() {
     assert_eq!(fit_v["dimensions"][i]["tolerance"], json!({"fit": "H7"}));
 }
 
+/// A dimension's role saves only when it is auxiliary or exact, roundtrips, reads as normal in an
+/// older drawing, takes no tolerance, and an auxiliary dimension's number reads in parentheses.
+#[test]
+fn a_dimension_role_saves_refuses_a_tolerance_and_reads_in_parentheses() {
+    let (mut d, [linear, length, _]) = measured();
+    let linear_id = ids::encode(linear);
+    let length_id = ids::encode(length);
+    assert_eq!(dim(&mut file(&d), &linear_id).get("role"), None, "normal: not written");
+    let i = d.dimension_index(linear).unwrap();
+    Arc::make_mut(&mut d.dimensions[i]).role = DimensionRole::Auxiliary;
+    let j = d.dimension_index(length).unwrap();
+    Arc::make_mut(&mut d.dimensions[j]).role = DimensionRole::Exact;
+    d.validate().unwrap();
+    let mut v = file(&d);
+    assert_eq!(dim(&mut v, &linear_id)["role"], json!("auxiliary"));
+    assert_eq!(dim(&mut v, &length_id)["role"], json!("exact"));
+    assert_eq!(Drawing::from_json(&v.to_string()).unwrap(), d);
+
+    dim(&mut v, &linear_id).as_object_mut().unwrap().remove("role");
+    assert_eq!(Drawing::from_json(&v.to_string()).unwrap().dimension(linear).unwrap().role, DimensionRole::Normal);
+
+    let toleranced = refused(&d, |v| dim(v, &length_id)["tolerance"] = json!({"plus": 0.1, "minus": 0.1}));
+    assert!(toleranced.contains("an auxiliary or exact dimension takes no tolerance"), "{toleranced}");
+    assert!(refused(&d, |v| dim(v, &linear_id)["role"] = json!("reference")).starts_with("damaged drawing:"));
+
+    assert_eq!(in_role(DimensionRole::Auxiliary, "80".into()), "(80)");
+    assert_eq!(in_role(DimensionRole::Exact, "80".into()), "80", "a box, drawn around it, not text");
+    assert_eq!(in_role(DimensionRole::Normal, "80 ±0.1".into()), "80 ±0.1");
+}
+
+/// A role is a drawing-format change, so a release that reads up to format 26 knows a drawing with
+/// one is newer, not damaged. A role this build can't read, in a newer drawing, sets only its
+/// dimension aside: the rest opens, the notice names it, and a save puts it back as it was.
+#[test]
+fn a_newer_dimension_role_is_set_aside_and_kept() {
+    assert!(DRAWING.current() > 26, "a drawing with a role is numbered as one format 26 can read");
+    let (d, [linear, length, angle]) = measured();
+    let mut future = file(&d);
+    dim(&mut future, &ids::encode(linear))["role"] = json!("future_role");
+    assert!(Drawing::from_json(&future.to_string()).is_err(), "this build's own file refuses an unknown role");
+
+    future["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
+    let opened = Drawing::from_json(&future.to_string()).unwrap();
+    assert!(opened.dimension(linear).is_none(), "the dimension with the role is set aside");
+    assert!(opened.dimension(length).is_some() && opened.dimension(angle).is_some(), "the others open");
+    let notice = &opened.newer_file.as_ref().unwrap().not_understood;
+    assert!(notice.iter().any(|entry| entry.starts_with("dimension")), "{notice:?}");
+    assert_eq!(file(&opened)["dimensions"], future["dimensions"], "the dimension goes back as it was");
+}
+
+/// A newer drawing (one naming a change this build doesn't know) from before extension lines started
+/// past an edge: the extension step marks a dimension it sets aside, so that record keeps no
+/// original text; saved and reopened, it holds the saved text and the step doesn't run again. Both
+/// are the same drawing: a kept record is its value, its text only how it is written.
+#[test]
+fn a_set_aside_dimension_the_extension_step_marked_reads_back_the_same() {
+    let (d, [linear, _, _]) = measured();
+    let mut older = file(&d);
+    dim(&mut older, &ids::encode(linear))["role"] = json!("future_role");
+    let mut pending: Vec<String> = DRAWING.pending_names().into_iter().filter(|name| name != "dimension-extension-from-point").collect();
+    pending.push("not-a-change-anyone-made".into());
+    older["format_pending"] = json!(pending);
+    let opened = Drawing::from_json(&older.to_string()).unwrap();
+    assert!(opened.newer_file.is_some() && opened.dimension(linear).is_none(), "set aside");
+    let saved = opened.to_json().unwrap();
+    assert_eq!(dim(&mut serde_json::from_str::<Value>(&saved).unwrap(), &ids::encode(linear))["extension_from_point"], json!(true), "marked");
+    assert_eq!(Drawing::from_json(&saved).unwrap(), opened);
+}
 /// A line-intersection point (`ModelPoint::Intersection`) saves as `{"intersection": {"a", "b"}}`,
 /// round-trips cleanly alongside existing body points, exposes both underlying references/paths,
 /// and enforces validation and unknown-field rules on both lines.
@@ -1321,8 +1809,14 @@ fn a_line_intersection_point_saves_validates_and_exposes_both_references() {
         decimals: 2,
         override_text: None,
         tolerance: None,
+        role: Default::default(),
         last_good: None,
         from_model: None,
+        text_height: None,
+        first_end: None,
+        second_end: None,
+        extension_from_point: false,
+        length_format: None,
     })]);
     d.validate().unwrap();
     let dim_id = ids::encode(id);
@@ -1350,4 +1844,40 @@ fn a_line_intersection_point_saves_validates_and_exposes_both_references() {
         refused(&d, |v| dim(v, &dim_id)["kind"]["linear"]["a"]["extra"] = json!(1)).starts_with("damaged drawing:"),
         "unknown field beside intersection"
     );
+}
+
+/// Where one edge ends alone (#30320): a cone with its apex 20 above its base of radius 10,
+/// revolved about z as a design's cone is. Its apex is the end of the seam alone; every other
+/// end has another edge, and the base circle is closed.
+#[test]
+fn a_cones_apex_is_the_end_of_its_seam_alone() {
+    let cone = cone_solid(10.0, 0.0, 20.0);
+    let alone: Vec<(usize, Vec<Vec3>)> = (0..cone.edge_count())
+        .map(|e| (e, lone_vertices(&cone, &[e]).into_iter().filter_map(|v| cone.vertex_point(v)).collect::<Vec<_>>()))
+        .filter(|(_, ends)| !ends.is_empty())
+        .collect();
+    assert_eq!(alone.len(), 1, "only the seam ends alone: {alone:?}");
+    assert!(alone[0].1.len() == 1 && alone[0].1[0].dist(Vec3::new(0.0, 0.0, 20.0)) < 1e-9, "at the apex: {alone:?}");
+}
+
+/// An angle's line (#33251) is saved as an angle's edge always was, bare, or as `{"axis": face}`
+/// for a cylinder's or cone's axis, and reads back as it was saved. An axis with another field, and
+/// an edge wrapped as `{"edge": …}`, are not an angle's line; a face's name past a reference's
+/// limit is refused as an edge's is.
+#[test]
+fn an_angles_line_saves_an_edge_bare_and_an_axis_by_its_face() {
+    let edge = json!({"body": "B", "origin_feature": 1, "name": "F1:front|F1:top"});
+    let axis = json!({"axis": {"body": "B", "origin_feature": 1, "name": "F2:side"}});
+    let read: AngleArm = serde_json::from_value(edge.clone()).unwrap();
+    assert!(matches!(read, AngleArm::Edge(_)), "{read:?}");
+    assert_eq!(serde_json::to_value(&read).unwrap(), edge);
+    let read: AngleArm = serde_json::from_value(axis.clone()).unwrap();
+    assert!(matches!(&read, AngleArm::Axis(line) if line.axis.name == "F2:side"), "{read:?}");
+    assert_eq!(serde_json::to_value(&read).unwrap(), axis);
+    let mut extra = axis.clone();
+    extra["side"] = json!("near");
+    assert!(serde_json::from_value::<AngleArm>(extra).is_err());
+    assert!(serde_json::from_value::<AngleArm>(json!({"edge": edge})).is_err());
+    let long = ModelFace { body: "B".into(), origin_feature: 1, name: "F".repeat(MAX_REFERENCE_NAME_BYTES + 1), path: Vec::new() };
+    assert!(check_arm(&AngleArm::axis(long)).is_err());
 }

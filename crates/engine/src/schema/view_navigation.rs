@@ -83,10 +83,8 @@ pub struct ZoomTool {
     pub on: Option<bool>,
 }
 
-/// Show or hide a viewport display setting: the Grid, the Ground Shadow or Continuous Orbit. The
-/// three commands read the one key the same way (`cmd/view_navigation.rs`'s `view_toggle`), so one
-/// contract describes all three. Omitting the key asks the UI to toggle the setting; `null` is not
-/// omitting it, which is what the handlers have always refused.
+/// Viewport settings such as Grid and Quick Measurement share `view_toggle` and this contract.
+/// Omitting the key asks the UI to toggle the setting. An explicit `null` is invalid.
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DisplayToggleParams {
@@ -215,10 +213,11 @@ pub struct StandardViewParams {
     pub camera: Option<CameraParam>,
 }
 
-/// Look straight at the first selected planar face or plane, centred on the point it was picked
-/// at (a plane: its origin); asked again while already facing it, look from the other side.
-/// Keeps the camera's distance, projection and up axis. Needs a planar face or plane in the
-/// selection. Display only: the design isn't changed and nothing is added to undo.
+/// Look straight at the first selected planar face, plane or profile of a finished sketch, centred
+/// on the point it was picked at (a plane: its origin; a profile: its centroid); asked again while
+/// already facing it, look from the other side. Keeps the camera's distance, projection and up
+/// axis. Needs one of these in the selection. Display only: the design isn't changed and nothing
+/// is added to undo.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct NormalToParams {
@@ -235,6 +234,7 @@ pub struct NormalToParams {
 pub struct CameraReply {
     /// The camera now.
     #[schemars(with = "CameraParam")]
+    #[serde(serialize_with = "solidcraft_viewport::serialize_captured")]
     pub camera: solidcraft_viewport::Camera,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -763,6 +763,8 @@ pub enum NavigateAction {
     Counterclockwise,
     /// Turn half a turn about the screen's vertical axis, retaining screen up.
     TurnAround,
+    /// Roll back to zero, keeping where the camera looks.
+    Level,
     /// The isometric view, framed on the whole model.
     Home,
     /// Frame the whole model.
@@ -846,7 +848,7 @@ reads!(navigate_free_orbit -> bool, "free_orbit must be a boolean");
 /// A pan or orbit's `delta` and an orbit's `viewport` are read in two steps, as the handler
 /// does: a point, then its bounds, each with its own message.
 fn bounded_point_key<'de, D: Deserializer<'de>>(d: D, key: &str, in_bounds: fn(Vec2) -> bool, out_of_bounds: &str) -> Result<Option<Vec2>, D::Error> {
-    let point = read_with(d, &format!("`{key}` must be a point [x, y]"), crate::params::vec2)?;
+    let point = read_with(d, &format!("`{key}` must be a point [x, y] of numbers (each below 1e9 in size)"), crate::params::vec2)?;
     match point {
         Some(p) if !in_bounds(p) => Err(serde::de::Error::custom(whole(out_of_bounds))),
         point => Ok(point),
@@ -894,8 +896,8 @@ pub struct NavigateParams {
     #[schemars(schema_with = "point3_schema")]
     pub direction: Option<Vec3>,
     /// A turn without `direction`: left, right, up or down turn the view `degrees`, clockwise and
-    /// counterclockwise roll it a quarter turn, home shows the isometric view framed, fit frames
-    /// the model. Turn Around turns half a turn about screen up.
+    /// counterclockwise roll it a quarter turn, level rolls it back to zero, home shows the
+    /// isometric view framed, fit frames the model. Turn Around turns half a turn about screen up.
     #[serde(default, deserialize_with = "navigate_action", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "NavigateAction")]
     pub action: Option<NavigateAction>,
@@ -1006,6 +1008,7 @@ fn navigate_form(p: &serde_json::Map<String, Value>) -> Result<NavigateParams, s
 pub struct NavigateResult {
     /// The camera now.
     #[schemars(with = "CameraParam")]
+    #[serde(serialize_with = "solidcraft_viewport::serialize_captured")]
     pub camera: solidcraft_viewport::Camera,
     /// Frame the whole model from the new direction.
     pub fit: bool,

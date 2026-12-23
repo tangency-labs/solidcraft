@@ -141,6 +141,7 @@ fn drag_frames_settle_where_the_reach_does_and_leave_out_the_report() {
         axis: None,
         joints: None,
         path: Vec::new(),
+        scope: Default::default(),
     };
     let told = full(&s.doc, &st, &r).unwrap();
     assert!(!told.limits.is_empty(), "{told:?}");
@@ -195,6 +196,7 @@ fn a_hinge_follows_a_pointer_far_from_its_axis_frame_by_frame() {
         axis: None,
         joints: None,
         path: Vec::new(),
+        scope: Default::default(),
     };
     let angle = |doc: &solidcraft_doc::Document| doc.assembly.joints.iter().find(|j| j.name == "Shoulder").map_or(0.0, |j| j.values[0]).to_degrees();
     let mut pose = (*s.doc).clone();
@@ -236,7 +238,15 @@ fn a_frame_cut_at_a_limit_ends_on_it_and_the_other_values_go_on() {
     let value = |doc: &solidcraft_doc::Document, joint: &str| doc.assembly.joints.iter().find(|j| j.name == joint).map_or(f64::NAN, |j| j.values[0]);
     // Which way along X the slider's value falls toward its limit at 0: the way a reach to +10
     // could not go.
-    let probe = Reach { occurrence: table, point: Vec3::ZERO, to: Vec3::new(10.0, 0.0, 0.0), axis: None, joints: None, path: Vec::new() };
+    let probe = Reach {
+        occurrence: table,
+        point: Vec3::ZERO,
+        to: Vec3::new(10.0, 0.0, 0.0),
+        axis: None,
+        joints: None,
+        path: Vec::new(),
+        scope: Default::default(),
+    };
     let rose = solidcraft_doc::joints::reach(&s.doc, &st, &probe).is_ok_and(|told| told.values.values().any(|q| q.first().is_some_and(|v| *v > 5.0)));
     let toward_zero = if rose { -1.0 } else { 1.0 };
     let (mut short, mut frozen) = (Vec::new(), Vec::new());
@@ -252,7 +262,7 @@ fn a_frame_cut_at_a_limit_ends_on_it_and_the_other_values_go_on() {
         for frame in 0..24 {
             let y = if frame < 12 { 40.0 } else { 80.0 };
             let to = Vec3::new(toward_zero * (25.0 + 0.01 * f64::from(k)), y, 0.0);
-            let r = Reach { occurrence: table, point: Vec3::ZERO, to, axis: None, joints: None, path: Vec::new() };
+            let r = Reach { occurrence: table, point: Vec3::ZERO, to, axis: None, joints: None, path: Vec::new(), scope: Default::default() };
             super::reach_preview(&mut pose, &st, &r, &mut carry).unwrap();
         }
         if value(&pose, "X") != 0.0 {
@@ -315,7 +325,8 @@ fn a_reach_held_at_a_limit_settles_quickly() {
     let at = Vec3::new(-36.672, -2.706, 14.855);
     for k in [1.0, 2.0] {
         let to = Vec3::new(at.x, at.y + 2.0 * k, at.z + 1.5 * k);
-        let ask = solidcraft_doc::joints::Reach { occurrence: plate, point: at, to, axis: None, joints: None, path: Vec::new() };
+        let ask =
+            solidcraft_doc::joints::Reach { occurrence: plate, point: at, to, axis: None, joints: None, path: Vec::new(), scope: Default::default() };
         let st = s.model.state();
         let first = solidcraft_doc::joints::reach(&s.doc, &st, &ask).unwrap_or_default();
         // A tenth of the 200 000 placements one solve may spend; the crawl spent all of them.
@@ -495,7 +506,15 @@ fn a_ball_held_on_its_cone_follows_the_pointer_and_stops_with_it() {
     let st = s.model.state();
     let stick = occ(&s, "Stick");
     let grab = Vec3::new(-4.0, -10.0, 3.0);
-    let at = |t: f64| Reach { occurrence: stick, point: grab, to: grab + Vec3::new(15.0, 0.0, 15.0) * t, axis: None, joints: None, path: Vec::new() };
+    let at = |t: f64| Reach {
+        occurrence: stick,
+        point: grab,
+        to: grab + Vec3::new(15.0, 0.0, 15.0) * t,
+        axis: None,
+        joints: None,
+        path: Vec::new(),
+        scope: Default::default(),
+    };
     let held = |doc: &solidcraft_doc::Document| solidcraft_doc::apply_point(&solidcraft_doc::joints::occurrence_world(doc, stick), grab);
     let pitch = |doc: &solidcraft_doc::Document| doc.assembly.joints.iter().find(|j| j.name == "Ball").map_or(f64::NAN, |j| j.values[1].to_degrees());
 
@@ -686,7 +705,15 @@ fn a_drag_frame_past_a_limit_on_a_closed_loop_ends_on_the_limit() {
     for angle in [-6.0_f64, -40.0, -40.0] {
         let a = start + angle.to_radians();
         let to = o4 + Vec3::new(40.0 * a.det_cos(), 40.0 * a.det_sin(), 0.0);
-        let r = solidcraft_doc::joints::Reach { occurrence: rocker, point: local, to, axis: None, joints: None, path: Vec::new() };
+        let r = solidcraft_doc::joints::Reach {
+            occurrence: rocker,
+            point: local,
+            to,
+            axis: None,
+            joints: None,
+            path: Vec::new(),
+            scope: Default::default(),
+        };
         assert!(super::reach_preview(&mut pose, &st, &r, &mut carry).is_ok());
     }
     let value = pose.assembly.joints.iter().find(|j| j.name == "Rocker").map_or(0.0, |j| j.values[0]).to_degrees();
@@ -711,7 +738,15 @@ fn a_reach_from_the_last_frames_start_ends_where_the_frames_showed() {
         let a = start + angle.to_radians();
         let to = o4 + Vec3::new(40.0 * a.det_cos(), 40.0 * a.det_sin(), 0.0);
         let before = pose.assembly.joints.iter().map(|j| (j.id, j.values.clone())).collect();
-        let r = solidcraft_doc::joints::Reach { occurrence: rocker, point: local, to, axis: None, joints: None, path: Vec::new() };
+        let r = solidcraft_doc::joints::Reach {
+            occurrence: rocker,
+            point: local,
+            to,
+            axis: None,
+            joints: None,
+            path: Vec::new(),
+            scope: Default::default(),
+        };
         assert!(super::reach_preview(&mut pose, &s.model.state(), &r, &mut carry).is_ok());
         last = Some((before, to));
     }
@@ -751,7 +786,15 @@ fn a_mirror_image_follows_its_part_in_a_joint_drags_frames() {
     let to = Vec3::new(0.0, 20.0, 0.0);
     let mut pose = (*s.doc).clone();
     let mut carry = solidcraft_doc::joints::FrameCarry::default();
-    let r = solidcraft_doc::joints::Reach { occurrence: upper, point: Vec3::new(20.0, 0.0, 0.0), to, axis: None, joints: None, path: Vec::new() };
+    let r = solidcraft_doc::joints::Reach {
+        occurrence: upper,
+        point: Vec3::new(20.0, 0.0, 0.0),
+        to,
+        axis: None,
+        joints: None,
+        path: Vec::new(),
+        scope: Default::default(),
+    };
     for _ in 0..60 {
         super::reach_preview(&mut pose, &st, &r, &mut carry).unwrap();
     }
@@ -1074,4 +1117,263 @@ fn reach_works_when_design_has_more_than_max_loops_in_unrelated_groups() {
     let r = reach(&mut s, "Fore", tip, json!({"point": pt(to)}));
     assert_eq!(r["reached"], true, "{r}");
     assert!(place(&s, "Fore", tip).dist(to) < 1e-6, "{:?}", place(&s, "Fore", tip));
+}
+
+/// A two-link arm about +Z (Shoulder at the origin, Elbow at x 60) whose fore link is a plate 0.2
+/// thick (x 60..100, z 4..8), in a contact set with a grounded post out of its reach. Spaced evenly at a
+/// quarter of the thinnest part, a reach across half a turn would take some 12000 positions; spaced by
+/// how far the plate really comes to the post, some 24. `contact` turns contact sets on or off.
+fn thin_arm(contact: bool) -> Session {
+    let mut s = Session::default();
+    part(&mut s, "Base", [-1.0, -1.0, -1.0]);
+    let base = occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    for (name, corner, size) in [
+        ("Upper", [2.0, -2.0, 0.0], [58.0, 4.0, 4.0]),
+        ("Fore", [60.0, -0.1, 4.0], [40.0, 0.2, 4.0]),
+        ("Post", [-5.0, -135.0, 0.0], [10.0, 10.0, 8.0]),
+    ] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": size[0], "width": size[1], "height": size[2], "corner": corner}));
+    }
+    let post = occ(&s, "Post");
+    run(&mut s, "occurrence.ground", json!({"occurrence": post, "grounded": true}));
+    pin(&mut s, "revolute", "Shoulder", "Base", "Upper", Vec3::ZERO, Vec3::Z);
+    pin(&mut s, "revolute", "Elbow", "Upper", "Fore", Vec3::new(60.0, 0.0, 0.0), Vec3::Z);
+    run(&mut s, "contact.create", json!({"occurrences": ["Fore", "Post"]}));
+    run(&mut s, "contact.enable_sets", json!({"enabled": contact}));
+    s
+}
+
+/// A reach whose drive needs more contact checks than one drive may make goes as far as they allow,
+/// says so, and the next reach goes on from there: the same reach a few times over gets there. It
+/// used to fail whole, leaving the arm where it was, at every step of a drag to a far point. The test
+/// lets a drive check 8 positions (the arm's reach needs some 24), out of samples as the budget says.
+#[test]
+fn a_reach_past_the_contact_check_budget_goes_as_far_as_it_allows_and_on_from_there() {
+    use crate::cmd::motion::contact_sweep::counts;
+    counts::checks(Some(8));
+    let tip = Vec3::new(100.0, 0.0, 6.0);
+    let to = Vec3::new(-80.0, 20.0, 6.0);
+    let mut s = thin_arm(true);
+    let mut miss = place(&s, "Fore", tip).dist(to);
+    let mut steps = 0;
+    loop {
+        let r = reach(&mut s, "Fore", tip, json!({"point": pt(to)}));
+        steps += 1;
+        let now = place(&s, "Fore", tip).dist(to);
+        let collisions = run(&mut s, "contact.check", json!({}));
+        assert!(collisions["collisions"].as_array().is_some_and(Vec::is_empty), "{collisions}");
+        assert!(r["stopped_by_contact"].is_null() && r["stopped_by_limit"].is_null() && r["stopped_by_loop"].is_null(), "{r}");
+        if r["reached"] == true {
+            assert!(r.get("stopped_by_budget").is_none(), "{r}");
+            break;
+        }
+        let b = &r["stopped_by_budget"];
+        assert!(b["budget"] == "samples" && b["fraction"].as_f64().is_some_and(|f| f > 0.0 && f < 1.0), "step {steps}: {r}");
+        assert!(r["moved"] == true && now < miss - 1.0, "step {steps}: {miss} to {now}: {r}");
+        assert!(steps < 8, "step {steps}: {r}");
+        miss = now;
+    }
+    counts::checks(None);
+    assert!(steps >= 2, "one drive took it all the way");
+    assert!(place(&s, "Fore", tip).dist(to) < 1e-6);
+    // With contact sets off, nothing is checked: one step.
+    let mut s = thin_arm(false);
+    let r = reach(&mut s, "Fore", tip, json!({"point": pt(to)}));
+    assert!(r["reached"] == true && r.get("stopped_by_budget").is_none(), "{r}");
+}
+
+/// A frame of a drag (`frame_checks`) checks no more positions for contact than it says: a reach far
+/// ahead goes part of the way, clear, and says the frame stopped it; the same reach again goes on from
+/// there and in a few steps ends where one reach without the limit does. A limit the reach does not
+/// come to changes nothing.
+#[test]
+fn a_frame_with_few_contact_checks_goes_part_of_the_way_and_its_steps_end_where_one_reach_does() {
+    use crate::cmd::motion::contact_sweep::counts;
+    let tip = Vec3::new(100.0, 0.0, 6.0);
+    let to = Vec3::new(-80.0, 20.0, 6.0);
+    let mut whole = thin_arm(true);
+    counts::take_checked();
+    let one = reach(&mut whole, "Fore", tip, json!({"point": pt(to)}));
+    let needed = counts::take_checked();
+    assert!(one["reached"] == true && one.get("stopped_by_budget").is_none() && needed > 8, "{needed} checks: {one}");
+    let end = place(&whole, "Fore", tip);
+    let mut s = thin_arm(true);
+    let r = reach(&mut s, "Fore", tip, json!({"point": pt(to), "frame_checks": needed}));
+    assert_eq!(r, one);
+    assert_eq!(place(&s, "Fore", tip), end);
+    let mut s = thin_arm(true);
+    let mut miss = place(&s, "Fore", tip).dist(to);
+    let mut steps = 0;
+    assert_eq!(counts::take_checked(), needed, "the reach limited to what it needs checks as many");
+    loop {
+        let r = reach(&mut s, "Fore", tip, json!({"point": pt(to), "frame_checks": 4}));
+        steps += 1;
+        let checked = counts::take_checked();
+        assert!(checked <= 4, "step {steps}: {checked} checks: {r}");
+        let collisions = run(&mut s, "contact.check", json!({}));
+        assert!(collisions["collisions"].as_array().is_some_and(Vec::is_empty), "{collisions}");
+        assert!(r["stopped_by_contact"].is_null() && r["stopped_by_limit"].is_null() && r["stopped_by_loop"].is_null(), "{r}");
+        if r["reached"] == true {
+            assert!(r.get("stopped_by_budget").is_none(), "{r}");
+            break;
+        }
+        let b = &r["stopped_by_budget"];
+        assert!(b["budget"] == "frame" && b["fraction"].as_f64().is_some_and(|f| f > 0.0 && f < 1.0), "step {steps}: {r}");
+        let now = place(&s, "Fore", tip).dist(to);
+        assert!(r["moved"] == true && now < miss - 1.0, "step {steps}: {miss} to {now}: {r}");
+        assert!(steps < 20, "step {steps}: {r}");
+        miss = now;
+    }
+    assert!(steps >= 3, "{steps} steps of 4 checks for {needed}");
+    assert!(place(&s, "Fore", tip).dist(end) < 1e-6, "{:?} {end:?}", place(&s, "Fore", tip));
+}
+
+/// A frame whose checks are enough for the reach to come to a contact says the contact stopped it, not
+/// the frame; frames of one check each come to the same contact over more steps.
+#[test]
+fn a_frame_a_contact_stops_within_its_checks_says_so_and_fewer_checks_come_to_the_same_contact() {
+    use crate::cmd::motion::contact_sweep::counts;
+    let (grab, near_face) = (Vec3::new(25.0, 5.0, 5.0), Vec3::new(20.0, 5.0, 5.0));
+    let mut whole = blocks_on_a_rail(true);
+    let to = place(&whole, "B", grab) - Vec3::new(25.0, 0.0, 0.0);
+    counts::take_checked();
+    let one = reach(&mut whole, "B", grab, json!({"point": pt(to)}));
+    let needed = counts::take_checked();
+    assert!(one["stopped_by_contact"].is_object() && needed >= 2, "{needed} checks: {one}");
+    let x = place(&whole, "B", near_face).x;
+    let mut s = blocks_on_a_rail(true);
+    let r = reach(&mut s, "B", grab, json!({"point": pt(to), "frame_checks": needed}));
+    assert!(r["stopped_by_contact"].is_object() && r.get("stopped_by_budget").is_none(), "{r}");
+    assert_eq!(place(&s, "B", near_face).x, x);
+    let mut s = blocks_on_a_rail(true);
+    let mut steps = 0;
+    let r = loop {
+        let r = reach(&mut s, "B", grab, json!({"point": pt(to), "frame_checks": 1}));
+        steps += 1;
+        let collisions = run(&mut s, "contact.check", json!({}));
+        assert!(collisions["collisions"].as_array().is_some_and(Vec::is_empty), "{collisions}");
+        if r["stopped_by_budget"]["budget"] != "frame" {
+            break r;
+        }
+        assert!(r["moved"] == true && steps < 50, "step {steps}: {r}");
+    };
+    let at = place(&s, "B", near_face).x;
+    assert!(steps >= 2 && r["stopped_by_contact"].is_object(), "{steps} steps: {r}");
+    assert!((10.0 - 1e-6..10.0 + 1e-3).contains(&at) && (at - x).abs() < 1e-3, "B's face at x = {at}, one reach's at {x}");
+}
+
+/// The arm of [`arm`] with a hand, its Fore and Hand inside a `Forearm` sub-assembly: the Wrist
+/// joins two parts inside it, the Elbow joins it to the Upper arm outside.
+fn arm_with_forearm_subassembly() -> Session {
+    let mut s = Session::default();
+    part(&mut s, "Base", [-1.0, -1.0, -1.0]);
+    part(&mut s, "Upper", [30.0, -1.0, -1.0]);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Forearm", "grounded": false}));
+    for (name, corner) in [("Fore", [80.0, -1.0, -1.0]), ("Hand", [110.0, -1.0, -1.0])] {
+        run(&mut s, "component.activate", json!({"component": "Forearm"}));
+        run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": corner}));
+    }
+    let forearm = s.doc.find_component("Forearm").unwrap_or(0);
+    assert!(
+        ["Fore", "Hand"].iter().all(|name| s.doc.occurrence_of(s.doc.find_component(name).unwrap_or(0)).is_some_and(|o| o.parent == forearm)),
+        "Fore and Hand sit in Forearm"
+    );
+    let base = occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    pin(&mut s, "revolute", "Shoulder", "Base", "Upper", Vec3::ZERO, Vec3::Z);
+    pin(&mut s, "revolute", "Elbow", "Upper", "Fore", Vec3::new(60.0, 0.0, 0.0), Vec3::Z);
+    pin(&mut s, "revolute", "Wrist", "Fore", "Hand", Vec3::new(100.0, 0.0, 0.0), Vec3::Z);
+    run(&mut s, "joint.drive", json!({"joint": "Elbow", "value": 30}));
+    s
+}
+
+/// The joints' values, by name.
+fn values_of(s: &mut Session, names: &[&str]) -> Vec<f64> {
+    names.iter().map(|name| value(s, name)).collect()
+}
+
+/// `scope: joint` moves only the part's own joint: the hand turns about the wrist, the rest of
+/// the arm stays; the default moves the whole chain.
+#[test]
+fn a_reach_scoped_to_its_joint_moves_only_that_joint() {
+    let tip = Vec3::new(120.0, 0.0, 0.0);
+    let to = Vec3::new(70.0, 60.0, 0.0);
+    let mut s = arm(true, 30.0);
+    let before = values_of(&mut s, &["Shoulder", "Elbow", "Wrist"]);
+    let r = reach(&mut s, "Hand", tip, json!({"point": pt(to), "scope": "joint"}));
+    assert_eq!(r["moved"], true, "{r}");
+    let after = values_of(&mut s, &["Shoulder", "Elbow", "Wrist"]);
+    assert_eq!(after[..2], before[..2], "the shoulder and elbow stay: {r}");
+    assert!((after[2] - before[2]).abs() > 1.0, "the wrist turns: {r}");
+    assert_eq!(r["values"].as_array().map(Vec::len), Some(1), "{r}");
+    // The same reach without a scope moves the whole chain onto the point.
+    let mut s = arm(true, 30.0);
+    let r = reach(&mut s, "Hand", tip, json!({"point": pt(to)}));
+    assert_eq!(r["reached"], true, "{r}");
+    let whole = values_of(&mut s, &["Shoulder", "Elbow", "Wrist"]);
+    assert!((whole[0] - before[0]).abs() > 1e-3, "the shoulder moves too: {r}");
+}
+
+/// `scope: subassembly` moves only the joints inside the sub-assembly the part sits in: dragging
+/// the hand turns the wrist and leaves the elbow, which places the sub-assembly, where it is. The
+/// forearm itself has no joint of its chain inside it, so it can't move; at the top of the
+/// assembly the whole chain moves.
+#[test]
+fn a_reach_scoped_to_its_subassembly_keeps_the_joints_outside_it() {
+    let tip = Vec3::new(120.0, 0.0, 0.0);
+    let to = Vec3::new(70.0, 60.0, 0.0);
+    let mut s = arm_with_forearm_subassembly();
+    let before = values_of(&mut s, &["Shoulder", "Elbow", "Wrist"]);
+    let r = reach(&mut s, "Hand", tip, json!({"point": pt(to), "scope": "subassembly"}));
+    assert_eq!(r["moved"], true, "{r}");
+    let after = values_of(&mut s, &["Shoulder", "Elbow", "Wrist"]);
+    assert_eq!(after[..2], before[..2], "the shoulder and elbow stay: {r}");
+    assert!((after[2] - before[2]).abs() > 1.0, "the wrist turns: {r}");
+    let r = reach(&mut s, "Fore", Vec3::new(100.0, 0.0, 0.0), json!({"point": pt(to), "scope": "subassembly"}));
+    assert_eq!(r["moved"], false, "{r}");
+    assert!(r["reason"].as_str().is_some_and(|why| why.contains("subassembly")), "{r}");
+    // The upper arm sits at the top of the assembly: its whole chain (the shoulder) moves.
+    let r = reach(&mut s, "Upper", Vec3::new(60.0, 0.0, 0.0), json!({"point": [0, 60, 0], "scope": "subassembly"}));
+    assert_eq!((&r["reached"], &r["moved"]), (&json!(true), &json!(true)), "{r}");
+}
+
+#[test]
+fn a_reach_refuses_an_unknown_scope() {
+    let mut s = arm(false, 30.0);
+    let p = json!({"occurrence": "Fore", "point": [50, 50, 0], "scope": "everything"});
+    let e = s.execute("joint.reach", &p).expect_err("refused");
+    assert!(e.to_string().contains("`scope` must be chain, subassembly or joint"), "{e}");
+}
+
+/// A motion link that carries a value in from a joint outside the subassembly does not move that
+/// joint under `scope: subassembly`: with the Wrist driven by the Shoulder, a drag on the Hand
+/// leaves the Shoulder where it is (and so the Wrist, whose value is the link's), and says why.
+#[test]
+fn a_subassembly_reach_keeps_a_linked_joint_outside_it_still() {
+    let tip = Vec3::new(120.0, 0.0, 0.0);
+    let mut s = arm_with_forearm_subassembly();
+    run(&mut s, "joint.motion_link", json!({"a": "Shoulder", "b": "Wrist", "ratio": 1}));
+    let before = values_of(&mut s, &["Shoulder", "Elbow", "Wrist"]);
+    let r = reach(&mut s, "Hand", tip, json!({"point": [70, 60, 0], "scope": "subassembly"}));
+    assert_eq!(r["moved"], false, "{r}");
+    assert!(r["reason"].as_str().is_some_and(|why| why.contains("subassembly")), "{r}");
+    assert_eq!(values_of(&mut s, &["Shoulder", "Elbow", "Wrist"]), before, "nothing outside the subassembly moved: {r}");
+    // The whole chain still reaches through the link.
+    let r = reach(&mut s, "Hand", tip, json!({"point": [70, 60, 0]}));
+    assert_eq!(r["moved"], true, "{r}");
+}
+
+/// A scope whose joints the `joints` list leaves out says so, rather than that its joint can't
+/// move.
+#[test]
+fn a_scope_the_joints_given_leave_out_says_so() {
+    let mut s = arm(true, 30.0);
+    let r = reach(&mut s, "Hand", Vec3::new(120.0, 0.0, 0.0), json!({"point": [70, 60, 0], "scope": "joint", "joints": ["Shoulder"]}));
+    assert_eq!(r["moved"], false, "{r}");
+    assert_eq!(r["reason"], "none of the joints given is in the scope asked for", "{r}");
 }

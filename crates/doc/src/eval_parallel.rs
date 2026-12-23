@@ -23,8 +23,8 @@ use solidcraft_kernel as kernel;
 use super::{
     CachedEval, Change, ComponentDigests, Document, EvalCache, EvalKey, EvalValidationGuard, Feature, FeatureKind, FeatureResult, FrameBodies,
     IMPORT_HEALS, ImportDigests, ModelState, Primed, ReplayHistory, SourceStates, Value, absorb_sheet_cuts, append_warning, check_kept,
-    copy_instances, depth_digest, eval_feature, fingerprint, naming_feature, note_cut_cavity, note_join_apart, now, overlap, own_copies, own_inputs,
-    param_names, track_altered_sheets, with_named_face_points,
+    copy_instances, depth_digest, eval_feature, fingerprint, naming_feature, note_cut_cavity, note_cut_removed, note_join_apart, now, overlap,
+    own_copies, own_inputs, param_names, track_altered_sheets, with_named_face_points,
 };
 
 #[cfg(test)]
@@ -124,15 +124,15 @@ fn import_reads_key(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature,
 }
 
 enum ImportPayload {
-    Step { step: Arc<str>, digest: u64 },
+    Step { step: Arc<str>, digest: u64, closed_surface_models: bool },
     Records { records: kernel::SharedRecords, digest: u64 },
 }
 
 impl ImportPayload {
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Step { step: a, digest: da }, Self::Step { step: b, digest: db }) => {
-                da == db && a.len() == b.len() && (Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref())
+            (Self::Step { step: a, digest: da, closed_surface_models: ca }, Self::Step { step: b, digest: db, closed_surface_models: cb }) => {
+                da == db && ca == cb && a.len() == b.len() && (Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref())
             }
             (Self::Records { records: a, digest: da }, Self::Records { records: b, digest: db }) => da == db && a == b,
             _ => false,
@@ -230,7 +230,8 @@ pub(super) fn prefetch_imports(
             }
             None => {
                 let d = import_digests.get(f.id, step).unwrap_or(0);
-                ((0u8, d, step.len()), ImportPayload::Step { step: step.clone(), digest: d })
+                let tag = if f.closed_surface_models { 2u8 } else { 0u8 };
+                ((tag, d, step.len()), ImportPayload::Step { step: step.clone(), digest: d, closed_surface_models: f.closed_surface_models })
             }
         };
         let existing = by_digest.get(&bucket_key).and_then(|indices| indices.iter().copied().find(|&idx| jobs[idx].payload.same(&payload)));
@@ -258,8 +259,8 @@ pub(super) fn prefetch_imports(
             return None;
         }
         match &job.payload {
-            ImportPayload::Step { step, .. } => {
-                let imp = kernel::step_import_shared_with_workers(step, inner).ok()?;
+            ImportPayload::Step { step, closed_surface_models, .. } => {
+                let imp = kernel::step_import_shared_with_workers_mode(step, inner, *closed_surface_models).ok()?;
                 if kernel::watch::cancelled() {
                     return None;
                 }
@@ -271,7 +272,7 @@ pub(super) fn prefetch_imports(
                 if kernel::watch::cancelled() {
                     return None;
                 }
-                let digest = records.digest().ok()?.sha256.clone();
+                let digest = solidcraft_kernel::records_digest(records).ok()?.sha256.clone();
                 Some((imp, digest))
             }
         }
@@ -567,6 +568,7 @@ fn eval_component_chain(
         let mut next = (*state).clone();
         next.reserved_body_names.clone_from(&step.reserved);
         next.frame_bodies = Arc::downgrade(frame_bodies);
+        next.fingerprint_texts = Arc::downgrade(&import_digests.texts);
         for b in &mut next.bodies {
             b.made = crate::lineage::Made::Before;
         }
@@ -611,7 +613,7 @@ fn eval_component_chain(
                 let thin = matches!(&f.kind, FeatureKind::Extrude { thin: Some(_), .. });
                 for (sketch, sel) in f.kind.profile_sels() {
                     if let (false, Some(ss)) = (thin, state.sketch(sketch)) {
-                        for note in crate::profile_fallback_notes(ss, sel) {
+                        for note in crate::profile_fallback_notes(ss, sel).into_iter().chain(crate::crossing_loop_notes(ss, sel, f)) {
                             append_warning(&mut warning, note);
                         }
                     }
@@ -623,6 +625,8 @@ fn eval_component_chain(
             r.and_then(|()| {
                 absorb_sheet_cuts(doc, &state, &mut next, f, validation, &mut warning).map_err(|e| kernel::KernelError::Failed(e.to_string()))
             })
+            // Only once the cut is kept: a refused sheet cut leaves the bodies in the model.
+            .map(|()| note_cut_removed(doc, &state, &next, f, &mut warning))
         };
         #[cfg(test)]
         let (r, counts) = cost_tests::measure(run_step);
@@ -663,6 +667,7 @@ fn eval_component_chain(
             import_report,
             repair,
             lost_projections: None,
+            refused_faces: None,
             ms,
             state: change,
             unchecked: None,
@@ -708,10 +713,7 @@ fn stamp_local(
     for b in &mut next.bodies {
         b.envelope = envelopes.contains(&b.feature);
         if !b.transferred {
-            b.component = match doc.body_components.get(&b.name) {
-                Some(c) => *c,
-                None => feature_component.get(&b.feature).copied().unwrap_or(0),
-            };
+            b.component = super::stamped_component(&doc.body_components, feature_component, b);
         }
     }
 }
@@ -745,7 +747,7 @@ mod tests {
     }
 
     fn records_box(origin: Vec3, size: Vec3, name: &str) -> kernel::SharedRecords {
-        let brep = kernel::box_solid(origin, origin + size).unwrap().record().clone();
+        let brep = kernel::box_solid(origin, origin + size).unwrap().try_record().unwrap().clone();
         let face_origin = (0..brep.faces.len() as u64).collect();
         kernel::SharedRecords::new(kernel::ImportRecords::new(
             vec![kernel::RecordBody {
@@ -898,6 +900,9 @@ mod tests {
                         flip: false,
                         body: Some(BodyName(body_name)),
                         tangent_chain: false,
+                        measure: crate::ChamferMeasure::NEW,
+                        corner: crate::ChamferCorner::Mitre,
+                        overflow: crate::FilletOverflow::NEW_CHAMFER,
                     },
                     Some(&format!("Chamfer{k}")),
                 )

@@ -241,8 +241,93 @@ impl ToleranceSnapshot {
 /// Propagates cancellation and hard topology/kernel errors. Soft candidate failures are rolled
 /// back and recorded in [`PeriodicSeamHealed::refused_faces`].
 pub fn heal_periodic_seams(k: &mut Kernel, b: &mut Brep) -> Result<PeriodicSeamHealed> {
+    let faces = b.face_list().to_vec();
+    heal_seams_of(k, b, &faces, Plans::All)
+}
+
+/// Moves the seam of each of `faces` that fails a seam or vertex-sector check (as
+/// [`heal_periodic_seams`] finds them) into the widest gap its boundary leaves round the turn,
+/// and nothing else: the face keeps its id, its edges and its vertices, and only its surface's
+/// parameterisation and its trims change ([`SeamHealKind::MovedSeam`]). A face with no such gap,
+/// or whose moved seam would not pass the checks or would grow a tolerance, is left as it was
+/// and listed in [`PeriodicSeamHealed::refused_faces`]. For an operation whose result names its
+/// faces and edges (a boolean, #4280): a seam is the surface's parameterisation, not a feature of
+/// the body, so moving it changes no point of the body.
+///
+/// # Errors
+/// As [`heal_periodic_seams`].
+pub fn move_seams_of(k: &mut Kernel, b: &mut Brep, faces: &[FaceId]) -> Result<PeriodicSeamHealed> {
+    heal_seams_of(k, b, faces, Plans::MoveOnly)
+}
+
+/// Whether edge `e` runs along a seam of face `f`'s surface: in a periodic direction of the
+/// surface, every point sampled along the edge's trim on `f` lies within a hundredth of the
+/// period of the seam. Only such an edge can leave the face a seam problem that
+/// [`move_seams_of`] repairs (#4280); an edge that crosses the seam, as a hole's circle crosses a
+/// cylinder's, leaves none of its own. This reads the trims and asks nothing of the checks, so a
+/// boolean runs them only on the faces where they can find something.
+///
+/// # Errors
+/// A face or edge that is gone; the surface's domain.
+pub fn runs_along_seam(k: &Kernel, b: &Brep, e: EdgeId, f: FaceId) -> Result<bool> {
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(false);
+    };
+    if matches!(surface.kind(), SurfaceKind::Plane(_)) {
+        return Ok(false);
+    }
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    for dir in [SurfParamType::U, SurfParamType::V] {
+        if !surface.is_periodic(k, &domain, dir)? {
+            continue;
+        }
+        let (p_min, p_max) = dir_bounds(&domain, dir);
+        let period = (p_max - p_min).abs();
+        if !(period.is_finite() && period > 0.0) {
+            continue;
+        }
+        let near = 0.01 * period;
+        for &eu in &b.edge(e)?.edgeuses {
+            if eu1::face(b, eu)? != Some(f) {
+                continue;
+            }
+            let Some(trim) = eu1::uv_trim_curve(b, eu)?.0 else {
+                continue;
+            };
+            let ivl = trim.natural_interval();
+            let along = (0..=4).all(|s| {
+                let t = ivl.min() + (ivl.max() - ivl.min()) * (f64::from(s) / 4.0);
+                trim.evaluate_point(k, t).is_ok_and(|pt| {
+                    let c = if dir == SurfParamType::U { pt.x } else { pt.y };
+                    let d = (c - p_min).rem_euclid(period);
+                    d <= near || period - d <= near
+                })
+            });
+            if along {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Which repairs [`heal_seams_of`] may make.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Plans {
+    /// Every repair [`build_candidate_plans`] offers.
+    All,
+    /// Only a seam moved off the boundary ([`SeamHealKind::MovedSeam`]): no topology change.
+    MoveOnly,
+}
+
+fn heal_seams_of(
+    k: &mut Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    plans: Plans,
+) -> Result<PeriodicSeamHealed> {
     let mut out = PeriodicSeamHealed::default();
-    let initial_faces = b.face_list().to_vec();
+    let initial_faces = faces.to_vec();
     let mut classify_cache = CurveOnClassifyCache::default();
     let mut detect_snap: Option<Brep> = None;
 
@@ -263,7 +348,15 @@ pub fn heal_periodic_seams(k: &mut Kernel, b: &mut Brep) -> Result<PeriodicSeamH
 
         detect_snap = None;
         classify_cache = CurveOnClassifyCache::default();
-        match heal_face_seams(k, b, f, problem_dirs, &mut classify_cache, &mut detect_snap)? {
+        match heal_face_seams(
+            k,
+            b,
+            f,
+            problem_dirs,
+            plans,
+            &mut classify_cache,
+            &mut detect_snap,
+        )? {
             Ok((kind, created)) => {
                 detect_snap = None;
                 classify_cache = CurveOnClassifyCache::default();
@@ -433,11 +526,12 @@ fn heal_face_seams(
     b: &mut Brep,
     f: FaceId,
     problem_dirs: SurfParamType,
+    plans: Plans,
     cache: &mut CurveOnClassifyCache,
     detect_snap: &mut Option<Brep>,
 ) -> Result<std::result::Result<(SeamHealKind, Vec<FaceId>), SeamRefusal>> {
     let res = b.with_rollback(
-        |b| heal_face_seams_inner(k, b, f, problem_dirs, cache, detect_snap),
+        |b| heal_face_seams_inner(k, b, f, problem_dirs, plans, cache, detect_snap),
         |res| matches!(res, Ok(Ok(_))),
     );
     if matches!(res, Ok(Err(_))) {
@@ -452,6 +546,7 @@ fn heal_face_seams_inner(
     b: &mut Brep,
     f: FaceId,
     problem_dirs: SurfParamType,
+    plans: Plans,
     cache: &mut CurveOnClassifyCache,
     detect_snap: &mut Option<Brep>,
 ) -> Result<std::result::Result<(SeamHealKind, Vec<FaceId>), SeamRefusal>> {
@@ -484,7 +579,7 @@ fn heal_face_seams_inner(
             }
             *detect_snap = None;
             *cache = CurveOnClassifyCache::default();
-            match heal_face_direction(k, b, af, dir)? {
+            match heal_face_direction(k, b, af, dir, plans)? {
                 Ok((kind, new_faces)) => {
                     *detect_snap = None;
                     *cache = CurveOnClassifyCache::default();
@@ -509,8 +604,14 @@ fn heal_face_direction(
     b: &mut Brep,
     f: FaceId,
     dir: SurfParamType,
+    allowed: Plans,
 ) -> Result<std::result::Result<(SeamHealKind, Vec<FaceId>), SeamRefusal>> {
-    let plans = build_candidate_plans(k, b, f, dir)?;
+    let mut plans = build_candidate_plans(k, b, f, dir)?;
+    if allowed == Plans::MoveOnly {
+        plans.retain(|(kind, step)| {
+            *kind == SeamHealKind::MovedSeam && matches!(step, PlanStep::ReplaceSurface(_))
+        });
+    }
     if plans.is_empty() {
         return Ok(Err(SeamRefusal::NoClearPlacement));
     }
@@ -1947,10 +2048,12 @@ impl UnitizeFallback for Vec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mass::integrator::properties::face_area;
     use crate::primitive::api_primitives::{
         create_box, create_cylinder, create_partial_cone, create_partial_cylinder,
-        create_partial_sphere, create_partial_torus, create_torus,
+        create_partial_sphere, create_partial_torus, create_torus, create_torus_surface,
     };
+    use crate::primitive::api_trim_ops::trim_surface_with_3d_curves;
     use crate::topology::brep::p3::edit_brep;
     use crate::topology::brep::validation::{check_brep, CheckLevel};
 
@@ -2374,23 +2477,22 @@ mod tests {
         assert!(carried.procedural_definition().is_none());
     }
 
-    #[test]
-    fn refused_v_repair_rolls_back_u_edit_and_heals_other_face() {
-        let mut k = Kernel::default();
-        let mut torus = create_partial_torus(&mut k, Point3::ZERO, 20.0, 5.0, 30.0, 210.0).unwrap();
+    /// Half a torus (R 20, r 5) whose U and V seam edges both lie just off its surface's seams,
+    /// on a B-spline whose tube ends `gap` mm past its start; its torus face.
+    fn torus_with_a_tube_gap(k: &mut Kernel, gap: f64) -> (Brep, FaceId) {
+        let mut torus = create_partial_torus(k, Point3::ZERO, 20.0, 5.0, 30.0, 210.0).unwrap();
         // Shift U seam to 30 deg - 0.0004 rad so U needs healing, and shift V tube seam by
         // 0.0005 rad too so both U and V need seam repair.
         introduce_near_miss_seam(
-            &mut k,
+            k,
             &mut torus,
             SurfParamType::U,
             30.0_f64.to_radians() - 0.0004,
             0.02,
         );
-        introduce_near_miss_seam(&mut k, &mut torus, SurfParamType::V, 0.0005, 0.02);
-        // Replace the torus surface with a BSpline whose V seam rows differ by 1e-11 (within
-        // is_periodic closure tolerance so V still flags as periodic, but rejected by exact V
-        // reseam), keeping U exact.
+        introduce_near_miss_seam(k, &mut torus, SurfParamType::V, 0.0005, 0.02);
+        // Replace the torus surface with a BSpline whose V seam rows differ by `gap` (V still
+        // flags as periodic, but an exact V reseam refuses it), keeping U exact.
         let tf = torus
             .face_list()
             .iter()
@@ -2406,26 +2508,26 @@ mod tests {
         let SurfaceKind::Torus(mut tor) = surf.into_kind() else {
             panic!("expected torus");
         };
-        tor.make_nurb(&k).unwrap();
+        tor.make_nurb(k).unwrap();
         let mut bs = tor.base.base().clone();
         bs.make_nurb().unwrap();
         if let Ok(nurb) = bs.get_or_create_gw_nurb() {
             let m = nurb.m();
             for i in 0..=nurb.n() {
                 if let Ok(pt) = nurb.cpt_mut(i, m) {
-                    pt.z += 1e-11;
+                    pt.z += gap;
                 }
             }
         }
         assert!(bs.closes_within(SurfParamType::U, 0.0).unwrap());
-        assert!(!bs.closes_within(SurfParamType::V, 0.0).unwrap());
-        edit_brep(&mut k, &mut torus, |k, b, scope| {
+        assert_eq!(bs.closes_within(SurfParamType::V, 0.0).unwrap(), gap == 0.0);
+        edit_brep(k, &mut torus, |k, b, scope| {
             replace_surface_and_trims(k, b, scope.env, tf, Surface::from(bs))
         })
         .unwrap();
         assert_eq!(
             face_seam_problem_dirs(
-                &k,
+                k,
                 &torus,
                 tf,
                 &mut CurveOnClassifyCache::default(),
@@ -2434,6 +2536,109 @@ mod tests {
             .unwrap(),
             Some(SurfParamType::Both)
         );
+        (torus, tf)
+    }
+
+    /// A tube that ends a rounding error past its start is healed as the exactly closed one is.
+    /// The check read that gap as a step of the control net turning back, so each split of the
+    /// face counted as one more failure and the repair was refused. The faces are valid and
+    /// have the half torus's area, 2 pi^2 R r, less the 0.0022 mm^2 the repair of the closed
+    /// tube loses too.
+    #[test]
+    fn a_tube_a_rounding_error_from_closed_heals_as_a_closed_one() {
+        let exact = 2.0 * PI * PI * 20.0 * 5.0;
+        let mut closed = None;
+        for gap in [0.0, 1e-11, -1e-11, 1e-9] {
+            let mut k = Kernel::default();
+            let (mut torus, tf) = torus_with_a_tube_gap(&mut k, gap);
+            let healed = heal_periodic_seams(&mut k, &mut torus).unwrap();
+            assert!(healed.refused_faces.is_empty(), "{gap:e}: {healed:?}");
+            assert_eq!(healed.healed_faces.len(), 1, "{gap:e}: {healed:?}");
+            assert_eq!(healed.created_faces.len(), 3, "{gap:e}: {healed:?}");
+            let (faces, edges) = (torus.face_list().to_vec(), torus.edge_list().to_vec());
+            let check =
+                check_brep_local(&mut k, &mut torus, CheckLevel::Level2, &faces, &edges).unwrap();
+            assert_eq!(check.failures().count(), 0, "{gap:e}");
+            let mut area = 0.0;
+            for f in std::iter::once(tf).chain(healed.created_faces.iter().map(|c| c.0)) {
+                area += face_area(&k, &mut torus, f, 1e-9).unwrap();
+            }
+            assert!((area - exact).abs() < 0.005, "{gap:e}: {area} vs {exact}");
+            let closed = *closed.get_or_insert(area);
+            assert!((area - closed).abs() < 1e-6, "{gap:e}: {area} vs {closed}");
+        }
+    }
+
+    /// A patch of a torus (R 20, r 5) with a side 0.015 mm inside each seam of its B-spline
+    /// surface, under the 0.02 mm tolerance of its edges, so both seams need repair; its tube
+    /// ends 1e-11 mm past its start. The U seam can be moved off the patch. The V seam cannot,
+    /// as its rows do not close exactly, and no side crosses it, so there is nothing to split.
+    fn torus_patch_beside_both_seams(k: &mut Kernel) -> (Brep, FaceId) {
+        let mut torus = create_torus_surface(k, Point3::ZERO, 20.0, 5.0).unwrap();
+        torus.make_nurb(k).unwrap();
+        let mut bs = torus.base.base().clone();
+        bs.make_nurb().unwrap();
+        let nurb = bs.get_or_create_gw_nurb().unwrap();
+        let m = nurb.m();
+        for i in 0..=nurb.n() {
+            nurb.cpt_mut(i, m).unwrap().z += 1e-11;
+        }
+        let surface = Surface::from(bs);
+        let d = surface.natural_uv_domain_with_nurb(k).unwrap();
+        // The turn is four quadratic quarters, each with the speed sqrt(2) r at its ends.
+        let inside = |radius: f64| 0.015 / (4.0 * std::f64::consts::SQRT_2 * radius);
+        let (u_len, v_len) = (d.max.x - d.min.x, d.max.y - d.min.y);
+        let part = Extent2d {
+            min: Point2::new(
+                d.min.x + inside(25.0) * u_len,
+                d.min.y + inside(5.0) * v_len,
+            ),
+            max: Point2::new(d.min.x + 0.4 * u_len, d.min.y + 0.3 * v_len),
+        };
+        let side = |dir, at, back| {
+            let mut c = surface
+                .create_iso_parametric_curve(k, dir, at, 0.0, Some(&part), false)
+                .unwrap()
+                .curve;
+            if back {
+                let ivl = c.natural_interval();
+                c.reverse_parameterization(k, &ivl).unwrap();
+            }
+            c
+        };
+        let sides = vec![
+            side(SurfParamType::V, part.min.y, false),
+            side(SurfParamType::U, part.max.x, false),
+            side(SurfParamType::V, part.max.y, true),
+            side(SurfParamType::U, part.min.x, true),
+        ];
+        let mut b = trim_surface_with_3d_curves(k, surface, &[4], sides).unwrap();
+        edit_brep(k, &mut b, |k, b, _| {
+            brep_p2::set_tolerance(k, b, 0.02, true, false)
+        })
+        .unwrap();
+        let f = b.face_list()[0];
+        (b, f)
+    }
+
+    fn problem_dirs(k: &Kernel, b: &Brep, f: FaceId) -> Option<SurfParamType> {
+        face_seam_problem_dirs(k, b, f, &mut CurveOnClassifyCache::default(), &mut None).unwrap()
+    }
+
+    /// The patch's U seam is repaired before its V seam is refused, and nothing of the U repair
+    /// is kept: the face needs both again.
+    #[test]
+    fn refused_v_repair_rolls_back_u_edit_and_heals_other_face() {
+        let mut k = Kernel::default();
+        let (patch, pf) = torus_patch_beside_both_seams(&mut k);
+        assert_eq!(problem_dirs(&k, &patch, pf), Some(SurfParamType::Both));
+        let (mut alone, map) = brep_copy_mapped(&mut k, &patch).unwrap();
+        let Some(EntityRef::Face(af)) = map.get_at(Some(EntityRef::Face(pf))).unwrap() else {
+            panic!("expected the patch's face")
+        };
+        let u = heal_face_direction(&mut k, &mut alone, af, SurfParamType::U, Plans::All).unwrap();
+        assert_eq!(u, Ok((SeamHealKind::MovedSeam, Vec::new())));
+        assert_eq!(problem_dirs(&k, &alone, af), Some(SurfParamType::V));
 
         let mut cyl = create_partial_cylinder(
             &mut k,
@@ -2448,12 +2653,16 @@ mod tests {
         introduce_near_miss_seam(&mut k, &mut cyl, SurfParamType::U, seam_angle, 0.02);
 
         let mut combined =
-            crate::boolean::api_brep::combine_disjoint_breps(&mut k, vec![torus, cyl]).unwrap();
+            crate::boolean::api_brep::combine_disjoint_breps(&mut k, vec![patch, cyl]).unwrap();
         let faces_before = combined.face_list().len();
         let healed = heal_periodic_seams(&mut k, &mut combined).unwrap();
         assert_eq!(healed.refused_faces.len(), 1);
         assert_eq!(healed.healed_faces.len(), 1);
         let refused_face = healed.refused_faces[0].0;
+        assert_eq!(
+            problem_dirs(&k, &combined, refused_face),
+            Some(SurfParamType::Both)
+        );
         assert!(healed
             .created_faces
             .iter()

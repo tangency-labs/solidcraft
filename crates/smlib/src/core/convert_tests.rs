@@ -590,7 +590,7 @@ fn offset_stand_ins(body: &Body) -> Vec<StandIn> {
         for (i, &f) in b.face_list().iter().enumerate() {
             let face = b.face(f)?;
             let (Some(s), Some(&t)) = (face.surface.as_ref(), stated.get(i)) else { continue };
-            let Some((net, bound)) = solidcore_ops::offset::certified_offset_net(k, s, t / 2.0)? else { continue };
+            let Some((net, bound, _)) = solidcore_ops::offset::certified_offset_net(k, s, t / 2.0)? else { continue };
             let d = face.uv_domain;
             let mut grid = Vec::new();
             for a in 0..=60 {
@@ -649,6 +649,7 @@ fn an_offset_face_is_written_within_the_tolerance_its_record_states() {
         ],
         1,
         false,
+        Default::default(),
     )
     .unwrap();
     let fin = super::offset::thicken(&sheet, 1.2, true).unwrap();
@@ -846,5 +847,226 @@ fn a_cone_far_from_the_origin_record_stabilizes_after_one_import() {
         let v = back.volume(1e-9).unwrap();
         assert!(rel(v, want) < 1e-9, "round {round}: volume {v} vs {want}");
         rec = next;
+    }
+}
+
+/// A chamfered hole's cones come back the same once the body has been read: a plate's hole
+/// chamfered at its top rim (a cone), then the edge between that cone and the hole's wall (a
+/// second cone), each written and read four times after its first import. The reader rebuilt a
+/// chamfer's cone on its written NURBS form, which gives the generator's heights back only to
+/// rounding, so it kept the cone it worked out of the form with a NURB made again from its
+/// numbers: the next write wrote another form and the cone walked (its semi-angle 44.99999999999995,
+/// ...87, ...82 degrees), and a body read back after every feature met its cones as new ones,
+/// so its check tested every one again (a circular pattern of chamfers re-checked every earlier
+/// copy's cones, about a third of the pattern's time). Kept on the written form, the record
+/// after the first import is a fixed point, and the bodies keep their counts and volumes.
+#[test]
+fn a_chamfered_hole_record_stabilizes_after_one_import() {
+    use crate::Brep;
+    let plate = Brep::make_box([0.0, 0.0, 0.0], [40.0, 40.0, 10.0]).unwrap();
+    let hole = Brep::make_cylinder([20.0, 20.0, -1.0], 5.0, 12.0).unwrap();
+    let drilled = plate.boolean(&hole, BooleanOp::Subtract).unwrap().unwrap();
+    // (picks off the rims' seam vertex, which two edges meet at)
+    let c = std::f64::consts::FRAC_1_SQRT_2;
+    let rim = |x0: f64, z: f64| [x0 + 20.0 + 5.0 * c, 20.0 + 5.0 * c, z];
+    let one = drilled.chamfer(&[rim(0.0, 10.0)], 1e-3, 1.0).unwrap();
+    let two = one.chamfer(&[rim(0.0, 9.0)], 1e-3, 0.3).unwrap();
+    // the same 3.6 m from the origin (#24663's countersinks)
+    let far_plate = Brep::make_box([3600.0, 0.0, 0.0], [40.0, 40.0, 10.0]).unwrap();
+    let far_hole = Brep::make_cylinder([3620.0, 20.0, -1.0], 5.0, 12.0).unwrap();
+    let far = far_plate.boolean(&far_hole, BooleanOp::Subtract).unwrap().unwrap();
+    let far = far.chamfer(&[rim(3600.0, 10.0)], 1e-3, 1.0).unwrap().chamfer(&[rim(3600.0, 9.0)], 1e-3, 0.3).unwrap();
+    // a round on the rim (a torus) and a ball cut into the plate (a sphere)
+    let torus = drilled.fillet(&[rim(0.0, 10.0)], 1e-3, 1.0).unwrap();
+    let ball = Brep::make_sphere([8.0, 8.0, 10.0], 4.0).unwrap();
+    let sphere = drilled.boolean(&ball, BooleanOp::Subtract).unwrap().unwrap();
+    for (name, body) in
+        [("rim chamfer", &one), ("cone to wall chamfer", &two), ("both chamfers 3.6 m out", &far), ("rim round", &torus), ("ball cut", &sphere)]
+    {
+        let first = Brep::from_record(&body.to_native().unwrap(), true).unwrap().to_native().unwrap();
+        let first_bytes = serde_json::to_vec(&first).unwrap();
+        let counts = body.counts().unwrap();
+        let want = body.volume(1e-9).unwrap();
+        let mut rec = first;
+        for round in 1..=4 {
+            let back = Brep::from_record(&rec, true).unwrap();
+            let next = back.to_native().unwrap();
+            let moved: Vec<usize> = rec
+                .faces
+                .iter()
+                .zip(&next.faces)
+                .enumerate()
+                .filter(|(_, (a, b))| serde_json::to_vec(&a.surface).unwrap() != serde_json::to_vec(&b.surface).unwrap())
+                .map(|(i, _)| i)
+                .collect();
+            assert!(moved.is_empty(), "{name}, round {round}: the surfaces of faces {moved:?} changed");
+            assert!(serde_json::to_vec(&next).unwrap() == first_bytes, "{name}, round {round}: record changed");
+            assert_eq!(back.counts().unwrap(), counts, "{name}, round {round}");
+            let v = back.volume(1e-9).unwrap();
+            assert!(rel(v, want) < 1e-9, "{name}, round {round}: volume {v} vs {want}");
+            rec = next;
+        }
+    }
+}
+
+/// The plane map and the modeled rectangle, independently of line-end reconstruction.
+fn plane_record_parameters(record: &b::Brep) -> Vec<Vec<u64>> {
+    record
+        .faces
+        .iter()
+        .map(|face| {
+            let b::Surface::Plane { origin, u_axis, v_axis } = &face.surface else { panic!("expected a plane") };
+            origin.iter().chain(u_axis).chain(v_axis).chain(face.domain.iter().flatten()).map(|x| x.to_bits()).collect()
+        })
+        .collect()
+}
+
+fn plane_record_geometry(body: &crate::Brep, expected: &serde_json::Value, counts: [usize; 3]) {
+    let mass = body.mass_properties(1e-8).unwrap();
+    let bounds = body.bounds().unwrap();
+    assert_eq!(body.counts().unwrap(), counts);
+    let volume = expected["volume"].as_f64().unwrap_or(0.0);
+    if volume == 0.0 {
+        assert_eq!(mass.volume, 0.0);
+    } else {
+        assert!(rel(mass.volume, volume) < 1e-9);
+    }
+    assert!(rel(mass.area, expected["area"].as_f64().unwrap()) < 1e-9);
+    let scale = expected["length_scale"].as_f64().unwrap();
+    for i in 0..3 {
+        assert!((mass.centroid[i] - expected["centroid"][i].as_f64().unwrap()).abs() <= 1e-9 * scale);
+        assert!((bounds.0[i] - expected["bounds"][0][i].as_f64().unwrap()).abs() <= 1e-9 * scale);
+        assert!((bounds.1[i] - expected["bounds"][1][i].as_f64().unwrap()).abs() <= 1e-9 * scale);
+    }
+}
+
+/// Each stored coefficient is kept, including a rectangle wider than the boundary.
+#[test]
+fn plane_records_keep_both_axes_and_modeled_domains() {
+    let expected: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/plane-record/expected.json")).unwrap();
+    let cases = [
+        ("axis_control", include_str!("../../tests/fixtures/plane-record/axis_control.json")),
+        ("oblique", include_str!("../../tests/fixtures/plane-record/oblique.json")),
+        ("origin_only", include_str!("../../tests/fixtures/plane-record/origin_only.json")),
+    ];
+    for (label, input) in cases {
+        for loose in [false, true] {
+            let mut record: b::Brep = serde_json::from_str(input).unwrap();
+            if loose {
+                record.faces[0].domain = [[-2.0, 18.0], [-3.0, 33.0]];
+            }
+            let parameters = plane_record_parameters(&record);
+            for round in 1..=9 {
+                solidcore_ops::record_check::validate(&record).unwrap();
+                solidcore_ops::record_check::agreement(&record).unwrap();
+                let body = crate::Brep::from_record(&record, true).unwrap();
+                let next = body.to_native().unwrap();
+                plane_record_geometry(&body, &expected[label], [1, 4, 4]);
+                eprintln!("{label} loose={loose} round={round}: {:?}", next.faces[0].domain);
+                assert_eq!(plane_record_parameters(&next), parameters, "{label}, loose={loose}, round={round}");
+                solidcore_ops::record_check::agreement(&next).unwrap();
+                record = next;
+            }
+        }
+    }
+}
+
+/// Rodrigues' rotation about (1,2,3), with analytic cuboid mass and interval bounds.
+#[test]
+fn spatially_rotated_box_keeps_plane_parameters() {
+    let (s, c) = 0.7_f64.det_sin_cos();
+    let k = 1.0 - c;
+    let n = 14.0_f64.sqrt();
+    let a = [1.0 / n, 2.0 / n, 3.0 / n];
+    let mut r = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            r[i][j] = k * a[i] * a[j] + if i == j { c } else { 0.0 };
+        }
+    }
+    r[0][1] -= s * a[2];
+    r[0][2] += s * a[1];
+    r[1][0] += s * a[2];
+    r[1][2] -= s * a[0];
+    r[2][0] -= s * a[1];
+    r[2][1] += s * a[0];
+    let matrix = [[r[0][0], r[1][0], r[2][0], 0.0], [r[0][1], r[1][1], r[2][1], 0.0], [r[0][2], r[1][2], r[2][2], 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let center: [f64; 3] = std::array::from_fn(|i| r[i][0] * 6.0 + r[i][1] * 8.0 + r[i][2] * 18.0);
+    let half: [f64; 3] = std::array::from_fn(|i| r[i][0].abs() * 5.0 + r[i][1].abs() * 10.0 + r[i][2].abs() * 15.0);
+    let lo: [f64; 3] = std::array::from_fn(|i| center[i] - half[i]);
+    let hi: [f64; 3] = std::array::from_fn(|i| center[i] + half[i]);
+    let expected = serde_json::json!({"volume":6000.0,"area":2200.0,"centroid":center,"bounds":[lo,hi],"length_scale":30.0});
+    let body = crate::Brep::make_box([1.0, -2.0, 3.0], [10.0, 20.0, 30.0]).unwrap().transformed(&matrix).unwrap();
+    let mut record = body.to_native().unwrap();
+    let parameters = plane_record_parameters(&record);
+    for round in 1..=9 {
+        let body = crate::Brep::from_record(&record, true).unwrap();
+        let next = body.to_native().unwrap();
+        plane_record_geometry(&body, &expected, [6, 12, 8]);
+        assert_eq!(plane_record_parameters(&next), parameters, "round {round}");
+        solidcore_ops::record_check::agreement(&next).unwrap();
+        record = next;
+    }
+}
+
+/// The first import changes a true scale or skew; its output frame is then idempotent.
+#[test]
+fn changed_plane_axes_settle_after_the_first_import() {
+    let base: b::Brep = serde_json::from_str(include_str!("../../tests/fixtures/plane-record/axis_control.json")).unwrap();
+    let oblique: b::Brep = serde_json::from_str(include_str!("../../tests/fixtures/plane-record/oblique.json")).unwrap();
+    let b::Surface::Plane { origin, u_axis, v_axis } = &oblique.faces[0].surface else { panic!("expected plane") };
+    let (origin, u_axis, v_axis) = (*origin, *u_axis, *v_axis);
+    for skew in [false, true] {
+        let mut u = u_axis;
+        let mut v = v_axis;
+        if skew {
+            for i in 0..3 {
+                v[i] += 1e-6 * u[i];
+            }
+        } else {
+            for x in &mut u {
+                *x *= 1.0 + 1e-9;
+            }
+        }
+        let mut record = base.clone();
+        record.faces[0].surface = b::Surface::Plane { origin, u_axis: u, v_axis: v };
+        let uv = [[0.0, 0.0], [10.0, 0.0], [10.0, 30.0], [0.0, 30.0]];
+        for (vertex, [s, t]) in record.vertices.iter_mut().zip(uv) {
+            vertex.point = std::array::from_fn(|i| origin[i] + s * u[i] + t * v[i]);
+        }
+        for edge in &mut record.edges {
+            edge.curve =
+                b::Curve::Line { start: record.vertices[edge.vertices[0] as usize].point, end: record.vertices[edge.vertices[1] as usize].point };
+        }
+        let cross = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+        let area = 300.0 * (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt();
+        let centroid: [f64; 3] = std::array::from_fn(|i| origin[i] + 5.0 * u[i] + 15.0 * v[i]);
+        let lo: [f64; 3] = std::array::from_fn(|i| record.vertices.iter().map(|v| v.point[i]).fold(f64::INFINITY, f64::min));
+        let hi: [f64; 3] = std::array::from_fn(|i| record.vertices.iter().map(|v| v.point[i]).fold(f64::NEG_INFINITY, f64::max));
+        let expected = serde_json::json!({"area":area,"centroid":centroid,"bounds":[lo,hi],"length_scale":30.0});
+        let original = plane_record_parameters(&record);
+        let first = crate::Brep::from_record(&record, true).unwrap().to_native().unwrap();
+        let fixed = plane_record_parameters(&first);
+        assert_ne!(fixed, original);
+        record = first;
+        for round in 2..=9 {
+            let body = crate::Brep::from_record(&record, true).unwrap();
+            let next = body.to_native().unwrap();
+            plane_record_geometry(&body, &expected, [1, 4, 4]);
+            assert_eq!(plane_record_parameters(&next), fixed, "skew={skew}, round={round}");
+            solidcore_ops::record_check::agreement(&next).unwrap();
+            record = next;
+        }
+    }
+}
+
+#[test]
+fn plane_y_axis_arrays_are_validated() {
+    let a = to_arrays(&case("box").body).unwrap();
+    let x = a.reals[&crate::flat::FACE_PLANE_REF_DIRECTION].clone();
+    for bad in [Vec::new(), vec![0.0; x.len() - 1], vec![0.0; x.len()], vec![f64::NAN; x.len()], x] {
+        let mut invalid = a.clone();
+        invalid.reals.insert(crate::flat::FACE_PLANE_Y_AXIS, bad);
+        assert!(from_arrays(&invalid).is_err());
     }
 }

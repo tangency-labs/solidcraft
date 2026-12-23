@@ -90,6 +90,15 @@ fn paint_sector(p: &egui::Painter, center: Pos2, k: usize, fill: Color32, stroke
 }
 
 pub fn radial_menu(ui: &mut Ui, center: Pos2, items: &[Item], hot: Option<usize>) -> Option<Item> {
+    paint_menu(ui, center, items, hot, true)
+}
+
+/// The same geometry and captions as the live ring, without command targets or activation.
+pub fn radial_menu_preview(ui: &mut Ui, center: Pos2, items: &[Item]) {
+    paint_menu(ui, center, items, None, false);
+}
+
+fn paint_menu(ui: &mut Ui, center: Pos2, items: &[Item], hot: Option<usize>, interactive: bool) -> Option<Item> {
     let t = Tokens::get();
     let accent = solidcraft_theme::TabAccent::current(ui.ctx());
     let mut picked = None;
@@ -120,7 +129,9 @@ pub fn radial_menu(ui: &mut Ui, center: Pos2, items: &[Item], hot: Option<usize>
         let at = center + unit(a) * 104.0;
         let target = Rect::from_center_size(at, vec2(t.space_24 * 2.0 + t.space_12, t.space_24 + t.space_16 + t.space_2));
         let response = ui.interact(target, ui.scope_id().with(("radial", k)), Sense::hover());
-        solidcraft_ui_registry::publish_target(&format!("radial:{}", item.id), target);
+        if interactive {
+            solidcraft_ui_registry::publish_target(&format!("radial:{}", item.id), target);
+        }
         let ink = if lit { accent.ink } else { t.form_ink };
         crate::icons::paint_accented(
             &painter,
@@ -143,8 +154,10 @@ pub fn radial_menu(ui: &mut Ui, center: Pos2, items: &[Item], hot: Option<usize>
             galley = layout(scale);
         }
         painter.galley(at + vec2(-galley.size().x / 2.0, t.space_10), galley, ink);
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
-        if lit && ui.input(|i| i.pointer.primary_clicked() && i.pointer.interact_pos().is_some_and(|p| contains(k, p - center))) {
+        if interactive {
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+        }
+        if interactive && lit && ui.input(|i| i.pointer.primary_clicked() && i.pointer.interact_pos().is_some_and(|p| contains(k, p - center))) {
             picked = Some(item.clone());
         }
     }
@@ -178,7 +191,7 @@ mod tests {
         for label in ["Transform selection", "Repeat Transform Face"] {
             let ctx = egui::Context::default();
             let item = Item::action("test.radial_transform", label, "");
-            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let output = crate::test_support::raw_frame(&ctx, egui::RawInput::default(), |ui| {
                 radial_menu(ui, egui::pos2(300.0, 300.0), std::slice::from_ref(&item), None);
             });
             let text = output
@@ -199,7 +212,7 @@ mod tests {
     fn wheel_backgrounds_do_not_cover_previous_wedge_labels() {
         let ctx = egui::Context::default();
         let items = vec![Item::action("test.radial_transform", "Repeat Transform Face", ""); 8];
-        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let output = crate::test_support::raw_frame(&ctx, egui::RawInput::default(), |ui| {
             radial_menu(ui, egui::pos2(300.0, 300.0), &items, None);
         });
         let first_label = output.shapes.iter().position(|shape| matches!(&shape.shape, egui::Shape::Text(_))).unwrap();

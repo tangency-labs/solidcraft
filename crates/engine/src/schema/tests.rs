@@ -719,6 +719,9 @@ fn the_profiles_schema_matches_the_contract() {
         json!({"offset_boundaries": []}),
         json!({"offset_boundaries": ["a", "a"]}),
         json!({"type": "offset_boundaries", "associations": ["a", "b"]}),
+        json!({"type": "drawn_material"}),
+        json!({"type": "drawn_material", "loops": []}),
+        json!({"type": "drawn_material", "offset_boundaries": ["a"]}),
         json!({"type": "something"}),
         serde_json::from_str("18446744073709551616").unwrap_or_default(),
         // The helper's precedence: all items with `point` are points; `curves` before `loops`;
@@ -744,6 +747,11 @@ fn the_profiles_schema_matches_the_contract() {
         json!([{"point": [0, 0], "curves": ["l1"]}, {"point": [1, 2]}]),
     ] {
         assert_eq!(conforms(root, node, &v), accepted(&v), "{v}");
+    }
+    for count in [0, 133, 1024, 1025] {
+        let v = json!({"type":"sided_curves", "loops":vec![json!([{"curve":"c1","side":"inside"}]); count]});
+        assert_eq!(accepted(&v), (1..=1024).contains(&count), "{count} sided profiles");
+        assert_eq!(conforms(root, node, &v), accepted(&v), "{count} sided profiles");
     }
     // An index is bounded to what the helper reads as a u64. (`conforms` refuses 2^64 above on
     // type alone, so the bound itself is checked here.)
@@ -870,8 +878,8 @@ fn face_and_edge_refs_match_the_pick_readers() {
     assert_eq!(parse::<FaceRef>(json!({"point": [1, 2, 3]})), Some(FaceRef::Point(cad_values::Vec3::new(1.0, 2.0, 3.0))));
 }
 
-/// The pick lists take 1 to 1000 picks, as `face_points` and `edge_points` do, and so do their
-/// schemas.
+/// The pick lists take 1 to 4096 faces ([`crate::schema::MAX_FACE_PICKS`], #28161) and 1 to
+/// 1000 edges, as `face_points` and `edge_points` do, and so do their schemas.
 #[test]
 fn pick_lists_match_the_list_readers() {
     let faces = input_schema_for::<FaceRefs>();
@@ -884,7 +892,6 @@ fn pick_lists_match_the_list_readers() {
         (json!(vec![point.clone(); 1000]), true),
         (json!([point, {"point": [4, 5, 6]}]), true),
         (json!([]), false),
-        (json!(vec![point.clone(); 1001]), false),
         (json!([point, [1, 2]]), false),
         (json!(point), false),
         (json!(null), false),
@@ -895,6 +902,17 @@ fn pick_lists_match_the_list_readers() {
         assert_eq!(parse::<EdgeRefs>(v.clone()).is_some(), accepted, "{v}");
         assert_eq!(conforms(edges, edges, &v), accepted, "edges {v}");
     }
+    // The limits differ: the first list longer than each one is refused, and the longest is taken.
+    let face_limit = crate::schema::MAX_FACE_PICKS;
+    for (n, face, edge) in [(1001, true, false), (face_limit, true, false), (face_limit + 1, false, false)] {
+        let v = json!(vec![point.clone(); n]);
+        assert_eq!(parse::<FaceRefs>(v.clone()).is_some(), face, "{n} faces");
+        assert_eq!(conforms(faces, faces, &v), face, "{n} faces in the schema");
+        assert_eq!(parse::<EdgeRefs>(v.clone()).is_some(), edge, "{n} edges");
+        assert_eq!(conforms(edges, edges, &v), edge, "{n} edges in the schema");
+    }
+    assert_eq!(faces["maxItems"], face_limit);
+    assert_eq!(edges["maxItems"], 1000);
     // Names are faces, not edges; `{body, index}` is an edge, not a face.
     let mixed = json!(["F1", {"body": "A", "index": 0}]);
     assert!(parse::<FaceRefs>(json!(["F1"])).is_some() && parse::<EdgeRefs>(json!(["F1"])).is_none());
@@ -982,7 +1000,7 @@ fn feature_common_errors_keep_their_place() {
             "list[1].participants",
             "`list[1].participants` must be a name or a list of names",
         ),
-        (json!({"options": probe, "list": [{"radius": 1, "faces": []}]}), "list[0].faces", "select 1…1000 faces"),
+        (json!({"options": probe, "list": [{"radius": 1, "faces": []}]}), "list[0].faces", "select 1…4096 faces, not 0"),
     ] {
         let issues = c.check(&p);
         assert_eq!(messages(&issues), vec![message], "{p}");
@@ -1224,6 +1242,35 @@ fn axis_lines_match_the_axis_reader() {
     }
 }
 
+/// A circular pattern's `axis` accepts every [`AxisLine`] form plus a sketch line reference
+/// (`{sketch, curve}` or saved `{type: "sketch_curve", sketch, curve}`) (#33822).
+#[test]
+fn pattern_axes_match_the_axis_reader() {
+    let schema = input_schema_for::<PatternAxis>();
+    let schema = schema.as_value();
+    for (v, accepted) in [
+        (json!("Z"), true),
+        (json!({"origin": ["cx", 0, 0], "dir": [0, 0, 1]}), true),
+        (json!({"edge": [1, 2, 3]}), true),
+        (json!({"face": [1, 2, 3]}), true),
+        (json!({"sketch": 1, "curve": "l5"}), true),
+        (json!({"sketch": "Guide", "curve": "l5"}), true),
+        (json!({"type": "sketch_curve", "sketch": 1, "curve": "l5"}), true),
+        (json!({"sketch": 1}), false),
+        (json!({"sketch": 1, "point": "p1"}), false),
+        (json!({"sketch": 1, "curve": 5}), false),
+        (json!({"edge": "x", "sketch": 1, "curve": "l5"}), false),
+        (json!({}), false),
+    ] {
+        assert_eq!(parse::<PatternAxis>(v.clone()).is_some(), accepted, "{v}");
+        assert_eq!(conforms(schema, schema, &v), accepted, "schema {v}");
+    }
+    // Saved sketch_curve is read whole by serde, so bad field types fail deserialize.
+    for v in [json!({"type": "sketch_curve", "sketch": "bad", "curve": "l5"}), json!({"type": "sketch_curve"})] {
+        assert!(parse::<PatternAxis>(v.clone()).is_none() && conforms(schema, schema, &v), "{v}");
+    }
+}
+
 /// A revolve's `axis` is accepted as `features::axis_param` reads it before it looks anything up,
 /// and its schema says the same, apart from what a schema can't say (below).
 #[test]
@@ -1290,12 +1337,18 @@ fn revolve_axes_match_the_axis_reader() {
 /// Revolve's `direction` and `convention` take what the handler reads, and its `to` is a point.
 #[test]
 fn revolve_keywords_match_the_handler() {
-    for (v, accepted) in
-        [(json!("symmetric"), true), (json!("SYMMETRIC"), true), (json!(" symmetric"), false), (json!("negative"), false), (json!(true), false)]
-    {
+    for (v, accepted) in [
+        (json!("symmetric"), true),
+        (json!("SYMMETRIC"), true),
+        (json!("positive"), true),
+        (json!("Positive"), true),
+        (json!(" symmetric"), false),
+        (json!("negative"), false),
+        (json!(true), false),
+    ] {
         assert_eq!(parse::<RevolveDirection>(v.clone()).is_some(), accepted, "{v}");
         let schema = input_schema_for::<RevolveDirection>();
-        assert_eq!(conforms(schema.as_value(), schema.as_value(), &v), accepted && v == json!("symmetric"), "schema {v}");
+        assert_eq!(conforms(schema.as_value(), schema.as_value(), &v), accepted && (v == json!("symmetric") || v == json!("positive")), "schema {v}");
     }
     for (v, accepted) in [
         (json!("sketch_normal"), true),
@@ -1400,7 +1453,7 @@ fn step_and_component_link_schema_keys_and_replies() {
             "up",
         ],
     );
-    assert_keys(input_schema_for::<UpdateLinksParams>(), &["component", "components", "linked_bodies"]);
+    assert_keys(input_schema_for::<UpdateLinksParams>(), &["allow_failing_features", "component", "components", "linked_bodies"]);
     assert_keys(input_schema_for::<BreakLinkParams>(), &["component"]);
     assert_keys(input_schema_for::<LinksParams>(), &[]);
     let examples = [

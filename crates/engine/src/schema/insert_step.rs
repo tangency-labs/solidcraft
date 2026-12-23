@@ -179,7 +179,8 @@ pub struct InsertStepKeys {
     /// Importer placement, as component.insert_design accepts it.
     #[serde(default)]
     pub parent: Option<super::component_link::ComponentRef>,
-    /// Importer placement, as component.insert_design accepts it.
+    /// Translation in mm (`[x, y, z]` or `{"x", "y", "z"}`), applied after `up` as
+    /// `component.insert_design` accepts it (also with `split_to_files`). Not with `matrix`.
     #[serde(default)]
     pub translate: Option<super::component_link::Translation>,
     /// Importer placement, as component.insert_design accepts it.
@@ -316,7 +317,7 @@ fn leave_unread(value: &mut Value) {
     }
 }
 
-/// Insert a STEP, IGES, FreeCAD or Rhino file into the design as an Import base feature, in a new
+/// Insert a STEP, IGES, FreeCAD, Rhino or Creo file into the design as an Import base feature, in a new
 /// component named after the file and placed in the active component. An assembly's products
 /// become nested components held as one rigid group until `component.unlock`, and a part the file
 /// places more than once becomes one component with an occurrence per placement; with `flatten` every
@@ -335,6 +336,9 @@ impl<'de> Deserialize<'de> for InsertStepParams {
             return serde_path_to_error::deserialize::<_, InsertStepKeys>(&only).map(InsertStepParams).map_err(|e| D::Error::custom(located(&e)));
         }
         leave_unread(&mut value);
+        if value.get("matrix").is_some_and(|v| !v.is_null()) && value.get("translate").is_some_and(|v| !v.is_null()) {
+            return Err(D::Error::custom(whole("give either matrix or translate, not both")));
+        }
         serde_path_to_error::deserialize(&value).map(InsertStepParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
@@ -350,7 +354,7 @@ impl JsonSchema for InsertStepParams {
     }
 }
 
-const INSERT_STEP: &str = "Insert a STEP, IGES, FreeCAD or Rhino file into the design as an Import base feature, in a new component named after the file and placed in the active component. An assembly's products become nested components held as one rigid group until `component.unlock`, and a part the file places more than once becomes one component with an occurrence per placement. With `flatten`, every solid is a body of the import's own component instead, with no subcomponents or joints.";
+const INSERT_STEP: &str = "Insert a STEP, IGES, FreeCAD, Rhino or Creo file into the design as an Import base feature, in a new component named after the file and placed in the active component. An assembly's products become nested components held as one rigid group until `component.unlock`, and a part the file places more than once becomes one component with an occurrence per placement. With `flatten`, every solid is a body of the import's own component instead, with no subcomponents or joints.";
 
 /// `path` is required, as the handler has it (not blank, fewer than 4096 bytes; `maxLength`
 /// counts characters, so 4095 is as close as the schema gets). `tolerance` has its shape only
@@ -393,7 +397,8 @@ pub struct StepInserted {
     pub bodies: Vec<String>,
     /// The same names as `bodies`.
     pub created_bodies: Vec<String>,
-    /// What the file reader noticed and put right.
+    /// What the file reader noticed and put right, then each part SMLib's check of the parts
+    /// finds needs repair (when the session waits for that check).
     pub warnings: Vec<String>,
     /// A FreeCAD file only: `"features"` when its sketches and features were rebuilt;
     /// `"sketches"` when its solids came in as one Import feature with its sketches beside them;
@@ -433,9 +438,11 @@ pub struct StepInserted {
     /// With `folder: true`: the history folder the import's feature went into. Only for an
     /// assembly's import.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group: Option<u64>,
-    /// With `matrix`: the import's placement in the active component after the move, as the design
-    /// stores a placement: 4 rows of 4 numbers, its translation in the last row.
+    #[schemars(with = "Option<u64>")]
+    pub group: Option<solidcraft_doc::ids::ObjectId>,
+    /// With `matrix` or `translate` (without `split_to_files`): the import's placement in the
+    /// active component after the move, as the design stores a placement: 4 rows of 4 numbers, its
+    /// translation in the last row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transform: Option<[[f64; 4]; 4]>,
     /// With `envelope`: the envelope body's name.

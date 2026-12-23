@@ -241,6 +241,23 @@ pub enum SolidError {
         reason: &'static str,
     },
 
+    /// Mesh reduction could not certify a triangle as either zero-area or orientable.
+    #[error("mesh.reduce: invalid input: numerically uncertain triangle at input index {triangle} (zero-based), vertices {vertices:?}")]
+    MeshReductionTriangleUncertain {
+        /// Zero-based index in the source's original triangle list.
+        triangle: usize,
+        /// The triangle's three source vertex indices in input order.
+        vertices: [u32; 3],
+    },
+    /// A zero-area triangle is needed to avoid creating a boundary edge.
+    #[error("mesh.reduce: invalid input: removing zero-area triangles would expose a boundary edge at input index {triangle} (zero-based), vertices {vertices:?}")]
+    MeshReductionBoundarySeal {
+        /// Zero-based index in the source's original triangle list.
+        triangle: usize,
+        /// The triangle's three source vertex indices in input order.
+        vertices: [u32; 3],
+    },
+
     /// A source triangle mesh has invalid edge uses after welding and orientation.
     #[error(
         "mesh must be closed and consistently oriented, with two triangles per edge; found {open} open edges, {nonmanifold} non-manifold edges and {inconsistent} inconsistently oriented edges; first invalid edge joins {start:?} and {end:?}"
@@ -410,8 +427,8 @@ pub enum SolidError {
     /// A blend refused on one of its edges or corners, with what an application words it
     /// with ([`crate::error::blend::BlendRefusal`]): an edge with no blend, a round
     /// too small to change the part, a blend that cannot end where its edge runs on
-    /// tangentially, a setback too short or too long, a chamfer's angle past the other
-    /// face. `code` is the status the refusal stood for before it was typed (`SM_ERR_INVALID_INPUT` for an edge with no blend,
+    /// tangentially, a setback too short or too long, a corner no setback is certified to
+    /// build, a chamfer's angle past the other face. `code` is the status the refusal stood for before it was typed (`SM_ERR_INVALID_INPUT` for an edge with no blend,
     /// `SM_ERR` for the others), so [`SolidError::sm_status`] is unchanged.
     #[error("{operation}: upstream status {code}: refused ({refusal:?})")]
     BlendRefused {
@@ -1014,6 +1031,12 @@ impl std::error::Error for Failure {
     }
 }
 
+/// What a plane section whose curves do not join into closed loops is called
+/// ([`intersect::IntersectFailure::SectionNotClosed`], sited at the point where the loop stays
+/// open, #25109). Tab and Slot's plate contact refuses with it; solidcore-ops reads it as its own
+/// `SectionOpen`.
+pub const OPEN_SECTION: &str = "a section that does not close";
+
 /// What failed, in solidcore's terms: one variant per subsystem whose errors are
 /// described, plus [`Reason::Failed`] for a stage whose failure is described by a phrase.
 #[derive(Debug, Clone, PartialEq)]
@@ -1467,6 +1490,8 @@ impl SolidError {
             Self::Failed(f) => Some(f.status),
             Self::InvalidInput { .. }
             | Self::MeshTopology { .. }
+            | Self::MeshReductionTriangleUncertain { .. }
+            | Self::MeshReductionBoundarySeal { .. }
             | Self::NotFound { .. }
             | Self::Degenerate { .. }
             | Self::NotConverged { .. }
@@ -1502,6 +1527,8 @@ impl SolidError {
             | Self::Failed(_) => true,
             Self::InvalidInput { .. }
             | Self::MeshTopology { .. }
+            | Self::MeshReductionTriangleUncertain { .. }
+            | Self::MeshReductionBoundarySeal { .. }
             | Self::NotFound { .. }
             | Self::Degenerate { .. }
             | Self::NotConverged { .. }
@@ -1563,6 +1590,8 @@ impl SolidError {
             | Self::RoundRefused { .. }
             | Self::InvalidInput { .. }
             | Self::MeshTopology { .. }
+            | Self::MeshReductionTriangleUncertain { .. }
+            | Self::MeshReductionBoundarySeal { .. }
             | Self::NotFound { .. }
             | Self::Degenerate { .. }
             | Self::NotConverged { .. }
@@ -1630,7 +1659,8 @@ impl SolidError {
     /// up never becomes a different geometric result; or is a Boolean merge refused for a
     /// tolerance past the kernel's own check
     /// ([`crate::error::boolean::BooleanFailure::EdgeMergeOverreaches`]), which no fallback
-    /// may turn into a body the check refuses.
+    /// may turn into a body the check refuses; or is a curve drop that gave up
+    /// ([`SolidError::is_drop_work_limit`]).
     #[must_use]
     pub fn is_unported_or_cancelled(&self) -> bool {
         matches!(
@@ -1641,6 +1671,15 @@ impl SolidError {
                 | Self::FaceTrimsUnavailable { .. }
         ) || self.is_not_certified()
             || self.is_edge_merge_overreach()
+            || self.is_drop_work_limit()
+    }
+
+    /// True for a curve drop that gave up on spans too short for its accuracy test
+    /// ([`OP_DROP_SHORT_SPANS`], #30139): work given up, like a cancellation, so no fallback
+    /// may go on without the curve and build a different result.
+    #[must_use]
+    pub fn is_drop_work_limit(&self) -> bool {
+        matches!(self, Self::NotConverged { operation, .. } if *operation == OP_DROP_SHORT_SPANS)
     }
 
     /// True for a blend certificate that spent its work budget
@@ -1683,6 +1722,8 @@ impl SolidError {
         match self {
             Self::InvalidInput { .. }
             | Self::MeshTopology { .. }
+            | Self::MeshReductionTriangleUncertain { .. }
+            | Self::MeshReductionBoundarySeal { .. }
             | Self::DefinitionNotCertified { .. } => ErrorKind::InvalidInput,
             Self::NotFound { .. } => ErrorKind::NotFound,
             Self::Degenerate { .. } => ErrorKind::Degenerate,
@@ -1692,16 +1733,14 @@ impl SolidError {
                 ErrorKind::Unsupported
             }
             Self::FaceTrimsUnavailable { .. } => ErrorKind::FaceTrimsUnavailable,
-            // an error that carries only a status, and a blend refusal, whose status varies
-            // with the site for one refusal (#21871)
-            Self::Upstream { code, .. } | Self::BlendRefused { code, .. } => kind_of_status(*code),
+            Self::Upstream { code, .. } => kind_of_status(*code),
+            Self::BlendRefused { refusal, .. } => refusal.kind(),
             Self::PortInvariant { .. } => ErrorKind::PortInvariant,
             Self::PreparationRequired { .. } => ErrorKind::PreparationRequired,
             Self::Cancelled { .. } => ErrorKind::Cancelled,
             Self::OutOfFuel { .. } => ErrorKind::OutOfFuel,
             Self::FilletRefused { .. } => ErrorKind::FilletTooLarge,
-            // built only by `round_room::refused`, with `SM_ERR`
-            Self::RoundRefused { .. } => ErrorKind::Failed,
+            Self::RoundRefused { refusal, .. } => refusal.kind(),
             Self::Failed(f) => f.kind(),
             Self::Unported { .. } => ErrorKind::Unported,
         }
@@ -1899,6 +1938,23 @@ impl SolidError {
             .into_error()
     }
 
+    /// A callee refused an argument this routine built: the kernel's fault here. Any other
+    /// error passes through unchanged (RFC 0024 §8.2).
+    #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn own_argument(self, operation: &'static str, why: &'static str) -> Self {
+        if matches!(self.kind(), ErrorKind::InvalidInput) {
+            Failure::new(
+                operation,
+                Reason::Topology(topology::TopologyFailure::Defect { why }),
+            )
+            .caused_by(self)
+            .into_error()
+        } else {
+            self
+        }
+    }
+
     /// [`SolidError::Failed`] for a stage that failed, as the phrase says, with status
     /// [`SM_ERR`] (upstream `return SE(SM_ERR)`).
     ///
@@ -1946,6 +2002,8 @@ impl SolidError {
             | Self::OutOfFuel { operation, .. } => operation,
             Self::Failed(f) => f.operation,
             Self::MeshTopology { .. } => "reconstruct mesh",
+            Self::MeshReductionTriangleUncertain { .. }
+            | Self::MeshReductionBoundarySeal { .. } => "mesh.reduce",
             Self::Unported { upstream, .. } => upstream,
         }
     }
@@ -1965,6 +2023,8 @@ impl SolidError {
             Self::Failed(f) => f.entity,
             Self::InvalidInput { .. }
             | Self::MeshTopology { .. }
+            | Self::MeshReductionTriangleUncertain { .. }
+            | Self::MeshReductionBoundarySeal { .. }
             | Self::NotConverged { .. }
             | Self::Unsupported { .. }
             | Self::PortInvariant { .. }
@@ -1997,6 +2057,12 @@ impl SolidError {
 pub fn upstream_status(error: &SolidError) -> Option<i32> {
     error.upstream_status()
 }
+
+/// The operation of [`SolidError::NotConverged`] when a curve drop's trace stops after more
+/// spans shorter than its accuracy test's floor than would cover the curve at that length
+/// (not upstream, #30139). [`SolidError::is_drop_work_limit`] reads it.
+pub const OP_DROP_SHORT_SPANS: &str =
+    "intersect::surface_drop_lib::Surface::drop_curve_base::short_spans";
 
 #[cfg(test)]
 mod tests {
@@ -2078,6 +2144,24 @@ mod tests {
                 *kind,
                 "{cause:?}: the kind of the status its sites record"
             );
+            for status in [SM_ERR, SM_ERR_INVALID_INPUT, SM_ERR_NULL_POINTER] {
+                let e = Failure::new("op", cause.clone())
+                    .with_status(status)
+                    .into_error();
+                assert_eq!(e.kind(), *kind, "{cause:?} recorded with {status}");
+                assert_eq!(e.sm_status(), Some(status), "{cause:?}");
+            }
+        }
+    }
+
+    /// Each `(cause, kind)`: the typed cause's class is `kind` whatever status it is recorded
+    /// with (#25047 audit corrections). Its sites still record the status that upstream used,
+    /// so `kind_of_status` of that status need not match `kind`.
+    pub(in crate::error) fn assert_reviewed_class<R>(cases: &[(R, ErrorKind)])
+    where
+        R: Into<Reason> + Clone + core::fmt::Debug,
+    {
+        for (cause, kind) in cases {
             for status in [SM_ERR, SM_ERR_INVALID_INPUT, SM_ERR_NULL_POINTER] {
                 let e = Failure::new("op", cause.clone())
                     .with_status(status)
@@ -2374,6 +2458,19 @@ mod tests {
         assert!(!SolidError::sm_err("op").is_port_failure());
     }
 
+    #[test]
+    fn own_argument_turns_invalid_input_into_a_defect() {
+        let bad = SolidError::invalid_input("callee", "value out of range");
+        let owned = bad.clone().own_argument("caller", "built the argument");
+        assert_eq!(owned.kind(), ErrorKind::StageFailed);
+        assert!(owned.is_defect());
+        assert_eq!(owned.cause(), Some(&bad));
+        assert_eq!(
+            SolidError::sm_err("other").own_argument("caller", "x"),
+            SolidError::sm_err("other")
+        );
+    }
+
     /// An error's class is the one `is_port_failure`, `is_defect` and `is_refusal` give it, read
     /// down its cause chain: an unclassed failure over a classed one takes its class, a defect
     /// over a refusal is a refusal and a refusal over a defect a defect (the deepest classed
@@ -2653,8 +2750,8 @@ mod tests {
             ),
             (
                 SolidError::nurbs("op", nurbs::NurbsFailure::Knots),
-                ErrorKind::Failed,
-                6,
+                ErrorKind::InvalidInput,
+                1,
             ),
             (
                 SolidError::nurbs("op", nurbs::NurbsFailure::NotConverged),
@@ -2728,43 +2825,43 @@ mod tests {
             (
                 N::CurveDefinition,
                 "the curve's control point, knot and degree counts do not agree",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 1,
             ),
             (
                 N::SurfaceDefinition,
                 "the surface's control net, knot and degree counts do not agree",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 2,
             ),
             (
                 N::Degree,
                 "the degree is not allowed here",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 3,
             ),
             (
                 N::DegreeTooHigh { given: 21, max: 16 },
                 "degree 21 is above the largest degree, 16",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 3,
             ),
             (
                 N::Knots,
                 "the knot vector is not valid here",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 4,
             ),
             (
                 N::KnotsDecrease { index: 4 },
                 "the knot vector decreases at knot 4",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 4,
             ),
             (
                 N::Weight,
                 "a weight is not valid here",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 5,
             ),
             (
@@ -2775,7 +2872,7 @@ mod tests {
                     max: 8.0,
                 },
                 "the weight of control point 1 is -2, outside [0.5, 8]",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 5,
             ),
             (
@@ -2794,23 +2891,28 @@ mod tests {
                 ErrorKind::OutsideDomain,
                 6,
             ),
-            (N::Index, "an index is out of range", ErrorKind::Failed, 7),
+            (
+                N::Index,
+                "an index is out of range",
+                ErrorKind::InvalidInput,
+                7,
+            ),
             (
                 N::IndexOutOfRange { index: 9, len: 4 },
                 "index 9 is out of range for 4 items",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 7,
             ),
             (
                 N::ZeroDerivative,
                 "a derivative is zero where a direction is needed",
-                ErrorKind::Failed,
+                ErrorKind::Degenerate,
                 8,
             ),
             (
                 N::Storage,
                 "a buffer supplied by the caller is too small",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 9,
             ),
             (
@@ -2834,7 +2936,7 @@ mod tests {
             (
                 N::Input,
                 "the input data is not valid",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 14,
             ),
             (
@@ -2846,7 +2948,7 @@ mod tests {
             (
                 N::Singular,
                 "the system of equations is singular",
-                ErrorKind::Failed,
+                ErrorKind::Degenerate,
                 16,
             ),
             (
@@ -2858,13 +2960,13 @@ mod tests {
             (
                 N::NoDerivativeRows,
                 "the output has no row for the point itself",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 20,
             ),
             (
                 N::DerivativeOrder { given: 7, max: 4 },
                 "derivative order 7 is above the largest order, 4",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 20,
             ),
         ];
@@ -2938,7 +3040,7 @@ mod tests {
                     max: 17,
                 },
                 "degree 1 is outside [2, 17]",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 SM_ERR,
             ),
             (
@@ -2971,7 +3073,7 @@ mod tests {
                 entity: None,
             };
             assert_eq!(error.kind(), kind, "{error}");
-            assert_eq!(error.kind(), before.kind(), "{error}");
+            assert_eq!(error.kind(), failure.kind(), "{error}");
             assert_eq!(error.sm_status(), before.sm_status(), "{error}");
             assert_eq!(error.upstream_status(), Some(status), "{error}");
             assert_eq!(error.is_port_failure(), before.is_port_failure());
@@ -3426,20 +3528,20 @@ mod tests {
         }
     }
 
-    /// A round's refusal is of class `Failed` whatever status it carries (it is built with
-    /// `SM_ERR` only), and the status is kept; a blend refusal still takes its status's
-    /// class, which varies with the site for one refusal (#21871).
+    /// A round or blend refusal keeps its class whatever status it carries.
     #[test]
     fn a_round_refusal_has_its_class_whatever_its_status() {
         use crate::blend::round_room::RoundRefusal;
+        use crate::error::blend::BlendRefusal;
 
         let refusal = RoundRefusal::LawRadiusUnusable {
             at: 2.0,
             radius: f64::INFINITY,
         };
+        assert_eq!(refusal.kind(), ErrorKind::InvalidInput);
         assert_eq!(
             crate::blend::round_room::refused("op", refusal.clone()).kind(),
-            ErrorKind::Failed
+            ErrorKind::InvalidInput
         );
         for code in [SM_ERR, SM_ERR_INVALID_INPUT, SM_ERR_NULL_POINTER] {
             let e = SolidError::RoundRefused {
@@ -3447,8 +3549,23 @@ mod tests {
                 code,
                 refusal: refusal.clone(),
             };
-            assert_eq!(e.kind(), ErrorKind::Failed, "{code}");
+            assert_eq!(e.kind(), ErrorKind::InvalidInput, "{code}");
             assert_eq!(e.sm_status(), Some(code));
+        }
+
+        let blend = BlendRefusal::SetbackTooShort {
+            vertex: VertexId::from_index(1),
+            least: 0.5,
+            why: blend::SetbackTooShortWhy::ConvexFill,
+        };
+        assert_eq!(blend.kind(), ErrorKind::SetbackTooShort);
+        for code in [SM_ERR, SM_ERR_INVALID_INPUT] {
+            let e = SolidError::BlendRefused {
+                operation: "blend::op",
+                code,
+                refusal: blend,
+            };
+            assert_eq!(e.kind(), ErrorKind::SetbackTooShort, "{code}");
         }
     }
 

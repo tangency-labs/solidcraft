@@ -103,7 +103,7 @@ fn insunits_mm(code: i32) -> Option<f64> {
     })
 }
 
-fn units_scale(p: &[(i32, String)]) -> f64 {
+pub(crate) fn units_scale(p: &[(i32, String)]) -> f64 {
     // $INSUNITS; a missing or unlisted code is taken as millimetres.
     let i = p.iter().position(|(c, v)| *c == 9 && v == "$INSUNITS");
     i.and_then(|i| p.get(i + 1)).and_then(|(_, v)| v.parse::<i32>().ok()).and_then(insunits_mm).unwrap_or(1.0)
@@ -1472,6 +1472,35 @@ fn layered_declare_layer(record: &Ent, types: &LayeredLinetypes, file: &mut DxfF
 /// Read the entities of an ASCII DXF file.
 pub fn read_dxf(text: &str) -> Result<Vec<Geom2>> {
     read_dxf_file_with_profile(text, DxfReadProfile::SketchImport)?.sketch_geometry()
+}
+
+/// [`read_dxf`], and the entities it left out: their DXF type names (`HATCH`, `SOLID`,
+/// `DIMENSION`, ...) with how many of each, sorted by name. Entities in paper space, and ones whose
+/// fields the reader needs and lacks, are left out too. Only those at the top of the drawing are
+/// counted, not those inside a block.
+pub fn read_dxf_counting(text: &str) -> Result<(Vec<Geom2>, Vec<(String, usize)>)> {
+    let file = read_dxf_file_with_profile(text, DxfReadProfile::SketchImport)?;
+    Ok((file.sketch_geometry()?, left_out(&file)))
+}
+
+/// [`read_dxf_counting`], with a SPLINE past the sketch's point cap thinned to the cap instead of
+/// split (how Insert DXF read it before #10875): what a drawing falls back to when its split
+/// splines would not fit the sketch's size limit.
+pub fn read_dxf_thinned(text: &str) -> Result<(Vec<Geom2>, Vec<(String, usize)>)> {
+    let file = read_dxf_file_with_profile(text, DxfReadProfile::SketchImport)?;
+    Ok((file.sketch_geometry_thinned()?, left_out(&file)))
+}
+
+/// The entities at the top of `file` that a sketch does not take, by DXF type name, with how many
+/// of each.
+fn left_out(file: &DxfFile<DxfShape>) -> Vec<(String, usize)> {
+    let mut left_out: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for entity in file.entities() {
+        if let DxfShape::SourceOmitted { kind } = entity.geometry() {
+            *left_out.entry(kind.clone()).or_insert(0) += 1;
+        }
+    }
+    left_out.into_iter().collect()
 }
 
 /// The DXF file's bytes as text for [`read_dxf`] and [`read_dxf_file`]: a binary DXF read into
@@ -4038,9 +4067,10 @@ mod tests {
         assert!((angle("11\n3\n21\n-3\n") + 45.0).abs() < 1e-9, "the vector's length does not matter");
         assert_eq!(angle(""), 0.0);
         assert_eq!(angle("11\n1\n21\n0\n"), 0.0);
-        // With a group 50 as well, the later of the two is the one that counts.
-        assert!((angle("50\n30\n11\n0\n21\n1\n") - 90.0).abs() < 1e-9);
-        assert!((angle("11\n0\n21\n1\n50\n30\n") - 30.0).abs() < 1e-9);
+        // With a group 50 as well, the later of the two is the one that counts. Its angle is in
+        // radians (#30843): 0.5235987755982988 is 30 degrees.
+        assert!((angle("50\n0.5235987755982988\n11\n0\n21\n1\n") - 90.0).abs() < 1e-9);
+        assert!((angle("11\n0\n21\n1\n50\n0.5235987755982988\n") - 30.0).abs() < 1e-9);
         // TEXT's 11/21 is its second alignment point, never a direction.
         let text = "0\nSECTION\n2\nENTITIES\n0\nTEXT\n10\n1\n20\n2\n40\n3\n1\nflat\n72\n1\n11\n1\n21\n9\n0\nENDSEC\n0\nEOF\n";
         assert!(matches!(&read_dxf(text).unwrap()[..], [Geom2::Text { angle, .. }] if *angle == 0.0));

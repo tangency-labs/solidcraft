@@ -1,7 +1,7 @@
 //! Context-menu actions for camera navigation, visibility, and section views.
 
 use crate::SolveApp;
-use crate::context_menu::{RenameWhat, body_feature, id_of, start_rename, strs};
+use crate::context_menu::{RenameWhat, body_feature, id_of, start_rename};
 use crate::ui_kit::Item;
 use egui::Pos2;
 use serde_json::{Value, json};
@@ -185,6 +185,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 crate::view_gizmo::pick_style(app, style);
             }
         }
+        "ui.navigatorPosition" => {
+            if let Some(position) = p.get("position").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+                app.preferences.navigator_position = position;
+            }
+        }
         "ui.navPreset" => {
             // Picked here, a preset sets what Preferences › Navigation sets for it.
             if let Some(preset) = crate::prefs::NAV_PRESETS.iter().find(|preset| p.get("preset").and_then(Value::as_str) == Some(preset.id)) {
@@ -241,8 +246,15 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             }
         }
         "ui.groupContentsVisible" => {
-            if let (Some(group), Some(scope)) = (id_of(p, "group"), p.get("scope").and_then(Value::as_str)) {
+            if let (Some(group), Some(scope)) =
+                (p.get("group").and_then(solidcraft_engine::doc::ids::ObjectId::from_json), p.get("scope").and_then(Value::as_str))
+            {
                 crate::browser::toggle_group_contents(app, group, scope);
+            }
+        }
+        "ui.bodiesFolderVisible" => {
+            if let (Some(component), Some(scope)) = (id_of(p, "component"), p.get("scope").and_then(Value::as_str)) {
+                crate::browser::toggle_bodies_folder(app, component, scope);
             }
         }
         "ui.sketchesFolderVisible" => {
@@ -250,13 +262,17 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 crate::browser::toggle_sketches_folder(app, component, scope);
             }
         }
+        "ui.canvasesFolderVisible" => crate::browser::toggle_canvases_folder(app),
         "ui.originAll" => {
             app.set_origin_shown(true);
             let _ = app.run("browser.visibility", json!({ "items": ["O", "X", "Y", "Z", "XY", "XZ", "YZ"], "visible": true }));
         }
         "ui.originPart" => {
             let show = p.get("show").and_then(Value::as_bool).unwrap_or(true);
-            let keys = strs(p, "keys");
+            // A construction item goes by its feature id (a number), an origin item by its name:
+            // a name may also be a body's (#28152).
+            let keys: Vec<&Value> =
+                p.get("keys").and_then(Value::as_array).map(|a| a.iter().filter(|k| k.is_string() || k.is_u64()).collect()).unwrap_or_default();
             if !keys.is_empty() {
                 let _ = app.run("browser.visibility", json!({ "items": keys, "visible": show }));
             }

@@ -24,6 +24,7 @@ pub const DOCUMENTED: &[&str] = &[
     "assemble.finish",
     "assembly.bom",
     "assembly.constraint.create",
+    "assembly.drag_scope",
     "canvas.decal",
     "canvas.edit",
     "canvas.insert",
@@ -76,7 +77,10 @@ pub const DOCUMENTED: &[&str] = &[
     "document.inspect",
     "document.units",
     "drawing.export",
+    "drawing.parts_list.renumber",
     "drawing.print",
+    "drawing.revision",
+    "drawing.revision_table",
     "drawing.sketch.create",
     "drawing.table.edit",
     "drawing.view.break",
@@ -93,9 +97,18 @@ pub const DOCUMENTED: &[&str] = &[
     "file.send_to_slicer",
     "form.blend.export",
     "form.blend.import",
+    "form.edit_face",
+    "form.extrude",
     "form.pipe",
+    "form.prototype.close",
+    "form.prototype.commit",
     "form.prototype.create",
+    "form.prototype.insert_edge",
+    "form.prototype.insert_points",
+    "form.prototype.make_symmetric",
+    "form.prototype.unweld",
     "form.prototype.validate",
+    "form.prototype.weld",
     "form.refined_weld",
     "form.repair",
     "form.surface",
@@ -158,6 +171,7 @@ pub const DOCUMENTED: &[&str] = &[
     "motion.study",
     "motion.trace",
     "note.add",
+    "occurrence.align",
     "occurrence.ground",
     "occurrence.move",
     "panel.activate",
@@ -279,6 +293,7 @@ pub const DOCUMENTED: &[&str] = &[
     "sketch.group.open",
     "sketch.group.properties",
     "sketch.group.ungroup",
+    "sketch.helix",
     "sketch.include_3d",
     "sketch.infinite",
     "sketch.insert_airfoil",
@@ -347,10 +362,12 @@ pub const DOCUMENTED: &[&str] = &[
     "solid.fillet",
     "solid.finger_joint",
     "solid.hole",
+    "solid.living_hinge",
     "solid.loft",
     "solid.mirror",
     "solid.move",
     "solid.offset_face",
+    "solid.parting_draft",
     "solid.pattern.circular",
     "solid.pattern.path",
     "solid.pattern.rectangular",
@@ -395,6 +412,7 @@ pub const DOCUMENTED: &[&str] = &[
     "surface.sweep",
     "surface.thicken",
     "surface.trim",
+    "surface.tspline",
     "surface.unstitch",
     "surface.untrim",
     "timeline.compute_all",
@@ -412,6 +430,7 @@ pub const DOCUMENTED: &[&str] = &[
     "view.navigate",
     "view.navigation_bar",
     "view.parts_library",
+    "view.quick_measure",
     "view.rename",
     "view.review",
     "view.ribbon_tabs_only",
@@ -489,7 +508,7 @@ pub fn illustration(ui: &mut egui::Ui, command: &str) {
     if let Some(texture) = picture(ui.ctx(), command) {
         let ppp = ui.ctx().pixels_per_point().max(0.5);
         ui.add_space(4.0);
-        ui.image(egui::load::SizedTexture::new(texture.id(), texture.size_vec2() / ppp));
+        ui.image(egui::load::SizedTexture::new(texture.id(), texture.resolution_vec2() / ppp));
     }
 }
 
@@ -614,7 +633,7 @@ mod tests {
                 assert!(rows(16..112), "{id}: empty picture");
                 assert!(!rows(0..16) && !rows(112..128), "{id}: the artwork leaves the 4:3 band");
                 let image = band(source, look, 240).unwrap_or_else(|| panic!("{id}: no band"));
-                assert_eq!(image.size, [240, 180]);
+                assert_eq!(image.resolution(), [240, 180]);
             }
         }
     }
@@ -622,7 +641,7 @@ mod tests {
     #[test]
     fn a_picture_follows_the_workspace_accent_and_keeps_its_shape() {
         crate::test_support::host_data();
-        let alpha = |image: &egui::ColorImage| image.pixels.iter().map(|c| c.a()).collect::<Vec<_>>();
+        let alpha = |image: &egui::ColorImage| image.pixels().iter().map(|c| c.a()).collect::<Vec<_>>();
         for (id, source) in ILLUSTRATIONS {
             for dark in [false, true] {
                 let look = |accent| Look { dark, accent, vision: solidcraft_theme::ColorVision::Off, palette: None };
@@ -630,7 +649,7 @@ mod tests {
                 for name in ["surface", "form", "mesh", "sketch"] {
                     let accent = icon_svg::accent_index(name).unwrap_or_else(|| panic!("accent {name}"));
                     let image = band(source, look(Some(accent)), 240).unwrap_or_else(|| panic!("{id}: no band"));
-                    assert_ne!(image.pixels, blue.pixels, "{id}: the {name} accent changes the colours");
+                    assert_ne!(image.pixels(), blue.pixels(), "{id}: the {name} accent changes the colours");
                     assert_eq!(alpha(&image), alpha(&blue), "{id}: the {name} accent keeps the shape");
                 }
             }
@@ -652,7 +671,7 @@ mod tests {
     #[test]
     fn a_picture_is_drawn_for_an_illustrated_command_only() {
         let ctx = crate::fonts::test_context();
-        assert!(picture(&ctx, "solid.sweep").is_some_and(|t| t.size() == [240, 180]));
+        assert!(picture(&ctx, "solid.sweep").is_some_and(|t| t.resolution() == [240, 180]));
         assert!(picture(&ctx, "solid.extrude").is_none());
     }
 

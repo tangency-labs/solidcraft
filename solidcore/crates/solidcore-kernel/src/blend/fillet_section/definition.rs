@@ -20,8 +20,8 @@
 //! | [`evaluate_definition`]               | `SmProceduralBlend::EvaluateDefinition` (its `bBefore`, c5b6bb7) |
 //!
 //! Deviations:
-//! - **The memo.** The fork's `thread_local` 4-slot memo is a field of
-//!   [`crate::kernel::Kernel`] (`blend_station_memo`), a `RefCell`: the definition is
+//! - **The memo.** The fork's `thread_local` 4-slot memo (64 slots here, [`STATION_MEMO`])
+//!   is a field of [`crate::kernel::Kernel`] (`blend_station_memo`), a `RefCell`: the definition is
 //!   evaluated through `&Kernel`, as every surface is. It is borrowed only to look a
 //!   station up and to store one, never across a solve, so a nested support's own
 //!   evaluations use it meanwhile, as in the fork. A hit returns what a fresh solve from
@@ -46,6 +46,7 @@ use super::form::{gn_form, gn_form_t, Bern, GnSectionFormT};
 use super::interval::Ivl;
 use super::section::gn_equal_area_w;
 use super::series::{Ser, Trunc, VSer, MAX_E, MAX_K, MAX_S};
+use super::shared_profile::StationRule;
 use super::station::{
     feet_on_knots, foot_pieces, gn_solve_station_with, may_kink, FootPiece, GnStation,
     StationOptions,
@@ -453,8 +454,13 @@ pub fn bern_taylor(b: &[f64], t0: f64, lj: usize) -> Vec<f64> {
     out
 }
 
-/// `SM_STATION_MEMO`: the stations the memo keeps.
-pub const STATION_MEMO: usize = 4;
+/// `SM_STATION_MEMO`: the stations the memo keeps, 64 where SMLib keeps 4. The points a
+/// boolean traces, a quadrature integrates and a box searches along a G2 round come back to a
+/// station after more than four others, and a miss costs a solve (about 50 us). A hit is what
+/// a fresh solve gives (the key is the definition's identity, s and the truncation), so the
+/// size changes no result; a station is kilobytes, and the lookup's scan is small beside a
+/// solve.
+pub const STATION_MEMO: usize = 64;
 
 /// `sm_StationMemo`: one kept station.
 #[derive(Clone, Debug, Default)]
@@ -557,9 +563,11 @@ pub fn evaluate_definition(
         }
     }
     let mut r = def.offsets;
-    let equal_setback = def
+    let rule = def
         .chamfer
-        .and_then(crate::surface::procedural_blend::chamfer::ChamferDefinition::constant_setback);
+        .and_then(crate::surface::procedural_blend::chamfer::ChamferDefinition::station_setbacks)
+        .map(StationRule::EqualSetback)
+        .or_else(|| def.shared.map(StationRule::SharedProfile));
     let mut law_ser = Ser::constant(0.0_f64);
     let mut law: Option<&Ser<f64>> = None;
     if let Some(curve) = &def.law {
@@ -690,7 +698,7 @@ pub fn evaluate_definition(
         let pinned = seeded.iter().any(|&q| q != 0);
         let opts = StationOptions {
             law,
-            equal_setback,
+            rule,
             top,
             sides: pinned.then_some(seeded),
             pin: Some(pin),
@@ -724,7 +732,7 @@ pub fn evaluate_definition(
         if if pinned { sides != seeded } else { other } {
             let opts = StationOptions {
                 law,
-                equal_setback,
+                rule,
                 top,
                 sides: Some(sides),
                 pin: Some(again),

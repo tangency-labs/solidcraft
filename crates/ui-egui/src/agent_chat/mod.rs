@@ -57,6 +57,8 @@ use serde_json::{Value, json};
 
 use context::Context;
 
+pub use crate::undo_merge::UndoMark;
+use crate::undo_merge::merge_undo;
 use crate::{ControlRequest, SolveApp};
 use backend::{ChatBackend, Event, PermissionOption, PromptPart, ToolStatus};
 use solidcraft_ui_text::tr_by_id;
@@ -365,38 +367,12 @@ pub enum Item {
     },
 }
 
-/// Which undo step is the last one done: the history's depth and its top step. The chat keeps it
-/// as a [`Revision`] ([`UndoMark::revision`]) and never reads it; the host compares it with the
-/// history, since a section step leaves the design as it was.
-#[derive(Clone, Debug)]
-pub struct UndoMark {
-    depth: usize,
-    top: Option<Box<solidcraft_engine::Snapshot>>,
-}
-
+/// The chat keeps an [`UndoMark`] as a [`Revision`] ([`UndoMark::revision`]) and never reads it;
+/// the host compares it with the history, since a section step leaves the design as it was.
 impl UndoMark {
-    pub fn of(undo: &[solidcraft_engine::Snapshot]) -> Self {
-        // Not the model the step goes back to: the history drops that with the step or past its
-        // memory budget, and the chat keeps a mark for every message that changed the design.
-        let top = undo.last().cloned().map(|mut step| {
-            step.evaluated = None;
-            Box::new(step)
-        });
-        UndoMark { depth: undo.len(), top }
-    }
-
     /// `undo` as it is now, as the chat keeps it.
     pub fn revision(undo: &[solidcraft_engine::Snapshot]) -> Revision {
         Revision::of(&Arc::new(Self::of(undo)))
-    }
-
-    /// Whether `undo` is still as it was when marked.
-    pub fn is_at(&self, undo: &[solidcraft_engine::Snapshot]) -> bool {
-        self.depth == undo.len()
-            && match (&self.top, undo.last()) {
-                (Some(a), Some(b)) => same_step(a, b),
-                (a, b) => a.is_none() && b.is_none(),
-            }
     }
 
     /// Whether `mark` ([`UndoMark::revision`]) is where `undo` is now.
@@ -411,15 +387,6 @@ impl UndoMark {
             _ => None,
         })
     }
-}
-
-fn same_step(a: &solidcraft_engine::Snapshot, b: &solidcraft_engine::Snapshot) -> bool {
-    Arc::ptr_eq(&a.doc, &b.doc)
-        && a.label == b.label
-        && a.section == b.section
-        && a.visibility == b.visibility
-        && a.active_sketch == b.active_sketch
-        && a.pending_moves == b.pending_moves
 }
 
 /// The message being answered: what undo and the limits need.
@@ -585,6 +552,9 @@ struct ManualEdits {
     to: Option<String>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+static NEXT_CONVERSATION_SCROLL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 #[derive(Default)]
 pub struct AgentChat {
     /// The panel is shown (View menu, the application bar's chat button, Ctrl+Shift+A).
@@ -718,6 +688,10 @@ pub struct AgentChat {
     /// Claude Code's plan folder for the running agent ([`acp::PLANS_FOLDER`] in its working
     /// folder): its writes there are allowed (see [`on_permission`]). `None` before it starts.
     plans: Option<std::path::PathBuf>,
+    /// Where Claude Code keeps the sessions it runs in its working folder
+    /// ([`acp::claude_project_dir`]): its reads of its own saved tool results there are allowed
+    /// (see [`on_permission`]). `None` before it starts.
+    results: Option<std::path::PathBuf>,
     /// Files still being read for the next message.
     pub(crate) loading: Vec<Loading>,
     /// Where the chat was drawn last frame (the panel, or its folded strip), for drops; `None`
@@ -760,6 +734,8 @@ pub struct AgentChat {
     /// What kind of agent the running backend is (`None`: not known, judged as an endpoint).
     running_kind: Option<agents::Kind>,
     pub(crate) backend: Option<Box<dyn ChatBackend>>,
+    /// The last custom instructions text pushed to `backend` for this chat (#30782).
+    pub(crate) synced_instructions: Option<String>,
     turn: Option<Turn>,
     /// The design as the agent last saw it: at the end of its last turn that it answered or worked
     /// in. The next message tells it when the design is no longer that one (#10854).
@@ -800,6 +776,14 @@ pub struct AgentChat {
     pending_model_probes: Vec<agents::Entry>,
     #[cfg(not(target_arch = "wasm32"))]
     active_model_probe: Option<ModelProbe>,
+    /// Stable per-conversation scroll owner and last `ScrollArea` state, carried with `AgentChat`
+    /// across tab swaps so switching design tabs never resets or rewinds scroll (#28309).
+    #[cfg(not(target_arch = "wasm32"))]
+    conversation_scroll_id: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) scroll_state: Option<egui::scroll_area::State>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) last_scroll_area_id: Option<egui::Id>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -821,6 +805,25 @@ impl Drop for AgentChat {
 
 /// What the chat panel asks of the conversation while drawing, from the chat's own state.
 impl AgentChat {
+    /// Stable per-conversation identity for syncing `ScrollArea` state across tab hosts (#28309).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn ensure_conversation_scroll_id(&mut self) -> u64 {
+        if self.conversation_scroll_id == 0 {
+            self.conversation_scroll_id = NEXT_CONVERSATION_SCROLL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.conversation_scroll_id
+    }
+
+    /// Forget saved transcript scroll state when starting a fresh conversation (#28309).
+    pub(crate) fn reset_scroll(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.conversation_scroll_id = 0;
+            self.scroll_state = None;
+            self.last_scroll_area_id = None;
+        }
+    }
+
     /// New chat would lose something: a turn running, queued messages or attached files.
     pub fn new_chat_needs_confirm(&self) -> bool {
         self.state() == State::Busy || !self.pending.is_empty() || self.files() > 0
@@ -1204,6 +1207,12 @@ impl AgentChat {
         self.notice(shown, false);
     }
 
+    /// Whether a card in the conversation waits for the person's answer (an approval or a
+    /// permission not answered yet): the card the panel keeps in view above the message box.
+    pub fn awaits_answer(&self) -> bool {
+        self.items.iter().any(|item| matches!(item, Item::Approval { answer: None, .. } | Item::Permission { answer: None, .. }))
+    }
+
     /// Requests waiting for Allow or Deny.
     pub fn waiting(&self) -> usize {
         self.held.len() + self.items.iter().filter(|i| matches!(i, Item::Permission { answer: None, .. })).count()
@@ -1493,10 +1502,27 @@ impl AgentChat {
                 }
             }
             Event::AuthStatus(s) => self.auth_status = Some(s),
-            Event::Usage(usage) => {
+            Event::Usage(mut usage) => {
                 if !usage.is_empty() {
+                    let from_protocol = usage.compact_window.is_some();
+                    let is_claude = self.backend.as_ref().is_some_and(|b| b.claude_code());
+                    let model_win = usage.context_window.or_else(|| self.usage.and_then(|u| u.context_window));
+                    let claude_cap = if !from_protocol && is_claude {
+                        model_win.map(|win| acp::effective_compact_window(win, &acp::claude_compact_settings()))
+                    } else {
+                        None
+                    };
+                    if let Some(cap) = claude_cap {
+                        usage.compact_window = cap;
+                    }
                     match &mut self.usage {
-                        Some(current) => current.merge(usage),
+                        Some(current) => {
+                            current.merge(usage);
+                            // Clear a previously cached cap if the user removed it from Claude settings.
+                            if let Some(cap) = claude_cap {
+                                current.compact_window = cap;
+                            }
+                        }
                         None => self.usage = Some(usage),
                     }
                 }
@@ -1733,6 +1759,19 @@ fn working_dir() -> std::path::PathBuf {
     d
 }
 
+/// How long news from an agent may wait for its frame. A streamed answer comes in many small
+/// chunks, tens a second for minutes: one frame per chunk repaints the window for each of them.
+#[cfg(not(target_arch = "wasm32"))]
+const AGENT_WAKE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Wakes the window for news from an agent: one frame within [`AGENT_WAKE`]. egui keeps the soonest
+/// repaint asked for, so every chunk that arrives before that frame shares it.
+#[cfg(not(target_arch = "wasm32"))]
+fn agent_wake(ctx: &egui::Context) -> Box<dyn Fn() + Send + Sync> {
+    let ctx = ctx.clone();
+    Box::new(move || ctx.request_repaint_after(AGENT_WAKE))
+}
+
 /// Start the agent: the chat's control endpoint for its MCP bridge if needed, the process.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn connect(app: &mut SolveApp, ctx: &egui::Context) {
@@ -1800,16 +1839,16 @@ pub(crate) fn connect_on(
     if let Some(hint) = entry.problem_hint() {
         chat.notice(hint, true);
     }
-    let allow_paths = configured_allow_paths(&preferences.agent_allowed_paths);
+    let allow_paths = bridge_allow_paths(&preferences.agent_allowed_paths);
     let bridge = cli.zip(chat.tools_port).map(|((cli, cli_args), port)| acp::McpBridge { cli, cli_args, port, allow_paths });
     chat.tools_available = Some(bridge.is_some());
     chat.tools_bridged = bridge.is_some();
-    let wake = ctx.clone();
     let cwd = working_dir();
     let plans = cwd.join(acp::PLANS_FOLDER);
     tidy_plans(&plans, std::time::SystemTime::now());
     chat.plans = Some(plans);
-    let start = backend::StartContext { cwd, bridge, tools: chat.tools_tx.clone(), wake: Box::new(move || wake.request_repaint()) };
+    chat.results = acp::claude_dir().and_then(|claude| acp::claude_project_dir(&claude, &cwd));
+    let start = backend::StartContext { cwd, bridge, tools: chat.tools_tx.clone(), wake: agent_wake(ctx) };
     let started: Result<Box<dyn ChatBackend>, String> = match entry.kind {
         agents::Kind::Acp if entry.argv.is_empty() => Err(tr!("ui.agent_chat_none_found").to_string()),
         agents::Kind::Acp => acp_client::AcpBackend::start(&entry.argv, start).map(|b| Box::new(b) as Box<dyn ChatBackend>),
@@ -1840,6 +1879,7 @@ pub(crate) fn connect_on(
     match started {
         Ok(mut b) => {
             b.set_instructions(&preferences.agent_instructions);
+            chat.synced_instructions = Some(preferences.agent_instructions.clone());
             let tier = if chat.api_service_tier.as_ref().is_some_and(|c| c.agent_id == entry.id && c.endpoint == entry.base_url) {
                 chat.service_tier(&entry)
             } else {
@@ -1979,8 +2019,7 @@ pub(crate) fn startup_probe_targets(entries: &[agents::Entry], primary_id: &str,
 #[cfg(not(target_arch = "wasm32"))]
 fn start_model_probe(entry: &agents::Entry, services: &crate::Services, ctx: &egui::Context) -> Option<Box<dyn ChatBackend>> {
     let key = if entry.kind.is_api() && entry.key { services.secrets.as_ref()?.get(&entry.id).ok()? } else { None };
-    let wake = ctx.clone();
-    let start = backend::StartContext { cwd: working_dir(), bridge: None, tools: None, wake: Box::new(move || wake.request_repaint()) };
+    let start = backend::StartContext { cwd: working_dir(), bridge: None, tools: None, wake: agent_wake(ctx) };
     match entry.kind {
         agents::Kind::Acp if !entry.argv.is_empty() => {
             acp_client::AcpBackend::start(&entry.argv, start).ok().map(|b| Box::new(b) as Box<dyn ChatBackend>)
@@ -3246,6 +3285,7 @@ pub fn new_chat(app: &mut SolveApp) {
         chat.export_tools = None;
     }
     chat.items.clear();
+    chat.reset_scroll();
     chat.evicted_items = 0;
     chat.model_changes_shown = None;
     chat.all_selected = false;
@@ -3283,15 +3323,51 @@ pub fn new_chat(app: &mut SolveApp) {
         chat.manual_edits = None;
         chat.plan_approved = false;
         chat.state = Some(State::Starting);
-        let allow_paths = configured_allow_paths(&app.preferences.agent_allowed_paths);
+        let allow_paths = bridge_allow_paths(&app.preferences.agent_allowed_paths);
         if let Some(b) = chat.backend.as_mut() {
             // Instructions and allowed folders edited since the last session apply from this one on.
             b.set_instructions(&app.preferences.agent_instructions);
+            chat.synced_instructions = Some(app.preferences.agent_instructions.clone());
             b.set_allow_paths(&allow_paths);
             b.new_session();
         }
     }
     chat.clear_config();
+}
+
+/// Add the folders an Assistant request may use to its `allow_paths`: the chat's own working
+/// folder `work`, where the agent works and saves (#34299), and the folders configured in
+/// Assistant preferences (`agent_allowed_paths`, #20326). A request without folders of its own
+/// gets just these; one from the bridged MCP server keeps its own (recovery and scratch folders)
+/// as well. Nothing else is added.
+fn add_chat_folders(params: &mut Value, work: &std::path::Path, allowed: &[String]) {
+    let Some(o) = params.as_object_mut() else { return };
+    let mut add = vec![json!(work.to_string_lossy())];
+    add.extend(configured_allow_paths(allowed).iter().map(|p| json!(p.to_string_lossy())));
+    let has_allow_paths = o.contains_key("allow_paths");
+    match o.get_mut("allow_paths").and_then(Value::as_array_mut) {
+        Some(arr) => {
+            for path in add {
+                if !arr.contains(&path) {
+                    arr.push(path);
+                }
+            }
+        }
+        // Not a list (or missing): a malformed one is left for the scope check to refuse.
+        None if !has_allow_paths => {
+            o.insert("allow_paths".into(), Value::Array(add));
+        }
+        None => {}
+    }
+}
+
+/// The folders the bridged MCP server is started with (`--allow-path`): the chat's working
+/// folder, so it can read back what the app saved there for it (a screenshot, #34299), and the
+/// folders configured in Assistant preferences (#20326).
+fn bridge_allow_paths(allowed: &[String]) -> Vec<std::path::PathBuf> {
+    let work = working_dir();
+    let configured: Vec<_> = configured_allow_paths(allowed).into_iter().filter(|p| *p != work).collect();
+    std::iter::once(work).chain(configured).collect()
 }
 
 /// Configured extra folders the assistant's MCP bridge may reach (#20326).
@@ -3343,9 +3419,35 @@ fn start_turn(app: &mut SolveApp, text: String, image: bool, at: Option<usize>, 
 /// files are named after the text (text files in full), and pictures go as images to an agent
 /// that takes them. `at` is the message's place in the conversation, where its picture is kept.
 fn start_turn_with(app: &mut SolveApp, text: String, image: bool, at: Option<usize>, files: Vec<attach::Attachment>, note: Option<&str>) {
+    if let Some(instructions) = crate::prefs::committed_agent_instructions(app).map(str::to_owned) {
+        sync_chat_instructions(&mut app.agent_chat, &instructions);
+    }
     let view_png = image.then(|| crate::control::view_png(app, VIEW_IMAGE.0, VIEW_IMAGE.1));
     let target_tab = Some(app.docs.active_tab());
     start_turn_with_on(&mut app.agent_chat, &app.session, target_tab, text, image, at, files, note, view_png);
+}
+
+fn sync_chat_instructions(chat: &mut AgentChat, instructions: &str) {
+    if chat.backend.is_none() || chat.synced_instructions.as_deref() == Some(instructions) {
+        return;
+    }
+    if let Some(b) = chat.backend.as_mut() {
+        b.set_instructions(instructions);
+    }
+    chat.synced_instructions = Some(instructions.to_owned());
+}
+
+fn sync_all_instructions_with(app: &mut SolveApp, instructions: &str) {
+    sync_chat_instructions(&mut app.agent_chat, instructions);
+    for slot in app.docs.background_mut() {
+        sync_chat_instructions(&mut slot.agent_chat, instructions);
+    }
+}
+
+pub(super) fn sync_all_instructions(app: &mut SolveApp) {
+    if let Some(instructions) = crate::prefs::committed_agent_instructions(app).map(str::to_owned) {
+        sync_all_instructions_with(app, &instructions);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3655,32 +3757,52 @@ pub fn answer_permission(app: &mut SolveApp, index: usize, option: Option<&str>)
 
 /// The agent asks before running something of its own. The chat's own MCP tools are checked by
 /// SolidCraft's gate, so they're allowed here (no double question, see [`acp::is_bridge_tool`]);
-/// so is a read of a file or folder the user attached by path in this conversation (`reads`, see
-/// [`acp::read_path`]), and Claude Code writing its plan in its plan folder (`writes`, see
-/// [`is_plan_file`]) or reading it back. Claude Code's read and write tools are on only for these:
-/// any other read or write of Claude Code's is declined without asking, whatever the mode or a
-/// remembered answer. A question is Claude Code's when its adapter names one of those tools
-/// (`claude_tool`, [`acp::ClaudeCalls`]), whatever command started it, or when the agent is that
-/// adapter. A question that brings a plan to approve always goes to the user. Otherwise the mode
-/// or an earlier "always allow" may answer; otherwise the user is asked. An automatic answer
-/// leaves nothing in the chat (only a debug log line).
+/// so is a read of a file or folder the user attached by path in this conversation or (when
+/// `ai_permissions` is not locked by organization policy) explicitly configured in
+/// Preferences → Assistant → Allowed Folders (`reads`, see [`acp::read_path`]), and
+/// Claude Code writing its plan in its plan folder (`writes`, see [`is_plan_file`]) or reading it
+/// back, and Claude Code reading back a tool result it saved because it was too long to return
+/// whole ([`acp::is_tool_result`]). Claude Code's read and write tools are on only for these: any
+/// other read or write of Claude Code's is declined without asking, whatever the mode or a remembered answer. A question
+/// is Claude Code's when its adapter names one of those tools (`claude_tool`, [`acp::ClaudeCalls`]),
+/// whatever command started it, or when the agent is that adapter. A question that brings a plan
+/// to approve always goes to the user. Otherwise the mode or an earlier "always allow" may answer;
+/// otherwise the user is asked. An automatic answer leaves nothing in the chat (only a debug log
+/// line).
 fn on_permission(app: &mut SolveApp, question: Question) {
     let claude = runs_claude_code(app);
     on_permission_on(&mut app.agent_chat, question, &app.preferences, &app.policy, claude);
 }
 
+/// The path, resolved through links, lies in one of the folders explicitly listed in
+/// Preferences → Assistant → Allowed Folders (`agent_allowed_paths`): a link inside an allowed
+/// folder that leads out of it does not count.
+fn in_allowed_folders(path: &std::path::Path, allowed: &[String]) -> bool {
+    let Ok(real) = std::fs::canonicalize(path) else { return false };
+    configured_allow_paths(allowed)
+        .into_iter()
+        .filter_map(|root| std::fs::canonicalize(root).ok())
+        .filter(|root| root.is_dir())
+        .any(|root| real.starts_with(&root))
+}
+
 fn on_permission_on(chat: &mut AgentChat, question: Question, preferences: &crate::prefs::Prefs, policy: &crate::policy::Policy, claude: bool) {
     let Question { key, title, kind, options, reads, writes, plan, claude_tool } = question;
     let agent = chat.running_id.clone();
+    let locked = policy.locks("ai_permissions");
     let attached = reads.as_deref().is_some_and(|path| chat.attached_by_path(path));
+    let allowed_folder = !locked && !attached && reads.as_deref().is_some_and(|path| in_allowed_folders(path, &preferences.agent_allowed_paths));
     // Only Claude Code's plan is its own to write and read back; another agent's follow the mode.
     let plans = chat.plans.as_deref().filter(|_| claude);
     let plan_file = writes.as_deref().zip(plans).is_some_and(|(path, plans)| is_plan_file(plans, path));
     let plan_read = writes.is_none() && reads.as_deref().zip(plans).is_some_and(|(path, plans)| is_plan_file(plans, path));
+    // Only Claude Code saves a long tool result to read back; it is the agent's own output.
+    let results = chat.results.as_deref().filter(|_| claude);
+    let result_read = writes.is_none() && reads.as_deref().zip(results).is_some_and(|(path, project)| acp::is_tool_result(project, path));
     let named = |tools: &[&str]| claude_tool.as_deref().is_some_and(|tool| tools.contains(&tool));
     let claude_read = named(acp::CLAUDE_ASK_TOOLS)
         || (matches!(kind.as_deref(), Some("read" | "search")) && !acp::is_bridge_tool(&title, kind.as_deref()) && claude);
-    if !attached && !plan_read && claude_read {
+    if !attached && !allowed_folder && !plan_read && !result_read && claude_read {
         let reject = options.iter().find(|o| o.kind == "reject_once").or_else(|| options.iter().find(|o| o.kind.starts_with("reject")));
         if let Some(b) = chat.backend.as_mut() {
             b.answer_permission(key, reject.map(|o| o.id.as_str()));
@@ -3696,7 +3818,6 @@ fn on_permission_on(chat: &mut AgentChat, question: Question, preferences: &crat
         chat.push(Item::Notice { text: tr!("ui.ai_declined_write", title = &title), error: false });
         return;
     }
-    let locked = policy.locks("ai_permissions");
     let mode = if locked { preferences.ai_permissions } else { agents::mode_for(preferences, &agent) };
     let remembered = !locked && agents::always_allowed(preferences, &agent, &title);
     let why = if plan.is_some() {
@@ -3706,8 +3827,12 @@ fn on_permission_on(chat: &mut AgentChat, question: Question, preferences: &crat
         Some("SolidCraft's own tool")
     } else if attached {
         Some("attached by path")
+    } else if allowed_folder {
+        Some("in allowed folder")
     } else if plan_read {
         Some("plan read back")
+    } else if result_read {
+        Some("tool result read back")
     } else if plan_file {
         Some("plan file")
     } else if remembered {
@@ -3801,10 +3926,22 @@ fn requires_foreground_in_shared_session(req: &ControlRequest) -> bool {
     }
 }
 
+/// A request that names its `document` runs on that design, not on the turn's tab.
+fn names_document(req: &ControlRequest) -> bool {
+    req.params.get("document").is_some_and(|v| !v.is_null())
+}
+
 fn approve_with(app: &mut SolveApp, id: u64, allow: bool, why: &str) {
     if let Some(tab) = app.agent_chat.target_tab().filter(|tab| *tab != app.docs.current_tab()) {
-        let fg = app.agent_chat.held.iter().find(|h| h.id == id).is_some_and(|h| requires_foreground_in_shared_session(&h.req));
-        let SolveApp { agent_chat, docs, control_held, .. } = app;
+        // The same queues `pump_tools_for` gives a request that needs no approval.
+        let req = app.agent_chat.held.iter().find(|h| h.id == id).map(|h| &h.req);
+        let by_document = req.is_some_and(names_document);
+        let fg = req.is_some_and(requires_foreground_in_shared_session);
+        let SolveApp { agent_chat, docs, control_held, chat_jobs, .. } = app;
+        if by_document {
+            approve_with_on(agent_chat, &mut chat_jobs.held, id, allow, why);
+            return;
+        }
         if fg {
             approve_with_on(agent_chat, control_held, id, allow, why);
             return;
@@ -3962,47 +4099,6 @@ fn merge_turn(undo: &mut Vec<solidcraft_engine::Snapshot>, turn: &Turn) -> usize
         return 0;
     };
     merge_undo(undo, &start_doc, &start, &tr!("ui.agent_chat_undo_label", message = &turn.label))
-}
-
-/// Merge the undo steps made since `start_doc` (with the history at `start`) into one, labelled
-/// `label`; how many steps it took in (0: none were made, the history no longer reaches that far, or
-/// they changed several parts of the design, whose steps are each undone in their own part).
-pub(crate) fn merge_undo(
-    undo: &mut Vec<solidcraft_engine::Snapshot>,
-    start_doc: &Arc<solidcraft_engine::doc::Document>,
-    start: &UndoMark,
-    label: &str,
-) -> usize {
-    if start.is_at(undo) {
-        return 0;
-    }
-    // The turn's first step follows the top step at its start; a full history drops its oldest
-    // steps, so look at or below where that was, and past it for the design the first step saved.
-    let below = 0..undo.len().min(start.depth);
-    let trimmed = undo.len() >= start.depth;
-    let first = match &start.top {
-        None => Some(0),
-        Some(top) => below.clone().rev().find(|&i| undo.get(i).is_some_and(|s| same_step(s, top))).map(|i| i + 1),
-    }
-    .or_else(|| below.rev().find(|&i| trimmed && undo.get(i).is_some_and(|s| Arc::ptr_eq(&s.doc, start_doc))));
-    let Some(first) = first.filter(|&f| f < undo.len()) else {
-        return 0;
-    };
-    let part = undo.get(first).map(|s| s.part);
-    if undo.iter().skip(first).any(|s| Some(s.part) != part) {
-        return 0;
-    }
-    let steps = undo.len() - first;
-    let grouped: usize = undo[first..].iter().map(|s| s.steps).sum();
-    // The merged step brings back the section as it was before the first step that changed it.
-    let section = undo.get(first..).and_then(|merged| merged.iter().find_map(|s| s.section.clone()));
-    undo.truncate(first + 1);
-    if let Some(s) = undo.get_mut(first) {
-        s.label = label.to_string();
-        s.steps = grouped.max(1);
-        s.section = s.section.take().or(section);
-    }
-    steps
 }
 
 /// Undo a message's changes from the conversation (only while they are the last thing done).
@@ -4202,6 +4298,16 @@ fn pump_tools_for(
         let refuse = |req: ControlRequest, e: String| {
             let _ = req.reply.send(json!({"ok": false, "error": e}));
         };
+        // The agent's tools watch the design from when they start, a message in progress or not
+        // (#29607): the window answers with the design's id and revision, and the connection is
+        // sent a line on each change. It changes nothing and no message counts it.
+        if req.method == "control.subscribe" {
+            match gate::request(&req.method, &req.params, 0) {
+                gate::Verdict::Refuse(e) => refuse(req, e),
+                _ => foreground_held.as_deref_mut().unwrap_or(&mut *out_held).push_back(req),
+            }
+            continue;
+        }
         let review = req.method == "engine.execute"
             && req.params.get("command").or_else(|| req.params.get("id")).and_then(Value::as_str) == Some(HOLE_REVIEW_COMMAND);
         if !review {
@@ -4225,22 +4331,7 @@ fn pump_tools_for(
         // reaches files only through the app (`ControlRequest::app_only`).
         req.app_only = chat.running_kind != Some(agents::Kind::Acp);
         turn.requests += 1;
-        // Requests without folders of their own stay inside the chat's working folder; folders
-        // configured in Assistant preferences (`agent_allowed_paths`, #20326) apply as well.
-        if let Some(o) = req.params.as_object_mut() {
-            let extra: Vec<Value> = preferences.agent_allowed_paths.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).map(|s| json!(s)).collect();
-            if !o.contains_key("allow_paths") {
-                let mut paths = vec![json!(working_dir().to_string_lossy())];
-                paths.extend(extra);
-                o.insert("allow_paths".into(), Value::Array(paths));
-            } else if let Some(arr) = o.get_mut("allow_paths").and_then(Value::as_array_mut) {
-                for path in extra {
-                    if !arr.contains(&path) {
-                        arr.push(path);
-                    }
-                }
-            }
-        }
+        add_chat_folders(&mut req.params, &working_dir(), &preferences.agent_allowed_paths);
         // Explicit review is a held, in-app-only action. It does not inherit the
         // permission setting or an Always allow answer for a normal Hole.
         if review {
@@ -4301,7 +4392,7 @@ fn pump_tools_for(
                     turn.changes += 1;
                 }
                 if let Some(doc_queue) = document_routed_held.as_deref_mut()
-                    && req.params.get("document").is_some_and(|v| !v.is_null())
+                    && names_document(&req)
                 {
                     doc_queue.push_back(req);
                 } else if let Some(fg) = foreground_held.as_deref_mut()
@@ -4708,6 +4799,7 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     take_loaded(app, ctx);
+    sync_all_instructions(app);
     let events = app.agent_chat.backend.as_mut().map(|b| b.poll()).unwrap_or_default();
     for e in events {
         let ready = matches!(e, Event::Ready { .. });
@@ -5391,7 +5483,9 @@ pub fn control(app: &mut SolveApp, ctx: &egui::Context, p: &Value) -> Result<Val
     }
     if let Some(text) = p.get("instructions") {
         let Some(text) = text.as_str() else { return Err("instructions must be text".into()) };
-        app.preferences.agent_instructions = text.chars().take(acp::INSTRUCTIONS_LIMIT).collect();
+        let capped: String = text.chars().take(acp::INSTRUCTIONS_LIMIT).collect();
+        app.preferences.agent_instructions = capped.clone();
+        sync_all_instructions_with(app, &capped);
     }
     if let Some(m) = p.get("permissions") {
         let Some(mode) = m.as_str().and_then(agents::Mode::parse) else { return Err("permissions must be ask, edits or all".into()) };

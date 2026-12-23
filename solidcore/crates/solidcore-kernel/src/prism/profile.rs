@@ -333,6 +333,21 @@ impl Region2 {
         }
         (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
     }
+
+    /// How far it reaches behind the point `p` against the unit direction `d`: `d · p` less its
+    /// least coordinate along `d` ([`Region2::extent_along`], within `eps`). Positive where some
+    /// of its outer loop lies behind `p`, negative where all of it lies ahead.
+    ///
+    /// `None` where [`Region2::extent_along`] is, or for a `p` that is not finite.
+    #[must_use]
+    pub fn reach_behind(&self, p: Point2, d: Vec2, eps: f64) -> Option<f64> {
+        if !finite2(p) {
+            return None;
+        }
+        let (lo, _) = self.extent_along(d, eps)?;
+        let behind = p.dot(d) - lo;
+        behind.is_finite().then_some(behind)
+    }
 }
 
 /// The most pieces [`Region2::extent_along`] halves one span into before it gives up.
@@ -903,6 +918,31 @@ pub fn conic_factor(w: f64) -> Option<(f64, f64)> {
     };
     // |1 - w| > 1/2: the difference cancels at most a factor ~10; the functions within 4 ulps
     (f.is_finite()).then_some((f, gamma(64) * terms))
+}
+
+/// The arc-to-chord region of a rational quadratic arc of weight `w`: its area over the control
+/// triangle's, `f`, and its centroid's share of the median from the chord's midpoint to the apex,
+/// `w^2 (f - 2/3) / ((w^2 - 1) f)` (slices `2 sqrt(c y^2 - 2 y + 1)`, `c = 1 - 1/w^2`).
+pub fn conic_segment(w: f64) -> Option<(f64, f64)> {
+    let (f, _) = conic_factor(w)?;
+    let e = 1.0 - w;
+    let lifted = if e.abs() <= 0.5 {
+        // (f - 2/3) / e = -2/3 + 2 w sum_{k >= 1} 2 (k + 1) (2 e)^(k - 1) B(k + 3, k + 1)
+        let mut beta = 1.0 / 20.0; // k = 1: 3! 1! / 5!
+        let mut power = 1.0;
+        let mut sum = 0.0;
+        for k in 1..60u32 {
+            let kf = f64::from(k);
+            sum += 2.0 * (kf + 1.0) * power * beta;
+            power *= 2.0 * e;
+            beta *= (kf + 3.0) * (kf + 1.0) / ((2.0 * kf + 4.0) * (2.0 * kf + 5.0));
+        }
+        (-2.0 / 3.0 + 2.0 * w * sum) / -(1.0 + w)
+    } else {
+        (f - 2.0 / 3.0) / (w * w - 1.0)
+    };
+    let share = w * w * lifted / f;
+    share.is_finite().then_some((f, share))
 }
 
 /// The Bernstein coefficients of the product of two Bernstein polynomials (Farin §5.2), and a

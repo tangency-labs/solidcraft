@@ -84,6 +84,9 @@ pub const TABLE: &[(&str, Class)] = &[
     ("feature-plastic", Class::Layer(1)),
     // weld symbols and their drawing, on geom's shapes; spot, seam and projection weld bodies through the kernel adapter
     ("feature-weld", Class::Layer(1)),
+    // the curved-face weld bead builder feature-weld calls, through the kernel adapter (welds #35311: its maths
+    // moves to solidcore in a later pass)
+    ("weld-curved", Class::Layer(1)),
     // the older wrapper over solidcore, which the adapter still calls for the families not yet on solidcore-ops
     ("smlib", Class::Layer(1)),
     // STEP (ISO 10303) exchange structure and geometry, no modelling backend
@@ -169,7 +172,7 @@ pub const TABLE: &[(&str, Class)] = &[
 /// Explicit orderings *within* a layer (earlier may be used by later).
 /// geom uses math, the kernel services and the kernel interface's eval traits; the kernel services use math and those traits and re-export kernel-api's forms. The GPU crate is used by the UI and the MCP server. The
 /// kernel adapter uses `step` and is used by sketch and by every feature crate. io is used by the
-/// exchange snapshot and uses cadmpeg. holes is used by fabrication, and sheet metal by plastic.
+/// exchange snapshot and uses cadmpeg. holes is used by fabrication, and sheet metal by plastic and welds.
 pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["math", "geom"],
     &["kernel-services", "geom"],
@@ -191,15 +194,21 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["kernel", "feature-cell-grid"],
     &["kernel", "feature-contact"],
     &["kernel", "feature-fabrication"],
+    // feature-forms takes solidcore's Forms maths through the router (`form_services`)
+    &["kernel", "feature-forms"],
     &["kernel", "feature-frames"],
     &["kernel", "feature-holes"],
     &["kernel", "feature-mesh-fit"],
     &["kernel", "feature-plastic"],
+    &["kernel", "weld-curved"],
+    &["weld-curved", "feature-weld"],
     &["kernel", "feature-shaft-spline"],
     &["kernel", "feature-sheet-metal"],
     &["kernel", "feature-weld"],
     &["feature-holes", "feature-fabrication"],
     &["feature-sheet-metal", "feature-plastic"],
+    // a stake weld crosses its path's corners the way sheet metal routes them
+    &["feature-sheet-metal", "feature-weld"],
     // a command family builds on the engine; engine-app installs every family
     &["engine", "engine-cam", "engine-app"],
     // the engine's integration tests install every family first (dev only: cargo refuses a normal cycle)
@@ -335,10 +344,11 @@ pub const ADAPTER_PACKAGES: &[&str] = &["solidcraft-kernel-solidcore"];
 /// adapter needs that the interface does not export fails their build.
 pub const PROBE_CRATES: &[&str] = &["solidcraft-kernel-probe"];
 
-/// The one crate that may use Rhai (docs/design/scripting.md, section 1).
+/// The one crate that may embed a script engine (docs/design/scripting.md, section 1): Rhai, and
+/// TypeScript on QuickJS-NG (RFC #32260).
 pub const SCRIPT_CRATE: &str = "craft-script";
 /// Embedded script engines: only [`SCRIPT_CRATE`] may depend on one.
-pub const SCRIPT_ENGINES: &[&str] = &["rhai"];
+pub const SCRIPT_ENGINES: &[&str] = &["rhai", "rquickjs"];
 
 impl std::fmt::Display for Violation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -399,8 +409,47 @@ pub fn check(crates: &[Crate]) -> Vec<String> {
         Ok(found) => violations.extend(found),
         Err(error) => violations.push(error),
     }
+    match std::fs::read_to_string(crate::root().join(CAD_VALUES_MANIFEST)) {
+        Ok(text) => violations.extend(cad_values_deps(&text)),
+        Err(error) => violations.push(format!("{CAD_VALUES_MANIFEST}: {error}")),
+    }
     violations.sort();
     violations
+}
+
+/// The neutral values crate's manifest (docs/design/kernel-layer.md §3, "The neutral crate").
+const CAD_VALUES_MANIFEST: &str = "solidcore/crates/cad-values/Cargo.toml";
+
+/// `cad-values` names no solidcore crate in any dependency table (normal, build, dev, or a
+/// target's), the neutral maths crates included (its manifest: serde only): the record's schema moves into it, and kernel-api will depend on it alone, so it must
+/// never pull a kernel back in (§3, steps 4 and 5). It is not in the app workspace, so the
+/// metadata rules above never see its dependencies.
+fn cad_values_deps(manifest: &str) -> Vec<String> {
+    let doc: toml::Table = match manifest.parse() {
+        Ok(doc) => doc,
+        Err(error) => return vec![format!("{CAD_VALUES_MANIFEST}: {error}")],
+    };
+    let kinds = ["dependencies", "build-dependencies", "dev-dependencies"];
+    let mut tables: Vec<&toml::Table> = kinds.iter().filter_map(|k| doc.get(*k).and_then(toml::Value::as_table)).collect();
+    if let Some(targets) = doc.get("target").and_then(toml::Value::as_table) {
+        for target in targets.values().filter_map(toml::Value::as_table) {
+            tables.extend(kinds.iter().filter_map(|k| target.get(*k).and_then(toml::Value::as_table)));
+        }
+    }
+    let mut out: Vec<String> = tables
+        .iter()
+        .flat_map(|t| t.iter())
+        .filter(|(name, spec)| {
+            let package = spec.get("package").and_then(toml::Value::as_str).unwrap_or(name);
+            [package, name.as_str()].iter().any(|n| *n == "solidcore" || n.starts_with("solidcore-") || n.starts_with("step-"))
+        })
+        .map(|(name, _)| {
+            format!("cad-values depends on `{name}`; the neutral values crate names no solidcore crate (docs/design/kernel-layer.md §3)")
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// The workspace-only metadata used for layer ordering stops at external packages. Ask Cargo
@@ -652,11 +701,24 @@ pub fn from_metadata(meta: &Value, root: Option<&std::path::Path>) -> Result<Vec
 /// solidcore/docs/layers.md): plain values and the display mesh a kernel and the app both name, and
 /// solidcore's open maths crates, the maths on plain numbers that app crates use instead of keeping
 /// their own (`solidcore-numerics` and `solidcore-nurbs`, and `solidcore-geom` once it is cut out of
-/// the kernel; `cad-geom` until it folds into it). They hold no body, topology,
-/// record or kernel error, so they are not solidcore dependencies for the seam, adapter or coupling
-/// rules.
-pub const NEUTRAL_CRATES: &[&str] =
-    &["cad-values", "cad-mesh", "cad-geom", "cad-refusals", "solidcore-numerics", "solidcore-geom", "solidcore-nurbs"];
+/// the kernel; `cad-geom` until it folds into it), and `solidcore-failure`, the plain data of a
+/// failure (its kinds, codes and classes) that a kernel interface names and `cad-refusals` folds
+/// into (RFC 0024 §14.2), `solidcore-weld-values`, a weld bead operation's plain values, and
+/// `solidcore-par`, the one way threads that a call waits for are started (a browser build can
+/// install its worker pool there). They hold no body, topology, record or kernel error, so they are
+/// not solidcore dependencies for the seam, adapter or coupling rules.
+pub const NEUTRAL_CRATES: &[&str] = &[
+    "cad-values",
+    "cad-mesh",
+    "cad-geom",
+    "cad-refusals",
+    "solidcore-failure",
+    "solidcore-geom",
+    "solidcore-numerics",
+    "solidcore-nurbs",
+    "solidcore-par",
+    "solidcore-weld-values",
+];
 
 /// The allowlist of today's direct uses of solidcore's inner crates.
 pub const SEAM_LIST: &str = "xtask/solidcore-seam.txt";
@@ -1310,6 +1372,26 @@ mod tests {
                 assert!(v.iter().any(|v| matches!(v, Violation::ProbeBeyondKernelApi { dep: d, .. } if d == dep)), "{dep} [{kind:?}]");
             }
         }
+    }
+
+    #[test]
+    fn cad_values_names_no_solidcore_crate() {
+        let today = std::fs::read_to_string(crate::root().join(CAD_VALUES_MANIFEST)).unwrap_or_default();
+        assert!(today.contains("[dependencies]"), "read {CAD_VALUES_MANIFEST}");
+        assert_eq!(cad_values_deps(&today), Vec::<String>::new());
+        let plain = "[dependencies]\nserde = \"1\"\n[dev-dependencies]\nserde_json = \"1\"\n";
+        assert!(cad_values_deps(plain).is_empty());
+        for bad in [
+            "[dependencies]\nsolidcore-record = { path = \"../solidcore-record\" }\n",
+            "[dev-dependencies]\nsolidcore-ops = \"0.1\"\n",
+            "[build-dependencies]\nsolidcore = \"1\"\n",
+            "[target.'cfg(unix)'.dependencies]\nsolidcore-kernel = \"1\"\n",
+            "[dependencies]\nrecord = { package = \"solidcore-record\", version = \"1\" }\n",
+        ] {
+            assert_eq!(cad_values_deps(bad).len(), 1, "{bad}");
+        }
+        // not even the open maths crates: cad-values computes nothing
+        assert_eq!(cad_values_deps("[dependencies]\nsolidcore-numerics = \"1\"\n").len(), 1);
     }
 
     #[test]
