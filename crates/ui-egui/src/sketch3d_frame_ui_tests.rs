@@ -2107,6 +2107,10 @@ fn line_restarted_in_a_3d_sketch_is_3d_line_with_its_plane_and_tab() {
     for restart in [json!({"click": {"handle": "button:sketch.line"}}), json!({"key": "L"})] {
         h.step(&json!({"key": "Escape"})).unwrap();
         assert_eq!(running(&h), None, "Escape leaves the tool");
+        h.app.ui.tab = "SKETCH".into();
+        h.frames(4);
+        let shown = crate::scenario::handle_at("button:sketch.line").is_some();
+        assert!(shown, "tab {}, context {:?}, tabs {:?}", h.app.ui.tab, h.app.ui.ribbon_context, crate::workspace::visible_tabs(&h.app));
         h.step(&restart).unwrap();
         h.frames(2);
         assert_eq!(running(&h), Some("sketch.line3d"), "{restart}");
