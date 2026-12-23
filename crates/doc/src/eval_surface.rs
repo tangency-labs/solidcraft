@@ -2889,7 +2889,10 @@ fn surface_loft_along_centerline(
     // new to a surface loft, so no design main builds changes).
     let path = super::centerline_segments(doc, st, line, f.component, start, true)?;
     let body = kernel::loft_sheet_along_centerline(&outlines, &path, homogeneous_spacing)?;
-    let traced = crate::lineage::SectionRoles { sections: sketches.iter().zip(&outlines).map(|(s, (_, lp))| (s, vec![lp])).collect() }.tool(body);
+    let traced = crate::lineage::SectionRoles {
+        sections: sketches.iter().zip(&outlines).map(|(s, (_, lp))| (crate::lineage::SectionCurves::Sketch(s), vec![lp])).collect(),
+    }
+    .tool(body);
     push_sheet(st, f, traced);
     stays_a_surface(st, stays_surface);
     Ok(())
