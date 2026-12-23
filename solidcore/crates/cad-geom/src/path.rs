@@ -329,6 +329,51 @@ impl PathSpan {
         }
     }
 
+    /// How far along `spans`, a path leading away from `corner` (each span starting where the
+    /// one before it ends), it first lies more than `clear` beyond the plane through `corner`
+    /// square to the unit `normal`, on the side the normal points to: arc length from the
+    /// corner, over by at most a sixteenth of `clear`, and the whole length where the path never
+    /// gets there. So a profile reaching no further than `clear` from the path cannot cross the
+    /// plane at the first point found, which bounds where a mitre at the corner cuts its walls.
+    ///
+    /// The distance beyond the plane changes no faster than the arc length, so each step goes as
+    /// far as the path still needs and cannot pass the first such point by more than the least
+    /// step. `None` where a span does not evaluate or `clear` is not positive.
+    #[must_use]
+    pub fn length_until_beyond(
+        spans: impl IntoIterator<Item = PathSpan>,
+        corner: Vec3,
+        normal: Vec3,
+        clear: f64,
+    ) -> Option<f64> {
+        /// The most steps taken; past them the rest of the path counts by its whole length.
+        const MOST: usize = 4096;
+        let least = clear / 16.0;
+        if least.is_nan() || least <= 0.0 {
+            return None;
+        }
+        let mut walked = 0.0;
+        let mut steps = 0;
+        for span in spans {
+            let length = span.length()?;
+            let mut s = 0.0;
+            loop {
+                let (p, _) = span.along(if length > 0.0 { s / length } else { 1.0 })?;
+                let short = clear - crate::vector::dot((p - corner).into(), normal.into());
+                if short < 0.0 {
+                    return Some(walked + s);
+                }
+                if s >= length || steps >= MOST {
+                    break;
+                }
+                steps += 1;
+                s = (s + short.max(least)).min(length);
+            }
+            walked += length;
+        }
+        Some(walked)
+    }
+
     /// The segment the other way round.
     #[must_use]
     pub fn reversed(&self) -> PathSpan {
@@ -482,6 +527,32 @@ mod tests {
     use super::*;
 
     use cad_values::Vec2;
+
+    /// A path leaving a right-angle corner along x, the mitre plane halving the corner (normal
+    /// (1, 1, 0)/√2): a point `s` along it is `s/√2` beyond the plane, so it is first 1 beyond
+    /// at `s = √2`, found no more than a sixteenth over. Turning back before it gets there, the
+    /// whole length (0.5 out and 0.5 back) counts, and a later span is measured on from the
+    /// ones before it.
+    #[test]
+    fn a_path_is_followed_until_it_is_clear_of_a_plane() {
+        let n = Vec3::new(
+            std::f64::consts::FRAC_1_SQRT_2,
+            std::f64::consts::FRAC_1_SQRT_2,
+            0.0,
+        );
+        let line = |a: f64, b: f64| PathSpan::Line {
+            a: Vec3::new(a, 0.0, 0.0),
+            b: Vec3::new(b, 0.0, 0.0),
+        };
+        let want = std::f64::consts::SQRT_2;
+        for spans in [vec![line(0.0, 10.0)], vec![line(0.0, 0.5), line(0.5, 10.0)]] {
+            let s = PathSpan::length_until_beyond(spans, Vec3::new(0.0, 0.0, 0.0), n, 1.0).unwrap();
+            assert!(s >= want && s <= want + 1.0 / 16.0, "{s}");
+        }
+        let back = [line(0.0, 0.5), line(0.5, 0.0)];
+        let s = PathSpan::length_until_beyond(back, Vec3::new(0.0, 0.0, 0.0), n, 1.0).unwrap();
+        assert!((s - 1.0).abs() < 1e-12, "{s}");
+    }
 
     /// #29057: a circle and a line on XY run square to Z; a line that rises does not; nothing
     /// runs square to a zero normal, and an empty path runs nowhere.
