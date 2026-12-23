@@ -4980,7 +4980,7 @@ fn blend_routes(
             // stops at that plane. The executives end a round on one face
             if kind == Blend::Round && in_turn == InTurn::No && !any_swept(turn, edge_turns) {
                 let note = crate::session::note();
-                let code = crate::session::code_now();
+                let failed = crate::session::failed_so_far();
                 match crate::attempts::run_opt("ops.blend.square_ends", || {
                     blend_running_out(
                         body,
@@ -5007,7 +5007,7 @@ fn blend_routes(
                     }
                     Ok(None) | Err(_) => {
                         crate::session::note_back(note);
-                        crate::session::code_back(code);
+                        crate::session::failure_back(failed);
                     }
                 }
             }
