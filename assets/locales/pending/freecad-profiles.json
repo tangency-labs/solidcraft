@@ -11,7 +11,7 @@
     "nav.preset.freecad": "FreeCAD (تحريك بالزر الأوسط، تدوير بالزر الأوسط مع زر آخر)"
   },
   "de": {
-    "nav.freecad.help": "Ein Mittelklick zentriert die Ansicht. Ziehe mit der mittleren Taste zum Verschieben. Halte zusätzlich links oder rechts zum Drehen oder klicke kurz und ziehe vertikal zum Zoomen.",
+    "nav.freecad.help": "Ein Mittelklick zentriert die Ansicht. Ziehe mit der mittleren Taste zum Verschieben. Halte zum Drehen zusätzlich die linke oder rechte Taste gedrückt. Halte zum Zoomen die mittlere Taste gedrückt, klicke links oder rechts und bewege die Maus auf oder ab.",
     "nav.preset.freecad": "FreeCAD (Mitte verschieben, Mitte + Taste drehen)"
   },
   "he": {
@@ -19,11 +19,11 @@
     "nav.preset.freecad": "FreeCAD (הזזה בלחצן האמצעי, סיבוב עם לחצן נוסף באמצע)"
   },
   "ja": {
-    "nav.freecad.help": "中クリックでビューを中央に移動し、中ボタンを押したままドラッグするとパンします。さらに左か右を押し続けて回転、短くクリックして上下に動かすとズームします。",
+    "nav.freecad.help": "中クリックでビューを中央に移動し、中ボタンを押したままドラッグするとパンします。さらに左か右のボタンを押し続けると回転します。中ボタンを押したまま左か右のボタンをクリックし、マウスを上下に動かすとズームします。",
     "nav.preset.freecad": "FreeCAD (中ドラッグでパン、中+ボタンで回転)"
   },
   "ko": {
-    "nav.freecad.help": "가운데 버튼을 클릭하면 뷰의 중심이 바뀌고, 누른 채 끌면 이동합니다. 왼쪽이나 오른쪽 버튼을 함께 누르면 회전하고, 가볍게 클릭한 뒤 위아래로 움직이면 확대하거나 축소합니다.",
+    "nav.freecad.help": "가운데 버튼을 클릭하면 뷰의 중심이 바뀌고, 누른 채 끌면 이동합니다. 왼쪽이나 오른쪽 버튼을 함께 누르면 회전합니다. 가운데 버튼을 누른 채 왼쪽이나 오른쪽 버튼을 클릭한 다음 마우스를 위아래로 움직이면 확대하거나 축소합니다.",
     "nav.preset.freecad": "FreeCAD (가운데로 이동, 가운데+버튼으로 회전)"
   },
   "vi": {

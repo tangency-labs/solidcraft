@@ -649,7 +649,9 @@ fn freecad_spin(app: &mut SolveApp, ui: &egui::Ui, turning: bool, delta: egui::V
         });
     } else if !app.viewport.spin || down {
         let Some(last) = app.viewport.freecad_throw else { return };
-        if !(0.0..=0.08).contains(&(time - last.time)) || (!turning && delta != egui::Vec2::ZERO) || (!down && !released) {
+        // Moving with a button still down can be a pan. Motion on the final release
+        // belongs to the turn that just ended.
+        if !(0.0..=0.08).contains(&(time - last.time)) || (down && !turning && delta != egui::Vec2::ZERO) || (!down && !released) {
             app.viewport.freecad_throw = None;
         } else if released && !down {
             app.viewport.spin_pivot = app.viewport.orbit_pivot;
@@ -966,7 +968,10 @@ pub(crate) fn with_camera(app: &mut SolveApp, cam: &mut solidcraft_viewport::Cam
     let pending = app.pending_fit.take();
     let request = app.session.camera.take();
     let free = app.viewport.orbit_free.take();
-    let spin = std::mem::replace(&mut app.viewport.spin, false);
+    let spin = std::mem::take(&mut app.viewport.spin);
+    let throw = app.viewport.freecad_throw.take();
+    let pivot = app.viewport.spin_pivot.take();
+    let at = app.viewport.spin_pivot_at.take();
     navigate(app);
     *cam = std::mem::replace(&mut app.cam, design);
     app.ui.perspective = perspective;
@@ -976,6 +981,9 @@ pub(crate) fn with_camera(app: &mut SolveApp, cam: &mut solidcraft_viewport::Cam
     app.session.camera = request;
     app.viewport.orbit_free = free;
     app.viewport.spin = spin;
+    app.viewport.freecad_throw = throw;
+    app.viewport.spin_pivot = pivot;
+    app.viewport.spin_pivot_at = at;
 }
 
 /// The drag under way in a camera view drawn in the same frame as the model view (the Endplate
@@ -6497,10 +6505,25 @@ mod tests {
             }
             let end = at + vec2(48.0, 0.0);
             h.frame_with(vec![button(end, Primary, false)]);
-            h.frame_with(vec![button(end, Middle, false)]);
+            let release = if arcball { end + vec2(3.0, 0.0) } else { end };
+            h.frame_with(vec![PointerMoved(release), button(release, Middle, false)]);
             let before = h.app.cam;
             h.frames(4);
             assert_eq!(h.app.cam.back() != before.back(), enabled && !pause);
+            if enabled && !pause {
+                let pivot = h.app.cam.target;
+                h.app.viewport.spin_pivot = Some(pivot);
+                h.app.viewport.spin_pivot_at = Some(at);
+                let velocity = h.app.viewport.freecad_throw.unwrap().velocity;
+                super::with_camera(&mut h.app, &mut super::Camera::default(), |app| {
+                    assert!(app.viewport.freecad_throw.is_none());
+                    assert!(app.viewport.spin_pivot.is_none() && app.viewport.spin_pivot_at.is_none());
+                });
+                assert!(h.app.viewport.spin);
+                assert_eq!(h.app.viewport.freecad_throw.unwrap().velocity, velocity);
+                assert_eq!(h.app.viewport.spin_pivot, Some(pivot));
+                assert_eq!(h.app.viewport.spin_pivot_at, Some(at));
+            }
             h.frame_with(vec![button(end, Middle, true)]);
             assert!(!h.app.viewport.spin);
         }

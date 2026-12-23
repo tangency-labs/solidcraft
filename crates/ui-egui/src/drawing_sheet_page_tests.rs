@@ -6180,6 +6180,31 @@ fn navigation_allows_drawing_drags_with_orbit_latched_in_design() {
     }
 }
 
+#[test]
+fn freecad_right_click_navigation_keeps_the_sheet_menu_closed() {
+    use egui::{Event, Modifiers, PointerButton};
+    let (mut h, _) = plate_sheet();
+    crate::prefs::choose_nav_preset(&mut h.app.preferences, crate::prefs::nav_preset("freecad"));
+    let at = h.app.viewport.rect.unwrap().center();
+    for mods in [Modifiers::CTRL, Modifiers::CTRL | Modifiers::SHIFT, Modifiers::NONE] {
+        let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: mods };
+        h.frame_with_modifiers(vec![Event::PointerMoved(at)], mods);
+        h.frame_with_modifiers(vec![button(true)], mods);
+        h.frame_with_modifiers(vec![button(false)], mods);
+        assert_eq!(h.app.viewport.context_menu.is_some(), mods == Modifiers::NONE);
+        if mods != Modifiers::NONE {
+            let before = h.app.drawing_workspace.page.cam;
+            h.frame_with_modifiers(vec![Event::PointerMoved(at + vec2(35.0, -20.0))], mods);
+            let after = h.app.drawing_workspace.page.cam;
+            assert_eq!(after.distance < before.distance, mods.shift);
+            if !mods.shift {
+                assert_ne!(after.target, before.target);
+            }
+            h.frame_with_modifiers(vec![], Modifiers::NONE);
+        }
+    }
+}
+
 /// A side button the user mapped to Pan drags the sheet through the shared navigation, and a plain
 /// click on it moves nothing. Unmapped, the same drag does nothing.
 #[test]
