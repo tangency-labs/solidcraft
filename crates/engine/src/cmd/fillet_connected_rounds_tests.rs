@@ -2290,6 +2290,49 @@ fn corner_rounds_after_a_drafted_boxs_top_rounds_take_off_the_same_moved_or_not(
     }
 }
 
+/// tangency-labs/solidcraft#37708: a drafted box's corner edges rounded 6 after the top's R 8 were
+/// refused as breaking through "a wall into the hollow behind it", on a solid box; 5.8 and 5.9
+/// built or not by the draft. Each takes off what a rolling ball leaves (integrated without the
+/// kernel in solidcore-ops'
+/// `a_corner_round_three_quarters_of_the_rims_rests_on_the_walls_under_them`), on the box and on a
+/// copy moved by 0.
+#[test]
+fn corner_rounds_near_the_top_rounds_radius_build_on_a_drafted_box() {
+    let mut wrong = Vec::new();
+    for (draft, radii) in
+        [(5.0, [(6.0, 345.934_890), (5.9, 334.390_612), (5.8, 323.045_861)]), (15.0, [(6.0, 327.725_048), (5.9, 316.789_407), (5.8, 306.042_726)])]
+    {
+        let out = |z: f64| (18.0 - z) * f64::to_radians(draft).det_tan();
+        let (top, low) = (out(14.0), out(3.0));
+        for moved in [false, true] {
+            let mut s = Session::default();
+            leaning_box(&mut s, draft, draft);
+            let rim = [[25.0, -top, 14.0], [50.0 + top, 15.0, 14.0], [25.0, 30.0 + top, 14.0], [-top, 15.0, 14.0]];
+            run(&mut s, "solid.fillet", json!({"body": "P", "radius": 8, "edges": rim}));
+            if moved {
+                run(&mut s, "solid.move", json!({"bodies": ["P"], "translate": [0, 0, 0]}));
+            }
+            let before = valid_volume(&mut s, "P");
+            let corners = [[50.0 + low, -low, 3.0], [50.0 + low, 30.0 + low, 3.0], [-low, -low, 3.0], [-low, 30.0 + low, 3.0]];
+            for (r, want) in radii {
+                let at = format!("{draft} deg, r {r}, moved {moved}");
+                if let Err(e) = s.execute("solid.fillet", &json!({"body": "P", "radius": r, "edges": corners})) {
+                    wrong.push(format!("{at}: {e}"));
+                    continue;
+                }
+                let taken = before - valid_volume(&mut s, "P");
+                let faces = run(&mut s, "inspect.measure", json!({"bodies": ["P"]}))["bodies"][0]["faces"].as_u64();
+                let off = (taken - want).abs();
+                if off.is_nan() || off >= 1e-5 || faces != Some(18) {
+                    wrong.push(format!("{at}: {taken} mm³ off against {want}, {faces:?} faces"));
+                }
+                run(&mut s, "edit.undo", json!({}));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// tangency-labs/solidcraft#36776: the top edges at R and the corner edges at a smaller r in one
 /// fillet with a radius per edge make the solid that two fillets make. Also where the walls lean
 /// by different angles, so that the top's rounds reach down a corner edge by different lengths

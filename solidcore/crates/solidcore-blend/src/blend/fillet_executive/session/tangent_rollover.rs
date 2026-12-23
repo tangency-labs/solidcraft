@@ -37,6 +37,7 @@
 use std::collections::BTreeMap;
 
 use super::ball_regular::{ball_section_at, ball_section_from, set_ball_radius};
+use super::band_cuts::BandCutSlot;
 use super::{FilletObject, FilletSession, SessionObjects, SolverObject};
 use crate::blend::edge_support::{
     edge_support, EdgeSupport, FanParameter, CURVE_TOL, LINE_SAMPLES,
@@ -396,6 +397,8 @@ impl FilletSession<'_> {
                 }
             }
         }
+        // the band checks look across the same faces' smooth edges
+        self.objects.band_cut_cache = BandCutSlot::knowing(tangency);
         Ok(())
     }
 
@@ -641,7 +644,7 @@ impl FilletSession<'_> {
 /// that side, turned where the faces' normals are opposite across the edge), and that face
 /// noted as the one the rail rolls on, with the edge and its `fan` parameter for a roll onto an
 /// edge.
-fn roll_solver_surface(
+pub(super) fn roll_solver_surface(
     k: &Kernel,
     solver: &mut FilletSolver,
     rail: usize,
@@ -1108,7 +1111,7 @@ pub(super) fn off(class: PointClassType) -> bool {
 
 /// A probe's result: a failure (a solve, a classification or a query that errs) finds nothing,
 /// and only [`SolidError::Unported`] and a cancellation are passed on.
-fn probe<T>(result: Result<T>) -> Result<Option<T>> {
+pub(super) fn probe<T>(result: Result<T>) -> Result<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),
         Err(e) if e.is_unported_or_cancelled() => Err(e),
@@ -1120,12 +1123,13 @@ fn probe<T>(result: Result<T>) -> Result<Option<T>> {
 /// tolerance (its bits), kept for one pass of [`FilletSession::roll_over_tangent_edges`]: the
 /// body does not change in that pass, while every round's tests ask it again of each edge of
 /// the faces beside it (408 rims in one face: each of the face's 1632 edges, once a round, in
-/// two tests: #6478).
+/// two tests: #6478), and for the band checks after it, which ask it of the same faces
+/// (`band_cuts::BandCutSlot`).
 ///
 /// With them, each face's smooth edges at a tolerance ([`smooth_edges`]): a round beside a face of
 /// many edges reads the few the rail may roll over, not all of them each round (#6478).
-#[derive(Default)]
-struct Tangency {
+#[derive(Debug, Default)]
+pub(super) struct Tangency {
     tests: BTreeMap<(EdgeId, u64), Option<(bool, bool)>>,
     smooth: BTreeMap<(FaceId, u64), Vec<(EdgeId, bool)>>,
 }
@@ -1148,7 +1152,7 @@ fn listed(k: &Kernel, target: &Brep, face: FaceId) -> Result<Vec<EdgeId>> {
 ///
 /// # Errors
 /// Those of listing the face's edges; [`SolidError::Unported`] and a cancellation from the tests.
-fn smooth_edges(
+pub(super) fn smooth_edges(
     k: &Kernel,
     target: &mut Brep,
     face: FaceId,

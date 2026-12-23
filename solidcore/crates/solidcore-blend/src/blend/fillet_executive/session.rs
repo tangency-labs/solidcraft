@@ -576,7 +576,7 @@ struct SessionObjects<'target> {
     /// The corner type of chamfers meeting at a vertex (`set_chamfer_corner`; WR-716),
     /// `None` where the caller asked none.
     chamfer_corner: Option<crate::blend::blend_corner::BlendChamferCorner>,
-    band_cut_cache: Option<band_cuts::BandCutCache>,
+    band_cut_cache: band_cuts::BandCutSlot,
     /// (not upstream) The edges `prepare_chamfers_along` chamfered as knife edges by the ball
     /// ([`FilletSession::set_chamfers_as_before`]): equal distances, the chord between the
     /// contacts of the ball of that radius, kept as the linear section on offsets equal to the
@@ -2373,7 +2373,7 @@ impl<'target> FilletSession<'target> {
                 setback_refusal: None,
                 blend_face_marks: Vec::new(),
                 chamfer_corner: None,
-                band_cut_cache: None,
+                band_cut_cache: band_cuts::BandCutSlot::default(),
                 knife_chamfers: Vec::new(),
                 open_held_chamfers: Vec::new(),
                 own_offset_chamfers: Vec::new(),
@@ -3982,7 +3982,7 @@ impl<'target> FilletSession<'target> {
         let res = self
             .executive
             .create_fillet_brep(k, &mut self.objects, error_info);
-        self.objects.band_cut_cache = None;
+        self.objects.band_cut_cache = band_cuts::BandCutSlot::default();
         res
     }
 

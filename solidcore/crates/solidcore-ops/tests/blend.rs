@@ -12002,58 +12002,118 @@ fn a_smaller_round_between_leaning_walls_runs_on_along_the_rim_rounds_mitre() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// A known limit beside tangency-labs/solidcraft#36776: R 8 round the top with r 6 on the corner
-/// edges at 5 and 15 degrees is refused, and the body stays as it was. It got a setback corner
-/// before, which took off 456.763 and 504.303 mm^3 at four corners; the right volumes are
-/// [`unreached`]'s, 345.934890 and 327.725048 with 18 faces: a ball smaller than the rim's always
-/// fits along their mitre. The fillet session reads the round there as breaking through a wall
-/// (`band_cuts.rs`, `band_breaks_through_the_part`). Near the mitre's lower end the ball already
-/// rests on the two walls, and that check looks for it on the rim's two cylinders, run on past
-/// the lines where they end on the walls: a ball the round does not have. When it judges the ball
-/// on the walls, these cells go into the grid of
-/// [`a_smaller_round_between_leaning_walls_runs_on_along_the_rim_rounds_mitre`].
+/// tangency-labs/solidcraft#37708: R 8 round the top with r 6 on the corner edges at 5 and 15
+/// degrees was refused as breaking through a wall into a hollow, on a solid box. The fillet
+/// session judged a station near the mitre's lower end by the ball on the two top rounds' cylinders
+/// (`band_cuts.rs`, `band_breaks_through_the_part`), run on under the walls' lines where those
+/// rounds end, where the ball rests on the two walls: the section it judged dipped out through the
+/// foot of the box and came back. At r 5.9 and 5 degrees no station lay on the 1 % of the mitre
+/// where it does.
+///
+/// In one blend and in two, at four corners, one, and two of a top with a sharp edge, the rounds
+/// take off what a ball leaves ([`unreached`]); a ball smaller than the rim's always fits there.
 #[test]
-fn a_corner_round_three_quarters_of_the_rims_is_refused_at_some_drafts() {
+fn a_corner_round_three_quarters_of_the_rims_rests_on_the_walls_under_them() {
     rig_fixes();
-    let (big_r, r) = (8.0, 6.0);
-    let options = BlendOptions {
-        turn: Turn::MitreFirst,
-        ..BlendOptions::default()
-    };
+    let big_r = 8.0;
     for (draft, right) in [(5.0, 345.934_890), (15.0, 327.725_048)] {
-        let (corner, error) = unreached(draft, big_r, r);
+        let (corner, error) = unreached(draft, big_r, 6.0);
         assert!(
             (4.0 * corner - right).abs() < 1e-6 + 4.0 * error,
             "{draft} deg"
         );
+    }
+    let mut wrong = Vec::new();
+    for draft in [5.0, 15.0] {
         let body = leaning_box(draft, false);
         let (rim, walls) = leaning_box_edges(draft, false);
-        for (rim, walls) in [
-            (&rim[..], &walls[..]),
-            (&rim[..], &walls[1..2]),
-            (&rim[..3], &walls[..2]),
-        ] {
-            let at = format!("{draft} deg, {} corners", walls.len());
-            let b = body.copy().unwrap();
-            let edges: Vec<usize> = rim.iter().chain(walls).map(|&p| edge_at(&b, p)).collect();
-            let sizes: Vec<f64> = std::iter::repeat_n(big_r, rim.len())
-                .chain(std::iter::repeat_n(r, walls.len()))
-                .collect();
-            let refused = blend_with(
-                &b,
-                Blend::Round,
-                &edges,
-                &sizes,
-                &[],
-                Corners::Filled,
-                options,
-            );
-            assert!(
-                matches!(refused, Err(Error::TooLarge { .. })),
-                "{at}: {refused:?}"
-            );
-            assert_eq!(b.counts().unwrap(), body.counts().unwrap(), "{at}");
+        for r in [6.0, 5.9, 5.8] {
+            let (corner, error) = unreached(draft, big_r, r);
+            for (rim, walls, faces) in [
+                (&rim[..], &walls[..], 18),
+                (&rim[..], &walls[1..2], 12),
+                (&rim[..3], &walls[..2], 13),
+            ] {
+                let at = format!("{draft} deg, r {r}, {} corners", walls.len());
+                let before = rounded_together(&body, &[(rim, big_r)], &at);
+                let one = rounded_together(&body, &[(rim, big_r), (walls, r)], &at);
+                let two = rounded_in_turn(&body, rim, big_r, walls, r);
+                let was = before.volume(1e-10).unwrap();
+                let want = walls.len() as f64 * corner;
+                for (after, how) in [(one, "in one blend"), (two, "in two")] {
+                    let now = after.volume(1e-10).unwrap();
+                    let bound = 1e-10 * (was + now) + walls.len() as f64 * error;
+                    let made = after.counts().unwrap()[0];
+                    let off = (was - now - want).abs();
+                    if off.is_nan() || bound.is_nan() || off >= bound || made != faces {
+                        wrong.push(format!(
+                            "{at}, {how}: {} off against {want}, within {bound:.1e}; {made} faces \
+                             against {faces}",
+                            was - now
+                        ));
+                    }
+                }
+            }
         }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Beside tangency-labs/solidcraft#37708, a round that does break through where its ball rests on
+/// the walls at the mitre's lower end. The 5 degree box, R 8 round its top, has a slot 0.3 wide and
+/// 0.25 high run in through the far wall at x = -25, from z = 6.6 to 6.85, up to a corner. There
+/// the walls end at z = 8 sin 5 + 6 = 6.697, and the ball of r 5.9 on both of them with its centre
+/// at z = 6 takes the corner off down to (24.268, 14.268, 6.725). The corner edge's own sections,
+/// square to it, reach z = 6.40 there: only the mitre's meet the slot. A slot that ends 0.15 past
+/// that point is opened, the wall left between it and the corner taken with it, so the round is
+/// refused for breaking through; one that ends 1.5 short of it lies in the ball, and the round
+/// takes off what it takes without the slot, as does r 5 beside the longer slot.
+#[test]
+fn a_round_into_a_slot_behind_its_mitre_s_lower_end_is_refused() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::RoomReason;
+    rig_fixes();
+    let (big_r, draft) = (8.0, 5.0);
+    let (rim, walls) = leaning_box_edges(draft, false);
+    let rounded = rounded_together(&leaning_box(draft, false), &[(&rim, big_r)], "the rim");
+    let open = [24.268, 14.268, 6.725];
+    let slotted = |end: f64| {
+        let slot = make_box(
+            [-60.0, open[1] - 0.15, open[2] - 0.125],
+            [end + 60.0, 0.3, 0.25],
+        )
+        .unwrap();
+        let body = boolean(rounded.copy().unwrap(), slot, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+        body
+    };
+    // the corner edge at (25, 15) and its mitre, rounded `r`: the volume taken off
+    let round = |body: &Body, r: f64| -> Result<f64, Error> {
+        let b = body.copy().unwrap();
+        let chain = tangent_chain(&b, None, &[edge_at(&b, walls[1])], &[], PI / 90.0)
+            .unwrap()
+            .members;
+        assert_eq!(chain.len(), 2, "the corner edge and its mitre");
+        let sizes = vec![r; chain.len()];
+        blend(&b, Blend::Round, &chain, &sizes, &[], Corners::Filled)?;
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        Ok(body.volume(1e-10).unwrap() - b.volume(1e-10).unwrap())
+    };
+    let (long, short) = (slotted(open[0] + 0.15), slotted(open[0] - 1.5));
+    match round(&long, 5.9) {
+        Err(Error::TooLarge { why, .. }) => assert_eq!(why, Some(RoomReason::BreaksThrough)),
+        other => panic!("{other:?}"),
+    }
+    for (body, r) in [(&short, 5.9), (&long, 5.0)] {
+        let taken = round(body, r).unwrap_or_else(|e| panic!("r {r}: {e:?}"));
+        let (want, error) = unreached(draft, big_r, r);
+        let bound = 2e-10 * body.volume(1e-10).unwrap() + error;
+        assert!(
+            (taken - want).abs() < bound,
+            "r {r}: {taken} against {want}"
+        );
     }
 }
 
