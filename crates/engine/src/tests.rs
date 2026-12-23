@@ -2284,6 +2284,7 @@ mod hollow_ball_trimmed_block_saved;
 mod import_component;
 mod imported_band_rims_wind_alike_saved;
 mod join_copies_saved;
+mod join_targets_merged_saved;
 mod kernel_pool;
 mod kicad_import;
 mod large_step_import;

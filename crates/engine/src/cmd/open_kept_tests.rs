@@ -234,6 +234,11 @@ fn a_design_saved_with_a_hole_to_a_point_near_a_face_keeps_its_saved_hole_and_sa
 /// A 10 x 20 x 30 `Block` (`w` long) beside a 5 mm cube `Other`, saved by a build that made `Block`
 /// 40 tall: an open here keeps that one. Its path.
 fn block_saved_taller(dir: &std::path::Path) -> std::path::PathBuf {
+    block_saved_taller_with(dir, |_| ())
+}
+
+/// [`block_saved_taller`], the records of its saved features changed by `edit`.
+fn block_saved_taller_with(dir: &std::path::Path, edit: impl Fn(&mut Vec<Value>)) -> std::path::PathBuf {
     let design = |height: u32| {
         let mut s = Session::default();
         s.execute("parameters.add", &json!({"name": "w", "expression": "10 mm"})).unwrap();
@@ -253,6 +258,7 @@ fn block_saved_taller(dir: &std::path::Path) -> std::path::PathBuf {
             }
         }
     }
+    edit(saved.records["features"].as_array_mut().unwrap());
     with_stale_model(dir, "taller.sc", &this_build.doc, &saved)
 }
 
@@ -845,4 +851,24 @@ fn a_base_body_from_remove_history_is_not_a_kept_one() {
     s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": 30})).unwrap();
     s.execute("body.remove_history", &json!({"body": "Block"})).unwrap();
     assert!(s.kept_as_saved().is_empty());
+}
+
+/// A body the saved model lacks because its feature failed there, and that builds now, stays beside
+/// the body kept as saved: only one the kept body already contains goes with it (#35653).
+#[test]
+fn a_body_that_failed_when_saved_stays_beside_the_kept_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = block_saved_taller_with(dir.path(), |features| {
+        let other = features.last_mut().unwrap().as_object_mut().unwrap();
+        other.insert("errored".into(), json!(true));
+        other.remove("state");
+    });
+    let mut s = windowed();
+    s.execute("doc.open", &json!({"path": path})).unwrap();
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Block came out differently"), "{said}");
+    assert_eq!(volumes(&s).len(), 2, "{:?}", volumes(&s));
+    assert!((volume(&s, "Block") - 8000.0).abs() < 1e-6, "kept as saved, 40 tall");
+    assert!((volume(&s, "Other") - 125.0).abs() < 1e-6);
+    crate::wait_for_kept_designs();
 }
