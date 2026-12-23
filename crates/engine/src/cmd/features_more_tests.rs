@@ -685,6 +685,24 @@ fn rib_and_web_stay_inside_the_corner_of_a_plate() {
     }
 }
 
+/// SolidCraft 0.69.0 saved the symmetric Web from the plate above with its tip
+/// just past the corner. Keep that shape until Undo shows the rebuilt wall.
+#[test]
+fn a_corner_web_saved_by_0_69_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/web-plate-corner-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let min_x = |s: &Session| s.model.state().body("Base").unwrap().body.exact_bounds().unwrap().min.x;
+    let saved = min_x(&opened);
+    assert!((saved + 0.002).abs() < 1e-6, "as saved by 0.69.0: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Base came out differently"), "{said}");
+    assert!((min_x(&opened) - saved).abs() < 1e-9, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = min_x(&opened);
+    assert!(rebuilt.abs() < 1e-6, "rebuilt at the plate corner: {rebuilt}");
+}
+
 #[test]
 fn rib_ending_flush_with_a_wall_keeps_a_square_end() {
     // A tray 60 x 40 x 20 with 3 mm walls and floor (16788 mm³); a rib on XZ at y = 20 along
