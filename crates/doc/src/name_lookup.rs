@@ -64,7 +64,6 @@ pub struct EdgeHit {
 
 /// A body's edge names and face names, worked out once for every edge name looked up on it.
 pub(crate) struct BodyEdges {
-    pub(crate) mesh: Arc<Mesh>,
     // Exact incidence for B-reps; mesh bodies retain their saved mesh-edge convention.
     edge_faces: Vec<Vec<usize>>,
     edges: Arc<naming::EdgeNameIndex>,
@@ -82,14 +81,13 @@ pub(crate) enum EdgeMatch {
 
 impl BodyEdges {
     pub(crate) fn new(b: &ModelBody) -> BodyEdges {
-        let mesh = b.mesh();
         let edge_faces = if b.body.is_mesh() {
-            mesh.edge_faces.iter().map(|fs| fs.iter().map(|f| *f as usize).collect()).collect()
+            b.mesh().edge_faces.iter().map(|fs| fs.iter().map(|f| *f as usize).collect()).collect()
         } else {
             let topology = b.body.topology();
             (0..topology.edge_count()).map(|e| topology.edge_faces(e)).collect()
         };
-        BodyEdges { mesh, edge_faces, edges: naming::edge_name_index(b), faces: naming::names(b) }
+        BodyEdges { edge_faces, edges: naming::edge_name_index(b), faces: naming::names(b) }
     }
 
     /// Edge `i`'s persistent name.
@@ -4555,12 +4553,11 @@ mod tests {
         faces.faces = Arc::new((0..6).map(|f| format!("F1:face:{f}")).collect());
         faces.info = (0..6).map(|_| FaceInfo { verified: true, ..FaceInfo::default() }).collect();
         body.names = NameCell::saved(Arc::new(faces), None);
-        let mut named = BodyEdges::new(&body);
-        // A box has 12 edges, each the intersection of exactly two of its six planes.
-        // A reference tessellation omitting edge samples (and thus mesh incidence) must
-        // still resolve all 12 exact edges, with the same names and verified status.
-        // The old implementation loses all fallback matches after this mesh change.
-        Arc::make_mut(&mut named.mesh).edge_faces.clear();
+        let named = BodyEdges::new(&body);
+        // A box has 12 edges, each the intersection of exactly two of its six planes. All 12
+        // resolve, with the same names and verified status, from the exact edges: whatever the
+        // reference mesh would leave out, it isn't read, nor made.
+        assert!(body.cached_mesh().is_none());
         assert_eq!(named.edge_faces.len(), 12);
         for edge in 0..12 {
             let fs = body.body.topology().edge_faces(edge);

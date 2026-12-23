@@ -2900,6 +2900,23 @@ fn a_view_edge_follows_its_model_and_keeps_its_line_when_lost() {
     assert!(!sketch.link(&link).unwrap().lost);
 }
 
+/// Following a view edge after a model change reads the exact edge and its name: it never makes the
+/// body's mesh, which on a large part costs far more, and which the command would then wait for.
+#[test]
+fn following_a_view_edge_makes_no_mesh() {
+    let (mut doc, mut model, id, view) = view_edge_design();
+    let (d, link) = with_view_edge(&doc, &model, id, Vec3::new(80.0, 0.0, 15.0), &[]);
+    doc.set_param("Len", "90", Some("mm"), None).unwrap();
+    model.evaluate(&doc);
+    let meshed = |model: &crate::Model| model.state().bodies.iter().filter(|b| b.cached_mesh().is_some()).count();
+    assert_eq!(meshed(&model), 0, "the changed body has no mesh yet");
+    let mut sketch = view_sketch(&d);
+    let states = doc.refresh_view_links(&model, &d, view, &mut sketch).unwrap();
+    assert_eq!(states[0].status, dimension::Status::Ok);
+    assert_eq!(linked_line(&sketch, &link)[0], Vec2::new(90.0, 0.0));
+    assert_eq!(meshed(&model), 0);
+}
+
 /// An edge the view sees end on has no line in the view's plane: it is kept where it was, marked
 /// lost, and says why; nothing is fitted to its mesh.
 #[test]
