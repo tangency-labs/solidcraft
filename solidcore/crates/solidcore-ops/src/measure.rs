@@ -33,7 +33,9 @@ use solidcore::query::api_queries::{
 use solidcore::query::brep::{BrepClassifier, BrepQuery, LazyBrep, LiveBrepObjects, Ray};
 use solidcore::query::circle_edge;
 use solidcore::query::face::p1 as face_p1;
-use solidcore::query::face_normal_angle::{normal_angle_interval, normal_angle_interval_on_rounds};
+use solidcore::query::face_normal_angle::{
+    normal_angle_interval, normal_angle_interval_on_arcs, normal_angle_interval_on_rounds,
+};
 use solidcore::topology::brep::mirror::transform_matrix;
 use solidcore::topology::brep::p3::{
     brep_copy_mapped, merge_brep, notify_serial, topology_ref, with_kernel_callbacks,
@@ -2161,6 +2163,34 @@ impl Body {
         })
     }
 
+    /// The kernel's face tolerance, floored at the reach-box zone tolerance.
+    /// This is the margin used by [`Body::face_boxes`].
+    ///
+    /// # Errors
+    /// An invalid record face index or the kernel's error reading its tolerance.
+    pub fn face_reach_tolerance(&self, order: &Order, face: usize) -> Result<f64> {
+        let f = order::face(order, face)?;
+        read_body("face_reach_tolerance", self, |_k, b| {
+            q::face_reach_tolerance(b, f)
+        })
+    }
+
+    /// Certified cylinder band of the built face, including boundary deviations.
+    ///
+    /// # Errors
+    /// An invalid face index or a kernel query error.
+    pub fn face_cylinder_band(
+        &self,
+        order: &Order,
+        face: usize,
+        tol: f64,
+    ) -> Result<Option<cad_geom::cylinder::RadiusBand>> {
+        let f = order::face(order, face)?;
+        read_body("face_cylinder_band", self, |_k, b| {
+            q::face_cylinder_band(b, f, tol)
+        })
+    }
+
     /// The rim of record faces `faces`: the record edges with a face of the set on one side only,
     /// in record order. A seam (its face on both sides) and an edge between two faces of the set
     /// are not on it, whether the faces meet smoothly there or not. Empty when the faces close up
@@ -3243,6 +3273,30 @@ impl Body {
                 Err(e) => return Ok(Err(e)),
             };
             Ok(Ok(normal_angle_interval_on_rounds(k, b, f, fu, d)?))
+        })?
+    }
+
+    /// [`Body::face_normal_angle_interval`] narrowed by exact arc bounds on cylinders and ring
+    /// tori ([`solidcore::query::face_normal_angle::normal_angle_interval_on_arcs`]). Used by
+    /// extrude To Next so a torus fillet whose bounding ball reaches its minor circle's spine
+    /// is still proved against the extrude direction.
+    ///
+    /// # Errors
+    /// Those of [`Body::face_normal_angle_interval`].
+    pub(crate) fn face_normal_angle_interval_on_arcs(
+        &self,
+        order: &Order,
+        face: usize,
+        direction: [f64; 3],
+    ) -> Result<Option<[f64; 2]>> {
+        let f = order::face(order, face)?;
+        let d = point(direction)?;
+        read_body("face_normal_angle_interval_on_arcs", self, |k, b| {
+            let fu = match outer_faceuse(b, f)? {
+                Ok(fu) => fu,
+                Err(e) => return Ok(Err(e)),
+            };
+            Ok(Ok(normal_angle_interval_on_arcs(k, b, f, fu, d)?))
         })?
     }
 
