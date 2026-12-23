@@ -424,6 +424,7 @@ fn a_wheel_whose_names_could_not_be_told_keeps_them_when_only_the_count_changes(
         let mut s = Session::default();
         run(&mut s, "doc.open", json!({"path": plain}));
         let shown = hub_and_rim(&s);
+        let pattern = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Pattern { .. })).unwrap().id;
         let same = |s: &Session, when: &str| {
             let now = hub_and_rim(s);
             let still = now.iter().zip(&shown).all(|(a, b)| a.0 == b.0 && (a.1 - b.1).abs() < 1e-6);
@@ -436,7 +437,7 @@ fn a_wheel_whose_names_could_not_be_told_keeps_them_when_only_the_count_changes(
                 let mut opened = Session::default();
                 run(&mut opened, "doc.open", json!({"path": again}));
                 same(&opened, "opened again");
-                run(&mut opened, "timeline.edit", json!({"feature": "Pat", "set": {"pattern.count": to}}));
+                run(&mut opened, "timeline.edit", json!({"feature": pattern, "set": {"pattern.count": to}}));
                 same(&opened, &format!("{to} from .{kind}"));
                 run(&mut opened, "edit.undo", json!({}));
                 same(&opened, "undone");
