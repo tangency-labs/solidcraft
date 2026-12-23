@@ -106,7 +106,8 @@ pub static COMMANDS: &[CommandSpec] = &[
              of straight: the body check refuses that net) is instead put on the rectangle around it, trimmed; a round face that is only a part of its \
              surface (the wall of a hole cut by a longer tool) stays trimmed too. The reply says so (trimmed: true): the net \
              edits refuse such a face, and so does a surface.edit_face later in the timeline (code trimmed). \
-             solid.offset_face doesn't move a converted flat face yet: offset it before the conversion. A face already on a B-spline surface is left \
+             solid.offset_face doesn't move a converted flat face yet, and solid.shell refuses one with three edges as a wall: \
+             do those before the conversion. A face already on a B-spline surface is left \
              as it is (the feature's warning says how many); a blend or sweep face is refused (code definition), and so is a \
              conversion whose body would fail the body check where it passed before (code check). A later \
              feature that makes the body again (a thicken, a boolean, a net edit) can put a converted cylinder back on its \
