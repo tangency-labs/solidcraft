@@ -63,8 +63,8 @@ struct DrivenPiece {
     join: Join,
     /// Its end is its own, not the next piece's start.
     open_end: bool,
-    /// One of several joined infinite lines ([`Sketch::joined_infinite`]): an open end keeps the
-    /// source's length from the corner at its other end, not its place on the source's normal.
+    /// One of several joined infinite lines ([`Sketch::joined_infinite`]): an open end the corner at
+    /// its other end has reached moves on past it ([`hold_open_ends`]).
     infinite: bool,
 }
 
@@ -113,7 +113,9 @@ impl DrivenOffset {
             // unshared ends, which must stay on the source normals.
             if i != 0 || !self.free_ends {
                 out.push(match piece.join {
-                    Join::Open if piece.infinite && !piece.open_end => piece.run(start, p(piece.end), p, round),
+                    Join::Open if piece.infinite && !piece.open_end && piece.normal(p(piece.end), false, p, round) <= END_ROOM => {
+                        piece.run(start, p(piece.end), p, round)
+                    }
                     Join::Open => piece.normal(start, false, p, round),
                     Join::Corner => before.signed(start, p, round) - d,
                     Join::Smooth => before.normal(start, true, p, round),
@@ -125,9 +127,8 @@ impl DrivenOffset {
             if piece.open_end {
                 let end = p(piece.end);
                 if i + 1 != n || !self.free_ends {
-                    let along =
-                        if piece.infinite && piece.join != Join::Open { piece.run(start, end, p, round) } else { piece.normal(end, true, p, round) };
-                    out.push(along);
+                    let reached = piece.infinite && piece.join != Join::Open && -piece.normal(start, true, p, round) <= END_ROOM;
+                    out.push(if reached { piece.run(start, end, p, round) } else { piece.normal(end, true, p, round) });
                 }
                 out.push(piece.signed(end, p, round) - d);
             }
@@ -1128,19 +1129,29 @@ impl Sketch {
     }
 }
 
-/// Places the two open ends of joined infinite lines (#36431): each as far from the corner at the
-/// line's other end as its source's two points are apart (`along`: each source from its start to its
-/// end), so a corner never reaches it, whatever the distance. `joints` are where each piece starts,
-/// then the chain's end.
+/// How far the open end of one of joined infinite lines stays from the corner at its other end
+/// before it moves, in mm: nearer, the two points would define no line.
+const END_ROOM: f64 = 1e-7;
+
+/// Places the two open ends of joined infinite lines (#36431). Each stays where it is, straight
+/// across from the end of its source, until the corner at the line's other end reaches it; from
+/// there on it is as far past the corner as its source's two points are apart (`along`: each source
+/// from its start to its end), so the line has two points at any distance. `joints` are where each
+/// piece starts, then the chain's end.
 pub fn hold_open_ends(along: &[Vec2], joints: &mut [(Vec2, Vec2)]) {
     let (Some(first), Some(last)) = (along.first(), along.last()) else { return };
     if along.len() < 2 || joints.len() != along.len() + 1 {
         return;
     }
-    if let [start, (corner, _), ..] = joints {
+    let room = |from: Vec2, to: Vec2, along: Vec2| along.normalized().map_or(0.0, |u| (to - from).dot(u));
+    if let [start, (corner, _), ..] = joints
+        && room(start.0, *corner, *first) <= END_ROOM
+    {
         *start = (*corner - *first, *corner - *first);
     }
-    if let [.., (_, corner), end] = joints {
+    if let [.., (_, corner), end] = joints
+        && room(*corner, end.0, *last) <= END_ROOM
+    {
         *end = (*corner + *last, *corner + *last);
     }
 }

@@ -688,7 +688,8 @@ fn an_offset_of_it_is_infinite_too() {
 
 /// Two infinite lines joined at (0, 0), each defined by points 50 apart, offset into the corner
 /// (#36431): their offsets meet at (d, d) at any distance, 50 and past it too, when they are made
-/// and when the distance changes later. Each offset line keeps two points 50 apart.
+/// and when the distance changes later. The far end of each stays straight across from its source's,
+/// 50 along, until the corner reaches it; from there on it is 50 past the corner.
 #[test]
 fn joined_infinite_lines_offset_at_any_distance() {
     let corner_at = |s: &Session, made: &[String], d: f64| {
@@ -698,12 +699,13 @@ fn joined_infinite_lines_offset_at_any_distance() {
             (sk.point(a).unwrap(), sk.point(b).unwrap())
         };
         assert_eq!(made.len(), 2);
-        for id in made {
+        let far = if d < 50.0 { 50.0 } else { d + 50.0 };
+        for (id, end) in made.iter().zip([Vec2::new(far, d), Vec2::new(d, far)]) {
             let (a, b) = ends(id);
             assert!(curve(&sk, id).infinite, "{id} stays infinite");
-            assert!((a.dist(b) - 50.0).abs() < 1e-6, "{id} at {d}: {a:?} to {b:?}");
             let corner = Vec2::new(d, d);
-            assert!(a.dist(corner).min(b.dist(corner)) < 1e-6, "{id} at {d}: {a:?} to {b:?} starts at the corner");
+            let (off, off_turned) = (a.dist(corner).max(b.dist(end)), b.dist(corner).max(a.dist(end)));
+            assert!(off.min(off_turned) < 1e-6, "{id} at {d}: {a:?} to {b:?}");
         }
         let ((a, b), (e, f)) = (ends(&made[0]), ends(&made[1]));
         assert!((b - a).dot(f - e).abs() < 1e-6, "still square at {d}");
@@ -721,6 +723,33 @@ fn joined_infinite_lines_offset_at_any_distance() {
             corner_at(&s, &made, next);
         }
     }
+}
+
+/// A sketch saved before #36431 stays as it was: infinite lines through (50, 0), (0, 0) and (0, 50),
+/// fixed, offset 10 into the corner, and an ordinary line from (50, 40) to the offset's end at
+/// (50, 10). An edit elsewhere in the sketch, and another distance, leave that line upright.
+#[test]
+fn a_line_on_the_end_of_a_saved_infinite_offset_stays_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("offset.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/offset-infinite-lines-end-0.70.0.sc")).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let id = s.doc.features.first().unwrap().id;
+    let plain = |s: &Session, d: f64, when: &str| {
+        let state = s.model.state();
+        let sk = &state.sketch(id).unwrap().sketch;
+        let CurveKind::Line { a, b } = curve(sk, "plain").kind else { panic!("a line") };
+        let (a, b) = (sk.point(a).unwrap(), sk.point(b).unwrap());
+        assert!(a.dist(Vec2::new(50.0, 40.0)) < 1e-6 && b.dist(Vec2::new(50.0, d)) < 1e-6, "{when}: {a:?} to {b:?}");
+    };
+    plain(&s, 10.0, "opened");
+    run(&mut s, "sketch.edit", json!({"sketch": id}));
+    run(&mut s, "sketch.circle.center", json!({"center": [-60, -60], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    plain(&s, 10.0, "after a circle elsewhere");
+    run(&mut s, "parameters.change", json!({"name": "d1", "expression": "12 mm"}));
+    plain(&s, 12.0, "at 12 mm");
 }
 
 /// A staircase of three joined infinite lines, x = 0, y = 0 and x = 30 (#36431): to the left of the
