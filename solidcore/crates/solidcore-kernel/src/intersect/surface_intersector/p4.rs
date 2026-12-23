@@ -1341,7 +1341,7 @@ fn approach_certified<'s, V: IntersectorVirtuals<'s> + ?Sized>(
     let certified = |v: &V, from: TsectId| -> Result<bool> {
         let base = v.intersector();
         let (a, b) = (base.point(from)?, base.point(next)?);
-        Ok(base.span_images_certified(k, a, b, b.curve_parameter - a.curve_parameter))
+        Ok(base.span_images_certified(k, a, b, super::p1::span_speed(a, b)))
     };
     let mut from = tsp;
     for _ in 0..MAX_APPROACH_POINTS {
@@ -1683,12 +1683,11 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
             if done {
                 break;
             }
+            // (a corner on a line the trace crosses is no new start: see below)
             if turn_corner_at_crossing(v, k, next)? {
                 step_size = 0.0;
-                after_corner = true;
-            } else {
-                after_corner = false;
             }
+            after_corner = false;
             continue;
         }
 
@@ -1853,12 +1852,17 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
                 approach_certified(v, k, tsp, next, uv_tol)?;
             }
             v.intersector_mut().add_point_to_curve(next)?;
-            if !done
-                && (v.intersector_mut().append_knot_departure(next)?.is_some()
-                    || turn_corner_at_crossing(v, k, next)?)
-            {
-                step_size = 0.0;
-                after_corner = true;
+            if !done {
+                if v.intersector_mut().append_knot_departure(next)?.is_some() {
+                    step_size = 0.0;
+                    after_corner = true;
+                } else if turn_corner_at_crossing(v, k, next)? {
+                    // Not `after_corner` (#36578): the trace crossed the line and runs on, as it
+                    // did before it turned corners there (#32914). With the "already traced"
+                    // tests of a first step it stopped at the line where a short curve traced
+                    // before covers the next step, and neither curve reached both ends.
+                    step_size = 0.0;
+                }
             }
 
             // (not upstream, #26784) a trace whose window walks many times as far as it gets,

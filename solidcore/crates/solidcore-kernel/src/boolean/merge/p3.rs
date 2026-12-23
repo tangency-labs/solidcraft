@@ -115,6 +115,19 @@ pub struct DependencyMerge {
     diagnose_empty: bool,
 }
 
+impl DependencyMerge {
+    /// A fresh, unconstructed copy of this driver's configuration flags, used when a boolean
+    /// retries with tightened operand tolerances after [`crate::error::boolean::BooleanFailure::FaceLoopsTouch`].
+    pub(crate) fn fresh_copy(&self) -> Self {
+        Self {
+            engine: None,
+            carry_attributes: self.carry_attributes,
+            constrain_mated_regions: self.constrain_mated_regions,
+            diagnose_empty: self.diagnose_empty,
+        }
+    }
+}
+
 /// The `SmMerge` members that `ManifoldBoolean` reads and writes. Their owner
 /// reads results (such as `ExtractSeparate`'s component arrays) through
 /// [`DependencyMerge::engine`] or takes them back with [`DependencyMerge::into_engine`].
@@ -268,6 +281,19 @@ impl DependencyMerge {
     #[must_use]
     pub fn engine(&self) -> Option<&MergeEngine> {
         self.engine.as_ref()
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#24694): a driver set as this one before it ran,
+    /// for a second try of the same boolean; `None` for one that adopted an engine, which a
+    /// second try could not share.
+    #[must_use]
+    pub fn unstarted_copy(&self) -> Option<Self> {
+        self.engine.is_none().then_some(Self {
+            engine: None,
+            carry_attributes: self.carry_attributes,
+            constrain_mated_regions: self.constrain_mated_regions,
+            diagnose_empty: self.diagnose_empty,
+        })
     }
 
     /// A driver whose merges carry the operands' own attributes (see the type).
