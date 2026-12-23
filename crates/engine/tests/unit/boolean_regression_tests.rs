@@ -8014,6 +8014,74 @@ fn a_hole_across_two_knots_with_a_fast_strip_between_them_is_still_cut() {
     assert!((volume - 7913.565900279562).abs() < 1e-4, "{volume}");
 }
 
+/// solidcore#3780: two parts of a ball of radius 6, their cuts apart, joined to the whole ball,
+/// written to STEP and read back: 4/3 pi 6^3 = 288 pi = 904.778684 mm3 both times. The seam comes
+/// back in two arcs, and the second had no place on the sphere's parameters.
+#[test]
+fn a_ball_joined_of_two_parts_comes_back_from_its_step_file() {
+    let script: Value = serde_json::from_str(include_str!("../../../../examples/regressions/ball_joined_with_its_seam_in_two_arcs.json")).unwrap();
+    let mut s = crate::session();
+    for c in script["commands"].as_array().unwrap() {
+        s.execute(c["command"].as_str().unwrap(), &c["params"]).unwrap();
+    }
+    let path = std::env::temp_dir().join(format!("solidcraft-ball-two-arcs-{}.step", std::process::id()));
+    let file = json!({"path": path.to_string_lossy()});
+    s.execute("file.export_step", &file).unwrap();
+    let mut back = crate::session();
+    let read = back.execute("file.insert_step", &file);
+    std::fs::remove_file(&path).unwrap();
+    read.unwrap();
+    for (name, session) in [("joined", &s), ("read back", &back)] {
+        let state = session.model.state();
+        assert_eq!(state.bodies.len(), 1, "{name}");
+        let body = &state.bodies[0].body;
+        assert!(body.validity().is_empty(), "{name}: {:?}", body.validity());
+        let volume = solidcraft_kernel::measure(body).unwrap().volume;
+        assert!((volume - 288.0 * std::f64::consts::PI).abs() < 1e-6, "{name}: {volume}");
+    }
+}
+
+/// Two balls of radius 6 with one centre, the first turned about z, y and z, a quarter cut out of
+/// each along z from the two angles given. The quarters do not overlap, so the join is the whole
+/// ball, 288 pi. solidcore#3780: with the seam put in by the union stored as a curve of its own,
+/// these were refused.
+#[test]
+fn ball_parts_joined_with_an_edge_through_the_seam_still_build() {
+    for ([a, b, c], first, second) in [
+        ([270, 50, 40], 0, 135),
+        ([30, 90, 200], 0, 120),
+        ([210, 30, 40], 0, 100),
+        ([60, 30, 200], 0, 135),
+        ([120, 50, 200], 0, 135),
+        ([300, 30, 40], 0, 120),
+        ([60, 30, 200], 0, 160),
+        ([100, 90, 300], 90, 180),
+    ] {
+        let want = 288.0 * std::f64::consts::PI;
+        let mut s = crate::session();
+        let mut run = |command: &str, params: Value| {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("{a} {b} {c}, {first} {second}: {command}: {e}"));
+        };
+        for name in ["A", "B"] {
+            run("solid.sphere", json!({"center": [0, 0, 0], "radius": 6, "operation": "new", "body_name": name}));
+        }
+        for (axis, angle) in [([0, 0, 1], a), ([0, 1, 0], b), ([0, 0, 1], c)] {
+            run("solid.move", json!({"bodies": ["A"], "axis": axis, "origin": [0, 0, 0], "angle": format!("{angle} deg")}));
+        }
+        for (body, tool, angle) in [("A", "QA", first), ("B", "QB", second)] {
+            run("solid.box", json!({"corner": [0, 0, -40], "length": 60, "width": 60, "height": 80, "operation": "new", "body_name": tool}));
+            run("solid.move", json!({"bodies": [tool], "axis": [0, 0, 1], "origin": [0, 0, 0], "angle": format!("{angle} deg")}));
+            run("solid.combine", json!({"target": body, "tools": [tool], "operation": "cut"}));
+        }
+        run("solid.combine", json!({"target": "A", "tools": ["B"], "operation": "join"}));
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        assert!(state.bodies[0].body.validity().is_empty(), "{a} {b} {c}, {first} {second}: {:?}", state.bodies[0].body.validity());
+        let got = volume(&s, "A");
+        assert!((got - want).abs() < 1e-6 * want, "{a} {b} {c}, {first} {second}: {got} expected {want}");
+    }
+}
+
 /// #36830: two imported walls crossing where each has two triple knots a hair apart, the tool's pair
 /// 3e-6 mm beside the part's. A trace that has turned on the part's lines has to turn on both of the
 /// tool's: with those passed over, the strip between them was lost and the cut was refused. What is
