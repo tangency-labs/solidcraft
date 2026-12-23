@@ -869,28 +869,43 @@ fn a_copied_ribs_draft_narrows_the_way_the_rib_does() {
     assert!(wrong.is_empty(), "{} of {checked}:\n{}", wrong.len(), wrong.join("\n"));
 }
 
-/// `rib-draft-copies-0.70.0.sc` was saved by SolidCraft 0.70.0, whose copies of a drafted wall on
-/// both sides of its sketch could taper the other way (#37203): between plates at z 5 and 25, a
-/// Normal wall drawn at z = 13 and mirrored over YZ, and one in the sketch's plane drawn at z = 12
-/// and patterned by (40, 0, 4), nearer to the upper plate. It opens as saved, says that it came out
-/// differently, and Undo shows both copies tapering as their walls do.
+/// The same for walls kept as separate bodies, one or two of them: each copy narrows the way the
+/// rib's own walls do, though they are fitted and united into one body.
 #[test]
-fn copies_of_a_drafted_rib_saved_by_0_70_0_open_as_saved_and_say_they_came_out_differently() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/rib-draft-copies-0.70.0.sc");
-    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
-    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
-    // The two plates and the two walls themselves, which 0.70.0 built right.
-    let right = 2.0 * 200.0 * 200.0 * 5.0 + drafted_wall(12.0, 8.0) + drafted_wall(13.0, 7.0);
-    let saved = right + drafted_wall(8.0, 12.0) + drafted_wall(11.0, 9.0);
-    let rebuilt = right + drafted_wall(12.0, 8.0) + drafted_wall(9.0, 11.0);
-    assert_eq!(s.model.recomputed, 0, "shown as saved at once");
-    assert!((volume(&mut s) - saved).abs() < 1e-3, "{} for {saved}", volume(&mut s));
-    let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
-    assert!((volume(&mut s) - saved).abs() < 1e-3, "kept as saved: {}", volume(&mut s));
-    run(&mut s, "edit.undo", json!({}));
-    assert!((volume(&mut s) - rebuilt).abs() < 1e-3, "{} for {rebuilt}", volume(&mut s));
+fn a_copied_separate_ribs_draft_narrows_the_way_the_rib_does() {
+    const PLATES: f64 = 2.0 * 200.0 * 200.0 * 5.0;
+    let (z, step) = (13.0, 1616.0_f64.sqrt());
+    let wall = |z: f64, up: bool| if up { drafted_wall(25.0 - z, z - 5.0) } else { drafted_wall(z - 5.0, 25.0 - z) };
+    for (command, normal, lines) in [("solid.rib", false, 1), ("solid.rib", true, 1), ("solid.web", false, 1), ("solid.web", false, 2)] {
+        let mut first = wall_between_plates(command, normal, z, &json!({"symmetric": true, "operation": "new"}));
+        if lines == 2 {
+            run(&mut first, "edit.undo", json!({}));
+            run(&mut first, "sketch.create", json!({"plane": {"origin": [0, 20, z], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Two"}));
+            run(&mut first, "sketch.line", json!({"points": [[20, 0], [40, 0]], "ids": ["l1"]}));
+            run(&mut first, "sketch.line", json!({"points": [[-50, 0], [-30, 0]], "ids": ["l2"]}));
+            run(&mut first, "sketch.finish", json!({}));
+            let two = json!({"sketch": "Two", "curves": ["l1", "l2"], "thickness": 2, "draft": "2 deg", "symmetric": true, "operation": "new", "name": "Wall"});
+            run(&mut first, command, two);
+        }
+        let alone = PLATES + f64::from(lines) * wall(z, true);
+        assert!(rel(volume(&mut first), alone) < 1e-7, "{command} normal {normal} {lines}: {} vs {alone}", volume(&mut first));
+        for (copy, mut params, at, turned) in [
+            ("solid.mirror", json!({"plane": "XZ"}), z, false),
+            // 4 mm higher: nearer to the high plate than to the low one.
+            ("solid.pattern.rectangular", json!({"dir1": [0, 40, 4], "count1": 2, "spacing1": step}), z + 4.0, false),
+            // Half round about a line halfway between the plates.
+            ("solid.pattern.circular", json!({"axis": {"origin": [0, 0, 15], "dir": [1, 0, 0]}, "count": 2}), 30.0 - z, true),
+        ] {
+            let mut s = first.scratch();
+            params["features"] = json!(["Wall"]);
+            run(&mut s, copy, params);
+            let expected = alone + f64::from(lines) * wall(at, !turned);
+            let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            for actual in [volume(&mut s), volume(&mut reopened)] {
+                assert!((actual - expected).abs() < 1e-3, "{command} normal {normal} {lines} {copy}: {} vs {}", actual - alone, expected - alone);
+            }
+        }
+    }
 }
 
 /// A drafted wall on one side of its sketch narrows against its growth, or along its pull
@@ -939,6 +954,30 @@ fn copies_of_a_one_sided_drafted_rib_and_of_its_body_keep_its_taper() {
             }
         }
     }
+}
+
+/// `rib-draft-copies-0.70.0.sc` was saved by SolidCraft 0.70.0, whose copies of a drafted wall on
+/// both sides of its sketch could taper the other way (#37203): between plates at z 5 and 25, a
+/// Normal wall drawn at z = 13 and mirrored over YZ, and one in the sketch's plane drawn at z = 12
+/// and patterned by (40, 0, 4), nearer to the upper plate. It opens as saved, says that it came out
+/// differently, and Undo shows both copies tapering as their walls do.
+#[test]
+fn copies_of_a_drafted_rib_saved_by_0_70_0_open_as_saved_and_say_they_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/rib-draft-copies-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    // The two plates and the two walls themselves, which 0.70.0 built right.
+    let right = 2.0 * 200.0 * 200.0 * 5.0 + drafted_wall(12.0, 8.0) + drafted_wall(13.0, 7.0);
+    let saved = right + drafted_wall(8.0, 12.0) + drafted_wall(11.0, 9.0);
+    let rebuilt = right + drafted_wall(12.0, 8.0) + drafted_wall(9.0, 11.0);
+    assert_eq!(s.model.recomputed, 0, "shown as saved at once");
+    assert!((volume(&mut s) - saved).abs() < 1e-3, "{} for {saved}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!((volume(&mut s) - saved).abs() < 1e-3, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!((volume(&mut s) - rebuilt).abs() < 1e-3, "{} for {rebuilt}", volume(&mut s));
 }
 
 #[test]
@@ -1117,6 +1156,101 @@ fn rib_meets_a_curved_face_across_its_whole_thickness() {
     }
     // Beside the rib, outside the tube, nothing was added.
     assert!(!class([8.25, 6.5, 20.0]));
+}
+
+/// The walls end at the top of the unchanged plate. Two crossing walls share the
+/// 2 by 2 square where they intersect, counted only once (#36492).
+#[test]
+fn rib_and_web_make_separate_fitted_walls() {
+    for (command, curves, length) in [("solid.rib", json!(["a"]), 30.0), ("solid.web", json!(["a", "b"]), 30.0 + 20.0 - 2.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":40,"width":30,"height":3,"corner":[0,0,0],"body_name":"Base"}));
+        run(&mut s, "sketch.create", json!({"plane":"XY","offset":15,"name":"R"}));
+        run(&mut s, "sketch.line", json!({"points":[[5,15],[35,15]],"ids":["a"]}));
+        run(&mut s, "sketch.line", json!({"points":[[20,5],[20,25]],"ids":["b"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut p = json!({"sketch":"R","curves":curves,"direction":"normal","thickness":2,"body_name":"Divider","operation":"cut"});
+        assert!(s.execute(command, &p).is_err());
+        p["operation"] = json!("new");
+        run(&mut s, command, p);
+        assert_eq!(measure(&mut s)["body_count"], 2);
+        assert!(rel(body_volume(&s, "Base"), 40.0 * 30.0 * 3.0) < 1e-8);
+        let mut saved = s.model.saved(&s.doc).unwrap();
+        assert!(saved.supports_rib_new_body(&s.doc));
+        let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let manifest: Value = serde_json::from_reader(archive.by_name("cache/model.json").unwrap()).unwrap();
+        assert_eq!(manifest["format"], "solidcraft-model-cache/10+rib-new-body");
+        saved.records.as_object_mut().unwrap().remove("rib_new_body_records");
+        assert!(!saved.supports_rib_new_body(&s.doc));
+        assert!(solidcraft_doc::Model::adopt_from_another_build(&s.doc, &saved).is_err());
+        assert!(rel(body_volume(&s, "Divider"), length * 2.0 * 12.0) < 1e-8);
+    }
+}
+
+/// The first line is in free space, the second is buried in the block. Uniting
+/// the two walls first used to hide the loss of the second when cutting the block.
+#[test]
+fn new_body_web_reports_a_wall_entirely_inside_a_support() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":20,"height":10,"corner":[0,0,0],"body_name":"Block"}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","offset":5,"name":"R"}));
+    run(&mut s, "sketch.line", json!({"points":[[5,25],[35,25]],"ids":["free"]}));
+    run(&mut s, "sketch.line", json!({"points":[[5,10],[35,10]],"ids":["buried"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let before = s.doc.to_json();
+    let p = json!({"sketch":"R","curves":["free","buried"],"direction":"normal","depth":3,"thickness":2,"operation":"new"});
+    let error = s.execute("solid.web", &p).unwrap_err().to_string();
+    assert!(error.contains("buried") && error.contains("Block"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// A design with a drafted wall and separate walls keeps both marks: a file names both, and a
+/// saved model without either one is evaluated again. A drafted separate wall is tapered before
+/// it is cut to the plate, so it is `20 * 10 * (2 + 10 tan 2°)`, as the joined one is (#36492, #36499).
+#[test]
+fn drafted_and_separate_walls_are_saved_together() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":40,"height":5,"corner":[0,0,0],"body_name":"Base"}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","offset":15,"name":"R"}));
+    for (id, y) in [("fin", 8), ("plain", 20), ("tapered", 32)] {
+        run(&mut s, "sketch.line", json!({"points":[[10,y],[30,y]],"ids":[id]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let wall = |curve: &str| json!({"sketch":"R","curves":[curve],"direction":"normal","thickness":2});
+    let mut fin = wall("fin");
+    fin["draft"] = json!("2 deg");
+    run(&mut s, "solid.rib", fin);
+    let mut plain = wall("plain");
+    plain["operation"] = json!("new");
+    plain["body_name"] = json!("Plain");
+    run(&mut s, "solid.rib", plain);
+    let saved = s.model.saved(&s.doc).unwrap();
+    let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap();
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let manifest: Value = serde_json::from_reader(archive.by_name("cache/model.json").unwrap()).unwrap();
+    assert_eq!(manifest["format"], "solidcraft-model-cache/10+rib-draft+rib-new-body");
+    assert!(solidcraft_doc::Model::adopt_from_another_build(&s.doc, &saved).is_ok());
+    for (record, draft, new_body) in [("rib_draft_records", false, true), ("rib_new_body_records", true, false)] {
+        let mut older = s.model.saved(&s.doc).unwrap();
+        older.records.as_object_mut().unwrap().remove(record);
+        assert_eq!((older.supports_rib_draft(&s.doc), older.supports_rib_new_body(&s.doc)), (draft, new_body), "{record}");
+        assert!(solidcraft_doc::Model::adopt_from_another_build(&s.doc, &older).is_err(), "{record}");
+    }
+    let mut tapered = wall("tapered");
+    tapered["draft"] = json!("2 deg");
+    tapered["operation"] = json!("new");
+    tapered["body_name"] = json!("Tapered");
+    run(&mut s, "solid.rib", tapered);
+    let drafted = 20.0 * 10.0 * (2.0 + 10.0 * 2.0_f64.to_radians().det_tan());
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for s in [&s, &reopened] {
+        assert_eq!(s.model.state().bodies.len(), 3);
+        for (name, expected) in [("Base", 8000.0 + drafted), ("Plain", 400.0), ("Tapered", drafted)] {
+            let actual = body_volume(s, name);
+            assert!(rel(actual, expected) < 1e-7, "{name}: {actual} vs {expected}");
+        }
+    }
 }
 
 #[test]

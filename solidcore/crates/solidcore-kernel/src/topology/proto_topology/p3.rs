@@ -475,10 +475,22 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         }
 
         // Not upstream (#15718): a point on one edge of a coincident line edge pair in each
-        // B-rep is where two coincident pieces cross within their tolerance, no event
+        // B-rep is where two coincident pieces cross within their tolerance, no event: the
+        // crossing of the two edges, or the end of a curve that runs along them, is known
+        // along the pair no better than the tolerance over the sine of a small angle. The
+        // end of a face pair's curve that crosses both edges at an enclosed clear angle
+        // (`crosses_edges_clear`) is an event: a twisted face above one edge of the pair
+        // passes through the plane of the other edge's face along that curve, and without
+        // the vertex the curve makes no edge, the face is not split and takes one class on
+        // both sides of it. This covers the curve as the surface intersection gave it, with
+        // its end on the pair. With the two faces a little apart within the tolerance their
+        // curve can turn and run along the pair without an end on it, and this rule does
+        // not see it.
         if pc1.point_class() == PointClassType::Edge && pc2.point_class() == PointClassType::Edge {
             if let (Some(e1), Some(e2)) = (pc1.object(), pc2.object()) {
-                if self.are_coincident_edges(e1, e2) {
+                if self.are_coincident_edges(e1, e2)
+                    && !crosses_edges_clear(k, geometry, crossing, pc1, pc2)?
+                {
                     return Ok((None, false));
                 }
             }
@@ -3798,6 +3810,77 @@ fn crossing_sine<O: ClassObject>(
         return Ok(sine1);
     }
     Ok(sine1.min(sine2))
+}
+
+/// Not upstream: whether the curve of `crossing` (an interval's curve and its parameter at
+/// the end `pc1` and `pc2` classify) crosses the two edges those lie on at a clear angle,
+/// enclosed: for each edge [`Curve::crossing_reach`] proves a stretch about the curve's point
+/// on which every tangent of the curve makes at least an angle `theta` with every tangent of
+/// the edge, and the reach it returns, the two edges' intersection tolerance over
+/// `sin theta`, is no more than that tolerance over the sine of
+/// [`SECTOR_CLEAR_ANGLE`](crate::query::edge::SECTOR_CLEAR_ANGLE). A curve that leaves the
+/// edges at a clear angle and bends to run along them inside that stretch has no such
+/// enclosure. `false` with no curve, for the own curve of either edge, where a
+/// classification has no edge curve or parameter, and where no reach is proved.
+///
+/// The curve is taken as the surface intersection gave it. Where the two faces touch at
+/// that point (a twisted face through the plane of the other face), a face moved within its
+/// tolerance meets the other in another curve, which need not end on the edges at all: the
+/// angle says how well this curve's end is placed along the edges, not that every curve of
+/// the two faces within their tolerances ends there.
+///
+/// # Errors
+///
+/// Those of the zone tolerances; an unported or cancelled evaluation.
+fn crosses_edges_clear<O: ClassObject>(
+    k: &Kernel,
+    geometry: &impl ProtoBrep<O>,
+    crossing: Option<(O, f64)>,
+    pc1: &PointClassification<O>,
+    pc2: &PointClassification<O>,
+) -> Result<bool> {
+    let Some((curve_object, t)) = crossing else {
+        return Ok(false);
+    };
+    if on_edge_curve(geometry, pc1, curve_object) || on_edge_curve(geometry, pc2, curve_object) {
+        return Ok(false);
+    }
+    let Some(curve) = geometry.curve(curve_object) else {
+        return Ok(false);
+    };
+    let at = match curve.evaluate(k, t, 0, true, false) {
+        Ok(d) => d.first().copied(),
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => None,
+    };
+    let Some(at) = at else {
+        return Ok(false);
+    };
+    let tolerance = xsect_tol_3d_from_zones(
+        k,
+        pc1.obj_zone_tol_3d(k, geometry)?,
+        pc2.obj_zone_tol_3d(k, geometry)?,
+    );
+    let limit = tolerance / crate::math::det::sin(crate::query::edge::SECTOR_CLEAR_ANGLE);
+    for pc in [pc1, pc2] {
+        if !pc.are_parameters_set() {
+            return Ok(false);
+        }
+        let Some(edge) = pc
+            .edge_object()
+            .and_then(|e| geometry.edge_curve(e))
+            .flatten()
+            .and_then(|c| geometry.curve(c))
+        else {
+            return Ok(false);
+        };
+        let reach = curve.crossing_reach(k, t, edge, pc.t_param(), at, tolerance)?;
+        // (a NaN is not clear)
+        if !reach.is_some_and(|reach| reach <= limit) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Not upstream (solidcraft#22787): whether `pc` lies on an edge whose curve is `curve`.

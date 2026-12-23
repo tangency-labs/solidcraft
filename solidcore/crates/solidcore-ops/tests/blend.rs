@@ -35142,6 +35142,211 @@ fn an_open_edge_whose_wedge_varies_keeps_both_its_chamfer_setbacks_everywhere() 
     }
 }
 
+/// #32149: an equal-distance chamfer around the closed top outline of an extruded rounded
+/// rectangle (60 x 30 mm, corner radius R = 8 mm) cut by a plane tilted `tilt_deg` about X
+/// through (0, 0, 140) builds cleanly for every setback below the rolling-ball fold limit
+/// `d_max(tilt) = R / tan((90 deg + tilt) / 2)` (4.712 mm at 29 deg), and refuses with
+/// `NoRoom` beyond it. Previously:
+/// - extruded walls (`SurfOfExtrusion`) fell back to the unbounded boundary fix-up during UV
+///   trim dropping, flattening oblique crossings on the uneven domain into Test #13 cusps
+///   (`NotSolidBecause(Invalid)` at 10 deg w=5..6, 20 deg w=4, 29 deg w=3.5);
+/// - `ConstantDistanceFs` omitted `first_offset_rate` and seeded every station solve at the
+///   middle-wedge radius, failing Newton convergence near the tight `-Y` corner hairpin
+///   (`BlendFailed(1001)` at 15 deg w=6, 20 deg w=5.5, 25 deg w=5, 29 deg w=4.5).
+#[test]
+fn equal_chamfer_around_sloped_rounded_top_builds_up_to_fold_limit() {
+    use solidcore_record::brep::{Loop as RecLoop, Surface as RecSurface};
+    use std::f64::consts::FRAC_PI_2;
+
+    let build_prism = |tilt_deg: f64| {
+        let (hw, hh, r) = (30.0, 15.0, 8.0);
+        let (cx, cy) = (hw - r, hh - r);
+        let z = [0.0, 0.0, 1.0];
+        let profile = vec![
+            Curve::Line {
+                start: [-cx, -hh, 0.0],
+                end: [cx, -hh, 0.0],
+            },
+            Curve::Arc {
+                center: [cx, -cy, 0.0],
+                axis: z,
+                reference: [0.0, -1.0, 0.0],
+                radius: r,
+                start: 0.0,
+                end: FRAC_PI_2,
+            },
+            Curve::Line {
+                start: [hw, -cy, 0.0],
+                end: [hw, cy, 0.0],
+            },
+            Curve::Arc {
+                center: [cx, cy, 0.0],
+                axis: z,
+                reference: [1.0, 0.0, 0.0],
+                radius: r,
+                start: 0.0,
+                end: FRAC_PI_2,
+            },
+            Curve::Line {
+                start: [cx, hh, 0.0],
+                end: [-cx, hh, 0.0],
+            },
+            Curve::Arc {
+                center: [-cx, cy, 0.0],
+                axis: z,
+                reference: [0.0, 1.0, 0.0],
+                radius: r,
+                start: 0.0,
+                end: FRAC_PI_2,
+            },
+            Curve::Line {
+                start: [-hw, cy, 0.0],
+                end: [-hw, -cy, 0.0],
+            },
+            Curve::Arc {
+                center: [-cx, -cy, 0.0],
+                axis: z,
+                reference: [-1.0, 0.0, 0.0],
+                radius: r,
+                start: 0.0,
+                end: FRAC_PI_2,
+            },
+        ];
+        let prism = extrude(&profile, z, 150.0, 0.0, DraftCorner::Curvature, true).unwrap();
+
+        let t = tilt_deg.to_radians();
+        let n = [0.0, -t.sin(), t.cos()];
+        let x = [1.0, 0.0, 0.0];
+        let y = [0.0, t.cos(), t.sin()];
+        let origin = [0.0, 0.0, 140.0];
+        let pt = |u: f64, v: f64| {
+            [
+                origin[0] + u * x[0] + v * y[0],
+                origin[1] + u * x[1] + v * y[1],
+                origin[2] + u * x[2] + v * y[2],
+            ]
+        };
+        let corners = [
+            pt(-200.0, -200.0),
+            pt(200.0, -200.0),
+            pt(200.0, 200.0),
+            pt(-200.0, 200.0),
+        ];
+        let cutter_prof: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 4],
+            })
+            .collect();
+        let cutter = extrude(&cutter_prof, n, 300.0, 0.0, DraftCorner::Curvature, true).unwrap();
+        let body = solidcore_ops::boolean::boolean(
+            prism,
+            cutter,
+            solidcore_ops::boolean::BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+
+        let (rec, order) = body.to_record().unwrap();
+        let top_face = rec
+            .faces
+            .iter()
+            .position(|f| match f.surface {
+                RecSurface::Plane {
+                    origin: o,
+                    u_axis,
+                    v_axis,
+                } => {
+                    let fn_ = [
+                        u_axis[1] * v_axis[2] - u_axis[2] * v_axis[1],
+                        u_axis[2] * v_axis[0] - u_axis[0] * v_axis[2],
+                        u_axis[0] * v_axis[1] - u_axis[1] * v_axis[0],
+                    ];
+                    let dot = (fn_[0] * n[0] + fn_[1] * n[1] + fn_[2] * n[2]).abs();
+                    let dist = ((o[0] - origin[0]) * n[0]
+                        + (o[1] - origin[1]) * n[1]
+                        + (o[2] - origin[2]) * n[2])
+                        .abs();
+                    dot > 0.9999 && dist < 1e-4
+                }
+                _ => false,
+            })
+            .unwrap();
+        let mut edges: Vec<usize> = rec.faces[top_face]
+            .loops
+            .iter()
+            .flat_map(|lp| match lp {
+                RecLoop::Edges { edges } => edges.iter().map(|ce| ce.edge as usize).collect(),
+                RecLoop::Vertex { .. } => Vec::new(),
+            })
+            .collect();
+        edges.sort_unstable();
+        edges.dedup();
+        (body, order, edges)
+    };
+
+    // Representative cases from both previously-failing classes plus reverse edge order and
+    // opposite tilt sign, checked against independently integrated rolling-ball volumes.
+    let regular_cases = [
+        (10.0, 6.0, false, 241_560.018),
+        (15.0, 6.0, false, 241_581.744),
+        (20.0, 4.0, false, 243_075.037),
+        (20.0, 5.5, false, 242_025.385),
+        (25.0, 5.0, false, 242_431.937),
+        (29.0, 3.5, false, 243_378.693),
+        (29.0, 4.5, false, 242_794.112),
+        (29.0, 4.5, true, 242_794.112),
+        (-29.0, 4.5, false, 242_794.112),
+    ];
+    for (tilt, w, rev, want_vol) in regular_cases {
+        let (body, order, mut edges) = build_prism(tilt);
+        if rev {
+            edges.reverse();
+        }
+        blend_ordered(
+            &body,
+            &order,
+            Blend::Chamfer,
+            &edges,
+            &vec![w; edges.len()],
+            &[],
+            Corners::Filled,
+            BlendOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("tilt={tilt} w={w} rev={rev} failed: {e:?}"));
+        assert!(
+            body.check(CheckLevel::All).unwrap().is_valid(),
+            "tilt={tilt} w={w} rev={rev} invalid"
+        );
+        let vol = body.volume(1e-6).unwrap();
+        assert!(
+            (vol - want_vol).abs() < 1e-2,
+            "tilt={tilt} w={w} rev={rev}: volume {vol} != {want_vol}"
+        );
+    }
+
+    // Past the rolling-ball fold limit d_max = 8 / tan((90 + tilt) / 2): must refuse cleanly
+    // with NoRoom (OffsetFolds), never BlendFailed.
+    for (tilt, w) in [(20.0, 6.0), (25.0, 5.5), (29.0, 5.0), (29.0, 6.0)] {
+        let (body, order, edges) = build_prism(tilt);
+        let err = blend_ordered(
+            &body,
+            &order,
+            Blend::Chamfer,
+            &edges,
+            &vec![w; edges.len()],
+            &[],
+            Corners::Filled,
+            BlendOptions::default(),
+        )
+        .expect_err("past fold limit must refuse");
+        assert!(
+            matches!(err, Error::NoRoom),
+            "tilt={tilt} w={w}: expected NoRoom, got {err:?}"
+        );
+    }
+}
+
 /// #36151: as [`an_open_edge_whose_wedge_varies_keeps_its_chamfer_setback_everywhere`] and its
 /// two-distance twin, on a closed rim of one edge: the hole leans through the block's middle,
 /// its rim a whole ellipse whose wedge runs from 60 to 120 degrees and back. A closed chain was
@@ -35465,6 +35670,136 @@ fn a_tangent_pinch_across_a_slightly_off_normal_smooth_edge_builds() {
         assert!(
             (added - want).abs() < 1.0e-1,
             "r = {r}: added {added} vs exact {want}"
+        );
+    }
+}
+
+/// A concave round along a short straight edge between orthogonal planes whose ends meet
+/// concentric circular rims (`R_in = 20`, `R_out = 25`): for `r > sqrt(25^2 - 20^2) = 15`,
+/// the rail on the planar annulus lies strictly past the inner end of the blended edge
+/// (`y ∈ [sqrt(20^2 - r^2), sqrt(25^2 - r^2)]`, disjoint from `y ∈ [20, 25]`).
+///
+/// Both the trace reach along the curved side edge (including across seam splits) and the
+/// rollover probe's extended-rail check must recognise that the rail still lies on its face,
+/// rather than rolling onto the outer rim's sharp edge or falling short of the inner rim.
+#[test]
+fn a_concave_round_ending_on_curved_barrel_rims_builds_past_its_edge_span() {
+    use solidcore::surface::procedural_blend::exact::ExactClass;
+    use solidcore::topology::face::p2 as face_p2;
+    use solidcore_ops::affine::rotation;
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+
+    all_fixes();
+
+    // Analytical added volume of a concave quarter-cylinder fillet of radius `r` between
+    // x = 0 and z = 40, bounded radially by concentric cylinders R_in = 20 and R_out = 25:
+    //   ΔV(r) = ∫_0^r (r - sqrt(2 r x - x^2)) (sqrt(25^2 - x^2) - sqrt(20^2 - x^2)) dx
+    // With x = r (1 - cos θ), θ ∈ [0, π/2], the integrand is smooth at x = 0.
+    let analytical_dv = |r: f64| -> f64 {
+        let n = 4000_usize;
+        let h = (PI * 0.5) / (n as f64);
+        let f = |theta: f64| -> f64 {
+            let x = r * (1.0 - theta.cos());
+            let w = r * (1.0 - theta.sin());
+            let h_y = (625.0 - x * x).max(0.0).sqrt() - (400.0 - x * x).max(0.0).sqrt();
+            w * h_y * r * theta.sin()
+        };
+        let mut sum = f(0.0) + f(PI * 0.5);
+        for i in 1..n {
+            let coeff = if i % 2 == 0 { 2.0 } else { 4.0 };
+            sum += coeff * f(i as f64 * h);
+        }
+        sum * h / 3.0
+    };
+
+    let make_part = |seam_angle: f64| {
+        let barrel = make_cylinder([0.0, 0.0, 0.0], 25.0, 100.0).unwrap();
+        let bore = make_cylinder([0.0, 0.0, -5.0], 20.0, 110.0).unwrap();
+        if seam_angle != 0.0 {
+            let rot = rotation([0.0; 3], [0.0, 0.0, 1.0], seam_angle).unwrap();
+            barrel.transform(&rot).unwrap();
+            bore.transform(&rot).unwrap();
+        }
+        let web = make_box([-20.0, -25.0, 0.0], [20.0, 50.0, 100.0]).unwrap();
+        let body = boolean(barrel, web, BooleanOp::Union).unwrap().unwrap();
+        let body = boolean(body, bore, BooleanOp::Subtract).unwrap().unwrap();
+        let slot = make_box([0.0, -35.0, 40.0], [35.0, 70.0, 20.0]).unwrap();
+        boolean(body, slot, BooleanOp::Subtract).unwrap().unwrap()
+    };
+
+    // Single-edge rounds past the r = 15 crossover up to the r = 20 tangent limit.
+    for rad in [16.0, 18.0, 20.0] {
+        let body = make_part(0.0);
+        let v_before = volume(&body);
+        let e = edge_at(&body, [0.0, 22.5, 40.0]);
+        let res = blend(&body, Blend::Round, &[e], &[rad], &[], Corners::Filled).unwrap();
+        let chk = body.check(CheckLevel::All).unwrap();
+        assert!(chk.is_valid(), "rad={rad} invalid: {chk:?}");
+        assert_eq!(body.solid_count().unwrap(), 1);
+        assert_eq!(body.to_record().unwrap().0.shells.len(), 1);
+
+        let dv_got = volume(&body) - v_before;
+        let dv_want = analytical_dv(rad);
+        assert!(
+            (dv_got - dv_want).abs() < 1e-5,
+            "rad={rad}: dv_got={dv_got}, dv_want={dv_want}"
+        );
+
+        let brep = body.kernel();
+        let has_exact_cyl = res.made.iter().any(|&idx| {
+            let surf = face_p2::surface(&brep, brep.face_list()[idx])
+                .unwrap()
+                .unwrap();
+            matches!(
+                surf.procedural_blend(),
+                Some(BlendRef::Exact { round, .. }) if round.class == ExactClass::Line
+            )
+        });
+        assert!(has_exact_cyl, "rad={rad} missing exact cylinder blend face");
+    }
+
+    // Seam-angle invariance: rotating the cylinder seams into the first quadrant splits the
+    // circular side edges before the rail's crossing, yet R = 20 still builds the same volume.
+    {
+        let body = make_part(0.45);
+        let v_before = volume(&body);
+        let e = edge_at(&body, [0.0, 22.5, 40.0]);
+        blend(&body, Blend::Round, &[e], &[20.0], &[], Corners::Filled).unwrap();
+        let chk = body.check(CheckLevel::All).unwrap();
+        assert!(chk.is_valid(), "rotated seam invalid: {chk:?}");
+        assert_eq!(body.solid_count().unwrap(), 1);
+        let dv_got = volume(&body) - v_before;
+        let dv_want = analytical_dv(20.0);
+        assert!(
+            (dv_got - dv_want).abs() < 1e-5,
+            "rotated seam: dv_got={dv_got}, dv_want={dv_want}"
+        );
+    }
+
+    // Multi-edge blend: both opposite vertical edges blended together at R = 18.
+    {
+        let body = make_part(0.0);
+        let v_before = volume(&body);
+        let e_top = edge_at(&body, [0.0, 22.5, 40.0]);
+        let e_bot = edge_at(&body, [0.0, -22.5, 40.0]);
+        blend(
+            &body,
+            Blend::Round,
+            &[e_top, e_bot],
+            &[18.0, 18.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let chk = body.check(CheckLevel::All).unwrap();
+        assert!(chk.is_valid(), "multi-edge invalid: {chk:?}");
+        assert_eq!(body.solid_count().unwrap(), 1);
+        let dv_got = volume(&body) - v_before;
+        let dv_want = 2.0 * analytical_dv(18.0);
+        assert!(
+            (dv_got - dv_want).abs() < 1e-5,
+            "multi-edge: dv_got={dv_got}, dv_want={dv_want}"
         );
     }
 }

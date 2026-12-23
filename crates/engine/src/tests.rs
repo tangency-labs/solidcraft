@@ -2299,6 +2299,7 @@ mod narrow_bevelled_end_chamfer_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_cad_import;
 mod nudge_slivers;
+mod offset_behind_bend_saved;
 mod offset_blunt_rounds_saved;
 mod offset_over_features;
 mod offset_two_bosses_saved;
@@ -2312,6 +2313,7 @@ mod pin_tilted_past_side_join_refused_saved;
 mod pleat_join;
 mod pocket_corners_saved;
 mod primitive_points;
+mod repair_flat_face_with_a_hole_saved;
 mod rim_blend_past_the_side_saved;
 mod rim_cut;
 mod robustness;

@@ -71,7 +71,7 @@ use solidcore::blend::fillet_executive::p3::{
     ErrorInfo, FitKind as KernelFit, FitSize as KernelFitSize, NoRoomReason,
 };
 use solidcore::blend::fillet_executive::session::{
-    FilletObject, FilletSession, BAND_CHAIN_TANGENCY,
+    runs_on_across_seams, FilletObject, FilletSession, BAND_CHAIN_TANGENCY,
 };
 use solidcore::blend::fillet_executive::FilletLaw;
 use solidcore::blend::fillet_geom::p1::{FilletCornerType, FilletErrorType};
@@ -10234,6 +10234,68 @@ fn fillet_variable_impl(
             // across the cliff there (docs/generic-blend.md §3.4), and the construction's own
             // checks refuse what does not build (§3.3 to §3.5)
             let law = FilletLaw::of_radii(degree, knots, radii, reversed)?.with_section(section);
+            // A seam splits the representation, not the requested round. Give every
+            // continuation its share of one law, rather than ending a variable round
+            // at the seam or repeating the whole law on each piece.
+            let mut chain = vec![e];
+            chain.extend(
+                runs_on_across_seams(k, b, &[e], 10.0)?
+                    .into_iter()
+                    .map(|piece| piece.edge),
+            );
+            let laws = if chain.len() == 1 {
+                vec![law.clone()]
+            } else {
+                // A vertex inside the chain is a seam's, not an end the law can start from.
+                if let VariableStart::Vertex(start) = start {
+                    let Some(&v) = b.vertex_list().get(start) else {
+                        return Ok(Err(Error::Argument));
+                    };
+                    for &piece in chain.iter().skip(1) {
+                        if room::runs_back(b, piece, v)?.is_some() {
+                            return Ok(Err(Error::Argument));
+                        }
+                    }
+                }
+                let edge = b.edge(e)?;
+                let curve = edge.curve.as_ref().ok_or_else(|| {
+                    SolidError::invalid_input("fillet_variable", "an edge without a curve")
+                })?;
+                let start_point = match start {
+                    VariableStart::Point([x, y, z]) => Vec3::new(x, y, z),
+                    VariableStart::Vertex(_) => curve.evaluate_point(
+                        k,
+                        if reversed {
+                            edge.interval.max()
+                        } else {
+                            edge.interval.min()
+                        },
+                    )?,
+                };
+                let Some(laws) =
+                    FilletLaw::chain_of_radii(k, b, &chain, start_point, degree, knots, radii)?
+                else {
+                    return Ok(Err(Error::Unsupported(
+                    "a radius law across seams requires one open chain: split a closed loop at a physical end",
+                )));
+                };
+                // A piece with a corner inside it reads the law in its parameter
+                // (`FilletLaw::along_arc_length` declines it). The other pieces must too:
+                // read along arc length, their radius would change at another rate where
+                // the pieces meet, and the two rounds would end on different circles of
+                // one ball, leaving the body open.
+                let cornered = !law.corner_parameters(&edge.interval, false)?.is_empty();
+                laws.into_iter()
+                    .map(|law| {
+                        let law = law.with_section(section);
+                        if cornered {
+                            law.keeping_parameter()
+                        } else {
+                            law
+                        }
+                    })
+                    .collect()
+            };
             // (#24765) a closed edge whose law has a corner where the edge closes: the round's two
             // ends there are two circles of one ball, which the closed round joins only where they
             // nearly coincide. Where the round then fails with no reason of its own (a generic
@@ -10262,9 +10324,9 @@ fn fillet_variable_impl(
                 radii.last().copied().unwrap_or(0.0),
             );
             let p = Pass {
-                edges: &[e],
+                edges: &chain,
                 section: Section::Variable(if r0 > r1 { r0 } else { r1 }),
-                laws: vec![law],
+                laws,
                 setbacks: &[],
                 earlier: &[],
                 patches: false,
