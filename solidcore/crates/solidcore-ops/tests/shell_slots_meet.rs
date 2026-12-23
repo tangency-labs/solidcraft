@@ -86,6 +86,7 @@ fn prism(corners: &[[f64; 2]], z: f64, height: f64) -> Body {
 }
 
 /// The convex outline `corners`, counterclockwise, with every side moved in by `d`.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn moved_in(corners: &[[f64; 2]], d: f64) -> Vec<[f64; 2]> {
     let n = corners.len();
     // each side as its unit direction, and its height along the normal to the left of it
