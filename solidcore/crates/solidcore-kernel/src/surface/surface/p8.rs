@@ -3264,7 +3264,7 @@ impl Surface {
                     uv_domain
                         .contains_point(plane.project_point_to_uv_domain(p), distance_tolerance)
                 };
-                let left_out = super::plane_crossings::crossings_left_out(
+                let (left_out, dips) = super::plane_crossings::crossings_left_out(
                     k,
                     curve,
                     nurb,
@@ -3295,7 +3295,8 @@ impl Surface {
                         if sol.solution_type == SolutionType::SingleValue {
                             found.push(*sol);
                             added = true;
-                            readings.note_crossing();
+                            readings.crossings().note();
+                            readings.crossings().note_dips(&dips);
                         }
                     }
                 }

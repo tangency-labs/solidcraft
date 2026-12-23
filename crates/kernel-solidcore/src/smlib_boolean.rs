@@ -55,8 +55,37 @@ mod smlib {
     /// a spherical face still fails, once more with the latitudes on it found the other way
     /// ([`settled`]).
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
-        let contacts = || solidcore_ops::session::settling_contacts(|| boolean_as_read(a, b, op), |r| stands(r.as_ref().map(Option::as_ref)));
+        let contacts = || {
+            solidcore_ops::session::settling_contacts_held(
+                || boolean_as_read(a, b, op),
+                |r| stands(r.as_ref().map(Option::as_ref)),
+                |r, dips| refuted(a, b, op, r.as_ref().ok()?.as_ref(), dips).map(Err),
+            )
+        };
         settled(&[a, b], contacts, |r| passes(r.as_ref().map(Option::as_ref), &[a, b]))
+    }
+
+    /// The refusal of `result`, the answer of `a` op `b`, where one of `dips` shows it is wrong
+    /// ([`solidcraft_smlib::Brep::refuting_point`], #36862). `None` where none does, or where that
+    /// cannot be told.
+    fn refuted(a: &Body, b: &Body, op: BoolOp, result: Option<&Body>, dips: &[[f64; 3]]) -> Option<KernelError> {
+        if dips.is_empty() {
+            return None;
+        }
+        let whole = result.map(Body::smlib).transpose().ok()?;
+        let [x, y, z] = a.smlib().ok()?.refuting_point(&*b.smlib().ok()?, kind(op), whole.as_deref(), dips).ok()??;
+        Some(KernelError::Failed(format!(
+            "SMLib boolean: operation: the result is wrong at ({x}, {y}, {z}), where a side of one body dips through a face of the other and runs flush with it nearby: an intersection was missed"
+        )))
+    }
+
+    /// `op` as SMLib names it.
+    fn kind(op: BoolOp) -> BooleanOp {
+        match op {
+            BoolOp::Union => BooleanOp::Union,
+            BoolOp::Cut => BooleanOp::Subtract,
+            BoolOp::Intersect => BooleanOp::Intersect,
+        }
     }
 
     /// `attempt`, tried again with every latitude taken from the distance to the axis where one of
@@ -153,11 +182,7 @@ mod smlib {
 
     /// [`boolean`] of `a` and `b` as SMLib's `sa` and `sb`, each with its numbering.
     fn combine(a: &Body, b: &Body, (sa, oa): Operand, (sb, ob): Operand, op: BoolOp) -> Result<Option<Body>> {
-        let kind = match op {
-            BoolOp::Union => BooleanOp::Union,
-            BoolOp::Cut => BooleanOp::Subtract,
-            BoolOp::Intersect => BooleanOp::Intersect,
-        };
+        let kind = kind(op);
         // The operands tagged and combined, the tagged copies consumed (solidcore#3359). Where the
         // step is not checked now, an operand made for this operation alone (not a body's kept
         // form) is handed over and tagged itself, not copied first: nothing reads it after.

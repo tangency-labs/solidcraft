@@ -48,7 +48,7 @@ use solidcore::{Brep, EntityRef, SolidError};
 use crate::body::{finish_under, finish_under_or_keep, Body, Contract, Expect, Outward, Proof};
 use crate::measure::{locate_points_with_tolerances, Located};
 use crate::session::{read_locked, run_on, run_taking};
-use crate::{Error, Order, Result};
+use crate::{Error, Order, PointLocation, Result};
 
 /// Which boolean.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -197,6 +197,62 @@ fn operation(op: BooleanOp) -> BooleanOperation {
         BooleanOp::Subtract => BooleanOperation::Difference,
         BooleanOp::Intersect => BooleanOperation::Intersection,
     }
+}
+
+/// The first of `points` that shows `result` is not `a` op `b` (`None`: the result is empty), where the
+/// boundary of one of the two goes through the other's material or its void, clear of its boundary.
+/// The result's boundary, its material or its void is known there from the two alone. A point that
+/// does not lie so, or that the kernel cannot place, shows nothing.
+///
+/// # Errors
+/// Those of [`Body::locate_points`].
+pub fn refuting_point(
+    a: &Body,
+    b: &Body,
+    op: BooleanOp,
+    result: Option<&Body>,
+    points: &[[f64; 3]],
+) -> Result<Option<[f64; 3]>> {
+    if points.is_empty() {
+        return Ok(None);
+    }
+    let (in_a, in_b) = (a.locate_points(points)?, b.locate_points(points)?);
+    let in_result = result.map(|r| r.locate_points(points)).transpose()?;
+    for (i, point) in points.iter().enumerate() {
+        let (Some(Ok(of_a)), Some(Ok(of_b))) = (in_a.get(i), in_b.get(i)) else {
+            continue;
+        };
+        let (on_a, material) = match (of_a, of_b) {
+            (PointLocation::OnBoundary, PointLocation::Inside) => (true, true),
+            (PointLocation::OnBoundary, PointLocation::Outside) => (true, false),
+            (PointLocation::Inside, PointLocation::OnBoundary) => (false, true),
+            (PointLocation::Outside, PointLocation::OnBoundary) => (false, false),
+            _ => continue,
+        };
+        // the boundary of one is the result's where the other leaves it, and else the result
+        // is material (a union) or void there
+        let kept = match op {
+            BooleanOp::Union => !material,
+            BooleanOp::Intersect => material,
+            BooleanOp::Subtract => on_a != material,
+        };
+        let known = match (kept, op) {
+            (true, _) => PointLocation::OnBoundary,
+            (false, BooleanOp::Union) => PointLocation::Inside,
+            (false, _) => PointLocation::Outside,
+        };
+        let found = match &in_result {
+            None => &PointLocation::Outside,
+            Some(located) => match located.get(i) {
+                Some(Ok(PointLocation::Unsure { .. }) | Err(_)) | None => continue,
+                Some(Ok(found)) => found,
+            },
+        };
+        if *found != known {
+            return Ok(Some(*point));
+        }
+    }
+    Ok(None)
 }
 
 fn result(d: Done, empty: Result<Option<Body>>) -> Result<Option<Body>> {

@@ -292,6 +292,12 @@ impl Brep {
         r
     }
 
+    /// The first of `points` that shows `result` is not `self` and `other` combined by `op` (`None`:
+    /// the result is empty), as [`solidcore_ops::boolean::refuting_point`] finds it.
+    pub fn refuting_point(&self, other: &Brep, op: BooleanOp, result: Option<&Brep>, points: &[[f64; 3]]) -> Result<Option<[f64; 3]>> {
+        core::boolean::refuting_point(self.core(), other.core(), op, result.map(Brep::core), points)
+    }
+
     /// [`Brep::boolean_tagged`] of operands each either read (`Ok`) or handed over by the caller,
     /// who never reads it again (`Err`): a handed-over operand is tagged itself rather than a copy
     /// of it, so the boolean skips that copy, and its result is the one [`Brep::boolean_tagged`]

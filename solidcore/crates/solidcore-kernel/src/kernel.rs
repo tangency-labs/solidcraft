@@ -37,7 +37,7 @@
 
 use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::error::SolidError;
 use crate::geom::context::Context;
@@ -188,6 +188,18 @@ pub struct ContactReadings {
 pub struct AddedCrossings {
     left_out: bool,
     added: Arc<AtomicBool>,
+    dips: Arc<Mutex<Vec<Dip>>>,
+}
+
+/// A place where a curve of one body that goes through a plane of the other, by a crossing that was
+/// added, is farthest from that plane between two crossings: the pieces of the bodies there are to
+/// lie on the side it is on ([`AddedCrossings::dips`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Dip {
+    /// The point of the curve.
+    pub at: [f64; 3],
+    /// How many times the tolerance of the solve it is away from the plane.
+    pub tolerances: f64,
 }
 
 impl AddedCrossings {
@@ -218,6 +230,24 @@ impl AddedCrossings {
     #[must_use]
     pub fn any(&self) -> bool {
         self.added.load(Ordering::Relaxed)
+    }
+
+    /// Notes where the curves a crossing was added to are farthest from the plane.
+    pub(crate) fn note_dips(&self, dips: &[Dip]) {
+        self.dips
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend_from_slice(dips);
+    }
+
+    /// Where the curves a crossing was added to are farthest from the plane, between each two of
+    /// their crossings.
+    #[must_use]
+    pub fn dips(&self) -> Vec<Dip> {
+        self.dips
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -254,11 +284,6 @@ impl ContactReadings {
     /// Whether a plane's crossings that a curve's solve left out are added ([`AddedCrossings`]).
     pub(crate) const fn adds_crossings(&self) -> bool {
         !self.crossings.left_out
-    }
-
-    /// Notes that such a crossing was added.
-    pub(crate) fn note_crossing(&self) {
-        self.crossings.note();
     }
 
     /// Readings with the ends at nodes drawn by `node_ends`, with none given yet.

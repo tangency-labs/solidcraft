@@ -13,7 +13,7 @@ use crate::curve::curve::Curve;
 use crate::error::Result;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::revolve_plane::bernstein_roots;
-use crate::kernel::Kernel;
+use crate::kernel::{Dip, Kernel};
 use crate::math::{Point3, Vec3};
 use crate::nurbs::crv_basic::Curve as NlCurve;
 
@@ -106,6 +106,8 @@ struct Excursion {
     between: [f64; 2],
     /// The height farthest from the plane, above 0 on the side its normal points to.
     far: f64,
+    /// The point of the curve at that height.
+    at: Point3,
 }
 
 /// Where `curve`, whose control points are `nurb`'s, goes through the plane through `origin`
@@ -125,6 +127,9 @@ struct Excursion {
 /// stretch, so their pieces lie on both sides of each other there; that is refused while the split
 /// is not made anywhere, and with the other crossings made it could pass for a sound body.
 ///
+/// With them, where the curve is farthest from the plane between each two of its crossings, for the
+/// body made to be held against.
+///
 /// # Errors
 ///
 /// Those of the curve's evaluation.
@@ -138,12 +143,13 @@ pub(super) fn crossings_left_out(
     tolerance: f64,
     on_face: impl Fn(Point3) -> bool,
     known: impl Fn(&Crossing) -> bool,
-) -> Result<Vec<Crossing>> {
+) -> Result<(Vec<Crossing>, Vec<Dip>)> {
+    let none = (Vec::new(), Vec::new());
     let Ok(normal) = normal.unitize() else {
-        return Ok(Vec::new());
+        return Ok(none);
     };
     let Some(at) = meetings(nurb, interval, origin, normal) else {
-        return Ok(Vec::new());
+        return Ok(none);
     };
     // nothing to look at where the solve has an answer at every place
     let place = |t: f64, before: Option<f64>, after: Option<f64>| Crossing {
@@ -155,7 +161,7 @@ pub(super) fn crossings_left_out(
         let before = i.checked_sub(1).and_then(|i| at.get(i).copied());
         known(&place(t, before, at.get(i + 1).copied()))
     }) {
-        return Ok(Vec::new());
+        return Ok(none);
     }
     let mut ends = vec![interval.min()];
     ends.extend(at);
@@ -164,18 +170,20 @@ pub(super) fn crossings_left_out(
     for pair in ends.windows(2) {
         let &[a, b] = pair else { continue };
         // the height farthest from the plane between the two
-        let mut far = 0.0_f64;
+        let (mut far, mut farthest) = (0.0_f64, origin);
         for i in 1..SAMPLES {
             let s = f64::from(i) / f64::from(SAMPLES);
-            let h = normal.dot(curve.evaluate_point(k, a + (b - a) * s)? - origin);
+            let p = curve.evaluate_point(k, a + (b - a) * s)?;
+            let h = normal.dot(p - origin);
             if h.abs() > far.abs() {
-                far = h;
+                (far, farthest) = (h, p);
             }
         }
         if far.abs() > 4.0 * tolerance {
             excursions.push(Excursion {
                 between: [a, b],
                 far,
+                at: farthest,
             });
         }
     }
@@ -191,7 +199,7 @@ pub(super) fn crossings_left_out(
             // (a crossing at a knot is a root of both its spans, a rounding apart)
             if p.distance(q) > tolerance {
                 if on_face(p) || on_face(q) {
-                    return Ok(Vec::new());
+                    return Ok(none);
                 }
                 continue;
             }
@@ -202,13 +210,20 @@ pub(super) fn crossings_left_out(
         }
         if before.far.abs().max(after.far.abs()) <= 100.0 * tolerance {
             if on_face(curve.evaluate_point(k, from)?) {
-                return Ok(Vec::new());
+                return Ok(none);
             }
             continue;
         }
         left_out.push(crossing);
     }
-    Ok(left_out)
+    let dips = excursions
+        .iter()
+        .map(|e| Dip {
+            at: [e.at.x, e.at.y, e.at.z],
+            tolerances: e.far.abs() / tolerance,
+        })
+        .collect();
+    Ok((left_out, dips))
 }
 
 #[cfg(test)]
@@ -243,6 +258,7 @@ mod tests {
             |_| false,
         )
         .expect("crossings")
+        .0
         .iter()
         .map(|c| c.t)
         .collect()

@@ -165,3 +165,59 @@ fn an_overlap_refused_both_ways_gives_the_refusal_there_was_before() {
         Err(why) => assert!(why.contains("SMLib's check refuses the result"), "{why}"),
     }
 }
+
+/// The plate of `points` (a side of `degree` with simple knots, 3 high, `thick` thick) as commands.
+fn plate_with_side(points: &[[f64; 2]], degree: usize, thick: f64) -> Vec<(&'static str, Value)> {
+    let spans = points.len() - degree;
+    let knots: Vec<f64> = vec![0.0; degree].into_iter().chain((0..=spans).map(|k| k as f64)).chain(vec![spans as f64; degree]).collect();
+    let (first, last) = (points[0], points[points.len() - 1]);
+    vec![
+        ("sketch.create", json!({"plane": "XY", "name": "S"})),
+        ("sketch.spline.control_knots", json!({"points": points, "degree": degree, "knots": knots})),
+        ("sketch.line", json!({"points": [first, [0, 3], [last[0], 3], last]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "S", "distance": thick, "operation": "new", "body_name": "Plate"})),
+    ]
+}
+
+/// #36862: a side that starts 0.006 below a box's top, rises 0.0002 above it, dips 0.044 through it and
+/// then runs flush. With its crossings split, the piece with the second dip and the flush run was taken
+/// for flush all along: the overlap was 0.075346 mm³ and the cut 360.629870. Each is the integral,
+/// 0.706145 and 359.999072 mm³, or refused.
+#[test]
+fn a_second_dip_before_a_flush_run_is_not_lost() {
+    let mut points: Vec<[f64; 2]> = (0..16).map(|x| [f64::from(x), 0.0]).collect();
+    points[0][1] = -0.006041811619078899;
+    points[1][1] = -0.006041811619078899;
+    points[5][1] = 0.0028596693534500106;
+    points[6][1] = -0.08139031766507335;
+    for (operation, exact) in [("intersect", 0.706145), ("cut", 359.999072)] {
+        let mut commands = plate_with_side(&points, 5, 8.0);
+        commands.push(("solid.box", json!({"corner": [-1, -5, -1], "length": 17, "width": 5, "height": 10, "operation": "new", "body_name": "Box"})));
+        commands.push(("solid.combine", json!({"target": "Plate", "tools": ["Box"], "operation": operation})));
+        match combined(&commands) {
+            Ok(volume) => assert!((volume - exact).abs() < 2e-4, "{operation}: {volume}"),
+            Err(why) => assert!(why.contains("SMLib boolean"), "{operation}: {why}"),
+        }
+    }
+}
+
+/// #36862: a plate whose side starts flush with a plane, rises off it, dips through it by 0.23 and runs
+/// flush again, split by that plane. It gave the piece cut off, 0.798992 mm³, and the whole plate,
+/// 84.785045 mm³. The pieces add up to the plate, or the split is refused.
+#[test]
+fn a_split_along_a_flush_side_that_dips_gives_no_material_twice() {
+    let mut points: Vec<[f64; 2]> = (0..15).map(|x| [f64::from(x), 0.0]).collect();
+    points[3][1] = 0.1;
+    points[4][1] = -0.5;
+    let mut s = Session::default();
+    for (id, params) in plate_with_side(&points, 5, 2.0) {
+        run(&mut s, id, params);
+    }
+    let split = json!({"body": "Plate", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}});
+    if s.execute("solid.split_body", &split).is_ok() {
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let pieces: Vec<f64> = m["bodies"].as_array().unwrap().iter().map(|b| b["volume_mm3"].as_f64().unwrap()).collect();
+        assert!((pieces.iter().sum::<f64>() - 84.785045).abs() < 1e-4, "{pieces:?}");
+    }
+}
