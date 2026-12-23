@@ -2737,6 +2737,14 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(field) = unknown_field(set, Some(&before), Some(&after), &v, &mut Vec::new(), 0) {
         return Err(bad(cmd, unknown_field_message(&field, &before, &f.kind)));
     }
+    // A value the edit gives is checked as one given to the feature's own command (#37974). One the
+    // feature was saved with stays as it is, so its other values can still be edited.
+    let saved = f.kind.inputs();
+    for (label, value, _) in nf.kind.inputs() {
+        if !saved.iter().any(|(_, old, _)| *old == value) {
+            super::features::typed(&value).map_err(|why| bad(cmd, format!("{label}: {why}")))?;
+        }
+    }
     super::features::normalize_pattern_exclusions(
         s,
         &mut nf.kind,

@@ -1771,6 +1771,14 @@ pub(super) fn typed_rule_units<'a>(
     now: &str,
 ) -> std::result::Result<(String, Vec<(&'static str, String)>), String> {
     use solidcraft_doc::expr::{self, Kind, Value as Quantity};
+    let typed = |k: &str| {
+        self::expr(p, k).is_some_and(|given| before.iter().find(|(name, _)| *name == k).is_none_or(|(_, was)| was.trim() != given.as_str().trim()))
+    };
+    let fields: Vec<_> = fields.into_iter().collect();
+    // A typed value is checked as one typed anywhere else (#37974); one the rule had stays.
+    if let Some((k, why)) = fields.iter().filter(|(k, ..)| typed(k)).find_map(|(k, e, _)| Some((k, expr::thousands_separator(e)?))) {
+        return Err(format!("{k}: {why}"));
+    }
     let design = s.doc.rule_units();
     if now == design {
         return Ok((design, Vec::new()));
@@ -1782,9 +1790,6 @@ pub(super) fn typed_rule_units<'a>(
         } else {
             vals.get(n).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter `{n}`")))
         }
-    };
-    let typed = |k: &str| {
-        self::expr(p, k).is_some_and(|given| before.iter().find(|(name, _)| *name == k).is_none_or(|(_, was)| was.trim() != given.as_str().trim()))
     };
     let (mut kept, mut retyped) = (Vec::new(), false);
     for (k, e, kind) in fields {

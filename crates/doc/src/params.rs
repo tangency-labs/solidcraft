@@ -17,6 +17,9 @@ use crate::sheet::rule_references;
 use crate::walk::Walk;
 use crate::{DocError, Document, FeatureKind, MAX_PARAMS, Result};
 
+/// Most rows a refused import names one by one.
+const MOST_ROWS_NAMED: usize = 10;
+
 /// Whether an expression of a feature is one of its inputs, which become model parameters named
 /// in walk order (`dN`), or a coordinate of a primitive's placement point, which gets no name and
 /// keeps bare numbers in mm whatever the design's units.
@@ -1142,6 +1145,21 @@ impl Document {
             previous_row[index] = row_by_name.insert(name, index);
             let was_text = previous_row[index].map_or(self.text_param(name).is_some(), |previous| text_rows[previous]);
             text_rows[index] = unit.as_deref().map_or(was_text, crate::text_params::is_text_unit);
+        }
+        // A table is typed too: `2 500 mm` in it would come in as 1000 mm. Nothing is guessed, and
+        // every such row is named, so that the file can be put right in one go.
+        let mut separated = rows
+            .iter()
+            .zip(&text_rows)
+            .filter(|(_, is_text)| !**is_text)
+            .filter_map(|((name, expression, ..), _)| expr::thousands_separator(expression).map(|why| format!("`{name}`: {why}")));
+        let named: Vec<String> = separated.by_ref().take(MOST_ROWS_NAMED).collect();
+        if !named.is_empty() {
+            let more = match separated.count() {
+                0 => String::new(),
+                n => format!("; and {n} more"),
+            };
+            return Err(DocError::Expr(format!("{}{more}. Nothing was imported", named.join("; "))));
         }
         let graph: Vec<_> =
             rows.iter().zip(&text_rows).map(|((name, expression, ..), is_text)| (name.as_str(), expression.as_str(), *is_text)).collect();

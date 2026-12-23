@@ -3085,3 +3085,88 @@ fn a_group_that_reopening_would_drop_is_refused() {
     assert!(error.contains("too many items"), "{error}");
     assert_eq!(s.doc.user_parameter_groups.groups().len(), 2);
 }
+
+/// #37974: a table typed with thousands separators is refused, naming each such row with both
+/// readings, and changes nothing: `2 500 mm` came in as 1000 mm. A non-breaking, thin or narrow
+/// space, as spreadsheets write them, is one too. Written without the space, the same table is read.
+#[test]
+fn an_imported_table_with_thousands_separators_is_refused_naming_its_rows() {
+    for space in [" ", "\u{a0}", "\u{2009}", "\u{202f}"] {
+        let csv = format!("name,unit,expression\nq,mm,1{space}000 mm\nok,mm,5 mm\nr,mm,2{space}500 mm\ns,mm,\"1,000.5 mm\"\n");
+        let rows = json!([{"name": "q", "expression": format!("1{space}000 mm")}, {"name": "r", "expression": format!("2{space}500")}]);
+        for text in [csv, rows.to_string()] {
+            let mut s = Session::default();
+            run(&mut s, "parameters.add", json!({"name": "r", "expression": "7 mm"}));
+            let why = err(&mut s, "parameters.import", json!({"text": text}));
+            assert!(why.contains("`q`: `1") && why.contains("for 1000 write") && why.contains("`r`: `2") && why.contains("for 2500 write"), "{why}");
+            assert!(why.contains("Nothing was imported") && !why.contains("`ok`"), "{why}");
+            assert_eq!(s.doc.params.iter().map(|p| (p.name.as_str(), p.expr.as_str())).collect::<Vec<_>>(), [("r", "7 mm")]);
+        }
+    }
+    let mut s = Session::default();
+    let why = err(&mut s, "parameters.import", json!({"text": "name,unit,expression\ns,mm,\"1,000.5 mm\"\n"}));
+    assert!(why.contains("`s`: bad number `1,000.5`"), "{why}");
+    // Words, products and mixed numbers are no such numbers.
+    run(&mut s, "parameters.import", json!({"text": "name,unit,expression\nr,mm,2500 mm\np,mm,2 * 500 mm\nmixed,in,2 1/8 in\nt,text,2 500 mm\n"}));
+    let value = |name: &str| s.doc.eval(name, solidcraft_doc::expr::Kind::Length).unwrap();
+    assert!((value("r") - 2500.0).abs() < 1e-9 && (value("p") - 1000.0).abs() < 1e-9 && (value("mixed") - 53.975).abs() < 1e-9);
+    assert_eq!(s.doc.text_param("t").unwrap().text, "2 500 mm");
+}
+
+/// A refused table names ten of its rows and counts the rest.
+#[test]
+fn a_long_refused_table_names_its_first_rows() {
+    let rows: String = (1..=13).map(|i| format!("p{i},mm,{i} 500 mm\n")).collect();
+    let why = err(&mut Session::default(), "parameters.import", json!({"text": format!("name,unit,expression\n{rows}")}));
+    assert!(why.contains("`p10`: ") && !why.contains("`p11`: ") && why.contains("; and 3 more. Nothing was imported"), "{why}");
+}
+
+/// #37974: sizes the commands work out themselves are checked like any other typed value. Each is
+/// refused for its number, before anything else about it is looked at.
+#[test]
+fn sizes_of_frames_welds_and_press_pull_with_thousands_separators_are_refused() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "xy", "name": "Frame"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [3000, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    let cases = [
+        ("frame.member", json!({"sketch": "Frame", "profile": {"kind": "rect_tube", "width": "1 000 mm", "height": 40, "wall": 3}})),
+        ("weld.create", json!({"weld_type": "fillet", "size": {"a": "2 500 mm"}, "picks": {}})),
+        ("solid.press_pull", json!({"face": [5, 5, 10], "distance": "2 500 mm"})),
+    ];
+    let before = s.doc.features.len();
+    for (cmd, params) in cases {
+        let why = err(&mut s, cmd, params.clone());
+        assert!(why.contains("write the digits without a space"), "{cmd} {params}: {why}");
+    }
+    assert_eq!(s.doc.features.len(), before);
+}
+
+/// #37974: so are the coordinates of a sketch's points, a sketch plane's offset, a text's height
+/// and position, and a value given to a feature that is already there, which came in as 1000.
+#[test]
+fn a_thousands_separator_is_refused_in_sketch_points_planes_texts_and_feature_edits() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Block"}));
+    let refused = |s: &mut Session, cmd: &str, params: Value| {
+        let why = err(s, cmd, params.clone());
+        assert!(why.contains("write the digits without a space"), "{cmd} {params}: {why}");
+    };
+    refused(&mut s, "sketch.create", json!({"plane": "xy", "offset": "2 500 mm"}));
+    refused(&mut s, "timeline.edit", json!({"feature": "Block", "set": {"length": "2 500"}}));
+    run(&mut s, "sketch.create", json!({"plane": "xy"}));
+    refused(&mut s, "sketch.line", json!({"points": [[0, 0], ["2\u{a0}500 mm", 0]]}));
+    refused(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, "2\u{2009}500"]}));
+    refused(&mut s, "sketch.text", json!({"text": "A", "at": [0, 0], "height": "2 500"}));
+    refused(&mut s, "sketch.text", json!({"text": "A", "at": ["2 500 mm", 0], "height": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    refused(&mut s, "sheet.manage_rules", json!({"name": "Steel", "thickness": "2 500 mm"}));
+    refused(&mut s, "sheet.manage_rules", json!({"name": "Steel", "bend_radius": "2 500 mm"}));
+    // A feature saved with such a value keeps it, and its other values can be edited.
+    let solidcraft_doc::FeatureKind::Box { length, .. } = &mut s.doc_mut().features[0].kind else { panic!("not a box") };
+    *length = "2 500 mm".into();
+    run(&mut s, "timeline.edit", json!({"feature": "Block", "set": {"height": 12}}));
+    let solidcraft_doc::FeatureKind::Box { length, height, .. } = &s.doc.features[0].kind else { panic!("not a box") };
+    assert!(&**length == "2 500 mm" && height.starts_with("12"), "{length} {height}");
+}
