@@ -572,6 +572,7 @@ root of a scalar or a small system along the trace, solved where it is well cond
 | a face that cannot hold the ball | fold or room | refused, naming the size that fits (§3.3, §3.5) |
 | the point where its two contacts merge, on the faces' continuations past the edge's ends | closed up | the trace ends there: the continuations only carry the blend to the faces that end it, and past that point there is no blend (the faces are tangent to each other there, and the offsets' intersection branches; `FilletIntersector::closed_up`). Within the edge it is the fading end of §3.1 |
 | another blend's rail on a face both roll on, where their bands only meet | touch | where the rails' intersection proves a point: a vertex on each rail there, placed before the faces are made, so the face between them keeps one loop through the touch ([validity-and-tolerances.md](validity-and-tolerances.md) §4; `fillet_executive/session/touching_rails.rs`). A contact the intersection keeps as a range is not split yet, and bands overlapping by close to the tolerance can still fail where the rails are imprinted on the face (a R6 rail against a straight one, tolerance 4e-5: an overlap of 1e-5 builds, one of 3e-5 can fail) |
+| an edge its face already has, all along it and nearer than the two tolerances together (a hole's rim, or an earlier blend's rail) | beside an edge | one place or two by the coincidence rule ([booleans.md](booleans.md) §5): within the larger tolerance the rail meets the edge's vertices as it passes them and the narrow face between closes up; past it the rail does not run along the edge and the face is kept (`curve_class/refused_vertex_run.rs`). An edge looser than the rail, or one the rail starts at a vertex of, is read by the sum of the two tolerances |
 
 ### 3.1 The tangent end
 
@@ -948,8 +949,11 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   last thousandth down to the corner's tolerance. That search assumes
   a spring curve on its face stays on it at every smaller setback; this too is checked on
   cases, not proved. The size it names is always one the check itself found clear, so a
-  failure of the assumption can only make it smaller than need be. No uncertified fill is ever
-  returned.
+  failure of the assumption can only make it smaller than need be. Where the growth
+  certifies no setback, or only one that does not fit on its edges, or no setback keeps the
+  springs on, the refusal carries the corner's vertex and the test that failed, and names no
+  size (`BlendRefusal::SetbackUncertified`); where a far corner's cut of a rail held the
+  growth, it names that reach instead (`BlendRefusal::SetbackUncertifiedWithinRails`). No uncertified fill is ever returned.
 
   **Mixed convexity** (convex and concave edges at one vertex, every edge rounded with the
   curvature section between planes): the same 2n-sided hole and the same order-2 fill, with a

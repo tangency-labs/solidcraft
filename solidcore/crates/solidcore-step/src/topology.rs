@@ -409,6 +409,11 @@ const FEATURE_MARGIN: f64 = 0.25;
 /// there, each of its two sides lies within the other's tolerance tube from end to end.
 fn feature_tolerance(brep: &Brep, stated: f64) -> Option<f64> {
     let (smallest, _) = smallest_feature(brep);
+    resolving_tolerance(smallest, stated)
+}
+
+/// The tolerance that resolves a feature `smallest` mm across, when `stated` does not.
+fn resolving_tolerance(smallest: f64, stated: f64) -> Option<f64> {
     // An edge of twice the stated tolerance or longer keeps its vertices' balls apart, and a strip
     // that wide at its widest keeps its sides' tubes apart there; the slack keeps a feature of
     // exactly twice it there when its size rounds just below.
@@ -417,6 +422,32 @@ fn feature_tolerance(brep: &Brep, stated: f64) -> Option<f64> {
     }
     let fine = (FEATURE_MARGIN * smallest).max(MIN_TOLERANCE);
     (fine < stated).then_some(fine)
+}
+
+/// What a refusal of a face whose loop has no area in its own parameters says
+/// (`solidcore_ops::record_check::Problem::Empty`).
+const NO_AREA: &str = "loop encloses no (u, v) area";
+
+/// The most finer reads of a solid refused for a face of no area, each at the tolerance of the
+/// face the refusal before names; a refusal names one face, so a smaller one shows only then.
+const MAX_FINER_FACE_READS: usize = 4;
+
+/// The shortest distance between the two vertices of an edge of the file's face `face`, in mm;
+/// `None` when no edge has two vertices apart.
+fn shortest_face_edge(ex: &Exchange, reader: &Reader<'_>, face: u64) -> Option<f64> {
+    let point = |vertex: &Param| {
+        let vertex = ex.get(vertex.as_ref_id()?)?;
+        reader.point(vertex.params().get(1)?.as_ref_id()?).ok()
+    };
+    face_edge_loops(ex, ex.get(face)?)
+        .into_iter()
+        .flatten()
+        .filter_map(|edge| {
+            let edge = ex.get(edge).filter(|e| e.name() == "EDGE_CURVE")?;
+            let d = v3(point(edge.params().get(1)?)?).dist(v3(point(edge.params().get(2)?)?));
+            (d > 0.0).then_some(d)
+        })
+        .min_by(f64::total_cmp)
 }
 
 /// A solid's smallest feature, and what it is for its notes: its shortest edge
@@ -559,7 +590,51 @@ fn read_with<'a>(
 ) -> R<Solid> {
     let stated = tolerance(&context);
     let before = *budget;
-    let first = read_at(ex, reader, item, stated, stated, budget, trims, left_out, sheets, edge_partners)?;
+    let first = match read_at(ex, reader, item, stated, stated, budget, trims, left_out, sheets, edge_partners) {
+        Ok(solid) => solid,
+        Err(why) => {
+            // The stated read makes no record to measure the part's features on, so the face it
+            // refuses is measured in the file.
+            let after = *budget;
+            let mut refusal = why.clone();
+            let mut tried = stated;
+            for _ in 0..MAX_FINER_FACE_READS {
+                if solidcore_ops::cancel::is_cancelled() || !refusal.contains(NO_AREA) {
+                    break;
+                }
+                let Some(size) = named_face(&refusal).and_then(|face| shortest_face_edge(ex, reader, face)) else { break };
+                let Some(fine) = resolving_tolerance(size, stated).filter(|fine| *fine < tried) else { break };
+                *budget = before;
+                match read_at(ex, reader, item, fine, stated, budget, trims, left_out, sheets, edge_partners) {
+                    Ok(mut solid) => {
+                        let mut read = fine;
+                        // Its other features set the tolerance as they do after any read.
+                        if let Some(finer) = feature_tolerance(&solid.brep, fine) {
+                            let (smallest, _) = smallest_feature(&solid.brep);
+                            let spent = *budget;
+                            *budget = before;
+                            match read_at(ex, reader, item, finer, stated, budget, trims, left_out, sheets, edge_partners) {
+                                Ok(again) if fine_read_holds(&again.brep, smallest) => (solid, read) = (again, finer),
+                                Err(why) if solidcore_ops::cancel::is_cancelled() => return Err(why),
+                                _ => *budget = spent,
+                            }
+                        }
+                        solid.notes.push(format!(
+                            "the file states a tolerance of {stated} mm, but at it a face with edges as short as {size:.3e} mm encloses no area: read at {read:.3e} mm"
+                        ));
+                        return Ok(solid);
+                    }
+                    Err(next) => refusal = next,
+                }
+                tried = fine;
+            }
+            *budget = after;
+            if solidcore_ops::cancel::is_cancelled() {
+                return Err("STEP import cancelled".into());
+            }
+            return Err(why);
+        }
+    };
     let Some(fine) = feature_tolerance(&first.brep, stated) else { return Ok(first) };
     let (smallest, what) = smallest_feature(&first.brep);
     // If an edge's true 3D curve already lies off one of its adjacent faces' surfaces by at least
@@ -604,6 +679,36 @@ fn read_with<'a>(
             Ok(solid)
         }
     }
+}
+
+/// The notes with the faces left out for one reason named together: a part with many narrow
+/// faces says so once, not once for each, so the import's other warnings stay in sight.
+fn one_note_per_reason(notes: Vec<String>) -> Vec<String> {
+    /// Faces named by their number; the rest are counted.
+    const NAMED: usize = 10;
+    let mut out: Vec<(Option<String>, Vec<String>)> = Vec::new();
+    for note in notes {
+        let face = note.strip_prefix("face #").and_then(|rest| rest.split_once(" not imported: ")).map(|(id, why)| (id.to_owned(), why.to_owned()));
+        let Some((id, why)) = face else {
+            out.push((None, vec![note]));
+            continue;
+        };
+        match out.iter_mut().find(|(reason, _)| reason.as_deref() == Some(why.as_str())) {
+            Some((_, ids)) => ids.push(id),
+            None => out.push((Some(why), vec![id])),
+        }
+    }
+    out.into_iter()
+        .map(|(why, ids)| match why {
+            None => ids.concat(),
+            Some(why) if ids.len() == 1 => format!("face #{} not imported: {why}", ids.concat()),
+            Some(why) => {
+                let named = ids.iter().take(NAMED).map(|id| format!("#{id}")).collect::<Vec<_>>().join(", ");
+                let more = if ids.len() > NAMED { format!(" and {} more", ids.len() - NAMED) } else { String::new() };
+                format!("{} faces not imported: {why} (faces {named}{more})", ids.len())
+            }
+        })
+        .collect()
 }
 
 fn read_at<'a>(
@@ -658,6 +763,7 @@ fn read_at<'a>(
                     solid.notes.push(format!("{prefix} {reason}"));
                 }
             }
+            solid.notes = one_note_per_reason(std::mem::take(&mut solid.notes));
             solid
         },
     );
