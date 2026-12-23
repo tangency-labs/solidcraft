@@ -813,7 +813,7 @@ fn a_coil_of_a_spline_section_lying_along_a_rod_is_joined_and_cut() {
             let want = match op {
                 BooleanOp::Subtract => rod - held,
                 BooleanOp::Intersect => held,
-                _ => rod + held,
+                BooleanOp::Union => rod + held,
             };
             let body = solidcore_ops::make_cylinder([0.0, 0.0, -1.5], 11.0, 8.0).unwrap();
             let got = boolean(body, coil, op).unwrap().unwrap();
