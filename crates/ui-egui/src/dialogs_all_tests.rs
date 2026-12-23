@@ -4278,6 +4278,10 @@ fn many_skipped_instances_leave_the_pattern_dialog_its_size() {
     assert!(rects.iter().all(|r| r.left() >= many.left() && r.right() <= many.right()), "{rects:?} in {many:?}");
     assert!(rects.iter().all(|r| (r.width() - rects[0].width()).abs() < 4.0), "none is cut short: {rects:?}");
     assert!(rects[3].top() > rects[0].top(), "they wrap: {rects:?}");
+    // In a window tall enough to show them without scrolling the dialog, one is clicked.
+    h.call("ui.resize", json!({"width": 1600, "height": 1600}));
+    h.frames(6);
+    h.settle();
     h.step(&json!({"click": {"handle": "pattern:restore:2"}})).unwrap();
     let left = crate::pattern_skip::skipped_handles(&h.app, h.app.dialog.as_ref().unwrap());
     assert_eq!((left.len(), left[0]), (59, 3));
