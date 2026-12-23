@@ -58,10 +58,6 @@ const SAMPLES: usize = 16;
 /// point allows them.
 const RUNS_ON: f64 = 8.7e-3;
 
-/// The sine of the largest angle by which the new span turns an end that another runs on from:
-/// under half of [`RUNS_ON`], so two such ends, each turned, still run on into each other.
-const KEPT_TURN: f64 = 4.3e-3;
-
 /// `r` with every error but a cancellation as `None`: this step is a cleanup of curves the
 /// trace has already made, so whatever stops it (an unported evaluation, a preparation a
 /// read-only solve asks for, any status) leaves those curves as they are, and only a stop the
@@ -336,23 +332,28 @@ fn runs_on(a: &End, b: &End, tol_3d: f64, sine: f64) -> bool {
 
 /// Whether the ends of `ends` (as traced) that run on into each other still do, and no other end
 /// into them, with the end `new` in place of its traced one: an end that another runs on from
-/// keeps its direction within [`KEPT_TURN`], and one that none does is not turned onto the line
-/// of two that do. One turned to meet an end that had none is what the new span is for.
+/// turns by at most half of what the angle between them leaves of [`RUNS_ON`], so they still do
+/// when both turn, and one that none does is not turned onto the line of two that do. One turned
+/// to meet an end that had none is what the new span is for.
 fn keeps_pairs(new: &End, ends: &[End], tol_3d: f64) -> bool {
-    let paired = |e: &End| ends.iter().any(|o| runs_on(e, o, tol_3d, RUNS_ON));
     let Some(traced) = ends.iter().find(|e| e.is(new)) else {
         return true;
     };
-    if paired(traced) {
-        return traced
-            .outward
-            .zip(new.outward)
-            .is_some_and(|(a, b)| a.dot(b) > 0.0 && a.cross(b).length() <= KEPT_TURN);
+    let partners = |e: &End| ends.iter().filter(move |o| runs_on(e, o, tol_3d, RUNS_ON));
+    if partners(traced).next().is_none() {
+        // (an end of the pair may itself turn, by half of the angle at most)
+        return !ends
+            .iter()
+            .any(|e| runs_on(new, e, tol_3d, 1.5 * RUNS_ON) && partners(e).next().is_some());
     }
-    // (an end of the pair may itself be turned)
-    !ends
-        .iter()
-        .any(|e| runs_on(new, e, tol_3d, RUNS_ON + KEPT_TURN) && paired(e))
+    let (Some(was), Some(is)) = (traced.outward, new.outward) else {
+        return false;
+    };
+    let turned = was.cross(is).length();
+    was.dot(is) > 0.0
+        && partners(traced)
+            .filter_map(|o| o.outward)
+            .all(|o| was.cross(o).length() + 2.0 * turned <= RUNS_ON)
 }
 
 /// Whether the check passes `c` (on `surface` for a UV curve); a check that cannot run for any
@@ -611,7 +612,7 @@ mod tests {
         // 0 and 1 run on into each other; 2 and 3 are alone; 4 is elsewhere, opposite to 2
         let ends = [
             end(0, 0.0, 0.0),
-            end(1, 0.0, 180.4),
+            end(1, 0.0, 180.0),
             end(2, 0.0, 60.0),
             end(3, 0.0, 265.0),
             end(4, 1.0, 240.0),
@@ -621,5 +622,10 @@ mod tests {
         assert!(!keeps(0, 0.3) && !keeps(1, 160.0) && !keeps(0, 180.0));
         assert!(!keeps(2, 0.0) && !keeps(2, 180.0) && !keeps(3, 359.7));
         assert!(keeps(2, 60.0) && keeps(2, 85.0) && keeps(3, 240.0));
+        // two that are 0.4 degrees off each other may turn by 0.05 each
+        let loose = [end(0, 0.0, 0.0), end(1, 0.0, 180.4)];
+        let keeps = |curve, degrees| keeps_pairs(&end(curve, 0.0, degrees), &loose, tol);
+        assert!(keeps(0, -0.04) && keeps(1, 180.44));
+        assert!(!keeps(0, -0.1) && !keeps(1, 180.5));
     }
 }
