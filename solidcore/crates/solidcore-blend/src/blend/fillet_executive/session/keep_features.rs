@@ -549,6 +549,54 @@ fn rolls_on(supports: &BTreeMap<FaceId, Vec<FaceId>>, sheet_face: FaceId, wall: 
         .is_some_and(|on| on.contains(&wall))
 }
 
+/// The faces of the sheet that lie over the footprints of `kept` features across an edge of the
+/// sheet: a set of faces joined by edges that are no crease, every edge that bounds the set a
+/// crease. The rest of the sheet reaches a rail, an edge of one face alone. `split` are the sheet
+/// faces a crease was split along, whose pieces' set is sought; the continued walls, still whole,
+/// are not among the sheet's faces here.
+fn over_footprints(
+    k: &Kernel,
+    sheet: &Brep,
+    split: &BTreeMap<FaceId, Vec<Curve>>,
+    kept: &[Feature],
+    tol: f64,
+) -> Result<Vec<FaceId>> {
+    let walls: BTreeSet<FaceId> = kept
+        .iter()
+        .filter(|feature| feature.boss)
+        .flat_map(|feature| feature.walls.iter().copied())
+        .collect();
+    let creases: Vec<Curve> = split.values().flatten().cloned().collect();
+    let mut seen: BTreeSet<FaceId> = BTreeSet::new();
+    let mut over = Vec::new();
+    for start in crate::topology::brep::p1::faces(sheet, None)? {
+        if walls.contains(&start) || !seen.insert(start) {
+            continue;
+        }
+        let (mut set, mut front) = (vec![start], vec![start]);
+        let (mut creased, mut open) = (false, false);
+        while let Some(f) = front.pop() {
+            for e in face::p4::edges(sheet, f, None, false, None)? {
+                if edge_along(k, sheet, e, &creases, tol)? {
+                    creased = true;
+                    continue;
+                }
+                open |= eu1::edge_is_lamina(sheet, e)?;
+                for other in edge::faces(sheet, e, None)? {
+                    if !walls.contains(&other) && seen.insert(other) {
+                        set.push(other);
+                        front.push(other);
+                    }
+                }
+            }
+        }
+        if creased && !open {
+            over.extend(set);
+        }
+    }
+    Ok(over)
+}
+
 /// The edit-notification reference of a new edge's curve in `b`.
 fn curve_ref_of(serial: Option<u64>) -> impl Fn(EdgeId, i64) -> ObjectRef {
     move |e: EdgeId, kind: i64| ObjectRef {
@@ -1268,6 +1316,13 @@ impl FilletSession<'_> {
                 if over {
                     delete(k, sheet, piece)?;
                 }
+            }
+        }
+        // in a fill, the pieces over a footprint that lies across an edge of the sheet (a ring's
+        // seam, the mitre where two chamfers meet) are bounded by that edge too
+        if kept.iter().any(|feature| filled.contains(&feature.support)) {
+            for piece in over_footprints(k, sheet, &sheet_creases, &kept, on_tol)? {
+                delete(k, sheet, piece)?;
             }
         }
         // a boss's continued walls split along their creases, each keeping its piece up to the
