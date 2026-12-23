@@ -167,14 +167,31 @@ pub enum NodeEnds {
     Paired,
 }
 
-/// The [`ContactReading`] and [`NodeEnds`] an operation's intersections use, and what was in
-/// doubt: which readings [`ContactReading::Measured`] gave, and whether [`NodeEnds::Straight`]
-/// drew an end that [`NodeEnds::Paired`] leaves as traced. A clone notes into the same record, so
+/// How an intersection draws two corners of a curve with a span too short to be a curve between
+/// them, where it crosses two knot lines of a surface a hair apart (not upstream,
+/// tangency-labs/solidcraft#37162). With another corner of the curve close by, one corner in place
+/// of the two can leave its trim a turn the check refuses, where a curve that keeps both is divided
+/// at the short span and passes (tangency-labs/solidcraft#38065): a boolean may build from one
+/// drawing and not from the other.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CloseCorners {
+    /// As one corner, where that is no kink.
+    #[default]
+    Merged,
+    /// As the two they are.
+    Apart,
+}
+
+/// The [`ContactReading`], [`NodeEnds`] and [`CloseCorners`] an operation's intersections use, and
+/// what was in doubt: which readings [`ContactReading::Measured`] gave, whether
+/// [`NodeEnds::Straight`] drew an end that [`NodeEnds::Paired`] leaves as traced, and whether
+/// [`CloseCorners::Merged`] made one corner of two. A clone notes into the same record, so
 /// what an operation's worker threads read is known to the caller that made it.
 #[derive(Clone, Debug, Default)]
 pub struct ContactReadings {
     reading: ContactReading,
     node_ends: NodeEnds,
+    close_corners: CloseCorners,
     given: Arc<AtomicU8>,
 }
 
@@ -183,6 +200,7 @@ impl ContactReadings {
     const TOUCHING: u8 = 2;
     const EXACT: u8 = 4;
     const PAIR_TURNED: u8 = 8;
+    const CORNERS_MERGED: u8 = 16;
 
     /// Readings by `reading`, with none given yet.
     #[must_use]
@@ -211,6 +229,30 @@ impl ContactReadings {
     /// Notes that an end was drawn straight that [`NodeEnds::Paired`] leaves as traced.
     pub(crate) fn note_pair_turned(&self) {
         self.given.fetch_or(Self::PAIR_TURNED, Ordering::Relaxed);
+    }
+
+    /// Readings by the same [`ContactReading`] and [`NodeEnds`] with close corners kept apart
+    /// ([`CloseCorners::Apart`]), with none given yet: `None` where these merged none, so that
+    /// would change nothing.
+    #[must_use]
+    pub fn with_corners_apart(&self) -> Option<Self> {
+        let merged = self.given.load(Ordering::Relaxed) & Self::CORNERS_MERGED != 0;
+        merged.then(|| Self {
+            reading: self.reading,
+            node_ends: self.node_ends,
+            close_corners: CloseCorners::Apart,
+            ..Self::default()
+        })
+    }
+
+    /// How two corners with too short a span between them are drawn.
+    pub(crate) const fn close_corners(&self) -> CloseCorners {
+        self.close_corners
+    }
+
+    /// Notes that two corners were made one ([`CloseCorners::Merged`]).
+    pub(crate) fn note_corners_merged(&self) {
+        self.given.fetch_or(Self::CORNERS_MERGED, Ordering::Relaxed);
     }
 
     /// How contacts are read.

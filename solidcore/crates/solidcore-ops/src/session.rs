@@ -244,11 +244,13 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
 /// way. A coil's wall that only touches a cylinder is first given the exact helix they meet along
 /// ([`ContactReading::Exact`], tangency-labs/solidcraft#36481); where that answer does not stand,
 /// the operation runs again as if that had not been given, and what it answers then is settled as
-/// above. The first answer that stands is returned, and the first of all (not the exact helix's)
+/// above. Last, where a curve's two corners a hair apart were made one, it runs with the two kept
+/// ([`solidcore::kernel::CloseCorners`], tangency-labs/solidcraft#38065).
+/// The first answer that stands is returned, and the first of all (not the exact helix's)
 /// where none does, with its failure's words and code for [`take_failure_detail`] and
 /// [`take_failure_code`].
 ///
-/// `stands` is asked of an answer only where a contact was in doubt. It is to be `true` for
+/// `stands` is asked of an answer only where a contact or a corner was in doubt. It is to be `true` for
 /// stopped work, which is then passed on and not tried again.
 pub fn settling_contacts<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
     let mut readings = ContactReadings::by(ContactReading::Exact);
@@ -262,7 +264,11 @@ pub fn settling_contacts<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) 
         readings = ContactReadings::default();
         first = reading_contacts(readings.clone(), &mut attempt);
     }
-    let others = readings.others().map(ContactReadings::by).collect();
+    let others = readings
+        .others()
+        .map(ContactReadings::by)
+        .chain(readings.with_corners_apart())
+        .collect();
     settling(first, others, attempt, stands)
 }
 

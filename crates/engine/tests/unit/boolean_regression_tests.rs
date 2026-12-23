@@ -8020,30 +8020,58 @@ fn a_hole_across_two_knots_with_a_fast_strip_between_them_is_still_cut() {
 /// cut off and what is left add up to the part, 8707 mm³.
 #[test]
 fn two_imported_walls_crossing_where_both_have_two_knots_a_hair_apart_are_cut() {
-    let dir = std::env::temp_dir().join(format!("sc-walls-crossing-{}", std::process::id()));
+    crossing_walls_cut(
+        "at-their-breaks",
+        [
+            include_str!("../../../../examples/regressions/spline_walls_crossing_at_their_breaks_part.step"),
+            include_str!("../../../../examples/regressions/spline_walls_crossing_at_their_breaks_tool.step"),
+        ],
+        &json!({
+            "axis": [0.9927123834179058, 0.05192531932538789, 0.10874688511262008],
+            "angle": "148.05858093884638 deg",
+            "translate": [-5.512120440225117e-07, 1.332567921166006e-06, 2.7117897395651046e-06],
+        }),
+    );
+}
+
+/// #38065: the same, crossing so that the curve turns on one wall's lines 5e-6 mm from the other's.
+/// One corner in place of the two on the first leaves its trim a turn the check refuses beside the
+/// second, and the cut was refused. With both corners kept, the curve is divided there.
+#[test]
+fn two_imported_walls_crossing_with_one_s_two_knots_beside_the_other_s_are_cut() {
+    crossing_walls_cut(
+        "beside-their-breaks",
+        [
+            include_str!("../../../../examples/regressions/spline_walls_crossing_beside_their_breaks_part.step"),
+            include_str!("../../../../examples/regressions/spline_walls_crossing_beside_their_breaks_tool.step"),
+        ],
+        &json!({
+            "axis": [-0.45919909801333997, -0.44738085391658405, 0.7674545979617317],
+            "angle": "64.02486245948288 deg",
+            "translate": [8.551235758053407e-07, 9.697899171743973e-07, 6.533835227227846e-07],
+        }),
+    );
+}
+
+/// The part and the tool of `texts`, imported blocks of 8707 mm³ each, the tool placed by `place`
+/// (`solid.move`, about the point where the walls' knots are): what the tool cuts off the part and
+/// what is left add up to the part.
+fn crossing_walls_cut(name: &str, texts: [&str; 2], place: &serde_json::Value) {
+    let dir = std::env::temp_dir().join(format!("sc-walls-crossing-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let (part, tool) = (dir.join("part.step"), dir.join("tool.step"));
-    let text = include_str!("../../../../examples/regressions/spline_walls_crossing_at_their_breaks_part.step");
-    std::fs::write(&part, text).unwrap();
-    let text = include_str!("../../../../examples/regressions/spline_walls_crossing_at_their_breaks_tool.step");
-    std::fs::write(&tool, text).unwrap();
+    std::fs::write(&part, texts[0]).unwrap();
+    std::fs::write(&tool, texts[1]).unwrap();
     let volume = |operation: &str| {
         let mut s = crate::session();
         s.execute("doc.open", &json!({"path": part.to_string_lossy()})).unwrap();
         s.execute("file.insert_step", &json!({"path": tool.to_string_lossy()})).unwrap();
         let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
         let [target, tool] = &names[..] else { panic!("{names:?}") };
-        s.execute(
-            "solid.move",
-            &json!({
-                "bodies": [tool],
-                "axis": [0.9927123834179058, 0.05192531932538789, 0.10874688511262008],
-                "angle": "148.05858093884638 deg",
-                "origin": [20.25, 20.25, 5.0],
-                "translate": [-5.512120440225117e-07, 1.332567921166006e-06, 2.7117897395651046e-06],
-            }),
-        )
-        .unwrap();
+        let mut turn = place.clone();
+        turn["bodies"] = json!([tool]);
+        turn["origin"] = json!([20.25, 20.25, 5.0]);
+        s.execute("solid.move", &turn).unwrap();
         s.execute("solid.combine", &json!({"target": target, "tools": [tool], "operation": operation})).unwrap();
         let state = s.model.state();
         assert_eq!(state.bodies.len(), 1);

@@ -91,7 +91,7 @@ use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
 use crate::geom::tol::are_same;
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{Point3, Vec3};
-use crate::kernel::Kernel;
+use crate::kernel::{CloseCorners, Kernel};
 use crate::math::{max2, EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI, UNDEF_DOUBLE};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
@@ -1322,7 +1322,9 @@ impl SurfaceIntersector<'_> {
     /// the first does and goes out as the second does. The spans on either side stay as they were
     /// traced; the second one now starts at the first corner, no farther than the pole tolerance
     /// from where it did, and that distance joins the deviation. Two corners whose one would be a
-    /// kink stay two ([`Self::corners_merge`]).
+    /// kink stay two ([`Self::corners_merge`]), and all do under
+    /// [`CloseCorners::Apart`](crate::kernel::CloseCorners::Apart); a merge is noted, so a caller
+    /// whose operation is refused can do it again so.
     ///
     /// # Errors
     ///
@@ -1335,6 +1337,8 @@ impl SurfaceIntersector<'_> {
         let pole_tol = crate::geom::tol::ZONE_TOL_3D / 10.0;
         let (mut deviation, mut angle, mut dropped) = (0.0_f64, 0.0_f64, 0usize);
 
+        let readings = k.contact_readings();
+        let merging = readings.close_corners() == CloseCorners::Merged;
         while pnts.len() >= 3 {
             k.check_cancelled(OP_FLUSH)?;
             let mut drop_idx: Option<usize> = None;
@@ -1348,7 +1352,8 @@ impl SurfaceIntersector<'_> {
                     continue;
                 }
                 if i > 0 && a.corner && pnts.get(i + 2).is_some_and(|next| next.corner) {
-                    if self.corners_merge(k, &pnts, i)? {
+                    if merging && self.corners_merge(k, &pnts, i)? {
+                        readings.note_corners_merged();
                         merged_corner = Some(i);
                         break;
                     }
