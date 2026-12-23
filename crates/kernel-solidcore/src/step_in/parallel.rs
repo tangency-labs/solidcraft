@@ -2,6 +2,8 @@
 use cad_geom::det::DetMath;
 use std::sync::{Arc, Condvar, Mutex};
 
+use solidcore_step::tessellated;
+
 use super::p21::{Entity, Param};
 use super::{Body, Exchange, IDENTITY, KernelError, M4, Units};
 
@@ -15,8 +17,27 @@ pub(super) struct Job {
 /// What a job places: a solid item to read from the file (and orient), or a part an earlier
 /// instance of the same item already read and oriented.
 pub(super) enum Source {
-    Item { item: u64, units: Units },
+    Item {
+        item: u64,
+        units: Units,
+    },
+    /// Same as [`Self::Item`], keeping `0.69.0`'s solid reading of closed-shell
+    /// `SHELL_BASED_SURFACE_MODEL` entities for designs saved before #35269.
+    LegacyItem {
+        item: u64,
+        units: Units,
+    },
     Oriented(Arc<Part>),
+}
+
+impl Source {
+    /// The solid item to read from the file; `None` for a part already read.
+    fn item(&self) -> Option<u64> {
+        match self {
+            Self::Item { item, .. } | Self::LegacyItem { item, .. } => Some(*item),
+            Self::Oriented(_) => None,
+        }
+    }
 }
 
 /// A solid item read and oriented where the file defines it, placed by each of its instances.
@@ -84,10 +105,18 @@ pub(super) struct Failure {
 
 type Prepared = std::result::Result<Made, Failure>;
 
+/// The most threads an import reads and orients its solids on. On many-core servers the kernel's
+/// own pool measured its best at or below 32 threads and slower at 64 and more (#34241), and one
+/// thread per core there would start a hundred or more import threads per process.
+pub(super) const MOST_WORKERS: usize = 32;
+
+/// Threads that read and orient an import's solids: one per hardware thread, up to
+/// [`MOST_WORKERS`] (one in the browser). The solids in memory at once stay bounded whatever the
+/// count, by the batch of at most `MAX_WINDOW` jobs and the queue's two-window work-ahead limit.
 pub(super) fn workers() -> usize {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(MOST_WORKERS))
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -162,8 +191,14 @@ fn bspline_surface_weight(e: &Entity, steps: &mut usize, max_walk: usize) -> u64
 pub(super) fn item_weight(ex: &Exchange, item: u64) -> u64 {
     const MAX_WALK: usize = 65_536;
     let Some(root) = ex.get(item) else { return 0 };
-    if super::tessellated::is_item(root) {
-        return root.params().iter().take(MAX_WALK).fold(0u64, |acc, param| acc.saturating_add(param.as_list().map_or(1, |l| l.len() as u64)));
+    if tessellated::is_item(root) {
+        let size =
+            |e: &Entity| e.params().iter().take(MAX_WALK).fold(0u64, |acc, param| acc.saturating_add(param.as_list().map_or(1, |l| l.len() as u64)));
+        if !tessellated::is_faced(root) {
+            return size(root);
+        }
+        let faces = root.params().get(1).and_then(Param::as_list).unwrap_or_default().iter().take(MAX_WALK);
+        return faces.filter_map(Param::as_ref_id).filter_map(|id| ex.get(id)).map(size).fold(0, u64::saturating_add);
     }
     let mut steps = 0usize;
     let mut shells: Vec<u64> = Vec::new();
@@ -305,30 +340,47 @@ pub(super) fn item_weight(ex: &Exchange, item: u64) -> u64 {
 
 fn job_weight(ex: &Exchange, job: &Job) -> u64 {
     match &job.source {
-        Source::Item { item, .. } => item_weight(ex, *item),
+        Source::Item { item, .. } | Source::LegacyItem { item, .. } => item_weight(ex, *item),
         Source::Oriented(_) => 0,
     }
 }
 
+/// Read and place one job's body. A file reads the same for every design: always certified,
+/// whatever the design being evaluated on this thread asks for. The recent reads
+/// ([`super::recent`]) are shared between designs, and the queue's threads never had a design's
+/// rigor. Read with [`crate::rigor::Rigor::Fast`], a very inaccurate part got edge tolerances
+/// over the most a body may have, and could then not be measured or worked on.
 pub(super) fn prepare(ex: &Exchange, job: &Job) -> Prepared {
+    crate::rigor::with_rigor(crate::rigor::Rigor::Certified, || prepare_certified(ex, job))
+}
+
+fn prepare_certified(ex: &Exchange, job: &Job) -> Prepared {
     // On a worker thread: the span says which item of the file it reads (#22473); a part read
     // before is placed again, and the import's own span names the file's feature.
     let span = solidcraft_profile::span("import", "step.body");
     let _span = match &job.source {
-        Source::Item { item, .. } => span.arg("item", format_args!("#{item}")),
+        Source::Item { item, .. } | Source::LegacyItem { item, .. } => span.arg("item", format_args!("#{item}")),
         Source::Oriented(_) => span,
     };
     let (part, read) = match &job.source {
         Source::Oriented(part) => (part.clone(), None),
-        Source::Item { item, units } => {
+        Source::Item { item, units } | Source::LegacyItem { item, units } => {
+            let closed_surface_models = matches!(job.source, Source::Item { .. });
             // AP242 triangles (#3924): a mesh body, as STL and 3MF bring in.
-            if ex.get(*item).is_some_and(super::tessellated::is_item) {
-                let body = super::tessellated::read(ex, *item, units.units.len).map_err(|msg| Failure { read: true, msg })?;
+            if ex.get(*item).is_some_and(tessellated::is_item) {
+                let tessellated::Tessellation { positions, triangles, left_out } =
+                    tessellated::read(ex, *item, units.units.len).map_err(|msg| Failure { read: true, msg })?;
+                let body = crate::mesh_body(&positions, &triangles).map_err(|e| Failure { read: true, msg: e.to_string() })?;
                 let closed = body.is_closed_mesh();
-                (Arc::new(Part { body, closed, file_faces: 0, face_origin: Vec::new(), refused: None, split_edges: 0 }), Some(Vec::new()))
+                let mut part = Part { body, closed, file_faces: 0, face_origin: Vec::new(), refused: None, split_edges: 0 };
+                let read: Vec<Note> = left_out.into_iter().map(|why| Note::LeftOut(format!("left out: {why}"))).collect();
+                if let Some(note) = missing_note(&part, &read) {
+                    part.body = part.body.with_import_note(note);
+                }
+                (Arc::new(part), Some(read))
             } else {
                 let read = || {
-                    smlib_part(ex, *item, *units).or_else(|refused| {
+                    smlib_part_mode(ex, *item, *units, closed_surface_models).or_else(|refused| {
                         if solidcore_ops::cancel::is_cancelled() {
                             return Err(refused);
                         }
@@ -356,7 +408,7 @@ pub(super) fn prepare(ex: &Exchange, job: &Job) -> Prepared {
             let body = body.keeping_plans();
             let span = solidcraft_profile::span("import", "step.mesh_check");
             let _span = match &job.source {
-                Source::Item { item, .. } => span.arg("item", format_args!("#{item}")),
+                Source::Item { item, .. } | Source::LegacyItem { item, .. } => span.arg("item", format_args!("#{item}")),
                 Source::Oriented(_) => span,
             };
             let missing = body.unmeshed_display_faces();
@@ -366,7 +418,7 @@ pub(super) fn prepare(ex: &Exchange, job: &Job) -> Prepared {
         true => {
             let span = solidcraft_profile::span("import", "step.mesh_check");
             let _span = match &job.source {
-                Source::Item { item, .. } => span.arg("item", format_args!("#{item}")),
+                Source::Item { item, .. } | Source::LegacyItem { item, .. } => span.arg("item", format_args!("#{item}")),
                 Source::Oriented(_) => span,
             };
             let missing = part.body.unmeshed_faces();
@@ -535,11 +587,35 @@ pub(super) fn placed(body: &Body, m: &M4) -> crate::Result<Body> {
 /// A solid item read with the STEP reader into its schema 4 record, then into SMLib as given,
 /// and brought back as a body: the part SMLib made of the file. A solid the reader or SMLib
 /// refuses fails with the reason ([`surface_part`] then imports what it can of it).
+#[cfg(test)]
 pub(super) fn smlib_part(ex: &Exchange, item: u64, units: Units) -> std::result::Result<(Part, Vec<Note>), Failure> {
+    smlib_part_mode(ex, item, units, true)
+}
+
+/// [`smlib_part`] choosing whether closed-shell `SHELL_BASED_SURFACE_MODEL` entities stay closed
+/// surface bodies (`closed_surface_models == true`) or keep the legacy solid reading (`false`)
+/// for designs saved before #35269.
+pub(super) fn smlib_part_mode(
+    ex: &Exchange,
+    item: u64,
+    units: Units,
+    closed_surface_models: bool,
+) -> std::result::Result<(Part, Vec<Note>), Failure> {
     let _span = solidcraft_profile::span("import", "step.read_solid").arg("item", format_args!("#{item}"));
-    let solid = solidcore_step::topology::read_solid_with(ex, item, units, &solidcraft_smlib::pcurves::SmlibImportTrims)
+    let mut solid = solidcore_step::topology::read_solid_with(ex, item, units, &solidcraft_smlib::pcurves::SmlibImportTrims)
         .map_err(|msg| Failure { read: true, msg })?;
     drop(_span);
+    if !closed_surface_models
+        && solid.sheet
+        && ex.get(item).is_some_and(|e| e.name() == "SHELL_BASED_SURFACE_MODEL")
+        && solid.brep.regions.len() > 1
+        && solid.brep.regions.iter().skip(1).all(|reg| reg.void)
+    {
+        for reg in solid.brep.regions.iter_mut().skip(1) {
+            reg.void = false;
+        }
+        solid.sheet = false;
+    }
     let part = solid_part(&solid)?;
     Ok((part, solid.notes.into_iter().map(Note::Repaired).collect()))
 }
@@ -600,11 +676,23 @@ fn record_part_with(
         let record_of = |k: usize| of_natural.get(k).and_then(|j| to_record.get(*j)).copied();
         let (back, from) = turn(&smlib, &|k| record_of(k).and_then(|f| reversed.get(f)).copied().unwrap_or(false)).map_err(failed)?;
         let of_record = from.iter().map(|k| record_of(*k)).collect::<Option<Vec<usize>>>().ok_or_else(renumbered)?;
-        (back.without_history(), of_record, split)
+        // Turning faces through `taken` builds a material region for any closed shell; preserve
+        // all-void closed surface bodies (#35269).
+        let all_void = r.regions.len() > 1 && r.regions.iter().skip(1).all(|reg| reg.void);
+        let back = if all_void && !back.is_surface() { back.as_closed_surface().map_err(failed)? } else { back.without_history() };
+        (back, of_record, split)
     } else {
         let (body, of_record, split) = smlib_body(r, enclosing_first).map_err(|f| Failure { msg: name_record_face(&f.msg, face_origin), ..f })?;
         (body, of_record, split)
     };
+    // Conversion may split a face, but losing one must enter the existing named
+    // face recovery path so the import warning carries its STEP entity id.
+    let retained: std::collections::HashSet<usize> = of_record.iter().copied().collect();
+    for (face, origin) in face_origin.iter().enumerate() {
+        if !retained.contains(&face) {
+            return Err(Failure { read: false, msg: format!("face #{origin}: kernel conversion did not retain the face") });
+        }
+    }
     // The file's faces are the record's, however many faces SMLib's body has.
     let file_faces = face_origin.len();
     let face_origin = of_record.iter().map(|f| face_origin.get(*f).copied()).collect::<Option<Vec<u64>>>().ok_or_else(renumbered)?;
@@ -619,7 +707,13 @@ fn renumbered() -> Failure {
 fn smlib_body(record: &solidcore_record::brep::Brep, enclosing_first: bool) -> std::result::Result<(Body, Vec<usize>, usize), Failure> {
     let failed = |e: KernelError| Failure { read: false, msg: e.to_string().trim_start_matches("the operation failed: ").to_string() };
     let (brep, smlib_order) = crate::native::smlib_record_ordered_with(record, enclosing_first).map_err(failed)?;
-    let (canonical, body_order, prepared, exported) = brep.to_native_prepared().map_err(|e| failed(KernelError::Failed(e.to_string())))?;
+    let (mut canonical, body_order, prepared, exported) = brep.to_native_prepared().map_err(|e| failed(KernelError::Failed(e.to_string())))?;
+    // The kernel may answer with a tolerance past the most a record may carry, which would refuse the
+    // whole part for one loose vertex.
+    let raised = canonical.vertices.iter_mut().map(|v| &mut v.tolerance).chain(canonical.edges.iter_mut().map(|e| &mut e.tolerance));
+    for tolerance in raised {
+        *tolerance = tolerance.min(solidcraft_smlib::flat::MAX_TOLERANCE);
+    }
     let body = Body::from_smlib_record(canonical).map_err(failed)?;
     if let Some(prepared) = prepared {
         // Kept as the body's SMLib form, as its first use would make it.
@@ -739,7 +833,9 @@ fn surface_part(ex: &Exchange, item: u64, units: Units, refused: Failure) -> std
         }
         match f.record.clone().map_err(KernelError::Failed).and_then(Body::from_record) {
             Ok(b) => pieces.push((f.face, b)),
-            Err(e) => notes.push(Note::LeftOut(format!("left out: {}", e.to_string().trim_start_matches("the operation failed: ")))),
+            Err(e) => {
+                notes.push(Note::LeftOut(format!("left out: face #{}: {}", f.face, e.to_string().trim_start_matches("the operation failed: "))))
+            }
         }
     }
     let mut why = refused.msg.clone();
@@ -950,7 +1046,12 @@ impl Queue {
         }
         let weight = self.weights.get(&p.item).copied().unwrap_or_else(|| item_weight(&reader.ex, p.item));
         let placement = reader.batches.get(p.batch).map_or(IDENTITY, |b| b.m);
-        let job = Job { source: Source::Item { item: p.item, units: p.units }, placement, check_mesh: true };
+        let source = if reader.closed_surface_models {
+            Source::Item { item: p.item, units: p.units }
+        } else {
+            Source::LegacyItem { item: p.item, units: p.units }
+        };
+        let job = Job { source, placement, check_mesh: true };
         let (send, receive) = std::sync::mpsc::channel();
         self.pending.insert(p.item, receive);
         batch.push(QueuedJob { weight, order: plan_idx, item: p.item, job, reply: send });
@@ -1039,12 +1140,12 @@ impl Queue {
     }
 
     pub fn take(&mut self, ex: &Exchange, job: &Job) -> Prepared {
-        if let Source::Item { item, .. } = &job.source
-            && let Some(reply) = self.pending.remove(item)
+        if let Some(item) = job.source.item()
+            && let Some(reply) = self.pending.remove(&item)
         {
             // If no worker has started this item yet (e.g. workers are busy on heavier tail
             // parts), steal it from the queue and prepare it here rather than waiting behind them.
-            let stolen = self.shared.0.lock().ok().is_some_and(|mut shared| shared.steal(*item));
+            let stolen = self.shared.0.lock().ok().is_some_and(|mut shared| shared.steal(item));
             if !stolen && let Ok(made) = reply.recv() {
                 return made;
             }
@@ -1152,12 +1253,12 @@ pub(super) fn with_queue(ex: &Exchange, count: usize, first: usize, read: impl F
 /// next job when it is done with one, so one large late part does not run alone at the tail
 /// (#25383).
 pub(super) fn bodies(ex: &Exchange, jobs: &[Job], workers: usize) -> Vec<Prepared> {
-    let to_orient = jobs.iter().filter(|j| matches!(j.source, Source::Item { .. })).count();
+    let to_orient = jobs.iter().filter(|j| j.source.item().is_some()).count();
     if to_orient > 1 && workers > 1 {
         let weights: Vec<u64> = jobs.iter().map(|job| job_weight(ex, job)).collect();
         let mut order: Vec<usize> = (0..jobs.len()).collect();
         order.sort_by(|&a, &b| weights[b].cmp(&weights[a]).then_with(|| a.cmp(&b)));
-        let prepared = crate::par::map_on_threads(&order, workers.min(8).min(to_orient), |&idx| {
+        let prepared = crate::par::map_on_threads(&order, workers.min(to_orient), |&idx| {
             jobs.get(idx).map_or_else(|| Err(Failure { read: false, msg: "missing STEP job".into() }), |job| prepare(ex, job))
         });
         let mut out: Vec<Option<Prepared>> = (0..jobs.len()).map(|_| None).collect();

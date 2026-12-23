@@ -766,6 +766,13 @@ impl crate::Feature {
                         }
                     }
                 }
+                // A name with no copy stays as it is: empty, it would say the curve comes from the
+                // picked source itself.
+                for wire in sketch.wires.iter_mut().filter(|w| !w.source.is_empty()) {
+                    if let Ok(n) = remap_topology_faces(&wire.source, ids, bodies, frozen_faces) {
+                        wire.source = n;
+                    }
+                }
             }
             K::FrameEndCap { ends, .. } => {
                 for end in ends {
@@ -1003,9 +1010,9 @@ fn checked_plane(p: &PlaneRef, depth: usize) -> crate::Result<()> {
             checked_geo(b, depth + 1)?;
             checked_geo(c, depth + 1)?;
         }
-        PlaneRef::Tangent { face, reference, .. } => {
+        PlaneRef::Tangent { face, reference, point, .. } => {
             checked_geo(face, depth + 1)?;
-            if let Some(r) = reference {
+            for r in [reference, point].into_iter().flatten() {
                 checked_geo(r, depth + 1)?;
             }
         }

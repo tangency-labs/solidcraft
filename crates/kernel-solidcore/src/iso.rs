@@ -105,6 +105,12 @@ impl TrimSpan<'_> {
     }
 }
 
+/// The kernel's refusal to read a face's trims; stopped work stays a stop, so a caller
+/// does not take the face for one that cannot be read.
+fn unread(e: solidcore_ops::Error) -> KernelError {
+    if crate::body::ops_stopped(&e) { KernelError::Stopped(format!("iso curve: {e}")) } else { KernelError::Failed(format!("iso curve: {e}")) }
+}
+
 impl<'a> FaceTrims<'a> {
     pub(crate) fn new(body: &'a Body, face: usize) -> Result<FaceTrims<'a>> {
         let f = body.record().faces.get(face).ok_or_else(|| KernelError::Invalid(format!("the body has no face {face}")))?;
@@ -116,7 +122,7 @@ impl<'a> FaceTrims<'a> {
             let (mut first, mut last) = (None, None);
             for edge in edges {
                 let curve = &edge.pcurve;
-                let mut stations = solidcore_ops::pcurve::monotone_breaks(curve).map_err(|e| KernelError::Failed(format!("iso curve: {e}")))?;
+                let mut stations = solidcore_ops::pcurve::monotone_breaks(curve).map_err(unread)?;
                 if !edge.forward {
                     stations.reverse();
                 }
@@ -182,6 +188,13 @@ impl<'a> FaceTrims<'a> {
         self.eval.point(uv).filter(|q| q.dist(p) <= accept).map(|_| uv)
     }
 
+    /// Whether `p`, whose parameters on the surface are `uv` ([`Self::uv_of`]), lies on the face
+    /// itself, to within `mm` along it: `uv` is in the trims, and is `p`'s foot. Past the side of a
+    /// bounded surface it is not: `p` then lies beside its nearest point (the kernel's `is_foot`).
+    pub(crate) fn holds_foot(&self, uv: [f64; 2], p: Vec3, mm: f64) -> bool {
+        self.eval.is_foot(uv, p, mm) == Some(true) && self.contains(uv, self.widths(mm))
+    }
+
     /// `uv` moved into the face's box by whole periods of a closed surface.
     fn wrapped(&self, uv: [f64; 2]) -> [f64; 2] {
         let [pu, pv] = self.eval.domain().period;
@@ -220,6 +233,16 @@ impl<'a> FaceTrims<'a> {
             }
         }
         false
+    }
+
+    /// Whether no trim runs through or along the box `[[u0, u1], [v0, v1]]`, so that it is inside
+    /// the face whole or outside it whole. A span turns in neither coordinate, so it stays in the box
+    /// of its ends.
+    pub(crate) fn clear_of(&self, [[u0, u1], [v0, v1]]: [[f64; 2]; 2]) -> bool {
+        self.spans.iter().all(|span| {
+            let (p, q) = (span.start.1, span.end.1);
+            p[0].max(q[0]) < u0 || p[0].min(q[0]) > u1 || p[1].max(q[1]) < v0 || p[1].min(q[1]) > v1
+        })
     }
 
     /// The ranges of the running parameter where the iso line at `fixed` is inside the face.

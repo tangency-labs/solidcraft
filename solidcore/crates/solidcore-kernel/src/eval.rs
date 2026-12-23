@@ -21,6 +21,7 @@ pub mod check;
 pub mod collapse;
 pub mod constraint;
 pub mod curve;
+pub mod face_part;
 pub mod folded;
 pub mod form;
 pub mod form_guide_curves;
@@ -57,7 +58,7 @@ pub use spline::{
     EvalCurve, EvalSurface, Partials, MAX_EVAL_KNOTS, MAX_EVAL_POINTS, MAX_PARTIAL_ORDER,
     MAX_SPLINE_DEGREE,
 };
-pub use surface::{face_flux, face_flux_resolved, Axes, SurfaceEval};
+pub use surface::{face_flux, face_flux_resolved, Axes, MatchSide, MatchSideError, SurfaceEval};
 pub use uv::{Domain, Starts};
 
 /// Why a curve or surface cannot be evaluated.

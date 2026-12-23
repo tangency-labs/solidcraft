@@ -4,7 +4,7 @@
 //!
 //! Not upstream. Each station is shot first on the curve's own face ([`geodesic_end`], so one
 //! whose geodesic stays on that face's parameter box ends exactly where the single-face offset
-//! puts it). Where it leaves the box it is shot in legs ([`geodesic_from`], which stops at the
+//! puts it). Where it leaves the box it is shot in legs ([`geodesic_leg`], which stops at the
 //! box's side): at the side, a face joined to this one (the caller's `joined`) whose surface holds
 //! that point within the tolerance, and whose trims hold it (the caller's `on_face`), takes it on
 //! from that point, along the leg's direction there, for the length left. Each leg is read
@@ -13,7 +13,9 @@
 //! hole, a trim inside the box) or a side with no face to take it on (a crease, the sheet's edge)
 //! ends the station: refused as leaving the surface, the single-face offset's word, so a caller
 //! that keeps the runs whose geodesics stay keeps them here too. Past [`MAX_LEGS`] legs a
-//! station is refused as such, not as leaving.
+//! station is refused as such, not as leaving. Where a geodesic meets a vertex of several faces, the
+//! first face joined there may hold the point and still not take it on (it would leave that face at
+//! once): the faces round the point are then tried in turn, each once, until one does.
 //!
 //! The curve's direction is carried along each leg as the single-face offset carries it (at a
 //! fixed angle to the geodesic's direction, in the tangent plane), its sign kept across each
@@ -24,7 +26,8 @@
 
 use super::curve::Curve;
 use super::geodesic_offset::{
-    fitted, geodesic_end, geodesic_leg, station_params, unfolded, GeodesicOffset, Side,
+    fitted, geodesic_end, geodesic_leg, station_params, unfolded, GeodesicError, GeodesicOffset,
+    Overrun, Side,
 };
 use super::straight_offset::{straight_end, Faces, Measure};
 use crate::error::{Result, SolidError};
@@ -85,11 +88,29 @@ pub fn chain_stops(pieces: &[[Point3; 2]], tolerance: f64) -> Vec<Point3> {
         .collect()
 }
 
+/// Where the geodesic of one station of an offset across faces ends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StationEnd {
+    /// The station's parameter on the curve, and so on its offset.
+    pub t: f64,
+    /// The geodesic's end, as shot (the offset's fit passes within its `worst` of it); measured
+    /// straight, the point that far from the curve found from it.
+    pub point: Point3,
+    /// The face (an index into the caller's faces) whose surface it ended on. Its trims were read
+    /// where the geodesic came onto it across an edge; on the curve's own face they were not, as
+    /// the single-face offset does not read them, so the end may lie past them there. The straight
+    /// measure's polish on from there does not read them either.
+    pub face: usize,
+}
+
 /// An offset across faces ([`geodesic_offset_across`]).
 #[derive(Clone, Debug)]
 pub struct AcrossFaces {
     /// The offset and its fit, as the single-face offset gives them.
     pub offset: GeodesicOffset,
+    /// The end of every geodesic shot for it, at the stations and the middles between them it was
+    /// measured at, in the order of the parameter.
+    pub ends: Vec<StationEnd>,
     /// Some station's geodesic went on across a smooth edge onto another face.
     pub crossed: bool,
 }
@@ -136,30 +157,27 @@ pub fn geodesic_offset_across(
         on_face,
         max_legs,
         joined,
+        distance,
         side,
         tolerance,
+        straight: straight_faces(k, faces, joined, on_face, measure)?,
     };
     let crossed = std::cell::Cell::new(false);
-    let shoot = |t: f64, length: f64| -> Result<(Point3, Vec3, usize)> {
+    // each station once: a fit that doubles its stations asks for the ones it had again, and
+    // for the middles it measured at as stations
+    let shot = std::cell::RefCell::new(std::collections::BTreeMap::new());
+    // the fit's own error type: this module's refusals as kernel ones
+    let end_at = |t: f64| {
+        if let Some(&end) = shot.borrow().get(&t.to_bits()) {
+            return Ok(end);
+        }
         let mut c = false;
-        let end = across.end_at(t, length, &mut c)?;
+        let end = across.station(t, &mut c).map_err(GeodesicError::Kernel)?;
         if c {
             crossed.set(true);
         }
+        shot.borrow_mut().insert(t.to_bits(), end);
         Ok(end)
-    };
-    // the faces the straight measure's polish reads (none for the surface measure)
-    let region = match measure {
-        Measure::Surface => None,
-        Measure::Straight => Some(Faces::new(k, faces, joined, on_face)?),
-    };
-    let end_at = |t: f64| -> Result<(Point3, Vec3)> {
-        match &region {
-            None => shoot(t, distance).map(|(p, c, _)| (p, c)),
-            Some(region) => {
-                straight_end(region, curve, t, distance, 0.1 * tolerance, |s| shoot(t, s))
-            }
-        }
     };
     let offset = fitted(
         k,
@@ -168,7 +186,7 @@ pub fn geodesic_offset_across(
             let mut ends = Vec::new();
             let mut tangents = Vec::new();
             for &t in &params {
-                let (end, tangent) = end_at(t)?;
+                let (end, tangent, _) = end_at(t)?;
                 ends.push(end);
                 tangents.push(tangent);
             }
@@ -177,11 +195,104 @@ pub fn geodesic_offset_across(
         },
         |t| Ok(end_at(t)?.0),
         tolerance,
-    )?;
+    )
+    .map_err(GeodesicError::into_solid_error)?;
+    let mut ends: Vec<StationEnd> = shot
+        .borrow()
+        .iter()
+        .map(|(&t, &(point, _, face))| StationEnd {
+            t: f64::from_bits(t),
+            point,
+            face,
+        })
+        .collect();
+    ends.sort_by(|a, b| a.t.total_cmp(&b.t));
     Ok(AcrossFaces {
         offset,
+        ends,
         crossed: crossed.get(),
     })
+}
+
+/// Where the geodesics of [`geodesic_offset_across`] end from the curve at `params`, in that order,
+/// for a caller that asks between the stations its offset was made from ([`AcrossFaces::ends`]);
+/// none for one that leaves the faces.
+///
+/// # Errors
+/// As [`geodesic_offset_across`]'s but the fit's and a geodesic's leaving.
+#[allow(clippy::too_many_arguments)]
+pub fn geodesic_ends_across(
+    k: &Kernel,
+    curve: &Curve,
+    params: &[f64],
+    faces: &[(&Surface, Extent2d)],
+    joined: &[Vec<usize>],
+    on_face: &dyn Fn(usize, Point3) -> bool,
+    distance: f64,
+    side: Side,
+    tolerance: f64,
+    max_legs: usize,
+    measure: Measure,
+) -> Result<Vec<Option<StationEnd>>> {
+    let across = Across {
+        k,
+        curve,
+        faces,
+        on_face,
+        max_legs,
+        joined,
+        distance,
+        side,
+        tolerance,
+        straight: straight_faces(k, faces, joined, on_face, measure)?,
+    };
+    params
+        .iter()
+        .map(|&t| match across.station(t, &mut false) {
+            Ok((point, _, face)) => Ok(Some(StationEnd { t, point, face })),
+            Err(e) if is_leaving(&e) => Ok(None),
+            Err(e) => Err(e),
+        })
+        .collect()
+}
+
+/// Whether the geodesics of [`geodesic_offset_across`] stay on the faces over a sliver of the
+/// curve, `interval`, which a caller looking for the runs that stay asks of many: shot at its two
+/// ends alone, to the same settling, with no fit between them (over a sliver the offset's
+/// stations between the ends say nothing the ends do not).
+///
+/// # Errors
+/// As [`geodesic_offset_across`]'s but the fit's: a geodesic leaving the faces, the two ends
+/// folded over each other.
+#[allow(clippy::too_many_arguments)]
+pub fn geodesics_stay_across(
+    k: &Kernel,
+    curve: &Curve,
+    interval: &Extent1d,
+    faces: &[(&Surface, Extent2d)],
+    joined: &[Vec<usize>],
+    on_face: &dyn Fn(usize, Point3) -> bool,
+    distance: f64,
+    side: Side,
+    tolerance: f64,
+    max_legs: usize,
+    measure: Measure,
+) -> Result<()> {
+    let across = Across {
+        k,
+        curve,
+        faces,
+        on_face,
+        max_legs,
+        joined,
+        distance,
+        side,
+        tolerance,
+        straight: straight_faces(k, faces, joined, on_face, measure)?,
+    };
+    let (a, ta, _) = across.station(interval.min(), &mut false)?;
+    let (b, tb, _) = across.station(interval.max(), &mut false)?;
+    unfolded(&[a, b], &[ta, tb]).map_err(GeodesicError::into_solid_error)
 }
 
 /// The geodesic shooting of one offset across the region (module notes).
@@ -197,8 +308,25 @@ struct Across<'a> {
     max_legs: usize,
     /// Which faces of the region each one is joined to smoothly, by index into `faces`.
     joined: &'a [Vec<usize>],
+    distance: f64,
     side: Side,
     tolerance: f64,
+    /// What the straight measure's polish reads; none where the distance is along the faces.
+    straight: Option<Faces<'a>>,
+}
+
+/// The faces as the straight measure's polish reads them; none for the surface measure.
+fn straight_faces<'a>(
+    k: &'a Kernel,
+    faces: &'a [(&'a Surface, Extent2d)],
+    joined: &'a [Vec<usize>],
+    on_face: &'a dyn Fn(usize, Point3) -> bool,
+    measure: Measure,
+) -> Result<Option<Faces<'a>>> {
+    match measure {
+        Measure::Surface => Ok(None),
+        Measure::Straight => Faces::new(k, faces, joined, on_face).map(Some),
+    }
 }
 
 impl Across<'_> {
@@ -223,6 +351,22 @@ impl Across<'_> {
         Ok(su.cross(sv).unitize().ok().map(|n| (n, q.distance(p))))
     }
 
+    /// The offset's point at `t`, the curve's direction carried to it and the face it lies on: the
+    /// end of the geodesic of the offset's length, or, measured straight, the point that far from
+    /// the curve in a straight line found from it ([`super::straight_offset`]).
+    fn station(&self, t: f64, crossed: &mut bool) -> Result<(Point3, Vec3, usize)> {
+        let Some(faces) = &self.straight else {
+            return self.end_at(t, self.distance, crossed);
+        };
+        let settle = 0.1 * self.tolerance;
+        // whether it crossed is read from the face the point lies on: the search shoots past it
+        let end = straight_end(faces, self.curve, t, self.distance, settle, |s| {
+            self.end_at(t, s, &mut false)
+        })?;
+        *crossed |= end.2 != 0;
+        Ok(end)
+    }
+
     /// The end of the geodesic of length `length` leaving the curve at `t`, the curve's direction
     /// carried to it, and the face it ends on.
     fn end_at(&self, t: f64, length: f64, crossed: &mut bool) -> Result<(Point3, Vec3, usize)> {
@@ -241,9 +385,9 @@ impl Across<'_> {
             self.side,
             self.tolerance,
         ) {
-            Ok((end, carried)) => return Ok((end, carried, 0)),
-            Err(e) if is_leaving(&e) => {}
-            Err(e) => return Err(e),
+            Ok((end, tangent)) => return Ok((end, tangent, 0)),
+            Err(GeodesicError::Overrun(Overrun::Leaves)) => {}
+            Err(e) => return Err(e.into_solid_error()),
         }
         // in legs: the start as the single-face offset takes it
         let c = self.curve.evaluate(k, t, 1, false, true)?;
@@ -279,6 +423,9 @@ impl Across<'_> {
         let (mut face, mut p, mut w, mut carried) = (0usize, p, w, carried);
         let mut left = length;
         let settle = 0.1 * self.tolerance;
+        // the faces round the point reached that the geodesic has been on: the one it came from,
+        // then those that held the point but did not take it on
+        let mut round = vec![face];
         for _ in 0..self.max_legs {
             let (surface, domain) = self.faces.get(face).ok_or_else(leaves)?;
             let (n0, _) = self.normal(face, p)?.ok_or_else(leaves)?;
@@ -289,28 +436,19 @@ impl Across<'_> {
                 1.0
             };
             // a geodesic that starts on the box's side moving out has run nothing on this face
-            let (ran, q, along) = match geodesic_leg(k, surface, domain, p, w, left, self.tolerance)
-            {
-                Ok((leg, end, way)) => {
-                    // a leg running over its face's trims has left the faces
-                    let ivl = leg.curve.natural_interval();
-                    for i in 1..=LEG_SAMPLES {
-                        #[allow(clippy::cast_precision_loss)] // LEG_SAMPLES is small
-                        let t =
-                            ivl.min() + (ivl.max() - ivl.min()) * (i as f64 / LEG_SAMPLES as f64);
-                        let d = leg.curve.evaluate(k, t, 0, false, true)?;
-                        if !d.first().is_some_and(|&x| self.on(face, x)) {
+            let (ran, q, along) =
+                match geodesic_leg(k, surface, domain, p, w, left, self.tolerance, LEG_SAMPLES) {
+                    Ok(leg) => {
+                        // a leg running over its face's trims has left the faces
+                        if !leg.along.iter().all(|&x| self.on(face, x)) {
                             return Err(leaves());
                         }
+                        (leg.run, leg.end, leg.way)
                     }
-                    // its end and direction there as integrated, not the fit's: the next
-                    // leg starts along the geodesic's own direction
-                    (ivl.max(), end, way)
-                }
-                Err(e) if e.to_string().contains("at its start") => (0.0, p, w),
-                Err(e) if is_leaving(&e) => return Err(leaves()),
-                Err(e) => return Err(e),
-            };
+                    Err(e) if e.to_string().contains("at its start") => (0.0, p, w),
+                    Err(GeodesicError::Overrun(Overrun::Leaves)) => return Err(leaves()),
+                    Err(e) => return Err(e.into_solid_error()),
+                };
             let (n1, _) = self.normal(face, q)?.ok_or_else(leaves)?;
             let out = along.cross(n1) * sign;
             if ran >= left - settle {
@@ -321,20 +459,29 @@ impl Across<'_> {
                     face,
                 ));
             }
-            // at the box's side: the joined face whose surface holds the point, within its trims,
-            // goes on
+            // at the box's side: a face joined to this one whose surface holds the point, within
+            // its trims, goes on. One that the geodesic runs out of within the settling (at a
+            // vertex, the face beside the one it goes into) has not carried it on: the next of the
+            // faces round the point does, each tried once, so that no two pass it back and forth
+            if ran > settle {
+                round = vec![face];
+            }
             let mut next = None;
-            for &g in self.joined.get(face).into_iter().flatten() {
-                if self
-                    .normal(g, q)?
-                    .is_some_and(|(_, gap)| gap <= self.tolerance)
-                    && self.on(g, q)
-                {
-                    next = Some(g);
-                    break;
+            'round: for &f in &round {
+                for &g in self.joined.get(f).into_iter().flatten() {
+                    if !round.contains(&g)
+                        && self
+                            .normal(g, q)?
+                            .is_some_and(|(_, gap)| gap <= self.tolerance)
+                        && self.on(g, q)
+                    {
+                        next = Some(g);
+                        break 'round;
+                    }
                 }
             }
             let Some(g) = next else { return Err(leaves()) };
+            round.push(g);
             *crossed = true;
             left -= ran;
             (face, p, w, carried) = (g, q, along, out);
@@ -342,3 +489,7 @@ impl Across<'_> {
         Err(too_many_legs())
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // test helpers
+mod tests;

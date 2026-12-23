@@ -12,6 +12,8 @@ use std::f64::consts::{PI, TAU};
 use crate::*;
 
 const TOL: f64 = 1e-4;
+/// Along the faces and in a straight line, one on a plane.
+const MEASURES: [OffsetMeasure; 2] = [OffsetMeasure::Surface, OffsetMeasure::Straight];
 
 fn points(c: &(brep::Curve, [f64; 2]), n: usize) -> Vec<Vec3> {
     let e = ExactCurve::read(&c.0).unwrap();
@@ -26,6 +28,12 @@ fn length(c: &(brep::Curve, [f64; 2])) -> f64 {
 fn ends(c: &(brep::Curve, [f64; 2])) -> (Vec3, Vec3) {
     let p = points(c, 1);
     (p[0], p[1])
+}
+
+/// Whether some of an offset's curves come from past the picked face's own source.
+fn continued(r: &FaceOffset) -> bool {
+    assert_eq!(r.pieces.len(), r.curves.len(), "{r:?}");
+    r.pieces.iter().any(|p| *p != OffsetPiece::Picked)
 }
 
 /// The pair of ends in either order matches `(a, b)`.
@@ -46,9 +54,11 @@ fn offset_of_a_plane_strips_side_edge_is_the_parallel_line() {
     assert!(!r.clipped && r.deviation <= 1e-9, "{r:?}");
     assert!(points(&r.curves[0], 64).iter().all(|p| (p.x - 10.0).abs() < 1e-9 && p.y.abs() < 1e-9), "{r:?}");
     assert!(same_ends(ends(&r.curves[0]), Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 30.0), 1e-9));
-    // The bottom edge (z = 0), by 7: the line z = 7 across the whole strip.
+    // The bottom edge (z = 0), by 7: the line z = 7 across the whole strip. Each names its edge.
+    let side = r.picked;
     let r = offset_on_face(&body, 0, OffsetFrom::Edge(Vec3::new(20.0, 0.0, 0.0)), 7.0, Vec3::new(20.0, 0.0, 15.0), TOL).unwrap();
     assert!(points(&r.curves[0], 64).iter().all(|p| (p.z - 7.0).abs() < 1e-9));
+    assert!(matches!([side, r.picked], [OffsetPiece::Edge(a), OffsetPiece::Edge(b)] if a != b), "{side:?} {:?}", r.picked);
     assert!((length(&r.curves[0]) - 40.0).abs() < 1e-9);
 }
 
@@ -369,6 +379,7 @@ fn the_picked_edges_offset_comes_first_in_a_chain() {
     let face = (0..2).find(|&f| crate::iso::FaceTrims::new(&body, f).unwrap().uv_of(at, 1e-6).is_some()).unwrap();
     let r = offset_on_face(&body, face, OffsetFrom::Edge(at), 5.0, Vec3::new(at.x, at.y, 5.0), TOL).unwrap();
     assert_eq!(r.curves.len(), 2, "{r:?}");
+    assert!(continued(&r), "{r:?}");
     assert!(points(&r.curves[0], 8).iter().all(|p| p.x >= 20.0 - 1e-6 && (p.z - 5.0).abs() < 1e-3), "{r:?}");
     let total: f64 = r.curves.iter().map(length).sum();
     assert!((total - (20.0 + 5.0 * PI)).abs() < 2e-3, "{total}");
@@ -393,12 +404,624 @@ fn an_offset_of_an_offset_that_runs_on_across_a_smooth_edge_runs_on_too() {
     let total: f64 = r.curves.iter().map(length).sum();
     assert!((total - (20.0 + 5.0 * PI)).abs() < 4e-3, "{total} {r:?}");
     assert!(r.curves.iter().all(|c| points(c, 16).iter().all(|p| (p.z - 8.0).abs() < 1e-3)), "{r:?}");
+    assert_eq!(r.picked, OffsetPiece::Face(plane));
+    // the part on the picked plane (x <= 20) comes first, given last too: ids go by place
+    assert!(continued(&r), "{r:?}");
+    let turned: Vec<_> = first.curves.iter().rev().cloned().collect();
+    assert!(points(&turned[0], 8).iter().all(|p| p.x >= 20.0 - 1e-6), "the cylinder's part first: {turned:?}");
+    let r = offset_on_face(&body, plane, OffsetFrom::Curves(&turned), 3.0, Vec3::new(10.0, 0.0, 9.0), TOL).unwrap();
+    assert!(points(&r.curves[0], 8).iter().all(|p| p.x <= 20.0 + 1e-3), "{r:?}");
+    assert!(points(&r.curves[r.curves.len() - 1], 8).iter().all(|p| p.x >= 20.0 - 1e-3), "{r:?}");
+}
+
+/// `pieces` says which curves come from past the picked face's own source. The quarter cylinder
+/// R10 alone: its bottom arc offset 5 is its own. On the issue's sheet (#34046) the plane's left
+/// edge (x = 0) offset 25 has every geodesic run 20 over the plane and 5 on round the cylinder, but
+/// from the picked edge alone (its chain stops at the sheet's corners): one line up z at the arc's
+/// angle 5 / 10 = 0.5, x = 20 + 10 sin 0.5, 10 long, not continued. (A bottom edge's chain, which
+/// is, is in `the_picked_edges_offset_comes_first_in_a_chain`.)
+#[test]
+fn an_offset_from_the_picked_edge_alone_is_not_continued() {
+    let quarter = Seg2::Arc { center: Vec2::new(20.0, 10.0), radius: 10.0, start: -PI / 2.0, sweep: PI / 2.0 };
+    let lone = extrude_sheet(&Plane::XY, &[vec![quarter]], 0.0, 10.0).unwrap();
+    let at = Vec3::new(20.0 + 10.0 * (-0.5f64).det_cos(), 10.0 + 10.0 * (-0.5f64).det_sin(), 0.0);
+    let r = offset_on_face(&lone, 0, OffsetFrom::Edge(at), 5.0, Vec3::new(at.x, at.y, 5.0), TOL).unwrap();
+    assert!(!r.curves.is_empty() && !continued(&r), "{r:?}");
+
+    let body = extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(20.0, 0.0) }, quarter]], 0.0, 10.0).unwrap();
+    let on_plane = Vec3::new(10.0, 0.0, 5.0);
+    let plane = (0..2).find(|&f| crate::iso::FaceTrims::new(&body, f).unwrap().uv_of(on_plane, 1e-6).is_some()).unwrap();
+    let r = offset_on_face(&body, plane, OffsetFrom::Edge(Vec3::new(0.0, 0.0, 5.0)), 25.0, on_plane, TOL).unwrap();
+    let x = 20.0 + 10.0 * 0.5f64.det_sin();
+    assert!(r.curves.iter().all(|c| points(c, 16).iter().all(|p| (p.x - x).abs() < 1e-3)), "{r:?}");
+    let total: f64 = r.curves.iter().map(length).sum();
+    assert!((total - 10.0).abs() < 2e-3, "{total}");
+    assert!(!continued(&r), "{r:?}");
+}
+
+/// Carrying on that fails says so and keeps the face's own offset. A plane 200 long (y = 0) runs
+/// smoothly through a quarter cylinder R0.25 about (200, 0.25) into the plane x = 200.25, 200 tall.
+/// The line on the first plane from (100, 0, 50) to (160, 0, 130), 100 long along (3, 4) / 5, offset
+/// 80 toward +x along (4, -3) / 5 is the line (164, 0, 2)-(224, 0, 82) unrolled: it crosses onto the
+/// cylinder at x = 200, 3/5 along. The curvature jumps there (the plane's 0 to the cylinder's
+/// (3/5)² / 0.25 = 1.44), so no cubic through the kernel's 1025 stations, 0.098 apart, is within
+/// 1e-4 of it (an error of about 1.44 · 0.098² / 30 = 5e-4), though every sliver of it is. It stays
+/// on the plane, as before #34046, where the offset is straight: (164, 0, 2)-(200, 0, 50), 60 long,
+/// with a warning.
+#[test]
+fn an_offset_that_cannot_be_carried_on_stays_on_its_face_and_says_why() {
+    let line = |a: [f64; 2], b: [f64; 2]| Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) };
+    let quarter = Seg2::Arc { center: Vec2::new(200.0, 0.25), radius: 0.25, start: -PI / 2.0, sweep: PI / 2.0 };
+    let profile = vec![line([0.0, 0.0], [200.0, 0.0]), quarter, line([200.25, 0.25], [200.25, 100.0])];
+    let body = extrude_sheet(&Plane::XY, &[profile], 0.0, 200.0).unwrap();
+    let toward = Vec3::new(180.0, 0.0, 50.0);
+    let plane = (0..3).find(|&f| crate::iso::FaceTrims::new(&body, f).unwrap().uv_of(toward, 1e-6).is_some()).unwrap();
+    let source = [(brep::Curve::Line { start: [100.0, 0.0, 50.0], end: [160.0, 0.0, 130.0] }, [0.0, 1.0])];
+    let r = offset_on_face(&body, plane, OffsetFrom::Curves(&source), 80.0, toward, TOL).unwrap();
+    let total: f64 = r.curves.iter().map(length).sum();
+    assert!((total - 60.0).abs() < 1e-3, "{total} {r:?}");
+    assert!(r.curves.iter().all(|c| points(c, 16).iter().all(|p| p.y.abs() < 1e-6 && p.x < 200.0 + 1e-3)), "{r:?}");
+    assert!(r.clipped, "{r:?}");
+    assert_eq!(r.warnings.len(), 1, "{r:?}");
+    assert!(r.warnings[0].contains("not carried on across a smooth edge") && r.warnings[0].contains("tolerance"), "{r:?}");
+}
+
+/// A piece of the chain that cannot be offset is left out and said. Two coplanar sheets sewn along
+/// x = 20: the square A, x and y in [0, 20], and B beside it, whose bottom edge is the quarter
+/// circle R3 about (20, 3) up from A's bottom edge, tangent to it. The offset 5 of A's bottom edge
+/// is the line y = 5, 20 long; along the arc, 5 is past its radius 3, so it folds over itself.
+#[test]
+fn a_piece_of_the_chain_that_folds_is_said() {
+    let a = patch_region(
+        &Plane::XY,
+        &Region2 { outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(20.0, 20.0), Vec2::new(0.0, 20.0)]), holes: vec![] },
+    )
+    .unwrap();
+    let side = |a: [f64; 2], b: [f64; 2]| Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) };
+    let arc = Seg2::Arc { center: Vec2::new(20.0, 3.0), radius: 3.0, start: -PI / 2.0, sweep: PI / 2.0 };
+    let outer = Loop2 { segs: vec![arc, side([23.0, 3.0], [23.0, 20.0]), side([23.0, 20.0], [20.0, 20.0]), side([20.0, 20.0], [20.0, 0.0])] };
+    let b = patch_region(&Plane::XY, &Region2 { outer, holes: vec![] }).unwrap();
+    let body = stitch(&[&a, &b], 1e-6).unwrap();
+    let on_a = Vec3::new(10.0, 10.0, 0.0);
+    // both faces lie on the plane z = 0: A's trims hold the point
+    let holds = |f: usize| {
+        let trims = crate::iso::FaceTrims::new(&body, f).unwrap();
+        trims.uv_of(on_a, 1e-6).is_some_and(|uv| trims.contains(uv, [1e-6; 2]))
+    };
+    let face = (0..2).find(|&f| holds(f)).unwrap();
+    let r = offset_on_face(&body, face, OffsetFrom::Edge(Vec3::new(10.0, 0.0, 0.0)), 5.0, on_a, TOL).unwrap();
+    let total: f64 = r.curves.iter().map(length).sum();
+    assert!((total - 20.0).abs() < 1e-3 && r.curves.iter().all(|c| points(c, 16).iter().all(|p| (p.y - 5.0).abs() < 1e-6)), "{total} {r:?}");
+    assert!(!continued(&r), "{r:?}");
+    assert!(r.warnings.iter().any(|w| w.contains("folds over itself")), "{r:?}");
+}
+
+/// A stop met anywhere in an offset comes back as a stop, never as an offset with a part missing.
+/// On the issue's sheet (#34046), from the plane's bottom edge (its chain runs on along the
+/// cylinder's arc) and from that offset's own two curves (the second a part on the joined
+/// cylinder): cancelled at any of 32 polls spread over the whole call, the last among them, it is
+/// `Stopped`; with a limit on each kernel call's work, from none up, it is `Stopped` until the
+/// limit is enough for every call, and then what it is without one.
+#[test]
+fn a_stop_in_any_part_of_an_offset_comes_back_as_a_stop() {
+    use solidcore_ops::cancel::{self, CancelToken};
+    use solidcore_ops::fuel::{self, Fuel};
+    let quarter = Seg2::Arc { center: Vec2::new(20.0, 10.0), radius: 10.0, start: -PI / 2.0, sweep: PI / 2.0 };
+    let body = extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(20.0, 0.0) }, quarter]], 0.0, 10.0).unwrap();
+    let on_plane = Vec3::new(10.0, 0.0, 9.0);
+    let plane = (0..2).find(|&f| crate::iso::FaceTrims::new(&body, f).unwrap().uv_of(on_plane, 1e-6).is_some()).unwrap();
+    let edge = || offset_on_face(&body, plane, OffsetFrom::Edge(Vec3::new(10.0, 0.0, 0.0)), 5.0, on_plane, TOL);
+    let first = edge().unwrap();
+    assert!(continued(&first), "{first:?}");
+    let curves = || offset_on_face(&body, plane, OffsetFrom::Curves(&first.curves), 3.0, on_plane, TOL);
+    let calls: [(&str, &dyn Fn() -> Result<FaceOffset>); 2] = [("edge", &edge), ("curves", &curves)];
+    let mut lost = Vec::new();
+    for (from, call) in calls {
+        let whole = call().unwrap();
+        assert!(continued(&whole) && whole.warnings.is_empty(), "{from}: {whole:?}");
+        let counting = CancelToken::after_polls(u64::MAX);
+        assert_eq!(cancel::within(&counting, call).unwrap(), whole, "{from}");
+        let polls = counting.polls().unwrap();
+        assert!(polls >= 32, "{from}: {polls} polls");
+        for i in 1..=32 {
+            let at = polls * i / 32;
+            let r = cancel::within(&CancelToken::after_polls(at), call);
+            if !matches!(r, Err(KernelError::Stopped(_))) {
+                lost.push(format!("{from}, cancelled at poll {at} of {polls}: {r:?}"));
+            }
+        }
+        let (mut stopped, mut enough) = (0, false);
+        for limit in std::iter::once(0).chain((0..40).map(|i| 1u64 << i)) {
+            match fuel::within(Fuel::Limit(limit), call) {
+                Err(KernelError::Stopped(_)) => stopped += 1,
+                Ok(r) if r == whole => {
+                    enough = true;
+                    break;
+                }
+                r => lost.push(format!("{from}, {limit} units a call: {r:?}")),
+            }
+        }
+        if stopped == 0 {
+            lost.push(format!("{from}: no limit stopped it"));
+        }
+        if !enough {
+            lost.push(format!("{from}: no limit was enough"));
+        }
+    }
+    assert!(lost.is_empty(), "{} stops lost:\n{}", lost.len(), lost.join("\n"));
+}
+
+/// An offset that folds where its source bends more tightly than the distance is made in bounded
+/// work (#35320, minutes before). A spline on the plane of the issue's sheet (#34046), 60 tall
+/// here, through (2, 12), (9, 21), (16, 30), (18, 31.5) and (19.5, 32) in x and z, its smallest
+/// radius 4.4 near (18, 31.5), offset 8 toward (18, 20): it folds, so the runs that stay are
+/// searched for and fitted up to where the fold starts, some of their geodesics crossing onto the
+/// cylinder. The work is counted in the kernel's polls (a poll a step of each geodesic carried on),
+/// the same on every machine: about 84,000, against 6 million with each probe and leg fitted.
+#[test]
+fn an_offset_that_folds_beside_a_smooth_edge_is_made_in_bounded_work() {
+    let quarter = Seg2::Arc { center: Vec2::new(20.0, 10.0), radius: 10.0, start: -PI / 2.0, sweep: PI / 2.0 };
+    let body = extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(20.0, 0.0) }, quarter]], 0.0, 60.0).unwrap();
+    let toward = Vec3::new(18.0, 0.0, 20.0);
+    let plane = (0..2).find(|&f| crate::iso::FaceTrims::new(&body, f).unwrap().uv_of(toward, 1e-6).is_some()).unwrap();
+    // the C2 cubic through those points with no curvature at its ends, on their chord lengths
+    let end = 26.884647;
+    let points = [
+        [2.0, 0.0, 12.0],
+        [4.396271, 0.0, 14.95412],
+        [9.188813, 0.0, 20.862359],
+        [13.66872, 0.0, 28.029257],
+        [17.660379, 0.0, 31.503025],
+        [18.986303, 0.0, 31.861224],
+        [19.5, 0.0, 32.0],
+    ];
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 11.401754, 22.803509, 25.303509, end, end, end, end];
+    let source = [(brep::Curve::Spline { knots, points: points.to_vec() }, [0.0, end])];
+    let counting = solidcore_ops::cancel::CancelToken::after_polls(u64::MAX);
+    let r = solidcore_ops::cancel::within(&counting, || offset_on_face(&body, plane, OffsetFrom::Curves(&source), 8.0, toward, TOL)).unwrap();
+    let polls = counting.polls().unwrap();
+    assert!(r.clipped && !r.curves.is_empty(), "{r:?}");
+    // the reason some of it is missing: a fold, not the outline
+    assert!(r.warnings.len() == 1 && r.warnings[0].contains("folds"), "{r:?}");
+    assert!(polls <= 500_000, "{polls} polls");
+}
+
+/// The offset of what is picked is refused where none of its own is left, whatever runs on from it
+/// (#34046), as a face alone refuses it. Two coplanar sheets sewn along x = 20: A, x in [0, 20] and
+/// y in [0, 5], and B, x in [20, 40] and y in [0, 20], whose bottom edges run on into each other.
+/// From A's, 3 up, the offset is the line y = 3 over both, 20 on each; 8 up it is off A everywhere,
+/// though B's, the line y = 8, is there. From B's edge that is the picked one's own, and stays.
+#[test]
+fn an_offset_with_nothing_left_of_the_picked_edges_own_is_refused() {
+    let patch = |corners: &[[f64; 2]]| {
+        let corners: Vec<Vec2> = corners.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+        patch_region(&Plane::XY, &Region2 { outer: Loop2::polygon(&corners), holes: vec![] }).unwrap()
+    };
+    let a = patch(&[[0.0, 0.0], [20.0, 0.0], [20.0, 5.0], [0.0, 5.0]]);
+    let b = patch(&[[20.0, 0.0], [40.0, 0.0], [40.0, 20.0], [20.0, 20.0], [20.0, 5.0]]);
+    let body = stitch(&[&a, &b], 1e-6).unwrap();
+    let holding = |p: Vec3| {
+        let holds = |f: usize| {
+            let trims = crate::iso::FaceTrims::new(&body, f).unwrap();
+            trims.uv_of(p, 1e-6).is_some_and(|uv| trims.contains(uv, [1e-6; 2]))
+        };
+        (0..2).find(|&f| holds(f)).unwrap()
+    };
+    let from = |x: f64, distance: f64| {
+        let on = Vec3::new(x, 2.0, 0.0);
+        offset_on_face(&body, holding(on), OffsetFrom::Edge(Vec3::new(x, 0.0, 0.0)), distance, on, TOL)
+    };
+    let both = from(10.0, 3.0).unwrap();
+    assert!(continued(&both), "{both:?}");
+    let total: f64 = both.curves.iter().map(length).sum();
+    assert!((total - 40.0).abs() < 1e-3, "{total} {both:?}");
+    let e = from(10.0, 8.0).unwrap_err().to_string();
+    assert!(e.contains("runs off the face everywhere"), "{e}");
+    let own = from(30.0, 8.0).unwrap();
+    assert!(!continued(&own), "{own:?}");
+    let total: f64 = own.curves.iter().map(length).sum();
+    assert!((total - 20.0).abs() < 1e-3, "{total} {own:?}");
+}
+
+/// The plane z = 0 patch of the polygon `corners`.
+fn flat(corners: &[[f64; 2]]) -> Body {
+    let corners: Vec<Vec2> = corners.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+    patch_region(&Plane::XY, &Region2 { outer: Loop2::polygon(&corners), holes: vec![] }).unwrap()
+}
+
+/// The face of `body` within whose trims `p` lies.
+fn face_at(body: &Body, p: Vec3) -> usize {
+    let holds = |f: usize| {
+        let trims = crate::iso::FaceTrims::new(body, f).unwrap();
+        trims.uv_of(p, 1e-6).is_some_and(|uv| trims.contains(uv, [1e-6; 2]))
+    };
+    (0..body.record().faces.len()).find(|&f| holds(f)).unwrap()
+}
+
+/// A piece of the source gives no curve where its offset only touches the faces beside it. Three
+/// coplanar sheets in a row, 20 wide each: L and R, 20 tall, and M between them, 5 tall, their
+/// bottom edges one line. Offset 8 up, L's and R's edges give the line y = 8 over each, 20 long.
+/// M's is off M everywhere, and at both its ends, where a geodesic runs up beside L or R within the
+/// reading of a point as on them, there is no curve and no stop at y = 8. From M's edge nothing of
+/// its own is left: refused.
+#[test]
+fn a_piece_between_two_others_that_only_touches_them_gives_no_curve() {
+    let l = flat(&[[0.0, 0.0], [20.0, 0.0], [20.0, 5.0], [20.0, 20.0], [0.0, 20.0]]);
+    let m = flat(&[[20.0, 0.0], [40.0, 0.0], [40.0, 5.0], [20.0, 5.0]]);
+    let r = flat(&[[40.0, 0.0], [60.0, 0.0], [60.0, 20.0], [40.0, 20.0], [40.0, 5.0]]);
+    let body = stitch(&[&l, &m, &r], 1e-6).unwrap();
+    let from = |x: f64| {
+        let on = Vec3::new(x, 2.0, 0.0);
+        offset_on_face(&body, face_at(&body, on), OffsetFrom::Edge(Vec3::new(x, 0.0, 0.0)), 8.0, on, TOL)
+    };
+    for (x, first, second) in [(10.0, 0.0, 40.0), (50.0, 40.0, 0.0)] {
+        let o = from(x).unwrap();
+        assert_eq!(o.curves.len(), 2, "{o:?}");
+        assert_eq!(o.pieces[0], OffsetPiece::Picked, "{o:?}");
+        assert!(matches!(o.pieces[1], OffsetPiece::Edge(_)), "{o:?}");
+        for (c, x0) in o.curves.iter().zip([first, second]) {
+            assert!(same_ends(ends(c), Vec3::new(x0, 8.0, 0.0), Vec3::new(x0 + 20.0, 8.0, 0.0), 1e-6), "{o:?}");
+        }
+        assert!(o.clipped && o.stopped_at.iter().all(|p| p.y.abs() < 1e-9), "{o:?}");
+    }
+    let e = from(30.0).unwrap_err().to_string();
+    assert!(e.contains("runs off the face everywhere"), "{e}");
+}
+
+/// The same beside a curved face. The issue's sheet (#34046) 5 tall, the plane x in [0, 20] and the
+/// quarter cylinder R10 tangent to it, with the cylinder alone going on up to 20. Offset 8 up, the
+/// plane's bottom edge has nothing of its own left, whatever its end does beside the cylinder:
+/// refused. The cylinder's bottom arc is the quarter circle at z = 8, 5 π long, all its own.
+#[test]
+fn a_piece_that_only_touches_a_curved_face_gives_no_curve() {
+    let quarter = Seg2::Arc { center: Vec2::new(20.0, 10.0), radius: 10.0, start: -PI / 2.0, sweep: PI / 2.0 };
+    let line = Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(20.0, 0.0) };
+    let low = extrude_sheet(&Plane::XY, &[vec![line, quarter]], 0.0, 5.0).unwrap();
+    let high = extrude_sheet(&Plane::XY, &[vec![quarter]], 5.0, 20.0).unwrap();
+    let body = stitch(&[&low, &high], 1e-6).unwrap();
+    let on_plane = Vec3::new(10.0, 0.0, 2.0);
+    let e = offset_on_face(&body, face_at(&body, on_plane), OffsetFrom::Edge(Vec3::new(10.0, 0.0, 0.0)), 8.0, on_plane, TOL);
+    let e = e.unwrap_err().to_string();
+    assert!(e.contains("runs off the face everywhere"), "{e}");
+    let round = |z: f64| Vec3::new(20.0 + 10.0 * (-0.5f64).det_cos(), 10.0 + 10.0 * (-0.5f64).det_sin(), z);
+    let o = offset_on_face(&body, face_at(&body, round(2.0)), OffsetFrom::Edge(round(0.0)), 8.0, round(2.0), TOL).unwrap();
+    assert!(!continued(&o), "{o:?}");
+    assert!(o.curves.iter().all(|c| points(c, 16).iter().all(|p| (p.z - 8.0).abs() < 1e-3)), "{o:?}");
+    let total: f64 = o.curves.iter().map(length).sum();
+    assert!((total - 5.0 * PI).abs() < 2e-3, "{total} {o:?}");
+}
+
+/// What the picked face gives alone is kept, however short: nothing main offsets is refused. The
+/// triangle (0, 0), (20, 0), (10, 10), alone and with a square sewn on below it. The line y = 1 from
+/// x = 5 to 15, offset up to 1e-5 below the apex, is on the triangle for 2e-5 about x = 10, widened
+/// by the reading of its sides (about 1e-4 in all): shorter than the tolerance 1e-3, and there.
+#[test]
+fn a_short_piece_the_face_has_alone_is_kept_beside_a_joined_face() {
+    let a = flat(&[[0.0, 0.0], [20.0, 0.0], [10.0, 10.0]]);
+    let b = flat(&[[0.0, -10.0], [20.0, -10.0], [20.0, 0.0], [0.0, 0.0]]);
+    let joined = stitch(&[&a, &b], 1e-6).unwrap();
+    let source = [(brep::Curve::Line { start: [5.0, 1.0, 0.0], end: [15.0, 1.0, 0.0] }, [0.0, 1.0])];
+    let toward = Vec3::new(10.0, 5.0, 0.0);
+    for body in [&a, &joined] {
+        let o = offset_on_face(body, face_at(body, toward), OffsetFrom::Curves(&source), 9.0 - 1e-5, toward, 1e-3).unwrap();
+        assert_eq!((o.curves.len(), &o.pieces[..]), (1, &[OffsetPiece::Picked][..]), "{o:?}");
+        assert!(o.clipped && length(&o.curves[0]) < 1e-3, "{o:?}");
+        assert!(points(&o.curves[0], 4).iter().all(|p| p.dist(Vec3::new(10.0, 10.0, 0.0)) < 1e-3), "{o:?}");
+    }
+}
+
+/// A source curve on a joined face that only touches the picked one is offset whole from its own.
+/// Two coplanar squares sewn along x = 20, 20 wide each. The line y = 3 over the second starts on
+/// the seam, within the first one's reading; picked on the first and offset 2 up it is the one line
+/// y = 5 from x = 20 to 40, of the second face, with no piece of the first's.
+#[test]
+fn a_source_that_only_touches_the_picked_face_is_offset_whole_from_its_own() {
+    let a = flat(&[[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]]);
+    let b = flat(&[[20.0, 0.0], [40.0, 0.0], [40.0, 20.0], [20.0, 20.0]]);
+    let body = stitch(&[&a, &b], 1e-6).unwrap();
+    let (picked, other) = (face_at(&body, Vec3::new(10.0, 10.0, 0.0)), face_at(&body, Vec3::new(30.0, 10.0, 0.0)));
+    let source = [(brep::Curve::Line { start: [20.0, 3.0, 0.0], end: [40.0, 3.0, 0.0] }, [0.0, 1.0])];
+    let o = offset_on_face(&body, picked, OffsetFrom::Curves(&source), 2.0, Vec3::new(30.0, 10.0, 0.0), TOL).unwrap();
+    assert_eq!((o.curves.len(), &o.pieces[..]), (1, &[OffsetPiece::Face(other)][..]), "{o:?}");
+    assert!(same_ends(ends(&o.curves[0]), Vec3::new(20.0, 5.0, 0.0), Vec3::new(40.0, 5.0, 0.0), 1e-6), "{o:?}");
+}
+
+/// Tolerances whose reading past x = 20, 20 - (20 - t), rounds to either side of t.
+const ROUNDED: [f64; 5] = [9e-5, 1e-4, 1.1e-4, 1.5e-4, 2e-4];
+
+/// A touch as long as the reading itself is left out, whichever way its length rounds. A solid 20
+/// tall whose front, corner and right side are smooth: the profile (0, 0)-(20, 0), the quarter
+/// circle R10 about (20, 10), (30, 10)-(30, 30), (0, 30). Its front is notched from the top down to
+/// z = 5, from x = 8 to 20, where the corner starts. The front's bottom edge offset 8 up, over the
+/// notch, is the front's own from x = 0 to 8, 8 long, and has nothing at x = 20, though it reads as
+/// on the corner for one reading before it. The corner's and the side's edges give 5 π and 20.
+/// Notched from x = -1 the front has nothing of its own left: refused.
+#[test]
+fn a_touch_as_long_as_the_reading_is_left_out_however_it_rounds() {
+    let line = |a: [f64; 2], b: [f64; 2]| Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) };
+    let segs = vec![
+        line([0.0, 0.0], [20.0, 0.0]),
+        Seg2::Arc { center: Vec2::new(20.0, 10.0), radius: 10.0, start: -PI / 2.0, sweep: PI / 2.0 },
+        line([30.0, 10.0], [30.0, 30.0]),
+        line([30.0, 30.0], [0.0, 30.0]),
+        line([0.0, 30.0], [0.0, 0.0]),
+    ];
+    let block = extrude(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], 0.0, 20.0).unwrap().remove(0);
+    let notched = |from: f64| {
+        let notch = box_solid(Vec3::new(from, -5.0, 5.0), Vec3::new(20.0, 5.0, 25.0)).unwrap();
+        boolean(&block, &notch, BoolOp::Cut).unwrap().unwrap()
+    };
+    let on = Vec3::new(4.0, 0.0, 2.0);
+    let offset =
+        |body: &Body, tolerance: f64| offset_on_face(body, face_at(body, on), OffsetFrom::Edge(Vec3::new(4.0, 0.0, 0.0)), 8.0, on, tolerance);
+    let (some, none) = (notched(8.0), notched(-1.0));
+    for tolerance in ROUNDED {
+        let o = offset(&some, tolerance).unwrap();
+        assert_eq!(o.pieces.iter().filter(|p| **p == OffsetPiece::Picked).count(), 1, "{tolerance}: {o:?}");
+        assert_eq!(o.pieces[0], OffsetPiece::Picked, "{tolerance}: {o:?}");
+        assert!(same_ends(ends(&o.curves[0]), Vec3::new(0.0, 0.0, 8.0), Vec3::new(8.0, 0.0, 8.0), 1e-3), "{tolerance}: {o:?}");
+        let onward: f64 = o.curves[1..].iter().map(length).sum();
+        assert!((onward - (5.0 * PI + 20.0)).abs() < 1e-3, "{tolerance}: {onward} {o:?}");
+        // it stops where the notch cuts it and at the chain's two ends, not beside the corner
+        assert!(o.stopped_at.iter().all(|p| p.dist(Vec3::new(20.0, 0.0, 8.0)) > 1.0), "{tolerance}: {o:?}");
+        let e = offset(&none, tolerance).unwrap_err().to_string();
+        assert!(e.contains("runs off the face everywhere"), "{tolerance}: {e}");
+    }
+}
+
+/// The same of a source curve. The issue's sheet (#34046) 20 tall, the plane x in [0, 20] and the
+/// quarter cylinder R10 tangent to it. The line z = 3 over the plane ends on the seam, where it
+/// reads as on the cylinder for one reading; picked on the cylinder and offset 2 up it is the one
+/// line z = 5 from x = 0 to 20, the plane's, with no piece of the cylinder's.
+#[test]
+fn a_source_that_touches_a_curved_face_for_the_reading_is_offset_whole() {
+    let quarter = Seg2::Arc { center: Vec2::new(20.0, 10.0), radius: 10.0, start: -PI / 2.0, sweep: PI / 2.0 };
+    let line = Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(20.0, 0.0) };
+    let body = extrude_sheet(&Plane::XY, &[vec![line, quarter]], 0.0, 20.0).unwrap();
+    let toward = Vec3::new(20.0 + 10.0 * (-0.5f64).det_cos(), 10.0 + 10.0 * (-0.5f64).det_sin(), 12.0);
+    let (picked, plane) = (face_at(&body, toward), face_at(&body, Vec3::new(10.0, 0.0, 10.0)));
+    let source = [(brep::Curve::Line { start: [0.0, 0.0, 3.0], end: [20.0, 0.0, 3.0] }, [0.0, 1.0])];
+    for tolerance in ROUNDED {
+        let o = offset_on_face(&body, picked, OffsetFrom::Curves(&source), 2.0, toward, tolerance).unwrap();
+        assert_eq!((o.curves.len(), &o.pieces[..]), (1, &[OffsetPiece::Face(plane)][..]), "{tolerance}: {o:?}");
+        assert!(same_ends(ends(&o.curves[0]), Vec3::new(0.0, 0.0, 5.0), Vec3::new(20.0, 0.0, 5.0), 1e-6), "{tolerance}: {o:?}");
+    }
+}
+
+/// A short part of a source that no other face has is offset, not taken for a touch. Two coplanar
+/// squares sewn along x = 20, 20 wide each, and the line y = 3 from x = 19.985 to 40, picked on the
+/// second and offset 2 up at the tolerance 0.01: 0.015 of it is on the first, between one and two
+/// readings of a point as on a face (0.01) long. The offset is y = 5 over all of it, 20.015 long, the
+/// second's part first, with nothing cut. The same of a part shorter than one reading: the line from
+/// x = 10 to 20.008, picked on the first, has 0.008 on the second, and its offset is 10.008 long.
+#[test]
+fn a_short_part_of_a_source_on_a_joined_face_is_offset_too() {
+    let a = flat(&[[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]]);
+    let b = flat(&[[20.0, 0.0], [40.0, 0.0], [40.0, 20.0], [20.0, 20.0]]);
+    let body = stitch(&[&a, &b], 1e-6).unwrap();
+    let (first, second) = (face_at(&body, Vec3::new(10.0, 10.0, 0.0)), face_at(&body, Vec3::new(30.0, 10.0, 0.0)));
+    for (from, to, picked, other, x) in [(19.985, 40.0, second, first, 30.0), (10.0, 20.008, first, second, 10.0)] {
+        let source = [(brep::Curve::Line { start: [from, 3.0, 0.0], end: [to, 3.0, 0.0] }, [0.0, 1.0])];
+        let o = offset_on_face(&body, picked, OffsetFrom::Curves(&source), 2.0, Vec3::new(x, 10.0, 0.0), 0.01).unwrap();
+        assert_eq!(o.pieces, [OffsetPiece::Picked, OffsetPiece::Face(other)], "{o:?}");
+        assert!(!o.clipped && o.warnings.is_empty(), "{o:?}");
+        let total: f64 = o.curves.iter().map(length).sum();
+        assert!((total - (to - from)).abs() < 1e-6, "{total} {o:?}");
+        assert!(o.curves.iter().all(|c| points(c, 4).iter().all(|p| (p.y - 5.0).abs() < 1e-6)), "{o:?}");
+    }
+}
+
+/// A source curve is parted between two curved faces at their shared edge, not where the picked
+/// one's reading ends past it. A half cylinder R10 about (20, 10), 20 tall, of two quarter faces that
+/// meet along the ruling through (30, 10). The arc at z = 3 round it, from the first face's far side
+/// or from 0.0015 rad (0.015 long) before the ruling, to the second's far side, offset 2 up at the
+/// tolerance 0.01 with either face picked: the arcs at z = 5, 10 long per radian, that meet on the
+/// ruling at (30, 10, 5). The 0.015 is longer than the reading (0.01), so it is not lost.
+#[test]
+fn a_source_over_two_curved_faces_is_parted_at_their_shared_edge() {
+    // Sewn from two sheets: extruded together, two arcs of one circle make one face.
+    let quarter = |start: f64| {
+        let arc = Seg2::Arc { center: Vec2::new(20.0, 10.0), radius: 10.0, start, sweep: PI / 2.0 };
+        extrude_sheet(&Plane::XY, &[vec![arc]], 0.0, 20.0).unwrap()
+    };
+    let body = stitch(&[&quarter(-PI / 2.0), &quarter(0.0)], 1e-6).unwrap();
+    // the point at `t` round from the first face's far side, the ruling they share at π / 2
+    let round = |t: f64, z: f64| Vec3::new(20.0 + 10.0 * t.det_sin(), 10.0 - 10.0 * t.det_cos(), z);
+    let frame = brep::Frame { origin: [20.0, 10.0, 3.0], x_axis: [0.0, -1.0, 0.0], y_axis: [1.0, 0.0, 0.0] };
+    let (first, second) = (face_at(&body, round(0.8, 3.0)), face_at(&body, round(2.3, 3.0)));
+    assert_ne!(first, second);
+    let seam = Vec3::new(30.0, 10.0, 5.0);
+    for from in [0.0, PI / 2.0 - 0.0015] {
+        let source = [(brep::Curve::Circle { frame: frame.clone(), radius: 10.0 }, [from, PI])];
+        let parts = [(first, round(from, 5.0), 10.0 * (PI / 2.0 - from)), (second, round(PI, 5.0), 5.0 * PI)];
+        for (picked, other, toward) in [(0, 1, 0.8), (1, 0, 2.3)] {
+            let faces = [first, second];
+            let o = offset_on_face(&body, faces[picked], OffsetFrom::Curves(&source), 2.0, round(toward, 12.0), 0.01).unwrap();
+            assert_eq!(o.pieces, [OffsetPiece::Picked, OffsetPiece::Face(faces[other])], "{from}: {o:?}");
+            assert!(!o.clipped && o.warnings.is_empty(), "{from}: {o:?}");
+            for (c, part) in o.curves.iter().zip([picked, other]) {
+                let (_, far, long) = parts[part];
+                assert!(same_ends(ends(c), far, seam, 1e-6), "{from}: {o:?}");
+                assert!((length(c) - long).abs() < 1e-4, "{from}: {} {o:?}", length(c));
+            }
+        }
+    }
+}
+
+/// A source curve that ends at a smooth edge at a shallow angle is offset from its own face alone,
+/// however long the next face reads it. The issue's sheet (#34046) 20 tall, the plane x in [0, 20]
+/// and the quarter cylinder R10 tangent to it, and on the plane the line from (18, 0, 3) that meets
+/// the seam x = 20 at 10°, 2 / sin 10° long: read as on the cylinder for one reading over sin 10°,
+/// almost six. Picked on the cylinder and offset 2 toward it, the sheet unrolled gives the parallel
+/// line as long, from x = 18 + 2 cos 10° at z = 3 - 2 sin 10°: one curve, the plane's. The same where
+/// the line stops 1e-5 short of the seam, still read as on the cylinder, and is that much shorter.
+#[test]
+fn a_source_that_ends_at_a_smooth_edge_at_a_shallow_angle_is_offset_from_its_own_face() {
+    let quarter = Seg2::Arc { center: Vec2::new(20.0, 10.0), radius: 10.0, start: -PI / 2.0, sweep: PI / 2.0 };
+    let line = Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(20.0, 0.0) };
+    let body = extrude_sheet(&Plane::XY, &[vec![line, quarter]], 0.0, 20.0).unwrap();
+    let round = |along: f64, z: f64| Vec3::new(20.0 + 10.0 * (along / 10.0).det_sin(), 10.0 - 10.0 * (along / 10.0).det_cos(), z);
+    let toward = round(5.0, 8.0);
+    let (picked, plane) = (face_at(&body, toward), face_at(&body, Vec3::new(10.0, 0.0, 10.0)));
+    let (sin, cos) = ((PI / 18.0).det_sin(), (PI / 18.0).det_cos());
+    for x in [20.0, 19.99999] {
+        let (long, top) = ((x - 18.0) / sin, 3.0 + (x - 18.0) * cos / sin);
+        let source = [(brep::Curve::Line { start: [18.0, 0.0, 3.0], end: [x, 0.0, top] }, [0.0, 1.0])];
+        let o = offset_on_face(&body, picked, OffsetFrom::Curves(&source), 2.0, toward, TOL).unwrap();
+        assert_eq!((o.curves.len(), &o.pieces[..]), (1, &[OffsetPiece::Face(plane)][..]), "{x}: {o:?}");
+        let (low, high) = (Vec3::new(18.0 + 2.0 * cos, 0.0, 3.0 - 2.0 * sin), round(x - 20.0 + 2.0 * cos, top - 2.0 * sin));
+        assert!(same_ends(ends(&o.curves[0]), low, high, 1e-3), "{x}: {o:?}");
+        assert!((length(&o.curves[0]) - long).abs() < 1e-3, "{x}: {} {o:?}", length(&o.curves[0]));
+    }
+}
+
+/// Where the whole body cannot be read for the faces that carry on, the offset stays on the face
+/// picked and says why; a body of one face has none, and says nothing. On the issue's sheet
+/// (#34046) the plane's bottom edge offset 5 is then the plane's own, z = 5 and 20 long.
+#[test]
+fn an_offset_on_a_body_that_cannot_be_read_whole_says_why_it_stays() {
+    let line = Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(20.0, 0.0) };
+    let quarter = Seg2::Arc { center: Vec2::new(20.0, 10.0), radius: 10.0, start: -PI / 2.0, sweep: PI / 2.0 };
+    for (profile, faces) in [(vec![line, quarter], 2), (vec![line], 1)] {
+        let body = extrude_sheet(&Plane::XY, &[profile], 0.0, 10.0).unwrap();
+        body.ops.refuse(crate::body::OpsRefusal { why: "surface derive failed".into(), internal: false });
+        let on_plane = Vec3::new(10.0, 0.0, 2.0);
+        let plane = (0..faces).find(|&f| crate::iso::FaceTrims::new(&body, f).unwrap().uv_of(on_plane, 1e-6).is_some()).unwrap();
+        let r = offset_on_face(&body, plane, OffsetFrom::Edge(Vec3::new(10.0, 0.0, 0.0)), 5.0, on_plane, TOL).unwrap();
+        let total: f64 = r.curves.iter().map(length).sum();
+        assert!((total - 20.0).abs() < 1e-6, "{total} {r:?}");
+        let said = r.warnings.iter().any(|w| w.contains("could not be read") && w.contains("surface derive failed"));
+        assert_eq!((said, r.warnings.len()), (faces > 1, faces - 1), "{r:?}");
+    }
+}
+
+/// An offset that does not cross onto a solid's fillet (#35318) ends at the face's edge whatever its
+/// tolerance, as before offsets ran on. A block 200 x 100 x 200 with its edge at (200, 0) rounded R10:
+/// the front ends at x = 190, though its surface runs on to x = 200. The line (100, 0, 50)-(160, 0,
+/// 130) on it offset 80 along (4, -3) / 5 starts at (164, 0, 2), and at x = 190 it has run 26 / 0.6 =
+/// 43.333 and is at z = 2 + 0.8 * 43.333 = 36.667. The front is read a millionth of the size (300) and
+/// 1e-7 past its edge. Read on the fillet too, tangent there, the straight line would run on until it
+/// is a tolerance off it: √(2 * 10 * 0.01) = 0.447 more in x at 0.01. The same at a twentieth of the
+/// size and at thirty times it. On a plane a straight distance is the distance along it, so measured
+/// straight it ends there too.
+#[test]
+fn an_offset_that_does_not_cross_ends_at_the_faces_edge_at_any_tolerance() {
+    for k in [0.05, 1.0, 30.0] {
+        let at = |x: f64, z: f64| Vec3::new(x * k, 0.0, z * k);
+        let block = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(200.0 * k, 100.0 * k, 200.0 * k)).unwrap();
+        let body = fillet(&block, &[at(200.0, 100.0)], 10.0 * k).unwrap();
+        let (start, end) = (at(100.0, 50.0), at(160.0, 130.0));
+        let source = [(brep::Curve::Line { start: start.into(), end: end.into() }, [0.0, 1.0])];
+        let toward = at(180.0, 50.0);
+        for (tolerance, measure) in [1e-4, 1e-2].into_iter().flat_map(|t| MEASURES.map(|m| (t, m))) {
+            let from = OffsetFrom::Curves(&source);
+            let o = offset_on_face_measured(&body, face_at(&body, toward), from, 80.0 * k, toward, tolerance, false, measure).unwrap();
+            assert_eq!((o.curves.len(), &o.pieces[..]), (1, &[OffsetPiece::Picked][..]), "{k} {tolerance}: {o:?}");
+            assert!(o.clipped, "{k} {tolerance}: {o:?}");
+            let past = 300.0 * k * 1e-6 + 1e-7;
+            // along the line the reading past the edge is 1 / 0.6 of that across it
+            let want = at(190.0, 2.0 + 26.0 * 4.0 / 3.0);
+            assert!(same_ends(ends(&o.curves[0]), at(164.0, 2.0), want, 1.01 * past / 0.6), "{k} {tolerance}: {:?} {want:?}", ends(&o.curves[0]));
+            assert!(o.stopped_at.iter().all(|p| p.dist(want) < 1.01 * past / 0.6) && !o.stopped_at.is_empty(), "{k} {tolerance}: {:?}", o.stopped_at);
+        }
+    }
+}
+
+/// Pieces of one face split in two are one surface: a geodesic that runs over the split ends on it,
+/// and the offset is whole over both.
+/// - The top of a block 40 x 20 x 10 split by the upright plane x + y / 2 = 25, from (25, 0) to (15,
+///   20): its left edge offset 20 is the line x = 20, over the split at y = 10, and offset 30 the line
+///   x = 30, all on the other piece, each 20 long, by either measure.
+/// - The cubic profile extruded 30 split by the plane z = 15 - (x - 20) / 2, from z = 25 at x = 0 to
+///   5 at x = 40: its bottom edge offset 20 is the profile at z = 20, over the split at x = 10, as
+///   long as it is on the sheet whole.
+#[test]
+fn an_offset_runs_over_the_split_of_a_face_in_two() {
+    let split = |body: &Body, on: Vec3, normal: Vec3| {
+        let tool = SplitTool::Plane(Plane::from_normal(on, normal).unwrap());
+        let out = split_faces(body, &[face_at(body, on)], &tool).unwrap();
+        assert_eq!(out.record().faces.len(), body.record().faces.len() + 1);
+        out
+    };
+    let block = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(40.0, 20.0, 10.0)).unwrap();
+    let body = split(&block, Vec3::new(20.0, 10.0, 10.0), Vec3::new(1.0, 0.5, 0.0));
+    let on = Vec3::new(5.0, 10.0, 10.0);
+    let cases = [(20.0, TOL), (30.0, TOL), (20.0, 1e-2), (30.0, 1e-2)];
+    for ((distance, tolerance), measure) in cases.into_iter().flat_map(|c| MEASURES.map(|m| (c, m))) {
+        let from = OffsetFrom::Edge(Vec3::new(0.0, 10.0, 10.0));
+        let o = offset_on_face_measured(&body, face_at(&body, on), from, distance, on, tolerance, false, measure).unwrap();
+        assert!(o.curves.len() == 1 && !o.clipped, "{o:?}");
+        let want = [Vec3::new(distance, 0.0, 10.0), Vec3::new(distance, 20.0, 10.0)];
+        assert!(same_ends(ends(&o.curves[0]), want[0], want[1], 1e-6), "{o:?}");
+    }
+
+    let (sheet, _) = spline_sheet();
+    let body = split(&sheet, Vec3::new(20.0, 2.5, 15.0), Vec3::new(0.5, 0.0, 1.0));
+    let (edge, on) = (Vec3::new(20.0, 2.5, 0.0), Vec3::new(20.0, 2.5, 5.0));
+    let offset = |body: &Body| offset_on_face(body, face_at(body, on), OffsetFrom::Edge(edge), 20.0, on, TOL).unwrap();
+    let (whole, o) = (offset(&sheet), offset(&body));
+    assert!(o.curves.len() == 1 && !o.clipped, "{o:?}");
+    assert!(points(&o.curves[0], 64).iter().all(|p| (p.z - 20.0).abs() < 1e-3), "{o:?}");
+    assert!((length(&o.curves[0]) - length(&whole.curves[0])).abs() < 1e-3, "{o:?} {whole:?}");
+}
+
+/// A gap narrower than the offset's stations are apart ends at the face's edge too. A plate 200 x 100 x
+/// 10 with a hole R1 at (103.1, 50), its rim rounded R1: the top ends on the circle R2 round it. The
+/// edge y = 0 offset 50 runs through the hole's centre, so it stops at x = 101.1 and goes on from
+/// 105.1. Its first 33 geodesics are 200 / 32 = 6.25 apart, at 100 and 106.25 there, and all end on the
+/// top; read on the rounded rim as well, the line would run √(2 * 1 * 0.01) = 0.141 further over it.
+/// The same by either measure, on a plane.
+#[test]
+fn an_offset_over_a_small_rounded_hole_ends_at_its_rim() {
+    let plate = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(200.0, 100.0, 10.0)).unwrap();
+    let drill = cylinder(Vec3::new(103.1, 50.0, -5.0), Vec3::new(0.0, 0.0, 1.0), 1.0, 20.0).unwrap();
+    let holed = boolean(&plate, &drill, BoolOp::Cut).unwrap().unwrap();
+    let body = fillet(&holed, &[Vec3::new(104.1, 50.0, 10.0)], 1.0).unwrap();
+    let on = Vec3::new(20.0, 20.0, 10.0);
+    let past = f64::sqrt(200.0 * 200.0 + 100.0 * 100.0 + 10.0 * 10.0) * 1e-6 + 1e-7;
+    for (tolerance, measure) in [1e-4, 1e-2].into_iter().flat_map(|t| MEASURES.map(|m| (t, m))) {
+        let from = OffsetFrom::Edge(Vec3::new(20.0, 0.0, 10.0));
+        let o = offset_on_face_measured(&body, face_at(&body, on), from, 50.0, on, tolerance, false, measure).unwrap();
+        assert!(o.clipped && o.curves.len() == 2, "{tolerance}: {o:?}");
+        for [a, b] in [[0.0, 101.1], [105.1, 200.0]] {
+            let (a, b) = (Vec3::new(a, 50.0, 10.0), Vec3::new(b, 50.0, 10.0));
+            assert!(o.curves.iter().any(|c| same_ends(ends(c), a, b, 1.01 * past)), "{tolerance}: {a:?} {b:?} {o:?}");
+        }
+    }
+}
+
+/// Two faces in one plane with others between them are not one face. A block 100 x 20 x 20 with a
+/// half-round groove R5 across its top at x = 50, its rims rounded R1: the top is two faces, up to x =
+/// 50 - √(6² - 1²) = 44.084 and from 55.916, joined smoothly through the groove. Straight on over the
+/// groove the left edge offset 60 would be the line x = 60 on the far one, but the way there along the
+/// faces is longer; it is refused as 47, which ends over the groove, is. Measured straight too: the
+/// straightest path from the edge that far off runs past the top's rim.
+#[test]
+fn an_offset_does_not_run_straight_over_a_groove_onto_the_same_plane() {
+    let block = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(100.0, 20.0, 20.0)).unwrap();
+    let mill = cylinder(Vec3::new(50.0, -5.0, 20.0), Vec3::new(0.0, 1.0, 0.0), 5.0, 30.0).unwrap();
+    let grooved = boolean(&block, &mill, BoolOp::Cut).unwrap().unwrap();
+    let body = fillet(&grooved, &[Vec3::new(45.0, 10.0, 20.0), Vec3::new(55.0, 10.0, 20.0)], 1.0).unwrap();
+    let on = Vec3::new(10.0, 10.0, 20.0);
+    for measure in MEASURES {
+        let offset = |distance: f64| {
+            let from = OffsetFrom::Edge(Vec3::new(0.0, 10.0, 20.0));
+            offset_on_face_measured(&body, face_at(&body, on), from, distance, on, 1e-2, false, measure)
+        };
+        let o = offset(44.0).unwrap();
+        assert!(o.curves.len() == 1 && !o.clipped, "{o:?}");
+        for distance in [47.0, 60.0] {
+            let e = offset(distance).unwrap_err().to_string();
+            assert!(e.contains("runs off the face everywhere"), "{measure:?} {distance}: {e}");
+        }
+    }
 }
 
 /// A piece of an edge's tangent chain that cannot be offset is left out (the chain stops before
 /// it); measured straight, only where it leaves the faces: one the straight distance does not
-/// reach, or any other refusal, refuses the offset as the picked edge would (#34047): the kernel's own refusal, read from a ruling of three quarters of a cylinder R10
-/// offset 25 (its chord grows to 20 half way round, then shrinks).
+/// reach, or any other refusal, refuses the offset as the picked edge would (#34047): the kernel's
+/// own refusal, read from a ruling of three quarters of a cylinder R10 offset 25 (its chord grows to
+/// 20 half way round, then shrinks).
 #[test]
 fn a_chained_piece_out_of_straight_reach_refuses_the_offset() {
     let arc = Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: 0.0, sweep: 1.5 * PI };

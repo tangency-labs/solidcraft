@@ -553,6 +553,151 @@ fn offset_curve_runs_on_across_a_smooth_edge() {
     }
 }
 
+/// A large tolerance is not a reason to take a curve off the face as on it: the line (2, 1, 5)-
+/// (18, 1, 5) of a 3D sketch (a control point spline through (10, 1, 5)) misses the plane y = 0
+/// by 1 mm, and offset 3 at the tolerance 1 it is refused as not on the face, both where the
+/// plane runs on across the smooth edge onto the quarter cylinder (the reading is capped at a
+/// thousandth of the sheet's size, its box's diagonal √(30² + 10² + 10²) = 33.2, so 0.033) and
+/// on the plane alone (main's reading, a millionth of the size). The same line on the plane,
+/// y = 0, is offset at that tolerance: the line z = 2 (16 long) toward the face point at z = 2.
+#[test]
+fn offset_curve_at_a_large_tolerance_refuses_a_curve_1_mm_off_the_face() {
+    for more in [vec![arc()], vec![]] {
+        let mut s = crate::session();
+        tangent_sheet(&mut s, &more);
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create3d", json!({"name": "L"}));
+        let id = |r: Value| r["curves"][0].as_str().unwrap().to_string();
+        // control point splines through three points on a line: the line itself, with an exact
+        // form to offset (a 3D sketch line has none)
+        let line = |y: i32| json!({"points": [[2, y, 5], [10, y, 5], [18, y, 5]]});
+        let off = id(run(&mut s, "sketch.spline3d.control_point", line(1)));
+        let on = id(run(&mut s, "sketch.spline3d.control_point", line(0)));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create3d", json!({"name": "O"}));
+        let call = |curve: &str| json!({"face": [10, 0, 2], "body": "W", "from": {"sketch": "L", "curve": curve}, "distance": 3, "tolerance": 1});
+        let e = s.execute("surface.offset_curve", &call(&off)).unwrap_err().to_string();
+        assert!(e.contains("not on the face"), "{} faces: {e}", more.len() + 1);
+        let r = run(&mut s, "surface.offset_curve", call(&on));
+        let p = wire_points(&s, &r, 8);
+        assert_eq!(p.len(), 1, "{r}");
+        assert!(p[0].iter().all(|q| (q.z - 2.0).abs() < 1e-6 && q.y.abs() < 1e-6), "{:?}", p[0]);
+        assert!((length(&p[0]) - 16.0).abs() < 1e-6, "{}", length(&p[0]));
+    }
+}
+
+/// Where carrying on fails, the reply says why. On the issue's sheet the straight 3D sketch curve
+/// (14, 0, 5)-(17, 0, 9), 5 long, offset 5 toward +x along (4, -3) / 5 runs (18, 0, 2)-(21, 0, 6)
+/// unrolled, across the smooth edge x = 20 at 2/3 of it: it is carried on and nothing is said. On a
+/// plane 200 long into a quarter cylinder R0.25 and a plane up from it, 200 tall, the line
+/// (100, 0, 50)-(160, 0, 130), offset 80 along (4, -3) / 5, is (164, 0, 2)-(224, 0, 82) unrolled:
+/// over so small a cylinder no fit follows it within 1e-4 (the curvature jumps by 1.44 at the
+/// edge), so it stays on the plane, straight to (200, 0, 50) and 60 long, with the reason.
+#[test]
+fn offset_curve_says_why_it_was_not_carried_on() {
+    // the straight 3D sketch curve through three points, then the sketch the offset goes in
+    let source = |s: &mut Session, points: Value| -> String {
+        run(s, "sketch.create3d", json!({"name": "L"}));
+        let r = run(s, "sketch.spline3d.control_point", json!({ "points": points }));
+        run(s, "sketch.finish", json!({}));
+        run(s, "sketch.create3d", json!({"name": "O"}));
+        r["curves"][0].as_str().unwrap().to_string()
+    };
+    let mut s = crate::session();
+    tangent_sheet(&mut s, &[arc()]);
+    run(&mut s, "sketch.finish", json!({}));
+    let curve = source(&mut s, json!([[14, 0, 5], [15.5, 0, 7], [17, 0, 9]]));
+    let r = run(
+        &mut s,
+        "surface.offset_curve",
+        json!({"face": [18, 0, 4], "body": "W", "from": {"sketch": "L", "curve": curve}, "distance": 5, "tolerance": 1e-4}),
+    );
+    let total: f64 = wire_points(&s, &r, 400).iter().map(|p| length(p)).sum();
+    assert!((total - 5.0).abs() < 1e-3, "{total} {r}");
+    assert!(r.get("warnings").is_none(), "{r}");
+
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [200, 0]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [200, 0.25], "start": [200, 0], "end": [200.25, 0.25]}));
+    run(&mut s, "sketch.line", json!({"points": [[200.25, 0.25], [200.25, 100]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1", "a1", "l2"], "distance": 200, "body_name": "W"}));
+    let curve = source(&mut s, json!([[100, 0, 50], [130, 0, 90], [160, 0, 130]]));
+    let r = run(
+        &mut s,
+        "surface.offset_curve",
+        json!({"face": [180, 0, 50], "body": "W", "from": {"sketch": "L", "curve": curve}, "distance": 80, "tolerance": 1e-4}),
+    );
+    let total: f64 = wire_points(&s, &r, 400).iter().map(|p| length(p)).sum();
+    assert!((total - 60.0).abs() < 1e-3, "{total} {r}");
+    let said = r["warnings"].as_array().unwrap();
+    assert_eq!(said.len(), 1, "{r}");
+    assert!(said[0].as_str().unwrap().contains("not carried on across a smooth edge"), "{r}");
+}
+
+/// An offset that is no longer carried on after a change of the model says so on its sketch, as the
+/// command says it of one just made. The sheet is extruded 200 up from the lines (0, 0)-(200, 0) and
+/// (200, 0)-(200, 100) with their corner rounded R`r`, so each face's surface ends at the smooth edge
+/// (a fillet of a solid leaves the faces beside it their whole surfaces, and an offset does not cross
+/// onto it yet, #35318). The line (100, 0, 50)-(160, 0, 130) on the front, offset 80 along
+/// (4, -3) / 5, is (164, 0, 2)-(224, 0, 82) unrolled, √(60² + 80²) = 100 long.
+/// - With r = 10 the front ends at x = 190 and the corner is 5 π = 15.708 round, so the offset runs
+///   over both and 224 - 190 - 15.708 = 18.292 along the side: all 100 of it, and nothing is said.
+/// - With r = 0.25 no fit follows it round the corner within 1e-4 (as in
+///   [`offset_curve_says_why_it_was_not_carried_on`]): it stops where the front does, at x = 199.75,
+///   (199.75 - 164) / 0.6 = 59.583 long, the same curve under the same id.
+/// - Back at 10 it is as it was.
+#[test]
+fn an_offset_curve_a_change_cuts_short_says_so_on_its_sketch() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": 10}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [200, 0], [200, 100]]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["l1.start", "l2.end"]}));
+    run(&mut s, "sketch.constraint.horizontal", json!({"line": "l1"}));
+    run(&mut s, "sketch.constraint.vertical", json!({"line": "l2"}));
+    run(&mut s, "sketch.fillet", json!({"points": ["l1.end"], "radius": "r"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "P", "curves": ["l1", "a1", "l2"], "distance": 200, "body_name": "W"}));
+    run(&mut s, "sketch.create3d", json!({"name": "L"}));
+    let curve = run(&mut s, "sketch.spline3d.control_point", json!({"points": [[100, 0, 50], [130, 0, 90], [160, 0, 130]]}))["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create3d", json!({"name": "O"}));
+    let r = run(
+        &mut s,
+        "surface.offset_curve",
+        json!({"face": [180, 0, 50], "from": {"sketch": "L", "curve": curve}, "distance": 80, "tolerance": 1e-4}),
+    );
+    assert!(r.get("warnings").is_none(), "{r}");
+    run(&mut s, "sketch.finish", json!({}));
+    let link = r["link"].as_str().unwrap();
+    let wires = |s: &Session| {
+        let wires = sketch_wires(s, "O");
+        (json!(wires.iter().map(|w| w.id.clone()).collect::<Vec<_>>()), link_length(&wires, link))
+    };
+    let whole = |s: &Session| {
+        let (ids, long) = wires(s);
+        assert_eq!(ids, r["wires"]);
+        assert!((long - 100.0).abs() < 1e-2, "{long}");
+        assert_eq!(sketch_warning(s, "O"), "");
+    };
+    whole(&s);
+
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "0.25"}));
+    let (ids, long) = wires(&s);
+    assert_eq!(ids, r["wires"]);
+    assert!((long - 35.75 / 0.6).abs() < 1e-2, "{long}");
+    let said = sketch_warning(&s, "O");
+    assert!(said.contains("offset curve 80 mm") && said.contains("not carried on across a smooth edge"), "{said}");
+
+    change(&mut s, "r", 10);
+    whole(&s);
+}
+
 /// A crease: the second line (20, 0)-(20, 20) turns a right angle, so the bottom edge's offset
 /// stays on the first plane, the line z = 5 from x = 0 to 20, and the chain stops at (20, 0, 0).
 #[test]
@@ -973,4 +1118,470 @@ fn resuming_an_offset_curve_whose_distance_no_longer_evaluates_warns() {
         .as_array()
         .is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.contains("offset curve distance") && w.contains("more than 0"))));
     assert!(warned, "{r}");
+}
+
+/// The wires of sketch `name` as the model holds them now.
+fn sketch_wires(s: &Session, name: &str) -> Vec<solidcraft_sketch::Wire> {
+    let id = s.doc.find_feature(name).unwrap_or_else(|| panic!("no sketch {name}")).id;
+    s.model.state().sketch(id).unwrap_or_else(|| panic!("{name} is not solved")).sketch.wires.clone()
+}
+
+/// The length of the exact pieces of `link`'s wires, each read at 400 steps.
+fn link_length(wires: &[solidcraft_sketch::Wire], link: &str) -> f64 {
+    use solidcraft_kernel::api::eval::CurveEval as _;
+    let mut total = 0.0;
+    for w in wires.iter().filter(|w| w.link.as_deref() == Some(link)) {
+        assert!(!w.exact.is_empty(), "the wire keeps its exact curve");
+        for piece in &w.exact {
+            let e = solidcraft_kernel::record_curve(&piece.curve).unwrap();
+            let [a, b] = piece.interval;
+            let pts: Vec<Vec3> = (0..=400).map(|k| e.point(a + (b - a) * k as f64 / 400.0).unwrap()).collect();
+            total += length(&pts);
+        }
+    }
+    total
+}
+
+/// Each body's area by name (`inspect.measure`).
+fn area(s: &mut Session, body: &str) -> f64 {
+    let m = run(s, "inspect.measure", json!({}));
+    let b = m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == body).unwrap_or_else(|| panic!("no body {body}: {m}"));
+    b["area_mm2"].as_f64().unwrap()
+}
+
+/// `offset-curve-smooth-edge-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI, before
+/// offset curves ran on across smooth edges (#34046), from two sheets, a solid and their offset
+/// curves:
+/// - the issue's sheet `W` (the line (0, 0)-(20, 0) and the quarter circle R10 about (20, 10)
+///   extruded 10 up), whose bottom edge the 3D sketch `C` offsets 5 and 8 (links j1 and j2, the
+///   tolerance 1e-4), lofted between them as `Strip` (StripLoft). 0.69.0 stopped each on the
+///   plane: the lines z = 5 and z = 8, 20 long, and the strip 20 · 3 = 60;
+/// - a quarter cylinder alone, `Lone` (the quarter circle R10 about (60, 10) extruded 10 up),
+///   whose bottom edge the 3D sketch `E` offsets 5 and 8 at the default tolerance, lofted between
+///   the middle pieces as `Band` (BandLoft, 43.05322893751647 as saved). There 0.69.0 read the
+///   fitted offset (6.6e-5 off the cylinder) against the face's own millionth of the body's size
+///   and cut it into three pieces each;
+/// - a solid cylinder `B` (R20 about (120, 20), 20 up, no fillet, so its side has no smooth
+///   neighbour), whose bottom circle the 3D sketch `OC` offsets 5 and 8 at the default tolerance,
+///   lofted between their first pieces (w1 and w15) as `RingBand`, 81.27066 as saved. 0.69.0 cut
+///   each ring into 14 pieces and joined the last raw piece to the first across the circle's start,
+///   keeping it last: w1 is the piece after that one. Joined in the first one's place instead, every
+///   id would move on by one and the band would be the 1.79 at the start.
+///
+/// The sketch family's pending result version (`sketch-offset-curve-across-smooth-edges.txt`)
+/// makes both sketches solve again on open. Shown as saved at first, the rebuild says the strip
+/// came out differently and keeps it (as the base feature `Strip Saved Model`); Undo shows it
+/// rebuilt: `C`'s offset 5 runs on along the
+/// quarter cylinder at z = 5, 20 + 10 π / 2 = 20 + 5 π long, and the strip between z = 5 and 8 is
+/// 3 (20 + 5 π). The lone cylinder and the solid's side have no smooth neighbour, so their offsets
+/// are 0.69.0's: the same six pieces and the same 28 under the same ids, both bands unchanged and
+/// not said. None of its links has a distance expression or a measure (#34047): each is read along
+/// the face, and is saved again without them.
+#[test]
+fn offset_curves_on_a_smooth_sheet_saved_by_0_69_0_say_they_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-curve-smooth-edge-0.69.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({ "path": path }));
+    let band = 43.053_228_937_516_47;
+    let ring_band = 81.270_660_804_490_75;
+    assert!((area(&mut opened, "Strip") - 60.0).abs() < 1e-9, "shown as 0.69.0 saved it at first");
+    assert!((area(&mut opened, "Band") - band).abs() < 1e-9);
+    assert!((area(&mut opened, "RingBand") - ring_band).abs() < 1e-9);
+    assert!((link_length(&sketch_wires(&opened, "C"), "j1") - 20.0).abs() < 1e-6);
+    for name in ["C", "E", "OC"] {
+        let id = opened.doc.find_feature(name).unwrap().id;
+        let links = opened.model.state().sketch(id).unwrap().sketch.links.clone();
+        let along = |l: &solidcraft_sketch::Link| {
+            let solidcraft_sketch::LinkSource::FaceOffset { distance_expr, measure, .. } = &l.source else { return false };
+            distance_expr.is_none() && measure.is_surface()
+        };
+        assert!(!links.is_empty() && links.iter().all(along), "{name}: {links:?}");
+        let saved = serde_json::to_string(&links).unwrap();
+        assert!(!saved.contains("distance_expr") && !saved.contains("measure"), "{saved}");
+    }
+    let lone = sketch_wires(&opened, "E");
+    assert_eq!(lone.len(), 6, "0.69.0 cut each lone offset into three pieces");
+    let ring = sketch_wires(&opened, "OC");
+    assert_eq!(ring.len(), 28, "0.69.0 cut each ring into fourteen pieces");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Strip came out differently") && said.contains("Strip Saved Model"), "{said}");
+    assert!(!said.contains("Band"), "the offsets on a face alone are 0.69.0's: {said}");
+    assert!((area(&mut opened, "Strip") - 60.0).abs() < 1e-9, "kept as saved");
+    assert!((area(&mut opened, "RingBand") - ring_band).abs() < 1e-6, "{}", area(&mut opened, "RingBand"));
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = sketch_wires(&opened, "C");
+    let across = 20.0 + 5.0 * std::f64::consts::PI;
+    assert!((link_length(&rebuilt, "j1") - across).abs() < 2e-3, "{}", link_length(&rebuilt, "j1"));
+    assert!((link_length(&rebuilt, "j2") - across).abs() < 2e-3, "{}", link_length(&rebuilt, "j2"));
+    let strip = area(&mut opened, "Strip");
+    assert!((strip - 3.0 * across).abs() < 1e-2, "rebuilt across the smooth edge: {strip}");
+    // the faces with no smooth neighbour: main's offsets, piece for piece
+    assert_same_wires(&sketch_wires(&opened, "E"), &lone);
+    assert_same_wires(&sketch_wires(&opened, "OC"), &ring);
+    assert!((area(&mut opened, "Band") - band).abs() < 1e-9, "{}", area(&mut opened, "Band"));
+    assert!((area(&mut opened, "RingBand") - ring_band).abs() < 1e-6, "{}", area(&mut opened, "RingBand"));
+}
+
+/// The same curves under the same ids, in the same order.
+fn assert_same_wires(now: &[solidcraft_sketch::Wire], was: &[solidcraft_sketch::Wire]) {
+    assert_eq!(now.len(), was.len());
+    for (w, was) in now.iter().zip(was) {
+        assert_eq!((&w.id, &w.link, w.pts.len()), (&was.id, &was.link, was.pts.len()));
+        assert!(w.pts.iter().zip(&was.pts).all(|(p, q)| p.dist(*q) < 1e-9), "{}: {:?} vs {:?}", w.id, w.pts, was.pts);
+    }
+}
+
+/// `offset-curve-smooth-ring-0.69.0.sc`, saved by the 0.69.0 release CLI too, has rings on faces
+/// that do have a smooth neighbour:
+/// - `Belt`, a sheet round a stadium (the lines (180, 0)-(200, 0) and (200, 20)-(180, 20) and the
+///   half circles R10 about (200, 10) and (180, 10), 10 up). The 3D sketch `T` offsets the bottom
+///   edge of the half circle at x = 200 by 5 (j1) and 8 (j2) at the default tolerance, which 0.69.0
+///   cut into 17 pieces each on that face: w1 to w17 and w18 to w34. `Hoop` is lofted between the
+///   first of each (w1, w18), `Chip` between the second (w2, w19). Now each runs on round the belt
+///   and closes: one curve, 40 + 20 π long, under the first id, which still lies on it, and the
+///   other ids are gone rather than given to other curves. Both bodies are said and kept as saved;
+///   Undo shows `Hoop` rebuilt all round, 3 (40 + 20 π), and no `Chip`.
+/// - `Post`, a solid cylinder (R20 about (280, 20), 300 up) with a 5 mm fillet round its top, so its
+///   side has a smooth neighbour, and a 4 mm hole through it along y at x = 285, z = 10. The 3D
+///   sketch `KC` offsets the bottom circle by 9 and 11, which stay on the side: the hole cuts each
+///   in two, the piece away from the circle's start (at x = 300) first (w1, w3) and the one across
+///   it last (w2, w4). `Collar` is lofted between w1 and w3. The hole reaches √(2² − 1²) = √3 to
+///   either side of its axis at 1 mm above and below it, so they run where x < 285 − √3, over
+///   2 (π − acos((5 − √3) / 20)) round the post, and the collar is 2 · 20 times that, 138.794 (saved
+///   138.7964). The offset went no further than the face picked, so the order, the ids and the
+///   collar are 0.69.0's.
+#[test]
+fn offset_rings_beside_a_smooth_edge_saved_by_0_69_0_keep_what_their_ids_mean() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-curve-smooth-ring-0.69.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({ "path": path }));
+    let collar = 80.0 * (std::f64::consts::PI - ((5.0 - 3f64.sqrt()) / 20.0).det_acos());
+    let saved = area(&mut opened, "Collar");
+    assert!((saved - collar).abs() < 5e-3, "{saved} vs {collar}");
+    let hoop = area(&mut opened, "Hoop");
+    let ids = |wires: &[solidcraft_sketch::Wire]| wires.iter().map(|w| w.id.clone()).collect::<Vec<_>>();
+    let belt = sketch_wires(&opened, "T");
+    assert_eq!(belt.len(), 34, "0.69.0 cut each offset into seventeen pieces");
+    let post = sketch_wires(&opened, "KC");
+    assert_eq!(ids(&post), ["w1", "w2", "w3", "w4"]);
+    let said = opened.settle_recheck(true).join(" ");
+    for body in ["Hoop", "Chip"] {
+        assert!(said.contains(&format!("{body} came out differently")) && said.contains(&format!("{body} Saved Model")), "{body}: {said}");
+    }
+    assert!(!said.contains("Collar"), "the post's rings are 0.69.0's: {said}");
+    assert!((area(&mut opened, "Hoop") - hoop).abs() < 1e-9, "kept as saved");
+    assert!((area(&mut opened, "Collar") - saved).abs() < 1e-6, "{}", area(&mut opened, "Collar"));
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = sketch_wires(&opened, "T");
+    assert_eq!(ids(&rebuilt), ["w1", "w18"], "one closed curve each, under the first id");
+    let around = 40.0 + 20.0 * std::f64::consts::PI;
+    for (w, was) in rebuilt.iter().zip([&belt[0], &belt[17]]) {
+        assert_eq!(w.id, was.id);
+        // the piece the id named lies on the ring it names now: its middle is on a chord of it,
+        // both within the default tolerance (0.01) of the true offset
+        let mid = was.pts[was.pts.len() / 2];
+        let near = w.pts.windows(2).map(|s| mid.dist(s[0]) + mid.dist(s[1]) - s[0].dist(s[1])).fold(f64::INFINITY, f64::min);
+        assert!(near < 0.05, "{}: {near}", w.id);
+    }
+    assert!((link_length(&rebuilt, "j1") - around).abs() < 0.05, "{}", link_length(&rebuilt, "j1"));
+    let round = area(&mut opened, "Hoop");
+    assert!((round - 3.0 * around).abs() < 0.2, "rebuilt round the belt: {round}");
+    let m = run(&mut opened, "inspect.measure", json!({}));
+    assert!(m["bodies"].as_array().unwrap().iter().all(|b| b["name"] != "Chip"), "the pieces Chip was made from are gone: {m}");
+    assert_same_wires(&sketch_wires(&opened, "KC"), &post);
+    assert!((area(&mut opened, "Collar") - saved).abs() < 1e-6, "{}", area(&mut opened, "Collar"));
+}
+
+/// A solid 20 tall whose front, right-hand corner and right side are smooth, (0, 0)-(20, 0), the
+/// quarter circle R10 about (20, 10) and (30, 10)-(30, 30), with a notch cut from the top down to
+/// z = 5 through the front from x = `n0` to `n1` (parameters). The 3D sketch `C` offsets the front's
+/// bottom edge by 8 (j1) and 10 (j2), above the notch's foot, and the lofts `One` and `Two`, 2 high,
+/// run between the first curves and between the second curves of the two.
+fn notched_front(s: &mut Session, n0: i32, n1: i32) {
+    run(s, "parameters.add", json!({"name": "n0", "expression": n0}));
+    run(s, "parameters.add", json!({"name": "n1", "expression": n1}));
+    run(s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+    run(s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
+    let a = arc();
+    run(s, a["command"].as_str().unwrap(), a["params"].clone());
+    run(s, "sketch.line", json!({"points": [[30, 10], [30, 30], [0, 30], [0, 0]]}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "P", "distance": 20, "body_name": "B"}));
+    run(s, "solid.box", json!({"corner": ["n0", -5, 5], "length": "n1 - n0", "width": 10, "height": 20, "operation": "cut", "body": "B"}));
+    run(s, "sketch.create3d", json!({"name": "C"}));
+    for distance in [8, 10] {
+        let r = run(
+            s,
+            "surface.offset_curve",
+            json!({"face": [2, 0, 2], "body": "B", "from": {"edge": [2, 0, 0]}, "distance": distance, "tolerance": 1e-4}),
+        );
+        assert_eq!(r["wires"].as_array().map(Vec::len), Some(2), "{r}");
+    }
+    run(s, "sketch.finish", json!({}));
+    for (name, wires) in [("One", ["w1", "w3"]), ("Two", ["w2", "w4"])] {
+        let sections: Vec<Value> = wires.iter().map(|w| json!({"sketch": "C", "curves": [w]})).collect();
+        run(s, "surface.loft", json!({"sections": sections, "body_name": name}));
+    }
+}
+
+fn change(s: &mut Session, name: &str, value: i32) {
+    run(s, "parameters.change", json!({"name": name, "expression": value}));
+}
+
+fn has_body(s: &mut Session, name: &str) -> bool {
+    run(s, "inspect.measure", json!({}))["bodies"].as_array().unwrap().iter().any(|b| b["name"] == name)
+}
+
+/// What the sketch `name` warns of.
+fn sketch_warning(s: &Session, name: &str) -> String {
+    s.model.result(s.doc.find_feature(name).unwrap().id).unwrap().warning.clone().unwrap_or_default()
+}
+
+/// Whether each link of the sketch `C` is lost.
+fn lost_links(s: &Session) -> Vec<bool> {
+    let id = s.doc.find_feature("C").unwrap().id;
+    s.model.state().sketch(id).unwrap().sketch.links.iter().map(|l| l.lost).collect()
+}
+
+/// A curve's id stays with the piece of the source it came from (#34046). With the notch from x = 8
+/// to 12 the front's offset is two curves: x from 0 to 8, and from 12 on round the corner and along
+/// the right side to its end, 8 + 5 π + 20 long; the lofts are 2 · 8 and 2 (28 + 5 π).
+/// - Widened to x = 20 the notch leaves nothing of the front past x = 8. What runs on from it, the
+///   corner's and the side's, is not the second curve: `Two` has lost its curves, as it had before
+///   offsets ran on, and is not built on others. The sketch names the two that went.
+/// - From x = -1 to 20 nothing of the front's own offset is left: the reference is lost, as before
+///   offsets ran on, so both lofts keep the last curves, and the sketch says so. The curves that run
+///   on round the corner alone are not given to `One`.
+/// - Back from 8 to 12 all is as it was.
+#[test]
+fn an_offset_curves_id_is_not_given_to_a_curve_of_another_piece() {
+    let mut s = crate::session();
+    notched_front(&mut s, 8, 12);
+    let on = 2.0 * (28.0 + 5.0 * std::f64::consts::PI);
+    let as_made = |s: &mut Session| {
+        assert!((area(s, "One") - 16.0).abs() < 1e-2, "{}", area(s, "One"));
+        assert!((area(s, "Two") - on).abs() < 1e-2, "{}", area(s, "Two"));
+    };
+    as_made(&mut s);
+    assert_eq!(sketch_warning(&s, "C"), "");
+
+    change(&mut s, "n1", 20);
+    assert!((area(&mut s, "One") - 16.0).abs() < 1e-2, "{}", area(&mut s, "One"));
+    assert!(!has_body(&mut s, "Two"), "built on the corner's curves: {}", area(&mut s, "Two"));
+    let wires = sketch_wires(&s, "C");
+    assert!(wires.iter().all(|w| w.id != "w2" && w.id != "w4"), "{:?}", wires.iter().map(|w| &w.id).collect::<Vec<_>>());
+    assert_eq!(wires.len(), 4, "what runs on past the notch is still there, under its own ids");
+    let said = sketch_warning(&s, "C");
+    assert!(said.contains("no longer gives the 3D curve w2") && said.contains("no longer gives the 3D curve w4"), "{said}");
+    assert_eq!(lost_links(&s), [false, false]);
+
+    change(&mut s, "n0", -1);
+    assert_eq!(lost_links(&s), [true, true]);
+    as_made(&mut s);
+
+    change(&mut s, "n0", 8);
+    change(&mut s, "n1", 12);
+    assert_eq!(lost_links(&s), [false, false]);
+    as_made(&mut s);
+}
+
+/// A curve of a piece the source runs on along keeps its own id while that piece is there (#34046).
+/// Made with the notch from x = 8 to 20, the second curve is the corner's and the right side's
+/// alone, `Two` 2 (5 π + 20). With the notch from x = 4 the front's own is 4 long, `One` 2 · 4, and
+/// `Two` is what it was. With the notch from 4 to 12 the front's offset runs on into the corner's
+/// again, one curve that is the front's: it isn't the second curve, so `Two` has lost its curves.
+#[test]
+fn an_offset_curve_past_the_picked_edge_keeps_its_id_with_its_piece() {
+    let mut s = crate::session();
+    notched_front(&mut s, 8, 20);
+    let on = 2.0 * (20.0 + 5.0 * std::f64::consts::PI);
+    assert!((area(&mut s, "Two") - on).abs() < 1e-2, "{}", area(&mut s, "Two"));
+    change(&mut s, "n0", 4);
+    assert!((area(&mut s, "One") - 8.0).abs() < 1e-2, "{}", area(&mut s, "One"));
+    assert!((area(&mut s, "Two") - on).abs() < 1e-2, "{}", area(&mut s, "Two"));
+    change(&mut s, "n1", 12);
+    assert!((area(&mut s, "One") - 8.0).abs() < 1e-2, "{}", area(&mut s, "One"));
+    assert!(!has_body(&mut s, "Two"), "{}", area(&mut s, "Two"));
+}
+
+/// An offset curve edited to start from another edge of the same chain keeps the ids of the curves
+/// it still gives. With the notch from x = 8 to 20 the front's offset at z = 8 is w1, 8 long, and
+/// the corner's and the side's w2, 5 π + 20 long, with a 3D point held to its end. Picked on the
+/// side's bottom edge instead, the same two curves are made, the side's first: it is still w2, with
+/// its constraint, and the front's still w1, so both lofts are as they were, 2 · 8 and
+/// 2 (20 + 5 π). At z = 7 from there the curves are those pieces' still.
+#[test]
+fn an_offset_curve_picked_anew_along_its_chain_keeps_its_curves_ids() {
+    let mut s = crate::session();
+    notched_front(&mut s, 8, 20);
+    let on = 20.0 + 5.0 * std::f64::consts::PI;
+    run(&mut s, "sketch.edit", json!({"sketch": "C"}));
+    let q = run(&mut s, "sketch.point3d", json!({"point": [35, 30, 8]}))["point"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "w2.end", "b": q}));
+    let held = |s: &Session| {
+        let sk = s.doc.sketch(s.active_sketch.unwrap()).unwrap();
+        sk.wire_constraints.iter().filter(|c| c.kind.wires().contains(&"w2")).count()
+    };
+    assert_eq!(held(&s), 1);
+    let long = |s: &Session, r: &Value| -> Vec<f64> { wire_points(s, r, 400).iter().map(|p| length(p)).collect() };
+    let mut pick = json!({"face": [30, 20, 2], "body": "B", "from": {"edge": [30, 20, 0]}, "distance": 8, "tolerance": 1e-4, "link": "j1"});
+    let r = run(&mut s, "surface.offset_curve", pick.clone());
+    assert_eq!(r["wires"], json!(["w2", "w1"]), "{r}");
+    assert_eq!(held(&s), 1);
+    let all = long(&s, &r);
+    assert!((all.iter().sum::<f64>() - on - 8.0).abs() < 1e-2, "{all:?}");
+    assert!((all.last().unwrap() - 8.0).abs() < 1e-2, "the front's curve is w1: {all:?}");
+    pick["distance"] = json!(7);
+    assert_eq!(run(&mut s, "surface.offset_curve", pick.clone())["wires"], json!(["w2", "w1"]));
+    pick["distance"] = json!(8);
+    assert_eq!(run(&mut s, "surface.offset_curve", pick)["wires"], json!(["w2", "w1"]));
+    run(&mut s, "sketch.finish", json!({}));
+    assert!((area(&mut s, "One") - 16.0).abs() < 1e-2, "{}", area(&mut s, "One"));
+    assert!((area(&mut s, "Two") - 2.0 * on).abs() < 1e-2, "{}", area(&mut s, "Two"));
+}
+
+/// Two curves of an offset that are both still made after another pick on the same chain keep their
+/// own ids where each runs over several pieces of it, whichever of them its name says. The solid of
+/// [`notched_front`] with its notch elsewhere, offset by 8:
+/// - through the side from y = 14 to 18, picked on the side, then on the front: one curve is the
+///   front, the corner and the side up to the notch, 20 + 5 π + 4 = 39.708, the other the rest of
+///   the side, 12;
+/// - through the corner from x = 24 to 27, picked on the front, then on the side: one is the front
+///   and the corner up to the notch, 20 + 10 asin 0.4 = 24.115, the other the rest of the corner
+///   and the side, 10 acos 0.7 + 20 = 27.954.
+#[test]
+fn an_offset_curve_picked_anew_keeps_the_ids_of_curves_over_several_pieces() {
+    let front = json!({"face": [2, 0, 2], "from": {"edge": [2, 0, 0]}});
+    let side = json!({"face": [30, 20, 2], "from": {"edge": [30, 20, 0]}});
+    for (corner, size, first, then, lengths) in
+        [([25, 14, 5], [10, 4], &side, &front, [12.0, 39.708]), ([24, -5, 5], [3, 10], &front, &side, [24.115, 27.954])]
+    {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
+        let a = arc();
+        run(&mut s, a["command"].as_str().unwrap(), a["params"].clone());
+        run(&mut s, "sketch.line", json!({"points": [[30, 10], [30, 30], [0, 30], [0, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "P", "distance": 20, "body_name": "B"}));
+        run(&mut s, "solid.box", json!({"corner": corner, "length": size[0], "width": size[1], "height": 20, "operation": "cut", "body": "B"}));
+        run(&mut s, "sketch.create3d", json!({"name": "C"}));
+        // each curve's length and id, the shorter first
+        let mut offset = |pick: &Value, link: Option<&str>| {
+            let mut params = json!({"face": pick["face"], "from": pick["from"], "body": "B", "distance": 8, "tolerance": 1e-4});
+            if let Some(link) = link {
+                params["link"] = json!(link);
+            }
+            let r = run(&mut s, "surface.offset_curve", params);
+            let mut curves: Vec<(f64, String)> = r["wires"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|id| (wire_points(&s, &json!({"wires": [id]}), 400).iter().map(|p| length(p)).sum(), id.as_str().unwrap().to_string()))
+                .collect();
+            curves.sort_by(|a, b| a.0.total_cmp(&b.0));
+            assert_eq!(curves.len(), 2, "{r}");
+            for ((long, _), expected) in curves.iter().zip(lengths) {
+                assert!((long - expected).abs() < 1e-2, "{curves:?}");
+            }
+            curves.into_iter().map(|(_, id)| id).collect::<Vec<_>>()
+        };
+        let made = offset(first, None);
+        assert_eq!(offset(then, Some("j1")), made, "notch at {corner:?}");
+    }
+}
+
+/// A distance that follows a parameter keeps its curves' ids as pieces come and go, by either measure
+/// (a plane and rulings of a cylinder: a straight distance up them is the distance along them). On
+/// [`notched_front`]'s solid, notched from x = 8 to 12 down to z = 5, the front's bottom edge offset
+/// by D:
+/// - At D = 8 it is two curves, 8 long and 8 + 5 π + 20 long.
+/// - At D = 4, below the notch, it is one, 40 + 5 π long: the first curve still, and the sketch names
+///   the second, which is gone.
+/// - At D = 25, over the top at 20, there is none: the link is lost and keeps both curves as made.
+/// - At D = 0 the sketch says the distance has to be more than 0.
+/// - Back at 8 all is as it was, with the second curve's id.
+#[test]
+fn an_offset_curves_ids_hold_as_its_distances_parameter_changes() {
+    let round = 5.0 * std::f64::consts::PI;
+    for measure in ["surface", "straight"] {
+        let mut s = crate::session();
+        notched_front(&mut s, 8, 12);
+        run(&mut s, "parameters.add", json!({"name": "D", "expression": 8}));
+        run(&mut s, "sketch.create3d", json!({"name": "E"}));
+        let r = run(
+            &mut s,
+            "surface.offset_curve",
+            json!({"face": [2, 0, 2], "body": "B", "from": {"edge": [2, 0, 0]}, "distance": "D", "measure": measure, "tolerance": 1e-4}),
+        );
+        run(&mut s, "sketch.finish", json!({}));
+        let link = r["link"].as_str().unwrap();
+        let ids: Vec<&str> = r["wires"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert_eq!(ids.len(), 2, "{measure}: {r}");
+        let error = |s: &Session| s.model.results.iter().find(|r| r.name == "E").unwrap().error.clone();
+        let holds = |s: &Session, want: &[&str], long: f64| {
+            let wires = sketch_wires(s, "E");
+            assert_eq!(wires.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(), want, "{measure}");
+            let now = link_length(&wires, link);
+            assert!((now - long).abs() < 1e-2, "{measure}: {now} against {long}");
+        };
+        holds(&s, &ids, 36.0 + round);
+        assert_eq!(sketch_warning(&s, "E"), "");
+
+        change(&mut s, "D", 4);
+        holds(&s, &ids[..1], 40.0 + round);
+        let said = sketch_warning(&s, "E");
+        assert!(said.contains(&format!("no longer gives the 3D curve {}", ids[1])), "{measure}: {said}");
+
+        change(&mut s, "D", 25);
+        holds(&s, &ids, 36.0 + round);
+        let said = sketch_warning(&s, "E");
+        assert!(said.contains("runs off the face everywhere"), "{measure}: {said}");
+
+        change(&mut s, "D", 0);
+        assert!(error(&s).is_some_and(|e| e.contains("offset curve distance") && e.contains("more than 0")), "{measure}: {:?}", error(&s));
+
+        change(&mut s, "D", 8);
+        assert_eq!(error(&s), None);
+        holds(&s, &ids, 36.0 + round);
+        assert_eq!(sketch_warning(&s, "E"), "");
+    }
+}
+
+/// A straight distance that a parameter takes past what the face reaches loses the link, which keeps
+/// its curve, and gives it back under its id when the distance is in reach again. On three quarters
+/// of a cylinder R10, 30 high, the ruling (10, 0) offset 12 in a straight line is the ruling with
+/// sin(φ / 2) = 12 / 20 = 0.6: x = 10 (1 - 2 · 0.36) = 2.8, y = 10 · 2 · 0.6 · 0.8 = 9.6. At 25 no
+/// point is that far (2 R = 20). At 16, sin(φ / 2) = 0.8: x = -2.8, y = 9.6.
+#[test]
+fn a_straight_distance_out_of_reach_and_back_keeps_its_curve() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "D", "expression": 12}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Arc"}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [10, 0], "end": [0, -10], "through": [-10, 0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Arc", "curves": ["a1"], "distance": 30, "body_name": "Most"}));
+    run(&mut s, "sketch.create3d", json!({"name": "C"}));
+    let id = s.active_sketch.unwrap();
+    let r = run(
+        &mut s,
+        "surface.offset_curve",
+        json!({"face": [-10, 0, 15], "body": "Most", "from": {"edge": [10, 0, 15]}, "distance": "D", "measure": "straight"}),
+    );
+    run(&mut s, "sketch.finish", json!({}));
+    let on = |s: &Session, x: f64, lost: bool| {
+        assert_eq!(json!(sketch_wires(s, "C").iter().map(|w| w.id.clone()).collect::<Vec<_>>()), r["wires"]);
+        assert_eq!(lost_links(s), [lost]);
+        let points = sketch_wire_points(s, id, 8);
+        assert!(points[0].iter().all(|p| (p.x - x).abs() < 1e-3 && (p.y - 9.6).abs() < 1e-3), "{points:?}");
+    };
+    on(&s, 2.8, false);
+    change(&mut s, "D", 25);
+    on(&s, 2.8, true);
+    assert!(sketch_warning(&s, "C").contains("straight line"), "{}", sketch_warning(&s, "C"));
+    change(&mut s, "D", 16);
+    on(&s, -2.8, false);
+    assert_eq!(sketch_warning(&s, "C"), "");
 }

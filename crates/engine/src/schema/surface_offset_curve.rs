@@ -168,6 +168,11 @@ pub struct OffsetCurveResult {
     /// offset where its geodesics left the faces or their outline cut it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stopped_at: Vec<[f64; 3]>,
+    /// Why the offset does not run on across a smooth edge where it would, when that failed rather
+    /// than ended (a fold, too many faces, a fit past the tolerance): it stays on one face, is cut
+    /// short there, or leaves a piece out. Each says the reason.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// What the command added to the sketch, as every sketch command reports it (the engine adds
     /// it): `{points, curves, constraints, dimensions}`, and `wires` when there are any.
     #[serde(default, skip_serializing_if = "Option::is_none")]

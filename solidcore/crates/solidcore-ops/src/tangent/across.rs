@@ -31,7 +31,9 @@
 use std::collections::BTreeMap;
 
 use solidcore::curve::from_parameters::{from_parameters, record_of};
-use solidcore::curve::geodesic_across::geodesic_offset_across;
+use solidcore::curve::geodesic_across::{
+    geodesic_ends_across, geodesic_offset_across, geodesics_stay_across,
+};
 use solidcore::curve::geodesic_offset::Side;
 use solidcore::query::edge_turn::turn_at;
 use solidcore::query::tangent_edge::Tangency;
@@ -79,6 +81,19 @@ pub struct BoundaryChain {
     pub stops: Vec<[f64; 3]>,
 }
 
+/// Where the geodesic of one station of an [`AcrossOffset`] ends
+/// (`solidcore::curve::geodesic_across::StationEnd`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StationEnd {
+    /// The station's parameter on the offset.
+    pub t: f64,
+    /// The geodesic's end.
+    pub point: [f64; 3],
+    /// The face whose surface it ended on, a record index. The curve's own face's trims are not
+    /// read: an end on that one may lie past them.
+    pub face: usize,
+}
+
 /// A curve offset along a face and on across smooth edges ([`offset_across_faces`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct AcrossOffset {
@@ -87,6 +102,8 @@ pub struct AcrossOffset {
     /// The largest distance found, at the middle of each span, between the offset and the end
     /// of the geodesic shot there: measured, not proved.
     pub deviation: f64,
+    /// The end of every geodesic shot for it, in the order of the parameter.
+    pub ends: Vec<StationEnd>,
     /// Some station's geodesic went on across a smooth edge onto another face.
     pub crossed: bool,
 }
@@ -300,6 +317,145 @@ fn offset_across_faces_legs(
     max_legs: usize,
     measure: OffsetMeasure,
 ) -> Result<AcrossOffset> {
+    let made = across_faces(
+        body,
+        order,
+        face,
+        curve,
+        range,
+        distance,
+        side,
+        tolerance,
+        angle,
+        on_face,
+        max_legs,
+        measure,
+        Ask::Offset,
+    )?;
+    match made {
+        Told::Offset(made) => Ok(*made),
+        _ => Err(Error::Exception),
+    }
+}
+
+/// Where the geodesics of [`offset_across_faces`] end at `params` of its offset over `range`, in
+/// that order, for a caller that asks between the stations it was made from
+/// ([`AcrossOffset::ends`]); none for one that leaves the region.
+///
+/// # Errors
+/// As [`offset_across_faces`], but the fit's and a geodesic's leaving; [`Error::Argument`] for a
+/// parameter outside `range`. `measure` as [`offset_across_faces_measured`]'s.
+#[allow(clippy::too_many_arguments)]
+pub fn ends_across_faces(
+    body: &Body,
+    order: &Order,
+    face: usize,
+    curve: &Curve,
+    range: [f64; 2],
+    params: &[f64],
+    distance: f64,
+    side: OffsetSide,
+    tolerance: f64,
+    angle: f64,
+    on_face: &dyn Fn(usize, [f64; 3]) -> bool,
+    measure: OffsetMeasure,
+) -> Result<Vec<Option<StationEnd>>> {
+    let told = across_faces(
+        body,
+        order,
+        face,
+        curve,
+        range,
+        distance,
+        side,
+        tolerance,
+        angle,
+        on_face,
+        MAX_LEGS,
+        measure,
+        Ask::Ends(params),
+    )?;
+    match told {
+        Told::Ends(ends) => Ok(ends),
+        _ => Err(Error::Exception),
+    }
+}
+
+/// Whether the geodesics of [`offset_across_faces`] stay on the faces over `range`, a sliver of
+/// the curve: only its two ends are shot and no offset is fitted, for a caller that asks it of
+/// many slivers to find the runs whose geodesics stay.
+///
+/// # Errors
+/// As [`offset_across_faces`], but the fit's: a geodesic leaving the region above all. `measure` as
+/// [`offset_across_faces_measured`]'s.
+#[allow(clippy::too_many_arguments)]
+pub fn stays_across_faces(
+    body: &Body,
+    order: &Order,
+    face: usize,
+    curve: &Curve,
+    range: [f64; 2],
+    distance: f64,
+    side: OffsetSide,
+    tolerance: f64,
+    angle: f64,
+    on_face: &dyn Fn(usize, [f64; 3]) -> bool,
+    measure: OffsetMeasure,
+) -> Result<()> {
+    across_faces(
+        body,
+        order,
+        face,
+        curve,
+        range,
+        distance,
+        side,
+        tolerance,
+        angle,
+        on_face,
+        MAX_LEGS,
+        measure,
+        Ask::Stays,
+    )
+    .map(|_| ())
+}
+
+/// What [`across_faces`] is asked of the geodesics.
+#[derive(Clone, Copy)]
+enum Ask<'a> {
+    /// The offset fitted to them ([`offset_across_faces`]).
+    Offset,
+    /// Whether they stay ([`stays_across_faces`]).
+    Stays,
+    /// Their ends at these parameters ([`ends_across_faces`]).
+    Ends(&'a [f64]),
+}
+
+/// What [`across_faces`] answers, as asked.
+enum Told {
+    Offset(Box<AcrossOffset>),
+    Stays,
+    Ends(Vec<Option<StationEnd>>),
+}
+
+/// The set-up [`offset_across_faces`], [`stays_across_faces`] and [`ends_across_faces`] share: the
+/// region's faces and which are joined, then what is asked.
+#[allow(clippy::too_many_arguments)]
+fn across_faces(
+    body: &Body,
+    order: &Order,
+    face: usize,
+    curve: &Curve,
+    range: [f64; 2],
+    distance: f64,
+    side: OffsetSide,
+    tolerance: f64,
+    angle: f64,
+    on_face: &dyn Fn(usize, [f64; 3]) -> bool,
+    max_legs: usize,
+    measure: OffsetMeasure,
+    ask: Ask<'_>,
+) -> Result<Told> {
     let positive = |x: f64| x.is_finite() && x > 0.0;
     if !positive(distance) || !coord_ok(&[distance]) || !positive(tolerance) || !angle_ok(angle) {
         return Err(Error::Argument);
@@ -364,6 +520,52 @@ fn offset_across_faces_legs(
         }
         // the caller reads its faces by record index
         let on = |i: usize, p: Point3| records.get(i).is_some_and(|&r| on_face(r, [p.x, p.y, p.z]));
+        // a station's end with its face's record index
+        let told = |e: &solidcore::curve::geodesic_across::StationEnd| {
+            records.get(e.face).map(|&face| StationEnd {
+                t: e.t,
+                point: e.point.to_array(),
+                face,
+            })
+        };
+        if let Ask::Ends(params) = ask {
+            let within = made.interval.min()..=made.interval.max();
+            if !params.iter().all(|t| within.contains(t)) {
+                return Ok(Err(Error::Argument));
+            }
+            return Ok(geodesic_ends_across(
+                k,
+                &made.curve,
+                params,
+                &faces,
+                &joined,
+                &on,
+                distance,
+                side,
+                tolerance,
+                max_legs,
+                measure.kernel(),
+            )
+            .map(|ends| Told::Ends(ends.iter().map(|e| e.as_ref().and_then(told)).collect()))
+            .map_err(crate::error::status));
+        }
+        if matches!(ask, Ask::Stays) {
+            return Ok(geodesics_stay_across(
+                k,
+                &made.curve,
+                &made.interval,
+                &faces,
+                &joined,
+                &on,
+                distance,
+                side,
+                tolerance,
+                max_legs,
+                measure.kernel(),
+            )
+            .map(|()| Told::Stays)
+            .map_err(crate::error::status));
+        }
         let made_across = match geodesic_offset_across(
             k,
             &made.curve,
@@ -386,11 +588,12 @@ fn offset_across_faces_legs(
         }
         let held = record_of(k, fit, &fit.natural_interval())?;
         Ok(match solidcore_convert::record_curve(held.curve) {
-            Ok(c) => Ok(AcrossOffset {
+            Ok(c) => Ok(Told::Offset(Box::new(AcrossOffset {
                 curve: c,
                 deviation: worst,
+                ends: made_across.ends.iter().filter_map(told).collect(),
                 crossed: made_across.crossed,
-            }),
+            }))),
             Err(Invalid(why)) => Err(Error::Record(why.to_owned())),
         })
     })?

@@ -871,7 +871,9 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
     let used: std::collections::BTreeSet<usize> = curves.iter().filter_map(|c| scratch.curves.get(*c)).flat_map(|c| c.kind.point_ids()).collect();
     let mut geom: Vec<LinkGeom> = curves.iter().filter_map(|c| scratch.curve_link_geom(*c)).collect();
     geom.extend(scratch.link_points(&fresh).into_iter().filter(|q| !used.contains(q)).filter_map(|q| scratch.point(q)).map(LinkGeom::Point));
-    let wires: Vec<Vec<cad_values::Vec3>> = scratch.link_wires(&fresh).iter().filter_map(|w| scratch.wires.get(*w).map(|w| w.pts.clone())).collect();
+    let made: Vec<_> = scratch.link_wires(&fresh).into_iter().filter_map(|w| scratch.wires.get(w)).collect();
+    let wires: Vec<Vec<cad_values::Vec3>> = made.iter().map(|w| w.pts.clone()).collect();
+    let sources: Vec<String> = made.iter().map(|w| w.source.clone()).collect();
     if let Some(l) = sk.links.iter_mut().find(|l| l.id == link) {
         l.source = new.source;
         l.face_name = new.face_name;
@@ -888,7 +890,7 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
         l.omit_edges.clear();
         l.curve_edges.clear();
     }
-    sk.set_link_wires(&link, &wires)?;
+    sk.set_link_wires_from(&link, &wires, &sources)?;
     let update = sk.relink(&link, &geom, &new.curve_edges)?;
     sketch_store::write(&mut doc, id, sk)?;
     s.set_doc(doc);

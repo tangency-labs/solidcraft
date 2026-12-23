@@ -145,6 +145,35 @@ fn a_network_takes_curves_from_several_sketches() {
     assert!((face - want).abs() < 1e-6 * want, "{face} vs {want}");
 }
 
+/// A wall extruded up from a line along x to a parameter's height, and a boundary surface from
+/// its top edge to a line at (y, z) = (3, 12) (#33103). The surface kept only the point picked on
+/// the edge, so a wall of another height left it on no edge ("no edge at [5, 0, 5]"). It keeps the
+/// edge's name now: the surface is the flat strip from the edge where it is, 10 x √(9 + (12 − H)²).
+#[test]
+fn a_boundary_through_a_picked_edge_follows_it_through_a_parameter_change() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "H", "expression": "5 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Foot"}));
+    let foot = line(&mut s, [0.0, 0.0], [10.0, 0.0]);
+    run(&mut s, "sketch.finish", json!({}));
+    let wall = first(&run(&mut s, "surface.extrude", json!({"sketch": "Foot", "curves": [foot], "distance": "H"}))["created_bodies"]);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Top"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let top = line3d(&mut s, [0.0, 3.0, 12.0], [10.0, 3.0, 12.0]);
+    run(&mut s, "sketch.finish", json!({}));
+    let r = run(&mut s, "surface.boundary", json!({"u": [{"body": wall, "edges": [[5.0, 0.0, 5.0]]}, {"sketch": "Top", "curves": [top]}]}));
+    let strip = first(&r["created_bodies"]);
+    let want = |h: f64| 10.0 * (9.0 + (12.0 - h) * (12.0 - h)).sqrt();
+    let (face, _) = areas(&mut s, &strip);
+    assert!((face - want(5.0)).abs() < 1e-6 * want(5.0), "{face} vs {}", want(5.0));
+    for h in [8.0, 2.0, 5.0] {
+        let r = run(&mut s, "parameters.change", json!({"name": "H", "expression": format!("{h} mm")}));
+        assert_eq!(r["errors"], json!([]), "H = {h}: {r}");
+        let (face, _) = areas(&mut s, &strip);
+        assert!((face - want(h)).abs() < 1e-6 * want(h), "H = {h}: {face} vs {}", want(h));
+    }
+}
+
 /// A quarter cylinder sheet (R = 10, axis along x, its straight top edge at y = 10, z = 0 open)
 /// and a line 3D-sketched above it; returns the sheet's name and the line's id.
 fn cylinder_and_line(s: &mut Session) -> (String, String) {
@@ -671,5 +700,91 @@ fn a_failed_spline_fit_keeps_its_cause() {
     let mut s = Session::default();
     s.run_script(&script).unwrap();
     let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(!errors.is_empty(), "the fixture is refused");
     assert!(errors.iter().all(|e| e.starts_with("boundary surface: the fit of") && !e.contains("status")), "{errors:?}");
+}
+
+/// The design of `boundary-surface-out-of-order-0.69.0.sc`: half circles of radius 10, each from
+/// (10, 0) to (−10, 0) through (0, 10), sketched on XY at z = 0, 20 and 10 (Z0, Z20, Z10), and two
+/// 3D sketch lines across, (±10, 0, 0) to (±10, 0, 20) (Across). Boundary is the open Boundary
+/// Surface with its u-curves given in `order`, the lines across.
+fn half_rings(s: &mut Session, order: [u32; 3]) {
+    for z in [0, 20, 10] {
+        run(s, "sketch.create", json!({"plane": "XY", "offset": z, "name": format!("Z{z}")}));
+        run(s, "sketch.arc.three_point", json!({"start": [10, 0], "end": [-10, 0], "through": [0, 10]}));
+        run(s, "sketch.finish", json!({}));
+    }
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Across"}));
+    run(s, "sketch.options", json!({"sketch_3d": true}));
+    run(s, "sketch.line3d", json!({"points": [[10, 0, 0], [10, 0, 20]]}));
+    run(s, "sketch.line3d", json!({"points": [[-10, 0, 0], [-10, 0, 20]]}));
+    run(s, "sketch.finish", json!({}));
+    let u: Vec<Value> = order.iter().map(|z| json!({"sketch": format!("Z{z}"), "curves": ["a1"]})).collect();
+    let v = [json!({"sketch": "Across", "curves": ["w1"]}), json!({"sketch": "Across", "curves": ["w2"]})];
+    run(s, "surface.boundary", json!({"u": u, "v": v, "name": "Boundary", "body_name": "Boundary"}));
+}
+
+/// The tolerances of Boundary's edges on its z = 20 end: the edges whose points at a quarter, half
+/// and three quarters of the way along lie at z = 20.
+fn far_end_tolerances(s: &Session) -> Vec<f64> {
+    let st = s.world_state().unwrap();
+    let body = &st.body("Boundary").unwrap().body;
+    let on_far_end = |e: usize| {
+        body.edge_curve(e).is_some_and(|c| {
+            let [t0, t1] = c.interval();
+            [0.25, 0.5, 0.75].iter().all(|f| c.point(t0 + f * (t1 - t0)).is_some_and(|p| (p.z - 20.0).abs() < 1e-3))
+        })
+    };
+    let ends: Vec<f64> = (0..body.edge_count()).filter(|e| on_far_end(*e)).map(|e| body.edge_tolerance(e).unwrap()).collect();
+    assert!(!ends.is_empty(), "Boundary has an edge on its z = 20 end");
+    ends
+}
+
+/// #35147: SolidCraft 0.69.0 saved `boundary-surface-out-of-order-0.69.0.sc` from
+/// [`half_rings`] with its u-curves given out of order, z = 0, 20, 10. The kernel orders them
+/// along the lines across, so the face runs from z = 0 to z = 20 either way. 0.69.0 proved the
+/// first and last curves given as the face's sides, z = 0 and z = 10: the z = 10 curve lies
+/// inside the face and its ends meet no two corners, so its gap reached no edge, and the z = 20
+/// end, never proved, kept the base tolerance of `face_of`, `max(size · 1e-6, 1e-5)` with
+/// `size` the farthest corner from the first, (10, 0, 0) to (−10, 0, 20): 20√2 · 1e-6 =
+/// 2.8284271247461902e-5 mm. This build proves the curves the kernel placed at the ends
+/// (`NetworkSides`; the make family's pending result version,
+/// `make-boundary-surface-closed-rings.txt`), so the z = 20 end carries twice its curve's proved
+/// gap, as the same curves given in order make it (0.69.0 too: 9.912005746340318e-5 there, the
+/// half circle's distance from the fitted surface).
+///
+/// Opened, the design is shown as 0.69.0 saved it, its z = 20 end at the base tolerance. Its
+/// saved Boundary is tagged with 0.69.0's make number, 139, which this build's is not, so it is
+/// made again. The rebuild is the same shape within the bodies' tolerances (only an edge's
+/// tolerance changed), so the open says nothing, leaves nothing unsaved and shows the rebuild:
+/// its z = 20 end now carries at least the in-order gap, which is above the base, so the change
+/// is seen in the result. No feature fails: the z = 20 end's gap is enclosed here as it is for
+/// the curves given in order.
+#[test]
+fn an_out_of_order_boundary_surface_saved_by_0_69_0_proves_its_far_end_when_rebuilt() {
+    let base = 800f64.sqrt() * 1e-6;
+    let mut in_order = Session::default();
+    half_rings(&mut in_order, [0, 10, 20]);
+    let proved = far_end_tolerances(&in_order).into_iter().fold(0.0, f64::max);
+    assert!(proved > base, "the z = 20 curve's proved gap is above the base, so its rebuild is seen: {proved} vs {base}");
+
+    assert_ne!(
+        solidcraft_kernel::result_versions::version(solidcraft_kernel::result_versions::Family::Make),
+        139,
+        "0.69.0's make number: its saved Boundary is made again"
+    );
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/boundary-surface-out-of-order-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    for t in far_end_tolerances(&opened) {
+        assert!((t - base).abs() < 1e-12, "shown as 0.69.0 saved it at first, the z = 20 end unproved: {t} vs {base}");
+    }
+    let said = opened.settle_recheck(true);
+    assert!(said.is_empty() && !opened.is_dirty(), "the same shape within tolerance: {said:?}");
+    let failed: Vec<&str> =
+        opened.doc.features.iter().filter(|f| opened.model.result(f.id).is_none_or(|r| r.error.is_some())).map(|f| f.name.as_str()).collect();
+    assert!(failed.is_empty(), "it opens with no failed feature: {failed:?}");
+    for t in far_end_tolerances(&opened) {
+        assert!(t >= proved, "rebuilt, the z = 20 end carries its curve's proved gap: {t} vs {proved} in order");
+    }
 }

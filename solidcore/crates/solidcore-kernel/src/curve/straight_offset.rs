@@ -173,9 +173,9 @@ impl Faces<'_> {
         inside.then_some(at)
     }
 
-    /// The foot on face `i` of `p` when its surface holds `p` within `near` and its trims hold
-    /// the foot.
-    fn foot(&self, i: usize, p: Point3, near: f64) -> Result<Option<Point2>> {
+    /// The foot on face `i` of `p` when its surface holds `p` within `near`, past its trims or not,
+    /// and the point there.
+    fn foot(&self, i: usize, p: Point3, near: f64) -> Result<Option<(Point2, Point3)>> {
         let Some(&(surface, domain)) = self.surfaces.get(i) else {
             return Ok(None);
         };
@@ -184,26 +184,14 @@ impl Faces<'_> {
             return Ok(None);
         }
         let (q, _, _) = partials(self.k, surface, f.result_uv)?;
-        Ok((self.on_face)(i, q).then_some(f.result_uv))
-    }
-
-    /// The face holding `p` within `near` and its foot there: `i` first, then the faces joined to
-    /// it, then the rest. A geodesic that stays in face `i`'s parameter box can still cross its
-    /// trims onto a face that shares its surface, so the face it ends on is looked for.
-    fn holding(&self, i: usize, p: Point3, near: f64) -> Result<Option<(usize, Point2)>> {
-        let joined = self.joined.get(i).into_iter().flatten().copied();
-        let rest = (0..self.surfaces.len()).filter(|&g| g != i);
-        for g in std::iter::once(i).chain(joined).chain(rest) {
-            if let Some(uv) = self.foot(g, p, near)? {
-                return Ok(Some((g, uv)));
-            }
-        }
-        Ok(None)
+        Ok(Some((f.result_uv, q)))
     }
 }
 
 /// The point at station `t` of `curve`'s offset `distance` in a straight line on `faces` (module
-/// notes), and the curve's direction carried there. `shoot(s)` is the surface measure's geodesic
+/// notes), the curve's direction carried there and the face whose surface it lies on (into
+/// `faces`; its trims are not read, as the surface measure does not read its geodesic's end
+/// against them: the caller cuts). `shoot(s)` is the surface measure's geodesic
 /// of length `s` from the station, on the offset's side: its end, the curve's direction carried
 /// to it, and the face it ends on (into `faces`). `settle`: how near the chord and the polish
 /// settle (a tenth of the tolerance).
@@ -219,7 +207,7 @@ pub(crate) fn straight_end(
     distance: f64,
     settle: f64,
     mut shoot: impl FnMut(f64) -> Result<(Point3, Vec3, usize)>,
-) -> Result<(Point3, Vec3)> {
+) -> Result<(Point3, Vec3, usize)> {
     let k = faces.k;
     let c = curve.evaluate(k, t, 1, false, true)?;
     let (Some(&p), Some(&d1)) = (c.first(), c.get(1)) else {
@@ -229,12 +217,12 @@ pub(crate) fn straight_end(
         .unitize()
         .map_err(|_| invalid("a curve with no tangent at a station"))?;
     let guess = chord_root(p, distance, settle, &mut shoot)?;
-    let q = polish(faces, p, tangent, distance, settle, guess.0, guess.2)?;
+    let (q, face) = polish(faces, p, tangent, distance, settle, guess.0, guess.2)?;
     // the polish keeps to the guess's side: the tube meets the face behind the curve too
     if (q - p).dot(guess.0 - p) <= 0.0 {
         return Err(no_reach());
     }
-    Ok((q, guess.1))
+    Ok((q, guess.1, face))
 }
 
 /// Along `shoot`'s geodesic, the end of the first length whose chord from `p` is `distance`
@@ -309,8 +297,12 @@ fn chord_root(
     })
 }
 
-/// Newton's rule from `start` on face `face` for the point of `faces` at `distance` from `p` in
-/// the plane through `p` square to `tangent` (module notes).
+/// Newton's rule from `start`, a geodesic's end on face `face`, for the point of `faces` at
+/// `distance` from `p` in the plane through `p` square to `tangent` (module notes), and its face.
+/// It stays on the surface the geodesic ended on until it runs out of that face's box, as the
+/// geodesic does. Were it to move on wherever a joined face holds the point too, an offset would
+/// run on past an edge its geodesics do not cross, for as far as the next face, tangent there,
+/// lies within the settling of this one.
 fn polish(
     faces: &Faces<'_>,
     p: Point3,
@@ -319,10 +311,11 @@ fn polish(
     settle: f64,
     start: Point3,
     face: usize,
-) -> Result<Point3> {
+) -> Result<(Point3, usize)> {
     let k = faces.k;
     let near = 10.0 * settle;
-    let (mut face, mut uv) = faces.holding(face, start, near)?.ok_or_else(leaves)?;
+    let mut face = face;
+    let (mut uv, _) = faces.foot(face, start, near)?.ok_or_else(leaves)?;
     for _ in 0..MAX_POLISH {
         let &(surface, _) = faces.surfaces.get(face).ok_or_else(leaves)?;
         let (s, su, sv) = partials(k, surface, uv)?;
@@ -359,7 +352,8 @@ fn polish(
             let x = s + step;
             let mut on = None;
             for &g in faces.joined.get(face).into_iter().flatten() {
-                if let Some(w) = faces.foot(g, x, near.max(len * cut))? {
+                let foot = faces.foot(g, x, near.max(len * cut))?;
+                if let Some((w, _)) = foot.filter(|&(_, q)| (faces.on_face)(g, q)) {
                     on = Some((g, w));
                     break;
                 }
@@ -370,10 +364,7 @@ fn polish(
         if len * cut <= settle {
             let &(surface, _) = faces.surfaces.get(face).ok_or_else(leaves)?;
             let (q, _, _) = partials(k, surface, uv)?;
-            if !(faces.on_face)(face, q) {
-                return Err(leaves());
-            }
-            return Ok(q);
+            return Ok((q, face));
         }
     }
     Err(SolidError::NotConverged {

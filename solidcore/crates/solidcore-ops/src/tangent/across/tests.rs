@@ -7,7 +7,8 @@ use solidcore_record::brep::Brep;
 use solidcore_record::Vec3;
 
 use super::{
-    boundary_chain, chain_stops, offset_across_faces, offset_across_faces_legs, AcrossOffset,
+    boundary_chain, chain_stops, ends_across_faces, offset_across_faces, offset_across_faces_legs,
+    stays_across_faces, AcrossOffset,
 };
 use crate::curve::{arc_length, OffsetMeasure, OffsetSide};
 use crate::query::Query;
@@ -154,6 +155,16 @@ fn a_geodesic_runs_on_across_the_smooth_edge() {
         );
     }
     assert!((length(&o) - 10.0).abs() < 1e-3, "{}", length(&o));
+    // every station's geodesic, the first and the last at the offset's ends, ended on the cylinder
+    let stations = [o.ends[0], o.ends[o.ends.len() - 1]];
+    for (e, end) in stations.iter().zip(ends(&o)) {
+        assert!(
+            (0..3).all(|i| (e.point[i] - end[i]).abs() < 1e-3),
+            "{e:?} {end:?}"
+        );
+    }
+    assert!(o.ends.iter().all(|e| e.face != face), "{:?}", o.ends);
+    assert!(o.ends.windows(2).all(|w| w[0].t < w[1].t), "{:?}", o.ends);
 }
 
 /// From the cylinder's far edge (the vertical line through (30, 10)), offset 5 pi + 5 into the
@@ -346,6 +357,113 @@ fn a_geodesic_over_a_hole_leaves_before_the_smooth_edge() {
         );
     }
     assert!((length(&o) - 2.0).abs() < 1e-3, "{}", length(&o));
+}
+
+/// Asking whether a sliver's geodesics stay shoots its two ends and makes no offset. On the holed
+/// plane of [`a_geodesic_over_a_hole_leaves_before_the_smooth_edge`], the left edge by 25: a sliver
+/// at z = 1 crosses onto the cylinder, one at z = 5 leaves over the hole. The one that stays reads,
+/// for each end, at most the points of two legs and the crossing between them; the offset of the
+/// same sliver, a fit of 17 stations and the 16 middles between them, reads more than ten times
+/// that (a search for where an offset leaves asks about a hundred slivers).
+#[test]
+fn asking_whether_a_sliver_stays_shoots_only_its_ends() {
+    use solidcore::curve::geodesic_across::LEG_SAMPLES;
+    let (body, record, order) = sheet(&[line([0.0, 0.0], [20.0, 0.0]), quarter()]);
+    let (face, edge) = pick(&record, [10.0, 0.0, 2.0], [0.0, 0.0, 5.0]);
+    let plane = face;
+    let e = &record.edges[edge];
+    let (_, s) =
+        crate::curve::samples_at_fractions(e.parameters(), Some(e.interval), &[0.0, 1.0]).unwrap();
+    let [z0, z1] = [s[0].point[2], s[1].point[2]];
+    let sliver = |z: f64| {
+        let t = e.interval[0] + (e.interval[1] - e.interval[0]) * (z - z0) / (z1 - z0);
+        [t, t + 1e-6 * (e.interval[1] - e.interval[0])]
+    };
+    let read = std::cell::Cell::new(0_usize);
+    let holed = |f: usize, p: [f64; 3]| {
+        read.set(read.get() + 1);
+        f != plane || (p[0] - 16.0).hypot(p[2] - 5.0) > 2.0
+    };
+    let stays = |z: f64, side| {
+        read.set(0);
+        stays_across_faces(
+            &body,
+            &order,
+            face,
+            e.parameters(),
+            sliver(z),
+            25.0,
+            side,
+            TOL,
+            ANGLE,
+            &holed,
+            OffsetMeasure::Surface,
+        )
+    };
+    // the side into the plane: the one that stays at z = 1
+    let side = if stays(1.0, OffsetSide::Left).is_ok() {
+        OffsetSide::Left
+    } else {
+        OffsetSide::Right
+    };
+    stays(1.0, side).unwrap();
+    let probed = read.get();
+    assert!(probed <= 2 * (2 * LEG_SAMPLES + 1), "{probed} points read");
+    let over = stays(5.0, side);
+    assert!(
+        over.as_ref()
+            .err()
+            .is_some_and(|e| e.to_string().contains("leaves the surface")),
+        "{over:?}"
+    );
+    read.set(0);
+    offset_across_faces(
+        &body,
+        &order,
+        face,
+        e.parameters(),
+        sliver(1.0),
+        25.0,
+        side,
+        TOL,
+        ANGLE,
+        &holed,
+    )
+    .unwrap();
+    assert!(read.get() > 10 * probed, "{} against {probed}", read.get());
+    // asked where they end: at z = 1 on the cylinder, 5 / 10 rad round it from (20, 0); at z = 5 the
+    // geodesic runs over the hole and leaves
+    let at = |params: &[f64]| {
+        ends_across_faces(
+            &body,
+            &order,
+            face,
+            e.parameters(),
+            e.interval,
+            params,
+            25.0,
+            side,
+            TOL,
+            ANGLE,
+            &holed,
+            OffsetMeasure::Surface,
+        )
+    };
+    let told = at(&[sliver(1.0)[0], sliver(5.0)[0]]).unwrap();
+    let [Some(end), None] = told[..] else {
+        panic!("{told:?}")
+    };
+    let want = [
+        20.0 + 10.0 * det::sin(0.5),
+        10.0 - 10.0 * det::cos(0.5),
+        1.0,
+    ];
+    assert!(end.t == sliver(1.0)[0] && end.face != plane, "{end:?}");
+    assert!(
+        (0..3).all(|i| (end.point[i] - want[i]).abs() < 1e-3),
+        "{end:?} against {want:?}"
+    );
+    assert!(matches!(at(&[e.interval[1] + 1.0]), Err(Error::Argument)));
 }
 
 /// The crossing of [`a_geodesic_runs_on_across_the_smooth_edge`] with one leg allowed: the
