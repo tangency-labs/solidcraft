@@ -893,6 +893,9 @@ fn read_input(path: &str, InputOptions { check, validation, fail_on_import_warni
     s.param_check = check;
     s.set_validation(validation);
     if is_import_file(path) {
+        // The caller waits for the check of the parts ([`settle_import_checks_before`]), measuring
+        // them meanwhile.
+        s.set_answers_import_checks(false);
         let opened = s.execute("doc.open", &json!({"path": path})).map_err(|e| e.to_string())?;
         let warned = print_file_warnings(path, &opened);
         if warned && fail_on_import_warnings {
@@ -916,6 +919,7 @@ fn read_input(path: &str, InputOptions { check, validation, fail_on_import_warni
         return Ok(session);
     }
     if says_design(&bytes).map_err(|e| format!("{path}: {e}"))? {
+        s.set_answers_import_checks(false);
         let opened = s.execute("doc.open", &json!({"path": path})).map_err(|e| e.to_string())?;
         for warning in opened["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             warn(warning);
