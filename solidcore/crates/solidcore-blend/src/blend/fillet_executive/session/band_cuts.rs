@@ -947,7 +947,7 @@ fn section_beyond(
         return Ok(None);
     }
     let normal = tangent.unitize()?;
-    let offsets = [0, 1].map(|rail| {
+    let offsets = [0_usize, 1].map(|rail| {
         let slot = saved.surface(rail).ok().flatten();
         slot.map_or(f64::NAN, |s| s.surface.offset_distance())
     });
@@ -967,7 +967,7 @@ fn section_beyond(
         )
     };
     // each side's own face and those over one smooth edge, where its contact may be past one
-    let one_over: [Vec<Option<(Rollover, usize)>>; 2] = [0, 1].map(|rail| {
+    let one_over: [Vec<Option<(Rollover, usize)>>; 2] = [0_usize, 1].map(|rail| {
         let mut out = vec![None];
         if on.get(rail) == Some(&false) {
             let over = over.get(rail).map_or(&[][..], Vec::as_slice);
