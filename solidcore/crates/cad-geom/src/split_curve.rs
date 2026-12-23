@@ -14,8 +14,11 @@
 //! Pieces that lie on different curves, or do not run end to end, give `None`: a curve fitted over
 //! them would not be the one that was cut.
 
+use std::f64::consts::TAU;
+
 use cad_values::Vec2;
 
+use crate::det;
 use crate::vec_geom::Vec2Geom;
 
 /// How far apart, in mm, two ends of pieces may be and still be the point the curve was cut at,
@@ -33,7 +36,12 @@ pub const RUNS_ON: f64 = 1e-3;
 /// How far apart ends whose coordinates reach `size` may be and still be one point.
 #[must_use]
 pub fn end_gap(size: f64) -> f64 {
-    PIECE_END + 1e-9 * size
+    PIECE_END + rounding(size)
+}
+
+/// How far the rounding of coordinates that reach `size` may move a point.
+fn rounding(size: f64) -> f64 {
+    1e-9 * size
 }
 
 /// Whether two ends of pieces are the point the curve was cut at.
@@ -42,10 +50,10 @@ pub fn meet(p: Vec2, q: Vec2) -> bool {
     p.dist(q) <= end_gap(p.len().max(q.len()))
 }
 
-/// The order in which pieces from `ends[i].0` to `ends[i].1` run end to end, and whether the last
-/// runs into the first. `None` where they do not make one such chain. A piece may be as short as
-/// the gap its ends are compared within, so none counts as the one before itself, and of two
-/// pieces that start where one ends, the nearer comes next.
+/// The order in which pieces from `ends[i].0` to `ends[i].1` run end to end, and whether each has
+/// another before it, as on a closed curve. `None` where they do not make one such chain. A piece
+/// may be as short as the gap its ends are compared within, so none counts as the one before
+/// itself, and of two pieces that start where one ends, the nearer comes next.
 #[must_use]
 pub fn end_to_end(ends: &[(Vec2, Vec2)]) -> Option<(Vec<usize>, bool)> {
     let follows_another = |i: usize, from: Vec2| {
@@ -128,7 +136,9 @@ pub enum JoinedArcs {
 }
 
 /// The arc, or the whole circle, that `pieces`, arcs of one circle in any order, make together, on
-/// the first one's centre and radius.
+/// the first one's centre and radius. It is a whole circle only where they cover the full turn: that
+/// every end lies on another's start does not say so, as pieces shorter than the gap they are
+/// compared within lie on each other's ends whichever way they run.
 #[must_use]
 pub fn joined_arcs(pieces: &[ArcPiece]) -> Option<JoinedArcs> {
     let &ArcPiece { centre, from, .. } = pieces.first()?;
@@ -139,25 +149,63 @@ pub fn joined_arcs(pieces: &[ArcPiece]) -> Option<JoinedArcs> {
     if !pieces.iter().all(on_circle) {
         return None;
     }
-    let ends: Vec<_> = pieces.iter().map(|p| (p.from, p.to)).collect();
-    let (order, closed) = end_to_end(&ends)?;
-    if closed {
-        return Some(JoinedArcs::Circle { centre, radius });
+    let gap = end_gap(radius);
+    if radius <= gap {
+        return None;
     }
-    Some(JoinedArcs::Arc(ArcPiece {
-        centre,
-        from: ends.get(*order.first()?)?.0,
-        to: ends.get(*order.last()?)?.1,
-    }))
+    let gap = gap / radius;
+    let turn = |p: Vec2, q: Vec2| {
+        let [p, q] = [p - centre, q - centre].map(|r| det::atan2(r.y, r.x));
+        (q - p).rem_euclid(TAU)
+    };
+    // Read round the circle from the piece the arc starts with, they leave no gap; from another,
+    // the arc's own opening is one.
+    pieces.iter().find_map(|first| {
+        let mut spans: Vec<_> = pieces
+            .iter()
+            .map(|p| {
+                let from = turn(first.from, p.from);
+                // (a piece that starts within the gap before `first`)
+                let from = if from > TAU - gap { from - TAU } else { from };
+                (from, from + turn(p.from, p.to), p)
+            })
+            .collect();
+        spans.sort_by(|p, q| p.0.total_cmp(&q.0));
+        let mut spans = spans.into_iter();
+        let (low, mut high, start) = spans.next()?;
+        let mut end = start;
+        for (from, to, piece) in spans {
+            if from > high + gap {
+                return None;
+            }
+            if to > high {
+                (high, end) = (to, piece);
+            }
+        }
+        Some(if high - low >= TAU - gap {
+            JoinedArcs::Circle { centre, radius }
+        } else {
+            JoinedArcs::Arc(ArcPiece {
+                centre,
+                from: start.from,
+                to: end.to,
+            })
+        })
+    })
 }
 
 /// Whether a spline with the control points `before` runs on, where it ends, into the one with the
 /// control points `after`: their first legs away from the cut point in opposite directions, within
-/// [`RUNS_ON`]. Two splines that meet at a corner join into a valid curve too, with the corner in
-/// it, but they are not the pieces of one.
+/// [`RUNS_ON`]. A leg has a direction once it is longer than the rounding of its ends, however
+/// short of the gap between two pieces it is. Two splines that meet at a corner join into a valid
+/// curve too, with the corner in it, but they are not the pieces of one.
 #[must_use]
 pub fn runs_on(before: &[Vec2], after: &[Vec2]) -> bool {
-    let leg = |cut: Vec2, p: Vec2| (!meet(cut, p)).then(|| (p - cut).normalized()).flatten();
+    let leg = |cut: Vec2, p: Vec2| {
+        (cut.dist(p) > rounding(cut.len().max(p.len())))
+            .then(|| (p - cut).normalized())
+            .flatten()
+    };
     let back = before
         .split_last()
         .and_then(|(end, rest)| rest.iter().rev().find_map(|p| leg(*end, *p)));

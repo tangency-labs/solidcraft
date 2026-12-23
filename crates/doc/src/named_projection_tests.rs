@@ -1164,7 +1164,8 @@ fn the_pieces_of_a_split_edge_join_only_into_the_curve_they_lie_on() {
 /// #36831 review: a piece of a split arc can be shorter than the gap its ends are compared within
 /// (0.014 µm here, against 0.02 µm). Its start then lies on its own end too, and the half circle it
 /// belongs to was read as closed, a whole circle in the sketch. The pieces are one arc in any order,
-/// the short one first, last or between the others, and one circle only where they go all round.
+/// the short one first, last or between the others, and one circle only where they go all round. Two
+/// short pieces side by side (5 nm each on a circle of radius 100) lie on each other's ends as well.
 #[test]
 fn a_short_piece_never_closes_the_open_arc_it_belongs_to() {
     use crate::project::joined_pieces;
@@ -1188,6 +1189,18 @@ fn a_short_piece_never_closes_the_open_arc_it_belongs_to() {
     }
     let round = joined_pieces(&[arc(10., 10. + short), arc(10. + short, 10.)]);
     assert!(matches!(round, Some(LinkGeom::Circle(_, r)) if (r - 40.).abs() < 1e-9), "{round:?}");
+    let wide = |radians: f64| Vec2::new(radians.det_cos(), radians.det_sin()) * 100.;
+    let cuts = [0., 5e-8, 1e-7, std::f64::consts::PI].map(wide);
+    let pieces = [0, 1, 2].map(|i| LinkGeom::Arc { c, a: cuts[i], b: cuts[i + 1] });
+    for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+        let joined = joined_pieces(&order.map(|i| pieces[i].clone()));
+        let half = matches!(joined, Some(LinkGeom::Arc { a, b, .. }) if a.dist(cuts[0]) < 1e-9 && b.dist(cuts[3]) < 1e-9);
+        assert!(half, "two short pieces first, {order:?}: {joined:?}");
+    }
+    // with the other half they go all round
+    let whole = [pieces[2].clone(), LinkGeom::Arc { c, a: cuts[3], b: cuts[0] }, pieces[1].clone(), pieces[0].clone()];
+    let round = joined_pieces(&whole);
+    assert!(matches!(round, Some(LinkGeom::Circle(_, r)) if (r - 100.).abs() < 1e-9), "{round:?}");
 }
 
 /// #36831 review: two splines that only meet at the vertex, at a corner, are not the pieces of one.
@@ -1213,6 +1226,9 @@ fn splines_that_meet_at_a_corner_are_not_the_pieces_of_one_edge() {
     assert_eq!(joined_pieces(&[first.clone(), turned.clone()]), None, "a corner of 135°");
     assert_eq!(joined_pieces(&[turned, first.clone()]), None, "in either order");
     assert_eq!(joined_pieces(&[first, spline(3, &[[3., 0.], [2., 1.], [1., 3.], [0., 4.]], &[])]), None, "straight back");
+    // A corner of 90° whose legs are shorter than the gap between two pieces, the next ones along one line.
+    let fine = [spline(3, &[[-1., -1.], [-0.5, 0.], [-1e-6, 1e-6], [0., 0.]], &[]), spline(3, &[[0., 0.], [1e-6, 1e-6], [0.5, 0.], [1., -1.]], &[])];
+    assert_eq!(joined_pieces(&fine), None, "a corner in the last micrometre");
     // Two quarters of the ellipse 40 by 20, from its right end over its top to its left end.
     let half = std::f64::consts::FRAC_1_SQRT_2;
     let quarters =
