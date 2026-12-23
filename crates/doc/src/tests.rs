@@ -10601,3 +10601,41 @@ fn a_knife_chamfer_saved_before_rebuilds_by_the_ball() {
         }
     }
 }
+
+/// When the exact solve behind the copied-edge check fails, the mirrored chamfer is still blended,
+/// with a warning. The 40 x 20 x 10 box lies evenly about the mirror plane, so the copy lands on
+/// its opposite top edge. Volume: 8000, less two 40 mm chamfers of 1 x 1 / 2 section (20 each).
+#[test]
+fn a_mirrored_chamfer_whose_edge_check_fails_is_blended_and_warns() {
+    let mut doc = Document::new("unchecked copy");
+    let add = |doc: &mut Document, name: &str, json: serde_json::Value| doc.add_feature(serde_json::from_value(json).unwrap(), Some(name)).unwrap();
+    add(
+        &mut doc,
+        "Block",
+        serde_json::json!({"type": "box", "corner": ["0", "-10", "0"], "length": "40", "width": "20", "height": "10", "operation": "new_body"}),
+    );
+    let lip = add(&mut doc, "Lip", serde_json::json!({"type": "chamfer", "edges": [[20.0, -10.0, 10.0]], "distance": "1"}));
+    let mirror = doc
+        .add_feature(
+            FeatureKind::Mirror {
+                features: vec![FeatureId(lip)],
+                plane: PlaneRef::Origin { name: "XZ".into() },
+                bodies: Vec::new(),
+                combine: false,
+                placements: Vec::new(),
+            },
+            Some("Mirrored"),
+        )
+        .unwrap();
+    for fails in [false, true] {
+        crate::eval::FAIL_PATTERN_EDGE_SOLVES.with(|f| f.set(fails));
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        crate::eval::FAIL_PATTERN_EDGE_SOLVES.with(|f| f.set(false));
+        assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+        let warning = m.result(mirror).and_then(|r| r.warning.clone()).unwrap_or_default();
+        assert_eq!(warning.contains("Lip copy") && warning.contains("its edges could not be checked"), fails, "{warning}");
+        assert!(!warning.contains("skipped"), "{warning}");
+        assert!((measure(&m.state().bodies[0].body).unwrap().volume - 7960.0).abs() < 1e-8, "both 40 mm chamfers are blended");
+    }
+}
