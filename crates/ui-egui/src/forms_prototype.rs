@@ -3244,12 +3244,8 @@ mod tests {
         h.app.run("form.prototype.create", json!({"primitive":"box","dimensions":[20,20,20],"segments":[1,1,1],"levels":0})).unwrap();
         settle(&mut h);
         let finish = crate::scenario::handle_at("forms_finish").unwrap();
-        let pointer = |pressed| egui::Event::PointerButton {
-            pos: finish,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
+        let pointer =
+            |pressed| egui::Event::PointerButton { pos: finish, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
         h.frame_with(vec![egui::Event::PointerMoved(finish)]);
         h.frame_with(vec![pointer(true)]);
         // An error status is shown as two more rows of the card.
