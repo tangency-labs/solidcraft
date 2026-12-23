@@ -15,10 +15,8 @@ workspace = true
 cad-geom = { workspace = true }
 thiserror = { workspace = true }
 solidcraft-kernel = { workspace = true }
-solidcraft-kernel-api = { workspace = true }
 solidcraft-math = { workspace = true }
 cad-values = { workspace = true }
-serde = { workspace = true }
 # the Untessellator module's work spread over rayon's threads (in the pool the caller runs it in); without it, on
 # the calling thread
 rayon = { workspace = true, optional = true }

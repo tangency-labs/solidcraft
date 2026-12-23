@@ -18,7 +18,6 @@ solidcraft-kernel = { workspace = true }
 solidcraft-kernel-api = { workspace = true }
 solidcraft-math = { workspace = true }
 cad-values = { workspace = true }
-serde = { workspace = true }
 solidcraft-feature-holes = { workspace = true }
 
 [features]

@@ -25,7 +25,6 @@ solidcore = ["solidcraft-kernel/solidcore"]
 mesh-convert = ["solidcraft-feature-mesh-fit/mesh-convert"]
 
 [dependencies]
-solidcraft-feature-cam = { workspace = true }
 solidcraft-feature-cell-grid = { workspace = true }
 solidcraft-feature-fabrication = { workspace = true }
 solidcraft-feature-frames = { workspace = true }
