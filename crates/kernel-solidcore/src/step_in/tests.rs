@@ -4979,7 +4979,7 @@ fn a_face_winding_two_turns_round_its_cylinder_imports_whole() {
     let imp = step_import(&t).unwrap();
     let note = imp.warnings.first().cloned().unwrap_or_default();
     let most: f64 = note
-        .strip_prefix("solid 'Wire': 4 edges lie off their faces' surfaces by more than 0.000001 mm (up to ")
+        .strip_prefix("solid 'Wire': 4 edges lie off their faces' surfaces (up to ")
         .and_then(|rest| rest.split_once(" mm, the edge from "))
         .filter(|(_, rest)| rest.ends_with(": their tolerances cover the gaps"))
         .map(|(gap, _)| gap)

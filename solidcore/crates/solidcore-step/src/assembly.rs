@@ -1122,9 +1122,8 @@ impl<'t> Assembly<'t> {
             Some(format!(", the edge from ({}) to ({})", at(a)?, at(b)?))
         });
         let mut note = format!(
-            "{} edges lie off their faces' surfaces by more than {} mm (up to {most:.3e} mm{}): their tolerances cover the gaps",
+            "{} edges lie off their faces' surfaces (up to {most:.3e} mm{}): their tolerances cover the gaps",
             self.raised_edges.len(),
-            self.tol,
             place.unwrap_or_default()
         );
         let limit = REFUSED_GAP_RATIO * self.tol;
