@@ -8023,6 +8023,49 @@ fn turned_balls_cut_through_their_poles_join() {
     }
 }
 
+/// #37283: two balls of radius 120 at the origin, each turned from its own half circle and with a
+/// wedge of longitudes taken off by a prism along Z, then joined. A is turned about X and loses
+/// 270..360 degrees, B is turned about Z and loses 210..276.46618394499177, so the join lacks the
+/// longitudes both lose, 270..276.46618394499177: it is 4/3 pi 120^3 (1 - 6.46618394499177 / 360) =
+/// 7108219.1316. With the latitude taken from the height alone the join passed every check and had
+/// no positive volume; with every latitude from the distance to the axis it is right.
+#[test]
+fn a_ball_join_that_comes_out_without_a_volume_is_done_the_other_way() {
+    let (r, lost) = (120.0_f64, 6.466_183_944_991_77);
+    let mut s = crate::session();
+    let mut run = |command: &str, params: Value| {
+        s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+    };
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    let b_x = [-0.536_923_575_407_261_2, -0.843_630_887_397_968_1, 0.0];
+    for (name, x_dir, y_dir, axis, from, wide) in
+        [("A", [0.0, half, -half], [1.0, 0.0, 0.0], "X", 270.0, 90.0), ("B", b_x, [0.0, 0.0, 1.0], "Z", 210.0, 60.0 + lost)]
+    {
+        run("sketch.create", json!({"name": format!("P{name}"), "plane": {"origin": [0, 0, 0], "x_dir": x_dir, "y_dir": y_dir}}));
+        run("sketch.arc.three_point", json!({"start": [0, -r], "end": [0, r], "through": [r, 0]}));
+        run("sketch.line", json!({"points": [[0, r], [0, -r]], "infer": false}));
+        run("sketch.finish", json!({}));
+        run("solid.revolve", json!({"sketch": format!("P{name}"), "axis": axis, "angle": "360 deg", "operation": "new", "body_name": name}));
+        let mut points = vec![[0.0, 0.0]];
+        points.extend((0..=2).map(|k| {
+            let a = (from + wide * f64::from(k) / 2.0_f64).to_radians();
+            [1200.0 * a.cos(), 1200.0 * a.sin()]
+        }));
+        points.push([0.0, 0.0]);
+        run("sketch.create", json!({"name": format!("W{name}"), "plane": {"origin": [0, 0, -600], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run("sketch.line", json!({"points": points, "infer": false}));
+        run("sketch.finish", json!({}));
+        run("solid.extrude", json!({"sketch": format!("W{name}"), "distance": 1600, "operation": "cut", "targets": [name]}));
+    }
+    run("solid.combine", json!({"target": "A", "tools": ["B"], "operation": "join"}));
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    assert!(state.bodies[0].body.validity().is_empty(), "{:?}", state.bodies[0].body.validity());
+    let want = 4.0 / 3.0 * std::f64::consts::PI * r.powi(3) * (1.0 - lost / 360.0);
+    let got = volume(&s, "A");
+    assert!((got - want).abs() < 1e-6 * want, "{got} expected {want}");
+}
+
 /// Opens the STEP text `file`, cuts the cylinder of radius `r` along `y` through (`x`, 5) and returns
 /// the volume of the one body left, and whether it is valid.
 fn imported_wall_drilled(name: &str, file: &str, x: f64, r: f64) -> (f64, bool) {

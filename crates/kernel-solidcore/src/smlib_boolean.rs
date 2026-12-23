@@ -73,15 +73,25 @@ mod smlib {
     /// accepts or that fails only what `operands` already fail
     /// ([`would_keep`](crate::validation::would_keep)), an empty result, or stopped work. The
     /// check of a step that leaves it to the end of the feature is made here and kept with the
-    /// body, so the feature's end does not check the body again.
+    /// body, so the feature's end does not check the body again. A solid turned inside out can
+    /// pass the check, so the body is to measure as well ([`measures`]).
     fn passes(r: std::result::Result<Option<&Body>, &KernelError>, operands: &[&Body]) -> bool {
         match r {
-            Ok(Some(body)) if crate::validation::step() == Step::Defer => {
-                crate::validation::would_keep("SMLib boolean", body, operands).unwrap_or_else(|e| stopped(&e))
+            Ok(Some(body)) => {
+                let kept = crate::validation::step() != Step::Defer
+                    || crate::validation::would_keep("SMLib boolean", body, operands).unwrap_or_else(|e| stopped(&e));
+                kept && measures(body)
             }
-            Ok(_) => true,
+            Ok(None) => true,
             Err(e) => stopped(e),
         }
+    }
+
+    /// Whether `body` has a measure: a solid of positive volume, or a sheet, which has none and
+    /// measures 0. Its volume is integrated, and kept with the body, only where the cheap answer
+    /// does not settle it. `true` for stopped work, which is not to be tried again.
+    fn measures(body: &Body) -> bool {
+        crate::blend::clearly_encloses_volume(body) || body.measured_volume().map_or_else(|e| stopped(&e), |_| true)
     }
 
     /// Whether the answer of a boolean stands, asked where a contact in it was in doubt: a body
