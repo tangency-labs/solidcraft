@@ -243,6 +243,8 @@ impl<'a> Region<'a> {
                 Ok(made)
             }
             Err(e) if crate::body::ops_stopped(&e) => Err(refused(e)),
+            // a failure of the straight measure is one of the offset's own ([`Self::offset`])
+            Err(e) if self.straight() => Err(refused(e)),
             // the stations it has say what they can
             Err(_) => Ok(made),
         }
@@ -299,7 +301,6 @@ impl<'a> Region<'a> {
             tolerance,
             crate::smooth_edges::ANGLE,
             &on_face,
-            self.ops_measure(),
             self.ops_measure(),
         ) {
             Ok(o) => {

@@ -22,8 +22,9 @@
 //!   its matrix `[2 (S - P) . S_u, 2 (S - P) . S_v; T . S_u, T . S_v]`, until a step moves the
 //!   point less than the settling (a tenth of the tolerance). A step out of the face's parameter
 //!   box (across a periodic seam it wraps) goes on to the face joined to it (the caller's
-//!   adjacency) whose surface and trims hold the stepped point, or leaves the faces. A singular
-//!   matrix (the tube grazing the face) is no point there. On a plane, a cylinder from a ruling
+//!   adjacency) whose surface and trims hold the stepped point. Where none does, the step is
+//!   held at the box's side once, as the point may lie short of it; the next step out leaves the
+//!   faces. A singular matrix (the tube grazing the face) is no point there. On a plane, a cylinder from a ruling
 //!   or a circle and a sphere from a great circle the geodesic lies in the plane square to the
 //!   curve, so the guess already holds both equations and the polish moves nothing.
 //!
@@ -173,6 +174,24 @@ impl Faces<'_> {
         inside.then_some(at)
     }
 
+    /// `uv` moved to the nearest side of face `i`'s box where it is past one (along a periodic
+    /// parameter, wrapped across the seam).
+    fn held(&self, i: usize, uv: Point2) -> Option<Point2> {
+        let (&(_, d), &(pu, pv)) = (self.surfaces.get(i)?, self.periods.get(i)?);
+        let hold = |x: f64, lo: f64, hi: f64, period: f64| {
+            if period > 0.0 {
+                x
+            } else {
+                x.max(lo).min(hi)
+            }
+        };
+        let (u, v) = (
+            hold(uv.x, d.min.x, d.max.x, pu),
+            hold(uv.y, d.min.y, d.max.y, pv),
+        );
+        self.inside(i, Point2::new(u, v))
+    }
+
     /// The foot on face `i` of `p` when its surface holds `p` within `near`, past its trims or not,
     /// and the point there.
     fn foot(&self, i: usize, p: Point3, near: f64) -> Result<Option<(Point2, Point3)>> {
@@ -316,6 +335,8 @@ fn polish(
     let near = 10.0 * settle;
     let mut face = face;
     let (mut uv, _) = faces.foot(face, start, near)?.ok_or_else(leaves)?;
+    // whether a step past the faces' outline has been held at the box's side
+    let mut held = false;
     for _ in 0..MAX_POLISH {
         let &(surface, _) = faces.surfaces.get(face).ok_or_else(leaves)?;
         let (s, su, sv) = partials(k, surface, uv)?;
@@ -358,8 +379,16 @@ fn polish(
                     break;
                 }
             }
-            let (g, w) = on.ok_or_else(leaves)?;
-            (face, uv) = (g, w);
+            match on {
+                Some((g, w)) => (face, uv) = (g, w),
+                // the step may run past a point short of the side: on from the side, once (and a
+                // settled step past it is the side's own point)
+                None if !held || len * cut <= settle => {
+                    held = true;
+                    uv = faces.held(face, next).ok_or_else(leaves)?;
+                }
+                None => return Err(leaves()),
+            }
         }
         if len * cut <= settle {
             let &(surface, _) = faces.surfaces.get(face).ok_or_else(leaves)?;

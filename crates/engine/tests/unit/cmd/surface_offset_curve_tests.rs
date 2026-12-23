@@ -1580,7 +1580,7 @@ fn a_straight_distance_out_of_reach_and_back_keeps_its_curve() {
     on(&s, 2.8, false);
     change(&mut s, "D", 25);
     on(&s, 2.8, true);
-    assert!(sketch_warning(&s, "C").contains("straight line"), "{}", sketch_warning(&s, "C"));
+    assert!(sketch_warning(&s, "C").contains("turns back"), "{}", sketch_warning(&s, "C"));
     change(&mut s, "D", 16);
     on(&s, -2.8, false);
     assert_eq!(sketch_warning(&s, "C"), "");

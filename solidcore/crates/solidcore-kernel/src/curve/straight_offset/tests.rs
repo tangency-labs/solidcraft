@@ -68,6 +68,7 @@ fn straight(
         tol,
         Measure::Straight,
     )
+    .map_err(crate::curve::geodesic_offset::GeodesicError::into_solid_error)
 }
 
 /// A ruling of a cylinder R10 at angle 1 rad, offset 10 either way: the rulings 10 from it in a
@@ -258,10 +259,11 @@ fn the_chord_search_finds_the_first_length_and_refuses_past_the_reach() {
 
 /// A plane split along y = x into two faces sharing its surface and parameter box (the trims tell
 /// them apart): the line (2, 1)-(5, 1) on the lower face offset 5 in a straight line ends on the
-/// upper one, the line y = 6, as along the plane. The geodesics never leave the shared box, so
-/// the face each ends on is found from its point.
+/// upper one, the line y = 6, as along the plane. The geodesics never leave the shared box, so by
+/// either measure each point is given on the lower face's surface (index 0), past its trims: which
+/// of the faces on that surface holds it is the caller's to read.
 #[test]
-fn an_offset_that_crosses_a_trim_inside_the_box_polishes_on_the_face_it_reaches() {
+fn an_offset_that_crosses_a_trim_inside_the_box_stays_on_its_surface() {
     let mut k = Kernel::default();
     let b = create_plane(&mut k, Point3::ZERO, 20.0, 10.0).unwrap();
     let (s, dom) = face_at(&k, &b, Vec3::new(10.0, 5.0, 0.0));
@@ -290,6 +292,10 @@ fn an_offset_that_crosses_a_trim_inside_the_box_polishes_on_the_face_it_reaches(
             measure,
         )
         .unwrap();
+        assert!(
+            !o.ends.is_empty() && o.ends.iter().all(|e| e.face == 0),
+            "{measure:?}"
+        );
         let ivl = o.offset.curve.natural_interval();
         for i in 0..=8 {
             let p = o
@@ -301,6 +307,50 @@ fn an_offset_that_crosses_a_trim_inside_the_box_polishes_on_the_face_it_reaches(
                 (p.y - 6.0).abs() <= 1e-6 && p.z.abs() <= 1e-9,
                 "{measure:?} {p:?}"
             );
+        }
+    }
+}
+
+/// A Newton step past the side of the face's box from inside it does not say the point is off the
+/// face: the point may lie short of the step. The cylinder R10 cut at the angle `end`, the ruling at
+/// angle 0 its curve and the straight distance 10, whose point is at 2 asin(1 / 2) = pi / 3 = 1.0472.
+/// From the guess at angle 0.8 the first step runs to
+/// 0.8 + (100 - 200 (1 - cos 0.8)) / (200 sin 0.8) = 1.0742, past the side at 1.06; the point is the
+/// ruling at pi / 3 all the same. With the side at 1.04, short of it, the point is off the face.
+#[test]
+fn a_polish_step_past_the_side_is_no_point_off_the_face() {
+    let mut k = Kernel::default();
+    let b = create_cylinder(&mut k, Point3::ZERO, 10.0, 30.0).unwrap();
+    let at = |angle: f64| Point3::new(10.0 * det::cos(angle), 10.0 * det::sin(angle), 15.0);
+    let (s, dom) = face_at(&k, &b, at(0.8));
+    let foot = |p: Point3| {
+        let f = s
+            .drop_point::<NoObject>(&k, p, &dom, &DropPointOptions::default())
+            .unwrap();
+        assert!(f.success && f.gap < 1e-9, "{p:?}");
+        f.result_uv
+    };
+    for (end, inside) in [(1.06, true), (1.04, false)] {
+        // the box from the angle 0.1 to `end`, in whichever parameter runs round and whichever way
+        let (from, to) = (foot(at(0.1)), foot(at(end)));
+        let mut cut = dom;
+        if (to.x - from.x).abs() > (to.y - from.y).abs() {
+            (cut.min.x, cut.max.x) = (from.x.min(to.x), from.x.max(to.x));
+        } else {
+            (cut.min.y, cut.max.y) = (from.y.min(to.y), from.y.max(to.y));
+        }
+        let one = [(&s, cut)];
+        let anywhere = |_: usize, _: Point3| true;
+        let none = [Vec::new()];
+        let faces = Faces::new(&k, &one, &none, &anywhere).unwrap();
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let r = polish(&faces, at(0.0), up, 10.0, 1e-6, at(0.8), 0);
+        if inside {
+            let (q, face) = r.unwrap();
+            let want = at(std::f64::consts::PI / 3.0);
+            assert!(face == 0 && q.distance(want) <= 1e-6, "{q:?} {want:?}");
+        } else {
+            assert!(r.as_ref().is_err_and(is_leaving), "{r:?}");
         }
     }
 }

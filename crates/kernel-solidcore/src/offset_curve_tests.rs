@@ -501,7 +501,8 @@ fn a_piece_of_the_chain_that_folds_is_said() {
 /// cylinder's arc) and from that offset's own two curves (the second a part on the joined
 /// cylinder): cancelled at any of 32 polls spread over the whole call, the last among them, it is
 /// `Stopped`; with a limit on each kernel call's work, from none up, it is `Stopped` until the
-/// limit is enough for every call, and then what it is without one.
+/// limit is enough for every call, and then what it is without one. The edge's offset measured
+/// straight as well.
 #[test]
 fn a_stop_in_any_part_of_an_offset_comes_back_as_a_stop() {
     use solidcore_ops::cancel::{self, CancelToken};
@@ -510,11 +511,16 @@ fn a_stop_in_any_part_of_an_offset_comes_back_as_a_stop() {
     let body = extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(20.0, 0.0) }, quarter]], 0.0, 10.0).unwrap();
     let on_plane = Vec3::new(10.0, 0.0, 9.0);
     let plane = (0..2).find(|&f| crate::iso::FaceTrims::new(&body, f).unwrap().uv_of(on_plane, 1e-6).is_some()).unwrap();
-    let edge = || offset_on_face(&body, plane, OffsetFrom::Edge(Vec3::new(10.0, 0.0, 0.0)), 5.0, on_plane, TOL);
+    let edge_by = |measure| {
+        let from = OffsetFrom::Edge(Vec3::new(10.0, 0.0, 0.0));
+        offset_on_face_measured(&body, plane, from, 5.0, on_plane, TOL, false, measure)
+    };
+    let edge = || edge_by(OffsetMeasure::Surface);
+    let straight = || edge_by(OffsetMeasure::Straight);
     let first = edge().unwrap();
     assert!(continued(&first), "{first:?}");
     let curves = || offset_on_face(&body, plane, OffsetFrom::Curves(&first.curves), 3.0, on_plane, TOL);
-    let calls: [(&str, &dyn Fn() -> Result<FaceOffset>); 2] = [("edge", &edge), ("curves", &curves)];
+    let calls: [(&str, &dyn Fn() -> Result<FaceOffset>); 3] = [("edge", &edge), ("curves", &curves), ("edge, straight", &straight)];
     let mut lost = Vec::new();
     for (from, call) in calls {
         let whole = call().unwrap();
@@ -1036,4 +1042,39 @@ fn a_chained_piece_out_of_straight_reach_refuses_the_offset() {
     assert!(crate::offset_curve::leaves_out(true, true, &leaving));
     assert!(crate::offset_curve::leaves_out(true, false, &trims));
     assert!(!crate::offset_curve::leaves_out(false, false, &trims));
+}
+
+/// Measured straight across a smooth edge, each point is found on the face it lies on: 15 from its
+/// source point and square to the source there. The sheet is the plane y = 0 up to x = 20 and the
+/// quarter cylinder R10 about (20, 10) from there, 60 high. The line from (5, 0, 12) to (14, 0, 24),
+/// along T = (0.6, 0, 0.8), is offset to (0.8, 0, -0.6)'s side: on the plane that starts at
+/// (5 + 12, 0, 12 - 9) = (17, 0, 3) and reaches the edge a third of the way along, at source x = 8.
+/// From there on the points are on the cylinder, where the straightest path square to the line leaves
+/// the plane square to it, so each is moved onto it.
+#[test]
+fn a_straight_offset_slanting_over_a_smooth_edge_is_square_and_as_far_on_both_faces() {
+    let line = Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(20.0, 0.0) };
+    let quarter = Seg2::Arc { center: Vec2::new(20.0, 10.0), radius: 10.0, start: -PI / 2.0, sweep: PI / 2.0 };
+    let body = extrude_sheet(&Plane::XY, &[vec![line, quarter]], 0.0, 60.0).unwrap();
+    let (start, end) = (Vec3::new(5.0, 0.0, 12.0), Vec3::new(14.0, 0.0, 24.0));
+    let source = [(brep::Curve::Line { start: start.into(), end: end.into() }, [0.0, 1.0])];
+    let toward = Vec3::new(18.0, 0.0, 5.0);
+    let from = OffsetFrom::Curves(&source);
+    let o = offset_on_face_measured(&body, face_at(&body, toward), from, 15.0, toward, TOL, false, OffsetMeasure::Straight).unwrap();
+    assert!(o.curves.len() == 1 && !o.clipped && o.warnings.is_empty(), "{o:?}");
+    let [t0, t1] = o.curves[0].1;
+    assert!(t0.abs() < 1e-12 && (t1 - 1.0).abs() < 1e-12, "on the source's own parameter: {t0} {t1}");
+    let along = Vec3::new(0.6, 0.0, 0.8);
+    let mut round = 0;
+    for (i, q) in points(&o.curves[0], 30).into_iter().enumerate() {
+        let p = start + (end - start) * (i as f64 / 30.0);
+        let away = q - p;
+        assert!((q.dist(p) - 15.0).abs() < 3e-4 && away.dot(along).abs() < 3e-4, "{i}: {q:?} from {p:?}");
+        let off = if q.x > 20.0 { (q.x - 20.0).det_hypot(q.y - 10.0) - 10.0 } else { q.y };
+        assert!(off.abs() < 3e-4, "{i}: {q:?}");
+        // a third of the way along, at the tenth of thirty steps, it reaches the edge
+        assert!((q.x - 20.0).abs() < 3e-4 || (q.x > 20.0) == (i > 10), "{i}: {q:?}");
+        round += usize::from(q.x > 20.0 + 3e-4);
+    }
+    assert_eq!(round, 20);
 }
