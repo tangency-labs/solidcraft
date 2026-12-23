@@ -21914,7 +21914,7 @@ fn a_face_moved_over_a_piece_exactly_onto_a_face_leaves_no_hollow() {
         )
     };
     let piece = 50.0;
-    for (what, b, x, by, want) in [
+    for (what, b, x, by, want) in vec![
         (
             "near face of the second",
             two(),
