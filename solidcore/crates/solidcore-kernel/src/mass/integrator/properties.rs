@@ -1980,14 +1980,20 @@ const ROUGH_PIECES: usize = 4;
 /// which it is smooth, and a piece whose estimate is over the accuracy, at a break left out or
 /// anywhere else, is halved as any other.
 fn fewer_breaks(breaks: &[f64]) -> Vec<f64> {
-    let every = breaks.len().saturating_sub(1).div_ceil(ROUGH_PIECES).max(1);
     let last = breaks.len().saturating_sub(1);
-    breaks
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| i % every == 0 || *i == last)
-        .map(|(_, t)| *t)
-        .collect()
+    // the fewest breaks to a piece that cover them all in `ROUGH_PIECES`
+    let every = (1..=last)
+        .find(|n| n.saturating_mul(ROUGH_PIECES) >= last)
+        .unwrap_or(1);
+    let mut next = 0_usize;
+    let mut few = Vec::new();
+    for (i, &t) in breaks.iter().enumerate() {
+        if i == next || i == last {
+            few.push(t);
+            next = i.saturating_add(every);
+        }
+    }
+    few
 }
 
 /// The fewest pieces [`pieces_beside`] integrates beside each other.
