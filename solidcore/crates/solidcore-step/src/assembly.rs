@@ -1511,7 +1511,7 @@ impl<'t> Assembly<'t> {
         }
         if self.seam_repair_beyond_tolerance > 0.0 {
             notes.push(format!(
-                "repaired spline seams whose displacement bound exceeds the file uncertainty of {:.6e} mm; the surface moved by at most {:.6e} mm",
+                "repaired spline seams whose displacement bound exceeds the file uncertainty of {:e} mm; the surface moved by at most {:e} mm",
                 self.tol, self.seam_repair_beyond_tolerance
             ));
         }

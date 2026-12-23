@@ -2012,8 +2012,9 @@ fn map_bspline_surface(b: &BSplineSurface) -> R<BSurface> {
 
 /// A spline surface whose first and last control lines along one parameter are the same to
 /// within `tol` (mm) but not exactly (a file that closes a surface on itself to its own
-/// uncertainty, not to the last digit), with those two lines made one, their mean: the surface
-/// moves by at most half the gap, and it closes on itself, so a face on it reads as on any
+/// uncertainty, not to the last digit), with those two lines made one, their mean. The
+/// outward-rounded displacement bound includes the control points and weights. A face on
+/// the repaired surface reads as on any
 /// closed surface (a seam where its loops wind round it, its pcurves on one side of where the
 /// surface starts). Only where the knots are clamped at both ends of that parameter (elsewhere
 /// the end lines are not the surface's ends), and only where the surface moves by at most `tol`,
@@ -2023,9 +2024,56 @@ pub(crate) fn closed_within(s: &BSurface, tol: f64) -> Option<BSurface> {
     close_spline_within(s, tol, None).map(|(surface, _)| surface)
 }
 
+/// An enclosure of a stored homogeneous point relative to a Cartesian origin. The fused
+/// subtraction keeps the residual in the local frame before either outward step.
+fn seam_point_bounds([x, y, z, weight]: [f64; 4], origin: [f64; 3]) -> Option<[[f64; 2]; 3]> {
+    use solidcore_nurbs::{next_down, next_up};
+
+    if !(weight > 0.0 && weight.is_finite()) {
+        return None;
+    }
+    let mut bounds = [[0.0; 2]; 3];
+    for ((bound, coordinate), offset) in bounds.iter_mut().zip([x, y, z]).zip(origin) {
+        let residual = (-offset).mul_add(weight, coordinate);
+        *bound = [next_down(next_down(residual) / weight), next_up(next_up(residual) / weight)];
+        if !bound.iter().all(|x| x.is_finite()) {
+            return None;
+        }
+    }
+    Some(bounds)
+}
+
+/// The upper Euclidean norm of nonnegative component bounds, scaled before squaring.
+fn seam_norm_upper(components: impl Iterator<Item = f64> + Clone) -> f64 {
+    use solidcore_nurbs::next_up;
+
+    let scale = components.clone().fold(0.0_f64, f64::max);
+    if scale == 0.0 || !scale.is_finite() {
+        return scale;
+    }
+    let squares = components.fold(0.0, |sum, x| {
+        let scaled = next_up(x / scale);
+        next_up(sum + next_up(scaled * scaled))
+    });
+    next_up(next_up(squares.sqrt()) * scale)
+}
+
+fn seam_displacement_upper(old: [f64; 4], repaired: [f64; 4], origin: [f64; 3]) -> Option<f64> {
+    use solidcore_nurbs::next_up;
+
+    if old == repaired {
+        return Some(0.0);
+    }
+    let old = seam_point_bounds(old, origin)?;
+    let repaired = seam_point_bounds(repaired, origin)?;
+    Some(seam_norm_upper(old.into_iter().zip(repaired).map(|([a, b], [c, d])| next_up((b - c).abs().max((d - a).abs())))))
+}
+
 /// A known seam may also use main's weight-ratio check when its repair exceeds file tolerance.
 /// Return the repaired patch and a conservative bound on its displacement in millimetres.
 pub(crate) fn close_spline_within(s: &BSurface, tol: f64, seam: Option<(usize, bool)>) -> Option<(BSurface, f64)> {
+    use solidcore_nurbs::next_up;
+
     let (u_knots, v_knots, rows, rational): (&Vec<f64>, &Vec<f64>, Vec<Vec<[f64; 4]>>, bool) = match s {
         BSurface::Spline { u_knots, v_knots, points } => {
             (u_knots, v_knots, points.iter().map(|r| r.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect()).collect(), false)
@@ -2043,16 +2091,18 @@ pub(crate) fn close_spline_within(s: &BSurface, tol: f64, seam: Option<(usize, b
     };
     let counts = [rows.len(), rows.first().map_or(0, Vec::len)];
     let ends_clamped = [clamped(u_knots, counts[0]), clamped(v_knots, counts[1])];
-    // The control net's size: no point of the surface lies farther than it from a control point.
+    // The diagonal encloses the net's diameter. Use a local origin so a far-away placement
+    // does not inflate the rounding of the box widths.
+    let origin = point(rows.iter().flatten().next()?)?;
+    let origin = [origin.x, origin.y, origin.z];
     let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-    for p in rows.iter().flatten().filter_map(point) {
-        for (k, x) in [p.x, p.y, p.z].into_iter().enumerate() {
-            if let (Some(l), Some(h)) = (lo.get_mut(k), hi.get_mut(k)) {
-                (*l, *h) = (l.min(x), h.max(x));
-            }
+    for &p in rows.iter().flatten() {
+        for ((l, h), [a, b]) in lo.iter_mut().zip(&mut hi).zip(seam_point_bounds(p, origin)?) {
+            *l = l.min(a);
+            *h = h.max(b);
         }
     }
-    let size = v3(hi).dist(v3(lo));
+    let size = seam_norm_upper(hi.into_iter().zip(lo).map(|(high, low)| next_up(high - low)));
     let least_weight = rows.iter().flatten().map(|h| h[3]).fold(f64::INFINITY, f64::min);
     // Each direction's two end lines and a line across the middle, as lists of control points.
     let columns = transposed(&rows);
@@ -2084,7 +2134,7 @@ pub(crate) fn close_spline_within(s: &BSurface, tol: f64, seam: Option<(usize, b
                 return None;
             }
             gap = gap.max(p.dist(q));
-            moved = moved.max(point(&left)?.dist(p)).max(point(&right)?.dist(q));
+            moved = moved.max(seam_displacement_upper(*x, left, [p.x, p.y, p.z])?).max(seam_displacement_upper(*y, right, [q.x, q.y, q.z])?);
             width = width.max(p.dist(r));
             weights = weights.max((x[3] - left[3]).abs()).max((y[3] - right[3]).abs());
             first.push(left);
@@ -2092,9 +2142,11 @@ pub(crate) fn close_spline_within(s: &BSurface, tol: f64, seam: Option<(usize, b
         }
         // Keeping the old points, changing the weights shifts their convex blend by at
         // most the relative weight change times the net's diameter. Then moving the
-        // points contributes at most the largest point displacement.
+        // points contributes at most the largest point displacement. The stored minimum
+        // is exact, while the weight differences and the arithmetic round outward here.
         let least_weight = first.iter().chain(&last).map(|h| h[3]).fold(least_weight, f64::min);
-        let movement = moved + (weights / least_weight) * size;
+        let weight_movement = if weights == 0.0 { 0.0 } else { next_up(next_up(next_up(weights) / least_weight) * size) };
+        let movement = next_up(moved + weight_movement);
         let bounded = (gap > 0.0 || (seam.is_some() && weights > 0.0)) && width > 10.0 * tol && movement <= tol;
         (gap <= tol && movement.is_finite() && (bounded || compatible)).then_some((d, first, last, movement))
     };

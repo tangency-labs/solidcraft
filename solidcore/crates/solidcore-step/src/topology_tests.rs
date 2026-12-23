@@ -8601,6 +8601,23 @@ fn a_rational_surface_is_closed_only_while_its_weights_move_it_within_the_tolera
     assert!(closed_within(&tube(1.01 * bound), tol).is_none(), "outside the bound");
 }
 
+#[test]
+fn the_spline_seam_displacement_bound_rounds_outward_at_the_tolerance() {
+    // The stored net has diameter 5 and minimum weight 1/2. The repair only changes
+    // two weights, each by 1/128. The unpadded displacement bound is exactly 5/64 mm.
+    let (origin, tolerance) = (1_048_576.0, 5.0 / 64.0);
+    let row = |x, weight| vec![[x, 0.0, 0.0, 1.0], [x * weight, 0.0, 3.0 * weight, weight]];
+    let patch = BSurface::RationalSpline {
+        u_knots: vec![0.0, 0.0, 1.0, 2.0, 2.0],
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        homogeneous: vec![row(origin, 0.5), row(origin + 4.0, 0.5), row(origin, 0.5 + 1.0 / 64.0)],
+    };
+    assert!(close_spline_within(&patch, tolerance, Some((0, false))).is_none());
+    let (_, reported) = close_spline_within(&patch, tolerance, Some((0, true))).expect("the compatibility repair is kept");
+    assert!(reported > tolerance, "the note must show the outward-rounded bound, got {reported}");
+    assert!(close_spline_within(&patch, tolerance + 1e-12, Some((0, false))).is_some());
+}
+
 /// An edge a few µm long across a closed spline's seam, both its vertices within the tolerance of
 /// the seam, is those few µm, on the curve started anew at its start: taking both its ends to
 /// the seam would make it the whole curve.
