@@ -2563,9 +2563,9 @@ fn vee_groove() -> Body {
 /// touches both sides and the floor is gone: the sides' planes meet at y = -1, the groove cut
 /// down to there leaves a section of 1200 - 121 = 1079, and the right angle there rounded r
 /// adds r^2 (1 - pi / 4). The faces are the part's ten (eight along the groove, two ends) less
-/// the floor, and the round: 10. Below that radius each edge keeps its own round on the floor, which turns 45
-/// degrees and adds r^2 (tan 22.5 - pi / 8), on the section 1200 - 120 = 1080: 10 faces and
-/// the second round, 12.
+/// the floor, and the round: 10. Below that radius each edge keeps its own round on the floor,
+/// which turns 45 degrees and adds r^2 (tan 22.5 - pi / 8), on the section 1200 - 120 = 1080:
+/// the part's ten faces and two rounds, 12.
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_round_over_both_floor_edges_of_a_vee_groove_uses_the_floor_up() {
@@ -2574,8 +2574,8 @@ fn a_round_over_both_floor_edges_of_a_vee_groove_uses_the_floor_up() {
     let one = |r: f64| (1079.0 + r * r * (1.0 - pi / 4.0)) * 20.0;
     let two = |r: f64| (1080.0 + 2.0 * r * r * (det::tan(pi / 8.0) - pi / 8.0)) * 20.0;
     for (r, want, faces) in [
-        (10.0, one(10.0), 11),
-        (3.0, one(3.0), 11),
+        (10.0, one(10.0), 10),
+        (3.0, one(3.0), 10),
         (2.0, two(2.0), 12),
     ] {
         let b = vee_groove();
