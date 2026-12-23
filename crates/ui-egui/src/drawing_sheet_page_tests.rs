@@ -7224,6 +7224,52 @@ mod still_sheet_on_the_gpu {
         assert_eq!(maker.asks(), 2, "an edit's sheet is drawn");
     }
 
+    /// The picture of the whole sheet from before another line width or another level of detail isn't shown in a
+    /// zoom out after it, and a canvas of another size, which gives a fitted sheet another scale, draws the
+    /// sheet at once: no stretched picture in either (#37713). A zoom on the new canvas is stretched as ever.
+    #[test]
+    fn no_picture_from_before_a_new_line_width_detail_or_canvas_is_stretched() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        let (ctx, pictures) = (egui::Context::default(), PictureTextures::default());
+        let paint = |marks: &Marks, scale: f64, screen: egui::Vec2| {
+            let at = OnScreen { scale, ..at() };
+            frame(&ctx, &window, screen, |painter| marks.paint_with(painter, &at, visible(), [Color32::WHITE; 5], 1.0, &pictures, &[], Some(&maker)));
+            maker.asks()
+        };
+        let rest = |marks: &Marks, scale: f64| (0..10).fold(0, |_, _| paint(marks, scale, SCREEN));
+
+        // Whole on screen, then zoomed in: the whole sheet's picture is kept, and a zoom out shows it.
+        let marks = wide_sheet();
+        rest(&marks, 1.2);
+        let kept = rest(&marks, 6.0);
+        assert_eq!(paint(&marks, 3.0, SCREEN), kept, "the picture of the whole sheet");
+        rest(&marks, 6.0);
+        set_ideal_pen(Some(2.0));
+        let thin = rest(&marks, 6.0);
+        assert_eq!(paint(&marks, 3.0, SCREEN), thin + 1, "its lines have the old width");
+        set_ideal_pen(None);
+
+        let ring = Loop2::polygon(&[Vec2::ZERO, Vec2::new(300.0, 0.0), Vec2::new(300.0, 20.0), Vec2::new(0.0, 20.0)]);
+        let items = vec![Item::Stroke { path: ring.segs.clone(), closed: true, width_mm: 0.5, pattern: None }];
+        let groups = vec![Group { object: 1, kind: ObjectKind::View, items }];
+        let scene = std::sync::Arc::new(Scene { size_mm: Vec2::new(300.0, 40.0), groups, fonts: Vec::new(), clips: Vec::new() });
+        for (detail, more) in [(true, 0), (false, 1)] {
+            let marks = Marks::for_sheet(&scene, 1, 0.01, true, None);
+            rest(&marks, 1.2);
+            rest(&marks, 6.0);
+            let marks = Marks::for_sheet(&scene, 1, 0.01, detail, Some(marks));
+            let there = rest(&marks, 6.0);
+            assert_eq!(paint(&marks, 3.0, SCREEN), there + more, "detail {detail}, after a sheet with all of it");
+        }
+
+        let marks = wide_sheet();
+        let first = rest(&marks, 1.2);
+        let wider = SCREEN + egui::vec2(20.0, 0.0);
+        assert_eq!(paint(&marks, 1.3, wider), first + 1, "a wider canvas draws the sheet that fits it");
+        assert_eq!(paint(&marks, 1.4, wider), first + 1, "a zoom there stretches that picture");
+    }
+
     /// A sheet with a shaded view's picture is painted mark by mark, as before: no GPU picture.
     #[test]
     fn a_sheet_with_pictures_keeps_its_meshes_path() {

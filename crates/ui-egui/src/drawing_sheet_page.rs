@@ -1519,12 +1519,12 @@ impl InkKey {
                 == (&other.only, &other.except, &other.scale, &other.colours, &other.ppp, &other.options, &other.tessellated, &other.pen)
     }
 
-    /// Whether `other` is this ink at another scale: the same marks in the same colours, wherever the sheet
-    /// lies ([`InkKey::phase`]).
+    /// Whether `other` is this ink at another scale: the same marks in the same colours and line widths,
+    /// wherever the sheet lies ([`InkKey::phase`]).
     fn zoomed_from(&self, other: &InkKey) -> bool {
-        let InkKey { only, except, scale: _, colours, ppp, options, tessellated, phase: _, pen: _ } = self;
-        (only, except, colours, ppp, options, tessellated)
-            == (&other.only, &other.except, &other.colours, &other.ppp, &other.options, &other.tessellated)
+        let InkKey { only, except, scale: _, colours, ppp, options, tessellated, phase: _, pen } = self;
+        (only, except, colours, ppp, options, tessellated, pen)
+            == (&other.only, &other.except, &other.colours, &other.ppp, &other.options, &other.tessellated, &other.pen)
     }
 
     /// Whether `other` is ink of the same size and colours, whichever marks it holds. Every field
@@ -1596,6 +1596,9 @@ struct KeptInk {
     refused: bool,
     /// The scale (its bits) the sheet was last shown at, and when that last changed, by the window's clock.
     zoomed: (u64, f64),
+    /// The size of the canvas it was last shown on at its own scale: a sheet fitted to a canvas changes scale
+    /// with the canvas's size, and that isn't a zoom.
+    canvas: egui::Vec2,
 }
 
 /// How long the scale stays as it is before a sheet shown as a stretched picture is drawn sharp again, in
@@ -1850,7 +1853,9 @@ impl Marks {
                 let take = |ink: Option<KeptInk>| ink.filter(|ink| ink.picture.is_some());
                 (marks.ink.lock().ok().and_then(|mut ink| take(ink.take())), marks.whole.lock().ok().and_then(|mut whole| whole.take()))
             }
-            Some(marks) if marks.generation == generation => (None, marks.whole.lock().ok().and_then(|mut whole| whole.take())),
+            Some(marks) if marks.generation == generation && marks.detail == detail => {
+                (None, marks.whole.lock().ok().and_then(|mut whole| whole.take()))
+            }
             _ => (None, None),
         };
         let previous = previous.filter(|marks| marks.tolerance == tolerance && marks.detail == detail && marks.error.is_none());
@@ -1963,7 +1968,8 @@ impl Marks {
     /// so a step of the wheel sends a few corners rather than making every line again (#37713). The first
     /// frame [`ZOOM_REST`] after the last change of scale draws the ink sharp, as [`Marks::paint_kept`] does.
     /// Where the picture doesn't reach, the picture of the whole sheet shows ([`WholePicture`]). False,
-    /// painting nothing, when the sheet isn't zooming or its pictures don't hold all the ink on screen.
+    /// painting nothing, when the sheet isn't zooming, a canvas of another size is what changed its scale, or its
+    /// pictures don't hold all the ink on screen.
     fn paint_stretched(
         &self,
         kept: &mut Option<KeptInk>,
@@ -1978,7 +1984,12 @@ impl Marks {
         if ink.zoomed.0 != key.scale {
             ink.zoomed = (key.scale, now);
         }
-        if ink.key.scale == key.scale || !ink.key.zoomed_from(key) || now - ink.zoomed.1 >= ZOOM_REST {
+        let canvas = painter.clip_rect().size();
+        if ink.key.scale == key.scale {
+            ink.canvas = canvas;
+            return false;
+        }
+        if ink.canvas != canvas || !ink.key.zoomed_from(key) || now - ink.zoomed.1 >= ZOOM_REST {
             return false;
         }
         let Some(bounds) = ink.runs.iter().map(|run| run.area).reduce(|a, b| a.union(b)) else { return false };
@@ -2089,6 +2100,7 @@ impl Marks {
             moved: ink.moved,
             refused: false,
             zoomed: ink.zoomed,
+            canvas: ink.canvas,
         })
     }
 
@@ -2136,8 +2148,9 @@ impl Marks {
             painter.ctx().request_repaint_after(std::time::Duration::from_secs_f64(PHASE_REST));
         } else if kept.as_ref().is_none_or(|ink| ink.key != key) {
             let runs = self.ink_runs(Vec::new(), at, ppp, only, except, skip_callouts);
-            let zoomed = (key.scale, now);
-            *kept = Some(KeptInk { runs, key, made_at: *at, meshes: Vec::new(), picture: None, moved: (origin, now), refused: false, zoomed });
+            let (zoomed, canvas) = ((key.scale, now), painter.clip_rect().size());
+            *kept =
+                Some(KeptInk { runs, key, made_at: *at, meshes: Vec::new(), picture: None, moved: (origin, now), refused: false, zoomed, canvas });
         }
         let Some(ink) = kept.as_mut() else { return };
         compact(ink);
