@@ -102,6 +102,7 @@ use crate::kernel::Kernel;
 use crate::math::Vec3;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::api_queries::{brep_is_closed_manifold, brep_is_manifold_solid, BrepRef};
+use crate::query::trim_onto_domain::trim_onto_domain;
 
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::p3 as bp3;
@@ -213,6 +214,60 @@ fn thread_cylinder_extension_trims(
     }
     Ok(trims)
 }
+
+/// Whether the trims of `face`, on its extended surface, pass its original domain `original` by
+/// no more than its coordinates' rounding: put back on the domain they are proved to move, over
+/// their whole length, by at most [`ROUNDING_ULPS`] of the largest coordinate at the domain's
+/// corners, the smaller of two opposite ones ([`trim_onto_domain`]). `false` where that is not proved, and where no trim passes a side
+/// across which the net of `own`, the face's surface before it was extended, is curved.
+///
+/// Such a trim is on the side: far from the origin the curve is stored no closer. Kept on the
+/// extension it would run in the first strip past the side, 1e-5 of the domain wide, whose
+/// derivatives are differences of points stored to the same rounding: at 2e5 they are off by 4e-4
+/// of their size there, and the body's volume, though right, did not converge at the 1e-8 the
+/// applications ask (solidcraft#32235). Across a side where the net is of degree 1 (a plane's, a
+/// cylinder's ends) the extension is the same line made longer, with no such strip, and the face
+/// stays on it.
+///
+/// # Errors
+///
+/// Those of the face's trims, its surface and its net.
+fn passes_by_rounding(
+    k: &Kernel,
+    b: &Brep,
+    face: FaceId,
+    own: &crate::surface::surface::Surface,
+    original: &Extent2d,
+) -> Result<bool> {
+    use crate::nurbs::b_spline_surface::p1::SurfParamType;
+    let surface = present(
+        b.face(face)?.surface.as_ref(),
+        OP_EXTENDED,
+        OFFSET_FACE_NO_SURFACE,
+    )?;
+    let (lo, hi) = (
+        surface.evaluate_point(k, original.min())?,
+        surface.evaluate_point(k, original.max())?,
+    );
+    let size = |p: crate::math::Point3| p.x.abs().max(p.y.abs()).max(p.z.abs());
+    let allowed = ROUNDING_ULPS * f64::EPSILON * size(lo).min(size(hi));
+    let mut past = [false; 2];
+    for (_, trim) in face_trims(b, face, |_| true)? {
+        match trim_onto_domain(k, surface, &trim, original)? {
+            Some(onto) if onto.shift <= allowed => {
+                past = [past[0] || onto.past[0], past[1] || onto.past[1]];
+            }
+            _ => return Ok(false),
+        }
+    }
+    Ok((past[0] && own.degree_with_nurb(k, SurfParamType::U)? > 1)
+        || (past[1] && own.degree_with_nurb(k, SurfParamType::V)? > 1))
+}
+
+/// The rounding [`passes_by_rounding`] allows, in units of the largest coordinate's last place:
+/// a point of a rational surface is a quotient of sums of nine or more rounded products, each
+/// stored to half a unit, and two such points are compared.
+const ROUNDING_ULPS: f64 = 8.0;
 
 /// Recover the trims on a certified thread-end round when the fitted UV
 /// curve extends past the original net. A clamped nonrational control
@@ -625,11 +680,75 @@ fn face_regularity(
     uv_box: [f64; 4],
     least: Option<crate::offset::construction::sheets::LeastWall>,
 ) -> Result<crate::offset::construction::sheets::Regularity> {
-    use crate::offset::construction::sheets::{certify_regular_knowing, certify_regular_on};
-    Ok(match TrimmedFace::of(kernel, original, face, uv_box)? {
-        Some(region) => certify_regular_on(kernel, base, distance, Some(uv_box), &region, None)?,
-        None => certify_regular_knowing(kernel, base, distance, Some(uv_box), least)?,
-    })
+    use crate::offset::construction::sheets::{
+        certify_regular_knowing, certify_regular_on, fold_at_least_wall, FaceRegion,
+    };
+    let trimmed = TrimmedFace::of(kernel, original, face, uv_box)?;
+    let region = trimmed.as_ref().map(|t| t as &dyn FaceRegion);
+    // the box's least radius, where its point is the face's own and the offset is proved to fold
+    // there, is the whole answer: neither the forms nor a second search for the radius
+    if let Some(folds) = least.and_then(|least| fold_at_least_wall(base, distance, region, least)) {
+        return Ok(folds);
+    }
+    match region {
+        Some(region) => certify_regular_on(kernel, base, distance, Some(uv_box), region, None),
+        None => certify_regular_knowing(kernel, base, distance, Some(uv_box), least),
+    }
+}
+
+/// Not upstream (#36794): whether the offset of `face` by an executive's `distance` (negative
+/// inwards) is a sheet proved to fold at the point where the face curves tightest on that side.
+/// Such an offset is refused ([`refuse_singular_or_folding_offset`]), so a net fitted to it is work
+/// thrown away. A face that gets no sheet (a round thinner than the wall, which closes and is mated
+/// across) is `false`: its body is still built. `false` says nothing more.
+///
+/// # Errors
+///
+/// A cancel or an empty fuel tank. A face that cannot be tested here is `false`.
+pub(super) fn offset_proved_to_fold(
+    kernel: &Kernel,
+    original: &Brep,
+    face: FaceId,
+    distance: f64,
+    extended: bool,
+) -> Result<bool> {
+    use crate::offset::construction::sheets::{fold_at_least_wall, least_wall_at, FaceRegion};
+    let test = || -> Result<bool> {
+        let creator = crate::offset::offset_geometry_creation::OffsetGeometryCreation::new(
+            distance.abs(),
+            original.tolerance(),
+        );
+        let faceuse = select_offset_faceuse(original, face, extended, distance < 0.0, OP_EXTENDED)?;
+        let (surface, _) = super::face::build(kernel, &creator, original, faceuse, true)?;
+        let Some(crate::surface::surface::SurfaceKind::OffsetSurface(offset)) =
+            surface.as_ref().map(crate::surface::surface::Surface::kind)
+        else {
+            return Ok(false);
+        };
+        let Some(nurb) = crate::topology::brep::p3::with_nurb(kernel, offset.base_surface())?
+        else {
+            return Ok(false);
+        };
+        let Some(base) = nurb.gw_nurb() else {
+            return Ok(false);
+        };
+        let signed = offset.offset_distance();
+        let domain = crate::topology::face::p2::uv_domain(original, face)?;
+        let uv_box = [domain.min.x, domain.max.x, domain.min.y, domain.max.y];
+        let Some(least) = least_wall_at(kernel, base, signed, Some(uv_box))?
+            .filter(|least| least.radius < signed.abs())
+        else {
+            return Ok(false);
+        };
+        // as [`face_regularity`] takes it: the whole box where the trims cannot be bounded
+        let trimmed = TrimmedFace::of(kernel, original, face, uv_box)?;
+        let region = trimmed.as_ref().map(|t| t as &dyn FaceRegion);
+        Ok(fold_at_least_wall(base, signed, region, least).is_some())
+    };
+    match test() {
+        Err(e) if e.is_cancelled() || e.is_out_of_fuel() => Err(e),
+        tested => Ok(tested.unwrap_or(false)),
+    }
 }
 
 /// Not upstream (solidcraft#36479): whether the inset by `wall` (> 0) of face `face` of the
@@ -1782,7 +1901,13 @@ pub fn offset_brep(
     let mut executive = configured_executive(original, options);
     // (not upstream) a runaway fit's offset is built to a coarser tolerance, which its result
     // states ([`super::p1::runaway_fit_tolerance`]); any other keeps the body's
-    let runaway = super::p1::runaway_fit_tolerance(kernel, original, options.distance, &[])?;
+    let runaway = super::p1::runaway_fit_tolerance(
+        kernel,
+        original,
+        options.distance,
+        options.extend_convex_edges,
+        &[],
+    )?;
     if let Some(coarse) = runaway {
         executive.set_approximation_tol_3d(coarse);
     }
@@ -3039,6 +3164,17 @@ impl OffsetExecutive {
             // WR-455 (#855; tangency-labs/smlib@601d804): [`stitch_merged_offset`].
             let to_be_solid = self.create_offset_solid() || brep_is_manifold_solid(original)?;
             stitch_merged_offset(kernel, &mut result, to_be_solid)?;
+            // (not upstream, solidcraft#32440) The merge can fail on a face rebuilt with its seam
+            // (`resolve_crossing_loops`), as where a wall only just dips through an open face's
+            // plane: it leaves two edges in one place, and the cavity is open there.
+            // `make_manifold` then drops the walls of the open part without a message, so the
+            // body is refused here, as it was before such a face was rebuilt.
+            if self.rebuilt_with_seam
+                && super::merge::leaves_doubled_edge(kernel, &result, 10.0 * original.tolerance())?
+            {
+                let what = crate::error::offset::Unsoundness::NotManifoldSolid;
+                return Err(Failure::new(OP_EXTENDED, OffsetFailure::Unsound { what }).into_error());
+            }
             // WR-667 (tangency-labs/smlib@37af643): an inset keeps the regions that are
             // cavity, not every finite region (upstream's TODO here: "we will need to
             // select regions to keep"). Where the body is no thicker than the wall, the
@@ -3141,6 +3277,29 @@ impl OffsetExecutive {
                         OffsetFailure::Unsound { what },
                     ));
                 }
+            }
+            // (not upstream, solidcraft#32440) After a face is rebuilt with its seam, the merge
+            // can still lose a pocket of the cavity and close the rest into a sound body: where
+            // the open face's copy comes out with a wrong outline, the pocket stays solid and
+            // nothing else says so. Points that every correct shell hollows are tried against
+            // the regions kept (`cavity::solid_where_hollow`); where one is solid, the body is
+            // refused, as it was before such a face was rebuilt.
+            if self.rebuilt_with_seam
+                && manifold_ok
+                && self.operation() == OffsetOperation::SolidOffset
+                && brep_is_manifold_solid(original)?
+                && super::cavity::solid_where_hollow(
+                    kernel,
+                    original,
+                    self.shell_faces(),
+                    self.offset_distance().abs(),
+                    self.approximation_tol_3d(),
+                    &result,
+                )?
+                .is_some()
+            {
+                let what = crate::error::offset::Unsoundness::NotManifoldSolid;
+                return Err(Failure::new(OP_EXTENDED, OffsetFailure::Unsound { what }).into_error());
             }
             let _ = self.take_offset_brep();
             Ok(result)
@@ -3625,6 +3784,7 @@ impl OffsetExecutive {
         }
         let surfaces = &self.local_surfaces;
         let faces = &self.local_faces;
+        let round = self.carries_round;
         let mut moves = |k: &Kernel, b: &Brep, f: FaceId, v: VertexId| -> Result<f64> {
             let Some(surface) = faces
                 .iter()
@@ -3675,7 +3835,8 @@ impl OffsetExecutive {
                             None => return Ok(false),
                         },
                     };
-                    let extended = match super::reach::extended_by_margin(k, wall, margin) {
+                    let extended = match super::reach::carried_on_by_margin(k, wall, margin, round)
+                    {
                         Ok(extended) => extended,
                         Err(e) if e.is_unported_or_cancelled() => return Err(e),
                         Err(_) => return Ok(false),
@@ -4931,8 +5092,22 @@ impl OffsetExecutive {
                 } else {
                     None
                 };
+                // (not upstream, solidcraft#32235: trims that pass the original domain by their
+                // rounding alone are on its side, and are made again on it)
                 let (trim_domain, kept_trims) = match &round_trims {
                     Some(trims) => (&original_domain, trims),
+                    None if trim_domain
+                        .is_contained_by(&extension_domain, crate::math::EFF_ZERO)
+                        && passes_by_rounding(
+                            kernel,
+                            &temporary,
+                            id,
+                            &original_surface,
+                            &original_domain,
+                        )? =>
+                    {
+                        (&original_domain, &kept_trims)
+                    }
                     None => (&trim_domain, &kept_trims),
                 };
                 let _ = choose_extended_domain(
@@ -5452,10 +5627,69 @@ pub struct SimpleShell {
 /// meet each other before they reach the opening (a block open at a round along its edge) build
 /// with the round in two pieces and are refused with it in one (solidcraft#33991).
 ///
+/// (not upstream, solidcraft#37129) An inward shell that cut two insets where they cross again
+/// further along their edge's line, and is refused or lost the hollow behind an open face
+/// ([`crate::offset::wall_room::opening_lost`]), is made again without those cuts, as it was made before them. One that lost
+/// that hollow either way is refused.
+///
 /// # Errors
 ///
 /// Those of [`api_shell_brep_full`]; a cancellation, or an unported step, of a seam's turn.
 pub fn shell_brep_simple_reporting(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<SimpleShell> {
+    if options.offset.distance >= 0.0 {
+        return shell_trying_splits(kernel, original, options, faces);
+    }
+    let wall = -options.offset.distance;
+    kernel.inset_crossings.set_cut(true);
+    let first = shell_trying_splits(kernel, original, options, faces);
+    let cut = kernel.inset_crossings.set_cut(false);
+    let refused = match first {
+        Ok(made)
+            if !crate::offset::wall_room::opening_lost(
+                kernel,
+                original,
+                &made.shell,
+                faces,
+                wall,
+            )? =>
+        {
+            return Ok(made)
+        }
+        Err(e) if e.is_cancelled() => return Err(e),
+        Ok(_) => None,
+        Err(e) => Some(e),
+    };
+    if cut {
+        let again = shell_trying_splits(kernel, original, options, faces);
+        match again {
+            Ok(made)
+                if !crate::offset::wall_room::opening_lost(
+                    kernel,
+                    original,
+                    &made.shell,
+                    faces,
+                    wall,
+                )? =>
+            {
+                return Ok(made)
+            }
+            Err(e) if e.is_cancelled() || refused.is_none() => return Err(e),
+            _ => {}
+        }
+    }
+    Err(refused.unwrap_or_else(|| {
+        let what = crate::error::offset::Unsoundness::NotManifoldSolid;
+        SolidError::offset(OP_EXTENDED, OffsetFailure::Unsound { what })
+    }))
+}
+
+/// [`shell_brep_simple_reporting`]'s shell, with an inset's crossings taken as the kernel says.
+fn shell_trying_splits(
     kernel: &mut Kernel,
     original: &Brep,
     options: ShellOptions,
@@ -5888,9 +6122,13 @@ fn run_shell_offset(
         let mut executive = configured_shell_executive(original, options, faces);
         // (not upstream) a runaway fit's offset is built to a coarser tolerance, which its
         // result states ([`super::p1::runaway_fit_tolerance`]); any other keeps the body's
-        if let Some(coarse) =
-            super::p1::runaway_fit_tolerance(kernel, original, options.offset.distance, faces)?
-        {
+        if let Some(coarse) = super::p1::runaway_fit_tolerance(
+            kernel,
+            original,
+            options.offset.distance,
+            options.offset.extend_convex_edges,
+            faces,
+        )? {
             executive.set_approximation_tol_3d(coarse);
         }
         executive.use_creator_tangency_tol(kernel);
