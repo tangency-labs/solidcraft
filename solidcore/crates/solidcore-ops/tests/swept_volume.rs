@@ -1753,6 +1753,20 @@ fn a_ring_slid_in_its_plane() {
     }
 }
 
+/// A torus of radii 19 and 4.277 slid 0.825 in its plane, a small part of its hole's width: its
+/// leading faces' own prisms, wall to wall along the seam, do not unite. The volume is the
+/// integral of [`a_ring_slid_in_its_plane`].
+#[test]
+fn a_ring_slid_a_little_in_its_plane() {
+    let volume = 7_396.906_064_985;
+    let ring = make_torus([0.0; 3], 19.0, 4.277).unwrap();
+    let v = slid(&ring, [0.0, 0.825, 0.0]).volume(1e-10).unwrap();
+    assert!(
+        (v - volume).abs() <= 1e-7 * volume,
+        "volume {v}, expected {volume}"
+    );
+}
+
 /// A tube of radii 3 and 1.5 and height 4 slid square to its axis by L: the disc sweeps
 /// 9π + 6L, less what the bores at the two ends have in common, the lens of
 /// [`a_ring_slid_in_its_plane`] with a = 1.5 (none at L = 3.5), times the height.
