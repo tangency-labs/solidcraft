@@ -52,25 +52,15 @@ const STEP: f64 = 1e-4;
 /// own, or free-form segments that join with no corner, such as a torn end's spline spans.
 type Run = Vec<Seg2>;
 
-/// A loop's runs (see [`Run`]), none wrapping round where the loop starts. A loop that is all
-/// one smooth curve is two.
+/// A loop's runs (see [`Run`]), none wrapping round where the loop starts. A loop that is all one
+/// curve, with no corner or with only one, is two: an edge ends somewhere else than it starts.
 fn runs(segs: &[Seg2], source: &[Option<Vec<ConvertedEdge>>], work: &mut FlatWork) -> Vec<(Run, Option<Vec<ConvertedEdge>>)> {
     let source = if charge_sources(work, source, 2, false) { source } else { &[] };
     let free = |s: &Seg2| !matches!(s, Seg2::Line { .. } | Seg2::Arc { .. });
     let smooth = |a: &Seg2, b: &Seg2| free(a) && free(b) && a.end_tangent().dot(b.start_tangent()) > 1.0 - 1e-9;
     let n = segs.len();
     let joins = |i: usize| segs.get((i + n - 1) % n).zip(segs.get(i)).is_some_and(|(a, b)| smooth(a, b));
-    let Some(first) = (0..n).find(|i| !joins(*i)) else {
-        let (head, tail) = segs.split_at(n / 2);
-        return [(head, 0), (tail, n / 2)]
-            .into_iter()
-            .filter(|(r, _)| !r.is_empty())
-            .map(|(r, start)| {
-                let tags = (start..start + r.len()).map(|k| source.get(k).cloned().flatten()).collect::<Vec<_>>();
-                (r.to_vec(), union_sources(&tags, work))
-            })
-            .collect();
-    };
+    let first = (0..n).find(|i| !joins(*i)).unwrap_or(0);
     let mut out: Vec<Run> = Vec::new();
     let mut tags: Vec<Vec<Option<Vec<ConvertedEdge>>>> = Vec::new();
     for k in 0..n {
@@ -88,6 +78,13 @@ fn runs(segs: &[Seg2], source: &[Option<Vec<ConvertedEdge>>], work: &mut FlatWor
                 tags.push(vec![source.get(i).cloned().flatten()]);
             }
         }
+    }
+    if let ([run], [row]) = (out.as_mut_slice(), tags.as_mut_slice())
+        && n > 1
+    {
+        let (tail, rest) = (run.split_off(n / 2), row.split_off(n / 2));
+        out.push(tail);
+        tags.push(rest);
     }
     out.into_iter().zip(tags).map(|(run, tags)| (run, union_sources(&tags, work))).collect()
 }

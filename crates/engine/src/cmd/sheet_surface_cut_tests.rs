@@ -2554,38 +2554,112 @@ fn turned_back(s: &mut Session) -> Vec<Value> {
     (0..outline.len()).filter(sharp).map(|i| outline[(i + 1) % outline.len()].clone()).collect()
 }
 
+/// The plate 2 mm thick with a flange 30 high on its edge y = 0, bent at radius `bend`.
+fn flanged(bend: f64) -> Session {
+    let mut s = session();
+    rule(&mut s, "Wide", T, 0.44, bend, 0.5);
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": T, "body_name": "Plate"}));
+    run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [50, 30, T]}));
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, T]], "height": 30}));
+    s
+}
+
+/// A hole of radius `r` drilled straight down at x = 50.
+fn drill(s: &mut Session, r: f64, y: f64) {
+    run(s, "solid.cylinder", json!({"radius": r, "height": 20, "base": [50, y, -10], "axis": "Z", "operation": "cut"}));
+}
+
 /// A drill straight down through a bend leaves an outline in the flat that has points close
 /// together by its corners. The curve through them ran on past the corner and hooked back, by up
 /// to 0.09 mm, and three of these five crossed themselves, in the flat pattern and its DXF.
 #[test]
 fn a_drill_down_through_a_bend_leaves_no_hook_in_the_flat() {
     for (bend, r, y) in [(10.0, 1.0, 3.6), (10.0, 1.0, 5.4), (10.0, 2.0, 4.5), (6.0, 0.8, 4.0), (6.0, 2.0, 4.4)] {
-        let mut s = session();
-        rule(&mut s, "Wide", T, 0.44, bend, 0.5);
-        run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": T, "body_name": "Plate"}));
-        run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [50, 30, T]}));
-        run(&mut s, "sheet.flange", json!({"edges": [[50, 0, T]], "height": 30}));
-        run(&mut s, "solid.cylinder", json!({"radius": r, "height": 20, "base": [50, y, -10], "axis": "Z", "operation": "cut"}));
+        let mut s = flanged(bend);
+        drill(&mut s, r, y);
         let hooks = turned_back(&mut s);
         assert!(hooks.is_empty(), "R {bend}, a drill of {r} at {y}: {hooks:?}");
     }
 }
 
-/// The second of those drills in a design saved by 0.69.1, hook and all: opened as that build
-/// saved it, or as if this one had, the sheet is built again and the hook is gone.
+/// A drill whose wall just touches the flange's inner face (radius 2 at y 4, the face at y 2) leaves
+/// one corner that is no hook: its outline runs to a point where the bend ends at the flange. The
+/// drill's wall leaves that face as the square of the way along it, and so does the bend, so the
+/// outline comes in straight, and turns there by twice the angle whose tangent is (R + K T) / sqrt(R r):
+/// 126.5 degrees.
 #[test]
-fn a_drill_saved_with_a_hook_in_the_flat_opens_without_it() {
+fn a_drill_that_touches_the_flanges_inner_face_leaves_one_corner_there() {
+    let (bend, r): (f64, f64) = (6.0, 2.0);
+    let turn = 2.0 * ((bend + 0.44 * T) / (bend * r).sqrt()).det_atan();
+    assert!((turn.to_degrees() - 126.5).abs() < 0.1, "{}", turn.to_degrees());
+    let mut s = flanged(bend);
+    drill(&mut s, r, T + r);
+    let corners = turned_back(&mut s);
+    assert!(matches!(corners.as_slice(), [at] if (at[0].as_f64().unwrap_or(f64::NAN) - 50.0).abs() < 1e-3), "{corners:?}");
+}
+
+/// Cuts at a bend's ends that 0.70.0 made, hooks and all, are still made, with no hook. Without
+/// one the first two have an outline with a single corner, which is two edges of the folded sheet as
+/// one with none is; the ball only touches the bend's two tangent lines, and parts the bend there.
+/// Their volumes are 0.70.0's to within what its hooks took.
+#[test]
+fn cuts_by_a_bends_ends_are_made_without_hooks() {
+    for (bend, r, volume) in [(6.0, 0.8, 16993.9973), (10.0, 3.0, 16575.397)] {
+        let mut s = flanged(bend);
+        drill(&mut s, r, 7.0);
+        assert!((exact_volume(&s) - volume).abs() < 0.01, "R {bend}, a drill of {r}: {} vs {volume}", exact_volume(&s));
+        let hooks = turned_back(&mut s);
+        assert!(hooks.is_empty(), "R {bend}, a drill of {r}: {hooks:?}");
+    }
+    let mut s = flanged(6.0);
+    run(&mut s, "solid.sphere", json!({"radius": 7, "center": [50, 1, 1], "operation": "cut"}));
+    assert!((exact_volume(&s) - 16769.4877).abs() < 0.01, "the ball: {}", exact_volume(&s));
+    run(&mut s, "sheet.flat_pattern", json!({}));
+}
+
+/// Where two edges of one face of the folded plate leave a corner less than 60 degrees apart: a
+/// cut's outline that turns back on itself there.
+fn folded_hooks(s: &Session) -> Vec<Vec3> {
+    let state = s.model.state();
+    let Some(plate) = state.bodies.iter().find(|b| b.name == "Plate") else { panic!("no plate") };
+    let record = plate.body.record();
+    let q = solidcraft_kernel::query::Query::new(record);
+    // Each end of each edge: the edge's faces, the point, and the way from it along the edge.
+    let mut ends: Vec<(Vec<usize>, Vec3, Vec3)> = Vec::new();
+    for e in 0..record.edges.len() {
+        let points: Vec<Vec3> = q.edge_points(e, 1e-3).unwrap_or_default().into_iter().map(|(_, p)| p).collect();
+        let mut end = |at: Option<&Vec3>, next: Option<&Vec3>| {
+            if let (Some(at), Some(next)) = (at, next)
+                && let Some(way) = (*next - *at).normalized()
+            {
+                ends.push((q.edge_faces(e), *at, way));
+            }
+        };
+        end(points.first(), points.get(1));
+        end(points.last(), points.iter().rev().nth(1));
+    }
+    let pairs = ends.iter().enumerate().flat_map(|(i, a)| ends.iter().skip(i + 1).map(move |b| (a, b)));
+    pairs.filter(|(a, b)| a.1.dist(b.1) < 1e-6 && a.2.dot(b.2) > 0.5 && a.0.iter().any(|f| b.0.contains(f))).map(|(a, _)| a.1).collect()
+}
+
+/// The first of those cuts in a design saved by 0.70.0, whose outline hooks back: opened as that
+/// build saved it, or as if this one had, the design says the plate came out differently and keeps
+/// it as it was saved, hooks and all. Use Rebuilt Body gives the plate with its hole and no hook.
+#[test]
+fn a_drill_saved_with_a_hook_opens_as_saved_and_is_rebuilt_without_it() {
     let dir = tempfile::tempdir().unwrap();
-    let saved = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-drill-through-bend-0.69.1.sc");
+    let saved = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-drill-by-a-bends-end-0.70.0.sc");
     for path in [saved.clone(), crate::tests::retagged(&saved, dir.path())] {
         let mut s = session();
         let opened = run(&mut s, "doc.open", json!({"path": path}));
         let said = format!("{opened} {}", s.settle_recheck(true).join(" "));
+        assert!(said.contains("Plate came out differently"), "{path:?}: {said}");
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "{path:?}: {said}");
-        // The saved body is kept until Use Rebuilt Body where the drill's outline moved it.
-        if said.contains("came out differently") {
-            run(&mut s, "timeline.use_rebuilt", json!({}));
-        }
+        assert!(!folded_hooks(&s).is_empty(), "{path:?}: kept as saved, with its hooks");
+        run(&mut s, "timeline.use_rebuilt", json!({}));
+        let hooks = folded_hooks(&s);
+        assert!(hooks.is_empty(), "{path:?}: {hooks:?}");
+        assert!((exact_volume(&s) - 16993.9973).abs() < 0.01, "{path:?}: {}", exact_volume(&s));
         let hooks = turned_back(&mut s);
         assert!(hooks.is_empty(), "{path:?}: {hooks:?}");
     }

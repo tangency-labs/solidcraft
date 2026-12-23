@@ -274,8 +274,10 @@ pub(crate) fn compose_regions(
 /// as the sew joins points.
 const CLEAR: f64 = 1e-6;
 
-/// How far (mm) a piece's edge may lie off a zone's tangent line and still run along it.
-const ON_LINE: f64 = 1e-7;
+/// How far (mm) a piece's edge may lie off a zone's tangent line and still run along it: where a
+/// cut's curve only touches the line, the planar booleans end the line on the curve, which may
+/// pass it by their tolerance.
+const ON_LINE: f64 = 2e-5;
 
 /// A development's pieces before they are joined: each placed panel less its trims, and the
 /// zones less what their panels leave out under them, all less what the development cuts from the
