@@ -1483,6 +1483,40 @@ impl Default for FilletBrep {
     }
 }
 
+/// Prints, for a fillet edge no fillet B-rep edge matches, its midpoint and ends and the three
+/// edges whose midpoints are nearest, each with its distances from them and its tolerance.
+#[cfg(debug_assertions)]
+fn trace_unmatched(
+    k: &Kernel,
+    middle: Point3,
+    ends: [Point3; 2],
+    fillet_brep: &Brep,
+    edges: &[EdgeId],
+) -> Result<()> {
+    let mut near = Vec::new();
+    for &pe in edges {
+        let edge = fillet_brep.edge(pe)?;
+        let Some(curve) = edge.curve.as_ref() else {
+            continue;
+        };
+        let apart = curve
+            .evaluate_point(k, edge.interval.evaluate(0.5))?
+            .distance(middle);
+        let a = curve.evaluate_point(k, edge.interval.min())?;
+        let b = curve.evaluate_point(k, edge.interval.max())?;
+        let from_ends = ends.map(|end| a.distance(end).min(b.distance(end)));
+        near.push((apart, from_ends, edge.tolerance, pe));
+    }
+    near.sort_by(|x, y| x.0.total_cmp(&y.0));
+    eprintln!("unmatched fillet edge: middle {middle:?}, ends {ends:?}");
+    for (apart, from_ends, tolerance, pe) in near.iter().take(3) {
+        eprintln!(
+            "  edge {pe:?}: middle {apart:e} off, ends {from_ends:?} off, tolerance {tolerance:e}"
+        );
+    }
+    Ok(())
+}
+
 impl FilletBrep {
     /// `SmFilletBrep()` (CO-PORTED from `blend.fillet_geom_p6`): an empty B-rep with
     /// editing enabled and `SmBrep()`'s infinite void region
@@ -2458,10 +2492,12 @@ impl FilletBrep {
         // more than the zone tolerance apart, the ones the face builder makes edges of their
         // own (`make_face_with_curves`); a shorter one, such as a chamfer's rail collapsed onto
         // an axis, still matches none and is refused as before.
-        let ends_apart = curve_3d
-            .evaluate_point(k, ivl.min())?
-            .distance(curve_3d.evaluate_point(k, ivl.max())?);
-        if ends_apart > fillet_brep.tolerance() {
+        let rail_ends = [
+            curve_3d.evaluate_point(k, ivl.min())?,
+            curve_3d.evaluate_point(k, ivl.max())?,
+        ];
+        let [from, to] = rail_ends;
+        if from.distance(to) > fillet_brep.tolerance() {
             if let Some(hull) = curve_3d.piece_hull_points(&ivl) {
                 for &v in fillet_brep.vertex_list() {
                     let vertex = fillet_brep.vertex(v)?;
@@ -2474,6 +2510,39 @@ impl FilletBrep {
                 }
             }
         }
+
+        // (not upstream; #36152) no edge has this curve's midpoint. Where two rails coincide
+        // the stitch glues them into one edge that carries the other rail's curve, whose
+        // middle parameter can be another point of the same shape. The one edge with this
+        // curve's ends that is proved to follow the whole of it, both ways, within the
+        // edge's tolerance is it. Two such edges are not chosen between. Which way the edge
+        // runs is not asked here, as for a match by midpoint.
+        let mut followers = Vec::new();
+        for &pe in edges {
+            let edge = fillet_brep.edge(pe)?;
+            let Some(edge_curve) = edge.curve.as_ref() else {
+                continue;
+            };
+            let tol = edge.tolerance;
+            let a = edge_curve.evaluate_point(k, edge.interval.min())?;
+            let b = edge_curve.evaluate_point(k, edge.interval.max())?;
+            let same_ends = (a.distance(from) <= tol && b.distance(to) <= tol)
+                || (a.distance(to) <= tol && b.distance(from) <= tol);
+            if same_ends
+                && tol > 0.0
+                && curve_3d.proved_together(k, &ivl, edge_curve, &edge.interval, tol, &[])?
+            {
+                followers.push(pe);
+            }
+        }
+        if let [only] = followers.as_slice() {
+            record.fillet_brep_edge1 = Some(*only);
+            return Ok(());
+        }
+
+        // what was looked for and the nearest edges, for a failing test's captured output
+        #[cfg(debug_assertions)]
+        trace_unmatched(k, pnt, rail_ends, fillet_brep, edges)?;
 
         Err(SolidError::blend(
             OP_FIND_EDGE,
