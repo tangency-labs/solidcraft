@@ -317,8 +317,33 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
         }
         out => out,
     };
+    // last, the rounds cut off by an open run of walls square to their face, after every other
+    // answer above (solidcore#3466)
+    let out = match out {
+        Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => Err(e),
+        Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => or_refused(e, || {
+            attempts::run_opt("app.fillet.into_square_walls", || {
+                last_try(
+                    crate::blend_smlib::fillet_removing_into_square_walls(body, edges, radius, turn)
+                        .and_then(|(b, gone)| Ok((closed(body, b)?, gone))),
+                )
+            })
+        }),
+        out => out,
+    };
     op.end(&out);
     out
+}
+
+/// A caller's last try at a refused blend (the blend cut off by an open run of walls square to
+/// its face, [`crate::blend_smlib::fillet_removing_into_square_walls`]) as an answer: `None`
+/// where that is refused too, the refusal before it standing; a stop or a cancel is passed on.
+fn last_try<T>(built: Result<T>) -> Result<Option<T>> {
+    match built {
+        Ok(built) => Ok(Some(built)),
+        Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => Err(e),
+        Err(_) => Ok(None),
+    }
 }
 
 /// [`fillet_removing`] in one go: SMLib's rounds of `edges`, or where it refuses them, the round
@@ -480,13 +505,16 @@ fn carries_a_face<T>(found: std::result::Result<Vec<T>, solidcore_ops::Error>) -
 
 /// What `instead` builds after a blend failed with `e`, or, where it builds nothing, `e` with
 /// the code it had before (`instead`'s own calls that fail replace the kernel's record of the
-/// last failure, so `e` would lose its code). A failure of `instead` itself is its own.
+/// last failure, so `e` would lose its code). A failed construction keeps a named size
+/// refusal: it explains what to change, whereas the fallback built no replacement body.
 fn or_refused<T>(e: KernelError, instead: impl FnOnce() -> Result<Option<T>>) -> Result<T> {
     let code = crate::failure::code_for(&e);
-    match instead()? {
-        Some(built) => Ok(built),
-        None if cancelled() => Err(crate::watch::cancelled_error("blend")),
-        None => Err(crate::failure::remember(e, code)),
+    match instead() {
+        Ok(Some(built)) => Ok(built),
+        _ if cancelled() => Err(crate::watch::cancelled_error("blend")),
+        Err(KernelError::Failed(_)) if matches!(&e, KernelError::TooLarge(_)) && e.largest_fit().is_some() => Err(crate::failure::remember(e, code)),
+        Err(failed) => Err(failed),
+        Ok(None) => Err(crate::failure::remember(e, code)),
     }
 }
 
@@ -1283,8 +1311,8 @@ fn interacting_groups(body: &Body, pts: &[Vec3]) -> Option<Vec<Vec<usize>>> {
 pub fn chamfer(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "chamfer");
     body.require_brep("chamfer")?;
-    if !(distance.is_finite() && distance > 1e-6 && distance < 1e6) {
-        return Err(KernelError::Invalid("chamfer size must be positive".into()));
+    if !crate::checks::blend_size_ok(distance) {
+        return Err(crate::checks::blend_size_refusal(distance, "chamfer size", "chamfer size must be positive"));
     }
     if edges.is_empty() || edges.len() > 1000 {
         return Err(KernelError::Invalid("select 1…1000 edges".into()));
@@ -1313,13 +1341,12 @@ pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, fl
     let _span = solidcraft_profile::span("kernel", "chamfer_sides");
     body.require_brep("chamfer")?;
     // Each refusal names the size that is wrong: a second distance of 0 is not an angle.
-    let ok = |x: f64| x.is_finite() && x > 1e-6 && x < 1e6;
-    if !ok(d1) {
-        return Err(KernelError::Invalid("chamfer size must be positive".into()));
+    if !crate::checks::blend_size_ok(d1) {
+        return Err(crate::checks::blend_size_refusal(d1, "chamfer size", "chamfer size must be positive"));
     }
     match side {
-        ChamferSide::Distance(d) if !ok(d) => {
-            return Err(KernelError::Invalid("the chamfer's second distance must be positive".into()));
+        ChamferSide::Distance(d) if !crate::checks::blend_size_ok(d) => {
+            return Err(crate::checks::blend_size_refusal(d, "the chamfer's second distance", "the chamfer's second distance must be positive"));
         }
         ChamferSide::Angle(a) if !(a.is_finite() && a > 1e-3 && a < std::f64::consts::PI - 1e-3) => {
             return Err(KernelError::Invalid("the chamfer angle must be more than 0° and less than 180°".into()));
@@ -1527,7 +1554,14 @@ fn chamfer_carrying_face_tried(body: &Body, edges: &[Vec3], distance: f64) -> Re
             }
             // (#2695) a concave chamfer whose leg stands proud of the outside surface past the
             // walls' rims, clipped there
-            attempts::run_opt("app.chamfer.filled_past_rim", || filled_past_rim(body, edges, distance, |carried| chamfer(carried, edges, distance)))
+            if let Some(b) = attempts::run_opt("app.chamfer.filled_past_rim", || {
+                filled_past_rim(body, edges, distance, |carried| chamfer(carried, edges, distance))
+            })? {
+                return Ok(Some(b));
+            }
+            // last, the chamfer cut off by an open run of walls square to its face
+            // (solidcore#3466)
+            attempts::run_opt("app.chamfer.into_square_walls", || last_try(crate::blend_smlib::chamfer_into_square_walls(body, edges, distance)))
         }),
         plain => plain,
     }
@@ -2249,6 +2283,48 @@ mod tests {
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
     use std::f64::consts::PI;
 
+    /// solidcore#3466: the round 2.8 of a window's outer top edge in a wall 3 thick (x 0 to 3,
+    /// the window z 15 to 45 through it, its sides `|y| = 15 + 0.2 x` to x = 2.6, then narrowing
+    /// by 1.05 a unit of x: filled inner corners), whose rail reaches the corner cuts past the
+    /// edge's ends. SMLib refuses it as running into the material (the plain fillet, and the
+    /// taper fit's first try), and every fallback of the feature's fillet refuses it too; the
+    /// feature's last try builds it cut off by the window's walls carried on up through the
+    /// ceiling. What it takes: at `x` in from the outer face the round's section rises
+    /// `r - sqrt(r^2 - (r - x)^2)` above the ceiling, over the window's width there with its
+    /// sides and corner cuts carried on, `2 (15 + 0.2 x)` to 2.6 and less `2 (0.2 + 1.05)` a
+    /// unit of x past it (Simpson's rule in `x = t^2`, split at 2.6; 2000 panels a piece).
+    #[test]
+    fn a_window_round_the_fallbacks_refuse_builds_cut_off_by_the_window_s_walls() {
+        let (r, cut) = (2.8_f64, 2.6_f64);
+        let side = |x: f64| 15.0 + 0.2 * x;
+        let pts = [(-1.0, side(-1.0)), (cut, side(cut)), (3.5, side(cut) - 1.05 * (3.5 - cut))];
+        let mut outline: Vec<Vec2> = pts.iter().map(|&(x, y)| Vec2::new(x, -y)).collect();
+        outline.extend(pts.iter().rev().map(|&(x, y)| Vec2::new(x, y)));
+        let window = crate::extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&outline), holes: vec![] }], 15.0, 45.0).unwrap().pop().unwrap();
+        let wall = crate::box_solid(Vec3::new(0.0, -30.0, 0.0), Vec3::new(3.0, 30.0, 60.0)).unwrap();
+        let part = crate::boolean(&wall, &window, crate::BoolOp::Cut).unwrap().unwrap();
+        let edge = [Vec3::new(0.0, 0.0, 45.0)];
+        assert!(matches!(crate::fillet(&part, &edge, r), Err(KernelError::TooLarge(_))), "the plain fillet is refused");
+        let (rounded, gone) = fillet_removing(&part, &edge, r, FilletTurn::Mitre).unwrap();
+        assert!(gone.is_empty());
+        assert_eq!(rounded.shell_count(), 1);
+        assert!(rounded.validity().is_empty(), "{:?}", rounded.validity());
+        let width = |x: f64| 2.0 * if x <= cut { side(x) } else { side(cut) - 1.05 * (x - cut) };
+        let f = |t: f64| {
+            let x = t * t;
+            2.0 * t * (r - (r * r - (r - x) * (r - x)).max(0.0).sqrt()) * width(x)
+        };
+        let simpson = |lo: f64, hi: f64| {
+            let n = 2000;
+            let h = (hi - lo) / f64::from(n);
+            let inner: f64 = (1..n).map(|i| if i % 2 == 1 { 4.0 } else { 2.0 } * f(lo + f64::from(i) * h)).sum();
+            (f(lo) + f(hi) + inner) * h / 3.0
+        };
+        let expect = simpson(0.0, cut.sqrt()) + simpson(cut.sqrt(), r.sqrt());
+        let got = crate::measure(&part).unwrap().volume - crate::measure(&rounded).unwrap().volume;
+        assert!((got - expect).abs() < 1e-6, "took {got}, expected {expect}");
+    }
+
     /// #35336 (#32352 and #31451 again): a block's four upright edges rounded r, then its eight
     /// top edges r, and a pocket's four upright edges then its eight floor edges, build far from
     /// the origin with the volume they have at it. The second round meets each upright round in a
@@ -2328,6 +2404,10 @@ mod tests {
         let own = || Err::<Option<u8>, _>(remember(KernelError::Failed("the carried round failed".into()), Some(fallback.clone())));
         let e = or_refused(refused(), own).unwrap_err();
         assert_eq!((code_for(&e), e), (Some(fallback.clone()), KernelError::Failed("the carried round failed".into())));
+        let named =
+            KernelError::TooLarge(format!("the fillet is larger than the faces beside its edges allow; {}", largest_fit_note("radius", 0.625)));
+        assert_eq!(or_refused(named.clone(), own), Err(named.clone()));
+        assert_eq!(or_refused(named, || Ok(Some(3_u8))), Ok(3));
         clear();
     }
 
@@ -3711,6 +3791,8 @@ mod tests {
             E::Record(solidcraft_smlib::import::Unsupported::NotYet("a part")),
             E::Solidcore("smlib_chamfer_sides: the kernel's failure".into()),
             E::Refused(Ops::Status(1001)),
+            // a generic failure ops names: it stands for 1001, and its words say so (#34272)
+            E::Refused(Ops::NoSectorForNewEdgeuse),
             E::Refused(Ops::NoRoom),
             // a call made inside another is no user's stop: it stays the call's failure
             E::Refused(Ops::Reentered),
@@ -4361,6 +4443,65 @@ mod tests {
         assert_eq!(named_fit(&format!("x; {}", largest_fit_note("distance", 0.25))), Some(0.25));
         assert_eq!(named_fit("too large; the largest that fits is 2 times the distances given"), None);
         assert_eq!(named_fit("the trim leaks"), None);
+    }
+
+    /// #31451: a round refused as too large names only a size the application keeps. The issue's
+    /// own steps, as the CLI runs them: the 60 x 40 x 25 box ([`crate::box_solid`]) with its
+    /// corner at (100000, -200000, 50000) (k = 1 of the issue's table; the origin, k = 2 and k = 4
+    /// build), its four uprights rounded 5, then the eight edges round its top, picked at the
+    /// issue's points, rounded r2. Each round takes the body as the document keeps it. Where
+    /// refused, the size named builds at its volume by hand and passes the check of the body kept
+    /// ([`crate::validation::check_kept`]); where built, it is at its volume by hand. On 0.67.1
+    /// the size named there, 4.999943, failed that check (SmSurfOfRevolution test #8), and 4.999
+    /// built at 58474.57652479388 against 58474.576524800350 by hand. Second case: the origin at
+    /// r2 = 4.99999, refused on 0.67.1 naming 4.999943, which builds there and passes.
+    #[test]
+    fn a_refused_round_names_only_a_size_the_kept_body_passes() {
+        // by hand, for uprights r1 = 5 and a top loop r2 <= r1: the box less (1 - pi/4) r^2 along
+        // each rounded edge, and at each corner the top round about the upright's axis (a torus
+        // of tube r2 about a circle of r1 - r2), by Pappus a quarter turn of the corner region
+        // (1 - pi/4) r2^2 whose moment about the axis is r1 r2^2 - r2^3/2 - pi/4 r2^2 (r1 - r2) -
+        // r2^3/3 (at r2 = r1 the issue's pi r^3/3)
+        let by_hand = |r2: f64| {
+            let (r1, q, pi) = (5.0, 1.0 - std::f64::consts::FRAC_PI_4, std::f64::consts::PI);
+            let moment = r1 * r2 * r2 - r2.det_powi(3) / 2.0 - pi / 4.0 * r2 * r2 * (r1 - r2) - r2.det_powi(3) / 3.0;
+            60000.0 - 4.0 * q * r1 * r1 * 25.0 - q * r2 * r2 * (2.0 * (60.0 - 2.0 * r1) + 2.0 * (40.0 - 2.0 * r1)) - 2.0 * pi * moment
+        };
+        let (near, far) = (1.46446609407, 38.53553390593);
+        for (o, r2) in [(Vec3::new(100000.0, -200000.0, 50000.0), 5.0), (Vec3::ZERO, 4.99999)] {
+            let block = crate::box_solid(o, o + Vec3::new(60.0, 40.0, 25.0)).unwrap();
+            let up = |x: f64, y: f64| o + Vec3::new(x, y, 12.5);
+            let rounded = fillet(&block, &[up(0.0, 0.0), up(60.0, 0.0), up(0.0, 40.0), up(60.0, 40.0)], 5.0).unwrap();
+            let at = |x: f64, y: f64| o + Vec3::new(x, y, 25.0);
+            let top = [
+                at(30.0, 0.0),
+                at(30.0, 40.0),
+                at(0.0, 20.0),
+                at(60.0, 20.0),
+                at(near, near),
+                at(near, far),
+                at(60.0 - near, near),
+                at(60.0 - near, far),
+            ];
+            let volume = |b: &Body| crate::measure(b).unwrap().volume;
+            match fillet(&rounded, &top, r2) {
+                Ok(built) => {
+                    let (v, want) = (volume(&built), by_hand(r2));
+                    assert!((v - want).abs() < 1e-9 * want, "{o:?}, {r2}: {v} vs {want}");
+                }
+                Err(e) => {
+                    // a refusal naming no size passes: none was shown to build and be kept
+                    if let Some(size) = named_fit(&e.to_string()) {
+                        assert!(size < r2, "{o:?}, {r2}: the size named, {size}, is not under the size asked: {e}");
+                        let built = fillet(&rounded, &top, size).unwrap_or_else(|e| panic!("{o:?}, {r2}: the size named, {size}, refused: {e}"));
+                        let (v, want) = (volume(&built), by_hand(size));
+                        assert!((v - want).abs() < 1e-9 * want, "{o:?}, {r2}: the size named, {size}: {v} vs {want}");
+                        crate::validation::check_kept(&built)
+                            .unwrap_or_else(|e| panic!("{o:?}, {r2}: the size named, {size}, fails the check of the body kept: {e}"));
+                    }
+                }
+            }
+        }
     }
 
     /// The largest-fit clause comes out of a refusal with its separator, and nothing else does.

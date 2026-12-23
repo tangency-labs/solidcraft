@@ -278,6 +278,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<FilletParams>(),
         &[
+            "between_faces",
             "body",
             "body_name",
             "body_names",
@@ -307,7 +308,21 @@ fn schemas_and_the_key_check_agree() {
     );
     assert_keys(
         input_schema_for::<ChamferParams>(),
-        &["angle", "body", "body_name", "body_names", "corner", "distance", "distance2", "edges", "flip", "name", "participants", "tangent_chain"],
+        &[
+            "angle",
+            "body",
+            "body_name",
+            "body_names",
+            "corner",
+            "distance",
+            "distance2",
+            "edges",
+            "flip",
+            "name",
+            "overflow",
+            "participants",
+            "tangent_chain",
+        ],
     );
 }
 
@@ -1156,6 +1171,7 @@ fn fillet_replies_match_its_output_schema() {
         assert!(r.get("param_warnings").is_none(), "{p}: {r}");
         r
     };
+    run(json!({"between_faces":[[5,15,10],[20,0,5]],"radius":2}));
     let boss = json!([[20, 10, 10], [25, 15, 10], [20, 20, 10], [15, 15, 10]]);
     run(
         json!({"edges": boss, "radius": 1, "turn": "mitre", "type": "constant", "fit": "exact", "corner": "rolling", "tangent_chain": true, "body": "B", "name": "Round"}),
@@ -1195,6 +1211,8 @@ fn chamfer_check_takes_what_the_schema_allows() {
         (json!({"edges": [[0, 0, 0]], "distance": 1, "distance2": null, "angle": null, "flip": null, "body": null, "tangent_chain": null}), true),
         (json!({"edges": [[0, 0, 0]], "distance": 1, "distance2": 1, "angle": 30}), true),
         (json!({"edges": [[0, 0, 0]], "distance": 1, "corner": "chamfer"}), true),
+        (json!({"edges": [[0, 0, 0]], "distance": 1, "overflow": "keep_edges"}), true),
+        (json!({"edges": [[0, 0, 0]], "distance": 1, "overflow": "keep"}), false),
         (json!({"edges": [[0, 0, 0]], "distance": 1, "corner": null}), true),
         (json!({"edges": [[0, 0, 0]], "distance": 1, "corner": "round"}), false),
         (json!({"edges": [[0, 0, 0]], "distance": 1, "corner": 1}), false),

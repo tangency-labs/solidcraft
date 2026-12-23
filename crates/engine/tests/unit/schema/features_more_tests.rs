@@ -99,6 +99,7 @@ fn schemas_and_the_key_check_agree() {
             "extend",
             "flip",
             "name",
+            "operation",
             "participants",
             "pull",
             "sketch",

@@ -1,0 +1,1 @@
+make: Text letters the kernel refuses for a curve tighter than its smallest radius get a sharp corner there, so their extrusions build; letters it takes are unchanged.

@@ -20,6 +20,7 @@ use std::io::Cursor;
 
 use serde_json::{Value, json};
 use solidcraft_doc::Document;
+use solidcraft_io::formats::{self, BrepRead, ImportTarget, MeshRead, ReadOptions};
 use solidcraft_io::{DesignContainerReader, Format, StepAssemblyRoot};
 
 use super::CommandSpec;
@@ -598,7 +599,7 @@ pub(crate) const GEOMETRY_MESSAGE: &str =
 fn usd_geometry(p: &Value, path: &str, cmd: &str) -> Result<solidcraft_io::UsdGeometry> {
     match p.get("geometry") {
         None | Some(Value::Null) => Ok(solidcraft_io::UsdGeometry::default()),
-        Some(_) if !solidcraft_io::is_usd_path(path) => Err(bad(cmd, "`geometry` applies to OpenUSD files only")),
+        Some(_) if !formats::takes(path, "geometry") => Err(bad(cmd, "`geometry` applies to OpenUSD files only")),
         Some(v) => v.as_str().and_then(solidcraft_io::UsdGeometry::parse).ok_or_else(|| bad(cmd, GEOMETRY_MESSAGE)),
     }
 }
@@ -1287,33 +1288,19 @@ fn add_mesh(
     crease_angle: Option<f64>,
 ) -> Result<Value> {
     let err = |e: solidcraft_io::IoError| EngineError::Other(format!("{path}: {e}"));
-    let gltf = solidcraft_io::is_gltf_path(path);
-    let usd = solidcraft_io::is_usd_path(path);
-    // An OpenUSD file says which axis is up (Y when it says nothing).
-    let mut file_y_up = gltf;
     // A mesh file is read up to the limit for STEP and import files, which Preferences raise
     // (#17446, #14548).
     let bytes = solidcraft_io::limits::read(path, solidcraft_io::limits::Kind::Step).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
-    let (mut mf, plan, looks, mut prepared) = if gltf {
-        let dir = std::path::Path::new(path).parent().map(std::path::Path::to_path_buf).unwrap_or_default();
-        let mut load =
-            |name: &str| solidcraft_io::limits::read(&dir.join(name).to_string_lossy(), solidcraft_io::limits::Kind::Step).map_err(|e| e.to_string());
-        let mut g = solidcraft_io::read_gltf(&bytes, path, &mut load).map_err(err)?;
-        if !import::mesh_plan_fits(&g.plan) {
-            g.flatten();
-        }
-        (g.feature, Some(g.plan), g.looks, None)
-    } else if usd {
-        let (mut g, y_up) = solidcraft_io::read_usd(&bytes, path).map_err(err)?;
-        file_y_up = y_up;
-        if !import::mesh_plan_fits(&g.plan) {
-            g.flatten();
-        }
-        (g.feature, Some(g.plan), g.looks, None)
-    } else {
-        let (feature, prepared) = solidcraft_io::mesh_import_feature_in_prepared(&bytes, path, unit.map_or(1.0, |(_, mm)| mm)).map_err(err)?;
-        (feature, None, Vec::new(), prepared)
-    };
+    // The files it names (a glTF file's buffers) are read from its folder, as the file itself is.
+    let dir = std::path::Path::new(path).parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+    let mut load =
+        |name: &str| solidcraft_io::limits::read(&dir.join(name).to_string_lossy(), solidcraft_io::limits::Kind::Step).map_err(|e| e.to_string());
+    let read_options = ReadOptions { mm_per_unit: unit.map_or(1.0, |(_, mm)| mm), ..Default::default() };
+    let MeshRead { mut import, y_up: file_y_up, mut prepared } = formats::read_mesh(&bytes, path, &read_options, &mut load).map_err(err)?;
+    if !import::mesh_plan_fits(&import.plan) {
+        import.flatten();
+    }
+    let solidcraft_io::GltfImport { feature: mut mf, plan, looks } = import;
     drop(bytes);
     if let Some(angle) = crease_angle
         && let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = &mut mf.kind
@@ -1336,10 +1323,7 @@ fn add_mesh(
     }
     let fname = name.filter(|n| !n.trim().is_empty()).unwrap_or(&mf.name).to_string();
     let cname = import::component_name(path, name);
-    let tree = match &plan {
-        Some(p) if !p.places.is_empty() => import::Tree::Mesh(p),
-        _ => import::Tree::Flat(prepared),
-    };
+    let tree = if plan.places.is_empty() { import::Tree::Flat(prepared) } else { import::Tree::Mesh(&plan) };
     let (id, placed) = import::add_in_component(s, mf.kind, &fname, mf.body_names, &[], &[], &[], &cname, tree, false)?;
     let bodies = created_bodies(s, id);
     // The materials' looks, body by body (the bodies are built in the file's order).
@@ -1351,7 +1335,7 @@ fn add_mesh(
         }
         s.refresh();
     }
-    let turned = if (gltf || usd) && y_up.unwrap_or(file_y_up) { turn_up(s, &placed)? } else { None };
+    let turned = if file_y_up.is_some_and(|file| y_up.unwrap_or(file)) { turn_up(s, &placed)? } else { None };
     // After the turn, so it is the stood-up mesh that sits on Z = 0.
     let moved = if origin { import::move_to_origin(s, &placed)? } else { None };
     let fname = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
@@ -1408,10 +1392,10 @@ struct ExactInserted {
 fn add_usd_exact(s: &mut Session, path: &str, name: Option<&str>, y_up: Option<bool>, origin: bool) -> Result<Value> {
     let profiled = solidcraft_profile::enabled().then(solidcraft_profile::mark);
     let bytes = solidcraft_io::limits::read(path, solidcraft_io::limits::Kind::Step).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
-    let (sf, file_y_up) = solidcraft_io::usd_import_feature(&bytes, path, solidcraft_io::StepNames::default())
-        .map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    let BrepRead { feature: sf, y_up: file_y_up } =
+        formats::read_brep(&bytes, path, &ReadOptions::default()).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     let options = StepOptions {
-        y_up: y_up.unwrap_or(file_y_up),
+        y_up: y_up.or(file_y_up).unwrap_or(false),
         names: solidcraft_io::StepNames::default(),
         folder: false,
         history: false,
@@ -1461,7 +1445,7 @@ fn mesh_up(p: &Value, path: &str, cmd: &str) -> Result<Option<bool>> {
     if p.get("up").is_none_or(Value::is_null) {
         return Ok(None);
     }
-    if !solidcraft_io::is_gltf_path(path) && !solidcraft_io::is_usd_path(path) {
+    if !formats::takes(path, "up") {
         return Err(bad(cmd, "`up` applies to STEP, IGES, glTF and OpenUSD files only"));
     }
     Ok(Some(step_options(p, cmd)?.y_up))
@@ -1482,7 +1466,7 @@ fn mesh_units(p: &Value, path: &str, cmd: &str) -> Result<Option<(&'static str, 
             .ok_or_else(|| bad(cmd, format!("`units` must be one of {} (not `{u}`)", names())))?,
         Some(_) => return Err(bad(cmd, format!("`units` must be one of {}", names()))),
     };
-    if solidcraft_io::is_gltf_path(path) || solidcraft_io::is_usd_path(path) || path.to_ascii_lowercase().ends_with(".3mf") {
+    if !formats::takes(path, "units") {
         return Err(bad(cmd, "`units` applies to STL, OBJ and PLY files only: a 3MF, glTF or OpenUSD file states its own"));
     }
     Ok(Some(unit))
@@ -1491,7 +1475,7 @@ fn mesh_units(p: &Value, path: &str, cmd: &str) -> Result<Option<(&'static str, 
 fn insert_mesh(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.insert_mesh";
     let path = path_arg(p, cmd)?;
-    if !solidcraft_io::is_mesh_path(path) && !solidcraft_io::is_ply_path(path) {
+    if !formats::reads_as(path, ImportTarget::Mesh) {
         return Err(bad(
             cmd,
             "only 3MF, STL, OBJ, PLY, glTF and OpenUSD files (.3mf, .stl, .obj, .ply, .glb, .gltf, .usd, .usda, .usdc, .usdz) can be inserted as meshes",
@@ -2509,11 +2493,10 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     } else if p.get("options").is_some_and(|v| !v.is_null()) {
         return Err(bad("doc.open", "`options` applies to files an importer plugin opens"));
     }
-    if !solidcraft_io::is_step_path(path) && p.get("names").is_some_and(|v| !v.is_null()) {
+    if !formats::takes(path, "names") && p.get("names").is_some_and(|v| !v.is_null()) {
         return Err(bad("doc.open", "`names` applies to STEP and IGES files only"));
     }
-    let gltf_or_usd = solidcraft_io::is_gltf_path(path) || solidcraft_io::is_usd_path(path);
-    if !solidcraft_io::is_step_path(path) && !gltf_or_usd && p.get("up").is_some_and(|v| !v.is_null()) {
+    if !formats::takes(path, "up") && p.get("up").is_some_and(|v| !v.is_null()) {
         return Err(bad("doc.open", "`up` applies to STEP, IGES, glTF and OpenUSD files only"));
     }
     if !solidcraft_io::is_mesh_path(path) && p.get("origin").is_some_and(|v| !v.is_null()) {
@@ -3364,20 +3347,16 @@ fn rename_design(s: &mut Session, from: &str, to: &str) {
 /// The kind of file `doc.open` reads `path` as when that is not a design, by its extension. A
 /// design saved under such a name would not open again as the design (#9745).
 fn other_file_kind(path: &str) -> Option<&'static str> {
-    if solidcraft_io::is_step_path(path) {
-        Some("a STEP or other CAD exchange file")
-    } else if solidcraft_io::is_mesh_path(path) {
-        Some("a mesh")
-    } else if super::drawing_import_command(path).is_some() {
-        Some("a 2D drawing")
-    } else if solidcraft_io::is_point_cloud_path(path) {
-        Some("a point cloud")
-    } else if solidcraft_io::is_drawing_path(path) {
-        Some("a SolidCraft drawing")
-    } else if solidcraft_io::is_template_path(path) {
-        Some("a SolidCraft drawing template")
-    } else {
-        None
+    if solidcraft_io::is_template_path(path) && !solidcraft_io::is_drawing_path(path) {
+        return Some("a SolidCraft drawing template");
+    }
+    match formats::target_of(path)? {
+        ImportTarget::Brep => Some("a STEP or other CAD exchange file"),
+        ImportTarget::Mesh => Some("a mesh"),
+        ImportTarget::Sketch => Some("a 2D drawing"),
+        ImportTarget::PointCloud => Some("a point cloud"),
+        ImportTarget::Drawing => Some("a SolidCraft drawing"),
+        ImportTarget::Design | ImportTarget::Kicad => None,
     }
 }
 
@@ -3552,9 +3531,10 @@ fn missing_save_cache(
         let feature = s.doc.feature(result.id).map_or("a timeline feature", |f| f.name.as_str());
         Some(format!("feature {feature} has an error"))
     };
-    // A successful design without bodies has nothing to cache, also while its sketch is open.
+    // An evaluated design without bodies has nothing to cache, also while its sketch is open or
+    // when a feature has an error (the timeline shows that error, as it does with bodies, #36718).
     // Editing an earlier sketch moves the marker, which can hide bodies of later features.
-    // Cancellation also leaves error-free, bodyless results, but active features were skipped.
+    // Cancellation also leaves bodyless results, but the active features after it were skipped.
     let evaluated = s.model.results.len() == s.doc.features.len()
         && s.doc
             .features
@@ -3562,7 +3542,7 @@ fn missing_save_cache(
             .zip(&s.model.results)
             .enumerate()
             .all(|(i, (f, r))| r.id == f.id && (!r.skipped || f.suppressed || i >= s.doc.marker.unwrap_or(usize::MAX)));
-    if evaluated && s.model.state().bodies.is_empty() && first_error().is_none() && (s.active_sketch.is_none() || s.doc.marker.is_none()) {
+    if evaluated && s.model.state().bodies.is_empty() && (s.active_sketch.is_none() || s.doc.marker.is_none()) {
         return None;
     }
     let reason = if s.active_sketch.is_some() {
@@ -3570,7 +3550,8 @@ fn missing_save_cache(
     } else if s.moved_uncaptured() {
         "a component was moved and its position not captured yet".into()
     } else if s.model.state().bodies.is_empty() {
-        first_error().unwrap_or_else(|| "there are no evaluated bodies to cache".into())
+        // The evaluation was cut short: that is the reason, whatever error came before it.
+        "there are no evaluated bodies to cache".into()
     } else if let Some(refusal) = solidcraft_io::take_last_cache_refusal() {
         refusal
     } else if let Some(reason) = skip_reason.or_else(|| s.model.cache_skip_reason(&s.doc)) {
@@ -4660,9 +4641,22 @@ fn saved_geometry(s: &Session, design: &Document) -> Option<solidcraft_doc::Save
     s.model.saved_if_checked(design).or_else(|| s.model.saved_unchecked(design))
 }
 
-/// [`saved_geometry`] without waiting for the imports' checks ([`solidcraft_doc::Model::saved_now`]).
+/// The model of `design` to keep a copy of for the next open: [`saved_geometry`] without waiting
+/// for the imports' checks ([`solidcraft_doc::Model::saved_now`]). None when the copy could not be
+/// kept for its size.
 pub(super) fn saved_geometry_now(s: &Session, design: &Document) -> Option<(solidcraft_doc::SavedModel, solidcraft_doc::PendingChecks)> {
+    kept_copy(s, design, solidcraft_io::max_model_records())
+}
+
+/// [`saved_geometry_now`] for a copy whose records can take `limit` bytes as text.
+fn kept_copy(s: &Session, design: &Document, limit: usize) -> Option<(solidcraft_doc::SavedModel, solidcraft_doc::PendingChecks)> {
     if s.active_sketch.is_some() || s.moved_uncaptured() || s.model.state().bodies.is_empty() {
+        return None;
+    }
+    // Its sketches alone are more than a kept copy holds: making the copy took several times the
+    // memory of opening the design, and then it was not kept (#37011).
+    if !s.model.final_sketches_fit(limit) {
+        log::info!("the opened design's model is too large to keep a copy of");
         return None;
     }
     s.model.saved_now(design)
@@ -5047,7 +5041,7 @@ pub(super) fn mesh_parts(s: &Session, p: &Value, cmd: &str, format: Format) -> R
         None | Some(Value::Null) => Ok(Vec::new()),
         Some(v) => match v.as_str() {
             Some("body") => Ok(Vec::new()),
-            Some("component") if matches!(format, Format::ThreeMf | Format::ThreeMfTagged) => Ok(component_parts(s)),
+            Some("component") if format.takes("objects") => Ok(component_parts(s)),
             Some("component") => Err(bad(cmd, "`objects: component` is for 3MF: other formats have no parts")),
             _ => Err(bad(cmd, format!("`objects` must be body or component, not {v}"))),
         },
@@ -5114,7 +5108,7 @@ fn export_step_assembly(s: &Session, cmd: &str, path: &str, stamp: bool, root: S
         warnings.push("a moved component is written where it was before the move: component.capture_position keeps the move".into());
     }
     let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
-    write_export_reply(path, Format::Step, &bytes, warnings, proof_notes, stamped)
+    write_export_reply(path, Format::STEP, &bytes, warnings, proof_notes, stamped)
 }
 
 /// [`export_to`]; a STEP file with `stamp` carries the design's provenance stamp in its header.
@@ -5131,18 +5125,18 @@ fn export_to_stamped(
     stamp: bool,
     instance_suffix: bool,
 ) -> Result<Value> {
-    if format == Format::Obj {
+    if format == Format::OBJ {
         // The colours of the bodies go in a material library beside the mesh file.
         return export_obj(s, path, bodies, quality);
     }
-    if format == Format::Glb {
+    if format == Format::GLB {
         return export_glb(s, cmd, path, bodies, quality, hierarchy);
     }
-    if written_by_cadmpeg(format) {
+    if format.only_by_cadmpeg() {
         return export_cadmpeg(s, cmd, path, bodies, quality, format, CadmpegChoices::default());
     }
     // A design with components exports as a STEP assembly; otherwise bodies as placed.
-    if format == Format::Step && !s.doc.occurrences.is_empty() && bodies.is_empty() {
+    if format == Format::STEP && !s.doc.occurrences.is_empty() && bodies.is_empty() {
         return export_step_assembly(s, cmd, path, stamp, StepAssemblyRoot::Design, instance_suffix);
     }
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
@@ -5151,8 +5145,8 @@ fn export_to_stamped(
     let mut warnings = Vec::new();
     // With Certify Geometry on, the blends are proved before the file is written ([`prove_for_export`]);
     // off, the bodies are written as built.
-    let proof_notes = if format == Format::Step { prove_for_export(s, bodies)? } else { Vec::new() };
-    let bytes = if format == Format::Design {
+    let proof_notes = if format == Format::STEP { prove_for_export(s, bodies)? } else { Vec::new() };
+    let bytes = if format == Format::DESIGN {
         check_plugin_data_destination(s, path, false)?;
         warnings.extend(s.doc.plugin_data.summary_warning());
         if !bodies.is_empty() {
@@ -5171,7 +5165,7 @@ fn export_to_stamped(
         })?;
         bytes
     };
-    let (bytes, stamped) = if stamp && format == Format::Step { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
+    let (bytes, stamped) = if stamp && format == Format::STEP { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
     write_export_reply(path, format, &bytes, warnings, proof_notes, stamped)
 }
 
@@ -5293,7 +5287,7 @@ fn skipped_from_warnings(warnings: &[String]) -> Vec<String> {
 
 /// A picture of the part, drawn only for a format that has a place for it.
 fn export_thumbnail(s: &Session, format: Format, bodies: &[String]) -> Option<Vec<u8>> {
-    matches!(format, Format::ThreeMf | Format::ThreeMfTagged).then(|| crate::thumbnail::exported(s, bodies)).flatten()
+    format.has_thumbnail().then(|| crate::thumbnail::exported(s, bodies)).flatten()
 }
 
 /// `physics` as `file.export` reads it: true writes the joints, grounding and each component's
@@ -5301,7 +5295,7 @@ fn export_thumbnail(s: &Session, format: Format, bodies: &[String]) -> Option<Ve
 fn physics_flag(p: &Value, cmd: &str, format: Format) -> Result<bool> {
     match p.get("physics") {
         None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(false),
-        Some(Value::Bool(true)) if format == Format::Usd => Ok(true),
+        Some(Value::Bool(true)) if format.takes("physics") => Ok(true),
         Some(Value::Bool(true)) => {
             Err(bad(cmd, "`physics` is for OpenUSD: URDF and SDF always write their joints and masses, and the other formats hold none"))
         }
@@ -5314,8 +5308,8 @@ fn physics_flag(p: &Value, cmd: &str, format: Format) -> Result<bool> {
 fn render_setup_arg<'a>(p: &'a Value, cmd: &str, format: Format) -> Result<Option<&'a str>> {
     match p.get("render_setup") {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(name)) if format == Format::Usd && !name.trim().is_empty() => Ok(Some(name.as_str())),
-        Some(Value::String(_)) if format == Format::Usd => Err(bad(cmd, "`render_setup` must name a render setup")),
+        Some(Value::String(name)) if format.takes("render_setup") && !name.trim().is_empty() => Ok(Some(name.as_str())),
+        Some(Value::String(_)) if format.takes("render_setup") => Err(bad(cmd, "`render_setup` must name a render setup")),
         Some(Value::String(_)) => Err(bad(cmd, "`render_setup` is for OpenUSD: other formats written here hold no image textures")),
         Some(_) => Err(bad(cmd, "`render_setup` must be the name of a render setup")),
     }
@@ -5326,7 +5320,7 @@ fn render_setup_arg<'a>(p: &'a Value, cmd: &str, format: Format) -> Result<Optio
 fn lay_on_print_faces(p: &Value, cmd: &str, format: Format) -> Result<bool> {
     match p.get("lay_on_print_faces") {
         None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(false),
-        Some(Value::Bool(true)) if matches!(format, Format::StlBinary | Format::StlAscii | Format::ThreeMf | Format::ThreeMfTagged) => Ok(true),
+        Some(Value::Bool(true)) if format.takes("lay_on_print_faces") => Ok(true),
         Some(Value::Bool(true)) => Err(bad(cmd, "`lay_on_print_faces` is for STL and 3MF: other formats are not printed")),
         Some(_) => Err(bad(cmd, "`lay_on_print_faces` must be true or false")),
     }
@@ -5633,7 +5627,7 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let format = Format::from_name(named.unwrap_or(path))?;
     // The path's extension picks the OpenUSD encoding; a `format` naming another one is refused
     // rather than ignored.
-    if format == Format::Usd
+    if format == Format::USD
         && let Some(f) = str_(p, "format")
         && !f.eq_ignore_ascii_case("usd")
         && solidcraft_io::is_usd_path(path)
@@ -5645,7 +5639,7 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let face_solids = stl_solids(p, cmd, format)?;
     // Checked here too, so URDF, SDF and the other formats refuse a compact mesh they would not
     // write, rather than ignoring it (#24520).
-    if !matches!(format, Format::StlBinary | Format::StlAscii | Format::ThreeMf | Format::ThreeMfTagged | Format::Obj) {
+    if !format.takes("flat_faces") {
         refuse_compact(p, cmd)?;
     }
     // A format asked for by name is written whatever the path's extension, as it always was
@@ -5655,7 +5649,7 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(f) = str_(p, "format")
         && let Ok(by_path) = Format::from_name(path)
         && by_path != format
-        && written_by_cadmpeg(format)
+        && format.only_by_cadmpeg()
         && std::path::Path::new(path).extension().is_some()
     {
         return Err(bad("file.export", format!("`format: {f}` disagrees with the path's extension, which names {by_path:?}")));
@@ -5669,7 +5663,7 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let usd_flag = |key: &str| -> Result<Option<bool>> {
         match p.get(key) {
             None | Some(Value::Null) => Ok(None),
-            Some(Value::Bool(b)) if format == Format::Usd => Ok(Some(*b)),
+            Some(Value::Bool(b)) if format.takes(key) => Ok(Some(*b)),
             Some(Value::Bool(_)) if key == "exact_brep" => Err(bad(cmd, "`exact_brep` is for OpenUSD: other formats written here choose their own")),
             Some(Value::Bool(_)) => Ok(None),
             Some(_) => Err(bad(cmd, format!("`{key}` must be true or false"))),
@@ -5698,19 +5692,19 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
             CadmpegChoices { omit_instance_suffix: !instance_suffix, ..CadmpegChoices::default() },
         );
     }
-    if format == Format::Urdf {
+    if format == Format::URDF {
         if !string_list(cmd, p, "bodies")?.is_empty() {
             return Err(bad(cmd, "urdf exports the whole assembly; omit bodies"));
         }
         return export_urdf(s, cmd, path, p);
     }
-    if format == Format::Mjcf {
+    if format == Format::MJCF {
         if !string_list(cmd, p, "bodies")?.is_empty() {
             return Err(bad(cmd, "mjcf exports the whole assembly; omit bodies"));
         }
         return export_mjcf(s, cmd, path, p);
     }
-    if format == Format::Sdf {
+    if format == Format::SDF {
         return export_sdf(s, cmd, path, p);
     }
     let quality = mesh_quality(p, cmd)?;
@@ -5724,9 +5718,9 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Pictures are written only when asked (or for distribution), as URDF's are.
     let distribution = purpose == crate::schema::file::UsdPurpose::Distribution;
-    let images = format == Format::Usd && usd_flag("images")?.unwrap_or(distribution);
-    let meshes_only = format == Format::Usd && !exact_brep.unwrap_or(!distribution);
-    if written_by_cadmpeg(format) {
+    let images = format.takes("images") && usd_flag("images")?.unwrap_or(distribution);
+    let meshes_only = format.takes("exact_brep") && !exact_brep.unwrap_or(!distribution);
+    if format.only_by_cadmpeg() {
         return export_cadmpeg(
             s,
             cmd,
@@ -5745,7 +5739,7 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
 /// in world coordinates, as SolidCraft 0.40 did.
 fn hierarchy(p: &Value, cmd: &str, format: Format) -> Result<bool> {
     match p.get("hierarchy") {
-        _ if format != Format::Glb => Ok(true),
+        _ if !format.takes("hierarchy") => Ok(true),
         None | Some(Value::Null) => Ok(true),
         Some(Value::Bool(b)) => Ok(*b),
         Some(_) => Err(bad(cmd, "`hierarchy` must be true or false")),
@@ -5757,7 +5751,7 @@ fn hierarchy(p: &Value, cmd: &str, format: Format) -> Result<bool> {
 /// `:n` suffix so downstream tools see clean base names (#31153).
 fn step_instance_suffix(p: &Value, cmd: &str, format: Format) -> Result<bool> {
     match p.get("instance_suffix") {
-        _ if format != Format::Step => Ok(true),
+        _ if !format.takes("instance_suffix") => Ok(true),
         None | Some(Value::Null) => Ok(true),
         Some(Value::Bool(b)) => Ok(*b),
         Some(_) => Err(bad(cmd, "`instance_suffix` must be true or false")),
@@ -5796,7 +5790,7 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.export_step";
     let path = path_arg(p, cmd)?;
     let bodies = export_bodies(s, cmd, p)?;
-    let stamp = crate::schema::file::step_stamp(p.get("stamp"), Format::Step, None).map_err(|e| bad(cmd, e))?.unwrap_or(false);
+    let stamp = crate::schema::file::step_stamp(p.get("stamp"), Format::STEP, None).map_err(|e| bad(cmd, e))?.unwrap_or(false);
     let pmi = match p.get("pmi") {
         None | Some(Value::Null) => false,
         Some(value) => value.as_bool().ok_or_else(|| bad(cmd, "`pmi` must be true or false"))?,
@@ -5833,7 +5827,7 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
                     "`structure: component` cannot be combined with `bodies`, `pmi`, `face_names`, `persistent_face_names` or `named_selections`",
                 ));
             }
-            let instance_suffix = step_instance_suffix(p, cmd, Format::Step)?;
+            let instance_suffix = step_instance_suffix(p, cmd, Format::STEP)?;
             return export_step_assembly(s, cmd, path, stamp, StepAssemblyRoot::Component, instance_suffix);
         }
         Some(v) => return Err(bad(cmd, format!("`structure` must be products or component, not {v}"))),
@@ -5844,7 +5838,7 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
     if selections {
         super::named_selection::step_face_names(s, &bodies, &mut names)?;
     }
-    let instance_suffix = step_instance_suffix(p, cmd, Format::Step)?;
+    let instance_suffix = step_instance_suffix(p, cmd, Format::STEP)?;
     if products && !instance_suffix {
         return Err(bad(cmd, "`structure: products` cannot be combined with `instance_suffix: false`"));
     }
@@ -5876,7 +5870,7 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
             n => report.not_written.push(format!("{n} notes: notes are not written to STEP")),
         }
         let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
-        let mut reply = write_export_reply(path, Format::Step, &bytes, warnings, proof_notes, stamped)?;
+        let mut reply = write_export_reply(path, Format::STEP, &bytes, warnings, proof_notes, stamped)?;
         reply["pmi"] = serde_json::to_value(crate::schema::file::PmiWritten {
             datums: report.datums,
             tolerances: report.tolerances,
@@ -5888,7 +5882,7 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if !products && names.is_empty() && !persistent {
         let quality = solidcraft_io::MeshQuality::default().into();
-        return export_to_stamped(s, cmd, path, Format::Step, &bodies, &[], quality, true, stamp, instance_suffix);
+        return export_to_stamped(s, cmd, path, Format::STEP, &bodies, &[], quality, true, stamp, instance_suffix);
     }
     // Named faces are written in a flat file. A design with components otherwise exports as an
     // assembly, so with several bodies the caller says which placed bodies the flat file holds;
@@ -5916,7 +5910,7 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
         solidcraft_io::export_named_step(&state, &bodies, &names, persistent, &name, &s.doc.metadata)?
     };
     let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
-    write_export_reply(path, Format::Step, &bytes, warnings, proof_notes, stamped)
+    write_export_reply(path, Format::STEP, &bytes, warnings, proof_notes, stamped)
 }
 
 fn export_stl(s: &mut Session, p: &Value) -> Result<Value> {
@@ -5924,8 +5918,8 @@ fn export_stl(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_arg(p, cmd)?;
     let (bodies, quality) = (export_bodies(s, cmd, p)?, mesh_quality(p, cmd)?);
     let format = match p.get("ascii") {
-        None | Some(Value::Null) | Some(Value::Bool(false)) => Format::StlBinary,
-        Some(Value::Bool(true)) => Format::StlAscii,
+        None | Some(Value::Null) | Some(Value::Bool(false)) => Format::STL_BINARY,
+        Some(Value::Bool(true)) => Format::STL_ASCII,
         Some(_) => return Err(bad(cmd, "`ascii` must be true or false")),
     };
     let lay = lay_on_print_faces(p, cmd, format)?;
@@ -5945,7 +5939,7 @@ fn stl_solids(p: &Value, cmd: &str, format: Format) -> Result<bool> {
     match p.get("solids") {
         None | Some(Value::Null) => Ok(false),
         Some(Value::String(v)) if v == "body" => Ok(false),
-        Some(Value::String(v)) if v == "face" && format == Format::StlAscii => Ok(true),
+        Some(Value::String(v)) if v == "face" && format.takes("solids") => Ok(true),
         Some(Value::String(v)) if v == "face" => {
             Err(bad(cmd, "`solids: face` needs ASCII STL (format stla, or ascii: true): binary STL and other formats have no named solids"))
         }
@@ -5969,7 +5963,7 @@ fn export_face_solids(s: &Session, path: &str, bodies: &[String], quality: solid
     let reply = ExportResult {
         path: path.to_string(),
         bytes: bytes.len(),
-        format: format!("{:?}", Format::StlAscii),
+        format: format!("{:?}", Format::STL_ASCII),
         print_faces: laid.bodies,
         skipped,
         warnings,
@@ -5981,18 +5975,18 @@ fn export_face_solids(s: &Session, path: &str, bodies: &[String], quality: solid
 fn export_3mf(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.export_3mf";
     let path = path_arg(p, cmd)?;
-    let parts = mesh_parts(s, p, cmd, Format::ThreeMf)?;
+    let parts = mesh_parts(s, p, cmd, Format::THREE_MF)?;
     let (bodies, quality) = (export_bodies(s, cmd, p)?, mesh_quality(p, cmd)?);
-    if lay_on_print_faces(p, cmd, Format::ThreeMf)? {
-        return export_laid(s, path, Format::ThreeMf, &bodies, &parts, quality);
+    if lay_on_print_faces(p, cmd, Format::THREE_MF)? {
+        return export_laid(s, path, Format::THREE_MF, &bodies, &parts, quality);
     }
-    export_to(s, cmd, path, Format::ThreeMf, &bodies, &parts, quality, true)
+    export_to(s, cmd, path, Format::THREE_MF, &bodies, &parts, quality, true)
 }
 
 fn export_obj_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.export_obj";
     let path = path_arg(p, cmd)?;
-    export_to(s, cmd, path, Format::Obj, &export_bodies(s, cmd, p)?, &[], mesh_quality(p, cmd)?, true)
+    export_to(s, cmd, path, Format::OBJ, &export_bodies(s, cmd, p)?, &[], mesh_quality(p, cmd)?, true)
 }
 
 fn export_urdf_cmd(s: &mut Session, p: &Value) -> Result<Value> {
@@ -6045,7 +6039,7 @@ fn export_obj(s: &Session, path: &str, bodies: &[String], quality: solidcraft_io
         }
         written.push(t.clone());
     }
-    let mut reply = json!({"path": path, "bytes": files.obj.len(), "format": format!("{:?}", Format::Obj), "files": written});
+    let mut reply = json!({"path": path, "bytes": files.obj.len(), "format": format!("{:?}", Format::OBJ), "files": written});
     // What meshing the bodies reported: each face the mesh path left short of the smallest angle
     // or the chord tolerance.
     if !files.warnings.is_empty() {
@@ -6104,7 +6098,7 @@ fn export_glb(s: &Session, cmd: &str, path: &str, bodies: &[String], quality: so
         &solidcraft_io::GlbOptions { quality: quality.quality, hierarchy, glass },
     )?;
     solidcraft_io::write_atomic(std::path::Path::new(path), &bytes, false).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
-    Ok(json!({"path": path, "bytes": bytes.len(), "format": format!("{:?}", Format::Glb)}))
+    Ok(json!({"path": path, "bytes": bytes.len(), "format": format!("{:?}", Format::GLB)}))
 }
 
 /// An image the design shows on the model: its corners in its component's frame and in the world
@@ -6390,11 +6384,6 @@ fn usd_encoding(name: &str) -> &'static str {
     }
 }
 
-/// Whether cadmpeg writes `format` from the design ([`export_cadmpeg`]).
-fn written_by_cadmpeg(format: Format) -> bool {
-    matches!(format, Format::Usd | Format::Rhino | Format::FreeCad)
-}
-
 /// An export through cadmpeg (OpenUSD, Rhino): the design written into cadmpeg's neutral model
 /// (its components and placements when no bodies are chosen and the format holds them, each
 /// body's exact B-rep and, where the format takes it, its mesh at `quality`, and the looks the
@@ -6447,14 +6436,7 @@ fn export_cadmpeg(
         solidcraft_io::cadmpeg_export(&doc, &s.model.state(), &world, bodies, &options, path, quality.quality, format).map_err(EngineError::Other)?;
     warnings.extend(written);
     warnings.extend(held.iter().map(|name| held_warning(name)));
-    let label = match format {
-        Format::Usd => "OpenUSD",
-        Format::Rhino => "Rhino",
-        Format::Step => "STEP",
-        Format::Iges => "IGES",
-        Format::FreeCad => "FreeCAD",
-        _ => "this",
-    };
+    let label = format.label();
     let chosen = |b: &str| bodies.is_empty() || bodies.iter().any(|x| x == b);
     // The chosen setup's images and optics are written (or what is not is a warning already).
     if setup.is_none() {
@@ -6702,13 +6684,13 @@ fn save_mesh(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_arg(p, cmd)?;
     let format = match str_(p, "format").map(str::to_ascii_lowercase).as_deref() {
         None => match std::path::Path::new(path).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).as_deref() {
-            Some("3mf") => Format::ThreeMf,
-            _ => Format::StlBinary,
+            Some("3mf") => Format::THREE_MF,
+            _ => Format::STL_BINARY,
         },
-        Some("stl") if bool_(p, "ascii").unwrap_or(false) => Format::StlAscii,
-        Some("stl") => Format::StlBinary,
-        Some("3mf") => Format::ThreeMf,
-        Some("3mf-tagged") => Format::ThreeMfTagged,
+        Some("stl") if bool_(p, "ascii").unwrap_or(false) => Format::STL_ASCII,
+        Some("stl") => Format::STL_BINARY,
+        Some("3mf") => Format::THREE_MF,
+        Some("3mf-tagged") => Format::THREE_MF_TAGGED,
         Some(other) => return Err(bad(cmd, format!("unknown mesh format `{other}` (stl, 3mf, 3mf-tagged)"))),
     };
     // `slicer` sends the saved file to a program, through the same pipeline as `file.send_to_slicer`
@@ -6771,10 +6753,10 @@ fn send_to_slicer(s: &mut Session, p: &Value) -> Result<Value> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let format = match str_(p, "format").map(str::to_ascii_lowercase).as_deref() {
-            None | Some("3mf") => Format::ThreeMf,
-            Some("stl") => Format::StlBinary,
-            Some("3mf-tagged") => Format::ThreeMfTagged,
-            Some("step" | "stp") => Format::Step,
+            None | Some("3mf") => Format::THREE_MF,
+            Some("stl") => Format::STL_BINARY,
+            Some("3mf-tagged") => Format::THREE_MF_TAGGED,
+            Some("step" | "stp") => Format::STEP,
             Some(other) => return Err(bad(cmd, format!("unknown format `{other}` (stl, 3mf, 3mf-tagged, step)"))),
         };
         let spec = str_(p, "slicer").ok_or_else(|| bad(cmd, "give `slicer` (see file.slicers)"))?;
@@ -6865,11 +6847,11 @@ fn send_to_app(s: &mut Session, p: &Value) -> Result<Value> {
         })?;
         let asked = str_(p, "format").map(str::to_ascii_lowercase).unwrap_or_else(|| app.target.default_format.clone());
         let (format, design) = match asked.as_str() {
-            "3mf" => (Format::ThreeMf, false),
-            "stl" => (Format::StlBinary, false),
-            "3mf-tagged" => (Format::ThreeMfTagged, false),
-            "step" => (Format::Step, false),
-            "sc" => (Format::ThreeMf, true),
+            "3mf" => (Format::THREE_MF, false),
+            "stl" => (Format::STL_BINARY, false),
+            "3mf-tagged" => (Format::THREE_MF_TAGGED, false),
+            "step" => (Format::STEP, false),
+            "sc" => (Format::THREE_MF, true),
             other => return Err(bad(cmd, format!("unknown format `{other}` (3mf, 3mf-tagged, step, stl, sc)"))),
         };
         let wait_ms = match p.get("wait") {
@@ -7964,7 +7946,7 @@ Shape { geometry Box { size 2 2 2 } }",
         let output = dir.join("box.step");
         let mut s = crate::tests::mesh_convert::imported_box();
         let before = s.doc.to_json();
-        let mesh = solidcraft_io::export(&s.model.state(), &["Mesh".into()], Format::StlBinary, "Box").unwrap();
+        let mesh = solidcraft_io::export(&s.model.state(), &["Mesh".into()], Format::STL_BINARY, "Box").unwrap();
         std::fs::write(&input, mesh).unwrap();
 
         let result = s.execute("file.stl_to_step", &json!({"input":input,"output":output})).unwrap();
@@ -8169,7 +8151,7 @@ Shape { geometry Box { size 2 2 2 } }",
         let all = ["Loose".to_string(), base.clone(), bar.clone()];
         let cmd = "file.send_to_slicer";
 
-        let sent = easyprint::export_bodies(&s, cmd, &all, Format::ThreeMf).unwrap();
+        let sent = easyprint::export_bodies(&s, cmd, &all, Format::THREE_MF).unwrap();
         let objects = read(&sent.bytes);
         assert_eq!(objects.iter().map(|o| o.0.as_str()).collect::<Vec<_>>(), ["Loose", "Bracket:1"]);
         // The object reaches from Base's foot to Bar's top: Bar is still where it floats.
@@ -8177,16 +8159,16 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(sent.laid.bodies.is_empty() && sent.laid.warnings.is_empty(), "{:?}", sent.laid);
 
         // One body of the component alone is an object of its own, as before.
-        let alone = read(&easyprint::export_bodies(&s, cmd, std::slice::from_ref(&bar), Format::ThreeMf).unwrap().bytes);
+        let alone = read(&easyprint::export_bodies(&s, cmd, std::slice::from_ref(&bar), Format::THREE_MF).unwrap().bytes);
         assert_eq!(alone.iter().map(|o| o.0.as_str()).collect::<Vec<_>>(), [bar.as_str()]);
         // An STL has no parts and is still written.
-        let stl = easyprint::export_bodies(&s, cmd, &all, Format::StlBinary).unwrap();
+        let stl = easyprint::export_bodies(&s, cmd, &all, Format::STL_BINARY).unwrap();
         assert_eq!((stl.ext, stl.fell_back), ("stl", false));
 
         // A print face on Base (its +X side) lays the object, Bar with it: Base's 20 mm length
         // stands up from Z = 0, and the object is as wide as it was high.
         s.execute("body.print_face", &json!({"body": base, "point": [20, 10, 5]})).unwrap();
-        let sent = easyprint::export_bodies(&s, cmd, &all, Format::ThreeMf).unwrap();
+        let sent = easyprint::export_bodies(&s, cmd, &all, Format::THREE_MF).unwrap();
         assert_eq!(sent.laid.bodies, std::slice::from_ref(&base), "{:?}", sent.laid.warnings);
         let objects = read(&sent.bytes);
         assert!(near(objects[1].2, [0., 20.]), "{objects:?}");
@@ -8215,7 +8197,7 @@ Shape { geometry Box { size 2 2 2 } }",
             .unwrap();
         s.execute("component.activate", &json!({"component": "root"})).unwrap();
         let [(_, members)] = component_parts(&s).try_into().expect("one component with parts");
-        let sent = easyprint::export_bodies(&s, "file.send_to_slicer", &members, Format::ThreeMf).unwrap();
+        let sent = easyprint::export_bodies(&s, "file.send_to_slicer", &members, Format::THREE_MF).unwrap();
         let x = model(&sent.bytes);
         assert!(!x.contains("<components>"), "{x}");
         assert_eq!(x.matches("<object ").count(), 1, "{x}");
@@ -8223,7 +8205,7 @@ Shape { geometry Box { size 2 2 2 } }",
         let alone: usize = members
             .iter()
             .map(|b| {
-                model(&easyprint::export_bodies(&s, "file.send_to_slicer", std::slice::from_ref(b), Format::ThreeMf).unwrap().bytes)
+                model(&easyprint::export_bodies(&s, "file.send_to_slicer", std::slice::from_ref(b), Format::THREE_MF).unwrap().bytes)
                     .matches("<vertex ")
                     .count()
             })
@@ -10125,6 +10107,24 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(provisional.world_state().unwrap().bodies.len(), shown);
     }
 
+    /// No copy is made of an opened model whose sketches alone are more than a copy holds
+    /// (#37011): it took several times the memory of the open, and was then not kept. One the
+    /// limit has room for is made as before.
+    #[test]
+    fn no_copy_is_made_of_a_model_whose_sketches_are_too_large_to_keep() {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        s.execute("sketch.line", &json!({"points": [[0, 0], [40, 10]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+        let (saved, _) = saved_geometry_now(&s, &s.doc).expect("an ordinary design is kept");
+        let sketches = saved.records["sketches"].as_array().unwrap();
+        let text: usize = sketches.iter().map(|r| serde_json::to_vec(&r["sketch"]).unwrap().len()).sum();
+        assert!(!sketches.is_empty() && text > 0);
+        assert!(kept_copy(&s, &s.doc, text).is_some(), "the sketches are just what the limit allows");
+        assert!(kept_copy(&s, &s.doc, text - 1).is_none(), "the sketches alone are past the limit");
+    }
+
     /// A design whose file keeps no model this build takes (saved without one, or another build
     /// saved it and a feature failed there) is rebuilt on its first open only: that open keeps
     /// the model in the local cache, and every later open in this build takes it, evaluating
@@ -11321,10 +11321,40 @@ Shape { geometry Box { size 2 2 2 } }",
         let _ = std::fs::remove_file(format!("{}.bak", path.display()));
     }
 
-    /// When every non-skipped feature has an error (no valid bodies to cache), saving omits the
-    /// cache and still reports `cache_not_saved` naming the failing feature (#18815).
+    /// A design with no bodies has nothing to store, also when a feature has an error: a save
+    /// says nothing of the model cache, as a save of the same error beside a body does. A 5 mm
+    /// sketch fillet rounds the corner whose edge Fillet1 rounds, so Fillet1 loses its edge; the
+    /// plate is then removed (#36718).
     #[test]
-    fn saving_when_all_features_fail_reports_missing_cache() {
+    fn saving_a_failed_feature_without_bodies_says_nothing_of_the_model_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane":"XY"})).unwrap();
+        s.execute("sketch.line", &json!({"points":[[0,0],[40,0],[40,30],[0,30]],"closed":true})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.extrude", &json!({"distance":"2 mm"})).unwrap();
+        s.execute("solid.fillet", &json!({"edges":[[0,0,1]],"radius":"5 mm","name":"Fillet1"})).unwrap();
+        s.execute("sketch.fillet", &json!({"sketch":1,"points":["l4.end"],"radius":"5 mm"})).unwrap();
+        let failed = |s: &Session| s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.name.clone()).collect::<Vec<_>>();
+        for (file, bodies) in [("with-body.sc", 1), ("no-body.sc", 0)] {
+            if bodies == 0 {
+                s.execute("solid.remove", &json!({"bodies":["Body1"]})).unwrap();
+            }
+            assert_eq!((s.model.state().bodies.len(), failed(&s)), (bodies, vec!["Fillet1".to_string()]), "{file}");
+            let saved = s.execute("file.save", &json!({"path":dir.path().join(file)})).unwrap();
+            assert!(saved.get("cache_not_saved").is_none(), "{file}: {saved}");
+            assert!(!saved.to_string().contains("Model cache not saved"), "{file}: {saved}");
+            let bytes = std::fs::read(dir.path().join(file)).unwrap();
+            let stored = DesignContainerReader::new(Cursor::new(bytes.as_slice())).unwrap().has_model_cache();
+            assert_eq!(stored, bodies == 1, "{file}: the model is stored when there is a body");
+        }
+    }
+
+    /// When every non-skipped feature has an error there are no bodies to cache: saving leaves the
+    /// cache out without a warning (#18815, #36718). One whose evaluation was cut short after the
+    /// error still warns, and gives that as the reason, not the error.
+    #[test]
+    fn saving_when_all_features_fail_has_no_cache_to_miss() {
         let path = std::env::temp_dir().join(format!("solidcraft-cache-all-error-{}.sc", std::process::id()));
         let mut s = Session::default();
         s.execute("solid.box", &json!({"length":20,"width":20,"height":20,"name":"Block"})).unwrap();
@@ -11332,11 +11362,19 @@ Shape { geometry Box { size 2 2 2 } }",
         s.execute("timeline.suppress", &json!({"feature":"Block","suppressed":true})).unwrap();
         assert!(s.model.state().bodies.is_empty() && s.model.results.iter().any(|r| r.error.is_some()));
         let saved = s.execute("file.save", &json!({"path":path})).unwrap();
-        let notice = saved["cache_not_saved"].as_str().expect("omitted cache must report the failing feature");
-        assert!(notice.contains("Round") && notice.contains("error"), "{notice}");
-        assert_eq!(saved["warnings"][0], notice);
+        assert!(saved.get("cache_not_saved").is_none(), "{saved}");
+        assert!(!saved.to_string().contains("Model cache not saved"), "{saved}");
         let bytes = std::fs::read(&path).unwrap();
-        assert!(!solidcraft_io::DesignContainerReader::new(std::io::Cursor::new(&bytes)).unwrap().has_model_cache());
+        let reader = DesignContainerReader::new(Cursor::new(bytes.as_slice())).unwrap();
+        assert!(!reader.has_model_cache());
+
+        // Later is skipped without being suppressed, as a rebuild cancelled after Round leaves it.
+        s.execute("solid.box", &json!({"length":20,"width":20,"height":20,"name":"Later"})).unwrap();
+        s.execute("timeline.suppress", &json!({"feature":"Later","suppressed":true})).unwrap();
+        assert!(missing_save_cache(&s, true, None, Some(&reader)).is_none());
+        s.doc_mut().features[2].suppressed = false;
+        let notice = missing_save_cache(&s, true, None, Some(&reader)).unwrap();
+        assert!(notice.contains("there are no evaluated bodies to cache") && !notice.contains("Round"), "{notice}");
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}.bak", path.display()));

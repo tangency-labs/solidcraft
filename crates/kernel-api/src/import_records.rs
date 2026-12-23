@@ -220,6 +220,16 @@ pub struct RecordBody {
     pub unchecked_faces: Vec<usize>,
 }
 
+impl RecordBody {
+    /// Whether its record is no solid: a sheet, or a body with an edge that bounds a face on one
+    /// side only. A solid that lost faces can still list a closed region beside its open shells.
+    /// The body made of it is then a surface body, with no volume. A copy
+    /// ([`RecordBody::copy_of`]) or a mesh has no record to ask.
+    pub fn is_open(&self) -> bool {
+        self.brep.as_ref().is_some_and(|b| self.sheet || b.material_regions().is_empty() || b.edges.iter().any(|e| e.uses.len() == 1))
+    }
+}
+
 /// A mesh body's triangles: vertex positions (millimetres, in the body's own coordinates) and
 /// triangles of zero-based vertex indices, in the file's winding.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
