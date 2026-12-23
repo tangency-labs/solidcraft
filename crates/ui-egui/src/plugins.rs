@@ -971,6 +971,11 @@ pub(crate) fn page_in_dir(app: &mut SolveApp, ui: &mut egui::Ui, dir: Option<&Pa
                     app.plugin_install.url_focus = true;
                 }
             }
+            let workshop = crate::ui_kit::icon_label_button(ui, tr!("workshop.open_site"), "library", true, false);
+            crate::scenario::publish_target("prefs:plugins:open_workshop", workshop.rect);
+            if workshop.clicked() {
+                crate::links::open(ui.ctx(), crate::workshop::SITE_URL);
+            }
         });
         if !crate::plugin_install::from_addresses() {
             let note = crate::ui_kit::text(ui, tr!("plugin_install.file_only"), crate::ui_kit::Text::Hint("plugins_file_only"));

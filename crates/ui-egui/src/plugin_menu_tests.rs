@@ -2879,7 +2879,7 @@ fn declared_ribbon_group_replaces_only_its_entries_and_lists_them_in_order() {
     let menu = ribbon_group_rows(&app, &buttons[0].id);
     let items: Vec<_> = menu.iter().filter(|i| !i.is_sep() && i.children.is_empty()).map(|i| (i.id.as_str(), i.label.as_str())).collect();
     assert_eq!(items, [("entry:0:1", "Bevel Gear"), ("entry:0:0", "Spur Gear")]);
-    assert_eq!(rows(&app).len(), 4, "the full Plugins menu still contains the plugin submenu");
+    assert_eq!(rows(&app).len(), 5, "the full Plugins menu still contains the plugin submenu");
     assert!(app.plugin_menu.dialogs.is_empty(), "listing a group runs and opens nothing");
     app.preferences.disabled_plugins.insert("gears".into());
     assert!(ribbon_buttons(&app).is_empty());
@@ -2893,10 +2893,10 @@ fn plugins_menu_nests_each_ribbon_group_in_the_plugins_submenu_and_keeps_ungroup
     let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
     app.plugin_menu.listed = vec![grouped_gears()];
     let menu = rows(&app);
-    assert_eq!(menu.len(), 4);
-    let plugin_rows = &menu[3].children;
-    assert_eq!(menu[3].label, "gears plugin");
-    assert_eq!(menu[3].id, "plugin:0");
+    assert_eq!(menu.len(), 5);
+    let plugin_rows = &menu[4].children;
+    assert_eq!(menu[4].label, "gears plugin");
+    assert_eq!(menu[4].id, "plugin:0");
     assert_eq!(plugin_rows.len(), 2, "one nested group, one flat entry");
     let group_rows = &plugin_rows[0].children;
     assert_eq!(plugin_rows[0].label, "Gears");
@@ -2921,7 +2921,7 @@ fn ribbon_group_separator_draws_a_line_between_its_neighbours_in_both_menus() {
     assert_eq!(ids(&ribbon_group_rows(&app, "plugin_group:gears:0")), ["entry:0:1", "-", "entry:0:0", "-", "entry:0:2"]);
     let menu = rows(&app);
     // every entry is in the group, so the plugin's submenu holds the one nested group
-    assert_eq!(ids(&menu[3].children[0].children), ["entry:0:1", "-", "entry:0:0", "-", "entry:0:2"]);
+    assert_eq!(ids(&menu[4].children[0].children), ["entry:0:1", "-", "entry:0:0", "-", "entry:0:2"]);
     assert_eq!(ribbon_buttons(&app).iter().map(|b| b.id.as_str()).collect::<Vec<_>>(), ["plugin_group:gears:0"], "a separator is not a button");
 }
 
@@ -2949,7 +2949,7 @@ fn plugins_menu_without_ribbon_groups_is_unchanged() {
     plugin.ribbon_groups.clear();
     app.plugin_menu.listed = vec![plugin];
     let menu = rows(&app);
-    let plugin_rows = &menu[3].children;
+    let plugin_rows = &menu[4].children;
     let labels: Vec<_> = plugin_rows.iter().map(|i| i.label.as_str()).collect();
     assert_eq!(labels, ["Spur Gear…", "Bevel Gear…", "inspect…"]);
 }
@@ -3055,7 +3055,7 @@ fn entries_only_a_docked_panel_runs_stay_out_of_the_plugins_group_and_menu() {
     let helpers = ["refresh", "quick", "settings-change", "pick", "row-edit"];
     app.plugin_menu.listed[0].entries.retain(|e| helpers.contains(&e.name.as_str()));
     assert!(ribbon_buttons(&app).is_empty());
-    assert_eq!(rows(&app).len(), 3, "a plugin with only panel helpers adds no empty submenu");
+    assert_eq!(rows(&app).len(), 4, "a plugin with only panel helpers adds no empty submenu");
 }
 
 #[test]
@@ -3155,16 +3155,17 @@ fn the_menu_lists_install_then_entries_with_a_submenu_for_several() {
         let i = &empty[0];
         i.id == INSTALL
     });
+    assert_eq!(empty[1].id, OPEN_WORKSHOP, "Open Workshop follows Install plugin…");
     assert!(
         {
-            let i = &empty[1];
+            let i = &empty[2];
             i.id == LAST_REPORT && !i.enabled
         },
         "no import yet: nothing to show again"
     );
-    assert!(&empty[2].is_sep());
+    assert!(&empty[3].is_sep());
     assert!({
-        let i = &empty[3];
+        let i = &empty[4];
         i.label == tr!(app, "ui.plugin_menu_empty") && !i.enabled
     });
     app.plugin_menu.listed = vec![
@@ -3172,15 +3173,15 @@ fn the_menu_lists_install_then_entries_with_a_submenu_for_several() {
         listed("tools", vec![entry("measure", "read", json!([])), entry("tidy", "edit", json!([{"kind":"ribbon","name":"x"}]))]),
     ];
     let listed_rows = rows(&app);
-    assert_eq!(listed_rows.len(), 5);
+    assert_eq!(listed_rows.len(), 6);
     assert!(
         {
-            let i = &listed_rows[3];
+            let i = &listed_rows[4];
             i.id == "entry:0:0" && i.label == "Spur Gear…"
         },
         "menu slot names the row"
     );
-    let menu_node = &listed_rows[4];
+    let menu_node = &listed_rows[5];
     assert!(!menu_node.children.is_empty(), "several entries: a submenu");
     let label = &menu_node.label;
     let sub = &menu_node.children;
@@ -3201,12 +3202,12 @@ fn importer_menu_rows_use_the_same_entry_icon_for_single_entries_and_submenus() 
     plugin.images.insert("format.svg".into(), "checked-format-icon".into());
     app.plugin_menu.listed = vec![plugin];
     assert!({
-        let item = &rows(&app)[3];
+        let item = &rows(&app)[4];
         item.icon == "checked-format-icon"
     });
     app.plugin_menu.listed[0].entries.push(importer("other"));
     let menu = rows(&app);
-    let menu_node = &menu[3];
+    let menu_node = &menu[4];
     assert!(!menu_node.children.is_empty(), "several importers have a submenu");
     let rows = &menu_node.children;
     assert!(rows.iter().all(|row| {
@@ -3215,7 +3216,7 @@ fn importer_menu_rows_use_the_same_entry_icon_for_single_entries_and_submenus() 
     }));
     app.plugin_menu.listed[0].images.clear();
     let menu = super::rows(&app);
-    let menu_node = &menu[3];
+    let menu_node = &menu[4];
     assert!(!menu_node.children.is_empty(), "several importers have a submenu");
     let rows = &menu_node.children;
     assert!(rows.iter().all(|row| {
@@ -3226,7 +3227,7 @@ fn importer_menu_rows_use_the_same_entry_icon_for_single_entries_and_submenus() 
     app.plugin_menu.listed[0].entries[0].input_schema = json!({"type":"object"});
     assert!(
         {
-            let item = &super::rows(&app)[3];
+            let item = &super::rows(&app)[4];
             item.icon.is_empty()
         },
         "no annotation keeps the old menu row"
@@ -3253,11 +3254,11 @@ fn each_plugin_command_has_its_own_menu_row_and_ribbon_button_and_a_disabled_plu
 
     let menu = rows(&app);
     assert!({
-        let i = &menu[3];
+        let i = &menu[4];
         i.id == "entry:0:0" && i.label == "gears plugin…"
     });
     assert!({
-        let menu_node = &menu[4];
+        let menu_node = &menu[5];
         let label = &menu_node.label;
         let rows = &menu_node.children;
         !menu_node.children.is_empty() && (label == "tools plugin" && rows.len() == 2)
@@ -3282,9 +3283,9 @@ fn each_plugin_command_has_its_own_menu_row_and_ribbon_button_and_a_disabled_plu
     let ids: Vec<String> = ribbon_buttons(&app).into_iter().map(|b| b.id).collect();
     assert_eq!(ids, ["plugin_entry:tools:measure", "plugin_entry:tools:tidy"], "off: no ribbon button");
     let menu = rows(&app);
-    assert_eq!(menu.len(), 4, "off: no menu row");
+    assert_eq!(menu.len(), 5, "off: no menu row");
     assert!({
-        let menu_node = &menu[3];
+        let menu_node = &menu[4];
         let label = &menu_node.label;
         !menu_node.children.is_empty() && (label == "tools plugin")
     });
@@ -3295,7 +3296,7 @@ fn each_plugin_command_has_its_own_menu_row_and_ribbon_button_and_a_disabled_plu
     app.preferences.disabled_plugins.insert("tools".into());
     assert!(ribbon_buttons(&app).is_empty());
     assert!({
-        let i = &rows(&app)[3];
+        let i = &rows(&app)[4];
         i.label == tr!(app, "ui.plugin_menu_all_off") && !i.enabled
     });
 }
@@ -6569,6 +6570,37 @@ fn every_plugin_dialog_message_has_text() {
     missing.sort_unstable();
     missing.dedup();
     assert!(missing.is_empty(), "no text for {missing:?}");
+}
+
+/// Plugins › Open Workshop sits right after Install plugin… and opens the Workshop site.
+#[test]
+fn open_workshop_follows_install_and_opens_the_site() {
+    crate::i18n::install();
+    let mut h = Harness::new();
+    let ids: Vec<_> = rows(&h.app).into_iter().map(|row| row.id).collect();
+    assert!(ids[0] == INSTALL && ids[1] == "open_workshop", "{ids:?}");
+    let ctx = egui::Context::default();
+    ctx.begin_pass(egui::RawInput::default());
+    choose_with(&mut h.app, &ctx, "open_workshop");
+    let mut out = ctx.end_pass();
+    out.textures_delta.clear();
+    let opened = out.platform_output.commands.iter().find_map(|c| match c {
+        egui::OutputCommand::OpenUrl(u) => Some(u.url.clone()),
+        _ => None,
+    });
+    assert_eq!(opened.as_deref(), Some("https://workshop.solidcraft.io"));
+    assert_eq!(solidcraft_ui_text::tr_by_id("workshop.open_site"), "Open Workshop");
+}
+
+/// The Model ribbon's plugin menu picks through `choose`, which has no window context, so it
+/// does not list Open Workshop (a row that would do nothing); the Plugins popup keeps it.
+#[test]
+fn the_ribbon_menu_leaves_out_open_workshop() {
+    crate::i18n::install();
+    let h = Harness::new();
+    assert!(rows(&h.app).iter().any(|row| row.id == "open_workshop"));
+    assert!(ribbon_pin_rows(&h.app).iter().any(|row| row.id == "open_workshop"));
+    assert!(ribbon_menu_rows(&h.app).iter().all(|row| row.id != "open_workshop"));
 }
 
 /// A plugin preview waits for its inputs to stand still on the clock the frames are drawn on, not

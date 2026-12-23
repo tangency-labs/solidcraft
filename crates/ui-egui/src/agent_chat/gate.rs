@@ -1371,7 +1371,7 @@ mod tests {
         for params in [json!({}), json!({"item": null})] {
             assert_eq!(request("ui.help", &params, 0), Verdict::Run { change: false }, "{params}");
         }
-        for item in ["about", "updates", "shortcuts", "report", "crashes", "docs", "messages", "install_cli", ""] {
+        for item in ["about", "updates", "shortcuts", "report", "crashes", "docs", "workshop", "messages", "install_cli", ""] {
             assert!(matches!(request("ui.help", &json!({"item": item}), 0), Verdict::Refuse(_)), "{item}");
         }
         for item in [json!(false), json!(0), json!([]), json!({})] {

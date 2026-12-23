@@ -2416,7 +2416,7 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
             let mut more_items = |group: usize| {
                 let original = crate::plugin_slots::original_group_index(group, builtin_groups, plugin_groups.len(), panels.exit);
                 if Some(original) == panels.plugin_group() {
-                    let mut items = crate::plugin_menu::ribbon_pin_rows(app);
+                    let mut items = crate::plugin_menu::ribbon_menu_rows(app);
                     fn namespace(items: &mut [ui_kit::Item]) {
                         for item in items {
                             if item.children.is_empty() && !item.is_sep() && !item.is_heading() {

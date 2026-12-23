@@ -103,7 +103,7 @@ pub fn available(app: &SolveApp, item: &str) -> bool {
     app.issue_report.draft.is_none() || !matches!(item, "about" | "shortcuts" | "messages" | "crashes" | "connect" | "updates")
 }
 
-/// Run a Help menu item: `docs`, `about`, `updates`, `version` (the release notes), `shortcuts`, `messages`, `report`, `crashes`,
+/// Run a Help menu item: `docs`, `workshop`, `about`, `updates`, `version` (the release notes), `shortcuts`, `messages`, `report`, `crashes`,
 /// `connect`, `install_cli` (macOS).
 pub fn run(app: &mut SolveApp, ctx: &egui::Context, item: &str) {
     app.help.menu = false;
@@ -112,6 +112,7 @@ pub fn run(app: &mut SolveApp, ctx: &egui::Context, item: &str) {
     }
     match item {
         "docs" => ctx.open_url(egui::OpenUrl::new_tab(DOCS_URL)),
+        "workshop" => crate::links::open(ctx, crate::workshop::SITE_URL),
         "about" => app.help.about = true,
         "version" => {
             ctx.open_url(egui::OpenUrl::new_tab(crate::update::release_notes_url(crate::update::current_version(), crate::update::release_build())))
@@ -285,6 +286,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context, anchor: egui::Pos2) {
         let mut items = Vec::new();
         for (id, label, icon) in [
             ("docs", "Documentation", "library"),
+            ("workshop", tr!("workshop.open_site"), "library"),
             ("about", "About SolidCraft", "help"),
             ("updates", tr!("update.check_for_updates"), "update"),
             ("shortcuts", "Keyboard Shortcuts", "list"),
@@ -458,5 +460,26 @@ mod tests {
         assert!(diagnostics(&app).ends_with("(1 feature, 1 body)"), "{}", diagnostics(&app));
         app.session.execute("solid.box", &serde_json::json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0]})).unwrap();
         assert!(diagnostics(&app).ends_with("(2 features, 2 bodies)"), "{}", diagnostics(&app));
+    }
+
+    #[test]
+    fn open_workshop_is_listed_and_opens_the_site() {
+        assert!(listed("workshop"));
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        let ctx = egui::Context::default();
+        ctx.begin_pass(egui::RawInput::default());
+        run(&mut app, &ctx, "workshop");
+        let mut out = ctx.end_pass();
+        out.textures_delta.clear();
+        let opened: Vec<_> = out
+            .platform_output
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                egui::OutputCommand::OpenUrl(u) => Some(u.url.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(opened, ["https://workshop.solidcraft.io"]);
     }
 }

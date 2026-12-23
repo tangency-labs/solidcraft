@@ -597,3 +597,167 @@ fn the_question_ignores_keys_for_its_first_second() {
     crate::ui_kit::set_dialog_mnemonics(false);
     assert!(h.app.workshop.asked_at.is_none());
 }
+
+mod links {
+    use std::sync::Mutex;
+
+    use super::super::register::{self, LinkRegistry, LinkState, Links};
+    use super::*;
+
+    const EXE: &str = r"C:\Tools\SolidCraft\solidcraft.exe";
+
+    /// A registry in memory: the user's handler, the machine's, and what was written.
+    #[derive(Clone, Default)]
+    struct FakeRegistry {
+        user: Arc<Mutex<Option<String>>>,
+        machine: Option<String>,
+        fail: bool,
+        writes: Arc<Mutex<Vec<PathBuf>>>,
+    }
+
+    impl LinkRegistry for FakeRegistry {
+        fn supported(&self) -> bool {
+            true
+        }
+        fn command(&self) -> Option<String> {
+            self.user.lock().unwrap().clone().or_else(|| self.machine.clone())
+        }
+        fn set(&mut self, exe: &Path) -> Result<(), String> {
+            if self.fail {
+                return Err("access denied".into());
+            }
+            self.writes.lock().unwrap().push(exe.to_owned());
+            *self.user.lock().unwrap() = Some(register::open_command(exe));
+            Ok(())
+        }
+    }
+
+    fn links(fake: &FakeRegistry) -> Links {
+        let mut links = Links::new(Box::new(fake.clone()), Some(PathBuf::from(EXE)));
+        links.refresh();
+        links
+    }
+
+    #[test]
+    fn the_handler_command_names_its_program_quoted_or_not() {
+        let p = |c| register::program(c);
+        assert_eq!(
+            p(r#""C:\Program Files\SolidCraft\solidcraft.exe" --open-url "%1""#),
+            Some(PathBuf::from(r"C:\Program Files\SolidCraft\solidcraft.exe"))
+        );
+        assert_eq!(p(r#"  "C:\a b\s.exe""#), Some(PathBuf::from(r"C:\a b\s.exe")));
+        assert_eq!(p(r#"C:\Tools\solidcraft.exe --open-url "%1""#), Some(PathBuf::from(r"C:\Tools\solidcraft.exe")));
+        assert_eq!(register::open_command(Path::new(r"\\?\UNC\srv\share\s.exe")), r#""\\srv\share\s.exe" --open-url "%1""#);
+        for junk in ["", "   ", r#""unterminated"#, r#""" --open-url"#, r#"C:\x.exe" --open-url"#] {
+            assert_eq!(p(junk), None, "{junk:?}");
+        }
+    }
+
+    #[test]
+    fn links_go_here_elsewhere_or_nowhere() {
+        let exe = Path::new(EXE);
+        let here = register::open_command(exe);
+        assert_eq!(register::classify(Some(&here), exe), LinkState::Here);
+        // Case, slash kind and the long-path prefix do not make another program.
+        assert_eq!(register::classify(Some(r#""c:/tools/solidcraft/SOLIDCRAFT.EXE" --open-url "%1""#), exe), LinkState::Here);
+        assert_eq!(register::classify(Some(&register::open_command(Path::new(r"\\?\C:\Tools\SolidCraft\solidcraft.exe"))), exe), LinkState::Here);
+        let other = r#""C:\Program Files\SolidCraft\solidcraft.exe" --open-url "%1""#;
+        assert_eq!(register::classify(Some(other), exe), LinkState::Elsewhere(PathBuf::from(r"C:\Program Files\SolidCraft\solidcraft.exe")));
+        for none in [None, Some(""), Some("junk\"")] {
+            assert_eq!(register::classify(none, exe), LinkState::Nothing, "{none:?}");
+        }
+    }
+
+    /// The values written are the MSI's (`assets/platforms/windows/solidcraft-registry.wxi`).
+    #[test]
+    fn the_values_written_are_the_installers() {
+        let wxi = include_str!("../../../../assets/platforms/windows/solidcraft-registry.wxi");
+        let exe = Path::new(EXE);
+        for (sub, name, value) in register::values(exe) {
+            let key = if sub.is_empty() { r"Software\Classes\solidcraft".to_owned() } else { format!(r"Software\Classes\solidcraft\{sub}") };
+            let value = value.replace(EXE, "[#SolidcraftExe]").replace('"', "&quot;");
+            let name = if name.is_empty() { String::new() } else { format!(r#" Name="{name}""#) };
+            let line = format!(r#"Key="{key}"{name} Value="{value}""#);
+            assert!(wxi.contains(&line), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_users_handler_wins_over_the_machines() {
+        let fake =
+            FakeRegistry { machine: Some(register::open_command(Path::new(r"C:\Program Files\SolidCraft\solidcraft.exe"))), ..Default::default() };
+        let mut l = links(&fake);
+        assert_eq!(l.state(), Some(&LinkState::Elsewhere(PathBuf::from(r"C:\Program Files\SolidCraft\solidcraft.exe"))));
+        *fake.user.lock().unwrap() = Some(register::open_command(Path::new(EXE)));
+        l.refresh();
+        assert_eq!(l.state(), Some(&LinkState::Here));
+    }
+
+    #[test]
+    fn with_no_handler_the_button_writes_at_once_and_reads_again() {
+        let fake = FakeRegistry::default();
+        let mut l = links(&fake);
+        assert_eq!(l.state(), Some(&LinkState::Nothing));
+        l.press();
+        assert!(!l.asking());
+        assert_eq!(*fake.writes.lock().unwrap(), [PathBuf::from(EXE)]);
+        assert_eq!(l.state(), Some(&LinkState::Here));
+        assert_eq!(l.error(), None);
+    }
+
+    #[test]
+    fn taking_the_links_from_another_program_asks_first() {
+        let machine = register::open_command(Path::new(r"C:\Program Files\SolidCraft\solidcraft.exe"));
+        let fake = FakeRegistry { machine: Some(machine), ..Default::default() };
+        let mut l = links(&fake);
+        l.press();
+        assert!(l.asking() && fake.writes.lock().unwrap().is_empty(), "the first press only asks");
+        l.cancel();
+        assert!(!l.asking() && fake.writes.lock().unwrap().is_empty());
+        l.press();
+        l.write();
+        assert_eq!(*fake.writes.lock().unwrap(), [PathBuf::from(EXE)]);
+        assert_eq!(l.state(), Some(&LinkState::Here));
+        assert!(!l.asking());
+    }
+
+    #[test]
+    fn a_failed_write_says_why_and_leaves_the_state() {
+        let fake = FakeRegistry { fail: true, ..Default::default() };
+        let mut l = links(&fake);
+        l.press();
+        assert_eq!(l.error(), Some("access denied"));
+        assert_eq!(l.state(), Some(&LinkState::Nothing));
+    }
+
+    #[test]
+    fn the_section_reads_the_registry_when_it_draws_and_not_every_frame() {
+        crate::i18n::install();
+        let fake = FakeRegistry::default();
+        let mut h = crate::scenario::Harness::new();
+        h.app.workshop.links = Links::new(Box::new(fake.clone()), Some(PathBuf::from(EXE)));
+        let ctx = egui::Context::default();
+        let draw = |h: &mut crate::scenario::Harness| {
+            ctx.run_ui(egui::RawInput::default(), |ui| crate::ui_kit::scope(ui, |ui| register::prefs_section(&mut h.app, ui)))
+                .drop_without_applying_deltas();
+        };
+        draw(&mut h);
+        assert_eq!(h.app.workshop.links.state(), Some(&LinkState::Nothing));
+        // Another program takes the links; the next frame of the same open page does not look.
+        *fake.user.lock().unwrap() = Some(register::open_command(Path::new(EXE)));
+        draw(&mut h);
+        assert_eq!(h.app.workshop.links.state(), Some(&LinkState::Nothing));
+    }
+
+    #[test]
+    fn an_unsupported_platform_draws_the_package_note() {
+        crate::i18n::install();
+        let mut h = crate::scenario::Harness::new();
+        h.app.workshop.links = Links::new(Box::new(register::NoRegistry), None);
+        let ctx = crate::fonts::test_context();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| crate::ui_kit::scope(ui, |ui| register::prefs_section(&mut h.app, ui)));
+        let text = crate::test_support::text_shapes(&output).map(|shape| shape.galley.text().to_owned()).collect::<Vec<_>>().join("\n");
+        output.textures_delta.clear();
+        assert!(text.contains(solidcraft_ui_text::tr_by_id("workshop.links_package")), "{text}");
+    }
+}

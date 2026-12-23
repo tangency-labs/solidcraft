@@ -1,0 +1,74 @@
+{
+  "en": {
+    "ui.yes": "Yes",
+    "workshop.links_ask": "Links now open {path}. Open them in this SolidCraft instead?",
+    "workshop.links_button": "Open Workshop links here",
+    "workshop.links_elsewhere": "Workshop links open another SolidCraft: {path}",
+    "workshop.links_here": "Workshop links open this SolidCraft.",
+    "workshop.links_no_program": "SolidCraft could not find its own program path.",
+    "workshop.links_nothing": "Workshop links aren't set up on this computer.",
+    "workshop.links_package": "The installed package sets up Workshop links on this platform.",
+    "workshop.links_title": "Workshop links",
+    "workshop.open_site": "Open Workshop"
+  },
+  "ar": {
+    "ui.yes": "نعم",
+    "workshop.links_ask": "تُفتح الروابط الآن في {path}. هل تريد فتحها في هذا SolidCraft بدلاً من ذلك؟",
+    "workshop.links_button": "فتح روابط الورشة هنا",
+    "workshop.links_elsewhere": "تفتح روابط الورشة نسخة SolidCraft أخرى: {path}",
+    "workshop.links_here": "تفتح روابط الورشة هذا SolidCraft.",
+    "workshop.links_no_program": "تعذّر على SolidCraft العثور على مسار برنامجه.",
+    "workshop.links_nothing": "روابط الورشة غير مُعدّة على هذا الحاسوب.",
+    "workshop.links_package": "تتولى الحزمة المثبّتة إعداد روابط الورشة على هذه المنصة.",
+    "workshop.links_title": "روابط الورشة",
+    "workshop.open_site": "فتح الورشة"
+  },
+  "he": {
+    "ui.yes": "כן",
+    "workshop.links_ask": "הקישורים נפתחים כעת ב-{path}. לפתוח אותם ב-SolidCraft הזה במקום?",
+    "workshop.links_button": "פתיחת קישורי הסדנה כאן",
+    "workshop.links_elsewhere": "קישורי הסדנה נפתחים ב-SolidCraft אחר: {path}",
+    "workshop.links_here": "קישורי הסדנה נפתחים ב-SolidCraft הזה.",
+    "workshop.links_no_program": "SolidCraft לא מצא את נתיב התוכנה שלו.",
+    "workshop.links_nothing": "קישורי הסדנה לא הוגדרו במחשב הזה.",
+    "workshop.links_package": "החבילה המותקנת מגדירה את קישורי הסדנה בפלטפורמה הזו.",
+    "workshop.links_title": "קישורי הסדנה",
+    "workshop.open_site": "פתיחת הסדנה"
+  },
+  "ja": {
+    "ui.yes": "はい",
+    "workshop.links_ask": "現在、リンクは {path} で開きます。代わりにこの SolidCraft で開きますか?",
+    "workshop.links_button": "Workshop リンクをここで開く",
+    "workshop.links_elsewhere": "Workshop リンクは別の SolidCraft で開きます: {path}",
+    "workshop.links_here": "Workshop リンクはこの SolidCraft で開きます。",
+    "workshop.links_no_program": "SolidCraft は自身のプログラムのパスを見つけられませんでした。",
+    "workshop.links_nothing": "このコンピューターには Workshop リンクが設定されていません。",
+    "workshop.links_package": "このプラットフォームでは、インストールされたパッケージが Workshop リンクを設定します。",
+    "workshop.links_title": "Workshop リンク",
+    "workshop.open_site": "Workshop を開く"
+  },
+  "vi": {
+    "ui.yes": "Có",
+    "workshop.links_ask": "Hiện các liên kết mở {path}. Mở chúng trong SolidCraft này thay thế?",
+    "workshop.links_button": "Mở liên kết Workshop tại đây",
+    "workshop.links_elsewhere": "Liên kết Workshop mở một SolidCraft khác: {path}",
+    "workshop.links_here": "Liên kết Workshop mở SolidCraft này.",
+    "workshop.links_no_program": "SolidCraft không tìm thấy đường dẫn chương trình của chính nó.",
+    "workshop.links_nothing": "Liên kết Workshop chưa được thiết lập trên máy tính này.",
+    "workshop.links_package": "Gói đã cài đặt thiết lập liên kết Workshop trên nền tảng này.",
+    "workshop.links_title": "Liên kết Workshop",
+    "workshop.open_site": "Mở Workshop"
+  },
+  "zh": {
+    "ui.yes": "是",
+    "workshop.links_ask": "链接目前会打开 {path}。要改为在此 SolidCraft 中打开吗?",
+    "workshop.links_button": "在此处打开 Workshop 链接",
+    "workshop.links_elsewhere": "Workshop 链接会在另一个 SolidCraft 中打开:{path}",
+    "workshop.links_here": "Workshop 链接会在此 SolidCraft 中打开。",
+    "workshop.links_no_program": "SolidCraft 找不到自身的程序路径。",
+    "workshop.links_nothing": "此计算机上未设置 Workshop 链接。",
+    "workshop.links_package": "在此平台上,已安装的软件包会设置 Workshop 链接。",
+    "workshop.links_title": "Workshop 链接",
+    "workshop.open_site": "打开 Workshop"
+  }
+}

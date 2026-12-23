@@ -59,6 +59,15 @@ unpacks from that handle, and a model or plugin is handed on only while the file
 checked (same size, time and inode). A `block` revocation matches the version as semver reads it
 (`v1.2.0` and `1.2.0+build` are `1.2.0`).
 
-The portable Windows zip and the plain `.exe` register nothing; links need the MSI. From a
-terminal, `solidcraft --open-url 'solidcraft://workshop/plugin/maker/gears'` does the same as
-clicking the button.
+The portable Windows zip and the plain `.exe` register nothing by themselves: Preferences ›
+General › Workshop links shows where links go now (this SolidCraft, another one with its path, or
+nowhere) and **Open Workshop links here** writes the MSI's values under
+`HKCU\Software\Classes\solidcraft` for the running program (per user, never `HKLM`). While links
+go to another program it asks before taking them over. Help › Open Workshop and Plugins › Open
+Workshop open <https://workshop.solidcraft.io> in the browser. From a terminal,
+`solidcraft --open-url 'solidcraft://workshop/plugin/maker/gears'` does the same as clicking the
+button.
+
+To undo it, delete `HKCU\Software\Classes\solidcraft`; links then go to the machine-wide
+registration again, if there is one. A per-user MSI install owns that same key, so its repair or
+uninstall can replace or remove what the button wrote.

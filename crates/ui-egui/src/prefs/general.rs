@@ -228,6 +228,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 .backing_on_hover_text(tr!(app, "prefs.show_discord_button_help"));
             crate::scenario::publish_target("prefs:show_discord_button", discord.rect);
         });
+        crate::workshop::register::prefs_section(app, ui);
         // The Mac App Store updates the store build itself: no Updates section there.
         if !crate::update::STORE_BUILD {
             ui_kit::settings_section(ui, "updates", tr!(app, "prefs.updates"), |ui| {
