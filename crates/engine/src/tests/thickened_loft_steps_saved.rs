@@ -1,5 +1,6 @@
 //! Steps on thickened lofts that 0.69.0 builds: a round on a rim, and Offset Surface on one face
-//! of a loft that was split along its sides, in designs saved by 0.69.0 (#36577).
+//! of a loft that was split along its sides, in designs saved by 0.69.0 (#36577). And a thicken of
+//! stitched sheets that 0.70.0 built short of a wall (#37023).
 
 use super::*;
 
@@ -53,4 +54,25 @@ fn a_round_on_a_thickened_lofts_rim_saved_by_0_69_0_rebuilds() {
 fn an_offset_of_a_split_thickened_lofts_face_saved_by_0_69_0_rebuilds() {
     let change = ("lift", "1 mm", 12078.467029799018);
     rebuilds("thickened-loft-offset-surface-0.69.0.sc", "Body3", "area_mm2", 1, 11944.781999369694, change);
+}
+
+/// Three 40 × 20 sheets on one edge, 120° apart, stitched and thickened by 1 half each way. 0.70.0
+/// saved two walls of the three, 2 · 40·1·20 = 1600. The three walls are 2400 less what each pair
+/// shares at the edge, an area of (1/2)²/√3 over the height 20: 2400 − 5√3. Opened, the body is
+/// shown as saved, the rebuild says it came out differently and keeps it, and Undo shows all
+/// three walls.
+#[test]
+fn a_thicken_of_three_sheets_saved_by_0_70_0_opens_as_saved_and_undo_shows_every_wall() {
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let mut opened = open("thicken-three-sheets-0.70.0.sc");
+    let saved = volume(&mut opened);
+    assert!(rel(saved, 1600.0) < 1e-9, "{saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo"), "{said}");
+    let kept = volume(&mut opened);
+    assert!(rel(kept, 1600.0) < 1e-9, "{kept}");
+    run(&mut opened, "edit.undo", json!({}));
+    let now = volume(&mut opened);
+    assert!(rel(now, 2400.0 - 5.0 * 3f64.sqrt()) < 1e-9, "{now}");
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
 }
