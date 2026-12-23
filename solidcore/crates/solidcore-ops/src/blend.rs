@@ -107,8 +107,10 @@ use solidcore::topology::Snapshot;
 use solidcore::topology::{edge, vertex, EdgeId, FaceId, VertexId};
 use solidcore::{Brep, EntityRef, Kernel, SolidError, Vec3};
 
-use crate::body::{finish, finish_under, Body, Contract, Expect, FinishJudge, Proof};
-use crate::error::status;
+use crate::body::{
+    finish, finish_under, judged_between_calls, Body, Contract, Expect, FinishJudge, Proof,
+};
+use crate::error::{reads_alike, status};
 use crate::session::{answer, measure_body, read_body, with_body};
 use crate::tangent::Chain;
 use crate::{Error, FitKind, Result, RoomReason, Unblendable};
@@ -3637,7 +3639,26 @@ fn blend_impl_tried(
     let under_the_bound = below
         .filter(|_| kind == Blend::Round && fit == FitKind::Radius)
         .and_then(|bound| candidate_under(bound, asked, estimate));
-    for size in under_the_bound.into_iter().chain([estimate]) {
+    // (#31451) and, once the caller's own check has refused one of those builds, the search's
+    // grid point next under the estimate: that check can refuse a knife-edge just under the
+    // bound (a corner piece thinner than about 1e-4) where the next grid size passes it. Three
+    // blends more for a refusal at most, never a search.
+    // A size that reads as the size asked to six decimals, which is how an application words it
+    // ("5" for 4.9999999), would offer the size just refused: it is not named, and where neither
+    // is any other the grid point next under the size asked is built instead.
+    let is_smaller = |size: &f64| *size < asked && !reads_alike(*size, asked);
+    let mut sizes_tried: Vec<f64> = under_the_bound
+        .into_iter()
+        .chain([estimate])
+        .filter(is_smaller)
+        .collect();
+    if sizes_tried.is_empty() {
+        sizes_tried.extend(candidate_under(asked, asked, 0.0).filter(is_smaller));
+    }
+    let mut kept_refused = false;
+    let mut next = 0;
+    while let Some(&size) = sizes_tried.get(next) {
+        next += 1;
         // on a copy: a blend that builds changes the body it is given
         let copied = match order {
             Some(o) => body.copy_with_order(o).map(|(c, m)| (c, Some(m))),
@@ -3653,7 +3674,29 @@ fn blend_impl_tried(
         let verified = build(&copy, mapped.as_ref(), &each);
         tried.end(&verified);
         match verified {
-            Ok(_) => return Err(too_large(size, true)),
+            // A size named is one the caller keeps: where it judges a result as it keeps it
+            // (`BlendOptions::judge`), its verdict on this build decides too. The blend itself
+            // takes a judge's pass and leaves a fail to the level-2 check, so a size whose
+            // build the caller's own check refuses would otherwise be named (#31451: 4.999943
+            // offered, then refused by the application's check). It is asked apart from this
+            // thread, as the blend asks it: its own calls would take the refusal's code.
+            Ok(_) => {
+                let kept_fails = match options.judge {
+                    Some(judge) => judged_between_calls(copy, judge)? == Some(false),
+                    None => false,
+                };
+                if !kept_fails {
+                    return Err(too_large(size, true));
+                }
+                if !kept_refused {
+                    kept_refused = true;
+                    if let Some(under) =
+                        candidate_under(estimate, asked, 0.0).filter(|c| !sizes_tried.contains(c))
+                    {
+                        sizes_tried.push(under);
+                    }
+                }
+            }
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
             // not built at this size: the next, or no size
             Err(_) => {}
@@ -8189,6 +8232,14 @@ fn blend_running_out(
     let Some((plans, expect)) = planned else {
         return Ok(None);
     };
+    // a chamfer that keeps the far edge leaves all that stands on its faces standing, and never
+    // a piece loose: what stood on the floor of a pocket in the strip it takes off, say
+    let whole = if kind == RunOutKind::Chamfer && matches!(which, RunOutPlan::PastNarrowSide { .. })
+    {
+        Some(snapshot.solid_count()?)
+    } else {
+        None
+    };
     let mut built = None;
     // The next run is last. A fill that would weld a loose solid is put
     // back once, stopped short of it where it reaches that solid's edge.
@@ -8274,11 +8325,13 @@ fn blend_running_out(
             blended = next;
         }
         // The part as cut is kept unless it came apart and what came loose can be left
-        // standing. A failure here leaves it so too, except a stop.
+        // standing. A failure here leaves it so too, except a stop, or where all that stands
+        // has to stay.
         if !p.concave && !p.cut_together {
-            match leaving_what_stands(out, &blended, &pieces, p) {
+            match leaving_what_stands(out, &blended, &pieces, p, whole.is_some()) {
                 Ok(Some(standing)) => blended = standing,
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                Err(_) if whole.is_some() => return Ok(None),
                 Ok(None) | Err(_) => {}
             }
         }
@@ -8309,6 +8362,11 @@ fn blend_running_out(
     let Some(out) = built else {
         return Ok(None);
     };
+    if let Some(whole) = whole {
+        if out.solid_count()? > whole {
+            return Ok(None);
+        }
+    }
     // Check the made faces (what the booleans left of the prisms' marked faces, however a
     // face was cut or covered), then read their indices again off the finished body.
     let made: Vec<usize> = with_body("blend_running_out", &out, |k, b| {
@@ -8584,7 +8642,9 @@ fn blend_pieces(within: &Body, p: &solidcore::blend::run_out::RunOut) -> Result<
 /// a pin's sides run on down to the blend's face, as where the executives' blend meets a pin on
 /// its face, and nothing past the face's own plane is cut. A piece nothing can hold (a peg on a
 /// side wall the blend takes whole) comes loose all the same. `None` where `cut` did not come
-/// apart, nothing stands in the band, or no fewer pieces come loose than in `cut`.
+/// apart, nothing stands in the band, or no fewer pieces come loose than in `cut`; with
+/// `keep_all`, only where nothing stands there (a bridge's foot is left standing too, though the
+/// bridge's other foot holds it).
 ///
 /// # Errors
 /// The kernel's errors from the counts, the prisms, the booleans and the classification.
@@ -8593,11 +8653,12 @@ fn leaving_what_stands(
     cut: &Body,
     pieces: &[Body],
     p: &solidcore::blend::run_out::RunOut,
+    keep_all: bool,
 ) -> Result<Option<Body>> {
     use solidcore::prism::profile::{Loop2, Region2, Seg2};
     use solidcore::Point2 as P;
     let loose = cut.solid_count()?;
-    if loose <= out.solid_count()? {
+    if !keep_all && loose <= out.solid_count()? {
         return Ok(None);
     }
     let mut kept = Vec::new();
@@ -8662,7 +8723,7 @@ fn leaving_what_stands(
         result = less;
     }
     // a piece nothing can hold still comes loose; what can stand stands beside it
-    Ok((result.solid_count()? < loose).then_some(result))
+    Ok((keep_all || result.solid_count()? < loose).then_some(result))
 }
 
 /// The air behind the fill, before selecting its connected pieces.
