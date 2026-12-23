@@ -1700,7 +1700,8 @@ impl Assembly<'_> {
     /// rest so: read as the patch turned over, the solid came in with both faces on the patch
     /// and no volume. Turning such a face over is still right where the file has its loop the
     /// wrong way round, so a face is completed only where a face it shares an edge with lies on
-    /// a torus facing the same way, or settles the loop's way round
+    /// a torus facing the same way, or settles the loop's way round, and runs the edges they
+    /// share against it, while no face beside it runs one the same way
     /// ([`Self::patch_beside`]): then the patch is that face's, and this one is the rest. That
     /// torus may be another: two rings joined into one body are each the torus less the disc of
     /// it inside the other (#20550). The face gets the torus's two seams (a circle round the axis and one round the
@@ -2085,10 +2086,20 @@ impl Assembly<'_> {
     /// or it settles the loops' way round: a ring or ball cut flat is the flat and the rest of the
     /// torus or sphere round it (#25090), and one with a blind hole is the hole's wall, its floor
     /// and the rest (#34324). On a plane, a cylinder or a cone a face's loops tell on their own
-    /// whether they run the right way round ([`Self::runs_right`]); where they do, and in the shell
-    /// the face runs every edge it shares with face `fi` against face `fi` (as two faces of a closed
-    /// shell run an edge they share), face `fi`'s loops are the right way round too. `sides` is each
-    /// face's side in its shell (the natural normal or not), where it differs from the face's own.
+    /// whether they run the right way round ([`Self::runs_right`]); where they do, face `fi`'s
+    /// loops are the right way round too. That face runs, in the shell, every edge it shares with
+    /// face `fi` against face `fi`, as two faces of a closed shell run an edge they share. No face
+    /// beside face `fi` may run an edge they share the same way as face `fi`: the two then
+    /// disagree about which side of the edge each lies on, so one of them has its loop the wrong
+    /// way round, and nothing is settled. A tube bent through two torus faces, one of whose loops
+    /// was the wrong way round, came in with that face as the rest of its torus (#34575). A face
+    /// on a surface `same` takes confirms only where none of its kind next to face `fi` disagrees
+    /// with a face beside it either ([`Self::kin_agree`]): with three bends or more, all of them
+    /// the wrong way round, the middle one has only bends beside it, and each confirms the next.
+    /// Only the faces of the solid's shells count: a void the reader leaves out
+    /// ([`Self::drop_flat_voids`]) keeps its faces in the assembly, and they settle nothing.
+    /// `sides` is each face's side in its shell (the natural normal or not), where it differs from
+    /// the face's own.
     fn patch_beside(
         &self,
         fi: usize,
@@ -2102,13 +2113,7 @@ impl Assembly<'_> {
         let mut beside: Vec<usize> = Vec::new();
         for &(e, _) in loops.iter().flatten() {
             for &(gi, _) in users.get(&e).into_iter().flatten() {
-                let Some(g) = self.faces.get(gi).filter(|_| gi != fi) else { continue };
-                if g.forward == forward && same(&g.surface) {
-                    return true;
-                }
-                let tells =
-                    matches!(g.surface, BSurface::Plane { .. } | BSurface::PlaneThrough { .. } | BSurface::Cylinder { .. } | BSurface::Cone { .. });
-                if tells && !beside.contains(&gi) {
+                if gi != fi && sides.contains_key(&gi) && !beside.contains(&gi) {
                     beside.push(gi);
                 }
             }
@@ -2117,8 +2122,10 @@ impl Assembly<'_> {
         // takes the face's other side.
         let side = |f: usize| sides.get(&f).copied().or_else(|| self.faces.get(f).map(|g| g.forward));
         let Some(own) = side(fi) else { return false };
-        for gi in beside {
-            let (Some(g), Some(theirs)) = (self.faces.get(gi), side(gi)) else { continue };
+        // Whether face `gi` runs every edge it shares with face `fi` against face `fi`, in the
+        // shell; `None` where they share no use.
+        let against = |gi: usize| -> Option<bool> {
+            let (g, theirs) = (self.faces.get(gi)?, side(gi)?);
             let shared: Vec<bool> = g
                 .loops
                 .iter()
@@ -2129,11 +2136,68 @@ impl Assembly<'_> {
                 .flatten()
                 .flat_map(|&(ge, gway)| loops.iter().flatten().filter(move |u| u.0 == ge).map(move |&(_, way)| (way == own) != (gway == theirs)))
                 .collect();
-            if !shared.is_empty() && shared.iter().all(|against| *against) && self.runs_right(gi, &rim) == Some(true) {
-                return true;
+            (!shared.is_empty()).then(|| shared.iter().all(|against| *against))
+        };
+        let runs: Vec<(usize, Option<bool>)> = beside.into_iter().map(|gi| (gi, against(gi))).collect();
+        if runs.iter().any(|(_, r)| *r == Some(false)) {
+            return false;
+        }
+        let kin = |g: &super::FaceB| g.forward == forward && same(&g.surface);
+        // Asked once, where a face of face `fi`'s kind would confirm it.
+        let mut agree: Option<bool> = None;
+        runs.into_iter().any(|(gi, r)| {
+            r == Some(true)
+                && self.faces.get(gi).is_some_and(|g| {
+                    (kin(g) && *agree.get_or_insert_with(|| self.kin_agree(fi, users, sides, &kin)))
+                        || (matches!(
+                            g.surface,
+                            BSurface::Plane { .. } | BSurface::PlaneThrough { .. } | BSurface::Cylinder { .. } | BSurface::Cone { .. }
+                        ) && self.runs_right(gi, &rim) == Some(true))
+                })
+        })
+    }
+
+    /// Whether the faces `kin` takes that are reached from face `fi` face by face across the edges
+    /// they share, face `fi` among them, all agree with every face beside them in the shell: no
+    /// face there runs an edge it shares with one of them the same way as that one (`users` the
+    /// faces each edge bounds, `sides` each face's side in its shell where it differs from the
+    /// face's own). Faces of one kind confirm each other's loops ([`Self::patch_beside`]); where
+    /// they all have them the wrong way round, so do they, and only where the run of them meets
+    /// another kind does it show (#34575: a rod bent through three torus faces, all of them the
+    /// wrong way round, beside its flat ends). Then none of them confirms another. Two rings
+    /// joined into one body (#20550) have no such face, and confirm each other.
+    fn kin_agree(
+        &self,
+        fi: usize,
+        users: &HashMap<u32, Vec<(usize, bool)>>,
+        sides: &HashMap<usize, bool>,
+        kin: &impl Fn(&super::FaceB) -> bool,
+    ) -> bool {
+        let side = |f: usize| sides.get(&f).copied().or_else(|| self.faces.get(f).map(|g| g.forward));
+        let (mut seen, mut next) = (HashSet::from([fi]), vec![fi]);
+        while let Some(k) = next.pop() {
+            let (Some(face), Some(own)) = (self.faces.get(k), side(k)) else { return false };
+            let uses = face.loops.iter().filter_map(|l| match l {
+                Bound::Edges(es) => Some(es),
+                Bound::Vertex(_) => None,
+            });
+            for &(e, way) in uses.flatten() {
+                for &(gi, gway) in users.get(&e).into_iter().flatten() {
+                    if gi == k || !sides.contains_key(&gi) {
+                        continue;
+                    }
+                    let Some(theirs) = side(gi) else { return false };
+                    // Two faces of a closed shell run an edge they share against each other.
+                    if (way == own) == (gway == theirs) {
+                        return false;
+                    }
+                    if self.faces.get(gi).is_some_and(kin) && seen.insert(gi) {
+                        next.push(gi);
+                    }
+                }
             }
         }
-        false
+        true
     }
 
     /// Face `gi`, on a plane, has its loops the right way round: the loop that certainly encloses
@@ -2335,7 +2399,8 @@ impl Assembly<'_> {
     /// One loop bounds the sphere's two sides alike, and one written the wrong way round says the
     /// wrong side. As on a torus, the face is completed only where a face it shares an edge with
     /// lies on the same sphere facing the same way, or settles the loop's way round (a ball cut
-    /// flat, or with a blind hole, [`Self::patch_beside`]). Of several loops each bounds the side
+    /// flat, or with a blind hole, [`Self::patch_beside`]), and the faces beside it run the edges
+    /// they share as on a torus. Of several loops each bounds the side
     /// the others are on, since the face reaches them all (#34324): where that is the side it
     /// says, for every one ([`Self::beyond`]), the face is the sphere less their patches, whatever
     /// lies beside it. A loop in another's patch is left as read: a zone between two rims, the
