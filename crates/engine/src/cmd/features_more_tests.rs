@@ -2000,7 +2000,7 @@ fn emboss_on_a_tangent_ring_refused_by_the_round_under_the_text_says_why() {
             .execute("solid.emboss", &json!({"sketch": "Back", "depth": "0.2 mm", "targets": ["b"], "face": face, "name": "E"}))
             .unwrap_err()
             .to_string();
-        assert!(e.contains("crosses a cylinder seam or endcap boundary"), "{face:?}: {e}");
+        assert!(e.contains("runs past an end face of the cylindrical wall"), "{face:?}: {e}");
         assert_eq!(e.contains("not on the picked face"), picked_elsewhere, "{face:?}: {e}");
         // An error of another kind, here a parameter's, is kept as it is.
         let e = s
@@ -2018,7 +2018,7 @@ fn a_deboss_reaching_the_edge_of_a_cylinder_wall_cuts_its_notch() {
     // #32011: a sunk profile that runs onto or past the wall face's ends, or a partial wall's
     // side, is cut from the body as its wrapped cavity, as a deboss on a planar face is: 6 mm round
     // the wall of radius 20 is 0.3 rad, so 1 mm deep the notch is 0.5 * 0.3 * (20² - 19²) per mm
-    // of height. Raised, the same profile is still refused.
+    // of height. Raised, a profile past the end is still refused.
     let notch = |height: f64| 0.5 * 0.3 * (400.0 - 361.0) * height;
     // A whole cylinder, the profile from its bottom end (or past it) up to 7 mm.
     for bottom in [0.0, -2.0] {
@@ -2028,8 +2028,10 @@ fn a_deboss_reaching_the_edge_of_a_cylinder_wall_cuts_its_notch() {
         run(&mut s, "sketch.line", json!({"points": [[-3, bottom - 5.0], [3, bottom - 5.0], [3, 2], [-3, 2]], "closed": true}));
         run(&mut s, "sketch.finish", json!({}));
         let before = volume(&mut s);
-        let raised = s.execute("solid.emboss", &json!({"sketch": "S", "depth": 1, "face": [20, 0, 5]})).unwrap_err().to_string();
-        assert!(raised.contains("seam or endcap"), "{raised}");
+        if bottom < 0.0 {
+            let raised = s.execute("solid.emboss", &json!({"sketch": "S", "depth": 1, "face": [20, 0, 5]})).unwrap_err().to_string();
+            assert!(raised.contains("past an end face"), "{raised}");
+        }
         run(&mut s, "solid.emboss", json!({"sketch": "S", "depth": 1, "mode": "deboss", "face": [20, 0, 5]}));
         assert!((before - volume(&mut s) - notch(7.0)).abs() < 1e-6, "bottom {bottom}: {} vs {}", before - volume(&mut s), notch(7.0));
         assert!(s.world_state().unwrap().bodies.iter().all(|b| b.body.validity().is_empty()));
@@ -2567,7 +2569,7 @@ fn cylinder_deboss_is_connected_a_circle_wraps_and_a_profile_past_the_wall_fails
     let v = exact_cylinder_volume(&bad);
     let error =
         bad.execute("solid.emboss", &json!({"sketch":"Tall Badge","face":[0,10,7.5],"depth":1,"targets":["Sleeve"]})).unwrap_err().to_string();
-    assert!(error.contains("endcap"), "{error}");
+    assert!(error.contains("past an end face"), "{error}");
     assert_eq!(bad.doc.to_json(), saved);
     assert_eq!(exact_cylinder_volume(&bad), v);
 }
@@ -2726,7 +2728,7 @@ fn emboss_past_the_side_edge_of_a_partial_cylinder_wall_says_so() {
         let e = s.execute("solid.emboss", &emboss).unwrap_err().to_string();
         let wide = format!("it is {:.2} mm wide round the wall, and the wall 11.03 mm", x1 - x0);
         assert!(e.contains("runs past a side edge") && e.contains(&wide) && e.contains(fix), "{x0}..{x1}: {e}");
-        assert!(!e.contains("seam or endcap"), "{x0}..{x1}: {e}");
+        assert!(!e.contains("seam") && !e.contains("end face"), "{x0}..{x1}: {e}");
         assert_eq!(s.doc.to_json(), saved, "{x0}..{x1}");
         assert_eq!(volume(&mut s), before, "{x0}..{x1}");
     }
