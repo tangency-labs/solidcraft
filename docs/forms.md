@@ -40,12 +40,16 @@ and segments, or **CAD diagnostics** to run a CAD check.
      sides, an open border, an edge shared by three faces, or back at the start.
    - **Select next** continues the loop or ring you are picking by one step.
      It goes on from the last picked element, away from its one selected
-     neighbour: for two edges joined at a point, along their edge loop; for two
-     edges across a four-sided face, along their ring; for two points joined by
-     an edge, to the next point of that edge's loop; for two faces sharing an
-     edge, to the next face across the four-sided face. It stops at a pole, a
-     border, a face with another number of sides, or an element already
-     selected, and says so.
+     neighbour: for two edges where one goes straight on from the other
+     through their shared point (not another side of the same face), along
+     their edge loop; for two edges across a four-sided face, along their ring;
+     for two points joined by an edge, to the next point of that edge's loop;
+     for two faces sharing an edge, to the next face across the four-sided
+     face. A loop of points or edges stops at a star point, a T or a border; a
+     ring or a loop of faces stops at a face with another number of sides, a
+     border or an edge shared by three faces, and goes on past a star point.
+     Any step stops at an element already selected, and says so whenever it
+     stops.
    - **Grow selection** adds one layer of neighbours: the points joined by an
      edge to a selected point, the edges that share a point with a selected
      edge, and the faces that share an edge with a selected face (a face that
@@ -57,9 +61,11 @@ and segments, or **CAD diagnostics** to run a CAD check.
      Surface's fixed rim points, don't count as neighbours.
    - **Invert selection** selects, for each kind in the selection, the other
      elements of that kind that can be picked in the open Form. As **Invert
-     Selection** elsewhere, it needs a selection to invert. A key assigned to
-     **Invert Selection** in the keyboard shortcuts runs it while a Form is
-     open.
+     Selection** elsewhere, it needs a selection to invert. While no face of
+     the Form can be picked, as while a Form Surface is still being fitted,
+     picked faces stay as they are. A key
+     assigned to **Invert Selection** in the keyboard shortcuts runs it while a
+     Form is open.
    On desktop, drag from empty space for a selection window, or enable Lasso
    for a freehand boundary. Shift adds; Ctrl+Shift toggles the region result.
    Window selection requires the complete element inside the boundary;

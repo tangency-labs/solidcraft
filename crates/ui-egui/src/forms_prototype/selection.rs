@@ -359,7 +359,19 @@ pub(super) fn apply(app: &mut SolveApp, step: Step) {
         Step::Grow => grow(&topology, selected, &selectable(app)),
         Step::Shrink => shrink(&topology, selected, &selectable(app)),
         // As Invert Selection elsewhere: nothing selected, nothing to invert.
-        Step::Invert => invert(selected, &selectable(app)),
+        Step::Invert => {
+            let selectable = selectable(app);
+            // With no face pickable, picked faces stay and only the other kinds invert. That is a
+            // profiled Form while it is fitted (the whole surface stands in for its cells) and an
+            // accepted fit whose native faces map to no cage face; inverting would drop them.
+            let is_face = |e: &Element| matches!(e, Element::Face(_));
+            if selectable.iter().any(is_face) {
+                invert(selected, &selectable)
+            } else {
+                let (faces, rest): (BTreeSet<_>, BTreeSet<_>) = selected.iter().copied().partition(is_face);
+                faces.into_iter().chain(invert(&rest, &selectable)).collect()
+            }
+        }
         Step::Next => {
             let found = active(app).ok_or(NextError::Direction).and_then(|from| next_step(&topology, selected, from));
             match found.and_then(|next| if selectable(app).contains(&next) { Ok(next) } else { Err(NextError::End) }) {
@@ -1671,6 +1683,9 @@ mod tests {
         assert_eq!(next_step(&topology, &set([edge(5, 6)]), edge(5, 6)), Err(NextError::Direction));
         assert_eq!(next_step(&topology, &set([edge(4, 5), edge(5, 6), edge(6, 7)]), edge(5, 6)), Err(NextError::Direction));
         assert_eq!(next_step(&topology, &set([Element::Surface]), Element::Surface), Err(NextError::Direction));
+        // Two sides of face 4 meet at point 6 but don't follow on in a loop: 6-10's loop
+        // neighbours are 2-6 and 10-14, its ring neighbours 5-9 and 7-11, so no direction.
+        assert_eq!(next_step(&topology, &set([edge(5, 6), edge(6, 10)]), edge(6, 10)), Err(NextError::Direction));
         // Triangles 2 and 3 in place of the sheet's face 2 (later faces move up one): the face
         // loop steps from quad 1 onto triangle 3 and ends there.
         let mut split = sheet(3);
@@ -1687,6 +1702,9 @@ mod tests {
         let topology = Topology::new(&faces);
         assert_eq!(next_step(&topology, &points([1, 0]), Element::Vertex(0)), Err(NextError::End));
         assert_eq!(next_step(&topology, &set([edge(2, 6), edge(0, 1)]), edge(0, 1)), Ok(edge(5, 10)));
+        // Two spokes that share no face still don't step: neither goes straight on through the
+        // star point. 0-3's ring neighbours are 2-7 and 4-8, and 3 is a border point.
+        assert_eq!(next_step(&topology, &set([edge(0, 1), edge(0, 3)]), edge(0, 3)), Err(NextError::Direction));
     }
 
     #[test]
@@ -1701,6 +1719,44 @@ mod tests {
         assert!(!inverted.iter().any(|e| matches!(e, Element::Face(_))));
         assert_eq!(invert(&inverted, &all), set([Element::Vertex(0), edge(0, 1)]));
         assert_eq!(invert(&set([Element::Surface]), &set([Element::Surface])), BTreeSet::new());
+    }
+
+    #[test]
+    fn invert_keeps_picked_faces_of_a_profiled_form_until_its_fit_names_them() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session.execute("solid.box", &json!({"length":10,"width":10,"height":2,"body_name":"Support","operation":"new"})).unwrap();
+        let body = app.session.model.state().bodies[0].clone();
+        let face = (0..body.body.face_count()).find(|&i| body.body.planar_face(i).is_some_and(|plane| plane.normal().dot(Vec3::Z) > 0.99)).unwrap();
+        app.session.execute("form.surface", &json!({"body":"Support","face":face,"segments":[2,2],"partition":true})).unwrap();
+        app.forms_prototype.pick = Pick::Face;
+        // While the fit is pending, a picked cell stays selected, but a click could pick only
+        // the whole surface: the cells have no pickable identities yet.
+        app.forms_prototype.elements = set([Element::Face(0)]);
+        sync(&mut app);
+        assert_eq!(app.forms_prototype.elements, set([Element::Face(0)]));
+        let pending = selectable(&app);
+        assert!(pending.contains(&Element::Surface) && !pending.iter().any(|e| matches!(e, Element::Face(_))));
+        // Invert leaves the picked cell alone instead of trading it for the whole surface.
+        apply(&mut app, Step::Invert);
+        assert_eq!(app.forms_prototype.elements, set([Element::Face(0)]));
+        // Other kinds still invert meanwhile: with the cell and one of the 2 by 2's twelve edges
+        // picked, the cell stays and the edge turns into the other eleven.
+        let corners = &app.session.forms_prototype.as_ref().unwrap().logical.faces[0];
+        let side = edge(corners[0], corners[1]);
+        app.forms_prototype.elements = set([Element::Face(0), side]);
+        sync(&mut app);
+        apply(&mut app, Step::Invert);
+        assert_eq!(app.forms_prototype.elements.len(), 12);
+        assert!(app.forms_prototype.elements.contains(&Element::Face(0)));
+        assert!(app.forms_prototype.elements.iter().all(|e| *e == Element::Face(0) || matches!(e, Element::Edge(_)) && *e != side));
+        app.forms_prototype.elements = set([Element::Face(0)]);
+        sync(&mut app);
+        // Once the fit is accepted, Invert swaps the cell for the other three of the 2 by 2.
+        live_cad::install_for_test(&mut app);
+        sync(&mut app);
+        assert_eq!(app.forms_prototype.elements, set([Element::Face(0)]));
+        apply(&mut app, Step::Invert);
+        assert_eq!(app.forms_prototype.elements, set([Element::Face(1), Element::Face(2), Element::Face(3)]));
     }
 
     #[test]
