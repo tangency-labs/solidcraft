@@ -165,6 +165,9 @@ pub struct MassPropertyBehavior {
     pub face_area: u32,
     /// Volume policy: solid regions (0), thickness only (1).
     pub face_volume: u32,
+    /// Not upstream: whether each volume-bounding face is closed onto its edges' curves and
+    /// vertices (#16735), as every measure is. Off only for [`brep_rough_volume`].
+    pub close_gaps: bool,
 }
 impl Default for MassPropertyBehavior {
     fn default() -> Self {
@@ -175,6 +178,7 @@ impl Default for MassPropertyBehavior {
             vertex_radius: 0.0,
             face_area: 0,
             face_volume: 0,
+            close_gaps: true,
         }
     }
 }
@@ -2900,7 +2904,7 @@ fn face_uses(
             continue;
         }
         if separating || mass.y > EFF_ZERO {
-            let made_here = separating && do_volume && !closure;
+            let made_here = behavior.close_gaps && separating && do_volume && !closure;
             closure |= made_here;
             uses.push(FaceUse {
                 orientation: b.faceuse(fu)?.orientation,
@@ -3791,6 +3795,57 @@ pub fn brep_volume(
         attributes,
     )?
     .volume)
+}
+
+/// The accuracy [`brep_rough_volume`] integrates at.
+const ROUGH_ACCURACY: f64 = 1e-2;
+
+/// Not upstream: about how much volume `b` encloses, and the volume of the loose box it was
+/// integrated in (never smaller than the body's own box). Each face is integrated to its own trims, not closed onto its
+/// edges ([`MassPropertyBehavior::close_gaps`]): that is most of a measure's work on rounds. What
+/// lies between the faces and their edges is missing, so the error grows with the edges'
+/// tolerances and has no bound here: a value near zero, of either sign, decides nothing.
+/// Attributes on `b` are neither read nor modified.
+///
+/// # Errors
+/// Those of [`brep_volume`].
+fn brep_rough_volume(k: &Kernel, b: &mut Brep) -> Result<(f64, f64)> {
+    let bbox = qbrep::calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?;
+    let store = AttributeStore::default();
+    let volume = brep_properties_in_box(
+        k,
+        b,
+        ROUGH_ACCURACY,
+        bbox.mid(),
+        MassPropertyBehavior {
+            close_gaps: false,
+            ..MassPropertyBehavior::default()
+        },
+        &PropertyAttributes {
+            store: &store,
+            key_of: &|_| ObjectKey(0),
+        },
+        &bbox,
+    )?
+    .volume;
+    let size = bbox.size();
+    Ok((volume, size.x * size.y * size.z))
+}
+
+/// The share of its box a body's rough volume must pass for [`brep_clearly_encloses_volume`].
+const CLEARLY_ENCLOSES: f64 = 1e-2;
+
+/// Not upstream: whether `b` surely encloses a positive volume, decided cheaply: its rough
+/// volume ([`brep_rough_volume`]) is more than a hundredth of its box, far more than the gaps
+/// between faces and edges that it leaves out. `false` says nothing (a thin shell, a body turned
+/// inside out, one with loose edges): [`brep_volume`] then decides. UV trim construction has the
+/// same effects as [`brep_volume`].
+///
+/// # Errors
+/// Those of [`brep_volume`].
+pub fn brep_clearly_encloses_volume(k: &Kernel, b: &mut Brep) -> Result<bool> {
+    let (volume, around) = brep_rough_volume(k, b)?;
+    Ok(volume.is_finite() && around > 0.0 && volume > CLEARLY_ENCLOSES * around)
 }
 
 /// [`brep_volume`] without per-entity mass attributes. Attributes on `b` are
@@ -5655,6 +5710,25 @@ mod tests {
             p::create_sphere(k, Point3::new(1.0, 2.0, -3.0), 2.0).unwrap(),
             p::create_torus(k, Point3::new(3.0, 0.0, -1.0), 4.0, 1.0).unwrap(),
         ]
+    }
+
+    /// [`brep_rough_volume`] of the primitives, whose faces meet their edges exactly, is their
+    /// volume (box 6, cylinder 12π, cone 7π, ball 32π/3, torus 8π²), and the box it names holds
+    /// them; the measure of every caller still closes the faces ([`MassPropertyBehavior`]).
+    #[test]
+    fn a_rough_volume_is_near_the_volume_and_inside_its_box() {
+        use std::f64::consts::PI;
+        assert!(MassPropertyBehavior::default().close_gaps);
+        let mut k = Kernel::default();
+        let volumes = [6.0, 12.0 * PI, 7.0 * PI, 32.0 * PI / 3.0, 8.0 * PI * PI];
+        let bodies = curved_bodies(&mut k);
+        assert_eq!(bodies.len(), volumes.len());
+        for (mut b, want) in bodies.into_iter().zip(volumes) {
+            let (rough, around) = brep_rough_volume(&k, &mut b).unwrap();
+            assert!((rough - want).abs() < 1e-3 * want, "{rough} for {want}");
+            assert!(around >= want, "box {around} for {want}");
+            assert!(brep_clearly_encloses_volume(&k, &mut b).unwrap());
+        }
     }
 
     /// A plate with four holes, all of it turned to splines (ten curved faces, curved edges),

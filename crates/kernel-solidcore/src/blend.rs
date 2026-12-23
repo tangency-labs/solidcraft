@@ -230,18 +230,32 @@ fn closed(input: &Body, b: Body) -> Result<Body> {
 
 /// Whether the blend of a solid `input` gave `b` with no positive enclosed volume: two rounds
 /// that each overflow both their faces and meet past them can come back turned inside out, with
-/// no error and no crossed face (#33882). The volume is [`crate::measure_mass`]'s, which the body
-/// keeps, so a later measure reuses it. That measure refuses a volume that is not positive; its
-/// signed volume then decides. A sheet's blend, and a body whose volume cannot be measured at
-/// all, are left to the other checks.
+/// no error and no crossed face (#33882). Nearly every blend clearly encloses volume, which a
+/// rough volume shows at a third of a measure's time or less; only where it doesn't is the body
+/// measured. That volume is [`crate::measure_mass`]'s, which the body keeps, so a later measure
+/// reuses it. That measure refuses a volume that is not positive; its signed volume then decides.
+/// A sheet's blend, and a body whose volume cannot be measured at all, are left to the other checks.
 fn inside_out(input: &Body, b: &Body) -> bool {
     if input.is_mesh() || input.is_surface() {
+        return false;
+    }
+    if clearly_encloses_volume(b) {
         return false;
     }
     match crate::measure_mass(b) {
         Ok(m) => m.volume <= 0.0,
         Err(_) => b.ops_body().and_then(|form| form.0.volume(solidcraft_smlib::MEASURE_ACCURACY).ok()).is_some_and(|v| v <= 0.0),
     }
+}
+
+/// Whether solidcore's cheap test ([`solidcore_ops::Body::clearly_encloses_volume`]) already shows
+/// that `b` encloses a positive volume. `false` for a body another kernel holds: that kernel
+/// measures it.
+pub(crate) fn clearly_encloses_volume(b: &Body) -> bool {
+    if b.own().is_none() && b.held_body().is_some() {
+        return false;
+    }
+    b.ops_body().is_some_and(|form| form.0.clearly_encloses_volume().unwrap_or(false))
 }
 
 pub use solidcraft_kernel_api::FilletOverflow;
