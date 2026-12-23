@@ -349,6 +349,16 @@ impl Surface {
         })
     }
 
+    /// Not upstream: whether every test of [`Surface::assert_valid`] passes, base classes
+    /// included, for a caller that keeps no report and so needs no key.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Surface::assert_valid`].
+    pub fn passes_assert_valid(&self, k: &Kernel) -> Result<bool> {
+        self.assert_valid(k, None, 0, ObjectKey(0))
+    }
+
     /// Runs [`Surface::assert_valid`] with identities for contained geometry.
     ///
     /// `contained_key` receives each contained object's one-based traversal ordinal.
