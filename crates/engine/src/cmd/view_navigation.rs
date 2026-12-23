@@ -86,15 +86,18 @@ CommandSpec::new("view.timeline", "History Timeline", crate::checked!("view.time
     .contract(&TIMELINE_PANEL_CONTRACT).output(output_schema_for::<TimelinePanelResult>)
     .params("visible?: bool (omitted: toggle) → visible?; show or hide the History timeline bar with the design's features (window setting)"),
 CommandSpec::new("view.fit", "Fit", crate::checked!("view.fit", fit))
+    .for_viewing()
     // F6 also fits: the window handles it itself (`keymap::RESERVED`), so End is the key that can change.
     .icon("fit").key("End").noundo().doc_only().any_part()
     .contract(&FIT_HOME_CONTRACT).output(output_schema_for::<FitHomeResult>)
     .params("no parameters → frame the active canvas or selection (with a drawing open, its sheet); display only"),
 CommandSpec::new("view.home", "Home View", crate::checked!("view.home", home))
+    .for_viewing()
     .icon("home").key("Home").noundo().doc_only().any_part()
     .contract(&FIT_HOME_CONTRACT).output(output_schema_for::<FitHomeResult>)
     .params("no parameters → home orientation framing the active canvas (with a drawing open, its whole sheet); display only"),
 CommandSpec::new("view.level", "Level View", crate::checked!("view.level", level))
+    .for_viewing()
     .icon("camera").noundo().doc_only().any_part()
     .contract(&FIT_HOME_CONTRACT).output(output_schema_for::<FitHomeResult>)
     .params("no parameters → turn a rolled view about its line of sight until up (the design's own top, when it has one) is up on the screen; keeps the direction, target, zoom and projection; display only"),
@@ -103,22 +106,27 @@ CommandSpec::new("view.tool", "Navigation Tool", crate::checked!("view.tool", to
     .contract(&TOOL_CONTRACT).output(output_schema_for::<ToolResult>)
     .params("tool: orbit|pan|zoom|none → tool; latch a camera tool, none releases it (a drawing's sheet pans and zooms)"),
 CommandSpec::new("view.tool.zoom", "Drag to Zoom", crate::checked!("view.tool.zoom", zoom_tool))
+    .for_viewing()
     .icon("zoom").noundo().doc_only().any_part()
     .contract(&ZOOM_TOOL_CONTRACT).output(output_schema_for::<ZoomTool>)
     .params("on?: bool (omitted: toggle) → on?; latch the Zoom tool for left-button drags. A shortcut assigned in the UI zooms while held"),
 CommandSpec::new("view.pan_mode", "Pan Mode", crate::checked!("view.pan_mode", pan_mode))
+    .for_viewing()
     .icon("pan").noundo().doc_only()
     .contract(&DISPLAY_TOGGLE_CONTRACT).output(output_schema_for::<DisplayToggleResult>)
     .params("on?: bool (omitted: toggle) → on?; moving the pointer over the view pans it, no button held, until turned off, another mode or Esc"),
 CommandSpec::new("view.orbit_mode", "Orbit Mode", crate::checked!("view.orbit_mode", orbit_mode))
+    .for_viewing()
     .icon("orbit").noundo().doc_only()
     .contract(&DISPLAY_TOGGLE_CONTRACT).output(output_schema_for::<DisplayToggleResult>)
     .params("on?: bool (omitted: toggle) → on?; moving the pointer over the view orbits it, no button held, until turned off, another mode or Esc"),
 CommandSpec::new("view.zoom_mode", "Zoom Mode", crate::checked!("view.zoom_mode", zoom_mode))
+    .for_viewing()
     .icon("zoom").noundo().doc_only()
     .contract(&DISPLAY_TOGGLE_CONTRACT).output(output_schema_for::<DisplayToggleResult>)
     .params("on?: bool (omitted: toggle) → on?; moving the pointer up over the view zooms in and down zooms out, no button held, until turned off, another mode or Esc"),
 CommandSpec::new("view.spin", "Continuous Orbit", crate::checked!("view.spin", spin))
+    .for_viewing()
     .icon("spin").noundo().doc_only()
     .contract(&DISPLAY_TOGGLE_CONTRACT).output(output_schema_for::<DisplayToggleResult>)
     .params("on?: bool (omitted: toggle) → on?; continuous orbit until the next click or key"),
@@ -127,18 +135,22 @@ CommandSpec::new("view.visual_style", "Visual Style", crate::checked!("view.visu
     .contract(&VISUAL_STYLE_CONTRACT).output(output_schema_for::<VisualStyleResult>)
     .params("style: shaded_with_edges|shaded|wireframe|shaded_with_hidden_edges → style, index (0..3 in that order)"),
 CommandSpec::new("view.wireframe", "Toggle Wireframe", crate::checked!("view.wireframe", wireframe))
+    .for_viewing()
     .icon("style_wireframe").noundo().doc_only()
     .contract(&DISPLAY_TOGGLE_CONTRACT).output(output_schema_for::<DisplayToggleResult>)
     .params("on?: bool (omitted: toggle) → on?; switch between wireframe and this view's last shaded style"),
 CommandSpec::new("view.grid", "Grid", crate::checked!("view.grid", grid))
+    .for_viewing()
     .icon("style").noundo().doc_only()
     .contract(&DISPLAY_TOGGLE_CONTRACT).output(output_schema_for::<DisplayToggleResult>)
     .params("on?: bool (omitted: toggle) → on?; show the viewport grid"),
 CommandSpec::new("view.quick_measure", "Quick Measurement", crate::checked!("view.quick_measure", quick_measure))
+    .for_viewing()
     .icon("measure").noundo().doc_only()
     .contract(&DISPLAY_TOGGLE_CONTRACT).output(output_schema_for::<DisplayToggleResult>)
     .params("on?: bool (omitted: toggle) → on?; show measurements for the current selection in the bottom right corner of the view"),
 CommandSpec::new("view.ground_shadow", "Ground Shadow", crate::checked!("view.ground_shadow", ground_shadow))
+    .for_viewing()
     .icon("style").noundo().doc_only()
     .contract(&GROUND_SHADOW_CONTRACT).output(output_schema_for::<crate::schema::view_navigation::GroundShadowReply>)
     .params("mode: off|ellipse|projected; or on?: bool (omitted: toggle) → mode? or on?; display only, independent of ambient occlusion"),
@@ -211,6 +223,7 @@ CommandSpec::new("view.isolate_others", "Show Isolated-Away Parts", crate::check
 CommandSpec::new("view.origin_axes_across_view", "Origin Axes Across the Whole View", crate::checked!("view.origin_axes_across_view", origin_axes_across_view))
     .icon("origin").noundo().doc_only().contract(&ORIGIN_AXES_ACROSS_VIEW_CONTRACT).output(output_schema_for::<crate::schema::view_navigation::OriginAxesAcrossViewResult>).params("enabled: bool → enabled; extend the origin axes across the view, or keep the short axes when false; display only, never opens a dialog"),
 CommandSpec::new("view.perspective", "Perspective view", crate::checked!("view.perspective", perspective))
+    .for_viewing()
     .icon("perspective").noundo().doc_only().contract(&PERSPECTIVE_CONTRACT).output(output_schema_for::<PerspectiveResult>).params("enabled: bool → enabled; draw the view in perspective, or orthographic when false; a sketch being edited is always shown orthographic"),
 CommandSpec::new("view.scale_bar", "Scale Bar", crate::checked!("view.scale_bar", scale_bar))
     .icon("measure").noundo().doc_only().contract(&SCALE_BAR_CONTRACT).output(output_schema_for::<crate::schema::view_navigation::ScaleBarResult>).params("enabled: bool → enabled; show a bar in the view's bottom left corner and the round length it stands for in the design's units (at the view's centre in perspective), or hide it when false; display only, never opens a dialog"),
@@ -224,19 +237,20 @@ CommandSpec::new("view.navigate", "Navigate View", crate::checked!("view.navigat
     .output(output_schema_for::<NavigateResult>)
     .params("camera: Camera; direction?: [x,y,z] in the camera's up-axis frame; or action: left|right|up|down|clockwise|counterclockwise|turn_around|level|home|fit, degrees?: 0..180 (how far left|right|up|down|clockwise|counterclockwise turn; default 90), fit?: bool (frame the whole model from the new direction as well, as home does; default false); or motion: pan|orbit|zoom, delta?: [dx,dy] (pixels, each ±10000), free_orbit?: bool (orbit through poles, default false), viewport?: [width,height] (1..1000000, required for pan or pivot), pivot?: [x,y,z] (also keeps a pivot fixed across direction or turn actions), factor?: 0.05..20 (required for zoom), anchor?: [x,y,z] → camera, fit, continuous?"),
 CommandSpec::new("view.normal_to", "Normal to Selection", crate::checked!("view.normal_to", normal_to))
+        .for_viewing()
         .icon("camera")
         .noundo()
         .enabled(|s| normal_target(s).map(|_| ()).ok_or_else(|| NORMAL_TO_NEEDS.into()))
         .contract(&NORMAL_TO_CONTRACT)
         .output(output_schema_for::<CameraReply>)
         .params("camera?: Camera (default: current session camera or home view) → camera; Look At the first selected planar face, plane or profile of a finished sketch, centered on the picked point (a profile: its centroid); repeat while aligned to flip the side; preserves scale and projection"),
-CommandSpec::new("view.front", "Front View", crate::checked!("view.front", front)).icon("camera").noundo().key("Ctrl+1").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
-CommandSpec::new("view.back", "Back View", crate::checked!("view.back", back)).icon("camera").noundo().key("Ctrl+2").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
-CommandSpec::new("view.left", "Left View", crate::checked!("view.left", left)).icon("camera").noundo().key("Ctrl+3").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
-CommandSpec::new("view.right", "Right View", crate::checked!("view.right", right)).icon("camera").noundo().key("Ctrl+4").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
-CommandSpec::new("view.top", "Top View", crate::checked!("view.top", top)).icon("camera").noundo().key("Ctrl+5").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
-CommandSpec::new("view.bottom", "Bottom View", crate::checked!("view.bottom", bottom)).icon("camera").noundo().key("Ctrl+6").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
-CommandSpec::new("view.isometric", "Isometric View", crate::checked!("view.isometric", isometric)).icon("camera").noundo().key("Ctrl+7").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
+CommandSpec::new("view.front", "Front View", crate::checked!("view.front", front)).for_viewing().icon("camera").noundo().key("Ctrl+1").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
+CommandSpec::new("view.back", "Back View", crate::checked!("view.back", back)).for_viewing().icon("camera").noundo().key("Ctrl+2").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
+CommandSpec::new("view.left", "Left View", crate::checked!("view.left", left)).for_viewing().icon("camera").noundo().key("Ctrl+3").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
+CommandSpec::new("view.right", "Right View", crate::checked!("view.right", right)).for_viewing().icon("camera").noundo().key("Ctrl+4").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
+CommandSpec::new("view.top", "Top View", crate::checked!("view.top", top)).for_viewing().icon("camera").noundo().key("Ctrl+5").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
+CommandSpec::new("view.bottom", "Bottom View", crate::checked!("view.bottom", bottom)).for_viewing().icon("camera").noundo().key("Ctrl+6").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
+CommandSpec::new("view.isometric", "Isometric View", crate::checked!("view.isometric", isometric)).for_viewing().icon("camera").noundo().key("Ctrl+7").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
 CommandSpec::new("view.next_tab", "Next Tab", crate::checked!("view.next_tab", next_tab))
     .icon("chevron_right").noundo().doc_only().key("Ctrl+Tab").contract(&TAB_STEP_CONTRACT).output(output_schema_for::<TabStep>)
     .params("no parameters → step: 1; the window shows the design tab to the right of the shown one (after the last, the first); never edits the design or opens a dialog"),

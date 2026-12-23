@@ -185,11 +185,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<BrowserOrdered>)
         .params("folder: bodies|sketches|construction|components, component?, order: [keys (strings) and top-level group ids (numbers)] (display order; for `components`, the ids of the components placed in it)"),
     CommandSpec::new("browser.show_hidden_at", "Show Hidden Body Under Cursor", crate::checked!("browser.show_hidden_at", show_hidden_at))
+        .for_viewing()
         .icon("eye")
         .contract(&SHOW_HIDDEN_AT_CONTRACT)
         .output(output_schema_for::<ShownHiddenBody>)
         .params("origin: [x, y, z] mm, direction: [x, y, z] (a ray in world space; the app casts it under the cursor when the command is started by its key, unbound by default) → {body, point}: shows the nearest hidden body the ray meets, found on its exact faces; pressed again, the next one behind it. Refused when no hidden body is on the ray"),
     CommandSpec::new("browser.visibility", "Show/Hide", crate::checked!("browser.visibility", visibility))
+        .for_viewing()
         .icon("eye")
         .contract(&VISIBILITY_CONTRACT)
         .output(output_schema_for::<BrowserVisibilityResult>)
@@ -230,6 +232,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          the design and undone like any other change",
         ),
     CommandSpec::new("browser.isolate", "Isolate", crate::checked!("browser.isolate", isolate_selection))
+        .for_viewing()
         .icon("body")
         .key("Ctrl+I")
         .contract(&ISOLATE_CONTRACT)
@@ -240,18 +243,21 @@ pub static COMMANDS: &[CommandSpec] = &[
          an error. clear:true ends the Isolate in effect instead, as browser.unisolate (the viewport status pill's close)",
     ),
     CommandSpec::new("browser.unisolate", "Exit Isolation", crate::checked!("browser.unisolate", unisolate_all))
+        .for_viewing()
         .icon("unisolate")
         .key("Ctrl+Shift+I")
         .contract(&TOGGLE_CONTRACT)
         .output(output_schema_for::<BrowserVisibilityResult>)
         .params("(no parameters) as browser.visibility with visible:true and unisolate:true: puts back what the isolates hid; with nothing isolated it is an error and shows nothing"),
     CommandSpec::new("browser.show_all", "Show All", crate::checked!("browser.show_all", show_all))
+        .for_viewing()
         .icon("eye")
         .key("Ctrl+Shift+U")
         .contract(&TOGGLE_CONTRACT)
         .output(output_schema_for::<BrowserVisibilityResult>)
         .params("(no parameters) as browser.visibility with folder:\"all\" and visible:true: as the menus' Show All: every body, placement, sketch, construction item, joint, folder and group shows, and no Isolate is in effect; origin items hidden one by one show, while the Origin folder keeps its own eye; one undo step"),
     CommandSpec::new("browser.swap_visibility", "Swap Shown and Hidden", crate::checked!("browser.swap_visibility", swap_visibility))
+        .for_viewing()
         .icon("eye")
         .key("Ctrl+Shift+B")
         .contract(&SWAP_CONTRACT)
@@ -264,6 +270,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          back the view exactly as it was",
     ),
     CommandSpec::new("browser.toggle_planes", "Show/Hide Planes", crate::checked!("browser.toggle_planes", toggle_planes))
+        .for_viewing()
         .icon("eye")
         .contract(&TOGGLE_CONTRACT)
         .output(output_schema_for::<BrowserVisibilityResult>)
@@ -271,6 +278,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "(no parameters) the origin planes (XY, XZ, YZ) and every construction plane: hidden when any of them shows, shown otherwise; axes, points and sketches keep their state. Saved with the design and undone like browser.visibility",
     ),
     CommandSpec::new("browser.toggle_reference", "Show/Hide Reference Geometry", crate::checked!("browser.toggle_reference", toggle_reference))
+        .for_viewing()
         .icon("eye")
         .contract(&TOGGLE_CONTRACT)
         .output(output_schema_for::<BrowserVisibilityResult>)
@@ -278,6 +286,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "(no parameters) all reference geometry: the origin (point, axes, planes), every construction plane, axis and point, and every sketch; hidden when any of it shows, shown otherwise (showing does not show a sketch a feature uses unless it was shown on its own). Bodies and joints keep their state. Saved with the design and undone like browser.visibility",
     ),
     CommandSpec::new("browser.expand_all", "Expand All", crate::checked!("browser.expand_all", expand_all))
+        .for_viewing()
         .icon("folder")
         .key("Alt+Shift+E")
         .noundo()
@@ -291,6 +300,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          Display only: open/closed rows are not saved in the design and are not an undo step → open, open_by_default, closed_by_default",
     ),
     CommandSpec::new("browser.expand_visible", "Expand All Visible", crate::checked!("browser.expand_visible", expand_visible))
+        .for_viewing()
         .icon("folder")
         .noundo()
         .contract(&FOLD_CONTRACT)
@@ -303,6 +313,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          Display only: open/closed rows are not saved in the design and are not an undo step → open, open_by_default, closed_by_default, close",
     ),
     CommandSpec::new("browser.collapse_all", "Collapse All", crate::checked!("browser.collapse_all", collapse_all))
+        .for_viewing()
         .icon("folder")
         .key("Alt+Shift+C")
         .noundo()

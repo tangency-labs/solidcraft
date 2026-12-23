@@ -666,10 +666,12 @@ fn runs_everywhere(id: &str) -> bool {
 /// while a sketch is open, a model command otherwise) before any other. With Preferences ›
 /// Shortcuts › Keep model keys out of sketches on, only one of that mode or one that works
 /// everywhere: a model command's key pressed in a sketch (E, F) runs nothing, nor a sketch
-/// tool's in the model.
+/// tool's in the model. In the view-only web embed, only a command for viewing
+/// (`CommandSpec::viewing`).
 pub fn command_for(app: &SolveApp, key: &str) -> Option<&'static str> {
     command_here(app, key, |id| {
-        solidcraft_engine::find_command(id).is_some_and(|c| crate::render_workspace::interactive_command_info(app, c).enabled)
+        solidcraft_engine::find_command(id)
+            .is_some_and(|c| (!app.embedded || c.viewing) && crate::render_workspace::interactive_command_info(app, c).enabled)
     })
 }
 
@@ -715,7 +717,7 @@ fn command_here(app: &SolveApp, key: &str, may_run: impl Fn(&'static str) -> boo
 /// starts in the new sketch.
 pub fn press(app: &mut SolveApp, key: &str, repeat: bool) {
     // While Review is on, M marks (the review's own key); off, M is Move/Copy's as ever.
-    if !repeat && crate::review_pins::take_key(app, key) {
+    if !repeat && !app.embedded && crate::review_pins::take_key(app, key) {
         return;
     }
     if keeps_old_show_hide(app, key) {
@@ -813,7 +815,7 @@ fn variant_for_key(app: &SolveApp, id: &'static str) -> &'static str {
 /// Normal/Construction (a mode of the drawing in progress), the Finish Sketch panel, a Modify
 /// tool other than Offset, or 3D Brush, which starts directly from Model.
 fn sketch_tool_for(app: &SolveApp, key: &str) -> Option<&'static str> {
-    if app.session.active_sketch.is_some() || crate::render_workspace::active(app) {
+    if app.embedded || app.session.active_sketch.is_some() || crate::render_workspace::active(app) {
         return None;
     }
     commands_for(app, key).into_iter().find(|id| {

@@ -1677,6 +1677,67 @@ fn embed_keeps_model_panels_without_application_chrome() {
 }
 
 #[test]
+fn embed_keys_show_hide_and_look_but_never_edit() {
+    use solidcraft_engine::Sel;
+
+    let mut h = Harness::new();
+    h.app.embedded = true;
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"operation":"new_body","body_name":"One"})).unwrap();
+    h.app.run("component.create", json!({"name":"Part"})).unwrap();
+    h.app.run("solid.box", json!({"center":[60,0,0],"length":10,"width":10,"height":10,"operation":"new_body","body_name":"Two"})).unwrap();
+    h.app.run("component.activate", json!({"component":"root"})).unwrap();
+    h.settle();
+    let features = h.app.session.doc.features.len();
+
+    // V hides what is selected and shows it again: a body, then a component.
+    let body = json!({"items":[Sel::Body { name: "One".into() }]});
+    h.app.run("select.set", body.clone()).unwrap();
+    h.step(&json!({"key":"V"})).unwrap();
+    assert_eq!(h.app.session.visibility.hidden_bodies, ["One"], "V hides the selected body");
+    h.app.run("select.set", body.clone()).unwrap();
+    h.step(&json!({"key":"V"})).unwrap();
+    assert!(h.app.session.visibility.hidden_bodies.is_empty(), "V shows it again");
+    let path = vec![h.app.session.doc.occurrences.first().unwrap().id];
+    let component = json!({"items":[Sel::Occurrence { path: path.clone() }]});
+    h.app.run("select.set", component.clone()).unwrap();
+    h.step(&json!({"key":"V"})).unwrap();
+    assert!(h.app.session.occurrence_hidden(&path), "V hides the selected component");
+    h.app.run("select.set", component).unwrap();
+    h.step(&json!({"key":"V"})).unwrap();
+    assert!(!h.app.session.occurrence_hidden(&path), "V shows it again");
+
+    // Keys that edit, handle files or open Preferences do nothing.
+    h.app.run("select.set", body).unwrap();
+    let (docs, revision) = (h.app.docs.count(), h.app.session.revision);
+    for key in ["E", "F", "Q", "M", "L", "S", "Delete", "Backspace", "F2"] {
+        h.step(&json!({"key":key})).unwrap();
+        assert!(h.app.dialog.is_none() && h.app.tool.is_none() && !h.app.ui.palette_open, "{key} starts nothing");
+    }
+    for key in ["N", "O", "S", "W", "Z", "Y", "Comma"] {
+        h.step(&json!({"key":key,"cmd":true})).unwrap();
+    }
+    h.settle();
+    assert_eq!((h.app.docs.count(), h.app.session.revision, h.app.session.doc.features.len()), (docs, revision, features));
+    assert!(!h.app.file_picker_busy() && !h.app.prefs_window.shell.open);
+    assert!(h.app.session.has_selection(), "none of them took the selection");
+
+    // Escape lets go of the selection and Select All takes it again.
+    h.step(&json!({"key":"Escape"})).unwrap();
+    assert!(!h.app.session.has_selection());
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    assert!(h.app.session.has_selection());
+
+    // A key the person moved Show/Hide to works in its place.
+    crate::keymap::bind(&mut h.app, "ui.toggle_visibility", "Y", true).unwrap();
+    h.app.run("select.set", json!({"items":[Sel::Body { name: "One".into() }]})).unwrap();
+    h.step(&json!({"key":"V"})).unwrap();
+    assert!(h.app.session.visibility.hidden_bodies.is_empty());
+    h.step(&json!({"key":"Y"})).unwrap();
+    assert_eq!(h.app.session.visibility.hidden_bodies, ["One"]);
+}
+
+#[test]
 fn embed_editor_keeps_the_ribbon_and_leaves_files_to_the_host() {
     let mut h = Harness::new();
     h.settle();
