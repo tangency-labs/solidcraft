@@ -12064,10 +12064,11 @@ fn a_corner_round_three_quarters_of_the_rims_rests_on_the_walls_under_them() {
 /// 0.25 high run in through the far wall at x = -25, from z = 6.6 to 6.85, up to a corner. There
 /// the walls end at z = 8 sin 5 + 6 = 6.697, and the ball of r 5.9 on both of them with its centre
 /// at z = 6 takes the corner off down to (24.268, 14.268, 6.725). The corner edge's own sections,
-/// square to it, reach z = 6.40 there: only the mitre's meet the slot. A slot that ends 0.15 past
-/// that point is opened, the wall left between it and the corner taken with it, so the round is
-/// refused for breaking through; one that ends 1.5 short of it lies in the ball, and the round
-/// takes off what it takes without the slot, as does r 5 beside the longer slot.
+/// square to it, reach z = 6.40 there: only the mitre's meet the slot, and none of its 32 evenly
+/// spaced ones, whose balls step past it. A slot that ends 0.25 past that point is opened, the wall
+/// left between it and the corner taken with it, so the round is refused for breaking through; one
+/// that ends 1.5 short of it lies in the ball, and the round takes off what it takes without the
+/// slot, as does r 4.5 beside the longer slot.
 #[test]
 fn a_round_into_a_slot_behind_its_mitre_s_lower_end_is_refused() {
     use solidcore_ops::boolean::{boolean, BooleanOp};
@@ -12101,12 +12102,12 @@ fn a_round_into_a_slot_behind_its_mitre_s_lower_end_is_refused() {
         assert!(b.check(CheckLevel::All).unwrap().is_valid());
         Ok(body.volume(1e-10).unwrap() - b.volume(1e-10).unwrap())
     };
-    let (long, short) = (slotted(open[0] + 0.15), slotted(open[0] - 1.5));
+    let (long, short) = (slotted(open[0] + 0.25), slotted(open[0] - 1.5));
     match round(&long, 5.9) {
         Err(Error::TooLarge { why, .. }) => assert_eq!(why, Some(RoomReason::BreaksThrough)),
         other => panic!("{other:?}"),
     }
-    for (body, r) in [(&short, 5.9), (&long, 5.0)] {
+    for (body, r) in [(&short, 5.9), (&long, 4.5)] {
         let taken = round(body, r).unwrap_or_else(|e| panic!("r {r}: {e:?}"));
         let (want, error) = unreached(draft, big_r, r);
         let bound = 2e-10 * body.volume(1e-10).unwrap() + error;

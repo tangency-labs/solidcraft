@@ -18,7 +18,8 @@
 //! Not the fork's: [`band_breaks_through_the_part`] (WR-707, #2299), the same sections
 //! judged for breaking through the part into a hollow behind a wall, less the hollows a
 //! concave round of the same blend fills ([`ConcaveFill`]); and the faces a section's ball
-//! rests on ([`station_section`], tangency-labs/solidcraft#37708): where a contact lies past a
+//! rests on ([`station_section`], [`stations_through_faces`],
+//! tangency-labs/solidcraft#37708): where a contact lies past a
 //! smooth edge of its face, the section both checks judge is the one on the face beyond.
 //!
 //! Deviations: the fork's out-params are returned (`None` for no cut). The solutions of
@@ -611,6 +612,10 @@ struct Section {
     /// The distance from the edge's point to the ball's centre (not the fork's): which of two
     /// sections in the station's plane is the band's own ([`keeps_material_nearest`]).
     reach: f64,
+    /// The ball's centre and its rails (not the fork's), where the section was found.
+    at: Option<[Point3; 3]>,
+    /// Whether the ball rests on a face past a smooth edge ([`station_section`]).
+    beyond: bool,
 }
 
 /// The ball's section at the edge's `t` (`near` the guess): the solve, and the ball's
@@ -753,6 +758,8 @@ fn keeps(
         keeps: true,
         setback: 0.0,
         reach: 0.0,
+        at: None,
+        beyond: false,
     };
     if trial > 0.0 && !set_ball_radius(solver, trial)? {
         return Ok(out);
@@ -791,23 +798,15 @@ fn keeps(
     // on the faces the ball rests on there, at the radius tried
     let evaluated = solved.and_then(|own_section| {
         let known = inputs.and_then(|key| cache.settled.get(&key).cloned());
-        let section = match known {
-            Some(section) => section,
-            None => {
-                let section = station_section(
-                    k,
-                    target,
-                    cache,
-                    solver,
-                    edge_curve,
-                    t,
-                    own_section.as_ref(),
-                )?;
-                if let Some(key) = inputs {
-                    cache.settled.insert(key, section.clone());
-                }
-                section
+        let section = if let Some(section) = known {
+            section
+        } else {
+            let own_section = own_section.as_ref();
+            let section = station_section(k, target, cache, solver, edge_curve, t, own_section)?;
+            if let Some(key) = inputs {
+                cache.settled.insert(key, section.clone());
             }
+            section
         };
         Ok((own_section, section))
     });
@@ -827,6 +826,8 @@ fn keeps(
         return Ok(out);
     };
     out.found = true;
+    out.at = Some([centre, rail1, rail2]);
+    out.beyond = !beyond.is_empty();
     let p = edge_curve.evaluate_point(k, t)?;
     out.setback = p.distance(rail1);
     out.reach = p.distance(centre);
@@ -1064,6 +1065,113 @@ fn section_beyond(
         }
     }
     Ok(Some(StationSection { at, beyond }))
+}
+
+/// The bisection steps of [`stations_through_faces`] on the edge's parameter.
+const STATION_BISECTIONS: usize = 24;
+
+/// Not the fork's (tangency-labs/solidcraft#37708): the stations whose section passes through a
+/// face that could be broken through (`faces.decides`), between two of `sections` (the edge's
+/// parameter, the section and whether its ball rests past a smooth edge, in the parameter's order)
+/// one of which rests past one.
+///
+/// [`curved_edge_extra_stations`] puts a station where the edge comes nearest such a face, as a
+/// section beside its edge does. A ball that rests past a smooth edge lies off to the side of its
+/// station: along the lower half of a mitre of two rounds of a drafted box's top edges the stations
+/// step along the walls by half a millimetre and more, so a slot can lie between two of them. So for
+/// each such face near the two balls, where the middle of the part of its box there lies on the one
+/// side of the first section's plane and on the other of the second's, the station between them
+/// whose section's plane holds it is found, by bisection.
+///
+/// # Errors
+/// Those of the sections' solves.
+#[allow(clippy::too_many_arguments)]
+fn stations_through_faces(
+    k: &Kernel,
+    target: &mut Brep,
+    cache: &mut BandCutCache,
+    solver: &mut SolverObject,
+    edge_curve: &Curve,
+    own: f64,
+    faces: &ThroughFaces,
+    sections: &[(f64, [Point3; 3], bool)],
+) -> Result<Vec<f64>> {
+    // the section's plane, facing `along`: how far `x` lies past it
+    let past = |[centre, rail1, rail2]: [Point3; 3], along: Vec3, x: Point3| -> Option<f64> {
+        let (_, normal) = (rail1 - centre).cross(rail2 - centre).length_and_unit()?;
+        let past = normal.dot(x - centre);
+        Some(if normal.dot(along) < 0.0 { -past } else { past })
+    };
+    let tol = target.tolerance();
+    let mut out = Vec::new();
+    for pair in sections.windows(2) {
+        let [(t0, at0, beyond0), (t1, at1, beyond1)] = *pair else {
+            continue;
+        };
+        if !(beyond0 || beyond1) {
+            continue;
+        }
+        let along = at1[0] - at0[0];
+        // the box of the two balls
+        let least = |a: f64, b: f64| if a < b { a } else { b };
+        let ball = Vec3::new(own, own, own);
+        let (c0, c1) = (at0[0], at1[0]);
+        let lo = Point3::new(least(c0.x, c1.x), least(c0.y, c1.y), least(c0.z, c1.z)) - ball;
+        let hi = Point3::new(
+            smos_max(c0.x, c1.x),
+            smos_max(c0.y, c1.y),
+            smos_max(c0.z, c1.z),
+        ) + ball;
+        let mut through: Vec<Point3> = Vec::new();
+        for face in cache.faces.iter().filter(|f| faces.decides(f.id)) {
+            let Some(b) = &face.bbox else {
+                continue;
+            };
+            let from = Point3::new(
+                smos_max(b.min.x, lo.x),
+                smos_max(b.min.y, lo.y),
+                smos_max(b.min.z, lo.z),
+            );
+            let to = Point3::new(
+                least(b.max.x, hi.x),
+                least(b.max.y, hi.y),
+                least(b.max.z, hi.z),
+            );
+            if from.x <= to.x && from.y <= to.y && from.z <= to.z {
+                through.push((from + to) * 0.5);
+            }
+        }
+        for x in through {
+            k.check_cancelled(OP)?;
+            let (Some(before), Some(after)) = (past(at0, along, x), past(at1, along, x)) else {
+                continue;
+            };
+            if !(before * after < 0.0) {
+                continue;
+            }
+            let (mut a, mut b, mut t) = (t0, t1, 0.5 * (t0 + t1));
+            for _ in 0..STATION_BISECTIONS {
+                t = 0.5 * (a + b);
+                let own_section = section_points(k, target, solver, edge_curve, t, None, false)?;
+                let own_section = own_section.as_ref();
+                let section =
+                    station_section(k, target, cache, solver, edge_curve, t, own_section)?;
+                let Some(here) = section.and_then(|s| past(s.at, along, x)) else {
+                    break;
+                };
+                if here.abs() <= tol {
+                    break;
+                }
+                if here * before > 0.0 {
+                    a = t;
+                } else {
+                    b = t;
+                }
+            }
+            out.push(t);
+        }
+    }
+    Ok(out)
 }
 
 /// The ball's section at the edge's `t` on `supports` (their faces `pair`), from the solver as
@@ -3396,7 +3504,25 @@ pub(crate) fn band_breaks_through_the_part_cached(
     let mut out: Option<BandCut> = None;
     let mut near: Option<TsectPnt> = None;
     let sym_sec = SymmetricSection::try_new(k, target, cache, solver, &curve, &ivl, own)?;
-    for t in stations {
+    // the sections found, and whether the stations between them were looked for
+    let mut found: Vec<(f64, [Point3; 3], bool)> = Vec::new();
+    let mut between = false;
+    let mut next = 0;
+    loop {
+        let Some(&t) = stations.get(next) else {
+            if between {
+                break;
+            }
+            between = true;
+            if found.iter().any(|&(_, _, beyond)| beyond) {
+                found.sort_by(|a, b| a.0.total_cmp(&b.0));
+                stations.extend(stations_through_faces(
+                    k, target, cache, solver, &curve, own, &faces, &found,
+                )?);
+            }
+            continue;
+        };
+        next += 1;
         k.check_cancelled(OP)?;
         faces.usable.clear();
         let at_pt = if band.is_some() || sym_sec.is_some() {
@@ -3436,6 +3562,9 @@ pub(crate) fn band_breaks_through_the_part_cached(
                 &mut near,
                 false,
             )?;
+            if let Some(at) = judged.at {
+                found.push((t, at, judged.beyond));
+            }
             judged.found && !judged.keeps
         };
         if !breaks_through {
