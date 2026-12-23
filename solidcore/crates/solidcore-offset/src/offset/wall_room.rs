@@ -216,13 +216,15 @@ impl FaceSet {
     }
 
     /// Asks each face once for its closest point to its box's middle: what a face's first solve
-    /// makes on the body (its trim) is then there for every later one.
+    /// makes on the body (its trim) is then there for every later one. Only a stop is passed up
+    /// (cancelled, or out of fuel): a face that fails here may be one no search needs, and a
+    /// search that does need it meets the error itself.
     fn ask_each(&self, k: &Kernel, live: &LiveBrepObjects<'_, '_>) -> Result<()> {
         for ((&f, shape), &(lo, hi)) in self.faces.iter().zip(&self.shapes).zip(&self.boxes) {
             k.check_cancelled(OP)?;
             let middle = lo + (hi - lo) * 0.5;
             match face_closest_point_in_shape(k, shape, live, (ONE, f), middle) {
-                Err(e) if !e.is_operation_failure() => return Err(e),
+                Err(e) if e.is_cancelled() => return Err(e),
                 _ => {}
             }
         }
