@@ -15307,6 +15307,72 @@ fn issue_31839_sphere_nearly_tangent_to_cone_base_circle_step_nurb() {
     );
 }
 
+/// #29915: a cone of base radius 30 and height 40 intersected with a ball about its apex that
+/// reaches `e` past the base. For `e` of exactly 0.00002, the sum of the two edges' tolerances,
+/// the ball's lowest point is that far from the base, and the side of the base the ball is on was
+/// read there from their directions, which are parallel: rounding decided it, at some positions
+/// wrongly, the disc the ball cuts from the base was dropped, and the cut was refused ("every
+/// region of it is void").
+/// By hand, with ρ = 40 + e: the sector 2π ρ³ (1 − 0.8) / 3 less the cap π e² (3ρ − e) / 3 below
+/// the base, 26808.297522989 for 0.00002.
+#[test]
+fn a_ball_about_a_cones_apex_reaching_twice_the_tolerance_past_the_base_is_cut_at_every_position() {
+    all_fixes();
+    let mut wrong = Vec::new();
+    for at in [
+        [0.0, 0.0, 0.0],
+        [1000.0, 0.0, 50_000.0],
+        [100_000.0, 0.0, 50_000.0],
+        [100_000.0, -200_000.0, 49_000.0],
+        [100_000.0, -200_000.0, 50_000.0],
+        [100_000.0, -200_000.0, 55_000.0],
+        [100_000.0, -200_000.0, 60_000.0],
+    ] {
+        let [x, y, z] = at;
+        let line = |start: [f64; 3], end: [f64; 3]| Curve::Line { start, end };
+        let (rim, apex) = ([x + 30.0, y, z], [x, y, z + 40.0]);
+        let section = [line(at, rim), line(rim, apex), line(apex, at)];
+        let rim = [x, y + 30.0, z];
+        let quarter = [line(at, rim), line(rim, apex), line(apex, at)];
+        for e in [1.99e-5, 2e-5, 2.01e-5] {
+            let reach = 40.0 + e;
+            let want =
+                2.0 * PI * reach * reach * reach * 0.2 / 3.0 - PI * e * e * (3.0 * reach - e) / 3.0;
+            for (how, cone) in [
+                ("made", make_cone(at, 30.0, 0.0, 40.0).unwrap()),
+                (
+                    "turned",
+                    revolve(&section, at, [0.0, 0.0, 1.0], TAU, true).unwrap(),
+                ),
+                (
+                    "turned the other way, as SolidCraft's Cone",
+                    revolve(&section, at, [0.0, 0.0, -1.0], TAU, true).unwrap(),
+                ),
+                (
+                    "that one a quarter turn on (#31834)",
+                    revolve(&quarter, at, [0.0, 0.0, -1.0], TAU, true).unwrap(),
+                ),
+            ] {
+                let ball = make_sphere(apex, reach).unwrap();
+                match boolean(round_tripped(&cone), ball, BooleanOp::Intersect) {
+                    Ok(Some(got)) => {
+                        let report = got.check(CheckLevel::All).unwrap();
+                        let (n, v) = (got.solid_count().unwrap(), volume(&got));
+                        if !report.is_valid() || n != 1 || (v - want).abs() > 1e-9 * want {
+                            wrong.push(format!(
+                                "{how} at {at:?}, {e}: {n} solids of {v}, by hand {want}: {}",
+                                report.text
+                            ));
+                        }
+                    }
+                    other => wrong.push(format!("{how} at {at:?}, {e}: {other:?}")),
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// #32157: intersecting a block holding a spherical void of radius `r` with a concentric ball
 /// of radius `r + 0.00002` produces a valid spherical shell 0.00002 thick. Its inner-shell
 /// containment check (`SmBrep::Test #12`, `is_inner_shell_of`) must keep the ray's crossings
