@@ -163,7 +163,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&GROUP_CONTRACT)
         .output(output_schema_for::<TimelineGroupMade>)
-        .params("name?; features?: [id|name]; joints?: [id|name]; groups?: [folder ids]; parent?: folder id (features and joints leave any other timeline folder)"),
+        .params("name?; features?: [id|name]; joints?: [id|name]; groups?: [folder ids]; parent?: folder id (left out: the innermost folder that already holds all the features and groups given, else the top level; null: the top level) (features and joints leave any other timeline folder)"),
     CommandSpec::new("timeline.ungroup", "Remove Feature Folders", crate::checked!("timeline.ungroup", ungroup))
         .icon("folder")
         .doc_only()
@@ -636,6 +636,8 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
     s.prune_sheet_sketch_edit();
     s.pending_moves = snap.pending_moves;
     s.exploded = snap.exploded;
+    // A view deleted since has no id to name: the placements decide, as they did before this was kept.
+    s.exploded_view = snap.exploded_view.filter(|id| s.doc.assembly.exploded.iter().any(|v| v.id == *id));
     s.pending_move_records = snap.pending_move_records;
     s.pending_joint_bases = snap.pending_joint_bases;
     s.last_capture_state = snap.last_capture_state;
@@ -847,6 +849,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     super::joints::delete_joints(s.doc_mut(), &joints);
+    s.visibility.hidden_joints.retain(|hidden| !joints.contains(hidden));
     let mut gone = Vec::new();
     for id in ids {
         if s.doc.feature(id).is_some() {
@@ -1098,6 +1101,36 @@ fn not_contiguous(folders: &[solidcraft_doc::TimelineGroup], id: ObjectId, cmd: 
     bad(cmd, format!("timeline folder `{name}` must contain one contiguous run of features"))
 }
 
+/// Why the new folder `made` cannot be made: the folder `broken` of `folders` would not hold one
+/// run of features. A folder around the new one, or the new one itself, was given features that
+/// are not next to each other; any other folder would lose features from between those it keeps.
+fn cannot_group(folders: &[solidcraft_doc::TimelineGroup], made: ObjectId, broken: ObjectId, cmd: &str) -> EngineError {
+    match split_folder(folders, made, broken) {
+        Some(name) => bad(
+            cmd,
+            format!(
+                "grouping these features would split timeline folder `{name}`: it would keep features on both sides of them. Make the new folder inside `{name}` instead (`parent`: {broken})"
+            ),
+        ),
+        None => not_contiguous(folders, broken, cmd),
+    }
+}
+
+/// The name of the folder `broken` when making the folder `made` would split it: `broken` is
+/// neither `made` nor a folder around it, so it only lost features.
+fn split_folder(folders: &[solidcraft_doc::TimelineGroup], made: ObjectId, broken: ObjectId) -> Option<&str> {
+    let parents: std::collections::BTreeMap<ObjectId, Option<ObjectId>> = folders.iter().map(|folder| (folder.id, folder.parent)).collect();
+    let mut at = Some(made);
+    for _ in 0..=folders.len() {
+        let Some(id) = at else { break };
+        if id == broken {
+            return None;
+        }
+        at = parents.get(&id).copied().flatten();
+    }
+    folders.iter().find(|folder| folder.id == broken).map(|folder| folder.name.as_str())
+}
+
 /// The design's folders once `folder` is added, taking its features and joints out of any other
 /// folder and becoming the parent of the folders `groups` (whose features and joints it then holds
 /// through them), and the first folder that would no longer be one run of features, if any.
@@ -1163,11 +1196,10 @@ impl Session {
         let trial = solidcraft_doc::TimelineGroup { id: TRIAL_FOLDER, name: String::new(), parent, features: features.to_vec(), joints: Vec::new() };
         let (folders, broken) = folders_with(&self.doc, trial, &[]);
         let broken = broken?;
-        if broken == TRIAL_FOLDER {
-            return Some("The features aren't next to each other in the history".into());
-        }
-        let name = folders.iter().find(|folder| folder.id == broken).map_or("", |folder| folder.name.as_str());
-        Some(format!("Folder {name} would no longer hold one run of features"))
+        Some(match split_folder(&folders, TRIAL_FOLDER, broken) {
+            Some(name) => format!("Grouping these features would split folder {name}"),
+            None => "The features aren't next to each other in the history".into(),
+        })
     }
 }
 
@@ -1187,7 +1219,9 @@ fn group(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let id = s.doc_mut().new_object_id()?;
     let parent = match p.get("parent") {
-        Some(Value::Null) | None => None,
+        // Features of one folder are grouped inside it: a folder outside it would split it (#35975).
+        None => solidcraft_doc::common_timeline_group(&s.doc.timeline_groups, &features, &groups),
+        Some(Value::Null) => None,
         Some(_) => Some(timeline_group_id_field(s, p, "parent", cmd)?),
     };
     if let Some(parent) = parent
@@ -1198,7 +1232,7 @@ fn group(s: &mut Session, p: &Value) -> Result<Value> {
     let folder = solidcraft_doc::TimelineGroup { id, name: name.clone(), parent, features, joints };
     let (folders, broken) = folders_with(&s.doc, folder, &groups);
     if let Some(broken) = broken {
-        return Err(not_contiguous(&folders, broken, cmd));
+        return Err(cannot_group(&folders, id, broken, cmd));
     }
     s.doc_mut().timeline_groups = folders;
     reply(cmd, TimelineGroupMade { group: id, name, parent, groups, param_warnings: Vec::new() })
@@ -2336,7 +2370,7 @@ fn feature_info(s: &Session, f: &Feature, rolled_back: bool) -> Result<FeatureIn
         error: r.and_then(|r| r.error.clone()),
         error_code: r.and_then(|r| r.error_code.as_ref()).map(Into::into),
         warning: r.and_then(|r| r.warning.clone()),
-        note: r.and_then(solidcraft_doc::FeatureResult::info_note),
+        note: r.and_then(|r| r.info_note(&s.doc)),
         report: feature_report(s, &f.kind, f.id),
     })
 }
@@ -3185,7 +3219,7 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
             turn,
             tangent_chain,
             edge_radii,
-            overflow,
+            overflow: _,
             saved_radii: _,
         } => {
             let to = target.unwrap_or(BlendTarget::Chamfer);
@@ -3221,9 +3255,6 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
                 FilletTurn::Mitre => warnings.push("dropped fillet turn setting (`mitre`), which chamfer does not support".into()),
                 FilletTurn::Swept => warnings.push("dropped fillet turn setting (`swept`), which chamfer does not support".into()),
             }
-            if *overflow != FilletOverflow::NEW {
-                warnings.push("dropped fillet overflow setting (`roll_past`), which chamfer does not support".into());
-            }
             Ok((
                 BlendTarget::Fillet,
                 BlendTarget::Chamfer,
@@ -3238,11 +3269,13 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
                     // Made now, so measured as a new chamfer is.
                     measure: solidcraft_doc::ChamferMeasure::NEW,
                     corner: solidcraft_doc::ChamferCorner::Mitre,
+                    // As a new chamfer: past the far edge, which is also what `roll_past` asks.
+                    overflow: FilletOverflow::NEW_CHAMFER,
                 },
                 warnings,
             ))
         }
-        FeatureKind::Chamfer { edges, distance, distance2, angle, flip, body, tangent_chain, measure: _, corner } => {
+        FeatureKind::Chamfer { edges, distance, distance2, angle, flip, body, tangent_chain, measure: _, corner, overflow: _ } => {
             let to = target.unwrap_or(BlendTarget::Fillet);
             if to == BlendTarget::Chamfer {
                 return Err("feature is already a chamfer".into());

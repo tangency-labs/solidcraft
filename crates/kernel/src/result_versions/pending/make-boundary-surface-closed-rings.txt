@@ -1,0 +1,1 @@
+make: a curve network whose curves of one direction are closed builds a tube, periodic round them, where it was refused (#34061); the sides proved for edge tolerances are the curves the kernel placed there, so a network given out of order proves its real end curves

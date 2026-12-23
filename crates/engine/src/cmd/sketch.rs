@@ -676,6 +676,9 @@ impl EditSteps {
         if !links_fresh {
             super::sketch_project::refresh(s, doc, id, &mut sk);
         }
+        if strict && let Some(shown) = shown_if_shrunk(s, doc, id, live_driven.as_ref(), &sk) {
+            sk = shown;
+        }
         // The stored sketch is solved for its stored values.
         let stored = sk.driving_values();
         // The constraints the sketch has before the edit: a conflict message must not name one the
@@ -764,6 +767,32 @@ impl EditSteps {
         sketch_store::checked(sk)?;
         Ok(rep)
     }
+}
+
+/// The stored sketch `sk` solved, when solving it as it is shrinks a curve to a point: `None`
+/// when it shrinks none, does not solve or throws points far away. An edit that isn't strict
+/// stores such a sketch as it was before the solve ([`settle`]), so the curve has a stored length
+/// and shows with none. A strict edit starts from the sketch as it shows, as a sheet sketch's
+/// edits do: from the stored length, each one shrank the curve again and was refused for it,
+/// whatever it changed (#33391).
+fn shown_if_shrunk(
+    s: &Session,
+    doc: &solidcraft_doc::Document,
+    id: u64,
+    live_driven: Option<&std::collections::BTreeMap<String, solidcraft_doc::expr::Value>>,
+    sk: &Sketch,
+) -> Option<Sketch> {
+    // The evaluated sketch says whether a curve shrank, so any other sketch costs no solve here.
+    shrunk(sk, &s.model.state().sketch(id)?.sketch)?;
+    let mut solved = sk.clone();
+    solved.refresh_offsets().ok()?;
+    #[cfg(test)]
+    solve_counts::record(Analysis::StatusOnly);
+    let values = doc.param_values_with(live_driven).0;
+    let rep = doc.solve_sketch_with_analysis(&values, &mut solved, &sk.driving_values(), None, Analysis::StatusOnly).ok()?;
+    // Its 3D curves are checked against the stored ones here: the edit's own check compares with
+    // the sketch it starts from, so a 3D curve this solve moved too far would pass it.
+    (rep.keeps_orientation() && shrunk(sk, &solved).is_some() && !flung(sk, &solved) && wire_collapse(sk, &solved).is_none()).then_some(solved)
 }
 
 /// An edit's solve outcome: with `strict`, a solve that fails or turns the sketch over is an
@@ -1134,7 +1163,7 @@ fn can_merge_points(sk: &Sketch, survive: usize, remove: usize) -> bool {
     })
 }
 
-fn merge_points(sk: &mut Sketch, survive: usize, remove: usize) -> Option<usize> {
+pub(super) fn merge_points(sk: &mut Sketch, survive: usize, remove: usize) -> Option<usize> {
     if !can_merge_points(sk, survive, remove) {
         return None;
     }
@@ -1994,6 +2023,7 @@ fn entry_point(s: &Session, working_features: std::collections::BTreeSet<u64>) -
         restore_marker: None,
         pending_moves: s.pending_moves.clone(),
         exploded: s.exploded.clone(),
+        exploded_view: s.exploded_view,
         pending_move_records: s.pending_move_records.clone(),
         pending_joint_bases: s.pending_joint_bases.clone(),
         last_capture_state: s.last_capture_state.clone(),
@@ -2238,6 +2268,7 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
             active_sheet_sketch: s.active_sheet_sketch.clone(),
             pending_moves: entry.pending_moves.clone(),
             exploded: entry.exploded.clone(),
+            exploded_view: entry.exploded_view,
             pending_move_records: entry.pending_move_records.clone(),
             pending_joint_bases: entry.pending_joint_bases.clone(),
             last_capture_state: entry.last_capture_state.clone(),

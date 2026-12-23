@@ -4722,19 +4722,22 @@ fn plan_face_split(
     } else {
         // The face's grid lines, divided only as far as a layout reads them. The bound that thins
         // them is named whether one does or not; a plane's boundary alone has none to name.
+        let quad = if ranges.len() == 1 && !seamed && !bare {
+            grid::quad(&uvs)
+        } else {
+            None
+        };
         let mut division = division::Division::new(s, bbox, rules, h);
-        if !bare && let Some(cap) = division.thin(&uvs) {
+        let grid_cap = if quad.is_some() {
+            grid::MAX_STRUCTURED_GRID
+        } else {
+            grid::MAX_FACE_GRID
+        };
+        if !bare && let Some(cap) = division.thin_to(&uvs, grid_cap) {
             caps.push(cap);
         }
-        let structured = match (
-            ranges.len(),
-            if seamed || bare {
-                None
-            } else {
-                grid::quad(&uvs)
-            },
-        ) {
-            (1, Some(q)) => {
+        let structured = match quad {
+            Some(q) => {
                 // Interior lines: the boundary's own where opposite sides agree (refined where the
                 // surface turns more between them inside the face), else the division.
                 let lines = |d: usize| {
@@ -4770,9 +4773,17 @@ fn plan_face_split(
                         &grid::interior(lu, bbox[0]),
                         &grid::interior(lv, bbox[1]),
                     )
+                    .or_else(|| {
+                        grid::structured(
+                            &uvs,
+                            &q,
+                            &grid::interior(division.lines(0).to_vec(), bbox[0]),
+                            &grid::interior(division.lines(1).to_vec(), bbox[1]),
+                        )
+                    })
                 })
             }
-            _ => None,
+            None => None,
         };
         let structured = match structured {
             // A flat face with no size asked of it is its boundary alone (the Delaunay below).

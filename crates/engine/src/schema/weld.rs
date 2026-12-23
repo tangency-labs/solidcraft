@@ -550,6 +550,94 @@ mod tests {
         let notes = reply["notes"].as_array().unwrap_or_else(|| panic!("{reply}"));
         assert!(notes.iter().filter_map(serde_json::Value::as_str).any(|n| n.contains("longer than the thinner part")), "{reply}");
     }
+    /// #24180 W59: a fillet with legs of 4 on Web's right side (x = 4) and the base, copied
+    /// mirrored about x = 20 onto Web 2 (x from 36 to 44) and moved 50 along x onto Web 3 (x from
+    /// 46 to 54): each copy is the next number, finds its faces on its own web and the base, builds
+    /// a bead of the same volume (8 × 40 = 320) and undoes in one step. A copy onto a part its
+    /// point misses, in place on its own parts, or with both an offset and a mirror is refused,
+    /// and nothing is saved.
+    #[test]
+    fn weld_copy_mirrors_or_moves_a_weld_onto_other_parts() {
+        let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
+        s.execute("solid.box", &json!({"length":100,"width":40,"height":8,"corner":[-30,-20,0],"operation":"new","body_name":"Base"})).unwrap();
+        for (name, x) in [("Web", -4), ("Web 2", 36), ("Web 3", 46)] {
+            s.execute("solid.box", &json!({"length":8,"width":40,"height":32,"corner":[x,-20,8],"operation":"new","body_name":name})).unwrap();
+        }
+        let state = s.model.state();
+        let (web, base) = (&state.body("Web").unwrap().body, &state.body("Base").unwrap().body);
+        let side = web.face_hits_by_ray([20.0, 5.0, 20.0], [-1.0, 0.0, 0.0]).unwrap().into_iter().find(|h| (h.point[0] - 4.0).abs() < 1e-6).unwrap();
+        let top = base.face_hits_by_ray([6.0, 5.0, 50.0], [0.0, 0.0, -1.0]).unwrap().into_iter().find(|h| (h.point[2] - 8.0).abs() < 1e-6).unwrap();
+        let weld = json!({"weld_type":"fillet","size":{"z":4},"face":"flat","picks":{"line":[
+            {"face":side.point,"body":"Web","index":side.face},
+            {"face":top.point,"body":"Base","index":top.face}
+        ]}});
+        let id = s.execute("weld.create", &weld).unwrap()["id"].as_u64().unwrap();
+        let schema = serde_json::to_value(output_schema_for::<WeldCopied>()).unwrap();
+        let mirrored = s.execute("weld.copy", &json!({"id":id,"parts":{"Web":"Web 2"},"mirror":{"point":[20,0,0],"normal":[1,0,0]}})).unwrap();
+        assert!(conforms(&schema, &schema, &mirrored), "{mirrored}");
+        assert_eq!(mirrored["number"], "W2", "{mirrored}");
+        let moved = s.execute("weld.copy", &json!({"id":id,"parts":{"Web":"Web 3"},"offset":[50,0,0]})).unwrap();
+        assert_eq!(moved["number"], "W3", "{moved}");
+        let reply = s.execute("weld.status", &json!({})).unwrap();
+        let built: Vec<&str> = reply["welds"].as_array().unwrap().iter().filter_map(|w| w["status"].as_str()).collect();
+        assert_eq!(built, ["built", "built", "built"], "{reply}");
+        // beads are for display only (#29046): read from the drawn beads, not the model
+        let beads = s.weld_beads();
+        for bead in ["W1 fillet 1", "W2 fillet 1", "W3 fillet 1"] {
+            let volume = beads.iter().find(|b| b.name == bead).unwrap_or_else(|| panic!("{bead}")).body.volume_at(1e-9).unwrap();
+            assert!((volume - 320.0).abs() < 1e-6, "{bead}: {volume}");
+        }
+        let copied = |n: usize| s.doc.welds[n].settings.picks["line"].iter().map(|p| p.body.clone().unwrap_or_default()).collect::<Vec<_>>();
+        assert_eq!(copied(1), ["Web 2", "Base"]);
+        assert_eq!(copied(2), ["Web 3", "Base"]);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.welds.len(), 2, "one undo step");
+
+        let before = s.doc.clone();
+        let missed = s.execute("weld.copy", &json!({"id":id,"parts":{"Web":"Web 2"},"offset":[0,0,100]}));
+        assert!(missed.as_ref().is_err_and(|e| e.to_string().contains("lands on no face")), "{missed:?}");
+        let twice = s.execute("weld.copy", &json!({"id":id}));
+        assert!(twice.as_ref().is_err_and(|e| e.to_string().contains("twice")), "{twice:?}");
+        let both = s.execute("weld.copy", &json!({"id":id,"offset":[1,0,0],"mirror":{"point":[0,0,0],"normal":[1,0,0]}}));
+        assert!(both.is_err(), "{both:?}");
+        // a zero offset, or a part map naming the same parts, leaves every pick where it is
+        for in_place in [json!({"id":id,"offset":[0,0,0]}), json!({"id":id,"parts":{"Web":"Web"}})] {
+            let got = s.execute("weld.copy", &in_place);
+            assert!(got.as_ref().is_err_and(|e| e.to_string().contains("twice")), "{in_place}: {got:?}");
+        }
+        let flat = s.execute("weld.copy", &json!({"id":id,"parts":{"Web":"Web 2"},"mirror":{"point":[20,0,0],"normal":[0,0,0]}}));
+        assert!(flat.as_ref().is_err_and(|e| e.to_string().contains("no length")), "{flat:?}");
+        assert_eq!(s.doc, before, "nothing saved");
+        // a part hung 6 mm over the base: the picks land on both, but no bead of 4 bridges the gap, so
+        // the copy is refused, as weld.create refuses a weld that does not build, and nothing is saved
+        s.execute("solid.box", &json!({"length":8,"width":40,"height":26,"corner":[56,-20,14],"operation":"new","body_name":"Hung"})).unwrap();
+        let before = s.doc.clone();
+        let hung = s.execute("weld.copy", &json!({"id":id,"parts":{"Web":"Hung"},"offset":[60,0,0]}));
+        assert!(hung.as_ref().is_err_and(|e| !e.to_string().contains("lands on no")), "the builder refuses it: {hung:?}");
+        assert_eq!(s.doc, before, "nothing saved");
+
+        // review on #32707: the copy starts from where the weld is now. Web made 10 long, its side
+        // face moves from x = 4 to x = 6; mirrored about x = 26 it lands on Web 3's face at x = 46 (W2
+        // welds Web 2's at x = 36)
+        // picks made in the panel carry their names; these, made without, are named on the parts as
+        // they are (a pick with no name is found again only where it was picked, #27177)
+        let named = {
+            let state = s.world_state().unwrap();
+            let parts: Vec<_> = state.bodies.iter().collect();
+            solidcraft_doc::weld_follow::follow_picks(&s.doc.welds[0].settings, &parts).unwrap()
+        };
+        s.doc_mut().welds[0].settings = named;
+        let web_box = s.doc.features[1].id;
+        s.execute("timeline.edit", &json!({"feature": web_box.to_string(), "set": {"length": 10}})).unwrap();
+        let after = s.execute("weld.copy", &json!({"id":id,"parts":{"Web":"Web 3"},"mirror":{"point":[26,0,0],"normal":[1,0,0]}})).unwrap();
+        let reply = s.execute("weld.status", &json!({})).unwrap();
+        let built: Vec<&str> = reply["welds"].as_array().unwrap().iter().filter_map(|w| w["status"].as_str()).collect();
+        assert_eq!(built, ["built", "built", "built"], "{reply}");
+        let copy = s.doc.welds.iter().find(|w| Some(w.id) == after["id"].as_u64()).unwrap();
+        let on_web = copy.settings.picks["line"].iter().find(|p| p.body.as_deref() == Some("Web 3")).unwrap();
+        assert!(on_web.face.is_some_and(|q| (q[0] - 46.0).abs() < 1e-6), "{on_web:?}");
+        assert!(s.doc.welds[0].settings.picks["line"][0].face.is_some_and(|q| (q[0] - 4.0).abs() < 1e-6), "the source weld is not written");
+    }
     /// #24180 W19 item 2: a hole through the base under the fillet's leg (x from 5 to 9, y from 5
     /// to 13), not crossing the joint: the weld is built over it and its note names the part.
     #[test]
@@ -978,7 +1066,7 @@ mod tests {
         }
     }
 }
-use super::types::{LengthExpr, NumberExpr, Point3};
+use super::types::{Direction3, LengthExpr, NumberExpr, Point3};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -1454,6 +1542,43 @@ pub struct WeldDeleted {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
+/// Copy a weld moved by an offset or mirrored about a plane, onto the same or other parts
+/// (#24180 W59): each of its picks found again where its point lands.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct WeldCopyParams {
+    /// The weld to copy.
+    pub id: u64,
+    /// Part names to put in place of the weld's own, `{"Web": "Web 2"}`; a part not named stays.
+    #[serde(default)]
+    pub parts: BTreeMap<String, String>,
+    /// [x, y, z] mm: the copy moved by this.
+    #[serde(default)]
+    pub offset: Option<Point3>,
+    /// The copy mirrored about this plane.
+    #[serde(default)]
+    pub mirror: Option<WeldMirrorPlane>,
+}
+/// A plane to mirror a weld about: through `point`, square to `normal`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct WeldMirrorPlane {
+    pub point: Point3,
+    pub normal: Direction3,
+}
+/// The copy made.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldCopied {
+    pub id: u64,
+    pub number: String,
+    /// What the builder tells of the copy's bead, as weld.create's `notes`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
 /// Set, clear or read the design's weld sequence (#24180 W55).
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1773,7 +1898,9 @@ pub struct WeldStatusEntry {
     /// stops_past_fillet_angle: round a tube on a tube joint `joint`'s bead stops where the faces
     /// open past `degrees`, per `source`, and a groove weld is needed beyond;
     /// stops_where_leg_leaves_face: round a tube on a tube joint `joint`'s bead stops where a leg
-    /// runs off its face, the faces meeting at `degrees`).
+    /// runs off its face, the faces meeting at `degrees`;
+    /// stack_differs: spot `spot` goes through `count` sheets, spot `first_spot`,
+    /// the first that joins a stack, through `first_count`, 2T or 3T, #24180 W49).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<WeldStatusNote>,
     /// For every status but built: true when its bead on show is its last good shape (drawn in the theme's error colour),
@@ -1788,7 +1915,8 @@ pub struct WeldStatusNote {
     pub values: std::collections::BTreeMap<String, f64>,
     /// Words the note names (hole_under_toe: `part`, the part the hole is in;
     /// concavity_past_standard: `source`, the standard's rows; joints_lost: `why`, the first lost
-    /// joint's reason).
+    /// joint's reason; stack_differs: `sheets` and `first`, the parts of that spot's stack and of
+    /// spot `first_spot`'s, top sheet first).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub words: std::collections::BTreeMap<String, String>,
 }
