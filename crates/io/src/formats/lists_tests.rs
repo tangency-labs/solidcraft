@@ -55,6 +55,7 @@ fn every_file_name_opens_as_it_always_has() {
         ("a.stl", "stl Mesh", "mesh"),
         ("a.3mf", "3mf Mesh", "mesh"),
         ("a.obj", "obj Mesh", "mesh"),
+        ("a.osd", "osd Mesh", "mesh"),
         ("a.glb", "gltf Mesh", "mesh gltf"),
         ("a.gltf", "gltf Mesh", "mesh gltf"),
         ("a.usd", "usd Mesh", "mesh usd"),
@@ -74,7 +75,6 @@ fn every_file_name_opens_as_it_always_has() {
         ("a.sdf", "-", ""),
         ("a.xml", "-", ""),
         // Not ours: another program's, no extension, or a version number that is not Creo's.
-        ("a.osd", "-", ""),
         ("a.sldprt", "-", ""),
         ("a.x_t", "-", ""),
         ("a.sat", "-", ""),
@@ -101,7 +101,7 @@ fn every_file_name_opens_as_it_always_has() {
 
 #[test]
 fn the_open_and_import_lists_are_these() {
-    let import = "step stp igs iges fcstd 3dm prt asm kicad_pcb kicad_pro stl 3mf obj glb gltf usd usda usdc usdz ply pcd e57 xyz pts asc";
+    let import = "step stp igs iges fcstd 3dm prt asm kicad_pcb kicad_pro stl 3mf obj osd glb gltf usd usda usdc usdz ply pcd e57 xyz pts asc";
     assert_eq!(open_extensions(true).join(" "), format!("sc scprt scasm solidcraft json scdwg {import} dxf svg"));
     assert_eq!(import_extensions(true).join(" "), import);
     let without = import.replace("fcstd 3dm prt asm ", "");
@@ -120,7 +120,7 @@ fn the_open_dialogs_groups_are_these() {
         "FreeCAD and Rhino: fcstd 3dm",
         "Creo: prt asm",
         "KiCad PCB: kicad_pcb kicad_pro",
-        "Mesh (3MF, STL, OBJ, glTF): stl 3mf obj glb gltf",
+        "Mesh (3MF, STL, OBJ, glTF): stl 3mf obj osd glb gltf",
         "OpenUSD: usd usda usdc usdz",
         "Point cloud (PLY, PCD, E57, XYZ, PTS, ASC): ply pcd e57 xyz pts asc",
         "Sketch drawings (DXF, SVG): dxf svg",
@@ -151,6 +151,7 @@ fn each_format_offers_these_options() {
         "stl | STL | ",
         "3mf | 3MF | ",
         "obj | OBJ | ",
+        "osd | SprutCAM OSD | ",
         "gltf | glTF | up",
         "usd | OpenUSD | geometry",
         "ply | PLY point cloud | ",
