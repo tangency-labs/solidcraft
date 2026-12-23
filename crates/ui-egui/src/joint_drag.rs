@@ -9,17 +9,17 @@
 //! design (`ComputedCommands::execute_step`): the frames are shown as the others are, the parts
 //! moved on the GPU, and the release takes the copy's design as the drag's one undo step, so the
 //! design and the view's scene are not rebuilt at each pointer move. Escape leaves the design as
-//! it was. `SOLIDCRAFT_CONTACT_DRAG_ON_DESIGN=1` runs such a drag's frames on the design instead,
-//! as before. A drag runs its frames on the design, as every drag did before #6325, when it begins
-//! while moves are shown but not captured (a free move, or an exploded view that leaves the
-//! grabbed part in place), whose shown frames would start from where the design has the parts, in
-//! a design with more joints than the release's `from` takes, and with the assembly's Move handles
-//! open or a component active in its place: its first frame that moves adds the undo step, the
-//! later frames keep that one, and Escape ends it where it is, as letting go does. With contact
-//! sets on, a frame checks at most [`FRAME_CHECKS`] positions for contact: where the pointer is
-//! further ahead, the part goes part of the way and trails it, and the next frames, run at once
-//! with the pointer still, go on until it catches up. Letting go leaves it where the last frame
-//! put it.
+//! it was. Tests can run such a drag's frames on the design instead, through the thread-local
+//! `ON_THE_DESIGN`, to compare the two ways. A drag runs its frames on the design, as every drag
+//! did before #6325, when it begins while moves are shown but not captured (a free move, or an
+//! exploded view that leaves the grabbed part in place), whose shown frames would start from where
+//! the design has the parts, in a design with more joints than the release's `from` takes, and with
+//! the assembly's Move handles open or a component active in its place: its first frame that moves
+//! adds the undo step, the later frames keep that one, and Escape ends it where it is, as letting
+//! go does. With contact sets on, a frame checks at most [`FRAME_CHECKS`] positions for contact:
+//! where the pointer is further ahead, the part goes part of the way and trails it, and the next
+//! frames, run at once with the pointer still, go on until it catches up. Letting go leaves it
+//! where the last frame put it.
 //! A part a shown exploded view moves apart still drags where it is drawn: the grabbed point is
 //! taken with the shown placement, and the reach asks for the pointer's point less the shift the
 //! view adds (#25873).
@@ -198,31 +198,18 @@ fn turned(v: Vec3, k: Vec3, angle: f64) -> Vec3 {
     v * cos + k.cross(v) * sin + k * (k.dot(v) * (1.0 - cos))
 }
 
-/// Whether drags with contact sets on run their frames on the design, as before, rather than on a
-/// copy of it: `SOLIDCRAFT_CONTACT_DRAG_ON_DESIGN=1`, read once. Tests set it for their own thread
-/// (`ON_THE_DESIGN`).
-fn contact_drags_on_the_design() -> bool {
-    #[cfg(test)]
-    let on = ON_THE_DESIGN.with(std::cell::Cell::get);
-    #[cfg(not(test))]
-    let on = {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("SOLIDCRAFT_CONTACT_DRAG_ON_DESIGN").is_ok_and(|v| v.trim() == "1"))
-    };
-    on
-}
-
 #[cfg(test)]
 thread_local! {
-    /// [`contact_drags_on_the_design`] for this test's thread: off unless a test turns it on.
+    /// Whether drags with contact sets on run their frames on the design, rather than on a copy of
+    /// it, on this test's thread: off unless a test turns it on, to compare the two ways.
     pub(crate) static ON_THE_DESIGN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether a drag's frames run on the design, as every drag's did before #6325, rather than
 /// being shown and applied on release:
-/// - with contact sets on, which stop a drag where parts touch, when
-///   `SOLIDCRAFT_CONTACT_DRAG_ON_DESIGN=1` asks for it ([`contact_drags_on_the_design`]); otherwise
-///   such a drag runs the command on a copy of the design ([`Checked`]);
+/// - in tests only, with contact sets on, which stop a drag where parts touch, when the test's
+///   thread asks for it (`ON_THE_DESIGN`); otherwise such a drag runs the command on a copy of the
+///   design ([`Checked`]);
 /// - while moves are shown but not captured (a free move, an exploded view that leaves the part
 ///   where it is): shown frames would solve from the design's placements, not the ones shown;
 /// - in a design with more joints that can move than the release's `from` takes, which could not
@@ -233,8 +220,11 @@ thread_local! {
 ///   the handles, and the sketches of the active component, are placed from the design.
 fn on_the_design(app: &SolveApp) -> bool {
     let s = &app.session;
-    (s.doc.assembly.contact_enabled && contact_drags_on_the_design())
-        || !s.pending_moves.is_empty()
+    #[cfg(test)]
+    if s.doc.assembly.contact_enabled && ON_THE_DESIGN.with(std::cell::Cell::get) {
+        return true;
+    }
+    !s.pending_moves.is_empty()
         || s.doc.assembly.joints.iter().filter(|j| !j.kind.dofs().is_empty()).count() > solidcraft_engine::cmd::MAX_REACH_JOINTS
         || app.viewport.joint_handles.is_some()
         || (s.active_component != 0 && s.active_occurrence_path.is_some())
@@ -1169,8 +1159,8 @@ mod tests {
         }
     }
 
-    /// Drags with contact sets on run their frames on the design on this test's thread, as
-    /// `SOLIDCRAFT_CONTACT_DRAG_ON_DESIGN=1` has them.
+    /// Drags with contact sets on run their frames on the design on this test's thread
+    /// ([`super::ON_THE_DESIGN`]).
     fn contact_drags_on_the_design() {
         super::ON_THE_DESIGN.with(|c| c.set(true));
     }
@@ -1466,8 +1456,8 @@ mod tests {
     }
 
     /// Drag modes which commit each frame have no scratch pose. A caller follows the committed
-    /// state there, and the existing drag still keeps one Undo step. (Contact sets on, their drags
-    /// run on the design: `SOLIDCRAFT_CONTACT_DRAG_ON_DESIGN=1`.)
+    /// state there, and the existing drag still keeps one Undo step. (Contact sets on, and
+    /// this test's thread runs their drags on the design.)
     #[test]
     fn a_committed_drag_reports_no_scratch_joint_pose() {
         contact_drags_on_the_design();
@@ -1563,13 +1553,12 @@ mod tests {
     }
 
     /// Undo during a drag whose frames run on the design (contact sets on, with
-    /// `SOLIDCRAFT_CONTACT_DRAG_ON_DESIGN=1`) takes the drag back and
-    /// ends it. Each frame of such a drag takes its own undo step off the top of the history and
-    /// puts it back; after the undo the step on top is the edit made before the drag, and the next
-    /// frame used to fold the drag into it, so one more undo took back that edit and the drag
-    /// together. Now the drag ends, and that edit keeps its own undo step. The edit before the
-    /// drag is a new parameter, or hiding the hinge, which leaves the design as it was: its undo
-    /// step goes back to the same design as the drag's.
+    /// [`super::ON_THE_DESIGN`] set) takes the drag back and ends it. Each frame of such a drag
+    /// takes its own undo step off the top of the history and puts it back; after the undo the step
+    /// on top is the edit made before the drag, and the next frame used to fold the drag into it,
+    /// so one more undo took back that edit and the drag together. Now the drag ends, and that edit
+    /// keeps its own undo step. The edit before the drag is a new parameter, or hiding the hinge,
+    /// which leaves the design as it was: its undo step goes back to the same design as the drag's.
     #[test]
     fn undo_during_a_drag_on_the_design_leaves_the_edit_before_it_alone() {
         for hide in [false, true] {
@@ -1830,9 +1819,9 @@ mod tests {
     }
 
     /// #14682 with #6325: with contact sets on, only `joint.reach` itself stops a drag where two
-    /// parts touch; with `SOLIDCRAFT_CONTACT_DRAG_ON_DESIGN=1` each frame of such a drag runs it on
-    /// the design, and the arm stops at the blocker in its way. Without the contact set the same
-    /// drag is shown in frames and takes the arm past the blocker.
+    /// parts touch; with [`super::ON_THE_DESIGN`] set each frame of such a drag runs it on the
+    /// design, and the arm stops at the blocker in its way. Without the contact set the same drag
+    /// is shown in frames and takes the arm past the blocker.
     #[test]
     fn a_drag_with_contact_sets_on_runs_its_frames_on_the_design() {
         contact_drags_on_the_design();
@@ -1950,9 +1939,9 @@ mod tests {
     }
 
     /// The same pointer moves end a drag with contact sets on in the same pose whether its frames
-    /// run on the design (`SOLIDCRAFT_CONTACT_DRAG_ON_DESIGN=1`) or on the drag's copy, which runs
-    /// the same command from the same design: the arm up to the blocker and back off it, the ball
-    /// up to its block, and each with one contact check a frame, catching up with the pointer.
+    /// run on the design ([`super::ON_THE_DESIGN`] set) or on the drag's copy, which runs the same
+    /// command from the same design: the arm up to the blocker and back off it, the ball up to its
+    /// block, and each with one contact check a frame, catching up with the pointer.
     #[test]
     fn a_drag_with_contact_sets_on_ends_where_it_does_on_the_design() {
         type Pose = (Vec<(u64, Vec<f64>)>, Vec<(u64, solidcraft_engine::doc::Mat)>);
@@ -2022,7 +2011,7 @@ mod tests {
     /// one here): a pointer that jumps far ahead in one move takes the arm on over several frames
     /// with the pointer still, each asking to be drawn at once, until it stops at the blocker where a
     /// drag in small moves stops it, in one undo step that undo takes back. Here the frames run on
-    /// the design (`SOLIDCRAFT_CONTACT_DRAG_ON_DESIGN=1`).
+    /// the design ([`super::ON_THE_DESIGN`]).
     #[test]
     fn a_pointer_far_ahead_brings_the_arm_on_frame_by_frame_with_the_pointer_still() {
         contact_drags_on_the_design();
@@ -2139,7 +2128,7 @@ mod tests {
     /// is then held still turns the part on over several frames, each asking to be drawn at once,
     /// until it stops at the block where a drag in small moves stops it: the turn the first frame
     /// did not reach is not dropped, and the frames end. Here the frames run on the design
-    /// (`SOLIDCRAFT_CONTACT_DRAG_ON_DESIGN=1`).
+    /// ([`super::ON_THE_DESIGN`]).
     #[test]
     fn a_pointer_far_ahead_turns_a_part_on_a_ball_joint_on_frame_by_frame_with_the_pointer_still() {
         contact_drags_on_the_design();
