@@ -129,6 +129,8 @@ mod issue_2953_drafted_peg;
 mod measure;
 #[path = "../normal_drop.rs"]
 mod normal_drop;
+#[path = "../offset_bent_sheet.rs"]
+mod offset_bent_sheet;
 #[path = "../offset_history.rs"]
 mod offset_history;
 #[path = "../offset_over_features.rs"]
