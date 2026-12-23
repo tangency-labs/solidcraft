@@ -80,3 +80,24 @@ fn a_shell_past_a_short_flat_saved_by_0_70_0_is_kept_and_mends_on_undo() {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     plate_holds(&mut s, "rebuilt", square, 17);
 }
+
+/// #36820: `shell-split-dome-pick-order-0.70.0.sc`, saved by SolidCraft 0.70.0, is a cylinder of
+/// radius 4 and height 10 with a half ball on top, the ball split upright through the axis at 45
+/// degrees and shelled 2 inward, open at both halves. 0.70.0 cut the rim flat at z = 10 for this
+/// pick order, `128 pi`; the inner side of the wall meets the ball `sqrt 12` higher, so the part
+/// holds `pi (128 + 16 sqrt 3)`.
+///
+/// The design opens as saved, the note names the part, and Undo shows it with its rim.
+#[test]
+fn a_shell_open_at_a_split_dome_saved_by_0_70_0_gets_its_rim_back() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-split-dome-pick-order-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    holds(&mut s, "shown as saved", &[("P", 128.0 * PI, 5)]);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("P came out differently"), "{said}");
+    holds(&mut s, "kept as saved", &[("P", 128.0 * PI, 5)]);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    holds(&mut s, "rebuilt", &[("P", PI * (128.0 + 16.0 * 3f64.sqrt()), 6)]);
+}

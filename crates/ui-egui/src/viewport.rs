@@ -409,6 +409,8 @@ pub struct ViewportState {
     simplified_edges: SimplifiedEdges,
     /// Where each weld bead's mesh lies along and across its run ([`BeadStrips`]).
     bead_strips: BeadStrips,
+    /// The cosmetic thread strokes of the bodies drawn, kept from scene to scene.
+    thread_strokes: solidcraft_engine::cosmetic_threads::Strokes,
     /// The weld beads' textures, baked once per look ([`BeadTiles`]).
     bead_tiles: BeadTiles,
     /// The weld beads' meshes as they are shown ([`BeadMeshes`]).
@@ -673,9 +675,9 @@ pub struct ViewportState {
     pub quiet_motion: Option<QuietMotion>,
     /// Select Other: its list, a press being held, and click cycling.
     pub select_other: crate::select_other::State,
-    /// A sketch point or curve being dragged (its id, the undo depth when the drag began: the
+    /// A sketch point or curve being dragged (its id, the undo history when the drag began: the
     /// whole drag is one undo step, and for a curve where it was last under the cursor).
-    pub point_drag: Option<(String, usize, Option<Vec2>, Vec2, bool)>,
+    pub point_drag: Option<(String, crate::undo_merge::GestureStart, Option<Vec2>, Vec2, bool)>,
     /// Checkpoint and source for a cancellable whole-text drag.
     pub(crate) text_drag: Option<(u64, String)>,
     /// A part that joints place, being dragged.
@@ -4248,6 +4250,7 @@ fn build_scene_published(app: &SolveApp) -> (GpuScene, PublishedBlocks) {
     app.viewport.simplified_edges.prune();
     app.viewport.bead_meshes.prune();
     app.viewport.bead_strips.prune();
+    app.viewport.thread_strokes.prune();
     keep_body_tris(app, &made);
     if let Ok(mut b) = app.viewport.blocks.lock() {
         *b = made;
@@ -4668,7 +4671,7 @@ fn body_scene(
     // Shared edges already have moving levels. Only defer ordinary shaded outlines
     // on the fallback path, keeping wireframe and explicit inspection styles intact.
     sc.defer_block_edges = shaded && edges && !hidden_edges && !markers && instances.edges.is_none();
-    let mut thread_budget = solidcraft_engine::cosmetic_threads::Budget::default();
+    let mut thread_markings = solidcraft_engine::cosmetic_threads::Markings::new(&st.threads);
     let bead_looks = if app.preferences.process_textures && shaded { s.weld_bead_looks() } else { Default::default() };
     let mut bead_pictures = BeadPictures::new();
     for (b, (faded, slots, copy, triangle_edge, resolved)) in shown.into_iter().zip(keyed) {
@@ -4685,17 +4688,18 @@ fn body_scene(
         if let Some(slot) = triangle_edge {
             set_palette_color(&mut arena, &mut sc.palette, slot, at_display(triangle_col, display));
         }
-        // Cosmetic thread markings are always shown (no setting since 2026-12-14).
-        if thread_budget.available()
-            && shaded
+        // Cosmetic thread markings are always shown (no setting since 2026-12-14), but on a body too
+        // small on screen for its edges, which they would only blacken.
+        if shaded
             && !faded
-            && thread_budget.has_thread(&b.name, &st.threads)
+            && thread_markings.marks(&b.name)
+            && !thin_bodies.contains(&b.name)
             && resolved.opacity * display >= 0.999
             && resolved.face_looks.values().all(|l| l.opacity >= 0.999)
         {
             let mesh = shown_mesh(app, b, &active_bodies);
-            for (a, c) in solidcraft_engine::cosmetic_threads::segments_with_budget(b, &mesh, &st.threads, &mut thread_budget) {
-                sc.line(a.to_f32(), c.to_f32(), slots.edge, 0.85, false);
+            for [a, c] in app.viewport.thread_strokes.of(&mut thread_markings, b, &mesh).iter() {
+                sc.line(*a, *c, slots.edge, 0.85, false);
             }
         }
         // Ghost Frame Members: see-through in the plain body colour, whatever its appearance.
@@ -7460,10 +7464,15 @@ fn pick_with_sketch_points(app: &SolveApp, proj: &Proj, pos: Pos2, other_sketch_
     picks_with_feedback(app, proj, pos, other_sketch_points, None).unwrap_or_default()
 }
 
+/// Whether `pos` is on the Render workspace's gray canvas, outside the rendered image. Gray canvas
+/// can navigate but cannot supply an invisible surface for selection, cursor orbit or surface zoom
+/// beyond the rendered image's captured camera frame.
+pub(crate) fn off_render_image(app: &SolveApp, proj: &Proj, pos: Pos2) -> bool {
+    crate::render_workspace::active(app) && !app.preferences.render_legacy_image_defaults && !proj.rect.contains(pos)
+}
+
 fn picks_with_feedback(app: &SolveApp, proj: &Proj, pos: Pos2, other_sketch_points: bool, feedback: Option<&egui::Context>) -> Option<Vec<Hit>> {
-    // Gray canvas can navigate but cannot supply an invisible surface for selection,
-    // cursor orbit or surface zoom beyond the rendered image's captured camera frame.
-    if crate::render_workspace::active(app) && !app.preferences.render_legacy_image_defaults && !proj.rect.contains(pos) {
+    if off_render_image(app, proj, pos) {
         return Some(Vec::new());
     }
     let mut hits = scoped_hits(app, proj, pos, PickOptions { other_sketch_points, include_midpoints: true, feedback, ..PickOptions::default() })?;
@@ -9086,6 +9095,12 @@ fn selected_sketches(app: &SolveApp, items: &[Sel]) -> Vec<u64> {
 }
 
 pub(crate) fn displayed_selection(app: &SolveApp, item: &Sel) -> Vec<Sel> {
+    displayed_selection_in(app, item, &mut solidcraft_engine::pick_pieces::Grouping::default())
+}
+
+/// [`displayed_selection`] of one of many items in one pass: each body's whole-edge table and
+/// seam links are read once for all of them, not once for each (#34268).
+pub(crate) fn displayed_selection_in(app: &SolveApp, item: &Sel, grouping: &mut solidcraft_engine::pick_pieces::Grouping) -> Vec<Sel> {
     if app.preview.active && !app.preview.rolled_back && app.preview.interaction.is_some() && matches!(item, Sel::Face { .. } | Sel::Edge { .. }) {
         return vec![item.clone()];
     }
@@ -9122,7 +9137,7 @@ pub(crate) fn displayed_selection(app: &SolveApp, item: &Sel) -> Vec<Sel> {
             .filter(|name| app.body_visible(name))
             .map(|name| Sel::Body { name })
             .collect(),
-        _ => grouped_selection_in(&crate::open_meshing::still_world(app), item),
+        _ => grouping.group(&crate::open_meshing::still_world(app), item),
     }
 }
 
@@ -10077,7 +10092,25 @@ pub(crate) fn dialog_pick(app: &mut SolveApp, hit: &Hit, sel: Sel) {
 /// The edge a selection refers to now: by index if it still passes through the stored point,
 /// otherwise the edge nearest the point.
 fn edge_of(m: &solidcraft_engine::geom::Mesh, index: usize, point: Vec3) -> Option<&Vec<Vec3>> {
-    let tol = m.bounds().diagonal().max(1.0) * 1e-6;
+    edge_of_within(m, index, point, edge_tolerance(m))
+}
+
+/// How near its stored point an edge of `m` must pass to be the one a selection refers to: a
+/// pass over every point of `m`, so a selection of many edges of one body measures it once.
+fn edge_tolerance(m: &solidcraft_engine::geom::Mesh) -> f64 {
+    #[cfg(test)]
+    EDGE_TOLERANCES.with(|c| c.set(c.get() + 1));
+    m.bounds().diagonal().max(1.0) * 1e-6
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// The meshes [`edge_tolerance`] measured on this thread (a test's).
+    pub(crate) static EDGE_TOLERANCES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`edge_of`] with the mesh's [`edge_tolerance`] `tol`.
+fn edge_of_within(m: &solidcraft_engine::geom::Mesh, index: usize, point: Vec3, tol: f64) -> Option<&Vec<Vec3>> {
     let near = |e: &Vec<Vec3>| e.windows(2).map(|w| point.dist_to_segment(w[0], w[1])).fold(f64::INFINITY, f64::min);
     if let Some(e) = m.edges.get(index)
         && near(e) < tol
@@ -11365,13 +11398,17 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     let sketches = selected_sketches(app, &items);
     let mut sel = Vec::new();
     let mut seen_bodies: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut seen_faces: std::collections::HashSet<(String, usize)> = std::collections::HashSet::new();
+    // Faces and edges by body and index, the rest by `same_item`: a selection of every edge of a
+    // faceted mesh compared each with all before it, a minute a frame (#34268).
+    let mut seen = crate::selection::ItemSet::default();
+    let mut grouping = solidcraft_engine::pick_pieces::Grouping::default();
     for item in &items {
-        for piece in displayed_selection(app, item).into_iter().filter(|s| !product || matches!(s, Sel::Body { .. } | Sel::Face { .. })) {
+        for piece in
+            displayed_selection_in(app, item, &mut grouping).into_iter().filter(|s| !product || matches!(s, Sel::Body { .. } | Sel::Face { .. }))
+        {
             let unique = match &piece {
                 Sel::Body { name } => seen_bodies.insert(name.clone()),
-                Sel::Face { body, index, .. } => seen_faces.insert((body.clone(), *index)),
-                _ => !sel.iter().any(|x| crate::selection::same_item(x, &piece)),
+                _ => seen.insert(&piece),
             };
             if unique {
                 sel.push(piece);
@@ -11852,6 +11889,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     let has_picked_profile = sel.iter().any(|item| matches!(item, Sel::Profile { .. })) || matches!(list_hover, Some(Sel::Profile { .. }));
     let profiles_can_be_covered = has_picked_profile && app.ui.visual_style != 2 && st.bodies.iter().any(|b| app.body_drawn(&b.name));
     let mut selected_curve_segments = Vec::new();
+    let mut edge_tols: std::collections::HashMap<&str, f64> = std::collections::HashMap::new();
     for x in &sel {
         match x {
             Sel::Face { body, index, .. } => {
@@ -11976,7 +12014,10 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                     if let Some(e) = if (app.preview.active && !app.preview.rolled_back) && app.preview.interaction.is_some() {
                         m.edges.get(*index)
                     } else {
-                        edge_of(&m, *index, point)
+                        // Measured once a body: measuring the whole mesh for each of its picked
+                        // edges made a selection of every edge quadratic (#34268).
+                        let tol = *edge_tols.entry(body.as_str()).or_insert_with(|| edge_tolerance(&m));
+                        edge_of_within(&m, *index, point, tol)
                     } {
                         let cols = weld_colour(x).map_or(selected_edge, |c| EdgeColours::new(&mut feedback, c, c.gamma_multiply(0.5)));
                         edge_lines(&mut feedback, e, cols, 3.0, &edge_normals(&m, e));
@@ -12266,6 +12307,9 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         if faces.is_empty() {
             continue;
         }
+        // Looked up for each triangle and each edge: a list made a feature's or row's thousands
+        // of faces cost faces x edges (#34268).
+        let lit_faces: std::collections::HashSet<usize> = faces.iter().copied().collect();
         if stood_in {
             for m in stand_ins {
                 for (ei, e) in m.edges.iter().enumerate() {
@@ -12294,10 +12338,9 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             } else {
                 let lit = shown(b);
                 let selected_faces = selected_faces.get(b.name.as_str());
-                let hovered_faces: std::collections::HashSet<usize> = faces.iter().copied().collect();
                 let keeps = |f: u32| {
                     let f = f as usize;
-                    hovered_faces.contains(&f) && selected_faces.is_none_or(|s| !s.contains(&f))
+                    lit_faces.contains(&f) && selected_faces.is_none_or(|s| !s.contains(&f))
                 };
                 // (a lit bead's process texture is the model's picture over it: it shows on top)
                 mesh_tris(&mut feedback, &lit, hover_col, true, keeps);
@@ -12331,7 +12374,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             }
             if whole {
                 whole_body_edge_lines(&mut feedback, e, hover_edge, 1.5);
-            } else if m.edge_faces.get(ei).is_some_and(|fs| fs.iter().any(|f| faces.contains(&(*f as usize)))) {
+            } else if m.edge_faces.get(ei).is_some_and(|fs| fs.iter().any(|f| lit_faces.contains(&(*f as usize)))) {
                 edge_lines(&mut feedback, e, hover_edge, 1.5, &[]);
             }
         }
@@ -12855,6 +12898,7 @@ impl ViewportState {
         self.look_parts = Default::default();
         self.instanced_edges = Default::default();
         self.simplified_edges = Default::default();
+        self.thread_strokes = Default::default();
         self.repeated = Default::default();
         self.member_ends = Default::default();
         self.mesh_bounds = Default::default();
@@ -14385,7 +14429,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             .map(|a| (a, pick(app, &proj, a).into_iter().next()));
         // A drag from a tangent handle a selected spline only shows stores its handles first,
         // in the drag's undo step (#6502).
-        let undo_before = app.session.undo.len();
+        let undo_before = grabbed.is_some().then(|| crate::undo_merge::GestureStart::of(&app.session.undo));
         let mut stored_handle = false;
         let grabbed = grabbed.map(|(a, hit)| match preview_handle_at(app, &proj, a) {
             Some((curve, k, mirrored)) => match store_preview_handle(app, &curve, k, mirrored) {
@@ -14448,11 +14492,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                     let (offset, mirrored) = crate::open_meshing::shown_world(app)
                         .sketch(sketch)
                         .map_or((Vec2::ZERO, false), |ss| point_drag_mapping(&ss.sketch, &id, at, pointer_at, &app.session.selection));
-                    let depth = if stored_handle { undo_before } else { app.session.undo.len() };
-                    app.viewport.point_drag = Some((id, depth, grab, offset, mirrored))
+                    let start = undo_before.filter(|_| stored_handle).unwrap_or_else(|| crate::undo_merge::GestureStart::of(&app.session.undo));
+                    app.viewport.point_drag = Some((id, start, grab, offset, mirrored))
                 }
                 Some(Hit::SketchCurve { sketch, id, ink_frame: None, .. } | Hit::SketchMidpoint { sketch, id, .. }) if Some(sketch) == active => {
-                    app.viewport.point_drag = on_plane(app, a).map(|q| (id, app.session.undo.len(), Some(q), Vec2::ZERO, false));
+                    app.viewport.point_drag =
+                        on_plane(app, a).map(|q| (id, crate::undo_merge::GestureStart::of(&app.session.undo), Some(q), Vec2::ZERO, false));
                 }
                 _ => {}
             }
@@ -14481,7 +14526,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 }
             }
         }
-        if let Some((id, depth, grab, offset, mirrored)) = app.viewport.point_drag.clone()
+        if let Some((id, start, grab, offset, mirrored)) = app.viewport.point_drag.clone()
             && (resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped())
             && let Some(mut q) = drag_at.and_then(|p| on_plane(app, p))
         {
@@ -14521,7 +14566,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 let params = json!({"entity": id, "with": with, "from": [drag_from.x, drag_from.y], "to": [target.x, target.y], "live": true});
                 match app.session.execute("sketch.drag", &params) {
                     Ok(r) => {
-                        app.session.undo.truncate(depth + 1);
+                        start.fold(&mut app.session.undo);
                         // Budget-limited progress continues even when the mouse stops. A stalled
                         // search asks for no more frames; release gets one bounded final attempt.
                         if r.get("retry").and_then(serde_json::Value::as_bool) == Some(true) && !resp.drag_stopped() {
@@ -14564,16 +14609,16 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             // (or the handle mirror) to the pointer.
             if grab.is_some() {
                 let pointer = if mirrored { offset - at } else { at - offset };
-                app.viewport.point_drag = Some((id, depth, Some(pointer), offset, mirrored));
+                app.viewport.point_drag = Some((id, start, Some(pointer), offset, mirrored));
             }
         }
         if resp.drag_stopped() {
             crate::sketch_text_handles::drag_end(app);
-            if let Some((_, depth, _, _, _)) = app.viewport.point_drag.clone() {
+            if let Some((_, start, _, _, _)) = app.viewport.point_drag.clone() {
                 // Letting go on a point, midpoint or curve adds the matching constraint, then the
                 // whole model follows the drag, all in the drag's undo step.
                 let _ = app.session.execute("sketch.drag_end", &json!({ "constraint": crate::drag_snap::release() }));
-                app.session.undo.truncate(depth + 1);
+                start.fold(&mut app.session.undo);
             }
             crate::drag_snap::reset_drag();
             app.viewport.point_drag = None;
@@ -15583,7 +15628,7 @@ pub(crate) fn picked_selection(s: &solidcraft_engine::Session, sel: &Sel) -> Vec
     grouped_selection(s, sel)
 }
 
-pub(crate) use solidcraft_engine::pick_pieces::{edge_pieces, edge_pieces_from, grouped_selection, grouped_selection_in, polyline_mid};
+pub(crate) use solidcraft_engine::pick_pieces::{edge_pieces, edge_pieces_from, grouped_selection, polyline_mid};
 
 /// Measure keeps one entry per visible item, rather than using its two slots for kernel halves.
 /// A whole circle's pieces are one entry; a piece of an open edge a seam splits stays itself, as
@@ -21497,7 +21542,7 @@ mod tests {
         };
 
         assert!(has_mid(&h.app), "idle hover over midpoint should show MID marker");
-        h.app.viewport.point_drag = Some(("p1".into(), 0, None, Vec2::ZERO, true));
+        h.app.viewport.point_drag = Some(("p1".into(), crate::undo_merge::GestureStart::of(&[]), None, Vec2::ZERO, true));
         assert!(!has_mid(&h.app), "dragging a point must suppress midpoint triangle and MID label");
         h.app.viewport.point_drag = None;
     }
@@ -28765,6 +28810,25 @@ mod tests {
         app.cam.distance *= 1.5;
         app.cam.yaw += 0.2;
         assert_eq!(scene_key(&app), key, "ordinary camera changes reuse the scene; LOD changes have their own generation");
+        // a scene built again takes the strokes it has
+        let peg = &app.session.world_state().unwrap().bodies[0].clone();
+        let strokes = |app: &SolveApp| {
+            let st = app.session.world_state().unwrap();
+            app.viewport.thread_strokes.of(&mut solidcraft_engine::cosmetic_threads::Markings::new(&st.threads), peg, &shown_mesh(app, peg, &None))
+        };
+        let before = strokes(&app);
+        build_scene(&app);
+        assert!(!before.is_empty() && std::sync::Arc::ptr_eq(&before, &strokes(&app)));
+        // pegs too small on screen for their edges have no strokes either
+        app.viewport.rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0)));
+        let count = |app: &SolveApp| {
+            let lines = build_scene(app).merged().lines;
+            lines.as_chunks::<{ crate::gpu::LINE_SIZE }>().0.iter().filter(|l| l.get(28..32) == Some(0.85f32.to_le_bytes().as_slice())).count()
+        };
+        app.cam.distance = 500.0;
+        assert!(count(&app) > 1000);
+        app.cam.distance = 100_000.0;
+        assert_eq!(count(&app), 0);
     }
 
     #[test]
