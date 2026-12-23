@@ -1205,18 +1205,62 @@ pub fn chamfer_max_why(body: &Body, edges: &[Vec3], distance: f64, hint: Option<
 /// chamfer of the edges, as for [`chamfer_max_why`]: where SMLib fails a chamfer too large for
 /// the faces beside its edges inside the blend (status 1001) instead of refusing it as too large,
 /// a candidate that builds says it was its size (#18545).
+///
+/// By an angle the candidates are sampled, not proved ([`solidcore_ops::session::trying_sizes`]):
+/// near the largest that fits the proof takes seconds a strip, and the search builds about ten.
+/// The size found is then built again and proved, or the first that builds of 1, 2 and 5% below it;
+/// where none does, the search runs proved throughout.
 pub fn chamfer_sides_max_why(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<FitSearch> {
     let _span = solidcraft_profile::span("kernel", "chamfer_sides_max");
     let a = attempts::begin("app.fit.chamfer_sides_max");
-    let out = largest_that_fits(1.0, None, |scale| {
+    let build = |scale: f64| {
         let side = match side {
             ChamferSide::Distance(d2) => ChamferSide::Distance(d2 * scale),
             angle => angle,
         };
         chamfer_sides_carrying_face(body, edges, d1 * scale, side, flip)
-    });
+    };
+    let out = match side {
+        ChamferSide::Distance(_) => largest_that_fits(1.0, None, build),
+        ChamferSide::Angle(_) => largest_tried_then_proved(build),
+    };
     a.end(&out);
     out
+}
+
+/// [`chamfer_sides_max_why`]'s search by an angle: the sizes tried, then the one found proved.
+fn largest_tried_then_proved(build: impl Fn(f64) -> Result<Body>) -> Result<FitSearch> {
+    let tried = solidcore_ops::session::trying_sizes(|| largest_that_fits(1.0, None, &build))?;
+    if let Some((largest, _)) = tried.found {
+        let step = solidcore_ops::fit_step(1.0);
+        for back in [1.0, 0.99, 0.98, 0.95] {
+            let scale = (largest * back / step * (1.0 + 1e-12)).floor() * step;
+            if scale <= 0.0 {
+                break;
+            }
+            match solidcore_ops::with_estimated_sizes(|| fit_candidate(scale, &build)) {
+                Ok(proved) => return Ok(FitSearch { found: Some((scale, proved)), smallest_refused: None, tried: tried.tried }),
+                Err(_) if crate::watch::cancelled() => return Err(search_cancelled()),
+                Err(KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    largest_that_fits(1.0, None, build)
+}
+
+/// One candidate of a search, checked as it is built whatever the evaluation's validation mode
+/// (`crate::validation`): it fits only as a body SMLib's check accepts.
+fn fit_candidate(at: f64, blend: impl Fn(f64) -> Result<Body>) -> Result<Body> {
+    let mut a = attempts::begin("app.fit.candidate");
+    a.note("size", &at);
+    let outcome = crate::validation::validating(crate::Validation::EachStep, || blend(at)).0;
+    a.end(&outcome);
+    outcome
+}
+
+fn search_cancelled() -> KernelError {
+    crate::watch::cancelled_error("the search for the largest size that fits")
 }
 
 /// What [`largest_that_fits`] found (kernel-api's copy of [`solidcore_ops::FitSearch`]): the
@@ -1246,7 +1290,7 @@ fn largest_that_fits_within(size: f64, hint: Option<f64>, blend: impl Fn(f64) ->
     let stopped = std::cell::Cell::new(false);
     let cancelled = || {
         stopped.set(true);
-        crate::watch::cancelled_error("the search for the largest size that fits")
+        search_cancelled()
     };
     let candidate = |at: f64| -> Result<Body> {
         // Stopped by its watch (the user or an agent cancelled the evaluation): no further
@@ -1254,12 +1298,7 @@ fn largest_that_fits_within(size: f64, hint: Option<f64>, blend: impl Fn(f64) ->
         if crate::watch::cancelled() {
             return Err(cancelled());
         }
-        // A candidate fits only as a body SMLib's check accepts: each is checked as it is built,
-        // whatever the evaluation's validation mode (`crate::validation`).
-        let mut a = attempts::begin("app.fit.candidate");
-        a.note("size", &at);
-        let outcome = crate::validation::validating(crate::Validation::EachStep, || blend(at)).0;
-        a.end(&outcome);
+        let outcome = fit_candidate(at, &blend);
         // Cancelled while the candidate ran: its failure says nothing of its size.
         if crate::watch::cancelled() {
             return Err(cancelled());

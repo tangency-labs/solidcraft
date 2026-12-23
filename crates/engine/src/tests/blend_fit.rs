@@ -2972,3 +2972,31 @@ fn both_pieces_of_an_edge_cut_by_a_slanted_slot_are_blended() {
         }
     }
 }
+
+/// A block cut to a boss that leans 30 degrees, its rounded rectangle's edge chamfered by a
+/// distance and 30 degrees, too large: refused naming the largest distance that fits. The search
+/// for it samples the sizes it tries (each proved, it took up to 84 s), so the size named is
+/// built again and proved: it builds, and one 6% above is refused.
+#[test]
+fn a_distance_angle_chamfer_too_large_for_a_leaning_boss_names_one_that_builds() {
+    let mut s = Session::default();
+    let (sin, cos) = (0.5, 0.75_f64.sqrt());
+    run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 60, "width": 60, "height": 14, "operation": "new", "body_name": "B"}));
+    let plane = json!({"origin": [0.0, -15.0 * sin, -15.0 * cos], "x_dir": [1, 0, 0], "y_dir": [0.0, cos, -sin]});
+    run(&mut s, "sketch.create", json!({"plane": plane, "name": "S"}));
+    run(&mut s, "sketch.rectangle.rounded", json!({"p0": [-7, -6], "p1": [7, 6], "radius": 2.5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 60, "operation": "intersect", "targets": ["B"]}));
+    let before = volume(&mut s);
+    let chamfer = |d: f64| json!({"edges": [[7, 0, 0]], "distance": d, "angle": "30 deg"});
+    let e = s.execute("solid.chamfer", &chamfer(1.5)).unwrap_err().to_string();
+    let named: f64 = e
+        .split_once("the largest distance that fits is ")
+        .and_then(|(_, rest)| rest.split_once(" mm"))
+        .and_then(|(n, _)| n.parse().ok())
+        .unwrap_or_else(|| panic!("no distance named: {e}"));
+    assert!(named > 0.0 && named < 1.5, "{e}");
+    assert!(s.execute("solid.chamfer", &chamfer(1.06 * named)).is_err(), "{named} is the largest");
+    run(&mut s, "solid.chamfer", chamfer(named));
+    assert!(volume(&mut s) < before, "the chamfer of {named} takes from the boss");
+}
