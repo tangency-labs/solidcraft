@@ -9008,6 +9008,91 @@ fn a_torus_cut_a_hair_inside_its_seams_tangency_keeps_its_half() {
     }
 }
 
+/// solidcraft#31834: a torus about Z (R 30000, r 8000) and a block whose base, square to the axis,
+/// passes g = 1e-4 below the torus's top circle. The plane crosses the tube at rho = R -+ h, h =
+/// sqrt(g (2 r - g)) = 1.26491, so it cuts the torus in two circles, and the block holds the thin
+/// ring between them. The meridian's two crossings with the plane are 5.6e-5 of the meridian's
+/// interval apart, and were called one (within 1e-4 of it): one circle was lost, and both the
+/// intersection and the difference were refused. The same bodies turned, and turned far from the
+/// origin, are cut alike.
+///
+/// The ring is the tube's circular segment turned about the axis (Pappus: the segment is
+/// symmetric about rho = R), V = 2 pi R r^2 (x - sin x) / 2 with x = 2 asin(h / r) and g = 8000 -
+/// 7999.9999 as the block's base has it: 31.790682487395287. What the cut takes off the torus,
+/// 2 pi^2 R r^2 = 37899280900183.137, is read to the rounding of that volume (0.0078 a place).
+/// The ring's own volume is the difference of two faces' of 1.5e9 each and reads only to about
+/// 1e-3 of it, so the ring is proved by its two faces, the two circles and its middle instead.
+///
+/// The same plane 1.2e-5 below the top is within the intersection tolerance (2e-5) of the torus
+/// all over the ring, which no boolean can place: the torus is left whole, as before, its one
+/// face and all of its volume (the ring there would be 1.32151, by the same formula).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_plane_a_hair_below_a_large_toruss_top_cuts_its_ring() {
+    all_fixes();
+    let (major, r, base) = (30000.0, 8000.0, 7999.9999);
+    let (ring, whole) = (31.790_682_487_395_287, 37_899_280_900_183.137);
+    let depth: f64 = r - base;
+    let h = (depth * (2.0 * r - depth)).sqrt();
+    let turn = |angle| solidcore_ops::affine::rotation([0.0; 3], [1.0, 2.0, 3.0], angle).unwrap();
+    let cut = |at: [f64; 3], turned: bool, base: f64, op: BooleanOp| {
+        let torus = solidcore_ops::make_torus(at, major, r).unwrap();
+        let corner = [at[0] - 4e4, at[1] - 4e4, at[2] + base];
+        let block = make_box(corner, [8e4, 8e4, 1e4]).unwrap();
+        if turned {
+            torus.transform(&turn(0.7)).unwrap();
+            block.transform(&turn(0.7)).unwrap();
+        }
+        boolean(torus, block, op).unwrap_or_else(|e| panic!("{at:?} {turned} {base} {op:?}: {e}"))
+    };
+    let far = [1e5, -2e5, 5e4];
+    for (at, turned) in [([0.0; 3], false), ([0.0; 3], true), (far, true)] {
+        for op in [BooleanOp::Intersect, BooleanOp::Subtract] {
+            let what = format!("{at:?} {turned} {op:?}");
+            let d = cut(at, turned, base, op).unwrap_or_else(|| panic!("{what}: nothing left"));
+            assert!(d.is_manifold_solid().unwrap(), "{what}");
+            assert_eq!(d.check(CheckLevel::All).unwrap().failures, 0, "{what}");
+            assert_eq!(d.solid_count().unwrap(), 1, "{what}");
+            // the ring's two faces; the rest is the plane's ring and the tube either side of its
+            // seam round the torus's outside
+            let kept = op == BooleanOp::Intersect;
+            assert_eq!(d.counts().unwrap()[0], if kept { 2 } else { 3 }, "{what}");
+            if !kept {
+                let taken = whole - volume(&d);
+                assert!((taken - ring).abs() <= 0.1, "{what}: {taken} {ring}");
+            }
+            if turned {
+                d.transform(&turn(-0.7)).unwrap();
+            }
+            // the middle of the ring at the top of the tube: in the ring, gone from the rest
+            let middle = [at[0], at[1] - major, at[2] + 0.5 * (base + r)];
+            let class = d.classify_point(middle).unwrap();
+            assert_eq!(class == PointClass::Inside, kept, "{what}: {class:?}");
+            // a circle at each crossing, h either side of R: a vertex on each
+            let (_, brep) = common::kernel_copy(&d);
+            let off: Vec<f64> = brep
+                .vertices()
+                .ids()
+                .map(|v| brep.vertex(v).unwrap().point)
+                .filter(|p| (p.z - at[2] - base).abs() < 1e-8)
+                .map(|p| det::hypot(p.x - at[0], p.y - at[1]) - major)
+                .collect();
+            for side in [-h, h] {
+                assert!(
+                    off.iter().any(|x| (x - side).abs() < 1e-5),
+                    "{what}: no vertex {side} off {major}: {off:?}"
+                );
+            }
+        }
+    }
+    let thin = r - 1.2e-5;
+    assert!(cut([0.0; 3], false, thin, BooleanOp::Intersect).is_none());
+    let left = cut([0.0; 3], false, thin, BooleanOp::Subtract).unwrap();
+    // (the ring there is 1.32, so losing it would show)
+    assert!((volume(&left) - whole).abs() <= 0.1);
+    assert_eq!(left.counts().unwrap()[0], 1);
+}
+
 /// The blind coaxial cut in issue #29913 leaves one connected solid. Its two cylinder walls,
 /// two full discs and top annulus make five faces. Four circles and two cylinder seams make
 /// six edges and put one vertex on each circle.
