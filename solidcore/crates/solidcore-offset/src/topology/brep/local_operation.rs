@@ -383,7 +383,7 @@ pub fn cut_cylinder_wall(
     let Some(&first) = faces.first() else {
         return Ok(None);
     };
-    if !(distance.is_finite() && distance.abs() > tol) || !p2::is_manifold_solid(b)? {
+    if !(distance.is_finite() && distance.abs() > tol && p2::is_manifold_solid(b)?) {
         return Ok(None);
     }
     let Some((frame, old, boss)) = cylinder_wall(k, b, first)? else {
@@ -468,10 +468,10 @@ pub fn cut_cylinder_wall(
         let high = heights.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let [lo, hi] = *ends.get_or_insert([low, high]);
         let is = |h: f64, end: f64| (h - end).abs() <= tol;
-        if !(hi - lo > tol && is(low, lo) && is(high, hi) && sides.len() == 2)
-            || !heights.iter().all(|&h| is(h, lo) || is(h, hi))
-            || !sides.iter().all(|&[s, t]| is(s, lo) && is(t, hi))
-        {
+        let same_ends = hi - lo > tol && is(low, lo) && is(high, hi);
+        let rims_there = heights.iter().all(|&h| is(h, lo) || is(h, hi));
+        let two_cuts = sides.len() == 2 && sides.iter().all(|&[s, t]| is(s, lo) && is(t, hi));
+        if !(same_ends && rims_there && two_cuts) {
             return Ok(None);
         }
     }
