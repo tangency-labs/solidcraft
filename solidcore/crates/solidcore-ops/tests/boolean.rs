@@ -18518,3 +18518,116 @@ fn stacked_bspline_extrusions_with_short_end_leg_merge_without_spurious_continua
         assert!(report.is_valid(), "leg={leg}: {}", report.text);
     }
 }
+
+/// Temporary (#38047): fails on purpose, with what the kernel finds and decides on its way.
+///
+/// The plate's lower side is one cubic from (0, 0.2220571) to (24.7672821, -0.1738611), 7.116226
+/// high. The bar's flat y = 0 touches it near x = 12.786 and crosses it near x = 13.092 at about
+/// 1e-5 rad, so past x = 13.092 the bar cuts into the plate. The bar is made at z = 0 and moved
+/// up, as the application does. The volume of the cut plate is 527.331574 less 0.734690, which
+/// is 526.596884; a cut that loses the crossing leaves all 527.331574.
+#[test]
+fn probe_38047_where_a_shallow_crossing_is_lost() {
+    let loop_of = |points: &[[f64; 3]]| -> Vec<Curve> {
+        let ends = points.iter().skip(1).chain(points.first());
+        let sides = points.iter().zip(ends);
+        sides
+            .map(|(&start, &end)| Curve::Line { start, end })
+            .collect()
+    };
+    let up = |curves: &[Curve], height: f64| {
+        let corner = DraftCorner::default();
+        extrude(curves, [0.0, 0.0, 1.0], height, 0.0, corner, true).unwrap()
+    };
+    let plate = || {
+        let far = 24.767_282_132_005_487;
+        let (first, last) = (0.222_057_139_112_311_42, -0.173_861_061_390_861_08);
+        let spline = Curve::Nurbs {
+            degree: 3,
+            points: vec![
+                [0.0, first, 0.0, 1.0],
+                [8.255_760_710_668_495, -0.204_720_421_558_179_3, 0.0, 1.0],
+                [16.511_521_421_336_99, 0.188_686_859_951_301_2, 0.0, 1.0],
+                [far, last, 0.0, 1.0],
+            ],
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        };
+        let corners = [
+            [far, last, 0.0],
+            [far, 3.0, 0.0],
+            [0.0, 3.0, 0.0],
+            [0.0, first, 0.0],
+        ];
+        // the three lines; the spline takes the place of the one that closes the loop
+        let mut sides = vec![spline];
+        sides.extend(loop_of(&corners).into_iter().take(3));
+        up(&sides, 7.116_226_004_038_041)
+    };
+    let bar = |from: f64, z: f64| {
+        let (to, low) = (25.767_282_132_005_487, -3.264_304_313_813_364_7);
+        let corners = [[from, low, z], [to, low, z], [to, 0.0, z], [from, 0.0, z]];
+        up(&loop_of(&corners), 1.423_245_200_807_608_4)
+    };
+    let lift = 0.355_811_300_201_902_1;
+    let moved = |from: f64| {
+        let bar = bar(from, 0.0);
+        bar.transform(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, lift],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+        bar
+    };
+    let through_record = |b: Body| {
+        let record = b.to_record().unwrap().0;
+        Body::from_record(&record, true).unwrap().0
+    };
+    // whether the cut is right, its volume, and what the kernel wrote down
+    let cut = |plate: Body, bar: Body| {
+        solidcore::probe_38047::start();
+        let made = boolean(plate, bar, BooleanOp::Subtract);
+        let log = solidcore::probe_38047::take();
+        match made {
+            Ok(Some(b)) => {
+                let v = volume(&b);
+                (
+                    (v - 526.596_884).abs() < 1e-4,
+                    format!("volume {v:.9}"),
+                    log,
+                )
+            }
+            Ok(None) => (false, "nothing left".to_owned(), log),
+            Err(e) => (false, format!("refused: {e:?}"), log),
+        }
+    };
+
+    all_fixes();
+    let runs = [
+        (
+            "bar moved up, as the application does",
+            cut(plate(), moved(-1.0)),
+        ),
+        ("bar made in place", cut(plate(), bar(-1.0, lift))),
+        (
+            "both through records",
+            cut(through_record(plate()), through_record(moved(-1.0))),
+        ),
+        // its flat holds the touch and the crossing as well, and the released program cuts it
+        ("control, bar from x = 0.5", cut(plate(), moved(0.5))),
+    ];
+    let mut text = vec!["the cut should leave 526.596884:".to_owned()];
+    for (name, (right, outcome, _)) in &runs {
+        text.push(format!("  {name}: {outcome}, right {right}"));
+    }
+    // the first wrong cut in full, or the application's if none is wrong, and the control
+    let wrong = runs.iter().position(|(_, (right, ..))| !right).unwrap_or(0);
+    let control = runs.len() - 1;
+    for (n, (name, (.., log))) in runs.iter().enumerate() {
+        if n == wrong || n == control {
+            text.push(format!("===== {name} =====\n{log}"));
+        }
+    }
+    panic!("{}", text.join("\n"));
+}

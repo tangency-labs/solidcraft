@@ -2622,6 +2622,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                 Ok(()) => Ok(true),
                 Err(e @ (SolidError::Unported { .. } | SolidError::InvalidInput { .. })) => Err(e),
                 Err(e) => {
+                    crate::probe_38047::note(|| format!("an imprint failed: {e:?}"));
                     if ret.is_ok() {
                         *ret = Err(e);
                     }
