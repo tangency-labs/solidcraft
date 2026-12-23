@@ -10167,9 +10167,9 @@ mod tests {
         run(&mut s, "surface.extrude", json!({"sketch": "F", "curves": ["foot"], "distance": 40, "body_name": "Flat"}));
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "G"}));
         let r = 1250f64.sqrt();
-        run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [r, -r], "sweep": 90}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [r, -r], "sweep": 90, "ids": ["rim"]}));
         run(&mut s, "sketch.finish", json!({}));
-        run(&mut s, "surface.extrude", json!({"sketch": "G", "distance": 38, "body_name": "Round"}));
+        run(&mut s, "surface.extrude", json!({"sketch": "G", "curves": ["rim"], "distance": 38, "body_name": "Round"}));
         // The integrals of 50 / sqrt(2500 - y²) and of y times it.
         let long = |y: f64| 50.0 * (y / 50.0).asin();
         let moment = |y: f64| -50.0 * (2500.0 - y * y).sqrt();
