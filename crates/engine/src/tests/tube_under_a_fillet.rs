@@ -1,5 +1,4 @@
 use super::*;
-use cad_geom::det::DetMath as _;
 use solidcraft_derive::json;
 
 /// A block with a wall that leans over its floor, and a tube on the floor beside the wall's foot

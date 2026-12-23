@@ -166,11 +166,12 @@ fn a_chamfer_round_a_boss_keeps_a_hole_beside_it() {
     }
 }
 
-/// #36808: a tapered hole under a wall that leans over it, which the kernel cannot run on up
-/// through the chamfer yet: refused naming the hole, whatever else could be tried, and the part
-/// stays as it was. It was filled with no message.
+/// #36808: a tapered hole under a wall that leans over it, at 50° to the floor. The kernel alone
+/// cannot run it on up through the chamfer; built past the floor's edge, the chamfer keeps it: its
+/// opening runs straight on, and the chamfer adds its own triangle less that column. It was filled
+/// with no message.
 #[test]
-fn a_chamfer_that_would_fill_a_hole_it_cannot_keep_is_refused_naming_it() {
+fn a_chamfer_over_a_tapered_hole_under_a_leaning_wall_keeps_it() {
     let mut s = Session::default();
     let lean = -7.66044443118978 * 40f64.to_radians().det_tan();
     run(&mut s, "sketch.create", json!({"name": "P", "plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}}));
@@ -183,9 +184,22 @@ fn a_chamfer_that_would_fill_a_hole_it_cannot_keep_is_refused_naming_it() {
     run(&mut s, "solid.extrude", json!({"sketch": "P", "profiles": "all", "distance": 30, "operation": "new"}));
     run(&mut s, "solid.cone", json!({"base": [12, -0.8, -3], "axis": [0, 0, 1], "radius": 0.05, "top_radius": 0.5, "height": 3, "operation": "cut"}));
     let before = volume(&mut s);
-    let e = s.execute("solid.chamfer", &json!({"edges": [[3, 0, 0]], "distance": 3})).unwrap_err().to_string();
-    assert!(e.contains("the chamfer would remove the hole inside its band"), "{e}");
-    assert!((volume(&mut s) - before).abs() < 1e-9);
+    run(&mut s, "solid.chamfer", json!({"edges": [[3, 0, 0]], "distance": 3}));
+    let wedge = 50f64.to_radians();
+    // the column in strips across it, each `y` from the foot: up to the wall, or to the chamfer,
+    // whichever is lower
+    let strips = 20_000_u32;
+    let column: f64 = (0..strips)
+        .map(|i| {
+            let across = (f64::from(i) + 0.5) / f64::from(strips) - 0.5;
+            let y = 0.8 - across;
+            let height = (y * wedge.det_tan()).min((3.0 - y) * wedge.det_sin() / (1.0 - wedge.det_cos()));
+            2.0 * (0.25 - across * across).sqrt() * height / f64::from(strips)
+        })
+        .sum();
+    let added = volume(&mut s) - before;
+    let expected = 0.5 * 3.0 * 3.0 * wedge.det_sin() * 30.0 - column;
+    assert!((added - expected).abs() < 1e-4, "{added} against {expected}");
 }
 
 /// `chamfers-beside-pin-and-hole-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run

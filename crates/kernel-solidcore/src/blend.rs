@@ -715,10 +715,11 @@ fn rolled_off_other_face(body: &Body, rec: &Faces, e: usize, c_face: usize, carr
 }
 
 /// [`concave_overflow_round`]'s steps: where it applies, the kernel's recipe
-/// ([`solidcore_ops::carry_on`]) on this body's operations. The blend on the body with a face
+/// ([`solidcore_ops::carry_on`]) on this body's operations. A chamfer on the body with a face
 /// carried on is not refused for a pin or a hole it loses: the slab closes holes there that are
-/// open again in the finished body, which is read for them instead. Where no face builds and one
-/// lost a pin or a hole, the refusal names it.
+/// open again in the finished body, which is read for them instead. A round there is. Where no
+/// face builds and one lost a pin or a hole, the refusal names it: what is in the way, which the
+/// blend's own first failure may not say.
 fn carried_on_round(body: &Body, pick: Vec3, reach: f64, chamfer: bool, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
     // Where it applies: one edge picked, a body the kernel holds, and a face to carry on.
     let Ok((picked, _)) = crate::blend_smlib::picked_edges(body, &[pick]) else { return Ok(None) };
@@ -732,11 +733,25 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, chamfer: bool, blend: i
     }
     let rec = Faces::of(body)?;
     let lost = std::cell::Cell::new(None);
-    let steps = CarryOn { body, faces: Some((&rec, e)), beside: Some((e, reach, &lost)) };
-    let blend = |carried: &Body| solidcore_ops::with_losses_unread(|| blend(carried));
+    let steps = CarryOn { body, faces: Some((&rec, e)), beside: chamfer.then_some((e, reach, &lost)) };
+    let refused = std::cell::RefCell::new(None);
+    let blend = |carried: &Body| {
+        if chamfer {
+            return solidcore_ops::with_losses_unread(|| blend(carried));
+        }
+        blend(carried).inspect_err(|e| {
+            if loses_a_feature(e) {
+                refused.borrow_mut().get_or_insert_with(|| (e.clone(), crate::failure::code_for(e)));
+            }
+        })
+    };
     match solidcore_ops::carry_on(&steps, body, &found, body.size(), blend) {
         Ok(Some(c)) => Ok(Some(if c.history { over_body_alone(c.body, body, e) } else { c.body.without_history() })),
-        Ok(None) => lost.take().map_or(Ok(None), |lost| Err(lost_feature(lost, chamfer))),
+        Ok(None) => match (refused.into_inner(), lost.take()) {
+            (Some((e, code)), _) => Err(crate::failure::remember(e, code)),
+            (None, Some(lost)) => Err(chamfer_loses(lost)),
+            (None, None) => Ok(None),
+        },
         Err(f) => Err(carried_on_failure(failed_step(f))),
     }
 }
@@ -800,17 +815,13 @@ struct CarryOn<'a> {
 /// A pin or a hole a blend lost, and the middle of its rim.
 type LostFeature = (solidcore_ops::BandFeatureKind, [f64; 3]);
 
-/// The refusal of a blend for the pin or hole it lost, with the code the kernel's own refusal of
+/// The refusal of a chamfer for the pin or hole it lost, with the code the kernel's own refusal of
 /// it has.
-fn lost_feature((kind, at): LostFeature, chamfer: bool) -> KernelError {
+fn chamfer_loses((kind, at): LostFeature) -> KernelError {
     use solidcore_ops::{Error, ErrorClass, FailureCode};
-    let (what, operation, error) = if chamfer {
-        ("chamfer", "ChamferFeatureLost", Error::ChamferFeatureLost { kind, at })
-    } else {
-        ("fillet", "BandFeatureLost", Error::BandFeatureLost { kind, at })
-    };
-    let code = FailureCode { call: "blend", kind: FailureCode::OPS, operation, class: ErrorClass::Refusal };
-    crate::failure::remember(crate::body::ops_failure(what, error), Some(crate::failure::error_code(code)))
+    let code = FailureCode { call: "blend", kind: FailureCode::OPS, operation: "ChamferFeatureLost", class: ErrorClass::Refusal };
+    let error = crate::body::ops_failure("chamfer", Error::ChamferFeatureLost { kind, at });
+    crate::failure::remember(error, Some(crate::failure::error_code(code)))
 }
 
 impl solidcore_ops::CarryOnOps for CarryOn<'_> {
@@ -2546,7 +2557,7 @@ mod tests {
     fn a_chamfer_refused_for_a_pin_says_so_where_nothing_else_builds() {
         use crate::failure::{clear, code_for};
         clear();
-        let refused = || lost_feature((solidcore_ops::BandFeatureKind::Boss, [1.0, 2.0, 3.0]), true);
+        let refused = || chamfer_loses((solidcore_ops::BandFeatureKind::Boss, [1.0, 2.0, 3.0]));
         assert!(loses_a_feature(&refused()), "{:?}", code_for(&refused()));
         let other = || -> Result<Option<u8>> { Err(KernelError::Failed("another way".into())) };
         let e = or_refused(refused(), other).unwrap_err();
