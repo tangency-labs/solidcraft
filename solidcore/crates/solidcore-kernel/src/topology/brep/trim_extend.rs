@@ -348,9 +348,10 @@ fn crossings(
 ///
 /// - `InvalidInput`: a distance not finite and positive; `e` not an edge of `f`'s outer loop;
 /// - `Unsupported`: a surface that does not reach past its trims
-///   ([`Surface::reaches_past_trims`]), a vertex loop, an outer loop of two edges, an edge curve
-///   that cannot be offset, neighbours that cross before the distance, a moved edge that crosses
-///   the face's other edges or that the kernel's check refuses;
+///   ([`Surface::reaches_past_trims`]), a vertex loop, an edge curve that
+///   cannot be offset, the one neighbour of a loop of two edges not meeting the moved edge at both
+///   its ends, neighbours that cross before the distance, a moved edge that crosses the face's
+///   other edges or that the kernel's check refuses;
 /// - `ExtendRefused`, naming no distance, for a distance too long for the face: a curved edge's
 ///   offset folds ([`ExtendRefusal::Folds`]), a carried neighbour passes beside it and its
 ///   continuation ([`ExtendRefusal::NeverMeets`]), or it runs past the other end of a neighbour
@@ -589,10 +590,9 @@ pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Re
             curve: moved,
             orientation: picked.orientation(),
         });
-    } else if n == 2 {
-        return Err(unsupported("an outer loop of two edges"));
     } else {
-        // the loop from the edge after the picked one round to the edge before it
+        // the loop from the edge after the picked one round to the edge before it (one edge that
+        // is both, in a loop of two: a half disc's arc, or its chord)
         let round: Vec<Use> = outer
             .iter()
             .cycle()
@@ -635,8 +635,9 @@ pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Re
             .filter(|&((_, t0), (_, t1))| !crossed(t0, t1));
         let Some(((w0, t0), (w1, t1))) = both else {
             // a neighbour misses the moved edge itself: its end found past its own ends, square
-            // to the edge, or on the neighbour; moved through a point, the neighbours are carried
-            if matches!(how, Move::Through(_)) {
+            // to the edge, or on the neighbour; moved through a point, the neighbours are carried,
+            // and so is the one neighbour of a loop of two edges, at both its ends
+            if matches!(how, Move::Through(_)) || n == 2 {
                 return Err(never());
             }
             let made = ends::outline(
@@ -693,6 +694,10 @@ pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Re
         let carried_before = is_straight(&before.curve, tol)?;
         let carried_after = is_straight(&after.curve, tol)?;
         let last = round.len().saturating_sub(1);
+        if last == 0 && !carried_before {
+            // the one other edge, kept below as the edge after, carried at its far end too
+            new_outer.push(segment(v0, w0)?);
+        }
         for (i, u) in round.iter().enumerate().skip(1) {
             if i == last {
                 // the edge before the picked one
@@ -732,7 +737,9 @@ pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Re
         }
         // the edge after the picked one
         if carried_after {
-            let mut c = segment(w1, after.end(k)?)?;
+            // (alone beside the picked edge, it is lengthened at both ends)
+            let far = if last == 0 { w0 } else { after.end(k)? };
+            let mut c = segment(w1, far)?;
             c.from = Some(after.edge);
             new_outer.push(c);
         } else {
@@ -1136,6 +1143,66 @@ mod tests {
         );
         assert_eq!(out.added.len(), 1);
         assert_eq!(out.edges.len(), 3);
+    }
+
+    /// The half disc of radius 10 about the origin, y >= 0: its loop has two edges, the chord
+    /// (-10, 0)-(10, 0) and the arc. The chord moved 3 down keeps the arc and adds a straight edge
+    /// along its tangent, straight down, at each end: the corners lie in x -10..10, y -3..0. The
+    /// arc moved 3 out is the half circle of radius 13, and the chord is lengthened to its ends.
+    #[test]
+    fn the_two_edges_of_a_half_disc_each_move() {
+        let mut k = Kernel::default();
+        let arc =
+            Curve::from(create_arc(Point3::new(0.0, 0.0, 0.0), 10.0, 0.0, 180.0).expect("arc"));
+        let (b, f) = planar(&mut k, &[line([-10.0, 0.0], [10.0, 0.0]), arc]);
+        let edges = b.edge_list().to_vec();
+        assert_eq!(edges.len(), 2);
+        let straight = |e: EdgeId| {
+            is_straight(
+                b.edge(e).expect("edge").curve.as_ref().expect("curve"),
+                1e-6,
+            )
+            .expect("straight or not")
+        };
+        for e in edges {
+            let out = extend_trim(&mut k, &b, f, e, 3.0).expect("extended");
+            let (want, added) = if straight(e) {
+                ([-10.0, -3.0, 10.0, 0.0], 2)
+            } else {
+                ([-13.0, 0.0, 13.0, 0.0], 0)
+            };
+            assert!(
+                near(bounds(&out.brep), want),
+                "{:?}, not {want:?}",
+                bounds(&out.brep)
+            );
+            assert_eq!(out.added.len(), added);
+            assert_eq!(out.edges.len(), 2);
+        }
+    }
+
+    /// The cap of the disc of radius 10 about the origin above y = 5, its arc from 30 to 150
+    /// degrees: the arc moved 3 out ends 30 degrees up, where the chord's line, on the circle of
+    /// radius 13 at asin(5/13) = 22.6 degrees, passes below it. The chord is the neighbour at both
+    /// ends, so it cannot be cut back or joined square at either: refused, as it was.
+    #[test]
+    fn a_cap_whose_chord_misses_its_moved_arc_is_refused() {
+        let mut k = Kernel::default();
+        let arc =
+            Curve::from(create_arc(Point3::new(0.0, 0.0, 0.0), 10.0, 30.0, 150.0).expect("arc"));
+        let x = 75f64.sqrt();
+        let (b, f) = planar(&mut k, &[line([-x, 5.0], [x, 5.0]), arc]);
+        let curved = |e: &&EdgeId| {
+            let curve = b.edge(**e).expect("edge").curve.as_ref();
+            !is_straight(curve.expect("curve"), 1e-6).expect("straight or not")
+        };
+        let e = *b.edge_list().iter().find(curved).expect("the arc");
+        match extend_trim(&mut k, &b, f, e, 3.0) {
+            Err(SolidError::Unsupported { reason, .. }) => {
+                assert!(reason.contains("never meets"), "{reason}");
+            }
+            other => panic!("{:?}", other.map(|_| ())),
+        }
     }
 
     /// Moved through a point, an edge goes where the distance to that point would take it: the

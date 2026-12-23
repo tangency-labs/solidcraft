@@ -831,7 +831,9 @@ const HOLD_STEPS: u32 = 16;
 /// `target` and on `line`), within the tolerance of both: the intersector takes two curves a
 /// thousandth apart for meeting (one that passes just beyond the other's end), so one not within
 /// it is settled on both curves: where they meet, else where they came nearest on the way there (two
-/// that only touch have no point to settle on). `None` where they do not come that near.
+/// that only touch have no point to settle on). `None` where they do not come that near. A meeting
+/// of two straight ones can be up to a thousandth past an end of either (it is that of their
+/// lines): it is read at the end.
 pub(super) fn held(
     k: &Kernel,
     line: &Curve,
@@ -839,11 +841,17 @@ pub(super) fn held(
     met: (Point3, f64, f64),
     tol: f64,
 ) -> Result<Option<(Point3, f64, f64)>> {
-    let (p, mut t, mut along) = met;
-    if (target.evaluate_point(k, t)? - p).length() <= tol {
-        return Ok(Some(met));
-    }
     let (on_target, on_line) = (target.natural_interval(), line.natural_interval());
+    let mut t = on_target.clamp_value(met.1);
+    let mut along = on_line.clamp_value(met.2);
+    let p = if along == met.2 {
+        met.0
+    } else {
+        line.evaluate_point(k, along)?
+    };
+    if (target.evaluate_point(k, t)? - p).length() <= tol {
+        return Ok(Some((p, t, along)));
+    }
     // the nearest within the tolerance so far, and how near
     let mut nearest: Option<(f64, (Point3, f64, f64))> = None;
     let mut keep = |p: Point3, q: Point3, t: f64, along: f64| {
