@@ -162,6 +162,7 @@ mod issue_871_tests;
 #[cfg(test)]
 mod join_between_caps_tests;
 pub use solidcore_ops::joint_offset;
+pub use solidcore_ops::with_voids_kept;
 pub mod loft_blend;
 mod loft_centerline;
 #[cfg(test)]
@@ -228,6 +229,9 @@ pub mod record;
 mod record_eval_tests;
 pub mod record_geometry;
 mod repair;
+mod seam_ends;
+#[cfg(test)]
+mod seam_ends_tests;
 #[cfg(test)]
 mod seam_faces_tests;
 pub mod services;
@@ -261,6 +265,7 @@ mod sweep_api;
 mod sweep_path;
 #[cfg(test)]
 mod sweep_rails_tests;
+mod swept_face;
 mod swept_volume;
 pub use foot_blend::foot_blend_body;
 mod text;
@@ -495,7 +500,6 @@ pub use helix::HELIX_CURVE_MAX_TURNS;
 pub use helix::MAX_HELIX_TURNS;
 pub use helix::helix_curve;
 pub use helix::require_unfolded_screw_section;
-pub use helix::sweep_helix_mesh;
 pub use iges_in::MAX_IGES_BYTES;
 pub use iges_in::iges_import;
 pub use iges_in::iges_native_system;
@@ -673,6 +677,7 @@ pub use solidcraft_smlib::write_kernel_profiles;
 
 pub use kernel_case::traced_case;
 pub use rigor::with_rigor;
+pub use seam_ends::{SeamEndsSetApart, seam_ends_rejoined, seam_ends_set_apart};
 pub use solidcraft_kernel_api::OffsetCorners;
 pub use solidcraft_kernel_api::OffsetKeptApart;
 /// [`solidcraft_smlib::profiled`]: each solidcore-ops call's kernel profile, scoped per call
@@ -728,6 +733,7 @@ pub use step_in::records::RecordMesh;
 pub use step_in::records::RecordsDigest;
 pub use step_in::records::SharedRecords;
 pub use step_in::records::import_trims;
+pub use step_in::records::record_note;
 pub use step_in::records::records_digest;
 pub use step_in::records::records_from_bodies;
 pub use step_in::records::records_import;
@@ -739,8 +745,10 @@ pub use step_in::set_import_store;
 pub use step_in::step_cache_alive;
 pub use step_in::step_import;
 pub use step_in::step_import_selection_shared;
+pub use step_in::step_import_selection_shared_mode;
 pub use step_in::step_import_shared;
 pub use step_in::step_import_shared_with_workers;
+pub use step_in::step_import_shared_with_workers_mode;
 pub use step_in::step_import_unchecked;
 pub use step_in::step_orientation_errors;
 pub use step_in::step_read_pmi;
@@ -874,7 +882,7 @@ pub use surfaces::sweep_sheet_whole_curves;
 pub use surfaces::sweep_sheet_with;
 pub use surfaces::thicken_opposite_sides;
 pub use surfaces::unstitch;
-pub use surfaces::{check_round_picks, rounded_parts, sewn_along_whole_edges, sewn_seams};
+pub use surfaces::{check_round_picks, faces_crossed_from, rounded_parts, sewn_along_whole_edges, sewn_seams};
 pub use sweep_path::RailFit;
 pub use sweep_path::SweepOptions;
 pub use sweep_path::SweepOrientation;
@@ -942,23 +950,25 @@ pub use solidcraft_kernel_api::error::{KernelError, Result};
 
 /// A failed call of the solidcore wrapper as the interface keeps it ([`KernelError::Wrapper`]):
 /// its words, and the status it stands for: SMLib's own ([`solidcraft_smlib::Error::Status`]), or
-/// solidcore-ops' (its `Status`, and the status a `BlendFailed` stands for) that a refusal
-/// carries; `None` where it names none.
-#[allow(deprecated)] // solidcore-ops' bare status, until #25054 moves this reader
+/// solidcore-ops' (the status a generic kernel failure stands for, `generic_status`, and the one
+/// a `BlendFailed` stands for) that a refusal carries; `None` where it names none.
 pub(crate) fn call_error(error: &solidcraft_smlib::Error) -> solidcraft_kernel_api::CallError {
     use solidcore_ops::Error as Ops;
     use solidcraft_smlib::Error as SmError;
     let status = match error {
-        SmError::Status(s)
-        | SmError::Refused(Ops::Status(s) | Ops::BlendFailed { status: s, .. })
-        | SmError::RefusedWithDiagnostic { refusal: Ops::Status(s) | Ops::BlendFailed { status: s, .. }, .. } => Some(*s),
+        SmError::Status(s) => Some(*s),
+        SmError::Refused(ops) | SmError::RefusedWithDiagnostic { refusal: ops, .. } => match ops {
+            Ops::BlendFailed { status, .. } => Some(*status),
+            ops => ops.generic_status(),
+        },
         _ => None,
     };
     let offset = match error {
         SmError::Refused(refusal) | SmError::RefusedWithDiagnostic { refusal, .. } => offset_cause(refusal),
         _ => None,
     };
-    solidcraft_kernel_api::CallError { words: error.to_string(), status, offset }
+    // The face is the adapter's to name, in the record's numbering ([`crate::offset_backend`]).
+    solidcraft_kernel_api::CallError { words: error.to_string(), status, offset, face: None }
 }
 
 /// The interface's cause of solidcore's refusal to move faces, for those it names.

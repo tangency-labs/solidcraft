@@ -918,6 +918,62 @@ fn file_actions_wait_for_the_user() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #34299: a request from the bridged MCP server names its own folders (recovery, scratch), yet
+/// the Assistant may still save into a subfolder of its working folder; a save elsewhere is still
+/// refused, and the refusal names Preferences > Assistant > Allowed folders as well as the flag.
+#[test]
+fn a_bridged_request_may_save_in_the_chat_working_folder() {
+    /// Removes the test's own folder even when an assertion fails.
+    struct Folder(std::path::PathBuf);
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let base = solidcraft_engine::io::vfs::temp_dir().join(format!("sc-agent-chat-work-{}-{nanos}", std::process::id()));
+    std::fs::create_dir(&base).expect("a folder of the test's own, not one left by another run");
+    let guard = Folder(base.clone());
+    let (work, own, elsewhere) = (base.join("work"), base.join("recovery"), base.join("elsewhere"));
+    for d in [work.join("p").join("project"), own.clone(), elsewhere.clone()] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let target = work.join("p").join("project").join("bracket.sc");
+    let mut params = json!({"command": "file.save", "params": {"path": target.to_string_lossy()}, "allow_paths": [own.to_string_lossy()]});
+    add_chat_folders(&mut params, &work, &[" ".into()]);
+    add_chat_folders(&mut params, &work, &[]);
+    assert_eq!(params["allow_paths"], json!([own.to_string_lossy(), work.to_string_lossy()]), "kept, added once, blanks skipped");
+    let session = solidcraft_engine::Session::default();
+    let scope = crate::control::request_scope_for_request(&session, "engine.execute", &params, true).unwrap().unwrap();
+    assert!(scope.check_new(&target.to_string_lossy()).is_ok());
+    let err = scope.check_new(&elsewhere.join("bracket.sc").to_string_lossy()).unwrap_err().to_string();
+    assert!(
+        err.contains("outside the folders this agent may use")
+            && err.contains("Preferences > Assistant > Allowed folders")
+            && err.contains("--allow-path"),
+        "{err}"
+    );
+    // Outside a chat turn the same folders refuse with the flag alone.
+    let scope = crate::control::request_scope_for_request(&session, "engine.execute", &params, false).unwrap().unwrap();
+    let err = scope.check_new(&elsewhere.join("bracket.sc").to_string_lossy()).unwrap_err().to_string();
+    assert!(err.contains("--allow-path") && !err.contains("Preferences"), "{err}");
+    // A request without folders of its own gets the working folder and the configured ones.
+    let mut bare = json!({"command": "file.save", "params": {}});
+    add_chat_folders(&mut bare, &work, &[elsewhere.to_string_lossy().into_owned()]);
+    assert_eq!(bare["allow_paths"], json!([work.to_string_lossy(), elsewhere.to_string_lossy()]));
+    drop(guard);
+}
+
+/// #34299: the bridged MCP server is started with the chat's working folder as well as the
+/// configured ones, so it can read back a screenshot the app saved there for it.
+#[test]
+fn the_bridge_is_started_with_the_chat_working_folder() {
+    let paths = bridge_allow_paths(&[" /work/cad ".into(), "".into()]);
+    assert_eq!(paths, vec![working_dir(), std::path::PathBuf::from("/work/cad")]);
+    let work = working_dir().to_string_lossy().into_owned();
+    assert_eq!(bridge_allow_paths(&[work]), vec![working_dir()], "listed once");
+}
+
 /// Crash reports and app methods never run for the agent, requests outside a message don't
 /// either, and a message stops taking changes at the limit.
 #[test]
@@ -3644,10 +3700,13 @@ done
         .collect();
     assert_eq!(sessions.len(), 2);
     let notes = [acp::SYSTEM_NOTE.to_string(), acp::system_note("Print flat side down.")];
-    for (session, note) in sessions.iter().zip(&notes) {
+    // New chat starts the bridge with the chat's working folder as well (#34299).
+    let renewed = acp::McpBridge { allow_paths: bridge_allow_paths(&[]), ..bridge.clone() };
+    let bridges = [bridge.to_json(), renewed.to_json()];
+    for ((session, note), bridge) in sessions.iter().zip(&notes).zip(&bridges) {
         assert_eq!(session.pointer("/params/systemPrompt/content/0/text").and_then(Value::as_str), Some(note.as_str()));
         assert_eq!(session["params"]["cwd"], dir.to_string_lossy().as_ref());
-        assert_eq!(session["params"]["mcpServers"], json!([bridge.to_json()]));
+        assert_eq!(session["params"]["mcpServers"], json!([bridge]));
     }
     disconnect(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
@@ -9177,7 +9236,7 @@ fn allowed_folders_preference_manages_chips_and_extends_chat_scope() {
     assert_eq!(allowed_reply["ok"], true, "configured allowed folder succeeds: {allowed_reply}");
 
     // New chat refreshes the backend's bridge allow_paths before starting the next session,
-    // dropping any folder removed in Preferences.
+    // dropping any folder removed in Preferences; the chat's working folder always comes first.
     let (mut app2, script2, _ctx2) = app_with_script();
     app2.preferences.agent_allowed_paths = vec![a_str.clone(), b_str.clone()];
     new_chat(&mut app2);
@@ -9187,7 +9246,10 @@ fn allowed_folders_preference_manages_chips_and_extends_chat_scope() {
     assert_eq!(script2.calls(), vec!["new_session".to_string(), "new_session".to_string()]);
     assert_eq!(
         script2.allow_paths(),
-        vec![vec![std::path::PathBuf::from(&a_str), std::path::PathBuf::from(&b_str)], vec![std::path::PathBuf::from(&b_str)]]
+        vec![
+            vec![working_dir(), std::path::PathBuf::from(&a_str), std::path::PathBuf::from(&b_str)],
+            vec![working_dir(), std::path::PathBuf::from(&b_str)]
+        ]
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -12301,6 +12363,7 @@ fn linked_assembly_hierarchy_reservation_protects_open_linked_tabs() {
 
     let mut assy = solidcraft_engine_app::session();
     assy.execute("component.insert_design", &json!({"path": plate_path})).unwrap();
+    let assy_feature_id = assy.doc.features.first().expect("insert_design adds a timeline feature").id;
     assy.doc_mut().name = "MasterAssy".into();
     assy.execute("file.save_as", &json!({"path": assy_path})).unwrap();
     let assy_doc_id = assy.document_id.clone();
@@ -12342,9 +12405,21 @@ fn linked_assembly_hierarchy_reservation_protects_open_linked_tabs() {
     assert_eq!(refused["ok"], false, "{refused}");
     assert!(refused["error"].as_str().unwrap_or_default().contains("Linked design"), "{refused}");
 
-    // Read-only inspection of MasterAssy still succeeds while reserved.
+    // Read-only inspection of MasterAssy still succeeds while reserved (including #35341:
+    // `timeline.inspect` and the other pure record-read engine commands).
     let read_ok = pump(&mut app, ask(&mcp_tx, "document.inspect", json!({"document": assy_doc_id, "measure": false})));
     assert_eq!(read_ok["ok"], true, "{read_ok}");
+    for (command, params) in [
+        ("timeline.inspect", json!({"feature": assy_feature_id})),
+        ("parameters.list", json!({})),
+        ("material.inspect", json!({"material": "Steel"})),
+        ("browser.find", json!({"text": "plate"})),
+        ("model.body_features", json!({})),
+        ("model.threads", json!({})),
+    ] {
+        let ok = pump(&mut app, ask(&mcp_tx, "engine.execute", json!({"document": assy_doc_id, "command": command, "params": params})));
+        assert_eq!(ok["ok"], true, "{command}: {ok}");
+    }
 
     // Finish the sketch; MasterAssy is now unreserved and mutating succeeds.
     app.run("sketch.finish", json!({})).unwrap();
