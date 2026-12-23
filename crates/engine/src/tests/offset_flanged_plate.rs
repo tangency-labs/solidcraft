@@ -74,28 +74,30 @@ fn a_flange_s_bend_follows_the_top_at_every_radius() {
     }
 }
 
-/// #37278: `offset-flanged-plate-step-0.69.0.sc`, saved by SolidCraft 0.69.0: a 3 mm plate bent
-/// with 3 mm inside, its top moved in by 2 mm and the step of 300 mm³ left at the bend. It opens
-/// as saved and says that it now comes out differently. Undo shows the rebuild, whose bend moved
-/// with the top, and so does another distance.
+/// #37278: `offset-flanged-plate-step-0.69.0.sc` and `offset-flanged-plate-step-0.70.0.sc`, saved
+/// by those releases: a 3 mm plate bent with 3 mm inside, its top moved in by 2 mm and the step of
+/// 300 mm³ left at the bend. Each opens as saved and says that it now comes out differently. Undo
+/// shows the rebuild, whose bend moved with the top, and so does another distance.
 #[test]
-fn a_plate_saved_with_a_step_by_0_69_0_opens_as_saved_and_says_so() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-flanged-plate-step-0.69.0.sc");
-    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-    run(&mut s, "doc.open", json!({"path": path}));
-    let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("differently"), "{said}");
-    let (volume, faces) = sheet(&mut s);
-    let saved = flanged(3.0, 3.0, 15.0, 2.0) + 300.0;
-    assert!(rel(volume, saved) < 1e-6 && faces == 11, "{volume} with {faces} faces, against {saved}");
-    run(&mut s, "edit.undo", json!({}));
-    let (volume, faces) = sheet(&mut s);
-    let want = flanged(3.0, 3.0, 15.0, 2.0);
-    assert!(rel(volume, want) < 1e-6 && faces == 10, "rebuilt: {volume} with {faces} faces, against {want}");
-    for d in [1.0, 2.0] {
-        run(&mut s, "timeline.edit", json!({"feature": "OffsetFace1", "set": {"distance": -d}}));
+fn a_plate_saved_with_a_step_opens_as_saved_and_says_so() {
+    for release in ["0.69.0", "0.70.0"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/offset-flanged-plate-step-{release}.sc"));
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("differently"), "{release}: {said}");
         let (volume, faces) = sheet(&mut s);
-        let want = flanged(3.0, 3.0, 15.0, d);
-        assert!(rel(volume, want) < 1e-6 && faces == 10, "{d}: {volume} with {faces} faces, against {want}");
+        let saved = flanged(3.0, 3.0, 15.0, 2.0) + 300.0;
+        assert!(rel(volume, saved) < 1e-6 && faces == 11, "{release}: {volume} with {faces} faces, against {saved}");
+        run(&mut s, "edit.undo", json!({}));
+        let (volume, faces) = sheet(&mut s);
+        let want = flanged(3.0, 3.0, 15.0, 2.0);
+        assert!(rel(volume, want) < 1e-6 && faces == 10, "{release} rebuilt: {volume} with {faces} faces, against {want}");
+        for d in [1.0, 2.0] {
+            run(&mut s, "timeline.edit", json!({"feature": "OffsetFace1", "set": {"distance": -d}}));
+            let (volume, faces) = sheet(&mut s);
+            let want = flanged(3.0, 3.0, 15.0, d);
+            assert!(rel(volume, want) < 1e-6 && faces == 10, "{release} {d}: {volume} with {faces} faces, against {want}");
+        }
     }
 }
