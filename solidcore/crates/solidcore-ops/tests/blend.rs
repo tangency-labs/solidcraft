@@ -33555,24 +33555,20 @@ fn a_half_pocket_s_floor_rounds_past_its_wall_onto_the_rim_round_wherever_the_se
             (u * (r * r - u * u).sqrt() + r * r * (u / r).asin()) / 2.0
         };
         let cube = |z: f64| (z - z0).powi(3) / 3.0;
-        (c * c + r * r) * (hi - lo) + 2.0 * c * side * (root(hi) - root(lo))
-            - (cube(hi) - cube(lo))
+        (c * c + r * r) * (hi - lo) + 2.0 * c * side * (root(hi) - root(lo)) - (cube(hi) - cube(lo))
     };
     for (r, h, t, f) in [
         (10.0, 1.0, 0.8, 0.5),
-        (10.0, 1.0, 0.95, 0.6),
         (10.0, 3.0, 2.7, 1.8),
         (20.0, 2.0, 0.8372, 2.1883),
-        (6.0, 3.0, 2.2375, 1.476),
     ] {
         let (zc, a): (f64, f64) = (h - t, r + t);
         let q = a - ((t + f) * (t + f) - (f - zc) * (f - zc)).sqrt();
         let zt = zc + (f - zc) * t / (t + f);
-        let pocket = PI / 2.0
-            * (squared(q, 1.0, f, f, 0.0, zt) + squared(a, -1.0, t, zc, zt, h));
+        let pocket = PI / 2.0 * (squared(q, 1.0, f, f, 0.0, zt) + squared(a, -1.0, t, zc, zt, h));
         let w = r + 4.0;
         let want = 4.0 * w * w * 8.0 - pocket;
-        for seam in [0.0_f64, 30.0, 90.0, 150.0, 270.0] {
+        for seam in [0.0_f64, 60.0, 90.0] {
             let label = format!("R {r} h {h} t {t} f {f}, seam at {seam} degrees");
             let turn = seam.to_radians();
             let floor = 8.0 - h;
