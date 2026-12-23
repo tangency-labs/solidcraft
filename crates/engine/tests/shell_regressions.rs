@@ -735,6 +735,31 @@ fn a_shell_over_a_cavity_saved_by_0_64_0_says_it_came_out_differently() {
     assert!(near(rebuilt, 9296.0), "{rebuilt}");
 }
 
+/// `shell-loft-both-ends-open-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: the
+/// #20595 loft (`tests/step-regressions/shell_ruled_loft_circle_to_slot.step`) shelled 3 mm
+/// inward with both end planes open, 42844.095 mm³, saved in this folder so that it names the
+/// STEP by its path in the repository. #34749 mates the seam the stitch left
+/// apart and bridges its outline's gaps, which gives this shell 42839.312 mm³: 4.8 mm³ less, on
+/// the smooth curve the walls from 2 to 4 mm follow, where 0.69.0's value sat above it
+/// (@bherbruck's check on #34749). Opened now, it shows 0.69.0's tube at first; the rebuild then
+/// says the tube came out differently and shows this build's, as an open does for a body of a
+/// linked part (`cmd/open_saved_model.rs`'s notes).
+#[test]
+fn a_loft_shelled_with_both_ends_open_saved_by_0_69_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-loft-both-ends-open-0.69.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let near = |got: f64, want: f64| (got - want).abs() < 1e-6 * want;
+    let saved = volume(&opened);
+    assert!(near(saved, 42844.095), "shown as 0.69.0 saved it at first: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert_eq!(opened.model.state().bodies.len(), 1, "one tube");
+    let rebuilt = volume(&opened);
+    assert!(near(rebuilt, 42839.312), "rebuilt by this build: {rebuilt}");
+}
+
 /// #20595: shells of a loft from a circle to a rounded rectangle whose neighbouring side faces
 /// are tangent only within the tangency tolerance (a few tenths of a degree apart along their
 /// long edges; `tests/step-regressions/shell_ruled_loft_circle_to_slot.step`). Every wall from 1
@@ -1031,4 +1056,44 @@ fn volume_and_area(s: &Session) -> (f64, f64) {
     let st = s.model.state();
     let m = solidcraft_kernel::measure(&st.bodies[0].body).unwrap();
     (m.volume, m.area)
+}
+
+/// #32234: a 60 m × 40 m × 25 m block with every edge rounded at 5 m, hollowed to 3 m walls with
+/// no face open. With its corner at the origin or 10 mm from it, the shell was refused ("Control
+/// Net doubles back on itself"): the pole of the cavity's corner patch, one point, was noise of
+/// 7e-12 the check read as the patch folding. It built 1000 mm out.
+///
+/// The volume by hand: a block a × b × c with every edge and corner rounded at r holds
+/// ABC + 2r(AB + BC + CA) + πr²(A + B + C) + 4πr³/3 with A = a − 2r, B = b − 2r, C = c − 2r. The
+/// outside is that at r = 5000, the cavity that of 54000 × 34000 × 19000 at r = 2000:
+/// 16200000000000 + 2151000000000π.
+#[test]
+fn shell_rounded_block_at_the_origin_with_a_noisy_corner_pole() {
+    let want = 16_200_000_000_000.0 + 2_151_000_000_000.0 * std::f64::consts::PI;
+    for o in [0.0, 10.0, 1000.0] {
+        let at = |x: f64, y: f64, z: f64| [x + o, y + o, z + o];
+        let mut edges = Vec::new();
+        for (y, z) in [(0.0, 0.0), (0.0, 25000.0), (40000.0, 0.0), (40000.0, 25000.0)] {
+            edges.push(at(30000.0, y, z));
+        }
+        for (x, z) in [(0.0, 0.0), (0.0, 25000.0), (60000.0, 0.0), (60000.0, 25000.0)] {
+            edges.push(at(x, 20000.0, z));
+        }
+        for (x, y) in [(0.0, 0.0), (0.0, 40000.0), (60000.0, 0.0), (60000.0, 40000.0)] {
+            edges.push(at(x, y, 12500.0));
+        }
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 60000.0, "width": 40000.0, "height": 25000.0, "corner": at(0.0, 0.0, 0.0)}));
+        run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 5000.0}));
+        run(&mut s, "solid.shell", json!({"faces": [], "thickness": 3000.0}));
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "corner at {o}: {errors:?}");
+        let st = s.model.state();
+        assert_eq!(st.bodies.len(), 1, "corner at {o}: one body");
+        let body = &st.bodies[0].body;
+        assert_eq!(body.shell_count(), 2, "corner at {o}: the outside and the cavity");
+        assert!(body.validity().is_empty(), "corner at {o}: {:?}", body.validity());
+        let got = volume(&s);
+        assert!((got - want).abs() < 1e-9 * want, "corner at {o}: shell volume {got}, want {want}");
+    }
 }

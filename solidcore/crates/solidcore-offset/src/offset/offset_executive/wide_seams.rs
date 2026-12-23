@@ -284,6 +284,11 @@ fn mate_seam(
     // surfaces, which the face bound cannot enclose, while this one takes them through their
     // base's net when the offset is exact (`exact_offset`, as the gap bridges are bounded).
     for surface in [&surfaces.0, &surfaces.1] {
+        // a fitted base's net is not its definition, and its gap to it is not in the bound: no
+        // seam is sized through it (#34749 review)
+        if exact_offset && super::step_gaps::fitted_base(surface) {
+            return Ok(None);
+        }
         let domain = surface.natural_uv_domain_with_nurb(k)?;
         let Some(bound) = curve_surface_gap_bound_within(
             k,

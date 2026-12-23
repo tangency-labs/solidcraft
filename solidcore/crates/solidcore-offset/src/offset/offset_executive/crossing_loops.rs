@@ -1188,20 +1188,56 @@ fn loop_crosses_itself(
 /// A curve over an interval and its edge's tolerance, as [`curves_cross`] reads it.
 pub(super) type CurveSpan<'a> = (&'a Curve, &'a Extent1d, f64);
 
+/// [`curves_crossing`] as a yes or no: a bridge whose search failed counts as crossing.
+///
+/// # Errors
+///
+/// Those of [`curves_crossing`].
+pub(super) fn curves_cross(
+    kernel: &Kernel,
+    a: CurveSpan<'_>,
+    b: CurveSpan<'_>,
+    exempt: &[Point3],
+    tol: f64,
+    sine: f64,
+    failed: bool,
+) -> Result<bool> {
+    Ok(curves_crossing(kernel, a, b, exempt, tol, sine, failed)?.crosses())
+}
+
+/// What [`curves_crossing`] found.
+#[derive(Debug)]
+pub(super) enum BridgeCrossing {
+    /// No contact counts.
+    Clear,
+    /// A contact counts.
+    Crosses,
+    /// (#34749 review) A bridge's search failed: it counts as crossing, and the error is the
+    /// cause of the refusal that follows, so its reason and class are kept.
+    Unsearched(SolidError),
+}
+
+impl BridgeCrossing {
+    /// Whether this counts as crossing: a failed bridge search does.
+    pub(super) fn crosses(&self) -> bool {
+        !matches!(self, Self::Clear)
+    }
+}
+
 /// (not upstream, #25013; #34749) Whether two curves, each over its interval, cross: they
 /// meet at a single point (within `tol`) more than ten times the larger of `tol` and both
 /// tolerances from every point of `exempt` (the contacts the caller expects: a loop scan
 /// passes both curves' ends, a bridge only its own two joints), where their tangents make
-/// more than the angle whose sine is `sine`. A search that fails (other than by
-/// cancellation) answers `failed`: a loop scan moves on to the next pair, while a bridge
-/// that could not be checked counts as crossing, so it is not installed (#34749 review). For a
-/// bridge the angle is not asked either: it may touch another edge nowhere but at a joint, and a
-/// crossing at a tenth of a degree is one as well (#35649 review).
+/// more than the angle whose sine is `sine`; a `sine` of zero (a bridge) counts every such
+/// contact, a touch with parallel tangents too (#34749 review). A search that fails (other than by
+/// cancellation) answers `failed`: a loop scan moves on to the next pair ([`BridgeCrossing::Clear`]), while a
+/// bridge that could not be checked is [`BridgeCrossing::Unsearched`], with the search's error, so it
+/// is not installed and its refusal keeps that cause (#34749 review).
 ///
 /// # Errors
 ///
 /// A cancellation; those of the curves' evaluations.
-pub(super) fn curves_cross(
+pub(super) fn curves_crossing(
     kernel: &Kernel,
     (curve_a, ivl_a, tol_a): CurveSpan<'_>,
     (curve_b, ivl_b, tol_b): CurveSpan<'_>,
@@ -1209,7 +1245,7 @@ pub(super) fn curves_cross(
     tol: f64,
     sine: f64,
     failed: bool,
-) -> Result<bool> {
+) -> Result<BridgeCrossing> {
     let solutions = match curve_a.global_curve_intersect(
         kernel,
         ivl_a,
@@ -1220,7 +1256,8 @@ pub(super) fn curves_cross(
     ) {
         Ok(solutions) => solutions,
         Err(e) if e.is_cancelled() => return Err(e),
-        Err(_) => return Ok(failed),
+        Err(_) if !failed => return Ok(BridgeCrossing::Clear),
+        Err(e) => return Ok(BridgeCrossing::Unsearched(e)),
     };
     let near = 10.0 * tol.max(tol_a).max(tol_b);
     let at_joint = |p: Point3| exempt.iter().any(|end| p.distance(*end) <= near);
@@ -1272,7 +1309,7 @@ pub(super) fn curves_cross(
                     None => false,
                 };
                 if !within_one {
-                    return Ok(true);
+                    return Ok(BridgeCrossing::Crosses);
                 }
             }
             continue;
@@ -1287,21 +1324,22 @@ pub(super) fn curves_cross(
         if exempted {
             continue;
         }
-        if failed {
-            return Ok(true);
-        }
         let tangent = |c: &Curve, t: f64| -> Result<Option<Vec3>> {
             Ok(c.evaluate(kernel, t, 1, false, false)?.get(1).copied())
         };
+        // (a bridge is not clear of a contact however shallow, #34749 review)
+        if sine <= 0.0 {
+            return Ok(BridgeCrossing::Crosses);
+        }
         let (Some(d_a), Some(d_b)) = (tangent(curve_a, t_a)?, tangent(curve_b, t_b)?) else {
             continue;
         };
         let lengths = d_a.length() * d_b.length();
         if lengths > 0.0 && d_a.cross(d_b).length() > sine * lengths {
-            return Ok(true);
+            return Ok(BridgeCrossing::Crosses);
         }
     }
-    Ok(false)
+    Ok(BridgeCrossing::Clear)
 }
 
 /// (not upstream, #34749 review) Whether `curve`'s piece between parameters `s` and `t` lies
@@ -4248,7 +4286,8 @@ mod tests {
     /// joints, crosses it. An edge from (0, -0.05) to (10, 0.05) runs through the bridge
     /// (0, 0) to (10, 0) at its middle, 0.57 degrees apart, under the angle (1 degree here) from
     /// which the loop scan takes a contact for a crossing: the scan still passes it, a bridge
-    /// check no longer does. Before, both read the angle and the bridge was installed.
+    /// check, which asks no angle (a sine of zero), does not. Before, both read the angle and the
+    /// bridge was installed.
     #[test]
     fn a_bridge_that_crosses_another_edge_at_a_shallow_angle_is_not_clear() {
         let kernel = Kernel::default();
@@ -4268,13 +4307,52 @@ mod tests {
                 (&shallow, &oi, tol),
                 &[p0, p1],
                 tol,
-                sine,
+                if as_bridge { 0.0 } else { sine },
                 as_bridge,
             )
             .unwrap()
         };
         assert!(crosses(true), "a bridge is not clear of an edge it crosses");
         assert!(!crosses(false), "the loop scan keeps its angle");
+    }
+
+    /// #34749 review: a bridge counts a touch as a contact. The bridge (0, 0) to (10, 0) and the
+    /// quadratic arc with control points (0, 2), (5, -2) and (10, 2) touch at (5, 0), where the
+    /// arc's tangent (10, 0) is parallel to the bridge: with the zero sine of a bridge the touch
+    /// refuses it, where the angle test passed over it (a cross product of 0 is not above 0).
+    #[test]
+    fn a_bridge_that_touches_an_edge_with_parallel_tangents_is_not_clear() {
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+
+        let kernel = Kernel::default();
+        let (p0, p1) = (Point3::new(0.0, 0.0, 0.0), Point3::new(10.0, 0.0, 0.0));
+        let bridge = Curve::from(BSplineCurve::create_line_segment(3, p0, p1).unwrap());
+        let bi = bridge.natural_interval();
+        let pw = [[0.0, 2.0], [5.0, -2.0], [10.0, 2.0]]
+            .iter()
+            .map(|&[x, y]| CPoint::new(x, y, 0.0, NOW))
+            .collect();
+        let arc = Curve::from(BSplineCurve::from_nurb(
+            NurbCurve::new(pw, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap(),
+            3,
+            false,
+        ));
+        let ai = arc.natural_interval();
+        let tol = 1e-4;
+        let cross = |sine: f64| {
+            curves_cross(
+                &kernel,
+                (&bridge, &bi, tol),
+                (&arc, &ai, tol),
+                &[p0, p1],
+                tol,
+                sine,
+                true,
+            )
+            .unwrap()
+        };
+        assert!(cross(0.0), "a bridge touching the arc is not clear");
     }
 
     /// #34749 review: a contact a few tolerances from the other edge's end, inside both curves,

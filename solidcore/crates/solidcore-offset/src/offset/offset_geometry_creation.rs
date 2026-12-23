@@ -680,12 +680,23 @@ fn mating_result<T>(r: Result<T>) -> Result<Option<T>> {
                         | OffsetFailure::PeriodicBranchAmbiguous
                 ))
             ) || is_tangent_end_off_curve(&e)
+                || half_replaced(&e)
                 || e.is_defect() =>
         {
             Err(e)
         }
         r => ignore_soft(r),
     }
+}
+
+/// (#34749 review) Whether `e` is a mate whose replacement failed ([`FIRST_UNMATED`],
+/// [`HALF_MATED`]): the pair may be half replaced, so no caller goes on with it, whatever the
+/// class its chained cause gives it.
+fn half_replaced(e: &SolidError) -> bool {
+    matches!(
+        e.failure().map(|f| &f.reason),
+        Some(Reason::Offset(OffsetFailure::Defect { why })) if *why == FIRST_UNMATED || *why == HALF_MATED
+    )
 }
 
 /// Whether `e` is the refusal of an end beside a crossing tangent edge
@@ -915,6 +926,14 @@ pub trait OffsetExecutive<O> {
     fn refines_rounded_thread_corners(&self) -> bool {
         false
     }
+    /// Not upstream (tangency-labs/solidcraft#36673): whether an edge of a local operation ends
+    /// on the kept edge of two faces that meet within [`BLUNT_EDGE_DEG`] of tangentially;
+    /// `false` unless the adapter says so.
+    fn exact_blunt_ends(&self) -> bool {
+        false
+    }
+    /// Notes that an edge was ended so; nothing unless the adapter keeps it.
+    fn note_blunt_end(&mut self) {}
     /// Not upstream: whether original edge use `original`'s edge keeps its geometry in a
     /// local operation (its faces and every face at its vertices keep their surfaces):
     /// its offsets keep their faces' own curves, not mated again; `false` unless the
@@ -4546,6 +4565,13 @@ fn line_trim_gap(k: &Kernel, surface: &Surface, c3: &Curve, uv: &Curve) -> Resul
     }))
 }
 
+/// The largest angle in degrees between two faces' planes across a kept edge of a local operation
+/// at which the edge gives the end of a moved edge that runs up to it, as a tangent edge does
+/// (`end_on_kept_tangent_edge`; tangency-labs/solidcraft#36673). A crossing of two curves solved to
+/// the approximation tolerance is that over the angle's sine off: 60 times it at 1 degree, twice at
+/// 30. Moves were refused for it at angles up to 11 degrees.
+const BLUNT_EDGE_DEG: f64 = 30.0;
+
 impl OffsetGeometryCreation {
     /// `SmOffsetGeometryCreation(dOffsetDistance, dThisApproxTol3d)`: tangency
     /// tolerance 2 degrees, analytics made.
@@ -6461,8 +6487,8 @@ impl OffsetGeometryCreation {
     }
 
     /// Not upstream (SCX catalogue 229, #34027): where the original vertex `vertex` of
-    /// `base_edge` has one other edge whose two faces both keep their surfaces and meet
-    /// tangentially along it, the parameter on `curve` (the base edge's offset curve) of its
+    /// `base_edge` has one other edge whose two faces both keep their surfaces and meet within
+    /// `tan_tol_deg` of tangentially along it, the parameter on `curve` (the base edge's offset curve) of its
     /// crossing with that edge's curve, run on by the distance from the vertex to the farther
     /// end of `curve` past both ends: the crossing nearest the vertex, within that run.
     /// `None` without exactly one such edge, without a crossing, or where the crossing is off
@@ -6481,8 +6507,8 @@ impl OffsetGeometryCreation {
         vertex: O,
         base_edge: O,
         curve: O,
+        tan_tol_deg: f64,
     ) -> Result<Option<f64>> {
-        let tan_tol_deg = self.tangency_tol_degrees();
         let mut kept: Option<O> = None;
         for g in brep.vertex_edges(vertex)? {
             if g == base_edge {
@@ -6992,14 +7018,42 @@ impl OffsetGeometryCreation {
             // off on a top turned 5 degrees over such a boss). The end is the curve's
             // crossing of that edge's curve, run on past its ends, which is transversal.
             if executive.is_local_operation() {
-                if let Some(param) = self.end_on_kept_tangent_edge(
+                let mut on_kept = self.end_on_kept_tangent_edge(
                     k,
                     brep,
                     &*executive,
                     base_vertex,
                     base_edge,
                     curve_3d,
-                )? {
+                    tan_tol_deg,
+                )?;
+                // (tangency-labs/solidcraft#36673) two faces meeting at a very blunt edge (large
+                // rounds that meet each other, about 1 degree) cut each other's curves only to
+                // the solve's tolerance over the angle's sine: the ends of the two curves in
+                // the corner came out up to 6.5e-5 apart, and the check refused the body at
+                // some heights. That edge gives the end as a tangent one does; where it gives
+                // none, the end is found as before.
+                if on_kept.is_none()
+                    && executive.exact_blunt_ends()
+                    && !brep.edge_is_closed(base_edge)?
+                {
+                    on_kept = match self.end_on_kept_tangent_edge(
+                        k,
+                        brep,
+                        &*executive,
+                        base_vertex,
+                        base_edge,
+                        curve_3d,
+                        BLUNT_EDGE_DEG,
+                    ) {
+                        Err(e) if !e.is_cancelled() => None,
+                        r => r?,
+                    };
+                    if on_kept.is_some() {
+                        executive.note_blunt_end();
+                    }
+                }
+                if let Some(param) = on_kept {
                     if brep.edge_is_closed(base_edge)? {
                         // a closed edge's one vertex is both its ends: its curves are
                         // started there and kept whole (where they cannot all be, its ends
@@ -10375,18 +10429,20 @@ impl OffsetGeometryCreation {
         // (not upstream, #34749 review) a replacement can fail after it has set the edge's
         // curve (its interval, tolerance and trim follow), and a caller that takes a failed mate
         // as "no curve" would go on to extend and trim the half-replaced edges: a failure of
-        // either replacement is a defect, which every caller passes on ([`mating_result`]); a
-        // stop is passed on as it is. No cause is chained: the deepest classed error decides an
-        // error's class, so a refusal cause would make the defect read as a refusal. The
-        // replacement's own error, with its status, is kept beside the defect for a reader
-        // ([`SolidError::with_retry`]: shown after its message, read by no decision, #35649
-        // review). An unported call is passed on as it is too: it names the missing port, not
-        // the mate.
+        // either replacement is refused with its own reason ([`half_replaced`]), which every
+        // caller passes on whatever its class ([`mating_result`]); a stop is passed on as it
+        // is. The replacement's error is chained as its cause, so its reason, class and
+        // status stay readable there; the offset routines read no status number themselves
+        // (#34749 review). An unported call is passed on as it is too: it
+        // names the missing port, not the mate.
         let whole = |why: &'static str| {
             move |e: SolidError| match e {
                 SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. } => e,
                 e if e.is_defect() || e.is_unported_or_cancelled() => e,
-                e => defect(OP_MATE, why, SM_ERR).with_retry("the replacement failed with", e),
+                e => Failure::new(OP_MATE, OffsetFailure::Defect { why })
+                    .with_status(SM_ERR)
+                    .caused_by(e)
+                    .into_error(),
             }
         };
         Self::replace_edge_curves_in(
@@ -12815,6 +12871,40 @@ mod tests {
         assert!(defect.is_defect());
         assert_eq!(defect.upstream_status(), Some(SM_ERR));
         assert_eq!(mating_result(Ok(())).unwrap(), Some(()));
+    }
+
+    /// #34749 review: a mate whose replacement failed with a refusal keeps that refusal as its
+    /// cause (its reason and class), and `mating_result` still passes it on, never reading it as
+    /// an edge that does not mate: the pair may be half replaced. Without `half_replaced`, the
+    /// refusal's class makes `mating_result` answer `None`.
+    #[test]
+    fn a_half_replaced_mate_keeps_its_cause_and_is_passed_on() {
+        // a refusal (not a defect: `ExtendedEdgeUntrimmed` is one), so its class decides
+        let refusal = || OffsetFailure::Folds {
+            face: FaceId::from_index(3),
+            distance: 2.0,
+            largest: 1.5,
+            at: None,
+        };
+        let cause = failed(OP_MATE, refusal());
+        assert!(cause.is_refusal());
+        let e = Failure::new(OP_MATE, OffsetFailure::Defect { why: HALF_MATED })
+            .caused_by(cause)
+            .into_error();
+        assert!(!e.is_defect(), "the chained refusal decides the class");
+        let passed = mating_result::<()>(Err(e)).unwrap_err();
+        assert!(
+            passed
+                .cause()
+                .and_then(SolidError::failure)
+                .is_some_and(|f| f.reason == Reason::Offset(refusal())),
+            "the replacement's refusal is the cause: {passed:?}"
+        );
+        // the same refusal on its own is still an edge that does not mate
+        assert_eq!(
+            mating_result::<()>(Err(failed(OP_MATE, refusal()))).unwrap(),
+            None
+        );
     }
 
     /// The cubic of the joint-knot tests (simple knot `1`, ends `0` and `2.5`), moved by
