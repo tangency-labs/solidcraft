@@ -126,8 +126,9 @@ use crate::nurbs::crv_fit::p1::{interp_given_params, interp_knot_vector};
 use crate::nurbs::knots::{KnotVector, Side};
 use crate::nurbs::math::{CPoint, NOW};
 use crate::query::distance_bound::BezierPatches;
-use crate::sweep::api_surfaces::{create_skin_primitive, SkinPrimitive};
+use crate::sweep::api_surfaces::{create_skin_primitive_with_ends, SkinPrimitive};
 use crate::sweep::loft_sections::runs::SectionCurve;
+use crate::sweep::skin_ends::{SkinEnd, SkinStarts};
 use crate::sweep::stations::{apply, rail_crossing, rail_frame, Map, RailFit};
 
 const OP: &str = "sweep::loft_rails";
@@ -208,6 +209,7 @@ impl Tolerance {
 }
 
 /// How a railed loft is built.
+#[allow(clippy::struct_excessive_bools)] // independent settings, not exclusive states
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RailLoftOptions {
     /// How the rails size a station.
@@ -224,6 +226,14 @@ pub struct RailLoftOptions {
     /// The most wires, sections and stations together, the loft is skinned through: a
     /// resource bound ([`DEFAULT_MAX_WIRES`]).
     pub max_wires: usize,
+    /// Whether stations warped along three or more rails lean where their guided points lie
+    /// across the loft's direction, as they did before that was mended (the walls beside such a
+    /// section then tilt off it): for a caller that keeps the shape of a loft it made
+    /// then. Off, every station's guided points land on the rails.
+    pub leaning_warp: bool,
+    /// Whether the wires are spaced as before #33625 ([`SkinStarts::homogeneous_spacing`]): for
+    /// a caller that keeps the shape of a loft it made then.
+    pub homogeneous_spacing: bool,
 }
 
 impl RailLoftOptions {
@@ -238,6 +248,8 @@ impl RailLoftOptions {
             cap: false,
             tolerance: Tolerance::Absolute(tolerance),
             max_wires: DEFAULT_MAX_WIRES,
+            leaning_warp: false,
+            homogeneous_spacing: false,
         }
     }
 
@@ -853,7 +865,8 @@ pub fn refine_for_rails(
 /// [`loft_rails`] warps its stations (module docs): `pairs` holds each guided point, at wire
 /// parameter `gs` (the curve's index plus the fraction of its parameter range), with its rail's
 /// point; `normal` is the station's plane's normal and `size` the loft's size. The curves keep
-/// their degree, knots and weights; give them spans first ([`refine_for_rails`]).
+/// their degree, knots and weights; give them spans first ([`refine_for_rails`]). `leaning` is
+/// [`RailLoftOptions::leaning_warp`].
 ///
 /// # Errors
 ///
@@ -866,6 +879,7 @@ pub fn warp_rail_station(
     pairs: &[(Point3, Point3)],
     normal: Vec3,
     size: f64,
+    leaning: bool,
 ) -> Result<Vec<SectionCurve>> {
     let finite = |p: &Point3| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
     if !(3..=MAX_RAILS).contains(&pairs.len())
@@ -884,7 +898,7 @@ pub fn warp_rail_station(
         .unitize()
         .map_err(|_| invalid("a station's plane's normal of no length"))?;
     let plains = station.iter().map(plain_of).collect::<Result<Vec<_>>>()?;
-    Ok(warp_station(&plains, gs, pairs, normal, size)?
+    Ok(warp_station(&plains, gs, pairs, normal, size, leaning)?
         .iter()
         .map(section_curve)
         .collect())
@@ -1619,7 +1633,14 @@ impl<'a> Loft<'a> {
         }
         let moved = if pairs.len() >= 3 {
             let plains: Vec<Plain> = station.iter().map(|(c, _)| c.clone()).collect();
-            warp_station(&plains, &gs, &pairs, normal, self.size)?
+            warp_station(
+                &plains,
+                &gs,
+                &pairs,
+                normal,
+                self.size,
+                self.opts.leaning_warp,
+            )?
         } else {
             let map = match pairs.as_slice() {
                 // nothing to turn or size about: the station moves with the rail
@@ -2260,7 +2281,7 @@ fn skin_and_certify(
             });
         }
         wires.sort_by(|a, b| a.span.cmp(&b.span).then(a.f.total_cmp(&b.f)));
-        let skin = skin_of(k, &wires, opts)?;
+        let skin = skin_of(k, &wires, rails.len(), opts)?;
         let (bounds, failing) = certify(k, &skin, &wires, rails, tolerance)?;
         reached = bounds.iter().copied().fold(0.0_f64, |worst, bound| {
             if bound.is_finite() {
@@ -2292,10 +2313,27 @@ fn skin_and_certify(
     }
 }
 
-/// The skin through the wires.
-fn skin_of(k: &mut Kernel, wires: &[Wire], opts: &RailLoftOptions) -> Result<SkinPrimitive> {
+/// The skin through the wires, which guide `rails` rails. Warped wires (three or more rails)
+/// come started alike, so each keeps its start: moved to the start nearest the wire before, as the
+/// skin moves a planar wire whose plane turns, the walls would twist off the rails. One or two
+/// rails, and [`RailLoftOptions::leaning_warp`], keep the skin they had.
+fn skin_of(
+    k: &mut Kernel,
+    wires: &[Wire],
+    rails: usize,
+    opts: &RailLoftOptions,
+) -> Result<SkinPrimitive> {
     let curves: Vec<&[Plain]> = wires.iter().map(|w| w.curves.as_slice()).collect();
-    skin_through(k, &curves, opts.degree, opts.cap)
+    let starts = if rails >= 3 && !opts.leaning_warp {
+        SkinStarts::MATCHED
+    } else {
+        SkinStarts::default()
+    };
+    let starts = SkinStarts {
+        homogeneous_spacing: opts.homogeneous_spacing,
+        ..starts
+    };
+    skin_through(k, &curves, opts.degree, opts.cap, starts)
 }
 
 /// The skin through wires of plain curves, in order, of `degree` across them, capped or not.
@@ -2304,6 +2342,7 @@ fn skin_through(
     wires: &[&[Plain]],
     degree: usize,
     cap: bool,
+    starts: SkinStarts,
 ) -> Result<SkinPrimitive> {
     let mut curves = Vec::new();
     let mut counts = Vec::new();
@@ -2314,7 +2353,7 @@ fn skin_through(
         }
     }
     let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
-    create_skin_primitive(k, &counts, &refs, degree, cap)
+    create_skin_primitive_with_ends(k, &counts, &refs, degree, cap, [SkinEnd::Free; 2], starts)
 }
 
 /// Per rail the largest bound between it and the skin over all spans between neighbouring
@@ -2501,7 +2540,7 @@ mod tests {
         let gs = [0.0, 1.0, 2.0, 3.0];
         let corners: Vec<Point3> = gs.iter().map(|&g| wire_at(&refined, g)).collect();
         let half: Vec<(Point3, Point3)> = corners.iter().map(|&p| (p, p * 0.5)).collect();
-        let warped = warp_rail_station(&refined, &gs, &half, Vec3::Z, 20.0).unwrap();
+        let warped = warp_rail_station(&refined, &gs, &half, Vec3::Z, 20.0, false).unwrap();
         for (a, b) in refined.iter().zip(&warped) {
             for (p, q) in a.points.iter().zip(&b.points) {
                 assert!(
@@ -2513,15 +2552,15 @@ mod tests {
         }
         let mut pulled = half.clone();
         pulled[0].1 = Point3::new(3.0, 3.0, 0.0);
-        let warped = warp_rail_station(&refined, &gs, &pulled, Vec3::Z, 20.0).unwrap();
+        let warped = warp_rail_station(&refined, &gs, &pulled, Vec3::Z, 20.0, false).unwrap();
         for (&g, (_, q)) in gs.iter().zip(&pulled) {
             assert!(wire_at(&warped, g).distance(*q) < 1e-9);
         }
         // two rails do not warp a station
-        assert!(warp_rail_station(&refined, &gs[..2], &half[..2], Vec3::Z, 20.0).is_err());
+        assert!(warp_rail_station(&refined, &gs[..2], &half[..2], Vec3::Z, 20.0, false).is_err());
         // a normal not finite is refused, not turned into points not finite
         let nan = Vec3::new(f64::NAN, 0.0, 1.0);
-        assert!(warp_rail_station(&refined, &gs, &half, nan, 20.0).is_err());
+        assert!(warp_rail_station(&refined, &gs, &half, nan, 20.0, false).is_err());
         // a line whose knots span nothing is not a curve to refine
         let mut flat = square[0].clone();
         flat.knots = vec![0.0; 4];
