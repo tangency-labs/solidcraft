@@ -863,7 +863,8 @@ fn b_spline_surface_assert_valid(k: &Kernel, s: &Surface, r: &mut Reporter<'_>) 
 /// neither one point nor one curve, without internal pole or degenerate row): whether its
 /// control net `part` doubles back on itself, a row or column turning back by more than 170
 /// degrees between neighbouring steps, where knots inserted into an open net do not certify
-/// it monotone after all ([`certify_monotone_net`]).
+/// it monotone after all ([`certify_monotone_net`]) and the surface is not proved to lie over
+/// a plane without folding ([`certify_over_plane`]).
 fn net_doubles_back(k: &Kernel, s: &Surface, part: &BSplineSurface, tol: f64) -> Result<bool> {
     let uv_domain = s.natural_uv_domain_with_nurb(k)?;
     let (closed_row, _) = s.is_closed(k, &uv_domain, SurfParamType::U, Some(tol), false)?;
@@ -888,7 +889,9 @@ fn net_doubles_back(k: &Kernel, s: &Surface, part: &BSplineSurface, tol: f64) ->
         Poles::of(&net, tol)?,
         tol,
     )?;
-    Ok(non_monotonic && (closed_row || closed_col || !certify_monotone_net(part, &net)?))
+    Ok(non_monotonic
+        && (closed_row || closed_col || !certify_monotone_net(part, &net)?)
+        && !certify_over_plane(part, &net)?)
 }
 
 /// (not upstream) Whether `s` fails `SmBSplineSurface` test #5 as [`Surface::assert_valid`]
@@ -965,6 +968,113 @@ fn advancing_control_lines(net: &ControlPointNet, interior: bool) -> Result<bool
         u.checked_mul(nv)
             .is_some_and(|start| advances(start, 1, nv))
     }) && (skip..nv - skip).all(|v| advances(v, nv, nu)))
+}
+
+/// Whether the surface of `net` is proved to project one to one onto a plane, so that it is
+/// regular everywhere and does not cross itself, however sharply its net turns out of that
+/// plane (a steep bump on a flat outline turns a control line by nearly 180 degrees at its
+/// top).
+///
+/// The plane's normal `d` is the net's vector area. A polynomial B-spline's derivative in u
+/// is a combination, with coefficients not below zero, of the differences of control points
+/// successive in u, and likewise in v. So where `(a x b) . d > 0` for every difference `a`
+/// in u and every difference `b` in v (seen along `d`), the same holds for every mean of the
+/// derivatives over the domain: the normal never turns across the plane, and no two
+/// parameter points project to the same point. `false` is no proof of a fold: a rational
+/// net, a knot that lets the surface jump, or differences spread over half a turn or more
+/// are not decided here.
+fn certify_over_plane(part: &BSplineSurface, net: &ControlPointNet) -> Result<bool> {
+    // the least sine of the angle between the two directions that counts as a turn
+    const MIN_SINE: f64 = 1e-9;
+    let (nu, nv) = (net.u_count, net.v_count);
+    let first = net.weights.first().copied();
+    if nu < 2
+        || nv < 2
+        || net
+            .weights
+            .iter()
+            .any(|&w| Some(w) != first || !w.is_finite() || w <= 0.0)
+    {
+        return Ok(false);
+    }
+    for direction in [SurfParamType::U, SurfParamType::V] {
+        let (_, multiplicities) = part.knots(direction, None)?;
+        let degree = part.degree(direction);
+        let inner = multiplicities.len().saturating_sub(2);
+        if multiplicities
+            .iter()
+            .skip(1)
+            .take(inner)
+            .any(|&m| m > degree)
+        {
+            return Ok(false);
+        }
+    }
+    let at = |u: usize, v: usize| net.points.get(u.checked_mul(nv)?.checked_add(v)?).copied();
+    let mut area = Vec3::new(0.0, 0.0, 0.0);
+    for u in 1..nu {
+        for v in 1..nv {
+            let (Some(p00), Some(p01), Some(p10), Some(p11)) =
+                (at(u - 1, v - 1), at(u - 1, v), at(u, v - 1), at(u, v))
+            else {
+                return Ok(false);
+            };
+            area = area + (p11 - p00).cross(p01 - p10);
+        }
+    }
+    let length = area.length();
+    if !(length.is_finite() && length > 0.0) {
+        return Ok(false);
+    }
+    let d = area * (1.0 / length);
+    // The differences seen along `d`, each with a bound on its rounding.
+    let step = |p: Option<Point3>, q: Option<Point3>| {
+        let (p, q) = p.zip(q)?;
+        let s = q - p;
+        let flat = s - d * s.dot(d);
+        let error = step_within_rounding(p, q) + gamma(8) * s.length();
+        (flat.length() > error).then_some((flat, error))
+    };
+    let along_u: Option<Vec<(Vec3, f64)>> = (1..nu)
+        .flat_map(|u| (0..nv).map(move |v| (u, v)))
+        .map(|(u, v)| step(at(u - 1, v), at(u, v)))
+        .collect();
+    let along_v: Option<Vec<(Vec3, f64)>> = (0..nu)
+        .flat_map(|u| (1..nv).map(move |v| (u, v)))
+        .map(|(u, v)| step(at(u, v - 1), at(u, v)))
+        .collect();
+    let (Some(along_u), Some(along_v)) = (along_u, along_v) else {
+        return Ok(false);
+    };
+    let turn = |a: Vec3, b: Vec3| a.cross(b).dot(d);
+    // The u differences within a quarter turn of their mean direction span a cone narrower
+    // than half a turn, so its two outermost stand for all of them.
+    let mean = along_u
+        .iter()
+        .fold(Vec3::new(0.0, 0.0, 0.0), |sum, &(a, _)| {
+            sum + a * (1.0 / a.length())
+        });
+    let Some(&start) = along_u.first() else {
+        return Ok(false);
+    };
+    let (mut low, mut high) = (start, start);
+    for &(a, error) in &along_u {
+        if a.dot(mean) <= error * mean.length() {
+            return Ok(false);
+        }
+        if turn(low.0, a) < 0.0 {
+            low = (a, error);
+        }
+        if turn(high.0, a) > 0.0 {
+            high = (a, error);
+        }
+    }
+    Ok([low, high].iter().all(|&(a, ea)| {
+        along_v.iter().all(|&(b, eb)| {
+            let (la, lb) = (a.length(), b.length());
+            turn(a, b) > ea * lb + eb * la + MIN_SINE * la * lb
+        })
+    }))
 }
 
 /// Knot insertion preserves the surface and its parameterization. A high-degree
@@ -4398,6 +4508,30 @@ mod tests {
         let mut pts = bicubic_points();
         pts[2 * 4 + 1] = [0.2, 1.0, 0.0];
         pts[2 * 4 + 2] = [0.2, 2.0, 0.0];
+        let folded = bspline(3, 3, &BEZ3, &BEZ3, &pts);
+        assert!(fails_net_fold_test(&k, &folded).unwrap());
+    }
+
+    /// tangency-labs/solidcraft#36482: a steep bump over a flat square turns the control lines
+    /// through it by 180 - 2 atan(1 / 20) = 174.3 degrees at its top, more than test #5's 170.
+    /// The control points are over (i, j), so x = 3u and y = 3v: the surface is the graph of a
+    /// height over the plane and nowhere folds. With the point also moved back past its
+    /// neighbour (x from 1 to -1, the step from x = 0 then pointing backwards) it is no longer
+    /// proved so, and fails as before.
+    #[test]
+    fn issue_36482_a_steep_bump_over_a_plane_is_not_a_fold() {
+        let k = Kernel::default();
+        let mut pts = Vec::new();
+        for i in 0..4 {
+            for j in 0..4 {
+                pts.push([f64::from(i), f64::from(j), 0.0]);
+            }
+        }
+        pts[4 + 1] = [1.0, 1.0, 20.0];
+        let bump = bspline(3, 3, &BEZ3, &BEZ3, &pts);
+        assert_eq!(failed_tests(&k, &bump), (true, vec![]));
+        assert!(!fails_net_fold_test(&k, &bump).unwrap());
+        pts[4 + 1] = [-1.0, 1.0, 20.0];
         let folded = bspline(3, 3, &BEZ3, &BEZ3, &pts);
         assert!(fails_net_fold_test(&k, &folded).unwrap());
     }
