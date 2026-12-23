@@ -1,10 +1,38 @@
 //! Replace only top-level fields during serialization. This avoids cloning or turning
 //! large embedded payloads into JSON values and automatically preserves future fields.
 use serde::ser::{Serialize, SerializeMap, SerializeStruct, Serializer};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, value::RawValue};
 
 pub(super) fn replace<T: Serialize>(value: &T, fields: Map<String, Value>) -> serde_json::Result<Value> {
     value.serialize(Replace(fields))
+}
+
+/// The text of `value`, an object, with `features` (each already written) as its `features`, so
+/// they are not held as trees. With none, `value` is written as it is.
+pub(super) fn to_vec_with_features(value: &Value, features: &[Box<RawValue>]) -> serde_json::Result<Vec<u8>> {
+    match value.as_object() {
+        Some(object) if !features.is_empty() => serde_json::to_vec(&WithFeatures { object, features }),
+        _ => serde_json::to_vec(value),
+    }
+}
+
+struct WithFeatures<'a> {
+    object: &'a Map<String, Value>,
+    features: &'a [Box<RawValue>],
+}
+
+impl Serialize for WithFeatures<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.object.len()))?;
+        for (key, value) in self.object {
+            if key == "features" {
+                map.serialize_entry(key, self.features)?;
+            } else {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        map.end()
+    }
 }
 
 struct Replace(Map<String, Value>);

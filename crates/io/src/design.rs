@@ -28,7 +28,10 @@ use serde_json::{Map, Value, json};
 use solidcraft_doc::{Document, FeatureKind, MeshData};
 use solidcraft_format::container::{Limits, Reader, Writer, digest};
 
-use crate::{IoError, Result, design_metadata::replace};
+use crate::{
+    IoError, Result,
+    design_metadata::{replace, to_vec_with_features},
+};
 
 const VERSION: &str = "solidcraft-container/1";
 const LEGACY_VERSION: &str = "solvecraft-container/1";
@@ -475,7 +478,11 @@ fn write_container(
     if matches!(contents, ContainerContents::Signed(_)) {
         writer.track_parts(provenance::is_authoritative);
     }
-    let mut features = Vec::with_capacity(doc.features.len());
+    // A feature's JSON tree takes many times its text: each is written as text as soon as it is made
+    // (#37289). Not for a newer build's file, whose unknown fields are put back into the tree.
+    let as_tree = doc.newer_file.is_some();
+    let mut features = Vec::new();
+    let mut feature_texts = Vec::new();
     for feature in &doc.features {
         let replacements = match &feature.kind {
             FeatureKind::Import { step, records, .. } => {
@@ -518,7 +525,11 @@ fn write_container(
                 value.as_object_mut().ok_or_else(|| invalid("feature metadata"))?.insert(key.into(), blob);
             }
         }
-        features.push(value);
+        if as_tree {
+            features.push(value);
+        } else {
+            feature_texts.push(serde_json::value::to_raw_value(&value).map_err(invalid)?);
+        }
     }
     let mut canvases = Vec::with_capacity(doc.canvases.len());
     for canvas in &doc.canvases {
@@ -600,8 +611,10 @@ fn write_container(
     }
     solidcraft_doc::newer_file::restore(doc, &mut metadata);
     doc.plugin_data.write_omissions(&mut metadata);
-    let text = serde_json::to_vec(&metadata).map_err(invalid)?;
-    // The tree takes many times its text: not held while the model cache is made (#37011).
+    let text = to_vec_with_features(&metadata, &feature_texts).map_err(invalid)?;
+    // Neither the features' text nor the tree (many times its text) is held while the model cache
+    // is made (#37011).
+    drop(feature_texts);
     drop(metadata);
     let metadata = text;
     writer.part("document.json", &metadata, true)?;
@@ -4192,6 +4205,21 @@ mod tests {
         assert_eq!(serde_json::to_vec(&tree).unwrap(), *manifest);
         assert_eq!(tree["model"], model.records);
         assert_eq!(tree.as_object().unwrap().len(), 12, "{:?}", tree.as_object().unwrap().keys().collect::<Vec<_>>());
+    }
+
+    /// The design's text, its features written one at a time (#37289), is byte for byte what
+    /// writing it as one JSON tree wrote: compact, the keys sorted, the features in order.
+    #[test]
+    fn the_document_text_is_what_a_json_tree_writes() {
+        let doc = document();
+        assert!(doc.features.len() > 1, "several features, so the list has separators to get right");
+        let bytes = write_design_container(&doc).unwrap();
+        let text = &parts(&bytes)["document.json"];
+        let tree: Value = serde_json::from_slice(text).unwrap();
+        assert_eq!(serde_json::to_vec(&tree).unwrap(), *text);
+        let features = tree["features"].as_array().unwrap();
+        assert_eq!(features.len(), doc.features.len());
+        assert_eq!(features.iter().map(|f| f["id"].as_u64().unwrap()).collect::<Vec<_>>(), doc.features.iter().map(|f| f.id).collect::<Vec<_>>());
     }
 
     /// An import kept as B-rep records (a FreeCAD or Rhino file read through cadmpeg) is saved in

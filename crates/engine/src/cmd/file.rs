@@ -3554,6 +3554,9 @@ fn missing_save_cache(
         "there are no evaluated bodies to cache".into()
     } else if let Some(refusal) = solidcraft_io::take_last_cache_refusal() {
         refusal
+    } else if !s.model.final_sketches_fit(solidcraft_io::max_model_records()) {
+        // No records were made to be refused ([`saved_geometry`]).
+        format!("its sketches alone are over the {} MB a saved model can take", solidcraft_io::max_model_records() >> 20)
     } else if let Some(reason) = skip_reason.or_else(|| s.model.cache_skip_reason(&s.doc)) {
         reason.into()
     } else if !s.model.results.iter().any(|r| !r.skipped && r.error.is_none())
@@ -4635,7 +4638,17 @@ fn rolled_back_feature_needs_body_names(f: &solidcraft_doc::Feature) -> bool {
 /// window shows at once while it rebuilds the design
 /// ([`solidcraft_doc::Model::saved_unchecked`]).
 fn saved_geometry(s: &Session, design: &Document) -> Option<solidcraft_doc::SavedModel> {
+    saved_geometry_within(s, design, solidcraft_io::max_model_records())
+}
+
+/// [`saved_geometry`] for a file whose model's records can take `limit` bytes as text.
+fn saved_geometry_within(s: &Session, design: &Document, limit: usize) -> Option<solidcraft_doc::SavedModel> {
     if s.active_sketch.is_some() || s.moved_uncaptured() || s.model.state().bodies.is_empty() {
+        return None;
+    }
+    // Its sketches alone are more than a file holds of a model: the records would be refused after
+    // taking many times their text in memory (#37289).
+    if !s.model.final_sketches_fit(limit) {
         return None;
     }
     s.model.saved_if_checked(design).or_else(|| s.model.saved_unchecked(design))
@@ -10123,6 +10136,24 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(!sketches.is_empty() && text > 0);
         assert!(kept_copy(&s, &s.doc, text).is_some(), "the sketches are just what the limit allows");
         assert!(kept_copy(&s, &s.doc, text - 1).is_none(), "the sketches alone are past the limit");
+    }
+
+    /// A save makes no model records when the sketches alone are more than a file holds of them
+    /// (#37289): they took many times their text in memory, and were then refused.
+    #[test]
+    fn a_save_makes_no_records_for_sketches_too_large_to_keep() {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        s.execute("sketch.line", &json!({"points": [[0, 0], [40, 10]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+        let saved = saved_geometry(&s, &s.doc).expect("an ordinary design keeps its model");
+        // The one sketch's own text: what the limit is held against.
+        let sketches = saved.records["sketches"].as_array().unwrap();
+        let text: usize = sketches.iter().map(|r| serde_json::to_vec(&r["sketch"]).unwrap().len()).sum();
+        assert!(!sketches.is_empty() && text > 0);
+        assert!(saved_geometry_within(&s, &s.doc, text).is_some(), "the sketches are just what the limit allows");
+        assert!(saved_geometry_within(&s, &s.doc, text - 1).is_none(), "the sketches alone are past the limit");
     }
 
     /// A design whose file keeps no model this build takes (saved without one, or another build
