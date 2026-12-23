@@ -2284,6 +2284,7 @@ mod graze_side_saved;
 mod hollow_ball_trimmed_block_saved;
 mod import_component;
 mod imported_band_rims_wind_alike_saved;
+mod imported_face_with_branched_slit_saved;
 mod join_copies_saved;
 mod kernel_pool;
 mod kicad_import;
