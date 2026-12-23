@@ -141,6 +141,38 @@ pub const GN_HALVINGS_PER_SPAN: usize = 15;
 /// first. Counted, not timed, so the same on every machine. Not upstream.
 const GN_MAX_UNPROVED: usize = 8;
 
+/// How many halving rounds in a row the proof of a radius law's round may prove fewer than a
+/// quarter of the halves of its unproved spans. Such a proof is not closing in: at a place its
+/// feet's enclosure never holds, the unproved spans double every round until the budget, minutes
+/// later, though the error measured at the samples is within the target. Measured on 105 variable
+/// rounds on half bores and knife edges (2026-12-23): the one that ends so goes 38, 67, 133, 265,
+/// 529 unproved; of the ones that are proved, the counts grow by at most 1.47 times, and never by
+/// more than 1.27 times in a second round. Counted, not timed. Not upstream.
+const GN_MAX_UNPROVED_GROWING: u32 = 2;
+
+/// The spans a certificate's halving rounds leave unproved, round by round.
+#[derive(Default)]
+struct UnprovedRounds {
+    /// The round before's, `None` before the first.
+    before: Option<usize>,
+    /// How many rounds in a row proved fewer than a quarter of the halves.
+    growing: u32,
+}
+
+impl UnprovedRounds {
+    /// Takes a round that left `now` spans unproved: whether the proof is given up
+    /// ([`GN_MAX_UNPROVED_GROWING`]). Each unproved span of the round before gave two halves,
+    /// so over 1.5 times as many now is fewer than a quarter of them proved.
+    fn stuck_after(&mut self, now: usize) -> bool {
+        let grew = self
+            .before
+            .is_some_and(|before| now > GN_MAX_UNPROVED && 2 * now > 3 * before);
+        self.growing = if grew { self.growing + 1 } else { 0 };
+        self.before = Some(now);
+        self.growing >= GN_MAX_UNPROVED_GROWING
+    }
+}
+
 /// The fork's stop: a certificate past this many stations is refused
 /// ([`crate::error::blend::BlendFailure::NotCertified`]), whatever its halvings.
 const GN_MAX_STATIONS: usize = 4096;
@@ -2705,11 +2737,13 @@ impl GnSectionFsg {
         let mut parents: Vec<Option<f64>> = vec![None; bounds.len()];
         // the certified spans left without a finite bound
         let mut unproved = 0_usize;
+        let mut unproved_rounds = UnprovedRounds::default();
         let mut stalled: Vec<u32> = vec![0; bounds.len()];
         // the halving rounds taken so far
         let mut rounds = 0_u32;
         loop {
             let mut all = true;
+            let unproved_so_far = unproved;
             // a span's first level tried, where it inherits none (not the fork's, which
             // tries every level from 0): one coarser than the span before first proved
             let mut hint = 0_u32;
@@ -2850,10 +2884,15 @@ impl GnSectionFsg {
                     if !bj.is_finite() {
                         unproved += 1;
                         if decided == Decided::InFewUnproved && unproved > GN_MAX_UNPROVED {
-                            return Err(SolidError::NotConverged {
-                                operation: OP_CERTIFY,
-                                iterations: rounds,
-                            });
+                            // the budget's refusal, only earlier: a caller builds a law of
+                            // one radius as a constant round on it
+                            return Err(SolidError::blend(
+                                OP_CERTIFY,
+                                BlendFailure::NotCertified {
+                                    halvings,
+                                    stations: stations.len(),
+                                },
+                            ));
                         }
                     }
                     // the next span's first level: one coarser than this one's first proved
@@ -2889,6 +2928,16 @@ impl GnSectionFsg {
             }
             if all {
                 break;
+            }
+            if unproved_rounds.stuck_after(unproved - unproved_so_far) && net_law {
+                // the budget's refusal, only earlier (as above)
+                return Err(SolidError::blend(
+                    OP_CERTIFY,
+                    BlendFailure::NotCertified {
+                        halvings,
+                        stations: stations.len(),
+                    },
+                ));
             }
             // the spans this round halves (a bound that is no number is over the target)
             let over = bounds
@@ -3355,6 +3404,29 @@ mod tests {
     use crate::geom::extent2d::Extent2d;
     use crate::math::Vec2;
     use crate::surface::plane::Plane;
+
+    /// #32976: the spans left unproved round by round, as measured on variable rounds on knife
+    /// edges. The proof that never closes in is given up after its third round; those that are
+    /// proved in the end are not, the one that grows two rounds in a row among them.
+    #[test]
+    fn a_proof_whose_unproved_spans_keep_doubling_is_given_up() {
+        let stops_after = |rounds: &[usize]| {
+            let mut seen = UnprovedRounds::default();
+            rounds.iter().position(|&now| seen.stuck_after(now))
+        };
+        // R = 16 and R = 18 cylinders, 1.5 to 0.1 mm, smooth
+        assert_eq!(stops_after(&[38, 67, 133, 265, 529, 1057]), Some(2));
+        for proved in [
+            &[22, 28, 30, 0, 0][..],
+            &[15, 22, 14, 5, 4, 2],
+            &[20, 24, 16, 0],
+            &[17, 14, 14, 6, 4, 2, 0],
+        ] {
+            assert_eq!(stops_after(proved), None, "{proved:?}");
+        }
+        // a few spans that double are no sign yet
+        assert_eq!(stops_after(&[1, 2, 4, 8, 0]), None);
+    }
 
     /// A curved patch: one bicubic span over [0, 1] x [0, 1].
     fn dome() -> Surface {
