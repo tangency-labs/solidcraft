@@ -1,1 +1,0 @@
-offset: a Move or Offset Faces put-back that reblends a curvature-continuous round takes its section's area integral by 64-point Gauss-Legendre, as a fillet does (moves at rounding, ~1e-13)

@@ -2268,7 +2268,6 @@ mod chamfer_two_distance_saved;
 mod chord_g2_band_features;
 mod component_frames;
 mod countersink_seat_saved;
-mod curvature_boss_foot_saved;
 mod curvature_mitre_saved;
 mod curvature_radius;
 mod curved_seam_round;
