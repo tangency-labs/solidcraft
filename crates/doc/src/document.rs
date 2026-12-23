@@ -649,16 +649,16 @@ pub enum SurfaceFilletType {
 }
 
 impl SurfaceFilletType {
-    /// The dimension stored in the radius field for this section.
-    pub fn radius_label(&self) -> &'static str {
-        match self {
-            Self::Chord => "Chord length",
-            Self::Constant | Self::Curvature | Self::Variable { .. } => "Radius",
-        }
-    }
-
     pub fn is_default(&self) -> bool {
         *self == SurfaceFilletType::Constant
+    }
+
+    /// What the feature's `radius` is in this type (the label of its parameter).
+    pub fn radius_label(&self) -> &'static str {
+        match self {
+            SurfaceFilletType::Constant | SurfaceFilletType::Curvature | SurfaceFilletType::Variable { .. } => "Radius",
+            SurfaceFilletType::Chord => "Chord length",
+        }
     }
 }
 

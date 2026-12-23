@@ -2885,13 +2885,16 @@ mod tests {
         };
         let mut s = box_and_standing_sheet(-5.0);
         run(&mut s, "surface.fillet", json!({"a": sheet_at, "b": top_at, "radius": 2.0 * r2, "type": "chord"}));
-        let params = run(&mut s, "parameters.list", json!({"filter": "feature"}));
-        assert!(params["parameters"].as_array().unwrap().iter().any(|row| row["input"] == "Chord length"));
         let want = 80.0 + 10.0 * std::f64::consts::PI;
         for s in [&s, &Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap())] {
             assert!((area(s, "S") - want).abs() < 1e-3, "chord: {} vs {want}", area(s, "S"));
             reach(s, "chord");
         }
+        let sized = |s: &mut Session| {
+            let list = run(s, "parameters.list", json!({"filter": "feature"})).to_string();
+            (list.contains("Chord length"), list.contains("\"Radius\""))
+        };
+        assert_eq!(sized(&mut s), (true, false), "a chord's size is named as Fillet names it");
         let mut s = box_and_standing_sheet(-5.0);
         run(&mut s, "surface.fillet", json!({"a": sheet_at, "b": top_at, "radius": 2, "type": "G2"}));
         let saved = s.doc.to_json();
@@ -3065,6 +3068,46 @@ mod tests {
         assert!((round("chord", 2.0 * r2) - want).abs() < 1e-2, "{} vs {want}", round("chord", 2.0 * r2));
         let g2 = round("curvature", 2.0);
         assert!(g2 > 2.0 * pi * 11.0 * 2.0 * r2 * 0.95 && g2 < want * 1.2, "{g2}");
+    }
+
+    /// Curvature-continuous rounds (#36217) outside a seam that turns by thousandths of a degree,
+    /// where they lie almost on each other: the wall mirrors in x = 0, so its two rounds have one
+    /// area, or there is no round. As the app builds it, turns of 0.003, 0.004 and 0.006 degrees
+    /// gave a second round half as long again, 94.35 against 62.90 at radius 2.
+    #[test]
+    fn surface_fillet_curvature_rounds_meet_or_are_refused_where_a_seam_hardly_turns() {
+        solidcraft_kernel::rigor::following_designs(|| {
+            // The equivalent chord goes through the independent continuity option.
+            // The chord solver may refuse the smaller turns. Check three turns
+            // that it can build as well, so refusing every chord cannot pass.
+            let turns = [0.001f64, 0.003, 0.004, 0.006, 0.009, 0.05, 0.1, 0.5];
+            for chord in [false, true] {
+                let angles = if chord { &turns[..] } else { &turns[..6] };
+                let mut built = 0;
+                for &degrees in angles {
+                    let y = 20.0 * (degrees / 2.0).to_radians().det_tan();
+                    let mut s = Session::default();
+                    polyline_wall(&mut s, "W", &[[-20.0, -y], [0.0, 0.0], [20.0, -y]], 0.0, 10.0);
+                    sheet(&mut s, "XY", "F", [-20.0, -60.0], [20.0, 15.0]);
+                    let mut params = json!({
+                        "a": {"body": "W", "point": [-10, -y / 2.0, 8]}, "b": {"body": "F", "point": [0, 10, 0]}, "radius": 2, "type": "curvature"
+                    });
+                    if chord {
+                        params["type"] = json!("chord");
+                        params["continuity"] = json!("g2");
+                        params["radius"] = json!(2.0 * 2f64.sqrt());
+                    }
+                    if let Err(err) = s.execute("surface.fillet", &params) {
+                        assert!(!chord || degrees < 0.05, "chord at {degrees} degrees: {err}");
+                        continue;
+                    }
+                    let [_, rounds] = flats_and_rounds(&mut s, "W");
+                    assert!(rounds.len() == 2 && (rounds[0] - rounds[1]).abs() < 1e-3 * rounds[0], "chord={chord} at {degrees} degrees: {rounds:?}");
+                    built += 1;
+                }
+                assert!(built >= 3, "chord={chord}: {built} of {} built", angles.len());
+            }
+        });
     }
 
     /// Surface Fillet between a surface and a solid's face (#769): the sheet standing on the box's
