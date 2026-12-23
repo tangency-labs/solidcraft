@@ -8,7 +8,7 @@
 
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
-use solidcraft_kernel_api::import::{ImportCheckProgress, ImportCheckRun, ImportCheckWait, ImportIssue};
+use solidcraft_kernel_api::import::{ImportCheckProgress, ImportCheckRun, ImportCheckWait, ImportIssue, IssueKind};
 use solidcraft_kernel_api::import_records::{ImportRecords, RecordsDigest, SharedRecords};
 
 use crate::{Body, KernelError, Result, StepImport};
@@ -316,6 +316,13 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
 /// Always: no kernel.
 pub fn records_noted(records: ImportRecords, imp: &StepImport, notes: Vec<String>) -> Result<(ImportRecords, Arc<StepImport>)> {
     unread("records import")
+}
+
+/// A note about a body or the file for the records' warnings: its detail alone, since the stub
+/// build makes no report of an import.
+#[must_use]
+pub fn record_note(_item: Option<u64>, _file: &str, _kind: IssueKind, _faces: usize, detail: &str) -> String {
+    detail.to_string()
 }
 
 /// What [`import_trims`] lends a reader of exact bodies: the stub makes no trim curves.
