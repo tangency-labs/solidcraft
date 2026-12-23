@@ -74,9 +74,10 @@ fn a_box_side_a_hair_inside_a_chamfered_bore_combines() {
         let tube = PI * outside * outside * height - PI * bore * bore * (height - 2.0 * chamfer) - 2.0 * rim;
         let expected = if operation == "cut" { tube - inside } else { inside };
         let m = run(&mut s, "inspect.measure", json!({}));
-        assert_eq!(m["body_count"], 1, "case {n}: {m}");
-        let volume = m["bodies"][0]["volume_mm3"].as_f64().unwrap();
+        // What the box keeps lies on both sides of the bore, in two pieces.
+        assert_eq!(m["body_count"], if operation == "cut" { 1 } else { 2 }, "case {n}: {m}");
+        let volume = m["total"]["volume_mm3"].as_f64().unwrap();
         assert!(rel(volume, expected) < 1e-7, "case {n}: {volume}, expected {expected}");
-        assert!(s.model.state().bodies[0].body.validity().is_empty(), "case {n}");
+        assert!(s.model.state().bodies.iter().all(|b| b.body.validity().is_empty()), "case {n}");
     }
 }
