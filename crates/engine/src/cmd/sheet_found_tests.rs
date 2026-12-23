@@ -69,9 +69,10 @@ fn a_flange_and_a_hem_go_on_the_sheet_their_edge_is_on() {
     }
 }
 
-/// An edge two sheets share is on both, whichever was made first.
+/// Two sheets side by side, each with an edge of its own where they touch: a point there lies on
+/// both edges, and nothing in it says which sheet is meant.
 #[test]
-fn a_flange_on_an_edge_two_sheets_share_asks_for_the_body() {
+fn a_flange_picked_where_edges_of_two_sheets_coincide_asks_for_the_body() {
     let mut s = design();
     plate(&mut s, "Near", 0.0, [0.0, 0.0], [100.0, 60.0]);
     plate(&mut s, "Beside", 0.0, [100.0, 0.0], [200.0, 60.0]);
