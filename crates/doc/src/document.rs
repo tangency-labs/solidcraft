@@ -4621,6 +4621,11 @@ pub enum FeatureKind {
         /// The round's cross-section: circular (the default), by chord, or curvature-continuous.
         #[serde(default, skip_serializing_if = "SurfaceFilletType::is_default")]
         section: SurfaceFilletType,
+        /// Where `a` and `b` keep their points (#37978): set, each in the frame of the body it lies
+        /// on; unset, as designs saved before it keep them, in the frame of the feature's component,
+        /// and both are read in the first surface's frame, as those designs were built.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        picks_on_bodies: bool,
     },
     /// A chamfer between two surface bodies (#769): as [`FeatureKind::SurfaceFillet`], the two
     /// surfaces cut each other where they meet and the seam between them is bevelled `distance`
@@ -4646,6 +4651,9 @@ pub enum FeatureKind {
         trim: FilletTrim,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         extend: bool,
+        /// As [`FeatureKind::SurfaceFillet`]'s.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        picks_on_bodies: bool,
     },
     Move {
         bodies: Vec<BodyName>,

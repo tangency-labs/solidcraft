@@ -5299,6 +5299,15 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     }
     if matches!(
         f.kind,
+        FeatureKind::SurfaceFillet { trim: crate::FilletTrim::None, .. } | FeatureKind::SurfaceChamfer { trim: crate::FilletTrim::None, .. }
+    ) && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty())
+    {
+        // Saved rounds and bevels alone, in a design with placed bodies, which were left where
+        // the first surface is modelled rather than where it is shown (#37978), rebuild once.
+        "seam-round-alone-where-shown-37978".hash(&mut h);
+    }
+    if matches!(
+        f.kind,
         FeatureKind::Unstitch { .. }
             | FeatureKind::ReverseNormal { .. }
             | FeatureKind::SurfaceRuled { face: Some(_), .. }
@@ -10714,8 +10723,12 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 reads.placed_body(st, other);
             }
         }
-        FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => {
-            frame = st.and_then(|st| st.body(&a.body)).map(|b| body_world(doc, b));
+        // The rounds alone (`trim` none) are kept in the feature's component, so they follow where
+        // the two are placed relative to that.
+        FeatureKind::SurfaceFillet { a, b, trim, .. } | FeatureKind::SurfaceChamfer { a, b, trim, .. } => {
+            if *trim != crate::FilletTrim::None {
+                frame = st.and_then(|st| st.body(&a.body)).map(|b| body_world(doc, b));
+            }
             reads.placed_body(st, &a.body);
             reads.placed_body(st, &b.body);
         }
