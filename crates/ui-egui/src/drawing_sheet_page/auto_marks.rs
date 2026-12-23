@@ -56,8 +56,8 @@ pub(crate) fn pick(app: &mut SolveApp, mark: AutoMarkState) {
 /// selected: a pick kept for a sheet since left never answers for the model, and something
 /// selected since the last frame comes before it.
 pub(crate) fn picked(app: &SolveApp) -> Option<&AutoMarkState> {
-    let workspace = &app.drawing_workspace;
-    workspace.page.auto_marks.picked.as_ref().filter(|_| workspace.selection_is_drawings && !app.session.has_selection())
+    let picked = app.drawing_workspace.page.auto_marks.picked.as_ref();
+    picked.filter(|_| crate::drawing_workspace::selection_is_drawings(app) && !app.session.has_selection())
 }
 
 /// Let go of the picked mark (Escape, or a click on empty paper): whether one was picked.
