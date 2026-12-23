@@ -183,6 +183,41 @@ fn a_blob_whose_part_does_not_hold_the_content_is_encoded_not_copied() {
 }
 
 #[test]
+fn check_blob_named_validates_entry_and_budget_without_inflating_payload() {
+    let payload = vec![9u8; 512];
+    let mut writer = Writer::new(LIMITS);
+    writer.part("document.json", b"{}", true).unwrap();
+    let name = writer.blob(&payload, "bin", true).unwrap();
+    let name = name.as_str().unwrap().to_owned();
+    let mut bytes = writer.finish().unwrap();
+
+    // Corrupt only the deflated payload bytes while leaving the ZIP directory and local header
+    // intact: `check_blob_named` does not inflate the stream, whereas `blob_named` still fails.
+    let (start, length) = {
+        let mut zip = zip::ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+        let part = zip.by_name(&name).unwrap();
+        (part.data_start().unwrap() as usize, part.compressed_size() as usize)
+    };
+    for byte in &mut bytes[start..start + length] {
+        *byte ^= 0x5a;
+    }
+
+    let mut reader = Reader::new(Cursor::new(&bytes), LIMITS).unwrap();
+    assert_eq!(reader.check_blob_named(&name, "bin").unwrap(), payload.len());
+    assert!(!reader.has_cached_blob(&name));
+    assert_eq!(reader.hydrated, payload.len());
+    assert!(reader.check_blob_named(&name, "other").is_err(), "wrong extension");
+    assert!(reader.check_blob_named("blobs/not-a-hash.bin", "bin").is_err(), "invalid hash name");
+    assert!(reader.check_blob_named(&format!("blobs/{}.bin", "0".repeat(64)), "bin").is_err(), "missing entry");
+
+    reader.hydrated = (LIMITS.max_expanded)();
+    assert!(reader.check_blob_named(&name, "bin").unwrap_err().to_string().contains("resolved payloads too large"));
+
+    let mut full = Reader::new(Cursor::new(&bytes), LIMITS).unwrap();
+    assert!(full.blob_named(&name, "bin").is_err(), "external full read still inflates and rejects corrupt stream");
+}
+
+#[test]
 fn a_container_over_the_expanded_limit_reports_the_whole_total() {
     let mut writer = Writer::new(LIMITS);
     writer.part("a.json", b"123456", false).unwrap();
