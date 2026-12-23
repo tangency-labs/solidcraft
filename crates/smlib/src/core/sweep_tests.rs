@@ -765,3 +765,33 @@ fn routed_curve_sweeps_are_solidcore_ops() {
     }
     assert!(swept >= 24, "{swept} sweeps compared");
 }
+
+/// solidcraft#36572: a wall that closes before the far end is refused with the size of what
+/// closes, how far from the start, and a distance and a draft that build. Leaning in 45° over 5
+/// each part closes as far on as its half width or its radius: a square's corner round of radius
+/// 1 at 1. With a strip 0.2 wide on that square too, the strip closes first, at 0.1, and is the
+/// one named, though the kernel refuses the round before it looks at the strip.
+#[test]
+fn a_wall_that_closes_says_the_lowest_closing_and_what_builds() {
+    use crate::sweeps::{ClosingPart, WallClosing};
+    let round = Curve::Arc { center: [19.0, 19.0, 0.0], axis: Z, reference: [1.0, 0.0, 0.0], radius: 1.0, start: 0.0, end: FRAC_PI_2 };
+    let sides = |rest: &[[f64; 3]]| {
+        let mut c = vec![line([0.0; 3], [20.0, 0.0, 0.0]), line([20.0, 0.0, 0.0], [20.0, 19.0, 0.0]), round.clone()];
+        let ends = std::iter::once([19.0, 20.0, 0.0]).chain(rest.iter().copied()).collect::<Vec<_>>();
+        c.extend(ends.windows(2).map(|w| line(w[0], w[1])));
+        c
+    };
+    let square = sides(&[[0.0, 20.0, 0.0], [0.0; 3]]);
+    let with_strip = sides(&[[0.2, 20.0, 0.0], [0.2, 40.0, 0.0], [0.0, 40.0, 0.0], [0.0; 3]]);
+    let slope = 0.25 * PI;
+    for (profile, part, size, depth) in [(square, ClosingPart::Arc, 1.0, 1.0), (with_strip, ClosingPart::Strip, 0.2, 0.1)] {
+        let build = |distance: f64, draft: f64| extrude(&profile, Z, distance, draft, DraftCorner::Curvature, true);
+        let Err(Error::Corner { why: CornerRefusal::WallCloses, closing: Some(c), .. }) = build(5.0, slope) else { panic!("{part:?}") };
+        let WallClosing { distance: Some(distance), draft: Some(draft), .. } = c else { panic!("{c:?}") };
+        assert_eq!(c.part, part);
+        assert!((c.depth - depth).abs() < 1e-6 && c.size.is_some_and(|s| (s - size).abs() < 1e-6), "{c:?}");
+        let gentlest = (depth / 5.0).det_atan() * 180.0 / PI;
+        assert!(distance < depth && distance > 0.99 * depth && draft < gentlest && draft > 0.99 * gentlest, "{c:?}");
+        assert!(build(distance, slope).is_ok() && build(5.0, draft / 180.0 * PI).is_ok(), "{c:?}");
+    }
+}

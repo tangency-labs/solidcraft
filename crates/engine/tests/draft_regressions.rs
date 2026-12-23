@@ -65,7 +65,9 @@ fn a_taper_that_closes_the_profile_says_how_far_it_reached() {
     assert_eq!(warning(&one).as_deref(), Some(note));
     let both = tapered(strip.clone(), json!({"distance": 10, "distance2": 1, "taper": "-3 deg"})).unwrap();
     assert_eq!(warning(&both).as_deref(), Some(note), "only the first side is short");
-    for extent in [json!({"distance": 1.9, "taper": "-3 deg"}), json!({"distance": 10, "taper": "-0.5 deg"}), json!({"distance": 10, "taper": "3 deg"})] {
+    for extent in
+        [json!({"distance": 1.9, "taper": "-3 deg"}), json!({"distance": 10, "taper": "-0.5 deg"}), json!({"distance": 10, "taper": "3 deg"})]
+    {
         assert_eq!(warning(&tapered(strip.clone(), extent.clone()).unwrap()), None, "{extent}");
     }
 }

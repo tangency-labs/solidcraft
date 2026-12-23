@@ -865,8 +865,8 @@ mod imp {
             let knee = plane.offset(from + sign.signum() * foot);
             let lean = -(distance * d.taper.det_tan() / (distance - foot)).det_atan();
             let prism = Brep::extrude(&c, p(dir), foot, 0.0, DraftCorner::default(), true).map_err(|e| failed("extrude", e))?;
-            let slope =
-                Brep::extrude(&curves(&knee, pieces)?, p(dir), distance - foot, lean, corner(d.corner), true).map_err(|e| draft_failed(e, from, d))?;
+            let slope = Brep::extrude(&curves(&knee, pieces)?, p(dir), distance - foot, lean, corner(d.corner), true)
+                .map_err(|e| draft_failed(e, from, d))?;
             let brep = prism.boolean(&slope, solidcraft_smlib::BooleanOp::Union).map_err(|e| failed("extrude", e))?;
             let brep = brep.ok_or_else(|| failed("extrude", "nothing is left"))?;
             let body = body_of(brep, "extrude")?;
@@ -1004,8 +1004,8 @@ mod imp {
             let lean = -(distance * d.taper.det_tan() / (distance - d.foot)).det_atan();
             let prism =
                 Brep::extrude(&curves(&base, pieces)?, p(dir), d.foot, 0.0, DraftCorner::default(), true).map_err(|e| failed("extrude", e))?;
-            let slope =
-                Brep::extrude(&curves(&knee, pieces)?, p(dir), distance - d.foot, lean, corner(d.corner), true).map_err(|e| draft_failed(e, from, d))?;
+            let slope = Brep::extrude(&curves(&knee, pieces)?, p(dir), distance - d.foot, lean, corner(d.corner), true)
+                .map_err(|e| draft_failed(e, from, d))?;
             let brep = prism.boolean(&slope, solidcraft_smlib::BooleanOp::Union).map_err(|e| failed("extrude", e))?;
             return brep.ok_or_else(|| failed("extrude", "nothing is left"));
         }
