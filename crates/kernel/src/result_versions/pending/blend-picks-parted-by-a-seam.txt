@@ -1,0 +1,1 @@
+blend: a fillet or chamfer of two edges that bound a wall on either side of a seam builds (the foot of a step on a cylinder, #35976)
