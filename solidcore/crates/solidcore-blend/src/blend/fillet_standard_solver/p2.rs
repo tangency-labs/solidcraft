@@ -3222,6 +3222,66 @@ fn checked_span_turn(
     Ok((split, worst))
 }
 
+std::thread_local! {
+    /// What the skins fitted on this thread do at a point end, and whether one was refined.
+    static POINT_SKINS: std::cell::Cell<PointSkins> =
+        const { std::cell::Cell::new(PointSkins { ordinary: false, refined: false }) };
+}
+
+#[derive(Clone, Copy)]
+struct PointSkins {
+    /// [`with_ordinary_point_skins`] is running.
+    ordinary: bool,
+    /// A skin with stations of its own was used since [`noting_refined_point_skins`] began.
+    refined: bool,
+}
+
+/// Puts back what [`POINT_SKINS`] held, a refinement noted in between kept.
+struct RestorePointSkins(PointSkins);
+
+impl Drop for RestorePointSkins {
+    fn drop(&mut self) {
+        let PointSkins { ordinary, refined } = self.0;
+        POINT_SKINS.with(|c| {
+            c.set(PointSkins {
+                ordinary,
+                refined: refined || c.get().refined,
+            });
+        });
+    }
+}
+
+/// `f`, and whether a round it built on this thread took a skin refined at a point end
+/// ([`CircularCrossSectionFsg::create_surface`]).
+pub fn noting_refined_point_skins<T>(f: impl FnOnce() -> T) -> (T, bool) {
+    let before = POINT_SKINS.with(std::cell::Cell::get);
+    let _restore = RestorePointSkins(before);
+    POINT_SKINS.with(|c| {
+        c.set(PointSkins {
+            refined: false,
+            ..before
+        });
+    });
+    let made = f();
+    (made, POINT_SKINS.with(std::cell::Cell::get).refined)
+}
+
+/// `f`, each round it builds on this thread with the skin through the solver's own sections, as
+/// where a refinement is refused: for a blend that was refused with a refined skin. The trace of
+/// a neighbour's face over the skin follows its stations, so a finer skin can give a trim that
+/// the body's check refuses where the ordinary one does not.
+pub fn with_ordinary_point_skins<T>(f: impl FnOnce() -> T) -> T {
+    let before = POINT_SKINS.with(std::cell::Cell::get);
+    let _restore = RestorePointSkins(before);
+    POINT_SKINS.with(|c| {
+        c.set(PointSkins {
+            ordinary: true,
+            ..before
+        });
+    });
+    f()
+}
+
 impl CircularCrossSectionFsg {
     /// `SmCircularCrossSectionFSG::CreateSurface(rFilletSolver, pCenterLine,
     /// pRail1Curve, pRail2Curve, crFilletPoints, pSurf1, pUV1, pSurf2, pUV2,
@@ -3348,7 +3408,11 @@ impl CircularCrossSectionFsg {
         const OP: &str =
             "blend::fillet_standard_solver::p2::CircularCrossSectionFsg::create_surface";
         let radius = bound.map(|(r, _)| r);
-        let limit = bound.map_or(SKIN_ROUNDS, |(_, rounds)| rounds);
+        let limit = if POINT_SKINS.with(std::cell::Cell::get).ordinary {
+            0
+        } else {
+            bound.map_or(SKIN_ROUNDS, |(_, rounds)| rounds)
+        };
         let fit = |centre: &mut BSplineCurve, left: &mut BSplineCurve, right: &mut BSplineCurve| {
             self.create_surface_of_sections(
                 k,
@@ -3437,6 +3501,14 @@ impl CircularCrossSectionFsg {
                     None => true,
                 };
                 if worst < ANG_TOL_RAD && certified {
+                    if rounds > 0 {
+                        POINT_SKINS.with(|c| {
+                            c.set(PointSkins {
+                                refined: true,
+                                ..c.get()
+                            });
+                        });
+                    }
                     return Ok(skin);
                 }
             }
@@ -5193,6 +5265,50 @@ mod tests {
             assert_eq!(knots[1], 0.25);
             assert_eq!(knots, b.knots(None).unwrap().0);
         }
+    }
+
+    /// A refined skin is noted, also through an inner note, and
+    /// [`with_ordinary_point_skins`] gives the fit through the solver's own sections instead,
+    /// both only as long as they run.
+    #[test]
+    fn a_refined_skin_is_noted_and_can_be_left_out() {
+        let k = Kernel::default();
+        let fsg = CircularCrossSectionFsg {
+            approximate_arcs: false,
+            ..Default::default()
+        };
+        let curves = || refit_curves(1., [0.5], 3e4);
+        let fit = || {
+            let (mut c, mut a, mut b) = curves();
+            let solver = FilletSolverType::ConstRadius;
+            let skin = fsg
+                .create_surface(&k, 1e-5, solver, &mut c, &mut a, &mut b)
+                .unwrap();
+            (
+                skin.gw_nurb().unwrap().clone(),
+                a.nurb_ref().unwrap().clone(),
+            )
+        };
+        let (mut c, mut a, mut b) = curves();
+        let plain = fsg
+            .create_surface_of_sections(&k, 1e-5, false, &mut c, &mut a, &mut b)
+            .unwrap();
+        let plain = (
+            plain.gw_nurb().unwrap().clone(),
+            a.nurb_ref().unwrap().clone(),
+        );
+
+        let (((first, inner), after), outer) = noting_refined_point_skins(|| {
+            (
+                noting_refined_point_skins(fit),
+                with_ordinary_point_skins(fit),
+            )
+        });
+        assert!(inner && outer);
+        assert_ne!(first, plain);
+        assert_eq!(after, plain);
+        assert!(!noting_refined_point_skins(|| with_ordinary_point_skins(fit)).1);
+        assert!(fit() == first, "the ordinary skin is asked for only inside");
     }
 
     fn span_turn(

@@ -79,6 +79,9 @@ pub use solidcore::blend::fillet_law::RoundSection;
 use solidcore::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA;
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
+use solidcore::blend::fillet_standard_solver::p2::{
+    noting_refined_point_skins, with_ordinary_point_skins,
+};
 use solidcore::blend::fit_search::candidate_under;
 use solidcore::blend::pinched_wall::{
     plan as pinched_wall_plan, plan_run_on as run_on_step_plan, PinchedWall,
@@ -3532,19 +3535,21 @@ fn blend_impl_tried(
     };
     let build = |body: &Body, order: Option<&crate::Order>, sizes: &[f64]| {
         or_with_swept_walls(body, order, edges, || {
-            blend_impl_in(
-                body,
-                order,
-                kind,
-                edges,
-                sizes,
-                edge_turns,
-                setbacks,
-                corners,
-                options,
-                InTurn::No,
-                SplitEnds::No,
-            )
+            or_with_ordinary_point_skins(|| {
+                blend_impl_in(
+                    body,
+                    order,
+                    kind,
+                    edges,
+                    sizes,
+                    edge_turns,
+                    setbacks,
+                    corners,
+                    options,
+                    InTurn::No,
+                    SplitEnds::No,
+                )
+            })
         })
     };
     // a round over a hole or boss inside its band: refused where it would lose it
@@ -3789,6 +3794,31 @@ fn chain_runs_on(
         })
         .ok()
         .flatten(),
+    }
+}
+
+/// What `build` makes of a blend, and where it is refused with a skin refined at a point end
+/// ([`noting_refined_point_skins`], solidcore#3750), what it makes with the ordinary skin
+/// there. The finer skin is a smoother fit, no reason to lose a round that builds without it.
+/// Refused both times: the first refusal.
+fn or_with_ordinary_point_skins<T>(build: impl Fn() -> Result<T>) -> Result<T> {
+    let refused = match noting_refined_point_skins(&build) {
+        (
+            Err(
+                e @ (Error::Argument
+                | Error::Cancelled
+                | Error::OutOfFuel { .. }
+                | Error::ChangedMeanwhile),
+            ),
+            _,
+        ) => return Err(e),
+        (Err(e), true) => e,
+        (made, _) => return made,
+    };
+    match with_ordinary_point_skins(build) {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Err(_) => Err(refused),
+        made => made,
     }
 }
 
