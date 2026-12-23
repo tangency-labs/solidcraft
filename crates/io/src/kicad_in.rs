@@ -3479,18 +3479,16 @@ fn split_pinches(points: &mut Vec<[f64; 2]>, faces: &mut [[u32; 3]]) {
     }
 }
 
-/// What a stroke of `width` along `points` fills: its outline as one region, with mitered corners
-/// (bevelled where a corner is too sharp for a miter). A `closed` stroke is a ring — the region
-/// inside its outer edge with the region inside its inner edge as a hole. `round`: the outline a
-/// track has, round the outside of each corner, and with a half circle of its width round its
-/// start and its end where they are `true`, so it is every point within half its width of its
-/// centre line (#26652). An end cut off at a pad or a hole is left square. `None` when the points
-/// do not make a stroke.
-fn stroke_region(points: &[[f64; 2]], width: f64, closed: bool, round: Option<[bool; 2]>) -> Option<Region2> {
-    let ([start_cap, end_cap], round) = (round.unwrap_or_default(), round.is_some());
-    if !(width.is_finite() && width > 0.0) {
-        return None;
-    }
+/// A stroke's centre line: its points without repeated ones, and the direction of each side.
+struct StrokePath {
+    pts: Vec<[f64; 2]>,
+    dirs: Vec<[f64; 2]>,
+    /// The last point is joined to the first.
+    closed: bool,
+}
+
+/// The centre line through `points`, or `None` when they do not make one.
+fn stroke_path(points: &[[f64; 2]], closed: bool) -> Option<StrokePath> {
     let mut pts: Vec<[f64; 2]> = Vec::with_capacity(points.len());
     for &p in points {
         if !(p[0].is_finite() && p[1].is_finite()) || p[0].abs() > MAX_NUMBER || p[1].abs() > MAX_NUMBER {
@@ -3503,7 +3501,6 @@ fn stroke_region(points: &[[f64; 2]], width: f64, closed: bool, round: Option<[b
     if pts.len() < 2 {
         return None;
     }
-    let half = width * 0.5;
     // A stroke that comes back to its start is one closed ring: its seam is a corner too.
     let repeats = pts.len() > 2 && pts.first().zip(pts.last()).is_some_and(|(f, l)| (l[0] - f[0]).det_hypot(l[1] - f[1]) <= 1e-9);
     let closed = closed || repeats;
@@ -3524,6 +3521,95 @@ fn stroke_region(points: &[[f64; 2]], width: f64, closed: bool, round: Option<[b
         }
         dirs.push([dx / len, dy / len]);
     }
+    Some(StrokePath { pts, dirs, closed })
+}
+
+/// What a closed stroke fills when it is so wide that one of its edges loses a side (a dot drawn as
+/// a small circle with a thick line, say): the edges cross themselves there, so the ring between
+/// them is not it. The regions overlap and are to be united: each side's rectangle and the outside
+/// of each corner, mitered as [`stroke_region`] does. When nothing is left open inside a convex
+/// outline, it is the one region within the outer edge. `None` for every other stroke.
+fn swallowed_stroke(points: &[[f64; 2]], width: f64, closed: bool) -> Option<Vec<Region2>> {
+    if !(width.is_finite() && width > 0.0) {
+        return None;
+    }
+    let half = width * 0.5;
+    let StrokePath { pts, dirs, .. } = stroke_path(points, closed).filter(|path| path.closed)?;
+    // Each corner: its place, the directions into and out of it, and the tangent of half its turn,
+    // positive to the left. A side's left edge is shorter by that much of `half` at each end.
+    let into = dirs.iter().cycle().skip(dirs.len() - 1);
+    let corners: Vec<([f64; 2], [f64; 2], [f64; 2], f64)> = pts
+        .iter()
+        .zip(into)
+        .zip(&dirs)
+        .map(|((&p, &d0), &d1)| {
+            let (cross, dot) = (d0[0] * d1[1] - d0[1] * d1[0], d0[0] * d1[0] + d0[1] * d1[1]);
+            (p, d0, d1, if dot > -1.0 + 1e-12 { cross / (1.0 + dot) } else { f64::INFINITY })
+        })
+        .collect();
+    let sides = || corners.iter().zip(corners.iter().cycle().skip(1));
+    // How long a side is on the left (`-1.0`) or the right (`1.0`) edge.
+    let length = |(a, b): (&([f64; 2], _, _, f64), &([f64; 2], _, _, f64)), side: f64| {
+        (b.0[0] - a.0[0]).det_hypot(b.0[1] - a.0[1]) + side * half * (a.3 + b.3)
+    };
+    if sides().all(|ends| length(ends, -1.0) > 1e-9 && length(ends, 1.0) > 1e-9) {
+        return None;
+    }
+    // The outside of a corner: the end of one side's edge, the miter's tip and the next side's start.
+    let outside = |&(p, d0, d1, turn): &([f64; 2], [f64; 2], [f64; 2], f64)| {
+        let reach = if turn > 0.0 { half } else { -half };
+        let edge = |d: [f64; 2]| Vec2::new(p[0] + d[1] * reach, p[1] - d[0] * reach);
+        // The tip is `half / cos` away; past a 157 degree turn it runs away, so the corner is bevelled.
+        let cos = 1.0 / (1.0 + turn * turn).sqrt();
+        let along = reach * turn;
+        let tip = (cos > 0.2).then(|| Vec2::new(edge(d0).x + d0[0] * along, edge(d0).y + d0[1] * along));
+        (edge(d0), tip, edge(d1))
+    };
+    let inner = if corners.iter().all(|c| c.3 >= 0.0) {
+        Some(-1.0)
+    } else if corners.iter().all(|c| c.3 <= 0.0) {
+        Some(1.0)
+    } else {
+        None
+    };
+    // An opening inside a convex outline has three sides at least.
+    if inner.is_some_and(|side| sides().filter(|&ends| length(ends, side) > 1e-9).count() < 3) {
+        let edge: Vec<Vec2> = corners.iter().map(outside).flat_map(|(a, tip, b)| tip.map_or_else(|| vec![a, b], |tip| vec![tip])).collect();
+        return Some(vec![Region2 { outer: Loop2::polygon(&edge), holes: Vec::new() }]);
+    }
+    let mut pieces: Vec<Region2> = Vec::with_capacity(2 * corners.len());
+    let mut add = |points: &[Vec2]| pieces.push(Region2 { outer: Loop2::polygon(points), holes: Vec::new() });
+    for (a, b) in sides() {
+        let (nx, ny) = (-a.2[1] * half, a.2[0] * half);
+        add(&[
+            Vec2::new(a.0[0] - nx, a.0[1] - ny),
+            Vec2::new(b.0[0] - nx, b.0[1] - ny),
+            Vec2::new(b.0[0] + nx, b.0[1] + ny),
+            Vec2::new(a.0[0] + nx, a.0[1] + ny),
+        ]);
+    }
+    for corner in corners.iter().filter(|c| c.3.abs() > 1e-9 && c.3.is_finite()) {
+        let (start, tip, end) = outside(corner);
+        let round: Vec<Vec2> = [Some(Vec2::new(corner.0[0], corner.0[1])), Some(start), tip, Some(end)].into_iter().flatten().collect();
+        add(&round);
+    }
+    Some(pieces)
+}
+
+/// What a stroke of `width` along `points` fills: its outline as one region, with mitered corners
+/// (bevelled where a corner is too sharp for a miter). A `closed` stroke is a ring — the region
+/// inside its outer edge with the region inside its inner edge as a hole. `round`: the outline a
+/// track has, round the outside of each corner, and with a half circle of its width round its
+/// start and its end where they are `true`, so it is every point within half its width of its
+/// centre line (#26652). An end cut off at a pad or a hole is left square. `None` when the points
+/// do not make a stroke.
+fn stroke_region(points: &[[f64; 2]], width: f64, closed: bool, round: Option<[bool; 2]>) -> Option<Region2> {
+    let ([start_cap, end_cap], round) = (round.unwrap_or_default(), round.is_some());
+    if !(width.is_finite() && width > 0.0) {
+        return None;
+    }
+    let half = width * 0.5;
+    let StrokePath { pts, dirs, closed } = stroke_path(points, closed)?;
     let normal = |d: [f64; 2]| [-d[1], d[0]];
     // Round ends and corners: the points of the arc of radius `half` round `p` from angle `from`,
     // turning by `sweep`, its ends included, with chords no longer than the board's curves have.
@@ -3980,7 +4066,8 @@ impl Plate {
 
     /// A stroke's copper; `round` for a track's round corners and the ends it rounds.
     fn add_track(&mut self, points: &[[f64; 2]], width: f64, closed: bool, round: Option<[bool; 2]>, z0: f64, z1: f64) {
-        if let Some(region) = stroke_region(points, width, closed, round) {
+        let swallowed = if round.is_none() { swallowed_stroke(points, width, closed) } else { None };
+        for region in swallowed.unwrap_or_else(|| stroke_region(points, width, closed, round).into_iter().collect()) {
             self.add_shape(&region, z0, z1);
         }
     }
