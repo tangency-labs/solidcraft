@@ -3685,3 +3685,154 @@ fn compute_all_is_built_beside_the_window_and_not_again_on_it() {
     assert_eq!(want["features"], 3, "{want}");
     assert!((volume(&mut h) - volume(&mut direct)).abs() < 1e-6, "the same design");
 }
+
+/// A design saved in `folder` that links the plates `a.sc` and `b.sc` in a folder beside it by
+/// their relative paths, both picked in the Browser, and the two linked components. Every
+/// command computes off the window thread.
+fn two_linked_plates(tag: &str) -> (Harness, [u64; 2], std::path::PathBuf) {
+    let folder = std::env::temp_dir().join(format!("solidcraft-break-link-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(folder.join("parts")).unwrap();
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let components = [("a", 0), ("b", 100)].map(|(name, x)| {
+        let part = folder.join("parts").join(format!("{name}.sc"));
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        s.execute("solid.cylinder", &json!({"base": [10, 10, -1], "axis": [0, 0, 1], "radius": 2, "height": 30, "operation": "cut"})).unwrap();
+        s.execute("file.save", &json!({"path": part})).unwrap();
+        h.app.run("component.insert_design", json!({"path": part, "translate": [x, 0, 0]})).unwrap()["component"].as_u64().unwrap()
+    });
+    h.app.run("file.save_as", json!({"path": folder.join("assembly.sc")})).unwrap();
+    assert!(h.app.session.doc.links.values().all(|link| link.path.starts_with("parts/")), "{:?}", h.app.session.doc.links);
+    h.app.tree.picked_components = components.to_vec();
+    h.app.status = None;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    (h, components, folder)
+}
+
+fn linked(h: &Harness, components: [u64; 2]) -> [bool; 2] {
+    components.map(|component| h.app.session.doc.links.contains_key(&component))
+}
+
+fn status(h: &Harness) -> Option<(String, bool)> {
+    h.app.status.clone().map(|(text, _, error)| (text, error))
+}
+
+/// Break Link from the ribbon held the window until the linked designs' histories were in
+/// (#37964). The window goes on drawing while they compute, a second press meanwhile asks for
+/// nothing more, and what is picked meanwhile stays picked. Then both links are broken with
+/// their histories, the status line names both, and each is an undo step.
+#[test]
+fn break_link_computes_off_the_window_thread_and_then_says_so() {
+    let (mut h, components, folder) = two_linked_plates("ribbon");
+    let (undo, features) = (h.app.session.undo.len(), h.app.session.doc.features.len());
+    let release = hold_work(&mut h);
+    h.app.start("component.break_link");
+    h.frames(3);
+    assert!(h.app.computing_since().is_some(), "the window draws while it computes");
+    assert_eq!((linked(&h, components), status(&h)), ([true, true], None), "the design is as it was");
+    h.app.start("component.break_link");
+    assert_eq!(h.app.deferred_queue.len(), 1, "the second plate waits, and pressing again adds nothing");
+    let picked = vec![solidcraft_engine::Sel::Occurrence { path: vec![h.app.session.doc.occurrence_of(components[1]).unwrap().id] }];
+    h.app.session.selection = picked.clone();
+    drop(release);
+    let window = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+    solidcraft_engine::doc::progress::watch(window.clone(), || until_settled(&mut h));
+    assert_eq!(window.features(), (0, 0), "nothing is evaluated on the window thread");
+    assert_eq!(linked(&h, components), [false, false], "{:?}", status(&h));
+    assert_eq!(status(&h), Some((h.app.tr_by_id("ui.break_link_done").replace("{name}", "a, b"), false)));
+    // Each plate's one Import is now its box and its hole.
+    assert_eq!(h.app.session.doc.features.len(), features + 2, "the histories came in");
+    assert_eq!(h.app.session.selection, picked, "picked while it computed");
+    assert_eq!(h.app.session.undo.len(), undo + 2);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(linked(&h, components), [false, true], "one step for each link");
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+/// A component's menu breaks its link off the window thread too, and says so.
+#[test]
+fn break_link_in_a_components_menu_computes_off_the_window_thread() {
+    fn find(items: Vec<crate::ui_kit::Item>) -> Option<crate::ui_kit::Item> {
+        items.into_iter().find_map(|item| if item.id == "component.break_link" { Some(item) } else { find(item.children) })
+    }
+    let (mut h, components, folder) = two_linked_plates("menu");
+    let item = find(crate::context_menu::items(&h.app, &crate::context_menu::Target::Component { id: components[0] })).expect("Break Link");
+    let release = hold_work(&mut h);
+    crate::context_menu::run_item(&mut h.app, &item, egui::Pos2::ZERO);
+    h.frames(3);
+    assert!(h.app.computing_since().is_some());
+    assert_eq!(linked(&h, components), [true, true]);
+    drop(release);
+    until_settled(&mut h);
+    assert_eq!(linked(&h, components), [false, true], "{:?}", status(&h));
+    assert_eq!(status(&h), Some((h.app.tr_by_id("ui.break_link_done").replace("{name}", "a"), false)));
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+/// A link that can't be broken leaves the message it leaves when nothing runs off the window
+/// thread, and the ones after it stay linked.
+#[test]
+fn a_break_link_that_fails_off_the_window_thread_keeps_its_message() {
+    let said = |off_thread: bool| {
+        let (mut h, components, folder) = two_linked_plates(if off_thread { "fails-beside" } else { "fails-here" });
+        // Break Link needs the marker at the end.
+        h.app.apply_off_thread = None;
+        h.app.run("timeline.roll_to", json!({"position": 1})).unwrap();
+        h.app.apply_off_thread = off_thread.then_some(Duration::ZERO);
+        h.app.start("component.break_link");
+        assert_eq!(h.app.computing_since().is_some(), off_thread);
+        until_settled(&mut h);
+        assert_eq!(linked(&h, components), [true, true]);
+        assert!(h.app.breaking_links.is_empty());
+        let _ = std::fs::remove_dir_all(folder);
+        status(&h).expect("a message")
+    };
+    let beside = said(true);
+    assert!(beside.1 && beside.0.contains("move the timeline marker to the end"), "{beside:?}");
+    assert_eq!(beside, said(false));
+}
+
+/// An edit made while links are being broken stays, and the links are broken in the design it
+/// leaves; a sketch opened meanwhile is not closed for them, they wait until it is finished.
+#[test]
+fn an_edit_made_during_break_link_stays() {
+    let (mut h, components, folder) = two_linked_plates("edited");
+    let release = hold_work(&mut h);
+    h.app.start("component.break_link");
+    let made = h.app.run("solid.box", json!({"corner": [0, 200, 0], "length": 5, "width": 5, "height": 5, "name": "Meanwhile"})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64();
+    drop(release);
+    for _ in 0..100 {
+        h.frames(1);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(h.app.session.active_sketch, sketch, "still drawing");
+    assert_eq!(linked(&h, components), [true, true], "nothing lands in the open sketch");
+    h.app.run("sketch.line", json!({"points": [[0, 0], [10, 0]]})).unwrap();
+    h.app.finish_sketch();
+    until_settled(&mut h);
+    assert_eq!(linked(&h, components), [false, false], "{:?}", status(&h));
+    assert!(h.app.session.doc.features.iter().any(|f| f.name == "Meanwhile"), "{made}");
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+/// Cancel leaves the link, and closing the design while its links are being broken drops the work.
+#[test]
+fn a_break_link_cancelled_or_whose_design_is_closed_changes_nothing() {
+    let (mut h, components, folder) = two_linked_plates("dropped");
+    let release = hold_work(&mut h);
+    h.app.start("component.break_link");
+    h.app.cancel_computing();
+    h.frames(2);
+    assert_eq!((linked(&h, components), h.app.breaking_links.len(), status(&h)), ([true, true], 0, None));
+    h.app.start("component.break_link");
+    assert!(h.app.computing_since().is_some(), "it can be asked for again");
+    crate::documents::close(&mut h.app, 0, true);
+    drop(release);
+    assert!(h.app.computing_since().is_none() && h.app.deferred_queue.is_empty() && h.app.breaking_links.is_empty());
+    h.frames(3);
+    assert!(h.app.session.doc.features.is_empty(), "nothing lands in the blank design");
+    let _ = std::fs::remove_dir_all(folder);
+}

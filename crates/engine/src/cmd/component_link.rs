@@ -8941,7 +8941,7 @@ fn break_link(s: &mut Session, p: &Value) -> Result<Value> {
     // Read again after the placements were forgotten: what the link keeps for a flexible
     // occurrence is no longer in it.
     let link = s.doc.links.get(&comp).cloned().ok_or_else(|| bad(cmd, "that component is not linked to a design"))?;
-    let path = stored(s.path.as_deref(), &resolve(s.path.as_deref(), &link.path));
+    let path = stored(s.design_path(), &resolve(s.design_path(), &link.path));
     let mut brought = extract::break_link(s, comp, &link)?;
     let name = s.doc.components.iter().find(|c| c.id == comp).map(|c| c.name.clone()).unwrap_or_default();
     if !removed.is_empty() {
