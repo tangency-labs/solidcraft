@@ -492,6 +492,36 @@ fn face_name_on(b: &ModelBody, at: Vec3) -> Option<String> {
     crate::naming::face_names(b).get(face).filter(|n| !n.is_empty()).cloned()
 }
 
+/// The exact distance from `at` to `b`'s nearest edge (within the pick reach of 1% of the body's
+/// size) and that edge's persistent name. `None` when `at` is not finite, lies out of reach, or
+/// the edge has no persistent name.
+fn edge_name_on(b: &ModelBody, at: Vec3) -> Option<(f64, String)> {
+    if !at.is_finite() {
+        return None;
+    }
+    let tol = (b.body.size() * 1e-3).max(1e-3);
+    let reach = tol * 10.0;
+    if !b.body.edges_may_reach(at, reach) {
+        return None;
+    }
+    let (edge, dist) = match b.body.edge_boxes().ok().and_then(|boxes| {
+        let mut solves = 0;
+        b.body.nearest_edge_by_boxes(&boxes, at.into(), &mut solves).ok().flatten()
+    }) {
+        Some(hit) => hit,
+        None => {
+            let (edge, poly_d) = b.body.nearest_edge(at, tol).ok().flatten()?;
+            let exact = kernel::edge_distance(&b.body, edge, at).ok().flatten().unwrap_or(poly_d);
+            (edge, exact)
+        }
+    };
+    if !(dist.is_finite() && dist <= reach) {
+        return None;
+    }
+    let name = crate::naming::edge_name_index(b).names.get(edge).filter(|n| !n.is_empty()).cloned()?;
+    Some((dist, name))
+}
+
 /// Does `at` lie on the surface of a mesh body, within the pick tolerance? Only mesh bodies:
 /// their triangles are the body itself.
 pub fn lies_on_mesh(b: &ModelBody, at: Vec3) -> bool {
@@ -2337,9 +2367,11 @@ impl GeoRef {
         }
     }
 
-    /// [`Self::name_picks`] of a pick made on the body called `picked`: a face is named on that
-    /// body, and keeps the body where several bodies have a face of the name (#31340, #33219). A
-    /// body with no face at the point names none, so the face there is named as with no body given.
+    /// [`Self::name_picks`] of a pick made on the body called `picked`: a face or edge is named on
+    /// that body when it has one within the pick reach, and a face keeps the body where several
+    /// bodies have a face of the name (#31340, #33219). A body with no face or edge at the point
+    /// names none, so the pick is named as with no body given (for edges, on the body with the
+    /// nearest edge).
     pub fn name_picks_on(&mut self, st: &ModelState, picked: Option<&str>) {
         match self {
             GeoRef::Face { at, name: name @ None, body } => {
@@ -2370,13 +2402,18 @@ impl GeoRef {
                 }
             }
             GeoRef::Edge { at, name: name @ None } => {
-                for b in bodies(st) {
-                    let tol = (b.body.size() * 1e-3).max(1e-3);
-                    if b.body.nearest_edge(*at, tol).ok().flatten().is_some_and(|(_, d)| d <= tol * 10.0) {
-                        *name = crate::naming::edge_names_at(b, &[*at]).into_iter().next().filter(|n| !n.is_empty());
-                        break;
+                let on_picked = picked.and_then(|p| bodies(st).find(|b| b.name == p)).and_then(|b| edge_name_on(b, *at)).map(|(_, n)| n);
+                *name = on_picked.or_else(|| {
+                    let mut best: Option<(f64, f64, String)> = None;
+                    for b in bodies(st) {
+                        let Some((d, n)) = edge_name_on(b, *at) else { continue };
+                        let tie = crate::name_lookup::on_tolerance(b);
+                        if best.as_ref().is_none_or(|(bd, bt, _)| bd - d > bt.max(tie)) {
+                            best = Some((d, tie, n));
+                        }
                     }
-                }
+                    best.map(|(_, _, n)| n)
+                });
             }
             GeoRef::Vertex { at, edges: edges @ None } => {
                 for b in bodies(st) {
