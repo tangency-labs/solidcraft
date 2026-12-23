@@ -715,8 +715,10 @@ fn a_refused_alignment_with_a_preview_handle_leaves_nothing_with_any_history() {
         };
         h.app.session.selection = vec![Sel::SketchCurve { id: "s1".into(), sketch: None }];
         h.settle();
-        let undo_before = h.app.session.undo.len();
-        let last = h.app.session.undo.last().unwrap().doc.clone();
+        let steps = |h: &Harness| -> Vec<_> { h.app.session.undo.iter().map(|s| std::sync::Arc::as_ptr(&s.doc)).collect() };
+        // Kept alive, so a step's address stays its own.
+        let _held = h.app.session.undo.clone();
+        let (before, redo) = (steps(&h), h.app.session.redo.len());
         h.app.start("sketch.constraint.horizontal_vertical");
         h.settle();
         let on_handle = guide.fit + (guide.mirror - guide.fit) * 0.6;
@@ -729,9 +731,8 @@ fn a_refused_alignment_with_a_preview_handle_leaves_nothing_with_any_history() {
         assert!(h.app.status.as_ref().is_some_and(|s| s.2), "full {full}");
         let sk = h.app.session.doc.sketch(sid).unwrap();
         assert!(sk.curves.iter().all(|c| c.spline_handle_of.is_none()), "full {full}: no handle line stays");
-        let undo = &h.app.session.undo;
-        assert!(std::sync::Arc::ptr_eq(&undo.last().unwrap().doc, &last), "full {full}: the last step is the one from before the click");
-        assert!(undo.len() == undo_before || full, "{undo_before} steps, then {}", undo.len());
+        assert!(steps(&h) == before, "full {full}: every undo step is still there, the oldest too");
+        assert_eq!(h.app.session.redo.len(), redo, "full {full}: nothing to redo");
     }
 }
 
