@@ -90,31 +90,86 @@ fn invalid(e: solidcore_record::brep::Invalid) -> Error {
 ///
 /// The result is exact: the envelope shell (the body's faces that do not leave it, the faces that
 /// do moved to the motion's end, and the walls the edges between them sweep) where the kernel
-/// certifies it embedded, otherwise the body united with each front face's prism.
+/// certifies it embedded, otherwise the body united with each front face's prism, or, where that
+/// does not join, another way round to the same solid ([`another_way`]).
 ///
 /// # Errors
 /// - [`Error::Unsupported`] with the reason: a motion that moves nothing, a turn of a whole
 ///   revolution, a screw past the kernel's bounds, a face whose characteristic has no closed
 ///   form and cannot be traced within the tolerance ([`kernel::traced::traced`]), a vertex on a
-///   turn's axis, a face whose prism the motion may carry across itself;
+///   turn's axis, a face whose prism the motion may carry across itself, parts that do not join;
 /// - [`Error::Record`] for geometry the record refuses;
 /// - those of [`split_faces`], [`Body::to_record`], [`Body::from_record_bare`], the body's
 ///   transform and [`crate::boolean::union_all`].
 pub fn swept_volume(body: &Body, motion: &Motion) -> Result<Body> {
+    swept(body, motion, true)
+}
+
+/// [`swept_volume`] where the body's own faces make it, without [`another_way`] round where they
+/// do not join, or a wall on its sphere where it folds ([`swept_with_spheres`]). For a caller that can use [`swept_parts`] as well as the solid: the other ways take
+/// several unions each, the parts none.
+///
+/// # Errors
+/// Those of [`swept_volume`].
+pub fn swept_volume_direct(body: &Body, motion: &Motion) -> Result<Body> {
+    swept(body, motion, false)
+}
+
+/// [`swept_volume`], with the other ways round to it (`other_ways`) or without.
+fn swept(body: &Body, motion: &Motion, other_ways: bool) -> Result<Body> {
     let motion = motion.checked().map_err(refused)?;
     let read = rounds_read(body)?;
     let body = read.as_ref().unwrap_or(body);
     let (cut, traced) = cut_at_characteristics(body, &motion)?;
+    let swept = swept_from_cut(&cut, &motion, false).or_else(|e| {
+        if !other_ways || stops(&e) {
+            return Err(e);
+        }
+        // a turn's folded walls on their spheres, whatever the refusal: a fold can fail anywhere
+        match swept_with_spheres(&cut, &motion) {
+            Ok(Some(swept)) => return Ok(swept),
+            Err(stop) if stops(&stop) => return Err(stop),
+            // the first refusal says why, as before
+            Ok(None) | Err(_) => {}
+        }
+        if !unjoined(&e) {
+            return Err(e);
+        }
+        match another_way(body, &cut, &motion) {
+            Err(other) if !stops(&other) => Err(e),
+            swept => swept,
+        }
+    });
     // a face cut along a traced characteristic that the rest cannot build is refused by the
     // reason it has no closed form, as before it was traced
-    swept_from_cut(&cut, &motion).map_err(|e| match (e, traced) {
+    swept.map_err(|e| match (e, traced) {
         // a cancel or a spent budget is the caller's to act on, never a geometric refusal
-        (e @ (Error::Cancelled | Error::OutOfFuel { .. }), _) => e,
+        (e, _) if stops(&e) => e,
         (Error::Unsupported(why), _) if why.starts_with("swept volume") => Error::Unsupported(why),
         (_, Some(r)) => refused(r),
         (e, None) if unjoined(&e) => Error::Unsupported(NOT_JOINED),
         (e, None) => e,
     })
+}
+
+/// The sphere on which `edge` sweeps a wall that folds at an end ([`kernel::sphere_wall`]).
+fn sphere_of(edge: &Edge, motion: &Motion) -> Result<Option<kernel::SphereWall>> {
+    let circle = solidcore_convert::curve(&edge.curve).map_err(invalid)?;
+    let along =
+        solidcore_convert::curve(edge.nurbs.as_ref().unwrap_or(&edge.curve)).map_err(invalid)?;
+    kernel::sphere_wall(motion, &circle, &along, edge.interval).map_err(refused)
+}
+
+/// [`swept_from_cut`] with each wall that folds at an end on its sphere ([`sphere_of`]), for a
+/// body whose walls as they are did not make a solid; `None` where no wall has one.
+fn swept_with_spheres(cut: &Body, motion: &Motion) -> Result<Option<Body>> {
+    let (record, _) = cut.to_record()?;
+    for edge in &record.edges {
+        if sphere_of(edge, motion)?.is_some() {
+            return swept_from_cut(cut, motion, true).map(Some);
+        }
+    }
+    Ok(None)
 }
 
 /// `body` with each face held by its definition (a fillet's round, a screw-swept wall), which has
@@ -219,13 +274,115 @@ fn torus_labels(exact: &Exact, form: &Surface) -> Option<[Surface; 2]> {
 
 /// Whether `e` says the parts of a sweep did not join into one solid: the kernel failed on them,
 /// what it made is no solid, or it lost a part ([`NOT_JOINED`]). The other refusals name what a
-/// face or the motion is.
+/// face or the motion is, which cutting the tool does not change.
 fn unjoined(e: &Error) -> bool {
     match e {
         Error::Unsupported(why) => *why == NOT_JOINED,
         Error::NotSolid | Error::NotSolidBecause(_) | Error::Empty => true,
         e => e.is_generic_kernel_failure(),
     }
+}
+
+/// The swept volume of `body` under a slide whose parts did not join, by the other ways round to
+/// the same solid: its halves' ([`in_halves`]), then the slide taken back from where it ends,
+/// whole and in halves. A tool sweeps the same points either way, and going back it is the faces
+/// behind that are swept: a torus with its seam on the one side has none on the other.
+///
+/// `cut` is `body` cut at its characteristics.
+///
+/// # Errors
+/// [`Error::Unsupported`] for a turn or a screw; those of the last way tried.
+fn another_way(body: &Body, cut: &Body, motion: &Motion) -> Result<Body> {
+    let &Motion::Slide { by } = motion else {
+        return Err(Error::Unsupported(NOT_JOINED));
+    };
+    match in_halves(body, cut, motion) {
+        Err(e) if !stops(&e) => {}
+        swept => return swept,
+    }
+    let ended = body.copy()?;
+    ended.transform(&crate::affine::translation(by)?)?;
+    let back = Motion::Slide {
+        by: kernel::slide_onto(by, [0.0; 3]),
+    };
+    let (ended_cut, _) = cut_at_characteristics(&ended, &back)?;
+    match swept_from_cut(&ended_cut, &back, false) {
+        Err(e) if !stops(&e) => in_halves(&ended, &ended_cut, &back),
+        swept => swept,
+    }
+}
+
+/// The swept volume of `body` under a slide as the union of what its two halves sweep, `body`
+/// cut across the slide through its centroid. What a solid sweeps is the union of what the parts
+/// of it sweep, wherever it is cut.
+///
+/// A tool with a hole moved a little sweeps slivers that lie along it and along each other,
+/// which a union loses or fails on. Its halves have the hole open to one side, and what they
+/// sweep overlaps by the whole move.
+///
+/// `cut` is `body` cut at its characteristics, which the joined solid is checked against
+/// ([`bounds_the_sweep`]).
+///
+/// # Errors
+/// [`Error::Unsupported`] for a turn or a screw, a body the plane does not halve, and halves
+/// that do not join; those of the split and of [`swept_from_cut`].
+fn in_halves(body: &Body, cut: &Body, motion: &Motion) -> Result<Body> {
+    let Motion::Slide { by } = motion else {
+        return Err(Error::Unsupported(NOT_JOINED));
+    };
+    let (record, _) = body.to_record()?;
+    let surfaces = record
+        .faces
+        .iter()
+        .map(|f| surface_of(&f.surface))
+        .collect::<Result<Vec<_>>>()?;
+    let corners: Vec<[f64; 3]> = record.vertices.iter().map(|v| v.point).collect();
+    let reach = Reach {
+        points: &corners,
+        bulge: kernel::bulge(&surfaces),
+    };
+    // the plane only has to pass inside the body: where it does decides nothing else
+    let centre = body.mass_properties(1e-6)?.centroid;
+    let (plane, domain) = kernel::axial_section(centre, *by, reach).ok_or(Error::Argument)?;
+    let section = Tool {
+        surface: solidcore_convert::record_surface(plane).map_err(invalid)?,
+        domain,
+    };
+    let (behind, ahead) =
+        crate::split::split_body(body, &section)?.ok_or(Error::Unsupported(NOT_JOINED))?;
+    let mut parts = Vec::new();
+    for half in [behind, ahead] {
+        let (half, _) = cut_at_characteristics(&half, motion)?;
+        parts.push(swept_from_cut(&half, motion, false)?);
+    }
+    // under each face of what the halves sweep: all of it is in what they sweep together
+    let mut within = Vec::new();
+    for part in &parts {
+        within.extend(part.material_points(usize::MAX)?);
+    }
+    let swept = crate::boolean::union_all(parts)?;
+    if holds(&swept, &within)? && bounds_the_sweep(&swept, cut, motion)? {
+        Ok(swept)
+    } else {
+        Err(Error::Unsupported(NOT_JOINED))
+    }
+}
+
+/// Whether each of `points` is inside `swept`. One that cannot be placed is not: a union that lost
+/// a half leaves a body whose faces say nothing of it.
+///
+/// # Errors
+/// A cancel and spent fuel.
+fn holds(swept: &Body, points: &[[f64; 3]]) -> Result<bool> {
+    use crate::measure::PointClass;
+    for at in swept.classify_points(points)? {
+        match at {
+            Ok(PointClass::Inside) => {}
+            Err(e) if stops(&e) => return Err(e),
+            _ => return Ok(false),
+        }
+    }
+    Ok(!points.is_empty())
 }
 
 /// The parts [`swept_volume`] joins, apart: the body where it starts and the prism of each face
@@ -241,11 +398,14 @@ pub fn swept_parts(body: &Body, motion: &Motion) -> Result<Vec<Body>> {
     let body = read.as_ref().unwrap_or(body);
     let (cut, _) = cut_at_characteristics(body, &motion)?;
     let sorted = sort(&cut, &motion)?;
-    parts_from_cut(&cut, &sorted, &motion)
+    // a wall that folds at an end closes its own part as it is: only the joined shell needs the
+    // sphere it lies on
+    parts_from_cut(&cut, &sorted, &motion, false)
 }
 
-/// [`swept_volume`] of the body cut at its characteristics, under the checked `motion`.
-fn swept_from_cut(cut: &Body, motion: &Motion) -> Result<Body> {
+/// [`swept_volume`] of the body cut at its characteristics, under the checked `motion`;
+/// `spheres` as [`assemble`]'s.
+fn swept_from_cut(cut: &Body, motion: &Motion, spheres: bool) -> Result<Body> {
     let sorted = sort(cut, motion)?;
     if !sorted.front.contains(&true) {
         return Err(Error::Exception);
@@ -253,13 +413,14 @@ fn swept_from_cut(cut: &Body, motion: &Motion) -> Result<Body> {
     if envelope_embeds(cut, &sorted, motion)? {
         // the envelope shell bounds the swept volume
         let kept: Vec<bool> = sorted.front.iter().map(|f| !f).collect();
-        let swept = assemble(&sorted, motion, &kept, false, &sorted.front, false)?;
-        if reads_back(&swept)? {
+        let swept = assemble(&sorted, motion, &kept, false, &sorted.front, false, spheres)?;
+        // the certificate is of the walls as they are, so one with spheres is judged by its result
+        if reads_back(&swept)? && (!spheres || bounds_the_sweep(&swept, cut, motion)?) {
             return Ok(swept);
         }
     }
     // otherwise the solid united with the prism of each front face
-    let bodies = parts_from_cut(cut, &sorted, motion)?;
+    let bodies = parts_from_cut(cut, &sorted, motion, spheres)?;
     // a union can lose a piece that lies along another within its tolerance and say nothing
     let mut why = Error::Unsupported(NOT_JOINED);
     let backwards = bodies.iter().rev().map(Body::copy).collect::<Result<_>>()?;
@@ -277,8 +438,14 @@ fn swept_from_cut(cut: &Body, motion: &Motion) -> Result<Body> {
     Err(why)
 }
 
-/// The cut body and the prism each of its front faces sweeps ([`swept_parts`]).
-fn parts_from_cut(cut: &Body, sorted: &Sorted, motion: &Motion) -> Result<Vec<Body>> {
+/// The cut body and the prism each of its front faces sweeps ([`swept_parts`]); `spheres` as
+/// [`assemble`]'s.
+fn parts_from_cut(
+    cut: &Body,
+    sorted: &Sorted,
+    motion: &Motion,
+    spheres: bool,
+) -> Result<Vec<Body>> {
     let mut bodies = vec![cut.copy()?];
     for (fi, &is_front) in sorted.front.iter().enumerate() {
         if !is_front {
@@ -301,7 +468,7 @@ fn parts_from_cut(cut: &Body, sorted: &Sorted, motion: &Motion) -> Result<Vec<Bo
         if let Some(m) = mark.get_mut(fi) {
             *m = true;
         }
-        bodies.push(assemble(sorted, motion, &mark, true, &mark, true)?);
+        bodies.push(assemble(sorted, motion, &mark, true, &mark, true, spheres)?);
     }
     Ok(bodies)
 }
@@ -937,7 +1104,8 @@ fn face_edges(face: &Face) -> impl Iterator<Item = &OrientedEdge> {
 /// The shell put together from `s`: the faces `kept` where they are (turned over when `flip`),
 /// the faces `carried` at the motion's end, and a wall on each boundary edge of a carried face.
 /// `one_shell`: all of them in one closed shell (a prism); otherwise in the body's own shells
-/// (the envelope).
+/// (the envelope). `spheres`: a wall that folds at an end lies on its sphere, where it has one
+/// ([`sphere_of`]).
 fn assemble(
     s: &Sorted,
     motion: &Motion,
@@ -945,6 +1113,7 @@ fn assemble(
     flip: bool,
     carried: &[bool],
     one_shell: bool,
+    spheres: bool,
 ) -> Result<Body> {
     let record = &s.record;
     let moved = &s.moved;
@@ -1143,12 +1312,23 @@ fn assemble(
         };
         let wall = kernel::wall(motion, &along, t, record.tolerance).map_err(refused)?;
         // a flat wall is the plane it lies in, its trims the kernel's
-        let (surface, domain, plane) = match kernel::flat_wall(&wall, [t, unit]) {
-            Some((plane, domain)) => {
+        let sphere = if spheres {
+            sphere_of(source, motion)?
+        } else {
+            None
+        };
+        let (surface, domain, plane, natural) = match (sphere, kernel::flat_wall(&wall, [t, unit]))
+        {
+            // a sphere's trims are the kernel's too
+            (Some(ball), _) => {
                 flat.push(index(out.faces.len())?);
-                (plane, domain, true)
+                (ball.surface, ball.domain, true, ball.natural)
             }
-            None => (wall, [t, unit], false),
+            (None, Some((plane, domain))) => {
+                flat.push(index(out.faces.len())?);
+                (plane, domain, true, true)
+            }
+            (None, None) => (wall, [t, unit], false, true),
         };
         let surface = solidcore_convert::record_surface(surface).map_err(invalid)?;
         // a screw wall keeps its procedural definition, its net as the face's NURBS, so the
@@ -1168,7 +1348,7 @@ fn assemble(
             None => (surface, None),
         };
         let [start, end] = source.vertices;
-        let edges = vec![
+        let mut edges = vec![
             OrientedEdge {
                 edge: lookup(&kept_edge, index(e)?)?,
                 forward: true,
@@ -1190,13 +1370,20 @@ fn assemble(
                 pcurve: segment(unit, [t[0], 0.0], [t[0], 1.0]),
             },
         ];
+        // a sphere whose normal is the other way: its loop runs the other way round
+        if !natural {
+            edges.reverse();
+            for oe in &mut edges {
+                oe.forward = !oe.forward;
+            }
+        }
         // the wall takes the front face's place along the edge, so it runs the edge the same
         // way seen from outside
         placed.push((
             shell,
             OrientedFace {
                 face: index(out.faces.len())?,
-                forward: forward == face_forward,
+                forward: (forward == face_forward) == natural,
             },
         ));
         out.faces.push(Face {
