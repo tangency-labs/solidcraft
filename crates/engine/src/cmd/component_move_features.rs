@@ -371,15 +371,27 @@ fn pin_split_mirrors(s: &Session, doc: &mut Document, moved_bodies: &BTreeSet<St
     }
 }
 
-/// The first body that `after` shows elsewhere in the world than `before`, or in another shape, or
-/// not at all. A body of a feature that already had an error (`errors`) is not compared, nor is one
+/// The first body that `after` shows elsewhere in the world than `before`, in another shape, another
+/// number of times (its component is placed more or less often), or not at all. A body of a feature that already had an error (`errors`) is not compared, nor is one
 /// the kernel cannot measure.
 fn displaced_body(before: &Session, after: &Session, errors: &BTreeMap<u64, bool>) -> Option<String> {
     let (old, new) = (before.model.state(), after.model.state());
     let compared: Vec<&ModelBody> = old.bodies.iter().filter(|b| !errors.get(&b.feature).copied().unwrap_or(false)).collect();
+    let shown = |doc: &Document| {
+        let mut times: BTreeMap<u64, usize> = BTreeMap::new();
+        for (component, _, _) in doc.placements() {
+            *times.entry(component).or_default() += 1;
+        }
+        times
+    };
+    let (old_shown, new_shown) = (shown(&before.doc), shown(&after.doc));
     let stays = |a: &&ModelBody| {
-        new.body(&a.name)
-            .is_some_and(|b| super::super::component_link::same_shape(a, &body_frame(&before.doc, a), b, &body_frame(&after.doc, b)).unwrap_or(true))
+        new.body(&a.name).is_some_and(|b| {
+            let (was, is) = (old_shown.get(&before.doc.model_body_component(a)), new_shown.get(&after.doc.model_body_component(b)));
+            // A component that no placement shows has no number to compare.
+            (was.is_none() || is.is_none() || was == is)
+                && super::super::component_link::same_shape(a, &body_frame(&before.doc, a), b, &body_frame(&after.doc, b)).unwrap_or(true)
+        })
     };
     let kept = solidcraft_kernel::map_on_threads(&compared, 16, stays);
     compared.iter().zip(kept).find(|(_, kept)| *kept == Some(false)).map(|(b, _)| b.name.clone())

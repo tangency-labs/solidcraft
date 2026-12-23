@@ -1044,6 +1044,67 @@ fn move_features_refuses_to_shift_the_copies_of_a_moved_feature() {
     }
 }
 
+/// Volume and bounds of every body of the world, sorted.
+fn places(s: &Session) -> Vec<(i64, [i64; 6])> {
+    let mut v: Vec<_> = world_bodies(s).into_values().map(|(_, volume, bounds)| (volume, bounds)).collect();
+    v.sort();
+    v
+}
+
+/// `Parent` holds `A`, with `Bar` and its mirrored copy, and `B`, turned, and is placed twice, so the
+/// world shows the copy twice. Parted from its body the mirror can make its copy for one placement
+/// only: the move is refused rather than losing the other copy (#37336). Together they move.
+#[test]
+fn move_features_refuses_to_lose_the_second_showing_of_a_mirrored_copy() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Bar", "name": "Box1"}));
+    run(&mut s, "solid.mirror", json!({"bodies": ["Bar"], "plane": "YZ", "name": "P"}));
+    let parent = run(&mut s, "component.create", json!({"name": "Parent", "parent": 0, "activate": false}));
+    let id = |v: &Value| v["component"].as_u64().unwrap();
+    let a = id(&run(&mut s, "component.create", json!({"name": "A", "parent": id(&parent), "activate": false})));
+    let b = run(&mut s, "component.create", json!({"name": "B", "parent": id(&parent), "activate": false}));
+    let turn = json!({"occurrence": b["occurrence"], "axis": [0, 0, 1], "angle": "90 deg", "capture": true, "move_grounded": true});
+    run(&mut s, "occurrence.move", turn);
+    let b = id(&b);
+    run(&mut s, "component.move_features", json!({"features": ["Box1", "P"], "component": a}));
+    run(&mut s, "occurrence.copy", json!({"occurrence": parent["occurrence"], "translate": [100, 0, 0]}));
+    let before = places(&s);
+    let bar = |x: i64| (1_000_000, [x, 0, 0, x + 20_000, 10_000, 5_000]);
+    assert_eq!(before, [bar(-20_000), bar(0), bar(80_000), bar(100_000)], "each Bar and its copy");
+    let doc = s.doc.to_json();
+    for moved in ["Box1", "P"] {
+        let e = s.execute("component.move_features", &json!({"features": [moved], "component": b})).unwrap_err().to_string();
+        assert!(e.contains("moving would shift the body Bar (2), which P makes"), "{moved}: {e}");
+        assert_eq!(s.doc.to_json(), doc, "{moved}: nothing changed");
+    }
+    run(&mut s, "component.move_features", json!({"features": ["Box1", "P"], "component": b}));
+    assert_eq!(places(&s), before, "moved together");
+}
+
+/// `Parent` holds `A`, with `Bar`, and `B`, turned, and is placed twice. A root mirror joins its copy
+/// to the `Bar` of the second `Parent`: moving the box into `B` keeps the joined body in place in
+/// both (#37336).
+#[test]
+fn move_features_keeps_a_mirror_joined_at_a_second_placement_in_place() {
+    let mut s = Session::default();
+    let parent = run(&mut s, "component.create", json!({"name": "Parent", "parent": 0, "activate": false}));
+    let a = run(&mut s, "component.create", json!({"name": "A", "parent": parent["component"], "activate": true}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Bar", "name": "Box1"}));
+    let b = run(&mut s, "component.create", json!({"name": "B", "parent": parent["component"], "activate": false}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let turn = json!({"occurrence": b["occurrence"], "axis": [0, 0, 1], "angle": "90 deg", "capture": true, "move_grounded": true});
+    run(&mut s, "occurrence.move", turn);
+    let second = run(&mut s, "occurrence.copy", json!({"occurrence": parent["occurrence"], "translate": [100, 0, 0]}));
+    let second = second["occurrence"].as_u64().or_else(|| second["occurrences"][0].as_u64()).unwrap();
+    let plane = json!({"origin": [100, 0, 0], "normal": [1, 0, 0]});
+    let picked = json!([[second, a["occurrence"]]]);
+    run(&mut s, "solid.mirror", json!({"bodies": ["Bar"], "placements": picked, "plane": plane, "combine": true, "name": "P"}));
+    let joined = |x: i64| (2_000_000, [x - 20_000, 0, 0, x + 20_000, 10_000, 5_000]);
+    assert_eq!(places(&s), [joined(0), joined(100_000)], "before the move");
+    run(&mut s, "component.move_features", json!({"features": ["Box1"], "component": b["component"]}));
+    assert_eq!(places(&s), [joined(0), joined(100_000)], "after the move");
+}
+
 /// A rectangular pattern of a body keeps its copies in place when only the body's feature moves.
 #[test]
 fn move_features_keeps_a_patterned_body_in_place() {
