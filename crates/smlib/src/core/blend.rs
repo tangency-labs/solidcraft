@@ -172,7 +172,7 @@ pub(super) fn refused(call: &'static str, e: solidcore_ops::Error, detail: Optio
         Ops::TooLarge { size, kind, at, face, why, builds, below } => Error::TooLarge { size, kind, at, face, why, builds, below },
         Ops::SetbackTooShort { least, at, builds, rails_cross, .. } => Error::SetbackTooShort { least, at, builds, rails_cross },
         Ops::CornerUnsupported { why, at } => Error::CornerUnsupported { why, at },
-        Ops::FaceClosesToPoint { at } => Error::FaceClosesToPoint { at },
+        Ops::FaceClosesToPoint { at, walls_gap } => Error::FaceClosesToPoint { at, walls_gap },
         Ops::CornerRefused { corner } => Error::CornerRefused { corner },
         Ops::TurnRefused { room, why, at, .. } => Error::TurnRefused { room, why, at },
         Ops::NoEffect => Error::NoEffect,

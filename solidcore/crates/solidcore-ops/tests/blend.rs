@@ -5096,7 +5096,7 @@ fn a_variable_round_of_a_rim_narrowing_to_a_point_is_refused_without_a_stalled_t
     eprintln!("polled {:?}", token.polls());
     let e = r.unwrap_err();
     assert!(
-        matches!(e, Error::FaceClosesToPoint { at: Some(_) }),
+        matches!(e, Error::FaceClosesToPoint { at: Some(_), .. }),
         "{e:?}"
     );
     assert!(
@@ -16524,16 +16524,6 @@ fn what_is_not_a_plate_s_full_round_stays_refused() {
         "plate r 3.01",
         blend(&b, Blend::Round, &e, &[3.01], &[], Corners::Filled),
     ));
-    let (b, e) = all([6.0, 6.0, 6.0]);
-    got.push((
-        "cube 6 r 3",
-        blend(&b, Blend::Round, &e, &[3.0], &[], Corners::Filled),
-    ));
-    let (b, e) = all([6.0, 6.0, 40.0]);
-    got.push((
-        "bar 6 x 6 x 40 r 3",
-        blend(&b, Blend::Round, &e, &[3.0], &[], Corners::Filled),
-    ));
     let (b, e) = all(plate);
     got.push((
         "plate chamfer 3",
@@ -16598,19 +16588,11 @@ fn what_is_not_a_plate_s_full_round_stays_refused() {
     // as main refuses each (main 23ccfa4da21); the leaning parallelogram reaches the
     // squareness check
     // and the swept turns the request's own
-    let want: [(&str, FitKind, Option<solidcore_ops::RoomReason>); 10] = [
+    // (the cube and the bar at half their width, refused here before, are the ball and the
+    // capsule: `a_cube_or_a_bar_rounded_at_half_its_width_is_a_ball_or_a_capsule`)
+    let want: [(&str, FitKind, Option<solidcore_ops::RoomReason>); 8] = [
         (
             "plate r 3.01",
-            FitKind::Radius,
-            Some(solidcore_ops::RoomReason::FaceConsumed),
-        ),
-        (
-            "cube 6 r 3",
-            FitKind::Radius,
-            Some(solidcore_ops::RoomReason::FaceConsumed),
-        ),
-        (
-            "bar 6 x 6 x 40 r 3",
             FitKind::Radius,
             Some(solidcore_ops::RoomReason::FaceConsumed),
         ),
@@ -16676,6 +16658,128 @@ fn what_is_not_a_plate_s_full_round_stays_refused() {
             }
             Err(Error::NoRoom) if reason.is_none() => {}
             _ => panic!("{case}: {r:?}"),
+        }
+    }
+}
+
+/// Every edge of a cube 6 across rounded at 3, half its side, leaves the ball of 3 about its
+/// centre: each face is taken whole to its centre, each edge's two corner balls are one, so every
+/// round has no length. A 6 x 6 x 40 bar at 3 leaves the capsule: the long edges' rounds are one
+/// cylinder of 3 about the bar's axis, 34 long between the end balls' centres, each end's four
+/// corner balls one half ball. Rounding a convex part's every edge with one ball keeps the union
+/// of the balls inside it, which is these. Volumes: `4 pi r^3 / 3 = 36 pi` and
+/// `pi r^2 34 + 36 pi = 342 pi`. A part per billion either side of 3 is the same coincidence:
+/// built at 3. Main refused all of them as taking the faces whole.
+#[test]
+fn a_cube_or_a_bar_rounded_at_half_its_width_is_a_ball_or_a_capsule() {
+    solidcore_ops::session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    for (size, want) in [([6.0, 6.0, 6.0], 36.0 * PI), ([6.0, 6.0, 40.0], 342.0 * PI)] {
+        for r in [3.0, 3.0 * (1.0 - 1e-9), 3.0 * (1.0 + 1e-9)] {
+            let b = make_box([0.0; 3], size).unwrap();
+            let e = box_edges(&b, size);
+            let made = blend(&b, Blend::Round, &e, &[r], &[], Corners::Filled)
+                .unwrap_or_else(|x| panic!("{size:?} at {r}: {x:?}"));
+            assert!(
+                b.check(CheckLevel::All).unwrap().is_valid(),
+                "{size:?} at {r}"
+            );
+            let faces = b.counts().unwrap()[0];
+            assert_eq!(
+                made.made.len(),
+                faces,
+                "{size:?} at {r}: every face the rounds'"
+            );
+            assert!(
+                rel(volume(&b), want) < 1e-9,
+                "{size:?} at {r}: {} vs {want}",
+                volume(&b)
+            );
+            // the pole is where the top face's centre was: the ball reaches it, at the size
+            // built (no smaller ball inside)
+            let [lx, ly, lz] = size;
+            let tip = [lx / 2.0, ly / 2.0, lz];
+            let near = solidcore_ops::boolean::boolean(
+                b.copy().unwrap(),
+                make_box([tip[0] - 0.5, tip[1] - 0.5, tip[2] - 0.5], [1.0, 1.0, 1.0]).unwrap(),
+                solidcore_ops::BooleanOp::Intersect,
+            )
+            .unwrap();
+            assert!(
+                near.is_some(),
+                "{size:?} at {r}: the pole reaches the end face's centre"
+            );
+        }
+    }
+}
+
+/// Every edge of an upright bar on an uneven triangle rounded at the radius `r = 2 A / P` of the
+/// triangle's inscribed circle: the capsule over the whole height, `pi r^2 (H - 2r) +
+/// 4 pi r^3 / 3`, and the same a hair either side of that radius, where it came out up to
+/// 28902 mm^3 short. Main refused all of them.
+#[test]
+fn an_uneven_bar_rounded_at_its_sections_circle_is_a_capsule_over_its_whole_height() {
+    solidcore_ops::session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let bars: [([[f64; 2]; 3], f64); 2] = [
+        (
+            [
+                [17.3, 17.682_271_132_81],
+                [-24.79, -3.54],
+                [4.576_481_369_662, -8.985],
+            ],
+            76.0,
+        ),
+        (
+            [
+                [0.299, 12.181],
+                [-22.25, -4.925],
+                [11.171, -13.261_242_902_722],
+            ],
+            316.8,
+        ),
+    ];
+    for (corners, height) in bars {
+        let sides: Vec<_> = (0..3).map(|i| (corners[i], corners[(i + 1) % 3])).collect();
+        let profile: Vec<Curve> = sides
+            .iter()
+            .map(|(a, b)| Curve::Line {
+                start: [a[0], a[1], 0.0],
+                end: [b[0], b[1], 0.0],
+            })
+            .collect();
+        let twice_area: f64 = sides.iter().map(|(a, b)| a[0] * b[1] - b[0] * a[1]).sum();
+        let perimeter: f64 = sides
+            .iter()
+            .map(|(a, b)| det::hypot(b[0] - a[0], b[1] - a[1]))
+            .sum();
+        let limit = twice_area / perimeter;
+        let want = PI * limit * limit * (height - 2.0 * limit) + 4.0 * PI * limit.powi(3) / 3.0;
+        for off in [0.0, 1e-9, -1e-9, 1e-7, -1e-7, 1e-6, -1e-6] {
+            let b = extrude(
+                &profile,
+                [0.0, 0.0, 1.0],
+                height,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap();
+            let every: Vec<usize> = (0..b.counts().unwrap()[1]).collect();
+            assert_eq!(every.len(), 9);
+            blend(
+                &b,
+                Blend::Round,
+                &every,
+                &[limit + off],
+                &[],
+                Corners::Filled,
+            )
+            .unwrap_or_else(|e| panic!("{height} high, {off} off its limit: {e:?}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid());
+            assert!(
+                rel(volume(&b), want) < 1e-9,
+                "{height} high, {off} off its limit: {} vs {want}",
+                volume(&b)
+            );
         }
     }
 }
@@ -20723,7 +20827,7 @@ fn a_round_of_a_rim_touching_another_edge_is_refused_on_every_side() {
             for &size in rounds {
                 let case = format!("{name} at ({dx}, {dy}), round {size}");
                 match blend(&body, Blend::Round, &chain, &[size], &[], Corners::Filled) {
-                    Err(Error::FaceClosesToPoint { at: Some(p) }) => {
+                    Err(Error::FaceClosesToPoint { at: Some(p), .. }) => {
                         let off = p.iter().zip(touch).map(|(a, b)| (a - b).abs());
                         if off.fold(0.0, f64::max) > 0.05 {
                             wrong.push(format!("{case}: refused at {p:?}"));
@@ -33454,6 +33558,162 @@ fn a_refused_round_names_the_size_a_search_for_the_largest_builds() {
         "after {} blends: {found} vs {size}",
         search.tried
     );
+}
+
+/// T-5710: a rib whose end face (y = 30) is tangent to a boss's cylinder (radius 30 about z),
+/// both standing on a plate, so the two walls touch along the boss's ruling x = 0 and the plate's
+/// top between them is a crevice that narrows to nothing there: at the rib's corners (x = ±3) it
+/// is `sqrt(3^2 + 30^2) - 30 = 0.14963` wide. A round of the plate's edges along the rib's end and
+/// the boss has no ball that fits near the touch at any size (the crevice is narrower than any
+/// ball there), so it stays refused as on main, and the refusal says why and what changes the
+/// model: the walls touch along a line through (0, 30, 16), the face is at most 0.1496 wide beside
+/// the edge, make them overlap or move them apart. The crevice's own edges alone, at 2 and at
+/// 0.05, are refused too.
+#[test]
+fn a_round_beside_two_walls_crossing_at_a_sharp_edge_never_gets_the_walls_wording() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+
+    all_fixes();
+    // as the touching walls' test, but the rib's end leans into the boss: on the plate top its
+    // end is still the line y = 30, tangent to the boss at (0, 30, 16), so the plate top still
+    // closes to a point there; above it the walls cross along a sharp edge (the plane's ellipse
+    // on the boss), so they do not touch along a line and the walls' wording (overlap them, or
+    // move them apart) would be untrue. At 20 degrees these edges build; at 5 and 1 they are
+    // refused as too large (the bands overlap, or a rail leaves the face) before any face is
+    // found closing to a point
+    for lean in [-20.0f64, -5.0, -1.0] {
+        let (s, c) = det::sin_cos(lean.to_radians());
+        // the rib's end plane, turned about x: n . p = d with n = (0, c, -s) through (0, 30, 16)
+        let d = c * 30.0 - s * 16.0;
+        let plate = make_box([-40.0, -40.0, 0.0], [80.0, 150.0, 16.0]).unwrap();
+        let boss = make_cylinder([0.0, 0.0, 0.0], 30.0, 46.0).unwrap();
+        let rib = make_box([-3.0, d, -5.0], [6.0, 74.0, 65.0]).unwrap();
+        rib.transform(&turn_about(0, lean)).unwrap();
+        let b = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
+        let b = boolean(b, rib, BooleanOp::Union).unwrap().unwrap();
+        let order = b.own_order();
+        let samples = b.edge_samples(&order, &[0.0, 0.5, 1.0]).unwrap();
+        let edges: Vec<usize> = (0..samples.len())
+            .filter(|&i| {
+                let s = &samples[i];
+                s.iter().all(|p| (p[2] - 16.0).abs() < 1e-6)
+                    && s[1][0].abs() < 35.0
+                    && s[1][1] > -35.0
+                    && s[1][1] < 105.0
+            })
+            .collect();
+        let before = volume(&b);
+        let sizes = vec![2.0; edges.len()];
+        match blend(&b, Blend::Round, &edges, &sizes, &[], Corners::Filled) {
+            Ok(_) => {
+                assert!(lean == -20.0, "{lean}: built");
+                assert!(volume(&b) > before, "{lean}: built, yet nothing added");
+            }
+            Err(e) => {
+                assert!(
+                    !matches!(
+                        e,
+                        Error::FaceClosesToPoint {
+                            walls_gap: Some(_),
+                            ..
+                        }
+                    ),
+                    "{lean}: {e:?}"
+                );
+                assert!(
+                    !e.to_string().contains("touch only along a line"),
+                    "{lean}: {e}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_round_beside_two_walls_touching_along_a_line_names_the_touch_and_the_gap() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+
+    all_fixes();
+    // the boss's seam at +x, or turned to the touch (x = 0, y = 30) as the app's is, where the
+    // touch is left as the seam and a coincident edge of the rib's end, not one shared edge
+    let made = |seam_at_touch: bool| {
+        let plate = make_box([-40.0, -40.0, 0.0], [80.0, 150.0, 16.0]).unwrap();
+        let boss = make_cylinder([0.0, 0.0, 0.0], 30.0, 46.0).unwrap();
+        if seam_at_touch {
+            boss.transform(&turn_about(2, 90.0)).unwrap();
+        }
+        let rib = make_box([-3.0, 30.0, 0.0], [6.0, 74.0, 46.0]).unwrap();
+        let b = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
+        boolean(b, rib, BooleanOp::Union).unwrap().unwrap()
+    };
+    for seam_at_touch in [true, false] {
+        let part = || made(seam_at_touch);
+        // the plate top's edges along the boss and the rib
+        let picks = |b: &Body| -> Vec<usize> {
+            let order = b.own_order();
+            let samples = b.edge_samples(&order, &[0.0, 0.5, 1.0]).unwrap();
+            (0..samples.len())
+                .filter(|&i| {
+                    let s = &samples[i];
+                    s.iter().all(|p| (p[2] - 16.0).abs() < 1e-6)
+                        && s[1][0].abs() < 35.0
+                        && s[1][1] > -35.0
+                        && s[1][1] < 105.0
+                })
+                .collect()
+        };
+        let gap = (909f64).sqrt() - 30.0;
+        let b = part();
+        let before = volume(&b);
+        let edges = picks(&b);
+        let sizes = vec![2.0; edges.len()];
+        let e = blend(&b, Blend::Round, &edges, &sizes, &[], Corners::Filled).unwrap_err();
+        let Error::FaceClosesToPoint {
+            at: Some(at),
+            walls_gap: Some(g),
+        } = e
+        else {
+            panic!("not the walls' touch: {e:?}");
+        };
+        assert!(
+            (at[0]).abs() < 1e-6 && (at[1] - 30.0).abs() < 1e-6 && (at[2] - 16.0).abs() < 1e-6,
+            "{at:?}"
+        );
+        assert!((g - gap).abs() < 1e-6, "{g} vs {gap}");
+        let text = e.to_string();
+        assert!(
+            text.contains("touch only along a line through (0.000, 30.000, 16.000)"),
+            "{text}"
+        );
+        assert!(text.contains("at most 0.149627 wide"), "{text}");
+        assert!(
+            text.contains("make the walls overlap there, or move them apart"),
+            "{text}"
+        );
+        assert_eq!(volume(&b), before, "refused, yet changed");
+        // the crevice's own edges (the plate top along the rib's end, either side of the touch)
+        let crevice: Vec<usize> = {
+            let order = b.own_order();
+            let samples = b.edge_samples(&order, &[0.0, 0.5, 1.0]).unwrap();
+            edges
+                .iter()
+                .copied()
+                .filter(|&i| samples[i].iter().all(|p| (p[1] - 30.0).abs() < 1e-6))
+                .collect()
+        };
+        assert_eq!(crevice.len(), 2, "{crevice:?}");
+        for r in [2.0, 0.05] {
+            for &e in &crevice {
+                let b = part();
+                assert!(
+                    blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled).is_err(),
+                    "the crevice edge {e} at {r} built"
+                );
+            }
+        }
+    }
 }
 
 /// tangency-labs/solidcore#3466 (T-7053): a round of a boss's foot where the boss's side

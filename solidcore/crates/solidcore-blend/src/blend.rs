@@ -7,6 +7,7 @@
 //! `SM_API/SmApiFillets`.
 
 pub mod apex_cone;
+pub mod ball_filled;
 pub mod band_islands;
 pub mod band_room;
 pub mod blend_corner;
