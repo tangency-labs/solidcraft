@@ -248,7 +248,7 @@ fn style(ctx: &egui::Context, c: &PointCloud, playing: impl Fn(usize) -> Option<
     }
     let range = color_range(ctx, &c).unwrap_or([0.0, 1.0]).map(|v| v as f32);
     let from = anchor(&c);
-    let trim = c.trim.map(|t| trim_rows(&c.trim_room(t), &c.transform, from));
+    let trim = c.trim.and_then(|t| trim_rows(&c.trim_room(t), &c.transform, from));
     CloudStyle { mode, range, filters, point_size: c.point_size as f32, trim, anchor: [from.x as f32, from.y as f32, from.z as f32], slab: None }
 }
 
@@ -256,28 +256,16 @@ fn style(ctx: &egui::Context, c: &PointCloud, playing: impl Fn(usize) -> Option<
 /// cloud's origin placed, [`records`]) to the box `t`'s own coordinates, which run from -1 to 1
 /// across it, for a cloud placed by the rigid move `m` (the box is in the cloud's placement).
 /// Worked out from the anchor in double precision: a cloud placed far from the design's origin is
-/// cut as exactly as one near it, and the box is not widened by how far it was moved.
-fn trim_rows(t: &TrimBox, m: &Mat, anchor: cad_values::Vec3) -> [[f32; 4]; 3] {
-    // Placement axis `k` in the design: placement coordinate `k` of a design point `w` is
-    // `axis · (w - m[3])`, the move undone; `from[k]` is the anchor's.
-    let axis = |k: usize| [m[k][0], m[k][1], m[k][2]];
-    let from: [f64; 3] = std::array::from_fn(|k| {
-        let a = axis(k);
-        a[0] * (anchor.x - m[3][0]) + a[1] * (anchor.y - m[3][1]) + a[2] * (anchor.z - m[3][2])
-    });
+/// cut as exactly as one near it, and the box is not widened by how far it was moved. `None`, and
+/// the whole cloud shown, when the box or the move is not finite.
+fn trim_rows(t: &TrimBox, m: &Mat, anchor: cad_values::Vec3) -> Option<[[f32; 4]; 3]> {
     // The view maps each offset, rounded to single precision, in single precision: each side has
-    // room for that rounding, which grows with how far the box reaches from the anchor, so a
-    // point on a side is drawn as the CPU keeps it.
-    let norm = |v: [f64; 3]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
-    let reach = norm(std::array::from_fn(|k| (t.min[k] - from[k]).abs().max((t.max[k] - from[k]).abs())));
-    let room = 4.0 * f64::from(f32::EPSILON) * reach;
-    std::array::from_fn(|k| {
-        let middle = (t.min[k] + t.max[k]) * 0.5;
-        // A box no thicker than a point keeps what lies in it, to within single precision.
-        let half = ((t.max[k] - t.min[k]) * 0.5 + room).max(1e-6);
-        let a = axis(k);
-        [a[0] / half, a[1] / half, a[2] / half, (from[k] - middle) / half].map(|v| v as f32)
-    })
+    // room for that rounding, so a point on a side is drawn as the CPU keeps it.
+    let axes = std::array::from_fn(|k| [m[k][0], m[k][1], m[k][2]]);
+    let origin = [m[3][0], m[3][1], m[3][2]];
+    let from = [anchor.x, anchor.y, anchor.z];
+    let rows = cad_geom::vector::box_rows(axes, origin, t.min, t.max, from, 4.0 * f64::from(f32::EPSILON))?;
+    Some(rows.map(|row| row.map(|v| v as f32)))
 }
 
 /// Let go of every cloud's records and extents: the design they are of is not shown any more.
@@ -483,7 +471,6 @@ mod tests {
         let path = dir.join("one.xyz");
         std::fs::write(&path, "0 0 0\n").unwrap();
         h.app.run("pointcloud.insert", serde_json::json!({"path": path.to_string_lossy()})).unwrap();
-        let size = solidcraft_viewport_gpu::view::CELL_SIZE;
         let half = 0.01;
         for far in [0.0, 1e6] {
             // (the sample, the plane through it or beside it, whether the slab shows the sample)
