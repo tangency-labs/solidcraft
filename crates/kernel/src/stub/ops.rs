@@ -1291,11 +1291,11 @@ pub fn sweep_face_count(_b: &Body) -> usize {
     0
 }
 
-/// Whether Offset Face made `b` by extending a round beside the faces it moved: not known of a body
-/// another kernel holds.
+/// The axes of the rounds Offset Face extended beside the faces it moved to make `b`: none known
+/// of a body another kernel holds.
 #[must_use]
-pub fn extended_a_round(_b: &Body) -> bool {
-    false
+pub fn extended_rounds(_b: &Body) -> &[([f64; 3], [f64; 3])] {
+    &[]
 }
 
 /// Revolve to a plane: how far a profile revolves before the plane stops it, under the solidcore

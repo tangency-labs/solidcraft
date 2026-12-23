@@ -869,9 +869,9 @@ impl Brep {
     /// [`Brep::offset_faces`] of the faces at the given indices in this body's face order, for an
     /// application that already knows which faces it means: no point is picked again, so a face
     /// that ends in a thin tip, where a point inside it can lie as near a neighbour, still moves.
-    /// The boolean is true where a cylinder, cone, sphere or torus beside them was extended and is
-    /// on its own surface again.
-    pub fn offset_faces_by_index(&self, faces: &[usize], distance: f64) -> Result<(Brep, bool)> {
+    /// With it the axes, each a point on it and its direction, of the cylinders, cones, spheres and
+    /// tori beside them that were extended and are on their own surface again.
+    pub fn offset_faces_by_index(&self, faces: &[usize], distance: f64) -> Result<(Brep, Vec<solidcore_ops::offset::RoundAxis>)> {
         let r = core::offset::offset_faces_by_index(self.core(), faces, distance).map(|(b, kept)| (Brep::made_core(b), kept));
         trace::call("offset_faces", &[self], &r, |(b, _)| vec![b.id], || json!({"faces": traced_face_indices(faces), "distance": distance}));
         r

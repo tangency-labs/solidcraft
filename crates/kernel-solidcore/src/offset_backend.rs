@@ -518,7 +518,7 @@ fn shell_refusal_cause(failure: &SmError) -> String {
 
 /// [`crate::offset_faces`] through SMLib: the faces picked at `at`, and those on one surface
 /// with them ([`picked_faces`]), moved `distance` along their outward normals. The moved faces
-/// are the faces themselves, moved (Modified); they are returned too, in `b`'s face order. The body says whether the move extended a round
+/// are the faces themselves, moved (Modified); they are returned too, in `b`'s face order. The body holds the axes of the rounds the move extended
 /// beside them ([`Body::rounds_extended`]).
 pub(crate) fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body, Vec<usize>)> {
     const NAME: &str = "offset faces";

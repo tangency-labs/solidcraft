@@ -1878,8 +1878,9 @@ pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh
         }
         // An end face moved across a bend stays on the body, one face as it was picked: built again
         // from the sheet, the end is in pieces, one per panel and bend, and later picks of it are lost.
-        // A rounded corner of the outline is no bend: the sheet takes a side moved beside it.
-        if solidcraft_kernel::extended_a_round(&now.body) && moved_a_bends_end(sk, &was.body, &now.body) {
+        // A rounded corner of the outline is no bend: the sheet takes a side moved beside it. So it
+        // does where the move extended only such a corner, beside a bend that it cut shorter.
+        if moved_a_bends_end(sk, &was.body, &now.body) {
             out.push((i, Absorbed::Refused(format!("`{}`: {} moved the end of a bend", sk.body, f.name))));
             continue;
         }
@@ -1905,24 +1906,32 @@ pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh
     Ok(out)
 }
 
-/// Whether a face of `now` about the axis of a bend or a roll of the folded sheet `sk` has an edge
-/// whose middle lies on no edge of such a face of `was`, the sheet's body before.
+/// Whether an Offset Face that made `now` extended a bend or a roll of the folded sheet `sk`, and a
+/// face about the axis of one it extended has an edge whose middle lies on no edge of such a face
+/// of `was`, the sheet's body before.
 fn moved_a_bends_end(sk: &SurfaceSheet, was: &Body, now: &Body) -> bool {
-    if sk.unfolded {
+    let extended = solidcraft_kernel::extended_rounds(now);
+    if sk.unfolded || extended.is_empty() {
         return false;
     }
     let Ok(dev) = sk.develop() else { return false };
     let Ok(fold) = crate::sheet_surface_convert::fold_onto(&sk.sheet, &dev, &sk.places) else { return false };
-    let rolls = (0..sk.sheet.panels.len()).filter_map(|i| fold.axis(i));
-    let axes: Vec<(Vec3, Vec3)> = fold.bends.iter().flatten().map(|b| b.axis()).chain(rolls).collect();
     let tol = 10.0 * tolerance(was);
+    let about = |(o, d): (Vec3, Vec3), at: [f64; 3], axis: [f64; 3]| {
+        bore_copies::along(axis, d.into()).is_some() && bore_copies::across(o.into(), d.into(), at) <= tol
+    };
+    let rolls = (0..sk.sheet.panels.len()).filter_map(|i| fold.axis(i));
+    let axes: Vec<(Vec3, Vec3)> = fold.bends.iter().flatten().map(|b| b.axis()).chain(rolls)
+        .filter(|&bend| extended.iter().any(|&(at, axis)| about(bend, at, axis)))
+        .collect();
+    if axes.is_empty() {
+        return false;
+    }
     let edges = |b: &Body| -> BTreeSet<usize> {
         let q = Query::of(b);
         (0..b.face_count())
             .filter(|&f| match face_surface(b, f) {
-                Some(FaceSurface::Cylinder { origin: at, axis, .. } | FaceSurface::Cone { apex: at, axis, .. }) => axes.iter().any(|&(o, d)| {
-                    bore_copies::along(axis.vec().into(), d.into()).is_some() && bore_copies::across(o.into(), d.into(), at.into()) <= tol
-                }),
+                Some(FaceSurface::Cylinder { origin: at, axis, .. } | FaceSurface::Cone { apex: at, axis, .. }) => axes.iter().any(|&bend| about(bend, at.into(), axis.vec().into())),
                 _ => false,
             })
             .flat_map(|f| q.face_loops(f).unwrap_or_default())

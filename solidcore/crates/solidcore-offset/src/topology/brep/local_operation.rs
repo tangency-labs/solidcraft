@@ -5311,7 +5311,8 @@ pub(crate) fn curved_supports<'a>(
 /// ([`AnalyticSupport::build_unless_found_stands`]), and so does one that closes on itself.
 /// For the end of an operation: the steps of one read the net they left.
 /// A cylinder the operation left as a cone of no angle is named a cylinder again.
-/// Returns whether a face got its surface back.
+/// Returns the axes of the faces that got their surface back, each face's a point on it and its
+/// direction (of a sphere, its centre and its placement's axis).
 ///
 /// # Errors
 ///
@@ -5320,25 +5321,38 @@ pub(crate) fn keep_analytic(
     k: &Kernel,
     b: &mut Brep,
     analytic: &[AnalyticSupport],
-) -> Result<bool> {
-    let mut again = false;
+) -> Result<Vec<(Point3, Vec3)>> {
+    let mut again = Vec::new();
     if analytic.is_empty() {
         return Ok(again);
     }
     for f in bp1::faces(b, None)? {
+        let mut back = false;
         if let Some(surface) = b.face_mut(f)?.surface.as_mut() {
-            again |= surface.name_cylinder();
+            back = surface.name_cylinder();
         }
         match analytic_again(k, b, f, analytic) {
             Ok(Some((placed, whole))) => {
                 let face = b.face_mut(f)?;
                 face.uv_domain = face.uv_domain.intersect(&whole).unwrap_or(whole);
                 face.surface = Some(placed);
-                again = true;
+                back = true;
             }
             Err(e) if e.is_cancelled() => return Err(e),
             // the operation is done: a face that cannot be told keeps the net it has
             Ok(None) | Err(_) => {}
+        }
+        if back {
+            let support = b.face(f)?.surface.as_ref().and_then(AnalyticSupport::of);
+            if let Some(
+                AnalyticSupport::Cylinder { placement, .. }
+                | AnalyticSupport::Cone { placement, .. }
+                | AnalyticSupport::Sphere { placement, .. }
+                | AnalyticSupport::Torus { placement, .. },
+            ) = support
+            {
+                again.push((placement.origin(), placement.z_axis()));
+            }
         }
     }
     Ok(again)

@@ -155,6 +155,7 @@ use crate::geom::extent1d::Extent1d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::kernel::Kernel;
 use crate::math::det;
+use crate::math::{Point3, Vec3};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::geom::Rectangle;
 use crate::nurbs::knots::Side;
@@ -617,10 +618,10 @@ pub struct OffsetFacesExecutive {
     /// (not in the fork) The blends from this one on are the rounds behind the others
     /// ([`Self::rounds_behind`]), put back once those are there.
     behind_from: Option<usize>,
-    /// (not in the fork, tangency-labs/solidcraft#33860) Whether the move extended a cylinder,
-    /// cone, sphere or torus that is on its own surface again at the end
+    /// (not in the fork, tangency-labs/solidcraft#33860) The axes of the cylinders, cones, spheres
+    /// and tori the move extended that are on their own surface again at the end
     /// ([`local_operation::keep_analytic`]).
-    rounds_kept: bool,
+    rounds_kept: Vec<(Point3, Vec3)>,
 }
 
 /// What a face `IdentifyFillet` found a fillet is to the face move
@@ -642,10 +643,11 @@ impl OffsetFacesExecutive {
         Self::default()
     }
 
-    /// (not in the fork) Whether the last move extended a round and gave it its surface back.
+    /// (not in the fork) The axes of the rounds the last move extended and gave their surface
+    /// back, each a point on it and its direction.
     #[must_use]
-    pub const fn rounds_kept(&self) -> bool {
-        self.rounds_kept
+    pub fn rounds_kept(&self) -> &[(Point3, Vec3)] {
+        &self.rounds_kept
     }
 
     /// `GetRefusal`.

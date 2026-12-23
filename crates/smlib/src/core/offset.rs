@@ -169,9 +169,10 @@ pub(crate) fn offset_faces(body: &Body, points: &[[f64; 3]], tolerance: f64, dis
 }
 
 /// [`offset_faces`] of `faces`, indices in the body's own order carried through the copy, for an
-/// application that already knows which faces it means: no point is picked again. Also whether a
-/// cylinder, cone, sphere or torus beside them was extended and is on its own surface again.
-pub(crate) fn offset_faces_by_index(body: &Body, faces: &[usize], distance: f64) -> Result<(Body, bool)> {
+/// application that already knows which faces it means: no point is picked again. Also the
+/// axes of the cylinders, cones, spheres and tori beside them that were extended and are on their
+/// own surface again.
+pub(crate) fn offset_faces_by_index(body: &Body, faces: &[usize], distance: f64) -> Result<(Body, Vec<solidcore_ops::offset::RoundAxis>)> {
     if faces.len() > crate::MAX_POINTS || !distance_ok(distance) {
         return Err(Error::Argument);
     }
