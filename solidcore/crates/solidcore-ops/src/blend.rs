@@ -3530,17 +3530,22 @@ fn blend_impl_tried(
             )
         })
     };
-    // a round over a hole or boss inside its band: refused where it would lose it
-    // ([`band_features`], solidcraft#33635-#33637, #36692)
-    let over = if matches!(kind, Blend::Round | Blend::Curvature | Blend::Chord)
-        && setbacks.is_empty()
+    // a blend over a hole or boss inside its band: refused where it would lose it
+    // ([`band_features`], solidcraft#33635-#33637, #36692, #36808)
+    let over = if setbacks.is_empty()
         && edge_turns.is_empty()
         && sizes.iter().all(|&s| s.is_finite() && s > 0.0)
     {
         // the same split-rim retry as the plain path ([`or_with_swept_walls`], #32012): the
         // guard leaves `edge_turns` and `setbacks` empty, so `build` passes what main did
-        band_features::round_over(body, order, kind, edges, sizes, |copy, copy_order| {
-            build(copy, Some(copy_order), sizes)
+        let bands = band_features::Bands::Even(kind, sizes);
+        band_features::round_over(body, order, bands, edges, |copy, copy_order| {
+            let made = || build(copy, Some(copy_order), sizes);
+            // a chamfer has the plain path's second try, with one offset for its chain
+            match kind {
+                Blend::Chamfer => held_or_one_offset(copy, made),
+                Blend::Round | Blend::Curvature | Blend::Chord => made(),
+            }
         })
     } else {
         Ok(None)
@@ -9172,6 +9177,8 @@ enum Along<'a> {
 
 /// [`chamfer_sides`]' work, `in_turn` saying whether it builds a turn of
 /// [`sides_turned_over_in_turns`]; refused, built once more as [`or_with_swept_walls`] does.
+/// Refused too where it would lose a hole or boss inside its band ([`band_features`],
+/// solidcraft#36808), over all its turns.
 #[allow(clippy::too_many_arguments)]
 fn chamfer_sides_impl(
     body: &Body,
@@ -9183,11 +9190,23 @@ fn chamfer_sides_impl(
     contract: Contract,
     in_turn: InTurn,
 ) -> Result<()> {
-    or_with_swept_walls(body, order, edges, || {
-        chamfer_sides_impl_in(
-            body, order, edges, along, distance, second, contract, in_turn,
-        )
-    })
+    let build = |body: &Body, order: Option<&crate::Order>| {
+        or_with_swept_walls(body, order, edges, || {
+            chamfer_sides_impl_in(
+                body, order, edges, along, distance, second, contract, in_turn,
+            )
+        })
+    };
+    if in_turn == InTurn::No && size_ok(distance) {
+        let bands = band_features::Bands::Sides(distance, second);
+        let over = band_features::round_over(body, order, bands, edges, |copy, copy_order| {
+            build(copy, Some(copy_order))
+        })?;
+        if over.is_some() {
+            return Ok(());
+        }
+    }
+    build(body, order)
 }
 
 /// [`chamfer_sides_impl`] built once: [`chamfer_sides_once`], outside a turn held or with

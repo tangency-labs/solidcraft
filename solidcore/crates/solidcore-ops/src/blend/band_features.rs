@@ -1,4 +1,4 @@
-//! Holes and bosses standing inside a round's band (SCX's `kept-hole-in-rim-band-loses-void`,
+//! Holes and bosses standing inside the band of a round or a chamfer (SCX's `kept-hole-in-rim-band-loses-void`,
 //! `concave-band-boss-lost`, `concave-fill-hole-filled`; solidcraft#33635, #33636, #33637):
 //! a safety net until the kernel keeps them.
 //!
@@ -15,10 +15,13 @@
 //! reaches. The round is made as before; a probe that changed side means the island was lost.
 //!
 //! Only rounds of one size along each edge (constant radius, chord length, and
-//! curvature-continuous, solidcraft#36692) without setbacks or edge turns are watched, and only
-//! when an island reaches into a band. Every round that keeps its islands, and every refusal, is as before.
+//! curvature-continuous, solidcraft#36692) and chamfers (of one distance or two, solidcraft#36808)
+//! without setbacks or edge turns are watched, and only when an island reaches into a band. Every
+//! blend that keeps its islands, and every refusal, is as before.
 
-use solidcore::blend::band_islands::{chord_radius, holds_more, islands_in_band};
+use solidcore::blend::band_islands::{
+    chord_radius, holds_more, islands_in_band, radius_of_width, second_distance,
+};
 use solidcore::query::api_queries::face_get_boundary_loops;
 use solidcore::topology::{edge, EdgeId};
 
@@ -34,8 +37,20 @@ pub enum BandFeatureKind {
     Boss,
 }
 
-/// A round of `edges` (indices in `order.edges`, or in `body`'s own list with no order) at
-/// `sizes` (as `kind` reads them: a radius, or a chord's width), refused where it would lose a hole or a boss inside its bands ([`self`]): `None`
+/// How wide the bands of a blend are, for [`round_over`].
+#[derive(Clone, Copy)]
+pub(super) enum Bands<'a> {
+    /// A blend of one size on both faces: `sizes` one for all edges or one each, as the kind
+    /// reads them (a radius, a chord's width, a chamfer's distance).
+    Even(super::Blend, &'a [f64]),
+    /// A chamfer `distance` back along one face of every edge and by the second size on the
+    /// other. Both faces are searched as wide as the larger of the two: a feature the blend
+    /// misses is only watched.
+    Sides(f64, super::ChamferSecond),
+}
+
+/// A blend of `edges` (indices in `order.edges`, or in `body`'s own list with no order) with the
+/// bands `bands`, refused where it would lose a hole or a boss inside its bands ([`self`]): `None`
 /// when no island reaches into a band, for the caller to blend as before.
 ///
 /// Where one does, each island's probe is classified against the body (a hole's in its void,
@@ -49,14 +64,13 @@ pub enum BandFeatureKind {
 ///
 /// # Errors
 /// Those of `normal`; [`Error::BandFeatureLost`]; the classifications'.
-pub(super) fn round_over(
+pub(super) fn round_over<T>(
     body: &Body,
     order: Option<&Order>,
-    kind: super::Blend,
+    bands: Bands<'_>,
     edges: &[usize],
-    sizes: &[f64],
-    normal: impl FnOnce(&Body, &Order) -> Result<super::Blended>,
-) -> Result<Option<super::Blended>> {
+    normal: impl FnOnce(&Body, &Order) -> Result<T>,
+) -> Result<Option<T>> {
     let order = order.cloned().unwrap_or_else(|| body.own_order());
     // first, without a copy: a face the round rolls on that holds more than a plain face's
     // boundary ([`holds_more`]); none, and the blend is made as before
@@ -82,6 +96,10 @@ pub(super) fn round_over(
     let Ok(picks) = super::each_once(&input.edges, edges) else {
         return Ok(None);
     };
+    let sizes = match bands {
+        Bands::Even(_, sizes) => sizes,
+        Bands::Sides(ref distance, _) => std::slice::from_ref(distance),
+    };
     let one = sizes.len() == 1;
     let mut picked: Vec<(EdgeId, f64)> = picks
         .iter()
@@ -95,10 +113,19 @@ pub(super) fn round_over(
         .collect();
     let islands = crate::session::with_body("blend_band_features", &copy, |k, b| {
         // the band of a chord's round is its circle's; a curvature-continuous round's rails are
-        // those of the ball of its radius
-        if kind == super::Blend::Chord {
-            for (e, size) in &mut picked {
-                *size = chord_radius(k, b, *e, *size)?;
+        // those of the ball of its radius; a chamfer's lie its distance from the edge
+        for (e, size) in &mut picked {
+            match bands {
+                Bands::Even(super::Blend::Chord, _) => *size = chord_radius(k, b, *e, *size)?,
+                Bands::Even(super::Blend::Chamfer, _) => *size = radius_of_width(k, b, *e, *size)?,
+                Bands::Even(super::Blend::Round | super::Blend::Curvature, _) => {}
+                Bands::Sides(distance, second) => {
+                    let other = match second {
+                        super::ChamferSecond::Distance(d) => d,
+                        super::ChamferSecond::Angle(a) => second_distance(k, b, *e, distance, a)?,
+                    };
+                    *size = radius_of_width(k, b, *e, distance.max(other))?;
+                }
             }
         }
         let found = islands_in_band(k, b, &picked)?;

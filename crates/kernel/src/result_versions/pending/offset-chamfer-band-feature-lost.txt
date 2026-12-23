@@ -1,0 +1,1 @@
+offset: none for Move or Offset Faces: a round or chamfer they put back is not checked for the pins and holes it runs over, so it is unchanged; added by the coupled-family rule for the band search in solidcore-blend (#36808)

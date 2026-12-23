@@ -442,8 +442,9 @@ pub enum Error {
         /// A pair of points, one on each boundary, is this far apart.
         upper: f64,
     },
-    /// A round would lose a hole or a boss standing inside its band (`blend::band_features`):
-    /// the kernel does not keep it yet, so the round is refused rather than drop it.
+    /// A round or a chamfer would lose a hole or a boss standing inside its band
+    /// (`blend::band_features`): the kernel does not keep it yet, so the blend is refused rather
+    /// than drop it.
     BandFeatureLost {
         /// A hole or a boss.
         kind: crate::blend::BandFeatureKind,
@@ -2072,7 +2073,7 @@ impl std::fmt::Display for Error {
                 };
                 write!(
                     f,
-                    "the round would remove the {what} inside its band at ({x}, {y}, {z}), which it cannot keep yet: round it smaller, or make the {what} after the round"
+                    "the blend would remove the {what} inside its band at ({x}, {y}, {z}), which it cannot keep yet: make the blend smaller, or make the {what} after it"
                 )
             }
             Error::Cancelled => write!(f, "cancelled"),
