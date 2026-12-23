@@ -5,6 +5,7 @@
 
 use solidcore_record::brep::blend::BlendDefinition;
 use solidcore_record::brep::sweep::SweepDefinition;
+use solidcore_record::brep::{Brep, Loop, Surface};
 
 use super::{Body, with_body};
 use crate::{Error, Result};
@@ -25,8 +26,38 @@ pub(crate) fn definitions(body: &Body) -> Result<Vec<Option<BlendDefinition>>> {
 }
 
 /// Give the faces `faces` names (by their index in the body's face order) their definitions back.
-pub(crate) fn adopt(body: &Body, faces: &[(usize, &BlendDefinition)]) -> Result<()> {
-    with_body("blend_definition::adopt", body, |k, b| Ok(solidcore_ops::blend_definition::adopt(k, b, faces)))?.map_err(refused)
+/// `record` is the body's own record, its faces in that order: a net refused is told with the
+/// face's place in it ([`net_refused`]).
+pub(crate) fn adopt(body: &Body, record: &Brep, faces: &[(usize, &BlendDefinition)]) -> Result<()> {
+    with_body("blend_definition::adopt", body, |k, b| Ok(solidcore_ops::blend_definition::adopt(k, b, faces)))?.map_err(|e| net_refused(e, record))
+}
+
+/// [`refused`], a net its definition does not certify told with where the face is (its index is
+/// the result's, which nothing shows) and, for an offset, with both distances: the kernel's
+/// refusal of one carries the distance it proved, not the one the record states, so its own words
+/// said that a net proved within that distance was not.
+fn net_refused(e: solidcore_ops::Error, record: &Brep) -> Error {
+    let solidcore_ops::Error::DefinitionNotCertified { face, eps } = e else { return refused(e) };
+    let at = outline_point(record, face).map(|[x, y, z]| format!(", whose outline passes ({x:.3}, {y:.3}, {z:.3}),")).unwrap_or_default();
+    let stated = record.faces.get(face).and_then(|f| match &f.surface {
+        Surface::Blend { definition } => match definition.as_ref() {
+            BlendDefinition::Offset(offset) => Some(offset.bound),
+            _ => None,
+        },
+        _ => None,
+    });
+    let why = match stated {
+        Some(stated) => format!(": the offset is proved within {eps} mm, and its record states {stated} mm"),
+        None => format!(" within {eps}"),
+    };
+    Error::Solidcore(format!("the definition of face {face}{at} does not certify its net{why}"))
+}
+
+/// A point of face `face`'s outline: where its first edge starts.
+fn outline_point(record: &Brep, face: usize) -> Option<[f64; 3]> {
+    let Some(Loop::Edges { edges }) = record.faces.get(face)?.loops.first() else { return None };
+    let [start, _] = record.edges.get(edges.first()?.edge as usize)?.vertices;
+    Some(record.vertices.get(start as usize)?.point)
 }
 
 /// [`adopt`] for blend faces built with "Certify geometry" off: their definitions taken with their

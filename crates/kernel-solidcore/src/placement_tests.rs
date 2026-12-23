@@ -489,6 +489,43 @@ fn an_offset_face_moves_with_its_definition_proved_when_read() {
     }
 }
 
+/// A body read back refuses an offset face whose net is proved farther from the offset than its
+/// record states. The refusal said only "the definition of face 0 does not certify its net within"
+/// the distance that *was* proved. It names both distances, and a point of the face's outline: the
+/// face's index is the result's, which nothing shows.
+#[test]
+fn an_offset_refused_when_read_back_says_where_it_is_and_both_distances() {
+    use solidcore_record::brep::{Loop, Surface, blend::BlendDefinition};
+    let mut record = hollowed_oval().record().clone();
+    let (face, proved, stated) = record
+        .faces
+        .iter_mut()
+        .enumerate()
+        .find_map(|(i, f)| match &mut f.surface {
+            Surface::Blend { definition } => match definition.as_mut() {
+                BlendDefinition::Offset(offset) => {
+                    let proved = offset.bound;
+                    offset.bound = 0.5 * proved;
+                    Some((i, proved, offset.bound))
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    assert!(stated > 0.0 && stated < proved);
+    let error = solidcraft_smlib::Brep::from_record(&record, true).err().unwrap().to_string();
+    let Loop::Edges { edges } = &record.faces[face].loops[0] else { panic!("face {face} has no edge loop") };
+    let [x, y, z] = record.vertices[record.edges[edges[0].edge as usize].vertices[0] as usize].point;
+    for said in [
+        format!("face {face}, whose outline passes ({x:.3}, {y:.3}, {z:.3}),"),
+        format!("the offset is proved within {proved} mm"),
+        format!("its record states {stated} mm"),
+    ] {
+        assert!(error.contains(&said), "{said:?} is not in {error:?}");
+    }
+}
+
 /// A translation that lands a vertex past `validate_built`'s ceiling (finite, absolute
 /// value at most 1e12) is an error. The same cylinder translated by 1e9, or by 10 mm, stays a
 /// lazy record: 1e9 plus the radius is still under the ceiling, which is not the 1e9 parameter cap.
