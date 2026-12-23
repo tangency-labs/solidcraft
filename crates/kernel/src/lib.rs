@@ -132,11 +132,11 @@ pub use stub::validation::{KeptCheck, check_kept, detach_kept, failing_check, ke
 pub use unrouted::{
     behind_planes, boundary_join, boundary_patch, boundary_surface, crown_loop_sheet, draft_corners, extrude_sheet_tapered, extrude_to_next,
     face_split_extended, face_split_if_on_face, faceted_boolean, fair_faces, half_space, half_space_body_sized, half_space_part, intersect_prism,
-    loft_along_centerline, loft_blend, loft_regions_shaped, loft_sheet_planar_g1, loft_sheet_shaped, loft_sheet_space_with_rails_joined,
-    loft_sheet_space_with_rails_legacy_sides, loft_sheet_square_ends, loft_with_rails_shaped, match_surface, mesh_body, offset_loop, offset_on_face,
-    offset_surface, offset_surface_with, offset_tool, patch_region, planar_regions_boolean_with_history, reduce_mesh, repair, replace_matched_face,
-    ruled_surface_with, sew_touching_traced, split_body_not_continued, split_sheet_where_it_cuts, stitch_split, stop_at_bodies,
-    thicken_opposite_sides, trim_sheet_keep, untrim,
+    loft_along_centerline, loft_blend, loft_regions_shaped, loft_sheet_along_centerline, loft_sheet_planar_g1, loft_sheet_shaped,
+    loft_sheet_space_with_rails_joined, loft_sheet_space_with_rails_legacy_sides, loft_sheet_square_ends, loft_with_rails_shaped, match_surface,
+    mesh_body, offset_loop, offset_on_face, offset_surface, offset_surface_with, offset_tool, patch_region, planar_regions_boolean_with_history,
+    reduce_mesh, repair, replace_matched_face, ruled_surface_with, sew_touching_traced, split_body_not_continued, split_sheet_where_it_cuts,
+    stitch_split, stop_at_bodies, thicken_opposite_sides, trim_sheet_keep, untrim,
 };
 
 pub mod affine;
@@ -190,8 +190,8 @@ pub use modelling::{
     loft_to_point_tangent, loft_to_point_with_rails, loft_with_rails, mirror_symmetric, mutual_trim, offset_faces, revolve, revolve_joining_arcs,
     revolve_joining_arcs_and_curves, revolve_whole, revolve_whole_sides, shell, shell_with_walls, sphere, split_body, split_body_by_faces,
     split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map, sweep, sweep_helix, sweep_helix_radial,
-    sweep_point_path_with, sweep_whole_sides, sweep_with, swept_volume, swept_volume_along, thicken, torus, transform_face, trim_keep, union_all,
-    wedge,
+    sweep_point_path_with, sweep_whole_sides, sweep_with, swept_parts, swept_volume, swept_volume_along, thicken, torus, transform_face, trim_keep,
+    union_all, wedge,
 };
 
 /// The solid a set of faces stands for ([`face_set_tool`]).
@@ -261,7 +261,7 @@ pub use solidcraft_kernel_api::hlr::OUTLINE_TRIM_SAMPLES;
 pub use solidcraft_kernel_api::op_values::{
     Boundary, BridgedWalls, ChannelFill, Contact, ContactKind, Contour, CornerFill, CornerOption, CornerRefusal, CornerReport, CurveCuspHeal,
     EdgeSpec, ExtendMode, ExtendNote, FaceOffset, FaceSpec, FairOptions, FairReport, FillFailure, FillNote, FillOptions, FillRefusal, FillSide,
-    Frame, GapRepair, Growth, Hole, IsoLine, LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, MAX_CHAIN_DEGREE,
+    Frame, GapRepair, Growth, Hole, IsoLine, LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, LoopHeal, MAX_CHAIN_DEGREE,
     MAX_CHAIN_POINTS, MAX_FAIR_ITERATIONS, MAX_LOFT_RAILS, MAX_NETWORK_CURVES, MAX_TRIANGLES, MeetingEdge, MorphMapMode, MorphOptions,
     MorphProjection, OffsetFrom, OpenStretch, PLANAR_FIT_TOL, PatchReport, PatchSpec, PrismSection, RadiusSpline, RebuiltFace, RefusedFace,
     RepairOptions, RepairReport, Ruled, RuledCorners, RuledMode, RunArc, SeamHeal, SectionNearest, SewnGap, SpaceLoftSection, Straight, StraightBy,

@@ -10276,7 +10276,7 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 read_mapped_sketch(&mut reads, sketch.0);
             }
         }
-        FeatureKind::SurfaceLoft { sections, rails, .. } => {
+        FeatureKind::SurfaceLoft { sections, rails, centerline, .. } => {
             for sec in sections {
                 match &sec.body {
                     // A section's edges are taken where the body is shown from the loft's part,
@@ -10285,7 +10285,7 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                     None => read_mapped_sketch(&mut reads, sec.sketch.0),
                 }
             }
-            for sketch in rails.iter().flat_map(crate::SweepRail::sketches) {
+            for sketch in rails.iter().chain(centerline).flat_map(crate::SweepRail::sketches) {
                 read_mapped_sketch(&mut reads, sketch.0);
             }
         }
@@ -15705,12 +15705,18 @@ pub fn join_pieces_added(before: &ModelState, after: &ModelState) -> Vec<(String
     if have <= had { Vec::new() } else { grown }
 }
 
-/// Selected profiles form one machining tool, including disconnected tool material: their
-/// union in one kernel call.
-fn intersection_tool_union(tools: Vec<Traced>) -> Result<Vec<Traced>> {
+/// Bound the work before any cuts or union of a group of tools.
+fn check_tool_budget(tools: &[Traced]) -> Result<()> {
     if tools.len() > 1000 || tools.iter().fold(0usize, |n, t| n.saturating_add(t.body.face_count())) > 16_384 {
         return Err(DocError::Invalid("intersection tools exceed the bounded geometry budget".into()));
     }
+    Ok(())
+}
+
+/// Selected profiles form one machining tool, including disconnected tool material: their
+/// union in one kernel call.
+fn intersection_tool_union(tools: Vec<Traced>) -> Result<Vec<Traced>> {
+    check_tool_budget(&tools)?;
     if tools.len() < 2 {
         return Ok(tools);
     }
@@ -15771,14 +15777,15 @@ fn apply_beside_sheet_cut(
     let effective = if targets.is_empty() { &f.participants } else { targets };
     let all = effective.len() == 1 && effective.first().is_some_and(|t| t == "*");
     // Some sheet solids have already been cut, possibly by another pattern group. Preserve
-    // automatic surfaces before passing the rest as names, which would otherwise refuse them.
-    let skip_surfaces = op == Operation::Cut && (all || effective.is_empty());
+    // automatic surfaces and meshes (#33717) before passing the rest as names, which would
+    // otherwise refuse them.
+    let automatic = op == Operation::Cut && (all || effective.is_empty());
     let rest: Vec<String> = st
         .bodies
         .iter()
         .filter(|b| {
             !handled.contains(&b.name)
-                && (!skip_surfaces || !b.is_surface())
+                && !(automatic && (b.is_surface() || b.body.is_mesh()))
                 && (if all {
                     !b.envelope
                 } else if effective.is_empty() {
@@ -15793,6 +15800,31 @@ fn apply_beside_sheet_cut(
         return Ok(());
     }
     apply_traced(doc, st, f, tools, op, &rest)
+}
+
+/// Why a cut that names no body may have removed nothing: a mesh body it would take were it a
+/// solid, whose box its tools come into, and which such a cut leaves alone (#615). Only the boxes
+/// are compared, so it says the cut comes near the mesh, not that it meets it. `None` when it
+/// comes near none, or names its bodies.
+fn mesh_left_alone(state: &ModelState, f: &Feature, targets: &[String], tools: &[Traced]) -> Option<String> {
+    let targets: &[String] = if targets.is_empty() { &f.participants } else { targets };
+    let every = match targets {
+        [] => false,
+        [all] if all == "*" => true,
+        _ => return None,
+    };
+    let taken = |b: &ModelBody| if every { !b.envelope } else { b.in_default_scope(f) };
+    let mesh = state.bodies.iter().filter(|b| b.body.is_mesh() && taken(b)).find(|b| {
+        let (bounds, frame) = (b.body.outline_bounds(), tool_frame(&b.name));
+        tools.iter().any(|t| tool_in(t, frame).is_ok_and(|t| t.body.outline_bounds().meets(&bounds)))
+    })?;
+    Some(format!("it comes near a mesh, which it leaves alone: {}", mesh_refusal(&mesh.name, Operation::Cut)))
+}
+
+/// What a cut or intersect says of the mesh body `name`, with the way to make it a solid.
+fn mesh_refusal(name: &str, op: Operation) -> String {
+    let verb = if op == Operation::Cut { "a cut" } else { "an intersect" };
+    format!("{name} is a mesh body, and {verb} needs a solid: use Convert Mesh to make it a solid first")
 }
 
 fn apply_op(doc: &Document, state: &mut ModelState, f: &Feature, tools: Vec<Body>, op: Operation, targets: &[String]) -> Result<()> {
@@ -16617,8 +16649,7 @@ fn apply_traced_with(
         if op == Operation::Cut && !named && target_idx.iter().any(solid) {
             target_idx.retain(|i| !mesh(i));
         } else if let Some(b) = target_idx.iter().copied().find(|i| mesh(i)).and_then(|i| state.bodies.get(i)) {
-            let verb = if op == Operation::Cut { "a cut" } else { "an intersect" };
-            return Err(DocError::Invalid(format!("{} is a mesh body, and {verb} needs a solid: use Convert Mesh to make it a solid first", b.name)));
+            return Err(DocError::Invalid(mesh_refusal(&b.name, op)));
         }
     }
     // A surface body is no solid to cut or intersect, including automatic targets (#17587).
@@ -19544,6 +19575,17 @@ fn left_sharp_note(blended: &Body, beyond: &kernel::Result<Vec<Vec<Vec3>>>, pick
         "{edges} that {from} on into smoothly {are} still sharp because {why} (to blend {them} too, pick {them} in another {feature}, which may fail where the edges meet); a point on {each}: {}{more}",
         shown.join("; ")
     ))
+}
+
+impl ModelBody {
+    /// All common boundary edges of two faces, including inner loops.
+    pub fn shared_edges(&self, a: usize, b: usize) -> Vec<usize> {
+        let topology = self.body.topology();
+        let boundary = |face| {
+            topology.face_edge_loops(face).into_iter().flatten().flatten().map(|(edge, _)| edge as usize).collect::<std::collections::BTreeSet<_>>()
+        };
+        boundary(a).intersection(&boundary(b)).copied().collect()
+    }
 }
 
 /// Body `mb` with blend `f` applied at `edges` (radius or distance `r`), the radii a fitted fillet
@@ -24664,7 +24706,7 @@ fn feature_tools_with_constructor(
                 let outlines: Vec<_> = secs.iter().map(|(p, r)| (*p, r.outer.clone())).collect();
                 // The centerline runs from its end nearest the first section.
                 let start = outlines.first().map(|(p, lp)| p.to_world(lp.centroid())).unwrap_or_default();
-                kernel::loft_along_centerline(&outlines, &centerline_segments(doc, st, line, f.component, start)?, !*measured_spacing)?
+                kernel::loft_along_centerline(&outlines, &centerline_segments(doc, st, line, f.component, start, false)?, !*measured_spacing)?
             } else {
                 // Connectors on the outlines, and how the loft leaves its ends (#16528).
                 let shaped: Vec<loft_shape::ShapeSection> =
@@ -24776,6 +24818,10 @@ fn feature_tools_with_constructor(
                 return Err(DocError::Invalid("pipe diameter must be positive".into()));
             }
             let region = pipe_region(vals, r, wall)?;
+            let bore = match wall {
+                Some(w) => Some(r - val(vals, w, Kind::Length)?),
+                None => None,
+            };
             // Its faces are named as a sweep's caps and a cylinder's wall are (#14897).
             let tool = |body: Body| crate::lineage::pipe_tool(body, region.outer.segs.len());
             // The path is a chain of a body's edges (#16084), in the chain's own order, or the
@@ -24797,7 +24843,8 @@ fn feature_tools_with_constructor(
                         let (a, leaving) = start_of_path(&along)?;
                         let t = leaving.normalized().ok_or_else(|| DocError::Invalid("path direction".into()))?;
                         let plane = Plane::from_normal(a, t).ok_or_else(|| DocError::Invalid("pipe profile plane".into()))?;
-                        return Ok(vec![tool(kernel::sweep_point_path_with(&plane, &region, &along, &kernel::SweepOptions::default())?)]);
+                        let swept = kernel::sweep_point_path_with(&plane, &region, &along, &kernel::SweepOptions::default());
+                        return Ok(vec![tool(swept.map_err(|e| pipe_sweep_error(e, bore))?)]);
                     }
                     path_segments(ps, path, Vec3::new(f64::NAN, f64::NAN, f64::NAN))?
                 }
@@ -24806,7 +24853,7 @@ fn feature_tools_with_constructor(
             let start = first.start();
             let (t, _) = first.tangents().ok_or_else(|| DocError::Invalid("path direction".into()))?;
             let plane = Plane::from_normal(start, t).ok_or_else(|| DocError::Invalid("pipe profile plane".into()))?;
-            Ok(vec![tool(kernel::sweep(&plane, &region, &segs)?)])
+            Ok(vec![tool(kernel::sweep(&plane, &region, &segs).map_err(|e| pipe_sweep_error(e, bore))?)])
         }
         FeatureKind::SolidSweep { .. } => Ok(unnamed(vec![solid_sweep::tool(doc, vals, f, st)?])),
         FeatureKind::Box { corner, length, width, height, centred, turn, .. } => {
@@ -24956,7 +25003,19 @@ pub(crate) fn rail_polylines(doc: &Document, st: &ModelState, rails: &[crate::Sw
 
 /// A loft's centerline as path segments in the feature's frame: the chain of its sketch's
 /// curves, from the end nearest `start` (the first section's middle).
-fn centerline_segments(doc: &Document, st: &ModelState, line: &crate::SweepRail, consumer: u64, start: Vec3) -> Result<Vec<kernel::PathSeg>> {
+///
+/// With `exact_space`, curves of a 3D sketch are taken as the curves they are (a 3D line or arc
+/// exactly, a spline as its exact cubic spans), and a 3D curve known only as its points is
+/// refused by name. Without it (the solid Loft, as main builds it) a chain through 3D sketch
+/// curves is followed as the polyline through their points.
+pub(crate) fn centerline_segments(
+    doc: &Document,
+    st: &ModelState,
+    line: &crate::SweepRail,
+    consumer: u64,
+    start: Vec3,
+    exact_space: bool,
+) -> Result<Vec<kernel::PathSeg>> {
     if line.curves.is_empty() {
         return Err(DocError::Invalid("a loft's centerline needs its curves".into()));
     }
@@ -24971,7 +25030,11 @@ fn centerline_segments(doc: &Document, st: &ModelState, line: &crate::SweepRail,
             (sketch, _) => Err(DocError::Invalid(format!("a loft's centerline is one sketch's curves, not sketch {sketch}'s"))),
         })
         .collect::<Result<Vec<String>>>()?;
-    let mut segs = path_segments(mapped.as_ref(), &ids, start)?;
+    let exact = if exact_space { exact_space_centerline(mapped.as_ref(), &ids, start)? } else { None };
+    let mut segs = match exact {
+        Some(segs) => segs,
+        None => path_segments(mapped.as_ref(), &ids, start)?,
+    };
     // A chain of several curves comes in the order its curves are listed: it is turned round
     // when that runs from its far end, so the loft meets its sections in their order.
     if let (Some(first), Some(last)) = (segs.first(), segs.last())
@@ -24980,6 +25043,25 @@ fn centerline_segments(doc: &Document, st: &ModelState, line: &crate::SweepRail,
         segs = segs.into_iter().rev().map(|seg| seg.reversed()).collect();
     }
     Ok(segs)
+}
+
+/// A centerline chain through 3D sketch curves as the curves themselves: each piece's exact
+/// spans ([`kernel::path_segs`]), from the end nearest `start`. A 3D curve held only as its
+/// points (a projected or iso curve) is refused by name, rather than followed as the polyline
+/// through them. `None` when the chain is all planar curves.
+fn exact_space_centerline(ps: &SolvedSketch, ids: &[String], start: Vec3) -> Result<Option<Vec<kernel::PathSeg>>> {
+    for id in ids {
+        let Some(wire) = ps.sketch.wire_index(id).and_then(|wi| ps.sketch.wires.get(wi)) else { continue };
+        // A drawn 3D line (two fit points) is its two points exactly.
+        let drawn_line = wire.link.is_none() && wire.fit.len() == 2 && wire.arc.is_none() && wire.control.is_none();
+        if matches!(wire_piece(wire)?, kernel::PointPiece::Polyline(_)) && !drawn_line {
+            return Err(DocError::Invalid(format!(
+                "not supported yet: a loft's centerline through the 3D curve `{id}`, which is known only as its points: use a drawn 3D line, arc or spline, or a sketch curve"
+            )));
+        }
+    }
+    let Some(path) = path_points(&curves_in(ps, ids), start)? else { return Ok(None) };
+    Ok(Some(kernel::path_segs(&path)?))
 }
 
 /// Where a path through 3D sketch curves starts and the direction it leaves in (of any length): the first curve's own
@@ -25015,6 +25097,34 @@ fn pipe_region(vals: &BTreeMap<String, Value>, r: f64, wall: &Option<crate::Expr
         None => Vec::new(),
     };
     Ok(Region2 { outer: Loop2::circle(Vec2::ZERO, r), holes })
+}
+
+/// A pipe's failed sweep. A bore of radius 1e-6 mm or less fails along lines and arcs with a bare status, so the refusal names the
+/// wall and the limit. It only rewords a failure: what the kernel does build, along a spline, is kept, and so is a refusal that already
+/// says what is wrong (a path of too many segments).
+fn pipe_sweep_error(e: kernel::KernelError, bore: Option<f64>) -> DocError {
+    // The slack covers the rounding of the radius less the wall.
+    match e {
+        kernel::KernelError::Stopped(_) | kernel::KernelError::Internal(_) | kernel::KernelError::Invalid(_) => e.into(),
+        _ if bore.is_some_and(|b| b <= 1.000_001e-6) => DocError::Invalid(
+            "the wall must be thinner than the radius by more than 0.000001 mm: the bore it leaves is too small to build along this path".into(),
+        ),
+        _ => e.into(),
+    }
+}
+
+#[cfg(test)]
+mod pipe_sweep_error_tests {
+    use super::*;
+
+    #[test]
+    fn a_thin_bore_does_not_replace_a_refusal_that_names_its_cause() {
+        let thin = Some(5e-7);
+        let path = pipe_sweep_error(kernel::KernelError::Invalid("the path needs 1…1000 segments".into()), thin).to_string();
+        assert!(path.contains("1…1000 segments"), "{path}");
+        let bare = pipe_sweep_error(kernel::KernelError::Failed("status 1001".into()), thin).to_string();
+        assert!(bare.contains("the wall must be thinner than the radius"), "{bare}");
+    }
 }
 
 pub fn map_wire(wire: &mut solidcraft_sketch::Wire, matrix: &Mat) {
@@ -25898,7 +26008,7 @@ pub(crate) fn feature_op(f: &Feature) -> (Operation, Vec<String>) {
             crate::plain(targets),
         ),
         FeatureKind::LivingHinge { targets, .. } => (Operation::Cut, crate::plain(targets)),
-        FeatureKind::Rib { .. } => (Operation::Join, Vec::new()),
+        FeatureKind::Rib { new_body, .. } => (if *new_body { Operation::NewBody } else { Operation::Join }, Vec::new()),
         _ => (Operation::NewBody, Vec::new()),
     }
 }
@@ -27188,9 +27298,7 @@ fn pattern_seed_center(
                 bounds = bounds.union(&seed);
                 continue;
             } else if matches!(src.kind, FeatureKind::Rib { .. }) {
-                // A rib is built against the bodies its sketch's frame shows, as its copies are.
-                let shown = targets_as_shown(st, src, &["*".to_string()])?;
-                for tool in more::rib_tools(vals, &shown, src, None)? {
+                for tool in more::rib_source_tools(vals, st, src)? {
                     seed = seed.union(&tool.body.exact_bounds()?);
                 }
             } else {
@@ -30299,8 +30407,9 @@ fn pattern_tool_positions(
             })
             .collect(),
         FeatureKind::Rib { .. } => {
-            let tools = more::rib_tools(vals, st, src, None)?;
-            tools.iter().map(|tool| Ok((None, pattern_markers::tool_positions(doc, st, src, &tool.body)?))).collect()
+            let tools = more::rib_source_tools(vals, st, src)?;
+            let keys = pattern_members::tool_keys(st, src, &tools);
+            tools.iter().zip(keys).map(|(tool, key)| Ok((key, pattern_markers::tool_positions(doc, st, src, &tool.body)?))).collect()
         }
         _ => {
             let moved = pattern_source_at_faces(doc, vals, st, st, src)?;
@@ -31553,11 +31662,16 @@ fn replay_planned(
                 }
             }
             cut_slots = slot_stride.unwrap_or(1);
-        } else if let FeatureKind::Rib { .. } = &src.kind {
+        } else if let FeatureKind::Rib { new_body, .. } = &src.kind {
             // A rib is built again at each copy of its sketch, against the bodies there (#4593):
             // its walls run until they meet the body, which may not lie the same way there. It
             // meets every body where its sketch's frame shows it (#17655).
             let shown = targets_as_shown(st, src, &["*".to_string()])?;
+            // A separate rib or web makes one fitted tool, even for crossing walls.
+            // Reserve its slot even when all placements of this source are skipped.
+            if *new_body {
+                tools_per_placement = 1;
+            }
             // Which way its two-sided walls narrow is the rib's own, as it was built.
             let narrows = if more::rib_narrows_from_bodies(src) {
                 more::rib_narrows(vals, &*targets_as_shown(inputs.before(sources, src)?, src, &["*".to_string()])?, src)?
@@ -31565,10 +31679,20 @@ fn replay_planned(
                 Vec::new()
             };
             for placement in placements {
+                if *new_body && !placement.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single))) {
+                    continue;
+                }
                 let m = transform(placement)?;
                 for (t, _) in more::rib_walls(vals, &shown, src, Some(&m), &narrows)? {
+                    let source = if *new_body {
+                        output_slots.push(placement.index);
+                        output_seeds.push(seed_bodies.first().cloned().unwrap_or_default());
+                        made_names.first().map(String::as_str)
+                    } else {
+                        None
+                    };
                     // Each copy's faces are named as the rib's, with the instance.
-                    copies.push(Traced { lineage: t.lineage.map(|l| l.copied(src.id, placement.instance)), body: t.body, recipe: None });
+                    copies.push(Traced { lineage: t.lineage.map(|l| l.copied_from(src.id, placement.instance, source)), body: t.body, recipe: None });
                 }
             }
         } else {
@@ -35980,12 +36104,16 @@ fn eval_feature_kind(
             // they are only compared when the body shows no such face.
             let before: Option<Vec<Body>> =
                 matches!(operation, Operation::Cut | Operation::Join).then(|| st.bodies.iter().map(|b| b.body.clone()).collect());
+            let mesh = if *operation == Operation::Cut { mesh_left_alone(st, f, targets, &tools) } else { None };
             let unchanged = |st: &ModelState, warning: &mut Option<String>| {
                 if before.as_deref().is_some_and(|before| cut_left_bodies_unchanged(before, st)) {
                     if *operation == Operation::Join {
                         append_warning(warning, join_adds_nothing_note(st, "check where its profile lies, the direction and the distance"));
                     } else {
                         append_warning(warning, "the cut removes no material; check where its profile lies, the direction and the distance".into());
+                        if let Some(why) = &mesh {
+                            append_warning(warning, why.clone());
+                        }
                     }
                 }
             };
@@ -36170,6 +36298,7 @@ fn eval_feature_kind(
                 let total = tools.len();
                 let targets: Vec<String> = hole_targets(st, f).iter().map(|b| b.name.clone()).collect();
                 let before: Vec<Body> = st.bodies.iter().map(|b| b.body.clone()).collect();
+                let mesh = mesh_left_alone(st, f, &[], &tools);
                 apply_traced_slotted(doc, st, f, tools, Operation::Cut, &[], &[], cut_slots)?;
                 removed_nothing = cut_left_bodies_unchanged(&before, st);
                 match (missed, total) {
@@ -36184,6 +36313,9 @@ fn eval_feature_kind(
                     (0, _) => {}
                     (_, 1) => append_warning(warning, "the hole removes no material".into()),
                     _ => append_warning(warning, format!("{missed} of {total} holes remove no material")),
+                }
+                if removed_nothing && let Some(why) = mesh {
+                    append_warning(warning, why);
                 }
                 // A hole wider than the part takes all of it away (#10702): almost never what a
                 // hole means, so it says which bodies are gone.

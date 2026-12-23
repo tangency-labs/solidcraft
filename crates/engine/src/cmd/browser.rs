@@ -3351,6 +3351,7 @@ fn repair_body(s: &mut Session, p: &Value) -> Result<Value> {
         gap_repaired: report.gap_repaired.as_ref().map(solidcraft_kernel::GapRepair::summary),
         cusp_healed: report.cusp_healed.as_ref().map(solidcraft_kernel::CurveCuspHeal::summary),
         seam_healed: report.seam_healed.as_ref().map(solidcraft_kernel::SeamHeal::summary),
+        loop_healed: report.loop_healed.as_ref().map(solidcraft_kernel::LoopHeal::summary),
         heal_failed: report.heal_failed.clone(),
         reoriented: report.reoriented,
     };

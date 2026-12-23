@@ -797,6 +797,7 @@ fn state() -> FilletExecutive<Handle> {
             global_merge: false,
             trimming: false,
             classification: false,
+            keep_in_fills: false,
         },
         error: ErrorInfo::default(),
         intersector: TopologyIntersector::new(None, None, 1e-5, 0.5),
@@ -837,6 +838,7 @@ fn state() -> FilletExecutive<Handle> {
         fit_setback: -1.0,
         rollover_adjusting: false,
         rail_retry: None,
+        polygons_at_their_limit: false,
     }
 }
 

@@ -39,6 +39,7 @@
 //! tangency-labs/solidcraft#22821).
 
 use crate::blend::carried_face::{face_normal_at, plane_normal};
+use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::blend::straight_wedge::{straight_along, straight_wedge, StraightWedge};
 use crate::error::SolidError;
 use crate::eval::Frame;
@@ -1328,6 +1329,196 @@ fn reversed(section: RunOutSection) -> RunOutSection {
         then: back,
         lines: n,
     }
+}
+
+/// The run-outs of equal chamfers of convex `edges` (distances `each`) the executives refused,
+/// where the part is convex wherever the cut reaches: `None` where that is not the case.
+///
+/// Between flat faces, with only convex edges at its ends ([`straight_wedge`]), a convex part's
+/// material beyond a chamfer's plane near its edge is the part within the chamfer's triangle
+/// carried along the edge's line: the half-space the chamfer cuts. So where the chamfer runs on
+/// past an end of its edge into a further flat face (its plane crossing that face), cutting that
+/// prism trims the further face along the plane, the chamfer the faces' planes and its distance
+/// define, which the executives refuse where the rail leaves its face and the blend ends on more
+/// than one face. A plan is made only where each edge's band lies on its own two faces along
+/// its middle ([`band_on_its_faces`]), every face at its ends is flat, and no two edges' sections
+/// come near each other (as [`plan`]).
+///
+/// The prism runs the part's whole length, so the part must be convex along all of it, not only at
+/// the edge's ends: no concave edge and no curved face touches it ([`convex_within`]). Then the
+/// part is convex about every point of the piece cut, and so the piece, being connected, is convex:
+/// the part's faces and the chamfer's plane alone bound it, and nothing else of the part rests on
+/// it. The part past the plane stays in one piece, as only the chamfer's own face, which is
+/// connected, joined the two. A post standing on the band, which the cut would leave loose, or a
+/// step past a groove across the edge's line, whose own edge it would cut, meets the part in a
+/// concave edge there, and the executives' refusal stands.
+/// Material in the prism apart from that piece, another arm's past a gap, is not cut: the
+/// application takes the piece holding [`RunOut::inside`] alone.
+///
+/// # Errors
+/// The kernel's errors from the wedges, the topology walks and the bounding box.
+pub fn plan_chamfer_cut(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    each: &[f64],
+) -> Result<Option<Vec<RunOut>>> {
+    if edges.len() != each.len() || edges.is_empty() {
+        return Ok(None);
+    }
+    let size = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
+        .size()
+        .length();
+    if !(size > 0.0 && size.is_finite()) {
+        return Ok(None);
+    }
+    let tolerance = (size * 1e-9).max(1e-9);
+    let mut wedges = Vec::new();
+    let mut plans = Vec::new();
+    for (&e, &d) in edges.iter().zip(each) {
+        let Some(w) = straight_wedge(k, b, e, tolerance)? else {
+            return Ok(None);
+        };
+        if w.concave {
+            return Ok(None);
+        }
+        for v in w.vertices {
+            for f in vertex::faces(b, v)? {
+                if plane_normal(k, b, f, tolerance)?.is_none() {
+                    return Ok(None);
+                }
+            }
+        }
+        let Some(p) = one(&w, RunOutKind::Chamfer, d, size, tolerance) else {
+            return Ok(None);
+        };
+        if !band_on_its_faces(k, b, &w, p.reach, tolerance, &[])?
+            || !convex_within(k, b, &p, tolerance)?
+        {
+            return Ok(None);
+        }
+        wedges.push(w);
+        plans.push(p);
+    }
+    for (i, ((a, pa), &da)) in wedges.iter().zip(&plans).zip(each).enumerate() {
+        for ((c, pc), &dc) in wedges.iter().zip(&plans).zip(each).skip(i + 1) {
+            let apart = line_distance(a.start, a.along, c.start, c.along);
+            if apart <= pa.reach + pc.reach + tolerance
+                && !one_prism([a, c], [da, dc], apart, tolerance)
+            {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(plans))
+}
+
+/// A chamfer's triangle carried along its edge's line without end: the three planes round it,
+/// each by its outward normal and a point on it.
+struct Trough([(Vec3, Point3); 3]);
+
+impl Trough {
+    /// The prism of `p`; `None` for a section that is no triangle, or one of no area.
+    fn of(p: &RunOut) -> Option<Self> {
+        let RunOutSection::Triangle([a, b, c]) = p.section else {
+            return None;
+        };
+        // counterclockwise: outward is to the right of each side
+        let side = |[x0, y0]: [f64; 2], [x1, y1]: [f64; 2]| {
+            let (dx, dy) = (x1 - x0, y1 - y0);
+            let length = det::sqrt(dx * dx + dy * dy);
+            (length > 0.0 && length.is_finite()).then(|| {
+                (
+                    p.x * (dy / length) - p.y * (dx / length),
+                    p.origin + p.x * x0 + p.y * y0,
+                )
+            })
+        };
+        Some(Self([side(a, b)?, side(b, c)?, side(c, a)?]))
+    }
+
+    /// Whether the segment from `a` to `b` comes within `near` of all three planes' inner sides at
+    /// one point of it: it touches the prism.
+    fn meets_segment(&self, a: Point3, b: Point3, near: f64) -> bool {
+        let (mut from, mut to) = (0.0_f64, 1.0_f64);
+        for (n, at) in &self.0 {
+            let (da, db) = ((a - *at).dot(*n) - near, (b - *at).dot(*n) - near);
+            if da > 0.0 && db > 0.0 {
+                return false;
+            }
+            if da > 0.0 {
+                from = from.max(da / (da - db));
+            } else if db > 0.0 {
+                to = to.min(da / (da - db));
+            }
+        }
+        // (a length that is not a number counts as touching)
+        from.is_nan() || to.is_nan() || from <= to
+    }
+
+    /// Whether the box from `min` to `max` may touch the prism: `false` only where it lies wholly
+    /// more than `near` outside one of the three planes.
+    fn may_meet_box(&self, min: Point3, max: Point3, near: f64) -> bool {
+        !self.0.iter().any(|(n, at)| {
+            let least = Point3::new(
+                if n.x > 0.0 { min.x } else { max.x },
+                if n.y > 0.0 { min.y } else { max.y },
+                if n.z > 0.0 { min.z } else { max.z },
+            );
+            (least - *at).dot(*n) > near
+        })
+    }
+}
+
+/// Whether the part is convex wherever `p`'s prism touches it, by its whole length: every face
+/// that may touch it is flat, and every edge that touches it is a straight one between two faces,
+/// and not concave. Whatever is not shown counts as not convex.
+///
+/// # Errors
+/// The kernel's errors from the topology lookups, the boxes and the edges' curves.
+fn convex_within(k: &Kernel, b: &mut Brep, p: &RunOut, tolerance: f64) -> Result<bool> {
+    const OP: &str = "blend::run_out::convex_within";
+    let Some(trough) = Trough::of(p) else {
+        return Ok(false);
+    };
+    for f in b.face_list().to_vec() {
+        k.check_cancelled(OP)?;
+        if plane_normal(k, b, f, tolerance)?.is_none() {
+            let held = face_bounding_box(k, b, f, false)?;
+            if trough.may_meet_box(held.min, held.max, tolerance) {
+                return Ok(false);
+            }
+        }
+    }
+    for e in b.edge_list().to_vec() {
+        k.check_cancelled(OP)?;
+        let faces = edge::faces(b, e, None)?;
+        let mut flat = true;
+        for &f in &faces {
+            flat &= plane_normal(k, b, f, tolerance)?.is_some();
+        }
+        if !flat {
+            // of a curved face, found clear of the prism above
+            continue;
+        }
+        let (Some(s), Some(t)) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?) else {
+            return Ok(false);
+        };
+        let straight = match edge::curve(b, e)? {
+            Some(c) => c.is_linear(k, tolerance, false)?.linear,
+            None => false,
+        };
+        if !straight {
+            return Ok(false);
+        }
+        let (start, end) = (vertex::point(b, s)?, vertex::point(b, t)?);
+        if trough.meets_segment(start, end, tolerance)
+            && (faces.len() != 2 || is_concave_edge(k, b, e)?)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// [`plan`], or with `narrow_only` [`plan_past_narrow_ends`].

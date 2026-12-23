@@ -1713,6 +1713,10 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
             return Err(invalid("thicken: cannot thicken a closed body that has multiple shells or an inner cavity"));
         }
     }
+    // SMLib's limit, which it reports only as "invalid argument".
+    if thickness.is_finite() && thickness.abs() > 1e6 {
+        return Err(invalid("thicken: the thickness must be at most 1000000 mm either way"));
+    }
     imp::thicken(body, thickness, symmetric)
 }
 

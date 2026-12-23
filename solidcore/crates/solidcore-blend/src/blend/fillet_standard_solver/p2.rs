@@ -3002,6 +3002,21 @@ impl FilletSolverOps for ConstantDistanceFs {
         )
     }
 
+    /// The first rail's orientation on the radius unknown [`ConstantDistanceFs::load_jacobian`]
+    /// adds last: the first offset is `o0 * r`, so its rate with respect to `r` is `o0`.
+    fn first_offset_rate(
+        &mut self,
+        _k: &Kernel,
+        _x: &[f64],
+        num_parameters: usize,
+    ) -> Result<Option<(usize, f64)>> {
+        let Some(column) = num_parameters.checked_sub(1) else {
+            return Ok(None);
+        };
+        let [o0, _] = self.solver.orientations;
+        Ok(Some((column, o0)))
+    }
+
     /// `SmConstantDistanceFS::LoadInitialValues` ([`ConstantDistanceFs::load_initial_values`]).
     ///
     /// Every upstream caller passes `*GetSurface(lRailIndex)` as `crSurface1`, so the
