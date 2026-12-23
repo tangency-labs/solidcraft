@@ -17887,9 +17887,12 @@ fn slab_rounded_over_a_curvature_round() -> Body {
         Corners::Filled,
     )
     .unwrap();
-    // (the middle of the side round's end section: read off the body by the nearest edge)
-    let end = [[0.0, 0.0, 20.0], [0.0, 38.5, 18.5], [0.0, 40.0, 7.5]];
-    let end = end.map(|p| common::edge_at(&slab, p));
+    // (the point beside the side round's end section is near it, not on it)
+    let end = [
+        common::edge_at(&slab, [0.0, 0.0, 20.0]),
+        common::nearest_edge(&slab, [0.0, 38.5, 18.5]),
+        common::edge_at(&slab, [0.0, 40.0, 7.5]),
+    ];
     blend(&slab, Blend::Round, &end, &[3.0], &[], Corners::Filled).unwrap();
     slab
 }
