@@ -1310,10 +1310,9 @@ mod tests {
         };
         let cut = |tool: Body| {
             let rod = make_cylinder([0.0; 3], 5.5, 6.0).unwrap();
-            session::counted(
-                |w| w.tool_skin_points(),
-                || boolean(rod, tool, BooleanOp::Subtract).unwrap().unwrap(),
-            )
+            session::counted(WorkCounters::tool_skin_points, || {
+                boolean(rod, tool, BooleanOp::Subtract).unwrap().unwrap()
+            })
         };
         let (threaded, asked) = cut(thread(5.0, 6.0));
         let v = threaded.volume(1e-8).unwrap();
