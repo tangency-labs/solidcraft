@@ -175,6 +175,27 @@ mod tests {
     }
 
     #[test]
+    fn sided_profile_picks_bound_nonempty_lists_and_total_curve_entries() {
+        let valid = |pick: Value| validate_raw(&json!({"features":[{"type":"extrude","profiles":pick}]})).is_ok();
+        // An empty curves pick had no side data and remains readable.
+        assert!(valid(json!({"type":"curves","loops":[],"sides":[]})));
+        assert!(!valid(json!({"type":"sided_curves","loops":[[]]})));
+        let mut sides = vec![json!([{"curve":"c1","side":"inside"}]); 133];
+        let loops = vec![["c1"]; 133];
+        assert!(valid(json!({"type":"curves","loops":loops,"sides":sides})));
+        sides.pop();
+        assert!(!valid(json!({"type":"curves","loops":loops,"sides":sides})));
+        // A single extra entry past the previous 128 × 512 worst case must still fail.
+        let full = (0..512).map(|i| json!({"curve":format!("c{i}"),"side":"left"})).collect::<Vec<_>>();
+        let mut many = vec![serde_json::to_string(&full).unwrap(); 128];
+        let check =
+            |rows: &[String]| crate::format::validate_profile_selection(&format!(r#"{{"type":"sided_curves","loops":[{}]}}"#, rows.join(",")));
+        assert!(check(&many).is_ok());
+        many.push(r#"[{"curve":"extra","side":"left"}]"#.into());
+        assert!(check(&many).is_err());
+    }
+
+    #[test]
     fn a_whole_boundary_loop_is_accepted_in_any_written_order() {
         // Any start and either direction of one closed loop name the same region (#6499).
         for curves in
@@ -318,6 +339,7 @@ mod tests {
             outputs: vec!["offset".into()],
             distance: 1.,
             closed: true,
+            free_ends: false,
             topology: None,
         });
         let mut document = Document::new("legacy offset circles");
@@ -353,6 +375,7 @@ mod tests {
                 .add_feature(
                     FeatureKind::Extrude {
                         thin: None,
+                        target_features: Vec::new(),
                         sketch: crate::SketchId(if missing_sketch { 999_999 } else { id }),
                         profiles: ProfileSel::OffsetBoundaries { associations: vec!["deleted-o1".into()] },
                         extent: crate::Extent {
@@ -401,5 +424,24 @@ mod tests {
             assert!(model.results.last().unwrap().error.is_some());
             assert!(model.state().bodies.is_empty(), "lost boundary must not select the remaining ordinary circle");
         }
+    }
+
+    /// The default pick (`drawn_material`, #33362) is read as its type alone: with other fields,
+    /// or as a pick of a mixed list, which names one profile, the design is refused as damaged.
+    #[test]
+    fn drawn_material_is_read_as_its_type_alone() {
+        let design = |profiles: Value| json!({"features":[{"type":"extrude","profiles":profiles}]});
+        assert!(validate_raw(&design(json!({"type":"drawn_material"}))).is_ok());
+        for bad in [
+            json!({"type":"drawn_material","loops":[["l1"]]}),
+            json!({"type":"drawn_material","links":["t1"]}),
+            json!({"type":"drawn_material","extra":true}),
+            json!({"type":"mixed","picks":[{"type":"drawn_material"}]}),
+        ] {
+            assert!(validate_raw(&design(bad.clone())).is_err(), "accepted {bad}");
+        }
+        let read: ProfileSel = serde_json::from_value(json!({"type":"drawn_material"})).unwrap();
+        assert_eq!(read, ProfileSel::DrawnMaterial);
+        assert_eq!(serde_json::to_value(&read).unwrap(), json!({"type":"drawn_material"}));
     }
 }

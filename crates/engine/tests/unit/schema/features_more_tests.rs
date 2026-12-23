@@ -95,10 +95,13 @@ fn schemas_and_the_key_check_agree() {
             "curves",
             "depth",
             "direction",
+            "draft",
             "extend",
             "flip",
             "name",
+            "operation",
             "participants",
+            "pull",
             "sketch",
             "symmetric",
             "thickness",
@@ -106,7 +109,7 @@ fn schemas_and_the_key_check_agree() {
             "whole_curves",
         ],
     );
-    assert_keys(input_schema_for::<RemoveParams>(), &["bodies", "body_name", "body_names", "name", "participants"]);
+    assert_keys(input_schema_for::<RemoveParams>(), &["bodies", "body_features", "body_name", "body_names", "name", "participants"]);
     assert_keys(
         input_schema_for::<EmbossParams>(),
         &[
@@ -122,6 +125,7 @@ fn schemas_and_the_key_check_agree() {
             "participants",
             "profiles",
             "sketch",
+            "target_features",
             "targets",
         ],
     );
@@ -138,6 +142,7 @@ fn schemas_and_the_key_check_agree() {
             "participants",
             "planes",
             "remove_tools",
+            "tool_features",
             "tools",
             "touching",
         ],
@@ -170,6 +175,7 @@ fn schemas_and_the_key_check_agree() {
             "section_size",
             "sketch",
             "start_angle",
+            "target_features",
             "targets",
             "turns",
         ],
@@ -353,6 +359,8 @@ fn strict_keeps_todays_errors() {
             ("solid.rib", with(&rib(), "thickness", json!(null))),
             ("solid.rib", with(&rib(), "thickness", json!("nope"))),
             ("solid.rib", with(&rib(), "depth", json!("2 deg"))),
+            ("solid.rib", with(&rib(), "draft", json!("2 mm"))),
+            ("solid.web", with(&with(&rib(), "draft", json!("2 deg")), "pull", json!([0, 0, 0]))),
             ("solid.rib", with(&rib(), "direction", json!("sideways"))),
             ("solid.web", with(&rib(), "direction", json!("SIDEWAYS"))),
         ],
@@ -449,6 +457,7 @@ fn the_schemas_take_what_the_handlers_take() {
             with(&rib(), "curves", json!("l1")),
             with(&rib(), "thickness", json!("4 mm")),
             with(&rib(), "depth", json!(2)),
+            with(&with(&rib(), "draft", json!("2 deg")), "pull", json!("Z")),
             with(&with(&rib(), "flip", json!(false)), "direction", json!("in_plane")),
             with(&rib(), "curves", json!([])),
             with(&rib(), "thickness", json!("")),
