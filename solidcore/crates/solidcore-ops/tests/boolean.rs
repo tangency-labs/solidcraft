@@ -12233,6 +12233,51 @@ fn cylinder_cut_tangent_to_shelled_spline_wall_across_seams() {
     }
 }
 
+/// The issue's two half-space intersections must partition the block, including
+/// a slab at either end. Volumes follow length * width * retained height.
+#[test]
+fn near_face_plane_partitions_small_and_large_blocks() {
+    all_fixes();
+    for scale in [1.0, 10.0, 100.0] {
+        let [l, w, h] = [0.6 * scale, 0.4 * scale, 0.25 * scale];
+        for z in [0.00002, h - 0.00002] {
+            let mut volumes = Vec::new();
+            for positive in [true, false] {
+                let reach = 10.0 * (l + w + h);
+                let block = make_box([0.0; 3], [l, w, h]).unwrap();
+                let plane = Plane {
+                    origin: solidcore_record::Vec3::new(0.0, 0.0, z),
+                    ..Plane::XY
+                };
+                let region = Region2 {
+                    outer: Loop2::polygon(&[
+                        Vec2::new(-reach, -reach),
+                        Vec2::new(reach, -reach),
+                        Vec2::new(reach, reach),
+                        Vec2::new(-reach, reach),
+                    ]),
+                    holes: vec![],
+                };
+                let (start, end) = if positive {
+                    (0.0, reach)
+                } else {
+                    (-reach, 0.0)
+                };
+                let tool = extrude_planar_regions(&plane, &[region], start, end).unwrap();
+                let piece = boolean(block, tool, BooleanOp::Intersect)
+                    .unwrap()
+                    .expect("an interior plane keeps a solid on both sides");
+                let actual = volume(&piece);
+                let expected = l * w * if positive { h - z } else { z };
+                println!("scale={scale} z={z} positive={positive} volume={actual:.17} expected={expected:.17}");
+                assert!((actual - expected).abs() <= expected * 1e-9);
+                volumes.push(actual);
+            }
+            assert!((volumes.iter().sum::<f64>() - l * w * h).abs() <= l * w * h * 1e-9);
+        }
+    }
+}
+
 /// The boss touches the block only at z = 25: their volumes add exactly.
 #[test]
 fn a_boss_overhanging_a_block_edge_resolves_its_bottom_sliver() {
@@ -17010,6 +17055,53 @@ fn issue_33617_tilted_grazing_cylinder_cut_produces_valid_solid() {
             vol - want
         );
     }
+}
+
+/// #34272: a Boolean whose face building finds no radial sector of an edge for a new face's edge
+/// use fails in `topology::brep::p6` with `TopologyFailure::NoSectorForNewEdgeuse`, caused by
+/// `topology::edge`'s `NoRadialSectorBetween` (the union of the coincident skins in
+/// `solidcore/tests/issue_1036_coincident_skin_sides.rs`, and
+/// `booleans/23570-sector-groove-cut-by-screwed-disc-top-wall` once the curve coincidence trim
+/// finds its crossing). `typed()` fell through to its wildcard for topology reasons, so ops gave
+/// only `Status(1001)`, displayed as the bare "solidcore failed (status 1001)". The refusal now
+/// names the cause. It stays a generic kernel failure standing for 1001, so every caller that
+/// tries another construction after a bare status (a blend run on past its ends, a face closing
+/// to a point, a draft with its blends taken off, a law's corner) still does, and its words
+/// still start with the status the application reads.
+#[test]
+fn a_boolean_whose_new_edge_use_finds_no_radial_sector_names_it() {
+    use solidcore::error::{topology::TopologyFailure, Failure, Reason};
+    let between = Failure::new(
+        "topology::edge",
+        Reason::Topology(TopologyFailure::NoRadialSectorBetween),
+    )
+    .into_error();
+    let kernel = Failure::new(
+        "topology::brep::p6",
+        Reason::Topology(TopologyFailure::NoSectorForNewEdgeuse),
+    )
+    .caused_by(between)
+    .into_error();
+    let refused = solidcore_ops::error::status(kernel);
+    let words = refused.to_string();
+    assert!(
+        words.starts_with("solidcore failed (status 1001): ") && words.contains("no radial sector"),
+        "the refusal names its cause: {words}"
+    );
+    assert_eq!(refused.name(), "NoSectorForNewEdgeuse", "{refused:?}");
+    assert!(refused.is_generic_kernel_failure(), "{refused:?}");
+    assert_eq!(refused.remedy(), None, "{refused:?}");
+
+    // another topology reason still passes on as the bare status
+    let other = solidcore_ops::error::status(
+        Failure::new(
+            "topology::edge",
+            Reason::Topology(TopologyFailure::NoRadialSectorBetween),
+        )
+        .into_error(),
+    );
+    assert_eq!(other.name(), "Status", "{other:?}");
+    assert_eq!(other.to_string(), "solidcore failed (status 1001)");
 }
 
 /// solidcraft#29892: two tori about one axis (R 30, r 8 and R 30, r 8 or 6), the second `h` up the
