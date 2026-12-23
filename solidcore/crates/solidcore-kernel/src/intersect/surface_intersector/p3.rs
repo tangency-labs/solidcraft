@@ -5793,13 +5793,16 @@ mod tests {
             &Extent2d::from_bounds(-2.0, -5.0, 20.0, 5.0),
         ));
         // the lines are farther apart than the parameter zero (2.4e-8 here), as an import leaves
-        // them
+        // them. `y` rises by `rise / gap` per `v` between them: 10 as after them, 2 as before them
+        // (the sheet does not turn at the first line, so there is only the second's corner), and
+        // speeds that are neither
         for (gap, rise, one) in [
             (3e-8, 3e-7, true),
             (6e-8, 6e-7, true),
+            (2e-7, 4e-7, true),
             (6e-8, 6e-8, false),
             (1e-7, 2e-8, false),
-            (2e-7, 4e-7, false),
+            (2e-7, 2e-7, false),
         ] {
             let (v2, y2) = (1.0 + gap, 2.0 + rise);
             let y_vals = [0.0, 1.0, 2.0, 2.0 + 0.5 * rise, y2, 0.5 * (y2 + 12.0), 12.0];
