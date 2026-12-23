@@ -45,6 +45,12 @@ pub trait Expressions: Send + Sync {
     fn numeric_step_delta(&self, _ui: &Ui, _id: egui::Id, _hovered: bool) -> f64 {
         0.0
     }
+    /// The width a completing value field keeps clear at its right edge for the host's step
+    /// arrows while they can show, so its text never runs under them. 0 (the default) keeps
+    /// none, and a host returns 0 while its arrows are off, so the layout is then unchanged.
+    fn step_column(&self, _ctx: &egui::Context) -> f32 {
+        0.0
+    }
     /// The display unit for the design unit name `units`: units per millimetre and the unit's
     /// name, as a length field's suffix shows it.
     fn unit_scale(&self, units: &str) -> (f64, &'static str);
@@ -270,6 +276,27 @@ pub fn count_field(ui: &mut Ui, value: &mut String, limits: &Count<'_>) -> bool 
     enter
 }
 
+/// The memory key marking a value field that draws step arrows of its own.
+const OWN_ARROWS: &str = "sc_own_step_arrows";
+const HOST_COLUMN: &str = "sc_host_step_column";
+
+/// Whether the value field `id` kept the host's step column clear of its text
+/// ([`Expressions::step_column`]): only such a field has room for the host's arrows, so
+/// an editor drawn without it (a table cell, a value typed on the canvas) shows none. The
+/// mark holds the frame it was set in, so an id an unreserved editor reuses later is not taken
+/// for a reserved one.
+pub fn keeps_step_column(ctx: &egui::Context, id: egui::Id) -> bool {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data(|data| data.get_temp::<u64>(id.with(HOST_COLUMN))) == Some(frame)
+}
+
+/// Whether the value field `id` draws step arrows of its own ([`count_field`],
+/// [`stepped_field`]), with their own bounds and steps: a host's arrows leave such a field
+/// alone, so one click is never stepped twice.
+pub fn has_own_arrows(ctx: &egui::Context, id: egui::Id) -> bool {
+    ctx.data(|data| data.get_temp::<bool>(id.with(OWN_ARROWS))).unwrap_or(false)
+}
+
 /// Expression editor with up and down step arrows at its right edge, like [`count_field`] for
 /// any value: `next` says what the field's own text steps to for an arrow (`1` up, `-1` down),
 /// and None on an arrow disables it, so an expression can be left as typed. `step` names the
@@ -293,9 +320,28 @@ pub fn stepped_field(ui: &mut Ui, value: &mut String, hint: &str, step: &str, ne
 /// The up and down step arrows at the right edge of a field (`rect`), in a column `width` wide:
 /// `next(1)` and `next(-1)` say what each arrow steps to, None disabling it, and `step` names
 /// the amount for the button's accessible name ("1" for a whole number, "10 deg" for an angle).
-/// Returns what the clicked arrow stepped to. Tokens: `control_border`, `control_radius`,
-/// `selected_bg`, `form_ink`, `form_dim`.
-fn step_arrows<V>(ui: &mut Ui, rect: egui::Rect, width: f32, row: &str, step: &str, next: impl Fn(i64) -> Option<V>) -> Option<V> {
+/// Returns what the clicked arrow stepped to. Also the app's value fields' arrows under its
+/// value stepping preference (#6477), so both draw and answer alike. Tokens: `control_border`,
+/// `control_radius`, `selected_bg`, `form_ink`, `form_dim`.
+pub fn step_arrows<V>(ui: &mut Ui, rect: egui::Rect, width: f32, row: &str, step: &str, next: impl Fn(i64) -> Option<V>) -> Option<V> {
+    sensed_step_arrows(ui, (rect, width), row, step, next, egui::Sense::click())
+}
+
+/// [`step_arrows`] that take no keyboard focus, for arrows shown only while the pointer is
+/// over a field or the field has the focus: a focused arrow would hide itself when the pointer
+/// leaves and lose that focus. Up and Down in the field step it from the keyboard.
+pub fn pointer_step_arrows<V>(ui: &mut Ui, rect: egui::Rect, width: f32, row: &str, step: &str, next: impl Fn(i64) -> Option<V>) -> Option<V> {
+    sensed_step_arrows(ui, (rect, width), row, step, next, egui::Sense::CLICK)
+}
+
+fn sensed_step_arrows<V>(
+    ui: &mut Ui,
+    (rect, width): (egui::Rect, f32),
+    row: &str,
+    step: &str,
+    next: impl Fn(i64) -> Option<V>,
+    sense: egui::Sense,
+) -> Option<V> {
     let t = Tokens::get();
     let column = egui::Rect::from_min_max(egui::pos2((rect.right() - width).max(rect.left()), rect.top()), rect.max);
     let painter = ui.painter_at(rect);
@@ -303,7 +349,7 @@ fn step_arrows<V>(ui: &mut Ui, rect: egui::Rect, width: f32, row: &str, step: &s
     let mut stepped = None;
     for (delta, half, name) in [(1, column.split_top_bottom_at_fraction(0.5).0, "up"), (-1, column.split_top_bottom_at_fraction(0.5).1, "down")] {
         let next = next(delta);
-        let arrow = ui.interact(half, ui.scope_id().with(("sc_count_step", row, name)), egui::Sense::click());
+        let arrow = ui.interact(half, ui.scope_id().with(("sc_count_step", row, name)), sense);
         let enabled = ui.is_enabled() && next.is_some();
         // The arrows stand inside the field, which claims the pointer across its whole rect:
         // they are not text, so each one takes the ordinary cursor back after it. The pointer
@@ -537,6 +583,21 @@ pub(super) fn scrub(ui: &Ui, label: &Response, value: &mut String, clamp_positiv
 pub fn text_field(ui: &mut Ui, value: &mut String, hint: &str) -> (bool, bool) {
     let (enter, changed, _) = editor(ui, value, hint, false);
     (enter, changed)
+}
+
+/// A date's text field with a month calendar ([`crate::calendar`]) that opens under it when it is
+/// clicked: the date can be typed or picked. `selected` is the date the text reads, if any; the
+/// calendar opens on its month, or on `today`'s. Returns the day picked this frame, for the caller to
+/// write as its dates are written. Tokens: `same as field`; the calendar's.
+pub fn date_field(
+    ui: &mut Ui,
+    value: &mut String,
+    key: &str,
+    selected: Option<crate::calendar::Day>,
+    today: crate::calendar::Day,
+) -> Option<crate::calendar::Day> {
+    let (_, _, response) = editor(ui, value, "", false);
+    crate::calendar::popup(ui, &response, key, selected, today)
 }
 
 /// Plain single-line field that also accepts horizontal wheel and trackpad input.
@@ -1447,6 +1508,10 @@ fn editor_with(
     show: impl FnOnce(&mut Ui, egui::TextEdit<'_>) -> Response,
 ) -> (bool, bool, Response) {
     let t = Tokens::get();
+    // A field reserving a column draws arrows of its own there ([`count_field`],
+    // [`stepped_field`]); a completing field keeps the host's step column, if any.
+    let own_arrows = reserve > 0.0;
+    let reserve = if !own_arrows && completion { expressions(ui.ctx()).map_or(0.0, |e| e.step_column(ui.ctx())) } else { reserve };
     let font = egui::FontId::monospace(t.font_label);
     let mut edit = text_input(egui::TextEdit::singleline(value)).hint_text(hint).font(font).background_color(t.input_fill()).clip_text(true);
     if reserve > 0.0 {
@@ -1454,6 +1519,12 @@ fn editor_with(
         edit = edit.margin(egui::Margin { left: inset, right: inset.saturating_add(reserve.round() as i8), top: 0, bottom: 0 });
     }
     let mut response = show(ui, edit);
+    if own_arrows {
+        ui.ctx().data_mut(|data| data.insert_temp(response.id.with(OWN_ARROWS), true));
+    } else if reserve > 0.0 {
+        let frame = ui.ctx().cumulative_frame_nr();
+        ui.ctx().data_mut(|data| data.insert_temp(response.id.with(HOST_COLUMN), frame));
+    }
     if response.has_focus() {
         ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique("sc_focused_editor"), response.id));
     }

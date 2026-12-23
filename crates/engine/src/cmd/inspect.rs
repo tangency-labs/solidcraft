@@ -12,8 +12,8 @@ use solidcraft_sketch::CurveKind;
 use super::CommandSpec;
 use crate::params::{bad, bool_, str_, string_list, vec3};
 use crate::schema::inspect::{
-    BodiesDetail, ClassifiedPoint, ClassifyPointsParams, ClassifyPointsResult, DocumentBodies, GeometryDefect, MEASURE_ITEMS_NO_PAGING,
-    TimelineDetail, TimelineFolder, TimelineRow, read_limit, read_offset,
+    BodiesDetail, BodyDistance, ClassifiedPoint, ClassifyPointsParams, ClassifyPointsResult, DistanceToBodyParams, DistanceToBodyResult,
+    DocumentBodies, GeometryDefect, HistoryStep, MEASURE_ITEMS_NO_PAGING, TimelineDetail, TimelineFolder, TimelineRow, read_limit, read_offset,
 };
 use crate::schema::inspect::{
     BodyCount, BodyFailure, BodyFeaturesParams, BodyFigures, BodyListParams, BodyMeasurement, BodyName, BodyNames, BodyOutcome, BoundingBox,
@@ -30,6 +30,7 @@ use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
 const CLASSIFY_POINTS_CONTRACT: TypedContract<ClassifyPointsParams> = TypedContract::new();
+const DISTANCE_TO_BODY_CONTRACT: TypedContract<DistanceToBodyParams> = TypedContract::new();
 const COLORED_COMPONENTS_CONTRACT: TypedContract<ColoredComponentsParams> = TypedContract::new();
 const SURFACE_TYPES_CONTRACT: TypedContract<SurfaceTypesParams> = TypedContract::new();
 const FACE_KERNEL_INFO_CONTRACT: TypedContract<FaceKernelInfoParams> = TypedContract::new();
@@ -62,9 +63,20 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<ClassifyPointsResult>)
         .params(
             "body: name; points: 1–256 world-space [x,y,z] in mm; face?: face name or point on a face → results in input order: \
-             {class: inside|outside|on}; on also gives face (persistent name) and normal (outward unit vector). Exact trimmed geometry at the body's \
-             modelling tolerance; mesh bodies refused. At shared edges/vertices, face selects the normal, otherwise the first containing face \
-             in model.faces order",
+             {class: inside|outside|on}. Boundary results include face (persistent name) and normal (outward unit vector). Exact trimmed geometry. \
+             In a face interior the gap may reach the sum of the body and face tolerances (0.00002 mm if each is 0.00001 mm). \
+             At a vertex the sum of the body and vertex tolerances applies per axis. At shared edges/vertices, face selects the normal, \
+             otherwise the first containing face in model.faces order. Mesh bodies refused",
+        ),
+    CommandSpec::new("inspect.distance_to_body", "Distance to Body", crate::checked!("inspect.distance_to_body", distance_to_body))
+        .icon("inspect")
+        .noundo().read_only()
+        .contract(&DISTANCE_TO_BODY_CONTRACT)
+        .output(output_schema_for::<DistanceToBodyResult>)
+        .params(
+            "body: name of a closed exact body; points: 1–256 world-space [x,y,z] in mm → results in input order: \
+             {distance_mm (negative inside material, zero on the boundary at modelling tolerance, positive outside), \
+             closest (world-space point on the trimmed surface), face (persistent name from model.faces)}",
         ),
     CommandSpec::new("inspect.face_kernel_info", "Face Kernel Info", crate::checked!("inspect.face_kernel_info", face_kernel_info))
         .icon("inspect")
@@ -109,6 +121,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<DocumentInspectResult>)
         .params(
             "measure?: bool (include body measurements); sketch_counts?: bool (each sketch also gives its plane and its number of points and constraints); \
+             history?: bool (also undo_history and redo_history: the labels of the steps edit.undo and edit.redo would take, next first, with how many commands each takes back; nothing is undone); \
              timeline?: true (default) | \"summary\" (each feature as id, name, type, with error, warning, suppressed and rolled_back only when set) | false (left out); \
              bodies?: true (default) | \"names\" (only the body names, nothing measured) | false (left out); \
              limit?: integer (>=1, at most this many entries in bodies and in timeline; adds bodies_total, bodies_truncated, timeline_total, timeline_truncated, offset and truncated); \
@@ -380,6 +393,20 @@ pub(super) fn measure_region(p: &Value, cmd: &str) -> Result<Option<(solidcraft_
     Ok(Some((bounds, inside)))
 }
 
+/// The feature that failed to build the body `name`, and its error: (feature name, error). The
+/// name may be the body's own or, for a component placed more than once, its name in a placement
+/// (`Box (Part:2)`), which the design gives it as it gives the bodies that are built (#30248).
+pub(super) fn unbuilt_body<'a>(s: &'a Session, name: &str) -> Option<(&'a str, &'a str)> {
+    let definitions = s.model.state();
+    let placements = s.doc.placements();
+    let names = |f: &solidcraft_doc::Feature| {
+        f.body_names.iter().any(|own| {
+            own == name || placements.iter().any(|(c, path, _)| *c == f.component && s.doc.world_body_name(&definitions, own, *c, path) == name)
+        })
+    };
+    s.doc.features.iter().filter(|f| !f.suppressed && names(f)).find_map(|f| Some((f.name.as_str(), s.model.result(f.id)?.error.as_deref()?)))
+}
+
 fn measure(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.measure";
     if let Some(items) = p.get("items") {
@@ -405,21 +432,10 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
     let mut selected: Vec<_> = st.bodies.iter().filter(|b| want.is_empty() || want.contains(&b.name)).collect();
     if !want.is_empty() && selected.len() != want.len() {
         // A body its feature failed to build is named by the feature's error, not as unknown
-        // (a Cable body at a pose its sweep failed at, #30248). The name asked for may be the
-        // body's own or, for a component placed more than once, its name in a placement
-        // (`Box (Part:2)`), which the design gives it as it gives the bodies that are built.
-        let placements = s.doc.placements();
-        let names = |f: &solidcraft_doc::Feature, name: &str| {
-            f.body_names.iter().any(|own| {
-                own == name || placements.iter().any(|(c, path, _)| *c == f.component && s.doc.world_body_name(&definitions, own, *c, path) == name)
-            })
-        };
+        // (a Cable body at a pose its sweep failed at, #30248).
         let missing = want.iter().filter(|name| !selected.iter().any(|b| &b.name == *name));
         let failed = missing.into_iter().find_map(|name| {
-            s.doc.features.iter().filter(|f| !f.suppressed && names(f, name)).find_map(|f| {
-                let error = s.model.result(f.id)?.error.as_ref()?;
-                Some(format!("body `{name}` is not built: feature `{}` failed: {error}", f.name))
-            })
+            unbuilt_body(s, name).map(|(feature, error)| format!("body `{name}` is not built: feature `{feature}` failed: {error}"))
         });
         return Err(bad(cmd, failed.unwrap_or_else(|| "unknown body name".into())));
     }
@@ -506,9 +522,9 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let total = MeasureTotal {
         open_bodies_skipped: bodies.iter().filter(|b| figures(b).is_some_and(|f| !f.closed)).count(),
-        volume_mm3: bodies.iter().filter_map(|b| b.measurement.volume()).sum(),
-        area_mm2: bodies.iter().filter_map(|b| figures(b)).map(|f| f.area_mm2).filter(|a| a.is_finite()).sum(),
-        mass_g: bodies.iter().filter_map(|b| b.mass_g).filter(|m| m.is_finite()).sum(),
+        volume_mm3: bodies.iter().filter_map(|b| b.measurement.volume()).sum::<f64>() + 0.0,
+        area_mm2: bodies.iter().filter_map(|b| figures(b)).map(|f| f.area_mm2).filter(|a| a.is_finite()).sum::<f64>() + 0.0,
+        mass_g: bodies.iter().filter_map(|b| b.mass_g).filter(|m| m.is_finite()).sum::<f64>() + 0.0,
         faces: bodies.iter().filter_map(|b| faces(b).0).sum(),
         edges: bodies.iter().filter_map(|b| faces(b).1).sum(),
         vertices: bodies.iter().filter_map(|b| faces(b).2).sum(),
@@ -789,6 +805,10 @@ pub(crate) struct Followed {
     /// Held weakly: a design something holds weakly is never changed in place (`Arc::make_mut`
     /// moves it), and its address can't go to another design meanwhile.
     doc: Weak<solidcraft_doc::Document>,
+    /// The same design at another address, which the revision names too: the copy a command works
+    /// on after only its id counter was raised (#35773). The design at `doc` keeps the revision
+    /// whether the command keeps the copy or puts it back.
+    alias: Weak<solidcraft_doc::Document>,
     visibility: crate::Visibility,
     pending_moves: BTreeMap<u64, solidcraft_doc::Mat>,
     revision: u64,
@@ -800,16 +820,27 @@ impl Session {
     /// no new one: the design is the one that revision named.
     pub fn design_revision(&mut self) -> u64 {
         let seen = |f: &Followed| {
-            std::ptr::eq(f.doc.as_ptr(), Arc::as_ptr(&self.doc)) && f.visibility == self.visibility && f.pending_moves == self.pending_moves
+            let at = Arc::as_ptr(&self.doc);
+            (std::ptr::eq(f.doc.as_ptr(), at) || std::ptr::eq(f.alias.as_ptr(), at))
+                && f.visibility == self.visibility
+                && f.pending_moves == self.pending_moves
         };
         match self.followed.as_ref().filter(|f| seen(f)) {
             Some(f) => f.revision,
             None => {
                 let revision = solidcraft_doc::ids::next_design_revision();
                 let (doc, visibility, pending_moves) = (Arc::downgrade(&self.doc), self.visibility.clone(), self.pending_moves.clone());
-                self.followed = Some(Followed { doc, visibility, pending_moves, revision });
+                self.followed = Some(Followed { doc, alias: Weak::new(), visibility, pending_moves, revision });
                 revision
             }
+        }
+    }
+
+    /// Give the document held now, the same design as the one at `from` at another address, the
+    /// revision `from` has. Nothing to share when the revision last given names another document.
+    pub(crate) fn share_design_revision(&mut self, from: *const solidcraft_doc::Document) {
+        if let Some(followed) = self.followed.as_mut().filter(|f| std::ptr::eq(f.doc.as_ptr(), from)) {
+            followed.alias = Arc::downgrade(&self.doc);
         }
     }
 }
@@ -880,6 +911,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let offset = read_offset(p.get("offset")).map_err(|e| bad("document.inspect", e))?;
     let paged = limit.is_some() || offset.is_some();
     let req_offset = offset.unwrap_or(0);
+    let history = bool_(p, "history").unwrap_or(false);
     let st = s.model.state();
     let (vals, perr) = s.doc.param_values();
     let params: Vec<DocumentParam> = s
@@ -917,7 +949,8 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
                 let r = s.model.result(f.id);
                 let (error, warning) = (r.and_then(|r| r.error.clone()), r.and_then(|r| r.warning.clone()));
                 let error_code = r.and_then(|r| r.error_code.as_ref()).map(Into::into);
-                let note = r.and_then(solidcraft_doc::FeatureResult::info_note);
+                let note = r.and_then(|r| r.info_note(&s.doc));
+                let notice = r.and_then(|r| r.state.kept_separate(f.id)).map(|k| super::features::kept_separate_notice(f.id, k));
                 if timeline_detail == TimelineDetail::Summary {
                     return TimelineRow::Summary(TimelineSummary {
                         id: f.id,
@@ -927,6 +960,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
                         error_code,
                         warning,
                         note,
+                        notice,
                         suppressed: f.suppressed.then_some(true),
                         rolled_back: (i >= marker).then_some(true),
                     });
@@ -941,6 +975,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
                     error_code,
                     warning,
                     note,
+                    notice,
                     ms: r.map(|r| r.ms),
                 })
             })
@@ -1057,10 +1092,18 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
             selection: serde_json::to_value(&s.selection).unwrap_or_default(),
             undo: s.undo.len(),
             redo: s.redo.len(),
+            undo_history: if history { history_steps(&s.undo, s.history_part()) } else { Vec::new() },
+            redo_history: if history { history_steps(&s.redo, s.history_part()) } else { Vec::new() },
             hidden_origin: s.visibility.hidden_origin.clone(),
             param_warnings: Vec::new(),
         },
     )
+}
+
+/// The labels of the `steps` that `edit.undo` or `edit.redo` takes in `part` (the open drawing,
+/// else the model), the next one first: those it would reach, as it reaches them.
+fn history_steps(steps: &[crate::Snapshot], part: Option<u64>) -> Vec<HistoryStep> {
+    steps.iter().rev().filter(|step| step.part == part).map(|step| HistoryStep { label: step.label.clone(), steps: step.steps }).collect()
 }
 
 fn body_of<'a>(st: &'a solidcraft_doc::ModelState, p: &Value, cmd: &str) -> Result<&'a solidcraft_doc::ModelBody> {
@@ -1141,6 +1184,49 @@ fn classify_points(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, ClassifyPointsResult { body: b.name.clone(), results, param_warnings: Vec::new() })
 }
 
+fn distance_to_body(s: &mut Session, p: &Value) -> Result<Value> {
+    use solidcraft_kernel::{Members, PointClass, point_closest};
+
+    let cmd = "inspect.distance_to_body";
+    let args: DistanceToBodyParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    if args.body.is_empty() || args.body.len() > 512 {
+        return Err(bad(cmd, "`body` must be a name of 1 to 512 bytes"));
+    }
+    let st = s.world_state()?;
+    let b = st.body(&args.body).ok_or_else(|| bad(cmd, format!("no body `{}`", args.body)))?;
+    let body = &b.body;
+    if body.is_mesh() || !encloses_volume(body) || body.face_count() == 0 {
+        return Err(bad(cmd, "signed distance requires a closed exact body with faces"));
+    }
+    let points: Vec<Vec3> = args.points.iter().map(|p| p.0).collect();
+    let classes = body.classify_points(&points)?;
+    if classes.len() != points.len() {
+        return Err(EngineError::Other(format!("{cmd}: point classification gave the wrong number of answers")));
+    }
+    // Measure against the boundary even in material, where distance to the solid itself is zero.
+    let faces: Vec<usize> = (0..body.face_count()).collect();
+    let names = solidcraft_doc::naming::face_names(b);
+    let mut results = Vec::with_capacity(points.len());
+    for (point, class) in points.into_iter().zip(classes) {
+        let hit = point_closest(point, body, Members::Faces(&faces))?
+            .filter(|hit| hit.exact && hit.distance.is_finite() && hit.distance >= 0.0 && hit.to.is_finite())
+            .ok_or_else(|| bad(cmd, "could not measure an exact distance to the body"))?;
+        let face = body
+            .face_at_point(hit.to)?
+            .and_then(|index| names.get(index))
+            .filter(|name| !name.is_empty())
+            .cloned()
+            .ok_or_else(|| bad(cmd, "could not identify a named face at the closest point"))?;
+        let distance_mm = match class {
+            PointClass::Inside => -hit.distance,
+            PointClass::Outside => hit.distance,
+            PointClass::OnBoundary => 0.0,
+        };
+        results.push(BodyDistance { distance_mm, closest: hit.to.into(), face });
+    }
+    reply(cmd, DistanceToBodyResult { body: b.name.clone(), results, param_warnings: Vec::new() })
+}
+
 fn model_faces(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.world_state()?;
     let b = body_of(&st, p, "model.faces")?;
@@ -1219,8 +1305,10 @@ fn surface_fields(kind: FaceSurfaceKind) -> SurfaceFields {
         FaceSurfaceKind::Analytic(FaceSurface::Sphere { center, radius }) => {
             SurfaceFields { sphere: Some(FaceSphere { center: center.into(), radius }), ..only(SurfaceType::Sphere) }
         }
+        // A lemon's ring radius is negative in the kernel (#34092); the reply's is more than 0, its
+        // tube then wider than its ring.
         FaceSurfaceKind::Analytic(FaceSurface::Torus { center, axis, major, minor }) => SurfaceFields {
-            torus: Some(FaceTorus { center: center.into(), axis: Vec3::from(axis).into(), major, minor }),
+            torus: Some(FaceTorus { center: center.into(), axis: Vec3::from(axis).into(), major: major.abs(), minor }),
             ..only(SurfaceType::Torus)
         },
         FaceSurfaceKind::Spline => only(SurfaceType::Spline),
@@ -1282,6 +1370,7 @@ fn commands(s: &mut Session, _p: &Value) -> Result<Value> {
                     label: entry.name,
                     tab: String::new(),
                     panel: String::new(),
+                    ribbon: Vec::new(),
                     icon: "play".into(),
                     shortcut: None,
                     params: "approval, params: declared entry inputs (engine.describe)".into(),
