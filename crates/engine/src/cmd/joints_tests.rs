@@ -692,6 +692,31 @@ fn joint_text_references_refuse_name_and_id_collisions() {
     assert!(s.doc.assembly.joints.is_empty());
 }
 
+/// A joint that Delete Joint or Delete takes away takes the motion study keys on it and its hidden
+/// mark with it. Left behind, `motion.list` showed the key under the joint's number, its angles
+/// read as millimetres, and `motion.play` listed the joint among the values it set.
+#[test]
+fn deleting_a_joint_takes_its_study_keys_and_hidden_mark_with_it() {
+    for (delete, params) in [("joint.delete", json!({"joint": "Hinge"})), ("selection.delete", json!({"joints": ["Hinge"]}))] {
+        let mut s = hinged();
+        let hinge = joint(&s, "Hinge");
+        run(&mut s, "motion.study", json!({"name": "Swing", "steps": 10, "keys": [{"joint": "Hinge", "points": [[0, 0], [10, 90]]}]}));
+        run(&mut s, "browser.visibility", json!({"joints": ["Hinge"], "visible": false}));
+        assert!(s.visibility.hidden_joints.contains(&hinge));
+        run(&mut s, delete, params);
+        let keys = run(&mut s, "motion.list", json!({}))["studies"][0]["keys"].clone();
+        assert_eq!(keys, json!([]), "{delete}: the study still keys the deleted joint");
+        assert!(!s.visibility.hidden_joints.contains(&hinge), "{delete}: the deleted joint is still marked hidden");
+        let played = run(&mut s, "motion.play", json!({"study": "Swing", "step": 5}));
+        assert_eq!(played["values"], json!([]), "{delete}: Play names the deleted joint: {played}");
+        // One undo brings the joint back with its key and its hidden mark.
+        run(&mut s, "edit.undo", json!({}));
+        let keys = run(&mut s, "motion.list", json!({}))["studies"][0]["keys"].clone();
+        assert_eq!(keys[0]["joint_name"], "Hinge", "{delete}: {keys}");
+        assert!(s.visibility.hidden_joints.contains(&hinge), "{delete}: undo keeps the hidden mark");
+    }
+}
+
 /// A hinge leaf (oracle 63's knuckle geometry): a 40 x 30 x 3 plate and an r4 knuckle along X
 /// at y = 33, z = 4.
 fn leaf(s: &mut Session, name: &str) {
@@ -2830,6 +2855,51 @@ fn a_tilt_and_a_links_offset_are_read_back_as_they_were_typed() {
     assert_eq!(r["joints"][0]["links"][0]["offset"], json!(30.0), "{r}");
 }
 
+/// `joint.list` gives a joint's fixed turn beside its value, so a part standing at 30 degrees with
+/// its value at 0 is explained (#32128). The far end of the arm is 20 from the hinge at y 20, z 2.5,
+/// level with it where nothing turns the arm, and turns right-handed about +X.
+#[test]
+fn a_joints_fixed_angle_is_listed_beside_its_value() {
+    let hinge = |turn: Value| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"width": 40, "length": 80, "height": 5, "corner": [0, 0, 0], "name": "B", "body_name": "B"}));
+        run(&mut s, "solid.box", json!({"width": 40, "length": 10, "height": 10, "corner": [80, -10, 0], "name": "A", "body_name": "A"}));
+        run(&mut s, "component.create", json!({"name": "CB", "parent": "root", "grounded": true}));
+        run(&mut s, "component.create", json!({"name": "CA", "parent": "root", "grounded": false}));
+        run(&mut s, "component.move_bodies", json!({"bodies": ["B"], "component": "CB"}));
+        run(&mut s, "component.move_bodies", json!({"bodies": ["A"], "component": "CA"}));
+        let mut p = json!({"type": "revolute", "name": "Hinge",
+            "a": {"occurrence": "CB", "face": [80, 20, 2.5], "x": [0, 1, 0]},
+            "b": {"occurrence": "CA", "face": [80, 10, 5], "x": [0, 1, 0]}});
+        for (k, v) in turn.as_object().unwrap() {
+            p[k.as_str()] = v.clone();
+        }
+        run(&mut s, "joint.create", p);
+        s
+    };
+    // The fixed angle and the value the list gives, and where the arm's far end stands.
+    let check = |s: &mut Session, angle: f64, value: f64, end: Vec3| {
+        let list = run(s, "joint.list", json!({}));
+        assert_eq!(list["joints"][0]["angle"], json!(angle), "{list}");
+        assert_eq!(list["joints"][0]["values"][0]["value"], json!(value), "{list}");
+        let inspected = run(s, "joint.inspect", json!({"joint": "Hinge"}));
+        assert_eq!(inspected["joints"][0]["angle"], list["joints"][0]["angle"], "{inspected}");
+        let at = place(s, "CA", Vec3::new(80.0, 30.0, 5.0));
+        assert!(near(at, end), "angle {angle}, value {value}: {at:?}");
+    };
+    // 20 cos 30 = 20 sin 60 = 17.320508...
+    let at_30 = Vec3::new(80.0, 37.32050807568878, 12.5);
+    let at_60 = Vec3::new(80.0, 30.0, 19.820508075688775);
+    let mut s = hinge(json!({"angle": 30}));
+    check(&mut s, 30.0, 0.0, at_30);
+    // Driving to the value it has moves nothing; a value turns the arm on from the angle.
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 0}));
+    check(&mut s, 30.0, 0.0, at_30);
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 30}));
+    check(&mut s, 30.0, 30.0, at_60);
+    check(&mut hinge(json!({"values": [30], "angle": 0})), 0.0, 30.0, at_30);
+}
+
 /// A link that turns the rocker 100 times as far as its dial: a small turn of the dial is a full
 /// turn of the rocker, which it can't make.
 #[test]
@@ -4866,6 +4936,70 @@ fn new_joints_generate_type_prefixed_names_or_keep_custom_name() {
         }),
     );
     assert_eq!(r3["name"], "CustomRigid");
+}
+
+/// An automatic name says the joint's type, so changing the type changes it to the name a new joint
+/// of that type gets, in one undo; a name somebody typed stays (#36080).
+#[test]
+fn an_automatic_joint_name_follows_the_type_and_a_typed_one_stays() {
+    let mut s = two_cubes();
+    let (a, b) = (occ(&s, "A"), occ(&s, "B"));
+    let sides = json!({"type": "rigid", "a": {"occurrence": a, "face": [5, 5, 10]}, "b": {"occurrence": b, "face": [25, 5, 0]}});
+    let id = run(&mut s, "joint.create", sides)["joint"].clone();
+    let held = |s: &Session| {
+        let j = s.doc.assembly.joints.first().unwrap();
+        (j.kind, j.name.clone())
+    };
+    let was = held(&s);
+    assert_eq!(was, (solidcraft_doc::joints::JointKind::Rigid, "Rigid Joint1".to_string()));
+
+    // The type alone, and the same type again: only a changed type changes the name.
+    let r = run(&mut s, "joint.edit", json!({"joint": id, "type": "cylindrical"}));
+    assert_eq!(r["name"], "Cylindrical Joint1", "{r}");
+    assert_eq!(held(&s), (solidcraft_doc::joints::JointKind::Cylindrical, "Cylindrical Joint1".to_string()));
+    let r = run(&mut s, "joint.edit", json!({"joint": id, "type": "cylindrical", "offset": 1}));
+    assert!(r.get("name").is_none(), "{r}");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(held(&s), was, "one undo brings back the type and the name");
+    let r = run(&mut s, "joint.edit", json!({"joint": id, "type": "slider", "keep_in_place": true, "name": " "}));
+    assert_eq!(r["name"], "Slider Joint1", "{r}");
+    run(&mut s, "edit.undo", json!({}));
+
+    // A name given with the type is taken, also the one the joint has.
+    let r = run(&mut s, "joint.edit", json!({"joint": id, "type": "slider", "name": "Rigid Joint1"}));
+    assert!(r.get("name").is_none(), "{r}");
+    assert_eq!(held(&s), (solidcraft_doc::joints::JointKind::Slider, "Rigid Joint1".to_string()));
+    run(&mut s, "edit.undo", json!({}));
+
+    // Names nobody but the user gives stay; a copy's name is as automatic as the joint's it copies.
+    for (name, after) in [
+        ("Left hinge", "Left hinge"),
+        ("Rigid Joint", "Rigid Joint"),
+        ("Rigid Joint1 left", "Rigid Joint1 left"),
+        ("Rigid Joint1 (left)", "Rigid Joint1 (left)"),
+        ("Slider Joint1", "Slider Joint1"),
+        ("Rigid Joint01", "Rigid Joint01"),
+        ("Rigid Joint1(2)", "Rigid Joint1(2)"),
+        ("Rigid Joint12", "Cylindrical Joint1"),
+        ("Rigid Joint1 (2)", "Cylindrical Joint1"),
+        ("Rigid Joint1 (2)(3)", "Cylindrical Joint1"),
+    ] {
+        s.doc_mut().assembly.joints[0].name = name.to_string();
+        run(&mut s, "joint.edit", json!({"joint": id, "type": "cylindrical"}));
+        assert_eq!(held(&s).1, after, "{name}");
+        run(&mut s, "joint.edit", json!({"joint": id, "type": "rigid", "name": name}));
+    }
+
+    // The next number no joint has.
+    s.doc_mut().assembly.joints[0].name = "Rigid Joint1".to_string();
+    let mut other = s.doc.assembly.joints[0].clone();
+    other.id += 1000;
+    other.name = "Cylindrical Joint1".to_string();
+    other.suppressed = true;
+    s.doc_mut().assembly.joints.push(other);
+    run(&mut s, "joint.edit", json!({"joint": id, "type": "cylindrical"}));
+    assert_eq!(held(&s).1, "Cylindrical Joint2");
 }
 
 /// A pick on a part inside a sub-assembly, given with the sub-assembly's occurrence: Frame (a
@@ -8335,6 +8469,7 @@ fn hinged_to_root(n: u64, joints: u64) -> Session {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
     };
     let mut s = Session::default();
@@ -8438,6 +8573,7 @@ fn a_body_move_holds_the_most_joints_with_one_look_at_the_design() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
     };
     let n = 100_000u64;
@@ -8830,6 +8966,7 @@ fn a_solve_of_the_most_conflicts_names_their_parts_from_one_look() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
     };
     let mut s = Session::default();
@@ -8892,6 +9029,7 @@ fn listing_the_most_joints_looks_their_parts_up_once() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
     };
     let mut s = Session::default();

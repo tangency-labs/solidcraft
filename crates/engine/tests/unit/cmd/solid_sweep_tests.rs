@@ -237,3 +237,23 @@ fn a_solid_sweep_makes_a_new_component_and_keeps_what_it_cut() {
     );
     assert_eq!(s.model.state().bodies.len(), bodies + 1, "the slot's material is kept as a body");
 }
+
+/// A torus along a path of one line keeps what its hole passes over: 3 / 1 along 9, longer than it
+/// is wide, so nothing of the hole is left: `4RrL + πr²L + π(2R²r + πRr² + 4r³/3)`, as its slide
+/// gives (#36423).
+#[test]
+fn a_torus_carried_along_a_line_keeps_its_holes_track() {
+    let mut s = crate::session();
+    run(&mut s, "solid.torus", json!({"major": 3, "minor": 1, "body_name": "Ring"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [9, 0]], "ids": ["a"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.solid_sweep", json!({"tool": "Ring", "motion": "path", "path_sketch": "Path", "path": ["a"], "body_name": "Swept"}));
+    run(&mut s, "solid.solid_sweep", json!({"tool": "Ring", "motion": "slide", "direction": [1, 0, 0], "distance": 9, "body_name": "Slid"}));
+    let pi = std::f64::consts::PI;
+    let expected = 108.0 + 9.0 * pi + pi * (18.0 + 3.0 * pi + 4.0 / 3.0);
+    for name in ["Swept", "Slid"] {
+        let v = volume_of(&s, name);
+        assert!((v - expected).abs() < 1e-6 * expected, "{name}: {v} (closed form {expected})");
+    }
+}
