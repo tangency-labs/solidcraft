@@ -161,8 +161,8 @@ const MAX_SPAN_SAMPLES: usize = 128;
 /// on the front of a cylinder leaves the back whole
 /// ([`solidcore_ops::curve_sweep::span_on_faces`]). An open curve keeps its whole sweep (a cut on
 /// one side of a closed face divides nothing), and so does a curve off the faces. `None` where
-/// that changes no curve, and for any other tool. A loop that divides nothing by itself (round a
-/// ring) cuts nothing with the tool this gives: `tool` as it was is then the one to split with.
+/// that changes no curve, and for any other tool. Where the tool this gives cuts nothing, `tool`
+/// as it was is the one to split with.
 pub fn curves3d_on_faces(body: &Body, faces: &[usize], tool: &SplitTool<'static>) -> Result<Option<SplitTool<'static>>> {
     let SplitTool::Curves3d { wires } = tool else { return Ok(None) };
     let mut wires = wires.clone();

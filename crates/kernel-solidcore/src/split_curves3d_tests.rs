@@ -318,16 +318,19 @@ fn a_curve_that_needs_no_span_keeps_its_whole_sweep() {
     assert!(!spanned(&c, side, off));
 }
 
-/// The circle along the top of a ring (major radius 30, minor 10) goes round it and divides
-/// nothing by itself: cut only where it lies the ring's one face stays whole, so that tool is
-/// refused, and swept through the bottom too it parts the outside from the inside.
+/// The circle along the top of a ring (major radius 30, minor 10) goes round it: cut only where it
+/// lies, the ring's side still divides (at the curve and the face's own seam), and the bottom,
+/// which the whole sweep cuts too, is left whole. The pieces add up to 4π² · 30 · 10.
 #[test]
-fn a_loop_round_a_ring_divides_it_only_swept_through() {
+fn a_loop_round_a_ring_is_cut_along_its_top_only() {
     let b = torus(Vec3::ZERO, 30.0, 10.0).unwrap();
     assert_eq!(b.face_count(), 1);
     let top = vec![PathSeg::Arc { a: Vec3::new(30.0, 0.0, 10.0), center: Vec3::new(0.0, 0.0, 10.0), axis: Vec3::Z, angle: TAU }];
     let through = curves3d_tool(&b, &[0], vec![top], None).unwrap();
-    assert_eq!(split_faces(&b, &[0], &through).unwrap().face_count(), 2);
     let on = curves3d_on_faces(&b, &[0], &through).unwrap().unwrap();
-    assert!(split_faces(&b, &[0], &on).is_err());
+    let (all, one) = (split_faces(&b, &[0], &through).unwrap(), split_faces(&b, &[0], &on).unwrap());
+    assert!(one.face_count() > 1 && one.face_count() < all.face_count(), "{} and {}", one.face_count(), all.face_count());
+    for s in [&all, &one] {
+        assert!(rel(areas(s).iter().sum(), 4.0 * PI * PI * 300.0) < 1e-6, "{:?}", areas(s));
+    }
 }
