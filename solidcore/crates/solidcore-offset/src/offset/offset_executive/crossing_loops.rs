@@ -1742,9 +1742,26 @@ impl OffsetExecutive {
         }
 
         // Until the merge every offset face is a sheet of its own: its edges bound it
-        // alone.
-        for &edgeuse in &edgeuses {
-            if !eu::edge_is_lamina(b, edge_of(b, edgeuse)?)? {
+        // alone. (not in the fork) A seam does too, of a wall that closes round its axis:
+        // both its uses are this face's, and where no loop crosses it each is a stretch of
+        // its own, which the rebuilt face joins at one edge again.
+        for (gg, &edgeuse) in edgeuses.iter().enumerate() {
+            let e = edge_of(b, edgeuse)?;
+            if eu::edge_is_lamina(b, e)? {
+                continue;
+            }
+            let mut uses = 0_usize;
+            for (hh, &other) in edgeuses.iter().enumerate() {
+                if edge_of(b, other)? == e {
+                    uses += 1;
+                    if !at(&cuts, hh)?.is_empty() {
+                        return Err(unresolved(LoopCrossing::SharesEdge));
+                    }
+                }
+            }
+            // (each use of the face is one of two on the edge, the other its mate's)
+            let own = uses == 2 && edge::edgeuses(b, e, None, None)?.len() == 4;
+            if !(own && at(&cuts, gg)?.is_empty()) {
                 return Err(unresolved(LoopCrossing::SharesEdge));
             }
         }
@@ -1780,8 +1797,13 @@ impl OffsetExecutive {
                 let curve = edge_curve(b, e)?;
                 let from_pt = curve.evaluate_point(kernel, lo)?;
                 let to_pt = curve.evaluate_point(kernel, hi)?;
+                // (not in the fork) a rim that runs all round the wall, cut by no crossing,
+                // ends where it starts, on the seam its loop comes and goes by
+                let whole_rim =
+                    edge_cuts.is_empty() && edge::start_vertex(b, e)? == edge::end_vertex(b, e)?;
                 if hi.partial_cmp(&lo) != Some(core::cmp::Ordering::Greater)
-                    || stretch_too_short(from_node, to_node, from_pt.distance(to_pt), tol_3d)
+                    || !whole_rim
+                        && stretch_too_short(from_node, to_node, from_pt.distance(to_pt), tol_3d)
                 {
                     return Err(unresolved(LoopCrossing::ThreeAtOnePoint));
                 }
