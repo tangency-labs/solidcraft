@@ -273,17 +273,10 @@ pub fn simplest_types(mesh: &Mesh, groups: &mut [Group], watch: &Watch) -> usize
     changed
 }
 
-/// How far the middles of the sides of `tris` lie from `s`: the sum of the squares, and the farthest.
-fn between_vertices(tris: &[usize], mesh: &Mesh, s: &Surface) -> (f64, f64) {
-    let (mut squares, mut far) = (0.0, 0.0f64);
-    for &t in tris {
-        for k in 0..3 {
-            let d = s.distance(scale(add(mesh.corner(t, k), mesh.corner(t, (k + 1) % 3)), 0.5)).abs();
-            squares += d * d;
-            far = far.max(d);
-        }
-    }
-    (squares, far)
+/// The triangles between the middles of the sides of `tris`, as a mesh of their own.
+fn middles(tris: &[usize], mesh: &Mesh) -> Option<Mesh> {
+    let middle = |t: usize, k: usize| scale(add(mesh.corner(t, k), mesh.corner(t, (k + 1) % 3)), 0.5);
+    Mesh::new(tris.iter().flat_map(|&t| (0..3).flat_map(move |k| middle(t, k))).collect()).ok()
 }
 
 /// Every group on a sphere whose facets cut across it (the middle of a side further off than the tolerance
@@ -300,13 +293,15 @@ pub fn ruled_bands(mesh: &Mesh, groups: &mut [Group]) -> usize {
         if g.supergroup.is_some() || !matches!(round, Surface::Sphere { .. }) {
             return None;
         }
-        let (squares, far) = between_vertices(&g.tris, mesh, &round);
+        let between = middles(&g.tris, mesh)?;
+        let all: Vec<usize> = (0..between.count).collect();
+        let far = worst_distance(&all, &between, &round, f64::INFINITY);
         if far <= tol {
             return None;
         }
         [Kind::Cylinder, Kind::Cone].into_iter().find_map(|k| {
             let s = fit_region_as(k, &g.tris, mesh)?.surface;
-            (holds(&g.tris, mesh, &s, tol) && 2.0 * between_vertices(&g.tris, mesh, &s).0 < squares).then_some(s)
+            (holds(&g.tris, mesh, &s, tol) && 2.0 * worst_distance(&all, &between, &s, f64::INFINITY) < far).then_some(s)
         })
     });
     let mut changed = 0;
