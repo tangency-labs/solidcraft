@@ -714,7 +714,7 @@ pub fn loop_corners_onto_lines(
     if moves.iter().all(Option::is_none) {
         return segs.to_vec();
     }
-    with_junctions_at(segs, moves, on_line, |q, e| q.dist(e))
+    with_junctions_at(segs, moves, on_line, Vec2Geom::dist)
 }
 
 /// `segs`, a closed loop, with the junction at each segment's end where `moves` has it, until no
@@ -1158,6 +1158,7 @@ mod tests {
     /// the end of a side too short to keep its way.
     #[test]
     fn a_loops_corners_a_hair_off_a_line_go_onto_it() {
+        use crate::vec_geom::Vec2Geom;
         let v = Vec2::new;
         let line = |a, b| Seg2::Line { a, b };
         let axis = [[v(0.0, 0.0), v(10.0, 0.0)]];
@@ -1196,7 +1197,7 @@ mod tests {
         };
         assert_eq!(onto(&curved).first(), Some(&want));
         // An arc keeps its circle.
-        let start = (-0.6_f64 + 1e-6).asin();
+        let start = crate::det::atan2(-0.6 + 1e-6, 0.8);
         let arc = Seg2::Arc {
             center: v(3.0, 0.6),
             radius: 1.0,

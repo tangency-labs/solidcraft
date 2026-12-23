@@ -2260,7 +2260,7 @@ fn a_hole_drilled_on_a_flanges_outer_face_goes_through_its_bend() {
         let quarter = std::f64::consts::FRAC_PI_2;
         let whole = 100.0 * (t * (60.0 - e) + t * (30.0 - e) + quarter / 2.0 * (e * e - bend * bend));
         let plate = if r > e { t * sum(e, r, &wide) } else { 0.0 };
-        whole - 2.0 * r * t * (10.0 - e) - t * (bend + t / 2.0) * sum(0.0, quarter, &|phi| wide(e * (1.0 - phi.cos()))) - plate
+        whole - 2.0 * r * t * (10.0 - e) - t * (bend + t / 2.0) * sum(0.0, quarter, &|phi| wide(e * (1.0 - cad_geom::det::cos(phi)))) - plate
     };
     for bend in [1.5, 6.0] {
         let mut s = Session::default();
