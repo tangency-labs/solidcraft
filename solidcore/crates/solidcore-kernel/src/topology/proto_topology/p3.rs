@@ -3760,17 +3760,6 @@ fn crossing_region<O: ClassObject>(
             worst = Some((along, reach, edge, s));
         }
     }
-    // PROBE38217 (temporary): what fixes each point and how far its region reaches
-    #[allow(clippy::print_stderr)]
-    {
-        eprintln!(
-            "PROBE38217 region at {position:?} tol {tolerance:e} limit {limit:e} curve {} between_edges {between_edges} pc {:?} {:?} along {along:?} reach {:?}",
-            crossing.is_some(),
-            pc1.point_class(),
-            pc2.point_class(),
-            worst.map(|(dir, reach, _, s)| (dir, reach, s)),
-        );
-    }
     let Some((along, reach, edge, s)) = worst else {
         return Ok(DeclaredContact::of_point(position, tolerance));
     };
@@ -3799,6 +3788,14 @@ fn crossing_region<O: ClassObject>(
 /// edge: a ring joined on the rim of a disc of its radius, overlapping it by 0.01, made the
 /// two ends of the 0.01 of seam the bodies share one proto vertex, and refused the join.
 ///
+/// Not upstream (tangency-labs/solidcraft#38217): the same holds for the piece of the run
+/// outside the other B-rep's face (`other_mid` unclassified) that ends on an edge of that face.
+/// It lies along the same edge as the piece inside, and both end at one point, the crossing of
+/// the two edges. A face pair on one plane classifies a copy of the edge's curve, so the
+/// copy is not known for the edge's own ([`on_edge_curve`]). Counted as a crossing of the
+/// edge, it gave the point the capture distance along it, though the piece inside had the
+/// true reach: the corner of a slot's wall 3.6e-4 along that edge was made one with it.
+///
 /// # Errors
 ///
 /// Those of the edge's use walk.
@@ -3818,7 +3815,13 @@ fn runs_along_seam<O: ClassObject>(
     if other_end.point_class() == PointClassType::Vertex {
         return Ok(true);
     }
-    if other_mid.point_class() != PointClassType::Face {
+    // (inside the other face, or outside it up to an edge of it)
+    let beside_face = match other_mid.point_class() {
+        PointClassType::Face => true,
+        PointClassType::Unknown => other_end.point_class() == PointClassType::Edge,
+        _ => false,
+    };
+    if !beside_face {
         return Ok(false);
     }
     let faces = geometry.edge_use_faces(e)?;
@@ -4317,6 +4320,8 @@ mod tests {
         /// The points `brep_point_3d_classify` was asked about: vertex `1000 + i` is at
         /// `points[i]`.
         points: Vec<Point3>,
+        /// The face of each use of any edge.
+        use_faces: Vec<Option<H>>,
     }
 
     impl Pool {
@@ -4340,6 +4345,7 @@ mod tests {
                 deleted: Vec::new(),
                 closed_loop: None,
                 points: Vec::new(),
+                use_faces: Vec::new(),
             }
         }
     }
@@ -4391,7 +4397,7 @@ mod tests {
             Ok(Vec::new())
         }
         fn edge_use_faces(&self, _edge: H) -> Result<Vec<Option<H>>> {
-            Ok(Vec::new())
+            Ok(self.use_faces.clone())
         }
         fn edge_start_vertex(&self, _edge: H) -> Result<Option<H>> {
             Ok(Some(vtx(0)))
@@ -4600,6 +4606,44 @@ mod tests {
         ] {
             assert!((found - limit).abs() < 1e-12, "{found}");
         }
+    }
+
+    /// A sheet's edge run along by its own curve, up to an edge of the other B-rep's face
+    /// (tangency-labs/solidcraft#38217): the piece inside that face and the piece outside it end
+    /// at the same crossing of the two edges, so neither crosses the edge it lies along. A
+    /// piece outside that ends on no edge, one whose middle is on another edge, and one along
+    /// an edge between two faces are left as they were.
+    #[test]
+    fn a_run_along_a_sheet_s_edge_crosses_it_on_neither_side_of_the_other_face_s_edge() {
+        let pc = |class: PointClassType, o: Option<H>| {
+            let mut pc = PointClassification::new(1e-5);
+            pc.set_class_object(class, o);
+            pc
+        };
+        let (sheet, next) = (H(60, ClassObjectKind::Face), H(61, ClassObjectKind::Face));
+        let (own, other) = (
+            pc(PointClassType::Edge, Some(edg(10))),
+            pc(PointClassType::Edge, Some(edg(11))),
+        );
+        let inside = pc(PointClassType::Face, Some(next));
+        let outside = pc(PointClassType::Unknown, None);
+        let mut pool = Pool::new();
+        pool.use_faces = vec![Some(sheet); 2];
+        for (mid, other_end, other_mid, along) in [
+            (&own, &other, &inside, true),
+            (&own, &other, &outside, true),
+            (&own, &inside, &outside, false),
+            (&own, &other, &other, false),
+            (&other, &other, &outside, false),
+        ] {
+            assert_eq!(
+                runs_along_seam(&pool, &own, mid, other_end, other_mid).unwrap(),
+                along,
+                "{mid:?} {other_end:?} {other_mid:?}"
+            );
+        }
+        pool.use_faces = vec![Some(sheet), Some(next)];
+        assert!(!runs_along_seam(&pool, &own, &own, &other, &outside).unwrap());
     }
 
     fn region_pc(o: H) -> PointClassification<H> {
