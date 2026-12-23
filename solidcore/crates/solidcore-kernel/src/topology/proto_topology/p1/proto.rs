@@ -4654,57 +4654,6 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         out
     }
 
-    /// All listed `EdgeDefId`s whose `src_topo(which) == Some(target)`, in exact
-    /// [`Self::all_edge_definitions`] order.
-    ///
-    /// # Errors
-    ///
-    /// Those of [`Self::all_edge_definitions`] on fallback.
-    pub(crate) fn edge_defs_on_src_topo(
-        &mut self,
-        geometry: &impl ClassGeometry<O>,
-        which: i32,
-        target: O,
-    ) -> Result<Vec<EdgeDefId>> {
-        self.sync_edge_def_index(geometry)?;
-        if self.def_index.ed_dirty {
-            return self.all_edge_definitions();
-        }
-        let Ok(Some(entity)) = resolve_opt_entity(geometry, Some(target)) else {
-            return self.all_edge_definitions();
-        };
-        let mut by_pe: BTreeMap<u64, (ProtoEdgeId, Option<Vec<EdgeDefId>>)> = BTreeMap::new();
-        let mut record_match = |ed: EdgeDefId| {
-            let Some(d) = self.edge_def(ed) else {
-                return;
-            };
-            if d.src_topo(which) != Some(target) {
-                return;
-            }
-            let Some(pe) = d.proto_edge else {
-                return;
-            };
-            let Some(pe_ord) = self.def_index.pe_order(pe) else {
-                return;
-            };
-            if let (_, Some(list)) = by_pe
-                .entry(pe_ord)
-                .or_insert_with(|| (pe, Some(Vec::new())))
-            {
-                list.push(ed);
-            }
-        };
-        if let Some(bucket) = self.def_index.ed_side(which).get(&entity) {
-            for &ed in bucket {
-                record_match(ed);
-            }
-        }
-        for &ed in self.def_index.ed_side_unres(which) {
-            record_match(ed);
-        }
-        Ok(self.order_grouped_edge_defs(by_pe))
-    }
-
     /// All listed `EdgeDefId`s that `update_edges` may act on: every definition of a
     /// proto edge ending at `calling_pv`, union every definition with
     /// `src_topo(which) == Some(old_edge)`, in exact [`Self::all_edge_definitions`] order.
@@ -7397,6 +7346,12 @@ mod tests {
         m.add_proto_vertex(pv0);
         m.add_proto_vertex(pv1);
 
+        // no proto edge ends at it: `edge_defs_for_update_edges` then reads the sides' index alone
+        let lone = m
+            .new_proto_vertex(Point3::new(0.0, 10.0, 0.0), 1e-5)
+            .unwrap();
+        m.add_proto_vertex(lone);
+
         let pe0 = m.new_proto_edge(&k, Some(pv0), Some(pv1), ivl).unwrap();
         let pe1 = m.new_proto_edge(&k, Some(pv0), Some(pv1), ivl).unwrap();
         m.add_proto_edge(pe0);
@@ -7432,15 +7387,18 @@ mod tests {
 
         let unsynced = m.clone();
         assert_eq!(
-            m.edge_defs_on_src_topo(&geom, 1, e1).unwrap(),
+            m.edge_defs_for_update_edges(&geom, 1, e1, Some(lone))
+                .unwrap(),
             vec![ed0, ed1]
         );
         assert_eq!(
-            m.edge_defs_on_src_topo(&geom, 2, f1).unwrap(),
+            m.edge_defs_for_update_edges(&geom, 2, f1, Some(lone))
+                .unwrap(),
             vec![ed0, ed1]
         );
         assert_eq!(
-            m.edge_defs_on_src_topo(&geom, 2, f2).unwrap(),
+            m.edge_defs_for_update_edges(&geom, 2, f2, Some(lone))
+                .unwrap(),
             Vec::<EdgeDefId>::new()
         );
         // Cache sync must not affect logical PartialEq.
@@ -7450,8 +7408,16 @@ mod tests {
         m.set_edge_def_src_topo(ed0, 2, PointClassType::Face, f2, &geom)
             .unwrap();
         m.compact_ed_side_bucket(2, f1, &geom);
-        assert_eq!(m.edge_defs_on_src_topo(&geom, 2, f1).unwrap(), vec![ed1]);
-        assert_eq!(m.edge_defs_on_src_topo(&geom, 2, f2).unwrap(), vec![ed0]);
+        assert_eq!(
+            m.edge_defs_for_update_edges(&geom, 2, f1, Some(lone))
+                .unwrap(),
+            vec![ed1]
+        );
+        assert_eq!(
+            m.edge_defs_for_update_edges(&geom, 2, f2, Some(lone))
+                .unwrap(),
+            vec![ed0]
+        );
 
         // VertexDef indexing & src_topo move.
         let mut pc1 = PointClassification::new(1e-5);
@@ -7476,12 +7442,22 @@ mod tests {
         m.edge_def_mut(ed1)
             .unwrap()
             .set_src_topo(1, PointClassType::Edge, e2);
-        assert_eq!(m.edge_defs_on_src_topo(&geom, 1, e1).unwrap(), vec![ed0]);
-        assert_eq!(m.edge_defs_on_src_topo(&geom, 1, e2).unwrap(), vec![ed1]);
+        assert_eq!(
+            m.edge_defs_for_update_edges(&geom, 1, e1, Some(lone))
+                .unwrap(),
+            vec![ed0]
+        );
+        assert_eq!(
+            m.edge_defs_for_update_edges(&geom, 1, e2, Some(lone))
+                .unwrap(),
+            vec![ed1]
+        );
 
         // Deleting a still-listed proto edge preserves dangling-PE InvalidInput error.
         let _ = m.delete_proto_edge_object(pe1);
-        assert!(m.edge_defs_on_src_topo(&geom, 1, e1).is_err());
+        assert!(m
+            .edge_defs_for_update_edges(&geom, 1, e1, Some(lone))
+            .is_err());
     }
 
     #[test]
