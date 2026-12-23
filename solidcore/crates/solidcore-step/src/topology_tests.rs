@@ -11577,87 +11577,188 @@ fn u_ranges(s: &Solid) -> Vec<[f64; 2]> {
         .collect()
 }
 
+/// The face on the middle span of a creased spline (`ctrl`), given the whole spline (`weight` on
+/// its points inside each span, 1 a polynomial net), every edge's tolerance 1e-3, and the use on
+/// its line at u = 1 moved back by `back` to start before the crease, its edge's tolerance
+/// `tolerance`: the number of faces kept to a piece, the record, the moved use's edge and its
+/// pcurve before the move.
+fn moved_back(ctrl: &[[f64; 2]], weight: f64, back: f64, tolerance: f64) -> (usize, Brep, usize, Curve2) {
+    let whole = one_solid(&sheets_on_one_spline(ctrl, false, &[&[0, 1, 2]])).brep.faces[0].surface.clone();
+    let whole = weighted(&whole, weight);
+    let mut b = one_solid(&sheets_on_one_spline(ctrl, false, &[&[1]])).brep;
+    b.faces[0].surface = whole;
+    b.faces[0].domain = [[0.0, 3.0], [0.0, 1.0]];
+    b.edges.iter_mut().for_each(|e| e.tolerance = 1e-3);
+    let Loop::Edges { edges } = &mut b.faces[0].loops[0] else { panic!("vertex loop") };
+    let u = edges.iter_mut().find(|u| matches!(&u.pcurve, Curve2::Spline { points, .. } if points.iter().all(|p| p[0] == 1.0))).unwrap();
+    let Curve2::Spline { points, .. } = &mut u.pcurve else { panic!("{:?}", u.pcurve) };
+    points.iter_mut().for_each(|p| p[0] = 1.0 - back);
+    let (edge, before) = (u.edge as usize, u.pcurve.clone());
+    b.edges[edge].tolerance = tolerance;
+    let kept = crate::assembly::keep_smooth_pieces(&mut b, 0.0).unwrap();
+    (kept, b, edge, before)
+}
+
+/// Spline `s` with `weight` on its points inside each span (not on its knots' rows, every third
+/// from the first, through which the surface passes), as a rational spline; `s` itself at 1.
+fn weighted(s: &BSurface, weight: f64) -> BSurface {
+    let BSurface::Spline { u_knots, v_knots, points } = s else { panic!("{s:?}") };
+    if weight == 1.0 {
+        return s.clone();
+    }
+    let homogeneous = points
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let w = if i % 3 == 0 { 1.0 } else { weight };
+            row.iter().map(|p| [p[0] * w, p[1] * w, p[2] * w, w]).collect()
+        })
+        .collect();
+    BSurface::RationalSpline { u_knots: u_knots.clone(), v_knots: v_knots.clone(), homogeneous }
+}
+
+/// The bound the reader takes on the move of pcurve `before` (on the whole spline `whole`) onto
+/// u = 1 ([`crate::assembly::move_bound`]).
+fn move_onto_one(whole: &BSurface, before: &Curve2) -> f64 {
+    let Curve2::Spline { points, .. } = before else { panic!("{before:?}") };
+    let x = points[0][0];
+    let eval = SurfaceEval::new(whole).unwrap();
+    crate::assembly::move_bound(&eval, [[x, x], [0.0, 1.0]], [[1.0, 1.0], [0.0, 1.0]], [1.0 - x, 0.0]).unwrap()
+}
+
 /// The face on the middle span of a creased spline, given the whole spline and the use on its
-/// line at u = 1 moved back to start `over` times its edge's tolerance (1e-6) before the crease
-/// in 3D by the surface's bound on its derivative along u over the span before the crease (the
-/// span the use's points then lie in), every other edge's tolerance loose
-/// (1e-3): within it (0.75), the face is kept to the span [1, 2], the use's points put on u = 1
-/// and its edge's tolerance raised by exactly the bound on that move, which holds the move of
-/// its curve on the surface; at twice it, the crease is the face's own: the face keeps the whole
-/// spline and the edge its tolerance, the other edges' looser tolerances notwithstanding, and the
-/// check fails the surface's tangent continuity as before.
+/// line at u = 1 moved back to start `over` times the kernel's zone of its edge's tolerance
+/// (half its 1e-6) before the crease in 3D by the surface's speed along u there, every other
+/// edge's tolerance loose (1e-3): within it (0.75), the face is kept to the span [1, 2], the
+/// use's points put on u = 1 and its edge's tolerance raised so that its zone grows by exactly
+/// the bound on that move, which holds the move of its curve on the surface; at twice it, the
+/// crease is the face's own: the face keeps the whole spline and the edge its tolerance, the
+/// other edges' looser tolerances notwithstanding, and the check fails the surface's tangent
+/// continuity as before. The same on the spline with weights 1.5 inside its spans: the kernel's
+/// bound holds with weights.
 #[test]
 fn a_spline_face_is_kept_to_its_piece_only_where_each_edge_past_the_crease_is_within_its_own_tolerance() {
+    use solidcore::curve::from_parameters::zone_tolerance;
     let ctrl = [[-3.0, 0.5], [-2.0, 0.0], [-1.0, 0.5], [0.0, 0.0], [1.0, 0.4], [2.0, 0.4], [3.0, 0.0], [4.0, 0.5], [5.0, 0.0], [6.0, 0.5]];
-    let whole = one_solid(&sheets_on_one_spline(&ctrl, false, &[&[0, 1, 2]])).brep.faces[0].surface.clone();
-    let su = crate::assembly::Speeds::of(&whole).unwrap().over(0, [0.5, 1.0]).unwrap();
-    let eval = SurfaceEval::new(&whole).unwrap();
     let tolerance = 1e-6;
-    for (over, cut) in [(0.75, true), (2.0, false)] {
-        let mut b = one_solid(&sheets_on_one_spline(&ctrl, false, &[&[1]])).brep;
-        b.faces[0].surface = whole.clone();
-        b.faces[0].domain = [[0.0, 3.0], [0.0, 1.0]];
-        b.edges.iter_mut().for_each(|e| e.tolerance = 1e-3);
-        let back = over * tolerance / su;
-        let Loop::Edges { edges } = &mut b.faces[0].loops[0] else { panic!("vertex loop") };
-        let u = edges.iter_mut().find(|u| matches!(&u.pcurve, Curve2::Spline { points, .. } if points.iter().all(|p| p[0] == 1.0))).unwrap();
-        let Curve2::Spline { points, .. } = &mut u.pcurve else { panic!("{:?}", u.pcurve) };
-        points.iter_mut().for_each(|p| p[0] = 1.0 - back);
-        let (edge, before) = (u.edge as usize, u.pcurve.clone());
-        b.edges[edge].tolerance = tolerance;
-        assert_eq!(crate::assembly::keep_smooth_pieces(&mut b, 0.0).unwrap(), usize::from(cut));
-        let BSurface::Spline { u_knots, .. } = &b.faces[0].surface else { panic!("{:?}", b.faces[0].surface) };
-        let raised = b.edges[edge].tolerance;
-        if !cut {
-            assert_eq!([u_knots[0], u_knots[u_knots.len() - 1]], [0.0, 3.0]);
-            assert_eq!(raised, tolerance);
-            let report = solidcore_ops::Body::from_record(&b, false).unwrap().0.check(solidcore_ops::CheckLevel::All).unwrap();
-            assert!(report.text.contains("SmSurface::Test #4"), "{}", report.text);
-            continue;
+    for weight in [1.0, 1.5] {
+        let whole = weighted(&one_solid(&sheets_on_one_spline(&ctrl, false, &[&[0, 1, 2]])).brep.faces[0].surface, weight);
+        let eval = SurfaceEval::new(&whole).unwrap();
+        // the speed along u just before the crease
+        let speed = eval.piece_shift_bound(0, [1.0 - 1e-3, 1.0], [0.0, 1.0], 1.0).unwrap();
+        for (over, cut) in [(0.75, true), (2.0, false)] {
+            let back = over * zone_tolerance(tolerance) / speed;
+            let (kept, b, edge, before) = moved_back(&ctrl, weight, back, tolerance);
+            assert_eq!(kept, usize::from(cut), "{weight} {over}");
+            let (u_knots, raised) = match &b.faces[0].surface {
+                BSurface::Spline { u_knots, .. } | BSurface::RationalSpline { u_knots, .. } => (u_knots, b.edges[edge].tolerance),
+                other => panic!("{other:?}"),
+            };
+            if !cut {
+                assert_eq!([u_knots[0], u_knots[u_knots.len() - 1]], [0.0, 3.0]);
+                assert_eq!(raised, tolerance);
+                if weight == 1.0 {
+                    let report = solidcore_ops::Body::from_record(&b, false).unwrap().0.check(solidcore_ops::CheckLevel::All).unwrap();
+                    assert!(report.text.contains("SmSurface::Test #4"), "{}", report.text);
+                }
+                continue;
+            }
+            assert_eq!([u_knots[0], u_knots[u_knots.len() - 1]], [1.0, 2.0]);
+            let Loop::Edges { edges } = &b.faces[0].loops[0] else { panic!("vertex loop") };
+            for u in edges {
+                let Curve2::Spline { points, .. } = &u.pcurve else { panic!("{:?}", u.pcurve) };
+                assert!(points.iter().all(|p| (1.0..=2.0).contains(&p[0])), "{points:?}");
+            }
+            let move_bound = move_onto_one(&whole, &before);
+            assert!(move_bound <= zone_tolerance(tolerance), "{move_bound}");
+            assert_eq!(zone_tolerance(raised), zone_tolerance(tolerance) + move_bound);
+            let [t0, t1] = before.interval().unwrap();
+            for i in 0..=16 {
+                let [x, y] = solidcore_ops::pcurve::eval(&before, t0 + (t1 - t0) * f64::from(i) / 16.0).unwrap();
+                let moved = eval.point([x, y]).unwrap().dist(eval.point([1.0, y]).unwrap());
+                assert!(moved <= move_bound, "{moved} past {move_bound}");
+            }
+            if weight == 1.0 {
+                solidcore_ops::record_check::agreement(&b).unwrap();
+            }
         }
-        assert_eq!([u_knots[0], u_knots[u_knots.len() - 1]], [1.0, 2.0]);
-        let Loop::Edges { edges } = &b.faces[0].loops[0] else { panic!("vertex loop") };
-        for u in edges {
-            let Curve2::Spline { points, .. } = &u.pcurve else { panic!("{:?}", u.pcurve) };
-            assert!(points.iter().all(|p| (1.0..=2.0).contains(&p[0])), "{points:?}");
-        }
-        let move_bound = (1.0 - (1.0 - back)) * su;
-        assert_eq!(raised, tolerance + move_bound);
-        let [t0, t1] = before.interval().unwrap();
-        for i in 0..=16 {
-            let [x, y] = solidcore_ops::pcurve::eval(&before, t0 + (t1 - t0) * f64::from(i) / 16.0).unwrap();
-            let moved = eval.point([x, y]).unwrap().dist(eval.point([1.0, y]).unwrap());
-            assert!(moved <= move_bound, "{moved} past {move_bound}");
-        }
-        solidcore_ops::record_check::agreement(&b).unwrap();
     }
 }
 
-/// The bound on a spline record's derivatives: a straight cubic net of legs `h` over one span of
-/// length 2 moves at `3 h / 2` along u, and its unit rise over one span of length 1 at 1 along v.
-/// Over one of two spans the bound counts only the legs whose basis functions are not zero on
-/// it: a net of legs `h` then `4 h` over the spans [0, 1] and [1, 2], its middle knot of
-/// multiplicity 3, is bounded by `3 h` on the first and `12 h` on the second, and by `12 h` on
-/// an interval past its knots. A leg over a span of no length has no bound.
+/// The face on the middle span of a creased spline, its use on the line at u = 1 moved back
+/// before the crease by a move well within its edge's tolerance, that tolerance just under the
+/// most a record's edge may have: where the raise its move needs keeps the tolerance at
+/// [`MAX_TOLERANCE`](crate::assembly::MAX_TOLERANCE), the face is kept to its span; where it would
+/// pass it, the face keeps the whole spline and the edge its tolerance.
 #[test]
-fn a_spline_records_derivative_bound_is_its_longest_derivative_control_point_on_the_span() {
-    use crate::assembly::Speeds;
-    let h = 0.25;
-    let net = |u_knots: Vec<f64>, xs: &[f64]| BSurface::Spline {
-        u_knots,
-        v_knots: vec![0.0, 0.0, 1.0, 1.0],
-        points: xs.iter().map(|&x| vec![[x, 0.0, 0.0], [x, 0.0, 1.0]]).collect(),
-    };
-    let near = |s: f64, want: f64| s >= want && s <= want * (1.0 + 1e-14);
-    let straight = Speeds::of(&net(vec![0.0, 0.0, 0.0, 0.0, 2.0, 2.0, 2.0, 2.0], &[0.0, h, 2.0 * h, 3.0 * h])).unwrap();
-    assert!(near(straight.over(0, [0.0, 2.0]).unwrap(), 1.5 * h));
-    assert!(near(straight.over(1, [0.0, 1.0]).unwrap(), 1.0));
-    let xs: Vec<f64> = [0.0, 1.0, 2.0, 3.0, 7.0, 11.0, 15.0].iter().map(|x| x * h).collect();
-    let two = Speeds::of(&net(vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0], &xs)).unwrap();
-    assert!(near(two.over(0, [0.5, 1.0]).unwrap(), 3.0 * h));
-    assert!(near(two.over(0, [1.0, 1.5]).unwrap(), 12.0 * h));
-    assert!(near(two.over(0, [-1e-9, 0.5]).unwrap(), 12.0 * h));
-    assert!(Speeds::of(&net(vec![0.0; 8], &[0.0, h, 2.0 * h, 3.0 * h])).is_none());
+fn a_spline_face_keeps_its_whole_spline_where_the_raise_would_pass_the_largest_tolerance() {
+    use crate::assembly::MAX_TOLERANCE;
+    use solidcore::curve::from_parameters::zone_tolerance;
+    let ctrl = [[-3.0, 0.5], [-2.0, 0.0], [-1.0, 0.5], [0.0, 0.0], [1.0, 0.4], [2.0, 0.4], [3.0, 0.0], [4.0, 0.5], [5.0, 0.0], [6.0, 0.5]];
+    let whole = one_solid(&sheets_on_one_spline(&ctrl, false, &[&[0, 1, 2]])).brep.faces[0].surface.clone();
+    let back = 1e-3;
+    let line = Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[1.0 - back, 0.0], [1.0 - back, 1.0]] };
+    let raise = move_onto_one(&whole, &line) / zone_tolerance(1.0);
+    let at = MAX_TOLERANCE - raise;
+    assert!(at + raise <= MAX_TOLERANCE && raise < 0.1, "{raise}");
+    for (tolerance, cut) in [(at, true), (at + 1e-9, false)] {
+        let (kept, b, edge, _) = moved_back(&ctrl, 1.0, back, tolerance);
+        assert_eq!(kept, usize::from(cut), "{tolerance}");
+        let BSurface::Spline { u_knots, .. } = &b.faces[0].surface else { panic!("{:?}", b.faces[0].surface) };
+        let raised = b.edges[edge].tolerance;
+        if cut {
+            assert_eq!([u_knots[0], u_knots[u_knots.len() - 1]], [1.0, 2.0]);
+            assert_eq!(raised, tolerance + raise);
+            assert!(raised <= MAX_TOLERANCE);
+        } else {
+            assert_eq!([u_knots[0], u_knots[u_knots.len() - 1]], [0.0, 3.0]);
+            assert_eq!(raised, tolerance);
+        }
+    }
+}
+
+/// The face on the middle span of a creased spline, its surface replaced by one of degree 1 in u
+/// through the rows of the spline's knots (u = 0, 1, 2, 3, every one a crease) with a second knot
+/// before the crease at u = 1, at `1 - gap`, its row 0.1 off the face's line. At `gap = 5e-9`,
+/// within the extraction's `PATCH_SNAP_TOL` of 1, the kernel's knot fix-up has spread the two
+/// knots more than `PATCH_SNAP_TOL` apart, about their middle, so the crease the face meets is
+/// the kernel's knot just past 1: the face is kept to the piece from it, which starts on the
+/// face's line to within the bound on its pcurves' move onto it (the zone its edge's tolerance
+/// gains), not 0.1 off it as a piece cut from the other knot and scaled back would. At
+/// `gap = 0.5` it is kept to the span [1, 2], which starts on that line.
+#[test]
+fn a_spline_face_whose_crease_has_a_second_knot_beside_it_is_cut_on_the_kernels_knot() {
+    use solidcore::curve::from_parameters::zone_tolerance;
+    let ctrl = [[-3.0, 0.5], [-2.0, 0.0], [-1.0, 0.5], [0.0, 0.0], [1.0, 0.4], [2.0, 0.4], [3.0, 0.0], [4.0, 0.5], [5.0, 0.0], [6.0, 0.5]];
+    let whole = one_solid(&sheets_on_one_spline(&ctrl, false, &[&[0, 1, 2]])).brep.faces[0].surface.clone();
+    let BSurface::Spline { v_knots, points, .. } = &whole else { panic!("{whole:?}") };
+    // the face's line at u = 1
+    let line = SurfaceEval::new(&whole).unwrap().point([1.0, 0.0]).unwrap();
+    for gap in [5e-9, 0.5] {
+        let off: Vec<[f64; 3]> = points[3].iter().map(|p| [p[0], p[1] - 0.1, p[2]]).collect();
+        let rows = vec![points[0].clone(), off, points[3].clone(), points[6].clone(), points[9].clone()];
+        let u_knots = vec![0.0, 0.0, 1.0 - gap, 1.0, 2.0, 3.0, 3.0];
+        let surface = BSurface::Spline { u_knots, v_knots: v_knots.clone(), points: rows };
+        let creases = crate::kernel::spline_creases(&surface, [[0.0, 3.0], [0.0, 1.0]]).unwrap().unwrap();
+        let [below, at, _] = creases[0].1[..] else { panic!("{creases:?}") };
+        let mut b = one_solid(&sheets_on_one_spline(&ctrl, false, &[&[1]])).brep;
+        b.faces[0].surface = surface;
+        b.faces[0].domain = [[0.0, 3.0], [0.0, 1.0]];
+        let before: Vec<f64> = b.edges.iter().map(|e| e.tolerance).collect();
+        assert_eq!(crate::assembly::keep_smooth_pieces(&mut b, 0.0).unwrap(), 1, "{gap}");
+        let BSurface::Spline { u_knots, .. } = &b.faces[0].surface else { panic!("{:?}", b.faces[0].surface) };
+        assert_eq!([u_knots[0], u_knots[u_knots.len() - 1]], [at, 2.0], "{gap}");
+        let start = SurfaceEval::new(&b.faces[0].surface).unwrap().point([at, 0.0]).unwrap();
+        let gained = b.edges.iter().zip(&before).map(|(e, t)| zone_tolerance(e.tolerance) - zone_tolerance(*t)).fold(0.0, f64::max);
+        if gap < 1e-3 {
+            assert!(at - below > 1e-8 && below < 1.0 && at > 1.0, "{below} {at}");
+            assert!(start.dist(line) <= gained && gained < 1e-6, "{}: {gained}", start.dist(line));
+        } else {
+            assert_eq!(at, 1.0);
+            assert_eq!(gained, 0.0);
+            assert!(start.dist(line) <= 1e-12, "{start:?}");
+        }
+    }
 }
 
 /// A rational pcurve with a weight that is not positive and finite need not lie in its control

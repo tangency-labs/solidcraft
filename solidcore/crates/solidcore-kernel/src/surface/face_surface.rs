@@ -32,6 +32,7 @@ use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::EFF_ZERO;
 use crate::nurbs::b_spline_surface::BSplineSurface;
+use crate::nurbs::srf_tool::p1::PATCH_SNAP_TOL;
 use crate::surface::ball_patch::BallPatch;
 use crate::surface::from_parameters::{from_parameters, square_plane_axis};
 use crate::surface::implicit::{AnalyticSupport, SupportKind};
@@ -182,8 +183,9 @@ pub fn face_surface(
 /// ([`BSplineSurface::copy_sub_patch`], by knot insertion), so the face's pcurves stand as they
 /// are, and its box is cut to the piece. A surface tangent continuous across every knot, one
 /// whose crease runs inside the face, one the loops leave (a closed surface's loops lifted past
-/// its range, which need it closed on itself), one that is not a B-spline, and one whose
-/// continuities the kernel cannot read, are returned as they are.
+/// its range, which need it closed on itself), one whose piece has a second knot within the
+/// extraction's snap of a bound ([`extracted_as_asked`]), one that is not a B-spline, and one
+/// whose continuities the kernel cannot read, are returned as they are.
 ///
 /// A crease at knot `t` is at the face's edge where the box reaches past `t` by no more than
 /// `100 SM_EFF_ZERO (1 + |t|)`: the distance within which [`BSplineSurface::split_at`] takes a
@@ -254,7 +256,9 @@ pub fn spline_on_smooth_piece(
 /// either side across which the surface is below tangent continuity
 /// ([`Surface::calculate_continuities`]), a crease within `100 SM_EFF_ZERO (1 + |t|)` of
 /// `within` counting as beyond it; `None` where there is no such crease beside `within`, one
-/// lies inside it, `within` reaches past the surface's knots, or the continuities cannot be read ([`on_smooth_piece`]).
+/// lies inside it, `within` reaches past the surface's knots, a bound of the piece has a second
+/// knot beside it ([`extracted_as_asked`]), or the knots or continuities cannot be read
+/// ([`on_smooth_piece`]).
 ///
 /// # Errors
 ///
@@ -287,7 +291,40 @@ fn smooth_piece(k: &Kernel, surface: &Surface, within: [[f64; 2]; 2]) -> Result<
         *out = [from, to];
     }
     let [[u0, u1], [v0, v1]] = piece;
-    Ok(cut.then(|| Extent2d::from_bounds(u0, v0, u1, v1)))
+    if !cut || !extracted_as_asked(k, surface, piece)? {
+        return Ok(None);
+    }
+    Ok(Some(Extent2d::from_bounds(u0, v0, u1, v1)))
+}
+
+/// Whether [`BSplineSurface::copy_sub_patch`] keeps `piece` (`[[u0, u1], [v0, v1]]`, on knots of
+/// B-spline `surface`) as it is asked: no knot of the surface but the bound itself lies within
+/// [`PATCH_SNAP_TOL`] of a bound. The extraction (`N_SrfExtractPatch`) moves each bound to the
+/// first knot it finds within that distance and then scales the patch it cut back to the asked
+/// box, so a bound with a second knot beside it would give a piece with other points at the
+/// asked parameters. `false` too where the knots cannot be read.
+///
+/// # Errors
+///
+/// [`SolidError::Unported`] and cancellation from reading the knots.
+fn extracted_as_asked(k: &Kernel, surface: &Surface, piece: [[f64; 2]; 2]) -> Result<bool> {
+    use crate::nurbs::b_spline_surface::SurfParamType;
+    for (dir, bounds) in [SurfParamType::U, SurfParamType::V].into_iter().zip(piece) {
+        let knots = match surface.knots_with_nurb(k, dir, None) {
+            Ok((knots, _)) => knots,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => return Ok(false),
+        };
+        let beside = |b: f64| {
+            knots
+                .iter()
+                .any(|&t| t != b && (t - b).abs() < PATCH_SNAP_TOL)
+        };
+        if bounds.into_iter().any(beside) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Where a B-spline surface is below tangent continuity, in u and in v: each direction's knot
@@ -354,22 +391,26 @@ pub fn spline_creases(
     creases_of(k, &Surface::from(net.copy()))
 }
 
-/// Record spline `label` over `domain` kept to `piece` (`[[u0, u1], [v0, v1]]`, within its knots),
+/// Record spline `label` over `domain` kept to `piece` (`[[u0, u1], [v0, v1]]`, on its knots),
 /// as the record's spline again: the same points and parameters
-/// ([`BSplineSurface::copy_sub_patch`], by knot insertion).
+/// ([`BSplineSurface::copy_sub_patch`], by knot insertion). `None` where the extraction would
+/// not keep the piece as asked, a bound with a second knot beside it ([`extracted_as_asked`]).
 ///
 /// # Errors
 ///
-/// Those of [`from_parameters`] and of the extraction.
+/// Those of [`from_parameters`], of reading the knots and of the extraction.
 pub fn spline_piece(
     k: &Kernel,
     label: &Record,
     domain: [[f64; 2]; 2],
     piece: [[f64; 2]; 2],
-) -> Result<Record> {
+) -> Result<Option<Record>> {
     let (net, _) = spline(k, label, domain)?;
+    if !extracted_as_asked(k, &Surface::from(net.copy()), piece)? {
+        return Ok(None);
+    }
     let [[u0, u1], [v0, v1]] = piece;
-    spline_record(&net.copy_sub_patch(&Extent2d::from_bounds(u0, v0, u1, v1))?)
+    spline_record(&net.copy_sub_patch(&Extent2d::from_bounds(u0, v0, u1, v1))?).map(Some)
 }
 
 /// A plane label's surface ([`from_parameters`]), its record pcurves its trims scaled by its

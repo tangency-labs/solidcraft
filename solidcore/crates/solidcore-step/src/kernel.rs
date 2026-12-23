@@ -272,6 +272,12 @@ impl SurfaceEval {
     pub(crate) fn point(&self, uv: [f64; 2]) -> Option<Vec3> {
         self.0.point(uv).map(c::record_vec3)
     }
+    /// A certified bound on how far the surface moves when a point of the strip `along` × `across`
+    /// moves along `d` by at most `o` within it, on each knot span the strip meets by itself
+    /// ([`k::SurfaceEval::piece_shift_bound`]); refused where it is not decided.
+    pub(crate) fn piece_shift_bound(&self, d: usize, along: [f64; 2], across: [f64; 2], o: f64) -> Result<f64, String> {
+        self.0.piece_shift_bound(d, along, across, o).map_err(|e| e.to_string())
+    }
     pub(crate) fn derivs(&self, u: f64, v: f64) -> Option<(Vec3, Vec3, Vec3)> {
         self.0.derivs(u, v).map(|(p, su, sv)| (c::record_vec3(p), c::record_vec3(su), c::record_vec3(sv)))
     }
@@ -1028,11 +1034,12 @@ pub(crate) fn spline_creases(surface: &Surface, domain: [[f64; 2]; 2]) -> Result
 }
 
 /// A spline record over `domain` kept to `piece` ([`solidcore::surface::face_surface::spline_piece`]):
-/// the same points and parameters. `None` where the kernel cannot make it. Errors as [`on_kernel`].
+/// the same points and parameters. `None` where the kernel cannot make it or would not keep the
+/// piece as asked (a bound with a second knot beside it). Errors as [`on_kernel`].
 pub(crate) fn spline_piece(surface: &Surface, domain: [[f64; 2]; 2], piece: [[f64; 2]; 2]) -> Result<Option<Surface>, String> {
     let Ok(label) = c::surface(surface) else {
         return Ok(None);
     };
-    let made = on_kernel("STEP spline piece", |k| solidcore::surface::face_surface::spline_piece(k, &label, domain, piece).map(Some))?;
+    let made = on_kernel("STEP spline piece", |k| solidcore::surface::face_surface::spline_piece(k, &label, domain, piece))?;
     Ok(made.and_then(|piece| c::record_surface(piece).ok()))
 }

@@ -1439,3 +1439,75 @@ fn a_spline_creased_only_beyond_its_face_is_kept_to_the_piece_between_its_crease
     assert_eq!(check_failures(&k, &straight.surface), vec![]);
     kept(straight, [[1.0, 2.0], [0.0, 1.0]]);
 }
+
+/// `on_smooth_piece` keeps a spline whole where a bound of the piece between its creases has a
+/// second knot within `PATCH_SNAP_TOL` of it. The net is of degree 1 in u over the knots 0, `a`,
+/// 1, 2, its points (0, -1), (0, 0), (1, 0), (1, 1) turning at each inner knot, and the face lies
+/// on [1, 2]. A record's spline never has such knots: the kernel's knot fix-up
+/// (`fixup_knot_vector` at `EFF_ZERO_PARAM`) spreads `a = 1 - 5e-9` and 1 more than
+/// `PATCH_SNAP_TOL` apart. A surface over its NURB as given (borrowed, not fixed up) keeps them;
+/// the extraction moves a bound to the first knot within that distance, so the piece it cuts for
+/// [1, 2] starts at `a` and is scaled back to [1, 2], its first point (0, 0), not the surface's
+/// (1, 0). That surface is kept whole; with `a = 0.5` it is cut on 1 and starts at (1, 0).
+#[test]
+fn a_spline_whose_crease_has_a_second_knot_beside_it_is_kept_whole() {
+    use crate::nurbs::b_spline_surface::SurfParamType;
+    use crate::nurbs::srf_tool::p1::PATCH_SNAP_TOL;
+    let k = k();
+    let label = |a: f64| Record::Spline {
+        u_knots: vec![0.0, 0.0, a, 1.0, 2.0, 2.0],
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: [(0.0, -1.0), (0.0, 0.0), (1.0, 0.0), (1.0, 1.0)]
+            .iter()
+            .map(|&(x, y)| vec![[x, y, 0.0], [x, y, 1.0]])
+            .collect(),
+    };
+    let domain = [[0.0, 2.0], [0.0, 1.0]];
+    let within = [[1.0 - 1e-13, 2.0], [0.0, 1.0]];
+    let u_knots = |f: &FaceSurface| match f.surface.kind() {
+        SurfaceKind::BSpline(net) => net.knots(SurfParamType::U, None).unwrap().0,
+        other => panic!("not a B-spline: {other:?}"),
+    };
+    // the surface over the record's knots as they are, not fixed up
+    let exact = |a: f64| {
+        let made = face_surface(&k, &label(a), None, domain, &[]).unwrap();
+        let SurfaceKind::BSpline(net) = made.surface.kind() else {
+            panic!("not a B-spline")
+        };
+        let fixed = net.knots(SurfParamType::U, None).unwrap().0;
+        let mut nurb = net.gw_nurb().unwrap().clone();
+        nurb.u_knots_mut()
+            .copy_from_slice(&[0.0, 0.0, a, 1.0, 2.0, 2.0]);
+        let surface = Surface::from(BSplineSurface::from_nurb(nurb, true));
+        (fixed, FaceSurface { surface, ..made })
+    };
+    let close = 1.0 - 5e-9;
+    let (fixed, made) = exact(close);
+    assert!(fixed[2] - fixed[1] > PATCH_SNAP_TOL, "{fixed:?}");
+    assert_eq!(u_knots(&made), vec![0.0, close, 1.0, 2.0]);
+    let SurfaceKind::BSpline(net) = made.surface.kind() else {
+        panic!("not a B-spline")
+    };
+    let cut = Surface::from(
+        net.copy_sub_patch(&Extent2d::from_bounds(1.0, 0.0, 2.0, 1.0))
+            .unwrap(),
+    );
+    let start = cut.evaluate_point(&k, Point2::new(1.0, 0.0)).unwrap();
+    assert!(
+        start.distance(Point3::new(1.0, 0.0, 0.0)) > 0.5,
+        "{start:?}"
+    );
+    let before = u_knots(&made);
+    assert_eq!(u_knots(&on_smooth_piece(&k, made, within).unwrap()), before);
+    let (_, far) = exact(0.5);
+    let kept = on_smooth_piece(&k, far, within).unwrap();
+    assert_eq!(u_knots(&kept), vec![1.0, 2.0]);
+    let start = kept
+        .surface
+        .evaluate_point(&k, Point2::new(1.0, 0.0))
+        .unwrap();
+    assert!(
+        start.distance(Point3::new(1.0, 0.0, 0.0)) <= 1e-15,
+        "{start:?}"
+    );
+}

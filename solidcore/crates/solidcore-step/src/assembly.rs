@@ -4303,14 +4303,21 @@ fn control_points(c: &Curve2) -> Vec<[f64; 2]> {
 /// in its own domain, and an offset of the face takes its normal at that edge from the span past
 /// it.
 ///
-/// Where the face's loops reach past a crease, by the rounding of the file's coordinates, the
-/// crease is at the face's edge when every use whose pcurve reaches past it lies within its
-/// edge's tolerance (or the file's, `stated`, if larger) in 3D, bounded by [`piece_at_edges`].
-/// Those pcurves are then put into the piece, and each edge's tolerance is raised by the bound on
-/// its pcurve's move (judged on every face first, raised after). A face with a NURBS form, a
-/// vertex loop or no pcurve keeps its surface. Cancellation, a fuel stop and an unported kernel
-/// path are passed on.
+/// Where the face's loops reach past a crease (by the rounding of the file's coordinates), the
+/// piece is the one on the side they reach least past ([`piece_at_edges`]), and the face's
+/// pcurves are put into it ([`into_box`]). The face keeps the piece when each use's move on the
+/// surface ([`move_bound`]) is within the kernel's zone of its edge's tolerance (or of the
+/// file's, `stated`, if larger): the zone is `zone_tolerance` of a tolerance, half of it. Each
+/// moved edge's tolerance is then raised so that its zone grows by the move, and the face keeps
+/// the piece only if that leaves the tolerance within [`MAX_TOLERANCE`], past which the record's
+/// consumer refuses the edge. A move the kernel gives no bound for keeps the whole surface. The
+/// raises are judged face by face and made at the end, each edge raised by the most any of its
+/// faces needs. A face with a NURBS form, a vertex loop or no pcurve keeps its surface.
+/// Cancellation, a fuel stop and an unported kernel path are passed on.
 pub(crate) fn keep_smooth_pieces(brep: &mut Brep, stated: f64) -> R<usize> {
+    use solidcore::curve::from_parameters::zone_tolerance;
+    // the tolerance whose zone is `m` (`zone_tolerance` is linear)
+    let widen = |m: f64| m / zone_tolerance(1.0);
     let tolerances: Vec<f64> = brep.edges.iter().map(|e| e.tolerance).collect();
     let mut raise = vec![0.0f64; brep.edges.len()];
     let mut kept = 0;
@@ -4332,34 +4339,50 @@ pub(crate) fn keep_smooth_pieces(brep: &mut Brep, stated: f64) -> R<usize> {
         };
         let Some(hull) = pcurve_hull(&pcurves) else { continue };
         let Some(creases) = crate::kernel::spline_creases(&face.surface, face.domain)? else { continue };
-        let speeds = Speeds::of(&face.surface);
-        let uses: Vec<(f64, &Curve2)> = face
-            .loops
-            .iter()
-            .flat_map(|l| match l {
-                Loop::Edges { edges } => edges.as_slice(),
-                Loop::Vertex { .. } => &[],
-            })
-            .map(|u| (tolerances.get(u.edge as usize).copied().unwrap_or(0.0).max(stated), &u.pcurve))
-            .collect();
-        let Some(piece) = piece_at_edges(&creases, hull, speeds.as_ref(), &uses) else { continue };
+        let Some(piece) = piece_at_edges(&creases, hull) else { continue };
         if creases.iter().zip(piece).all(|((range, _), p)| *range == p) {
             continue;
         }
+        let Ok(eval) = SurfaceEval::new(&face.surface) else { continue };
+        let edges_of = |l: &Loop| match l {
+            Loop::Edges { edges } => edges.iter().map(|u| u.edge as usize).collect(),
+            Loop::Vertex { .. } => Vec::new(),
+        };
+        let uses: Vec<usize> = face.loops.iter().flat_map(edges_of).collect();
+        // each pcurve put into the piece, and the raise its edge then needs
+        let mut moved = Vec::new();
+        let mut needs = Vec::new();
+        for (c, e) in pcurves.into_iter().flatten().zip(uses) {
+            let mut c = c;
+            let before = points_box(&c);
+            let shift = into_box(&mut c, piece);
+            if shift != [0.0, 0.0] {
+                let bound = before.zip(points_box(&c)).and_then(|(b, a)| move_bound(&eval, b, a, shift));
+                let fits = |m: f64| tolerances.get(e).is_some_and(|own| m <= zone_tolerance(own.max(stated)));
+                let Some(m) = bound.filter(|m| fits(*m)) else { break };
+                needs.push((e, widen(m)));
+            }
+            moved.push(c);
+        }
+        let all = pcurves_count(&face.loops);
+        let within = |&(e, r): &(usize, f64)| match (tolerances.get(e), raise.get(e)) {
+            (Some(own), Some(had)) => own + had.max(r) <= MAX_TOLERANCE,
+            _ => false,
+        };
+        if moved.len() != all || !needs.iter().all(within) {
+            continue;
+        }
         let Some(surface) = crate::kernel::spline_piece(&face.surface, face.domain, piece)? else { continue };
+        let mut moved = moved.into_iter();
         for l in &mut face.loops {
             let Loop::Edges { edges } = l else { continue };
-            for u in edges {
-                let before = points_box(&u.pcurve);
-                let [du, dv] = into_box(&mut u.pcurve, piece);
-                // the move's path along each parameter lies in the box of the points before and after
-                let (Some([[a0, a1], [b0, b1]]), Some([[c0, c1], [d0, d1]])) = (before, points_box(&u.pcurve)) else { continue };
-                let bound = |d: usize, range: [f64; 2]| speeds.as_ref().and_then(|s| s.over(d, range));
-                if let (Some(su), Some(sv), Some(r)) =
-                    (bound(0, [a0.min(c0), a1.max(c1)]), bound(1, [b0.min(d0), b1.max(d1)]), raise.get_mut(u.edge as usize))
-                {
-                    *r = r.max(du * su + dv * sv);
-                }
+            for (u, c) in edges.iter_mut().zip(moved.by_ref()) {
+                u.pcurve = c;
+            }
+        }
+        for (e, r) in needs {
+            if let Some(x) = raise.get_mut(e) {
+                *x = x.max(r);
             }
         }
         let [[u0, u1], [v0, v1]] = piece;
@@ -4374,131 +4397,78 @@ pub(crate) fn keep_smooth_pieces(brep: &mut Brep, stated: f64) -> R<usize> {
     Ok(kept)
 }
 
+/// The number of edge uses in `loops`.
+fn pcurves_count(loops: &[Loop]) -> usize {
+    loops
+        .iter()
+        .map(|l| match l {
+            Loop::Edges { edges } => edges.len(),
+            Loop::Vertex { .. } => 0,
+        })
+        .sum()
+}
+
 /// The piece `[[u0, u1], [v0, v1]]` of a spline between the creases nearest a face (`creases`,
 /// the knot ranges and creased knots in u and v), whose loops' control points lie in `hull`;
-/// `None` where a crease is inside the face, or where the loops leave the surface's range.
-///
-/// A crease at knot `t` is at the face's edge when the loops reach past `t` by no more than
-/// `100 SM_EFF_ZERO (1 + |t|)` in that parameter (the distance within which
-/// `BSplineSurface::split_at` takes a parameter for the knot), or else, on the side of `t` they
-/// reach least past, when each use's pcurve that reaches past it does so within its tolerance in
-/// 3D: its farthest control point past `t` by `r`, `r` times the bound `speeds` gives on the
-/// surface's derivative along that parameter over the pcurve's points and `t` is no more than
-/// the use's tolerance (each of `uses` is its tolerance and its pcurve). A pcurve is a convex
-/// combination of its control points (weights positive), so putting those points on `t` moves
-/// each of its points by no more than `r` in the parameter, along a path within that range, and
-/// its point on the surface by no more than that bound times `r`. A surface without such a bound
-/// (a rational one, `speeds` `None`) takes only the first rule.
-pub(crate) fn piece_at_edges(
-    creases: &solidcore::surface::face_surface::Creases,
-    hull: [[f64; 2]; 2],
-    speeds: Option<&Speeds>,
-    uses: &[(f64, &Curve2)],
-) -> Option<[[f64; 2]; 2]> {
+/// `None` where the loops leave the surface's range. A crease the loops reach past by no more
+/// than `100 SM_EFF_ZERO (1 + |t|)` in that parameter (the distance within which
+/// `BSplineSurface::split_at` takes a parameter for the knot) is at their edge; so is one they
+/// reach past by more, on the side they reach least past it, for [`keep_smooth_pieces`] to judge
+/// by the move that putting the loops into the piece takes (a crease inside the face takes a
+/// move far past any tolerance, and the face keeps its surface).
+pub(crate) fn piece_at_edges(creases: &solidcore::surface::face_surface::Creases, hull: [[f64; 2]; 2]) -> Option<[[f64; 2]; 2]> {
     let mut piece = [[0.0; 2]; 2];
-    for (d, (([first, last], at), [lo, hi])) in creases.iter().zip(hull).enumerate() {
+    for (([first, last], at), (out, [lo, hi])) in creases.iter().zip(piece.iter_mut().zip(hull)) {
         let snap = |t: f64| 100.0 * solidcore::math::EFF_ZERO * (1.0 + t.abs());
         if lo < first - snap(*first) || hi > last + snap(*last) {
             return None;
         }
         let (mut from, mut to) = (*first, *last);
         for &t in at {
-            if t <= lo + snap(t) {
-                from = from.max(t);
-                continue;
-            }
-            if t >= hi - snap(t) {
-                to = to.min(t);
-                continue;
-            }
-            let low = t - lo <= hi - t;
-            let speeds = speeds?;
-            for (tolerance, c) in uses {
-                let xs: Vec<f64> = control_points(c).iter().filter_map(|p| p.get(d).copied()).collect();
-                let reach = xs.iter().map(|x| if low { t - x } else { x - t }).fold(0.0f64, f64::max);
-                if reach == 0.0 {
-                    continue;
-                }
-                let range = xs.iter().fold([t, t], |[a, b], &x| [a.min(x), b.max(x)]);
-                let s = speeds.over(d, range)?;
-                if !(reach * s <= *tolerance) {
-                    // a crease inside the face is the face's own
-                    return None;
-                }
-            }
+            let low = if t <= lo + snap(t) {
+                true
+            } else if t >= hi - snap(t) {
+                false
+            } else {
+                t - lo <= hi - t
+            };
             if low {
                 from = from.max(t);
             } else {
                 to = to.min(t);
             }
         }
-        *piece.get_mut(d)? = [from, to];
+        *out = [from, to];
     }
     Some(piece)
 }
 
-/// The derivatives' control nets of a polynomial spline record: along u, the points
-/// `p (P[i+1][j] - P[i][j]) / (u[i+p+1] - u[i+1])` of `S_u`, a spline of degree `p - 1` on the
-/// knots `u[1..]` (and the same along v), each kept as its length, the longest over the other
-/// parameter. On an open span of the knots only the points whose basis functions are not zero
-/// there count, so the longest of those bounds the derivative there.
-pub(crate) struct Speeds {
-    /// Per parameter: the knots, the degree and each derivative point's length.
-    nets: [(Vec<f64>, usize, Vec<f64>); 2],
-}
-
-impl Speeds {
-    /// The nets of `surface`; `None` for a rational spline, any other surface, or a net whose
-    /// lengths are not finite.
-    pub(crate) fn of(surface: &BSurface) -> Option<Self> {
-        let BSurface::Spline { u_knots, v_knots, points } = surface else { return None };
-        let (nu, nv) = (points.len(), points.first()?.len());
-        if points.iter().any(|row| row.len() != nv) {
-            return None;
+/// A bound on how far the points of a pcurve move on the surface `eval` when its control points
+/// move from the box `before` (`[[u0, u1], [v0, v1]]`) to the box `after`, by at most `shift`
+/// along u and along v. A pcurve is a convex combination of its control points (weights
+/// positive and kept), so each of its points moves by at most those shifts, from a point in
+/// `before` to one in `after`: along u to its new u at its old v, then along v at its new u (or
+/// v first), each leg within the strip of both boxes' values along it and the one box's values
+/// across it, bounded by the kernel on each knot span it meets
+/// ([`SurfaceEval::piece_shift_bound`]). The lesser of the two orders the kernel bounds; `None`
+/// where it bounds neither.
+pub(crate) fn move_bound(eval: &SurfaceEval, before: [[f64; 2]; 2], after: [[f64; 2]; 2], shift: [f64; 2]) -> Option<f64> {
+    let ([bu, bv], [au, av], [su, sv]) = (before, after, shift);
+    let both = |[a0, a1]: [f64; 2], [c0, c1]: [f64; 2]| [a0.min(c0), a1.max(c1)];
+    let leg = |d: usize, along: [f64; 2], across: [f64; 2], o: f64| -> Option<f64> {
+        if o == 0.0 {
+            return Some(0.0);
         }
-        let along = |a: [f64; 3], b: [f64; 3], p: usize, du: f64| -> Option<f64> {
-            let (x, y, z) = (b[0] - a[0], b[1] - a[1], b[2] - a[2]);
-            let len = (x * x + y * y + z * z).sqrt();
-            if len == 0.0 {
-                return Some(0.0);
-            }
-            // a few roundings in the length and the quotient, covered as `anchoring_bound` covers its own
-            (du > 0.0).then(|| p as f64 * len / du * (1.0 + 16.0 * f64::EPSILON)).filter(|s| s.is_finite())
-        };
-        let net = |knots: &Vec<f64>, n: usize, m: usize, at: &dyn Fn(usize, usize) -> Option<[f64; 3]>| -> Option<(Vec<f64>, usize, Vec<f64>)> {
-            let p = knots.len().checked_sub(n + 1)?;
-            let mut lens = Vec::new();
-            for i in 0..n.saturating_sub(1) {
-                let du = knots.get(i + p + 1)? - knots.get(i + 1)?;
-                let mut most = 0.0f64;
-                for j in 0..m {
-                    most = most.max(along(at(i, j)?, at(i + 1, j)?, p, du)?);
-                }
-                lens.push(most);
-            }
-            Some((knots.clone(), p, lens))
-        };
-        let u = net(u_knots, nu, nv, &|i, j| points.get(i)?.get(j).copied())?;
-        let v = net(v_knots, nv, nu, &|j, i| points.get(i)?.get(j).copied())?;
-        Some(Self { nets: [u, v] })
-    }
-
-    /// A bound on the length of the derivative along parameter `d` (0 for u, 1 for v) over the
-    /// open interval `(a, b)` of `range`: the longest derivative point whose basis function is not
-    /// zero there, the longest of all where the interval leaves the knot range.
-    pub(crate) fn over(&self, d: usize, range: [f64; 2]) -> Option<f64> {
-        let (knots, p, lens) = self.nets.get(d)?;
-        let [a, b] = range;
-        let (first, last) = (*knots.first()?, *knots.last()?);
-        let outside = a < first || b > last;
-        let mut most = 0.0f64;
-        for (i, len) in lens.iter().enumerate() {
-            // `N[i+1, p-1]` is not zero only on `[u[i+1], u[i+p+1])`
-            if outside || (*knots.get(i + 1)? < b && *knots.get(i + p + 1)? > a) {
-                most = most.max(*len);
-            }
-        }
-        Some(most)
+        eval.piece_shift_bound(d, along, across, o).ok()
+    };
+    let (along_u, along_v) = (both(bu, au), both(bv, av));
+    // the sum of two bounds rounded up
+    let sum = |(a, b): (f64, f64)| (a + b) * (1.0 + f64::EPSILON);
+    let u_first = leg(0, along_u, bv, su).zip(leg(1, along_v, au, sv)).map(sum);
+    let v_first = leg(1, along_v, bu, sv).zip(leg(0, along_u, av, su)).map(sum);
+    match (u_first, v_first) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
     }
 }
 
