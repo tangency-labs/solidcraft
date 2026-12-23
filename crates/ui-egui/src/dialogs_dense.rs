@@ -4476,6 +4476,15 @@ mod tests {
             ),
             Some(crate::dialogs::FilletRefusal::Plain(bump.to_string()))
         );
+        // Beside it, a radius too large for the body says the size that fits, as on a plain side.
+        assert_eq!(
+            crate::dialogs::fillet_plain_error(
+                "not supported yet: the fillet is larger than the faces beside its edges allow, at the edge at (8.000, 0.000, 5.000): the round or chamfer \
+                 runs past its faces and keeps none of its edge; it builds at a radius of 3.99 mm",
+                false
+            ),
+            Some(crate::dialogs::FilletRefusal::FitSize { size_mm: 3.99 })
+        );
         assert_eq!(
             crate::dialogs::fillet_plain_error(
                 "not supported yet: the chord fillet is larger than the faces beside its edges allow; the largest chord width that fits is 1.5 mm",
