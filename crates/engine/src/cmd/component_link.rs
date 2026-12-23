@@ -281,6 +281,15 @@ fn file_name_str(path: &str) -> Option<&str> {
     path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().filter(|name| !name.is_empty())
 }
 
+/// The name a link's Mesh Import feature keeps for the design `file` it shows: the file's name
+/// alone, as every other mesh import keeps, so a saved design names no folder of the computer it
+/// was made on. The feature is found by that name ([`is_link_mesh_file`]) and the meshes are read
+/// again through the link's own path; a feature that kept a whole path takes the name at the next
+/// Update Links or relink (#35923).
+fn mesh_file_name(file: &Path) -> String {
+    file.file_name().map_or_else(|| file.display().to_string(), |name| name.to_string_lossy().into_owned())
+}
+
 /// Whether `file` on a `MeshImport` feature belongs to `link` (not a mesh the user inserted from
 /// its own file and moved into the linked component, #31094).
 fn is_link_mesh_file(doc: &Document, file: &str, link: &DesignLink) -> bool {
@@ -2949,6 +2958,14 @@ impl Source {
             Source::Session { name, .. } => name.clone(),
         }
     }
+    /// What the link's Mesh Import feature names: the file's name ([`mesh_file_name`]), or the
+    /// name of a design in memory.
+    fn mesh_file(&self) -> String {
+        match self {
+            Source::File(file) => mesh_file_name(file),
+            Source::Session { name, .. } => name.clone(),
+        }
+    }
     /// The file the design is read from and remembered by (`None`: a design in memory, which no
     /// file holds and no read remembers).
     fn file(&self) -> Option<&Path> {
@@ -3396,6 +3413,8 @@ fn design_images(part: &Session, shown: &str) -> LinkedImages {
                 image.plane = solidcraft_doc::PlaneRef::Custom { plane };
                 image.width = width;
                 image.angle = 0.0;
+                // the fitted width at the image's own aspect: no stretch of its own
+                image.height = None;
                 let height = image.height();
                 image.center = Vec2::new(image.width / 2.0, height / 2.0);
                 if stretched {
@@ -4742,6 +4761,12 @@ fn reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
+/// Parse a numeric `translate` placement (`[x, y, z]` or `{x, y, z}` in mm, finite and under 1e9
+/// in length), shared by `component.insert_design` and `file.insert_step`.
+pub(super) fn translation(v: &Value, cmd: &str) -> Result<cad_values::Vec3> {
+    move3(v).filter(|t| t.is_finite() && t.len() < 1e9).ok_or_else(|| bad(cmd, "`translate` must be [x, y, z] in mm"))
+}
+
 /// Placement transform for `component.insert_design`: accepts `to_matrix` or `matrix` (row-major
 /// 3x4 or 4x4, with length expressions in the translation column), or `translate`, `axis`, `angle`,
 /// and `origin`.
@@ -4782,7 +4807,7 @@ fn placement_transform(s: &Session, p: &Value, cmd: &str) -> Result<(solidcraft_
 
     let translate = match p.get("translate") {
         None => cad_values::Vec3::ZERO,
-        Some(v) => move3(v).filter(|t| t.is_finite() && t.len() < 1e9).ok_or_else(|| bad(cmd, "`translate` must be [x, y, z] in mm"))?,
+        Some(v) => translation(v, cmd)?,
     };
     let axis = super::component::move_vector(p, "axis", cad_values::Vec3::Z, false, cmd)?;
     let angle = match p.get("angle") {
@@ -5117,7 +5142,7 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
         f.body_names = sf.body_names;
         f.link_faces = faces;
     }
-    let mesh_feature = add_link_meshes(s, comp, &name, &source.shown(), meshes)?;
+    let mesh_feature = add_link_meshes(s, comp, &name, &source.mesh_file(), meshes)?;
     if let Some(o) = s.doc_mut().occurrences.iter_mut().find(|o| Some(o.id) == occ) {
         o.transform = transform;
         if let Some(expressed) = expressed {
@@ -5751,7 +5776,7 @@ fn apply_evaluated_link(
     }
     let (took, kept_metadata) = inherit_metadata(ctx.s, comp, &eval.metadata);
     ctx.link_warnings[slot].extend(kept_metadata);
-    let mesh_changed = set_link_meshes(ctx.s, comp, link, &cname, &file.display().to_string(), eval.meshes)?;
+    let mesh_changed = set_link_meshes(ctx.s, comp, link, &cname, &mesh_file_name(file), eval.meshes)?;
     if mesh_changed {
         *ctx.needs_first_refresh = true;
     }
@@ -5979,6 +6004,8 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
         let old = (old_step.clone(), old_records.clone());
         let file = resolve(own.as_deref(), &link.path);
         let before = bodies_to_rebind(s, link.feature);
+        // Before any read: a design found unchanged keeps the meshes it holds and rewrites nothing.
+        name_link_meshes(s, comp, &link, &file);
         if link.importer.is_some() {
             if let Some(error) = importer_file_refusal(s, &file) {
                 if !go_on {
@@ -6823,6 +6850,20 @@ fn add_link_meshes(s: &mut Session, comp: u64, name: &str, file: &str, meshes: V
         f.component = comp;
     }
     Ok(Some(id))
+}
+
+/// Give `link`'s Mesh Import feature in the linked component `comp` the name of the design
+/// `file` alone ([`mesh_file_name`]) when it keeps another, such as the whole path a design saved
+/// before kept. The document is touched only when the name changes (#35923).
+fn name_link_meshes(s: &mut Session, comp: u64, link: &DesignLink, file: &Path) {
+    let name = mesh_file_name(file);
+    let Some((id, _)) = link_mesh_feature(s, comp, link) else {
+        return;
+    };
+    let kept_other = s.doc.feature(id).is_some_and(|f| matches!(&f.kind, FeatureKind::MeshImport { file, .. } if *file != name));
+    if kept_other && let Some(FeatureKind::MeshImport { file: kept, .. }) = s.doc_mut().feature_mut(id).map(|f| &mut f.kind) {
+        *kept = name;
+    }
 }
 
 /// Give the linked component `comp` its design's mesh bodies `meshes`: its Mesh Import feature
@@ -8647,7 +8688,7 @@ fn take_design(
     let cname = s.doc.components.iter().find(|c| c.id == comp).map(|c| c.name.clone()).unwrap_or_default();
     // Update the link's Mesh Import before overwriting `link.feature`'s Import.file (session-only
     // links with empty `link.path` match their Mesh Import against the pre-relink Import.file).
-    set_link_meshes(s, comp, link, &cname, &file.display().to_string(), meshes)?;
+    set_link_meshes(s, comp, link, &cname, &mesh_file_name(file), meshes)?;
     if let Some(f) = s.doc_mut().feature_mut(link.feature) {
         // Both name modes start by preserving surviving bodies' assembly names and overrides; `sync`
         // renames them to the new source's names below.
@@ -11115,6 +11156,63 @@ mod tests {
         save_design(&b_sc, 18.0, None);
         run(&mut assembly, "component.update_links", json!({}));
         assert_eq!(comp_mesh_ids(&assembly, comp), vec![handle]);
+    }
+
+    /// A link's Mesh Import names the design's file alone, as every other mesh import does, not
+    /// the whole path it was read from: a design saved on one computer names no folder of it.
+    /// Relinking and Update Links keep it so, and a feature saved with a whole path takes the name
+    /// at the next Update Links (#35923).
+    #[test]
+    fn a_link_mesh_import_names_the_design_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let parts = dir.path().join("parts");
+        std::fs::create_dir(&parts).unwrap();
+        let (a_sc, a2_sc, chip_stl, assembly_sc) =
+            (parts.join("a.sc"), parts.join("a2.sc"), dir.path().join("Chip.stl"), dir.path().join("assembly.sc"));
+        std::fs::write(&chip_stl, tetra_stl()).unwrap();
+        let save_design = |path: &std::path::Path, length: f64| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": length, "width": 20, "height": 2, "body_name": "Door"}));
+            run(&mut s, "file.insert_mesh", json!({"path": chip_stl}));
+            run(&mut s, "file.save", json!({"path": path}));
+        };
+        let mesh_file = |s: &Session, comp: u64| -> String {
+            let id = mesh_feature_of(&s.doc, comp, &s.doc.links[&comp]).expect("the link keeps its meshes");
+            let FeatureKind::MeshImport { file, .. } = &s.doc.feature(id).unwrap().kind else { panic!() };
+            file.clone()
+        };
+        save_design(&a_sc, 10.0);
+        save_design(&a2_sc, 12.0);
+
+        let mut assembly = Session::default();
+        let comp = run(&mut assembly, "component.insert_design", json!({"path": a_sc}))["component"].as_u64().unwrap();
+        assert_eq!(mesh_file(&assembly, comp), "a.sc");
+        run(&mut assembly, "component.relink", json!({"component": comp, "path": a2_sc}));
+        assert_eq!(mesh_file(&assembly, comp), "a2.sc");
+
+        // As a design saved before kept it: the whole path. Update Links gives it the name.
+        let id = mesh_feature_of(&assembly.doc, comp, &assembly.doc.links[&comp]).unwrap();
+        if let Some(FeatureKind::MeshImport { file, .. }) = assembly.doc_mut().feature_mut(id).map(|f| &mut f.kind) {
+            *file = a2_sc.display().to_string();
+        }
+        save_design(&a2_sc, 14.0);
+        run(&mut assembly, "component.update_links", json!({}));
+        assert_eq!(mesh_file(&assembly, comp), "a2.sc");
+
+        // The design unchanged: Update Links keeps the bodies and meshes it holds, and still the name.
+        if let Some(FeatureKind::MeshImport { file, .. }) = assembly.doc_mut().feature_mut(id).map(|f| &mut f.kind) {
+            *file = a2_sc.display().to_string();
+        }
+        let r = run(&mut assembly, "component.update_links", json!({}));
+        assert_eq!(r["updated"], json!([]), "{r}");
+        assert_eq!(mesh_file(&assembly, comp), "a2.sc");
+
+        // Saved and opened again, it still names the file alone, and the link still finds it.
+        run(&mut assembly, "file.save", json!({"path": assembly_sc}));
+        let mut reopened = Session::default();
+        run(&mut reopened, "doc.open", json!({"path": assembly_sc}));
+        let comp = reopened.doc.links.keys().copied().next().unwrap();
+        assert_eq!(mesh_file(&reopened, comp), "a2.sc");
     }
 
     /// Unnamed session-only `component.insert_design` (`document` without `name`) stores

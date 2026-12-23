@@ -563,9 +563,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     let (out, notes) = kernel::extend_surface_noted(sheet, &edges, &at(kernel::ExtendLimit::Distance(d)))?;
                     // Never silent: an edge whose distance is met at its side's middle only, an
                     // extension that could not be checked for running back through its face.
-                    for said in notes.iter().filter_map(|n| middle_only(n, d).or_else(|| self_crossing_unchecked(n))) {
-                        super::append_warning(warning, said);
-                    }
+                    say_distance_notes(&notes, d, &f.name, warning);
                     (out, notes)
                 }
                 Some(crate::ExtendTo::Bounds) => (kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::Bounds))?, Vec::new()),
@@ -3044,15 +3042,38 @@ fn middle_only(n: &kernel::ExtendNote, d: f64) -> Option<String> {
 
 /// What Surface Extend says about an extension that could not be checked for running back
 /// through the face it extends ([`kernel::ExtendNote::SelfCrossingUnchecked`], #34464): it is
-/// built as asked, and the user is told it was not checked, in their terms: the kernel's reason
-/// (an SMLib check's text) is for the log, not the warning. Nothing for another note.
+/// built as asked, and the user is told it was not checked and what to do. The kernel's reason
+/// (an SMLib check's text) is not the user's: it goes to the log ([`say_distance_notes`],
+/// #35352, #35483). Nothing for another note.
 fn self_crossing_unchecked(n: &kernel::ExtendNote) -> Option<String> {
     match n {
-        kernel::ExtendNote::SelfCrossingUnchecked { why } => {
-            log::debug!("Surface Extend: self-crossing check not made: {why}");
-            Some("the extension could not be checked for running back through the face it extends, so it is built unchecked: look it over".into())
-        }
+        kernel::ExtendNote::SelfCrossingUnchecked { .. } => Some(
+            "the extension was not checked for running back through the face it extends (the check could not be made on this surface): \
+             look it over, and if it does run back through the face, extend it a shorter distance, or in another mode"
+                .to_string(),
+        ),
         _ => None,
+    }
+}
+
+/// Adds to `warning` what the notes of the Surface Extend `feature`, extended a distance `d`,
+/// say: each edge met at its side's middle only ([`middle_only`]), and once, however many faces
+/// it was missed on, that the self-crossing check could not be made ([`self_crossing_unchecked`]).
+/// The kernel's reason for each check not made goes to the log, under the feature's name.
+fn say_distance_notes(notes: &[kernel::ExtendNote], d: f64, feature: &str, warning: &mut Option<String>) {
+    let mut unchecked_said = false;
+    for n in notes {
+        if let kernel::ExtendNote::SelfCrossingUnchecked { why } = n {
+            log::warn!("Surface Extend `{feature}`: the check for running back through the extended face could not be made: {why}");
+        }
+        let said = match middle_only(n, d) {
+            Some(said) => Some(said),
+            None if unchecked_said => None,
+            None => self_crossing_unchecked(n).inspect(|_| unchecked_said = true),
+        };
+        if let Some(said) = said {
+            super::append_warning(warning, said);
+        }
     }
 }
 
@@ -3060,23 +3081,28 @@ fn self_crossing_unchecked(n: &kernel::ExtendNote) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// #34464: an extension the self-crossing check could not be made on is built and said,
-    /// without the kernel's reason, after a warning already said; the other note is not taken for it.
+    /// #34464, #35352: an extension the self-crossing check could not be made on is built and
+    /// said after a warning already said, in a plain sentence with none of the kernel's reason
+    /// (SMLib's check output, here with its `SmTrimmingTools` test name), which goes to the log;
+    /// said once however many faces it was missed on; the other note is not taken for it.
     #[test]
     fn an_extension_not_checked_against_its_own_face_says_so() {
-        let n = kernel::ExtendNote::SelfCrossingUnchecked { why: "a classification found 0 nearest points".into() };
-        assert_eq!(
-            self_crossing_unchecked(&n).as_deref(),
-            Some("the extension could not be checked for running back through the face it extends, so it is built unchecked: look it over")
-        );
+        let why = "SMLib split face: SMLib's check refuses the result: 2 failed tests: SmTrimmingTools::Test #1 UVEdge/UVEdge Gap";
+        let n = kernel::ExtendNote::SelfCrossingUnchecked { why: why.into() };
+        let mut warning = Some("earlier".to_string());
+        say_distance_notes(&[n.clone(), n.clone()], 20.0, "Extend1", &mut warning);
+        let said = warning.unwrap_or_default();
+        assert!(!said.contains("SmTrimmingTools") && !said.contains("SMLib"), "the kernel's reason is shown: {said}");
+        let sentence = "the extension was not checked for running back through the face it extends (the check could not be made on this surface): \
+                        look it over, and if it does run back through the face, extend it a shorter distance, or in another mode";
+        assert_eq!(self_crossing_unchecked(&n).as_deref(), Some(sentence));
+        assert_eq!(said, format!("earlier; {sentence}"));
         assert_eq!(middle_only(&n, 20.0), None);
         let other = kernel::ExtendNote::MiddleOnly { at: Vec3::new(0.0, 0.0, 0.0), uniform_up_to: None, why: String::new() };
         assert_eq!(self_crossing_unchecked(&other), None);
-        let mut warning = Some("earlier".to_string());
-        for said in [n].iter().filter_map(|n| middle_only(n, 20.0).or_else(|| self_crossing_unchecked(n))) {
-            super::super::append_warning(&mut warning, said);
-        }
-        assert!(warning.as_deref().is_some_and(|w| w.starts_with("earlier; the extension could not be checked")), "{warning:?}");
+        let mut alone = None;
+        say_distance_notes(&[other.clone(), n], 20.0, "Extend1", &mut alone);
+        assert_eq!(alone, Some(format!("{}; {sentence}", middle_only(&other, 20.0).unwrap_or_default())));
     }
 
     /// #32916: an edge whose distance is met at its side's middle only is said, with how far

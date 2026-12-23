@@ -860,6 +860,14 @@ fn keep_bodies(s: &mut Session, saved_state: &ModelState, edited: Option<&[(Stri
     }
     s.set_doc(doc);
     s.refresh();
+    let now = s.model.state();
+    for k in &kept {
+        if let (Some(was), Some(body)) = (saved_state.body(&k.body), now.body(&k.body))
+            && let Some(lost) = super::remove_history::lost_looks((&before.doc, was), (&s.doc, body))
+        {
+            warnings.push(format!("{}: {lost}", k.body));
+        }
+    }
     if s.read_only && clean {
         s.saved = s.doc.clone();
         s.forget_dirty_answer();
