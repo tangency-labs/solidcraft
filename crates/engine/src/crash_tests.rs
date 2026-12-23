@@ -1200,6 +1200,7 @@ fn a_lost_graphics_device_met_inside_wgpu_is_not_a_crash() {
     let poll = "Error in Device::poll: Validation Error\n\nCaused by:\n  Parent device is lost\n";
     let releasing = Some("lost device");
     assert!(graphics_device_lost(poll, backend, releasing));
+    assert!(graphics_device_lost(poll, backend, Some("viewport pipelines")), "the startup check survives it");
     assert!(!graphics_device_lost(poll, backend, Some("main")), "a poll the thread doesn't survive");
     assert!(!graphics_device_lost(poll, backend, None));
     let submit = "Error in Queue::submit: Validation Error\n\nCaused by:\n  Parent device is lost\n";
