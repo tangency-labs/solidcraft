@@ -82,7 +82,7 @@ pub(crate) use imp::{
     body_from_record, curve, curve_tolerance, cylinder, edge_curve, extrude, extrude_drafted_with_holes, extrusion_sources, face_section, loft,
     loft_centerline, loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails, loft_sections_to_point, loft_sections_to_point_with_rails,
     loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, nearest_on_chain, path_curve, project_onto_face, rail_curves, railed_skin,
-    revolve, screw, screw_holds_axis, screw_radial, sheet_curves, skin_sections, sphere, sweep, sweep_controlled, torus,
+    revolve, round_wall_points, screw, screw_holds_axis, screw_radial, sheet_curves, skin_sections, sphere, sweep, sweep_controlled, torus,
 };
 #[cfg(feature = "backend-occt")]
 pub(crate) use imp::{
@@ -578,6 +578,44 @@ mod imp {
 
     fn seeds(plane: &Plane, pieces: &[Piece], to: impl Fn(Vec3) -> Vec3) -> Vec<Seed> {
         pieces.iter().enumerate().map(|(piece, x)| Seed { at: to(plane.to_world(x.seg.point_at(0.5))), piece }).collect()
+    }
+
+    /// The most a round wall turns, along the sweep or across its arc, between one of
+    /// [`round_wall_points`] and the next. SMLib builds the wall an arc centred on a straight path
+    /// sweeps as faces of one cylinder, each turning no more than one face may: a wall cut into
+    /// several has faces of at least 49 degrees each way, so every one of them holds a point.
+    const ROUND_WALL_STEP: f64 = std::f64::consts::PI / 4.5;
+
+    /// Points all over the wall each arc of `segs` centred on the path's `start` sweeps while it
+    /// turns by `twist` through `stations` evenly spaced sections, each point with its arc's
+    /// index: no two neighbours further apart than [`ROUND_WALL_STEP`]. `to` carries a point of
+    /// the profile to a station. None for an arc that turns less than half a turn in all, whose
+    /// wall is one face.
+    pub(crate) fn round_wall_points(
+        plane: &Plane,
+        segs: impl Iterator<Item = Seg2>,
+        start: Vec3,
+        twist: f64,
+        stations: usize,
+        to: impl Fn(usize, Vec3) -> Vec3,
+    ) -> Vec<(Vec3, usize)> {
+        let steps = |turn: f64| (turn.abs() / ROUND_WALL_STEP).ceil().max(1.0) as usize;
+        let middle = |i: usize, n: usize| (i as f64 + 0.5) / n as f64;
+        let last = stations.saturating_sub(1);
+        let mut out = Vec::new();
+        for (k, seg) in segs.enumerate() {
+            let Seg2::Arc { center, radius, sweep, .. } = seg else { continue };
+            if plane.to_world(center).dist(start) > 1e-9 * (1.0 + radius.abs()) || twist.abs() + sweep.abs() < std::f64::consts::PI {
+                continue;
+            }
+            // More steps than stations would only name the same points again.
+            let (along, across) = (steps(twist).min(stations.max(1)), steps(sweep));
+            for i in 0..along {
+                let station = ((middle(i, along) * last as f64).round() as usize).min(last);
+                out.extend((0..across).map(|j| (to(station, plane.to_world(seg.point_at(middle(j, across)))), k)));
+            }
+        }
+        out
     }
 
     /// What a face of a swept body is.
@@ -2279,7 +2317,13 @@ mod imp {
         let (Some(first), Some(last)) = (st.first(), st.last()) else { return Err(KernelError::Invalid("sweep path".into())) };
         let s0 = first.at;
         let mid = st.get(st.len() / 2).copied().unwrap_or(*last);
-        let inside = seeds(plane, &pieces, |q| mid.at + mid.apply(q - s0));
+        let mut inside = seeds(plane, &pieces, |q| mid.at + mid.apply(q - s0));
+        let at_station = |i: usize, q: Vec3| {
+            let s = st.get(i).unwrap_or(last);
+            s.at + s.apply(q - s0)
+        };
+        let round = round_wall_points(plane, pieces.iter().map(|x| x.seg), start, ctl.twist, st.len(), at_station);
+        inside.extend(round.into_iter().map(|(at, piece)| Seed { at, piece }));
         let roles = if closed {
             // Round a closed path there are no caps, and the start holds seams only.
             roles(&body, &plane.offset(size * 10.0), None, &[], &inside, false)?
@@ -2540,6 +2584,9 @@ mod imp {
                 let station = ((share * last_station as f64).round() as usize).min(last_station);
                 Seed { at: affine_apply(maps.get(station).unwrap_or(&end_map), q), piece }
             }));
+            let at_station = |i: usize, q: Vec3| affine_apply(maps.get(i).unwrap_or(&end_map), q);
+            let round = round_wall_points(plane, pieces.iter().map(|x| x.seg), start, run_ctl.twist, maps.len(), at_station);
+            inside.extend(round.into_iter().map(|(at, piece)| Seed { at, piece }));
             let mut piece = Brep::sweep_stations(&c, &maps, Ends::Capped).map_err(|e| failed("sweep", e))?;
             let next = match runs.get(ri + 1).and_then(|r| path.get(r.start)) {
                 Some(s) => Some(tangent(Some(s))?.0),

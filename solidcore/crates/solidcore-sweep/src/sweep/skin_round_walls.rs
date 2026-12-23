@@ -14,9 +14,13 @@
 //! intersections, offsets, mass properties) then is. Points on the wall choose only where the
 //! seam goes and which way the cylinder faces; the enclosures decide.
 //!
-//! A wall that turns a whole turn or more about the axis, has no clear side, is not proved
-//! within the bound or clear of its seam, or whose replacement fails is left as it was (the
-//! replacement is rolled back): a skin that builds never fails here.
+//! One cylinder face needs a seam clear of the wall, so a wall that turns a whole turn or more
+//! about the axis cannot be one: it is cut along its iso lines into pieces of at most
+//! [`PIECE_TURN`], each proved and made the cylinder on its own, all of them or none.
+//!
+//! A wall that has no clear side, is not proved within the bound or clear of its seam, or whose
+//! cutting or replacement fails is left as it was (rolled back): a skin that builds never fails
+//! here.
 
 use std::cmp::Ordering;
 use std::f64::consts::{PI, TAU};
@@ -26,27 +30,42 @@ mod bound;
 use crate::blend::fillet_section::certificate::NurbsCurve;
 use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::station::Nurbs;
-use crate::error::{EntityRef, Result};
+use crate::error::{EntityRef, Result, SolidError};
+use crate::geom::extent2d::Extent2d;
+use crate::geom::object::ObjectRef;
+use crate::geom::tol::ZONE_TOL_3D;
 use crate::kernel::Kernel;
 use crate::math::{det, Point2, Point3, Vec3};
+use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::knots::Side;
 use crate::surface::cone::Cone;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
+use crate::topology::brep::p10::merge_curves_on_surface;
 use crate::topology::brep::p2::{replace_surface, ArenaNotifyState, OldSurface};
+use crate::topology::face::p1::calculate_uv_domain_from_uv_trim_curves;
 use crate::topology::topology_traverser::face_edges;
-use crate::topology::{Brep, FaceId};
+use crate::topology::{Brep, EdgeId, FaceId};
 
 /// The share of the B-rep's tolerance a wall (and each of its edges) may stray from its cylinder
 /// and still be that cylinder: a tenth, so the edges, which lie on the B-spline, stay well within
 /// their tolerance of the cylinder.
 pub const ROUND_SHARE: f64 = 0.1;
 
+const OP: &str = "sweep::skin_round_walls::walls_as_cylinders";
+
 /// Samples across each span of the wall's net, each way, to choose the seam and the side.
 const PER_SPAN: usize = 4;
 
 /// The most a wall may turn about its axis and still take one cylinder whose seam lies outside it.
 const MOST_TURN: f64 = TAU - 0.2;
+
+/// The most a piece of a wall cut because it turns past [`MOST_TURN`] turns, both ways together:
+/// three quarters of a turn, so its seam lies an eighth of a turn or more from it.
+const PIECE_TURN: f64 = 1.5 * PI;
+
+/// The most pieces a wall is cut into each way; one that needs more stays as it was.
+const MOST_PIECES: usize = 256;
 
 /// A cylinder by a point on its axis, the axis' unit direction and the radius.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -124,52 +143,196 @@ pub fn arc_round_wall(
     })
 }
 
-/// Each of `walls` of `b` that lies on its cylinder made that cylinder (see the module). Returns
-/// the faces made cylinders.
+/// Each of `walls` of `b` that lies on its cylinder made that cylinder, in pieces where it turns
+/// too far about it for one face (see the module). Returns the faces made cylinders.
 ///
 /// # Errors
 ///
 /// Those of [`Brep::with_rollback`]'s snapshot only.
 pub fn walls_as_cylinders(
-    k: &Kernel,
+    k: &mut Kernel,
     b: &mut Brep,
     walls: &[(FaceId, RoundWall)],
 ) -> Result<Vec<FaceId>> {
     let most = b.tolerance() * ROUND_SHARE;
     let mut made = Vec::new();
     for &(f, wall) in walls {
-        let Some(cylinder) = cylinder_of(k, b, f, &wall, most) else {
-            continue;
+        let cuts = match turn_of(k, b, f, &wall, most) {
+            Some(turn) if turn.fits_one_face() => None,
+            Some(turn) => match turn.cuts() {
+                Some(cuts) => Some(cuts),
+                None => continue,
+            },
+            None => continue,
         };
-        let replaced = b.with_rollback(
+        let faces = b.with_rollback(
             |b| {
-                let mut state = ArenaNotifyState::new(b);
-                let mut env = state.env(None);
-                let face_ref = (env.key_of)(EntityRef::Face(f));
-                replace_surface(
-                    k,
-                    b,
-                    &mut env,
-                    f,
-                    cylinder,
-                    face_ref,
-                    OldSurface::Delete,
-                    true,
-                )
+                let pieces = match &cuts {
+                    None => vec![f],
+                    Some(cuts) => cut_wall(k, b, f, cuts)?,
+                };
+                for &piece in &pieces {
+                    let cylinder = cylinder_of(k, b, piece, &wall, most)
+                        .ok_or(SolidError::invalid_input(OP, "a piece off its cylinder"))?;
+                    replace_wall(k, b, piece, cylinder)?;
+                }
+                Ok(pieces)
             },
             Result::is_ok,
         );
-        if replaced.is_ok() {
-            made.push(f);
+        if let Ok(faces) = faces {
+            made.extend(faces);
         }
     }
     Ok(made)
 }
 
+/// Face `f` of `b` given the surface `cylinder`, its old surface deleted and its UV trims made
+/// from its edges.
+fn replace_wall(k: &Kernel, b: &mut Brep, f: FaceId, cylinder: Surface) -> Result<()> {
+    let mut state = ArenaNotifyState::new(b);
+    let mut env = state.env(None);
+    let face_ref = (env.key_of)(EntityRef::Face(f));
+    replace_surface(
+        k,
+        b,
+        &mut env,
+        f,
+        cylinder,
+        face_ref,
+        OldSurface::Delete,
+        true,
+    )
+    .map(|_| ())
+}
+
+/// Face `f` cut along the iso lines of its surface at `cuts` (its u and its v parameters), each
+/// piece's surface trimmed to its own cell between them.
+fn cut_wall(k: &mut Kernel, b: &mut Brep, f: FaceId, cuts: &[Vec<f64>; 2]) -> Result<Vec<FaceId>> {
+    let no_surface = || SolidError::invalid_input(OP, "a wall without a surface");
+    let [us, vs] = cuts;
+    let surface = b.face(f)?.surface.as_ref().ok_or_else(no_surface)?;
+    let mut lines = Vec::new();
+    for (way, at) in us
+        .iter()
+        .map(|&u| (SurfParamType::U, u))
+        .chain(vs.iter().map(|&v| (SurfParamType::V, v)))
+    {
+        lines.push(
+            surface
+                .create_iso_parametric_curve(k, way, at, 0.0, None, false)?
+                .curve,
+        );
+    }
+    let mut state = ArenaNotifyState::new(b);
+    let mut env = state.env(None);
+    let key_of = env.key_of;
+    let curve_ref = |e: EdgeId, kind: i64| ObjectRef {
+        key: key_of(EntityRef::Edge(e)).key,
+        type_code: kind,
+    };
+    let (mut pieces, _) = merge_curves_on_surface(
+        k,
+        b,
+        &mut env,
+        &curve_ref,
+        f,
+        ZONE_TOL_3D,
+        &lines,
+        None,
+        true,
+    )?;
+    if !pieces.contains(&f) {
+        pieces.push(f);
+    }
+    if pieces.len() != (us.len() + 1) * (vs.len() + 1) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a wall not cut into its pieces",
+        ));
+    }
+    for &piece in &pieces {
+        let middle = calculate_uv_domain_from_uv_trim_curves(k, b, piece, true, false, false)?
+            .domain
+            .mid();
+        let surface = b.face_mut(piece)?.surface.as_mut().ok_or_else(no_surface)?;
+        let whole = surface.natural_uv_domain_with_nurb(k)?;
+        let (u0, u1) = cell(us, middle.x, whole.min().x, whole.max().x);
+        let (v0, v1) = cell(vs, middle.y, whole.min().y, whole.max().y);
+        surface.trim_with_domain(k, &mut Extent2d::from_bounds(u0, v0, u1, v1))?;
+    }
+    Ok(pieces)
+}
+
+/// The part of `lo..hi` between the neighbouring `cuts` that `at` lies in.
+fn cell(cuts: &[f64], at: f64, lo: f64, hi: f64) -> (f64, f64) {
+    cuts.iter().fold((lo, hi), |(lo, hi), &c| {
+        if c < at {
+            (lo.max(c), hi)
+        } else {
+            (lo, hi.min(c))
+        }
+    })
+}
+
+/// A wall's turn about its axis, as its samples show it.
+struct Turn {
+    /// The direction from the axis to the wall's first sample, that angles are from.
+    x0: Vec3,
+    /// The least and the most angle on the wall, unwrapped.
+    lo: f64,
+    hi: f64,
+    /// The turn so far (angles gone through either way) at each sample along the first column
+    /// (u) and the first row (v), evenly spaced in the surface's domain.
+    along: [Vec<f64>; 2],
+    domain: Extent2d,
+    /// The radius out at the wall's middle sample.
+    out: Vec3,
+    /// The wall's normal at the middle of its domain.
+    normal: Vec3,
+}
+
+impl Turn {
+    /// Whether one cylinder face can carry the wall, its seam outside it.
+    fn fits_one_face(&self) -> bool {
+        self.hi - self.lo < MOST_TURN
+    }
+
+    /// The u and the v parameters that cut the wall into the fewest pieces of at most
+    /// [`PIECE_TURN`], each way in equal turns. `None` for a wall that needs more than [`MOST_PIECES`] either way.
+    fn cuts(&self) -> Option<[Vec<f64>; 2]> {
+        let total = |way: &[f64]| way.last().copied().unwrap_or(0.0);
+        let [u, v] = &self.along;
+        let (nu, nv) = (1..=MOST_PIECES)
+            .filter_map(|nu| {
+                let left = PIECE_TURN - total(u) / nu as f64;
+                let nv = (total(v) / left).ceil().max(1.0);
+                (left > 0.0 && nv <= MOST_PIECES as f64).then_some((nu, nv as usize))
+            })
+            .min_by_key(|(nu, nv)| nu * nv)?;
+        // the parameter's share of the domain where the turn first reaches each equal part
+        let shares = |way: &[f64], n: usize| -> Vec<f64> {
+            let last = way.len().saturating_sub(1).max(1) as f64;
+            (1..n)
+                .filter_map(|i| {
+                    let want = total(way) * i as f64 / n as f64;
+                    way.iter().position(|&t| t >= want)
+                })
+                .map(|at| at as f64 / last)
+                .collect()
+        };
+        let at = |s: f64| self.domain.evaluate(s, s);
+        Some([
+            shares(u, nu).into_iter().map(|s| at(s).x).collect(),
+            shares(v, nv).into_iter().map(|s| at(s).y).collect(),
+        ])
+    }
+}
+
 /// The points sampled on face `f` across its B-spline wall, `PER_SPAN` each way per span of its
-/// net, in rows, and its normal at the middle of its domain: for the choices of the seam and the
-/// side. `None` for a face that is not a B-spline wall or whose evaluation fails.
-fn samples(k: &Kernel, b: &Brep, f: FaceId) -> Option<(Vec<Vec<Point3>>, Vec3)> {
+/// net, in rows, its normal at the middle of its domain, and that domain: for the choices of the
+/// cuts, the seam and the side. `None` for a face that is not a B-spline wall or whose evaluation fails.
+fn samples(k: &Kernel, b: &Brep, f: FaceId) -> Option<(Vec<Vec<Point3>>, Vec3, Extent2d)> {
     let surface = b.face(f).ok()?.surface.as_ref()?;
     let SurfaceKind::BSpline(spline) = surface.kind() else {
         return None;
@@ -191,7 +354,7 @@ fn samples(k: &Kernel, b: &Brep, f: FaceId) -> Option<(Vec<Vec<Point3>>, Vec3)> 
     let normal = surface
         .evaluate_normal(k, middle, Side::Left, Side::Left)
         .ok()?;
-    Some((rows, normal))
+    Some((rows, normal, domain))
 }
 
 /// The heights along `wall`'s axis that face `f` and its edges span, once they are proved
@@ -236,15 +399,13 @@ fn certified(
     h.is_finite().then_some((h.lo, h.hi))
 }
 
-/// The bounded cylinder face `f` lies on, proved within `most` of `wall` ([`certified`]): its
-/// seam half a turn from the middle of the wall's turn (as its samples show it, and proved clear
-/// of the wall), its height the wall's enclosed with a margin, its natural normal the way the
-/// B-spline's points at the middle of its domain. `None` otherwise.
-fn cylinder_of(k: &Kernel, b: &Brep, f: FaceId, wall: &RoundWall, most: f64) -> Option<Surface> {
+/// How face `f` turns about `wall`'s axis, by its samples ([`samples`]). `None` for a face that is
+/// not a B-spline wall, or that starts on the axis.
+fn turn_of(k: &Kernel, b: &Brep, f: FaceId, wall: &RoundWall, most: f64) -> Option<Turn> {
     if !(wall.radius.is_finite() && wall.radius > 0.0 && most.is_finite() && most > 0.0) {
         return None;
     }
-    let (rows, normal) = samples(k, b, f)?;
+    let (rows, normal, domain) = samples(k, b, f)?;
     let first = *rows.first()?.first()?;
     let w = first - wall.origin;
     let r0 = w - wall.axis * w.dot(wall.axis);
@@ -253,37 +414,62 @@ fn cylinder_of(k: &Kernel, b: &Brep, f: FaceId, wall: &RoundWall, most: f64) -> 
     }
     let x0 = r0 * (1.0 / r0.length());
     // The wall's turn about the axis from its first sample, unwrapped from sample to sample along
-    // the rows and down their first column: where the seam goes.
+    // the rows and down their first column.
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-    let mut row_start = 0.0;
-    let mut last_first: Option<f64> = None;
+    let (mut firsts, mut first_row) = (Vec::new(), Vec::new());
     for row in &rows {
-        let mut prev: Option<f64> = None;
+        let mut prev: Option<f64> = firsts.last().copied();
         for (j, &p) in row.iter().enumerate() {
             let (_, a, _) = wall.place(p, x0);
-            let unwrapped = match (j, prev, last_first) {
-                (0, _, None) => a,
-                (0, _, Some(l)) => l + wrap(a - l),
-                (_, Some(q), _) => q + wrap(a - q),
-                _ => a,
-            };
+            let unwrapped = prev.map_or(a, |q| q + wrap(a - q));
             if j == 0 {
-                row_start = unwrapped;
+                firsts.push(unwrapped);
+            }
+            if firsts.len() == 1 {
+                first_row.push(unwrapped);
             }
             prev = Some(unwrapped);
             (lo, hi) = (lo.min(unwrapped), hi.max(unwrapped));
         }
-        last_first = Some(row_start);
     }
-    let below = |a: f64, b: f64| a.partial_cmp(&b) == Some(Ordering::Less);
-    if !below(hi - lo, MOST_TURN) {
-        return None;
-    }
-    // Which side: the B-spline's normal along the radius out (the cylinder's natural normal) or in.
+    let so_far = |angles: &[f64]| -> Vec<f64> {
+        let mut turn = 0.0;
+        let mut before = angles.first().copied().unwrap_or(0.0);
+        angles
+            .iter()
+            .map(|&a| {
+                turn += (a - before).abs();
+                before = a;
+                turn
+            })
+            .collect()
+    };
     let mid = rows.get(rows.len() / 2)?.get(rows.first()?.len() / 2)?;
     let mw = *mid - wall.origin;
-    let out = mw - wall.axis * mw.dot(wall.axis);
-    let side = normal.dot(out * (1.0 / out.length()));
+    (lo.is_finite() && hi.is_finite()).then(|| Turn {
+        x0,
+        lo,
+        hi,
+        along: [so_far(&firsts), so_far(&first_row)],
+        domain,
+        out: mw - wall.axis * mw.dot(wall.axis),
+        normal,
+    })
+}
+
+/// The bounded cylinder face `f` lies on, proved within `most` of `wall` ([`certified`]): its
+/// seam half a turn from the middle of the wall's turn (as its samples show it, and proved clear
+/// of the wall), its height the wall's enclosed with a margin, its natural normal the way the
+/// B-spline's points at the middle of its domain. `None` otherwise.
+fn cylinder_of(k: &Kernel, b: &Brep, f: FaceId, wall: &RoundWall, most: f64) -> Option<Surface> {
+    let turn = turn_of(k, b, f, wall, most)?;
+    if !turn.fits_one_face() {
+        return None;
+    }
+    let (x0, lo, hi) = (turn.x0, turn.lo, turn.hi);
+    let below = |a: f64, b: f64| a.partial_cmp(&b) == Some(Ordering::Less);
+    // Which side: the B-spline's normal along the radius out (the cylinder's natural normal) or in.
+    let side = turn.normal.dot(turn.out * (1.0 / turn.out.length()));
     if side.abs() < 0.5 {
         return None;
     }
@@ -355,23 +541,25 @@ mod tests {
             let (sin, cos) = det::sin_cos((a + turn).to_radians());
             Point3::new(8.0 * cos, 8.0 * sin, z)
         };
+        // (an arc's angles lie within a turn of 0)
+        let start = (turn - 60.0).rem_euclid(360.0) - 360.0;
         vec![
             Curve::from(
-                create_arc(Point3::new(0.0, 0.0, z), 8.0, -60.0 + turn, 240.0 + turn).expect("arc"),
+                create_arc(Point3::new(0.0, 0.0, z), 8.0, start, start + 300.0).expect("arc"),
             ),
             Curve::from(create_line_segment(at(240.0), at(-60.0)).expect("chord")),
         ]
     }
 
-    /// The D's skin up 20 turning 45 degrees, a station a degree, with its arc's wall handed to
-    /// `walls_as_cylinders` on a cylinder of `radius` about Z: the faces made cylinders, the side
-    /// walls on cylinders, its volume after the B-rep check passes.
-    fn twisted_d(radius: f64) -> (usize, usize, f64) {
+    /// The D's skin up 20 turning `turn` degrees, a station a degree, with its arc's wall handed to
+    /// `walls_as_cylinders` on a cylinder of `radius` about Z: the faces made cylinders, the
+    /// faces on cylinders, its volume after the B-rep check passes.
+    fn twisted_d(radius: f64, turn: u32) -> (usize, usize, f64) {
         let mut k = Kernel::default();
-        let n: u32 = 46;
+        let n: u32 = turn + 1;
         let sections: Vec<Vec<Curve>> = (0..n)
             .map(|i| f64::from(i) / f64::from(n - 1))
-            .map(|t| d_section(20.0 * t, 45.0 * t))
+            .map(|t| d_section(20.0 * t, f64::from(turn) * t))
             .collect();
         let counts: Vec<usize> = sections.iter().map(Vec::len).collect();
         let refs: Vec<Option<&Curve>> = sections.iter().flatten().map(Some).collect();
@@ -393,18 +581,13 @@ mod tests {
             .collect();
         assert_eq!(walls.len(), 1, "one wall on the arc");
         let mut brep = skin.brep;
-        let made = walls_as_cylinders(&k, &mut brep, &walls).expect("replace");
-        let on_cylinders = skin
-            .side_faces
+        let made = walls_as_cylinders(&mut k, &mut brep, &walls).expect("replace");
+        let on_cylinders = brep
+            .faces()
             .iter()
-            .filter(|&&f| {
+            .filter(|(_, face)| {
                 matches!(
-                    brep.face(f)
-                        .expect("face")
-                        .surface
-                        .as_ref()
-                        .expect("surface")
-                        .kind(),
+                    face.surface.as_ref().expect("surface").kind(),
                     SurfaceKind::Cone(_)
                 )
             })
@@ -429,18 +612,39 @@ mod tests {
     fn a_twisted_arc_about_the_axis_has_a_cylinder_wall() {
         let (a0, a1) = ((-60f64).to_radians(), 240f64.to_radians());
         let area = 32.0 * (a1 - a0) + 32.0 * det::sin(std::f64::consts::TAU - (a1 - a0));
-        let (made, on_cylinders, volume) = twisted_d(8.0);
+        let (made, on_cylinders, volume) = twisted_d(8.0, 45);
         assert_eq!((made, on_cylinders), (1, 1));
         assert!(
             ((volume - 20.0 * area) / (20.0 * area)).abs() < 1e-7,
             "{volume} vs {}",
             20.0 * area
         );
-        let (made, on_cylinders, _) = twisted_d(8.5);
+        let (made, on_cylinders, _) = twisted_d(8.5, 45);
         assert_eq!(
             (made, on_cylinders),
             (0, 0),
             "a cylinder the wall is off stays unused"
         );
+    }
+
+    /// The D's arc spans 300 degrees, so turned 60 degrees or more its wall goes a whole turn
+    /// about the axis and no one cylinder face has room for its seam: it is cut into pieces, each
+    /// the cylinder, the caps still 20 apart and the volume still the section's area times 20.
+    /// Off the cylinder no piece is made and nothing stays cut.
+    #[test]
+    fn a_wall_that_turns_past_a_whole_turn_is_cut_into_cylinder_faces() {
+        let (a0, a1) = ((-60f64).to_radians(), 240f64.to_radians());
+        let area = 32.0 * (a1 - a0) + 32.0 * det::sin(std::f64::consts::TAU - (a1 - a0));
+        for (turn, pieces) in [(90, 2), (330, 6), (400, 8)] {
+            let (made, on_cylinders, volume) = twisted_d(8.0, turn);
+            assert_eq!((made, on_cylinders), (pieces, pieces), "{turn} degrees");
+            assert!(
+                ((volume - 20.0 * area) / (20.0 * area)).abs() < 1e-7,
+                "{turn} degrees: {volume} vs {}",
+                20.0 * area
+            );
+        }
+        let (made, on_cylinders, _) = twisted_d(8.5, 400);
+        assert_eq!((made, on_cylinders), (0, 0), "a cylinder the wall is off");
     }
 }

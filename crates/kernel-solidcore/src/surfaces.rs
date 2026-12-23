@@ -2324,6 +2324,31 @@ fn swept_from(r: &Brep, start: &Plane, pieces: &[Numbered], runs: &[BTreeSet<usi
     from.iter().map(|set| if set.is_empty() { record::generated(Vec::new()) } else { record::profile(set.iter()) }).collect()
 }
 
+/// Names the faces of the sheet `r` that no edge on its start names (`prov`, [`swept_from`]'s)
+/// by the points of its round walls (`round`, each with the number of the piece that sweeps it):
+/// the wall of an arc about a straight path is several faces of one cylinder where it turns
+/// further than one face may, and only the first of them starts on the profile.
+fn name_round_walls(r: &Brep, prov: &mut [FaceProv], round: &[(Vec3, usize)]) {
+    if round.is_empty() {
+        return;
+    }
+    let accept = 4.0 * r.edges.iter().map(|e| e.tolerance).fold(r.tolerance, f64::max);
+    let query = solidcore_ops::query::Query::new(r);
+    let mut from: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); prov.len()];
+    for (at, number) in round {
+        for (_, f) in query.faces_at(*at, accept) {
+            if let Some(set) = from.get_mut(f) {
+                set.insert(*number);
+            }
+        }
+    }
+    for (p, set) in prov.iter_mut().zip(&from) {
+        if p.origins.is_empty() && !set.is_empty() {
+            *p = record::profile(set.iter());
+        }
+    }
+}
+
 /// The sheet `r` swept from `pieces` that start on `start`, each face turned where it faces away
 /// from the side the curves give it: the curve's direction crossed with `start`'s normal, as
 /// [`extrude_sheet`]'s faces face. Each curve is sampled at its middle and solidcore judges the
@@ -2806,8 +2831,9 @@ fn swept_sheet(
             continue;
         }
         if controlled {
-            let r = imp::swept_stations(plane, &chain, path, ctl)?;
-            let h = swept_from(&r, plane, &chain, &[]);
+            let (r, round) = imp::swept_stations(plane, &chain, path, ctl)?;
+            let mut h = swept_from(&r, plane, &chain, &[]);
+            name_round_walls(&r, &mut h, &round);
             pieces.push((r, h));
             continue;
         }
@@ -4802,8 +4828,15 @@ mod imp {
 
     /// The chain carried through stations along `path` placed by [`crate::sweep_path`]'s laws for
     /// `ctl` (a station per degree the path and the twist turn), SMLib skinning its walls through
-    /// the sections with open ends (`smlib_sweep_stations`).
-    pub(super) fn swept_stations(plane: &Plane, chain: &[Numbered], path: &[crate::PathSeg], ctl: &crate::SweepOptions) -> Result<Brep> {
+    /// the sections with open ends (`smlib_sweep_stations`); and points on the walls of its arcs
+    /// about a straight path ([`crate::smlib_sweeps::round_wall_points`]), each with its piece's
+    /// number.
+    pub(super) fn swept_stations(
+        plane: &Plane,
+        chain: &[Numbered],
+        path: &[crate::PathSeg],
+        ctl: &crate::SweepOptions,
+    ) -> Result<(Brep, Vec<(Vec3, usize)>)> {
         let turn: f64 = path.iter().map(turn_of).sum::<f64>() + ctl.twist.abs();
         let rail_points = ctl.rails.iter().map(Vec::len).max().unwrap_or(0);
         let n = ((turn / 1f64.to_radians()).ceil() as usize).max(rail_points.saturating_sub(1)).clamp(MIN_STATIONS, MAX_STATIONS);
@@ -4817,7 +4850,10 @@ mod imp {
                 Affine { m: [a3(a), a3(b), a3(c)], t: a3(s.at - s.apply(s0)) }
             })
             .collect();
-        checked(&SmBrep::sweep_stations(&curves(plane, chain)?, &maps, Ends::Open).map_err(sm("surface sweep"))?, "surface sweep")
+        let sheet = checked(&SmBrep::sweep_stations(&curves(plane, chain)?, &maps, Ends::Open).map_err(sm("surface sweep"))?, "surface sweep")?;
+        let at_station = |i: usize, q: Vec3| st.get(i).map_or(q, |s| s.at + s.apply(q - s0));
+        let round = crate::smlib_sweeps::round_wall_points(plane, chain.iter().map(|(s, _)| *s), s0, ctl.twist, st.len(), at_station);
+        Ok((sheet, round.into_iter().filter_map(|(at, k)| chain.get(k).map(|(_, number)| (at, *number))).collect()))
     }
 
     /// Samples of a segment's parameter its turn and length are read from.
