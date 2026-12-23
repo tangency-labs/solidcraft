@@ -1359,6 +1359,66 @@ fn issue_28810_sketch(side_x: Option<f64>) -> Sketch {
     sk
 }
 
+/// A circle whose top lies a few millionths of a millimetre over a line crosses it twice, about
+/// 0.01 mm apart. A second line drawn on the first from the touch, between the two crossings,
+/// lies on both curves there. The disc and the plate around it stay regions, whichever curve is
+/// drawn first and wherever between the crossings the second line starts. The areas are those of
+/// the circle and of the rectangle less the circle; the cap over the line is under 3e-8 mm2.
+#[test]
+fn a_line_ending_where_a_circle_touches_a_side_keeps_the_disc() {
+    let disc = std::f64::consts::PI * 16.0;
+    for rise in [3e-6, 1e-6, 0.0, -3e-6] {
+        for start in [10.0, 10.0015, 9.998, 10.004] {
+            for circle_first in [false, true] {
+                let mut sk = Sketch::new();
+                let circle = |sk: &mut Sketch| {
+                    let c = sk.add_point(v(10.0, 16.0 + rise), None).unwrap();
+                    sk.add_curve(CurveKind::Circle { c, r: 4.0 }, None).unwrap();
+                };
+                if circle_first {
+                    circle(&mut sk);
+                }
+                for (a, b) in [
+                    (v(0.0, 0.0), v(40.0, 0.0)),
+                    (v(40.0, 0.0), v(40.0, 20.0)),
+                    (v(40.0, 20.0), v(0.0, 20.0)),
+                    (v(0.0, 20.0), v(0.0, 0.0)),
+                    (v(start, 20.0), v(40.0, 20.0)),
+                ] {
+                    let (a, b) = (sk.add_point(a, None).unwrap(), sk.add_point(b, None).unwrap());
+                    sk.add_line_pts(a, b, None).unwrap();
+                }
+                if !circle_first {
+                    circle(&mut sk);
+                }
+                let ps = find_profiles(&sk);
+                let case = format!("rise {rise:e}, start {start}, circle first {circle_first}");
+                for (at, area) in [(v(10.0, 13.0), disc), (v(30.0, 5.0), 800.0 - disc)] {
+                    let found = ps.iter().find(|p| p.contains(at)).unwrap_or_else(|| panic!("{case}: no region at {at:?}"));
+                    assert!((found.area - area).abs() < 1e-6, "{case}: area {} at {at:?}, not {area}", found.area);
+                }
+            }
+        }
+    }
+}
+
+/// An arc over its chord bounds a region with it, also where it rises only 8 millionths of a
+/// millimetre: it leaves the line at one end and comes back at the other.
+#[test]
+fn a_flat_arc_over_its_chord_stays_a_region() {
+    let (half, rise) = (0.5_f64, 8e-6_f64);
+    let r = (half * half + rise * rise) / (2.0 * rise);
+    let mut sk = Sketch::new();
+    let (a, b) = (sk.add_point(v(-half, 0.0), None).unwrap(), sk.add_point(v(half, 0.0), None).unwrap());
+    let c = sk.add_point(v(0.0, rise - r), None).unwrap();
+    sk.add_line_pts(a, b, None).unwrap();
+    sk.add_curve(CurveKind::Arc { c, a: b, b: a }, None).unwrap();
+    let ps = find_profiles(&sk);
+    assert_eq!(ps.len(), 1, "{:?}", ps.iter().map(|p| p.area).collect::<Vec<_>>());
+    // A flat circular segment: 2/3 of chord times rise.
+    assert!((ps[0].area - 2.0 / 3.0 * 2.0 * half * rise).abs() < 1e-6, "{}", ps[0].area);
+}
+
 /// #635: a side constrained onto a longer projected line lies on it only up to the solver's
 /// round-off. Where they overlap they are one edge of the drawing, so the rectangle is still a
 /// closed profile, and the curve that came first names that edge, as when the side lies on the

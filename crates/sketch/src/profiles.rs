@@ -10,7 +10,7 @@
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::HashSet;
-use std::f64::consts::TAU;
+use std::f64::consts::{PI, TAU};
 use std::sync::{Arc, OnceLock};
 
 use cad_values::{Loop2, MAX_BEZIER_DEGREE, Region2, Seg2, Vec2, Vec3};
@@ -149,6 +149,29 @@ fn same_circle(c: Vec2, r: f64, c2: Vec2, r2: f64, tol: f64) -> bool {
     c.dist(c2) + (r - r2).abs() <= tol
 }
 
+/// Whether a line piece and an arc piece between the same two nodes are one path: they stay within
+/// `tol` of each other, and the arc does not leave the line and come back to it on one side.
+///
+/// A circle a few millionths above a line crosses it twice, some hundredths apart. The end of a
+/// curve drawn to the touch between the two crossings lies on both and cuts both there. At that
+/// node the arc runs along the line or down towards it, and at the crossing it lies above it, so
+/// the turns at the two nodes disagree and the walk around the circle's region finds no way
+/// through. A piece that leaves the line at both ends as an arc over its chord does bounds a
+/// region with it, however thin.
+fn touches_along(line: &Edge, arc: &Edge, tol: f64) -> bool {
+    let Seg2::Line { a, b } = line.seg else { return false };
+    let along = if line.u == arc.u { arc.seg } else { arc.seg.reversed() };
+    if line.u == line.v || side_of(&Shape::Line { a, b }, along.mid()).abs() > 2.0 * tol {
+        return false;
+    }
+    // How far the arc turns off the line at either end, towards the side it bows to.
+    let bend = curvature(&along);
+    let off = |from: Vec2, to: Vec2| ((to.angle() - from.angle() + PI).rem_euclid(TAU) - PI) * -bend.signum();
+    let reach = chord(&along).min(chord(&line.seg));
+    let bows = |angle: f64| angle > 0.0 && !leave_same_way(angle, bend, reach);
+    !(bows(off(line.seg.start_tangent(), along.start_tangent())) && bows(off(along.end_tangent(), line.seg.end_tangent())))
+}
+
 /// Which edges stay in the graph: of pieces lying on top of each other between the same two
 /// nodes (a side drawn onto a projected edge, which the solver puts there only up to round-off),
 /// the first, so the earliest curve in sketch order names the shared edge, as when the pieces
@@ -159,14 +182,16 @@ fn same_circle(c: Vec2, r: f64, c2: Vec2, r2: f64, tol: f64) -> bool {
 fn without_overlaps(edges: &[Edge], tol: f64) -> Vec<Option<usize>> {
     // Between the same nodes, two pieces of lines run along one path, and so do two pieces of
     // arcs or circles on one circle through the same middle (not the two halves of a circle). A
-    // line and an arc never do, nor does a sampled piece of a free-form curve: a chord and its
-    // curve bound a region, however thin.
+    // line and an arc do only where they touch ([`touches_along`]), and a sampled piece of a
+    // free-form curve never does: a chord and its curve bound a region, however thin.
     let same_path = |a: &Edge, b: &Edge| match (a.seg, b.seg) {
         _ if !(a.analytic && b.analytic) => false,
         (Seg2::Line { .. }, Seg2::Line { .. }) => true,
         (Seg2::Arc { center, radius, .. }, Seg2::Arc { center: c2, radius: r2, .. }) => {
             same_circle(center, radius, c2, r2, tol) && a.seg.mid().dist(b.seg.mid()) <= 2.0 * tol
         }
+        (Seg2::Line { .. }, Seg2::Arc { .. }) => touches_along(a, b, tol),
+        (Seg2::Arc { .. }, Seg2::Line { .. }) => touches_along(b, a, tol),
         _ => false,
     };
     let mut kept: std::collections::HashMap<(usize, usize), Vec<usize>> = std::collections::HashMap::new();
