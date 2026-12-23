@@ -6060,6 +6060,13 @@ pub(crate) fn selection_label(s: &Session, names: crate::prefs::OriginPlaneNames
         Sel::ExternalSketchCurve { sketch, id } => {
             tr!("dialog.selection_external_curve", sketch = &sketch_name(*sketch), id = id)
         }
+        Sel::PlacedSketchPoint { sketch, id, path } if matches!(d.kind, Kind::Section { .. }) => {
+            let label = external_point(*sketch, id);
+            match path.last().and_then(|last| s.doc.occurrences.iter().find(|o| o.id == *last)) {
+                Some(copy) => format!("{} · {label}", copy.name),
+                None => label,
+            }
+        }
         Sel::ExternalSketchPoint { sketch, id } | Sel::PlacedSketchPoint { sketch, id, .. } => external_point(*sketch, id),
         Sel::SketchConstraint { id } => tr!("dialog.selection_constraint", id = id),
         Sel::Profile { sketch, index } => {
@@ -6067,11 +6074,19 @@ pub(crate) fn selection_label(s: &Session, names: crate::prefs::OriginPlaneNames
         }
         Sel::Plane { name, .. } => names.label(name).to_string(),
         Sel::Axis { name, .. } | Sel::ConstructionPoint { name, .. } | Sel::Body { name } | Sel::JointOrigin { name } => name.clone(),
+        Sel::Face { body, index, .. } if matches!(d.kind, Kind::Section { .. }) => {
+            let number = solidcraft_engine::doc::face_numbers::number(*index);
+            let face = tr!("ui.surface_types_face", index = &number.to_string(), body = body);
+            if axis { format!("{} · {face}", tr!("section.refs_axis")) } else { face.to_string() }
+        }
         Sel::Face { body, index, .. } if axis => format!("{body} · face {index} axis"),
         // Points picked on one face are told apart by where they are (#24384).
         Sel::Face { body, index, point } if inp.places => format!("{body} · face {index} · {}", crate::snap_wake::label(*point)),
         Sel::Face { body, index, .. } => format!("{body} · face {index}"),
-        Sel::Edge { body, index, .. } if axis && matches!(d.kind, Kind::Section { .. }) => format!("{body} · {} {index}", tr!("section.refs_rim")),
+        Sel::Edge { body, index, .. } if matches!(d.kind, Kind::Section { .. }) => {
+            let kind = if axis { tr!("section.refs_rim") } else { tr!("Edge") };
+            format!("{body} · {kind} {}", index.saturating_add(1))
+        }
         Sel::Edge { body, .. } if axis => format!("{body} · circle axis"),
         Sel::Edge { body, index, .. } if d.edge_is_centre(inp) && edge_circle(s, body, *index).is_some() => {
             format!("{body} · circle centre")
