@@ -360,8 +360,10 @@ pub fn fillet_chord(body: &Body, edges: &[Vec3], chord: f64) -> Result<Body> {
     let checked = || crate::checks::fillet_chord(edges, chord);
     body.require_brep("fillet")?;
     checked()?;
-    let plain = crate::blend_smlib::fillet_chord(body, edges, chord);
-    crate::blend::or_carried_on(plain, body, edges, chord, |carried| crate::blend_smlib::fillet_chord(carried, edges, chord))
+    crate::blend::then_at_end_rims(|| {
+        let plain = crate::blend_smlib::fillet_chord(body, edges, chord);
+        crate::blend::or_carried_on(plain, body, edges, chord, |carried| crate::blend_smlib::fillet_chord(carried, edges, chord))
+    })
 }
 
 #[cfg(test)]

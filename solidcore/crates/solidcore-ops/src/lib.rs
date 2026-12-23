@@ -243,6 +243,7 @@ pub use blend::SetBack;
 pub use blend::StepCause;
 pub use blend::StepFailure;
 pub use blend::Turn;
+pub use blend::then_at_end_rims;
 pub use blend::FIT_CANDIDATES;
 pub use blend::{chamfers_as_before, ChamfersAsBeforeScope};
 pub use body::backward_sheet_faces;

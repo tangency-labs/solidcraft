@@ -1415,18 +1415,21 @@ impl ConcaveTrim {
     /// untouched body so the caller gets the pre-trim refusal (a named size, not a bare corner
     /// failure).
     fn run_or_retry<T>(f: impl Fn(&Self) -> Result<T>) -> Result<T> {
-        then_at_end_rims(|| {
-            let trim = Self::on();
-            match f(&trim) {
-                Err(e)
-                    if trim.taken.get()
-                        && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
-                {
-                    f(&Self::with(false))
+        then_at_end_rims(
+            || {
+                let trim = Self::on();
+                match f(&trim) {
+                    Err(e)
+                        if trim.taken.get()
+                            && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
+                    {
+                        f(&Self::with(false))
+                    }
+                    other => other,
                 }
-                other => other,
-            }
-        })
+            },
+            ends_the_work,
+        )
     }
 }
 
@@ -3491,8 +3494,13 @@ fn blend_impl(
             &mut op, body, order, kind, edges, sizes, edge_turns, setbacks, corners,
         );
     }
-    let made = blend_impl_tried(
-        body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
+    let made = then_at_end_rims(
+        || {
+            blend_impl_tried(
+                body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
+            )
+        },
+        ends_the_work,
     );
     op.end(&made);
     made
@@ -3986,8 +3994,17 @@ thread_local! {
 
 /// `run` as it is without the end-rim trim; only where all of it is refused, and a rail left
 /// its face across a rim beside an end wall, `run` again with the trim. Where that does not
-/// build either, the first refusal stands. So the trim changes no blend that builds without it.
-fn then_at_end_rims<T>(run: impl Fn() -> Result<T>) -> Result<T> {
+/// build either, the first refusal stands. So the trim changes no blend that builds without it:
+/// a caller with ways of its own past a blend's refusal runs them all inside this, since inside
+/// it a blend refused is refused at once, and tries no trim itself. `stops`: whether an error is
+/// no refusal but the end of the work (a cancellation).
+///
+/// # Errors
+/// `run`'s.
+pub fn then_at_end_rims<T, E>(
+    run: impl Fn() -> std::result::Result<T, E>,
+    stops: impl Fn(&E) -> bool,
+) -> std::result::Result<T, E> {
     struct Restore(EndRims);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -4001,29 +4018,30 @@ fn then_at_end_rims<T>(run: impl Fn() -> Result<T>) -> Result<T> {
     let _restore = Restore(EndRims::Off);
     END_RIMS.with(|c| c.set(EndRims::Watching(false)));
     let refused = match run() {
-        Err(e)
-            if !matches!(
-                e,
-                Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
-            ) =>
-        {
-            e
-        }
+        Err(e) if !stops(&e) => e,
         done => return done,
     };
     if END_RIMS.with(std::cell::Cell::get) != EndRims::Watching(true) {
         return Err(refused);
     }
-    let note = crate::session::note();
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
     END_RIMS.with(|c| c.set(EndRims::Trimmed));
-    match crate::attempts::run("ops.blend.end_rims", &run) {
-        Ok(made) => Ok(made),
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
-        Err(_) => {
+    match run() {
+        Err(e) if !stops(&e) => {
             crate::session::note_back(note);
+            crate::session::failure_back(failed);
             Err(refused)
         }
+        done => done,
     }
+}
+
+/// Whether `e` ends a blend's work rather than refusing it.
+const fn ends_the_work(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+    )
 }
 
 /// [`blend_impl`], `in_turn` saying whether it builds a turn of [`crossing_in_turns`]. Every
@@ -4050,28 +4068,26 @@ fn blend_impl_in(
             body, order, kind, edges, sizes, edge_turns, setbacks, corners, options, in_turn, split,
         )
     };
-    then_at_end_rims(|| {
-        if seam_split() != SeamSplit::Off {
-            return run();
-        }
-        match with_seam_split(SeamSplit::Watching(false), run) {
-            (Err(refused), SeamSplit::Watching(true))
-                if !matches!(
-                    refused,
-                    Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
-                ) =>
-            {
-                match with_seam_split(SeamSplit::Armed, run).0 {
-                    Ok(made) => Ok(made),
-                    Err(
-                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
-                    ) => Err(e),
-                    Err(_) => Err(refused),
+    if seam_split() != SeamSplit::Off {
+        return run();
+    }
+    match with_seam_split(SeamSplit::Watching(false), run) {
+        (Err(refused), SeamSplit::Watching(true))
+            if !matches!(
+                refused,
+                Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+            ) =>
+        {
+            match with_seam_split(SeamSplit::Armed, run).0 {
+                Ok(made) => Ok(made),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    Err(e)
                 }
+                Err(_) => Err(refused),
             }
-            (made, _) => made,
         }
-    })
+        (made, _) => made,
+    }
 }
 
 /// The routes of [`blend_impl_in`], without the split's last try.

@@ -180,8 +180,10 @@ pub fn fillet_g2(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body> {
     let checked = || crate::checks::fillet_g2(edges, radius);
     body.require_brep("G2 fillet")?;
     checked()?;
-    let plain = crate::blend_smlib::fillet_g2(body, edges, radius).and_then(|b| closed(body, b));
-    or_carried_on(plain, body, edges, radius, |carried| crate::blend_smlib::fillet_g2(carried, edges, radius))
+    then_at_end_rims(|| {
+        let plain = crate::blend_smlib::fillet_g2(body, edges, radius).and_then(|b| closed(body, b));
+        or_carried_on(plain, body, edges, radius, |carried| crate::blend_smlib::fillet_g2(carried, edges, radius))
+    })
 }
 
 /// `plain` (a blend of `edges` as SMLib builds it), and where SMLib refuses the blend of a
@@ -307,7 +309,15 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
     op.note("picks", &edges.len());
     op.note("radius", &radius);
     op.note("turn", &format_args!("{turn:?}"));
-    let out = match fillet_carrying(body, edges, radius, turn) {
+    let out = then_at_end_rims(|| fillet_or_in_turn(body, edges, radius, turn));
+    op.end(&out);
+    out
+}
+
+/// [`fillet_removing`] as it is without the end-rim trim ([`then_at_end_rims`]): in one go, or the
+/// picks whose round carries a face on in turn.
+fn fillet_or_in_turn(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
+    match fillet_carrying(body, edges, radius, turn) {
         Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => Err(e),
         Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) if edges.len() > 1 => {
             if crate::watch::cancelled() {
@@ -316,9 +326,21 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
             or_refused(e, || attempts::run_opt("app.fillet.lone_rounds_in_turn", || lone_rounds_in_turn(body, edges, radius, turn)))
         }
         out => out,
+    }
+}
+
+/// `build`, and only where all of it is refused, `build` again with its concave rounds trimmed by
+/// the rim beside an edge's end wall ([`solidcore_ops::then_at_end_rims`], #32426). `build` holds
+/// every way the application has past SMLib's refusal, so a round one of them builds stays the
+/// one it was. Refused both times: the first refusal, with its code.
+pub(crate) fn then_at_end_rims<T>(build: impl Fn() -> Result<T>) -> Result<T> {
+    let coded = || {
+        build().map_err(|e| {
+            let code = crate::failure::code_for(&e);
+            (e, code)
+        })
     };
-    op.end(&out);
-    out
+    solidcore_ops::then_at_end_rims(coded, |_| cancelled()).map_err(|(e, code)| crate::failure::remember(e, code))
 }
 
 /// [`fillet_removing`] in one go: SMLib's rounds of `edges`, or where it refuses them, the round
