@@ -2588,7 +2588,13 @@ fn extrude_body_name_row_shows_for_new_body_and_a_typed_name_is_sent() {
     // Editing shows the name the body has, and keeps it.
     open(&mut h);
     assert!(shows(&h));
-    assert_eq!(sent(&h).as_deref(), Some("Main"));
+    assert_eq!(h.app.dialog.as_ref().unwrap().extra.get("body_name"), Some(&json!("Main")));
+    // An unchanged name is not sent, so the feature keeps its own (#29701).
+    assert_eq!(sent(&h), None);
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    assert!(h.app.session.world_state().unwrap().body("Main").is_some());
+    open(&mut h);
     // Join and Cut hide the row and send no name.
     for operation in [1, 2] {
         if let Some(Kind::Extrude { operation: op, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
@@ -3364,7 +3370,7 @@ fn extrude_from_the_parent_onto_a_moved_parts_face_joins_it() {
 }
 
 /// An extrude made without picking profiles, from a square with a round hole, saves the default
-/// as a rule (`drawn_material`) that follows the sketch (#33362). Edited with its picks
+/// as a rule (`drawn_material_filled`) that follows the sketch (#33362). Edited with its picks
 /// unchanged, it keeps the rule, so a later redraw of the outline still builds; picking a profile
 /// saves that pick instead.
 #[test]
@@ -3380,13 +3386,13 @@ fn an_unchanged_edit_keeps_the_default_profile_rule() {
         let FeatureKind::Extrude { profiles, .. } = &h.app.session.doc.find_feature("Depth").unwrap().kind else { panic!("extrude") };
         profiles.clone()
     };
-    assert_eq!(profiles(&h), ProfileSel::DrawnMaterial);
+    assert_eq!(profiles(&h), ProfileSel::DrawnMaterialFilled);
     open(&mut h);
     let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
-    assert_eq!(commands[0].1["params"]["profiles"], json!({"type":"drawn_material"}), "{:?}", commands[0]);
+    assert_eq!(commands[0].1["params"]["profiles"], json!({"type":"drawn_material_filled"}), "{:?}", commands[0]);
     h.step(&json!({"widget":"OK"})).unwrap();
     h.frames(4);
-    assert_eq!(profiles(&h), ProfileSel::DrawnMaterial);
+    assert_eq!(profiles(&h), ProfileSel::DrawnMaterialFilled);
     // Picking the plate's region again is a pick: it is saved as that pick.
     let id = h.app.session.doc.find_feature("Depth").unwrap().id;
     let mut d = crate::dialogs::for_feature(&h.app, id, None).unwrap();

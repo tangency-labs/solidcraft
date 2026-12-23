@@ -104,6 +104,11 @@ pub enum Proof {
     /// is kept. A shell the body check refuses is built again certified, and that build asked
     /// the same faces the same test.
     OffsetFold = 6,
+    /// Whether a NURB surface's offset by a distance is proved regular and not inside out over a
+    /// box of its parameters (`nurb_offset_unfolded` in solidcore-blend: a round's roll-over onto
+    /// the face beyond), as a verdict. A round is asked several times over, with each way its
+    /// overflow is handled and with its edge split at a seam, and met the same face each time.
+    OffsetUnfolded = 7,
 }
 
 /// The kernel's store of answers (see the module documentation).
@@ -247,7 +252,7 @@ pub(crate) fn key_of_record(
 
 /// The key of `proof` on the contents `parts` (each [`Content`]; `None` when one has no digest)
 /// and the numbers `numbers`, read by no kernel input ([`key`]).
-pub(crate) fn key_of_content(
+pub fn key_of_content(
     k: &Kernel,
     proof: Proof,
     parts: &[&dyn Content],

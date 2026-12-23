@@ -1513,9 +1513,9 @@ impl JsonSchema for CommandParams {
 }
 
 /// Make a new timeline folder holding features, joints and other folders, inside another folder
-/// or at the top level. The features and joints leave any other folder they were in. Each folder
-/// must hold one unbroken run of features, so the features given must be next to each other in
-/// the history. One undo step.
+/// or at the top level. Features that are all in one folder get theirs inside that folder. The
+/// features and joints leave any other folder they were in. Each folder must hold one unbroken
+/// run of features, so the features given must be next to each other in the history. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TimelineGroupParams {
@@ -1534,7 +1534,8 @@ pub struct TimelineGroupParams {
     /// The folder's name. Default: `Folder` and the number of folders there will be.
     #[serde(default)]
     pub name: Option<FolderName>,
-    /// The folder to put the new one in, by id. Default: the top level. `null` is read as absent.
+    /// The folder to put the new one in, by id; `null` is the top level. Default: the innermost
+    /// folder that already holds all of `features` and `groups`, or the top level when none does.
     #[serde(default)]
     pub parent: Option<ParentFolder>,
 }
