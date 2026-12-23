@@ -5598,6 +5598,58 @@ fn update_links_keeps_references_off_the_body_that_took_a_deleted_bodys_number()
     }
 }
 
+/// A later Remove takes the link's bodies out of the model (as a frozen saved copy does): Relink
+/// and Update Links read the new source but show none of it, and each says so.
+#[test]
+fn relink_and_update_links_warn_when_a_later_feature_removes_the_linked_bodies() {
+    let dir = folder("masked-link");
+    let source = dir.join("source.sc");
+    let other = dir.join("other.sc");
+    let write = |path: &Path, height: u32| {
+        let mut p = Session::default();
+        run(&mut p, "solid.box", json!({"length": 10, "width": 10, "height": height, "body_name": "Bracket"}));
+        run(&mut p, "file.save", json!({"path": path}));
+    };
+    write(&source, 10);
+    write(&other, 20);
+
+    let mut s = Session::default();
+    let component = run(&mut s, "component.insert_design", json!({"path": source, "name": "Housing"}))["component"].as_u64().unwrap();
+    // Linked and not removed: nothing to say.
+    let plain = run(&mut s, "component.relink", json!({"component": component, "path": other}));
+    assert_eq!(plain["warnings"], json!([]), "{plain}");
+
+    run(&mut s, "component.activate", json!({"component": component}));
+    let remove = run(&mut s, "solid.remove", json!({"bodies": ["Bracket"]}))["feature"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let told = |reply: &Value| -> String {
+        reply["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.contains("not shown")).collect::<Vec<_>>().join(" ")
+    };
+
+    // A Remove that is suppressed, or past the timeline marker, hides nothing.
+    let link_feature = s.doc.links.get(&component).unwrap().feature;
+    run(&mut s, "timeline.suppress", json!({"feature": remove.to_string(), "suppressed": true}));
+    assert_eq!(told(&run(&mut s, "component.relink", json!({"component": component, "path": source}))), "");
+    run(&mut s, "timeline.suppress", json!({"feature": remove.to_string(), "suppressed": false}));
+    let at = s.doc.features.iter().position(|f| f.id == remove).unwrap();
+    assert!(super::masked_link_warning(&s, component, link_feature).is_some());
+    run(&mut s, "timeline.rollback", json!({"position": at}));
+    assert!(super::masked_link_warning(&s, component, link_feature).is_none(), "past the marker");
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+
+    let relinked = run(&mut s, "component.relink", json!({"component": component, "path": source}));
+    let said = told(&relinked);
+    assert!(said.contains("Housing") && said.contains("Bracket") && said.contains("timeline.delete"), "{relinked}");
+    assert!(said.contains("all the linked bodies"), "the only body is removed: {relinked}");
+
+    write(&source, 30);
+    let updated = run(&mut s, "component.update_links", json!({}));
+    assert_eq!(updated["updated"], json!(["Housing"]), "{updated}");
+    assert!(told(&updated).contains("Bracket"), "{updated}");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A STEP or IGES file given to Insert Design is not read as a design, whose reader answered
 /// only "HDR resource admission: expected value at line 1 column 1": the refusal names
 /// file.insert_step, which inserts it, and leaves the design as it was. A file of another kind

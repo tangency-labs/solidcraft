@@ -6397,3 +6397,50 @@ fn exact_tangent_balls_meet_without_reference_meshes() {
     assert!(a.meets(&b).unwrap());
     assert_eq!(a.meets_each(&[b]).unwrap(), vec![true]);
 }
+
+/// #35263: two equal parallel cylinders overlapping by 2e-5 must join and intersect cleanly
+/// across scales (r = 5, 50, 500, 5000), both at the origin and 100 km away, in either
+/// operand order.
+#[test]
+fn issue_35263_parallel_cylinders_overlapping_by_2e_5() {
+    const OVERLAP: f64 = 2.0e-5;
+    let lens_area = |r: f64, delta: f64| -> f64 {
+        let phi = 4.0 * cad_geom::det::asin((delta / (4.0 * r)).sqrt());
+        let diff = if phi < 1.0e-3 {
+            let p2 = phi * phi;
+            phi * p2 * (1.0 / 6.0 - p2 * (1.0 / 120.0 - p2 / 5040.0))
+        } else {
+            phi - cad_geom::det::sin(phi)
+        };
+        r * r * diff
+    };
+
+    let mut failed = Vec::new();
+    for (r, h) in [(5.0, 20.0), (50.0, 200.0), (500.0, 2000.0), (5000.0, 20000.0)] {
+        let d = 2.0 * r - OVERLAP;
+        let lens = lens_area(r, OVERLAP) * h;
+        let cyl = std::f64::consts::PI * r * r * h;
+        for (place, base) in [("origin", Vec3::ZERO), ("far", Vec3::new(100_000.0, -200_000.0, 50_000.0))] {
+            let a = cylinder(base, Vec3::Z, r, h).unwrap();
+            let b = cylinder(Vec3::new(base.x + d, base.y, base.z), Vec3::Z, r, h).unwrap();
+            for (op_name, op, want) in [("union", BoolOp::Union, 2.0 * cyl - lens), ("intersect", BoolOp::Intersect, lens)] {
+                for (tag, lhs, rhs) in [("a,b", &a, &b), ("b,a", &b, &a)] {
+                    match boolean(lhs, rhs, op) {
+                        Err(e) => failed.push(format!("r={r} {place} {op_name} ({tag}): {e}")),
+                        Ok(None) => failed.push(format!("r={r} {place} {op_name} ({tag}): empty")),
+                        Ok(Some(out)) => {
+                            let m = crate::measure(&out).unwrap();
+                            let rel = (m.volume - want).abs() / want;
+                            if !out.validity().is_empty() {
+                                failed.push(format!("r={r} {place} {op_name} ({tag}): invalid: {:?}", out.validity()));
+                            } else if rel.is_nan() || rel > 1.0e-5 {
+                                failed.push(format!("r={r} {place} {op_name} ({tag}): vol={} vs {want} (rel={rel:.3e})", m.volume));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "#35263 failures ({}):\n{}", failed.len(), failed.join("\n"));
+}
