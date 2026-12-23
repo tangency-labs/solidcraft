@@ -1911,6 +1911,32 @@ fn closed_silk_shapes_are_drawn_all_the_way_round() {
     assert!((volume - 0.06).abs() < 1e-6, "{volume}");
 }
 
+/// KiCad 7 and later write a drawing's width inside `stroke`, and before KiCad 9 a filled shape is
+/// `(fill solid)`: silkscreen and copper take both, as they take the older and newer forms.
+#[test]
+fn silk_and_copper_drawings_keep_the_width_and_fill_every_kicad_version_writes() {
+    let area = |layer: &str, item: &str| {
+        let source =
+            format!(r#"(kicad_pcb (general (thickness 1.6)) (gr_rect (start 0 0) (end 40 40) (layer "Edge.Cuts")) ({item} (layer "{layer}")))"#);
+        let options = KicadOptions { copper: KicadCopper::Mesh, components: false, silkscreen: true, ..Default::default() };
+        let mut load = |_: &str| Err("not used".to_string());
+        let imported = read_kicad(source.as_bytes(), "drawing.kicad_pcb", &options, &mut load).unwrap();
+        let (mesh, thickness) = if layer == "F.Cu" { ("Copper F.Cu", 0.035) } else { ("Silkscreen F.SilkS", 0.01) };
+        layer_area(&imported, mesh, thickness)
+    };
+    for layer in ["F.SilkS", "F.Cu"] {
+        // A 10 x 5 rectangle's outline: its sides are 30 long, round or square at the corners.
+        for (stroke, width) in [("(stroke (width 0.5) (type solid)) (fill none)", 0.5), ("(width 0.5) (fill none)", 0.5), ("(fill none)", 0.15)] {
+            let found = area(layer, &format!("gr_rect (start 5 5) (end 15 10) {stroke}"));
+            assert!((found - 30.0 * width).abs() < 0.5 * width * width, "{layer} {stroke}: {found}");
+        }
+        for fill in ["solid", "yes"] {
+            let found = area(layer, &format!("gr_poly (pts (xy 5 5) (xy 15 5) (xy 15 10) (xy 5 10)) (stroke (width 0) (type solid)) (fill {fill})"));
+            assert!((found - 50.0).abs() < 1e-3, "{layer} {fill}: {found}");
+        }
+    }
+}
+
 #[test]
 fn via_copper_is_a_ring_around_its_drill() {
     let source = r#"(kicad_pcb (general (thickness 1.6))
