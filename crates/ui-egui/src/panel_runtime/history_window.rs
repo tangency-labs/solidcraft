@@ -106,7 +106,7 @@ impl HistoryWindow {
         // A window manager may adjust the requested size to its work area.
         // Keep that result if it still displays the requested view.
         let size = ctx.content_rect().size();
-        let body_width = size.x - panel_frame(ctx).total_margin().sum().x;
+        let body_width = (ctx.content_rect() - panel_frame(ctx).total_margin()).width();
         let applied = View::current(Size { width: size.x, height: size.y }, body_width) == *target;
         if !applied {
             pending.restore(ctx);
