@@ -342,6 +342,9 @@ pub enum ProfileSel {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
 #[serde(deny_unknown_fields)]
 pub struct Loop3d {
+    /// The index in `profiles_3d` these curves were saved for. A release that does not know the
+    /// curves keeps them unread when it gives the patch another loop: they don't hold for that one.
+    pub index: usize,
     /// The boundary's curve ids, each once, sorted.
     pub curves: Vec<String>,
     /// Which one it is among the sketch's loops bounded by exactly these curves, in their order (a

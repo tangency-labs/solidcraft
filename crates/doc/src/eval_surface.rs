@@ -130,12 +130,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         made.push(kernel::patch_region(&ss.plane, r)?);
                     }
                 }
-                for (i, found) in profiles_3d.iter().zip(crate::patch_loops(ss, profiles_3d, loops_3d)) {
+                for (k, (i, found)) in profiles_3d.iter().zip(crate::patch_loops(ss, profiles_3d, loops_3d)).enumerate() {
                     let p = found.and_then(|k| ss.profiles_3d.get(k)).ok_or_else(|| {
-                        DocError::Invalid(if loops_3d.is_empty() {
-                            format!("sketch {sk} has no 3D profile {i}")
-                        } else {
+                        DocError::Invalid(if loops_3d.get(k).is_some_and(|l| l.index == *i) {
                             format!("a 3D loop of this patch is no longer in sketch `{}`: edit the patch and pick its boundary again", ss.name)
+                        } else {
+                            format!("sketch {sk} has no 3D profile {i}")
                         })
                     })?;
                     made.push(kernel::patch_region(&p.plane, &p.region)?);

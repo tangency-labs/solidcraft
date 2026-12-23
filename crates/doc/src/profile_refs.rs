@@ -200,22 +200,19 @@ pub fn capture_patch_loops(ss: &SolvedSketch, indices: &[usize]) -> Vec<Loop3d> 
     let named = indices.iter().map(|&i| {
         let curves = now.get(i)?;
         let nth = now.iter().take(i).filter(|other| *other == curves).count();
-        Some(Loop3d { curves: curves.iter().map(|id| id.to_string()).collect(), nth })
+        Some(Loop3d { index: i, curves: curves.iter().map(|id| id.to_string()).collect(), nth })
     });
     named.collect::<Option<Vec<_>>>().unwrap_or_default()
 }
 
 /// Where a patch's 3D loops are in the sketch's list now: one entry per index in `indices`, `None`
-/// for a loop that is gone. `saved` names the loops by their curves; without it (a design saved
-/// before it was) the indices stand.
+/// for a loop that is gone. `saved` names the loops by their curves; an index it has no curves for
+/// (a design saved or edited by a release before them) stands.
 ///
 /// A loop bounded by exactly the saved curves is it. Failing that, the only loop that has all of
 /// them and more (a corner was rounded), or only curves among them (the rounding was taken out).
 /// Anything less could be a neighbour that shares a side, so it is never taken.
 pub fn patch_loops(ss: &SolvedSketch, indices: &[usize], saved: &[Loop3d]) -> Vec<Option<usize>> {
-    if saved.is_empty() {
-        return indices.iter().map(|&i| (i < ss.profiles_3d.len()).then_some(i)).collect();
-    }
     let now = loop_boundaries(ss);
     let find = |want: &Loop3d| {
         let curves: BTreeSet<&str> = want.curves.iter().map(String::as_str).collect();
@@ -230,7 +227,11 @@ pub fn patch_loops(ss: &SolvedSketch, indices: &[usize], saved: &[Loop3d]) -> Ve
         let only = near.next()?;
         near.next().is_none().then_some(only)
     };
-    (0..indices.len()).map(|k| saved.get(k).and_then(find)).collect()
+    let at = |(k, &i): (usize, &usize)| match saved.get(k).filter(|l| l.index == i) {
+        Some(named) => find(named),
+        None => (i < now.len()).then_some(i),
+    };
+    indices.iter().enumerate().map(at).collect()
 }
 
 /// What a feature's profile selection falls back to when evaluated: one note per curve loop that
@@ -1965,6 +1966,50 @@ mod tests {
         let report = solve(&mut sketch);
         let profiles = find_profiles(&sketch);
         SolvedSketch { feature: 1, name: "S".into(), plane: Plane::XY, sketch, report, profiles, profiles_3d: Vec::new(), ends: Default::default() }
+    }
+
+    /// A sketch with planar 3D loops bounded by these curves, one id a letter.
+    fn with_3d_loops(loops: &[&str]) -> SolvedSketch {
+        let mut ss = solved_square(&[]);
+        let shape = ss.profiles[0].clone();
+        let ids = |l: &str| l.chars().map(String::from).collect();
+        ss.profiles_3d = loops
+            .iter()
+            .map(|l| solidcraft_sketch::Profile3D {
+                plane: Plane::XY,
+                region: shape.region.clone(),
+                outer_curves: ids(l),
+                hole_curves: Vec::new(),
+                area: shape.area,
+                centroid: Plane::XY.origin,
+            })
+            .collect();
+        ss
+    }
+
+    #[test]
+    fn a_patchs_3d_loop_is_found_by_its_curves() {
+        let saved = |loops: &[&str], i: usize| capture_patch_loops(&with_3d_loops(loops), &[i]);
+        let found = |loops: &[&str], i: usize, saved: &[Loop3d]| patch_loops(&with_3d_loops(loops), &[i], saved)[0];
+        let own = saved(&["abcd", "efgh"], 1);
+        assert_eq!(found(&["abcd", "efgh"], 1, &own), Some(1));
+        assert_eq!(found(&["ghef", "ijkl"], 1, &own), Some(0), "listed elsewhere, from another curve on");
+        assert_eq!(found(&["abcd", "efghr"], 1, &own), Some(1), "a corner rounded");
+        assert_eq!(found(&["abcd", "efgh"], 1, &saved(&["abcd", "efghr"], 1)), Some(1), "the rounding taken out");
+        assert_eq!(found(&["abcd", "ijkl"], 1, &own), None, "its curves are gone");
+        assert_eq!(found(&["abcd", "fghi"], 1, &own), None, "the next cell of a grid shares three sides");
+        assert_eq!(found(&["efhx", "fghx"], 1, &own), None, "cut in two");
+        assert_eq!(found(&["efghr", "efghs"], 1, &own), None, "two could be it");
+        // A curve that crosses itself bounds loops only their order tells apart.
+        let second = saved(&["abcd", "w", "w"], 2);
+        assert_eq!(found(&["w", "w"], 2, &second), Some(1));
+        assert_eq!(found(&["w", "abcd"], 2, &second), None);
+        // Without curves saved for it the index stands: an older design, or one whose patch a
+        // release that does not know them gave another loop.
+        assert_eq!(found(&["abcd", "efgh"], 1, &[]), Some(1));
+        assert_eq!(found(&["abcd", "efgh"], 2, &[]), None);
+        assert_eq!(found(&["abcd", "efgh"], 0, &own), Some(0));
+        assert!(capture_patch_loops(&with_3d_loops(&["abcd"]), &[0, 1]).is_empty(), "a loop the sketch lacks has no curves to save");
     }
 
     /// A sketch of closed loops through shared corners, solved, then `construction` construction
