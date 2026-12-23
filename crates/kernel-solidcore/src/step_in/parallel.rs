@@ -707,7 +707,13 @@ fn renumbered() -> Failure {
 fn smlib_body(record: &solidcore_record::brep::Brep, enclosing_first: bool) -> std::result::Result<(Body, Vec<usize>, usize), Failure> {
     let failed = |e: KernelError| Failure { read: false, msg: e.to_string().trim_start_matches("the operation failed: ").to_string() };
     let (brep, smlib_order) = crate::native::smlib_record_ordered_with(record, enclosing_first).map_err(failed)?;
-    let (canonical, body_order, prepared, exported) = brep.to_native_prepared().map_err(|e| failed(KernelError::Failed(e.to_string())))?;
+    let (mut canonical, body_order, prepared, exported) = brep.to_native_prepared().map_err(|e| failed(KernelError::Failed(e.to_string())))?;
+    // The kernel may answer with a tolerance past the most a record may carry, which would refuse the
+    // whole part for one loose vertex.
+    let raised = canonical.vertices.iter_mut().map(|v| &mut v.tolerance).chain(canonical.edges.iter_mut().map(|e| &mut e.tolerance));
+    for tolerance in raised {
+        *tolerance = tolerance.min(solidcraft_smlib::flat::MAX_TOLERANCE);
+    }
     let body = Body::from_smlib_record(canonical).map_err(failed)?;
     if let Some(prepared) = prepared {
         // Kept as the body's SMLib form, as its first use would make it.
