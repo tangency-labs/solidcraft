@@ -143,6 +143,10 @@ pub(crate) fn sample_edge_sized(b: &brep::Brep, ei: usize, rules: &Rules, h: f64
     // A closed curve's chord between its ends is empty: start it from a few segments. An open
     // one starts whole, so an arc the tolerance leaves flat stays one segment.
     let initial: u32 = if edge.vertices[0] == edge.vertices[1] { 4 } else { 1 };
+    // A circle needs no direction: the angle at any point of an arc turning θ gives the point rules
+    // its whole turn θ, and its tangents stay within θ/2 of its chord, so an arc within a quarter
+    // turn is within half of one of its direction too. Holes and rounds are most curved edges.
+    let directed = directed && !matches!(edge.curve, Curve::Circle { .. });
     let direction = |t: f64| if directed { curve.derivs(t).map(|d| d.1).filter(|d| d.is_finite()) } else { None };
     // On a cone a straight segment in the face's (angle, height) chart bows
     // between its ends. A plane cut at a slant to the axis can be nearly

@@ -106,6 +106,18 @@ pub const DEPTH: usize = 32;
 /// How many windows, each four times the last, [`Curve::crossing_reach`] tries.
 pub const CROSSING_WINDOWS: usize = 8;
 
+/// How many 1.5x steps [`Curve::crossing_reach`] tries on each one-sided exit search.
+const EXIT_WIDTH_STEPS: usize = 24;
+
+/// How many bisections [`Curve::crossing_reach`] runs when bracketing a parallel turn.
+const EXIT_BISECT_STEPS: usize = 8;
+
+/// Maximum tube-subdivision depth for [`point_past_curve`].
+const EXIT_SUBDIV_DEPTH: usize = 6;
+
+/// Maximum tube evaluations per [`point_past_curve`] check.
+const EXIT_MAX_PIECES: usize = 64;
+
 /// The most pieces tried for one bound.
 pub const MAX_PIECES: usize = 4096;
 
@@ -1024,6 +1036,139 @@ impl Curve {
             .filter(|t| t.rho.is_finite())
             .map(|t| ([t.a, t.b], t.rho)))
     }
+}
+
+/// Certified lower bound on the Euclidean distance from `q` to any point on the segment
+/// `[a, b]`, accounting for floating-point rounding (`0.0` when degenerate or unproved).
+///
+/// For any nonzero direction `w`, the affine function `y -> (q - y) . w` attains its minimum
+/// over `[a, b]` at an endpoint, so `||q - y|| >= min((q - a).w, (q - b).w) / ||w||` holds
+/// unconditionally even if `w` is not the exact shortest vector.
+fn point_segment_lower_bound(q: Vec3, a: Vec3, b: Vec3) -> f64 {
+    let along = b - a;
+    let r0 = q - a;
+    let len2 = along.dot(along);
+    let lam = if len2 > 0.0 {
+        (r0.dot(along) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let foot = a + along * lam;
+    let w = q - foot;
+    let w_len = w.length();
+    if !(w_len.is_finite() && w_len > 0.0) {
+        return 0.0;
+    }
+    let r1 = q - b;
+    let min_dot = r0.dot(w).min(r1.dot(w));
+    let scale = q.length() + a.length().max(b.length());
+    let rel = r0.length().max(r1.length());
+    let rounding = (gamma(2) * scale + gamma(4) * rel) * w_len;
+    let gap = min_dot * (1.0 - gamma(1)) - rounding;
+    if gap > 0.0 {
+        (gap / w_len) * (1.0 - gamma(4))
+    } else {
+        0.0
+    }
+}
+
+/// Proves that every point on `curve` over `[a, b]` (`a < b`) lies strictly farther than
+/// `tol` from every point within `q_err` of `q`, using certified tube enclosures
+/// ([`Curve::piece_tube`]) and [`point_segment_lower_bound`].
+fn point_past_curve(
+    k: &Kernel,
+    q: Vec3,
+    q_err: f64,
+    curve: &Curve,
+    a: f64,
+    b: f64,
+    tol: f64,
+) -> Result<bool> {
+    if !(a.is_finite() && b.is_finite() && a < b && q_err.is_finite() && q_err >= 0.0) {
+        return Ok(false);
+    }
+    let Some(breaks) = curve.hull_breaks(a, b)? else {
+        return Ok(false);
+    };
+    let mut work: Vec<(f64, f64, usize)> = Vec::new();
+    for i in 0..breaks.len().saturating_sub(1) {
+        let (Some(&x), Some(&y)) = (breaks.get(i), breaks.get(i + 1)) else {
+            return Ok(false);
+        };
+        if y > x {
+            work.push((x, y, 0));
+        }
+    }
+    if work.is_empty() {
+        return Ok(false);
+    }
+    let mut visits = 0usize;
+    while let Some((lo, hi, depth)) = work.pop() {
+        k.check_cancelled(OP)?;
+        visits += 1;
+        if visits > EXIT_MAX_PIECES {
+            return Ok(false);
+        }
+        let Some(([u0, u1], rho)) = curve.piece_tube(lo, hi)? else {
+            return Ok(false);
+        };
+        let lower = point_segment_lower_bound(q, u0, u1);
+        let clear = (lower - rho - q_err) * (1.0 - gamma(2));
+        if clear > tol {
+            continue;
+        }
+        let near0 = (q - u0).length() + q_err + rho;
+        let near1 = (q - u1).length() + q_err + rho;
+        if near0 <= tol || near1 <= tol || depth >= EXIT_SUBDIV_DEPTH {
+            return Ok(false);
+        }
+        let mid = 0.5 * (lo + hi);
+        if !(lo < mid && mid < hi) {
+            return Ok(false);
+        }
+        work.push((lo, mid, depth + 1));
+        work.push((mid, hi, depth + 1));
+    }
+    Ok(true)
+}
+
+/// One side of a crossing's certified exit rectangle ([`Curve::crossing_reach_by_exit`]).
+#[derive(Clone, Copy)]
+struct SideExit {
+    t_end: f64,
+    q_c: Vec3,
+    err_c: f64,
+    c_open_end: bool,
+    s_end: f64,
+    q_e: Vec3,
+    err_e: f64,
+    e_open_end: bool,
+}
+
+/// Result of testing one candidate arc-length width on one side of a crossing.
+enum SideProbe {
+    /// Both curves stayed strictly transverse and both far ends exited the `tol`-tube.
+    Exited(SideExit),
+    /// Both curves stayed strictly transverse, but at least one end is still within `tol`.
+    Transverse,
+    /// Tangent cones overlapped (curve turned parallel to edge) or lacked a cone.
+    NotTransverse,
+}
+
+impl Curve {
+    /// Whether `self`'s endpoints at `dom.min()` and `dom.max()` are farther than `2 * tol`
+    /// apart (so hitting a domain bound truly terminates the curve rather than reaching a
+    /// periodic seam).
+    fn has_open_domain(&self, k: &Kernel, dom: Extent1d, tol: f64) -> Result<bool> {
+        let (Some(p0), Some(p1)) = (
+            soft(self.evaluate_point(k, dom.min()))?,
+            soft(self.evaluate_point(k, dom.max()))?,
+        ) else {
+            return Ok(false);
+        };
+        let d = (p1 - p0).length();
+        Ok(d.is_finite() && d > 2.0 * tol)
+    }
 
     /// How far along `edge` the crossing of this curve with it is known, enclosed: this
     /// curve at parameter `t` and `edge` at `s` meet at `p`, each known to `tolerance`
@@ -1035,9 +1180,18 @@ impl Curve {
     /// stay in a cone of half angle `alpha` about an axis leaves its window no nearer `p`
     /// than its window's end times `cos alpha`; an end of the curve's own domain covers
     /// everything). `theta` is the angle between the two cones' axes (as lines) less both
-    /// half angles ([`Curve::tangent_cone`]). Returns the reach; `None` where no window
-    /// proves one: the curves may run along each other, or have no hull. How far `edge`
-    /// strays from its tangent line within the reach is [`Curve::stray_from_line`].
+    /// half angles ([`Curve::tangent_cone`]).
+    ///
+    /// When the symmetric tangent-cone window does not prove a reach (for instance a curved
+    /// arc crossing a line at a shallow angle whose bite past the line exceeds `tolerance`
+    /// but is near `2 * tolerance`, where a symmetric cone's worst tangent angle drops by
+    /// twice the chord's angle drop), [`Curve::crossing_reach_by_exit`] proves a reach
+    /// independently on each side of `(t, s)` by bracketing a strictly transverse
+    /// `[t0, t1] x [s0, s1]` rectangle whose non-open boundary ends are certified strictly
+    /// farther than `tolerance` from the opposite curve interval. Returns the reach; `None`
+    /// where no window proves one: the curves may run along or graze each other within
+    /// `tolerance`, or have no hull. How far `edge` strays from its tangent line within the
+    /// reach is [`Curve::stray_from_line`].
     ///
     /// # Errors
     ///
@@ -1051,28 +1205,69 @@ impl Curve {
         p: Vec3,
         tolerance: f64,
     ) -> Result<Option<f64>> {
+        self.crossing_reach_within(k, t, edge, s, p, tolerance, None)
+    }
+
+    /// [`Curve::crossing_reach`] restricted to `self_domain` on `self` when given (intersected
+    /// with `self`'s natural interval): used when an intersection curve continues past a face's
+    /// boundary edge only because that face's padded UV domain extends outside its trim loop.
+    ///
+    /// # Errors
+    ///
+    /// The kernel's cancellation.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn crossing_reach_within(
+        &self,
+        k: &Kernel,
+        t: f64,
+        edge: &Self,
+        s: f64,
+        p: Vec3,
+        tolerance: f64,
+        self_domain: Option<Extent1d>,
+    ) -> Result<Option<f64>> {
         if !(tolerance > 0.0 && tolerance.is_finite() && t.is_finite() && s.is_finite()) {
             return Ok(None);
         }
-        let domains = [self.natural_interval(), edge.natural_interval()];
-        // the window's first half width on each curve: a few tolerances of length
-        let speed = |c: &Self, at: f64| -> Result<Option<f64>> {
-            Ok(soft(c.evaluate(k, at, 1, true, false))?
-                .and_then(|d| d.get(1).map(|v| v.length()))
-                .filter(|v| v.is_finite() && *v > 0.0))
+        if form(self).is_none() || form(edge).is_none() {
+            return Ok(None);
+        }
+        let natural_self = self.natural_interval();
+        let dom_self = match self_domain {
+            Some(bound) => {
+                let lo = natural_self.min().max(bound.min());
+                let hi = natural_self.max().min(bound.max());
+                if !(lo.is_finite() && hi.is_finite() && lo < hi) {
+                    return Ok(None);
+                }
+                Extent1d::from_min_max(lo, hi)
+            }
+            None => natural_self,
         };
-        let (Some(v_c), Some(v_e)) = (speed(self, t)?, speed(edge, s)?) else {
+        let domains = [dom_self, edge.natural_interval()];
+        // the window's first half width on each curve: a few tolerances of length
+        let deriv = |c: &Self, at: f64, dom: Extent1d| -> Result<Option<(Vec3, f64)>> {
+            Ok(soft(c.evaluate(k, at, 1, at < dom.max(), false))?
+                .and_then(|d| d.get(1).copied())
+                .and_then(|v| {
+                    let len = v.length();
+                    (len.is_finite() && len > 0.0).then_some((v / len, len))
+                }))
+        };
+        let (Some((dir_c, v_c)), Some((dir_e, v_e))) =
+            (deriv(self, t, domains[0])?, deriv(edge, s, domains[1])?)
+        else {
             return Ok(None);
         };
         let mut width = 4.0 * tolerance;
-        for _ in 0..CROSSING_WINDOWS {
+        'symmetric: for _ in 0..CROSSING_WINDOWS {
             k.check_cancelled(OP)?;
             let mut cones = Vec::new();
             for (c, at, v, domain) in [(self, t, v_c, domains[0]), (edge, s, v_e, domains[1])] {
                 let h = width / v;
                 let (lo, hi) = ((at - h).max(domain.min()), (at + h).min(domain.max()));
                 let Some(cone) = c.tangent_cone(lo, hi)? else {
-                    return Ok(None);
+                    break 'symmetric;
                 };
                 // how far from `p` the window is sure to hold the curve
                 let cos = det::cos(cone.half_angle);
@@ -1089,7 +1284,7 @@ impl Curve {
                 cones.push((cone, covered));
             }
             let [(cone_c, covered_c), (cone_e, covered_e)] = cones.as_slice() else {
-                return Ok(None);
+                break;
             };
             // the angle between the two axes as lines, less both cones
             let between = angle(cone_c.axis, cone_e.axis);
@@ -1103,7 +1298,272 @@ impl Curve {
             }
             width *= 4.0;
         }
-        Ok(None)
+        self.crossing_reach_by_exit(
+            k,
+            t,
+            edge,
+            s,
+            p,
+            tolerance,
+            domains,
+            [v_c, v_e],
+            [dir_c, dir_e],
+        )
+    }
+
+    /// One-sided certified rectangle-exit fallback for [`Curve::crossing_reach`]: finds
+    /// `[t0, t1]` about `t` and `[s0, s1]` about `s` such that each side stays strictly
+    /// transverse (never reaching a parallel turn) and every non-open boundary of
+    /// `[t0, t1] x [s0, s1]` is certified strictly farther than `2 * tolerance` (the combined
+    /// band of two curves each known to `tolerance`, matching `xsect_tol_3d_from_zones`) from
+    /// the opposing curve interval. By connectedness, the local crossing component
+    /// `||self(u) - edge(v)|| <= 2 * tolerance` stays inside `[t0, t1] x [s0, s1]`, so
+    /// `max_{v in [s0, s1]} ||edge(v) - p||` (enclosed by [`Curve::piece_tube`]) bounds the
+    /// reach along `edge`.
+    #[allow(clippy::too_many_arguments)]
+    fn crossing_reach_by_exit(
+        &self,
+        k: &Kernel,
+        t: f64,
+        edge: &Self,
+        s: f64,
+        p: Vec3,
+        tolerance: f64,
+        domains: [Extent1d; 2],
+        speeds: [f64; 2],
+        dirs: [Vec3; 2],
+    ) -> Result<Option<f64>> {
+        let [dom_c, dom_e] = domains;
+        let [v_c, v_e] = speeds;
+        if !(dom_c.min() <= t && t <= dom_c.max() && dom_e.min() <= s && s <= dom_e.max()) {
+            return Ok(None);
+        }
+        let exit_tol = 2.0 * tolerance;
+        let c_open = self.has_open_domain(k, dom_c, tolerance)?;
+        let e_open = edge.has_open_domain(k, dom_e, tolerance)?;
+        let same_dir = dirs[0].dot(dirs[1]) >= 0.0;
+
+        let probe_side = |upper: bool, edge_upper: bool, w: f64| -> Result<SideProbe> {
+            let h_c = w / v_c;
+            let h_e = w / v_e;
+            let (t_lo, t_hi) = if upper {
+                (t, (t + h_c).min(dom_c.max()))
+            } else {
+                ((t - h_c).max(dom_c.min()), t)
+            };
+            let (s_lo, s_hi) = if edge_upper {
+                (s, (s + h_e).min(dom_e.max()))
+            } else {
+                ((s - h_e).max(dom_e.min()), s)
+            };
+            let c_open_end =
+                c_open && ((upper && t_hi >= dom_c.max()) || (!upper && t_lo <= dom_c.min()));
+            let e_open_end = e_open
+                && ((edge_upper && s_hi >= dom_e.max()) || (!edge_upper && s_lo <= dom_e.min()));
+
+            if t_lo >= t_hi {
+                if !c_open_end {
+                    return Ok(SideProbe::NotTransverse);
+                }
+                if s_lo >= s_hi {
+                    if !e_open_end {
+                        return Ok(SideProbe::NotTransverse);
+                    }
+                    return Ok(SideProbe::Exited(SideExit {
+                        t_end: t,
+                        q_c: p,
+                        err_c: 0.0,
+                        c_open_end: true,
+                        s_end: s,
+                        q_e: p,
+                        err_e: 0.0,
+                        e_open_end: true,
+                    }));
+                }
+                let Some(cone_e) = edge.tangent_cone(s_lo, s_hi)? else {
+                    return Ok(SideProbe::NotTransverse);
+                };
+                let (s_end, q_e) = if edge_upper {
+                    (s_hi, cone_e.ends[1])
+                } else {
+                    (s_lo, cone_e.ends[0])
+                };
+                return Ok(SideProbe::Exited(SideExit {
+                    t_end: t,
+                    q_c: p,
+                    err_c: 0.0,
+                    c_open_end: true,
+                    s_end,
+                    q_e,
+                    err_e: cone_e.rounding,
+                    e_open_end,
+                }));
+            }
+            if s_lo >= s_hi {
+                if !e_open_end {
+                    return Ok(SideProbe::NotTransverse);
+                }
+                let Some(cone_c) = self.tangent_cone(t_lo, t_hi)? else {
+                    return Ok(SideProbe::NotTransverse);
+                };
+                let (t_end, q_c) = if upper {
+                    (t_hi, cone_c.ends[1])
+                } else {
+                    (t_lo, cone_c.ends[0])
+                };
+                return Ok(SideProbe::Exited(SideExit {
+                    t_end,
+                    q_c,
+                    err_c: cone_c.rounding,
+                    c_open_end,
+                    s_end: s,
+                    q_e: p,
+                    err_e: 0.0,
+                    e_open_end: true,
+                }));
+            }
+
+            let (Some(cone_c), Some(cone_e)) = (
+                self.tangent_cone(t_lo, t_hi)?,
+                edge.tangent_cone(s_lo, s_hi)?,
+            ) else {
+                return Ok(SideProbe::NotTransverse);
+            };
+            let between = angle(cone_c.axis, cone_e.axis);
+            let acute = between.min(std::f64::consts::PI - between);
+            let theta = acute * (1.0 - gamma(8)) - cone_c.half_angle - cone_e.half_angle;
+            if !(theta.is_finite() && theta > 0.0) {
+                return Ok(SideProbe::NotTransverse);
+            }
+            let (t_end, q_c) = if upper {
+                (t_hi, cone_c.ends[1])
+            } else {
+                (t_lo, cone_c.ends[0])
+            };
+            let (s_end, q_e) = if edge_upper {
+                (s_hi, cone_e.ends[1])
+            } else {
+                (s_lo, cone_e.ends[0])
+            };
+            let c_exited = c_open_end
+                || point_past_curve(k, q_c, cone_c.rounding, edge, s_lo, s_hi, exit_tol)?;
+            if !c_exited {
+                return Ok(SideProbe::Transverse);
+            }
+            let e_exited = e_open_end
+                || point_past_curve(k, q_e, cone_e.rounding, self, t_lo, t_hi, exit_tol)?;
+            if !e_exited {
+                return Ok(SideProbe::Transverse);
+            }
+            Ok(SideProbe::Exited(SideExit {
+                t_end,
+                q_c,
+                err_c: cone_c.rounding,
+                c_open_end,
+                s_end,
+                q_e,
+                err_e: cone_e.rounding,
+                e_open_end,
+            }))
+        };
+
+        let find_side = |upper: bool| -> Result<Option<SideExit>> {
+            let edge_upper = if same_dir { upper } else { !upper };
+            let mut w = 2.0 * tolerance;
+            let mut last_transverse: Option<f64> = None;
+            for _ in 0..EXIT_WIDTH_STEPS {
+                k.check_cancelled(OP)?;
+                match probe_side(upper, edge_upper, w)? {
+                    SideProbe::Exited(exit) => return Ok(Some(exit)),
+                    SideProbe::Transverse => {
+                        last_transverse = Some(w);
+                        w *= 1.5;
+                    }
+                    SideProbe::NotTransverse => {
+                        if let Some(mut lo_w) = last_transverse {
+                            let mut hi_w = w;
+                            for _ in 0..EXIT_BISECT_STEPS {
+                                k.check_cancelled(OP)?;
+                                let mid_w = 0.5 * (lo_w + hi_w);
+                                match probe_side(upper, edge_upper, mid_w)? {
+                                    SideProbe::Exited(exit) => return Ok(Some(exit)),
+                                    SideProbe::Transverse => lo_w = mid_w,
+                                    SideProbe::NotTransverse => hi_w = mid_w,
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            Ok(None)
+        };
+
+        let (Some(lo_side), Some(hi_side)) = (find_side(false)?, find_side(true)?) else {
+            return Ok(None);
+        };
+        let (t0, t1) = (lo_side.t_end, hi_side.t_end);
+        let (s0, q_s0, err_s0, s0_open, s1, q_s1, err_s1, s1_open) = if same_dir {
+            (
+                lo_side.s_end,
+                lo_side.q_e,
+                lo_side.err_e,
+                lo_side.e_open_end,
+                hi_side.s_end,
+                hi_side.q_e,
+                hi_side.err_e,
+                hi_side.e_open_end,
+            )
+        } else {
+            (
+                hi_side.s_end,
+                hi_side.q_e,
+                hi_side.err_e,
+                hi_side.e_open_end,
+                lo_side.s_end,
+                lo_side.q_e,
+                lo_side.err_e,
+                lo_side.e_open_end,
+            )
+        };
+        if !(t0 < t1 && s0 < s1) {
+            return Ok(None);
+        }
+
+        // Certify all four non-open rectangle boundaries against the full opposing intervals.
+        if !lo_side.c_open_end
+            && !point_past_curve(k, lo_side.q_c, lo_side.err_c, edge, s0, s1, exit_tol)?
+        {
+            return Ok(None);
+        }
+        if !hi_side.c_open_end
+            && !point_past_curve(k, hi_side.q_c, hi_side.err_c, edge, s0, s1, exit_tol)?
+        {
+            return Ok(None);
+        }
+        if !s0_open && !point_past_curve(k, q_s0, err_s0, self, t0, t1, exit_tol)? {
+            return Ok(None);
+        }
+        if !s1_open && !point_past_curve(k, q_s1, err_s1, self, t0, t1, exit_tol)? {
+            return Ok(None);
+        }
+
+        // Every point of the crossing component on `edge` lies in `[s0, s1]`.
+        let mut reach = 0.0_f64;
+        for (a, b) in [(s0, s), (s, s1)] {
+            if a < b {
+                let Some(([u0, u1], rho)) = edge.piece_tube(a, b)? else {
+                    return Ok(None);
+                };
+                let d = (u0 - p).length().max((u1 - p).length());
+                let bound = (d + rho) * (1.0 + gamma(4));
+                if !bound.is_finite() {
+                    return Ok(None);
+                }
+                reach = reach.max(bound);
+            }
+        }
+        Ok((reach > 0.0 && reach.is_finite()).then_some(reach))
     }
 
     /// How far this curve strays from the line through `p` along `along` (a tangent of the
@@ -2107,6 +2567,60 @@ mod tests {
         assert!(stray < 1e-9, "{stray}");
         assert_eq!(reach(0.16), None);
         assert_eq!(reach(0.0), None);
+    }
+
+    /// A circle biting past a line by more than `2 * tol` (where the symmetric `4^n`
+    /// tangent-cone window still has a dead zone up to ~`2.67 * tol`) gets a certified reach
+    /// strictly less than half the chord in both directions, while a bite at or below
+    /// `2 * tol` (`xsect_tol`) returns `None` on the full circle so grazing contacts stay
+    /// merged. When the circle's domain is restricted to the inside-face side of the crossing
+    /// (`crossing_reach_within`), even `bite = 2 * tol` certifies its tight one-sided reach.
+    #[test]
+    fn a_shallow_arc_biting_past_tolerance_has_a_certified_crossing_reach() {
+        let k = Kernel::default();
+        let tol = 1e-5;
+        let r = 0.05;
+        for (bite, expect_some) in [
+            (0.5e-5, false),
+            (1.5e-5, false),
+            (2.0e-5, false),
+            (2.05e-5, true),
+            (2.2e-5, true),
+            (2.5e-5, true),
+        ] {
+            let cx = 0.03 + r - bite;
+            let circle = ellipse(&k, Point3::new(cx, 0.2, 0.03), r, r);
+            let line = Curve::from(Line::from_points(
+                Point3::new(0.03, 0.03, 0.03),
+                Point3::new(0.03, 0.37, 0.03),
+                3,
+            ));
+            let dy = (r * r - (r - bite) * (r - bite)).sqrt();
+            let p = Point3::new(0.03, 0.2 + dy, 0.03);
+            let t = at(&k, &circle, p);
+            let s = at(&k, &line, p);
+            let reach_cl = circle.crossing_reach(&k, t, &line, s, p, tol).unwrap();
+            let reach_lc = line.crossing_reach(&k, s, &circle, t, p, tol).unwrap();
+            if expect_some {
+                let r_cl = reach_cl.unwrap_or_else(|| panic!("bite={bite:e}: circle->line None"));
+                let r_lc = reach_lc.unwrap_or_else(|| panic!("bite={bite:e}: line->circle None"));
+                assert!(r_cl < dy, "bite={bite:e}: r_cl={r_cl:e} >= dy={dy:e}");
+                assert!(r_lc < dy, "bite={bite:e}: r_lc={r_lc:e} >= dy={dy:e}");
+            } else {
+                assert_eq!(reach_cl, None, "bite={bite:e}: circle->line must be None");
+                assert_eq!(reach_lc, None, "bite={bite:e}: line->circle must be None");
+            }
+            if (bite - 2.0e-5).abs() < 1e-12 {
+                // Restricted to the inside-face side `[0, t]`: proves tight reach `< dy`.
+                let dom = circle.natural_interval();
+                let inside = Extent1d::from_min_max(dom.min(), t);
+                let r_in = circle
+                    .crossing_reach_within(&k, t, &line, s, p, tol, Some(inside))
+                    .unwrap()
+                    .expect("inside-face domain should certify reach at bite=2e-5");
+                assert!(r_in < dy, "r_in={r_in:e} >= dy={dy:e}");
+            }
+        }
     }
 
     /// A unit circle strays from its tangent line at its top by `1 - cos a` at the angle
