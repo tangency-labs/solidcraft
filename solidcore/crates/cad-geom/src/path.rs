@@ -11,8 +11,8 @@ use cad_values::{MAX_BEZIER_CTRL, Plane, Seg2, Vec2, Vec3};
 
 use crate::bezier::{HPoint, SpaceBezier};
 use crate::sketch::{
-    cross3, len3, plane_dir_to_world, plane_new, plane_normal, plane_to_world, seg_end,
-    seg_end_tangent, seg_polyline, seg_reversed, seg_start, seg_start_tangent, unit3,
+    cross3, len3, plane_dir_to_world, plane_new, plane_normal, plane_to_world, seg_chords, seg_end,
+    seg_end_tangent, seg_point_at, seg_polyline, seg_reversed, seg_start, seg_start_tangent, unit3,
 };
 use crate::vec_geom::Vec2Geom as _;
 
@@ -437,25 +437,56 @@ impl PathSpan {
                 .map(|q| plane_to_world(&plane, q))
                 .collect(),
             PathSpan::Bezier(b) => b.polyline(tol),
-            PathSpan::Arc {
-                a,
-                center,
-                axis,
-                angle,
-            } => {
-                let Some(k) = unit3(axis) else { return vec![a] };
-                let r = len3(a - center);
-                let step = if r > tol {
-                    2.0 * crate::det::acos(1.0 - tol / r)
-                } else {
-                    angle.abs()
-                };
-                let n = ((angle.abs() / step.max(1e-6)).ceil() as usize).clamp(1, 512);
+            PathSpan::Arc { .. } => self.arc_points(tol, 512),
+        }
+    }
+
+    /// Points along the segment, without its start, every chord within `tol` of it, in at most
+    /// `most` chords (which may leave a long segment's further from it): for what must follow the
+    /// segment more closely than [`PathSpan::points_after_start`] can, which holds a sketch arc
+    /// to no less than a millionth of its radius and every other curve to a few hundred chords.
+    #[must_use]
+    pub fn points_within(&self, tol: f64, most: usize) -> Vec<Vec3> {
+        match *self {
+            PathSpan::Line { b, .. } => vec![b],
+            PathSpan::Curve { plane, seg } => {
+                let n = (seg_chords(&seg, tol.max(1e-9)).ceil() as usize)
+                    .min(most)
+                    .max(1);
                 (1..=n)
-                    .map(|i| rotate_about(a, center, k, angle * i as f64 / n as f64))
+                    .map(|i| plane_to_world(&plane, seg_point_at(&seg, i as f64 / n as f64)))
                     .collect()
             }
+            PathSpan::Bezier(b) => b.polyline_in(tol, most),
+            PathSpan::Arc { .. } => self.arc_points(tol, most),
         }
+    }
+
+    /// An arc's points after its start, within `tol` of its chords, in at most `most` chords (at
+    /// least one); none for another segment.
+    fn arc_points(&self, tol: f64, most: usize) -> Vec<Vec3> {
+        let PathSpan::Arc {
+            a,
+            center,
+            axis,
+            angle,
+        } = *self
+        else {
+            return Vec::new();
+        };
+        let Some(k) = unit3(axis) else { return vec![a] };
+        let r = len3(a - center);
+        let step = if r > tol {
+            2.0 * crate::det::acos(1.0 - tol / r)
+        } else {
+            angle.abs()
+        };
+        let n = ((angle.abs() / step.max(1e-6)).ceil() as usize)
+            .min(most)
+            .max(1);
+        (1..=n)
+            .map(|i| rotate_about(a, center, k, angle * i as f64 / n as f64))
+            .collect()
     }
 }
 
@@ -544,6 +575,73 @@ mod tests {
             near(r0, [0.0, 1.0, 0.0]) && near(r1, [-1.0, 0.0, 0.0]),
             "{r0:?} {r1:?}"
         );
+    }
+
+    /// The chords of [`PathSpan::points_within`] keep to a thousandth of a micrometre on an arc,
+    /// a sketch arc, a sketch cubic and a space span, end where the segment ends, and stop at
+    /// the most asked for. An arc of radius 100 over 1 rad needs √(100/(8·1e-6)) ≈ 3536 of them:
+    /// more than [`PathSpan::points_after_start`] makes, and a sketch arc's floor there of a
+    /// millionth of the radius (1e-4) is a hundred times too wide.
+    #[test]
+    fn points_within_a_fine_tolerance_keep_to_it() {
+        let v = Vec2::new;
+        let plane = Plane {
+            origin: Vec3::new(0.0, 0.0, 0.0),
+            x: Vec3::new(1.0, 0.0, 0.0),
+            y: Vec3::new(0.0, 1.0, 0.0),
+        };
+        let arc = PathSpan::Arc {
+            a: Vec3::new(100.0, 0.0, 0.0),
+            center: Vec3::new(0.0, 0.0, 0.0),
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            angle: 1.0,
+        };
+        let sketched = PathSpan::Curve {
+            plane,
+            seg: Seg2::Arc {
+                center: v(0.0, 0.0),
+                radius: 100.0,
+                start: 0.0,
+                sweep: 1.0,
+            },
+        };
+        for path in [arc, sketched] {
+            let points = path.points_within(1e-6, 100_000);
+            assert!((3530..3545).contains(&points.len()), "{}", points.len());
+            let mut before = path.start();
+            for p in points {
+                let middle = len3((before + p) * 0.5);
+                assert!((100.0 - middle) < 1.001e-6, "{middle}");
+                before = p;
+            }
+            assert!(len3(before - path.end()) < 1e-12);
+            assert_eq!(path.points_within(1e-6, 10).len(), 10);
+        }
+        let ctrl = [v(0.0, 0.0), v(40.0, 0.0), v(60.0, 30.0), v(100.0, 30.0)];
+        let [p0, p1, p2, p3] = ctrl;
+        let cubic = Seg2::Cubic { p0, p1, p2, p3 };
+        let space = SpaceBezier::cubic(ctrl.map(|p| Vec3::new(p.x, p.y, 0.0))).unwrap();
+        for path in [
+            PathSpan::Curve { plane, seg: cubic },
+            PathSpan::Bezier(space),
+        ] {
+            let points = path.points_within(1e-6, 100_000);
+            let n = points.len();
+            let mut before = path.start();
+            for (i, p) in points.into_iter().enumerate() {
+                let on = seg_point_at(&cubic, (i as f64 + 0.5) / n as f64);
+                let middle = (before + p) * 0.5;
+                assert!(len3(middle - Vec3::new(on.x, on.y, 0.0)) < 1.001e-6);
+                before = p;
+            }
+            assert!(len3(before - path.end()) < 1e-12);
+            assert_eq!(path.points_within(1e-6, 10).len(), 10);
+        }
+        let line = PathSpan::Line {
+            a: Vec3::new(0.0, 0.0, 0.0),
+            b: Vec3::new(1.0, 0.0, 0.0),
+        };
+        assert_eq!(line.points_within(1e-6, 10), vec![line.end()]);
     }
 
     fn bits(v: Vec3) -> [u64; 3] {

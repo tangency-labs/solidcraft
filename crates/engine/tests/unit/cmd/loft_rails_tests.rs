@@ -288,7 +288,7 @@ fn a_loft_to_a_point_follows_its_rail() {
     apex_sketches(&mut s);
     let to_point = |rails: Value, body: &str| json!({"sections": [{"sketch": "Base"}, {"sketch": "Tip", "point": "apex"}], "operation": "new", "body_name": body, "rails": rails});
     run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Base"}, {"sketch": "Tip", "point": "apex"}], "operation": "new", "body_name": "Cone"}));
-    run(&mut s, "solid.loft", to_point(json!([{"sketch": "Spine", "curves": ["side"]}]), "Railed"));
+    run(&mut s, "solid.loft", to_point(json!([{"sketch": "Spine", "curves": ["s1"]}]), "Railed"));
     let cone = PI * 100.0 * 40.0 / 3.0;
     let m = measure(&s, "Railed");
     assert!((m.volume - cone).abs() < 1e-4 * cone, "volume {} vs {cone}", m.volume);
@@ -309,7 +309,7 @@ fn a_loft_to_a_point_follows_its_rail() {
 #[test]
 fn a_railed_loft_to_a_point_cuts_joins_and_takes_its_sections_either_way_round() {
     let cone = PI * 100.0 * 40.0 / 3.0;
-    let rails = json!([{"sketch": "Spine", "curves": ["side"]}]);
+    let rails = json!([{"sketch": "Spine", "curves": ["s1"]}]);
     let apex_first = json!([{"sketch": "Tip", "point": "apex"}, {"sketch": "Base"}]);
     let mut s = setup();
     apex_sketches(&mut s);
@@ -889,4 +889,53 @@ fn a_loft_along_three_rails_saved_by_0_69_0_keeps_its_shape_until_it_is_edited()
     assert!(!leaning(&s), "changed rails make it anew");
     assert!(moved["note"].as_str().is_some_and(|n| n.contains("guide rails")), "{moved}");
     assert!((area(&mut s) - flat).abs() < 1e-6 * flat, "its rails changed, its walls are flat: {}, wanted {flat}", area(&mut s));
+}
+
+/// A groove lofted along a board's curved side, its rails drawn on the spline the side is made
+/// from (#36616), cuts the board, and leaves nothing of it along the side: the board less the
+/// groove and the groove lofted on its own add up to the board. The cut was refused ("wrong
+/// sector"): the rails were followed as chords 0.01 mm wide, so the loft's wall wove about the
+/// side.
+#[test]
+fn a_loft_along_a_bodys_curved_side_cuts_it() {
+    let mut s = crate::session();
+    let spline = json!({"points": [[0, 0], [40, 0], [60, 30], [100, 30]]});
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut s, "sketch.spline.control_point", spline.clone());
+    run(&mut s, "sketch.line", json!({"points": [[100, 30], [120, 30], [120, 100], [-20, 70], [-20, 0], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 8.6, "body_name": "Board"}));
+    for (name, z) in [("Rail0", 0.0), ("Rail1", 8.6)] {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.spline.control_point", spline.clone());
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    // Square to the spline at its start and at t = 0.7.
+    for (name, origin, x) in [("Sec0", [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]), ("Sec1", [68.32, 23.52, 0.0], [-0.370377, 0.928882, 0.0])] {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": origin, "x_dir": x, "y_dir": [0, 0, 1]}}));
+        run(&mut s, "sketch.line", json!({"points": [[13.344, 8.6], [0, 8.6], [0, 0]]}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [0, 0], "end": [13.344, 8.6], "through": [7.254, 3.4]}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    // The board's outline is 9800 mm² (its curved side by the integral of the cubic).
+    let whole = 9800.0 * 8.6;
+    assert!((measure(&s, "Board").volume - whole).abs() < 1e-6 * whole);
+    let groove = |operation: &str| {
+        json!({
+            "sections": [{"sketch": "Sec0"}, {"sketch": "Sec1"}],
+            "rails": [{"sketch": "Rail0", "curves": ["s1"]}, {"sketch": "Rail1", "curves": ["s1"]}],
+            "operation": operation,
+        })
+    };
+    let mut alone = groove("new");
+    alone["body_name"] = json!("Groove");
+    run(&mut s, "solid.loft", alone);
+    let groove_volume = measure(&s, "Groove").volume;
+    run(&mut s, "solid.remove", json!({"bodies": ["Groove"]}));
+    run(&mut s, "solid.loft", groove("cut"));
+    let left = measure(&s, "Board").volume;
+    assert!((left + groove_volume - whole).abs() < 1e-6 * whole, "{left} left and {groove_volume} cut of {whole}");
+    // The board's 8 faces, its bottom and top cut into by the groove, whose wall and floor meet
+    // the side it starts on: the side is left past the groove alone.
+    assert_eq!(face_names(&mut s, "Board").len(), 11);
 }

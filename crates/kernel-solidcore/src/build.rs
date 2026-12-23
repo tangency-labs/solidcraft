@@ -2005,6 +2005,38 @@ pub fn path_polyline(path: &[PathSeg]) -> Result<Vec<Vec3>> {
     Ok(pts)
 }
 
+/// Most points of a guide rail's polyline, under the 100000 a rail may have
+/// ([`crate::sweep_path::clean`]).
+const RAIL_POINTS: usize = 50_000;
+
+/// `path` as the polyline a loft along one or two guide rails follows: its first point, then
+/// each segment's points, every chord within a tenth of the kernel's zone tolerance (1e-6 mm)
+/// of the curve. The loft's walls then lie on a face drawn along the same curve as closely as
+/// the kernel tells two surfaces apart, so a cut, a join or an intersection finds them the same
+/// there; at the 0.01 mm of [`path_polyline`] the wall weaves across that face (#36616). A path
+/// that would take more than [`RAIL_POINTS`] points is followed ten times more loosely until it
+/// does not, down to [`path_polyline`].
+///
+/// # Errors
+/// An empty path.
+pub fn loft_rail_polyline(path: &[PathSeg]) -> Result<Vec<Vec3>> {
+    let first = path.first().map(PathSeg::start).ok_or_else(|| KernelError::Invalid("the path needs 1…1000 segments".into()))?;
+    let zone = solidcore_ops::sweep::zone_tolerance().map_err(|e| KernelError::Failed(format!("guide rail: zone tolerance: {e}")))?;
+    for tol in [0.1, 1.0, 10.0, 100.0].map(|k| k * zone) {
+        let mut pts = vec![first];
+        for seg in path {
+            pts.extend(seg.points_within(tol, RAIL_POINTS));
+            if pts.len() >= RAIL_POINTS {
+                break;
+            }
+        }
+        if pts.len() < RAIL_POINTS {
+            return Ok(pts);
+        }
+    }
+    path_polyline(path)
+}
+
 /// Sweep a planar region along a chain of path segments, keeping the profile perpendicular to
 /// the path; at sharp corners the walls meet in mitres. [`sweep_with`] with the default options.
 pub fn sweep(plane: &Plane, region: &Region2, path: &[PathSeg]) -> Result<Body> {

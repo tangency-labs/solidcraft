@@ -5308,6 +5308,13 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // near it (#30288).
         "loft-far-section-30288".hash(&mut h);
     }
+    if let FeatureKind::Loft { rails, .. } | FeatureKind::SurfaceLoft { rails, .. } = &f.kind
+        && (1..=2).contains(&rails.len())
+    {
+        // Lofts along one or two guide rails predating the loft following its rails to the
+        // kernel's own tolerance (#36616) rebuild once.
+        "loft-rails-followed-36616".hash(&mut h);
+    }
     if let FeatureKind::Loft { rails, .. } = &f.kind
         && rails.len() >= 3
     {
@@ -14852,7 +14859,7 @@ fn loft_sections_to_point(
         Vec::new()
     } else {
         let start = r.outer.segs.first().map(|seg| ss.plane.to_world(seg.start())).unwrap_or_default();
-        rail_polylines(doc, st, rails, f.component, start)?
+        loft_rail_polylines(doc, st, rails, f.component, start)?
     };
     let body = kernel::loft_sections_to_point(&secs, &joins, apex, &rails, kernel_rail_fit(rail_fit))?;
     Ok(vec![crate::lineage::ProfileRoles::swept(Some(&ss), Some(&r)).tool(body, None)])
@@ -24404,7 +24411,7 @@ fn feature_tools_with_constructor(
                     &ss.plane,
                     &r.outer,
                     apex,
-                    &rail_polylines(doc, st, rails, f.component, start)?,
+                    &loft_rail_polylines(doc, st, rails, f.component, start)?,
                     loft_rail_fit(*rail_fit, *rails_leaning, rails.len()),
                 )?
             };
@@ -24736,7 +24743,7 @@ fn feature_tools_with_constructor(
                     // The rails run from the end at the first section; they also turn the pairing of
                     // smooth sections.
                     let start = outlines.first().and_then(|(p, lp)| lp.segs.first().map(|seg| p.to_world(seg.start()))).unwrap_or_default();
-                    let rails = rail_polylines(doc, st, rails, f.component, start)?;
+                    let rails = loft_rail_polylines(doc, st, rails, f.component, start)?;
                     let fit = loft_rail_fit(*rail_fit, *rails_leaning, rails.len());
                     kernel::loft_with_rails_shaped(&outlines, &joins, &rails, fit, &shape)?
                 }
@@ -24973,6 +24980,20 @@ pub(crate) fn loft_rail_fit(fit: crate::RailFit, leaning: bool, rails: usize) ->
 /// (planar or 3D, each in the rail's sketch or in a sketch of its own, #15267) from the end
 /// nearest `start` (the start of the path, the loft's first section).
 pub(crate) fn rail_polylines(doc: &Document, st: &ModelState, rails: &[crate::SweepRail], consumer: u64, start: Vec3) -> Result<Vec<Vec<Vec3>>> {
+    rail_polylines_by(doc, st, rails, consumer, start, false)
+}
+
+/// The guide rails a loft is built along, as [`rail_polylines`]. One or two are followed to the
+/// kernel's own tolerance (`kernel::loft_rail_polyline`), so that the loft's wall lies on a face
+/// drawn along the same curve (#36616); three or more go to solidcore's railed loft, which holds
+/// them to a tolerance of its own.
+pub(crate) fn loft_rail_polylines(doc: &Document, st: &ModelState, rails: &[crate::SweepRail], consumer: u64, start: Vec3) -> Result<Vec<Vec<Vec3>>> {
+    rail_polylines_by(doc, st, rails, consumer, start, rails.len() <= 2)
+}
+
+/// [`rail_polylines`], or with `fine` the polylines of `kernel::loft_rail_polyline`. A 3D curve
+/// known only as its points is those points either way.
+fn rail_polylines_by(doc: &Document, st: &ModelState, rails: &[crate::SweepRail], consumer: u64, start: Vec3, fine: bool) -> Result<Vec<Vec<Vec3>>> {
     if rails.len() > kernel::MAX_LOFT_RAILS {
         return Err(DocError::Invalid(format!("a loft takes 1…{} guide rails (a sweep one or two)", kernel::MAX_LOFT_RAILS)));
     }
@@ -24994,8 +25015,12 @@ pub(crate) fn rail_polylines(doc: &Document, st: &ModelState, rails: &[crate::Sw
                 curves.push(PathCurve { ss: ss.clone(), id: id.to_string() });
             }
             match path_points(&curves, start)? {
+                Some(path) if fine => Ok(kernel::loft_rail_polyline(&kernel::path_segs(&path)?)?),
                 Some(path) => Ok(kernel::point_path_points(&path)),
-                None => Ok(kernel::path_polyline(&path_segments_at(&curves, start, None)?)?),
+                None => {
+                    let segs = path_segments_at(&curves, start, None)?;
+                    Ok(if fine { kernel::loft_rail_polyline(&segs)? } else { kernel::path_polyline(&segs)? })
+                }
             }
         })
         .collect()

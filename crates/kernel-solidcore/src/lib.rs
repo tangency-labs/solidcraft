@@ -392,6 +392,7 @@ pub use build::SEAM_ANGLE;
 pub use build::canonical_revolve_axis;
 pub use build::half_planes_about;
 pub use build::level_on_plane;
+pub use build::loft_rail_polyline;
 pub use build::offset_loop;
 pub use build::path_nearest;
 pub use build::path_plane_normal;

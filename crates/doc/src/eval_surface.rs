@@ -1239,7 +1239,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 }
                 // The loft through the sections' own curves.
                 let made = (|| -> Result<_> {
-                    let rails = crate::eval::rail_polylines(doc, st, rails, f.component, start)?;
+                    let rails = crate::eval::loft_rail_polylines(doc, st, rails, f.component, start)?;
                     let fit = crate::eval::loft_rail_fit(*rail_fit, *rails_leaning, rails.len());
                     // The pieces of one drawn curve are one curve for the loft (#17014).
                     Ok(if *faced {
@@ -1305,7 +1305,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 } else {
                     // The rails run from the end at the first section.
                     let start = secs.first().and_then(|(p, c)| c.first().map(|seg| p.to_world(seg.start()))).unwrap_or_default();
-                    crate::eval::rail_polylines(doc, st, rails, f.component, start)?
+                    crate::eval::loft_rail_polylines(doc, st, rails, f.component, start)?
                 };
                 let fit = crate::eval::loft_rail_fit(*rail_fit, *rails_leaning, rails.len());
                 let shaped: Vec<super::loft_shape::ShapeSection> =

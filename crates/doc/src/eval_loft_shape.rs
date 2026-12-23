@@ -693,7 +693,7 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             let sections: Vec<ShapeSection> = found.iter().map(|(ss, segs)| ShapeSection { ss, segs: segs.as_slice() }).collect();
             let joins: Vec<Vec<bool>> = sections.iter().map(|s| super::surface::section_joins(s.ss, s.segs)).collect();
             let rails = match sections.first().and_then(|s| s.segs.first().map(|seg| s.ss.plane.to_world(seg.start()))) {
-                Some(start) if !rails.is_empty() => super::rail_polylines(doc, st, rails, component, start)?,
+                Some(start) if !rails.is_empty() => super::loft_rail_polylines(doc, st, rails, component, start)?,
                 _ => Vec::new(),
             };
             // The frames of the loft as it is built: through the outlines, without rails (a loft
@@ -740,7 +740,7 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             let sections: Vec<ShapeSection> = found.iter().map(|(ss, segs)| ShapeSection { ss, segs: segs.as_slice() }).collect();
             let joins: Vec<Vec<bool>> = sections.iter().map(|s| super::surface::section_joins(s.ss, s.segs)).collect();
             let rails = match sections.first().and_then(|s| s.segs.first().map(|seg| s.ss.plane.to_world(seg.start()))) {
-                Some(start) if !rails.is_empty() => super::rail_polylines(doc, st, rails, component, start)?,
+                Some(start) if !rails.is_empty() => super::loft_rail_polylines(doc, st, rails, component, start)?,
                 _ => Vec::new(),
             };
             // The frames of the sheet as it is built, through the same sections and rails.

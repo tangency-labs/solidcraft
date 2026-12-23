@@ -760,6 +760,14 @@ pub fn path_polyline(_path: &[PathSeg]) -> Result<Vec<Vec3>> {
     refused("path polyline")
 }
 
+/// A loft's guide rail as a polyline.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_rail_polyline(_path: &[PathSeg]) -> Result<Vec<Vec3>> {
+    refused("loft rail polyline")
+}
+
 /// The least and the most of `to`'s level above `sketch` less `from`'s over the profiles' outer
 /// loops (`solidcore_ops::prism::plane_gap`).
 ///
