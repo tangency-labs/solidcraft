@@ -423,14 +423,15 @@ fn square_sided(body: &Body, picked: &[(usize, usize)], distance: f64) -> Result
         let (ops, order) = &*form;
         let (made, edit) =
             solidcore_ops::extend::extend_sheet_square(ops, order, edge, distance).map_err(|e| square_refused(e, *middle, distance))?;
-        let (rec, _) = made.to_record().map_err(|e| KernelError::Failed(format!("extend: {e}")))?;
+        let (rec, _) = made.to_record().map_err(|e| crate::body::ops_failure("extend", e))?;
         let step = crate::record::body_from_ops_edit(rec, edit, &BTreeSet::from([0]), &out)?;
         out = if n == 0 { step } else { crate::record::after(step, &out, &counts) };
     }
     Ok(out)
 }
 
-/// solidcore-ops' refusal of a square-sided extension of the edge at `p` as the kernel's error.
+/// solidcore-ops' refusal of a square-sided extension of the edge at `p` as the kernel's error;
+/// an internal failure or stopped work keeps its kind ([`crate::body::ops_failure`]).
 fn square_refused(e: solidcore_ops::Error, p: Vec3, distance: f64) -> KernelError {
     match e {
         solidcore_ops::Error::Unsupported(why) => {
@@ -442,7 +443,7 @@ fn square_refused(e: solidcore_ops::Error, p: Vec3, distance: f64) -> KernelErro
         solidcore_ops::Error::NotExact => {
             KernelError::Invalid(format!("the edge at {p} cannot be extended exactly {distance} mm: its offset is not within the kernel's tolerance"))
         }
-        e => KernelError::Failed(format!("extend: {e}")),
+        e => crate::body::ops_failure("extend", e),
     }
 }
 
