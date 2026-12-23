@@ -88,35 +88,40 @@ pub fn left_open_parts(text: &str) -> Option<LeftOpenParts<'_>> {
     [one(text), both(text), more(text)].into_iter().flatten().min_by_key(|p| p.before.len())
 }
 
+/// `at` as [`point`] writes one: three numbers.
 fn is_point(at: &str) -> bool {
-    at.starts_with('(') && at.ends_with(')') && !at.contains('`')
+    let Some(inner) = at.strip_prefix('(').and_then(|at| at.strip_suffix(')')) else { return false };
+    inner.split(", ").count() == 3 && inner.split(", ").all(is_number)
 }
 
-fn is_width(width: &str) -> bool {
-    width.parse::<f64>().is_ok()
+fn is_number(n: &str) -> bool {
+    n.parse::<f64>().is_ok()
+}
+
+/// The name at the start of `text`, the point it is near, and what follows `end` after the point.
+/// A name can hold the words that come after it, so it runs to the first ones a point follows.
+fn named<'a>(text: &'a str, end: &str) -> Option<(&'a str, &'a str, &'a str)> {
+    text.match_indices(NEAR).find_map(|(i, words)| {
+        let name = text.get(..i)?;
+        let (at, rest) = text.get(i + words.len()..)?.split_once(end)?;
+        is_point(at).then_some((name, at, rest))
+    })
 }
 
 fn one(text: &str) -> Option<LeftOpenParts<'_>> {
     let (before, rest) = text.split_once(ONE)?;
-    let (body, rest) = rest.split_once(NEAR)?;
-    let (at, rest) = rest.split_once(STOPS)?;
+    let (body, at, rest) = named(rest, STOPS)?;
     let (width, rest) = rest.split_once(SHORT_OF)?;
     let (other, after) = rest.split_once(ONE_END)?;
-    (is_point(at) && is_width(width)).then_some(LeftOpenParts { before, said: LeftOpenText::One { body, at, width, other }, after })
+    is_number(width).then_some(LeftOpenParts { before, said: LeftOpenText::One { body, at, width, other }, after })
 }
 
 fn both(text: &str) -> Option<LeftOpenParts<'_>> {
     let (before, rest) = text.split_once(BOTH)?;
-    let (body, rest) = rest.split_once(NEAR)?;
-    let (at, rest) = rest.split_once(AND)?;
-    let (other, rest) = rest.split_once(NEAR)?;
-    let (other_at, rest) = rest.split_once(STOP)?;
+    let (body, at, rest) = named(rest, AND)?;
+    let (other, other_at, rest) = named(rest, STOP)?;
     let (width, after) = rest.split_once(BOTH_END)?;
-    (is_point(at) && is_point(other_at) && is_width(width)).then_some(LeftOpenParts {
-        before,
-        said: LeftOpenText::Both { body, at, other, other_at, width },
-        after,
-    })
+    is_number(width).then_some(LeftOpenParts { before, said: LeftOpenText::Both { body, at, other, other_at, width }, after })
 }
 
 fn more(text: &str) -> Option<LeftOpenParts<'_>> {
@@ -166,6 +171,21 @@ mod tests {
             assert_eq!(left_open_parts(rest), None);
         }
         assert_eq!(left_open(&[]), None);
+    }
+
+    /// A surface's name can hold the words that follow it in the sentence: it is read whole.
+    #[test]
+    fn a_name_that_holds_the_words_after_it_is_read_whole() {
+        let at = "(3.000, 0.000, 10.000)";
+        let there = Some(Vec3::new(0.0, 3.0, 10.0));
+        for (a, b) in [("A` near B", "C"), ("A", "B` near C"), ("A` near (1, 2)", "B` near C` near D")] {
+            let text = left_open(&[gap(a, b, None, 3.0), gap(a, b, there, 2.0)]).unwrap();
+            let first = left_open_parts(&text).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!(first.said, LeftOpenText::One { body: a, at, width: "3", other: b }, "{text}");
+            let second = left_open_parts(first.after).unwrap_or_else(|| panic!("{text}"));
+            let said = LeftOpenText::Both { body: a, at, other: b, other_at: "(0.000, 3.000, 10.000)", width: "2" };
+            assert_eq!((second.before, second.said, second.after), (" ", said, ""), "{text}");
+        }
     }
 
     /// A width keeps three significant digits however small it is.

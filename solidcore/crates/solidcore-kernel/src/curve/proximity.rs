@@ -85,8 +85,9 @@
 //! an arc of one, each piece between knots by
 //! [`hausdorff_about_circle`](crate::nurbs::circle_deviation::hausdorff_about_circle) (in
 //! [`Curve::proved_near`], with an allowance of its own); for two B-splines,
-//! [`certified_hausdorff`](crate::nurbs::crv_deviation::certified_hausdorff) over the run. Where
-//! neither holds, the tubes decide.
+//! [`certified_hausdorff`](crate::nurbs::crv_deviation::certified_hausdorff) over the run. That
+//! bound cuts both whole curves into their Bézier pieces, so it is asked of [`MAX_PIECES`] control
+//! points at most, the two together. Where neither holds, the tubes decide.
 //!
 //! Deviations: not a port. Curves of other kinds (offset, composite, iso, projected and
 //! curve-on-surface curves, a Hermite curve, a conic without its B-spline) have no hull
@@ -119,6 +120,10 @@ pub const CROSSING_WINDOWS: usize = 8;
 
 /// The most pieces tried for one bound.
 pub const MAX_PIECES: usize = 4096;
+
+/// The most control points of two B-splines together that [`Curve::certified_overlap`] bounds
+/// whole: as many as the pieces tried for one tube bound.
+const SPLINE_POINTS: usize = MAX_PIECES;
 
 /// The most work [`Curve::certified_overlap`] gives the proof of one run about a circle.
 const CIRCLE_WORK: usize = 2_000_000;
@@ -1535,13 +1540,18 @@ impl Curve {
         let certified = match (self.kind(), other.kind()) {
             (CurveKind::BSpline(a), CurveKind::BSpline(b)) => {
                 match (a.nurb.as_ref(), b.nurb.as_ref()) {
-                    (Some(a), Some(b)) => crate::nurbs::crv_deviation::certified_hausdorff(
-                        a,
-                        [mine.min(), mine.max()],
-                        b,
-                        [theirs.min(), theirs.max()],
-                    )
-                    .is_ok_and(|bound| bound <= radius),
+                    (Some(a), Some(b))
+                        if a.cpts().len().saturating_add(b.cpts().len()) <= SPLINE_POINTS =>
+                    {
+                        k.check_cancelled(OP)?;
+                        crate::nurbs::crv_deviation::certified_hausdorff(
+                            a,
+                            [mine.min(), mine.max()],
+                            b,
+                            [theirs.min(), theirs.max()],
+                        )
+                        .is_ok_and(|bound| bound <= radius)
+                    }
                     _ => false,
                 }
             }
@@ -2212,6 +2222,44 @@ mod tests {
             .certified_overlap(&k, &whole, &spline(0.0, 0.01), &whole, 1e-6)
             .unwrap();
         assert!(matches!(bowed, Overlap::Unproved(_)), "{bowed:?}");
+    }
+
+    /// The splines' bound is asked of so many control points at most. Two copies of a cubic drawn
+    /// along half a circle of radius 500 (1571 mm), at 1e-6: with half of [`SPLINE_POINTS`] each
+    /// they are proved; with one more each only the tubes are left, whose pieces of about
+    /// sqrt(8 * 500 * 1e-6) = 0.06 mm would be over 20000, and they give up.
+    #[test]
+    fn splines_of_too_many_points_are_left_to_the_tubes() {
+        use crate::nurbs::crv_basic::Curve as Nurb;
+        use crate::nurbs::math::{CPoint, NOW};
+        let k = Kernel::default();
+        let half = SPLINE_POINTS / 2;
+        for (count, proved) in [(half, true), (half + 1, false)] {
+            let number = |i: usize| f64::from(u32::try_from(i).unwrap());
+            let points = (0..count).map(|i| {
+                let turn = std::f64::consts::PI * number(i) / number(count - 1);
+                CPoint::new(500.0 * det::cos(turn), 500.0 * det::sin(turn), 0.0, NOW)
+            });
+            let last = number(count - 3);
+            let mut knots = vec![0.0; 4];
+            knots.extend((1..count - 3).map(number));
+            knots.extend([last; 4]);
+            let nurb = Nurb::new(points.collect(), 3, knots).unwrap();
+            let curve = || Curve::from(BSplineCurve::from_nurb(nurb.clone(), 3, true));
+            let (a, b) = (curve(), curve());
+            let whole = a.natural_interval();
+            let run = a.certified_overlap(&k, &whole, &b, &whole, 1e-6).unwrap();
+            assert_eq!(
+                matches!(run, Overlap::Proved(_)),
+                proved,
+                "{count}: {run:?}"
+            );
+            assert_eq!(
+                matches!(run, Overlap::Unproved(_)),
+                !proved,
+                "{count}: {run:?}"
+            );
+        }
     }
 
     /// An arc and its chord share their ends but part by the sagitta between them: at a

@@ -806,64 +806,126 @@ fn corner_slots(
     Ok(())
 }
 
-/// A gap while [`one_per_gap`] gathers the slots found at it.
-struct Gap {
+/// A slot with what tells whether another is at the same gap ([`one_per_gap`]).
+struct Found {
+    slot: OpenSlot,
     members: [Option<usize>; 2],
     /// Its short edges, and their vertices.
     edges: Vec<EdgeId>,
     vertices: Vec<VertexId>,
-    /// The widest slot found at it.
-    widest: OpenSlot,
 }
 
-/// `found` with one slot per gap, the widest: slots with a short edge in common are one (a side
-/// short of the line where two others meet is short of both), and so are those between the same
-/// two members whose short edges meet at a vertex (a gap that runs on across several faces).
+impl Found {
+    /// Whether the two are at one gap: they have a short edge in common (a side short of the line
+    /// where two others meet is short of both), or are between the same two members and their
+    /// short edges meet at a vertex (a gap that runs on across several faces).
+    fn meets(&self, other: &Found) -> bool {
+        self.edges.iter().any(|e| other.edges.contains(e))
+            || (self.members == other.members
+                && self.vertices.iter().any(|v| other.vertices.contains(v)))
+    }
+}
+
+/// `found` with one slot per gap, the widest: slots that meet ([`Found::meets`]), directly or
+/// through others, are at one.
 fn one_per_gap(
     brep: &Brep,
     member: &BTreeMap<FaceId, usize>,
-    mut found: Vec<OpenSlot>,
+    found: Vec<OpenSlot>,
 ) -> Result<Vec<OpenSlot>> {
+    let mut all = Vec::new();
+    for slot in found {
+        let mut members = [
+            member.get(&slot.short.face).copied(),
+            member.get(&slot.other).copied(),
+        ];
+        members.sort_unstable();
+        let mut edges = Vec::new();
+        let mut vertices = Vec::new();
+        for side in std::iter::once(&slot.short).chain(slot.other_short.as_ref()) {
+            let (start, end) = edge::start_end_vertices(brep, side.edge)?;
+            edges.push(side.edge);
+            vertices.extend(start.into_iter().chain(end));
+        }
+        all.push(Found {
+            slot,
+            members,
+            edges,
+            vertices,
+        });
+    }
+    Ok(widest_of_each(all))
+}
+
+/// The widest slot of each group of `found` that meet, directly or through others.
+fn widest_of_each(mut found: Vec<Found>) -> Vec<OpenSlot> {
     // A gap both sides are short at is told with both, so it goes before one as wide with one.
     found.sort_by(|a, b| {
+        let (a, b) = (&a.slot, &b.slot);
         b.gap
             .total_cmp(&a.gap)
             .then(b.other_short.is_some().cmp(&a.other_short.is_some()))
             .then(a.short.edge.cmp(&b.short.edge))
             .then(a.other.cmp(&b.other))
     });
-    let mut gaps: Vec<Gap> = Vec::new();
+    // Each group with its widest first. A slot that meets several makes them one, in the place of
+    // the first of them, whose widest is the widest of all.
+    let mut gaps: Vec<Vec<Found>> = Vec::new();
     for s in found {
-        let mut members = [
-            member.get(&s.short.face).copied(),
-            member.get(&s.other).copied(),
-        ];
-        members.sort_unstable();
-        let mut edges = Vec::new();
-        let mut vertices = Vec::new();
-        for side in std::iter::once(&s.short).chain(s.other_short.as_ref()) {
-            let (start, end) = edge::start_end_vertices(brep, side.edge)?;
-            edges.push(side.edge);
-            vertices.extend(start.into_iter().chain(end));
-        }
-        let same = gaps.iter_mut().find(|g| {
-            g.edges.iter().any(|e| edges.contains(e))
-                || (g.members == members && g.vertices.iter().any(|v| vertices.contains(v)))
-        });
-        match same {
-            Some(g) => {
-                g.edges.extend(edges);
-                g.vertices.extend(vertices);
-            }
-            None => gaps.push(Gap {
-                members,
-                edges,
-                vertices,
-                widest: s,
-            }),
-        }
+        let (meeting, mut apart): (Vec<_>, Vec<_>) = std::mem::take(&mut gaps)
+            .into_iter()
+            .partition(|g: &Vec<Found>| g.iter().any(|f| f.meets(&s)));
+        let mut one: Vec<Found> = meeting.into_iter().flatten().collect();
+        one.push(s);
+        apart.push(one);
+        gaps = apart;
     }
-    let mut out: Vec<OpenSlot> = gaps.into_iter().map(|g| g.widest).collect();
+    let mut out: Vec<OpenSlot> = gaps
+        .iter()
+        .filter_map(|g| g.first().map(|f| f.slot))
+        .collect();
     out.sort_by(|a, b| a.short.edge.cmp(&b.short.edge).then(a.other.cmp(&b.other)));
-    Ok(out)
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two gaps joined by a narrower slot that meets both are one gap, told at its widest: the
+    /// slots of 3 and 2 have no edge or vertex in common, and the one of 1 has a vertex of each.
+    /// Between other members a common vertex joins nothing, and a common edge does.
+    #[test]
+    fn a_slot_that_meets_two_gaps_makes_them_one() {
+        let slot = |edge: u32, members: [usize; 2], vertices: [u32; 2], gap: f64| Found {
+            slot: OpenSlot {
+                short: ShortSide {
+                    edge: EdgeId::from_index(edge),
+                    face: FaceId::from_index(edge),
+                    at: Point3::new(0.0, 0.0, 0.0),
+                },
+                other: FaceId::from_index(9),
+                other_short: None,
+                gap,
+            },
+            members: members.map(Some),
+            edges: vec![EdgeId::from_index(edge)],
+            vertices: vertices.map(VertexId::from_index).to_vec(),
+        };
+        let widths = |found: Vec<Found>| -> Vec<f64> {
+            widest_of_each(found).iter().map(|s| s.gap).collect()
+        };
+        let (a, b) = ([0, 1], [0, 2]);
+        let ends = || vec![slot(1, a, [1, 2], 2.0), slot(3, a, [3, 4], 3.0)];
+        assert_eq!(widths(ends()), [2.0, 3.0]);
+        let mut joined = ends();
+        joined.push(slot(2, a, [2, 3], 1.0));
+        assert_eq!(widths(joined), [3.0]);
+        let mut others = ends();
+        others.push(slot(2, b, [2, 3], 1.0));
+        assert_eq!(widths(others), [2.0, 1.0, 3.0]);
+        let mut edge = ends();
+        edge.push(slot(1, b, [1, 2], 1.0));
+        assert_eq!(widths(edge), [2.0, 3.0]);
+    }
 }

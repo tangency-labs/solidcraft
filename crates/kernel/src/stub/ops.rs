@@ -2466,7 +2466,7 @@ pub fn faces_crossed_from(_solid: &Body, _sheet: &Body, _at: Vec3, _kept: Vec3, 
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn sewn_beside_shared_edge(_sewn: &Body) -> Result<Option<usize>> {
+pub fn sewn_beside_shared_edge(_sewn: &Body, _tol: f64) -> Result<Option<usize>> {
     refused("an edge beside a shared one")
 }
 
@@ -2476,6 +2476,12 @@ pub fn sewn_beside_shared_edge(_sewn: &Body) -> Result<Option<usize>> {
 /// Always, in the stub build.
 pub fn sewn_open_slots(_sewn: &Body, _tol: f64) -> Result<Vec<OpenSlot>> {
     refused("the gaps a stitch leaves open")
+}
+
+/// The distance a stitch asked for `tol` pairs edges at: `tol` itself, as the stub build sews none.
+#[must_use]
+pub fn stitch_distance(_bodies: &[&Body], tol: f64) -> f64 {
+    tol
 }
 
 /// The seams two surface bodies were sewn along in `sewn`, each as its edges.

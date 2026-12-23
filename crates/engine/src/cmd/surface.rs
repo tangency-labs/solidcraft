@@ -4240,9 +4240,9 @@ mod tests {
         let lean = 15.0_f64.to_radians();
         for swap in [false, true] {
             let mut s = Session::default();
-            rectangle(&mut s, "SheetA", [[3.0, 0.0, 0.0], X, [0.0, lean.sin(), lean.cos()]], 37.0, 20.0 / lean.cos());
+            rectangle(&mut s, "SheetA", [[3.0, 0.0, 0.0], X, [0.0, lean.det_sin(), lean.det_cos()]], 37.0, 20.0 / lean.det_cos());
             rectangle(&mut s, "SheetB", [[0.0, 40.0, 0.0], [0.0, -1.0, 0.0], Z], 37.0, 20.0);
-            let (a, b) = (json!([20.0, 10.0 * lean.tan(), 10.0]), json!([0, 20, 10]));
+            let (a, b) = (json!([20.0, 10.0 * lean.det_tan(), 10.0]), json!([0, 20, 10]));
             let (body, with, keep, keep_with) = if swap { ("SheetB", "SheetA", b, a) } else { ("SheetA", "SheetB", a, b) };
             let reply = run(
                 &mut s,
@@ -4252,11 +4252,11 @@ mod tests {
             let said = reply["warning"].as_str().unwrap_or_else(|| panic!("{reply}"));
             let (sides, width) = gap_named(said);
             let [(short, [x, y, z])] = &sides[..] else { panic!("{said}") };
-            assert!(short == "SheetB" && *x == 0.0 && *y == 3.0 && (z - 3.0 / (18.0 * lean.tan())).abs() < 1e-3, "{said}");
+            assert!(short == "SheetB" && *x == 0.0 && *y == 3.0 && (z - 3.0 / (18.0 * lean.det_tan())).abs() < 1e-3, "{said}");
             assert_eq!(width, 3.0, "{said}");
             // SheetB is 37 x 20 less what is behind SheetA above the triangle; SheetA is 40 wide.
-            let behind = 0.5 * (20.0 - 3.0 / lean.tan()) * (20.0 * lean.tan() - 3.0);
-            let want = 40.0 * 20.0 / lean.cos() + 740.0 - behind;
+            let behind = 0.5 * (20.0 - 3.0 / lean.det_tan()) * (20.0 * lean.det_tan() - 3.0);
+            let want = 40.0 * 20.0 / lean.det_cos() + 740.0 - behind;
             assert!((total_area(&s) - want).abs() < 1e-3, "{} for {want}", total_area(&s));
         }
     }
@@ -4410,7 +4410,7 @@ mod tests {
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "surface.patch", json!({"sketch": "Base sketch", "body_name": "Base"}));
         rectangle(&mut s, "Wall", [[-30.0, 20.0, 3.0], X, Z], 60.0, 17.0);
-        let segment = 625.0 * 0.8_f64.acos() - 20.0 * 15.0;
+        let segment = 625.0 * 0.8_f64.det_acos() - 20.0 * 15.0;
         trimmed(&mut s, "a disc", [0.0; 3], 625.0 * pi - segment + 1200.0);
     }
 
