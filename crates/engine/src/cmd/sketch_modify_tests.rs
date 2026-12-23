@@ -10664,6 +10664,11 @@ fn break_on_a_curve_that_nothing_crosses_says_what_it_needs() {
     }
     assert!(refuse(&mut s, &circle, [80.0, 10.0]).contains(BREAK_NEEDS_TWO_PLACES));
     run(&mut s, "sketch.point", json!({"point": format!("on:{circle}:70,0")}));
+    // No points given is another mistake: these curves have places to break at.
+    for curve in [&spline, &line, &circle] {
+        let error = s.execute("sketch.break", &json!({"curve": curve, "points": []})).unwrap_err().to_string();
+        assert!(!error.contains(BREAK_NEEDS_A_PLACE) && !error.contains(BREAK_NEEDS_TWO_PLACES), "{curve}: {error}");
+    }
     for (curve, at) in [(spline, [30.0, 8.0]), (line, [30.0, -20.0]), (circle, [80.0, 10.0])] {
         let result = run(&mut s, "sketch.break", json!({"curve": curve, "at": at}));
         assert_eq!(ids(&result["curves"]).len(), 2, "{curve}: {result}");
