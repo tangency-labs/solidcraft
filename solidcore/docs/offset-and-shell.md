@@ -572,7 +572,8 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   `solidcore-ops/src/offset/tests.rs`). The open face must hold the strip up to the crossing
   (`holds`): its other edges stay farther from the tangent edge than the crossing does, an
   edge that starts on the tangent edge counting as a side of the strip by its other end.
-  A dome cut off or split below the crossing is bridged. The case is decided before any
+  A dome cut off below the crossing is bridged, and one split below it is made one face first
+  (§7, an open face split into pieces of one surface). The case is decided before any
   edge is built.
 - **The cancellation** (`offset_executive/cancel.rs`, `coincident_opposites`) comes just before
   the merge: where two insets lie on one plane and face opposite ways, they enclose no cavity,
@@ -991,6 +992,25 @@ the far side's cavity ending under material whose own inset left none there, a w
 than the one asked for. From the wall at which N1's and N2's insets no longer meet at all
 (5/8 in the example) the near side's inset is refused: its faces part along E, which is the
 arrangement's job (§5.1).
+
+**An open face split into pieces of one surface** (`offset_executive/open_splits.rs`). A wall's
+offset that runs straight on into an open face is mated to the one open face beside it (§5.2). A
+dome split into a band and a cap below the crossing did not hold it, and one split upright into
+halves was refused. An edge between two open faces on one surface
+(`Surface::same_analytic_surface`) bounds nothing in the cavity. So where a wall's crossing is
+certified, the open faces on that surface that follow each other edge to edge are joined on the
+private copy the cavity is made from (`run_shell_offset`), before anything is offset. The input
+keeps its split, and so does the result. The pieces of a sphere are first given one seam, and the
+joined sphere is placed about the wall's axis, so that no pole lies beside its rim. The joined
+copy stands only where no wall loses a crossing it had and, where some lacked theirs, one gains
+it; where each edge keeps to ten times the body's tolerance (or its own, if larger); and where the
+joined face passes the trimming check. Otherwise the faces stay as they were. A shell refused with
+the pieces joined, and with the seams turned clear, is made again with the pieces apart
+(`shell_brep_simple_reporting`): a block open at a round along one edge builds with the round in
+two pieces and is refused with it in one, as the two walls' insets meet before either reaches the
+opening (`a_block_open_at_a_split_round_shells_with_its_walls_cut_square`)
+(`a_capsule_open_at_a_split_dome_keeps_the_dome_up_to_the_inner_wall`,
+`solidcore-ops/src/offset/tests.rs`).
 
 `shell_brep_simple` (`offset_executive/p2.rs`), the entry every caller's shell goes through, first
 turns the seam of each cone or cylinder face whose loops are a band and holes about its axis to

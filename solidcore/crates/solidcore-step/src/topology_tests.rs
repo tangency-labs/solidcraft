@@ -4312,12 +4312,26 @@ fn a_void_of_no_volume_is_left_out() {
     let s = one_solid(&w.file(&[solid]));
     assert_eq!(counts(&s.brep), [2, 1, 6, 12, 8]);
     assert!(s.notes.iter().any(|n| n.starts_with("1 voids of no volume left out")), "{:?}", s.notes);
+    // The four faces are named once, together.
+    let gone: Vec<_> = s.notes.iter().filter(|n| n.contains("not imported")).collect();
+    assert_eq!(gone.len(), 1, "{:?}", s.notes);
+    assert!(gone[0].starts_with("4 faces not imported: its flat void shell"), "{gone:?}");
     for face in faces {
-        let prefix = format!("face #{face} not imported:");
-        let notes: Vec<_> = s.notes.iter().filter(|n| n.starts_with(&prefix)).collect();
-        assert_eq!(notes.len(), 1, "{:?}", s.notes);
-        assert!(notes[0].contains("flat void shell"), "{:?}", notes);
+        assert!(gone[0].contains(&format!("#{face}")), "{gone:?}");
     }
+}
+
+/// Sixty faces left out for one reason are one note, naming ten of them; a face with a reason of its
+/// own and the other notes keep their text and order.
+#[test]
+fn faces_left_out_for_one_reason_share_a_note() {
+    let mut notes = vec!["gap healed".to_string()];
+    notes.extend((1..=60).map(|id| format!("face #{id} not imported: no area")));
+    notes.insert(3, "face #99 not imported: flat".to_string());
+    notes.push("1 void left out".to_string());
+    let named = (1..=10).map(|id| format!("#{id}")).collect::<Vec<_>>().join(", ");
+    let shared = format!("60 faces not imported: no area (faces {named} and 50 more)");
+    assert_eq!(one_note_per_reason(notes), ["gap healed", shared.as_str(), "face #99 not imported: flat", "1 void left out"]);
 }
 
 fn tetrahedron_with_doubled_voids(triangles: &[([usize; 3], V)]) -> Solid {
@@ -5799,6 +5813,126 @@ fn surfaces_of_extrusion_read_as_splines_or_cylinders() {
         assert_eq!(counts(&s.brep), [2, 1, 3, 3, 2], "{variant}");
         assert!(s.brep.faces.iter().any(|f| matches!(f.surface, BSurface::Cylinder { radius, .. } if (radius - 5.0).abs() < 1e-12)), "{variant}");
         faces_away(&s.brep, 0, |q| [1.0, 2.0, q[2].clamp(1.0, 9.0)]);
+    }
+}
+
+/// The block 40 × 30 × 20 with its four vertical edges rounded by quarter ellipses (0.2 along x,
+/// 0.12 along y), its corner walls `SURFACE_OF_LINEAR_EXTRUSION`s of the ellipses, written with
+/// its least corner at `o`, uncertainty 1e-6 mm; read as one solid.
+fn elliptic_block(o: V) -> Solid {
+    let (rx, ry, wd, dp, h) = (0.2, 0.12, 40.0, 30.0, 20.0);
+    let at = |x: f64, y: f64, z: f64| [o[0] + x, o[1] + y, o[2] + z];
+    let q = [(rx, 0.0), (wd - rx, 0.0), (wd, ry), (wd, dp - ry), (wd - rx, dp), (rx, dp), (0.0, dp - ry), (0.0, ry)];
+    // the corners: the edge from q[i] to q[i + 1] turns about the centre given
+    let centre = |i: usize| match i {
+        1 => Some((wd - rx, ry)),
+        3 => Some((wd - rx, dp - ry)),
+        5 => Some((rx, dp - ry)),
+        7 => Some((rx, ry)),
+        _ => None,
+    };
+    let mut w = W::default();
+    let lo: Vec<(u64, V)> = q.iter().map(|&(x, y)| (w.vertex(at(x, y, 0.0)), at(x, y, 0.0))).collect();
+    let hi: Vec<(u64, V)> = q.iter().map(|&(x, y)| (w.vertex(at(x, y, h)), at(x, y, h))).collect();
+    let ellipse = |w: &mut W, (cx, cy): (f64, f64), z: f64| {
+        let a = w.axis(at(cx, cy, z), [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        w.add(format!("ELLIPSE('',#{a},{},{})", real(rx), real(ry)))
+    };
+    let (mut lo_e, mut hi_e, mut up) = (Vec::new(), Vec::new(), Vec::new());
+    for i in 0..8 {
+        let j = (i + 1) % 8;
+        up.push(w.line_edge(lo[i], hi[i], true, 1.0));
+        for (z, vs, out) in [(0.0, &lo, &mut lo_e), (h, &hi, &mut hi_e)] {
+            let e = match centre(i) {
+                Some(c) => {
+                    let curve = ellipse(&mut w, c, z);
+                    w.add(format!("EDGE_CURVE('',#{},#{},#{curve},.T.)", vs[i].0, vs[j].0))
+                }
+                None => w.line_edge(vs[i], vs[j], true, 1.0),
+            };
+            out.push(e);
+        }
+    }
+    let mut faces = Vec::new();
+    for i in 0..8 {
+        let j = (i + 1) % 8;
+        let surface = match centre(i) {
+            Some(c) => {
+                let curve = ellipse(&mut w, c, 0.0);
+                let z = w.dir([0.0, 0.0, 1.0]);
+                let v = w.add(format!("VECTOR('',#{z},{})", real(h)));
+                w.add(format!("SURFACE_OF_LINEAR_EXTRUSION('',#{curve},#{v})"))
+            }
+            None => {
+                let (a, b) = (q[i], q[j]);
+                let l = det::hypot(b.0 - a.0, b.1 - a.1);
+                let d = [(b.0 - a.0) / l, (b.1 - a.1) / l, 0.0];
+                w.plane(at(a.0, a.1, 0.0), [d[1], -d[0], 0.0], d)
+            }
+        };
+        let oes = [w.oe(lo_e[i], true), w.oe(up[j], true), w.oe(hi_e[i], false), w.oe(up[i], false)];
+        let b = w.bound(&oes, true, true);
+        faces.push(w.face(&[b], surface, true));
+    }
+    let bottom: Vec<u64> = (0..8).rev().map(|i| w.oe(lo_e[i], false)).collect();
+    let top: Vec<u64> = (0..8).map(|i| w.oe(hi_e[i], true)).collect();
+    for (oes, z, n) in [(bottom, 0.0, -1.0), (top, h, 1.0)] {
+        let plane = w.plane(at(0.0, 0.0, z), [0.0, 0.0, n], [1.0, 0.0, 0.0]);
+        let b = w.bound(&oes, true, true);
+        faces.push(w.face(&[b], plane, true));
+    }
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('',#{shell})"));
+    one_solid(&w.file_with_uncertainty(&[solid], 1e-6))
+}
+
+/// #34654: the reader pads each face's parameter box past the knots of its surface, so a corner
+/// wall's box holds a sliver of each neighbouring quarter of its ellipse. Shell reads the slivers
+/// from their whole spans, so the elliptic block hollows with every wall short of its least
+/// radius of curvature (`0.12^2 / 0.2 = 0.072`) as far from the origin as at it, and refuses a
+/// wall past it everywhere. (Read from slivers restricted to 2e-6 of their spans, the radius came
+/// out as small as 0.023 at 10,000 from the origin: walls of 0.04 and 0.06 were refused from
+/// 3,000, 0.06 from 1,000.)
+///
+/// The volume is the closed form's: the cavity is the profile's inward parallel by the wall
+/// `w` (area `A - L w + pi w^2` by Steiner's formula, `w` short of every radius of the convex
+/// profile) over the height `20 - w`. Its corner walls are the only faces not exact: offsets of
+/// the ellipse, which has no rational offset, fitted within the body's tolerance, so the volume
+/// is within that tolerance times their area, `(L_e - 2 pi w)(20 - w)` with `L_e` the ellipse's
+/// perimeter (each inner corner a quarter of it, shortened by `w pi / 2`).
+#[test]
+fn an_elliptic_block_shells_far_from_the_origin_as_at_it() {
+    let (rx, ry, h) = (0.2_f64, 0.12_f64, 20.0);
+    // the ellipse's perimeter: 2,000 Simpson steps of a smooth periodic integrand, far below 1e-12
+    let n = 2000;
+    let step = FRAC_PI_2 / f64::from(n);
+    let speed = |t: f64| {
+        let (s, c) = (det::sin(t), det::cos(t));
+        (rx * rx * s * s + ry * ry * c * c).sqrt()
+    };
+    let inner: f64 = (1..n).map(|i| speed(f64::from(i) * step) * if i % 2 == 1 { 4.0 } else { 2.0 }).sum();
+    let perimeter = 4.0 * (speed(0.0) + speed(FRAC_PI_2) + inner) * step / 3.0;
+    let area = 40.0 * 30.0 - 4.0 * rx * ry * (1.0 - PI / 4.0);
+    let length = 2.0 * (40.0 - 2.0 * rx) + 2.0 * (30.0 - 2.0 * ry) + perimeter;
+    for o in [[0.0; 3], [1000.0, -1000.0, 1000.0], [1e4, -1e4, 1e4]] {
+        let solid = elliptic_block(o);
+        let tol = solid.brep.tolerance;
+        for wall in [0.02, 0.04, 0.06, 0.0721, 0.0725] {
+            let (body, _) = solidcore_ops::Body::from_record(&solid.brep, false).unwrap();
+            let order = body.own_order();
+            let top = body.face_at(&order, [o[0] + 20.0, o[1] + 15.0, o[2] + h], 1e-6).unwrap().unwrap();
+            let made = solidcore_ops::shell(&body, &order, &[top], -wall);
+            if wall > 0.072 {
+                assert!(made.is_err(), "a wall of {wall} at {o:?} is past the least radius");
+                continue;
+            }
+            made.unwrap_or_else(|e| panic!("a wall of {wall} at {o:?}: {e:?}"));
+            assert!(body.check(solidcore_ops::check::CheckLevel::All).unwrap().is_valid(), "{wall} at {o:?}");
+            let want = h * area - (area - length * wall + PI * wall * wall) * (h - wall);
+            let fitted = (perimeter - 2.0 * PI * wall) * (h - wall);
+            let got = body.volume(1e-9).unwrap();
+            assert!((got - want).abs() <= tol * fitted, "{got} versus {want} ({wall} at {o:?}, tolerance {tol})");
+        }
     }
 }
 

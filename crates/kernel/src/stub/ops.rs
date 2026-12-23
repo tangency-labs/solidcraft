@@ -377,6 +377,14 @@ pub fn swept_volume(_b: &Body, _motion: &solidcraft_kernel_api::sweep::SolidMoti
     refused("swept volume")
 }
 
+/// Bodies that together are [`swept_volume`], not joined.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn swept_parts(_b: &Body, _motion: &solidcraft_kernel_api::sweep::SolidMotion) -> Result<Vec<Body>> {
+    refused("swept volume")
+}
+
 /// Sweep a planar region along a chain of path segments, keeping the profile perpendicular to
 /// the path; at sharp corners the walls meet in mitres.
 ///
@@ -852,13 +860,21 @@ pub fn helix_curve(_placement: &cad_geom::helix::HelixPlacement) -> Result<(soli
 }
 
 /// A loft through `sections` (2…50 closed loops, in order) that follows `centerline`, a chain
-/// of lines and arcs meeting tangent that crosses the plane of every section once, in the
+/// of lines, arcs and splines meeting tangent that crosses the plane of every section once, in the
 /// sections' order.
 ///
 /// # Errors
 /// Always, in the stub build.
 pub fn loft_along_centerline(_sections: &[(Plane, Loop2)], _centerline: &[PathSeg], _homogeneous_spacing: bool) -> Result<Body> {
     refused("loft along centerline")
+}
+
+/// The surface of a loft along a centerline, without its ends.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_sheet_along_centerline(_sections: &[(Plane, Loop2)], _centerline: &[PathSeg], _homogeneous_spacing: bool) -> Result<Body> {
+    refused("surface loft along centerline")
 }
 
 /// Whether `rail` (a polyline) runs through the middle of every one of `sections` (closed loops
@@ -1553,6 +1569,14 @@ pub fn offset_faces(_b: &Body, _at: &[Vec3], _distance: f64) -> Result<Body> {
 /// # Errors
 /// Always, in the stub build.
 pub fn shell(_b: &Body, _open: &[Vec3], _thickness: f64) -> Result<Body> {
+    refused("shell")
+}
+
+/// [`shell`], with each place where it left the wall thicker than asked.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn shell_with_walls(_b: &Body, _open: &[Vec3], _thickness: f64) -> Result<(Body, Vec<crate::ThickWall>)> {
     refused("shell")
 }
 

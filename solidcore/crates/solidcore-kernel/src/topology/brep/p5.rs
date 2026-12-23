@@ -106,7 +106,7 @@ use crate::topology::VertexuseId;
 use crate::topology::{
     vertex, Brep, EdgeId, FaceId, FaceuseId, LoopId, RegionId, ShellId, VertexId,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A pending topology allocation with attributes borrowed from a database reader.
 /// On failure/drop, detaches each attribute with native `bDoNotDelete = TRUE`
@@ -4024,6 +4024,16 @@ pub struct SqueezedFace {
     pub deleted_edges: Vec<EdgeId>,
 }
 
+/// Removes from both lists every edge that is in both: an edge the stitch made and then
+/// deleted again was only temporary. Each list keeps its order. Looks edges up in sets, so
+/// the cost is `O((n + d) log(n + d))`, not `O(n d)` (#35731).
+fn drop_shared_edges(new_edges: &mut Vec<EdgeId>, deleted_edges: &mut Vec<EdgeId>) {
+    let made: BTreeSet<EdgeId> = new_edges.iter().copied().collect();
+    let deleted: BTreeSet<EdgeId> = deleted_edges.iter().copied().collect();
+    new_edges.retain(|edge| !deleted.contains(edge));
+    deleted_edges.retain(|edge| !made.contains(edge));
+}
+
 /// Deletes a degenerate face and stitches its former boundary topology.
 pub fn squeeze_face(
     k: &mut Kernel,
@@ -4124,7 +4134,8 @@ pub(crate) fn squeeze_face_in(
         } else {
             (Vec::new(), Vec::new(), Vec::new())
         };
-        edges.retain(|edge| !edge.is_some_and(|e| deleted_edges.contains(&e)));
+        let gone: BTreeSet<EdgeId> = deleted_edges.iter().copied().collect();
+        edges.retain(|edge| !edge.is_some_and(|e| gone.contains(&e)));
         output.deleted_edges.extend_from_slice(&deleted_edges);
         vertices.clone_from(&surviving);
 
@@ -4148,13 +4159,7 @@ pub(crate) fn squeeze_face_in(
             Vec::new()
         };
 
-        let temporary: Vec<_> = new_edges
-            .iter()
-            .copied()
-            .filter(|edge| deleted_edges.contains(edge))
-            .collect();
-        new_edges.retain(|edge| !temporary.contains(edge));
-        deleted_edges.retain(|edge| !temporary.contains(edge));
+        drop_shared_edges(&mut new_edges, &mut deleted_edges);
         output.deleted_vertices.extend(deleted_vertices);
         output.deleted_edges.extend(deleted_edges);
         output.new_edges.extend(new_edges);
@@ -4841,6 +4846,20 @@ fn set_face_tolerance(
 mod tests {
     use super::*;
     use crate::topology::Vertex;
+
+    #[test]
+    fn edges_both_made_and_deleted_leave_both_lists_in_order() {
+        let e = EdgeId::from_index;
+        let mut made = vec![e(7), e(3), e(9), e(3), e(1)];
+        let mut deleted = vec![e(9), e(4), e(3), e(8), e(9)];
+        drop_shared_edges(&mut made, &mut deleted);
+        assert_eq!(made, vec![e(7), e(1)]);
+        assert_eq!(deleted, vec![e(4), e(8)]);
+        let (mut none, mut some) = (Vec::new(), vec![e(2), e(5)]);
+        drop_shared_edges(&mut none, &mut some);
+        assert!(none.is_empty());
+        assert_eq!(some, vec![e(2), e(5)]);
+    }
 
     #[test]
     fn a_failed_imprinted_squeeze_check_keeps_the_edge_and_a_cancel_stops() {
