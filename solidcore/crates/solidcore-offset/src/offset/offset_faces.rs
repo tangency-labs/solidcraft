@@ -5373,16 +5373,15 @@ impl OffsetFacesExecutive {
         );
         self.trimmed = TrimmedRounds::Follow;
         match second {
-            Err(e) if !e.is_unported_or_cancelled() => match first {
-                Some(first) => self.stand_by(first, refusal, reason, followed),
-                None => {
-                    self.refusal = OffsetFacesRefusal::None;
-                    self.reason.clear();
-                    self.offset_faces_editing(k, b, faces, distance)
-                }
-            },
-            r => r,
+            Err(e) if !e.is_unported_or_cancelled() => {}
+            r => return r,
         }
+        if let Some(first) = first {
+            return self.stand_by(first, refusal, reason, followed);
+        }
+        self.refusal = OffsetFacesRefusal::None;
+        self.reason.clear();
+        self.offset_faces_editing(k, b, faces, distance)
     }
 
     fn offset_faces_editing(
