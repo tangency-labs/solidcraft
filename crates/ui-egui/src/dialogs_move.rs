@@ -935,7 +935,7 @@ pub fn commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, Stri
                 if coordinates::active(d) {
                     // Absolute placements include the parent frame and any pending drag.
                     let start = app.session.occurrence_placement(path).map_err(|e| e.to_string())?.world;
-                    cmd_params["to_matrix"] = json!(matrix_rows(&mat_mul(&m, &start)));
+                    cmd_params["to_matrix"] = json!(matrix_rows(&cad_geom::affine::concat(&start, &m)));
                 } else if let Some(ref matrix) = matrix {
                     cmd_params["matrix"] = json!(matrix);
                     cmd_params["tolerance"] = json!(1e-6);

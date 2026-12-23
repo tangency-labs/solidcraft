@@ -2100,6 +2100,22 @@ fn move_coordinates_edge_endpoint_is_resolved_after_earlier_and_current_travel()
 }
 
 #[test]
+fn move_coordinates_world_keeps_xyz_rotation_order_and_translation() {
+    let (mut h, part) = part_harness();
+    open_on_occurrence(&mut h.app, vec![part], false);
+    let mut d = h.app.dialog.take().unwrap();
+    coordinates::set(&mut h.app, &mut d, coordinates::WORLD, coordinates::ORIGIN_PIVOT);
+    if let Kind::Move { x, y, z, rx, ry, rz, .. } = &mut d.kind {
+        [*x, *y, *z] = ["4 mm", "5 mm", "6 mm"].map(str::to_owned);
+        [*rx, *ry, *rz] = ["17 deg", "-35 deg", "51 deg"].map(str::to_owned);
+    }
+    let expected = gizmo::turn_of([17.0f64, -35., 51.].map(f64::to_radians), gizmo::ANGLE_ORDER);
+    let m = made(&h.app, &d).unwrap();
+    assert_turn(&m, &expected);
+    assert!((apply_point(&m, Vec3::ZERO) - Vec3::new(4., 5., 6.)).len() < 1e-8);
+}
+
+#[test]
 fn move_coordinates_parent_compensates_a_turned_container() {
     use coordinates::*;
     let mut h = crate::scenario::Harness::new();

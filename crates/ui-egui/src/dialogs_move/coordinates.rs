@@ -3,7 +3,8 @@
 //! A change of reference re-expresses the current preview, never the geometry.
 use super::*;
 use crate::selection::{AXES, OCCURRENCES, PLANES};
-use solidcraft_engine::doc::IDENTITY;
+use cad_geom::affine::{self, IDENTITY};
+use cad_geom::polyline::{polyline_fraction_at, polyline_point_at};
 
 const MODE: &str = "move_coordinates";
 const PIVOT: &str = "move_anchor";
@@ -88,16 +89,19 @@ pub(super) fn picked_frame(app: &SolveApp, d: &Dialog, pick: &Sel) -> Option<Mat
                 // from_shown has removed the active move. Undo earlier steps
                 // only for the endpoint comparison against the exact edge.
                 let hit = match carried {
-                    Some(c) => apply_point(&mat_inverse(&c)?, *point),
+                    Some(c) => Vec3::from(affine::apply_point(&mat_inverse(&c)?, (*point).into())),
                     None => *point,
                 };
-                let near = (line.end - line.start).len() * 0.15;
-                let origin = if (hit - line.start).len() < near {
+                // A straight analytic edge is exactly one segment. Choose the
+                // end zones here, leaving projection and interpolation to cad-geom.
+                let segment = [line.start, line.end];
+                let along = polyline_fraction_at(&segment, hit)?;
+                let origin = if along < 0.15 {
                     line.start
-                } else if (hit - line.end).len() < near {
+                } else if along > 0.85 {
                     line.end
                 } else {
-                    line.start.lerp(line.end, 0.5)
+                    polyline_point_at(&segment, 0.5)?
                 };
                 joints::frame_of(origin, line.direction, Some(Vec3::X))?
             }
@@ -109,7 +113,7 @@ pub(super) fn picked_frame(app: &SolveApp, d: &Dialog, pick: &Sel) -> Option<Mat
         _ => return joints::frame_of(sel_point(app, d, Some(pick))?, Vec3::Z, Some(Vec3::X)),
     };
     if let Some(c) = carried {
-        return Some(mat_mul(&c, &frame));
+        return affine::then(&frame, &c).ok();
     }
     Some(frame)
 }
@@ -132,15 +136,22 @@ fn source(app: &mut SolveApp, d: &Dialog, anchor: usize) -> Option<Mat> {
         let [x, y, z]: [f64; 3] = serde_json::from_value(answer.get("center")?.clone()).ok()?;
         origin[3] = [x, y, z, 1.0];
     }
-    Some(chain(d).map_or(origin, |c| mat_mul(&c, &origin)))
+    affine::then(&origin, &chain(d).unwrap_or(IDENTITY)).ok()
 }
 
 fn fields(app: &SolveApp, d: &Dialog) -> Result<Mat, String> {
     let Kind::Move { x, y, z, .. } = &d.kind else { return Err(tr!("move.frame_missing").into()) };
-    let p = Vec3::new(len(app, x)?, len(app, y)?, len(app, z)?);
-    let r = gizmo::turn_of(angles(app, d)?, gizmo::ANGLE_ORDER);
-    let column = |i: usize| Vec3::new(r[0][i], r[1][i], r[2][i]);
-    joints::frame_of(p, column(2), Some(column(0))).ok_or_else(|| tr!("move.frame_missing").into())
+    let offset = [len(app, x)?, len(app, y)?, len(app, z)?];
+    let angles = angles(app, d)?;
+    let axes = [Vec3::X, Vec3::Y, Vec3::Z];
+    let invalid = || tr!("move.frame_missing").to_string();
+    // cad-geom composes in application order, with the innermost turn first.
+    let mut pose = IDENTITY;
+    for i in gizmo::ANGLE_ORDER.into_iter().rev() {
+        let turn = affine::rotation([0.; 3], axes[i].into(), angles[i]).map_err(|_| invalid())?;
+        pose = affine::concat(&pose, &turn);
+    }
+    affine::then(&pose, &affine::translation_of(offset)).map_err(|_| invalid())
 }
 
 fn display(app: &SolveApp, d: &mut Dialog, m: &Mat) {
@@ -170,16 +181,13 @@ pub(super) fn motion(app: &SolveApp, d: &Dialog) -> Result<Mat, String> {
     {
         return Ok(delta);
     }
-    let m = mat_mul(&mat_mul(&base, &values), &inv);
-    if !m.iter().flatten().all(|v| v.is_finite()) {
-        return Err(missing());
-    }
-    Ok(m)
+    let target = affine::then(&values, &base).map_err(|_| missing())?;
+    affine::then(&inv, &target).map_err(|_| missing())
 }
 
 pub(super) fn total(app: &SolveApp, d: &Dialog) -> Result<Mat, String> {
     let m = motion(app, d)?;
-    Ok(chain(d).map_or(m, |c| mat_mul(&m, &c)))
+    affine::then(&chain(d).unwrap_or(IDENTITY), &m).map_err(|_| tr!("move.frame_missing").into())
 }
 
 pub(super) fn params(app: &SolveApp, d: &Dialog) -> Result<Value, String> {
@@ -217,7 +225,7 @@ pub(super) fn set(app: &mut SolveApp, d: &mut Dialog, mode: usize, anchor: usize
     }
     if mode == OFFSETS {
         let picks = items(d, 0).to_vec();
-        let total = chain(d).map_or(delta, |c| mat_mul(&delta, &c));
+        let total = chain(d).map_or(delta, |c| affine::concat(&c, &delta));
         d.extra.insert("chain".into(), json!(total));
         d.kind = kind(FREE, &app.session.doc);
         d.inputs = inputs(FREE);
@@ -284,7 +292,7 @@ pub(super) fn set(app: &mut SolveApp, d: &mut Dialog, mode: usize, anchor: usize
     d.extra.remove(WAIT);
     d.extra.insert(BASIS.into(), json!(frame));
     d.extra.insert(SOURCE.into(), json!(origin));
-    display(app, d, &mat_mul(&inv, &mat_mul(&delta, &origin)));
+    display(app, d, &affine::concat(&affine::concat(&origin, &delta), &inv));
     if let Ok(values) = fields(app, d) {
         d.extra.insert(LAST.into(), json!(values));
         d.extra.insert(DELTA.into(), json!(delta));
@@ -413,14 +421,19 @@ fn handles(d: &Dialog) -> Option<Mat> {
     }
 }
 
+/// A placement stores the three directions followed by the origin.
+fn row([x, y, z, _]: [f64; 4]) -> Vec3 {
+    Vec3::new(x, y, z)
+}
+
 pub(super) fn triad(app: &SolveApp, d: &Dialog) -> Option<gizmo::Triad> {
     if waiting(d) {
         return None;
     }
-    let pos = mat_mul(&read(d, BASIS)?, &fields(app, d).ok()?);
-    let mut t = gizmo::Triad::world(apply_point(&pos, Vec3::ZERO), true, true);
-    let axes = handles(d)?;
-    t.frame = [Vec3::X, Vec3::Y, Vec3::Z].map(|a| apply_vector(&axes, a));
+    let pose = affine::then(&fields(app, d).ok()?, &read(d, BASIS)?).ok()?;
+    let mut t = gizmo::Triad::world(row(pose[3]), true, true);
+    let [u, v, w, _] = handles(d)?;
+    t.frame = [u, v, w].map(row);
     Some(t)
 }
 
@@ -437,15 +450,19 @@ pub(super) fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
         d.extra.insert(DRAG.into(), json!(start));
     }
     let Some(start) = read(d, DRAG) else { return };
-    let world = mat_mul(&basis, &start);
+    let Ok(world) = affine::then(&start, &basis) else { return };
     let change = match g.change {
-        Change::Translate(t) => rigid(t, Vec3::ZERO, Vec3::Z, 0.0),
+        Change::Translate(t) => affine::translation(t.into()).ok(),
         Change::Rotate { axis, angle } => {
-            let Some(&v) = [Vec3::X, Vec3::Y, Vec3::Z].get(axis) else { return };
-            rigid(Vec3::ZERO, apply_point(&world, Vec3::ZERO), apply_vector(&axes, v), angle)
+            let Some(&v) = axes[..3].get(axis) else { return };
+            affine::rotation(row(world[3]).into(), row(v).into(), angle).ok()
         }
     };
-    display(app, d, &mat_mul(&inv, &mat_mul(&change, &world)));
+    if let Some(change) = change
+        && let Ok(next) = affine::then(&world, &change).and_then(|m| affine::then(&m, &inv))
+    {
+        display(app, d, &next);
+    }
     if g.done {
         d.extra.remove(DRAG);
     }
