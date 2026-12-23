@@ -1,0 +1,1 @@
+make: a Midsurface carries walls joined by a root fillet to the sharp corner, where their sheets meet (#34068)

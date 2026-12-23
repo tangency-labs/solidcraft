@@ -1640,6 +1640,12 @@ fn slack_of(body: &Body, opts: &Options) -> f64 {
 /// The pairs and leftovers of `body`. Errors only for a hostile request or a body that cannot be
 /// read; a body with nothing to pair gives an `Analysis` of leftovers.
 pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
+    analyze_with(body, opts, true)
+}
+
+/// [`analyze`], with the root fillets between walls bridged to their sharp corners when `bridge`;
+/// otherwise each wall ends where its fillet starts and the fillets are faces in no pair.
+fn analyze_with(body: &Body, opts: &Options, bridge: bool) -> Result<Analysis> {
     let bad = |m: &str| DocError::Invalid(format!("midsurface: {m}"));
     check(opts)?;
     if body.is_mesh() {
@@ -1828,7 +1834,7 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
             }
         }
     }
-    let bridged_fillets = bridge_root_fillets(&look, &flats, &rounds, &mut pairs)?;
+    let bridged_fillets = if bridge { bridge_root_fillets(&look, &flats, &rounds, &mut pairs)? } else { Vec::new() };
     rivalries(&mut pairs, tol)?;
     let in_pair = |f: usize| pairs.iter().any(|p| p.faces.contains(&f));
     let mut leftovers = Vec::new();
@@ -5679,6 +5685,42 @@ fn holes_within(region: Region2, faces: [usize; 2]) -> Result<Vec<Region2>> {
     planar_regions_boolean(std::slice::from_ref(&outline), &holes, BoolOp::Cut, slack).map_err(what)
 }
 
+/// The surface bodies of a Midsurface of `body` and what they leave out, in words
+/// ([`report_chosen`]): the pairs [`analyze`] finds with `opts` whose faces hold `points`
+/// ([`pairs_at`]), their sheets built as `build` says ([`sheets_with`]) and sewn when `sew`
+/// ([`surface_bodies`]).
+///
+/// Bridging a root fillet makes the walls beside it meet, and some of those joints cannot be sewn (a
+/// rib that stops short of its plate's edge ends inside the plate's sheet). Sheets that cannot be made
+/// or joined with the root fillets bridged are built without bridging, each wall ending at its fillet,
+/// and the words say so. Work that was stopped ([`stopped`]) is passed on, never built again.
+///
+/// # Errors
+/// As [`analyze`], [`pairs_at`], [`sheets_with`] and [`surface_bodies`]; [`DocError::Invalid`] when there
+/// is no sheet to build ([`something_built`]).
+pub fn build_at(body: &Body, opts: &Options, points: &[[[f64; 3]; 2]], build: &Build, sew: bool) -> Result<(Vec<Body>, Vec<String>)> {
+    let made = |analysis: &Analysis| -> Result<(Vec<Body>, Vec<String>)> {
+        let chosen = pairs_at(body, analysis, points)?;
+        let sheets = sheets_with(body, &chosen, build)?;
+        let notes = report_chosen(analysis, &chosen, &sheets);
+        something_built(&sheets, &notes)?;
+        Ok((surface_bodies(&sheets, sew)?, notes))
+    };
+    let analysis = analyze(body, opts)?;
+    let fillets: Vec<usize> = analysis.leftovers.iter().filter(|l| matches!(l.reason, Reason::RootFillet { .. })).map(|l| l.face).collect();
+    match made(&analysis) {
+        Err(e) if !fillets.is_empty() && !matches!(e, DocError::Kernel(KernelError::Stopped(_))) => {
+            let (bodies, mut notes) = made(&analyze_with(body, opts, false)?)?;
+            notes.push(format!(
+                "{} root fillet faces {fillets:?} were not bridged: the sheets extended to the sharp corners could not be joined",
+                fillets.len()
+            ));
+            Ok((bodies, notes))
+        }
+        other => other,
+    }
+}
+
 /// The surface bodies of `sheets`: one, sewn where they meet, when `sew`; otherwise a body per
 /// sheet, joined to none. Sheets that close up when sewn (a sealed hollow box's six walls) give a
 /// solid, as every sewing does (`surface.stitch`): the same faces, with the side they bound.
@@ -5715,7 +5757,7 @@ pub fn surface_bodies(sheets: &[Sheet], sew: bool) -> Result<Vec<Body>> {
         // A curved outline is never moved by a joint: its holes stay where the pair put them.
         let regions = if sheet.curved || sheet.holes.is_empty() { vec![region] } else { holes_within(region, sheet.faces)? };
         for r in &regions {
-            patches.push(patch_region(&plane, r).map_err(|e| bad(format!("sheet of faces {:?}: {e}", sheet.faces)))?);
+            patches.push(patch_region(&plane, r).map_err(|e| stop_or(e, |e| bad(format!("sheet of faces {:?}: {e}", sheet.faces))))?);
         }
     }
     match patches.as_slice() {
@@ -5724,7 +5766,7 @@ pub fn surface_bodies(sheets: &[Sheet], sew: bool) -> Result<Vec<Body>> {
         _ if !sew => Ok(patches),
         many => {
             let refs: Vec<&Body> = many.iter().collect();
-            Ok(vec![stitch(&refs, 0.0).map_err(|e| bad(format!("sewing the sheets: {e}")))?])
+            Ok(vec![stitch(&refs, 0.0).map_err(|e| stop_or(e, |e| bad(format!("sewing the sheets: {e}"))))?])
         }
     }
 }
@@ -10157,6 +10199,53 @@ mod tests {
         assert_eq!((m.faces, m.shells), (5, 1), "{m:?}");
         let notes = report(&a, &built);
         assert!(notes.iter().any(|n| n.contains("4 root fillet faces") && n.contains("bridged")), "{notes:?}");
+    }
+
+    /// A 100 x 60 x 4 plate with a rib 3 thick and 20 high standing on it from its front edge for
+    /// `length`, both long roots rounded 2.
+    fn plate_with_a_filleted_rib(length: f64) -> Body {
+        let sharp = union(&cuboid([0.0, 0.0, 0.0], [100.0, 60.0, 4.0]), &cuboid([48.5, 0.0, 4.0], [51.5, length, 24.0]));
+        let y = length / 2.0;
+        solidcraft_kernel::fillet(&sharp, &[Vec3::new(48.5, y, 4.0), Vec3::new(51.5, y, 4.0)], 2.0).unwrap()
+    }
+
+    /// A rib right across the plate joins its sheet in the sharp corner: `100 x 60` and `60` by the
+    /// `22` from the plate's middle to the rib's top. One that stops 20 short ends inside the plate's
+    /// sheet, a joint that cannot be sewn: its sheets are built as without bridging, the plate's less
+    /// the `7 x 40` under the rib and its fillets and the rib's `18 x 40` above them, and the build
+    /// says so. Stopped work is an error, never the second build.
+    #[test]
+    fn a_rib_that_stops_short_is_built_without_bridging_its_root_fillets() {
+        let build = |length: f64| {
+            let part = plate_with_a_filleted_rib(length);
+            let a = analyze(&part, &opts(7.0)).unwrap();
+            let picks: Vec<[[f64; 3]; 2]> = confident(&a).iter().map(|p| p.points).collect();
+            let made = build_at(&part, &opts(7.0), &picks, &Build::default(), true);
+            (part, picks, made)
+        };
+        let area = |bodies: &[Body]| bodies.iter().map(|b| solidcraft_kernel::measure(b).unwrap().area).sum::<f64>();
+        let (_, _, made) = build(60.0);
+        let (bodies, notes) = made.unwrap();
+        assert!((area(&bodies) - (6000.0 + 60.0 * 22.0)).abs() < 1e-6, "{notes:?}");
+        assert!(notes.iter().any(|n| n.starts_with("2 root fillet faces") && n.contains("were bridged")), "{notes:?}");
+
+        let (part, picks, made) = build(40.0);
+        let (bodies, notes) = made.unwrap();
+        assert!((area(&bodies) - (6000.0 - 7.0 * 40.0 + 18.0 * 40.0)).abs() < 1e-6, "{notes:?}");
+        assert!(notes.iter().any(|n| n.starts_with("2 root fillet faces") && n.contains("were not bridged")), "{notes:?}");
+        assert!(!notes.iter().any(|n| n.contains("were bridged")), "{notes:?}");
+
+        let mut spent = 0;
+        for polls in [1, 10, 100, 1000, 10_000, 100_000] {
+            match solidcraft_kernel::within_polls(polls, || build_at(&part, &opts(7.0), &picks, &Build::default(), true)) {
+                (Err(e), true) => {
+                    assert!(matches!(e, DocError::Kernel(KernelError::Stopped(_))), "{polls}: {e:?}");
+                    spent += 1;
+                }
+                (made, stopped) => assert!(!stopped && made.is_ok_and(|(b, n)| b.len() == bodies.len() && n == notes), "{polls}"),
+            }
+        }
+        assert!(spent > 0, "no build was stopped part way");
     }
 
     #[test]
