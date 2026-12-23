@@ -1030,6 +1030,19 @@ impl Line {
         Some([end(interval.min())?, end(interval.max())?])
     }
 
+    /// Not upstream: the ends of [`Self::segment_over`] and a bound on the distance between
+    /// the line and that segment at equal parameters over `interval` (the segment taken
+    /// linear in the NURB parameter from its first end to its second). Both are affine in
+    /// the parameter, so their difference is, and each coordinate of it stays within the
+    /// larger of the ends' coordinate bounds `e`: the distance within `sqrt(3) e <= 2 e`
+    /// (doubling is exact). `None` for numbers not finite.
+    #[must_use]
+    pub fn segment_gap_over(&self, interval: &Extent1d) -> Option<([Point3; 2], f64)> {
+        let [(p, e), (q, f)] = self.segment_over(interval)?;
+        let gap = 2.0 * e.max(f);
+        gap.is_finite().then_some(([p, q], gap))
+    }
+
     /// Not upstream: the error bound of each coordinate of [`Self::evaluate_point`] at
     /// NURB parameter `t`, as derived for [`Self::segment_over`]. `None` for numbers not
     /// finite.
@@ -3190,6 +3203,30 @@ mod tests {
         assert!(lo.0.x.abs() <= lo.1);
         // still tight: about 8 ulps of the parameter, times the scale
         assert!(hi.1 < 1e-2);
+    }
+
+    /// The same rounded-away end (above): the segment's second end is computed at `x = 0`,
+    /// while the line's exact point there is `x = 1e12 * 2^-54`, so the gap bound must cover
+    /// that miss, and stays tight (#17740).
+    #[test]
+    fn segment_gap_over_covers_a_rounded_away_end() {
+        let domain = Extent1d::from_min_max(-1.0, 1.0);
+        let l = Line::bounded(
+            Vec3::ZERO,
+            Vec3::X,
+            &domain,
+            &BoundedLineOptions {
+                scale: 1e12,
+                ..BoundedLineOptions::default()
+            },
+        );
+        let t = det::powi(2f64, -54);
+        let ([_, z], gap) = l
+            .segment_gap_over(&Extent1d::from_min_max(0.0, t))
+            .expect("finite line");
+        assert_eq!(z, Vec3::ZERO);
+        assert!(gap >= 1e12 * t, "bound {gap} below the miss {}", 1e12 * t);
+        assert!(gap < 2e-2);
     }
 
     /// tangency-labs/solidcore#3751: joining two line segments whose shared join point lies

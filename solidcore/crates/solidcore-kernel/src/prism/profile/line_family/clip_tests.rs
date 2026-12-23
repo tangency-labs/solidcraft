@@ -1522,7 +1522,7 @@ fn circular_regions_reject_eccentric_multiple_and_mixed_holes_without_radius_sna
         assert_eq!(region, before);
     }
     // A distinct concentric radius is not malformed merely because its gap is
-    // below a geometry epsilon. Later unresolved root ordering may still refuse.
+    // below a geometry epsilon.
     let thin = circular_region(
         center,
         5.0,
@@ -1790,4 +1790,242 @@ fn a_hatch_line_through_a_stepped_bore_corner_orders_its_contacts_exactly() {
     assert!(!nominal.is_empty());
     let length: f64 = nominal.iter().map(|(a, b)| a.dist(*b)).sum();
     assert_segments(&drawn, &nominal, length);
+}
+
+/// `x` moved by `n` units in the last place.
+fn ulps(x: f64, n: i32) -> f64 {
+    (0..n.abs()).fold(x, |x, _| {
+        if n > 0 {
+            crate::geom::certified::next_up(x)
+        } else {
+            crate::geom::certified::next_down(x)
+        }
+    })
+}
+
+/// The strokes of a continuous family through `origin`, at `angle` and `spacing`.
+fn strokes(region: &Region2, origin: Vec2, angle: f64, spacing: f64) -> Vec<Segment> {
+    let pattern = [LineFamily {
+        angle,
+        origin,
+        delta_x: 0.0,
+        delta_y: spacing,
+        dashes: vec![],
+    }];
+    clip(&pattern, region)
+        .unwrap_or_else(|e| panic!("{e}: {region:?}"))
+        .into_iter()
+        .map(|mark| match mark {
+            Mark::Line { a, b } => (a, b),
+            Mark::Dot { .. } => panic!("a continuous family must not produce dots"),
+        })
+        .collect()
+}
+
+/// The hatch at 1.5 mm, by hand, of one wall of a tube (60 outside, 40 long, bore 30) cut through
+/// its axis, with a 5 x 45 degree chamfer on the bore: 15 < x < 30 and -20 < y < 20, less y > x.
+/// Member k lies `d = 1.5 sqrt(2) k` along y from the line through the origin.
+fn chamfered_wall_strokes(angle: f64) -> Vec<Segment> {
+    let d = |k: i32| 1.5 * SQRT_2 * f64::from(k);
+    if angle == FRAC_PI_4 {
+        // y = x - d. Member 0 runs along the chamfer, and the ones above it miss the wall. The
+        // others enter by the bore or the bottom and leave by the outside or the top.
+        (1..=23)
+            .map(|k| (d(k).max(35.0) - 20.0, (20.0 + d(k)).min(30.0), d(k)))
+            .map(|(x0, x1, d)| (p(x0, x0 - d), p(x1, x1 - d)))
+            .collect()
+    } else {
+        // x + y = d. They enter by the bore, the chamfer (where x = y) or the top.
+        (-2..=23)
+            .map(|k| {
+                let d = d(k);
+                let x0 = 15.0_f64.max(d / 2.0).max(d - 20.0);
+                (x0, (20.0 + d).min(30.0), d)
+            })
+            .map(|(x0, x1, d)| (p(x0, d - x0), p(x1, d - x1)))
+            .collect()
+    }
+}
+
+/// `drawn` is the hatch of the wall above, with its corners within rounding of the round numbers.
+/// Then the line along the chamfer may have any part of it just inside the wall. Every other
+/// stroke is the one worked out by hand.
+fn assert_chamfered_wall(drawn: Vec<Segment>, angle: f64) {
+    let expected = chamfered_wall_strokes(angle);
+    let total: f64 = expected.iter().map(|(a, b)| a.dist(*b)).sum();
+    let (along, rest): (Vec<Segment>, Vec<Segment>) = drawn
+        .into_iter()
+        .partition(|(a, b)| [a, b].iter().all(|p| (p.y - p.x).abs() <= TOL));
+    assert_segments(&rest, &expected, total);
+    assert!(along
+        .iter()
+        .flat_map(|(a, b)| [a, b])
+        .all(|p| p.x >= 15.0 - TOL && p.x <= 20.0 + TOL));
+}
+
+/// Both walls of the tube as a drawing view hands them to the hatcher (#33116), in paper
+/// millimetres round the part's middle. With the section's arrows to the left, the chamfer is at
+/// the top, and the 135 degree line through the middle crosses the left wall's chamfer at a
+/// fraction of its length that only the last digits of its corners decide.
+#[test]
+fn a_section_through_a_chamfered_bore_is_hatched_whichever_way_it_looks() {
+    let arrows_left = [
+        (-15.000000000000002, -20.000000000000004),
+        (-15.000000000000014, 15.000000000000018),
+        (-20.000000000000007, 19.999999999999996),
+        (-30.0, 19.999999999999996),
+        (-30.0, -20.000000000000004),
+        (14.999999999999998, 15.000000000000004),
+        (14.999999999999998, -20.000000000000004),
+        (30.0, -20.000000000000004),
+        (30.0, 19.999999999999996),
+        (20.000000000000007, 19.999999999999968),
+    ];
+    let arrows_right = [
+        (-15.000000000000002, -14.999999999999986),
+        (-15.000000000000002, 20.000000000000007),
+        (-30.0, 20.000000000000007),
+        (-30.0, -19.999999999999993),
+        (-20.000000000000014, -20.00000000000002),
+        (14.999999999999998, 20.000000000000007),
+        (14.999999999999996, -14.999999999999972),
+        (20.000000000000014, -19.999999999999993),
+        (30.0, -19.999999999999993),
+        (30.0, 20.000000000000007),
+    ];
+    // Each wall turned over to the one worked out by hand, where its lines are at 45 or 135.
+    for (walls, up) in [(arrows_left, 1.0), (arrows_right, -1.0)] {
+        for (wall, side) in walls.chunks(5).zip([-1.0, 1.0]) {
+            let region = Region2 {
+                outer: polygon(wall),
+                holes: vec![],
+            };
+            let turned = |q: Vec2| p(q.x * side, q.y * up);
+            let drawn = strokes(&region, Vec2::ZERO, 3.0 * FRAC_PI_4, 1.5)
+                .into_iter()
+                .map(|(a, b)| (turned(a), turned(b)))
+                .collect();
+            let angle = if side == up {
+                3.0 * FRAC_PI_4
+            } else {
+                FRAC_PI_4
+            };
+            assert_chamfered_wall(drawn, angle);
+        }
+    }
+}
+
+#[test]
+fn a_hatch_line_along_a_chamfer_is_decided_at_every_rounding_of_its_corners() {
+    for code in 0..81 {
+        let n = |place: i32| code / 3_i32.pow(place as u32) % 3 - 1;
+        let region = Region2 {
+            outer: polygon(&[
+                (15.0, -20.0),
+                (30.0, -20.0),
+                (30.0, 20.0),
+                (ulps(20.0, n(0)), ulps(20.0, n(1))),
+                (ulps(15.0, n(2)), ulps(15.0, n(3))),
+            ]),
+            holes: vec![],
+        };
+        for angle in [FRAC_PI_4, 3.0 * FRAC_PI_4] {
+            assert_chamfered_wall(strokes(&region, Vec2::ZERO, angle, 1.5), angle);
+        }
+    }
+}
+
+#[test]
+fn hatch_lines_through_the_corners_of_a_square_are_decided_at_every_rounding() {
+    // Lines x + y = 2, 22 and 42 at 135 degrees: two touch the square 1 < x, y < 21 at a corner
+    // and one is its diagonal. Off by an ulp, a touching line cuts the corner's tip off. The
+    // chord is as long as the tip is deep twice over, a few ulps, or it has no length left.
+    for code in 0..6561 {
+        let at = |v: f64, place: u32| ulps(v, code / 3_i32.pow(place) % 3 - 1);
+        let region = Region2 {
+            outer: polygon(&[
+                (at(1.0, 0), at(1.0, 1)),
+                (at(21.0, 2), at(1.0, 3)),
+                (at(21.0, 4), at(21.0, 5)),
+                (at(1.0, 6), at(21.0, 7)),
+            ]),
+            holes: vec![],
+        };
+        let drawn = strokes(&region, p(1.0, 1.0), 3.0 * FRAC_PI_4, 10.0 * SQRT_2);
+        let (tips, diagonal): (Vec<Segment>, Vec<Segment>) =
+            drawn.into_iter().partition(|(a, b)| a.dist(*b) < 1e-13);
+        assert!(tips.len() <= 2);
+        assert_segments(&diagonal, &[(p(21.0, 1.0), p(1.0, 21.0))], 20.0 * SQRT_2);
+    }
+}
+
+#[test]
+fn two_edges_met_at_one_rounded_point_are_ordered_when_one_reaches_across_the_others_line() {
+    // The outer edge x = 2 (y + 1) / 3 meets y = 0 at 2/3. The hole's left edge lies right of it
+    // by 4e-17 at y = -1/8 and by 1.1e-16 at y = 1/8, so by 7e-17 at y = 0: less than an ulp. Its
+    // line meets the outer edge at y = -1/4. So the outer edge has an end on each side of that
+    // line, and only the hole's edge keeps to one side of the other.
+    let (below, above) = ((0.5833333333333334, -0.125), (0.7500000000000001, 0.125));
+    let region = Region2 {
+        outer: polygon(&[(0.0, -1.0), (4.0, -1.0), (4.0, 2.0), (2.0, 2.0)]),
+        holes: vec![polygon(&[below, (3.0, 0.0), above])],
+    };
+    for (reverse, shift) in [(false, 0), (true, 0), (false, 2), (true, 1)] {
+        let input = permute(&region, reverse, shift, Vec2::ZERO);
+        let (line, _) = horizontal(&input, 0.0);
+        let (last, before) = line.spans().split_last().unwrap();
+        assert_eq!((last.start, last.end), (3.0, 4.0));
+        assert!(before.iter().all(|s| s.end - s.start < 1e-15));
+    }
+}
+
+#[test]
+fn hatch_lines_tangent_to_a_disk_are_decided_at_45_degrees() {
+    // Members -2 and 2 touch the circle of radius 3. The stored tangent's squared length n is
+    // within 2^-52 of 1, so the half chord of a touching line, 3 sqrt(1 / n - 1), is none or
+    // below 5e-8. The half chords of the others are sqrt(9 - 2.25 k^2).
+    let half = |k: f64| (9.0_f64 - 2.25 * k * k).sqrt();
+    for (center, inner) in [
+        (Vec2::ZERO, None),
+        (p(0.5, 0.5), None),
+        (Vec2::ZERO, Some(1.5)),
+    ] {
+        let region = circular_region(center, 3.0, inner);
+        let at = |h: f64, t: f64| center + p((t - h) / SQRT_2, (t + h) / SQRT_2);
+        let (touching, drawn): (Vec<Segment>, Vec<Segment>) =
+            strokes(&region, Vec2::ZERO, FRAC_PI_4, 1.5)
+                .into_iter()
+                .partition(|(a, b)| a.dist(*b) < 2e-7);
+        assert!(touching.len() <= 2);
+        let mut expected = vec![(at(0.0, -3.0), at(0.0, 3.0))];
+        if inner.is_some() {
+            expected = vec![(at(0.0, -3.0), at(0.0, -1.5)), (at(0.0, 1.5), at(0.0, 3.0))];
+        }
+        for k in [-1.0, 1.0] {
+            let (a, b) = (at(1.5 * k, -half(k)), at(1.5 * k, half(k)));
+            // Members -1 and 1 touch the hole. Within rounding of it they are one stroke or two.
+            let split = drawn.iter().filter(|s| near_line(**s, a, b)).count() == 2;
+            if split {
+                let middle = at(1.5 * k, 0.0);
+                expected.extend([(a, middle), (middle, b)]);
+            } else {
+                expected.push((a, b));
+            }
+        }
+        assert_eq!(drawn.len(), expected.len());
+        for (a, b) in expected {
+            assert!(
+                drawn
+                    .iter()
+                    .any(|(c, d)| c.dist(a) < 1e-7 && d.dist(b) < 1e-7),
+                "missing {a:?} -> {b:?} in {drawn:?}"
+            );
+        }
+    }
+}
+
+/// Whether both ends of a stroke lie on the line through `a` and `b`.
+fn near_line((c, d): Segment, a: Vec2, b: Vec2) -> bool {
+    let off = |q: Vec2| (b - a).perp().dot(q - a).abs() / b.dist(a);
+    off(c) < TOL && off(d) < TOL
 }

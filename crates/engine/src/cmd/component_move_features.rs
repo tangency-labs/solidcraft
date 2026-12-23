@@ -94,6 +94,10 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
         } else if picks_on_bodies(&f.kind) {
             f.kind.transform_geometry_with_bodies(&solidcraft_doc::IDENTITY, &body_delta);
         }
+        // A Boundary Fill's cells are in its first tool's frame: they move with the tool, below.
+        if let (FeatureKind::BoundaryFill { cells, .. }, FeatureKind::BoundaryFill { cells: kept, .. }) = (&mut f.kind, &old.kind) {
+            cells.clone_from(kept);
+        }
         if let Some(m) = f.profile_frame
             && let Some(sketch_id) = f.kind.constructor_profile_sketch()
             && let Some(old_o) = s.doc.feature(sketch_id).map(|g| g.component)
@@ -138,6 +142,35 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
                 .filter(solidcraft_doc::is_placement)
                 .unwrap_or(m);
             f.profile_frame = if dest == f.component && is_identity(&updated) { None } else { Some(updated) };
+        }
+    }
+    // A Boundary Fill made of another component's tools or planes keeps its place by the components
+    // its inputs end up in.
+    let mut fill_frames = Vec::new();
+    for old in s.doc.features.iter().filter(|f| f.profile_frame.is_some() && matches!(f.kind, FeatureKind::BoundaryFill { .. })) {
+        let Some(new) = doc.feature(old.id) else { continue };
+        let frame = solidcraft_doc::fill_frame_after_move(&s.doc, &s.model.state_before(old.id), old, doc, new).ok_or_else(|| {
+            bad(cmd, format!("{} has moved away from its tools and planes, and they would be split between components: move them all", old.name))
+        })?;
+        fill_frames.push((old.id, frame));
+    }
+    for (id, frame) in fill_frames {
+        if let Some(f) = doc.feature_mut(id) {
+            f.profile_frame = frame;
+        }
+    }
+    // A Boundary Fill's cells, in its first tool's frame, go where that tool's feature goes.
+    for f in &mut doc.features {
+        let st = s.model.state_before(f.id);
+        let first = solidcraft_doc::fill_tools(&st, &f.kind).first().and_then(|t| st.body(t)).map(|b| b.feature);
+        if let FeatureKind::BoundaryFill { cells, .. } = &mut f.kind
+            && let Some(tool) = first
+            && let Some(made) = moved.iter().find(|m| m.id == tool)
+        {
+            let delta = mat_mul(&to_dest, &s.doc.component_transform(made.component));
+            for cell in cells {
+                cell.0 = solidcraft_doc::apply_point(&delta, cell.0);
+            }
         }
     }
     // Attached sketches and embossed faces carry the placement of the body they sit on and of
