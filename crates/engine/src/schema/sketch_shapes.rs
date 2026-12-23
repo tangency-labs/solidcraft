@@ -94,7 +94,9 @@ pub struct PlainPoint(pub Vec2);
 
 impl<'de> Deserialize<'de> for PlainPoint {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        params::vec2(&Value::deserialize(d)?).map(PlainPoint).ok_or_else(|| D::Error::custom("must be a point [x, y]"))
+        params::vec2(&Value::deserialize(d)?)
+            .map(PlainPoint)
+            .ok_or_else(|| D::Error::custom("must be a point [x, y] of numbers (each below 1e9 in size)"))
     }
 }
 
@@ -208,7 +210,11 @@ impl<'de> Deserialize<'de> for PointOrSnap {
             };
             return if coordinate(x) && coordinate(y) { Ok(PointOrSnap(v)) } else { Err(D::Error::custom(whole(POINT_MUST))) };
         }
-        if params::vec2(&v).is_some() { Ok(PointOrSnap(v)) } else { Err(D::Error::custom("must be a point [x, y]")) }
+        if params::vec2(&v).is_some() {
+            Ok(PointOrSnap(v))
+        } else {
+            Err(D::Error::custom("must be a point [x, y] of numbers (each below 1e9 in size)"))
+        }
     }
 }
 
@@ -416,6 +422,11 @@ pub struct PointParams {
     /// An id for the point. Default: one of the sketch's own. Ignored when `point` is a snap.
     /// The point keeps it when it lands on an existing point: it is never merged into that point.
     /// With `connect` on and a point not placed by expressions, it is made coincident with it.
+    /// An `id` that names a point already held in place (fixed, placed by expressions, or with a
+    /// Fix constraint; not the origin or a projection) puts that point at `point`, or on its
+    /// expressions, instead of drawing one: it keeps its id and its constraints. That point is
+    /// not joined to a point it lands on, whatever `connect` says, and plain numbers take its
+    /// expressions off and leave it fixed there.
     #[serde(default)]
     pub id: Option<DrawId>,
     /// Join the new point to an existing point it lands exactly on (the origin too): merged into
@@ -716,7 +727,7 @@ impl<'de> Deserialize<'de> for CornerPoint {
         if typed {
             return crate::cmd::point_arg_form(&v, false).map(|()| CornerPoint(v)).map_err(|why| D::Error::custom(whole(why)));
         }
-        Err(D::Error::custom("must be a point [x, y]"))
+        Err(D::Error::custom("must be a point [x, y] of numbers (each below 1e9 in size)"))
     }
 }
 
