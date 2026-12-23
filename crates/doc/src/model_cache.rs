@@ -1123,6 +1123,9 @@ impl Model {
             if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::FrameMember { .. } | FeatureKind::FrameCope { .. })) {
                 records["round_member_records"] = json!(1);
             }
+            if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { new_body: true, .. })) {
+                records["rib_new_body_records"] = json!(1);
+            }
             if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { draft: Some(_), .. })) {
                 records["rib_draft_records"] = json!(1);
             }
@@ -1737,6 +1740,11 @@ impl SavedModel {
 
     /// An older editor can keep the extra Rib field but cache its own fallback.
     /// Neither adoption nor Keep Saved Model should freeze that fallback into the timeline.
+    pub fn supports_rib_new_body(&self, doc: &Document) -> bool {
+        self.records.get("rib_new_body_records").and_then(Json::as_u64) == Some(1)
+            || !doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { new_body: true, .. }))
+    }
+
     pub fn supports_rib_draft(&self, doc: &Document) -> bool {
         self.records.get("rib_draft_records").and_then(Json::as_u64) == Some(1)
             || !doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { draft: Some(_), .. }))
@@ -1747,6 +1755,17 @@ impl SavedModel {
     /// compares a rebuild with it.
     pub fn is_unchecked(&self) -> bool {
         self.records.get("unchecked").and_then(Json::as_bool) == Some(true)
+    }
+
+    /// The features this model built when it was saved: neither skipped nor failed.
+    pub fn built_features(&self) -> std::collections::BTreeSet<u64> {
+        let features = self.records.get("features").and_then(Json::as_array);
+        features
+            .into_iter()
+            .flatten()
+            .filter(|f| f.get("skipped").and_then(Json::as_bool) == Some(false) && f.get("errored").and_then(Json::as_bool) != Some(true))
+            .filter_map(|f| f.get("id").and_then(Json::as_u64))
+            .collect()
     }
 
     /// The model's final state (what a picture of it shows), without checking that it is a
@@ -1767,6 +1786,31 @@ impl SavedModel {
                 .ok_or_else(|| bad("saved model: state")),
             None => Ok(Arc::new(ModelState::default())),
         }
+    }
+
+    /// The features of `doc` that this model has built and that fail in `model`, the same design
+    /// evaluated by this build (#36318), in history order, each with the state this model has just
+    /// before it (`None` when that state was not kept).
+    #[must_use]
+    pub fn no_longer_building(&self, doc: &Document, model: &Model) -> Vec<(u64, Option<Arc<ModelState>>)> {
+        let Some(features) = self.records.get("features").and_then(Json::as_array) else { return Vec::new() };
+        let built = |r: &Json| r.get("skipped").and_then(Json::as_bool) == Some(false) && r.get("errored").and_then(Json::as_bool) != Some(true);
+        let failing: Vec<(usize, u64)> = doc
+            .features
+            .iter()
+            .enumerate()
+            .filter(|(i, f)| features.get(*i).is_some_and(built) && model.result(f.id).is_some_and(|r| r.error.is_some()))
+            .map(|(i, f)| (i, f.id))
+            .collect();
+        if failing.is_empty() {
+            return Vec::new();
+        }
+        let states = self.states().unwrap_or_default();
+        let before = |at: usize| {
+            let last = features.get(..at)?.iter().rev().find(|r| built(r))?;
+            states.get(usize::try_from(last.get("state")?.as_u64()?).ok()?).cloned()
+        };
+        failing.into_iter().map(|(i, id)| (id, before(i))).collect()
     }
 
     /// This model with fewer states, for a design file without room for all of them (#3220): the
@@ -2005,6 +2049,9 @@ impl SavedModel {
         if let Some(version) = self.records.get("tapped_thread_records") {
             records["tapped_thread_records"] = version.clone();
         }
+        if let Some(version) = self.records.get("rib_new_body_records") {
+            records["rib_new_body_records"] = version.clone();
+        }
         if let Some(version) = self.records.get("rib_draft_records") {
             records["rib_draft_records"] = version.clone();
         }
@@ -2117,6 +2164,9 @@ impl Model {
             && saved.records.get("round_member_records").and_then(Json::as_u64) != Some(1)
         {
             return Err(bad("saved model: member records need reevaluation"));
+        }
+        if !saved.supports_rib_new_body(doc) {
+            return Err(bad("saved model: separate walls need reevaluation"));
         }
         if !saved.supports_rib_draft(doc) {
             return Err(bad("saved model: drafted walls need reevaluation"));

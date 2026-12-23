@@ -143,28 +143,74 @@ pub enum ContactReading {
     Coincident,
     /// Each such contact is a line along which the surfaces touch.
     Touching,
+    /// As [`ContactReading::Measured`], and a screw-swept wall that only touches a cylinder on its
+    /// axis meets it along the one exact helix (`surface::procedural_sweep::cylinder_section`,
+    /// tangency-labs/solidcraft#36481), where the general intersection traces hundreds of short
+    /// curves. For an operation that is done again by [`ContactReading::Measured`] where its
+    /// result is refused.
+    Exact,
 }
 
-/// The [`ContactReading`] an operation's intersections use, and which readings
-/// [`ContactReading::Measured`] gave. A clone notes into the same record, so what an
-/// operation's worker threads read is known to the caller that made it.
+/// How an intersection draws the last span of a crossing curve into a node, a point where the two
+/// surfaces touch and crossing curves meet (not upstream, tangency-labs/solidcraft#36869). An
+/// offset joins the pieces of a branch that runs through a node by their directions there. Where
+/// patches of a surface join at the node, a traced piece bends onto its branch's line in its last
+/// step, and drawn without that step it can arrive tens of degrees off it: a shell may build from
+/// one drawing and not from the other.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum NodeEnds {
+    /// Along the direction the curve has clear of the node.
+    #[default]
+    Straight,
+    /// As traced where drawing it straight would turn two pieces that run on into each other
+    /// apart, or a third onto their line; straight elsewhere.
+    Paired,
+}
+
+/// The [`ContactReading`] and [`NodeEnds`] an operation's intersections use, and what was in
+/// doubt: which readings [`ContactReading::Measured`] gave, and whether [`NodeEnds::Straight`]
+/// drew an end that [`NodeEnds::Paired`] leaves as traced. A clone notes into the same record, so
+/// what an operation's worker threads read is known to the caller that made it.
 #[derive(Clone, Debug, Default)]
 pub struct ContactReadings {
     reading: ContactReading,
+    node_ends: NodeEnds,
     given: Arc<AtomicU8>,
 }
 
 impl ContactReadings {
     const COINCIDENT: u8 = 1;
     const TOUCHING: u8 = 2;
+    const EXACT: u8 = 4;
+    const PAIR_TURNED: u8 = 8;
 
     /// Readings by `reading`, with none given yet.
     #[must_use]
     pub fn by(reading: ContactReading) -> Self {
         Self {
             reading,
-            given: Arc::default(),
+            ..Self::default()
         }
+    }
+
+    /// Readings with the ends at nodes drawn by `node_ends`, with none given yet.
+    #[must_use]
+    pub fn drawing(node_ends: NodeEnds) -> Self {
+        Self {
+            node_ends,
+            ..Self::default()
+        }
+    }
+
+    /// How ends at nodes are drawn.
+    #[must_use]
+    pub const fn node_ends(&self) -> NodeEnds {
+        self.node_ends
+    }
+
+    /// Notes that an end was drawn straight that [`NodeEnds::Paired`] leaves as traced.
+    pub(crate) fn note_pair_turned(&self) {
+        self.given.fetch_or(Self::PAIR_TURNED, Ordering::Relaxed);
     }
 
     /// How contacts are read.
@@ -183,6 +229,22 @@ impl ContactReadings {
         self.given.fetch_or(given, Ordering::Relaxed);
     }
 
+    /// Whether a screw-swept wall that only touches a cylinder is to be given its exact helix.
+    pub(crate) fn takes_exact(&self) -> bool {
+        self.reading == ContactReading::Exact
+    }
+
+    /// Notes that a contact was given its exact helix ([`ContactReading::Exact`]).
+    pub(crate) fn note_exact(&self) {
+        self.given.fetch_or(Self::EXACT, Ordering::Relaxed);
+    }
+
+    /// Whether some contact was given its exact helix ([`ContactReading::Exact`]).
+    #[must_use]
+    pub fn gave_exact(&self) -> bool {
+        self.given.load(Ordering::Relaxed) & Self::EXACT != 0
+    }
+
     /// The readings that would have read some contact otherwise than it was measured: none where
     /// no contact was in doubt.
     pub fn others(&self) -> impl Iterator<Item = ContactReading> {
@@ -194,6 +256,13 @@ impl ContactReadings {
         .into_iter()
         .filter(move |(bit, _)| given & bit != 0)
         .map(|(_, other)| other)
+    }
+
+    /// Whether an end was drawn straight that [`NodeEnds::Paired`] leaves as traced, so an
+    /// operation that failed with these may succeed with that drawing.
+    #[must_use]
+    pub fn turned_a_pair(&self) -> bool {
+        self.given.load(Ordering::Relaxed) & Self::PAIR_TURNED != 0
     }
 }
 
@@ -358,6 +427,34 @@ const COUNTERS: usize = 92;
 /// worked out beside the caller (`crate::beside`), so it holds only what that work counted.
 #[derive(Debug, Default)]
 pub(crate) struct Counted(Vec<(u8, u64)>);
+
+/// Not upstream (tangency-labs/solidcraft#37129): whether the insets of two plane faces that share
+/// an edge are cut where they cross again further along its line, and whether any were. Only a
+/// shell asks for it: one that cut some and is refused is made again without those cuts.
+#[derive(Debug, Default)]
+pub struct InsetCrossings {
+    cut: Cell<bool>,
+    met: Cell<bool>,
+}
+
+impl InsetCrossings {
+    /// Whether such crossings are cut.
+    #[must_use]
+    pub fn cut(&self) -> bool {
+        self.cut.get()
+    }
+
+    /// Notes that one was cut.
+    pub fn note(&self) {
+        self.met.set(true);
+    }
+
+    /// Cuts them from here on, or not. Whether one was cut since this was last called.
+    pub fn set_cut(&self, cut: bool) -> bool {
+        self.cut.set(cut);
+        self.met.replace(false)
+    }
+}
 
 /// Counts of the work done by the steps of a boolean, a blend or a tight box whose cost once
 /// grew with the square of the body's size, so a test can check how that work grows: the same
@@ -2366,7 +2463,8 @@ impl CancelToken {
     /// [`Self::after_polls`], [`Self::with_fuel`], or a proof observer), here or in a token
     /// it was joined with: work polled on several threads at once would count its polls in
     /// another order, so such work runs on one thread.
-    pub(crate) fn counts_polls(&self) -> bool {
+    #[must_use]
+    pub fn counts_polls(&self) -> bool {
         self.polls.is_some()
             || self.observer.is_some()
             || self.also.as_deref().is_some_and(CancelToken::counts_polls)
@@ -2656,11 +2754,22 @@ pub struct Kernel {
     /// the steps of a boolean or a blend whose cost once grew with the square of the body's
     /// size, for tests and profiling. They change no result.
     pub work_counters: WorkCounters,
+    /// Not upstream (tangency-labs/solidcraft#37129): how a shell's insets of two plane faces
+    /// that share an edge are taken where they cross again further along it.
+    pub inset_crossings: InsetCrossings,
     /// Not upstream (tangency-labs/solidcore#2489): while `Some`, each fillet session that
     /// finishes filleting appends the faces it made in its target, each with what made it
     /// ([`crate::blend::definition_check`]), for the check that every blend face is a
     /// definition. `None` (the default) marks and keeps nothing; it changes no result.
     pub blend_face_log: Option<crate::blend::definition_check::BlendFaceLog>,
+    /// Not upstream: while a round's seam split pass runs (`blend::contact_crossings`), the
+    /// creases of the round's faces that the ball's contacts lie past, each edge with its turn
+    /// (radians) as the roll-over's tangency test measures it. That test takes such an edge as
+    /// tangent where the faces turn by no more than that ([`crate::blend::fillet_solver::p1`]);
+    /// the corners at the rolled rails' ends ask the same test, so they take these creases as
+    /// tangent too, as the rails that end there do. Every other edge keeps its tolerance. Empty
+    /// (the default) changes nothing.
+    pub rolled_creases: Vec<(crate::topology::EdgeId, f64)>,
     /// Not upstream; diagnostic, tests only: while `Some`, each Coons corner patch made
     /// tangent to its sides appends the record of its refinement (every candidate, its
     /// stations and side angles, and the one kept), for tests that replay the choice.
@@ -2700,7 +2809,8 @@ pub(crate) struct StripProbe {
 
 /// One run of [`StripProbe`]: the drop at tolerance `tol`, with `extra` added to the
 /// strip's enclosure, the dropped curve's gap and N's piece's gap (in that order), and,
-/// with `event_on_n`, a synthetic interval end on N at the middle of its piece.
+/// with `event_on_n`, a synthetic interval end on N at the middle of its piece; with
+/// `split`, each curve of one interval split beside its start on an edge.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct StripProbeRun {
@@ -2710,6 +2820,9 @@ pub(crate) struct StripProbeRun {
     pub(crate) extra: [f64; 3],
     /// A synthetic interval end on N inside its piece.
     pub(crate) event_on_n: bool,
+    /// Each curve of one interval that starts on an edge is split a millionth of the way
+    /// along it, at a point classified where the start is (a curve that comes back to it).
+    pub(crate) split: bool,
 }
 
 impl Default for Kernel {
@@ -2858,8 +2971,12 @@ impl Kernel {
             )),
             // (building cache trees does none of the counted work)
             work_counters: WorkCounters::default(),
+            // (building cache trees insets no face)
+            inset_crossings: InsetCrossings::default(),
             // (building cache trees makes no blend faces)
             blend_face_log: None,
+            // (building cache trees rolls no round)
+            rolled_creases: Vec::new(),
             // (building cache trees makes no corner patches)
             coons_tangency_log: RefCell::new(None),
             // (the caller's profiler: the copy's scopes record into its tree)
@@ -3000,7 +3117,9 @@ impl Kernel {
             certificates: Arc::default(),
             blend_operation_scopes: Arc::default(),
             work_counters: WorkCounters::default(),
+            inset_crossings: InsetCrossings::default(),
             blend_face_log: None,
+            rolled_creases: Vec::new(),
             coons_tangency_log: RefCell::new(None),
             #[cfg(feature = "profile")]
             profiler: crate::profile::Profiler::default(),

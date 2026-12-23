@@ -657,6 +657,22 @@ impl EdgePointEval {
     }
 }
 
+/// Whether every point of the lifted overhang is proved within `reach` of the
+/// face's point at `at`. A surface or span that cannot be enclosed is refused.
+#[must_use]
+pub fn trim_overhang_within(
+    trim: &Curve2,
+    surface: &Surface,
+    first: bool,
+    at: f64,
+    reach: f64,
+) -> bool {
+    let Ok(surface) = solidcore_convert::surface(surface) else {
+        return false;
+    };
+    k::trim_overhang_within(&solidcore_convert::curve2(trim), &surface, first, at, reach)
+}
+
 fn spline_domain(knots: &[f64], count: usize) -> Option<[f64; 2]> {
     let degree = knots.len().checked_sub(count.checked_add(1)?)?;
     Some([*knots.get(degree)?, *knots.get(count)?])
