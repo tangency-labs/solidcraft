@@ -2082,15 +2082,19 @@ impl SeamSides {
     /// What the feature says where it is built with the nearest side alone because `refused`
     /// refused it with the further sides: that each is left short, and why. `None` where there is
     /// nothing to build otherwise: no further side was found (the trim itself refused, or the
-    /// surfaces have none), or `refused` is no answer about the blend (work that was stopped or
-    /// cancelled, or ran out of its allowance, and a failure inside the kernel).
+    /// surfaces have none), the nearest side was let go (extended there alone the two don't meet,
+    /// so `refused` is the reason to give), or `refused` is no answer about the blend (work that
+    /// was stopped or cancelled, or ran out of its allowance, and a failure inside the kernel).
     pub(super) fn left_short_for(&self, refused: &DocError) -> Option<Vec<String>> {
         if stopped(refused) || matches!(refused, DocError::Kernel(kernel::KernelError::Internal(_))) {
             return None;
         }
         let further = self.further.borrow();
+        if further.iter().any(|side| side.nearest_let_go) {
+            return None;
+        }
         let why = refused.to_string();
-        let why = why.lines().next().unwrap_or_default().trim_end_matches(':');
+        let why = why.lines().next().unwrap_or_default().trim_start_matches("the operation failed: ").trim_end_matches(':');
         let short = |side: &kernel::FurtherSide| {
             let left_short = side.left_short.clone().or_else(|| Some(format!("extended there too, the seams can't be blended ({why})")));
             kernel::FurtherSide { left_short, ..side.clone() }.note()

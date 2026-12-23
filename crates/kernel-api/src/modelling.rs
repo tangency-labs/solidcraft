@@ -97,6 +97,9 @@ pub struct FurtherSide {
     pub at: Option<Vec3>,
     /// Why the surface is not extended there; `None` where it is.
     pub left_short: Option<String>,
+    /// Whether the surface is not extended at its side nearest the other: that side would come
+    /// down beside the other and meet nothing, so extended there alone the two don't meet.
+    pub nearest_let_go: bool,
 }
 
 impl FurtherSide {
