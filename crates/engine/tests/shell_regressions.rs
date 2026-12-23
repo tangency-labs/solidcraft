@@ -844,7 +844,7 @@ fn shell_keeps_to_the_seam_of_two_loft_sides() {
             assert!((distance - wall).abs() < 0.01, "wall {wall}: {mid} is {distance} mm from the loft");
             let body = &outer.model.state().bodies[0].body;
             let p: [f64; 3] = serde_json::from_value(mid.clone()).unwrap();
-            let aside = body.edge_distance(seam, cad_values::Vec3::new(p[0], p[1], p[2]), 1e-4).unwrap();
+            let aside = solidcraft_kernel::edge_distance(body, seam, cad_values::Vec3::new(p[0], p[1], p[2])).unwrap().unwrap();
             assert!(aside > wall - 0.01 && aside < 1.047 * wall + 0.01, "wall {wall}: {mid} is {aside} mm from the seam");
         }
     }
