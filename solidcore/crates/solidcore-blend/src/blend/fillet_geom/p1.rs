@@ -4884,6 +4884,85 @@ mod tests {
     }
 
     #[test]
+    fn crossed_surface_rejects_disjoint_rails() {
+        let k = Kernel::default();
+        let (mut fb, g, rails) = trim_test_geom();
+        fb.geom_mut(g)
+            .unwrap()
+            .set_fillet_surface(Some(bilinear_patch()));
+        let left = Extent1d::from_min_max(0., 0.4);
+        let right = Extent1d::from_min_max(0.6, 1.);
+        for (rail, span) in rails.into_iter().zip([left, right]) {
+            let mut curve = trim_test_curve(1.);
+            curve.edit_parameterization(&span).unwrap();
+            let edge = fb.brep_mut().edge_mut(rail).unwrap();
+            edge.interval = span;
+            edge.curve = Some(Curve::from(curve));
+        }
+        assert_eq!(
+            fb.trim_crossed_surface(&k, g).unwrap_err(),
+            left.intersect(&right).unwrap_err()
+        );
+    }
+
+    /// Two individually trimmed rails on the bilinear patch. Only the longer
+    /// rail has an interior knot within snapping distance of the shorter end.
+    #[test]
+    fn crossed_surface_preserves_both_rail_ends_when_only_one_can_snap() {
+        let k = Kernel::default();
+        let short = 0.5 + 1e-11;
+        let long = 0.5 + 1e-5;
+        for reverse in [false, true] {
+            let mut fb = FilletBrep::new();
+            let mut geom = FilletGeom::new(&k, None, FilletGeomType::Blends).unwrap();
+            geom.set_fillet_surface(Some(bilinear_patch()));
+            let mut ends = Vec::new();
+            for (i, (v, end)) in [(0., long), (1., short)].into_iter().enumerate() {
+                let point = |u| Point3::new(3. * u, 2. * v, 0.5 * u * v);
+                let start = fb.brep_mut().add_vertex(point(0.)).unwrap();
+                let finish = fb.brep_mut().add_vertex(point(end)).unwrap();
+                let rail = fb.new_fillet_edge(start, finish, None).unwrap();
+                let mut knots = vec![0., 0.];
+                if i == 0 {
+                    knots.push(0.5);
+                }
+                knots.extend([end, end]);
+                let points = knots[1..knots.len() - 1]
+                    .iter()
+                    .map(|&u| {
+                        let p = point(u);
+                        CPoint::new(p.x, p.y, p.z, NOW)
+                    })
+                    .collect();
+                let n = crate::nurbs::crv_basic::Curve::new(points, 1, knots).unwrap();
+                let curve = Curve::from(BSplineCurve::from_nurb(n, 3, false));
+                let edge = fb.brep_mut().edge_mut(rail).unwrap();
+                edge.interval = curve.natural_interval();
+                edge.curve = Some(curve);
+                geom.rails[i] = Some(rail);
+                ends.push((rail, end, point(end)));
+            }
+            if reverse {
+                geom.rails.reverse();
+            }
+            let g = fb.add_geom(geom);
+            fb.trim_crossed_surface(&k, g).unwrap();
+            for (rail, end, vertex) in ends {
+                let edge = fb.brep().edge(rail).unwrap();
+                let curve = edge.curve.as_ref().unwrap();
+                assert_eq!(curve.natural_interval().max(), end, "reverse {reverse}");
+                assert_eq!(edge.interval.max(), end);
+                assert!(curve.evaluate_point(&k, end).unwrap().distance(vertex) < 1e-12);
+            }
+            let surface = fb.geom(g).unwrap().fillet_surface(None).unwrap().unwrap();
+            assert_eq!(
+                surface.natural_uv_domain_if_built().u_interval().max(),
+                long
+            );
+        }
+    }
+
+    #[test]
     fn trim_geom_keeps_successful_snapping_and_trims_all_geometry() {
         let k = Kernel::default();
         let (mut fb, g, rails) = trim_test_geom();
