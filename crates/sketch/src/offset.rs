@@ -293,7 +293,8 @@ impl Sketch {
 
     /// The ends of offset `index` that its distance alone leaves free to slide along their curves:
     /// an open chain's two ends, and the ends where two sources meet tangent. An end at a corner
-    /// is where two offsets cross.
+    /// is where two offsets cross. The two ends of an offset with free ends slide on purpose and
+    /// are left out.
     pub fn offset_sliding_ends(&self, index: usize) -> Vec<OffsetEnd> {
         let mut ends = Vec::new();
         // The sources of a convex offset all meet tangent: only next to a used-up round do its
@@ -313,14 +314,13 @@ impl Sketch {
             }
             return ends;
         }
-        for piece in self.driven_offset(index).map(|offset| offset.pieces).unwrap_or_default() {
-            if piece.along == Along::Circle {
-                continue;
-            }
-            if piece.join != Join::Corner {
+        let Some(offset) = self.driven_offset(index) else { return ends };
+        let n = offset.pieces.len();
+        for (i, piece) in offset.pieces.iter().enumerate().filter(|(_, p)| p.along != Along::Circle) {
+            if piece.join != Join::Corner && (i != 0 || !offset.free_ends) {
                 ends.push(OffsetEnd { source: piece.source, from: piece.from, end: piece.start });
             }
-            if piece.open_end {
+            if piece.open_end && (i + 1 != n || !offset.free_ends) {
                 ends.push(OffsetEnd { source: piece.source, from: piece.to, end: piece.end });
             }
         }

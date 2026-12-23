@@ -7299,6 +7299,70 @@ fn fillet_at_the_end_of_a_band_between_two_arcs_keeps_its_ends_square() {
     }
 }
 
+/// #35955: an offset made with free ends keeps them free when a fillet releases it. One end was slid
+/// to x = -2, with a line joined to it; the other is straight across, with a line to its source.
+#[test]
+fn fillet_at_the_corner_of_an_offset_with_free_ends_leaves_them_free() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 20]], "ids": ["l1", "l2"]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["l1", "l2"]}));
+    let offset =
+        run(&mut s, "sketch.offset", json!({"curves": ["l1", "l2"], "distance": "3 mm", "side": [10, 10], "param": "wall", "free_ends": true}));
+    assert_eq!(ids(&offset["curves"]), ["l3", "l4"], "{offset}");
+    run(&mut s, "sketch.move_point", json!({"point": "l3.start", "to": [-2, 3]}));
+    assert!(both_ends(&s, "l3").0.dist(Vec2::new(-2.0, 3.0)) < 1e-6, "{:?}", both_ends(&s, "l3"));
+    run(&mut s, "sketch.line", json!({"points": ["l3.start", [-10, 10]], "ids": ["tail"]}));
+    run(&mut s, "sketch.line", json!({"points": ["l2.end", "l4.end"], "ids": ["cap"]}));
+    // Each end slides (1 + 1) and the tail's far end moves both ways (2).
+    assert_eq!(dof(&mut s), 4);
+    run(&mut s, "sketch.fillet", json!({"point": "l3.end", "radius": 2}));
+    assert_eq!(dof(&mut s), 4, "the fillet holds neither end");
+    assert!(sketch(&s).curves.iter().all(|c| !c.construction));
+    run(&mut s, "parameters.change", json!({"name": "wall", "expression": "4 mm"}));
+    let ((a, b), (c, e)) = (both_ends(&s, "l3"), both_ends(&s, "l4"));
+    assert!((a.y - 4.0).abs() < 1e-6 && (b.y - 4.0).abs() < 1e-6, "l3 along y = 4: {a:?} {b:?}");
+    assert!((c.x - 16.0).abs() < 1e-6 && (e.x - 16.0).abs() < 1e-6, "l4 along x = 16: {c:?} {e:?}");
+    assert!(a.x < -1.0, "the slid end is not brought back over the source's end: {a:?}");
+}
+
+/// Free ends are the chain's two outer ends only: where a line meets an arc tangent, the offset's
+/// joint still has to be held when the offset is released.
+#[test]
+fn an_offset_with_free_ends_still_lists_its_tangent_joint_as_sliding() {
+    for (free, ends) in [(false, vec!["l2.start", "l2.end", "a2.end"]), (true, vec!["l2.end"])] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]]}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [40, 12], "start": [40, 0], "end": [52, 12]}));
+        run(&mut s, "sketch.constraint.fix", json!({"entities": ["l1", "a1"], "fixed": true}));
+        let offset = run(&mut s, "sketch.offset", json!({"curves": ["l1", "a1"], "distance": 2, "free_ends": free}));
+        assert_eq!(ids(&offset["curves"]), ["l2", "a2"], "{offset}");
+        let sk = sketch(&s);
+        let found: Vec<usize> = sk.offset_sliding_ends(0).iter().map(|e| e.end).collect();
+        let expected: Vec<usize> = ends.iter().map(|p| sk.resolve_point(p).unwrap()).collect();
+        assert_eq!(found, expected, "free ends: {free}");
+    }
+}
+
+/// #35955: a corner cut at an offset arc's own end, with no line to the source's end, gets no
+/// construction line. A chamfer there is refused for the fixed end, as before, not for a line nobody
+/// drew; a fillet rounds it.
+#[test]
+fn a_cut_at_an_offset_arcs_end_adds_no_construction_line_there() {
+    let mut s = new_sketch();
+    let outer = ids(&run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [20, 0], "end": [0, 20]}))["curves"])[0].clone();
+    run(&mut s, "sketch.constraint.fix", json!({"entities": [outer]}));
+    let offset = run(&mut s, "sketch.offset", json!({"curves": [outer], "distance": "3 mm", "side": [5, 5]}));
+    let corner = format!("{}.start", ids(&offset["curves"])[0]);
+    run(&mut s, "sketch.line", json!({"points": [corner, [10, -5]]}));
+    let before = s.doc.to_json();
+    let e = s.execute("sketch.chamfer.equal_distance", &json!({"point": corner, "distance": 1})).unwrap_err().to_string();
+    assert!(e.contains("it is fixed"), "{e}");
+    assert_eq!(s.doc.to_json(), before);
+    let f = run(&mut s, "sketch.fillet", json!({"point": corner, "radius": 1}));
+    assert_eq!(f["sketch"]["solved"], json!(true), "{f}");
+    assert!(sketch(&s).curves.iter().all(|c| !c.construction));
+}
+
 /// #35955 on a U of three lines, 30 wide and 20 high, closed at the top by a line at each end. At
 /// distance d the band is two 20 by d legs and a 30 - 2d by d base. A 2 mm fillet at an inner corner
 /// adds 4 - pi; a second fillet, 0.5 mm at the end of the released line, takes (4 - pi)/16 away.
