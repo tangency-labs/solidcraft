@@ -15375,6 +15375,9 @@ fn a_walk_maps_the_timeline_once_however_many_features_read_bodies() {
         let mut model = Model::new();
         model.evaluate(&doc);
         assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+        // the walk over every feature, each taken from the cache: with the design unchanged the
+        // evaluation would resume after them all and map nothing (#27041)
+        model.tail = None;
         let work = counted(|| model.evaluate(&doc));
         assert_eq!(model.last_recomputed, 0);
         work.feature_maps
@@ -19856,6 +19859,9 @@ fn a_walk_writes_the_body_offsets_once_however_many_sketches_read_placements() {
     };
     let written = |sketches: usize| {
         let (doc, mut model, _) = design(sketches);
+        // the walk over every sketch, each taken from the cache: with the design unchanged the
+        // evaluation would resume after them all and read no offset (#27041)
+        model.tail = None;
         let n = offsets_written(|| model.evaluate(&doc));
         assert_eq!(model.last_recomputed, 0);
         n
