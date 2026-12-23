@@ -2361,13 +2361,13 @@ mod tests {
         }
     }
 
-    /// Split Face names its pieces by the same side: a top 2 wide, x 74 to 76 and y 58 to 100, cut
-    /// by the triangle's corner (75, 60). At x = 74 its walls are at y = 60 - 4/3 and 60 - 2/5, so
-    /// the piece inside is 1 · (4/3 - 2/5) / 2 = 7/15 of the 84. The other lies almost all past the
+    /// Split Face names its pieces by the same side: a top 4 wide, x 73 to 77 and y 57 to 90, cut
+    /// by the triangle's corner (75, 60). At x = 73 its walls are at y = 60 - 8/3 and 60 - 4/5, so
+    /// the piece inside is 2 · (8/3 - 4/5) / 2 = 28/15 of the 132. The other lies mostly past the
     /// corner, where the wall along (0.6, 0.8) has it inside too.
     #[test]
     fn a_split_piece_past_a_sharp_corner_is_outside_the_loop() {
-        let b = box_solid(Vec3::new(74.0, 58.0, 0.0), Vec3::new(76.0, 100.0, 10.0)).unwrap();
+        let b = box_solid(Vec3::new(73.0, 57.0, 0.0), Vec3::new(77.0, 90.0, 10.0)).unwrap();
         let t = top(&b, 10.0);
         for c in begun_anywhere(&polygon(&[[25.0, 40.0], [60.0, 40.0], [75.0, 60.0]])) {
             let tool = SplitTool::Curves { plane: Plane::XY, curves: vec![c], along: None };
@@ -2377,8 +2377,8 @@ mod tests {
             let faces = s.faces(0.01).unwrap();
             let sides = split_piece_sides(&s, &pieces, &tool).unwrap();
             for (f, side) in pieces.iter().zip(&sides.sides) {
-                let tip = faces[*f].area < 1.0;
-                assert!(rel(faces[*f].area, if tip { 7.0 / 15.0 } else { 84.0 - 7.0 / 15.0 }) < 1e-6, "{}", faces[*f].area);
+                let tip = faces[*f].area < 2.0;
+                assert!(rel(faces[*f].area, if tip { 28.0 / 15.0 } else { 132.0 - 28.0 / 15.0 }) < 1e-6, "{}", faces[*f].area);
                 assert_eq!(side.as_slice(), [Some(tip)], "the piece of {}", faces[*f].area);
             }
         }
