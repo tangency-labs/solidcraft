@@ -25,13 +25,16 @@ pub mod drawing_detail;
 pub mod drawing_sheet;
 pub mod drawing_view;
 pub mod env;
-pub mod fill;
+/// The one-surface fill of a closed loop: `solidcore_nurbs::fill`, moved there from here, under its
+/// old path while callers move.
+pub mod fill {
+    pub use solidcore_nurbs::fill::*;
+}
 pub mod fill_general;
 pub mod fill_iso;
 pub mod fill_matched;
 mod fill_solve;
 pub mod gdt;
-mod grid;
 pub mod ids;
 pub mod inertia;
 pub mod linkage;
@@ -57,15 +60,7 @@ pub mod tess {
     };
 
     /// The plan representation of a fitted, nonperiodic spline patch.
-    pub fn nurbs_surface(surface: &crate::bspline::NurbsSurface) -> EvalSurface {
-        EvalSurface::Nurbs {
-            degree: surface.degree(),
-            knots: surface.knots().clone(),
-            count: surface.count(),
-            ctrl: surface.homogeneous().iter().map(|p| [p.x, p.y, p.z, p.w]).collect(),
-            closed: [false, false],
-        }
-    }
+    pub use solidcore_nurbs::spline::nurbs_surface;
 }
 pub mod title_block;
 
@@ -80,7 +75,6 @@ pub use bvh::MeshIndex;
 pub use bvh::MeshIndexWire;
 pub use bvh::NearestBoxes;
 pub use bvh::PointCloudIndex;
-pub use grid::Grid;
 pub use mesh::Aabb3;
 pub use mesh::BoxedTriangle;
 pub use mesh::InsideIndex;
@@ -89,9 +83,11 @@ pub use mesh::Mesh;
 pub use mesh::MeshBufferLimits;
 pub use mesh::MeshGeom;
 pub use mesh::MeshMeasure;
+pub use mesh::SurfacePatches;
 pub use mesh::TANGENT_CHAIN;
 pub use mesh::find_close_pair;
 pub use mesh::weld_distance;
+pub use solidcore_nurbs::Grid;
 pub use solidcraft_math::Aabb2;
 pub use solidcraft_math::ArcMap;
 pub use solidcraft_math::Chain;
@@ -107,12 +103,14 @@ pub use solidcraft_math::Region2Geom;
 pub use solidcraft_math::Ring;
 pub use solidcraft_math::Seg2Geom;
 pub use solidcraft_math::Similarity2;
+pub use solidcraft_math::TextCorner;
 pub use solidcraft_math::UnitVec3;
 pub use solidcraft_math::Vec2Geom;
 pub use solidcraft_math::Vec3Geom;
 pub use solidcraft_math::bezier;
 pub use solidcraft_math::chord_step;
 pub use solidcraft_math::cubic_cleanup_chord;
+pub use solidcraft_math::cubic_cleanup_corners;
 pub use solidcraft_math::regions_apart;
 
 /// The geometry traits of the record's plain data ([`cad_values::Vec3`],

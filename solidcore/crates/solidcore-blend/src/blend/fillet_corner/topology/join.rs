@@ -403,8 +403,8 @@ fn unequal_blends(
         }
         (Some(SolverObject::ConstantDistance(a)), Some(SolverObject::ConstantDistance(b)))
             if cliff_join
-                && a.solver.station_setback().is_none()
-                && b.solver.station_setback().is_none() =>
+                && a.solver.station_setbacks().is_none()
+                && b.solver.station_setbacks().is_none() =>
         {
             ([a.distance(); 2], [b.distance(); 2], FitKind::Chord)
         }
@@ -650,7 +650,10 @@ fn cusp_sides(
 /// returned and the rolled-over edge(s) are taken out of `between`. For one closed blend meeting
 /// itself (`ids.len() == 1`) with no edge between its ends on a side whose rail rolled onto a
 /// face beyond, that rolled face is returned so the section's end there is classified on it
-/// instead of the rolled-off face. `None` on every other side.
+/// instead of the rolled-off face. Two pieces of an edge split at a tangent seam
+/// (`FilletSolver::seam_split`) with no edge between them on a side, one of them rolled there,
+/// whose faces there are one face or the two faces of an edge: the first blend's face there.
+/// `None` on every other side.
 ///
 /// # Errors
 /// A reviewed `Defect` (`SM_ERR_NULL_POINTER`) without a solver surface; those of the
@@ -687,8 +690,13 @@ fn rolled_sides(
     if ids.len() != 2 {
         return Ok(out);
     }
+    // both blends pieces of an edge split at a tangent seam (`FilletSolver::seam_split`)
+    let mut seam_split = true;
+    for &id in ids {
+        seam_split &= live(solvers, id)?.seam_split;
+    }
     for ((slot, own), between) in out.iter_mut().zip(side).zip(between.iter_mut()) {
-        if between.is_empty() || between.len() > 2 {
+        if between.len() > 2 || (between.is_empty() && !seam_split) {
             continue;
         }
         let mut rolled = [None, None];
@@ -715,7 +723,21 @@ fn rolled_sides(
             continue;
         };
         let [r0, r1] = rolled;
-        if e0 != e1 || (r0.is_none() && r1.is_none()) {
+        if r0.is_none() && r1.is_none() {
+            continue;
+        }
+        // no edge between the blends on this side: the chain runs on through the vertex, an
+        // edge split where its ball's contact crosses a tangent seam
+        // ([`crate::blend::contact_crossings`]). The two blends roll on one face there, or on
+        // the two faces of that seam, which the section's end touches (the faces' normals one
+        // there): it ends on the first blend's face
+        if between.is_empty() {
+            if e0 == e1 || faces_share_edge(target, e0, e1)? {
+                *slot = Some(e0);
+            }
+            continue;
+        }
+        if e0 != e1 {
             continue;
         }
         let onto = e0;
@@ -752,6 +774,19 @@ fn rolled_sides(
         }
     }
     Ok(out)
+}
+
+/// Whether faces `a` and `b` share an edge.
+///
+/// # Errors
+/// Those of the topology queries.
+fn faces_share_edge(target: &Brep, a: FaceId, b: FaceId) -> Result<bool> {
+    for e in crate::topology::face::p4::edges(target, a, None, false, None)? {
+        if crate::topology::edge::faces(target, e, None)?.contains(&b) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Not the fork's (tangency-labs/solidcraft#21940): on the closed blend's side whose one edge

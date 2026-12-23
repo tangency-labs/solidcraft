@@ -416,8 +416,9 @@ Grok Build also supports `XAI_API_KEY` for users who choose API authentication.
   `https://api.cheaperinference.com/v1`, AI/ML API `https://api.aimlapi.com/v1`, LLMTR
   `https://llmtr.com/v1`, Morse `https://inference.trymorse.ai/v1`, Atlas Cloud
   `https://api.atlascloud.ai/v1`, Atlara `https://api.atlara.ai/v1`, bf16.ai
-  `https://api.bf16.ai/v1`, OpenRouter `https://openrouter.ai/api/v1`) or a custom URL,
-  the model name, and an optional key.
+  `https://api.bf16.ai/v1`, Hopscotch `https://api.hopscotchlabs.ai/v1`, Verda
+  `https://inference.verda.com/v1`, OpenRouter
+  `https://openrouter.ai/api/v1`) or a custom URL, the model name, and an optional key.
   For OpenAI models that need function tools with reasoning, turn on **Use OpenAI Responses API**
   in the agent's settings. This routes requests to `/responses` and lets the model continue
   reasoning after a tool call. Keep the base URL at `https://api.openai.com/v1` and choose a
@@ -672,8 +673,11 @@ saves, opens or inserts. A sweep's or pattern's `path` (curve ids) and an occurr
 - **Files wait for you** unless you chose **Allow everything**. **Cancel** or **Stop** declines
   everything that's waiting, and a question nobody answers is declined after four minutes. The
   [MCP server's folder limits](mcp.md) still apply after you allow: the design's folder, the
-  recovery folder, the server's own scratch folder, and any extra folders you add under
-  **Preferences → Assistant → Allowed folders** (passed as `--allow-path` to the bridged server).
+  recovery folder, the server's own scratch folder, the Assistant's own working folder
+  (`<data folder>/agent-chat/work`, subfolders included), and any extra folders you add under
+  **Preferences → Assistant → Allowed folders**. The working folder and these extra folders are
+  passed as `--allow-path` to the bridged server.
+  A file refused as outside these folders names that setting.
 - **An optional limit per message.** There's none by default. Untick **Unlimited** on the AI
   page to cap the changes the agent may make per message (it starts at 24). Reading the design
   doesn't count. At the limit, it's told to stop and report what's left; send another message to
