@@ -298,6 +298,11 @@ pub trait HeldQueries {
     /// radius `radius`, and the untested non-analytic faces whose enclosing boxes may enter it.
     fn closest_in_ball_known(&self, center: [f64; 3], radius: f64, accept: f64) -> (Option<(f64, u64, [f64; 3])>, Vec<u64>);
 
+    /// Whether manifold edge `edge` meets its two adjacent faces outward (`Some(true)`, convex) or
+    /// inward (`Some(false)`, concave) by more than `min_angle_rad` radians; `None` when it cannot
+    /// be classified.
+    fn sharp_edge_side(&self, edge: u64, min_angle_rad: f64, accept: f64) -> Option<bool>;
+
     /// Parameter spans `[t_lo, t_hi]` along manifold edges whose adjacent faces meet convexly by
     /// more than `min_angle_rad` radians.
     fn sharp_convex_edges(&self, min_angle_rad: f64, accept: f64) -> Vec<(u64, [f64; 2])>;
@@ -578,6 +583,16 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     /// faces by its own ids ([`HeldBody::topology`]) is not used. `None`: the kernel gives no
     /// plan, and the viewport draws the body's triangles.
     fn display_plan(&self, _chord: f64, _angle: Option<f64>) -> Option<Result<std::sync::Arc<dyn cad_mesh::DisplayPlan>, BackendError>> {
+        None
+    }
+
+    /// One session of queries on the body ([`crate::BodyProbe`]: where rays meet it, a face's
+    /// outward normal, whether a point lies on a face, which side of its material a point is on,
+    /// a mating wall's scan), answered by this kernel on its own form: `f` is called once with
+    /// the session. What `Probes::probe` asks for a body this kernel holds. `None`: this kernel
+    /// gives no probe session, and the probe is refused as not supported by it; the router
+    /// never reads the body back as another kernel's form to probe it.
+    fn probe(&self, _call: &'static str, _f: &mut dyn FnMut(&mut dyn crate::BodyProbe)) -> Option<Result<(), BackendError>> {
         None
     }
 
@@ -1487,6 +1502,20 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _plane: &crate::Plane,
         _section: &crate::Loop2,
         _apex: crate::Vec3,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// A loft through two or more closed planar `sections`, in order, closing at `apex` past the
+    /// last, following guide `rails` if any, held by this kernel, with its history over no
+    /// operands. `None`: the router runs solidcore's (#15860).
+    fn loft_sections_to_point(
+        &self,
+        _sections: &[(crate::Plane, crate::Loop2)],
+        _joins: &[bool],
+        _apex: crate::Vec3,
+        _rails: &[Vec<crate::Vec3>],
+        _fit: crate::RailFit,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
