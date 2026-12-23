@@ -2018,14 +2018,45 @@ fn exact_bodies<'a>(sel: &[&'a solidcraft_doc::ModelBody], format: &str) -> Resu
     Ok((exact, notes))
 }
 
+/// An edge shorter than this (mm) gets a warning in a STEP export ([`tiny_edges_note`]).
+/// Bodies whose edges went down to 0.0002 mm came out of OpenCascade's mesher with open edges
+/// where the same bodies' 3MF was closed (#37033). A thousandth of a millimetre leaves a margin
+/// over those, and is finer than printing or machining makes a detail on purpose.
+const TINY_EDGE: f64 = 1e-3;
+
+/// A warning, led by the body's `name`, when `body` has edges shorter than [`TINY_EDGE`]: how
+/// many, the shortest, and what may go wrong with them. They are written as they are, exact, but
+/// a program that meshes the STEP file itself (a slicer) may leave gaps beside them. `None` for
+/// a body without any. An edge whose length cannot be measured is not counted.
+fn tiny_edges_note(name: &str, body: &solidcraft_kernel::Body) -> Option<String> {
+    // The straight line between an edge's ends is never longer than the edge, so only an edge
+    // whose ends are this close needs its curve measured.
+    let ends = body.edge_ends(TINY_EDGE).ok()?;
+    let near = ends.iter().enumerate().filter(|(_, [a, b])| a.dist(*b) < TINY_EDGE);
+    let lengths = near.filter_map(|(index, _)| {
+        let edge = body.edge_exact(index)?;
+        solidcraft_kernel::curves::arc_length(edge.parameters(), Some(edge.interval)).ok()
+    });
+    let tiny: Vec<f64> = lengths.filter(|length| *length < TINY_EDGE).collect();
+    let shortest = tiny.iter().copied().reduce(f64::min)?;
+    let count = match tiny.len() {
+        1 => "1 edge is".to_string(),
+        n => format!("{n} edges are"),
+    };
+    Some(format!(
+        "{name}: {count} shorter than {TINY_EDGE} mm (the shortest is {shortest:.2e} mm): a slicer or another program that meshes the STEP file may leave gaps there; for 3D printing, export the body as 3MF"
+    ))
+}
+
 /// Write each selected body (all when `bodies` is empty) as its own STEP product under one
 /// assembly. Unlike [`step_assembly`], this takes placed bodies, so the occurrences need no
 /// further transform. Mesh bodies are skipped with a note as for a flat STEP export.
 pub fn export_step_products(state: &ModelState, bodies: &[String], name: &str, meta: &Metadata) -> Result<(Vec<u8>, Vec<String>)> {
     use solidcraft_kernel::{ExportBody, ExportProduct};
-    let (bodies, notes) = exact_bodies(&selected(state, bodies)?, "STEP")?;
+    let (bodies, mut notes) = exact_bodies(&selected(state, bodies)?, "STEP")?;
     let exchange: Vec<std::borrow::Cow<'_, solidcraft_kernel::Body>> =
         bodies.iter().map(|b| b.exchange_body()).collect::<std::result::Result<_, _>>()?;
+    notes.extend(bodies.iter().zip(&exchange).filter_map(|(b, body)| tiny_edges_note(&b.name, body)));
     let mut products = vec![ExportProduct {
         part_number: meta.part_number().unwrap_or_default().into(),
         revision: meta.revision().unwrap_or_default().into(),
@@ -2093,10 +2124,11 @@ fn export_step_bodies(
     names: Option<(&StepFaceNames, bool)>,
     pmi: Option<(&solidcraft_doc::annotations::Annotations, &str)>,
 ) -> Result<(Vec<u8>, Vec<String>, Option<PmiReport>)> {
-    let (bodies, notes) = exact_bodies(selected, "STEP")?;
+    let (bodies, mut notes) = exact_bodies(selected, "STEP")?;
     let header = step_header(format!("{name}.step"), meta);
     let exchange: Vec<std::borrow::Cow<'_, solidcraft_kernel::Body>> =
         bodies.iter().map(|b| b.exchange_body()).collect::<std::result::Result<_, _>>()?;
+    notes.extend(bodies.iter().zip(&exchange).filter_map(|(b, body)| tiny_edges_note(&b.name, body)));
     let exported: Vec<_> = bodies
         .iter()
         .zip(&exchange)
@@ -2951,13 +2983,15 @@ pub fn step_assembly_from(
         return Err(IoError::Invalid("`structure: component` needs a design with no bodies at the root".into()));
     }
     let all: Vec<&solidcraft_doc::ModelBody> = local.bodies.iter().collect();
-    let (_, notes) = exact_bodies(&all, "STEP")?;
+    let (_, mut notes) = exact_bodies(&all, "STEP")?;
     for ((b, framed), comp) in local.bodies.iter().zip(&framed).zip(owners) {
         if b.body.is_mesh() {
             continue;
         }
         let Some(p) = index.get(&comp).and_then(|i| products.get_mut(*i)) else { continue };
-        p.bodies.push(ExportBody { name: b.name.clone(), body: framed.as_ref().unwrap_or(&b.body), color: b.body.color() });
+        let body = framed.as_ref().unwrap_or(&b.body);
+        notes.extend(tiny_edges_note(&b.name, body));
+        p.bodies.push(ExportBody { name: b.name.clone(), body, color: b.body.color() });
     }
     // An occurrence that has poses (`Assembly::poses`: a flexible occurrence of a linked
     // subassembly, or an occurrence kept for one that is flexible in its linked design) shows
@@ -4072,6 +4106,55 @@ mod tests {
         assert!(matches!(notes.as_slice(), [note] if note.starts_with(&format!("{mesh}: skipped: "))));
         let names = [(mesh, [(face, "outer".to_string())].into())].into();
         assert!(export_named_step(&st, &[], &names, false, "t", &Metadata::default()).is_err());
+    }
+
+    /// A body with edges of 0.0002 mm gets one warning from every STEP export, which names it,
+    /// counts the edges and gives the shortest (#37033): a slicer may mesh the file with gaps
+    /// there. Ordinary bodies get none, those with a pole or a seam included, and
+    /// neither does the body's 3MF.
+    #[test]
+    fn step_exports_warn_about_tiny_edges() {
+        let every_step = |doc: &Document, st: &ModelState| {
+            let meta = Metadata::default();
+            let flat = export_with_parts_noted(st, &[], &[], Format::STEP, "t", &meta, MeshQuality::Standard, None).unwrap().1;
+            let named = export_named_step(st, &[], &StepFaceNames::new(), true, "t", &meta).unwrap().1;
+            let products = export_step_products(st, &[], "t", &meta).unwrap().1;
+            let assembly = step_assembly(doc, st, "t").unwrap().1;
+            [flat, named, products, assembly]
+        };
+        let (mut doc, mut m) = model();
+        for notes in every_step(&doc, &m.state()) {
+            assert!(notes.is_empty(), "{notes:?}");
+        }
+        // A plate 0.0002 mm thick: its four upright edges are that long, the other eight 10 and 20 mm.
+        let plate = FeatureKind::Box {
+            corner: point_expr(Vec3::new(50.0, 0.0, 0.0)),
+            length: "10".into(),
+            width: "20".into(),
+            height: "0.0002".into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        };
+        doc.add_feature(plate, None).unwrap();
+        m.evaluate(&doc);
+        let st = m.state();
+        assert_eq!(st.bodies.len(), 2);
+        let name = &st.bodies[1].name;
+        for notes in every_step(&doc, &st) {
+            assert_eq!(notes.len(), 1, "{notes:?}");
+            assert!(notes[0].starts_with(&format!("{name}: 4 edges are shorter than 0.001 mm (the shortest is 2.00e-4 mm)")), "{notes:?}");
+        }
+        let (_, notes) = export_with_parts_noted(&st, &[], &[], Format::THREE_MF, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+
+        use solidcraft_kernel::{BoolOp, boolean, cylinder, sphere};
+        let ball = sphere(Vec3::ZERO, 5.0).unwrap();
+        let rod = cylinder(Vec3::ZERO, Vec3::Z, 2.0, 20.0).unwrap();
+        let both = boolean(&ball, &rod, BoolOp::Union).unwrap().unwrap();
+        for (case, body) in [("ball", ball), ("rod", rod), ("ball on a rod", both)] {
+            assert_eq!(tiny_edges_note(case, &body), None);
+        }
     }
 
     /// A refusal of an all-mesh STEP or IGES export names the first three meshes and counts the
