@@ -60,7 +60,8 @@ fn a_geodesic_through_a_vertex_goes_on_into_the_face_across_it() {
             let carried = Vec3::new(-diagonal, diagonal, 0.0);
             across.legs(Point3::new(5.0, 5.0, 0.0), along, carried, &mut false)
         };
-        let (end, tangent) = walk(&joined).unwrap();
+        let (end, tangent, on) = walk(&joined).unwrap();
+        assert_eq!(on, 3, "it ends on D");
         assert!(
             end.distance(Point3::new(15.0, 15.0, 0.0)) <= 1e-6,
             "{end:?}"

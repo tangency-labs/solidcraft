@@ -155,6 +155,16 @@ fn a_geodesic_runs_on_across_the_smooth_edge() {
         );
     }
     assert!((length(&o) - 10.0).abs() < 1e-3, "{}", length(&o));
+    // every station's geodesic, the first and the last at the offset's ends, ended on the cylinder
+    let stations = [o.ends[0], o.ends[o.ends.len() - 1]];
+    for (e, end) in stations.iter().zip(ends(&o)) {
+        assert!(
+            (0..3).all(|i| (e.point[i] - end[i]).abs() < 1e-3),
+            "{e:?} {end:?}"
+        );
+    }
+    assert!(o.ends.iter().all(|e| e.face != face), "{:?}", o.ends);
+    assert!(o.ends.windows(2).all(|w| w[0].t < w[1].t), "{:?}", o.ends);
 }
 
 /// From the cylinder's far edge (the vertical line through (30, 10)), offset 5 pi + 5 into the

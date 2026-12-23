@@ -79,6 +79,19 @@ pub struct BoundaryChain {
     pub stops: Vec<[f64; 3]>,
 }
 
+/// Where the geodesic of one station of an [`AcrossOffset`] ends
+/// (`solidcore::curve::geodesic_across::StationEnd`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StationEnd {
+    /// The station's parameter on the offset.
+    pub t: f64,
+    /// The geodesic's end.
+    pub point: [f64; 3],
+    /// The face whose surface it ended on, a record index. The curve's own face's trims are not
+    /// read: an end on that one may lie past them.
+    pub face: usize,
+}
+
 /// A curve offset along a face and on across smooth edges ([`offset_across_faces`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct AcrossOffset {
@@ -87,6 +100,8 @@ pub struct AcrossOffset {
     /// The largest distance found, at the middle of each span, between the offset and the end
     /// of the geodesic shot there: measured, not proved.
     pub deviation: f64,
+    /// The end of every geodesic shot for it, in the order of the parameter.
+    pub ends: Vec<StationEnd>,
     /// Some station's geodesic went on across a smooth edge onto another face.
     pub crossed: bool,
 }
@@ -410,10 +425,22 @@ fn across_faces(
             return Ok(Err(Error::OffsetPastTolerance { tolerance, worst }));
         }
         let held = record_of(k, fit, &fit.natural_interval())?;
+        let mut stations = Vec::with_capacity(made_across.ends.len());
+        for e in &made_across.ends {
+            let Some(&face) = records.get(e.face) else {
+                return Ok(Err(Error::Exception));
+            };
+            stations.push(StationEnd {
+                t: e.t,
+                point: e.point.to_array(),
+                face,
+            });
+        }
         Ok(match solidcore_convert::record_curve(held.curve) {
             Ok(c) => Ok(Some(AcrossOffset {
                 curve: c,
                 deviation: worst,
+                ends: stations,
                 crossed: made_across.crossed,
             })),
             Err(Invalid(why)) => Err(Error::Record(why.to_owned())),

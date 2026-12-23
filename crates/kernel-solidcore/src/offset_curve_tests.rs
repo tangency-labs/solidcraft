@@ -892,3 +892,69 @@ fn an_offset_on_a_body_that_cannot_be_read_whole_says_why_it_stays() {
         assert_eq!((said, r.warnings.len()), (faces > 1, faces - 1), "{r:?}");
     }
 }
+
+/// An offset that does not cross onto a solid's fillet (#35318) ends at the face's edge whatever its
+/// tolerance, as before offsets ran on. A block 200 x 100 x 200 with its edge at (200, 0) rounded R10:
+/// the front ends at x = 190, though its surface runs on to x = 200. The line (100, 0, 50)-(160, 0,
+/// 130) on it offset 80 along (4, -3) / 5 starts at (164, 0, 2), and at x = 190 it has run 26 / 0.6 =
+/// 43.333 and is at z = 2 + 0.8 * 43.333 = 36.667. The front is read a millionth of the size (300) and
+/// 1e-7 past its edge. Read on the fillet too, tangent there, the straight line would run on until it
+/// is a tolerance off it: √(2 * 10 * 0.01) = 0.447 more in x at 0.01. The same at a twentieth of the
+/// size and at thirty times it.
+#[test]
+fn an_offset_that_does_not_cross_ends_at_the_faces_edge_at_any_tolerance() {
+    for k in [0.05, 1.0, 30.0] {
+        let at = |x: f64, z: f64| Vec3::new(x * k, 0.0, z * k);
+        let block = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(200.0 * k, 100.0 * k, 200.0 * k)).unwrap();
+        let body = fillet(&block, &[at(200.0, 100.0)], 10.0 * k).unwrap();
+        let (start, end) = (at(100.0, 50.0), at(160.0, 130.0));
+        let source = [(brep::Curve::Line { start: start.into(), end: end.into() }, [0.0, 1.0])];
+        let toward = at(180.0, 50.0);
+        for tolerance in [1e-4, 1e-2] {
+            let o = offset_on_face(&body, face_at(&body, toward), OffsetFrom::Curves(&source), 80.0 * k, toward, tolerance).unwrap();
+            assert_eq!((o.curves.len(), &o.pieces[..]), (1, &[OffsetPiece::Picked][..]), "{k} {tolerance}: {o:?}");
+            assert!(o.clipped, "{k} {tolerance}: {o:?}");
+            let past = 300.0 * k * 1e-6 + 1e-7;
+            // along the line the reading past the edge is 1 / 0.6 of that across it
+            let want = at(190.0, 2.0 + 26.0 * 4.0 / 3.0);
+            assert!(same_ends(ends(&o.curves[0]), at(164.0, 2.0), want, 1.01 * past / 0.6), "{k} {tolerance}: {:?} {want:?}", ends(&o.curves[0]));
+            assert!(o.stopped_at.iter().all(|p| p.dist(want) < 1.01 * past / 0.6) && !o.stopped_at.is_empty(), "{k} {tolerance}: {:?}", o.stopped_at);
+        }
+    }
+}
+
+/// Pieces of one face split in two are one surface: a geodesic that runs over the split ends on it,
+/// and the offset is whole over both.
+/// - The top of a block 40 x 20 x 10 split by the upright plane x + y / 2 = 25, from (25, 0) to (15,
+///   20): its left edge offset 20 is the line x = 20, over the split at y = 10, and offset 30 the line
+///   x = 30, all on the other piece, each 20 long.
+/// - The cubic profile extruded 30 split by the plane z = 15 - (x - 20) / 2, from z = 25 at x = 0 to
+///   5 at x = 40: its bottom edge offset 20 is the profile at z = 20, over the split at x = 10, as
+///   long as it is on the sheet whole.
+#[test]
+fn an_offset_runs_over_the_split_of_a_face_in_two() {
+    let split = |body: &Body, on: Vec3, normal: Vec3| {
+        let tool = SplitTool::Plane(Plane::from_normal(on, normal).unwrap());
+        let out = split_faces(body, &[face_at(body, on)], &tool).unwrap();
+        assert_eq!(out.record().faces.len(), body.record().faces.len() + 1);
+        out
+    };
+    let block = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(40.0, 20.0, 10.0)).unwrap();
+    let body = split(&block, Vec3::new(20.0, 10.0, 10.0), Vec3::new(1.0, 0.5, 0.0));
+    let on = Vec3::new(5.0, 10.0, 10.0);
+    for (distance, tolerance) in [(20.0, TOL), (30.0, TOL), (20.0, 1e-2), (30.0, 1e-2)] {
+        let o = offset_on_face(&body, face_at(&body, on), OffsetFrom::Edge(Vec3::new(0.0, 10.0, 10.0)), distance, on, tolerance).unwrap();
+        assert!(o.curves.len() == 1 && !o.clipped, "{o:?}");
+        let want = [Vec3::new(distance, 0.0, 10.0), Vec3::new(distance, 20.0, 10.0)];
+        assert!(same_ends(ends(&o.curves[0]), want[0], want[1], 1e-6), "{o:?}");
+    }
+
+    let (sheet, _) = spline_sheet();
+    let body = split(&sheet, Vec3::new(20.0, 2.5, 15.0), Vec3::new(0.5, 0.0, 1.0));
+    let (edge, on) = (Vec3::new(20.0, 2.5, 0.0), Vec3::new(20.0, 2.5, 5.0));
+    let offset = |body: &Body| offset_on_face(body, face_at(body, on), OffsetFrom::Edge(edge), 20.0, on, TOL).unwrap();
+    let (whole, o) = (offset(&sheet), offset(&body));
+    assert!(o.curves.len() == 1 && !o.clipped, "{o:?}");
+    assert!(points(&o.curves[0], 64).iter().all(|p| (p.z - 20.0).abs() < 1e-3), "{o:?}");
+    assert!((length(&o.curves[0]) - length(&whole.curves[0])).abs() < 1e-3, "{o:?} {whole:?}");
+}

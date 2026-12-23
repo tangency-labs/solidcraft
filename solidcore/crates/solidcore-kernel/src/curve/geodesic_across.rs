@@ -87,11 +87,27 @@ pub fn chain_stops(pieces: &[[Point3; 2]], tolerance: f64) -> Vec<Point3> {
         .collect()
 }
 
+/// Where the geodesic of one station of an offset across faces ends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StationEnd {
+    /// The station's parameter on the curve, and so on its offset.
+    pub t: f64,
+    /// The geodesic's end, as shot (the offset's fit passes within its `worst` of it).
+    pub point: Point3,
+    /// The face (an index into the caller's faces) whose surface it ended on. Its trims were read
+    /// where the geodesic came onto it across an edge; on the curve's own face they were not, as
+    /// the single-face offset does not read them, so the end may lie past them there.
+    pub face: usize,
+}
+
 /// An offset across faces ([`geodesic_offset_across`]).
 #[derive(Clone, Debug)]
 pub struct AcrossFaces {
     /// The offset and its fit, as the single-face offset gives them.
     pub offset: GeodesicOffset,
+    /// The end of every geodesic shot for it, at the stations and the middles between them it was
+    /// measured at, in the order of the parameter.
+    pub ends: Vec<StationEnd>,
     /// Some station's geodesic went on across a smooth edge onto another face.
     pub crossed: bool,
 }
@@ -161,7 +177,7 @@ pub fn geodesic_offset_across(
             let mut ends = Vec::new();
             let mut tangents = Vec::new();
             for &t in &params {
-                let (end, tangent) = end_at(t)?;
+                let (end, tangent, _) = end_at(t)?;
                 ends.push(end);
                 tangents.push(tangent);
             }
@@ -172,8 +188,19 @@ pub fn geodesic_offset_across(
         tolerance,
     )
     .map_err(GeodesicError::into_solid_error)?;
+    let mut ends: Vec<StationEnd> = shot
+        .borrow()
+        .iter()
+        .map(|(&t, &(point, _, face))| StationEnd {
+            t: f64::from_bits(t),
+            point,
+            face,
+        })
+        .collect();
+    ends.sort_by(|a, b| a.t.total_cmp(&b.t));
     Ok(AcrossFaces {
         offset,
+        ends,
         crossed: crossed.get(),
     })
 }
@@ -210,8 +237,8 @@ pub fn geodesics_stay_across(
         side,
         tolerance,
     };
-    let (a, ta) = across.end_at(interval.min(), &mut false)?;
-    let (b, tb) = across.end_at(interval.max(), &mut false)?;
+    let (a, ta, _) = across.end_at(interval.min(), &mut false)?;
+    let (b, tb, _) = across.end_at(interval.max(), &mut false)?;
     unfolded(&[a, b], &[ta, tb]).map_err(GeodesicError::into_solid_error)
 }
 
@@ -255,8 +282,9 @@ impl Across<'_> {
         Ok(su.cross(sv).unitize().ok().map(|n| (n, q.distance(p))))
     }
 
-    /// The end of the geodesic leaving the curve at `t` and the curve's direction carried to it.
-    fn end_at(&self, t: f64, crossed: &mut bool) -> Result<(Point3, Vec3)> {
+    /// The end of the geodesic leaving the curve at `t`, the curve's direction carried to it and
+    /// the face it ended on.
+    fn end_at(&self, t: f64, crossed: &mut bool) -> Result<(Point3, Vec3, usize)> {
         let k = self.k;
         let &(surface, domain) = self
             .faces
@@ -272,7 +300,7 @@ impl Across<'_> {
             self.side,
             self.tolerance,
         ) {
-            Ok(end) => return Ok(end),
+            Ok((end, tangent)) => return Ok((end, tangent, 0)),
             Err(GeodesicError::Overrun(Overrun::Leaves)) => {}
             Err(e) => return Err(e.into_solid_error()),
         }
@@ -296,14 +324,14 @@ impl Across<'_> {
     }
 
     /// The geodesic from `p` along `w` on the curve's own face for the offset's length, on across
-    /// the region's smooth edges; `carried` the curve's direction at `p`.
+    /// the region's smooth edges; `carried` the curve's direction at `p`. As [`Self::end_at`].
     fn legs(
         &self,
         p: Point3,
         w: Vec3,
         carried: Vec3,
         crossed: &mut bool,
-    ) -> Result<(Point3, Vec3)> {
+    ) -> Result<(Point3, Vec3, usize)> {
         let k = self.k;
         let (mut face, mut p, mut w, mut carried) = (0usize, p, w, carried);
         let mut left = self.distance;
@@ -341,6 +369,7 @@ impl Across<'_> {
                     q,
                     out.unitize()
                         .map_err(|_| invalid("a surface singular on the offset's way"))?,
+                    face,
                 ));
             }
             // at the box's side: a face joined to this one whose surface holds the point, within
