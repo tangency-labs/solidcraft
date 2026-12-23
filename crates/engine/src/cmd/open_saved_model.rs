@@ -6,7 +6,8 @@
 //! in one undo step, so Undo shows the rebuilt body. The open says which body differed and how.
 //! A body a link's Import feature made is shown as rebuilt instead: it is the linked file's, and a
 //! saved copy in front of it would stop its component following the file through Update Links.
-//! A design whose rebuild matches is left exactly as it opened.
+//! Where the saved bodies came out the same and a step only makes a new piece besides, the piece
+//! alone is taken away. A design whose rebuild matches is left exactly as it opened.
 //!
 //! The comparison is on the exact geometry, within the bodies' own tolerances: topology counts and
 //! every vertex's place first, then every edge and face. A vertex that only splits one curve in two
@@ -576,22 +577,40 @@ pub(super) fn lies_in(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) 
     !points.is_empty() && b.classify_points(&points).is_ok_and(|at| at.iter().all(|c| !matches!(c, solidcraft_kernel::PointClass::Outside)))
 }
 
-/// The bodies a design's saved model has, each with how the rebuild in `rebuilt` differs from it:
-/// those that differ only, in the saved model's order.
-fn differing<'a>(saved: &'a ModelState, rebuilt: &ModelState) -> Vec<(&'a ModelBody, Option<String>, bool)> {
-    saved
-        .bodies
-        .iter()
-        .filter_map(|body| {
-            let now = rebuilt.body(&body.name);
-            let why = difference(body, now).or_else(|| {
-                let more = more_bodies(saved, rebuilt, body);
-                (!more.is_empty()).then(|| format!("its step now also makes {}", more.join(", ")))
-            });
-            why.map(|why| (body, Some(why), now.is_some()))
-        })
-        .collect()
+/// The bodies a design's saved model has, each with how the rebuild in `rebuilt` differs from it
+/// (those that differ only, in the saved model's order); and, where a step's saved bodies come out
+/// the same and it only makes more ([`more_bodies`]), those new pieces, which are left out with
+/// nothing put in place of the saved body (#37589). A link's are said with its body instead, which
+/// is shown as rebuilt.
+fn differing<'a, 'b>(saved: &'a ModelState, rebuilt: &'b ModelState, doc: &Document) -> Differing<'a, 'b> {
+    let mut changes = Vec::new();
+    let mut more_of = Vec::new();
+    for body in &saved.bodies {
+        let now = rebuilt.body(&body.name);
+        if let Some(why) = difference(body, now) {
+            changes.push((body, Some(why), now.is_some()));
+            continue;
+        }
+        let more = more_bodies(saved, rebuilt, body);
+        if more.is_empty() {
+            continue;
+        }
+        if linked_component(doc, body).is_some() {
+            changes.push((body, Some(format!("its step now also makes {}", more.join(", "))), true));
+        } else {
+            more_of.push(body.name.as_str());
+        }
+    }
+    // A piece that goes with a body kept as saved is taken away with it.
+    let gone: BTreeSet<String> = changes.iter().flat_map(|(body, _, _)| with_pieces(saved, rebuilt, &body.name)).collect();
+    let new: BTreeSet<String> = more_of.into_iter().flat_map(|name| with_pieces(saved, rebuilt, name)).collect();
+    let extra = rebuilt.bodies.iter().filter(|b| saved.body(&b.name).is_none() && new.contains(&b.name) && !gone.contains(&b.name)).collect();
+    (changes, extra)
 }
+
+/// What [`differing`] finds: the saved bodies that differ (each with how, and whether it is still
+/// built), and the new pieces beside saved bodies that did not.
+type Differing<'a, 'b> = (Vec<(&'a ModelBody, Option<String>, bool)>, Vec<&'b ModelBody>);
 
 /// The bodies the rebuild makes that the saved model lacks, by the step that made `body`: a step
 /// that now builds one piece more leaves the saved bodies as they were (#37589). They are listed
@@ -815,8 +834,9 @@ fn early_body<'a>(early: &'a Early, renames: &BTreeMap<String, String>, name: &s
 
 /// Keep the bodies of `saved_state` that the rebuild `s` has differ from: those it finds itself, or
 /// `edited`, the ones (with how they differ) a rebuild before the design was edited found. Bodies
-/// the saved model lacks ([`unsaved_bodies`], of the steps that `built` in it, or those listed in
-/// `edited`) are taken away. Returns what to say, and the base feature of each body kept.
+/// the saved model lacks (those [`differing`] and [`unsaved_bodies`] find, of the steps that
+/// `built` in it, or those listed in `edited`) are taken away. Returns what to say, and the base
+/// feature of each body kept.
 fn keep_bodies(
     s: &mut Session,
     saved_state: &ModelState,
@@ -824,17 +844,18 @@ fn keep_bodies(
     built: &BTreeSet<u64>,
 ) -> (Vec<String>, BTreeMap<String, u64>) {
     let rebuilt = s.model.state();
-    let changes = match edited {
-        None => differing(saved_state, &rebuilt),
-        Some(bodies) => {
-            bodies.iter().filter_map(|(name, why)| Some((saved_state.body(name)?, Some(why.clone()), rebuilt.body(name).is_some()))).collect()
-        }
+    let (changes, extra) = match edited {
+        None => differing(saved_state, &rebuilt, &s.doc),
+        Some(bodies) => (
+            bodies.iter().filter_map(|(name, why)| Some((saved_state.body(name)?, Some(why.clone()), rebuilt.body(name).is_some()))).collect(),
+            Vec::new(),
+        ),
     };
     // The press-in hardware of the sheets whose bodies match: said, and shown as rebuilt.
     let differing_bodies: Vec<&str> = changes.iter().map(|(body, _, _)| body.name.as_str()).collect();
     let hardware = hardware_differing(saved_state, &rebuilt, &s.doc, &differing_bodies);
     let unsaved: Vec<&ModelBody> = match edited {
-        None => unsaved_bodies(saved_state, &rebuilt, &s.doc, built),
+        None => extra.into_iter().chain(unsaved_bodies(saved_state, &rebuilt, &s.doc, built)).collect(),
         Some(bodies) => bodies.iter().filter(|(name, _)| saved_state.body(name).is_none()).filter_map(|(name, _)| rebuilt.body(name)).collect(),
     };
     if changes.is_empty() && unsaved.is_empty() {
@@ -1244,19 +1265,17 @@ impl Recheck {
             let model = opened.model;
             // A cancelled rebuild may have been cut short: it is never taken.
             let rebuilt = (!watched.is_cancelled()).then(|| {
-                let mut differs: Vec<(String, u64, String)> = differing(&shown, &model.state())
-                    .into_iter()
-                    .map(|(body, why, _)| (body.name.clone(), body.feature, why.unwrap_or_default()))
-                    .collect();
-                if let Some(saved) = &against {
-                    let built = built_steps(&design, saved);
-                    let state = model.state();
-                    differs.extend(
-                        unsaved_bodies(&shown, &state, &design, &built)
-                            .into_iter()
-                            .map(|b| (b.name.clone(), b.feature, "the saved model does not have it".to_string())),
-                    );
-                }
+                let state = model.state();
+                let (changes, extra) = differing(&shown, &state, &design);
+                let mut differs: Vec<(String, u64, String)> =
+                    changes.into_iter().map(|(body, why, _)| (body.name.clone(), body.feature, why.unwrap_or_default())).collect();
+                let unsaved = against.as_ref().map(|saved| unsaved_bodies(&shown, &state, &design, &built_steps(&design, saved)));
+                differs.extend(
+                    extra
+                        .into_iter()
+                        .chain(unsaved.into_iter().flatten())
+                        .map(|b| (b.name.clone(), b.feature, "the saved model does not have it".to_string())),
+                );
                 // The bodies that differ are kept as saved here, not on the window's thread: the
                 // comparison, freezing each body and evaluating the features that keep it take
                 // seconds on a large design.

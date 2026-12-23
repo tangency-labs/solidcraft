@@ -13418,8 +13418,10 @@ fn default_extrude_profiles_keep_the_piece_between_holes_in_a_plate() {
 /// SolidCraft 0.69.0 saved `plate-holes-that-touch-0.69.0.sc` from
 /// `plate_with_four_touching_holes`, without the middle piece: 2500 less the four discs, 100 pi,
 /// and less that piece, (4 - pi) x 25, which is 2400 - 75 pi. This build keeps the piece, a
-/// second body, so opened, the design is shown as saved, the rebuild says the plate came out
-/// differently and keeps it, and Undo shows both pieces, 2500 - 100 pi.
+/// second body `A (2)`, and the plate `A` comes out the same. So opened, the design is shown as
+/// saved, the rebuild says the piece came out differently and only takes it away: the Extrude can
+/// still be edited. The plate is 1 thick, so at 4 it is 4 x (2400 - 75 pi), still without the
+/// piece. Undo gives the edit back, then both pieces, 2500 - 100 pi.
 #[test]
 fn a_plate_with_touching_holes_saved_by_0_69_0_says_it_came_out_differently() {
     let saved = 2400.0 - 75.0 * PI;
@@ -13433,16 +13435,27 @@ fn a_plate_with_touching_holes_saved_by_0_69_0_says_it_came_out_differently() {
     run(&mut opened, "doc.open", json!({"path": path}));
     assert!(rel(total_volume(&opened), saved) < 1e-6, "shown as 0.69.0 saved it: {}", total_volume(&opened));
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("A came out differently"), "{said}");
-    assert_eq!(opened.model.state().bodies.len(), 1, "kept as saved");
-    assert!(rel(total_volume(&opened), saved) < 1e-6, "kept as saved: {}", total_volume(&opened));
+    assert!(said.contains("A (2) came out differently"), "{said}");
+    assert!(said.contains("It is left out, as saved, by the feature Remove A (2)"), "{said}");
+    assert!(!said.contains("A came out differently"), "{said}");
+    let features: Vec<&str> = opened.doc.features.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(features, ["S", "Extrude1", "Remove A (2)"]);
+    assert_eq!(opened.model.state().bodies.len(), 1, "as saved");
+    assert!(rel(total_volume(&opened), saved) < 1e-6, "as saved: {}", total_volume(&opened));
+    run(&mut opened, "timeline.edit", json!({"feature": "Extrude1", "set": {"extent": {"distance": "4"}}}));
+    assert_eq!(timeline_errors(&opened), Vec::<String>::new());
+    assert_eq!(opened.model.state().bodies.len(), 1, "the piece stays left out");
+    assert!(rel(total_volume(&opened), 4.0 * saved) < 1e-6, "follows the edit: {}", total_volume(&opened));
     run(&mut opened, "edit.undo", json!({}));
+    assert!(rel(total_volume(&opened), saved) < 1e-6, "before the edit: {}", total_volume(&opened));
+    run(&mut opened, "edit.undo", json!({}));
+    assert_eq!(opened.model.state().bodies.len(), 2, "rebuilt");
     assert!(rel(total_volume(&opened), rebuilt) < 1e-6, "rebuilt: {}", total_volume(&opened));
 }
 
 /// The same saved plate, with a 10 x 10 x 1 block added while it is still being rebuilt: the edit
-/// leaves the plate and its new middle piece as they were, so the plate is kept as saved, without
-/// the piece, beside the block of 100.
+/// leaves the new middle piece as it was, so the plate is shown as saved, without the piece,
+/// beside the block of 100.
 #[test]
 fn a_block_added_while_a_plate_with_touching_holes_rebuilds_leaves_it_as_saved() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/plate-holes-that-touch-0.69.0.sc");
@@ -13450,7 +13463,7 @@ fn a_block_added_while_a_plate_with_touching_holes_rebuilds_leaves_it_as_saved()
     run(&mut opened, "doc.open", json!({"path": path}));
     run(&mut opened, "solid.box", json!({"length": 10, "width": 10, "height": 1, "corner": [100, 0, 0], "operation": "new", "body_name": "B"}));
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("A came out differently"), "{said}");
+    assert!(said.contains("A (2) came out differently"), "{said}");
     assert_eq!(opened.model.state().bodies.len(), 2, "the plate as saved and the block");
     let expected = 2400.0 - 75.0 * PI + 100.0;
     assert!(rel(total_volume(&opened), expected) < 1e-6, "{} vs {expected}", total_volume(&opened));
