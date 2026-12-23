@@ -12,7 +12,7 @@
 
 use solidcore_ops::ChamferSecond;
 use solidcore_ops::seam_ends::faces_running_on;
-use solidcore_ops::seam_room::{SeamBlend, SeamsToBlend as Asked, first_pick_covered, seams_have_room};
+use solidcore_ops::seam_room::{SeamBlend, SeamsToBlend as Asked, first_pick_covered, seams_can_end, seams_have_room};
 use solidcore_record::Vec3;
 use solidcore_record::brep::Loop;
 
@@ -69,11 +69,15 @@ pub(crate) fn no_room(one_side: &Body, regrown: &Body, cut: &Body, blend: Picked
         )));
     }
     let holed = || Some(format!("grown there too, it has a seam beside a face with a hole in it, where no {what} of a surface can be made yet"));
+    let no_end = || Some(format!("grown there too, it has a seam the {what} can't end partway along"));
+    if !ends(&sewn, &seams, blend.size, touch)? {
+        return Ok(no_end());
+    }
     if !blend.ends {
         return Ok(if has_a_hole(&sewn, &seams) { holed() } else { None });
     }
     let Some((kept, kept_seams)) = crate::seam_ends::ready_to_blend(&sewn)? else {
-        return Ok(Some(format!("grown there too, it has a seam the {what} can't end partway along")));
+        return Ok(no_end());
     };
     if has_a_hole(&kept, &kept_seams) {
         return Ok(holed());
@@ -105,6 +109,15 @@ fn has_a_hole(body: &Body, seams: &[Vec<usize>]) -> bool {
     beside.into_iter().filter_map(|f| r.faces.get(f as usize)).any(|face| {
         face.loops.iter().skip(1).any(|l| matches!(l, Loop::Edges { edges } if !edges.is_empty() && !edges.iter().any(|u| on_seam(u.edge as usize))))
     })
+}
+
+/// Whether a blend of `size` can end where both faces beside a seam run on past its end
+/// ([`seams_can_end`]).
+fn ends(sewn: &Body, seams: &[Vec<usize>], size: SeamSize, touch: f64) -> Result<bool> {
+    let running_on = faces_running_on(sewn.record(), &seams.iter().flatten().copied().collect());
+    let form = exact(sewn)?;
+    let (ops, order) = &*form;
+    seams_can_end(ops, order, &Asked { seams, size: asked(size), touch }, &running_on).map_err(|e| ops_failure(ROOM, e))
 }
 
 /// The first of `picks`, each on the face of `sewn` nearest it, that a blend of `size` along one of
@@ -368,20 +381,54 @@ mod tests {
         assert_eq!(said(4.6), None);
     }
 
-    /// The shelf widens from y = 8 at the right seam to 8.5 at x = 5, over legs with square sides. A
-    /// round ends square to the seam at y = 8, where the leg does, and leaves a pick past it at
-    /// (7, 8.2), 3 from the seam's line, clear. A bevel of 3.5 runs out to the shelf's side, over it.
+    /// A shelf z = −1 from x = −3/2 to `right`, whose side at y = 8 leans back from x = 10 by a tenth
+    /// to its widest at x = `to`, and from there runs back to y = 8 at x = −3/2.
+    fn leaning_shelf(right: f64, to: f64) -> Body {
+        let side = |x: f64| 8.0 + 0.1 * (10.0 - x);
+        flat(&[(-1.5, 2.0, -1.0), (right, 2.0, -1.0), (right, side(right), -1.0), (to, side(to), -1.0), (-1.5, 8.0, -1.0)], None)
+    }
+
+    /// The right leg from the bottom, y 2…8, up to x = 10, its side at y = 8 leaning back as the shelf's
+    /// does to its widest at x = `to`; square with none.
+    fn leaning_leg(to: Option<f64>) -> Body {
+        let at = |x: f64, y: f64| (x, y, 0.4 * x - 5.0);
+        let mut round = vec![at(0.0, 2.0), at(10.0, 2.0), at(10.0, 8.0)];
+        round.extend(to.map(|x| at(x, 8.0 + 0.1 * (10.0 - x))));
+        round.push(at(0.0, 8.0));
+        flat(&round, None)
+    }
+
+    /// Past the right seam's end at y = 8, where the leg's side is square and the shelf's leans back, a
+    /// blend runs out to the shelf's side where that leads as far back as the blend touches the shelf:
+    /// 5.193 for a round of 1, so x = 4.807, and x = 6.5 for a bevel of 3.5. Then it covers a pick at
+    /// (7, 8.2), 3 from the seam's line. A side that ends before is not met: the blend ends square to
+    /// the seam and leaves the pick clear.
     #[test]
-    fn a_round_ends_square_where_one_face_alone_leans_back() {
-        let shelf = |right: f64| {
-            let side = |x: f64| 8.0 + 0.1 * (10.0 - x);
-            flat(&[(-1.5, 2.0, -1.0), (right, 2.0, -1.0), (right, side(right), -1.0), (5.0, 8.5, -1.0), (-1.5, 8.0, -1.0)], None)
+    fn a_blend_runs_out_to_a_side_that_leads_back_past_its_contact() {
+        let said = |size: SeamSize, to: f64| {
+            let below = wide_vee(&leaning_leg(None));
+            let below: Vec<&Body> = below.iter().collect();
+            why_of(&leaning_shelf(8.0, to), &leaning_shelf(10.0, to), &below, size, &[Vec3::new(7.0, 8.2, -1.0)])
         };
-        let below = wide_vee(&flat(&[(0.0, 2.0, -5.0), (10.0, 2.0, -1.0), (10.0, 8.0, -1.0), (0.0, 8.0, -5.0)], None));
-        let below: Vec<&Body> = below.iter().collect();
-        let said = |size: SeamSize| why_of(&shelf(8.0), &shelf(10.0), &below, size, &[Vec3::new(7.0, 8.2, -1.0)]);
-        assert_eq!(said(SeamSize::Round(1.0)), None);
         let bevel = SeamSize::Bevel { distance: 3.5, side: None, flip: false };
-        assert!(said(bevel).is_some_and(|w| w.contains("(7.000, 8.200, -1.000)")));
+        for (size, ends, on) in [(SeamSize::Round(1.0), 5.0, 4.0), (bevel, 6.6, 6.0)] {
+            assert_eq!(said(size, ends), None, "{size:?}");
+            assert!(said(size, on).is_some_and(|w| w.contains("(7.000, 8.200, -1.000)")), "{size:?}");
+        }
+    }
+
+    /// The same with both sides leaning back: a round of 1 (x = 4.807) runs out to the two where both
+    /// lead past x = 4.807, and has no end where one of them stops at x = 5.5.
+    #[test]
+    fn a_blend_has_no_end_between_two_leaning_sides_it_does_not_both_meet() {
+        let said = |shelf: f64, leg: f64| {
+            let below = wide_vee(&leaning_leg(Some(leg)));
+            let below: Vec<&Body> = below.iter().collect();
+            why_of(&leaning_shelf(8.0, shelf), &leaning_shelf(10.0, shelf), &below, SeamSize::Round(1.0), &[])
+        };
+        assert_eq!(said(4.0, 4.0), None);
+        for (shelf, leg) in [(5.5, 5.5), (4.0, 5.5), (5.5, 4.0)] {
+            assert!(said(shelf, leg).is_some_and(|w| w.contains("can't end partway along")), "{shelf} {leg}");
+        }
     }
 }
