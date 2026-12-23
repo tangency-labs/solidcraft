@@ -1442,8 +1442,10 @@ fn add_zone(
         // Material in the band past an end (and its bend relief slot) only stays attached to the
         // panel if the post-rip panel also reaches past it beyond the full relief footprint (both
         // width and depth); otherwise keeping it and cutting the slot severs a loose triangular
-        // corner (#34871).
+        // corner (#34871). A panel with nothing outside its band has nothing to be severed from:
+        // what a cut left of it past an end is all there is of it, and stays.
         let far_outside = band_extent(region, region_place, frame, line + depth + sign * 2.0 * EDGE_TOL, 0.0);
+        let alone = far_outside.is_none() && band_extent(region, region_place, frame, line - sign * 2.0 * EDGE_TOL, 0.0).is_none();
         let supported = |r: &Relief, u: f64, out_dir: f64| {
             let (w, slot_depth) = match *r {
                 Relief::Slot { width, depth: d } | Relief::Obround { width, depth: d } if width > 0.0 => (width, d.max(0.0)),
@@ -1455,7 +1457,7 @@ fn add_zone(
                 (Some(x), None) | (None, Some(x)) => Some(x),
                 (None, None) => None,
             };
-            outside.is_some_and(|(klo, khi)| if out_dir < 0.0 { klo < u - w - EDGE_TOL } else { khi > u + w + EDGE_TOL })
+            alone || outside.is_some_and(|(klo, khi)| if out_dir < 0.0 { klo < u - w - EDGE_TOL } else { khi > u + w + EDGE_TOL })
         };
         // At an end that follows the panels' outlines, the panel's side there bounds what the
         // zone takes: the band runs just past that side, square across, and no further, so that
