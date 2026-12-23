@@ -8,7 +8,7 @@ use solidcore::geom::assert_array::{obj_type_string, AssertArray, AssertReport, 
 use solidcore::geom::tol::ANG_TOL_DEG;
 use solidcore::topology::brep::validation::{
     check_brep_local, check_brep_scoped, edge_of_report_key, BrepCheck,
-    CheckLevel as KernelCheckLevel,
+    CheckLevel as KernelCheckLevel, FailureClass,
 };
 
 /// What a check holds the tolerance pass to: [`ValidityScope::Stitched`] for a body a stitch produced.
@@ -68,35 +68,6 @@ impl CheckReport {
                 digits.parse().ok()
             })
             .collect()
-    }
-
-    /// The tests that fail here more often than in `before`, each once, by the kernel's name
-    /// (`SmSurface::Test #1 Bad Surf FlatCorner`, a line up to its values and its owner); a failure
-    /// without a test's name counts by its whole line. Empty where this check fails nothing `before`
-    /// does not.
-    #[must_use]
-    pub fn failing_more_than(&self, before: &CheckReport) -> Vec<String> {
-        let had = before.failures_by_test();
-        self.failures_by_test()
-            .into_iter()
-            .filter(|(test, times)| had.get(test).is_none_or(|was| times > was))
-            .map(|(test, _)| test.to_owned())
-            .collect()
-    }
-
-    /// How often each test fails, by [`CheckReport::failing_more_than`]'s names.
-    fn failures_by_test(&self) -> BTreeMap<&str, usize> {
-        let mut times: BTreeMap<&str, usize> = BTreeMap::new();
-        for line in self.text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            let end = [" (", " [owner", " [edge"]
-                .iter()
-                .filter_map(|mark| line.find(mark))
-                .min();
-            let test = end.and_then(|end| line.get(..end)).unwrap_or(line);
-            let n = times.entry(test).or_default();
-            *n = n.saturating_add(1);
-        }
-        times
     }
 }
 
@@ -170,6 +141,39 @@ impl Body {
     /// # Errors
     /// Those of [`Body::check`].
     pub fn check_scoped(&self, level: CheckLevel, scope: ValidityScope) -> Result<CheckReport> {
+        let (checked, owners) = self.kernel_check(level, scope)?;
+        report(checked, &owners)
+    }
+
+    /// The tests that fail in this body in more places than in `before`, the body it was made from,
+    /// each by the kernel's name (`SmSurface::Test #1 Bad Surf FlatCorner`): the kernel's own
+    /// comparison ([`BrepCheck::failures_beyond`]), by the test and the kind of thing it is about,
+    /// not which one. Empty where this body fails nothing `before` does not. Runs [`Body::check`]'s
+    /// check on both.
+    ///
+    /// # Errors
+    /// Those of [`Body::check`].
+    pub fn fails_beyond(&self, before: &Body, level: CheckLevel) -> Result<Vec<String>> {
+        let found = |b: &Body| -> Result<BrepCheck> {
+            b.kernel_check(level, ValidityScope::Body)?
+                .0
+                .map_err(|r| r.error())
+        };
+        let (now, was) = (found(self)?, found(before)?);
+        Ok(now
+            .failures_beyond(&was)
+            .into_iter()
+            .map(|(class, _)| class_name(&now, class))
+            .collect())
+    }
+
+    /// The kernel's check of a copy of the body, or why it was refused, and the edges its failures
+    /// are about.
+    fn kernel_check(
+        &self,
+        level: CheckLevel,
+        scope: ValidityScope,
+    ) -> Result<(std::result::Result<BrepCheck, Refusal>, EdgeOwners)> {
         let lv = kernel_level(level);
         // the body's own naming scheme: the copy the check runs on is named afresh
         let guard = self.lock();
@@ -193,7 +197,7 @@ impl Body {
             }
             Ok(checked)
         })?;
-        report(checked, &owners)
+        Ok((checked, owners))
     }
 
     /// The first edge of the body that runs through the inside of one of its faces
@@ -584,6 +588,32 @@ fn report(c: std::result::Result<BrepCheck, Refusal>, owners: &EdgeOwners) -> Re
         }
     }
     Ok(CheckReport { failures, text })
+}
+
+/// A failure class of `check` by the kernel's name for its test, without the values it found.
+fn class_name(check: &BrepCheck, class: FailureClass) -> String {
+    let of_class = |r: &&AssertReport| {
+        class
+            == FailureClass::Report {
+                reporting_type: r.reporting_type,
+                list_index: r.list_index,
+                test_index: r.test_index,
+                owner_type: r.owner_type,
+            }
+    };
+    match (check.failures().find(of_class), class) {
+        (Some(r), _) => format!(
+            "{}::Test #{} {}",
+            obj_type_string(r.reporting_type),
+            r.test_index,
+            r.name
+        ),
+        (None, FailureClass::Pointers(_)) => "SmBrep::ValidatePointers".to_owned(),
+        (None, FailureClass::AssertValidSkipped) => "AssertValid skipped".to_owned(),
+        (None, FailureClass::AssertValidWithoutReport | FailureClass::Report { .. }) => {
+            "SmBrep::AssertValid".to_owned()
+        }
+    }
 }
 
 /// The capi's `text()`: an empty string reads as `?`.

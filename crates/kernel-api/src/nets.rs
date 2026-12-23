@@ -645,7 +645,9 @@ pub enum ConvertRefused {
     NoForm { face: usize, kind: &'static str },
     /// The converted body fails tests of the kernel's check that the body passed, so the next
     /// operation on it would be refused: the tests, by the kernel's names.
-    #[error("the converted body would fail the kernel's check, and the next feature on it would be refused: {0}")]
+    #[error(
+        "the converted body would fail the kernel's check, and the next feature on it would be refused ({0}): convert fewer faces, or repair the body first"
+    )]
     Check(String),
     /// The body has no exact faces (a mesh body).
     #[error("the body has no exact faces")]

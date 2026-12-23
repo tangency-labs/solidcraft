@@ -606,9 +606,8 @@ pub fn coons_patch_of_loop(sides: Vec<BSplineCurve>, tol: f64) -> Result<BSpline
 }
 
 /// `patch`, the Coons patch of a loop of three curves ([`coons_patch_of_loop`]), with every control
-/// point of its collapsed side (u min) at that side's first, each keeping its weight: one point bit
-/// for bit. A face's edges meet at a corner only within their tolerance, so the third curve can
-/// end a hair (1e-9 mm) from where the first starts and the side's two ends with it: a side nearly
+/// point of its collapsed side (u min) at that side's first, each keeping its weight: one point. A face's edges meet at a corner only within their tolerance, so the third curve can
+/// end a hair (1e-9 mm in a sketch's outline, up to that tolerance in an import) from where the first starts and the side's two ends with it: a side nearly
 /// a point and not one, which the B-rep check refuses (`SmSurface::Test #5`, close to singular,
 /// should be tightened to exactly singular). The side moves by no more than that gap.
 ///
@@ -754,7 +753,7 @@ pub fn cylinder_patch(
 /// round the face's one loop as its upward use runs it, each as a B-spline copy of its curve
 /// over its interval (`CreateTrimmedNURBSCurve`), and bound the patch [`coons_patch_of_loop`]
 /// makes (three edges: its fourth side collapsed to the corner where the third meets the
-/// first, one point bit for bit: [`corner_side`]). The patch's sides are the edges themselves,
+/// first, one point: [`corner_side`]). The patch's sides are the edges themselves,
 /// and each of its points is an affine combination of points of the edges, so it lies in their
 /// plane; its degrees are the edges' own (a skin of two cubic sections gives (3, 1), its wall).
 /// `None` for a face that is not on a plane.

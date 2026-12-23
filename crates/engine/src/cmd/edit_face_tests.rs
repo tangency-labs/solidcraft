@@ -664,7 +664,7 @@ fn an_edit_face_of_a_triangle_saved_by_0_70_0_opens_the_same() {
     assert_eq!((now.degree, now.count, &now.ties), (saved.degree, saved.count, &saved.ties));
     assert_eq!(now.point(0, 0), now.point(0, 1), "the side in the corner is one point");
     for (a, b) in now.points.iter().zip(&saved.points) {
-        assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 2e-9), "{a:?} was {b:?}");
+        assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-9), "{a:?} was {b:?}");
     }
     let area = 100.0 * 3.0_f64.sqrt();
     let want = 8.0 * area + 2.0 * area / 3.0 - 3.0 * std::f64::consts::PI;

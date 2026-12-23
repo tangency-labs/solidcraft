@@ -460,12 +460,13 @@ fn thin(tip: f64) -> [[f64; 2]; 3] {
 /// square, 3 mm into its top), once with its top converted and once with every face, and each volume
 /// is the outline's area times 8, less π r² 8, plus 8 r², less 12 r².
 ///
-/// On the net of its edges the first three outlines' top has a corner whose two sides run on smoothly,
-/// or 0.1° off it, where the kernel's check refuses the surface: they are trimmed instead. The
+/// On the net of its edges the first outlines' top has a corner whose two sides run on smoothly, or
+/// 0.1° or 0.45° off it, where the kernel's check refuses the surface (within 0.5°): they are trimmed
+/// instead, and at 0.55° the net stays. The
 /// outlines: 15 by 10 with a half circle of radius 5 on the right (with r = 1, 1489.0265 mm³ after
 /// the hole), the slot with one on both ends, and the triangle (0, 0), (20, 0), (10, 15) with a fourth
-/// corner 0.1° off straight in its base (d = 10 tan 0.05° below its middle, half the angle on either
-/// side: 10 d more area). The triangles, tips of 1° to 60° between two sides of 20 (200 sin tip mm²),
+/// corner a degrees off straight in its base (d = 10 tan(a / 2) below its middle, half the angle on
+/// either side: 10 d more area). The triangles, tips of 1° to 60° between two sides of 20 (200 sin tip mm²),
 /// have ends of their sides 8e-10 mm apart at the corners, as a sketch leaves them: their net's
 /// collapsed side is one point all the same, and it is the face's whole net.
 #[test]
@@ -487,8 +488,6 @@ fn a_body_with_a_converted_flat_face_takes_the_next_operation() {
         line(right[1], left[0]),
         half_circle(0.0, PI / 2.0),
     ];
-    let d = 10.0 * (0.05 * PI / 180.0).tan();
-    let straight = [[0.0, 0.0], [10.0, -d], [20.0, 0.0], [10.0, 15.0]];
     let half = PI * 25.0 / 2.0;
     let mut cases = vec![
         (
@@ -507,15 +506,14 @@ fn a_body_with_a_converted_flat_face_takes_the_next_operation() {
             1.0,
             true,
         ),
-        (
-            "0.1 degrees off straight".to_owned(),
-            outline(&straight, 0.0),
-            150.0 + 10.0 * d,
-            [10.0, 5.0],
-            1.0,
-            true,
-        ),
     ];
+    for (off, trimmed) in [(0.1, true), (0.45, true), (0.55, false)] {
+        let d = 10.0 * (off / 2.0 * PI / 180.0).tan();
+        let corners = [[0.0, 0.0], [10.0, -d], [20.0, 0.0], [10.0, 15.0]];
+        let sides = outline(&corners, 0.0);
+        let name = format!("{off} degrees off straight");
+        cases.push((name, sides, 150.0 + 10.0 * d, [10.0, 5.0], 1.0, trimmed));
+    }
     for tip in [1.0, 5.0, 10.0, 30.0, 45.0, 60.0] {
         let corners = thin(tip);
         let middle = [0, 1].map(|c| corners.iter().map(|p| p[c]).sum::<f64>() / 3.0);
@@ -626,6 +624,20 @@ fn a_result_that_fails_more_of_the_check_is_refused() {
         "{tests:?}"
     );
     assert_eq!(stays_valid(&moved, &after, &[]), Ok(()));
+    // converted as it came, the cube with the loose corner fails no more than it did
+    let far = (0..moved.faces.len())
+        .find(|&f| {
+            let Loop::Edges { edges } = &moved.faces[f].loops[0] else {
+                return false;
+            };
+            let ends = |u: &OrientedEdge| moved.edges[u.edge as usize].vertices;
+            edges.iter().all(|u| !ends(u).contains(&0))
+        })
+        .unwrap();
+    let (converted, report) = convert_faces(&moved, &[far]).unwrap();
+    assert!(!report[0].already());
+    let converted = Body::from_record(&converted, true).unwrap().0;
+    assert!(!converted.check(CheckLevel::All).unwrap().is_valid());
     let whole = Body::from_record(&cube, true).unwrap().0;
     assert_eq!(stays_valid(&cube, &whole, &[]), Ok(()));
 }
