@@ -2,6 +2,7 @@
 //! view and the navigation bar.
 
 use crate::ui_kit::BackingTooltipExt as _;
+use cad_geom::cover::Cover;
 use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec2, Vec3};
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, pos2, vec2};
@@ -1068,43 +1069,10 @@ pub(crate) fn pick_slack(size: f64) -> f64 {
     DisplayQuality::Coarse.chord(size) * 4.0
 }
 
-/// What the pointer's ray meets first, and so what hides the things behind it: how far along the
-/// ray it is, and its plane when it is flat.
-///
-/// [`pick_slack`] is a share of a body's size, so for a long body it is deeper than a thin panel
-/// in front of it is thick, and the body's edges were picked through the panel. A flat face needs
-/// no such room: its mesh lies on it exactly, so what is behind its plane is hidden, and an edge
-/// or a corner of the face itself is on that plane however steeply the face is seen.
-pub(crate) struct Cover<'a> {
-    t: f64,
-    plane: std::cell::LazyCell<Option<(Vec3, Vec3)>, CoverPlane<'a>>,
-}
-
-/// A point on a cover's plane and the plane's normal, either way round.
-type CoverPlane<'a> = Box<dyn FnOnce() -> Option<(Vec3, Vec3)> + 'a>;
-
-impl<'a> Cover<'a> {
-    /// `plane` is asked for only when something lies within the slack behind the cover.
-    pub(crate) fn new(t: f64, plane: impl FnOnce() -> Option<(Vec3, Vec3)> + 'a) -> Self {
-        Cover { t, plane: std::cell::LazyCell::new(Box::new(plane)) }
-    }
-
-    /// Whether `p`, a point of a body with this slack, is hidden along the ray `o + d·t`.
-    pub(crate) fn hides(&self, o: Vec3, d: Vec3, p: Vec3, slack: f64) -> bool {
-        let behind = (p - o).dot(d) - self.t;
-        if behind <= 0.0 || behind > slack {
-            return behind > 0.0;
-        }
-        // Room for the rounding of an edge that lies on the plane, far under any part's thickness.
-        self.plane.is_some_and(|(at, n)| (p - at).dot(n) * n.dot(d).signum() > slack * 0.01)
-    }
-}
-
 /// The plane of face `face` of `b`, when it is exactly flat. A mesh body's face answers none:
 /// finding its flat faces reads the whole mesh, too much for a hover over a scan.
-pub(crate) fn cover_plane(b: &solidcraft_engine::doc::ModelBody, face: usize) -> Option<(Vec3, Vec3)> {
-    let plane = if b.body.is_mesh() { None } else { b.body.planar_face(face) }?;
-    Some((plane.origin, plane.normal()))
+pub(crate) fn cover_plane(b: &solidcraft_engine::doc::ModelBody, face: usize) -> Option<Plane> {
+    if b.body.is_mesh() { None } else { b.body.planar_face(face) }
 }
 
 /// The slack for the whole scene, for picks that belong to no one body (a sketch profile or a
@@ -8200,16 +8168,17 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         _ => None,
     };
     let cover = hidden_from.map(|t| {
-        Cover::new(t, || {
+        Cover::new(o, d, t, || {
             let Some((body, face)) = &front else {
                 let (_, i) = crate::view_pick::section_entry(&section, o, d)?;
-                return section.get(i).map(|c| (c.origin, c.normal));
+                return section.get(i).and_then(|c| Plane::from_normal(c.origin, c.normal));
             };
             let b = st.body(body)?;
-            let (at, n) = cover_plane(b, *face)?;
-            let Some(m) = carry(b) else { return Some((at, n)) };
-            let to = solidcraft_engine::doc::apply_point(&m, at);
-            Some((to, solidcraft_engine::doc::apply_point(&m, at + n) - to))
+            let plane = cover_plane(b, *face)?;
+            let Some(m) = carry(b) else { return Some(plane) };
+            let at = |p: Vec3| solidcraft_engine::doc::apply_point(&m, p);
+            let origin = at(plane.origin);
+            Plane::new(origin, at(plane.origin + plane.x) - origin, at(plane.origin + plane.y) - origin)
         })
     });
     let slack = scene_pick_slack(app);
@@ -8217,7 +8186,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // what counts as lying on the face in front depends on how coarsely that body is meshed.
     let wireframe = app.ui.visual_style == 2;
     let hidden_edges = app.preferences.select_hidden_edges;
-    let visible = |p: Vec3, slack: f64| kept(p) && (through || wireframe || cover.as_ref().is_none_or(|c| !c.hides(o, d, p, slack)));
+    let visible = |p: Vec3, slack: f64| kept(p) && (through || wireframe || cover.as_ref().is_none_or(|c| !c.hides(p, slack)));
     if !crate::render_workspace::active(app) && !app.ui.pick_off.iter().any(|x| x == "sketch" || x == "sketch_curves") {
         let visible = |point| visible(point, slack);
         if all {
@@ -15952,10 +15921,10 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
                 if nearest.as_ref().is_none_or(|(nearest_t, ..)| t < *nearest_t) {
                     let face = m.tri_face.get(ti).copied().unwrap_or(0) as usize;
                     let slack = pick_slack(bb.map_or(b.body.size(), |bb| bb.diagonal()));
-                    nearest = Some((t, slack, Cover::new(t, move || cover_plane(b, face))));
+                    nearest = Some((t, slack, Cover::new(o, d, t, move || cover_plane(b, face))));
                 }
             }
-            nearest.is_some_and(|(_, slack, cover)| cover.hides(o, d, world, slack))
+            nearest.is_some_and(|(_, slack, cover)| cover.hides(world, slack))
         };
         if accept & PROFILES != 0 && accept & (EDGES | FACES) == 0 {
             let whole_texts = !crate::sketch_text::one_letter() && app.dialog.as_ref().is_none_or(|d| d.picks_whole());

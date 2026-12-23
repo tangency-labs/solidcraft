@@ -18,7 +18,8 @@ use std::collections::HashMap;
 use egui::{Pos2, Rect, pos2, vec2};
 use serde_json::{Value, json};
 
-use cad_values::Vec3;
+use cad_geom::cover::Cover;
+use cad_values::{Plane, Vec3};
 use solidcraft_engine::SectionPlane;
 use solidcraft_engine::doc::{apply_point, is_identity};
 use solidcraft_engine::geom::Mesh;
@@ -192,11 +193,11 @@ pub fn pick_command(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
         let cover = match (kept.iter().find(|c| !off.contains(&c.body)), &cap) {
             (Some(c), _) => {
                 let (body, face) = (st.body(&c.body), c.face);
-                Some(crate::viewport::Cover::new(c.t, move || crate::viewport::cover_plane(body?, face)))
+                Some(Cover::new(input.o, input.d, c.t, move || crate::viewport::cover_plane(body?, face)))
             }
             (None, Some(cap)) => {
                 let plane = cap.plane;
-                Some(crate::viewport::Cover::new(cap.t, move || Some((plane.origin, plane.normal))))
+                Some(Cover::new(input.o, input.d, cap.t, move || Plane::from_normal(plane.origin, plane.normal)))
             }
             (None, None) => None,
         };
@@ -599,7 +600,7 @@ fn near_edges(
     proj: &crate::viewport::Proj,
     input: &Input,
     pos: Pos2,
-    cover: Option<&crate::viewport::Cover>,
+    cover: Option<&Cover>,
     edge_px: f32,
     active_bodies: &Option<crate::viewport::ActiveBodyNames>,
     replaced: &[String],
@@ -615,7 +616,7 @@ fn near_edges(
     let kept = |p: Vec3| section_keeps(section, p);
     // `slack` is the body's own: what counts as lying on the face in front depends on how
     // coarsely that body is meshed, never on where the camera stands.
-    let visible = |p: Vec3, slack: f64| kept(p) && (wireframe || cover.is_none_or(|c| !c.hides(input.o, input.d, p, slack)));
+    let visible = |p: Vec3, slack: f64| kept(p) && (wireframe || cover.is_none_or(|c| !c.hides(p, slack)));
     let mut best_e: Option<EdgeHit> = None;
     let mut best_v: Option<VertexHit> = None;
     for (i, b) in st.bodies.iter().enumerate() {
