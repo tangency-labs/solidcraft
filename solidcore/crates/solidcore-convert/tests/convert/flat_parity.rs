@@ -478,6 +478,8 @@ fn pinned() -> BTreeMap<String, BTreeSet<String>> {
                 "shell/3752-offset-slot-rim-r3-twice-pp.json:b19",
                 // the rim's r 11.9 round turning on the r 12 corners: a torus of major radius 0.1
                 "shell/3755-offset-block-top-rim-r11-9-on-r12-corners.json:b18",
+                // the same round on the block whose side moves in by 5
+                "shell/stretch-offset-block-side-in-5-r11-9-rim.json:b18",
             ],
         ),
         // an extruded circle the flat hop left a spline, proved a cylinder
