@@ -467,6 +467,7 @@ pub fn continues_smoothly(s: &Seg2, t: &Seg2) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_values::Vec2;
 
     /// A cubic arriving at (3, 0) along (1, 1), and three that start there: along (2, 2), the same
     /// way; along (1, 0.9), a corner; and along (-1, -1), back the way it came. One starting 0.1
