@@ -1103,6 +1103,15 @@ fn first_turn<T: Copy>(back: f64, kt: f64, reach: f64, leaving: impl IntoIterato
         .map(|t| t.3)
 }
 
+/// Whether the pieces leaving one corner are all straight, no two of them the same way.
+fn turns_are_clear(leaving: impl Iterator<Item = Seg2>) -> bool {
+    let angles: Option<Vec<f64>> = leaving.map(|s| matches!(s, Seg2::Line { .. }).then(|| s.start_tangent().angle())).collect();
+    let Some(mut angles) = angles else { return false };
+    angles.sort_by(f64::total_cmp);
+    let around = angles.first().zip(angles.last()).map(|(a, b)| a + TAU - b);
+    angles.windows(2).map(|w| w[1] - w[0]).chain(around).all(|gap| gap > TANGENT_ANGLE_TOL)
+}
+
 /// Profiles of the drawn geometry only: linked reference curves (projections, intersections)
 /// are left out; text outlines count as drawn.
 pub fn find_drawn_profiles(sk: &Sketch) -> Vec<Profile> {
@@ -2844,6 +2853,19 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                 }
             }
         }
+        // Where pieces of several free-form curves meet and every piece there is straight, the
+        // turns go by the pieces as they are, not by the curves they stand for. A piece cut at a
+        // crossing of two chords stands for no exact part of its curve, so of two curves close
+        // together one would be turned to by its chord and the other by its tangent, further
+        // apart than the curves are, and the walk would leave the region it goes round (#38165).
+        let by_chord: Vec<bool> = outgoing
+            .iter()
+            .map(|hs| {
+                let mut curves = hs.iter().filter_map(|h| edges.get(h / 2).and_then(|e| e.tag)).map(|t| t.0);
+                let several = curves.next().is_some_and(|first| curves.any(|c| c != first));
+                several && turns_are_clear(hs.iter().filter_map(|h| half(*h).map(|(seg, _, _)| seg)))
+            })
+            .collect();
         let mut visited = vec![false; edges.len() * 2];
         for start in 0..edges.len() * 2 {
             if !alive.get(start / 2).copied().unwrap_or(false) || visited.get(start).copied().unwrap_or(true) {
@@ -2881,11 +2903,13 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                     coverage_tags.push(None);
                     edge_analytic.push(false);
                 }
-                let back = (-course(h).unwrap_or(seg).end_tangent()).angle();
+                let straight = by_chord.get(to).copied().unwrap_or(false);
+                let way = |h: usize| if straight { half(h).map(|(seg, _, _)| seg) } else { course(h) };
+                let back = (-way(h).unwrap_or(seg).end_tangent()).angle();
                 let twin = h ^ 1;
-                let kt = course(twin).map(|ts| curvature(&ts)).unwrap_or(0.0);
+                let kt = way(twin).map(|ts| curvature(&ts)).unwrap_or(0.0);
                 let leaving =
-                    outgoing.get(to).map(Vec::as_slice).unwrap_or(&[]).iter().filter(|&&o| o != twin).filter_map(|&o| course(o).map(|os| (os, o)));
+                    outgoing.get(to).map(Vec::as_slice).unwrap_or(&[]).iter().filter(|&&o| o != twin).filter_map(|&o| way(o).map(|os| (os, o)));
                 let Some(next) = first_turn(back, kt, chord(&seg), leaving) else {
                     ok = false;
                     break;
