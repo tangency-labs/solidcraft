@@ -1639,6 +1639,24 @@ fn two_cuts_in_one_overlap_each_take_what_they_cover() {
     assert!((exact_volume(&s) - want).abs() < 1e-6 * v0, "folded again: {} vs {want}", exact_volume(&s));
 }
 
+/// A cut in the same overlap drawn on the unfolded sheet, x 120..130 by y 83..85, square through
+/// T = 2.5: flat, the sheet loses 2.5 · 20 = 50 mm³, and the wall's flat part keeps its thickness,
+/// so folded again it has lost the same.
+#[test]
+fn a_cut_in_an_overlap_drawn_on_the_flat_takes_what_it_covers() {
+    let mut s = overlapping_tray();
+    let folded = exact_volume(&s);
+    run(&mut s, "sheet.unfold", json!({}));
+    let flat = exact_volume(&s);
+    run(&mut s, "sketch.create", json!({"name": "Cut", "plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [120, 83], "p1": [130, 85]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Cut", "distance": 2.5, "operation": "cut"}));
+    assert!((flat - exact_volume(&s) - 50.0).abs() < 1e-6 * flat, "flat, it lost {}", flat - exact_volume(&s));
+    run(&mut s, "sheet.refold", json!({}));
+    assert!((folded - exact_volume(&s) - 50.0).abs() < 1e-6 * folded, "folded again, it lost {}", folded - exact_volume(&s));
+}
+
 /// A U channel of 3 mm steel bent R5.25 from a contour run 440 along z, with four
 /// blade holes D4.5 drilled through its top web where the web runs into its bend: each hole
 /// crosses the line where the flat web turns tangent into the round. The crossing points sit on
