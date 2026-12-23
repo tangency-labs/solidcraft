@@ -3071,6 +3071,80 @@ fn a_mirrored_fillet_with_no_edge_there_names_the_fillet_and_what_to_add() {
     run(&mut s, "solid.mirror", json!({"features": ["Box1", "Fillet1"], "plane": "XZ"}));
 }
 
+/// A 40 × 80 × 10 plate with a pocket 2 deep in its front, its profile a trapezoid symmetric about
+/// the YZ plane: 24 wide at z = 10, 12 wide at z = 70.
+fn plate_with_a_symmetric_pocket() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 5, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-20, 0], "p1": [20, 80]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "10"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, -5, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+    run(&mut s, "sketch.line", json!({"points": [[-12, 10], [12, 10], [6, 70], [-6, 70], [-12, 10]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "-2", "operation": "cut"}));
+    s
+}
+
+/// The pocket plate with one of its lower corners rounded at 2: the plate, 40 × 80 × 10, less the
+/// pocket, (24 + 12) / 2 × 60 × 2, is 29840. At a lower corner the pocket's angle θ has
+/// cos θ = 6 / √3636 = 1 / √101, and a round of radius r there fills r² (cot(θ/2) − (π − θ) / 2)
+/// of the section, with cot(θ/2) = sin θ / (1 − cos θ) = (√101 + 1) / 10, along a depth of 2.
+fn pocket_plate_volume(rounded_corners: f64) -> f64 {
+    let theta = (1.0 / 101.0_f64.sqrt()).det_acos();
+    let section = 4.0 * ((101.0_f64.sqrt() + 1.0) / 10.0 - (std::f64::consts::PI - theta) / 2.0);
+    29840.0 + rounded_corners * section * 2.0
+}
+
+/// #37045: a fillet mirrored or patterned onto a corner that already has its own round was applied
+/// to the nearest other edge, an arc of that round. It is refused, naming the fillet, and the part
+/// stays as it was.
+#[test]
+fn a_fillet_copied_onto_a_rounded_corner_is_refused_and_rounds_no_other_edge() {
+    let mut s = plate_with_a_symmetric_pocket();
+    run(&mut s, "solid.fillet", json!({"body": "Body1", "edges": [[12, -4, 10]], "radius": "2"}));
+    run(&mut s, "solid.fillet", json!({"body": "Body1", "edges": [[-12, -4, 10]], "radius": "2"}));
+    let copies = [
+        ("solid.mirror", json!({"plane": "YZ", "features": ["Fillet2"]}), "mirrored"),
+        ("solid.pattern.rectangular", json!({"features": ["Fillet2"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 24}), "patterned"),
+    ];
+    for (command, params, verb) in copies {
+        let why = s.execute(command, &params).unwrap_err().to_string();
+        let position = format!("the {verb} position of its edge");
+        for part in ["Fillet2 has no edge at (12.000, -4.000, 10.000) to round", position.as_str(), "may already be rounded"] {
+            assert!(why.contains(part), "{command}, {part}: {why}");
+        }
+        let v = volume(&mut s);
+        assert!((v - pocket_plate_volume(2.0)).abs() < 1e-3, "{command}: {v}");
+    }
+}
+
+/// #37045: the same mirror onto a corner still sharp rounds it.
+#[test]
+fn a_fillet_mirrored_onto_the_sharp_image_of_its_corner_rounds_it() {
+    let mut s = plate_with_a_symmetric_pocket();
+    run(&mut s, "solid.fillet", json!({"body": "Body1", "edges": [[-12, -4, 10]], "radius": "2"}));
+    run(&mut s, "solid.mirror", json!({"plane": "YZ", "features": ["Fillet1"]}));
+    let v = volume(&mut s);
+    assert!((v - pocket_plate_volume(2.0)).abs() < 1e-3, "{v}");
+}
+
+/// #37045: `mirror-onto-rounded-corner-0.69.0.sc`, saved by the 0.69.0 release, holds the mirror of
+/// Fillet2 onto Fillet1's corner, which that release applied to another edge. Built again, the
+/// mirror fails and names the fillet.
+#[test]
+fn a_mirror_onto_a_rounded_corner_saved_by_0_69_0_says_so_when_built_again() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/mirror-onto-rounded-corner-0.69.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    s.settle_recheck(true);
+    let built = run(&mut s, "timeline.compute_all", json!({}));
+    assert_eq!(built["errors"], 1, "{built}");
+    let mirror = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Mirror { .. })).unwrap().id;
+    let why = run(&mut s, "timeline.inspect", json!({"feature": mirror}))["error"].as_str().unwrap_or_default().to_string();
+    assert!(why.contains("Fillet2 has no edge at (12.000, -4.000, 10.000) to round"), "{why}");
+}
+
 /// Feature patterns and mirrors reference features by id (#1134): a rename leaves the
 /// references alone, and they keep pointing at the same feature (#401).
 #[test]
