@@ -36556,7 +36556,7 @@ fn eval_feature_kind(
             }
             warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_traced(doc, st, f, made, *operation, &[]))
         }
-        FeatureKind::SplitFace { faces, body, face_bodies, plane, tool, sketch, loops, wires, direction, drawn_polylines } => {
+        FeatureKind::SplitFace { faces, body, face_bodies, plane, tool, sketch, loops, wires, direction, drawn_polylines, swept_through } => {
             let mut targets: Vec<(usize, Vec<crate::FacePick>)> = Vec::new();
             if face_bodies.is_empty() {
                 let index = body_at(st, body, &crate::plain(faces))?;
@@ -36627,7 +36627,10 @@ fn eval_feature_kind(
                         let along = crate::mat_mul(&inverse, &doc.component_transform(f.component));
                         let picked_wires = split_wires(&ss, wires)?;
                         let unit = split_face_direction(direction)?;
-                        kernel::curves3d_tool(&mb.body, &picked, picked_wires, unit.map(|d| crate::apply_vector(&along, d)))?
+                        let swept = kernel::curves3d_tool(&mb.body, &picked, picked_wires, unit.map(|d| crate::apply_vector(&along, d)))?;
+                        // With no direction given, a closed curve on the faces cuts along itself
+                        // only; a given direction sweeps it through all of them.
+                        if unit.is_none() && !*swept_through { kernel::curves3d_on_faces(&mb.body, &picked, swept)? } else { swept }
                     }
                     (None, Some(sid)) => {
                         let ss = require_sketch(doc, st, sid.0, "sketch")?;
@@ -43397,6 +43400,7 @@ mod blend_failing_edge_diagnostic_tests {
                     wires: Vec::new(),
                     direction: None,
                     drawn_polylines: false,
+                    swept_through: false,
                 },
                 Some("SplitFace1"),
             )

@@ -4,7 +4,7 @@
 use solidcore::geom::curve_sweep as k;
 use solidcore::geom::vector3d::Vec3;
 
-pub use k::{SweepRefusal, ALONG_FACE};
+pub use k::{span_on_faces, Crossing, SweepRefusal, ALONG_FACE};
 
 fn vec([x, y, z]: [f64; 3]) -> Vec3 {
     Vec3::new(x, y, z)
@@ -129,6 +129,19 @@ pub fn extruded_rows(
     box_max: [f64; 3],
 ) -> Option<[Vec<[f64; 4]>; 2]> {
     k::extruded_rows(ctrl, vec(dir), vec(box_min), vec(box_max))
+}
+
+/// [`extruded_rows`] no lower and no higher than the heights `span` from the curve
+/// ([`k::extruded_rows_within`]).
+#[must_use]
+pub fn extruded_rows_within(
+    ctrl: &[[f64; 4]],
+    dir: [f64; 3],
+    box_min: [f64; 3],
+    box_max: [f64; 3],
+    span: [f64; 2],
+) -> Option<[Vec<[f64; 4]>; 2]> {
+    k::extruded_rows_within(ctrl, vec(dir), vec(box_min), vec(box_max), span)
 }
 
 /// How far an open curve's end at `from` must run on to pass the box ([`k::reach_past`]).

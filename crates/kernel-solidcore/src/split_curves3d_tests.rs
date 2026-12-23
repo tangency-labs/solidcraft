@@ -253,3 +253,70 @@ fn a_sweep_along_the_face_and_a_curve_that_misses_are_refused() {
     let quarter = vec![PathSeg::Arc { a: Vec3::new(-20.0, 15.0, 0.0), center: Vec3::new(0.0, 15.0, -21.0), axis: Vec3::Y, angle: FRAC_PI_2 * 5.0 }];
     assert!(split_by(&s, &[0], vec![quarter], None).is_err(), "more than a turn");
 }
+
+/// A loop on the front of a cylinder of radius 40 and height 100: where the cylinder of radius
+/// `r` about the x axis at mid height meets the front, as `n` lines short enough to lie on it.
+fn loop_on_the_front(r: f64, n: usize) -> Vec<PathSeg> {
+    let at = |i: usize| {
+        let t = TAU * (i % n) as f64 / n as f64;
+        let (y, z) = (r * t.det_cos(), r * t.det_sin());
+        Vec3::new((1600.0 - y * y).sqrt(), y, 50.0 + z)
+    };
+    (0..n).map(|i| PathSeg::Line { a: at(i), b: at(i + 1) }).collect()
+}
+
+/// A closed curve lying on the front of a cylinder cuts one patch out of the side, not the same
+/// one out of the back as well (#37175). The patch is the polygon's seen along x, each strip
+/// stretched by 40 / sqrt(1600 − y²): ∫ 2 sqrt(15² − y²) · 40 / sqrt(1600 − y²) dy = 719.99 for
+/// the circle, less under 0.2 % for the polygon. The tool left as it was made still cuts both.
+#[test]
+fn a_loop_on_the_front_of_a_cylinder_leaves_the_back_whole() {
+    let b = cylinder(Vec3::ZERO, Vec3::Z, 40.0, 100.0).unwrap();
+    let side = b.face_within(Vec3::new(40.0, 0.0, 50.0), 1e-6).unwrap().unwrap();
+    let through = curves3d_tool(&b, &[side], vec![loop_on_the_front(15.0, 96)], Some(Vec3::X)).unwrap();
+    let held = curves3d_on_faces(&b, &[side], through.clone()).unwrap();
+    let SplitTool::Curves3d { wires } = &held else { panic!("a 3D curve tool") };
+    let [lo, hi] = wires[0].span.unwrap();
+    // The far side is nearest behind the loop's widest points, 2 sqrt(1600 − 225) away.
+    assert!((lo + (1600.0f64 - 225.0).sqrt()).abs() < 1e-6 && hi == f64::INFINITY, "{lo} {hi}");
+
+    let patches = |tool: &SplitTool| {
+        let (split, from) = split_faces_with_map(&b, &[side], tool).unwrap();
+        let pieces: Vec<usize> = (0..split.face_count()).filter(|f| from.get(*f) == Some(&side)).collect();
+        let form = split.ops_body().unwrap();
+        let mut a: Vec<(f64, usize)> = pieces.iter().map(|f| (form.0.face_area(&form.1, *f, 1e-9).unwrap(), *f)).collect();
+        a.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let faces: Vec<usize> = a.iter().map(|x| x.1).collect();
+        let sides = split_piece_sides(&split, &faces, tool).unwrap().sides;
+        (a.iter().map(|x| x.0).collect::<Vec<_>>(), sides, split)
+    };
+    let (areas, _, _) = patches(&through);
+    assert_eq!(areas.len(), 3, "swept through, the back is cut too: {areas:?}");
+    let (areas, sides, split) = patches(&held);
+    assert_eq!(areas.len(), 2, "{areas:?}");
+    assert!(areas[0] < 719.99 && areas[0] > 719.99 * 0.998, "{areas:?}");
+    assert!(rel(areas[0] + areas[1], 80.0 * PI * 100.0) < 1e-6, "{areas:?}");
+    assert_eq!(sides, vec![vec![Some(true)], vec![Some(false)]], "the patch is inside the loop, the rest outside");
+    assert!(split.face_within(Vec3::new(-40.0, 0.0, 50.0), 1e-6).unwrap() == split.face_within(Vec3::new(-40.0, 0.0, 5.0), 1e-6).unwrap());
+}
+
+/// Only a closed curve on the faces that its sweep meets again gets a span: a circle on a flat
+/// top, an open line along the front of a cylinder and a loop held off it are swept as before.
+#[test]
+fn a_curve_that_needs_no_span_keeps_its_whole_sweep() {
+    let span = |b: &Body, f: usize, w: Vec<PathSeg>| {
+        let tool = curves3d_on_faces(b, &[f], curves3d_tool(b, &[f], vec![w], Some(Vec3::X)).unwrap()).unwrap();
+        let SplitTool::Curves3d { wires } = tool else { panic!("a 3D curve tool") };
+        wires[0].span
+    };
+    let b = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
+    let end = b.face_within(Vec3::new(40.0, 15.0, 10.0), 1e-6).unwrap().unwrap();
+    let circle = vec![PathSeg::Arc { a: Vec3::new(40.0, 20.0, 10.0), center: Vec3::new(40.0, 15.0, 10.0), axis: Vec3::X, angle: TAU }];
+    assert_eq!(span(&b, end, circle.clone()), None);
+    let c = cylinder(Vec3::ZERO, Vec3::Z, 40.0, 100.0).unwrap();
+    let side = c.face_within(Vec3::new(40.0, 0.0, 50.0), 1e-6).unwrap().unwrap();
+    let line = vec![PathSeg::Line { a: Vec3::new(40.0, 0.0, 10.0), b: Vec3::new(40.0, 0.0, 90.0) }];
+    assert_eq!(span(&c, side, line), None);
+    let off = vec![PathSeg::Arc { a: Vec3::new(45.0, 20.0, 50.0), center: Vec3::new(45.0, 0.0, 50.0), axis: Vec3::X, angle: TAU }];
+    assert_eq!(span(&c, side, off), None);
+}
