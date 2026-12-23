@@ -7043,7 +7043,10 @@ fn edit_surface_fillet_saved_by_0_70_0_on_a_moved_part_opens_and_rounds_the_corn
         let mut h = crate::scenario::Harness::new();
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/src/tests/fixtures").join(file);
         h.app.run("doc.open", json!({ "path": path })).unwrap();
-        h.app.session.settle_recheck(true);
+        // The round alone came out differently and is kept as saved: Undo shows the rebuilt one.
+        if h.app.session.settle_recheck(true).join(" ").contains("differently") {
+            h.app.run("edit.undo", json!({})).unwrap();
+        }
         let id = h.app.session.doc.features.iter().find(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::SurfaceFillet { .. })).unwrap().id;
         h.app.edit_feature(id);
         let d = h.app.dialog.take().unwrap_or_else(|| panic!("{file}: no dialog"));
