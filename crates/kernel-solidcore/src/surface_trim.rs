@@ -10,7 +10,7 @@ use solidcraft_geom::prelude::*;
 use crate::body::Body;
 use crate::splitface::{SplitTool, ToolSide};
 use crate::surface_extend::{ExtendLimit, ExtendMode, ExtendOptions};
-use crate::{KernelError, Result};
+use crate::{KernelError, Result, SeamsToBlend, ShortSides};
 
 /// Most points one trim picks with.
 const MAX_PICKS: usize = 10_000;
@@ -591,29 +591,22 @@ pub fn mutual_trim_noted(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep,
     mutual_trim_for(a, b, keep_a, keep_b, extend, None)
 }
 
-/// [`mutual_trim_noted`] of two surfaces whose seams are to be blended by `size` (Surface Fillet
-/// and Chamfer). A surface is grown at a side besides the one nearest the other only where the
-/// blend has room along the seam it makes there and, with `ends`, can be ended where that seam
-/// stops partway along an edge: measured on the two as trimmed, before anything is blended. A
-/// side without is left short, and the note says so. (`ends` false: the caller asks for whole
-/// edges, and takes more of the other's faces where the seam runs on past these.)
+/// [`mutual_trim_noted`] of two surfaces whose seams are to take `blend` (Surface Fillet and
+/// Chamfer). A surface is grown at a side besides the one nearest the other only where the blend
+/// has room along every seam that makes and, with `ends`, can be ended where a seam stops partway
+/// along an edge: measured on the two as trimmed, before anything is blended. A side without is
+/// left short, and the note says so. (`ends` false: the caller asks for whole edges, and takes
+/// more of the other's faces where the seam runs on past these.) With [`ShortSides::Nearest`]
+/// it is grown at the nearest side alone, and the note does not say what is left short.
 pub fn mutual_trim_to_blend(
     a: &Body,
     b: &Body,
     keep_a: TrimKeep,
     keep_b: TrimKeep,
     extend: bool,
-    size: crate::SeamSize,
-    ends: bool,
+    blend: SeamsToBlend,
 ) -> Result<(Body, Body, Option<String>)> {
-    mutual_trim_for(a, b, keep_a, keep_b, extend, Some(Blend { size, ends }))
-}
-
-/// What the seams of a mutual trim are to be blended by ([`mutual_trim_to_blend`]).
-#[derive(Clone, Copy)]
-struct Blend {
-    size: crate::SeamSize,
-    ends: bool,
+    mutual_trim_for(a, b, keep_a, keep_b, extend, Some(blend))
 }
 
 /// [`mutual_trim_noted`], the seams to be blended by `blend` where there is one.
@@ -623,7 +616,7 @@ fn mutual_trim_for(
     keep_a: TrimKeep,
     keep_b: TrimKeep,
     extend: bool,
-    blend: Option<Blend>,
+    blend: Option<SeamsToBlend>,
 ) -> Result<(Body, Body, Option<String>)> {
     for (x, name) in [(a, "first"), (b, "second")] {
         x.require_brep("trim")?;
@@ -701,7 +694,7 @@ fn mutual_trim_faces(
     keep_a: TrimKeep,
     keep_b: TrimKeep,
     extend: bool,
-    blend: Option<Blend>,
+    blend: Option<SeamsToBlend>,
 ) -> Result<(Body, Body, Option<String>)> {
     let on_a = SplitTool::Face { body: b, face: 0 };
     let on_b = SplitTool::Face { body: a, face: 0 };
@@ -1038,8 +1031,8 @@ const STEP: f64 = 1e-3;
 /// that built on main (a Surface Fillet or Chamfer reaching here too) still builds. That is never
 /// silent: the note returned with it names the side not grown, where one was found, and why
 /// ([`one_side_only`]). Nor is a side taken where the seams are to be blended (`blend`) and the
-/// blend has no room along the seam it would make, or no end it could be given there
-/// ([`crate::seam_room::no_room`]). Only a stop or a kernel failure inside ([`halted`]) is passed on.
+/// blend has no room along them, or no end it could be given ([`crate::seam_room::no_room`]), nor
+/// any with [`ShortSides::Nearest`]. Only a stop or a kernel failure inside ([`halted`]) is passed on.
 fn every_short_side(
     x: &Body,
     grown: &Grown,
@@ -1047,9 +1040,12 @@ fn every_short_side(
     other: &Body,
     cut: Body,
     recut: Option<&dyn Fn(&Body) -> Result<Body>>,
-    blend: Option<Blend>,
+    blend: Option<SeamsToBlend>,
     name: &str,
 ) -> Result<(Body, Body, Option<String>)> {
+    if blend.is_some_and(|b| b.sides == ShortSides::Nearest) {
+        return Ok((grown.body.clone(), cut, None));
+    }
     let main = |cut: Body, note: String| Ok((grown.body.clone(), cut, Some(note)));
     let (rim, record, gap, at, first) = match other_short_sides(x, grown, target, other, &cut) {
         Ok(Some(found)) => found,
@@ -1069,7 +1065,7 @@ fn every_short_side(
     let checked = recut.and_then(|again| {
         let missed = still_short(x, &rim, &record, &gap, grown, &regrown, other, &again)?;
         let no_room = match (missed, blend) {
-            (None, Some(blend)) => crate::seam_room::no_room(&grown.body, &regrown, &again, blend.size, blend.ends)?,
+            (None, Some(blend)) => crate::seam_room::no_room(&grown.body, &regrown, &again, blend)?,
             _ => None,
         };
         Ok((missed, no_room, again))
@@ -2928,6 +2924,7 @@ mod tests {
     #[test]
     fn a_side_with_no_room_for_the_blend_is_left_short_saying_so() {
         use crate::SeamSize::{Bevel, Round};
+        let blend = |size, sides| SeamsToBlend { size, ends: true, sides };
         let xz = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
         let corners = [(-3.0, 3.0), (0.0, -5.0), (9.0, -3.0), (11.0, 3.0)].map(|(x, z)| Vec2::new(x, z));
         let chain: Vec<Seg2> = corners.windows(2).map(|w| Seg2::Line { a: w[0], b: w[1] }).collect();
@@ -2936,11 +2933,14 @@ mod tests {
         let bevel = |distance: f64| Bevel { distance, side: None, flip: false };
         for (size, both) in [(Round(1.0), true), (Round(2.0), false), (bevel(2.0), true), (bevel(3.0), false)] {
             let keeps = [TrimKeep::Side(Vec3::new(4.0, 5.0, -1.0)), TrimKeep::Side(Vec3::new(4.5, 5.0, -4.0))];
-            let (ts, _, note) = mutual_trim_to_blend(&shelf, &trough, keeps[0], keeps[1], true, size, true).unwrap();
+            let (ts, _, note) = mutual_trim_to_blend(&shelf, &trough, keeps[0], keeps[1], true, blend(size, ShortSides::Every)).unwrap();
             let want = if both { 67.0 } else { 57.0 };
             assert!(rel(area(&ts), want) < 1e-6, "{size:?}: {} against {want}", area(&ts));
             let named = note.as_deref().is_some_and(|n| n.contains("its side at (8.000, 5.000, -1.000)") && n.contains("has no room"));
             assert_eq!((note.is_none(), named), (both, !both), "{size:?}: {note:?}");
+            // Asked for the nearest side alone, it is that one, and nothing is said.
+            let (ts, _, note) = mutual_trim_to_blend(&shelf, &trough, keeps[0], keeps[1], true, blend(size, ShortSides::Nearest)).unwrap();
+            assert!(rel(area(&ts), 57.0) < 1e-6 && note.is_none(), "{size:?}: {} {note:?}", area(&ts));
         }
     }
 

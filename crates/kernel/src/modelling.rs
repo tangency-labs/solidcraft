@@ -20,7 +20,7 @@
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{
     Axis2, BoolOp, ChamferSide, DraftCorner, EndChamfer, ExtrudeSides, FilletTurn, HeldBody, HeldKernel, Helix, Modelling, OpKind, Primitive,
-    RailFit, RevolveSides, SeamSize, Taper, ThickWall, TrimKeep,
+    RailFit, RevolveSides, SeamsToBlend, Taper, ThickWall, TrimKeep,
 };
 
 use crate::{Body, FaceSetRefusal, FaceSetTool, PathSeg, PointPath, Result, SplitTool, SweepOptions, Which, which};
@@ -910,9 +910,9 @@ pub fn mutual_trim_noted(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep,
     }
 }
 
-/// [`mutual_trim_noted`] of two surfaces whose seams are to be blended by `size`
-/// (`solidcraft_kernel_solidcore::mutual_trim_to_blend`): a side the blend has no room at, or with
-/// `ends` no end for, is left short, and the note says so.
+/// [`mutual_trim_noted`] of two surfaces whose seams are to take `blend`
+/// (`solidcraft_kernel_solidcore::mutual_trim_to_blend`): a side it has no room at, or no end for,
+/// is left short, and the note says so.
 ///
 /// # Errors
 /// As [`mutual_trim`].
@@ -922,16 +922,15 @@ pub fn mutual_trim_to_blend(
     keep_a: TrimKeep,
     keep_b: TrimKeep,
     extend: bool,
-    size: SeamSize,
-    ends: bool,
+    blend: SeamsToBlend,
 ) -> Result<(Body, Body, Option<String>)> {
     if let Some(made) = held_mutual_trim(a, b, keep_a, keep_b, extend) {
         return made.map(|(ta, tb)| (ta, tb, None));
     }
     match which(OpKind::Split) {
-        Which::Solidcore => crate::held_kernel::reran(OpKind::Split.name(), || {
-            solidcraft_kernel_solidcore::mutual_trim_to_blend(a, b, keep_a, keep_b, extend, size, ends)
-        }),
+        Which::Solidcore => {
+            crate::held_kernel::reran(OpKind::Split.name(), || solidcraft_kernel_solidcore::mutual_trim_to_blend(a, b, keep_a, keep_b, extend, blend))
+        }
     }
 }
 

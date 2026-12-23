@@ -28,7 +28,7 @@ use solidcraft_kernel_api::refusals::NoCroppedSlab;
 use crate::body::Body;
 use crate::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History};
 use crate::loft_shape::{self, LoftPoint, LoftShape, LoftShown, Pins};
-use crate::{KernelError, OffsetKeptApart, Result, record};
+use crate::{KernelError, OffsetKeptApart, Result, ShortSides, record};
 
 impl Body {
     /// A surface body: some shell does not close (an edge bounds a face on one side only),
@@ -1141,6 +1141,20 @@ pub fn sewn_along_whole_edges(sewn: &Body) -> Result<bool> {
 /// arch short of the faces at both its ends comes down to them at both, so the faces under each
 /// foot are crossed, not only those under the nearer one.
 pub fn faces_crossed_from(solid: &Body, sheet: &Body, at: Vec3, kept: Vec3, extend: bool) -> Result<Option<Body>> {
+    crossed_from(solid, sheet, at, kept, extend, ShortSides::Every)
+}
+
+/// [`faces_crossed_from`] with a sheet that stops short extended at the side nearest the picked
+/// face alone: the faces under that side's seam, for a trim that grows it there alone.
+///
+/// # Errors
+/// As [`faces_crossed_from`].
+pub fn faces_crossed_from_nearest(solid: &Body, sheet: &Body, at: Vec3, kept: Vec3, extend: bool) -> Result<Option<Body>> {
+    crossed_from(solid, sheet, at, kept, extend, ShortSides::Nearest)
+}
+
+/// [`faces_crossed_from`], the sheet extended at `sides`.
+fn crossed_from(solid: &Body, sheet: &Body, at: Vec3, kept: Vec3, extend: bool, sides: ShortSides) -> Result<Option<Body>> {
     solid.require_brep("faces a seam crosses")?;
     sheet.require_brep("faces a seam crosses")?;
     let start = picked_face(solid, at)?;
@@ -1155,7 +1169,7 @@ pub fn faces_crossed_from(solid: &Body, sheet: &Body, at: Vec3, kept: Vec3, exte
     // crossed on the sides that came down: each side is grown once, so this ends.
     let faces = loop {
         let faces = crossed_by(solid, grown.as_ref().map_or(sheet, |g| &g.body), &clear, start, kept, touch)?;
-        let Some(g) = &grown else { break faces };
+        let Some(g) = grown.as_ref().filter(|_| sides == ShortSides::Every) else { break faces };
         let taken = if faces.len() < 2 { picked.clone() } else { copied(solid, &faces)? };
         let Some(on) = crate::surface_trim::grown_on_for(sheet, g, &picked, &taken, at)? else { break faces };
         grown = Some(on);
@@ -6468,6 +6482,10 @@ mod tests {
             let area = crate::measure(&taken).unwrap().area;
             assert!((area - 128.0).abs() < 1e-9, "{pick:?}: {area}");
         }
+        // The nearest side alone (x < 0): the strip and the half behind it under that foot, 64 + 32.
+        let near = faces_crossed_from_nearest(&three, &arch, Vec3::new(0.0, -2.0, 0.0), top, true).unwrap().expect("two faces");
+        assert_eq!(near.face_count(), 2);
+        assert!((crate::measure(&near).unwrap().area - 96.0).abs() < 1e-9);
         let halves = split(&bx, Vec3::ZERO, across_x);
         assert!(faces_crossed_from(&halves, &arch, Vec3::new(-2.0, 1.0, 0.0), top, true).unwrap().is_none());
     }

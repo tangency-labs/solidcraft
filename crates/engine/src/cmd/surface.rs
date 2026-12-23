@@ -9040,6 +9040,11 @@ mod tests {
     /// (x −8…8, y 2…8, z −10…0, "Box"). Both feet stop short of the top, the one at x < 0 nearer.
     fn arch_over_a_box(s: &mut Session) {
         run(s, "solid.box", json!({"length": 16, "width": 6, "height": 10, "corner": [-8, 2, -10], "body_name": "Box"}));
+        arch_short_of_zero(s);
+    }
+
+    /// The arch of [`arch_over_a_box`] alone.
+    fn arch_short_of_zero(s: &mut Session) {
         run(s, "sketch.create", json!({"name": "SW", "plane": {"origin": [0, 8, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
         run(s, "sketch.arc.center_point", json!({"center": [0, 1], "start": [5, 1], "sweep": 185, "id": "w1"}));
         run(s, "sketch.finish", json!({}));
@@ -9082,7 +9087,9 @@ mod tests {
     /// width. Beside the rounds the arch keeps 30 (π + 2β) (β = asin(1/9), where the ball
     /// touches it), and past the notch's edge its foot runs on down to z = 0, asin(1/5) below its
     /// axis, 5 (asin(1/5) − β) × 3 more; the rounds are 0.5 (π/2 − β) for each of the 6 + 3 of their
-    /// length. Bevelled by 0.5 instead, both feet come down as well.
+    /// length. Bevelled by 0.5 instead, each bevel takes 0.5 of the arch's arc and of the top along
+    /// the same 6 + 3: it is as wide as from (√24 − 0.5, 0) to the arch 0.1 rad up from its foot, and
+    /// the arch keeps 30 (π + 2 asin(1/5)) − 0.5 × 9.
     #[test]
     fn surface_fillet_ends_one_foot_of_an_arch_partway_at_a_notch() {
         let pi = std::f64::consts::PI;
@@ -9106,6 +9113,58 @@ mod tests {
         let st = s.world_state().unwrap();
         let wall = &st.body("Wall").unwrap().body;
         assert!(wall.is_surface() && wall.shell_count() == 1 && wall.face_count() == 3, "a bevel under each foot: {} faces", wall.face_count());
+        let (up, rail) = (s5 - 0.1, 24.0_f64.sqrt() - 0.5);
+        let (dx, dz) = (5.0 * up.det_cos() - rail, 1.0 - 5.0 * up.det_sin());
+        let wide = (dx * dx + dz * dz).sqrt();
+        let want = 30.0 * (pi + 2.0 * s5) - 4.5 + 9.0 * wide;
+        assert!((area(&s, "Wall") - want).abs() < 1e-4 * want, "{} vs {want}", area(&s, "Wall"));
+    }
+
+    /// Where the far foot of the arch of [`arch_over_a_box`] can't be rounded with the near one, it
+    /// is left short with a warning, and the near one is rounded as it was (#36215).
+    ///
+    /// A top that narrows away from the far foot: a wedge (√24, 8), (4, 2.6), so a ball of 1.5, which
+    /// touches the top √12 from the middle, would touch it off the wedge all along. It touches the
+    /// arch 1/7 above its axis: with β = −asin(1/7) the arch keeps 30 (π + β), and the one round is
+    /// 9 (π/2 − β).
+    ///
+    /// A top (y 2…14, its corner x > 0, y > 8 missing) split along a line from the near foot's end
+    /// (−√24, 8) to (√24, 5): the far foot crosses both faces, and on the two the near seam ends on
+    /// the split with the other face's cut running on, where a round can't end. So the picked face
+    /// alone is rounded, and its round of 0.5 loses at its end what lies past the split: less than
+    /// (√24 − √20) × 3/(2√24) of its length, 0.131, over its width 0.5 (π/2 − asin(1/9)).
+    #[test]
+    fn surface_fillet_leaves_a_foot_short_that_it_cant_round_with_the_other() {
+        let pi = std::f64::consts::PI;
+        let left_short = |out: &Value| out["warning"].as_str().unwrap_or_default().contains("at one side only");
+        let mut s = Session::default();
+        arch_short_of_zero(&mut s);
+        let foot = 24.0_f64.sqrt();
+        let top = json!([[-8, 2], [8, 2], [8, 8], [foot, 8], [4, 2.6], [-2, 2.6], [-2, 8], [-8, 8]]);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Top"}));
+        run(&mut s, "sketch.line", json!({"points": top, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Top", "distance": -10, "body_name": "Narrow"}));
+        let fillet = json!({"a": {"body": "Wall", "point": [0, 4, 6]}, "b": {"body": "Narrow", "point": [0, 2.3, 0]}, "radius": 1.5, "extend": true});
+        let out = run(&mut s, "surface.fillet", fillet);
+        assert!(left_short(&out), "{out}");
+        let beta = -(1.0_f64 / 7.0).det_asin();
+        one_surface(&s, "Wall", 2, 30.0 * (pi + beta) + 9.0 * (pi / 2.0 - beta), "over a wedge");
+
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 16, "width": 12, "height": 10, "corner": [-8, 2, -10], "body_name": "Box"}));
+        run(&mut s, "solid.box", json!({"length": 8, "width": 6, "height": 20, "corner": [0, 8, -15], "operation": "cut", "targets": ["Box"]}));
+        arch_short_of_zero(&mut s);
+        let split = json!({"body": "Box", "faces": [[0, 3, 0]], "plane": {"origin": [-foot, 8, 0], "normal": [3, 2.0 * foot, 0]}});
+        run(&mut s, "solid.split_face", split);
+        let out = round_the_arch(&mut s, [0.0, 3.0, 0.0]);
+        assert!(left_short(&out), "{out}");
+        let beta = (1.0_f64 / 9.0).det_asin();
+        let whole = 30.0 * (pi + beta) + 3.0 * (pi / 2.0 - beta);
+        let lost = whole - area(&s, "Wall");
+        let st = s.world_state().unwrap();
+        assert_eq!(st.body("Wall").unwrap().body.face_count(), 2);
+        assert!(lost > 0.0 && lost < 0.131 * 0.5 * (pi / 2.0 - beta), "{lost}");
     }
 
     /// A top split between the arch's feet (x = 0) or along the line one of them comes down on
@@ -9168,7 +9227,7 @@ mod tests {
             let shelf = if both { 29.0 / 3.0 + 1.5 } else { 8.0 + 1.5 };
             one_surface(&s, "Shelf", if both { 6 } else { 5 }, 6.0 * (shelf + trough + blends), &case);
             let warning = out["warning"].as_str().unwrap_or_default();
-            let left_short = warning.contains("at one side only: its side at (8.000, 5.000, -1.000)") && warning.contains("no room along the seam");
+            let left_short = warning.contains("at one side only: its side at (8.000, 5.000, -1.000)") && warning.contains("has no room");
             assert_eq!(left_short, !both, "{case}: {out}");
         }
     }

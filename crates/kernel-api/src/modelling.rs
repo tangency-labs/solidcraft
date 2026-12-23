@@ -95,6 +95,24 @@ pub enum SeamSize {
     },
 }
 
+/// Which sides of a surface that stops short of another it is extended at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShortSides {
+    /// Every one the other is cut along.
+    Every,
+    /// The one nearest the other alone.
+    Nearest,
+}
+
+/// What a trim is told of the blend its seams are to take.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SeamsToBlend {
+    pub size: SeamSize,
+    /// Whether a seam may end partway along an edge, as the blend then ends there too.
+    pub ends: bool,
+    pub sides: ShortSides,
+}
+
 /// The chamfer of a thread's end, as the thread knows it: the cone through the circle
 /// `distance` in from the crest's circle on the end's flat face (out from it in a `bore`) and the
 /// circle `depth` down the crest's wall. Millimetres.

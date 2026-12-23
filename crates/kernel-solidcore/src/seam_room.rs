@@ -4,7 +4,7 @@
 //! A surface grown at every short side has a seam with the other under each, and Surface Fillet
 //! or Chamfer blends them all by one size. A size that fits the corner under the nearest side may
 //! be too large for a sharper corner under another (a shelf in a lopsided channel). So before the
-//! further sides are taken, each seam they make is measured: where the ball (or the bevel)
+//! further sides are taken, each seam is measured: where the ball (or the bevel)
 //! touches the two faces beside it, and whether those points lie on the faces, clear of the
 //! faces' other edges and of the strips the other seams' blends take.
 
@@ -15,7 +15,7 @@ use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
 use crate::distance::Members;
-use crate::{ChamferSide, KernelError, Result, SeamSize};
+use crate::{ChamferSide, KernelError, Result, SeamSize, SeamsToBlend};
 
 /// Where along each seam edge the blend is measured, as fractions of the edge: its middle and
 /// halfway from there to each end, since the angle between the faces may change along it.
@@ -33,8 +33,8 @@ enum Foot {
     On(Vec3),
     /// Past an edge of the face that does not run from the seam's end: the blend has no room.
     Off,
-    /// Past a side of the face that runs from the seam's end, where a blend is cut off at its
-    /// end: it says nothing of the room.
+    /// Past a side of the face that runs from the seam edge's end, where a blend is cut off at its
+    /// end: alone it says nothing of the room ([`along`]).
     PastTheEnd,
 }
 
@@ -47,48 +47,71 @@ struct Touch {
 }
 
 /// Why `regrown` (a surface grown at more sides than `one_side`, which was grown at the side
-/// nearest the other alone) and `cut` (the other, cut by it) can't be sewn and blended by `size`
-/// along the seams the further sides make; `None` where they can, or make no further seam. With
-/// `ends`, a further seam that ends partway along an edge must also have an end a blend can be
-/// given there ([`crate::seam_ends::seams_can_end`]).
+/// nearest the other alone) and `cut` (the other, cut by it) can't be sewn and take `blend` along
+/// every seam; `None` where they can, or where the further sides make no further seam. The seam
+/// under the nearest side is measured too: where the blend has no room there, one of both seams
+/// is refused, though that seam's alone may roll on over the next face. With `ends`, a seam may
+/// end partway along an edge, where the blend must have an end it can be given and the room it
+/// needs on what is kept along the seams to give it ([`crate::seam_ends::ready_to_blend`]).
 ///
 /// # Errors
 /// The stitch, the seams' reading, and an exact closest point or normal the kernel can't give.
-pub(crate) fn no_room(one_side: &Body, regrown: &Body, cut: &Body, size: SeamSize, ends: bool) -> Result<Option<String>> {
+pub(crate) fn no_room(one_side: &Body, regrown: &Body, cut: &Body, blend: SeamsToBlend) -> Result<Option<String>> {
     let sewn = crate::stitch(&[regrown, cut], 0.0)?;
     let seams = crate::sewn_seams(&sewn)?;
     let touch = sewn.size() * 1e-6 + 1e-9;
     let nearest: Vec<usize> = (0..one_side.face_count()).collect();
-    let mut touches = Vec::with_capacity(seams.len());
+    let mut further = false;
     for seam in &seams {
         let off = crate::distance::edges_closest(&sewn, seam, one_side, Members::Faces(&nearest))?.ok_or_else(unmeasured)?.distance;
-        touches.push((seam, off > touch, along(&sewn, seam, size, touch)?));
+        further = further || off > touch;
     }
-    let what = match size {
+    if !further {
+        return Ok(None);
+    }
+    let what = match blend.size {
         SeamSize::Round(_) => "round",
         SeamSize::Bevel { .. } => "chamfer",
     };
-    for (seam, further, own) in &touches {
-        if !further {
-            continue;
-        }
-        let others: Vec<(&[usize], &[Touch])> =
-            touches.iter().filter(|(s, _, _)| *s != *seam).map(|(s, _, o)| (s.as_slice(), o.as_slice())).collect();
+    let crowded = || Some(format!("grown there too, it has a seam where a {what} of this size has no room"));
+    if !has_room(&sewn, &seams, blend.size, touch)? {
+        return Ok(crowded());
+    }
+    if !blend.ends {
+        return Ok(None);
+    }
+    let Some((kept, kept_seams)) = crate::seam_ends::ready_to_blend(&sewn)? else {
+        return Ok(Some(format!("grown there too, it has a seam the {what} can't end partway along")));
+    };
+    // Where seams' ends are set apart, a face may have been split between two seams: each blend
+    // must lie on its own seam's piece.
+    if kept.face_count() != sewn.face_count() || kept_seams != seams {
+        return Ok(if has_room(&kept, &kept_seams, blend.size, touch)? { None } else { crowded() });
+    }
+    Ok(None)
+}
+
+/// Whether a blend of `size` along each of `seams` of `body` lies on the faces beside it, clear of
+/// their other edges and of the strips the other seams' blends take.
+fn has_room(body: &Body, seams: &[Vec<usize>], size: SeamSize, touch: f64) -> Result<bool> {
+    let mut touches = Vec::with_capacity(seams.len());
+    for seam in seams {
+        touches.push((seam.as_slice(), along(body, seam, size, touch)?));
+    }
+    for (k, (_, own)) in touches.iter().enumerate() {
+        let others: Vec<(&[usize], &[Touch])> = touches.iter().enumerate().filter(|(j, _)| *j != k).map(|(_, (s, t))| (*s, t.as_slice())).collect();
         for t in own {
             let clear = match t.foot {
                 Foot::PastTheEnd => true,
                 Foot::Off => false,
-                Foot::On(foot) => clear_of(&sewn, t.face, foot, &others, touch)?,
+                Foot::On(foot) => clear_of(body, t.face, foot, &others, touch)?,
             };
             if !clear {
-                return Ok(Some(format!("a {what} of this size has no room along the seam it would make there")));
+                return Ok(false);
             }
         }
     }
-    if ends && touches.iter().any(|(_, further, _)| *further) && !crate::seam_ends::seams_can_end(&sewn)? {
-        return Ok(Some(format!("the {what} can't end partway along the seam it would make there")));
-    }
-    Ok(None)
+    Ok(true)
 }
 
 /// Whether `foot`, where a blend touches face `face`, is clear of the strips the blends of the
@@ -108,7 +131,8 @@ fn clear_of(sewn: &Body, face: usize, foot: Vec3, others: &[(&[usize], &[Touch])
 }
 
 /// Where the blend of `size` along `seam` of `sewn` touches the faces beside it, at each of
-/// [`STATIONS`] of each of its edges.
+/// [`STATIONS`] of each of its edges. A face it touches at none of them, past its sides at every
+/// one (a face that narrows away from the seam), has no room for it.
 fn along(sewn: &Body, seam: &[usize], size: SeamSize, touch: f64) -> Result<Vec<Touch>> {
     let r = sewn.record();
     let mut touches = Vec::new();
@@ -125,6 +149,7 @@ fn along(sewn: &Body, seam: &[usize], size: SeamSize, touch: f64) -> Result<Vec<
             let inward = Vec3::from(sewn.edge_inward(e, face)?);
             *way = if across(sewn, face, middle)?.dot(inward) < 0.0 { -1.0 } else { 1.0 };
         }
+        let mut here = Vec::with_capacity(2 * STATIONS.len());
         for t in STATIONS {
             let station = curve.at(edge.interval, t).ok_or_else(unmeasured)?;
             let dirs = [across(sewn, faces[0], station)? * into[0], across(sewn, faces[1], station)? * into[1]];
@@ -140,9 +165,13 @@ fn along(sewn: &Body, seam: &[usize], size: SeamSize, touch: f64) -> Result<Vec<
                     Some(p) => on_face(sewn, seam, e, face, p, touch)?,
                     None => Foot::Off,
                 };
-                touches.push(Touch { face, at: station.0, foot });
+                here.push(Touch { face, at: station.0, foot });
             }
         }
+        let on = |face: usize| here.iter().any(|t| t.face == face && matches!(t.foot, Foot::On(_)));
+        let missed: Vec<Touch> = faces.into_iter().filter(|f| !on(*f)).map(|face| Touch { face, at: middle.0, foot: Foot::Off }).collect();
+        touches.extend(here);
+        touches.extend(missed);
     }
     Ok(touches)
 }
@@ -268,4 +297,60 @@ fn distance_to(p: Vec3, body: &Body, edges: &[usize]) -> Result<f64> {
 
 fn unmeasured() -> KernelError {
     KernelError::Failed("the room for a blend along a seam can't be measured".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ShortSides, extrude_sheet, patch_region, stitch};
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+
+    /// A shelf z = −1 from x = −3/2 to `right`, y 2…8.
+    fn shelf(right: f64) -> Body {
+        let plane = Plane::new(Vec3::new(0.0, 0.0, -1.0), Vec3::X, Vec3::Y).unwrap();
+        let outer = Loop2::polygon(&[(-1.5, 2.0), (right, 2.0), (right, 8.0), (-1.5, 8.0)].map(|(x, y)| Vec2::new(x, y)));
+        patch_region(&plane, &Region2 { outer, holes: vec![] }).unwrap()
+    }
+
+    /// The V below it: a left leg (−3/2, −1) to (0, −5), y 2…`end`, and a right one on to (10, −1),
+    /// y 2…8. The corners under the shelf are a = atan2(8, 3) ≈ 69.4° at x = −3/2, where the leg is
+    /// 4.272 long, and b = atan2(8, 20) ≈ 21.8° at x = 10, where it is 10.770.
+    fn vee(end: f64) -> Body {
+        let xz = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+        let leg = |a: (f64, f64), b: (f64, f64), end: f64| {
+            extrude_sheet(&xz, &[vec![Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) }]], -end, -2.0).unwrap()
+        };
+        stitch(&[&leg((-1.5, -1.0), (0.0, -5.0), end), &leg((0.0, -5.0), (10.0, -1.0), 8.0)], 0.0).unwrap()
+    }
+
+    fn why(end: f64, size: SeamSize) -> Option<String> {
+        no_room(&shelf(8.0), &shelf(10.0), &vee(end), SeamsToBlend { size, ends: true, sides: ShortSides::Every }).unwrap()
+    }
+
+    /// A round of r takes r/tan(a/2) = 1.443r of the shelf at the left and r/tan(b/2) = 5.193r at
+    /// the right, together its 11.5 at r = 1.733. A bevel takes its own sizes: 1 and 4 fit the legs
+    /// and the shelf either way round, 1 and 11 don't (11 passes the leg's 10.770, and on the shelf
+    /// leaves the other bevel no room). By an angle of 110° at the first face, the bevel at the left
+    /// nearly never meets the other face (180 − 110 − 69.4 = 0.6° between them): 97 back along it.
+    #[test]
+    fn a_blend_has_room_while_its_strips_lie_on_the_faces_and_apart() {
+        assert_eq!(why(8.0, SeamSize::Round(1.7)), None);
+        assert!(why(8.0, SeamSize::Round(1.76)).is_some_and(|w| w.contains("a round of this size has no room")));
+        let bevel = |side: ChamferSide| SeamSize::Bevel { distance: 1.0, side: Some(side), flip: false };
+        assert_eq!(why(8.0, bevel(ChamferSide::Distance(4.0))), None);
+        assert!(why(8.0, bevel(ChamferSide::Distance(11.0))).is_some_and(|w| w.contains("a chamfer of this size has no room")));
+        assert_eq!(why(8.0, bevel(ChamferSide::Angle(90.0_f64.to_radians()))), None);
+        assert!(why(8.0, bevel(ChamferSide::Angle(110.0_f64.to_radians()))).is_some());
+    }
+
+    /// With the left leg ending at y = 5, the shelf runs on past the left seam's end, so it is
+    /// split between the seams, 5.75 from each, to end the round there: the right round's strip
+    /// (5.193r) lies on its own piece up to r = 1.107, not at 1.5, though the two strips are clear
+    /// of each other (9.95 of 11.5).
+    #[test]
+    fn a_blend_must_have_room_on_its_own_piece_of_a_face_split_between_two_seams() {
+        assert_eq!(why(5.0, SeamSize::Round(1.0)), None);
+        assert!(why(5.0, SeamSize::Round(1.5)).is_some_and(|w| w.contains("has no room")));
+        assert_eq!(why(8.0, SeamSize::Round(1.5)), None);
+    }
 }

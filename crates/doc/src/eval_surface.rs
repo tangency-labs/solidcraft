@@ -2323,9 +2323,62 @@ fn round_to_solid_face(
         kernel::copy_faces(&solid_shown.body, &[solid.point.0])?
     };
     let face = Traced::step(face, &[&solid_shown]);
-    let one_face = match round_to_faces(st, f, i, &sb, sheet, solid, &face, trim, extend, false, round, size, warning) {
-        Ok(true) => return Ok(()),
-        Ok(false) => None,
+    let at = SolidFace { i, sb: &sb, sheet, solid, solid_shown: &solid_shown, face: &face };
+    match round_across_faces(st, f, &at, trim, extend, round, size, kernel::ShortSides::Every, warning)? {
+        Rounded::LeftShort(note) => {
+            // The faces the seams of every side cross are not those of the nearest side's alone.
+            round_across_faces(st, f, &at, trim, extend, round, size, kernel::ShortSides::Nearest, warning)?;
+            note_once(warning, Some(note));
+        }
+        Rounded::Done | Rounded::Partway => {}
+    }
+    Ok(())
+}
+
+/// The surface and the solid's face [`round_to_solid_face`] rounds between.
+struct SolidFace<'a> {
+    /// The surface body's place in the state, and the body.
+    i: usize,
+    sb: &'a ModelBody,
+    /// The picks on the surface and on the solid.
+    sheet: &'a FaceAt,
+    solid: &'a FaceAt,
+    /// The solid as shown from the surface, and its picked face, copied out.
+    solid_shown: &'a Traced,
+    face: &'a Traced,
+}
+
+/// What a try of [`round_to_faces`] came to.
+enum Rounded {
+    /// Rounded, and written.
+    Done,
+    /// Nothing written: the two are not sewn along whole edges.
+    Partway,
+    /// Nothing written: a further side of the surface can't be taken with the others, as the note
+    /// says, on faces taken for them all.
+    LeftShort(String),
+}
+
+/// [`round_to_solid_face`] with a surface that stops short extended at `sides`: to the picked face
+/// alone, else to the faces the seams run across, or partway along them. With every side, and one
+/// that can't be taken along with the rest on those faces, [`Rounded::LeftShort`], told before
+/// anything is rounded: the caller takes the nearest side alone, on the faces under it.
+fn round_across_faces(
+    st: &mut ModelState,
+    f: &Feature,
+    at: &SolidFace<'_>,
+    trim: FilletTrim,
+    extend: bool,
+    round: SeamBlend<'_>,
+    size: kernel::SeamSize,
+    sides: kernel::ShortSides,
+    warning: &mut Option<String>,
+) -> Result<Rounded> {
+    let SolidFace { sb, sheet, solid, solid_shown, face, .. } = *at;
+    let blend = |ends: bool| kernel::SeamsToBlend { size, ends, sides };
+    let one_face = match round_to_faces(st, f, at, face, trim, extend, blend(false), round, warning) {
+        Ok(Rounded::Partway) => None,
+        Ok(done) => return Ok(done),
         Err(e) if stopped(&e) => return Err(e),
         Err(e) => Some(e),
     };
@@ -2336,7 +2389,11 @@ fn round_to_solid_face(
     let crossed = if solid_shown.body.face_count() < 2 {
         None
     } else {
-        match kernel::faces_crossed_from(&solid_shown.body, &sb.body, solid.point.0, sheet.point.0, extend).map_err(DocError::from) {
+        let crossed = match sides {
+            kernel::ShortSides::Every => kernel::faces_crossed_from,
+            kernel::ShortSides::Nearest => kernel::faces_crossed_from_nearest,
+        };
+        match crossed(&solid_shown.body, &sb.body, solid.point.0, sheet.point.0, extend).map_err(DocError::from) {
             Ok(faces) => faces,
             Err(e) if stopped(&e) => return Err(e),
             Err(_) => None,
@@ -2352,35 +2409,33 @@ fn round_to_solid_face(
             ))
         }));
     }
-    let faces = match (crossed, one_face) {
-        (Some(faces), _) => Traced::step(faces, &[&solid_shown]),
+    let crossed = crossed.map(|faces| Traced::step(faces, &[solid_shown]));
+    let faces = match (&crossed, one_face) {
+        (Some(faces), _) => faces,
         (None, Some(e)) => return Err(e),
         (None, None) => face,
     };
-    round_to_faces(st, f, i, &sb, sheet, solid, &faces, trim, extend, true, round, size, warning).map(|_| ())
+    round_to_faces(st, f, at, faces, trim, extend, blend(true), round, warning)
 }
 
 /// [`round_to_solid_face`] with `faces` (copied out of the solid, the face at `solid`'s point
-/// among them) as the second surface: the surface body at `i` (`sb`, picked at `sheet`) and the
-/// faces cut each other, are sewn and rounded, and the result is written to `st` (nothing is
-/// written where it is refused). `false`, and nothing written, where they are not sewn along whole
-/// edges and `partway` does not let the round end there.
+/// among them) as the second surface: the surface and the faces cut each other, are sewn and
+/// rounded, and the result is written to `st` (nothing is written where it is refused).
+/// [`Rounded::Partway`], and nothing written, where they are not sewn along whole edges and `blend`
+/// does not let the round end there.
 /// The trim's note ([`kernel::mutual_trim_to_blend`]) goes into `warning` only once the round builds.
 fn round_to_faces(
     st: &mut ModelState,
     f: &Feature,
-    i: usize,
-    sb: &ModelBody,
-    sheet: &FaceAt,
-    solid: &FaceAt,
+    at: &SolidFace<'_>,
     faces: &Traced,
     trim: FilletTrim,
     extend: bool,
-    partway: bool,
+    blend: kernel::SeamsToBlend,
     round: SeamBlend<'_>,
-    size: kernel::SeamSize,
     warning: &mut Option<String>,
-) -> Result<bool> {
+) -> Result<Rounded> {
+    let SolidFace { i, sb, sheet, solid, .. } = *at;
     let refused = |why: &str| {
         DocError::Invalid(format!(
             "Surface Fillet and Chamfer: `{}` doesn't meet the face of `{}` along whole edges{why}: the surface must reach across the \
@@ -2389,7 +2444,10 @@ fn round_to_faces(
         ))
     };
     let keeps = [kernel::TrimKeep::Side(sheet.point.0), kernel::TrimKeep::Side(solid.point.0)];
-    let (ts, tf, note) = kernel::mutual_trim_to_blend(&sb.body, &faces.body, keeps[0], keeps[1], extend, size, partway)?;
+    let (ts, tf, note) = kernel::mutual_trim_to_blend(&sb.body, &faces.body, keeps[0], keeps[1], extend, blend)?;
+    if let Some(said) = note.as_ref().filter(|_| faces.body.face_count() > 1) {
+        return Ok(Rounded::LeftShort(said.clone()));
+    }
     let (ts, tf) = (Traced::step(ts, &[&sb.traced()]), Traced::step(tf, &[faces]));
     // Sewn along whole edges, every cut edge is sewn to the other's along all its length. A
     // surface narrower or wider than the faces leaves part of the longer cut edge free (the
@@ -2399,8 +2457,8 @@ fn round_to_faces(
         return Err(refused(""));
     }
     let whole = kernel::sewn_along_whole_edges(&sewn)?;
-    if !whole && !partway {
-        return Ok(false);
+    if !whole && !blend.ends {
+        return Ok(Rounded::Partway);
     }
     let sewn = Traced::step(sewn, &[&ts, &tf]);
     // Where the surface or the faces run on past the other, the round ends partway along the seam,
@@ -2416,7 +2474,7 @@ fn round_to_faces(
     if trim == FilletTrim::None {
         push_rounds(st, f, &rounded, blends);
         note_once(warning, note);
-        return Ok(true);
+        return Ok(Rounded::Done);
     }
     let blends: Vec<Traced> = blends.into_iter().map(|b| rounded.then(b)).collect();
     let joined = sewn_to_rounds(&piece, &blends)?;
@@ -2424,7 +2482,7 @@ fn round_to_faces(
         *slot = ModelBody::traced_new(sb.name.clone(), joined, sb.feature);
     }
     note_once(warning, note);
-    Ok(true)
+    Ok(Rounded::Done)
 }
 
 /// Mutual Trim: the body at `i` and `other` trimmed by each other (each keeping its picks), the
@@ -2460,7 +2518,10 @@ fn mutual_trim(
         None => b.traced(),
     };
     let (ta, tb, note) = match blend {
-        Some(size) => kernel::mutual_trim_to_blend(&a.body, &shown.body, keeps, keeps_with, extend, size, true)?,
+        Some(size) => {
+            let blend = kernel::SeamsToBlend { size, ends: true, sides: kernel::ShortSides::Every };
+            kernel::mutual_trim_to_blend(&a.body, &shown.body, keeps, keeps_with, extend, blend)?
+        }
         None => kernel::mutual_trim_noted(&a.body, &shown.body, keeps, keeps_with, extend)?,
     };
     note_once(warning, note);

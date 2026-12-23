@@ -13,7 +13,7 @@
 use std::collections::BTreeSet;
 
 use solidcore_ops::eval_curve::ExactCurve;
-use solidcore_ops::seam_ends::{RunsOn, faces_running_on};
+use solidcore_ops::seam_ends::{RunsOn, faces_running_on, runs_on_across_a_join};
 use solidcore_record::Plane;
 use solidcraft_geom::prelude::*;
 
@@ -215,20 +215,27 @@ pub fn seam_ends_set_apart(sewn: &Body) -> Result<Option<SeamEndsSetApart>> {
     Ok(Some(SeamEndsSetApart { kept: kept.with_history_counts(kept_h, &counts)?, aside: set.with_history_counts(set_h, &counts)?, split, counts }))
 }
 
-/// Whether every seam of `sewn` ends on open edges, or can be made to by setting its ends apart
-/// ([`seam_ends_set_apart`]): what a round or bevel of the seams needs. Told from where the
-/// faces run on and what the cuts there part, before anything is blended.
+/// What a round or bevel of the seams of `sewn` is made on, and the edges of each seam there:
+/// `sewn` as it is, or where a face runs on past a seam's end, what setting the ends apart keeps
+/// ([`seam_ends_set_apart`]). `None` where a seam has no end a blend can be given: a cut there
+/// would cross a seam again, or it ends on the join of two faces of which the far one's cut runs
+/// on. Told from where the faces run on and what the cuts there part, before anything is blended.
 ///
 /// # Errors
 /// As [`seam_ends_set_apart`].
-pub(crate) fn seams_can_end(sewn: &Body) -> Result<bool> {
-    let seams = seam_edges(sewn)?;
-    if faces_running_on(sewn.record(), &seams).is_empty() {
-        return Ok(true);
-    }
-    let Some(apart) = seam_ends_set_apart(sewn)? else { return Ok(false) };
-    let h = apart.kept.history().ok_or_else(|| failed("the kept pieces have no history"))?;
-    Ok(faces_running_on(apart.kept.record(), &edges_from(h, &seams)).is_empty())
+pub(crate) fn ready_to_blend(sewn: &Body) -> Result<Option<(Body, Vec<Vec<usize>>)>> {
+    let seams = crate::sewn_seams(sewn)?;
+    let (body, seams) = if faces_running_on(sewn.record(), &seams.iter().flatten().copied().collect()).is_empty() {
+        (sewn.clone(), seams)
+    } else {
+        let Some(apart) = seam_ends_set_apart(sewn)? else { return Ok(None) };
+        let h = apart.kept.history().ok_or_else(|| failed("the kept pieces have no history"))?;
+        let kept: Vec<Vec<usize>> = seams.into_iter().map(|seam| edges_from(h, &seam.into_iter().collect()).into_iter().collect()).collect();
+        (apart.kept.clone(), kept)
+    };
+    let all: BTreeSet<usize> = seams.iter().flatten().copied().collect();
+    let ends = faces_running_on(body.record(), &all).is_empty() && !runs_on_across_a_join(body.record(), &all);
+    Ok(ends.then_some((body, seams)))
 }
 
 /// `blended` (what [`seam_ends_set_apart`] kept, blended along its seams, with its history over
