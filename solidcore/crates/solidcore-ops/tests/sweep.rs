@@ -759,6 +759,73 @@ fn screw_sweep_meets_a_coaxial_cylinder_along_exact_helices() {
     );
 }
 
+/// A coil whose section is one closed cubic spline with its first span straight along the
+/// wall of a rod of radius 11 (#37418), coiled about the rod's axis at pitch 4 and bulging
+/// 1.5 into the rod (`s = -1`) or out of it (`s = 1`), at radius 11 + s x and height z: the
+/// straight span (0, 0) to (0, 1), then the cubics (0, 1) (0, 1.6) (1.5, 1.6) (1.5, 0.5) and
+/// (1.5, 0.5) (1.5, -0.6) (0, -0.6) (0, 0) in (x, z).
+///
+/// By hand: round the section, its area is `A = -∮ x dz` and its moment about the wall
+/// `M = -∮ x²/2 dz`; the straight span has x = 0. On the first cubic x = 1.5 (3t² - 2t³) and
+/// dz/dt = 1.8 - 3.6t - 1.5t², so ∫ x dz = 1.5 (-0.76) and ∫ x²/2 dz = 1.125 (-1481/2100).
+/// The second is its mirror in z = 0.5. So A = 2.28 and M = 2.25 · 1481/2100. A coil of
+/// angle θ that meets no turn of itself holds `θ ∫ r dA = θ (11 A + s M)` (Pappus). The coil
+/// outside the rod only touches it along the wall, and the coil inside lies within it.
+#[test]
+fn a_coil_of_a_spline_section_lying_along_a_rod_is_joined_and_cut() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    let section = |s: f64| {
+        let x = [0.0, 0.0, 0.0, 0.0, 0.0, 1.5, 1.5, 1.5, 0.0, 0.0];
+        let z = [
+            0.0,
+            1.0 / 3.0,
+            2.0 / 3.0,
+            1.0,
+            1.6,
+            1.6,
+            0.5,
+            -0.6,
+            -0.6,
+            0.0,
+        ];
+        [Curve::Nurbs {
+            degree: 3,
+            points: x
+                .iter()
+                .zip(z)
+                .map(|(x, z)| [11.0 + s * x, 0.0, z, 1.0])
+                .collect(),
+            knots: vec![
+                0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0, 3.0,
+            ],
+        }]
+    };
+    let (area, moment) = (2.28, 2.25 * 1481.0 / 2100.0);
+    let rod = PI * 121.0 * 8.0;
+    for turns in [0.2, 0.9] {
+        for (s, op) in [
+            (-1.0, BooleanOp::Subtract),
+            (-1.0, BooleanOp::Intersect),
+            (1.0, BooleanOp::Union),
+        ] {
+            let coil = screw_sweep(&section(s), [0.0; 3], Z, 4.0, turns, None, 1e-5).unwrap();
+            let held = TAU * turns * (11.0 * area + s * moment);
+            let want = match op {
+                BooleanOp::Subtract => rod - held,
+                BooleanOp::Intersect => held,
+                BooleanOp::Union => rod + held,
+            };
+            let body = solidcore_ops::make_cylinder([0.0, 0.0, -1.5], 11.0, 8.0).unwrap();
+            let got = boolean(body, coil, op).unwrap().unwrap();
+            let got = got.volume(1e-9).unwrap();
+            assert!(
+                rel(got, want) < 1e-6,
+                "{turns} {s} {op:?}: {got}, want {want}"
+            );
+        }
+    }
+}
+
 /// `a` and `b` combined by `op` as the application combines them: a contact read one way is read
 /// the other way where the check refuses the result.
 fn settled(
@@ -886,9 +953,8 @@ fn whole_turns_of_a_coil_that_touches_a_rod_from_inside_are_cut_out_of_it() {
 /// #36481: a coil whose section is a closed spline with a straight side of length 1 lying along
 /// the rod's wall. The two share a strip, not a line, so the exact helix of a touching contact is
 /// not for them: the answer, a refusal included, is the one the general intersection gives, which
-/// plain `boolean` asks for. This does not say that answer is right: at 0.2 turns the general
-/// intersection misses the strip and the coil is dropped from the cut and the join
-/// (tangency-labs/solidcraft#37418). By hand: the section's area is `A` and its first moment about its straight side
+/// plain `boolean` asks for. That those are right is what
+/// [`a_coil_of_a_spline_section_lying_along_a_rod_is_joined_and_cut`] checks. By hand: the section's area is `A` and its first moment about its straight side
 /// `S` (Green's theorem over the three cubics), and Pappus gives the coil
 /// `2 pi turns (11 A -+ S)`.
 #[test]
