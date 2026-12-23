@@ -9976,6 +9976,323 @@ fn a_loft_with_an_end_above_g0_takes_no_end_arrows() {
     }
 }
 
+/// Two open zig-zag 3D sketch polylines, A through (0,0,0), (10,0,2), (20,0,0), (30,0,2),
+/// (40,0,0) and B the same at y = 20 (#34055), lofted as a surface with and without one
+/// connector.
+fn zig_zag_surface_loft(connectors: Value) -> Result<Session, String> {
+    let mut s = Session::default();
+    for (name, y) in [("A", 0.0), ("B", 20.0)] {
+        run(&mut s, "sketch.create3d", json!({"name": name}));
+        run(&mut s, "sketch.line3d", json!({"points": [[0, y, 0], [10, y, 2], [20, y, 0], [30, y, 2], [40, y, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let curves = json!(["w1", "w2", "w3", "w4"]);
+    let p = json!({"sections": [{"sketch": "A", "curves": curves}, {"sketch": "B", "curves": curves}], "connectors": connectors, "body_name": "L"});
+    s.execute("surface.loft", &p).map_err(|e| e.to_string())?;
+    Ok(s)
+}
+
+/// Whether the body `name` has an edge from `a` to `b` (either way round).
+fn has_edge(s: &Session, name: &str, a: [f64; 3], b: [f64; 3]) -> bool {
+    let st = s.model.state();
+    let body = st.bodies.iter().find(|m| m.name == name).unwrap();
+    let near = |p: Vec3, q: [f64; 3]| (p.x - q[0]).det_hypot(p.y - q[1]).det_hypot(p.z - q[2]) < 1e-6;
+    body.body.edge_ends(1e-3).unwrap().iter().any(|[p, q]| (near(*p, a) && near(*q, b)) || (near(*p, b) && near(*q, a)))
+}
+
+/// A connector on sections drawn in 3D sketches pairs their points as on planar sections
+/// (#34055): joining A's second vertex (the end of `w1`) to B's third (the end of `w2`), the
+/// surface has an edge from (10,0,2) to (20,20,0), and no longer the straight one from (10,0,2)
+/// to (10,20,2) that the loft without connectors pairs them with. Before it, A's one curve is
+/// halved at (5,0,1) to meet B's two; after it, B's last curve is halved at (35,20,1) to meet
+/// A's three (solidcore's 3D section match), so (5,0,1) runs to (10,20,2) and (40,0,0) to
+/// (40,20,0).
+#[test]
+fn a_connector_pairs_3d_sketch_sections_of_a_surface_loft() {
+    let plain = zig_zag_surface_loft(json!([])).unwrap();
+    assert!(has_edge(&plain, "L", [10.0, 0.0, 2.0], [10.0, 20.0, 2.0]));
+    assert!(!has_edge(&plain, "L", [10.0, 0.0, 2.0], [20.0, 20.0, 0.0]));
+    let joined = zig_zag_surface_loft(json!([[{"curve": "w1", "at": 1}, {"curve": "w2", "at": 1}]])).unwrap();
+    assert!(has_edge(&joined, "L", [10.0, 0.0, 2.0], [20.0, 20.0, 0.0]));
+    assert!(has_edge(&joined, "L", [5.0, 0.0, 1.0], [10.0, 20.0, 2.0]));
+    assert!(has_edge(&joined, "L", [30.0, 0.0, 2.0], [35.0, 20.0, 1.0]));
+    assert!(has_edge(&joined, "L", [40.0, 0.0, 0.0], [40.0, 20.0, 0.0]));
+    assert!(!has_edge(&joined, "L", [10.0, 0.0, 2.0], [10.0, 20.0, 2.0]));
+    // A connector inside curves: half way along A's `w2`, (15,0,1), to half way along B's `w3`,
+    // (25,20,1). Both sections run straight through those points, so the walls either side meet
+    // smoothly there and the match shows at the corners. Before them A has two runs (`w1` and
+    // half of `w2`) and B three: A's longer, `w1` (√104 against √26), is halved at (5,0,1), so
+    // (5,0,1) runs to (10,20,2) and A's corner (10,0,2) to B's (20,20,0). After them A has three
+    // (half of `w2`, `w3`, `w4`) and B two (half of `w3`, `w4`): B's longer, `w4`, is halved at
+    // (35,20,1), so A's corner (20,0,0) runs to B's (30,20,2) and (30,0,2) to (35,20,1).
+    let inside = zig_zag_surface_loft(json!([[{"curve": "w2", "at": 0.5}, {"curve": "w3", "at": 0.5}]])).unwrap();
+    assert!(has_edge(&inside, "L", [5.0, 0.0, 1.0], [10.0, 20.0, 2.0]));
+    assert!(has_edge(&inside, "L", [10.0, 0.0, 2.0], [20.0, 20.0, 0.0]));
+    assert!(has_edge(&inside, "L", [20.0, 0.0, 0.0], [30.0, 20.0, 2.0]));
+    assert!(has_edge(&inside, "L", [30.0, 0.0, 2.0], [35.0, 20.0, 1.0]));
+    assert!(!has_edge(&inside, "L", [20.0, 0.0, 0.0], [20.0, 20.0, 0.0]));
+}
+
+/// A connector between a planar sketch section and one drawn in a 3D sketch (#34055): the zig-zag
+/// A drawn on the XZ plane instead (its sketch's x runs along the world's x and its y against z,
+/// so its corners are the same points) and B in a 3D sketch, in either order. The corners are those of
+/// the two 3D sketches, so the pairs are too: joining A's (10,0,2) to B's (20,20,0) gives that
+/// edge, (5,0,1)–(10,20,2) before it and (30,0,2)–(35,20,1) after it, and takes away the plain
+/// loft's (10,0,2)–(10,20,2).
+#[test]
+fn a_connector_pairs_a_planar_section_with_a_3d_sketch_section() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "A"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, -2], [20, 0], [30, -2], [40, 0]], "ids": ["w1", "w2", "w3", "w4"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create3d", json!({"name": "B"}));
+    run(&mut s, "sketch.line3d", json!({"points": [[0, 20, 0], [10, 20, 2], [20, 20, 0], [30, 20, 2], [40, 20, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let curves = json!(["w1", "w2", "w3", "w4"]);
+    let (a, b) = (json!({"sketch": "A", "curves": curves}), json!({"sketch": "B", "curves": curves}));
+    let (on_a, on_b) = (json!({"curve": "w1", "at": 1}), json!({"curve": "w2", "at": 1}));
+    run(&mut s, "surface.loft", json!({"sections": [a, b], "body_name": "Plain"}));
+    assert!(has_edge(&s, "Plain", [10.0, 0.0, 2.0], [10.0, 20.0, 2.0]));
+    assert!(!has_edge(&s, "Plain", [10.0, 0.0, 2.0], [20.0, 20.0, 0.0]));
+    run(&mut s, "surface.loft", json!({"sections": [a, b], "connectors": [[on_a, on_b]], "body_name": "Joined"}));
+    run(&mut s, "surface.loft", json!({"sections": [b, a], "connectors": [[on_b, on_a]], "body_name": "Turned"}));
+    for name in ["Joined", "Turned"] {
+        assert!(has_edge(&s, name, [10.0, 0.0, 2.0], [20.0, 20.0, 0.0]), "{name}");
+        assert!(has_edge(&s, name, [5.0, 0.0, 1.0], [10.0, 20.0, 2.0]), "{name}");
+        assert!(has_edge(&s, name, [30.0, 0.0, 2.0], [35.0, 20.0, 1.0]), "{name}");
+        assert!(!has_edge(&s, name, [10.0, 0.0, 2.0], [10.0, 20.0, 2.0]), "{name}");
+    }
+}
+
+/// A connector never turns the walls over (#34055). A is the zigzag (0,0,0), (10,0,2), (20,0,0),
+/// (30,0,2) and B the same at y = 20 or -20, joined at their second points. A is drawn on a plane,
+/// in a 3D sketch, or as two lines on the plane with a 3D line after them. With the connector as
+/// without, each wall faces the same side, a Thicken goes the same way, and so does the wall once
+/// it is stitched to a loft from A the other way. Each section is drawn from either end as well
+/// (`back`: A, B), and the match may turn B round. From the planar A the walls face up, its
+/// direction crossed with its sketch's normal, whichever side B is on and way it runs; drawn from
+/// its other end, they face down.
+#[test]
+fn a_connector_keeps_the_side_the_walls_face() {
+    let made = |first: &str, y: f64, back: [bool; 2], connectors: Value| {
+        let mut s = Session::default();
+        let turned = |mut points: Vec<Value>, back: bool| {
+            if back {
+                points.reverse();
+            }
+            points
+        };
+        let at_y =
+            |y: f64, back: bool| json!({"points": turned(vec![json!([0, y, 0]), json!([10, y, 2]), json!([20, y, 0]), json!([30, y, 2])], back)});
+        for (name, y) in [("B", y), ("C", -y)] {
+            run(&mut s, "sketch.create3d", json!({"name": name}));
+            run(&mut s, "sketch.line3d", at_y(y, back[1]));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let mut curves = vec![json!("w1"), json!("w2"), json!("w3")];
+        if first == "3D" {
+            run(&mut s, "sketch.create3d", json!({"name": "A"}));
+            run(&mut s, "sketch.line3d", at_y(0.0, back[0]));
+        } else {
+            let mixed = first == "mixed";
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "A"}));
+            let points = turned(vec![json!([0, 0]), json!([10, -2]), json!([20, 0]), json!([30, -2])], back[0]);
+            let ids = ["w1", "w2", "w3"];
+            let lines = if mixed { 2 } else { 3 };
+            run(&mut s, "sketch.line", json!({"points": points[..=lines], "ids": ids[..lines]}));
+            if mixed {
+                run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+                curves[2] = run(&mut s, "sketch.line3d", json!({"points": [[20, 0, 0], [30, 0, 2]]}))["curves"][0].clone();
+            }
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let on_a = json!({"sketch": "A", "curves": curves});
+        let to = |name: &str| json!([on_a, {"sketch": name, "curves": ["w1", "w2", "w3"]}]);
+        run(&mut s, "surface.loft", json!({"sections": to("B"), "connectors": connectors, "body_name": "Wall"}));
+        let normals = |s: &mut Session| -> Vec<[f64; 3]> {
+            let at = run(s, "inspect.classify_points", json!({"body": "Wall", "points": [[5, y / 2.0, 1], [15, y / 2.0, 1], [25, y / 2.0, 1]]}));
+            let results = at["results"].as_array().unwrap();
+            assert!(results.iter().all(|r| r["class"] == "on"), "{first} to y = {y}: {at}");
+            results.iter().map(|r| serde_json::from_value(r["normal"].clone()).unwrap()).collect()
+        };
+        let sheet = normals(&mut s);
+        run(&mut s, "surface.thicken", json!({"bodies": ["Wall"], "thickness": 1, "body_name": "Thick"}));
+        let thick = solidcraft_kernel::measure(&s.world_state().unwrap().body("Thick").unwrap().body).unwrap().bbox;
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "surface.loft", json!({"sections": to("C"), "body_name": "Other"}));
+        run(&mut s, "surface.stitch", json!({"bodies": ["Wall", "Other"]}));
+        let sewn = normals(&mut s);
+        (sheet, [thick.min.z, thick.max.z], sewn)
+    };
+    // The second point of a section, (10, _, 2), on the curve that ends there.
+    let on = |back: bool| json!({"curve": if back { "w2" } else { "w1" }, "at": 1});
+    for first in ["planar", "3D", "mixed"] {
+        for y in [20.0, -20.0] {
+            for back in [[false, false], [false, true], [true, false], [true, true]] {
+                // The mixed A is drawn one way only: its 3D line comes last.
+                if first == "mixed" && back[0] {
+                    continue;
+                }
+                let label = format!("{first} to y = {y}, from the other end {back:?}");
+                let (sheet, thick, sewn) = made(first, y, back, json!([]));
+                let joined = made(first, y, back, json!([[on(back[0]), on(back[1])]]));
+                let same = |a: &[[f64; 3]], b: &[[f64; 3]]| a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-9);
+                assert!(same(&sheet, &joined.0), "{label}: {sheet:?} without, {:?} with", joined.0);
+                assert!(thick.iter().zip(joined.1).all(|(a, b)| (a - b).abs() < 1e-6), "{label}, thickened: {thick:?}, {:?}", joined.1);
+                assert!(same(&sewn, &joined.2), "{label}, stitched: {sewn:?} without, {:?} with", joined.2);
+                if first == "planar" {
+                    // Each wall is a plane rising 2 over 10: its normal's z is 5 / sqrt(26).
+                    let up = if back[0] { -5.0 } else { 5.0 } / 26f64.sqrt();
+                    assert!(sheet.iter().all(|n| (n[2] - up).abs() < 1e-9), "{label}: {sheet:?}");
+                }
+            }
+        }
+    }
+}
+
+/// A connector part way along a 3D arc (#34055): A is the quarter circle of radius 20 about the
+/// origin in y = 0, from (20,0,0) to (0,0,20), and B the two lines (20,20,0), (15,20,15),
+/// (0,20,20). An arc's parameter is its angle, so the point at a third of A is at 30°, (20 cos
+/// 30°, 0, 20 sin 30°) = (10√3, 0, 10). Joined to B's corner, the end of `w1`, the surface has the
+/// edge from there to (15,20,15). Without the connector the arc is halved to meet B's two lines,
+/// so the corner's edge comes from the arc's middle at 45°, (10√2, 0, 10√2).
+#[test]
+fn a_connector_part_way_along_a_3d_arc_is_at_its_angle() {
+    let mut s = Session::default();
+    let h = 200f64.sqrt();
+    run(&mut s, "sketch.create3d", json!({"name": "A"}));
+    let arc = run(&mut s, "sketch.arc3d", json!({"start": [20, 0, 0], "through": [h, 0, h], "end": [0, 0, 20]}))["curves"][0].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create3d", json!({"name": "B"}));
+    run(&mut s, "sketch.line3d", json!({"points": [[20, 20, 0], [15, 20, 15], [0, 20, 20]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let sections = json!([{"sketch": "A", "curves": [arc]}, {"sketch": "B", "curves": ["w1", "w2"]}]);
+    run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Plain"}));
+    let third = [10.0 * 3f64.sqrt(), 0.0, 10.0];
+    let corner = [15.0, 20.0, 15.0];
+    assert!(has_edge(&s, "Plain", [h, 0.0, h], corner));
+    let connectors = json!([[{"curve": arc, "at": 1.0 / 3.0}, {"curve": "w1", "at": 1}]]);
+    run(&mut s, "surface.loft", json!({"sections": sections, "connectors": connectors, "body_name": "Joined"}));
+    assert!(has_edge(&s, "Joined", third, corner));
+    assert!(!has_edge(&s, "Joined", [h, 0.0, h], corner));
+}
+
+/// A connector on a curve drawn on the sketch's plane, in a section that leaves the plane
+/// further on (#34055): A is the lines `p1`, (0,0,0) to (10,0,2), and `p2`, on to (20,0,0), drawn
+/// on the XZ plane, and a 3D line drawn in the same sketch on to (30,5,6); B is the same points at y + 20 in a
+/// 3D sketch. Joining the end of `p1` to B's third vertex halves `p1` at (5,0,1) and B's last line
+/// at (25,22.5,3). Joining the middle of `p2`, (15,0,1), to that vertex halves only B's last line.
+/// The 3D line takes a connector too.
+#[test]
+fn a_connector_on_a_planar_curve_of_a_section_that_leaves_its_plane() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "A"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, -2], [20, 0]], "ids": ["p1", "p2"]}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let on = run(&mut s, "sketch.line3d", json!({"points": [[20, 0, 0], [30, 5, 6]]}))["curves"][0].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create3d", json!({"name": "B"}));
+    run(&mut s, "sketch.line3d", json!({"points": [[0, 20, 0], [10, 20, 2], [20, 20, 0], [30, 25, 6]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let sections = json!([{"sketch": "A", "curves": ["p1", "p2", on]}, {"sketch": "B", "curves": ["w1", "w2", "w3"]}]);
+    for (name, curve, at) in [("End", "p1", 1.0), ("Middle", "p2", 0.5)] {
+        let connectors = json!([[{"curve": curve, "at": at}, {"curve": "w2", "at": 1}]]);
+        run(&mut s, "surface.loft", json!({"sections": sections, "connectors": connectors, "body_name": name}));
+    }
+    assert!(has_edge(&s, "End", [10.0, 0.0, 2.0], [20.0, 20.0, 0.0]));
+    assert!(has_edge(&s, "End", [5.0, 0.0, 1.0], [10.0, 20.0, 2.0]));
+    assert!(has_edge(&s, "End", [20.0, 0.0, 0.0], [25.0, 22.5, 3.0]));
+    assert!(has_edge(&s, "Middle", [15.0, 0.0, 1.0], [20.0, 20.0, 0.0]));
+    assert!(has_edge(&s, "Middle", [10.0, 0.0, 2.0], [10.0, 20.0, 2.0]));
+    assert!(has_edge(&s, "Middle", [20.0, 0.0, 0.0], [25.0, 22.5, 3.0]));
+    // On the 3D line itself: its middle, (25,2.5,3), joined to the same vertex.
+    let connectors = json!([[{"curve": on, "at": 0.5}, {"curve": "w2", "at": 1}]]);
+    run(&mut s, "surface.loft", json!({"sections": sections, "connectors": connectors, "body_name": "Wire"}));
+    assert!(has_edge(&s, "Wire", [25.0, 2.5, 3.0], [20.0, 20.0, 0.0]));
+    assert!(!has_edge(&s, "Wire", [20.0, 0.0, 0.0], [20.0, 20.0, 0.0]));
+}
+
+/// Curves of a section meet up to 0.001 mm apart, and a connector on either side of such a gap is
+/// taken like one where they meet exactly, whatever the curve after the gap is, whichever way round
+/// the section's curves are listed. A is the line (0,0,0) to (10,0,2), then a line, an arc or a
+/// spline from (10,gap,2) to (20,0,0), then the line to (30,5,6); B is three lines 20 to 25 mm
+/// away. Closing the gap moves no point more than 0.001 mm, so the area moves by less than that
+/// times the sections' 70 mm. Where the gap cannot be closed (two arcs of 350 degrees, whose far
+/// sides would move eleven times the gap), the refusal says what to do.
+#[test]
+fn connectors_are_taken_beside_a_small_gap_between_a_3d_sections_curves() {
+    let sections = |s: &mut Session, name: &str, curves: &[(&str, Value)]| {
+        run(s, "sketch.create3d", json!({"name": name}));
+        for (id, p) in curves {
+            run(s, id, p.clone());
+        }
+        run(s, "sketch.finish", json!({}));
+    };
+    let area = |kind: &str, gap: f64, at: f64, turned: bool| {
+        let mut s = Session::default();
+        let middle = match kind {
+            "line" => ("sketch.line3d", json!({"points": [[10, gap, 2], [20, 0, 0]]})),
+            "arc" => ("sketch.arc3d", json!({"start": [10, gap, 2], "through": [16, 1, 4], "end": [20, 0, 0]})),
+            _ => ("sketch.spline3d", json!({"points": [[10, gap, 2], [14, 1, 3], [20, 0, 0]]})),
+        };
+        let a =
+            [("sketch.line3d", json!({"points": [[0, 0, 0], [10, 0, 2]]})), middle, ("sketch.line3d", json!({"points": [[20, 0, 0], [30, 5, 6]]}))];
+        sections(&mut s, "A", &a);
+        sections(&mut s, "B", &[("sketch.line3d", json!({"points": [[0, 20, 0], [10, 20, 2], [20, 20, 0], [30, 25, 6]]}))]);
+        let curves = if turned { json!(["w3", "w2", "w1"]) } else { json!(["w1", "w2", "w3"]) };
+        let p = json!({
+            "sections": [{"sketch": "A", "curves": curves}, {"sketch": "B", "curves": ["w1", "w2", "w3"]}],
+            "connectors": [[{"curve": "w2", "at": at}, {"curve": "w2", "at": at}]],
+            "body_name": "L"
+        });
+        let made = s.execute("surface.loft", &p).unwrap_or_else(|e| panic!("{kind}, gap {gap}, at {at}, turned {turned}: {e}"));
+        assert!(made["warning"].is_null(), "{made}");
+        run(&mut s, "inspect.measure", json!({"bodies": ["L"]}))["bodies"][0]["area_mm2"].as_f64().unwrap()
+    };
+    for kind in ["line", "arc", "spline"] {
+        for at in [0.0, 0.5] {
+            let met = area(kind, 0.0, at, false);
+            for (gap, turned) in [(0.0, true), (0.00001, false), (0.0003, false), (0.0009, false), (0.0009, true)] {
+                let apart = area(kind, gap, at, turned);
+                assert!((apart - met).abs() < 0.07, "{kind}, gap {gap}, at {at}, turned {turned}: {apart} vs {met}");
+            }
+        }
+    }
+
+    let mut s = Session::default();
+    let (sin, cos) = 5f64.to_radians().det_sin_cos();
+    let round = |x: f64, z: f64| json!({"start": [x + 5.0 * cos, 5.0 * sin, z], "through": [x - 5.0, 0, z], "end": [x + 5.0 * cos, -5.0 * sin, z]});
+    let second = json!({"start": [5.0 * cos, -5.0 * sin, 0.0009], "through": [10.0 * cos + 5.0, -10.0 * sin, 0.0009], "end": [5.0 * cos, -15.0 * sin, 0.0009]});
+    sections(&mut s, "A", &[("sketch.arc3d", round(0.0, 0.0)), ("sketch.arc3d", second)]);
+    sections(&mut s, "B", &[("sketch.line3d", json!({"points": [[0, 0, 20], [10, 0, 22], [20, 0, 20]]}))]);
+    let p = json!({
+        "sections": [{"sketch": "A", "curves": ["w1", "w2"]}, {"sketch": "B", "curves": ["w1", "w2"]}],
+        "connectors": [[{"curve": "w1", "at": 0.5}, {"curve": "w1", "at": 0.5}]]
+    });
+    let refused = s.execute("surface.loft", &p).unwrap_err().to_string();
+    assert!(refused.contains("connectors need it: remove them"), "{refused}");
+}
+
+/// What connectors on 3D sketch sections are refused with, as on planar sections: a curve the
+/// section does not have, not one point a section, and two connectors that come along the
+/// sections in opposite orders (the walls would cross).
+#[test]
+fn connectors_on_3d_sketch_sections_are_refused_where_they_do_not_pair() {
+    let refused = |r: Result<Session, String>| match r {
+        Err(e) => e,
+        Ok(_) => panic!("the loft built"),
+    };
+    let lost = refused(zig_zag_surface_loft(json!([[{"curve": "w9", "at": 1}, {"curve": "w2", "at": 1}]])));
+    assert!(lost.contains("w9"), "{lost}");
+    let one = refused(zig_zag_surface_loft(json!([[{"curve": "w1", "at": 1}]])));
+    assert!(one.contains("one on each section"), "{one}");
+    let crossing = refused(zig_zag_surface_loft(json!([
+        [{"curve": "w1", "at": 1}, {"curve": "w3", "at": 1}],
+        [{"curve": "w3", "at": 1}, {"curve": "w1", "at": 1}]
+    ])));
+    assert!(crossing.contains("cross"), "{crossing}");
+}
+
 /// The handles of the square-to-circle loft, worked out from the command's parameters as a
 /// dialog's preview has them: the four corners of the square, each paired by the loft with a
 /// point of the circle, every point on its section and its curve (#16528).
