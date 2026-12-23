@@ -1598,6 +1598,12 @@ pub enum FeatureKind {
         /// (`format/pending/chamfer-corner.rs`). Equal-distance chamfers only.
         #[serde(default, skip_serializing_if = "ChamferCorner::is_mitre")]
         corner: ChamferCorner,
+        /// What a chamfer bigger than a face beside its edge does at that face's far edge: end
+        /// on it (`keep_edges`) or cut past it (`roll_past`), #36390. A lone chamfer of equal
+        /// distances only. A chamfer saved without it, as every chamfer before the option, reads
+        /// as `roll_past` and rebuilds as it was (`format/pending/chamfer-overflow.rs`).
+        #[serde(default = "FilletOverflow::chamfer_missing", skip_serializing_if = "FilletOverflow::is_roll_past")]
+        overflow: FilletOverflow,
     },
     /// Chamfered vertices (#24590): each picked corner where three straight edges meet is cut
     /// off by the plane through the points `distance` along its edges from the vertex, leaving
@@ -4807,10 +4813,11 @@ pub enum FilletTurn {
     Auto,
 }
 
-/// What a constant round bigger than a face beside its edge does at that face's far edge
-/// (#30466): keep it, or roll past it on the face continued and swallow it. A convex round keeps
-/// it only alone (#30568); a concave round past a wall lower than its contact line keeps the
-/// wall's top edge, or carries the wall on and grows the top to meet it (#27370).
+/// What a constant round, or a lone chamfer of equal distances (#36390), bigger than a face beside
+/// its edge does at that face's far edge (#30466): keep it, or roll past it on the face continued
+/// and swallow it. A convex round keeps it only alone (#30568); a concave round past a wall lower
+/// than its contact line keeps the wall's top edge, or carries the wall on and grows the top to
+/// meet it (#27370). A chamfer takes the first two only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FilletOverflow {
@@ -4843,6 +4850,30 @@ impl FilletOverflow {
     /// [`Self::MISSING`], for serde.
     pub fn missing() -> Self {
         Self::MISSING
+    }
+
+    /// What a new chamfer gets: it cuts past the far edge, as every chamfer did before the option
+    /// (#36390).
+    pub const NEW_CHAMFER: FilletOverflow = FilletOverflow::RollPast;
+
+    /// What a chamfer saved without the field reads as, for serde: chamfers cut past the far edge
+    /// before the option, so those designs rebuild as they were.
+    pub fn chamfer_missing() -> Self {
+        FilletOverflow::RollPast
+    }
+
+    /// Whether it rolls past (a chamfer does not save it: what one without the field reads as).
+    pub fn is_roll_past(&self) -> bool {
+        *self == FilletOverflow::RollPast
+    }
+
+    /// The word `overflow` takes in `solid.fillet` and `solid.chamfer` and a design saves.
+    pub fn word(self) -> &'static str {
+        match self {
+            FilletOverflow::KeepEdges => "keep_edges",
+            FilletOverflow::RollPast => "roll_past",
+            FilletOverflow::RollPastKeepWallEdges => "roll_past_keep_wall_edges",
+        }
     }
 
     /// The kernel's overflow.
