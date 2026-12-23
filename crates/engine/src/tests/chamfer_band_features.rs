@@ -53,53 +53,174 @@ fn a_chamfer_keeps_a_pin_and_a_blind_hole_beside_the_edge() {
     }
 }
 
-/// `chamfers-lost-pin-and-hole-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run
-/// --save`): "Pinned", whose chamfer of 2.5 removed its pin, and "Drilled", whose chamfer filled
+/// `chamfers-lost-pin-and-hole-0.69.0.sc` and `-0.70.0.sc`, the same two parts saved by SolidCraft
+/// 0.69.0 and by 0.70.0 (`solidcraft-cli run --save`): "Pinned", whose chamfer of 2.5 removed its pin, and "Drilled", whose chamfer filled
 /// its hole, both saved with no error as the block with its chamfer alone, `9000 + 2.5^2 / 2 * 20`.
 /// Opened, both are shown as saved. The rebuild says both came out differently and keeps the
 /// saved ones. Undo shows the rebuild: the pin 6 high, the hole 4 deep, and the chamfer 1.5 high
 /// over the middle of each.
 #[test]
-fn chamfers_0_69_0_lost_a_pin_and_a_hole_to_say_so_when_opened() {
+fn chamfers_0_69_0_and_0_70_0_lost_a_pin_and_a_hole_to_say_so_when_opened() {
     let volume_of = |s: &mut Session, name: &str| {
         let m = run(s, "inspect.measure", json!({}));
         let body = m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == name).unwrap_or_else(|| panic!("{name}: {m}"));
         body["volume_mm3"].as_f64().unwrap()
     };
     let lost = 9062.5;
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfers-lost-pin-and-hole-0.69.0.sc");
-    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-    run(&mut s, "doc.open", json!({"path": path}));
-    for name in ["Pinned", "Drilled"] {
-        assert!((volume_of(&mut s, name) - lost).abs() < 1e-5, "{name} as saved: {}", volume_of(&mut s, name));
+    for saved_by in ["0.69.0", "0.70.0"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/chamfers-lost-pin-and-hole-{saved_by}.sc"));
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        for name in ["Pinned", "Drilled"] {
+            assert!((volume_of(&mut s, name) - lost).abs() < 1e-5, "{saved_by}, {name} as saved: {}", volume_of(&mut s, name));
+        }
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("Pinned") && said.contains("Drilled") && said.contains("came out differently"), "{saved_by}: {said}");
+        for name in ["Pinned", "Drilled"] {
+            assert!((volume_of(&mut s, name) - lost).abs() < 1e-5, "{saved_by}, {name} kept: {}", volume_of(&mut s, name));
+        }
+        run(&mut s, "edit.undo", json!({}));
+        assert!(
+            s.model.results.iter().all(|r| r.error.is_none()),
+            "{:?}",
+            s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>()
+        );
+        let circle = PI * 0.25;
+        let pinned = volume_of(&mut s, "Pinned");
+        assert!((pinned - (lost + (6.0 - 1.5) * circle)).abs() < 1e-5, "{saved_by}: {pinned}");
+        let drilled = volume_of(&mut s, "Drilled");
+        assert!((drilled - (lost - (4.0 + 1.5) * circle)).abs() < 1e-5, "{saved_by}: {drilled}");
     }
-    let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Pinned") && said.contains("Drilled") && said.contains("came out differently"), "{said}");
-    for name in ["Pinned", "Drilled"] {
-        assert!((volume_of(&mut s, name) - lost).abs() < 1e-5, "{name} kept: {}", volume_of(&mut s, name));
-    }
-    run(&mut s, "edit.undo", json!({}));
-    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>());
-    let circle = PI * 0.25;
-    let pinned = volume_of(&mut s, "Pinned");
-    assert!((pinned - (lost + (6.0 - 1.5) * circle)).abs() < 1e-5, "{pinned}");
-    let drilled = volume_of(&mut s, "Drilled");
-    assert!((drilled - (lost - (4.0 + 1.5) * circle)).abs() < 1e-5, "{drilled}");
 }
 
-/// #36808: a hole beside the corner of a square post, its feet chamfered all round: the two
-/// chamfers meet over the hole, which the kernel cannot keep yet. Refused naming the hole, not
-/// with what the other ways to build the chamfer failed at, and the part stays as it was. It was
-/// filled with no message.
+/// The mean over the square `x` by `y` (each a start and a length) of `of`, summed on a grid.
+fn mean_over(x: (f64, f64), y: (f64, f64), of: impl Fn(f64, f64) -> f64) -> f64 {
+    let n = 1000;
+    let at = |(start, length): (f64, f64), i: i32| start + length * (f64::from(i) + 0.5) / f64::from(n);
+    let sum: f64 = (0..n).flat_map(|i| (0..n).map(move |j| (i, j))).map(|(i, j)| of(at(x, i), at(y, j))).sum();
+    sum / f64::from(n * n)
+}
+
+/// #36808: a square hole beside the corner of a square post 14 across, its feet chamfered all
+/// round: the two chamfers meet in a mitre over the hole, which runs on up through both. The fill
+/// is `h (1 - t / 2.5)` high at `t` from the post, `h = 2.5 tan 20`: `2.5 h / 2` along the four
+/// sides and `2.5^2 h / 3` at each corner, where `t` is the larger of the distances from the two
+/// sides. The hole was filled with no message.
 #[test]
-fn a_chamfer_that_would_fill_a_hole_at_a_corner_is_refused_naming_it() {
+fn a_chamfer_keeps_a_hole_across_its_mitre() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"corner": [-20, -20, 0], "length": 40, "width": 40, "height": 10}));
     run(&mut s, "solid.box", json!({"corner": [-7, -7, 10], "length": 14, "width": 14, "height": 12, "operation": "join"}));
     run(&mut s, "solid.box", json!({"corner": [8.2, 8, 6], "length": 1.2, "width": 1.2, "height": 40, "operation": "cut"}));
     let before = volume(&mut s);
-    let feet = json!({"edges": [[7, 0, 10], [0, 7, 10], [-7, 0, 10], [0, -7, 10]], "distance": 2.5, "angle": "20 deg"});
-    let e = s.execute("solid.chamfer", &feet).unwrap_err().to_string();
+    run(&mut s, "solid.chamfer", json!({"edges": [[7, 0, 10], [0, 7, 10], [-7, 0, 10], [0, -7, 10]], "distance": 2.5, "angle": "20 deg"}));
+    let h = 2.5 * 20f64.to_radians().det_tan();
+    let over = 1.44 * mean_over((1.2, 1.2), (1.0, 1.2), |x, y| h * (1.0 - x.max(y) / 2.5));
+    let want = 4.0 * 14.0 * 2.5 * h / 2.0 + 4.0 * 2.5 * 2.5 * h / 3.0 - over;
+    let added = volume(&mut s) - before;
+    assert!((added - want).abs() < 1e-5, "{added} against {want}");
+}
+
+/// #36808: a chamfer round a pocket's floor or a boss's foot keeps a small square pin or hole
+/// beside the round wall, and all of itself. In a pocket of radius 9 in a block 60 x 60 x 20 it
+/// adds `pi d^2 (9 - d / 3)`; at `t` from the wall it is `d - t` high, and what stands over the
+/// pin's or hole's square is not added. A version of this fix built these with part of the chamfer
+/// missing next to the pin or hole; before it, the pin was removed and the hole filled.
+#[test]
+fn a_chamfer_round_a_pocket_keeps_a_square_pin_or_hole_and_all_of_itself() {
+    for is_pin in [true, false] {
+        for (d, off) in [(2.0, 1.0), (3.0, 1.5), (3.0, 0.6)] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [-30, -30, -12], "length": 60, "width": 60, "height": 20}));
+            run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 9, "height": 9, "operation": "cut"}));
+            let (z, height, operation) = if is_pin { (-2, 8, "join") } else { (-3, 4, "cut") };
+            let corner = json!([-0.3, off - 9.3, z]);
+            run(&mut s, "solid.box", json!({"corner": corner, "length": 0.6, "width": 0.6, "height": height, "operation": operation}));
+            let before = volume(&mut s);
+            run(&mut s, "solid.chamfer", json!({"edges": [[-9, 0, 0]], "distance": d}));
+            let over = 0.36 * mean_over((-0.3, 0.6), (off - 9.3, 0.6), |x, y| (d - (9.0 - (x * x + y * y).sqrt())).max(0.0));
+            let want = PI * d * d * (9.0 - d / 3.0) - over;
+            let added = volume(&mut s) - before;
+            assert!((added - want).abs() < 1e-4, "{d}, {off} from the wall, pin {is_pin}: {added} against {want}");
+        }
+    }
+}
+
+/// #36808: a chamfer round a boss's foot runs a hole beside it on up through itself: the boss is 8
+/// in radius, the hole 0.5 and 8.9 from the boss's middle, where the mean distance of its circle is
+/// `D + r^2 / (8 D) + r^4 / (192 D^3)`. The chamfer adds `pi d^2 (8 + d / 3)`, less what stands
+/// over the hole. It filled the hole with no message.
+#[test]
+fn a_chamfer_round_a_boss_keeps_a_hole_beside_it() {
+    let far = 8.9 + 0.25 / (8.0 * 8.9) + 0.0625 / (192.0 * 8.9 * 8.9 * 8.9);
+    for d in [1.51, 2.66] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-25, -25, 0], "length": 50, "width": 50, "height": 12}));
+        run(&mut s, "solid.cylinder", json!({"radius": 8, "height": 12, "base": [0, 0, 10], "axis": [0, 0, 1], "operation": "join"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 0.5, "height": 3.57, "base": [8.9, 0, 8.93], "axis": [0, 0, 1], "operation": "cut"}));
+        let before = volume(&mut s);
+        run(&mut s, "solid.chamfer", json!({"edges": [[-8, 0, 12]], "distance": d}));
+        let want = PI * d * d * (8.0 + d / 3.0) - PI * 0.25 * (d + 8.0 - far);
+        let added = volume(&mut s) - before;
+        assert!((added - want).abs() < 1e-5, "{d}: {added} against {want}");
+    }
+}
+
+/// #36808: a tapered hole under a wall that leans over it, which the kernel cannot run on up
+/// through the chamfer yet: refused naming the hole, whatever else could be tried, and the part
+/// stays as it was. It was filled with no message.
+#[test]
+fn a_chamfer_that_would_fill_a_hole_it_cannot_keep_is_refused_naming_it() {
+    let mut s = Session::default();
+    let lean = -7.66044443118978 * 40f64.to_radians().det_tan();
+    run(&mut s, "sketch.create", json!({"name": "P", "plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}}));
+    run(
+        &mut s,
+        "sketch.line",
+        json!({"points": [[-25, -12], [25, -12], [25, 7.66044443118978], [lean, 7.66044443118978], [0, 0], [-25, 0], [-25, -12]]}),
+    );
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "P", "profiles": "all", "distance": 30, "operation": "new"}));
+    run(&mut s, "solid.cone", json!({"base": [12, -0.8, -3], "axis": [0, 0, 1], "radius": 0.05, "top_radius": 0.5, "height": 3, "operation": "cut"}));
+    let before = volume(&mut s);
+    let e = s.execute("solid.chamfer", &json!({"edges": [[3, 0, 0]], "distance": 3})).unwrap_err().to_string();
     assert!(e.contains("the chamfer would remove the hole inside its band"), "{e}");
     assert!((volume(&mut s) - before).abs() < 1e-9);
+}
+
+/// `chamfers-beside-pin-and-hole-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run
+/// --save`): two steps 30 long, each with a pin and a hole in one chamfer, which 0.69.0 built
+/// right. "Hole and pin" has a chamfer 8 along the floor and 2 up the wall, over a hole of radius
+/// 0.5 at 0.6 from the wall and a pin of radius 0.8 at 1.1; "Pin and hole" one 2 up the wall and
+/// `2 tan 70` along the floor, over a pin of radius 0.3 at 4 and a hole of radius 0.8 at 1.1. Each
+/// circle lies inside the band, so what stands over it is its area by the height at its middle.
+/// Opened and rebuilt they stay as they are, with nothing to say and no error. A version of this
+/// fix refused both as too large.
+#[test]
+fn chamfers_over_a_pin_and_a_hole_saved_by_0_69_0_rebuild_as_they_were() {
+    // the step and its pin (6 high) and hole (12 deep), and the chamfer less what stands over them
+    let want = |along: f64, pin: (f64, f64), hole: (f64, f64)| {
+        let area = |r: f64| PI * r * r;
+        let over = |(r, off): (f64, f64)| area(r) * 2.0 * (1.0 - off / along);
+        25500.0 + 6.0 * area(pin.0) - 12.0 * area(hole.0) + 30.0 * along - over(pin) - over(hole)
+    };
+    let parts =
+        [("Hole and pin", want(8.0, (0.8, 1.1), (0.5, 0.6))), ("Pin and hole", want(2.0 * 70f64.to_radians().det_tan(), (0.3, 4.0), (0.8, 1.1)))];
+    let volume_of = |s: &mut Session, name: &str| {
+        let m = run(s, "inspect.measure", json!({}));
+        let body = m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == name).unwrap_or_else(|| panic!("{name}: {m}"));
+        body["volume_mm3"].as_f64().unwrap()
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfers-beside-pin-and-hole-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    for (name, want) in parts {
+        assert!((volume_of(&mut s, name) - want).abs() < 1e-5, "{name} as saved: {} against {want}", volume_of(&mut s, name));
+    }
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>());
+    for (name, want) in parts {
+        assert!((volume_of(&mut s, name) - want).abs() < 1e-5, "{name} rebuilt: {} against {want}", volume_of(&mut s, name));
+    }
 }

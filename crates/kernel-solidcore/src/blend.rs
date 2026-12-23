@@ -480,15 +480,19 @@ fn carries_a_face<T>(found: std::result::Result<Vec<T>, solidcore_ops::Error>) -
 
 /// What `instead` builds after a blend failed with `e`, or, where it builds nothing, `e` with
 /// the code it had before (`instead`'s own calls that fail replace the kernel's record of the
-/// last failure, so `e` would lose its code). A failure of `instead` itself is its own, except
-/// after a chamfer refused for the pin or hole it would remove: that names what is in the way.
+/// last failure, so `e` would lose its code). A failure of `instead` itself is its own. A chamfer
+/// refused for the pin or hole it would remove is not tried another way: nothing there checks
+/// that what it builds keeps the pin or hole and the whole chamfer (#36808), and `e` names what
+/// is in the way.
 fn or_refused<T>(e: KernelError, instead: impl FnOnce() -> Result<Option<T>>) -> Result<T> {
     let code = crate::failure::code_for(&e);
-    match instead() {
-        Ok(Some(built)) => Ok(built),
-        Ok(None) if cancelled() => Err(crate::watch::cancelled_error("blend")),
-        Err(own) if cancelled() || !code.as_ref().is_some_and(crate::failure::chamfer_loses_a_feature) => Err(own),
-        Ok(None) | Err(_) => Err(crate::failure::remember(e, code)),
+    if code.as_ref().is_some_and(crate::failure::chamfer_loses_a_feature) {
+        return Err(e);
+    }
+    match instead()? {
+        Some(built) => Ok(built),
+        None if cancelled() => Err(crate::watch::cancelled_error("blend")),
+        None => Err(crate::failure::remember(e, code)),
     }
 }
 
@@ -2330,6 +2334,20 @@ mod tests {
         let own = || Err::<Option<u8>, _>(remember(KernelError::Failed("the carried round failed".into()), Some(fallback.clone())));
         let e = or_refused(refused(), own).unwrap_err();
         assert_eq!((code_for(&e), e), (Some(fallback.clone()), KernelError::Failed("the carried round failed".into())));
+        clear();
+    }
+
+    /// #36808: a chamfer refused for the pin or hole it would remove stays refused, with its own
+    /// code and words: no other way to build it is tried, since none is checked for the pin.
+    #[test]
+    fn a_chamfer_refused_for_a_pin_is_not_tried_another_way() {
+        use crate::failure::{clear, code_for, error_code, remember};
+        use solidcore_ops::{ErrorClass, FailureCode};
+        clear();
+        let lost = error_code(FailureCode { call: "blend", kind: FailureCode::OPS, operation: "ChamferFeatureLost", class: ErrorClass::Refusal });
+        let refused = remember(KernelError::Failed("the chamfer would remove the boss".into()), Some(lost.clone()));
+        let e = or_refused(refused, || -> Result<Option<u8>> { panic!("tried another way") }).unwrap_err();
+        assert_eq!((code_for(&e), e), (Some(lost), KernelError::Failed("the chamfer would remove the boss".into())));
         clear();
     }
 
