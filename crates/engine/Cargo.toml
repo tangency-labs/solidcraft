@@ -116,6 +116,9 @@ resvg = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+# Unpacks the embedded licences and render library texts (src/packed_text.rs), and the symbol
+# index of a crash report; sheet PDF tests read the pages' content with it.
+flate2 = { workspace = true }
 toml_edit = { workspace = true }
 # the generator package file (generator.toml) and its scripts
 toml = { workspace = true }
@@ -126,6 +129,10 @@ serde_path_to_error = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }
 web-time = { workspace = true }
+
+[build-dependencies]
+# Packs those texts (package_inputs.rs), as ui-egui's build script packs the message catalogs.
+flate2 = { workspace = true }
 
 [dev-dependencies]
 solidcraft-weld-curved = { workspace = true }
@@ -149,8 +156,6 @@ solidcraft-sketch = { workspace = true, features = ["solver-profiling", "test-fo
 solidcraft-feature-sheet-metal = { workspace = true }
 # Render-job tests that check exact native RAM-ledger totals own their ledger.
 solidcraft-render = { workspace = true, features = ["test-support"] }
-# Sheet PDF tests inflate the pages' content to read them back.
-flate2 = { workspace = true }
 # The URDF tests read the written file back with a general XML reader.
 quick-xml = { workspace = true }
 # Writes a KiCad `.stpZ` (a zipped STEP) for the board-import tests.
@@ -175,7 +180,6 @@ craft-plugin-wasm = { workspace = true, optional = true }
 # (src/crash_symbols.rs, docs/crash-reports.md): capture the frames' addresses, read the index, and
 # demangle the names it holds.
 backtrace = { workspace = true }
-flate2 = { workspace = true }
 rustc-demangle = { workspace = true }
 # Shared GitHub fetches for plugin installation and desktop updates. `win-system-proxy` lets the
 # Windows build use the HKCU proxy settings without changing the environment-first behaviour.
