@@ -3325,15 +3325,16 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     }
 
     /// Not upstream (#37299). How far apart an edge's two crossings of a face it grazes are,
-    /// where the vertex definition `vd` is one point of the graze and `pc1`, `pc2` another. Along
-    /// a graze the sine between the edge and the face changes in proportion to the distance,
-    /// through 0 halfway between the two crossings. So with the sines at the two points, `dist`
-    /// apart on the edge, that halfway point lies `dist * new / (new - there)` from the new one,
-    /// and the crossings are twice that apart: `dist` where `vd` is the other crossing (opposite
-    /// sines), `2 * dist` where it is the halfway point (sine 0). Both points are the edge's own
-    /// at the parameters the sines are taken at: a definition's position can be the middle of the
-    /// graze while its parameters are those of one crossing. `None` where the points are not on
-    /// one edge and one face, the sines do not have opposite signs, or one cannot be computed.
+    /// where the vertex definition `vd` is one point of the graze and `pc1`, `pc2` another, and
+    /// one of the two is a crossing. Along a graze the sine between the edge and the face changes
+    /// in proportion to the distance, through 0 halfway between the two crossings. So of two
+    /// points `dist` apart on the edge, the one with the larger sine is the crossing, that
+    /// halfway point lies `dist * larger / (larger + smaller)` from it, and the crossings are
+    /// twice that apart: `dist` where the other point is the other crossing (equal sines),
+    /// `2 * dist` where it is the halfway point (sine 0, of either sign by rounding). Both points
+    /// are the edge's own at the parameters the sines are taken at. `None` where the points are
+    /// not on one edge and one face, the sines do not have opposite signs, or one cannot be
+    /// computed.
     ///
     /// # Errors
     ///
@@ -3386,9 +3387,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             });
             let sine = match found {
                 Ok(Some(sine)) => sine,
-                Ok(None) => return Ok(None),
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                Err(_) => return Ok(None),
+                Ok(None) | Err(_) => return Ok(None),
             };
             match curve.evaluate_point(k, t) {
                 Ok(point) => Ok(Some((point, sine))),
@@ -3408,8 +3408,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         if here * old >= 0.0 {
             return Ok(None);
         }
-        let apart = 2.0 * dist * (here / (here - old));
-        Ok(Some(apart.max(dist)))
+        let (here, old) = (here.abs(), old.abs());
+        Ok(Some(2.0 * dist * (here.max(old) / (here + old))))
     }
 }
 
