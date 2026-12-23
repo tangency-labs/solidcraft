@@ -1921,7 +1921,7 @@ fn box_levels(all: Vec<Box2>) -> Vec<Vec<Box2>> {
     let around = |(a0, a1): (f64, f64), (b0, b1): (f64, f64)| (a0.min(b0), a1.max(b1));
     let mut levels = vec![all];
     while let Some(last) = levels.last().filter(|l| l.len() > 1) {
-        let mut next = Vec::with_capacity(last.len().div_ceil(2));
+        let mut next = Vec::new();
         let mut boxes = last.iter();
         while let Some(&a) = boxes.next() {
             next.push(
