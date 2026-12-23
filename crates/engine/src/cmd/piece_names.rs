@@ -105,7 +105,7 @@ pub(crate) fn settle(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String>
 fn kept_in_one(s: &Session, body: &str, by: &[u64]) -> String {
     let by: Vec<&str> = by.iter().filter_map(|id| s.doc.feature(*id)).map(|f| f.name.as_str()).collect();
     format!(
-        "{body} stays one body, as it was saved, although some of its pieces only touch. To make them separate bodies, right-click {} in the timeline and choose Separate Touching Pieces",
+        "{body} stays one body, as it was saved, although some of its pieces only touch (kept so by {})",
         listed(&by)
     )
 }

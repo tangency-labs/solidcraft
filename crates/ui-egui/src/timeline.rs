@@ -942,7 +942,6 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
         v.extend(convert_blend_items(&feature.kind, id));
         v.extend(transfer_items(&feature.kind, id));
         v.extend(kept_items(doc, id));
-        v.extend(touching_items(feature));
     }
     v.extend([
         Item::sep(),
@@ -1356,18 +1355,6 @@ pub(crate) fn kept_items(doc: &Document, id: u64) -> Vec<Item> {
         .filter(|k| k.remove.is_some() && (k.base == id || k.remove == Some(id)))
         .map(|k| Item::action("timeline.use_rebuilt", tr!("cmd.timeline.use_rebuilt"), "compute").with(json!({ "bodies": [shown_name(&kept, k)] })))
         .collect()
-}
-
-/// Separate Touching Pieces, in the menus of a join that keeps pieces that only touch in one body: a
-/// design an older version saved so stays so until this is chosen (#37253).
-pub(crate) fn touching_items(feature: &solidcraft_engine::doc::Feature) -> Vec<Item> {
-    if feature.touching != solidcraft_engine::doc::Touching::OneBody || !solidcraft_engine::doc::records_kept_piece(feature) {
-        return Vec::new();
-    }
-    vec![
-        Item::action("timeline.edit", tr!("timeline.separate_touching"), "split")
-            .with(json!({ "feature": feature.id, "set": { "touching": "separate" } })),
-    ]
 }
 
 /// SMLib's check of an import's parts runs on after the design shows (#17697). When it ends,

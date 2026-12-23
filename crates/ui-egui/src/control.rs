@@ -3394,35 +3394,6 @@ pub(crate) mod tests {
         assert!(!h.app.offers_rebuilt());
     }
 
-    /// A wheel 0.69.0 saved with hub and rim as one body opens as one (#37253). The menu of each join
-    /// that keeps it so offers to set its pieces apart; Undo makes them one again.
-    #[test]
-    fn a_join_that_keeps_touching_pieces_in_one_offers_to_separate_them() {
-        let mut h = crate::scenario::Harness::new();
-        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/../engine/src/tests/fixtures/spoked-wheel-19-0.69.0.sc");
-        h.app.run("doc.open", json!({"path": fixture})).unwrap();
-        h.app.home.open = false;
-        h.app.session.settle_recheck(true);
-        h.frame();
-        // The spoke and its copies stay beside the wheel.
-        let bodies = |h: &crate::scenario::Harness| h.app.session.model.state().bodies.iter().filter(|b| b.name.starts_with("Wheel")).count();
-        assert_eq!(bodies(&h), 1);
-        let offers = |h: &crate::scenario::Harness| -> Vec<(u64, usize)> {
-            h.app.session.doc.features.iter().map(|f| (f.id, crate::timeline::touching_items(f).len())).filter(|(_, n)| *n > 0).collect()
-        };
-        let by = offers(&h);
-        assert!(!by.is_empty() && by.iter().all(|(_, n)| *n == 1), "{by:?}");
-        for (id, _) in &by {
-            h.app.run("timeline.edit", json!({"feature": id, "set": {"touching": "separate"}})).unwrap();
-        }
-        assert_eq!(bodies(&h), 2);
-        assert!(offers(&h).is_empty(), "nothing left to separate");
-        for _ in &by {
-            h.app.run("edit.undo", json!({})).unwrap();
-        }
-        assert_eq!((bodies(&h), offers(&h)), (1, by));
-    }
-
     /// The edit window of the feature that made a kept body sends the body's name back: OK leaves the
     /// one body shown, never the edited one beside it, and says that the edit does not show. A name
     /// typed there goes to the body shown.
