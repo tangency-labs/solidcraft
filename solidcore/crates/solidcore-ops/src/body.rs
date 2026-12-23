@@ -13,9 +13,7 @@ use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::certified::Verdict;
 use solidcore::geom::extent2d::Extent2d;
 use solidcore::geom::object::ObjectRef;
-use solidcore::mass::integrator::properties::{
-    brep_clearly_encloses_volume, brep_volume, no_unsure_region, PropertyAttributes,
-};
+use solidcore::mass::integrator::properties::{brep_volume, no_unsure_region, PropertyAttributes};
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore::primitive::api_primitives as primitives;
 use solidcore::query::api_queries::brep_is_closed_touching_solids;
@@ -990,19 +988,6 @@ impl Body {
                 key_of: &|_| ObjectKey(0),
             };
             brep_volume(k, b, relative_accuracy, &attrs)
-        })
-    }
-
-    /// Whether the body surely encloses a positive volume, decided at a fraction of
-    /// [`Body::volume`]'s work ([`brep_clearly_encloses_volume`]). `false` says nothing (a thin
-    /// shell, a body turned inside out, one with loose edges): [`Body::volume`] then decides.
-    ///
-    /// # Errors
-    /// Those of [`Body::volume`].
-    pub fn clearly_encloses_volume(&self) -> Result<bool> {
-        measure_body("brep_clearly_encloses_volume", self, |k, b| {
-            no_unsure_region(b)?;
-            brep_clearly_encloses_volume(k, b)
         })
     }
 }

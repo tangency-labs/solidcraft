@@ -248,14 +248,15 @@ fn inside_out(input: &Body, b: &Body) -> bool {
     }
 }
 
-/// Whether solidcore's cheap test ([`solidcore_ops::Body::clearly_encloses_volume`]) already shows
-/// that `b` encloses a positive volume. `false` for a body another kernel holds: that kernel
-/// measures it.
+/// Whether solidcore's cheap test ([`solidcraft_smlib::Brep::clearly_encloses_volume`]) already
+/// shows that `b` encloses a positive volume. It runs on the form [`crate::measure_mass`] measures
+/// and leaves on it what a measure leaves: the next feature is built from that form, so its result
+/// is the same after either. `false` for a body another kernel holds: that kernel measures it.
 pub(crate) fn clearly_encloses_volume(b: &Body) -> bool {
     if b.own().is_none() && b.held_body().is_some() {
         return false;
     }
-    b.ops_body().is_some_and(|form| form.0.clearly_encloses_volume().unwrap_or(false))
+    b.smlib().is_ok_and(|form| form.clearly_encloses_volume().unwrap_or(false))
 }
 
 pub use solidcraft_kernel_api::FilletOverflow;
