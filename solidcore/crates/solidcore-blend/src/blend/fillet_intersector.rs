@@ -3398,6 +3398,10 @@ where
         &mut self.intersector.base.base
     }
 
+    fn uses_base_evaluation(&self) -> bool {
+        false
+    }
+
     /// [`FilletIntersector::compute_point_values`].
     fn compute_point_values(
         &mut self,

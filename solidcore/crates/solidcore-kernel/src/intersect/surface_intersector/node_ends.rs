@@ -19,12 +19,15 @@
 //! curve's span is made the same way, and where its surface's parameters are singular at the
 //! end (moving the end's `u` or `v` to the station's leaves its point where it is), the end takes
 //! the station's `u` (or `v`): the branch's, not the inversion's, and the span leaves that
-//! parameter line along the other parameter alone (a pole's meridian: no u-rate at the pole). The new family is kept
-//! only where each of its spans' sampled points lies within the trace's tolerance of both surfaces
-//! (the 3D curve) or of the 3D curve (each UV image), and where the check passes all three
-//! curves; anywhere else, and wherever building or measuring the span fails (for any cause but
-//! cancellation), the curve stays as traced. The ends stay where they are: the edges'
-//! vertices do not move.
+//! the span leaves that parameter line along the other parameter alone (a pole's meridian: no
+//! u-rate at the pole). At a node the new family is kept only where each of its spans' sampled
+//! points lies within the trace's tolerance of both surfaces (the 3D curve) or of the 3D curve
+//! (each UV image); at a lone pole end (no other crossing curve meets it), the new span is kept
+//! only where an outward-rounded interval enclosure proves the 3D-to-surface gap is within
+//! `tol_3d` over the entire span on both surfaces (never on sampled points). In every case the
+//! check must pass all three curves; anywhere else, and wherever building or measuring the span
+//! fails (for any cause but cancellation), the curve stays as traced. The ends stay where they
+//! are: the edges' vertices do not move.
 //!
 //! An offset joins the pieces of a branch that runs through a node by their directions there.
 //! Where patches of a surface join at the node, a traced end can bend tens of degrees onto its
@@ -36,22 +39,674 @@
 //!
 //! Upstream: none.
 
+use crate::blend::fillet_section::interval::Ivl;
+use crate::blend::fillet_section::offset_box::offset_of_base;
+use crate::blend::fillet_section::series::{v_add, v_hull, v_scale, v_sub, V3};
+use crate::blend::fillet_section::station::{Nurbs, Partials};
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::Result;
 use crate::geom::assert_array::ObjectKey;
+use crate::geom::extent2d::Extent2d;
+use crate::geom::nurbs_enclosure::{
+    nurbs_partials_over_box_about, nurbs_partials_over_box_centred,
+};
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::{Kernel, NodeEnds};
+use crate::math::EFF_ZERO;
 use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
-use crate::surface::surface::p2::TsectCurveType;
+use crate::nurbs::curve_enclosure::{curve_derivs_over, NurbsCurve};
+use crate::offset::construction::sheets::PoleSide;
+use crate::query::curve_surface_gap::trim_same_parameter_gap_bound_within;
+use crate::surface::surface::exact_pieces::{exact_nurbs_surface, exact_nurbs_surface_data};
+use crate::surface::surface::p2::{SurfaceKind, TsectCurveType};
 use crate::surface::surface::Surface;
 
 /// The share of a traced curve's domain under which [`end_at_nodes`] reads a run of spans at an
 /// end as the marcher's crawl into a node (as the trace refit's floor, `TRACE_SPAN_SHARE`).
 const CRAWL_SHARE: f64 = 1e-3;
 
-/// The points along the new span at which [`end_at_nodes`] measures it.
+/// The points along the new span at which [`end_at_nodes`] measures a node span.
 const SAMPLES: usize = 16;
+
+/// Piece budget for the interval-subdivision proof of a lone pole end span
+/// ([`offset_span_gap_bound`]).
+const MAX_PROVED_PIECES: usize = 512;
+
+/// Maximum bisection depth along the branch approaching a collapsed pole in
+/// [`offset_span_gap_bound`].
+const MAX_PROVED_DEPTH: u32 = 52;
+
+#[inline]
+fn v_dot(a: V3<Ivl>, b: V3<Ivl>) -> Ivl {
+    (a.x * b.x + a.y * b.y) + a.z * b.z
+}
+
+#[inline]
+fn v_cross(a: V3<Ivl>, b: V3<Ivl>) -> V3<Ivl> {
+    V3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+#[inline]
+fn v_neg(a: V3<Ivl>) -> V3<Ivl> {
+    V3 {
+        x: Ivl::new(-a.x.hi, -a.x.lo),
+        y: Ivl::new(-a.y.hi, -a.y.lo),
+        z: Ivl::new(-a.z.hi, -a.z.lo),
+    }
+}
+
+/// A single collapsed boundary side of a NURBS net, its pole point, and whether every
+/// boundary control point obeys `p == w * point` in exact real arithmetic.
+#[derive(Clone, Copy)]
+struct CollapsedPole {
+    side: PoleSide,
+    point: [f64; 3],
+    exact_zero: bool,
+}
+
+/// Detects a single collapsed boundary side of `net` whose clamped boundary control points
+/// coincide at one point (within the same `gamma(32)` rounding bound as
+/// `offset::construction::sheets::detect_pole`), returning [`CollapsedPole`] where
+/// `exact_zero` is `true` when every homogeneous control point on that boundary
+/// obeys `p == w * pole` in exact real arithmetic (so the boundary tangent is identically zero).
+fn detect_net_pole(net: &Nurbs) -> Option<CollapsedPole> {
+    if net.nu < 2 || net.nv < 2 || net.p < 1 || net.q < 1 {
+        return None;
+    }
+    let gamma_32 = {
+        let g = 32.0 * 0.5 * f64::EPSILON;
+        g / (1.0 - g)
+    };
+    let clamped = |knots: &[f64], start: usize, end: usize| -> bool {
+        let Some(slice) = knots.get(start..=end) else {
+            return false;
+        };
+        let Some(&first) = slice.first() else {
+            return false;
+        };
+        first.is_finite() && slice.iter().all(|&x| x == first)
+    };
+    let cp = |i: usize, j: usize| -> Option<(Vec3, f64)> {
+        let base = 4 * (i * net.nv + j);
+        let x = *net.pw.get(base)?;
+        let y = *net.pw.get(base + 1)?;
+        let z = *net.pw.get(base + 2)?;
+        let w = *net.pw.get(base + 3)?;
+        if !(w.is_finite() && w > 0.0 && x.is_finite() && y.is_finite() && z.is_finite()) {
+            return None;
+        }
+        Some((Vec3::new(x, y, z), w))
+    };
+    let check_line = |coords: Vec<(Vec3, f64)>| -> Option<([f64; 3], bool)> {
+        let (p_ref, w_ref) = coords
+            .iter()
+            .copied()
+            .find(|&(_, w)| w == 1.0)
+            .or_else(|| coords.first().copied())?;
+        let pole = p_ref * (1.0 / w_ref);
+        if !(pole.x.is_finite() && pole.y.is_finite() && pole.z.is_finite()) {
+            return None;
+        }
+        let mut exact = true;
+        for &(p, w) in &coords {
+            for (pc, cc) in [(p.x, pole.x), (p.y, pole.y), (p.z, pole.z)] {
+                let size = pc.abs() + cc.abs() * w;
+                let off = (-cc).mul_add(w, pc).abs();
+                if off > gamma_32 * size + f64::MIN_POSITIVE {
+                    return None;
+                }
+                exact &= off == 0.0;
+            }
+        }
+        Some(([pole.x, pole.y, pole.z], exact))
+    };
+
+    let candidates = [
+        (
+            PoleSide::V1,
+            clamped(&net.v, net.nv, net.nv + net.q),
+            (0..net.nu)
+                .map(|i| cp(i, net.nv - 1))
+                .collect::<Option<Vec<_>>>(),
+        ),
+        (
+            PoleSide::V0,
+            clamped(&net.v, 0, net.q),
+            (0..net.nu).map(|i| cp(i, 0)).collect::<Option<Vec<_>>>(),
+        ),
+        (
+            PoleSide::U1,
+            clamped(&net.u, net.nu, net.nu + net.p),
+            (0..net.nv)
+                .map(|j| cp(net.nu - 1, j))
+                .collect::<Option<Vec<_>>>(),
+        ),
+        (
+            PoleSide::U0,
+            clamped(&net.u, 0, net.p),
+            (0..net.nv).map(|j| cp(0, j)).collect::<Option<Vec<_>>>(),
+        ),
+    ];
+    let mut found: Option<CollapsedPole> = None;
+    for (side, is_clamped, pts) in candidates {
+        if !is_clamped {
+            continue;
+        }
+        if let Some((point, exact_zero)) = pts.and_then(check_line) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(CollapsedPole {
+                side,
+                point,
+                exact_zero,
+            });
+        }
+    }
+    found
+}
+
+/// Extends `[ua, ub, va, vb]` to touch the collapsed pole boundary `side` of `dom`.
+fn extend_box_to_pole(side: PoleSide, dom: &Extent2d, [ua, ub, va, vb]: [f64; 4]) -> [f64; 4] {
+    match side {
+        PoleSide::V1 => [ua, ub, va, dom.v_max()],
+        PoleSide::V0 => [ua, ub, dom.v_min(), vb],
+        PoleSide::U1 => [ua, dom.u_max(), va, vb],
+        PoleSide::U0 => [dom.u_min(), ub, va, vb],
+    }
+}
+
+/// Partials of `net` over `[ua, ub, va, vb]`, shifted about `pole` when known (preventing
+/// rational cancellation near a pole far from the origin) or centred on each piece otherwise.
+fn partials_over_box_shifted(
+    net: &Nurbs,
+    [ua, ub, va, vb]: [f64; 4],
+    lk: usize,
+    continuity: usize,
+    about: Option<[f64; 3]>,
+) -> Result<Option<(Partials<Ivl>, [f64; 3])>> {
+    if let Some(a) = about {
+        let Some(p) = soft(nurbs_partials_over_box_about(
+            net, ua, ub, va, vb, lk, continuity, a,
+        ))?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((p, a)))
+    } else {
+        let Some(p) = soft(nurbs_partials_over_box_centred(
+            net, ua, ub, va, vb, lk, continuity,
+        ))?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((p, [0.0; 3])))
+    }
+}
+
+#[inline]
+fn add_shift(v: V3<Ivl>, shift: [f64; 3]) -> V3<Ivl> {
+    if shift == [0.0; 3] {
+        v
+    } else {
+        v_add(
+            v,
+            V3 {
+                x: Ivl::from(shift[0]),
+                y: Ivl::from(shift[1]),
+                z: Ivl::from(shift[2]),
+            },
+        )
+    }
+}
+
+/// Limit unit normal box from `B_uv` and the non-collapsed tangent on a collapsed boundary
+/// `side`, matching L'Hôpital's rule `lim (B_u x B_v) / |B_u x B_v|` as the parameter
+/// approaches the pole from inside the domain.
+fn offset_limit_normal(b2: &Partials<Ivl>, side: PoleSide) -> Option<V3<Ivl>> {
+    let raw = match side {
+        PoleSide::V1 => v_cross(v_neg(b2.at(1, 1)), b2.at(0, 1)),
+        PoleSide::V0 => v_cross(b2.at(1, 1), b2.at(0, 1)),
+        PoleSide::U1 => v_cross(b2.at(1, 0), v_neg(b2.at(1, 1))),
+        PoleSide::U0 => v_cross(b2.at(1, 0), b2.at(1, 1)),
+    };
+    let len = v_dot(raw, raw).sqrt();
+    if !(len.lo > 0.0 && len.hi.is_finite()) {
+        return None;
+    }
+    Some(v_scale(raw, Ivl::from(1.0) / len))
+}
+
+#[inline]
+fn v_width(a: V3<Ivl>) -> f64 {
+    (a.x.hi - a.x.lo) + (a.y.hi - a.y.lo) + (a.z.hi - a.z.lo)
+}
+
+/// Outward-rounded enclosure of an offset surface `Q(u, v) = B(u, v) + d * n(u, v)` over
+/// `[ua, ub] x [va, vb]` inside `dom`, handling both regular regions (`|B_u x B_v| >= EFF_ZERO`)
+/// and a collapsed pole boundary `pole`. For an exact collapsed pole (`exact_zero`), the
+/// FTC identity factors out the vanishing distance to the pole identically on every box so
+/// the normal enclosure stays tight all the way to the pole; where the direct cross product
+/// is also proved nonzero (`|B_u x B_v| >= EFF_ZERO`, e.g. at a single interior midpoint),
+/// the narrower of the two proved enclosures is kept. Returns `Ok(None)` when the box is
+/// too coarse and needs bisection (never guesses).
+fn enclose_offset_box(
+    net: &Nurbs,
+    d: f64,
+    pole: Option<CollapsedPole>,
+    dom: &Extent2d,
+    uv_box: [f64; 4],
+) -> Result<Option<V3<Ivl>>> {
+    let about = pole.map(|p| p.point);
+    if d == 0.0 {
+        let Some((b0, shift)) = partials_over_box_shifted(net, uv_box, 0, 0, about)? else {
+            return Ok(None);
+        };
+        return Ok(Some(add_shift(b0.at(0, 0), shift)));
+    }
+    let Some((b1, shift)) = partials_over_box_shifted(net, uv_box, 1, 0, about)? else {
+        return Ok(None);
+    };
+    let pos = add_shift(b1.at(0, 0), shift);
+    let bu = b1.at(1, 0);
+    let bv = b1.at(0, 1);
+    let c = v_cross(bu, bv);
+    let m_len = v_dot(c, c).sqrt();
+    let n_direct =
+        (m_len.lo > 0.0 && m_len.hi.is_finite()).then(|| v_scale(c, Ivl::from(1.0) / m_len));
+
+    let mut n_ftc: Option<V3<Ivl>> = None;
+    if let Some(CollapsedPole {
+        side,
+        exact_zero: true,
+        ..
+    }) = pole
+    {
+        let ext = extend_box_to_pole(side, dom, uv_box);
+        if let Some((b2_ext, _)) = partials_over_box_shifted(net, ext, 2, 1, about)? {
+            let d_int = b2_ext.at(1, 1);
+            let raw = match side {
+                PoleSide::V1 => v_cross(v_neg(d_int), bv),
+                PoleSide::V0 => v_cross(d_int, bv),
+                PoleSide::U1 => v_cross(bu, v_neg(d_int)),
+                PoleSide::U0 => v_cross(bu, d_int),
+            };
+            let len = v_dot(raw, raw).sqrt();
+            if len.lo > 0.0 && len.hi.is_finite() {
+                n_ftc = Some(v_scale(raw, Ivl::from(1.0) / len));
+            }
+        }
+    }
+
+    if m_len.lo >= EFF_ZERO {
+        if let Some(nd) = n_direct {
+            let best = match n_ftc {
+                Some(nf) if v_width(nf) < v_width(nd) => nf,
+                _ => nd,
+            };
+            return Ok(Some(v_add(pos, v_scale(best, Ivl::from(d)))));
+        }
+    }
+    if let Some(nf) = n_ftc {
+        return Ok(Some(v_add(pos, v_scale(nf, Ivl::from(d)))));
+    }
+    if let Some(CollapsedPole { side, .. }) = pole {
+        if let Some((b2, _)) = partials_over_box_shifted(net, uv_box, 2, 1, about)? {
+            if let Some(nl) = offset_limit_normal(&b2, side) {
+                let collapsed_deriv = match side {
+                    PoleSide::V1 | PoleSide::V0 => bu,
+                    PoleSide::U1 | PoleSide::U0 => bv,
+                };
+                let collapsed_len = v_dot(collapsed_deriv, collapsed_deriv).sqrt();
+                if m_len.hi < EFF_ZERO && collapsed_len.hi < EFF_ZERO {
+                    return Ok(Some(v_add(pos, v_scale(nl, Ivl::from(d)))));
+                }
+                if let Some(nd) = n_direct {
+                    return Ok(Some(v_add(pos, v_scale(v_hull(nd, nl), Ivl::from(d)))));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Outward-rounded enclosure of the first partials `(Q_u, Q_v)` of `Q(u, v) = B(u, v) + d n`
+/// over `uv_box` where `Q` is proved `C^1`. For an exact collapsed pole (`exact_zero`),
+/// differentiates the FTC-divided normal `N = (-D) x B_v` (with `D = int_0^1 B_uv dtheta`,
+/// `D_v in 0.5 * B_uvv`, `D_u in B_uuv`, and symmetrically for V0/U1/U0), keeping `Q_u` and
+/// `Q_v` strictly `O(1)` right up to the pole with zero `1/(v_1 - v)` blowup.
+fn enclose_offset_first_partials(
+    net: &Nurbs,
+    d: f64,
+    pole: Option<CollapsedPole>,
+    dom: &Extent2d,
+    uv_box: [f64; 4],
+) -> Result<Option<(V3<Ivl>, V3<Ivl>)>> {
+    let about = pole.map(|p| p.point);
+    if d == 0.0 {
+        let Some((b1, _)) = partials_over_box_shifted(net, uv_box, 1, 1, about)? else {
+            return Ok(None);
+        };
+        return Ok(Some((b1.at(1, 0), b1.at(0, 1))));
+    }
+    let Some((b2, _)) = partials_over_box_shifted(net, uv_box, 2, 2, about)? else {
+        return Ok(None);
+    };
+    if let Some(CollapsedPole {
+        side,
+        exact_zero: true,
+        ..
+    }) = pole
+    {
+        let ext = extend_box_to_pole(side, dom, uv_box);
+        if let Some((b3_ext, _)) = partials_over_box_shifted(net, ext, 3, 2, about)? {
+            let half = Ivl::from(0.5);
+            let d0 = b3_ext.at(1, 1);
+            let (bu, bv) = (b2.at(1, 0), b2.at(0, 1));
+            let (b20, b11, b02) = (b2.at(2, 0), b2.at(1, 1), b2.at(0, 2));
+            let (n_raw, nu_raw, nv_raw) = match side {
+                PoleSide::V1 => {
+                    let du = b3_ext.at(2, 1);
+                    let dv = v_scale(b3_ext.at(1, 2), half);
+                    let neg_d = v_neg(d0);
+                    (
+                        v_cross(neg_d, bv),
+                        v_add(v_cross(v_neg(du), bv), v_cross(neg_d, b11)),
+                        v_add(v_cross(v_neg(dv), bv), v_cross(neg_d, b02)),
+                    )
+                }
+                PoleSide::V0 => {
+                    let du = b3_ext.at(2, 1);
+                    let dv = v_scale(b3_ext.at(1, 2), half);
+                    (
+                        v_cross(d0, bv),
+                        v_add(v_cross(du, bv), v_cross(d0, b11)),
+                        v_add(v_cross(dv, bv), v_cross(d0, b02)),
+                    )
+                }
+                PoleSide::U1 => {
+                    let du = v_scale(b3_ext.at(2, 1), half);
+                    let dv = b3_ext.at(1, 2);
+                    let neg_d = v_neg(d0);
+                    (
+                        v_cross(bu, neg_d),
+                        v_add(v_cross(b20, neg_d), v_cross(bu, v_neg(du))),
+                        v_add(v_cross(b11, neg_d), v_cross(bu, v_neg(dv))),
+                    )
+                }
+                PoleSide::U0 => {
+                    let du = v_scale(b3_ext.at(2, 1), half);
+                    let dv = b3_ext.at(1, 2);
+                    (
+                        v_cross(bu, d0),
+                        v_add(v_cross(b20, d0), v_cross(bu, du)),
+                        v_add(v_cross(b11, d0), v_cross(bu, dv)),
+                    )
+                }
+            };
+            let m_len = v_dot(n_raw, n_raw).sqrt();
+            if m_len.lo > 0.0 && m_len.hi.is_finite() {
+                let inv_len = Ivl::from(1.0) / m_len;
+                let n = v_scale(n_raw, inv_len);
+                let mu = v_dot(n, nu_raw);
+                let mv = v_dot(n, nv_raw);
+                let nu = v_scale(v_sub(nu_raw, v_scale(n, mu)), inv_len);
+                let nv = v_scale(v_sub(nv_raw, v_scale(n, mv)), inv_len);
+                let d_ivl = Ivl::from(d);
+                return Ok(Some((
+                    v_add(bu, v_scale(nu, d_ivl)),
+                    v_add(bv, v_scale(nv, d_ivl)),
+                )));
+            }
+        }
+    }
+    let c = v_cross(b2.at(1, 0), b2.at(0, 1));
+    let m_len = v_dot(c, c).sqrt();
+    if !(m_len.lo >= EFF_ZERO && m_len.hi.is_finite()) {
+        return Ok(None);
+    }
+    let q1 = offset_of_base(&b2, Ivl::from(d), 1);
+    Ok(Some((q1.at(1, 0), q1.at(0, 1))))
+}
+
+/// Outward-rounded interval proof of `sup_{t in [lo, hi]} |c3(t) - srf(uv(t))| <= tol_3d` for
+/// an [`OffsetSurface`] whose base (and optional extension) has an exact NURBS net, including
+/// spans reaching a collapsed pole where [`trim_same_parameter_gap_bound_within`] cannot divide
+/// by `|B_u x B_v|` or declines an extensible offset. Returns `Ok(Some(bound))` only when
+/// every subinterval of `[lo, hi]` is proved within `tol_3d`.
+fn offset_span_gap_bound(
+    k: &Kernel,
+    srf: &Surface,
+    c3: &Curve,
+    uv: &Curve,
+    [lo, hi]: [f64; 2],
+    tol_3d: f64,
+    uv_span_hull: [f64; 4],
+) -> Result<Option<f64>> {
+    let SurfaceKind::OffsetSurface(off) = srf.kind() else {
+        return Ok(None);
+    };
+    let base = off.base_surface();
+    if matches!(base.kind(), SurfaceKind::OffsetSurface(_)) {
+        return Ok(None);
+    }
+    let d = off.offset_distance();
+    if !d.is_finite() {
+        return Ok(None);
+    }
+    let Some(base_bs) = exact_nurbs_surface(k, base)? else {
+        return Ok(None);
+    };
+    let Some(base_net) = soft(exact_nurbs_surface_data(&base_bs))? else {
+        return Ok(None);
+    };
+    let base_dom = base.natural_uv_domain_with_nurb(k)?;
+    let base_pole = detect_net_pole(&base_net);
+
+    let ext_data = off.with_extended_base_surface(|ext| -> Result<Option<(Nurbs, Extent2d)>> {
+        let Some(es) = ext else {
+            return Ok(None);
+        };
+        let Some(ebs) = exact_nurbs_surface(k, es)? else {
+            return Ok(None);
+        };
+        let Some(enet) = soft(exact_nurbs_surface_data(&ebs))? else {
+            return Ok(None);
+        };
+        let edom = es.natural_uv_domain_with_nurb(k)?;
+        Ok(Some((enet, edom)))
+    })?;
+
+    let (CurveKind::BSpline(c3_bs), CurveKind::BSpline(uv_bs)) = (c3.kind(), uv.kind()) else {
+        return Ok(None);
+    };
+    let (Some(c3_nc), Some(uv_nc)) = (soft(NurbsCurve::of(c3_bs))?, soft(NurbsCurve::of(uv_bs))?)
+    else {
+        return Ok(None);
+    };
+
+    let [hull_u0, hull_u1, hull_v0, hull_v1] = uv_span_hull;
+    let clamp_uv = |w_box: V3<Ivl>| -> Option<[f64; 4]> {
+        // Intersect the outward-rounded curve enclosure with the exact non-rational Bezier
+        // control-polygon convex hull of this span so endpoint rounding does not push a
+        // boundary coordinate 1 ULP past the surface's knot domain.
+        let ua = w_box.x.lo.max(hull_u0);
+        let ub = w_box.x.hi.min(hull_u1);
+        let va = w_box.y.lo.max(hull_v0);
+        let vb = w_box.y.hi.min(hull_v1);
+        (ua.is_finite()
+            && ub.is_finite()
+            && va.is_finite()
+            && vb.is_finite()
+            && ua <= ub
+            && va <= vb)
+            .then_some([ua, ub, va, vb])
+    };
+    let select_net =
+        |[ua, ub, va, vb]: [f64; 4]| -> Option<(&Nurbs, &Extent2d, Option<CollapsedPole>)> {
+            let in_base = ua >= base_dom.u_min()
+                && ub <= base_dom.u_max()
+                && va >= base_dom.v_min()
+                && vb <= base_dom.v_max();
+            if in_base {
+                return Some((&base_net, &base_dom, base_pole));
+            }
+            if let Some((ref enet, ref edom)) = ext_data {
+                let outside_base = ub < base_dom.u_min()
+                    || ua > base_dom.u_max()
+                    || vb < base_dom.v_min()
+                    || va > base_dom.v_max();
+                let in_ext = ua >= edom.u_min()
+                    && ub <= edom.u_max()
+                    && va >= edom.v_min()
+                    && vb <= edom.v_max();
+                if outside_base && in_ext {
+                    return Some((enet, edom, None));
+                }
+            }
+            None
+        };
+
+    let mut stack = vec![(lo, hi, 0_u32)];
+    let mut pieces = 1_usize;
+    let mut proved_max = 0.0_f64;
+
+    while let Some((ta, tb, depth)) = stack.pop() {
+        k.check_cancelled("intersect::node_ends")?;
+        let Some(c_d) = soft(curve_derivs_over(&c3_nc, Ivl::new(ta, tb), 1, None))? else {
+            return Ok(None);
+        };
+        let Some(w_d) = soft(curve_derivs_over(&uv_nc, Ivl::new(ta, tb), 1, None))? else {
+            return Ok(None);
+        };
+        let (Some(&c_box), Some(&c_vel), Some(&w_box), Some(&w_vel)) =
+            (c_d.first(), c_d.get(1), w_d.first(), w_d.get(1))
+        else {
+            return Ok(None);
+        };
+        let Some(uv_box) = clamp_uv(w_box) else {
+            return Ok(None);
+        };
+        let tm = 0.5 * (ta + tb);
+
+        if let Some((net, dom, pole)) = select_net(uv_box) {
+            // 1. Zero-order box check: closes small pieces (including at a collapsed pole).
+            if let Some(q_box) = enclose_offset_box(net, d, pole, dom, uv_box)? {
+                let diff = v_sub(c_box, q_box);
+                let dist = v_dot(diff, diff).sqrt();
+                if dist.lo > tol_3d {
+                    return Ok(None);
+                }
+                if dist.hi.is_finite() && dist.hi <= tol_3d {
+                    proved_max = proved_max.max(dist.hi);
+                    continue;
+                }
+            }
+            // 2. First-order mean-value form g(t) in g(tm) + (t - tm) * g'([ta, tb]):
+            //    converges quadratically on every smooth piece away from the pole and
+            //    proves early rejection whenever |g(tm)|.lo > tol_3d.
+            if let (Some(cm_d), Some(wm_d)) = (
+                soft(curve_derivs_over(&c3_nc, Ivl::from(tm), 0, None))?,
+                soft(curve_derivs_over(&uv_nc, Ivl::from(tm), 0, None))?,
+            ) {
+                if let (Some(&c_mid), Some(&w_mid)) = (cm_d.first(), wm_d.first()) {
+                    if let Some(m_uv) = clamp_uv(w_mid) {
+                        if let Some(q_mid) = enclose_offset_box(net, d, pole, dom, m_uv)? {
+                            let g_mid = v_sub(c_mid, q_mid);
+                            let mid_dist = v_dot(g_mid, g_mid).sqrt();
+                            if mid_dist.lo > tol_3d {
+                                return Ok(None);
+                            }
+                            if let Some((qu, qv)) =
+                                enclose_offset_first_partials(net, d, pole, dom, uv_box)?
+                            {
+                                let q_vel = v_add(v_scale(qu, w_vel.x), v_scale(qv, w_vel.y));
+                                let g_vel = v_sub(c_vel, q_vel);
+                                let dt = Ivl::new(ta, tb) - Ivl::from(tm);
+                                let diff_mv = v_add(g_mid, v_scale(g_vel, dt));
+                                let dist_mv = v_dot(diff_mv, diff_mv).sqrt();
+                                if dist_mv.hi.is_finite() && dist_mv.hi <= tol_3d {
+                                    proved_max = proved_max.max(dist_mv.hi);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if depth >= MAX_PROVED_DEPTH || pieces >= MAX_PROVED_PIECES || !(ta < tm && tm < tb) {
+            return Ok(None);
+        }
+        pieces += 1;
+        stack.push((tm, tb, depth + 1));
+        stack.push((ta, tm, depth + 1));
+    }
+
+    Ok(Some(proved_max))
+}
+
+/// Proved upper bound on `sup_{t in [lo, hi]} |c3(t) - srf(uv(t))|` within `tol_3d` for a
+/// lone pole replacement span (`at_pole && !at_node`): tries the kernel's certified
+/// [`trim_same_parameter_gap_bound_within`] first, and falls back to [`offset_span_gap_bound`]
+/// for offset surfaces (including extensible offsets and collapsed poles). Never falls back
+/// to sampled points.
+fn proved_span_gap_bound(
+    k: &Kernel,
+    srf: &Surface,
+    c3: &Curve,
+    uv: &Curve,
+    [lo, hi]: [f64; 2],
+    tol_3d: f64,
+    uv_span_hull: [f64; 4],
+) -> Result<Option<f64>> {
+    if let Some(bound) = soft(trim_same_parameter_gap_bound_within(
+        k,
+        srf,
+        c3,
+        uv,
+        [lo, hi],
+        tol_3d * 0.01,
+        [tol_3d, tol_3d],
+        Some(256),
+    ))?
+    .flatten()
+    {
+        if bound.is_finite() && bound <= tol_3d {
+            return Ok(Some(bound));
+        }
+    }
+    offset_span_gap_bound(k, srf, c3, uv, [lo, hi], tol_3d, uv_span_hull)
+}
+
+/// Exact `[u_min, u_max, v_min, v_max]` convex hull of the new cubic Bezier span's 4 control
+/// points in `q` (at index `0..4` for `start`, or the last 4 points for `!start`).
+fn new_span_uv_hull(q: &Pieces, start: bool) -> Option<[f64; 4]> {
+    let slice = if start {
+        q.points.get(..4)?
+    } else {
+        let len = q.points.len();
+        q.points.get(len.checked_sub(4)?..)?
+    };
+    let first = *slice.first()?;
+    let mut u0 = first.x;
+    let mut u1 = first.x;
+    let mut v0 = first.y;
+    let mut v1 = first.y;
+    for p in slice.iter().skip(1) {
+        u0 = u0.min(p.x);
+        u1 = u1.max(p.x);
+        v0 = v0.min(p.y);
+        v1 = v1.max(p.y);
+    }
+    Some([u0, u1, v0, v1])
+}
 
 /// The sine of the angle within which two ends at a node run straight on into each other
 /// ([`runs_on`]): half a degree, the angle an offset's join of two pieces through a tangent
@@ -438,26 +1093,43 @@ fn new_end(
     }
     let u1n = curve_of(2, &n1.knots, &n1.points)?;
     let u2n = curve_of(2, &n2.knots, &n2.points)?;
-    // the new span measured: its 3D points on both surfaces' images of its UV points
     let (lo, hi) = match (n3.knots.first(), n3.knots.last()) {
         (Some(&a), _) if start => (a, t0),
         (_, Some(&b)) if !start => (t0, b),
         _ => return Ok(None),
     };
-    let mut worst = 0.0_f64;
-    for s in 0..=SAMPLES {
-        let t = lo + (hi - lo) * (s as f64) / (SAMPLES as f64);
-        let p = c3n.evaluate_point(k, t)?;
-        let a = u1n.evaluate_point(k, t)?;
-        let b = u2n.evaluate_point(k, t)?;
-        let (Some(sa), Some(sb)) = (
-            soft(srf1.evaluate_point(k, Point2::new(a.x, a.y)))?,
-            soft(srf2.evaluate_point(k, Point2::new(b.x, b.y)))?,
+    let worst = if at_node {
+        // the new span measured: its 3D points on both surfaces' images of its UV points
+        let mut worst = 0.0_f64;
+        for s in 0..=SAMPLES {
+            let t = lo + (hi - lo) * (s as f64) / (SAMPLES as f64);
+            let p = c3n.evaluate_point(k, t)?;
+            let a = u1n.evaluate_point(k, t)?;
+            let b = u2n.evaluate_point(k, t)?;
+            let (Some(sa), Some(sb)) = (
+                soft(srf1.evaluate_point(k, Point2::new(a.x, a.y)))?,
+                soft(srf2.evaluate_point(k, Point2::new(b.x, b.y)))?,
+            ) else {
+                return Ok(None);
+            };
+            worst = worst.max(p.distance(sa)).max(p.distance(sb));
+        }
+        worst
+    } else {
+        // lone pole end (#36079): require a proved interval bound over the entire span on
+        // both surfaces, never admitting a replacement on sampled points
+        let (Some(h1), Some(h2)) = (new_span_uv_hull(&n1, start), new_span_uv_hull(&n2, start))
+        else {
+            return Ok(None);
+        };
+        let (Some(b1), Some(b2)) = (
+            proved_span_gap_bound(k, srf1, &c3n, &u1n, [lo, hi], tol_3d, h1)?,
+            proved_span_gap_bound(k, srf2, &c3n, &u2n, [lo, hi], tol_3d, h2)?,
         ) else {
             return Ok(None);
         };
-        worst = worst.max(p.distance(sa)).max(p.distance(sb));
-    }
+        b1.max(b2)
+    };
     if worst.is_nan() || worst > tol_3d {
         return Ok(None);
     }
@@ -637,5 +1309,109 @@ mod tests {
         let keeps = |curve, degrees| keeps_pairs(&end(curve, 0.0, degrees), &loose, tol);
         assert!(keeps(0, -0.04) && keeps(1, 180.44));
         assert!(!keeps(0, -0.1) && !keeps(1, 180.5));
+    }
+
+    /// Issue #36079 review: lone pole spans are accepted only with a proved interval bound
+    /// over the whole span, never on sampled points: a meridian lying on an extensible
+    /// collapsed-pole offset surface is proved within `tol_3d`, while a cubic span whose
+    /// endpoints agree with the surface but whose interior bulges past `tol_3d` is rejected.
+    #[test]
+    fn lone_pole_span_requires_proved_interval_bound_on_offset_surface() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::surface::offset_surface::OffsetSurface;
+
+        let k = Kernel::default();
+        // Parabolic cap of revolution-like patch on [0, 1] x [0, 1] with exact collapsed pole
+        // at v = 1: B(u, v) = ((1 - v) * cos(u), (1 - v) * sin(u), 1 - (1 - v)^2) approximated
+        // as a quadratic x quadratic non-rational B-spline with collapsed v = 1 row (0, 0, 1).
+        let rows: Vec<Vec<CPoint>> = [
+            [(1.0, 0.0, 0.0), (1.0, 0.0, 1.0), (0.0, 0.0, 1.0)],
+            [(1.0, 1.0, 0.0), (1.0, 1.0, 1.0), (0.0, 0.0, 1.0)],
+            [(0.0, 1.0, 0.0), (0.0, 1.0, 1.0), (0.0, 0.0, 1.0)],
+        ]
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(|(x, y, z)| CPoint::new(x, y, z, NOW))
+                .collect()
+        })
+        .collect();
+        let base = Surface::from(
+            BSplineSurface::from_data(
+                2,
+                2,
+                2,
+                2,
+                5,
+                5,
+                &rows,
+                &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap(),
+        );
+        let mut off = OffsetSurface::new(
+            &k,
+            -0.2,
+            base,
+            true,
+            crate::surface::offset_surface::SS_UNKNOWN,
+        )
+        .unwrap();
+        off.set_allow_extension(true);
+        let srf = Surface::from(off);
+
+        // Build a short meridian span near the pole v in [0.99, 1.0] at u = 0.0 (where the
+        // offset meridian is smooth and lies within 1e-5 of its cubic Hermite span).
+        let u0 = 0.0_f64;
+        let v_lo = 0.99_f64;
+        let v_hi = 1.0_f64;
+        let p0 = srf.evaluate_point(&k, Point2::new(u0, v_lo)).unwrap();
+        let p1 = srf.evaluate_point(&k, Point2::new(u0, v_hi)).unwrap();
+        let h = 1e-6;
+        let d0 = (srf.evaluate_point(&k, Point2::new(u0, v_lo + h)).unwrap() - p0) * (1.0 / h);
+        let d1 = (p1 - srf.evaluate_point(&k, Point2::new(u0, v_hi - h)).unwrap()) * (1.0 / h);
+        let dv = v_hi - v_lo;
+        let good_c3 = curve_of(
+            3,
+            &[0.0, 1.0],
+            &[p0, p0 + d0 * (dv / 3.0), p1 - d1 * (dv / 3.0), p1],
+        )
+        .unwrap();
+        let uv_pts = [
+            Point3::new(u0, v_lo, 0.0),
+            Point3::new(u0, v_lo + dv / 3.0, 0.0),
+            Point3::new(u0, v_lo + 2.0 * dv / 3.0, 0.0),
+            Point3::new(u0, v_hi, 0.0),
+        ];
+        let uv = curve_of(2, &[0.0, 1.0], &uv_pts).unwrap();
+        let hull = [u0, u0, v_lo, v_hi];
+        let tol = 1e-4;
+        let proved = proved_span_gap_bound(&k, &srf, &good_c3, &uv, [0.0, 1.0], tol, hull)
+            .unwrap()
+            .expect("meridian on extensible collapsed-pole offset must be proved");
+        assert!(proved <= tol, "proved bound {proved} exceeded {tol}");
+
+        // Perturb the interior Bezier control points by 1e-3 in z so endpoints still match
+        // exactly while the midpoint bulges 7.5e-4 > tol: must be rejected.
+        let bulge = Vec3::new(0.0, 0.0, 1e-3);
+        let bad_c3 = curve_of(
+            3,
+            &[0.0, 1.0],
+            &[
+                p0,
+                p0 + d0 * (dv / 3.0) + bulge,
+                p1 - d1 * (dv / 3.0) + bulge,
+                p1,
+            ],
+        )
+        .unwrap();
+        assert!(
+            proved_span_gap_bound(&k, &srf, &bad_c3, &uv, [0.0, 1.0], tol, hull)
+                .unwrap()
+                .is_none(),
+            "bulging lone pole span must be rejected by proved bound"
+        );
     }
 }

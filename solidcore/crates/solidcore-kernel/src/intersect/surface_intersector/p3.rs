@@ -2664,8 +2664,10 @@ impl SurfaceIntersector<'_> {
     /// touched: only a stalled trace turns a corner.
     ///
     /// The point is evaluated and the span tested by this intersector's own methods, not
-    /// through `IntersectorVirtuals`: a trace that overrides them (the fillet trace) runs on
-    /// offset surfaces, which [`KnotLines::of_trace`] gives no lines, so it never gets here.
+    /// through `IntersectorVirtuals`: `turn_corner_at_stall` and `turn_corner_at_crossing`
+    /// skip derived intersectors whose `IntersectorVirtuals::uses_base_evaluation` is
+    /// `false` (such as `FilletDispatch`), even though `KnotLines::of_trace` now reports
+    /// `C0` lines on offset surfaces.
     ///
     /// # Errors
     ///

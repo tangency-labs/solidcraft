@@ -314,6 +314,13 @@ pub trait IntersectorVirtuals<'s> {
     /// The `SmSurfaceIntersector` base part, mutable.
     fn intersector_mut(&mut self) -> &mut SurfaceIntersector<'s>;
 
+    /// Whether this intersector evaluates points and tests spans with the base
+    /// [`SurfaceIntersector`] bodies (`true` for plain surface/surface intersection,
+    /// `false` for derived intersectors such as `FilletDispatch` that override them).
+    fn uses_base_evaluation(&self) -> bool {
+        true
+    }
+
     /// `ComputePointValues(aUVValues, rTsectPnt, pOptPreviousPnt, pOptStepSize)`.
     ///
     /// # Errors
@@ -1937,6 +1944,9 @@ fn turn_corner_at_stall<'s, V: IntersectorVirtuals<'s> + ?Sized>(
     k: &Kernel,
     tsp: TsectId,
 ) -> Result<bool> {
+    if !v.uses_base_evaluation() {
+        return Ok(false);
+    }
     let Some(corner) = v.intersector_mut().corner_at_stall(k, tsp)? else {
         return Ok(false);
     };
@@ -1954,6 +1964,9 @@ fn turn_corner_at_crossing<'s, V: IntersectorVirtuals<'s> + ?Sized>(
     k: &Kernel,
     at: TsectId,
 ) -> Result<bool> {
+    if !v.uses_base_evaluation() {
+        return Ok(false);
+    }
     let Some(corner) = v.intersector_mut().corner_at_crossing(k, at)? else {
         return Ok(false);
     };

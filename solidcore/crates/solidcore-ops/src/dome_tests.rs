@@ -507,7 +507,7 @@ fn issue_36079_shell_of_filleted_domed_block_and_hexagon_is_valid() {
     let r = 7.3205 / (PI / 6.0).cos();
     let hex_pts: Vec<[f64; 2]> = (0..6)
         .map(|i| {
-            let a = (i as f64) * PI / 3.0;
+            let a = f64::from(i) * PI / 3.0;
             [r * a.cos(), r * a.sin()]
         })
         .collect();

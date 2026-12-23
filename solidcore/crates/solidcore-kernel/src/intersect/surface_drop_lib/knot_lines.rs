@@ -309,7 +309,7 @@ impl KnotLines {
         if let Some(ext) = ext_lines {
             lines.merge(ext);
         }
-        let (allow_ext, periodic, singularities) = offset.extension_boundary_info();
+        let (allow_ext, periodic, singularities) = offset.extension_boundary_info(k)?;
         if allow_ext || has_ext {
             let base_dom = match k {
                 Some(kernel) => ignored(base.natural_uv_domain_with_nurb(kernel))?,
@@ -910,12 +910,43 @@ mod tests {
         assert!(U_LINE.jumps_at(&k, &surface, at).unwrap());
         assert!(V_LINE.jumps_at(&k, &surface, at).unwrap());
 
-        // On `v = 0.0`, `Side::Right` steps into the linear extension (`v < 0`) while
-        // `Side::Left` stays on the base (`v > 0`): verify both sides evaluate cleanly
-        // without error and agree in position.
+        // On a curved patch (`z = 0.5 * v^2`, `S_vv = (0, 0, 1) != 0` at `v = 0`), the
+        // offset's base side (`v > 0`, `Side::Left`) carries curvature `-d * k * S_v`, while
+        // the linear extension (`v < 0`, `Side::Right`) has zero curvature: verify `dv_right`
+        // matches the independently evaluated extension side (`v < 0`) and differs measurably
+        // from `dv_left`.
+        let curved_rows: Vec<Vec<CPoint>> = [0.0, 1.0, 2.0]
+            .into_iter()
+            .map(|u| {
+                // Quadratic Bezier in v on [0, 2]: (v, 0.5 v^2) has control points
+                // (0, 0), (1, 0), (2, 2).
+                [(0.0, 0.0), (1.0, 0.0), (2.0, 2.0)]
+                    .into_iter()
+                    .map(|(y, z)| CPoint::new(u, y, z, NOW))
+                    .collect()
+            })
+            .collect();
+        let curved_base = Surface::from(
+            BSplineSurface::from_data(
+                2,
+                2,
+                2,
+                2,
+                5,
+                5,
+                &curved_rows,
+                &[0.0, 0.0, 0.0, 2.0, 2.0, 2.0],
+                &[0.0, 0.0, 0.0, 2.0, 2.0, 2.0],
+            )
+            .unwrap(),
+        );
+        let mut curved_off = OffsetSurface::new(&k, 0.4, curved_base, true, 0).unwrap();
+        curved_off.set_allow_extension(true);
+        let curved_surface = Surface::from(curved_off);
+
         let (p_left, _, dv_left) = evaluate_1st_derivatives_on_sides(
             &k,
-            &surface,
+            &curved_surface,
             Point2::new(0.5, 0.0),
             Side::Left,
             Side::Left,
@@ -923,13 +954,37 @@ mod tests {
         .unwrap();
         let (p_right, _, dv_right) = evaluate_1st_derivatives_on_sides(
             &k,
-            &surface,
+            &curved_surface,
             Point2::new(0.5, 0.0),
             Side::Left,
             Side::Right,
         )
         .unwrap();
+        let h = 1e-6;
+        let p_ext = curved_surface
+            .evaluate_point(&k, Point2::new(0.5, -h))
+            .unwrap();
+        let (_, _, dv_ext_inside) = evaluate_1st_derivatives_on_sides(
+            &k,
+            &curved_surface,
+            Point2::new(0.5, -h),
+            Side::Left,
+            Side::Left,
+        )
+        .unwrap();
+        let dv_fd = (p_right - p_ext) * (1.0 / h);
         assert!(p_left.distance(p_right) < 1e-10);
-        assert!(dv_left.length() > 0.0 && dv_right.length() > 0.0);
+        assert!(
+            (dv_right - dv_left).length() > 0.1,
+            "curved base vs linear extension must have distinct v-derivatives: left={dv_left:?} right={dv_right:?}"
+        );
+        assert!(
+            (dv_right - dv_ext_inside).length() < 1e-4,
+            "extension-side derivative at v=0 ({dv_right:?}) must match extension interior ({dv_ext_inside:?})"
+        );
+        assert!(
+            (dv_right - dv_fd).length() < 1e-4,
+            "extension-side derivative at v=0 ({dv_right:?}) must match finite difference ({dv_fd:?})"
+        );
     }
 }
