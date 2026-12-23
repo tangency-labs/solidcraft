@@ -541,6 +541,58 @@ fn export_face_as_dxf_opens_a_sketch_of_the_face() {
     assert!(!items.iter().any(|i| i.label == "Export Face as DXF…"), "offered for a surface body");
 }
 
+/// #27422: on a design still being rebuilt, Export Face as DXF waits for the rebuild, and the
+/// sketch it then makes still has the face's edges as profile curves, though the design projects
+/// references as construction: the command carries that choice itself.
+#[test]
+fn export_face_as_dxf_waiting_for_a_rebuild_keeps_profile_edges() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.session.project_construction = true;
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Plate"})).unwrap();
+    h.app.run("select.set", json!({"items": [{"type": "face", "body": "Plate", "point": [20, 15, 20]}]})).unwrap();
+    let face = h.app.session.selection[0].clone();
+    assert!(matches!(face, solidcraft_engine::Sel::Face { .. }), "{face:?}");
+    h.app.session.provisional = true;
+    crate::dialogs::start_face_dxf_sketch(&mut h.app, &face).unwrap();
+    assert!(h.app.session.active_sketch.is_none(), "it waits for the rebuild");
+    assert!(h.app.rebuild_queue.iter().any(|(_, id, _)| id == "sketch.create"), "{:?}", h.app.rebuild_queue);
+    h.app.session.provisional = false;
+    crate::file_load::run_after_rebuild(&mut h.app);
+    let id = h.app.session.active_sketch.expect("the sketch, once the rebuild is in");
+    let world = h.app.session.world_state().unwrap();
+    let sk = &world.sketch(id).unwrap().sketch;
+    assert_eq!(sk.curves.len(), 4, "the face's four edges");
+    assert!(sk.curves.iter().all(|c| !c.construction && c.link.is_some()), "linked profile curves");
+    assert!(h.app.session.project_construction, "the design's own choice is kept");
+}
+
+/// #27422: the flat end of a square coil can't keep an attachment (a coil names no faces), so a
+/// sketch on it would get no edges. Export Face as DXF saves that face as a DXF at once instead.
+#[test]
+fn export_face_as_dxf_on_a_face_that_cannot_keep_an_attachment_saves_it_at_once() {
+    let mut h = crate::scenario::Harness::new();
+    let offered = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let (seen, dir) = (offered.clone(), h.dir.clone());
+    h.app.services.pick_save = Some(Box::new(move |name, _| {
+        seen.borrow_mut().push(name.to_string());
+        Box::pin(std::future::ready(Some(dir.join(name).to_string_lossy().into_owned())))
+    }));
+    h.app.run("solid.coil", json!({"diameter":40,"revolutions":1.5,"pitch":8,"section":"square","section_size":4,"body_name":"Coil"})).unwrap();
+    let (index, point) = {
+        let world = h.app.session.world_state().unwrap();
+        let face = world.body("Coil").unwrap().body.faces(0.01).unwrap().into_iter().find(|face| face.plane_normal.is_some()).unwrap();
+        (face.index, face.centroid)
+    };
+    let face = solidcraft_engine::Sel::Face { body: "Coil".into(), index, point };
+    assert!(crate::dialogs::start_sketch(&mut h.app, &face).unwrap_err().contains("fixed"), "Create Sketch alone is refused here");
+    crate::dialogs::start_face_dxf_sketch(&mut h.app, &face).unwrap();
+    h.frames(3);
+    assert!(h.app.session.active_sketch.is_none(), "no empty sketch is left open");
+    assert_eq!(*offered.borrow(), ["Coil.dxf"]);
+    let text = std::fs::read_to_string(h.dir.join("Coil.dxf")).unwrap();
+    assert_eq!(solidcraft_engine::io::read_dxf(&text).unwrap().len(), 4, "the square end's four edges");
+}
+
 #[test]
 fn body_menu_isolates_renames_locks_and_deletes() {
     let mut app = sample_app();

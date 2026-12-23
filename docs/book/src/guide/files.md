@@ -112,7 +112,9 @@ To export one flat face of a body, for laser cutting for example, right-click th
 canvas and choose **Export Face as DXF…**. It makes a sketch on the face with the face's edges in
 it, linked to the face, and opens it. Adjust the sketch there and finish it, then right-click it
 in the **Browser** and choose **Export DXF…** to write the file. The sketch stays in the timeline
-like any other. Curved faces, surface bodies and mesh bodies do not offer it. A script writes a
+like any other. A face a sketch can't stay attached to (one whose history can't tell it apart
+from other faces) has no edges to link, so there it asks for a file name and writes the face's
+outline at once. Curved faces, surface bodies and mesh bodies do not offer it. A script writes a
 face's outline and holes straight to a file with `file.export_face_dxf`, at real size in
 millimetres and seen from outside the body, without adding a sketch.
 **File → Export Current View as DXF…** instead writes a projected drawing made of straight
