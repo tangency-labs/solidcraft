@@ -1252,7 +1252,7 @@ fn max_gap_sample_at(
         let t = sample.this_param().x;
         let (mut uv, mut gap) = (sample.other_param(), sample.length());
         if gap > xsect_tol {
-            let nearer = nearer_on_boundary(k, &sides, sample.this_pos(), t, gap, xsect_tol)?;
+            let nearer = nearer_on_boundary(k, &sides, sample.this_pos(), gap, xsect_tol)?;
             (uv, gap) = nearer.unwrap_or((uv, gap));
         }
         if largest.is_none_or(|(g, _)| gap > g) {

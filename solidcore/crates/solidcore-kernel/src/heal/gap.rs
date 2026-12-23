@@ -1953,8 +1953,9 @@ pub(crate) fn boundary_curves(
 /// the surface bounds the distance to the surface from above, so a nearer point found here is
 /// a better measurement of the same gap whatever the curve, and a real gap stays.
 ///
-/// Each side is searched from `t`, the parameter of the edge's curve (the side's own where the
-/// edge was made from it), and, when that leaves more than `tol`, without a guess.
+/// Each side is searched once, without a guess: a search from one can stop at a point that is
+/// only locally the nearest, as the drop onto the surface can. The sides after one that comes
+/// within `tol` are not searched.
 ///
 /// # Errors
 ///
@@ -1963,27 +1964,22 @@ pub(crate) fn nearer_on_boundary(
     k: &Kernel,
     sides: &[(SurfParamType, f64, Curve)],
     point: Point3,
-    t: f64,
     distance: f64,
     tol: f64,
 ) -> Result<Option<(Point2, f64)>> {
     let mut best: Option<(Point2, f64)> = None;
     for (constant, value, side) in sides {
-        let interval = side.natural_interval();
-        let guess = interval.contains_value(t, 0.0).then_some(t);
-        for start in [guess, None] {
-            let d = curve_drop(k, side, &interval, point, tol, start)?;
-            if d.success && d.distance < best.map_or(distance, |(_, b)| b) {
-                let uv = if *constant == SurfParamType::U {
-                    Point2::new(*value, d.parameter)
-                } else {
-                    Point2::new(d.parameter, *value)
-                };
-                best = Some((uv, d.distance));
-            }
-            if best.is_some_and(|(_, b)| b <= tol) {
-                return Ok(best);
-            }
+        let d = curve_drop(k, side, &side.natural_interval(), point, tol, None)?;
+        if d.success && d.distance < best.map_or(distance, |(_, b)| b) {
+            let uv = if *constant == SurfParamType::U {
+                Point2::new(*value, d.parameter)
+            } else {
+                Point2::new(d.parameter, *value)
+            };
+            best = Some((uv, d.distance));
+        }
+        if best.is_some_and(|(_, b)| b <= tol) {
+            break;
         }
     }
     Ok(best)
@@ -4070,22 +4066,19 @@ mod tests {
         let net = BSplineSurface::from_data(1, 1, 1, 1, 3, 3, &rows, &knots, &knots).unwrap();
         let sides = boundary_curves(&k, &net).unwrap();
         assert_eq!(sides.len(), 4);
-        // the edge's own parameter as the guess, and one that is no parameter of a side
-        for t in [3.0, 20.0] {
-            let nearer = |z: f64, distance: f64| {
-                let point = Point3::new(3.0, 0.0, z);
-                nearer_on_boundary(&k, &sides, point, t, distance, 1e-5).unwrap()
-            };
-            for (z, distance, want) in [(0.0, 0.3, 0.0), (-1.0, 1.5, 1.0)] {
-                let (uv, gap) = nearer(z, distance).unwrap();
-                assert!((gap - want).abs() < 1e-9, "t {t}, z {z}: {gap}");
-                assert!(
-                    (uv.x - 3.0).abs() < 1e-6 && uv.y.abs() < 1e-6,
-                    "t {t}, z {z}: {uv:?}"
-                );
-            }
-            // (just under the distance itself: rounding decides nothing)
-            assert_eq!(nearer(-1.0, 1.0 - 1e-9), None, "t {t}");
+        let nearer = |z: f64, distance: f64| {
+            let point = Point3::new(3.0, 0.0, z);
+            nearer_on_boundary(&k, &sides, point, distance, 1e-5).unwrap()
+        };
+        for (z, distance, want) in [(0.0, 0.3, 0.0), (-1.0, 1.5, 1.0)] {
+            let (uv, gap) = nearer(z, distance).unwrap();
+            assert!((gap - want).abs() < 1e-9, "z {z}: {gap}");
+            assert!(
+                (uv.x - 3.0).abs() < 1e-6 && uv.y.abs() < 1e-6,
+                "z {z}: {uv:?}"
+            );
         }
+        // (just under the distance itself: rounding decides nothing)
+        assert_eq!(nearer(-1.0, 1.0 - 1e-9), None);
     }
 }
