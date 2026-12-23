@@ -10820,6 +10820,7 @@ mod tests {
         run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
         assert!(s.doc.certify_geometry);
         let said = s.settle_recheck(true).join(" ");
+        assert!(s.model.recomputed > 0, "the rebuild evaluates the design again");
         assert!(!said.contains("failed") && !said.contains("refused"), "{said}");
         // where the rebuild came out differently the saved bodies are shown again: Undo gives the
         // rebuilt ones, so what is checked below is always the rebuild

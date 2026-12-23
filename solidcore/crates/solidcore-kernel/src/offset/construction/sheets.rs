@@ -4283,6 +4283,8 @@ fn offset_net(
             if judge == Judge::Released {
                 let same = (0.0, 1.0);
                 let proved = offset_net_bound(k, s, &g, [same, same], d)?;
+                // a cancel that came while the last patch was proved
+                k.check_cancelled(OP)?;
                 return Ok((proved <= tol).then_some(CertifiedOffset {
                     surface: g,
                     bound: proved,
