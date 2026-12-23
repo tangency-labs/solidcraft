@@ -6412,6 +6412,19 @@ impl FeatureKind {
         }
     }
 
+    /// Whether `other` reads the same geometry that `Feature::profile_frame` is captured against:
+    /// the same profile sketch, or the same tools and planes of a Boundary Fill.
+    pub fn same_frame_inputs(&self, other: &FeatureKind) -> bool {
+        match (self, other) {
+            (
+                FeatureKind::BoundaryFill { tools: a, tool_features: af, planes: p, .. },
+                FeatureKind::BoundaryFill { tools: b, tool_features: bf, planes: q, .. },
+            ) => a == b && af == bf && p == q,
+            (FeatureKind::BoundaryFill { .. }, _) | (_, FeatureKind::BoundaryFill { .. }) => false,
+            _ => self.constructor_profile_sketch() == other.constructor_profile_sketch(),
+        }
+    }
+
     /// Short type name (timeline tooltip, `inspect`).
     pub fn type_name(&self) -> &'static str {
         match self {
@@ -7344,6 +7357,8 @@ pub struct Feature {
     /// this feature's component relative to the lowest common ancestor of both components at
     /// feature creation time. Later moves or joints on this component then carry the built body
     /// rigidly with it, while moves of the sketch's own component still propagate.
+    /// A `BoundaryFill` of another component's tools or planes records it too, against the owner
+    /// of the first of them (`frame_source`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_frame: Option<crate::Mat>,
     #[serde(flatten)]
@@ -7946,6 +7961,11 @@ pub struct Document {
     /// Repairs made while opening this design, reported by `doc.open`; never saved.
     #[serde(skip)]
     pub load_warnings: Vec<String>,
+    /// Opening this design gave faces that a joint, a colour or the like is on their numbers of today. The model an
+    /// older build saved with it has them by their old numbers, so it can't stand in for the rebuild. Never saved;
+    /// ignored by equality.
+    #[serde(skip)]
+    pub faces_renumbered: bool,
     /// Process-local log of simultaneous body renames leading to this design; ignored by equality.
     #[serde(skip)]
     pub body_name_log: BodyNameLog,
@@ -8712,6 +8732,7 @@ impl Document {
     pub fn new(name: &str) -> Self {
         Document {
             load_warnings: Vec::new(),
+            faces_renumbered: false,
             body_name_log: BodyNameLog::default(),
             newer_file: None,
             container_generator: None,
@@ -9195,6 +9216,7 @@ impl Document {
         }
         let Document {
             load_warnings,
+            faces_renumbered: _,
             // which parts the built beads touch: read from the beads, never an edit
             weld_touches: _,
             body_name_log: _,

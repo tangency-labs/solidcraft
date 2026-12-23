@@ -113,6 +113,9 @@ pub(crate) fn body_name_slot(kind: &Kind) -> Option<bool> {
         | Kind::Revolve { operation, .. }
         | Kind::Loft { operation, .. }
         | Kind::Sweep { operation, .. }
+        | Kind::Pipe { operation, .. }
+        | Kind::BoundaryFill { operation, .. }
+        | Kind::Surface(crate::dialogs_surface::Surf::Thicken { operation, .. })
         | Kind::Primitive { operation, .. } => *operation,
         _ => return None,
     };
@@ -165,23 +168,51 @@ fn apply_keep_removed(d: &Dialog, cmds: &mut [(String, Value)]) {
     }
 }
 
+/// The names of an edited feature's bodies after the first, the one the Body Name row shows: each
+/// as it was asked for, else the one it has. One too long to ask for was made by numbering a long
+/// name, and is left to be made again.
+fn other_body_names(names: &[String], requests: &[String]) -> Vec<String> {
+    let name = |(i, name): (usize, &String)| {
+        let name = requests.get(i).filter(|request| !request.is_empty()).unwrap_or(name);
+        if name.chars().count() > MAX_BODY_NAME { String::new() } else { name.clone() }
+    };
+    solidcraft_engine::doc::Feature::requests(&names.iter().enumerate().skip(1).map(name).collect::<Vec<_>>())
+}
+
 /// Send the typed body name as `body_name` when the operation is New Body, or a Cut that keeps
 /// the material it removes (#29393), and no stale one (from a feature opened for editing, then
 /// switched to Join or Cut) otherwise. Every command the dialog made loses any copied name, and
 /// only the first, the one that makes the body, gets the typed one. An edit's
-/// `timeline.redefine` holds the feature's parameters under `params`.
-fn apply_body_name(d: &Dialog, cmds: &mut [(String, Value)]) {
+/// `timeline.redefine` holds the feature's parameters under `params`. It sends no name when
+/// the row still shows the one the body has, so the feature keeps all its names and the ones it
+/// asked for; a changed one takes the [`other_body_names`] along, which it would otherwise
+/// replace (#29701).
+fn apply_body_name(app: &SolveApp, d: &Dialog, cmds: &mut [(String, Value)]) {
     let Some(new_body) = body_name_slot(&d.kind) else { return };
     let name = typed_body_name(d).filter(|_| new_body || keeps_removed(d));
+    let edited = d.editing.and_then(|(id, _)| app.session.doc.feature(id));
+    let (names, requests) = match edited {
+        Some(f) if keeps_removed(d) => (f.kept_names.as_slice(), f.requested_kept_names.as_slice()),
+        Some(f) => (f.body_names.as_slice(), f.requested_body_names.as_slice()),
+        None => Default::default(),
+    };
+    let name = name.filter(|name| names.first().is_none_or(|shown| shown.trim() != *name));
+    let others = other_body_names(names, requests);
     for (i, (cmd, params)) in cmds.iter_mut().enumerate() {
         let target = if cmd == "timeline.redefine" { params.get_mut("params") } else { Some(params) };
         let Some(map) = target.and_then(Value::as_object_mut) else { continue };
         map.remove("body_name");
         if let (0, Some(name)) = (i, name) {
             map.insert("body_name".into(), json!(name));
+            if !others.is_empty() {
+                map.insert("body_names".into(), json!(others));
+            }
         }
     }
 }
+
+/// The longest body name a command takes, in characters.
+const MAX_BODY_NAME: usize = 128;
 
 /// A pipe's section: a solid rod or a hollow tube, which has a wall (#18344).
 pub(crate) const PIPE_TYPES: [&str; 2] = ["Solid", "Hollow"];
@@ -11174,7 +11205,7 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
     crate::length_input::extra(&mut normalized.extra, |e| crate::length_input::expression(&app.session.doc, e, ValueKind::Length));
     let mut cmds = dialog_commands_for(app, &normalized, preview)?;
     apply_keep_removed(d, &mut cmds);
-    apply_body_name(d, &mut cmds);
+    apply_body_name(app, d, &mut cmds);
     crate::dialogs_new_component::apply(app, d, &mut cmds)?;
     for (command, params) in &mut cmds {
         crate::sketch_tools::projection_policy(app, command, params);

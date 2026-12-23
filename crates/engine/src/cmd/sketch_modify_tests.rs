@@ -6038,6 +6038,128 @@ fn offset_driver_edits_reopens_and_undoes_without_moving_sources() {
     check(&reopened, 3.0);
 }
 
+/// The right end of a 15 mm arc can reach (16, 11) on the circle without changing
+/// either radius. With the ends on their original radii it stays at (19, 20).
+#[test]
+fn free_offset_arc_end_meets_a_circle() {
+    for free in [None, Some(false), Some(true)] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.arc.center_point", json!({"center": [4, 20], "start": [21, 20], "end": [-13, 20]}));
+        run(&mut s, "sketch.circle.center", json!({"center": [16, 6], "radius": 5}));
+        run(&mut s, "sketch.constraint.fix", json!({"entities": ["a1", "c1"], "fixed": true}));
+        let mut params = json!({"curves": ["a1"], "distance": 2});
+        if let Some(free) = free {
+            params["free_ends"] = json!(free);
+        }
+        let offset = run(&mut s, "sketch.offset", params);
+        let join = json!({"a": "a2.start", "b": "c1"});
+        if free != Some(true) {
+            assert_eq!(offset["sketch"]["dof"], 0);
+            let before = s.doc.to_json();
+            assert!(s.execute("sketch.constraint.coincident", &join).is_err());
+            assert_eq!(s.doc.to_json(), before);
+            continue;
+        }
+        let joined = run(&mut s, "sketch.constraint.coincident", join);
+        assert_eq!(offset["sketch"]["dof"], 2);
+        assert_eq!(joined["sketch"]["dof"], 1);
+        let check = |s: &Session, distance: f64| {
+            let sk = sketch(s);
+            let CurveKind::Arc { c, a, b } = sk.curves[sk.curve_index("a2").unwrap()].kind else { panic!("arc") };
+            let (centre, start, end) = (sk.point(c).unwrap(), sk.point(a).unwrap(), sk.point(b).unwrap());
+            assert!(close(sk.offset_distance("a2").unwrap(), distance));
+            assert!(close(start.dist(centre), 17.0 - distance) && close(end.dist(centre), 17.0 - distance));
+            assert!(close(start.dist(Vec2::new(16., 6.)), 5.), "{start:?}");
+            if distance == 2.0 {
+                assert!(close(start.dist(Vec2::new(16., 11.)), 0.), "{start:?}");
+            }
+        };
+        check(&s, 2.);
+        let change = |s: &mut Session, distance| {
+            assert_eq!(run(s, "parameters.change", json!({"name": offset["param"], "expression": distance}))["errors"], json!([]));
+            check(s, distance);
+        };
+        change(&mut s, 3.);
+        run(&mut s, "edit.undo", json!({}));
+        check(&s, 2.);
+        run(&mut s, "edit.redo", json!({}));
+        check(&s, 3.);
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        reopened.active_sketch = s.active_sketch;
+        check(&reopened, 3.);
+        change(&mut reopened, 2.);
+    }
+}
+
+#[test]
+fn free_offset_ends_slide_on_a_line_and_arc_but_the_join_stays_tangent() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [40, 12], "start": [40, 0], "end": [52, 12]}));
+    run(&mut s, "sketch.line", json!({"points": [[-5, -5], [-5, 10]]}));
+    run(&mut s, "sketch.line", json!({"points": [[40, 16], [60, 16]]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["l1", "a1", "l2", "l3"], "fixed": true}));
+    let offset = run(&mut s, "sketch.offset", json!({"curves": ["l1", "a1"], "distance": 2, "free_ends": true}));
+    assert_eq!(offset["sketch"]["dof"], 2);
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l4.start", "b": "l2"}));
+    let joined = run(&mut s, "sketch.constraint.coincident", json!({"a": "a2.end", "b": "l3"}));
+    assert_eq!(joined["sketch"]["dof"], 0);
+    for distance in [2., 4.] {
+        if distance == 4. {
+            run(&mut s, "parameters.change", json!({"name": offset["param"], "expression": distance}));
+        }
+        let sk = sketch(&s);
+        let at = |name| sk.point(sk.resolve_point(name).unwrap()).unwrap();
+        assert!(close(at("l4.start").dist(Vec2::new(-5., distance)), 0.));
+        assert_eq!(at("l4.end"), at("a2.start"));
+        assert!(close(at("l4.end").dist(Vec2::new(40., distance)), 0.));
+        assert!(close(at("a2.end").y, 16.) && close(at("a2.end").dist(Vec2::new(40., 12.)), 12. - distance));
+    }
+}
+
+#[test]
+fn free_offset_ends_determine_when_a_corner_collapses() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0], [10, 10]]}));
+    run(&mut s, "sketch.line", json!({"points": [[-20, -5], [-20, 30]]}));
+    run(&mut s, "sketch.line", json!({"points": [[-10, 20], [15, 20]]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["l1", "l2", "l3", "l4"], "fixed": true}));
+    let offset = run(&mut s, "sketch.offset", json!({"curves": ["l1", "l2"], "distance": 2, "free_ends": true}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l5.start", "b": "l3"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l6.end", "b": "l4"}));
+
+    // The source-aligned ends would meet the corner at 10 mm. The actual ends still span both legs.
+    let edit = |distance: f64| json!({"name": offset["param"], "expression": distance});
+    assert_eq!(run(&mut s, "parameters.change", edit(10.))["errors"], json!([]));
+    let sk = sketch(&s);
+    let at = |name| sk.point(sk.resolve_point(name).unwrap()).unwrap();
+    assert!(close(at("l5.start").dist(Vec2::new(-20., 10.)), 0.));
+    assert!(close(at("l5.end").dist(Vec2::new(0., 10.)), 0.));
+    assert_eq!(at("l5.end"), at("l6.start"));
+    assert!(close(at("l6.end").dist(Vec2::new(0., 20.)), 0.));
+
+    // At 20 mm the second leg really does collapse. Reject the edit atomically.
+    let before = s.doc.to_json();
+    assert!(s.execute("parameters.change", &edit(20.)).is_err());
+    assert_eq!(s.doc.to_json(), before);
+}
+
+#[test]
+fn free_offset_ends_only_affect_open_chains() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[13, -5], [13, 5]]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [30, 0], "radius": 5}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["l1", "l2", "c1"], "fixed": true}));
+    let r = run(&mut s, "sketch.offset", json!({"curves": ["l1", "c1"], "distance": 2, "symmetric": true, "free_ends": true}));
+    assert_eq!(r["sketch"]["dof"], 4, "only the two lines gain freedom");
+    for (line, height) in [("l3.end", 2.), ("l4.end", -2.)] {
+        run(&mut s, "sketch.constraint.coincident", json!({"a": line, "b": "l2"}));
+        let sk = sketch(&s);
+        assert!(close(sk.point(sk.resolve_point(line).unwrap()).unwrap().dist(Vec2::new(13., height)), 0.));
+    }
+}
+
 /// A fixed line from (0, 0) to (40, 0) and a fixed arc tangent to it round (40, 12), offset
 /// 3 mm toward (20, 5) as l2 and a2, and the offset's dimension.
 fn tangent_chain_offset() -> (Session, String) {
