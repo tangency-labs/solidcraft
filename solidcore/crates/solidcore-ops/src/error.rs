@@ -203,6 +203,11 @@ pub enum Error {
     FaceClosesToPoint {
         /// The vertex's point, where the kernel's session notes it.
         at: Option<[f64; 3]>,
+        /// Where that face lies between two walls that touch along a line through the vertex
+        /// (a rib's end face tangent to a boss), the widest the face gets beside the blend: the
+        /// walls pinch it to nothing at the line, so no size fits, and the remedy is in the
+        /// model (make the walls overlap, or part them).
+        walls_gap: Option<f64>,
     },
     /// A dome the kernel refuses, and why (a non-planar face, holes, a non-star outline, a
     /// height not positive and finite, a spherical dome on a face that is not a circle, a
@@ -697,6 +702,41 @@ pub enum Error {
     Develop(crate::develop::DevelopRefusal),
 }
 
+/// Writes [`Error::name`] as it is given, and for the tests a list of the variants its match has
+/// arms for. The match has no wildcard, so a new variant does not compile until it has an arm,
+/// and the list is always whole. (The arms keep the indentation of a plain function.)
+macro_rules! name_of_every_variant {
+    (
+        $(#[$meta:meta])*
+        pub const fn name(&$this:ident) -> &'static str {
+            match self {
+                $($(Error::$variant:ident $({ $($fields:tt)* })? $(( $($parts:tt)* ))?)|+ => $name:expr,)*
+            }
+        }
+    ) => {
+        $(#[$meta])*
+        pub const fn name(&$this) -> &'static str {
+            match $this {
+                $($(Error::$variant $({ $($fields)* })? $(( $($parts)* ))?)|+ => $name,)*
+            }
+        }
+
+        /// Every variant, by the identifier it has in the enum: unlike [`Error::name`], no two
+        /// share one.
+        #[cfg(test)]
+        const VARIANTS: &'static [&'static str] = &[$($(stringify!($variant),)+)*];
+
+        /// This error's own entry in [`Error::VARIANTS`].
+        #[cfg(test)]
+        #[allow(deprecated)] // the status variant is listed too
+        const fn variant(&$this) -> &'static str {
+            match $this {
+                $($(Error::$variant { .. } => stringify!($variant),)+)*
+            }
+        }
+    };
+}
+
 impl Error {
     /// A failed solid validity check, retaining the kernel's reason.
     #[must_use]
@@ -788,6 +828,7 @@ impl Error {
         }
     }
 
+    name_of_every_variant! {
     /// The variant's name (`"TooLarge"`, `"Status"`, ...): a stable static string with nothing
     /// of the failure's values in it. A variant keeps its name once released. Two variants
     /// share one: [`Error::WallLeavesNoRoom`] is named `"NoRoom"`, the name a shell's no-room
@@ -882,6 +923,7 @@ impl Error {
             Error::BlendFailed { .. } => "BlendFailed",
             Error::Dome(..) => "Dome",
         }
+    }
     }
 
     /// What a caller can do about this error: ask another size ([`Remedy::Resize`], with the
@@ -2037,7 +2079,19 @@ impl std::fmt::Display for Error {
                 }
                 Ok(())
             }
-            Error::FaceClosesToPoint { at } => {
+            Error::FaceClosesToPoint { at, walls_gap } => {
+                if let Some(gap) = walls_gap {
+                    write!(f, "the walls on either side of a face beside the blend's edge touch only along a line")?;
+                    if let Some([x, y, z]) = at {
+                        write!(f, " through ({x:.3}, {y:.3}, {z:.3})")?;
+                    }
+                    return write!(
+                        f,
+                        ", so that face narrows to a point there (it is at most {} wide beside the edge) and no blend of any size fits there; \
+                         make the walls overlap there, or move them apart by more than twice the blend's size",
+                        Length(*gap)
+                    );
+                }
                 write!(f, "a face beside the blend's edge narrows to a point")?;
                 if let Some([x, y, z]) = at {
                     write!(f, " at ({x:.3}, {y:.3}, {z:.3})")?;
@@ -3406,6 +3460,20 @@ mod remedy_tests {
                 },
                 None,
             ),
+            (
+                Error::MeshReductionTriangleUncertain {
+                    triangle: 1,
+                    vertices: [0, 1, 2],
+                },
+                None,
+            ),
+            (
+                Error::MeshReductionBoundarySeal {
+                    triangle: 1,
+                    vertices: [0, 1, 2],
+                },
+                None,
+            ),
             (Error::Argument, None),
             (Error::Mesh("why".into()), None),
             (Error::Empty, None),
@@ -3415,6 +3483,14 @@ mod remedy_tests {
             (Error::UnionLostMaterial { at: p }, REPORT),
             (Error::NotSolid, None),
             (Error::NotSolidBecause(SolidTest::NotManifold), None),
+            (
+                Error::NotSolidChecked {
+                    test: SolidTest::NotManifold,
+                    checks: "why".into(),
+                    unbuilt_joint: None,
+                },
+                None,
+            ),
             // a blend's "larger than its faces allow" and a bead's "no leg builds" alike
             (Error::NoRoom, None),
             (
@@ -3486,6 +3562,8 @@ mod remedy_tests {
                 SOME_SIZE,
             ),
             (Error::Unsupported("what"), UNSUPPORTED),
+            // what this kernel does not build
+            (Error::SectionOpen { at: p, joint: None }, UNSUPPORTED),
             (
                 Error::CornerUnsupported {
                     why: None,
@@ -3493,7 +3571,20 @@ mod remedy_tests {
                 },
                 UNSUPPORTED,
             ),
-            (Error::FaceClosesToPoint { at: Some(p) }, None),
+            (
+                Error::FaceClosesToPoint {
+                    at: Some(p),
+                    walls_gap: None,
+                },
+                None,
+            ),
+            (
+                Error::FaceClosesToPoint {
+                    at: Some(p),
+                    walls_gap: Some(0.15),
+                },
+                None,
+            ),
             (Error::Dome(DomeRefusal::ReverseNotSupported), UNSUPPORTED),
             (Error::Dome(DomeRefusal::NotStar), None),
             (
@@ -3677,6 +3768,14 @@ mod remedy_tests {
                 },
                 None,
             ),
+            // no way out of its own, whatever its cause has
+            (
+                Error::LawCornerWhereItCloses {
+                    edge: 3,
+                    cause: Box::new(Error::EmptyRefuted { at: p }),
+                },
+                None,
+            ),
             (
                 Error::RoundTooSmall {
                     edge: 3,
@@ -3725,6 +3824,13 @@ mod remedy_tests {
                     other: 0,
                     lower: 0.1,
                     upper: 0.2,
+                },
+                None,
+            ),
+            (
+                Error::BandFeatureLost {
+                    kind: crate::blend::BandFeatureKind::Hole,
+                    at: p,
                 },
                 None,
             ),
@@ -4048,18 +4154,19 @@ mod remedy_tests {
         }
     }
 
-    /// Each variant's remedy, as its doc comment says; the rows name all 77 variants.
+    /// Each variant's remedy, as its doc comment says, and no variant without a row.
     #[test]
     fn every_variant_says_what_to_do_about_it() {
         let rows = rows();
         for (e, remedy) in &rows {
             assert_eq!(e.remedy(), *remedy, "{e:?}");
         }
-        let variants: std::collections::HashSet<_> = rows
+        let said: std::collections::HashSet<_> = rows.iter().map(|(e, _)| e.variant()).collect();
+        let unsaid: Vec<_> = Error::VARIANTS
             .iter()
-            .map(|(e, _)| std::mem::discriminant(e))
+            .filter(|v| !said.contains(*v))
             .collect();
-        assert_eq!(variants.len(), 78);
+        assert!(unsaid.is_empty(), "add a row to `rows` for {unsaid:?}");
     }
 
     /// A variant that carries the kernel's kind has that kind's remedy, whatever the kind.
