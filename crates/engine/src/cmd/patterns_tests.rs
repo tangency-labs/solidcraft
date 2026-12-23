@@ -14747,3 +14747,96 @@ fn a_pattern_over_a_skipped_instance_saved_by_0_69_0_says_it_came_out_differentl
     assert_eq!(centres(&mut s).len(), 3);
     assert!(rel(volume(&mut s), 4800.0) < 1e-9, "rebuilt: {}", volume(&mut s));
 }
+
+/// A source an earlier pattern skips records how many copies this one makes of each now: a copy
+/// that a lower count removed is missing, not skipped, though its name was stored for the higher
+/// count. Three posts of the first (1000 mm³ each), one copy of each, and the fourth pattern's
+/// copy of `Post`: 7000 mm³.
+#[test]
+fn a_copy_removed_by_a_lower_count_is_not_taken_for_a_skipped_one() {
+    let mut s = Session::default();
+    let mut second = railing(&mut s);
+    let removed = json!({"bodies": ["Post", "Post (3) (3)"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 100});
+    run(&mut s, "solid.pattern.rectangular", removed);
+    let kept = json!({"bodies": ["Post", "Post (3) (2)"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 200});
+    run(&mut s, "solid.pattern.rectangular", kept);
+    let first = json!({"bodies": ["Post"], "dir1": [1, 0, 0], "count1": 4, "spacing1": 20, "skip": [3]});
+    redefine_pattern(&mut s, "RectangularPattern1", &first).unwrap();
+    assert_eq!(errors(&s), Vec::<String>::new());
+    second["count1"] = json!(2);
+    redefine_pattern(&mut s, "RectangularPattern2", &second).unwrap();
+    let failed = errors(&s);
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(failed[0].contains("unknown body `Post (3) (3)`"), "{failed:?}");
+    assert!(rel(volume(&mut s), 7000.0) < 1e-9, "{}", volume(&mut s));
+}
+
+/// A later body given the name of a skipped copy is that body: removed before the pattern that
+/// copies it, the pattern fails instead of taking it for the skipped copy. Three posts of
+/// 1000 mm³ are left.
+#[test]
+fn a_later_body_with_a_skipped_copys_name_is_not_taken_for_the_copy() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 40, "corner": [0, 0, 0], "body_name": "Post"}));
+    let mut first = json!({"bodies": ["Post"], "dir1": [1, 0, 0], "count1": 4, "spacing1": 20});
+    run(&mut s, "solid.pattern.rectangular", first.clone());
+    first["skip"] = json!([3]);
+    redefine_pattern(&mut s, "RectangularPattern1", &first).unwrap();
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 40, "corner": [200, 0, 0], "body_name": "Post (3)"}));
+    assert!(centres(&mut s).contains_key("Post (3)"));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Post", "Post (3)"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 100}));
+    // Before the last pattern: the two boxes and the first pattern come first.
+    run(&mut s, "timeline.rollback", json!({"position": 3}));
+    run(&mut s, "solid.remove", json!({"bodies": ["Post (3)"]}));
+    run(&mut s, "timeline.rollback", json!({}));
+    let failed = errors(&s).join(" ");
+    assert!(failed.contains("unknown body `Post (3)`"), "{failed}");
+    assert!(rel(volume(&mut s), 3000.0) < 1e-9, "{}", volume(&mut s));
+}
+
+/// The preview of an edited pattern shows the copies of the objects that are there, as the edit
+/// takes its list (#37850). The posts at x 0, 20 and 60 have their centres at x 2.5, 22.5 and
+/// 62.5, y 2.5, and their two copies each at y 32.5 and 62.5: six markers. A new pattern of the
+/// same list is still refused.
+#[test]
+fn the_preview_of_an_edited_pattern_leaves_out_a_skipped_instance() {
+    let mut s = Session::default();
+    let second = railing(&mut s);
+    let first = json!({"bodies": ["Post"], "dir1": [1, 0, 0], "count1": 4, "spacing1": 20, "skip": [3]});
+    redefine_pattern(&mut s, "RectangularPattern1", &first).unwrap();
+    let id = s.doc.features.iter().find(|f| f.name == "RectangularPattern2").unwrap().id;
+    let info = s.pattern_marker_info_for_edit("solid.pattern.rectangular", &second, Some(id)).unwrap();
+    let mut at: Vec<[i64; 2]> = info.markers.iter().map(|m| [m.positions[0].x, m.positions[0].y].map(|c| (c * 10.0).round() as i64)).collect();
+    at.sort_unstable();
+    assert_eq!(at, [[25, 325], [25, 625], [225, 325], [225, 625], [625, 325], [625, 625]]);
+    let refused = s.pattern_markers("solid.pattern.rectangular", &second).unwrap_err().to_string();
+    assert!(refused.contains("no body `Post (3)`"), "{refused}");
+}
+
+/// An edit that takes one object out of a list with a skipped one in it keeps where the others
+/// were picked: `Rail` stays at the second placement of its part.
+#[test]
+fn a_changed_list_with_a_skipped_instance_keeps_the_saved_placements() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Rail"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [0, 100, 0]}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 40, "corner": [40, 0, 0], "body_name": "Post"}));
+    let mut first = json!({"bodies": ["Post"], "dir1": [1, 0, 0], "count1": 4, "spacing1": 20});
+    run(&mut s, "solid.pattern.rectangular", first.clone());
+    let list = json!({"bodies": ["Rail (Part:2)", "Post", "Post (3)"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 50});
+    run(&mut s, "solid.pattern.rectangular", list);
+    let saved = |s: &Session| match s.doc.features.iter().find(|f| f.name == "RectangularPattern2").map(|f| &f.kind) {
+        Some(solidcraft_doc::FeatureKind::Pattern { placements, .. }) => placements.clone(),
+        other => panic!("{other:?}"),
+    };
+    let before = saved(&s);
+    assert_eq!(before.len(), 3, "{before:?}");
+    first["skip"] = json!([3]);
+    redefine_pattern(&mut s, "RectangularPattern1", &first).unwrap();
+    let fewer = json!({"bodies": ["Rail", "Post (3)"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 50});
+    redefine_pattern(&mut s, "RectangularPattern2", &fewer).unwrap();
+    assert_eq!(errors(&s), Vec::<String>::new());
+    assert_eq!(saved(&s), [before[0].clone(), before[2].clone()]);
+}

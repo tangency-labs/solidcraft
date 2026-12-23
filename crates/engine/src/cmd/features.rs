@@ -6123,6 +6123,19 @@ fn listed_and_skipped(s: &Session, st: &solidcraft_doc::ModelState) -> std::coll
     bodies.iter().filter(|b| skipped.contains_key(b.0.trim())).map(|b| b.0.clone()).collect()
 }
 
+/// The objects of the pattern being edited, each with the placement saved for it, when `names`
+/// lists one that an earlier pattern now skips. Empty otherwise.
+fn saved_picks_beside_skipped(s: &Session, names: &[String]) -> Vec<(String, Vec<u64>)> {
+    let Some(FeatureKind::Pattern { bodies, placements, .. }) = s.redefining.and_then(|id| s.doc.feature(id)).map(|f| &f.kind) else {
+        return Vec::new();
+    };
+    let skipped = listed_and_skipped(s, &s.model.state());
+    if !names.iter().any(|n| skipped.contains(n)) {
+        return Vec::new();
+    }
+    bodies.iter().zip(placements).map(|(b, path)| (b.0.clone(), path.clone())).collect()
+}
+
 /// The bodies a mirror or pattern copies, the placement each was picked at, and any warning about
 /// bare names that resolved to the first of several placements.
 struct ResolvedBodies {
@@ -6525,6 +6538,15 @@ impl Session {
 
     /// Marker positions for an edited pattern, using the saved path placement rules.
     pub fn pattern_marker_info_for_edit(&self, command: &str, p: &Value, editing: Option<u64>) -> Result<solidcraft_doc::PatternMarkerInfo> {
+        // The preview of an edit takes a listed body that an earlier pattern skips as the edit
+        // itself does (#37850).
+        if editing.is_some() && self.redefining.is_none() {
+            let mut trial = self.scratch();
+            trial.redefining = editing;
+            if !listed_and_skipped(&trial, &trial.model.state()).is_empty() {
+                return trial.pattern_marker_info_for_edit(command, p, editing);
+            }
+        }
         let (features, mut pattern, ResolvedBodies { bodies, placements, .. }) = match command {
             RECTANGULAR_PATTERN => rectangular_pattern_input(self, p)?,
             CIRCULAR_PATTERN => circular_pattern_input(self, p)?,
@@ -7350,7 +7372,17 @@ fn placed_bodies(s: &Session, names: Vec<String>, cmd: &str) -> Result<ResolvedB
     let frames = s.doc.body_frames_with_source(&s.model.state());
     let occ_names = occurrence_names(&s.doc);
     let mut picked: Vec<(String, u64, Vec<u64>, bool)> = Vec::with_capacity(names.len());
+    // An edit that changes the list of a pattern with a skipped body in it: each object it keeps
+    // stays where it was picked (the skipped one is nowhere to be found now).
+    let mut saved = saved_picks_beside_skipped(s, &names);
     for name in &names {
+        let kept = saved.iter().position(|(own, _)| own == name).map(|at| saved.swap_remove(at));
+        if let Some((own, path)) = kept
+            && let Some((component, _)) = s.doc.path_placement(&path)
+        {
+            picked.push((own, component, path, false));
+            continue;
+        }
         let Some(((_, own, component, path, _), bare)) = find_placed_frame(&occ_names, &frames, name, cmd)? else {
             return Ok(ResolvedBodies { bodies: names, placements: Vec::new(), warning: None });
         };

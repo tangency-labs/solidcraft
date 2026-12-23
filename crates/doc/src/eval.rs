@@ -26556,11 +26556,18 @@ fn missing_pattern_bodies_error(missing: &[String]) -> DocError {
 /// The names of the bodies the patterns before feature `before` would have made but for their
 /// skipped instances, each with the name of the pattern that skips it. Read from what each pattern
 /// left unmade and the names it keeps for those places, and from the objects a later pattern left
-/// out for that, whose copies are missing with them (#37850). A body that is missing for any
-/// other reason (deleted, renamed) is not named here.
+/// out for that, whose copies are missing with them (#37850). A name that a later feature gives to
+/// a body of its own is that body's from then on, so it is not named here: nor is a body that is
+/// missing for any other reason (deleted, renamed).
 pub fn bodies_skipped_by_patterns(doc: &Document, st: &ModelState, before: u64) -> BTreeMap<String, String> {
     let mut gone = BTreeMap::<String, String>::new();
-    for g in doc.features.iter().take_while(|g| g.id != before).filter(|g| !g.suppressed) {
+    for g in doc.features.iter().take_while(|g| g.id != before) {
+        for name in &g.body_names {
+            gone.remove(name.trim());
+        }
+        if g.suppressed {
+            continue;
+        }
         // A joined pattern's stored names are its pieces', not one for each copy.
         let FeatureKind::Pattern { bodies, join: false, .. } = &g.kind else { continue };
         let sources = bodies.len().max(1);
@@ -26946,8 +26953,10 @@ fn pattern_bodies(
         }
     }
     st.pattern_body_layouts.remove(&f.id);
-    if let FeatureKind::Pattern { pattern, .. } = &f.kind
-        && (!skipped_instances(pattern).is_empty() || !skipped_members(pattern).is_empty())
+    // A left-out source keeps the layout too: its stored names can be of a higher count, and
+    // `bodies_skipped_by_patterns` must not read those as copies the pattern skips.
+    if let FeatureKind::Pattern { pattern, join, .. } = &f.kind
+        && (!skipped_instances(pattern).is_empty() || !skipped_members(pattern).is_empty() || (!join && !left_out.is_empty()))
     {
         st.pattern_body_layouts.insert(f.id, PatternBodyLayout { copies_per_source: mats.len(), made_slots });
     }
