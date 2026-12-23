@@ -29414,6 +29414,9 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
 
 struct PatternPlacement {
     instance: usize,
+    /// For a copy a nested pattern or mirror makes: the instance of each copy it is made within,
+    /// nearest first. Empty for a source the pattern copies itself.
+    outer: Vec<usize>,
     transform: Mat,
     slot: PatternSlot,
     skipped: Vec<PatternMemberKey>,
@@ -29428,6 +29431,13 @@ impl PatternPlacement {
     fn keeps(&self, key: Option<&PatternMemberKey>) -> bool {
         key.is_none_or(|key| !self.skipped.contains(key))
     }
+
+    /// The instance whose copy of a body this copy changes: its own, or else the nearest copy it
+    /// is made within that has one (`has_copy`). A nested pattern's cuts are numbered apart from
+    /// the copy of the part they belong to (#37125).
+    fn instance_with(&self, has_copy: impl Fn(usize) -> bool) -> Option<usize> {
+        std::iter::once(self.instance).chain(self.outer.iter().copied()).find(|n| has_copy(*n))
+    }
 }
 
 /// Each enclosing pattern has its own lineage numbering. Within a block the local
@@ -29436,6 +29446,10 @@ struct PatternScope {
     first: usize,
     width: usize,
     next: usize,
+    /// How many copies this pattern makes in each copy of it, and the outermost pattern's `first`
+    /// for the block of copies it is nested in.
+    copies: usize,
+    within: usize,
     excluded: BTreeMap<(PatternAddress, FeatureId), Vec<PatternMemberKey>>,
 }
 
@@ -29445,11 +29459,24 @@ impl PatternScope {
         for PatternMember(address, feature, member) in excluded {
             by_copy.entry((address.clone(), *feature)).or_default().push(member.clone());
         }
-        Self { first: 0, width, next: width, excluded: by_copy }
+        Self { first: 0, width, next: width, copies: width, within: 0, excluded: by_copy }
     }
 
     fn instance(&self, placement: usize) -> usize {
         self.first + placement % self.width + 1
+    }
+
+    /// The instance of each copy that placement `k` is made within, nearest first.
+    fn outer_instances(scopes: &[Self], mut k: usize) -> Vec<usize> {
+        let nested = scopes.get(1..).unwrap_or_default();
+        nested
+            .iter()
+            .rev()
+            .map_while(|scope| {
+                k = k.checked_div(scope.copies)?;
+                Some(scope.within + k + 1)
+            })
+            .collect()
     }
 
     fn collect_exclusions(&self, slot: &PatternSlot, depth: usize, source: FeatureId, skipped: &mut Vec<PatternMemberKey>) {
@@ -29561,7 +29588,8 @@ fn copy_plan<'a>(
                     for (depth, scope) in scopes.iter().enumerate() {
                         scope.collect_exclusions(slot, depth, *id, &mut skipped);
                     }
-                    Some(PatternPlacement { instance, transform, slot: slot.clone(), skipped, index: k, body_undo_from })
+                    let outer = PatternScope::outer_instances(scopes, k);
+                    Some(PatternPlacement { instance, outer, transform, slot: slot.clone(), skipped, index: k, body_undo_from })
                 });
                 out.push((src, copies.collect(), mats.len()));
                 continue;
@@ -29614,7 +29642,8 @@ fn copy_plan<'a>(
                     previous
                 })
                 .collect();
-            scopes.push(PatternScope::new(inner_mats.len(), excluded));
+            let enclosing = previous.first().map_or(0, |(first, _)| *first);
+            scopes.push(PatternScope { within: enclosing, ..PatternScope::new(inner_mats.len(), excluded) });
             for (g, c) in parts.iter().zip(carried_parts) {
                 walk(doc, vals, st, own, std::slice::from_ref(g), &moved_by(c), scopes, depth + 1, out, remaining, index, top)?;
             }
@@ -29956,9 +29985,10 @@ fn replayed_face_owners(st: &ModelState, pattern: u64, seed: &ModelBody) -> Vec<
 
 /// Each copy's own targets, for a copied join, cut or intersect that names bodies: a target that
 /// a feature this pattern or mirror also copies made is, for each instance, that body's copy of
-/// the same instance. So the copy of a boss joined onto a new plate joins the copied plate, not
-/// the original plate where the copy does not touch it. `None` when no target was copied by
-/// `pattern`, and the copies change `targets` as the source does.
+/// the same instance, or of the copy a nested pattern's copy is made within
+/// ([`PatternPlacement::instance_with`]). So the copy of a boss joined onto a new plate joins the
+/// copied plate, not the original plate where the copy does not touch it. `None` when no target
+/// was copied by `pattern`, and the copies change `targets` as the source does.
 fn instance_targets(st: &ModelState, pattern: u64, targets: &[String], placements: &[PatternPlacement]) -> Option<Vec<Vec<String>>> {
     let copied: Vec<(&String, Vec<(usize, usize)>)> = targets
         .iter()
@@ -29970,11 +30000,11 @@ fn instance_targets(st: &ModelState, pattern: u64, targets: &[String], placement
     let per_instance = placements
         .iter()
         .map(|placement| {
-            let instance = placement.instance;
             let mut names: Vec<String> = Vec::with_capacity(targets.len());
             for (t, owners) in &copied {
+                let instance = placement.instance_with(|n| owners.iter().any(|(i, _)| *i == n));
                 let mine: Vec<String> =
-                    owners.iter().filter(|(n, _)| *n == instance).filter_map(|(_, i)| st.bodies.get(*i)).map(|b| b.name.clone()).collect();
+                    owners.iter().filter(|(n, _)| Some(*n) == instance).filter_map(|(_, i)| st.bodies.get(*i)).map(|b| b.name.clone()).collect();
                 // A target whose maker made no copy for this instance stays the source's target.
                 let chosen = if mine.is_empty() { vec![(*t).clone()] } else { mine };
                 for name in chosen {
@@ -30020,10 +30050,10 @@ fn instance_body_targets(
     let per_instance = placements
         .iter()
         .map(|placement| {
-            let instance = placement.instance;
+            let instance = placement.instance_with(|n| owners.iter().any(|(i, _, _)| *i == n));
             let mine: Vec<(String, bool)> = owners
                 .iter()
-                .filter(|(n, _, _)| *n == instance)
+                .filter(|(n, _, _)| Some(*n) == instance)
                 .filter_map(|(_, i, live)| st.bodies.get(*i).map(|b| (b.name.clone(), *live)))
                 .collect();
             if mine.is_empty() {
@@ -32315,7 +32345,10 @@ fn replay_planned(
                 let owners = replayed_face_owners(st, f.id, before.body(first)?);
                 let per: Vec<Vec<String>> = mats
                     .iter()
-                    .map(|p| owners.iter().filter(|(n, _)| *n == p.instance).filter_map(|(_, i)| st.bodies.get(*i)).map(|b| b.name.clone()).collect())
+                    .map(|p| {
+                        let instance = p.instance_with(|n| owners.iter().any(|(i, _)| *i == n));
+                        owners.iter().filter(|(n, _)| Some(*n) == instance).filter_map(|(_, i)| st.bodies.get(*i)).map(|b| b.name.clone()).collect()
+                    })
                     .collect();
                 (!owners.is_empty()).then_some(per)
             };
@@ -32671,18 +32704,18 @@ fn replay_planned(
             let frame = tools_frame(doc, src);
             let mut cuts = Vec::new();
             for (range, placement) in built.instances.iter().zip(mats.iter()) {
-                let within: Vec<JoinedCopy> = new_bodies
-                    .iter()
-                    .filter(|n| n.instance == Some(placement.instance) && st.bodies.iter().any(|b| b.feature == n.feature && named.contains(&b.name)))
-                    .filter_map(|n| new_body_tool(doc, st, f.id, n))
-                    .collect();
+                let of_named =
+                    |n: &&NewBodyTool, i| n.instance == Some(i) && st.bodies.iter().any(|b| b.feature == n.feature && named.contains(&b.name));
+                let Some(instance) = placement.instance_with(|i| new_bodies.iter().any(|n| of_named(&n, i))) else { continue };
+                let within: Vec<JoinedCopy> =
+                    new_bodies.iter().filter(|n| of_named(n, instance)).filter_map(|n| new_body_tool(doc, st, f.id, n)).collect();
                 if within.is_empty() {
                     continue;
                 }
                 let within: Vec<&JoinedCopy> = within.iter().collect();
                 let parts = refilled_copy_parts(built.copies.get(range.clone()).unwrap_or_default(), frame.as_ref(), &within)?;
                 if !parts.is_empty() {
-                    cuts.push((placement.instance, parts));
+                    cuts.push((instance, parts));
                 }
             }
             // Each cut's bodies are named just before it, as the cuts before it may have split one.
