@@ -2411,6 +2411,48 @@ fn edited_solid_sweep_in_a_placed_component_keeps_its_axis() {
         }
     }
 }
+/// Saved direction belongs to the sweep it was edited on: remembered with the window's other
+/// values, it is not where the next new window starts. That one starts at Z; X, Y and Z come back.
+#[test]
+fn a_new_solid_sweep_after_an_edit_on_its_saved_direction_starts_at_z() {
+    use crate::dialogs::{SAVED_AXIS, solid_sweep_has_saved_axis};
+    let mut h = Harness::new();
+    h.app.preferences.remember_dialog_values = true;
+    h.app.run("solid.sphere", json!({"center": [10, 5, 5], "radius": 2, "body_name": "Cutter"})).unwrap();
+    let turn = json!({"tool": "Cutter", "motion": "turn", "axis": [0, 0, 1], "origin": [50, 0, 0], "angle": "35 deg"});
+    let id = h.app.run("solid.solid_sweep", turn).unwrap()["feature"].as_u64().unwrap();
+    let mut d = crate::dialogs::for_feature(&h.app, id, None).expect("the solid sweep opens for editing");
+    for (left_on, starts_at) in [(SAVED_AXIS, 2), (0, 0)] {
+        let Kind::SolidSweep { axis, .. } = &mut d.kind else { panic!("no solid sweep") };
+        *axis = left_on;
+        remember(&mut h.app, &d);
+        let new = Dialog::for_command(&h.app, "solid.solid_sweep").unwrap();
+        assert!(!solid_sweep_has_saved_axis(&new));
+        let Kind::SolidSweep { motion, axis, angle, .. } = &new.kind else { panic!("no solid sweep") };
+        assert_eq!((*motion, *axis, angle.as_str()), (2, starts_at, "35 deg"), "left on {left_on}");
+    }
+}
+/// A sweep along a path keeps no axis: edited in a tilted component, whose Z is not the world's,
+/// its Axis row is at Z once Motion is set to Turn, with no Saved direction, and OK sends the
+/// world's Z through its origin.
+#[test]
+fn an_edited_path_sweep_in_a_tilted_component_turns_about_z() {
+    let mut h = sweep_fixture("nested");
+    h.app.run("sketch.create", json!({"plane": "XY", "offset": 5, "name": "Route"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[10, 5], [30, 5]], "ids": ["way"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let made = h.app.run("solid.solid_sweep", json!({"tool": "Cutter", "path_sketch": "Route", "path": ["way"]})).unwrap();
+    let id = made["feature"].as_u64().unwrap();
+    let mut d = crate::dialogs::for_feature(&h.app, id, None).expect("the solid sweep opens for editing");
+    assert!(!crate::dialogs::solid_sweep_has_saved_axis(&d));
+    let Kind::SolidSweep { motion, axis, .. } = &mut d.kind else { panic!("no solid sweep") };
+    assert_eq!((*motion, *axis), (0, 2));
+    *motion = 2;
+    let (command, sent) = apply_commands(&h.app, &d).unwrap().remove(0);
+    h.app.run(&command, sent).unwrap();
+    let d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    assert!(matches!(d.kind, Kind::SolidSweep { motion: 2, axis: 2, .. }), "{:?}", h.app.session.doc.feature(id).unwrap().kind);
+}
 /// An edited turn about an axis along no world axis shows Saved direction, not Z: the row offers
 /// it beside X, Y and Z, OK sends the saved axis and point, and picking Saved direction again
 /// after Y brings them back.

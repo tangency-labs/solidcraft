@@ -191,11 +191,12 @@ pub(crate) const PIPE_TYPES: [&str; 2] = ["Solid", "Hollow"];
 pub(crate) const SOLID_SWEEP_MOTIONS: [&str; 4] = ["path", "slide", "turn", "screw"];
 /// Their labels.
 pub(crate) const SOLID_SWEEP_MOTION_LABELS: [&str; 4] = ["Path", "Slide", "Turn", "Screw"];
-/// The world axes a Solid Sweep's window offers for a slide's direction or a turn's axis.
-pub(crate) const WORLD_AXES: [&str; 3] = ["X", "Y", "Z"];
-/// [`WORLD_AXES`] and, for an edited Solid Sweep whose direction or axis is none of
-/// them, that saved direction, so the row shows the axis the sweep uses.
-pub(crate) const WORLD_AXES_OR_SAVED: [&str; 4] = ["X", "Y", "Z", "ui.solid_sweep_saved_direction"];
+/// The world axes X, Y and Z a Solid Sweep's window offers for a slide's direction or a turn's
+/// axis and, for an edited one whose direction or axis is none of them, that saved direction, so
+/// the row shows the axis the sweep uses.
+pub(crate) const WORLD_AXES_OR_SAVED: [&str; 4] = ["forms.prototype.x", "forms.prototype.y", "forms.prototype.z", "ui.solid_sweep_saved_direction"];
+/// World Z's place in [`WORLD_AXES_OR_SAVED`], where a new window's Axis row starts.
+const WORLD_Z: usize = 2;
 /// The Axis row's place for a saved direction that is not a world axis, in [`WORLD_AXES_OR_SAVED`].
 pub(crate) const SAVED_AXIS: usize = 3;
 
@@ -418,10 +419,10 @@ crate::dialog_descriptor::dialog_descriptors! {
         } => json!({"diameter": diameter, "operation": OPS.get(*operation).copied().unwrap_or("new")});
         // A tool body carried along a path, a slide, a turn or a screw; the axis is one of the
         // world's, through the origin, in this window (the command takes any).
-        SolidSweep("solid.solid_sweep", "SOLID SWEEP", [("Tool", BODIES, false), ("Path", CURVES, true)],
+        SolidSweep("solid.solid_sweep", "SOLID SWEEP", [("ui.solid_sweep_tool", BODIES, false), ("Path", CURVES, true)],
             FeatureKind::SolidSweep { motion, axis, origin, distance, angle, pitch, operation, .. }) {
             motion: usize = 0 => solid_sweep_motion_index(*motion),
-            axis: usize = 2 => world_axis_index(solid_sweep_motion_index(*motion), axis, origin),
+            axis: usize = WORLD_Z => world_axis_index(solid_sweep_motion_index(*motion), axis, origin),
             distance: String = "10 mm".into() => distance.as_deref().map_or_else(|| "10 mm".into(), |e| shown_expr(e, ValueKind::Length)),
             angle: String = "90 deg".into() => angle.as_deref().map_or_else(|| "90 deg".into(), |e| shown_expr(e, ValueKind::Angle)),
             pitch: String = "5 mm".into() => pitch.as_deref().map_or_else(|| "5 mm".into(), |e| shown_expr(e, ValueKind::Length)),
@@ -9323,6 +9324,8 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
             f.offset.clone_from(&fresh.offset);
         }
         (Kind::Sweep { opts, .. }, Kind::Sweep { opts: fresh, .. }) => opts.direction = fresh.direction,
+        // X, Y and Z come back; the saved direction of an edited sweep belonged to that sweep.
+        (Kind::SolidSweep { axis, .. }, Kind::SolidSweep { axis: fresh, .. }) if *axis == SAVED_AXIS => *axis = *fresh,
         (
             Kind::Surface(crate::dialogs_surface::Surf::Revolve { axis, .. }),
             Kind::Surface(crate::dialogs_surface::Surf::Revolve { axis: fresh, .. }),
@@ -16910,9 +16913,13 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
         FeatureKind::SolidSweep { tool, path_sketch, path, .. } => {
             let mut d = start("solid.solid_sweep")?;
             d.kind = Kind::simple_restore(&f.kind)?;
-            if let (Some((row, saved)), Kind::SolidSweep { axis, .. }) = (solid_sweep_saved_axis(s, &f), &mut d.kind) {
+            if let Kind::SolidSweep { axis, .. } = &mut d.kind {
+                // A path has no axis to show: another motion chosen for it starts at Z.
+                let (row, saved) = solid_sweep_saved_axis(s, &f).map_or((WORLD_Z, None), |(row, saved)| (row, Some(saved)));
                 *axis = row;
-                d.extra.insert(SOLID_SWEEP_SAVED_AXIS.into(), saved);
+                if let Some(saved) = saved {
+                    d.extra.insert(SOLID_SWEEP_SAVED_AXIS.into(), saved);
+                }
             }
             if let Some(inp) = d.inputs.first_mut() {
                 inp.items = vec![Sel::Body { name: tool.0.clone() }];

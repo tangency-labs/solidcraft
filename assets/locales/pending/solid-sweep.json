@@ -2,12 +2,14 @@
   "en": {
     "cmd.solid_solid_sweep": "Solid Sweep",
     "help.solid.solid_sweep": "Carries a body along a path of sketch curves, a slide, a turn or a screw and keeps everything it passes through, as a new body or cut from or joined to others. Use it for a groove or slot milled along a tool path, or a thread cut by a form tool.",
-    "ui.solid_sweep_saved_direction": "Saved direction"
+    "ui.solid_sweep_saved_direction": "Saved direction",
+    "ui.solid_sweep_tool": "Tool"
   },
   "ar": {
     "cmd.solid_solid_sweep": "كنس صلب",
     "help.solid.solid_sweep": "يحمل جسمًا على طول مسار من منحنيات الرسم، أو انزلاق، أو دوران، أو لولب، ويحتفظ بكل ما يمر عبره، كجسم جديد أو مقطوعًا من أجسام أخرى أو مضافًا إليها. استخدمه لأخدود أو شق مفرز على طول مسار أداة، أو لسن لولب تقطعه أداة تشكيل.",
-    "ui.solid_sweep_saved_direction": "الاتجاه المحفوظ"
+    "ui.solid_sweep_saved_direction": "الاتجاه المحفوظ",
+    "ui.solid_sweep_tool": "الأداة"
   },
   "fr": {
     "cmd.solid_solid_sweep": "Balayage de solide"
@@ -15,21 +17,25 @@
   "he": {
     "cmd.solid_solid_sweep": "סחיפת גוף מוצק",
     "help.solid.solid_sweep": "נושא גוף לאורך מסלול של עקומות סקיצה, החלקה, סיבוב או בורג, ושומר כל מה שהוא עובר דרכו, כגוף חדש או כחיתוך מגופים אחרים או כחיבור אליהם. מתאים לחריץ שנכרסם לאורך מסלול כלי, או להברגה שנחתכה בכלי צורה.",
-    "ui.solid_sweep_saved_direction": "הכיוון השמור"
+    "ui.solid_sweep_saved_direction": "הכיוון השמור",
+    "ui.solid_sweep_tool": "כלי"
   },
   "ja": {
     "cmd.solid_solid_sweep": "ソリッドスイープ",
     "help.solid.solid_sweep": "ボディをスケッチ曲線のパス、スライド、回転、またはねじ運動に沿って動かし、通過した領域すべてを新しいボディとして残すか、他のボディから切り取る・結合します。ツールパスに沿って削った溝やスロット、総形工具で切ったねじに使います。",
-    "ui.solid_sweep_saved_direction": "保存された方向"
+    "ui.solid_sweep_saved_direction": "保存された方向",
+    "ui.solid_sweep_tool": "ツール"
   },
   "vi": {
     "cmd.solid_solid_sweep": "Quét khối đặc",
     "help.solid.solid_sweep": "Mang một khối dọc theo đường dẫn gồm các đường cong phác thảo, một phép trượt, một phép xoay hoặc một chuyển động vít, và giữ lại mọi vùng nó đi qua, thành khối mới hoặc cắt khỏi hay nối vào các khối khác. Dùng cho rãnh hoặc khe phay dọc theo đường chạy dao, hoặc ren cắt bằng dao định hình.",
-    "ui.solid_sweep_saved_direction": "Hướng đã lưu"
+    "ui.solid_sweep_saved_direction": "Hướng đã lưu",
+    "ui.solid_sweep_tool": "Công cụ"
   },
   "zh": {
     "cmd.solid_solid_sweep": "实体扫掠",
     "help.solid.solid_sweep": "将实体沿草图曲线路径、平移、旋转或螺旋运动移动，并保留其经过的全部区域，作为新实体，或从其他实体中切除、与其合并。用于沿刀具路径铣出的槽或缝，或用成形刀具切出的螺纹。",
-    "ui.solid_sweep_saved_direction": "已保存的方向"
+    "ui.solid_sweep_saved_direction": "已保存的方向",
+    "ui.solid_sweep_tool": "工具"
   }
 }

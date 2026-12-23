@@ -29,10 +29,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         Kind::SolidSweep { motion, axis, distance, angle, pitch, operation } => {
             let m = *motion;
             // Saved direction is offered only by an edited sweep that has one.
-            let axes: &[&str] = if saved_axis { &super::WORLD_AXES_OR_SAVED } else { &super::WORLD_AXES };
-            if *axis >= axes.len() {
-                *axis = 2;
-            }
+            let axes = &super::WORLD_AXES_OR_SAVED[..if saved_axis { super::SAVED_AXIS + 1 } else { super::SAVED_AXIS }];
             // Only the rows the motion uses, so the card has room for its message.
             let mut fields = vec![Field::choice("ss_motion", "Motion", motion, &super::SOLID_SWEEP_MOTION_LABELS)];
             if m != 0 {
