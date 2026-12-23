@@ -64,23 +64,24 @@ impl Wake for Repaint {
     }
 }
 
+/// The panic the Objective-C binding raises when AppKit cannot make a panel.
+#[cfg(any(target_os = "macos", test))]
+fn panel_unavailable(message: &str) -> bool {
+    message.contains("unexpected NULL returned from +[NSSavePanel savePanel]")
+        || message.contains("unexpected NULL returned from +[NSOpenPanel openPanel]")
+}
+
 // AppKit can return nil when constructing a native panel. The Objective-C
 // binding panics in that case; turn just this known failure into a recoverable dialog error.
 fn guard_picker<T>(f: impl FnOnce() -> T) -> Result<T, ()> {
     #[cfg(any(target_os = "macos", test))]
     {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        // Caught here and told to the user, so it is no crash to report.
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| solidcraft_engine::crash::expected(panel_unavailable, f))) {
             Ok(value) => Ok(value),
             Err(payload) => {
                 let message = payload.downcast_ref::<String>().map(String::as_str).or_else(|| payload.downcast_ref::<&str>().copied());
-                if message.is_some_and(|m| {
-                    m.contains("unexpected NULL returned from +[NSSavePanel savePanel]")
-                        || m.contains("unexpected NULL returned from +[NSOpenPanel openPanel]")
-                }) {
-                    Err(())
-                } else {
-                    std::panic::resume_unwind(payload)
-                }
+                if message.is_some_and(panel_unavailable) { Err(()) } else { std::panic::resume_unwind(payload) }
             }
         }
     }
