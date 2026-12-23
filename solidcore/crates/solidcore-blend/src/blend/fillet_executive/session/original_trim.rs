@@ -8,6 +8,7 @@ use crate::blend::fillet_geom::p1::FilletErrorType;
 use crate::blend::fillet_geom::p6::{
     TrimOriginalBody, TrimOriginalSurfacesEnv, TrimOriginalSurfacesMarks,
 };
+use crate::blend::fillet_solver::p5::edge_bounds_material;
 use crate::error::blend::BlendFailure;
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::context::{MarkLock, MarkType, ALL_MARKS};
@@ -369,11 +370,14 @@ impl FilletSession<'_> {
         )
     }
 
-    /// Whether `deleted` holds every face of the target, faces no rail rolls on among
+    /// Whether `deleted` holds every face of a surface body, faces no rail rolls on among
     /// them. A blend takes off only what lies past its rails, so such a selection has walked
     /// round the end of a rail: on a sheet's round that cuts into a hole, through the hole's
     /// wall and out by its far rim (#37602). Blends wide enough to use up every face they
     /// roll on, with no other face in the body, are not caught.
+    ///
+    /// A solid is not asked: a round can rightly use up all of it, with a small blind hole
+    /// that lies wholly in what comes off (a bar's two rims rounded to a ball).
     fn takes_the_whole_body(&self, deleted: &[FilletObject]) -> Result<bool> {
         let faces = p1::faces(self.objects.target, None)?;
         let all_go = faces.iter().all(|&face| {
@@ -384,6 +388,11 @@ impl FilletSession<'_> {
         });
         if !all_go {
             return Ok(false);
+        }
+        for edge in p1::edges(self.objects.target, None)? {
+            if edge_bounds_material(self.objects.target, edge)? {
+                return Ok(false);
+            }
         }
         let mut rolled_on = Vec::new();
         for &solver in &self.executive.solvers {

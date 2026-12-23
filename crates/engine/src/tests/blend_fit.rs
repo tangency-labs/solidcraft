@@ -2443,3 +2443,22 @@ fn a_sheet_round_cutting_into_a_hole_keeps_the_faces() {
     let total: f64 = areas.iter().sum();
     assert!(rel(total, 2448.0 + 55.42 * PI) < 1e-6, "{total}");
 }
+
+/// #37602: a bar of radius 12 and height 24 with a blind hole of radius 0.24, 1.06 deep, in its
+/// bottom, 6.22 from the axis. Rounds of 12 on both rims make the bar a ball centred 12 up, whose
+/// surface is at least 1.9 above the bottom as far out as the hole reaches (6.46:
+/// 12 − √(144 − 6.46²)), so the hole goes with what the rounds take off. Every face of the bar is
+/// used up, rightly, and the solid left is the ball, 4/3·π·12³ = 2304π.
+#[test]
+fn rounds_that_make_a_bar_a_ball_take_a_blind_hole_with_them() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 12, "height": 24, "operation": "new", "body_name": "A"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [3.431672368149989, 5.186705272574194, -1], "radius": 0.24, "height": 2.06, "operation": "cut", "targets": ["A"]}),
+    );
+    run(&mut s, "solid.fillet", json!({"body": "A", "edges": [[-12, 0, 0], [-12, 0, 24]], "radius": 12}));
+    let v = volume(&mut s);
+    assert!(rel(v, 2304.0 * PI) < 1e-6, "{v}");
+}
