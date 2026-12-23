@@ -1220,8 +1220,12 @@ fn vertex_reach(b: &brep::Brep, edge: &brep::Edge, t: f64) -> f64 {
     };
     let [t0, t1] = edge.interval;
     if matches!(edge.curve, Curve::Line { .. }) {
-        // `max` and `min` also turn the NaN of an empty interval into a number.
-        let s = ((t - t0) / (t1 - t0)).max(0.0).min(1.0);
+        // An empty interval is all start: its quotient is no number.
+        let s = if t1 > t0 {
+            ((t - t0) / (t1 - t0)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         tolerance(0) * (1.0 - s) + tolerance(1) * s
     } else if t <= t0 {
         tolerance(0)
