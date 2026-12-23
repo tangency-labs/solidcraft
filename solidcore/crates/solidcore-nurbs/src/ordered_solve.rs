@@ -118,12 +118,6 @@ impl Band {
         }
         r.checked_mul(self.bw + 1)?.checked_add(s - r)
     }
-    fn get(&self, r: usize, s: usize) -> f64 {
-        self.index(r, s)
-            .and_then(|i| self.a.get(i))
-            .copied()
-            .unwrap_or(0.0)
-    }
     /// Add `v` at `(r, s)` with `r ≤ s` (the lower half is the same by symmetry: callers adding
     /// a full outer product reach each stored entry once through `r ≤ s`).
     pub fn add(&mut self, r: usize, s: usize, v: f64) {
@@ -291,24 +285,32 @@ impl Band {
         if b.len() != n {
             return refuse(LinearSolveFailure::InvalidShape);
         }
-        // Uᵀ·y = b, then U·x = y.
-        for r in 0..n {
-            let mut v = b.get(r).copied().unwrap_or(0.0);
-            for k in r.saturating_sub(bw)..r {
-                v -= self.get(k, r) * b.get(k).copied().unwrap_or(0.0);
-            }
-            if let Some(x) = b.get_mut(r) {
-                *x = v / self.get(r, r);
+        // Uᵀ·y = b, then U·x = y. (The first by rows of U: an entry of b is changed by the
+        // same subtractions in the same order as by its column, on contiguous entries.)
+        for (r, urow) in self.a.chunks_exact(bw + 1).enumerate() {
+            let Some(([x], after)) = b.get_mut(r..).and_then(|b| b.split_first_chunk_mut()) else {
+                break;
+            };
+            let Some((d, urow)) = urow.split_first() else {
+                break;
+            };
+            *x /= *d;
+            for (v, u) in after.iter_mut().zip(urow) {
+                *v -= u * *x;
             }
         }
-        for r in (0..n).rev() {
-            let mut v = b.get(r).copied().unwrap_or(0.0);
-            for s in r + 1..(r + bw + 1).min(n) {
-                v -= self.get(r, s) * b.get(s).copied().unwrap_or(0.0);
+        for (r, urow) in self.a.chunks_exact(bw + 1).enumerate().rev() {
+            let Some(([x], after)) = b.get_mut(r..).and_then(|b| b.split_first_chunk_mut()) else {
+                continue;
+            };
+            let Some((d, urow)) = urow.split_first() else {
+                continue;
+            };
+            let mut v = *x;
+            for (s, u) in after.iter().zip(urow) {
+                v -= u * s;
             }
-            if let Some(x) = b.get_mut(r) {
-                *x = v / self.get(r, r);
-            }
+            *x = v / *d;
         }
         if b.iter().any(|x| !x.is_finite()) {
             return refuse(LinearSolveFailure::FitNonFinite);
@@ -341,24 +343,53 @@ struct Cell<'a> {
 /// after the panel's), each panel row in order as [`Band::factor_alone`] subtracts it.
 fn subtract_block(panel: &[f64], p0: usize, rows: &mut [f64], b0: usize, n: usize, bw: usize) {
     let w = bw + 1;
-    let held = rows.len() / w;
-    for (i, urow) in panel.chunks_exact(w).enumerate() {
-        let r = p0 + i;
-        let end = (r + bw + 1).min(n);
-        for s in b0.max(r + 1)..end.min(b0 + held) {
-            let us = urow.get(s - r).copied().unwrap_or(0.0);
+    for (s, dst) in (b0..n).zip(rows.chunks_exact_mut(w)) {
+        // The panel's rows that reach row s, each from its entry in column s, that entry with it.
+        let mut reaching = [(0.0, [].as_slice()); BLOCK];
+        let mut held = 0;
+        for (r, urow) in (p0..s).zip(panel.chunks_exact(w)) {
+            let end = (r + bw + 1).min(n);
+            let Some(src) = (s < end).then(|| urow.get(s - r..end - r)).flatten() else {
+                continue;
+            };
+            let us = src.first().copied().unwrap_or(0.0);
             if us == 0.0 {
                 continue;
             }
-            let len = end - s;
-            let at = (s - b0) * w;
-            let (Some(dst), Some(src)) = (rows.get_mut(at..at + len), urow.get(s - r..s - r + len))
-            else {
-                continue;
-            };
-            for (x, y) in dst.iter_mut().zip(src) {
+            if let Some(slot) = reaching.get_mut(held) {
+                *slot = (us, src);
+                held += 1;
+            }
+        }
+        let mut fours = reaching.get(..held).unwrap_or(&[]).chunks_exact(4);
+        for four in fours.by_ref() {
+            if let &[a, b, c, d] = four {
+                subtract_four(dst, [a, b, c, d]);
+            }
+        }
+        for (us, src) in fours.remainder() {
+            for (x, y) in dst.iter_mut().zip(*src) {
                 *x -= us * y;
             }
+        }
+    }
+}
+
+/// Subtract four rows, each times its number, from `dst`, one after another at every entry
+/// (the same bits as a pass over `dst` for each): in one pass where all four reach, so an
+/// entry is read and written once, then each row's entries past the shortest.
+fn subtract_four(dst: &mut [f64], rows: [(f64, &[f64]); 4]) {
+    let [(a, ra), (b, rb), (c, rc), (d, rd)] = rows;
+    let common = [ra, rb, rc, rd]
+        .iter()
+        .fold(dst.len(), |least, row| least.min(row.len()));
+    let (all, past) = dst.split_at_mut(common);
+    for ((((x, ya), yb), yc), yd) in all.iter_mut().zip(ra).zip(rb).zip(rc).zip(rd) {
+        *x = *x - a * ya - b * yb - c * yc - d * yd;
+    }
+    for (u, row) in rows {
+        for (x, y) in past.iter_mut().zip(row.iter().skip(common)) {
+            *x -= u * y;
         }
     }
 }

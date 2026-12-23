@@ -280,6 +280,9 @@ const CLEAR: f64 = 1e-6;
 /// `1e-7` mm while the piece still runs along the bend (#35449).
 const ON_LINE: f64 = 2e-5;
 
+/// The grid (mm) the pieces are laid on (see [`on_grid`]): a corner this near a line is on it.
+const ON_GRID: f64 = 1e-9;
+
 /// Shortest edge (mm) along a zone's tangent line that still counts as running along it.
 /// Kept separate from [`ON_LINE`] at the pre-#35449 `1e-7` mm threshold so short exact contacts
 /// between `1e-7` and `2e-5` mm are still sorted as running along the line.
@@ -363,7 +366,13 @@ pub(crate) fn pieces(dev: &Development, seeds: &[RegionOrigins], rips: &[Option<
     // A cut clear inside one piece is a hole of it as it is, its curves kept; the rest are cut
     // from every piece they reach. A cut that came clear of the pieces but meets what the others
     // cut from them is cut the same way, after them.
-    let cuts: Vec<Region2> = dev.cuts.iter().map(on_grid).collect();
+    // A cut's corner a hair off a bend's line goes onto it first: the planar booleans would draw
+    // each piece's corner there part of the way to it, the panel's and the zone's to two places,
+    // and the folded pieces would not meet (#37952).
+    let lines: Vec<[Vec2; 2]> = dev.zones.iter().flat_map(|z| [z.near, z.far]).collect();
+    let onto = |l: &Loop2| Loop2 { segs: cad_geom::sketch::loop_corners_onto_lines(&l.segs, &lines, ON_LINE, ON_GRID) };
+    let cuts: Vec<Region2> =
+        dev.cuts.iter().map(|c| on_grid(&Region2 { outer: onto(&c.outer), holes: c.holes.iter().map(&onto).collect() })).collect();
     let (inside, across): (Vec<&Region2>, Vec<&Region2>) = cuts.iter().partition(|c| pieces.geometry.iter().any(|(_, r)| holds_clear(r, c)));
     let mut out = cut_from(pieces, &across, work)?;
     let mut late = Vec::new();

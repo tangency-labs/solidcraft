@@ -2845,6 +2845,83 @@ fn a_cylinder_lying_across_the_axis_is_turned() {
     assert!(wrong.is_empty(), "{wrong:?}");
 }
 
+/// A box 10 x 6 x 4 with an edge on the z axis, turned about it by `t`. Every radius up to the
+/// far corner's, `r^2 = 10^2 + 6^2`, is covered over one arc, `t` longer than the box's own: the
+/// volume is the box's and `t r^2 / 2` over the height.
+#[test]
+fn a_box_with_an_edge_on_the_axis_is_turned() {
+    let mut wrong = Vec::new();
+    for turned in [30.0, 90.0, 120.0, 180.0, 200.0, 270.0] {
+        let tool = make_box([0.0; 3], [10.0, 6.0, 4.0]).unwrap();
+        let expected = 4.0 * (60.0 + 0.5 * degrees(turned) * 136.0);
+        for up in [1.0, -1.0] {
+            let motion = Motion::Turn {
+                point: [0.0; 3],
+                axis: [0.0, 0.0, up],
+                angle: degrees(turned),
+            };
+            let made =
+                swept_volume(&tool, &motion).map(|b| (b.volume(1e-9).unwrap(), b.check_solid()));
+            println!("{turned} {up}: {made:?}, expected {expected}");
+            if !matches!(&made, Ok((v, Ok(()))) if (v - expected).abs() < 1e-6) {
+                wrong.push((turned, up));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// Two four-sided prisms with a side a hair off the axis, and off it by more than the tolerance:
+/// that side sweeps a wall of its own, and is not taken for one on the axis.
+///
+/// The turn by `t` lengthens the arc of each circle about the axis in the section by `t`, from
+/// the nearest corner at `q` to the farthest at `R`: the section's area and `t (R^2 - q^2) / 2`.
+/// In the first, the foot of the axis on the side from (9.593, 0) is on that side, `d` = 8.985
+/// away, and the turn closes the gap over it, up to the corner at `r` = 9.593: a circle's segment
+/// more, `r^2 (f - sin f) / 2` for `f = 2 acos(d / r)`.
+#[test]
+fn a_prism_a_hair_off_the_axis_is_turned() {
+    let mut wrong = Vec::new();
+    for (section, height, turned, up, expected) in [
+        (
+            [[1e-4, 0.0], [9.593, 0.0], [6.294, 8.817], [1e-4, 4.323]],
+            11.288,
+            120.0,
+            1.0,
+            2_049.130_857_797,
+        ),
+        (
+            [[2e-5, 0.0], [4.83, 0.0], [9.891, 4.75], [2e-5, 2.19]],
+            8.656,
+            102.841,
+            -1.0,
+            1_128.314_871_179,
+        ),
+    ] {
+        let corners = section.map(|[x, y]| [x, y, 0.0]);
+        let tool = extrude(
+            &polygon(&corners),
+            [0.0, 0.0, 1.0],
+            height,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let motion = Motion::Turn {
+            point: [0.0; 3],
+            axis: [0.0, 0.0, up],
+            angle: degrees(turned),
+        };
+        let made = swept_volume(&tool, &motion).map(|b| (b.volume(1e-9).unwrap(), b.check_solid()));
+        println!("{turned}: {made:?}, expected {expected}");
+        if !matches!(&made, Ok((v, Ok(()))) if (v - expected).abs() < 1e-7) {
+            wrong.push(turned);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
 /// The parts of the same cylinder's turn, apart ([`swept_parts`]): each a solid no larger than the
 /// sweep, and every point the cylinder passes through is in one of them.
 #[test]

@@ -1169,10 +1169,27 @@ fn assemble(
             }
         }
     }
+    // what a turn leaves in place: the vertices on its axis, and the straight edges along it.
+    // Such an edge sweeps no wall, and the carried face has it, and the vertices, in common with
+    // what is kept
+    let still: Vec<bool> = record
+        .vertices
+        .iter()
+        .map(|v| kernel::stays(motion, v.point, record.tolerance))
+        .collect();
+    let stays = |v: u32| still.get(v as usize) == Some(&true);
+    let edge_stays: Vec<bool> = record
+        .edges
+        .iter()
+        .map(|e| {
+            matches!(e.curve, solidcore_record::brep::Curve::Line { .. })
+                && e.vertices.into_iter().all(stays)
+        })
+        .collect();
     let walled: Vec<(usize, (usize, bool))> = carried_uses
         .iter()
         .filter_map(|(&e, uses)| match uses.as_slice() {
-            [one] => Some((e, *one)),
+            [one] if edge_stays.get(e) != Some(&true) => Some((e, *one)),
             _ => None,
         })
         .collect();
@@ -1195,15 +1212,31 @@ fn assemble(
     let index = |n: usize| u32::try_from(n).map_err(|_| Error::Exception);
     let mut kept_vertex = vec![None; nv];
     let mut moved_vertex = vec![None; nv];
-    for (map, marks, source) in [
-        (&mut kept_vertex, &vertex_kept, record),
-        (&mut moved_vertex, &vertex_carried, moved),
+    for (carry, marks, source) in [
+        (false, &vertex_kept, record),
+        (true, &vertex_carried, moved),
     ] {
-        for ((slot, &mark), vertex) in map.iter_mut().zip(marks).zip(&source.vertices) {
-            if mark {
-                *slot = Some(index(out.vertices.len())?);
-                out.vertices.push(vertex.clone());
+        for (v, (&mark, vertex)) in marks.iter().zip(&source.vertices).enumerate() {
+            if !mark {
+                continue;
             }
+            let shared = kept_vertex
+                .get(v)
+                .copied()
+                .flatten()
+                .filter(|_| still.get(v) == Some(&true));
+            let at = if let Some(at) = shared {
+                at
+            } else {
+                out.vertices.push(vertex.clone());
+                index(out.vertices.len() - 1)?
+            };
+            let map = if carry {
+                &mut moved_vertex
+            } else {
+                &mut kept_vertex
+            };
+            *map.get_mut(v).ok_or(Error::Exception)? = Some(at);
         }
     }
     let lookup = |map: &[Option<u32>], i: u32| -> Result<u32> {
@@ -1214,12 +1247,26 @@ fn assemble(
     };
     let mut kept_edge = vec![None; ne];
     let mut moved_edge = vec![None; ne];
-    for (marks, source, edge_map, vertex_map) in [
-        (&edge_kept, record, &mut kept_edge, &kept_vertex),
-        (&edge_carried, moved, &mut moved_edge, &moved_vertex),
+    for (marks, source, edge_map, vertex_map, shared) in [
+        (&edge_kept, record, &mut kept_edge, &kept_vertex, None),
+        (
+            &edge_carried,
+            moved,
+            &mut moved_edge,
+            &moved_vertex,
+            Some(&edge_kept),
+        ),
     ] {
-        for ((slot, &mark), source_edge) in edge_map.iter_mut().zip(marks).zip(&source.edges) {
-            if mark {
+        for (e, ((slot, &mark), source_edge)) in edge_map
+            .iter_mut()
+            .zip(marks)
+            .zip(&source.edges)
+            .enumerate()
+        {
+            // an edge that stays is the kept one, below
+            let shared = edge_stays.get(e) == Some(&true)
+                && shared.is_some_and(|kept| kept.get(e) == Some(&true));
+            if mark && !shared {
                 let mut edge = source_edge.clone();
                 let [a, b] = edge.vertices;
                 edge.vertices = [lookup(vertex_map, a)?, lookup(vertex_map, b)?];
@@ -1229,6 +1276,11 @@ fn assemble(
             }
         }
     }
+    for (e, slot) in moved_edge.iter_mut().enumerate() {
+        if slot.is_none() && edge_stays.get(e) == Some(&true) {
+            *slot = kept_edge.get(e).copied().flatten();
+        }
+    }
     let mut path_edge = vec![None; nv];
     for (v, ((slot, &on), vertex)) in path_edge
         .iter_mut()
@@ -1236,7 +1288,7 @@ fn assemble(
         .zip(&record.vertices)
         .enumerate()
     {
-        if on {
+        if on && still.get(v) != Some(&true) {
             let path = kernel::path(motion, vertex.point, record.tolerance, record.tolerance)
                 .map_err(refused)?;
             let curve = solidcore_convert::record_curve(path).map_err(invalid)?;
@@ -1311,6 +1363,8 @@ fn assemble(
             _ => kernel::wall_carrier(motion, &along, t),
         };
         let wall = kernel::wall(motion, &along, t, record.tolerance).map_err(refused)?;
+        let [start, end] = source.vertices;
+        let meets_axis = stays(start) || stays(end);
         // a flat wall is the plane it lies in, its trims the kernel's
         let sphere = if spheres {
             sphere_of(source, motion)?
@@ -1328,6 +1382,8 @@ fn assemble(
                 flat.push(index(out.faces.len())?);
                 (plane, domain, true, true)
             }
+            // a wall that closes to a point on the axis is built only flat: a sector
+            (None, None) if meets_axis => return Err(refused(Refusal::OnAxis)),
             (None, None) => (wall, [t, unit], false, true),
         };
         let surface = solidcore_convert::record_surface(surface).map_err(invalid)?;
@@ -1347,29 +1403,31 @@ fn assemble(
             ),
             None => (surface, None),
         };
-        let [start, end] = source.vertices;
-        let mut edges = vec![
-            OrientedEdge {
-                edge: lookup(&kept_edge, index(e)?)?,
-                forward: true,
-                pcurve: segment(t, [t[0], 0.0], [t[1], 0.0]),
-            },
-            OrientedEdge {
+        let mut edges = vec![OrientedEdge {
+            edge: lookup(&kept_edge, index(e)?)?,
+            forward: true,
+            pcurve: segment(t, [t[0], 0.0], [t[1], 0.0]),
+        }];
+        // an end on the axis has no path: the wall comes to a point there
+        if !stays(end) {
+            edges.push(OrientedEdge {
                 edge: lookup(&path_edge, end)?,
                 forward: true,
                 pcurve: segment(unit, [t[1], 0.0], [t[1], 1.0]),
-            },
-            OrientedEdge {
-                edge: lookup(&moved_edge, index(e)?)?,
-                forward: false,
-                pcurve: segment(t, [t[0], 1.0], [t[1], 1.0]),
-            },
-            OrientedEdge {
+            });
+        }
+        edges.push(OrientedEdge {
+            edge: lookup(&moved_edge, index(e)?)?,
+            forward: false,
+            pcurve: segment(t, [t[0], 1.0], [t[1], 1.0]),
+        });
+        if !stays(start) {
+            edges.push(OrientedEdge {
                 edge: lookup(&path_edge, start)?,
                 forward: false,
                 pcurve: segment(unit, [t[0], 0.0], [t[0], 1.0]),
-            },
-        ];
+            });
+        }
         // a sphere whose normal is the other way: its loop runs the other way round
         if !natural {
             edges.reverse();

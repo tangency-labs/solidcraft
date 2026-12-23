@@ -29,6 +29,7 @@ pub mod chain;
 pub mod chord_step;
 pub mod circle_points;
 pub mod constraint;
+pub mod cover;
 pub mod cylinder;
 pub mod det;
 pub mod dimension;
