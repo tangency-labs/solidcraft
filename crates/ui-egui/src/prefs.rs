@@ -4072,14 +4072,14 @@ fn without_refused(
 /// followed file (`theme_followed`, `theme_follow_error`).
 /// A setting that can't be taken doesn't stop the others: they are set, and the call then fails
 /// with an error that names the refused one. Nothing is done when none can be taken, or when the
-/// call also presses a button, answers the offer, or changes themes or their options.
+/// call also restarts the graphics, answers the offer, or changes themes or their options.
 pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     // Stage every fallible preference operation before dialogs, document actions or writes.
     let mut rest = p.as_object().cloned().ok_or("preferences must be an object")?;
-    // An action, or a theme with its own options, goes with the settings sent beside it.
-    let whole_only = ["button", "stand_up", "forget_stand_up", "theme_import", "theme_remove", "theme_follow", "theme_options"]
-        .iter()
-        .any(|key| rest.contains_key(*key));
+    // These go with the settings sent beside them, all or nothing.
+    let whole_only =
+        ["stand_up", "forget_stand_up", "theme_import", "theme_remove", "theme_follow", "theme_options"].iter().any(|key| rest.contains_key(*key))
+            || rest.get("button").and_then(serde_json::Value::as_str) == Some("restart_graphics");
     let page = rest
         .remove("open")
         .map(|page| {
@@ -8743,9 +8743,14 @@ mod tests {
         let now = &h.app.preferences;
         assert_eq!((now.length_decimals, now.zoom_reverse, now.mass_unit.as_str()), (4, true, "kg"));
 
-        // Nothing to take, or a button in the same call: nothing changes.
+        // The same with the dialog's Apply in the call.
+        let out = h.call("ui.prefs", json!({"length_decimals": 5, "mass_unit": "oz", "open": "Design", "button": "apply"}));
+        assert!(out["error"].as_str().is_some_and(|error| error.contains("mass_unit")), "{out}");
+        assert_eq!((h.app.preferences.length_decimals, h.app.preferences.mass_unit.as_str()), (5, "kg"));
+
+        // Nothing to take, or an action that goes with its settings: nothing changes.
         let before = h.app.preferences.clone();
-        for refused in [json!({"mass_unit": "oz", "no_such_setting": 1}), json!({"length_decimals": 2, "mass_unit": "oz", "button": "ok"})] {
+        for refused in [json!({"mass_unit": "oz", "no_such_setting": 1}), json!({"length_decimals": 2, "mass_unit": "oz", "forget_stand_up": true})] {
             let out = h.call("ui.prefs", refused);
             assert!(out["error"].as_str().is_some_and(|error| !error.contains("were applied")), "{out}");
             assert_eq!(h.app.preferences, before);
