@@ -89,13 +89,13 @@
 //! and the ball's seam turned (solidcraft#32241). A plain split point on any other picked rim is
 //! left: a rod's end rounded by its length has the rod's foot just within the cross-section.
 //!
-//! **A chamfer's end that runs over a seam.** A chamfer trimmed at an end of the chain by the
-//! faces there runs on past that end, as far along the side edge as it reaches from the chain
-//! edge's curve carried on. Where the seam of the chain's own cylinder or cone ends on that side
-//! edge within that reach, the end runs over the seam, and the face is turned as above, however
-//! the chain is split ([`seams_under_end`]): a hole's rim on a slanted flat face, picked up to the
-//! face's edge, with the hole's seam on the rim of the face past it (solidcraft#38020). Asked for
-//! chamfers only ([`chamfer_off_seams`]).
+//! **A chamfer that does not hold its setback across a seam.** Where a chamfer held at every
+//! station is refused as it stands, it is built once more with the seams cleared
+//! ([`with_seams_cleared`]) before anything else takes its place (solidcraft#38020). Then two
+//! picked pieces that a cylinder's or cone's seam alone splits are joined whatever their length,
+//! and a face whose seam a chamfer's end would run over is turned too ([`seams_under_end`]): a
+//! hole's rim on a slanted flat face, picked up to the face's edge, with the hole's seam on the
+//! rim of the face past it. A chamfer that builds as it stands is not touched.
 //!
 //! **A piece that is not picked.** Where a picked edge ends at a seam split's vertex and its
 //! curve runs on into a piece that is not picked ([`across_seam_split`]), the split is joined
@@ -241,35 +241,6 @@ pub fn chain_off_short_seam_pieces(
     along: &[FaceId],
     length: PieceLength,
 ) -> Result<Option<Vec<(usize, EdgeId)>>> {
-    off_seams(k, b, edges, reach, along, length, false)
-}
-
-/// [`chain_off_short_seam_pieces`] for a chamfer, which also takes the chain's faces off the
-/// seams its ends would run over (module docs, "A chamfer's end that runs over a seam").
-///
-/// # Errors
-/// As [`chain_off_short_seam_pieces`].
-pub fn chamfer_off_seams(
-    k: &mut Kernel,
-    b: &mut Brep,
-    edges: &[EdgeId],
-    reach: &[f64],
-    along: &[FaceId],
-    length: PieceLength,
-) -> Result<Option<Vec<(usize, EdgeId)>>> {
-    off_seams(k, b, edges, reach, along, length, true)
-}
-
-/// [`chain_off_short_seam_pieces`], or with `chamfer` [`chamfer_off_seams`].
-fn off_seams(
-    k: &mut Kernel,
-    b: &mut Brep,
-    edges: &[EdgeId],
-    reach: &[f64],
-    along: &[FaceId],
-    length: PieceLength,
-    chamfer: bool,
-) -> Result<Option<Vec<(usize, EdgeId)>>> {
     let Pieces {
         faces,
         splits,
@@ -277,7 +248,7 @@ fn off_seams(
         through,
         joins,
         points,
-    } = pieces(k, b, edges, reach, along, length, chamfer)?;
+    } = pieces(k, b, edges, reach, along, length)?;
     if faces.is_empty()
         && splits.is_empty()
         && through.is_empty()
@@ -605,32 +576,6 @@ pub fn short_seam_piece_faces(
     reach: &[f64],
     length: PieceLength,
 ) -> Result<Vec<FaceId>> {
-    seam_faces_of(k, b, edges, reach, length, false)
-}
-
-/// The faces [`chamfer_off_seams`] would turn or join, as [`short_seam_piece_faces`].
-///
-/// # Errors
-/// As [`short_seam_piece_faces`].
-pub fn chamfer_seam_piece_faces(
-    k: &Kernel,
-    b: &mut Brep,
-    edges: &[EdgeId],
-    reach: &[f64],
-    length: PieceLength,
-) -> Result<Vec<FaceId>> {
-    seam_faces_of(k, b, edges, reach, length, true)
-}
-
-/// [`short_seam_piece_faces`], or with `chamfer` [`chamfer_seam_piece_faces`].
-fn seam_faces_of(
-    k: &Kernel,
-    b: &mut Brep,
-    edges: &[EdgeId],
-    reach: &[f64],
-    length: PieceLength,
-    chamfer: bool,
-) -> Result<Vec<FaceId>> {
     let Pieces {
         mut faces,
         splits,
@@ -638,7 +583,7 @@ fn seam_faces_of(
         joins,
         points,
         ..
-    } = pieces(k, b, edges, reach, &[], length, chamfer)?;
+    } = pieces(k, b, edges, reach, &[], length)?;
     for (v, _) in points {
         if let Some(&at) = vertex::edges(b, v, None)?.first() {
             faces.extend(edge::faces(b, at, None)?);
@@ -698,7 +643,6 @@ fn pieces(
     reach: &[f64],
     along: &[FaceId],
     length: PieceLength,
-    chamfer: bool,
 ) -> Result<Pieces> {
     if !(reach.len() == 1 || reach.len() == edges.len()) {
         return Err(SolidError::invalid_input(
@@ -719,6 +663,7 @@ fn pieces(
         ));
     }
     let reach_of = |i: usize| reach.get(if reach.len() == 1 { 0 } else { i }).copied();
+    let cleared = seams_cleared();
     // every edge's size: the name reach is one edge's size further down
     let reaches = reach;
     let tol_deg = k.tolerances.ang_tol_deg;
@@ -752,7 +697,7 @@ fn pieces(
         let (start, end) = edge::start_end_vertices(b, e)?;
         for at in [start, end].into_iter().flatten() {
             if let Some(r) = reach_of(i) {
-                if chamfer {
+                if cleared {
                     for f in seams_under_end(k, b, e, at, edges, r)? {
                         if !out.faces.contains(&f) {
                             out.faces.push(f);
@@ -897,14 +842,17 @@ fn pieces(
             // beside it comes back over the cross-section there
             let seam_faces = seam_faces_at(k, b, at, e, n)?;
             let mut ball = split.is_none() && seam_faces.is_empty();
+            let mut cones = !seam_faces.is_empty();
             for &f in &seam_faces {
                 let kind = b.face(f)?.surface.as_ref().map(Surface::kind);
                 ball |= matches!(kind, Some(SurfaceKind::Sphere(_)));
+                cones &= matches!(kind, Some(SurfaceKind::Cone(_)));
             }
             let short = if ball {
                 section_cut(k, b, e, at, edges, reach)?
             } else {
-                within_corner_reach(k, b, e, at, edges, reach)?
+                (cleared && split.is_none() && cones)
+                    || within_corner_reach(k, b, e, at, edges, reach)?
                     || within_corner_reach(k, b, n, at, edges, reach)?
                     || (length == PieceLength::AnyConcave
                         && is_concave_edge(k, b, e)?
@@ -1860,6 +1808,31 @@ pub fn with_swept_walls<T>(f: impl FnOnce() -> T) -> T {
         }
     }
     let _restore = Restore(SWEPT_WALLS.with(|c| c.replace(true)));
+    f()
+}
+
+std::thread_local! {
+    /// [`with_seams_cleared`] is running on this thread.
+    static SEAMS_CLEARED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether [`with_seams_cleared`] is running on this thread.
+fn seams_cleared() -> bool {
+    SEAMS_CLEARED.with(std::cell::Cell::get)
+}
+
+/// `f`, with the chains it blends on this thread taken off a cylinder's or cone's seam that
+/// splits them or lies under their ends, however long the pieces (module docs, "A chamfer that
+/// does not hold its setback across a seam").
+pub fn with_seams_cleared<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            SEAMS_CLEARED.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(SEAMS_CLEARED.with(|c| c.replace(true)));
     f()
 }
 

@@ -95,13 +95,17 @@ fn hole_drilled() -> f64 {
 const TAKEN_1_444: f64 = 25.834;
 const TAKEN_0_6: f64 = 4.038;
 
-/// #38020: the hole's seam lies on the top face's rim, or on the slanted one near its end,
-/// according to `turn`. At turns of 0, 20, and 80 the chamfer's end runs over it, and the chamfer
-/// there took 8.153 where it takes 25.834.
+/// #38020: `turn` moves the hole's seam round the rim. At turns of 0, 20, and 80 it lies on the
+/// top face's rim under the chamfer's end, and at 180, 240, 280, and 320 it splits the slanted rim
+/// into two long pieces: the chamfer took from 8.153 to 19.234 there, where it takes 25.834. At 40
+/// and 340 it was right. The chamfer is one face, beside the eight of the drilled block.
 #[test]
 fn a_chamfer_on_a_holes_rim_has_its_size_where_its_end_runs_over_the_seam() {
-    for turn in [0.0, 20.0, 40.0, 80.0, 340.0] {
-        let got = hole_drilled() - volume(&mut hole_rim_chamfered(turn, 1.444));
+    for turn in [0.0, 20.0, 40.0, 80.0, 180.0, 240.0, 280.0, 320.0, 340.0] {
+        let mut s = hole_rim_chamfered(turn, 1.444);
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["total"]["faces"], 9, "turned {turn}: {m}");
+        let got = hole_drilled() - volume(&mut s);
         assert!((got - TAKEN_1_444).abs() < 2e-3, "turned {turn}: took {got}");
     }
     let got = hole_drilled() - volume(&mut hole_rim_chamfered(0.0, 0.6));

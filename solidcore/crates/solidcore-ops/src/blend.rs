@@ -86,8 +86,8 @@ use solidcore::blend::pinched_wall::{
 use solidcore::blend::round_room::rounds_cross;
 use solidcore::blend::rounds_run_into::rounds_run_into;
 use solidcore::blend::seam_pieces::{
-    chain_off_short_seam_pieces, chamfer_off_seams, chamfer_seam_piece_faces,
-    short_seam_piece_faces, swept_walls, with_swept_walls, PieceLength,
+    chain_off_short_seam_pieces, short_seam_piece_faces, swept_walls, with_seams_cleared,
+    with_swept_walls, PieceLength,
 };
 use solidcore::blend::touching_faces::{plan as touching_plan, round_face, TouchingRound};
 use solidcore::error::blend::BlendFailure;
@@ -7113,8 +7113,7 @@ fn blend_on_body_inner(
             // a closed face's seam that touches the chain, or cuts off a piece of it no longer
             // than the chamfer reaches: moved off the chain first, on a copy, the pieces joined,
             // as for the rounds below (#19691, solidcore#3474)
-            // and a seam one of its ends would run over (solidcraft#38020)
-            let off = off_short_seam_pieces(k, b, &picked, &picked, each, trim.pieces, true)?;
+            let off = off_short_seam_pieces(k, b, &picked, &picked, each, trim.pieces)?;
             let (picked, each) = match off {
                 Some(off) => {
                     *b = off.body;
@@ -7232,7 +7231,7 @@ fn blend_on_body_inner(
     // off no longer than the blend reaches, or a seam that touches the chain: the seam moved off
     // the chain first, on a copy, the pieces joined (#19691, #23648, #19689, solidcore#3474)
     let (picked, sizes, asked, places, remapped_turns) =
-        match off_short_seam_pieces(k, b, &picked, &asked, &sizes, trim.pieces, false)? {
+        match off_short_seam_pieces(k, b, &picked, &asked, &sizes, trim.pieces)? {
             Some(off) => {
                 *b = off.body;
                 let sizes = off
@@ -7636,8 +7635,7 @@ struct OffSeamPieces {
 /// of closed faces where a seam's vertex cuts off a piece of it no longer than its size (or, for
 /// [`PieceLength::AnyConcave`], a concave piece of any length), or
 /// where a seam touches it at a vertex ([`chain_off_short_seam_pieces`]; a size is how far a
-/// round reaches from its edge at a right wedge), and for a `chamfer` off the seams its ends would
-/// run over too ([`chamfer_off_seams`]), with each pick as it is on the copy and its
+/// round reaches from its edge at a right wedge), with each pick as it is on the copy and its
 /// place in `picked`, and `asked` as the copy's edges.
 /// `None`, nothing copied, where no seam cuts off such a piece or touches the chain; `None` too
 /// where the turn fails: a seam is only the surface's parameterisation, and the body is blended
@@ -7652,17 +7650,11 @@ fn off_short_seam_pieces(
     asked: &[EdgeId],
     sizes: &[f64],
     length: PieceLength,
-    chamfer: bool,
 ) -> solidcore::Result<Option<OffSeamPieces>> {
     if sizes.len() != picked.len() || !sizes.iter().all(|&s| size_ok(s)) {
         return Ok(None);
     }
-    let faces = if chamfer {
-        chamfer_seam_piece_faces(k, b, picked, sizes, length)?
-    } else {
-        short_seam_piece_faces(k, b, picked, sizes, length)?
-    };
-    if faces.is_empty() {
+    if short_seam_piece_faces(k, b, picked, sizes, length)?.is_empty() {
         return Ok(None);
     }
     // a copy's ids are its own: the picks are mapped through the copy
@@ -7684,12 +7676,7 @@ fn off_short_seam_pieces(
                 .unwrap_or(a)
         })
         .collect();
-    let turn = if chamfer {
-        chamfer_off_seams
-    } else {
-        chain_off_short_seam_pieces
-    };
-    match turn(k, &mut c, &picks, sizes, &[], length) {
+    match chain_off_short_seam_pieces(k, &mut c, &picks, sizes, &[], length) {
         Ok(Some(kept)) => Ok(Some(OffSeamPieces {
             body: c,
             kept,
@@ -10071,6 +10058,11 @@ fn chamfer_sides_impl_in(
 /// past its limit as the radius varies (`fillets/chamfer-slot-back-wall-across-a-rounded-groove-0-4`).
 /// There the chamfer keeps main's offset, its setback varying with the wedge, rather than being
 /// refused. A cancellation, a fuel limit or a body changed meanwhile ends it at once.
+///
+/// Before that, `attempt` runs once more with the seams cleared ([`with_seams_cleared`]): a
+/// cylinder's seam is only its parameterisation, and one that splits the chain or lies under its
+/// end must not cost the chamfer its setback (solidcraft#38020). Where that is refused too, the
+/// rest goes as if it had not run.
 fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result<T> {
     use solidcore::blend::fillet_executive::session::{
         open_chains_held_stationwise, with_open_chains_one_offset,
@@ -10082,22 +10074,34 @@ fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result
     let edits = body.edits_now();
     let again =
         || crate::body::expecting_unchanged(body, edits, || with_open_chains_one_offset(&attempt));
-    let made = attempt();
-    match made {
-        Err(Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile) | Ok(_) => made,
-        Err(_) if open_chains_held_stationwise() == before => made,
+    let refused = match attempt() {
+        Ok(built) => return Ok(built),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+            return Err(e);
+        }
+        Err(e) if open_chains_held_stationwise() == before => return Err(e),
+        Err(e) => e,
+    };
+    match crate::body::expecting_unchanged(body, edits, || with_seams_cleared(&attempt)) {
+        Ok(built) => return Ok(built),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+            return Err(e);
+        }
+        Err(_) => {}
+    }
+    match refused {
         // a refusal as too large for its faces (the room checks of a chamfer held at every
         // station: its band's room, its ends' side edges) stands only where main's one offset
         // is refused too: a size main builds is never refused here. Then the held chamfer's
         // refusal, naming its own fit, is the answer
-        Err(Error::TooLarge { .. }) => match again() {
+        Error::TooLarge { .. } => match again() {
             Ok(built) => Ok(built),
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
                 Err(e)
             }
-            Err(_) => made,
+            Err(_) => Err(refused),
         },
-        Err(_) => again(),
+        _ => again(),
     }
 }
 
@@ -10229,8 +10233,14 @@ fn chamfer_sides_session(
             // pieces chamfered along different sides stay apart: joined, one edge runs along one
             // face
             let off = if across.iter().all(Option::is_some) {
-                // and a seam one of its ends would run over (solidcraft#38020)
-                chamfer_off_seams(k, b, &picked, std::slice::from_ref(&reach), &faces, length)
+                chain_off_short_seam_pieces(
+                    k,
+                    b,
+                    &picked,
+                    std::slice::from_ref(&reach),
+                    &faces,
+                    length,
+                )
             } else {
                 Ok(None)
             };
