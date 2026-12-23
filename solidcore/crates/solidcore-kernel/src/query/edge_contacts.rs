@@ -474,6 +474,61 @@ pub fn open_stretches(
         .collect())
 }
 
+/// The parts of a straight contact not already reported from the opposite body's edges.
+/// Two faces can meet in several places. Only coincident stretches count twice, even if a
+/// parallel edge across a gap projects onto the same interval. Keep the run's direction.
+pub fn unshared_stretches(
+    run: [Point3; 2],
+    gap: [f64; 2],
+    others: impl Iterator<Item = [Point3; 2]>,
+    tol: f64,
+) -> Vec<OpenStretch> {
+    let whole = OpenStretch {
+        t: [0.0, 1.0],
+        run,
+        gap,
+    };
+    let [a, b] = run;
+    let Some((length, axis)) = Vec3::between(a, b).length_and_unit() else {
+        return vec![whole];
+    };
+    let mut covered = Vec::new();
+    for [p, q] in others {
+        if off_axis(p, a, axis) > tol || off_axis(q, a, axis) > tol {
+            continue;
+        }
+        let [x, y] = [p, q].map(|v| Vec3::between(a, v).dot(axis));
+        let lo = x.min(y).max(0.0);
+        let hi = x.max(y).min(length);
+        if hi - lo > tol {
+            covered.push([lo, hi]);
+        }
+    }
+    if covered.is_empty() {
+        return vec![whole];
+    }
+    // Sweep the union in distance along the original edge. Cut the gap only once,
+    // even when several overlapping edges cover the middle of the run.
+    covered.sort_by(|x, y| x[0].total_cmp(&y[0]));
+    let mut start = 0.0_f64;
+    let mut open = Vec::new();
+    for [lo, hi] in covered.into_iter().chain([[length, length]]) {
+        if lo - start > tol {
+            let t = [start / length, lo / length];
+            open.push(OpenStretch {
+                t,
+                run: [
+                    if start == 0.0 { a } else { lerp(a, b, t[0]) },
+                    if lo >= length { b } else { lerp(a, b, t[1]) },
+                ],
+                gap: t.map(|s| gap[0] + (gap[1] - gap[0]) * s),
+            });
+        }
+        start = start.max(hi);
+    }
+    open
+}
+
 /// The intervals of `t` in [0, 1] where the foot of `p0 + t (p1 - p0)` on `plane` lies on face
 /// `f`. The segment is cut where face `f`'s boundary edges cross the plane through it square to
 /// the face (the kernel's curve/plane solve on each edge's curve), and each piece is tested at its
