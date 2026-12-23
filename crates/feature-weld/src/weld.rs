@@ -27,6 +27,12 @@ pub const SIZE_KEYS: &[&str] = &["a", "z", "z1", "z2", "h", "h2", "s", "d", "w",
 /// is refused.
 pub const MAX_ROW_SPOTS: f64 = 10_000.0;
 pub const SYMBOL_STANDARDS: &[&str] = &["iso2553_2019_a", "iso2553_2019_b", "aws_a2_4_2020"];
+/// A design's weld symbol standard, read leniently (#24180 W42): one of [`SYMBOL_STANDARDS`], else
+/// none, so a standard this build does not know drops the field rather than refusing the design.
+pub fn deserialize_design_standard<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(v.as_ref().and_then(serde_json::Value::as_str).filter(|s| SYMBOL_STANDARDS.contains(s)).map(str::to_owned))
+}
 /// `x`, `k`, `uu`, `jj`: double-V, double-bevel, double-U and double-J, plates prepared from both
 /// faces (ISO 9692-1:2004 Table 2 refs. 2.5, 2.9, 2.7, 2.11), each its own joint; a `u` or `j`
 /// welded on both sides is a single U or J sealed from the back (refs. 2.6, 2.10).
@@ -600,7 +606,7 @@ impl WeldSettings {
     /// alone, with the arrow side's picks. Where the two types read their joint from different
     /// pick groups (a fillet's `line`, a groove weld's `groove`), the arrow side's group names the
     /// other side's joint too.
-    fn other_settings(&self) -> Option<WeldSettings> {
+    pub(crate) fn other_settings(&self) -> Option<WeldSettings> {
         let o = self.other_side.as_ref()?;
         let mut other = WeldSettings {
             weld_type: o.weld_type.clone(),

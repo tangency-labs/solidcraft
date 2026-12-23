@@ -79,6 +79,12 @@
 //! dropped, and the walls across it, which end on its edges, are carried on past it by a
 //! strip on each wall's surface; the merge cuts them where they meet and the rest goes
 //! with the excess faces.
+//!
+//! Not in the fork (solidcraft#19551): two holes that run along one another the same way (two
+//! slots of one width in line, the bridge between them thinner than two walls) overlap, and
+//! the face is bounded by their union: the stretch they share bounds it once
+//! (`SharedRuns::join`), and the ends of the two holes inside one another go. Holes that run
+//! along one another in opposite directions, or along the outer loop, are still refused.
 
 use std::collections::BTreeMap;
 
@@ -336,6 +342,213 @@ struct CrossingInputs<'a> {
     /// up the wall surfaces across each edge use so a polish never moves a crossing farther
     /// off the walls (#33018).
     wall_context: Option<(&'a OffsetExecutive, &'a Brep)>,
+    /// (not upstream, solidcraft#19551) two holes that run along one another the same way are
+    /// joined ([`SharedRun`]); otherwise loops that run along one another are refused.
+    join_holes: bool,
+}
+
+/// (not upstream, solidcraft#19551) A stretch along which two holes of an offset face run
+/// together the same way, so that the holes lie on one side of it and overlap there: two
+/// slots of one width in line, each grown by the wall, once the bridge between them is
+/// thinner than two walls. The holes' union has the stretch in its boundary once.
+struct SharedRun {
+    /// The edge use whose stretch bounds the union, then the one whose stretch goes.
+    edgeuses: [usize; 2],
+    /// The stretch in each one's edge parameter.
+    spans: [Extent1d; 2],
+}
+
+/// Where the loops of an offset face are cut ([`cut_at_crossings_refusing_touch`]).
+#[derive(Default)]
+struct LoopCuts {
+    /// How many nodes the loops are cut at or joined in: the ends of `shared` first, then the
+    /// crossings.
+    nodes: i64,
+    /// How many of `nodes` are ends of `shared`.
+    run_ends: i64,
+    /// (not upstream, solidcraft#19551) the stretches two holes share.
+    shared: Vec<SharedRun>,
+    /// The vertices of the loops at an end of a shared stretch (as [`vertex_node`] numbers
+    /// them), each with its node.
+    at_vertex: BTreeMap<i64, i64>,
+}
+
+impl LoopCuts {
+    /// The node of loop vertex `v` ([`vertex_node`]): the end of a shared stretch there, or
+    /// itself.
+    fn node(&self, v: i64) -> i64 {
+        self.at_vertex.get(&v).copied().unwrap_or(v)
+    }
+
+    /// The place of `node` among the crossings ([`crossings_of`]), which are numbered after
+    /// the ends of `shared`. `None` for such an end and for a loop's own vertex: no loop
+    /// crosses another there.
+    fn crossing(&self, node: i64) -> Option<usize> {
+        usize::try_from(node.checked_sub(self.run_ends)?).ok()
+    }
+
+    /// Whether the stretch of edge use `edgeuse` about parameter `t` is shared with loop
+    /// `other`, and then whether it is the one that bounds the holes' union.
+    fn shared_with(
+        &self,
+        loop_of: &[usize],
+        edgeuse: usize,
+        t: f64,
+        other: usize,
+    ) -> Result<Option<bool>> {
+        for run in &self.shared {
+            let ([kept, gone], [span_kept, span_gone]) = (run.edgeuses, &run.spans);
+            for (own, span, with, bounds) in [
+                (kept, span_kept, gone, true),
+                (gone, span_gone, kept, false),
+            ] {
+                if own == edgeuse
+                    && *at(loop_of, with)? == other
+                    && span.min() < t
+                    && t < span.max()
+                {
+                    return Ok(Some(bounds));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// (not upstream, solidcraft#19551) The stretches two holes share, found one after another
+/// ([`SharedRuns::join`]), and the points they end at.
+struct SharedRuns<'a> {
+    b: &'a Brep,
+    inp: &'a CrossingInputs<'a>,
+    cuts: LoopCuts,
+    /// Each node's point and the two loops that share a stretch ending there.
+    ends: Vec<(Point3, [usize; 2])>,
+}
+
+impl SharedRuns<'_> {
+    /// Joins the holes of edge uses `uses`, which run along one another from the parameters
+    /// `from` to `to` (each's own), and cuts either where the stretch ends inside its edge
+    /// (`edge_cuts`). A stretch the holes run along in opposite directions has them on its two
+    /// sides: the walls meet over it and nothing is left between them, as at a touch.
+    ///
+    /// # Errors
+    ///
+    /// [`WallContact::RunAlong`] for such a stretch, for one that bounds the outer loop, and
+    /// for one that ends at no vertex of either loop (two curves that part inside both edges);
+    /// [`LoopCrossing::ThreeAtOnePoint`] where two stretches of different loops end at one point.
+    fn join(
+        &mut self,
+        kernel: &Kernel,
+        uses: [usize; 2],
+        from: [f64; 2],
+        to: [f64; 2],
+        edge_cuts: &mut [Vec<(f64, i64)>],
+    ) -> Result<()> {
+        let refused = || walls_touch(WallContact::RunAlong);
+        let loops = [
+            *at(self.inp.loop_of, uses[0])?,
+            *at(self.inp.loop_of, uses[1])?,
+        ];
+        if !self.inp.join_holes || loops.contains(&0) {
+            return Err(refused());
+        }
+        // whether each loop runs from `from` to `to`
+        let mut along = [false; 2];
+        for (slot, ((&gg, t0), t1)) in along.iter_mut().zip(uses.iter().zip(from).zip(to)) {
+            let same = eu::orientation(self.b, *at(self.inp.edgeuses, gg)?)? == OrientType::Same;
+            match t0.partial_cmp(&t1) {
+                Some(core::cmp::Ordering::Less) => *slot = same,
+                Some(core::cmp::Ordering::Greater) => *slot = !same,
+                _ => return Err(refused()),
+            }
+        }
+        if along[0] != along[1] {
+            return Err(refused());
+        }
+        for ts in [from, to] {
+            let mut vertices = [None; 2];
+            let mut point = None;
+            for ((slot, &gg), t) in vertices.iter_mut().zip(&uses).zip(ts) {
+                let e = edge_of(self.b, *at(self.inp.edgeuses, gg)?)?;
+                let p = edge_curve(self.b, e)?.evaluate_point(kernel, t)?;
+                *slot = self.vertex_at(gg, e, p)?;
+                point = point.or(Some(p));
+            }
+            let (Some(p), true) = (point, vertices.iter().any(Option::is_some)) else {
+                return Err(refused());
+            };
+            let node = self.end_at(p, loops)?;
+            for ((vertex, &gg), t) in vertices.into_iter().zip(&uses).zip(ts) {
+                if let Some(v) = vertex {
+                    self.cuts.at_vertex.insert(v, node);
+                    continue;
+                }
+                let own = at_mut(edge_cuts, gg)?;
+                if !own.iter().any(|&(_, n)| n == node) {
+                    own.push((t, node));
+                }
+            }
+        }
+        self.cuts.shared.push(SharedRun {
+            edgeuses: uses,
+            spans: [
+                Extent1d::from_min_max(from[0], to[0]),
+                Extent1d::from_min_max(from[1], to[1]),
+            ],
+        });
+        Ok(())
+    }
+
+    /// The vertex of its loop that `p`, a point of edge use `gg` (of edge `e`), lies at within
+    /// the tolerance ([`vertex_node`]).
+    fn vertex_at(&self, gg: usize, e: EdgeId, p: Point3) -> Result<Option<i64>> {
+        let same = eu::orientation(self.b, *at(self.inp.edgeuses, gg)?)? == OrientType::Same;
+        let first = *at(self.inp.first_of_loop, *at(self.inp.loop_of, gg)?)?;
+        let before = if gg == first {
+            *at(self.inp.first_of_loop, *at(self.inp.loop_of, gg)? + 1)? - 1
+        } else {
+            gg - 1
+        };
+        for (v, ends_use) in [
+            (edge::start_vertex(self.b, e)?, !same),
+            (edge::end_vertex(self.b, e)?, same),
+        ] {
+            if p.distance(vertex_point(self.b, v)?) <= self.inp.tol_3d {
+                return Ok(Some(vertex_node(if ends_use { gg } else { before })?));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The node of `loops` at `p`, a new one where none is there yet.
+    fn end_at(&mut self, p: Point3, loops: [usize; 2]) -> Result<i64> {
+        for (i, (q, joined)) in self.ends.iter().enumerate() {
+            if p.distance(*q) <= self.inp.tol_3d {
+                return if *joined == loops {
+                    index_i64(i)
+                } else {
+                    Err(unresolved(LoopCrossing::ThreeAtOnePoint))
+                };
+            }
+        }
+        self.ends.push((p, loops));
+        index_i64(self.ends.len() - 1)
+    }
+
+    /// Whether contact `c` is an end of a stretch its two loops share: there one loop turns
+    /// off the other, which crosses or touches nothing more.
+    fn ends_at(&self, kernel: &Kernel, c: &LoopContact) -> Result<bool> {
+        if self.ends.is_empty() {
+            return Ok(false);
+        }
+        let loops = [*at(self.inp.loop_of, c.a)?, *at(self.inp.loop_of, c.b)?];
+        let e = edge_of(self.b, *at(self.inp.edgeuses, c.a)?)?;
+        let p = edge_curve(self.b, e)?.evaluate_point(kernel, c.t_a)?;
+        Ok(self
+            .ends
+            .iter()
+            .any(|(q, joined)| *joined == loops && p.distance(*q) <= self.inp.tol_3d))
+    }
 }
 
 /// (not upstream, solidcraft#18301) Whether contact `c` (at `p`) of two loops that pass
@@ -514,21 +727,29 @@ fn side_left_at_crossing(
 }
 
 /// The crossings of the loops of offset face `f` as fork a759622 finds them, cutting each
-/// edge use's `cuts` there and returning their number: every contact of edge uses of
+/// edge use's `cuts` there and returning their nodes: every contact of edge uses of
 /// different loops is found first (in UV space, as `SmFace` test #38 finds them), loops
 /// that touch at any of them are refused (`SM_ERR_OFFSET_WALLS_TOUCH`), then a crossing
 /// at a loop vertex is refused (`SM_ERR_BAD_INTERSECTIONS`) and the rest cut the loops.
+/// (not upstream, solidcraft#19551) Two holes that run along one another the same way are
+/// joined there instead ([`SharedRuns::join`]).
 fn cut_at_crossings_refusing_touch(
     kernel: &Kernel,
     b: &mut Brep,
     f: FaceId,
     inp: &CrossingInputs<'_>,
     cuts: &mut [Vec<(f64, i64)>],
-) -> Result<i64> {
+) -> Result<LoopCuts> {
     let (edgeuses, uvs, loop_of, tol_3d) = (inp.edgeuses, inp.uvs, inp.loop_of, inp.tol_3d);
     // Where edge uses of different loops meet, in UV space; of a face of one loop, where
     // its edge uses meet away from the vertices they share.
     let mut contacts: Vec<LoopContact> = Vec::new();
+    let mut runs = SharedRuns {
+        b,
+        inp,
+        cuts: LoopCuts::default(),
+        ends: Vec::new(),
+    };
     for aa in 0..edgeuses.len() {
         let first_b = if inp.one_loop {
             aa + 1
@@ -573,9 +794,20 @@ fn cut_at_crossings_refusing_touch(
                 }
                 if solution.solution_type != SolutionType::SingleValue {
                     if inp.only_clear_crossings {
-                        return Ok(0);
+                        return Ok(LoopCuts::default());
                     }
-                    return Err(walls_touch(WallContact::RunAlong));
+                    if solution.solution_type != SolutionType::RangeOfValues {
+                        return Err(walls_touch(WallContact::RunAlong));
+                    }
+                    let (start, end) = (&solution.start, &solution.end);
+                    runs.join(
+                        kernel,
+                        [aa, bb],
+                        [start.param(0)?, start.param(1)?],
+                        [end.param(0)?, end.param(1)?],
+                        cuts,
+                    )?;
+                    continue;
                 }
                 let (mut t_a, mut t_b) = (solution.start.param(0)?, solution.start.param(1)?);
                 if inp.polish_contacts {
@@ -602,8 +834,21 @@ fn cut_at_crossings_refusing_touch(
             }
         }
     }
-    if contacts.is_empty() {
-        return Ok(0);
+    // (solidcraft#19551) where two holes stop running along one another, one turns off the
+    // other: the point the two meet in there is the stretch's end, not a contact of its own
+    let mut apart = Vec::new();
+    for c in contacts {
+        if !runs.ends_at(kernel, &c)? {
+            apart.push(c);
+        }
+    }
+    let contacts = apart;
+    let run_ends = index_i64(runs.ends.len())?;
+    let mut found = runs.cuts;
+    found.run_ends = run_ends;
+    found.nodes = run_ends;
+    if contacts.is_empty() && run_ends == 0 {
+        return Ok(LoopCuts::default());
     }
 
     // Loops that touch without crossing bound no face there, however the rest of it is
@@ -647,14 +892,13 @@ fn cut_at_crossings_refusing_touch(
                 })
         {
             if inp.only_clear_crossings {
-                return Ok(0);
+                return Ok(LoopCuts::default());
             }
             return Err(walls_touch(WallContact::Touch));
         }
     }
 
     // The crossings: where each edge use is cut.
-    let mut num_crossings: i64 = 0;
     for c in &contacts {
         let (e_a, e_b) = (
             edge_of(b, *at(edgeuses, c.a)?)?,
@@ -668,15 +912,15 @@ fn cut_at_crossings_refusing_touch(
             || p_b.distance(vertex_point(b, edge::end_vertex(b, e_b)?)?) <= tol_3d
         {
             if inp.only_clear_crossings {
-                return Ok(0);
+                return Ok(LoopCuts::default());
             }
             return Err(unresolved(LoopCrossing::AtLoopVertex));
         }
-        at_mut(cuts, c.a)?.push((c.t_a, num_crossings));
-        at_mut(cuts, c.b)?.push((c.t_b, num_crossings));
-        num_crossings += 1;
+        at_mut(cuts, c.a)?.push((c.t_a, found.nodes));
+        at_mut(cuts, c.b)?.push((c.t_b, found.nodes));
+        found.nodes += 1;
     }
-    Ok(num_crossings)
+    Ok(found)
 }
 
 /// Context used by [`polished_contact`] to verify that polishing a shallow loop crossing onto
@@ -1234,20 +1478,26 @@ struct Crossing {
 }
 
 /// (not in the fork, solidcraft#18374) The crossings `cuts` holds (per edge use of
-/// `edgeuses`, whose UV trim curves are `uvs`: its parameter and crossing there), each at
-/// the point of the first edge use cut there.
+/// `edgeuses`, whose UV trim curves are `uvs`: its parameter and node there), each at the
+/// point of the first edge use cut there, in the order of their nodes: a node's crossing is
+/// at [`LoopCuts::crossing`]. (solidcraft#19551) The cuts at the ends of a stretch two holes
+/// share are not crossings and are passed over.
 fn crossings_of(
     kernel: &Kernel,
     b: &Brep,
     edgeuses: &[EdgeuseId],
     uvs: &[Curve],
     cuts: &[Vec<(f64, i64)>],
+    joined: &LoopCuts,
 ) -> Result<Vec<Crossing>> {
     let mut found: BTreeMap<i64, (Point3, Point2, Vec<EdgeuseId>)> = BTreeMap::new();
     for (gg, edge_cuts) in cuts.iter().enumerate() {
         let edgeuse = *at(edgeuses, gg)?;
-        for &(t, crossing) in edge_cuts {
-            let entry = match found.entry(crossing) {
+        for &(t, node) in edge_cuts {
+            if joined.crossing(node).is_none() {
+                continue;
+            }
+            let entry = match found.entry(node) {
                 std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
                 std::collections::btree_map::Entry::Vacant(v) => {
                     let p = edge_curve(b, edge_of(b, edgeuse)?)?.evaluate_point(kernel, t)?;
@@ -1604,7 +1854,7 @@ impl OffsetExecutive {
         let mut cuts: Vec<Vec<(f64, i64)>> = vec![Vec::new(); edgeuses.len()];
         // Fork a759622: every contact is looked at before any crossing is resolved
         // or refused.
-        let num_crossings = cut_at_crossings_refusing_touch(
+        let joined = cut_at_crossings_refusing_touch(
             kernel,
             b,
             f,
@@ -1622,12 +1872,14 @@ impl OffsetExecutive {
                 loops: &loops,
                 zone_tol,
                 only_clear_crossings: one_loop && !inverted_edge,
+                // (solidcraft#19551) only the merge joins the walls of two holes that overlap
+                join_holes: self.merge_results(),
                 uv_tol,
                 wall_context: Some((self, original)),
             },
             &mut cuts,
         )?;
-        if num_crossings == 0 {
+        if joined.nodes == 0 {
             // (not upstream, solidcraft#25317) in a local operation the offset face moves
             // back into `original`, whose check tests loops at `original.tolerance()`. Two
             // loops that do not cross at `zone_tol` but still approach within
@@ -1654,12 +1906,13 @@ impl OffsetExecutive {
                             loops: &loops,
                             zone_tol,
                             only_clear_crossings: false,
+                            join_holes: false,
                             uv_tol: orig_uv_tol,
                             wall_context: None,
                         },
                         &mut orig_cuts,
                     )?;
-                    if orig_crossings != 0 {
+                    if orig_crossings.nodes != 0 {
                         return Err(walls_touch(WallContact::Touch));
                     }
                 }
@@ -1700,7 +1953,8 @@ impl OffsetExecutive {
             // (a face turned inside out whole, crossing nowhere, comes of walls that
             // passed each other; only the local operation's final gate holds the stitched
             // body to a sound solid, so the other unmerged offsets stay refused)
-            let crossings = crossings_of(kernel, b, &edgeuses, &uvs, &cuts)?;
+            // (no holes are joined without the merge, so each node is its crossing's place)
+            let crossings = crossings_of(kernel, b, &edgeuses, &uvs, &cuts, &joined)?;
             if self.operation() != OffsetOperation::LocalOperation || crossings.is_empty() {
                 return Err(unresolved(LoopCrossing::Unmerged));
             }
@@ -1786,11 +2040,14 @@ impl OffsetExecutive {
                 gg - 1
             };
             let mut from = if same { ivl.min() } else { ivl.max() };
-            let mut from_node = vertex_node(prev)?;
+            let mut from_node = joined.node(vertex_node(prev)?);
             for cc in 0..=edge_cuts.len() {
                 let (to, to_node) = match edge_cuts.get(cc) {
                     Some(&(t, crossing)) => (t, crossing),
-                    None => (if same { ivl.max() } else { ivl.min() }, vertex_node(gg)?),
+                    None => (
+                        if same { ivl.max() } else { ivl.min() },
+                        joined.node(vertex_node(gg)?),
+                    ),
                 };
                 let lo = from.min(to);
                 let hi = from.max(to);
@@ -1836,8 +2093,8 @@ impl OffsetExecutive {
         } else {
             for ss in 0..stretches.len() {
                 let stretch = at(&stretches, ss)?;
-                let uv3 = at(&uvs, stretch.uv)?
-                    .evaluate_point(kernel, 0.5 * (stretch.lo + stretch.hi))?;
+                let middle = 0.5 * (stretch.lo + stretch.hi);
+                let uv3 = at(&uvs, stretch.uv)?.evaluate_point(kernel, middle)?;
                 let uv = Point2::new(uv3.x, uv3.y);
                 let own_loop = stretch.loop_index;
                 let mut keep = true;
@@ -1847,8 +2104,13 @@ impl OffsetExecutive {
                     if ll == own_loop {
                         continue;
                     }
-                    let mut found =
-                        contains_uv_point(kernel, b, l, None, uv, zone_tol)?.containment;
+                    // (solidcraft#19551) a stretch two holes share bounds their union once: the
+                    // one that bounds it lies outside the other hole, its twin inside
+                    let mut found = match joined.shared_with(&loop_of, stretch.uv, middle, ll)? {
+                        Some(true) => PointContainment::Outside,
+                        Some(false) => PointContainment::Inside,
+                        None => contains_uv_point(kernel, b, l, None, uv, zone_tol)?.containment,
+                    };
                     // (solidcraft#18301) a stretch within the face's tolerance of the other
                     // loop all along (the lens between two shallow crossings no wider than
                     // the tolerance) lies on the side it leaves its crossing to
@@ -2247,11 +2509,14 @@ impl OffsetExecutive {
                 // it as a strip's ends are
                 let wall_tol = self.approximation_tol_3d().max(b.tolerance()) * 10.0;
                 let passing = strip_result(
-                    crossings_of(kernel, b, &edgeuses, &uvs, &cuts).and_then(|crossings| {
-                        self.walls_pass_round_region(
-                            kernel, original, b, f, &crossings, &stretches, chain, wall_tol,
-                        )
-                    }),
+                    crossings_of(kernel, b, &edgeuses, &uvs, &cuts, &joined).and_then(
+                        |crossings| {
+                            self.walls_pass_round_region(
+                                kernel, original, b, f, &crossings, &joined, &stretches, chain,
+                                wall_tol,
+                            )
+                        },
+                    ),
                 )?
                 .unwrap_or(false);
                 if !passing {
@@ -2545,6 +2810,7 @@ impl OffsetExecutive {
         b: &mut Brep,
         f: FaceId,
         crossings: &[Crossing],
+        joined: &LoopCuts,
         stretches: &[LoopStretch],
         chain: &[usize],
         tol_3d: f64,
@@ -2552,11 +2818,12 @@ impl OffsetExecutive {
         let sine = crate::math::det::sin(ANG_TOL_DEG.to_radians());
         let mut passing = false;
         for &ss in chain {
-            let Ok(node) = usize::try_from(at(stretches, ss)?.start) else {
-                // a vertex the two stretches of one loop share
+            let Some(place) = joined.crossing(at(stretches, ss)?.start) else {
+                // a vertex the two stretches of one loop share, or (solidcraft#19551) the end
+                // of a stretch two holes share, where one hole's wall goes on as the other's
                 continue;
             };
-            let crossing = present(crossings.get(node), INDEX_PAST_END)?;
+            let crossing = at(crossings, place)?;
             match self.wall_sides_at(kernel, original, b, f, crossing, tol_3d)? {
                 Some([s, t]) if (s > sine && t > sine) || (s < -sine && t < -sine) => {
                     passing = true;
