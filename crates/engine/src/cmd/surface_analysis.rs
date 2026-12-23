@@ -1218,59 +1218,52 @@ fn measure_thickness(
         let accept = (b.body.ray_tolerance().max(b.body.size() * 1e-9) * 10.0).max(1e-9);
         let near = accept.max(b.body.size() * 1e-6);
         let mut order = measuring_order_interior_first(&face, orig_n);
-        if edge_margin > 0.0 {
-            let sharp = q.sharp_convex_edges(SHARP_CONVEX_ANGLE_RAD, near);
-            if !sharp.is_empty() {
-                let edge_cost = sharp.len();
-                let mut kept_order = Vec::with_capacity(order.len());
-                let mut checked = 0usize;
-                'margin: for chunk in order.chunks(THICKNESS_BATCH) {
-                    if solidcraft_doc::progress::cancelled() {
-                        break;
-                    }
-                    for &i in chunk {
-                        if spent[0].saturating_add(edge_cost) > budget.face_tests {
+        // Reserve at least half of `budget.face_tests` for thickness measuring so the
+        // pre-filtering passes (edge-margin and ball-mode crease checks) cannot exhaust
+        // the budget on parts with many faces and sharp edges.
+        let precheck_face_budget = budget.face_tests / 2;
+        let sharp = if edge_margin > 0.0 { q.sharp_convex_edges(SHARP_CONVEX_ANGLE_RAD, near) } else { Vec::new() };
+        // Any point lying strictly on a convex crease (> CONVEX_CREASE_ANGLE_RAD outward
+        // turn) has an exact inscribed sphere radius of 0; record it directly without spending
+        // rays or shrinking-ball iterations, separating this geometric crease decision from
+        // the user-facing 5-degree `edge_margin` threshold.
+        let creases =
+            if is_ball && !solidcraft_doc::progress::cancelled() { q.sharp_convex_edges(CONVEX_CREASE_ANGLE_RAD, near) } else { Vec::new() };
+        if !sharp.is_empty() || !creases.is_empty() {
+            let sharp_cost = sharp.len();
+            let crease_cost = creases.len();
+            let mut kept_order = Vec::with_capacity(order.len());
+            let mut checked = 0usize;
+            'precheck: for chunk in order.chunks(THICKNESS_BATCH) {
+                if solidcraft_doc::progress::cancelled() {
+                    break;
+                }
+                for &i in chunk {
+                    if !sharp.is_empty() {
+                        if spent[0].saturating_add(sharp_cost) > precheck_face_budget {
                             over_budget += order.len().saturating_sub(checked);
-                            break 'margin;
+                            break 'precheck;
                         }
-                        spent[0] += edge_cost;
-                        checked += 1;
-                        let excluded = mesh.positions.get(i).is_some_and(|&p| q.point_near_edges(&sharp, p, edge_margin));
-                        if excluded {
+                        spent[0] += sharp_cost;
+                        if mesh.positions.get(i).is_some_and(|&p| q.point_near_edges(&sharp, p, edge_margin)) {
                             if let Some(slot) = near_edge_mask.get_mut(i) {
                                 *slot = true;
                             }
                             near_edge_count += 1;
-                        } else {
-                            kept_order.push(i);
+                            checked += 1;
+                            continue;
                         }
                     }
-                }
-                order = kept_order;
-            }
-        }
-        if is_ball && !order.is_empty() && !solidcraft_doc::progress::cancelled() {
-            // Any point lying strictly on a convex crease (> CONVEX_CREASE_ANGLE_RAD outward
-            // turn) has an exact inscribed sphere radius of 0; record it directly without spending
-            // rays or shrinking-ball iterations, separating this geometric crease decision from
-            // the user-facing 5-degree `edge_margin` threshold.
-            let creases = q.sharp_convex_edges(CONVEX_CREASE_ANGLE_RAD, near);
-            if !creases.is_empty() {
-                let edge_cost = creases.len();
-                let mut kept_order = Vec::with_capacity(order.len());
-                let mut checked = 0usize;
-                'crease: for chunk in order.chunks(THICKNESS_BATCH) {
-                    if solidcraft_doc::progress::cancelled() {
-                        break;
-                    }
-                    for &i in chunk {
-                        if spent[0].saturating_add(edge_cost) > budget.face_tests {
+                    if !creases.is_empty() {
+                        if spent[0].saturating_add(crease_cost) > precheck_face_budget {
                             over_budget += order.len().saturating_sub(checked);
-                            break 'crease;
+                            break 'precheck;
                         }
-                        spent[0] += edge_cost;
-                        checked += 1;
-                        let Some(&p) = mesh.positions.get(i) else { continue };
+                        spent[0] += crease_cost;
+                        let Some(&p) = mesh.positions.get(i) else {
+                            checked += 1;
+                            continue;
+                        };
                         if q.point_near_edges(&creases, p, near) {
                             if let Some(slot) = thickness.get_mut(i) {
                                 *slot = 0.0;
@@ -1278,13 +1271,15 @@ fn measure_thickness(
                             if let Some(slot) = centers.get_mut(i) {
                                 *slot = Some([p.x, p.y, p.z]);
                             }
-                        } else {
-                            kept_order.push(i);
+                            checked += 1;
+                            continue;
                         }
                     }
+                    checked += 1;
+                    kept_order.push(i);
                 }
-                order = kept_order;
             }
+            order = kept_order;
         }
         let unit_cost = faces + THICKNESS_RAY_COST;
         let ball_cost = faces + 64;
@@ -3492,6 +3487,42 @@ mod tests {
             assert_eq!(faces[order[0]], 0, "round 0 takes planar face's first generated vertex");
             assert!(order[0] >= 4, "planar face starts with generated interior vertex: {order:?}");
             assert_eq!(faces[order[1]], 1, "round 0 takes curved face before planar face's second point: {order:?}");
+        }
+
+        // 4. #35363 review: on a multi-feature part (30 × 30 × 10 box with 16 R1×10 posts and
+        // ten 6 × 0.2 × 2 mm fins) in ball mode with edge_margin = 0.05, edge-margin + crease
+        // prechecks must leave budget for measuring so thin points are measured and the 0.2 mm
+        // fins are found.
+        {
+            let mut s = Session::default();
+            s.execute("solid.box", &json!({"corner": [0, 0, 0], "length": 30, "width": 30, "height": 10, "body_name": "Part"})).unwrap();
+            for ix in 0..4 {
+                for iy in 0..4 {
+                    let x = 4.0 + 6.0 * f64::from(ix);
+                    let y = 4.0 + 6.0 * f64::from(iy);
+                    s.execute(
+                        "solid.cylinder",
+                        &json!({"radius": 1, "height": 10, "base": [x, y, 10], "axis": "Z", "operation": "join", "targets": ["Part"]}),
+                    )
+                    .unwrap();
+                }
+            }
+            for i in 0..10 {
+                let y = 1.0 + 2.8 * f64::from(i);
+                s.execute(
+                    "solid.box",
+                    &json!({"corner": [29, y, 4], "length": 6, "width": 0.2, "height": 2, "operation": "join", "targets": ["Part"]}),
+                )
+                .unwrap();
+            }
+            let out = s.execute("inspect.thickness", &json!({"min": "0.3", "method": "ball", "edge_margin": 0.05})).unwrap();
+            let body = &out["bodies"][0];
+            let measured = body["measured"].as_u64().unwrap();
+            let below_min = body["below_min"].as_u64().unwrap();
+            let thinnest = body["thinnest"]["thickness"].as_f64().unwrap();
+            assert!(measured > 0, "multi-feature ball mode must measure points: {out}");
+            assert!(below_min > 0, "multi-feature ball mode must find 0.2 mm fins: {out}");
+            assert!((thinnest - 0.2).abs() < 1e-3, "thinnest must be ~0.2 mm, got {thinnest}: {out}");
         }
     }
 }
