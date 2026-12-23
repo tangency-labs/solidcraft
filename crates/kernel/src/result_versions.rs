@@ -1,7 +1,9 @@
 //! What each family of the kernel's modelling operations makes, numbered: a change to the kernel
-//! that makes another result of the same input (another face split, another fillet surface, a body
-//! made where one was refused) raises its family's number in [`RESULT_VERSIONS`]. It does so by
-//! adding one file to `result_versions/pending/` (its `README.md`), never by editing the table.
+//! that makes another result of the same input (another face split, another fillet surface) raises
+//! its family's number in [`RESULT_VERSIONS`]. It does so by adding one file to
+//! `result_versions/pending/` (its `README.md`), never by editing the table. A body made where one
+//! was refused raises nothing: a failed feature is saved without a tag, so another build evaluates
+//! it again when it opens the design.
 //!
 //! The router marks the families each operation it runs belongs to ([`crate::which`]), on the thread
 //! that runs it. A design's evaluation reads what one feature used ([`take_used`]) and keeps it with
