@@ -1104,8 +1104,13 @@ pub(super) fn refresh_detail(s: &Session, doc: &Document, id: u64, sk: &mut Sket
             return vec![e.in_feature(&doc.feature(id).map(|f| f.name.clone()).unwrap_or_default()).to_string()];
         }
     };
+    // A link rebuilt with other points (a corner of a projected face cut since) may move none that
+    // was stored: its offsets still have to follow, or the edit lacks curves the model shows (#7146).
+    let rebuilt = |stored: &Sketch| {
+        (!sk.offsets.is_empty() || sk.has_freeform_offsets()) && !sk.points.iter().map(|p| &p.id).eq(stored.points.iter().map(|p| &p.id))
+    };
     if let Ok(stored) = sketch_store::read(&doc, id)
-        && sk.positions_in(stored).is_some()
+        && (sk.positions_in(stored).is_some() || rebuilt(stored))
     {
         let mut solved = sk.clone();
         let follows = solved.refresh_offsets().is_ok()
