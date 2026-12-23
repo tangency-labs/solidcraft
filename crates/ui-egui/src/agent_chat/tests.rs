@@ -11716,6 +11716,8 @@ fn toggling_tool_group_and_card_remeasures_cleanly_without_overlap() {
 #[test]
 fn scale_and_width_changes_invalidate_cached_heights_once() {
     let mut h = narrow_chat();
+    // Twice the scale halves the window in points: at 800 x 500 the chat gives way to the view.
+    h.call("ui.resize", json!({"width": 3200, "height": 2000}));
     resize_chat(&mut h, 420.0);
     for n in 0..80 {
         h.app
