@@ -658,19 +658,26 @@ fn flatten_frozen_faces(by_body: &BTreeMap<String, FrozenBodyInfo>) -> BTreeMap<
     flat
 }
 
-/// What the kernel's check refuses `body` for, as the import of its record says it.
+/// The note that `body` needs repair, when the kernel refuses it or its check fails it: the copy
+/// is the same geometry, so it is marked as the original is.
 fn needs_repair(name: &str, body: &solidcraft_kernel::Body) -> Vec<solidcraft_kernel::ImportIssue> {
-    let Some(refusal) = body.smlib_refusal() else { return Vec::new() };
+    let (faces, why) = if let Some(refusal) = body.smlib_refusal() {
+        let at = refusal.face.map(|f| format!(" (face {})", f + 1)).unwrap_or_default();
+        (usize::from(refusal.face.is_some()), format!("{}{at}", refusal.why))
+    } else if let Ok(solidcraft_kernel::Checked::Failed(check)) = solidcraft_kernel::failing_check(body) {
+        (0, format!("SMLib's check fails it: {check}"))
+    } else {
+        return Vec::new();
+    };
     let kind = if body.is_surface() { "surface" } else { "solid" };
-    let at = refusal.face.map(|f| format!(" (face {})", f + 1)).unwrap_or_default();
     vec![solidcraft_kernel::ImportIssue {
         kind: solidcraft_kernel::IssueKind::NeedsRepair,
         item: None,
         part: name.to_string(),
         paths: Vec::new(),
-        faces: usize::from(refusal.face.is_some()),
+        faces,
         times: 1,
-        detail: format!("{kind} '{name}': needs repair before it can be modelled: {}{at}", refusal.why),
+        detail: format!("{kind} '{name}': needs repair before it can be modelled: {why}"),
     }]
 }
 
@@ -695,7 +702,7 @@ fn freeze_body_snapshot(
     // Kept as the kernel's own record, face for face: written to STEP and read back, an imported
     // body that needs repair came back as another shape, and a large component took minutes
     // (#35940, #27695).
-    let body = solidcraft_kernel::NativeRecordBody { name: base.name.clone(), body: &geometry, issues: needs_repair(&base.name, &geometry) };
+    let body = solidcraft_kernel::NativeRecordBody { name: base.name.clone(), body: &geometry, issues: needs_repair(&base.name, &base.body) };
     let (records, _) = solidcraft_kernel::records_from_bodies(&base.name, &[body])?;
     // From another design it is named as what it is there, an imported body, numbered as
     // the timeline numbers its features ("BodyImport1").
