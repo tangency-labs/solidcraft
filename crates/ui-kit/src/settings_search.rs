@@ -646,7 +646,13 @@ pub fn page_heading(ui: &Ui, space: Rect, bottom: f32) {
     }
     paint_heading(ui, rect, &path, &font, t.form_ink, false, &response);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, ui.is_enabled(), &path));
-    solidcraft_ui_registry::publish_target(&format!("{prefix}:search:page:{page}"), link);
+    let name = format!("{prefix}:search:page:{page}");
+    solidcraft_ui_registry::publish_rect(&name, link);
+    // A heading scrolled out of the results has nowhere to click.
+    let shown = link.intersect(ui.clip_rect());
+    if shown.is_positive() {
+        solidcraft_ui_registry::publish_handle(&name, shown.center());
+    }
     if response.clicked() {
         open_heading(ui.ctx(), page, "");
     }
