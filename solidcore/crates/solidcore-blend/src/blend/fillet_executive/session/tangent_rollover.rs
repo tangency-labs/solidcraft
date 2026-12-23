@@ -372,17 +372,26 @@ impl FilletSession<'_> {
                         self.objects.rolled_ends_unbuilt.push((id, limit));
                     }
                 }
-                // where another round of the blend runs on from this one's edge
-                let joints = shared_ends(ends.as_deref(), i);
-                rails_wholly_past(
+                // where another round of the blend runs on from this one's edge; none where
+                // the caller asks for the sides there to roll over
+                let joints = if self.objects.roll_over_at_joints {
+                    Vec::new()
+                } else {
+                    shared_ends(ends.as_deref(), i)
+                };
+                let mut kept = false;
+                let rails = rails_wholly_past(
                     k,
                     on,
                     solver,
                     inputs,
                     &joints,
+                    &mut kept,
                     onto_edge_only,
                     &mut tangency,
-                )?
+                )?;
+                self.objects.kept_a_side_at_a_joint |= kept;
+                rails
             };
             for (rail, rollover) in rollovers.into_iter().enumerate() {
                 if let Some(rollover) = rollover {
@@ -1348,9 +1357,10 @@ const LIMIT_BISECTIONS: usize = 40;
 /// over, the ball rolled on both faces beyond together must be carried too, or neither side
 /// rolls. A side whose rail comes onto its own face at one of `joints` (the vertices of the edge
 /// another round of the blend runs on from) does not roll over: its contact lies on its face
-/// past the edge's sections ([`rail_starts_at_a_joint`]). The ball is solved only while a side
-/// with a tangent edge may still roll over (none where neither face has one), a probe that fails
-/// finds no rollover ([`probe`]), and the solver is as before after.
+/// past the edge's sections ([`rail_starts_at_a_joint`]); `kept` is set where a side stays so.
+/// The ball is solved only while a side with a tangent edge may still roll over (none where
+/// neither face has one), a probe that fails finds no rollover ([`probe`]), and the solver is
+/// as before after.
 ///
 /// # Errors
 /// [`SolidError::Unported`] and a cancellation from the probes; those of restoring the solver
@@ -1362,6 +1372,7 @@ fn rails_wholly_past(
     solver: &mut SolverObject,
     inputs: &Inputs,
     joints: &[VertexId],
+    kept: &mut bool,
     onto_edge_only: bool,
     tangency: &mut Tangency,
 ) -> Result<[Option<Rollover>; 2]> {
@@ -1392,6 +1403,7 @@ fn rails_wholly_past(
             ));
             *solver.base_mut() = saved.clone();
             *off_face = starts? != Some(true);
+            *kept |= !*off_face;
         }
     }
     // a trial rolling onto an edge runs on a copy: its classifications build edge uses' UV trims

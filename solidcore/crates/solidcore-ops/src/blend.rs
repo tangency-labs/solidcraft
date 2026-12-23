@@ -1358,6 +1358,41 @@ struct ConcaveTrim {
     /// ([`FilletSession::set_split_ends_at_notches`], #34108): only a round's second try
     /// ([`SplitEnds`]).
     split_ends_at_notches: bool,
+    /// Its sessions' sides at a joint of the blend (#20018).
+    at_joints: JointSides,
+    /// A session of the blend kept a side on its own face at a joint
+    /// ([`FilletSession::kept_a_side_at_a_joint`]).
+    kept_at_a_joint: std::cell::Cell<bool>,
+}
+
+/// (solidcraft#20018) What a blend's fillet sessions do with a side whose rail comes onto its
+/// own face at a joint with another round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JointSides {
+    /// It stays on its face.
+    Kept,
+    /// It rolls over as the ball's sections say ([`FilletSession::set_roll_over_at_joints`]):
+    /// only the second try of a blend refused with a side kept ([`with_joint_sides`]).
+    RolledOver,
+}
+
+/// (solidcraft#20018) `run` with the sides at joints kept on their faces. Where it refuses (other
+/// than by cancellation or fuel exhaustion) having kept one, `run` again with those rolled over,
+/// whose result or refusal is the answer: some rounds that touch their own face at a joint have
+/// to roll onto the next face all the same. `run` says whether it kept one, and builds on the
+/// untouched body each time.
+fn with_joint_sides<T>(mut run: impl FnMut(JointSides) -> (Result<T>, bool)) -> Result<T> {
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    match run(JointSides::Kept) {
+        (Err(e), true) if !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) => {
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+            crate::attempts::run("ops.blend.roll_over_at_joints", || {
+                run(JointSides::RolledOver).0
+            })
+        }
+        (made, _) => made,
+    }
 }
 
 impl ConcaveTrim {
@@ -1391,7 +1426,15 @@ impl ConcaveTrim {
             met_a_turn: std::cell::Cell::new(false),
             keep_edges: true,
             split_ends_at_notches: false,
+            at_joints: JointSides::Kept,
+            kept_at_a_joint: std::cell::Cell::new(false),
         }
+    }
+
+    /// This trim, its sessions' sides at joints as `sides` says.
+    fn joining(mut self, sides: JointSides) -> Self {
+        self.at_joints = sides;
+        self
     }
 
     /// This trim, its rounds keeping edges as `overflow` says.
@@ -1409,17 +1452,25 @@ impl ConcaveTrim {
     /// Runs `f` with the concave-overflow trim on; if a session took that trim and then failed
     /// (other than cancellation or fuel exhaustion), runs `f` again with the trim off on the
     /// untouched body so the caller gets the pre-trim refusal (a named size, not a bare corner
-    /// failure).
+    /// failure). All of it with the sides at joints as [`with_joint_sides`] says.
     fn run_or_retry<T>(f: impl Fn(&Self) -> Result<T>) -> Result<T> {
-        let trim = Self::on();
-        match f(&trim) {
-            Err(e)
-                if trim.taken.get() && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
-            {
-                f(&Self::with(false))
-            }
-            other => other,
-        }
+        with_joint_sides(|sides| {
+            let trim = Self::on().joining(sides);
+            let mut kept = false;
+            let made = match f(&trim) {
+                Err(e)
+                    if trim.taken.get()
+                        && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
+                {
+                    let untrimmed = Self::with(false).joining(sides);
+                    let made = f(&untrimmed);
+                    kept = untrimmed.kept_at_a_joint.get();
+                    made
+                }
+                other => other,
+            };
+            (made, kept || trim.kept_at_a_joint.get())
+        })
     }
 }
 
@@ -1908,6 +1959,9 @@ fn pass_on(
         // read as the corners are made: an End split at a notch, only on a round's second try
         // (#34108, [`SplitEnds`])
         s.set_split_ends_at_notches(p.trim.split_ends_at_notches);
+        // read as the corners are made: every side rolls over, only on a blend's second try
+        // (#20018, [`with_joint_sides`])
+        s.set_roll_over_at_joints(p.trim.at_joints == JointSides::RolledOver);
         // read as the chamfers are prepared
         s.set_chamfers_as_before(CHAMFERS_AS_BEFORE.with(std::cell::Cell::get));
         // read as the corners are made
@@ -2047,6 +2101,9 @@ fn pass_on(
         }
         if s.met_a_turn() {
             p.trim.met_a_turn.set(true);
+        }
+        if s.kept_a_side_at_a_joint() {
+            p.trim.kept_at_a_joint.set(true);
         }
         ran
     };
@@ -5965,28 +6022,42 @@ fn blend_session(
     if overflow == EdgeOverflow::KeepEdges {
         EDGES_KEPT.with(|n| n.set(n.get().wrapping_add(1)));
     }
-    let trim = ConcaveTrim::on().overflowing(overflow).splitting(split);
-    let tried = crate::attempts::begin("ops.session.run");
-    let first = run(crossing, &trim);
-    tried.end(&first);
-    match first {
-        // A concave round trimmed by the walls past its face's convex rims (keep-surface
-        // overflow, as a session reported taking it) that then failed: the blend without that
-        // trim on the untouched `body`, so it is refused as before the trim, never worse (a
-        // named size, not a bare failure).
-        Err(e) if trim.taken.get() && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) => {
+    // with the sides at joints kept, then, where that refuses, rolled over (#20018)
+    with_joint_sides(|sides| {
+        if sides == JointSides::RolledOver {
             crossing.clear();
-            crate::attempts::run("ops.session.untrimmed_retry", || {
-                run(
-                    crossing,
-                    &ConcaveTrim::with(false)
-                        .overflowing(overflow)
-                        .splitting(split),
-                )
-            })
         }
-        other => other,
-    }
+        let trim = ConcaveTrim::on()
+            .overflowing(overflow)
+            .splitting(split)
+            .joining(sides);
+        let tried = crate::attempts::begin("ops.session.run");
+        let first = run(crossing, &trim);
+        tried.end(&first);
+        let mut kept = false;
+        let made = match first {
+            // A concave round trimmed by the walls past its face's convex rims (keep-surface
+            // overflow, as a session reported taking it) that then failed: the blend without
+            // that trim on the untouched `body`, so it is refused as before the trim, never
+            // worse (a named size, not a bare failure).
+            Err(e)
+                if trim.taken.get() && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
+            {
+                crossing.clear();
+                let untrimmed = ConcaveTrim::with(false)
+                    .overflowing(overflow)
+                    .splitting(split)
+                    .joining(sides);
+                let made = crate::attempts::run("ops.session.untrimmed_retry", || {
+                    run(crossing, &untrimmed)
+                });
+                kept = untrimmed.kept_at_a_joint.get();
+                made
+            }
+            other => other,
+        };
+        (made, kept || trim.kept_at_a_joint.get())
+    })
 }
 
 /// [`blend_session`]'s run on the kernel's body, its sessions' concave-overflow trim `trim`.
@@ -6099,39 +6170,44 @@ fn curved_rim_in_passes(
             return Ok(None);
         }
     }
-    let ran = with_body("blend", body, |k, b| {
-        with_made_faces(k, b, |k, b| {
-            let Some(picked) = asked_edges_on(b, order, edges) else {
-                return Ok(Err(Error::Argument));
-            };
-            let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
-            let mut dropped = vec![false; edges.len()];
-            // as the single pass's session trims these rounds: several edges roll past
-            let trim = ConcaveTrim::on().overflowing(EdgeOverflow::RollPast);
-            let passes = mixed_saddle_passes(
-                k,
-                b,
-                &picked,
-                each,
-                edge_turns,
-                options,
-                expect,
-                &mut dropped,
-                &mut Vec::new(),
-                &trim,
-                curved_rim_plan,
-            )?;
-            // where the plan does not apply, a refusal, so the body is put back
-            Ok(passes.unwrap_or(Err(Error::NoRoom)))
-        })
+    let ran = with_joint_sides(|sides| {
+        let mut kept = false;
+        let ran = with_body("blend", body, |k, b| {
+            with_made_faces(k, b, |k, b| {
+                let Some(picked) = asked_edges_on(b, order, edges) else {
+                    return Ok(Err(Error::Argument));
+                };
+                let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
+                let mut dropped = vec![false; edges.len()];
+                // as the single pass's session trims these rounds: several edges roll past
+                let trim = ConcaveTrim::on()
+                    .overflowing(EdgeOverflow::RollPast)
+                    .joining(sides);
+                let passes = mixed_saddle_passes(
+                    k,
+                    b,
+                    &picked,
+                    each,
+                    edge_turns,
+                    options,
+                    expect,
+                    &mut dropped,
+                    &mut Vec::new(),
+                    &trim,
+                    curved_rim_plan,
+                );
+                kept |= trim.kept_at_a_joint.get();
+                let passes = passes?;
+                // where the plan does not apply, a refusal, so the body is put back
+                Ok(passes.unwrap_or(Err(Error::NoRoom)))
+            })
+        });
+        (ran.and_then(|made| made), kept)
     });
     match ran {
-        Ok(Ok(made)) => Ok(Some(made)),
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile))
-        | Ok(Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile))) => {
-            Err(e)
-        }
-        Ok(Err(_)) | Err(_) => {
+        Ok(made) => Ok(Some(made)),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Err(_) => {
             crate::session::failure_back(failed);
             Ok(None)
         }

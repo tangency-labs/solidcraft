@@ -1,0 +1,1 @@
+offset: a round that Move or Offset Faces puts back past a short edge of its tangent chain stays on its own face where its ball touches it at a joint with another round (#20018)

@@ -3855,14 +3855,48 @@ impl OffsetFacesExecutive {
         for f in crate::topology::brep::p1::faces(b, None)? {
             FollowedBlendMark::add(b, Some(EntityRef::Face(f)), MARK_BEFORE)?;
         }
-        let (status, code, comment) = {
-            let mut session = FilletSession::new(k, b)?;
-            let status = session
-                .prepare_per_edge_solvers(k, &edges, &sizes, &sections, &solvers, 1, 1.0)
-                .and_then(|()| session.do_fillet(k));
-            let info = session.error_info();
-            (status, info.code, info.comment.clone())
+        // with the sides at joints kept on their faces; where that does not put the blends
+        // back and one was kept, again with those rolled over (#20018, not in the fork)
+        let put = |k: &mut Kernel, b: &mut Brep, roll_over_at_joints: bool| -> Result<PutBack> {
+            let (mut status, kept, code, comment) = {
+                let mut session = FilletSession::new(k, b)?;
+                session.set_roll_over_at_joints(roll_over_at_joints);
+                let status = session
+                    .prepare_per_edge_solvers(k, &edges, &sizes, &sections, &solvers, 1, 1.0)
+                    .and_then(|()| session.do_fillet(k));
+                let kept = session.kept_a_side_at_a_joint();
+                let info = session.error_info();
+                (status, kept, info.code, info.comment.clone())
+            };
+            let mut open = false;
+            if status.is_ok() {
+                status = stitch_and_orient(k, b, &StitchAndOrientOptions::default());
+                if status.is_ok() && closed {
+                    open = !crate::topology::brep::p2::is_closed_manifold(b)?;
+                }
+            }
+            Ok(PutBack {
+                status,
+                code,
+                comment,
+                open,
+                kept,
+            })
         };
+        let mut made = b.with_rollback(
+            |b| put(k, b, false),
+            |r| !matches!(r, Ok(made) if made.to_try_again()),
+        )?;
+        if made.to_try_again() {
+            made = put(k, b, true)?;
+        }
+        let PutBack {
+            status,
+            code,
+            comment,
+            open,
+            ..
+        } = made;
         if let Err(e) = status {
             if e.is_unported_or_cancelled() {
                 return Err(e);
@@ -3886,8 +3920,7 @@ impl OffsetFacesExecutive {
             };
             return Err(e);
         }
-        stitch_and_orient(k, b, &StitchAndOrientOptions::default())?;
-        if closed && !crate::topology::brep::p2::is_closed_manifold(b)? {
+        if open {
             return Err(self.refuse(
                 OffsetFacesRefusal::NotPutBack,
                 "putting back the blends that follow the moved faces left no closed solid",
@@ -3895,6 +3928,27 @@ impl OffsetFacesExecutive {
             ));
         }
         Ok(())
+    }
+}
+
+/// What one fillet session putting followed blends back gave.
+struct PutBack {
+    /// The filleting's, then the stitch's.
+    status: Result<()>,
+    /// The session's error code and comment.
+    code: i32,
+    comment: String,
+    /// A closed body was left open.
+    open: bool,
+    /// A side was kept on its own face at a joint
+    /// ([`FilletSession::kept_a_side_at_a_joint`]).
+    kept: bool,
+}
+
+impl PutBack {
+    /// Whether the blends were not put back, a cancel apart, with a side kept at a joint.
+    fn to_try_again(&self) -> bool {
+        self.kept && (self.open || self.status.as_ref().is_err_and(|e| !e.is_cancelled()))
     }
 }
 
