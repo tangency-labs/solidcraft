@@ -702,6 +702,19 @@ foreign redo branches, one-step compound history and refusal after a nested
 line creator. Their execution status belongs to the exact-source validation
 receipt; these cases alone do not establish the full CI or editor acceptance.
 
+### Pick a finished sketch on the sheet
+
+A finished sketch is an object of its sheet, like a note.
+
+- A click on one of its lines selects it. Inside it, off its lines, a click takes what is
+  there: the view it is drawn over, or nothing. Text and tables over a line come first.
+- A double-click opens it to edit. So do **Edit Sketch** in the right-click menu and a
+  double-click on its row in the Browser. A sketch with nothing to print, such as one with
+  only construction lines, has only its Browser row.
+- Delete takes it away with its fills. Undo brings them back.
+- It is not dragged on the sheet. A sketch on a view moves with the view.
+- The line work of a sheet's format is not selected: another template changes it.
+
 ### Project in a view's sketch
 
 `sketch.project` in a view's sketch takes edges that the view draws:

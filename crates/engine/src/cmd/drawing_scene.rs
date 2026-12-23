@@ -57,7 +57,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(STATUS, "Drawing Status
     .doc_only()
     .contract(&HIT_CONTRACT)
     .output(output_schema_for::<SheetHitResult>)
-    .params("sheet: id or name; point_mm: [x, y] on paper; band_mm?: how near a box's edge counts as on it (default 0) → {hit: {object, kind, on_edge} or null}: of the boxes round the objects drawing.scene lists (a view's is its boundary, so one that can't be drawn is there too) that hold the point within the band, the smallest, then the topmost, with its kind as that list gives it. The drawing border is never hit. Read-only; a view of another configuration evaluates a copy of the design; the design is unchanged."),
+    .params("sheet: id or name; point_mm: [x, y] on paper; band_mm?: how near a box's edge counts as on it (default 0) → {hit: {object, kind, on_edge} or null}: of the boxes round the objects drawing.scene lists (a view's is its boundary, so one that can't be drawn is there too) that hold the point within the band, the smallest, then the topmost, with its kind as that list gives it. A sketch is hit on its lines, not in its box, and there it comes before a view, a dimension, a centre mark or line, a picture, a fill and the title block. The drawing border is never hit. Read-only; a view of another configuration evaluates a copy of the design; the design is unchanged."),
     CommandSpec::new(LINE, "Line Under a Point", crate::checked!("drawing.scene.line", line))
     .icon("inspect")
     .in_drawing()
@@ -119,7 +119,7 @@ fn hit(s: &mut Session, p: &Value) -> Result<Value> {
     let d = s.drawing(HIT)?.clone();
     let sheet = crate::drawing_scene::sheet_id(&d, &request.sheet, HIT)?;
     let built = crate::drawing_scene::as_shown(s, &d, sheet)?;
-    let found = crate::drawing_scene::hit(&built.objects, request.point_mm.0, request.band_mm);
+    let found = crate::drawing_scene::pick(&d, &built.scene, &built.objects, request.point_mm.0, request.band_mm);
     let hit = found.map(|h| HitResult { object: ids::encode(h.object), kind: h.kind, on_edge: h.on_edge });
     serde_json::to_value(SheetHitResult { hit, param_warnings: Vec::new() }).map_err(|e| EngineError::Other(e.to_string()))
 }

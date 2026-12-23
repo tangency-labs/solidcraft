@@ -1343,6 +1343,8 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
                 item.icon = "restore".into();
                 v.push(item);
             }
+        } else if drawing.sheet_sketch(*one).is_some() {
+            v.push(act("ui.drawingEdit", "Edit Sketch", "edit").with(object));
         }
     }
     if !chosen.is_empty() {

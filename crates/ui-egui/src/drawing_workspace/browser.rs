@@ -311,15 +311,19 @@ fn show_objects(app: &mut SolveApp, rows: &mut Rows<'_>, drawing: &Drawing, shee
         ("note", "", objects.notes),
         ("image", "", objects.images),
         ("revision_tag", "", objects.tags),
+        // One that is part of the sheet's format isn't the user's to pick.
+        ("sketch", "sketch", objects.sketches.into_iter().filter(|sketch| drawing.has_object(*sketch)).collect()),
     ] {
         for (index, object) in ids.into_iter().enumerate() {
             let table_kind = (kind == "table").then(|| drawing.tables.by_id(object)).flatten().map(|table| &table.kind);
             let label = match table_kind {
                 Some(table::Kind::PartsList(_)) => tr!(app, "ui.drawing_browser_parts_list").to_string(),
                 Some(table::Kind::Revision) => tr!(app, "ui.drawing_browser_revision_table").to_string(),
+                None if kind == "sketch" => drawing.sheet_sketch(object).map(|sketch| sketch.name.clone()).unwrap_or_default(),
                 None => solidcraft_ui_text::format(&format!("ui.drawing_browser_{kind}"), &[("number", &(index + 1).to_string())]),
             };
-            let editor = matches!(kind, "table" | "dimension" | "note" | "balloon" | "revision_tag").then(|| page_for(drawing, object)).flatten();
+            let editor =
+                matches!(kind, "table" | "dimension" | "note" | "balloon" | "revision_tag" | "sketch").then(|| page_for(drawing, object)).flatten();
             let hit = row(
                 rows,
                 Node {

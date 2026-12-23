@@ -552,7 +552,8 @@ pub struct Hit {
 
 /// The object of `objects`, in paint order, under `point_mm` on paper: of those whose box holds the
 /// point within `band_mm`, the smallest, then the topmost. A view's box is its boundary, so one that
-/// can't be drawn is still there; a dimension's is round its lines. The sheet's border is never hit.
+/// can't be drawn is still there; a dimension's is round its lines. The sheet's border is never hit,
+/// nor a sketch, which is only where its lines are ([`pick`]).
 /// A point or a band that isn't a finite number, or a band below 0, hits nothing. One pass over the
 /// objects, cheap enough for every hover.
 pub fn hit(objects: &[SheetObject], point_mm: Vec2, band_mm: f64) -> Option<Hit> {
@@ -560,7 +561,7 @@ pub fn hit(objects: &[SheetObject], point_mm: Vec2, band_mm: f64) -> Option<Hit>
         return None;
     }
     let mut found: Option<(f64, Hit)> = None;
-    for object in objects.iter().filter(|o| o.kind != ObjectKind::DrawingBorder) {
+    for object in objects.iter().filter(|o| !matches!(o.kind, ObjectKind::DrawingBorder | ObjectKind::Sketch)) {
         let b = object.boundary_mm.unwrap_or(object.bounds_mm);
         if !b.inflated(band_mm).contains(point_mm) {
             continue;
@@ -575,6 +576,46 @@ pub fn hit(objects: &[SheetObject], point_mm: Vec2, band_mm: f64) -> Option<Hit>
         }
     }
     found.map(|(_, hit)| hit)
+}
+
+/// What a click at `point_mm` takes on a sheet of `d` drawn as `scene`: a sketch by its lines, within
+/// `band_mm`, else what [`hit`] finds. A line gives way to text and tables drawn there, never to the
+/// box round a view, a dimension or a picture, so a sketch over a view can be picked and the view
+/// inside it still can. Only the sketches whose box holds the point have their lines measured.
+pub fn pick(d: &Drawing, scene: &Scene, objects: &[SheetObject], point_mm: Vec2, band_mm: f64) -> Option<Hit> {
+    let boxed = hit(objects, point_mm, band_mm);
+    if !boxed.is_none_or(|hit| gives_way_to_lines(hit.kind)) || !point_mm.is_finite() || !band_mm.is_finite() || band_mm < 0.0 {
+        return boxed;
+    }
+    let mut found: Option<(f64, u64)> = None;
+    for object in objects.iter().filter(|o| o.kind == ObjectKind::Sketch && o.bounds_mm.inflated(band_mm).contains(point_mm)) {
+        if !d.has_object(object.object) {
+            continue;
+        }
+        let Some(group) = scene.groups.iter().find(|group| group.kind == ObjectKind::Sketch && group.object == object.object) else { continue };
+        // `<=`: of two as near, the one painted later is on top.
+        if let Some((_, distance)) = nearest_stroke(&group.items, point_mm, band_mm)
+            && found.is_none_or(|(nearest, _)| distance <= nearest)
+        {
+            found = Some((distance, object.object));
+        }
+    }
+    found.map(|(_, object)| Hit { object, kind: ObjectKind::Sketch, on_edge: true }).or(boxed)
+}
+
+/// Whether the box of an object of `kind` is mostly empty paper, a picture or the model's lines, so
+/// a sketch's line under the pointer is what is pointed at rather than the object.
+fn gives_way_to_lines(kind: ObjectKind) -> bool {
+    matches!(
+        kind,
+        ObjectKind::View
+            | ObjectKind::Dimension
+            | ObjectKind::CentreMark
+            | ObjectKind::CentreLine
+            | ObjectKind::SheetImage
+            | ObjectKind::Fill
+            | ObjectKind::TitleBlock
+    )
 }
 
 /// The stroke of `items` nearest `point_mm`, within `band_mm`, and how far it is: of two as near, the

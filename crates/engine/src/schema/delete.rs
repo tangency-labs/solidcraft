@@ -291,10 +291,10 @@ pub struct SelectionDeleteResult {
     /// and need attention.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub datum_features: Option<Vec<String>>,
-    /// A drawing's delete: the ids of the sketches that went with their views.
+    /// A drawing's delete: the ids of the sketches that went, those asked for and those of the views that went.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sketches: Option<Vec<String>>,
-    /// A drawing's delete: the ids of the fills that went with their views.
+    /// A drawing's delete: the ids of the fills that went with their sketches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fills: Option<Vec<String>>,
     /// A drawing's delete: ids of placed images that went, when any were selected.

@@ -245,6 +245,69 @@ fn escape_twice_never_deletes_a_model_sketch_with_the_same_number() {
     assert_eq!(h.app.session.doc.features.len(), features);
 }
 
+/// A finished sketch is picked by its line on the sheet, and a double-click, the menu's Edit Sketch and
+/// its Browser row each open it again; the menu's Delete takes it away and Undo brings it back.
+#[test]
+fn a_finished_sketch_is_picked_on_the_sheet_and_opened_again() {
+    use solidcraft_engine::{Sel, geom::paper::Item};
+    for place in PLACES {
+        let mut h = sketching(place);
+        h.app.ui.show_browser = true;
+        h.app.run("sketch.line", json!({"points": [[10, 10], [30, 25]]})).unwrap();
+        let sketch = h.app.session.active_sheet_sketch.as_ref().expect("a sketch is open").sketch;
+        let finish = |h: &mut Harness| {
+            h.app.run("sketch.finish", json!({})).unwrap();
+            h.frames_after_preview(4);
+        };
+        finish(&mut h);
+        let sheet = h.app.session.drawing("test").unwrap().sheets[0].id;
+        // The middle of the line, on the screen the sheet is shown on now.
+        let line = |h: &mut Harness| {
+            let shown = solidcraft_engine::drawing_scene::extract(&mut h.app.session, sheet).unwrap();
+            let group = shown.scene.groups.iter().find(|group| group.object == sketch).expect("the sketch is drawn");
+            let Item::Stroke { path, .. } = &group.items[0] else { panic!("not a line: {:?}", group.items[0]) };
+            let (at, size) = ((path[0].start() + path[0].end()) * 0.5, shown.scene.size_mm);
+            let paper = crate::scenario::rect_of("sheet:paper").unwrap();
+            [paper.left() + paper.width() * (at.x / size.x) as f32, paper.bottom() - paper.height() * (at.y / size.y) as f32]
+        };
+        let picked = |h: &Harness| -> Vec<u64> {
+            h.app.session.selection.iter().filter_map(|s| if let Sel::Drawing { object, .. } = s { Some(*object) } else { None }).collect()
+        };
+        let editing = |h: &Harness| h.app.session.active_sheet_sketch.as_ref().map(|open| open.sketch);
+        let steps = h.app.session.undo.len();
+
+        let at = line(&mut h);
+        h.run(&json!([{"click": at}, {"frames": 3}])).unwrap();
+        assert_eq!((picked(&h), editing(&h)), (vec![sketch], None), "{place:?}: a click only picks it");
+        h.run(&json!([{"click": at, "double": true}, {"frames": 4}])).unwrap();
+        assert_eq!(editing(&h), Some(sketch), "{place:?}: a double-click opens it");
+        finish(&mut h);
+
+        let at = line(&mut h);
+        h.run(&json!([{"click": at, "button": "right"}, {"frames": 3}])).unwrap();
+        let menu = crate::context_menu::describe(&h.app);
+        let rows: Vec<&str> = menu["items"].as_array().unwrap().iter().filter_map(|item| item["label"].as_str()).collect();
+        assert_eq!(&rows[..2], ["Edit Sketch", "Delete"], "{place:?}: {rows:?}");
+        crate::context_menu::pick(&mut h.app, "Edit Sketch").unwrap();
+        h.frames(4);
+        assert_eq!(editing(&h), Some(sketch), "{place:?}: the menu's Edit Sketch opens it");
+        finish(&mut h);
+
+        let row = format!("drawing:browser:sheet:{}:sketch:{}", ids::encode(sheet), ids::encode(sketch));
+        h.run(&json!([{"click": {"handle": row}, "double": true}, {"frames": 4}])).unwrap();
+        assert_eq!(editing(&h), Some(sketch), "{place:?}: its Browser row opens it");
+        finish(&mut h);
+        assert_eq!(h.app.session.undo.len(), steps, "{place:?}: looking changes nothing");
+
+        h.run(&json!([{"click": {"handle": row}, "button": "right"}, {"frames": 3}])).unwrap();
+        crate::context_menu::pick(&mut h.app, "Delete").unwrap();
+        h.frames(4);
+        assert!(h.app.session.drawing("test").unwrap().sheet_sketch(sketch).is_none(), "{place:?}: Delete");
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(h.app.session.drawing("test").unwrap().sheet_sketch(sketch).is_some(), "{place:?}: Undo");
+    }
+}
+
 /// The Sketch options panel on a sheet says what its sizes are, and leaves out what only a sketch of
 /// the model has.
 #[test]

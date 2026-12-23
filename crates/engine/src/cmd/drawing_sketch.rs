@@ -88,7 +88,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         Owner::View(view) => owner.view(view).map(|record| record.sheet).ok_or_else(|| bad(cmd, "the drawing view's sheet no longer exists"))?,
     };
     let view = s.requested_sheet_view(owner.id, sheet, p.view, cmd)?;
-    let name = p.name.unwrap_or_else(|| "Sheet sketch".into());
+    let name = p.name.unwrap_or_else(|| super::motion::free_name("Sheet sketch ", owner.sketches.iter().map(|sketch| sketch.name.as_str())));
     // Any object id held by drawing undo/redo must not name a new sketch either.
     let taken: std::collections::BTreeSet<u64> = std::iter::once(owner.as_ref())
         .chain(s.undo.iter().chain(&s.redo).filter_map(|step| step.doc.drawing(owner.id).map(AsRef::as_ref)))

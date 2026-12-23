@@ -943,7 +943,8 @@ impl Drawing {
         [dimension.first_end, dimension.second_end].map(|own| own.unwrap_or(sheets))
     }
 
-    /// Whether `id` names an object a sheet shows.
+    /// Whether `id` names an object a sheet shows that can be selected. A sketch that is part of its
+    /// sheet's format isn't one: it changes with the template.
     pub fn has_object(&self, id: u64) -> bool {
         self.view(id).is_some()
             || self.dimension(id).is_some()
@@ -958,6 +959,7 @@ impl Drawing {
             || self.feature_frames.by_id(id).is_some()
             || self.datum_features.by_id(id).is_some()
             || self.tables.by_id(id).is_some()
+            || self.sheet_sketch(id).is_some_and(|sketch| !sketch.format)
     }
 
     /// Revision tag `id`. The drawing's record keeps its tags in the order they were added.

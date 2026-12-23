@@ -631,10 +631,10 @@ pub(crate) fn follow_selection(app: &mut SolveApp) {
     if ours {
         close_panel(app);
     }
-    // A table opens nothing when picked, as before: its editor waits for a double-click.
+    // A table or a sketch opens nothing when picked: its editor waits for a double-click.
     let kind = one
         .and_then(|object| page_for(app.session.drawing("drawing.inspect").ok()?, object))
-        .filter(|kind| !matches!(*kind, "parts_list" | "revision_table"));
+        .filter(|kind| !matches!(*kind, "parts_list" | "revision_table" | "sketch"));
     if let (Some(object), Some(kind)) = (one, kind) {
         edit_object(app, kind, object);
         app.drawing_workspace.shown_for = Some(object);
@@ -964,12 +964,22 @@ pub(crate) fn page_for(drawing: &solidcraft_engine::doc::drawing::Drawing, objec
         Some("feature_frame")
     } else if drawing.datum_feature(object).is_some() {
         Some("datum_feature")
+    } else if drawing.has_object(object) && drawing.sheet_sketch(object).is_some() {
+        Some("sketch")
     } else {
         None
     }
 }
 
 pub(super) fn edit_object(app: &mut SolveApp, kind: &str, object: u64) {
+    // A sketch opens on its sheet, as from the notice after Finish, not in a panel.
+    if kind == "sketch" {
+        close_panel(app);
+        if let Err(error) = app.run("drawing.sketch.edit", serde_json::json!({"sketch": solidcraft_engine::doc::ids::encode(object)})) {
+            app.set_status(error, true);
+        }
+        return;
+    }
     let (command, receiver) = match kind {
         "view" => ("drawing.view.edit", "view"),
         "dimension" => ("drawing.dimension.edit", "dimension"),

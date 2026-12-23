@@ -4526,6 +4526,63 @@ fn hit_says_what_is_under_a_point_of_a_sheet() {
     assert!(s.execute("drawing.scene.hit", &json!({"sheet": sheet_id, "point_mm": [0.0]})).is_err());
 }
 
+/// A sketch is under a point only where one of its lines is, and there it comes before the view and
+/// the dimension it is drawn over: a line right across a view leaves the view to be picked beside it.
+/// The lines of a sheet's format are never hit.
+#[test]
+fn a_sketch_is_hit_on_its_lines_and_leaves_the_view_inside_its_box() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let sheet_id = ids::encode(sheet);
+    let made = run(&mut s, "drawing.sketch.create", json!({"owner": sheet_id}));
+    run(&mut s, "sketch.line", json!({"points": [[130, 148], [170, 152]], "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    let under = |s: &mut Session, point: [f64; 2], band: f64| {
+        run(s, "drawing.scene.hit", json!({"sheet": sheet_id, "point_mm": point, "band_mm": band}))["hit"].clone()
+    };
+    assert_eq!(under(&mut s, [140.0, 149.0], 0.1), json!({"object": made["sketch"], "kind": "sketch", "on_edge": true}));
+    assert_eq!(under(&mut s, [140.0, 149.5], 1.0)["kind"], json!("sketch"), "beside the line, in the band");
+    assert_eq!(under(&mut s, [135.0, 151.5], 0.5)["object"], json!(ids::encode(front)), "in the sketch's box, 3 mm off its line");
+    assert_eq!(under(&mut s, [172.0, 152.2], 0.5)["object"], json!(ids::encode(front)), "past the line's end");
+    s.edit_drawing("test", |d| {
+        d.sketches.iter_mut().for_each(|sketch| Arc::make_mut(sketch).format = true);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(under(&mut s, [140.0, 149.0], 0.1)["object"], json!(ids::encode(front)), "the format's line isn't an object to pick");
+}
+
+/// Of two sketches as near, the one drawn later is hit; text over a line is hit before it, and a view
+/// or a dimension isn't.
+#[test]
+fn a_sketch_line_gives_way_to_text_and_the_later_sketch_wins() {
+    let line =
+        Item::Stroke { path: vec![Seg2::Line { a: Vec2::new(0.0, 50.0), b: Vec2::new(100.0, 50.0) }], closed: false, width_mm: 0.5, pattern: None };
+    let (mut s, _, _) = front_and_top();
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let sketches = [(); 2].map(|()| {
+        let made = run(&mut s, "drawing.sketch.create", json!({"owner": sheet}));
+        run(&mut s, "sketch.finish", json!({}));
+        ids::decode(made["sketch"].as_str().unwrap()).unwrap()
+    });
+    let d = s.drawing("test").unwrap();
+    let groups = sketches.map(|object| Group { object, kind: ObjectKind::Sketch, items: vec![line.clone()] });
+    let scene = Scene::new(Vec2::new(420.0, 297.0), groups.to_vec());
+    let drawn = sketches.map(|object| object_at(object, ObjectKind::Sketch, [0.0, 50.0], [100.0, 50.0]));
+    let over = |kind: ObjectKind| {
+        let objects = [object_at(1, kind, [40.0, 45.0], [60.0, 55.0]), drawn[0], drawn[1]];
+        pick(d, &scene, &objects, Vec2::new(50.0, 50.0), 1.0).map(|hit| hit.object)
+    };
+    for kind in [ObjectKind::View, ObjectKind::Dimension, ObjectKind::CentreLine, ObjectKind::SheetImage, ObjectKind::TitleBlock] {
+        assert_eq!(over(kind), Some(sketches[1]), "{kind:?}");
+    }
+    for kind in [ObjectKind::Note, ObjectKind::Balloon, ObjectKind::PartsList, ObjectKind::FeatureFrame, ObjectKind::ViewLabel] {
+        assert_eq!(over(kind), Some(1), "{kind:?}");
+    }
+    for (point, band) in [(Vec2::new(f64::NAN, 50.0), 1.0), (Vec2::new(50.0, 50.0), f64::NAN), (Vec2::new(50.0, 50.0), -1.0)] {
+        assert_eq!(pick(d, &scene, &drawn, point, band), None, "{point:?} {band}");
+    }
+}
+
 /// A model change with the drawing open marks the view, and its old lines keep their old dimensions
 /// until the one step that swaps both: at no step do new dimensions sit on old lines or old ones on
 /// new. The dimension's points land on the view's new lines, and a dimension's own edit projects

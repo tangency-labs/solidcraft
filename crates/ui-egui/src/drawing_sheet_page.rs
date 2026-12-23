@@ -1021,6 +1021,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         drawing: &drawing,
         sheet,
         objects: &view.objects,
+        scene: &view.scene,
         stale: &view.stale,
         balloons: &view.balloons,
         centres: &view.centres,
@@ -1032,7 +1033,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     }
     let selected_balloon = view_tools::sole_selected_balloon(app, &drawing);
     let hovered_balloon_tip = hover_screen.filter(|_| !placing).and_then(|p| view_tools::balloon_tip_at(&view.balloons, selected_balloon, p, at));
-    let hit = hover.filter(|_| !placing).and_then(|p| drawing_scene::hit(&view.objects, p, HOVER_BAND / at.scale)).or(annotation);
+    let hit =
+        hover.filter(|_| !placing).and_then(|p| drawing_scene::pick(&drawing, &view.scene, &view.objects, p, HOVER_BAND / at.scale)).or(annotation);
     let hovered_object = hovered_balloon_tip.map(|(id, _)| id).or_else(|| hit.map(|hit| hit.object));
     app.drawing_workspace.page.hover =
         hovered_object.filter(|object| drawing.has_object(*object)).map(|object| solidcraft_engine::Sel::Drawing { drawing: drawing.id, object });
@@ -1071,6 +1073,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
                 | ObjectKind::RevisionTag
                 | ObjectKind::FeatureFrame
                 | ObjectKind::DatumFeature
+                | ObjectKind::Sketch
         );
         let kind = opens.then(|| crate::drawing_workspace::page_for(&drawing, hit.object)).flatten();
         // A dimension's or a note's text is edited where it is, as a sketch dimension's value is.
