@@ -159,6 +159,10 @@ pub fn z_frame(z: [f64; 3], x: Option<[f64; 3]>) -> Result<[[f64; 3]; 3], ZFrame
 
 /// Two z axes nearer than this (the sine of the angle between them) count as parallel in
 /// [`tilt_turns`].
+///
+/// A part that leans by more tilts towards its lean, the one nearest way. So two parts that lean by
+/// a little less and a little more than this can tilt about different lines: no choice of line for
+/// parallel axes agrees with every direction of lean.
 pub const PARALLEL_Z: f64 = 1e-6;
 
 /// The turns `[turn, spin]` that take the axes `[x, y, z]` of a part, in the coordinates of a
