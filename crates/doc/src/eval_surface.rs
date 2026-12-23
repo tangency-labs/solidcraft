@@ -355,7 +355,7 @@ pub(super) fn eval(
             }
             warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_traced(doc, st, f, tools, *operation, &resolved_targets))
         }
-        FeatureKind::SurfaceFillet { a, b, radius, trim, extend } => {
+        FeatureKind::SurfaceFillet { a, b, radius, trim, extend, section } => {
             let r = val(vals, radius, Kind::Length)?;
             if !(r.is_finite() && r > 0.0) {
                 return Err(DocError::Invalid("Surface Fillet: the radius must be positive".into()));
@@ -363,8 +363,16 @@ pub(super) fn eval(
             // As Fillet builds it, so the round's face is named after the two faces it replaces.
             // Where a seam turns at a sharp edge of one surface, the rounds run on and meet in a
             // mitre, which carries that edge on through them: the edge is not rounded.
-            let round =
-                |body: &kernel::Body, seams: &[Vec<Vec3>]| Ok(kernel::fillet_removing(body, &seams.concat(), r, kernel::FilletTurn::Mitre)?.0);
+            // A chord or curvature-continuous round is Fillet's own of that type.
+            let section = *section;
+            let round = |body: &kernel::Body, seams: &[Vec<Vec3>]| -> Result<kernel::Body> {
+                let edges = seams.concat();
+                Ok(match section {
+                    crate::SurfaceFilletType::Constant => kernel::fillet_removing(body, &edges, r, kernel::FilletTurn::Mitre)?.0,
+                    crate::SurfaceFilletType::Chord => kernel::fillet_chord(body, &edges, r)?,
+                    crate::SurfaceFilletType::Curvature => kernel::fillet_g2(body, &edges, r)?,
+                })
+            };
             round_seam(doc, st, f, [a, b], *trim, *extend, &round, sides)
         }
         FeatureKind::SurfaceChamfer { a, b, distance, distance2, angle, flip, trim, extend } => {
@@ -3269,7 +3277,19 @@ mod tests {
         let at = |body: &str, x: f64, z: f64| FaceAt { body: body.into(), point: crate::Position(Vec3::new(x, 5.0, z)) };
         let (a, b) = (at("Shelf", 4.0, -1.0), at("Vee", 0.2, -4.92));
         let mut doc = Document::default();
-        let id = doc.add_feature(FeatureKind::SurfaceFillet { a, b, radius: r.into(), trim: FilletTrim::Both, extend: true }, None).unwrap();
+        let id = doc
+            .add_feature(
+                FeatureKind::SurfaceFillet {
+                    a,
+                    b,
+                    radius: r.into(),
+                    trim: FilletTrim::Both,
+                    extend: true,
+                    section: crate::SurfaceFilletType::Constant,
+                },
+                None,
+            )
+            .unwrap();
         let f = doc.feature(id).unwrap().clone();
         let (mut warning, empty) = (None, ModelState::default());
         let history = ReplayHistory { doc: &doc, results: &[], empty: &empty };
@@ -3316,7 +3336,19 @@ mod tests {
             let at = |body: &str, x: f64, z: f64| FaceAt { body: body.into(), point: crate::Position(Vec3::new(x, 5.0, z)) };
             let (a, b) = (at("S", 0.0, 6.0), at("Box", 5.0, 0.0));
             let mut doc = Document::default();
-            let id = doc.add_feature(FeatureKind::SurfaceFillet { a, b, radius: "2".into(), trim: FilletTrim::Both, extend: false }, None).unwrap();
+            let id = doc
+                .add_feature(
+                    FeatureKind::SurfaceFillet {
+                        a,
+                        b,
+                        radius: "2".into(),
+                        trim: FilletTrim::Both,
+                        extend: false,
+                        section: crate::SurfaceFilletType::Constant,
+                    },
+                    None,
+                )
+                .unwrap();
             let f = doc.feature(id).unwrap().clone();
             let empty = ModelState::default();
             let history = ReplayHistory { doc: &doc, results: &[], empty: &empty };
