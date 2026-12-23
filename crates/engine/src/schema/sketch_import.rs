@@ -52,6 +52,11 @@ pub struct InsertDrawingKeys {
     /// origin goes; with "center", where the drawing's middle goes.
     #[serde(default)]
     pub at: Option<Point2>,
+    /// DXF 3D import only (`three_d`), mm. Moves the placed drawing up or down, as `at` moves it
+    /// across. It shifts the file's own heights (after `scale`) for both `align` choices, which
+    /// leave the heights as they are. A value that is not finite is read as 0. Default: 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_z: Option<f64>,
     /// A size factor, 1e-9 to 1e6 (a value outside is read as 1). Default: 1. Used only when
     /// neither `width` nor `height` is given.
     #[serde(default)]
@@ -205,7 +210,7 @@ const INSERT_DXF: &str = "Insert a DXF drawing into a sketch as curves: the acti
 pub struct InsertSvgParams(pub InsertDrawingKeys);
 
 /// The keys only a DXF insert reads.
-const DXF_ONLY_KEYS: [&str; 4] = ["three_d", "layers", "by_layer", "flatten"];
+const DXF_ONLY_KEYS: [&str; 5] = ["three_d", "layers", "by_layer", "flatten", "at_z"];
 
 impl<'de> Deserialize<'de> for InsertSvgParams {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
