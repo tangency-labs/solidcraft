@@ -1203,6 +1203,31 @@ impl Net {
         Ok(None)
     }
 
+    /// Whether the net and `q` cross at `x`, a point both pass through: their normals there
+    /// are more than `tangent_sine` from parallel. `false` too where either normal is not
+    /// found.
+    ///
+    /// # Errors
+    ///
+    /// A cancel.
+    pub(super) fn crosses_at(&self, q: &Implicit, x: Vec3, tangent_sine: f64) -> Result<bool> {
+        let Some([u, v]) = self.foot(x, None)? else {
+            return Ok(false);
+        };
+        let Some((_, su, sv)) = self.at(u, v)? else {
+            return Ok(false);
+        };
+        let gradient = match *q {
+            Implicit::Plane { normal, .. } => Some(normal),
+            _ => quadric_value_and_gradient(q, point(x)).map(|(_, g)| middle(g)),
+        };
+        let Some(g) = gradient else {
+            return Ok(false);
+        };
+        let n = su.cross(sv);
+        Ok(n.cross(g).length() > tangent_sine * n.length() * g.length())
+    }
+
     /// [`Net::meeting_circle`]'s proof with the parameter direction `round` (0 = u, 1 = v)
     /// taken to go round the axis `axis` through `origin`.
     ///

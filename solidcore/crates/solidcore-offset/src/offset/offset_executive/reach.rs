@@ -4331,7 +4331,8 @@ fn kept_straight_edge_corner(
 /// [`OffsetFailure::ReachUncertified`].
 ///
 /// A surface of revolution beside a plane, cylinder, cone, sphere or torus turned about the
-/// same line, where those sections are not proved: they meet on a circle about that line,
+/// same line, crossing it along the edge (not tangent), where those sections are not proved:
+/// they meet on a circle about that line,
 /// proved once on the surface's own net, and the edge's distance from the circle bounds the
 /// reach.
 ///
@@ -4597,6 +4598,38 @@ pub fn local_extension_reach_across(
                 let Some((p, _)) = point_and_tangent(&cn, Ivl::from(middle))? else {
                     return Ok(None);
                 };
+                // only where the faces as they stand cross along the edge: moved off a
+                // tangency, they cross or part, and which side the faces keep is not
+                // proved here
+                let standing = |face: Option<FaceId>| -> Result<Option<Exact>> {
+                    let Some(face) = face else {
+                        return Ok(None);
+                    };
+                    match crate::topology::face::p2::surface(b, face)? {
+                        Some(s) => exact_class(k, s, tolerance),
+                        None => Ok(None),
+                    }
+                };
+                let (Some(first), Some(second)) = (standing(own_face)?, standing(other_face)?)
+                else {
+                    return Ok(None);
+                };
+                let (net, beside) = match (first, second) {
+                    (Exact::Net(net), beside) | (beside, Exact::Net(net)) => (net, beside),
+                    _ => return Ok(None),
+                };
+                let beside = match beside {
+                    Exact::Plane(t) => Implicit::Plane {
+                        origin: t.point,
+                        normal: t.raw,
+                    },
+                    Exact::Quadric(s) | Exact::Torus(s) => s,
+                    Exact::Net(_) => return Ok(None),
+                };
+                let at_edge = Vec3::new(p.x.v.mid(), p.y.v.mid(), p.z.v.mid());
+                if !net.crosses_at(&beside, at_edge, tangent_sine)? {
+                    return Ok(None);
+                }
                 let Some(circle) = n.meeting_circle(k, q, [p.x.v, p.y.v, p.z.v])? else {
                     return Ok(None);
                 };
