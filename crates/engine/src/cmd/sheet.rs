@@ -938,10 +938,7 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
                 (Err(e), None) => return Err(e),
             };
             if make_profile && s.undo.len() > undo_from + 1 {
-                s.undo.truncate(undo_from + 1);
-                if let Some(first) = s.undo.last_mut() {
-                    first.label = "Flange".into();
-                }
+                crate::fold_undo(&mut s.undo, undo_from, Some("Flange"));
             }
             // The first bend owns the supplied name. Keep its identity and report the completed chain's result.
             let named_feature =

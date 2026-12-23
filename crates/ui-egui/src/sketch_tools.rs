@@ -690,7 +690,7 @@ pub(crate) fn constrain_lined(app: &mut SolveApp, tool: &mut Tool, placed: &[Vec
             let _ = app.session.execute("sketch.constraint.horizontal_vertical", &params);
         }
     }
-    app.session.undo = history;
+    solidcraft_engine::put_back_undo(&mut app.session.undo, history);
 }
 
 /// The point of `poly` nearest `p`; None for fewer than two points.

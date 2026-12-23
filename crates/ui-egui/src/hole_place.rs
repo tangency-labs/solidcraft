@@ -412,7 +412,7 @@ pub(crate) fn group_made(app: &mut SolveApp, d: &Dialog, made: Vec<u64>) {
             if let Some(first_hole) = first_hole {
                 let folder_step = undo.pop();
                 if let Some(folder_step) = folder_step {
-                    drop(undo.drain(first_hole + 1..));
+                    solidcraft_engine::fold_undo(undo, first_hole, None);
                     undo.push(folder_step);
                 }
             }

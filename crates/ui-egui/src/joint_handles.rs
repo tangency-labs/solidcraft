@@ -661,9 +661,11 @@ pub(crate) fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
                         let reply =
                             app.run("joint.drive", json!({"joint":d.axis.joint,"index":d.axis.index,"value":value,"quiet":true,"continuous":true}));
                         let pushed = reply.is_ok() && !Arc::ptr_eq(&before, &app.session.doc);
-                        if let Some(own_step) = own {
+                        if let Some(mut own_step) = own {
                             if pushed {
                                 app.session.undo.pop();
+                                // It now takes this frame back too: a new step (`fold_undo`).
+                                own_step.renew_serial();
                             }
                             app.session.undo.push(own_step);
                         } else if pushed {

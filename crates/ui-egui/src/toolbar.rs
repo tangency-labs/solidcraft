@@ -3976,7 +3976,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                         && app.session.doc.feature(sketch).is_some()
                         && app.run("timeline.delete", json!({ "feature": sketch })).is_ok()
                     {
-                        app.session.undo.truncate(depth + 1);
+                        solidcraft_engine::fold_undo(&mut app.session.undo, depth, None);
                     }
                     continue;
                 }

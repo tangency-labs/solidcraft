@@ -264,7 +264,7 @@ pub fn commit_arc(app: &mut SolveApp, arc: &str, start: Vec2, end: Vec2, through
         let history = std::mem::take(&mut app.session.undo);
         let _ =
             app.session.execute("sketch.constraint.coincident", &json!({"a": format!("{arc}.center"), "b": snap.curve, "if_redundant": "refuse"}));
-        app.session.undo = history;
+        solidcraft_engine::put_back_undo(&mut app.session.undo, history);
         return;
     }
     let curves: Vec<String> = {
@@ -291,7 +291,7 @@ pub fn commit_arc(app: &mut SolveApp, arc: &str, start: Vec2, end: Vec2, through
     for id in curves {
         let _ = app.session.execute("sketch.constraint.tangent", &json!({"a": id, "b": arc, "if_redundant": "refuse"}));
     }
-    app.session.undo = history;
+    solidcraft_engine::put_back_undo(&mut app.session.undo, history);
 }
 
 /// The line from `prev` passes near the centre of a circle or arc (within `tol`).

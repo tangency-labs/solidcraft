@@ -726,11 +726,13 @@ pub(crate) fn run(app: &mut SolveApp, k: &Tool, inputs: &[SelInput]) -> Result<(
     {
         let _ = app.run("annotation.plane.delete", json!({"plane": plane}));
     }
-    let pushed = std::mem::take(&mut app.session.undo);
+    let mut pushed = std::mem::take(&mut app.session.undo);
     app.session.undo = undo;
     if result.is_ok() {
-        // The first change's step goes back to the design from before them all.
-        app.session.undo.extend(pushed.into_iter().take(1));
+        // The first change's step goes back to the design from before them all: holding the
+        // others too, it is a new step.
+        solidcraft_engine::fold_undo(&mut pushed, 0, None);
+        app.session.undo.extend(pushed);
         // In Annotate mode, the plane it went on is the active one now; Annotation Plane enters
         // the mode on its plane.
         let plane = match (made, on(app, k, inputs).map(|(on, _)| on)) {

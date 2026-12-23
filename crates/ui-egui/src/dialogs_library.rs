@@ -185,7 +185,7 @@ fn export_fields<'a>(overwrite: &'a mut bool, save: &'a mut bool) -> Vec<Field<'
 }
 
 #[cfg(target_arch = "wasm32")]
-pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, _: &[SelInput]) {
+pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, _: &[SelInput]) -> bool {
     let mut save = false;
     let mut fields = vec![Field::hint(
         "library_platform",
@@ -196,6 +196,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, _: &[SelIn
     if save {
         export_selected(app, k);
     }
+    false
 }
 
 fn export_selected(app: &mut SolveApp, k: &mut Ap) {
@@ -207,8 +208,9 @@ fn export_selected(app: &mut SolveApp, k: &mut Ap) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inputs: &[SelInput]) {
+pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inputs: &[SelInput]) -> bool {
     restore(app, k);
+    let mut applied = false;
     let local = &k.local;
     let path = local.path.clone();
     let search = local.search.clone();
@@ -316,6 +318,9 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inputs: &[
     if materials != k.local.materials {
         k.local.selected = None;
         k.local.material_name.clear();
+        if k.local.materials {
+            crate::dialogs_appearance::cancelled(app, k);
+        }
     }
     if search != k.local.search && entry.as_ref().is_some_and(|entry| !visible_entry(entry, k.local.materials, &k.local.search.trim().to_lowercase()))
     {
@@ -329,6 +334,16 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inputs: &[
     {
         k.local.selected = Some(id);
         k.local.material_name = chosen.definition.name().to_owned();
+        if !k.local.materials
+            && let Definition::Appearance(look) = &chosen.definition
+        {
+            k.color = look.color;
+            k.opacity = look.opacity;
+            k.pbr = look.pbr;
+            k.look = Some(look.name.clone());
+            k.preset_id = None;
+            k.remove_override = false;
+        }
     }
     if open {
         open_library(app, k.local.token.clone());
@@ -356,6 +371,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inputs: &[
                 targets.insert(key.into(), value.clone());
             }
         }
+        crate::dialogs_appearance::cancelled(app, k);
         k.note = Some(match app.run("library.apply", json!({"path":k.local.path,"entry":entry.id,"revision":entry.revision,"targets":targets})) {
             Ok(_) => {
                 if let Definition::Appearance(look) = entry.definition {
@@ -365,7 +381,9 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inputs: &[
                     k.look = Some(look.name.clone());
                     k.preset_id = None;
                     k.remove_override = false;
+                    k.touched = false;
                     k.applied = selected_params(k, picked);
+                    applied = true;
                     format!("{} copied into this design", look.name)
                 } else {
                     "This panel applies appearance presets only".into()
@@ -374,6 +392,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inputs: &[
             Err(error) => error,
         });
     }
+    applied
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

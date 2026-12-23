@@ -1667,7 +1667,7 @@ fn make_driving(app: &mut SolveApp, constraint: &str, typed: &str) -> Result<ser
     let forget = result.is_ok();
     let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": checkpoint, "forget": forget}));
     if forget {
-        app.session.undo.truncate(depth + 1);
+        solidcraft_engine::fold_undo(&mut app.session.undo, depth, None);
     }
     result
 }
@@ -1720,7 +1720,7 @@ fn with_parameters(app: &mut SolveApp, e: &Edit, changes: serde_json::Map<String
     let forget = result.is_ok();
     let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": checkpoint, "forget": forget}));
     if forget {
-        app.session.undo.truncate(depth + 1);
+        solidcraft_engine::fold_undo(&mut app.session.undo, depth, None);
     }
     result
 }
@@ -2070,11 +2070,19 @@ fn undo_top(app: &SolveApp) -> (usize, usize) {
 /// history was empty), all but the first `keep` of them. Steps are found by the design they keep,
 /// not by depth: a command run in between stays below them, and a full history, which drops its
 /// oldest step for each new one, folds as well. A design no longer in the history leaves it alone.
+/// When steps are dropped, the step left on top now takes them back too: a new step
+/// ([`solidcraft_engine::Snapshot::renew_serial`], as `fold_undo` does).
 fn fold_above(app: &mut SolveApp, design: usize, keep: usize) {
     let undo = &mut app.session.undo;
     let from = if design == 0 { Some(0) } else { undo.iter().rposition(|step| Arc::as_ptr(&step.doc) as usize == design).map(|at| at + 1) };
     if let Some(from) = from {
+        let had = undo.len();
         undo.truncate(from + keep);
+        if undo.len() < had
+            && let Some(top) = undo.last_mut()
+        {
+            top.renew_serial();
+        }
     }
 }
 
@@ -2316,7 +2324,7 @@ pub fn drag_to(app: &mut SolveApp, to: Vec2) {
         }
     });
     // Each step keeps the design as it was before it: the first, from before the drag, undoes it all.
-    app.session.undo.truncate(drag.depth + 1);
+    solidcraft_engine::fold_undo(&mut app.session.undo, drag.depth, None);
 }
 
 /// Start dragging the text of the annotation plane dimension under `press` in the model view, or

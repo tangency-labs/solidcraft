@@ -546,9 +546,11 @@ fn apply(app: &mut SolveApp, params: Value, pushed: bool) -> (bool, bool) {
     let moved = reply.is_ok() && !Arc::ptr_eq(&before, &app.session.doc);
     let behind = moved && reply.as_ref().is_ok_and(|r| r["moved"] == true && stopped_short(r));
     let pushed = match own {
-        Some(step) => {
+        Some(mut step) => {
             if moved {
                 app.session.undo.pop();
+                // It now takes this frame back too: a new step (`fold_undo`).
+                step.renew_serial();
             }
             app.session.undo.push(step);
             true
