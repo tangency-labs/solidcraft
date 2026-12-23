@@ -5200,8 +5200,8 @@ fn a_ball_on_the_end_of_a_slightly_tilted_tube_joins_or_is_refused() {
 /// `2 sqrt(4 - (z - z_i)^2)` wide; the area of the rectangles' union, taken exactly from the
 /// pieces of their sides that lie in no other rectangle, integrated over `z = z0 + 2 sin u` by
 /// Simpson's rule (1000 and 4000 intervals agree to 3e-7) gives the volumes of the first one,
-/// two, three and four below. A union holds all of both operands: it has that volume or is
-/// refused.
+/// two, three and four below. Joined one at a time they have it. All four in one call have it or
+/// are refused: that union can stop earlier, for another reason than lost material.
 #[test]
 fn four_nearly_coplanar_cylinders_join_whole_or_are_refused() {
     all_fixes();
@@ -5270,10 +5270,7 @@ fn four_nearly_coplanar_cylinders_join_whole_or_are_refused() {
         match union_copies(&so_far, &cylinder(i)) {
             Ok(Some(u)) => so_far = u,
             Ok(None) => panic!("an empty union of two solids"),
-            Err(e) => {
-                println!("one at a time, {i}: refused: {e}");
-                return;
-            }
+            Err(e) => panic!("one at a time, {i}: refused: {e}"),
         }
         check("one at a time", &so_far, volume_so_far);
     }
