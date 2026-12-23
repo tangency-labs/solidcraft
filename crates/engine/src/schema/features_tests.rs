@@ -307,7 +307,21 @@ fn schemas_and_the_key_check_agree() {
     );
     assert_keys(
         input_schema_for::<ChamferParams>(),
-        &["angle", "body", "body_name", "body_names", "corner", "distance", "distance2", "edges", "flip", "name", "participants", "tangent_chain"],
+        &[
+            "angle",
+            "body",
+            "body_name",
+            "body_names",
+            "corner",
+            "distance",
+            "distance2",
+            "edges",
+            "flip",
+            "name",
+            "overflow",
+            "participants",
+            "tangent_chain",
+        ],
     );
 }
 
@@ -1195,6 +1209,8 @@ fn chamfer_check_takes_what_the_schema_allows() {
         (json!({"edges": [[0, 0, 0]], "distance": 1, "distance2": null, "angle": null, "flip": null, "body": null, "tangent_chain": null}), true),
         (json!({"edges": [[0, 0, 0]], "distance": 1, "distance2": 1, "angle": 30}), true),
         (json!({"edges": [[0, 0, 0]], "distance": 1, "corner": "chamfer"}), true),
+        (json!({"edges": [[0, 0, 0]], "distance": 1, "overflow": "keep_edges"}), true),
+        (json!({"edges": [[0, 0, 0]], "distance": 1, "overflow": "keep"}), false),
         (json!({"edges": [[0, 0, 0]], "distance": 1, "corner": null}), true),
         (json!({"edges": [[0, 0, 0]], "distance": 1, "corner": "round"}), false),
         (json!({"edges": [[0, 0, 0]], "distance": 1, "corner": 1}), false),
