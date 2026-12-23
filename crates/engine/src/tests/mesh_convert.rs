@@ -717,6 +717,35 @@ fn reconstruct_rebuilds_a_meshed_cone_on_a_cone() {
     assert!(s.model.state().bodies[0].body.is_mesh());
 }
 
+/// (#36372) Reconstruct never hands over a solid of another shape. No primitive fits a loft from a circle to a square as
+/// a whole, and a face its walls are taken for bulges 1.39 mm off the mesh by a corner of the top, some seventy times the
+/// 0.02 mm asked for: that is refused with the distance and the place, the mesh stays as it was, and the Standard method
+/// the message names converts it. (Once the fitter holds this loft, it belongs with the meshes that convert.)
+#[test]
+fn reconstruct_refuses_a_loft_it_would_change() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Floor"}));
+    run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":15}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Top","offset":25}));
+    run(&mut s, "sketch.rectangle.center", json!({"center":[0,0],"corner":[9,9]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.loft", json!({"sections":[{"sketch":"Floor"},{"sketch":"Top"}],"body_name":"Loft"}));
+    let path = std::env::temp_dir().join(format!("solidcraft-mesh-reconstruct-loft-{}.stl", std::process::id()));
+    run(&mut s, "file.save_mesh", json!({"path":path,"chord":0.2}));
+    run(&mut s, "doc.open", json!({"path":path}));
+    std::fs::remove_file(&path).unwrap();
+    let name = s.model.state().bodies[0].name.clone();
+    let before = s.doc.to_json();
+    let refused = s.execute("mesh.convert", &json!({"body":name,"tolerance":"0.02 mm","method":"reconstruct"})).unwrap_err().to_string();
+    let far: f64 = refused.split(" mm off the mesh").next().and_then(|t| t.rsplit(' ').next()).and_then(|d| d.parse().ok()).expect(&refused);
+    assert!((1.3..1.5).contains(&far), "{refused}");
+    assert_eq!(s.doc.to_json(), before);
+    assert!(s.model.state().bodies[0].body.is_mesh());
+    run(&mut s, "mesh.convert", json!({"body":name,"tolerance":"0.02 mm"}));
+    assert!(!s.model.state().bodies[0].body.is_mesh());
+}
+
 /// #784: STL is closed as written where faces meet (a fillet, a bored hole): every edge of the
 /// file, keyed by its exact f32 ends, is shared by exactly two triangles, as in 3MF.
 #[test]
