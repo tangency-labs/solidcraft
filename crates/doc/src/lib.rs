@@ -314,6 +314,7 @@ pub use eval::map_wire;
 pub use eval::mesh_content_digest;
 pub use eval::object_height;
 pub use eval::on_a_face_exactly;
+pub use eval::pattern_edge_solves;
 pub use eval::pattern_instance_markers;
 pub use eval::pattern_matrices;
 pub use eval::pattern_row;
@@ -361,7 +362,7 @@ pub use eval::{KeptEvaluation, STEP_EVALUATION_BYTES, StepEvaluationLedger, step
 #[doc(hidden)]
 pub use eval::{SpoiledImports, with_spoiled_imports};
 #[doc(hidden)]
-pub use eval::{edge_flange_cut_salt, mirror_torus_salt};
+pub use eval::{edge_flange_cut_salt, mirror_torus_salt, refold_cut_salt};
 pub use eval::{feature_operation, keeps_removed_material, names_pieces_by_size};
 pub use eval::{installation_now, solved_shape};
 pub use eval::{pattern_marker_info, pattern_marker_info_within};
