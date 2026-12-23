@@ -590,11 +590,49 @@ fn a_round_past_a_low_wall_rolling_past_saved_by_0_62_0_reopens_as_saved() {
     assert_opens_with_the_edge_contact_round(&mut scripted, "roll_past_keep_wall_edges");
 }
 
+/// `fillet-keep-edge-convex-0.55.0.sc`, saved by the 0.55.0 release (format 78) with its model from
+/// the commands `solid.box` 40 x 30 x 10 and `solid.fillet` of the top front edge (20, 0, 10), r 15,
+/// `fit: keep_edge`. The round is bigger than the 10 mm front face; 0.55.0 rolled past it and saved
+/// 10,125.1038 mm3, with `fit: keep_edge` and no `overflow`, and 0.69.0 opens it the same. In the
+/// section (y, z) the rolling ball is tangent to the top and to the front continued below the box,
+/// its centre (r, -5); it crosses the bottom at xm = r - sqrt(r² - (r - 10)²) and the section loses
+/// `10 xm + r (r - xm) - ∫₀^(r-xm) sqrt(r² - u²) du`, over the edge's 40. (Keeping the edge would
+/// give 10,468.2496.) The fillet reads `roll_past_keep_wall_edges`
+/// (`format/pending/fillet-low-wall-edge-contact.rs`), which rolls past this edge, so the rebuild
+/// matches the saved model: opened beside a window nothing is said to have come out differently,
+/// and a script's open keeps the timeline as saved.
+#[test]
+fn a_keep_edge_fillet_past_a_short_face_saved_by_0_55_0_reopens_as_saved() {
+    let r: f64 = 15.0;
+    let q = |u: f64| (u * (r * r - u * u).sqrt() + r * r * (u / r).det_asin()) / 2.0;
+    let xm = r - (r * r - (r - 10.0) * (r - 10.0)).sqrt();
+    let roll = 12000.0 - 40.0 * (10.0 * xm + r * (r - xm) - q(r - xm));
+    assert!((roll - 10_125.103_8).abs() < 1e-4, "{roll}");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-keep-edge-convex-0.55.0.sc");
+    let check = |s: &mut Session| {
+        assert!(s.model.results.iter().all(|res| res.error.is_none() && res.warning.is_none()), "{:?}", s.model.results);
+        let got = volume(s);
+        assert!((got - roll).abs() < 1e-6, "{got} vs roll_past {roll}");
+        assert_eq!(saved_fillet(s)["overflow"], "roll_past_keep_wall_edges");
+    };
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    check(&mut opened);
+    let mut scripted = Session::default();
+    let reply = run(&mut scripted, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!(!reply.to_string().contains("came out differently"), "{reply}");
+    let names: Vec<&str> = scripted.doc.features.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["Box1", "Fillet1"], "nothing kept as saved");
+    check(&mut scripted);
+}
+
 /// `fillet-low-wall-0.54.0.sc` with its fillet saved as `fit: keep_edge`, as formats 75 to 78
-/// wrote it for a round ending on the wall's top edge: with no `overflow` it reads `keep_edges`
-/// (`format/pending/fillet-low-wall-edge-contact.rs`) and keeps the step's top edge; saved again,
-/// the fillet has no `fit` and states `keep_edges`. One that states `roll_past` reads
-/// `roll_past_keep_wall_edges` and keeps the top edge too.
+/// wrote it for a round ending on the wall's top edge: with no `overflow` it reads
+/// `roll_past_keep_wall_edges` (`format/pending/fillet-low-wall-edge-contact.rs`) and keeps the
+/// step's top edge; saved again, the fillet has no `fit` and states that. One that states
+/// `roll_past` reads `roll_past_keep_wall_edges` and keeps the top edge too.
 #[test]
 fn a_fit_keep_edge_saved_without_overflow_keeps_the_walls_top_edge() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-low-wall-0.54.0.sc");
@@ -610,7 +648,7 @@ fn a_fit_keep_edge_saved_without_overflow_keeps_the_walls_top_edge() {
         Session::new(solidcraft_doc::Document::from_json(&v.to_string()).unwrap())
     };
     let mut kept = opened(None);
-    assert_opens_with_the_edge_contact_round(&mut kept, "keep_edges");
+    assert_opens_with_the_edge_contact_round(&mut kept, "roll_past_keep_wall_edges");
     assert!(saved_fillet(&kept).get("fit").is_none(), "{}", saved_fillet(&kept));
     let mut rolled = opened(Some("roll_past"));
     assert_opens_with_the_edge_contact_round(&mut rolled, "roll_past_keep_wall_edges");

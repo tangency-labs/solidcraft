@@ -5241,9 +5241,9 @@ fn fillet_turn_defaults_to_mitre_round_trips_and_refuses_unknown_turns() {
 }
 
 /// A fillet saved with `fit: keep_edge`, which an earlier release wrote, reads as the default exact
-/// fit and saves back without `fit` (`format/v79/fillet-keep-edge-reads-exact.rs`; its edge-contact
-/// round is `overflow: keep_edges`, `format/pending/fillet-low-wall-edge-contact.rs`); the other
-/// fits keep their names.
+/// fit and saves back without `fit` (`format/v79/fillet-keep-edge-reads-exact.rs`; with no
+/// `overflow` it reads `roll_past_keep_wall_edges`, `format/pending/fillet-low-wall-edge-contact.rs`,
+/// which keeps a low wall's top edge and rolls past a short face); the other fits keep their names.
 #[test]
 fn fillet_fit_keep_edge_reads_as_exact_and_saves_without_fit() {
     let saved = serde_json::json!({"type": "fillet", "edges": [[20.0, 0.0, 10.0]], "radius": "1", "fit": "keep_edge"});

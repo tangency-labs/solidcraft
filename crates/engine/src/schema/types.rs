@@ -1095,7 +1095,7 @@ keyword_param!(
     FilletOverflowParam,
     "overflow",
     &["keep_edges", "roll_past", "roll_past_keep_wall_edges"],
-    "keep_edges or roll_past",
+    "keep_edges, roll_past or roll_past_keep_wall_edges",
     "What a round bigger than a face beside its edge does at that face's far edge: keep_edges (the default for a new fillet) ends the round on that edge, so the edge and the face beyond it stay where they are; roll_past rolls the round past the edge on the face continued and swallows it, as fillets were built before the option. Beside a concave edge, past a flat wall lower than the round's contact line, keep_edges ends the round on the wall's top edge, tangent to the floor only; roll_past carries the wall's plane on and grows its top face to meet the round, or ends it on the top edge with a warning where the wall can't be carried on. roll_past_keep_wall_edges, what a fillet in a design saved before roll_past carried walls on reads as, rolls past as roll_past does but ends the round past such a wall on its top edge, as keep_edges does. Applies to a constant round of the exact fit, a convex one alone in its fillet; other fillets roll past, and carry a low wall on only with roll_past. Matching ignores case."
 );
 keyword_param!(

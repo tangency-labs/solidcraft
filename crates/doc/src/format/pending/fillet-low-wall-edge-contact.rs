@@ -5,8 +5,12 @@
 //! there, whatever the fillet's `overflow`. So a fillet saved before this change that reads as
 //! `roll_past` (stated, or with no `overflow`, `format/v89/fillet-overflow.rs`) gets
 //! `roll_past_keep_wall_edges` and rebuilds as it was saved; `keep_edges` builds the edge-contact
-//! round already and stays. A fillet with `fit: keep_edge` and no `overflow`, which formats 75 to
-//! 78 wrote for that round, gets `keep_edges`, the round it was saved for. The last release warns
+//! round already and stays. A fillet with `fit: keep_edge` and no `overflow` (formats 75 to 78)
+//! gets `roll_past_keep_wall_edges` too: those releases built it with the edge-contact round past
+//! a low wall, as `keep_edges` does, but rolled past a short face beside a convex edge, as
+//! `roll_past` does (0.55.0 saved a 40 x 30 x 10 box's top edge rounded r 15 at the roll-past
+//! 10,125.1038 mm3, and 0.69.0 opens it the same); only `roll_past_keep_wall_edges` builds both.
+//! The last release warns
 //! about the newer format and opens what it can read: it can't read a fillet with
 //! `roll_past_keep_wall_edges`, keeps it on the timeline as a feature that reports an error,
 //! builds the part without it, and saving keeps it.
@@ -17,9 +21,7 @@ pub fn step(v: &mut Value) -> crate::Result<()> {
         if feature.get("type").and_then(Value::as_str) != Some("fillet") {
             continue;
         }
-        let keep_edge_fit = feature.get("fit").and_then(Value::as_str) == Some("keep_edge");
         let overflow = match feature.get("overflow").map(Value::as_str) {
-            None if keep_edge_fit => "keep_edges",
             None | Some(Some("roll_past")) => "roll_past_keep_wall_edges",
             _ => continue,
         };
@@ -35,7 +37,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn fillets_rolling_past_keep_their_walls_top_edges_and_keep_edge_fillets_keep_their_edges() {
+    fn fillets_rolling_past_keep_their_walls_top_edges_and_keep_edge_fillets_roll_past_too() {
         let mut v = json!({"features": [
             {"type": "fillet", "edges": [[1, 0, 0]], "radius": "2", "fit": "keep_edge"},
             {"type": "fillet", "edges": [[1, 0, 0]], "radius": "2", "fit": "keep_edge", "overflow": "roll_past"},
@@ -50,7 +52,7 @@ mod tests {
         let overflows: Vec<_> = v["features"].as_array().unwrap().iter().map(|f| f.get("overflow").cloned()).collect();
         let legacy = Some(json!("roll_past_keep_wall_edges"));
         let keep = Some(json!("keep_edges"));
-        assert_eq!(overflows, [keep.clone(), legacy.clone(), legacy.clone(), legacy.clone(), keep.clone(), legacy, keep, None]);
+        assert_eq!(overflows, [legacy.clone(), legacy.clone(), legacy.clone(), legacy.clone(), keep.clone(), legacy, keep, None]);
         let once = v.clone();
         super::step(&mut v).unwrap();
         assert_eq!(v, once);

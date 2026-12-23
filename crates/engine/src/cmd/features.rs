@@ -4311,7 +4311,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         Some("keep_edges") => solidcraft_doc::FilletOverflow::KeepEdges,
         Some("roll_past") => solidcraft_doc::FilletOverflow::RollPast,
         Some("roll_past_keep_wall_edges") => solidcraft_doc::FilletOverflow::RollPastKeepWallEdges,
-        Some(o) => return Err(bad(cmd, format!("unknown overflow `{o}` (keep_edges or roll_past)"))),
+        Some(o) => return Err(bad(cmd, format!("unknown overflow `{o}` (keep_edges, roll_past or roll_past_keep_wall_edges)"))),
     };
     let tangent_chain = bool_(p, "tangent_chain").unwrap_or(true);
     if !edge_radii.is_empty()
@@ -10582,16 +10582,19 @@ mod corner_tests {
         assert_eq!(legacy_body.record(), past_body.record());
         assert!(reopened.doc.to_json().contains("\"overflow\": \"roll_past_keep_wall_edges\""), "saved again, it states its choice");
         let e = filleted(None).execute("solid.fillet", &json!({"edges": [[0, 15, 10]], "radius": 2, "overflow": "keep"})).unwrap_err().to_string();
-        assert!(e.contains("unknown overflow `keep` (keep_edges or roll_past)"), "{e}");
+        assert!(e.contains("unknown overflow `keep` (keep_edges, roll_past or roll_past_keep_wall_edges)"), "{e}");
     }
 
     /// `fit: keep_edge` on the box edge of
     /// `a_new_fillet_keeps_the_edge_past_a_short_face_and_an_old_one_rolls_past`, r 15: kept for
     /// older scripts and designs, it is the exact fit and takes the fillet's overflow. A script's
     /// keeps the edge, as a new fillet does. A design saved with it and no `overflow`, as formats
-    /// 75 to 78 wrote it, reads `keep_edges` (`format/pending/fillet-low-wall-edge-contact.rs`) and
-    /// keeps the edge too; one stating `roll_past` reads `roll_past_keep_wall_edges` and rolls
-    /// past. Each is the closed form of that test.
+    /// 75 to 78 wrote it, reads `roll_past_keep_wall_edges`
+    /// (`format/pending/fillet-low-wall-edge-contact.rs`) and rolls past, as those releases built
+    /// it: 0.55.0 saved this box at 10,125.1038 mm3, the roll-past closed form, and 0.69.0 opens it
+    /// the same (`crates/engine/src/tests/fixtures/fillet-keep-edge-convex-0.55.0.sc`); one
+    /// stating `roll_past` reads `roll_past_keep_wall_edges` and rolls past too. Each is the closed
+    /// form of that test.
     #[test]
     fn a_keep_edge_fillet_keeps_the_edge_past_a_short_face() {
         let r: f64 = 15.0;
@@ -10626,8 +10629,8 @@ mod corner_tests {
             Session::new(solidcraft_doc::Document::from_json(&v.to_string()).unwrap())
         };
         let earlier = saved(None);
-        assert!(near(volume(&earlier), keep), "{} vs keep_edges {keep}", volume(&earlier));
-        assert!(earlier.doc.to_json().contains("\"overflow\": \"keep_edges\""), "{}", earlier.doc.to_json());
+        assert!(near(volume(&earlier), roll), "{} vs roll_past {roll}", volume(&earlier));
+        assert!(earlier.doc.to_json().contains("\"overflow\": \"roll_past_keep_wall_edges\""), "{}", earlier.doc.to_json());
         let rolled = saved(Some("roll_past"));
         assert!(near(volume(&rolled), roll), "{} vs roll_past {roll}", volume(&rolled));
         assert!(rolled.doc.to_json().contains("\"overflow\": \"roll_past_keep_wall_edges\""), "{}", rolled.doc.to_json());
