@@ -626,7 +626,7 @@ impl Document {
                     let names = names_cell.get_or_init(|| crate::naming::names(b));
                     crate::name_lookup::FaceNameLookup::new(names)
                 });
-                let named = lookup.matching_faces(n, face_count);
+                let named = lookup.look_faces(n, face_count);
                 let hits = if lookup.is_split_piece_match(n, &named) {
                     named
                 } else if named.is_empty() {
@@ -1359,7 +1359,7 @@ mod tests {
                 continue;
             }
             if let Some(n) = &f.name {
-                let named: Vec<usize> = (0..b.body.face_count()).filter(|i| crate::name_lookup::face_has_name(b, *i, n)).collect();
+                let named: Vec<usize> = (0..b.body.face_count()).filter(|i| crate::name_lookup::face_has_look(b, *i, n)).collect();
                 let hits = if crate::name_lookup::is_split_piece_match(b, n, &named) {
                     named
                 } else if named.is_empty() {

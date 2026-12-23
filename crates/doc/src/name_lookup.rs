@@ -3151,11 +3151,26 @@ fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clone, n
 /// Whether face `index` of a body is exactly the face a stored name names (see [`exactly`]). A
 /// name saved before format 14 names no face.
 pub fn face_has_name(b: &ModelBody, index: usize, name: &str) -> bool {
+    face_answers_to(b, index, name, crate::history_names::matches_read)
+}
+
+/// Whether a colour saved on the face named `name` is face `index`'s: as [`face_has_name`], but a
+/// numbered piece is that piece alone (see [`crate::history_names::matches_look`]).
+pub fn face_has_look(b: &ModelBody, index: usize, name: &str) -> bool {
+    face_answers_to(b, index, name, crate::history_names::matches_look)
+}
+
+/// How a saved name is compared with a face: [`crate::history_names::matches_read`] for a pick,
+/// [`crate::history_names::matches_look`] for a colour.
+type Compare = fn(&Names, usize, &str, Option<&crate::persistent_name::FaceName>) -> Option<Match>;
+
+fn face_answers_to(b: &ModelBody, index: usize, name: &str, compare: Compare) -> bool {
     if legacy_name(name).is_some() {
         return false;
     }
     let names = naming::names(b);
-    match crate::history_names::matches(&names, index, name) {
+    let wanted = crate::persistent_name::FaceName::parse(name).ok();
+    match compare(&names, index, name, wanted.as_ref()) {
         Some(level) if exactly(level) => true,
         Some(Match::Stem) => unique_resuffixed_on_body(&names, name) == Some(index),
         _ => false,
@@ -3392,6 +3407,16 @@ impl<'a> FaceNameLookup<'a> {
     /// Every face index in `0..max_faces` for which [`face_has_name`] returns `true`, in
     /// ascending order.
     pub(crate) fn matching_faces(&self, raw_name: &str, max_faces: usize) -> Vec<usize> {
+        self.faces_by(raw_name, max_faces, crate::history_names::matches_read)
+    }
+
+    /// Every face index in `0..max_faces` for which [`face_has_look`] returns `true`, in
+    /// ascending order.
+    pub(crate) fn look_faces(&self, raw_name: &str, max_faces: usize) -> Vec<usize> {
+        self.faces_by(raw_name, max_faces, crate::history_names::matches_look)
+    }
+
+    fn faces_by(&self, raw_name: &str, max_faces: usize, compare: Compare) -> Vec<usize> {
         if legacy_name(raw_name).is_some() {
             return Vec::new();
         }
@@ -3434,7 +3459,7 @@ impl<'a> FaceNameLookup<'a> {
         let mut exact = Vec::new();
         let mut stems = Vec::new();
         for face in candidates {
-            match crate::history_names::matches_read(self.names, face, raw_name, wanted.as_ref()) {
+            match compare(self.names, face, raw_name, wanted.as_ref()) {
                 Some(level) if exactly(level) => exact.push(face),
                 Some(Match::Stem) => stems.push(face),
                 _ => {}
@@ -4359,30 +4384,18 @@ mod tests {
         }
     }
 
-    /// #34786 review ask: a saved feature pick naming a bare numbered split piece (`stem#k`, no
-    /// neighbour qualifier) must never silently jump to an arbitrary sibling piece after an
-    /// upstream edit renumbers or removes pieces.
+    /// #34786 keeps a colour on the numbered piece it was given to. A feature's pick is not a
+    /// colour: it also has its saved point, so once an upstream edit takes its number away it is
+    /// found as before.
     ///
-    /// - A saved `Fillet` whose edge names a bare numbered piece (`F2:side:c1#4|F2:top`) resolves
-    ///   while `#4` exists (4 split cylinder pieces) and **refuses** once an upstream edit removes
-    ///   one split line so only 2 pieces (`#1`, `#2`) remain, rather than silently filleting a
-    ///   surviving sibling. Refusing is right because a bare `#k` carries no neighbour qualifier
-    ///   to identify which surviving piece it named once `#k` is gone.
-    /// - By contrast, a saved `Fillet` whose edge names a neighbour-qualified piece of the same
-    ///   split cylinder (`F2:side:c1#[...]`) recovers the intended edge at its saved point via
-    ///   `resuffixed_edge` after the edit (filleting only that side, never the opposite sibling),
-    ///   and refuses when the saved point is off all surviving rims.
-    /// - A saved `Sketch` on a bare numbered planar piece (`PlaneRef::Face { name: Some("F2:top#4"),
-    ///   anchor: None, .. }`) resolves cleanly while `#4` exists (4 split top pieces). Once an
-    ///   upstream edit removes one split line so only 2 pieces remain (`#4` is gone), `locate_face`
-    ///   refuses to match sibling `#1`/`#2`: if the face stayed on the exact saved plane,
-    ///   `face_plane`'s same-plane fallback keeps the sketch there with a warning; if the face
-    ///   also moved, the sketch refuses (`Reselect`) rather than silently attaching to a sibling.
-    /// - Finally, on a body where only a single sibling (`F2:top#1`) survives — the exact case
-    ///   where `main`'s `matches_read` vacuously returned `Match::Piece` and silently built on
-    ///   sibling `#1` — both `locate_in` and `locate_edge` still match exact `#1` and refuse `#2`.
+    /// - A saved `Fillet` on the rim of `F2:side:c1#4` (4 pieces) still builds with 2 pieces left,
+    ///   on the piece its saved point lies on and not on the opposite one. So does one that names
+    ///   the piece by its neighbours (`F2:side:c1#[...]`).
+    /// - A saved `Sketch` on `F2:top#4` stays on its plane with a warning while the face is still
+    ///   there, and refuses once the face moved too: two pieces are left to choose from.
+    /// - Where one piece is left (`F2:top#1`), a pick of `F2:top#2` finds it. A colour does not.
     #[test]
-    fn a_bare_numbered_piece_pick_never_jumps_to_a_sibling_after_renumbering() {
+    fn a_bare_numbered_piece_pick_is_found_by_its_point_and_a_colour_by_its_number() {
         use crate::history_names::FaceInfo;
         use crate::{Document, FacePick, Model, PlaneRef, Position, ProfileSel, SketchId};
         use solidcraft_kernel::{Members, point_closest};
@@ -4479,8 +4492,8 @@ mod tests {
         let opposite_rim_pick = Vec3::new(-4.0 * dir.x, -4.0 * dir.y, 20.0);
 
         // 1a. Saved Fillet using the bare numbered piece name (`F2:side:c1#3|F2:top`):
-        //     succeeds while 3 pieces exist, and refuses once the upstream edit leaves only 2
-        //     pieces (`#1`, `#2`) and `#3` no longer exists.
+        //     builds while the piece exists, and once the upstream edit leaves only 2 pieces
+        //     (`#1`, `#2`) it rounds the one its saved point lies on.
         let bare_edge_name = format!("{last_bare_name}|{picked_top_name}");
         let mut bare_doc = doc.clone();
         let bare_fillet = bare_doc
@@ -4516,9 +4529,15 @@ mod tests {
         }
         bare_model.evaluate(&bare_doc);
         assert!(
-            bare_model.result(bare_fillet).and_then(|r| r.error.as_ref()).is_some(),
-            "bare numbered fillet `{bare_edge_name}` must refuse once `#3` is gone rather than jumping to a sibling"
+            bare_model.result(bare_fillet).and_then(|r| r.error.as_ref()).is_none(),
+            "bare numbered fillet `{bare_edge_name}` must build at its saved point: {:?}",
+            bare_model.result(bare_fillet)
         );
+        let rounded = &bare_model.state().bodies[0];
+        let all: Vec<usize> = (0..rounded.body.topology().face_count()).collect();
+        let to_body = |p: Vec3| point_closest(p, &rounded.body, Members::Faces(&all)).unwrap().unwrap().distance;
+        assert!(to_body(top_rim_pick) > 0.1, "the picked rim is rounded: {}", to_body(top_rim_pick));
+        assert!(to_body(opposite_rim_pick) < 1e-4, "the opposite rim stays sharp: {}", to_body(opposite_rim_pick));
 
         // 1b. Saved Fillet using the neighbour-qualified live name (`F2:side:c1#[...]|F2:top`):
         //     after the same upstream edit, `resuffixed_edge` recovers the intended rim at
@@ -4570,10 +4589,8 @@ mod tests {
         let b2 = &m_split.state().bodies[0];
         let b2_side_count = crate::naming::names(b2).faces.iter().filter(|n| n.starts_with(&side_prefix)).count();
         assert_eq!(b2_side_count, 2, "expected 2 surviving cylinder pieces after upstream edit");
-        assert!(
-            locate_edge(b2, &bare_edge_name, top_rim_pick).is_err(),
-            "missing bare numbered edge `{bare_edge_name}` must refuse on 2-piece renumbered body"
-        );
+        let hit = locate_edge(b2, &bare_edge_name, top_rim_pick).expect("the bare numbered edge is found at its saved point");
+        assert!(hit.on_point, "`{bare_edge_name}` lies on the saved point");
         let hit = locate_edge(b2, &qualified_edge_name, top_rim_pick).expect("qualified edge recovers intended edge at saved point");
         assert!(hit.on_point, "recovered qualified edge must lie on the saved point");
         assert!(
@@ -4693,9 +4710,8 @@ mod tests {
             "sketch on missing moved bare numbered planar piece `{bare_top_name}` must refuse rather than silently attaching to a sibling piece"
         );
 
-        // 3. Single-surviving-sibling control (the exact case where `main` silently built on the
-        //    wrong sibling): when only `F2:top#1` survives, exact `#1` still matches for both face
-        //    and edge lookups, while missing `#2` refuses instead of jumping onto `#1`.
+        // 3. One piece left (`F2:top#1`): a pick of `F2:top#2` finds it, on a face or an edge. A
+        //    colour given to `#2` is not drawn on it.
         let solid = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 6., 4.)).unwrap();
         let mut body = ModelBody::new("Block".into(), solid, 1);
         let faces = body.body.faces(0.01).unwrap();
@@ -4718,14 +4734,15 @@ mod tests {
         body.names = NameCell::saved(Arc::new(names), None);
         let hit_exact = locate_in(std::iter::once((0, &body)), "F2:top#1", Some(Vec3::new(5., 3., 4.))).expect("exact #1 match");
         assert_eq!(hit_exact.face, top_face);
-        assert!(
-            locate_in(std::iter::once((0, &body)), "F2:top#2", Some(Vec3::new(5., 3., 4.))).is_err(),
-            "missing bare numbered face #2 must refuse rather than jumping to sole sibling #1"
-        );
+        let hit = locate_in(std::iter::once((0, &body)), "F2:top#2", Some(Vec3::new(5., 3., 4.))).expect("the one piece left");
+        assert_eq!(hit.face, top_face);
         assert!(locate_edge(&body, "F2:side:l1|F2:top#1", Vec3::new(10., 3., 4.)).is_ok(), "exact #1 edge match");
-        assert!(
-            locate_edge(&body, "F2:side:l1|F2:top#2", Vec3::new(10., 3., 4.)).is_err(),
-            "missing bare numbered edge #2 must refuse rather than jumping to sole sibling #1"
-        );
+        assert!(locate_edge(&body, "F2:side:l1|F2:top#2", Vec3::new(10., 3., 4.)).is_ok(), "the edge of the one piece left");
+        assert!(face_has_name(&body, top_face, "F2:top#2") && !face_has_look(&body, top_face, "F2:top#2"));
+        assert!(face_has_look(&body, top_face, "F2:top#1") && face_has_look(&body, top_face, "F2:top"));
+        let names = naming::names(&body);
+        let lookup = FaceNameLookup::new(&names);
+        assert_eq!(lookup.matching_faces("F2:top#2", names.faces.len()), [top_face]);
+        assert!(lookup.look_faces("F2:top#2", names.faces.len()).is_empty());
     }
 }

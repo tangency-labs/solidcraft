@@ -1,1 +1,0 @@
-offset: bare numbered split-piece face names (`stem#k`) no longer match sibling pieces via `matches_read` when `#k` is gone (#34786)
