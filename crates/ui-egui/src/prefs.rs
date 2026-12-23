@@ -967,6 +967,18 @@ pub enum SectionHatch {
     One,
 }
 
+/// How the 3D view lights and finishes opaque faces (Preferences: "3D look").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewportLook {
+    /// Soft studio light, satin metal and light edge lines. Also what a value this version doesn't
+    /// know reads as (`lenient`).
+    #[default]
+    Studio,
+    /// As it was before: a dark room with hard-edged lights, satin plastic and full edge lines.
+    Classic,
+}
+
 /// What the interface calls the origin planes (Preferences › Interface). Only the names shown
 /// change: the planes' ids (`XY`, `XZ`, `YZ`), commands, scripts and saved designs keep theirs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -16577,11 +16589,11 @@ mod ambient_occlusion_tests {
         use solidcraft_viewport::UpAxis;
         let old: Prefs = serde_json::from_value(json!({"msaa": 4})).unwrap();
         assert!(!old.dark_parts_shading && !Prefs::default().dark_parts_shading);
-        assert_eq!(crate::viewport::sky_uniform(false, false, UpAxis::Z), [0.0, 0.0, 1.0, 0.0], "off: shaded as before");
-        assert_eq!(crate::viewport::sky_uniform(true, false, UpAxis::Z), [0.0, 0.0, 1.0, 1.0]);
-        assert_eq!(crate::viewport::sky_uniform(true, false, UpAxis::Y), [0.0, 1.0, 0.0, 1.0]);
-        assert_eq!(crate::viewport::sky_uniform(false, true, UpAxis::Z), [0.0, 0.0, 1.0, 2.0], "material finish alone");
-        assert_eq!(crate::viewport::sky_uniform(true, true, UpAxis::Y), [0.0, 1.0, 0.0, 3.0], "both");
+        assert_eq!(crate::viewport::sky_uniform(false, false, ViewportLook::Studio, UpAxis::Z), [0.0, 0.0, 1.0, 0.0], "off: shaded as before");
+        assert_eq!(crate::viewport::sky_uniform(true, false, ViewportLook::Studio, UpAxis::Z), [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(crate::viewport::sky_uniform(true, false, ViewportLook::Studio, UpAxis::Y), [0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(crate::viewport::sky_uniform(false, true, ViewportLook::Studio, UpAxis::Z), [0.0, 0.0, 1.0, 2.0], "material finish alone");
+        assert_eq!(crate::viewport::sky_uniform(true, true, ViewportLook::Studio, UpAxis::Y), [0.0, 1.0, 0.0, 3.0], "both");
         let mut h = crate::scenario::Harness::new();
         h.call("ui.prefs", json!({"open":"Graphics"}));
         super::reveal_preference(&mut h, "prefs:dark_parts_shading");
@@ -16774,12 +16786,26 @@ mod graphics_preset_tests {
             assert!(!h.app.preferences.preview_tint_new_faces && !h.app.preferences.cut_preview_tint);
             assert!(h.app.preferences.profile_operations);
             assert_eq!(h.app.preferences.section_hatch, SectionHatch::One);
+            // The look sets ambient occlusion with it, which can still be changed on its own.
+            assert!(h.app.preferences.ambient_occlusion);
+            h.app.prefs_window.shell.filter = "3D look".into();
+            h.frames(5);
+            for (label, look, occlusion) in
+                [("Classic", ViewportLook::Classic, false), ("Clean studio", ViewportLook::Studio, true), ("Classic", ViewportLook::Classic, false)]
+            {
+                let handle = format!("dialog:3D look:{label}");
+                reveal_preference(&mut h, &handle);
+                h.step(&json!({"click":{"handle":handle}})).unwrap();
+                h.frames(2);
+                assert_eq!((h.app.preferences.viewport_look, h.app.preferences.ambient_occlusion), (look, occlusion), "{label}");
+            }
             h.call("ui.prefs", json!({"button":"apply"}));
             let applied = h.app.preferences.clone();
             h.call("ui.prefs", json!({"button":"defaults"}));
             assert!(h.app.preferences.preview_tint_new_faces && h.app.preferences.cut_preview_tint);
             assert!(!h.app.preferences.profile_operations);
             assert_eq!(h.app.preferences.section_hatch, SectionHatch::ByPart);
+            assert_eq!(h.app.preferences.viewport_look, ViewportLook::Studio);
             h.call("ui.prefs", json!({"button":"cancel"}));
             assert_eq!(h.app.preferences, applied);
             h.call("ui.prefs", json!({"profile_operations":false}));
