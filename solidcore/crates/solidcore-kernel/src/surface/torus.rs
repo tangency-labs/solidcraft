@@ -993,7 +993,7 @@ impl Torus {
     }
 
     /// Each reversal changes the sign of Su × Sv relative to the tube's outward normal.
-    fn offset_sign(&self) -> f64 {
+    pub(crate) fn offset_sign(&self) -> f64 {
         if self.base.swap_uv == self.inside_out {
             1.0
         } else {

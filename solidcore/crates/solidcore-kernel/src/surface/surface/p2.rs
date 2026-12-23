@@ -6289,6 +6289,43 @@ fn reordered<T: Clone>(given: &mut Vec<T>, order: &[(f64, usize)]) {
         .collect();
 }
 
+/// Runs the circles `out` in which `t` crosses `other`, a torus about its axis, the way the
+/// general intersector runs them: along the cross product of the two surfaces' normals, `t`'s
+/// first. The faces of a cut follow its curves, so a circle run the other way lists a body's
+/// edges in another order, and a saved design names an edge by its place in that list. Where the
+/// two only touch, the normals give no direction and the circle stays as it is. (The closed form
+/// gives no curves on the surfaces to turn with it.)
+fn along_the_normals_cross(
+    t: &Torus,
+    other: &Torus,
+    k: &Kernel,
+    out: &mut SurfaceIntersection,
+) -> Result<()> {
+    // the surface's normal at a point of `torus`, not to length
+    let normal = |torus: &Torus, point: Vec3| {
+        let position = &torus.base().position;
+        let from_origin = point - position.origin();
+        let up = position.z_axis().dot(from_origin) * position.z_axis();
+        let outward = from_origin - up;
+        let from_ring = outward - outward.unitize_or_z() * torus.major_radius();
+        (from_ring + up) * torus.offset_sign()
+    };
+    for (curve, ty) in out.curves_3d.iter_mut().zip(&out.curve_types) {
+        if *ty != TsectCurveType::Crossing {
+            continue;
+        }
+        let interval = curve.natural_interval();
+        let at = curve.evaluate(k, interval.min(), 1, true, false)?;
+        let [point, along] = at[..] else {
+            continue;
+        };
+        if along.dot(normal(t, point).cross(normal(other, point))) < 0.0 {
+            curve.reverse_parameterization(k, &interval)?;
+        }
+    }
+    Ok(())
+}
+
 /// Puts the circles `out` in which `t` meets a torus about its axis in the order the general
 /// intersector gives them: as they come along `t`'s tube from the start of `uv_domain`, in its
 /// NURB's direction. A saved design names an edge of a cut by its place among the edges, so
@@ -6403,6 +6440,7 @@ fn torus_special_cases_into(
                     )
                 });
             if !more {
+                along_the_normals_cross(t, o.as_ref(), k, out)?;
                 in_tube_order(t, k, uv_domain, out)?;
             }
             more
@@ -11711,8 +11749,9 @@ mod order_dependence_tests {
     }
 
     /// The circles of two tori about one axis come in the order the general intersector gives
-    /// them, over whole tori and over parts of the first one's tube, inside out or not: a saved
-    /// design names the edges of a cut by their order (#29892).
+    /// them and run the way it runs them, over whole tori and over parts of the first one's
+    /// tube, inside out or not: a saved design names the edges of a cut by their order, which
+    /// follows both (#29892).
     #[test]
     fn coaxial_tori_give_their_circles_in_the_general_order() {
         let k = Kernel::default();
@@ -11723,12 +11762,16 @@ mod order_dependence_tests {
             };
             Surface::from(Torus::create_canonical(&k, at, major, minor, options, None).unwrap())
         };
-        // (each circle by its radius and height, to a thousandth: the general one is fitted)
-        let circles = |out: &SurfaceIntersection| -> Vec<(f64, f64)> {
+        // (each circle by its radius and height, to a thousandth, since the general one is
+        // fitted, and by whether it runs counterclockwise about z)
+        let circles = |out: &SurfaceIntersection| -> Vec<(f64, f64, bool)> {
             let round = |x: f64| (x * 1e3).round() / 1e3 + 0.0;
             points(&k, out)
                 .iter()
-                .map(|c| (round(det::hypot(c[0].x, c[0].y)), round(c[0].z)))
+                .map(|c| {
+                    let turns = c[0].x * c[1].y - c[0].y * c[1].x > 0.0;
+                    (round(det::hypot(c[0].x, c[0].y)), round(c[0].z), turns)
+                })
                 .collect()
         };
         let mut failures = Vec::new();
