@@ -132,12 +132,13 @@ message, and nothing is written. `eval` takes the same two options.
 solidcraft-cli run part.sc --param width=30mm --param depth=width/2 --out part.step
 ```
 
-`--param-check warn|strict` checks each step against its command's parameter contract, for the
-commands that have one (`describe_command` in the MCP server shows them); the default, `off`,
-checks nothing. A misspelt optional key, such as `operaton` for `solid.box`'s `operation`, is
-otherwise ignored, and the step builds without it. `warn` runs the step and prints
-``script.json: step 1: unknown key `operaton`; did you mean `operation`?`` on stderr; `strict`
-stops the run at that step, and nothing is written.
+`run` checks each step against its command's parameter contract, for the commands that have one
+(`describe_command` in the MCP server shows them). A misspelt optional key, such as `operaton` for
+`solid.box`'s `operation`, is ignored, and the step builds without it, so `run` prints
+``script.json: step 1: unknown key `operaton`; did you mean `operation`?`` on stderr. The model,
+stdout and the exit status stay as they are without the check. `--param-check off` checks nothing;
+`--param-check strict` stops the run at that step, and nothing is written; `--param-check warn`, given
+by name, also adds the warnings to the step's result (`param_warnings`) with `--results`.
 
 ## Results, timings and profiles
 

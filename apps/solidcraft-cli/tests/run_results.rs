@@ -883,10 +883,22 @@ fn param_check_reaches_every_script_run_takes() {
         cli().args(["run", typo, "--save", saved_arg]).args(check).args(extra).output().unwrap()
     };
 
-    // Off, the default: the step runs as it always has, without a word.
-    let off = run(None, &[]);
+    // Off: the step runs as it always has, without a word.
+    let off = run(Some("off"), &[]);
     assert!(off.status.success() && !String::from_utf8_lossy(&off.stderr).contains("operaton"), "{off:?}");
     assert_eq!(body_count(&saved), 1);
+
+    // Not given (#37632): stderr names the key on each path; stdout is as with `off`.
+    for extra in paths {
+        let (off, output) = (run(Some("off"), extra), run(None, extra));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success() && saved.exists(), "{extra:?}: {stderr}");
+        assert!(stderr.contains("step 1: unknown key `operaton`; did you mean `operation`?"), "{extra:?}: {stderr}");
+        if !extra.contains(&"--timings") {
+            assert_eq!(String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&off.stdout), "{extra:?}");
+        }
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("param_warnings"), "{extra:?}");
+    }
 
     // Warn: each path runs the step, saves, and reports it on stderr; `--results` keeps it too.
     for extra in paths {

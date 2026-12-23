@@ -1048,14 +1048,31 @@ fn print_param_warnings(path: &str, step: usize, r: &Value) {
 }
 
 /// `--param-check off|warn|strict`: how calls that break a command's parameter contract are
-/// treated (docs/mcp.md); off when the option isn't given.
-fn parse_param_check(cmd: &str, args: &[String]) -> Result<solidcraft_engine::schema::ParamCheck, String> {
+/// treated (docs/mcp.md); `default` when the option isn't given.
+fn parse_param_check(
+    cmd: &str,
+    args: &[String],
+    default: solidcraft_engine::schema::ParamCheck,
+) -> Result<solidcraft_engine::schema::ParamCheck, String> {
     match flag(args, "--param-check") {
         None if args.iter().any(|a| a == "--param-check") => Err(format!("{cmd}: --param-check wants off, warn or strict")),
-        None => Ok(solidcraft_engine::schema::ParamCheck::Off),
+        None => Ok(default),
         Some(v) => {
             solidcraft_engine::schema::ParamCheck::parse(v).ok_or_else(|| format!("{cmd}: --param-check wants off, warn or strict, not `{v}`"))
         }
+    }
+}
+
+/// `v` without the `param_warnings` the warn level adds to a result, at any depth (a command that
+/// runs others gives theirs too).
+fn without_param_warnings(v: &mut Value) {
+    match v {
+        Value::Object(o) => {
+            o.remove("param_warnings");
+            o.values_mut().for_each(without_param_warnings);
+        }
+        Value::Array(a) => a.iter_mut().for_each(without_param_warnings),
+        _ => {}
     }
 }
 
@@ -1239,7 +1256,9 @@ pub(crate) fn print_line(text: &str) -> Result<(), String> {
 fn cmd_run(args: &[String]) -> Result<(), String> {
     let json_out = json_out(args)?;
     // Before the option check, so a bare `--param-check` gets the words `mcp` uses.
-    let check = parse_param_check("run", args)?;
+    // Not given, a misspelled key is said on stderr and nothing else changes (#37632).
+    let check = parse_param_check("run", args, solidcraft_engine::schema::ParamCheck::Warn)?;
+    let check_asked = flag(args, "--param-check").is_some();
     known_args(
         "run",
         args,
@@ -1329,7 +1348,11 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             })
             .map_err(|e| e.to_string());
         s.set_keep_step_evaluations(prev_keep);
-        let run = run?;
+        let mut run = run?;
+        // Only a level that was asked for shows in the results on stdout.
+        if !check_asked {
+            run.results.iter_mut().for_each(without_param_warnings);
+        }
         let mut out = match run.timings {
             Some(mut t) => {
                 if want_results && let Some(o) = t.as_object_mut() {
@@ -2533,7 +2556,7 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
         return cmd_mcp_setup(&args[1..]);
     }
     // Before the option check, so a bare `--param-check` or `--http` gets the words its own check uses.
-    let param_check = parse_param_check("mcp", args)?;
+    let param_check = parse_param_check("mcp", args, solidcraft_engine::schema::ParamCheck::Off)?;
     let http = parse_mcp_http_args(args)?;
     let normalized_args: Vec<String> = args
         .iter()
