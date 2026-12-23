@@ -2678,7 +2678,7 @@ fn first_hole_size(s: &Session, family: &str, p: &Value, cmd: &str) -> Result<St
 /// `parts.insert` itself uses, so a dialog shows the part a script would insert.
 fn hole_size(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parts.hole_size";
-    let args: PartsHoleSizeParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let args: PartsHoleSizeParams = crate::schema::read(cmd, p)?;
     if args.picks.is_empty() || args.picks.len() > MAX_HOLES {
         return Err(bad(cmd, "`picks` takes 1 to 1000 bore wall or rim picks"));
     }
