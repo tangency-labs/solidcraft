@@ -683,6 +683,8 @@ impl FaceConverted {
 }
 
 /// Why a kernel made no conversion to NURBS ([`ControlNets::convert_to_nurbs`]).
+/// A face is named as people count it, from 1, with its index beside it, as `face_numbers` in the
+/// design crate words it.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ConvertRefused {
@@ -690,14 +692,14 @@ pub enum ConvertRefused {
     #[error("no face was asked for")]
     NoFaces,
     /// The body has no face of that index.
-    #[error("the body has no face {face} (it has {faces})")]
+    #[error("the body has no face {number} (index {face}; it has {faces})", number = .face.saturating_add(1))]
     NoFace { face: usize, faces: usize },
     /// The face is a blend or a sweep by its definition: its net only stands in for that
     /// definition, so it is not the face's exact surface.
-    #[error("face {face} is a {kind} by its definition, which has no exact NURBS form")]
+    #[error("face {number} (index {face}) is a {kind} by its definition, which has no exact NURBS form", number = .face.saturating_add(1))]
     Definition { face: usize, kind: &'static str },
     /// The face's surface has no exact NURBS form the kernel holds.
-    #[error("face {face} is a {kind} surface with no exact NURBS form")]
+    #[error("face {number} (index {face}) is a {kind} surface with no exact NURBS form", number = .face.saturating_add(1))]
     NoForm { face: usize, kind: &'static str },
     /// The body has no exact faces (a mesh body).
     #[error("the body has no exact faces")]

@@ -465,7 +465,8 @@ mod tests {
             DocError::Kernel(KernelError::Stopped("Convert to NURBS: cancelled".into()))
         );
         let refusal = super::convert_refused(ConvertRefused::Definition { face: 3, kind: "blend" });
-        assert!(matches!(&refusal, DocError::Invalid(w) if w.contains("(definition)")), "{refusal:?}");
+        let named = format!("{} is a blend", crate::face_numbers::face(3));
+        assert!(matches!(&refusal, DocError::Invalid(w) if w.contains("(definition)") && w.contains(&named)), "{refusal:?}");
     }
 
     /// CodeRabbit on #34892: converting the end face of a certified round tube (a straight Frame

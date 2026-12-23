@@ -24,8 +24,9 @@
 //! ([`solidcore::eval::form::plane`]), on the same parameters, over the box its trims reach
 //! ([`reach`]: its own box, and every pcurve that runs a hair past it), the face trimmed on it.
 //!
-//! Every face the kernel writes on a cylinder, cone, sphere or torus carries its form; a label without one (a record written elsewhere, its pcurves in the
-//! analytic surface's own angles) is refused, never re-parameterised here.
+//! Every face the kernel writes on a cylinder, cone, sphere or torus carries its form; a label
+//! without one (a record written elsewhere, its pcurves in the analytic surface's own angles) is
+//! refused, never re-parameterised here.
 //!
 //! A face already on a B-spline surface is left as it is. A blend or sweep face is its
 //! definition, and its net only that definition's certified stand-in: it is refused.
