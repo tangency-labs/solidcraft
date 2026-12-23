@@ -3645,10 +3645,11 @@ fn seat_seam_trims(brep: &mut Brep) -> usize {
 }
 
 /// The closed spline patches started elsewhere, off the faces whose trims leave their base
-/// period: on a face of its own spline surface (no separate NURBS form) closed exactly along a
-/// direction, whose loops' pcurves (lifted continuously round the closed direction, as the trims
-/// are made) leave the surface's parameter range along it, the surface is started instead in the
-/// middle of the widest gap the loops leave round it ([`reseam`]), which leaves it the same
+/// period: on a face of its own spline surface, or of the form of a revolved spline profile (along
+/// the profile, which keeps its own knots there), closed exactly along a direction, whose loops'
+/// pcurves (lifted continuously round the closed direction, as the trims are made) leave the
+/// surface's parameter range along it, the surface is started instead in the middle of the widest
+/// gap the loops leave round it ([`reseam`]), which leaves it the same
 /// surface, and every pcurve of the face is moved the whole number of periods that puts the loops
 /// inside the new range. The face is then the same face, its trims on its surface's range, with
 /// no seam to complete. A face that goes exactly once round, on a seam of its own, leaves no gap:
@@ -3665,14 +3666,23 @@ fn seat_seam_trims(brep: &mut Brep) -> usize {
 fn start_patches_off_faces(brep: &mut Brep) -> usize {
     let mut moved = 0;
     for face in &mut brep.faces {
-        if face.nurbs.is_some() {
-            continue;
-        }
-        let Ok(eval) = SurfaceEval::new(&face.surface) else { continue };
+        // A form of another surface is on its quarter grid and covers the face's extent; a
+        // revolved spline profile's keeps the profile's own knots, so a boundary can run past
+        // them. Only that direction of it is moved.
+        let along = match (&face.nurbs, &face.surface) {
+            (None, _) => None,
+            (Some(_), BSurface::PlacedRevolution { profile, forward, .. })
+                if matches!(**profile, BCurve::Spline { .. } | BCurve::RationalSpline { .. }) =>
+            {
+                Some(usize::from(!*forward))
+            }
+            _ => continue,
+        };
+        let Ok(eval) = SurfaceEval::new(face.parameters()) else { continue };
         let dom = eval.domain();
         for d in 0..2 {
             let (Some(Some(period)), Some(Some((lo, hi)))) = (dom.period.get(d).copied(), dom.range.get(d).copied()) else { continue };
-            if !(period > 0.0 && period.is_finite()) {
+            if along.is_some_and(|a| a != d) || !(period > 0.0 && period.is_finite()) {
                 continue;
             }
             let spans: Option<Vec<[f64; 2]>> = face
@@ -3705,7 +3715,7 @@ fn start_patches_off_faces(brep: &mut Brep) -> usize {
                 reseam::gap_middle_of(&spans, [lo, hi])
             };
             let Some(at) = at else { continue };
-            let Some(surface) = reseam::reseamed(&face.surface, d, at) else { continue };
+            let Some(surface) = reseam::reseamed(face.parameters(), d, at) else { continue };
             // At its own seam the face starts where the surface does, to rounding.
             let (periods, slack) = if whole { (((at - first) / period).round(), round) } else { (-((first - at) / period).floor(), 0.0) };
             let shift = periods * period;
@@ -3718,7 +3728,10 @@ fn start_patches_off_faces(brep: &mut Brep) -> usize {
                     shift_pcurve(&mut u.pcurve, d, shift);
                 }
             }
-            face.surface = surface;
+            match &mut face.nurbs {
+                Some(form) => *form = surface,
+                None => face.surface = surface,
+            }
             let pcs: Vec<Vec<Curve2>> = face
                 .loops
                 .iter()
@@ -3727,7 +3740,7 @@ fn start_patches_off_faces(brep: &mut Brep) -> usize {
                     Loop::Vertex { .. } => None,
                 })
                 .collect();
-            if let Ok(domain) = face_domain(&face.surface, &pcs) {
+            if let Ok(domain) = face_domain(face.parameters(), &pcs) {
                 face.domain = domain;
             }
             moved += 1;
