@@ -771,6 +771,8 @@ fn a_plane_with_a_hole_and_the_hole_s_wall_convert_and_the_solid_keeps_its_volum
         assert!(near(f["area_mm2_after"].as_f64().unwrap(), want), "{r}");
         assert_eq!(f["exact"], json!(true), "{r}");
     }
+    // the plane with its hole is trimmed on its box; the wall is all of its net
+    assert_eq!((&r["faces"][0]["trimmed"], &r["faces"][1]["trimmed"]), (&json!(true), &json!(false)), "{r}");
     // the plane is bilinear: one span each way
     let one = json!({"u": 1, "v": 1});
     assert_eq!((&r["faces"][0]["degree"], &r["faces"][0]["spans"]), (&one, &one), "{r}");

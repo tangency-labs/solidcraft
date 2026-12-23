@@ -397,48 +397,6 @@ pub fn exact_pcurves(
         .collect())
 }
 
-/// The pcurve of an edge `curve` over `interval` that runs along a side of `surface` from corner
-/// to corner: the straight line from `from` to `to`, the side's ends in (u, v) in the edge's own
-/// direction, at the edge's own pace. `None` where that line does not lift onto the edge within
-/// half of `tolerance` ([`On::lifts`], as every pcurve of [`pcurves_within`] is taken): an edge
-/// that is not that side, or runs on it at another pace.
-///
-/// For a face put on a patch made of its own edges (`topology::brep::sheet::face_spline_sheet`),
-/// whose sides are known: the line's points are the corners given, bit for bit, so the face is the
-/// patch's whole box, where a projected end lies off it by the projection's rounding.
-///
-/// # Errors
-/// [`Error::Invalid`] for a malformed surface or curve, an interval that is not finite and
-/// increasing, a corner not finite, or a tolerance [`pcurves`] does not take.
-pub fn corner_line(
-    surface: &Surface,
-    curve: &Curve,
-    interval: [f64; 2],
-    [from, to]: [[f64; 2]; 2],
-    tolerance: f64,
-) -> Result<Option<Curve2>> {
-    check_size(&[], tolerance)?;
-    let [t0, t1] = interval;
-    let finite = [t0, t1]
-        .iter()
-        .chain(&from)
-        .chain(&to)
-        .all(|x| x.is_finite());
-    if !finite || t0 >= t1 {
-        return Err(Error::Invalid(format!(
-            "corner line of [{t0}, {t1}] from {from:?} to {to:?}"
-        )));
-    }
-    super::check::surface(surface).map_err(|e| Error::Invalid(e.to_string()))?;
-    super::check::curve(curve).map_err(|e| Error::Invalid(e.to_string()))?;
-    let line = Curve2::Spline {
-        knots: vec![t0, t0, t1, t1],
-        points: vec![from, to],
-    };
-    let taken = On::new(surface)?.lifts(&line, &CurveEval::new(curve)?, interval, 0.5 * tolerance);
-    Ok(taken.then_some(line))
-}
-
 /// The most control points along a direction of a patch or an edge [`boundary_iso`] proves
 /// anything of: the proof refines both nets over their common knots.
 const MAX_BOUNDARY_POINTS: usize = 4096;

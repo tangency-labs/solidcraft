@@ -275,8 +275,9 @@ pub struct RebuildResult {
 }
 
 /// Convert faces of one body to their exact NURBS forms (`surface.convert_to_nurbs`): a plane,
-/// cylinder, cone, sphere or torus face put on the B-spline surface it is, on the net a freeform
-/// surface.edit_face moves where it has one, its edges and names kept. One undo step.
+/// cylinder, cone, sphere or torus face put on the B-spline surface it is, its edges and names
+/// kept: on the net a freeform surface.edit_face moves where the face can be all of that net, else
+/// trimmed on its box (`trimmed` in the reply says which). One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ConvertParams {
@@ -308,6 +309,10 @@ pub struct ConvertedFace {
     /// Always true: the surface is the face's own, written as a B-spline, not a fit of it, so no
     /// point of the face moved.
     pub exact: bool,
+    /// Whether the face is trimmed on its surface now. The net edits refuse a trimmed face, and so
+    /// does a `surface.edit_face` of it later in the timeline; null where its net is too large to
+    /// read.
+    pub trimmed: Option<bool>,
     /// The degree along u and v of the surface it is on now; null where its net is too large to
     /// read.
     pub degree: Option<Uv<usize>>,
