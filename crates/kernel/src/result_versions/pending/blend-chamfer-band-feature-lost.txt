@@ -1,1 +1,0 @@
-blend: a chamfer that would remove a pin or fill a hole it runs over keeps the hole, and is refused at the pin, as a fillet is (#36808)

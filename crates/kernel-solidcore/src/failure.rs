@@ -33,13 +33,6 @@ pub fn corner_edges_not_computed(code: &ErrorCode) -> bool {
     code.kind == solidcore_ops::FailureCode::CORNER_EDGES_NOT_COMPUTED
 }
 
-/// A blend refused because it would remove a pin or fill a hole beside its edge
-/// ([`solidcore_ops::Error::BandFeatureLost`]), told by the refusal's name, never its words.
-#[must_use]
-pub fn loses_a_band_feature(code: &ErrorCode) -> bool {
-    code.kind == solidcore_ops::FailureCode::OPS && code.operation == "BandFeatureLost"
-}
-
 /// Forgets the last failed call on this thread: before the work whose failure [`code_in`] is
 /// asked about.
 pub fn clear() {

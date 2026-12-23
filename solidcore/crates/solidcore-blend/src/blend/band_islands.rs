@@ -1,5 +1,5 @@
-//! Not upstream: the holes and bosses standing inside the band of a round or a chamfer (one size
-//! along its edge), for its caller to watch (solidcraft#33635-#33637, #33618): an island is a connected set of
+//! Not upstream: the holes and bosses standing inside a round's band (one size along its edge), for the
+//! round's caller to watch (solidcraft#33635-#33637, #33618): an island is a connected set of
 //! faces whose whole boundary lies on a face the round rolls on (a hole's or pocket's walls
 //! and floor, a boss's sides and top) with its rim reaching into the band, the strip of the
 //! face between the edge and the round's rail ([`islands_in_band`]).
@@ -40,40 +40,6 @@ pub fn chord_radius(k: &Kernel, b: &mut Brep, e: EdgeId, chord: f64) -> Result<f
 /// [`chord_radius`] between faces whose outward normals are `wedge` apart.
 fn radius_of_chord(chord: f64, wedge: f64) -> f64 {
     chord / (2.0 * crate::math::det::sin(wedge / 2.0))
-}
-
-/// The radius of the round of edge `e` of `b` whose rails lie `width` from the edge on each face,
-/// at the edge's middle: the band of a chamfer `width` back along both faces is that round's. Not
-/// finite, or zero, where the faces are tangent along the edge or fold back on each other.
-///
-/// # Errors
-/// Those of [`wedge_at_middle`].
-pub fn radius_of_width(k: &Kernel, b: &mut Brep, e: EdgeId, width: f64) -> Result<f64> {
-    Ok(width / band_width(1.0, wedge_at_middle(k, b, e)?))
-}
-
-/// How far back a chamfer of edge `e` of `b` that lies `distance` back along one face, and at
-/// `angle` to it, lies along the other, at the edge's middle: the side of the triangle between
-/// the two faces and the chamfer opposite that angle. Not above zero where the chamfer does not
-/// meet the other face.
-///
-/// # Errors
-/// Those of [`wedge_at_middle`].
-pub fn second_distance(
-    k: &Kernel,
-    b: &mut Brep,
-    e: EdgeId,
-    distance: f64,
-    angle: f64,
-) -> Result<f64> {
-    Ok(across(distance, angle, wedge_at_middle(k, b, e)?))
-}
-
-/// [`second_distance`] between faces whose outward normals are `wedge` apart: the triangle's
-/// angles are `pi - wedge` at the edge, `angle`, and what is left, `wedge - angle`.
-fn across(distance: f64, angle: f64, wedge: f64) -> f64 {
-    use crate::math::det::sin;
-    distance * sin(angle) / sin(wedge - angle)
 }
 
 /// The islands of `b` whose rim reaches into the band of the round of radius `r` on each
@@ -322,29 +288,12 @@ fn probe(
 
 #[cfg(test)]
 mod tests {
-    use super::{across, band_width, radius_of_chord};
+    use super::{band_width, radius_of_chord};
 
     #[test]
     fn a_square_edges_band_is_its_radius_wide() {
         let w = band_width(3.0, std::f64::consts::FRAC_PI_2);
         assert!((w - 3.0).abs() < 1e-12, "{w}");
-    }
-
-    /// A chamfer 3 back on one face of a square edge at 30, 45 and 60 degrees lies 3 tan(angle)
-    /// back on the other; at the angle of an isosceles triangle, half of what a wedge of 100
-    /// degrees leaves the two, as far back on both.
-    #[test]
-    fn a_chamfers_second_distance_is_the_triangles_other_side() {
-        for degrees in [30.0_f64, 45.0, 60.0] {
-            let a = degrees.to_radians();
-            let d = across(3.0, a, std::f64::consts::FRAC_PI_2);
-            assert!(
-                (d - 3.0 * crate::math::det::tan(a)).abs() < 1e-12,
-                "{degrees}: {d}"
-            );
-        }
-        let d = across(3.0, 50f64.to_radians(), 100f64.to_radians());
-        assert!((d - 3.0).abs() < 1e-12, "{d}");
     }
 
     /// A chord across rails `d` from an edge, whose faces meet at `pi - wedge` inside the part, is
