@@ -42,7 +42,7 @@ fn a_block_0_69_0_lost_inside_another_pieces_hollow_is_back_when_the_step_runs_a
     let whole = filled - 80.0 * 70.0 * 40.0 + 60000.0 - 13.86 * 11.39 * 15.64 - bore;
     assert!(rel(volume(&mut s), whole) < 1e-9, "the box and the block: {} not {whole}", volume(&mut s));
     let refused: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_deref()).collect();
-    assert!(matches!(refused[..], [e] if e.contains("not a manifold solid")), "{refused:?}");
+    assert!(matches!(refused[..], [e] if e.contains("transform face: the face can't be moved by this amount")), "{refused:?}");
 }
 
 /// Offset Face on a pocket's floor that breaks through into a pocket below, on a body with a
