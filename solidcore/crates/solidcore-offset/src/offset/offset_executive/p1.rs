@@ -2947,13 +2947,18 @@ impl OffsetExecutive {
                                             original,
                                             result,
                                             [(face, offset_face), (beside, radial_face)],
-                                        )? || (self.inset()
+                                        )? {
+                                            continue;
+                                        }
+                                        if self.inset()
+                                            && kernel.inset_crossings.cut()
                                             && self.planes_cross_again(
                                                 original,
                                                 result,
                                                 [(face, offset_face), (beside, radial_face)],
-                                            )?)
+                                            )?
                                         {
+                                            kernel.inset_crossings.note();
                                             continue;
                                         }
                                         relate_surface_pair(

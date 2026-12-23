@@ -358,6 +358,106 @@ pub(crate) fn feature_wall_room(
     wall_room(k, b, open, wall, false, None, Margin::wall_fraction)
 }
 
+/// How far, in walls, a point of an open face has to be from every offset face to be sure to lie
+/// over the hollow ([`opening_lost`]). The wall is one wall thick beside a face. Outside a corner
+/// between two or three square faces its sharp corner reaches 1.42 or 1.74 walls.
+const CLEAR_OF_WALLS: f64 = 2.0;
+
+/// (not upstream, solidcraft#37404) Whether the inward shell `made` of the solid `b` left one of
+/// the faces `open` closed where the wall leaves room for an opening: the face has points
+/// [`CLEAR_OF_WALLS`] walls or more from every offset face, and each of them sampled still lies on
+/// `made`. The hollow behind that face was lost on the way, though what is left is a sound solid.
+///
+/// Samples as [`shell_wall_room`]'s. `false` is no claim that the hollow is whole.
+///
+/// # Errors
+/// Those of the classifications, evaluations and closest-point solves but operation failures,
+/// whose samples and faces are skipped.
+pub(crate) fn opening_lost(
+    k: &mut Kernel,
+    b: &Brep,
+    made: &Brep,
+    open: &[FaceId],
+    wall: f64,
+) -> Result<bool> {
+    if open.is_empty() || !is_manifold_solid(b)? {
+        return Ok(false);
+    }
+    let mut walls = FaceSet::new();
+    for f in brep_p1::faces(b, None)? {
+        if !open.contains(&f) && !walls.add(k, b, f)? {
+            return Ok(false);
+        }
+    }
+    if walls.faces.is_empty() {
+        return Ok(false);
+    }
+    let mut samples: Vec<(Point3, Vec3, usize)> = Vec::new();
+    // the classifications may make UV trims on the body they read
+    let mut probe = b.clone_standing_for_self_keeping_definitions()?;
+    for (i, &f) in open.iter().enumerate() {
+        let domain = probe.face(f)?.uv_domain;
+        sample_wall(k, &mut probe, f, domain, 1.0, i, &mut samples)?;
+    }
+    let query = BrepQuery::of_brep(&probe);
+    let identity = query.effective_identity();
+    let objects = LiveBrepObjects::new(&mut probe, &identity, None)?;
+    let mut result = made.clone_standing_for_self_keeping_definitions()?;
+    let result_query = BrepQuery::of_brep(&result);
+    let result_identity = result_query.effective_identity();
+    let on = 10.0 * made.tolerance().max(b.tolerance());
+    let mut near = Vec::new();
+    for f in brep_p1::faces(made, None)? {
+        let bx = match face_bounding_box(k, made, f, false) {
+            Ok(bx) => bx,
+            Err(e) if e.is_operation_failure() => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        near.push((f, (bx.min(), bx.max()), None::<Shape>));
+    }
+    let result_objects = LiveBrepObjects::new(&mut result, &result_identity, None)?;
+    for i in 0..open.len() {
+        let mut closed = false;
+        let mut opened = false;
+        for &(p, _, _) in samples.iter().filter(|s| s.2 == i) {
+            k.check_cancelled(OP)?;
+            if !walls.clear_of(k, &objects, p, CLEAR_OF_WALLS * wall, usize::MAX)? {
+                continue;
+            }
+            let mut touches = false;
+            for (f, bx, shape) in &mut near {
+                if touches || box_distance(bx, p) > on {
+                    continue;
+                }
+                if shape.is_none() {
+                    *shape = match Shape::new(k, &(ONE, made), &[], &[(ONE, *f)], &[], &[]) {
+                        Ok(s) => Some(s),
+                        Err(e) if e.is_operation_failure() => return Ok(false),
+                        Err(e) => return Err(e),
+                    };
+                }
+                let Some(shape) = shape.as_ref() else {
+                    continue;
+                };
+                match face_closest_point_in_shape(k, shape, &result_objects, (ONE, *f), p) {
+                    Ok(c) => touches = c.distance <= on,
+                    Err(e) if e.is_operation_failure() => return Ok(false),
+                    Err(e) => return Err(e),
+                }
+            }
+            if !touches {
+                opened = true;
+                break;
+            }
+            closed = true;
+        }
+        if closed && !opened {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// A wall a shell left thicker than asked, under a feature it kept solid
 /// ([`thicker_under_a_cap`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
