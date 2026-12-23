@@ -25,29 +25,34 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::object::Shape;
 use crate::intersect::point_class::PointClassType;
 use crate::kernel::Kernel;
-use crate::math::{Point3, Vec3};
+use crate::math::{Point3, Vec3, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::gamma;
+use crate::offset::offset_executive::reach::smooth_openings;
 use crate::query::api_queries::{face_bounding_box, face_classify_uv, face_closest_point_in_shape};
 use crate::query::brep::{BrepQuery, LiveBrepObjects};
 use crate::query::distance_bound::{
     face_distance_lower_bound, measurable, plane_distance_lower_bound,
     plane_side_distance_lower_bound, sphere_distance_lower_bound, BezierPatches,
 };
+use crate::query::edge::closest_point;
 use crate::surface::implicit::AnalyticSupport;
 use crate::surface::surface::SurfaceKind;
 use crate::topology::brep::is_outward_solid;
 use crate::topology::brep::p1 as brep_p1;
 use crate::topology::brep::p2::is_manifold_solid;
+use crate::topology::edgeuse::p1 as eu1;
+use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
 use crate::topology::face::{
     p1::certified_uv_trim_domain,
     p2::{interior_line_samples, outer_faceuse},
 };
 use crate::topology::trimming_tools::create_uv_trim_curves;
-use crate::topology::{Brep, BrepId, FaceId};
+use crate::topology::{edge, loopuse, Brep, BrepId, EdgeId, EdgeuseId, FaceId};
 use crate::{Result, SolidError};
-use std::collections::BTreeMap;
+use solidcore_kernel::{count_apart, Beside};
+use std::collections::{BTreeMap, BTreeSet};
 
 const OP: &str = "offset::wall_room::shell_wall_room";
 
@@ -157,30 +162,77 @@ impl FaceSet {
     }
 
     /// `nearest`: the distance from `p` to the nearest face, with the nearest point; infinite
-    /// when none answers (a face whose solve ends in an operation failure is skipped). A face
-    /// whose box is farther than the nearest face so far is skipped.
+    /// when none answers (a face whose solve ends in an operation failure is skipped). The
+    /// faces are solved nearest box first, so that a near face is found early, up to the first
+    /// whose box is farther than the nearest face so far: no face past it can be nearer. Of
+    /// faces as near as each other the first in the set answers, whatever the order solved.
     fn nearest(
         &self,
         k: &Kernel,
         live: &LiveBrepObjects<'_, '_>,
         p: Point3,
     ) -> Result<(f64, Option<Point3>)> {
-        let (mut best, mut at) = (f64::INFINITY, None);
-        for ((&f, bx), shape) in self.faces.iter().zip(&self.boxes).zip(&self.shapes) {
-            if box_distance(bx, p) >= best {
-                continue;
+        let mut order: Vec<(f64, usize)> = self
+            .boxes
+            .iter()
+            .enumerate()
+            .map(|(i, bx)| (box_distance(bx, p), i))
+            .collect();
+        order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let (mut best, mut first, mut at) = (f64::INFINITY, usize::MAX, None);
+        for (d, i) in order {
+            if d > best {
+                break;
             }
+            let (Some(&f), Some(shape)) = (self.faces.get(i), self.shapes.get(i)) else {
+                continue;
+            };
             let c = match face_closest_point_in_shape(k, shape, live, (ONE, f), p) {
                 Ok(c) => c,
                 Err(e) if e.is_operation_failure() => continue,
                 Err(e) => return Err(e),
             };
-            if c.distance.is_finite() && c.distance < best {
+            if c.distance.is_finite() && (c.distance < best || (c.distance == best && i < first)) {
                 best = c.distance;
+                first = i;
                 at = Some(c.point);
             }
         }
         Ok((best, at))
+    }
+
+    /// The ball a step of `h` inward from the sample `s` ends at the centre of, when no face is
+    /// nearer to it than `h` (the step crossed none, and the ball touches only the sample's
+    /// face): its centre, radius and nearest boundary point.
+    fn ball(
+        &self,
+        k: &Kernel,
+        live: &LiveBrepObjects<'_, '_>,
+        s: Point3,
+        n: Vec3,
+        h: f64,
+    ) -> Result<Option<(Point3, f64, Point3)>> {
+        let c = s + n * h;
+        let (r, nearest) = self.nearest(k, live, c)?;
+        Ok(nearest
+            .filter(|_| r.is_finite() && r >= h * (1.0 - 1e-9))
+            .map(|at| (c, r, at)))
+    }
+
+    /// Asks each face once for its closest point to its box's middle: what a face's first solve
+    /// makes on the body (its trim) is then there for every later one. Only a stop is passed up
+    /// (cancelled, or out of fuel): a face that fails here may be one no search needs, and a
+    /// search that does need it meets the error itself.
+    fn ask_each(&self, k: &Kernel, live: &LiveBrepObjects<'_, '_>) -> Result<()> {
+        for ((&f, shape), &(lo, hi)) in self.faces.iter().zip(&self.shapes).zip(&self.boxes) {
+            k.check_cancelled(OP)?;
+            let middle = lo + (hi - lo) * 0.5;
+            match face_closest_point_in_shape(k, shape, live, (ONE, f), middle) {
+                Err(e) if e.is_cancelled() => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// Whether `nearest(p)` is finite and at least `h`, without solving for a face whose box
@@ -356,6 +408,341 @@ pub(crate) fn feature_wall_room(
     wall: f64,
 ) -> Result<WallRoom> {
     wall_room(k, b, open, wall, false, None, Margin::wall_fraction)
+}
+
+/// How far, in walls, a point of an open face has to be from every offset face to be sure to lie
+/// over the hollow ([`opening_lost`]). The wall is one wall thick beside a face. Outside a corner
+/// between two or three square faces its sharp corner reaches 1.42 or 1.74 walls.
+const CLEAR_OF_WALLS: f64 = 2.0;
+
+/// How much farther than worked out a wall's sharp corner is taken to reach ([`SharpCorner`]).
+const CORNER_MARGIN: f64 = 1.05;
+
+/// The angle in degrees up to which a wall runs on over an open face for longer than
+/// [`CLEAR_OF_WALLS`]: at the angle `a` its inner side meets the face `1 / sin a` walls in.
+const SHALLOW: f64 = 30.0;
+
+/// The faces of `open` on which a wall can keep a rim wider than [`CLEAR_OF_WALLS`]: those a wall
+/// meets within [`SHALLOW`] degrees of straight on, and every open face joined to one by edges.
+/// A dome split near the height its side's inner wall comes out at keeps one part whole.
+///
+/// # Errors
+/// Those of the tangency test and of listing the edges.
+fn under_a_wide_rim(k: &mut Kernel, b: &mut Brep, open: &[FaceId]) -> Result<BTreeSet<FaceId>> {
+    let mut found: BTreeSet<FaceId> = smooth_openings(k, b, open, SHALLOW)?
+        .into_iter()
+        .map(|at| at.open)
+        .collect();
+    if found.is_empty() {
+        return Ok(found);
+    }
+    let mut joined = Vec::new();
+    for e in brep_p1::edges(b, None)? {
+        let mut faces = edge::faces(b, e, None)?;
+        faces.retain(|f| open.contains(f));
+        if faces.len() > 1 {
+            joined.push(faces);
+        }
+    }
+    loop {
+        let before = found.len();
+        for faces in &joined {
+            if faces.iter().any(|f| found.contains(f)) {
+                found.extend(faces);
+            }
+        }
+        if found.len() == before {
+            return Ok(found);
+        }
+    }
+}
+
+/// The corner the wall keeps behind an inside edge of the body, such as a notch's, where the
+/// insets of the two faces meet sharply: at the angle `a` between the faces it reaches
+/// `1 / sin(a / 2)` walls from the edge, and farther where the edge ends on a leaning face. It
+/// ends a wall past a face that closes the notch off inside the body.
+struct SharpCorner {
+    /// The edge, for a corner all along it; else the corner is about `at`.
+    edge: Option<EdgeId>,
+    /// A point of the edge.
+    at: Point3,
+    /// How far it reaches, [`CORNER_MARGIN`] included.
+    reach: f64,
+    /// The two faces, where both are planes, and the planes closing the notch off: a point on
+    /// each and the direction into the body square to it.
+    planes: Vec<(Point3, Vec3)>,
+}
+
+impl SharpCorner {
+    /// Whether `p` can lie in the corner, whose wall is `wall` thick: near enough, and less
+    /// than a wall behind each of the planes.
+    fn may_hold(&self, k: &Kernel, b: &Brep, p: Point3, wall: f64) -> Result<bool> {
+        let behind = |&(on, n): &(Point3, Vec3)| n.dot(p - on) < CORNER_MARGIN * wall;
+        if !self.planes.iter().all(behind) {
+            return Ok(false);
+        }
+        if (p - self.at).length() <= self.reach {
+            return Ok(true);
+        }
+        let Some(e) = self.edge else {
+            return Ok(false);
+        };
+        Ok(closest_point(k, b, e, p)?.is_none_or(|c| c.distance <= self.reach))
+    }
+}
+
+/// How far, in walls, the insets of two faces and of a third one reach from the point the three
+/// meet at: the faces' directions into the body `m`, the third left where it is if it is `open`.
+/// `None` where the third gives the corner no end of its own.
+fn corner_reach(m: [Vec3; 3], open: bool) -> Option<f64> {
+    let [a, b, c] = m;
+    let along = a.cross(b);
+    let det = along.dot(c);
+    if det.abs() < 1e-6 {
+        return None;
+    }
+    let third = if open { 0.0 } else { 1.0 };
+    Some((b.cross(c) + c.cross(a) + along * third).length() / det.abs())
+}
+
+/// The corners of the solid `b`, shelled `wall` with the faces `open` left out, that reach
+/// [`CLEAR_OF_WALLS`] or farther ([`SharpCorner`]).
+///
+/// # Errors
+/// Those of the topology and of evaluating the faces at their edges.
+fn sharp_corners(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result<Vec<SharpCorner>> {
+    /// A face at a point of one of its edges: the point, the direction into the body square to
+    /// the face, and the one into the face square to the edge.
+    type At = (Point3, Vec3, Vec3);
+    /// An inside edge, whether both its faces are planes, and the two at points along it.
+    type Inside = (EdgeId, bool, Vec<(At, At)>);
+    let at = |b: &mut Brep, eu: EdgeuseId, t: f64| -> Result<Option<At>> {
+        let r = evaluate_binormal(k, b, eu, t, false, &BinormalOptions::default())?;
+        let unit = |v: Vec3| v.length_and_unit().map(|(_, u)| u);
+        Ok(unit(r.face_normal)
+            .zip(unit(r.binormal))
+            .map(|(n, into)| (r.point, -n, into)))
+    };
+    let plane = |b: &Brep, f: FaceId| -> Result<bool> {
+        let surface = b.face(f)?.surface.as_ref();
+        Ok(surface.is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_))))
+    };
+    // every face at the ends of its edges, whether it is open and whether it is a plane
+    let mut ends: Vec<(Point3, Vec3, bool, bool)> = Vec::new();
+    let mut inside: Vec<Inside> = Vec::new();
+    let mut seen = BTreeSet::new();
+    for f in brep_p1::faces(b, None)? {
+        k.check_cancelled(OP)?;
+        let (is_open, is_plane) = (open.contains(&f), plane(b, f)?);
+        let Some(fu) = outer_faceuse(b, f)? else {
+            continue;
+        };
+        for lu in eu1::faceuse_loopuses(b, fu, false, None)? {
+            for eu in loopuse::edgeuses(b, lu, None, None)? {
+                let Some(e) = eu1::edge(b, eu)? else {
+                    continue;
+                };
+                let ivl = b.edge(e)?.interval;
+                let stations = [0.0, 0.5, 1.0].map(|s| ivl.evaluate(s));
+                for t in [stations[0], stations[2]] {
+                    if let Some((p, m, _)) = at(b, eu, t)? {
+                        ends.push((p, m, is_open, is_plane));
+                    }
+                }
+                let Some(other) = eu1::radial(b, eu)? else {
+                    continue;
+                };
+                let Some(g) = eu1::face(b, other)? else {
+                    continue;
+                };
+                if is_open || g == f || open.contains(&g) || !seen.insert(e) {
+                    continue;
+                }
+                let mut pairs = Vec::new();
+                for t in stations {
+                    let (one, two) = (at(b, eu, t)?, at(b, other, t)?);
+                    pairs.extend(one.zip(two).filter(|(one, two)| {
+                        // each face runs on outside the other: an inside edge
+                        one.1.dot(two.2) < -EFF_ZERO_SQRT && two.1.dot(one.2) < -EFF_ZERO_SQRT
+                    }));
+                }
+                if !pairs.is_empty() {
+                    inside.push((e, is_plane && plane(b, g)?, pairs));
+                }
+            }
+        }
+    }
+    let near = 10.0 * b.tolerance();
+    let mut found = Vec::new();
+    for (e, flat, pairs) in &inside {
+        k.check_cancelled(OP)?;
+        let mut planes = Vec::new();
+        for (one, two) in pairs.iter().filter(|_| *flat).take(1) {
+            planes.extend([(one.0, one.1), (two.0, two.1)]);
+        }
+        // a plane at an end of the edge that the edge runs away from on the outside of the body
+        for (one, _) in pairs {
+            for &(at, m, _, _) in ends.iter().filter(|end| !end.2 && end.3) {
+                let before = |(other, _): &(At, At)| m.dot(other.0 - at) < -near;
+                if (at - one.0).length() <= near && pairs.iter().any(before) {
+                    planes.push((at, m));
+                }
+            }
+        }
+        let mut keep = |edge, at: Point3, reach: f64| {
+            let reach = CORNER_MARGIN * reach;
+            if reach >= CLEAR_OF_WALLS {
+                found.push(SharpCorner {
+                    edge,
+                    at,
+                    reach: reach * wall,
+                    planes: planes.clone(),
+                });
+            }
+        };
+        for (one, two) in pairs {
+            // the directions into the faces, at the angle `a`, end `2 sin(a / 2)` apart
+            keep(Some(*e), one.0, 2.0 / (one.2 - two.2).length());
+            for &(at, m, open, _) in &ends {
+                if (at - one.0).length() <= near {
+                    if let Some(reach) = corner_reach([one.1, two.1, m], open) {
+                        keep(None, one.0, reach);
+                    }
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// (not upstream, solidcraft#37404) Whether the inward shell `made` of the solid `b` left one of
+/// the faces `open` closed where the wall leaves room for an opening: the face has points
+/// [`CLEAR_OF_WALLS`] walls or more from every offset face, and each of them sampled still lies on
+/// `made`. The hollow behind that face was lost on the way, though what is left is a sound solid.
+/// Faces [`under_a_wide_rim`] are not judged, and points in a [`SharpCorner`] of the wall show
+/// nothing.
+///
+/// Samples as [`shell_wall_room`]'s. `false` is no claim that the hollow is whole.
+///
+/// # Errors
+/// Those of the classifications, evaluations and closest-point solves but operation failures,
+/// whose samples and faces are skipped.
+pub(crate) fn opening_lost(
+    k: &mut Kernel,
+    b: &Brep,
+    made: &Brep,
+    open: &[FaceId],
+    wall: f64,
+) -> Result<bool> {
+    if open.is_empty() || !is_manifold_solid(b)? {
+        return Ok(false);
+    }
+    let mut walls = FaceSet::new();
+    for f in brep_p1::faces(b, None)? {
+        if !open.contains(&f) && !walls.add(k, b, f)? {
+            return Ok(false);
+        }
+    }
+    if walls.faces.is_empty() {
+        return Ok(false);
+    }
+    let mut samples: Vec<(Point3, Vec3, usize)> = Vec::new();
+    // the classifications may make UV trims on the body they read
+    let mut probe = b.clone_standing_for_self_keeping_definitions()?;
+    for (i, &f) in open.iter().enumerate() {
+        let domain = probe.face(f)?.uv_domain;
+        sample_wall(k, &mut probe, f, domain, 1.0, i, &mut samples)?;
+    }
+    let wide = match under_a_wide_rim(k, &mut probe, open) {
+        Ok(wide) => wide,
+        Err(e) if e.is_operation_failure() => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let query = BrepQuery::of_brep(&probe);
+    let identity = query.effective_identity();
+    let objects = LiveBrepObjects::new(&mut probe, &identity, None)?;
+    let mut result = made.clone_standing_for_self_keeping_definitions()?;
+    let result_query = BrepQuery::of_brep(&result);
+    let result_identity = result_query.effective_identity();
+    let on = 10.0 * made.tolerance().max(b.tolerance());
+    let mut near = Vec::new();
+    for f in brep_p1::faces(made, None)? {
+        let bx = match face_bounding_box(k, made, f, false) {
+            Ok(bx) => bx,
+            Err(e) if e.is_operation_failure() => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        near.push((f, (bx.min(), bx.max()), None::<Shape>));
+    }
+    let result_objects = LiveBrepObjects::new(&mut result, &result_identity, None)?;
+    let mut corners: Option<Vec<SharpCorner>> = None;
+    for (i, face) in open.iter().enumerate() {
+        if wide.contains(face) {
+            continue;
+        }
+        let mut closed = Vec::new();
+        let mut opened = false;
+        for &(p, _, _) in samples.iter().filter(|s| s.2 == i) {
+            k.check_cancelled(OP)?;
+            if !walls.clear_of(k, &objects, p, CLEAR_OF_WALLS * wall, usize::MAX)? {
+                continue;
+            }
+            let mut touches = false;
+            for (f, bx, shape) in &mut near {
+                if touches || box_distance(bx, p) > on {
+                    continue;
+                }
+                if shape.is_none() {
+                    *shape = match Shape::new(k, &(ONE, made), &[], &[(ONE, *f)], &[], &[]) {
+                        Ok(s) => Some(s),
+                        Err(e) if e.is_operation_failure() => return Ok(false),
+                        Err(e) => return Err(e),
+                    };
+                }
+                let Some(shape) = shape.as_ref() else {
+                    continue;
+                };
+                match face_closest_point_in_shape(k, shape, &result_objects, (ONE, *f), p) {
+                    Ok(c) => touches = c.distance <= on,
+                    Err(e) if e.is_operation_failure() => return Ok(false),
+                    Err(e) => return Err(e),
+                }
+            }
+            if !touches {
+                opened = true;
+                break;
+            }
+            closed.push(p);
+        }
+        if closed.is_empty() || opened {
+            continue;
+        }
+        if corners.is_none() {
+            let mut read = b.clone_standing_for_self_keeping_definitions()?;
+            corners = match sharp_corners(k, &mut read, open, wall) {
+                Ok(found) => Some(found),
+                Err(e) if e.is_operation_failure() => return Ok(false),
+                Err(e) => return Err(e),
+            };
+        }
+        for p in closed {
+            let mut held = false;
+            for corner in corners.iter().flatten() {
+                held = match corner.may_hold(k, b, p, wall) {
+                    Ok(held) => held,
+                    Err(e) if e.is_operation_failure() => true,
+                    Err(e) => return Err(e),
+                };
+                if held {
+                    break;
+                }
+            }
+            if !held {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// A wall a shell left thicker than asked, under a feature it kept solid
@@ -633,15 +1020,6 @@ fn wall_room(
     let identity = query.effective_identity();
     let objects = LiveBrepObjects::new(b, &identity, None)?;
     let k: &Kernel = k;
-    // A step of `h` inward from a sample ends at a ball's centre when no face is nearer to it
-    // than `h` (the step crossed none, and the ball touches only the sample's face).
-    let ball = |s: Point3, n: Vec3, h: f64| -> Result<Option<(Point3, f64, Point3)>> {
-        let c = s + n * h;
-        let (r, nearest) = all.nearest(k, &objects, c)?;
-        Ok(nearest
-            .filter(|_| r.is_finite() && r >= h * (1.0 - 1e-9))
-            .map(|at| (c, r, at)))
-    };
     // A point certified, or the note that one deep enough was found and not proved.
     let mut unproved = false;
     let mut patches = Patches::default();
@@ -705,87 +1083,252 @@ fn wall_room(
             }
         }
     }
-    // Then climb from a small ball at each sample, by most of the ball's radius while
-    // the depth grows. A planar offset can gain depth while going around a boundary.
-    // A step that fails to gain depth is tried again at half the length.
-    // A step counts as deeper when it gains more than rounding: a billionth of the depth, but
-    // never more than a hundredth of the tolerance, so a large part still closes in on its
-    // middle to well within the tolerance.
-    let creep = |d: f64| (1e-9 * d).min(0.01 * tol);
-    for &(s, n, _) in &samples {
-        let mut seed = initial_seed;
-        let mut start = ball(s, n, seed)?;
-        // The size of an inscribed ball across the part does not bound how far it extends
-        // along the move. Find a starting ball that fits before climbing along the part.
-        while planar_face_offset.is_some() && start.is_none() && seed > min_seed && min_seed > 0.0 {
-            k.check_cancelled(OP)?;
-            seed = (0.5 * seed).max(min_seed);
-            start = ball(s, n, seed)?;
-        }
-        let Some((mut c, mut r, mut boundary)) = start else {
-            continue;
+    // Then climb from a small ball at each sample ([`Climbs`]). A sample's climb is its own, so
+    // the climbs are worked out side by side, a round at a time, each up to the first point deep
+    // enough; the points are proved here, sample by sample, as if climbed one after another.
+    let climbs = Climbs {
+        all: &all,
+        walls: &walls,
+        // with no face open the offset faces are all the faces, in the same order: the depth
+        // is the ball's own radius, not asked for a second time
+        all_offset: walls.faces == all.faces,
+        planar: planar_face_offset.is_some(),
+        initial_seed,
+        min_seed,
+        found: m.found,
+        tol,
+    };
+    let alone = solidcore_kernel::works_alone(k);
+    // A face's first solve makes its trim where it has none: each face asked once, so that a
+    // climb meets the same body whichever climbs came before it, here or on a copy.
+    all.ask_each(k, &objects)?;
+    let mut rest = samples.as_slice();
+    // (the first climb by itself: where one finds room at once, no other is worked out)
+    let mut round = 1;
+    while !rest.is_empty() {
+        k.check_cancelled(OP)?;
+        let (now, later) = rest.split_at_checked(round).unwrap_or((rest, &[]));
+        rest = later;
+        let made = if alone || now.len() < 2 {
+            None
+        } else {
+            objects.with_brep(|b| Ok(climbs.beside(k, b, now)))?
         };
-        let depth_at = |p: Point3| {
-            if planar_face_offset.is_some() {
-                Ok(((p - s).dot(n), None))
-            } else {
-                walls.nearest(k, &objects, p)
-            }
-        };
-        let mut chain = vec![c];
-        let (mut d, mut q) = depth_at(c)?;
-        let mut stride = 0.9;
-        let (mut steps, mut halvings) = (0, 0);
-        // the chain's length when it was last certified: once at the first point past the
-        // wall, and once more at the deepest point the climb ends on, where a curved face's
-        // bound, which closes in on its surface only so far, has the most room to prove it
-        let mut tried = 0;
-        while steps < STEPS {
-            reached(d);
-            if d >= m.found && tried == 0 {
-                tried = chain.len();
-                if let Some(room) = certify(s, &chain)? {
+        round = if round == 1 { SHARES } else { 2 * round };
+        let mut made = made.map(Vec::into_iter);
+        for &(s, n, _) in now {
+            let climbed = match made.as_mut().and_then(Iterator::next) {
+                Some(climbed) => climbed.take(k),
+                None => climbs.first(k, &objects, s, n),
+            };
+            let Some(mut climb) = climbed? else {
+                continue;
+            };
+            // proved once at the first point past the wall, and once more at the deepest point
+            // the climb ends on, where a curved face's bound, which closes in on its surface
+            // only so far, has the most room to prove it
+            let tried = climb.chain.len();
+            let first = climb.d >= m.found;
+            if first {
+                if let Some(room) = certify(s, &climb.chain)? {
                     return Ok(room);
                 }
+                climbs.on(k, &objects, &mut climb, false)?;
             }
-            // a step this short moves the point by less than the claim can tell
-            if stride * r < 0.1 * tol {
-                break;
-            }
-            let next = if planar_face_offset.is_some() {
-                let direction = planar_climb_direction(n, c - boundary, (m.found - d).max(0.0));
-                c + direction * (stride * r)
-            } else {
-                let Some(at) = q.filter(|_| d > 0.0 && d.is_finite()) else {
-                    break;
-                };
-                c + (c - at) * (stride * r / d)
-            };
-            let (rn, nearest) = all.nearest(k, &objects, next)?;
-            let Some(nearest) = nearest.filter(|_| above(rn, 0.0) && rn.is_finite()) else {
-                break;
-            };
-            let (dn, qn) = depth_at(next)?;
-            if dn <= d + creep(d) {
-                halvings += 1;
-                if halvings > HALVINGS {
-                    break;
+            reached(climb.d);
+            if climb.d >= m.found && !(first && tried == climb.chain.len()) {
+                if let Some(room) = certify(s, &climb.chain)? {
+                    return Ok(room);
                 }
-                stride *= 0.5;
-                continue;
-            }
-            steps += 1;
-            (c, r, boundary, d, q) = (next, rn, nearest, dn, qn);
-            chain.push(c);
-        }
-        reached(d);
-        if d >= m.found && tried != chain.len() {
-            if let Some(room) = certify(s, &chain)? {
-                return Ok(room);
             }
         }
     }
     Ok(not_shown(deepest, unproved))
+}
+
+/// The shares a round of climbs is split into, each worked out on a copy of the body: the same
+/// whatever the threads.
+const SHARES: usize = 32;
+
+/// Climbs from samples on the walls to points deeper inside the body, by most of the inscribed
+/// ball's radius at a time while the depth grows. A planar offset can gain depth while going
+/// around a boundary. A step that fails to gain depth is tried again at half the length.
+struct Climbs<'a> {
+    all: &'a FaceSet,
+    walls: &'a FaceSet,
+    /// Whether every face is offset, in the order of `all`.
+    all_offset: bool,
+    /// Whether one planar face is moved: the depth is measured from its plane.
+    planar: bool,
+    initial_seed: f64,
+    min_seed: f64,
+    /// The depth searched for.
+    found: f64,
+    tol: f64,
+}
+
+/// One sample's climb so far: its balls' centres, and the last one's radius, nearest boundary
+/// point, depth and nearest offset point.
+#[derive(Debug)]
+struct Climb {
+    s: Point3,
+    n: Vec3,
+    chain: Vec<Point3>,
+    c: Point3,
+    r: f64,
+    boundary: Point3,
+    d: f64,
+    q: Option<Point3>,
+    stride: f64,
+    steps: usize,
+    halvings: usize,
+}
+
+impl Climbs<'_> {
+    /// The depth of `p`, whose nearest face of all is `r` away at `boundary`, for the sample
+    /// `s` with the inward normal `n`, and the nearest offset point.
+    fn depth(
+        &self,
+        k: &Kernel,
+        objects: &LiveBrepObjects<'_, '_>,
+        (s, n): (Point3, Vec3),
+        p: Point3,
+        (r, boundary): (f64, Point3),
+    ) -> Result<(f64, Option<Point3>)> {
+        if self.planar {
+            Ok(((p - s).dot(n), None))
+        } else if self.all_offset {
+            Ok((r, Some(boundary)))
+        } else {
+            self.walls.nearest(k, objects, p)
+        }
+    }
+
+    /// The climb from the sample `s` up to its first point at least `found` deep, or to its
+    /// end; `None` where no ball fits at the sample.
+    fn first(
+        &self,
+        k: &Kernel,
+        objects: &LiveBrepObjects<'_, '_>,
+        s: Point3,
+        n: Vec3,
+    ) -> Result<Option<Climb>> {
+        let mut seed = self.initial_seed;
+        let mut start = self.all.ball(k, objects, s, n, seed)?;
+        // The size of an inscribed ball across the part does not bound how far it extends
+        // along the move. Find a starting ball that fits before climbing along the part.
+        while self.planar && start.is_none() && seed > self.min_seed && self.min_seed > 0.0 {
+            k.check_cancelled(OP)?;
+            seed = (0.5 * seed).max(self.min_seed);
+            start = self.all.ball(k, objects, s, n, seed)?;
+        }
+        let Some((c, r, boundary)) = start else {
+            return Ok(None);
+        };
+        let (d, q) = self.depth(k, objects, (s, n), c, (r, boundary))?;
+        let mut climb = Climb {
+            s,
+            n,
+            chain: vec![c],
+            c,
+            r,
+            boundary,
+            d,
+            q,
+            stride: 0.9,
+            steps: 0,
+            halvings: 0,
+        };
+        self.on(k, objects, &mut climb, true)?;
+        Ok(Some(climb))
+    }
+
+    /// `climb` taken on to its end, or, where `until_found`, to its first point at least
+    /// `found` deep.
+    fn on(
+        &self,
+        k: &Kernel,
+        objects: &LiveBrepObjects<'_, '_>,
+        climb: &mut Climb,
+        until_found: bool,
+    ) -> Result<()> {
+        // A step counts as deeper when it gains more than rounding: a billionth of the depth,
+        // but never more than a hundredth of the tolerance, so a large part still closes in on
+        // its middle to well within the tolerance.
+        let creep = |d: f64| (1e-9 * d).min(0.01 * self.tol);
+        while climb.steps < STEPS {
+            let (c, r, d) = (climb.c, climb.r, climb.d);
+            if until_found && d >= self.found {
+                break;
+            }
+            // a step this short moves the point by less than the claim can tell
+            if climb.stride * r < 0.1 * self.tol {
+                break;
+            }
+            let next = if self.planar {
+                let direction =
+                    planar_climb_direction(climb.n, c - climb.boundary, (self.found - d).max(0.0));
+                c + direction * (climb.stride * r)
+            } else {
+                let Some(at) = climb.q.filter(|_| d > 0.0 && d.is_finite()) else {
+                    break;
+                };
+                c + (c - at) * (climb.stride * r / d)
+            };
+            let (rn, nearest) = self.all.nearest(k, objects, next)?;
+            let Some(nearest) = nearest.filter(|_| above(rn, 0.0) && rn.is_finite()) else {
+                break;
+            };
+            let (dn, qn) = self.depth(k, objects, (climb.s, climb.n), next, (rn, nearest))?;
+            if dn <= d + creep(d) {
+                climb.halvings += 1;
+                if climb.halvings > HALVINGS {
+                    break;
+                }
+                climb.stride *= 0.5;
+                continue;
+            }
+            climb.steps += 1;
+            (climb.c, climb.r, climb.boundary) = (next, rn, nearest);
+            (climb.d, climb.q) = (dn, qn);
+            climb.chain.push(next);
+        }
+        Ok(())
+    }
+
+    /// [`Self::first`] for each of `samples`, in their order, worked out side by side on copies
+    /// of `b`; `None` where the caller works them out itself.
+    fn beside(
+        &self,
+        k: &Kernel,
+        b: &Brep,
+        samples: &[(Point3, Vec3, usize)],
+    ) -> Option<Vec<Beside<Result<Option<Climb>>>>> {
+        let shares = samples.len().min(SHARES);
+        let made = solidcore_kernel::work_out_beside(k, shares, |k, share| {
+            let mut copy = b.clone_standing_for_self_keeping_definitions()?;
+            let query = BrepQuery::of_brep(&copy);
+            let identity = query.effective_identity();
+            let objects = LiveBrepObjects::new(&mut copy, &identity, None)?;
+            let climbs = samples
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i.checked_rem(shares) == Some(share));
+            Ok(climbs
+                .map(|(_, &(s, n, _))| count_apart(k, |k| self.first(k, &objects, s, n)))
+                .collect::<Vec<_>>())
+        })?;
+        // (a copy that cannot be made leaves the round to the caller; what a share counts
+        // outside its climbs is the copy's own)
+        let mut made = made
+            .into_iter()
+            .map(|share: Beside<Result<Vec<_>>>| share.uncounted().map(Vec::into_iter))
+            .collect::<Result<Vec<_>>>()
+            .ok()?;
+        (0..samples.len())
+            .map(|i| made.get_mut(i.checked_rem(shares)?)?.next())
+            .collect()
+    }
 }
 
 /// A straight step to the target is preferred when the plane through the nearest boundary
@@ -1068,6 +1611,107 @@ mod tests {
                 &Exact::of(inflated).sub(&Exact::of(lower)),
                 &Exact::of(gap_of(step, lower)),
             );
+        }
+    }
+
+    /// Climbs worked out side by side on copies of the body are the climbs made one after
+    /// another on the body itself, bit for bit, and in the samples' order.
+    #[test]
+    fn climbs_side_by_side_are_the_climbs_one_after_another() {
+        let mut k = Kernel::default();
+        let block = create_box(&mut k, Point3::ZERO, 20.0, 16.0, 12.0).unwrap();
+        let pin = crate::primitive::api_primitives::create_cylinder(
+            &mut k,
+            Point3::new(5.0, 5.0, -5.0),
+            2.0,
+            30.0,
+        )
+        .unwrap();
+        let mut b = crate::boolean::api_brep::boolean_difference(&mut k, block, pin).unwrap();
+        let mut all = FaceSet::new();
+        for f in brep_p1::faces(&b, None).unwrap() {
+            assert!(all.add(&mut k, &b, f).unwrap());
+        }
+        let samples: Vec<_> = (0..50)
+            .map(|i| {
+                let t = f64::from(i);
+                (
+                    Point3::new(1.0 + 0.37 * t, 15.0 - 0.21 * t, 0.0),
+                    Vec3::Z,
+                    0,
+                )
+            })
+            .collect();
+        let query = BrepQuery::of_brep(&b);
+        let identity = query.effective_identity();
+        let live = LiveBrepObjects::new(&mut b, &identity, None).unwrap();
+        all.ask_each(&k, &live).unwrap();
+        let climbs = Climbs {
+            all: &all,
+            walls: &all,
+            all_offset: true,
+            planar: false,
+            initial_seed: 1e-3,
+            min_seed: 1e-3,
+            found: 5.5,
+            tol: 1e-6,
+        };
+        let one: Vec<_> = samples
+            .iter()
+            .map(|&(s, n, _)| format!("{:?}", climbs.first(&k, &live, s, n).unwrap()))
+            .collect();
+        assert!(one.iter().any(|c| c != "None"));
+        let beside = live
+            .with_brep(|b| Ok(climbs.beside(&k, b, &samples)))
+            .unwrap();
+        // (another test's call may hold the workers: then there is nothing to compare)
+        if let Some(beside) = beside {
+            let beside: Vec<_> = beside
+                .into_iter()
+                .map(|c| format!("{:?}", c.take(&k).unwrap()))
+                .collect();
+            assert_eq!(beside, one);
+        }
+    }
+
+    /// The nearest face solved nearest box first is the one a solve of every face in the set's
+    /// order gives, bit for bit, inside and outside a block with a hole, at its centre too,
+    /// where several faces are as near as each other.
+    #[test]
+    fn the_nearest_face_is_the_one_every_face_solved_in_order_gives() {
+        let mut k = Kernel::default();
+        let block = create_box(&mut k, Point3::ZERO, 20.0, 20.0, 20.0).unwrap();
+        let pin = crate::primitive::api_primitives::create_cylinder(
+            &mut k,
+            Point3::new(5.0, 5.0, -5.0),
+            2.0,
+            30.0,
+        )
+        .unwrap();
+        let mut b = crate::boolean::api_brep::boolean_difference(&mut k, block, pin).unwrap();
+        let mut set = FaceSet::new();
+        for f in brep_p1::faces(&b, None).unwrap() {
+            assert!(set.add(&mut k, &b, f).unwrap());
+        }
+        assert!(set.faces.len() >= 7);
+        let query = BrepQuery::of_brep(&b);
+        let identity = query.effective_identity();
+        let live = LiveBrepObjects::new(&mut b, &identity, None).unwrap();
+        let grid = [-3.0, 1.0, 5.0, 10.0, 14.5, 20.0, 26.0];
+        for x in grid {
+            for y in grid {
+                for z in [2.0, 10.0, 19.0, 23.0] {
+                    let p = Point3::new(x, y, z);
+                    let (mut best, mut at) = (f64::INFINITY, None);
+                    for (&f, shape) in set.faces.iter().zip(&set.shapes) {
+                        let c = face_closest_point_in_shape(&k, shape, &live, (ONE, f), p).unwrap();
+                        if c.distance < best {
+                            (best, at) = (c.distance, Some(c.point));
+                        }
+                    }
+                    assert_eq!(set.nearest(&k, &live, p).unwrap(), (best, at), "{p:?}");
+                }
+            }
         }
     }
 

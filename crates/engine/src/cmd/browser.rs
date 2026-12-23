@@ -3351,6 +3351,7 @@ fn repair_body(s: &mut Session, p: &Value) -> Result<Value> {
         gap_repaired: report.gap_repaired.as_ref().map(solidcraft_kernel::GapRepair::summary),
         cusp_healed: report.cusp_healed.as_ref().map(solidcraft_kernel::CurveCuspHeal::summary),
         seam_healed: report.seam_healed.as_ref().map(solidcraft_kernel::SeamHeal::summary),
+        loop_healed: report.loop_healed.as_ref().map(solidcraft_kernel::LoopHeal::summary),
         heal_failed: report.heal_failed.clone(),
         reoriented: report.reoriented,
     };
@@ -3981,12 +3982,23 @@ fn apply_feature_body_renames(
         f.body_names.clear();
     } else if let Some((names, slots)) = f.pattern_pins(&siblings, &own_left_out, own_layout.as_ref()) {
         // A body Pattern keeps the names of the skipped copies and left-out sources in their places.
+        f.pattern_names_by_place = f.stores_by_place(siblings.len(), own_layout.as_ref());
         f.body_names = names;
         for &(_, k, target) in &indexed {
             if let Some(slot) = slots.get(k) {
                 f.set_requested_body_name(*slot, target);
             }
             if let Some(stored) = slots.get(k).and_then(|slot| f.body_names.get_mut(*slot)) {
+                *stored = target.to_string();
+            }
+        }
+    } else if let Some(places) = f.pin_touching_names(&siblings, own_layout.as_ref()) {
+        // While some of a Join's copies touch, a piece has the place of one of them, and the names
+        // of the others wait in theirs.
+        for &(_, k, target) in &indexed {
+            let Some(place) = places.get(k) else { continue };
+            f.set_requested_body_name(*place, target);
+            if let Some(stored) = f.body_names.get_mut(*place) {
                 *stored = target.to_string();
             }
         }

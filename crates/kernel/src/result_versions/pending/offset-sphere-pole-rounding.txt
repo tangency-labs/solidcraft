@@ -1,0 +1,1 @@
+offset: a point within 1e-9 of a sphere's axis inverts to the pole's latitude of 90 degrees, so balls turned against each other and cut through their poles join again (#37283)

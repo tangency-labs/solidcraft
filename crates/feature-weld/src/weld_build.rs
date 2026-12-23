@@ -152,6 +152,16 @@ pub enum WeldNotice {
         joint: usize,
         part: String,
     },
+    /// The weld's beads run into the part named `part`, one the weld does not join (#24180 W60):
+    /// they share `volume` mm³ of material, in the box from `from` to `to`, the stretch of the
+    /// weld that clashes, around `at` ([`clashes`]).
+    Clash {
+        part: String,
+        volume: f64,
+        from: [f64; 3],
+        to: [f64; 3],
+        at: [f64; 3],
+    },
     /// The weld asks for its passes, which are shown on straight grooves, straight fillets and
     /// fillet rings only for now.
     PassesNotShown,
@@ -667,6 +677,9 @@ impl std::fmt::Display for WeldNotice {
             Self::HoleUnderToe { joint, part } => {
                 write!(f, "a hole lies under a toe of joint {joint}'s bead in {part}, without crossing the joint: the bead is built over it")
             }
+            Self::Clash { part, volume, at: [x, y, z], .. } => {
+                write!(f, "the bead runs into {part}, a part this weld does not join: {volume:.2} mm³ of it, around [{x:.2}, {y:.2}, {z:.2}]")
+            }
             Self::PassesNotShown => write!(f, "the weld's passes are drawn on straight grooves only for now"),
             Self::FitUp { part, projection, notice } => {
                 let (sheet, what) = match notice {
@@ -739,6 +752,9 @@ impl WeldNotice {
             }
             WeldNotice::HoleUnderToe { joint, part } => {
                 Some(Told { code: "hole_under_toe", values: vec![("joint", *joint as f64)], words: vec![("part", part.clone())] })
+            }
+            WeldNotice::Clash { part, volume, at: [x, y, z], .. } => {
+                Some(Told { code: "clash", values: vec![("volume", *volume), ("x", *x), ("y", *y), ("z", *z)], words: vec![("part", part.clone())] })
             }
             WeldNotice::StackDiffers { spot, sheets, first_spot, first } => Some(Told {
                 code: "stack_differs",
@@ -943,6 +959,7 @@ fn build(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<(BuiltWeld,
 /// [`build`], for an open weld editor's `task`: the joints [`curved::chosen`] gives the curved bead
 /// builder are built by it, and with `curved` every joint it can take at all (tests). A fillet's beads are kept out of the parts
 /// ([`out_of_parts`]) and, with `merge_crossing`, those that cross are one ([`crossings_joined`]).
+/// A part the finished beads still run into is told ([`clashes`]).
 fn build_with(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&WeldTask>, curved: bool) -> Result<(BuiltWeld, Option<WeldPick>)> {
     let (mut built, start) = build_any(settings, parts, task, curved)?;
     if settings.weld_type == "fillet" {
@@ -954,7 +971,44 @@ fn build_with(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&We
             built.bodies = crossings_joined(built.bodies);
         }
     }
+    // (a weld put together from builds of its own is checked as one, each part told once)
+    built.notices.retain(|n| !matches!(n, WeldNotice::Clash { .. }));
+    let clashing = clashes(settings, &built.bodies, parts);
+    built.notices.extend(clashing);
     Ok((built, start))
+}
+
+/// The weld types checked for clashes: a spot, seam, plug or projection weld finds the sheets it
+/// joins under its pick, and nothing names them here.
+const CLASH_CHECKED: [&str; 3] = ["fillet", "butt", "edge"];
+
+/// The parts the finished `beads` of a weld run into and do not join (#24180 W60), a
+/// [`WeldNotice::Clash`] each, the shared material summed over the beads. The parts its picks name
+/// are the ones it joins; a weld whose picks name fewer than two finds the other itself, so it is
+/// not checked. Boxes first, then the exact shared material, counted where it is more than
+/// [`TOUCH`] thick every way: a bead may touch a part. Where the kernel cannot say, nothing is told.
+fn clashes(settings: &WeldSettings, beads: &[Body], parts: &[(&str, &Body)]) -> Vec<WeldNotice> {
+    let joined: std::collections::BTreeSet<&str> = settings.picks.values().flatten().filter_map(|p| p.body.as_deref()).collect();
+    if joined.len() < 2 || !CLASH_CHECKED.contains(&settings.weld_type.as_str()) {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    for (name, part) in parts.iter().filter(|(name, _)| !joined.contains(name)) {
+        let mut sum: Option<(f64, solidcraft_geom::Aabb3)> = None;
+        for bead in beads.iter().filter(|bead| boxes_cross(bead, part)) {
+            let Ok(Some(common)) = solidcraft_kernel::boolean(bead, part, BoolOp::Intersect) else { continue };
+            let (Ok(bounds), Some(volume)) = (common.exact_bounds(), common.volume_at(1e-9)) else { continue };
+            let size = bounds.size();
+            if volume > 0.0 && size.x.min(size.y).min(size.z) > TOUCH {
+                sum = Some(sum.map_or((volume, bounds), |(v, b)| (v + volume, b.union(&bounds))));
+            }
+        }
+        if let Some((volume, b)) = sum {
+            let (from, to, at) = (b.min.into(), b.max.into(), b.center().into());
+            found.push(WeldNotice::Clash { part: (*name).to_owned(), volume, from, to, at });
+        }
+    }
+    found
 }
 
 /// How much of a bead (a share of its volume) may lie inside a part before that part is cut out
@@ -4699,6 +4753,78 @@ fn fillet_size(s: &WeldSettings) -> Result<FilletSize> {
             given.ok_or(WeldBuildRefusal::NoSize("a or z"))?
         }
     })
+}
+
+/// Size a fillet given by its throat by the equal leg that keeps that throat, so its bead stays
+/// the same: AWS A2.4 calls a fillet out by its leg (#24180 W42). The leg is worked out at the
+/// joint's own angle, on every side and joint the weld is laid, and with its own face. The other
+/// side's own weld is sized so too. Another weld, a fillet already sized by its legs and one of
+/// deep penetration are left as they are.
+///
+/// # Errors
+/// In words, with `settings` left as they were: a joint whose angle cannot be read, or joints at
+/// different angles, where no one leg keeps the throat.
+pub fn size_by_leg(settings: &mut WeldSettings, parts: &[(&str, &Body)]) -> std::result::Result<(), String> {
+    let own = leg_of_throat(settings, parts)?;
+    let other = settings.other_settings().map(|other| leg_of_throat(&other, parts)).transpose()?.flatten();
+    let sized = |size: &mut std::collections::BTreeMap<String, f64>, by_leg: &mut bool, leg: f64| {
+        size.remove("a");
+        size.insert("z".into(), leg);
+        *by_leg = true;
+    };
+    if let Some(leg) = own {
+        sized(&mut settings.size, &mut settings.size_by_leg, leg);
+    }
+    if let (Some(leg), Some(other)) = (other, settings.other_side.as_mut()) {
+        sized(&mut other.size, &mut other.size_by_leg, leg);
+    }
+    Ok(())
+}
+
+/// The equal leg that keeps the throat of the fillet `s` ([`size_by_leg`]); `None` for a weld that
+/// is not a fillet sized by its throat.
+fn leg_of_throat(s: &WeldSettings, parts: &[(&str, &Body)]) -> std::result::Result<Option<f64>, String> {
+    if s.weld_type != "fillet" || s.size.contains_key("s") {
+        return Ok(None);
+    }
+    let Ok(FilletSize::Throat(throat)) = fillet_size(s) else { return Ok(None) };
+    if let Some(bent) = bends_for_face(s, parts) {
+        return leg_of_throat(&bent, parts);
+    }
+    let angles = if s.picks.get("line").is_none_or(Vec::is_empty) {
+        // on no part: its own angle, 90° where none is given
+        vec![[s.angle.unwrap_or(90.0).to_radians(); 2]]
+    } else {
+        fillet_angles(s, parts).map_err(|why| format!("the angle of its joint cannot be read: {why}"))?
+    };
+    let (face, second) = fillet_faces(s);
+    crate::weld_fillet::leg_for_throat(throat, face, second, &angles)
+        .map(Some)
+        .ok_or_else(|| format!("no one leg keeps its throat of {throat:.1} mm at the angles its faces meet at"))
+}
+
+/// The least and the greatest angle at each joint the fillet `s` is laid on, on each of its sides.
+fn fillet_angles(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Vec<[f64; 2]>> {
+    let around = if s.all_around { around_picks(s, parts) } else { None };
+    let picks = match around {
+        Some(around) => around,
+        None => fillet_joints(&picked(s, "line", parts)?, parts).0,
+    };
+    if picks.is_empty() {
+        return Err(WeldBuildRefusal::Picks("a fillet needs an edge, or the two faces that meet in its corner"));
+    }
+    let bodies: Vec<&Body> = parts.iter().map(|(_, body)| *body).collect();
+    let mut angles = Vec::new();
+    if s.both_sides || s.side != "other" {
+        angles.extend(crate::weld_fillet::joint_angles(&bodies, &picks, false)?);
+    }
+    if s.both_sides || s.side == "other" {
+        for pick in &picks {
+            let (pick, other_side) = far_pick(pick, parts).map_or((*pick, true), |far| (far, false));
+            angles.extend(crate::weld_fillet::joint_angles(&bodies, &[pick], other_side)?);
+        }
+    }
+    Ok(angles)
 }
 
 /// A fillet's face, its height `h` (else [`FACE_HEIGHT`]); the first half's where it has two
