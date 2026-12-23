@@ -1117,6 +1117,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             profile,
             anchor: _,
             locate: _,
+            offset: _,
             corner: _,
             flip: _,
             fit_ends,

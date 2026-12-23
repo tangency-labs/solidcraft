@@ -1,0 +1,1 @@
+blend: a patterned or mirrored blend takes the edge nearest each copy as in 0.70.0; skipping copies whose edges do not match is taken out (#27935)
