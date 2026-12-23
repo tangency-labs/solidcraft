@@ -6219,20 +6219,30 @@ fn a_converted_mesh_keeps_its_picks_when_another_build_reduced_the_mesh_differen
     let sketch = doc.add_feature(FeatureKind::Sketch { plane, sketch: Default::default() }, None).unwrap();
     let (model, _) = converted_cube(&doc, convert);
     assert!((model.state().sketch(sketch).unwrap().plane.origin.z - 20.).abs() < 1e-9);
-    // An attached sketch or plane saves the origin of its face's plane, a corner where three faces
-    // meet: the plane it was saved in tells which of them it is on.
+    // An attached sketch or plane saves the origin of its face's plane, here a corner where three
+    // faces meet: the plane it was saved in tells which of them it is on.
     for face in 0..names.len() {
         let on_face = body.body.planar_face(face).unwrap();
         let picked = Plane { origin: on_face.origin + on_face.x * 3. + on_face.y * 2., ..on_face };
         let mut anchor = doc.capture_face_anchor(&body, face, &picked, &[], 0, &[]).unwrap();
-        let corner = |v: usize| body.body.vertex_point(v).unwrap().dist(anchor.target.point) < 1e-9;
-        assert!((0..vertices.names.len()).any(corner), "{:?}", anchor.target.point);
+        let at_corner = |v: usize| body.body.vertex_point(v).unwrap().dist(anchor.target.point) < 1e-9;
+        assert!((0..vertices.names.len()).any(at_corner), "{:?}", anchor.target.point);
+        let (corner, middle) = (anchor.target.point, crate::face_anchor::face_centroid(&body, &[face]).unwrap());
+        let away = Plane { x: picked.y, y: picked.x, ..picked };
         for with_inputs in [true, false] {
             anchor.target.name = named_by_another_build(&names[face], with_inputs);
-            let (plane, _) = doc.resolve_face_anchor_saved(&anchor, 0, &st, Some(&picked)).unwrap();
-            assert!(plane.origin.dist(picked.origin) + plane.x.dist(picked.x) + plane.y.dist(picked.y) < 1e-9, "{plane:?} {picked:?}");
-            let away = Plane { x: picked.y, y: picked.x, ..picked };
-            assert!(doc.resolve_face_anchor_saved(&anchor, 0, &st, Some(&away)).is_err(), "no face there faces that way");
+            // On a face that is no rectangle that point can lie off the face: the pick tells it.
+            for (point, at) in [(corner, corner), (corner, middle), (corner + Vec3::new(50., 50., 50.), middle)] {
+                anchor.target.point = point;
+                let (plane, _) = doc.resolve_face_anchor_saved(&anchor, 0, &st, Some((&picked, at))).unwrap();
+                assert!(plane.origin.dist(picked.origin) + plane.x.dist(picked.x) + plane.y.dist(picked.y) < 1e-9, "{plane:?} {picked:?}");
+                assert_eq!(doc.anchored_face_indices_in(&st, &body, &anchor.target, &picked).unwrap().0, [face]);
+                assert!(doc.resolve_face_anchor_saved(&anchor, 0, &st, Some((&away, at))).is_err(), "no face there faces that way");
+            }
+            // A name of another feature than the attachment's own finds nothing.
+            let mut other = anchor.clone();
+            other.target.origin_feature += 1;
+            assert!(doc.resolve_face_anchor_saved(&other, 0, &st, Some((&picked, middle))).is_err());
         }
     }
 }
@@ -6261,6 +6271,33 @@ fn a_converted_mesh_loses_its_picks_when_its_reduction_or_tolerance_is_edited() 
     for edited in [other_tolerance, other_target] {
         assert!(crate::naming::locate_face(&face_at_top(&edited, convert).0.state(), &name, top).is_none());
     }
+}
+
+/// A reduction by a percentage of a mesh that is itself reduced: another build can leave that mesh
+/// another number of triangles, which is no edit, but another percentage is.
+#[test]
+fn a_percentage_reduction_of_a_reduced_mesh_is_the_same_in_a_build_that_leaves_other_triangles() {
+    use crate::lineage::{MeshInputs, ReducedTo};
+    let reduced = |triangle_count: usize| {
+        let (mut doc, reduce, convert) = reduced_and_converted_cube(triangle_count, "0.01 mm");
+        doc.feature_mut(convert).unwrap().suppressed = true;
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let mut body = model.state().bodies.iter().find(|b| b.feature == reduce).unwrap().clone();
+        let mut inputs = serde_json::to_value(body.mesh_inputs.as_deref().unwrap()).unwrap();
+        inputs["inputs"] = "the same mesh and options".into();
+        body.mesh_inputs = Some(std::sync::Arc::new(serde_json::from_value(inputs).unwrap()));
+        body
+    };
+    let (one, other) = (reduced(12), reduced(40));
+    assert_ne!(one.body.triangle_mesh().unwrap().1.len(), other.body.triangle_mesh().unwrap().1.len());
+    let inputs = |source: &ModelBody, amount| {
+        let made = MeshInputs::of_reduction(source, amount, None, &one.body).unwrap();
+        serde_json::to_value(made).unwrap()["inputs"].clone()
+    };
+    assert_eq!(inputs(&one, ReducedTo::Percentage(50.)), inputs(&other, ReducedTo::Percentage(50.)));
+    assert_ne!(inputs(&one, ReducedTo::Percentage(50.)), inputs(&one, ReducedTo::Percentage(40.)));
+    assert_ne!(inputs(&one, ReducedTo::Triangles(50)), inputs(&one, ReducedTo::Percentage(50.)));
 }
 
 /// The digest of a conversion's inputs outlives the saved model: a reduced mesh read back from it

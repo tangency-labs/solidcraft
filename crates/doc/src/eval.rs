@@ -29945,7 +29945,9 @@ fn own_copies(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f
 /// The transform of mirror `f`'s one copy, across `plane`, in its component's frame.
 fn mirror_copy(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature, plane: &PlaneRef) -> Result<Mat> {
     let plane = match plane {
-        PlaneRef::Face { anchor: Some(anchor), plane: saved, .. } => doc.resolve_face_anchor_saved(anchor, f.component, st, Some(saved))?.0,
+        PlaneRef::Face { anchor: Some(anchor), plane: saved, at, .. } => {
+            doc.resolve_face_anchor_saved(anchor, f.component, st, Some((saved, *at)))?.0
+        }
         _ => doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?,
     };
     Ok(mirror_matrix(&plane))
@@ -38379,9 +38381,12 @@ fn eval_feature_kind(
             }
             let (_, triangles) = source.body.triangle_mesh().ok_or_else(|| DocError::Invalid("select a mesh body".into()))?;
             let original = triangles.len();
-            let target = match (triangle_count, percentage) {
-                (Some(n), None) if *n > 0 => *n,
-                (None, Some(p)) if p.is_finite() && *p > 0.0 && *p < 100.0 => ((original as f64 * p / 100.0).floor() as usize).max(1),
+            use crate::lineage::ReducedTo;
+            let (target, amount) = match (triangle_count, percentage) {
+                (Some(n), None) if *n > 0 => (*n, ReducedTo::Triangles(*n)),
+                (None, Some(p)) if p.is_finite() && *p > 0.0 && *p < 100.0 => {
+                    (((original as f64 * p / 100.0).floor() as usize).max(1), ReducedTo::Percentage(*p))
+                }
                 _ => return Err(DocError::Invalid("specify exactly one positive triangle_count or percentage between 0 and 100".into())),
             };
             if target >= original {
@@ -38412,7 +38417,7 @@ fn eval_feature_kind(
                 Some(offset) => kernel::transform_matrix(&result, offset)?,
                 None => result,
             };
-            let inputs = crate::lineage::MeshInputs::of_reduction(source, target, offset.as_ref(), &result);
+            let inputs = crate::lineage::MeshInputs::of_reduction(source, amount, offset.as_ref(), &result);
             let mut reduced = ModelBody::new(name, result, f.id);
             reduced.mesh_inputs = inputs.map(Arc::new);
             st.bodies.push(reduced);

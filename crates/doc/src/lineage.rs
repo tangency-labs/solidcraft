@@ -912,6 +912,13 @@ fn mesh_faces_named(body: Body, prefix: &[u8], order: u32, kind: u8, positions: 
     Traced::made(body, Some(roles))
 }
 
+/// How far a Reduce Mesh goes, as the user set it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ReducedTo {
+    Triangles(usize),
+    Percentage(f64),
+}
+
 /// What a mesh the kernel worked out was made from: the mesh and options the user gave. Reduce
 /// Mesh and Convert Mesh's repair can give other triangles in a later build for the same inputs,
 /// and a converted face's name holds a digest of the triangles. This tells such a change from an
@@ -925,14 +932,21 @@ pub(crate) struct MeshInputs {
 }
 
 impl MeshInputs {
-    /// The inputs of `reduced`, a reduction of `source` to `target` triangles, placed by `offset`.
-    pub(crate) fn of_reduction(source: &crate::ModelBody, target: usize, offset: Option<&crate::Mat>, reduced: &Body) -> Option<MeshInputs> {
+    /// The inputs of `reduced`, a reduction of `source` to `amount` as the user set it, placed by
+    /// `offset`. A percentage counts as itself, not as the triangles it comes to: a source that is
+    /// itself reduced can have another number of them in another build.
+    pub(crate) fn of_reduction(source: &crate::ModelBody, amount: ReducedTo, offset: Option<&crate::Mat>, reduced: &Body) -> Option<MeshInputs> {
         use sha2::{Digest, Sha256};
         let (_, source) = MeshInputs::of_body(source)?;
         let mut hash = Sha256::new();
         hash.update(b"solidcraft-mesh-reduction-inputs-v1");
         hash.update(source.as_bytes());
-        hash.update((target as u64).to_le_bytes());
+        let (kind, amount) = match amount {
+            ReducedTo::Triangles(count) => (0_u8, count as u64),
+            ReducedTo::Percentage(percentage) => (1, percentage.to_bits()),
+        };
+        hash.update([kind]);
+        hash.update(amount.to_le_bytes());
         for value in offset.into_iter().flatten().flatten() {
             hash.update(value.to_bits().to_le_bytes());
         }

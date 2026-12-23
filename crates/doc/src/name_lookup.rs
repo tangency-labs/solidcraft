@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use cad_values::Vec3;
+use cad_values::{Plane, Vec3};
 use solidcraft_geom::Mesh;
 use solidcraft_geom::prelude::*;
 
@@ -4107,18 +4107,43 @@ fn reconverted_vertex(b: &ModelBody, incident: &[Vec<u32>], names: &Names, wante
 }
 
 /// The face of `body` an attachment to `target` stands on now, when another build named the
-/// converted mesh's faces (see [`same_conversion`]). The point an attachment saves is the origin
-/// of its face's plane, often a corner where several faces meet: `facing`, the normal of the plane
-/// the attachment was saved in (in the body's coordinates), tells which of them it is. Without it
-/// only a point well inside one face finds that face.
-pub(crate) fn reconverted_face_on(body: &ModelBody, target: &crate::config::ConfigFaceTarget, facing: Option<Vec3>) -> Option<usize> {
+/// converted mesh's faces (see [`same_conversion`]). `saved` is the plane the attachment was saved
+/// in and the point picked on its face, in the body's coordinates: the face lies under the pick
+/// and faces the same way. The point in `target` is the origin of the face's plane, a corner of
+/// the box round it. Other faces can meet there, and it can lie off a face that is no rectangle,
+/// so it only stands in for a pick. With no pick, one face alone in the saved plane is the one too.
+pub(crate) fn reconverted_face_on(
+    body: &ModelBody,
+    target: &crate::config::ConfigFaceTarget,
+    saved: Option<(&Plane, Option<Vec3>)>,
+) -> Option<usize> {
     let lineage = matches!(target.certificate, Some(crate::config::FaceCertificate::Lineage));
     if !lineage || body.definition_name() != target.body {
         return None;
     }
-    let point = crate::apply_point(&body.source_transform, target.point);
-    let reaches: &[fn(&ModelBody) -> f64] = if facing.is_some() { &[saved_point_tolerance, loose_point_tolerance] } else { &[loose_point_tolerance] };
-    reconverted_face(std::iter::once((0, body)), &FaceName::parse(&target.name).ok()?, point, facing, reaches).map(|hit| hit.face)
+    // The face is of the feature the attachment names, as for a face found by its name.
+    if crate::persistent_name::made_by(&target.name) != Some(target.origin_feature) {
+        return None;
+    }
+    let wanted = FaceName::parse(&target.name).ok()?;
+    let on = |point: Vec3, facing: Option<Vec3>, reaches: &[fn(&ModelBody) -> f64]| {
+        reconverted_face(std::iter::once((0, body)), &wanted, point, facing, reaches).map(|hit| hit.face)
+    };
+    let corner = crate::apply_point(&body.source_transform, target.point);
+    // Not knowing the way the face faces, only a point well inside one face tells it.
+    let Some((plane, at)) = saved else { return on(corner, None, &[loose_point_tolerance]) };
+    let near = [saved_point_tolerance, loose_point_tolerance];
+    if let Some(face) = at.into_iter().chain([corner]).find_map(|point| on(point, Some(plane.normal()), &near)) {
+        return Some(face);
+    }
+    if at.is_some() || body.body.is_mesh() {
+        return None;
+    }
+    let in_plane = |face: &usize| {
+        body.body.planar_face(*face).is_some_and(|now| now.matches_oriented_face(plane.origin, plane.normal(), 0.9998, loose_point_tolerance(body)))
+    };
+    let mut faces = reconverted_faces(&naming::names(body), &wanted).into_iter().filter(in_plane);
+    faces.next().filter(|_| faces.next().is_none())
 }
 
 /// Whether a stored face name that finds nothing may be found again at its saved point

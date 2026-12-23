@@ -312,7 +312,7 @@ impl crate::Document {
         }
         let PlaneRef::Face { anchor: Some(anchor), at, plane: saved, .. } = root else { return None };
         let body = self.anchored_body(state, &anchor.target)?;
-        let (faces, _) = self.attachment_face_indices(anchor, c.component, state, body, saved).ok()?;
+        let (faces, _) = self.attachment_face_indices(anchor, c.component, state, body, (saved, *at)).ok()?;
         let [face] = faces.as_slice() else { return None };
         let face = crate::naming::face_names(body).get(*face).filter(|name| !name.is_empty())?.clone();
         // Without the picture, which the plane does not depend on.
@@ -385,9 +385,9 @@ impl crate::Document {
             plane = base;
         }
         match plane {
-            PlaneRef::Face { anchor: Some(anchor), plane: saved, .. } => {
+            PlaneRef::Face { anchor: Some(anchor), plane: saved, at, .. } => {
                 let body = self.anchored_body(state, &anchor.target)?;
-                let (faces, _) = self.attachment_face_indices(anchor, c.component, state, body, saved).ok()?;
+                let (faces, _) = self.attachment_face_indices(anchor, c.component, state, body, (saved, *at)).ok()?;
                 let to_canvas = anchor.source_to_author(self, c.component, body).ok()?;
                 Some((body, faces, to_canvas))
             }
