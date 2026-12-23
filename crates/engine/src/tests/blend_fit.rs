@@ -2166,9 +2166,7 @@ fn an_uneven_strip_round_saved_by_0_69_0_says_it_came_out_differently() {
 
 /// Blends of a strip's two edges that a release built wrong and that are refused now. A corner cut
 /// 1 x 3 with a boss of radius 0.3 sqrt(10) standing 3 out of it, both edges rounded 5: 0.69.0
-/// rounded one edge and left the other, 0.70.0 left material standing round the boss's foot. A corner
-/// cut 1 x 1 with a slot across one edge, that edge picked below the slot only and the other whole,
-/// rounded 2.872: 0.70.0 left a crease below the slot, where one ball rolls off the cut. A corner cut
+/// rounded one edge and left the other, 0.70.0 left material standing round the boss's foot. A corner cut
 /// 1 x 2 with a bore of 0.4 through the part near it, rounded 4.9193: 0.70.0 left one edge sharp. A corner
 /// cut 3 x 3 with a boss of radius 0.4 standing 2.5 on the end face at (3.5, 19.4), both edges chamfered 3:
 /// 0.70.0 took the boss away with all it stood on. Each design
@@ -2177,15 +2175,12 @@ fn an_uneven_strip_round_saved_by_0_69_0_says_it_came_out_differently() {
 #[test]
 fn strip_blends_saved_wrong_and_refused_now_are_kept_and_say_so() {
     let boss = 8000.0 - 20.0 * 1.5 + PI * 0.9 * 3.0;
-    // the slot from x = 0.739 to 3.249, 0.332 deep, less the corner already cut there
-    let slot = 7990.0 - (7.75 - 5.06) * ((3.249 - 0.739) * 0.332 - 0.5 * 0.261 * 0.261);
     let hole = 8000.0 - 20.0 - PI * 0.16 * 20.0;
     let end_boss = 8000.0 - 20.0 * 4.5 + PI * 0.16 * 2.5;
     let (large, sharp) = ("larger than the faces beside its edges allow", "leave this edge out, or use a smaller radius");
     for (file, saved, before, why) in [
         ("uneven-strip-boss-round-0.69.0.sc", 7931.70494683819, boss, large),
         ("uneven-strip-boss-round-0.70.0.sc", 7904.528999979615, boss, large),
-        ("strip-beside-slot-round-0.70.0.sc", 7983.4695987050245, slot, large),
         ("strip-over-hole-round-0.70.0.sc", 7937.989053637766, hole, sharp),
         ("strip-boss-chamfer-0.70.0.sc", 7789.116882454315, end_boss, "take away all the material under the boss"),
     ] {
@@ -2201,6 +2196,25 @@ fn strip_blends_saved_wrong_and_refused_now_are_kept_and_say_so() {
         let said: Vec<_> = opened.model.results.iter().filter_map(|r| r.error.as_ref()).map(|e| e.to_string()).collect();
         assert!(matches!(said.as_slice(), [e] if e.contains(why)), "{file}: {said:?}");
     }
+}
+
+/// A corner cut 1 x 1 with a slot across one edge, that edge picked below the slot only and the other
+/// whole, rounded 2.872 and saved by 0.70.0. The two run over different lengths, so each has its own
+/// round, and they meet in a crease below the slot. The slotted part, 7987.849991945, loses
+/// the round's section `r^2 (tan(pi/8) - pi/8)` over 20 and over 5.06, less what the two share over
+/// 5.06 and what the slot had already taken of the first: 7983.469598705. The design opens and
+/// rebuilds as saved.
+#[test]
+fn a_strip_round_beside_a_slot_saved_by_0_70_0_stays_as_saved() {
+    let want = 7983.469598705;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/strip-beside-slot-round-0.70.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!((volume(&mut opened) - want).abs() < 1e-6, "as saved: {}", volume(&mut opened));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!((volume(&mut opened) - want).abs() < 1e-6, "rebuilt: {}", volume(&mut opened));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{said}");
 }
 
 /// A strip's end edge picked besides its two sides (#36478: a 20 cube's upright edge chamfered 1,
