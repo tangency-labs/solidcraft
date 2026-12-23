@@ -1,0 +1,1 @@
+boolean: a cut that leaves part of a screwed tool's wall inside the body is refused, not returned with that part untaken (#38044)

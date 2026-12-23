@@ -20,6 +20,7 @@ use solidcore::boolean::apart::{union_if_apart, Apart};
 use solidcore::boolean::api_brep::{self as sm, Boolean2dOutcome};
 use solidcore::boolean::merge::MergeOptions;
 use solidcore::boolean::operand_tolerances::{matched_tolerances, sized_tolerances};
+use solidcore::boolean::tool_left_in::ToolSkin;
 use solidcore::error::boolean::BooleanFailure;
 use solidcore::error::topology::TopologyFailure;
 use solidcore::error::Reason;
@@ -219,13 +220,19 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
         } else {
             Held::default()
         };
+        let skin = if op == BooleanOp::Subtract && expect.solid() {
+            ToolSkin::of(k, &cb)?
+        } else {
+            None
+        };
         let res = if op == BooleanOp::Union {
             sm::boolean_union_constrained(k, ca, cb).map(|body| (body, None))
         } else {
             sm::boolean_with_empty_crossing_diagnostic(k, ca, cb, operation(op))
         };
         let done = finish_or_refute_empty(k, res, witnesses, expect, contract, primary_orig_slots)
-            .map(|d| held.refute(k, d));
+            .map(|d| held.refute(k, d))
+            .and_then(|d| refute_tool_left_in(k, skin, d));
         if let Err(e) = &done {
             if matches!(
                 e.boolean_failure(),
@@ -246,6 +253,26 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
         (d, _) => d?,
     };
     result(d, Ok(None))
+}
+
+/// `done` as it is, or the refusal of a difference that holds a point of its tool's walls inside
+/// itself ([`solidcore::boolean::tool_left_in`]).
+fn refute_tool_left_in(k: &Kernel, skin: Option<ToolSkin>, done: Done) -> KernelResult<Done> {
+    let Some(mut skin) = skin else {
+        return Ok(done);
+    };
+    let Done::Body(result, outward) = done else {
+        return Ok(done);
+    };
+    Ok(if skin.left_inside(k, &result)?.is_some() {
+        Done::Refused(Error::Refused {
+            operation: "SmApiBoolean",
+            reason:
+                "the cut left part of the tool inside the body: where their faces meet was missed",
+        })
+    } else {
+        Done::Body(result, outward)
+    })
 }
 
 /// Union copies of two bodies under [`Contract::Closed`]. For a failed radial search at a

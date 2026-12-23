@@ -3295,6 +3295,48 @@ fn a_cut_by_a_screwed_disc_touching_a_groove_is_refused_not_returned_unchanged()
     }
 }
 
+/// Issue #38044: the disc of #23570 along the top wall of a groove a hair narrower than it, 2e-6
+/// on each side, so within the tolerance of it. The disc's wall was lost against the groove's
+/// walls, the top face inside the disc was kept, and the sector came back unchanged as success.
+///
+/// By hand: the sector from radius 8 to 12 and 2 high is `(144 - 64) π / 6 * 2`, the groove takes
+/// its section 2 x 1 at radius 10 through `π / 3`, which leaves `20 π`. The disc's section square
+/// to the axis, `π` in area, rises `lead / 6` over the sector, and the half of it above the top
+/// wall takes `π lead / 12`; what it takes of the side walls, 2e-6 deep, is below the bound here.
+/// The other disc, radius 0.75 along the middle of the groove, lies wholly in the groove and takes
+/// nothing.
+#[test]
+fn a_screwed_disc_a_hair_wider_than_its_groove_cuts_its_end_or_is_refused() {
+    let (a0, turns, off) = ((-140f64).to_radians(), 280.0 / 360.0, 2e-6);
+    let turned = |v: Vec3| Vec3::new(a0.det_cos() * v.x - a0.det_sin() * v.y, a0.det_sin() * v.x + a0.det_cos() * v.y, v.z);
+    let rect = |x0: f64, x1: f64, y0: f64, y1: f64| Region2 {
+        outer: Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]),
+        holes: Vec::new(),
+    };
+    let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let sector = revolve(&xz, &[rect(8.0, 12.0, -1.0, 1.0)], Vec2::ZERO, Vec2::new(0.0, 1.0), PI / 3.0).unwrap().pop().unwrap();
+    for lead in [0.75, 0.9] {
+        let lift = lead * a0 / (2.0 * PI);
+        let section = Plane { origin: Vec3::new(0.0, 0.0, lift), x: turned(Vec3::X), y: Vec3::Z };
+        let groove = sweep_helix(&section, &rect(9.0 + off, 11.0 - off, -0.5, 0.5), Vec3::ZERO, Vec3::Z, lead, turns).unwrap();
+        let grooved = boolean(&sector, &groove, BoolOp::Cut).unwrap().unwrap();
+        assert!(rel(measure(&grooved).unwrap().volume, 20.0 * PI) < 5e-5, "lead {lead}");
+        let disc_at = |height: f64, radius: f64| {
+            let at = Plane { origin: Vec3::new(0.0, 0.0, height + lift), x: turned(Vec3::X), y: turned(Vec3::Y) };
+            let disc = Region2 { outer: Loop2::circle(Vec2::new(10.0, 0.0), radius), holes: Vec::new() };
+            sweep_helix(&at, &disc, Vec3::ZERO, Vec3::Z, lead, turns).unwrap()
+        };
+        // a refusal is an answer here; a body must have the disc's half taken out of it
+        if let Ok(cut) = boolean(&grooved, &disc_at(0.5, 1.0), BoolOp::Cut) {
+            let got = cut.map(|b| measure(&b).unwrap().volume);
+            let want = 20.0 * PI - PI * lead / 12.0;
+            assert!(got.is_some_and(|v| rel(v, want) < 1e-4), "lead {lead}: {got:?}, want {want}");
+        }
+        let missed = boolean(&grooved, &disc_at(0.0, 0.75), BoolOp::Cut).unwrap().unwrap();
+        assert!(rel(measure(&missed).unwrap().volume, 20.0 * PI) < 5e-5, "lead {lead}");
+    }
+}
+
 /// Issue #23809: a coil whose section has an edge on the axis (a 4 x 2 rectangle from the axis
 /// out, pitch 8, 3 turns) was refused with "SMLib failed (status 1001)". It builds, its walls
 /// meeting along the axis, with Pappus' volume `2 pi * 3 * 8 * 2 = 96 pi` (the geometry is
