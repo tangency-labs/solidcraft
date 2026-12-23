@@ -1667,7 +1667,12 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     if let Some(operation) = trailing_cut_options(&d.kind) {
         cut_options(host, &mut d.extra, operation);
     }
-    // Copy once at creation. Editing dimensions must leave subsequent paint edits alone.
+    transfer_appearance_row(d, host);
+    enter
+}
+
+/// Copy once at creation. Editing dimensions must leave subsequent paint edits alone.
+pub(super) fn transfer_appearance_row(d: &mut Dialog, host: &mut impl ToolBody) {
     use crate::dialogs_surface::Surf;
     let offers_transfer = match &d.kind {
         Kind::Move { .. } => {
@@ -1703,7 +1708,6 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     } else {
         d.extra.remove("transfer_appearance");
     }
-    enter
 }
 
 /// The operation of a window whose only option is Keep Removed Material (#29393), whose Options

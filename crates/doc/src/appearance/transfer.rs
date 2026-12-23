@@ -258,6 +258,36 @@ fn flange_colors(doc: &Document, origin: &NamingOrigin, result: &ModelState, bod
 }
 
 impl Document {
+    /// A pattern rebuilt by Edit Feature can come from the evaluation cache.
+    /// The cache keeps exact names but drops the live lineage. Strip just this
+    /// instance's suffix so a painted copy can itself serve as the seed.
+    pub fn pattern_face_colors(&self, seed: &ModelBody, copy: &ModelBody, feature: u64) -> Vec<(usize, Look)> {
+        let paint: HashMap<_, _> = self.face_colors(seed).into_iter().collect();
+        if paint.is_empty() || copy.feature != feature {
+            return Vec::new();
+        }
+        let names = crate::naming::names(seed);
+        let lookup = crate::name_lookup::FaceNameLookup::new(&names);
+        let copied = crate::naming::names(copy);
+        let prefix = format!("@F{feature}.");
+        let existing: HashSet<_> = self.authored_face_colors(copy).into_iter().map(|(i, _)| i).collect();
+        copied
+            .faces
+            .iter()
+            .enumerate()
+            .filter_map(|(i, name)| {
+                if existing.contains(&i) || !copied.verified(i) {
+                    return None;
+                }
+                let (base, instance) = name.rsplit_once(&prefix)?;
+                instance.parse::<usize>().ok()?;
+                let matches = lookup.matching_faces(base, seed.body.face_count());
+                let &[source] = matches.as_slice() else { return None };
+                names.verified(source).then_some((i, paint.get(&source)?.clone()))
+            })
+            .collect()
+    }
+
     /// An unstitched face can return to its old body under its original name.
     /// Drop only dormant paint on these exact faces before copying their current
     /// finish. This also honours a deliberate clear while the face was detached.

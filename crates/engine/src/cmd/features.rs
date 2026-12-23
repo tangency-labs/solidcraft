@@ -1819,14 +1819,16 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
 
 /// Record the transferred looks as part of this one command. Rebuilding an old
 /// feature must never add paint, or bring back a face the user cleared later.
-pub(crate) fn transfer_appearance(s: &mut Session, id: u64, new_copies: Option<&std::collections::HashSet<String>>) -> Result<()> {
+pub(crate) fn transfer_appearance(s: &mut Session, id: u64, new_copies: Option<&std::collections::HashMap<String, String>>) -> Result<()> {
     let Some(result) = s.model.result(id) else { return Ok(()) };
     let mut faces = Vec::new();
     for body in &result.state.bodies {
-        if new_copies.is_some_and(|copies| !copies.contains(&body.name)) {
-            continue;
-        }
-        let colors = s.doc.transferred_face_colors(body, id, &result.state);
+        let colors = if let Some(copies) = new_copies {
+            let Some(seed) = copies.get(&body.name).and_then(|name| result.state.body(name)) else { continue };
+            s.doc.pattern_face_colors(seed, body, id)
+        } else {
+            s.doc.transferred_face_colors(body, id, &result.state)
+        };
         if colors.is_empty() {
             continue;
         }

@@ -244,6 +244,7 @@ pub fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) ->
                     d.list_hover = Some((0, edge.clone()));
                 }
             }
+            super::dense::transfer_appearance_row(d, host);
         }
         _ => {}
     });

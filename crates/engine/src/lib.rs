@@ -5538,7 +5538,7 @@ impl Session {
             };
             let transfer =
                 self.doc.feature(id).is_some_and(|f| f.transfer_appearance && matches!(f.kind, solidcraft_doc::FeatureKind::Pattern { .. }));
-            let mut new_copies = std::collections::HashSet::new();
+            let mut new_copies = std::collections::HashMap::new();
             for (copy, source) in pairs {
                 let existed = match prev_map {
                     Some(map) => map.get(&copy).is_some_and(|old| old == &source),
@@ -5548,7 +5548,7 @@ impl Session {
                     continue;
                 }
                 if transfer {
-                    new_copies.insert(copy.clone());
+                    new_copies.insert(copy.clone(), source.clone());
                 }
                 let config_governs_appearance = self.doc.configs.active.is_some()
                     && self.doc.configs.columns.iter().any(|col| matches!(col, solidcraft_doc::config::Column::Appearance(name) if name == &copy));

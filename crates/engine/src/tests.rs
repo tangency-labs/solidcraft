@@ -9961,6 +9961,16 @@ fn transfer_appearance_body_copies_keep_only_explicit_face_paint() {
                 run(&mut reopened, "timeline.edit", json!({"feature":"Pat","set":{"pattern":{"count1":"3"}}}));
                 assert_eq!(face_count_in_color(&mut reopened, "Plate (2)", "#123456"), 1);
                 assert_eq!(face_count_in_color(&mut reopened, "Plate (3)", "#297acd"), usize::from(enabled));
+
+                let params = json!({"bodies":["Plate"],"dir1":[1,0,0],"count1":3,"spacing1":70});
+                run(&mut s, "timeline.redefine", json!({"feature":"Pat","command":command,"params":params}));
+                assert_eq!(face_count_in_color(&mut s, "Plate (2)", "#123456"), 1);
+                assert_eq!(face_count_in_color(&mut s, "Plate (3)", "#297acd"), usize::from(enabled));
+                run(&mut s, "edit.undo", json!({}));
+                run(&mut s, "timeline.copy", json!({"features":["Pat"]}));
+                let reply = run(&mut s, "timeline.paste", json!({}));
+                run(&mut s, "timeline.edit", json!({"feature":reply["pasted"][0]["id"],"set":{"pattern":{"count1":"3"}}}));
+                assert_eq!(face_count_in_color(&mut s, "Plate (3)", "#297acd"), usize::from(enabled));
             }
         }
     }
