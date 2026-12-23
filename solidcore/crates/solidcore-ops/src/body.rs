@@ -70,9 +70,9 @@ pub(crate) struct Held {
     /// it drops the proof ([`BodyGuard`]).
     rays: Option<RayCache>,
     /// How many times the B-rep has been open to change: every mutable access counts, whether
-    /// or not it changed anything ([`BodyGuard`], [`Body::take_from`]). An operation that
-    /// builds its result on a copy reads it with the copy and installs the result only while it
-    /// is the same ([`Body::copy_counted`], [`Body::take_from_unchanged`]).
+    /// or not it changed anything ([`BodyGuard`]). An operation that builds its result on a copy
+    /// reads it with the copy and installs the result only while it is the same
+    /// ([`Body::copy_counted`], [`Body::take_from_unchanged`]).
     edits: u64,
 }
 
@@ -396,7 +396,9 @@ fn body_key(body: &Body) -> usize {
 /// `body` (whose rollback left that count, [`BodyGuard::reset_edits`]) never installs a result
 /// on a body another call changed meanwhile, as its picks, indices into the body's lists, may
 /// name other entities there. Where it was changed, that change is not kept and the call
-/// answers [`Error::ChangedMeanwhile`].
+/// answers [`Error::ChangedMeanwhile`]. Where an expectation of `body` already stands on this
+/// thread (a retry within a retry), it is the older one and stays the one asked: a count read
+/// since then may be of the changed body.
 pub(crate) fn expecting_unchanged<T>(body: &Body, edits: u64, f: impl FnOnce() -> T) -> T {
     struct Restore(Option<(usize, u64)>);
     impl Drop for Restore {
@@ -405,8 +407,18 @@ pub(crate) fn expecting_unchanged<T>(body: &Body, edits: u64, f: impl FnOnce() -
             EXPECT_UNCHANGED.with(|c| c.set(before));
         }
     }
+    let standing = EXPECT_UNCHANGED.with(std::cell::Cell::get);
+    if standing.is_some_and(|(key, _)| key == body_key(body)) {
+        return f();
+    }
     let _restore = Restore(EXPECT_UNCHANGED.with(|c| c.replace(Some((body_key(body), edits)))));
     f()
+}
+
+/// `f`, which tries more than one way to change `body`: each is held to the body as it is now
+/// ([`expecting_unchanged`]).
+pub(crate) fn on_one_body<T>(body: &Body, f: impl FnOnce() -> T) -> T {
+    expecting_unchanged(body, body.edits_now(), f)
 }
 
 /// Whether `body`, its lock held with the count `edits`, is not as [`expecting_unchanged`]
@@ -649,22 +661,12 @@ impl Body {
         (std::mem::replace(&mut held.brep, Brep::new()), proof)
     }
 
-    /// `other`'s B-rep, proof and template put in this body's place (its own dropped), under
-    /// one lock: for an operation whose result was built as another body.
-    pub(crate) fn take_from(&self, other: &Body) {
-        let (brep, proof) = other.take_held();
-        let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        held.brep = brep;
-        held.outward = proof.outward;
-        held.primitive = proof.primitive;
-        held.rays = None;
-        held.edits = held.edits.wrapping_add(1);
-    }
-
-    /// [`Body::take_from`] only while this body is as [`Body::copy_counted`] found it: nothing
-    /// has opened its B-rep to change since `seen`. Checked and installed under one lock, so no
-    /// edit can come between. False, both bodies untouched, where something did: the newer
-    /// body stays and the result built on the older one is not installed.
+    /// `other`'s B-rep, proof and template put in this body's place (its own dropped), for an
+    /// operation whose result was built as another body, only while this body is as
+    /// [`Body::copy_counted`] found it: nothing has opened its B-rep to change since `seen`.
+    /// Checked and installed under one lock, so no edit can come between. False, both bodies
+    /// untouched, where something did: the newer body stays and the result built on the older
+    /// one is not installed.
     pub(crate) fn take_from_unchanged(&self, other: &Body, seen: u64) -> bool {
         let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if held.edits != seen || changed_since_expected(self, held.edits) {
@@ -2101,6 +2103,36 @@ mod tests {
             with_body("second", &body, |_, _| Ok(()))
         });
         assert_eq!(r, Ok(()));
+    }
+
+    /// A retry within a retry is held to the body the outer one expects, not to a count read
+    /// after another call changed it; a question ([`crate::session::ask_body`]) counts as no
+    /// change and leaves the expectation standing.
+    #[test]
+    fn a_retry_within_a_retry_expects_the_body_of_the_outer_one() {
+        let mut k = Kernel::default();
+        let body = Body::from_kernel(
+            primitives::create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap(),
+        );
+        let expected = body.edits_now();
+        let faces = crate::session::ask_body("a question", &body, |_, b| Ok(b.face_list().len()));
+        assert_eq!(faces, Ok(6));
+        assert_eq!(body.edits_now(), expected, "a question changes nothing");
+        let r: Result<()> = expecting_unchanged(&body, expected, || {
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    let r: Result<()> = with_body("the other edit", &body, |_, _| Ok(()));
+                    assert!(r.is_ok());
+                })
+                .join()
+                .unwrap();
+            });
+            let asked = crate::session::ask_body("a question", &body, |_, _| Ok(true));
+            assert_eq!(asked, Err(Error::ChangedMeanwhile));
+            on_one_body(&body, || with_body("the inner retry", &body, |_, _| Ok(())))
+        });
+        assert_eq!(r, Err(Error::ChangedMeanwhile));
+        assert_eq!(body.edits_now(), expected.wrapping_add(1));
     }
 
     /// The faces of `b` without their UV trims.

@@ -1456,16 +1456,21 @@ impl ConcaveTrim {
     /// (other than cancellation or fuel exhaustion), runs `f` again with the trim off on the
     /// untouched body so the caller gets the pre-trim refusal (a named size, not a bare corner
     /// failure). All of it once more at a looser tolerance where that is what is left to try
-    /// ([`or_at_a_looser_tolerance`]).
-    fn run_or_retry<T>(f: impl Fn(&Self) -> Result<T>) -> Result<T> {
-        or_at_a_looser_tolerance(|| {
+    /// ([`or_at_a_looser_tolerance`]). `f` blends `body`, and a later try keeps nothing where
+    /// another call changed it since the first ([`crate::body::expecting_unchanged`]).
+    fn run_or_retry<T>(body: &Body, f: impl Fn(&Self) -> Result<T>) -> Result<T> {
+        or_at_a_looser_tolerance(body, || {
+            let edits = body.edits_now();
             let trim = Self::on();
             match f(&trim) {
                 Err(e)
                     if trim.taken.get()
-                        && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
+                        && !matches!(
+                            e,
+                            Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+                        ) =>
                 {
-                    f(&Self::with(false))
+                    crate::body::expecting_unchanged(body, edits, || f(&Self::with(false)))
                 }
                 other => other,
             }
@@ -3677,6 +3682,7 @@ fn blend_impl_tried(
             Err(Error::NoRoom)
         };
     }
+    let edits = body.edits_now();
     let build = |body: &Body, order: Option<&crate::Order>, sizes: &[f64]| {
         or_with_swept_walls(body, order, edges, || {
             blend_impl_in(
@@ -3725,15 +3731,17 @@ fn blend_impl_tried(
             let each: Vec<f64> = (0..edges.len())
                 .filter_map(|i| sizes.get(i).or_else(|| sizes.first()).copied())
                 .collect();
-            cut_where_refused(
-                body,
-                order,
-                edges,
-                &each,
-                options.contract,
-                options.judge,
-                refused,
-            )
+            crate::body::expecting_unchanged(body, edits, || {
+                cut_where_refused(
+                    body,
+                    order,
+                    edges,
+                    &each,
+                    options.contract,
+                    options.judge,
+                    refused,
+                )
+            })
             .map(|made| Blended {
                 dropped: vec![false; edges.len()],
                 holes: Vec::new(),
@@ -3941,14 +3949,16 @@ fn chain_runs_on(
 
 /// What `build` makes of the blend of `edges` of `body`, and where it is refused and a wall beside
 /// them is two faces that each have their own part of the turn ([`beside_swept_walls`]), what it
-/// makes with such walls joined ([`with_swept_walls`], #32012). Refused both times: the first
-/// refusal, or of two size refusals the one whose largest fit is larger.
+/// makes with such walls joined ([`with_swept_walls`], #32012), kept only on `body` as the first
+/// try found it ([`crate::body::expecting_unchanged`]). Refused both times: the first refusal, or
+/// of two size refusals the one whose largest fit is larger.
 fn or_with_swept_walls<T>(
     body: &Body,
     order: Option<&crate::Order>,
     edges: &[usize],
     build: impl Fn() -> Result<T>,
 ) -> Result<T> {
+    let edits = body.edits_now();
     let refused = match build() {
         Err(
             e @ (Error::Argument
@@ -3959,8 +3969,8 @@ fn or_with_swept_walls<T>(
         Err(e) if !swept_walls() && beside_swept_walls(body, order, edges)? => e,
         made => return made,
     };
-    match with_swept_walls(build) {
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+    match crate::body::expecting_unchanged(body, edits, || with_swept_walls(build)) {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
         Err(e) => Err(larger_fit(refused, e)),
         made => made,
     }
@@ -4207,18 +4217,23 @@ fn apart_at_a_corner(e: &Error) -> bool {
 /// their own tolerances only, and their blends' ends miss each other by several times that: on
 /// the rim of a thickened loft split along its sides, by 8.3e-5 mm where 7.4e-5 mm is allowed.
 /// Only a refused blend comes to it, its result passes the checks every blend's does, and where
-/// it does not build the first refusal stands. A blend inside a blend is part of its try.
-fn or_at_a_looser_tolerance<T>(run: impl Fn() -> Result<T>) -> Result<T> {
+/// it does not build the first refusal stands. A blend inside a blend is part of its try. `run`
+/// blends `body`, and the second try keeps nothing where another call changed it since the first:
+/// the picks are indices into the lists of the body the first try found.
+fn or_at_a_looser_tolerance<T>(body: &Body, run: impl Fn() -> Result<T>) -> Result<T> {
     if tolerance_try() != ToleranceTry::Outside {
         return run();
     }
+    let edits = body.edits_now();
     let refused = match in_tolerance_try(ToleranceTry::First, &run) {
         Err(e) if apart_at_a_corner(&e) => e,
         other => return other,
     };
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
     match in_tolerance_try(ToleranceTry::Looser, || {
-        crate::attempts::run("ops.blend.looser_tolerance", &run)
+        crate::body::expecting_unchanged(body, edits, || {
+            crate::attempts::run("ops.blend.looser_tolerance", &run)
+        })
     }) {
         Ok(made) => Ok(made),
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
@@ -4250,33 +4265,45 @@ fn blend_impl_in(
     in_turn: InTurn,
     split: SplitEnds,
 ) -> Result<Blended> {
+    // the routes are tries one after another too: all of them on the body the first one finds
     let run = || {
-        blend_routes(
-            body, order, kind, edges, sizes, edge_turns, setbacks, corners, options, in_turn, split,
-        )
+        crate::body::on_one_body(body, || {
+            blend_routes(
+                body, order, kind, edges, sizes, edge_turns, setbacks, corners, options, in_turn,
+                split,
+            )
+        })
     };
-    or_at_a_looser_tolerance(|| {
-        if seam_split() != SeamSplit::Off {
-            return run();
-        }
-        match with_seam_split(SeamSplit::Watching(false), run) {
-            (Err(refused), SeamSplit::Watching(true))
-                if !matches!(
-                    refused,
-                    Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
-                ) =>
-            {
-                match with_seam_split(SeamSplit::Armed, run).0 {
-                    Ok(made) => Ok(made),
-                    Err(
-                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
-                    ) => Err(e),
-                    Err(_) => Err(refused),
+    or_at_a_looser_tolerance(body, || or_split_at_crossings(body, run))
+}
+
+/// `run`, every route of a blend of `body`, and where they all refuse and a session saw a round
+/// whose contact may cross a seam, `run` again with the split ([`SeamSplit::Armed`]), which keeps
+/// nothing where another call changed `body` since the first
+/// ([`crate::body::expecting_unchanged`]). Refused both times: the first refusal.
+fn or_split_at_crossings<T>(body: &Body, run: impl Fn() -> Result<T>) -> Result<T> {
+    if seam_split() != SeamSplit::Off {
+        return run();
+    }
+    let edits = body.edits_now();
+    match with_seam_split(SeamSplit::Watching(false), &run) {
+        (Err(refused), SeamSplit::Watching(true))
+            if !matches!(
+                refused,
+                Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+            ) =>
+        {
+            let again = || with_seam_split(SeamSplit::Armed, &run).0;
+            match crate::body::expecting_unchanged(body, edits, again) {
+                Ok(made) => Ok(made),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    Err(e)
                 }
+                Err(_) => Err(refused),
             }
-            (made, _) => made,
         }
-    })
+        (made, _) => made,
+    }
 }
 
 /// The routes of [`blend_impl_in`], without the split's last try.
@@ -4608,7 +4635,10 @@ fn blend_routes(
             if kind == Blend::Round
                 && any_mitre_first(turn, edge_turns)
                 && met_a_turn.get()
-                && !matches!(mitred, Error::Cancelled | Error::OutOfFuel { .. }) =>
+                && !matches!(
+                    mitred,
+                    Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+                ) =>
         {
             let (auto, auto_edges) = mitre_first_as(turn, edge_turns, Turn::Auto);
             let mitre_crossing = std::mem::take(&mut crossing);
@@ -4634,7 +4664,9 @@ fn blend_routes(
                 )
             }) {
                 Ok(made) => Ok(made),
-                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    Err(e)
+                }
                 Err(swept) => {
                     crossing = mitre_crossing;
                     Err(larger_fit(mitred, swept))
@@ -4654,7 +4686,10 @@ fn blend_routes(
         Err(e)
             if any_auto(turn, edge_turns)
                 && auto_turn_asked.get()
-                && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
+                && !matches!(
+                    e,
+                    Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+                ) =>
         {
             // Step down Auto -> Mitre from newest chronological group to oldest so a failing
             // later Auto corner never silently rewrites an untouched earlier Auto corner to Mitre
@@ -4722,7 +4757,9 @@ fn blend_routes(
                         last = ok;
                         break;
                     }
-                    err @ Err(Error::Cancelled | Error::OutOfFuel { .. }) => {
+                    err @ Err(
+                        Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile,
+                    ) => {
                         last = err;
                         break;
                     }
@@ -5074,7 +5111,9 @@ fn blend_routes(
                     crossing_in_turns(body, asked, kind, options, &crossing)
                 }) {
                     Ok(Some(made)) => return Ok(made),
-                    Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => return Err(e),
                     Ok(None) | Err(_) => {}
                 }
             }
@@ -5196,7 +5235,9 @@ fn blend_routes(
                     full_round_in_turns(body, asked, options)
                 }) {
                     Ok(Some(made)) => return Ok(made),
-                    Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => return Err(e),
                     Ok(None) | Err(_) => {}
                 }
             }
@@ -5415,7 +5456,7 @@ fn crossing_in_turns(
     // (#19967) a chamfer's tangent chain is one turn: an edge of it alone cannot end its
     // chamfer where the chain runs on
     let chain_of = if kind == Blend::Chamfer {
-        with_body("blend_in_turns", body, |k, b| {
+        crate::session::ask_body("blend_in_turns", body, |k, b| {
             let native = b.edge_list().to_vec();
             let at: Option<Vec<EdgeId>> = places.iter().map(|&p| native.get(p).copied()).collect();
             let Some(at) = at else {
@@ -5486,8 +5527,10 @@ fn crossing_in_turns(
             whole: kind == Blend::Chamfer,
             alone: false,
         };
-        if let Some((out, made, _)) = in_turns(body, turned, &sequence)? {
-            body.take_from(&out);
+        if let Some((out, made, seen)) = in_turns(body, turned, &sequence)? {
+            if !body.take_from_unchanged(&out, seen) {
+                return Err(Error::ChangedMeanwhile);
+            }
             return Ok(Some(Blended {
                 dropped: vec![false; edges.len()],
                 holes: Vec::new(),
@@ -5576,7 +5619,7 @@ fn touching_faces_first(
     let Some(first_round) = rounds.first() else {
         return Ok(None);
     };
-    let mut out = body.copy()?;
+    let (mut out, seen) = body.copy_counted()?;
     with_body("blend_touching_faces", &out, |_, b| {
         let native = b.edge_list().to_vec();
         for (i, place) in places.iter().enumerate() {
@@ -5760,7 +5803,9 @@ fn touching_faces_first(
         made.sort_unstable();
         Ok(Ok::<_, Error>(made))
     })??;
-    body.take_from(&out);
+    if !body.take_from_unchanged(&out, seen) {
+        return Err(Error::ChangedMeanwhile);
+    }
     // an asked edge is dropped where a larger round took all that the cut left of it
     let dropped = (0..edges.len())
         .map(|i| {
@@ -5947,7 +5992,7 @@ fn native_places(
     order: Option<&crate::Order>,
     edges: &[usize],
 ) -> Result<Option<Vec<usize>>> {
-    with_body("blend_in_turns", body, |_, b| {
+    crate::session::ask_body("blend_in_turns", body, |_, b| {
         let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
         let native = b.edge_list();
         let places: Option<Vec<usize>> = edges
@@ -6007,7 +6052,9 @@ fn turned_over_in_turns(
     };
     let places = match native_places(body, order, edges) {
         Ok(Some(places)) => places,
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+            return Err(e)
+        }
         Ok(None) | Err(_) => return Ok(None),
     };
     let turn_of: Vec<Option<usize>> = second.iter().map(|&s| Some(usize::from(s))).collect();
@@ -6026,15 +6073,17 @@ fn turned_over_in_turns(
         alone: false,
     };
     match in_turns(body, turned, &[0, 1]) {
-        Ok(Some((out, made, _))) => {
-            body.take_from(&out);
+        Ok(Some((out, made, seen))) => {
+            if !body.take_from_unchanged(&out, seen) {
+                return Err(Error::ChangedMeanwhile);
+            }
             Ok(Some(Blended {
                 dropped: vec![false; edges.len()],
                 holes: Vec::new(),
                 made,
             }))
         }
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
         Ok(None) | Err(_) => Ok(None),
     }
 }
@@ -6103,12 +6152,14 @@ fn sides_turned_over_in_turns(
     };
     let places = match native_places(body, order, edges) {
         Ok(Some(places)) => places,
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+            return Err(e)
+        }
         Ok(None) | Err(_) => return Ok(false),
     };
     // each edge's first face, as the one-step chamfer takes it ([`first_faces`]), by its place
     // in the body's native face list (a copy keeps it)
-    let faces = with_body("chamfer_sides_turns", body, |k, b| {
+    let faces = crate::session::ask_body("chamfer_sides_turns", body, |k, b| {
         let native = b.edge_list().to_vec();
         let picked: Option<Vec<EdgeId>> = places.iter().map(|&p| native.get(p).copied()).collect();
         let Some(picked) = picked else {
@@ -6125,7 +6176,9 @@ fn sides_turned_over_in_turns(
     });
     let faces = match faces {
         Ok(Some(faces)) => faces,
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+            return Err(e)
+        }
         Ok(None) | Err(_) => return Ok(false),
     };
     let turn_of: Vec<Option<usize>> = turn.iter().map(|&s| Some(usize::from(s))).collect();
@@ -6143,11 +6196,13 @@ fn sides_turned_over_in_turns(
         alone: false,
     };
     match in_turns(body, turned, &[0, 1]) {
-        Ok(Some((out, ..))) => {
-            body.take_from(&out);
+        Ok(Some((out, _, seen))) => {
+            if !body.take_from_unchanged(&out, seen) {
+                return Err(Error::ChangedMeanwhile);
+            }
             Ok(true)
         }
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
         Ok(None) | Err(_) => Ok(false),
     }
 }
@@ -6523,7 +6578,7 @@ fn full_round_in_turns(
     if each.iter().any(|&r| r != radius) {
         return Ok(None);
     }
-    let shorts = with_body("full_round_in_turns", body, |k, b| {
+    let shorts = crate::session::ask_body("full_round_in_turns", body, |k, b| {
         let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
         let Ok(picked) = each_once(&edge_order, edges) else {
             return Ok(Ok::<_, Error>(None));
@@ -6537,12 +6592,16 @@ fn full_round_in_turns(
     });
     let shorts = match shorts.and_then(|found| found) {
         Ok(Some(shorts)) => shorts,
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+            return Err(e)
+        }
         Ok(None) | Err(_) => return Ok(None),
     };
     let places = match native_places(body, order, edges) {
         Ok(Some(places)) => places,
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+            return Err(e)
+        }
         Ok(None) | Err(_) => return Ok(None),
     };
     let turn_of: Vec<Option<usize>> = (0..edges.len())
@@ -6563,15 +6622,17 @@ fn full_round_in_turns(
         alone: false,
     };
     match in_turns(body, turned, &[0, 1]) {
-        Ok(Some((out, made, _))) => {
-            body.take_from(&out);
+        Ok(Some((out, made, seen))) => {
+            if !body.take_from_unchanged(&out, seen) {
+                return Err(Error::ChangedMeanwhile);
+            }
             Ok(Some(Blended {
                 dropped: vec![false; edges.len()],
                 holes: Vec::new(),
                 made,
             }))
         }
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
         Ok(None) | Err(_) => Ok(None),
     }
 }
@@ -6724,7 +6785,9 @@ fn blend_session(
                 .splitting(split)
                 .off_seams();
             match crate::attempts::run("ops.session.edge_whole", || run(&mut crossed, &trim)) {
-                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    return Err(e)
+                }
                 Err(e) => whole = Some(e),
                 made => {
                     *crossing = crossed;
@@ -6738,7 +6801,13 @@ fn blend_session(
         // overflow, as a session reported taking it) that then failed: the blend without that
         // trim on the untouched `body`, so it is refused as before the trim, never worse (a
         // named size, not a bare failure).
-        Err(e) if trim.taken.get() && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) => {
+        Err(e)
+            if trim.taken.get()
+                && !matches!(
+                    e,
+                    Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+                ) =>
+        {
             crossing.clear();
             crate::attempts::run("ops.session.untrimmed_retry", || {
                 run(
@@ -9939,7 +10008,7 @@ pub fn fillet_two_distances(
     let [a, b] = distances;
     let sizes = [ChamferSize::Distances(if flip { [b, a] } else { [a, b] })];
     let contract = Contract::Closed;
-    ConcaveTrim::run_or_retry(|trim| {
+    ConcaveTrim::run_or_retry(body, |trim| {
         with_body("fillet_two_distances", body, |k, b| {
             let picked = match each_once(b.edge_list(), edges) {
                 Ok(picked) => picked,
@@ -10034,12 +10103,16 @@ fn chamfer_sides_impl(
     in_turn: InTurn,
 ) -> Result<()> {
     let equal = matches!(second, ChamferSecond::Distance(d) if d == distance);
+    let edits = body.edits_now();
     match chamfer_sides_by_executives(
         body, order, edges, along, distance, second, contract, in_turn,
     ) {
         Err(refused) if equal && in_turn == InTurn::No => {
             let each = vec![distance; edges.len()];
-            cut_where_refused(body, order, edges, &each, contract, None, refused).map(|_| ())
+            crate::body::expecting_unchanged(body, edits, || {
+                cut_where_refused(body, order, edges, &each, contract, None, refused)
+            })
+            .map(|_| ())
         }
         made => made,
     }
@@ -10130,9 +10203,11 @@ fn chamfer_sides_impl_in(
     in_turn: InTurn,
 ) -> Result<()> {
     let once = || {
-        chamfer_sides_once(
-            body, order, edges, along, distance, second, contract, in_turn,
-        )
+        crate::body::on_one_body(body, || {
+            chamfer_sides_once(
+                body, order, edges, along, distance, second, contract, in_turn,
+            )
+        })
     };
     match in_turn {
         InTurn::No => held_or_one_offset(body, once),
@@ -10262,7 +10337,7 @@ fn chamfer_sides_once(
         made => return made,
     };
     match run(PieceLength::AnyConcave) {
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
         Err(e) => Err(larger_fit(refused, e)),
         made => made,
     }
@@ -10279,7 +10354,7 @@ fn chamfer_sides_session(
     contract: Contract,
     length: PieceLength,
 ) -> Result<()> {
-    ConcaveTrim::run_or_retry(|trim| {
+    ConcaveTrim::run_or_retry(body, |trim| {
         with_body("chamfer_sides", body, |k, b| {
             let edge_order = order.map_or_else(|| b.edge_list(), |o| o.edges.as_slice());
             let picked = match each_once(edge_order, edges) {
@@ -10705,7 +10780,7 @@ pub fn fillet_variable_chain_from_section(
     if start.iter().any(|x| !x.is_finite()) {
         return Err(Error::Argument);
     }
-    ConcaveTrim::run_or_retry(|trim| {
+    ConcaveTrim::run_or_retry(body, |trim| {
         with_body("fillet_variable_chain", body, |k, b| {
             let list = b.edge_list();
             let mut ids = Vec::new();
@@ -10789,7 +10864,7 @@ fn fillet_variable_impl(
     if matches!(start, VariableStart::Point(p) if p.iter().any(|x| !x.is_finite())) {
         return Err(Error::Argument);
     }
-    ConcaveTrim::run_or_retry(|trim| {
+    ConcaveTrim::run_or_retry(body, |trim| {
         with_body("fillet_variable", body, |k, b| {
             let edges = order.map_or_else(|| b.edge_list(), |o| o.edges.as_slice());
             let Some(&e) = edges.get(edge) else {

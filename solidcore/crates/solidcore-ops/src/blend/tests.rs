@@ -487,3 +487,95 @@ fn a_paired_riser_is_built_only_where_it_is_asked_for() {
     );
     assert!(coupled.is_ok(), "{coupled:?}");
 }
+
+/// A 10 x 10 x 10 box.
+fn a_box() -> Body {
+    let mut k = Kernel::default();
+    let b = solidcore::primitive::api_primitives::create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0)
+        .unwrap();
+    Body::new(b)
+}
+
+/// `again` with a blend of a box whose first try is refused with `refusal` and whose second
+/// builds: built where nothing else happens between the two; where another call changes the box
+/// between them, [`Error::ChangedMeanwhile`], the box as that call left it.
+fn keeps_nothing_on_a_changed_body(
+    refusal: &Error,
+    again: impl Fn(&Body, &dyn Fn() -> Result<()>) -> Result<()>,
+) {
+    for changed in [false, true] {
+        let body = a_box();
+        let before = body.edits_now();
+        let tries = std::cell::Cell::new(0);
+        let blend = || {
+            tries.set(tries.get() + 1);
+            let first = tries.get() == 1;
+            let made = with_body("a try", &body, |_, _| {
+                Ok(if first { Err(refusal.clone()) } else { Ok(()) })
+            });
+            if first && changed {
+                std::thread::scope(|s| {
+                    s.spawn(|| {
+                        let r: Result<()> = with_body("the other edit", &body, |_, _| Ok(()));
+                        assert!(r.is_ok());
+                    })
+                    .join()
+                    .unwrap();
+                });
+            }
+            made?
+        };
+        let made = again(&body, &blend);
+        assert_eq!(tries.get(), 2, "{refusal:?}");
+        // one kept edit either way: the second try's, or the other call's
+        assert_eq!(body.edits_now(), before.wrapping_add(1), "{refusal:?}");
+        let expected = if changed {
+            Err(Error::ChangedMeanwhile)
+        } else {
+            Ok(())
+        };
+        assert_eq!(made, expected, "{refusal:?}");
+        assert_eq!(body.lock().face_list().len(), 6);
+    }
+}
+
+#[test]
+fn a_try_at_a_looser_tolerance_keeps_nothing_on_a_body_changed_since_the_first() {
+    keeps_nothing_on_a_changed_body(&Error::NotSolid, |body, blend| {
+        or_at_a_looser_tolerance(body, blend)
+    });
+}
+
+#[test]
+fn a_try_split_at_crossings_keeps_nothing_on_a_body_changed_since_the_first() {
+    keeps_nothing_on_a_changed_body(&Error::NoRoom, |body, blend| {
+        or_split_at_crossings(body, || {
+            // as a session notes a round whose contact may cross a seam
+            if seam_split() == SeamSplit::Watching(false) {
+                SEAM_SPLIT.with(|c| c.set(SeamSplit::Watching(true)));
+            }
+            blend()
+        })
+    });
+}
+
+#[test]
+fn a_try_without_the_concave_trim_keeps_nothing_on_a_body_changed_since_the_first() {
+    keeps_nothing_on_a_changed_body(&Error::NoRoom, |body, blend| {
+        ConcaveTrim::run_or_retry(body, |trim| {
+            // as a session notes that it took the trim
+            trim.taken.set(true);
+            blend()
+        })
+    });
+}
+
+/// The places of a blend's edges are read off the body itself; that is no change of it, or a
+/// later try would find a body changed that no other call touched.
+#[test]
+fn reading_the_places_of_the_edges_is_no_change_of_the_body() {
+    let body = a_box();
+    let before = body.edits_now();
+    assert_eq!(native_places(&body, None, &[2, 0]), Ok(Some(vec![2, 0])));
+    assert_eq!(body.edits_now(), before);
+}

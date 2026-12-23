@@ -1393,6 +1393,30 @@ pub fn with_body<T: Answer>(
     body: &Body,
     f: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<T>,
 ) -> Result<T> {
+    body_changed_or_asked(call, body, true, f)
+}
+
+/// (not upstream) [`with_body`] for a question about `body` whose answer names its entities as
+/// `body` itself numbers them: the B-rep is put back as it was whatever `f` answers, so asking is
+/// no change of the body ([`crate::body::expecting_unchanged`] still finds it as it was).
+///
+/// # Errors
+/// As [`with_body`].
+pub(crate) fn ask_body<T: Answer>(
+    call: &'static str,
+    body: &Body,
+    f: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<T>,
+) -> Result<T> {
+    body_changed_or_asked(call, body, false, f)
+}
+
+/// [`with_body`] (`keep`) or [`ask_body`].
+fn body_changed_or_asked<T: Answer>(
+    call: &'static str,
+    body: &Body,
+    keep: bool,
+    f: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<T>,
+) -> Result<T> {
     if body.is_poisoned() {
         return Err(unfinished(call));
     }
@@ -1408,13 +1432,18 @@ pub fn with_body<T: Answer>(
         let log_before = k.blend_face_log.clone();
         let mut committed = false;
         let r = catch_unwind(AssertUnwindSafe(|| {
-            b.with_rollback(
-                |br| f(k, br),
-                |result| {
-                    committed = kept(result) && !stale;
-                    committed
-                },
-            )
+            let edit = |br: &mut Brep| f(k, br);
+            let keeps = |result: &solidcore::Result<T>| {
+                committed = kept(result) && keep && !stale;
+                committed
+            };
+            if keep {
+                b.with_rollback(edit, keeps)
+            } else {
+                // the very B-rep that came in goes back, not a copy of it: its write stamps
+                // (a caller's check of it, [`crate::blend`]'s `EntryChecked`) still stand
+                b.with_rollback_untouched(edit, keeps)
+            }
         }));
         if !committed || r.is_err() {
             k.blend_face_log = log_before;
