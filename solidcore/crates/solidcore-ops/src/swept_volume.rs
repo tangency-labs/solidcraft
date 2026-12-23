@@ -91,13 +91,15 @@ fn invalid(e: solidcore_record::brep::Invalid) -> Error {
 /// The result is exact: the envelope shell (the body's faces that do not leave it, the faces that
 /// do moved to the motion's end, and the walls the edges between them sweep) where the kernel
 /// certifies it embedded, otherwise the body united with each front face's prism, or, where that
-/// does not join, another way round to the same solid ([`another_way`]).
+/// does not join, another way round to the same solid ([`another_way`]). A turn or a screw of more
+/// than half a turn that does not build so is the union of what its half turns sweep, and a turn
+/// of a whole revolution or more always is.
 ///
 /// # Errors
-/// - [`Error::Unsupported`] with the reason: a motion that moves nothing, a turn of a whole
-///   revolution, a screw past the kernel's bounds, a face whose characteristic has no closed
-///   form and cannot be traced within the tolerance ([`kernel::traced::traced`]), a vertex on a
-///   turn's axis, a face whose prism the motion may carry across itself, parts that do not join;
+/// - [`Error::Unsupported`] with the reason: a motion that moves nothing, a screw past the
+///   kernel's bounds, a face whose characteristic has no closed form and cannot be traced within
+///   the tolerance ([`kernel::traced::traced`]), a vertex on a turn's axis, a face whose prism the
+///   motion may carry across itself, parts that do not join;
 /// - [`Error::Record`] for geometry the record refuses;
 /// - those of [`split_faces`], [`Body::to_record`], [`Body::from_record_bare`], the body's
 ///   transform and [`crate::boolean::union_all`].
