@@ -59,7 +59,7 @@ use solidcraft_doc::drawing::dimension::{
     AngleLine, CentreEnd, CentrePoint, Dimension, DimensionKind, LabelKind, MAX_DECIMALS, ModelPoint, Reference, reading_label,
 };
 use solidcraft_doc::drawing::fold::{Axonometry, FoldFor, FoldRefusal, FoldSide, auxiliary_side};
-use solidcraft_doc::drawing::gdt::{Controls, FeatureFrame};
+use solidcraft_doc::drawing::gdt::{AxisPick, Controls, FeatureFrame};
 use solidcraft_doc::drawing::measure::{self, AngleFrom, LinearDirection, Measured, Reading};
 use solidcraft_doc::drawing::note::Note;
 use solidcraft_doc::drawing::symbol::PlacedSymbol;
@@ -1158,7 +1158,7 @@ fn turn_placed_on(d: &mut Drawing, id: u64, degrees: f64) {
     }
     // A face's leader ends at a place on paper from the view's centre too.
     let turned_end = |controls: &mut Controls| {
-        if let Controls::Face { end, .. } = controls {
+        if let Controls::Face { end, .. } | Controls::Axis(AxisPick::Face { end, .. }) = controls {
             *end = turned(*end);
         }
     };
