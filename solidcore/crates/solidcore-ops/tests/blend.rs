@@ -33506,6 +33506,102 @@ fn issue_34107_round_cut_rim_through_sphere_past_seam() {
     }
 }
 
+/// tangency-labs/solidcraft#37447: a chamfer of the rim of a ball (`R = 25`) bored by a cylinder
+/// (`r = 15`, `z = 10.1`), the cylinder's seam 60 degrees round, is read back from its record by
+/// another kernel, which proves its faces again, where it was made and turned elsewhere. The two
+/// faces meet at 4 degrees at the rim's top (`x = 2.71`, `y = 0`): the angle between the normals
+/// `(2.71, 24.85) / 25` and `(2.71, 14.75) / 15`.
+///
+/// The faces are the ball's, the bore's in the pieces its seam leaves, and the chamfer's, and
+/// every one has its area; they add up to the body's, and the volume is the body's.
+#[test]
+#[allow(clippy::disallowed_methods)] // exact intersection-curve coordinates for edge picking
+fn a_bored_ball_s_chamfer_is_read_back_wherever_it_lies() {
+    use solidcore_ops::affine::rotation;
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_sphere, BooleanOp};
+
+    all_fixes();
+    let seam = 60.0_f64.to_radians();
+    let bore = extrude(
+        &[Curve::Arc {
+            center: [0.0, -50.0, 10.1],
+            axis: [0.0, 1.0, 0.0],
+            reference: [seam.cos(), 0.0, -seam.sin()],
+            radius: 15.0,
+            start: 0.0,
+            end: 2.0 * PI,
+        }],
+        [0.0, 1.0, 0.0],
+        100.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let ball = make_sphere([0.0; 3], 25.0).unwrap();
+    let bored = boolean(ball, bore, BooleanOp::Subtract).unwrap().unwrap();
+    // as an app holds it: made again from its record
+    let (record, _) = bored.to_record().unwrap();
+    let (body, _) = Body::from_record(&record, true).unwrap();
+    let picks: Vec<[f64; 3]> = (0..18)
+        .flat_map(|i| {
+            let at = f64::from(20 * i + 7).to_radians();
+            let (x, z) = (15.0 * at.cos(), 10.1 + 15.0 * at.sin());
+            let y = (625.0 - x * x - z * z).max(0.0).sqrt();
+            [[x, y, z], [x, -y, z]]
+        })
+        .filter(|p| p[1].abs() > 1.0)
+        .collect();
+    let mut edges = solidcore_ops::pick::edges(&body, &picks, 1e-3)
+        .unwrap()
+        .unwrap();
+    edges.sort_unstable();
+    edges.dedup();
+    blend(&body, Blend::Chamfer, &edges, &[4.0], &[], Corners::Filled).unwrap();
+    let want = body.volume(1e-6).unwrap();
+    let mut placed = Vec::new();
+    for (place, by) in [
+        ("as made", None),
+        (
+            "turned",
+            Some(rotation([100.0, 37.0, -12.0], [0.36, 0.48, 0.8], 0.5).unwrap()),
+        ),
+    ] {
+        if let Some(by) = by {
+            body.transform(&by).unwrap();
+        }
+        placed.push((place, body.to_record().unwrap().0));
+    }
+    // a thread has a kernel of its own, which remembers no proof
+    std::thread::scope(|s| {
+        for (place, record) in &placed {
+            s.spawn(move || {
+                all_fixes();
+                let (read, order) = Body::from_record(record, true)
+                    .unwrap_or_else(|e| panic!("{place}: not read back: {e:?}"));
+                let faces: f64 = (0..record.faces.len())
+                    .map(|f| {
+                        let area = read.face_area(&order, f, 1e-5).unwrap();
+                        assert!(area > 1.0, "{place}: face {f} has area {area}");
+                        area
+                    })
+                    .sum();
+                let whole = read.area(1e-5).unwrap();
+                assert!(
+                    (faces - whole).abs() < 1e-4 * whole,
+                    "{place}: the faces' areas add up to {faces}, the body's is {whole}"
+                );
+                let got = read.volume(1e-6).unwrap();
+                assert!(
+                    (got - want).abs() < 1e-5 * want,
+                    "{place}: volume {got}, made {want}"
+                );
+            });
+        }
+    });
+}
+
 /// tangency-labs/solidcraft#37447: a pocket of radius `R` and depth `h` under half a turn of a
 /// plate, its rim rounded by `t` and then its floor's edge by `f`, the ball rolling on past what is
 /// left of the wall (`h - t < f`) onto the rim's round. The wall's seam lies inside the floor
