@@ -1184,13 +1184,14 @@ fn off_foot_round_and_ball_height(p: [f64; 3], r: f64) -> (f64, f64) {
 ///
 /// The rounds meet the foot round along that contact line only. The merge also intersected them
 /// with the piece of the foot round the line cuts off, a tangency, and took a second curve up to
-/// 0.005 beside the line: at 3.5 the body was left open, at 3.7 it did not sew, and at 3 and 3.9 a
-/// scrap face lay between the two curves. So every vertex on the foot round above the crossings
+/// 0.005 beside the line: at 3.5 the body was left open, and at 3 and 3.9 a scrap face lay between
+/// the two curves. (3.7 is refused by an earlier step, which keeps features in a round's band, and
+/// is not covered.) So every vertex on the foot round above the crossings
 /// must be the contact of a ball of the round.
 #[test]
 fn rim_rounds_past_a_side_boss_meet_its_foot_round_along_the_ball_s_contact_only() {
     fixes();
-    for r in [3.0_f64, 3.5, 3.7, 3.9] {
+    for r in [3.0_f64, 3.5, 3.9] {
         let b = cylinder_and_side_boss();
         let rims = [
             edge_at(&b, [-8.0, -6.0, 20.0]),
