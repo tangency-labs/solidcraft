@@ -191,6 +191,7 @@ While drawing or dragging a sketch point:
 |---|---|
 | Ctrl/Cmd or Alt/Option (default) | suppress auto-snap for that gesture |
 | Shift | prefer a line midpoint when targeting (skips a curve-curve crossing) |
+| `]` and `[`, while drawing | hold the snap on the next or previous element near the cursor (see [Sketching](sketching.md#choosing-the-snap)) |
 | Shift, while drawing a Two-Point, Center, Rounded or 3-Point Rectangle | draw a square and keep adjacent straight sides equal; enable in Preferences › Sketch (off by default) |
 
 Two-Point and Rounded Rectangles use the larger cursor extent. Center Rectangles use twice

@@ -673,6 +673,8 @@ pub struct ViewportState {
     pub quiet_motion: Option<QuietMotion>,
     /// Select Other: its list, a press being held, and click cycling.
     pub select_other: crate::select_other::State,
+    /// The element the drawing snap is held on (`]` and `[`).
+    pub(crate) snap_cycle: crate::snap_cycle::State,
     /// A sketch point or curve being dragged (its id, the undo history when the drag began: the
     /// whole drag is one undo step, and for a curve where it was last under the cursor).
     pub point_drag: Option<(String, crate::undo_merge::GestureStart, Option<Vec2>, Vec2, bool)>,
@@ -12719,16 +12721,19 @@ pub fn sketch_point_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<(Vec2, 
     let sid = crate::sketch_view::active_sketch(app)?;
     let st = crate::open_meshing::shown_world(app);
     let ss = st.sketch(sid)?;
-    for h in pick_for_tool(app, proj, pos) {
-        if let Hit::SketchPoint { sketch, id, at } = h
-            && sketch == sid
-        {
-            return Some((at, Some(id)));
+    let (o, d) = proj.ray(pos);
+    let on_plane = ss.plane.intersect_ray(o, d).map(|w| ss.plane.to_local(w));
+    // A snap held with `]` or `[` is taken whatever else is under the cursor.
+    if !on_plane.is_some_and(|lp| crate::snap_cycle::held(app, &ss.sketch, lp).is_some()) {
+        for h in pick_for_tool(app, proj, pos) {
+            if let Hit::SketchPoint { sketch, id, at } = h
+                && sketch == sid
+            {
+                return Some((at, Some(id)));
+            }
         }
     }
-    let (o, d) = proj.ray(pos);
-    let w = ss.plane.intersect_ray(o, d)?;
-    let lp = ss.plane.to_local(w);
+    let lp = on_plane?;
     if crate::drag_snap::suppressed() {
         return Some((lp, None));
     }
@@ -13070,6 +13075,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.preview.rolled_back = preview_should_roll_back(app, preview_held, platform, busy_dragging);
     }
     let proj = projection(app, rect);
+    crate::snap_cycle::update(app, &proj, app.viewport.mouse);
     let skip_picking = crate::pattern_skip::active(app);
     let skip_markers = crate::pattern_skip::project(app, &proj);
     if let Ok(mut cache) = app.viewport.display.lock() {
@@ -13732,7 +13738,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 let keep_first = pen_click.unwrap_or_else(|| p.distance(from) < DRAW_DRAG_MIN)
                     || matches!((first, release.as_ref()), (Some(a), Some((b, _))) if a == *b);
                 if keep_first {
-                    if let Some(pt) = release
+                    // A point the press placed on a held snap stays there.
+                    if !crate::snap_cycle::take_placed(app)
+                        && let Some(pt) = release
                         && let Some(t) = app.tool.as_mut()
                     {
                         t.pts = vec![pt];
