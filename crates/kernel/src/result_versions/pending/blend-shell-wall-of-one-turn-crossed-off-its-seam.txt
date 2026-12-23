@@ -1,0 +1,1 @@
+blend: the fillet run-out fill moves faces with Offset Face, which now builds where a hole's outline crosses a wall of one full turn away from its seam (#36844)

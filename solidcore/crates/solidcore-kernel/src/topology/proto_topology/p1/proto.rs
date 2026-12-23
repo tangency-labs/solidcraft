@@ -1799,6 +1799,10 @@ pub struct EdgeDefinition<O> {
     final_edge1: Option<O>,
     /// `m_pFinalEdge2`.
     final_edge2: Option<O>,
+    /// Not upstream (#34987): the intersection curve `xsect_curve_3d` was cut from and the
+    /// interval it was cut over, in that curve's parameter ([`EdgeDefinition::cut_from`]).
+    /// `None` for a definition that was not made from a classified interval.
+    xsect_source: Option<(O, Extent1d)>,
 }
 
 impl<O: ClassObject> EdgeDefinition<O> {
@@ -1829,7 +1833,44 @@ impl<O: ClassObject> EdgeDefinition<O> {
             tol,
             final_edge1: None,
             final_edge2: None,
+            xsect_source: None,
         }
+    }
+
+    /// Not upstream (#34987): this definition, recording that its curve is a trimmed copy
+    /// of the intersection curve `curve` over `interval`. The copy is another object, and
+    /// the definition's own interval may be reparametrised to its proto edge's, so only
+    /// this record says which piece of which curve the definition is
+    /// ([`EdgeDefinition::is_another_piece_of`]). A definition copied or split from this one
+    /// keeps the record: its piece lies within `interval`.
+    #[must_use]
+    pub fn cut_from(mut self, curve: Option<O>, interval: Extent1d) -> Self {
+        self.xsect_source = curve.map(|c| (c, interval));
+        self
+    }
+
+    /// Not upstream (#34987): whether the interval `tgt_domain` of the intersection curve
+    /// `tgt_curve`, whose natural interval is `natural`, is another piece of the curve this
+    /// definition was cut from: the same curve, over an interval that shares no more than
+    /// an end with the definition's. Two such pieces are two different runs of points,
+    /// however near each other they lie. Both intervals must lie within `natural`, so that
+    /// neither is read a period off the other; `false` for a definition with no record
+    /// ([`EdgeDefinition::cut_from`]).
+    #[must_use]
+    pub fn is_another_piece_of(
+        &self,
+        tgt_curve: Option<O>,
+        tgt_domain: &Extent1d,
+        natural: &Extent1d,
+    ) -> bool {
+        let (Some((source, cut)), Some(tgt)) = (self.xsect_source, tgt_curve) else {
+            return false;
+        };
+        let within = |i: &Extent1d| natural.min() <= i.min() && i.max() <= natural.max();
+        source == tgt
+            && within(&cut)
+            && within(tgt_domain)
+            && (tgt_domain.min() >= cut.max() || tgt_domain.max() <= cut.min())
     }
 
     /// The copy constructor `SmEdgeDefinition(const SmEdgeDefinition&)`: everything
@@ -2723,6 +2764,7 @@ pub struct ProtoTopologyManager<O> {
     /// Not upstream: tighter of the two operand B-reps' tolerances, for bounding the
     /// vertex tolerance that `same_contact` combining may introduce (`Test #82`).
     min_brep_tol: f64,
+    max_brep_tol: f64,
     /// Not upstream (#33616): how many crossings classified onto a vertex of each B-rep were
     /// left without a proto vertex because the two vertices lie farther apart than their
     /// intersection tolerance (`find_or_create_proto_vertex_crossing`).
@@ -2991,6 +3033,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             ti,
             tol,
             min_brep_tol: min2(b1.tolerance(), b2.tolerance()),
+            max_brep_tol: max2(b1.tolerance(), b2.tolerance()),
             apart_vertex_crossings: 0,
             capture_distance,
             pvs: Vec::new(),
@@ -3786,6 +3829,23 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             return Ok((false, false));
         }
 
+        // Not upstream (#34987): another piece of the intersection curve this definition
+        // was cut from is another edge. Upstream's rule for one curve is the same interval
+        // (`are_same_curve`), but a definition holds a trimmed copy of its curve, so the
+        // rule never met the curve the copy came from and the midpoint drop below decided:
+        // within the capture distance, and (#18475) within ten reaches, two pieces between
+        // the same two proto vertices were one edge. A plane 1e-4 under the apex of a cone
+        // leaning 5 degrees cuts an ellipse 1.5e-4 across that its own start and the cone's
+        // seam cut into the arcs [0, 0.2385] and [0.2385, 1]; the first arc's midpoint is
+        // 5.5e-5 from the second's end, under ten reaches (1e-4), so the second arc made
+        // no edge and the loop stayed open (every plane less than 1.8e-4 under the apex).
+        if tgt_curve.is_some() {
+            let natural = curve_of(geometry, tgt_curve)?.natural_interval();
+            if d.is_another_piece_of(tgt_curve, tgt_domain, &natural) {
+                return Ok((false, false));
+            }
+        }
+
         // The 3d curves have to be roughly the same (use the stored larger
         // CaptureDistance).
         let tol = self.capture_distance;
@@ -3915,6 +3975,27 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         Ok(None)
     }
 
+    /// All vertex definitions at `pv` whose source topology objects are `topo1` and `topo2`.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for deleted objects.
+    pub(crate) fn matching_vertex_definitions(
+        &self,
+        pv: ProtoVertexId,
+        topo1: Option<O>,
+        topo2: Option<O>,
+    ) -> Result<Vec<VertexDefId>> {
+        let mut out = Vec::new();
+        for &vd in &self.pv(Some(pv))?.vertex_defs {
+            let v = self.vd(vd)?;
+            if v.src_topo(1) == topo1 && v.src_topo(2) == topo2 {
+                out.push(vd);
+            }
+        }
+        Ok(out)
+    }
+
     /// Not upstream (WR-410, tangency-labs/solidcore#1059; the SolidCraft fork's
     /// `SmProtoVertex::AddCrossing`): an intersection curve crosses an edge at `pv`
     /// (`pc1`, `pc2`, the crossing's classifications, with their parameters set, at angle
@@ -3945,8 +4026,40 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         }
         let topo1 = as_topology(pc1.object());
         let topo2 = as_topology(pc2.object());
-        let Some(vd) = self.find_matching_vertex_definition(pv, topo1, topo2)? else {
+        let matching = self.matching_vertex_definitions(pv, topo1, topo2)?;
+        let Some(&first) = matching.first() else {
             return Ok(());
+        };
+        let vd = if matching.len() == 1 {
+            first
+        } else {
+            let mut near = if let Some((c, t)) = curve {
+                match geometry.curve(c) {
+                    Some(crv) => Some(crv.evaluate_point(k, t)?),
+                    None => None,
+                }
+            } else {
+                None
+            };
+            if near.is_none() && pc1.are_parameters_set() {
+                near = Some(pc1.find_obj_point_3d(k, geometry)?);
+            }
+            if near.is_none() && pc2.are_parameters_set() {
+                near = Some(pc2.find_obj_point_3d(k, geometry)?);
+            }
+            let Some(target) = near else {
+                return Ok(());
+            };
+            let mut chosen = first;
+            let mut best = BIG_DOUBLE;
+            for &cand in &matching {
+                let dist = target.distance_squared(self.vd(cand)?.position);
+                if dist < best {
+                    best = dist;
+                    chosen = cand;
+                }
+            }
+            chosen
         };
 
         // Placed again by a crossing that fixes it more closely, it moves this
@@ -4564,6 +4677,14 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     #[must_use]
     pub(crate) fn wide_vertex_limit(&self) -> f64 {
         crate::geom::tol::LARGE_SMALL_SIZE_RATIO * self.min_brep_tol
+    }
+
+    /// Not upstream: `Test #82`'s ratio limit at the coarser operand's tolerance
+    /// (`LARGE_SMALL_SIZE_RATIO * max(tol1, tol2)`), used when deciding whether a second
+    /// crossing on the same source topology can still reuse an existing vertex definition.
+    #[must_use]
+    pub(crate) fn result_wide_vertex_limit(&self) -> f64 {
+        crate::geom::tol::LARGE_SMALL_SIZE_RATIO * self.max_brep_tol
     }
 
     /// Not upstream: whether `pv` has any self-loop proto edge (`start == end == pv`),

@@ -184,7 +184,8 @@ pub struct EditJointParams {
     #[serde(default, deserialize_with = "present")]
     pub suppressed: Option<bool>,
     /// The joint's new name, at most 128 characters once surrounding spaces are cut (the joint's
-    /// own name is taken whatever its length). Blank text changes nothing.
+    /// own name is taken whatever its length). Left out or blank, the joint keeps its name, but an
+    /// automatic one (`Rigid Joint1`) follows a changed `type`.
     #[serde(default, deserialize_with = "present")]
     pub name: Option<String>,
     /// Leave out the degrees of freedom and the fixed occurrences in the reply.
@@ -300,6 +301,9 @@ pub struct OccurrenceDof {
 pub struct EditJointResult {
     /// The edited joint, by id.
     pub joint: u64,
+    /// The joint's new name, when its automatic name followed its new type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub conflicts: Vec<JointProblem>,
     pub errors: Vec<JointProblem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -793,8 +797,9 @@ pub struct CreateJointParams {
     #[schemars(with = "JointValue")]
     pub offset_y: Option<JointValue>,
     /// The turn about that distance, in degrees or an expression; for an angle relation, its tilt
-    /// from mated. Default: none, or a half turn where that turns b less, so faces that already
-    /// meet stay as they are.
+    /// from mated. It is fixed: the joint's values start from there and don't include it.
+    /// Default: none, or a half turn where that turns b less, so faces that already meet stay as
+    /// they are.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "JointValue")]
     pub angle: Option<JointValue>,
@@ -979,6 +984,11 @@ pub struct CreateConstraintParams {
     /// is against, a flush along, the others as the parts face now.
     #[serde(default)]
     pub flip: Option<bool>,
+    /// A mate between two planar faces: true brings the two faces' centres together, so b moves
+    /// sideways as well as across the gap. Default: false, b keeps its place in the plane. Any
+    /// other rule or reference is refused.
+    #[serde(default)]
+    pub center_faces: Option<bool>,
     /// The constraint's name. Default: the rule and the first free number (Mate1).
     #[serde(default)]
     pub name: Option<String>,
@@ -997,6 +1007,7 @@ impl<'de> Deserialize<'de> for CreateConstraintParams {
             offset: given(&m, "offset", JointValue::read)?,
             angle: given(&m, "angle", JointValue::read)?,
             flip: flag(&m, "flip")?,
+            center_faces: flag(&m, "center_faces")?,
             name: text(&m, "name")?,
             quiet: flag(&m, "quiet")?,
         })
@@ -1023,6 +1034,11 @@ pub struct EditConstraintParams {
     /// True turns b over: from the new rule's way after a type change, else from how it faces now.
     #[serde(default, deserialize_with = "present")]
     pub flip: Option<bool>,
+    /// A mate between two planar faces: true brings the two faces' centres together (b moves
+    /// sideways as well as across the gap), false leaves b where it is in the plane. Default: as
+    /// it is. Any other rule or reference is refused.
+    #[serde(default, deserialize_with = "present")]
+    pub center_faces: Option<bool>,
     /// The constraint's new name, at most 128 characters once surrounding spaces are cut (the
     /// constraint's own name is taken whatever its length). Blank text changes nothing.
     #[serde(default, deserialize_with = "present")]
@@ -1492,13 +1508,17 @@ pub struct LinkInfo {
     pub ratio: Option<f64>,
     /// In b's units (`unit`).
     pub offset: f64,
+    /// The expression the offset follows, as typed (over the design's parameters, in b's units),
+    /// when it was given as one: a parameter change moves the offset to what it gives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_expr: Option<String>,
     /// b's unit.
     pub unit: ValueUnit,
     /// What the ratio is worked out from, for a gear, a rack and pinion, a screw or a cam.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "CouplingShape")]
     pub coupling: Option<Coupling>,
-    /// Why the coupling can't be worked out now.
+    /// Why the coupling, or the offset's expression, can't be worked out now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// A cam's follower travel: `null` when its table is not whole (a hand-edited file). Only for
@@ -1552,6 +1572,9 @@ pub struct ListedJoint {
     pub offset: f64,
     /// The offsets along a's frame x and y, in mm, before the joint's motion.
     pub offset_xy: [f64; 2],
+    /// The fixed turn from a's frame to b's about z, in degrees, before the joint's motion: the
+    /// values turn b on from there. An angle relation's tilt from mated.
+    pub angle: f64,
     /// Whether the joint is suppressed (it places nothing).
     pub suppressed: bool,
     /// Whether the joint is shown in the viewport.
@@ -3292,8 +3315,8 @@ pub struct MotionLinkParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "FiniteNumber")]
     pub ratio: Option<f64>,
-    /// The offset in b's units (degrees for an angle, mm for a distance), or an expression.
-    /// Default: 0.
+    /// The offset in b's units (degrees for an angle, mm for a distance), or an expression the
+    /// offset then follows when the parameters it names change. Default: 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "JointValue")]
     pub offset: Option<JointValue>,
