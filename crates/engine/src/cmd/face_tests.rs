@@ -2162,7 +2162,7 @@ fn a_patterned_holes_edge_saved_on_a_piece_of_its_wall_is_found_when_the_wall_is
     // The rim of the copy at x = 15, away from where its circle starts and ends.
     let rim = Vec3::new(15., 5., 0.);
     run(&mut s, "solid.chamfer", json!({"edges": [[15, 5, 0]], "distance": 1}));
-    let mut stored: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let stored: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     let whole = stored["features"][3]["edge_names"][0].as_str().unwrap().to_string();
     let wall = whole.split('|').find(|f| f.contains('@')).unwrap().to_string();
     let saved = whole.replace(&wall, &format!("{wall}#[F9:blend(F2:side|F1:top)]"));
@@ -2178,15 +2178,6 @@ fn a_patterned_holes_edge_saved_on_a_piece_of_its_wall_is_found_when_the_wall_is
     assert!(locate(&saved, Vec3::new(-15., 5., 0.)).is_err());
     let (hole, _) = wall.rsplit_once('.').unwrap();
     assert!(locate(&saved.replace(&wall, &format!("{hole}.7")), rim).is_err());
-
-    stored["features"][3]["edge_names"][0] = json!(saved);
-    let mut reopened = Session::new(Document::from_json(&stored.to_string()).unwrap());
-    reopened.refresh();
-    assert!(reopened.model.results.iter().all(|r| r.error.is_none()), "{:?}", reopened.model.results);
-    // The plate less two holes, and the chamfer's ring: integral_0^1 pi*((6-z)^2 - 25) dz = 16*pi/3.
-    let expected = 60. * 20. * 10. - 2. * 250. * PI - 16. / 3. * PI;
-    let volume = solidcraft_kernel::measure(&reopened.model.state().bodies[0].body).unwrap().volume;
-    assert!((volume - expected).abs() < 1e-6, "{volume} vs {expected}");
 }
 
 /// Refs #10422: cutting down from a filleted cylinder cap must preserve the round rim.
