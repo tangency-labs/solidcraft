@@ -269,8 +269,10 @@ pub fn with_voids_kept<T>(f: impl FnOnce() -> T) -> T {
 /// A cancellation, the session running out of fuel, or [`Error::ChangedMeanwhile`], from any
 /// step (the copies, the void solids' import, the booleans, the blend, the checks), passed up
 /// as they are; [`Error::ChangedMeanwhile`] also where `body` changed while this was built.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn blend_past_voids(
     body: &Body,
+    selected: &super::Content,
     order: Option<&crate::Order>,
     kind: Blend,
     edges: &[usize],
@@ -280,13 +282,7 @@ pub(super) fn blend_past_voids(
     if each.len() != 1 && each.len() != edges.len() {
         return Ok(None);
     }
-    let (snapshot, copied_order, seen) = if let Some(o) = order {
-        let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
-        (copy, Some(mapped), seen)
-    } else {
-        let (copy, seen) = body.copy_counted()?;
-        (copy, None, seen)
-    };
+    let (snapshot, copied_order, seen) = super::copy_for_picks(body, selected, order)?;
     let (record, order_in_part) = snapshot.to_record()?;
     let voids = void_solids(&record);
     if voids.is_empty() {
@@ -365,6 +361,7 @@ pub(super) fn blend_past_voids(
     };
     let made = match blend_impl_in(
         &filled,
+        &mut filled.content(),
         None,
         kind,
         &at,
@@ -429,9 +426,7 @@ pub(super) fn blend_past_voids(
     let Some(made) = made else {
         return Ok(None);
     };
-    if !body.take_from_unchanged(&out, seen) {
-        return Err(Error::ChangedMeanwhile);
-    }
+    body.take_from_unchanged(&out, seen)?;
     Ok(Some(made))
 }
 
@@ -576,6 +571,7 @@ mod tests {
         .unwrap();
         blend_past_voids(
             &b,
+            &b.content(),
             None,
             Blend::Round,
             &[edge],

@@ -12,7 +12,7 @@ use solidcore::topology::{Brep, EdgeId};
 use super::{blend_expect, done, first_faces, Along};
 use crate::body::{Body, Contract, Expect};
 use crate::boolean::boolean;
-use crate::session::{read_body, with_body};
+use crate::session::with_body;
 use crate::sweep::{revolve, Curve};
 use crate::{BooleanOp, ChamferSecond, Error, FitKind, Result, RoomReason};
 
@@ -28,8 +28,10 @@ use crate::{BooleanOp, ChamferSecond, Error, FitKind, Result, RoomReason};
 /// the cut made no face on the cone. The kernel's errors from the plan, the revolve, the booleans
 /// and the volumes; the contract's refusals; [`Error::ChangedMeanwhile`] where another call
 /// changed `body` while the cut was built.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn chamfer_through_bore(
     body: &Body,
+    selected: &super::Content,
     order: Option<&crate::Order>,
     edges: &[usize],
     along: Along<'_>,
@@ -42,23 +44,22 @@ pub(super) fn chamfer_through_bore(
     };
     // a cheap read first: the first pick between a cylinder and a sphere, so a chamfer of any
     // other edges costs no copy
-    let candidate = read_body("chamfer_through_bore", body, |_, b| {
-        let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
-        let Some(picked) = picked(b, &edge_order, edges) else {
-            return Ok(Ok(false));
-        };
-        Ok(Ok::<_, Error>(between_a_bore_and_a_ball(b, &picked)?))
-    })??;
+    let candidate = crate::session::read_held(
+        "chamfer_through_bore",
+        body,
+        Some((selected, Err(Error::ChangedMeanwhile))),
+        |_, b| {
+            let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
+            let Some(picked) = picked(b, &edge_order, edges) else {
+                return Ok(Ok(false));
+            };
+            Ok(Ok::<_, Error>(between_a_bore_and_a_ball(b, &picked)?))
+        },
+    )??;
     if !candidate {
         return Ok(None);
     }
-    let (snapshot, copied_order, seen) = if let Some(o) = order {
-        let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
-        (copy, Some(mapped), seen)
-    } else {
-        let (copy, seen) = body.copy_counted()?;
-        (copy, None, seen)
-    };
+    let (snapshot, copied_order, seen) = super::copy_for_picks(body, selected, order)?;
     let planned = with_body("chamfer_through_bore", &snapshot, |k, b| {
         let edge_order = copied_order
             .as_ref()
@@ -153,9 +154,7 @@ fn cut_by_cone(
             "the cut of a chamfer through a bore made no face on its cone",
         ));
     }
-    if !body.take_from_unchanged(&out, seen) {
-        return Err(Error::ChangedMeanwhile);
-    }
+    body.take_from_unchanged(&out, seen)?;
     Ok(made)
 }
 

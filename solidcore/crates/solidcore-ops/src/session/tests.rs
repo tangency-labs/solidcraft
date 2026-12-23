@@ -686,6 +686,69 @@ fn a_hook_installed_during_a_call_is_not_that_calls() {
     );
 }
 
+/// A diagnostic still names a rejected selection, without sending the
+/// next editor's geometry to the application as the failed input.
+#[test]
+fn a_stale_failure_report_never_writes_the_newer_body() {
+    const CALL: &str = "on purpose: stale";
+    let _turn = HOOKED.lock().unwrap_or_else(PoisonError::into_inner);
+    all_fixes();
+    let b = make_box([0.; 3], [1.; 3]).unwrap();
+    let wanted = b.content();
+    let edits = b.edits_now();
+    b.transform(&[
+        [1., 0., 0., 0.],
+        [0., 1., 0., 0.],
+        [0., 0., 1., 0.],
+        [100., 0., 0., 1.],
+    ])
+    .unwrap();
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&reports);
+    set_failure_hook(Some(Arc::new(move |f: &Failure<'_>| {
+        if f.call == CALL {
+            for (name, data) in &f.inputs {
+                seen.lock()
+                    .unwrap()
+                    .push((f.code, *name, data.as_ref().err().cloned()));
+            }
+        }
+    })));
+    let stale = || Some((&wanted, Err(Error::ChangedMeanwhile)));
+    let read: Result<()> = read_held(CALL, &b, stale(), |_, _| Ok(Ok(()))).unwrap();
+    let (edit, _) = with_body_content(CALL, &b, stale(), |_, _| Ok(Ok(()))).unwrap();
+    let mut ran = false;
+    let proof: Result<()> = crate::body::expecting_unchanged(&b, edits, || {
+        with_body_proof(CALL, &b, |_, _, _, _| {
+            ran = true;
+            Err(SolidError::invalid_input("test", "refused"))
+        })
+    });
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let _held = b.lock();
+        panic!("editor panicked");
+    }));
+    let poisoned: Result<()> = read_held(CALL, &b, stale(), |_, _| Ok(Ok(()))).unwrap();
+    set_failure_hook(None);
+    assert_eq!(read, Err(Error::ChangedMeanwhile));
+    assert_eq!(edit, read);
+    assert_eq!(proof, read);
+    assert_eq!(poisoned, read);
+    let code = Error::ChangedMeanwhile.failure_code(CALL);
+    let msg = Some(Error::ChangedMeanwhile.to_string());
+    let panic = Some(b.try_read().err().unwrap().to_owned());
+    assert_eq!(
+        *reports.lock().unwrap(),
+        [
+            (code, "brep", msg.clone()),
+            (code, "brep", msg.clone()),
+            (code, "brep", msg),
+            (code, "brep", panic)
+        ]
+    );
+    assert!(!ran, "a stale retry ran on the newer body");
+}
+
 /// A failure reports a caller-held input as unwritten while the caller still owns the guard.
 /// The report's contents and the call's return decide this test, not a scheduling deadline.
 #[test]
@@ -1197,4 +1260,42 @@ fn a_call_not_kept_takes_back_the_rings_it_counted() {
     });
     assert_eq!(r, Ok(()));
     assert_eq!(rings, 1, "the kept call's ring");
+}
+
+// A previous guard unwinds after the call checks the body, before it
+// acquires the mutex. Reproduce the interleaving without timing a thread.
+thread_local! {
+    static PANIC_BEFORE_LOCK: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) fn poison_if_requested(body: &Body) {
+    if PANIC_BEFORE_LOCK.replace(false) {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = body.lock();
+            panic!("previous editor unwound");
+        }));
+    }
+}
+
+#[test]
+fn a_call_never_observes_an_unfinished_body_after_waiting() {
+    for path in ["proof", "rays", "read", "measure", "mapped", "taken"] {
+        let body = make_box([0.; 3], [1.; 3]).unwrap();
+        let visited = Cell::new(false);
+        let visit = || {
+            visited.set(true);
+            Ok(())
+        };
+        PANIC_BEFORE_LOCK.set(true);
+        let result = match path {
+            "proof" => with_body_proof(path, &body, |_, _, _, _| visit()),
+            "rays" => with_body_rays(path, &body, |_, _, _| visit()),
+            "read" => read_else_edit(path, &body, |_, _| visit().map(Some), |_, _| visit()),
+            "measure" => measure_body(path, &body, |_, _| visit()),
+            "mapped" => measure_body_mapped(path, &body, |_, _, _| visit()),
+            _ => measure_body_taken(path, body, |_, _| visit()),
+        };
+        assert!(!visited.get(), "{path}");
+        assert_eq!(result, Err(unfinished(path)));
+    }
 }

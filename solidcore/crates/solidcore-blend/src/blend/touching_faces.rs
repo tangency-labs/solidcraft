@@ -1,4 +1,4 @@
-//! (not upstream) The round between two plane faces that touch at one vertex of a blend's
+//! (not upstream) The round between two faces that touch at one vertex of a blend's
 //! chain, planned so that it is built before the chain's rounds.
 //!
 //! Upstream: none (SolidCraft #26813). A cone cut by an upright flat that just touches its top
@@ -21,15 +21,22 @@
 //! runs on through the cylinder's two end edges, where the ball of the chain's round is the
 //! ball that touches all three faces.
 //!
+//! For a plane and a perpendicular bore the wedge instead turns about the
+//! bore axis. The centre of a ball of radius r rolling on both supports is
+//! r below the plane at distance R+r from the bore axis. The intervening
+//! face is the inner quarter of a torus, ending on the two three-face balls.
+//! The same opening identity applies: the ball centres in the material
+//! outside the bore stay at least R+r from the axis.
+//!
 //! | Rust           | What                                                              |
 //! |----------------|-------------------------------------------------------------------|
-//! | [`plan`]       | each vertex of the picked edges where two plane faces touch so, with the cylinder's section and length |
-//! | [`round_face`] | on the body cut by a planned cylinder: its face and the face's two end edges |
+//! | [`plan`]       | each vertex of the picked edges where two faces touch so, with the section and its sweep |
+//! | [`round_face`] | on the body cut by the sweep: its round face and the face's two end edges |
 //!
 //! **What is planned.** A vertex of exactly four edges, all picked at one size and convex,
 //! none closed; two of them bound a plane face `A` and run on into each other there, the
-//! other two bound another plane face `B` likewise, and all four leave the vertex along the
-//! line of `A` and `B` (within the caller's angle). The planes meet at an angle between
+//! other two bound a plane or perpendicular bore `B` likewise, and all four leave the vertex along the
+//! common tangent of `A` and `B` (within the caller's angle). The planes meet at an angle between
 //! [`MIN_WEDGE`] and its supplement. Anything else is not planned and is blended as before.
 //!
 //! **The section.** In the plane square to the line at a point `C` of it: `C`, the tangent
@@ -45,12 +52,12 @@
 //!
 //! Deviations: not a port.
 
-use crate::blend::fillet_overflow::{outward_plane, plane_of};
+use crate::blend::fillet_overflow::{outward_plane, plane_of, ContinuedWall};
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::Result;
 use crate::kernel::Kernel;
-use crate::math::{Point3, Vec3};
+use crate::math::{Point3, Vec3, EFF_ZERO};
 use crate::query::api_queries::edge_bounding_box;
 use crate::query::edge_turn::leaving;
 use crate::topology::face::p2 as face2;
@@ -64,35 +71,50 @@ const OP: &str = "blend::touching_faces::plan";
 /// section is a sliver or its tangent points run off far along the faces.
 pub const MIN_WEDGE: f64 = 0.087_266_462_599_716_47;
 
-/// The round between two plane faces that touch at a vertex of the chain: the section of the
+/// Motion of the cross-section of the cut.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Travel {
+    /// Along the planes' common line.
+    Straight {
+        /// Distance between the two caps.
+        length: f64,
+    },
+    /// Around the bore, starting a quarter turn before the touch.
+    Circular {
+        /// Intersection of the bore axis with the plane.
+        origin: Point3,
+    },
+}
+
+/// The round between two faces that touch at a vertex of the chain: the section of the
 /// sliver the cut removes, and how far it is swept.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TouchingRound {
     /// The vertex the faces touch at.
     pub vertex: VertexId,
-    /// The vertex's point: the middle of the sweep, on the line the planes cross in.
+    /// The vertex's point: the middle of the sweep, where the two faces touch.
     pub at: Point3,
-    /// The two plane faces.
+    /// The two supports, plane first.
     pub faces: [FaceId; 2],
     /// The picked edges at the vertex, the first two on the first face.
     pub edges: [EdgeId; 4],
     /// The round's radius.
     pub radius: f64,
-    /// The section's corner, on the line the planes cross in, at the start of the sweep.
+    /// The section's corner, at the start of the sweep.
     pub corner: Point3,
     /// The section's tangent points on the two faces, at the start of the sweep.
     pub tangent_points: [Point3; 2],
     /// The arc's centre, at the start of the sweep.
     pub centre: Point3,
     /// The unit direction of the line, the arc counter-clockwise about it from the first
-    /// tangent point to the second; the sweep runs along it.
+    /// tangent point to the second; a straight sweep runs along it.
     pub axis: Vec3,
     /// The unit direction from the centre to the first tangent point.
     pub reference: Vec3,
     /// The arc's angle, radians.
     pub sweep: f64,
-    /// The sweep's length.
-    pub length: f64,
+    /// How to sweep the section.
+    pub travel: Travel,
 }
 
 fn is_plane(k: &Kernel, b: &Brep, face: FaceId) -> Result<bool> {
@@ -102,7 +124,7 @@ fn is_plane(k: &Kernel, b: &Brep, face: FaceId) -> Result<bool> {
     }
 }
 
-/// The vertex's four edges as the plan reads them: the two on each of two plane faces that
+/// The vertex's four edges as the plan reads them: the two on each of two faces that
 /// only those two bound there. `None` for any other vertex.
 fn four_edges(
     k: &Kernel,
@@ -133,7 +155,7 @@ fn four_edges(
         }
         sides.push((e, [f, g]));
     }
-    // a plane face two of the four edges bound, and no third
+    // a support face two of the four edges bound, and no third
     let on = |face: FaceId| -> Vec<EdgeId> {
         sides
             .iter()
@@ -141,26 +163,48 @@ fn four_edges(
             .map(|&(e, _)| e)
             .collect()
     };
-    let mut pairs: Vec<(FaceId, [EdgeId; 2])> = Vec::new();
+    let mut planes = Vec::new();
+    let mut bores = Vec::new();
     for (_, faces) in &sides {
         for &face in faces {
-            if pairs.iter().any(|&(f, _)| f == face) {
+            let [a, z] = on(face)[..] else {
+                continue;
+            };
+            let pair = (face, [a, z]);
+            if planes.contains(&pair) || bores.contains(&pair) {
                 continue;
             }
-            if let [a, z] = on(face)[..] {
-                if is_plane(k, b, face)? {
-                    pairs.push((face, [a, z]));
-                }
+            // The bevel on either side of the touch may also supply a pair,
+            // but both its edges leave in the same direction. Discard these
+            // before choosing supports, independently of face order.
+            let (Some(da), Some(dz)) = (leaving(k, b, a, v)?, leaving(k, b, z, v)?) else {
+                return Ok(None);
+            };
+            if da.dot(dz) >= 0.0 {
+                continue;
+            }
+            if is_plane(k, b, face)? {
+                planes.push(pair);
+            } else if matches!(
+                ContinuedWall::of(k, b, face)?,
+                Some(ContinuedWall::Cone {
+                    tan_angle: 0.0,
+                    material_inside: false,
+                    ..
+                })
+            ) {
+                bores.push(pair);
             }
         }
     }
-    // the two faces whose pairs take the four edges between them
-    for (i, &(fa, [a0, a1])) in pairs.iter().enumerate() {
-        for &(fb, [b0, b1]) in pairs.iter().skip(i + 1) {
-            if [b0, b1].contains(&a0) || [b0, b1].contains(&a1) {
-                continue;
+    // Preserve the choice of two planes wherever they cover all four edges.
+    for supports in [&planes, &bores] {
+        for &(fa, [a0, a1]) in &planes {
+            for &(fb, [b0, b1]) in supports {
+                if ![b0, b1].contains(&a0) && ![b0, b1].contains(&a1) {
+                    return Ok(Some(([fa, fb], [a0, a1, b0, b1])));
+                }
             }
-            return Ok(Some(([fa, fb], [a0, a1, b0, b1])));
         }
     }
     Ok(None)
@@ -185,7 +229,24 @@ fn round_at(
         return Ok(None);
     };
     let (_, na) = outward_plane(k, b, fa)?;
-    let (_, nb) = outward_plane(k, b, fb)?;
+    let at = vertex::point(b, v)?;
+    let Some(wall) = ContinuedWall::of(k, b, fb)? else {
+        return Ok(None);
+    };
+    let Some(nb) = wall.outward_normal(at) else {
+        return Ok(None);
+    };
+    let turn = match wall {
+        ContinuedWall::Plane { .. } => None,
+        ContinuedWall::Cone {
+            origin,
+            axis,
+            tan_angle: 0.0,
+            material_inside: false,
+            ..
+        } if axis.cross(na).length() <= EFF_ZERO => Some(origin + axis * (at - origin).dot(axis)),
+        ContinuedWall::Cone { .. } => return Ok(None),
+    };
     let phi = angle(na, nb);
     if !(phi.is_finite() && phi > MIN_WEDGE && phi < std::f64::consts::PI - MIN_WEDGE) {
         return Ok(None);
@@ -194,8 +255,7 @@ fn round_at(
         return Ok(None);
     };
     // every edge leaves the vertex along the line, each face's two in opposite senses
-    let mut leaves = [Vec3::new(0.0, 0.0, 0.0); 4];
-    for (slot, &e) in leaves.iter_mut().zip(&edges) {
+    for &e in &edges {
         let Some(d) = leaving(k, b, e, v)? else {
             return Ok(None);
         };
@@ -203,13 +263,7 @@ fn round_at(
         if !(off < tangent || off > std::f64::consts::PI - tangent) {
             return Ok(None);
         }
-        *slot = d;
     }
-    let [a0, a1, b0, b1] = leaves;
-    if a0.dot(a1) >= 0.0 || b0.dot(b1) >= 0.0 {
-        return Ok(None);
-    }
-    let at = vertex::point(b, v)?;
     let (cos, sin) = (crate::math::det::cos(phi), crate::math::det::sin(phi));
     // in each plane square to the line, into its face: away from the other plane's outside
     let ua = (nb - na * cos) * (-1.0 / sin);
@@ -218,16 +272,44 @@ fn round_at(
     let centre_off = (na + nb) * (-radius / (1.0 + cos));
     // each rail crosses its face's two edges before their far ends: there the far end is
     // further into the face than the rail
-    for (&e, u) in edges.iter().zip([ua, ua, ub, ub]) {
+    // For a bore, measure radially on the plane and axially on the wall.
+    for (i, (&e, u)) in edges.iter().zip([ua, ua, ub, ub]).enumerate() {
         let (start, end) = edge::start_end_vertices(b, e)?;
         let far = if start == Some(v) { end } else { start };
         let Some(far) = far else {
             return Ok(None);
         };
-        let depth = (vertex::point(b, far)? - at).dot(u);
+        let end = vertex::point(b, far)?;
+        let depth = match turn {
+            Some(origin) if i < 2 => off_line(end, origin, na) - (at - origin).length(),
+            _ => (end - at).dot(u),
+        };
         if !(depth.is_finite() && depth > width + b.tolerance()) {
             return Ok(None);
         }
+    }
+    // The rolling centre between a plane and a perpendicular bore follows a
+    // circle of radius R+r, one radius below the plane. Sweep a quadrant of
+    // the section through half a turn centred on the contact. The two end
+    // caps must stay clear of material, checked by the cut's face history.
+    if let Some(origin) = turn {
+        let radial = axis;
+        let corner = origin + radial * (at - origin).length();
+        let centre = corner + (radial - na) * radius;
+        return Ok(Some(TouchingRound {
+            vertex: v,
+            at,
+            faces: [fa, fb],
+            edges,
+            radius,
+            corner,
+            tangent_points: [corner + radial * radius, corner - na * radius],
+            centre,
+            axis: radial.cross(na),
+            reference: na,
+            sweep: std::f64::consts::FRAC_PI_2,
+            travel: Travel::Circular { origin },
+        }));
     }
     // the four edges' extent along the line, and a radius more either way
     let mut reach = 0.0_f64;
@@ -259,11 +341,11 @@ fn round_at(
         axis,
         reference: na,
         sweep: phi,
-        length: 2.0 * half,
+        travel: Travel::Straight { length: 2.0 * half },
     }))
 }
 
-/// The rounds between plane faces that touch at a vertex of the edges `picked`, blended at
+/// The rounds between faces that touch at a vertex of the edges `picked`, blended at
 /// `sizes` (one for all, or one per edge), `tangent` the angle (radians) within which an edge
 /// leaves a vertex along a line: one per such vertex (module docs). Empty where there is none.
 /// The body is read only (convexity is classified on a copy).
@@ -358,40 +440,140 @@ fn on_rail(b: &Brep, e: EdgeId, at: Point3, axis: Vec3, tol: f64) -> Result<bool
         && off_line(vertex::point(b, end)?, at, axis) <= tol)
 }
 
-/// On `b`, the body cut by `round`'s cylinder: the cylinder's face and its two end edges, the
-/// edges the chain runs on through. The face is the one between the two rails (the straight
+/// One end of a circular rail, measured from the centre of its circle.
+fn on_half_circle(
+    d: Vec3,
+    toward_contact: Vec3,
+    normal: Vec3,
+    radius: f64,
+    tol: f64,
+) -> Result<bool> {
+    if ![d.x, d.y, d.z].into_iter().all(f64::is_finite) {
+        return Err(crate::error::SolidError::invalid_input(
+            "blend::touching_faces::round_face",
+            "non-finite circular rail endpoint",
+        ));
+    }
+    Ok(d.dot(toward_contact) >= -tol
+        && d.dot(normal).abs() <= tol
+        && (d.length() - radius).abs() <= tol)
+}
+
+/// On `b`, the body cut by the sweep: its round face and its two end edges, the
+/// edges the chain runs on through. The face is the one between the two rails (the
 /// edges along the section's tangent points); `None` unless there is exactly one such face,
-/// with one rail on each side and two other edges, as the cut of a sliver that touches
-/// nothing but the two planes and the faces between them leaves it.
+/// with a rail on each side and two other edges, as the cut of a sliver that touches
+/// nothing but the two supports and the faces between them leaves it. A rail is one edge,
+/// or, for a bore's round, one per face where its support is split into faces on its own
+/// surface (a top split across the rail): each piece is shown to lie beside its support, and
+/// the round and its end edges are the same either way. A straight rail is known by its two
+/// ends alone, which a piece beside another face along the line passes too: it stays one edge.
+///
+/// For a bore, both ends of each piece must lie in the half turn centred on the
+/// contact, as swept by the operations layer. The same supports can meet again
+/// on the opposite side of the bore.
 ///
 /// # Errors
-/// Failures reading the B-rep.
-pub fn round_face(b: &Brep, round: &TouchingRound) -> Result<Option<(FaceId, [EdgeId; 2])>> {
+/// Failures reading the B-rep or a non-finite circular rail endpoint.
+pub fn round_face(
+    k: &Kernel,
+    b: &Brep,
+    round: &TouchingRound,
+) -> Result<Option<(FaceId, [EdgeId; 2])>> {
     let tol = b.tolerance().max(round.radius * 1e-9) * 10.0;
     let [ta, tb] = round.tangent_points;
+    let rail = |face, e, point: Point3, plane: bool| -> Result<bool> {
+        let Travel::Circular { origin } = round.travel else {
+            return on_rail(b, e, point, round.axis, tol);
+        };
+        // A circular trim on the torus can be a rational spline after the cut.
+        // Identify the neighbouring support as well as both ends. Two end
+        // points by themselves cannot distinguish a chord from an arc.
+        let centre = origin + round.reference * (point - origin).dot(round.reference);
+        let radius = (point - centre).length();
+        let (Some(start), Some(end)) = edge::start_end_vertices(b, e)? else {
+            return Ok(false);
+        };
+        // A second round can share the same plane and bore. Our half
+        // turn lies on the contact's side of the diameter through its caps.
+        let toward_contact = (round.at - origin).unitize()?;
+        for v in [start, end] {
+            let d = vertex::point(b, v)? - centre;
+            if !on_half_circle(d, toward_contact, round.reference, radius, tol)? {
+                return Ok(false);
+            }
+        }
+        let Some(other) = edge::faces(b, e, None)?.into_iter().find(|&f| f != face) else {
+            return Ok(false);
+        };
+        let support = if plane {
+            ContinuedWall::Plane {
+                origin,
+                outward: round.reference,
+            }
+        } else {
+            ContinuedWall::Cone {
+                origin,
+                axis: round.reference,
+                radius: (round.at - origin).length(),
+                tan_angle: 0.0,
+                material_inside: false,
+            }
+        };
+        if !ContinuedWall::of(k, b, other)?.is_some_and(|s| support.same_as(&s, tol)) {
+            return Ok(false);
+        }
+        Ok(true)
+    };
     let mut found = None;
     for &face in b.face_list() {
         let edges = face4::edges(b, face, None, false, None)?;
-        let (mut rail_a, mut rail_b, mut ends) = (0usize, 0usize, Vec::new());
+        let (mut rail_a, mut rail_b, mut ends) = (Vec::new(), Vec::new(), Vec::new());
         for &e in &edges {
-            if on_rail(b, e, ta, round.axis, tol)? {
-                rail_a += 1;
-            } else if on_rail(b, e, tb, round.axis, tol)? {
-                rail_b += 1;
+            if rail(face, e, ta, true)? {
+                rail_a.push(e);
+            } else if rail(face, e, tb, false)? {
+                rail_b.push(e);
             } else {
                 ends.push(e);
             }
         }
-        if rail_a == 0 || rail_b == 0 {
+        if rail_a.is_empty() || rail_b.is_empty() {
             continue;
         }
-        let ([first, second], 1, 1) = (ends.as_slice(), rail_a, rail_b) else {
+        // only a bore's rail pieces are shown to lie beside their support
+        let split = rail_a.len() > 1 || rail_b.len() > 1;
+        if split && matches!(round.travel, Travel::Straight { .. }) {
+            return Ok(None);
+        }
+        // a support split into faces on its own surface splits its rail into one edge per
+        // face the rail crosses; anything else the cut met leaves the face a third other edge.
+        // The two rails share no vertex, so between two other edges each runs end to end.
+        let [first, second] = ends[..] else {
             return Ok(None);
         };
         if found.is_some() || first == second {
             return Ok(None);
         }
-        found = Some((face, [*first, *second]));
+        found = Some((face, [first, second]));
     }
     Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn circular_rail_end_requires_finite_coordinates() {
+        let tol = 1. / 1024.;
+        let on = |d| on_half_circle(d, Vec3::Y, Vec3::Z, 1., tol);
+        assert!(on(Vec3::Y * (1. + tol)).unwrap());
+        assert!(!on(-Vec3::Y).unwrap());
+        for x in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(matches!(
+                on(Vec3::new(x, 1., 0.)),
+                Err(crate::error::SolidError::InvalidInput { .. })
+            ));
+        }
+    }
 }

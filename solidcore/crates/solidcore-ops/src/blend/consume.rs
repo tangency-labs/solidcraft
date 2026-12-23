@@ -26,7 +26,10 @@ use solidcore::blend::consume::{plan, Consume};
 use solidcore::blend::past_opening::edges_through;
 use solidcore::topology::edge;
 
-use super::{blend_impl_in, Blend, BlendOptions, Blended, Corners, InTurn, SplitEnds};
+use super::{
+    blend_impl_in, copy_for_picks, Blend, BlendOptions, Blended, Content, Corners, InTurn,
+    SplitEnds,
+};
 use crate::history::FaceOrigin;
 use crate::session::with_body;
 use crate::{Body, BooleanOp, Error, Result};
@@ -40,8 +43,10 @@ use crate::{Body, BooleanOp, Error, Result};
 /// # Errors
 /// The blend's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
 /// where `body` changed while this was built.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn blend_consuming_faces(
     body: &Body,
+    selected: &Content,
     order: Option<&crate::Order>,
     kind: Blend,
     edges: &[usize],
@@ -55,13 +60,7 @@ pub(super) fn blend_consuming_faces(
     if each.iter().any(|&r| r != size) || !matches!(kind, Blend::Round | Blend::Chamfer) {
         return Ok(None);
     }
-    let (snapshot, copied_order, seen) = if let Some(o) = order {
-        let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
-        (copy, Some(mapped), seen)
-    } else {
-        let (copy, seen) = body.copy_counted()?;
-        (copy, None, seen)
-    };
+    let (snapshot, copied_order, seen) = copy_for_picks(body, selected, order)?;
     let (_, record_order) = snapshot.to_record()?;
     let planned = with_body("blend_consuming_faces", &snapshot, |k, b| {
         let edge_order = copied_order
@@ -154,6 +153,7 @@ pub(super) fn blend_consuming_faces(
     let sizes = vec![size; at.len()];
     let made = match blend_impl_in(
         &healed,
+        &mut healed.content(),
         Some(&healed_order),
         kind,
         &at,
@@ -180,8 +180,6 @@ pub(super) fn blend_consuming_faces(
     if outside.abs() > within || outside.is_nan() {
         return Ok(None);
     }
-    if !body.take_from_unchanged(&healed, seen) {
-        return Err(Error::ChangedMeanwhile);
-    }
+    body.take_from_unchanged(&healed, seen)?;
     Ok(Some(made))
 }

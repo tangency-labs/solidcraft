@@ -100,7 +100,8 @@ pub struct Failure<'a> {
     pub code: FailureCode,
     /// Its input bodies by the names the call gives them, each as a binary `.smb` (or why it
     /// could not be written), as they are after the call: a refused or failed edit has put its
-    /// body back as it came in ([`with_body`]).
+    /// body back as it came in ([`with_body`]). For [`Error::ChangedMeanwhile`],
+    /// each entry gives the reason the input could not be written.
     pub inputs: Vec<(&'static str, std::result::Result<Vec<u8>, String>)>,
 }
 
@@ -313,6 +314,7 @@ fn unnamed_fixes() -> UpstreamFixes {
 
 /// Installs the failure callback (`None` removes it). It runs with no lock held; a call to ops
 /// from it is refused with [`Error::Reentered`], and a panic in it is caught and dropped.
+/// Taking a code or detail inside the callback leaves it available to the caller.
 pub fn set_failure_hook(hook: Option<Hook>) {
     *HOOK.lock().unwrap_or_else(PoisonError::into_inner) = hook;
 }
@@ -1153,7 +1155,7 @@ fn run_work(
     // the callback as the call starts: the one a failure of this call reports to
     let hook = HOOK.lock().unwrap_or_else(PoisonError::into_inner).clone();
     // the operands as they come in, for a call that consumes them, when someone will read them
-    let snapshot = (before && hook.is_some()).then(|| written(&k, inputs));
+    let snapshot = (before && hook.is_some()).then(|| written(&k, inputs, None));
     STOPPED.with(|d| d.set(None));
     // a kernel error an earlier call typed is not this call's, nor its words
     NOTED.with(|n| n.set(None));
@@ -1263,6 +1265,7 @@ fn run_work(
             DETAIL.with(|d| d.replace(Some(words)));
         }
     }
+    let stale = matches!(failed, Some(Error::ChangedMeanwhile));
     let why = failed.map(|e| {
         // the kernel's error the call failed with, or the one its refusal is as ops typed it
         let code = kernel_code.unwrap_or_else(|| match noted {
@@ -1281,28 +1284,74 @@ fn run_work(
         let hook = hook?;
         // The kernel the call ran on, or the one that replaced it after a panic; still inside
         // the call, so nothing reenters, and the writer's own panic is caught.
+        // The rejected selection no longer names these bodies. Keep the
+        // failure code and input names without writing a newer revision.
         let inputs = match snapshot {
-            Some(taken) => taken,
-            None => written(&k, inputs),
+            Some(taken) if !stale => taken,
+            _ => written(&k, inputs, stale.then_some(why.as_str())),
         };
         Some((hook, why, code, inputs))
     });
     drop(depth);
     give_back(k);
     if let Some((hook, why, code, inputs)) = report {
-        IN_HOOK.with(|h| h.set(true));
-        // A panicking callback loses nothing of the call's result.
-        let _ = catch_unwind(AssertUnwindSafe(|| {
-            hook(&Failure {
+        notify_failure(
+            &hook,
+            &Failure {
                 call,
                 why: &why,
                 code,
                 inputs,
-            });
-        }));
-        IN_HOOK.with(|h| h.set(false));
+            },
+        );
     }
     r
+}
+
+fn notify_failure(hook: &Hook, report: &Failure<'_>) {
+    let kept = failed_so_far();
+    IN_HOOK.with(|h| h.set(true));
+    // A panicking callback loses nothing of the call's result.
+    let _ = catch_unwind(AssertUnwindSafe(|| hook(report)));
+    IN_HOOK.with(|h| h.set(false));
+    failure_back(kept);
+}
+
+/// A public edit may use several kernel calls. A final check after a
+/// private probe can reject the edit outside `run_with`. Report that
+/// rejection once under the public call's name, without reading the
+/// next editor's body. A cancellation discards intermediate refusals.
+/// Set aside earlier failures so a repeated rejection gets its callback.
+pub(crate) fn edit_with_probes<T>(
+    call: &'static str,
+    edit: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let prior = (take_failure_code(), take_failure_detail());
+    let result = edit();
+    if matches!(result, Err(Error::ChangedMeanwhile)) {
+        let code = Error::ChangedMeanwhile.failure_code(call);
+        let reported = CODE.with(|c| c.replace(Some(code)) == Some(code));
+        let _ = take_failure_detail();
+        if !reported && !in_call() && !IN_HOOK.with(Cell::get) {
+            // Use the hook installed at the start of this final report.
+            let hook = HOOK.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            if let Some(hook) = hook {
+                let why = Error::ChangedMeanwhile.to_string();
+                notify_failure(
+                    &hook,
+                    &Failure {
+                        call,
+                        code,
+                        why: &why,
+                        inputs: vec![("brep", Err(why.clone()))],
+                    },
+                );
+            }
+        }
+    } else if matches!(result, Err(Error::Cancelled)) || CODE.with(|c| c.get().is_none()) {
+        failure_back(prior);
+    }
+    result
 }
 
 /// The failed call's inputs as `.smb` bytes, each from a consistent body: one a panic left
@@ -1311,13 +1360,14 @@ fn run_work(
 fn written(
     k: &Kernel,
     inputs: Inputs<'_>,
+    stale: Option<&str>,
 ) -> Vec<(&'static str, std::result::Result<Vec<u8>, String>)> {
     inputs
         .iter()
         .map(|&(what, body)| {
-            let bytes = match body.try_read() {
-                Err(why) => Err(why.to_owned()),
-                Ok(b) => {
+            let bytes = match (body.try_read(), stale) {
+                (Err(why), _) | (Ok(_), Some(why)) => Err(why.to_owned()),
+                (Ok(b), None) => {
                     match catch_unwind(AssertUnwindSafe(|| crate::file::bytes(k, &b, false))) {
                         Ok(r) => r.map_err(|e| status(e).to_string()),
                         Err(p) => Err(format!("writing it panicked: {}", message(p.as_ref()))),
@@ -1368,43 +1418,145 @@ pub fn with_body<T: Answer>(
     body: &Body,
     f: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<T>,
 ) -> Result<T> {
+    with_body_content(call, body, None, f).map(|(r, _)| r)
+}
+
+/// Ask the answer once while the edit can still be rolled back. The
+/// session reports that same decision after releasing the body, without
+/// invoking the caller's `Answer::refusal` again after commit.
+struct EditAnswer<T> {
+    value: T,
+    refusal: Option<Error>,
+}
+
+impl<T: Answer> EditAnswer<T> {
+    fn new(value: T) -> Self {
+        let refusal = value.refusal();
+        Self { value, refusal }
+    }
+}
+
+impl<T> Answer for EditAnswer<T> {
+    fn refusal(&self) -> Option<Error> {
+        self.refusal.clone()
+    }
+}
+
+/// Keep the call's refusal visible to the session alongside the content
+/// it left. The body can become unfinished while we wait for its lock.
+struct Guarded<T, C = crate::body::Content>(Result<(T, C)>);
+
+impl<T: Answer, C> Answer for Guarded<T, C> {
+    fn refusal(&self) -> Option<Error> {
+        match &self.0 {
+            Ok((answer, _)) => answer.refusal(),
+            Err(error) => Some(error.clone()),
+        }
+    }
+}
+
+impl<T> Guarded<T> {
+    fn refused(
+        call: &'static str,
+        body: &Body,
+        held: &crate::body::BodyGuard<'_>,
+        selection: Option<(&crate::body::Content, T)>,
+    ) -> Option<Self> {
+        match selection {
+            Some((wanted, refusal)) if body.is_poisoned() || held.content() != *wanted => {
+                Some(Self(Ok((refusal, held.content()))))
+            }
+            None if body.is_poisoned() => Some(Self(Err(unfinished(call)))),
+            _ => None,
+        }
+    }
+}
+
+/// Ordinary calls have no selection to check. A previous editor can
+/// still unwind while this call waits, so refuse under the same lock
+/// that lends the B-rep. Preserve the early exit for a known failure.
+fn run_locked<T: Answer>(
+    call: &'static str,
+    body: &Body,
+    f: impl FnOnce(&mut Kernel, crate::body::BodyGuard<'_>) -> solidcore::Result<T>,
+) -> Result<T> {
     if body.is_poisoned() {
         return Err(unfinished(call));
     }
-    let mut stale = false;
-    let r = run_on(call, &[("brep", body)], |k| {
+    run_on(call, &[("brep", body)], |k| {
+        #[cfg(test)]
+        tests::poison_if_requested(body);
+        let b = body.lock();
+        if body.is_poisoned() {
+            return Ok(Guarded(Err(unfinished(call))));
+        }
+        // An offset retry is scoped to the body its first attempt saw.
+        // Refuse before a callback (including a proof edit) can read it.
+        if crate::body::changed_since_expected(body, b.edits()) {
+            return Ok(Guarded(Err(Error::ChangedMeanwhile)));
+        }
+        f(k, b).map(|value| Guarded(Ok((value, ()))))
+    })?
+    .0
+    .map(|(value, ())| value)
+}
+
+/// On a stale selection, return the caller's refusal under the lock before
+/// lending the B-rep for mutation. Otherwise return the content left by the edit.
+///
+/// # Errors
+/// As [`with_body`].
+pub(crate) fn with_body_content<T: Answer>(
+    call: &'static str,
+    body: &Body,
+    selection: Option<(&crate::body::Content, T)>,
+    f: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<T>,
+) -> Result<(T, crate::body::Content)> {
+    if selection.is_none() && body.is_poisoned() {
+        return Err(unfinished(call));
+    }
+    run_on(call, &[("brep", body)], |k| {
         let mut b = body.lock();
-        // (not upstream) a retry that must find the body as its failed attempt left it
-        // ([`crate::body::expecting_unchanged`]) keeps nothing on a body changed since
+        if let Some(answer) = Guarded::refused(call, body, &b, selection) {
+            drop(b);
+            return Ok(Guarded(
+                answer.0.map(|(v, left)| (EditAnswer::new(v), left)),
+            ));
+        }
         let edits = b.edits();
-        stale = crate::body::changed_since_expected(body, edits);
+        if crate::body::changed_since_expected(body, edits) {
+            return Ok(Guarded(Err(Error::ChangedMeanwhile)));
+        }
+        let found = b.content();
         // the kernel puts the body back on a refusal or a panic; the panic is caught again
         // here only to release the body before it goes on
         let log_before = k.blend_face_log.clone();
         let mut committed = false;
         let r = catch_unwind(AssertUnwindSafe(|| {
-            b.with_rollback(
-                |br| f(k, br),
-                |result| {
-                    committed = kept(result) && !stale;
-                    committed
-                },
-            )
+            b.editing(|brep| {
+                brep.with_rollback(
+                    |br| f(k, br).map(EditAnswer::new),
+                    |result| {
+                        committed = kept(result);
+                        committed
+                    },
+                )
+            })
         }));
         if !committed || r.is_err() {
             k.blend_face_log = log_before;
-            // put back as it was: as it was counted
-            b.reset_edits(edits);
+            // put back as it was: as it was counted, and the content it was
+            b.reset_edits(edits, &found);
         } else {
             crate::body::expected_change_kept(body);
         }
+        let left = b.content();
         drop(b);
         r.unwrap_or_else(|p| resume_unwind(p))
-    });
-    if stale {
-        return Err(Error::ChangedMeanwhile);
-    }
-    r
+            .map(|value| Guarded(Ok((value, left))))
+    })?
+    .0
+    .map(|(answer, left)| (answer.value, left))
 }
 
 /// [`with_body`] for an edit that proves its input and its result (a [`crate::Contract::Proved`]
@@ -1413,9 +1565,13 @@ pub fn with_body<T: Answer>(
 /// instead of proving the input again), and a slot for the proof of the B-rep it leaves (its
 /// result contract's, [`crate::body::finish_proved`]; or the one it was given, for an edit that
 /// leaves the B-rep as it was), which the body keeps when the edit is kept, so the next
-/// operation on it is not made to prove it again. Everything else is
-/// [`with_body`]'s: the snapshot put back on a refusal, a failure, a cancellation or a panic
-/// (and then no proof is kept), a failure reported as any call's is.
+/// operation on it is not made to prove it again. A kept edit counts as a change of the body
+/// only where it left the B-rep written to ([`crate::body::BodyGuard::for_proof`]): a record
+/// export that made no trim is none, so a result built on a copy counted before it is still
+/// installed, and what a retry expects of the body stays expected
+/// ([`crate::body::expecting_unchanged`]). Everything else is [`with_body`]'s: the snapshot put
+/// back on a refusal, a failure, a cancellation or a panic (and then no proof is kept, and the
+/// count is as it was), a failure reported as any call's is.
 ///
 /// # Errors
 /// As [`with_body`].
@@ -1429,45 +1585,41 @@ pub(crate) fn with_body_proof<T: Answer>(
         &mut crate::body::Proof,
     ) -> solidcore::Result<T>,
 ) -> Result<T> {
-    if body.is_poisoned() {
-        return Err(unfinished(call));
-    }
-    let mut stale = false;
-    let r = run_on(call, &[("brep", body)], |k| {
-        let mut b = body.lock();
-        // (not upstream) as [`with_body`]: a retry keeps nothing on a body changed since its attempt
+    run_locked(call, body, |k, mut b| {
         let edits = b.edits();
-        stale = crate::body::changed_since_expected(body, edits);
-        let (brep, proof) = b.take_proof();
+        let found = b.content();
         let mut made = crate::body::Proof::default();
         let log_before = k.blend_face_log.clone();
         // (#27064) a ring offset counts itself; an edit not kept made no ring
         let rings_before = k.work_counters.cylinder_rings();
         let mut committed = false;
-        let r = catch_unwind(AssertUnwindSafe(|| {
-            brep.with_rollback(
-                |br| f(k, br, proof, &mut made),
-                |result| {
-                    committed = kept(result) && !stale;
-                    committed
-                },
-            )
-        }));
+        // counted only where the edit wrote: a kept export that made no trim is no change
+        let r = b.for_proof(|brep, proof| {
+            catch_unwind(AssertUnwindSafe(|| {
+                brep.with_rollback(
+                    |br| f(k, br, proof, &mut made).map(EditAnswer::new),
+                    |result| {
+                        committed = kept(result);
+                        committed
+                    },
+                )
+            }))
+        });
         if !committed || r.is_err() {
             k.blend_face_log = log_before;
             k.work_counters.set_cylinder_rings(rings_before);
-            b.reset_edits(edits);
+            b.reset_edits(edits, &found);
         } else {
             b.keep_proof(made);
-            crate::body::expected_change_kept(body);
+            // a kept edit that wrote nothing kept no change: a retry's expectation stands
+            if b.edits() != edits {
+                crate::body::expected_change_kept(body);
+            }
         }
         drop(b);
         r.unwrap_or_else(|p| resume_unwind(p))
-    });
-    if stale {
-        return Err(Error::ChangedMeanwhile);
-    }
-    r
+    })
+    .map(|answer| answer.value)
 }
 
 /// [`with_body`] for a ray fire (#24499): `f` gets, beside the B-rep, the slot of the search
@@ -1475,9 +1627,15 @@ pub(crate) fn with_body_proof<T: Answer>(
 /// in place where [`with_body`]'s mutable access drops it. The B-rep is lent copy on write
 /// ([`Brep::with_rollback_on_write`]): the snapshot is taken at the solve's first lazy edit,
 /// not before every ray, and put back on a refusal, a failure, a cancellation or a panic, so
-/// the body is then exactly the one that came in, as [`with_body`] leaves it; a ray that
-/// edits nothing copies nothing. Everything else is [`with_body`]'s: the proof and the
-/// template dropped, a failure reported as any call's is.
+/// the body is then exactly the one that came in, as [`with_body`] leaves it. The call counts
+/// as a change of the body only where the solve wrote, also where that write was put back
+/// (the snapshot put back moves the stamps, [`crate::body::BodyGuard::for_rays`]), though a
+/// write put back leaves the content it found ([`crate::body::Body::content`]): a ray that
+/// edits nothing copies nothing and is no change, so an operation installing a result built on
+/// a copy taken before it still installs it. The panic is caught inside the guard's closure,
+/// after the rollback, and goes on once the body is released: a ray that panicked before its
+/// first edit is no change either, and the body is not left poisoned. Everything else is
+/// [`with_body`]'s: the proof and the template dropped, a failure reported as any call's is.
 ///
 /// # Errors
 /// As [`with_body`].
@@ -1490,37 +1648,38 @@ pub(crate) fn with_body_rays<T: Answer>(
         &mut Option<crate::body::RayCache>,
     ) -> solidcore::Result<T>,
 ) -> Result<T> {
-    if body.is_poisoned() {
-        return Err(unfinished(call));
-    }
-    run_on(call, &[("brep", body)], |k| {
-        let mut b = body.lock();
-        let (brep, rays) = b.for_rays();
+    run_locked(call, body, |k, mut b| {
+        let found = b.content();
         let log_before = k.blend_face_log.clone();
         let mut committed = false;
-        let r = catch_unwind(AssertUnwindSafe(|| {
-            brep.with_rollback_on_write(
-                |br| f(k, br, rays),
-                |result| {
-                    committed = kept(result);
-                    committed
-                },
-            )
-        }));
+        let r = b.for_rays(|brep, rays| {
+            catch_unwind(AssertUnwindSafe(|| {
+                brep.with_rollback_on_write(
+                    |br| f(k, br, rays).map(EditAnswer::new),
+                    |result| {
+                        committed = kept(result);
+                        committed
+                    },
+                )
+            }))
+        });
         if !committed || r.is_err() {
             k.blend_face_log = log_before;
+            // put back: the content it was (the count keeps a write put back)
+            b.put_back_as(&found);
         }
         drop(b);
         r.unwrap_or_else(|p| resume_unwind(p))
     })
+    .map(|answer| answer.value)
 }
 
 /// Whether [`with_body`] keeps the edit that answered `r`: an answer that is no refusal, of a
 /// call not cancelled part way and not out of fuel (such a call returns no result
 /// ([`run_with`]): its edit goes too).
-fn kept<T: Answer>(r: &solidcore::Result<T>) -> bool {
+fn kept<T>(r: &solidcore::Result<EditAnswer<T>>) -> bool {
     let finished = finished();
-    r.as_ref().is_ok_and(|v| v.refusal().is_none()) && finished
+    r.as_ref().is_ok_and(|v| v.refusal.is_none()) && finished
 }
 
 /// Whether the running call is neither cancelled nor out of fuel, noted for its end ([`run_work`]).
@@ -1537,8 +1696,9 @@ fn finished() -> bool {
 /// through the body's shared door, which leaves the body and its proof as they are; where it
 /// answers `None` (it found, before doing any work, that the body lacks what the read needs),
 /// `edit` as [`with_body`] runs it, under the same lock: the body's snapshot taken first and
-/// put back on a refusal, a failure or a panic. A panic leaves the body as it was and usable,
-/// released before the panic goes on.
+/// put back on a refusal, a failure or a panic, with the content it found
+/// ([`crate::body::Body::content`]). A panic leaves the body as it was and usable, released
+/// before the panic goes on.
 ///
 /// # Errors
 /// As [`with_body`].
@@ -1548,18 +1708,29 @@ pub(crate) fn read_else_edit<T: Answer>(
     read: impl FnOnce(&mut Kernel, &Brep) -> solidcore::Result<Option<T>>,
     edit: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<T>,
 ) -> Result<T> {
-    if body.is_poisoned() {
-        return Err(unfinished(call));
-    }
-    run_on(call, &[("brep", body)], |k| {
-        let mut b = body.lock();
+    run_locked(call, body, |k, mut b| {
+        let found = b.content();
+        let mut refused = false;
         let r = catch_unwind(AssertUnwindSafe(|| match read(k, &b)? {
-            Some(v) => Ok(v),
-            None => b.with_rollback(|br| edit(k, br), kept),
+            Some(v) => Ok(EditAnswer::new(v)),
+            None => b.editing(|brep| {
+                brep.with_rollback(
+                    |br| edit(k, br).map(EditAnswer::new),
+                    |result| {
+                        refused = !kept(result);
+                        !refused
+                    },
+                )
+            }),
         }));
+        if refused || r.is_err() {
+            // put back: the content it was
+            b.put_back_as(&found);
+        }
         drop(b);
         r.unwrap_or_else(|p| resume_unwind(p))
     })
+    .map(|answer| answer.value)
 }
 
 /// Runs `f`, which only reads `body`, on the kernel. The body is read under its guard, released
@@ -1572,28 +1743,59 @@ pub(crate) fn read_body<T: Answer>(
     body: &Body,
     f: impl FnOnce(&mut Kernel, &Brep) -> solidcore::Result<T>,
 ) -> Result<T> {
-    read_held(call, body, |k, held| f(k, held))
+    read_held(call, body, None, |k, held| f(k, held))
 }
 
 /// [`read_body`] for a call that also reads what the body holds beside its B-rep (its proof,
 /// its template), under the one lock: `f` is given the body's guard.
 ///
+/// Like [`with_body_content`], refuse a stale selection under the same lock as
+/// the read. A panic since selection also invalidates the picks.
+///
 /// # Errors
-/// As [`read_body`].
+/// As [`read_body`]. A selected body left unfinished gives [`Error::ChangedMeanwhile`].
 pub(crate) fn read_held<T: Answer>(
     call: &'static str,
     body: &Body,
+    selection: Option<(&crate::body::Content, T)>,
     f: impl FnOnce(&mut Kernel, &crate::body::BodyGuard<'_>) -> solidcore::Result<T>,
 ) -> Result<T> {
-    if body.is_poisoned() {
+    if selection.is_none() && body.is_poisoned() {
         return Err(unfinished(call));
     }
-    run_on(call, &[("brep", body)], |k| read_locked(body, |b| f(k, b)))
+    let answer = run_on(call, &[("brep", body)], |k| {
+        read_locked(body, |b| {
+            if let Some(answer) = Guarded::refused(call, body, b, selection) {
+                return Ok(answer);
+            }
+            f(k, b).map(|value| Guarded(Ok((value, b.content()))))
+        })
+    })?;
+    answer.0.map(|(value, _)| value)
+}
+
+/// Take a new selection only on a finished body. Check under the same lock as
+/// the read in case the preceding edit unwound while the caller was waiting.
+/// Once selected, the body changing or being left unfinished invalidates the pick.
+pub(crate) fn read_for_selection<T>(
+    call: &'static str,
+    body: &Body,
+    read: impl FnOnce(&crate::body::BodyGuard<'_>) -> T,
+) -> Result<T> {
+    read_locked(body, |held| {
+        if body.is_poisoned() {
+            return Err(unfinished(call));
+        }
+        Ok(read(held))
+    })
 }
 
 /// Reads a body within a running kernel call. Release the unchanged body before sending
 /// a panic on to the session, so a failed read does not poison the input.
-pub(crate) fn read_locked<T>(body: &Body, f: impl FnOnce(&crate::body::BodyGuard<'_>) -> T) -> T {
+pub(crate) fn read_locked<'body, T>(
+    body: &'body Body,
+    f: impl FnOnce(&crate::body::BodyGuard<'body>) -> T,
+) -> T {
     let b = body.lock();
     let r = catch_unwind(AssertUnwindSafe(|| f(&b)));
     drop(b);
@@ -1610,11 +1812,7 @@ pub fn measure_body<T: Answer>(
     body: &Body,
     f: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<T>,
 ) -> Result<T> {
-    if body.is_poisoned() {
-        return Err(unfinished(call));
-    }
-    run_on(call, &[("brep", body)], |k| {
-        let b = body.lock();
+    run_locked(call, body, |k, b| {
         let copy = catch_unwind(AssertUnwindSafe(|| brep_copy(k, &b)));
         drop(b);
         let mut copy = copy.unwrap_or_else(|p| resume_unwind(p))?;
@@ -1635,11 +1833,7 @@ pub(crate) fn measure_body_taken<T: Answer>(
     body: Body,
     f: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<T>,
 ) -> Result<T> {
-    if body.is_poisoned() {
-        return Err(unfinished(call));
-    }
-    let r = run_on(call, &[("brep", &body)], |k| {
-        let mut b = body.lock();
+    let r = run_locked(call, &body, |k, mut b| {
         let r = catch_unwind(AssertUnwindSafe(|| f(k, &mut b)));
         drop(b);
         r.unwrap_or_else(|p| resume_unwind(p))
@@ -1659,11 +1853,7 @@ pub(crate) fn measure_body_mapped<T: Answer>(
     body: &Body,
     f: impl FnOnce(&mut Kernel, &mut Brep, &CopyBrepMap<EntityRef>) -> solidcore::Result<T>,
 ) -> Result<T> {
-    if body.is_poisoned() {
-        return Err(unfinished(call));
-    }
-    run_on(call, &[("brep", body)], |k| {
-        let b = body.lock();
+    run_locked(call, body, |k, b| {
         let copy = catch_unwind(AssertUnwindSafe(|| brep_copy_mapped(k, &b)));
         drop(b);
         let (mut copy, map) = copy.unwrap_or_else(|p| resume_unwind(p))?;

@@ -64,8 +64,10 @@ impl AttributeHandlers for TakenWholeMade {}
 /// # Errors
 /// A blend's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
 /// where `body` changed while this was built.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn at_limit_apart(
     body: &Body,
+    selected: &super::Content,
     order: Option<&crate::Order>,
     kind: Blend,
     edges: &[usize],
@@ -81,13 +83,7 @@ pub(super) fn at_limit_apart(
     {
         return Ok(None);
     }
-    let (snapshot, copied_order, seen) = if let Some(o) = order {
-        let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
-        (copy, Some(mapped), seen)
-    } else {
-        let (copy, seen) = body.copy_counted()?;
-        (copy, None, seen)
-    };
+    let (snapshot, copied_order, seen) = super::copy_for_picks(body, selected, order)?;
     let planned = with_body("taken_whole_at_limit", &snapshot, |k, b| {
         let edge_order = copied_order
             .as_ref()
@@ -152,6 +148,7 @@ pub(super) fn at_limit_apart(
         let alone_made = crate::attempts::run("ops.blend.taken_whole_alone", || {
             blend_impl_in(
                 &alone,
+                &mut alone.content(),
                 mapped.as_ref(),
                 kind,
                 &[i],
@@ -224,8 +221,6 @@ pub(super) fn at_limit_apart(
     let Some(made) = made else {
         return Ok(None);
     };
-    if !body.take_from_unchanged(&out, seen) {
-        return Err(Error::ChangedMeanwhile);
-    }
+    body.take_from_unchanged(&out, seen)?;
     Ok(Some(made))
 }

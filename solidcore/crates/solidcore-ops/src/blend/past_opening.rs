@@ -171,6 +171,7 @@ fn within(column: &Body, s: Support) -> Result<Option<Body>> {
 /// where `body` changed while this was built.
 pub(super) fn round_past_opening(
     body: &Body,
+    selected: &super::Content,
     order: Option<&crate::Order>,
     edges: &[usize],
     each: &[f64],
@@ -183,13 +184,7 @@ pub(super) fn round_past_opening(
     if each.iter().any(|&r| r != radius) {
         return Ok(None);
     }
-    let (snapshot, copied_order, seen) = if let Some(o) = order {
-        let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
-        (copy, Some(mapped), seen)
-    } else {
-        let (copy, seen) = body.copy_counted()?;
-        (copy, None, seen)
-    };
+    let (snapshot, copied_order, seen) = super::copy_for_picks(body, selected, order)?;
     let planned = with_body("round_past_opening", &snapshot, |k, b| {
         let edge_order = copied_order
             .as_ref()
@@ -345,6 +340,7 @@ pub(super) fn round_past_opening(
     };
     let rounded = match blend_impl_in(
         &filled,
+        &mut filled.content(),
         None,
         Blend::Round,
         &at,
@@ -425,9 +421,7 @@ pub(super) fn round_past_opening(
     let Some(made) = made else {
         return Ok(None);
     };
-    if !body.take_from_unchanged(&out, seen) {
-        return Err(Error::ChangedMeanwhile);
-    }
+    body.take_from_unchanged(&out, seen)?;
     Ok(Some(made))
 }
 

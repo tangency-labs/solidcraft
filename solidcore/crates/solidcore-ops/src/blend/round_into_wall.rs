@@ -98,8 +98,10 @@ fn swept(profile: &[Curve], up: Vec3, distance: f64) -> Result<Body> {
 /// # Errors
 /// The blend's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
 /// where `body` changed while this was built.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn blend_into_walls(
     body: &Body,
+    selected: &super::Content,
     order: Option<&crate::Order>,
     kind: Blend,
     edges: &[usize],
@@ -115,13 +117,7 @@ pub(super) fn blend_into_walls(
     if each.iter().any(|&r| r != size) || !matches!(kind, Blend::Round | Blend::Chamfer) {
         return Ok(None);
     }
-    let (snapshot, copied_order, seen) = if let Some(o) = order {
-        let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
-        (copy, Some(mapped), seen)
-    } else {
-        let (copy, seen) = body.copy_counted()?;
-        (copy, None, seen)
-    };
+    let (snapshot, copied_order, seen) = super::copy_for_picks(body, selected, order)?;
     let planned = with_body("blend_into_walls", &snapshot, |k, b| {
         let edge_order = copied_order
             .as_ref()
@@ -225,9 +221,7 @@ pub(super) fn blend_into_walls(
     let Some((out, made)) = built else {
         return Ok(None);
     };
-    if !body.take_from_unchanged(&out, seen) {
-        return Err(Error::ChangedMeanwhile);
-    }
+    body.take_from_unchanged(&out, seen)?;
     Ok(Some(made))
 }
 
@@ -245,11 +239,12 @@ pub(super) fn blend_into_walls(
 /// The kernel's errors reading the edges and planning the walls.
 pub(super) fn separate_square_runs(
     body: &Body,
+    selected: &mut super::Content,
     order: Option<&crate::Order>,
     edges: &[usize],
     size: f64,
 ) -> Result<Option<Vec<usize>>> {
-    with_body("separate_square_runs", body, |k, b| {
+    super::read_selection("separate_square_runs", body, selected, |k, b| {
         let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
         let mut picked = Vec::with_capacity(edges.len());
         for &i in edges {
@@ -487,6 +482,7 @@ fn build(
     };
     let blended = match blend_impl_in(
         &without,
+        &mut without.content(),
         None,
         kind,
         &at,

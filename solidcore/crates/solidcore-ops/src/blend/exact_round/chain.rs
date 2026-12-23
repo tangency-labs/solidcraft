@@ -710,13 +710,14 @@ fn may_be_chain(body: &crate::Body, order: Option<&crate::Order>, edges: &[usize
 /// `Ok(None)`: the general way decides.
 pub(crate) fn try_chain(
     body: &crate::Body,
+    selected: &super::super::Content,
     order: Option<&crate::Order>,
     edges: &[usize],
     radius: f64,
     contract: crate::body::Contract,
     judge: Option<crate::body::FinishJudge>,
 ) -> crate::Result<Option<Vec<usize>>> {
-    match built_chain(body, order, edges, radius, contract, judge) {
+    match built_chain(body, selected, order, edges, radius, contract, judge) {
         Err(
             e @ (crate::Error::Cancelled
             | crate::Error::OutOfFuel { .. }
@@ -730,6 +731,7 @@ pub(crate) fn try_chain(
 /// [`try_chain`], its errors as they come.
 fn built_chain(
     body: &crate::Body,
+    selected: &super::super::Content,
     order: Option<&crate::Order>,
     edges: &[usize],
     radius: f64,
@@ -744,13 +746,7 @@ fn built_chain(
     // one copy, and how often the body had been opened to change when it was taken: the
     // rounds are built on it (making its record gives its faces their trims, which the body's
     // next check would meet as new), the picks mapped onto its own edges
-    let (copy, copied_order, seen) = if let Some(o) = order {
-        let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
-        (copy, Some(mapped), seen)
-    } else {
-        let (copy, seen) = body.copy_counted()?;
-        (copy, None, seen)
-    };
+    let (copy, copied_order, seen) = super::super::copy_for_picks(body, selected, order)?;
     let built = with_body("blend_exact_chain", &copy, |k, b| {
         let ids = copied_order
             .as_ref()
@@ -767,11 +763,15 @@ fn built_chain(
     let out = crate::Body::new(made);
     // the input held to its validity as every blend holds it, the result to that: checked on a
     // copy of the body as it came in
-    let Ok(expect) = with_body("blend_exact_chain", &body.copy()?, |k, b| {
-        Ok(Ok::<_, crate::Error>(
-            super::super::blend_expect(k, b, contract)?.judged_by(judge),
-        ))
-    })?
+    let Ok(expect) = with_body(
+        "blend_exact_chain",
+        &body.copy_selected(selected)?,
+        |k, b| {
+            Ok(Ok::<_, crate::Error>(
+                super::super::blend_expect(k, b, contract)?.judged_by(judge),
+            ))
+        },
+    )?
     else {
         return Ok(None);
     };
@@ -790,9 +790,7 @@ fn built_chain(
     let Ok(Some(native)) = taken else {
         return Ok(None);
     };
-    if !body.take_from_unchanged(&out, seen) {
-        return Err(crate::Error::ChangedMeanwhile);
-    }
+    body.take_from_unchanged(&out, seen)?;
     Ok(Some(native))
 }
 
@@ -861,6 +859,7 @@ mod tests {
         assert_eq!(rim.len(), 8);
         let tried = super::try_chain(
             &body,
+            &body.content(),
             Some(&order),
             &rim,
             2.0,

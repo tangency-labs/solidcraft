@@ -46,6 +46,7 @@ use crate::{BooleanOp, Error, FitKind, Result, RoomReason};
 /// changed `body` while the cut was built.
 pub(super) fn chamfer_by_cone(
     body: &Body,
+    selected: &super::Content,
     order: Option<&crate::Order>,
     edges: &[usize],
     each: &[f64],
@@ -59,33 +60,32 @@ pub(super) fn chamfer_by_cone(
     }
     // the picks on the rim: a tangent chain from it runs on along the thread's crest, whose
     // edges the rim's chamfer trims whichever are picked
-    let threaded = read_body("chamfer_by_cone", body, |_, b| {
-        let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
-        let Some(picked) = picked(b, &edge_order, edges) else {
-            return Ok(Ok(None));
-        };
-        let Some(rim) = threaded_rim(b, &picked)? else {
-            return Ok(Ok(None));
-        };
-        let on_rim: Vec<usize> = edges
-            .iter()
-            .zip(&picked)
-            .filter(|(_, e)| rim.contains(e))
-            .map(|(&i, _)| i)
-            .collect();
-        Ok(Ok::<_, Error>(Some(on_rim)))
-    })??;
+    let threaded = crate::session::read_held(
+        "chamfer_by_cone",
+        body,
+        Some((selected, Err(Error::ChangedMeanwhile))),
+        |_, b| {
+            let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
+            let Some(picked) = picked(b, &edge_order, edges) else {
+                return Ok(Ok(None));
+            };
+            let Some(rim) = threaded_rim(b, &picked)? else {
+                return Ok(Ok(None));
+            };
+            let on_rim: Vec<usize> = edges
+                .iter()
+                .zip(&picked)
+                .filter(|(_, e)| rim.contains(e))
+                .map(|(&i, _)| i)
+                .collect();
+            Ok(Ok::<_, Error>(Some(on_rim)))
+        },
+    )??;
     let Some(edges) = threaded else {
         return Ok(None);
     };
     let edges = &edges[..];
-    let (snapshot, copied_order, seen) = if let Some(o) = order {
-        let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
-        (copy, Some(mapped), seen)
-    } else {
-        let (copy, seen) = body.copy_counted()?;
-        (copy, None, seen)
-    };
+    let (snapshot, copied_order, seen) = super::copy_for_picks(body, selected, order)?;
     let planned = with_body("chamfer_by_cone", &snapshot, |k, b| {
         let edge_order = copied_order
             .as_ref()
@@ -251,9 +251,7 @@ fn cut_by_cone(
             "the cut of a threaded rim's chamfer made no face on its cone",
         ));
     }
-    if !body.take_from_unchanged(&out, seen) {
-        return Err(Error::ChangedMeanwhile);
-    }
+    body.take_from_unchanged(&out, seen)?;
     Ok(made)
 }
 
@@ -345,7 +343,7 @@ mod tests {
             .find(|&i| {
                 let copy = rod.copy().unwrap();
                 matches!(
-                    chamfer_by_cone(&copy, None, &[i], &[d], Contract::Closed),
+                    chamfer_by_cone(&copy, &copy.content(), None, &[i], &[d], Contract::Closed),
                     Ok(Some(_))
                 )
             })
@@ -355,7 +353,14 @@ mod tests {
         // the repeat before it reaches the helper
         let helper = rod.copy().unwrap();
         assert!(matches!(
-            chamfer_by_cone(&helper, None, &[rim, rim], &[d, d], Contract::Closed),
+            chamfer_by_cone(
+                &helper,
+                &helper.content(),
+                None,
+                &[rim, rim],
+                &[d, d],
+                Contract::Closed
+            ),
             Ok(Some(_))
         ));
         let twice = rod.copy().unwrap();

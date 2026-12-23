@@ -24,7 +24,7 @@ use solidcore::blend::band_islands::{chord_radius, holds_more, islands_in_band};
 use solidcore::query::api_queries::face_get_boundary_loops;
 use solidcore::topology::{edge, EdgeId};
 
-use crate::body::Body;
+use crate::body::{Body, Content};
 use crate::{Error, Order, PointClass, Result};
 
 /// What a feature inside a round's band is ([`Error::BandFeatureLost`]).
@@ -54,33 +54,37 @@ pub enum BandFeatureKind {
 /// Those of `normal`; [`Error::BandFeatureLost`]; the classifications'.
 pub(super) fn round_over(
     body: &Body,
+    selected: &Content,
     order: Option<&Order>,
     kind: super::Blend,
     edges: &[usize],
     sizes: &[f64],
     normal: impl FnOnce(&Body, &Order) -> Result<super::Blended>,
 ) -> Result<Option<super::Blended>> {
-    let order = order.cloned().unwrap_or_else(|| body.own_order());
-    // first, without a copy: a face the round rolls on that holds more than a plain face's
-    // boundary ([`holds_more`]); none, and the blend is made as before
-    let Ok(own) = super::each_once(&order.edges, edges) else {
-        return Ok(None);
-    };
-    let inner = crate::session::read_locked(body, |b| {
-        own.iter().any(|&e| {
+    // Check the original selection before reading even the first face.
+    // Copy the order only if a boundary can have an island.
+    let Some(order) = super::with_selection(body, selected, |b| {
+        let list = order.map_or_else(|| b.edge_list(), |o| o.edges.as_slice());
+        let own = super::each_once(list, edges).ok()?;
+        let inner = own.iter().any(|&e| {
             edge::faces(b, e, None).is_ok_and(|faces| {
                 faces
                     .iter()
                     .any(|&f| face_get_boundary_loops(b, f).is_ok_and(|l| holds_more(&l)))
             })
-        })
-    });
-    if !inner {
+        });
+        inner.then(|| order.cloned().unwrap_or_else(|| b.own_order()))
+    })?
+    else {
         return Ok(None);
-    }
+    };
     // the search may fail where the blend would not: then the blend is made as before
-    let Ok((copy, input)) = body.copy_with_order(&order) else {
-        return Ok(None);
+    let (copy, input, _) = match body.copy_counted_with_order(&order, Some(selected)) {
+        Ok(copy) => copy,
+        Err(e @ (Error::ChangedMeanwhile | Error::Cancelled | Error::OutOfFuel { .. })) => {
+            return Err(e)
+        }
+        Err(_) => return Ok(None),
     };
     let Ok(picks) = super::each_once(&input.edges, edges) else {
         return Ok(None);
@@ -155,7 +159,7 @@ pub(super) fn round_over(
     }
     // the round as before, on a fresh copy (the search above may have built trims on its own),
     // and how often the body had been opened to change when it was taken
-    let (plain, plain_order, seen) = body.copy_counted_with_order(&order)?;
+    let (plain, plain_order, seen) = body.copy_counted_with_order(&order, Some(selected))?;
     let made = normal(&plain, &plain_order)?;
     // only a probe read on the other side is a loss: one read On, or not read at all (a
     // classification that fails), keeps the round as main makes it
@@ -182,9 +186,7 @@ pub(super) fn round_over(
         }
     }
     // the result installed in one step, and only on the body as it was copied
-    if !body.take_from_unchanged(&plain, seen) {
-        return Err(Error::ChangedMeanwhile);
-    }
+    body.take_from_unchanged(&plain, seen)?;
     Ok(Some(made))
 }
 
@@ -209,6 +211,43 @@ mod tests {
             crate::make_cylinder([0.0, 0.0, 7.0], inner, 7.0).unwrap(),
         );
         cut(crate::make_cylinder([0.0; 3], 20.0, 10.0).unwrap(), ring)
+    }
+
+    /// A caller may change the body before the band search, or while the
+    /// round is being made on its copy. Neither the old picks nor the
+    /// round on that copy can be installed on the new body.
+    #[test]
+    fn a_band_search_and_its_round_require_the_original_selection() {
+        for before in [true, false] {
+            let b = grooved(17., 17.5);
+            let rim = crate::pick::edges(&b, &[[-20., 0., 10.]], 1e-6)
+                .unwrap()
+                .unwrap()[0];
+            let selected = b.content();
+            let order = b.own_order();
+            let newer = crate::make_box([0.; 3], [2., 3., 4.]).unwrap();
+            let replace = || b.take_from_unchanged(&newer, b.edits_now()).unwrap();
+            if before {
+                replace();
+            }
+            let mut called = false;
+            let made = super::round_over(
+                &b,
+                &selected,
+                Some(&order),
+                crate::Blend::Round,
+                &[rim],
+                &[3.],
+                |_, _| {
+                    called = true;
+                    replace();
+                    Ok(super::super::Blended::default())
+                },
+            );
+            assert_eq!(made, Err(crate::Error::ChangedMeanwhile));
+            assert_eq!(called, !before);
+            assert!((b.volume(1e-8).unwrap() - 24.).abs() < 1e-8);
+        }
     }
 
     /// A ring groove's probe is in the groove, read as a hole: from the groove's floor (the
