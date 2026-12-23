@@ -188,24 +188,32 @@ fn v(a: [f64; 3]) -> Vec3 {
     Vec3::new(a[0], a[1], a[2])
 }
 
-/// `blend` of `carried`, the asked body with its flat faces `faces` carried on, and whether it
-/// let a boss go. `None` where it does not build.
+/// `blend` of `carried`, the asked body (of size `size`) with its flat faces `faces` (in the plane
+/// through `origin` along `x` and `y`) carried on, and whether it let a boss go. `None` where it
+/// does not build.
 ///
 /// The slab closes the openings in the faces, so a pin standing in one (in a counterbore) stands on
 /// the slab as a boss there, and a round that covers it in part is refused as losing it
 /// (solidcraft#38036). Of what the blend adds, only what stands over the faces' own outline is
 /// kept, and it is joined to the asked body, which has the pin whole: so where every boss lost
-/// stands clear of the faces (no point of its rim on one), the blend is made again without
-/// them. A boss on the faces themselves, whose rim is an edge of theirs, is refused as before.
+/// stands on the slab over an opening (its rim in the faces' plane, and no point of it on a
+/// face), the blend is made again without them. A boss on the faces themselves,
+/// whose rim is an edge of theirs, is refused as before. So is one out of the plane: it stands
+/// on the edge's other face, where the slab closes nothing, and what is lost as a boss there
+/// can be a counterbore with its pin, which the round without them would fill.
 fn blend_carried<O: CarryOnOps>(
     ops: &O,
     faces: &[usize],
+    [origin, x, y]: [[f64; 3]; 3],
+    size: f64,
     carried: &O::Body,
     blend: impl Fn(&O::Body) -> Result<O::Body, O::Error>,
 ) -> Option<(O::Body, bool)> {
     let clear = |lost: &[LostRim]| {
-        lost.iter()
-            .all(|rim| ops.stands_on(faces, rim).is_ok_and(|on| !on))
+        lost.iter().all(|rim| {
+            solidcore::blend::carried_face::in_plane(origin, x, y, rim, size)
+                && ops.stands_on(faces, rim).is_ok_and(|on| !on)
+        })
     };
     let (made, lost) = with_lost_bosses(LostBosses::Refuse, || blend(carried));
     if let Ok(rounded) = made {
@@ -292,7 +300,9 @@ pub fn carry_on<O: CarryOnOps>(
             .boolean(body, &slab, CarryOnBool::Union)
             .map_err(failed(what))?
             .ok_or_else(nothing(what))?;
-        let Some((rounded, let_go)) = blend_carried(ops, &[c.face], &carried, &blend) else {
+        let frame = [c.origin, c.along, c.across];
+        let Some((rounded, let_go)) = blend_carried(ops, &[c.face], frame, size, &carried, &blend)
+        else {
             return Err(None);
         };
         let rolled_onto_other = ops
@@ -447,7 +457,8 @@ pub fn carry_on_loop<O: CarryOnOps>(
         .map_err(failed(what))?
         .ok_or_else(nothing(what))?;
     // (what a boss let go leaves is not read: the added material alone is joined to the body)
-    let Some((rounded, _)) = blend_carried(ops, &plan.faces, &carried, &blend) else {
+    let frame = [plan.origin, plan.x, plan.y];
+    let Some((rounded, _)) = blend_carried(ops, &plan.faces, frame, size, &carried, &blend) else {
         return Ok(None);
     };
     let what = "cutting the carried-on body from the blended one";

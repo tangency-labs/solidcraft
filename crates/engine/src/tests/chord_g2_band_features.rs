@@ -245,8 +245,10 @@ fn a_round_0_69_0_lost_a_piece_of_a_pin_to_says_so_when_opened() {
 struct Counterbore {
     /// The round's radius.
     round: f64,
-    /// The counterbore's radius. It is 2 deep.
+    /// The counterbore's radius.
     bore: f64,
+    /// How deep the counterbore is.
+    deep: f64,
     /// How far its middle is from the wall.
     off: f64,
     /// The pin's radius.
@@ -267,11 +269,12 @@ impl Counterbore {
     /// The counterbore cut and the pin joined, its foot 1 below the counterbore's floor.
     fn cut(self, s: &mut Session) {
         let y = -10.0 - self.off;
-        run(s, "solid.cylinder", json!({"base": [20, y, 8], "radius": self.bore, "height": 20, "axis": "Z", "operation": "cut"}));
+        let floor = 10.0 - self.deep;
+        run(s, "solid.cylinder", json!({"base": [20, y, floor], "radius": self.bore, "height": 20, "axis": "Z", "operation": "cut"}));
         run(
             s,
             "solid.cylinder",
-            json!({"base": [20, y - self.aside, 7], "radius": self.pin, "height": 3.0 + self.top, "axis": "Z", "operation": "join"}),
+            json!({"base": [20, y - self.aside, floor - 1.0], "radius": self.pin, "height": 1.0 + self.deep + self.top, "axis": "Z", "operation": "join"}),
         );
     }
 
@@ -283,9 +286,9 @@ impl Counterbore {
 
     /// The part's volume with a circular round, the counterbore open and the pin whole: the block
     /// and the wall, 12000 + 4800; the round's fill `(1 - pi/4) r^2 40`, less what of it stands
-    /// over the counterbore; less the counterbore's `2 pi b^2`; and the pin's `pi p^2 (2 + top)`
-    /// over its floor. The fill is `r - sqrt(r^2 - (r - t)^2)` high at `t` from the wall; over the
-    /// counterbore it is summed over the circle's half angle.
+    /// over the counterbore; less the counterbore's `pi b^2 deep`; and the pin's
+    /// `pi p^2 (deep + top)` over its floor. The fill is `r - sqrt(r^2 - (r - t)^2)` high at `t`
+    /// from the wall; over the counterbore it is summed over the circle's half angle.
     fn want(self) -> f64 {
         let (r, b) = (self.round, self.bore);
         let n = 20_000;
@@ -298,13 +301,13 @@ impl Counterbore {
                 2.0 * b * b * a.det_sin() * a.det_sin() * height * step
             })
             .sum();
-        16_800.0 + (1.0 - PI / 4.0) * r * r * 40.0 - over - 2.0 * PI * b * b + PI * self.pin * self.pin * (2.0 + self.top)
+        16_800.0 + (1.0 - PI / 4.0) * r * r * 40.0 - over - self.deep * PI * b * b + PI * self.pin * self.pin * (self.deep + self.top)
     }
 }
 
 /// The part of #38036. The round of 4 is 0.960 high over the pin's middle, 1.4 from the wall, and
 /// `4 - sqrt(16 - 2.2^2)` = 0.659 at its far side, 1.8 from it.
-const PINNED: Counterbore = Counterbore { round: 4.0, bore: 1.0, off: 1.4, pin: 0.4, top: 0.9, aside: 0.0 };
+const PINNED: Counterbore = Counterbore { round: 4.0, bore: 1.0, deep: 2.0, off: 1.4, pin: 0.4, top: 0.9, aside: 0.0 };
 
 /// #38036: a round over a counterbore with a pin in it keeps the counterbore open and the pin
 /// whole, whether the pin's top is below the block's, level with it, under the round, partly out of
@@ -317,8 +320,8 @@ fn a_round_over_a_counterbore_with_a_pin_in_it_keeps_both() {
     assert!((PINNED.want() - 16_929.262_108).abs() < 1e-5, "{}", PINNED.want());
     let tops = [-0.5, 0.0, 0.5, 0.9, 1.2, 3.0].map(|top| Counterbore { top, ..PINNED });
     let sizes = [
-        Counterbore { round: 3.0, bore: 1.0, off: 1.4, pin: 0.4, top: 0.5, aside: 0.0 },
-        Counterbore { round: 4.0, bore: 1.5, off: 1.9, pin: 0.4, top: 0.6, aside: 0.0 },
+        Counterbore { round: 3.0, bore: 1.0, deep: 2.0, off: 1.4, pin: 0.4, top: 0.5, aside: 0.0 },
+        Counterbore { round: 4.0, bore: 1.5, deep: 2.0, off: 1.9, pin: 0.4, top: 0.6, aside: 0.0 },
     ];
     for part in tops.into_iter().chain(sizes) {
         for kind in ["constant", "chord"] {
@@ -369,6 +372,29 @@ fn a_round_over_a_pin_touching_its_counterbores_wall_is_right_or_refused() {
                 assert!(e.to_string().contains("inside its band"), "{aside}: {e}");
                 assert!((now - before).abs() < 1e-9, "{aside}: {now} against {before}");
             }
+        }
+    }
+}
+
+/// #38036: a counterbore 4 deep whose far side is where the round of 3 ends, or 0.01 short of it,
+/// with a pin 5 over the block in it: 16800, the fill `(1 - pi/4) 9 40` less about 0.699 over the
+/// counterbore, less `4 pi`, and the pin's `0.16 pi 9`, 16868.515 where they touch. The pin is
+/// taller than the counterbore is deep, so the two read as one boss, and the round with the wall
+/// carried on, where nothing closes the counterbore, let that go and filled it round the pin,
+/// 16879.680. The round builds the part or refuses it and leaves it as it was.
+#[test]
+fn a_round_that_ends_at_a_pinned_counterbores_side_is_right_or_refused() {
+    for off in [2.0, 1.99] {
+        let part = Counterbore { round: 3.0, bore: 1.0, deep: 4.0, off, pin: 0.4, top: 5.0, aside: 0.0 };
+        let mut s = Session::default();
+        Counterbore::block(&mut s);
+        part.cut(&mut s);
+        let before = volume(&mut s);
+        let made = s.execute("solid.fillet", &part.fillet("constant"));
+        let now = volume(&mut s);
+        match made {
+            Ok(_) => assert!((now - part.want()).abs() < 1e-5, "{off}: {now} against {}", part.want()),
+            Err(e) => assert!((now - before).abs() < 1e-9, "{off}: {now} against {before} after {e}"),
         }
     }
 }
