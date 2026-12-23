@@ -13433,6 +13433,37 @@ fn a_blend_copied_onto_other_corners_leaves_a_hole_beside_them_sharp() {
     assert!((got - (plate - removed)).abs() < 1e-6, "{got}, expected {}", plate - removed);
 }
 
+/// One chamfer round a pocket and round a hole beside it, copied to a pocket with other corners.
+/// Without a hole there too the copy is skipped and named, not cut round the pocket alone. With one,
+/// both rims are chamfered.
+#[test]
+fn a_blend_round_a_pocket_and_a_hole_is_not_copied_without_the_hole() {
+    let hole = |s: &mut Session, x: f64| {
+        run(s, "solid.cylinder", json!({"base":[x,16,-1],"axis":[0,0,1],"radius":3,"height":12,"operation":"cut","targets":["P"]}));
+    };
+    for both in [false, true] {
+        let mut s = plate_with_two_pockets([2.0, 3.0]);
+        hole(&mut s, 0.0);
+        if both {
+            hole(&mut s, 40.0);
+        }
+        let plate = volume(&mut s);
+        run(&mut s, "solid.chamfer", json!({"edges":[[-10,0,10],[3,16,10]],"distance":1,"tangent_chain":true,"name":"Rim"}));
+        let result = run(&mut s, "solid.pattern.rectangular", json!({"features":["Rim"],"dir1":[1,0,0],"count1":2,"spacing1":40}));
+        let warning = result["warning"].as_str().unwrap_or_default();
+        // As in `pocket_chamfer_removes`, with the hole's outline of 6 pi.
+        let mut removed = pocket_chamfer_removes(2.0) + 3.0 * PI + PI / 3.0;
+        if both {
+            assert!(result["warning"].is_null(), "{result}");
+            removed += pocket_chamfer_removes(3.0) + 3.0 * PI + PI / 3.0;
+        } else {
+            assert!(warning.contains("Rim copy 2 skipped: copied edges do not match"), "{result}");
+        }
+        let got = volume(&mut s);
+        assert!((got - (plate - removed)).abs() < 1e-6, "hole {both}: {got}, expected {}", plate - removed);
+    }
+}
+
 /// `copied-chamfer-other-corners-0.70.0.sc` was saved by SolidCraft 0.70.0: the plate of
 /// [`plate_with_two_pockets`] with corners of 2 and 3 mm, a 1 mm chamfer round the first pocket and
 /// its copy round the second. It opens as saved, says nothing, and rebuilds to the same plate.

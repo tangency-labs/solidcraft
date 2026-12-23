@@ -114,14 +114,20 @@ pub fn copy_is_inside_the_same_carrier(
 pub fn straight_edges_fix_the_place(edges: impl IntoIterator<Item = EdgeCarrier>) -> bool {
     /// The sine of the least angle between two directions that count as two.
     const APART: f64 = 0.1;
-    let mut directions = edges.into_iter().filter_map(|edge| match edge {
-        EdgeCarrier::Line([a, b]) => unit(sub(b, a)),
-        EdgeCarrier::Circle { .. } => None,
-    });
-    let Some(first) = directions.next() else {
-        return false;
-    };
-    directions.any(|d| length(cross(first, d)) > APART)
+    let mut directions: Vec<[f64; 3]> = Vec::new();
+    for edge in edges {
+        let EdgeCarrier::Line([a, b]) = edge else {
+            continue;
+        };
+        let Some(d) = unit(sub(b, a)) else {
+            continue;
+        };
+        if directions.iter().any(|e| length(cross(*e, d)) > APART) {
+            return true;
+        }
+        directions.push(d);
+    }
+    false
 }
 
 #[cfg(test)]
@@ -147,6 +153,9 @@ mod edge_carrier_tests {
             round,
             line([-7.0, 0.0, 0.0])
         ]));
+        // About 4 degrees to either side of the first: they are 8 apart, in any order.
+        let fan = [[1.0, 0.0, 0.0], [1.0, 0.07, 0.0], [1.0, -0.07, 0.0]].map(line);
+        assert!(fix(&fan) && fix(&[fan[1], fan[0], fan[2]]) && !fix(&fan[..2]));
         // About 3 degrees apart is still one direction, a right angle is two.
         assert!(!fix(&[line([1.0, 0.0, 0.0]), line([1.0, 0.05, 0.0])]));
         assert!(fix(&[

@@ -31944,8 +31944,68 @@ struct CheckedCopy {
     /// The picks, by index, that are taken at another point.
     repicked: Vec<(usize, Vec3)>,
     /// By body, where the copy has other corner curves than the original: the picks kept, by index
-    /// and point, and a point on each other edge of the copy's own tangent chain.
-    rechained: Vec<(usize, Vec<(usize, Vec3)>, Vec<Vec3>)>,
+    /// and point, and what the copy's own chains add to them.
+    rechained: Vec<(usize, Vec<(usize, Vec3)>, Vec<AddedEdge>)>,
+}
+
+/// A point on an edge that the copy's own tangent chain adds, and the pick, by index, of the chain
+/// it belongs to.
+type AddedEdge = (Vec3, usize);
+
+/// What the tangent chains of a copy on `target` add to the picks it `kept`, by index and point,
+/// where it has no edge for the picks `corners` of the original, all of them curves. Each chain of
+/// the original (one rim) is judged on its own: `None` where the straight edges kept of a rim that
+/// lacks a corner do not fix its place, as for the rim of a hole the copy does not have (#38136).
+fn other_corners_of_copy(
+    seed_picks: &[Option<SeedPick<'_>>],
+    found: &[Vec3],
+    target: &kernel::Body,
+    kept: &[(usize, Vec3)],
+    corners: &[usize],
+) -> Result<Option<Vec<AddedEdge>>> {
+    // The original's rims: the source body, the edges of the chain and the picks kept on it.
+    let mut rims: Vec<(usize, Vec<usize>, Vec<(usize, Vec3)>)> = Vec::new();
+    let mut lacking: Vec<usize> = Vec::new();
+    for (i, on_copy) in corners.iter().map(|i| (*i, None)).chain(kept.iter().map(|(i, p)| (*i, Some(*p)))) {
+        let (Some(Some(seed)), Some(pick)) = (seed_picks.get(i), found.get(i)) else { return Ok(None) };
+        let rim = match rims.iter().position(|(body, edges, _)| *body == seed.body && edges.contains(&seed.edge)) {
+            Some(rim) => rim,
+            None => {
+                let mut edges = kernel::tangent_chain_edges(seed.source, &[*pick])?;
+                if !edges.contains(&seed.edge) {
+                    edges = vec![seed.edge];
+                }
+                rims.push((seed.body, edges, Vec::new()));
+                rims.len() - 1
+            }
+        };
+        match (on_copy, rims.get_mut(rim)) {
+            (Some(p), Some((_, _, picks))) => picks.push((i, p)),
+            _ => lacking.push(rim),
+        }
+    }
+    for (_, _, picks) in lacking.iter().filter_map(|rim| rims.get(*rim)) {
+        let sides = picks.iter().filter_map(|(i, _)| seed_picks.get(*i)?.as_ref()?.carrier);
+        if !cad_geom::vector::straight_edges_fix_the_place(sides) {
+            return Ok(None);
+        }
+    }
+    let added_to = |picks: &[(usize, Vec3)]| -> Result<Vec<Vec3>> {
+        let starts: Vec<Vec3> = picks.iter().map(|(_, p)| *p).collect();
+        Ok(kernel::tangent_chain(target, &starts)?.get(starts.len()..).unwrap_or_default().to_vec())
+    };
+    let all = added_to(kept)?;
+    let mut added: Vec<AddedEdge> = Vec::new();
+    for (_, _, picks) in &rims {
+        let Some((first, _)) = picks.first() else { continue };
+        for p in added_to(picks)? {
+            // Not an edge another rim's pick is on, nor one its chain has added.
+            if all.contains(&p) && !added.iter().any(|(q, _)| *q == p) {
+                added.push((p, *first));
+            }
+        }
+    }
+    Ok(Some(added))
 }
 
 /// Apply a replay plan without changing its flattened face instances.
@@ -32799,7 +32859,7 @@ fn replay_planned(
                         // The stored points whose edges the copy has, and whether it has other
                         // curves in the place of some corners.
                         let mut kept: Vec<(usize, Vec3)> = Vec::new();
-                        let mut other_corners = false;
+                        let mut other_corners: Vec<usize> = Vec::new();
                         let target = &st.bodies.get(*ti).ok_or_else(|| DocError::Invalid("missing blend copy body".into()))?.body;
                         for i in idx {
                             let copy_pick = *moved_all.get(*i).ok_or_else(|| DocError::Invalid("missing blend copy pick".into()))?;
@@ -32857,31 +32917,20 @@ fn replay_planned(
                                     repicked.push((*i, q));
                                 }
                                 None if follows_chain && !matches!(seed.carrier, Some(cad_geom::vector::EdgeCarrier::Line(_))) => {
-                                    other_corners = true;
+                                    other_corners.push(*i);
                                 }
                                 None => missing = true,
                             }
                         }
-                        if !other_corners || missing {
+                        if other_corners.is_empty() || missing {
                             continue;
                         }
-                        // Every straight edge matches. Where they fix the copy's place, only its
-                        // corners are other ones: the chain runs on along the copy's own.
-                        let sides = kept.iter().filter_map(|(i, _)| seed_picks.get(*i)?.as_ref()?.carrier);
-                        if !cad_geom::vector::straight_edges_fix_the_place(sides) {
-                            missing = true;
-                            continue;
-                        }
-                        let starts: Vec<Vec3> = kept.iter().map(|(_, p)| *p).collect();
-                        match kernel::tangent_chain(target, &starts) {
-                            Ok(chain) => rechained.push((*ti, kept, chain.get(starts.len()..).unwrap_or_default().to_vec())),
-                            Err(e) => {
-                                let e = DocError::from(e);
-                                if check_stopped(&e) {
-                                    return Err(e);
-                                }
-                                missing = true;
-                            }
+                        // Every straight edge matches. Where they fix the place of each rim, only
+                        // its corners are other ones: the chain runs on along the copy's own.
+                        match other_corners_of_copy(&seed_picks, &found, target, &kept, &other_corners) {
+                            Ok(Some(added)) => rechained.push((*ti, kept, added)),
+                            Err(e) if check_stopped(&e) => return Err(e),
+                            Ok(None) | Err(_) => missing = true,
                         }
                     }
                     Ok(CheckedCopy { missing, unchecked, repicked, rechained })
@@ -32913,10 +32962,9 @@ fn replay_planned(
                 let mut stands_for: Vec<usize> = (0..moved_all.len()).collect();
                 for (ti, kept, added) in rechained {
                     let Some((_, idx)) = groups.iter_mut().find(|(b, _)| *b == ti) else { continue };
-                    let Some(first) = kept.first().map(|(i, _)| *i) else { continue };
-                    let frame = each.get(first).map_or((*m, None), |(m, on)| (*m, *on));
                     *idx = kept.iter().map(|(i, _)| *i).collect();
-                    for p in added {
+                    for (p, first) in added {
+                        let frame = each.get(first).map_or((*m, None), |(m, on)| (*m, *on));
                         idx.push(moved_all.len());
                         moved_all.push(p);
                         each.push(frame);
@@ -33019,7 +33067,7 @@ fn replay_planned(
                                     edges.len()
                                 )));
                             }
-                            let used: Vec<f64> = idx.iter().map(|i| all.get(*i).copied().unwrap_or(r)).collect();
+                            let used: Vec<f64> = idx.iter().map(|i| stands_for.get(*i).and_then(|of| all.get(*of)).copied().unwrap_or(r)).collect();
                             mb.traced()
                                 .then(kernel::fillet_each(&mb.body, &moved, &used, turn.kernel()).map_err(|e| copied_edge_missing(e.into(), src, f))?)
                         }
