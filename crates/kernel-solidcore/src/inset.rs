@@ -113,36 +113,33 @@ fn inset_unless_stopped(body: &Body, face: usize, distance: f64, keep: &[Vec3], 
     let seams = seams(f);
     let size = body.size().max(1e-9);
     let sheet = if planar { None } else { Some(crate::surfaces::face_sheet(body, face)?) };
-    let mut checked = false;
-    let mut cut_at = |tolerance: f64| -> Result<Body> {
-        let chains = cut_lines(body, face, f, planar, distance, tolerance)?;
-        if !std::mem::replace(&mut checked, true) {
-            keeps_inside(r, size, keep, distance, sheet.as_ref().map(Body::record), &seams)?;
-        }
-        crate::surface_trim::trim_dropped_curves(NAME, body, &chains, keep, refusal)
+    let chains = cut_lines(body, face, f, planar, distance, tolerance)?;
+    keeps_inside(r, size, keep, distance, sheet.as_ref().map(Body::record), &seams)?;
+    let cut_along = |chains: &[Vec<Curve>]| -> Result<Body> {
+        let cut = crate::surface_trim::trim_dropped_curves(NAME, body, chains, keep, refusal)?;
+        reaches_no_edge(r, size, cut.record(), distance, &seams)?;
+        Ok(cut)
     };
-    let mut made = cut_at(tolerance);
+    let mut made = cut_along(&chains);
     let mut fit = tolerance;
     for _ in 0..CLOSER_FITS {
-        if !made.as_ref().is_err_and(divides_nothing) {
+        if !made.as_ref().is_err_and(|e| misses(e, distance)) {
             break;
         }
         fit *= CLOSER;
-        match cut_at(fit) {
+        match cut_lines(body, face, f, planar, distance, fit).and_then(|chains| cut_along(&chains)) {
             // An offset that can't be fitted so closely: the refusal stands.
-            Err(e) if !matches!(e, KernelError::Stopped(_)) && !divides_nothing(&e) => break,
+            Err(e) if !matches!(e, KernelError::Stopped(_)) && !misses(&e, distance) => break,
             again => made = again,
         }
     }
-    let cut = made?;
-    reaches_no_edge(r, size, cut.record(), distance, &seams)?;
-    Ok(cut)
+    made
 }
 
 /// How many times, and how much closer each time, the offsets are fitted again where the cut along
-/// them divides nothing: the kernel does not always cut a ring off a tube along a line close to
-/// the tube's own edge whose spans are long beside that distance, and a closer fit has shorter
-/// ones. (A fit [`CLOSER`] times closer has about twice the spans.)
+/// them divides nothing, or leaves a strip along an edge on: the kernel does not always cut a ring
+/// off a tube, or a strip off a wall, along a line close to the edge whose spans are long beside
+/// that distance, and a closer fit has shorter ones. (A fit [`CLOSER`] times closer has about twice the spans.)
 const CLOSER_FITS: usize = 2;
 const CLOSER: f64 = 1.0 / 16.0;
 
@@ -488,17 +485,22 @@ fn nearest_on_edge(e: &brep::Edge, p: Vec3, size: f64) -> Result<(f64, Vec3)> {
 }
 
 fn too_far(distance: f64) -> KernelError {
-    KernelError::Invalid(format!(
+    KernelError::Invalid(too_far_why(distance))
+}
+
+fn too_far_why(distance: f64) -> String {
+    format!(
         "inset surface: at {distance} mm what is kept would reach the face's edges: pick a point at least that far inside the face, or use a smaller distance"
-    ))
+    )
 }
 
 /// The refusal of a cut whose lines divide nothing.
 const DIVIDES_NOTHING: &str = "inset surface: the offset of the face's edges doesn't divide the face; use a smaller distance";
 
-/// Whether `e` is that refusal.
-fn divides_nothing(e: &KernelError) -> bool {
-    matches!(e, KernelError::Invalid(why) if why == DIVIDES_NOTHING)
+/// Whether `e` is the refusal of a cut at `distance` that missed one of its lines: it divided
+/// nothing, or what it kept still reaches an edge ([`reaches_no_edge`]).
+fn misses(e: &KernelError, distance: f64) -> bool {
+    matches!(e, KernelError::Invalid(why) if why == DIVIDES_NOTHING || *why == too_far_why(distance))
 }
 
 /// A cut's refusal in the user's words.
