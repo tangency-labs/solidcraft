@@ -10,7 +10,7 @@
 //! - Without that catalog's word (the CLI and MCP install none yet) a message prints its English
 //!   ([`MESSAGES`]), which a test keeps equal to the catalog's, as `plugin::messages` does.
 //! - [`built_in_block`] says which built-in title block a block is, one the last release saved, its
-//!   labels typed in English and its date cell narrower, among them.
+//!   labels typed in English, among them.
 //! - [`default_name`] is the one rule for the names SolidCraft gives a design and its parts
 //!   (`Untitled`, `Sketch1`, `Body2`, `Component3`), which the screen and paper both ask: the
 //!   screen in its display order, paper ([`given_name`]) in reading order. So a design never named
@@ -154,22 +154,19 @@ pub(crate) fn in_english(block: &TitleBlock) -> TitleBlock {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuiltInBlock {
     Standard,
+    /// The built-in one until #22084, with every ISO 7200 cell.
+    Iso7200,
     Compact,
 }
 
 /// Which built-in block `block` is, as a drawing has it now or as the last release saved it: its words
-/// as messages or as their English, and with the date's format or from before it
-/// ([`title_block::before_date_formats`]). None for a block of someone's own.
+/// as messages or as their English. None for a block of someone's own.
 pub fn built_in_block(block: &TitleBlock) -> Option<BuiltInBlock> {
-    static BLOCKS: LazyLock<[(BuiltInBlock, TitleBlock); 4]> = LazyLock::new(|| {
-        let (standard, compact) = (title_block::default_block(), title_block::compact_block());
-        let before = [title_block::before_date_formats(standard.clone()), title_block::before_date_formats(compact.clone())];
-        let [old_standard, old_compact] = before;
+    static BLOCKS: LazyLock<[(BuiltInBlock, TitleBlock); 3]> = LazyLock::new(|| {
         [
-            (BuiltInBlock::Standard, in_english(&standard)),
-            (BuiltInBlock::Compact, in_english(&compact)),
-            (BuiltInBlock::Standard, in_english(&old_standard)),
-            (BuiltInBlock::Compact, in_english(&old_compact)),
+            (BuiltInBlock::Standard, in_english(&title_block::default_block())),
+            (BuiltInBlock::Iso7200, in_english(&title_block::iso_7200_block())),
+            (BuiltInBlock::Compact, in_english(&title_block::compact_block())),
         ]
     });
     // Most blocks of someone's own differ in their size or their cells already.
@@ -217,7 +214,6 @@ pub(crate) fn install_test_catalogs() {
             "browser.component_name": "Composant{number}",
             "drawing.paper.template.part_note": "Sauf indication contraire : linéaire ±0.2 mm, angles ±0.5°. Casser les arêtes vives 0.2 mm.",
             "drawing.paper.template.assembly_note": "Sauf indication contraire : positions d'assemblage ±0.5 mm, angles ±1°. Les tolérances des pièces figurent sur les plans de pièces.",
-            "drawing.paper.template.part_type": "Plan de pièce", "drawing.paper.template.assembly_type": "Plan d'assemblage",
             "drawing.paper.callout.through": "DÉBOUCHANT"}"#,
     );
     static GERMAN: Catalog = Catalog::new(
@@ -257,7 +253,7 @@ mod tests {
     use solidcraft_doc::drawing::table::{Kind, MassFormat, PartsList};
     use solidcraft_doc::drawing::template::{BUILT_INS, built_in};
     use solidcraft_doc::drawing::view::{DETAIL_WORDS, ViewLabel};
-    use solidcraft_geom::title_block::{compact_block, default_block};
+    use solidcraft_geom::title_block::{default_block, iso_7200_block};
 
     use super::*;
 
@@ -278,17 +274,17 @@ mod tests {
         });
         let label = ViewLabel::given("A".into());
         let mut named: Vec<PaperText> = Vec::new();
-        named.extend(default_block().cells.into_iter().chain(compact_block().cells).filter_map(|cell| cell.label).map(|label| label.text));
+        named.extend(default_block().cells.into_iter().chain(iso_7200_block().cells).filter_map(|cell| cell.label).map(|label| label.text));
         named.extend([list, Kind::Revision].iter().flat_map(|kind| kind.default_table().columns).map(|column| column.heading));
         named.extend([label.words, label.scale_words, PaperText::built_in(DETAIL_WORDS)]);
-        // Each template's note and document type, over its first sheet's cells.
+        // Each template's note, over its first sheet's cell.
         for name in BUILT_INS {
             let template = built_in(name).unwrap_or_else(|| panic!("no built-in {name}")).unwrap();
             named.extend(template.sheets.iter().flat_map(|sheet| sheet.title_block_overrides.values().cloned()));
         }
         // Every cell of both built-in blocks has a label, however many cells they come to hold.
-        let cells = default_block().cells.len() + compact_block().cells.len();
-        assert_eq!(named.len(), cells + 12 + 3 + 10 * 2);
+        let cells = default_block().cells.len() + iso_7200_block().cells.len();
+        assert_eq!(named.len(), cells + 12 + 3 + 10);
         for text in &named {
             let id = text.message().unwrap_or_else(|| panic!("{text:?} is typed: a built-in word is a message"));
             assert!(english(id).is_some(), "{id} has no English");

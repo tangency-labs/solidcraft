@@ -1806,6 +1806,8 @@ fn double_click_edits_a_title_block_cells_text_in_place() {
 #[test]
 fn double_click_edits_each_iso_7200_cell_in_place() {
     let (mut h, _) = plate_sheet();
+    h.app.run("drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": "iso-7200"})).unwrap();
+    settle(&mut h);
     for (name, text) in [
         ("scale", "NTS"),
         ("document_type", "Fabrication drawing"),

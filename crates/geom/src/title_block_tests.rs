@@ -60,12 +60,18 @@ fn text_of(cell: &Cell) -> &TextCell {
 }
 
 #[test]
-fn the_default_geometry_validates_and_its_cells_tile_the_block() {
-    let block = default_block();
+fn the_built_in_geometry_validates_and_its_cells_tile_the_block() {
+    for (block, cells, size_mm) in [(default_block(), 15, Vec2::new(150.0, 40.0)), (iso_7200_block(), 19, Vec2::new(180.0, 61.0))] {
+        tiled(&block, cells, size_mm);
+    }
+}
+
+/// `block` is valid, `size_mm` large and covered by its `cells` cells, each with room for its value.
+fn tiled(block: &TitleBlock, cells: usize, size_mm: Vec2) {
     block.validate().unwrap();
-    assert_eq!(block.cells.len(), 19);
+    assert_eq!((block.cells.len(), block.size_mm), (cells, size_mm));
     let area: f64 = block.cells.iter().map(|c| c.rect(Vec2::ZERO).size()).map(|s| s.x * s.y).sum();
-    assert_eq!((area, 180.0 * 61.0), (10980.0, 10980.0));
+    assert!((area - size_mm.x * size_mm.y).abs() < 1e-9, "{area}");
     // Each text cell's value box holds one line of its cap height, centred, its descenders above the
     // lines' inner edge.
     for cell in &block.cells {
@@ -77,18 +83,83 @@ fn the_default_geometry_validates_and_its_cells_tile_the_block() {
     }
 }
 
+/// The built-in block (#22084), cell by cell: the title is the documented component's name, the
+/// reference the drawing's file, both 3.5 mm high on the bottom row, and only the date's cell prints a
+/// format. None of the cells it leaves out is there.
+#[test]
+fn the_built_in_blocks_cells() {
+    let block = default_block();
+    let names: Vec<&str> = block.cells.iter().map(|c| c.name.as_str()).collect();
+    let expected = [
+        "title",
+        "reference",
+        "created_by",
+        "approved_by",
+        "date_of_issue",
+        "units",
+        "material",
+        "finish",
+        "mass",
+        "scale",
+        "language",
+        "sheet",
+        "legal_owner",
+        "general_tolerances",
+        "projection",
+    ];
+    assert_eq!(names, expected);
+    let cell = |name: &str| text_of(block.cells.iter().find(|c| c.name == name).unwrap());
+    assert_eq!(cell("title").content, Content(vec![field(Source::Component, "name")]));
+    assert_eq!(cell("reference").content, Content(vec![field(Source::Drawing, "file_name")]));
+    assert_eq!(cell("general_tolerances").content, Content(Vec::new()));
+    for shown in &block.cells {
+        let label = shown.label.as_ref().unwrap();
+        assert_eq!((label.cap_mm, label.align), (1.8, CellAlign::Start), "{}", shown.name);
+        assert_eq!(label.text, PaperText::built_in(&format!("drawing.paper.cell.{}", shown.name)));
+        let CellKind::Text(text) = &shown.kind else { continue };
+        assert_eq!(text.cap_mm, if ["title", "reference"].contains(&shown.name.as_str()) { 3.5 } else { 2.5 }, "{}", shown.name);
+        assert_eq!(text.date_format, shown.name == "date_of_issue", "{}", shown.name);
+    }
+}
+
+/// The built-in block on the smallest sheets and A3, in the drawing border's lower-right corner: two
+/// lines of general tolerances and of the legal owner fit their cells and a third doesn't, and the
+/// projection cell holds the 2.5 mm symbol. A5 upright is too narrow for it, as for the ISO 7200 one.
+#[test]
+fn the_built_in_block_fits_its_sheets_and_two_lines_of_tolerances() {
+    let block = default_block();
+    for (size, orientation) in [
+        (PaperSize::A4, Orientation::Portrait),
+        (PaperSize::A4, Orientation::Landscape),
+        (PaperSize::A3, Orientation::Landscape),
+        (PaperSize::A5, Orientation::Landscape),
+    ] {
+        let sheet = iso(size, orientation);
+        let layout = block.layout(&sheet).unwrap();
+        let corner = Vec2::new(sheet.drawing_border.max.x, sheet.drawing_border.min.y);
+        assert!(near(layout.outline, rect(corner.x - 150.0, corner.y, corner.x, corner.y + 40.0)), "{size:?}: {:?}", layout.outline);
+        assert_eq!(cell_named(&block, &layout, "projection").symbol_mm, Some(2.5), "{size:?}");
+        for name in ["legal_owner", "general_tolerances"] {
+            let text = text_of(block.cells.iter().find(|c| c.name == name).unwrap());
+            let room = cell_named(&block, &layout, name).value_box;
+            let place = |n| place_lines(room, n, text.cap_mm, text.cap_mm * 2355.0 / 1409.0, HAlign::Left, text.fit.wrap).unwrap().1;
+            assert_eq!((place(2), place(3)), (None, Some(Warning::Height)), "{name} on {size:?}");
+        }
+    }
+    assert!(block.layout(&iso(PaperSize::A5, Orientation::Portrait)).is_err());
+}
+
 /// The compact block is the old built-in block exactly (#20126): 180 x 49 mm with its twelve cells, as
 /// the first release with a built-in block wrote them, and the built-in block is that block with
 /// the ISO 7200 row above it.
 #[test]
-fn the_compact_block_is_the_old_built_in_block() {
+fn the_compact_block_is_the_iso_7200_blocks_lower_twelve_cells() {
     let compact = compact_block();
     compact.validate().unwrap();
     let field = |source, key: &str| Part::Field { source, key: key.into(), format: Format::default() };
     let sheet = vec![field(Source::Sheet, "number"), Part::Text("/".into()), field(Source::Sheet, "count")];
-    // Each cell as `default_block` wrote it before the row came in, but for the date's cell, 12 mm wider
-    // since for its format, and the two before it (#22084): name, rectangle, label, the text
-    // it reads (none: empty), its cap height and its alignment.
+    // Each cell as the first built-in block had it: name, rectangle, label, the text it reads (none:
+    // empty), its cap height and its alignment.
     let old: [(&str, [f64; 4], &str, Option<Vec<Part>>, f64, CellAlign); 12] = [
         ("title", [-180.0, 0.0, -68.0, 14.0], "Title", Some(vec![field(Source::Component, "name")]), 5.0, CellAlign::Start),
         (
@@ -99,9 +170,9 @@ fn the_compact_block_is_the_old_built_in_block() {
             5.0,
             CellAlign::Left,
         ),
-        ("created_by", [-180.0, 14.0, -127.0, 24.0], "Created by", Some(vec![field(Source::Revision, "designer")]), 3.5, CellAlign::Start),
-        ("approved_by", [-127.0, 14.0, -74.0, 24.0], "Approved by", Some(vec![field(Source::Revision, "checker")]), 3.5, CellAlign::Start),
-        ("date_of_issue", [-74.0, 14.0, -30.0, 24.0], "Date of issue", Some(vec![field(Source::Revision, "date")]), 3.5, CellAlign::Left),
+        ("created_by", [-180.0, 14.0, -121.0, 24.0], "Created by", Some(vec![field(Source::Revision, "designer")]), 3.5, CellAlign::Start),
+        ("approved_by", [-121.0, 14.0, -62.0, 24.0], "Approved by", Some(vec![field(Source::Revision, "checker")]), 3.5, CellAlign::Start),
+        ("date_of_issue", [-62.0, 14.0, -30.0, 24.0], "Date of issue", Some(vec![field(Source::Revision, "date")]), 3.5, CellAlign::Left),
         ("sheet", [-30.0, 14.0, 0.0, 24.0], "Sheet", Some(sheet), 3.5, CellAlign::Centre),
         ("material", [-180.0, 24.0, -100.0, 34.0], "Material", Some(vec![field(Source::Component, "material")]), 3.5, CellAlign::Start),
         // The part's `finish` key, which shows a free property of that name when the part has no finish
@@ -127,15 +198,15 @@ fn the_compact_block_is_the_old_built_in_block() {
     // It lays out where the old block did, on A3 from (230, 10) to (410, 59), and it is the built-in
     // block's lower twelve cells.
     assert_eq!(compact.layout(&iso(PaperSize::A3, Orientation::Landscape)).unwrap().outline, rect(230.0, 10.0, 410.0, 59.0));
-    assert_eq!(compact.cells[..], default_block().cells[..12]);
+    assert_eq!(compact.cells[..], iso_7200_block().cells[..12]);
 }
 
 /// ISO 7200's fields for a drawing sent to a shop (#20121): scale, document type, status, language,
 /// revision and department, in a row above the rest. The scale, the language and the revision are
 /// read, the other three are the shop's own text; each cell keeps its label's room, on A4 and A3.
 #[test]
-fn the_default_block_has_the_iso_7200_cells_above_the_rest() {
-    let block = default_block();
+fn the_iso_7200_block_has_its_cells_above_the_rest() {
+    let block = iso_7200_block();
     let content = |name: &str| text_of(block.cells.iter().find(|c| c.name == name).unwrap()).content.0.clone();
     assert_eq!(content("scale"), [field(Source::Sheet, "scale")]);
     assert_eq!(content("language"), [field(Source::Drawing, "language")]);
@@ -170,7 +241,7 @@ fn the_default_block_has_the_iso_7200_cells_above_the_rest() {
 
 #[test]
 fn on_a3_landscape_the_block_sits_on_the_drawing_borders_lower_right_corner() {
-    let (block, sheet) = (default_block(), iso(PaperSize::A3, Orientation::Landscape));
+    let (block, sheet) = (iso_7200_block(), iso(PaperSize::A3, Orientation::Landscape));
     let layout = block.layout(&sheet).unwrap();
     assert_eq!(layout.outline, rect(230.0, 10.0, 410.0, 71.0));
     assert_eq!(layout.outline.size().x, 180.0);
@@ -203,8 +274,8 @@ fn on_a3_landscape_the_block_sits_on_the_drawing_borders_lower_right_corner() {
 #[test]
 fn the_padding_starts_at_the_lines_inner_edge() {
     let sheet = SheetLayout { drawing_border_line_mm: 1e-9, ..iso(PaperSize::A3, Orientation::Landscape) };
-    let hairline = TitleBlock { outline_line_mm: 1e-9, cell_line_mm: 1e-9, ..default_block() }.layout(&sheet).unwrap();
-    let wide = TitleBlock { outline_line_mm: 3.0, ..default_block() }.layout(&sheet).unwrap();
+    let hairline = TitleBlock { outline_line_mm: 1e-9, cell_line_mm: 1e-9, ..iso_7200_block() }.layout(&sheet).unwrap();
+    let wide = TitleBlock { outline_line_mm: 3.0, ..iso_7200_block() }.layout(&sheet).unwrap();
     let (thin, thick) = (hairline.cells[0].value_box, wide.cells[0].value_box);
     assert!((thick.min.x - thin.min.x - 1.5).abs() < 1e-6 && (thick.min.y - thin.min.y - 1.5).abs() < 1e-6, "{thin:?} {thick:?}");
     // The outline's inner edge is 1.5 mm inside the cell's left side; the text starts 1 mm past it.
@@ -216,7 +287,7 @@ fn the_padding_starts_at_the_lines_inner_edge() {
 #[test]
 fn a_drawing_border_line_wider_than_the_outline_pads_the_right_and_bottom_cells() {
     let a3 = |line_mm: f64| SheetLayout { drawing_border_line_mm: line_mm, ..iso(PaperSize::A3, Orientation::Landscape) };
-    let block = default_block();
+    let block = iso_7200_block();
     let boxes = |block: &TitleBlock, line_mm: f64| {
         let layout = block.layout(&a3(line_mm)).unwrap();
         ["title", "identification_number", "projection"].map(|name| cell_named(block, &layout, name).value_box)
@@ -259,8 +330,8 @@ fn a_drawing_border_line_wider_than_the_outline_pads_the_right_and_bottom_cells(
 /// placed where rounding leaves the room (A2's corner, x = 584).
 #[test]
 fn a_cells_room_is_checked_again_where_the_block_sits() {
-    let sliver = Cell { rect_mm: [-70.34999999999971, 0.0, -67.9999999999997, 14.0], ..default_block().cells[0].clone() };
-    let block = TitleBlock { cells: vec![sliver], ..default_block() };
+    let sliver = Cell { rect_mm: [-70.34999999999971, 0.0, -67.9999999999997, 14.0], ..iso_7200_block().cells[0].clone() };
+    let block = TitleBlock { cells: vec![sliver], ..iso_7200_block() };
     block.validate().unwrap();
     const NO_ROOM: Invalid = Invalid("a cell has room for its value below its label");
     assert_eq!(block.layout(&iso(PaperSize::A3, Orientation::Landscape)), Err(NO_ROOM));
@@ -270,7 +341,7 @@ fn a_cells_room_is_checked_again_where_the_block_sits() {
 
 #[test]
 fn the_block_follows_the_drawing_border_on_a2_and_a4() {
-    let block = default_block();
+    let block = iso_7200_block();
     assert_eq!(block.layout(&iso(PaperSize::A2, Orientation::Landscape)).unwrap().outline, rect(404.0, 10.0, 584.0, 71.0));
     // A4 upright: 10 mm to spare on the left of the 190 mm drawing border, none with the filing margin.
     let a4 = iso(PaperSize::A4, Orientation::Portrait);
@@ -284,7 +355,7 @@ fn the_block_follows_the_drawing_border_on_a2_and_a4() {
 #[test]
 fn a5_landscape_holds_the_block_and_a5_portrait_is_too_narrow() {
     const TOO_BIG: Invalid = Invalid("a title block fits inside the drawing border");
-    let block = default_block();
+    let block = iso_7200_block();
     assert_eq!(block.layout(&iso(PaperSize::A5, Orientation::Landscape)).unwrap().outline, rect(20.0, 10.0, 200.0, 71.0));
     // With the filing margin, the drawing border is exactly the block's width.
     let a5 = filing(PaperSize::A5, Orientation::Landscape);
@@ -311,7 +382,7 @@ fn a5_landscape_holds_the_block_and_a5_portrait_is_too_narrow() {
 /// too narrow.
 #[test]
 fn on_every_sheet_each_cell_keeps_its_place_from_the_corner() {
-    let block = default_block();
+    let block = iso_7200_block();
     let mut refused = Vec::new();
     for size in PaperSize::ALL {
         for orientation in [Orientation::Landscape, Orientation::Portrait] {
@@ -344,7 +415,7 @@ fn on_every_sheet_each_cell_keeps_its_place_from_the_corner() {
 /// height): one line of 3.5 mm for the legal owner, two of 2.5 mm for the general tolerances.
 #[test]
 fn the_wrapped_cells_hold_the_lines_the_plan_gives_them() {
-    let block = default_block();
+    let block = iso_7200_block();
     let layout = block.layout(&iso(PaperSize::A3, Orientation::Landscape)).unwrap();
     for (name, lines) in [("legal_owner", 1), ("general_tolerances", 2)] {
         let i = block.cells.iter().position(|c| c.name == name).unwrap();
@@ -362,7 +433,7 @@ fn the_wrapped_cells_hold_the_lines_the_plan_gives_them() {
 fn hostile_definitions_are_refused() {
     let a3 = iso(PaperSize::A3, Orientation::Landscape);
     let with = |change: &dyn Fn(&mut TitleBlock)| {
-        let mut block = default_block();
+        let mut block = iso_7200_block();
         change(&mut block);
         block
     };
@@ -485,10 +556,10 @@ fn hostile_definitions_are_refused() {
     // And their limits are accepted.
     let accepted = [
         many(MAX_CELLS),
-        TitleBlock { size_mm: Vec2::new(1.0, 1.0), cells: vec![], ..default_block() },
-        TitleBlock { size_mm: Vec2::new(1000.0, 1000.0), cells: vec![], ..default_block() },
+        TitleBlock { size_mm: Vec2::new(1.0, 1.0), cells: vec![], ..iso_7200_block() },
+        TitleBlock { size_mm: Vec2::new(1000.0, 1000.0), cells: vec![], ..iso_7200_block() },
         // The widest outline on its own: the default's text doesn't fit inside a 10 mm line.
-        TitleBlock { outline_line_mm: 10.0, cells: vec![], ..default_block() },
+        TitleBlock { outline_line_mm: 10.0, cells: vec![], ..iso_7200_block() },
         with(&|b| b.cell_line_mm = 1e-9),
         with(&named("a")),
         with(&named("title_2")),
@@ -508,7 +579,7 @@ fn hostile_definitions_are_refused() {
 
 #[test]
 fn a_block_round_trips_through_json_and_unknown_fields_are_refused() {
-    let block = default_block();
+    let block = iso_7200_block();
     let value = serde_json::to_value(&block).unwrap();
     assert_eq!(value["size_mm"], json!([180.0, 61.0]));
     assert_eq!((value["outline_line_mm"].clone(), value["cell_line_mm"].clone()), (json!(0.7), json!(0.35)));
@@ -564,7 +635,7 @@ fn a_block_round_trips_through_json_and_unknown_fields_are_refused() {
 
 #[test]
 fn a_drawing_border_that_isnt_finite_holds_no_block() {
-    let block = default_block();
+    let block = iso_7200_block();
     let a3 = iso(PaperSize::A3, Orientation::Landscape);
     for drawing_border in [Aabb2::EMPTY, rect(410.0, 10.0, 10.0, 287.0), rect(f64::NAN, 10.0, 410.0, 287.0), rect(10.0, 10.0, f64::INFINITY, 287.0)] {
         let sheet = SheetLayout { drawing_border, ..a3.clone() };
@@ -585,7 +656,7 @@ fn fuzzed_definitions_never_panic_and_an_accepted_one_lays_out_inside_its_outlin
     let mut rng = Lcg(0x7b1c);
     let (mut accepted, mut laid_out) = (0, 0);
     for _ in 0..6000 {
-        let mut block = default_block();
+        let mut block = iso_7200_block();
         for _ in 0..1 + (rng.unit() * 3.0) as usize {
             let i = (rng.unit() * 18.0) as usize % 18;
             let n = if rng.unit() < 0.3 { NUMBERS[(rng.unit() * 9.0) as usize % 9] } else { (rng.unit() - 0.5) * 20.0 };
@@ -639,12 +710,12 @@ fn fuzzed_definitions_never_panic_and_an_accepted_one_lays_out_inside_its_outlin
     assert!(accepted > 400 && laid_out > 200, "{accepted} accepted, {laid_out} laid out");
 }
 
-/// The built-in block's eighteen cells, by name: the twelve of the layout approved on #3875, then
-/// ISO 7200's six (#20121). The legal owner is the drawing's `organization`, and the general
+/// The ISO 7200 block's nineteen cells, by name: the twelve of the layout approved on #3875, then
+/// ISO 7200's six and the units (#20121). The legal owner is the drawing's `organization`, and the general
 /// tolerances start empty, for a shop's own.
 #[test]
-fn the_built_in_blocks_cells() {
-    let block = default_block();
+fn the_iso_7200_blocks_cells() {
+    let block = iso_7200_block();
     let names: Vec<&str> = block.cells.iter().map(|c| c.name.as_str()).collect();
     let expected = [
         "title",
@@ -684,7 +755,7 @@ fn the_built_in_blocks_cells() {
 #[test]
 fn the_built_in_blocks_lines_on_a3() {
     let sheet = iso(PaperSize::A3, Orientation::Landscape);
-    let group = default_block().layout(&sheet).unwrap().paper(7);
+    let group = iso_7200_block().layout(&sheet).unwrap().paper(7);
     assert_eq!((group.object, group.kind), (7, ObjectKind::TitleBlock));
     let drawn: Vec<(Vec<[f64; 4]>, bool, f64)> = group
         .items
@@ -706,13 +777,13 @@ fn the_built_in_blocks_lines_on_a3() {
         line(230.0, 34.0, 410.0, 34.0),
         line(230.0, 24.0, 410.0, 24.0),
         line(252.0, 59.0, 252.0, 71.0),
-        line(283.0, 24.0, 283.0, 34.0),
+        line(289.0, 24.0, 289.0, 34.0),
         line(294.0, 59.0, 294.0, 71.0),
         line(310.0, 34.0, 310.0, 59.0),
         line(324.0, 59.0, 324.0, 71.0),
-        line(336.0, 24.0, 336.0, 34.0),
         line(342.0, 10.0, 342.0, 24.0),
         line(342.0, 59.0, 342.0, 71.0),
+        line(348.0, 24.0, 348.0, 34.0),
         line(362.0, 59.0, 362.0, 71.0),
         line(380.0, 24.0, 380.0, 59.0),
         line(388.0, 59.0, 388.0, 71.0),
@@ -727,7 +798,7 @@ fn the_built_in_blocks_lines_on_a3() {
 /// line are one stroke: two cells side by side over one as wide as both, with a gap beside it.
 #[test]
 fn edges_that_overlap_along_a_line_are_one_stroke() {
-    let mut block = default_block();
+    let mut block = iso_7200_block();
     let at = |name: &str, block: &TitleBlock| block.cells.iter().position(|c| c.name == name).unwrap();
     // Leave only the title and identification cells, the title 10 mm short of the left side.
     block.cells.retain(|c| c.name == "title" || c.name == "identification_number");
@@ -772,7 +843,7 @@ fn a_symbol_cell_takes_the_largest_size_that_fits() {
 /// only that it holds the symbol, and an angle written into it is refused.
 #[test]
 fn the_built_in_blocks_projection_cell_holds_the_3_5_mm_symbol() {
-    let block = default_block();
+    let block = iso_7200_block();
     let layout = block.layout(&iso(PaperSize::A3, Orientation::Landscape)).unwrap();
     let cell = cell_named(&block, &layout, "projection");
     assert!(near(cell.value_box, rect(381.175, 45.175, 408.65, 54.325)), "{:?}", cell.value_box);
@@ -792,7 +863,7 @@ fn the_built_in_blocks_projection_cell_holds_the_3_5_mm_symbol() {
 #[test]
 fn a_cell_with_the_old_smallest_room_still_holds_a_symbol() {
     // The built-in block's projection cell cut to 17.925 mm wide under a 4.3 mm label.
-    let mut block = default_block();
+    let mut block = iso_7200_block();
     block.cells[11].label = Some(Label { text: PaperText::typed("Projection"), cap_mm: 4.3, align: CellAlign::Left });
     block.cells[11].rect_mm[0] = -17.925;
     block.validate().unwrap();
@@ -805,7 +876,7 @@ fn a_cell_with_the_old_smallest_room_still_holds_a_symbol() {
 
 #[test]
 fn mass_unit_round_trips_and_invalid_values_are_refused() {
-    let base = serde_json::to_value(default_block()).unwrap();
+    let base = serde_json::to_value(iso_7200_block()).unwrap();
     let mass_at = "/cells/8/kind/text";
     assert!(base.pointer(mass_at).unwrap().get("mass_unit").is_none(), "omitted when None");
 

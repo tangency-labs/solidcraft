@@ -2872,7 +2872,7 @@ fn every_word_a_drawing_prints_comes_from_its_language() {
     let region = json!({"circle": {"centre": [0.0, 0.0], "radius": 5.0}});
     run(&mut s, "drawing.view.detail", json!({"parent": front, "boundary": region, "place": {"at": [300.0, 100.0]}}));
     for size in PaperSize::ALL {
-        for block in ["built-in", "compact"] {
+        for block in ["built-in", "iso-7200", "compact"] {
             let paper = serde_json::to_value(SheetSize::Standard(size)).unwrap();
             run(&mut s, "drawing.sheet.add", json!({"size": paper, "orientation": "landscape", "title_block": block}));
         }

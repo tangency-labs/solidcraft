@@ -17,6 +17,8 @@
 //!   same value;
 //! - **drawing:** `name`, `number` (its `part_number` property: the drawing's identification
 //!   number; without one, the part number of the component the sheet documents, else its name),
+//!   `file_name` (the name of the file the drawing is in, without its extension: its own drawing file's,
+//!   else the design's; nothing until it is saved, #22084),
 //!   `organization`, `author`, `project` (each its own property, else the documented component's),
 //!   `language` (its language code in capitals, `EN`), `units` (the drawing's resolved primary length
 //!   unit, such as `mm` or `in`), and `properties.<key>` (any of its properties);
@@ -45,7 +47,10 @@ const COMPONENT: [&str; 7] = ["name", "part_number", "description", "revision", 
 pub const SHEET_METAL: [&str; 6] = ["bend_radius", "flat_length", "flat_width", "k_factor", "sheet_rule", "thickness"];
 /// The decimals a sheet metal length is shown with: a new dimension's.
 const SHEET_DECIMALS: u8 = 2;
-const DRAWING: [&str; 7] = ["name", "number", "organization", "author", "project", "language", "units"];
+const DRAWING: [&str; 8] = ["name", "number", FILE_NAME, "organization", "author", "project", "language", "units"];
+/// The drawing's field that names the file it is in ([`Values::file_name`]). Releases up to 0.70 don't have
+/// it, so a title block is saved without it ([`super::words`]).
+pub(super) const FILE_NAME: &str = "file_name";
 const SHEET: [&str; 4] = ["name", "number", "count", "scale"];
 /// Before a property's name: the field reads that property.
 const PROPERTIES: &str = "properties.";
@@ -240,6 +245,8 @@ pub struct Values<'a> {
     pub component: Documented<'a>,
     /// The design's length unit (such as `"mm"` or `"in"`), read when `drawing.units` follows the model.
     pub model_units: Option<&'a str>,
+    /// The name of the file the drawing is in, without its extension: none until it is saved.
+    pub file_name: Option<&'a str>,
     /// A placed symbol's answers to its prompts, by key: none for anything else.
     pub answers: Option<&'a BTreeMap<String, String>>,
 }
@@ -309,6 +316,7 @@ impl Values<'_> {
                 "organization" | "author" | "project" => {
                     d.properties.text(key).or_else(|| self.component.component().and_then(|c| c.metadata.text(key))).map(str::to_string)
                 }
+                FILE_NAME => self.file_name.map(str::to_string),
                 "language" => Some(d.language.to_uppercase()),
                 "units" => match &d.units {
                     super::Units::Fixed { unit } => Some(unit.clone()),

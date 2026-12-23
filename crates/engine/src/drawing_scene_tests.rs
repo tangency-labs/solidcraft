@@ -1376,7 +1376,7 @@ fn a_title_block_reads_name_split_properties_through_rename_undo_and_reopen() {
     let drawing = s.open_drawing.unwrap();
     let record = s.drawing("test").unwrap();
     let (sheet, source) = (record.sheets[0].id, record.sources[0].id);
-    let mut block = solidcraft_geom::title_block::default_block();
+    let mut block = solidcraft_geom::title_block::iso_7200_block();
     for (cell, property) in [("identification_number", "Num"), ("title", "Name")] {
         let cell = block.cells.iter_mut().find(|c| c.name == cell).unwrap();
         let CellKind::Text(text) = &mut cell.kind else { panic!("expected a text cell") };

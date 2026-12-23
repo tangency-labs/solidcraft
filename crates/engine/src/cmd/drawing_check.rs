@@ -14,14 +14,16 @@ use std::sync::Arc;
 use cad_values::Vec2;
 use serde_json::Value;
 use solidcraft_doc::bom::Tree;
-use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::coverage;
 use solidcraft_doc::drawing::dimension::Status;
 use solidcraft_doc::drawing::fields::Values;
+use solidcraft_doc::drawing::{Drawing, Sheet};
 use solidcraft_doc::{ModelState, ids};
+use solidcraft_geom::cell::Warning;
 use solidcraft_geom::paper::text::Font;
 use solidcraft_geom::paper::{Group, Item, MAX_RECORDS, ObjectKind, Scene};
 use solidcraft_geom::{Aabb2, EPS};
+use solidcraft_sketch::PaperFonts;
 
 use super::CommandSpec;
 use crate::drawing_dimension_paper::{path_over, shares_area};
@@ -33,7 +35,7 @@ use crate::schema::drawing_check::{
     ViewRecords,
 };
 use crate::schema::{TypedContract, output_schema_for};
-use crate::title_block_text;
+use crate::title_block_text::{self, CellText, Note};
 use crate::{EngineError, Result, Session};
 
 const CHECK: &str = "drawing.check";
@@ -46,7 +48,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CHECK, "Check Drawing",
     .doc_only()
     .contract(&CONTRACT)
     .output(output_schema_for::<CheckResult>)
-    .params("sheet?: id or name (default: every sheet) → {sheet?, findings: [{kind, sheet, object: {kind: view|sketch|fill|dimension|centre_line|centre_mark|balloon|note|symbol|table|image|title_block|view_label|revision_tag|feature_frame|datum_feature, id}, cell?, field?, item?, why}], counts: [{kind, count}], coverage: [{feature, name, state, by?: [{kind: dimension|note, id}], why?}], coverage_counts: [{state, count}], records: [{sheet, records, limit, views: [{view, records}]}]}: what makes the drawing wrong or incomplete, in sheet order, then by the record each names. kind is one of a closed list: lost, ambiguous, unmeasurable, suppressed, failed (a dimension, balloon, note or placed symbol whose reference isn't found as one thing, can't be measured, or depends on a suppressed or failed feature; failed is also a view, centre annotation, feature control frame or datum feature that can't be drawn, or a refused sheet note; an automatic centre mark failure names its view), overridden (a dimension whose text is typed over its value, or a title block cell whose typed text hides a value), out_of_date (a view, a dimension, balloon or note on a view, or a sketch or fill on the sheet, that a deferred drawing shows as it last was), nothing_shown (a view with nothing to measure), empty_field (a title block field with no value, as source.key; a revision field only once the drawing has a revision row; a cell whose typed text fills it is none; or a placed symbol's, each once, a prompt it doesn't answer as prompt.key), not_ballooned (a row of a parts list on the sheet that no balloon points at, by item), outside_sheet (a view or an automatically placed view label outside the drawing space or over the title block; other objects off the paper), overlapping_views (a view whose boundary shares paper area with another view on the same sheet, or a dimension drawn over another view than its own, its lines passing inside that view's boundary or its texts sharing area with it; why lists the other views' ids in numeric order; edge and corner contact is allowed), missing_datum (a feature control frame naming a datum letter no datum feature has), invalid_frame (a frame whose grammar the drawing's GD&T standard or its pick refuses), duplicate_datum (a datum feature whose letters another has too); a frame or datum feature's lost or ambiguous reference is lost or ambiguous as a dimension's is. coverage lists each feature of the design in timeline order, apart from the findings: covered (a dimension or note points at a face it made: an edge covers the latest feature among the faces it separates, a corner the latest among its edges' faces, a pattern's copy the pattern; by lists them), not_covered (a view draws a face it made, named from exact history, and nothing points at it), unknown (the faces a view draws of it aren't named from exact history), not_applicable (it is suppressed or rolled back, only reference parts draw it, or no view draws a face it made: a sketch, a plane). Coverage says a dimension or a note points at a feature, not that it is fully dimensioned. With sheet, the findings and the coverage are of that sheet only, and sheet echoes its id. The sheet is read as an export reads it: a deferred drawing is checked as it shows the model, with what it shows as it last was listed. Read-only: nothing is drawn or saved, and the same drawing always gives the same answer.")];
+    .params("sheet?: id or name (default: every sheet) → {sheet?, findings: [{kind, sheet, object: {kind: view|sketch|fill|dimension|centre_line|centre_mark|balloon|note|symbol|table|image|title_block|view_label|revision_tag|feature_frame|datum_feature, id}, cell?, field?, item?, why}], counts: [{kind, count}], coverage: [{feature, name, state, by?: [{kind: dimension|note, id}], why?}], coverage_counts: [{state, count}], records: [{sheet, records, limit, views: [{view, records}]}]}: what makes the drawing wrong or incomplete, in sheet order, then by the record each names. kind is one of a closed list: lost, ambiguous, unmeasurable, suppressed, failed (a dimension, balloon, note or placed symbol whose reference isn't found as one thing, can't be measured, or depends on a suppressed or failed feature; failed is also a view, centre annotation, feature control frame or datum feature that can't be drawn, or a refused sheet note; an automatic centre mark failure names its view), overridden (a dimension whose text is typed over its value, or a title block cell whose typed text hides a value), out_of_date (a view, a dimension, balloon or note on a view, or a sketch or fill on the sheet, that a deferred drawing shows as it last was), nothing_shown (a view with nothing to measure), empty_field (a title block field with no value, as source.key; a revision field only once the drawing has a revision row; a cell whose typed text fills it is none; or a placed symbol's, each once, a prompt it doesn't answer as prompt.key), text_cut (a title block cell whose text doesn't fit even set smaller, and is cut), not_ballooned (a row of a parts list on the sheet that no balloon points at, by item), outside_sheet (a view or an automatically placed view label outside the drawing space or over the title block; other objects off the paper), overlapping_views (a view whose boundary shares paper area with another view on the same sheet, or a dimension drawn over another view than its own, its lines passing inside that view's boundary or its texts sharing area with it; why lists the other views' ids in numeric order; edge and corner contact is allowed), missing_datum (a feature control frame naming a datum letter no datum feature has), invalid_frame (a frame whose grammar the drawing's GD&T standard or its pick refuses), duplicate_datum (a datum feature whose letters another has too); a frame or datum feature's lost or ambiguous reference is lost or ambiguous as a dimension's is. coverage lists each feature of the design in timeline order, apart from the findings: covered (a dimension or note points at a face it made: an edge covers the latest feature among the faces it separates, a corner the latest among its edges' faces, a pattern's copy the pattern; by lists them), not_covered (a view draws a face it made, named from exact history, and nothing points at it), unknown (the faces a view draws of it aren't named from exact history), not_applicable (it is suppressed or rolled back, only reference parts draw it, or no view draws a face it made: a sketch, a plane). Coverage says a dimension or a note points at a feature, not that it is fully dimensioned. With sheet, the findings and the coverage are of that sheet only, and sheet echoes its id. The sheet is read as an export reads it: a deferred drawing is checked as it shows the model, with what it shows as it last was listed. Read-only: nothing is drawn or saved, and the same drawing always gives the same answer.")];
 
 fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let request: CheckParams = crate::schema::read(CHECK, p)?;
@@ -401,16 +403,26 @@ fn gdt(s: &Session, d: &Drawing, sheets: &[u64]) -> Vec<Finding> {
     out
 }
 
-/// The title block fields on `sheets` with no value, the cells whose typed text hides one, the
-/// placed symbols' fields with no value, and the rows of their parts lists that no balloon points
+/// The cells of `sheet`'s title block whose text, as `cells` gives it, is cut to fit on paper.
+fn cut_cells(d: &Drawing, sheet: &Sheet, cells: &[CellText]) -> BTreeSet<String> {
+    // A block with no layout is a drawing's own error, which `Drawing::validate` names.
+    let Some((block, placed)) = sheet.title_block.as_ref().zip(d.sheet_title_block_layout(sheet).ok().flatten()) else { return BTreeSet::new() };
+    let laid = title_block_text::lay(block, &placed, &PaperFonts::new(&d.font, &d.language, true), cells, &d.language, d.dates);
+    laid.notes.into_iter().filter(|(_, note)| *note == Note::Fit(Warning::Clipped)).map(|(cell, _)| cell).collect()
+}
+
+/// The title block fields on `sheets` with no value, the cells whose typed text hides one or whose text
+/// is cut to fit ([`cut_cells`]), the placed symbols' fields with no value, and the rows of their parts lists that no balloon points
 /// at: one tree for the drawing, so each component is weighed and listed once.
 fn fields_and_rows(s: &Session, d: &Drawing, sheets: &[u64]) -> Vec<Finding> {
     let state = s.model.state();
     let mut tree = Tree::new(&s.doc, &state);
     let mut out = Vec::new();
     for (at, sheet) in d.sheets.iter().enumerate().filter(|(_, sheet)| sheets.contains(&sheet.id)) {
+        let mut cells = Vec::new();
         title_block_text::shown_with(s, &mut tree, d, at, |cell, content, values| {
             let block = object(CheckedKind::TitleBlock, sheet.id);
+            cells.push(cell.clone());
             match cell.replaced {
                 // Typed text over an empty value fills the cell: nothing is hidden.
                 Some(hidden) if !hidden.is_empty() => {
@@ -425,6 +437,11 @@ fn fields_and_rows(s: &Session, d: &Drawing, sheets: &[u64]) -> Vec<Finding> {
                 })),
             }
         });
+        for name in cut_cells(d, sheet, &cells) {
+            let block = object(CheckedKind::TitleBlock, sheet.id);
+            let why = "its text doesn't fit the cell and is cut".into();
+            out.push(Finding { cell: Some(name), ..finding(FindingKind::TextCut, sheet.id, block, why) });
+        }
     }
     // A placement's texts read their sheet's fields as a note's do, and its prompts from its answers:
     // each field with no value once, however many of its texts read it.

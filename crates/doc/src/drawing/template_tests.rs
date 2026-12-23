@@ -29,8 +29,7 @@ fn note(d: &Drawing) -> Option<&PaperText> {
 /// Every built-in is a template on its ISO paper, lying flat (A4 too), with the ISO border and the
 /// built-in title block, a part's with the part note over its general tolerances and an assembly's
 /// with the assembly note, the same bytes each time it is made. Each size comes as both. The notes
-/// and document types are built-in messages (#19884), so they print in the drawing's language. Another
-/// name is none.
+/// are built-in messages (#19884), so they print in the drawing's language. Another name is none.
 #[test]
 fn every_built_in_is_a_template_on_its_paper() {
     let mut seen = BTreeSet::new();
@@ -43,12 +42,11 @@ fn every_built_in_is_a_template_on_its_paper() {
         let (size, kind) = name.strip_prefix("iso-").unwrap().split_once('-').unwrap();
         let want = PaperText::built_in(if kind == "assembly" { ASSEMBLY_NOTE } else { PART_NOTE });
         assert_eq!((note(&d), assembly(name)), (Some(&want), Some(kind == "assembly")), "{name}");
-        let want = PaperText::built_in(if kind == "assembly" { ASSEMBLY_TYPE } else { PART_TYPE });
-        assert_eq!(d.sheets[0].title_block_overrides.get("document_type"), Some(&want), "{name}: its document type");
+        assert_eq!(d.sheets[0].title_block_overrides.len(), 1, "{name}: its note alone");
         // Saved as its English, which the last release reads, with the message beside the record.
         let saved: serde_json::Value = serde_json::from_str(&d.to_json().unwrap()).unwrap();
         let english = crate::drawing::words::english(want.message().unwrap()).unwrap();
-        assert_eq!(saved["sheets"][0]["title_block_overrides"]["document_type"], english, "{name}");
+        assert_eq!(saved["sheets"][0]["title_block_overrides"]["general_tolerances"], english, "{name}");
         assert_eq!(Drawing::from_json(&d.to_json().unwrap()).unwrap(), d, "{name}: read back as its message");
         let SheetSize::Standard(paper) = sheet.sheet.size else { panic!("{name}: a standard size") };
         assert_eq!(serde_json::to_value(paper).unwrap(), serde_json::json!(size), "{name}");
@@ -137,7 +135,7 @@ fn a_template_applied_gives_each_sheet_its_format() {
     let (applied, changed) = apply(&d, &renamed, &mut IdSource::seeded(1)).unwrap();
     assert_eq!(changed[0], Restyled { sheet: ids[0], paper: false, border: false, title_block: true, format: false, lost: vec!["finish".into()] });
     let kept: Vec<&str> = applied.sheets[0].title_block_overrides.keys().map(String::as_str).collect();
-    assert_eq!(kept, ["document_type", "general_tolerances", "material"], "the template's built-in note stays too: its cell is still there");
+    assert_eq!(kept, ["general_tolerances", "material"], "the template's built-in note stays too: its cell is still there");
     assert!(apply(&d, &plate(), &mut IdSource::seeded(1)).unwrap_err().to_string().starts_with("a template draws no design"));
 }
 
@@ -204,11 +202,8 @@ fn a_lost_property_a_formats_note_reads_comes_back() {
 fn a_drawing_saved_before_the_iso_7200_cells_keeps_its_block_and_prints_no_labels() {
     let mut old = made("iso-a3-part");
     let sheet = Arc::make_mut(&mut old.sheets[0]);
-    let mut block = sheet.title_block.clone().unwrap();
-    block.cells.retain(|cell| cell.rect_mm[1] < 49.0);
-    block.size_mm.y = 49.0;
+    let block = title_block::compact_block();
     sheet.title_block = Some(block.clone());
-    sheet.title_block_overrides.remove("document_type");
     let mut value: serde_json::Value = serde_json::from_str(&old.to_json().unwrap()).unwrap();
     // The border as an older release saved it: no `zone_labels`.
     let border = value["sheets"][0]["border"].as_object_mut().unwrap();

@@ -639,7 +639,7 @@ fn a_drawing_of_the_design_is_kept_in_it_and_opened() {
     assert!(d.sheets[0].border.is_some(), "the ISO border");
     let built_in = template::built_in(template::default_for(false)).unwrap().unwrap();
     assert_eq!(d.sheets[0].title_block, built_in.sheets[0].title_block, "the built-in block");
-    assert_eq!(sheet["title_block"]["size_mm"], json!([180.0, 61.0]));
+    assert_eq!(sheet["title_block"]["size_mm"], json!([150.0, 40.0]));
     assert_eq!((s.doc.drawings.len(), s.open_drawing), (1, Some(d.id)));
     assert_eq!((s.undo.len(), s.undo.last().map(|u| u.part)), (undo + 1, Some(None)), "a step of the model");
     assert_eq!((s.evaluations, &s.doc.features), (evaluations, &features), "nothing evaluated, the model as it was");
@@ -654,8 +654,7 @@ fn a_drawing_of_the_design_is_kept_in_it_and_opened() {
 }
 
 /// A new drawing's first sheet documents the design it draws (#19009), so its title block shows the
-/// design's name, material and mass, and the design's name as its number until the drawing has one,
-/// also with standard views, a sheet named or no title block,
+/// design's name, material and mass, and no reference until the design is saved, also with standard views, a sheet named or no title block,
 /// and after a template is applied. A template saved from it still documents nothing.
 #[test]
 fn a_new_drawings_title_block_shows_the_design() {
@@ -669,7 +668,7 @@ fn a_new_drawings_title_block_shows_the_design() {
     let made = run(&mut s, "drawing.create", json!({}));
     assert_eq!(made["sheets"][0]["documents"], own(&s));
     assert_eq!(cell(&made, "title"), json!(s.doc.name));
-    assert_eq!(cell(&made, "identification_number"), json!(s.doc.name), "the design's name until the drawing has a number");
+    assert_eq!(cell(&made, "reference"), json!(""), "in no file yet");
     assert_eq!(cell(&made, "material"), json!("Steel"));
     let mass = cell(&made, "mass");
     assert!(mass.as_str().is_some_and(|mass| mass.ends_with(" kg") && mass != "0.00 kg"), "{mass}");

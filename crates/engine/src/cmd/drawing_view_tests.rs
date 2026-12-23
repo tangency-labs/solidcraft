@@ -1189,6 +1189,7 @@ fn a_flat_view_given_no_place_goes_where_the_title_block_leaves_it_largest() {
     let size = flat_size(&mut s);
     assert!((size.x - 100.0).abs() < 1e-6 && size.y > 75.0 && size.y < 86.0, "{size:?}");
     run(&mut s, "drawing.template.apply", json!({"template": "iso-a4-part"}));
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": "iso-7200"}));
     let (id, reply) = flat_view(&mut s, json!({"sheet": "Sheet 1"}));
     assert_eq!((reply["scale"]["text"].as_str(), reply["scale"]["fitted"].as_bool()), (Some("1:1"), Some(true)), "{reply}");
     let (on_sheet, centre) = boundary(&reply);

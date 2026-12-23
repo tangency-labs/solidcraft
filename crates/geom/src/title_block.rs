@@ -116,8 +116,9 @@ pub struct TextCell {
     /// Which mass unit `component.mass` shows in this cell (`kg` when not given).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mass_unit: Option<MassUnit>,
-    /// A date's cell prints the drawing's date format (`DD/MM/YYYY`) small beside its label (#22084). Only
-    /// a block made since that hint says so: one saved before has no such field, and prints as it did.
+    /// A date's cell prints the drawing's date format (`DD/MM/YYYY`) small under its date (#22084), where
+    /// the cell has room for it. Only a block made since that hint says so: one saved before has no such
+    /// field, and prints as it did.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub date_format: bool,
 }
@@ -181,91 +182,131 @@ fn symbol_size(room: Vec2) -> Option<f64> {
     SYMBOL_SIZES_MM.into_iter().rev().find(|h| 5.5 * h <= room.x && 2.5 * h <= room.y)
 }
 
-/// The built-in block, 180 x 61 mm: the twelve cells of the layout approved on #3875 and, above
-/// them in a 12 mm row (a 10 mm one, on the block's top edge, would leave no room under a thick
-/// line), the six ISO 7200 fields a drawing sent to a shop carries (#20121) plus the primary linear
-/// units declaration (ASME Y14.5-2018 §1.6; ISO 129-1): scale, document type, status, language,
-/// revision, units and department, each under a 2.5 mm label. Values come from the component the
-/// sheet documents, the drawing, its newest revision and the sheet; the legal owner is the
-/// drawing's `organization`, the scale is the sheet's, the language and units are the drawing's
-/// and the revision is the newest revision row's. The general tolerances, the document type, the
-/// status and the department start empty, for a shop's own. Each label is the built-in message named
-/// after its cell (`drawing.paper.cell.legal_owner`, "Legal owner" in English), so it prints in the
-/// drawing's language.
+/// The built-in block, 150 x 40 mm (#22084): fifteen cells in four rows, small enough to leave an A4
+/// sheet its room. Labels are 1.8 mm high (ISO 3098-0's smallest lettering), values 2.5 mm, and the title
+/// and the reference, which share the bottom row, 3.5 mm. Values come from the component the sheet
+/// documents, the drawing, its newest revision and the sheet, as in [`iso_7200_block`]; the title is the
+/// documented component's name and the reference is the name of the file the drawing is in
+/// (`drawing.file_name`). The general tolerances start empty, for a shop's own.
+///
+/// It is narrower than ISO 7200's 180 mm and leaves out its identification number and document type, and
+/// the revision, the status and the department: [`iso_7200_block`] has them all.
 pub fn default_block() -> TitleBlock {
+    use CellAlign::{Centre, Left, Start};
+    use Source::{Component, Drawing, Revision, Sheet};
+    let (whole, wrap) = (Fit::default(), Fit { wrap: true, ..Fit::default() });
+    let mut date = text_value(2.5, Left, most(10), vec![field(Revision, "date")]);
+    if let CellKind::Text(cell) = &mut date {
+        cell.date_format = true;
+    }
+    let cells = [
+        ("title", [-150.0, 0.0, -70.0, 10.0], text_value(3.5, Start, title_fit(), vec![field(Component, "name")])),
+        ("reference", [-70.0, 0.0, 0.0, 10.0], text_value(3.5, Start, whole, vec![field(Drawing, "file_name")])),
+        ("created_by", [-150.0, 10.0, -103.0, 20.0], text_value(2.5, Start, most(20), vec![field(Revision, "designer")])),
+        ("approved_by", [-103.0, 10.0, -56.0, 20.0], text_value(2.5, Start, most(20), vec![field(Revision, "checker")])),
+        // Tall enough for the date with its format under it.
+        ("date_of_issue", [-56.0, 10.0, -28.0, 20.0], date),
+        ("units", [-28.0, 10.0, 0.0, 20.0], text_value(2.5, Centre, most(8), vec![field(Drawing, "units")])),
+        ("material", [-150.0, 20.0, -101.0, 27.9], text_value(2.5, Start, whole, vec![field(Component, "material")])),
+        ("finish", [-101.0, 20.0, -60.0, 27.9], text_value(2.5, Start, whole, vec![field(Component, "finish")])),
+        ("mass", [-60.0, 20.0, -40.5, 27.9], text_value(2.5, Centre, whole, vec![field(Component, "mass")])),
+        ("scale", [-40.5, 20.0, -26.5, 27.9], text_value(2.5, Centre, most(9), vec![field(Sheet, "scale")])),
+        ("language", [-26.5, 20.0, -13.0, 27.9], text_value(2.5, Centre, most(5), vec![field(Drawing, "language")])),
+        ("sheet", [-13.0, 20.0, 0.0, 27.9], text_value(2.5, Centre, most(9), sheet_of_count())),
+        // Two lines of 2.5 mm just fit under these labels.
+        ("legal_owner", [-150.0, 27.9, -98.0, 40.0], text_value(2.5, Start, wrap, vec![field(Drawing, "organization")])),
+        ("general_tolerances", [-98.0, 27.9, -18.0, 40.0], text_value(2.5, Start, wrap, Vec::new())),
+        ("projection", [-18.0, 27.9, 0.0, 40.0], CellKind::ProjectionSymbol),
+    ];
+    built_in(Vec2::new(150.0, 40.0), 1.8, cells)
+}
+
+/// The ISO 7200 block, 180 x 61 mm, the built-in one until #22084: the twelve cells of the layout
+/// approved on #3875 and, above them in a 12 mm row (a 10 mm one, on the block's top edge, would leave
+/// no room under a thick line), the six ISO 7200 fields a drawing sent to a shop carries (#20121) plus
+/// the primary linear units declaration (ASME Y14.5-2018 §1.6; ISO 129-1): scale, document type,
+/// status, language, revision, units and department, each under a 2.5 mm label. Values come from the
+/// component the sheet documents, the drawing, its newest revision and the sheet; the legal owner is
+/// the drawing's `organization`, the scale is the sheet's, the language and units are the drawing's
+/// and the revision is the newest revision row's. The general tolerances, the document type, the
+/// status and the department start empty, for a shop's own.
+pub fn iso_7200_block() -> TitleBlock {
     // Words start at the drawing's start side (#22084); the numbers and the codes keep a side of the
     // paper: the drawing's number, the date, the sheet, the mass, the scale, the language, the
     // revision and the units.
     use CellAlign::{Centre, Left, Start};
     use Source::{Component, Drawing, Revision, Sheet};
-    let field = |source, key: &str| Part::Field { source, key: key.into(), format: Format::default() };
-    let text = |cap_mm, align, fit, parts| {
-        CellKind::Text(TextCell { content: Content(parts), cap_mm, align, fit, image: None, mass_unit: None, date_format: false })
-    };
-    let most = |n| Fit { max_chars: Some(n), ..Fit::default() };
     let (whole, wrap) = (Fit::default(), Fit { wrap: true, ..Fit::default() });
-    let title = Fit { max_chars: Some(25), wide_max_chars: Some(30), wrap: false };
-    let sheet = vec![field(Source::Sheet, "number"), Part::Text("/".into()), field(Source::Sheet, "count")];
-    let mut date = text(3.5, Left, most(10), vec![field(Revision, "date")]);
-    if let CellKind::Text(cell) = &mut date {
-        cell.date_format = true;
-    }
     let cells = [
-        ("title", [-180.0, 0.0, -68.0, 14.0], text(5.0, Start, title, vec![field(Component, "name")])),
-        ("identification_number", [-68.0, 0.0, 0.0, 14.0], text(5.0, Left, most(16), vec![field(Drawing, "number")])),
-        ("created_by", [-180.0, 14.0, -127.0, 24.0], text(3.5, Start, most(20), vec![field(Revision, "designer")])),
-        ("approved_by", [-127.0, 14.0, -74.0, 24.0], text(3.5, Start, most(20), vec![field(Revision, "checker")])),
-        // Wide enough for its label and the date format beside it in every language the app has.
-        ("date_of_issue", [-74.0, 14.0, -30.0, 24.0], date),
-        ("sheet", [-30.0, 14.0, 0.0, 24.0], text(3.5, Centre, most(9), sheet)),
-        ("material", [-180.0, 24.0, -100.0, 34.0], text(3.5, Start, whole, vec![field(Component, "material")])),
-        ("finish", [-100.0, 24.0, -30.0, 34.0], text(3.5, Start, whole, vec![field(Component, "finish")])),
-        ("mass", [-30.0, 24.0, 0.0, 34.0], text(3.5, Centre, whole, vec![field(Component, "mass")])),
-        ("legal_owner", [-180.0, 34.0, -100.0, 49.0], text(3.5, Start, wrap, vec![field(Drawing, "organization")])),
-        ("general_tolerances", [-100.0, 34.0, -30.0, 49.0], text(2.5, Start, wrap, Vec::new())),
+        ("title", [-180.0, 0.0, -68.0, 14.0], text_value(5.0, Start, title_fit(), vec![field(Component, "name")])),
+        ("identification_number", [-68.0, 0.0, 0.0, 14.0], text_value(5.0, Left, most(16), vec![field(Drawing, "number")])),
+        ("created_by", [-180.0, 14.0, -121.0, 24.0], text_value(3.5, Start, most(20), vec![field(Revision, "designer")])),
+        ("approved_by", [-121.0, 14.0, -62.0, 24.0], text_value(3.5, Start, most(20), vec![field(Revision, "checker")])),
+        ("date_of_issue", [-62.0, 14.0, -30.0, 24.0], text_value(3.5, Left, most(10), vec![field(Revision, "date")])),
+        ("sheet", [-30.0, 14.0, 0.0, 24.0], text_value(3.5, Centre, most(9), sheet_of_count())),
+        ("material", [-180.0, 24.0, -100.0, 34.0], text_value(3.5, Start, whole, vec![field(Component, "material")])),
+        ("finish", [-100.0, 24.0, -30.0, 34.0], text_value(3.5, Start, whole, vec![field(Component, "finish")])),
+        ("mass", [-30.0, 24.0, 0.0, 34.0], text_value(3.5, Centre, whole, vec![field(Component, "mass")])),
+        ("legal_owner", [-180.0, 34.0, -100.0, 49.0], text_value(3.5, Start, wrap, vec![field(Drawing, "organization")])),
+        ("general_tolerances", [-100.0, 34.0, -30.0, 49.0], text_value(2.5, Start, wrap, Vec::new())),
         ("projection", [-30.0, 34.0, 0.0, 49.0], CellKind::ProjectionSymbol),
-        ("scale", [-180.0, 49.0, -158.0, 61.0], text(3.5, Centre, most(9), vec![field(Sheet, "scale")])),
-        ("document_type", [-158.0, 49.0, -116.0, 61.0], text(3.5, Start, most(24), Vec::new())),
-        ("document_status", [-116.0, 49.0, -86.0, 61.0], text(3.5, Start, most(16), Vec::new())),
-        ("language", [-86.0, 49.0, -68.0, 61.0], text(3.5, Centre, most(5), vec![field(Drawing, "language")])),
-        ("revision", [-68.0, 49.0, -48.0, 61.0], text(3.5, Centre, most(6), vec![field(Revision, "revision")])),
-        ("units", [-48.0, 49.0, -22.0, 61.0], text(3.5, Centre, most(8), vec![field(Drawing, "units")])),
-        ("department", [-22.0, 49.0, 0.0, 61.0], text(3.5, Start, most(11), Vec::new())),
+        ("scale", [-180.0, 49.0, -158.0, 61.0], text_value(3.5, Centre, most(9), vec![field(Sheet, "scale")])),
+        ("document_type", [-158.0, 49.0, -116.0, 61.0], text_value(3.5, Start, most(24), Vec::new())),
+        ("document_status", [-116.0, 49.0, -86.0, 61.0], text_value(3.5, Start, most(16), Vec::new())),
+        ("language", [-86.0, 49.0, -68.0, 61.0], text_value(3.5, Centre, most(5), vec![field(Drawing, "language")])),
+        ("revision", [-68.0, 49.0, -48.0, 61.0], text_value(3.5, Centre, most(6), vec![field(Revision, "revision")])),
+        ("units", [-48.0, 49.0, -22.0, 61.0], text_value(3.5, Centre, most(8), vec![field(Drawing, "units")])),
+        ("department", [-22.0, 49.0, 0.0, 61.0], text_value(3.5, Start, most(11), Vec::new())),
     ];
-    let label = |name: &str| Some(Label { text: PaperText::built_in(&format!("drawing.paper.cell.{name}")), cap_mm: 2.5, align: Start });
-    let cells = cells.into_iter().map(|(name, rect_mm, kind)| Cell { name: name.into(), rect_mm, label: label(name), kind }).collect();
-    TitleBlock { size_mm: Vec2::new(180.0, 61.0), outline_line_mm: 0.7, cell_line_mm: 0.35, cells }
+    built_in(Vec2::new(180.0, 61.0), 2.5, cells)
 }
 
-/// The compact block, 180 x 49 mm: the built-in block as it was before ISO 7200's six cells came in
-/// (#20121), its twelve cells alone, for a sheet that wants the lower, older block.
+/// The twelve-cell block, 180 x 49 mm: the built-in block as it was before ISO 7200's six cells came in
+/// (#20121), kept for the sheets and the scripts that ask for it by its name, `compact`.
 pub fn compact_block() -> TitleBlock {
-    let mut block = default_block();
+    let mut block = iso_7200_block();
     block.cells.retain(|cell| cell.rect_mm[1] < COMPACT_HEIGHT_MM);
     block.size_mm = Vec2::new(block.size_mm.x, COMPACT_HEIGHT_MM);
     block
 }
 
-/// Built-in block `block` as it was before its date cell gave the date's format (#22084): that cell 12 mm
-/// narrower, Created by and Approved by 6 mm wider each, and no format. What a drawing made with a
-/// built-in block until then has saved, but for its words.
-pub fn before_date_formats(mut block: TitleBlock) -> TitleBlock {
-    for cell in &mut block.cells {
-        match cell.name.as_str() {
-            "created_by" => cell.rect_mm = [-180.0, 14.0, -121.0, 24.0],
-            "approved_by" => cell.rect_mm = [-121.0, 14.0, -62.0, 24.0],
-            "date_of_issue" => cell.rect_mm = [-62.0, 14.0, -30.0, 24.0],
-            _ => {}
-        }
-        if let CellKind::Text(text) = &mut cell.kind {
-            text.date_format = false;
-        }
-    }
-    block
-}
-
 /// The compact block's height: the top of its twelve cells.
 const COMPACT_HEIGHT_MM: f64 = 49.0;
+
+/// A built-in block's field `key` of `source`, as its source gives it.
+fn field(source: Source, key: &str) -> Part {
+    Part::Field { source, key: key.into(), format: Format::default() }
+}
+
+/// A built-in block's text value.
+fn text_value(cap_mm: f64, align: CellAlign, fit: Fit, parts: Vec<Part>) -> CellKind {
+    CellKind::Text(TextCell { content: Content(parts), cap_mm, align, fit, image: None, mass_unit: None, date_format: false })
+}
+
+/// At most `n` characters.
+fn most(n: u32) -> Fit {
+    Fit { max_chars: Some(n), ..Fit::default() }
+}
+
+/// A title's fit: ISO 7200's 25 characters, or 30 wide ones.
+fn title_fit() -> Fit {
+    Fit { max_chars: Some(25), wide_max_chars: Some(30), wrap: false }
+}
+
+/// The sheet's number of how many: `1/3`.
+fn sheet_of_count() -> Vec<Part> {
+    vec![field(Source::Sheet, "number"), Part::Text("/".into()), field(Source::Sheet, "count")]
+}
+
+/// A built-in block of `cells`, each under a label `label_mm` high at its start side: the built-in
+/// message named after its cell (`drawing.paper.cell.legal_owner`, "Legal owner" in English), so it
+/// prints in the drawing's language.
+fn built_in<const N: usize>(size_mm: Vec2, label_mm: f64, cells: [(&str, [f64; 4], CellKind); N]) -> TitleBlock {
+    let label =
+        |name: &str| Some(Label { text: PaperText::built_in(&format!("drawing.paper.cell.{name}")), cap_mm: label_mm, align: CellAlign::Start });
+    let cells = cells.into_iter().map(|(name, rect_mm, kind)| Cell { name: name.into(), rect_mm, label: label(name), kind }).collect();
+    TitleBlock { size_mm, outline_line_mm: 0.7, cell_line_mm: 0.35, cells }
+}
 
 impl TitleBlock {
     /// The image files its cells show in place of their text.

@@ -1145,7 +1145,7 @@ pub(super) fn add_window(app: &mut SolveApp, ctx: &egui::Context, mut form: AddS
             sheet_columns(ui, &mut form.paper, |fields, paper| {
                 let block = match form.title_block {
                     0 => after.title_block.is_some(),
-                    1 | 3 => true,
+                    1 | 3 | 4 => true,
                     _ => false,
                 };
                 paper_preview(fields, paper, after.border.is_some(), block);
@@ -1156,17 +1156,21 @@ pub(super) fn add_window(app: &mut SolveApp, ctx: &egui::Context, mut form: AddS
                     tr!("ui.drawing_panel.built_in"),
                     tr!("ui.drawing_panel.none"),
                     tr!("ui.drawing_panel.compact"),
+                    tr!("ui.drawing_panel.iso_7200"),
                 ];
                 let inherited = match after.title_block.as_ref().map(built_in_block) {
                     Some(Some(BuiltInBlock::Standard)) => choices[1],
                     Some(Some(BuiltInBlock::Compact)) => choices[3],
+                    Some(Some(BuiltInBlock::Iso7200)) => choices[4],
                     Some(None) => choices[0],
                     None => choices[2],
                 };
-                let current = [inherited, choices[1], choices[2], choices[3]].get(form.title_block).copied().unwrap_or(inherited);
+                let current = [inherited, choices[1], choices[2], choices[3], choices[4]].get(form.title_block).copied().unwrap_or(inherited);
                 ui_kit::row(fields, tr!("ui.drawing_panel.title_block"), |ui| {
                     ui_kit::dropdown_menu(ui, "drawing_add_sheet_block", current, |ui| {
-                        for (index, label) in choices.into_iter().enumerate() {
+                        // The compact block is larger than the standard one: a sheet that has it keeps it
+                        // (the first choice), and a new one isn't offered it.
+                        for (index, label) in [(0, choices[0]), (1, choices[1]), (4, choices[4]), (2, choices[2])] {
                             if ui_kit::list_picker(ui, &format!("drawing_add_sheet_block_{index}"), label, form.title_block == index).clicked() {
                                 form.title_block = index;
                                 ui.close();
@@ -1201,6 +1205,7 @@ pub(super) fn add_window(app: &mut SolveApp, ctx: &egui::Context, mut form: AddS
             1 => params["title_block"] = json!("built-in"),
             2 => params["title_block"] = Value::Null,
             3 => params["title_block"] = json!("compact"),
+            4 => params["title_block"] = json!("iso-7200"),
             _ => {}
         }
         match app.run("drawing.sheet.add", params) {
@@ -1795,8 +1800,10 @@ fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet, owner: (u6
     let built_in = tr!("ui.drawing_panel.built_in");
     let none = tr!("ui.drawing_panel.none");
     let compact = tr!("ui.drawing_panel.compact");
+    let iso_7200 = tr!("ui.drawing_panel.iso_7200");
     let current = match sheet.title_block.as_ref().map(built_in_block) {
         Some(Some(BuiltInBlock::Standard)) => built_in,
+        Some(Some(BuiltInBlock::Iso7200)) => iso_7200,
         Some(Some(BuiltInBlock::Compact)) => compact,
         Some(None) => tr!("ui.graphics_custom"),
         None => none,
@@ -1804,7 +1811,11 @@ fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet, owner: (u6
     let mut replacement = None;
     ui_kit::row(ui, tr!("ui.drawing_panel.title_block"), |ui| {
         ui_kit::dropdown_menu(ui, "drawing_sheet_title_block", current, |ui| {
-            for (label, value) in [(built_in, json!("built-in")), (compact, json!("compact")), (none, Value::Null)] {
+            for (label, value) in [(built_in, json!("built-in")), (iso_7200, json!("iso-7200")), (compact, json!("compact")), (none, Value::Null)] {
+                // Larger than the standard one, so offered only to a sheet that has it.
+                if label == compact && current != compact {
+                    continue;
+                }
                 if ui_kit::list_picker(ui, label, label, current == label).clicked() {
                     if current != label {
                         replacement = Some(value);

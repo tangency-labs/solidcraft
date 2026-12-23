@@ -110,14 +110,14 @@ fn a_chain_line_crosses_on_a_long_dash() {
     }
 }
 
-/// The built-in block on A3 draws its lines, the same in either projection, and then its one
+/// The ISO 7200 block on A3 draws its lines, the same in either projection, and then its one
 /// symbol, 3.5 mm, centred in its projection cell's value box, (381.175, 45.175) to (408.65, 54.325),
 /// in the drawing's projection: 36 records of lines and 15 of the symbol (2 centre lines of one
 /// piece, 3 outlines of 4, 2 and 2), and the scene takes them.
 #[test]
-fn the_built_in_block_draws_its_symbol_in_the_drawings_projection() {
+fn a_blocks_symbol_is_drawn_in_the_drawings_projection() {
     let sheet = DrawingBorderProfile::iso().layout(&Sheet::standard(PaperSize::A3, Orientation::Landscape)).unwrap();
-    let layout = default_block().layout(&sheet).unwrap();
+    let layout = iso_7200_block().layout(&sheet).unwrap();
     let centre = Aabb2 { min: Vec2::new(381.175, 45.175), max: Vec2::new(408.65, 54.325) }.center();
     let lines = layout.paper(7);
     let [first, third] = [Projection::First, Projection::Third].map(|projection| title_block_paper(&layout, 7, projection));

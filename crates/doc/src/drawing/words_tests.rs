@@ -7,7 +7,7 @@ use crate::drawing::view::ViewLabel;
 use crate::format::DRAWING;
 
 /// [`plate`] with everything a new drawing's records have that a release from before them can't read:
-/// the built-in title block and its template's words over two cells, a parts list, a revision table and
+/// the built-in title block and its template's words over a cell, a parts list, a revision table and
 /// a labelled view.
 fn worded() -> Drawing {
     use crate::drawing::SheetComponent;
@@ -69,9 +69,15 @@ fn a_new_drawings_records_are_saved_as_a_release_from_before_reads_them() {
             });
         }
         // A label as 0.69.0's own file has it: these two keys and no other.
-        let label = &saved["sheets"][0]["title_block"]["cells"][0]["label"];
-        assert_eq!(label, &saved_by_0_69_0()["sheets"][0]["title_block"]["cells"][0]["label"]);
-        assert_eq!(saved["sheets"][0]["title_block_overrides"], saved_by_0_69_0()["sheets"][0]["title_block_overrides"]);
+        let label = |of: &Value| of["sheets"][0]["title_block"]["cells"][0]["label"].clone();
+        let keys = |label: Value| label.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        assert_eq!((label(saved)["text"].as_str(), keys(label(saved))), (Some("Title"), keys(label(&saved_by_0_69_0()))));
+        let note = |of: &Value| of["sheets"][0]["title_block_overrides"]["general_tolerances"].clone();
+        assert_eq!(note(saved), note(&saved_by_0_69_0()));
+        // The reference reads the drawing's number to a release that has no file name to read, which would
+        // set the whole sheet aside for a field it doesn't know.
+        let reference = &saved["sheets"][0]["title_block"]["cells"][1];
+        assert_eq!((&reference["name"], &reference["kind"]["text"]["content"][0]["field"]["key"]), (&json!("reference"), &json!("number")));
         assert!(saved["tables"].as_array().unwrap().iter().any(|table| table["table"]["columns"][1]["heading"] == "QTY"));
         assert!(saved["views"].as_array().unwrap().iter().any(|view| view["label"]["words"] == "VIEW"));
         assert!(saved[FIELD].as_object().is_some_and(|asides| asides.len() > 19), "{}", saved[FIELD]);
@@ -122,6 +128,15 @@ fn random_words_are_the_same_bytes_saved_opened_and_saved_again() {
             }
             if let CellKind::Text(text) = &mut cell.kind {
                 (text.align, text.date_format) = (sides.next().unwrap(), (at + case) % 3 == 0);
+                // Some cells read the file's name, the drawing's number or both, in any order.
+                let read = |key: &str| Part::Field { source: Source::Drawing, key: key.into(), format: Default::default() };
+                let (name, number) = (read("file_name"), read("number"));
+                match (at * 7 + case) % 6 {
+                    0 => text.content = Content(vec![name]),
+                    1 => text.content = Content(vec![number.clone(), name, Part::Text("-".into()), number]),
+                    2 => text.content = Content(vec![number]),
+                    _ => {}
+                }
             }
         }
         for table in d.tables.iter_mut() {
@@ -153,7 +168,10 @@ fn what_another_release_changed_stays_as_it_left_it() {
     cells[0]["label"]["text"] = json!("Benennung");
     cells[0]["kind"]["text"]["align"] = json!("right");
     cells.retain(|cell| cell["name"] != "finish");
-    saved["sheets"][0]["title_block_overrides"]["document_type"] = json!("Sketch");
+    // The reference's own value typed anew there, and a part put before it, which moves its place.
+    let typed = json!({"text": "No. "});
+    cells[1]["kind"]["text"]["content"].as_array_mut().unwrap().insert(0, typed);
+    saved["sheets"][0]["title_block_overrides"]["material"] = json!("Sketch");
     saved["tables"].as_array_mut().unwrap().remove(0);
     let read = Drawing::from_json(&saved.to_string()).unwrap();
     let sheet = &read.sheets[0];
@@ -163,7 +181,9 @@ fn what_another_release_changed_stays_as_it_left_it() {
     let CellKind::Text(title) = &block.cells[0].kind else { panic!("the title cell is text") };
     assert_eq!(title.align, CellAlign::Right);
     assert_eq!(label("mass").text.message(), Some("drawing.paper.cell.mass"));
-    assert_eq!(sheet.title_block_overrides["document_type"].typed_text(), Some("Sketch"));
+    assert_eq!(sheet.title_block_overrides["material"].typed_text(), Some("Sketch"));
+    let CellKind::Text(reference) = &block.cells[1].kind else { panic!("the reference cell is text") };
+    assert!(matches!(&reference.content.0[..], [Part::Text(_), Part::Field { key, .. }] if key == "number"), "{:?}", reference.content);
     assert_eq!(sheet.title_block_overrides["general_tolerances"].message(), Some("drawing.paper.template.part_note"));
     assert_eq!(read.tables.len(), 1);
 }

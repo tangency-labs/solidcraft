@@ -195,7 +195,7 @@ pub enum Projection {
 pub enum Warning {
     /// More characters than the fit allows.
     Chars { count: usize, max: u32 },
-    /// More lines than the value box holds.
+    /// More lines than the value box holds: a wrapped value is set smaller to fit it.
     Height,
     /// A word wider than the value box: set smaller to fit it.
     Width,

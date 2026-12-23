@@ -32,6 +32,13 @@ fn drawing() -> (Session, u64) {
     (s, sheet)
 }
 
+/// [`drawing`] with the ISO 7200 block, whose cells are larger and more.
+fn iso_7200_drawing() -> (Session, u64) {
+    let (mut s, sheet) = drawing();
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": "iso-7200"}));
+    (s, sheet)
+}
+
 /// The design SolidCraft 0.69.0 saved with a drawing of it (`asme-zone-strip-0.69.0.sc`: one box, nobody
 /// having named the design, and one sheet with the built-in title block), its file changed by `edit` to
 /// what that release would have saved for another choice, opened with its drawing: the session, the sheet's
@@ -55,7 +62,7 @@ fn saved_by_0_69_0(edit: impl FnOnce(&mut Value)) -> (Session, u64, Value) {
 
 /// A drawing 0.69.0 saved prints and counts as it did there (#22084): under a comma profile its scale and
 /// mass keep their point, in a French drawing the design nobody named is still Untitled, and its title
-/// block is the built-in one to the sheet panel, with no date format beside its date. Its language or its
+/// block is the ISO 7200 one to the sheet panel, with no date format beside its date. Its language or its
 /// profile set again, to the same one too, it follows them as a new drawing does, and undo puts it back.
 #[test]
 fn a_drawing_saved_by_0_69_0_prints_as_it_did_until_its_language_or_profile_is_set() {
@@ -85,7 +92,7 @@ fn a_drawing_saved_by_0_69_0_prints_as_it_did_until_its_language_or_profile_is_s
     find(&drawn, "Title");
     assert!(drawn.iter().all(|run| !["YYYY-MM-DD", "Titre", "Sans titre"].contains(&run.text.as_str())));
     let block = s.drawing("test").unwrap().sheets[0].title_block.clone().unwrap();
-    assert_eq!(built_in_block(&block), Some(BuiltInBlock::Standard));
+    assert_eq!(built_in_block(&block), Some(BuiltInBlock::Iso7200));
     for set in [json!({"language": "fr"}), json!({"profile": "iso_129_1"})] {
         run(&mut s, "drawing.set", set.clone());
         let now = shown(&mut s);
@@ -95,13 +102,13 @@ fn a_drawing_saved_by_0_69_0_prints_as_it_did_until_its_language_or_profile_is_s
     }
 }
 
-/// Which built-in title block a sheet has: the standard and the compact one as they are now, in any
-/// language, and as 0.69.0 saved them, its file's own block and that block without its top row; one with
+/// Which built-in title block a sheet has: the standard, the ISO 7200 and the compact one as they are now,
+/// in any language, and the last two as 0.69.0 saved them, its file's own block and that block without its top row; one with
 /// a label or a rectangle of someone's own is neither.
 #[test]
 fn a_built_in_block_is_known_as_any_release_saved_it() {
     use crate::paper_words::{BuiltInBlock, built_in_block};
-    use solidcraft_geom::title_block::{TitleBlock, compact_block, default_block};
+    use solidcraft_geom::title_block::{TitleBlock, compact_block, default_block, iso_7200_block};
     let (.., saved) = saved_by_0_69_0(|_| {});
     let saved = saved["sheets"][0]["title_block"].clone();
     let read = |block: &Value| serde_json::from_value::<TitleBlock>(block.clone()).unwrap();
@@ -109,9 +116,10 @@ fn a_built_in_block_is_known_as_any_release_saved_it() {
     compact["size_mm"] = json!([180.0, 49.0]);
     compact["cells"].as_array_mut().unwrap().retain(|cell| cell["rect_mm"][1].as_f64().unwrap() < 49.0);
     for (block, name) in [
-        (read(&saved), BuiltInBlock::Standard),
+        (read(&saved), BuiltInBlock::Iso7200),
         (read(&compact), BuiltInBlock::Compact),
         (default_block(), BuiltInBlock::Standard),
+        (iso_7200_block(), BuiltInBlock::Iso7200),
         (compact_block(), BuiltInBlock::Compact),
     ] {
         assert_eq!(built_in_block(&block), Some(name));
@@ -194,17 +202,17 @@ fn labels_and_values_sit_by_the_cell_text_rule() {
     let title = placed(&s, "title");
     near(find(&drawn, "Title").origin, title.label_at.unwrap());
     let b = title.value_box;
-    near(find(&drawn, "Bracket").origin, Vec2::new(b.min.x, b.center().y - 2.5));
+    near(find(&drawn, "Bracket").origin, Vec2::new(b.min.x, b.center().y - 1.75));
     let sheet_cell = placed(&s, "sheet");
     let one_of_one = find(&drawn, "1/1");
     near(
-        one_of_one.origin + Vec2::new(width("1/1", 3.5) / 2.0, 0.0),
-        Vec2::new(sheet_cell.value_box.center().x, sheet_cell.value_box.center().y - 1.75),
+        one_of_one.origin + Vec2::new(width("1/1", 2.5) / 2.0, 0.0),
+        Vec2::new(sheet_cell.value_box.center().x, sheet_cell.value_box.center().y - 1.25),
     );
     assert!(drawn.iter().all(|r| r.font == drawn[0].font && r.angle == 0.0 && !r.rtl));
     // Each label, and each value's lines in its box, which read as its text: the general tolerances'
     // note breaks between words. The projection symbol's cell has a label and no text, and a field
-    // with no value shows nothing. The date's cell has its format too, beside the label.
+    // with no value shows nothing. The date's cell has its format too, under its empty value.
     let mut values = 0;
     for cell in cells(&mut s).into_iter().filter(|c| c["text"] != "") {
         let value_box = placed(&s, cell["name"].as_str().unwrap()).value_box;
@@ -213,7 +221,7 @@ fn labels_and_values_sit_by_the_cell_text_rule() {
         values += lines.len();
     }
     assert_eq!(drawn.iter().filter(|r| r.text == "YYYY-MM-DD").count(), 1);
-    assert_eq!(drawn.len(), 19 + 1 + values, "{:?}", drawn.iter().map(|r| &r.text).collect::<Vec<_>>());
+    assert_eq!(drawn.len(), 15 + 1 + values, "{:?}", drawn.iter().map(|r| &r.text).collect::<Vec<_>>());
     let d = s.drawing("test").unwrap().clone();
     let scene = build(&s, &d, sheet).unwrap().scene;
     let group = scene.groups.last().unwrap();
@@ -233,7 +241,7 @@ fn labels_and_values_sit_by_the_cell_text_rule() {
 /// A field with no value shows nothing; text typed over a cell takes its place.
 #[test]
 fn text_typed_over_a_cell_replaces_its_value_and_a_field_with_none_shows_nothing() {
-    let (mut s, sheet) = drawing();
+    let (mut s, sheet) = iso_7200_drawing();
     // A new drawing's sheet documents the design (#19009), so its number would show the design's
     // name: the sheet documents nothing here, so the field has no value.
     run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "documents": null}));
@@ -319,8 +327,8 @@ fn a_logo_cell_keeps_its_label_and_draws_no_value() {
 
 /// A value that wraps breaks between words to its box's width, its lines running down a pitch apart
 /// from the box's top: a part's tolerances note on a new drawing. A line break always breaks. What
-/// doesn't fit is shown whole, and `drawing.inspect` notes it: too many characters, too many lines,
-/// a word or line too wide.
+/// doesn't fit is noted by `drawing.inspect`: too many characters, shown whole; too many lines, or a word
+/// or line too wide, cut to the cell.
 #[test]
 fn a_wrapped_value_breaks_to_its_box_and_what_doesnt_fit_is_noted() {
     let (mut s, sheet) = drawing();
@@ -339,20 +347,135 @@ fn a_wrapped_value_breaks_to_its_box_and_what_doesnt_fit_is_noted() {
         json!({
             "legal_owner": "One\nTwo\nThree\nFour",
             "title": "i".repeat(26),
-            "identification_number": "W".repeat(20),
+            "reference": "W".repeat(40),
             "general_tolerances": "Supercalifragilistic".repeat(4),
         }),
     );
-    assert_eq!(notes(&mut s, "legal_owner"), json!([{"fit": "height"}]));
+    assert_eq!(notes(&mut s, "legal_owner"), json!([{"fit": "height"}, {"fit": "clipped"}]));
     assert_eq!(notes(&mut s, "title"), json!([{"fit": "chars", "count": 26, "max": 25}]));
     // A word too wide even at the least size (2.5 mm) is clipped, never set smaller (#25953).
-    assert_eq!(notes(&mut s, "identification_number"), json!([{"fit": "chars", "count": 20, "max": 16}, {"fit": "width"}, {"fit": "clipped"}]));
+    assert_eq!(notes(&mut s, "reference"), json!([{"fit": "width"}, {"fit": "clipped"}]));
     assert_eq!(notes(&mut s, "general_tolerances"), json!([{"fit": "width"}, {"fit": "clipped"}]));
-    // Shown whole all the same.
     let drawn = runs(&s, sheet);
-    for text in ["One", "Four", &"i".repeat(26)] {
+    for text in ["One", "Two...", &"i".repeat(26)] {
         find(&drawn, text);
     }
+    assert!(drawn.iter().all(|r| !["Three", "Four"].contains(&r.text.as_str())), "the lines past the cell aren't drawn");
+}
+
+/// A general tolerances note with more lines than its cell holds (#22084) never prints over the row
+/// below: one a little too long is set smaller, whole, never under 1.8 mm; a longer one is cut at 1.8 mm
+/// with an ellipsis, which Check Drawing names by its cell. In each block, and the legal owner's too.
+#[test]
+fn a_note_too_long_for_its_cell_is_set_smaller_then_cut_and_checked() {
+    for block in ["built-in", "iso-7200", "compact"] {
+        let (mut s, sheet) = drawing();
+        run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": block}));
+        let words = "Unless stated: linear ±0.2 mm, angles ±0.5°. Break sharp edges 0.2 mm. ";
+        // Longer and longer, until it is cut.
+        let mut smaller = 0;
+        let mut cut = None;
+        for count in 8..80 {
+            let note: String = words.repeat(4).split_whitespace().take(count).collect::<Vec<_>>().join(" ");
+            for name in ["general_tolerances", "legal_owner"] {
+                typed(&mut s, json!({name: note}));
+                let value_box = placed(&s, name).value_box;
+                let set = value_caps(&s, sheet, name);
+                let text = set.iter().map(|(r, _)| r.text.as_str()).collect::<Vec<_>>().join(" ");
+                let said = notes(&mut s, name).to_string();
+                for (r, cap) in &set {
+                    assert!(*cap >= 1.8 - 1e-9, "{block} {name}: `{}` is {cap} mm high", r.text);
+                    assert!(r.origin.y >= value_box.min.y - 1e-6, "{block} {name}: `{}` is below its cell", r.text);
+                }
+                if said.contains("clipped") {
+                    assert!(text.ends_with(ELLIPSIS) && note.starts_with(text.trim_end_matches(ELLIPSIS)), "{block} {name}: {text}");
+                    cut = Some(name);
+                } else {
+                    assert_eq!(text, note, "{block} {name}: whole");
+                    smaller += usize::from(said.contains("height"));
+                }
+                let check = run(&mut s, "drawing.check", json!({}));
+                let named = check["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "text_cut" && f["cell"] == name);
+                assert_eq!(named, said.contains("clipped"), "{block} {name}: {check}");
+            }
+            if count > 40 && cut.is_some() {
+                break;
+            }
+        }
+        assert!(smaller > 0 && cut.is_some(), "{block}: {smaller} set smaller, cut: {cut:?}");
+    }
+}
+
+/// The Reference cell (#22084) reads the name of the file the drawing is in, without its extension: empty
+/// until the design is saved, the last dot's part alone taken off, following a Save As at once on the
+/// window's sheet as on an export's, and its own drawing file's name while the drawing is kept in one.
+/// The title stays the design's name. Text typed over it wins.
+#[test]
+fn the_reference_is_the_name_of_the_file_the_drawing_is_in() {
+    let folder = crate::tests::Folder::new("title-block-reference");
+    let (mut s, sheet) = drawing();
+    let read = |s: &mut Session| {
+        let cells = cells(s);
+        ["title", "reference"].map(|name| cells.iter().find(|c| c["name"] == name).unwrap()["text"].as_str().unwrap().to_string())
+    };
+    let window = |s: &mut Session, text: &str| {
+        let scene = extract(s, sheet).unwrap().scene;
+        let block = scene.groups.iter().find(|g| g.kind == ObjectKind::TitleBlock).unwrap().clone();
+        block.items.iter().filter(|item| matches!(item, Item::Text(run) if run.text == text)).count()
+    };
+    assert_eq!(read(&mut s), ["Untitled", ""]);
+    let unsaved = |s: &mut Session| {
+        let check = run(s, "drawing.check", json!({}));
+        check["findings"].as_array().unwrap().iter().any(|f| f["cell"] == "reference" && f["field"] == "drawing.file_name")
+    };
+    assert!(unsaved(&mut s), "Check Drawing says a drawing not saved yet has no reference");
+    // A design someone named, so a save under another name changes nothing but the file.
+    (s.doc_mut().name, s.user_named) = ("Left bracket".into(), true);
+    assert_eq!(window(&mut s, "Left bracket"), 1);
+    for (file, stem) in [("BR-1042.sc", "BR-1042"), ("Bracket.rev2.sc", "Bracket.rev2"), ("Plate 12,5 é.sc", "Plate 12,5 é")] {
+        run(&mut s, "file.save_as", json!({"path": folder.path(file)}));
+        assert_eq!(read(&mut s), ["Left bracket", stem], "{file}");
+        assert_eq!(window(&mut s, stem), 1, "{file}: on the window's sheet at once");
+        find(&runs(&s, sheet), stem);
+    }
+    assert!(!unsaved(&mut s));
+    // Kept in a drawing file of its own, it is that file's name, and stays so when the design is saved.
+    run(&mut s, "drawing.save_file", json!({"path": folder.path("Shop print.scdwg")}));
+    assert_eq!(read(&mut s), ["Left bracket", "Shop print"]);
+    assert_eq!(window(&mut s, "Shop print"), 1);
+    run(&mut s, "file.save_as", json!({"path": folder.path("Elsewhere.sc")}));
+    assert_eq!(read(&mut s), ["Left bracket", "Shop print"]);
+    typed(&mut s, json!({"reference": "BR-7"}));
+    assert_eq!(read(&mut s), ["Left bracket", "BR-7"]);
+    // Opened again from its own file, it reads that file.
+    typed(&mut s, json!({"reference": null}));
+    run(&mut s, "file.save", json!({}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": folder.path("Shop print.scdwg")}));
+    assert_eq!(read(&mut opened), ["Left bracket", "Shop print"]);
+}
+
+/// A note in a view that shows the drawing's file name is read again after a save under another one, which
+/// changes nothing of the document (#22084).
+#[test]
+fn a_views_note_follows_the_files_name() {
+    let folder = crate::tests::Folder::new("title-block-reference-note");
+    let (mut s, sheet) = drawing();
+    (s.doc_mut().name, s.user_named) = ("Left bracket".into(), true);
+    run(&mut s, "file.save_as", json!({"path": folder.path("First.sc")}));
+    let front = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [150.0, 150.0]}))["view"].clone();
+    let content = json!([{"field": {"source": "drawing", "key": "file_name"}}]);
+    run(&mut s, "drawing.note.add", json!({"anchor": {"view": front}, "at": [0, -20], "content": content}));
+    let drawn = |s: &mut Session| {
+        extract(s, sheet).unwrap();
+        while step(s) {}
+        let scene = extract(s, sheet).unwrap().scene;
+        let notes = scene.groups.iter().filter(|g| g.kind == ObjectKind::Note);
+        notes.flat_map(|g| &g.items).filter_map(|item| if let Item::Text(run) = item { Some(run.text.clone()) } else { None }).collect::<Vec<_>>()
+    };
+    assert_eq!(drawn(&mut s), ["First"]);
+    run(&mut s, "file.save_as", json!({"path": folder.path("Second.sc")}));
+    assert_eq!(drawn(&mut s), ["Second"]);
 }
 
 /// A value with a character no font has is left off the sheet, which is drawn all the same, and
@@ -510,13 +633,12 @@ fn a_sheet_saved_before_built_in_words_prints_and_saves_as_it_did() {
     }
 }
 
-/// A built-in template's general tolerances and document type print in the drawing's language
-/// (#19884) on a drawing from each built-in template, and a change of the language reprints them, on
-/// the window's sheet as on an export's. A note someone typed over the cell prints as typed in every
-/// language and saves as plain text; the document type beside it stays the built-in message.
+/// A built-in template's general tolerances print in the drawing's language (#19884) on a drawing from each
+/// built-in template, and a change of the language reprints them, on the window's sheet as on an export's.
+/// A note someone typed over the cell prints as typed in every language and saves as plain text.
 #[test]
-fn a_templates_note_and_type_print_in_the_drawings_language_and_typed_ones_as_typed() {
-    use solidcraft_doc::drawing::template::{self, ASSEMBLY_NOTE, ASSEMBLY_TYPE};
+fn a_templates_note_prints_in_the_drawings_language_and_a_typed_one_as_typed() {
+    use solidcraft_doc::drawing::template::{self, ASSEMBLY_NOTE};
 
     crate::paper_words::install_test_catalogs();
     let (mut s, _) = drawing();
@@ -527,16 +649,15 @@ fn a_templates_note_and_type_print_in_the_drawings_language_and_typed_ones_as_ty
     for name in template::BUILT_INS {
         run(&mut s, "drawing.close", json!({}));
         run(&mut s, "drawing.create", json!({"template": name, "name": name, "language": "fr"}));
-        let (note, kind) = if template::assembly(name) == Some(true) {
-            let note =
-                "Sauf indication contraire : positions d'assemblage ±0.5 mm, angles ±1°. Les tolérances des pièces figurent sur les plans de pièces.";
-            (note, "Plan d'assemblage")
+        let note = if template::assembly(name) == Some(true) {
+            "Sauf indication contraire : positions d'assemblage ±0.5 mm, angles ±1°. Les tolérances des pièces figurent sur les plans de pièces."
         } else {
-            ("Sauf indication contraire : linéaire ±0.2 mm, angles ±0.5°. Casser les arêtes vives 0.2 mm.", "Plan de pièce")
+            "Sauf indication contraire : linéaire ±0.2 mm, angles ±0.5°. Casser les arêtes vives 0.2 mm."
         };
-        assert_eq!((shown(&mut s, "general_tolerances"), shown(&mut s, "document_type")), (json!(note), json!(kind)), "{name}");
+        assert_eq!(shown(&mut s, "general_tolerances"), json!(note), "{name}");
+        // The assembly's is longer than its cell holds, so its end may be cut.
         let text = printed(&s);
-        assert!(text.contains(note) && text.contains(kind) && !text.contains("Unless stated"), "{name}: {text}");
+        assert!(text.contains("Sauf indication contraire") && !text.contains("Unless stated"), "{name}: {text}");
     }
     let window = |s: &mut Session| {
         let at = sheet(s);
@@ -547,31 +668,28 @@ fn a_templates_note_and_type_print_in_the_drawings_language_and_typed_ones_as_ty
     assert_eq!(window(&mut s), printed(&s), "the window's sheet is the export's");
     // The last drawing made, an assembly's: back in English, then a note typed over the built-in one.
     assert!(template::BUILT_INS.last().is_some_and(|name| template::assembly(name) == Some(true)));
-    let last = (ASSEMBLY_NOTE, ASSEMBLY_TYPE);
-    let english = |id: &str| json!(crate::paper_words::english(id).unwrap());
+    let english = crate::paper_words::english(ASSEMBLY_NOTE).unwrap();
     run(&mut s, "drawing.set", json!({"language": "en"}));
-    assert_eq!((shown(&mut s, "general_tolerances"), shown(&mut s, "document_type")), (english(last.0), english(last.1)), "reprinted");
-    assert!(window(&mut s).contains(english(last.1).as_str().unwrap()), "reprinted on the window's sheet");
+    assert_eq!(shown(&mut s, "general_tolerances"), json!(english), "reprinted");
+    assert!(window(&mut s).contains(english), "reprinted on the window's sheet");
     typed(&mut s, json!({"general_tolerances": "ISO 2768-mK"}));
     for language in ["fr", "de", "en"] {
         run(&mut s, "drawing.set", json!({"language": language}));
         assert_eq!(shown(&mut s, "general_tolerances"), json!("ISO 2768-mK"), "{language}");
         assert!(printed(&s).contains("ISO 2768-mK"), "{language}");
     }
-    run(&mut s, "drawing.set", json!({"language": "fr"}));
-    assert_eq!(shown(&mut s, "document_type"), json!("Plan d'assemblage"), "the type beside it is still built in");
     let saved = serde_json::to_value(&s.drawing("test").unwrap().sheets[0].title_block_overrides).unwrap();
-    assert_eq!(saved, json!({"document_type": {"message": last.1}, "general_tolerances": "ISO 2768-mK"}));
+    assert_eq!(saved, json!({"general_tolerances": "ISO 2768-mK"}));
 }
 
 /// An untitled design's Title cell prints its default name in the drawing's language (#19884), as the
-/// design's tab shows it, and so does the identification number, which reads the name without a part
-/// number; a change of the language reprints it. A name someone typed prints as typed, even one that is
+/// design's tab shows it, and so does the ISO 7200 block's identification number, which reads the name
+/// without a part number; a change of the language reprints it. A name someone typed prints as typed, even one that is
 /// another language's word for Untitled, or Untitled in other capitals.
 #[test]
 fn an_untitled_designs_title_prints_in_the_drawings_language_and_a_typed_name_as_typed() {
     crate::paper_words::install_test_catalogs();
-    let (mut s, sheet) = drawing();
+    let (mut s, sheet) = iso_7200_drawing();
     let source = solidcraft_doc::ids::encode(s.drawing("test").unwrap().sources[0].id);
     run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "documents": {"source": source, "component": 0}}));
     assert_eq!(s.doc.name, "Untitled");
@@ -1095,16 +1213,17 @@ fn a_box_narrower_than_the_ellipsis_draws_nothing_and_notes_it() {
 }
 
 /// The cap heights of the runs set in cell `name`'s value box, by their scale against the
-/// `Title` label's, which is set at 2.5 mm in the same font.
+/// `Title` label's, set in the same font.
 fn value_caps(s: &Session, sheet: u64, name: &str) -> Vec<(TextRun, f64)> {
     let drawn = runs(s, sheet);
     let label = find(&drawn, "Title").scale;
+    let label_mm = s.drawing("test").unwrap().sheets[0].title_block.as_ref().unwrap().cells[0].label.as_ref().unwrap().cap_mm;
     let value_box = placed(s, name).value_box;
     drawn
         .into_iter()
         .filter(|r| value_box.inflated(1e-9).contains(r.origin))
         .map(|r| {
-            let cap = r.scale / label * 2.5;
+            let cap = r.scale / label * label_mm;
             (r, cap)
         })
         .collect()
@@ -1115,7 +1234,7 @@ fn value_caps(s: &Session, sheet: u64, name: &str) -> Vec<(TextRun, f64)> {
 /// size that fits. Nothing is clipped; `drawing.inspect` still notes the name's length.
 #[test]
 fn a_long_part_name_breaks_onto_lines_no_smaller_than_2_5_mm() {
-    let (mut s, sheet) = drawing();
+    let (mut s, sheet) = iso_7200_drawing();
     let name = "Rotating servo mount bracket, left hand, anodised black, for 3 mm plate";
     assert!(width(name, 2.5) > placed(&s, "title").value_box.size().x, "the name is too wide on one line at 2.5 mm");
     typed(&mut s, json!({"title": name}));
@@ -1139,7 +1258,7 @@ fn a_long_part_name_breaks_onto_lines_no_smaller_than_2_5_mm() {
 /// (#25953): a 40-character name is set about 14% smaller in the Title cell.
 #[test]
 fn a_name_a_little_too_wide_shrinks_on_one_line() {
-    let (mut s, sheet) = drawing();
+    let (mut s, sheet) = iso_7200_drawing();
     let name = "Servo mount bracket, left hand, black A1";
     typed(&mut s, json!({"title": name}));
     let set = value_caps(&s, sheet, "title");
@@ -1154,7 +1273,7 @@ fn a_name_a_little_too_wide_shrinks_on_one_line() {
 /// clipped with an ellipsis at 2.5 mm, never set smaller (#25953).
 #[test]
 fn a_word_too_wide_at_2_5_mm_is_clipped_not_shrunk_further() {
-    let (mut s, sheet) = drawing();
+    let (mut s, sheet) = iso_7200_drawing();
     let word = "W".repeat(60);
     typed(&mut s, json!({"title": word}));
     let value_box = placed(&s, "title").value_box;
@@ -1238,7 +1357,7 @@ fn every_built_in_word_fits_its_cell() {
 #[test]
 fn a_label_too_wide_for_its_cell_stays_inside_it() {
     let (mut s, sheet) = drawing();
-    let mut block = serde_json::to_value(solidcraft_geom::title_block::default_block()).unwrap();
+    let mut block = serde_json::to_value(solidcraft_geom::title_block::iso_7200_block()).unwrap();
     let block_cells = block["cells"].as_array_mut().unwrap();
     let mut relabel = |name: &str, text: &str, cap_mm: f64| {
         let cell = block_cells.iter_mut().find(|c| c["name"] == name).unwrap();
@@ -1277,7 +1396,7 @@ fn end_of(runs: &[TextRun], text: &str, cap_mm: f64) -> f64 {
 #[test]
 fn an_arabic_or_hebrew_drawings_words_start_at_the_right_and_its_numbers_keep_their_side() {
     crate::paper_words::install_test_catalogs();
-    let (mut s, sheet) = drawing();
+    let (mut s, sheet) = iso_7200_drawing();
     typed(&mut s, json!({"title": "Bracket", "date_of_issue": "2026-12-21", "created_by": "C. W."}));
     let boxes = |s: &Session| ["title", "date_of_issue", "sheet", "created_by"].map(|name| placed(s, name));
     let english = boxes(&s);
@@ -1322,19 +1441,17 @@ fn a_block_saved_before_starts_keeps_its_words_at_the_left_in_arabic() {
 
 /// A drawing's date format (#22084). A day typed in it is saved as ISO and shows in it in the title
 /// block; another format shows every saved day again; text that isn't a day shows as typed. The date
-/// cell carries the format's pattern, small, on its label's line across from the label, and prints
-/// with the block. A drawing with no format of its own writes ISO.
+/// cell carries the format's pattern, small, under the date, and prints with the block. A drawing with
+/// no format of its own writes ISO.
 #[test]
-fn a_revisions_date_shows_in_the_drawings_format_with_its_pattern_over_the_cell() {
+fn a_revisions_date_shows_in_the_drawings_format_with_its_pattern_under_it() {
     let (mut s, sheet) = drawing();
     let cell = placed(&s, "date_of_issue");
-    let label_line = cell.label_at.unwrap().y;
     let drawn = runs(&s, sheet);
-    let hint = find(&drawn, "YYYY-MM-DD");
+    let hint = find(&drawn, "YYYY-MM-DD").clone();
     let label = find(&drawn, "Date of issue");
-    assert!((hint.origin.y - label_line).abs() < 1e-6, "on the label's line: {} vs {label_line}", hint.origin.y);
-    assert!(hint.origin.x > label.origin.x + width("Date of issue", 1.0), "across from the label");
-    assert!(hint.origin.x < cell.value_box.max.x && hint.scale < label.scale + 1e-12, "inside the cell, no larger than the label");
+    assert!((hint.origin.x - label.origin.x).abs() < 1e-9 && hint.scale < label.scale, "under the label, no larger than it");
+    assert!(hint.origin.y >= cell.value_box.min.y - 1e-9 && hint.origin.y + HINT_CAP_MM < cell.value_box.max.y, "inside the cell");
     let dates = |s: &mut Session, format: &str| {
         run(s, "drawing.set", json!({"dates": format}));
     };
@@ -1352,7 +1469,7 @@ fn a_revisions_date_shows_in_the_drawings_format_with_its_pattern_over_the_cell(
     let row = reply["row"].clone();
     run(&mut s, "drawing.revision.edit", json!({"row": row, "set": {"date": "TBC"}}));
     find(&runs(&s, sheet), "TBC");
-    assert!(runs(&s, sheet).iter().all(|r| r.text != "DD.MM.YYYY"), "no format stands beside a text it doesn't fit");
+    assert!(runs(&s, sheet).iter().all(|r| r.text != "DD.MM.YYYY"), "no format stands under a text it doesn't fit");
     // A day in another order than the drawing's is refused, in words, and changes nothing.
     let steps = s.undo.len();
     let why = s.execute("drawing.revision.edit", &json!({"row": row, "set": {"date": "12/21/2026"}})).unwrap_err().to_string();
@@ -1361,10 +1478,14 @@ fn a_revisions_date_shows_in_the_drawings_format_with_its_pattern_over_the_cell(
     dates(&mut s, "iso");
     run(&mut s, "drawing.revision.edit", json!({"row": row, "set": {"date": "2026-12-21"}}));
     let drawn = runs(&s, sheet);
-    find(&drawn, "2026-12-21");
-    find(&drawn, "YYYY-MM-DD");
+    let (date, under) = (find(&drawn, "2026-12-21"), find(&drawn, "YYYY-MM-DD"));
+    assert_eq!(under.origin, hint.origin, "the format is where it was in the empty cell");
+    let gap = date.origin.y - (under.origin.y + HINT_CAP_MM);
+    assert!((HINT_LEAST_GAP_MM - 1e-9..=HINT_GAP_MM + 1e-9).contains(&gap), "{gap} mm between the two");
+    assert!(date.origin.y + 2.5 <= cell.value_box.max.y + 1e-9, "the date keeps clear of its label");
+    assert_eq!(notes(&mut s, "date_of_issue"), Value::Null);
     // As the computer writes dates, what a drawing saved before formats has: the date as it is saved,
-    // whatever it is, and no pattern beside the label, which keeps its own size.
+    // whatever it is, in the middle of its cell with no pattern under it.
     dates(&mut s, "computer");
     for date in ["2026-12-21", "21/12/2026"] {
         run(&mut s, "drawing.revision.edit", json!({"row": row, "set": {"date": date}}));
@@ -1372,50 +1493,9 @@ fn a_revisions_date_shows_in_the_drawings_format_with_its_pattern_over_the_cell(
         find(&drawn, date);
         let patterns = DateFormat::ALL.map(DateFormat::pattern);
         assert!(drawn.iter().all(|r| !patterns.contains(&Some(r.text.as_str()))), "no format is printed");
-        assert_eq!(find(&drawn, "Date of issue").scale, find(&drawn, "Approved by").scale);
+        near(find(&drawn, date).origin, Vec2::new(cell.value_box.min.x, cell.value_box.center().y - 1.25));
     }
 }
-
-/// "Date of issue" as every language the app has prints it.
-const DATE_LABELS: [&str; 37] = [
-    "Ausgabedatum",
-    "Data d'emissió",
-    "Data de emisión",
-    "Data de emissão",
-    "Data di emissione",
-    "Data emiterii",
-    "Data wydania",
-    "Date d'édition",
-    "Date of issue",
-    "Datum izdavanja",
-    "Datum vydání",
-    "Fecha de emisión",
-    "Izdošanas datums",
-    "Jaulkipen-data",
-    "Julkaisupäivä",
-    "Kiadás dátuma",
-    "Ngày ban hành",
-    "Tanggal terbit",
-    "Tarikh keluaran",
-    "Udgivelsesdato",
-    "Uitgiftedatum",
-    "Utgivelsesdato",
-    "Utgivningsdatum",
-    "Yayın tarihi",
-    "Дата випуску",
-    "Дата выпуска",
-    "Дата на издаване",
-    "Датум издавања",
-    "תאריך הוצאה",
-    "تاريخ الإصدار",
-    "जारी करने की तिथि",
-    "ວັນທີອອກ",
-    "გამოცემის თარიღი",
-    "发布日期",
-    "発行日",
-    "發行日期",
-    "발행일",
-];
 
 /// The date cell of the sheet's block, as `change` leaves it.
 fn resized(s: &mut Session, change: impl FnOnce(&mut solidcraft_geom::title_block::Cell)) {
@@ -1427,56 +1507,40 @@ fn resized(s: &mut Session, change: impl FnOnce(&mut solidcraft_geom::title_bloc
     .unwrap();
 }
 
-/// The built-in block's date cell, its width inside its padding on the sheet, and its label's start.
-fn date_cell() -> (f64, Vec2) {
+/// In the built-in block every format fits under its date, 1.75 mm high, on either side.
+#[test]
+fn every_date_format_fits_under_its_date() {
     let (s, _) = drawing();
-    let cell = placed(&s, "date_of_issue");
-    (cell.value_box.size().x, cell.label_at.unwrap())
-}
-
-/// In the built-in block the format stands beside the label in every language and every format, at
-/// 1.75 mm: a long label is set smaller for it, never under 1.8 mm, and the two never touch or leave
-/// the cell. Read right to left, the format is at the left.
-#[test]
-fn every_languages_date_label_leaves_its_format_room() {
-    let (wide, at) = date_cell();
+    let value_box = placed(&s, "date_of_issue").value_box;
+    let block = s.drawing("test").unwrap().sheets[0].title_block.clone().unwrap();
+    let CellKind::Text(text) = &block.cells.iter().find(|cell| cell.name == "date_of_issue").unwrap().kind else { panic!("a text cell") };
     let fonts = PaperFonts::new("", "en", true);
-    let mut set = 0;
-    for label in DATE_LABELS {
-        // A computer without a script's fonts can't set its label: nothing to measure there.
-        if fonts.lines(label, 2.5, None, &TextStyle::default()).is_err() {
-            continue;
-        }
-        set += 1;
-        for format in DateFormat::ALL {
-            for side in [HAlign::Left, HAlign::Right] {
-                let hint = date_hint(format, label, 2.5, side, at, wide, &fonts).unwrap_or_else(|| panic!("{label:?} leaves {format:?} no room"));
-                assert!((HINTED_LABEL_MM..=2.5).contains(&hint.label_cap_mm), "{label:?}: {}", hint.label_cap_mm);
-                assert!((width(format.pattern().unwrap(), 1.75) - widest(&hint.lines)).abs() < 1e-9, "the format is 1.75 mm high");
-                let words = widest(&fonts.lines(label, hint.label_cap_mm, None, &TextStyle::default()).unwrap());
-                assert!(words + HINT_GAP_MM + widest(&hint.lines) <= wide + 1e-6, "{label:?} and {format:?} touch");
-                assert_eq!(hint.at, at + Vec2::new(if side == HAlign::Left { wide } else { 0.0 }, 0.0));
-            }
-        }
-        assert!(date_hint(DateFormat::Computer, label, 2.5, HAlign::Left, at, wide, &fonts).is_none(), "{label:?}: no one format to print");
+    for format in DateFormat::ALL {
+        let ((lines, at), date_y) =
+            date_hint(format, text, value_box, value_box.min, false, &fonts).unwrap_or_else(|| panic!("no room for {format:?}"));
+        assert!((width(format.pattern().unwrap(), 1.75) - widest(&lines)).abs() < 1e-9 && widest(&lines) <= value_box.size().x);
+        assert!(at.y >= value_box.min.y - 1e-9 && date_y + text.cap_mm <= value_box.max.y + 1e-9, "{format:?}: {at:?} {date_y}");
     }
-    assert!(set >= 20, "only {set} labels could be set");
-    assert_eq!(date_hint(DateFormat::Iso, "Date of issue", 2.5, HAlign::Left, at, wide, &fonts).unwrap().label_cap_mm, 2.5, "English keeps its size");
+    assert!(date_hint(DateFormat::Computer, text, value_box, value_box.min, false, &fonts).is_none(), "no one format to print");
 }
 
-/// In a cell too narrow for both, the format steps aside and the label is as it would be without it.
+/// In a cell too low or too narrow for both, the format steps aside and the date is where it would be
+/// without it.
 #[test]
-fn a_date_cell_too_narrow_prints_its_label_alone() {
-    let (mut s, sheet) = drawing();
-    resized(&mut s, |cell| cell.rect_mm = [-62.0, 14.0, -30.0, 24.0]);
-    let drawn = runs(&s, sheet);
-    assert!(drawn.iter().all(|r| r.text != "YYYY-MM-DD"));
-    let (label, other) = (find(&drawn, "Date of issue"), find(&drawn, "Approved by"));
-    assert_eq!(label.scale, other.scale, "at its own size");
+fn a_date_cell_too_small_prints_its_date_alone() {
+    for rect in [[-56.0, 11.0, -28.0, 20.0], [-36.0, 10.0, -28.0, 20.0]] {
+        let (mut s, sheet) = drawing();
+        resized(&mut s, |cell| cell.rect_mm = rect);
+        typed(&mut s, json!({"date_of_issue": "2026-12-21"}));
+        let drawn = runs(&s, sheet);
+        assert!(drawn.iter().all(|r| r.text != "YYYY-MM-DD"), "{rect:?}");
+        let value_box = placed(&s, "date_of_issue").value_box;
+        assert!(drawn.iter().any(|r| value_box.contains(r.origin)), "{rect:?}: the date is drawn");
+    }
 }
 
 /// A block saved before the format was printed says nothing of it: it is read and saved the same, and
-/// prints no format however wide its date cell is, so an older drawing prints as it did.
+/// prints no format however tall its date cell is, so an older drawing prints as it did.
 #[test]
 fn a_block_saved_before_the_format_prints_without_it() {
     let block = solidcraft_geom::title_block::default_block();
@@ -1490,7 +1554,6 @@ fn a_block_saved_before_the_format_prints_without_it() {
     assert_eq!(serde_json::to_value(&old).unwrap(), saved, "saved as it was read");
     let (mut s, sheet) = drawing();
     resized(&mut s, |cell| {
-        cell.rect_mm = [-74.0, 14.0, -30.0, 24.0];
         if let CellKind::Text(text) = &mut cell.kind {
             text.date_format = false;
         }
@@ -1498,7 +1561,7 @@ fn a_block_saved_before_the_format_prints_without_it() {
     assert!(runs(&s, sheet).iter().all(|r| r.text != "YYYY-MM-DD"));
 }
 
-/// Names of twenty letters stay whole in Created by and Approved by, 6 mm narrower than they were: set
+/// Names of twenty letters stay whole in Created by and Approved by: set
 /// a little smaller where they must be, never under the smallest lettering, and never clipped.
 #[test]
 fn a_twenty_letter_name_stays_whole_in_the_name_cells() {

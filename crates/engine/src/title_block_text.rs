@@ -9,7 +9,8 @@
 //! - [`lay`] measures each label as one line at its place (a built-in one in the drawing's
 //!   language, [`crate::paper_words`]), and each value's lines in its value box,
 //!   broken between words to the box's width when its fit wraps. A label or a line too wide is set
-//!   smaller, then clipped; what else doesn't fit is shown whole. Each is noted ([`Warning`]). A text the drawing's font can't set is left off the sheet and noted
+//!   smaller, then clipped, and so are lines too many for the box ([`fitted_height`]), so no value prints
+//!   over the cell below it; what else doesn't fit is shown whole. Each is noted ([`Warning`]). A text the drawing's font can't set is left off the sheet and noted
 //!   with why, so one name in a script no font has never fails the sheet or its export. The window's
 //!   sheet doesn't wait for the search for fonts to fall back to: a text it is still looking for is
 //!   off the sheet until then ([`Laid::pending`]), never noted as refused.
@@ -52,6 +53,8 @@ pub enum Note {
 #[derive(Debug, Default)]
 pub struct Laid {
     texts: Vec<(PaperLines, Vec2)>,
+    /// The date formats under its dates ([`date_hint`]), kept apart from the text they only explain.
+    hints: Vec<(PaperLines, Vec2)>,
     pub notes: Vec<(String, Note)>,
     /// Whether a text is off the sheet only until the search for a font to fall back to answers.
     pub pending: bool,
@@ -142,6 +145,15 @@ pub fn with_values<'c, R>(
     SheetValues::new(s, tree, d, at, contents).with(MassUnit::default(), answer)
 }
 
+/// The name of the file drawing `d` is in, without its extension, for its `drawing.file_name` field: its
+/// own drawing file's when it is kept in one ([`Session::drawing_files`]), else its design's. None until
+/// it is saved.
+pub(crate) fn file_name(s: &Session, d: &Drawing) -> Option<String> {
+    let path = s.drawing_files.get(&d.id).or(s.path.as_ref())?;
+    let stem = std::path::Path::new(path).file_stem()?.to_string_lossy().trim().to_string();
+    (!stem.is_empty()).then_some(stem)
+}
+
 /// The documented component of sheet `at` weighed and measured at most once across all cells on the
 /// sheet, so each cell formats `component.mass` in its own [`MassUnit`] without re-evaluating the
 /// tree or sheet metal bodies.
@@ -154,6 +166,7 @@ struct SheetValues<'a> {
     grams: Option<f64>,
     material: Option<String>,
     sheet: Option<SheetMetal>,
+    file_name: Option<String>,
 }
 
 impl<'a> SheetValues<'a> {
@@ -180,7 +193,7 @@ impl<'a> SheetValues<'a> {
             (Some(Some(design)), Some(id)) if sheets => Some(sheet_metal(design, d, id)),
             _ => None,
         };
-        Self { drawing: d, at, model_units: &s.doc.units, design, id, grams, material, sheet }
+        Self { drawing: d, at, model_units: &s.doc.units, design, id, grams, material, sheet, file_name: file_name(s, d) }
     }
 
     fn with<R>(&self, unit: MassUnit, answer: impl FnOnce(&Values) -> R) -> R {
@@ -202,7 +215,8 @@ impl<'a> SheetValues<'a> {
             (Documented::Present(component), Some(name)) => Documented::Present(Component { name, ..component }),
             (other, _) => other,
         };
-        answer(&Values { drawing: self.drawing, sheet: self.at, component, model_units: Some(self.model_units), answers: None })
+        let file_name = self.file_name.as_deref();
+        answer(&Values { drawing: self.drawing, sheet: self.at, component, model_units: Some(self.model_units), file_name, answers: None })
     }
 }
 
@@ -284,14 +298,6 @@ pub fn lay(block: &TitleBlock, layout: &TitleBlockLayout, fonts: &PaperFonts, sh
         let width = placed.value_box.size().x;
         let label =
             label.map(|(label, at)| (crate::paper_words::resolve(language, &label.text), label.cap_mm, label.align.on_paper(right_to_left), at));
-        let hint = match (&cell.kind, &label) {
-            (CellKind::Text(text), Some((words, cap_mm, side, at)))
-                if text.date_format && shows_a_date(&text.content) && dates.stands_by(shown_in(&cell.name).unwrap_or_default()) =>
-            {
-                date_hint(dates, words, *cap_mm, *side, *at, width, fonts)
-            }
-            _ => None,
-        };
         let label = label.map(|(words, cap_mm, side, at)| {
             // The layout's place is a left label's start: a centred or a right one is across that width.
             let across = match side {
@@ -299,15 +305,23 @@ pub fn lay(block: &TitleBlock, layout: &TitleBlockLayout, fonts: &PaperFonts, sh
                 HAlign::Centre => width / 2.0,
                 HAlign::Right => width,
             };
-            let cap_mm = hint.as_ref().map_or(cap_mm, |hint| hint.label_cap_mm);
             label_lines(&words, cap_mm, width, side, fonts, &mut notes).map(|lines| (lines, at + Vec2::new(across, 0.0)))
         });
-        let hint = hint.map(|hint| Ok((hint.lines, hint.at)));
-        let value = match (&cell.kind, shown_in(&cell.name)) {
+        let mut value = match (&cell.kind, shown_in(&cell.name)) {
             (CellKind::Text(text), Some(value)) => Some(value_lines(text, placed.value_box, fonts, value, right_to_left, &mut notes)),
             _ => None,
         };
-        for text in [label, value, hint].into_iter().flatten() {
+        if let (CellKind::Text(text), Some(shown), Some(Ok((lines, at)))) = (&cell.kind, shown_in(&cell.name), &mut value)
+            && text.date_format
+            && shows_a_date(&text.content)
+            && dates.stands_by(shown)
+            && lines.lines.len() <= 1
+            && let Some((hint, date_y)) = date_hint(dates, text, placed.value_box, *at, right_to_left, fonts)
+        {
+            at.y = date_y;
+            out.hints.push(hint);
+        }
+        for text in [label, value].into_iter().flatten() {
             match Outcome::from(text) {
                 Outcome::Set(text) => out.texts.push(text),
                 Outcome::Pending => out.pending = true,
@@ -327,45 +341,37 @@ fn shows_a_date(content: &Content) -> bool {
 /// A date format's hint's cap height, in millimetres: ISO 3098-0's smallest lettering, near enough.
 const HINT_CAP_MM: f64 = 1.75;
 
-/// The least cap height a label is set at to leave its date hint room, in millimetres.
-const HINTED_LABEL_MM: f64 = 1.8;
+/// The room between a date and its hint, in millimetres: this much where the cell has it, and no less
+/// than [`HINT_LEAST_GAP_MM`].
+const HINT_GAP_MM: f64 = 0.7;
+const HINT_LEAST_GAP_MM: f64 = 0.5;
 
-/// The least room between a cell's label and its date hint, in millimetres.
-const HINT_GAP_MM: f64 = 1.0;
-
-/// A date cell's format beside its label, and the cap height the label is set at to leave it room.
-struct DateHint {
-    lines: PaperLines,
-    at: Vec2,
-    label_cap_mm: f64,
-}
-
-/// The drawing's date format as its pattern (`DD/MM/YYYY`), small on its label's line in a cell that
-/// shows a revision's date, on the side across from the label (#22084), so whoever fills the cell in or
-/// reads it knows which format the drawing writes. It prints and exports as the cell's other text.
+/// The drawing's date format as its pattern (`DD/MM/YYYY`), small under the date of a cell that shows a
+/// revision's (#22084), so whoever fills the cell in or reads it knows which format the drawing writes:
+/// its line with where it starts, and the baseline the date moves to, the two centred in `value_box`
+/// together. It prints and exports as the cell's other text.
 ///
-/// `words` is the label, at `cap_mm` on `side` from `at`, in a cell `width` wide inside its padding. A
-/// label too long to leave the hint room is set smaller, down to [`HINTED_LABEL_MM`]; past that, and in
-/// a cell without a label on one side, there is no hint, and the label is as it would be without one.
-/// Nor is there one for [`DateFormat::Computer`], whose dates are in no one format, nor beside a date
-/// that isn't written in the format ([`DateFormat::stands_by`]).
-/// The date itself never moves for it.
-fn date_hint(dates: DateFormat, words: &str, cap_mm: f64, side: HAlign, at: Vec2, width: f64, fonts: &PaperFonts) -> Option<DateHint> {
-    let across = match side {
-        HAlign::Left => HAlign::Right,
-        HAlign::Right => HAlign::Left,
-        HAlign::Centre => return None,
-    };
-    let set = |text: &str, cap: f64, side| fonts.lines(text, cap, None, &TextStyle { align: text_align(side), ..TextStyle::default() }).ok();
-    let lines = set(dates.pattern()?, HINT_CAP_MM.min(cap_mm), across)?;
-    let room = width - HINT_GAP_MM - widest(&lines);
-    let label = widest(&set(words, cap_mm, side)?);
-    let label_cap_mm = if label <= room + EPS { cap_mm } else { cap_mm * room / label * (1.0 - 1e-9) };
-    if label_cap_mm < HINTED_LABEL_MM.min(cap_mm) {
+/// `at` is where the date's own line starts, and the hint starts at the same side. A cell too low or too
+/// narrow for both has no hint, and its date stays where it was. Nor is there one for
+/// [`DateFormat::Computer`], whose dates are in no one format, nor (as the caller asks) under a date that
+/// isn't written in the format ([`DateFormat::stands_by`]).
+fn date_hint(
+    dates: DateFormat,
+    text: &TextCell,
+    value_box: Aabb2,
+    at: Vec2,
+    right_to_left: bool,
+    fonts: &PaperFonts,
+) -> Option<((PaperLines, Vec2), f64)> {
+    let room = value_box.size();
+    let gap = (room.y - text.cap_mm - HINT_CAP_MM).min(HINT_GAP_MM);
+    if text.fit.wrap || gap < HINT_LEAST_GAP_MM - EPS {
         return None;
     }
-    let x = if across == HAlign::Left { 0.0 } else { width };
-    Some(DateHint { lines, at: at + Vec2::new(x, 0.0), label_cap_mm })
+    let style = TextStyle { align: text_align(text.align.on_paper(right_to_left)), ..TextStyle::default() };
+    let lines = fonts.lines(dates.pattern()?, HINT_CAP_MM, None, &style).ok().filter(|lines| widest(lines) <= room.x + EPS)?;
+    let hint_y = value_box.center().y - (text.cap_mm + gap + HINT_CAP_MM) / 2.0;
+    Some(((lines, Vec2::new(at.x, hint_y)), hint_y + HINT_CAP_MM + gap))
 }
 
 /// The least a value is shrunk to fit its box's width, as a part of its cap height.
@@ -390,8 +396,9 @@ fn least_cap(cap_mm: f64) -> f64 {
 /// they fit the box ([`broken_to_fit`]); otherwise it is clipped to the box with [`ELLIPSIS`], so
 /// no ink reaches past the box (its first baseline stays where the cell's own size puts it). A
 /// value set smaller or clipped is added to `notes` as [`Warning::Width`], and a clipped one as
-/// [`Warning::Clipped`] too. What else doesn't fit is added to `notes`. A value at its start or end
-/// side sits by the drawing's direction, `right_to_left`.
+/// [`Warning::Clipped`] too. A wrapped value with more lines than the box holds is fitted to its height
+/// ([`fitted_height`]) and noted as [`Warning::Height`], one cut there as [`Warning::Clipped`] too. A
+/// value at its start or end side sits by the drawing's direction, `right_to_left`.
 pub(crate) fn value_lines(
     text: &TextCell,
     value_box: Aabb2,
@@ -427,8 +434,66 @@ pub(crate) fn value_lines(
     }
     let (at, height) =
         place_lines(value_box, lines.lines.len(), text.cap_mm, lines.pitch, side, text.fit.wrap).map_err(|e| SketchError::Invalid(e.to_string()))?;
-    notes.extend(height.map(Note::Fit));
+    let Some(height) = height else { return Ok((lines, at)) };
+    notes.push(Note::Fit(height));
+    if !text.fit.wrap {
+        return Ok((lines, at));
+    }
+    let (lines, at, whole) = fitted_height(value_box, fonts, value, cap, side, &style)?;
+    if !whole && !notes.contains(&Note::Fit(Warning::Clipped)) {
+        notes.push(Note::Fit(Warning::Clipped));
+    }
     Ok((lines, at))
+}
+
+/// The least cap height a wrapped value is set at to fit its box's height, in millimetres: ISO 3098-0's
+/// smallest lettering.
+const MIN_WRAPPED_CAP_MM: f64 = 1.8;
+
+/// `value`, whose lines at `cap_mm` are too many for `value_box`, set to fit it (#22084), so it never
+/// prints over the cell below: at the largest cap height that fits, down to [`MIN_WRAPPED_CAP_MM`], and
+/// past that the most of its characters that fit, then [`ELLIPSIS`]. Its lines, where the first starts
+/// and whether all of it is there.
+fn fitted_height(
+    value_box: Aabb2,
+    fonts: &PaperFonts,
+    value: &str,
+    cap_mm: f64,
+    side: HAlign,
+    style: &TextStyle,
+) -> Result<(PaperLines, Vec2, bool), SketchError> {
+    let width = value_box.size().x;
+    let set = |text: &str, cap: f64| -> Result<(PaperLines, Vec2, bool), SketchError> {
+        let lines = fonts.lines(text, cap, Some(width), style)?;
+        let (at, height) =
+            place_lines(value_box, lines.lines.len(), cap, lines.pitch, side, true).map_err(|e| SketchError::Invalid(e.to_string()))?;
+        let fits = height.is_none() && widest(&lines) <= width + EPS;
+        Ok((lines, at, fits))
+    };
+    let least = cap_mm.min(MIN_WRAPPED_CAP_MM);
+    let step = ((cap_mm - least) / BREAK_TRIES).max(0.1);
+    let mut cap = cap_mm;
+    while cap > least {
+        cap = (cap - step).max(least);
+        let tried = set(value, cap)?;
+        if tried.2 {
+            return Ok(tried);
+        }
+    }
+    let chars: Vec<char> = value.chars().collect();
+    let with = |kept: usize| chars.iter().take(kept).collect::<String>().trim_end().to_string() + ELLIPSIS;
+    // Nothing but the ellipsis when no more fits: a cell always has room for one line.
+    let (mut low, mut over, mut kept) = (0, chars.len(), set(ELLIPSIS, least)?);
+    while low < over {
+        let mid = low + (over - low).div_ceil(2);
+        let tried = set(&with(mid), least)?;
+        if tried.2 {
+            (low, kept) = (mid, tried);
+        } else {
+            over = mid - 1;
+        }
+    }
+    Ok((kept.0, kept.1, false))
 }
 
 /// How lines stand on `side`'s anchor: from it at the left, round it in the middle, up to it at the right.
@@ -556,7 +621,7 @@ impl Laid {
     /// so what was measured is set.
     pub fn set(&self) -> Set {
         let mut out = Set::default();
-        for (lines, at) in &self.texts {
+        for (lines, at) in self.texts.iter().chain(&self.hints) {
             if let Ok(Some((runs, fonts))) = lines.set(*at, 0.0) {
                 out.runs.extend(runs);
                 out.fonts.extend(fonts);

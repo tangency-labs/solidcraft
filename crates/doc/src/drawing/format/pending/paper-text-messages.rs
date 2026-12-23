@@ -1,9 +1,11 @@
 //! The words SolidCraft gives a drawing can be built-in messages (#19884), so they print in the
 //! drawing's language and follow a change of it: a new title block's labels, a new table's headings, a
-//! new view label's words, and the note and document type a built-in template gives its first sheet's
-//! cells. Each is still saved as its English text, which is all the last release reads; the messages
+//! new view label's words, and the note a built-in template gives its first sheet's cells. Each is still saved as its English text, which is all the last release reads; the messages
 //! are in `paper_words` at the drawing's top level, by where they go (`"<sheet id>/title": {"words":
 //! {"message": "drawing.paper.cell.title", "text": "Title"}}`). Text someone typed is only the text.
+//! A cell that reads the name of the drawing's file (`drawing.file_name`, the built-in block's Reference)
+//! is saved there too, by its parts' places (`"file_name": [0]`), and reads the drawing's number to a
+//! release without that field.
 //!
 //! An older drawing has typed text only: it prints as it did, in English, and no step rewrites it, as
 //! its English can't be told from English typed on purpose. What it prints that it doesn't save (a

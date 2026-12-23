@@ -3739,6 +3739,8 @@ pub struct Cache {
     /// Recently drawn sections' prepared cut bodies and scale-independent HLR drawings.
     section_prepared: SectionCaches,
     last: Option<Assembled>,
+    /// The name of the drawing's file its notes were last read under ([`title_block_text::file_name`]).
+    file: Option<String>,
     /// The world state a deferred drawing may draw from: its last [`update`].
     updated: Option<Arc<ModelState>>,
     /// Numbers each view drawn and each read of dimensions, so a scene is assembled again only when
@@ -4184,6 +4186,8 @@ struct Assembled {
     doc: Arc<Document>,
     state: Arc<ModelState>,
     lettering: Lettering,
+    /// The drawing's file, which its fields can name: saving under another name changes nothing else here.
+    file: Option<String>,
     cells: Vec<CellText>,
     text: Arc<Set>,
     /// The sheet's own notes and revision tags, set with its block.
@@ -4205,9 +4209,11 @@ struct Assembled {
 }
 
 impl Assembled {
-    /// Whether it was read from sheet `sheet` of `d`, `doc`, `state` and `lettering`, all as they are.
-    fn reads(&self, sheet: u64, d: &Arc<Drawing>, doc: &Arc<Document>, state: &Arc<ModelState>, lettering: &Lettering) -> bool {
+    /// Whether it was read from sheet `sheet` of `d`, `doc`, `state` and `lettering`, in the file `file`,
+    /// all as they are.
+    fn reads(&self, sheet: u64, d: &Arc<Drawing>, doc: &Arc<Document>, state: &Arc<ModelState>, lettering: &Lettering, file: Option<&str>) -> bool {
         self.sheet == sheet
+            && self.file.as_deref() == file
             && self.lettering == *lettering
             && Arc::ptr_eq(&self.drawing, d)
             && Arc::ptr_eq(&self.doc, doc)
@@ -4629,7 +4635,8 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
     let reference_statuses: Vec<_> =
         if has_marks { s.model.results.iter().map(|r| (r.id, r.skipped, r.error.clone())).collect() } else { Vec::new() };
     let designs: Vec<Option<Arc<DesignHidden>>> = on.iter().map(|(_, view, _)| view.design.clone()).collect();
-    let last = s.drawing_scenes.last.as_ref().filter(|last| !last.pending && last.reads(sheet, &d, &s.doc, &state, &lettering));
+    let file = title_block_text::file_name(s, &d);
+    let last = s.drawing_scenes.last.as_ref().filter(|last| !last.pending && last.reads(sheet, &d, &s.doc, &state, &lettering, file.as_deref()));
     if let Some(last) = last
         && last.serial == s.drawing_scenes.serial
         && last.reference_statuses == reference_statuses
@@ -4640,7 +4647,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
     let resolved = resolve_paper(&d, sheet)?;
     let record = resolved.as_ref();
     // The title block's cells, the sheet's notes, its views' labels and its tables are read and set again only for another
-    // sheet, drawing, design, model or lettering (a name or a mass can change them), not for each view drawn.
+    // sheet, drawing, design, file name, model or lettering (a name or a mass can change them), not for each view drawn.
     let (cells, text, notes, labels, tables, pending) = match last {
         Some(last) => (last.cells.clone(), last.text.clone(), last.notes.clone(), last.labels.clone(), last.tables.clone(), false),
         None => {
@@ -4799,6 +4806,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
         doc,
         state,
         lettering,
+        file,
         cells,
         text,
         notes,
@@ -5898,6 +5906,17 @@ pub(crate) fn forget_closed(s: &mut Session) {
     kept.retain(|drawing| s.doc.drawings.iter().any(|record| record.id == drawing));
     current.parked = parked;
     current.kept = kept;
+    // A note in a view may show the file's name, which a save under another one changes without a change
+    // to the document: what reads the document is read again.
+    if let Some(d) = s.open_drawing.and_then(|drawing| s.doc.drawing(drawing)) {
+        let file = title_block_text::file_name(s, d);
+        if current.file != file {
+            current.file = file;
+            for entry in current.dimensions.values_mut().filter(|entry| entry.record.reads_document()) {
+                entry.revision = u64::MAX;
+            }
+        }
+    }
     s.drawing_scenes = current;
 }
 

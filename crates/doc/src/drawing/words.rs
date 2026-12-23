@@ -3,8 +3,8 @@
 //!
 //! In the record a title block's label, a table's heading, a view label's words and a built-in
 //! template's text over a cell are [`PaperText`] messages, words can sit at their start side
-//! ([`CellAlign::Start`]) and a date's cell can print the date's format. A release from before reads
-//! none of these: one of them in a sheet, a table or a view makes it set that whole record aside. So a
+//! ([`CellAlign::Start`]), a date's cell can print the date's format and a cell can read the name of the
+//! drawing's file. A release from before reads none of these: one of them in a sheet, a table or a view makes it set that whole record aside. So a
 //! save writes what such a release wrote, the English text and the side English puts it, and what it
 //! left out in a field of its own at the record's top level ([`FIELD`]), which that release keeps as it
 //! came, opening the rest, as it does an image part. Reading puts them back ([`take_back`]).
@@ -15,10 +15,11 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use solidcraft_geom::cell::{CellAlign, PaperText};
+use solidcraft_geom::cell::{CellAlign, Content, PaperText, Part, Source};
 use solidcraft_geom::title_block::CellKind;
 
 use super::Drawing;
+use super::fields::FILE_NAME;
 use crate::ids;
 
 /// The built-in paper messages and their English text: the labels of the built-in title blocks
@@ -49,6 +50,7 @@ pub const MESSAGES: &[(&str, &str)] = &[
     ("drawing.paper.cell.mass", "Mass"),
     ("drawing.paper.cell.material", "Material"),
     ("drawing.paper.cell.projection", "Projection"),
+    ("drawing.paper.cell.reference", "Reference"),
     ("drawing.paper.cell.revision", "Revision"),
     ("drawing.paper.cell.scale", "Scale"),
     ("drawing.paper.cell.sheet", "Sheet"),
@@ -70,9 +72,7 @@ pub const MESSAGES: &[(&str, &str)] = &[
     ("drawing.paper.heading.quantity", "QTY"),
     ("drawing.paper.heading.revision", "REV"),
     ("drawing.paper.template.assembly_note", "Unless stated: positions ±0.5 mm, angles ±1°. Part tolerances: part drawings."),
-    ("drawing.paper.template.assembly_type", "Assembly"),
     ("drawing.paper.template.part_note", "Unless stated: linear ±0.2 mm, angles ±0.5°. Break sharp edges 0.2 mm."),
-    ("drawing.paper.template.part_type", "Part drawing"),
     ("drawing.paper.view_label.detail", "DETAIL"),
     ("drawing.paper.view_label.scale", "SCALE"),
     ("drawing.paper.view_label.view", "VIEW"),
@@ -83,6 +83,9 @@ pub const MESSAGES: &[(&str, &str)] = &[
 pub fn english(id: &str) -> Option<&'static str> {
     MESSAGES.iter().find(|(known, _)| *known == id).map(|(_, text)| *text)
 }
+
+/// The drawing's field written in place of its file's name.
+const NUMBER: &str = "number";
 
 /// The field of a drawing's file that keeps what [`set_aside`] takes out of its records.
 pub(super) const FIELD: &str = "paper_words";
@@ -108,9 +111,13 @@ pub(super) struct Aside {
     /// The message shown over its value.
     #[serde(skip_serializing_if = "Option::is_none")]
     value: Option<Said>,
-    /// Its date's format is printed beside its label.
+    /// Its date's format is printed under its date.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     date_format: bool,
+    /// The parts of its value that read the drawing's file name, by their place: the drawing's number is
+    /// written there, the nearest thing such a release can read.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    file_name: Vec<usize>,
 }
 
 /// A message, and the text written in its place: a text typed over since keeps the text.
@@ -143,6 +150,32 @@ fn unsay(text: &mut PaperText, said: Option<Said>) {
 /// The side of the paper a start or an end is at in English.
 fn plain(align: CellAlign) -> CellAlign {
     CellAlign::from(align.on_paper(false))
+}
+
+/// The drawing's field `key`, when `part` reads it.
+fn drawing_field<'a>(part: &'a mut Part, key: &str) -> Option<&'a mut String> {
+    match part {
+        Part::Field { source: Source::Drawing, key: read, .. } if read.as_str() == key => Some(read),
+        _ => None,
+    }
+}
+
+/// Reads the drawing's number wherever `content` reads its file's name, and answers where.
+fn number_for_file_name(content: &mut Content) -> Vec<usize> {
+    let number = |(at, part)| {
+        *drawing_field(part, FILE_NAME)? = NUMBER.into();
+        Some(at)
+    };
+    content.0.iter_mut().enumerate().filter_map(number).collect()
+}
+
+/// Reads the drawing's file's name again at `places`, wherever the drawing's number is still read there.
+fn file_name_for_number(content: &mut Content, places: &[usize]) {
+    for at in places {
+        if let Some(key) = content.0.get_mut(*at).and_then(|part| drawing_field(part, NUMBER)) {
+            *key = FILE_NAME.into();
+        }
+    }
 }
 
 fn side(align: &mut CellAlign) -> Option<CellAlign> {
@@ -178,6 +211,7 @@ pub(super) fn set_aside(d: &Drawing) -> (Cow<'_, Drawing>, Asides) {
             }
             if let CellKind::Text(text) = &mut cell.kind {
                 (aside.align, aside.date_format) = (side(&mut text.align), std::mem::take(&mut text.date_format));
+                aside.file_name = number_for_file_name(&mut text.content);
             }
             keep(sheet.id, &cell.name, aside);
         }
@@ -218,6 +252,7 @@ pub(super) fn take_back(d: &mut Drawing, mut asides: Asides) {
             if let CellKind::Text(text) = &mut cell.kind {
                 unside(&mut text.align, aside.align);
                 text.date_format |= aside.date_format;
+                file_name_for_number(&mut text.content, &aside.file_name);
             }
             if let Some(over) = sheet.title_block_overrides.get_mut(&cell.name) {
                 unsay(over, aside.value);
