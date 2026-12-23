@@ -198,7 +198,9 @@ impl CloudPipes {
         };
         let indices: Vec<u8> = bead_indices().iter().flat_map(|i| i.to_le_bytes()).collect();
         // A refused buffer leaves the segment clouds undrawn rather than panicking (#11427).
-        let bead = crate::buffer_init(device, "sc_cloud_bead", &indices, wgpu::BufferUsages::INDEX).ok();
+        let bead = crate::buffer_init(device, "sc_cloud_bead", &indices, wgpu::BufferUsages::INDEX)
+            .inspect_err(|e| log::warn!("point cloud line segments are not drawn: {e}"))
+            .ok();
         CloudPipes {
             pipes: [pipe("vs_cloud_dot", None), pipe("vs_cloud_segment", Some(wgpu::Face::Back)), pipe("vs_cloud_triangle", None)],
             layout,
