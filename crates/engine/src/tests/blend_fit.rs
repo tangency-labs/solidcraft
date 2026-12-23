@@ -1338,7 +1338,7 @@ fn a_distance_angle_chamfer_that_runs_to_an_apex_is_kept() {
     let reply = run(&mut s, "solid.chamfer", json!({"edges": [[8, 0, 6]], "distance": 8, "angle": "70 deg", "body": "B"}));
     assert!(reply["warning"].is_null(), "{reply}");
     assert_eq!(chamfer_error(&s), None);
-    let slope = 70.0_f64.to_radians().tan();
+    let slope = 70.0_f64.to_radians().det_tan();
     let r = (6.0 * slope + (36.0 * slope * slope + 64.0 * (1.0 + slope * slope)).sqrt()) / (1.0 + slope * slope);
     let deep = r * slope;
     let h = 16.0 - deep;
