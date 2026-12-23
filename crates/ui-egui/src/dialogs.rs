@@ -9729,10 +9729,13 @@ pub fn start_sketch(app: &mut SolveApp, sel: &Sel) -> Result<(), String> {
 /// adjust and then save through the sketch's Export DXF. The edges come in linked to the face and
 /// as profile curves, even where the design projects references as construction or starts a sketch
 /// on a face empty: a DXF leaves construction curves out, so the file would be empty. The command
-/// says so itself, so it holds too when it waits for a design still being rebuilt. A face that
-/// can't keep an attachment would give a sketch with no edges to link, so there the face is saved
-/// as a DXF at once, as before.
+/// says so itself. A face that can't keep an attachment would give a sketch with no edges to
+/// link, so there the face is saved as a DXF at once, as before. While the design is still being
+/// rebuilt the whole entry waits, not only its sketch, so that holds then too.
 pub fn start_face_dxf_sketch(app: &mut SolveApp, face: &Sel) -> Result<(), String> {
+    if app.session.provisional && solidcraft_engine::waits_for_rebuild("sketch.create") {
+        return crate::file_load::wait_for_rebuild(app, FACE_DXF_AFTER_REBUILD, json!(face)).map(|_| ());
+    }
     if !start_sketch_with(app, face, None, true)? {
         if let Sel::Face { body, point, .. } = face {
             app.pick_save_command(&format!("{body}.dxf"), &["dxf"], "file.export_face_dxf", json!({"body": body, "point": point}));
@@ -9745,6 +9748,9 @@ pub fn start_face_dxf_sketch(app: &mut SolveApp, face: &Sel) -> Result<(), Strin
     }
     Ok(())
 }
+
+/// The rebuild queue's name for Export Face as DXF, which runs whole once the design is in.
+pub(crate) const FACE_DXF_AFTER_REBUILD: &str = "ui.exportFaceDxf";
 
 /// A pen stroke belongs to the view it was pressed in, even before that view takes focus.
 pub(crate) fn start_sketch_in_view(app: &mut SolveApp, sel: &Sel, view: Option<u64>) -> Result<(), String> {

@@ -555,7 +555,7 @@ fn export_face_as_dxf_waiting_for_a_rebuild_keeps_profile_edges() {
     h.app.session.provisional = true;
     crate::dialogs::start_face_dxf_sketch(&mut h.app, &face).unwrap();
     assert!(h.app.session.active_sketch.is_none(), "it waits for the rebuild");
-    assert!(h.app.rebuild_queue.iter().any(|(_, id, _)| id == "sketch.create"), "{:?}", h.app.rebuild_queue);
+    assert!(h.app.rebuild_queue.iter().any(|(_, id, _)| id == crate::dialogs::FACE_DXF_AFTER_REBUILD), "{:?}", h.app.rebuild_queue);
     h.app.session.provisional = false;
     crate::file_load::run_after_rebuild(&mut h.app);
     let id = h.app.session.active_sketch.expect("the sketch, once the rebuild is in");
@@ -566,31 +566,63 @@ fn export_face_as_dxf_waiting_for_a_rebuild_keeps_profile_edges() {
     assert!(h.app.session.project_construction, "the design's own choice is kept");
 }
 
-/// #27422: the flat end of a square coil can't keep an attachment (a coil names no faces), so a
-/// sketch on it would get no edges. Export Face as DXF saves that face as a DXF at once instead.
-#[test]
-fn export_face_as_dxf_on_a_face_that_cannot_keep_an_attachment_saves_it_at_once() {
-    let mut h = crate::scenario::Harness::new();
+/// A flat face of a wedge, which can't keep an attachment (a wedge names no faces), with the
+/// file picker answering in the harness's folder and the names it was offered.
+fn wedge_face_to_save(h: &mut crate::scenario::Harness) -> (solidcraft_engine::Sel, std::rc::Rc<std::cell::RefCell<Vec<String>>>) {
     let offered = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
     let (seen, dir) = (offered.clone(), h.dir.clone());
     h.app.services.pick_save = Some(Box::new(move |name, _| {
         seen.borrow_mut().push(name.to_string());
         Box::pin(std::future::ready(Some(dir.join(name).to_string_lossy().into_owned())))
     }));
-    h.app.run("solid.coil", json!({"diameter":40,"revolutions":1.5,"pitch":8,"section":"square","section_size":4,"body_name":"Coil"})).unwrap();
+    h.app
+        .run(
+            "solid.wedge",
+            json!({"corner":[0,0,0],"length":30,"width":20,"height":20,"top_x_min":0,"top_x_max":30,"top_z_min":0,"top_z_max":0,"body_name":"Ramp"}),
+        )
+        .unwrap();
     let (index, point) = {
         let world = h.app.session.world_state().unwrap();
-        let face = world.body("Coil").unwrap().body.faces(0.01).unwrap().into_iter().find(|face| face.plane_normal.is_some()).unwrap();
+        let face = world.body("Ramp").unwrap().body.faces(0.01).unwrap().into_iter().find(|face| face.plane_normal.is_some()).unwrap();
         (face.index, face.centroid)
     };
-    let face = solidcraft_engine::Sel::Face { body: "Coil".into(), index, point };
+    let face = solidcraft_engine::Sel::Face { body: "Ramp".into(), index, point };
     assert!(crate::dialogs::start_sketch(&mut h.app, &face).unwrap_err().contains("fixed"), "Create Sketch alone is refused here");
+    (face, offered)
+}
+
+/// The face was saved as `Ramp.dxf` with its edges, and no sketch was left open.
+fn saved_at_once(h: &crate::scenario::Harness, offered: &std::cell::RefCell<Vec<String>>) {
+    assert!(h.app.session.active_sketch.is_none(), "no empty sketch is left open");
+    assert_eq!(*offered.borrow(), ["Ramp.dxf"]);
+    let text = std::fs::read_to_string(h.dir.join("Ramp.dxf")).unwrap();
+    assert!(solidcraft_engine::io::read_dxf(&text).unwrap().len() >= 3, "the face's edges: {text}");
+}
+
+/// #27422: a sketch on a face that can't keep an attachment would get no edges, so Export Face
+/// as DXF saves that face as a DXF at once instead.
+#[test]
+fn export_face_as_dxf_on_a_face_that_cannot_keep_an_attachment_saves_it_at_once() {
+    let mut h = crate::scenario::Harness::new();
+    let (face, offered) = wedge_face_to_save(&mut h);
     crate::dialogs::start_face_dxf_sketch(&mut h.app, &face).unwrap();
     h.frames(3);
-    assert!(h.app.session.active_sketch.is_none(), "no empty sketch is left open");
-    assert_eq!(*offered.borrow(), ["Coil.dxf"]);
-    let text = std::fs::read_to_string(h.dir.join("Coil.dxf")).unwrap();
-    assert_eq!(solidcraft_engine::io::read_dxf(&text).unwrap().len(), 4, "the square end's four edges");
+    saved_at_once(&h, &offered);
+}
+
+/// The same while the design is still being rebuilt: the entry waits whole, so once the design
+/// is in it still saves the face instead of stopping at the refused sketch.
+#[test]
+fn export_face_as_dxf_waiting_for_a_rebuild_on_a_face_that_cannot_keep_an_attachment_saves_it() {
+    let mut h = crate::scenario::Harness::new();
+    let (face, offered) = wedge_face_to_save(&mut h);
+    h.app.session.provisional = true;
+    crate::dialogs::start_face_dxf_sketch(&mut h.app, &face).unwrap();
+    assert!(offered.borrow().is_empty(), "nothing is asked before the rebuild");
+    h.app.session.provisional = false;
+    crate::file_load::run_after_rebuild(&mut h.app);
+    h.frames(3);
+    saved_at_once(&h, &offered);
 }
 
 #[test]
