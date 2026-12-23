@@ -571,12 +571,13 @@ fn straight_piece(n: &Nurbs, r: [f64; 2], ends: [[f64; 3]; 2]) -> Option<(b::Cur
 /// ([`MAX_VALUE`]), as its own arc between its vertices: a plane almost along a cylinder's axis
 /// (leaning less than about 3·10⁻⁷ on a radius of 300 mm) cuts such an ellipse, and as an ellipse
 /// the edge made the body one that could not be imported again. The arc runs from SMLib's start
-/// to its end on [0, 1]. None for any other ellipse, and for an arc that is not a short one.
-fn far_piece(f: b::Frame, radii: [f64; 2], r: [f64; 2], flat: View, e: usize) -> Res<Option<b::Curve>> {
+/// to its end on [0, 1], whether or not the arrays give the ellipse its NURBS form (SMLib's own
+/// always do). None for any other ellipse, and for an arc that is not a short one.
+fn far_piece(f: &b::Frame, radii: [f64; 2], flat: View, e: usize) -> Res<Option<b::Curve>> {
     if !radii.iter().chain(&f.origin).any(|x| x.abs() > MAX_VALUE) {
         return Ok(None);
     }
-    let arc = cad_geom::forms::conic_piece(&[f.origin, f.x_axis, f.y_axis], radii, r, edge_ends(flat, e)?);
+    let arc = cad_geom::forms::conic_piece(&[f.origin, f.x_axis, f.y_axis], radii, edge_ends(flat, e)?);
     Ok(arc.map(|arc| b::Curve::RationalSpline { knots: arc.knots, homogeneous: arc.homogeneous }))
 }
 
@@ -650,14 +651,13 @@ fn curves(flat: View, n_edges: usize) -> Res<(Vec<(b::Curve, Option<b::Curve>, [
                 );
                 let radii = [at(flat.f(EDGE_ELLIPSE_X_RADIUS), ellipses, "ellipse")?, at(flat.f(EDGE_ELLIPSE_Y_RADIUS), ellipses, "ellipse")?];
                 ellipses += 1;
-                // Like a circle: on its NURBS form, the trims on it carry over as they are.
-                if forms.get(e) == Some(&1) {
-                    let form = next_nurbs()?.record();
-                    (b::Curve::Ellipse { frame: along(f, &form, r)?, radii }, Some(form), r, Some([1.0, 0.0]))
-                } else if let Some(piece) = far_piece(f.clone(), radii, r, flat, e)? {
-                    (piece, None, [0.0, 1.0], None)
-                } else {
-                    (b::Curve::Ellipse { frame: f, radii }, None, r, None)
+                let form = (forms.get(e) == Some(&1)).then(&mut next_nurbs).transpose()?.map(|n| n.record());
+                match (far_piece(&f, radii, flat, e)?, form) {
+                    // its own arc stands for the ellipse and the form
+                    (Some(piece), _) => (piece, None, [0.0, 1.0], None),
+                    // Like a circle: on its NURBS form, the trims on it carry over as they are.
+                    (None, Some(form)) => (b::Curve::Ellipse { frame: along(f, &form, r)?, radii }, Some(form), r, Some([1.0, 0.0])),
+                    (None, None) => (b::Curve::Ellipse { frame: f, radii }, None, r, None),
                 }
             }
             CURVE_NURBS => {
