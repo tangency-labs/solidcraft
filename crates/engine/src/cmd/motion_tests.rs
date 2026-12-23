@@ -1159,6 +1159,20 @@ fn a_study_leaves_a_suppressed_joint_as_it_was() {
     assert!((b_x(&s) - 40.0).abs() < 1e-6, "{}", b_x(&s));
 }
 
+/// A plot of a study that keys a suppressed joint names the joint, as playing it does: its series
+/// stand still, and nothing said why.
+#[test]
+fn a_plot_names_a_keyed_joint_that_can_move_nothing() {
+    let mut s = rail();
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 10], [10, 30]]}]}));
+    let moving = run(&mut s, "motion.plot", json!({"study": "Push", "joints": ["Rail"]}));
+    assert!(moving.get("unmoved").is_none(), "a joint that moves is not listed: {moving}");
+    run(&mut s, "joint.edit", json!({"joint": "Rail", "suppressed": true}));
+    let r = run(&mut s, "motion.plot", json!({"study": "Push", "joints": ["Rail"]}));
+    assert_eq!(r["unmoved"][0]["name"], "Rail", "{r}");
+    assert_eq!(r["unmoved"][0]["reason"], "Rail is suppressed", "{r}");
+}
+
 /// Two keys for one joint value used to be taken, the later winning without a word, however the
 /// joint was named. The refusal names the study and the two keys, and a saved study stays as it was.
 #[test]
@@ -6935,6 +6949,28 @@ fn a_ribbons_body_rounds_its_sharp_corners_at_the_corner_radius() {
     let length = 44.0 + 4.0 * std::f64::consts::PI;
     let (volume, _) = cable_measure(&s);
     assert!((volume - 1.6 * length).abs() < 1e-3 * 1.6 * length, "volume {volume} against {}", 1.6 * length);
+}
+
+#[test]
+fn an_animation_frame_lays_the_cable_where_its_anchors_stand() {
+    let mut s = lid();
+    let made = run(&mut s, "route.create", json!({"name": "Lid cable", "anchors": lid_cable(false), "cut_length": 62.2, "od": 4}));
+    run(&mut s, "route.body", json!({"route": made["route"], "body_name": "Cable"}));
+    let mut centroids = Vec::new();
+    let selector = json!({"joint": "Hinge", "from": 0, "to": 90});
+    s.visit_animation_poses(
+        &selector,
+        5,
+        0..5,
+        || false,
+        |_, t| {
+            centroids.push(cable_measure(t).1);
+            Ok(())
+        },
+    )
+    .unwrap();
+    // The lid's tie turns with the lid, so the cable of the last frame is not the first one's.
+    assert!((centroids[4] - centroids[0]).len() > 5.0, "{centroids:?}");
 }
 
 #[test]
