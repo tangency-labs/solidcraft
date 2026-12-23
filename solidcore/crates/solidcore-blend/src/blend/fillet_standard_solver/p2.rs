@@ -4489,7 +4489,7 @@ fn flat_under(face: &Surface, w: &BSplineCurve) -> Result<Option<Surface>> {
                 _ => None,
             })
         };
-        let first = spans().filter(|&(_, s0, _)| s0 <= low).last()?.0;
+        let first = spans().rfind(|&(_, s0, _)| s0 <= low)?.0;
         let last = spans().find(|&(_, _, s1)| high <= s1)?.0;
         Some((first.min(last).checked_sub(degree)?, first.max(last)))
     };
