@@ -527,16 +527,15 @@ pub(super) fn seam_intersection<O: ClassObject + Copy>(
                 }
             }
         }
-        match between {
-            Some(s) => ahead.push(s),
-            // a node the curves do not cross within the tolerance: the crossing ends there
-            None => {
-                let ended = core::mem::replace(&mut run, Run::from(to.1));
-                longest = Some(longer(longest, ended));
-                from = to;
-                ahead.pop();
-            }
+        if let Some(s) = between {
+            ahead.push(s);
+            continue;
         }
+        // a node the curves do not cross within the tolerance: the crossing ends there
+        let ended = core::mem::replace(&mut run, Run::from(to.1));
+        longest = Some(longer(longest, ended));
+        from = to;
+        ahead.pop();
     }
     let Run {
         stations,
