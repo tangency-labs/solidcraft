@@ -6192,6 +6192,23 @@ pub(crate) fn line_axis_value(s: &Session, frame: &solidcraft_engine::doc::Mat, 
     }
 }
 
+/// The line, in world coordinates, a revolve saved about X, Y or Z turns about when its component
+/// is placed elsewhere (`frame`): the component's own axis, which a pick of the world's X, Y or Z
+/// would not be (#37646). `None` where the two are the same, and for every other axis.
+pub(crate) fn placed_world_axis(frame: &solidcraft_engine::doc::Mat, axis: &AxisRef) -> Option<Value> {
+    let AxisRef::World { axis } = axis else { return None };
+    if solidcraft_engine::doc::is_identity(frame) {
+        return None;
+    }
+    let dir = match axis.to_ascii_uppercase().as_str() {
+        "X" => Vec3::X,
+        "Y" => Vec3::Y,
+        "Z" => Vec3::Z,
+        _ => return None,
+    };
+    Some(json!({"origin": pt(solidcraft_engine::doc::apply_point(frame, Vec3::ZERO)), "dir": pt(solidcraft_engine::doc::apply_vector(frame, dir))}))
+}
+
 /// A Coil's saved axis line in world coordinates, its origin still written as the expressions it
 /// was given so that editing another field leaves it following its parameters.
 fn coil_line_axis_value(frame: &solidcraft_engine::doc::Mat, origin: &solidcraft_engine::doc::PointExpr, dir: Vec3) -> Value {
@@ -15092,8 +15109,10 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
         } => {
             let mut d = start("solid.revolve")?;
             let frame = feature_frame(s, f.component);
+            let placed_axis = placed_world_axis(&frame, axis);
             let stored_axis = match axis {
                 AxisRef::Line { origin, dir } => Some(line_axis_value(s, &frame, origin, dir.0)),
+                AxisRef::World { .. } => placed_axis.clone(),
                 // An edge or face that is gone stays the reference until another is picked.
                 AxisRef::Model { geo } if model_axis_sel(s, geo).is_none() => serde_json::to_value(geo).ok(),
                 _ => None,
@@ -15137,7 +15156,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             if let Some(inp) = d.inputs.get_mut(0) {
                 inp.items = items.into_iter().map(|index| Sel::Profile { sketch: sketch.0, index }).collect();
             }
-            let ax = axis_reference_pick(s, axis, Some(sketch.0));
+            let ax = if placed_axis.is_some() { None } else { axis_reference_pick(s, axis, Some(sketch.0)) };
             if let Some(inp) = d.inputs.get_mut(1) {
                 inp.items = ax.into_iter().collect();
             }

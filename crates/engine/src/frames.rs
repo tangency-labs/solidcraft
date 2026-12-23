@@ -521,6 +521,18 @@ fn vec3(v: &Value) -> Option<Vec3> {
     Some(Vec3::new(c(0)?, c(1)?, c(2)?))
 }
 
+/// The world axis an `axis` parameter names, and its direction: X, Y or Z, or
+/// `{type: world, axis: X|Y|Z}` as `timeline.inspect` prints it.
+pub(crate) fn world_axis(v: &Value) -> Option<(&'static str, Vec3)> {
+    let name = if v.get("type").and_then(Value::as_str) == Some("world") { v.get("axis")? } else { v };
+    match name.as_str()? {
+        "X" => Some(("X", Vec3::X)),
+        "Y" => Some(("Y", Vec3::Y)),
+        "Z" => Some(("Z", Vec3::Z)),
+        _ => None,
+    }
+}
+
 fn pt(p: Vec3) -> Value {
     serde_json::json!([p.x, p.y, p.z])
 }
@@ -2192,6 +2204,24 @@ fn map_local_with_input(
                 }
             }
         }
+        // A revolve saved about X, Y or Z turns about its component's own axis, wherever the
+        // component is now. Its saved form sent back (`timeline.inspect`), or the line Edit Feature
+        // shows for it, keeps it; X, Y or Z by name is the world's axis (#37646).
+        if let ("solid.revolve", solidcraft_doc::FeatureKind::Revolve { axis: solidcraft_doc::AxisRef::World { axis }, .. })
+        | ("surface.revolve", solidcraft_doc::FeatureKind::SurfaceRevolve { axis: solidcraft_doc::AxisRef::World { axis }, .. }) =
+            (cmd, &feature.kind)
+            && let Some(given) = params.get("params").and_then(|p| p.get("axis")).filter(|a| a.is_object())
+            && let saved = serde_json::json!({"type": "world", "axis": axis.to_ascii_uppercase()})
+            && let Some((name, dir)) = world_axis(&saved)
+        {
+            let frame = context.active_component_frame();
+            let near =
+                |key: &str, shown: Vec3| given.get(key).and_then(crate::params::vec3).is_some_and(|g| g.dist(shown) <= 1e-9 * (1.0 + shown.len()));
+            let shown = || !is_identity(&frame) && near("origin", apply_point(&frame, Vec3::ZERO)) && near("dir", apply_vector(&frame, dir));
+            if world_axis(given).is_some_and(|(given, _)| given == name) || shown() {
+                inner["axis"] = saved;
+            }
+        }
         let points = match (&feature.kind, cmd) {
             (solidcraft_doc::FeatureKind::Revolve { to, .. }, "solid.revolve") => [("to", *to), ("from", None), ("to2", None)],
             (solidcraft_doc::FeatureKind::Extrude { extent, .. }, "solid.extrude") => [("to", extent.to), ("from", extent.from), ("to2", extent.to2)],
@@ -2580,6 +2610,14 @@ fn map_local_with_input(
                     }
                 }
                 Axis => {
+                    // A revolve's X, Y or Z is the world's axis (#37646). In a component placed
+                    // elsewhere that is a line, taken into its frame as an `{origin, dir}` axis is.
+                    let world_line = if matches!(id, "solid.revolve" | SURFACE_REVOLVE_EDIT) && (m.design.is_some() || !is_identity(&m.f.active)) {
+                        world_axis(v).map(|(_, dir)| serde_json::json!({"origin": pt(Vec3::ZERO), "dir": pt(dir)}))
+                    } else {
+                        None
+                    };
+                    let v = world_line.as_ref().unwrap_or(v);
                     // A name, including a component origin key (`o:…/origin/X`), passes
                     // through untouched so the command keeps its persistent reference.
                     // Coil takes a bare direction in vector, expression, or letter form (#21098).

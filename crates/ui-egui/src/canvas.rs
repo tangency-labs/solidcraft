@@ -4435,19 +4435,6 @@ pub(crate) fn revolve_axis(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
     }
     if let Some(selected) = d.inputs.get(1)?.items.first() {
         if let Sel::Axis { name, .. } = selected
-            && matches!(name.as_str(), "X" | "Y" | "Z")
-            && let Sel::Profile { sketch, .. } = d.inputs.first()?.items.first()?
-        {
-            let component = app.session.doc.feature(*sketch)?.component;
-            let frame = crate::dialogs::feature_frame(&app.session, component);
-            let dir = match name.as_str() {
-                "X" => Vec3::X,
-                "Y" => Vec3::Y,
-                _ => Vec3::Z,
-            };
-            return Some((solidcraft_engine::doc::apply_point(&frame, Vec3::ZERO), solidcraft_engine::doc::apply_vector(&frame, dir)));
-        }
-        if let Sel::Axis { name, .. } = selected
             && matches!(name.as_str(), "x" | "y")
             && let Sel::Profile { sketch, .. } = d.inputs.first()?.items.first()?
         {
