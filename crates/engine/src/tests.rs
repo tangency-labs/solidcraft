@@ -1698,7 +1698,10 @@ fn the_largest_piece_a_join_keeps_apart_keeps_the_name() {
         pattern_the_spoke(&mut s, count);
         let (wheel, hub) = (named_body_volume(&mut s, "Wheel"), named_body_volume(&mut s, "Wheel (1)"));
         let record = kept_record(&s, "Spokes");
-        let said = format!("{count} spokes: Wheel {wheel}, Wheel (1) {hub}, Spokes keeps {record:?}");
+        // `None` here: the pattern split nothing off, so it has no piece to record.
+        let pattern = s.doc.features.iter().find(|f| f.name == "Spokes").map(|f| f.id);
+        let apart = pattern.and_then(|id| s.model.state().kept_separate(id));
+        let said = format!("{count} spokes: Wheel {wheel}, Wheel (1) {hub}, Spokes keeps {record:?}, split off {apart:?}");
         assert!((hub - HUB).abs() < 1e-3 && record.as_ref().map(Vec::len) == Some(1), "{said}");
         match spokes {
             Some(n) => assert!((wheel - (RING + n * 244.037)).abs() < 0.05, "{said}"),
