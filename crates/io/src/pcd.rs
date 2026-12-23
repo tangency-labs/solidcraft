@@ -259,7 +259,7 @@ fn lzf(data: &[u8], size: usize) -> Result<Vec<u8>> {
 
 /// A value written as text. "Not a number" is read however a C library prints it (`nan`,
 /// `-nan(ind)`, `1.#QNAN`).
-pub(crate) fn number(token: &[u8]) -> Result<f64> {
+fn number(token: &[u8]) -> Result<f64> {
     let text = std::str::from_utf8(token).unwrap_or_default();
     if let Ok(v) = text.parse::<f64>() {
         return Ok(v);
