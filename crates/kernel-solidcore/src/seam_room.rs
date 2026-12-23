@@ -13,6 +13,7 @@ use cad_geom::det::DetMath;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::seam_ends::faces_running_on;
 use solidcore_record::Vec3;
+use solidcore_record::brep::Loop;
 use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
@@ -20,7 +21,8 @@ use crate::distance::Members;
 use crate::{ChamferSide, KernelError, Result, SeamSize, SeamsToBlend};
 
 /// Where along each seam edge the blend is measured, as fractions of the edge: its middle and
-/// halfway from there to each end, since the angle between the faces may change along it.
+/// halfway from there to each end, since the angle between the faces may change along it. Its two
+/// ends are measured as well ([`SeamEdge::stations`]).
 const STATIONS: [f64; 3] = [0.25, 0.5, 0.75];
 
 /// The most steps that bring a ball to touch both faces ([`ball`]). Each step solves the two
@@ -64,6 +66,7 @@ pub(crate) struct PickedBlend<'a> {
 /// needs on what is kept along the seams to give it ([`crate::seam_ends::ready_to_blend`]). Nor may
 /// a blend cover a point picked on the surfaces ([`covered`]): such a result is refused once it is
 /// blended ([`crate::check_round_picks`]), though the nearest side's alone may leave the point clear.
+/// Nor may a face beside a seam have a hole in it ([`has_a_hole`]), which no blend is made on yet.
 ///
 /// # Errors
 /// The stitch, the seams' reading, and an exact closest point or normal the kernel can't give.
@@ -95,12 +98,16 @@ pub(crate) fn no_room(one_side: &Body, regrown: &Body, cut: &Body, blend: Picked
             "grown there too, a {what} of this size would cover the point picked at {at} (pick a point clear of the {what}s to extend this side too)"
         )));
     }
+    let holed = || Some(format!("grown there too, it has a seam beside a face with a hole in it, where no {what} of a surface can be made yet"));
     if !blend.ends {
-        return Ok(None);
+        return Ok(if has_a_hole(&sewn, &seams) { holed() } else { None });
     }
     let Some((kept, kept_seams)) = crate::seam_ends::ready_to_blend(&sewn)? else {
         return Ok(Some(format!("grown there too, it has a seam the {what} can't end partway along")));
     };
+    if has_a_hole(&kept, &kept_seams) {
+        return Ok(holed());
+    }
     // Where seams' ends are set apart, a face may have been split between two seams: each blend
     // must lie on its own seam's piece.
     if kept.face_count() != sewn.face_count() || kept_seams != seams {
@@ -148,8 +155,20 @@ fn clear_of(sewn: &Body, face: usize, foot: Vec3, others: &[(&[usize], &[Touch])
     Ok(true)
 }
 
-/// The first of `picks` that a blend of `size` along one of `seams` covers: a point of a face beside
-/// the seam no farther from it than the blend touches that face, there.
+/// Whether a face beside one of `seams` has a hole in it: a loop after its first, the outline, that
+/// no seam runs along. The fillet executive asks of each edge round it which side its material is
+/// on, to keep what stands there, and refuses the edges of a surface body, which bound none.
+fn has_a_hole(body: &Body, seams: &[Vec<usize>]) -> bool {
+    let r = body.record();
+    let on_seam = |e: usize| seams.iter().any(|seam| seam.contains(&e));
+    let beside: std::collections::BTreeSet<u32> =
+        seams.iter().flatten().filter_map(|&e| r.edges.get(e)).flat_map(|x| x.uses.iter().map(|u| u.face)).collect();
+    beside.into_iter().filter_map(|f| r.faces.get(f as usize)).any(|face| {
+        face.loops.iter().skip(1).any(|l| matches!(l, Loop::Edges { edges } if !edges.is_empty() && !edges.iter().any(|u| on_seam(u.edge as usize))))
+    })
+}
+
+/// The first of `picks` that a blend of `size` along one of `seams` covers ([`covers`]).
 fn covered(sewn: &Body, seams: &[Vec<usize>], picks: &[Vec3], size: SeamSize, touch: f64) -> Result<Option<Vec3>> {
     let running_on = faces_running_on(sewn.record(), &seams.iter().flatten().copied().collect());
     for &pick in picks {
@@ -157,29 +176,37 @@ fn covered(sewn: &Body, seams: &[Vec<usize>], picks: &[Vec3], size: SeamSize, to
         let on = closest(pick, sewn, face)?;
         let beside = crate::surface_kind::face_edge_indices(sewn, face);
         for seam in seams {
-            let mut nearest: Option<(f64, usize)> = None;
-            for e in seam.iter().copied().filter(|e| beside.contains(e)) {
-                let d = distance_to(on, sewn, &[e])?;
-                if nearest.is_none_or(|(n, _)| d < n) {
-                    nearest = Some((d, e));
+            // Every edge of the seam, not the nearest alone: where the strips differ, a wide one
+            // reaches past a corner of the seam to points nearer the edge of a narrow one.
+            let own: Vec<usize> = seam.iter().copied().filter(|e| beside.contains(e)).collect();
+            for &e in &own {
+                // Where the face's edge goes straight on past the seam's end, the blend ends square to
+                // the seam there. It runs out to a side that leans back.
+                if running_on.iter().any(|x| x.straight && x.face == face && x.edge == e && x.square.height(on) < -touch) {
+                    continue;
                 }
-            }
-            let Some((_, e)) = nearest else { continue };
-            // Where the face runs on past the seam's end, the blend ends square to the seam there.
-            if running_on.iter().any(|x| x.face == face && x.edge == e && x.square.height(on) < -touch) {
-                continue;
-            }
-            if covers(sewn, e, face, on, size, touch)? {
-                return Ok(Some(pick));
+                if !covers(sewn, e, face, pick, on, size, touch)? {
+                    continue;
+                }
+                let round_the_corner = match past_a_corner(sewn, &own, e, face, on, touch)? {
+                    Some(next) => covers(sewn, next, face, pick, on, size, touch)?,
+                    None => true,
+                };
+                if round_the_corner {
+                    return Ok(Some(pick));
+                }
             }
         }
     }
     Ok(None)
 }
 
-/// Whether the blend of `size` along seam edge `e` covers `on`, a point of `face` beside it: read
-/// in the plane square to the edge at its point nearest `on`. It does where no ball settles there.
-fn covers(sewn: &Body, e: usize, face: usize, on: Vec3, size: SeamSize, touch: f64) -> Result<bool> {
+/// Whether the blend of `size` along seam edge `e` covers `pick`, whose nearest point `on` is on
+/// `face` beside it: read in the plane square to the edge at its point nearest `on`, where `on` lies
+/// no farther from the edge than the blend touches the face, or `pick`, off the face, comes nearer
+/// a bevel than the face. (A ball touches the face, so a point nearer the ball's near side than
+/// the face lies over the strip.) It does too where no ball settles there.
+fn covers(sewn: &Body, e: usize, face: usize, pick: Vec3, on: Vec3, size: SeamSize, touch: f64) -> Result<bool> {
     let Some(edge) = SeamEdge::read(sewn, e)? else { return Ok(false) };
     let [a, b] = edge.interval;
     let fraction = match crate::surfaces::nearest_parameter(&edge.curve, edge.interval, on) {
@@ -198,7 +225,45 @@ fn covers(sewn: &Body, e: usize, face: usize, on: Vec3, size: SeamSize, touch: f
         d - there.tangent * d.dot(there.tangent)
     };
     let back = square(on);
-    Ok(back.dot(into) >= -touch && back.len() <= square(foot).len() + touch)
+    if back.dot(into) >= -touch && back.len() <= square(foot).len() + touch {
+        return Ok(true);
+    }
+    Ok(match (size, there.feet) {
+        (SeamSize::Bevel { .. }, [Some(p), Some(q)]) => off_segment(square(pick), square(p), square(q)) <= pick.dist(on) + touch,
+        _ => false,
+    })
+}
+
+/// The distance from `p` to the segment from `a` to `b`.
+fn off_segment(p: Vec3, a: Vec3, b: Vec3) -> f64 {
+    let along = b - a;
+    let long = along.dot(along);
+    let t = if long > 0.0 { ((p - a).dot(along) / long).clamp(0.0, 1.0) } else { 0.0 };
+    p.dist(a + along * t)
+}
+
+/// Where `on`, a point of `face`, lies past an end of seam edge `e` from which another of the seam's
+/// edges beside the face (`own`) goes on, and the face's corner there is a half turn or more, that
+/// other edge: round such a corner a blend covers only what both edges' strips do, while in a
+/// corner of less than a half turn each strip runs on to the other's.
+fn past_a_corner(sewn: &Body, own: &[usize], e: usize, face: usize, on: Vec3, touch: f64) -> Result<Option<usize>> {
+    let r = sewn.record();
+    let (Some(edge), Some(ends)) = (SeamEdge::read(sewn, e)?, r.edges.get(e).map(|x| x.vertices)) else { return Ok(None) };
+    for (v, far) in ends.into_iter().zip([false, true]) {
+        let (end, leaving) = edge.leaving(far)?;
+        if (on - end).dot(leaving) >= -touch {
+            continue;
+        }
+        let Some(into) = edge.inward(sewn, face, (end, leaving), far)? else { continue };
+        for &next in own.iter().filter(|g| **g != e) {
+            let Some(from) = r.edges.get(next).map(|x| x.vertices).filter(|x| x.contains(&v)) else { continue };
+            let Some(on_from) = SeamEdge::read(sewn, next)? else { continue };
+            if into.dot(on_from.leaving(from[0] != v)?.1) <= 1e-6 {
+                return Ok(Some(next));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// A seam edge read for where a blend along it touches the two faces beside it.
@@ -215,12 +280,25 @@ struct SeamEdge {
 
 /// Where a blend touches the faces beside a [`SeamEdge`] at one of its points.
 struct Touched {
+    faces: [usize; 2],
     at: Vec3,
     tangent: Vec3,
     /// The direction into each face, square to the edge.
     dirs: [Vec3; 2],
     /// The point of each face, as trimmed; `None` where the blend has none.
     feet: [Option<Vec3>; 2],
+}
+
+impl Touched {
+    /// Where a ball touches `face` were both faces flat: r/tan(φ/2) into it from the edge, φ the angle
+    /// between them. `None` for a bevel, and where they fold onto each other.
+    fn by_planes(&self, face: usize, size: SeamSize) -> Option<Vec3> {
+        let SeamSize::Round(radius) = size else { return None };
+        let [d0, d1] = self.dirs;
+        let cos = d0.dot(d1);
+        let into = self.faces.into_iter().zip(self.dirs).find(|(f, _)| *f == face)?.1;
+        (cos < 1.0 - 1e-12).then(|| self.at + into * (radius * ((1.0 + cos).max(0.0) / (1.0 - cos)).sqrt()))
+    }
 }
 
 impl SeamEdge {
@@ -239,6 +317,29 @@ impl SeamEdge {
         Ok(Some(SeamEdge { faces, curve, interval: edge.interval, middle, into }))
     }
 
+    /// [`STATIONS`] and one just inside each end (`true`), where a face beside a tapered corner may be
+    /// shorter than at them all: twenty touch distances in, so that a foot there is told apart from
+    /// one on the side at the end ([`on_face`]).
+    fn stations(&self, touch: f64) -> impl Iterator<Item = (f64, bool)> + use<> {
+        let long = self.middle.1.len();
+        let near = if long > 80.0 * touch { 20.0 * touch / long } else { 0.25 };
+        STATIONS.into_iter().map(|t| (t, false)).chain([(near, true), (1.0 - near, true)])
+    }
+
+    /// The edge's end (its second with `far`) and the unit direction in which it leaves it.
+    fn leaving(&self, far: bool) -> Result<(Vec3, Vec3)> {
+        let (end, d) = self.curve.at(self.interval, if far { 1.0 } else { 0.0 }).ok_or_else(unmeasured)?;
+        let along = d.normalized().ok_or_else(unmeasured)?;
+        Ok((end, if far { along * -1.0 } else { along }))
+    }
+
+    /// The direction into `face` at the end [`SeamEdge::leaving`] gave; `None` for a face not beside it.
+    fn inward(&self, sewn: &Body, face: usize, (end, leaving): (Vec3, Vec3), far: bool) -> Result<Option<Vec3>> {
+        let Some((_, into)) = self.faces.into_iter().zip(self.into).find(|(f, _)| *f == face) else { return Ok(None) };
+        let along = if far { leaving * -1.0 } else { leaving };
+        Ok(Some(across(sewn, face, (end, along))? * into))
+    }
+
     /// Where the blend of `size` touches the faces at `fraction` of the edge.
     fn touched(&self, sewn: &Body, fraction: f64, size: SeamSize, touch: f64) -> Result<Touched> {
         let (faces, into) = (self.faces, self.into);
@@ -251,25 +352,30 @@ impl SeamEdge {
                 bevel(sewn, faces, station.0, dirs, setbacks(sewn, faces, station.0, dirs, distance, side, flip)?)?
             }
         };
-        Ok(Touched { at: station.0, tangent, dirs, feet })
+        Ok(Touched { faces, at: station.0, tangent, dirs, feet })
     }
 }
 
 /// Where the blend of `size` along `seam` of `sewn` touches the faces beside it, at each of
-/// [`STATIONS`] of each of its edges. A face it touches at none of them, past its sides at every
+/// [`SeamEdge::stations`] of each of its edges. A face it touches at none of them, past its sides at every
 /// one (a face that narrows away from the seam), has no room for it.
 fn along(sewn: &Body, seam: &[usize], size: SeamSize, touch: f64) -> Result<Vec<Touch>> {
     let mut touches = Vec::new();
     for &e in seam {
         let Some(edge) = SeamEdge::read(sewn, e)? else { continue };
         let faces = edge.faces;
-        let mut here = Vec::with_capacity(2 * STATIONS.len());
-        for t in STATIONS {
+        let mut here = Vec::new();
+        for (t, at_end) in edge.stations(touch) {
             let there = edge.touched(sewn, t, size, touch)?;
             for (face, foot) in faces.into_iter().zip(there.feet) {
                 let foot = match foot {
                     Some(p) => on_face(sewn, seam, e, face, p, touch)?,
-                    None => Foot::Off,
+                    // Beside a side that leans in over the seam no ball may settle at its very end:
+                    // the tangent planes say where it would touch.
+                    None => match there.by_planes(face, size).filter(|_| at_end) {
+                        Some(p) => on_face(sewn, seam, e, face, closest(p, sewn, face)?, touch)?,
+                        None => Foot::Off,
+                    },
                 };
                 here.push(Touch { face, at: there.at, foot });
             }
@@ -464,6 +570,7 @@ mod tests {
         assert!(why(5.0, SeamSize::Round(1.5)).is_some_and(|w| w.contains("has no room")));
         assert_eq!(why(8.0, SeamSize::Round(1.5)), None);
     }
+
     /// The blend at the right takes r/tan(b/2) = 5.193r of the shelf and of the leg (a bevel its own
     /// size), so it covers a point picked 6 from that corner on the shelf (x = 4) from r = 1.1555,
     /// one 7√29/5 = 7.539 from it down the leg (x = 3, z = −3.8) from r = 1.4519, and one 3 from it
@@ -498,5 +605,79 @@ mod tests {
         let picked = |y: f64| why_picked(5.0, SeamSize::Round(1.0), &[Vec3::new(-1.0, y, -1.0)]);
         assert!(picked(3.0).is_some_and(|w| w.contains("(-1.000, 3.000, -1.000)")));
         assert_eq!(picked(7.0), None);
+    }
+
+    /// One flat face through `corners`, with a hole round `hole` where there is one.
+    fn flat(corners: &[(f64, f64, f64)], hole: Option<&[(f64, f64, f64)]>) -> Body {
+        let at = |&(x, y, z): &(f64, f64, f64)| Vec3::new(x, y, z);
+        let points: Vec<Vec3> = corners.iter().map(at).collect();
+        let (o, x) = (points[0], (points[1] - points[0]).normalized().unwrap());
+        let n = x.cross(points[2] - points[0]).normalized().unwrap();
+        let plane = Plane::new(o, x, n.cross(x)).unwrap();
+        let round =
+            |points: &[Vec3]| Loop2::polygon(&points.iter().map(|p| Vec2::new((*p - o).dot(x), (*p - o).dot(n.cross(x)))).collect::<Vec<_>>());
+        let holes = hole.map(|h| round(&h.iter().map(at).collect::<Vec<_>>())).into_iter().collect();
+        patch_region(&plane, &Region2 { outer: round(&points), holes }).unwrap()
+    }
+
+    fn why_of(one_side: &Body, regrown: &Body, below: &[&Body], size: SeamSize, picks: &[Vec3]) -> Option<String> {
+        let by = SeamsToBlend { size, ends: true, sides: ShortSides::Every };
+        no_room(one_side, regrown, &stitch(below, 0.0).unwrap(), PickedBlend { by, picks }).unwrap()
+    }
+
+    /// A pick 0.3 off the shelf at x = 6.9, inside the right corner: under it the shelf is clear of a
+    /// bevel of 2.9 (from x = 7.1), but the bevel runs from there to 2.9 down the leg, at half the
+    /// corner's angle, 10.9°, off the square to the corner's bisector, so it passes 0.253 from the
+    /// pick, nearer than the shelf. At 0.1 off (0.200 from its nearest point) it is clear.
+    #[test]
+    fn a_bevel_covers_a_pick_that_it_passes_nearer_than_the_face() {
+        let bevel = SeamSize::Bevel { distance: 2.9, side: None, flip: false };
+        let said = |off: f64| why_picked(8.0, bevel, &[Vec3::new(6.9, 5.0, -1.0 - off)]);
+        assert!(said(0.3).is_some_and(|w| w.contains("(6.900, 5.000, -1.300)")));
+        assert_eq!(said(0.1), None);
+        assert_eq!(said(0.0), None);
+    }
+
+    /// The shelf over the V, the two and their legs widening from y = 5 ± 2 at x = 10 to 5 ± (2 +
+    /// 0.15(10 − x)) at x < 10. The right round of 1 runs out to those sides, 5.193 back from the
+    /// seam, so it covers a pick at (5.5, 7.4), 4.5 back and past the seam's end at y = 7, and not
+    /// one at (4.5, 7.4), 5.5 back.
+    #[test]
+    fn a_blend_covers_what_lies_past_the_seams_end_beside_an_oblique_side() {
+        let wide = |x: f64| 2.0 + 0.15 * (10.0 - x);
+        let strip = |(xa, za): (f64, f64), (xb, zb): (f64, f64)| {
+            flat(&[(xa, 5.0 - wide(xa), za), (xb, 5.0 - wide(xb), zb), (xb, 5.0 + wide(xb), zb), (xa, 5.0 + wide(xa), za)], None)
+        };
+        let shelf = |right: f64| strip((-1.5, -1.0), (right, -1.0));
+        let (left, leg) = (strip((-1.5, -1.0), (0.0, -5.0)), strip((0.0, -5.0), (10.0, -1.0)));
+        let said = |x: f64| why_of(&shelf(8.0), &shelf(10.0), &[&left, &leg], SeamSize::Round(1.0), &[Vec3::new(x, 7.4, -1.0)]);
+        assert!(said(5.5).is_some_and(|w| w.contains("(5.500, 7.400, -1.000)")));
+        assert_eq!(said(4.5), None);
+    }
+
+    /// A right wall square to the shelf at x = 10, 2 deep at y = 2 and 1 deep at y = 8: a round of r
+    /// takes r of it, so 0.95 fits all along, and 1.1 fits up to y = 7.4 but not at the end.
+    #[test]
+    fn a_blend_must_have_room_up_to_the_ends_of_its_seam() {
+        let left = flat(&[(-1.5, 2.0, -1.0), (-1.5, 8.0, -1.0), (-1.5, 8.0, -6.0), (-1.5, 2.0, -6.0)], None);
+        let right = flat(&[(10.0, 2.0, -1.0), (10.0, 8.0, -1.0), (10.0, 8.0, -2.0), (10.0, 2.0, -3.0)], None);
+        let floor = flat(&[(-1.5, 2.0, -6.0), (-1.5, 8.0, -6.0), (4.0, 8.0, -6.0), (4.0, 2.0, -6.0)], None);
+        let foot = flat(&[(4.0, 2.0, -6.0), (4.0, 8.0, -6.0), (10.0, 2.0, -3.0)], None);
+        let slope = flat(&[(4.0, 8.0, -6.0), (10.0, 8.0, -2.0), (10.0, 2.0, -3.0)], None);
+        let said = |r: f64| why_of(&shelf(8.0), &shelf(10.0), &[&left, &floor, &foot, &slope, &right], SeamSize::Round(r), &[]);
+        assert_eq!(said(0.95), None);
+        assert!(said(1.1).is_some_and(|w| w.contains("has no room")));
+    }
+
+    /// A hole in the V's right leg, well below the round's strip on it (5.193 of its 10.770): no blend
+    /// is made on a surface's face with a hole in it yet, so the right side is left.
+    #[test]
+    fn a_face_with_a_hole_takes_no_blend() {
+        let hole = [(2.0, 4.0, -4.2), (3.0, 4.0, -3.8), (3.0, 5.0, -3.8), (2.0, 5.0, -4.2)];
+        let left = flat(&[(-1.5, 2.0, -1.0), (0.0, 2.0, -5.0), (0.0, 8.0, -5.0), (-1.5, 8.0, -1.0)], None);
+        let leg = |hole| flat(&[(0.0, 2.0, -5.0), (10.0, 2.0, -1.0), (10.0, 8.0, -1.0), (0.0, 8.0, -5.0)], hole);
+        let said = |hole| why_of(&shelf(8.0), &shelf(10.0), &[&left, &leg(hole)], SeamSize::Round(1.0), &[]);
+        assert_eq!(said(None), None);
+        assert!(said(Some(&hole[..])).is_some_and(|w| w.contains("beside a face with a hole in it")));
     }
 }
