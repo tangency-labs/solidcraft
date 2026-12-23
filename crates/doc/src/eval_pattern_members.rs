@@ -46,6 +46,7 @@ pub(super) fn source_keys(doc: &Document, vals: &BTreeMap<String, Value>, st: &M
         | FeatureKind::Draft { .. }
         | FeatureKind::DeleteFace { .. }
         | FeatureKind::Stitch { form_seam: None, .. }
+        | FeatureKind::Remove { .. }
         | FeatureKind::TransformFace { .. } => Ok(vec![Some(PatternMemberKey::Stable(PatternMemberIdentity::Single))]),
         FeatureKind::Pattern { bodies, placements, .. } if !bodies.is_empty() => Ok(body_pattern_sources(st, src.id, bodies, placements)
             .into_iter()
@@ -54,7 +55,7 @@ pub(super) fn source_keys(doc: &Document, vals: &BTreeMap<String, Value>, st: &M
         FeatureKind::Move { copy: true, .. } | FeatureKind::FrameMember { .. } => {
             Ok(st.bodies.iter().filter(|body| body.feature == src.id).map(|body| Some(body_key(&body.name, &[]))).collect())
         }
-        FeatureKind::Rib { .. } => Ok(vec![None; more::rib_tools(vals, st, src, None)?.len()]),
+        FeatureKind::Rib { .. } => Ok(tool_keys(st, src, &more::rib_source_tools(vals, st, src)?)),
         _ => {
             let moved = pattern_source_at_faces(doc, vals, st, st, src)?;
             let tools = feature_tools_with_constructor(
@@ -68,7 +69,8 @@ pub(super) fn source_keys(doc: &Document, vals: &BTreeMap<String, Value>, st: &M
                 &mut None,
                 false,
             )?;
-            Ok(tool_keys(st, src, &tools))
+            // A new feature that makes one body is one member, as its copies are.
+            Ok(tool_keys(st, src, &one_body_tools(src, tools)?))
         }
     }
 }
@@ -128,6 +130,7 @@ pub(super) fn tool_keys(st: &ModelState, src: &Feature, tools: &[Traced]) -> Vec
                 | FeatureKind::SurfaceLoft { .. }
                 | FeatureKind::SurfaceNetwork { .. }
                 | FeatureKind::Pipe { .. }
+                | FeatureKind::Rib { new_body: true, .. }
                 | FeatureKind::Coil { sketch: None, .. }
         )
     {
@@ -148,8 +151,25 @@ pub fn pattern_member_catalogue(
     bodies: &[crate::BodyName],
     placements: &[Vec<u64>],
 ) -> Result<crate::PatternCatalogue> {
+    pattern_member_catalogue_at(doc, st, component, pattern, features, bodies, placements, None)
+}
+
+/// [`pattern_member_catalogue`] for the Pattern at timeline index `copier`: its seed follows only
+/// the Moves and transfers before that index, as replay measures it, so a transfer added after the
+/// Pattern changes neither (#32379 review). `None` for a Pattern not in the timeline yet.
+#[allow(clippy::too_many_arguments)]
+pub fn pattern_member_catalogue_at(
+    doc: &Document,
+    st: &ModelState,
+    component: u64,
+    pattern: &PatternKind,
+    features: &[FeatureId],
+    bodies: &[crate::BodyName],
+    placements: &[Vec<u64>],
+    copier: Option<usize>,
+) -> Result<crate::PatternCatalogue> {
     let vals = doc.evaluation_values();
-    let sources = super::PatternSources { features, bodies, placements, seed: None };
+    let sources = super::PatternSources { features, bodies, placements, seed: None, copier };
     let transforms = source_pattern_transforms(doc, &vals, st, component, pattern, sources)?;
     let slots = pattern_slots(&vals, &transforms, Some(pattern), FeatureId::DANGLING, true)?;
     let groups = slots.iter().map(|slot| crate::PatternGroupChoice { number: slot.number, address: slot.address(0) }).collect();
@@ -174,7 +194,7 @@ pub fn pattern_member_catalogue(
         if slots.len().checked_mul(features.len()).is_none_or(|count| count > MAX_CHOICES) {
             return Err(DocError::Invalid("too many selectable pattern members (at most 100000)".into()));
         }
-        for (src, copies, _) in copy_plan(doc, &vals, st, component, features, &transforms, Some(pattern), true, Some(MAX_CHOICES))? {
+        for (src, copies, _) in copy_plan(doc, &vals, st, component, features, &transforms, Some(pattern), true, Some(MAX_CHOICES), copier)? {
             if copies.is_empty() {
                 continue;
             }

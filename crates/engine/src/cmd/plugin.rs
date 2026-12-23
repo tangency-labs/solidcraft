@@ -458,7 +458,7 @@ fn list(s: &mut Session, _p: &Value) -> Result<Value> {
 }
 
 fn import(s: &mut Session, p: &Value) -> Result<Value> {
-    let p: ImportParams = serde_json::from_value(p.clone()).map_err(|e| bad("file.import", e.to_string()))?;
+    let p: ImportParams = crate::schema::read("file.import", p)?;
     let path = p.path.0;
     let importer = plugin::importer_for(s, &path, p.format.as_deref())?
         .ok_or_else(|| bad("file.import", "no installed, enabled importer plugin reads this file"))?;
@@ -479,11 +479,14 @@ fn grants(s: &mut Session, _p: &Value) -> Result<Value> {
         .map(|(id, grants)| {
             let folder = installed.as_ref().map(|dir| dir.join(id));
             let status = match folder {
-                Some(folder) if folder.exists() => match plugin::read_package(&folder.to_string_lossy()) {
-                    Ok(package) if grants.package_hash.as_deref() == Some(package.approval.as_str()) => GrantStatus::Current,
-                    Ok(_) => GrantStatus::Changed,
-                    Err(_) => GrantStatus::Unreadable,
-                },
+                Some(folder) if folder.exists() => {
+                    let folder = folder.to_string_lossy();
+                    match plugin::with_installed(s, &folder, || plugin::read_package(&folder)) {
+                        Ok(package) if grants.package_hash.as_deref() == Some(package.approval.as_str()) => GrantStatus::Current,
+                        Ok(_) => GrantStatus::Changed,
+                        Err(_) => GrantStatus::Unreadable,
+                    }
+                }
                 _ => GrantStatus::NotInstalled,
             };
             StoredGrant {

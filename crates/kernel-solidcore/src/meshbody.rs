@@ -8,11 +8,11 @@ use std::hash::{Hash, Hasher};
 use solidcore_record::Vec3;
 use solidcraft_geom::Mesh;
 
-use crate::body::Body;
+use crate::body::{Body, FaceInfo};
 use crate::{KernelError, Result};
 
-/// Most triangles in one mesh body.
-pub const MAX_TRIANGLES: usize = 20_000_000;
+/// Most triangles in one mesh body: kernel-api's, so every build names it.
+pub use solidcraft_kernel_api::op_values::MAX_TRIANGLES;
 
 /// Indexed triangles with shared vertices, wound counter-clockwise seen from outside.
 #[derive(Clone, Debug, Default)]
@@ -93,6 +93,19 @@ impl TriMesh {
     }
 }
 
+/// The one face that a mesh body reports, measured on its oriented facets.
+pub(crate) fn face_info(points: &[Vec3], triangles: &[[u32; 3]]) -> Result<FaceInfo> {
+    let measures = cad_geom::mass::faceted_area_properties(points, triangles, crate::watch::stopped);
+    let (area, centroid, plane_normal) = measures.ok_or_else(|| {
+        if crate::watch::stopped() {
+            KernelError::Stopped("mesh face measurement cancelled".into())
+        } else {
+            KernelError::Invalid("mesh face area or centroid unavailable".into())
+        }
+    })?;
+    Ok(FaceInfo { index: 0, area, centroid, plane_normal })
+}
+
 #[derive(PartialEq, Eq)]
 struct MeshEdge(u32, u32);
 
@@ -116,10 +129,14 @@ pub fn mesh_body(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<Body> {
 }
 
 /// Create a reduced copy using SolidCore's checked connectivity, without import-time welding.
-/// Exact repeated facets are removed before simplification; closed results repaired by duplicate
-/// removal use the outward-winding convention. Returns the mesh and its achieved triangle count;
-/// it may exceed the target.
+/// Exact duplicates and proven zero-area facets are removed before simplification.
+/// Returns the mesh and its achieved triangle count.
 pub fn reduce_mesh(body: &Body, target: usize) -> Result<(Body, usize)> {
+    reduce_mesh_with_cleanup(body, target).map(|(mesh, achieved, _)| (mesh, achieved))
+}
+
+/// Like `reduce_mesh`, also returning how many exact zero-area facets were dropped.
+pub fn reduce_mesh_with_cleanup(body: &Body, target: usize) -> Result<(Body, usize, usize)> {
     let (positions, triangles) = body.triangle_mesh().ok_or_else(|| KernelError::Invalid("select a mesh body".into()))?;
     let points: Vec<[f64; 3]> = positions.iter().map(|p| [p.x, p.y, p.z]).collect();
     let normals: Vec<[f64; 3]> = body.triangle_corner_normals().unwrap_or_default().iter().flatten().map(|n| [n.x, n.y, n.z]).collect();
@@ -129,7 +146,9 @@ pub fn reduce_mesh(body: &Body, target: usize) -> Result<(Body, usize)> {
         None => run(),
     }
     .map_err(|e| match e {
-        e @ solidcore_ops::Error::Refused { .. } => KernelError::Invalid(format!("mesh reduction failed: {e}")),
+        e @ (solidcore_ops::Error::Refused { .. }
+        | solidcore_ops::Error::MeshReductionTriangleUncertain { .. }
+        | solidcore_ops::Error::MeshReductionBoundarySeal { .. }) => KernelError::Invalid(format!("mesh reduction failed: {e}")),
         solidcore_ops::Error::Internal(m) => KernelError::Internal(format!("mesh reduction: {m}")),
         e => KernelError::Failed(format!("mesh reduction failed: {e}")),
     })?;
@@ -139,10 +158,14 @@ pub fn reduce_mesh(body: &Body, target: usize) -> Result<(Body, usize)> {
         corner_normals: reduction.corner_normals.as_deref().unwrap_or_default().as_chunks::<3>().0.iter().map(|n| n.map(Vec3::from)).collect(),
         // Reduction re-topologizes the mesh: a marked diagonal no longer names one of its sides.
         fan_diagonals: Vec::new(),
-        // Duplicate cleanup can repair closure; the Ops workflow restores its winding.
-        closed: if reduction.removed_duplicate_triangles > 0 { reduction.closed } else { body.is_closed_mesh() },
+        // Facet cleanup can repair closure; Ops restores its winding.
+        closed: if reduction.removed_duplicate_triangles > 0 || reduction.removed_degenerate_triangles > 0 {
+            reduction.closed
+        } else {
+            body.is_closed_mesh()
+        },
     };
-    Ok((Body::of_mesh(mesh).with_color(body.color()), reduction.reduced_triangles))
+    Ok((Body::of_mesh(mesh).with_color(body.color()), reduction.reduced_triangles, reduction.removed_degenerate_triangles))
 }
 
 /// A mesh with optional independent, finite nonzero shading normals per triangle corner.
@@ -423,5 +446,28 @@ mod reduction_tests {
             assert_eq!(source.triangle_corner_normals().unwrap(), original_normals);
             assert!(!source.is_closed_mesh());
         }
+    }
+}
+
+#[cfg(test)]
+mod point_inside_tests {
+    use super::*;
+
+    /// A mesh body's face is a facet of its display mesh: the point inside it is the centroid of
+    /// its largest triangle, in the body's own frame, so a placed (moved) copy answers placed.
+    #[test]
+    fn a_mesh_facets_inside_point_is_its_largest_triangles_centroid_where_the_body_is_placed() {
+        // One flat square facet fanned from (1, 2): the triangle (4,0) (4,4) (1,2) is the largest.
+        let points =
+            [Vec3::new(0.0, 0.0, 0.0), Vec3::new(4.0, 0.0, 0.0), Vec3::new(4.0, 4.0, 0.0), Vec3::new(0.0, 4.0, 0.0), Vec3::new(1.0, 2.0, 0.0)];
+        let body = mesh_body(&points, &[[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]]).unwrap();
+        let near = |p: Vec3, q: Vec3| (p - q).len() < 1e-12;
+        let inside = body.point_inside_face(0).unwrap();
+        assert!(near(inside, Vec3::new(3.0, 2.0, 0.0)), "{inside:?}");
+        let shift = Vec3::new(10.0, 0.0, 5.0);
+        let placed = crate::ops::transform(&body, shift, Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+        let moved = placed.point_inside_face(0).unwrap();
+        assert!(near(moved, Vec3::new(13.0, 2.0, 5.0)), "the placed copy's point is placed: {moved:?}");
+        assert!(body.point_inside_face(7).is_err(), "a facet with no triangle has no inside point");
     }
 }

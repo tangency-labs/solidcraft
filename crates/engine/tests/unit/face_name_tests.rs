@@ -26,6 +26,35 @@ fn vec(v: &Value) -> Vec3 {
     Vec3::new(v[0].as_f64().unwrap_or(f64::NAN), v[1].as_f64().unwrap_or(f64::NAN), v[2].as_f64().unwrap_or(f64::NAN))
 }
 
+#[test]
+fn a_blend_moving_across_join_keeps_the_named_rim_on_the_consumed_tool() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length":30,"width":20,"height":10,"body_name":"Plate"}));
+    run(&mut s, "solid.cylinder", json!({"base":[10,10,10],"radius":4,"height":5,"body_name":"Peg","operation":"new"}));
+    run(&mut s, "solid.combine", json!({"target":"Plate","tools":["Peg"],"operation":"join"}));
+    run(&mut s, "solid.chamfer", json!({"body":"Plate","edges":[[6,10,15]],"distance":1,"name":"Bevel"}));
+    let rim = s.doc.features[3].edge_names.clone();
+    let original = volume(&mut s, "Plate");
+    for position in [2, 3] {
+        run(&mut s, "timeline.reorder", json!({"feature":"Bevel","position":position}));
+        assert_eq!(s.doc.features[position].edge_names, rim);
+        assert!((volume(&mut s, "Plate") - original).abs() < 1e-6);
+    }
+    assert!(s.execute("timeline.reorder", &json!({"feature":"Bevel","position":1})).is_err());
+    // A history marker before the blend (which skips it) or between it and the Join changes
+    // nothing, and stays where it was.
+    for marker in [2, 3] {
+        run(&mut s, "timeline.roll_to", json!({"position": marker}));
+        for position in [2, 3] {
+            run(&mut s, "timeline.reorder", json!({"feature":"Bevel","position":position}));
+            assert_eq!(s.doc.marker, Some(marker));
+            assert_eq!(s.doc.features[position].edge_names, rim, "marker {marker}, position {position}");
+        }
+        run(&mut s, "timeline.roll_to", json!({"position": "end"}));
+        assert!((volume(&mut s, "Plate") - original).abs() < 1e-6, "marker {marker}");
+    }
+}
+
 /// A `l` x `w` x `h` plate with a through hole of radius 5 in the middle.
 fn plate_with_hole(s: &mut Session, l: f64, w: f64, h: f64) {
     run(s, "solid.box", json!({"length": l, "width": w, "height": h, "body_name": "Plate"}));
@@ -1105,6 +1134,7 @@ fn a_hole_on_the_face_a_kept_tool_cut_leaves_finds_the_face_it_enters() {
     }
 }
 
+#[cfg(feature = "solidcore")]
 /// #23681: repeated command calls must read the body's cached exact areas. A blind hole
 /// keeps the reported 2π·2.5·12 wall area; another hole changes the top face's area and
 /// must not inherit the old body's cache. No wall-clock threshold is needed.
@@ -1264,4 +1294,27 @@ fn a_face_name_listed_for_a_mesh_body_says_to_convert_mesh() {
     let error = s.execute("solid.fillet", &json!({"body": "Mesh", "faces": [name.clone()], "radius": 1})).unwrap_err().to_string();
     assert!(error.contains(&format!("`{name}` is a face of mesh body `Mesh`")), "{error}");
     assert!(error.contains("Convert Mesh"), "{error}");
+}
+
+/// `model.faces` gives the centroid of a face's exact area, not of its display triangles, which
+/// run inside a round hole and put the centroid off; a moved copy's centroids move with it.
+#[test]
+fn a_faces_centroid_is_of_its_exact_area() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"corner": [0, 0, 0], "length": 100, "width": 100, "height": 10, "body_name": "Plate"})).unwrap();
+    s.execute("solid.hole", &json!({"position": [30, 30, 10], "diameter": 40})).unwrap();
+    // The square's moment less the hole's, over what is left.
+    let hole = std::f64::consts::PI * 400.0;
+    let want = (50.0 * 10_000.0 - 30.0 * hole) / (10_000.0 - hole);
+    let check = |s: &mut Session, dx: f64| {
+        let r = s.execute("model.faces", &json!({"body": "Plate"})).unwrap();
+        let top: Vec<_> = r["faces"].as_array().unwrap().iter().filter(|f| f["plane_normal"][2].as_f64().is_some_and(|z| z > 0.99)).collect();
+        assert_eq!(top.len(), 1, "{r}");
+        let c = &top[0]["centroid"];
+        assert!((c[0].as_f64().unwrap() - want - dx).abs() < 1e-7, "{c} want x {}", want + dx);
+        assert!((c[1].as_f64().unwrap() - want).abs() < 1e-7, "{c} want y {want}");
+    };
+    check(&mut s, 0.0);
+    s.execute("solid.move", &json!({"bodies": ["Plate"], "translate": [200, 0, 0]})).unwrap();
+    check(&mut s, 200.0);
 }

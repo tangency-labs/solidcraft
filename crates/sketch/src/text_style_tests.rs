@@ -202,6 +202,7 @@ fn a_sketch_sets_its_text_on_one_of_its_curves() {
         height: 10.0,
         angle: 0.7,
         font: None,
+        color: None,
         style: TextStyle { path: Some(path.into()), ..TextStyle::default() },
         exprs: Default::default(),
     };
@@ -225,6 +226,7 @@ fn a_style_is_saved_only_when_it_is_not_plain_and_reads_back() {
         height: 5.0,
         angle: 0.0,
         font: None,
+        color: None,
         style: TextStyle::default(),
         exprs: Default::default(),
     };
@@ -236,6 +238,7 @@ fn a_style_is_saved_only_when_it_is_not_plain_and_reads_back() {
         height: 5.0,
         angle: 0.0,
         font: None,
+        color: None,
         style: TextStyle {
             bold: true,
             italic: true,
@@ -454,5 +457,51 @@ fn hostile_lines_are_measured_as_they_are_drawn_or_refused_alike() {
             left.len() == right.len() && left.iter().zip(&right).all(|(p, q)| (*p - v(*width, 0.0)).dist(*q) <= tol),
             "{line:?} {height} {style:?}"
         );
+    }
+}
+
+#[test]
+fn missing_glyphs_are_reported_once_in_order_and_formatted_cleanly() {
+    let sk = Sketch::new();
+    let make_src = |text: &str, font: Option<&str>| LinkSource::Text {
+        text: text.into(),
+        at: Vec2::ZERO,
+        height: 10.0,
+        angle: 0.0,
+        font: font.map(str::to_string),
+        color: None,
+        style: TextStyle::default(),
+        exprs: Default::default(),
+    };
+
+    // U+2161 'Ⅱ' is absent in built-in Liberation Sans: outlines still build, and 'Ⅱ' is reported.
+    let roman = make_src("A \u{2161} B", None);
+    let (geom, missing) = sk.text_source_geometry_with_missing(&roman).unwrap();
+    assert_eq!(geom, sk.text_source_geometry(&roman).unwrap());
+    assert_eq!(missing, ['\u{2161}']);
+    assert_eq!(
+        missing_glyph_warning(None, &missing).as_deref(),
+        Some("the font Liberation Sans has no glyph for 'Ⅱ'; missing glyphs render as '?' or placeholder")
+    );
+
+    // Repeated missing characters across lines are deduplicated in first-appearance order.
+    let repeated = make_src("a\u{5b57}b\u{2161}\u{5b57}\n\u{ffff}\u{2161}\t", None);
+    let (_, missing) = sk.text_source_geometry_with_missing(&repeated).unwrap();
+    assert_eq!(missing, ['\u{5b57}', '\u{2161}', '\u{ffff}', '\t']);
+    assert_eq!(
+        missing_glyph_warning(Some("  "), &missing).as_deref(),
+        Some("the font Liberation Sans has no glyph for '字', 'Ⅱ', '\\u{ffff}', '\\t'; missing glyphs render as '?' or placeholder")
+    );
+    assert_eq!(
+        missing_glyph_warning(Some(" CustomFont "), &['\u{2161}']).as_deref(),
+        Some("the font CustomFont has no glyph for 'Ⅱ'; missing glyphs render as '?' or placeholder")
+    );
+
+    // Clean text (including normalized CRLF line breaks) reports no missing glyphs and no warning.
+    for clean in [clean_text("A\r\nB"), "SO".to_string(), String::new()] {
+        let (geom, missing) = sk.text_source_geometry_with_missing(&make_src(&clean, None)).unwrap();
+        assert_eq!(geom, sk.text_source_geometry(&make_src(&clean, None)).unwrap());
+        assert!(missing.is_empty(), "{clean:?}: {missing:?}");
+        assert_eq!(missing_glyph_warning(None, &missing), None);
     }
 }

@@ -11,7 +11,9 @@ use crate::{Effect, EntryKind, HostError, Result, RuntimeManifest, invalid, plai
 mod controls;
 pub use controls::{CONTROLS_SINCE, ControlsSpec, MAX_DEPTH as CONTROLS_MAX_DEPTH, event_prop};
 
-/// 2 adds the `controls` widget: a tree of the app's own UI kit controls.
+/// 2 adds the `controls` widget: a tree of the app's own UI kit controls. 3 is a tree of calls to the
+/// kit's functions. The app can draw it, but it isn't offered yet: `ui-provider.describe` can't return
+/// a `controls` widget, so none of such a panel's entries would run (#36013).
 pub const UI_VERSION: u32 = 2;
 pub const MAX_PANELS: usize = 8;
 pub const MAX_WIDGETS: usize = 512;
@@ -177,6 +179,16 @@ pub struct ButtonSpec {
     pub label: String,
     pub icon: Option<String>,
     pub entry: String,
+    /// Omitted buttons remain enabled; bindings read the panel's data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<BindableBool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum BindableBool {
+    Literal(bool),
+    Binding { bind: String },
 }
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -445,6 +457,34 @@ fn validate_placements(workspace: &WorkspaceSpec, panels: &[PanelSpec]) -> Resul
 }
 
 impl Declarations {
+    /// Package `.svg` icon paths named by panel buttons and toolbar buttons, with their manifest
+    /// field paths for `plugin.check`. Values not ending in `.svg` name the host icon registry.
+    pub fn panel_icons(&self) -> Vec<(String, String)> {
+        let mut icons = Vec::new();
+        for panel in &self.panels {
+            for (node_index, node) in panel.layout.nodes.iter().enumerate() {
+                match &node.widget {
+                    Widget::Button(spec) => {
+                        if let Some(icon) = spec.icon.as_deref().filter(|icon| icon.ends_with(".svg")) {
+                            let field = format!("runtime.ui.panels.{}.layout.nodes.{node_index}.widget.button.icon", panel.id);
+                            icons.push((field, icon.to_owned()));
+                        }
+                    }
+                    Widget::Toolbar(buttons) => {
+                        for (button_index, spec) in buttons.iter().enumerate() {
+                            if let Some(icon) = spec.icon.as_deref().filter(|icon| icon.ends_with(".svg")) {
+                                let field = format!("runtime.ui.panels.{}.layout.nodes.{node_index}.widget.toolbar.{button_index}.icon", panel.id);
+                                icons.push((field, icon.to_owned()));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        icons
+    }
+
     pub fn validate(&self, runtime: &RuntimeManifest) -> Result<()> {
         check_bytes(self, "ui.declarations: at most 1 MiB")?;
         if self.panels.len() > MAX_PANELS {
@@ -599,7 +639,8 @@ impl Layout {
         };
         let optional = |name: &Option<String>| name.as_deref().map_or(Ok(()), entry);
         let button = |button: &ButtonSpec| {
-            if !plain(&button.label, 240) || button.icon.as_ref().is_some_and(|icon| !plain(icon, 80)) {
+            let limit = if button.icon.as_deref().is_some_and(|icon| icon.ends_with(".svg")) { 240 } else { 80 };
+            if !plain(&button.label, 240) || button.icon.as_ref().is_some_and(|icon| !plain(icon, limit)) {
                 return Err(invalid("runtime.ui.label", "printable label required"));
             }
             entry(&button.entry)

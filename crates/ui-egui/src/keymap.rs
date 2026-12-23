@@ -82,6 +82,12 @@ pub struct Keymap {
     /// A key that another command uses: (command, key, its slot, the other commands).
     conflict: Option<(String, String, usize, Vec<String>)>,
     message: Option<String>,
+    /// The Keep level row of Preferences › Navigation waits for a key (#29141).
+    recording_level: bool,
+    /// The Keep level key that is down, when it is not a modifier (`level_key::track`).
+    pub(crate) level_down: Option<egui::Key>,
+    /// Why that row refused the last key pressed.
+    pub(crate) level_error: Option<String>,
 }
 
 /// A chord is one ordinary key plus modifier state, as in the platform key-event model.
@@ -532,8 +538,69 @@ fn keys_for_spec<'a>(app: &'a SolveApp, command: &CommandSpec) -> Vec<&'a str> {
     }
 }
 
+/// The key every menu row, tooltip and command search row shows beside `id`, as the platform
+/// names it (#35620). Every place that shows a command's key asks here, never the registered key.
 pub fn display_for(app: &SolveApp, id: &str) -> Option<String> {
-    effective(app, id).map(|key| crate::ui_kit::chord_label(&key))
+    shown_key(app, id).map(|key| crate::ui_kit::chord_label(&key))
+}
+
+/// The key shown beside `id`: its first key now (the user's own, else the keyboard profile's,
+/// else its registered one), passing over a key that ANOTHER command takes where the view is now
+/// (in a sketch M runs Sketch Move, so the model's Move/Copy shows no M there) and a key that Keep
+/// model keys out of sketches keeps from running in the open sketch. A key whose command is merely
+/// not available here (disabled, or Erase Stroke outside the 3D Brush) is still shown, as on a
+/// greyed row: it names the key the command has. `None` when the command has no key left, as when
+/// the user gave its key to another command. A display that keeps shown keys between frames keeps
+/// [`KeyContext`] beside the bindings and is rebuilt when either changes.
+pub(crate) fn shown_key(app: &SolveApp, id: &str) -> Option<String> {
+    keys(app, id).into_iter().find(|key| match command_here(app, key, |other| solidcraft_engine::find_command(other).is_some()) {
+        Some(other) => other == id,
+        // No other command takes the key here. It stays this command's, unless Keep model keys out
+        // of sketches keeps a model command's key from running in the open sketch.
+        None => !kept_out_of_the_sketch(app, id),
+    })
+}
+
+/// Everything besides the bindings, the keyboard profile and the sketch variants that decides
+/// the key [`shown_key`] gives: where the view is (render, sketch or model; the drawing workspace;
+/// the 3D Brush) and Keep model keys out of sketches. A cached display of keys compares it, as it
+/// compares the bindings.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct KeyContext {
+    here: Scope,
+    model_view: bool,
+    brush: bool,
+    sketch_keys_only: bool,
+}
+
+impl KeyContext {
+    pub(crate) fn read(app: &SolveApp) -> Self {
+        let (here, model_view) = view_here(app);
+        Self { here, model_view, brush: crate::brush_3d::active(app), sketch_keys_only: app.preferences.sketch_keys_only }
+    }
+}
+
+/// Where the view is for keys: render, sketch or model; and whether it shows the model (not the
+/// render or drawing workspace).
+fn view_here(app: &SolveApp) -> (Scope, bool) {
+    let here = if crate::render_workspace::active(app) {
+        Scope::Render
+    } else if app.session.active_sketch.is_some() {
+        Scope::Sketch
+    } else {
+        Scope::Model
+    };
+    (here, here != Scope::Render && !crate::drawing_workspace::active(app))
+}
+
+/// Whether Preferences › Shortcuts › Keep model keys out of sketches keeps `id`'s keys from
+/// running now: a model command in an open sketch ([`command_for`]).
+fn kept_out_of_the_sketch(app: &SolveApp, id: &str) -> bool {
+    app.preferences.sketch_keys_only
+        && app.session.active_sketch.is_some()
+        && !crate::render_workspace::active(app)
+        && scope(id) != Scope::Sketch
+        && !runs_everywhere(id)
 }
 
 /// The key a sketch shape's menu shows beside `id` (#22247): a family's key starts the variant
@@ -601,14 +668,15 @@ fn runs_everywhere(id: &str) -> bool {
 /// everywhere: a model command's key pressed in a sketch (E, F) runs nothing, nor a sketch
 /// tool's in the model.
 pub fn command_for(app: &SolveApp, key: &str) -> Option<&'static str> {
-    let here = if crate::render_workspace::active(app) {
-        Scope::Render
-    } else if app.session.active_sketch.is_some() {
-        Scope::Sketch
-    } else {
-        Scope::Model
-    };
-    let model_view = here != Scope::Render && !crate::drawing_workspace::active(app);
+    command_here(app, key, |id| {
+        solidcraft_engine::find_command(id).is_some_and(|c| crate::render_workspace::interactive_command_info(app, c).enabled)
+    })
+}
+
+/// [`command_for`] with `may_run` saying which commands may run: the key's command where the view
+/// is now. [`shown_key`] asks it with every command enabled.
+fn command_here(app: &SolveApp, key: &str, may_run: impl Fn(&'static str) -> bool) -> Option<&'static str> {
+    let (here, model_view) = view_here(app);
     let enabled: Vec<&'static str> = commands_for(app, key)
         .into_iter()
         .filter(|id| {
@@ -622,9 +690,7 @@ pub fn command_for(app: &SolveApp, key: &str) -> Option<&'static str> {
                 },
             };
             // Shared panel bindings run only in the host's late input path.
-            available
-                && solidcraft_engine::panels::ContextualPanelAction::from_command_id(id).is_none()
-                && solidcraft_engine::find_command(id).is_some_and(|c| crate::render_workspace::interactive_command_info(app, c).enabled)
+            available && solidcraft_engine::panels::ContextualPanelAction::from_command_id(id).is_none() && may_run(id)
         })
         .collect();
     let brush_shortcut = enabled.iter().any(|&id| matches!(id, crate::brush_3d::COMMAND | crate::brush_3d::ERASE));
@@ -665,7 +731,7 @@ pub fn press(app: &mut SolveApp, key: &str, repeat: bool) {
             }
             return;
         }
-        if repeat && matches!(id, "tab.view.pop_out" | "tab.view.move_to_window") {
+        if repeat && matches!(id, "tab.view.pop_out" | "tab.view.move_to_window" | "view.wireframe") {
             return;
         }
         if id == DRAG_ZOOM {
@@ -1088,11 +1154,16 @@ pub fn page(app: &mut SolveApp, ui: &mut egui::Ui) {
                         + if !keys.is_empty() && keys.len() < MAX_KEYS { (t.control_height + t.space_8) * 2.0 } else { 0.0 }
                 })
                 .fold(0.0, f32::max);
+            // Wide enough for each row's name and the note under it, after the command icon, so a
+            // long name like "Draw Dimensioned Sketch Geometry" shows whole (#9083).
             let name_width = groups
                 .iter()
                 .flat_map(|(_, rows)| rows)
-                .filter_map(|(command, _, _)| key_source(app, command.id))
-                .map(|source| ui_kit::ContentWidth::label(ui, &source) + t.space_16 + t.space_8)
+                .flat_map(|(command, _, label)| {
+                    std::iter::once(ui_kit::ContentWidth::label(ui, label))
+                        .chain(key_source(app, command.id).map(|source| ui_kit::ContentWidth::label(ui, &source)))
+                })
+                .map(|width| width + t.space_16 + t.space_8)
                 .fold(t.form_label_width, f32::max);
             let columns = [
                 ui_kit::Column::new("Command", 1.0).flex().min_content_width(name_width).frozen(),
@@ -1430,15 +1501,29 @@ pub fn stop_capture(app: &mut SolveApp) {
     app.keymap.recorder = Recorder::default();
     app.keymap.conflict = None;
     app.keymap.message = None;
+    app.keymap.recording_level = false;
+    app.keymap.level_error = None;
+}
+
+/// The Keep level row of Preferences › Navigation waits for a key from now on (#29141).
+pub(crate) fn record_level(app: &mut SolveApp) {
+    stop_capture(app);
+    app.keymap.recording_level = true;
+}
+
+/// Is that row waiting for a key?
+pub(crate) fn recording_level(app: &SolveApp) -> bool {
+    app.prefs_window.shell.open && app.keymap.recording_level
 }
 
 /// Is the page waiting for a key (so the key must not also run a command)? On the Shortcuts page,
 /// or in a Preferences search, which shows the matching shortcuts on the page it started from
 /// (#10043).
 pub fn capturing(app: &SolveApp) -> bool {
-    app.prefs_window.shell.open
-        && app.keymap.capturing.is_some()
-        && (app.prefs_window.shell.section == crate::prefs::PAGE_SHORTCUTS || !app.prefs_window.shell.filter.trim().is_empty())
+    recording_level(app)
+        || app.prefs_window.shell.open
+            && app.keymap.capturing.is_some()
+            && (app.prefs_window.shell.section == crate::prefs::PAGE_SHORTCUTS || !app.prefs_window.shell.filter.trim().is_empty())
 }
 
 #[cfg(test)]
@@ -1565,6 +1650,66 @@ mod tests {
         assert_eq!(keys(&restored, "panel.sash.up"), ["Ctrl+Up"]);
         assert!(keys(&restored, "solid.box").is_empty());
         assert!(keys(&restored, "panel.toggle").is_empty());
+    }
+
+    /// #33137: the command opens no chooser, even when the last style was
+    /// chosen from the normal Visual Style menu.
+    #[test]
+    fn wireframe_shortcut_restores_the_shaded_style() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.frames(2);
+        let id = "view.wireframe";
+        assert!(keys(&h.app, id).is_empty());
+        let reply = h.call("ui.shortcut", json!({"command":id,"key":"Shift+E"}));
+        assert_eq!(reply["result"]["keys"], json!(["Shift+E"]), "{reply}");
+        let before = h.app.session.doc.clone();
+        let camera = h.app.cam;
+        let tab = h.app.ui.tab.clone();
+        for (style, index) in [("shaded_with_edges", 0), ("shaded", 1), ("shaded_with_hidden_edges", 3)] {
+            h.app.run("view.visual_style", json!({"style":style})).unwrap();
+            h.call("ui.key", json!({"key":"E","shift":true}));
+            assert_eq!(h.app.ui.visual_style, 2);
+            assert!(h.app.viewport.context_menu.is_none());
+            press(&mut h.app, "Shift+E", true);
+            assert_eq!(h.app.ui.visual_style, 2, "holding the key must not cycle styles");
+            h.call("ui.key", json!({"key":"E","shift":true}));
+            assert_eq!(h.app.ui.visual_style, index);
+        }
+        assert_eq!(h.app.ui.tab, tab);
+        assert_eq!(h.app.cam, camera);
+        assert_eq!(h.app.session.doc, before);
+        assert!(h.app.session.undo.is_empty());
+        reset(&mut h.app, Some(id));
+        assert!(keys(&h.app, id).is_empty());
+        h.call("ui.prefs", json!({"open":"Keyboard Shortcuts"}));
+        h.app.keymap.filter = "Wireframe".into();
+        h.frames(3);
+        assert!(crate::scenario::handle_at("keymap:capture:view.wireframe").is_some());
+    }
+
+    #[test]
+    fn wireframe_shortcut_keeps_each_views_return_style() {
+        let mut a = app();
+        let first = a.docs.views.active().id;
+        a.run("view.visual_style", json!({"style":"shaded"})).unwrap();
+        a.run("view.visual_style", json!({"style":"wireframe"})).unwrap();
+        let second = crate::documents::view_duplicate(&mut a, first).unwrap();
+        a.run("view.visual_style", json!({"style":"shaded_with_hidden_edges"})).unwrap();
+        for _ in 0..2 {
+            a.run("view.wireframe", json!({"on":true})).unwrap();
+            assert_eq!(a.ui.visual_style, 2);
+        }
+        assert!(crate::documents::focus_view(&mut a, first));
+        assert_eq!(a.ui.visual_style, 2);
+        a.run("view.wireframe", json!({})).unwrap();
+        assert_eq!(a.ui.visual_style, 1);
+        assert!(crate::documents::focus_view(&mut a, second));
+        assert_eq!(a.ui.visual_style, 2);
+        for _ in 0..2 {
+            a.run("view.wireframe", json!({"on":false})).unwrap();
+            assert_eq!(a.ui.visual_style, 3);
+        }
     }
 
     #[test]
@@ -2497,6 +2642,34 @@ mod tests {
         bind(&mut a, "sketch.mirror", &key_name(egui::Key::M, both), false).unwrap();
         assert_eq!(commands_for(&a, &key_name(egui::Key::M, both)), vec!["sketch.mirror"]);
         assert!(commands_for(&a, &key_name(egui::Key::M, extra)).is_empty());
+    }
+
+    /// #9083: the Command column is as wide as its longest name, so "Draw Dimensioned Sketch
+    /// Geometry" shows whole at 1280 x 720 instead of as "Draw Dimensioned Sketch …".
+    #[test]
+    fn the_shortcuts_page_shows_a_long_command_name_whole() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1280, "height": 720}));
+        h.app.keymap.filter = "sketch.draw.dimensioned".into();
+        h.call("ui.prefs", json!({"open": "Keyboard Shortcuts"}));
+        h.frames(3);
+        let name = "Draw Dimensioned Sketch Geometry";
+        let text = h
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(text) if text.galley.job.text == name => Some((text.clone(), s.clip_rect)),
+                _ => None,
+            })
+            .map(|(text, clip)| {
+                (text.galley.rows.iter().map(|row| row.text()).collect::<Vec<_>>(), egui::Rect::from_min_size(text.pos, text.galley.size()), clip)
+            });
+        let (rows, painted, clip) = text.expect("the name is painted");
+        assert_eq!(rows, [name], "one line, no ellipsis");
+        let cell = crate::scenario::rect_of("dialog:table:shortcuts:sketch.draw.dimensioned:cell:Command").expect("the Command cell");
+        assert!(painted.right() <= cell.right() + 0.5, "the name {painted:?} ends inside its cell {cell:?}");
+        assert!(painted.right() <= clip.right() + 0.5, "and is not clipped: {painted:?} in {clip:?}");
     }
 
     #[test]
@@ -3728,5 +3901,28 @@ mod card_tests {
         assert!(scenario::rect_of("keymap:icon:test.no_icon").is_none());
         assert!(scenario::handle_at("keymap:remove:test.no_icon").is_none());
         assert!(scenario::handle_at("keymap:reset:test.no_icon").is_none());
+    }
+
+    /// #35580: Edit Feature on a key opens the selected feature for editing, as the History bar's
+    /// Edit Feature does, instead of running with no feature; with none selected it says so.
+    #[test]
+    fn an_edit_feature_shortcut_edits_the_selected_feature() {
+        for command in ["timeline.edit", "timeline.redefine"] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+            let id = h.app.session.doc.features.last().unwrap().id;
+            bind(&mut h.app, command, "Alt+Shift+F11", true).unwrap();
+            press(&mut h.app, "Alt+Shift+F11", false);
+            h.frames(2);
+            assert!(h.app.dialog.is_none(), "{command}: nothing selected, nothing opens");
+            let (text, _, error) = h.app.status.clone().expect("a status line says what to select");
+            assert!(error && text == tr!("timeline.select_one_feature"), "{command}: {text}");
+            h.app.session.selection = vec![solidcraft_engine::Sel::Feature { id }];
+            press(&mut h.app, "Alt+Shift+F11", false);
+            h.frames(2);
+            let editing = h.app.dialog.as_ref().and_then(|d| d.editing).map(|(feature, _)| feature);
+            assert_eq!(editing, Some(id), "{command}: the selected feature opens for editing");
+        }
     }
 }

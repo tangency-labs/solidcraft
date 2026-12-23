@@ -67,6 +67,17 @@ impl<T> Stamped<T> {
         &self.value
     }
 
+    /// The identity of the B-rep value the field belongs to ([`Origin`]): the same for as long
+    /// as that value lives, whatever is written to it.
+    pub(crate) fn origin(&self) -> &Origin {
+        &self.origin
+    }
+
+    /// How many mutable accesses this field has had (paired with the B-rep's shared [`Origin`]).
+    pub(crate) const fn writes(&self) -> u64 {
+        self.writes
+    }
+
     /// The value's stamp now.
     pub(crate) fn stamp(&self) -> Stamp {
         Stamp {

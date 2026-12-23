@@ -5,6 +5,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::ids::ObjectId;
 use crate::{DEFAULT_MATERIAL, DocError, Document, Result};
 
 #[path = "config_rules.rs"]
@@ -31,6 +32,8 @@ pub enum Column {
     Suppress(u64),
     /// A joint's suppression (by joint id).
     SuppressJoint(u64),
+    /// A placement in this assembly, independent of other copies of its component.
+    SuppressOccurrence(u64),
     /// A body's physical material (library name, or Default to clear).
     Material(String),
     /// A body's appearance (library name, serialized Look, or empty to clear).
@@ -40,7 +43,9 @@ pub enum Column {
     /// A certified semantic face lineage in a shared definition.
     FaceAppearance(ConfigFaceTarget),
     /// Every feature and joint in a timeline folder and its nested folders (by folder id).
-    SuppressFolder(u64),
+    SuppressFolder(ObjectId),
+    /// A weld's suppression (by weld id, #24180 W36): whether the row builds its bead.
+    SuppressWeld(u64),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -66,6 +71,9 @@ pub struct ConfigTable {
     pub row_identities: std::sync::Arc<BTreeMap<u64, u64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<String>,
+    /// Applied state, independent of edits to the row until the next activation.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub suppressed_occurrences: BTreeSet<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<ConfigRule>,
 }
@@ -79,7 +87,7 @@ pub struct HeldFeatureConfiguration {
     columns: Vec<(usize, u64, BTreeMap<u64, String>)>,
     rules: Vec<ConfigRule>,
     /// (folder id, feature id) for each feature a timeline folder holds.
-    folders: Vec<(u64, u64)>,
+    folders: Vec<(ObjectId, u64)>,
     /// The table's columns and rule ids as they were, for the order of what comes back.
     column_order: Vec<Column>,
     rule_order: Vec<String>,
@@ -208,12 +216,19 @@ impl Document {
         self.assembly.joints.iter_mut().find(|joint| joint.id == id)
     }
 
+    /// Maintain columns and row cell alignment when welds are deleted (#24180 W36).
+    pub fn remove_configuration_welds(&mut self, ids: &[u64]) {
+        self.remove_configuration_columns(|c| matches!(c, Column::SuppressWeld(id) if ids.contains(id)));
+    }
+
     /// Maintain columns and row cell alignment when joints are deleted.
     pub fn remove_configuration_joints(&mut self, ids: &[u64]) {
-        if ids.is_empty() {
-            return;
-        }
-        let keep: Vec<bool> = self.configs.columns.iter().map(|c| !matches!(c, Column::SuppressJoint(id) if ids.contains(id))).collect();
+        self.remove_configuration_columns(|c| matches!(c, Column::SuppressJoint(id) if ids.contains(id)));
+    }
+
+    /// Removes the columns `gone` picks and their cells from every row.
+    fn remove_configuration_columns(&mut self, gone: impl Fn(&Column) -> bool) {
+        let keep: Vec<bool> = self.configs.columns.iter().map(|c| !gone(c)).collect();
         if !keep.contains(&false) {
             return;
         }
@@ -227,14 +242,14 @@ impl Document {
     }
 
     /// Lookup a timeline folder by its persistent id.
-    pub fn timeline_group(&self, id: u64) -> Option<&crate::TimelineGroup> {
+    pub fn timeline_group(&self, id: ObjectId) -> Option<&crate::TimelineGroup> {
         self.timeline_groups.iter().find(|group| group.id == id)
     }
 
     /// All folder ids in the subtrees rooted at `roots`, walking nested folders iteratively.
-    pub fn timeline_group_subtree(&self, roots: &[u64]) -> BTreeSet<u64> {
+    pub fn timeline_group_subtree(&self, roots: &[ObjectId]) -> BTreeSet<ObjectId> {
         let mut existing = BTreeSet::new();
-        let mut children = BTreeMap::<u64, Vec<u64>>::new();
+        let mut children = BTreeMap::<ObjectId, Vec<ObjectId>>::new();
         for group in &self.timeline_groups {
             existing.insert(group.id);
             if let Some(parent) = group.parent {
@@ -255,7 +270,7 @@ impl Document {
     }
 
     /// Features (in timeline order) and joints (in assembly order) held by folder `id` and its nested folders.
-    pub fn timeline_group_contents(&self, id: u64) -> (Vec<u64>, Vec<u64>) {
+    pub fn timeline_group_contents(&self, id: ObjectId) -> (Vec<u64>, Vec<u64>) {
         let subtree = self.timeline_group_subtree(&[id]);
         if subtree.is_empty() {
             return (Vec::new(), Vec::new());
@@ -274,11 +289,11 @@ impl Document {
     }
 
     /// Remove configuration table columns targeting any deleted/ungrouped timeline folder in `ids`.
-    pub fn remove_configuration_folders(&mut self, ids: &[u64]) {
+    pub fn remove_configuration_folders(&mut self, ids: &[ObjectId]) {
         if ids.is_empty() {
             return;
         }
-        let gone: BTreeSet<u64> = ids.iter().copied().collect();
+        let gone: BTreeSet<ObjectId> = ids.iter().copied().collect();
         let keep: Vec<bool> = self.configs.columns.iter().map(|c| !matches!(c, Column::SuppressFolder(id) if gone.contains(id))).collect();
         if keep.contains(&false) {
             let mut k = keep.iter();
@@ -291,7 +306,7 @@ impl Document {
         }
     }
 
-    fn folder_suppressed(&self, id: u64) -> Option<bool> {
+    fn folder_suppressed(&self, id: ObjectId) -> Option<bool> {
         self.timeline_group(id)?;
         let (features, joints) = self.timeline_group_contents(id);
         let has_contents = !features.is_empty() || !joints.is_empty();
@@ -301,7 +316,7 @@ impl Document {
         Some(all_suppressed)
     }
 
-    fn folder_matches(&self, expected: &Document, id: u64) -> bool {
+    fn folder_matches(&self, expected: &Document, id: ObjectId) -> bool {
         if self.timeline_group(id).is_none() || expected.timeline_group(id).is_none() {
             return false;
         }
@@ -364,7 +379,11 @@ impl Document {
                 }
             }),
             Column::Suppress(id) => self.feature(*id).map(|f| f.suppressed.to_string()),
+            Column::SuppressOccurrence(id) => {
+                self.occurrences.iter().find(|o| o.id == *id).map(|_| self.configs.suppressed_occurrences.contains(id).to_string())
+            }
             Column::SuppressJoint(id) => self.joint(*id).map(|j| j.suppressed.to_string()),
+            Column::SuppressWeld(id) => self.welds.iter().find(|w| w.id == *id).map(|w| w.suppressed.to_string()),
             Column::Material(body) => Some(self.materials.get(body).cloned().unwrap_or_else(|| DEFAULT_MATERIAL.into())),
             Column::Appearance(body) => Some(self.appearances.bodies.get(body).and_then(|look| serde_json::to_string(look).ok()).unwrap_or_default()),
             Column::ComponentAppearance(id) => {
@@ -391,6 +410,7 @@ impl Document {
                     .map_or_else(|| id.to_string(), |f| f.name.clone());
                 format!("suppress:{key}")
             }
+            Column::SuppressOccurrence(id) => format!("suppress_occurrence:{id}"),
             Column::SuppressJoint(id) => {
                 let key = self
                     .joint(*id)
@@ -402,6 +422,14 @@ impl Document {
                     .map_or_else(|| id.to_string(), |j| j.name.clone());
                 format!("suppress_joint:{key}")
             }
+            // A weld by its label, else W<number>: both are unique among the design's welds.
+            Column::SuppressWeld(id) => format!(
+                "suppress_weld:{}",
+                self.welds
+                    .iter()
+                    .find(|w| w.id == *id)
+                    .map_or_else(|| id.to_string(), |w| w.label.clone().unwrap_or_else(|| format!("W{}", w.number)))
+            ),
             Column::Material(body) => format!("material:{body}"),
             Column::Appearance(body) => format!("appearance:{body}"),
             Column::ComponentAppearance(id) => format!("component_appearance:{id}"),
@@ -480,10 +508,25 @@ impl Document {
                     let f = next.feature_mut(*id).ok_or_else(|| DocError::Unknown(format!("configuration `{row}`: feature {id} is gone")))?;
                     f.suppressed = on;
                 }
+                Column::SuppressOccurrence(id) => {
+                    if !next.occurrences.iter().any(|o| o.id == *id) {
+                        return Err(DocError::Unknown(format!("configuration `{row}`: occurrence {id} is gone")));
+                    }
+                    if suppression_cell(v)? {
+                        next.configs.suppressed_occurrences.insert(*id);
+                    } else {
+                        next.configs.suppressed_occurrences.remove(id);
+                    }
+                }
                 Column::SuppressJoint(id) => {
                     let on = suppression_cell(v)?;
                     let j = next.joint_mut(*id).ok_or_else(|| DocError::Unknown(format!("configuration `{row}`: joint {id} is gone")))?;
                     j.suppressed = on;
+                }
+                Column::SuppressWeld(id) => {
+                    let on = suppression_cell(v)?;
+                    let weld = next.welds.iter_mut().find(|w| w.id == *id);
+                    weld.ok_or_else(|| DocError::Unknown(format!("configuration `{row}`: weld {id} is gone")))?.suppressed = on;
                 }
                 Column::Material(body) => match self.material_cell(v)? {
                     Some(material) => {
@@ -803,14 +846,25 @@ impl Document {
                 Some(expected) => self.feature(*id).is_some_and(|f| expected.feature(*id).is_some_and(|exp| f.suppressed == exp.suppressed)),
                 None => suppression_cell(v).is_ok_and(|on| self.feature(*id).is_some_and(|f| f.suppressed == on)),
             },
+            Column::SuppressOccurrence(id) => {
+                self.occurrences.iter().any(|o| o.id == *id)
+                    && suppression_cell(v).is_ok_and(|on| self.configs.suppressed_occurrences.contains(id) == on)
+            }
             Column::SuppressJoint(id) => match expected.as_ref() {
                 Some(expected) => self.joint(*id).is_some_and(|j| expected.joint(*id).is_some_and(|exp| j.suppressed == exp.suppressed)),
                 None => suppression_cell(v).is_ok_and(|on| self.joint(*id).is_some_and(|j| j.suppressed == on)),
             },
+            Column::SuppressWeld(id) => {
+                let weld = |d: &Document| d.welds.iter().find(|w| w.id == *id).map(|w| w.suppressed);
+                match expected.as_ref() {
+                    Some(expected) => weld(self).is_some_and(|on| weld(expected) == Some(on)),
+                    None => suppression_cell(v).is_ok_and(|on| weld(self) == Some(on)),
+                }
+            }
             Column::SuppressFolder(id) => expected.as_ref().is_some_and(|expected| self.folder_matches(expected, *id)),
             Column::Param(name) if self.text_param(name).is_some() => self.text_param(name).is_some_and(|p| {
                 // Read as applying the row reads it: a text built from parameters, or a text as typed.
-                let built = crate::text_params::is_built(v);
+                let built = self.builds_text(v);
                 p.built == built && p.text == if built { v.trim().to_string() } else { crate::text_params::unquote(v) }
             }),
             Column::Param(name) => {
@@ -1036,6 +1090,7 @@ mod tests {
             base_exprs: Vec::new(),
             starts_at: None,
             constraint: None,
+            center_faces: false,
             dynamics: Vec::new(),
         }
     }
@@ -1086,6 +1141,78 @@ mod tests {
         assert_eq!(d.config_key(&Column::SuppressJoint(12)), "suppress_joint:12");
     }
 
+    /// #33176: a row suppresses one placement and leaves the component's other placement; what
+    /// only suppressed placements reach is not placed either, and a joint on one waits for it; a
+    /// saved value without its column suppresses nothing; and a removed placement takes its column
+    /// and cells with it.
+    #[test]
+    fn suppress_occurrence_column_applies_matches_keys_and_cleans_up() {
+        let mut d = Document::new("OccurrenceConfigs");
+        let frame = d.add_component(Some("Frame"), 0).unwrap();
+        let foot = d.add_component(Some("Foot"), frame).unwrap();
+        let first = d.occurrence_of(frame).unwrap().id;
+        let inner = d.occurrence_of(foot).unwrap().id;
+        let second = d.add_occurrence(frame, 0, crate::IDENTITY).unwrap();
+        let frame = || crate::joints::Snap::Frame { origin: cad_values::Vec3::ZERO, z: cad_values::Vec3::Z, x: None };
+        let mut hold = test_joint(900, "Hold", false);
+        (hold.a, hold.b) = (crate::joints::JointOrigin::new(first, frame()), crate::joints::JointOrigin::new(second, frame()));
+        d.assembly.joints.push(hold);
+        let placed = |d: &Document| d.active_occurrences().map(|o| o.id).collect::<Vec<_>>();
+        assert_eq!(placed(&d), [first, inner, second]);
+        assert_eq!(d.config_key(&Column::SuppressOccurrence(second)), format!("suppress_occurrence:{second}"));
+        assert_eq!(d.config_current(&Column::SuppressOccurrence(second)).as_deref(), Some("false"));
+        assert_eq!(d.config_current(&Column::SuppressOccurrence(second + 100)), None);
+
+        d.configs.columns = vec![Column::SuppressOccurrence(first), Column::SuppressOccurrence(second)];
+        let row =
+            |id: u64, name: &str, cells: [&str; 2]| std::sync::Arc::new(ConfigRow { id, name: name.into(), cells: cells.map(String::from).to_vec() });
+        d.configs.rows = vec![row(1, "Both", ["false", "false"]), row(2, "Second only", ["true", "false"]), row(3, "None", ["true", "true"])];
+        d.apply_configuration("Second only").unwrap();
+        assert!(d.configuration_matches());
+        assert_eq!(d.config_current(&Column::SuppressOccurrence(first)).as_deref(), Some("true"));
+        // The Foot is still placed, through the second Frame, which is where its first placement
+        // placed now runs; the design still has the one through the first Frame.
+        assert_eq!(placed(&d), [inner, second]);
+        assert_eq!((d.first_placed_path(foot), d.first_path(foot)), (vec![second, inner], vec![first, inner]));
+        assert_eq!(d.active_assembly().occurrences.iter().map(|o| o.id).collect::<Vec<_>>(), [inner, second]);
+        // The first Frame and the joint on it are still in the design, for the row that places it
+        // again; the assembly that is solved has neither.
+        assert_eq!((d.occurrences.len(), d.assembly.joints.len()), (3, 1));
+        assert!(d.active_assembly().assembly.joints.is_empty());
+
+        d.apply_configuration("None").unwrap();
+        // Nothing places the Frame now, so nothing places the Foot inside it: no placement
+        // stands in for the first.
+        assert!(placed(&d).is_empty());
+        assert_eq!(d.first_placed_path(foot), [first, inner]);
+        assert!(d.active_assembly().occurrences.is_empty());
+        let back = Document::from_json(&d.to_json()).unwrap();
+        assert!(placed(&back).is_empty() && back.configuration_matches());
+
+        d.apply_configuration("Both").unwrap();
+        assert_eq!(placed(&d), [first, inner, second]);
+        assert_eq!(d.first_placed_path(foot), [first, inner]);
+        assert_eq!(d.active_assembly().assembly.joints.len(), 1);
+        assert!(!d.to_json().contains("suppressed_occurrences"), "nothing suppressed, nothing saved");
+
+        // A value whose column is gone hides nothing: no row could bring the placement back.
+        d.configs.suppressed_occurrences.insert(inner);
+        assert_eq!(placed(&d), [first, inner, second]);
+        d.configs.suppressed_occurrences.clear();
+
+        d.apply_configuration("Second only").unwrap();
+        d.remove_occurrences(&BTreeSet::from([first]));
+        assert_eq!(d.configs.columns, vec![Column::SuppressOccurrence(second)]);
+        assert_eq!(d.configs.rows.iter().map(|row| row.cells.join(",")).collect::<Vec<_>>(), ["false", "false", "true"]);
+        assert!(d.configs.suppressed_occurrences.is_empty());
+        assert_eq!(placed(&d), [inner, second]);
+
+        d.occurrences.retain(|o| o.id != second);
+        let before = d.clone();
+        assert!(d.apply_configuration("Both").is_err());
+        assert_eq!(d, before);
+    }
+
     fn test_box(d: &mut Document, name: &str) -> u64 {
         d.add_feature(
             crate::FeatureKind::Box {
@@ -1112,9 +1239,9 @@ mod tests {
         d.assembly.joints.push(test_joint(j_outer, "OuterJoint", false));
         d.assembly.joints.push(test_joint(j_inner, "InnerJoint", false));
 
-        let g_parent = d.allocate_id().unwrap();
-        let g_child = d.allocate_id().unwrap();
-        let g_empty = d.allocate_id().unwrap();
+        let g_parent = d.new_object_id().unwrap();
+        let g_child = d.new_object_id().unwrap();
+        let g_empty = d.new_object_id().unwrap();
         d.timeline_groups = vec![
             crate::TimelineGroup { id: g_parent, name: "Group".into(), parent: None, features: vec![f_outer], joints: vec![j_outer] },
             crate::TimelineGroup { id: g_child, name: "Nested".into(), parent: Some(g_parent), features: vec![f_inner], joints: vec![j_inner] },
@@ -1149,7 +1276,7 @@ mod tests {
         assert!(!d.configuration_matches(), "mixed folder drift is detected as modified");
 
         // Duplicate folder names fall back to numeric id keys.
-        let g_dup = d.allocate_id().unwrap();
+        let g_dup = d.new_object_id().unwrap();
         d.timeline_groups.push(crate::TimelineGroup { id: g_dup, name: "Group".into(), parent: None, features: vec![], joints: vec![] });
         assert_eq!(d.config_key(&Column::SuppressFolder(g_parent)), format!("suppress_folder:{g_parent}"));
         assert_eq!(d.config_key(&Column::SuppressFolder(g_dup)), format!("suppress_folder:{g_dup}"));
@@ -1164,9 +1291,9 @@ mod tests {
     fn suppress_folder_numeric_names_missing_subtrees_and_feature_before_folder_order() {
         let mut d = Document::new("FolderEdgeCases");
         let f_inner = test_box(&mut d, "Inner");
-        let g_dup1 = d.allocate_id().unwrap();
-        let g_dup2 = d.allocate_id().unwrap();
-        let g_num = d.allocate_id().unwrap();
+        let g_dup1 = d.new_object_id().unwrap();
+        let g_dup2 = d.new_object_id().unwrap();
+        let g_num = d.new_object_id().unwrap();
         d.timeline_groups = vec![
             crate::TimelineGroup { id: g_dup1, name: "Dup".into(), parent: None, features: vec![f_inner], joints: vec![] },
             crate::TimelineGroup { id: g_dup2, name: "Dup".into(), parent: None, features: vec![], joints: vec![] },
@@ -1175,7 +1302,7 @@ mod tests {
         assert_eq!(d.config_key(&Column::SuppressFolder(g_dup1)), format!("suppress_folder:{g_dup1}"));
         assert_eq!(d.config_key(&Column::SuppressFolder(g_dup2)), format!("suppress_folder:{g_dup2}"));
         assert_eq!(d.config_key(&Column::SuppressFolder(g_num)), format!("suppress_folder:{g_num}"));
-        assert!(d.timeline_group_subtree(&[999_999]).is_empty());
+        assert!(d.timeline_group_subtree(&[ObjectId::numbered(999_999)]).is_empty());
 
         // [Suppress(F), SuppressFolder(G)] with [false, true]: folder wins cleanly and configuration_matches stays true.
         d.configs.columns = vec![Column::Suppress(f_inner), Column::SuppressFolder(g_dup1)];

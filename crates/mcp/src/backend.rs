@@ -168,6 +168,25 @@ pub trait Backend {
     fn subscribe_changes(&mut self, _on_event: Box<dyn FnMut(ChangeEvent) + Send>) -> SubscribeOutcome {
         SubscribeOutcome::Unsupported
     }
+    /// Close any open control connection held by this backend when the MCP session ends (#32652).
+    fn disconnect(&mut self) {}
+    /// Take a temporary internal checkpoint without evicting user-created milestone checkpoints.
+    fn take_internal_checkpoint(&mut self) -> Option<u64> {
+        self.call("engine.execute", json!({"command": "edit.checkpoint", "params": {"internal": true}})).ok().and_then(|v| v["checkpoint"].as_u64())
+    }
+    /// Snapshot the current camera/view before a temporary render so automatic feedback or
+    /// `capture_views` does not alter the user's viewport camera.
+    fn save_camera(&mut self) -> Option<Value> {
+        if self.has_ui() { self.call("ui.camera", json!({})).ok() } else { None }
+    }
+    /// Restore a camera/view snapshot previously captured by [`Backend::save_camera`].
+    fn restore_camera(&mut self, saved: Option<Value>) {
+        if self.has_ui()
+            && let Some(cam) = saved
+        {
+            let _ = self.call("ui.camera", cam);
+        }
+    }
 }
 
 /// How a tool error starts when a request is still running in the app after the wait: the
@@ -185,6 +204,8 @@ pub use remote::{Auto, Remote};
 pub(crate) const NOT_RUNNING: &str = "no SolidCraft app is listening at";
 
 pub(crate) const BODY_LABELS_NOT_ADVERTISED: &str = "screenshot: the connected app does not advertise body labels; update it and try again";
+
+pub(crate) const PICTURE_SHOWN_NOT_ADVERTISED: &str = "screenshot: the connected app does not take `isolate`, `hide` and `opacity` for one picture; update it, or set them with browser.visibility and browser.opacity";
 
 /// What a call refused at the app's connection limit says (#10967): the app ran nothing, so
 /// `batch` says that, not that the steps may have run.
@@ -260,9 +281,8 @@ impl Headless {
         let failing_before = solidcraft_engine::batch_failing::Before::read(&self.session);
         let mut results = Vec::new();
         for (i, step) in steps.iter().enumerate() {
-            let empty = json!({});
-            let params = step.get("params").filter(|p| !p.is_null()).unwrap_or(&empty);
-            let result = step_command(step).ok_or_else(|| "missing command".to_string()).and_then(|id| self.execute_command(id, params));
+            let params = |step: &Value| if method == "engine.script" { script_params(p, step) } else { call_params(step) };
+            let result = step_command(step).ok_or_else(|| "missing command".to_string()).and_then(|id| self.execute_command(id, &params(step)?));
             match result {
                 Ok(result) => results.push(result),
                 Err(error) if method == "engine.batch" => return Ok(commands::sequential_failure(i, step_command(step), error, results)),
@@ -281,6 +301,20 @@ fn step_command(step: &Value) -> Option<&str> {
     step.get("command").or_else(|| step.get("id")).and_then(Value::as_str)
 }
 
+/// A call's or step's `params` as its command takes them: none is an empty object, and text or a
+/// list is refused, as a script step's is.
+fn call_params(step: &Value) -> Result<Value, String> {
+    let params = solidcraft_engine::step_params(step).map_err(|e| e.to_string())?;
+    Ok(if params.is_null() { json!({}) } else { params })
+}
+
+/// A script step's `params`, as [`call_params`] reads them, with what the script's `about` says
+/// about its steps (`solidcraft_engine::script_step_params`, #34235).
+fn script_params(script: &Value, step: &Value) -> Result<Value, String> {
+    let params = solidcraft_engine::script_step_params(script, step).map_err(|e| e.to_string())?;
+    Ok(if params.is_null() { json!({}) } else { params })
+}
+
 fn dim(p: &Value, k: &str, default: f64) -> u32 {
     p.get(k).and_then(Value::as_f64).filter(|x| x.is_finite()).unwrap_or(default).clamp(16.0, 4096.0) as u32
 }
@@ -288,8 +322,7 @@ fn dim(p: &Value, k: &str, default: f64) -> u32 {
 impl Headless {
     fn call_at_current_level(&mut self, method: &str, p: Value) -> Result<Value, String> {
         if matches!(method, "engine.execute" | "command") && step_command(&p).is_some_and(solidcraft_engine::panels::commands::is_command) {
-            let empty = json!({});
-            return self.execute_command(step_command(&p).unwrap_or_default(), p.get("params").filter(|p| !p.is_null()).unwrap_or(&empty));
+            return self.execute_command(step_command(&p).unwrap_or_default(), &call_params(&p)?);
         }
         if matches!(method, "engine.script" | "engine.batch")
             && let Some(steps) = p
@@ -304,8 +337,7 @@ impl Headless {
         match method {
             "engine.execute" | "command" => {
                 let id = str_p("command").ok_or("missing `command`")?;
-                let params = p.get("params").cloned().filter(|v| !v.is_null()).unwrap_or(json!({}));
-                s.execute(id, &params).map_err(|e| e.to_string())
+                s.execute(id, &call_params(&p)?).map_err(|e| e.to_string())
             }
             "engine.script" => s.run_script(&p).map(Value::from).map_err(|e| e.to_string()),
             "engine.commands" => s.execute("engine.commands", &json!({})).map_err(|e| e.to_string()),
@@ -350,11 +382,17 @@ impl Headless {
                 };
                 // The grid and the axes are drawn unless the request leaves them out.
                 let shown = |k: &str| p.get(k).and_then(Value::as_bool).unwrap_or(true);
-                let guides = Guides { grid: shown("grid"), axes: shown("axes") };
+                let guides =
+                    Guides { grid: shown("grid"), axes: shown("axes"), viewport_height_px: h, ladder: solidcraft_engine::view::GridLadder::DEFAULT };
                 let path = str_p("path").ok_or("missing `path`")?;
                 // A path outside the agent's folders is refused before anything is drawn.
                 solidcraft_engine::io::vfs::check(path).map_err(|e| format!("{path}: {e}"))?;
-                let mut scene = solidcraft_engine::view::scene_with_guides(s, &cam, &s.section, guides).map_err(|e| e.to_string())?;
+                // Bodies this picture hides, isolates or fades: drawn from a copy, the design
+                // and its undo history stay as they are.
+                let shown = solidcraft_engine::view::picture_shown(s, &p).map_err(|e| e.to_string())?;
+                let section = s.section.clone();
+                let s = shown.as_ref().unwrap_or(s);
+                let mut scene = solidcraft_engine::view::scene_with_guides(s, &cam, &section, guides).map_err(|e| e.to_string())?;
                 // Drawn on the GPU by the renderer the host installed (`solidcraft-cli mcp`).
                 use solidcraft_engine::capture;
                 let (png, labels) = if labels {
@@ -454,5 +492,21 @@ impl Backend for Headless {
         let sketches = model.sketches.iter().map(|sk| (sk.feature, sk.name.clone())).collect();
         let features = self.session.doc.features.iter().map(|f| (f.id, f.name.clone())).collect();
         Some(DesignState { document_id, revision, structure: Some(DesignStructure { bodies, sketches, features }) })
+    }
+    fn take_internal_checkpoint(&mut self) -> Option<u64> {
+        Some(self.session.internal_checkpoint())
+    }
+    fn save_camera(&mut self) -> Option<Value> {
+        Some(json!({
+            "view": self.view,
+            "camera": self.session.camera,
+        }))
+    }
+    fn restore_camera(&mut self, saved: Option<Value>) {
+        let Some(saved) = saved else { return };
+        if let Ok(view) = serde_json::from_value(saved["view"].clone()) {
+            self.view = view;
+        }
+        self.session.camera = serde_json::from_value(saved["camera"].clone()).ok().flatten();
     }
 }

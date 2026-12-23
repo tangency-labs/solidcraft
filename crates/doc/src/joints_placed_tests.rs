@@ -155,6 +155,7 @@ fn two_flexible() -> Document {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
     };
     let mut doc = Document {
@@ -338,6 +339,7 @@ fn two_hinges_in_a_unit() -> Document {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
     };
     let mut doc = Document {
@@ -464,6 +466,7 @@ fn an_arm_on_a_carriage_that_moves() -> Document {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
     };
     let mut doc = Document {
@@ -783,6 +786,8 @@ fn bench_three_levels() {
 /// grounded reaches, where the design has them: each was found by a search of the design, so a
 /// solve of 100,000 placements, 80,000 of them grounded and the rest joined in pairs, took
 /// seconds on every change to the design.
+/// The time is the thread's CPU time: beside 80 busy processes the solve's wall-clock time passed
+/// the bound in 2 runs of 3, with the work unchanged.
 #[test]
 fn a_solve_of_the_most_placements_finds_its_grounded_and_held_parts_in_one_look() {
     let pair = |id: u64, a: u64, b: u64| Joint {
@@ -804,6 +809,7 @@ fn a_solve_of_the_most_placements_finds_its_grounded_and_held_parts_in_one_look(
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
     };
     let n = crate::assembly::MAX_OCCURRENCES as u64;
@@ -814,7 +820,7 @@ fn a_solve_of_the_most_placements_finds_its_grounded_and_held_parts_in_one_look(
         ..Document::default()
     };
     doc.assembly.joints = (0..pairs).map(|k| pair(n + 1 + k, n - 2 * k, n - 2 * k - 1)).collect();
-    let started = std::time::Instant::now();
+    let started = solidcraft_testkit::CpuClock::start();
     let sol = crate::joints::solve_holding_with_analysis(&doc, &ModelState::default(), &BTreeMap::new(), crate::joints::Analysis::Placement);
     let took = started.elapsed();
     assert!(sol.errors.is_empty(), "{:?}", sol.errors.first());

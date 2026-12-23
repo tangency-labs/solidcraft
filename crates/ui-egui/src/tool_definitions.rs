@@ -39,15 +39,19 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             }
             fields
         }
-        Kind::Rib { thickness, depth, flip, normal, extend, symmetric, .. } => {
+        Kind::Rib { new_body, thickness, depth, draft, pull, flip, normal, extend, symmetric, .. } => {
             let mut options = vec![Field::toggle("flip", "Flip", flip), Field::toggle("symmetric", "ui.symmetric", symmetric)];
             if !*normal {
                 options.push(Field::toggle("extend", "ui.rib_extend_ends", extend));
             }
+            let has_draft = !draft.trim().is_empty();
             vec![
                 Field::binary("direction", "Direction", normal, ["In plane", "Normal"]),
                 Field::positive("thickness", "Thickness", thickness, ""),
                 Field::positive("depth", "Depth", depth, solidcraft_ui_text::tr_label("to the next face")),
+                Field::binary("operation", "Operation", new_body, ["ui.join", "ui.new_body"]),
+                Field::expr("draft", "ui.rib.draft_angle", draft, solidcraft_ui_text::tr_label("none")).with_quantity(Quantity::Angle),
+                Field::text("pull", "ui.pull_direction", pull, tr!("ui.rib.auto_pull")).enabled(has_draft),
                 Field::section("feature_options", "Options", true, options),
             ]
         }
@@ -153,6 +157,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::Align { .. }
         | Kind::ScanAlign { .. }
         | Kind::PathPattern { .. }
+        | Kind::PartingDraft { .. }
         | Kind::Material { .. }
         | Kind::Section { .. }
         | Kind::Measure { .. }
@@ -172,6 +177,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::ViewNavigator { .. }
         | Kind::UrdfExport { .. }
         | Kind::SdfExport(_)
+        | Kind::StepExport { .. }
         | Kind::ViewDxf { .. }
         | Kind::InsertDrawing { .. }
         | Kind::InsertAirfoil { .. }
@@ -185,6 +191,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::Dogbone { .. }
         | Kind::TabSlot { .. }
         | Kind::CellGrid { .. }
+        | Kind::LivingHinge { .. }
         | Kind::RotateMember { .. }
         | Kind::FrameTrim { .. }
         | Kind::Gusset { .. }
@@ -196,6 +203,8 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::Part { .. }
         | Kind::PartSize { .. }
         | Kind::Pulley { .. }
+        | Kind::Tspline { .. }
+        | Kind::TsplineEdit { .. }
         | Kind::Gear(_)
         | Kind::Generator(_)
         | Kind::Note(_)

@@ -918,6 +918,62 @@ fn file_actions_wait_for_the_user() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #34299: a request from the bridged MCP server names its own folders (recovery, scratch), yet
+/// the Assistant may still save into a subfolder of its working folder; a save elsewhere is still
+/// refused, and the refusal names Preferences > Assistant > Allowed folders as well as the flag.
+#[test]
+fn a_bridged_request_may_save_in_the_chat_working_folder() {
+    /// Removes the test's own folder even when an assertion fails.
+    struct Folder(std::path::PathBuf);
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let base = solidcraft_engine::io::vfs::temp_dir().join(format!("sc-agent-chat-work-{}-{nanos}", std::process::id()));
+    std::fs::create_dir(&base).expect("a folder of the test's own, not one left by another run");
+    let guard = Folder(base.clone());
+    let (work, own, elsewhere) = (base.join("work"), base.join("recovery"), base.join("elsewhere"));
+    for d in [work.join("p").join("project"), own.clone(), elsewhere.clone()] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let target = work.join("p").join("project").join("bracket.sc");
+    let mut params = json!({"command": "file.save", "params": {"path": target.to_string_lossy()}, "allow_paths": [own.to_string_lossy()]});
+    add_chat_folders(&mut params, &work, &[" ".into()]);
+    add_chat_folders(&mut params, &work, &[]);
+    assert_eq!(params["allow_paths"], json!([own.to_string_lossy(), work.to_string_lossy()]), "kept, added once, blanks skipped");
+    let session = solidcraft_engine::Session::default();
+    let scope = crate::control::request_scope_for_request(&session, "engine.execute", &params, true).unwrap().unwrap();
+    assert!(scope.check_new(&target.to_string_lossy()).is_ok());
+    let err = scope.check_new(&elsewhere.join("bracket.sc").to_string_lossy()).unwrap_err().to_string();
+    assert!(
+        err.contains("outside the folders this agent may use")
+            && err.contains("Preferences > Assistant > Allowed folders")
+            && err.contains("--allow-path"),
+        "{err}"
+    );
+    // Outside a chat turn the same folders refuse with the flag alone.
+    let scope = crate::control::request_scope_for_request(&session, "engine.execute", &params, false).unwrap().unwrap();
+    let err = scope.check_new(&elsewhere.join("bracket.sc").to_string_lossy()).unwrap_err().to_string();
+    assert!(err.contains("--allow-path") && !err.contains("Preferences"), "{err}");
+    // A request without folders of its own gets the working folder and the configured ones.
+    let mut bare = json!({"command": "file.save", "params": {}});
+    add_chat_folders(&mut bare, &work, &[elsewhere.to_string_lossy().into_owned()]);
+    assert_eq!(bare["allow_paths"], json!([work.to_string_lossy(), elsewhere.to_string_lossy()]));
+    drop(guard);
+}
+
+/// #34299: the bridged MCP server is started with the chat's working folder as well as the
+/// configured ones, so it can read back a screenshot the app saved there for it.
+#[test]
+fn the_bridge_is_started_with_the_chat_working_folder() {
+    let paths = bridge_allow_paths(&[" /work/cad ".into(), "".into()]);
+    assert_eq!(paths, vec![working_dir(), std::path::PathBuf::from("/work/cad")]);
+    let work = working_dir().to_string_lossy().into_owned();
+    assert_eq!(bridge_allow_paths(&[work]), vec![working_dir()], "listed once");
+}
+
 /// Crash reports and app methods never run for the agent, requests outside a message don't
 /// either, and a message stops taking changes at the limit.
 #[test]
@@ -1028,34 +1084,35 @@ fn merging_finds_the_turns_start_when_the_history_was_trimmed() {
     let doc = |_: usize| Arc::new(solidcraft_engine::doc::Document::default());
     let snap = |d: &Arc<solidcraft_engine::doc::Document>| solidcraft_engine::Snapshot::with_doc(d.clone());
     let docs: Vec<_> = (0..6).map(doc).collect();
+    let steps: Vec<_> = docs.iter().map(snap).collect();
     // The turn began at depth 3 with docs[3]; the history then lost its oldest step.
-    let start = UndoMark { depth: 3, top: Some(Box::new(snap(&docs[2]))) };
-    let mut undo: Vec<_> = docs[1..6].iter().map(snap).collect();
+    let start = UndoMark { depth: 3, top: Some(steps[2].id) };
+    let mut undo = steps[1..6].to_vec();
     assert_eq!(merge_undo(&mut undo, &docs[3], &start, "Agent"), 3);
     assert_eq!(undo.len(), 3);
     assert!(Arc::ptr_eq(&undo[2].doc, &docs[3]) && undo[2].label == "Agent");
     // The step on top at the start is gone too: the first step is found by its design.
-    let mut undo: Vec<_> = docs[3..6].iter().map(snap).collect();
+    let mut undo = steps[3..6].to_vec();
     assert_eq!(merge_undo(&mut undo, &docs[3], &start, "Agent"), 3);
     // A section step in the turn: the merged step brings back the section before it.
-    let mut undo: Vec<_> = docs[1..6].iter().map(snap).collect();
+    let mut undo = steps[1..6].to_vec();
     let before = solidcraft_engine::SectionState { hatch: true, ..Default::default() };
     undo[3].section = Some(before.clone());
     merge_undo(&mut undo, &docs[3], &start, "Agent");
     assert_eq!(undo[2].section, Some(before.clone()));
     // A start that is no longer in the history: nothing is merged.
-    let mut undo: Vec<_> = docs[1..6].iter().map(snap).collect();
-    let gone = UndoMark { depth: 3, top: Some(Box::new(snap(&doc(8)))) };
+    let mut undo = steps[1..6].to_vec();
+    let gone = UndoMark { depth: 3, top: Some(snap(&doc(8)).id) };
     assert_eq!(merge_undo(&mut undo, &doc(9), &gone, "Agent"), 0);
     assert_eq!(undo.len(), 5);
     // A drawing's step among the model's: each part keeps its own steps.
-    let mut undo: Vec<_> = docs[1..6].iter().map(snap).collect();
+    let mut undo = steps[1..6].to_vec();
     undo[3].part = Some(7);
     assert_eq!(merge_undo(&mut undo, &docs[3], &start, "Agent"), 0);
     assert_eq!(undo.len(), 5);
     // A turn that made no step leaves the user's own last step alone, though a section step
     // keeps the design it began with.
-    let mut undo: Vec<_> = docs[1..4].iter().map(snap).collect();
+    let mut undo = steps[1..4].to_vec();
     undo[2].section = Some(before.clone());
     undo[2].doc = docs[3].clone();
     let start = UndoMark::of(&undo);
@@ -1068,8 +1125,9 @@ fn merging_finds_the_turns_start_when_the_history_was_trimmed() {
         s.label = i.to_string();
         s
     };
-    let start = UndoMark::of(&[step(1), step(2), step(3)]);
-    let mut undo = vec![step(3), step(4), step(5)];
+    let steps: Vec<_> = (1..6).map(step).collect();
+    let start = UndoMark::of(&steps[..3]);
+    let mut undo = steps[2..].to_vec();
     assert_eq!(merge_undo(&mut undo, &docs[3], &start, "Agent"), 2);
 }
 
@@ -1084,7 +1142,7 @@ fn a_mark_of_the_undo_history_keeps_no_model() {
     s.execute("body.rename", &json!({"body": "Box0", "name": "Renamed"})).unwrap();
     assert!(s.undo.last().is_some_and(|step| step.evaluated.is_some()), "the history keeps the model the step goes back to");
     let mark = UndoMark::of(&s.undo);
-    assert!(mark.top.as_ref().is_some_and(|top| top.evaluated.is_none()));
+    assert_eq!(mark.top, s.undo.last().map(|step| step.id), "it keeps which step was on top, not the step");
     assert!(mark.is_at(&s.undo), "and it still says where the history stood");
 }
 
@@ -1093,10 +1151,11 @@ fn merge_undo_counts_commands_across_a_second_merge() {
     let doc = |_: usize| Arc::new(solidcraft_engine::doc::Document::default());
     let snap = |d: &Arc<solidcraft_engine::doc::Document>| solidcraft_engine::Snapshot::with_doc(d.clone());
     let docs: Vec<_> = (0..7).map(doc).collect();
-    let start = UndoMark { depth: 1, top: Some(Box::new(snap(&docs[0]))) };
+    let steps: Vec<_> = docs.iter().map(snap).collect();
+    let start = UndoMark { depth: 1, top: Some(steps[0].id) };
 
     // First merge collapses 3 single-command steps into one step counting 3 commands.
-    let mut undo: Vec<_> = docs[0..4].iter().map(snap).collect();
+    let mut undo = steps[0..4].to_vec();
     assert_eq!(merge_undo(&mut undo, &docs[1], &start, "Agent"), 3);
     assert_eq!(undo.len(), 2);
     assert_eq!(undo[1].steps, 3);
@@ -1615,6 +1674,101 @@ fn claude_code_reads_files_in_allowed_folders() {
     on_permission(&mut app, question(11, format!("Read {}", part_note.display()), Some("read"), opts(), Some(&part_note)));
     assert!(declined(11), "removing folder from Preferences revokes read access");
 
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Claude Code saves a tool result too long to return whole in its session's `tool-results` folder
+/// and tells the agent to read it from there: its own `Read` and `grep` may read that folder and
+/// the files right in it without asking, in its project folder only. Its other sessions' folders
+/// in the same project are its own too; anything next to them, deeper, in another project or
+/// reached by a link stays declined, as does a write there.
+#[test]
+fn claude_code_reads_back_its_saved_tool_results() {
+    let d = attachable("tool_results");
+    let claude = d.join("claude");
+    let cwd = std::path::Path::new("/Users/me/Library/Application Support/SolidCraft/agent-chat/work");
+    let project = acp::claude_project_dir(&claude, cwd).unwrap();
+    assert_eq!(project, claude.join("projects").join("-Users-me-Library-Application-Support-SolidCraft-agent-chat-work"));
+    assert_eq!(
+        acp::claude_project_dir(&claude, std::path::Path::new("/Users/Проєкт/w")).unwrap(),
+        claude.join("projects").join("-Users--------w"),
+        "one dash per UTF-16 unit, as Claude Code names it"
+    );
+    assert!(acp::claude_project_dir(&claude, &std::path::PathBuf::from(format!("/{}", "a".repeat(200)))).is_none(), "shortened with a hash");
+    let results = project.join("3392f191").join(acp::TOOL_RESULTS_FOLDER);
+    let other_session = project.join("24425b08").join(acp::TOOL_RESULTS_FOLDER);
+    let other_project = claude.join("projects").join("-Users-me-elsewhere").join("s").join(acp::TOOL_RESULTS_FOLDER);
+    for dir in [&results, &other_session, &other_project, &results.join("deeper")] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let saved = results.join("mcp-solidcraft-app-inspect_design-17.txt");
+    for f in
+        [&saved, &other_session.join("b.txt"), &other_project.join("c.txt"), &results.join("deeper").join("d.txt"), &project.join("3392f191.jsonl")]
+    {
+        std::fs::write(f, b"{}").unwrap();
+    }
+
+    let (mut app, script, _ctx) = app_with_script();
+    with_coding_agent(&mut app);
+    app.agent_chat.running_id = "claude-test".into();
+    app.preferences.agent_permissions.insert("claude-test".into(), agents::Mode::Ask);
+    let opts = || {
+        vec![
+            PermissionOption { id: "allow".into(), name: "Allow".into(), kind: "allow_once".into() },
+            PermissionOption { id: "no".into(), name: "Reject".into(), kind: "reject_once".into() },
+        ]
+    };
+    let answer = |key: u64| script.calls().into_iter().rev().find(|c| c.starts_with(&format!("permission: {key} ")));
+    let allowed = |key: u64| answer(key).as_deref() == Some(&*format!("permission: {key} Some(\"allow\")"));
+    let declined = |key: u64| answer(key).as_deref() == Some(&*format!("permission: {key} Some(\"no\")"));
+    let read = |key: u64, path: &std::path::Path| question(key, format!("Read {}", path.display()), Some("read"), opts(), Some(path));
+
+    on_permission(&mut app, read(1, &saved));
+    assert!(declined(1), "no project folder before the agent starts");
+    app.agent_chat.results = Some(project.clone());
+    let before = app.agent_chat.items.len();
+    on_permission(&mut app, read(2, &saved));
+    assert!(allowed(2), "its saved result, under Ask: {:?}", script.calls());
+    assert_eq!(app.agent_chat.items.len(), before, "answered at once, with nothing in the chat");
+    on_permission(&mut app, question(3, "grep \"faces\"".into(), Some("search"), opts(), Some(&results)));
+    assert!(allowed(3), "grep over the folder");
+    on_permission(&mut app, read(4, &other_session.join("b.txt")));
+    assert!(allowed(4), "an earlier session in the same working folder");
+
+    let refused = [
+        other_project.join("c.txt"),
+        results.join("deeper").join("d.txt"),
+        project.join("3392f191.jsonl"),
+        project.clone(),
+        results.join("../../3392f191.jsonl"),
+        results.join("missing.txt"),
+    ];
+    for (n, path) in refused.iter().enumerate() {
+        let key = 10 + n as u64;
+        on_permission(&mut app, read(key, path));
+        assert!(declined(key), "{}", path.display());
+    }
+    #[cfg(unix)]
+    {
+        let outside = d.join("secret.txt");
+        std::fs::write(&outside, b"x").unwrap();
+        std::os::unix::fs::symlink(&outside, results.join("link.txt")).unwrap();
+        on_permission(&mut app, read(20, &results.join("link.txt")));
+        assert!(declined(20), "a link in the folder that leads out of it");
+    }
+    let write = Question {
+        claude_tool: Some("Write".into()),
+        writes: Some(results.join("new.txt")),
+        ..question(21, format!("Write {}", results.join("new.txt").display()), Some("edit"), opts(), None)
+    };
+    on_permission(&mut app, write);
+    assert!(declined(21), "it only reads there");
+
+    app.agent_chat.running_id = "codex".into();
+    app.preferences.agent_permissions.insert("codex".into(), agents::Mode::Ask);
+    app.agent_chat.items.clear();
+    on_permission(&mut app, read(22, &saved));
+    assert!(matches!(app.agent_chat.items.last(), Some(Item::Permission { answer: None, .. })), "another agent's read goes to the user");
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -3549,10 +3703,13 @@ done
         .collect();
     assert_eq!(sessions.len(), 2);
     let notes = [acp::SYSTEM_NOTE.to_string(), acp::system_note("Print flat side down.")];
-    for (session, note) in sessions.iter().zip(&notes) {
+    // New chat starts the bridge with the chat's working folder as well (#34299).
+    let renewed = acp::McpBridge { allow_paths: bridge_allow_paths(&[]), ..bridge.clone() };
+    let bridges = [bridge.to_json(), renewed.to_json()];
+    for ((session, note), bridge) in sessions.iter().zip(&notes).zip(&bridges) {
         assert_eq!(session.pointer("/params/systemPrompt/content/0/text").and_then(Value::as_str), Some(note.as_str()));
         assert_eq!(session["params"]["cwd"], dir.to_string_lossy().as_ref());
-        assert_eq!(session["params"]["mcpServers"], json!([bridge.to_json()]));
+        assert_eq!(session["params"]["mcpServers"], json!([bridge]));
     }
     disconnect(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
@@ -5869,6 +6026,38 @@ fn a_table_cell_with_a_link_stays_in_its_column() {
     assert!(h.widget("↗ example.com").is_some(), "the link keeps its button");
 }
 
+/// #32827: a long fenced code block keeps its Copy button inside the visible chat area at the
+/// top right while scrolling through the block, instead of placing it only below the last line.
+#[test]
+fn a_long_code_blocks_copy_button_stays_visible_while_scrolling() {
+    let mut h = crate::scenario::Harness::new();
+    h.call("ui.agent_chat", json!({"open": true}));
+    h.frames(3);
+    let body: String = (1..=120).map(|i| format!("let line_{i} = {i};")).collect::<Vec<_>>().join("\n");
+    h.app.agent_chat.items.push(Item::Agent { thought: false, text: format!("Before:\n\n```rust\n{body}\n```\n\nAfter the block.") });
+    h.frames(5);
+
+    // At the bottom of the chat, Copy is visible inside the window.
+    let at_bottom = h.widget("Copy").expect("Copy button visible at bottom of long block");
+    assert!(at_bottom[1] >= 0.0 && at_bottom[1] <= 720.0, "Copy at bottom should be on-screen: {at_bottom:?}");
+
+    // Scroll up into the middle of the long code block: Copy must follow into the visible area
+    // rather than scrolling off the bottom.
+    for _ in 0..8 {
+        h.call("ui.scroll", json!({"x": at_bottom[0], "y": 300.0, "delta": 240.0}));
+        h.frames(2);
+    }
+    let mid = h.widget("Copy").expect("Copy button visible while scrolled through the middle of the block");
+    assert!(mid[1] >= 0.0 && mid[1] <= 720.0, "Copy mid-block should stay on-screen: {mid:?}");
+    // Scroll all the way to the top of the block: Copy is still reachable near the top right.
+    for _ in 0..16 {
+        h.call("ui.scroll", json!({"x": mid[0], "y": 300.0, "delta": 300.0}));
+        h.frames(2);
+    }
+    let at_top = h.widget("Copy").expect("Copy button visible at top of long block");
+    assert!(at_top[1] >= 0.0 && at_top[1] <= 720.0, "Copy at top should stay on-screen: {at_top:?}");
+}
+
 // ---- Attach selection (#2286) ----
 
 /// A 40 x 30 x 20 block, its first face and first edge as the selection would hold them, its body
@@ -7215,7 +7404,7 @@ fn attached_pictures_of_any_format_are_decoded_in_the_background() {
         h.frames(2);
         assert!(until_decoded(&mut h, &picture), "{format:?} was decoded");
         let texture = picture.decode.texture.get().and_then(|t| t.as_ref()).unwrap_or_else(|| panic!("{format:?} is a texture"));
-        assert_eq!(texture.size()[0], width as usize, "{format:?} keeps its width");
+        assert_eq!(texture.resolution()[0], width as usize, "{format:?} keeps its width");
         assert!(solidcraft_ui_registry::handle_at("agent_chat:picture:0:0").is_some(), "{format:?} has its thumbnail");
     }
     // Bytes that are no picture: the name where the thumbnail would be, and nothing breaks.
@@ -9050,7 +9239,7 @@ fn allowed_folders_preference_manages_chips_and_extends_chat_scope() {
     assert_eq!(allowed_reply["ok"], true, "configured allowed folder succeeds: {allowed_reply}");
 
     // New chat refreshes the backend's bridge allow_paths before starting the next session,
-    // dropping any folder removed in Preferences.
+    // dropping any folder removed in Preferences; the chat's working folder always comes first.
     let (mut app2, script2, _ctx2) = app_with_script();
     app2.preferences.agent_allowed_paths = vec![a_str.clone(), b_str.clone()];
     new_chat(&mut app2);
@@ -9060,7 +9249,10 @@ fn allowed_folders_preference_manages_chips_and_extends_chat_scope() {
     assert_eq!(script2.calls(), vec!["new_session".to_string(), "new_session".to_string()]);
     assert_eq!(
         script2.allow_paths(),
-        vec![vec![std::path::PathBuf::from(&a_str), std::path::PathBuf::from(&b_str)], vec![std::path::PathBuf::from(&b_str)]]
+        vec![
+            vec![working_dir(), std::path::PathBuf::from(&a_str), std::path::PathBuf::from(&b_str)],
+            vec![working_dir(), std::path::PathBuf::from(&b_str)]
+        ]
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -11565,15 +11757,16 @@ fn assistant_follow_opened_tabs_off_keeps_active_tab_on_document_activate_and_ta
 }
 
 /// `document.activate` that leaves the design behind (Follow tabs opened by the Assistant off) says
-/// so: a plain ok made the next `component.insert_design`'s refusal look like a contradiction.
+/// so: a plain ok made a later foreground-only command's refusal look like a contradiction.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn assistant_follow_opened_tabs_off_activate_reply_says_the_design_stays_behind() {
     let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-follow-off-activate-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let part = dir.join("part.solidcraft");
-    save_box_design(&part, 10.0);
+    let mesh = dir.join("plate.stl");
+    std::fs::write(&mesh, "solid p\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 20 0 0\nvertex 0 20 0\nendloop\nendfacet\nendsolid p\n")
+        .unwrap();
 
     let (mut app, script, ctx) = app_with_script();
     let (tx, rx) = channel();
@@ -11589,7 +11782,7 @@ fn assistant_follow_opened_tabs_off_activate_reply_says_the_design_stays_behind(
     crate::documents::open_tab(&mut app, second).unwrap();
     crate::documents::switch(&mut app, 0);
 
-    send(&mut app, &ctx, "insert a part into the other design".into());
+    send(&mut app, &ctx, "insert a mesh into the other design".into());
     let activated = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "document.activate", "params": {"document_id": doc_b}}));
     assert_eq!(activated["ok"], true, "{activated}");
     assert_eq!(app.session.document_id, doc_a, "the design shown stays shown");
@@ -11598,33 +11791,24 @@ fn assistant_follow_opened_tabs_off_activate_reply_says_the_design_stays_behind(
     let note = activated["result"]["note"].as_str().unwrap_or_default();
     assert!(
         note.contains("Follow tabs opened by the Assistant")
-            && note.contains("component.insert_design")
+            && !note.contains("component.insert_design")
+            && note.contains("inserting a file")
             && note.contains("turn that setting on and then send document.activate again"),
         "{activated}"
     );
 
-    // What the note announces: the insert needs the design on screen.
-    let inserted = chat_tool(
-        &mut app,
-        &tx,
-        &ctx,
-        "engine.execute",
-        json!({"command": "component.insert_design", "params": {"path": part}, "allow_paths": [&dir]}),
-    );
+    // What the note announces: inserting a mesh file still needs the design on screen.
+    let inserted =
+        chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "file.insert_mesh", "params": {"path": mesh}, "allow_paths": [&dir]}));
     assert_eq!(inserted["ok"], false, "{inserted}");
     assert!(inserted["error"].as_str().is_some_and(|e| e.contains("requires the design tab to be active")), "{inserted}");
     assert_eq!(app.docs.slot(1).unwrap().session.doc.features.len(), 1, "nothing was inserted");
 
-    // Turning the setting on alone leaves the turn on the background tab: the insert is still
+    // Turning the setting on alone leaves the turn on the background tab: the file insert is still
     // refused until `document.activate` is sent again.
     app.preferences.agent_follow_opened_tabs = true;
-    let still_refused = chat_tool(
-        &mut app,
-        &tx,
-        &ctx,
-        "engine.execute",
-        json!({"command": "component.insert_design", "params": {"path": part}, "allow_paths": [&dir]}),
-    );
+    let still_refused =
+        chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "file.insert_mesh", "params": {"path": mesh}, "allow_paths": [&dir]}));
     assert_eq!(still_refused["ok"], false, "{still_refused}");
     assert!(still_refused["error"].as_str().is_some_and(|e| e.contains("requires the design tab to be active")), "{still_refused}");
 
@@ -11633,6 +11817,141 @@ fn assistant_follow_opened_tabs_off_activate_reply_says_the_design_stays_behind(
     assert_eq!(shown["ok"], true, "{shown}");
     assert_eq!(app.session.document_id, doc_b);
     assert!(shown["result"].get("background").is_none() && shown["result"].get("note").is_none(), "{shown}");
+
+    let inserted =
+        chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "file.insert_mesh", "params": {"path": mesh}, "allow_paths": [&dir]}));
+    assert_eq!(inserted["ok"], true, "{inserted}");
+    assert!(app.session.doc.features.len() > 1, "the mesh was inserted into the now-active design");
+
+    ended(&script, "");
+    frame(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With Follow tabs opened by the Assistant off, `component.insert_design` (standalone, including
+/// off-thread ahead evaluation, and inside `engine.batch`) runs directly on the Assistant's
+/// background tab, keeping links, dirty state, and turn undo coalescing strictly inside that tab
+/// while leaving the shown tab untouched.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn assistant_follow_opened_tabs_off_insert_design_runs_on_activated_background_tab() {
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-follow-off-insert-bg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let part = dir.join("part.solidcraft");
+    save_box_design(&part, 10.0);
+
+    let (mut app, script, ctx) = app_with_script();
+    let (tx, rx) = channel();
+    app.agent_chat.tools_rx = Some(rx);
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_shared_session = true;
+    app.preferences.agent_follow_opened_tabs = false;
+    app.preferences.agent_off_thread = true;
+    app.apply_off_thread = Some(std::time::Duration::ZERO);
+    app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+    let doc_a = app.session.document_id.clone();
+    let cam_a = app.cam;
+    let undo_a = app.session.undo.len();
+
+    let mut second = solidcraft_engine::Session::default();
+    second.execute("solid.box", &boxed(50.0)["params"]).unwrap();
+    let doc_b = second.document_id.clone();
+    let undo_b_before = second.undo.len();
+    crate::documents::open_tab(&mut app, second).unwrap();
+    crate::documents::switch(&mut app, 0);
+
+    send(&mut app, &ctx, "insert a part into the background assembly".into());
+    let activated = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "document.activate", "params": {"document_id": doc_b}}));
+    assert_eq!(activated["ok"], true, "{activated}");
+    assert_eq!(activated["result"]["background"], true, "{activated}");
+    let note = activated["result"]["note"].as_str().unwrap_or_default();
+    assert!(!note.contains("component.insert_design"), "background note should no longer refuse component.insert_design: {activated}");
+
+    let inserted = chat_tool(
+        &mut app,
+        &tx,
+        &ctx,
+        "engine.execute",
+        json!({"command": "component.insert_design", "params": {"path": part, "translate": [25, 0, 0]}, "allow_paths": [&dir]}),
+    );
+    assert_eq!(inserted["ok"], true, "{inserted}");
+    assert!(inserted["result"]["component"].as_u64().is_some(), "{inserted}");
+
+    // Also succeeds inside `engine.batch` on the same background tab.
+    let batched = chat_tool(
+        &mut app,
+        &tx,
+        &ctx,
+        "engine.batch",
+        json!({
+            "commands": [{"command": "component.insert_design", "params": {"path": part, "translate": [60, 0, 0]}}],
+            "allow_paths": [&dir]
+        }),
+    );
+    assert_eq!(batched["ok"], true, "{batched}");
+    assert_eq!(batched["result"]["completed"], 1, "{batched}");
+
+    // Shown Tab 0 stays active and completely untouched.
+    assert_eq!(app.docs.active, 0);
+    assert_eq!(app.session.document_id, doc_a);
+    assert_eq!(app.session.doc.features.len(), 1);
+    assert!(app.session.doc.links.is_empty());
+    assert_eq!(app.session.undo.len(), undo_a);
+    assert_eq!(app.cam, cam_a);
+
+    // Background Tab 1 holds the inserted links and dirty state.
+    {
+        let bg = &app.docs.slot(1).unwrap().session;
+        assert_eq!(bg.document_id, doc_b);
+        assert!(!bg.doc.links.is_empty(), "linked component recorded in background tab");
+        assert!(bg.doc.features.len() >= 3, "both inserts landed in background tab");
+        assert!(bg.is_dirty(), "background tab marked dirty");
+    }
+
+    ended(&script, "");
+    frame(&mut app);
+    assert_eq!(app.session.undo.len(), undo_a, "foreground tab undo remains untouched after turn end");
+    assert_eq!(app.docs.slot(1).unwrap().session.undo.len(), undo_b_before + 1, "turn inserts coalesce into one undo entry on the background tab");
+
+    // Undoing once on the background tab reverts the entire Assistant turn back to its pre-turn state.
+    crate::documents::switch(&mut app, 1);
+    assert_eq!(app.session.document_id, doc_b);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.session.doc.features.len(), 1, "single undo reverts both background inserts");
+    assert!(app.session.doc.links.is_empty(), "single undo removes the inserted links");
+    assert_eq!(app.session.undo.len(), undo_b_before, "undo stack returns to pre-turn depth");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With Follow tabs off, creating a new unsaved assembly tab (`file.new {new_tab: true}`, no file
+/// path yet) and inserting a saved part into it via `component.insert_design` succeeds in the
+/// background without switching tabs.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn assistant_follow_opened_tabs_off_insert_design_runs_on_new_unsaved_background_tab() {
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-follow-off-new-insert-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let part = dir.join("part.solidcraft");
+    save_box_design(&part, 10.0);
+
+    let (mut app, script, ctx) = app_with_script();
+    let (tx, rx) = channel();
+    app.agent_chat.tools_rx = Some(rx);
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_shared_session = true;
+    app.preferences.agent_follow_opened_tabs = false;
+    app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+    let doc_a = app.session.document_id.clone();
+    let cam_a = app.cam;
+
+    send(&mut app, &ctx, "create a new assembly tab and insert a part".into());
+    let created = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "file.new", "params": {"new_tab": true}}));
+    assert_eq!(created["ok"], true, "{created}");
+    assert_eq!((app.docs.count(), app.docs.active), (2, 0));
+    assert_eq!(app.session.document_id, doc_a);
+    assert!(app.docs.slot(1).unwrap().session.path.is_none());
 
     let inserted = chat_tool(
         &mut app,
@@ -11643,11 +11962,170 @@ fn assistant_follow_opened_tabs_off_activate_reply_says_the_design_stays_behind(
     );
     assert_eq!(inserted["ok"], true, "{inserted}");
     assert!(inserted["result"]["component"].as_u64().is_some(), "{inserted}");
-    assert!(app.session.doc.features.len() > 1, "the part was inserted into the now-active design");
+
+    assert_eq!(app.docs.active, 0);
+    assert_eq!(app.session.document_id, doc_a);
+    assert_eq!(app.session.doc.features.len(), 1);
+    assert!(app.session.doc.links.is_empty());
+    assert_eq!(app.cam, cam_a);
+
+    let bg = &app.docs.slot(1).unwrap().session;
+    assert!(bg.path.is_none(), "unsaved background tab still has no saved path");
+    assert_eq!(bg.doc.links.len(), 1, "absolute link recorded in unsaved background tab");
+    assert!(bg.is_dirty());
 
     ended(&script, "");
     frame(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Targeting a background tab via an explicit `document:` selector executes `component.insert_design`
+/// directly on that background tab without switching focus away from the shown tab.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn assistant_insert_design_with_explicit_document_selector_runs_on_background_tab() {
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-explicit-doc-insert-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let part = dir.join("part.solidcraft");
+    save_box_design(&part, 10.0);
+
+    let (mut app, script, ctx) = app_with_script();
+    let (tx, rx) = channel();
+    app.agent_chat.tools_rx = Some(rx);
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_shared_session = true;
+    app.preferences.agent_follow_opened_tabs = false;
+    app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+    let doc_a = app.session.document_id.clone();
+
+    let mut second = solidcraft_engine::Session::default();
+    second.execute("solid.box", &boxed(50.0)["params"]).unwrap();
+    let doc_b = second.document_id.clone();
+    crate::documents::open_tab(&mut app, second).unwrap();
+    crate::documents::switch(&mut app, 0);
+
+    send(&mut app, &ctx, "insert a part into the targeted background document".into());
+    let inserted = chat_tool(
+        &mut app,
+        &tx,
+        &ctx,
+        "engine.execute",
+        json!({"command": "component.insert_design", "params": {"path": part}, "document": doc_b, "allow_paths": [&dir]}),
+    );
+    assert_eq!(inserted["ok"], true, "{inserted}");
+    assert!(inserted["result"]["component"].as_u64().is_some(), "{inserted}");
+
+    assert_eq!(app.docs.active, 0);
+    assert_eq!(app.session.document_id, doc_a);
+    assert_eq!(app.session.doc.features.len(), 1);
+    assert!(app.session.doc.links.is_empty());
+
+    let bg = &app.docs.slot(1).unwrap().session;
+    assert_eq!(bg.document_id, doc_b);
+    assert_eq!(bg.doc.links.len(), 1);
+    assert!(bg.doc.features.len() > 1);
+    assert!(bg.is_dirty());
+
+    ended(&script, "");
+    frame(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With Follow tabs off and an Assistant turn working in a background tab, `file.import` (both
+/// plain and with an explicit `document:` selector) routes through the window's background-open
+/// file loader rather than failing in `execute_background` with `requires the design tab to be active`.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn assistant_follow_opened_tabs_off_file_import_routes_to_background_open_instead_of_refusal() {
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-follow-off-file-import-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sample = dir.join("sample.unknownfmt");
+    std::fs::write(&sample, "placeholder").unwrap();
+
+    let (mut app, script, ctx) = app_with_script();
+    let (tx, rx) = channel();
+    app.agent_chat.tools_rx = Some(rx);
+    app.agent_chat.running_kind = Some(agents::Kind::Acp);
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_shared_session = true;
+    app.preferences.agent_follow_opened_tabs = false;
+    app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+    let doc_a = app.session.document_id.clone();
+
+    let mut second = solidcraft_engine::Session::default();
+    second.execute("solid.box", &boxed(50.0)["params"]).unwrap();
+    let doc_b = second.document_id.clone();
+    crate::documents::open_tab(&mut app, second).unwrap();
+    crate::documents::switch(&mut app, 0);
+
+    send(&mut app, &ctx, "import a file while working on the background tab".into());
+    let activated = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "document.activate", "params": {"document_id": doc_b}}));
+    assert_eq!(activated["ok"], true, "{activated}");
+    assert_eq!(app.session.document_id, doc_a);
+
+    for params in [
+        json!({"command": "file.import", "params": {"path": sample}, "allow_paths": [&dir]}),
+        json!({"command": "file.import", "params": {"path": sample}, "document": doc_b, "allow_paths": [&dir]}),
+    ] {
+        let imported = chat_tool(&mut app, &tx, &ctx, "engine.execute", params.clone());
+        let err = imported["error"].as_str().unwrap_or_default();
+        assert!(!err.contains("requires the design tab to be active"), "file.import must not hit background_only_refusal ({params}): {imported}");
+        assert!(
+            err.contains("no installed, enabled importer plugin reads this file"),
+            "expected file_load/engine importer reply ({params}): {imported}"
+        );
+        assert_eq!(app.docs.active, 0);
+        assert_eq!(app.session.document_id, doc_a);
+    }
+
+    ended(&script, "");
+    frame(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Rebinding an Assistant turn to a background tab (`document.activate` with Follow tabs off)
+/// preserves the background tab's `turn.start` / `turn.start_undo` boundary in `with_tool_request`,
+/// so multiple edits during the turn coalesce into one undo step that reverts the whole turn.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn assistant_follow_opened_tabs_off_background_turn_undo_coalesces_and_reverts_in_one_step() {
+    let (mut app, script, ctx) = app_with_script();
+    let (tx, rx) = channel();
+    app.agent_chat.tools_rx = Some(rx);
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_shared_session = true;
+    app.preferences.agent_follow_opened_tabs = false;
+    app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+    let doc_a = app.session.document_id.clone();
+
+    let mut second = solidcraft_engine::Session::default();
+    second.execute("solid.box", &boxed(50.0)["params"]).unwrap();
+    let doc_b = second.document_id.clone();
+    let undo_b_before = second.undo.len();
+    crate::documents::open_tab(&mut app, second).unwrap();
+    crate::documents::switch(&mut app, 0);
+
+    send(&mut app, &ctx, "add two boxes on the background tab".into());
+    let activated = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "document.activate", "params": {"document_id": doc_b}}));
+    assert_eq!(activated["ok"], true, "{activated}");
+    assert_eq!(app.session.document_id, doc_a);
+
+    assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", boxed(110.0))["ok"], true);
+    assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", boxed(170.0))["ok"], true);
+    assert_eq!(app.session.doc.features.len(), 1);
+    assert_eq!(app.docs.slot(1).unwrap().session.doc.features.len(), 3);
+
+    ended(&script, "");
+    frame(&mut app);
+    assert_eq!(app.docs.slot(1).unwrap().session.undo.len(), undo_b_before + 1, "both background edits coalesce into one turn undo entry");
+
+    crate::documents::switch(&mut app, 1);
+    assert_eq!(app.session.document_id, doc_b);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.session.doc.features.len(), 1, "one undo restores the background design to its pre-turn state");
+    assert_eq!(app.session.undo.len(), undo_b_before);
 }
 
 /// An Assistant turn working in a tab behind the shown one asks `document.list`: it names the
@@ -11844,7 +12322,12 @@ fn assistant_follow_opened_tabs_off_open_reply_says_the_design_opened_behind() {
             assert_eq!((app.docs.active, &app.session.document_id), (0, &origin_doc), "the shown design stays shown (shared={shared})");
             assert_eq!(resp["result"]["background"], true, "the reply must say the design opened behind (shared={shared}): {resp}");
             let note = resp["result"]["note"].as_str().unwrap_or_default();
-            assert!(note.contains("Follow tabs opened by the Assistant") && note.contains("component.insert_design"), "{resp}");
+            assert!(
+                note.contains("Follow tabs opened by the Assistant")
+                    && !note.contains("component.insert_design")
+                    && note.contains("inserting a file"),
+                "{resp}"
+            );
             // What the note says: the turn goes on with the opened design, behind.
             assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", boxed(130.0))["ok"], true);
             assert_eq!(app.session.doc.features.len(), 1, "the shown design is untouched (shared={shared})");
@@ -12174,6 +12657,7 @@ fn linked_assembly_hierarchy_reservation_protects_open_linked_tabs() {
 
     let mut assy = solidcraft_engine_app::session();
     assy.execute("component.insert_design", &json!({"path": plate_path})).unwrap();
+    let assy_feature_id = assy.doc.features.first().expect("insert_design adds a timeline feature").id;
     assy.doc_mut().name = "MasterAssy".into();
     assy.execute("file.save_as", &json!({"path": assy_path})).unwrap();
     let assy_doc_id = assy.document_id.clone();
@@ -12215,9 +12699,21 @@ fn linked_assembly_hierarchy_reservation_protects_open_linked_tabs() {
     assert_eq!(refused["ok"], false, "{refused}");
     assert!(refused["error"].as_str().unwrap_or_default().contains("Linked design"), "{refused}");
 
-    // Read-only inspection of MasterAssy still succeeds while reserved.
+    // Read-only inspection of MasterAssy still succeeds while reserved (including #35341:
+    // `timeline.inspect` and the other pure record-read engine commands).
     let read_ok = pump(&mut app, ask(&mcp_tx, "document.inspect", json!({"document": assy_doc_id, "measure": false})));
     assert_eq!(read_ok["ok"], true, "{read_ok}");
+    for (command, params) in [
+        ("timeline.inspect", json!({"feature": assy_feature_id})),
+        ("parameters.list", json!({})),
+        ("material.inspect", json!({"material": "Steel"})),
+        ("browser.find", json!({"text": "plate"})),
+        ("model.body_features", json!({})),
+        ("model.threads", json!({})),
+    ] {
+        let ok = pump(&mut app, ask(&mcp_tx, "engine.execute", json!({"document": assy_doc_id, "command": command, "params": params})));
+        assert_eq!(ok["ok"], true, "{command}: {ok}");
+    }
 
     // Finish the sketch; MasterAssy is now unreserved and mutating succeeds.
     app.run("sketch.finish", json!({})).unwrap();
@@ -12228,6 +12724,90 @@ fn linked_assembly_hierarchy_reservation_protects_open_linked_tabs() {
     assert_eq!(after["ok"], true, "{after}");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn visible_models_switches_active_session_on_restore_and_settings_sync() {
+    let (mut app, script, ctx) = app_with_script();
+    app.agent_chat.running_id = "antigravity".into();
+    let model_option = |current: &str| acp::ConfigOption {
+        id: "model".into(),
+        name: "Model".into(),
+        description: String::new(),
+        category: "model".into(),
+        current_value: current.into(),
+        options: vec![
+            acp::ConfigChoice { value: "carbon".into(), name: "Carbon".into(), description: String::new(), group: None },
+            acp::ConfigChoice { value: "hydrogen".into(), name: "Hydrogen".into(), description: String::new(), group: None },
+            acp::ConfigChoice { value: "neon".into(), name: "Neon".into(), description: String::new(), group: None },
+        ],
+    };
+
+    // Restricting visible models to `neon` before connect switches away from the default `carbon`.
+    app.preferences.agent_visible_models.insert("antigravity".into(), vec!["neon".into()]);
+    script.report(Event::ConfigOptions(vec![model_option("carbon")]));
+    script.report(Event::Ready { agent: "scripted".into(), images: false });
+    poll(&mut app, &ctx);
+    assert!(script.calls().iter().any(|c| c == "set_config_option: model=neon"), "expected auto-switch to allowed model: {:?}", script.calls());
+
+    // Confirm the switch to `neon` and broaden visible models while keeping `neon` allowed -> stays on `neon`.
+    script.report(Event::ConfigOptionFinished { id: "model".into(), result: Ok(vec![model_option("neon")]) });
+    poll(&mut app, &ctx);
+    let calls_before = script.calls().len();
+    app.preferences.agent_visible_models.insert("antigravity".into(), vec!["carbon".into(), "neon".into()]);
+    sync_visible_model_selection(&mut app, "antigravity");
+    assert_eq!(script.calls().len(), calls_before, "already-allowed active model must not switch");
+
+    // Switching visible models away from `neon` does not interrupt an active turn (`Busy`),
+    // then applies once `Ready`.
+    app.preferences.agent_visible_models.insert("antigravity".into(), vec!["hydrogen".into()]);
+    app.agent_chat.state = Some(State::Busy);
+    sync_visible_model_selection(&mut app, "antigravity");
+    assert_eq!(script.calls().len(), calls_before, "must not switch mid-turn while Busy");
+
+    app.agent_chat.state = Some(State::Ready);
+    sync_visible_model_selection(&mut app, "antigravity");
+    assert!(
+        script.calls().iter().skip(calls_before).any(|c| c == "set_config_option: model=hydrogen"),
+        "expected immediate switch to first allowed model when Ready: {:?}",
+        script.calls()
+    );
+
+    // Confirm hydrogen, then narrow visibility while a config request is pending (`config_pending`);
+    // reconciliation runs as soon as `ConfigOptionFinished` clears `config_pending`.
+    script.report(Event::ConfigOptionFinished { id: "model".into(), result: Ok(vec![model_option("hydrogen")]) });
+    poll(&mut app, &ctx);
+    let calls_pending = script.calls().len();
+    app.agent_chat.config_pending = true;
+    app.preferences.agent_visible_models.insert("antigravity".into(), vec!["neon".into()]);
+    sync_visible_model_selection(&mut app, "antigravity");
+    assert_eq!(script.calls().len(), calls_pending, "must wait while config_pending is true");
+    script.report(Event::ConfigOptionFinished { id: "other".into(), result: Ok(vec![model_option("hydrogen")]) });
+    poll(&mut app, &ctx);
+    assert!(
+        script.calls().iter().skip(calls_pending).any(|c| c == "set_config_option: model=neon"),
+        "expected reconciliation after ConfigOptionFinished clears config_pending: {:?}",
+        script.calls()
+    );
+
+    // In legacy mode, late `Event::Models` listing must also reconcile a hidden active model.
+    app.agent_chat.config_pending = false;
+    app.agent_chat.config_options = None;
+    app.agent_chat.model = "carbon".into();
+    let calls_legacy = script.calls().len();
+    script.report(Event::Models {
+        available: vec![
+            acp::ModelInfo { id: "carbon".into(), name: "Carbon".into(), description: String::new() },
+            acp::ModelInfo { id: "neon".into(), name: "Neon".into(), description: String::new() },
+        ],
+        current: "carbon".into(),
+    });
+    poll(&mut app, &ctx);
+    assert!(
+        script.calls().iter().skip(calls_legacy).any(|c| c == "set_model: neon"),
+        "expected legacy Models arrival to switch off hidden active model: {:?}",
+        script.calls()
+    );
 }
 
 #[test]

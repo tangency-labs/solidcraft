@@ -444,10 +444,21 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // the ribbon goes under (Preferences, say); open, its sheet floats over everything. The
     // folded ribbon's panels, open over the view (#10112), keep it on top of them too.
     let floating = open || progress > 0.0 || app.ui.ribbon_open;
+    // A view window's ribbon is a layer over its view, so there the closed field goes on that
+    // layer, directly above the ribbon, or the ribbon would cover it.
+    let order = if floating {
+        egui::Order::Foreground
+    } else if app.shell.ribbon_overlay.is_some() {
+        let ribbon = crate::toolbar::pop_out_ribbon_layer(ctx);
+        ctx.set_sublayer(ribbon, egui::LayerId::new(ribbon.order, egui::Id::unique("sc_sbox")));
+        ribbon.order
+    } else {
+        egui::Order::Background
+    };
     let response = Container::new(ctx, Surface::Popup)
         .area(egui::Id::unique("sc_sbox"))
         .fixed_pos(pos)
-        .order(if floating { egui::Order::Foreground } else { egui::Order::Background })
+        .order(order)
         .fade_in(false)
         .constrain(false)
         .show(ctx, |ui| {
@@ -1038,7 +1049,7 @@ mod tests {
             results.commands.iter().filter_map(CommandRow::from_row).find(|row| row.command == id).unwrap().enabled()
         };
         assert!(enabled("drawing.view.base.planned"), "known options are inspectable");
-        assert!(!enabled("drawing.view.section.planned"), "uncertain tools cannot start");
+        assert!(!enabled("drawing.view.auxiliary.planned"), "uncertain tools cannot start");
         assert!(!solidcraft_engine_app::find_command("drawing.view.base.planned").unwrap().info(&app.session).enabled);
     }
 

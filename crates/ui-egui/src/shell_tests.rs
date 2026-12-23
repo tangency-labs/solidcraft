@@ -189,10 +189,15 @@ fn host_keeps_legacy_canvas_cloud_and_attachment_drafts_with_only_visible_footpr
     png.extend(200u32.to_be_bytes());
     png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
     let data = crate::scenario::image_file(&png);
-    let canvas = h.app.run("canvas.insert", json!({"path":data,"plane":"XY","width":80})).unwrap()["canvas"].as_u64().unwrap();
+    let canvas = solidcraft_engine::doc::ids::ObjectId::from_json(
+        &h.app.run("canvas.insert", json!({"path":data,"plane":"XY","width":80})).unwrap()["canvas"],
+    )
+    .unwrap();
     let path = h.dir.join("legacy-editor.xyz");
     std::fs::write(&path, "0 0 0 255 0 0\n1 0 0 0 255 0\n").unwrap();
-    let cloud = h.app.run("pointcloud.insert", json!({"path":path.to_string_lossy()})).unwrap()["cloud"].as_u64().unwrap();
+    let cloud =
+        solidcraft_engine::doc::ids::ObjectId::from_json(&h.app.run("pointcloud.insert", json!({"path":path.to_string_lossy()})).unwrap()["cloud"])
+            .unwrap();
     h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
     let sketch = h.app.session.active_sketch.unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
@@ -1282,7 +1287,8 @@ fn cards_block_model_hover_wheel_and_drag_but_the_gap_remains_viewport() {
 #[test]
 fn sketch_options_and_compass_share_measured_clearance() {
     for style in [crate::prefs::NavigatorStyle::Axes] {
-        for (width, height, scale) in [(1400.0, 900.0, 1.0), (700.0, 720.0, 2.0)] {
+        // At 2× the window is 550×450 points: the Browser gives Sketch Options the room.
+        for (width, height, scale) in [(1400.0, 900.0, 1.0), (1100.0, 900.0, 2.0)] {
             let mut h = Harness::new();
             h.app.preferences.navigator_style = style;
             h.call("ui.resize", json!({"width":width,"height":height}));
@@ -1327,7 +1333,9 @@ fn short_sketch_options_paints_and_scrolls_inside_the_viewport() {
         for height in [475, 385, 300] {
             let mut h = Harness::new();
             h.app.preferences.navigator_style = style;
-            h.call("ui.resize", json!({"width":700,"height":height}));
+            // 550 points wide at 2×: wide enough for Sketch Options beside the view, once the
+            // Browser has given it the room.
+            h.call("ui.resize", json!({"width":1100,"height":height}));
             h.call("ui.prefs", json!({"ui_scale":2.0}));
             h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
             // Main's open/untied-end feedback also consumes footer space.
@@ -1707,6 +1715,68 @@ fn sketched(h: &mut Harness) {
     h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
     h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,30]})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
+}
+
+#[test]
+fn document_import_builds_with_the_active_validation_mode() {
+    use solidcraft_engine::{doc::Model, kernel::Validation};
+
+    let mut h = Harness::new();
+    h.app.embed_editor = true;
+    h.app.run("solid.box", json!({"length":30,"width":20,"height":10})).unwrap();
+    let kept = h.call("document.export", json!({}));
+    assert_eq!(kept["ok"], true, "{kept}");
+
+    // Switching tabs sets the session's mode after opening. Only a model built
+    // with the same validation mode can reuse the imported feature's result.
+    let restored = |h: &Harness, mode| {
+        let mut probe = Model::new();
+        probe.set_validation(mode);
+        probe.prime(&h.app.session.model);
+        probe.evaluate(&h.app.session.doc);
+        probe.last_restored
+    };
+    let reuse = |h: &Harness| (restored(h, Validation::Off), restored(h, Validation::EachFeature));
+    let check = |h: &mut Harness, expected| {
+        let back = h.call("document.import", json!({"text":kept["result"]["text"]}));
+        assert_eq!(back["ok"], true, "{back}");
+        assert_eq!(back["result"]["errors"], 0);
+        let imported = reuse(h);
+        let rebuilt = h.app.run("timeline.compute_all", json!({})).unwrap();
+        assert_eq!(rebuilt["errors"], 0);
+        let recomputed = reuse(h);
+        assert_eq!(recomputed, expected, "the rebuild must use the active mode");
+        assert_eq!(imported, recomputed, "the initial import must use the same validation as the rebuild");
+    };
+    check(&mut h, (0, 1)); // EachFeature by default.
+    h.app.run("diagnostics.validation", json!({"mode":"off"})).unwrap();
+    check(&mut h, (1, 0));
+}
+
+#[test]
+fn document_import_keeps_the_last_fillet_with_validation_off() {
+    let mut h = Harness::new();
+    h.app.embed_editor = true;
+    h.app.run("diagnostics.validation", json!({"mode": "off"})).unwrap();
+    // The bar's top edge runs into the boss's round. The per-feature check can
+    // refuse this last fillet even though it builds with validation off (#32858).
+    h.app.run("solid.box", json!({"length": 100, "width": 30, "height": 10, "corner": [0, -15, 0], "body_name": "Arm"})).unwrap();
+    h.app.run("solid.cylinder", json!({"diameter": 40, "height": 20, "base": [0, 0, 0], "operation": "join", "targets": ["Arm"]})).unwrap();
+    h.app.run("solid.fillet", json!({"edges": [[16, 12, 10]], "radius": 2})).unwrap();
+    let fillet = h.app.run("solid.fillet", json!({"edges": [[60, -15, 10]], "radius": 0.5})).unwrap()["feature"].as_u64().unwrap();
+    let volume = |h: &mut Harness| h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    let direct = volume(&mut h);
+
+    let kept = h.call("document.export", json!({}));
+    assert_eq!(kept["ok"], true, "{kept}");
+    let back = h.call("document.import", json!({"text":kept["result"]["text"]}));
+    assert_eq!(back["ok"], true, "{back}");
+    assert_eq!(back["result"]["errors"], 0, "{back}");
+    let last = h.app.session.model.results.last().unwrap();
+    assert_eq!(last.id, fillet);
+    assert!(!last.skipped && last.error.is_none(), "last fillet skipped or failed: {:?}", last.error);
+    let imported = volume(&mut h);
+    assert!((imported - direct).abs() <= 1e-9 * direct, "imported volume {imported} vs direct {direct}");
 }
 
 #[test]

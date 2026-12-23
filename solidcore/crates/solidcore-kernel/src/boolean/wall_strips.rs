@@ -44,33 +44,81 @@
 //! before the edge points of a remaining face. A face that is no such strip is classified as
 //! before.
 //!
-//! **A ball centred on a cone's axis** ([`band_witness`], #29896). A sphere centred on the axis
-//! of a cone or a cylinder, whose radius `R` is a hair `δ` more than its centre's distance from
-//! the wall, crosses the wall in two circles about the axis, and between them each surface lies
-//! within `δ` of the other along a band all round. Every point of a band's edges lies on the
-//! other operand's boundary, as a strip's does. The proof is of the whole bands: `f` and the
-//! other operand's face `g` must each have just the same two circles for edges, each closed, and
-//! at most a seam from one to the other. A face is connected and crosses no edge of its own, so
-//! each is all of its surface between the circles. In a plane through the axis the cone's band
-//! is the chord of the two circles' points and the sphere's the arc over it (the one that meets
-//! no pole), so the farthest the two lie apart is the arc's sagitta, `δ = R − √(R² − c²/4)` for
-//! a chord `c`, and neither lies nearer the sphere's centre than the chord's middle. `δ` must be
-//! within twice the intersection tolerance: the points the radial sector steps to at a crossing
-//! circle are read to the tolerance of both surfaces. The circles must be the same, and on
-//! both surfaces, to half of `δ`: a sphere's rim beside a bore's, 1.5e-5 from it, with the
-//! circle the two cross in 2e-5 above, bounds two such bands that share one circle and do not
-//! bulge past each other. The witness lies off the band's middle on the side away from `g`:
-//! towards the sphere's centre from the cone, away from it from the sphere.
+//! **Two coaxial surfaces of revolution** ([`band_witness`], #29896, #34750). Two surfaces
+//! about one axis whose meridians (their sections in a half plane through the axis) cross at
+//! two points a short chord `c` apart cross in two circles about the axis, and between them each
+//! surface lies within a hair of the other along a band all round: a sphere centred on the axis
+//! of a cone or a cylinder, whose radius is a hair more than its centre's distance from the
+//! wall; a torus about the axis of a cylinder, a cone or a sphere centred on it, or of a plane
+//! square to it, a hair past touching. Every point of a band's edges lies on the other
+//! operand's boundary, as a strip's does. The proof is of the whole bands: `f` and the other
+//! operand's face `g` must each have just the same two circles for edges, each closed, and at
+//! most a seam from one to the other. A face is connected and crosses no edge of its own, so
+//! each is all of its surface between the circles, and a torus's (whose tube the circles cut in
+//! two arcs, not three pieces) must hold the middle of the arc over the chord. In the half plane
+//! each meridian is a line (a cone's or a cylinder's side, a plane square to the axis) or a
+//! circle (a sphere's, a torus's), through both of the circles' points, so a circle's centre lies
+//! on the chord's bisector and, as `ρ(φ)` above, the distance from a point of the chord's
+//! bisector to the points of the circle grows away from it: the farthest the two arcs lie apart
+//! is on the bisector, the difference of their offsets off the chord's middle, each the arc's
+//! sagitta `s = ρ − √(ρ² − c²/4)` on the side away from its centre (a line's is zero): `s` for a
+//! line and a circle, `s₁ + s₂` for two circles bulging apart, `|s₁ − s₂|` for two bulging one
+//! way. That must be within twice the intersection tolerance (the points the radial sector steps
+//! to at a crossing circle are read to the tolerance of both surfaces), and the chord's middle
+//! more than half a circle's radius from its centre. The circles must be the same, and on both
+//! surfaces, to half of that: a sphere's rim beside a bore's, 1.5e-5 from it, with the circle the
+//! two cross in 2e-5 above, bounds two such bands that share one circle and do not bulge past
+//! each other. The witness lies off the middle of `f`'s arc on the bisector, on the side away
+//! from `g`'s arc.
+//!
+//! **A plane crossing a plane at a small angle** ([`plane_strip_witness`], #32349). A plane
+//! face that crosses a plane face of the other operand along a line, and on one side of the
+//! crossing runs on within the intersection tolerance of it to an edge of its own (a block's
+//! side drafted until the top edge stops a hair inside a box's wall: the side crosses the wall
+//! `δ / sin θ` below the edge, the edge `δ` inside it), leaves a strip between the crossing and
+//! that edge, and the other operand's plane a strip beside it. The edge lies on the other
+//! face by the summed tolerances and is imprinted there, so each strip is bounded by two edges
+//! on the other face's boundary, and the radial sector at either, stepped off within the
+//! tolerance, reads past the strip's far edge to where the planes have crossed: the strips
+//! were kept, four faces met at the crossing line, and the merge refused. The distance to a
+//! plane is affine, so a plane face whose edges are lines lies between its vertices'
+//! distances from the other plane: where every vertex lies within the intersection tolerance
+//! of it, all on one side past the rounding (the crossing's vertices on it to the contact
+//! tolerance), and some edge of the face lies on it to the contact tolerance (the crossing),
+//! the whole face does. Its vertices' feet must fall within the other face's box, so that face
+//! is the one the strip lies along. Unlike two cylinders crossing, where each strip lies inside
+//! the other operand, the two strips here lie on opposite sides: the side is read from the
+//! vertices, and the witness lies a hundred intersection tolerances off a point of the strip
+//! on that side. That point is the crossing's middle stepped across it, in the face's plane,
+//! half the way to the nearest other edge of the face that line meets, so it lies in the face
+//! whatever its outline (the vertices' mean of a U-shaped face, notched where the other
+//! operand's face has a notch, lies over the notch, where the other operand has no material:
+//! #32502's review). The point must classify into the face and its foot into the other face,
+//! against their loops; a face whose point does not is left to the radial sector. The planes
+//! must cross: two parallel planes within the tolerance are the coincident case of
+//! docs/booleans.md §5, and so are two whose gap changes by no more than the intersection
+//! tolerance across both faces' box (the sine of their angle times its diagonal): they part
+//! nowhere either face reaches (two ribs' sides drawn at one angle from rounded points, 1.3e-7
+//! rad apart, which taken for strips lost the ring's rib side from a union). And the two faces
+//! must bound their bodies on the same side (outward normals within a quarter turn): each body
+//! then runs on into the other
+//! past the strip, as the block's top runs into the box. Two faces facing each other are two
+//! bodies touching along a sliver within the tolerance (two cubes, one turned a few degrees,
+//! whose faces stay within the tolerance across a strip), which stays a contact: their overlap
+//! is under the tolerance everywhere.
 //!
 //! | Rust | What |
 //! |------|------|
 //! | [`strip_witness`] | where a face is such a strip or band of a wall of the other operand, the point whose class it takes |
 //!
 //! Deviations: not upstream. Two cylinders only from outside each other (two bosses, two holes
-//! or a boss and a hole crossing by a hair, not one cylinder inside another); a cone only with a
-//! sphere centred on its axis, and only bands all round (not one a plane cuts through).
+//! or a boss and a hole crossing by a hair, not one cylinder inside another); coaxial bands only
+//! between cones, cylinders, planes square to the axis, spheres centred on it and tori about it,
+//! and only bands all round, each one face (not one a plane cuts through, nor one split by
+//! another circle); two planes only where every edge of the strip is a line.
 
-use crate::curve::curve::CurveKind;
+use crate::boolean::merge::p4::points_in_face;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::Result;
 use crate::geom::tol::{contact_tol_3d, within_contact_tol, xsect_tol_3d, SmallTopoType};
 use crate::kernel::Kernel;
@@ -129,6 +177,9 @@ pub(crate) fn strip_witness(
     opposite: &Brep,
 ) -> Result<Option<Point3>> {
     if let Some(witness) = band_witness(k, source, f, opposite)? {
+        return Ok(Some(witness));
+    }
+    if let Some(witness) = plane_strip_witness(k, source, f, opposite)? {
         return Ok(Some(witness));
     }
     let Some(own) = cylinder(source, f)? else {
@@ -211,8 +262,192 @@ pub(crate) fn strip_witness(
     Ok(None)
 }
 
+/// A plane face's plane: a point of it and its unit normal out of the material (the face
+/// use's orientation applied); `None` for a face on another surface or without a face use.
+///
+/// # Errors
+///
+/// Those of reading the face and its face use.
+fn outward_plane(b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3)>> {
+    let Some(SurfaceKind::Plane(plane)) = b.face(f)?.surface.as_ref().map(Surface::kind) else {
+        return Ok(None);
+    };
+    let Some(fu) = crate::topology::face::p2::outer_faceuse(b, f)? else {
+        return Ok(None);
+    };
+    let normal = plane.evaluate_normal();
+    let length = normal.length();
+    if length.is_nan() || length <= 0.0 {
+        return Ok(None);
+    }
+    let same =
+        b.faceuse(fu)?.orientation == crate::nurbs::b_spline_surface_n_lib::p2::OrientType::Same;
+    let sense = if same { 1.0 } else { -1.0 };
+    Ok(Some((plane.position().origin(), normal * (sense / length))))
+}
+
+/// Where face `f` of `source` is a plane strip along a plane face of `opposite` that it crosses
+/// at a small angle (the module's proof, "A plane crossing a plane at a small angle"): the point
+/// whose class it takes, a hundred intersection tolerances off a point of the face (its
+/// crossing's middle stepped into it) on the side of that face it lies; `None` where it is not
+/// proved to be one, or that point does not classify into `f` and its foot into the face.
+///
+/// # Errors
+///
+/// Those of the queries of the faces, edges, vertices and the boxes.
+fn plane_strip_witness(
+    k: &Kernel,
+    source: &Brep,
+    f: FaceId,
+    opposite: &Brep,
+) -> Result<Option<Point3>> {
+    let Some((_, own)) = outward_plane(source, f)? else {
+        return Ok(None);
+    };
+    // the face's vertices, and its line edges' ends: every edge a line, so the face lies
+    // within the hull of its vertices
+    let mut vertices: Vec<Point3> = Vec::new();
+    let mut lines: Vec<(Point3, Point3)> = Vec::new();
+    for e in face4::edges(source, f, None, false, None)? {
+        let data = source.edge(e)?;
+        if !matches!(
+            data.curve.as_ref().map(Curve::kind),
+            Some(CurveKind::Line(_))
+        ) {
+            return Ok(None);
+        }
+        let (Some(s), Some(z)) = edge::start_end_vertices(source, e)? else {
+            return Ok(None);
+        };
+        let (s, z) = (source.vertex(s)?.point, source.vertex(z)?.point);
+        lines.push((s, z));
+        vertices.extend([s, z]);
+    }
+    if lines.len() < 3 {
+        return Ok(None);
+    }
+    let contact = contact_tol_3d(k);
+    let reach = xsect_tol_3d(k, SmallTopoType::NormalSize);
+    let size = vertices
+        .iter()
+        .fold(0.0_f64, |m, p| m.max(p.max_dimension()));
+    let own_box = crate::query::api_queries::face_bounding_box(k, source, f, false)?;
+    for g in bp1::faces(opposite, None)? {
+        let Some((origin, normal)) = outward_plane(opposite, g)? else {
+            continue;
+        };
+        // the planes cross (parallel ones within the tolerance are coincident faces), and the
+        // two faces bound their bodies on the same side: each body runs on into the other past
+        // the strip, a real overlap; two faces facing each other are bodies touching along a
+        // sliver within the tolerance (docs/booleans.md §5, near-coincident strips), which
+        // stays a contact
+        if own.cross(normal).length() <= PARALLEL || own.dot(normal) <= 0.0 {
+            continue;
+        }
+        // the planes part across the two faces by more than the intersection tolerance: two
+        // planes whose gap changes by less over both faces' box stand within the tolerance of
+        // each other everywhere either face reaches, the coincident case of §5, not a crossing
+        // (two ribs' sides drawn at the same angle from rounded points, 1.3e-7 rad apart over
+        // 80 mm, are 1e-5 apart at most: taken for a strip, the ring's rib side took the class
+        // of a point past the tube's and the union deleted it,
+        // `a_rounded_tube_rib_root_joins_a_ring_with_the_same_ribs`)
+        let bounds = crate::query::api_queries::face_bounding_box(k, opposite, g, false)?;
+        let gap = own.cross(normal).length() * bounds.union(&own_box).size().length();
+        // (a NaN gap is not proved to part)
+        if gap.is_nan() || gap <= reach {
+            continue;
+        }
+        let size = size.max(origin.max_dimension());
+        let offset = |p: &Point3| (*p - origin).dot(normal);
+        let offsets: Vec<f64> = vertices.iter().map(offset).collect();
+        // every vertex within the intersection tolerance of the plane
+        if !offsets
+            .iter()
+            .all(|d| within_contact_tol(d.abs(), reach, size))
+        {
+            continue;
+        }
+        // an edge on the plane: the crossing (the longest, where the face has more)
+        let Some((crossing, &(start, end))) = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, (s, z))| {
+                within_contact_tol(offset(s).abs(), contact, size)
+                    && within_contact_tol(offset(z).abs(), contact, size)
+            })
+            .max_by(|(_, a), (_, b)| a.0.distance(a.1).total_cmp(&b.0.distance(b.1)))
+        else {
+            continue;
+        };
+        // one side: the farthest vertex past the rounding, none on the other side past the
+        // contact tolerance
+        let far = offsets
+            .iter()
+            .copied()
+            .fold(0.0_f64, |m, d| if d.abs() > m.abs() { d } else { m });
+        if within_contact_tol(far.abs(), 0.0, size)
+            || offsets
+                .iter()
+                .any(|d| d * far < 0.0 && !within_contact_tol(d.abs(), contact, size))
+        {
+            continue;
+        }
+        // the strip lies along `g`: every vertex's foot within `g`'s box (the cheap test; the
+        // witness's own foot is classified against `g` below)
+        if !vertices
+            .iter()
+            .zip(&offsets)
+            .all(|(p, d)| bounds.contains_point(*p - *d * normal, reach))
+        {
+            continue;
+        }
+        // the witness: from the crossing's middle, across it in the face's plane towards the
+        // strip (the way the distance from `g`'s plane grows), half the way to the nearest
+        // other edge that line meets; then a point of the face, whatever its outline (the
+        // vertices' mean of a U-shaped or holed face can lie in its notch or hole)
+        let side = if far > 0.0 { 1.0 } else { -1.0 };
+        let along = end - start;
+        let length = along.length();
+        let across = normal - normal.dot(own) * own;
+        let across = across - across.dot(along) * along / (length * length);
+        let width = across.length();
+        // (a NaN is no direction)
+        if !(length > 0.0 && width > 0.0) {
+            continue;
+        }
+        let (along, across) = (along / length, across * (side / width));
+        let middle = start + 0.5 * (end - start);
+        let mut depth = f64::INFINITY;
+        for (i, &(s, z)) in lines.iter().enumerate() {
+            let (xs, xz) = ((s - middle).dot(along), (z - middle).dot(along));
+            if i == crossing || (xs <= 0.0) == (xz <= 0.0) {
+                continue;
+            }
+            let (ys, yz) = ((s - middle).dot(across), (z - middle).dot(across));
+            let y = ys + (yz - ys) * xs / (xs - xz);
+            if y > 0.0 {
+                depth = depth.min(y);
+            }
+        }
+        if !depth.is_finite() {
+            continue;
+        }
+        let inside = middle + (0.5 * depth) * across;
+        // the point lies in the face and its foot in `g` (classified against their loops, not
+        // their boxes), or the face is left to the radial sector
+        let foot = inside - offset(&inside) * normal;
+        if !points_in_face(k, source, f, &[inside], contact)?
+            || !points_in_face(k, opposite, g, &[foot], contact)?
+        {
+            continue;
+        }
+        return Ok(Some(inside + (side * WITNESS_STEP * reach) * normal));
+    }
+    Ok(None)
+}
+
 /// A circle about a wall's axis, in the half plane of the axis: its distance from the axis and
-/// its height over the sphere's centre, and a point of it.
+/// its height over the axis's origin, and a point of it.
 #[derive(Clone, Copy)]
 struct Ring {
     radius: f64,
@@ -220,49 +455,185 @@ struct Ring {
     point: Point3,
 }
 
-/// Where face `f` of `source` and a face of `opposite` are the two bands between the circles a
-/// cone and a sphere centred on its axis cross in (the module's proof): the point whose class
-/// `f` takes, a hundred intersection tolerances off its middle, away from the other band;
-/// `None` where they are not proved to be.
+/// A surface of revolution's meridian, its section in a half plane through the axis, with `x`
+/// the distance from the axis and `z` the height over the axis's origin.
+#[derive(Clone, Copy)]
+enum Meridian {
+    /// A cone's or a cylinder's side, or a plane square to the axis: a point of the line and
+    /// its unit direction.
+    Line {
+        point: (f64, f64),
+        along: (f64, f64),
+    },
+    /// A sphere's (centred on the axis) or a torus's: the centre and the radius; `torus` where
+    /// the circle lies off the axis, so that a face between two of its circles may be either
+    /// arc of the tube between them.
+    Circle {
+        centre: (f64, f64),
+        radius: f64,
+        torus: bool,
+    },
+}
+
+impl Meridian {
+    /// The distance of the point `(x, z)` of the half plane from the meridian.
+    fn distance(&self, x: f64, z: f64) -> f64 {
+        match *self {
+            Self::Line { point, along } => {
+                ((x - point.0) * along.1 - (z - point.1) * along.0).abs()
+            }
+            Self::Circle { centre, radius, .. } => {
+                (det::hypot(x - centre.0, z - centre.1) - radius).abs()
+            }
+        }
+    }
+
+    /// How far the meridian's arc over the chord from `a` to `b` lies off the chord's middle,
+    /// along `normal` (the chord's unit normal): zero for a line, the arc's sagitta for a circle,
+    /// on the side away from its centre (the arc under a half turn); `None` where the chord is
+    /// no shorter than the diameter, or the chord's middle lies within half the radius of the
+    /// centre.
+    fn offset(&self, a: (f64, f64), b: (f64, f64), normal: (f64, f64)) -> Option<f64> {
+        let Self::Circle { centre, radius, .. } = *self else {
+            return Some(0.0);
+        };
+        let half = 0.5 * det::hypot(b.0 - a.0, b.1 - a.1);
+        let middle = (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1));
+        let side = (middle.0 - centre.0) * normal.0 + (middle.1 - centre.1) * normal.1;
+        // half² / (ρ + √(ρ² − half²)), the sagitta (a NaN one is none)
+        let sagitta = half * half / (radius + (radius * radius - half * half).sqrt());
+        (sagitta.is_finite() && side.abs() > 0.5 * radius).then(|| sagitta.copysign(side))
+    }
+}
+
+/// Face `f`'s surface as a surface of revolution: the axis's origin and unit direction where
+/// the surface fixes one (a cone, a cylinder or a torus), and its meridian about `about` (an
+/// origin and a unit axis) where it is coaxial with it, read to the intersection tolerance
+/// `reach`; `None` for a surface of another kind or not about that axis. With `about` `None`
+/// the axis is the surface's own.
+///
+/// # Errors
+///
+/// Those of reading the face.
+fn meridian(
+    b: &Brep,
+    f: FaceId,
+    about: Option<(Point3, Vec3)>,
+    reach: f64,
+) -> Result<Option<(Point3, Vec3, Meridian)>> {
+    let Some(kind) = b.face(f)?.surface.as_ref().map(Surface::kind) else {
+        return Ok(None);
+    };
+    let own = match kind {
+        SurfaceKind::Cone(c) => Some(*c.rev().position()),
+        SurfaceKind::Torus(t) => Some(*t.base().position()),
+        _ => None,
+    };
+    let (origin, axis) = match (about, own) {
+        (Some(about), _) => about,
+        (None, Some(own)) => (own.origin(), own.z_axis()),
+        (None, None) => return Ok(None),
+    };
+    // the height of `p` over the axis's origin, where it lies on the axis
+    let on_axis = |p: Point3| {
+        let over = p - origin;
+        let up = over.dot(axis);
+        ((over - up * axis).length() <= reach).then_some(up)
+    };
+    let along_axis = |v: Vec3| axis.cross(v).length() <= PARALLEL;
+    let meridian = match kind {
+        SurfaceKind::Cone(c) => {
+            let position = c.rev().position();
+            let sense = position.z_axis().dot(axis).signum();
+            on_axis(position.origin())
+                .filter(|_| along_axis(position.z_axis()))
+                .map(|up| {
+                    let slope = sense * c.tan_semi_angle();
+                    let length = det::hypot(slope, 1.0);
+                    Meridian::Line {
+                        point: (c.radius(0.0), up),
+                        along: (slope / length, 1.0 / length),
+                    }
+                })
+        }
+        SurfaceKind::Plane(p) => {
+            let normal = p.evaluate_normal();
+            let length = normal.length();
+            (length > 0.0 && along_axis(normal / length)).then(|| Meridian::Line {
+                point: (0.0, (p.position().origin() - origin).dot(axis)),
+                along: (1.0, 0.0),
+            })
+        }
+        SurfaceKind::Sphere(s) => {
+            on_axis(s.base().position().origin()).map(|up| Meridian::Circle {
+                centre: (0.0, up),
+                radius: s.radius(),
+                torus: false,
+            })
+        }
+        SurfaceKind::Torus(t) => {
+            let position = t.base().position();
+            on_axis(position.origin())
+                .filter(|_| along_axis(position.z_axis()))
+                .map(|up| Meridian::Circle {
+                    centre: (t.major_radius(), up),
+                    radius: t.minor_radius(),
+                    torus: true,
+                })
+        }
+        _ => None,
+    };
+    Ok(meridian.map(|m| (origin, axis, m)))
+}
+
+/// Where face `f` of `source` and a face of `opposite` are the two bands between the circles
+/// two coaxial surfaces of revolution cross in (the module's proof): the point whose class `f`
+/// takes, a hundred intersection tolerances off its middle, away from the other band; `None`
+/// where they are not proved to be.
 ///
 /// # Errors
 ///
 /// Those of the queries of the faces, edges, vertices and curves.
 fn band_witness(k: &Kernel, source: &Brep, f: FaceId, opposite: &Brep) -> Result<Option<Point3>> {
     let reach = xsect_tol_3d(k, SmallTopoType::NormalSize);
-    let Some(own) = source.face(f)?.surface.as_ref().map(Surface::kind) else {
-        return Ok(None);
-    };
+    let contact = contact_tol_3d(k);
+    let own_axis = meridian(source, f, None, reach)?;
     for g in bp1::faces(opposite, None)? {
-        let wall = opposite.face(g)?.surface.as_ref().map(Surface::kind);
-        let (cone, sphere, towards) = match (own, wall) {
-            (SurfaceKind::Cone(c), Some(SurfaceKind::Sphere(s))) => (c, s, -1.0),
-            (SurfaceKind::Sphere(s), Some(SurfaceKind::Cone(c))) => (c, s, 1.0),
-            _ => continue,
+        // the axis is the first of the two faces' own (a cone's, a cylinder's or a torus's)
+        let pair = match own_axis {
+            Some((origin, axis, own)) => meridian(opposite, g, Some((origin, axis)), reach)?
+                .map(|(_, _, other)| (origin, axis, own, other)),
+            None => match meridian(opposite, g, None, reach)? {
+                Some((origin, axis, other)) => meridian(source, f, Some((origin, axis)), reach)?
+                    .map(|(_, _, own)| (origin, axis, own, other)),
+                None => None,
+            },
         };
-        let (position, radius) = (cone.rev().position(), sphere.radius());
-        let (axis, centre) = (position.z_axis(), sphere.base().position().origin());
-        let over = centre - position.origin();
-        let up = over.dot(axis);
-        if (over - up * axis).length() > reach {
+        let Some((origin, axis, own, other)) = pair else {
+            continue;
+        };
+        // two lines cross in one circle at most
+        if matches!((own, other), (Meridian::Line { .. }, Meridian::Line { .. })) {
             continue;
         }
-        let Some([low, high]) = rings(k, source, f, centre, axis)? else {
+        let Some([low, high]) = rings(k, source, f, origin, axis)? else {
             continue;
         };
-        let Some(others) = rings(k, opposite, g, centre, axis)? else {
+        let Some(others) = rings(k, opposite, g, origin, axis)? else {
             continue;
         };
-        let half = 0.5 * det::hypot(low.radius - high.radius, low.height - high.height);
-        let middle = (
-            0.5 * (low.radius + high.radius),
-            0.5 * (low.height + high.height),
-        );
-        let length = det::hypot(middle.0, middle.1);
-        // half² / (R + √(R² − half²)), the sagitta
-        let apart = half * half / (radius + (radius * radius - half * half).sqrt());
-        // (a NaN sagitta is none)
-        if apart.is_nan() || apart > 2.0 * reach || length <= 0.5 * radius {
+        let (a, b) = ((low.radius, low.height), (high.radius, high.height));
+        let chord = det::hypot(b.0 - a.0, b.1 - a.1);
+        if chord.is_nan() || chord <= 0.0 {
+            continue;
+        }
+        let normal = (-(b.1 - a.1) / chord, (b.0 - a.0) / chord);
+        let (Some(mine), Some(theirs)) = (own.offset(a, b, normal), other.offset(a, b, normal))
+        else {
+            continue;
+        };
+        let apart = (mine - theirs).abs();
+        if apart.is_nan() || apart <= 0.0 || apart > 2.0 * reach {
             continue;
         }
         // the same circles, each on both surfaces: closer than the bands are apart between
@@ -271,19 +642,47 @@ fn band_witness(k: &Kernel, source: &Brep, f: FaceId, opposite: &Brep) -> Result
             det::hypot(a.radius - b.radius, a.height - b.height) <= 0.5 * apart
         };
         let on_both = |r: &Ring| {
-            (det::hypot(r.radius, r.height) - radius).abs() <= 0.5 * apart
-                && (cone.radius(up + r.height) - r.radius).abs() <= 0.5 * apart
+            own.distance(r.radius, r.height) <= 0.5 * apart
+                && other.distance(r.radius, r.height) <= 0.5 * apart
         };
-        if !(same(&low, &others[0]) && same(&high, &others[1]) && on_both(&low) && on_both(&high)) {
+        let matched = (same(&low, &others[0]) && same(&high, &others[1]))
+            || (same(&low, &others[1]) && same(&high, &others[0]));
+        if !(matched && on_both(&low) && on_both(&high)) {
             continue;
         }
-        let from = if towards > 0.0 { radius } else { length };
-        let to = from + towards * (WITNESS_STEP * reach).min(0.5 * radius);
-        let out = low.point - centre;
+        let out = low.point - origin;
         let out = (out - out.dot(axis) * axis) / low.radius;
-        return Ok(Some(
-            centre + (to * middle.0 / length) * out + (to * middle.1 / length) * axis,
-        ));
+        let middle = (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1));
+        let at = |off: f64| {
+            origin + (middle.0 + off * normal.0) * out + (middle.1 + off * normal.1) * axis
+        };
+        // a torus's face between two of its circles is either arc of the tube: each must be
+        // the one over the chord, through the arc's middle
+        let short = |m: &Meridian, off: f64, b: &Brep, face: FaceId| -> Result<bool> {
+            match m {
+                Meridian::Circle { torus: true, .. } => {
+                    points_in_face(k, b, face, &[at(off)], contact)
+                }
+                _ => Ok(true),
+            }
+        };
+        if !short(&own, mine, source, f)? || !short(&other, theirs, opposite, g)? {
+            continue;
+        }
+        let smallest = [own, other]
+            .iter()
+            .filter_map(|m| match m {
+                Meridian::Circle { radius, .. } => Some(*radius),
+                Meridian::Line { .. } => None,
+            })
+            .fold(f64::INFINITY, f64::min);
+        let step = (WITNESS_STEP * reach).min(0.5 * smallest);
+        let off = mine + step.copysign(mine - theirs);
+        // a band nearer the axis than the step has no witness on its own side of the axis
+        if middle.0 + off * normal.0 <= 0.0 {
+            continue;
+        }
+        return Ok(Some(at(off)));
     }
     Ok(None)
 }

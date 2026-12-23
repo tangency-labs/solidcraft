@@ -117,15 +117,18 @@ fn interleaved_grids_union(n: u32) -> (u64, [usize; 3]) {
 
 /// Joining two woven grids whose bottoms are each one face imprints every crossing of a
 /// strip of one with a strip of the other in both bottoms; each imprint splits a bottom
-/// face and classifies what is still to be imprinted there on its two parts: 61 and 288
-/// points for 4 x 4 and 8 x 8 strips, about four times for four times the crossings.
+/// face and classifies what is still to be imprinted there on its two parts: 61 and 286
+/// points for 4 x 4 and 8 x 8 strips, about four times for four times the crossings. (288
+/// before an edge definition lying along the edge that splits a bottom followed its imprinted
+/// end vertices to the new part, tangency-labs/solidcore#3700: the 8 x 8 join then classifies
+/// two points fewer on its later splits, with the same faces, edges and vertices.)
 /// Upstream's `UpdateFaces` also classified every coincident proto edge of every proto face
 /// on the split face, all of them on the one bottom: 226 and 8265 points, 37 times for four
 /// times the crossings. A woven panel of 144 strips spent most of its joins' time there.
 #[test]
 fn interleaved_grids_on_one_plane_classify_no_coincident_edges_at_face_splits() {
     let counts = [4, 8].map(interleaved_grids_union);
-    assert_eq!(counts.map(|c| c.0), [61, 288]);
+    assert_eq!(counts.map(|c| c.0), [61, 286]);
     assert_eq!(counts.map(|c| c.1), [[66, 219, 146], [226, 819, 546]]);
 }
 

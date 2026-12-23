@@ -12,6 +12,7 @@ use solidcraft_doc::Occurrence;
 
 use super::check::{located, whole};
 use super::component_link::{ComponentRef, component_key, require};
+use super::edit::FailingFeature;
 use super::types::{AngleExpr, Direction3, IdOrName, LengthExpr, Move3, Point3, PointExpr3, StringList, not_blank_pattern, present};
 use crate::cmd::{MirrorAs, mirror_as_form, mirror_symmetry_form};
 use crate::params;
@@ -1170,7 +1171,8 @@ pub struct RenameResult {
 }
 
 /// Delete a component with its subcomponents, placements and features. Refused for the design
-/// itself, and for a tree that supplies a body transfer recorded outside it.
+/// itself, and for a tree that supplies a body transfer recorded outside it. Features outside it
+/// that fail without it stay and are named in `failing`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = component_required)]
 pub struct DeleteParams {
@@ -1188,6 +1190,10 @@ pub struct DeleteResult {
     pub deleted: Vec<u64>,
     /// The features that were inside them, by id.
     pub features: Vec<u64>,
+    /// Features outside them that worked before and fail now (a plane made on the component's
+    /// origin, a sketch on that plane, an extrude of the sketch). Absent when there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failing: Option<Vec<FailingFeature>>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1667,7 +1673,11 @@ fn move_schema(schema: &mut Schema) {
         }
     }
     pairs.push(json!({"not": {"required": ["to", "to_matrix"]}}));
+    for key in ["axis", "angle", "origin", "matrix", "to", "to_matrix", "base_transform", "keep_joints"] {
+        pairs.push(json!({"not": {"required": ["until_contact", key]}}));
+    }
     schema.insert("allOf".into(), Value::Array(pairs));
+    schema.insert("dependentRequired".into(), json!({"until_contact": ["translate"]}));
 }
 
 /// `sketches` as `name_or_id_values` reads it (one name, or a list of names and ids, with its
@@ -2082,7 +2092,8 @@ pub struct MoveKeys {
     /// `true` keeps the joints that hold the occurrence (#24112): its rigid joints are changed in
     /// place (same names, same partners) to hold it where the move puts it, as `joint.edit`'s
     /// `translate_world` would. A move by translation only; a joint that is not a plain rigid one
-    /// toward the fixed parts refuses the move (what the part carries follows it). One undo step.
+    /// toward the fixed parts refuses the move (what the part carries follows it). An offset that
+    /// follows an expression keeps it, with the shift added to it. One undo step.
     /// Default: `false` (the joints put it back, `reverted`).
     #[serde(default)]
     pub keep_joints: Option<bool>,
@@ -2091,6 +2102,41 @@ pub struct MoveKeys {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "BaseTransform")]
     pub base_transform: Option<BaseTransform>,
+    /// Stop at contact (#32341): `translate` gives the direction and the longest travel, and the
+    /// occurrence moves along it only as far as it can before one of its bodies comes within
+    /// `clearance` of another body, found on each moving body's exact swept volume, so nothing is
+    /// passed through. A body it touches, or is within `clearance` of, where it starts stops it
+    /// only where the move brings them closer, so it can slide along that body or away from it; a
+    /// body it overlaps where it starts does not stop it, so a plug partly in its socket can be
+    /// pushed home. Expressions
+    /// in `translate` are not kept. A translation only, captured: not with `axis`, `angle`,
+    /// `origin`, `matrix`, `to`, `to_matrix`, `base_transform`, `keep_joints` or
+    /// `capture: false`. The reply's `until_contact` says how far it moved and what stopped it.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub until_contact: Option<UntilContact>,
+}
+
+/// `until_contact.tolerance`: above 0 and at most 1 mm.
+fn until_contact_tolerance(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type": ["number", "null"], "exclusiveMinimum": 0, "maximum": 1})
+}
+
+/// `occurrence.move`'s `until_contact`: what the occurrence stops at.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UntilContact {
+    /// The bodies or occurrences (ids or names) it may meet. Default: every other solid body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub against: Option<StringList>,
+    /// Stop this far short of touching, in mm. Default: 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0.0, max = 1e6))]
+    pub clearance: Option<f64>,
+    /// How close to the stop the move ends, in mm: it ends on the clear side, at most this far
+    /// from it. Above 0, at most 1. Default: 0.01.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "until_contact_tolerance")]
+    pub tolerance: Option<f64>,
 }
 
 /// `occurrence.move`'s `to`: a placement as a position and a turn about an axis through it.
@@ -2172,9 +2218,38 @@ pub struct MoveResult {
     /// degrees, and how to give degrees instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub angle_note: Option<String>,
+    /// With `until_contact`: how far the occurrence moved and what stopped it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_contact: Option<UntilContactResult>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// What `occurrence.move` with `until_contact` did.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct UntilContactResult {
+    /// How far it moved along `translate`, in mm: 0 when joints put it back (`reverted`).
+    pub travel_mm: f64,
+    /// The length of `translate`: the longest it could have moved, in mm.
+    pub requested_mm: f64,
+    /// The pair it stopped at: a body of the occurrence (`a`) and the body it met (`b`). `null`
+    /// when it met nothing and moved the whole of `translate`.
+    pub stopped_by: Option<BodyPair>,
+    /// Pairs touching, or within `clearance`, where it started: they stopped it only where the
+    /// move brought them closer.
+    pub touching_at_start: Vec<BodyPair>,
+    /// Pairs overlapping where it started: they did not stop it.
+    pub overlapping_at_start: Vec<BodyPair>,
+    /// Pairs whose distance could not be measured (a mesh or open body): they did not stop it.
+    pub unchecked: Vec<BodyPair>,
+}
+
+/// Two bodies, by world name.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BodyPair {
+    pub a: String,
+    pub b: String,
 }
 
 /// Drag a placement by `point - at`, in world coordinates, and capture its position: the grabbed
@@ -2702,6 +2777,37 @@ pub struct BodyCollisionResult {
     pub bodies: Vec<String>,
     /// The shape they now have.
     pub shape: String,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Count bodies in the mass, or leave them out of it (a body there only to be seen).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct BodyMassParams {
+    /// The body, by name. Give this, `bodies` or `component`.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// Several bodies, by name. Give this, `body` or `component`.
+    #[serde(default)]
+    pub bodies: Option<Vec<String>>,
+    /// The component whose own bodies to set, by id or name. Give this, `body` or `bodies`.
+    #[serde(default)]
+    pub component: Option<IdOrName>,
+    /// `false` leaves the bodies out of the mass: they add no mass, centre of mass or inertia to
+    /// physical properties, the bill of materials' weight or a physics export, and are still
+    /// drawn and exported as geometry. `true` counts them again.
+    pub include: bool,
+}
+
+/// What `body.mass` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BodyMassResult {
+    /// The bodies set.
+    pub bodies: Vec<String>,
+    /// Whether they now add their mass.
+    pub include: bool,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

@@ -337,7 +337,9 @@ pub fn copy_nurb_curve(from: &Curve) -> Curve {
 /// Makes knots closer than the scaled zero of the end knots equal and spreads
 /// distinct knots closer than `tol2d` to `1.01 * tol2d` apart, about their midpoint
 /// (the end knots stay put) (`sm_FixupKnotVector`; upstream default
-/// `tol2d = SM_EFF_ZERO_PARAM`).
+/// `tol2d = SM_EFF_ZERO_PARAM`). Where the spread would put a knot at or past the next one
+/// (not upstream: several breaks, or one near an end, closer than the spread is wide), no
+/// knot is spread: the distinct knots keep their own values, so the knots never decrease.
 pub fn fixup_knot_vector(knots: &mut [f64], tol2d: f64) {
     fixup_knot_vector_impl(knots, tol2d, false);
 }
@@ -418,6 +420,26 @@ fn knots_already_fixed(knots: &[f64], tol2d: f64, scaled_zero: f64) -> bool {
     })
 }
 
+/// The first two consecutive knots of `knots` that [`fixup_knot_vector`] at `tol2d` would
+/// change (merge into one knot, or spread apart), or `None` when it leaves every knot bit for
+/// bit as it is (not upstream). The rule is [`knots_already_fixed`]'s, pair by pair, so a caller
+/// that must keep knots exactly (a surface made from a given net) refuses what the fix-up
+/// would move instead of building on other knots. A pair the fix-up leaves because it cannot
+/// spread the vector in order is still reported.
+#[must_use]
+pub fn knots_fixup_would_move(knots: &[f64], tol2d: f64) -> Option<[f64; 2]> {
+    let (Some(&u0), Some(&u1)) = (knots.first(), knots.last()) else {
+        return None;
+    };
+    let zero = scaled_zero2(&u0, &u1);
+    knots.windows(2).find_map(|w| {
+        let &[a, b] = w else {
+            return None;
+        };
+        (!knots_already_fixed(&[a, b], tol2d.abs(), zero)).then_some([a, b])
+    })
+}
+
 /// [`fixup_knot_vector`] on the knots of `c` (and, with `collect_source`, whether its
 /// writes preserved them, as [`fixup_knot_vector_observed`]). Not upstream: knots the
 /// fix-up would leave bit for bit as they are are read in place, so a copy that shares its
@@ -486,6 +508,7 @@ fn fixup_knot_vector_full(knots: &mut [f64], tol2d: f64, collect_source: bool) -
     kts.push(knots.last().copied().unwrap_or(u1));
 
     // Run the algorithm on the distinct knots.
+    let given = kts.clone();
     let num_distinct = kts.len();
     for i in 0..num_distinct.saturating_sub(1) {
         let (Some(&a), Some(&b)) = (kts.get(i), kts.get(i + 1)) else {
@@ -513,6 +536,12 @@ fn fixup_knot_vector_full(knots: &mut [f64], tol2d: f64, collect_source: bool) -
                 }
             }
         }
+    }
+
+    // A spread wider than the room between the breaks moves a knot past its neighbour, or past
+    // the end: such knots stay as they were given.
+    if kts.windows(2).any(|w| w.first() >= w.get(1)) {
+        kts = given;
     }
 
     // Dump back into the knot vector.
@@ -2848,6 +2877,49 @@ pub fn is_clamped(knots: &[f64], p: usize) -> bool {
 mod tests {
     use super::*;
 
+    /// Knots the constructors' fix-up would move are named, the first pair first: knots closer
+    /// than the scaled zero that differ in their bits (merged), distinct knots closer than the
+    /// parameter tolerance (spread); knots it keeps, a repeated knot and knots exactly the
+    /// tolerance apart, are not.
+    #[test]
+    fn knots_the_fix_up_would_move_are_named() {
+        let tol = crate::math::EFF_ZERO_PARAM;
+        assert_eq!(
+            knots_fixup_would_move(&[0.0, 0.0, 0.5, 0.5, 1.0, 1.0], tol),
+            None
+        );
+        assert_eq!(
+            knots_fixup_would_move(&[0.0, 0.0, 0.5, 0.5 + 2e-8, 1.0, 1.0], tol),
+            None
+        );
+        assert_eq!(
+            knots_fixup_would_move(&[0.0, 0.0, 0.5, 0.5 + 1e-9, 1.0, 1.0], tol),
+            Some([0.5, 0.5 + 1e-9])
+        );
+        assert_eq!(
+            knots_fixup_would_move(&[0.0, 0.0, 0.5, 0.5 + 1e-14, 1.0, 1.0], tol),
+            Some([0.5, 0.5 + 1e-14])
+        );
+        assert_eq!(
+            knots_fixup_would_move(&[-0.0, 0.0, 1.0, 1.0], tol),
+            Some([-0.0, 0.0])
+        );
+        assert_eq!(knots_fixup_would_move(&[], tol), None);
+        let bits = |k: &[f64]| k.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for knots in [
+            vec![0.0, 0.0, 0.5, 0.5 + 2e-8, 1.0, 1.0],
+            vec![0.0, 0.0, 0.3, 0.3, 0.3, 1.0, 1.0],
+        ] {
+            let mut fixed = knots.clone();
+            fixup_knot_vector(&mut fixed, tol);
+            assert_eq!(bits(&fixed), bits(&knots), "{knots:?}");
+        }
+        let close = vec![0.0, 0.0, 0.5, 0.5 + 1e-9, 1.0, 1.0];
+        let mut moved = close.clone();
+        fixup_knot_vector(&mut moved, tol);
+        assert_ne!(moved, close, "the fix-up spreads knots 1e-9 apart");
+    }
+
     fn line(p: usize) -> Curve {
         // Degree p Bezier along x from 0 to p.
         let pw = (0..=p)
@@ -3023,6 +3095,29 @@ mod tests {
             kept_count >= 10 && copied_count >= 4,
             "{kept_count} {copied_count}"
         );
+    }
+
+    /// Breaks closer together than the spread is wide: spreading them a pair at a time moves
+    /// a knot past the next one or past the end, so they stay as they are.
+    #[test]
+    fn fixup_never_makes_knots_step_back() {
+        // Degree 2: two double breaks 1.67e-9 apart, the second 1.67e-9 before the end.
+        let (a, b) = (0.999_999_996_664_107_5, 0.999_999_998_332_053_8);
+        let quadratic = vec![0.0, 0.0, 0.0, a, a, b, b, 1.0, 1.0, 1.0];
+        // Degree 3: five triple breaks 2.2e-9 apart at each end.
+        let mut cubic = vec![0.0; 4];
+        for i in 1..=5 {
+            cubic.extend([f64::from(i) * 2.2e-9; 3]);
+        }
+        for i in (1..=5).rev() {
+            cubic.extend([1.0 - f64::from(i) * 2.2e-9; 3]);
+        }
+        cubic.extend([1.0; 4]);
+        for knots in [quadratic, cubic] {
+            let mut fixed = knots.clone();
+            fixup_knot_vector(&mut fixed, 1.2e-8);
+            assert_eq!(fixed, knots);
+        }
     }
 
     #[test]

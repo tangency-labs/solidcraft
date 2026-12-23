@@ -239,6 +239,102 @@ fn a_plate_s_whole_top_rounded_past_its_thickness_is_trimmed_at_its_bottom() {
     }
 }
 
+/// A plate 60 x 40 x 20 with a ball of radius `r` cut out of its top, the ball's centre in the
+/// top face `gap` from the plate's side at `side` degrees about z (a multiple of 90), and the
+/// indices of the pocket's rim's arcs.
+#[allow(clippy::disallowed_methods)] // the test's own set-up, not ops computing geometry
+fn open_ball_pocket(r: f64, gap: f64, side: f64) -> (Body, Vec<usize>) {
+    let (sin, cos) = side.to_radians().sin_cos();
+    let centre = [(30.0 - gap) * cos.round(), (20.0 - gap) * sin.round(), 20.0];
+    let plate = solidcore_ops::make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 20.0]).unwrap();
+    let ball = solidcore_ops::make_sphere(centre, r).unwrap();
+    let b = solidcore_ops::boolean::boolean(plate, ball, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let at: Vec<[f64; 3]> = (0..72)
+        .map(|i| {
+            let (s, c) = f64::from(5 * i + 2).to_radians().sin_cos();
+            [centre[0] + r * c, centre[1] + r * s, 20.0]
+        })
+        .filter(|p| p[0].abs() < 30.0 && p[1].abs() < 20.0)
+        .collect();
+    let mut edges = edges_at(&b.to_smb(false).unwrap(), &at);
+    edges.sort_unstable();
+    edges.dedup();
+    (b, edges)
+}
+
+/// What a chamfer `d` takes off the rim of [`open_ball_pocket`]: at the depth `z` the chamfer's
+/// cone has a circle that runs from `r + d` on the face to `r cos(t)` at `r sin(t)`, the chord
+/// `d` from the rim round the ball (`t = 2 asin(d / 2r)`), and the ball one of radius
+/// `sqrt(r^2 - z^2)`; both are cut off at the side, `gap` from the centre. Simpson's rule over
+/// the depth.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn open_ball_pocket_chamfer(r: f64, gap: f64, d: f64) -> f64 {
+    let inside = |rho: f64| {
+        let past = if rho > gap {
+            rho * rho * (gap / rho).acos() - gap * (rho * rho - gap * gap).sqrt()
+        } else {
+            0.0
+        };
+        std::f64::consts::PI * rho * rho - past
+    };
+    let (sin, cos) = (2.0 * (d / (2.0 * r)).asin()).sin_cos();
+    let n = 20_000;
+    let step = r * sin / f64::from(n);
+    (0..=n)
+        .map(|i| {
+            let weight = match i {
+                0 => 1.0,
+                _ if i == n => 1.0,
+                _ if i % 2 == 1 => 4.0,
+                _ => 2.0,
+            };
+            let z = step * f64::from(i);
+            let cone = r + d + (r * cos - r - d) * z / (r * sin);
+            weight * step / 3.0 * (inside(cone) - inside((r * r - z * z).sqrt()))
+        })
+        .sum()
+}
+
+/// Chamfers the pocket's rim by `d` and holds the result to the closed form, with one face more
+/// for each of the rim's arcs and no other.
+fn chamfer_open_ball_pocket(r: f64, gap: f64, side: f64, d: f64) {
+    let case = format!("ball {r}, {gap} from the side at {side} degrees, chamfer {d}");
+    let (b, edges) = open_ball_pocket(r, gap, side);
+    let (faces, before) = (b.counts().unwrap()[0], b.volume(1e-10).unwrap());
+    let sizes = vec![d; edges.len()];
+    let refused = blend(&b, Blend::Chamfer, &edges, &sizes, &[], Corners::Filled).err();
+    assert!(refused.is_none(), "{case}: {refused:?}");
+    assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+    let (taken, want) = (
+        before - b.volume(1e-10).unwrap(),
+        open_ball_pocket_chamfer(r, gap, d),
+    );
+    assert!(
+        (taken - want).abs() <= 1e-6 * want,
+        "{case}: it took off {taken}, not {want}"
+    );
+    assert_eq!(b.counts().unwrap()[0], faces + edges.len(), "{case}");
+}
+
+/// The rim of a ball's pocket that opens through a plate's side, chamfered so wide that the
+/// chamfer's edge on the ball no longer reaches the side while the ball still does (#32020): the
+/// chamfer takes the whole edge between the ball and the side, and its two ends meet past it.
+/// Each end was closed with a flat cap where its edge on the ball comes nearest the side: a thin
+/// piece of wall between the two caps stayed, or a wall of no thickness where they coincide. On
+/// the sides away from the ball's seam; at every side, as the app builds it:
+/// `kernel-solidcore`'s `a_chamfer_past_a_ball_pocket_s_opening_leaves_no_wall_in_it`.
+#[test]
+fn a_chamfer_past_a_ball_pocket_s_opening_leaves_no_wall_in_it() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    for side in [90.0, 180.0, 270.0] {
+        for d in [3.3, 3.5, 3.8] {
+            chamfer_open_ball_pocket(5.0, 4.0, side, d);
+        }
+    }
+}
+
 /// The same plate's front side alone, rounded 1.3, is refused naming the radius that fits: its
 /// round would overflow the wall and run on past its ends onto the corners' cylindrical walls,
 /// which do not cut it (an open end is cut only by a plane). A radius that fits keeps its rail
@@ -408,4 +504,129 @@ fn the_fuzz_round_near_a_focal_distance_builds_within_its_budget() {
     // a later certificate may make, and some 5,000 times below what the round removes
     let v = body.volume(1e-8).unwrap();
     assert!((v - 5_550.953_986_400).abs() <= 1e-6 * v, "{v}");
+}
+
+/// tangency-labs/solidcraft#37198: a bar 30 long (x from -15 to 15) whose side leans out, turns up
+/// through an arc of radius 4.35 and goes on as an upright wall at y = 20.35; with `stepped`, its
+/// end x = 15 is cut back above z = 32, across the arc, by a step leaning 45 degrees.
+#[allow(clippy::disallowed_methods)] // the test's own set-up, not ops computing geometry
+fn bar_with_a_narrow_round(stepped: bool) -> Body {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    let along_x = |points: &[[f64; 2]]| -> Vec<Curve> {
+        points
+            .windows(2)
+            .map(|w| Curve::Line {
+                start: [-15.0, w[0][0], w[0][1]],
+                end: [-15.0, w[1][0], w[1][1]],
+            })
+            .collect()
+    };
+    let mut profile = along_x(&[[-4.0, 9.0], [-0.85, 9.0], [19.15, 30.0]]);
+    profile.push(Curve::Arc {
+        center: [-15.0, 16.0, 33.0],
+        axis: [1.0, 0.0, 0.0],
+        reference: [0.0, 1.0, 0.0],
+        radius: 4.35,
+        start: -(3.0_f64.atan2(3.15)),
+        end: 0.0,
+    });
+    profile.extend(along_x(&[
+        [20.35, 33.0],
+        [20.35, 56.0],
+        [-4.0, 56.0],
+        [-4.0, 9.0],
+    ]));
+    let bar = extrude(
+        &profile,
+        [1.0, 0.0, 0.0],
+        30.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    if stepped {
+        cut_step(bar)
+    } else {
+        bar
+    }
+}
+
+/// `bar` ([`bar_with_a_narrow_round`]) with its step cut.
+fn cut_step(bar: Body) -> Body {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    let corners = [
+        [10.0, 37.0],
+        [10.0, 57.0],
+        [16.0, 57.0],
+        [16.0, 31.0],
+        [10.0, 37.0],
+    ];
+    let profile: Vec<Curve> = corners
+        .windows(2)
+        .map(|w| Curve::Line {
+            start: [w[0][0], -5.0, w[0][1]],
+            end: [w[1][0], -5.0, w[1][1]],
+        })
+        .collect();
+    let step = extrude(
+        &profile,
+        [0.0, 1.0, 0.0],
+        27.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    solidcore_ops::boolean::boolean(bar, step, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// tangency-labs/solidcraft#37198: the end edges of the leaning side and of the arc over it, rounded
+/// together. The leaning side's round overflows its face and goes first; carried on straight past the
+/// arc's edge into the step, it takes that edge whole. At 1 one pass over both builds, so both are
+/// rounded and neither is `dropped`: the same volume as the bar without its step, its whole end
+/// outline rounded on that side, and the step cut after. At 2.3 and 2.4 the arc's own round does not
+/// fit, so the leaning side's round stands as it is built alone, and the arc's pick is `dropped`.
+#[test]
+fn a_round_that_runs_on_into_an_arc_rounds_it_too_where_that_builds() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let leaning = [15.0, 9.15, 19.5];
+    let on_arc = [15.0, 19.825, 30.928];
+    for r in [2.3, 2.4] {
+        let volumes: Vec<f64> = [&[on_arc, leaning][..], &[leaning][..]]
+            .into_iter()
+            .map(|picks| {
+                let b = bar_with_a_narrow_round(true);
+                let edges = edges_at(&b.to_smb(false).unwrap(), picks);
+                let made = blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+                let taken: Vec<bool> = picks.iter().map(|&p| p == on_arc).collect();
+                assert_eq!(made.dropped, taken, "r {r}");
+                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+                b.volume(1e-8).unwrap()
+            })
+            .collect();
+        let (v, alone) = (volumes[0], volumes[1]);
+        assert!(
+            (v - alone).abs() <= 1e-10 * alone,
+            "r {r}: {v}, alone {alone}"
+        );
+    }
+    let b = bar_with_a_narrow_round(true);
+    let edges = edges_at(&b.to_smb(false).unwrap(), &[on_arc, leaning]);
+    let made = blend(&b, Blend::Round, &edges, &[1.0], &[], Corners::Filled).unwrap();
+    assert_eq!(made.dropped, vec![false, false]);
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let whole = bar_with_a_narrow_round(false);
+    let outline = edges_at(
+        &whole.to_smb(false).unwrap(),
+        &[on_arc, leaning, [15.0, 20.35, 45.0]],
+    );
+    blend(&whole, Blend::Round, &outline, &[1.0], &[], Corners::Filled).unwrap();
+    let (v, want) = (
+        b.volume(1e-8).unwrap(),
+        cut_step(whole).volume(1e-8).unwrap(),
+    );
+    assert!((v - want).abs() <= 1e-8 * want, "{v}, want {want}");
 }
