@@ -221,3 +221,47 @@ fn a_container_over_the_expanded_limit_reports_the_whole_total() {
     let limits = Limits { max_expanded: || 8, ..LIMITS };
     assert_eq!(Reader::new(Cursor::new(bytes), limits).err(), Some(FormatError::TooLarge { size: 11, limit: 8 }));
 }
+
+/// A part the caller deflated is the entry the writer makes itself: name, method, sizes, CRC-32,
+/// date and attributes, read back as the same bytes and refused past the same limits.
+#[test]
+fn a_part_deflated_by_the_caller_is_a_plain_entry() {
+    let bytes = [b"solid craft ".repeat(40), vec![7; 300]].concat();
+    let mut plain = Writer::new(LIMITS);
+    plain.part("cache/é.bin", &bytes, true).unwrap();
+    let plain = plain.finish().unwrap();
+    // The writer's own stream, cut in two.
+    let mut archive = zip::ZipArchive::new(Cursor::new(&plain)).unwrap();
+    let mut stream = Vec::new();
+    archive.by_index_raw(0).unwrap().read_to_end(&mut stream).unwrap();
+    let (head, tail) = stream.split_at(stream.len() / 2);
+    let pieces = [head.to_vec(), tail.to_vec()];
+
+    let mut writer = Writer::new(LIMITS);
+    writer.track_parts(|_| true);
+    writer.deflated_part("cache/é.bin", &bytes, &pieces).unwrap();
+    writer.deflated_part("cache/é.bin", &bytes, &pieces).unwrap();
+    assert_eq!(writer.deflated_part("large.json", &[0; 1025], &pieces), Err(FormatError::Invalid("part too large".into())));
+    assert_eq!(writer.take_parts().unwrap(), [PartDigest { name: "cache/é.bin".into(), len: bytes.len() as u64, digest: sha256(&bytes) }]);
+    writer.part("after.json", b"{}", true).unwrap();
+    let written = writer.finish().unwrap();
+    let mut reader = Reader::new(Cursor::new(&written), LIMITS).unwrap();
+    assert_eq!(reader.part_names().len(), 2, "the same name is written once");
+    assert_eq!(reader.limited_part("cache/é.bin", 1024).unwrap(), bytes);
+    assert_eq!(reader.limited_part("after.json", 1024).unwrap(), b"{}");
+
+    let facts = |bytes: &[u8]| {
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let entry = archive.by_index_raw(0).unwrap();
+        (
+            entry.name().unwrap().into_owned(),
+            entry.compression(),
+            entry.size(),
+            entry.compressed_size(),
+            entry.crc32(),
+            entry.last_modified(),
+            entry.unix_mode(),
+        )
+    };
+    assert_eq!(facts(&written), facts(&plain));
+}
