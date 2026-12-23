@@ -443,6 +443,10 @@ pub(super) fn box_select(
     canvas: Rect,
     free: bool,
 ) {
+    crate::viewport::note_drag_view(app, ui, response);
+    if crate::viewport::drags_elsewhere(app, ui) {
+        return;
+    }
     if !free || app.drawing_workspace.page.view_tools.drag.is_some() || app.drawing_workspace.page.view_tools.region.is_some() {
         app.viewport.boxsel = None;
         return;

@@ -118,12 +118,7 @@ fn follow(app: &mut SolveApp, ui: &mut egui::Ui, canvas: &Canvas<'_>, input: &Ca
     }
     end_lost_sketch_drag(app, ui);
     let box_free = primary_nav.is_none() && mode.is_none() && (hold_box || (app.tool.is_none() && !held)) && !sketch_dragging(app);
-    if box_free {
-        tools.box_drag(app, hold_box);
-    } else {
-        app.viewport.boxsel = None;
-        app.viewport.boxsel_origin = None;
-    }
+    tools.box_drag(app, box_free, hold_box);
     over
 }
 

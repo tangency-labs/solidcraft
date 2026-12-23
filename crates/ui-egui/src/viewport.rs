@@ -570,6 +570,8 @@ pub struct ViewportState {
     pub boxsel: Option<BoxSel>,
     /// Where that box's drag was pressed: egui forgets it in the release frame (#26394).
     pub(crate) boxsel_origin: Option<Pos2>,
+    /// The window and the tile the last drag on a canvas began in ([`drags_elsewhere`]).
+    drag_view: Option<(egui::ViewportId, Option<u64>)>,
     /// Timeline item or browser feature row under the cursor: its bodies or resulting faces
     /// are highlighted.
     pub hover_feature: Option<u64>,
@@ -681,6 +683,8 @@ pub struct ViewportState {
     /// A sketch point or curve being dragged (its id, the undo depth when the drag began: the
     /// whole drag is one undo step, and for a curve where it was last under the cursor).
     pub point_drag: Option<(String, usize, Option<Vec2>, Vec2, bool)>,
+    /// That drag shows a working copy of a sheet's sketch, which the design doesn't hold yet.
+    sheet_drag_live: bool,
     /// Checkpoint and source for a cancellable whole-text drag.
     pub(crate) text_drag: Option<(u64, String)>,
     /// A part that joints place, being dragged.
@@ -9742,19 +9746,47 @@ fn dialog_missed(app: &mut SolveApp, proj: &Proj, p: Pos2, hits: &[Hit]) {
 /// dialog took over) ends here, so the model does not stay behind its sketch until the next command.
 /// Not while CAD input is held back (an issue report's capture): a release then belongs to the
 /// report, and the drag continues afterwards.
+/// Another view's drag is that view's to end.
 pub(crate) fn end_lost_sketch_drag(app: &mut SolveApp, ui: &egui::Ui) {
-    if crate::ui_kit::input_blocked() || ui.input(|i| i.pointer.primary_down()) {
+    if crate::ui_kit::input_blocked() || ui.input(|i| i.pointer.primary_down()) || drags_elsewhere(app, ui) {
         return;
     }
     if app.viewport.point_drag.is_some() {
         app.viewport.point_drag = None;
         crate::drag_snap::reset_drag();
-        let _ = app.session.execute("sketch.drag_end", &json!({}));
+        save_sketch_drag(app, &json!({}));
         crate::sketch_text_move::end_drag(app);
     }
     if crate::sketch_text_handles::dragging(app) {
         crate::sketch_text_handles::drag_end(app);
     }
+}
+
+/// Saves what a drag of the open sketch's geometry left. One that can't be saved says why, and the
+/// sketch stays as it was before the drag; a sketch closed under the drag has nothing to save.
+fn save_sketch_drag(app: &mut SolveApp, params: &serde_json::Value) {
+    let open = crate::sketch_view::in_hand(app).is_some();
+    if let Err(error) = app.session.execute("sketch.drag_end", params)
+        && open
+    {
+        app.set_status(error.to_string(), true);
+    }
+}
+
+/// Keeps which view a drag of the primary button begins in, for [`drags_elsewhere`].
+pub(crate) fn note_drag_view(app: &mut SolveApp, ui: &egui::Ui, response: &egui::Response) {
+    if response.drag_started_by(egui::PointerButton::Primary) {
+        app.viewport.drag_view = Some((ui.ctx().viewport_id(), app.viewport.tile));
+    }
+}
+
+/// Whether the drag under way, or let go of in this frame, began in another view of this window. Only
+/// that view follows and ends it: with several views shown, this one may be drawn first. A frame
+/// after the release any view ends a drag still held, as its own view is no longer drawn.
+pub(crate) fn drags_elsewhere(app: &SolveApp, ui: &egui::Ui) -> bool {
+    let (window, tile) = (ui.ctx().viewport_id(), app.viewport.tile);
+    app.viewport.drag_view.is_some_and(|(began, of)| began == window && of != tile)
+        && ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released())
 }
 
 /// What a click on the open sketch's annotations picks: a dimension or a constraint, or the group whose
@@ -14434,7 +14466,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     // Box selection also follows a pen or finger moved on after a hold, including in a tool.
     // Placing the anchor never adds or removes entity picks.
-    if app.viewport.pen_sketch_stroke.is_none()
+    let box_free = app.viewport.pen_sketch_stroke.is_none()
         && (hold_box || app.tool.is_none() && !ink_drag && !held)
         && !app.dialog.as_ref().is_some_and(crate::sketch_move_ui::placing_anchor)
         && primary_nav.is_none()
@@ -14452,13 +14484,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !crate::sketch3d::dragging()
         && !crate::sketch_text_handles::dragging(app)
         && !crate::plane_resize::dragging()
-        && !crate::feature_dims::dragging()
-    {
-        tools.box_drag(app, hold_box);
-    } else {
-        app.viewport.boxsel = None;
-        app.viewport.boxsel_origin = None;
-    }
+        && !crate::feature_dims::dragging();
+    tools.box_drag(app, box_free, hold_box);
     crate::select_other::show_area_chips(app, ui.ctx());
     crate::preview::paint_sketches(app, &painter, &proj);
     crate::ref_images::show(app, ui, &painter, &proj);

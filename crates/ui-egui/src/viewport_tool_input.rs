@@ -84,6 +84,7 @@ impl ToolInput<'_> {
     /// dragged out, a Trim path. True when a tangent arc ended here.
     pub(super) fn drags(&self, app: &mut SolveApp) -> bool {
         let ToolInput { ui, resp, proj, rect, mods, primary_down, pen_line, .. } = *self;
+        super::note_drag_view(app, ui, resp);
         // A tool's click that moved on the way (#2448) clicks where the button is let go.
         if app.viewport.tool_click && resp.drag_stopped() {
             app.viewport.tool_click = false;
@@ -287,16 +288,27 @@ impl ToolInput<'_> {
         }
     }
 
-    /// Follow a selection box or lasso, and pick what it holds when it is let go. `hold_box`: it began
-    /// under a pen or finger held still.
-    pub(super) fn box_drag(&self, app: &mut SolveApp, hold_box: bool) {
+    /// Follow a selection box or lasso, and pick what it holds when it is let go; drop it once it is
+    /// not `free`, as something else has the pointer. `hold_box`: it began under a pen or finger held
+    /// still. A box of another view is left to that view.
+    pub(super) fn box_drag(&self, app: &mut SolveApp, free: bool, hold_box: bool) {
         let ToolInput { ui, resp, proj, rect, mods, drag_at, inside, over_panel, primary_down, .. } = *self;
+        if super::drags_elsewhere(app, ui) {
+            return;
+        }
+        if !free {
+            app.viewport.boxsel = None;
+            app.viewport.boxsel_origin = None;
+            return;
+        }
         // The release frame (#26394) moves a running box to where the button went up, from the
         // press kept beside it; it never starts one, so a box dropped earlier stays dropped.
         let releasing_box = resp.drag_stopped_by(egui::PointerButton::Primary) && app.viewport.boxsel.is_some();
         let origin = ui.input(|i| i.pointer.press_origin()).or(app.viewport.boxsel_origin.filter(|_| releasing_box));
         app.viewport.boxsel_origin = origin;
-        if (resp.dragged_by(egui::PointerButton::Primary) || releasing_box)
+        // The context knows of a drag let go of earlier in this frame; the response doesn't.
+        let dragged = resp.dragged_by(egui::PointerButton::Primary) && ui.ctx().is_being_dragged(resp.id);
+        if (dragged || releasing_box)
             && let (Some(a), Some(b)) = (origin, drag_at)
             && rect.contains(a)
             && !crate::shell::covered(app, a)

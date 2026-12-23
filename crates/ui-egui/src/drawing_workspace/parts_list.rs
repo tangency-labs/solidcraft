@@ -98,12 +98,13 @@ impl Draft {
     }
 }
 
-/// A typed length in millimetres ("9" or "9 mm"): a finite number only. The revision tag's card
-/// reads its size with it too.
+/// A typed length on paper, in millimetres: one number, with a decimal point or comma, and any unit
+/// of length ("9", "0,25", "9 mm", "0.01 in"). The revision tag's card reads its size with it too, and
+/// the Hatch card its line width.
 pub(super) fn millimetres(text: &str) -> Result<f64, String> {
-    let text = text.trim();
-    let number = text.strip_suffix("mm").unwrap_or(text).trim();
-    number.parse::<f64>().ok().filter(|value| value.is_finite()).ok_or_else(|| tr!("ui.drawing_parts_list.number").to_owned())
+    use solidcraft_engine::doc::{Document, expr};
+    let value = expr::is_literal(text).then(|| Document::eval_in(&Default::default(), text, expr::Kind::Length).ok()).flatten();
+    value.filter(|value| value.is_finite()).ok_or_else(|| tr!("ui.drawing_parts_list.number").to_owned())
 }
 
 /// The Parts List tool's own card ([`drawing_parts_list_tool_panel`]). While placing, it says how
@@ -243,5 +244,23 @@ fn paint_mark(painter: &egui::Painter, at: egui::Pos2, corner: Corner, snapped: 
     painter.line_segment([at, at + egui::vec2(0.0, down * t.space_16)], stroke);
     if snapped {
         painter.circle_filled(at, t.space_4, t.accent);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One number of millimetres, however it is written, or of another unit of length. Nothing else.
+    #[test]
+    fn a_typed_length_takes_a_decimal_comma_and_any_unit_of_length() {
+        for (typed, mm) in [("9", 9.0), ("9 mm", 9.0), ("9mm", 9.0), (" 0,25 ", 0.25), (",5", 0.5), ("0.01 in", 0.254), ("1 cm", 10.0), ("-2", -2.0)]
+        {
+            let read = millimetres(typed).unwrap_or(f64::NAN);
+            assert!((read - mm).abs() < 1e-12, "{typed}: {read}");
+        }
+        for typed in ["", "abc", "NaN", "inf", "1e400", "1,2,3", "9 deg", "2 * 3", "Width", "w = 3"] {
+            assert_eq!(millimetres(typed), Err(tr!("ui.drawing_parts_list.number").to_owned()), "{typed}");
+        }
     }
 }

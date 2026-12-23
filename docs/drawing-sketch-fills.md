@@ -117,10 +117,10 @@ hatch's.
 {"kind": "builtin_hatch", "pattern": "lines_45", "pen_width_mm": 0.25}
 ```
 
-The current bounded generator admits line polygons with disjoint interior polygon
-holes, and canonical full-turn or two-semicircle disks with at most one concentric circular
-hole. Other curved hatch boundaries refuse explicitly. They remain usable for
-solid paint when their exact source profile is admitted.
+A closed shape of any curves takes a hatch: lines, circles, arcs, ellipses and splines,
+with any holes, on a view at any turn. Its curves are followed by straight sides within
+0.05 mm of paper, as a section's cut faces are, so a line of the hatch ends that near the
+curve. Solid paint keeps the curves themselves.
 
 Positive dash values draw, negative values leave gaps, and zero values place dots.
 Phase follows the authored origin and signed member deltas across clipping and

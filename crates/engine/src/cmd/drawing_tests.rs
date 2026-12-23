@@ -2480,6 +2480,65 @@ fn a_rectangle_with_a_round_hole_takes_a_hatch() {
     assert!(group.items.len() > 40, "the plate is hatched: {} lines", group.items.len());
 }
 
+/// A closed shape of any curves takes a hatch, on a sheet and on a view turned by any angle. The lines
+/// are 1 mm apart, so their whole length is the shape's area in mm2, and the solid fill gives that area.
+#[test]
+fn a_closed_shape_of_any_curves_takes_a_hatch() {
+    use solidcraft_geom::paper::Item;
+    let circle = |x: f64, y: f64, radius: f64| ("sketch.circle.center", json!({"center":[x, y],"radius":radius}));
+    let arc = |through: [f64; 2]| ("sketch.arc.three_point", json!({"start":[20, 47],"through":through,"end":[60, 47]}));
+    let shapes = [
+        ("a disk", vec![circle(43.0, 31.0, 12.0)], 0),
+        ("a disk with a hole off its centre", vec![circle(43.0, 31.0, 12.0), circle(47.0, 33.0, 4.0)], 1),
+        ("a disk with two holes", vec![circle(43.0, 31.0, 12.0), circle(37.0, 31.0, 3.0), circle(49.0, 31.0, 3.0)], 2),
+        ("an ellipse", vec![("sketch.ellipse", json!({"center":[43, 31],"major":[63, 31],"minor_radius":9}))], 0),
+        ("a closed spline", vec![("sketch.spline.fit_point", json!({"points":[[20, 31],[40, 47],[63, 35],[45, 13]],"closed":true}))], 0),
+        ("a lens", vec![arc([40.0, 57.0]), arc([40.0, 37.0])], 0),
+        ("a crescent", vec![arc([40.0, 67.0]), arc([40.0, 57.0])], 0),
+    ];
+    for (name, curves, holes) in shapes {
+        for turn in [None, Some(0.0), Some(17.5), Some(90.0)] {
+            let (mut s, _, _, made) = sheet_editor();
+            let sketch = match turn {
+                None => made["sketch"].clone(),
+                Some(turn) => {
+                    run(&mut s, "sketch.finish", json!({}));
+                    let view =
+                        run(&mut s, "drawing.view.base", json!({"sheet":made["sheet"],"scale":"1:1","position_mm":[150, 150]}))["view"].clone();
+                    run(&mut s, "drawing.view.edit", json!({"view":view,"set":{"rotation":turn}}));
+                    run(&mut s, "drawing.sketch.create", json!({"owner":view}))["sketch"].clone()
+                }
+            };
+            for (command, params) in &curves {
+                run(&mut s, command, params.clone());
+            }
+            run(&mut s, "sketch.finish", json!({}));
+            let inspected = run(&mut s, "drawing.fill.profiles", json!({"sketch":sketch}));
+            let boundaries = inspected["fill_profiles"]["boundaries"].as_array().unwrap();
+            let boundary = boundaries.iter().find(|boundary| boundary["holes"].as_array().unwrap().len() == holes);
+            let boundary = boundary.unwrap_or_else(|| panic!("{name}: {inspected}")).clone();
+            let mut painted = |paint: Value| {
+                let made = run(&mut s, "drawing.sketch.fill", json!({"sketch":sketch,"boundary":boundary,"paint":paint}));
+                let fill = ids::decode(made["fills"][0]["fill"].as_str().unwrap()).unwrap();
+                let owner = open_one(&s);
+                let built = crate::drawing_scene::build(&s, &owner, owner.sheets[0].id).unwrap();
+                built.scene.groups.iter().find(|group| group.object == fill).unwrap().items.clone()
+            };
+            let solid = painted(json!({"kind":"solid"}));
+            let [Item::Fill { region }] = solid.as_slice() else { panic!("{name}: not one solid fill") };
+            let area = region.area();
+            let length: f64 = painted(json!({"kind":"builtin_hatch","pattern":"lines_45","pen_width_mm":0.25}))
+                .iter()
+                .map(|item| match item {
+                    Item::Stroke { path, .. } => path[0].start().dist(path[0].end()),
+                    other => panic!("{name}: a line hatch draws only lines: {other:?}"),
+                })
+                .sum();
+            assert!(area > 50.0 && (length - area).abs() < area * 0.03, "{name}, turned {turn:?}: {length} mm of lines in {area} mm2");
+        }
+    }
+}
+
 #[test]
 fn sheet_pattern_snapshots_preserve_duplicates_phase_units_and_references() {
     let (mut s, _, _, made, boundary) = sheet_fill_fixture(false);
@@ -4996,6 +5055,40 @@ fn a_sheet_dimension_takes_another_value_and_leaves_the_rest_alone() {
     run(&mut s, "edit.undo", json!({}));
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(stored(&s), before);
+}
+
+/// A negative length typed for a sheet's dimension, new or placed already, puts the point on the other
+/// side at that length, as in a model's sketch. A length with no other side refuses it.
+#[test]
+fn a_negative_sheet_dimension_goes_to_the_other_side() {
+    let (mut s, drawing, sketch, _) = sheet_editor();
+    s.doc_mut().set_param("Inset", "1", Some("in"), None).unwrap();
+    run(&mut s, "sketch.point", json!({"point":[50, 40],"id":"fixed"}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities":["fixed"],"fixed":true}));
+    run(&mut s, "sketch.point", json!({"point":[70, 40],"id":"moved"}));
+    let stored = |s: &Session| s.doc.drawing(drawing).unwrap().sheet_sketch(sketch).unwrap().sketch.clone();
+    let across = |s: &Session| {
+        let sk = stored(s);
+        let x = |id: &str| sk.points[sk.resolve_point(id).unwrap()].pos.x;
+        x("moved") - x("fixed")
+    };
+    run(&mut s, "sketch.dimension", json!({"entities":["fixed", "moved"],"type":"horizontal","value":"-25"}));
+    let dimension = stored(&s).constraints.iter().find(|c| c.kind.is_dimension()).unwrap().clone();
+    assert!((across(&s) + 25.0).abs() < 1e-6 && dimension.param.as_deref() == Some("25 mm"), "{} {dimension:?}", across(&s));
+    for (typed, kept, at) in [("30", "30", -30.0), ("-12.5", "12.5 mm", 12.5), ("-Inset", "-(-Inset)", -25.4), ("Inset", "Inset", -25.4)] {
+        let steps = s.undo.len();
+        let reply = run(&mut s, "sketch.dimension_value", json!({"dimension":dimension.id,"value":typed}));
+        assert_eq!((&reply["expression"], &reply["sketch"]["solved"]), (&json!(kept), &json!(true)), "{typed}");
+        assert!((across(&s) - at).abs() < 1e-6, "{typed}: {}", across(&s));
+        assert_eq!(s.undo.len(), steps + 1, "{typed}");
+    }
+    run(&mut s, "sketch.circle.center", json!({"center":[120, 40],"radius":10}));
+    let circle = stored(&s).curves.last().unwrap().id.clone();
+    run(&mut s, "sketch.dimension", json!({"entities":[circle],"value":20}));
+    let size = stored(&s).constraints.last().unwrap().id.clone();
+    let before = s.doc.clone();
+    refused(&mut s, "sketch.dimension_value", json!({"dimension":size,"value":"-20"}));
+    assert!(Arc::ptr_eq(&s.doc, &before));
 }
 
 /// A value it can't take, a dimension that has none and a model's sketch change nothing.

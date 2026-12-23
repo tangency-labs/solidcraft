@@ -6047,6 +6047,7 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
             {
                 k = alternate;
             }
+            let (wanted, authored) = on_its_side(sk, &k, wanted, authored);
             k.set_value(wanted);
             let name = k.name();
             let id = sk.add_constraint(k, Some(authored.clone()))?;
@@ -6466,6 +6467,21 @@ fn paper_value(doc: &solidcraft_doc::Document, cmd: &str, authored: &str, kind: 
     doc.eval(authored, kind).map_err(|e| bad(cmd, format!("value: {e}")))
 }
 
+/// The size a sheet's dimension `k` holds for the `value` typed as `authored`, with its expression. A
+/// negative length puts what it measures on the other side of its reference, at the length typed, as
+/// `sketch.dimension` and `parameters.change` do in a model's sketch. Any other value is kept as typed.
+fn on_its_side(sk: &mut Sketch, k: &ConstraintKind, value: f64, authored: String) -> (f64, String) {
+    if k.is_angle() || value >= 0.0 || !sk.flip_for_negative_dimension(k, -value) {
+        return (value, authored);
+    }
+    let positive = if solidcraft_doc::expr::references(&authored).is_empty() {
+        format!("{} mm", round6(-value))
+    } else {
+        format!("-({})", solidcraft_doc::expr::without_formula_marker(&authored))
+    };
+    (-value, positive)
+}
+
 fn dimension_value(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.dimension_value";
     in_sheet_sketch(s).map_err(|why| bad(cmd, format!("{why}; a model sketch's dimension changes with parameters.change")))?;
@@ -6473,22 +6489,23 @@ fn dimension_value(s: &mut Session, p: &Value) -> Result<Value> {
     let value = crate::params::req_expr(cmd, p, "value")?;
     let authored = value.as_str();
     no_paper_definition(cmd, authored)?;
-    let ((), info) = edit_solve(s, p, cmd, false, |sk, doc| {
+    let (expression, info) = edit_solve(s, p, cmd, false, |sk, doc| {
         super::sketch_group::refuse_held(sk, &id, cmd)?;
-        let dimension = sk
-            .constraints
-            .iter_mut()
-            .find(|c| c.kind.is_dimension() && c.id == id)
-            .ok_or_else(|| bad(cmd, format!("no dimension `{id}` in this sketch")))?;
+        let none = || bad(cmd, format!("no dimension `{id}` in this sketch"));
+        let at = sk.constraints.iter().position(|c| c.kind.is_dimension() && c.id == id).ok_or_else(none)?;
+        let dimension = sk.constraints.get(at).ok_or_else(none)?;
         if dimension.driven {
             return Err(bad(cmd, format!("`{id}` is a reference dimension: it measures, and takes no value")));
         }
-        let kind = if dimension.kind.is_angle() { Kind::Angle } else { Kind::Length };
-        dimension.kind.set_value(paper_value(doc, cmd, authored, kind)?);
-        dimension.param = Some(authored.to_string());
-        Ok(())
+        let sized = dimension.kind.clone();
+        let kind = if sized.is_angle() { Kind::Angle } else { Kind::Length };
+        let (value, expression) = on_its_side(sk, &sized, paper_value(doc, cmd, authored, kind)?, authored.to_string());
+        let dimension = sk.constraints.get_mut(at).ok_or_else(none)?;
+        dimension.kind.set_value(value);
+        dimension.param = Some(expression.clone());
+        Ok(expression)
     })?;
-    reply(cmd, DimensionValueResult { dimension: id, expression: authored.to_string(), sketch: info, param_warnings: Vec::new() })
+    reply(cmd, DimensionValueResult { dimension: id, expression, sketch: info, param_warnings: Vec::new() })
 }
 
 fn dimension_text(s: &mut Session, p: &Value) -> Result<Value> {

@@ -865,6 +865,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let page = &mut app.drawing_workspace.page;
     page.sketch_cam = sketch_cam;
     let sketch_input = input.filter(|_| owns_tools);
+    let has_pointer = owns_tools;
     let owns_tools = owns_tools && !sketching;
     let ppp = f64::from(ui.ctx().pixels_per_point().max(0.1));
     // One flattening per zoom octave: finer than a fifth of a pixel at its most zoomed out.
@@ -1156,7 +1157,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         });
     } else {
         // The sketch was closed, or its view went, under a drag: the button's release ends the drag.
-        if owns_tools {
+        if has_pointer {
             crate::viewport::end_lost_sketch_drag(app, ui);
         }
         if sketching && !working {

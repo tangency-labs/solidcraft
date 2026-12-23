@@ -23,6 +23,15 @@ pub(super) fn drag(
     hover: Option<Pos2>,
     mods: egui::Modifiers,
 ) {
+    // Undo, or any other change, took away the working copy the drag shows on a sheet: the drag is
+    // over, and the pointer moves nothing more until it is pressed again.
+    if app.viewport.point_drag.is_some() && app.viewport.sheet_drag_live && app.session.sheet_sketch_drag().is_none() {
+        app.viewport.point_drag = None;
+        crate::drag_snap::reset_drag();
+        crate::sketch_text_move::end_drag(app);
+        ui.ctx().stop_dragging();
+        return;
+    }
     let on_plane = |app: &SolveApp, p: Pos2| active_sketch_point(app, proj, p);
     // What a drag starts on: a drawn 3D point, then a dimension's text, then sketch geometry
     // (before the dimension's lines, which end on the geometry they measure), as for clicks.
@@ -110,6 +119,7 @@ pub(super) fn drag(
         }
         if let Some((id, _, _, _, _)) = &app.viewport.point_drag {
             app.viewport.hover = None;
+            app.viewport.sheet_drag_live = false;
             crate::drag_snap::reset_drag();
             let link = in_hand(app).and_then(|hand| hand.record(&app.session)).and_then(|sk| {
                 let link = sk
@@ -174,6 +184,7 @@ pub(super) fn drag(
             match app.session.execute("sketch.drag", &params) {
                 Ok(r) => {
                     app.session.undo.truncate(depth + 1);
+                    app.viewport.sheet_drag_live = app.session.sheet_sketch_drag().is_some();
                     // Budget-limited progress continues even when the mouse stops. A stalled
                     // search asks for no more frames; release gets one bounded final attempt.
                     if r.get("retry").and_then(serde_json::Value::as_bool) == Some(true) && !resp.drag_stopped() {
@@ -216,7 +227,7 @@ pub(super) fn drag(
         if let Some((_, depth, _, _, _)) = app.viewport.point_drag.clone() {
             // Letting go on a point, midpoint or curve adds the matching constraint, then the
             // whole model follows the drag, all in the drag's undo step.
-            let _ = app.session.execute("sketch.drag_end", &json!({ "constraint": crate::drag_snap::release() }));
+            super::save_sketch_drag(app, &json!({ "constraint": crate::drag_snap::release() }));
             app.session.undo.truncate(depth + 1);
         }
         crate::drag_snap::reset_drag();

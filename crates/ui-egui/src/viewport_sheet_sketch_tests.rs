@@ -164,6 +164,78 @@ fn a_sketch_closed_under_a_drag_lets_go_of_it() {
     }
 }
 
+/// Undo under the held button takes the drag back and ends it: moving on moves nothing, draws no
+/// selection box, and letting go saves nothing. A second Undo takes the step before, and Redo brings it
+/// back, with nothing of the drag in either.
+#[test]
+fn undo_under_a_held_drag_on_a_sheet_ends_it() {
+    let undo = json!({"key": "Z", "cmd": true});
+    for (keys, there, undone) in [(vec![undo.clone()], true, 0), (vec![undo.clone(), undo.clone()], false, 1)] {
+        let mut h = sketching(Place::Sheet);
+        h.app.run("sketch.line", json!({"points": [[10, 10], [30, 25]]})).unwrap();
+        h.frames(3);
+        let steps = h.app.session.undo.len();
+        press_and_move(&mut h, [30.0, 25.0], [40.0, 12.0]);
+        assert!(crate::viewport::sketch_dragging(&h.app), "the point is held");
+        for key in &keys {
+            h.step(key).unwrap();
+            h.frames(1);
+        }
+        let is = |h: &Harness, when: &str| {
+            assert!(!crate::viewport::sketch_dragging(&h.app) && h.app.viewport.boxsel.is_none(), "{when}: the drag is over");
+            assert!(h.app.session.sheet_sketch_drag().is_none(), "{when}");
+            let drawn = lines(h);
+            assert_eq!(drawn.len(), usize::from(there), "{when}: {drawn:?}");
+            assert!(drawn.iter().all(|line| close(line[1], [30.0, 25.0], 1e-9)), "{when}: {drawn:?}");
+            assert_eq!(h.app.session.undo.len(), steps - undone, "{when}");
+        };
+        is(&h, "undone");
+        let corner = h.at(&at([10.0, 10.0])).map(|[x, y]| pos2(x as f32, y as f32)).unwrap();
+        for step in 1..=5 {
+            h.frame_with(vec![egui::Event::PointerMoved(corner + egui::vec2(20.0, 8.0) * step as f32)]);
+        }
+        is(&h, "moved on");
+        release(&mut h, corner + egui::vec2(100.0, 40.0));
+        is(&h, "let go");
+        if undone == 1 {
+            h.app.run("edit.redo", json!({})).unwrap();
+            assert!(close(lines(&h)[0][1], [30.0, 25.0], 1e-9), "Redo brings the line back as drawn: {:?}", lines(&h));
+        }
+    }
+}
+
+/// With a Model view beside the sheet, whichever of the two is drawn first, a drag on the sheet's
+/// sketch ends where it is let go, on the snap found there, and a selection box picks what it holds.
+#[test]
+fn a_model_view_beside_a_sheet_ends_neither_its_drag_nor_its_box() {
+    use solidcraft_views::{Edge, ViewKind};
+    for edge in [Edge::Left, Edge::Right] {
+        let mut h = sketching(Place::Sheet);
+        let model = h.app.docs.views.views().iter().find(|view| view.kind == ViewKind::Model).unwrap().id;
+        assert_eq!(crate::documents::view_beside(&mut h.app, Some(model), edge), Some(model));
+        h.frames_after_preview(4);
+        assert!(crate::view_tiles::shown(&h.app), "{edge:?}: both views are shown");
+        h.app.run("sketch.line", json!({"points": [[10, 10], [30, 25]], "ids": ["low"]})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[60, 10], [60, 40]], "ids": ["target"]})).unwrap();
+        h.frames(3);
+        let steps = h.app.session.undo.len();
+        press_and_move(&mut h, [30.0, 25.0], [60.0, 40.0]);
+        let [x, y] = h.at(&at([60.0, 40.0])).unwrap();
+        release(&mut h, pos2(x as f32, y as f32));
+        assert!(close(lines(&h)[0][1], [60.0, 40.0], 1e-6), "{edge:?}: {:?}", lines(&h));
+        let solved = crate::sketch_view::tool_solved(&h.app).unwrap();
+        assert_eq!(solved.sketch.constraints.len(), 1, "{edge:?}: let go on a point, it stays on it: {:?}", solved.sketch.constraints);
+        assert_eq!(h.app.session.undo.len(), steps + 1, "{edge:?}");
+
+        h.app.session.selection.clear();
+        press_and_move(&mut h, [5.0, 50.0], [70.0, 2.0]);
+        let [x, y] = h.at(&at([70.0, 2.0])).unwrap();
+        release(&mut h, pos2(x as f32, y as f32));
+        assert!(!h.app.session.selection.is_empty(), "{edge:?}: the box picks the lines it holds");
+        assert!(h.app.viewport.boxsel.is_none(), "{edge:?}");
+    }
+}
+
 /// A line drawn with the mouse is where the printed one is, to a hundredth of a millimetre, however
 /// near the sheet is seen.
 #[test]
@@ -551,7 +623,7 @@ fn a_placed_fill_is_picked_edited_and_deleted() {
         let field = crate::scenario::rect_of("drawing:fill:pen").expect("a hatch has a line width").center();
         h.step(&json!({"click": [field.x, field.y], "double": true})).unwrap();
         h.step(&json!({"key": "A", "cmd": true})).unwrap();
-        h.step(&json!({"text": "0.5"})).unwrap();
+        h.step(&json!({"text": "0,5"})).unwrap();
         ok(&mut h);
         assert_eq!((pen(&h), h.app.session.undo.len()), (Some(0.5), steps + 1), "{place:?}");
         edit(&mut h);

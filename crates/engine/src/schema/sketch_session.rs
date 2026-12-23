@@ -1133,6 +1133,7 @@ pub struct DimensionValueParams {
     pub dimension: Option<String>,
     /// Its new value: an expression, kept as given. A bare number is mm, or degrees for an
     /// angle, whatever units the design shows. The design's parameters may be used by name.
+    /// A negative length moves what it measures to the other side, at the length typed.
     #[serde(default)]
     #[schemars(with = "LengthExpr")]
     pub value: Option<LengthExpr>,
