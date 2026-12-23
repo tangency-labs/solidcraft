@@ -4469,6 +4469,7 @@ fn one_valid_solid_of_volume(r: &Body, counts: [usize; 3], want: f64, rel: f64) 
 /// above and below z = 0, and the cylinder holds the angle 2 acos((r² + d² - 4²) / 2dr) of that
 /// circle, from z = -1 (or -h) to h; the integrand has a kink where h = 1.
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn a_cylinder_a_hair_past_a_torus_where_its_seams_meet_keeps_the_torus() {
     // the integral of f over [a, b] (Simpson)
     let integral = |a: f64, b: f64, f: &dyn Fn(f64) -> f64| {
