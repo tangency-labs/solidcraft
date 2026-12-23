@@ -2828,9 +2828,10 @@ impl KeepOpened {
     /// Keep it once the design is open in `s`, on a thread of its own once its imports' checks
     /// end: the open does not wait for it. Only when the open left the design as it was read: one
     /// that changed it (a rebuild that differs from the file's stale model keeps the saved
-    /// bodies in new features, an unsaved change) is opened as before the next time.
+    /// bodies in new features, an unsaved change) is opened as before the next time. So is one
+    /// that left a step to undo (the saved bodies, where a step that failed then builds now).
     pub(super) fn write(self, s: &Session) {
-        if s.is_dirty() {
+        if s.is_dirty() || !s.undo.is_empty() {
             return;
         }
         let pending = self.pending;

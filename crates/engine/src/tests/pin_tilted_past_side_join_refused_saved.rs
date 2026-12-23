@@ -25,7 +25,7 @@ fn refusal(s: &Session, name: &str) -> Option<String> {
 /// was then changed from 0 to 8.7e-7 rad, which 0.69.0 refused to join, and it saved the two apart.
 ///
 /// Joined, the block gains the pin's two ends, `2 * 9 pi`: the strip past the side is under 1e-6 mm³.
-/// The design opens as saved, the note says it came out differently, and Undo shows it joined.
+/// The design opens as saved, the rebuild says so and shows it joined, and Undo shows the two as saved.
 #[test]
 fn a_join_of_a_tilted_pin_refused_by_0_69_0_builds_when_its_design_is_opened() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/pin-tilted-past-side-join-refused-0.69.0.sc");
@@ -36,9 +36,9 @@ fn a_join_of_a_tilted_pin_refused_by_0_69_0_builds_when_its_design_is_opened() {
     assert!(refusal(&s, "Join pin").is_some(), "0.69.0 refused it");
     let said = s.settle_recheck(true).join(" ");
     assert_eq!(refusal(&s, "Join pin"), None, "it builds now");
-    assert!(said.contains("came out differently"), "{said}");
-    holds(&mut s, "kept as saved", &saved);
-    run(&mut s, "edit.undo", json!({}));
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Block");
+    holds(&mut s, "Undo: as saved", &saved);
+    run(&mut s, "edit.redo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     holds(&mut s, "rebuilt", &[("Block", 31.0 * 29.0 * 10.0 + 2.0 * 9.0 * PI, 11)]);
 }

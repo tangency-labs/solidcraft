@@ -100,8 +100,8 @@ fn curvature_rounds_that_meet_saved_by_0_69_0_reopen_as_the_same_solid() {
 
 /// Where its trace stopped short, 0.69.0 refused the rounds ("not a closed solid"): the 135° bar,
 /// its rounds edited from 1 to 2, was saved with the bar's edges sharp. This build makes them, so
-/// opened, the bar is shown as saved, the rebuild says it came out differently and keeps it, and
-/// Undo shows it rounded.
+/// opened, the bar is shown as saved, the rebuild says so and shows it rounded, and Undo shows it as
+/// saved.
 #[test]
 fn curvature_rounds_that_meet_refused_by_0_69_0_build_when_opened() {
     let turn = 135f64.to_radians();
@@ -110,10 +110,10 @@ fn curvature_rounds_that_meet_refused_by_0_69_0_build_when_opened() {
     let ([saved, _], _) = bar(&mut opened);
     assert!((saved - sharp).abs() < 1e-7, "as 0.69.0 saved it: {saved} against {sharp}");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Bar came out differently") && said.contains("Undo"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Bar");
     let ([kept, _], _) = bar(&mut opened);
-    assert!((kept - sharp).abs() < 1e-7, "kept as saved: {kept} against {sharp}");
-    run(&mut opened, "edit.undo", json!({}));
+    assert!((kept - sharp).abs() < 1e-7, "Undo: as saved: {kept} against {sharp}");
+    run(&mut opened, "edit.redo", json!({}));
     rounded_right(&mut opened, rounded_bar(135.0, 2.0));
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
 }

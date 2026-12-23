@@ -1735,8 +1735,8 @@ fn narrow_shoulder_round_commutes_with_through_holes() {
 /// The rail above, drilled before its rounds, saved by SolidCraft 0.69.0 (`solidcraft-cli run
 /// --save --allow-errors`): the rounds built at 1 mm and were then edited to 4 mm, which that
 /// release refused, so the file keeps the rail with its edges sharp. Opening shows it as saved.
-/// The rebuild now makes the rounds, says the body came out differently, and keeps the saved one;
-/// Undo shows it rounded, at the volume of the same rail rounded first and drilled after (the
+/// The rebuild now makes the rounds and shows the body rounded, which is said; Undo shows it as saved.
+/// It is at the volume of the same rail rounded first and drilled after (the
 /// rounds and the holes take the same material off in either order).
 #[test]
 fn narrow_shoulder_rounds_refused_by_0_69_0_build_when_opened() {
@@ -1749,10 +1749,10 @@ fn narrow_shoulder_rounds_refused_by_0_69_0_build_when_opened() {
     assert!(refused.as_deref().is_some_and(|e| e.contains("a contact line leaves the face it rolls on")), "{refused:?}");
     let saved = valid_volume(&mut s, "Rail");
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Rail came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Rail");
     assert_eq!(error(&s), None, "the rounds build now");
-    assert!((valid_volume(&mut s, "Rail") - saved).abs() < 1e-6, "kept as saved");
-    run(&mut s, "edit.undo", json!({}));
+    assert!((valid_volume(&mut s, "Rail") - saved).abs() < 1e-6, "Undo: as saved");
+    run(&mut s, "edit.redo", json!({}));
     assert_eq!(error(&s), None);
     let rounded = valid_volume(&mut s, "Rail");
     let expected = valid_volume(&mut drilled_rail(false), "Rail");
@@ -1823,18 +1823,17 @@ fn total_volume(s: &mut Session) -> f64 {
 /// 0.3 mm round on the wall's rim up the tunnel's side and arch, which 0.69.0 refused ("the
 /// fillet is larger than the faces beside its edges allow"): along the sliver behind x = 0 the
 /// ball's contact crosses the seam between the side and the arch. Opened now, the round builds
-/// (each piece of the rim edge rolls over whole): the rebuild says the body came out differently,
-/// keeps it as saved, and Undo shows the rounded one, about 0.1176 mm3 smaller, with the round's
-/// two new faces.
+/// (each piece of the rim edge rolls over whole): the rebuild says so and shows the rounded body, about
+/// 0.1176 mm3 smaller, with the round's two new faces; Undo shows it as saved.
 #[test]
 fn a_rim_round_across_a_climbing_tunnel_seam_saved_by_0_69_0_now_builds() {
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({"path": fixture("tunnel-rim-round-0.69.0.sc")}));
     let saved = total_volume(&mut opened);
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Body1 came out differently") && said.contains("9 faces saved, 11 rebuilt"), "{said}");
-    assert!((total_volume(&mut opened) - saved).abs() < 1e-9, "kept as saved");
-    run(&mut opened, "edit.undo", json!({}));
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Body1");
+    assert!((total_volume(&mut opened) - saved).abs() < 1e-9, "Undo: as saved");
+    run(&mut opened, "edit.redo", json!({}));
     let round = opened.doc.features.iter().find(|f| f.name == "Rim round").map(|f| f.id).unwrap();
     assert!(opened.model.result(round).is_some_and(|r| r.error.is_none()));
     let state = opened.model.state();

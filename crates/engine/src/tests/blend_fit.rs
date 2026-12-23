@@ -1300,13 +1300,13 @@ fn a_box_end_past_its_full_round_reduces_to_the_full_round() {
 /// refused it where a convex and a concave round meet as their common face narrows to zero width.
 /// The file keeps the plate as it was before the rounds, at 279974.2430 mm³.
 ///
-/// Opening shows the plate as saved with the refusal. The rebuild now builds the rounds and
-/// reports the difference while keeping the saved plate. Undo shows the rebuilt plate at
-/// 279971.766 mm³. That change is consistent with the rounds: (1 - π/4) r² ≈ 0.0021 mm³ per mm
+/// Opening shows the plate as saved with the refusal. The rebuild now builds the rounds, says so and
+/// shows the rebuilt plate at 279971.766 mm³. Undo shows the saved plate. That change is consistent
+/// with the rounds: (1 - π/4) r² ≈ 0.0021 mm³ per mm
 /// removed at a square convex edge and added at a concave one. Rolling back to the Import shows
 /// the same plate 0.69.0 saved.
 #[test]
-fn slot_mouth_rounds_0_69_0_refused_build_when_opened_and_keep_the_saved_plate() {
+fn slot_mouth_rounds_0_69_0_refused_build_when_opened() {
     let saved = 279974.2429869067;
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/ski-holder-slot-rounds-refused-0.69.0.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
@@ -1317,11 +1317,11 @@ fn slot_mouth_rounds_0_69_0_refused_build_when_opened_and_keep_the_saved_plate()
     assert!(refused.as_deref().is_some_and(|e| e.contains("narrows to zero width")), "0.69.0 refused it: {refused:?}");
     assert!(rel(volume(&mut s), saved) < 1e-9, "shown as 0.69.0 saved it: {}", volume(&mut s));
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("ski_holder came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "ski_holder");
     assert!(s.doc.find_feature("ski_holder Saved Model").is_some(), "{said}");
     assert_eq!(feature_error(&s, "Slot rounds"), None, "the rounds build now");
-    assert!(rel(volume(&mut s), saved) < 1e-9, "kept as saved: {}", volume(&mut s));
-    run(&mut s, "edit.undo", json!({}));
+    assert!(rel(volume(&mut s), saved) < 1e-9, "Undo: as saved: {}", volume(&mut s));
+    run(&mut s, "edit.redo", json!({}));
     assert_eq!(feature_error(&s, "Slot rounds"), None);
     let rounded = volume(&mut s);
     assert!((rounded - 279971.766).abs() < 5e-3, "the rebuild's rounds: {rounded} against 279971.766 ({saved} saved)");
@@ -1359,8 +1359,8 @@ fn a_chord_round_goes_round_the_foot_of_a_square_boss() {
 /// --allow-errors`): a hexagonal boss, 10 on a side and 10 high, on a 60 x 60 x 10 plate, with a
 /// chord round ("Base round") round its foot whose width is a parameter. At 2 sqrt 2 the release
 /// builds it; at 0.5 sqrt 2, as saved, it refused the corners and kept the body without the round.
-/// The round builds now, so the body is said to have come out differently and is kept as saved,
-/// and Undo shows it with the round.
+/// The round builds now, so the body is shown with the round, which is said, and Undo shows it as
+/// saved.
 #[test]
 fn a_chord_round_saved_refused_by_0_69_0_builds_when_opened() {
     let bare = 36_000.0 + 1500.0 * 3f64.sqrt();
@@ -1371,10 +1371,10 @@ fn a_chord_round_saved_refused_by_0_69_0_builds_when_opened() {
     assert!(refused.as_deref().is_some_and(|e| e.contains("Fillet Corner Error")), "0.69.0 refused it: {refused:?}");
     assert!(rel(volume(&mut s), bare) < 1e-9, "shown as saved: {}", volume(&mut s));
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Plate");
     assert_eq!(feature_error(&s, "Base round"), None, "the round builds now");
-    assert!(rel(volume(&mut s), bare) < 1e-9, "kept as saved: {}", volume(&mut s));
-    run(&mut s, "edit.undo", json!({}));
+    assert!(rel(volume(&mut s), bare) < 1e-9, "Undo: as saved: {}", volume(&mut s));
+    run(&mut s, "edit.redo", json!({}));
     let (added, want) = (volume(&mut s) - bare, round_at_a_boss_foot(0.5, 60.0, 6.0));
     assert!((added - want).abs() < 1e-3 * want, "{added} against {want}");
 }
@@ -1478,9 +1478,9 @@ fn a_reduced_top_round_saved_by_0_67_1_keeps_its_size() {
 /// bends inside one smooth face, its end mitred 20 degrees, and a 1 mm round along the end's top
 /// edge. The ball's contact on the top turns where the top starts to bend, and 0.69.0 refused the
 /// round for that kink ("SMLib's result is not a closed solid"). Opened now, the round is split
-/// there and builds: the rebuild says the body came out differently, keeps it as saved, and Undo
-/// shows the rounded one with the round's two faces, 5.637 mm3 smaller (as
-/// `a_round_is_split_where_a_mitred_end_turns_its_rail` in solidcore measures it).
+/// there and builds: the rebuild says so and shows the rounded body with the round's two faces, 5.637
+/// mm3 smaller (as `a_round_is_split_where_a_mitred_end_turns_its_rail` in solidcore measures it); Undo
+/// shows it as saved.
 #[test]
 fn a_round_kinked_by_a_mitred_end_saved_by_0_69_0_now_builds() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/mitred-end-round-0.69.0.sc");
@@ -1488,9 +1488,9 @@ fn a_round_kinked_by_a_mitred_end_saved_by_0_69_0_now_builds() {
     run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
     let saved = volume(&mut opened);
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently") && said.contains("6 faces saved, 8 rebuilt"), "{said}");
-    assert!((volume(&mut opened) - saved).abs() < 1e-9, "kept as saved");
-    run(&mut opened, "edit.undo", json!({}));
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Body1");
+    assert!((volume(&mut opened) - saved).abs() < 1e-9, "Undo: as saved");
+    run(&mut opened, "edit.redo", json!({}));
     let round = opened.model.results.iter().find(|r| r.name == "End round").expect("the round");
     // (a warning is left: the parameter that mitred the end moved the edge picked, so it was found
     // by its geometry)
@@ -2217,8 +2217,8 @@ fn drafted_tray_fixture(name: &str) -> String {
 /// to 5, where 0.69.0 refuses it ("the blend failed (status 1001) ... CalcFilletIntSideFace"), so
 /// it saved the tray without the round, 69,236.6374 mm3, 18 faces. Opened now (the blend and
 /// offset pending files make the saved refusal recompute), the round builds where it turns at the
-/// walls' seams with the uprights, so Body1 is said to have come out differently and is kept as
-/// saved; Undo shows the rebuilt body, the same as a script that builds the tray at 5 deg directly.
+/// walls' seams with the uprights, so Body1 is shown as rebuilt, which is said, the same as a script
+/// that builds the tray at 5 deg directly; Undo shows it as saved.
 ///
 /// The round's section on a straight side: the chamfer's top edge has an interior angle
 /// θ = 180 - (180 - 95) / 2 = 137.5 deg (the drafted wall meets the bottom at 95 deg, and the
@@ -2236,12 +2236,9 @@ fn a_round_along_a_chamfer_on_a_drafted_tray_saved_refused_by_0_69_0_now_builds(
     assert!((volume(&mut opened) - unrounded).abs() < 1e-6, "shown as 0.69.0 saved it");
     assert!(opened.rechecking(), "the saved refusal must be rechecked");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(
-        said.contains("Body1 came out differently") && said.contains("18 faces saved, 26 rebuilt") && said.contains("Undo shows the rebuilt one"),
-        "{said}"
-    );
-    assert!((volume(&mut opened) - unrounded).abs() < 1e-6, "kept as 0.69.0 saved it");
-    run(&mut opened, "edit.undo", json!({}));
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Body1");
+    assert!((volume(&mut opened) - unrounded).abs() < 1e-6, "Undo: as 0.69.0 saved it");
+    run(&mut opened, "edit.redo", json!({}));
     let top = run(&mut opened, "timeline.inspect", json!({"feature": "Top"}));
     assert!(top["error"].is_null(), "{top}");
     let state = opened.model.state();
