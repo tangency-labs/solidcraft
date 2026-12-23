@@ -2284,7 +2284,22 @@ const SETS_A_VALUE: &[&str] = &[
     "body.print_face",
     "contact.enable_sets",
     "component.rename",
+    "component.set_color",
+    "joint.drive",
+    "joint.edit",
+    "joint.limits",
+    "parameters.comment",
+    "parameters.rename",
+    "timeline.edit",
 ];
+
+/// Whether `a` is `b` but for the counter ids are given from: the raise an edit makes past the ids
+/// already given out (#28014) is not a change of what the design holds.
+fn same_but_for_the_id_counter(a: &Document, b: &Document) -> bool {
+    let mut a = a.clone();
+    a.next_id = b.next_id;
+    a == *b
+}
 
 impl Session {
     /// The Section Analysis as an undo step keeps it.
@@ -2729,13 +2744,13 @@ impl Session {
     /// to edit ([`solidcraft_doc::Model::adopt_from_another_build`]): nothing is evaluated. The
     /// window rebuilds it beside itself later ([`Session::settle_recheck`]). Gives `doc` back
     /// when the model cannot be taken (other features, another check mode or heal preference,
-    /// or `SOLIDCRAFT_NO_MODEL_CACHE`).
+    /// faces it has by other numbers, or `SOLIDCRAFT_NO_MODEL_CACHE`).
     pub(crate) fn opened_from_another_build(
         mut doc: Document,
         saved: &solidcraft_doc::SavedModel,
         validation: solidcraft_kernel::Validation,
     ) -> std::result::Result<Self, Box<Document>> {
-        if solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_some() {
+        if solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_some() || doc.faces_renumbered {
             return Err(Box::new(doc));
         }
         solidcraft_io::vfs::install_checks();
@@ -6177,6 +6192,7 @@ impl Session {
         } else {
             None
         };
+        let was_raised = raised.is_some();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match live {
             Some(run) => run(self, params),
             None => (spec.run)(self, params).map(|v| (v, None)),
@@ -6253,7 +6269,7 @@ impl Session {
             && SETS_A_VALUE.contains(&spec.id)
             && r.is_ok()
             && !Arc::ptr_eq(&self.doc, &before.doc)
-            && *self.doc == *before.doc
+            && (*self.doc == *before.doc || was_raised && same_but_for_the_id_counter(&self.doc, &before.doc))
         {
             self.doc = before.doc.clone();
         }
@@ -8928,6 +8944,7 @@ fn joint_solve_moved(before: &[solidcraft_doc::Occurrence], after: &[solidcraft_
 fn same_but_features(a: &Document, b: &Document) -> bool {
     let Document {
         load_warnings: _,
+        faces_renumbered: _,
         weld_touches: _,
         body_name_log: _,
         newer_file: _,

@@ -1094,22 +1094,28 @@ mod smlib {
     }
 
     /// #17272: where two opposite faces lie exactly twice the wall apart, the kernel names half
-    /// their gap, which is the refused wall itself: the walls meet there at that wall, so the hint
-    /// says a wall must be thinner than it, never that the refused wall is the largest that fits.
+    /// their gap, which is the refused wall itself: only at that wall do the insets meet on one
+    /// plane, so the hint asks for a wall slightly thinner or thicker, never saying that the refused
+    /// one is the largest that fits. A thicker wall, whose insets cross, must be thinner than half.
     #[test]
-    fn a_shell_where_the_walls_meet_asks_for_a_thinner_wall_than_the_refused_one() {
+    fn a_shell_where_the_walls_meet_asks_for_another_wall_than_the_refused_one() {
         use crate::offset_backend::thinner_shell_hint;
         use solidcore_ops::{Error as Ops, OffsetRefusal as Why};
         use solidcraft_smlib::Error as SmError;
-        let failure = SmError::RefusedWithDiagnostic {
-            refusal: Ops::OffsetRefused { face: None, why: Why::WallsMeetAcross { distance: -2.0, largest: 2.0 } },
-            diagnostic: "offset::…".into(),
+        let said = |wall: f64| {
+            let failure = SmError::RefusedWithDiagnostic {
+                refusal: Ops::OffsetRefused { face: None, why: Why::WallsMeetAcross { distance: -wall, largest: 2.0 } },
+                diagnostic: "offset::…".into(),
+            };
+            let first = crate::KernelError::Failed(format!("SMLib shell: operation: {failure}"));
+            thinner_shell_hint(wall, &failure, first, |w| w <= 1.5).to_string()
         };
-        let first = crate::KernelError::Failed(format!("SMLib shell: operation: {failure}"));
-        let e = thinner_shell_hint(2.0, &failure, first, |w| w <= 1.0).to_string();
-        assert!(e.contains("shell: the kernel refused a wall of 2 mm: the wall reaches half the width between two opposite faces"), "{e}");
-        assert!(e.contains("a wall there must be thinner than 2 mm") && e.contains("a wall of 1 mm builds"), "{e}");
-        assert!(!e.contains("largest wall that fits"), "{e}");
+        let e = said(2.0);
+        assert!(e.contains("shell: the kernel refused a wall of 2 mm: the wall is exactly half the width between two opposite faces"), "{e}");
+        assert!(e.contains("slightly thinner or slightly thicker than 2 mm") && e.contains("a wall of 1 mm builds"), "{e}");
+        assert!(!e.contains("largest wall that fits") && !e.contains("must be thinner"), "{e}");
+        let e = said(3.0);
+        assert!(e.contains("a wall there must be thinner than 2 mm") && e.contains("a wall of 1.5 mm builds"), "{e}");
     }
 
     /// The typed refusal SMLib gives a closed shell of `b` with a wall of `t`.
