@@ -3,7 +3,8 @@
 //! leaves the old file or the new one, never a torn mix. The previous version can be kept as
 //! `<file>.bak`: the old file itself under that name (a hard link) where the file system allows,
 //! else a copy written the same way. Where Windows lets a file be written but not deleted, no
-//! rename can replace it: it is backed up first and then written in place ([`replace_in_place`]).
+//! rename can replace it: a file saved with a backup is backed up first and then written in place
+//! ([`replace_in_place`]), and any other write is refused.
 
 use crate::design_lock::FileStamp;
 use std::fs::{self, OpenOptions};
@@ -478,6 +479,9 @@ fn write_in_place(path: &Path, bytes: &[u8], report: bool) -> std::io::Result<fs
     Ok(f)
 }
 
+/// Why a file without a backup is not replaced where [`delete_refused`].
+const NOT_REPLACEABLE: &str = "Windows does not let you delete or replace files in this folder; save under another name or in another folder";
+
 /// Whether Windows refuses to delete the file at `path`, for good: neither the file nor its folder
 /// grants the right. A rename over a file, or of it, needs that right, so no save by rename can go
 /// through there, though the file may still be written (#37107). Asked by opening the file for
@@ -502,20 +506,27 @@ fn delete_refused(path: &Path) -> bool {
     }
 }
 
-/// Whether two names lead to one file (hard links).
-fn same_file(a: &Path, b: &Path) -> std::io::Result<bool> {
-    #[cfg(not(target_arch = "wasm32"))]
-    return same_file::is_same_file(a, b);
-    #[cfg(target_arch = "wasm32")]
-    Ok(a == b)
+/// How many names (hard links) the open file `f` has.
+fn names_of(f: &fs::File) -> std::io::Result<u64> {
+    #[cfg(unix)]
+    return f.metadata().map(|m| std::os::unix::fs::MetadataExt::nlink(&m));
+    #[cfg(windows)]
+    return winapi_util::file::information(f).map(|i| i.number_of_links());
+    #[cfg(not(any(unix, windows)))]
+    f.metadata().map(|_| 1)
 }
 
-/// Save over a file that can be written but not deleted ([`delete_refused`]). With `backup`, the
-/// old version is whole and flushed in `<file>.bak` before the file changes, so a crash at any
-/// moment leaves one of the two whole. Without it, a crash part way can leave a torn file; a write
-/// that fails puts the old content back either way. The file is opened first, so a save it refuses
-/// leaves the backup as it was, and no temporary file is made, as that might not go again either.
-fn replace_in_place(path: &Path, bytes: &[u8], backup: bool, stop: Option<Step>) -> std::io::Result<fs::File> {
+/// The start of a file being written in place, until the rest of it is on the disk. No design
+/// starts so (a container starts with `PK`, JSON with text), so a file that does was torn by a
+/// crash or a failed write.
+const TORN: [u8; 8] = [0; 8];
+
+/// Save over a file that can be written but not deleted ([`delete_refused`]). The old version is
+/// whole and flushed in `<file>.bak` before the file changes, so a crash at any moment leaves one
+/// of the two whole; a write that fails puts the old content back. The file is opened first, so a
+/// save it refuses leaves the backup as it was, and no temporary file is made, as that might not go
+/// again either.
+fn replace_in_place(path: &Path, bytes: &[u8], stop: Option<Step>) -> std::io::Result<fs::File> {
     // A program that shares neither writing nor deleting: say so, as for a refused rename.
     let held = |e: std::io::Error| if e.raw_os_error() == Some(32) { explain_refusal(e, true, false) } else { e };
     let mut opened = None;
@@ -526,7 +537,8 @@ fn replace_in_place(path: &Path, bytes: &[u8], backup: bool, stop: Option<Step>)
     f.read_to_end(&mut old)?;
     // The last moment Cancel stops it: nothing has changed yet.
     begin_commit()?;
-    if backup {
+    // A torn file never replaces the backup: that holds the last whole version.
+    if !old.starts_with(&TORN) {
         back_up_in_place(path, &old)?;
     }
     if stop == Some(Step::BackupWritten) {
@@ -534,8 +546,8 @@ fn replace_in_place(path: &Path, bytes: &[u8], backup: bool, stop: Option<Step>)
     }
     if let Err(e) = overwrite(&mut f, bytes, true) {
         return Err(match overwrite(&mut f, &old, false) {
-            Err(_) if backup => std::io::Error::new(e.kind(), format!("{e}; the previous version is kept in {}", backup_path(path).display())),
-            _ => e,
+            Err(_) => std::io::Error::new(e.kind(), format!("{e}; the previous version is kept in {}", backup_path(path).display())),
+            Ok(()) => e,
         });
     }
     Ok(f)
@@ -547,27 +559,36 @@ fn back_up_in_place(path: &Path, old: &[u8]) -> std::io::Result<()> {
     let bak = backup_path(path);
     let refuse = |why: &str| Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("the backup {} {why}", bak.display())));
     match fs::symlink_metadata(&bak) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => write_synced(&bak, old, false, None).map(drop),
-        Err(e) => Err(e),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return write_synced(&bak, old, false, None).map(drop),
+        Err(e) => return Err(e),
         // Never through a link, to a file elsewhere.
-        Ok(m) if !m.is_file() => refuse("is not a regular file"),
-        // A save by rename that stopped between its two steps leaves the backup as a second name
-        // for the file itself: writing one would write both, and keep no old version.
-        Ok(_) if same_file(path, &bak)? => refuse("is the same file as the one to save; save under another name"),
-        Ok(_) => overwrite(&mut OpenOptions::new().write(true).open(&bak)?, old, false),
+        Ok(m) if !m.is_file() => return refuse("is not a regular file"),
+        Ok(_) => {}
     }
+    let mut f = OpenOptions::new().write(true).open(&bak)?;
+    // Writing a file writes it under all its names. One may be the design itself: a save by rename
+    // that stopped between its two steps leaves the backup as a second name for it.
+    if names_of(&f)? > 1 {
+        return refuse("is a hard link that shares its content with another file; save under another name");
+    }
+    overwrite(&mut f, old, false)
 }
 
-/// Replace the content of the open file `f` with `bytes` and flush it. A longer file takes its
-/// space first, so a full drive refuses it before any of the old content goes.
+/// Replace the content of the open file `f` with `bytes` and flush it. The file starts with
+/// [`TORN`] from before anything else changes until the rest is on the disk, so one left part way
+/// is known.
 fn overwrite(f: &mut fs::File, bytes: &[u8], report: bool) -> std::io::Result<()> {
-    let len = bytes.len() as u64;
-    if len > f.metadata()?.len() {
-        f.set_len(len)?;
-    }
+    let (head, rest) = bytes.split_at_checked(TORN.len()).unwrap_or((bytes, &[]));
     f.rewind()?;
-    write_chunks(f, bytes, report, Destination::InPlace)?;
-    f.set_len(len)?;
+    f.write_all(&TORN)?;
+    flush(f)?;
+    // The whole space at once: a full drive refuses it before the rest of the old content goes.
+    f.set_len(bytes.len().max(TORN.len()) as u64)?;
+    write_chunks(f, rest, report, Destination::InPlace)?;
+    flush(f)?;
+    f.rewind()?;
+    f.write_all(head)?;
+    f.set_len(bytes.len() as u64)?;
     flush(f)
 }
 
@@ -582,7 +603,11 @@ fn write_steps(path: &Path, bytes: &[u8], backup: bool, stop: Option<Step>, writ
         return Err(explain_refusal(std::io::Error::from_raw_os_error(5), true, true));
     }
     if permissions.is_some() && delete_refused(path) {
-        return replace_in_place(path, bytes, backup, stop).map(|file| written(&file));
+        // Without a backup a crash part way would lose both versions, so the file stays as it is.
+        if !backup {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, NOT_REPLACEABLE));
+        }
+        return replace_in_place(path, bytes, stop).map(|file| written(&file));
     }
     let tmp = temp_beside(path, "new");
     if let Err(e) =
@@ -2323,29 +2348,82 @@ mod tests {
         fs::remove_dir_all(d).unwrap();
     }
 
-    /// An export keeps no backup there either, and never touches a file with the backup's name.
+    /// A file written without a backup (an export, the settings) is refused there and stays whole:
+    /// a crash while it is written in place would leave no whole version.
     #[test]
-    fn an_export_that_can_not_be_deleted_is_written_in_place_without_a_backup() {
+    fn a_file_without_a_backup_that_can_not_be_deleted_is_refused_whole() {
         let d = fresh_dir("no-delete-export");
         let p = d.join("plate.step");
-        fs::write(&p, b"old export").unwrap();
-        without_deleting(|| write_atomic(&p, b"new", false)).unwrap();
-        assert_eq!(fs::read(&p).unwrap(), b"new");
+        without_deleting(|| {
+            write_atomic(&p, b"old export", false).unwrap();
+            let error = write_atomic(&p, b"new", false).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+            assert!(error.to_string().contains("save under another name"), "{error}");
+        });
+        assert_eq!(fs::read(&p).unwrap(), b"old export");
         assert!(!backup_path(&p).exists() && stale_temps(&p).is_empty());
         fs::remove_dir_all(d).unwrap();
     }
 
-    /// A save by rename that stopped after linking the backup leaves one file with two names.
-    /// Writing in place would then change the backup too, so the save is refused and says why.
+    /// A design a crash tore while it was written in place never replaces its backup, which holds
+    /// the last whole version; the save after that one refreshes the backup again.
     #[test]
-    fn a_backup_that_is_the_design_itself_is_never_written_in_place() {
+    fn a_torn_design_never_replaces_its_whole_backup() {
+        let d = fresh_dir("no-delete-torn");
+        let p = d.join("plate.sc");
+        fs::write(&p, [&TORN[..], b"half of a new vers"].concat()).unwrap();
+        fs::write(backup_path(&p), b"last whole version").unwrap();
+        without_deleting(|| {
+            write_atomic(&p, b"saved again", true).unwrap();
+            assert_eq!((fs::read(&p).unwrap(), fs::read(backup_path(&p)).unwrap()), (b"saved again".to_vec(), b"last whole version".to_vec()));
+            write_atomic(&p, b"and again", true).unwrap();
+            assert_eq!((fs::read(&p).unwrap(), fs::read(backup_path(&p)).unwrap()), (b"and again".to_vec(), b"saved again".to_vec()));
+        });
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    /// While a file is written in place it starts with the mark of a torn one, so a crash at any
+    /// point of the write leaves a file the next save knows as torn.
+    #[test]
+    fn a_file_is_marked_torn_until_the_rest_of_it_is_written() {
+        let d = fresh_dir("no-delete-mark");
+        let p = d.join("plate.sc");
+        fs::write(&p, b"the old version").unwrap();
+        struct ReadsWhileWriting(PathBuf, std::sync::Mutex<Vec<Vec<u8>>>);
+        impl solidcraft_kernel::watch::Watch for ReadsWhileWriting {
+            fn cancelled(&self) -> bool {
+                false
+            }
+            fn progress(&self, _: &'static str, _: usize, _: usize) {
+                self.1.lock().unwrap().push(fs::read(&self.0).unwrap());
+            }
+        }
+        let watch = std::sync::Arc::new(ReadsWhileWriting(p.clone(), Default::default()));
+        let bytes = vec![7u8; CHUNK * 2];
+        without_deleting(|| solidcraft_kernel::watch::watching(watch.clone(), || write_atomic(&p, &bytes, true))).unwrap();
+        let seen = watch.1.lock().unwrap();
+        assert!(!seen.is_empty() && seen.iter().all(|s| s.starts_with(&TORN)), "marked at each of {} looks", seen.len());
+        assert_eq!(fs::read(&p).unwrap(), bytes);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    /// A backup with another name (a hard link) is never written: that would change the file under
+    /// its other name too, be it the design itself or a file elsewhere.
+    #[test]
+    fn a_backup_with_another_name_is_never_written_in_place() {
         let d = fresh_dir("no-delete-linked");
         let p = d.join("plate.sc");
+        let other = d.join("other.txt");
         fs::write(&p, b"only version").unwrap();
-        if fs::hard_link(&p, backup_path(&p)).is_ok() {
+        fs::write(&other, b"other file").unwrap();
+        for linked in [&p, &other] {
+            let _ = fs::remove_file(backup_path(&p));
+            if fs::hard_link(linked, backup_path(&p)).is_err() {
+                continue;
+            }
             let error = without_deleting(|| write_atomic(&p, b"new", true)).unwrap_err();
             assert!(error.to_string().contains("save under another name"), "{error}");
-            assert_eq!(fs::read(&p).unwrap(), b"only version");
+            assert_eq!((fs::read(&p).unwrap(), fs::read(&other).unwrap()), (b"only version".to_vec(), b"other file".to_vec()));
         }
         fs::remove_dir_all(d).unwrap();
     }
