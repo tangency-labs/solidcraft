@@ -7,8 +7,8 @@ use solidcore_record::brep::Brep;
 use solidcore_record::Vec3;
 
 use super::{
-    boundary_chain, chain_stops, offset_across_faces, offset_across_faces_legs, stays_across_faces,
-    AcrossOffset,
+    boundary_chain, chain_stops, ends_across_faces, offset_across_faces, offset_across_faces_legs,
+    stays_across_faces, AcrossOffset,
 };
 use crate::curve::{arc_length, OffsetSide};
 use crate::query::Query;
@@ -430,6 +430,38 @@ fn asking_whether_a_sliver_stays_shoots_only_its_ends() {
     )
     .unwrap();
     assert!(read.get() > 10 * probed, "{} against {probed}", read.get());
+    // asked where they end: at z = 1 on the cylinder, 5 / 10 rad round it from (20, 0); at z = 5 the
+    // geodesic runs over the hole and leaves
+    let at = |params: &[f64]| {
+        ends_across_faces(
+            &body,
+            &order,
+            face,
+            e.parameters(),
+            e.interval,
+            params,
+            25.0,
+            side,
+            TOL,
+            ANGLE,
+            &holed,
+        )
+    };
+    let told = at(&[sliver(1.0)[0], sliver(5.0)[0]]).unwrap();
+    let [Some(end), None] = told[..] else {
+        panic!("{told:?}")
+    };
+    let want = [
+        20.0 + 10.0 * det::sin(0.5),
+        10.0 - 10.0 * det::cos(0.5),
+        1.0,
+    ];
+    assert!(end.t == sliver(1.0)[0] && end.face != plane, "{end:?}");
+    assert!(
+        (0..3).all(|i| (end.point[i] - want[i]).abs() < 1e-3),
+        "{end:?} against {want:?}"
+    );
+    assert!(matches!(at(&[e.interval[1] + 1.0]), Err(Error::Argument)));
 }
 
 /// The crossing of [`a_geodesic_runs_on_across_the_smooth_edge`] with one leg allowed: the

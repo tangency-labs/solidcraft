@@ -958,3 +958,47 @@ fn an_offset_runs_over_the_split_of_a_face_in_two() {
     assert!(points(&o.curves[0], 64).iter().all(|p| (p.z - 20.0).abs() < 1e-3), "{o:?}");
     assert!((length(&o.curves[0]) - length(&whole.curves[0])).abs() < 1e-3, "{o:?} {whole:?}");
 }
+
+/// A gap narrower than the offset's stations are apart ends at the face's edge too. A plate 200 x 100 x
+/// 10 with a hole R1 at (103.1, 50), its rim rounded R1: the top ends on the circle R2 round it. The
+/// edge y = 0 offset 50 runs through the hole's centre, so it stops at x = 101.1 and goes on from
+/// 105.1. Its first 33 geodesics are 200 / 32 = 6.25 apart, at 100 and 106.25 there, and all end on the
+/// top; read on the rounded rim as well, the line would run √(2 * 1 * 0.01) = 0.141 further over it.
+#[test]
+fn an_offset_over_a_small_rounded_hole_ends_at_its_rim() {
+    let plate = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(200.0, 100.0, 10.0)).unwrap();
+    let drill = cylinder(Vec3::new(103.1, 50.0, -5.0), Vec3::new(0.0, 0.0, 1.0), 1.0, 20.0).unwrap();
+    let holed = boolean(&plate, &drill, BoolOp::Cut).unwrap().unwrap();
+    let body = fillet(&holed, &[Vec3::new(104.1, 50.0, 10.0)], 1.0).unwrap();
+    let on = Vec3::new(20.0, 20.0, 10.0);
+    let past = f64::sqrt(200.0 * 200.0 + 100.0 * 100.0 + 10.0 * 10.0) * 1e-6 + 1e-7;
+    for tolerance in [1e-4, 1e-2] {
+        let o = offset_on_face(&body, face_at(&body, on), OffsetFrom::Edge(Vec3::new(20.0, 0.0, 10.0)), 50.0, on, tolerance).unwrap();
+        assert!(o.clipped && o.curves.len() == 2, "{tolerance}: {o:?}");
+        for [a, b] in [[0.0, 101.1], [105.1, 200.0]] {
+            let (a, b) = (Vec3::new(a, 50.0, 10.0), Vec3::new(b, 50.0, 10.0));
+            assert!(o.curves.iter().any(|c| same_ends(ends(c), a, b, 1.01 * past)), "{tolerance}: {a:?} {b:?} {o:?}");
+        }
+    }
+}
+
+/// Two faces in one plane with others between them are not one face. A block 100 x 20 x 20 with a
+/// half-round groove R5 across its top at x = 50, its rims rounded R1: the top is two faces, up to x =
+/// 50 - √(6² - 1²) = 44.084 and from 55.916, joined smoothly through the groove. Straight on over the
+/// groove the left edge offset 60 would be the line x = 60 on the far one, but the way there along the
+/// faces is longer; it is refused as 47, which ends over the groove, is.
+#[test]
+fn an_offset_does_not_run_straight_over_a_groove_onto_the_same_plane() {
+    let block = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(100.0, 20.0, 20.0)).unwrap();
+    let mill = cylinder(Vec3::new(50.0, -5.0, 20.0), Vec3::new(0.0, 1.0, 0.0), 5.0, 30.0).unwrap();
+    let grooved = boolean(&block, &mill, BoolOp::Cut).unwrap().unwrap();
+    let body = fillet(&grooved, &[Vec3::new(45.0, 10.0, 20.0), Vec3::new(55.0, 10.0, 20.0)], 1.0).unwrap();
+    let on = Vec3::new(10.0, 10.0, 20.0);
+    let offset = |distance: f64| offset_on_face(&body, face_at(&body, on), OffsetFrom::Edge(Vec3::new(0.0, 10.0, 20.0)), distance, on, 1e-2);
+    let o = offset(44.0).unwrap();
+    assert!(o.curves.len() == 1 && !o.clipped, "{o:?}");
+    for distance in [47.0, 60.0] {
+        let e = offset(distance).unwrap_err().to_string();
+        assert!(e.contains("runs off the face everywhere"), "{distance}: {e}");
+    }
+}

@@ -39,7 +39,6 @@ use std::cell::OnceCell;
 
 use solidcore_ops::curve::OffsetSide;
 use solidcore_ops::eval_curve::ExactCurve;
-use solidcore_ops::tangent::across::StationEnd;
 use solidcore_record::Vec3;
 use solidcore_record::brep;
 
@@ -103,7 +102,24 @@ struct Made {
     deviation: f64,
     /// Where its geodesics end, in the order of the parameter; none for an offset on its source's
     /// face alone, which all of them end on.
-    ends: Vec<StationEnd>,
+    ends: Vec<End>,
+}
+
+/// Where one geodesic of an offset ends.
+struct End {
+    /// The parameter on the offset.
+    t: f64,
+    /// The face whose surface it ended on and the point; none where it left the faces.
+    on: Option<(usize, Vec3)>,
+}
+
+impl Made {
+    /// The geodesics' ends with their parameters in the span and the nearest on either side of it.
+    fn round(&self, [lo, hi]: [f64; 2]) -> &[End] {
+        let first = self.ends.partition_point(|e| e.t <= lo).saturating_sub(1);
+        let last = self.ends.partition_point(|e| e.t < hi).min(self.ends.len().saturating_sub(1));
+        self.ends.get(first..=last).unwrap_or_default()
+    }
 }
 
 impl<'a> Region<'a> {
@@ -119,16 +135,29 @@ impl<'a> Region<'a> {
         self.on.iter().any(|o| o.inside_near(p, self.near))
     }
 
-    /// Face `f` of the region and its others on the same surface (the pieces of a split face), which
-    /// a geodesic on that surface runs onto with no crossing: their places in the region.
+    /// Face `f` of the region and those joined to it on the same surface, from one to the next (the
+    /// pieces of a split face), which a geodesic on that surface runs onto with no crossing: their
+    /// places in the region. Two faces on one surface with others between them (either side of a
+    /// groove) are not.
     fn on_surface_of(&self, f: usize) -> &[usize] {
-        let Some((i, own)) = self.faces.iter().position(|&g| g == f).and_then(|i| self.on.get(i).map(|o| (i, o))) else { return &[] };
+        let place = |f: usize| self.faces.iter().position(|&g| g == f).filter(|&i| i < self.on.len());
+        let Some((i, own)) = place(f).and_then(|i| self.on.get(i).map(|o| (i, o))) else { return &[] };
         own.same.get_or_init(|| {
+            let mut places = vec![i];
             if self.on.len() < 2 {
-                return vec![i];
+                return places;
             }
             let same = crate::surface_kind::on_surface_of(self.body, f, own.accept, self.body.outline_bounds());
-            (0..self.on.len()).filter(|&j| j == i || self.faces.get(j).is_some_and(|&g| same(g))).collect()
+            let mut next = vec![f];
+            while let Some(g) = next.pop() {
+                for h in crate::surface_extend::neighbours(self.body.record(), g) {
+                    if let Some(j) = place(h).filter(|j| !places.contains(j) && same(h)) {
+                        places.push(j);
+                        next.push(h);
+                    }
+                }
+            }
+            places
         })
     }
 
@@ -137,27 +166,81 @@ impl<'a> Region<'a> {
         places.iter().any(|&i| self.on.get(i).is_some_and(|o| o.inside_near(p, self.near)))
     }
 
+    /// Whether a geodesic ended on the faces, not past the trims of the face it ran on.
+    fn ended_on(&self, end: &End) -> bool {
+        end.on.is_some_and(|(face, p)| self.holds_at(self.on_surface_of(face), p))
+    }
+
+    /// The places of the faces on the surfaces the geodesics `round` ended on, `from`'s where there
+    /// are none.
+    fn surfaces_of(&self, from: usize, round: &[End]) -> Vec<usize> {
+        if round.is_empty() {
+            return self.on_surface_of(from).to_vec();
+        }
+        let mut places: Vec<usize> = round.iter().filter_map(|e| e.on).flat_map(|(f, _)| self.on_surface_of(f)).copied().collect();
+        places.sort_unstable();
+        places.dedup();
+        places
+    }
+
     /// The faces (their places in the region) a point of the offset `made` of a source on face
     /// `from` is on, if any, where its parameter is in `span`. Where the geodesics round it all end
     /// on the faces, any of them: the fit may stray over the edge between two. Where one ends past
     /// the trims of the face it ran on, only the faces on the surfaces they ended on: the next face,
     /// tangent there, would read a point as on it until the two are the reading apart (√(2 R t) past
     /// the edge of a round of radius R), though the offset does not run on along it.
-    fn faces_at(&self, from: usize, made: &Made, [lo, hi]: [f64; 2]) -> Vec<usize> {
-        // the stations in the span and the nearest on either side of it
-        let first = made.ends.partition_point(|e| e.t <= lo).saturating_sub(1);
-        let last = made.ends.partition_point(|e| e.t < hi);
-        let round = made.ends.get(first..=last.min(made.ends.len().saturating_sub(1))).unwrap_or_default();
-        if round.is_empty() {
-            return self.on_surface_of(from).to_vec();
-        }
-        if round.iter().all(|e| self.holds_at(self.on_surface_of(e.face), Vec3::from(e.point))) {
+    fn faces_at(&self, from: usize, made: &Made, span: [f64; 2]) -> Vec<usize> {
+        let round = made.round(span);
+        if !round.is_empty() && round.iter().all(|e| self.ended_on(e)) {
             return (0..self.on.len()).collect();
         }
-        let mut places: Vec<usize> = round.iter().flat_map(|e| self.on_surface_of(e.face)).copied().collect();
-        places.sort_unstable();
-        places.dedup();
-        places
+        self.surfaces_of(from, round)
+    }
+
+    /// `made`, the offset of `s` over `range`, with the ends of the geodesics at the samples its cut
+    /// reads ([`samples`]) that the stations round them leave open: the point is on none of the
+    /// faces those ended on, so between two that ended on the faces either the offset runs over a
+    /// part of another face, which holds it, or past an edge it does not cross (a hole narrower than
+    /// the stations are apart), where it ends.
+    fn settled(&self, s: &Source, range: [f64; 2], mut made: Made, distance: f64, tolerance: f64) -> Result<Made> {
+        let (Some(form), false) = (&self.ops, made.ends.is_empty()) else { return Ok(made) };
+        let (Ok(c), Some(over)) = (ExactCurve::read(&made.curve), curve_range(&made.curve)) else { return Ok(made) };
+        let open = |&t: &f64| {
+            let round = made.round([t; 2]);
+            c.point(t).is_some_and(|p| {
+                !round.iter().any(|e| e.t == t)
+                    && !self.holds_at(&self.surfaces_of(s.face, round), p)
+                    && (self.holds_any(p) || round.iter().all(|e| self.ended_on(e)))
+            })
+        };
+        let open: Vec<f64> = samples(over).filter(open).collect();
+        if open.is_empty() {
+            return Ok(made);
+        }
+        let (ops, order) = &**form;
+        let on_face = |f: usize, p: [f64; 3]| self.holds(f, Vec3::from(p));
+        match solidcore_ops::tangent::across::ends_across_faces(
+            ops,
+            order,
+            s.face,
+            &s.curve,
+            range,
+            &open,
+            distance,
+            s.side,
+            tolerance,
+            crate::smooth_edges::ANGLE,
+            &on_face,
+        ) {
+            Ok(ends) => {
+                made.ends.extend(open.iter().zip(ends).map(|(&t, e)| End { t, on: e.map(|e| (e.face, Vec3::from(e.point))) }));
+                made.ends.sort_by(|a, b| a.t.total_cmp(&b.t));
+                Ok(made)
+            }
+            Err(e) if crate::body::ops_stopped(&e) => Err(refused(e)),
+            // the stations it has say what they can
+            Err(_) => Ok(made),
+        }
     }
 
     /// `s` over `range` offset `distance` within `tolerance` on its face's own sheet: main's
@@ -202,7 +285,10 @@ impl<'a> Region<'a> {
             crate::smooth_edges::ANGLE,
             &on_face,
         ) {
-            Ok(o) => Ok(Made { curve: o.curve, deviation: o.deviation, ends: o.ends }),
+            Ok(o) => {
+                let ends = o.ends.iter().map(|e| End { t: e.t, on: Some((e.face, Vec3::from(e.point))) }).collect();
+                Ok(Made { curve: o.curve, deviation: o.deviation, ends })
+            }
             Err(e) if leaves_surface(&e) || crate::body::ops_stopped(&e) => Err(e),
             Err(e) => {
                 stayed.get_or_insert_with(|| e.to_string());
@@ -607,6 +693,7 @@ pub fn offset_on_face_to(
         let before = out.curves.len();
         let ends = matches!(from, OffsetFrom::Edge(_)).then(|| source_ends(&s)).flatten();
         for (made, run) in offsets {
+            let made = region.settled(&s, run, made, distance, tolerance)?;
             // on a smooth region the offset is fitted within `tolerance` of the surface: a point that
             // near a face (capped, `on_face_reading`) is on it; on a face alone, main's reading
             let inside = |span: [f64; 2]| {
@@ -969,9 +1056,7 @@ fn check_on_faces(region: &Region<'_>, curve: &brep::Curve, [a, b]: [f64; 2]) ->
         return Err(KernelError::Invalid("offset curve: the curve's interval is empty".into()));
     }
     for k in 0..=SAMPLES {
-        let p = c
-            .point(a + (b - a) * k as f64 / SAMPLES as f64)
-            .ok_or_else(|| KernelError::Failed("offset curve: the curve does not evaluate".into()))?;
+        let p = c.point(sample([a, b], k)).ok_or_else(|| KernelError::Failed("offset curve: the curve does not evaluate".into()))?;
         if !region.holds_any(p) {
             return Err(KernelError::Invalid(format!("offset curve: the curve is not on the face (at {:.4}, {:.4}, {:.4})", p.x, p.y, p.z)));
         }
@@ -979,13 +1064,23 @@ fn check_on_faces(region: &Region<'_>, curve: &brep::Curve, [a, b]: [f64; 2]) ->
     Ok(())
 }
 
+/// The parameter of sample `k` of [`SAMPLES`] of a curve over `[a, b]`.
+fn sample([a, b]: [f64; 2], k: usize) -> f64 {
+    if k >= SAMPLES { b } else { a + (b - a) * k as f64 / SAMPLES as f64 }
+}
+
+/// The parameters [`cut`] reads a curve at over `range`.
+fn samples(range: [f64; 2]) -> impl Iterator<Item = f64> {
+    (0..=SAMPLES).map(move |k| sample(range, k))
+}
+
 /// The parts of `curve` over `[a, b]` inside the faces, each cut where it crosses their boundary
 /// (the kernel's `face_crossing` between samples), and whether anything was cut off. `inside` gives
 /// the test of a point of the curve whose parameter is in the span given.
 fn cut<T: Fn(Vec3) -> bool>(inside: &impl Fn([f64; 2]) -> T, curve: &brep::Curve, [a, b]: [f64; 2]) -> Result<(Vec<[f64; 2]>, bool)> {
     let c = ExactCurve::read(curve).map_err(|e| KernelError::Failed(format!("offset curve: {e}")))?;
-    let at = |k: usize| a + (b - a) * k as f64 / SAMPLES as f64;
-    let valid: Vec<bool> = (0..=SAMPLES).map(|k| c.point(at(k)).is_some_and(inside([at(k); 2]))).collect();
+    let at = |k: usize| sample([a, b], k);
+    let valid: Vec<bool> = samples([a, b]).map(|t| c.point(t).is_some_and(inside([t; 2]))).collect();
     let edge = |out: f64, inn: f64| c.face_crossing(out, inn, &inside([out.min(inn), out.max(inn)]));
     let mut pieces = Vec::new();
     let mut k = 0;

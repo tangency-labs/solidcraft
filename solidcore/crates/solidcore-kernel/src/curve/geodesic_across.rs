@@ -205,6 +205,46 @@ pub fn geodesic_offset_across(
     })
 }
 
+/// Where the geodesics of [`geodesic_offset_across`] end from the curve at `params`, in that order,
+/// for a caller that asks between the stations its offset was made from ([`AcrossFaces::ends`]);
+/// none for one that leaves the faces.
+///
+/// # Errors
+/// As [`geodesic_offset_across`]'s but the fit's and a geodesic's leaving.
+#[allow(clippy::too_many_arguments)]
+pub fn geodesic_ends_across(
+    k: &Kernel,
+    curve: &Curve,
+    params: &[f64],
+    faces: &[(&Surface, Extent2d)],
+    joined: &[Vec<usize>],
+    on_face: &dyn Fn(usize, Point3) -> bool,
+    distance: f64,
+    side: Side,
+    tolerance: f64,
+    max_legs: usize,
+) -> Result<Vec<Option<StationEnd>>> {
+    let across = Across {
+        k,
+        curve,
+        faces,
+        on_face,
+        max_legs,
+        joined,
+        distance,
+        side,
+        tolerance,
+    };
+    params
+        .iter()
+        .map(|&t| match across.end_at(t, &mut false) {
+            Ok((point, _, face)) => Ok(Some(StationEnd { t, point, face })),
+            Err(e) if is_leaving(&e) => Ok(None),
+            Err(e) => Err(e),
+        })
+        .collect()
+}
+
 /// Whether the geodesics of [`geodesic_offset_across`] stay on the faces over a sliver of the
 /// curve, `interval`, which a caller looking for the runs that stay asks of many: shot at its two
 /// ends alone, to the same settling, with no fit between them (over a sliver the offset's
