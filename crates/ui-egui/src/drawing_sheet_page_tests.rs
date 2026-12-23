@@ -9530,7 +9530,7 @@ fn an_automatic_centre_line_is_picked_hidden_and_shown_again() {
     crate::context_menu::pick(&mut h.app, "Hide Center Line").unwrap();
     settle(&mut h);
     assert!(auto_marks_drawn(&mut h).is_empty());
-    crate::context_menu::pick(&mut h.app, "Undo").unwrap();
+    h.app.run("edit.undo", json!({})).unwrap();
     settle(&mut h);
     assert_eq!(auto_marks_drawn(&mut h).len(), 1, "Undo draws the line again");
 
