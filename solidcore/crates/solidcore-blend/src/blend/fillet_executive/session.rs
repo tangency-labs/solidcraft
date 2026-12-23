@@ -135,9 +135,9 @@ thread_local! {
     static FEATURES_KEPT_IN_FILLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// `f`, with the bosses and holes a concave edge's blend reaches kept in it (solidcraft#36808):
-/// a boss stands out of the fill, a hole runs on up through it. For a caller whose blend was
-/// made without this and lost one.
+/// `f`, with [`FilletSession::set_keep_features_in_fills`] on in every blend it makes from the
+/// start (solidcraft#36808). For a caller whose blend was made without it and lost a boss or a
+/// hole.
 pub fn with_features_kept_in_fills<T>(f: impl FnOnce() -> T) -> T {
     struct Restore(bool);
     impl Drop for Restore {
@@ -151,7 +151,7 @@ pub fn with_features_kept_in_fills<T>(f: impl FnOnce() -> T) -> T {
 }
 
 /// Whether [`with_features_kept_in_fills`] is running on this thread.
-fn features_kept_in_fills() -> bool {
+pub(super) fn features_kept_in_fills() -> bool {
     FEATURES_KEPT_IN_FILLS.with(std::cell::Cell::get)
 }
 
@@ -4393,6 +4393,15 @@ impl<'target> FilletSession<'target> {
     /// it, so set it after preparing the edges.
     pub fn set_do_piecewise_merge(&mut self, do_piecewise_merge: bool) {
         self.executive.options.piecewise_merge = do_piecewise_merge;
+    }
+
+    /// Not upstream: whether `DoFilleting` also keeps the pins and holes standing in the band
+    /// of a concave round, which fills the corner over them: a pin's own walls cut the round,
+    /// and a hole's walls are continued up to it. Without it such a feature is left to the
+    /// merge, which may take it out with no error. `SetFilletParameters` resets it, so set it
+    /// after preparing the edges.
+    pub fn set_keep_features_in_fills(&mut self, keep: bool) {
+        self.executive.options.keep_in_fills = keep;
     }
 
     /// `SmEdge::GetBlendEdgeuse` of a target edge.
