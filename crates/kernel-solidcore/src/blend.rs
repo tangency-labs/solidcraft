@@ -885,7 +885,7 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
 
     fn keeps_features(&self, joined: &Body) -> Result<bool> {
         let (Some((e, reach, first)), Some(before), Some(after)) = (self.beside, self.body.ops_body(), joined.ops_body()) else { return Ok(true) };
-        let lost = solidcore_ops::lost_beside(&before.0, &before.1, e, reach, &after.0)
+        let lost = solidcore_ops::lost_beside(&before.0, &before.1, e, reach, true, &after.0)
             .map_err(|err| crate::body::ops_failure("checking the pins and holes beside the edge", err))?;
         if first.get().is_none() {
             first.set(lost);

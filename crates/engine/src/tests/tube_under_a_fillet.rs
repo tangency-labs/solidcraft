@@ -25,35 +25,66 @@ fn a_fillet_over_a_tube_leaves_nothing_in_its_bores() {
     assert!((volume(&mut s) - before).abs() < 1e-9, "the part is as it was");
 }
 
-/// A wall leaning 50° over a floor, and a hole right through the floor whose cut ends 1 above it,
-/// so it nicks the wall too. A chamfer of 2 along the wall's foot runs over the hole and keeps it
-/// open: the chamfer adds its own triangle less the hole's column through it. While it is built,
+/// A block 30 long and 12 deep under a wall 10 long, `wall` degrees from the floor, over it.
+fn leaning(s: &mut Session, wall: f64) {
+    let lean = wall.to_radians();
+    let top = [-10.0 * lean.det_cos(), 10.0 * lean.det_sin()];
+    run(s, "sketch.create", json!({"plane": "YZ", "name": "S"}));
+    run(s, "sketch.line", json!({"points": [[-25, -12], [25, -12], [25, top[1]], top, [0, 0], [-25, 0]], "closed": true}));
+    run(s, "solid.extrude", json!({"sketch": "S", "distance": 30, "body_name": "B"}));
+}
+
+/// Walls leaning over a floor, and a hole right through the floor whose cut ends above it, so it
+/// nicks the wall too: a chamfer along the wall's foot runs over the hole and keeps it open. The
+/// chamfer adds its own triangle less the hole's column through it. While the first is built,
 /// material reaches below the floor and is trimmed off again, which is no reason to refuse it.
 #[test]
 fn a_chamfer_over_a_hole_that_nicks_the_wall_is_built() {
-    let mut s = Session::default();
-    let lean = 50_f64.to_radians();
-    let top = [-10.0 * lean.det_cos(), 10.0 * lean.det_sin()];
-    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S"}));
-    run(&mut s, "sketch.line", json!({"points": [[-25, -12], [25, -12], [25, top[1]], top, [0, 0], [-25, 0]], "closed": true}));
-    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 30, "body_name": "B"}));
-    run(&mut s, "solid.cylinder", json!({"radius": 0.5, "height": 15, "base": [12, -1.25, -14], "axis": [0, 0, 1], "operation": "cut"}));
-    let before = volume(&mut s);
-    run(&mut s, "solid.chamfer", json!({"edges": [[3, 0, 0]], "distance": 2}));
-    // the hole's column in strips across it, each `y` from the foot: up to the wall, or to the
-    // chamfer, whichever is lower
-    let strips = 20_000_u32;
-    let column: f64 = (0..strips)
-        .map(|i| {
-            let across = (f64::from(i) + 0.5) / f64::from(strips) - 0.5;
-            let y = 1.25 - across;
-            let height = (y * lean.det_tan()).min((2.0 - y) * lean.det_sin() / (1.0 - lean.det_cos()));
-            2.0 * (0.25 - across * across).sqrt() * height / f64::from(strips)
-        })
-        .sum();
-    let added = volume(&mut s) - before;
-    let expected = 0.5 * 2.0 * 2.0 * lean.det_sin() * 30.0 - column;
-    assert!((added - expected).abs() < 1e-4, "{added} against {expected}");
+    // the wall's angle, the chamfer, the hole's radius and how far its middle is from the foot,
+    // and how high its cut ends
+    for (wall, d, r, off, end) in [(50.0, 2.0, 0.5, 1.25, 1.0), (50.0, 2.5, 0.5, 1.25, 1.0), (70.0, 2.5, 0.8, 1.1, 1.0), (70.0, 2.5, 0.5, 0.98, 2.0)]
+    {
+        let mut s = Session::default();
+        leaning(&mut s, wall);
+        run(&mut s, "solid.cylinder", json!({"radius": r, "height": 14.0 + end, "base": [12, -off, -14], "axis": [0, 0, 1], "operation": "cut"}));
+        let before = volume(&mut s);
+        run(&mut s, "solid.chamfer", json!({"edges": [[3, 0, 0]], "distance": d}));
+        let lean = f64::to_radians(wall);
+        // the hole's column in strips across it, each `y` from the foot: up to the wall, or to the
+        // chamfer, whichever is lower
+        let strips = 20_000_u32;
+        let column: f64 = (0..strips)
+            .map(|i| {
+                let across = r * (2.0 * (f64::from(i) + 0.5) / f64::from(strips) - 1.0);
+                let y = off - across;
+                let height = (y * lean.det_tan()).min((d - y) * lean.det_sin() / (1.0 - lean.det_cos())).max(0.0);
+                2.0 * (r * r - across * across).sqrt() * height * 2.0 * r / f64::from(strips)
+            })
+            .sum();
+        let added = volume(&mut s) - before;
+        let expected = 0.5 * d * d * lean.det_sin() * 30.0 - column;
+        assert!((added - expected).abs() < 1e-4, "{wall}, {d}, {off}: {added} against {expected}");
+    }
+}
+
+/// A tube 0.5 high under a wall leaning 50° over it, its bore closed 0.5 below the floor. The
+/// bore's cut ends 1 above the tube, so it nicks the wall. A chamfer of 3 covers the tube, its bore
+/// and the nick: the part is the chamfered one with no tube. Taken for a hole to
+/// keep, the nick left an empty space as wide as the tube inside the part (3.12 mm³).
+#[test]
+fn a_chamfer_over_a_tube_whose_bore_nicks_the_wall_leaves_no_space() {
+    let chamfered = |tube: bool| {
+        let mut s = Session::default();
+        leaning(&mut s, 50.0);
+        if tube {
+            run(&mut s, "solid.cylinder", json!({"radius": 0.9, "height": 1.5, "base": [12, -1.3, -1], "axis": [0, 0, 1], "operation": "join"}));
+            run(&mut s, "solid.cylinder", json!({"radius": 0.4, "height": 2, "base": [12, -1.3, -0.5], "axis": [0, 0, 1], "operation": "cut"}));
+        }
+        run(&mut s, "solid.chamfer", json!({"edges": [[3, 0, 0]], "distance": 3}));
+        volume(&mut s)
+    };
+    let (built, plain) = (chamfered(true), chamfered(false));
+    assert!((built - plain).abs() < 1e-6, "{built} against {plain}");
 }
 
 /// `chamfer-filled-tube-bore-0.70.0.sc`, saved by SolidCraft 0.70.0 (`solidcraft-cli run --save`):

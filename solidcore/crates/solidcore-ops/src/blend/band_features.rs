@@ -19,8 +19,9 @@
 //! A concave edge's chamfer that lost one is made once more with the kernel keeping what stands
 //! in the fill ([`with_features_kept_in_fills`]): the boss stands out of it, the hole runs on up
 //! through it. Refused only where that does not build either, or still loses one. A round that
-//! lost one is refused. A tube lower than the fill, its bore closed at the bottom, is covered with
-//! its bore, as before.
+//! lost one is refused. A chamfer higher than a tube with a blind bore covers the bore with it, as
+//! it always has, and the nick the bore's cut left in the face above. A pocket in the top of a
+//! boss that stands out of a chamfer is kept.
 //!
 //! Watched are rounds of one size along each edge (constant radius, chord length, and
 //! curvature-continuous, solidcraft#36692) without setbacks or edge turns, rounds between two
@@ -79,8 +80,8 @@ pub fn with_losses_unread<T>(f: impl FnOnce() -> T) -> T {
 
 /// The hole or boss of `body` beside its edge `edge` (an index in `order.edges`) that `made`,
 /// `body` with that edge blended, lost, or lost a piece of: its kind and the middle of its rim.
-/// Watched are those within `reach` of the edge, read as [`round_over`] reads them. `None` where
-/// none is lost, or none can be read.
+/// Watched are those within `reach` of the edge, read as [`round_over`] reads them for a chamfer
+/// or a round. `None` where none is lost, or none can be read.
 ///
 /// # Errors
 /// A cancellation, and running out of fuel.
@@ -89,6 +90,7 @@ pub fn lost_beside(
     order: &Order,
     edge: usize,
     reach: f64,
+    chamfer: bool,
     made: &Body,
 ) -> Result<Option<(BandFeatureKind, [f64; 3])>> {
     let Ok((copy, input)) = body.copy_with_order(order) else {
@@ -110,9 +112,13 @@ pub fn lost_beside(
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
         Ok(None) | Err(_) => return Ok(None),
     };
-    let watched = watch(&copy, islands)?;
-    let covered = covered(made, &watched)?;
-    Ok(first_lost(made, &watched, &covered)?.map(|w| (w.kind, [w.at.x, w.at.y, w.at.z])))
+    let watched = watch(&copy, islands, chamfer)?;
+    let closed = if chamfer {
+        covered(&over(made, &watched)?)
+    } else {
+        Vec::new()
+    };
+    Ok(first_lost(made, &watched, &closed)?.map(|w| (w.kind, [w.at.x, w.at.y, w.at.z])))
 }
 
 /// The sizes [`round_over`] reads the bands of a round of `kind` from: `sizes` one for every
@@ -158,7 +164,7 @@ pub(super) fn round_bands(
 /// a boss's in its material; an island whose first probe reads otherwise is not watched, nor is
 /// any other probe that reads otherwise than the first), the blend is made as before on a copy
 /// (`normal`, given the copy and its order), and the probes are classified again. An island with
-/// a probe read on the other side was lost, or a piece of it. In a fill a chamfer is then made
+/// a probe read on the other side was lost, or a piece of it. In a fill the blend is then made
 /// again keeping it; if that is refused, or loses one too, or the band is a convex edge's, the
 /// blend is refused ([`Error::BandFeatureLost`]) and the body left as it was. A probe read On,
 /// or one that cannot be read, keeps the blend as main makes it. Otherwise the blend stands, its
@@ -222,33 +228,42 @@ pub(super) fn round_over<T>(
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
         Ok(None) | Err(_) => return Ok(None),
     };
-    let watched = watch(&copy, islands)?;
-    if watched.is_empty() {
+    let watched = watch(&copy, islands, chamfer)?;
+    if watched.probes.is_empty() {
         return Ok(None);
     }
     // the round as before, on a fresh copy (the search above may have built trims on its own),
     // and how often the body had been opened to change when it was taken
     let (plain, plain_order, seen) = body.copy_counted_with_order(&order)?;
     let made = normal(&plain, &plain_order)?;
+    // a chamfer that covers a tube whole closes its bore with it, as it always has
     let covers = if chamfer {
-        covered(&plain, &watched)?
+        over(&plain, &watched)?
     } else {
         Vec::new()
     };
-    let Some(lost) = first_lost(&plain, &watched, &covers)? else {
+    let closed = &covered(&covers);
+    let Some(lost) = first_lost(&plain, &watched, closed)? else {
         return install(body, &plain, seen, made);
     };
-    // the chamfer once more with what stands in a fill kept: only what the blend above loses gets
+    // the blend once more with what stands in a fill kept: only what the blend above loses gets
     // here, so nothing it builds right is made another way
-    if chamfer && watched.iter().any(|w| w.fills) {
+    if chamfer && watched.probes.iter().any(|w| w.fills) {
         let (kept, kept_order, seen) = body.copy_counted_with_order(&order)?;
         match with_features_kept_in_fills(|| normal(&kept, &kept_order)) {
             Ok(made) => {
-                // what the chamfer covers it covers still: the kernel leaves the space over a pin
+                // what the blend covers it covers still: the kernel leaves the space over a pin
                 // or a tube that stands lower than the fill empty
-                let still = covered(&kept, &watched)?;
-                let opened = covers.iter().zip(&still).any(|(was, now)| *was && !now);
-                if !opened && first_lost(&kept, &watched, &covers)?.is_none() {
+                let still = over(&kept, &watched)?;
+                let opened =
+                    covers
+                        .iter()
+                        .flatten()
+                        .zip(still.iter().flatten())
+                        .any(|(was, now)| {
+                            *was == Some(PointClass::Inside) && *now == Some(PointClass::Outside)
+                        });
+                if !opened && first_lost(&kept, &watched, closed)?.is_none() {
                     return install(body, &kept, seen, made);
                 }
             }
@@ -274,134 +289,184 @@ struct Watched {
     at: solidcore::math::Point3,
     probe: solidcore::math::Point3,
     fills: bool,
-    /// A point a little over a pin's or a tube's top ([`BandIsland::over`]).
-    over: Option<solidcore::math::Point3>,
+    /// Its island, an index in [`Watch::tops`].
+    island: usize,
+    /// For a pocket in a boss's top, the point over its mouth: the pocket is lost only where it is
+    /// filled with the mouth clear of the blend.
+    mouth: Option<solidcore::math::Point3>,
+}
+
+/// The probes of the islands in the bands, and what stands out of each in a fill.
+struct Watch {
+    probes: Vec<Watched>,
+    /// By island, the points clear of the body over its top ([`BandIsland::over`]) or, for a nick a
+    /// tube stands under, over that tube ([`BandIsland::below`]): none for a plain hole, and none
+    /// outside a fill.
+    tops: Vec<Vec<solidcore::math::Point3>>,
+}
+
+/// `p` as [`Body::classify_points`] takes it.
+fn point(p: &solidcore::math::Point3) -> [f64; 3] {
+    [p.x, p.y, p.z]
+}
+
+/// The sides of `points` on `body`: `None` for one that cannot be read, or where none can.
+///
+/// # Errors
+/// A classification's cancellation, and running out of fuel.
+fn sides(body: &Body, points: &[[f64; 3]]) -> Result<Vec<Option<PointClass>>> {
+    if points.is_empty() {
+        return Ok(Vec::new());
+    }
+    let read = match body.classify_points(points) {
+        Ok(read) => read,
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Err(_) => return Ok(vec![None; points.len()]),
+    };
+    read.into_iter()
+        .map(|side| match side {
+            Ok(side) => Ok(Some(side)),
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+            Err(_) => Ok(None),
+        })
+        .collect()
 }
 
 /// The probes of `islands` in `body` as it comes in: a hole's in its void, a boss's in its
-/// material.
+/// material, and for a `chamfer` a pocket's in its void with its mouth clear.
 ///
 /// # Errors
 /// A classification's cancellation, and running out of fuel.
-fn watch(body: &Body, islands: Vec<BandIsland>) -> Result<Vec<Watched>> {
+fn watch(body: &Body, islands: Vec<BandIsland>, chamfer: bool) -> Result<Watch> {
     // all are read in one call: the body is prepared for classifying once, not once a probe
     let asked: Vec<[f64; 3]> = islands
         .iter()
-        .flat_map(|i| std::iter::once(&i.probe).chain(&i.around))
-        .map(|p| [p.x, p.y, p.z])
+        .flat_map(|i| {
+            let pockets = i.pockets.iter().flat_map(|(inner, mouth)| [inner, mouth]);
+            let below = i
+                .below
+                .iter()
+                .flat_map(|(foot, up)| [foot].into_iter().chain(up));
+            std::iter::once(&i.probe)
+                .chain(&i.around)
+                .chain(pockets)
+                .chain(&i.over)
+                .chain(below)
+        })
+        .map(point)
         .collect();
-    let mut read = match body.classify_points(&asked) {
-        Ok(read) => read.into_iter(),
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-        Err(_) => return Ok(Vec::new()),
-    };
-    let mut watched = Vec::new();
-    for island in islands {
-        let (at, fills, over) = (island.at, island.fills, island.over);
-        let first = read.next();
+    let mut read = sides(body, &asked)?.into_iter();
+    let mut probes = Vec::new();
+    let mut tops = Vec::new();
+    for (index, island) in islands.into_iter().enumerate() {
+        let (at, fills) = (island.at, island.fills);
+        let first = read.next().flatten();
         let around: Vec<_> = read.by_ref().take(island.around.len()).collect();
-        let kind = match first {
-            Some(Ok(PointClass::Outside)) => BandFeatureKind::Hole,
-            Some(Ok(PointClass::Inside)) => BandFeatureKind::Boss,
-            Some(Err(e @ (Error::Cancelled | Error::OutOfFuel { .. }))) => return Err(e),
-            _ => continue,
-        };
-        watched.push(Watched {
-            kind,
-            at,
-            probe: island.probe,
-            fills,
-            over,
-        });
-        for (probe, side) in island.around.into_iter().zip(around) {
-            let same = match side {
-                Ok(PointClass::Outside) => kind == BandFeatureKind::Hole,
-                Ok(PointClass::Inside) => kind == BandFeatureKind::Boss,
-                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-                Ok(_) | Err(_) => false,
-            };
-            if same {
-                watched.push(Watched {
-                    kind,
-                    at,
-                    probe,
-                    fills,
-                    over,
-                });
+        let mut pockets = Vec::new();
+        for (inner, mouth) in island.pockets {
+            let clear = [read.next().flatten(), read.next().flatten()];
+            if chamfer && fills && clear == [Some(PointClass::Outside); 2] {
+                pockets.push((inner, mouth));
             }
         }
-    }
-    Ok(watched)
-}
-
-/// Which of `watched` `made` has material over ([`Watched::over`]) in a fill: a pin or a tube that
-/// stands lower than the blend beside it. One that cannot be read is taken as not covered.
-///
-/// # Errors
-/// A classification's cancellation, and running out of fuel.
-fn covered(made: &Body, watched: &[Watched]) -> Result<Vec<bool>> {
-    let over: Vec<(usize, [f64; 3])> = watched
-        .iter()
-        .enumerate()
-        .filter(|(_, w)| w.fills)
-        .filter_map(|(i, w)| w.over.map(|p| (i, [p.x, p.y, p.z])))
-        .collect();
-    let mut covered = vec![false; watched.len()];
-    if over.is_empty() {
-        return Ok(covered);
-    }
-    let asked: Vec<[f64; 3]> = over.iter().map(|&(_, p)| p).collect();
-    let read = match made.classify_points(&asked) {
-        Ok(read) => read,
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-        Err(_) => return Ok(covered),
-    };
-    for ((i, _), now) in over.into_iter().zip(read) {
-        match now {
-            Ok(now) => {
-                if let Some(c) = covered.get_mut(i) {
-                    *c = now == PointClass::Inside;
+        let mut top: Vec<_> = island
+            .over
+            .into_iter()
+            .filter(|_| read.next().flatten() == Some(PointClass::Outside))
+            .collect();
+        let mut standing = !island.below.is_empty();
+        let mut above = Vec::new();
+        for (_, up) in island.below {
+            standing &= read.next().flatten() == Some(PointClass::Inside);
+            for p in up {
+                if read.next().flatten() == Some(PointClass::Outside) {
+                    above.push(p);
                 }
             }
-            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-            Err(_) => {}
+        }
+        if standing && first == Some(PointClass::Outside) {
+            top.extend(above);
+        }
+        tops.push(if fills { top } else { Vec::new() });
+        let kind = match first {
+            Some(PointClass::Outside) => BandFeatureKind::Hole,
+            Some(PointClass::Inside) => BandFeatureKind::Boss,
+            _ => continue,
+        };
+        let same = around
+            .iter()
+            .zip(&island.around)
+            .filter(|&(side, _)| *side == first)
+            .map(|(_, &probe)| probe);
+        for probe in std::iter::once(island.probe).chain(same) {
+            probes.push(Watched {
+                kind,
+                at,
+                probe,
+                fills,
+                island: index,
+                mouth: None,
+            });
+        }
+        for (inner, mouth) in pockets {
+            probes.push(Watched {
+                kind: BandFeatureKind::Hole,
+                at,
+                probe: inner,
+                fills,
+                island: index,
+                mouth: Some(mouth),
+            });
         }
     }
-    Ok(covered)
+    Ok(Watch { probes, tops })
 }
 
-/// The first of `watched` whose probe `made` has on the other side. A tube's bore whose end is
-/// `covered` ([`covered()`]) is closed with it, not lost.
+/// The sides on `made` of the points over each island's top ([`Watch::tops`]).
 ///
 /// # Errors
 /// A classification's cancellation, and running out of fuel.
-fn first_lost<'a>(
-    made: &Body,
-    watched: &'a [Watched],
-    covered: &[bool],
-) -> Result<Option<&'a Watched>> {
-    let asked: Vec<[f64; 3]> = watched
+fn over(made: &Body, watch: &Watch) -> Result<Vec<Vec<Option<PointClass>>>> {
+    let asked: Vec<[f64; 3]> = watch.tops.iter().flatten().map(point).collect();
+    let mut read = sides(made, &asked)?.into_iter();
+    Ok(watch
+        .tops
         .iter()
-        .map(|w| [w.probe.x, w.probe.y, w.probe.z])
+        .map(|top| read.by_ref().take(top.len()).collect())
+        .collect())
+}
+
+/// Which islands stand lower than the fill beside them, by [`over`]'s sides: a pin or a tube with
+/// material over its whole top. One that cannot be read is taken as not covered.
+fn covered(over: &[Vec<Option<PointClass>>]) -> Vec<bool> {
+    over.iter()
+        .map(|top| !top.is_empty() && top.iter().all(|o| *o == Some(PointClass::Inside)))
+        .collect()
+}
+
+/// The first of `watch`'s probes that `made` has on the other side: a pocket's
+/// ([`Watched::mouth`]) only with its mouth clear, and no hole's in an island `closed` says may be
+/// closed (none, where it is empty). A probe read On, or not read at all, is no loss: it keeps the
+/// round as main makes it.
+///
+/// # Errors
+/// A classification's cancellation, and running out of fuel.
+fn first_lost<'a>(made: &Body, watch: &'a Watch, closed: &[bool]) -> Result<Option<&'a Watched>> {
+    let probes: Vec<[f64; 3]> = watch.probes.iter().map(|w| point(&w.probe)).collect();
+    let mouths: Vec<[f64; 3]> = watch
+        .probes
+        .iter()
+        .filter_map(|w| w.mouth.as_ref().map(point))
         .collect();
-    // only a probe read on the other side is a loss: one read On, or not read at all (a
-    // classification that fails), keeps the round as main makes it
-    let read = match made.classify_points(&asked) {
-        Ok(read) => read,
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-        Err(_) => Vec::new(),
-    };
-    for (i, (w, now)) in watched.iter().zip(read).enumerate() {
-        let now = match now {
-            Ok(now) => now,
-            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-            Err(_) => continue,
+    let mut over = sides(made, &mouths)?.into_iter();
+    for (w, now) in watch.probes.iter().zip(sides(made, &probes)?) {
+        let clear = match w.mouth {
+            Some(_) => over.next().flatten() == Some(PointClass::Outside),
+            None => !closed.get(w.island).copied().unwrap_or(false),
         };
         let lost = match w.kind {
-            BandFeatureKind::Hole => {
-                now == PointClass::Inside && !covered.get(i).copied().unwrap_or(false)
-            }
-            BandFeatureKind::Boss => now == PointClass::Outside,
+            BandFeatureKind::Hole => now == Some(PointClass::Inside) && clear,
+            BandFeatureKind::Boss => now == Some(PointClass::Outside),
         };
         if lost {
             return Ok(Some(w));

@@ -140,7 +140,17 @@ pub fn islands_in_band<S: Copy + Into<BandSize>>(
                         continue;
                     }
                     if let Some(island) = probe(k, b, faces, &rim)? {
-                        found.push(BandIsland { fills, ..island });
+                        // (where it cannot be read, no tube is taken to stand there)
+                        let below = match below(k, b, &island, &rim, e, face) {
+                            Ok(below) => below,
+                            Err(e) if e.is_cancelled() => return Err(e),
+                            Err(_) => Vec::new(),
+                        };
+                        found.push(BandIsland {
+                            below,
+                            fills,
+                            ..island
+                        });
                     }
                 }
             }
@@ -259,9 +269,19 @@ pub struct BandIsland {
     /// More of them, by the far face's own rim: a round can cover the middle of a short boss's
     /// top and not its far side (solidcraft#36825).
     pub around: Vec<Point3>,
-    /// A point a little above the highest of its faces that stand out of the face its rim is on:
-    /// over a boss's top, or the end of a tube with a bore. `None` for a plain hole.
-    pub over: Option<Point3>,
+    /// Points a little above the highest of its faces that stand out of the face its rim is on,
+    /// at its middle and along its edges: over a boss's top, or the end of a tube with a bore.
+    /// None for a plain hole.
+    pub over: Vec<Point3>,
+    /// For each face lower than that one that looks the same way, a point a little above it and
+    /// the point over it at the height of [`BandIsland::over`]: in the void of a pocket in a
+    /// boss's top, and over its mouth.
+    pub pockets: Vec<(Point3, Point3)>,
+    /// For a hole in a flat-bottomed cut, points round its walls, in their material, taken along
+    /// the cut to the other face of the blend's edge: a little above that face, and those above
+    /// it on the way back to the hole's mouth. All of the first in material mean that the cut
+    /// comes out of a tube standing there, and this hole is where it nicked the face above.
+    pub below: Vec<(Point3, [Point3; 2])>,
     /// Whether the band is a concave edge's, whose blend adds material.
     pub fills: bool,
     /// Its far face, which the probe was stepped off.
@@ -312,6 +332,132 @@ fn around(
     }
     Ok(points)
 }
+
+/// [`BandIsland::over`] and [`BandIsland::pockets`] of the island of `faces` whose highest face is
+/// `top`, its height, a point of it and the face; `middle` and `up` a point and the normal of the
+/// face the island stands on. What cannot be read is left out.
+///
+/// # Errors
+/// A cancellation.
+#[allow(clippy::type_complexity)]
+fn above(
+    k: &Kernel,
+    b: &mut Brep,
+    faces: &BTreeSet<FaceId>,
+    (height, inner, top): (f64, Point3, FaceId),
+    (middle, up): (Point3, Vec3),
+    zone: f64,
+) -> Result<(Vec<Point3>, Vec<(Point3, Point3)>)> {
+    let step = up * probe_step(height, zone);
+    let mut over = vec![inner + step];
+    match around(k, b, top, (inner, step), (middle, up)) {
+        Ok(points) => over.extend(points),
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => {}
+    }
+    let mut pockets = Vec::new();
+    for &f in faces {
+        if f == top {
+            continue;
+        }
+        let Ok(p) = face_internal_point(k, b, f) else {
+            continue;
+        };
+        let below = height - (p - middle).dot(up);
+        let Some(fu) = crate::topology::face::p2::outer_faceuse(b, f)? else {
+            continue;
+        };
+        let Ok(Some(normal)) = face_normal_at_point(k, b, f, p, b.tolerance(), fu) else {
+            continue;
+        };
+        if below > 2.0 * zone && normal.value.dot(up) > LOOKS_UP {
+            pockets.push((p + up * probe_step(below, zone), p + up * below + step));
+        }
+    }
+    Ok((over, pockets))
+}
+
+/// [`BandIsland::below`] of `island`, its `rim` on `face`, beside the blended edge `e`: none where
+/// the edge's other face is no plane the island's cut runs to.
+///
+/// # Errors
+/// A failed read, and a cancellation.
+fn below(
+    k: &Kernel,
+    b: &mut Brep,
+    island: &BandIsland,
+    rim: &[EdgeId],
+    e: EdgeId,
+    face: FaceId,
+) -> Result<Vec<(Point3, [Point3; 2])>> {
+    let zone = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+    let Some(other) = edge::faces(b, e, None)?.into_iter().find(|f| *f != face) else {
+        return Ok(Vec::new());
+    };
+    let Some(normal) = super::carried_face::plane_normal(k, b, other, b.tolerance())? else {
+        return Ok(Vec::new());
+    };
+    let Some(curve) = b.edge(e)?.curve.as_ref() else {
+        return Ok(Vec::new());
+    };
+    let on_other = curve.evaluate_point(k, edge::interval(b, e)?.evaluate(0.5))?;
+    let step = island.off.length();
+    if step <= 0.0 {
+        return Ok(Vec::new());
+    }
+    let out = island.off * (1.0 / step);
+    let fall = out.dot(normal);
+    if fall.abs() < RUNS_TO {
+        return Ok(Vec::new());
+    }
+    let mut points = Vec::new();
+    for &r in rim {
+        let Some(wall) = edge::faces(b, r, None)?
+            .into_iter()
+            .find(|f| island.faces.contains(f) && *f != island.far)
+        else {
+            continue;
+        };
+        let Some(fu) = crate::topology::face::p2::outer_faceuse(b, wall)? else {
+            continue;
+        };
+        let span = edge::interval(b, r)?;
+        for i in 0..=BELOW_SAMPLES {
+            let Some(curve) = b.edge(r)?.curve.as_ref() else {
+                break;
+            };
+            #[allow(clippy::cast_precision_loss)]
+            let p = curve.evaluate_point(k, span.evaluate(i as f64 / BELOW_SAMPLES as f64))?;
+            let Some(void) = face_normal_at_point(k, b, wall, p, b.tolerance(), fu)? else {
+                continue;
+            };
+            let aside = ((p - island.at).length() * AROUND_STEP).max(2.0 * zone);
+            let p = p - void.value * aside;
+            let far = (on_other - p).dot(normal) / fall;
+            if far <= 8.0 * zone {
+                continue;
+            }
+            let at = |share: f64| p + out * (far * share);
+            let foot = p + out * (far - (far * FOOT_STEP).max(4.0 * zone));
+            points.push((foot, [at(PROBE_STEP), at(0.5)]));
+        }
+    }
+    Ok(points)
+}
+
+/// The least part of a cut's direction along the normal of a face for the cut to run to it.
+const RUNS_TO: f64 = 0.1;
+
+/// How many steps along each edge of a hole's rim [`below`] reads.
+const BELOW_SAMPLES: usize = 4;
+
+/// How far above the other face [`BandIsland::below`]'s first points lie, as a share of the way
+/// from it to the hole.
+const FOOT_STEP: f64 = 1e-3;
+
+/// How nearly along the normal of the face an island stands on a face of it looks to be a
+/// pocket's floor: the cosine of the angle between the two.
+const LOOKS_UP: f64 = 0.9;
 
 /// The length of the step for an island `depth` deep or high: [`PROBE_STEP`] of it, but where
 /// that is within twice `zone`, in which a point reads as on the far face, twice `zone` and at
@@ -371,14 +517,14 @@ fn probe(
     };
     let up = frame.normal.value;
     let mut far: Option<(f64, Point3, FaceId)> = None;
-    let mut top: Option<(f64, Point3)> = None;
+    let mut top: Option<(f64, Point3, FaceId)> = None;
     for &f in &faces {
         let Ok(p) = face_internal_point(k, b, f) else {
             continue;
         };
         let height = (p - middle).dot(up);
-        if height > 0.0 && top.is_none_or(|(best, _)| height > best) {
-            top = Some((height, p));
+        if height > 0.0 && top.is_none_or(|(best, _, _)| height > best) {
+            top = Some((height, p, f));
         }
         let d = height.abs();
         if far.is_none_or(|(best, _, _)| d > best) {
@@ -403,9 +549,10 @@ fn probe(
     }
     let zone = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
     let off = normal.value * (toward.signum() * probe_step(depth, zone));
-    let over = top
-        .filter(|&(height, _)| height > 2.0 * zone)
-        .map(|(height, p)| p + up * probe_step(height, zone));
+    let (over, pockets) = match top.filter(|&(height, _, _)| height > 2.0 * zone) {
+        Some(top) => above(k, b, &faces, top, (middle, up), zone)?,
+        None => (Vec::new(), Vec::new()),
+    };
     // (where they cannot be read the island is still watched by its first probe)
     let around = match around(k, b, f, (p, off), (middle, up)) {
         Ok(around) => around,
@@ -418,6 +565,8 @@ fn probe(
         probe: p + off,
         around,
         over,
+        pockets,
+        below: Vec::new(),
         fills: false,
         far: f,
         off,
