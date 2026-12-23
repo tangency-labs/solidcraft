@@ -979,6 +979,11 @@ pub struct CreateConstraintParams {
     /// is against, a flush along, the others as the parts face now.
     #[serde(default)]
     pub flip: Option<bool>,
+    /// A mate between two planar faces: true brings the two faces' centres together, so b moves
+    /// sideways as well as across the gap. Default: false, b keeps its place in the plane. Any
+    /// other rule or reference is refused.
+    #[serde(default)]
+    pub center_faces: Option<bool>,
     /// The constraint's name. Default: the rule and the first free number (Mate1).
     #[serde(default)]
     pub name: Option<String>,
@@ -997,6 +1002,7 @@ impl<'de> Deserialize<'de> for CreateConstraintParams {
             offset: given(&m, "offset", JointValue::read)?,
             angle: given(&m, "angle", JointValue::read)?,
             flip: flag(&m, "flip")?,
+            center_faces: flag(&m, "center_faces")?,
             name: text(&m, "name")?,
             quiet: flag(&m, "quiet")?,
         })
@@ -1023,6 +1029,11 @@ pub struct EditConstraintParams {
     /// True turns b over: from the new rule's way after a type change, else from how it faces now.
     #[serde(default, deserialize_with = "present")]
     pub flip: Option<bool>,
+    /// A mate between two planar faces: true brings the two faces' centres together (b moves
+    /// sideways as well as across the gap), false leaves b where it is in the plane. Default: as
+    /// it is. Any other rule or reference is refused.
+    #[serde(default, deserialize_with = "present")]
+    pub center_faces: Option<bool>,
     /// The constraint's new name, at most 128 characters once surrounding spaces are cut (the
     /// constraint's own name is taken whatever its length). Blank text changes nothing.
     #[serde(default, deserialize_with = "present")]

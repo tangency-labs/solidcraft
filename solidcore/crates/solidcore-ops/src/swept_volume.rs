@@ -46,8 +46,34 @@ const NO_REACH: Reach<'static> = Reach {
 };
 
 fn refused(r: Refusal) -> Error {
+    if r == Refusal::Cancelled {
+        return stopped();
+    }
     Error::Unsupported(r.reason())
 }
+
+/// What stopped this thread's work: its fuel, or a cancel.
+fn stopped() -> Error {
+    match crate::cancel::current() {
+        Some(token) if !token.is_explicitly_cancelled() => {
+            token
+                .out_of_fuel()
+                .map_or(Error::Cancelled, |(spent, limit)| Error::OutOfFuel {
+                    op: "swept_volume",
+                    spent,
+                    limit,
+                })
+        }
+        _ => Error::Cancelled,
+    }
+}
+
+/// Why a body with an open side, or of several solids, is refused.
+const NOT_ONE_SOLID: &str =
+    "swept volume: the body is not one closed solid (as where a face of it is missing)";
+
+/// Why the kernel's extrusion of a swept region is refused, where it gives no reason itself.
+const NOT_EXTRUDED: &str = "swept volume: the kernel does not extrude the region the section sweeps (as where a hole or a gap in it is close to the tolerance)";
 
 #[allow(clippy::needless_pass_by_value)] // a `map_err` callback
 fn invalid(e: solidcore_record::brep::Invalid) -> Error {
@@ -1123,12 +1149,15 @@ pub fn swept_volume_along(body: &Body, path: &[PathPiece]) -> Result<Body> {
     crate::boolean::union_all(swept)
 }
 
+/// Whether `record` holds one bounded region of material (a sheet bounds none).
+fn one_material(record: &Record) -> bool {
+    record.regions.iter().skip(1).filter(|r| !r.void).count() == 1
+}
+
 /// The ball a body is, if it is one: a solid (one bounded region of material) whose every face
 /// is on one sphere (the same centre and radius in the record), as its `(centre, radius)`.
 fn ball_of(record: &Record) -> Option<([f64; 3], f64)> {
-    // a solid: one bounded region of material (a spherical sheet bounds none)
-    let material = record.regions.iter().skip(1).filter(|r| !r.void).count();
-    if material != 1 {
+    if !one_material(record) {
         return None;
     }
     let mut found: Option<([f64; 3], f64)> = None;
@@ -1238,22 +1267,140 @@ pub fn swept_volume_along_curve(body: &Body, path: &[crate::sweep::Curve]) -> Re
 /// derivatives to lie within a ten-millionth of the motion's size of it
 /// ([`kernel::moves::path`]), and the canal is [`swept_volume_along_curve`]'s.
 ///
+/// A prism (two parallel flat ends and flat sides along their normal) moved in the plane of its
+/// ends (every turn about an axis along their normal, every slide square to it) sweeps its
+/// section's region extruded between its ends: the region's loops are the kernel's
+/// ([`kernel::planar::region_loops`]), from its corners' paths and its edges' envelopes fitted
+/// to a ten-millionth of the motion's size, and extruded ([`crate::prism::extrude_planar_regions`]).
+///
+/// A slit in that region narrower than 40 ten-millionths of the motion's size and no deeper than
+/// about twice that may be closed up **without a refusal or any other sign** (on a 10 mm part,
+/// some 1e-4 mm wide and 2e-4 mm deep). A caller such a slit matters to must look for it.
+///
 /// # Errors
-/// - [`Error::Unsupported`] with the reason: a body other than a ball (its envelope under such
-///   a motion is not built yet), a motion that does not move it, a path that does not fit, and
-///   those of [`swept_volume_along_curve`];
+/// - [`Error::Unsupported`] with the reason: a body that is not one closed solid, one other than
+///   a ball or such a prism (its envelope under such a motion is not built yet), a motion that does not move a ball, a
+///   path that does not fit, a section the kernel refuses, loops not shown to bound what the
+///   section sweeps, a region the kernel does not extrude (a hole in it close to the
+///   tolerance), and those of [`swept_volume_along_curve`] (a prism the motion does not
+///   move sweeps only itself, and is returned as itself);
+/// - [`Error::Cancelled`] and [`Error::OutOfFuel`], asked for all the while the region is built;
 /// - those of [`Body::to_record`].
 pub fn swept_volume_moved(body: &Body, moves: &Moves) -> Result<Body> {
+    let moves = moves.checked().map_err(refused)?;
     let (record, _) = body.to_record()?;
-    let Some((centre, radius)) = ball_of(&record) else {
-        return Err(Error::Unsupported(
-            "swept volume under moves done together: only a ball is swept yet; another solid needs its envelope, not built yet",
-        ));
+    if let Some((centre, radius)) = ball_of(&record) {
+        let tolerance = kernel::moves::tolerance(&moves, centre, radius);
+        let (path, _error) = kernel::moves::path(&moves, centre, tolerance).map_err(refused)?;
+        return swept_volume_along_curve(body, &[sweep_curve(&path)?]);
+    }
+    // the prism is read from its planes and one end's corners: with a wall missing they are the
+    // same, and it would be swept as if it were filled
+    if !(one_material(&record) && body.is_manifold_solid()?) {
+        return Err(Error::Unsupported(NOT_ONE_SOLID));
+    }
+    // a prism moved in the plane of its section: that section's swept region, extruded
+    let mut faces = Vec::with_capacity(record.faces.len());
+    for face in &record.faces {
+        let Some(Loop::Edges { edges }) = face.loops.first() else {
+            return Err(unsupported_moved());
+        };
+        if face.loops.len() != 1 {
+            return Err(unsupported_moved());
+        }
+        let mut corners = Vec::with_capacity(edges.len());
+        for oe in edges {
+            let edge = record.edges.get(oe.edge as usize).ok_or(Error::Exception)?;
+            let [a, b] = edge.vertices;
+            let v = if oe.forward { a } else { b };
+            corners.push(
+                record
+                    .vertices
+                    .get(v as usize)
+                    .ok_or(Error::Exception)?
+                    .point,
+            );
+        }
+        faces.push((surface_of(&face.surface)?, corners));
+    }
+    let Some((plane, polygon, [low, high])) = kernel::planar::prism_of(&faces, &moves) else {
+        return Err(unsupported_moved());
     };
-    let moves = &moves.checked().map_err(refused)?;
-    let tolerance = kernel::moves::tolerance(moves, centre, radius);
-    let (path, _error) = kernel::moves::path(moves, centre, tolerance).map_err(refused)?;
-    swept_volume_along_curve(body, &[sweep_curve(&path)?])
+    // measured at the section's corners, not the plane's origin (the face's surface origin,
+    // which may lie far from the body and loosen it); the corner that reaches or moves furthest,
+    // so the same body gives the same tolerance whichever corner its section starts at
+    let tolerance = polygon
+        .iter()
+        .map(|&c| {
+            kernel::moves::tolerance(&moves, plane.lift(c), kernel::planar::reach(&polygon, c))
+        })
+        .fold(0.0, f64::max);
+    let (loops, _error) =
+        kernel::planar::region_loops_until(&moves, plane, &polygon, tolerance, &|| {
+            crate::cancel::is_cancelled()
+        })
+        .map_err(refused)?;
+    let v2 = |p: [f64; 2]| solidcore_record::Vec2 { x: p[0], y: p[1] };
+    let loop2 = |lp: &[kernel::planar::Seg]| solidcore_record::Loop2 {
+        segs: lp
+            .iter()
+            .map(|s| match *s {
+                kernel::planar::Seg::Line(a, b) => {
+                    solidcore_record::Seg2::Line { a: v2(a), b: v2(b) }
+                }
+                kernel::planar::Seg::Cubic([p0, p1, p2, p3]) => solidcore_record::Seg2::Cubic {
+                    p0: v2(p0),
+                    p1: v2(p1),
+                    p2: v2(p2),
+                    p3: v2(p3),
+                },
+            })
+            .collect(),
+    };
+    let mut regions = Vec::new();
+    for (outer, holes) in kernel::planar::regions_of(&loops).map_err(refused)? {
+        regions.push(solidcore_record::Region2 {
+            outer: loop2(loops.get(outer).ok_or(Error::Exception)?),
+            holes: holes
+                .iter()
+                .map(|&h| loops.get(h).map(|l| loop2(l)).ok_or(Error::Exception))
+                .collect::<Result<_>>()?,
+        });
+    }
+    let v3 = |p: [f64; 3]| solidcore_record::Vec3 {
+        x: p[0],
+        y: p[1],
+        z: p[2],
+    };
+    let sketch = solidcore_record::Plane {
+        origin: v3(plane.origin),
+        x: v3(plane.x),
+        y: v3(plane.y),
+    };
+    let swept = crate::prism::extrude_planar_regions(&sketch, &regions, low, high).map_err(
+        |e| match e {
+            e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::Unsupported(_)) => e,
+            _ => Error::Unsupported(NOT_EXTRUDED),
+        },
+    )?;
+    // every loop is on both ends: the extrusion's own joins and booleans let go of none
+    let (made, _) = swept.to_record()?;
+    let mut on_ends = 0;
+    for face in &made.faces {
+        if kernel::planar::is_end(&surface_of(&face.surface)?, plane) {
+            on_ends += face.loops.len();
+        }
+    }
+    if on_ends != 2 * loops.len() {
+        return Err(Error::Unsupported(NOT_EXTRUDED));
+    }
+    Ok(swept)
+}
+
+fn unsupported_moved() -> Error {
+    Error::Unsupported(
+        "swept volume under moves done together: only a ball, or a prism moved in the plane of its section, is swept yet; another solid needs its envelope, not built yet",
+    )
 }
 
 /// The kernel's certificate that the canal of a ball of `radius` along `path` is embedded: the
