@@ -299,6 +299,21 @@ mod tests {
         assert_eq!(read_context("#20,#23,#22").uncertainty, Some(2e-4));
     }
 
+    /// A context and its unit written with Part 21 short names (#36579) read as the long ones: a
+    /// file in metres is read in metres, with no note that it names no length unit.
+    #[test]
+    fn a_length_unit_written_with_short_names_is_read() {
+        let ex = crate::p21::parse(
+            "ISO-10303-21;HEADER;FILE_SCHEMA(('CONFIG_CONTROL_DESIGN'));ENDSEC;DATA;
+             #1=(LNGUNT()NMDUNT(*)SUNT($,.METRE.));
+             #9=(GMRPCN(3)GUAC((#1))RPRCNT('',''));
+             ENDSEC;END-ISO-10303-21;",
+        )
+        .unwrap();
+        assert_eq!(context(&ex, 9).units.len, 1000.0);
+        assert_eq!(length_unit_note(&ex, 9), None);
+    }
+
     /// A context whose length unit is missing or cannot be sized says what its lengths are read
     /// as; one that names a readable unit says nothing.
     #[test]
