@@ -1,0 +1,1 @@
+offset: a round touching a side along its rail is no longer trimmed at slivers of that side (#37479)
