@@ -11,7 +11,7 @@
 //! therefore one line across the box, cut where it crosses the loops.
 
 use cad_geom::det::DetMath;
-use solidcore_ops::eval_surface::ExactSurface;
+use solidcore_ops::eval_surface::{ExactSurface, Starts};
 use solidcore_record::Vec3;
 use solidcore_record::brep;
 use solidcraft_geom::prelude::*;
@@ -30,6 +30,8 @@ pub use solidcraft_kernel_api::op_values::IsoLine;
 pub(crate) struct FaceTrims<'a> {
     surface: &'a brep::Surface,
     eval: ExactSurface,
+    /// The surface's search grid, made on the first projection and kept for the rest.
+    starts: Starts,
     pub(crate) domain: [[f64; 2]; 2],
     spans: Vec<TrimSpan<'a>>,
 }
@@ -138,7 +140,7 @@ impl<'a> FaceTrims<'a> {
                 spans.push(TrimSpan { curve: None, start: (0.0, p), end: (1.0, q) });
             }
         }
-        Ok(FaceTrims { surface, eval, domain: f.domain, spans })
+        Ok(FaceTrims { surface, eval, starts: Starts::default(), domain: f.domain, spans })
     }
 
     /// The face's own extent in (u, v), including the trims' interior turns.
@@ -178,7 +180,7 @@ impl<'a> FaceTrims<'a> {
     /// The (u, v) of `p` on the face's surface, when it lies within `accept` of it.
     pub(crate) fn uv_of(&self, p: Vec3, accept: f64) -> Option<[f64; 2]> {
         let [[u0, u1], [v0, v1]] = self.domain;
-        let uv = self.eval.project(p, Some([0.5 * (u0 + u1), 0.5 * (v0 + v1)]), accept)?;
+        let uv = self.eval.project_with(&self.starts, p, Some([0.5 * (u0 + u1), 0.5 * (v0 + v1)]), accept)?;
         self.eval.point(uv).filter(|q| q.dist(p) <= accept).map(|_| uv)
     }
 
@@ -186,7 +188,7 @@ impl<'a> FaceTrims<'a> {
     /// there by at most `near`, along its normal (sideways by at most `reach`). `None` for a point
     /// past the surface's own edge, whose nearest point is on that edge with `p` off to the side.
     pub(crate) fn foot_of(&self, p: Vec3, near: f64, reach: f64) -> Option<[f64; 2]> {
-        let uv = self.eval.project(p, None, f64::INFINITY)?;
+        let uv = self.eval.project_with(&self.starts, p, None, f64::INFINITY)?;
         let within = self.eval.point(uv).is_some_and(|q| q.dist(p) <= near);
         (within && self.eval.is_foot(uv, p, reach) == Some(true)).then_some(uv)
     }

@@ -40,6 +40,9 @@ const EDGE_STEPS: usize = 48;
 /// How far off the surface a fitted offset is looked for, in tolerances: the kernel measures the
 /// fit at the middle of each span, and it can bulge a little more beside the middle.
 const FIT_REACH: f64 = 2.0;
+/// The tolerance (mm) a source fitted to the face, as an offset curve is, is taken to have been made
+/// with: Offset Curve's default.
+const SOURCE_FIT: f64 = 0.01;
 
 pub use solidcraft_kernel_api::op_values::OffsetFrom;
 
@@ -86,6 +89,9 @@ pub fn offset_on_face_to(
     let trims = FaceTrims::new(body, face)?;
     let sheet = crate::surfaces::face_sheet(body, face)?;
     let size = body.size().max(1e-9);
+    // A source may be a fitted offset itself. On a small body no more than a thousandth of its size,
+    // so a curve drawn above a small face is not taken as on it.
+    let source_near = (FIT_REACH * SOURCE_FIT).min(size * 1e-3);
     let on = OnFace { trims: &trims, accept: size * 1e-6 + 1e-6, eps: trims.widths(size * 1e-6 + 1e-7) };
     let mut edge_at = None;
     let sources = match from {
@@ -101,7 +107,7 @@ pub fn offset_on_face_to(
             }
             let mut out = Vec::new();
             for (curve, range) in curves {
-                on.check_on_face(curve, *range)?;
+                on.check_on_face(curve, *range, source_near)?;
                 let side = curve_side(curve, *range, sheet.record(), toward, distance, size, on.accept)?;
                 let side = match (flip, side) {
                     (false, side) => side,
@@ -320,8 +326,9 @@ impl OnFace<'_> {
         self.inside(p) || self.trims.foot_of(p, near, self.accept).is_some_and(|uv| self.trims.contains(uv, self.eps))
     }
 
-    /// Refused unless the curve lies on the face at every sample.
-    fn check_on_face(&self, curve: &brep::Curve, [a, b]: [f64; 2]) -> Result<()> {
+    /// Refused unless the curve lies on the face at every sample, or off it by at most `near`
+    /// ([`Self::over`]); the kernel drops each station onto the surface.
+    fn check_on_face(&self, curve: &brep::Curve, [a, b]: [f64; 2], near: f64) -> Result<()> {
         let c = ExactCurve::read(curve).map_err(|e| KernelError::Invalid(format!("offset curve: {e}")))?;
         if !(a.is_finite() && b.is_finite() && b > a) {
             return Err(KernelError::Invalid("offset curve: the curve's interval is empty".into()));
@@ -330,7 +337,7 @@ impl OnFace<'_> {
             let p = c
                 .point(a + (b - a) * k as f64 / SAMPLES as f64)
                 .ok_or_else(|| KernelError::Failed("offset curve: the curve does not evaluate".into()))?;
-            if !self.inside(p) {
+            if !self.over(p, near) {
                 return Err(KernelError::Invalid(format!("offset curve: the curve is not on the face (at {:.4}, {:.4}, {:.4})", p.x, p.y, p.z)));
             }
         }

@@ -168,6 +168,44 @@ fn offset_curve_up_a_cylinder_at_the_default_tolerance_is_one_circle() {
     assert!((total - std::f64::consts::TAU * 40.0).abs() <= std::f64::consts::TAU * bound, "{total}");
 }
 
+/// #37082, an offset of an offset: the cylinder's rim offset 10 and that curve offset 10 again on the
+/// same side is the circle at z = 20, though the first offset bulges off the side within its
+/// tolerance. A circle 0.05 off the side (radius 40.05) is still not on the face, whatever the
+/// tolerance asked.
+#[test]
+fn offset_curve_of_an_offset_curve_on_a_cylinder_is_the_circle_twice_as_far() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 40, "height": 100, "body_name": "Cyl"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10, "name": "Wide"}));
+    let wide = run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 40.05}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "First"}));
+    let r = run(&mut s, "surface.offset_curve", json!({"face": [-40, 0, 50], "body": "Cyl", "from": {"edge": [-40, 0, 0]}, "distance": 10}));
+    let first = r["wires"][0].as_str().unwrap().to_string();
+    // The case is a source farther off the side than the face's own reading, a millionth of the
+    // body's size (1.5e-4).
+    let off = wire_points(&s, &r, 2000).iter().flatten().map(|p| (p.x.det_hypot(p.y) - 40.0).abs()).fold(0.0, f64::max);
+    assert!(off > 2e-4, "{off}");
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Second"}));
+    let call = |sketch: &str, curve: &str, tolerance: f64| {
+        let from = json!({"sketch": sketch, "curve": curve});
+        json!({"face": [-40, 0, 50], "body": "Cyl", "from": from, "distance": 10, "tolerance": tolerance})
+    };
+    let r = run(&mut s, "surface.offset_curve", call("First", &first, 0.01));
+    assert_eq!(r["clipped"], false, "{r}");
+    let pieces = wire_points(&s, &r, 2000);
+    assert_eq!(pieces.len(), 1, "{r}");
+    let bound = fit_bound(0.01);
+    assert!(pieces[0].iter().all(|p| (p.z - 20.0).abs() < 1e-5 && (p.x.det_hypot(p.y) - 40.0).abs() <= bound));
+    let total = length(&pieces[0]);
+    assert!((total - std::f64::consts::TAU * 40.0).abs() <= std::f64::consts::TAU * bound, "{total}");
+    for tolerance in [0.01, 0.1] {
+        let e = s.execute("surface.offset_curve", &call("Wide", &wide, tolerance)).unwrap_err().to_string();
+        assert!(e.contains("not on the face"), "{e}");
+    }
+}
+
 /// #37082, a source inside the face: a circle of radius 15 projected along x onto the side of a
 /// cylinder of radius 40, offset 10 outward, is one closed curve at every tolerance. Unrolled
 /// (s = 40 · the angle about the axis, z), each point is 10 from the nearest point of the circle's
