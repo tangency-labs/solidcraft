@@ -703,11 +703,14 @@ fn report_save_all(
     if errors.is_empty() {
         report_save_all_status(app, saved_paths, skipped, errors, cancelled_count);
     }
+    // Every print-face notice first, so that none takes the status line from a warning.
     for (name, reply) in saved {
         if let Some(bodies) = crate::print_face_ui::left_out_names(app, reply) {
             let text = tr!(app, "ui.print_faces_not_saved", bodies = &bodies);
             app.set_localized_status(format!("{name}: {text}"), false);
         }
+    }
+    for (name, reply) in saved {
         for warning in reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             app.set_localized_status(format!("{name}: {}", crate::i18n::tr_diagnostic(warning)), true);
         }
@@ -796,7 +799,8 @@ fn finish_save_all(app: &mut SolveApp, outcomes: Vec<SaveAllOutcome>, skipped: V
     for item in outcomes {
         match item.result {
             Ok(reply) => {
-                replies.push((item.name, reply));
+                // The save may rename the design (a default name takes the file's).
+                replies.push((item.copy.doc.name.clone(), reply));
                 if let Some((_, owner)) = crate::documents::session_by_uid_mut(app, item.uid, &item.document_id) {
                     owner.adopt_save(&item.copy);
                 }
@@ -2170,13 +2174,24 @@ mod tests {
             h.app.run("solid.box", json!({"length": 4, "width": 4, "height": 4})).unwrap();
             h.app.run("file.save_as", json!({"path": h.dir.join("plain.sc").to_string_lossy()})).unwrap();
             h.app.run("solid.sphere", json!({"diameter": 3})).unwrap();
+            // A later design with only a print-face notice must not hide an earlier warning.
+            crate::documents::new_tab(&mut h.app);
+            h.app.run("solid.box", json!({"length": 20, "width": 10, "height": 5, "corner": [0, 0, 0], "body_name": "Lid"})).unwrap();
+            h.app.run("file.save_as", json!({"path": h.dir.join("tail.sc").to_string_lossy()})).unwrap();
+            h.app.run("body.print_face", json!({"body": "Lid", "point": [20, 5, 2.5]})).unwrap();
+            // A default name takes the file's when saved: the warnings use the name after it.
+            crate::documents::for_each_session_mut(&mut h.app, |_, _, session| {
+                if session.doc.name == "block" {
+                    std::sync::Arc::make_mut(&mut session.doc).name = "Untitled".into();
+                }
+            });
             h.app.messages.clear();
 
             if window {
                 assert!(super::start_all(&mut h.app));
                 super::tick(&mut h.app, true);
             } else {
-                assert_eq!(h.app.run("file.save_all", json!({})).unwrap()["saved_count"], 2);
+                assert_eq!(h.app.run("file.save_all", json!({})).unwrap()["saved_count"], 3);
             }
 
             let log: Vec<(&str, bool)> = h.app.messages.iter().map(|m| (m.text.as_str(), m.error)).collect();
