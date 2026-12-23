@@ -7726,9 +7726,9 @@ mod tests {
             }
             fn topology_entity(&self, o: H) -> Option<(&Brep, EntityRef)> {
                 let entity = match o.1 {
-                    ClassObjectKind::Face => EntityRef::Face(crate::topology::FaceId::from_index(
-                        u32::try_from(o.0).ok()?,
-                    )),
+                    ClassObjectKind::Face => {
+                        EntityRef::Face(FaceId::from_index(u32::try_from(o.0).ok()?))
+                    }
                     _ => return None,
                 };
                 Some((&self.brep, entity))
