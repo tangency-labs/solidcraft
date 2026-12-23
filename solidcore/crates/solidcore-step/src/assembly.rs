@@ -196,6 +196,10 @@ pub(crate) const GAP_PROOF_FLOOR: f64 = 1e-2;
 /// is measured at the samples, as before, as a vertex past [`VERTEX_GROWTH_RATIO`] keeps its
 /// tolerance.
 pub(crate) const EDGE_GROWTH_RATIO: f64 = solidcore::geom::tol::LARGE_SMALL_SIZE_RATIO;
+/// The gap, in body tolerances, from which the record check refuses an edge off its face: the
+/// check takes no edge tolerance of `LARGE_SMALL_SIZE_RATIO` times the body's or more (`SmBrep`
+/// Test #59), and the reader gives such an edge [`pcurve::SURFACE_GAP_MARGIN`] times its gap.
+pub(crate) const REFUSED_GAP_RATIO: f64 = solidcore::geom::tol::LARGE_SMALL_SIZE_RATIO / pcurve::SURFACE_GAP_MARGIN;
 
 /// A body (a solid or a sheet) assembled into a record ([`Assembly::finish`]).
 #[derive(Clone, Debug)]
@@ -1106,11 +1110,9 @@ impl<'t> Assembly<'t> {
     }
 
     /// What the body's notes say of the edges off their faces' surfaces: how many, the largest gap
-    /// and where that edge runs. An edge's zone, half its record tolerance, has to cover its gap,
-    /// and the check takes no edge whose tolerance is
-    /// [`LARGE_SMALL_SIZE_RATIO`](solidcore::geom::tol::LARGE_SMALL_SIZE_RATIO) times the body's or
-    /// more (`SmBrep` Test #59). So no tolerance holds a gap of half that ratio times the body's
-    /// tolerance: the faces themselves have to be put right, and the note says so.
+    /// and where that edge runs. From a gap of [`REFUSED_GAP_RATIO`] times the body's tolerance on,
+    /// the tolerance the reader gives the edge is one the check refuses: the faces themselves have
+    /// to be put right, and the note says so.
     fn raised_edges_note(&self) -> Option<String> {
         // The first edge of the largest gap.
         let (&worst, &most) = self.raised_edges.iter().reduce(|a, b| if b.1 > a.1 { b } else { a })?;
@@ -1125,11 +1127,11 @@ impl<'t> Assembly<'t> {
             self.tol,
             place.unwrap_or_default()
         );
-        let limit = 0.5 * solidcore::geom::tol::LARGE_SMALL_SIZE_RATIO * self.tol;
+        let limit = REFUSED_GAP_RATIO * self.tol;
         let past = self.raised_edges.values().filter(|&&gap| gap >= limit).count();
         if past > 0 {
             note += &format!(
-                "; {past} of them by {limit:.0e} mm or more, too far for a part accurate to {} mm: in the program that made the file, rebuild the faces there so that they meet, then export it again",
+                "; {past} of them by {limit:.2e} mm or more, too far for a part accurate to {} mm: in the program that made the file, rebuild the faces there so that they meet, then export it again",
                 self.tol
             );
         }
