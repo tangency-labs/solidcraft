@@ -53,7 +53,9 @@ use super::open_lens::{ends, Slot};
 use super::p1::OffsetExecutive;
 use super::p2::OffsetNotifications;
 use super::reach::{self, SectionsApart};
+use super::step_gaps::is_no_section;
 use crate::curve::curve::Curve;
+use crate::error::offset::OffsetFailure;
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent2d::Extent2d;
@@ -88,8 +90,11 @@ pub(crate) struct LeftRecess {
     curve: Curve,
 }
 
-fn missing(why: &'static str) -> SolidError {
-    SolidError::invalid_input(OP, why)
+/// The kernel's fault: an offset loop or face this kernel made is not as the event it proved
+/// has it (see the module notes).
+#[track_caller]
+fn defect(why: &'static str) -> SolidError {
+    SolidError::offset(OP, OffsetFailure::Defect { why })
 }
 
 /// Whether `edges` are one closed chain that passes each of its vertices once; its vertices.
@@ -150,10 +155,10 @@ fn join(
     joined: &mut Vec<(Vec<EdgeId>, Curve)>,
 ) -> Result<Slot> {
     let (Some(first), Some(last)) = (chain.first(), chain.last()) else {
-        return Err(missing("no piece of the rim beside a recess"));
+        return Err(defect("no piece of the rim beside a recess left behind, though the two pieces were just read from the side's offset loop"));
     };
     let Some((frame, radius, _, _)) = first.curve.is_arc(k, 10, tol)? else {
-        return Err(missing("a rim's piece is not round"));
+        return Err(defect("a piece of the rim is not round, though it lies where a plane cuts a cone square to it"));
     };
     // the frame turns the way the first piece's curve runs, the loop the way its slot does
     let along = first.orientation;
@@ -173,6 +178,20 @@ fn join(
     Ok(slot(curve, None, along, sources))
 }
 
+/// The curve of an intersection that found just one; `None` where it found none or several.
+///
+/// # Errors
+///
+/// `status`'s, but for the typed empty result: an intersection that failed says nothing about
+/// where the surfaces meet.
+fn one_curve(curves: Vec<Curve>, status: Result<()>) -> Result<Option<Curve>> {
+    match status {
+        Ok(()) => Ok(<[Curve; 1]>::try_from(curves).ok().map(|[curve]| curve)),
+        Err(e) if is_no_section(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// The closed curve in which the cone and the cylinder of `at` meet below the new plane, from the
 /// cylinder's ruling through `from` round to it. The cone's radius is `d + r` at its lowest
 /// point and `d - r` at its highest, `d` the distance between the axes and `r` the cylinder's
@@ -181,7 +200,7 @@ fn join(
 ///
 /// # Errors
 ///
-/// A cancelled or unported intersection; those of the surfaces.
+/// Those of the surfaces and of their intersection, but for one that finds no section.
 fn window(k: &Kernel, at: &SectionsApart, from: Point3, tol: f64) -> Result<Option<Curve>> {
     let up = at.up;
     let flat = |v: Vec3| v - up * v.dot(up);
@@ -215,12 +234,7 @@ fn window(k: &Kernel, at: &SectionsApart, from: Point3, tol: f64) -> Result<Opti
         false,
     )?);
     let (curves, status) = intersect_surfaces_within(k, &cone, &cylinder, Some(0.25 * tol));
-    match status {
-        Err(e) if e.is_unported_or_cancelled() => return Err(e),
-        Err(_) => return Ok(None),
-        Ok(()) => {}
-    }
-    let Ok([curve]) = <[Curve; 1]>::try_from(curves) else {
+    let Some(curve) = one_curve(curves, status)? else {
         return Ok(None);
     };
     let (start, end) = ends(k, &curve, OrientType::Same)?;
@@ -327,7 +341,8 @@ impl OffsetExecutive {
         // the circles in the old plane and the new one
         let tol = original.tolerance();
         let surface = |g: FaceId| -> Result<&Surface> {
-            face2::surface(original, g)?.ok_or_else(|| missing("face without surface"))
+            face2::surface(original, g)?
+                .ok_or_else(|| SolidError::offset(OP, OffsetFailure::FaceHasNoSurface { face: g }))
         };
         let Some(sections) =
             reach::sections_apart(k, [surface(f)?, new], surface(s)?, surface(w)?, tol)?
@@ -378,7 +393,7 @@ impl OffsetExecutive {
     ///
     /// # Errors
     ///
-    /// Those of the face builds, the drops and the deletions; [`SolidError::InvalidInput`] where
+    /// Those of the face builds, the drops and the deletions; [`OffsetFailure::Defect`] where
     /// an offset loop is not as the event has it.
     pub(super) fn rebuild_left_recesses(
         &mut self,
@@ -450,7 +465,7 @@ impl OffsetExecutive {
                 let next_after = std::mem::replace(&mut after, along);
                 !along && !next_after
             });
-            let start = start.ok_or_else(|| missing("a side with a recess has no seam"))?;
+            let start = start.ok_or_else(|| defect("a side with a recess left behind has no edge but its rim, though a cone's side has a seam"))?;
             let (before, from): (Vec<_>, Vec<_>) =
                 slots.into_iter().enumerate().partition(|&(i, _)| i < start);
             // the pieces either side of a recess in one chain, every other edge in its own
@@ -485,7 +500,7 @@ impl OffsetExecutive {
         }
         for hole in holes {
             loops.push(vec![hole.ok_or_else(|| {
-                missing("the side's offset has no edge along a recess")
+                defect("the side's offset has no edge along a recess left behind, though its input face has one and every edge is mated")
             })?]);
         }
         let on = self.extended(kernel, face, notifications)?;
@@ -548,11 +563,13 @@ impl OffsetExecutive {
         let margin = self.offset_extension_margin(f);
         let own = self
             .offset_brep_mut()
-            .ok_or_else(|| missing("no offset B-rep"))?
+            .ok_or_else(|| defect("no offset body, though every edge of it is mated"))?
             .face(f)?
             .surface
             .as_ref()
-            .ok_or_else(|| missing("offset face without surface"))?
+            .ok_or_else(|| {
+                defect("an offset face without a surface, though each is made from one")
+            })?
             .copy(kernel)?;
         let surface = self
             .get_create_extended_surface(kernel, key, &own, margin)?
@@ -620,7 +637,7 @@ impl OffsetExecutive {
                 let uv = old
                     .uv
                     .as_ref()
-                    .ok_or_else(|| missing("seam without UV curve"))?;
+                    .ok_or_else(|| defect("the wall's offset has a seam without a UV curve, though mating gives every edge use one"))?;
                 let (from, to) = ends(kernel, &old.curve, old.orientation)?;
                 let (low, high) = ends_2d(kernel, uv, old.orientation)?;
                 let (points, uvs) = if up {
@@ -647,5 +664,64 @@ impl OffsetExecutive {
         }
         self.replace_offset_face_on(kernel, w_face, Some(on), loops, notifications)
             .map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::intersect::IntersectFailure;
+
+    /// The recess of `solidcore-ops`' `a_cones_top_rises_past_its_rim_notch` in the top raised to
+    /// z = 58: the cone's circle there is r 7.6 and shrinks by 0.3 per unit up, the cylinder is
+    /// r 1.2 about a line 10 out.
+    fn apart() -> SectionsApart {
+        SectionsApart {
+            up: Vec3::new(0.0, 0.0, 1.0),
+            side: (Vec3::new(0.0, 0.0, 58.0), 7.6, -0.3),
+            wall: (Vec3::new(0.0, 10.0, 58.0), 1.2),
+        }
+    }
+
+    /// The window starts where the cone's radius is that of the cylinder's ruling through `from`.
+    #[test]
+    fn the_window_starts_on_the_walls_seam() {
+        let k = Kernel::default();
+        let from = Point3::new(1.2, 10.0, 40.0);
+        let found = window(&k, &apart(), from, 1e-5).unwrap().unwrap();
+        let start = found
+            .evaluate_point(&k, found.natural_interval().min())
+            .unwrap();
+        let height = (25.0 - crate::math::det::hypot(1.2, 10.0)) / 0.3;
+        let want = Point3::new(1.2, 10.0, height);
+        assert!(start.distance(want) < 1e-5, "{start:?}");
+    }
+
+    /// No section is a move without a window; an intersection that failed is passed on.
+    #[test]
+    fn a_failed_intersection_is_not_a_missing_window() {
+        let none = SolidError::intersect(OP, IntersectFailure::NoIntersection);
+        assert!(matches!(one_curve(Vec::new(), Err(none)), Ok(None)));
+        let failed = one_curve(Vec::new(), Err(defect("a step of the intersection")));
+        assert!(
+            matches!(
+                failed.as_ref().map_err(SolidError::offset_failure),
+                Err(Some(OffsetFailure::Defect { .. }))
+            ),
+            "{failed:?}"
+        );
+    }
+
+    /// A rim without its pieces is the kernel's fault, not the caller's.
+    #[test]
+    fn a_rim_without_pieces_is_a_defect() {
+        let k = Kernel::default();
+        let e = join(&k, &Brep::default(), Vec::new(), 1e-5, &mut Vec::new())
+            .err()
+            .unwrap();
+        assert!(
+            matches!(e.offset_failure(), Some(OffsetFailure::Defect { .. })),
+            "{e:?}"
+        );
     }
 }
