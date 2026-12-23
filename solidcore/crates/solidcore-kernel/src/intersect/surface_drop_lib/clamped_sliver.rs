@@ -427,6 +427,12 @@ pub(crate) struct Span {
 /// regression test needs 3359 at its tolerance; past the cap the sliver is kept.
 pub(crate) const MAX_ENCLOSURE_PIECES: usize = 1 << 13;
 
+/// The most pieces [`span_exceeds_budget`] encloses: the first six levels of the
+/// bisection. The gap is then known at the 63 inner points spaced by 1/64 of the span.
+/// Each piece takes the same time, and a tight tolerance on a curved rim needs thousands
+/// of them to prove a fit. An excursion narrower than that spacing can stay unseen.
+const MAX_SEARCH_PIECES: usize = (1 << 6) - 1;
+
 /// The operation [`gap_within`] names when it is cancelled.
 const GAP_OP: &str = "intersect::surface_drop_lib::clamped_sliver::gap_within";
 
@@ -820,7 +826,8 @@ impl SpanGap {
 
 /// A boundary intersection has one spatial budget. Even if all quarter
 /// checks pass, the normal offset and lateral error can peak together
-/// between them. Only a proved violation calls for a smaller step here.
+/// between them. Only a proved violation calls for a smaller step here, so the search
+/// stops after [`MAX_SEARCH_PIECES`]: finishing the proof of a fit would change nothing.
 pub(super) fn span_exceeds_budget(
     k: &Kernel,
     surface: &Surface,
@@ -833,7 +840,18 @@ pub(super) fn span_exceeds_budget(
     let Some(points) = polygon_in_domain(domain, start, end, end.t - start.t) else {
         return Ok(false);
     };
-    Ok(gap_bound(k, surface, curve, domain, points, start.t, end.t, tol)? == SpanGap::Outside)
+    let range = (start.t, end.t);
+    let gap = enclose_gap(
+        k,
+        surface,
+        curve,
+        domain,
+        points,
+        range,
+        tol,
+        MAX_SEARCH_PIECES,
+    )?;
+    Ok(gap == SpanGap::Outside)
 }
 
 /// The largest proved gap across the pieces of a span, if every piece is within
@@ -848,6 +866,31 @@ pub(super) fn gap_bound(
     from: f64,
     to: f64,
     tol_3d: f64,
+) -> Result<SpanGap> {
+    let range = (from, to);
+    enclose_gap(
+        k,
+        surface,
+        curve,
+        uv_domain,
+        polygon,
+        range,
+        tol_3d,
+        MAX_ENCLOSURE_PIECES,
+    )
+}
+
+/// The enclosure of [`gap_bound`], given up as [`SpanGap::Unknown`] past `max_pieces`.
+#[allow(clippy::too_many_arguments)] // the geometry, the polygon, the range and the limits
+fn enclose_gap(
+    k: &Kernel,
+    surface: &Surface,
+    curve: &Curve,
+    uv_domain: &Extent2d,
+    polygon: [Point2; 4],
+    (from, to): (f64, f64),
+    tol_3d: f64,
+    max_pieces: usize,
 ) -> Result<SpanGap> {
     if from.partial_cmp(&to) != Some(Ordering::Less)
         || !from.is_finite()
@@ -899,7 +942,7 @@ pub(super) fn gap_bound(
     while let Some((a, b)) = todo.pop_front() {
         k.check_cancelled(GAP_OP)?;
         pieces += 1;
-        if pieces > MAX_ENCLOSURE_PIECES {
+        if pieces > max_pieces {
             return Ok(SpanGap::Unknown);
         }
         if let Some((lower, upper)) = gap_over(a, b) {
@@ -1343,6 +1386,40 @@ mod tests {
                 )
                 .unwrap(),
                 !outside
+            );
+        }
+    }
+
+    #[test]
+    fn the_search_for_a_violation_stops_before_a_long_proof_of_a_fit() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::math::CPoint;
+
+        let k = Kernel::default();
+        let plane = unit_plane();
+        let tol = 1e-5;
+        let start = pt(0., Point2::new(0.25, 0.25), Vec2::new(0.5, 0.5));
+        let end = pt(1., Point2::new(0.75, 0.25), Vec2::new(0.5, -0.5));
+        let q = polygon(&start, &end, 1.).unwrap();
+        let knots = [0., 0., 0., 0., 1., 1., 1., 1.];
+        // The curve is the span's own image, lifted off the plane. Its bend makes the
+        // boxes wide, so the fit takes many pieces to prove although the gap is constant.
+        for (lift, outside) in [(0., false), (0.5, false), (1.001, true)] {
+            let poles = q.map(|p| CPoint::new(p.x, p.y, lift * tol, 1.));
+            let c = Curve::from(BSplineCurve::from_data(3, 3, 7, 3, &poles, &knots).unwrap());
+            let within =
+                |pieces| enclose_gap(&k, &plane, &c, &unit(), q, (0., 1.), tol, pieces).unwrap();
+            let full = within(MAX_ENCLOSURE_PIECES);
+            if outside {
+                assert_eq!(full, SpanGap::Outside);
+                assert_eq!(within(MAX_SEARCH_PIECES), SpanGap::Outside);
+            } else {
+                assert!(full.upper().is_some_and(|g| g <= tol), "{full:?}");
+                assert_eq!(within(4 * MAX_SEARCH_PIECES), SpanGap::Unknown);
+            }
+            assert_eq!(
+                span_exceeds_budget(&k, &plane, &c, &unit(), &start, &end, tol).unwrap(),
+                outside
             );
         }
     }
