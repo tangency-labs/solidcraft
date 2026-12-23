@@ -114,6 +114,10 @@ const FIRST_ROOM: f64 = 1.25;
 /// The shortest first length of an extension up to a target, in body sizes ([`first_length`]):
 /// a target the edges already reach, or nearly, is not searched for from nothing.
 const FIRST_REACH: f64 = 0.1;
+/// How much longer than the straight distance across it an extension is that turns half round, a
+/// half circle's arc over its chord: one longer than this many times the distance to the farthest
+/// of its target passed it by ([`passes_all_of`]).
+const HALF_ROUND: f64 = std::f64::consts::FRAC_PI_2;
 /// Samples along an edge that find the edge nearest a pick.
 const PICK_SAMPLES: usize = 32;
 
@@ -1715,8 +1719,9 @@ impl From<Unmet> for KernelError {
 pub(crate) enum Asked<T> {
     /// The target is reached: what was made.
     Reached(T),
-    /// Not at the lengths tried so far; the next turn tries the next one.
-    NotYet,
+    /// Not at the lengths tried so far; the next turn tries the next one. `passed`: the last was
+    /// long enough to pass all of the target ([`passes_all_of`]).
+    NotYet { passed: bool },
     /// At no length the surface carries.
     Never,
 }
@@ -1827,10 +1832,37 @@ pub(crate) fn extend_in_turn(body: &Body, at: &[Vec3], limit: ExtendLimit, turn:
         Ok(out) => Ok(Asked::Reached(out)),
         // A stop seen only as a point not found is no answer.
         Err(Unmet::Yet | Unmet::Short(_)) if stopped() => Err(KernelError::Stopped("extend: stopped".into())),
-        Err(Unmet::Yet) => Ok(Asked::NotYet),
+        Err(Unmet::Yet) => {
+            let toward = match limit {
+                ExtendLimit::UpTo(tool) => toward_tool(tool),
+                ExtendLimit::UpToBody(target) => toward_body(target),
+                _ => None,
+            };
+            Ok(Asked::NotYet { passed: passes_all_of(body, &picked, toward, turn.lengths.missed)? })
+        }
         Err(Unmet::Short(_)) => Ok(Asked::Never),
         Err(e) => Err(e.into()),
     }
+}
+
+/// Whether an extension of `body` `length` past the edges `picked` runs past every point of the
+/// box `toward`, turning up to half round on the way: it is longer than [`HALF_ROUND`] times the
+/// distance to the farthest corner of the box from the ends and the middle of each edge. No, with
+/// no box to measure to.
+fn passes_all_of(body: &Body, picked: &[(usize, usize)], toward: Option<Toward>, length: f64) -> Result<bool> {
+    let Some(Toward::Box { lo, hi }) = toward else { return Ok(false) };
+    let r = body.record();
+    for (e, _) in picked {
+        let mid = edge_middle(r, *e)?;
+        let ends = record_edge(r, *e)?.vertices.iter().filter_map(|v| r.vertices.get(*v as usize)).map(|v| v.point);
+        for p in ends.chain([[mid.x, mid.y, mid.z]]) {
+            let far = solidcore_ops::measure::box_max_distance_to_point(lo, hi, p).map_err(|e| failed("target distance", e.to_string()))?;
+            if length < HALF_ROUND * far {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// The up-to search over `attempt` ([`solidcore_ops::ruled_strip::up_to_target`]), first
@@ -2990,7 +3022,7 @@ pub(crate) fn extend_to_meet(a: &Facing, b: &Facing, within: f64) -> Result<Opti
     let (for_a, for_b) = (Builds::default(), Builds::default());
     match extended_to_meet(a, b, within, &mut MeetingTurn::new([&for_a, &for_b]), false)? {
         Asked::Reached(met) => Ok(Some(met)),
-        Asked::NotYet | Asked::Never => Ok(None),
+        Asked::NotYet { .. } | Asked::Never => Ok(None),
     }
 }
 
@@ -3050,7 +3082,7 @@ fn extended_to_meet(a: &Facing, b: &Facing, within: f64, turn: &mut MeetingTurn,
         // A stop seen only as a point not found is no answer.
         Ok(Reach::Missed | Reach::Folded) | Err(Unmet::Yet) if stopped() => Err(KernelError::Stopped("extend: stopped".into())),
         Ok(Reach::Missed | Reach::Folded) => Ok(Asked::Never),
-        Err(Unmet::Yet) => Ok(Asked::NotYet),
+        Err(Unmet::Yet) => Ok(Asked::NotYet { passed: false }),
         Err(e) => Err(e.into()),
     }
 }
