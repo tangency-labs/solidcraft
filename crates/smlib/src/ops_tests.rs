@@ -660,3 +660,25 @@ fn a_box_cut_beside_a_spheres_poles_survives_its_record() {
         assert_eq!(back.counts().unwrap(), cut.counts().unwrap());
     }
 }
+
+/// #29854, the box turned a quarter and 2e-5 past the axis, as the app builds it (an extruded
+/// outline, both bodies kept as records): the slit of the seam left beside each pole is written
+/// with its two uses on the two sides of the seam. This built before the junctions beside a
+/// pole were read as free, and must go on building.
+#[test]
+fn a_slit_beside_a_spheres_pole_survives_its_record() {
+    let (r, h) = (10_000.0, 2e-5);
+    let l = 2.0 * r;
+    let kept = |b: Brep| Brep::from_record(&b.to_native().unwrap(), true).unwrap();
+    let corners = [[h, 0.0, -l], [l, 0.0, -l], [l, l, -l], [h, l, -l]];
+    let sides: Vec<_> = (0..4).map(|i| crate::sweeps::Curve::Line { start: corners[i], end: corners[(i + 1) % 4] }).collect();
+    let tool = Brep::extrude(&sides, [0.0, 0.0, 1.0], 2.0 * l, 0.0, crate::sweeps::DraftCorner::default(), true).unwrap();
+    let sphere = kept(Brep::make_sphere([0.0; 3], r).unwrap());
+    let cut = sphere.boolean(&kept(tool), BooleanOp::Subtract).unwrap().unwrap();
+    let back = kept(cut);
+    let report = back.check(CheckLevel::All).unwrap();
+    assert_eq!(report.failures, 0, "{}", report.text);
+    let pi = std::f64::consts::PI;
+    let want = pi * r * r * r + pi / 2.0 * (r * r * h - h * h * h / 3.0);
+    assert_close(volume(&back), want, 1e-10, "volume read back");
+}

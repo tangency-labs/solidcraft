@@ -3627,6 +3627,35 @@ fn a_box_cut_beside_a_spheres_poles_keeps_three_quarters_of_it() {
     }
 }
 
+/// The same cut with the box just short of the axis (#29854). On a sphere this large the arc past
+/// the pole turns half round in the trim within a few times its distance from the pole, and the
+/// trim that follows it there bends more sharply on the sphere than a trim may; the trim that
+/// ends at the pole's tangent longitude does not. These built before the corner beside the pole
+/// was kept off it, and must go on building.
+#[test]
+fn a_box_cut_short_of_a_large_spheres_poles_keeps_three_quarters_of_it() {
+    for (r, h) in [(1000.0, 3e-5), (10_000.0, 3e-5), (10_000.0, 1e-4)] {
+        let (l, w) = (2.0 * r, 2.0 * r - h);
+        let boxes = [
+            ("mirrored", Point3::new(-l, h, -l), l, w),
+            ("turned a quarter", Point3::new(h, 0.0, -l), w, l),
+        ];
+        for (side, corner, x, y) in boxes {
+            let case = format!("R {r}, h {h}, {side}");
+            let mut k = Kernel::default();
+            let sphere = api::create_sphere(&mut k, Point3::ZERO, r).unwrap();
+            let tool = api::create_box(&mut k, corner, x, y, 2.0 * l).unwrap();
+            let mut left =
+                boolean_difference(&mut k, sphere, tool).unwrap_or_else(|e| panic!("{case}: {e}"));
+            let check = check_brep(&mut k, &mut left, CheckLevel::Level2).unwrap();
+            assert!(check.is_valid(), "{case}: {check:?}");
+            let want = PI * r * r * r + PI / 2.0 * (r * r * h - h * h * h / 3.0);
+            let got = volume_of(&k, &mut left);
+            assert!((got / want - 1.0).abs() < 1e-10, "{case}: {got} vs {want}");
+        }
+    }
+}
+
 /// #29854, on a surface of revolution that closes at a point: the box cut of
 /// [`a_box_cut_beside_a_spheres_poles_keeps_three_quarters_of_it`] from an ellipsoid half as high
 /// as it is wide (its volume is the sphere's times that half).

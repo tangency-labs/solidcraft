@@ -4401,3 +4401,70 @@ fn a_net_of_869_by_515_points_evaluates_and_takes_its_pcurves() {
         assert!(lift_error(&surface, curve, [0., 1.], pc) <= 1e-9, "{pc:?}");
     }
 }
+
+/// A sphere cut beside its axis on the seam's side (#29854): the short pieces of the seam
+/// edge left at each pole are each used twice. Beside the south pole the use before the first
+/// of them ends on the pole, and only it starts beside it. The two uses are the two sides of
+/// the seam: with both on one side, the loop still fits the face's box and turns the same way.
+#[test]
+fn a_slit_beside_a_pole_keeps_its_two_sides() {
+    let radius = 10_000.;
+    let sphere = Surface::Sphere {
+        frame: about_z([0.; 3], false),
+        radius,
+    };
+    let line = |points: &[[f64; 2]]| Curve2::Spline {
+        knots: match points.len() {
+            2 => vec![0., 0., 1., 1.],
+            _ => vec![0., 0., 0.5, 1., 1.],
+        },
+        points: points.to_vec(),
+    };
+    // (the trims are given, so the edges' curves are never read)
+    let curve = Curve::Line {
+        start: [0., 0., -radius],
+        end: [0., 0., radius],
+    };
+    let on = FRAC_PI_2;
+    let off = FRAC_PI_2 - 2e-5 / radius;
+    let round = 2. * PI;
+    let down = line(&[[FRAC_PI_2, off], [FRAC_PI_2, -on]]);
+    let south = line(&[[round, -on], [round, -off]]);
+    let circle = line(&[[round, -off], [1.5 * PI, 0.], [round, off]]);
+    let north = line(&[[round, off], [round, on]]);
+    let part = |edge: u32, forward, given| EdgeUse {
+        edge,
+        curve: &curve,
+        interval: [0., 1.],
+        forward,
+        tolerance: 4e-5,
+        given: Some(given),
+    };
+    let l = vec![
+        part(0, true, &down),
+        part(1, false, &south),
+        part(1, true, &south),
+        part(2, true, &circle),
+        part(3, true, &north),
+        part(3, false, &north),
+    ];
+    let face_box = [[0., round], [-FRAC_PI_2, FRAC_PI_2]];
+    for turn in 0..l.len() {
+        let mut l = l.clone();
+        l.rotate_left(turn);
+        let loops = std::slice::from_ref(&l);
+        let pcs = &pcurves_within(&sphere, loops, 2e-5, Some(face_box)).unwrap()[0];
+        for (edge, sides) in [(1, [0., round]), (3, [0., round])] {
+            for (use_, pc) in l.iter().zip(pcs).filter(|(use_, _)| use_.edge == edge) {
+                // up the seam on the far side and down it on the near one
+                let want = sides[usize::from(use_.forward)];
+                let u = eval(pc, 0.5).unwrap()[0];
+                assert!(
+                    (u - want).abs() < 1e-9,
+                    "from use {turn}, edge {edge}, forward {}: u = {u}, not {want}",
+                    use_.forward
+                );
+            }
+        }
+    }
+}
