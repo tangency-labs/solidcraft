@@ -1682,7 +1682,7 @@ mod tests {
                 let _ = super::moved_vertex(x, y, [&[], &[]]);
             });
             let edges = step(&|| {
-                let _ = super::moved_edge(x, y, tol);
+                let _ = super::moved_edge(x, y, tol, &mut false);
             });
             let faces = step(&|| {
                 let _ = super::changed_face(x, y, tol);
