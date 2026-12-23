@@ -2040,8 +2040,8 @@ mod tests {
     }
 
     /// The L of `surface_fillet_rounds_an_l_on_a_floor` kept inside, its floor with a hole at
-    /// (10, 10): inside the box round the L's two rounds, but 8 mm clear of both (#37539). The
-    /// areas are that test's, less the hole's pi.
+    /// (10, 10): inside the box round the L's two rounds, but its rim 7 mm clear of both rails, at
+    /// y = 2 and x = 18 (#37539). The areas are that test's, less the hole's pi.
     #[test]
     fn surface_fillet_rounds_an_l_round_a_hole_in_the_floor() {
         let pi = std::f64::consts::PI;
@@ -2092,8 +2092,11 @@ mod tests {
         for deg in [14.0, 60.0] {
             let mut s = model(Some(deg));
             let lost = whole - area(&s, "Round");
-            // The flat disc's area, and a little more on the curve.
-            assert!(lost > 9.0 * std::f64::consts::PI && lost < 28.4, "{deg}: {lost}");
+            // The disc x^2 + z^2 <= 9 on the cylinder is the integral of 1 / sqrt(1 - x^2 / 100^2),
+            // 9 pi (1 + (9 / 4) / (2 x 100^2)) and terms below 1e-6. It is a difference of two areas
+            // near 100 x pi / 2 x 10 = 1571, so it is compared to 1e-6 of that.
+            let want = 9.0 * std::f64::consts::PI * (1.0 + 9.0 / 80_000.0);
+            assert!((lost - want).abs() < 1e-6 * whole, "{deg}: {lost} vs {want}");
             run(&mut s, "surface.chamfer", chamfer.clone());
             one_surface(&s, "Wall", 3, chamfered - lost, &format!("hole at {deg} degrees"));
         }

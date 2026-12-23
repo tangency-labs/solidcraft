@@ -74,7 +74,9 @@
 //!   is. It is no feature here, and the fillet is merged as before; one the band reaches is
 //!   refused ([`KeepStop::SheetOpeningInBand`]), as the merge would lose what of it lies in the
 //!   band. What the band takes is found as step 4 finds it, on a copy of the target
-//!   (`openings_taken`).
+//!   (`openings_taken`), and an opening of any face it takes counts, a rail on that face or not
+//!   (`openings_off_the_rails`). With no opening on a face that carries a rail nothing is judged,
+//!   as in the fork.
 //! - **The side a boss rises to (#3741).** The fork takes it from a point inside the boss's
 //!   first wall; here from the support face's outward normal at the rim (`rising`), the side
 //!   a concave rim's walls leave it on. The interior point sampler crosses a face's stored UV
@@ -519,15 +521,58 @@ fn taken_faces(
     Ok(gone)
 }
 
-/// Not the fork's (#37539): an inner loop of a support face that bounds no material: a hole of
-/// a sheet, or the foot of a tube standing round one.
+/// Not the fork's (#37539): an inner loop of a face that bounds no material: a hole of a sheet,
+/// or the foot of a tube standing round one.
 struct Opening {
     /// The face it is an inner loop of.
-    support: FaceId,
+    face: FaceId,
+    /// Whether a round's rail lies on that face.
+    on_support: bool,
     /// Its edges.
     rim: Vec<EdgeId>,
     /// Copies of them.
     rim_curves: Vec<Curve>,
+}
+
+/// The openings of `b`'s faces other than `supports`, the faces the rounds' rails lie on. A band
+/// can take such a face too: a strip its round rolled off onto the face beyond, or the corner of
+/// an end wall the round's end cuts off.
+fn openings_off_the_rails(
+    k: &Kernel,
+    b: &Brep,
+    supports: &[FaceId],
+    blended_edges: &[EdgeId],
+) -> Result<Vec<Opening>> {
+    let mut openings = Vec::new();
+    for f in crate::topology::brep::p1::faces(b, None)? {
+        if supports.contains(&f) {
+            continue;
+        }
+        for l in face::p2::loops(b, f, false, None)? {
+            if loopuse::is_outer_loop(b, l)? {
+                continue;
+            }
+            let rim: Vec<EdgeId> = loopuse::loop_edges(b, l)?.into_iter().flatten().collect();
+            if rim.iter().any(|e| blended_edges.contains(e)) {
+                continue;
+            }
+            let mut opening = false;
+            let mut rim_curves = Vec::new();
+            for &e in &rim {
+                opening = opening || !edge_bounds_material_linked(b, e)?;
+                rim_curves.push(edge_curve(k, b, e)?);
+            }
+            if opening {
+                openings.push(Opening {
+                    face: f,
+                    on_support: false,
+                    rim,
+                    rim_curves,
+                });
+            }
+        }
+    }
+    Ok(openings)
 }
 
 /// Per opening, whether the blends take any of the face beside its rim, read on `trial`, a copy
@@ -535,7 +580,7 @@ struct Opening {
 /// round's is, and the pieces round the blended edges found up to it. So each round is judged
 /// by its own rail, on a support of any shape. `None` where that does not tell: no piece of
 /// the support is taken, or every piece is (a rail that stops short of the face's boundary
-/// divides nothing).
+/// divides nothing). A face with no rail on it can be taken whole or not at all.
 #[allow(clippy::too_many_arguments)] // the target, the sheet and the openings of one question
 fn openings_taken(
     k: &mut Kernel,
@@ -581,12 +626,12 @@ fn openings_taken(
     let mut taken = Vec::new();
     for opening in openings {
         let (strip, left): (Vec<FaceId>, Vec<FaceId>) = pieces
-            .get(&opening.support)
+            .get(&opening.face)
             .into_iter()
             .flatten()
             .copied()
             .partition(|f| gone.contains(f));
-        if strip.is_empty() || left.is_empty() {
+        if opening.on_support && (strip.is_empty() || left.is_empty()) {
             taken.push(None);
             continue;
         }
@@ -601,12 +646,12 @@ fn openings_taken(
     Ok(taken)
 }
 
-/// Not the fork's (#37539): whether a band (the strip of a support between a blended edge and
-/// its round's rail) reaches one of `openings`: the blends take some of the face beside its rim
+/// Not the fork's (#37539): whether a band (what lies between a blended edge and its round's
+/// rails) reaches one of `openings`: the blends take some of the face beside its rim
 /// ([`openings_taken`]), or a round touches it ([`Footprint::reached_by`]). Where the first does
 /// not tell, only an opening of a planar support clear of the box of the support's blended edges
-/// and rounds is out of the band (on a curved one the strip can bulge out of that box); any other
-/// counts as reached, so none is lost unsaid.
+/// and rounds is out of the band (on a curved one the strip can bulge out of that box); any other,
+/// one of a face with no rail on it included, counts as reached, so none is lost unsaid.
 #[allow(clippy::too_many_arguments)] // the target, the sheet and the openings of one question
 fn band_reaches_an_opening(
     k: &mut Kernel,
@@ -640,24 +685,27 @@ fn band_reaches_an_opening(
         // not told: the boxes below judge
         Err(_) => Vec::new(),
     };
+    let mut face_boxes = Vec::new();
+    for &f in sheet_faces {
+        face_boxes.push((f, face_bounding_box(k, sheet, f, false)?));
+    }
     for (i, opening) in openings.iter().enumerate() {
         let told = taken.get(i).copied().flatten();
         if told == Some(true) {
             return Ok(true);
         }
-        let support = opening.support;
+        let support = opening.face;
         let mut rim_box = Extent3d::default();
         for &e in &opening.rim {
             rim_box = rim_box.union(&edge_bounding_box(k, target, e, false)?);
         }
         let rim_points = points_along(k, &opening.rim_curves)?;
         let mut band_box = Extent3d::default();
-        for &f in sheet_faces {
-            if !reaches(reach, f, support) {
+        for (f, face_box) in &face_boxes {
+            if opening.on_support && !reaches(reach, *f, support) {
                 continue;
             }
-            let face_box = face_bounding_box(k, sheet, f, false)?;
-            band_box = band_box.union(&face_box);
+            band_box = band_box.union(face_box);
             let footprint = Footprint {
                 target: &*target,
                 support,
@@ -665,13 +713,16 @@ fn band_reaches_an_opening(
                 rim_points: &rim_points,
             };
             if !face_box.are_disjoint(&rim_box, on_tol)
-                && footprint.reached_by(k, sheet, f, on_tol)?
+                && footprint.reached_by(k, sheet, *f, on_tol)?
             {
                 return Ok(true);
             }
         }
         if told.is_some() {
             continue;
+        }
+        if !opening.on_support {
+            return Ok(true);
         }
         for &e in blended_edges {
             if edge::faces(target, e, None)?.contains(&support) {
@@ -1171,7 +1222,8 @@ impl FilletSession<'_> {
                         rim_curves.push(edge_curve(k, self.objects.target, e)?);
                     }
                     openings.push(Opening {
-                        support,
+                        face: support,
+                        on_support: true,
                         rim,
                         rim_curves,
                     });
@@ -1269,8 +1321,14 @@ impl FilletSession<'_> {
                 });
             }
         }
-        if !openings.is_empty()
-            && band_reaches_an_opening(
+        if !openings.is_empty() {
+            openings.extend(openings_off_the_rails(
+                k,
+                self.objects.target,
+                supports,
+                blended_edges,
+            )?);
+            if band_reaches_an_opening(
                 k,
                 self.objects.target,
                 sheet,
@@ -1280,9 +1338,9 @@ impl FilletSession<'_> {
                 &openings,
                 tol,
                 on_tol,
-            )?
-        {
-            return Err(self.sheet_opening_in_band());
+            )? {
+                return Err(self.sheet_opening_in_band());
+            }
         }
         if features.is_empty() {
             return Ok(false);
