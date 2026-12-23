@@ -646,7 +646,7 @@ fn the_check_reads_each_key_as_the_handler_does() {
     for fov in [-1.0, std::f64::consts::PI, 4.0] {
         assert_eq!(
             issues("view.apply", json!({"camera": cam(json!({ "fov": fov }))})),
-            ["camera `fov` must be a number from 0 up to, but not including, π radians (0 is orthographic)"],
+            [format!("camera `fov` is {fov}, but must be a number from 0 up to, but not including, π radians (0 is orthographic)")],
             "fov {fov}"
         );
     }
