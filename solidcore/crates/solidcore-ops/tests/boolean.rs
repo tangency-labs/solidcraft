@@ -4571,10 +4571,7 @@ fn a_half_with_leaning_end_walls_joins_to_its_mirror_image() {
     // the reporter's reading of one half
     assert!((half - 6664.092).abs() < 1e-3, "{half}");
     for (a, b) in [("half", "mirrored"), ("mirrored", "half")] {
-        for (op, want) in [
-            (BooleanOp::Union, 2.0 * half),
-            (BooleanOp::Subtract, half),
-        ] {
+        for (op, want) in [(BooleanOp::Union, 2.0 * half), (BooleanOp::Subtract, half)] {
             let made = boolean(body(a), body(b), op).unwrap().unwrap();
             assert_eq!(made.solid_count().unwrap(), 1, "{a} {op:?} {b}");
             let report = made.check(CheckLevel::All).unwrap();
