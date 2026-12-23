@@ -41,6 +41,25 @@ fn a_pick_outside_its_body_is_answered_with_its_distance_and_a_warning() {
     }
 }
 
+/// Several picks in a component turned 30 degrees about Z: each keeps its own point and distance,
+/// and only the one off its edge is warned of. The bar's top edges at y 40 and y 0, given 0 and
+/// 16 mm off.
+#[test]
+fn a_pick_outside_a_turned_body_is_told_beside_one_on_its_edge() {
+    let mut s = bar(0.0);
+    run(&mut s, "occurrence.move", json!({"occurrence": "Bar:1", "axis": [0, 0, 1], "angle": "30 deg"}));
+    let (cos, sin) = (3.0_f64.sqrt() / 2.0, 0.5);
+    let world = |x: f64, y: f64| [x * cos - y * sin, x * sin + y * cos, 10.0];
+    let (on, off) = (world(300.0, 40.0), world(100.0, -16.0));
+    let reply = run(&mut s, "solid.chamfer", json!({"edges": [on, off], "distance": 2}));
+    let distance = |i: usize| reply["picks"][i]["distance"].as_f64().unwrap_or(f64::NAN);
+    assert!(distance(0) < 1e-6 && (distance(1) - 16.0).abs() < 1e-6, "{reply}");
+    assert_eq!(reply["picks"][1]["pick"], json!(off), "{reply}");
+    let warning = reply["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains("[94.603, 36.144, 10] is 16 mm from the edge it took"), "{reply}");
+    assert_eq!(warning.matches("from the edge it took").count(), 1, "{reply}");
+}
+
 /// A point on its edge, or off it by less than the warning's limit outside the body, says nothing.
 #[test]
 fn a_pick_on_its_edge_or_a_hair_off_it_has_no_warning() {
