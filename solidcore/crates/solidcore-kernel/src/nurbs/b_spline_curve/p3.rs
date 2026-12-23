@@ -148,7 +148,7 @@ use crate::geom::solution_array::{ObjectKind, SolutionEnd, SolutionObject, Solut
 use crate::geom::tol::{
     is_zero_to_tol, tol3d, xsect_tol_3d_from_zones, zone_tol_3d, SmallTopoType, ZONE_TOL_3D,
 };
-use crate::geom::vector2d::Point2;
+use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -1035,13 +1035,8 @@ fn trim_metric(
 }
 
 /// Not upstream: the cosine of the angle the image on `surface` of the UV trim `trim`
-/// turns through at its parameter `param`: the trim's first derivative from each side,
-/// mapped by the surface's first derivatives at the trim's point there, each taken on the
-/// side its piece of the trim lies on (the arriving piece behind its tangent, the leaving
-/// piece ahead of it). The sides differ only at a knot of the surface, where its
-/// parameterisation may be only `C0`. `None` where the trim or the surface cannot be
-/// evaluated, an image tangent vanishes or the image is not finite (the caller keeps the
-/// trim's own turn).
+/// turns through at its parameter `param` ([`turn_on_surface`]). `None` where the trim cannot be
+/// evaluated too.
 ///
 /// # Errors
 ///
@@ -1052,25 +1047,47 @@ fn trim_turn_on_surface(
     trim: &BSplineCurve,
     param: f64,
 ) -> Result<Option<f64>> {
-    let image = |leaving: bool| -> Result<Option<Vec3>> {
-        let Some(eval) = ignored(trim.evaluate(param, 1, leaving, false))? else {
-            return Ok(None);
-        };
-        let (Some(point), Some(tangent)) = (eval.first(), eval.get(1)) else {
-            return Ok(None);
-        };
+    let side = |leaving: bool| -> Result<Option<[Vec3; 2]>> {
+        let eval = ignored(trim.evaluate(param, 1, leaving, false))?;
+        Ok(eval.and_then(|e| Some([*e.first()?, *e.get(1)?])))
+    };
+    let (Some(arriving), Some(leaving)) = (side(false)?, side(true)?) else {
+        return Ok(None);
+    };
+    let uv = |v: Vec3| Vec2::new(v.x, v.y);
+    turn_on_surface(
+        k,
+        surface,
+        Point2::new(arriving[0].x, arriving[0].y),
+        [uv(arriving[1]), uv(leaving[1])],
+    )
+}
+
+/// Not upstream: the cosine of the angle between the images on `surface` of the UV tangents
+/// `[arriving, leaving]` of a trim at `point`: each mapped by the surface's first derivatives
+/// there, taken on the side its piece of the trim lies on (the arriving piece behind its tangent,
+/// the leaving piece ahead of it). The sides differ only at a knot of the surface, where its
+/// parameterisation may be only `C0`. `None` where the surface cannot be evaluated, an image
+/// tangent vanishes or the image is not finite (the caller keeps the trim's own turn).
+///
+/// # Errors
+///
+/// [`SolidError::Unported`] and cancellation.
+pub(crate) fn turn_on_surface(
+    k: &Kernel,
+    surface: &Surface,
+    point: Point2,
+    [arriving, leaving]: [Vec2; 2],
+) -> Result<Option<f64>> {
+    let image = |tangent: Vec2, ahead: bool| -> Result<Option<Vec3>> {
         // the span starting at the knot is ahead of a rising parameter
-        let rising = |rate: f64| if leaving { rate >= 0.0 } else { rate < 0.0 };
-        let derivatives = surface.evaluate_1st_derivatives(
-            k,
-            Point2::new(point.x, point.y),
-            rising(tangent.x),
-            rising(tangent.y),
-        );
+        let rising = |rate: f64| if ahead { rate >= 0.0 } else { rate < 0.0 };
+        let derivatives =
+            surface.evaluate_1st_derivatives(k, point, rising(tangent.x), rising(tangent.y));
         Ok(ignored(derivatives)?
             .and_then(|(_, du, dv)| (du * tangent.x + dv * tangent.y).unitize().ok()))
     };
-    let (Some(arriving), Some(leaving)) = (image(false)?, image(true)?) else {
+    let (Some(arriving), Some(leaving)) = (image(arriving, false)?, image(leaving, true)?) else {
         return Ok(None);
     };
     // a non-finite image (a surface with a non-finite pole) decides nothing: the caller
