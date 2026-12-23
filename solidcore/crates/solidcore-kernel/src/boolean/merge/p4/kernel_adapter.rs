@@ -1731,7 +1731,9 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
             // or surface of revolution past their own sweeps (`Caches::cover_across_sweeps`),
             // so the operands' pieces of one turn merge as faces on one plane do; where they
             // close the turn the merged face keeps one seam, as a whole turn has it.
-            let was = k.caches.cover_across_sweeps.replace(true);
+            // Not where the caller keeps such pieces apart (`Kernel::with_sweeps_kept_apart`).
+            let across = !k.caches.keep_sweeps_apart.get();
+            let was = k.caches.cover_across_sweeps.replace(across);
             let cleaned = p1::boolean_post_process_with_notifications(
                 k,
                 primary,

@@ -295,6 +295,11 @@ pub struct Caches {
     /// other cover keeps upstream's, within the covering surface's own sweep. A [`Cell`] as
     /// [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
     pub(crate) cover_across_sweeps: Cell<bool>,
+    /// Not upstream (#14423): whether a boolean's cleanup keeps two faces of one cone, torus or
+    /// surface of revolution apart where neither covers the other within its own sweep
+    /// ([`Kernel::with_sweeps_kept_apart`]), instead of setting [`Self::cover_across_sweeps`].
+    /// A [`Cell`] as [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
+    pub(crate) keep_sweeps_apart: Cell<bool>,
     /// Not upstream (tangency-labs/solidcraft#23831): whether a face whose surface is not
     /// analytic (a cove refitted as a B-spline) may be taken out by an analytic face it lies
     /// on, the analytic surface covering it (`topology::edge::is_topological`); the analytic
@@ -343,6 +348,7 @@ impl Default for Caches {
             refit_raising_trims: Cell::new(false),
             refit_loose_trims: Cell::new(false),
             cover_across_sweeps: Cell::new(false),
+            keep_sweeps_apart: Cell::new(false),
             cover_spline_by_analytic: Cell::new(false),
             close_trim_proofs_at_largest_gap: Cell::new(false),
             loose_vertex_reach: Cell::new(false),
@@ -362,6 +368,7 @@ impl Caches {
             refit_raising_trims: Cell::new(self.refit_raising_trims.get()),
             refit_loose_trims: Cell::new(self.refit_loose_trims.get()),
             cover_across_sweeps: Cell::new(self.cover_across_sweeps.get()),
+            keep_sweeps_apart: Cell::new(self.keep_sweeps_apart.get()),
             cover_spline_by_analytic: Cell::new(self.cover_spline_by_analytic.get()),
             close_trim_proofs_at_largest_gap: Cell::new(
                 self.close_trim_proofs_at_largest_gap.get(),
@@ -3063,6 +3070,18 @@ impl Kernel {
         let held = self.caches.refit_loose_trims.replace(true);
         let out = f(self);
         self.caches.refit_loose_trims.set(held);
+        out
+    }
+
+    /// Runs `f` with the cleanup of each boolean in it leaving two parts of one turn (a cylinder,
+    /// cone, torus or surface of revolution) as two faces ([`Caches::keep_sweeps_apart`]), then
+    /// restores the previous mode, whether `f` returns a value or an error. For a caller whose
+    /// parts are faces of their own: two rounds of a block's top that meet along its ridge lie on
+    /// one cylinder and are still two rounds (tangency-labs/solidcraft#14423).
+    pub fn with_sweeps_kept_apart<T>(&mut self, f: impl FnOnce(&mut Kernel) -> T) -> T {
+        let held = self.caches.keep_sweeps_apart.replace(true);
+        let out = f(self);
+        self.caches.keep_sweeps_apart.set(held);
         out
     }
 

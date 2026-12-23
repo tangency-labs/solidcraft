@@ -195,6 +195,30 @@ pub fn boolean(a: Body, b: Body, op: BooleanOp) -> Result<Option<Body>> {
 /// As [`boolean`]; under [`Contract::Proved`], [`Error::NotSolidBecause`] too for a result of
 /// proved solids that is not proved valid and facing out.
 pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Result<Option<Body>> {
+    boolean_in(a, b, op, contract, false)
+}
+
+/// [`boolean`] with two parts of one turn left as two faces where they meet
+/// ([`Kernel::with_sweeps_kept_apart`](solidcore::Kernel::with_sweeps_kept_apart)).
+///
+/// # Errors
+/// As [`boolean`].
+pub(crate) fn boolean_keeping_sweeps_apart(
+    a: Body,
+    b: Body,
+    op: BooleanOp,
+) -> Result<Option<Body>> {
+    boolean_in(a, b, op, Contract::Closed, true)
+}
+
+/// [`boolean_with`]; `apart` as [`boolean_keeping_sweeps_apart`].
+fn boolean_in(
+    a: Body,
+    b: Body,
+    op: BooleanOp,
+    contract: Contract,
+    apart: bool,
+) -> Result<Option<Body>> {
     let both = [a, b];
     usable("SmApiBoolean", &both)?;
     // (#33616) the operation whose solids met but none of whose intersection could be
@@ -219,10 +243,17 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
         } else {
             Held::default()
         };
-        let res = if op == BooleanOp::Union {
-            sm::boolean_union_constrained(k, ca, cb).map(|body| (body, None))
+        let run = |k: &mut Kernel| {
+            if op == BooleanOp::Union {
+                sm::boolean_union_constrained(k, ca, cb).map(|body| (body, None))
+            } else {
+                sm::boolean_with_empty_crossing_diagnostic(k, ca, cb, operation(op))
+            }
+        };
+        let res = if apart {
+            k.with_sweeps_kept_apart(run)
         } else {
-            sm::boolean_with_empty_crossing_diagnostic(k, ca, cb, operation(op))
+            run(k)
         };
         let done = finish_or_refute_empty(k, res, witnesses, expect, contract, primary_orig_slots)
             .map(|d| held.refute(k, d));

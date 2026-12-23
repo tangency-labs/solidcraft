@@ -183,7 +183,13 @@ pub(super) fn at_limit_apart(
             None => alone,
             Some(so_far) => {
                 match crate::attempts::run_opt("ops.blend.taken_whole_intersect", || {
-                    crate::boolean::boolean(so_far, alone, BooleanOp::Intersect)
+                    // two rounds of the top at its limit lie on one cylinder: the ridge between
+                    // them stays, each its own face, as at every smaller radius
+                    crate::boolean::boolean_keeping_sweeps_apart(
+                        so_far,
+                        alone,
+                        BooleanOp::Intersect,
+                    )
                 })? {
                     Some(both) => both,
                     None => return Ok(None),
