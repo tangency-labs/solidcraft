@@ -979,6 +979,12 @@ fn export_tool_lays_bodies_on_their_print_faces() {
     let r = tool(&mut s, "batch", json!({"commands": [{"command": "export", "params": {"path": at("laid.3mf"), "lay_on_print_faces": true}}]}));
     assert_eq!(r["completed"], 1, "{r}");
     assert_eq!(r["results"][0]["print_faces"], json!(["Block"]), "a batch step lays it too: {r}");
+    // `side_by_side` goes the same two ways (#36380), and lays the body on its print face too.
+    let apart = json!({"path": at("apart.stl"), "side_by_side": true});
+    let r = tool(&mut s, "export", apart.clone());
+    assert_eq!((&r["print_faces"], &r["side_by_side"]["parts"]), (&json!(["Block"]), &json!(1)), "{r}");
+    let r = tool(&mut s, "batch", json!({"commands": [{"command": "export", "params": apart}]}));
+    assert_eq!(r["results"][0]["side_by_side"]["parts"], 1, "{r}");
     // Without it the body is written as it lies, as before.
     let r = tool(&mut s, "export", json!({"path": at("as-is.stl")}));
     assert!(r.get("print_faces").is_none_or(|p| p.as_array().is_some_and(Vec::is_empty)), "{r}");

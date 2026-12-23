@@ -264,6 +264,11 @@ pub struct ExportStlParams {
     /// as it lies in the design.
     #[serde(default)]
     pub lay_on_print_faces: Option<bool>,
+    /// True lays the parts out beside each other in rows, 5 mm apart and each standing on Z = 0, so
+    /// none lies over another: on its print face if it has one, unless `lay_on_print_faces` is
+    /// false. The design itself is not changed. Default: false, every body where it lies.
+    #[serde(default)]
+    pub side_by_side: Option<bool>,
     /// True writes ASCII STL instead of binary. Default: false.
     #[serde(default)]
     pub ascii: Option<bool>,
@@ -323,6 +328,10 @@ pub struct Export3mfParams {
     /// its shape. Default: false.
     #[serde(default)]
     pub lay_on_print_faces: Option<bool>,
+    /// As `file.export_stl`'s: true lays the parts out beside each other. An object with parts
+    /// (`objects: component`) is laid out as one. Default: false.
+    #[serde(default)]
+    pub side_by_side: Option<bool>,
 }
 
 /// Export the whole assembly as a robot description (URDF), with an STL mesh for each link
@@ -626,6 +635,10 @@ pub struct ExportParams {
     /// `file.export_stl` has it; refused for the other formats. Default: false. Not read for URDF.
     #[serde(default)]
     pub lay_on_print_faces: Option<bool>,
+    /// STL and 3MF only: true lays the parts out beside each other, as `file.export_stl` and
+    /// `file.export_3mf` have it; refused for the other formats. Default: false. Not read for URDF.
+    #[serde(default)]
+    pub side_by_side: Option<bool>,
     /// STL, 3MF and OBJ only: how the faces on a plane are meshed, shaped (as every curved
     /// face) or compact (from the face's boundary alone; a box is 12 triangles); refused for the
     /// other formats. Default: shaped.
@@ -913,6 +926,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             velocity: None,
             images: None,
             lay_on_print_faces: None,
+            side_by_side: None,
             flat_faces: None,
             curved_faces: None,
             hierarchy: None,
@@ -1063,7 +1077,8 @@ impl<'de> Deserialize<'de> for ExportParams {
         }
         (out.quality, out.chord) = quality_or_chord::<D::Error>(&m)?;
         if format == Format::Sdf {
-            // SDF reads its own keys and `quality`; `objects` and `lay_on_print_faces` are not read.
+            // SDF reads its own keys and `quality`; `objects`, `lay_on_print_faces` and
+            // `side_by_side` are not read.
             out.name = text::<D::Error>(&m, "name")?;
             out.is_static = flag::<D::Error>(&m, "static")?;
             out.gravity = flag::<D::Error>(&m, "gravity")?;
@@ -1088,13 +1103,8 @@ impl<'de> Deserialize<'de> for ExportParams {
                 Some(v) => Some(v.as_bool().ok_or_else(|| refuse::<D::Error>("`images` must be true or false"))?),
             };
         }
-        out.lay_on_print_faces = match m.get("lay_on_print_faces") {
-            None | Some(Value::Null) => None,
-            Some(Value::Bool(false)) => Some(false),
-            Some(Value::Bool(true)) if matches!(format, Format::StlBinary | Format::StlAscii | Format::ThreeMf | Format::ThreeMfTagged) => Some(true),
-            Some(Value::Bool(true)) => return Err(refuse("`lay_on_print_faces` is for STL and 3MF: other formats are not printed")),
-            Some(_) => return Err(refuse("`lay_on_print_faces` must be true or false")),
-        };
+        out.lay_on_print_faces = for_print_flag(m.get("lay_on_print_faces"), "lay_on_print_faces", format).map_err(refuse)?;
+        out.side_by_side = for_print_flag(m.get("side_by_side"), "side_by_side", format).map_err(refuse)?;
         out.flat_faces = match m.get("flat_faces") {
             None | Some(Value::Null) => None,
             Some(Value::String(v)) if v == "shaped" => Some(FlatFacesParam::Shaped),
@@ -1125,6 +1135,19 @@ impl<'de> Deserialize<'de> for ExportParams {
     }
 }
 
+/// `lay_on_print_faces` or `side_by_side` (`key`) as a call gave it: only the formats that are printed,
+/// STL and 3MF, take true.
+pub(crate) fn for_print_flag(given: Option<&Value>, key: &str, format: Format) -> Result<Option<bool>, String> {
+    match given {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(true)) if !matches!(format, Format::StlBinary | Format::StlAscii | Format::ThreeMf | Format::ThreeMfTagged) => {
+            Err(format!("`{key}` is for STL and 3MF: other formats are not printed"))
+        }
+        Some(Value::Bool(given)) => Ok(Some(*given)),
+        Some(_) => Err(format!("`{key}` must be true or false")),
+    }
+}
+
 /// What `file.export_step`, `file.export_stl`, `file.export_3mf` and `file.export_obj` return.
 #[derive(Debug, Default, Serialize, JsonSchema)]
 pub struct ExportResult {
@@ -1139,9 +1162,13 @@ pub struct ExportResult {
     /// OBJ only: every file written, the material library first and the mesh file last.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
-    /// With `lay_on_print_faces` only: the bodies that were written laid on their print face.
+    /// With `lay_on_print_faces` or `side_by_side` only: the bodies that were written laid on their
+    /// print face.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub print_faces: Vec<String>,
+    /// With `side_by_side` only: how the parts were laid out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_by_side: Option<Box<super::print_face::SideBySide>>,
     /// Bodies that could not be meshed and were skipped in the export (#18780).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<String>,

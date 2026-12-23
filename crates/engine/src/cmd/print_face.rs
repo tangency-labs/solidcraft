@@ -4,16 +4,18 @@
 //! turned so the face points down, its centre of mass moved onto the world origin in X and Y,
 //! and the face moved onto Z = 0: one rigid transform, applied once. The design and its timeline
 //! are not touched. Each body is placed on its own, so several land on the origin together and
-//! the slicer arranges them.
+//! the slicer arranges them, or, with `side_by_side` (#36380), the export does: the copies are then
+//! moved apart in rows, each standing on Z = 0.
 
-use cad_values::Vec3;
+use cad_geom::row_layout;
+use cad_values::{Vec2, Vec3};
 use serde_json::Value;
 use solidcraft_doc::{ModelState, PrintFace};
-use solidcraft_geom::prelude::*;
+use solidcraft_geom::{Aabb3, prelude::*};
 
 use super::CommandSpec;
 use crate::params::{bad, str_, string_list};
-use crate::schema::print_face::{BodyPrintFace, PrintFaceResult, PrintFaceStatus, PrintFacesResult};
+use crate::schema::print_face::{BodyPrintFace, PrintFaceResult, PrintFaceStatus, PrintFacesResult, SideBySide};
 use crate::{EngineError, Result, Session};
 
 pub static COMMANDS: &[CommandSpec] = &[
@@ -103,12 +105,35 @@ pub(super) fn bodies_with_print_faces(s: &Session) -> Vec<String> {
     world.bodies.iter().filter(|b| s.doc.print_faces.contains_key(b.definition_name())).map(|b| b.name.clone()).collect()
 }
 
+/// The clear distance between two parts laid out side by side (mm): room for a brim round each.
+const SIDE_GAP: f64 = 5.0;
+
+/// How an STL or 3MF export places the bodies for printing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ForPrint {
+    /// `lay_on_print_faces`: each body with a print face is laid on it.
+    pub lay: bool,
+    /// `side_by_side`: the parts are laid out in rows on Z = 0, none over another.
+    pub side_by_side: bool,
+}
+
+impl ForPrint {
+    /// What a slicer is sent: laid on the print faces, and the slicer arranges the parts.
+    pub(super) const SLICER: ForPrint = ForPrint { lay: true, side_by_side: false };
+
+    /// Whether the export moves any body from where it lies in the design.
+    pub(super) fn moves(self) -> bool {
+        self.lay || self.side_by_side
+    }
+}
+
 /// Which bodies were laid on their print face, and a warning for each that has one but was
-/// exported as it lies.
+/// exported as it lies; with `side_by_side`, how the parts were laid out.
 #[derive(Debug, Default)]
 pub(super) struct Laid {
     pub bodies: Vec<String>,
     pub warnings: Vec<String>,
+    pub side_by_side: Option<Box<SideBySide>>,
 }
 
 impl Laid {
@@ -144,6 +169,77 @@ pub(super) fn copies_keep_print_faces(s: &mut Session, reply: &Value, sources: &
     for (body, target) in inherited {
         s.doc_mut().print_faces.insert(body, target);
     }
+}
+
+/// Place the bodies of `state` named in `bodies` (all of them when it is empty) as `how` says: on
+/// their print faces, then side by side. The parts of one 3MF object (`parts`) keep their places to
+/// each other.
+pub(super) fn place_for_print(s: &Session, state: &mut ModelState, bodies: &[String], parts: &[(String, Vec<String>)], how: ForPrint) -> Laid {
+    let mut laid = if how.lay { lay_on_print_faces(s, state, bodies, parts) } else { Laid::default() };
+    if how.side_by_side {
+        laid.side_by_side = lay_side_by_side(state, bodies, parts, &mut laid.warnings);
+    }
+    laid
+}
+
+/// Lay the named bodies out in rows, [`SIDE_GAP`] apart and each standing on Z = 0, the whole over
+/// the origin. A part is one body, or an object of `parts` with all its bodies. One whose size can't be
+/// measured stays where it was, with a warning.
+fn lay_side_by_side(
+    state: &mut ModelState,
+    bodies: &[String],
+    parts: &[(String, Vec<String>)],
+    warnings: &mut Vec<String>,
+) -> Option<Box<SideBySide>> {
+    // Each part's bodies, in the design's order; an object's stand where its first one does.
+    let mut units: Vec<(Option<usize>, Vec<usize>)> = Vec::new();
+    for (i, b) in state.bodies.iter().enumerate().filter(|(_, b)| bodies.is_empty() || bodies.contains(&b.name)) {
+        let object = parts.iter().position(|(_, members)| members.contains(&b.name));
+        match units.iter_mut().find(|(of, _)| object.is_some() && *of == object) {
+            Some((_, together)) => together.push(i),
+            None => units.push((object, vec![i])),
+        }
+    }
+    let name = |state: &ModelState, unit: &[usize]| unit.first().and_then(|i| state.bodies.get(*i)).map(|b| b.name.clone()).unwrap_or_default();
+    let mut placed: Vec<(Vec<usize>, Aabb3)> = Vec::new();
+    for (_, unit) in units {
+        let boxes: std::result::Result<Vec<Aabb3>, _> = unit.iter().filter_map(|i| state.bodies.get(*i)).map(|b| b.body.exact_bounds()).collect();
+        match boxes {
+            Ok(boxes) => placed.push((unit, boxes.iter().fold(Aabb3::EMPTY, |all, one| all.union(one)))),
+            Err(e) => warnings.push(format!("`{}` was not laid out beside the others: its size can't be measured ({e})", name(state, &unit))),
+        }
+    }
+    let sizes: Vec<Vec2> = placed.iter().map(|(_, b)| Vec2::new(b.max.x - b.min.x, b.max.y - b.min.y)).collect();
+    let Some(layout) = row_layout::rows(&sizes, SIDE_GAP) else {
+        warnings.push("the parts were not laid out side by side: one of them has no measurable size".into());
+        return None;
+    };
+    let mut parts_placed = 0;
+    for ((unit, b), at) in placed.into_iter().zip(&layout.centres) {
+        let by = Vec3::new(at.x - 0.5 * (b.min.x + b.max.x), at.y - 0.5 * (b.min.y + b.max.y), -b.min.z);
+        let m = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [by.x, by.y, by.z, 1.]];
+        match move_together(state, &unit, m) {
+            Ok(()) => parts_placed += 1,
+            Err(e) => warnings.push(format!("`{}` was not laid out beside the others: {e}", name(state, &unit))),
+        }
+    }
+    Some(Box::new(SideBySide { parts: parts_placed, width: layout.size.x, depth: layout.size.y }))
+}
+
+/// Move the bodies at `together` by `m`: all of them, or none when one can't be, as one part left
+/// behind would pull an object apart.
+fn move_together(state: &mut ModelState, together: &[usize], m: [[f64; 4]; 4]) -> std::result::Result<(), solidcraft_kernel::KernelError> {
+    let moved: Vec<_> = together
+        .iter()
+        .filter_map(|i| state.bodies.get(*i))
+        .map(|b| solidcraft_kernel::transform_matrix(&b.body, m))
+        .collect::<std::result::Result<_, _>>()?;
+    for (i, body) in together.iter().zip(moved) {
+        if let Some(b) = state.bodies.get_mut(*i) {
+            b.body = body;
+        }
+    }
+    Ok(())
 }
 
 /// Lay the bodies of `state` named in `bodies` (all of them when it is empty) on their print faces.
@@ -197,19 +293,9 @@ pub(super) fn lay_on_print_faces(s: &Session, state: &mut ModelState, bodies: &[
         }
     }
     for (together, with_face, m) in moves {
-        // All of an object's parts or none: one part left behind would pull the object apart.
-        let turned: std::result::Result<Vec<_>, _> =
-            together.iter().filter_map(|i| state.bodies.get(*i)).map(|b| solidcraft_kernel::transform_matrix(&b.body, m)).collect();
         let name = state.bodies.get(with_face).map(|b| b.name.clone()).unwrap_or_default();
-        match turned {
-            Ok(turned) => {
-                for (i, body) in together.into_iter().zip(turned) {
-                    if let Some(b) = state.bodies.get_mut(i) {
-                        b.body = body;
-                    }
-                }
-                laid.bodies.push(name);
-            }
+        match move_together(state, &together, m) {
+            Ok(()) => laid.bodies.push(name),
             Err(e) => laid.warnings.push(format!("`{name}` was exported as it lies: {e}")),
         }
     }
@@ -859,6 +945,169 @@ mod tests {
         assert!(s.execute("body.print_face", &json!({"body": "Nope", "point": [10, 5, 5]})).is_err());
         assert!(s.execute("body.print_face", &json!({"body": "Block", "point": "top"})).is_err());
         assert!(s.doc.print_faces.is_empty());
+    }
+
+    /// A tray with an insert standing in it and a lid on it, a pin lying on its side, a clip turned
+    /// 35 degrees far from the origin and a ball in the tray: what a design to print looks like.
+    /// The lid is to be printed upside down and the clip flat.
+    fn print_kit() -> Session {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20, "corner": [0, 0, 0], "body_name": "Tray"}));
+        run(&mut s, "solid.box", json!({"length": 57, "width": 37, "height": 18, "corner": [1.5, 1.5, 2], "operation": "cut", "targets": ["Tray"]}));
+        for (name, size, corner) in
+            [("Insert", [20, 10, 8], [10., 10., 2.]), ("Lid", [60, 40, 3], [0., 0., 20.]), ("Clip", [30, 8, 4], [1000., -700., 300.])]
+        {
+            let [l, w, h] = size;
+            run(&mut s, "solid.box", json!({"length": l, "width": w, "height": h, "corner": corner, "operation": "new", "body_name": name}));
+        }
+        run(&mut s, "solid.cylinder", json!({"diameter": 6, "height": 30, "base": [0, 20, 40], "axis": "X", "operation": "new", "body_name": "Pin"}));
+        run(&mut s, "solid.sphere", json!({"radius": 7, "center": [50, 20, 10], "operation": "new", "body_name": "Ball"}));
+        run(&mut s, "body.print_face", json!({"body": "Lid", "point": [30, 20, 23]}));
+        run(&mut s, "body.print_face", json!({"body": "Clip", "point": [1015, -696, 304]}));
+        run(&mut s, "solid.move", json!({"bodies": ["Clip"], "axis": [1, 1, 0], "angle": "35 deg"}));
+        s
+    }
+
+    /// The separate surfaces of a mesh file: each one's box and the volume it encloses.
+    fn shells(path: &str) -> Vec<(Aabb3, f64)> {
+        let triangles = mesh_triangles(path);
+        let mut owner: Vec<usize> = (0..triangles.len()).collect();
+        fn root(owner: &mut [usize], mut i: usize) -> usize {
+            while owner[i] != i {
+                owner[i] = owner[owner[i]];
+                i = owner[i];
+            }
+            i
+        }
+        let mut first: std::collections::HashMap<[u32; 3], usize> = std::collections::HashMap::new();
+        for (i, t) in triangles.iter().enumerate() {
+            for p in t {
+                // (0.0 and -0.0 are one coordinate)
+                let j = *first.entry(p.map(|x| (x + 0.0).to_bits())).or_insert(i);
+                let (a, b) = (root(&mut owner, i), root(&mut owner, j));
+                owner[a] = b;
+            }
+        }
+        let mut shells: std::collections::BTreeMap<usize, (Aabb3, f64)> = std::collections::BTreeMap::new();
+        for (i, t) in triangles.iter().enumerate() {
+            let [a, b, c] = t.map(|p| Vec3::new(p[0].into(), p[1].into(), p[2].into()));
+            let shell = shells.entry(root(&mut owner, i)).or_insert((Aabb3::EMPTY, 0.));
+            for p in [a, b, c] {
+                shell.0.add(p);
+            }
+            shell.1 += a.dot(b.cross(c)) / 6.;
+        }
+        shells.into_values().collect()
+    }
+
+    /// The clear distance between two boxes seen from above: negative when one lies over the other.
+    fn beside(a: &Aabb3, b: &Aabb3) -> f64 {
+        let along = |a0: f64, a1: f64, b0: f64, b1: f64| (b0 - a1).max(a0 - b1);
+        along(a.min.x, a.max.x, b.min.x, b.max.x).max(along(a.min.y, a.max.y, b.min.y, b.max.y))
+    }
+
+    /// #36380: with `lay_on_print_faces` alone every part laid on its print face lands on the origin.
+    /// `side_by_side` writes the same six parts, whole and turned the same way, each on the bed and
+    /// at least the gap from every other, in STL and 3MF and from every command that writes them; the
+    /// design keeps them where they are.
+    #[test]
+    fn an_export_lays_the_parts_out_side_by_side() {
+        let mut s = print_kit();
+        let volume =
+            |s: &Session, name: &str| solidcraft_kernel::measure_mass(&s.world_state().unwrap().body(name).expect("the body").body).expect("measure");
+        let names = ["Tray", "Insert", "Lid", "Clip", "Pin", "Ball"];
+        let before: Vec<_> = names.iter().map(|n| volume(&s, n)).collect();
+        let undo = s.undo.len();
+        // Height on the bed: the lid upside down is as high as before, the turned clip is flat again.
+        let mut want: Vec<(f64, f64)> = before.iter().zip([20., 8., 3., 4., 6., 14.]).map(|(m, high)| (m.volume, high)).collect();
+        want.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (id, file) in [("file.export_stl", "a.stl"), ("file.export", "b.3mf"), ("file.export_3mf", "c.3mf"), ("file.save_mesh", "d.stl")] {
+            let path = temp_path("beside", file);
+            let r = run(&mut s, id, json!({"path": path, "side_by_side": true}));
+            assert_eq!(r["print_faces"], json!(["Lid", "Clip"]), "{id}: {r}");
+            assert!(r.get("warnings").is_none(), "{id}: {r}");
+            let mut shells = shells(&path);
+            shells.sort_by(|a, b| a.1.total_cmp(&b.1));
+            assert_eq!((shells.len(), &r["side_by_side"]["parts"]), (6, &json!(6)), "{id}: {r}");
+            let mut whole = Aabb3::EMPTY;
+            for (i, ((b, v), (volume, high))) in shells.iter().zip(&want).enumerate() {
+                assert!((v - volume).abs() < 0.01 * volume, "{id}: a part of {v} mm3 for {volume}");
+                assert!(b.min.z.abs() < 0.02 && (b.max.z - high).abs() < 0.02, "{id}: {b:?} is not {high} high on the bed");
+                for (other, _) in &shells[i + 1..] {
+                    assert!(beside(b, other) > SIDE_GAP - 1e-3, "{id}: {b:?} and {other:?}");
+                }
+                whole = whole.union(b);
+            }
+            for (key, size, middle) in
+                [("width", whole.max.x - whole.min.x, whole.max.x + whole.min.x), ("depth", whole.max.y - whole.min.y, whole.max.y + whole.min.y)]
+            {
+                assert!((r["side_by_side"][key].as_f64().unwrap() - size).abs() < 0.02 && middle.abs() < 0.02, "{id}: {key} {r} for {whole:?}");
+            }
+        }
+        for (name, was) in names.iter().zip(&before) {
+            let now = volume(&s, name);
+            assert_eq!((now.bbox.min, now.bbox.max), (was.bbox.min, was.bbox.max), "{name} moved in the design");
+        }
+        assert_eq!(s.undo.len(), undo);
+        // The print faces alone: the lid and the clip lie over each other.
+        let laid = all_laid(&s);
+        assert!(laid.len() == 2 && beside(&laid[0].1, &laid[1].1) < 0., "{laid:?}");
+    }
+
+    /// The parts of a 3MF object stay where they are to each other, and the object is laid out as one: the insert is
+    /// still 10 mm from the tray's corner and 2 mm above its floor.
+    #[test]
+    fn an_object_with_parts_is_laid_out_side_by_side_as_one() {
+        let s = print_kit();
+        let mut state = s.doc.painted(&s.world_state().unwrap());
+        let parts = [("Box".to_string(), vec!["Tray".to_string(), "Insert".to_string()])];
+        let laid = place_for_print(&s, &mut state, &[], &parts, ForPrint { lay: true, side_by_side: true });
+        assert_eq!(laid.side_by_side.map(|l| l.parts), Some(5), "{:?}", laid.warnings);
+        let at = |name: &str| state.body(name).expect("the body").body.exact_bounds().expect("a box");
+        let (tray, insert) = (at("Tray"), at("Insert"));
+        let from = insert.min - tray.min;
+        assert!(near(tray.min.z, 0.) && near(from.x, 10.) && near(from.y, 10.) && near(from.z, 2.), "{tray:?} {insert:?}");
+        for name in ["Lid", "Clip", "Pin", "Ball"] {
+            assert!(beside(&tray, &at(name)) > SIDE_GAP - 1e-6, "{name}: {:?} and {tray:?}", at(name));
+        }
+    }
+
+    /// `lay_on_print_faces: false` keeps each part turned as it lies in the design; only the parts named are laid
+    /// out; and `side_by_side: false` writes the file that is written without it.
+    #[test]
+    fn side_by_side_turns_nothing_when_told_not_to_and_takes_only_the_parts_named() {
+        let mut s = print_kit();
+        let path = temp_path("as-they-lie", "a.stl");
+        let r = run(&mut s, "file.export_stl", json!({"path": path, "bodies": ["Lid", "Clip"], "side_by_side": true, "lay_on_print_faces": false}));
+        assert!(r.get("print_faces").is_none() && r["side_by_side"]["parts"] == 2, "{r}");
+        let mut parts = shells(&path);
+        parts.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let [(clip, _), (lid, _)] = parts.as_slice() else { panic!("{parts:?}") };
+        let clip_was = s.world_state().unwrap().body("Clip").expect("the clip").body.exact_bounds().expect("a box");
+        assert!(clip.min.z.abs() < 1e-4 && lid.min.z.abs() < 1e-4 && beside(clip, lid) > SIDE_GAP - 1e-3, "{clip:?} {lid:?}");
+        assert!((clip.max.z - (clip_was.max.z - clip_was.min.z)).abs() < 1e-3 && clip.max.z > 10., "the clip still leans: {clip:?}");
+        let (plain, off) = (temp_path("plain", "a.stl"), temp_path("off", "a.stl"));
+        run(&mut s, "file.export_stl", json!({"path": plain}));
+        run(&mut s, "file.export_stl", json!({"path": off, "side_by_side": false}));
+        assert_eq!(std::fs::read(plain).unwrap(), std::fs::read(off).unwrap());
+    }
+
+    #[test]
+    fn side_by_side_is_refused_for_a_format_that_is_not_printed_or_a_value_that_is_not_true_or_false() {
+        let mut s = block();
+        for (id, name, given) in [
+            ("file.export", "a.step", json!(true)),
+            ("file.export", "a.obj", json!(true)),
+            ("file.export", "a.urdf", json!(true)),
+            ("file.export_stl", "c.stl", json!(1)),
+            ("file.export_3mf", "d.3mf", json!([true])),
+            ("file.save_mesh", "e.stl", json!("yes")),
+        ] {
+            let path = temp_path("beside-refused", name);
+            let e = s.execute(id, &json!({"path": path, "side_by_side": given})).expect_err(id).to_string();
+            assert!(e.contains("side_by_side"), "{id} {name}: {e}");
+            assert!(std::fs::metadata(&path).is_err(), "{id} {name}: a refused export writes nothing");
+        }
     }
 
     fn turned(n: Vec3) -> Vec3 {

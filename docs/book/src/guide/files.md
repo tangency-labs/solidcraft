@@ -265,6 +265,13 @@ reported, and the body is sent as it lies. Curved faces and mesh bodies can't be
 Scripts and agents can write the same laid-down copies to an STL or 3MF file without a slicer:
 `file.export_stl`, `file.export_3mf`, `file.export` and `file.save_mesh` take
 `lay_on_print_faces: true`, and the reply names the bodies that were laid on their print face.
+
+Laid on their print faces that way, several bodies all end up over the origin. To print them
+together from one file, tick **Lay out side by side** in the **Save As Mesh** window (or give the
+same commands `side_by_side: true`): the file then holds the parts in rows, 5 mm apart, each
+standing on the bed and on its print face if it has one. They stay in the design where they are, and
+the reply says how large the whole is, so you can tell whether it fits your bed.
+
 Known limitation: after a shell of a body that is already shelled, no face of that body can be
 marked, as no sketch can be attached to one either; this needs kernel work in solidcore.
 

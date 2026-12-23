@@ -77,6 +77,7 @@ pub mod ribbon;
 pub mod rigid;
 pub mod ring;
 pub mod rolling_circle;
+pub mod row_layout;
 pub mod run;
 pub mod sheet_crossing;
 pub mod simple_region;

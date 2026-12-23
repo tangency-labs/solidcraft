@@ -59,6 +59,9 @@ pub struct SaveMesh {
     open: bool,
     /// Index into [`QUALITIES`] (Save As Mesh; Send to Slicer has no quality row).
     pub(crate) quality: usize,
+    /// Save As Mesh: the parts laid out beside each other in the file (`side_by_side`, #36380). A slicer
+    /// arranges what it is sent, so Send to Slicer has no such row.
+    side_by_side: bool,
     /// The chosen slicer: an installed one's id, or the path of one the user added.
     pub(crate) slicer: String,
     /// Send to Slicer: the format to send, as `file.send_to_slicer` names it. Empty until a slicer
@@ -285,6 +288,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     let kind = Kind::SaveMesh(SaveMesh {
         format,
         quality,
+        side_by_side: p.save_mesh_side_by_side,
         open,
         slicer,
         send_format: String::new(),
@@ -695,6 +699,9 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut SaveMesh, inpu
         if !quality_locked {
             k.quality = quality;
         }
+        host.show([
+            Field::toggle("side_by_side", tr!("ui.save_mesh_side_by_side"), &mut k.side_by_side).with_help(tr!("ui.save_mesh_side_by_side_help"))
+        ]);
         return false;
     }
     if k.app.on {
@@ -892,6 +899,9 @@ pub fn commands(k: &SaveMesh, inputs: &[SelInput]) -> Result<Vec<(String, Value)
         }
         return Ok(vec![("file.send_to_slicer".into(), p)]);
     }
+    if k.side_by_side {
+        p["side_by_side"] = json!(true);
+    }
     Ok(vec![("file.save_mesh".into(), p)])
 }
 
@@ -975,6 +985,7 @@ pub fn run(app: &mut SolveApp, k: &SaveMesh, inputs: &[SelInput]) -> Result<(), 
     if !app.policy.locks("save_mesh_quality") {
         app.preferences.save_mesh_quality = QUALITIES.get(k.quality).map_or("standard", |q| q.1).into();
     }
+    app.preferences.save_mesh_side_by_side = k.side_by_side;
     // The file dialog answers later; the dialog closes meanwhile, as for every export.
     app.pick_save(&format!("{name}.{ext}"), &[ext], move |app, path| {
         if let Some(path) = path {
@@ -1338,6 +1349,54 @@ mod tests {
         params["path"] = json!(direct);
         h.app.session.execute("file.save_mesh", &params).unwrap();
         assert_eq!(bytes, std::fs::read(direct).unwrap());
+    }
+
+    /// #36380: Lay out side by side in the Save As Mesh window reaches the file (two laid parts that lay over
+    /// each other lie apart), is on again the next time, and is no row of the Send to Slicer window.
+    #[test]
+    fn lay_out_side_by_side_is_ticked_saved_with_and_remembered() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        for (name, height) in [("Base", 10), ("Lid", 3)] {
+            h.app.run("solid.box", json!({"length": 40, "width": 30, "height": height, "operation": "new", "body_name": name})).unwrap();
+        }
+        let row = |h: &mut crate::scenario::Harness| {
+            let rows = h.call("ui.handles", json!({"prefix": "dialog:"}));
+            rows.to_string().contains("side_by_side")
+        };
+        h.app.start("file.send_to_slicer");
+        h.frames(3);
+        assert!(!row(&mut h), "a slicer arranges what it is sent");
+        h.app.dialog = None;
+        for (ticked, name) in [(false, "first.stl"), (true, "second.stl")] {
+            h.app.start("file.save_mesh");
+            h.frames(3);
+            assert!(row(&mut h), "Save As Mesh has the row");
+            let Some(dialog) = h.app.dialog.as_mut() else { panic!("no window") };
+            let Kind::SaveMesh(k) = &mut dialog.kind else { panic!("not the mesh dialog") };
+            assert!(!k.side_by_side, "off until it is ticked");
+            k.side_by_side = ticked;
+            let k = k.clone();
+            let mut inputs = dialog.inputs.clone();
+            inputs[0].items = body_picks(&h.app, false);
+            let (id, params) = commands(&k, &inputs).unwrap().remove(0);
+            assert_eq!((id.as_str(), params.get("side_by_side")), ("file.save_mesh", ticked.then_some(&json!(true))));
+            let out = h.dir.join(name).to_string_lossy().into_owned();
+            let picked = out.clone();
+            h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(picked.clone())))));
+            run(&mut h.app, &k, &inputs).unwrap();
+            h.app.dialog = None;
+            h.settle();
+            let mesh = solidcraft_engine::io::read_stl(&std::fs::read(&out).unwrap()).unwrap();
+            let reach = |axis: usize| mesh.iter().flatten().map(|p| p[axis]).fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)));
+            let (x, y) = (reach(0), reach(1));
+            // Two parts of 40 x 30 mm and 5 mm between them, one above the other from above.
+            let want = if ticked { (40.0, 65.0) } else { (40.0, 30.0) };
+            assert_eq!((x.1 - x.0, y.1 - y.0), want, "{name}");
+        }
+        h.app.start("file.save_mesh");
+        let Some(Kind::SaveMesh(k)) = h.app.dialog.as_ref().map(|d| d.kind.clone()) else { panic!("no window") };
+        assert!(k.side_by_side, "remembered for the next file");
     }
 
     #[test]
@@ -1868,6 +1927,7 @@ mod tests {
             send_format: "3mf".into(),
             stale: false,
             shown: None,
+            side_by_side: false,
             copy: false,
             copy_folder: String::new(),
             copy_overwrite: false,
@@ -1917,6 +1977,7 @@ mod tests {
             send_format: String::new(),
             stale: false,
             shown: None,
+            side_by_side: false,
             copy: false,
             copy_folder: String::new(),
             copy_overwrite: false,
@@ -2013,6 +2074,7 @@ mod tests {
             send_format: String::new(),
             stale: false,
             shown: None,
+            side_by_side: false,
             copy: false,
             copy_folder: String::new(),
             copy_overwrite: false,
@@ -2048,6 +2110,7 @@ mod tests {
             send_format: String::new(),
             stale: false,
             shown: None,
+            side_by_side: false,
             copy: false,
             copy_folder: String::new(),
             copy_overwrite: false,
@@ -2232,6 +2295,7 @@ mod tests {
                 send_format: String::new(),
                 stale: true,
                 shown: None,
+                side_by_side: false,
                 copy: false,
                 copy_folder: String::new(),
                 copy_overwrite: false,
@@ -2323,6 +2387,7 @@ mod tests {
             send_format: String::new(),
             stale: false,
             shown: None,
+            side_by_side: false,
             copy: false,
             copy_folder: String::new(),
             copy_overwrite: false,

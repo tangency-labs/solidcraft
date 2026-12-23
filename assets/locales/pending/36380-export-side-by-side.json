@@ -1,0 +1,30 @@
+{
+  "en": {
+    "ui.save_mesh_side_by_side": "Lay out side by side",
+    "ui.save_mesh_side_by_side_help": "Puts the parts in rows in the file, 5 mm apart, each standing on the bed and on its print face if it has one. The design is not changed"
+  },
+  "pl": {
+    "ui.save_mesh_side_by_side": "Rozłóż obok siebie",
+    "ui.save_mesh_side_by_side_help": "Układa części w pliku w rzędach co 5 mm, każdą na stole drukarki i na jej ścianie podstawy druku, jeśli ją ma. Projekt się nie zmienia"
+  },
+  "ar": {
+    "ui.save_mesh_side_by_side": "ترتيب جنبًا إلى جنب",
+    "ui.save_mesh_side_by_side_help": "يضع القطع في الملف في صفوف تفصل بينها 5 مم، كل منها على سطح الطباعة وعلى وجه الطباعة الخاص بها إن وُجد. لا يتغير التصميم"
+  },
+  "he": {
+    "ui.save_mesh_side_by_side": "סידור זה לצד זה",
+    "ui.save_mesh_side_by_side_help": "מסדר את החלקים בקובץ בשורות, במרווח של 5 מ״מ, כל אחד על משטח ההדפסה ועל פאת ההדפסה שלו אם יש לו. התכנון אינו משתנה"
+  },
+  "ja": {
+    "ui.save_mesh_side_by_side": "並べて配置",
+    "ui.save_mesh_side_by_side_help": "ファイル内でパーツを 5 mm 間隔の列に並べ、それぞれをベッドの上に、造形面があればその面を下にして置きます。デザインは変わりません"
+  },
+  "vi": {
+    "ui.save_mesh_side_by_side": "Xếp cạnh nhau",
+    "ui.save_mesh_side_by_side_help": "Xếp các chi tiết trong tệp thành hàng, cách nhau 5 mm, mỗi chi tiết nằm trên bàn in và trên mặt in của nó nếu có. Thiết kế không thay đổi"
+  },
+  "zh": {
+    "ui.save_mesh_side_by_side": "并排布置",
+    "ui.save_mesh_side_by_side_help": "在文件中将零件成行排列，间距 5 mm，每个零件都放在打印床上；设置了打印底面的零件以该面朝下放置。设计不会改变"
+  }
+}

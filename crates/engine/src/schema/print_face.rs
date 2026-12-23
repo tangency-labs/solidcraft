@@ -88,6 +88,17 @@ pub struct PrintFacesResult {
     pub param_warnings: Vec<String>,
 }
 
+/// How an STL or 3MF export with `side_by_side` laid its parts out.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct SideBySide {
+    /// How many parts were laid out: bodies, and for a 3MF with `objects: component` its objects.
+    pub parts: usize,
+    /// How far they reach along X together, in mm.
+    pub width: f64,
+    /// How far they reach along Y together, in mm.
+    pub depth: f64,
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

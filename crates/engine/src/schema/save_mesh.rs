@@ -88,6 +88,12 @@ pub struct SaveMeshKeys {
     /// this says. Default: false.
     #[serde(default)]
     pub lay_on_print_faces: Option<bool>,
+    /// True lays the parts out beside each other in rows, 5 mm apart and each standing on Z = 0, so
+    /// none lies over another: on its print face if it has one, unless `lay_on_print_faces` is
+    /// false. An object with parts (`objects: component`) is laid out as one. The design itself is not
+    /// changed. Default: false, every body where it lies.
+    #[serde(default)]
+    pub side_by_side: Option<bool>,
 }
 
 /// Leaves out the keys the handler never reads for this call: `ascii` unless `format` is `stl`,
@@ -368,9 +374,13 @@ pub struct SaveMeshResult {
     pub bytes: usize,
     /// The format written: StlBinary, StlAscii, ThreeMf or ThreeMfTagged.
     pub format: String,
-    /// With `slicer` or `lay_on_print_faces` only: the bodies that were saved laid on their print face.
+    /// With `slicer`, `lay_on_print_faces` or `side_by_side` only: the bodies that were saved laid on
+    /// their print face.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub print_faces: Vec<String>,
+    /// With `side_by_side` only: how the parts were laid out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_by_side: Option<Box<super::print_face::SideBySide>>,
     /// With `slicer` or `lay_on_print_faces` only: a warning for each body that has a print face but
     /// was saved as it lies, and for each face the mesh path left short of its smallest angle or
     /// chord tolerance (led by its body's name).
