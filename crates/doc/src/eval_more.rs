@@ -786,7 +786,18 @@ fn rib_tool(
             } else {
                 *q
             };
-            let h = across(from, n)?;
+            let mut h = across(from, n)?;
+            // Drop borrowed overlap at a plate corner only for a run to the next face
+            // (#22902). A requested depth is independent of the supporting plate.
+            if depth.is_none() && (i == 0 || i == samples) && h > tol {
+                // The ray tolerance can still be inside the body's boundary tolerance.
+                // Probe on the same scale as the inset, at most halfway along this run.
+                let probes = cad_geom::plane_geom::EdgeRunProbes::new(&ss.plane, *q, from, n, h, nudge.min(0.5 * h));
+                let solids = st.bodies.iter().map(|b| &b.body).filter(|b| !b.is_mesh() && !b.is_surface());
+                if kernel::leaves_support_edge(solids, probes)? {
+                    h = 0.0;
+                }
+            }
             // A run-on end meets the wall it reaches between two samples, where the run across the
             // plane jumps (from the far side to straight into that wall): find the jump closely, so
             // the outline does not cut a wedge off the corner there. Looked for wherever the run
@@ -880,6 +891,8 @@ fn rib_tool(
         let mut poly = side(wall, n)?;
         poly.extend(side(back, n * -1.0)?.into_iter().rev());
         let mut lp = Loop2::polygon(&poly);
+        // Where both sides end on the same corner there is no end edge.
+        lp.segs.retain(|s| s.start() != s.end());
         if lp.signed_area() < 0.0 {
             lp = lp.reversed();
         }
@@ -911,6 +924,7 @@ fn rib_tool(
     poly.extend(far.into_iter().rev());
     poly.extend(fills.0.iter().rev().copied());
     let mut lp = Loop2::polygon(&poly);
+    lp.segs.retain(|s| s.start() != s.end());
     if lp.signed_area() < 0.0 {
         lp = lp.reversed();
     }
