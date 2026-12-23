@@ -8,9 +8,18 @@ reply's `ignored`) and the rest of the request applied. The markings are not a d
 property or a geometry feature.
 
 Tapped Hole and non-modeled Thread features now mark the threaded cylindrical wall with
-original, slightly tilted bands. Plain holes remain smooth. Both internal and external
-threads use the evaluated thread metadata, including partial length and occurrence placement.
-This is schematic hatching, not a manufactured thread profile or helical solid.
+original helical strokes that turn the way the thread does: a right-hand thread's strokes rise
+as they turn anticlockwise seen from the end its axis points to, as a modelled right-hand thread
+is cut, and a left-hand thread's turn the other way. A thread of both hands shows both, crossing.
+So a thread reads as its own hand from every side, on a shaft and in a bore alike, and a body
+mirrored with its thread (whose hand the mirror turns) shows the other hand. Plain holes remain
+smooth. Both internal and external threads use the evaluated thread metadata, including partial
+length and occurrence placement. This is schematic hatching, not a manufactured thread profile
+or helical solid. There is one interleaved stroke per start of the thread, a band spacing apart
+along the axis, and each rises the starts times the band spacing in a turn. Where the band
+spacing is the pitch, that is the thread's own lead and slope. Where the density limit below
+widens the band spacing, the lead and the slope grow with it. A thread of both hands draws two
+families of strokes, so twice as many.
 
 The strokes lie on the same triangles as the displayed surface, follow display refinement,
 use the existing edge color and depth-tested line renderer, and are clipped by section planes.
@@ -40,8 +49,8 @@ to display their actual geometry and do not receive this cosmetic hatch.
 
 The evaluated metadata records the target cylinder's actual radius and placed body name.
 This prevents marking a later enlarged bore and keeps copied/rotated occurrences associated
-with their own walls. It adds no saved feature field. The schematic band's orientation can
-change after arbitrary rotations because its tilt seed uses world axes.
+with their own walls. It adds no saved feature field. Where round the wall a stroke starts can
+change after arbitrary rotations because its seed direction uses world axes; the hand does not.
 
 The marking is an original Rust construction using SolidCraft's existing line and material
 conventions. It introduces no artwork, texture assets or dependencies.
