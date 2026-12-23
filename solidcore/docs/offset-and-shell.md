@@ -607,6 +607,11 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   thickened sheet's rim the segments are closed through the corner, where the two side walls end on
   the straight lines to their offset edges' ends. A face's segments are oriented by the input's face use, so
   faces whose surfaces face opposite ways chain into one polygon.
+  In a local operation a flat face at most the tolerance wide, to rounding, closes to nothing here
+  (`closes_to_nothing`): its short sides are squeezed out and the face is deleted. Where its two long
+  sides are straight and do not coincide, the faces next to it are made to meet on its middle line
+  (`centre_closed_strip`), so each lies at most half the width off the ridge they share. A strip
+  with a curved side is deleted without that.
 
 Without `extend_convex_edges` the rounded offset closes convex edges with cylinders and vertices
 with spheres (`edgeuse_offset`, `vertex_offset`, `offset_geometry_creation.rs`).
@@ -1159,9 +1164,12 @@ local operation.
   own distance (§5.2) hide the touch, so the second builds, and the first with "Certify geometry"
   off. But then a Form Quadball is refused at 1.0 to 1.5, and with "Certify geometry" off a Form Box
   of 3 x 3 x 3 faces at 2.1 comes out with a wrong volume.
-- A symmetric thicken of an open sheet offsets an offset, which has no certified net
-  (`certified_offset_net`). The app's export fits it densely instead, which on spline patches of
-  20 and more knots a side takes many minutes.
+- A symmetric thicken of an open sheet leaves the skin behind on implicit offsets, as a sheet
+  offset does. The app's export writes the certified net of such a face (`certified_offset_net`),
+  except one with a `C0` knot not proved smooth, which a later offset can refuse as a crease:
+  that face is fitted densely, which on spline patches of 20 and more knots a side takes many
+  minutes. Only where the fit ends above the tolerance is that net written, and a later offset of
+  the face can then be refused.
 
 ## 10. If you're stuck
 
