@@ -7505,3 +7505,26 @@ fn joint_tool_keeps_angle_unfocused_and_allows_visibility_shortcut_on_selected_b
     assert!(h.app.session.occurrence_hidden(&[occ_a]), "V must hide A:1 after selecting it in Browser with both components picked");
     assert_eq!(angle_text(&h), "0 deg", "Angle must stay 0 deg when toggling visibility for Alignments");
 }
+
+/// A joint at the middle of a horizontal cylinder needs its axis rather than
+/// world Z. A circular end reference would incorrectly pull it to an end.
+#[test]
+fn the_cylinder_midpoint_carries_its_direction_into_a_joint() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.cylinder", json!({"radius":5,"height":30,"axis":[1,0,0]})).unwrap();
+    h.settle();
+    h.app.start("joint.create");
+    let face = face_sel(&h.app.session, Vec3::new(8., 5., 0.)).unwrap();
+    h.app.viewport.woken = crate::snap_wake::Woken {
+        item: Some(face.clone()),
+        points: solidcraft_engine::snap::placement_points_from(&h.app.session, &face).into_iter().map(|(p, _)| p).collect(),
+        revision: h.app.session.revision,
+        ..Default::default()
+    };
+    let mid = Vec3::new(15., 0., 0.);
+    let pick = woken_pick(&h.app, true, Sel::Vertex { body: "Body1".into(), point: mid });
+    let (kind, from) = face_point_source(&h.app, true, &pick).unwrap();
+    let snap = face_tied(&h.app.session, &pick, kind, &from).unwrap();
+    assert!(snap.at.dist(mid) < 1e-9 && snap.z.x.abs() > 1. - 1e-9, "{snap:?}");
+    assert!(snap.param.get("point").is_some() && snap.param.get("circle").is_none());
+}

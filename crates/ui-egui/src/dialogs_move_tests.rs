@@ -4851,3 +4851,80 @@ fn rotate_pivot_takes_a_sketch_point_on_another_copy() {
     let got = sel_point(&h.app, d, Some(&Sel::PlacedSketchPoint { sketch, id: "q".into(), path: vec![copy] })).expect("a point");
     near(got, Vec3::new(5.0, 45.0, 10.0));
 }
+
+/// All three centreline locations can be reached from one hover, even when the
+/// cylindrical wall is in front of its own axis.
+#[test]
+fn move_picks_a_cylinder_axis_midpoint_and_filters_visible_targets() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.cylinder", json!({"radius": 8, "height": 40})).unwrap();
+    h.app.cam.distance = 115.;
+    h.settle();
+    h.app.start("solid.move");
+    let d = h.app.dialog.as_mut().unwrap();
+    d.kind = kind(POINT_TO_POINT, &h.app.session.doc);
+    d.inputs = inputs(POINT_TO_POINT);
+    d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
+    d.active = 1;
+    h.app.viewport.hover = Some(face_hit(&h, Vec3::new(8., 0., 20.)));
+    crate::snap_wake::update(&mut h.app, &[], false, None);
+    assert_eq!(crate::snap_wake::shown(&h.app).len(), 3);
+    for (choice, count) in [(1, 2), (2, 1), (3, 0), (0, 3)] {
+        h.app.dialog.as_mut().unwrap().point_snap_filter = choice;
+        let points = crate::snap_wake::shown(&h.app);
+        assert_eq!(points.len(), count);
+        assert_eq!(crate::snap_wake::holding(&h.app, true), count > 0);
+        if choice == 2 {
+            assert!(points[0].0.dist(Vec3::new(0., 0., 20.)) < 1e-9);
+        }
+    }
+    h.frame_with_modifiers(Vec::new(), egui::Modifiers::SHIFT);
+    assert!(h.app.viewport.holding_points);
+    h.frame_with_modifiers(Vec::new(), egui::Modifiers::NONE);
+    assert!(!h.app.viewport.holding_points);
+    h.step(&json!({"click":{"world":[0,0,20]}})).unwrap();
+    let from = &h.app.dialog.as_ref().unwrap().inputs[1].items;
+    assert!(matches!(from.as_slice(), [Sel::Vertex { point, .. }] if point.dist(Vec3::new(0., 0., 20.)) < 1e-9), "{from:?}");
+}
+
+/// Only an explicit hold lets a pick reach the centre of a plate behind a second part.
+#[test]
+fn holding_snap_points_reaches_a_target_behind_the_front_face() {
+    for hold in [false, true] {
+        let mut h = holed_plate_picking_from();
+        h.app.run("solid.box", json!({"corner":[20,8,12],"length":26,"width":24,"height":2,"operation":"new_body"})).unwrap();
+        h.settle();
+        h.app.viewport.hover = Some(face_hit(&h, Vec3::new(12., 15., 10.)));
+        crate::snap_wake::update(&mut h.app, &[], false, None);
+        let target = h.app.viewport.woken.points.iter().find(|p| p.kind == solidcraft_engine::snap::SnapKind::FaceCentre).unwrap().at;
+        h.step(&json!({"click":{"world":[target.x,target.y,target.z]}, "shift":hold})).unwrap();
+        let from = &h.app.dialog.as_ref().unwrap().inputs[1].items;
+        let took_centre = matches!(from.as_slice(), [Sel::Vertex { body, point }] if body == "Body1" && point.dist(target) < 1e-9);
+        assert_eq!(took_centre, hold, "hold = {hold}, picked {from:?}");
+    }
+}
+
+/// A short sleeve and a longer dowel should line up at both their midplanes and
+/// axes. Picking arbitrary spots on their walls leaves a visible radial offset.
+#[test]
+fn move_picks_a_cylinder_midpoint_at_each_end_of_the_move() {
+    let mut h = crate::scenario::Harness::new();
+    h.run(&json!([
+        {"call":"engine.execute","params":{"command":"solid.cylinder","params":{"base":[0,0,10],"axis":"X","height":38,"radius":6,"body_name":"Dowel"}}},
+        {"call":"engine.execute","params":{"command":"solid.cylinder","params":{"base":[7,28,10],"axis":"X","height":24,"radius":10,"body_name":"Sleeve","operation":"new_body"}}},
+        {"call":"engine.execute","params":{"command":"solid.cylinder","params":{"base":[5,28,10],"axis":"X","height":28,"radius":6.5,"operation":"cut"}}},
+        {"call":"ui.view","params":{"view":"home"}},
+        {"call":"engine.execute","params":{"command":"select.set","params":{"items":[{"type":"body","name":"Dowel"}]}}},
+        {"start":"solid.move"},
+        {"click":{"handle":"dialog:Move Type"}},
+        {"click":{"handle":"dialog:Move Type:Point to Point"}},
+        {"click":{"handle":"dialog:Snap points"}},
+        {"click":{"handle":"dialog:Snap points:Midpoints"}},
+        {"move":{"world":[8,-6,10]}},
+        {"click":{"world":[19,0,10]}},
+        {"move":{"world":[15,18,10]}},
+        {"click":{"world":[19,28,10]}},
+        {"click":{"handle":"dialog:OK"}},
+        {"expect":{"dialog":null,"errors":0,"bodies":2,"bbox":{"body":"Dowel","min":[0,22,4],"max":[38,34,16]}}}
+    ])).unwrap();
+}

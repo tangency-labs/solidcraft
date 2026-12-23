@@ -553,6 +553,8 @@ pub struct ViewportState {
 
     /// Snap points woken by the last edge or face hovered (`snap_wake`).
     pub woken: crate::snap_wake::Woken,
+    /// The point-pick hold binding is down over an existing set of snap points.
+    pub(crate) holding_points: bool,
     /// Every point woken while this dialog is open, with the item that woke it, so a pick can
     /// be saved as the snap point it is after other points have woken (`snap_wake::snapped`).
     pub snapped: Vec<(Sel, solidcraft_engine::snap::SnapPoint)>,
@@ -7279,6 +7281,7 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
     crate::dialogs_frame::hash_picks(app, &mut h);
     // Where each woken point shows (a Move preview moves them), on which body and of what kind:
     // a hit of the same place on another body is another hit.
+    app.viewport.holding_points.hash(&mut h);
     for (at, p) in crate::snap_wake::shown(app) {
         [at.x, at.y, at.z].map(f64::to_bits).hash(&mut h);
         p.body.hash(&mut h);
@@ -8271,7 +8274,9 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // sketch curve under the pointer is nearer (a small hole's rim stays pickable).
     let edge_near = beste.v.iter().map(|x| x.0.0).fold(curve_near, f32::min);
     // Like a vertex, a woken point behind the nearest face or cut away by the section is not
-    // picked; a centre inside its own face (a sphere's, a torus's) is, when that face is in front.
+    // picked. A centre inside its own face or an axis midpoint inside its body can
+    // be picked. Holding the offered points also reaches them through another body.
+    // The clipping plane still applies, as does each body's visibility.
     let own_face_in_front = cap.is_none()
         && matches!(&bestf, Some((_, Hit::Face { body, index, .. })) if [&app.viewport.woken.item, &app.viewport.woken.face].into_iter().flatten().any(|w| matches!(w, Sel::Face { body: wb, index: wi, .. } if body == wb && index == wi)));
     // A body's point lies on the face in front within that body's own slack, as its vertices do;
@@ -8289,17 +8294,28 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         .filter(|(_, h)| matches!(h, Hit::Vertex { body, .. } if !body.is_empty() && woken_body.is_some_and(|w| w != body)))
         .map(|x| x.0)
         .fold(f32::INFINITY, f32::min);
+    // A held marker directly under the pointer wins even if a vertex projects to
+    // the same spot. Further away, keep the usual edge and point priorities.
+    let on_held = |dd: f32| app.viewport.holding_points && dd < crate::snap_wake::ON;
     let (woken, behind_points): (Vec<_>, Vec<_>) = crate::snap_wake::hits(app, proj, pos)
         .into_iter()
         .filter(|(dd, h, kind)| {
-            *dd < other_vertex
-                && (*dd < crate::snap_wake::ON || *dd < edge_near)
-                && matches!(h, Hit::Vertex { body, point } if visible(*point, point_slack(body))
-                    || (kept(*point) && own_face_in_front && *kind == solidcraft_engine::snap::SnapKind::Centre))
+            let Hit::Vertex { body, point } = h else { return false };
+            if on_held(*dd) {
+                return kept(*point);
+            }
+            if *dd >= other_vertex || (*dd >= crate::snap_wake::ON && *dd >= edge_near) {
+                return false;
+            }
+            let inside_wall = *kind == solidcraft_engine::snap::SnapKind::AxisMiddle
+                && cap.is_none()
+                && matches!(&bestf, Some((_, Hit::Face { body: front, .. })) if front == body);
+            visible(*point, point_slack(body))
+                || (kept(*point)
+                    && (app.viewport.holding_points || inside_wall || (own_face_in_front && *kind == solidcraft_engine::snap::SnapKind::Centre)))
         })
-        // A sketch or construction point as near (within a point) comes first: a sketch point
-        // on a line's middle stays the sketch point.
-        .partition(|(dd, ..)| *dd + 1.0 < point_near);
+        // A sketch or construction point as near (within a point) normally comes first.
+        .partition(|(dd, ..)| on_held(*dd) || *dd + 1.0 < point_near);
     hits.splice(after_points..after_points, behind_points.into_iter().map(|x| x.1));
     // Align's From and To mean the face under the pointer when that face's centre, or the
     // middle of one of its edges, snaps there (`dialogs_align::snap_as_face`).
@@ -13117,6 +13133,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let freehand = crate::brush_3d::active(app);
     let ink_color_pick = crate::brush_3d::edit_picking(app);
     let brush_pointer = freehand || ink_color_pick;
+    let keep = crate::tool_modifiers::keep_snap_points(crate::tool_modifiers::Held::new(mods, crate::tool_modifiers::Platform::of(ui.ctx())));
+    app.viewport.holding_points = crate::snap_wake::holding(app, keep);
     let picking_pivot = crate::snap_wake::pivot_face(app).is_some();
     if picking_pivot {
         // This input knows its face before hover testing and needs no hover to show its handles.
@@ -13195,10 +13213,6 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     wake_centre(app, &hits, hover, &proj);
 
     if !picking_pivot {
-        let keep = crate::tool_modifiers::keep_snap_points(crate::tool_modifiers::Held::new(
-            ui.input(|i| i.modifiers),
-            crate::tool_modifiers::Platform::of(ui.ctx()),
-        ));
         crate::snap_wake::update(app, &hits, keep, hover.filter(|_| inside).map(|p| (&proj, p)));
     }
     // Select Other: a press held still opens the list of everything under it; while the list is
