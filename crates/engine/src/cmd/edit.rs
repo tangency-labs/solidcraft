@@ -6108,6 +6108,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         None => bad(cmd, format!("`{cid}` did not make a feature")),
     })?;
     let mut new = trial.doc.feature(made).cloned().ok_or_else(|| bad(cmd, format!("`{cid}` did not make a feature")))?;
+    let shown_by_join = newly_shown_by_join(s, &trial, &model_before, idx);
     // A pattern of components redefined by component name (as the Pattern dialog sends it) keeps
     // each old seed whose component stays in the new list. A component it copied from two of its
     // placements (#34451) is named once, and stays listed once for each of them.
@@ -6597,6 +6598,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     s.pending_joint_bases = trial.pending_joint_bases;
     s.last_capture_state = trial.last_capture_state;
     s.doc = trial.doc;
+    if !shown_by_join.is_empty() {
+        s.visibility.hidden_bodies.retain(|n| !shown_by_join.contains(n));
+        s.refresh_display();
+    }
     // The component left behind may have been the active one, and gone with the edit.
     if let super::extrude_component::Change::Leave { from, to } = &ownership
         && s.active_component == *from
@@ -6658,6 +6663,29 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         super::features::append_extrude_advice(s, &params, &mut result);
     }
     Ok(result)
+}
+
+/// The hidden bodies the edited Join shows, as a new one does: the ones its constructor just
+/// showed in `trial` because they took in a shown body (#28150). Each only when it holds a body
+/// that was shown and that the feature at `idx` did not take in before the edit: a joined body
+/// hidden since then stays hidden, even where the edit takes in another hidden body.
+fn newly_shown_by_join(s: &Session, trial: &Session, before: &solidcraft_doc::ModelState, idx: usize) -> Vec<String> {
+    let shown: Vec<String> = s.visibility.hidden_bodies.iter().filter(|n| !trial.visibility.hidden_bodies.contains(n)).cloned().collect();
+    if shown.is_empty() {
+        return shown;
+    }
+    // The feature as it was, at its place: the history may be rolled back to before it.
+    let mut old = s.scratch();
+    old.doc_mut().marker = Some(idx.saturating_add(1));
+    old.refresh();
+    let (was, now) = (old.model.state(), trial.model.state());
+    let newly_taken: Vec<_> =
+        before.bodies.iter().filter(|b| s.body_visible(&b.name) && now.body(&b.name).is_none() && was.body(&b.name).is_some()).collect();
+    if newly_taken.is_empty() {
+        return Vec::new();
+    }
+    let holds = |h: &String| now.body(h).is_some_and(|hb| newly_taken.iter().any(|b| hb.body.meets(&b.body).unwrap_or(true)));
+    shown.into_iter().filter(holds).collect()
 }
 
 /// An Endplate Connector keeps its type through a redefine: its variant, its mark unless one is
