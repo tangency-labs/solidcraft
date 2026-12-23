@@ -8,6 +8,7 @@
     "diagnostic.emboss_across_axis": "este plano de boceto es perpendicular al eje del cilindro, así que todos los perfiles quedarían a la misma altura; dibújalos en un plano paralelo al eje",
     "dialog.targets_hidden_joined": "También une cuerpos ocultos: {bodies}",
     "error.emboss_plane_orientation": "el plano del boceto debe mirar hacia la pared seleccionada: paralelo al eje y fuera de él",
+    "file_menu.step_options": "Opciones de STEP…",
     "import_options.pmi_help": "Incorpora los datums y las tolerancias geométricas del archivo como anotaciones en el modelo, leídas por el lector propio de SolidCraft. Las cotas todavía no se pueden leer: cada una que se omite aparece en Mensajes.",
     "import_options.pmi_split": "No disponible con Guardar en archivos separados.",
     "motion.no_moving_joint": "Este diseño no tiene ninguna unión que pueda moverse. Crea primero una unión.",
