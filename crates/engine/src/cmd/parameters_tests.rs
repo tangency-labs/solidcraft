@@ -3170,3 +3170,66 @@ fn a_thousands_separator_is_refused_in_sketch_points_planes_texts_and_feature_ed
     let solidcraft_doc::FeatureKind::Box { length, height, .. } = &s.doc.features[0].kind else { panic!("not a box") };
     assert!(&**length == "2 500 mm" && height.starts_with("12"), "{length} {height}");
 }
+
+/// A table exported from a design that was saved with such a product has the product in its `value`
+/// column too: the row is what it says, and it imports, into its own design and into a new one. A
+/// `value` that is another number confirms nothing.
+#[test]
+fn a_table_exported_with_such_a_product_still_imports() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/thousands-separator-0.69.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    for format in ["csv", "json"] {
+        let text = run(&mut s, "parameters.export", json!({"format": format}))["text"].clone();
+        assert!(text.as_str().is_some_and(|t| t.contains("1,000.5 mm")), "{text}");
+        run(&mut s, "parameters.import", json!({"text": text}));
+        assert!((volume(&mut s) - 5000.0).abs() < 1e-6, "{format}: {}", volume(&mut s));
+        let mut fresh = Session::default();
+        run(&mut fresh, "parameters.import", json!({"text": text}));
+        let thin = run(&mut fresh, "expr.evaluate", json!({"expression": "thin"}));
+        assert_eq!(thin["value"], json!(0.5), "{format}: {thin}");
+    }
+    let table = |value: &str| json!({"text": format!("name,unit,expression,value\nq,mm,2 500 mm,{value}\n")});
+    run(&mut Session::default(), "parameters.import", table("1000"));
+    for value in ["2500", "2 500", ""] {
+        let why = err(&mut Session::default(), "parameters.import", table(value));
+        assert!(why.contains("`q`: ") && why.contains("Nothing was imported"), "{value}: {why}");
+    }
+}
+
+/// A row that names a feature's size is a number whatever unit it gives: with `text`,
+/// `2 500 mm` made a box 1000 mm long.
+#[test]
+fn an_imported_text_row_for_a_feature_size_is_checked_as_a_number() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    let why = err(&mut s, "parameters.import", json!({"text": "name,unit,expression\nd1,text,2 500 mm\n"}));
+    assert!(why.contains("`d1`: ") && why.contains("write the digits without a space"), "{why}");
+    assert!((volume(&mut s) - 1000.0).abs() < 1e-6, "{}", volume(&mut s));
+    run(&mut s, "parameters.import", json!({"text": "name,unit,expression\nd1,text,20 mm\n"}));
+    assert!((volume(&mut s) - 2000.0).abs() < 1e-6, "{}", volume(&mut s));
+}
+
+/// `timeline.edit` moved a box or a cylinder to 1000 mm for `2 500 mm`. A position is checked as a
+/// size is, and against what that same value was saved as: the same text saved for another value of
+/// the feature does not let it through.
+#[test]
+fn an_edit_checks_positions_and_each_value_against_its_own_saved_one() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Block"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 10, "height": 10, "name": "Pin"}));
+    let refused = |s: &mut Session, feature: &str, set: Value| {
+        let why = err(s, "timeline.edit", json!({"feature": feature, "set": set}));
+        assert!(why.contains("write the digits without a space"), "{feature} {set}: {why}");
+    };
+    refused(&mut s, "Block", json!({"corner": ["2 500 mm", "0 mm", "0 mm"]}));
+    refused(&mut s, "Pin", json!({"base": ["0 mm", "2 500 mm", "0 mm"]}));
+    let solidcraft_doc::FeatureKind::Box { length, corner, .. } = &mut s.doc_mut().features[0].kind else { panic!("not a box") };
+    *length = "2 500 mm".into();
+    corner[0] = "2 500 mm".into();
+    refused(&mut s, "Block", json!({"width": "2 500 mm"}));
+    refused(&mut s, "Block", json!({"corner": ["2 500 mm", "2 500 mm", "0 mm"]}));
+    run(&mut s, "timeline.edit", json!({"feature": "Block", "set": {"corner": ["2 500 mm", "5 mm", "0 mm"]}}));
+    let solidcraft_doc::FeatureKind::Box { length, corner, .. } = &s.doc.features[0].kind else { panic!("not a box") };
+    assert!(&**length == "2 500 mm" && &*corner[0] == "2 500 mm" && corner[1].starts_with('5'), "{length} {corner:?}");
+}

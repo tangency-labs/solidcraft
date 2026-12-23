@@ -4228,6 +4228,20 @@ fn a_triangle_coils_overall_height_with_square_ends_is_its_height_end_to_end() {
     }
 }
 
+/// With the revolutions, the pitch and the height all given, a height that can't be read was
+/// dropped, and the coil built from the other two.
+#[test]
+fn a_coil_height_that_cannot_be_read_is_refused_beside_revolutions_and_pitch() {
+    let mut s = Session::default();
+    for height in ["2 500 mm", "abc"] {
+        let p = json!({"diameter": 40, "revolutions": 2, "pitch": 5, "height": height, "section_size": 2});
+        let e = s.execute("solid.coil", &p).unwrap_err().to_string();
+        assert!(e.contains("height: "), "{height}: {e}");
+        assert!(s.doc.features.is_empty(), "{height}");
+    }
+    run(&mut s, "solid.coil", json!({"diameter": 40, "revolutions": 2, "pitch": 5, "height": 10, "section_size": 2}));
+}
+
 /// A coil's numbers that are not numbers in range, or not expressions, are refused naming them:
 /// not taken as left out, which said "give two of …" for a pitch or built the coil from 0° for a
 /// start angle. Blank text is still left out.
