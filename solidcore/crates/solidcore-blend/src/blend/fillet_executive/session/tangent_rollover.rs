@@ -43,6 +43,7 @@ use crate::blend::edge_support::{
 };
 use crate::blend::fillet_custom_solver::{OffsetSurface, SurfaceId};
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletSolverId, FilletVertexType};
+use crate::blend::fillet_section::station::as_b_spline;
 use crate::blend::fillet_solver::p1::{
     test_manifold_tangent_rollover, FilletSolver, FilletSurfaceGenerator,
     FilletSurfaceGeneratorType, OffsetSurfaceSlot, RolledEdge, RolloverProof, SeamDomain,
@@ -60,6 +61,7 @@ use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3, EFF_ZERO};
 use crate::nurbs::knots::Side as KnotSide;
 use crate::query::api_queries::face_normal_at_uv;
+use crate::surface::implicit::AnalyticSupport;
 use crate::surface::offset_surface::SS_UNKNOWN;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::p4::NoObject;
@@ -2222,11 +2224,15 @@ fn offset_proved_regular(
 /// and is nowhere inside out, over the whole surface and so over any face on it: the tube's
 /// factor is `(r + t) / r` and the ring's `(R + (r + t) cos v) / (R + r cos v)`, both positive.
 /// Both bounds are held to by more than `tol`. The way out of the tube is read at `at`, a point of
-/// the face, where the normal must agree with it or its reverse to within 60 degrees. `false`
-/// says nothing about the offset.
+/// the face, where the normal must agree with it or its reverse to within 60 degrees.
+///
+/// A torus recognised in a net keeps that net, and is evaluated on it, so the radii speak for
+/// the surface only where the net is proved to be the torus and to run over it as the torus does
+/// ([`AnalyticSupport::proved_on`], within the rounding of checking it). `false` says nothing
+/// about the offset.
 ///
 /// # Errors
-/// Those of the evaluations at `at`.
+/// Those of the evaluations at `at`, and of the net and its proof.
 fn torus_offset_regular(
     k: &Kernel,
     surface: &Surface,
@@ -2251,7 +2257,13 @@ fn torus_offset_regular(
     let (facing, length) = (out.dot(normal), out.length());
     let agrees = length > 0.0 && facing.abs() > 0.5 * length;
     let grown = tube + if facing > 0.0 { offset } else { -offset };
-    Ok(agrees && tube > tol && grown > tol && ring - tube.max(grown) > tol)
+    if !(agrees && tube > tol && grown > tol && ring - tube.max(grown) > tol) {
+        return Ok(false);
+    }
+    match as_b_spline(k, surface)? {
+        Some(net) => AnalyticSupport::proved_on(k, surface, &net),
+        None => Ok(false),
+    }
 }
 
 /// [`nurb_offset_unfolded`], answered from the kernel's certificates where it was asked of the
