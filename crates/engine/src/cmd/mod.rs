@@ -279,7 +279,7 @@ pub use shaft_spline::SplineRefusal;
 pub use shaft_spline::shaft_spline_preview;
 pub use sketch::dimension_roles;
 pub(crate) use sketch::face::face_pick_form;
-pub(crate) use sketch::finish_model_edit;
+pub(crate) use sketch::{finish_model_edit, qualify_selected_sketch_points};
 pub use sketch_3d::extend_wire_preview;
 pub use sketch_3d::trim_wire_piece;
 pub use sketch_construction::ConstructionLine;
@@ -335,6 +335,7 @@ pub(crate) mod inspect;
 mod intended_contacts;
 pub(crate) mod interference;
 pub(crate) mod joints;
+pub mod kept_body;
 mod libraries;
 mod library_copy;
 mod limit_warnings;
@@ -392,6 +393,7 @@ pub(crate) use measure_sel::measure_items;
 pub(crate) use measure_sel::{face_surface_of, shape_of};
 pub(crate) use measure_shape::Shape;
 pub(crate) use point_cloud::filters as point_cloud_filters;
+pub(crate) use script::recorded_step_params;
 pub(crate) use script::step_params;
 mod package_flatten;
 mod panels;
@@ -499,6 +501,7 @@ pub mod family_support {
     pub use super::sketch_store::{active as active_sketch, read as read_sketch};
 }
 mod socket_reach;
+mod solid_sweep;
 mod split_files;
 pub mod state;
 mod surface;
@@ -840,6 +843,7 @@ impl CommandSpec {
             label: self.label,
             tab: self.tab,
             panel: self.panel,
+            ribbon: crate::ribbon::placements(self.id),
             icon: self.icon,
             shortcut: self.shortcut,
             params: self.params,
@@ -854,9 +858,13 @@ impl CommandSpec {
 #[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
 pub struct CommandInfo {
     pub id: &'static str,
+    /// The command’s own label, not its ribbon caption.
     pub label: &'static str,
     pub tab: &'static str,
+    /// The command’s category, not its ribbon placement.
     pub panel: &'static str,
+    /// Default built-in ribbon placements; empty when absent from the ribbon.
+    pub ribbon: Vec<crate::ribbon::Placement>,
     pub icon: &'static str,
     pub shortcut: Option<&'static str>,
     pub params: &'static str,
@@ -991,6 +999,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(family("cam"));
     v.extend(cell_grid::COMMANDS.iter());
     v.extend(living_hinge::COMMANDS.iter());
+    v.extend(solid_sweep::COMMANDS.iter());
     v.extend(tab_slot::COMMANDS.iter());
     v.extend(mesh::COMMANDS.iter());
     v.extend(construct_auto::COMMANDS.iter());
@@ -1052,6 +1061,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(markups::COMMANDS.iter());
     v.extend(delete::COMMANDS.iter());
     v.extend(edit::COMMANDS.iter());
+    v.extend(kept_body::COMMANDS.iter());
     v.extend(selection::COMMANDS.iter());
     v.extend(named_selection::COMMANDS.iter());
     v.extend(clipboard::COMMANDS.iter());

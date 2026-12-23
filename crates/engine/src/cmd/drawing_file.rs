@@ -205,6 +205,11 @@ pub(crate) fn write_all(s: &Session, design: &str) -> Result<()> {
         solidcraft_io::vfs::check(file).map_err(|e| EngineError::Other(e.to_string()))?;
         let bytes = file_bytes(s, id, design, file).map_err(|e| EngineError::Other(format!("{file}: {e}")))?;
         solidcraft_io::write_atomic(Path::new(file), &bytes, false).map_err(|e| EngineError::Other(format!("{file}: {e}")))?;
+        // This drawing is complete. A portal replacement cannot be interrupted, but
+        // the next drawing and the design's own file can still be stopped.
+        if let Some(progress) = solidcraft_doc::progress::current() {
+            progress.next_save();
+        }
     }
     Ok(())
 }
