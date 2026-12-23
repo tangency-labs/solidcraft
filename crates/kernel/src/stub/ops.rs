@@ -857,7 +857,7 @@ pub fn helix_curve(_placement: &cad_geom::helix::HelixPlacement) -> Result<(soli
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn loft_along_centerline(_sections: &[(Plane, Loop2)], _centerline: &[PathSeg]) -> Result<Body> {
+pub fn loft_along_centerline(_sections: &[(Plane, Loop2)], _centerline: &[PathSeg], _homogeneous_spacing: bool) -> Result<Body> {
     refused("loft along centerline")
 }
 
@@ -1477,6 +1477,7 @@ pub fn loft_sheet_square_ends(
     _faced: bool,
     _continuity: [Continuity; 2],
     _crown: [f64; 2],
+    _homogeneous_spacing: bool,
 ) -> Result<Body> {
     refused("loft sheet square ends")
 }
@@ -1552,6 +1553,14 @@ pub fn offset_faces(_b: &Body, _at: &[Vec3], _distance: f64) -> Result<Body> {
 /// # Errors
 /// Always, in the stub build.
 pub fn shell(_b: &Body, _open: &[Vec3], _thickness: f64) -> Result<Body> {
+    refused("shell")
+}
+
+/// [`shell`], with each place where it left the wall thicker than asked.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn shell_with_walls(_b: &Body, _open: &[Vec3], _thickness: f64) -> Result<(Body, Vec<crate::ThickWall>)> {
     refused("shell")
 }
 
@@ -1961,7 +1970,13 @@ pub fn path_segs(_path: &PointPath) -> Result<Vec<PathSeg>> {
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn loft_sheet_space_with_rails_joined(_sections: &[SpaceLoftSection], _joins: &[Vec<bool>], _rails: &[Vec<Vec3>], _fit: RailFit) -> Result<Body> {
+pub fn loft_sheet_space_with_rails_joined(
+    _sections: &[SpaceLoftSection],
+    _joins: &[Vec<bool>],
+    _rails: &[Vec<Vec3>],
+    _fit: RailFit,
+    _homogeneous_spacing: bool,
+) -> Result<Body> {
     refused("loft sheet space with rails joined")
 }
 
@@ -1974,6 +1989,7 @@ pub fn loft_sheet_space_with_rails_legacy_sides(
     _joins: &[Vec<bool>],
     _rails: &[Vec<Vec3>],
     _fit: RailFit,
+    _homogeneous_spacing: bool,
 ) -> Result<Body> {
     refused("loft sheet space with rails legacy sides")
 }

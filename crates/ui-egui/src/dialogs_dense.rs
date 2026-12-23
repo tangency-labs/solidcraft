@@ -783,7 +783,15 @@ impl FilletStation {
 
 /// Keep adding halfway to the end while there is room. Near the end use the widest gap, so
 /// another click never silently puts two radii at the last editable fraction.
-fn next_fillet_fraction(session: &Session, picks: &[Sel], stations: &[FilletStation], chain: bool, swap: bool, smooth: bool) -> f64 {
+fn next_fillet_fraction(
+    session: &Session,
+    picks: &[Sel],
+    stations: &[FilletStation],
+    kept: Option<Vec3>,
+    chain: bool,
+    swap: bool,
+    smooth: bool,
+) -> f64 {
     let mut positions = vec![0.0];
     let mut distances = Vec::new();
     let mut guides = Vec::new();
@@ -796,7 +804,8 @@ fn next_fillet_fraction(session: &Session, picks: &[Sel], stations: &[FilletStat
         }
     }
     // Only measure on Add, and only for active physical positions. As in the
-    // command, the first selected edge determines the start for the set.
+    // command, the first selected edge (or an edited fillet's kept start) determines the start
+    // for the set.
     if !distances.is_empty() || !guides.is_empty() {
         let world = crate::open_meshing::session_world(session);
         let mut start = None;
@@ -804,7 +813,7 @@ fn next_fillet_fraction(session: &Session, picks: &[Sel], stations: &[FilletStat
             let Sel::Edge { body, index, point } = pick else { continue };
             let Some(body) = world.body(body) else { continue };
             if start.is_none() {
-                start = body.blend_ends(*index, *point, chain).map(|[a, b]| if swap { b } else { a });
+                start = start_at_end(kept, swap, body.blend_ends(*index, *point, chain).map(|[a, b]| (a, b)));
             }
             if let Some(from) = start {
                 positions.extend(body.fillet_fractions(*point, from, chain, smooth, &distances, &guides));
@@ -831,6 +840,7 @@ fn variable_fillet_rows(
     stations: &mut Vec<FilletStation>,
     editing: Option<u64>,
     picks: &[Sel],
+    kept: Option<Vec3>,
     chain: bool,
 ) -> bool {
     let prior_swap = extra.get("swap_ends").and_then(Value::as_bool).unwrap_or(false);
@@ -917,7 +927,7 @@ fn variable_fillet_rows(
     }
     if let Some(i) = stations.iter().position(|s| s.by == 0 && s.fraction == 0.0) {
         let along = extra.get("tangent_chain").and_then(Value::as_bool).unwrap_or(chain);
-        let t = next_fillet_fraction(session, picks, stations, along, swap, smooth);
+        let t = next_fillet_fraction(session, picks, stations, kept, along, swap, smooth);
         if let Some(s) = stations.get_mut(i) {
             s.fraction = t;
         }
@@ -1348,7 +1358,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             }
             // Join, Cut and Intersect take their bodies in Target Bodies. A body picked there is a
             // choice by hand, so Extrude's automatic operation stops changing it.
-            super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, *operation);
+            super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, *operation, true);
             if super::targets::picked_by_hand(&d.inputs, &d.auto_targets) {
                 *auto_op = false;
             }
@@ -1560,6 +1570,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 d.extra.insert("overflow".into(), json!(if keep_edges { "keep_edges" } else { "roll_past" }));
             }
             if !*chamfer && matches!(rtype, 2 | 4) {
+                let kept = kept_start(&d.extra, &d.picked_edges);
                 enter |= variable_fillet_rows(
                     host,
                     &app.session,
@@ -1569,6 +1580,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     &mut d.mode_drafts.fillet_stations,
                     d.editing.map(|(id, _)| id),
                     selection::items(&d.inputs, 0),
+                    kept,
                     *chain,
                 );
             }
@@ -2220,6 +2232,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
     // Move/Copy of a component without Create Copy moves its placement (`dialogs_move::placements`).
     let placing = !crate::dialogs_move::placements(d).is_empty();
     let move_constraint = if placing { crate::dialogs_move::constraint(app, d) } else { crate::dialogs_move::MoveConstraint::Free };
+    let offers_handles = crate::dialogs_move::offers_handles(d, &move_constraint);
+    let mut handles = false;
     let shared = placing && crate::dialogs_move::moves_shared(app, d);
     // A component just pasted is placed, not copied.
     let pasted = crate::dialogs_move::pasted(d);
@@ -2315,6 +2329,11 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 if picked {
                     d.extra.insert("combine".into(), json!(selected == 1));
                     crate::preview::mirror_operation_picked(app, d);
+                }
+                // OK set the operation the row now shows (#34433): say why before the next OK, in
+                // view even when the form scrolls in a short window.
+                if let Some(note) = crate::preview::mirror_ok_note(app, d) {
+                    host.note([Field::hint("mirror_operation_set", note).target("dialog:mirror_operation_set")]);
                 }
             }
         }
@@ -2528,7 +2547,10 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             }
         }
         k @ Kind::Move { .. } => {
-            enter |= crate::dialogs_move::rows(host, k, &move_constraint);
+            enter |= crate::dialogs_move::rows(host, k, &move_constraint, offers_handles.then_some(&mut handles));
+            if handles {
+                crate::dialogs_move::ask_handles(d);
+            }
             enter |= crate::dialogs_move::pivot_rows(host, &d.kind, &d.inputs, &mut d.extra);
             crate::dialogs_move::kept_axis_note(host, &d.inputs, &d.extra);
             crate::dialogs_move::welded_note(host, app, d);
@@ -2751,6 +2773,16 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::FramePlate(k) => enter |= crate::dialogs_frame_plate::rows(app, host, k),
         Kind::Assembly(k) => enter |= crate::dialogs_assembly::rows(app, host, k, &mut d.inputs, &mut d.active),
         Kind::Measure { result, show, dual_units, spacing, labels, .. } => {
+            let mut quick = app.preferences.quick_measure;
+            render(
+                host,
+                [Field::toggle("quick_measure", tr!("measure.quick_on_selection"), &mut quick)
+                    .with_help(tr!("help.view.quick_measure"))
+                    .target("measure:quick_measure")],
+            );
+            if quick != app.preferences.quick_measure {
+                let _ = app.run("view.quick_measure", json!({"on":quick}));
+            }
             let drawn = labels.hovered_axis;
             measure_rows(app, host, result.as_ref(), show, dual_units, spacing, &mut labels.hovered_axis);
             // The view was painted before these rows: paint it again for the new hover.
@@ -3095,6 +3127,7 @@ fn measure_rows(
             copy_text: copy_text.clone(),
             selected: choice.map(|candidate| Some(candidate) == current),
             copy: *copy,
+            flagged: false,
         })
         .collect();
     let (mut chosen, mut hovered) = (None, None);
@@ -3105,6 +3138,7 @@ fn measure_rows(
             crate::tool_form::Accessory::Readouts {
                 namespace: "measure",
                 secondary_label,
+                wrapped: false,
                 rows: readouts,
                 chosen: &mut chosen,
                 hovered: &mut hovered,
@@ -4275,6 +4309,36 @@ mod tests {
         h.frames(3);
     }
 
+    /// #35866: a Chamfer whose picks stand for more edges than one feature takes (two faces of a
+    /// plate with many slots, 1368 edges) says so before OK, the count and the limit in the words,
+    /// and OK waits; 1001 points along one edge reach the same refusal cheaply.
+    #[test]
+    fn a_chamfer_of_more_edges_than_one_feature_takes_says_how_many_before_ok() {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width":1400,"height":1000}));
+        sample(&mut h);
+        let Some(Sel::Edge { body, index, .. }) = edge_sel(&h.app.session, Vec3::new(5.0, 0.0, 5.0)) else { panic!("no edge") };
+        h.app.session.selection = vec![Sel::Edge { body: body.clone(), index, point: Vec3::new(5.0, 0.0, 5.0) }];
+        h.step(&json!({"start":"solid.chamfer"})).unwrap();
+        h.frames(4);
+        assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Fillet { chamfer: true, .. })), "the Chamfer window");
+        let limit = solidcraft_engine::schema::MAX_EDGE_PICKS;
+        let picks: Vec<Sel> = (0..=limit)
+            .map(|i| Sel::Edge { body: body.clone(), index, point: Vec3::new(0.005 + 9.99 * i as f64 / limit as f64, 0.0, 5.0) })
+            .collect();
+        h.app.dialog.as_mut().unwrap().inputs.first_mut().unwrap().items = picks;
+        h.frames(3);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while h.app.preview.busy {
+            assert!(std::time::Instant::now() < deadline, "the preview did not finish");
+            h.frames(1);
+        }
+        h.frames(2);
+        let shown = h.app.dialog.as_ref().and_then(|d| d.error.clone()).or_else(|| h.app.preview.error.clone()).unwrap_or_default();
+        assert!(shown.contains("1001 edges") && shown.contains("at most 1000"), "the count and the limit before OK: {shown:?}");
+        assert!(!h.app.viewport.corner_ok, "OK waits for fewer edges");
+    }
+
     /// Corners shows only once three rounded edges meet at a corner; Curvature (a smooth patch) writes
     /// `corner: g2`, its Setback (untouched: the command's 1.5 × radius) goes to that corner as
     /// `setbacks`, and Tangent (a rolling ball) writes neither.
@@ -4667,6 +4731,22 @@ mod tests {
             h.step(&json!({"widget":"Add Mid Radius"})).unwrap();
             assert_eq!(parameters(&h)["mid"][1][0], json!(0.75));
         }
+    }
+
+    /// An edited fillet's kept start (40 on an edge that grew to 60, so the round runs from 60)
+    /// decides where a guide point lies: 15 mm of 60 from there, and the next radius goes halfway on.
+    #[test]
+    fn a_new_mid_radius_measures_from_an_edited_fillets_kept_start() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":60,"width":30,"height":20})).unwrap();
+        let edge = edge_sel(&h.app.session, Vec3::new(20.0, 0.0, 20.0)).unwrap();
+        let guide = h.app.run("construct.point.vertex", json!({"point":{"point":[45,0,20]},"name":"Guide"})).unwrap()["feature"].to_string();
+        let stations = [FilletStation { by: 2, point: guide, ..Default::default() }];
+        let next =
+            |kept: Option<Vec3>, swap: bool| next_fillet_fraction(&h.app.session, std::slice::from_ref(&edge), &stations, kept, false, swap, false);
+        let kept = Some(Vec3::new(40.0, 0.0, 20.0));
+        assert!((next(kept, false) - 0.625).abs() < 1e-9, "from the end nearest the kept start: {}", next(kept, false));
+        assert!((next(kept, true) - 0.875).abs() < 1e-9, "swapped, from the far end: {}", next(kept, true));
     }
 
     #[test]

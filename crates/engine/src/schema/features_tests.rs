@@ -1371,7 +1371,7 @@ fn converted_primitives_and_body_commands_reply_with_feature_result() {
         run("solid.bounding_solid", json!({})),
         run("solid.bounding_solid", json!({"bodies": "Peg", "body_name": "PegBox"})),
         run("solid.scale", json!({"bodies": ["Cyl"], "factors": [1, 2, "1.5"], "origin": [20, 0, 0]})),
-        run("solid.scale", json!({"bodies": "Cyl", "factors": [1, 1, 2], "factor": 3})),
+        run("solid.scale", json!({"bodies": "Cyl", "factors": [1, 1, 2]})),
         run(
             "solid.scale",
             json!({"bodies": "Peg", "factor": "3 / 2", "origin": {"x": 0, "y": -30, "z": 0}, "name": "Grow", "participants": ["Cyl"]}),
@@ -1512,8 +1512,6 @@ fn revolve_reply_keeps_its_old_shape_whatever_the_check() {
 #[test]
 fn revolve_wrong_typed_keys_are_reported() {
     for (key, value) in [
-        ("direction", json!("negative")),
-        ("direction", json!(true)),
         ("symmetric", json!("yes")),
         ("exact_regions", json!(1)),
         ("angle", json!("  ")),
@@ -1536,12 +1534,13 @@ fn revolve_wrong_typed_keys_are_reported() {
         let mut strict = revolve_rig(ParamCheck::Strict);
         assert!(strict.execute("solid.revolve", &p).is_err(), "{p}");
     }
-    // An angle of the wrong kind is refused by the handler too, never read as left out.
-    for (key, value) in [("angle", json!(true)), ("angle2", json!([]))] {
+    // An angle of the wrong kind, or a direction it does not know, is refused by the handler
+    // too, never read as left out.
+    for (key, value) in [("angle", json!(true)), ("angle2", json!([])), ("direction", json!("negative")), ("direction", json!(true))] {
         let p = json!({"axis": "y", "angle": 30, key: value});
         for level in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
             let e = revolve_rig(level).execute("solid.revolve", &p).err().map(|e| e.to_string()).unwrap_or_default();
-            assert!(e.contains(&format!("`{key}`")), "{p}: {e}");
+            assert!(e.contains(&format!("`{key}`")) || e.contains(&format!("unknown {key} `")), "{p}: {e}");
         }
     }
 }

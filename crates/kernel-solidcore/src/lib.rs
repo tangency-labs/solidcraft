@@ -746,8 +746,10 @@ pub use step_in::set_import_store;
 pub use step_in::step_cache_alive;
 pub use step_in::step_import;
 pub use step_in::step_import_selection_shared;
+pub use step_in::step_import_selection_shared_mode;
 pub use step_in::step_import_shared;
 pub use step_in::step_import_shared_with_workers;
+pub use step_in::step_import_shared_with_workers_mode;
 pub use step_in::step_import_unchecked;
 pub use step_in::step_orientation_errors;
 pub use step_in::step_read_pmi;
@@ -965,7 +967,8 @@ pub(crate) fn call_error(error: &solidcraft_smlib::Error) -> solidcraft_kernel_a
         SmError::Refused(refusal) | SmError::RefusedWithDiagnostic { refusal, .. } => offset_cause(refusal),
         _ => None,
     };
-    solidcraft_kernel_api::CallError { words: error.to_string(), status, offset }
+    // The face is the adapter's to name, in the record's numbering ([`crate::offset_backend`]).
+    solidcraft_kernel_api::CallError { words: error.to_string(), status, offset, face: None }
 }
 
 /// The interface's cause of solidcore's refusal to move faces, for those it names.
