@@ -32,7 +32,7 @@ use std::f64::consts::TAU;
 use std::sync::{Arc, Mutex};
 
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
-use solidcraft_kernel::{Body, BoolOp, FaceSurface, face_surface, planar_regions_boolean, plane_section_regions};
+use solidcraft_kernel::{Body, BoolOp, FaceSurface, face_surface, planar_faces_on, planar_regions_boolean, plane_section_regions};
 use solidcraft_math::prelude::*;
 
 use segments::{Boxed, clearance};
@@ -335,6 +335,56 @@ fn is_whole(layer: &Layer, level: f64, traces: &[Trace]) -> bool {
     })
 }
 
+/// The section of `body` by `plane`, cut by the kernel.
+fn section(body: &Body, plane: &Plane) -> Option<Vec<Region2>> {
+    #[cfg(test)]
+    SECTIONS_CUT.with(|c| c.set(c.get() + 1));
+    plane_section_regions(body, plane, READ).ok()
+}
+
+/// The section of the layer of `body`, whose faces lie on `surfaces`, that ends at its lowest or its
+/// highest caps, read from those, in `plane`: all of the layer's material ends at them and its walls run
+/// along the normal, so they are its section. `out` is the side they face along the normal (1 or -1). A
+/// cut through a wall swept from a spline is traced by the kernel step by step where the plane is not
+/// square to the wall to the last digit, as a cap's normal often is not: that takes longer, and gives
+/// many short pieces that may be further off the wall than a section is read to ([`READ`]), and leave
+/// the part unread. A cap's edge has the wall's own curve. `None`, which leaves the layer to a cut,
+/// where two caps share an edge (a cap in several faces: a cut has no edge between them), or a line or
+/// an arc of one does not lie on a wall ([`on_a_wall`]).
+fn capped(body: &Body, surfaces: &[Option<FaceSurface>], plane: &Plane, out: f64) -> Option<Vec<Region2>> {
+    let caps = planar_faces_on(body, plane, READ).ok()?;
+    let topology = body.topology();
+    let mut seen = std::collections::HashSet::new();
+    for cap in &caps {
+        let edges = topology.face_edge_loops(cap.face)?;
+        if plane.height(plane.origin + cap.outward) * out <= 0.0 || !edges.into_iter().flatten().all(|(e, _)| seen.insert(e)) {
+            return None;
+        }
+    }
+    let regions: Vec<Region2> = caps.into_iter().flat_map(|cap| cap.regions).collect();
+    let on_walls = regions.iter().flat_map(Region2::loops).flat_map(|l| &l.segs).all(|s| on_a_wall(s, surfaces, plane));
+    (!regions.is_empty() && on_walls).then_some(regions)
+}
+
+/// Whether segment `s` of a cap in `plane` lies on a flat or a round wall of `surfaces`, to within what a
+/// section is read to ([`READ`]). A cap's edges are read only to the kernel's own tolerance, which is
+/// wider: a stretch of a spline that is nearly straight can come back as a line, which no wall has. A
+/// free-form one is told by the curves of the walls ([`curves::bounded`]).
+fn on_a_wall(s: &Seg2, surfaces: &[Option<FaceSurface>], plane: &Plane) -> bool {
+    let n = plane.normal();
+    surfaces.iter().flatten().any(|surface| match (s, surface) {
+        (Seg2::Line { a, b }, FaceSurface::Plane { normal, point }) => {
+            is_square_to(normal.vec(), n, PARALLEL)
+                && Plane::from_normal(*point, normal.vec()).is_some_and(|w| [a, b].iter().all(|p| w.height(plane.to_world(**p)).abs() <= READ))
+        }
+        (Seg2::Arc { center, radius, .. }, FaceSurface::Cylinder { origin, radius: r, axis }) => {
+            parallel(axis.vec(), n) && center.dist(plane.to_local(*origin)) + (radius - r).abs() <= READ
+        }
+        (Seg2::Line { .. } | Seg2::Arc { .. }, _) => false,
+        _ => true,
+    })
+}
+
 /// The outline along `n`, when every face is a cap, a wall along `n` (flat, round or swept from a
 /// spline) or the wall of a hole across it. Only a cap begins or ends a wall, so a section between two
 /// levels with caps that no hole passes is the section all the way, as if the holes were not there.
@@ -383,6 +433,7 @@ fn outline_along(body: &Body, surfaces: &[Option<FaceSurface>], n: Vec3) -> Opti
     // Each layer, the holes that pass it and the levels it is cut at for them, and no more layers than
     // are read.
     let (mut read, mut count) = (Vec::new(), 0);
+    let (bottom, top) = (*levels.first()?, *levels.last()?);
     for pair in levels.windows(2) {
         let [lo, hi] = *pair else { continue };
         let passing: Vec<&Band> = bands.iter().filter(|b| b.lo < hi - near && b.hi > lo + near).collect();
@@ -391,7 +442,17 @@ fn outline_along(body: &Body, surfaces: &[Option<FaceSurface>], n: Vec3) -> Opti
             return None;
         }
         let level = clear_level(lo, hi, &passing)?;
-        let regions = plane_section_regions(body, &plane.offset(level), READ).ok()?;
+        // Where walls are swept from splines the lowest and the highest layer are read from the caps
+        // that end them, where they can be ([`capped`]).
+        let end = match (walls.is_empty(), lo == bottom, hi == top) {
+            (false, _, true) => Some((hi, 1.0)),
+            (false, true, _) => Some((lo, -1.0)),
+            _ => None,
+        };
+        let regions = match end.and_then(|(cap, out)| capped(body, surfaces, &plane.offset(cap), out)) {
+            Some(regions) => regions,
+            None => section(body, &plane.offset(level))?,
+        };
         let layer = if walls.is_empty() { Layer::new(lo, hi, regions) } else { Layer::curved(lo, hi, regions, &walls, band)? };
         if !layer.is_usable() || !is_whole(&layer, level, &traces) {
             return None;
@@ -464,6 +525,8 @@ impl Band {
 thread_local! {
     /// How many times this thread has asked which side of a hole's wall its material is on.
     static SIDES_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many sections this thread has had the kernel cut.
+    static SECTIONS_CUT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The bands of the holes whose walls are faces `across`, square to the normal of `plane`. `None`

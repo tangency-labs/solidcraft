@@ -1537,6 +1537,43 @@ fn a_spline_nose_stops_on_its_outlines_just_short_of_its_touch() {
     }
 }
 
+/// A nose through five points that the kernel's section traces in short pieces, too far off the wall to be
+/// its trace, slid at the corner of a block: read from its caps, it is decided on outlines like any other
+/// and comes to rest just short of its touch.
+#[test]
+fn a_spline_nose_whose_section_is_traced_stops_on_its_outlines_just_short_of_its_touch() {
+    let mut s = Session::default();
+    let points = [[6.219763, -8.313435], [8.822337, -2.942969], [9.937726, 1.912027], [8.450541, 4.539123], [6.219763, 8.313435]];
+    part(&mut s, "Wall", &[("solid.box", json!({"length": 10, "width": 30.374426, "height": 5, "corner": [17.202857, -30.374426, -1]}))]);
+    let sketch = [
+        ("sketch.create", json!({"plane": "XY"})),
+        ("sketch.line", json!({"points": [points[4], [0, 8.313435], [0, -8.313435], points[0]]})),
+        ("sketch.spline.fit_point", json!({"points": points})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"distance": 5})),
+    ];
+    part(&mut s, "Nose", &sketch);
+    let joint = json!({"occurrence": 0, "point": [0, 0, 0], "z": [1, 0, 0]});
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": 0, "b": "Nose", "at": joint, "name": "Joint"}));
+    run(&mut s, "contact.create", json!({"occurrences": ["Wall", "Nose"]}));
+    assert_eq!(flat_pairs(&s), 1);
+    // The nose widens up to the block's corner at y = 0 and past it: it touches where it passes y = 0,
+    // on its second span.
+    let spans = solidcraft_kernel::curves::fit_beziers(&points.map(|[x, y]| cad_values::Vec2::new(x, y)), false).unwrap();
+    let at = |[a, b, c, d]: [f64; 4], t: f64| {
+        let u = 1.0 - t;
+        u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d
+    };
+    let (mut lo, mut hi) = (0.0, 1.0);
+    for _ in 0..60 {
+        let t = 0.5 * (lo + hi);
+        if at(spans[1].map(|p| p.y), t) < 0.0 { lo = t } else { hi = t }
+    }
+    let touch = 17.202857 - at(spans[1].map(|p| p.x), lo);
+    let (value, stopped) = drive(&mut s, json!(19.265131));
+    assert!(stopped && value <= touch && value > touch - 1e-4, "{value} {touch}");
+}
+
 /// Placed nearer the wall than the band its curve is held in, where its outline that holds it already
 /// meets the wall, the spline nose goes no further in (it may stay where it is), and is free to leave.
 #[test]

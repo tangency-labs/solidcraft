@@ -163,3 +163,126 @@ fn a_section_of_many_spline_walls_is_read_or_refused_within_a_set_amount_of_work
         }
     }
 }
+
+/// A plate 5 thick with its back at x = 0 and its nose one spline through `points`, from the bottom up.
+fn nose_through(points: &[Vec2]) -> Body {
+    let (first, last) = (points[0], points[points.len() - 1]);
+    let mut segs = vec![Seg2::Line { a: v(0.0, last.y), b: v(0.0, first.y) }, Seg2::Line { a: v(0.0, first.y), b: first }];
+    let spans = solidcraft_kernel::curves::fit_beziers(points, false).unwrap();
+    segs.extend(spans.into_iter().map(|[p0, p1, p2, p3]| Seg2::Cubic { p0, p1, p2, p3 }));
+    segs.push(Seg2::Line { a: last, b: v(0.0, last.y) });
+    let region = Region2 { outer: Loop2 { segs }, holes: Vec::new() };
+    let one_side = |s: &Seg2, t: &Seg2| matches!((s, t), (Seg2::Cubic { .. }, Seg2::Cubic { .. }));
+    let mut made = solidcraft_kernel::extrude_whole_sides(&Plane::XY, &[region], 0.0, 5.0, &one_side).unwrap();
+    assert_eq!(made.len(), 1);
+    made.remove(0)
+}
+
+/// Five points of a nose whose section, cut a rounding error off square to its wall, comes back in many
+/// short pieces, some more than a micrometre off the wall.
+const TRACED: [Vec2; 5] = [
+    Vec2::new(6.219763, -8.313435),
+    Vec2::new(8.822337, -2.942969),
+    Vec2::new(9.937726, 1.912027),
+    Vec2::new(8.450541, 4.539123),
+    Vec2::new(6.219763, 8.313435),
+];
+
+/// A section through a wall swept from a spline comes back as the wall's own curve where the plane is
+/// square to it to the last digit, and else traced in many short pieces. A part whose section is traced
+/// is read all the same, from its caps: without a cut by the kernel, in some hundred arcs, and with a few
+/// comparisons for each.
+#[test]
+fn a_spline_nose_whose_section_is_traced_in_short_pieces_is_read_from_its_caps_in_a_set_amount_of_work() {
+    let nose = nose_through(&TRACED);
+    // As a cap's normal may be worked out: a rounding error off z.
+    let plane = Plane::from_normal(crate::Vec3::ZERO, crate::Vec3::new(8.25e-17, 0.0, 1.0)).unwrap();
+    let walls: Vec<WallCurve> = (0..nose.face_count()).filter_map(|f| wall_curve(&nose, f, &plane)).collect();
+    assert_eq!(walls.len(), 1);
+    let band = crate::BAND * nose.size();
+    // Its section as the kernel cuts it: more pieces than the spline's four and the three lines, and no
+    // trace of the wall.
+    let cut = crate::section(&nose, &plane.offset(2.5)).unwrap();
+    assert!(cut[0].outer.segs.len() > 7, "{}", cut[0].outer.segs.len());
+    assert!(bounded(&cut, &walls, band).is_none());
+    // Read whole, without a cut.
+    let before = crate::SECTIONS_CUT.with(std::cell::Cell::get);
+    let read = crate::outlines(&nose);
+    assert_eq!(crate::SECTIONS_CUT.with(std::cell::Cell::get) - before, 0);
+    assert_eq!(read.len(), 1);
+    let [layer] = read[0].layers.as_slice() else { panic!("one layer") };
+    assert!(layer.curved && layer.segs.len() < 200, "{}", layer.segs.len());
+    let surfaces: Vec<_> = (0..nose.face_count()).map(|f| solidcraft_kernel::face_surface(&nose, f)).collect();
+    let caps = crate::capped(&nose, &surfaces, &plane.offset(5.0), 1.0).unwrap();
+    assert_eq!(caps[0].outer.segs.len(), 7);
+    let mut compared = 0;
+    let (outer, inner) = bounded_counted(&caps, &walls, band, &mut compared).unwrap();
+    assert!(compared <= 64 * outer[0].outer.segs.len(), "{compared}");
+    // The curve lies between the two outlines (off the pieces' ends, which both pass through).
+    let (o, i) = (boxed(&outer), boxed(&inner));
+    for [p0, p1, p2, p3] in solidcraft_kernel::curves::fit_beziers(&TRACED, false).unwrap() {
+        for k in 0..250 {
+            let q = point(&[p0, p1, p2, p3], (f64::from(k) + 0.37) / 250.0);
+            assert!(inside(q, &o) && !inside(q, &i), "{q:?}");
+        }
+    }
+}
+
+/// A part of one, two and three layers with a spline wall: the lowest and the highest are read from their
+/// caps, one between them is cut, and each has the area its section has.
+#[test]
+fn only_a_layer_between_the_lowest_and_the_highest_of_a_part_with_a_spline_wall_is_cut() {
+    let slab = |x: f64, lo: f64, hi: f64| {
+        let outer = Loop2::polygon(&[v(x, -4.0), v(x + 2.0, -4.0), v(x + 2.0, 4.0), v(x, 4.0)]);
+        solidcraft_kernel::extrude_planar_regions(&Plane::XY, &[Region2 { outer, holes: Vec::new() }], lo, hi).unwrap()
+    };
+    let with = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, solidcraft_kernel::BoolOp::Union).unwrap().unwrap();
+    let one = nose_through(&[v(5.0, -5.0), v(10.0, 0.0), v(5.0, 5.0)]);
+    let two = with(&one, &slab(1.0, 4.0, 8.0));
+    let three = with(&two, &slab(1.5, -3.0, 1.0));
+    for (part, layers, cuts) in [(one, 1, 0), (two, 2, 0), (three, 3, 1)] {
+        let before = crate::SECTIONS_CUT.with(std::cell::Cell::get);
+        let read = crate::outlines(&part);
+        assert_eq!(crate::SECTIONS_CUT.with(std::cell::Cell::get) - before, cuts, "{layers}");
+        let o = read.iter().find(|o| o.plane.normal().z.abs() > 0.5).unwrap();
+        assert_eq!(o.layers.len(), layers);
+        for layer in &o.layers {
+            let covered = |rs: &[Region2]| rs.iter().flat_map(Region2::loops).map(area).sum::<f64>();
+            let cut = covered(&crate::section(&part, &o.plane.offset(0.5 * (layer.lo + layer.hi))).unwrap());
+            assert!((covered(&layer.regions) - cut).abs() < 1e-3, "{layers}: {} {cut}", covered(&layer.regions));
+        }
+    }
+}
+
+/// A cap in two faces has an edge no section has: the part is cut, and read whole.
+#[test]
+fn a_part_with_a_spline_wall_and_a_cap_in_two_faces_is_cut() {
+    let whole = nose_through(&[v(5.0, -5.0), v(10.0, 0.0), v(5.0, 5.0)]);
+    let plane = Plane::XY;
+    let cap = solidcraft_kernel::planar_faces_on(&whole, &plane.offset(5.0), crate::READ).unwrap()[0].face;
+    let across = Plane { origin: crate::Vec3::new(3.0, 0.0, 0.0), x: crate::Vec3::Y, y: crate::Vec3::Z };
+    let split = solidcraft_kernel::split_faces(&whole, &[cap], &solidcraft_kernel::SplitTool::Plane(across)).unwrap();
+    assert_eq!(split.face_count(), whole.face_count() + 1);
+    let surfaces: Vec<_> = (0..split.face_count()).map(|f| solidcraft_kernel::face_surface(&split, f)).collect();
+    assert!(crate::capped(&split, &surfaces, &plane.offset(5.0), 1.0).is_none());
+    // The cap below, still one face, is read; asked for as one that faces up it is not.
+    assert!(crate::capped(&split, &surfaces, &plane, -1.0).is_some());
+    assert!(crate::capped(&split, &surfaces, &plane, 1.0).is_none());
+}
+
+/// A line or an arc of a cap is taken only where it lies on a wall as near as a section is read: a line
+/// ten times that off its wall, as a nearly straight stretch of a spline may be read, is not.
+#[test]
+fn a_line_or_an_arc_of_a_cap_has_to_lie_on_a_wall() {
+    let outer = Loop2::polygon(&[v(0.0, 0.0), v(20.0, 0.0), v(20.0, 10.0), v(0.0, 10.0)]);
+    let region = Region2 { outer, holes: vec![Loop2::circle(v(10.0, 5.0), 2.0)] };
+    let part = solidcraft_kernel::extrude_planar_regions(&Plane::XY, &[region], 0.0, 5.0).unwrap();
+    let surfaces: Vec<_> = (0..part.face_count()).map(|f| solidcraft_kernel::face_surface(&part, f)).collect();
+    let on = |s: Seg2| crate::on_a_wall(&s, &surfaces, &Plane::XY.offset(5.0));
+    let off = 10.0 * crate::READ;
+    assert!(on(Seg2::Line { a: v(20.0, 0.0), b: v(20.0, 10.0) }));
+    assert!(!on(Seg2::Line { a: v(20.0, 0.0), b: v(20.0 - off, 10.0) }));
+    let arc = |x: f64, radius: f64| Seg2::Arc { center: v(x, 5.0), radius, start: 0.0, sweep: -1.0 };
+    assert!(on(arc(10.0, 2.0)));
+    assert!(!on(arc(10.0 + off, 2.0)) && !on(arc(10.0, 2.0 + off)));
+}
