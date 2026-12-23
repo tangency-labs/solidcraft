@@ -21,7 +21,7 @@ use crate::SolveApp;
 pub(crate) struct State {
     /// What the last frame drew, in paint order.
     drawn: Arc<[AutoMarkState]>,
-    /// The one picked, as it was drawn when picked.
+    /// The one picked, as the last frame drew it.
     picked: Option<AutoMarkState>,
 }
 
@@ -29,14 +29,12 @@ fn same(a: &AutoMarkState, b: &AutoMarkState) -> bool {
     a.view == b.view && a.reference == b.reference
 }
 
-/// Keep what the frame drew. A pick that is no longer drawn goes, and so does one given up for a
-/// selection made since.
+/// Keep what the frame drew. A pick follows its mark to where the frame drew it, as when its view
+/// moves; one that is no longer drawn goes, and so does one given up for a selection made since.
 pub(super) fn keep(app: &mut SolveApp, drawn: Arc<[AutoMarkState]>) {
     let selected = app.session.has_selection();
     let state = &mut app.drawing_workspace.page.auto_marks;
-    if selected || state.picked.as_ref().is_some_and(|picked| !drawn.iter().any(|mark| same(mark, picked))) {
-        state.picked = None;
-    }
+    state.picked = state.picked.take().filter(|_| !selected).and_then(|picked| drawn.iter().find(|mark| same(mark, &picked)).cloned());
     state.drawn = drawn;
 }
 
@@ -54,9 +52,12 @@ pub(crate) fn pick(app: &mut SolveApp, mark: AutoMarkState) {
     app.drawing_workspace.page.auto_marks.picked = Some(mark);
 }
 
-/// The automatic mark picked on the sheet.
+/// The automatic mark picked on the sheet, while the sheet has the selection and nothing is
+/// selected: a pick kept for a sheet since left never answers for the model, and something
+/// selected since the last frame comes before it.
 pub(crate) fn picked(app: &SolveApp) -> Option<&AutoMarkState> {
-    app.drawing_workspace.page.auto_marks.picked.as_ref()
+    let workspace = &app.drawing_workspace;
+    workspace.page.auto_marks.picked.as_ref().filter(|_| workspace.selection_is_drawings && !app.session.has_selection())
 }
 
 /// Let go of the picked mark (Escape, or a click on empty paper): whether one was picked.
@@ -104,7 +105,7 @@ pub(crate) fn hide(app: &mut SolveApp, view: u64, reference: Value) {
 
 /// Delete with an automatic mark picked hides it: whether one was.
 pub(crate) fn hide_picked(app: &mut SolveApp) -> bool {
-    let Some(mark) = app.drawing_workspace.page.auto_marks.picked.take() else { return false };
+    let Some(mark) = picked(app).cloned() else { return false };
     hide(app, mark.view, reference(&mark));
     true
 }

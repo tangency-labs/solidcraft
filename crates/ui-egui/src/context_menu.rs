@@ -3661,7 +3661,8 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
             _ => false,
         };
         // An automatic centre mark or line under the pointer is picked on its own: the menu is its.
-        let mark = if over_view { crate::drawing_sheet_page::auto_mark_under(app, at) } else { None };
+        // Its ends reach past the view, so it is looked for off the view too, as a click does.
+        let mark = crate::drawing_sheet_page::auto_mark_under(app, at);
         let line = if over_view && mark.is_none() { crate::drawing_sheet_page::line_under(app, at) } else { None };
         let cell = title_cell_under(app, at);
         if let Some(mark) = &mark {
