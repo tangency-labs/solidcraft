@@ -2794,7 +2794,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
         // Reuse an existing VertexDefinition on the same source topology only when keeping
         // the proto vertex at that definition's position can still cover the incoming point
-        // with a tolerance `Test #82` accepts (below `GROWTH_PAST_RATIO` times its ratio limit
+        // with a tolerance `Test #82` accepts (at most `GROWTH_PAST_RATIO` times its ratio limit
         // `LARGE_SMALL_SIZE_RATIO * max(tol1, tol2)`), or when they lie within the
         // vertex-definition combine tolerance, or either side is a fixed Vertex, or both points
         // belong to one proved edge-face band crossing (#17595). Otherwise a distinct grazing
@@ -2802,10 +2802,14 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         // own definition so `resolve_proto_vertex` can recenter/merge them cleanly (#27975) or
         // leave both vertices separate (#33617).
         //
-        // Splitting at the ratio limit itself is too early: a plane a hair inside a bore's side
-        // crosses the bore's rim twice, 0.005 to 0.01 mm apart, one vertex covers both, and two
-        // definitions leave an edge shorter than its tolerance or the intersection loop open
-        // (#37299).
+        // An edge that grazes a face crosses it twice, and which of the three points comes first
+        // decides what the vertex must cover: past the middle, where the two run parallel, lies a
+        // second crossing as far off as the incoming one; past the other crossing lies nothing.
+        // So the distance itself is held to half that ceiling, but where the edge's angles to the
+        // face show how far apart the two crossings are, that is held to the whole. Held to half,
+        // the two crossings of a bore's rim, 0.005 to 0.01 mm apart, were split or not by the one
+        // the intersection met first, and split, left an edge shorter than its tolerance or the
+        // intersection loop open (#37299).
         let matching = self.matching_vertex_definitions(pv, Some(topo1), Some(topo2))?;
         if !matching.is_empty() {
             let is_vertex = |t: O| t.class_kind() == ClassObjectKind::Vertex;
@@ -2823,15 +2827,20 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                     } else {
                         VD_TOL_FACTOR
                     };
-                let ceiling = crate::topology::brep::validation::GROWTH_PAST_RATIO
-                    * self.result_wide_vertex_limit();
+                let limit = self.result_wide_vertex_limit();
+                let ceiling = crate::topology::brep::validation::GROWTH_PAST_RATIO * limit;
                 let mut closest: Option<(f64, VertexDefId)> = None;
                 for &vd in &matching {
                     let v = self.vd_ref(vd)?;
                     let dist = new_pos.distance(v.position());
                     let within_combine = dist <= factor * (v.tolerance(k) + new_tol);
-                    let within_limit =
-                        crate::geom::tol::vertex_tol_covering_gap(dist, v.position()) < ceiling;
+                    let covers =
+                        |gap: f64| crate::geom::tol::vertex_tol_covering_gap(gap, v.position());
+                    let within_limit = covers(dist) < limit
+                        || (covers(dist) < ceiling
+                            && self
+                                .grazing_crossings_apart(k, brep, vd, &pc1_probe, &pc2_probe, dist)?
+                                .is_some_and(|apart| covers(apart) < ceiling));
                     if (within_combine || within_limit)
                         && closest.is_none_or(|(best, _)| dist < best)
                     {
@@ -8290,17 +8299,7 @@ mod tests {
         assert!(!created);
         assert_eq!(reused, d1);
 
-        // Past the ratio limit, not past the ceiling of twice it (dist = 0.009 -> covering tol
-        // ~ 0.018 < 0.02): a vertex may be that wide where it clears everything, so d1 again.
-        let mut pc1_wide = edge_pc(e0, 0.009);
-        let mut pc2_wide = edge_pc(e1, 0.009);
-        let (reused_wide, created_wide) = m
-            .add_vertex_definition_from_pcs(&k, &geo, pv, &mut pc1_wide, &mut pc2_wide)
-            .unwrap();
-        assert!(!created_wide);
-        assert_eq!(reused_wide, d1);
-
-        // Past the ceiling (dist = 0.015 -> covering tol ~ 0.03 >= 0.02): creates d2.
+        // Past wide-vertex ratio limit (dist = 0.015 -> covering tol ~ 0.03 >= 0.01): creates d2.
         let mut pc1_far = edge_pc(e0, 0.015);
         let mut pc2_far = edge_pc(e1, 0.015 + 1e-7);
         let (d2, created) = m
