@@ -1,0 +1,1 @@
+blend: a chamfer whose edge ends on a flat wall that runs on smoothly into a round (a leaning slot) ends on that round, not on the wall carried on past it (#38235)

@@ -307,3 +307,29 @@ fn a_root_round_on_one_of_two_conic_walls_is_one_valid_shell() {
     assert_eq!(b.shell_count(), 1);
     assert!(b.validity().is_empty(), "{:?}", b.validity());
 }
+
+/// #38235: `chamfer-past-slot-wall-0.69.0.sc`, saved by SolidCraft 0.69.0, is a 60 x 30 x 10 block
+/// cut through along y by a slot 4 wide between the centres (25.17, 7.706) and (34.83, 10.294) in
+/// x and z, both pieces of its top front edge chamfered 2. The left piece ends on the slot's upper
+/// flat wall, and its chamfer runs on past that wall onto the slot's round. 0.69.0 ended it on the
+/// wall's plane carried on, inside the part, and saved 16753.3272479412 mm3.
+///
+/// With `a(z)` and `b(z)` where the slot begins and ends at height z (on a round's circle or on a
+/// wall), the slot takes the integral of `30 (b - a)`, and the chamfers that of
+/// `(z - 8) (a + 60 - b)` over `8 <= z <= 10`: 1152.579937 and 95.730377, which leaves
+/// 16751.689686 mm3. The design opens as saved, the note says P came out differently, and Undo
+/// shows the right chamfer.
+#[test]
+fn a_chamfer_past_a_slot_s_flat_wall_saved_by_0_69_0_says_it_came_out_differently() {
+    let (saved, rebuilt) = (16_753.327_247_941_2, 16_751.689_686);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-past-slot-wall-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "shown as 0.69.0 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("P came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    let now = volume(&mut opened);
+    assert!((now - rebuilt).abs() < 5e-5, "rebuilt: {now}, want {rebuilt}");
+}
