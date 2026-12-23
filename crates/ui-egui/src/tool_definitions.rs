@@ -39,7 +39,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             }
             fields
         }
-        Kind::Rib { thickness, depth, side_offset, flip, normal, extend, symmetric, .. } => {
+        Kind::Rib { new_body, draft, pull, thickness, depth, side_offset, flip, normal, extend, symmetric, .. } => {
             let mut options = vec![Field::toggle("flip", "Flip", flip), Field::toggle("symmetric", "ui.symmetric", symmetric)];
             if !*normal {
                 options.push(Field::toggle("extend", "ui.rib_extend_ends", extend));
@@ -53,6 +53,10 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
                 rows.push(Field::expr("side_offset", "ui.rib_side_offset", side_offset, "0").with_quantity(Quantity::Length));
             }
             rows.push(Field::positive("depth", "Depth", depth, solidcraft_ui_text::tr_label("to the next face")));
+            let has_draft = !draft.trim().is_empty();
+            rows.push(Field::binary("operation", "Operation", new_body, ["ui.join", "ui.new_body"]));
+            rows.push(Field::expr("draft", "ui.rib.draft_angle", draft, solidcraft_ui_text::tr_label("none")).with_quantity(Quantity::Angle));
+            rows.push(Field::text("pull", "ui.pull_direction", pull, tr!("ui.rib.auto_pull")).enabled(has_draft));
             rows.push(Field::section("feature_options", "Options", true, options));
             rows
         }
