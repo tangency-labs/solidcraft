@@ -1,6 +1,8 @@
 //! How far a point lies from a triangle mesh: a box hierarchy over the triangles and the closest
-//! point of a triangle. Display only: a level's error says how coarse it is drawn, and
-//! [`MeshDistance`] serves previews; neither decides anything a model depends on.
+//! point of a triangle. The hierarchy is display only: a level's error says how coarse it is
+//! drawn, and [`MeshDistance`] serves previews; neither decides anything a model depends on.
+//!
+//! [`closest_on_triangle`] is plain maths on three points, and any application may call it.
 
 use std::cmp::Ordering;
 
@@ -248,7 +250,8 @@ fn finite(b: &Aabb3) -> bool {
 }
 
 /// The point of triangle `abc` nearest `p` (Ericson, Real-Time Collision Detection, 5.1.5).
-pub(super) fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+/// Two corners at one point leave a segment, and the answer is the nearest point of that segment.
+pub fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     let (ab, ac, ap) = (b - a, c - a, p - a);
     let (d1, d2) = (ab.dot(ap), ac.dot(ap));
     if d1 <= 0.0 && d2 <= 0.0 {
@@ -260,9 +263,9 @@ pub(super) fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
         return b;
     }
     let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        let den = d1 - d3;
-        return if den > 0.0 { a + ab * (d1 / den) } else { a };
+    // `d1 - d3` is the squared length of `ab`: where a and b are one point, edge `ac` answers.
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 && d1 > d3 {
+        return a + ab * (d1 / (d1 - d3));
     }
     let cp = p - c;
     let (d5, d6) = (ab.dot(cp), ac.dot(cp));

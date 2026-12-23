@@ -502,7 +502,7 @@ pub fn lies_on_mesh(b: &ModelBody, at: Vec3) -> bool {
     let tol = crate::appearance::pick_tolerance(b);
     triangles.iter().any(|t| {
         let [a, bb, c] = t.map(|i| positions[i as usize]);
-        crate::appearance::closest_on_triangle(at, a, bb, c).dist(at) <= tol
+        cad_geom::simplify::closest_on_triangle(at, a, bb, c).dist(at) <= tol
     })
 }
 

@@ -517,3 +517,34 @@ fn a_flat_top_with_rounding_noise_is_lit_exactly_along_its_axis() {
         assert_eq!((n.x, n.y, n.z), (0.0, 0.0, 1.0));
     }
 }
+
+/// Two corners at one point leave a segment, whichever two they are: the nearest point is that
+/// segment's. The segment runs from the origin to (10, 0, 0), so over its middle the nearest
+/// point to (4, 3, 0) is (4, 0, 0), and past its ends it is the end.
+#[test]
+fn a_triangle_with_two_corners_at_one_point_is_measured_as_its_segment() {
+    let (o, e) = (Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0));
+    let near = [
+        (Vec3::new(4.0, 3.0, 0.0), Vec3::new(4.0, 0.0, 0.0)),
+        (Vec3::new(-2.0, 1.0, 0.0), o),
+        (Vec3::new(13.0, 0.0, 4.0), e),
+    ];
+    for [a, b, c] in [
+        [o, o, e],
+        [o, e, o],
+        [e, o, o],
+        [e, e, o],
+        [e, o, e],
+        [o, e, e],
+    ] {
+        for (p, want) in near {
+            let got = closest_on_triangle(p, a, b, c);
+            assert!(
+                got.dist(want) < 1e-12,
+                "{a:?} {b:?} {c:?}, from {p:?}: {got:?}, not {want:?}"
+            );
+        }
+    }
+    let q = closest_on_triangle(Vec3::new(4.0, 3.0, 0.0), e, e, e);
+    assert_eq!(q, e, "three corners at one point are that point");
+}
