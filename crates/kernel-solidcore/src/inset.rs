@@ -508,7 +508,7 @@ pub(crate) fn lies_the_distance_inside(
                 .ok_or_else(|| KernelError::Failed(format!("{UNMEASURED}: an edge of the cut has no point part way along")))?;
             let mut nearest = f64::INFINITY;
             for o in &outline {
-                let near = nearest_on_edge(o, p, size)?;
+                let near = nearest_or_any(o, p, size)?;
                 nearest = nearest.min(near.0);
                 if too_near(o, p, near)? {
                     return Err(KernelError::Invalid(misplaced(distance)));
@@ -519,7 +519,7 @@ pub(crate) fn lies_the_distance_inside(
             }
         }
         for &p in &corners {
-            if too_near(e, p, nearest_on_edge(e, p, size)?)? {
+            if too_near(e, p, nearest_or_any(e, p, size)?)? {
                 return Err(KernelError::Invalid(misplaced(distance)));
             }
         }
@@ -604,6 +604,21 @@ fn nearest_on_edge(e: &brep::Edge, p: Vec3, size: f64) -> Result<(f64, Vec3)> {
         .map_err(|e| crate::body::ops_failure(UNMEASURED, e))?
         .map(|near| (near.distance, Vec3::from(near.point)))
         .ok_or_else(|| KernelError::Failed(format!("{UNMEASURED}: no point of it is nearest")))
+}
+
+/// [`nearest_on_edge`], and where no one point of the edge is nearest (a whole circle about `p`, an
+/// edge that is one point, as at a sphere's pole) the nearest of points along it.
+fn nearest_or_any(e: &brep::Edge, p: Vec3, size: f64) -> Result<(f64, Vec3)> {
+    const ALONG: usize = 64;
+    let unmeasured = match nearest_on_edge(e, p, size) {
+        Err(KernelError::Failed(why)) => KernelError::Failed(why),
+        made => return made,
+    };
+    let [a, b] = e.interval;
+    let Some(curve) = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()).ok().filter(|_| b > a) else { return Err(unmeasured) };
+    let points = (0..=ALONG).map(|k| curve.point(a + (b - a) * k as f64 / ALONG as f64));
+    let nearest = points.flatten().map(|q| (q.dist(p), q)).min_by(|x, y| x.0.total_cmp(&y.0));
+    nearest.ok_or(unmeasured)
 }
 
 fn too_far(distance: f64) -> KernelError {

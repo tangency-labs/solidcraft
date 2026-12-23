@@ -87,7 +87,7 @@ pub fn offset_on_face_to(
     let sources = match from {
         OffsetFrom::Edge(at) => {
             let (mut s, on_edge) = edge_source(body, face, at, size)?;
-            s.side = on.edge_side(&s, sheet.record(), (size * 1e-3).min(0.5 * distance))?;
+            s.side = on.edge_side(&s, sheet.record(), (size * 1e-3).min(0.5 * distance), Vote::AsMade)?;
             edge_at = Some(on_edge);
             vec![s]
         }
@@ -134,12 +134,13 @@ pub(crate) fn offset_edge_into_face(body: &Body, face: usize, edge: usize, forwa
     let on = OnFace { trims: &trims, accept, strays: accept.max(tolerance), eps: trims.widths(size * 1e-6 + 1e-7) };
     let e = body.record().edges.get(edge).ok_or_else(|| KernelError::Invalid(format!("offset curve: the body has no edge {edge}")))?;
     let mut s = Source { curve: e.parameters().clone(), range: e.interval, side: if forward { OffsetSide::Left } else { OffsetSide::Right } };
-    s.side = on.edge_side(&s, sheet.record(), (size * 1e-3).min(0.5 * distance))?;
-    // On a plane the whole edge is offset on a sheet no geodesic leaves: one whose geodesics run off
-    // this face's own box would stop a little short of the boundary there, and leave a cut line
-    // hanging.
+    // On a plane the edge is offset on a sheet no geodesic leaves. On this face's own, the geodesics
+    // of an edge that leans over another run off its box: it would get no vote on the side the face
+    // is on, and its offset would stop a little short of the boundary.
     let wide = wider_plane(&sheet, distance)?;
-    offset_sources(&on, wide.as_ref().unwrap_or(&sheet), vec![s], distance, tolerance)
+    let sheet = wide.as_ref().unwrap_or(&sheet);
+    s.side = on.edge_side(&s, sheet.record(), (size * 1e-3).min(0.5 * distance), Vote::WhereBothStay)?;
+    offset_sources(&on, sheet, vec![s], distance, tolerance)
 }
 
 /// The parts of `curve` over `range`, a curve on the surface of face `face` of `body` within
@@ -352,6 +353,16 @@ fn curve_range(c: &brep::Curve) -> Option<[f64; 2]> {
     }
 }
 
+/// Which votes on an edge's side [`OnFace::edge_side`] counts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Vote {
+    /// A side whose offset can't be made has none.
+    AsMade,
+    /// Only over a range where the offsets on both sides can be made, where there is one: an
+    /// offset that runs off the surface says nothing of the side the face is on.
+    WhereBothStay,
+}
+
 /// The face's trims, read for points on it.
 struct OnFace<'a> {
     trims: &'a FaceTrims<'a>,
@@ -368,21 +379,23 @@ impl OnFace<'_> {
     /// whole edge lies in the face at more of [`SIDE_VOTES`] points spread along it inside its
     /// ends (the loop's guess on a tie), so a narrow place on the edge (a notch near it) does not
     /// decide; the boundary cut then keeps the parts where the offset fits.
-    fn edge_side(&self, s: &Source, sheet: &brep::Brep, step: f64) -> Result<OffsetSide> {
+    fn edge_side(&self, s: &Source, sheet: &brep::Brep, step: f64, count: Vote) -> Result<OffsetSide> {
         let other = match s.side {
             OffsetSide::Left => OffsetSide::Right,
             OffsetSide::Right => OffsetSide::Left,
         };
-        let votes = |side: OffsetSide, range: [f64; 2]| -> usize {
-            let Ok(o) = solidcore_ops::curve::offset_on_surface_over(&s.curve, range, sheet, step, side, step * 1e-2) else { return 0 };
-            let Some([lo, hi]) = curve_range(&o.curve) else { return 0 };
-            let Ok(e) = ExactCurve::read(&o.curve) else { return 0 };
-            (1..SIDE_VOTES).filter(|&k| e.point(lo + (hi - lo) * k as f64 / SIDE_VOTES as f64).is_some_and(|p| self.inside(p))).count()
+        let votes = |side: OffsetSide, range: [f64; 2]| -> Option<usize> {
+            let o = solidcore_ops::curve::offset_on_surface_over(&s.curve, range, sheet, step, side, step * 1e-2).ok()?;
+            let [lo, hi] = curve_range(&o.curve)?;
+            let e = ExactCurve::read(&o.curve).ok()?;
+            Some((1..SIDE_VOTES).filter(|&k| e.point(lo + (hi - lo) * k as f64 / SIDE_VOTES as f64).is_some_and(|p| self.inside(p))).count())
         };
         // The whole edge; where its offset leaves the surface on both sides, its middle half.
         let [a, b] = s.range;
-        for range in [s.range, [a + 0.25 * (b - a), b - 0.25 * (b - a)]] {
-            let (guess, against) = (votes(s.side, range), votes(other, range));
+        let counted = [s.range, [a + 0.25 * (b - a), b - 0.25 * (b - a)]].map(|range| (votes(s.side, range), votes(other, range)));
+        let both = counted.iter().filter(|(g, o)| count == Vote::WhereBothStay && g.is_some() && o.is_some());
+        for (guess, against) in both.chain(&counted) {
+            let (guess, against) = (guess.unwrap_or(0), against.unwrap_or(0));
             if guess > 0 || against > 0 {
                 return Ok(if against > guess { other } else { s.side });
             }
