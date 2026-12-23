@@ -236,7 +236,9 @@ fn groove(
             return Ok(false);
         }
         let run = (wedge.end - wedge.start).length();
-        let inset = reach.min(run * 0.5);
+        // the whole line, but for its two ends on the end faces' edges: the ends are square
+        // ([`square_ends`]), so nothing of the line is left to them
+        let inset = (2.0 * tolerance).min(run * 0.5);
         if !holds_contact_line(
             k,
             b,

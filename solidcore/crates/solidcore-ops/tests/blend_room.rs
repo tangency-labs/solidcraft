@@ -2593,6 +2593,35 @@ fn a_round_over_both_floor_edges_of_a_vee_groove_uses_the_floor_up() {
     }
 }
 
+/// [`vee_groove`] with a 0.6 mm hole along y through its right side, 1 mm from the end z = 0. A
+/// round of r = 3 over both floor edges would touch that side 3 - sqrt 2 = 1.586 up from the
+/// floor's edge, at x = 1 + 1.586 / sqrt 2 = 2.121, across the hole's mouth: refused, the part
+/// kept, though the mouth is nearer the end than the contact line is to the floor.
+#[test]
+fn a_round_over_a_groove_floor_stops_at_an_opening_near_the_groove_s_end() {
+    all_fixes();
+    let hole = make_cylinder([0.0; 3], 0.3, 24.0).unwrap();
+    // rows: the images of x, y and z, then the move
+    hole.transform(&[
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [2.12, -12.0, 1.0, 1.0],
+    ])
+    .unwrap();
+    let b = boolean::boolean(vee_groove(), hole, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let before = b.volume(1e-12).unwrap();
+    let edges = [
+        edge_at(&b, [1.0, 0.0, 10.0]),
+        edge_at(&b, [-1.0, 0.0, 10.0]),
+    ];
+    let built = blend(&b, Blend::Round, &edges, &[3.0, 3.0], &[], Corners::Filled);
+    assert!(built.is_err(), "{built:?}");
+    assert!(rel(b.volume(1e-12).unwrap(), before) < 1e-12, "kept");
+}
+
 /// A groove with unequal sides: the floor y = 0 from x = -1 to 1, the left side upright, the
 /// right at 45 degrees. The sides' planes meet at (-1, -2) at 45 degrees; a ball of radius r
 /// touches them 1 + sqrt 2 times r from there, on the upright side (12 long to its top) up to
