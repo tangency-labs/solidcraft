@@ -137,6 +137,7 @@ impl Walk for crate::document::PatternDistance {}
 // A sheet pick names a sheet metal joint, not a body, sketch or feature, and holds no expression.
 impl Walk for crate::document::SheetPick {}
 impl Walk for crate::document::CellGridMode {}
+impl Walk for crate::document::SolidSweepMotion {}
 impl Walk for solidcraft_feature_cell_grid::data::CellShape {}
 impl Walk for solidcraft_feature_cell_grid::data::DotGrid {}
 impl Walk for solidcraft_feature_cell_grid::data::Clip {}
@@ -145,6 +146,8 @@ impl Walk for crate::document::FilletFit {}
 impl Walk for crate::document::FilletCorner {}
 impl Walk for crate::document::FilletTurn {}
 impl Walk for crate::document::FilletOverflow {}
+impl Walk for crate::SavedRadii {}
+impl Walk for crate::document::ChamferCorner {}
 impl Walk for crate::document::ChamferMeasure {}
 impl Walk for crate::dogbone::DogboneStyle {}
 impl Walk for crate::dogbone::DogboneSide {}
@@ -166,6 +169,9 @@ impl Walk for crate::document::PickedPlacement {}
 impl Walk for crate::document::ExtendMode {}
 impl Walk for crate::document::NetCounts {}
 impl Walk for crate::document::NetContinuity {}
+// A given net is data, not expressions, references or picks; a frame change maps its points
+// (`FeatureKind::transform_geometry`).
+impl Walk for crate::document::SharedNet {}
 // Its displacement vectors are [f64; 3], not walked: `FeatureKind::transform_geometry` turns them.
 impl Walk for crate::document::EditField {}
 impl Walk for crate::document::EditFaceBase {}
@@ -600,9 +606,9 @@ impl PlaneRef {
                 b.walk_feature_refs(f, depth + 1);
                 c.walk_feature_refs(f, depth + 1);
             }
-            Self::Tangent { face, reference, .. } => {
+            Self::Tangent { face, reference, point, .. } => {
                 face.walk_feature_refs(f, depth + 1);
-                if let Some(r) = reference {
+                for r in [reference, point].into_iter().flatten() {
                     r.walk_feature_refs(f, depth + 1);
                 }
             }
@@ -645,9 +651,9 @@ impl PlaneRef {
                 b.walk_feature_refs_mut(f, depth + 1);
                 c.walk_feature_refs_mut(f, depth + 1);
             }
-            Self::Tangent { face, reference, .. } => {
+            Self::Tangent { face, reference, point, .. } => {
                 face.walk_feature_refs_mut(f, depth + 1);
-                if let Some(r) = reference {
+                for r in [reference, point].into_iter().flatten() {
                     r.walk_feature_refs_mut(f, depth + 1);
                 }
             }
@@ -727,7 +733,7 @@ impl PlaneRef {
             | Self::Perpendicular { plane: a, line: b }
             | Self::SquareToLine { line: a, point: b } => geo(a) || geo(b),
             Self::ThreePoints { a, b, c } => geo(a) || geo(b) || geo(c),
-            Self::Tangent { face: on, reference, .. } => geo(on) || reference.as_deref().is_some_and(geo),
+            Self::Tangent { face: on, reference, point, .. } => geo(on) || reference.as_deref().into_iter().chain(point.as_deref()).any(geo),
             Self::AlongPath { path, .. } => geo(path),
             Self::Face { name, anchor, .. } => name.iter().chain(anchor.as_ref().map(|a| &a.target.name)).any(|n| n.contains(face)),
             Self::Origin { .. }

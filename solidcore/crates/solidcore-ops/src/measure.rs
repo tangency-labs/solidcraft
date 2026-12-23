@@ -33,12 +33,16 @@ use solidcore::query::api_queries::{
 use solidcore::query::brep::{BrepClassifier, BrepQuery, LazyBrep, LiveBrepObjects, Ray};
 use solidcore::query::circle_edge;
 use solidcore::query::face::p1 as face_p1;
-use solidcore::query::face_normal_angle::{normal_angle_interval, normal_angle_interval_on_rounds};
+use solidcore::query::face_normal_angle::{
+    normal_angle_interval, normal_angle_interval_on_arcs, normal_angle_interval_on_rounds,
+};
 use solidcore::topology::brep::mirror::transform_matrix;
 use solidcore::topology::brep::p3::{
     brep_copy_mapped, merge_brep, notify_serial, topology_ref, with_kernel_callbacks,
 };
-use solidcore::topology::brep::{outward_solid_failure, solid_allowing_kinks_failure};
+use solidcore::topology::brep::{
+    outward_solid_failure, solid_allowing_kinks_failure, validity_allowing_kinks, KinkedValidity,
+};
 use solidcore::topology::edgeuse::p1 as eu1;
 use solidcore::topology::face::p2::{self as face_p2, face_side_regions};
 use solidcore::topology::face::p4 as face_p4;
@@ -576,10 +580,30 @@ pub struct EdgeCurve {
 impl Answer for EdgeCurve {}
 impl Answer for MembersClosest {}
 
-/// [`Body::closest_to_points`]' answer inside its kernel call: no refusal, whatever each point
-/// found.
+/// The answer of [`Body::closest_to_points`] and [`Body::closest_on_faces`] inside their kernel
+/// call: no refusal, whatever each point found.
 struct Measured(Vec<Option<MembersClosest>>);
 impl Answer for Measured {}
+
+/// What each point of a many-point solve found: `None` for one that could not be measured.
+fn each_measured(found: Vec<solidcore::Result<q::MembersClosest>>) -> solidcore::Result<Measured> {
+    let mut measured = Vec::new();
+    for c in found {
+        measured.push(match c {
+            Ok(c) => Some(MembersClosest {
+                distance: c.distance,
+                from: array(c.on_probe),
+                to: array(c.on_members),
+            }),
+            // (the kernel ends its call on a stop, so no point brings one here today.
+            // Kept on purpose: a point's error can be a stop by its type, and a stop is
+            // never mapped to a point that could not be measured)
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => None,
+        });
+    }
+    Ok(Measured(measured))
+}
 
 /// The closest points of selected exact geometry ([`Body::closest_to_curve`],
 /// [`Body::closest_to_point`], [`Body::closest_faces`]).
@@ -1410,6 +1434,19 @@ impl Body {
         })?
     }
 
+    /// The body check of the body with kinks allowed, for a sheet as for a solid: valid but for
+    /// the kink findings it lists, invalid with the findings that are not kinks, or its pointers
+    /// invalid (`solidcore::topology::brep::validity_allowing_kinks`, by the checks' typed
+    /// codes). The check runs on a copy, so the body is unchanged.
+    ///
+    /// # Errors
+    /// The kernel's error from the check.
+    pub fn validity_allowing_kinks(&self) -> Result<KinkedValidity> {
+        measure_body("validity_allowing_kinks", self, |k, b| {
+            Ok(Ok(validity_allowing_kinks(k, b)?))
+        })?
+    }
+
     /// How many solids the body has (`SmApiBrepMaterialCensus`, its voids dropped).
     ///
     /// # Errors
@@ -1751,23 +1788,36 @@ impl Body {
             .map(|p| point(*p))
             .collect::<Result<Vec<_>>>()?;
         with_body("closest_to_points", self, |k, b| {
-            let found = q::closest_to_points(k, b, BrepId::from_index(0), &faces, &points)?;
-            let mut measured = Vec::with_capacity(found.len());
-            for c in found {
-                measured.push(match c {
-                    Ok(c) => Some(MembersClosest {
-                        distance: c.distance,
-                        from: array(c.on_probe),
-                        to: array(c.on_members),
-                    }),
-                    // (the kernel ends its call on a stop, so no point brings one here today.
-                    // Kept on purpose: a point's error can be a stop by its type, and a stop is
-                    // never mapped to a point that could not be measured)
-                    Err(e) if e.is_cancelled() => return Err(e),
-                    Err(_) => None,
-                });
-            }
-            Ok(Measured(measured))
+            each_measured(q::closest_to_points(
+                k,
+                b,
+                BrepId::from_index(0),
+                &faces,
+                &points,
+            )?)
+        })
+        .map(|Measured(found)| found)
+    }
+
+    /// [`Body::closest_to_point`] of each pair of `pairs`, its point against its one face, in
+    /// order, in one kernel call: the search objects, which read the whole body, are made once
+    /// for all the pairs (`query::api_queries::closest_on_faces`). `None` for a pair whose solve
+    /// finds no closest points or fails on its own, and a stop is the call's error, as in
+    /// [`Body::closest_to_points`].
+    ///
+    /// # Errors
+    /// As [`Body::closest_to_points`].
+    pub fn closest_on_faces(
+        &self,
+        order: &Order,
+        pairs: &[(usize, [f64; 3])],
+    ) -> Result<Vec<Option<MembersClosest>>> {
+        let pairs = pairs
+            .iter()
+            .map(|&(f, p)| Ok((order::face(order, f)?, point(p)?)))
+            .collect::<Result<Vec<_>>>()?;
+        with_body("closest_on_faces", self, |k, b| {
+            each_measured(q::closest_on_faces(k, b, BrepId::from_index(0), &pairs)?)
         })
         .map(|Measured(found)| found)
     }
@@ -1930,8 +1980,11 @@ impl Body {
     /// edges and vertices (the kernel's ray fire, `topology::brep::p2::ray_fire`, at the body's
     /// own zone tolerance): the entity it meets, by record index, and the distance along the
     /// unit ray. `None` where the ray meets nothing. At a tie the lowest-dimensional entity is
-    /// the answer, so a ray through an edge names the edge, not one of its faces. The kernel's
-    /// solve may add UV trim curves to the body, as a point classification does.
+    /// the answer, so a ray through an edge names the edge, not one of its faces. A ray through
+    /// a vertex names the vertex also where the vertex's edges and faces put the ray's start in
+    /// different regions, which the point classification refuses: the start's region is not
+    /// read here. The kernel's solve may add UV trim curves to the body, as a point
+    /// classification does.
     ///
     /// [`Body::face_hit_by_ray`] answers the first face alone, with the point and its (u, v);
     /// this names the edge or vertex a ray passes through, as a pick needs. Both take the ray
@@ -2143,6 +2196,34 @@ impl Body {
                     Ok([array(x.min()), array(x.max())])
                 })
                 .collect::<solidcore::Result<Vec<_>>>()
+        })
+    }
+
+    /// The kernel's face tolerance, floored at the reach-box zone tolerance.
+    /// This is the margin used by [`Body::face_boxes`].
+    ///
+    /// # Errors
+    /// An invalid record face index or the kernel's error reading its tolerance.
+    pub fn face_reach_tolerance(&self, order: &Order, face: usize) -> Result<f64> {
+        let f = order::face(order, face)?;
+        read_body("face_reach_tolerance", self, |_k, b| {
+            q::face_reach_tolerance(b, f)
+        })
+    }
+
+    /// Certified cylinder band of the built face, including boundary deviations.
+    ///
+    /// # Errors
+    /// An invalid face index or a kernel query error.
+    pub fn face_cylinder_band(
+        &self,
+        order: &Order,
+        face: usize,
+        tol: f64,
+    ) -> Result<Option<cad_geom::cylinder::RadiusBand>> {
+        let f = order::face(order, face)?;
+        read_body("face_cylinder_band", self, |_k, b| {
+            q::face_cylinder_band(b, f, tol)
         })
     }
 
@@ -3228,6 +3309,30 @@ impl Body {
                 Err(e) => return Ok(Err(e)),
             };
             Ok(Ok(normal_angle_interval_on_rounds(k, b, f, fu, d)?))
+        })?
+    }
+
+    /// [`Body::face_normal_angle_interval`] narrowed by exact arc bounds on cylinders and ring
+    /// tori ([`solidcore::query::face_normal_angle::normal_angle_interval_on_arcs`]). Used by
+    /// extrude To Next so a torus fillet whose bounding ball reaches its minor circle's spine
+    /// is still proved against the extrude direction.
+    ///
+    /// # Errors
+    /// Those of [`Body::face_normal_angle_interval`].
+    pub(crate) fn face_normal_angle_interval_on_arcs(
+        &self,
+        order: &Order,
+        face: usize,
+        direction: [f64; 3],
+    ) -> Result<Option<[f64; 2]>> {
+        let f = order::face(order, face)?;
+        let d = point(direction)?;
+        read_body("face_normal_angle_interval_on_arcs", self, |k, b| {
+            let fu = match outer_faceuse(b, f)? {
+                Ok(fu) => fu,
+                Err(e) => return Ok(Err(e)),
+            };
+            Ok(Ok(normal_angle_interval_on_arcs(k, b, f, fu, d)?))
         })?
     }
 

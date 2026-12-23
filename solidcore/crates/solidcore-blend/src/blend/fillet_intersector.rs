@@ -214,16 +214,17 @@ type MidSections = std::collections::HashMap<[u64; 8], TsectPnt>;
 /// Stations are never edited once placed (the rounds and the span equalisation only insert),
 /// so the key names the span, and the section the solver found from them.
 fn mid_key(a: &TsectPnt, b: &TsectPnt) -> [u64; 8] {
+    let bits = |x: f64| if x == 0.0 { 0 } else { x.to_bits() };
     let (pa, pb) = (a.crv_pos(), b.crv_pos());
     [
-        a.curve_parameter.to_bits(),
-        pa.x.to_bits(),
-        pa.y.to_bits(),
-        pa.z.to_bits(),
-        b.curve_parameter.to_bits(),
-        pb.x.to_bits(),
-        pb.y.to_bits(),
-        pb.z.to_bits(),
+        bits(a.curve_parameter),
+        bits(pa.x),
+        bits(pa.y),
+        bits(pa.z),
+        bits(b.curve_parameter),
+        bits(pb.x),
+        bits(pb.y),
+        bits(pb.z),
     ]
 }
 
