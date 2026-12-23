@@ -6708,18 +6708,19 @@ fn pattern_rect(s: &mut Session, p: &Value) -> Result<Value> {
     pattern::run(s, p, false)
 }
 
-/// A picked pattern copy, as it stands before a move.
+/// A curve or point of a pattern copy the caller picked, as it stands before a move.
 struct PickedCopy {
-    /// The first of its curves or points the caller picked.
+    /// The id the caller picked.
     picked: String,
     /// The pattern's originals.
     originals: String,
     /// One of the relations that place the copy.
     relation: String,
-    /// Every point of the copy, and whether the caller named it or a curve through it.
-    points: Vec<(usize, Vec2, bool)>,
-    /// Its circles and ellipses, and whether the caller named them.
-    radii: Vec<(usize, f64, bool)>,
+    points: Vec<(usize, Vec2)>,
+    /// A circle's or ellipse's own radius.
+    radius: Option<(usize, f64)>,
+    /// Whether the caller also picked a point this one copies.
+    with_original: bool,
 }
 
 /// The radius a circle or ellipse holds outside its points.
@@ -6730,7 +6731,8 @@ fn own_radius(sk: &Sketch, c: usize) -> Option<f64> {
     }
 }
 
-/// The pattern copies among the picked curves and points.
+/// The curves and points of pattern copies among the picked ones, each judged by itself: the copy
+/// of one original can move while the copy of another stays.
 fn picked_copies(sk: &Sketch, (cs, ps): (&[usize], &[usize])) -> Vec<PickedCopy> {
     if sk.patterns.is_empty() {
         return Vec::new();
@@ -6746,24 +6748,32 @@ fn picked_copies(sk: &Sketch, (cs, ps): (&[usize], &[usize])) -> Vec<PickedCopy>
     let mut out = Vec::new();
     for pattern in &sk.patterns {
         for copy in &pattern.instances {
-            let Some(first) = copy.curves.iter().chain(copy.points.iter().map(|(_, q)| q)).find(|id| picked.contains(id.as_str())) else { continue };
-            out.push(PickedCopy {
-                picked: first.clone(),
-                originals: pattern.entities.join("`, `"),
-                relation: copy.constraints.first().cloned().unwrap_or_default(),
-                points: copy
-                    .points
-                    .iter()
-                    .filter_map(|(_, q)| points.get(q.as_str()))
-                    .filter_map(|&q| Some((q, sk.point(q)?, named.contains(&q))))
-                    .collect(),
-                radii: copy
-                    .curves
-                    .iter()
-                    .filter_map(|id| curves.get(id.as_str()).map(|&c| (c, picked.contains(id.as_str()))))
-                    .filter_map(|(c, named)| Some((c, own_radius(sk, c)?, named)))
-                    .collect(),
-            });
+            // Each point of the copy, with whether the point it copies was picked too.
+            let copied: std::collections::HashMap<usize, bool> = copy
+                .points
+                .iter()
+                .filter_map(|(p, q)| Some((*points.get(q.as_str())?, points.get(p.as_str()).is_some_and(|p| named.contains(p)))))
+                .collect();
+            let mut add = |id: &str, qs: Vec<usize>, radius: Option<(usize, f64)>| {
+                out.push(PickedCopy {
+                    picked: id.to_owned(),
+                    originals: pattern.entities.join("`, `"),
+                    relation: copy.constraints.first().cloned().unwrap_or_default(),
+                    with_original: qs.iter().any(|q| copied.get(q) == Some(&true)),
+                    points: qs.into_iter().filter_map(|q| Some((q, sk.point(q)?))).collect(),
+                    radius,
+                });
+            };
+            for id in copy.curves.iter().filter(|id| picked.contains(id.as_str())) {
+                let Some(&c) = curves.get(id.as_str()) else { continue };
+                let Some(curve) = sk.curves.get(c) else { continue };
+                add(id, curve.kind.point_ids(), own_radius(sk, c).map(|r| (c, r)));
+            }
+            for (_, id) in copy.points.iter().filter(|(_, id)| picked.contains(id.as_str())) {
+                if let Some(&q) = points.get(id.as_str()) {
+                    add(id, vec![q], None);
+                }
+            }
         }
     }
     out
@@ -6818,11 +6828,11 @@ fn transform_in_place(
     }
     sk.follow_pattern_seeds();
     for copy in &copies {
-        let asked = copy.points.iter().any(|&(_, at, named)| named && (f(at) - at).len() > TOL)
-            || (k != 1.0 && copy.radii.iter().any(|&(_, _, named)| named));
-        let changed = copy.points.iter().any(|&(q, at, _)| sk.point(q).is_some_and(|now| now.dist(at) > TOL))
-            || copy.radii.iter().any(|&(c, r, _)| own_radius(sk, c).is_some_and(|now| (now - r).abs() > TOL));
-        if asked && !changed {
+        let asked = copy.points.iter().any(|&(_, at)| (f(at) - at).len() > TOL) || copy.radius.is_some_and(|(_, r)| (r * k - r).abs() > TOL);
+        let changed = copy.points.iter().any(|&(q, at)| sk.point(q).is_some_and(|now| now.dist(at) > TOL))
+            || copy.radius.is_some_and(|(c, r)| own_radius(sk, c).is_some_and(|now| (now - r).abs() > TOL));
+        // Picked with its original, a point the move leaves alone (a pivot) is not held back.
+        if asked && !changed && !copy.with_original {
             return Err(bad(
                 cmd,
                 format!(

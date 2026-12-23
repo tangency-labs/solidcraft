@@ -2868,6 +2868,39 @@ fn a_pattern_copy_picked_without_its_original_is_not_reported_as_moved() {
     assert!(sk.point(a).unwrap().dist(Vec2::new(50.0, 60.0)) < 1e-7, "{:?}", sk.point(a));
 }
 
+/// With more than one original, the move of one does not stand for the copy of another: each
+/// picked copy is judged by itself. A turn about an original's point leaves that point's copy
+/// where it was and is still accepted, and so is a scale too small to move anything.
+#[test]
+fn a_pattern_copy_is_judged_apart_from_the_other_copies_of_its_pattern() {
+    let mut s = new_sketch();
+    let a = ids(&run(&mut s, "sketch.line", json!({"points": [[10, 0], [20, 5]]}))["curves"])[0].clone();
+    let b = ids(&run(&mut s, "sketch.line", json!({"points": [[10, 20], [20, 25]]}))["curves"])[0].clone();
+    let copies = ids(&run(&mut s, "sketch.pattern.rectangular", json!({"entities": [a, b], "count": 2, "spacing": 40}))["curves"]);
+    let start = |sk: &Sketch, curve: &String| sk.curves[sk.curve_index(curve).unwrap()].kind.ends().unwrap().0;
+    let before = sketch(&s);
+    let error = s.execute("sketch.move", &json!({"entities": [a, copies[1]], "translate": [0, 30]})).unwrap_err().to_string();
+    assert!(error.contains(&format!("`{}` is a pattern copy", copies[1])), "{error}");
+    assert_eq!(sketch(&s), before);
+    // Nothing to move: not a refusal.
+    run(&mut s, "sketch.scale", json!({"entities": [copies[0]], "base": [0, 0], "factor": 1.000000000000001}));
+    // A turn about the original's start: the copy of that point stays, the rest follows.
+    let pivot = before.points[start(&before, &a)].id.clone();
+    let stays = before.points[start(&before, &copies[0])].id.clone();
+    run(&mut s, "sketch.transform", json!({"entities": [a, pivot, copies[0], stays], "angle": 90, "center": [10, 0]}));
+    let sk = sketch(&s);
+    assert!(sk.point(start(&sk, &copies[0])).unwrap().dist(Vec2::new(50.0, 0.0)) < 1e-7);
+    // The other copy with its own original.
+    run(&mut s, "sketch.move", json!({"entities": [b, copies[1]], "translate": [0, 30]}));
+    let sk = sketch(&s);
+    assert!(sk.point(start(&sk, &copies[1])).unwrap().dist(Vec2::new(50.0, 50.0)) < 1e-7);
+
+    let circle = ids(&run(&mut s, "sketch.circle.center", json!({"center": [100, 0], "radius": 3}))["curves"])[0].clone();
+    let round = ids(&run(&mut s, "sketch.pattern.circular", json!({"entities": [circle], "center": [120, 0], "count": 4}))["curves"])[0].clone();
+    // A change of radius below the tolerance asks for nothing.
+    run(&mut s, "sketch.scale", json!({"entities": [round], "base": [120, -20], "factor": 1.000000000001}));
+}
+
 /// #15697: the Transform tool turns a rounded square about its middle. Picked by its sides and
 /// corner arcs, with a corner drawn on the origin, it turns whole: every point of its curves and
 /// its centre point land where the rotation puts them, so the square does not come out as a
