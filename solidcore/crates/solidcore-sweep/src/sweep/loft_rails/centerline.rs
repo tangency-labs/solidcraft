@@ -246,7 +246,7 @@ fn stations_in_bends(
             break;
         }
         let mut middles = frames(k, centerline, &asked)?.into_iter();
-        let mut next = Vec::with_capacity(steps.len() + asked.len());
+        let mut next = Vec::new();
         for ((to, halved), middle) in steps.into_iter().zip(halve) {
             if let Some(u) = middle {
                 let frame = middles.next().ok_or_else(|| invalid("a station's frame"))?;
