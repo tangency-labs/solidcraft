@@ -103,7 +103,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // stops the wall.
             let shown = targets_as_shown(st, f, &["*".to_string()])?;
             let tools = rib_tools(vals, &shown, f, None)?;
-            apply_traced(doc, st, f, tools, Operation::Join, &[])
+            apply_traced(doc, st, f, tools, feature_op(f).0, &[])
         }
         FeatureKind::ReplaceFace { faces, target, body } => {
             let tp = doc.resolve_plane_in(vals, target, 0, f.component, Some(st))?;
@@ -291,6 +291,34 @@ pub fn align_motion(doc: &Document, vals: &BTreeMap<String, Value>, kind: &Featu
     Ok(m)
 }
 
+/// A separate rib or web makes one fitted tool. Each cut keeps its own face lineage,
+/// including the face of the supporting solid where a wall ends.
+fn fitted_rib_tool(st: &ModelState, walls: Vec<Traced>, curves: &[String]) -> Result<Traced> {
+    let supports: Vec<_> = st.bodies.iter().filter(|b| !b.body.is_mesh() && !b.body.is_surface()).collect();
+    kernel::trim_and_union(
+        walls,
+        &supports,
+        |wall, mb| Ok(kernel::boolean(&wall.body, &mb.body, BoolOp::Cut)?.map(|next| Traced::step(next, &[wall, &mb.traced()]))),
+        |index, mb| {
+            let curve = curves.get(index).map(|id| format!(" along `{id}`")).unwrap_or_default();
+            DocError::Invalid(format!("the wall{curve} lies entirely inside the part after trimming to {}", mb.name))
+        },
+        union_all,
+    )?
+    .ok_or_else(|| DocError::Invalid("the rib made no solid".into()))
+}
+
+/// Pattern markers, member keys and path bounds rebuild the seed in the model *after*
+/// the feature ran. Its own separate result cannot support or trim that seed. Actual
+/// copies still meet every solid at their new placement.
+pub(super) fn rib_source_tools(vals: &BTreeMap<String, Value>, st: &ModelState, src: &Feature) -> Result<Vec<Traced>> {
+    let mut shown = targets_as_shown(st, src, &["*".to_string()])?;
+    if matches!(src.kind, FeatureKind::Rib { new_body: true, .. }) && shown.bodies.iter().any(|b| b.feature == src.id) {
+        shown.to_mut().bodies.retain(|b| b.feature != src.id);
+    }
+    rib_tools(vals, &shown, src, None)
+}
+
 /// The walls of rib `f` (one per curve for a web), each run until it meets the bodies. `at`
 /// moves the rib's sketch first: a pattern's or mirror's copy of the rib is built again where
 /// the copy is, against the bodies there (#4593), as a hole is drilled again at each copy.
@@ -302,7 +330,7 @@ pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Fea
 /// reaches both sides of its curves in the sketch plane (a direction in the sketch): away from the
 /// nearer body. A copy keeps it ([`rib_walls`]), whichever body is nearer to the copy.
 pub(super) fn rib_narrows(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Vec<Vec2>> {
-    Ok(rib_walls(vals, st, f, None, &[])?.into_iter().filter_map(|(_, narrows)| narrows).collect())
+    Ok(walls_before_fitting(vals, st, f, None, &[])?.into_iter().filter_map(|(_, narrows)| narrows).collect())
 }
 
 /// Whether the bodies near rib `f` say which way its walls narrow ([`rib_narrows`]): not without a
@@ -312,7 +340,8 @@ pub(super) fn rib_narrows_from_bodies(f: &Feature) -> bool {
 }
 
 /// [`rib_tools`], each wall with the direction in the sketch it narrows in by default when it runs
-/// in the sketch plane. `narrows` is that of the rib's own walls, for a copy to keep.
+/// in the sketch plane. `narrows` is that of the rib's own walls, for a copy to keep. A separate rib
+/// or web is one fitted tool, with no direction of its own ([`rib_narrows`] reads its walls').
 pub(super) fn rib_walls(
     vals: &BTreeMap<String, Value>,
     st: &ModelState,
@@ -320,7 +349,25 @@ pub(super) fn rib_walls(
     at: Option<&crate::Mat>,
     narrows: &[Vec2],
 ) -> Result<Vec<(Traced, Option<Vec2>)>> {
-    let FeatureKind::Rib { sketch, curves, thickness, depth, draft, pull, flip, web, normal, extend, whole_curves, symmetric } = &f.kind else {
+    let walls = walls_before_fitting(vals, st, f, at, narrows)?;
+    let FeatureKind::Rib { new_body: true, curves, .. } = &f.kind else { return Ok(walls) };
+    // Join deliberately runs a wall a little way into its supports. A removable
+    // divider must end on those faces without losing any of its walls.
+    let walls: Vec<Traced> = walls.into_iter().map(|(wall, _)| wall).collect();
+    check_tool_budget(&walls)?;
+    Ok(vec![(fitted_rib_tool(st, walls, curves)?, None)])
+}
+
+/// The walls of [`rib_walls`] as they run into the bodies, a separate rib's not yet fitted.
+fn walls_before_fitting(
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    f: &Feature,
+    at: Option<&crate::Mat>,
+    narrows: &[Vec2],
+) -> Result<Vec<(Traced, Option<Vec2>)>> {
+    let FeatureKind::Rib { new_body: _, sketch, curves, thickness, depth, draft, pull, flip, web, normal, extend, whole_curves, symmetric } = &f.kind
+    else {
         return Err(DocError::Invalid(format!("{} is not a rib", f.name)));
     };
     let mut ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?.clone();
@@ -1180,17 +1227,7 @@ fn trim_rib_to_next_face(st: &ModelState, band: Traced, probes: &[Vec3]) -> Trac
     if probes.is_empty() || st.bodies.is_empty() {
         return band;
     }
-    let mut rem = band.clone();
-    for mb in &st.bodies {
-        if mb.body.is_mesh() || mb.body.is_surface() {
-            continue;
-        }
-        let Ok(Some(next)) = kernel::boolean(&rem.body, &mb.body, BoolOp::Cut) else {
-            return band;
-        };
-        let target = mb.traced();
-        rem = Traced::step(next, &[&rem, &target]);
-    }
+    let Ok(rem) = fitted_rib_tool(st, vec![band.clone()], &[]) else { return band };
     let Ok(lumps) = rem.body.lumps() else {
         return band;
     };
@@ -1583,6 +1620,26 @@ pub fn edge_flange_cut_salt() -> u64 {
 /// rebuild); one on a model without keeps the key it had.
 pub(super) fn edge_flange_on_cut_sheet(f: &Feature, st: &ModelState) -> bool {
     matches!(&f.kind, FeatureKind::SheetFlange { edges, .. } if !edges.is_empty()) && st.surface_sheets.iter().any(|s| !s.sheet.cuts.is_empty())
+}
+
+/// The salt a `SheetUnfold` (unfold or refold) on a sheet with flat cuts adds to its fingerprint
+/// (see `sheet_unfold_on_cut_sheet`; a saved model's old fingerprint is the new one XOR this, and
+/// a test of a saved design reads it).
+#[doc(hidden)]
+pub fn refold_cut_salt() -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash("refold-cut-near-bend-tangent-35449", &mut h);
+    std::hash::Hasher::finish(&h)
+}
+
+/// Whether `f` is a `SheetUnfold` (unfold or refold) and a sheet of the model as it stands before
+/// it, `st`, holds a flat cut ([`crate::develop::Cut`]). A refold on a cut sheet can now keep a
+/// bend zone whose edge a cut corner nudged within planar-boolean vertex tolerance of its tangent
+/// line (#35449), so its fingerprint is salted ([`refold_cut_salt`]) and a saved design rebuilds
+/// once to recover the bend. Every `SheetUnfold` on a model whose sheet holds cuts is salted
+/// (over-salting only costs one rebuild); one on a model without cuts keeps the key it had.
+pub(super) fn sheet_unfold_on_cut_sheet(f: &Feature, st: &ModelState) -> bool {
+    matches!(&f.kind, FeatureKind::SheetUnfold { .. }) && st.surface_sheets.iter().any(|s| !s.sheet.cuts.is_empty())
 }
 
 /// The sheet made from surfaces an edge flange `f` takes its first edge, at `pick`, on: the one
@@ -3455,6 +3512,7 @@ pub(super) fn surface_prism_cut(
                 }
             }
         }
+        crate::sheet_surface_cuts::keep_overhangs(sk, &mut out).map_err(|e| DocError::Invalid(e.to_string()))?;
         plans.push((i, out));
     }
     let letters = cut_letters(st, f);
