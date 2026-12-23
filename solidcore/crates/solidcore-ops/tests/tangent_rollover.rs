@@ -8856,3 +8856,129 @@ mod strip_step {
         }
     }
 }
+
+/// Sphere R=32 cut at `y <= 18, x >= 0` joined to a tangent cylinder R=32 along `-Z` (or `+Z`
+/// when `tail_sign > 0`), with an R4 convex rim round along both rim edges (producing a smooth
+/// cylinder-fillet | sphere-torus seam at `z = 0`) and a concentric R30 spherical boss (`x >= 0`).
+/// Along the concave boss-to-plane semicircle (`y = 18`), the rail starts inside the `y = 18`
+/// plane on the tail side, crosses the smooth cylinder-fillet edge, then hops across the smooth
+/// seam onto the sphere torus before terminating on the `x = 0` end plane.
+fn chained_sphere_torus_boss(tail_sign: f64) -> Body {
+    use solidcore_ops::make_sphere;
+
+    let s32 = make_sphere([0.0, 0.0, 0.0], 32.0).unwrap();
+    let half = make_box([0.0, -40.0, -50.0], [40.0, 58.0, 100.0]).unwrap();
+    let sphere_half = boolean(s32, half, BooleanOp::Intersect).unwrap().unwrap();
+    let cyl_z0 = if tail_sign < 0.0 { -40.0 } else { 0.0 };
+    let cyl = make_cylinder([0.0, 0.0, cyl_z0], 32.0, 40.0).unwrap();
+    let half2 = make_box([0.0, -40.0, -50.0], [40.0, 58.0, 100.0]).unwrap();
+    let cyl_half = boolean(cyl, half2, BooleanOp::Intersect).unwrap().unwrap();
+    let base = boolean(sphere_half, cyl_half, BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+
+    let rim_sphere = edge_at(
+        &base,
+        [
+            (32.0_f64 * 32.0 - 18.0 * 18.0 - 400.0).sqrt(),
+            18.0,
+            -20.0 * tail_sign,
+        ],
+    );
+    let rim_cyl = edge_at(
+        &base,
+        [
+            (32.0_f64 * 32.0 - 18.0 * 18.0).sqrt(),
+            18.0,
+            20.0 * tail_sign,
+        ],
+    );
+    blend(
+        &base,
+        Blend::Round,
+        &[rim_sphere, rim_cyl],
+        &[4.0, 4.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+
+    let s30 = make_sphere([0.0, 0.0, 0.0], 30.0).unwrap();
+    let xpos = make_box([0.0, -40.0, -40.0], [40.0, 80.0, 80.0]).unwrap();
+    let boss = boolean(s30, xpos, BooleanOp::Intersect).unwrap().unwrap();
+    boolean(base, boss, BooleanOp::Union).unwrap().unwrap()
+}
+
+/// Multi-face chained partway tangent rollover: a concave round starts inside a planar face,
+/// crosses a smooth edge onto an intermediate cylindrical round, hops across a second smooth
+/// edge onto a toroidal round, and terminates cleanly on the end plane. Tested in both mirror
+/// orientations so both `first` (rollover at rail start) and `last` (rollover at rail end)
+/// directions are exercised and verified against each other.
+#[test]
+fn partway_chained_tangent_rollover_builds_both_orientations() {
+    fixes();
+    let neg_base = chained_sphere_torus_boss(-1.0);
+    let pos_base = chained_sphere_torus_boss(1.0);
+    let e_neg = edge_at(&neg_base, [24.0, 18.0, 0.0]);
+    let e_pos = edge_at(&pos_base, [24.0, 18.0, 0.0]);
+
+    let mut prev_vol = neg_base.volume(1e-6).unwrap();
+    for &r in &[0.5_f64, 1.0, 2.0, 4.0] {
+        let b_neg = neg_base.copy().unwrap();
+        let res_neg = blend(&b_neg, Blend::Round, &[e_neg], &[r], &[], Corners::Filled).unwrap();
+        let report_neg = b_neg.check(CheckLevel::All).unwrap();
+        assert!(report_neg.is_valid(), "neg r={r}: {report_neg}");
+
+        let b_pos = pos_base.copy().unwrap();
+        let res_pos = blend(&b_pos, Blend::Round, &[e_pos], &[r], &[], Corners::Filled).unwrap();
+        let report_pos = b_pos.check(CheckLevel::All).unwrap();
+        assert!(report_pos.is_valid(), "pos r={r}: {report_pos}");
+
+        let v_neg = b_neg.volume(1e-6).unwrap();
+        let v_pos = b_pos.volume(1e-6).unwrap();
+        assert!(
+            v_neg > prev_vol,
+            "r={r}: concave round must add volume ({v_neg} <= {prev_vol})"
+        );
+        assert!(
+            (v_neg - v_pos).abs() < 1e-3,
+            "r={r}: mirrored orientations must agree in volume ({v_neg} vs {v_pos})"
+        );
+        assert_eq!(
+            res_neg.made.len(),
+            res_pos.made.len(),
+            "r={r}: mirrored orientations must produce the same blend face count"
+        );
+        if r >= 1.0 {
+            assert!(
+                res_neg.made.len() >= 3,
+                "r={r}: chained 2-hop rollover must produce at least 3 faces (plane, cyl fillet, sphere torus), got {}",
+                res_neg.made.len()
+            );
+        }
+        prev_vol = v_neg;
+    }
+}
+
+/// Negative control for chained partway tangent rollover: when the requested radius rolls past
+/// the torus onto the concentric outer sphere where no rolling ball fits, the blend is still
+/// cleanly refused as `TooLarge` rather than failing with a defect or building invalid geometry.
+#[test]
+fn partway_chained_tangent_rollover_refuses_too_large() {
+    fixes();
+    for tail_sign in [-1.0_f64, 1.0] {
+        let b = chained_sphere_torus_boss(tail_sign);
+        let e = edge_at(&b, [24.0, 18.0, 0.0]);
+        let err = blend(&b, Blend::Round, &[e], &[50.0], &[], Corners::Filled).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::TooLarge {
+                    kind: FitKind::Radius,
+                    ..
+                }
+            ),
+            "tail_sign={tail_sign}: expected TooLarge(Radius), got {err:?}"
+        );
+    }
+}
