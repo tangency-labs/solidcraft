@@ -971,8 +971,11 @@ fn a_motion_link_offset_keeps_its_expression_through_the_replay() {
             run(&mut s, "parameters.add", json!({"name": "Phase", "expression": value}));
             run(&mut s, "parameters.add", json!({"name": "Rest", "expression": zero}));
             run(&mut s, "component.create", json!({"name": "Base", "grounded": true, "activate": false}));
+            // The parts before the joints, as the script makes them, so the ids come out the same.
             for part in ["Driver", "Follower"] {
                 run(&mut s, "component.create", json!({"name": part, "activate": false}));
+            }
+            for part in ["Driver", "Follower"] {
                 let frame = json!({"origin": [0, 0, 0], "z": [0, 0, 1], "x": [1, 0, 0]});
                 run(
                     &mut s,
