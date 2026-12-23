@@ -6,7 +6,9 @@
 
 use solidcraft_kernel_api::body_values::Penetration;
 use solidcraft_kernel_api::history::History;
-use solidcraft_kernel_api::op_values::{Boundary, Frame, LoftEndFrame, LoftPoint, LoftShape, LoftShown, RadiusSpline, SpaceLoftSection, Taper};
+use solidcraft_kernel_api::op_values::{
+    Boundary, Frame, LoftEndFrame, LoftPoint, LoftShape, LoftShown, OpenSlot, RadiusSpline, SpaceLoftSection, Taper,
+};
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{BoolOp, ChamferSide, Continuity, DomeShape, DraftCorner, FilletTurn, Mesh, RailFit, TrimKeep};
 
@@ -2519,6 +2521,29 @@ pub fn sewn_along_whole_edges(_sewn: &Body) -> Result<bool> {
 /// Always, in the stub build.
 pub fn faces_crossed_from(_solid: &Body, _sheet: &Body, _at: Vec3, _kept: Vec3, _extend: bool) -> Result<Option<Body>> {
     refused("the faces a seam crosses")
+}
+
+/// The first edge of `sewn` where one of the bodies sewn meets another along an edge that already
+/// joins two faces.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn sewn_beside_shared_edge(_sewn: &Body, _tol: f64) -> Result<Option<usize>> {
+    refused("an edge beside a shared one")
+}
+
+/// The narrow gaps `sewn` leaves open between the bodies sewn into it.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn sewn_open_slots(_sewn: &Body, _tol: f64) -> Result<Vec<OpenSlot>> {
+    refused("the gaps a stitch leaves open")
+}
+
+/// The distance a stitch asked for `tol` pairs edges at: `tol` itself, as the stub build sews none.
+#[must_use]
+pub fn stitch_distance(_bodies: &[&Body], tol: f64) -> f64 {
+    tol
 }
 
 /// The seams two surface bodies were sewn along in `sewn`, each as its edges.

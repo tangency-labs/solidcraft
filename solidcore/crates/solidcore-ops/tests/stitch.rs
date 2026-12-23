@@ -2,7 +2,8 @@
 #![allow(clippy::unwrap_used)]
 
 use solidcore_ops::boolean::union_all;
-use solidcore_ops::stitch::{gather, open_edges, sew, stitch};
+use solidcore_ops::cancel::{self, CancelToken};
+use solidcore_ops::stitch::{edges_on_shared_edges, gather, open_edges, open_slots, sew, stitch};
 use solidcore_ops::sweep::{extrude, planar_faces, Curve, DraftCorner};
 use solidcore_ops::{make_box, session, Body, Error};
 
@@ -101,6 +102,79 @@ fn a_boxs_six_faces_as_six_sheets_sew_closed() {
     assert!(sewn.open_edges.is_empty());
     assert_eq!(sewn.body.counts().unwrap(), [6, 12, 8]);
     assert!((sewn.body.volume(1e-6).unwrap() - 1.0).abs() < 1e-9);
+}
+
+/// Four unit squares on the z axis (out along x, y, -x and -y). Two sew into one edge there and
+/// nothing lies along it; the third's edge stays open along it; the fourth pairs with the third
+/// into a second edge along the first, and of those two one is listed, the later. An edge listed
+/// lies on the axis, as does the one it is listed with, which two faces use.
+#[test]
+fn an_edge_along_a_shared_one_is_listed_once() {
+    all_fixes();
+    let out = |x: f64, y: f64| sheet(&[[0.0; 3], [x, y, 0.0], [x, y, 1.0], [0.0, 0.0, 1.0]]);
+    let squares = [out(1.0, 0.0), out(0.0, 1.0), out(-1.0, 0.0), out(0.0, -1.0)];
+    for (n, uses) in [(2, None), (3, Some(1)), (4, Some(2))] {
+        let refs: Vec<&Body> = squares.iter().take(n).collect();
+        let sewn = sew(&refs, 1e-6).unwrap().body;
+        let (rec, order) = sewn.to_record().unwrap();
+        let on = edges_on_shared_edges(&sewn, &order, 1e-6).unwrap();
+        assert_eq!(on.len(), usize::from(uses.is_some()), "{n} squares: {on:?}");
+        for e in on {
+            let (edge, shared) = (&rec.edges[e.edge], &rec.edges[e.shared]);
+            assert_eq!(
+                (Some(edge.uses.len()), shared.uses.len()),
+                (uses, 2),
+                "{n} squares"
+            );
+            assert!(e.edge != e.shared && (edge.uses.len() == 1 || e.shared < e.edge));
+            for &v in edge.vertices.iter().chain(&shared.vertices) {
+                let [x, y, _] = rec.vertices[v as usize].point;
+                assert!(x.abs().max(y.abs()) < 1e-9, "{n} squares: ({x}, {y})");
+            }
+        }
+        for reach in [-1.0, f64::NAN, f64::INFINITY] {
+            let refused = edges_on_shared_edges(&sewn, &order, reach).unwrap_err();
+            assert_eq!(refused, Error::Argument, "{reach}");
+        }
+    }
+}
+
+/// A floor 40 x 40 and two walls on its sides at x 0 and y 0, each stopping 3 short of the corner:
+/// one slot, 3 wide, with both walls short of it. Stopped at any poll the search answers
+/// `Cancelled`, or the same slot where the poll stops nothing, and never that there is none.
+#[test]
+fn a_stopped_search_for_open_slots_is_a_stop() {
+    all_fixes();
+    let sheets = [
+        square(0.0, 40.0),
+        sheet(&[[3., 0., 0.], [40., 0., 0.], [40., 0., 20.], [3., 0., 20.]]),
+        sheet(&[[0., 3., 0.], [0., 40., 0.], [0., 40., 20.], [0., 3., 20.]]),
+    ];
+    let refs: Vec<&Body> = sheets.iter().collect();
+    let sewn = sew(&refs, 1e-6).unwrap().body;
+    let (_, order) = sewn.to_record().unwrap();
+    // Each sheet is one face, so any numbering tells them apart.
+    let of = [Some(0), Some(1), Some(2)];
+    let search = || open_slots(&sewn, &order, &of, 1e-6);
+    let counted = CancelToken::after_polls(u64::MAX);
+    let want = cancel::within(&counted, search).unwrap();
+    assert_eq!(want.len(), 1, "{want:?}");
+    assert!((want[0].gap - 3.0).abs() < 1e-6, "{want:?}");
+    assert!(want[0].other_short.is_some(), "{want:?}");
+    let polls = counted.polls().unwrap();
+    let mut cancelled = 0;
+    for n in 1..=polls {
+        match cancel::within(&CancelToken::after_polls(n), search) {
+            Err(Error::Cancelled) => cancelled += 1,
+            Ok(found) => assert_eq!(found, want, "poll {n}"),
+            Err(other) => panic!("poll {n} of {polls}: {other:?}"),
+        }
+    }
+    assert!(cancelled >= 3, "{cancelled} of {polls} cancelled");
+    for reach in [-1.0, f64::NAN, f64::INFINITY] {
+        let refused = open_slots(&sewn, &order, &of, reach).unwrap_err();
+        assert_eq!(refused, Error::Argument, "{reach}");
+    }
 }
 
 /// Entity tolerances describe uncertainty, not permission to close a wider gap.

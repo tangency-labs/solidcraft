@@ -7731,6 +7731,26 @@ fn a_remove_of_a_named_stitch_result_removes_each_sewn_copy() {
     }
 }
 
+/// #24356: a circular pattern of a Stitch of two sheets that meet at the z axis (20 high, out
+/// along (0.6, 0.8) and +x) sews three copies of the second in, along +y, -x and -y: five sheets on
+/// the axis. The pattern says what a Stitch of the five does: 5 x 3 + 1 = 16 free edges, and two
+/// edges, middle (0, 0, 10), along the one the first two share: the second pair's and the fifth's.
+#[test]
+fn a_patterned_stitch_says_where_faces_are_left_at_a_shared_edge() {
+    let mut s = Session::default();
+    for (name, x, y) in [("A", 0.6, 0.8), ("B", 1.0, 0.0)] {
+        run(&mut s, "sketch.create", json!({"name": format!("S{name}"), "plane": {"origin": [0, 0, 0], "x_dir": [x, y, 0], "y_dir": [0, 0, 1]}}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": format!("S{name}"), "body_name": name}));
+    }
+    run(&mut s, "surface.stitch", json!({"bodies": ["A", "B"], "name": "Stitch1"}));
+    let r = run(&mut s, "solid.pattern.circular", json!({"features": ["Stitch1"], "axis": "Z", "count": 4}));
+    let expected = "Stitch result `A` remains open (boundary edges: 16). 2 edges each lie along an edge that two other faces already share, the first \
+                    near (0.000, 0.000, 10.000): an edge joins only two faces, so the faces there are not all joined.";
+    assert_eq!(r["warning"], expected, "{r}");
+}
+
 /// `mirror-named-stitch-0.64.0.sc` was saved by SolidCraft 0.64.0, built from its tag, from
 /// [`block_with_a_cap`] with a cap 4 deep and the Stitch's result named `Joined`, and a mirror of
 /// `BlockBox`, `DeleteFace1` and `Stitch1` across x = 50. The copy sewed the mirrored cap into

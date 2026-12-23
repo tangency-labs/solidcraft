@@ -194,6 +194,8 @@ pub use sheet_surface_features::{CornerJoinKind, CornerJoinParams, SheetEdgeName
 pub use sheet_surface_features::{HEM_STOPS_AT_BEND, OUTSIDE_BEND_OPEN};
 pub use sheet_surface_profile::PROFILE_OFF_PLANE;
 pub use surface_sheets::SurfaceSheets;
+pub mod slot_text;
+pub mod stitch_text;
 mod surface_sheets;
 mod symmetric_thicken_skin_names;
 pub mod text_params;

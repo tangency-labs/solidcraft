@@ -22,6 +22,21 @@ pub enum Growth {
     Lump,
 }
 
+/// A narrow gap a stitch left open between two of the bodies sewn, where a side of one stops
+/// short of the other along the line they were to meet on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OpenSlot {
+    /// The body whose side stops short, by its place among the bodies sewn, and a point of that
+    /// side at the gap.
+    pub short: (usize, Vec3),
+    /// The body it stops short of.
+    pub other: usize,
+    /// A point of that body's own side, where it stops short of the first as well.
+    pub other_short: Option<Vec3>,
+    /// The widest the gap is found.
+    pub width: f64,
+}
+
 /// One piece of an isoparametric curve of a face, inside the face.
 #[derive(Clone, Debug, PartialEq)]
 pub struct IsoLine {
