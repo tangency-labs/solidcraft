@@ -3710,6 +3710,17 @@ impl OffsetExecutive {
         Ok(())
     }
 
+    /// A reading made only to find the corners to join: `None` where it has no answer there
+    /// (a face without a normal at its vertex, as at a pole), which leaves the vertex to the
+    /// rest of the operation. A cancelled or unavailable reading is still the operation's.
+    fn answered<T>(reading: Result<T>) -> Result<Option<T>> {
+        match reading {
+            Ok(value) => Ok(Some(value)),
+            Err(e) if e.is_unported_or_cancelled() => Err(e),
+            Err(_) => Ok(None),
+        }
+    }
+
     /// Whether the local operation moves face `f` into itself at its vertex `v` (the point of
     /// its new surface nearest the vertex lies behind it): `f`'s outward unit normal there and
     /// the length of the move where it does.
@@ -3735,19 +3746,26 @@ impl OffsetExecutive {
         };
         let p = crate::topology::vertex::point(original, v)?;
         let domain = surface.natural_uv_domain_if_built();
-        let dropped = match surface.drop_point::<NoObject>(
-            kernel,
-            p,
-            &domain,
-            &DropPointOptions::default(),
-        ) {
-            Ok(dropped) if dropped.success => dropped,
-            Err(e) if e.is_unported_or_cancelled() => return Err(e),
-            Ok(_) | Err(_) => return Ok(None),
+        let options = DropPointOptions::default();
+        let Some(dropped) =
+            Self::answered(surface.drop_point::<NoObject>(kernel, p, &domain, &options))?
+        else {
+            return Ok(None);
         };
-        let shift = surface.evaluate_point(kernel, dropped.result_uv)? - p;
-        let normal =
-            crate::query::api_queries::face_normal_at_vertex(kernel, original, v, f, outer)?.value;
+        if !dropped.success {
+            return Ok(None);
+        }
+        let Some(point) = Self::answered(surface.evaluate_point(kernel, dropped.result_uv))? else {
+            return Ok(None);
+        };
+        let shift = point - p;
+        let Some(normal) = Self::answered(crate::query::api_queries::face_normal_at_vertex(
+            kernel, original, v, f, outer,
+        ))?
+        else {
+            return Ok(None);
+        };
+        let normal = normal.value;
         let tolerance = original.vertex(v)?.tolerance;
         Ok((shift.dot(normal) < -tolerance).then(|| (normal, shift.length())))
     }
@@ -3839,8 +3857,10 @@ impl OffsetExecutive {
                     break;
                 };
                 if flat {
-                    normals.push(crate::query::api_queries::face_normal_at_vertex(
-                        kernel, original, v, f, outer,
+                    normals.extend(Self::answered(
+                        crate::query::api_queries::face_normal_at_vertex(
+                            kernel, original, v, f, outer,
+                        ),
                     )?);
                 }
             }
