@@ -12506,6 +12506,9 @@ fn projections_of_a_cut_curve_take_in_every_piece() {
         run(&mut s, "sketch.finish", json!({}));
         let b = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "B"}))["sketch"].as_u64().unwrap();
         run(&mut s, "sketch.project", json!({"refs": [{"sketch": "A", "curve": "a"}]}));
+        // Hidden, to tell that the links the cut adds are hidden with it.
+        let link = s.doc.sketch(b).unwrap().links[0].id.clone();
+        run(&mut s, "sketch.link_visibility", json!({"links": [link], "visible": false}));
         run(&mut s, "sketch.finish", json!({}));
         let c = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "C"}))["sketch"].as_u64().unwrap();
         let first = s.model.state().sketch(b).unwrap().sketch.curves[0].id.clone();
@@ -12514,8 +12517,17 @@ fn projections_of_a_cut_curve_take_in_every_piece() {
         let whole = drawn_length(&s, b);
         let profiles = s.model.state().sketch(b).unwrap().profiles.len();
         run(&mut s, "sketch.edit", json!({"sketch": "A"}));
+        let before = s.doc.to_json();
         run(&mut s, command, args);
+        let after = s.doc.to_json();
+        // The new links go with the cut, in the one undo step.
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.doc.to_json() == before, "{name}: one undo takes back the cut and its links");
+        run(&mut s, "edit.redo", json!({}));
+        assert!(s.doc.to_json() == after, "{name}: redo");
         run(&mut s, "sketch.finish", json!({}));
+        let links = &s.doc.sketch(b).unwrap().links;
+        assert!(links.len() > 1 && links.iter().all(|l| l.hidden), "{name}: {links:?}");
         // A trim takes out what lies between the two crossing lines; a break takes out nothing.
         let left = if command == "sketch.break" { whole } else { whole - 10.0 };
         for (which, id) in [("B", b), ("C", c)] {
@@ -12525,11 +12537,5 @@ fn projections_of_a_cut_curve_take_in_every_piece() {
         assert_eq!(s.model.state().sketch(b).unwrap().profiles.len(), profiles, "{name}: B's profiles");
         let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         assert!((drawn_length(&reopened, c) - left).abs() < 0.1, "{name}: reopened {}", drawn_length(&reopened, c));
-        // The new links go with the cut, in the one undo step.
-        run(&mut s, "edit.undo", json!({}));
-        run(&mut s, "edit.undo", json!({}));
-        run(&mut s, "edit.undo", json!({}));
-        assert!((drawn_length(&s, b) - whole).abs() < 0.1, "{name}: undone {}", drawn_length(&s, b));
-        assert_eq!(s.model.state().sketch(b).unwrap().sketch.links.len(), 1, "{name}: undone links");
     }
 }

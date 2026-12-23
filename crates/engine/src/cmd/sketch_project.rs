@@ -1295,11 +1295,19 @@ pub(super) fn follow_split_links(s: &mut Session, source: u64, cuts: &[(String, 
             for piece in pieces {
                 let src = LinkSource::SketchCurve { sketch: source, curve: (*piece).to_string() };
                 // A piece that gives this link's kind nothing here (one that misses the plane an
-                // Intersect reads) adds nothing.
-                let Ok(new) = add_link(&whole_model, &doc, id, &mut sk, link.kind, src, link.placement.clone()) else { continue };
-                // The new piece is read in the frames the cut curve's link was made in.
+                // Intersect reads) adds nothing. One that fails with a link half added (the sketch
+                // is at its size limit) refuses the cut.
+                let held_links = sk.links.len();
+                let new = match add_link(&whole_model, &doc, id, &mut sk, link.kind, src, link.placement.clone()) {
+                    Ok(new) => new,
+                    Err(e) if sk.links.len() > held_links => return Err(e),
+                    Err(_) => continue,
+                };
+                // The new piece is read in the frames the cut curve's link was made in, and is
+                // hidden as that link is.
                 if let Some(l) = sk.links.iter_mut().find(|l| l.id == new) {
                     l.sketch_placements.clone_from(&link.sketch_placements);
+                    l.hidden = link.hidden;
                 }
                 for i in sk.link_curves(&new) {
                     if let Some(c) = sk.curves.get_mut(i) {
