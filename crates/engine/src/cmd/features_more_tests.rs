@@ -7161,6 +7161,42 @@ fn a_two_sided_chamfer_refusal_names_the_size_that_is_wrong() {
     }
 }
 
+/// A fillet or chamfer size the kernel does not take because it is too big or too small (it takes
+/// 0.000001 mm up to 1000000 mm) is refused with that range. It was refused as "must be positive"
+/// (or "positive and finite"), which a size of 2000000 or 0.0000001 is. A size that is not
+/// positive says so, as before. The 10 mm cube is left as it was.
+#[test]
+fn a_blend_size_outside_the_kernels_range_says_the_range() {
+    let range = "must be between 0.000001 mm and 1000000 mm";
+    let cases = [
+        ("solid.fillet", json!({"radius": 2000000}), range),
+        ("solid.fillet", json!({"radius": 0.0000001}), range),
+        ("solid.fillet", json!({"radius": 0}), "must be positive and finite"),
+        ("solid.fillet", json!({"type": "chord", "radius": 2000000}), range),
+        ("solid.fillet", json!({"type": "two_distance", "distance": 2, "distance2": 2000000}), range),
+        ("solid.fillet", json!({"radius": 2, "edge_radii": [2000000], "tangent_chain": false}), range),
+        ("solid.chamfer", json!({"distance": 2000000}), range),
+        ("solid.chamfer", json!({"distance": 0.0000001}), range),
+        ("solid.chamfer", json!({"distance": 0}), "chamfer size must be positive"),
+        ("solid.chamfer", json!({"distance": 2, "distance2": 2000000}), range),
+        ("solid.chamfer", json!({"distance": 2000000, "angle": "45 deg"}), range),
+    ];
+    for (command, sizes, said) in cases {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
+        let mut params = json!({"edges": [[10, 5, 10]]});
+        for (k, v) in sizes.as_object().into_iter().flatten() {
+            params[k] = v.clone();
+        }
+        let err = s.execute(command, &params).unwrap_err().to_string();
+        assert!(err.contains(said), "{command} {sizes}: {err}");
+        if said == range {
+            assert!(!err.contains("positive"), "{command} {sizes}: {err}");
+        }
+        assert!((body_volume(&s, "Cube") - 1000.0).abs() < 1e-9, "{command} {sizes}: {}", body_volume(&s, "Cube"));
+    }
+}
+
 /// #12906: a pick as near to two edges that do not meet there was refused as a point "where 2
 /// edges meet". Here the two long top edges of a window through a wall 3 mm thick, picked from
 /// the middle of the wall 5 mm below them: 1.5 mm across and 5 mm up to each, √27.25 = 5.220 mm.
