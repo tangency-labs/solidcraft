@@ -35,6 +35,22 @@ pub fn validate_built(b: &Brep) -> Result<()> {
     geometry(b)
 }
 
+/// Whether every use's pcurve is given over all of its edge's interval, so that it can be read
+/// at each of the edge's parameters.
+#[must_use]
+pub fn pcurves_cover_edges(b: &Brep) -> bool {
+    use solidcore_record::brep::Loop;
+    let uses = b.faces.iter().flat_map(|f| &f.loops).flat_map(|l| match l {
+        Loop::Edges { edges } => edges.as_slice(),
+        Loop::Vertex { .. } => &[],
+    });
+    uses.into_iter().all(|u| {
+        let edge = b.edges.get(u.edge as usize).map(|e| e.interval);
+        edge.zip(u.pcurve.interval())
+            .is_some_and(|([a, z], [lo, hi])| lo <= a && a < z && z <= hi)
+    })
+}
+
 /// Every edge's and face's geometric records ([`curve`], [`surface`]). Call on a record its
 /// structural validation accepted.
 ///
