@@ -1708,7 +1708,8 @@ fn tapered_note(tapers: &[Option<kernel::Taper>]) -> Option<String> {
 /// again with the law joined round that edge's whole rim, from the vertex nearest `start`. If that
 /// is refused too, the first refusal comes back.
 ///
-/// Both joined rounds come only after a refusal, so what builds without them stays as it is.
+/// Both joined rounds come only after a refusal, and only in the last run of the feature
+/// ([`joined_left_to_certified_run`]), so what builds without them stays as it is.
 fn law_by_law(
     input: Traced,
     edges: &[Vec3],
@@ -1746,7 +1747,7 @@ fn law_by_law(
                 Err(_) => false,
             };
         }
-        if !rim {
+        if !rim || joined_left_to_certified_run() {
             return Err(kernel::failure::with_code(error, code).into());
         }
         whole.extend(chain);
@@ -1811,7 +1812,7 @@ fn law_pass(
                     );
                     made
                 }
-                Err(error) if no_answer(&error) => return Ok(Err(LawRefused { error, pick: p, chain })),
+                Err(error) if no_answer(&error) || joined_left_to_certified_run() => return Ok(Err(LawRefused { error, pick: p, chain })),
                 // neither builds: the chain with its rounds joined at the joints
                 Err(error) => match kernel::fillet_variable_spline_joined(&b.body, &kernel::tangent_chain(&b.body, &[p])?, start, law) {
                     Ok(made) => {
@@ -1835,6 +1836,18 @@ fn law_pass(
         Some(prev) => Ok(Ok((b.body, prev))),
         None => Err(DocError::Invalid("no edges to fillet".into())),
     }
+}
+
+/// Whether a joined round of [`law_by_law`] waits for the certified run: in a fast run, whose
+/// refusal is run again certified. The proofs may build the picked edge alone, and a joined round
+/// that builds here would end the feature before they are asked. The refusal is then not the
+/// feature's final one, whatever its kind ([`kernel::rigor::worded_by_rigor`]).
+fn joined_left_to_certified_run() -> bool {
+    if kernel::rigor::rigor() != kernel::rigor::Rigor::Fast {
+        return false;
+    }
+    kernel::rigor::worded_by_rigor();
+    true
 }
 
 /// Whether `e` is no refusal of the input: stopped work (cancelled or out of fuel) or a caught

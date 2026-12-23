@@ -14959,6 +14959,45 @@ fn a_small_variable_round_on_a_stadium_end_stays_on_that_edge() {
     }
 }
 
+/// A slot whose ends are drawn as two quarter arcs each, which the extrusion joins into one half
+/// round, one of them rounded with radius 0.0394, 0.03152, 0.0394. The fast run refuses that edge
+/// and the certified run after it builds it, so the round stays on the edge, with tangent
+/// propagation on too, and the warning says so.
+/// By hand, as for the stadium above, along the half turn: 11179.50447 mm3. The whole rim (both
+/// ends and both sides of 39.254) would leave 11179.4763.
+#[test]
+fn a_small_variable_round_on_a_slot_rim_stays_on_the_edge_the_certified_run_builds() {
+    let (x, r, h) = (19.62720617675499_f64, 8.100632999637124_f64, 13.27538560350418_f64);
+    let (a, b) = (0.0394_f64, 0.03152_f64);
+    let mean_square = (a * a + a * b + b * b) / 3.0;
+    let inset = 0.5 * (a + b) * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI);
+    let removed = mean_square * (1.0 - PI / 4.0) * PI * (r - inset);
+    let expected = (4.0 * x * r + PI * r * r) * h - removed;
+    assert!((expected - 11_179.50447).abs() < 1e-4, "{expected}");
+    for tangent_chain in [true, false] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[-x, -r], [x, -r]]}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [x, 0], "start": [x, -r], "end": [x + r, 0], "clockwise": false}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [x, 0], "start": [x + r, 0], "end": [x, r], "clockwise": false}));
+        run(&mut s, "sketch.line", json!({"points": [[x, r], [-x, r]]}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [-x, 0], "start": [-x, r], "end": [-x - r, 0], "clockwise": false}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [-x, 0], "start": [-x - r, 0], "end": [-x, -r], "clockwise": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": h, "operation": "new", "body_name": "P"}));
+        let out = run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges": [[-25.355218702701922, 5.7280125259469346, h]], "body": "P", "type": "variable", "radius": a, "radius2": a,
+                   "mid": [[0.5, b]], "start": [0, -r, h], "tangent_chain": tangent_chain}),
+        );
+        let made = volume(&mut s);
+        assert!((made - expected).abs() < 1e-3, "tangent_chain {tangent_chain}: {made}");
+        let warning = out["feature"].as_u64().and_then(|id| s.model.result(id)).and_then(|r| r.warning.clone()).unwrap_or_default();
+        assert_eq!(warning.contains("chain closes on itself"), tangent_chain, "{warning}");
+    }
+}
+
 #[test]
 fn variable_fillet_runs_its_radius_along_a_rounded_corner_chain() {
     // #6473: the same line, R10 quarter arc and line, rounded from R2 at the far end of the first
