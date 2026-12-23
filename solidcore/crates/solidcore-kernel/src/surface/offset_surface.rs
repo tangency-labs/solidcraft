@@ -3541,21 +3541,15 @@ struct Turned<'a> {
     gen_angle: f64,
 }
 
-/// A B-spline or surface of extrusion that is exactly part of a circular cylinder (a
-/// circular arc swept along the axis, as a linear sweep of a sketch arc makes it) as what it
-/// is: the cylinder it continues as, on its own net, so its parameters stay the same inside
-/// its domain. `None` for any other surface, and for a whole turn, which needs no turning on.
+/// A B-spline surface that is exactly part of a circular cylinder (a circular arc swept
+/// along the axis) as what it is: the cylinder it continues as, on its own net, so its
+/// parameters stay the same inside its domain. `None` for any other surface, and for a whole
+/// turn, which needs no turning on. A surface of extrusion keeps its own extension: the
+/// chamfers of one half of a cut cylinder's rim (tangency-labs/solidcore#880) are built on
+/// that one.
 fn cylinder_strip<'a>(k: &Kernel, surface: &'a Surface) -> Result<Option<Turned<'a>>> {
-    if !matches!(
-        surface.kind(),
-        SurfaceKind::BSpline(_) | SurfaceKind::SurfOfExtrusion(_)
-    ) {
+    let SurfaceKind::BSpline(net) = surface.kind() else {
         return Ok(None);
-    }
-    let net: &BSplineSurface = match ignored(surface.kind_with_nurb(k))? {
-        Some(SurfaceKind::BSpline(b)) => b,
-        Some(SurfaceKind::SurfOfExtrusion(e)) => e.base(),
-        _ => return Ok(None),
     };
     let Some(cone) = ignored(Cone::is_nurb_surface_cone(k, net, 1.0))?.flatten() else {
         return Ok(None);
@@ -4417,8 +4411,8 @@ fn extend_from_base(
     // So does (the fork's tangency-labs/smlib@43fd6b6) a surface of revolution whose
     // generator is a circle (a round's cross section revolved, as SMLib's concave round of an
     // arc is): its generator carried on as its own circle.
-    // Not upstream (#37305): an extruded circular arc, held as its B-spline, is a cylinder
-    // and continues as one too.
+    // Not upstream (#37305): a swept circular arc held as a B-spline is a cylinder and
+    // continues as one too.
     let as_itself = extends_as_itself(k, base) || cylinder_strip(k, base)?.is_some();
     // WR-650 (the fork's tangency-labs/smlib@b298cc2): round the axis such a surface is a
     // circle, and its extension reaches no further than closing the turn (half the gap past
@@ -6579,7 +6573,7 @@ mod tests {
         assert!(fixed < 1e-9, "fixed copies disagree by {fixed}");
     }
 
-    /// #37305: a linear sweep of a circular arc, held as its B-spline, is a cylinder of
+    /// #37305: a linear sweep of a circular arc, held as a B-spline, is a cylinder of
     /// radius 5 about Z, and its offset past the arc's ends stays on the circle. The sweep is
     /// linear in `u` and runs counter-clockwise in `v`, so `S_u x S_v = Z x t` points to the
     /// axis and an offset of -4 lies at radius 5 + 4 = 9, past the ends too (a G1 extension
