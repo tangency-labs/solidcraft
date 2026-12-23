@@ -2745,6 +2745,9 @@ fn sphere_part(
     let a = unit(axis)?;
     let m = unit(z_of(frame))?;
     // the two axes' nearest points: `point + s a` and `frame.origin + t m`
+    // with `point` first brought along the axis beside the circle, so that what is allowed for
+    // rounding goes by the circle's size and distance, not by where the axis' point was given
+    let point = add(point, mul(a, dot(sub(frame.origin, point), a)));
     let between = sub(frame.origin, point);
     let am = dot(a, m);
     let square = 1.0 - am * am;
@@ -3001,6 +3004,27 @@ mod tests {
             sphere_wall(&motion, &rim(1.0), &quarter(1.0), [0.0, 1.0]).unwrap(),
             None
         );
+        // wherever along it the turn's axis is given: a tenth beside is still beside, and one that
+        // meets it still sweeps the sphere
+        for z in [0.0, 1e3, -1e12] {
+            let far = Motion::Turn {
+                point: [0.0, 0.0, z],
+                axis: [0.0, 0.0, 1.0],
+                angle: 2.0,
+            };
+            assert_eq!(
+                sphere_wall(&far, &rim(0.1), &quarter(0.1), [0.0, 1.0]).unwrap(),
+                None,
+                "{z}"
+            );
+            let made = sphere_wall(&far, &rim(0.0), &quarter(0.0), [0.0, 1.0])
+                .unwrap()
+                .unwrap();
+            for uv in grid(made.domain) {
+                let (p, _) = at_wall(&made.surface, uv);
+                assert!((dot(p, p) - 109.0).abs() < 1e-9, "{z}: {p:?}");
+            }
+        }
         // a slide sweeps no sphere
         let slide = Motion::Slide {
             by: [0.0, 1.0, 0.0],
