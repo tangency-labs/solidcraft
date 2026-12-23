@@ -3058,6 +3058,8 @@ fn gpu_ready(a: &mut App, gpu: &GpuSetup, built: solidcraft_ui_egui::WgpuBuilt) 
     native_crash::reinstall();
     // Reflect a confirmed probe fallback or an unsupported saved count in Graphics.
     solidcraft_ui_egui::prefs::check_msaa(app, u32::from(gpu.samples));
+    // A new device after a lost one is set up with the choice saved by then (`recovery_msaa`).
+    app.msaa_at_setup = Some(app.preferences.msaa);
     let info = gpu.rs.adapter.get_info();
     // As the adapter step names it (`startup_step`), so a report reads the API, adapter and driver
     // of the run that failed (`crash::graphics`).

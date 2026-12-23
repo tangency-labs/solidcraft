@@ -1316,3 +1316,23 @@ fn a_turned_views_frames_and_datums_turn_with_it() {
         assert_eq!(places(&s), want, "{rotation}");
     }
 }
+
+#[test]
+fn a_plane_dimensions_text_reads_in_the_designs_unit_as_the_window_does() {
+    // The same hole in a millimetre and an inch design: its Ø12 mm is `Ø12` in the one and
+    // 12 / 25.4 = `Ø0.4724` in the other, and a tolerance typed as 0.05 in the inch design (1.27 mm)
+    // reads `±0.05`, not `±1.27` beside a diameter in inches.
+    let text = |units: &str| {
+        let mut s = model_fixture();
+        run(&mut s, "document.units", json!({"units": units}));
+        let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+        run(
+            &mut s,
+            "sketch.dimension",
+            json!({"sketch": plane, "entities": [{"edge": [46, 0, 15], "body": "Box"}], "type": "diameter", "text_at": [60, 30], "tolerance": {"plus": 0.05, "minus": 0.05}}),
+        );
+        run(&mut s, "annotation.list", json!({"kind": "dimension"}))["items"][0]["text"].as_str().map(str::to_string)
+    };
+    assert_eq!(text("mm").as_deref(), Some("Ø12 ±0.05"));
+    assert_eq!(text("in").as_deref(), Some("Ø0.4724 ±0.05"));
+}
