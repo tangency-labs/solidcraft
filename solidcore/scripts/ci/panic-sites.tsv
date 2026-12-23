@@ -603,6 +603,13 @@ crates/solidcore-kernel/src/geom/geom_utility/p2.rs	segment_segment_intersect	wi
 crates/solidcore-kernel/src/geom/geom_utility/p2.rs	sphere_circle_sphere_circle_intersect	int-rem	1	proven	ii % 2	constant non-zero divisor
 crates/solidcore-kernel/src/geom/geom_utility/p2.rs	triangle_point_distance	f64::clamp	1	proven	clamp(0.0, 1.0)	constant bounds, min <= max
 crates/solidcore-kernel/src/geom/geom_utility/p2.rs	triangle_point_distance	f64::clamp	2	proven	clamp(0.0, 1.0)	constant bounds, min <= max
+crates/solidcore-kernel/src/geom/global_solver.rs	SortedRun::drain_into	Vec::drain	1	proven	drain(..)	the full range is always in bounds
+crates/solidcore-kernel/src/geom/global_solver.rs	SortedRun::fill	chunks	1	proven	chunks(RUN_CHUNK / 2)	RUN_CHUNK is 128, so the size is 64
+crates/solidcore-kernel/src/geom/global_solver.rs	SortedRun::fill	int-div	1	proven	RUN_CHUNK / 2	constant non-zero divisor
+crates/solidcore-kernel/src/geom/global_solver.rs	SortedRun::insert	Vec::insert	1	proven	insert(at, *solution)	at is capped at chunk.items.len() just above
+crates/solidcore-kernel/src/geom/global_solver.rs	SortedRun::insert	Vec::insert	2	proven	insert(index + 1, high)	get_mut(index) just above found the chunk, so index + 1 <= chunks.len()
+crates/solidcore-kernel/src/geom/global_solver.rs	SortedRun::insert	Vec::split_off	1	proven	split_off(low.len() / 2)	half the length is never past the end
+crates/solidcore-kernel/src/geom/global_solver.rs	SortedRun::insert	int-div	1	proven	low.len() / 2	constant non-zero divisor
 crates/solidcore-kernel/src/geom/grid.rs	Grid::voxel_address	f64::clamp	1	proven	clamp(0.0, 1.0)	constant bounds, min <= max
 crates/solidcore-kernel/src/geom/grid.rs	Grid::voxel_address	f64::clamp	2	proven	clamp(0.0, 1.0)	constant bounds, min <= max
 crates/solidcore-kernel/src/geom/grid.rs	Grid::voxel_address	f64::clamp	3	proven	clamp(0.0, 1.0)	constant bounds, min <= max
@@ -621,7 +628,6 @@ crates/solidcore-kernel/src/geom/point_set.rs	PointSet3d::set_up_centroid	int-re
 crates/solidcore-kernel/src/geom/polar_box.rs	PolarBox::are_disjoint	f64::clamp	1	proven	clamp(-1.0, 1.0)	constant bounds, min <= max
 crates/solidcore-kernel/src/geom/pseudo_box.rs	PseudoBox::distance_to_point	with_capacity	1	proven	Vec::with_capacity(6)	constant capacity
 crates/solidcore-kernel/src/geom/section_reach.rs	close_short_segments	Vec::remove	1	proven	remove(i)	the loop runs only while i + 1 < out.len(), so i < out.len()
-crates/solidcore-kernel/src/geom/solution_array.rs	SolutionArray::insert_at	Vec::split_off	1	proven	split_off(index)	inside index < data.len() branch
 crates/solidcore-kernel/src/geom/solution_array.rs	SolutionArray::swap	swap	1	proven	swap(index1, index2)	returns Err if either index >= data.len()
 crates/solidcore-kernel/src/geom/spline_interpolation.rs	System::new	windows	2	proven	windows(degree)	The preceding entry guard requires 1<=degree<=MAX_SPLINE_DEGREE=16, so the window size is nonzero
 crates/solidcore-kernel/src/geom/spline_interpolation.rs	System::solve	swap	1	proven	swap(col, pivot)	a is a length-n clone and q has checked points.len()==n; col is in 0..n and pivot enumerates a from col, hence both indices are <n; neither vector changes length
@@ -729,7 +735,10 @@ crates/solidcore-kernel/src/nurbs/b_spline_curve/p2.rs	BSplineCurve::join	Vec::i
 crates/solidcore-kernel/src/nurbs/b_spline_curve/p2.rs	BSplineCurve::join	Vec::insert	3	proven	insert(2, mid2)	seg_pts.get(1) succeeds before insertion; inserting at 1 only grows it
 crates/solidcore-kernel/src/nurbs/b_spline_curve/p2.rs	BSplineCurve::read_from_db	int-div	1	proven	u64::MAX / (4 * 32)	constant non-zero divisor
 crates/solidcore-kernel/src/nurbs/b_spline_curve/p3.rs	BSplineCurve::assert_no_periodic_jump	windows	1	proven	windows(2)	constant non-zero size
+crates/solidcore-kernel/src/nurbs/b_spline_curve/p3.rs	BSplineCurve::assert_valid_with	int-rem	1	proven	n % 1024	constant non-zero divisor
+crates/solidcore-kernel/src/nurbs/b_spline_curve/p3.rs	BSplineCurve::assert_valid_with	int-rem	2	proven	n % 1024	constant non-zero divisor
 crates/solidcore-kernel/src/nurbs/b_spline_curve/p3.rs	BSplineCurve::assert_valid_with	with_capacity	1	open	Vec::with_capacity(solutions.len())	
+crates/solidcore-kernel/src/nurbs/b_spline_curve/p3.rs	BSplineCurve::has_internal_pole	int-rem	1	proven	ii % 1024	constant non-zero divisor
 crates/solidcore-kernel/src/nurbs/b_spline_curve_n_lib.rs	BSplineCurve::create_interpolating_curve_with_params	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-kernel/src/nurbs/b_spline_curve_n_lib.rs	BSplineCurve::dampen_knot_spacing	Vec::insert	1	open	insert(i + 1, split_knot)	
 crates/solidcore-kernel/src/nurbs/b_spline_curve_n_lib.rs	BSplineCurve::deform_to_end_point_targets	int-div	1	proven	DISP_INSIDE_KNT_CNT / 2	constant non-zero divisor

@@ -1565,6 +1565,9 @@ impl BSplineCurve {
         // for every knot span - seek sets of coincident control points
         let mut ii = 0usize;
         while ii + 1 < unique_knots.len() && !rtn {
+            if ii % 1024 == 0 {
+                k.check_cancelled(OP_POLE)?;
+            }
             knot_count += mults
                 .get(ii)
                 .copied()
@@ -2853,7 +2856,10 @@ impl BSplineCurve {
 
             // The solution value is not necessarily the length of the first
             // derivative, so evaluate it at the solution parameter.
-            for start in &solutions {
+            for (n, start) in solutions.iter().enumerate() {
+                if n % 1024 == 0 {
+                    k.check_cancelled(OP_ASSERT)?;
+                }
                 // solution parameter value
                 let param = start.param(0)?;
 
@@ -3050,7 +3056,10 @@ impl BSplineCurve {
                 }
                 // the whole trim, certified once
                 let mut whole_clears: Option<bool> = None;
-                for (s, &p) in solutions.iter().zip(&params) {
+                for (n, (s, &p)) in solutions.iter().zip(&params).enumerate() {
+                    if n % 1024 == 0 {
+                        k.check_cancelled(OP_ASSERT)?;
+                    }
                     let growth = (p - domain.min()).abs() <= stretch[0]
                         || (p - domain.max()).abs() <= stretch[1];
                     let smooth_on_surface = match on_surface {
