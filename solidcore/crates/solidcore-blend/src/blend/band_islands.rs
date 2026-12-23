@@ -203,6 +203,8 @@ pub struct BandIsland {
     /// More of them, by the far face's own rim: a round can cover the middle of a short boss's
     /// top and not its far side (solidcraft#36825).
     pub around: Vec<Point3>,
+    /// Points along its rim.
+    pub rim: Vec<Point3>,
     /// Its far face, which the probe was stepped off.
     far: FaceId,
     /// The step from the far face to the probe.
@@ -275,6 +277,7 @@ fn probe(
 ) -> Result<Option<BandIsland>> {
     let mut sum = Vec3::new(0.0, 0.0, 0.0);
     let mut n = 0.0;
+    let mut along_rim = Vec::new();
     for &r in rim {
         let Some(curve) = b.edge(r)?.curve.as_ref() else {
             return Ok(None);
@@ -283,7 +286,9 @@ fn probe(
         for i in 0..RIM_SAMPLES {
             #[allow(clippy::cast_precision_loss)]
             let t = span.evaluate(i as f64 / RIM_SAMPLES as f64);
-            sum += curve.evaluate_point(k, t)?;
+            let p = curve.evaluate_point(k, t)?;
+            along_rim.push(p);
+            sum += p;
             n += 1.0;
         }
     }
@@ -348,6 +353,7 @@ fn probe(
         at: middle,
         probe: p + off,
         around,
+        rim: along_rim,
         far: f,
         off,
     }))

@@ -841,6 +841,11 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
         let jform = joined.ops_body_result(what, || KernelError::Invalid("a mesh body has no faces".into()))?;
         solidcore_ops::plane_face_survives(&jform.0, c.origin, c.along, c.across).map_err(|err| crate::body::ops_failure(what, err))
     }
+
+    fn stands_clear(&self, faces: &[usize], rim: &[[f64; 3]]) -> bool {
+        // a failure keeps the refusal
+        self.body.ops_body().is_some_and(|form| solidcore_ops::stands_clear_of_faces(&form.0, &form.1, faces, rim).unwrap_or(false))
+    }
 }
 
 /// A failed step of the kernel's carried-on recipe as this adapter words it: what the step

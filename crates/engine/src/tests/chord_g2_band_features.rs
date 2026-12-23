@@ -36,18 +36,23 @@ fn fill() -> f64 {
     (1.0 - PI / 4.0) * R * R * 20.0
 }
 
-/// How much of a circular round's fill stands over the hole of radius 0.5 whose middle is `off`
+/// [`over_circle`] for the hole of radius 0.5.
+fn over_hole(off: f64) -> f64 {
+    over_circle(off, 0.5)
+}
+
+/// How much of a circular round's fill stands over the hole of radius `r` whose middle is `off`
 /// from the wall: the round's height `R - sqrt(R^2 - (R - t)^2)` at `t` from the wall (none past
 /// `R`), over the hole's circle, summed over its half angle.
-fn over_hole(off: f64) -> f64 {
+fn over_circle(off: f64, r: f64) -> f64 {
     let n = 20_000;
     let step = PI / f64::from(n);
     (0..n)
         .map(|i| {
             let a = (f64::from(i) + 0.5) * step;
-            let t = off - 0.5 * a.det_cos();
+            let t = off - r * a.det_cos();
             let height = if t < R { R - (R * R - (R - t) * (R - t)).sqrt() } else { 0.0 };
-            2.0 * 0.25 * a.det_sin() * a.det_sin() * height * step
+            2.0 * r * r * a.det_sin() * a.det_sin() * height * step
         })
         .sum()
 }
@@ -237,4 +242,55 @@ fn a_round_0_69_0_lost_a_piece_of_a_pin_to_says_so_when_opened() {
     let refused: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
     assert!(matches!(&refused[..], [e] if e.contains("boss inside its band")), "{refused:?}");
     assert!((volume(&mut s) - (9000.0 + 0.5 * PI * 0.25)).abs() < 1e-5, "the pin there: {}", volume(&mut s));
+}
+
+/// #38036: a pin of radius 0.4 in a counterbore of radius 1, 2 deep, both with their middle 1.2 from
+/// the wall. The round of [`R`] is 0.364 high at the pin's middle and 0.168 at its far side, so the
+/// pin's top, 0.3 over the floor, stands partly out of it. The round ends at the counterbore's
+/// wall and never touches the pin, but the check for lost pieces refused it. The chord's round is
+/// the circle's, so its volume is a formula; the G2 round's is that of the part with the counterbore
+/// and the pin made after the round.
+#[test]
+fn rounds_over_a_counterbore_leave_the_pin_in_it_whole() {
+    let off = 1.2;
+    let bore = |s: &mut Session| {
+        run(s, "solid.cylinder", json!({"radius": 1.0, "height": 9, "base": [10.0, -10.0 - off, 10.0], "axis": [0, 0, 1], "operation": "cut"}));
+        run(s, "solid.cylinder", json!({"radius": 0.4, "height": 3.3, "base": [10.0, -10.0 - off, 9.0], "axis": [0, 0, 1], "operation": "join"}));
+    };
+    for (kind, size) in [("constant", R)].into_iter().chain(sizes()) {
+        let made = |round_first: bool| {
+            let mut s = Session::default();
+            block(&mut s, 0.0, "B");
+            if !round_first {
+                bore(&mut s);
+            }
+            run(&mut s, "solid.fillet", json!({"edges": [[5, -10, 12]], "radius": size, "type": kind}));
+            if round_first {
+                bore(&mut s);
+            }
+            volume(&mut s)
+        };
+        let (got, after) = (made(false), made(true));
+        assert!((got - after).abs() < 1e-5, "{kind}: {got} against {after}");
+        if kind != "curvature" {
+            let want = 9000.0 + fill() - over_circle(off, 1.0) - PI * 2.0 + PI * 0.16 * 2.3;
+            assert!((got - want).abs() < 1e-5, "{kind}: {got} against {want}");
+        }
+    }
+}
+
+/// #38036: the same pin standing partly on the floor beside the counterbore (its middle 0.9 from the
+/// counterbore's, 1.2 from the wall) is still refused: the round would remove a piece of it there.
+#[test]
+fn rounds_that_would_remove_a_piece_of_a_pin_on_a_counterbores_edge_are_refused() {
+    for (kind, size) in [("constant", R)].into_iter().chain(sizes()) {
+        let mut s = Session::default();
+        block(&mut s, 0.0, "B");
+        run(&mut s, "solid.cylinder", json!({"radius": 1.0, "height": 9, "base": [10.0, -11.2, 10.0], "axis": [0, 0, 1], "operation": "cut"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 0.4, "height": 3.3, "base": [10.9, -11.2, 9.0], "axis": [0, 0, 1], "operation": "join"}));
+        let before = volume(&mut s);
+        let e = s.execute("solid.fillet", &json!({"edges": [[5, -10, 12]], "radius": size, "type": kind}));
+        assert!(e.is_err(), "{kind}: {e:?}");
+        assert!((volume(&mut s) - before).abs() < 1e-9, "{kind}");
+    }
 }

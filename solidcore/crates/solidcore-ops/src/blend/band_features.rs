@@ -36,6 +36,55 @@ pub enum BandFeatureKind {
     Boss,
 }
 
+/// The pieces of bosses the rounds of [`noting_pieces`] would remove.
+#[derive(Default)]
+struct Pieces {
+    /// Whether such a round is made all the same.
+    let_go: bool,
+    /// Points along the rim of each boss that would lose a piece.
+    rims: Vec<Vec<[f64; 3]>>,
+}
+
+thread_local! {
+    static PIECES: std::cell::Cell<Option<Pieces>> = const { std::cell::Cell::new(None) };
+}
+
+/// `blend`, whose rounds are made on a body with a face carried on as a slab ([`super::carry_on`]),
+/// and points along the rim of each boss a round of it would remove a piece of, whose probe by
+/// the middle of its top stays in material. Such a round is refused as ever; with `let_go` it is
+/// made, for the caller to judge.
+pub(super) fn noting_pieces<R>(let_go: bool, blend: impl FnOnce() -> R) -> (R, Vec<Vec<[f64; 3]>>) {
+    /// What was noted before, put back on drop.
+    struct Restore(Option<Pieces>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PIECES.with(|p| p.set(self.0.take()));
+        }
+    }
+    let noting = Pieces {
+        let_go,
+        rims: Vec::new(),
+    };
+    let _restore = Restore(PIECES.with(|p| p.replace(Some(noting))));
+    let made = blend();
+    let noted = PIECES.with(std::cell::Cell::take).unwrap_or_default();
+    (made, noted.rims)
+}
+
+/// Notes a boss that would lose a piece, by the points `rim` along its rim, where
+/// [`noting_pieces`] asks: whether the round is made all the same.
+fn let_go(rim: &[[f64; 3]]) -> bool {
+    PIECES.with(|p| {
+        let Some(mut noting) = p.take() else {
+            return false;
+        };
+        noting.rims.push(rim.to_vec());
+        let let_go = noting.let_go;
+        p.set(Some(noting));
+        let_go
+    })
+}
+
 /// A round of `edges` (indices in `order.edges`, or in `body`'s own list with no order) at
 /// `sizes` (as `kind` reads them: a radius, or a chord's width), refused where it would lose a hole or a boss inside its bands ([`self`]): `None`
 /// when no island reaches into a band, for the caller to blend as before.
@@ -135,8 +184,12 @@ pub(super) fn round_over(
             Some(Err(e @ (Error::Cancelled | Error::OutOfFuel { .. }))) => return Err(e),
             _ => continue,
         };
-        watched.push((kind, island.at));
+        watched.push((kind, island.at, None));
         probes.push([island.probe.x, island.probe.y, island.probe.z]);
+        let rim = (kind == BandFeatureKind::Boss).then(|| {
+            let rim: Vec<[f64; 3]> = island.rim.iter().map(|p| [p.x, p.y, p.z]).collect();
+            std::rc::Rc::new(rim)
+        });
         for (probe, side) in island.around.iter().zip(around) {
             let same = match side {
                 Ok(PointClass::Outside) => kind == BandFeatureKind::Hole,
@@ -145,7 +198,7 @@ pub(super) fn round_over(
                 Ok(_) | Err(_) => false,
             };
             if same {
-                watched.push((kind, island.at));
+                watched.push((kind, island.at, rim.clone()));
                 probes.push([probe.x, probe.y, probe.z]);
             }
         }
@@ -164,7 +217,7 @@ pub(super) fn round_over(
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
         Err(_) => Vec::new(),
     };
-    for ((kind, at), now) in watched.iter().zip(read) {
+    for ((kind, at, rim), now) in watched.iter().zip(read) {
         let now = match now {
             Ok(now) => now,
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
@@ -175,6 +228,9 @@ pub(super) fn round_over(
             BandFeatureKind::Boss => now == PointClass::Outside,
         };
         if lost {
+            if rim.as_ref().is_some_and(|rim| let_go(rim)) {
+                continue;
+            }
             return Err(Error::BandFeatureLost {
                 kind: *kind,
                 at: [at.x, at.y, at.z],

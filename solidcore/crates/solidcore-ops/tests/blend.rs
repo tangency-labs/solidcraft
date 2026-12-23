@@ -32716,6 +32716,48 @@ fn a_round_that_would_drop_the_far_side_of_a_short_boss_is_refused() {
     }
 }
 
+/// solidcraft#38036: what stands on a face carried on as a slab stands clear of the face where it
+/// rises through an opening of it: a pin of radius 0.4 in a counterbore of radius 1 in the lower
+/// step of [`stepped_block`]. One standing on the step, or partly on it, does not, and neither
+/// does one on a pillar whose top lies in the step's plane.
+#[test]
+fn a_pin_in_a_counterbore_stands_clear_of_the_face_round_it() {
+    all_fixes();
+    let join = |a: Body, b: Body, op| solidcore_ops::boolean::boolean(a, b, op).unwrap().unwrap();
+    let (cut, unite) = (
+        solidcore_ops::BooleanOp::Subtract,
+        solidcore_ops::BooleanOp::Union,
+    );
+    let bored = || {
+        let bore = make_cylinder([20.0, 12.0, 18.0], 1.0, 9.0).unwrap();
+        join(stepped_block(), bore, cut)
+    };
+    let pillar = make_cylinder([20.0, 12.0, 17.0], 0.6, 3.0).unwrap();
+    for (what, base, x, clear) in [
+        ("in the counterbore", bored(), 20.0, true),
+        ("on the counterbore's edge", bored(), 20.9, false),
+        ("on the step", bored(), 25.0, false),
+        ("on a pillar", join(bored(), pillar, unite), 20.0, false),
+    ] {
+        let from = if what == "on a pillar" { 19.0 } else { 17.0 };
+        let pin = make_cylinder([x, 12.0, from], 0.4, 20.5 - from).unwrap();
+        let b = join(base, pin, unite);
+        let order = b.own_order();
+        let inside = b.face_internal_points(&order).unwrap();
+        let area = |f: usize| b.face_area(&order, f, 1e-6).unwrap();
+        let step = (0..inside.len())
+            .filter(|&f| (inside[f][2] - 20.0).abs() < 1e-9)
+            .max_by(|&f, &g| area(f).total_cmp(&area(g)))
+            .unwrap();
+        let rim: Vec<[f64; 3]> = [(0.4, 0.0), (0.0, 0.4), (-0.4, 0.0), (0.0, -0.4)]
+            .into_iter()
+            .map(|(dx, dy)| [x + dx, 12.0 + dy, 20.0])
+            .collect();
+        let got = solidcore_ops::stands_clear_of_faces(&b, &order, &[step], &rim).unwrap();
+        assert_eq!(got, clear, "{what}");
+    }
+}
+
 /// A radial hole drilled into a cylinder's side inside its top rim's round band (#33618's
 /// body before its draft): a cylinder of radius 20 and height 60 with a hole of radius 0.5
 /// along x from (10, 0, 59) out through the side, the top rim rounded 2 (its band on the side

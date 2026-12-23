@@ -12,6 +12,7 @@
 use cad_geom::Aabb3;
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 
+use super::band_features::noting_pieces;
 use super::{CarriedFace, FillPastRim, RimBound};
 
 /// A boolean of [`CarryOnOps::boolean`].
@@ -125,6 +126,13 @@ pub trait CarryOnOps {
         joined: &Self::Body,
         history: bool,
     ) -> Result<bool, Self::Error>;
+    /// Whether what stands on the carried-on face along `rim` stands clear of the asked body's
+    /// faces `faces`, over an opening of theirs ([`super::stands_clear_of_faces`]). `false` where
+    /// that cannot be told, and unless the application says.
+    fn stands_clear(&self, faces: &[usize], rim: &[[f64; 3]]) -> bool {
+        let _ = (faces, rim);
+        false
+    }
 }
 
 /// Why a step of [`carry_on`] or [`fill_past_rim`] failed.
@@ -214,6 +222,14 @@ fn blended_within<O: CarryOnOps>(
 /// outside the body, the slab and the kept region, with no composed history; where that fails
 /// too, the first route's failure.
 ///
+/// The slab closes the face's openings too, and a pin in one then stands on the slab. A round
+/// that covers a part of such a pin and would remove the rest is refused ([`super::band_features`]),
+/// though that part of the round lies over the opening and is not kept. So where no face builds, one
+/// whose blend was refused only for pieces of pins that stand clear of the face
+/// ([`CarryOnOps::stands_clear`]) is tried again with them let go: `body` still has them, and only
+/// what the blend adds is joined to it, never the blended body less what is outside
+/// (solidcraft#38036).
+///
 /// A face whose blend fails with the face carried on, or that rolls off the other face and
 /// loses the carried face, gives way to the next. `Ok(None)` where no face builds and none
 /// failed at a later step.
@@ -227,8 +243,12 @@ pub fn carry_on<O: CarryOnOps>(
     size: f64,
     blend: impl Fn(&O::Body) -> Result<O::Body, O::Error>,
 ) -> Result<Option<Carried<O::Body>>, StepFailure<O::Error>> {
+    // whether the blend was refused for a piece of a pin
+    let piece = std::cell::Cell::new(false);
     // `Err(None)`: the face does not apply.
-    let carry = |c: &CarriedFace| -> Result<Carried<O::Body>, Option<StepFailure<O::Error>>> {
+    let carry = |c: &CarriedFace,
+                 let_go: bool|
+     -> Result<Carried<O::Body>, Option<StepFailure<O::Error>>> {
         let plane = Plane {
             origin: v(c.origin),
             x: v(c.along),
@@ -252,7 +272,12 @@ pub fn carry_on<O: CarryOnOps>(
             .boolean(body, &slab, CarryOnBool::Union)
             .map_err(failed(what))?
             .ok_or_else(nothing(what))?;
-        let rounded = blend(&carried).map_err(|_| None)?;
+        let (rounded, rims) = noting_pieces(let_go, || blend(&carried));
+        piece.set(rounded.is_err() && !rims.is_empty());
+        let rounded = rounded.map_err(|_| None)?;
+        if !rims.iter().all(|rim| ops.stands_clear(&[c.face], rim)) {
+            return Err(None);
+        }
         let rolled_onto_other = ops
             .rolled_off_other_face(c, &carried, &rounded)
             .map_err(failed("checking the rolled face"))?;
@@ -319,6 +344,8 @@ pub fn carry_on<O: CarryOnOps>(
             });
         let (joined, history) = match joined_direct {
             Ok(joined) => (joined, true),
+            // the blended body has lost the pieces let go
+            Err(_) if let_go => return Err(None),
             Err(first) => (
                 blended_within(ops, body, &slab, &rounded, &keep, room.block).ok_or(first)?,
                 false,
@@ -348,13 +375,24 @@ pub fn carry_on<O: CarryOnOps>(
         }
     };
     let mut first = None;
+    let mut again = Vec::new();
     for c in found {
-        match carry(c) {
+        piece.set(false);
+        match carry(c, false) {
             Ok(b) => return Ok(Some(b)),
+            Err(None) if piece.get() => again.push(c),
             Err(None) => {}
             Err(Some(f)) => {
                 first.get_or_insert(f);
             }
+        }
+    }
+    for c in again {
+        match carry(c, true) {
+            Ok(b) => return Ok(Some(b)),
+            // a cancelled step is passed on; any other failure leaves the refusal as it was
+            Err(Some(f)) if crate::cancel::is_cancelled() => return Err(f),
+            Err(_) => {}
         }
     }
     first.map_or(Ok(None), Err)
@@ -402,8 +440,18 @@ pub fn carry_on_loop<O: CarryOnOps>(
         .boolean(body, &slab, CarryOnBool::Union)
         .map_err(failed(what))?
         .ok_or_else(nothing(what))?;
-    let Ok(rounded) = blend(&carried) else {
-        return Ok(None);
+    let (rounded, rims) = noting_pieces(false, || blend(&carried));
+    let rounded = match rounded {
+        Ok(rounded) => rounded,
+        Err(_) if rims.is_empty() => return Ok(None),
+        // refused for a piece of a pin: made again with such pieces let go, as in [`carry_on`]
+        Err(_) => {
+            let (rounded, rims) = noting_pieces(true, || blend(&carried));
+            match rounded {
+                Ok(rounded) if rims.iter().all(|rim| ops.stands_clear(&plan.faces, rim)) => rounded,
+                _ => return Ok(None),
+            }
+        }
     };
     let what = "cutting the carried-on body from the blended one";
     let fill = ops

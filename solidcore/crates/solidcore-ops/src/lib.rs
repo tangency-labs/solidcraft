@@ -213,6 +213,7 @@ pub use blend::fit_step;
 pub use blend::largest_that_fits;
 pub use blend::plane_face_survives;
 pub use blend::rolled_off_other_face;
+pub use blend::stands_clear_of_faces;
 pub use blend::tangent_chain;
 pub use blend::tangent_chain_with;
 pub use blend::with_estimated_sizes;

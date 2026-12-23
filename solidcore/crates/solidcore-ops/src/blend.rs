@@ -8783,6 +8783,37 @@ pub fn plane_face_survives(
     })
 }
 
+/// Whether what stands along `rim`, points in the plane of `body`'s coplanar faces `faces`
+/// (indices in `order`), stands clear of them, over an opening of theirs (the kernel's
+/// [`solidcore::blend::carried_face::stands_clear`]): for a pin that a round of `body` with those
+/// faces carried on as a slab would remove a piece of ([`CarryOnOps::stands_clear`]).
+///
+/// # Errors
+/// [`Error::Argument`] for an index past the faces or a point that is not finite; the kernel's
+/// refusals.
+pub fn stands_clear_of_faces(
+    body: &Body,
+    order: &crate::Order,
+    faces: &[usize],
+    rim: &[[f64; 3]],
+) -> Result<bool> {
+    if !rim.iter().flatten().all(|x| x.is_finite()) {
+        return Err(Error::Argument);
+    }
+    let (copy, mapped) = body.copy_with_order(order)?;
+    let faces = faces
+        .iter()
+        .map(|&f| crate::order::face(&mapped, f))
+        .collect::<Result<Vec<_>>>()?;
+    let rim: Vec<_> = rim
+        .iter()
+        .map(|p| solidcore::Point3::new(p[0], p[1], p[2]))
+        .collect();
+    with_body("stands_clear_of_faces", &copy, |k, b| {
+        solidcore::blend::carried_face::stands_clear(k, b, &faces, &rim)
+    })
+}
+
 /// Whether any `(face, edge)` candidate in `rounded` (indexed by `rounded_order`) whose edge
 /// tangent at its middle aligns with `along` meets `other_face` on `body` (indexed by
 /// `body_order`) at an angle past `0.25°` (the kernel's

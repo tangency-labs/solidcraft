@@ -19,10 +19,14 @@
 //! ([`slab_outline`]). The directions are evaluated at the edge's middle ([`outward`]); the
 //! squareness is compared at [`SQUARE`].
 
+use std::collections::BTreeSet;
+
 use crate::blend::chamfer_side::outward;
 use crate::blend::fillet_solver::p5::is_concave_edge;
+use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side as KnotSide;
+use crate::query::api_queries::{face_parameters_at_point, face_reach_box};
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
@@ -734,6 +738,55 @@ pub fn any_sample_tilted_from_face(
         }
     }
     Ok(false)
+}
+
+/// Whether what stands on the slab along `rim`, points of its foot in the plane of the coplanar
+/// `faces` that the slab carries on, stands clear of those faces in `b`, the body without the slab:
+/// it rises through an opening of theirs. Each point is then on a face of `b`, and only on faces
+/// that share no edge with `faces` and are not flat along their plane. A pin that stands on the
+/// face, or partly on it, has a wall with an edge on it.
+///
+/// # Errors
+/// The classifier's and the topology queries' errors.
+pub fn stands_clear(k: &Kernel, b: &mut Brep, faces: &[FaceId], rim: &[Point3]) -> Result<bool> {
+    let tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+    let mut beside: BTreeSet<FaceId> = faces.iter().copied().collect();
+    let mut normal = None;
+    for &f in faces {
+        if normal.is_none() {
+            normal = plane_normal(k, b, f, tol)?;
+        }
+        for e in face_p4::edges(b, f, None, false, None)? {
+            beside.extend(edge::faces(b, e, None)?);
+        }
+    }
+    let Some(normal) = normal else {
+        return Ok(false);
+    };
+    let mut boxes = Vec::new();
+    for f in b.face_list().to_vec() {
+        boxes.push((f, face_reach_box(k, b, f)?));
+    }
+    for &p in rim {
+        k.check_cancelled(OP)?;
+        let mut held = false;
+        for &(f, ref reach) in &boxes {
+            if !reach.contains_point(p, tol) || face_parameters_at_point(k, b, f, p, tol)?.is_none()
+            {
+                continue;
+            }
+            let along =
+                plane_normal(k, b, f, tol)?.is_some_and(|n| n.dot(normal).abs() > 1.0 - SAME_PLANE);
+            if along || beside.contains(&f) {
+                return Ok(false);
+            }
+            held = true;
+        }
+        if !held {
+            return Ok(false);
+        }
+    }
+    Ok(!rim.is_empty())
 }
 
 #[cfg(test)]
