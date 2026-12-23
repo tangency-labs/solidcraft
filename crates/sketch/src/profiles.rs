@@ -413,7 +413,10 @@ fn restore_exact(segs: Vec<Seg2>, tags: &[Option<(Piece, bool)>], exact: &std::c
             x.set_start(p, tb);
         }
     }
-    runs.into_iter().flat_map(Run::into_segs).collect()
+    // A short piece of a line whose two ends moved to one crossing is that corner.
+    let left = |s: &Seg2| !matches!(s, Seg2::Line { a, b } if a.dist(*b) <= CROSSING_TOL);
+    let restored: Vec<Seg2> = runs.into_iter().flat_map(Run::into_segs).collect();
+    if restored.iter().filter(|s| left(s)).count() < 2 { restored } else { restored.into_iter().filter(left).collect() }
 }
 
 /// Where run `b`, which leaves the end of run `a` back along it, crosses it again before the two
@@ -1024,6 +1027,10 @@ fn merge_nearby_endpoints(sk: &Sketch, endpoints: &[(usize, usize)], groups: &mu
     }
     !exceeded_limit
 }
+
+/// How near (mm) two searches for one crossing ([`refine_crossing`]) end: past their own residual
+/// (1e-11) where the curves cross at a shallow angle.
+const CROSSING_TOL: f64 = 1e-9;
 
 /// Where the end of run `a` meets the start of run `b`, near `p`: the point and the parameters
 /// on the two runs' segments (Newton on A(ta) = B(tb); lines and arcs extend past their ends).

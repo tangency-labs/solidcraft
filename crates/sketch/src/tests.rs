@@ -6528,7 +6528,11 @@ fn an_ellipse_leaning_out_of_a_rectangle_by_a_chords_error_stays_a_region() {
     for (width, height, from, to) in [(200.0, 110.0, 110, 145), (110.0, 130.0, 345, 380), (25.0, 60.0, 545, 580), (40.0, 200.0, 80, 100)] {
         let (w, h) = (width / 2.0, height / 2.0);
         for off in (from..to).map(|k| f64::from(k) * 1e-3) {
-            let areas: Vec<f64> = profiles_round_an_ellipse(width, height, v(0.0, 0.0), v(off, h), w).iter().map(|p| p.area).collect();
+            let profiles = profiles_round_an_ellipse(width, height, v(0.0, 0.0), v(off, h), w);
+            // No piece of an outline is a point: no body can be built on one.
+            let shortest = profiles.iter().flat_map(|p| &p.region.outer.segs).map(Seg2::length).fold(f64::INFINITY, f64::min);
+            assert!(shortest > 1e-6, "{width} x {height}, axis off by {off}: a piece {shortest} long");
+            let areas: Vec<f64> = profiles.iter().map(|p| p.area).collect();
             let ellipse = PI * w * v(off, h).len();
             assert!(areas.iter().any(|a| (a - ellipse).abs() < 0.1), "{width} x {height}, axis off by {off}: no {ellipse} in {areas:?}");
             // The regions fill the rectangle; what the ellipse has outside it is under 0.1.
