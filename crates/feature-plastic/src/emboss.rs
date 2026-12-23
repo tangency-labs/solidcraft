@@ -758,8 +758,15 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
             Some(t) => t,
             None => (record(body)?, alo, ahi),
         };
-        // A partial outside wall carries the wrap on onto the planes tangent to it (#5358).
-        let flats = if whole.is_none() && outside && outline.is_none() {
+        // A partial outside wall carries the wrap on onto the planes tangent to it (#5358). Raised
+        // profiles that lie on the wall alone take nothing from those planes, so they may end on
+        // its end faces as on any other wall (#36613).
+        let on_wall_alone = depth > 0.0
+            && wall_segments(plane, regions, s0, z0, tangent, axis).is_some_and(|segs| {
+                let (xlo, xhi) = (alo * r + tol * 100.0, ahi * r - tol * 100.0);
+                segs.iter().all(|s| clear_within(*s, Vec2::new(xlo, f64::NEG_INFINITY), Vec2::new(xhi, f64::INFINITY), tol, &mut 256))
+            });
+        let flats = if whole.is_none() && outside && outline.is_none() && !on_wall_alone {
             flat::tangent_flats(body, &surfaces, fi, &flat::Axes { o, axis, radial, tangent, r }, (alo, ahi), (lo, hi), tol)
         } else {
             Vec::new()
@@ -4226,6 +4233,13 @@ mod tests {
             let change = volume(&result) - volume(body);
             assert!((change - want).abs() < 1e-6 * region.area(), "r {r} {z0}..{z1}: {change} vs {want}");
         }
+        // On a round end that planes tangent to it carry on, the profile on the round alone.
+        let slab = round_ended(15.);
+        let (from, reach) = (volume(&slab), emboss_cylinder(&slab, &on_round_end(), &[rect(5., -10., 10.)], 1.).unwrap());
+        assert!(reach.shell_count() == 1 && reach.validity().is_empty());
+        assert!((volume(&reach) - from - 200. * 21. / 20.).abs() < 1e-4, "{}", volume(&reach) - from);
+        let e = emboss_cylinder(&slab, &on_round_end(), &[rect(17., -10., 10.)], 1.).unwrap_err().to_string();
+        assert!(e.contains("planes tangent to it carry on"), "{e}");
         // Beside a profile that ends short of both ends, both are raised.
         let mut inside = rect(2., 4., 9.);
         inside.outer = Loop2::polygon(&inside.outer.segs.iter().map(|s| s.start() + Vec2::new(9., 0.)).collect::<Vec<_>>());
