@@ -1218,9 +1218,12 @@ What the port does today:
   a cut kept the sliver as a face. `drop_strip_crossings`
   (`topology_intersector/curved_strip.rs`) drops such a curve where the region it cuts off at X
   is proved within the tolerance of the other face on enclosures of the patch, a face at X is
-  coincident with that face (so X stays imprinted), and nothing else ends on the edge's piece
-  between. Open: where the curve lies within the tolerance of the edge itself it is classified on
-  the edge, not inside the patch, and the edge is still split at its end.
+  coincident with that face (so X stays imprinted), that face passes through X within
+  rounding, and nothing else ends on the edge's piece between. A face δ below X, δ within
+  the tolerance, is not such a case: the curve on the patch is then part of the crossing,
+  the curves on the faces beside the patch end on it about √(2rδ) from X, and dropping it
+  got the union refused. Open: where the curve lies within the tolerance of the edge itself it
+  is classified on the edge, not inside the patch, and the edge is still split at its end.
 - **A line a hair inside a circle.** A line in a circle's plane, δ inside the circle, crosses
   it at two points `2√(2rδ)` apart and stays within δ of it between them, as two circles do.
   `line_coplanar_circle_intersect_distinct` (`geom/geom_utility/p1.rs`) takes an overlap below

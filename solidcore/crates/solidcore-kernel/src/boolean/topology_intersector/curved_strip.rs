@@ -62,6 +62,15 @@
 //! left out: the pieces close at X, one vertex, by identity. A curve that leaves the
 //! corner past the tolerance on either side of B is a crossing, and stays.
 //!
+//! So is a curve the tolerance alone cannot tell from that sliver. This rule holds only
+//! where B's surface passes through X itself, within the rounding of reading it
+//! ([`passes_through`]). With B δ below X, δ within the tolerance, the whole corner is still
+//! within the tolerance of B, yet the curve on A is a real part of the crossing: it joins
+//! the curves B makes on the faces beside A, about √(2rδ) from X on a face of radius r
+//! (7.7e-4 for δ = 1e-7 on a round of 3), and those end on it. Dropped, they end on
+//! nothing and the union is refused. Whether the fit's sliver is there or not, such a B is
+//! left as it was found.
+//!
 //! The decision is a certificate over A's strip, not a sample. A's surface `S` is its net
 //! (a B-spline face's own surface, or a blend's or sweep's certified net) plus the net's
 //! certified distance from its definition, `ε` (0 for a plain B-spline face). The strip is
@@ -147,6 +156,7 @@ use crate::kernel::Kernel;
 use crate::math::{Point2, Point3};
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::geom::Rectangle;
+use crate::nurbs::math::gamma;
 use crate::nurbs::nurbs_crv::{is_clamped, nonempty_spans};
 use crate::nurbs::srf_basic::Surface as NurbSurface;
 use crate::nurbs::srf_tool::p1::{extract_patch, snap as patch_snap};
@@ -746,6 +756,10 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
             near,
         } = cand;
         let b = a.b;
+        // (at a corner, B passes through X: module docs, "A corner")
+        if chain.is_empty() && !passes_through(implicit, vertex::point(b, x)?) {
+            return Ok(false);
+        }
         let domain = a.net.natural_uv_domain();
         let c_range = [tx.min(tn), tx.max(tn)];
 
@@ -1042,6 +1056,18 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
         let synthetic = EndOn::Edge(n, 0.5 * (piece.min() + piece.max()));
         Ok(perturbed(k).1 && event_in_piece(synthetic, n, v, w, tw, piece))
     }
+}
+
+/// Whether B's surface (`implicit`, a plane or a cone) passes through `p`: its distance is
+/// within the rounding of reading it, a few operations on coordinates and radius no larger
+/// than these. False for every other surface.
+fn passes_through(implicit: &Implicit, p: Point3) -> bool {
+    let size = match *implicit {
+        Implicit::Plane { origin, .. } => p.length() + origin.length(),
+        Implicit::Cone { origin, radius, .. } => p.length() + origin.length() + radius.abs(),
+        Implicit::Sphere { .. } | Implicit::Torus { .. } => return false,
+    };
+    implicit.distance(p) <= gamma(16) * size
 }
 
 /// Where an interval's end lies on A's B-rep: on an edge at its parameter, at a vertex,
