@@ -8,7 +8,7 @@ use cad_values::Vec2;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::cell::{MAX_TEXT_BYTES, PaperText};
-use solidcraft_geom::paper::text::TextRun;
+use solidcraft_geom::paper::text::{TextRun, font_in};
 use solidcraft_geom::paper::{Item, ObjectKind};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::title_block::CellLayout;
@@ -403,6 +403,68 @@ fn a_note_too_long_for_its_cell_is_set_smaller_then_cut_and_checked() {
             }
         }
         assert!(smaller > 0 && cut.is_some(), "{block}: {smaller} set smaller, cut: {cut:?}");
+    }
+}
+
+/// How far the letters in cell `name`'s value reach, bottom and top, on the sheet, and its label's
+/// baseline and the inner edge of the line under the cell.
+fn reach(s: &Session, sheet: u64, name: &str) -> ([f64; 2], [f64; 2]) {
+    let d = s.drawing("test").unwrap().clone();
+    let scene = build(s, &d, sheet).unwrap().scene;
+    let cell = placed(s, name);
+    let inside = Aabb2 { min: cell.value_box.min - Vec2::new(0.1, 1.0), max: cell.value_box.max + Vec2::new(0.1, 0.0) };
+    let block = scene.groups.iter().find(|g| g.kind == ObjectKind::TitleBlock).unwrap();
+    let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+    for item in &block.items {
+        let Item::Text(run) = item else { continue };
+        if !inside.contains(run.origin) {
+            continue;
+        }
+        let font = font_in(&scene.fonts, &run.font).unwrap();
+        for glyph in &run.glyphs {
+            for seg in font.glyphs[&glyph.id].outline.iter().flat_map(|outline| &outline.segs) {
+                low = low.min(run.origin.y + glyph.rise + seg.bounds().min.y * run.scale);
+                high = high.max(run.origin.y + glyph.rise + seg.bounds().max.y * run.scale);
+            }
+        }
+    }
+    ([low, high], [cell.value_box.min.y - 1.0, cell.label_at.unwrap().y])
+}
+
+/// Letters whose marks reach further than a capital, as Hindi's and Arabic's do, touch neither the label
+/// over them nor the line under them, in each block (#22084): they move, then get smaller, never under
+/// 2.5 mm on one line. Latin text, accents and tails too, is where the cell text rule puts it.
+#[test]
+fn tall_letters_touch_neither_their_label_nor_the_line_below() {
+    let texts = [
+        ("\u{92c}\u{93e}\u{908}\u{902} \u{92e}\u{94b}\u{91f}\u{930} \u{915}\u{940} \u{92c}\u{94d}\u{930}\u{948}\u{915}\u{947}\u{91f}", false),
+        ("\u{915}\u{941}\u{930}\u{94d}\u{938}\u{940} \u{915}\u{940} \u{91f}\u{94d}\u{930}\u{948}", false),
+        ("\u{625}\u{637}\u{627}\u{631} \u{627}\u{644}\u{645}\u{62d}\u{631}\u{651}\u{650}\u{643}", false),
+        ("\u{c9}tag\u{e8}re gauche, Ag", true),
+        ("Bracket", true),
+    ];
+    for block in ["built-in", "iso-7200", "compact"] {
+        let (mut s, sheet) = drawing();
+        run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": block}));
+        for name in ["title", "created_by", "legal_owner", "general_tolerances"] {
+            for (text, latin) in texts {
+                typed(&mut s, json!({name: text}));
+                let said = notes(&mut s, name).to_string();
+                if said.contains("refused") {
+                    // No font on this computer has the script.
+                    continue;
+                }
+                let ([low, high], [below, above]) = reach(&s, sheet, name);
+                assert!(low >= below - 1e-6 && high <= above + 1e-6, "{block} {name} {text}: {low}..{high} in {below}..{above}");
+                let set = value_caps(&s, sheet, name);
+                if latin && name == "title" {
+                    let own = if block == "built-in" { 3.5 } else { 5.0 };
+                    let value_box = placed(&s, name).value_box;
+                    assert!((set[0].1 - own).abs() < 1e-9, "{block} {text}: its own size");
+                    assert!((set[0].0.origin.y - (value_box.center().y - own / 2.0)).abs() < 1e-9, "{block} {text}: its own place");
+                }
+            }
+        }
     }
 }
 

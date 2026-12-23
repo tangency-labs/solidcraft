@@ -10,7 +10,9 @@
 //!   language, [`crate::paper_words`]), and each value's lines in its value box,
 //!   broken between words to the box's width when its fit wraps. A label or a line too wide is set
 //!   smaller, then clipped, and so are lines too many for the box ([`fitted_height`]), so no value prints
-//!   over the cell below it; what else doesn't fit is shown whole. Each is noted ([`Warning`]). A text the drawing's font can't set is left off the sheet and noted
+//!   over the cell below it, and a value whose letters reach its label or the line under it (Devanagari's
+//!   and Arabic's marks) is moved, then set smaller, to clear both ([`clear_of_edges`]); what else doesn't
+//!   fit is shown whole. Each is noted ([`Warning`]). A text the drawing's font can't set is left off the sheet and noted
 //!   with why, so one name in a script no font has never fails the sheet or its export. The window's
 //!   sheet doesn't wait for the search for fonts to fall back to: a text it is still looking for is
 //!   off the sheet until then ([`Laid::pending`]), never noted as refused.
@@ -22,10 +24,10 @@ use solidcraft_doc::Document;
 use solidcraft_doc::bom::{Mass, Tree};
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::fields::{Component, Documented, SHEET_METAL, SheetBody, SheetMetal, Values};
-use solidcraft_geom::cell::{Content, HAlign, Part, Source, Warning, place_lines, right_to_left};
+use solidcraft_geom::cell::{Content, DESCENDER_OF_CAP, HAlign, PADDING_MM, Part, Source, Warning, place_lines, right_to_left};
 use solidcraft_geom::date::DateFormat;
 use solidcraft_geom::drawing_sheet::{LabelAlign, SheetLayout};
-use solidcraft_geom::paper::text::{Font, TextRun};
+use solidcraft_geom::paper::text::{Font, TextRun, font_in};
 use solidcraft_geom::title_block::{CellKind, MassUnit, TextCell, TitleBlock, TitleBlockLayout};
 use solidcraft_geom::{Aabb2, EPS, Seg2Geom};
 use solidcraft_sketch::{Outcome, PaperFonts, PaperLines, SketchError, TextAlign, TextStyle};
@@ -320,6 +322,14 @@ pub fn lay(block: &TitleBlock, layout: &TitleBlockLayout, fonts: &PaperFonts, sh
         {
             at.y = date_y;
             out.hints.push(hint);
+        } else if let (CellKind::Text(text), Some(Ok(set))) = (&cell.kind, &mut value) {
+            let label = label.as_ref().and_then(|label| label.as_ref().ok()).zip(cell.label.as_ref()).map(|((lines, at), label)| {
+                // Its own marks count; a g's or a y's tail, for which the padding allows, doesn't.
+                at.y + ink(lines).map_or(0.0, |(low, _)| (low + label.cap_mm * DESCENDER_OF_CAP * 1.1).min(0.0))
+            });
+            // Without a label the value has the cell up to its own padding.
+            let above = label.unwrap_or(placed.value_box.max.y + PADDING_MM);
+            clear_of_edges(set, text, [placed.value_box.min.y - PADDING_MM, above], right_to_left, fonts);
         }
         for text in [label, value].into_iter().flatten() {
             match Outcome::from(text) {
@@ -494,6 +504,59 @@ fn fitted_height(
         }
     }
     Ok((kept.0, kept.1, false))
+}
+
+/// The room given to a value's letters that would touch its label or the line under its cell, in millimetres.
+const CLEAR_MM: f64 = 0.25;
+
+/// How far the letters of `lines` reach below and above the first line's baseline, in millimetres; none
+/// when they draw nothing.
+fn ink(lines: &PaperLines) -> Option<(f64, f64)> {
+    let (runs, fonts) = lines.set(Vec2::ZERO, 0.0).ok().flatten()?;
+    let mut reach: Option<(f64, f64)> = None;
+    for run in &runs {
+        let Some(font) = font_in(&fonts, &run.font) else { continue };
+        for placed in &run.glyphs {
+            let Some(glyph) = font.glyphs.get(&placed.id) else { continue };
+            for seg in glyph.outline.iter().flat_map(|outline| &outline.segs) {
+                let bounds = seg.bounds();
+                let at = |y: f64| run.origin.y + placed.rise + y * run.scale;
+                let (low, high) = reach.unwrap_or((f64::INFINITY, f64::NEG_INFINITY));
+                reach = Some((low.min(at(bounds.min.y)), high.max(at(bounds.max.y))));
+            }
+        }
+    }
+    reach
+}
+
+/// Keeps a value's letters clear of its label above and the line below, whose heights are `edges`
+/// (#22084): text whose marks reach further than a capital's height, as Devanagari's and Arabic's do, is
+/// moved up or down as little as clears both, and set smaller, on the same lines, when no place does.
+/// Never smaller than a value of its kind may be: past that it stands in the middle. Letters that touch
+/// neither stay where the cell text rule puts them.
+fn clear_of_edges((lines, at): &mut (PaperLines, Vec2), text: &TextCell, edges: [f64; 2], right_to_left: bool, fonts: &PaperFonts) {
+    let Some((low, high)) = ink(lines) else { return };
+    if at.y + low >= edges[0] - EPS && at.y + high <= edges[1] + EPS {
+        return;
+    }
+    let [below, above] = [edges[0] + CLEAR_MM, edges[1] - CLEAR_MM];
+    let mut reach = (low, high);
+    if high - low > above - below {
+        let style = TextStyle { align: text_align(text.align.on_paper(right_to_left)), ..TextStyle::default() };
+        // The size they are set at now, which their pitch follows.
+        let Ok(own) = fonts.lines("", text.cap_mm, None, &style) else { return };
+        let run_cap = text.cap_mm * lines.pitch / own.pitch;
+        let least = if text.fit.wrap { run_cap.min(MIN_WRAPPED_CAP_MM) } else { least_cap(run_cap) };
+        let cap = (run_cap * (above - below) / (high - low) * (1.0 - 1e-9)).max(least);
+        let whole: Vec<&str> = lines.lines.iter().map(|(line, _)| line.as_str()).collect();
+        // The words were set a moment ago: should a smaller size of them not be, they stay as they are.
+        let Some((smaller, now)) = fonts.lines(&whole.join("\n"), cap, None, &style).ok().and_then(|set| ink(&set).map(|now| (set, now))) else {
+            return;
+        };
+        (*lines, reach) = (smaller, now);
+    }
+    let (low, high) = reach;
+    at.y = if high - low <= above - below { at.y.clamp(below - low, above - high) } else { (below + above - low - high) / 2.0 };
 }
 
 /// How lines stand on `side`'s anchor: from it at the left, round it in the middle, up to it at the right.
