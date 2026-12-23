@@ -336,7 +336,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "reversed?, reversed2?: bool (Flip); ",
             "join?: bool (join the bodies copied from and their copies where they touch or overlap; copies that touch nothing stay bodies of their own; default false); ",
             "skip?: [instance numbers] omits whole placements; skip_members?: [[instance, feature name or ID, zero-based member]] omits individual openings (features and bodies only; 1 is the original and always stays, 2 is the first copy; numbers advance along direction 2 before direction 1). Saved placement steps and stable member identities can be sent back unchanged",
-            feature_common_doc!(),
+            feature_common_doc!(transfer_appearance), feature_common_doc!(),
         )),
     CommandSpec::new("solid.pattern.circular", "Circular Pattern", crate::checked!("solid.pattern.circular", pattern_circ)).begins_edit()
         .at("SOLID", "CREATE")
@@ -598,7 +598,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "carry?: [construction names or ids] (also moved with the bodies, e.g. a Center Pole at fixed points); ",
             "leave?: [construction names or ids] (built on the bodies but left where they are); ",
             "occurrences?: [occurrence paths, root first] (only with copy: copies each component independently and transforms the copies in world space; reply lists them in occurrences)",
-            feature_common_doc!(),
+            feature_common_doc!(transfer_appearance), feature_common_doc!(),
         )),
 ];
 
@@ -1502,24 +1502,35 @@ pub(super) fn checked_body_names(names: &mut [String]) -> std::result::Result<()
 
 /// `add_feature`; `world` is false when `kind` is already in the active component's frame.
 pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, world: bool) -> Result<Value> {
-    let transfer = matches!(
-        &kind,
-        FeatureKind::Extrude { .. }
-            | FeatureKind::Revolve { .. }
-            | FeatureKind::Fillet { .. }
-            | FeatureKind::Chamfer { .. }
-            | FeatureKind::Shell { .. }
-            | FeatureKind::Combine { .. }
-            | FeatureKind::Sweep { .. }
-            | FeatureKind::Loft { .. }
-            | FeatureKind::Thicken { .. }
-            | FeatureKind::SurfaceOffset { .. }
-            | FeatureKind::OffsetFace { .. }
-    ) && match p.get("transfer_appearance") {
-        None | Some(Value::Null) => true,
-        Some(Value::Bool(value)) => *value,
-        _ => return Err(EngineError::Other("`transfer_appearance` must be a boolean".into())),
-    };
+    let separate_pattern = matches!(&kind, FeatureKind::Pattern {
+        pattern: solidcraft_doc::PatternKind::Rectangular { .. }, bodies, join: false, ..
+    } if !bodies.is_empty());
+    let transfer = (separate_pattern
+        || matches!(
+            &kind,
+            FeatureKind::Extrude { .. }
+                | FeatureKind::Revolve { .. }
+                | FeatureKind::Fillet { .. }
+                | FeatureKind::Chamfer { .. }
+                | FeatureKind::Shell { .. }
+                | FeatureKind::Combine { .. }
+                | FeatureKind::Sweep { .. }
+                | FeatureKind::Loft { .. }
+                | FeatureKind::Thicken { .. }
+                | FeatureKind::SurfaceOffset { .. }
+                | FeatureKind::OffsetFace { .. }
+                | FeatureKind::Stitch { form_seam: None, .. }
+                | FeatureKind::Unstitch { .. }
+                | FeatureKind::SurfaceFillet { .. }
+                | FeatureKind::SurfaceChamfer { .. }
+                | FeatureKind::SheetFlange { .. }
+                | FeatureKind::Move { copy: true, .. }
+        ))
+        && match p.get("transfer_appearance") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(value)) => *value,
+            _ => return Err(EngineError::Other("`transfer_appearance` must be a boolean".into())),
+        };
     let name = str_(p, "name");
     // Body names as `body.rename` gives them: a longer one cannot hold a sketch on its faces, and
     // one with a control character leaves a design that does not save once an Emboss keeps it.
@@ -1706,6 +1717,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     if let Some(f) = s.doc_mut().feature_mut(id) {
         f.section_face_order = section_face_order;
         f.plate_face_history = plate_face_history;
+        f.transfer_appearance = transfer && (separate_pattern || matches!(f.kind, FeatureKind::Stitch { .. }));
         // A cut made now gives a body's name to its largest piece (#29302).
         f.name_kept_by = solidcraft_doc::names_pieces_by_size(f).then(Vec::new);
         f.participants = participants;
@@ -1793,7 +1805,13 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     }
     let reply = feature_reply(s, id, &before, false)?;
     if transfer && s.redefining.is_none() {
-        transfer_appearance(s, id)?;
+        if matches!(s.doc.feature(id).map(|f| &f.kind), Some(FeatureKind::Stitch { .. }))
+            && !s.doc.appearances.faces.is_empty()
+            && let Some(state) = s.model.result(id).map(|r| r.state.clone())
+        {
+            s.doc_mut().forget_returned_face_paint(&state, id);
+        }
+        transfer_appearance(s, id, None)?;
     }
     show_joined(s, id, &before, &shown);
     Ok(reply)
@@ -1801,11 +1819,14 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
 
 /// Record the transferred looks as part of this one command. Rebuilding an old
 /// feature must never add paint, or bring back a face the user cleared later.
-fn transfer_appearance(s: &mut Session, id: u64) -> Result<()> {
+pub(crate) fn transfer_appearance(s: &mut Session, id: u64, new_copies: Option<&std::collections::HashSet<String>>) -> Result<()> {
     let Some(result) = s.model.result(id) else { return Ok(()) };
     let mut faces = Vec::new();
     for body in &result.state.bodies {
-        let colors = s.doc.transferred_face_colors(body, id);
+        if new_copies.is_some_and(|copies| !copies.contains(&body.name)) {
+            continue;
+        }
+        let colors = s.doc.transferred_face_colors(body, id, &result.state);
         if colors.is_empty() {
             continue;
         }
@@ -1836,8 +1857,12 @@ fn transfer_appearance(s: &mut Session, id: u64) -> Result<()> {
     }
     if !faces.is_empty() {
         let appearances = &mut s.doc_mut().appearances;
+        let previous = appearances.faces.len();
         appearances.faces.extend(faces);
-        appearances.check_budget()?;
+        if let Err(e) = appearances.check_budget() {
+            appearances.faces.truncate(previous);
+            return Err(e.into());
+        }
     }
     Ok(())
 }

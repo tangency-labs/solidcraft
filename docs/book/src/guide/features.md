@@ -26,6 +26,15 @@ clear the checkbox for that operation or pass `transfer_appearance: false`.
 - **Shell**, **Offset Face**, **Offset Surface** and **Thicken** follow the source
   faces where the operation records their origin. **Press Pull** follows the tool
   it uses to make a new feature.
+- **Unstitch** keeps paint on detached faces. **Stitch** uses their current
+  finish, including changes you made while they were separate.
+- **Surface Fillet** and **Surface Chamfer** use the paint of the faces at
+  the seam. If their paints disagree, the new face keeps its usual appearance.
+- **Move** with **Create Copy** and **Rectangular Pattern** with separate
+  bodies copy face paint. Repaint the copy's body to change its unpainted
+  faces. Increasing the pattern count paints only the new copies.
+- An **Edge Flange** carries each side's finish around the bend and onto
+  the corresponding side of the new panel. The cut edges keep their usual finish.
 
 A face with no clear source keeps its usual appearance. Existing face assignments
 take priority. You can repaint or clear a transferred appearance just like any other

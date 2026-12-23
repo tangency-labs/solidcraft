@@ -187,7 +187,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // into the result as the others' are.
             let transferred = mb.transferred || mb.component != f.component;
             let baked = transferred && doc.model_body_offset(&mb).is_some();
-            let sewn = {
+            let (sewn, lineage) = {
                 let placed: Vec<Option<kernel::Body>> = idx
                     .iter()
                     .map(|&i| match st.bodies.get(i).filter(|_| baked || i != first) {
@@ -197,7 +197,23 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     .collect::<Result<_>>()?;
                 let refs: Vec<&kernel::Body> =
                     idx.iter().zip(&placed).filter_map(|(&i, p)| p.as_ref().or_else(|| st.bodies.get(i).map(|b| &b.body))).collect();
-                kernel::stitch_at_requested_tolerance(&refs, tol)?
+                let sewn = kernel::stitch_at_requested_tolerance(&refs, tol)?;
+                // Preserve the actual operand order, including component placements. Old
+                // stitches keep the geometry-based names their downstream picks used.
+                let lineage = if f.transfer_appearance {
+                    let sources = idx
+                        .iter()
+                        .zip(placed)
+                        .map(|(&i, placed)| {
+                            let source = st.bodies.get(i)?.traced();
+                            Some(if let Some(body) = placed { source.then(body) } else { source })
+                        })
+                        .collect::<Option<Vec<_>>>();
+                    sources.and_then(|inputs| Traced::step(sewn.clone(), &inputs.iter().collect::<Vec<_>>()).lineage)
+                } else {
+                    None
+                };
+                (sewn, lineage)
             };
             let mut consumed = vec![false; st.bodies.len()];
             for &i in &idx {
@@ -230,7 +246,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             if open > 0 && !*allow_open {
                 append_warning(warning, format!("Stitch result `{name}` remains open (boundary edges: {open})."));
             }
-            let mut out = ModelBody::new(name, sewn, creator);
+            let mut out = ModelBody::new(name, sewn, creator).with_lineage(lineage);
             out.component = mb.component;
             out.transferred = transferred;
             out.source_name = mb.source_name;

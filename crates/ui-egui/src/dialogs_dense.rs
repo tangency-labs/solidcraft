@@ -1668,20 +1668,31 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         cut_options(host, &mut d.extra, operation);
     }
     // Copy once at creation. Editing dimensions must leave subsequent paint edits alone.
-    if d.editing.is_none()
-        && matches!(
-            &d.kind,
-            Kind::Extrude { .. }
-                | Kind::Revolve { .. }
-                | Kind::Loft { .. }
-                | Kind::Sweep { .. }
-                | Kind::Combine { .. }
-                | Kind::Fillet { .. }
-                | Kind::Shell { .. }
-                | Kind::OffsetFaces { .. }
-                | Kind::Surface(crate::dialogs_surface::Surf::Thicken { .. } | crate::dialogs_surface::Surf::Offset { .. })
-        )
-    {
+    use crate::dialogs_surface::Surf;
+    let offers_transfer = match &d.kind {
+        Kind::Move { .. } => {
+            crate::dialogs_move::object(d) == crate::dialogs_move::OBJECT_BODIES
+                && (crate::dialogs_move::copies(d) || crate::dialogs_move::several_destinations(d))
+        }
+        Kind::PatternRect { .. } => {
+            d.extra.get("join").and_then(Value::as_bool) != Some(true)
+                && d.inputs.first().is_some_and(|i| !i.items.is_empty() && i.items.iter().all(|item| matches!(item, Sel::Body { .. })))
+        }
+        Kind::Sheet(crate::dialogs_sheet::Sm::Flange { ty: 1, .. })
+        | Kind::Extrude { .. }
+        | Kind::Revolve { .. }
+        | Kind::Loft { .. }
+        | Kind::Sweep { .. }
+        | Kind::Combine { .. }
+        | Kind::Fillet { .. }
+        | Kind::Shell { .. }
+        | Kind::OffsetFaces { .. }
+        | Kind::Surface(
+            Surf::Thicken { .. } | Surf::Offset { .. } | Surf::Stitch { .. } | Surf::Unstitch | Surf::Fillet { .. } | Surf::Chamfer { .. },
+        ) => true,
+        _ => false,
+    };
+    if d.editing.is_none() && offers_transfer {
         let mut transfer = d.extra.get("transfer_appearance").and_then(Value::as_bool).unwrap_or(true);
         render(host, [Field::toggle("transfer_appearance", "ui.transfer_appearance", &mut transfer).with_help(tr!("ui.transfer_appearance_tip"))]);
         if transfer {
@@ -1689,6 +1700,8 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         } else {
             d.extra.insert("transfer_appearance".into(), json!(false));
         }
+    } else {
+        d.extra.remove("transfer_appearance");
     }
     enter
 }

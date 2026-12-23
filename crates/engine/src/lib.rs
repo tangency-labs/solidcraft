@@ -5536,6 +5536,9 @@ impl Session {
             let Some((prev_map, prev_names)) = previous_copies.get(&id) else {
                 continue;
             };
+            let transfer =
+                self.doc.feature(id).is_some_and(|f| f.transfer_appearance && matches!(f.kind, solidcraft_doc::FeatureKind::Pattern { .. }));
+            let mut new_copies = std::collections::HashSet::new();
             for (copy, source) in pairs {
                 let existed = match prev_map {
                     Some(map) => map.get(&copy).is_some_and(|old| old == &source),
@@ -5543,6 +5546,9 @@ impl Session {
                 };
                 if existed {
                     continue;
+                }
+                if transfer {
+                    new_copies.insert(copy.clone());
                 }
                 let config_governs_appearance = self.doc.configs.active.is_some()
                     && self.doc.configs.columns.iter().any(|col| matches!(col, solidcraft_doc::config::Column::Appearance(name) if name == &copy));
@@ -5571,6 +5577,15 @@ impl Session {
                     self.doc_mut().collision_shapes.insert(copy, shape);
                     changed = true;
                 }
+            }
+            // Only newly emitted instances inherit. A repaint or a deliberate clear on
+            // an existing instance survives dimension and count edits.
+            if !new_copies.is_empty() {
+                let before = self.doc.appearances.faces.len();
+                if let Err(error) = cmd::transfer_appearance(self, id, Some(&new_copies)) {
+                    log::warn!("Could not copy face appearances to new instances: {error}");
+                }
+                changed |= before != self.doc.appearances.faces.len();
             }
         }
         if changed {

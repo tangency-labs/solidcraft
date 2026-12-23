@@ -84,7 +84,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          type?: base|edge|contour (default from the inputs). \
          Thickness, K-factor and bend radius come from the rule (sheet.manage_rules); passing them here is refused \
          (but an edge flange's own k_factor), and so is the corner or bend relief, k_factor or bend_allowance on a base or contour flange",
-        feature_common_doc!(),
+        feature_common_doc!(transfer_appearance), feature_common_doc!(),
     )),
     CommandSpec::new("sheet.path_flange", "Path Flange", crate::checked!("sheet.path_flange", path_flange)).begins_edit()
         .at("SHEET METAL", "CREATE")

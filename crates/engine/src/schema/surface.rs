@@ -108,6 +108,9 @@ fn bodies_required(schema: &mut Schema) {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = bodies_required)]
 pub struct StitchParams {
+    /// Copy unambiguous source face appearances to the sewn faces. Defaults to true on creation.
+    #[serde(default)]
+    pub transfer_appearance: Option<bool>,
     // Optional in the type, required in the schema: left out, the handler refuses the call with
     // its own message ("`bodies` must list bodies"), which the contract gives `null` and `[]`.
     #[serde(default, deserialize_with = "surface_bodies")]
@@ -131,6 +134,9 @@ pub struct StitchParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct UnstitchParams {
+    /// Copy unambiguous source face appearances to the detached faces. Defaults to true on creation.
+    #[serde(default)]
+    pub transfer_appearance: Option<bool>,
     /// The body, by name.
     #[serde(deserialize_with = "body_name")]
     pub body: String,

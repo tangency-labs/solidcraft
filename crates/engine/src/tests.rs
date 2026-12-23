@@ -9901,6 +9901,136 @@ fn face_count_in_color(s: &mut Session, body: &str, color: &str) -> usize {
     painted
 }
 
+fn plate_with_painted_top() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":20,"height":10,"body_name":"Plate"}));
+    run(&mut s, "appearance.assign", json!({"bodies":["Plate"],"color":"#cc542e"}));
+    run(&mut s, "appearance.assign", json!({"body":"Plate","faces":[[10,10,10]],"color":"#297acd"}));
+    s
+}
+
+#[test]
+fn transfer_appearance_stitch_keeps_the_returning_faces_current_paint() {
+    for enabled in [true, false] {
+        let mut s = plate_with_painted_top();
+        let mut detach = json!({"body":"Plate","faces":[[10,10,10]],"body_name":"Lid"});
+        let mut sew = json!({"bodies":["Plate","Lid"]});
+        if !enabled {
+            detach["transfer_appearance"] = json!(false);
+            sew["transfer_appearance"] = json!(false);
+        }
+        run(&mut s, "surface.unstitch", detach);
+        assert_eq!(face_count_in_color(&mut s, "Lid", "#297acd"), usize::from(enabled));
+        run(&mut s, "appearance.assign", json!({"body":"Lid","faces":[[10,10,10]],"color":"#29cd7a"}));
+        run(&mut s, "surface.stitch", sew);
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_eq!(face_count_in_color(&mut reopened, "Plate", "#29cd7a"), usize::from(enabled));
+        assert_eq!(face_count_in_color(&mut reopened, "Plate", "#cc542e"), 5);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(face_count_in_color(&mut s, "Lid", "#29cd7a"), 1);
+        if enabled {
+            run(&mut s, "appearance.assign", json!({"body":"Lid","faces":[[10,10,10]]}));
+            run(&mut s, "surface.stitch", json!({"bodies":["Plate","Lid"]}));
+            assert_eq!(face_count_in_color(&mut s, "Plate", "#cc542e"), 6);
+        }
+    }
+}
+
+#[test]
+fn transfer_appearance_body_copies_keep_only_explicit_face_paint() {
+    for (command, p) in [
+        ("solid.move", json!({"bodies":["Plate"],"translate":[70,0,0],"copy":true})),
+        ("solid.pattern.rectangular", json!({"bodies":["Plate"],"dir1":[1,0,0],"count1":2,"spacing1":70,"name":"Pat"})),
+    ] {
+        for enabled in [true, false] {
+            let mut s = plate_with_painted_top();
+            let mut args = p.clone();
+            if !enabled {
+                args["transfer_appearance"] = json!(false);
+            }
+            run(&mut s, command, args);
+            assert_eq!(face_count_in_color(&mut s, "Plate (2)", "#297acd"), usize::from(enabled), "{command}");
+            run(&mut s, "appearance.assign", json!({"bodies":["Plate (2)"],"color":"#228833"}));
+            assert_eq!(face_count_in_color(&mut s, "Plate (2)", "#228833"), 6 - usize::from(enabled));
+            assert_eq!(face_count_in_color(&mut s, "Plate", "#297acd"), 1);
+            if command == "solid.pattern.rectangular" {
+                run(&mut s, "appearance.assign", json!({"body":"Plate (2)","faces":[[80,10,10]],"color":"#123456"}));
+                let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+                run(&mut reopened, "timeline.edit", json!({"feature":"Pat","set":{"pattern":{"count1":"3"}}}));
+                assert_eq!(face_count_in_color(&mut reopened, "Plate (2)", "#123456"), 1);
+                assert_eq!(face_count_in_color(&mut reopened, "Plate (3)", "#297acd"), usize::from(enabled));
+            }
+        }
+    }
+}
+
+#[test]
+fn transfer_appearance_surface_blends_use_only_an_agreed_finish() {
+    for (cmd, size) in [("surface.fillet", "radius"), ("surface.chamfer", "distance")] {
+        for (second, enabled, blue) in [("#297acd", true, 3), ("#e33129", true, 1), ("#297acd", false, 1)] {
+            let mut s = Session::default();
+            for (name, plane, pt, color) in [("A", "XY", [0, -5, 0], "#297acd"), ("B", "XZ", [0, 0, 5], second)] {
+                run(&mut s, "sketch.create", json!({"plane":plane,"name":name}));
+                run(&mut s, "sketch.rectangle.two_point", json!({"p0":[-10,-10],"p1":[10,10]}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.patch", json!({"sketch":name,"body_name":name}));
+                run(&mut s, "appearance.assign", json!({"body":name,"faces":[pt],"color":color}));
+            }
+            let mut args = json!({"a":{"body":"A","point":[0,-5,0]},"b":{"body":"B","point":[0,0,5]}});
+            args[size] = json!(2);
+            if !enabled {
+                args["transfer_appearance"] = json!(false);
+            }
+            run(&mut s, cmd, args);
+            assert_eq!(face_count_in_color(&mut s, "A", "#297acd"), blue, "{cmd}");
+            if second != "#297acd" {
+                assert_eq!(face_count_in_color(&mut s, "A", second), 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn transfer_appearance_flange_follows_each_sheet_side_even_when_flipped() {
+    for (flip, enabled) in [(false, true), (true, true), (false, false)] {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name":"T2","thickness":"2 mm","k_factor":0.5,"bend_radius":"1 mm","gap":"0.5 mm","active":true}));
+        run(&mut s, "sketch.create", json!({"plane":"XY","name":"Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[100,60]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch":"Base","body_name":"Plate"}));
+        for (z, color) in [(2, "#297acd"), (0, "#ffcc00")] {
+            run(&mut s, "appearance.assign", json!({"body":"Plate","faces":[[50,30,z]],"color":color}));
+        }
+        let mut args = json!({"edges":[[50,0,2]],"height":20,"flip":flip});
+        if !enabled {
+            args["transfer_appearance"] = json!(false);
+        }
+        run(&mut s, "sheet.flange", args);
+        let check = |s: &mut Session| {
+            let state = s.model.state();
+            let plate = state.body("Plate").unwrap();
+            let names = solidcraft_doc::naming::face_names(plate);
+            let faces = s.doc.authored_face_colors(plate);
+            assert_eq!(faces.len(), if enabled { 6 } else { 2 }, "{faces:?}");
+            for (i, look) in faces {
+                let name = &names[i];
+                let blue = if name.contains(":bend.") {
+                    name.contains(":bend.outer:") == flip
+                } else {
+                    assert!(name.contains(":top") || name.contains(":bottom"), "{name}");
+                    name.contains(":top")
+                };
+                assert_eq!(look.color, if blue { [41, 122, 205] } else { [255, 204, 0] }, "{name}, flip {flip}");
+            }
+        };
+        check(&mut s);
+        run(&mut s, "sheet.unfold", json!({}));
+        run(&mut s, "sheet.refold", json!({}));
+        check(&mut s);
+    }
+}
+
 #[test]
 fn a_split_piece_follows_its_body_repaint_but_keeps_explicit_face_paint() {
     let mut s = Session::default();

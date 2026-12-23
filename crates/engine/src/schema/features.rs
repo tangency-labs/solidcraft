@@ -1847,6 +1847,9 @@ pub enum MoveMatrix {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MoveParams {
+    /// Copy unambiguous source face appearances to body copies. Defaults to true on creation.
+    #[serde(default)]
+    pub transfer_appearance: Option<bool>,
     /// Bodies to move or copy. May be omitted when copying only components.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "StringList")]
@@ -2024,6 +2027,9 @@ fn skipped_pattern_members_schema(_: &mut SchemaGenerator) -> Schema {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = rectangular_required)]
 pub struct PatternRectangularParams {
+    /// Copy unambiguous source face appearances to separate body instances. Defaults to true on creation.
+    #[serde(default)]
+    pub transfer_appearance: Option<bool>,
     /// Copy name template: {i} is the copy index, {j} the body within a feature copy.
     /// Multiple new bodies per feature copy require {j}. Originals keep their names.
     #[serde(default, skip_serializing_if = "Option::is_none")]

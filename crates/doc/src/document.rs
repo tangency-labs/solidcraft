@@ -7206,6 +7206,10 @@ pub struct Feature {
     /// (saved before then) names its changed plates' faces from geometry, as older builds did.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plate_face_history: bool,
+    /// Preserve source face identities on Stitch and paint newly added rectangular pattern
+    /// instances. Older features keep their original names and copy behaviour.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub transfer_appearance: bool,
     /// Read closed-shell `SHELL_BASED_SURFACE_MODEL` entities in an `Import` feature as closed
     /// surface bodies rather than solids (`format/pending/import-closed-surface-models.rs`,
     /// #35269). Set on new STEP imports; absent (`false`) in designs saved before it, which keep
@@ -10335,6 +10339,7 @@ impl Document {
             name_kept_by: None,
             section_face_order: false,
             plate_face_history: false,
+            transfer_appearance: false,
             closed_surface_models,
             pattern_names_in_order: false,
             made_component: None,

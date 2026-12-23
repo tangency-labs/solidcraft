@@ -1,14 +1,14 @@
 //! Copy appearances once, from exact feature history. The copies are ordinary face
 //! assignments, so repainting or clearing one later works like any other face edit.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use solidcraft_kernel::history::FaceOrigin;
 
 use super::Look;
 use crate::lineage::{Lineage, Operand};
 use crate::naming::NamingOrigin;
-use crate::{Document, FeatureKind, ModelBody, ProfileSel};
+use crate::{Document, FeatureKind, ModelBody, ModelState, ProfileSel};
 
 /// No colour is preferable to picking the first of several incompatible sources.
 fn agreed<'a>(mut looks: impl Iterator<Item = &'a Look>) -> Option<&'a Look> {
@@ -99,6 +99,10 @@ struct Transfer<'a> {
 }
 
 impl Transfer<'_> {
+    fn surface_blend(&self) -> bool {
+        matches!(self.origin.feature.kind, FeatureKind::SurfaceFillet { .. } | FeatureKind::SurfaceChamfer { .. })
+    }
+
     fn colors(&self, lineage: &Lineage, depth: usize) -> Vec<Option<Look>> {
         // Intermediate bodies (for example a cut before separation into lumps)
         // have a history of their own. Never follow unbounded chains.
@@ -140,16 +144,36 @@ impl Transfer<'_> {
                 }
                 op => {
                     let source = sources.get(&operand)?;
+                    // Separate copies inherit their body look independently. Baking
+                    // that fallback into every face would prevent a later repaint.
+                    if matches!(op, Operand::Copy { .. })
+                        && matches!(self.origin.feature.kind, FeatureKind::Pattern { .. } | FeatureKind::Move { .. })
+                    {
+                        return source.faces.get(&face);
+                    }
                     // A face on the same body keeps its assignment. A new split piece
                     // needs a copy of explicit face paint, but follows its own body look.
-                    if matches!(op, Operand::Body(_) | Operand::Historical(_)) && source.body.definition_name() == self.output {
+                    let seam = depth > 0 && self.surface_blend();
+                    if !seam && matches!(op, Operand::Body(_) | Operand::Historical(_)) && source.body.definition_name() == self.output {
                         return None;
                     }
                     source.face(face)
                 }
             },
             FaceOrigin::Offset { operand, face } => sources.get(&operand)?.face(face),
-            FaceOrigin::Edge { operand, edge } => sources.get(&operand)?.edge(edge),
+            FaceOrigin::Edge { operand, edge } => {
+                // A surface round or bevel replaces the seam of an intermediate
+                // sewn sheet. Its adjacent faces already refer to the two inputs.
+                if self.surface_blend()
+                    && let Some(colors) = stages.get(&operand)
+                {
+                    let Operand::Stage(stage) = lineage.operands.get(operand)?.as_ref() else { return None };
+                    let topology = stage.body.body.topology();
+                    let uses = topology.edge_uses(edge)?;
+                    return agreed(uses.filter_map(|u| colors.get(u.face as usize)?.as_ref()));
+                }
+                sources.get(&operand)?.edge(edge)
+            }
             FaceOrigin::Profile { .. } | FaceOrigin::Cap { .. } => self.profile.as_ref(),
         };
         lineage
@@ -165,9 +189,105 @@ impl Transfer<'_> {
     }
 }
 
+/// A flange is named after the rim it stands on. Its finish comes from the
+/// two panel caps instead. Bend direction determines which side is outside.
+fn flange_colors(doc: &Document, origin: &NamingOrigin, result: &ModelState, body: &ModelBody) -> Option<Vec<Option<Look>>> {
+    use crate::sheet_surface_convert::{PanelMade, SheetPart};
+    let before = origin.before.surface_sheets.iter().find(|s| s.body == body.name)?;
+    let sheet = result.surface_sheets.iter().find(|s| s.body == body.name)?;
+    let source = origin.before.body(&body.name)?;
+    let paint: HashMap<_, _> = doc.face_colors(source).into_iter().collect();
+    if paint.is_empty() || sheet.parts.len() != body.body.face_count() || before.parts.len() != source.body.face_count() {
+        return None;
+    }
+    // A divided cap only supplies a finish if all its pieces agree.
+    let mut caps = HashMap::new();
+    for (i, part) in before.parts.iter().enumerate() {
+        if let Some(SheetPart::Cap { panel, surface }) = part.as_ref().map(|p| &p.part) {
+            let look = paint.get(&i);
+            caps.entry((panel.as_str(), *surface))
+                .and_modify(|old| {
+                    if *old != look {
+                        *old = None;
+                    }
+                })
+                .or_insert(look);
+        }
+    }
+    let parents: HashMap<_, _> = sheet
+        .sheet
+        .joints
+        .iter()
+        .filter_map(|joint| {
+            let solidcraft_feature_sheet_metal::JointKind::Bend(bend) = &joint.kind else { return None };
+            let parent = sheet.sheet.panels.get(joint.a.panel)?.name.as_str();
+            let child = sheet.sheet.panels.get(joint.b.panel)?.name.as_str();
+            Some((child, (parent, bend.toward_material)))
+        })
+        .collect();
+    let made: HashSet<_> = sheet
+        .recipes
+        .iter()
+        .filter_map(|(name, recipe)| matches!(recipe, PanelMade::Bend { feature, .. } if *feature == origin.feature.id).then_some(name.as_str()))
+        .collect();
+    Some(
+        sheet
+            .parts
+            .iter()
+            .map(|part| {
+                let (panel, side) = match &part.as_ref()?.part {
+                    SheetPart::Cap { panel, surface } => (panel.as_str(), *surface),
+                    SheetPart::Bend { panel, outer } => (panel.as_str(), *outer == parents.get(panel.as_str())?.1),
+                    _ => return None,
+                };
+                if !made.contains(panel) {
+                    return None;
+                }
+                // A chain of bends made by this one command can share the same parent cap.
+                let mut at = panel;
+                for _ in 0..made.len() {
+                    at = parents.get(at)?.0;
+                    if !made.contains(at) {
+                        return caps.get(&(at, side))?.cloned();
+                    }
+                }
+                None
+            })
+            .collect(),
+    )
+}
+
 impl Document {
+    /// An unstitched face can return to its old body under its original name.
+    /// Drop only dormant paint on these exact faces before copying their current
+    /// finish. This also honours a deliberate clear while the face was detached.
+    pub fn forget_returned_face_paint(&mut self, state: &ModelState, feature: u64) {
+        for body in &state.bodies {
+            let Some(origin) = body.names.origin.as_deref().filter(|o| o.feature.id == feature) else { continue };
+            let Some(previous) = origin.before.body(&body.name) else { continue };
+            let Some(lineage) = body.names.lineage.as_deref() else { continue };
+            let old = crate::naming::face_names(previous);
+            let kept: HashSet<_> = old.iter().collect();
+            let names = crate::naming::names(body);
+            let mut returned = HashSet::new();
+            for (i, face) in lineage.history.faces.iter().enumerate() {
+                let [FaceOrigin::Face { operand, .. }] = face.origins.as_slice() else { continue };
+                if matches!(lineage.operands.get(*operand).map(|op| op.as_ref()), Some(Operand::Body(from)) if *from != body.name)
+                    && names.verified(i)
+                    && let Some(name) = names.faces.get(i)
+                    && !kept.contains(name)
+                {
+                    returned.insert(name);
+                }
+            }
+            self.appearances
+                .faces
+                .retain(|f| f.strict_name || f.body != body.definition_name() || !f.name.as_ref().is_some_and(|name| returned.contains(name)));
+        }
+    }
+
     /// New faces with a single source appearance, excluding existing face assignments.
-    pub fn transferred_face_colors(&self, body: &ModelBody, feature: u64) -> Vec<(usize, Look)> {
+    pub fn transferred_face_colors(&self, body: &ModelBody, feature: u64, result: &ModelState) -> Vec<(usize, Look)> {
         let Some(origin) = body.names.origin.as_deref().filter(|o| o.feature.id == feature) else { return Vec::new() };
         let Some(lineage) = body.names.lineage.as_deref() else { return Vec::new() };
         if body.body.is_mesh() || lineage.history.faces.len() != body.body.face_count() {
@@ -184,7 +304,11 @@ impl Document {
             _ => body.split_from.as_deref().unwrap_or(output),
         };
         let transfer = Transfer { doc: self, origin, target, output, profile: profile_look(self, origin, target) };
-        let mut colors = transfer.colors(lineage, 0);
+        let mut colors = if matches!(origin.feature.kind, FeatureKind::SheetFlange { .. }) {
+            flange_colors(self, origin, result, body).unwrap_or_default()
+        } else {
+            transfer.colors(lineage, 0)
+        };
         if colors.iter().all(Option::is_none) {
             return Vec::new();
         }
