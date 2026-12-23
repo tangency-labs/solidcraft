@@ -4312,12 +4312,26 @@ fn a_void_of_no_volume_is_left_out() {
     let s = one_solid(&w.file(&[solid]));
     assert_eq!(counts(&s.brep), [2, 1, 6, 12, 8]);
     assert!(s.notes.iter().any(|n| n.starts_with("1 voids of no volume left out")), "{:?}", s.notes);
+    // The four faces are named once, together.
+    let gone: Vec<_> = s.notes.iter().filter(|n| n.contains("not imported")).collect();
+    assert_eq!(gone.len(), 1, "{:?}", s.notes);
+    assert!(gone[0].starts_with("4 faces not imported: its flat void shell"), "{gone:?}");
     for face in faces {
-        let prefix = format!("face #{face} not imported:");
-        let notes: Vec<_> = s.notes.iter().filter(|n| n.starts_with(&prefix)).collect();
-        assert_eq!(notes.len(), 1, "{:?}", s.notes);
-        assert!(notes[0].contains("flat void shell"), "{:?}", notes);
+        assert!(gone[0].contains(&format!("#{face}")), "{gone:?}");
     }
+}
+
+/// Sixty faces left out for one reason are one note, naming ten of them; a face with a reason of its
+/// own and the other notes keep their text and order.
+#[test]
+fn faces_left_out_for_one_reason_share_a_note() {
+    let mut notes = vec!["gap healed".to_string()];
+    notes.extend((1..=60).map(|id| format!("face #{id} not imported: no area")));
+    notes.insert(3, "face #99 not imported: flat".to_string());
+    notes.push("1 void left out".to_string());
+    let named = (1..=10).map(|id| format!("#{id}")).collect::<Vec<_>>().join(", ");
+    let shared = format!("60 faces not imported: no area (faces {named} and 50 more)");
+    assert_eq!(one_note_per_reason(notes), ["gap healed", shared.as_str(), "face #99 not imported: flat", "1 void left out"]);
 }
 
 fn tetrahedron_with_doubled_voids(triangles: &[([usize; 3], V)]) -> Solid {
@@ -11362,4 +11376,95 @@ fn a_small_cylinder_far_from_the_origin_reads_back_from_step_valid() {
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// A solid read from `w`'s closed shell of `faces`: the body, its faces and volume.
+fn read_shell(mut w: W, faces: &[u64]) -> (solidcore_ops::body::Body, usize, f64) {
+    let shell = closed_shell(&mut w, faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('Part',#{shell})"));
+    let s = one_solid(&w.file(&[solid]));
+    assert!(!s.sheet, "{:?}", s.notes);
+    let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+    let volume = body.mass_properties(1e-6).unwrap().volume;
+    (body, s.brep.faces.len(), volume)
+}
+
+/// #37222: a face's inner bound that walks lines branching from a point (a Y, a cross, a branch
+/// off a branch) out and back encloses nothing: the block is the plain 20 x 20 x 10 block.
+#[test]
+fn a_branched_slit_in_a_face_takes_nothing_from_it() {
+    let at = [[5.0, 5.0, 10.0], [8.0, 5.0, 10.0], [10.0, 7.0, 10.0], [10.0, 3.0, 10.0], [8.0, 9.0, 10.0], [12.0, 9.0, 10.0]];
+    // each branch by its two ends, then the walk: a branch by its place, out or back
+    let y = (vec![(0, 1), (1, 2), (1, 3)], vec![(0, true), (1, true), (1, false), (2, true), (2, false), (0, false)]);
+    let cross =
+        (vec![(0, 1), (1, 2), (1, 3), (1, 4)], vec![(1, true), (1, false), (0, false), (0, true), (2, true), (2, false), (3, true), (3, false)]);
+    let twice =
+        (vec![(0, 1), (1, 2), (1, 3), (2, 5)], vec![(0, true), (2, true), (2, false), (1, true), (3, true), (3, false), (1, false), (0, false)]);
+    for (label, (branches, walk)) in [("Y", y), ("cross", cross), ("branch off a branch", twice)] {
+        let mut w = W::default();
+        let faces = box_faces(&mut w, [0.0; 3], [20.0, 20.0, 10.0], BoxStyle::default(), &mut |w, side| {
+            if side < 0.0 {
+                return Vec::new();
+            }
+            let vs: Vec<(u64, V)> = at.iter().map(|&p| (w.vertex(p), p)).collect();
+            let edges: Vec<u64> = branches.iter().map(|&(a, b): &(usize, usize)| w.line_edge(vs[a], vs[b], true, 1.0)).collect();
+            let oes: Vec<u64> = walk.iter().map(|&(e, out): &(usize, bool)| w.oe(edges[e], out)).collect();
+            vec![w.bound(&oes, false, true)]
+        });
+        let (body, faces, volume) = read_shell(w, &faces);
+        assert_eq!(faces, 6, "{label}");
+        let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{label}: {report}");
+        assert!((volume - 4000.0).abs() < 1e-6, "{label}: {volume}");
+    }
+}
+
+/// #37222: a cavity of triangular section (4 wide, 6 deep, 10 long: 120 mm³) whose upper edge
+/// lies in the block's top face, that line written as one, two or three pieces, each with an edge
+/// for either side of the cavity. The top face's inner bound walks out on one side's edges and
+/// back on the other's. With that bound left out no edge joins the cavity to the block, so the
+/// shell the file wrote is two; the import splits it after this read, whichever way it is written.
+#[test]
+fn a_cavity_touching_a_face_along_a_line_in_pieces_keeps_the_face() {
+    for cuts in [vec![], vec![9.0], vec![7.0, 12.0]] {
+        let mut w = W::default();
+        let line: Vec<(u64, V)> = [5.0].iter().chain(&cuts).chain(&[15.0]).map(|&x| [x, 10.0, 10.0]).map(|p| (w.vertex(p), p)).collect();
+        // The cavity's two sides' own edges on the line.
+        let mut twins = [Vec::new(), Vec::new()];
+        for side in &mut twins {
+            for ends in line.windows(2) {
+                side.push(w.line_edge(ends[0], ends[1], true, 1.0));
+            }
+        }
+        let [x, y] = twins;
+        let mut faces = box_faces(&mut w, [0.0; 3], [20.0, 20.0, 10.0], BoxStyle::default(), &mut |w, side| {
+            if side < 0.0 {
+                return Vec::new();
+            }
+            let out: Vec<u64> = y.iter().map(|&e| w.oe(e, true)).collect();
+            let back: Vec<u64> = x.iter().rev().map(|&e| w.oe(e, false)).collect();
+            vec![w.bound(&[out, back].concat(), false, true)]
+        });
+        let low: Vec<(u64, V)> = [[5.0, 8.0, 4.0], [15.0, 8.0, 4.0], [5.0, 12.0, 4.0], [15.0, 12.0, 4.0]].map(|p| (w.vertex(p), p)).to_vec();
+        let (start, end) = (line[0], line[line.len() - 1]);
+        let [a, b, c, d] = [(low[0], low[1]), (low[2], low[3]), (low[0], low[2]), (low[1], low[3])].map(|(p, q)| w.line_edge(p, q, true, 1.0));
+        let [a0, a1, b0, b1] = [(start, low[0]), (end, low[1]), (start, low[2]), (end, low[3])].map(|(p, q)| w.line_edge(p, q, true, 1.0));
+        let along = |es: &[u64]| es.iter().map(|&e| (e, true)).collect::<Vec<_>>();
+        let against = |es: &[u64]| es.iter().rev().map(|&e| (e, false)).collect::<Vec<_>>();
+        // Each face's normal points out of the part, into the cavity.
+        for (ring, origin, normal, x_axis) in [
+            ([along(&x), vec![(a1, true), (a, false), (a0, false)]].concat(), low[0].1, [0.0, 6.0, -2.0], [1.0, 0.0, 0.0]),
+            ([against(&y), vec![(b0, true), (b, true), (b1, false)]].concat(), low[2].1, [0.0, -6.0, -2.0], [1.0, 0.0, 0.0]),
+            (vec![(a, true), (d, true), (b, false), (c, false)], low[0].1, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+            (vec![(a0, true), (c, true), (b0, false)], low[0].1, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            (vec![(b1, true), (d, false), (a1, false)], low[1].1, [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        ] {
+            let oes: Vec<u64> = ring.iter().map(|&(e, forward)| w.oe(e, forward)).collect();
+            let (bound, plane) = (w.bound(&oes, true, true), w.plane(origin, normal, x_axis));
+            faces.push(w.face(&[bound], plane, true));
+        }
+        let (_, count, volume) = read_shell(w, &faces);
+        assert_eq!(count, 11, "cuts {cuts:?}");
+        assert!((volume - 3880.0).abs() < 1e-6, "cuts {cuts:?}: {volume}");
+    }
 }

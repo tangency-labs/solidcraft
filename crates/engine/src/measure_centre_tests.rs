@@ -643,6 +643,75 @@ fn two_bodies_measure_the_distance_between_the_bodies() {
     assert!(r.get("closest_exact").is_none(), "{r}");
 }
 
+/// A point and a whole body measure to the body's exact faces, not to its display mesh (#34560).
+/// The point (20, 10, 20) is 30 from the centre of a ball of radius 10, so 20 from the ball at a
+/// third of the way out; the mesh puts it at 20.0139. It is (30, 40) across from the axis of a post
+/// of radius 10, so 50 - 10 = 40 from its side. A corner inside the ball, 5 from its centre, is 5
+/// from its surface. Each reads the same from either end, for a construction point and a vertex.
+#[test]
+fn a_point_measures_to_the_exact_faces_of_a_whole_body() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 10, "center": [0, 0, 0], "operation": "new", "body_name": "Ball"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 40, "base": [50, 50, 0], "operation": "new", "body_name": "Post"}));
+    run(&mut s, "solid.box", json!({"corner": [20, 10, 20], "length": 1, "width": 1, "height": 1, "operation": "new", "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 3, 4], "length": 1, "width": 1, "height": 1, "operation": "new", "body_name": "Inner"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 20, "name": "PX"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": 10, "name": "PY"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 20, "name": "PZ"}));
+    run(&mut s, "construct.point.three_planes", json!({"a": "PX", "b": "PY", "c": "PZ", "name": "Q"}));
+    let body = |name: &str| json!({"type": "body", "name": name});
+    let construction = json!({"type": "construction_point", "name": "Q"});
+    let vertex = json!({"type": "vertex", "body": "Block", "point": [20, 10, 20]});
+    let inner = json!({"type": "vertex", "body": "Inner", "point": [0, 3, 4]});
+    let ball_face = json!({"type": "face", "body": "Ball", "point": [0, 0, 10]});
+    let q = Vec3::new(20.0, 10.0, 20.0);
+    let on_post = Vec3::new(44.0, 42.0, 20.0);
+    for (point, at, other, want, nearest) in [
+        (&construction, q, body("Ball"), 20.0, q * (1.0 / 3.0)),
+        (&vertex, q, body("Ball"), 20.0, q * (1.0 / 3.0)),
+        (&construction, q, body("Post"), 40.0, on_post),
+        (&vertex, q, body("Post"), 40.0, on_post),
+        (&inner, Vec3::new(0.0, 3.0, 4.0), body("Ball"), 5.0, Vec3::new(0.0, 6.0, 8.0)),
+        // A construction point reads one face exactly too, as a vertex does.
+        (&construction, q, ball_face, 20.0, q * (1.0 / 3.0)),
+    ] {
+        for (items, from, to) in [(vec![point.clone(), other.clone()], at, nearest), (vec![other.clone(), point.clone()], nearest, at)] {
+            let r = measure(&mut s, items);
+            assert!(close(&r["distance_mm"], want, 1e-9) && close(&r["min"], want, 1e-9), "{r}");
+            assert!(r.get("closest_exact").is_none(), "{r}");
+            let end = |key: &str| serde_json::from_value::<Vec3>(r[key].clone()).unwrap();
+            assert!(end("from").dist(from) < 1e-6 && end("to").dist(to) < 1e-6, "{r}");
+        }
+    }
+    // Where the kernel's solve can't answer, the mesh does, and the reply says so.
+    let r = {
+        let _failing = crate::cmd::measure_sel::forced::fail();
+        measure(&mut s, vec![construction.clone(), body("Ball")])
+    };
+    assert!(close(&r["distance_mm"], 20.0, 0.05) && r["closest_exact"] == false, "{r}");
+}
+
+/// A mesh body's triangles are its geometry, so a point measures to them: the corner (20, 10, 20)
+/// comes nearest a 10 mm cube inserted from an STL at its corner (10, 10, 10), √(10² + 10²) away
+/// (#34560).
+#[test]
+fn a_point_measures_to_a_mesh_bodys_triangles() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-measure-point-mesh-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let stl = dir.join("cube.stl");
+    let mut cube = Session::default();
+    run(&mut cube, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0]}));
+    run(&mut cube, "file.export", json!({"path": stl.to_string_lossy()}));
+    let mut s = Session::default();
+    run(&mut s, "file.insert_mesh", json!({"path": stl.to_string_lossy()}));
+    let _ = std::fs::remove_dir_all(&dir);
+    run(&mut s, "solid.box", json!({"corner": [20, 10, 20], "length": 1, "width": 1, "height": 1, "operation": "new", "body_name": "Block"}));
+    let name = s.model.state().bodies.iter().find(|b| b.body.is_mesh()).map(|b| b.name.clone()).unwrap();
+    let vertex = json!({"type": "vertex", "body": "Block", "point": [20, 10, 20]});
+    let r = measure(&mut s, vec![vertex, json!({"type": "body", "name": name})]);
+    assert!(close(&r["distance_mm"], 200f64.sqrt(), 1e-5) && r.get("closest_exact").is_none(), "{r}");
+}
+
 /// A cylinder's top circle is as long as its circumference, in the same reply: the length
 /// comes from the exact circle, not from the polyline drawn for it, which runs inside it
 /// (#9086, the report's own cylinder).
