@@ -118,11 +118,14 @@ fn wall_occurrence_and_plane(schema: &mut Schema) {
     require(schema, "normal");
 }
 
-/// Check a cable, hose or wire route along a motion, on a copy: the design is not changed.
+/// The motion inputs that cannot accompany a single sample in the current pose.
+pub(crate) const MOTION_KEYS: [&str; 6] = ["study", "joint", "from", "to", "index", "samples"];
+
+/// Check a cable, hose or wire route in its current pose or along a motion, without changing the design.
 /// The route is either `anchors` given here, or a saved `route` by id or name — exactly one
 /// of the two.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields, transform = anchors_or_route)]
+#[schemars(deny_unknown_fields, transform = route_and_sampling)]
 pub struct RouteCheckParams {
     /// The route's anchors, in order along it: 2 to 64. Give these, or a saved `route` —
     /// not both, and not neither.
@@ -165,7 +168,9 @@ pub struct RouteCheckParams {
     /// the route's `lengths` and an `od`, and cannot be given with `against` (call twice to
     /// compare the sketch clearance with the solved cable's overlap). Poses the motion never
     /// reached, shapes that did not solve and bodies that did not build are reported as not
-    /// checked, never as clear. Leave `solved_against` out to skip the check.
+    /// checked, never as clear. Every body under the parts listed is checked, up to 256 bodies
+    /// in all; a body whose exact box stays apart from the cable's at a pose is cleared without
+    /// a kernel query. Leave `solved_against` out to skip the check.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Vec<PartRef>")]
     pub solved_against: Option<Vec<PartRef>>,
@@ -182,17 +187,31 @@ pub struct RouteCheckParams {
     /// lengths takes at every pose and reports its bends (`shape`). A saved route uses its own.
     #[serde(default)]
     pub lengths: Option<Vec<f64>>,
+    /// Take one sample where the parts are placed, ignoring uncaptured moves and exploded views.
+    /// Leave out `study`, `joint`, `from`, `to`, `index` and `samples`. Otherwise give a study
+    /// or a joint with both endpoints.
+    #[serde(default)]
+    pub current_pose: bool,
     #[serde(flatten)]
     pub motion: TraceMotionParams,
 }
 
-fn anchors_or_route(schema: &mut Schema) {
+fn route_and_sampling(schema: &mut Schema) {
     // `anchors: null` is treated as omitted for compatibility with existing callers.
     schema.insert(
         "oneOf".into(),
         json!([
             {"required": ["anchors"], "properties": {"anchors": {"type": "array"}}},
             {"required": ["route"]}
+        ]),
+    );
+    let motion = MOTION_KEYS.map(|key| json!({"required": [key]}));
+    schema.insert(
+        "anyOf".into(),
+        json!([
+            {"required": ["current_pose"], "properties": {"current_pose": {"enum": [true]}}, "not": {"anyOf": motion}},
+            {"required": ["study"], "properties": {"current_pose": {"enum": [false]}}, "not": {"required": ["joint"]}},
+            {"required": ["joint", "from", "to"], "properties": {"current_pose": {"enum": [false]}}, "not": {"required": ["study"]}}
         ]),
     );
 }
@@ -379,7 +398,7 @@ pub struct RouteClearance {
 pub struct RouteChecked {
     /// How many anchors the route lists.
     pub anchors: usize,
-    /// How many samples were taken.
+    /// How many samples were taken. One for `current_pose`, at sample 0.
     pub samples: usize,
     /// The straight polyline's length through the anchors at every sample, in mm: the anchors'
     /// reach, not the cable along its bends (`routed_mm` is that). `length`, `worst`,

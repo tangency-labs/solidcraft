@@ -146,6 +146,104 @@ fn a_single_rail_through_the_sections_middles_is_followed_as_the_centerline() {
     assert!((guided_volume - want).abs() > 1e-2 * want, "the guide rail was followed as a centerline: {guided_volume}");
 }
 
+/// The issue's command sequence, including the two planes normal to a fit-point spline.
+fn fit_point_centerline(end_radius: f64) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    let curve = run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [20, 4], [40, 0]]}))["curves"][0].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    for (name, t, radius) in [("Start", 0.0, 1.0), ("End", 1.0, end_radius)] {
+        let plane = format!("{name}Plane");
+        run(&mut s, "construct.plane.along_path", json!({"path": {"sketch": "Path", "curve": curve}, "t": t, "name": plane}));
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": name}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": radius}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    loft(&mut s, ["Start", "End"], "Bent", json!({"centerline": {"sketch": "Path", "curves": [curve]}})).unwrap();
+    s
+}
+
+/// Equal chord lengths give equal natural-cubic parameter intervals. On the first half,
+/// x=20t, y=6t-2t^3; the second half is its reflection. Thus L is twice the integral of
+/// sqrt(400+(6-6t^2)^2), 0<=t<=1. This independent quadrature is only a test oracle.
+/// Curvature is at most |y''|/20^2 = 12/400, so the radius is >=100/3, above both radii.
+fn fit_point_centerline_length() -> f64 {
+    let n = 4096;
+    let speed = |i: usize| {
+        let t = i as f64 / n as f64;
+        let dy = 6.0 - 6.0 * t * t;
+        (400.0 + dy * dy).sqrt()
+    };
+    let sum: f64 = (1..n).map(|i| speed(i) * if i % 2 == 0 { 2.0 } else { 4.0 }).sum();
+    2.0 * (speed(0) + sum + speed(n)) / (3.0 * n as f64)
+}
+
+#[test]
+fn equal_circles_loft_along_a_fit_point_spline() {
+    let s = fit_point_centerline(1.0);
+    let want = PI * fit_point_centerline_length();
+    let got = volume(&s, "Bent");
+    // Same relative fit allowance as the existing circular-centerline cases.
+    assert!((got - want).abs() < 1e-3 * want, "{got} vs {want}");
+    let world = s.world_state().unwrap();
+    let check = solidcraft_kernel::validity(&world.body("Bent").unwrap().body);
+    assert!(check.ok(), "{check:?}");
+    assert!(world.body("Bent").unwrap().body.is_manifold_solid().unwrap());
+    assert_eq!(s.model.state().bodies.len(), 1);
+    assert_eq!(solidcraft_kernel::measure(&world.body("Bent").unwrap().body).unwrap().shells, 1);
+}
+
+#[test]
+fn different_circles_loft_along_a_fit_point_spline() {
+    let s = fit_point_centerline(2.0);
+    let got = volume(&s, "Bent");
+    let lower = PI * fit_point_centerline_length();
+    assert!(got > lower && got < 4.0 * lower, "{got} outside ({lower}, {})", 4.0 * lower);
+}
+
+/// A spline that bends one way and then the other: the tube's volume is its circle times the
+/// spline's length, and its walls the circle's length times it.
+///
+/// The fit points are 25 apart, so the natural cubic has x = 20 t on each piece, and its y has the
+/// second derivatives 0, -48, 12, 0 at the points (4 a + b = -180, a + 4 b = 0): the length is
+/// the sum over the pieces of the integral of sqrt(400 + y'^2). The curvature is at most
+/// 48 / 400, far below the circle's 1.
+#[test]
+fn circles_loft_along_a_spline_that_bends_both_ways() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    let curve = run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [20, 15], [40, 0], [60, -15]]}))["curves"][0].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    for (name, t) in [("Start", 0.0), ("End", 1.0)] {
+        let plane = format!("{name}Plane");
+        run(&mut s, "construct.plane.along_path", json!({"path": {"sketch": "Path", "curve": curve}, "t": t, "name": plane}));
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": name}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 1}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    loft(&mut s, ["Start", "End"], "Swan", json!({"centerline": {"sketch": "Path", "curves": [curve]}})).unwrap();
+    let (y, bend) = ([0.0, 15.0, 0.0, -15.0], [0.0, -48.0, 12.0, 0.0]);
+    let n = 4096;
+    let mut length = 0.0;
+    for (y, bend) in y.windows(2).zip(bend.windows(2)) {
+        let speed = |i: usize| {
+            let t = i as f64 / n as f64;
+            let dy = y[1] - y[0] - (2.0 * bend[0] + bend[1]) / 6.0 + bend[0] * t + (bend[1] - bend[0]) * t * t / 2.0;
+            (400.0 + dy * dy).sqrt()
+        };
+        let sum: f64 = (1..n).map(|i| speed(i) * if i % 2 == 0 { 2.0 } else { 4.0 }).sum();
+        length += (speed(0) + sum + speed(n)) / (3.0 * n as f64);
+    }
+    let world = s.world_state().unwrap();
+    let body = &world.body("Swan").unwrap().body;
+    let built = solidcraft_kernel::measure(body).unwrap();
+    let (volume, area) = (PI * length, 2.0 * PI * length + 2.0 * PI);
+    assert!((built.volume - volume).abs() < 1e-5 * volume, "volume {} vs {volume}", built.volume);
+    assert!((built.area - area).abs() < 1e-5 * area, "area {} vs {area}", built.area);
+    let check = solidcraft_kernel::validity(body);
+    assert!(check.ok(), "{check:?}");
+}
+
 /// Breaking the centerline's curve keeps the loft along the whole of it.
 #[test]
 fn a_broken_centerline_curve_is_still_followed_whole() {
