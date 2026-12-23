@@ -2049,6 +2049,30 @@ pub struct PickedOutline {
     pub ends: Option<[usize; 2]>,
 }
 
+/// Which ends of edge `edge` (its index among body `body`'s edges, placed through `path`) a linear
+/// dimension on view `view` can measure from, in the order to try them: 0 its start, 1 its end. A
+/// detail view measures only from points inside its region (#37054), so an end outside is left out
+/// when the other is inside. Both for any other view, and for one that draws the model in another
+/// state (exploded, posed, another configuration), where the edge can lie elsewhere.
+pub fn ends_to_measure(s: &Session, view: u64, body: &str, edge: usize, path: &[u64]) -> Vec<usize> {
+    let inside = || {
+        let d = s.drawing(ADD).ok()?;
+        let resolved = d.resolve_view(view).ok()?;
+        let region = resolved.detail.as_ref()?;
+        let mut sessions = crate::drawing_view::ViewSessions::new(s);
+        if !std::ptr::eq(sessions.of_view(d, view), s) {
+            return None;
+        }
+        let ends = s.doc.edge_ends(&s.model, &EdgePick::Index { body: body.to_owned(), index: edge }, path).ok()?;
+        Some(ends.map(|p| region.contains(resolved.basis.to_local(p))))
+    };
+    match inside() {
+        Some([true, false]) => vec![0],
+        Some([false, true]) => vec![1],
+        _ => vec![0, 1],
+    }
+}
+
 /// The outline of face `face` (its index among body `body`'s faces, placed through `path`) that view
 /// `view` draws through `at_mm`, a point of the sheet in paper mm from its lower-left corner. The face
 /// is named once, on the placed design, as `drawing.dimension.add` names a picked face, then read on
