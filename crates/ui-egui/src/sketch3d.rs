@@ -132,6 +132,19 @@ impl DrawPlane {
     }
 }
 
+/// The command whose tool `id` runs as. A sketch started by 3D Sketch opens with 3D Line in it, so
+/// Line there, from the ribbon, a menu or a key, is that tool again, with its drawing plane (#37399).
+/// A sketch on a picked plane keeps Line as it is, also with 3D Sketch on.
+pub(crate) fn tool_command<'a>(app: &SolveApp, id: &'a str) -> &'a str {
+    if id != "sketch.line" {
+        return id;
+    }
+    let Some(sketch) = app.session.active_sketch else { return id };
+    let st = crate::open_meshing::session_world(&app.session);
+    let no_plane = st.sketch(sketch).is_some_and(|ss| ss.sketch.view.three_d && ss.sketch.view.no_plane_chosen);
+    if no_plane { LINE3D } else { id }
+}
+
 /// The drawing plane of `cmd`'s tool in a sketch whose plane has the unit normal `normal`: Tab's
 /// choice, or else the one the sketch plane is parallel to. None for every tool but 3D Line, and
 /// for a tilted sketch plane until Tab is pressed: clicks then land parallel to the sketch plane.
