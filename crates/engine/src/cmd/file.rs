@@ -3829,7 +3829,9 @@ fn write_bytes(
         bytes: bytes.len(),
         name: s.doc.name.clone(),
         kept_format: None,
-        warnings: cache_not_saved.as_ref().map(|message| vec![message.clone()]),
+        // Leaving the cache out while a sketch is open is expected and loses nothing, so it is
+        // reported in `cache_not_saved` alone and the save reads as the success it is (#37243).
+        warnings: cache_not_saved.as_ref().filter(|_| s.active_sketch.is_none()).map(|message| vec![message.clone()]),
         link_warning: None,
         cache_not_saved,
         // The file's copy left them out (`design_at`); the session keeps them (#11512).
@@ -11422,7 +11424,7 @@ Shape { geometry Box { size 2 2 2 } }",
     }
 
     #[test]
-    fn save_with_an_open_sketch_warns_only_when_bodies_can_be_left_out() {
+    fn save_with_an_open_sketch_reports_a_left_out_cache_without_a_warning() {
         let path = std::env::temp_dir().join(format!("solidcraft-open-sketch-cache-{}.sc", std::process::id()));
         let mut s = Session::default();
         let sketch = s.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].clone();
@@ -11439,6 +11441,23 @@ Shape { geometry Box { size 2 2 2 } }",
         let saved = s.execute("file.save", &json!({"path":path})).unwrap();
         let notice = saved["cache_not_saved"].as_str().unwrap_or_default();
         assert!(notice.contains("a sketch is being edited"), "{saved}");
+        assert!(saved.get("warnings").is_none(), "an open sketch is no problem to warn about (#37243): {saved}");
+
+        // So does a body that shows beside the open sketch. The file keeps both.
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("sketch.create", &json!({"plane":"XY"})).unwrap();
+        assert_eq!(s.model.state().bodies.len(), 1);
+        let saved = s.execute("file.save", &json!({"path":path})).unwrap();
+        assert!(saved["cache_not_saved"].as_str().is_some_and(|notice| notice.contains("a sketch is being edited")), "{saved}");
+        assert!(saved.get("warnings").is_none(), "{saved}");
+        let mut reopened = Session::default();
+        reopened.execute("doc.open", &json!({"path":path})).unwrap();
+        assert_eq!(reopened.doc.features.len(), s.doc.features.len());
+
+        // Once the sketch is finished, the save keeps the cache.
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let saved = s.execute("file.save", &json!({"path":path})).unwrap();
+        assert!(saved.get("cache_not_saved").is_none() && saved.get("warnings").is_none(), "{saved}");
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}.bak", path.display()));
     }
