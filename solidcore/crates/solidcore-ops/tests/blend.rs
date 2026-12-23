@@ -37429,6 +37429,131 @@ fn a_prism_shelled_open_at_its_variable_round_builds_from_either_end() {
     }
 }
 
+/// tangency-labs/solidcraft#38190: a round of a cubic radius law on a straight edge at the foot
+/// of a boss, and on the floor of a pocket, that ends at a corner with a curved side. The law,
+/// at most 3 on the edge, has a radius of 172 where it is run on 2.5 edge lengths past the ends,
+/// and the trace was carried that much further along the edge: the round was refused, where a
+/// round of one radius was built.
+///
+/// The part is 48 long between its corners and 22 wide; its ends are arcs of radius 61 through
+/// the corners, their centres 60 back from them (11, 60, 61), so at `v` off the edge the end wall
+/// stands at `X(v) = 24 - 60 + sqrt(61^2 - (11 ± v)^2)`, `+` outside the boss and `-` inside the
+/// pocket. The round fills the corner up to the lower side of the ball of radius `r(t)` that
+/// touches both planes, its centre `(t, r, r)` over the edge's `t`. A point `(x, v, z)` of that
+/// ball's envelope is on the ball and on the plane its motion `(1, r', r')` gives:
+///   `(x - t)^2 + (v - r)^2 + (z - r)^2 = r^2`, `x - t + r' (v - r) + r' (z - r) = -r r'`,
+/// so `t = x + r' (v + z - r)` and `z = r - sqrt(r^2 - (v - r)^2 - (x - t)^2)`, solved by
+/// repeating the two (`r'` is under 0.3 here). The volume is `∫∫ z dx dv` over
+/// `|x| <= X(v)`, `v` from 0 to the contact.
+#[test]
+fn a_law_round_ending_at_a_corner_with_a_curved_side_builds() {
+    use solidcore_ops::affine::translation;
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+
+    const KNOTS: [f64; 9] = [0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0];
+    const RADII: [f64; 5] = [1.2, 2.8, 3.6, 1.5, 0.9];
+
+    all_fixes();
+    // the law at `x` along the edge from its middle, by de Boor's recurrence, each end's cubic
+    // continued past it
+    let law = |x: f64| -> f64 {
+        let t = (x + 24.0) / 48.0;
+        let span = if t < 0.5 { 3 } else { 4 };
+        let mut d = [0.0; 4];
+        d.copy_from_slice(&RADII[span - 3..=span]);
+        for r in 1..=3 {
+            for j in (r..=3).rev() {
+                let (lo, hi) = (KNOTS[j + span - 3], KNOTS[j + 1 + span - r]);
+                let a = (t - lo) / (hi - lo);
+                d[j] = (1.0 - a) * d[j - 1] + a * d[j];
+            }
+        }
+        d[3]
+    };
+    let slope = |x: f64| (law(x + 1e-4) - law(x - 1e-4)) / 2e-4;
+    let height = |x: f64, v: f64| -> f64 {
+        let (mut t, mut z) = (x, 0.0);
+        for _ in 0..60 {
+            let r = law(t);
+            if v >= r {
+                return 0.0;
+            }
+            z = r - (r * r - (v - r).powi(2) - (x - t).powi(2)).max(0.0).sqrt();
+            let next = x + slope(t) * (v + z - r);
+            if (next - t).abs() < 1e-11 {
+                break;
+            }
+            t = next;
+        }
+        z
+    };
+    // Midpoint sums, v = 3.6 s^2 (no radius is over the largest control radius): the square
+    // root z leaves the wall with is smooth in s, so the error falls by 4 as n doubles.
+    let sum = |side: f64, n: u32| -> f64 {
+        let step = 1.0 / f64::from(n);
+        let mut total = 0.0;
+        for i in 0..n {
+            let s = (f64::from(i) + 0.5) * step;
+            let v = 3.6 * s * s;
+            let end = 24.0 - 60.0 + (61.0_f64.powi(2) - (11.0 + side * v).powi(2)).sqrt();
+            let row: f64 = (0..n)
+                .map(|j| height(end * (2.0 * (f64::from(j) + 0.5) * step - 1.0), v))
+                .sum();
+            total += row * 2.0 * end * step * 7.2 * s * step;
+        }
+        total
+    };
+
+    // the half angle of an end's arc
+    let half = (11.0_f64 / 60.0).atan().to_degrees();
+    let shape = |z: f64| {
+        let shape = swept(
+            &[
+                segment((-24.0, -11.0), (24.0, -11.0)),
+                arc_deg((-36.0, 0.0), 61.0, -half, half),
+                segment((24.0, 11.0), (-24.0, 11.0)),
+                arc_deg((36.0, 0.0), 61.0, 180.0 - half, 180.0 + half),
+            ],
+            8.0,
+        );
+        let up = translation([0.0, 0.0, z]).unwrap();
+        shape.transform(&up).unwrap();
+        shape
+    };
+    let plate = || make_box([-60.0, -60.0, 0.0], [120.0, 120.0, 20.0]).unwrap();
+    // (the part, the edge's height, `+` outside the part)
+    let cases = [
+        (
+            "boss",
+            boolean(plate(), shape(20.0), BooleanOp::Union),
+            20.0,
+            1.0,
+        ),
+        (
+            "pocket",
+            boolean(plate(), shape(12.0), BooleanOp::Subtract),
+            12.0,
+            -1.0,
+        ),
+    ];
+    for (name, body, z, side) in cases {
+        let body = body.unwrap().unwrap();
+        let before = volume(&body);
+        let e = edge_at(&body, [0.0, -11.0, z]);
+        fillet_variable_from(&body, e, [-24.0, -11.0, z], 3, &KNOTS, &RADII)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{name}: {}", report.text);
+        assert_eq!(body.solid_count().unwrap(), 1, "{name}");
+        // the sums' error is taken off by their difference (a third of it)
+        let (coarse, fine) = (sum(side, 100), sum(side, 200));
+        let want = fine + (fine - coarse) / 3.0;
+        let gain = volume(&body) - before;
+        assert!(rel(gain, want) < 1e-4, "{name}: {gain} against {want}");
+    }
+}
+
 /// A concave round along a short straight edge between orthogonal planes whose ends meet
 /// concentric circular rims (`R_in = 20`, `R_out = 25`): for `r > sqrt(25^2 - 20^2) = 15`,
 /// the rail on the planar annulus lies strictly past the inner end of the blended edge
