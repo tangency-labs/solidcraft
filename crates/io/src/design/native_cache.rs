@@ -31,6 +31,13 @@ pub(super) fn max_manifest() -> usize {
     MIN_MANIFEST.max(max_design() / 8)
 }
 
+/// The most text a kept model's records can take: a model with more is never kept, so a caller
+/// that keeps a copy only to open faster need not make one
+/// ([`solidcraft_doc::Model::final_sketches_fit`]).
+pub fn max_model_records() -> usize {
+    max_manifest()
+}
+
 /// The build that wrote a cache (recorded; earlier builds read only their own caches). A program
 /// that never set its commit (a test or an example, `crate::set_source_commit`) is a build of its
 /// own for each run, so it never takes the import caches of another build.

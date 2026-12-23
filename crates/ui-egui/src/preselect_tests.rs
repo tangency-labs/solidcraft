@@ -9422,6 +9422,102 @@ fn feature_body_selection_guards_and_align_feature_picks() {
     );
 }
 
+/// Cell Grid UI wires mixed body and upstream feature target picks (`targets` + `target_features`),
+/// `dialogs_targets::sync` preserves feature-only Target Bodies picks across frames, and non-Coil
+/// primitives keep `BODIES` in Target Bodies so they never emit unsupported `target_features`.
+#[test]
+fn feature_body_selection_cell_grid_and_target_bodies_sync() {
+    let mut app = app_with(json!([
+        {"command": "solid.box", "params": {"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate", "name": "PlateBox"}},
+        {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "corner": [50, 0, 0], "operation": "new", "body_name": "Pad", "name": "PadBox"}},
+        {"command": "solid.pattern.rectangular", "params": {"bodies": ["Pad"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 15, "name": "PadPat"}},
+        {"command": "sketch.create", "params": {"plane": "XY", "name": "GridSk"}},
+        {"command": "sketch.rectangle.two_point", "params": {"p0": [4, 4], "p1": [36, 36]}},
+        {"command": "sketch.finish", "params": {}}
+    ]));
+    let pat_id = app.session.doc.find_feature("PadPat").unwrap().id;
+    let sketch_id = app.session.doc.find_feature("GridSk").unwrap().id;
+
+    // 1. Cell Grid accepts mixed Sel::Body + Sel::Feature, emits both, and restores both on Edit.
+    app.session.selection.clear();
+    app.start("solid.cell_grid");
+    {
+        let d = app.dialog.as_mut().unwrap();
+        assert_eq!(d.inputs[1].accept, crate::selection::BODY_OR_FEATURE, "Cell Grid Bodies must accept features");
+        d.inputs[0].items = vec![Sel::Profile { sketch: sketch_id, index: 0 }];
+        d.inputs[1].items = vec![Sel::Body { name: "Plate".into() }, Sel::Feature { id: pat_id }];
+    }
+    let cg_cmds = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(cg_cmds[0].0, "solid.cell_grid");
+    assert_eq!(cg_cmds[0].1["targets"], json!(["Plate"]));
+    assert_eq!(cg_cmds[0].1["target_features"], json!([pat_id]));
+    let cg_reply = app.run(&cg_cmds[0].0, cg_cmds[0].1.clone()).unwrap();
+    let cg_id = cg_reply["feature"].as_u64().unwrap();
+    app.dialog = None;
+
+    let reopened_cg = crate::dialogs::for_feature(&app, cg_id, None).unwrap();
+    assert_eq!(
+        reopened_cg.inputs[1].items,
+        vec![Sel::Body { name: "Plate".into() }, Sel::Feature { id: pat_id }],
+        "Editing Cell Grid must restore both static targets and target_features"
+    );
+
+    // 2. Extrude Cut with a feature-only Target Bodies pick must keep the pick across `targets::sync`
+    //    and mark `picked_by_hand` true (never wiping `Sel::Feature` as if Target Bodies were empty).
+    app.session.selection.clear();
+    app.start("solid.extrude");
+    {
+        let s = &app.session;
+        let d = app.dialog.as_mut().unwrap();
+        d.inputs[0].items = vec![Sel::Profile { sketch: sketch_id, index: 0 }];
+        if let crate::dialogs::Kind::Extrude { operation, auto_op, .. } = &mut d.kind {
+            *operation = crate::op_auto::CUT;
+            *auto_op = false;
+        }
+        crate::dialogs::targets::sync(s, d);
+        let t_idx = d.inputs.iter().position(|i| i.label == crate::dialogs::targets::TARGETS).expect("Target Bodies input");
+        assert_eq!(d.inputs[t_idx].accept, crate::selection::BODY_OR_FEATURE);
+        d.inputs[t_idx].items = vec![Sel::Feature { id: pat_id }];
+        // Sync multiple times (including after a profile/key change) and confirm the feature stays.
+        crate::dialogs::targets::sync(s, d);
+        assert_eq!(d.inputs[t_idx].items, vec![Sel::Feature { id: pat_id }]);
+        assert!(crate::dialogs::targets::picked_by_hand(&d.inputs, &d.auto_targets));
+    }
+    let ex_cmds = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(ex_cmds[0].0, "solid.extrude");
+    assert!(ex_cmds[0].1.get("targets").is_none());
+    assert_eq!(ex_cmds[0].1["target_features"], json!([pat_id]));
+    app.dialog = None;
+
+    // 3. Non-Coil primitives keep `BODIES` in Target Bodies and never emit `target_features`;
+    //    Coil keeps `BODY_OR_FEATURE`.
+    app.start("solid.box");
+    {
+        let s = &app.session;
+        let d = app.dialog.as_mut().unwrap();
+        if let crate::dialogs::Kind::Primitive { operation, .. } = &mut d.kind {
+            *operation = crate::op_auto::CUT;
+        }
+        crate::dialogs::targets::sync(s, d);
+        let t_idx = d.inputs.iter().position(|i| i.label == crate::dialogs::targets::TARGETS).expect("Box Target Bodies");
+        assert_eq!(d.inputs[t_idx].accept, crate::selection::BODIES, "Box must not offer feature picks yet");
+    }
+    app.dialog = None;
+
+    app.start("solid.coil");
+    {
+        let s = &app.session;
+        let d = app.dialog.as_mut().unwrap();
+        if let crate::dialogs::Kind::Primitive { operation, .. } = &mut d.kind {
+            *operation = crate::op_auto::CUT;
+        }
+        crate::dialogs::targets::sync(s, d);
+        let t_idx = d.inputs.iter().position(|i| i.label == crate::dialogs::targets::TARGETS).expect("Coil Target Bodies");
+        assert_eq!(d.inputs[t_idx].accept, crate::selection::BODY_OR_FEATURE, "Coil accepts target_features");
+    }
+    app.dialog = None;
+}
+
 /// Living Hinge and Split Body dialogs accept `Sel::Feature` picks in their dynamic body inputs,
 /// emit `target_features` / `tool_body_features`, and restore them losslessly on Edit Feature.
 #[test]

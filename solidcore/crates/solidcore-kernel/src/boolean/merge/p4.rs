@@ -19,13 +19,15 @@
 //! closure that deleted no topology and left the vertex with two common edges, instead of
 //! starting a new pass, so the ten passes are not a limit of ten gaps.
 //! Not upstream (#17118): in a union, difference or intersection, a face found coincident at a
-//! common edge with a face of the other body on a surface of another analytic kind, when the
+//! common edge with a face of the other body on a surface of another kind, when the
 //! pair is not made (the partner already classified, or `FixFoundFaceCoincidence` pairing
 //! nothing), is classified once every common edge has been visited, as a copy of that part of
 //! its partner (`resolve_tangent_patches`), instead of being left to a ray. Not upstream
 //! (#21931): with no copy kept, such a face stays beside a kept partner, and one of the other
 //! body that stays is made in its partner's region on the side the operation keeps the other
 //! body's faces (`kept_patch_region`).
+//! Not upstream (#25632): a spline patch against a plane uses its restricted net
+//! certificate in the same tangent-patch classification as a cone against a plane.
 //! Not upstream (#23570): with the intersection loop left open, a face with a point on the other
 //! side of the other operand's boundary, found where its radial sector decided at a common edge
 //! gives it the other class than its flood set's, refuses the boolean at the end of the merge
@@ -583,19 +585,6 @@ fn other_keep_void(operation: BooleanOperation) -> Option<bool> {
     }
 }
 
-/// Whether the surfaces of the two faces are of different analytic kinds
-/// ([`crate::surface::surface::Surface::is_other_analytic_kind`]): such faces coincide
-/// only over a patch on which they stay within the tolerance.
-fn surfaces_of_other_kinds(primary: &Brep, pf: FaceId, other: &Brep, of: FaceId) -> Result<bool> {
-    fn surface(b: &Brep, f: FaceId) -> Result<&crate::surface::surface::Surface> {
-        b.face(f)?
-            .surface
-            .as_ref()
-            .ok_or_else(|| SolidError::boolean(OP, BooleanFailure::FaceWithoutSurface))
-    }
-    Ok(surface(primary, pf)?.is_other_analytic_kind(surface(other, of)?))
-}
-
 /// Not upstream (#17118, #21931): classifies each tangent patch still unclassified once every
 /// common edge has been visited. A face on a surface of another kind than the face it coincides
 /// with lies on it only over a tangent patch within the tolerance, so within the tolerance it is
@@ -612,31 +601,93 @@ fn surfaces_of_other_kinds(primary: &Brep, pf: FaceId, other: &Brep, of: FaceId)
 /// classified by a later patch is visited again, so the order of the list does not matter; a
 /// patch whose partner is still unclassified when a pass classifies nothing more is left to the
 /// ray, as before.
+/// Side membership sets mirroring [`Faces`]'s keep/delete lists during
+/// [`resolve_tangent_patches`] so partner classification lookups stay O(log F) while keeping
+/// the underlying `Vec`s in bit-for-bit identical order.
+struct FaceClassSets {
+    keep: BTreeSet<FaceId>,
+    delete: BTreeSet<FaceId>,
+    other_keep: BTreeSet<FaceId>,
+    other_delete: BTreeSet<FaceId>,
+}
+
+/// Outcome of inspecting one [`TangentPatch`]: either settled (optionally naming the newly
+/// classified `(is_other, face)` so patches waiting on it can wake), or still pending on the
+/// given `(reverse, partner_face)` key.
+enum PatchStep {
+    Settled(Option<(bool, FaceId)>),
+    Waiting((bool, FaceId)),
+}
+
 fn resolve_tangent_patches(
     kernels: &BooleanKernels<'_>,
     state: &mut ManifoldState,
     faces: &mut Faces,
     marks: (MarkType, MarkType),
 ) {
-    let mut pending = std::mem::take(&mut faces.tangent_patches);
-    loop {
-        let count = pending.len();
-        pending.retain(|&patch| !resolve_tangent_patch(kernels, state, faces, marks, patch));
-        if pending.len() == count {
-            break;
+    let patches = std::mem::take(&mut faces.tangent_patches);
+    if patches.is_empty() {
+        return;
+    }
+    let mut sets = FaceClassSets {
+        keep: faces.keep.iter().copied().collect(),
+        delete: faces.delete.iter().copied().collect(),
+        other_keep: faces.other_keep.iter().copied().collect(),
+        other_delete: faces.other_delete.iter().copied().collect(),
+    };
+    let mut waiting: BTreeMap<(bool, FaceId), Vec<usize>> = BTreeMap::new();
+    let mut ready_next_pass: BTreeSet<usize> = BTreeSet::new();
+
+    for (idx, &patch) in patches.iter().enumerate() {
+        match resolve_tangent_patch(kernels, state, faces, &mut sets, marks, patch) {
+            PatchStep::Settled(Some((classified_other, classified_face))) => {
+                // Patches waiting on `classified_face` have `reverse == !classified_other`;
+                // every index already recorded in `waiting` precedes `idx`, so it belongs to
+                // the next pass (matching a pass-by-pass `retain` sweep).
+                if let Some(woken) = waiting.remove(&(!classified_other, classified_face)) {
+                    ready_next_pass.extend(woken);
+                }
+            }
+            PatchStep::Settled(None) => {}
+            PatchStep::Waiting(key) => {
+                waiting.entry(key).or_default().push(idx);
+            }
+        }
+    }
+
+    while !ready_next_pass.is_empty() {
+        let mut current_pass = std::mem::take(&mut ready_next_pass);
+        while let Some(idx) = current_pass.pop_first() {
+            let Some(&patch) = patches.get(idx) else {
+                continue;
+            };
+            if let PatchStep::Settled(Some((classified_other, classified_face))) =
+                resolve_tangent_patch(kernels, state, faces, &mut sets, marks, patch)
+            {
+                if let Some(woken) = waiting.remove(&(!classified_other, classified_face)) {
+                    for w in woken {
+                        if w > idx {
+                            current_pass.insert(w);
+                        } else {
+                            ready_next_pass.insert(w);
+                        }
+                    }
+                }
+            }
         }
     }
 }
 
-/// One patch of [`resolve_tangent_patches`]: whether it is settled (classified, or never to be
-/// classified here); `false` while its partner is unclassified.
+/// One patch of [`resolve_tangent_patches`]: classifies its source face if its partner is
+/// already classified, or returns the partner key it is waiting on.
 fn resolve_tangent_patch(
     kernels: &BooleanKernels<'_>,
     state: &mut ManifoldState,
     faces: &mut Faces,
+    sets: &mut FaceClassSets,
     marks: (MarkType, MarkType),
     patch: TangentPatch,
-) -> bool {
+) -> PatchStep {
     let TangentPatch {
         reverse,
         pf,
@@ -644,30 +695,31 @@ fn resolve_tangent_patch(
         keep,
     } = patch;
     let Some(keep_copy) = keep else {
-        return true;
+        return PatchStep::Settled(None);
     };
     let (source_marked, partner_kept, partner_deleted) = if reverse {
         (
             state
                 .other_marks
                 .is_marked(kernels.other(), Entity::Face(of), marks.1),
-            faces.keep.contains(&pf),
-            faces.delete.contains(&pf),
+            sets.keep.contains(&pf),
+            sets.delete.contains(&pf),
         )
     } else {
         (
             state
                 .primary_marks
                 .is_marked(kernels.primary, Entity::Face(pf), marks.0),
-            faces.other_keep.contains(&of),
-            faces.other_delete.contains(&of),
+            sets.other_keep.contains(&of),
+            sets.other_delete.contains(&of),
         )
     };
     if source_marked {
-        return true;
+        return PatchStep::Settled(None);
     }
     if !partner_kept && !partner_deleted {
-        return false;
+        let partner = if reverse { pf } else { of };
+        return PatchStep::Waiting((reverse, partner));
     }
     let keep_source = keep_copy != partner_kept;
     if reverse {
@@ -677,20 +729,25 @@ fn resolve_tangent_patch(
         if keep_source {
             faces.kept_patches.push((of, pf));
             faces.other_keep.push(of);
+            sets.other_keep.insert(of);
         } else {
             faces.other_delete.push(of);
+            sets.other_delete.insert(of);
         }
+        PatchStep::Settled(Some((true, of)))
     } else {
         state
             .primary_marks
             .mark(kernels.primary, Entity::Face(pf), marks.0);
         if keep_source {
             faces.keep.push(pf);
+            sets.keep.insert(pf);
         } else {
             faces.delete.push(pf);
+            sets.delete.insert(pf);
         }
+        PatchStep::Settled(Some((false, pf)))
     }
-    true
 }
 
 /// Not upstream (#21931): the region a face `f` of the other body is made in when
@@ -724,9 +781,10 @@ fn kept_patch_region(
     })
 }
 
-/// Not upstream (#17118): a bound on how far any point of `f` lies from the plane of
-/// `partner_face`, proved rather than sampled, for a face on a cylinder or cone; `None` for any
-/// other pair of kinds, or where the bound below does not apply.
+/// Not upstream (#17118, #25632): a bound on how far any point of `f` lies from
+/// the plane of `partner_face`, for a cylinder, cone, spline patch or revolution. A spline uses
+/// its certified net restricted to its trimmed UV domain; `None` when no bound
+/// is known. The cone bound below is proved from its boundary.
 ///
 /// Every point of the cone is `O + h A + R(h) (cos t E1 + sin t E2)` with `R(h) = r + h tan(a)`,
 /// and the plane's signed distance `n . (X - P)` there is `C + D h + R(h) S(t)` with `S` a
@@ -741,7 +799,7 @@ fn kept_patch_region(
 /// with one loop that does not wind round the axis is the region inside that loop, so it lies in
 /// the box of its boundary. The box is widened by the face's edge tolerances, since the edges
 /// lie only within those of the cone.
-fn cone_face_gap_to_plane(
+fn face_gap_to_plane(
     k: &Kernel,
     b: &Brep,
     f: FaceId,
@@ -757,18 +815,38 @@ fn cone_face_gap_to_plane(
             .and_then(AnalyticSupport::of)
             .map(|support| support.implicit()))
     };
-    let (
-        Some(Implicit::Cone {
-            origin,
-            axis,
-            radius,
-            tan_angle,
-        }),
-        Some(Implicit::Plane {
-            origin: plane_origin,
-            normal,
-        }),
-    ) = (implicit(b, f)?, implicit(partner, partner_face)?)
+    let Some(Implicit::Plane {
+        origin: plane_origin,
+        normal,
+    }) = implicit(partner, partner_face)?
+    else {
+        return Ok(None);
+    };
+    if b.face(f)?.surface.as_ref().is_some_and(|surface| {
+        matches!(
+            surface.kind(),
+            crate::surface::surface::SurfaceKind::BSpline(_)
+                | crate::surface::surface::SurfaceKind::SurfOfRevolution(_)
+        ) && !surface.net_is_fitted()
+    }) {
+        // A query that cannot be answered gives no bound, not a refusal.
+        let Some(Some(domain)) =
+            ignored(crate::topology::face::p1::certified_uv_trim_domain(k, b, f))?
+        else {
+            return Ok(None);
+        };
+        let Some(surface) = b.face(f)?.surface.as_ref() else {
+            return Ok(None);
+        };
+        let gap = spline_patch_gap_to_plane(k, surface, &domain, plane_origin, normal);
+        return Ok(ignored(gap)?.flatten());
+    }
+    let Some(Implicit::Cone {
+        origin,
+        axis,
+        radius,
+        tan_angle,
+    }) = implicit(b, f)?
     else {
         return Ok(None);
     };
@@ -822,7 +900,40 @@ fn cone_face_gap_to_plane(
     ))
 }
 
-/// The bound of [`cone_face_gap_to_plane`] for a face whose boundary lies in the convex hull of
+/// A spline or revolution face's distance to a plane over its whole UV rectangle.
+/// A revolution's rational net is exact, so its restricted positive-weight hull
+/// encloses the swept profile, including angular extrema between trim edges. The
+/// certified box encloses the restricted net with positive weights and rounding;
+/// interval subtraction and projection include rounding in the plane distance too.
+/// An oblique plane may give a coarse bound, but never an underestimate.
+fn spline_patch_gap_to_plane(
+    k: &Kernel,
+    surface: &crate::surface::surface::Surface,
+    domain: &crate::geom::extent2d::Extent2d,
+    origin: Point3,
+    normal: Vec3,
+) -> Result<Option<f64>> {
+    use crate::blend::fillet_section::interval::Ivl;
+    use crate::surface::surface::SurfaceKind;
+    if !matches!(
+        surface.kind(),
+        SurfaceKind::BSpline(_) | SurfaceKind::SurfOfRevolution(_)
+    ) || surface.net_is_fitted()
+    {
+        return Ok(None);
+    }
+    let Some(bounds) = surface.certified_bounding_box(k, domain)? else {
+        return Ok(None);
+    };
+    let (lo, hi) = (bounds.min(), bounds.max());
+    let distance = (Ivl::new(lo.x, hi.x) - Ivl::from(origin.x)) * Ivl::from(normal.x)
+        + (Ivl::new(lo.y, hi.y) - Ivl::from(origin.y)) * Ivl::from(normal.y)
+        + (Ivl::new(lo.z, hi.z) - Ivl::from(origin.z)) * Ivl::from(normal.z);
+    let gap = distance.lo.abs().max(distance.hi.abs());
+    Ok(gap.is_finite().then_some(gap))
+}
+
+/// The bound of [`face_gap_to_plane`] for a face whose boundary lies in the convex hull of
 /// `points`, within `widen` of the cone `(O, A, r, tan(a))`, against the plane `(P, n)`.
 ///
 /// Rounding, with `g(m)` the bound `m u / (1 - m u)` on `m` roundings (`u` the unit roundoff)
@@ -980,10 +1091,10 @@ fn face_boundary_points(k: &Kernel, b: &Brep, f: FaceId) -> Result<Vec<Vec3>> {
     Ok(points)
 }
 
-/// Not upstream (#17118): whether the source face of a tangent patch (`of` when `reverse`, `pf`
+/// Not upstream (#17118, #25632): whether the source face of a tangent patch (`of` when `reverse`, `pf`
 /// otherwise) is a copy of part of its partner face: it lies within the tolerance of the
-/// partner's surface everywhere, which is proved only for a face on a cylinder or cone against
-/// a plane ([`cone_face_gap_to_plane`]), and its boundary lies within the partner face's trimmed
+/// partner's surface everywhere, proved for a cylinder, cone, B-spline patch or revolution against
+/// a plane ([`face_gap_to_plane`]), and its boundary lies within the partner face's trimmed
 /// extent ([`points_in_face`]). Any other face is left to the ray.
 fn within_partner(
     kernels: &BooleanKernels<'_>,
@@ -999,10 +1110,13 @@ fn within_partner(
         (&*kernels.primary, primary, pf, kernels.other(), other, of)
     };
     let tol = face::tolerance(sb, sf)?.max(face::tolerance(pb, ppf)?);
-    if !cone_face_gap_to_plane(sk, sb, sf, pb, ppf)?.is_some_and(|g| g <= tol) {
+    if !face_gap_to_plane(sk, sb, sf, pb, ppf)?.is_some_and(|g| g <= tol) {
         return Ok(false);
     }
-    points_in_face(pk, pb, ppf, &face_boundary_points(sk, sb, sf)?, tol)
+    let Some(points) = ignored(face_boundary_points(sk, sb, sf))? else {
+        return Ok(false);
+    };
+    Ok(ignored(points_in_face(pk, pb, ppf, &points, tol))? == Some(true))
 }
 
 fn region_pair(b: &Brep, fu: FaceuseId) -> Result<(RegionId, RegionId)> {
@@ -1789,8 +1903,7 @@ fn classify_edge_faces(
                 BooleanOperation::Union
                     | BooleanOperation::Difference
                     | BooleanOperation::Intersection
-            ) && surfaces_of_other_kinds(primary, pf, other, of)?
-                && within_partner(kernels, primary, pf, other, of, reverse)?;
+            ) && within_partner(kernels, primary, pf, other, of, reverse)?;
             let keep = coincident_keep(operation, same_side, non_solid, None);
             if if reverse {
                 state
@@ -2732,8 +2845,9 @@ fn classify_remaining(
     operation: BooleanOperation,
     marks: (MarkType, MarkType),
     faces: &mut Faces,
-) -> Result<()> {
-    for reverse in [false, true] {
+) -> Result<[Vec<FaceId>; 2]> {
+    let mut candidates: [Vec<FaceId>; 2] = Default::default();
+    for (pending, reverse) in candidates.iter_mut().zip([false, true]) {
         let (source, opposite, source_marks, source_k, opposite_k, mark) = if reverse {
             (
                 &*other,
@@ -2756,7 +2870,15 @@ fn classify_remaining(
         // The pass only reads `opposite`, so one query (and its cache) serves every face;
         // its geometry owners named by `opposite`'s naming scheme and proven owners.
         let query = BrepQuery::of_brep(opposite);
+        // Capture eligibility before this pass floods its traversal marks. A marked
+        // face without a list entry can be intentional (e.g. an offset merge),
+        // whereas an unmarked component is this pass's responsibility.
         for f in bp::faces(source, None)? {
+            if !source_marks.is_marked(source_k, Entity::Face(f), mark) {
+                pending.push(f);
+            }
+        }
+        for &f in pending.iter() {
             if source_marks.is_marked(source_k, Entity::Face(f), mark) {
                 continue;
             }
@@ -2896,7 +3018,193 @@ fn classify_remaining(
             }
         }
     }
+    Ok(candidates)
+}
+
+/// Complete only components the remaining-face pass attempted: boundary-only
+/// edge samples can leave its flood component marked but undecided. Faces marked
+/// by earlier construction/classification stages are deliberately excluded.
+/// Differences only: a union or an intersection keeps the earlier passes'
+/// selection, where an undecided face of the primary stays and one of the other
+/// operand is not copied.
+fn decide_live_faces(
+    kernels: &BooleanKernels<'_>,
+    primary: &mut Brep,
+    other: &mut Brep,
+    operation: BooleanOperation,
+    faces: &mut Faces,
+    candidates: &[Vec<FaceId>; 2],
+) -> Result<()> {
+    if operation != BooleanOperation::Difference {
+        return Ok(());
+    }
+    for (pending, reverse) in candidates.iter().zip([false, true]) {
+        let (source, opposite, source_k, opposite_k, keep, delete) = if reverse {
+            (
+                &mut *other,
+                &mut *primary,
+                kernels.other(),
+                &*kernels.primary,
+                &mut faces.other_keep,
+                &mut faces.other_delete,
+            )
+        } else {
+            (
+                &mut *primary,
+                &mut *other,
+                &*kernels.primary,
+                kernels.other(),
+                &mut faces.keep,
+                &mut faces.delete,
+            )
+        };
+        let pending: Vec<_> = pending
+            .iter()
+            .copied()
+            .filter(|f| !keep.contains(f) && !delete.contains(f))
+            .collect();
+        if pending.is_empty() {
+            continue;
+        }
+        // Editing-disabled queries may still populate lazy caches. The extra
+        // classification must leave the opposite operand, including caches,
+        // untouched, even when it supplies no decision.
+        opposite.with_rollback_untouched(
+            |opposite| {
+                let query = BrepQuery::of_brep(opposite);
+                for &f in &pending {
+                    let Some(point) = ignored(face::calculate_an_internal_point_snapshot(
+                        source_k, source, f,
+                    ))?
+                    else {
+                        continue;
+                    };
+                    let Some(located) = ignored(p1::classify_point_editing_disabled(
+                        opposite_k,
+                        &query,
+                        opposite,
+                        point,
+                        crate::math::EFF_ZERO,
+                        true,
+                    ))?
+                    else {
+                        continue;
+                    };
+                    let decision = match located.object() {
+                        Some(EntityRef::Region(r)) => ignored(decided_void(opposite, r))?
+                            .flatten()
+                            .and_then(|is_void| region_keep(operation, reverse, is_void, None)),
+                        Some(EntityRef::Face(partner)) => {
+                            if ignored(p1::faces_coincide(source_k, source, f, opposite, partner))?
+                                != Some(true)
+                            {
+                                continue;
+                            }
+                            // Align the two pairs of region sides by their oriented normals,
+                            // then use the same coincident-face truth table as radial sectors.
+                            let Some((a, an)) =
+                                ignored(interior_face_sides(source_k, source, f, point))?
+                            else {
+                                continue;
+                            };
+                            let Some((mut b, bn)) =
+                                ignored(interior_face_sides(opposite_k, opposite, partner, point))?
+                            else {
+                                continue;
+                            };
+                            // `faces_coincide` expects a pair a radial sector found
+                            // coincident, and reads any spline pair as one. Faces that
+                            // cross at this point are not one.
+                            let along = an.unitize_or_z().dot(bn.unitize_or_z());
+                            if along.abs() < det::cos(crate::query::edge::SECTOR_CLEAR_ANGLE) {
+                                continue;
+                            }
+                            if along < 0.0 {
+                                b = (b.1, b.0);
+                            }
+                            let (Some(a0), Some(a1), Some(b0), Some(b1)) = (
+                                ignored(decided_void(source, a.0))?.flatten(),
+                                ignored(decided_void(source, a.1))?.flatten(),
+                                ignored(decided_void(opposite, b.0))?.flatten(),
+                                ignored(decided_void(opposite, b.1))?.flatten(),
+                            ) else {
+                                continue;
+                            };
+                            let first_equal = a0 == b0;
+                            let second_equal = a1 == b1;
+                            coincident_keep(
+                                operation,
+                                first_equal && second_equal,
+                                first_equal && !second_equal,
+                                None,
+                            )
+                        }
+                        _ => None,
+                    };
+                    // An inconclusive extra query supplies no decision, just as an
+                    // inconclusive edge query did. It is not a new reason to refuse.
+                    let Some(decision) = decision else {
+                        continue;
+                    };
+                    if decision {
+                        keep.push(f);
+                    } else {
+                        delete.push(f);
+                    }
+                }
+                Ok(())
+            },
+            |_| false,
+        )?;
+    }
     Ok(())
+}
+
+fn interior_face_sides(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    point: Point3,
+) -> Result<((RegionId, RegionId), Vec3)> {
+    use crate::intersect::point_class::PointClassification;
+    use crate::nurbs::knots::Side;
+    let refusal = || {
+        SolidError::boolean(
+            OP,
+            BooleanFailure::Defect {
+                stage: BooleanStage::Classify,
+                why: "a coincident face has no provable interior normal",
+            },
+        )
+    };
+    let mut pc = PointClassification::new(crate::math::EFF_ZERO);
+    let uv = b
+        .with_rollback_on_write(
+            |edit| {
+                qf1::point_3d_classify_edit(
+                    k,
+                    edit,
+                    f,
+                    point,
+                    crate::math::EFF_ZERO,
+                    true,
+                    &mut pc,
+                    qf1::Point3dClassifyOptions::default(),
+                )
+            },
+            |_| false,
+        )?
+        .ok_or_else(refusal)?;
+    if pc.point_class() != PointClassType::Face {
+        return Err(refusal());
+    }
+    let surface = face::surface(b, f)?.ok_or_else(refusal)?;
+    let mut normal = surface.evaluate_normal(k, uv, Side::Left, Side::Left)?;
+    let fu = face::upward_faceuse(b, f)?.ok_or_else(refusal)?;
+    if eu::faceuse_orientation(b, fu)? == OrientType::Opposite {
+        normal = -normal;
+    }
+    Ok((region_pair(b, fu)?, normal))
 }
 
 fn unique<T: Copy + Ord>(values: &mut Vec<T>) {
@@ -3852,7 +4160,10 @@ fn editing_stages(
         open_loop_evidence(kernels, primary, other, state, operation, faces)?
     };
     resolve_tangent_patches(kernels, state, faces, marks);
-    classify_remaining(kernels, primary, other, state, operation, marks, faces)?;
+    let candidates = classify_remaining(kernels, primary, other, state, operation, marks, faces)?;
+    if solid_operands && manifold && !options.cookie_cutter && !options.imprint_and_classify_faces {
+        decide_live_faces(kernels, primary, other, operation, faces, &candidates)?;
+    }
     if operation != BooleanOperation::ExtractSeparate {
         repair_lists(primary, other, operation, faces)?;
     }
@@ -4677,6 +4988,103 @@ mod tests {
     use super::*;
 
     #[test]
+    fn boolean_live_faces_receive_decisions_on_both_operands() {
+        use crate::primitive::api_primitives::create_box;
+        let mut k = Kernel::default();
+        let mut outer = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let mut inner = create_box(&mut k, Point3::new(2.0, 2.0, 2.0), 2.0, 2.0, 2.0).unwrap();
+        let kernels = BooleanKernels {
+            primary: &mut k,
+            other: None,
+        };
+        let candidates = [
+            bp::faces(&outer, None).unwrap(),
+            bp::faces(&inner, None).unwrap(),
+        ];
+        let mut faces = Faces::default();
+        decide_live_faces(
+            &kernels,
+            &mut outer,
+            &mut inner,
+            BooleanOperation::Difference,
+            &mut faces,
+            &candidates,
+        )
+        .unwrap();
+        assert_eq!(faces.keep.len(), outer.face_list().len());
+        assert_eq!(faces.other_keep.len(), inner.face_list().len());
+        assert!(faces.delete.is_empty());
+        assert!(faces.other_delete.is_empty());
+        // A second completion pass preserves every existing decision.
+        let before = (faces.keep.clone(), faces.other_keep.clone());
+        decide_live_faces(
+            &kernels,
+            &mut outer,
+            &mut inner,
+            BooleanOperation::Difference,
+            &mut faces,
+            &candidates,
+        )
+        .unwrap();
+        assert_eq!((faces.keep, faces.other_keep), before);
+    }
+
+    #[test]
+    fn live_face_completion_only_visits_candidates_and_preserves_inconclusive_faces() {
+        use crate::primitive::api_primitives::create_box;
+        let mut k = Kernel::default();
+        let mut outer = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let mut inner = create_box(&mut k, Point3::new(2.0, 2.0, 2.0), 2.0, 2.0, 2.0).unwrap();
+        let selected = outer.face_list()[0];
+        let inconclusive = outer.face_list()[1];
+        // A face whose interior cannot be computed supplies no additional proof.
+        outer.face_mut(inconclusive).unwrap().surface = None;
+        let kernels = BooleanKernels {
+            primary: &mut k,
+            other: None,
+        };
+        let candidates = [vec![selected, inconclusive], Vec::new()];
+        let mut faces = Faces::default();
+        decide_live_faces(
+            &kernels,
+            &mut outer,
+            &mut inner,
+            BooleanOperation::Difference,
+            &mut faces,
+            &candidates,
+        )
+        .unwrap();
+        assert_eq!(faces.keep, vec![selected]);
+        assert!(faces.delete.is_empty());
+        assert!(faces.other_keep.is_empty());
+        assert!(faces.other_delete.is_empty());
+        // Construction merges keep their existing policy, even with candidates.
+        let mut construction = Faces::default();
+        for operation in [
+            BooleanOperation::Union,
+            BooleanOperation::Intersection,
+            BooleanOperation::Merge,
+            BooleanOperation::PartialMerge,
+            BooleanOperation::Slice,
+            BooleanOperation::ExclusiveOr,
+        ] {
+            decide_live_faces(
+                &kernels,
+                &mut outer,
+                &mut inner,
+                operation,
+                &mut construction,
+                &candidates,
+            )
+            .unwrap();
+        }
+        assert!(construction.keep.is_empty());
+        assert!(construction.delete.is_empty());
+        assert!(construction.other_keep.is_empty());
+        assert!(construction.other_delete.is_empty());
+    }
+
+    #[test]
     fn paired_mark_contexts_survive_a_failing_action() {
         {
             let mut first = Kernel::default();
@@ -4810,6 +5218,113 @@ mod tests {
         // a boundary that reaches a quarter turn from its mean direction is not bounded
         let wide = on(5.0, 0.0, &[-1.6, 0.0, 1.6], &[0.0, 10.0]);
         assert_eq!(cone_box_gap(cylinder, tangent, &wide, 0.0), None);
+    }
+
+    /// The interior of a cubic with both ends on a plane need not lie on it. A
+    /// patch's certificate must enclose that bow, and must restrict the net to the
+    /// face's UV domain rather than bounding the whole parent surface.
+    #[test]
+    fn a_spline_patch_plane_bound_covers_the_interior_and_uses_the_face_domain() {
+        use crate::geom::extent2d::Extent2d;
+        use crate::nurbs::b_spline_curve::KnotType;
+        use crate::nurbs::b_spline_surface::p1::{BSplineSurfaceForm, CanonicalSurfaceData};
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::surface::surface::Surface;
+
+        let k = Kernel::default();
+        let make = |heights: [f64; 4]| {
+            let mut points = Vec::new();
+            for x in [0.0, 1.0] {
+                for (i, &z) in heights.iter().enumerate() {
+                    points.push(Point3::new(x, i as f64 / 3.0, z));
+                }
+            }
+            Surface::from(
+                BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                    u_degree: 1,
+                    v_degree: 3,
+                    control_points: &points,
+                    form: BSplineSurfaceForm::Unspecified,
+                    u_multiplicities: &[2, 2],
+                    v_multiplicities: &[4, 4],
+                    u_knots: &[0.0, 1.0],
+                    v_knots: &[0.0, 1.0],
+                    knot_type: KnotType::PiecewiseBezierKnots,
+                    weights: None,
+                    uv_domain: None,
+                })
+                .unwrap(),
+            )
+        };
+        let full = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        // z(v) = 12e-6 v(1-v), whose maximum is 3e-6, not zero.
+        let bow = make([0.0, 4e-6, 4e-6, 0.0]);
+        let gap = spline_patch_gap_to_plane(&k, &bow, &full, Vec3::ZERO, Vec3::Z)
+            .unwrap()
+            .unwrap();
+        assert!((3e-6..5e-6).contains(&gap), "{gap}");
+        // z(v) = v^3; only the face v in [0, .01] lies within 1.01e-6.
+        let cubic = make([0.0, 0.0, 0.0, 1.0]);
+        let thin = Extent2d::from_bounds(0.0, 0.0, 1.0, 0.01);
+        let gap = spline_patch_gap_to_plane(&k, &cubic, &thin, Vec3::ZERO, Vec3::Z)
+            .unwrap()
+            .unwrap();
+        assert!((1e-6..1.01e-6).contains(&gap), "{gap}");
+        let whole = spline_patch_gap_to_plane(&k, &cubic, &full, Vec3::ZERO, Vec3::Z)
+            .unwrap()
+            .unwrap();
+        assert!(whole >= 1.0, "{whole}");
+    }
+
+    /// The profile has z(t) = 12e-6 t(1-t). Sweeping it through a full
+    /// turn leaves its interior maximum at 3e-6 although both rims have z = 0.
+    #[test]
+    fn a_revolution_face_gap_covers_the_spline_profile_between_its_rims() {
+        use crate::curve::curve::Curve;
+        use crate::nurbs::b_spline_curve::{
+            BSplineCurve, BSplineCurveForm, CanonicalData, KnotType,
+        };
+        use crate::surface::surf_of_revolution::SurfOfRevolution;
+        use crate::surface::surface::{Surface, SurfaceKind};
+
+        let k = Kernel::default();
+        let points = [
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(2.0, 0.0, 4e-6),
+            Point3::new(3.0, 0.0, 4e-6),
+            Point3::new(4.0, 0.0, 0.0),
+        ];
+        let profile = Curve::from(
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 3,
+                control_points: &points,
+                form: BSplineCurveForm::Unspecified,
+                knot_multiplicities: &[4, 4],
+                knots: &[0.0, 1.0],
+                knot_type: KnotType::PiecewiseBezierKnots,
+                weights: None,
+                trim: None,
+            })
+            .unwrap(),
+        );
+        for swap in [false, true] {
+            let surface = Surface::from(
+                SurfOfRevolution::create_canonical(&k, profile.clone(), Vec3::ZERO, Vec3::Z, swap)
+                    .unwrap(),
+            );
+            assert!(matches!(surface.kind(), SurfaceKind::SurfOfRevolution(_)));
+            let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+            let gap = spline_patch_gap_to_plane(&k, &surface, &domain, Vec3::ZERO, Vec3::Z)
+                .unwrap()
+                .unwrap();
+            assert!((3e-6..5e-6).contains(&gap), "{gap}");
+            // A full revolution reaches x = -4 too, not only the profile at x > 0.
+            let radial = spline_patch_gap_to_plane(&k, &surface, &domain, Vec3::ZERO, Vec3::X)
+                .unwrap()
+                .unwrap();
+            assert!(radial >= 4.0, "{radial}");
+        }
     }
 
     /// #17118: a face counts as a copy of part of its partner only when its boundary lies within
@@ -4947,6 +5462,97 @@ mod tests {
         assert_eq!(faces.other_delete, [q2]);
         assert_eq!(faces.kept_patches, [(q1, kept)]);
         assert!(faces.tangent_patches.is_empty());
+        kernels
+            .mark_action(|contexts| lock.release(contexts))
+            .unwrap();
+    }
+
+    /// Reverse-order dependency chain and mixed forward/backward wakes match pass-by-pass
+    /// fixed-point order while resolving in O((P + F) log(P + F)) time (#35730).
+    #[test]
+    fn resolve_tangent_patches_matches_pass_order_on_reverse_chain() {
+        let mut first = Kernel::default();
+        let mut second = Kernel::default();
+        first.context.set_doing_boolean(true);
+        let mut kernels = BooleanKernels {
+            primary: &mut first,
+            other: Some(&mut second),
+        };
+        let mut lock = kernels
+            .mark_action(|contexts| MarkLock::new_pair(contexts, 0, 1))
+            .unwrap();
+        kernels
+            .mark_action(|contexts| lock.new_mark(contexts))
+            .unwrap();
+        let marks = (lock.mark_type1(), lock.mark_type2());
+
+        // Chain of alternating primary <-> other patches stored in reverse dependency order,
+        // plus an unresolvable patch, a `keep: None` patch, and a forward wake in pass 1.
+        let n = 500u32;
+        let mut patches = Vec::new();
+        for i in (0..n).rev() {
+            let p_cur = FaceId::from_index(i + 1);
+            let p_next = FaceId::from_index(i + 2);
+            let q_cur = FaceId::from_index(i + 1);
+            // p_cur depends on q_cur (reverse = false), q_cur depends on p_next (reverse = true)
+            patches.push(TangentPatch {
+                reverse: false,
+                pf: p_cur,
+                of: q_cur,
+                keep: Some(true),
+            });
+            patches.push(TangentPatch {
+                reverse: true,
+                pf: p_next,
+                of: q_cur,
+                keep: Some(true),
+            });
+        }
+        // Extra forward-wake pair: once p_1 resolves, q_extra (placed after it) wakes in the same pass.
+        let q_extra = FaceId::from_index(n + 10);
+        patches.push(TangentPatch {
+            reverse: true,
+            pf: FaceId::from_index(1),
+            of: q_extra,
+            keep: Some(false),
+        });
+        patches.push(TangentPatch {
+            reverse: false,
+            pf: FaceId::from_index(n + 20),
+            of: FaceId::from_index(n + 20),
+            keep: None,
+        });
+        patches.push(TangentPatch {
+            reverse: true,
+            pf: FaceId::from_index(n + 30),
+            of: FaceId::from_index(n + 31),
+            keep: Some(true),
+        });
+
+        let seed = FaceId::from_index(n + 1);
+        let mut state = ManifoldState::default();
+        let mut faces = Faces {
+            keep: vec![seed],
+            tangent_patches: patches,
+            ..Faces::default()
+        };
+        resolve_tangent_patches(&kernels, &mut state, &mut faces, marks);
+
+        // Seed is kept; each reverse=true patch with keep=true deletes q_i, which causes the
+        // reverse=false patch with keep=true to keep p_i in strict descending order n..=1.
+        let mut expected_keep = vec![seed];
+        for i in (1..=n).rev() {
+            expected_keep.push(FaceId::from_index(i));
+        }
+        let expected_other_delete: Vec<FaceId> = (1..=n).rev().map(FaceId::from_index).collect();
+        assert_eq!(faces.keep, expected_keep);
+        assert!(faces.delete.is_empty());
+        assert_eq!(faces.other_delete, expected_other_delete);
+        // p_1 is kept and keep=false -> q_extra is kept with partner p_1.
+        assert_eq!(faces.other_keep, vec![q_extra]);
+        assert_eq!(faces.kept_patches, vec![(q_extra, FaceId::from_index(1))]);
+        assert!(faces.tangent_patches.is_empty());
+
         kernels
             .mark_action(|contexts| lock.release(contexts))
             .unwrap();
