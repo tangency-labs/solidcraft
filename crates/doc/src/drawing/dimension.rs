@@ -875,6 +875,9 @@ fn check_body(body: &str, origin_feature: u64, path: &[u64]) -> Result<()> {
 /// every edge's name. A longer one couldn't be read to find the edge again.
 pub const MAX_REFERENCE_EDGE_NAME_BYTES: usize = MAX_NAME_LEN;
 
+/// How near, in mm, the points of [`Document::torus_face_edges`] keep their edge's curve.
+const OUTLINE_EDGE_SAG_MM: f64 = 1e-3;
+
 /// An edge's name in a reference, alone or as one of a corner's edges.
 fn check_edge_name(name: &str) -> Result<()> {
     require(!name.is_empty() && name.len() <= MAX_REFERENCE_EDGE_NAME_BYTES && !name.chars().any(char::is_control), || {
@@ -1128,6 +1131,25 @@ impl Document {
             [a, b] => Some([*a, *b]),
             _ => None,
         }
+    }
+
+    /// Each edge of face `face` (its index among body `body`'s faces, placed through `path`) that lies
+    /// on a torus: the edge's index among the body's edges and points along it in the design's frame,
+    /// for display. None for a face of another surface, or one that can't be read.
+    pub fn torus_face_edges(&self, model: &Model, body: &str, face: usize, path: &[u64]) -> Vec<(usize, Vec<Vec3>)> {
+        let mut picker = Picker::new(self, model, path);
+        let pick = EdgePick::Index { body: body.to_owned(), index: face };
+        let Ok((body, face)) = picker.face(&pick) else { return Vec::new() };
+        let Some(b) = picker.state.bodies.get(body) else { return Vec::new() };
+        if !matches!(face_surface(&b.body, face), Some(FaceSurface::Torus { .. })) {
+            return Vec::new();
+        }
+        let Ok(frame) = self.body_frame_at(b, path) else { return Vec::new() };
+        let points = |edge| {
+            let along = b.body.edge_points(edge, OUTLINE_EDGE_SAG_MM)?;
+            Some((edge, along.into_iter().map(|(_, p)| apply_point(&frame, p)).collect()))
+        };
+        solidcraft_kernel::face_edge_indices(&b.body, face).into_iter().filter_map(points).collect()
     }
 
     /// The surface the named `face` lies on, found on `model` as a dimension finds it and read
