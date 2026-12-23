@@ -2286,6 +2286,7 @@ mod mirror_placed;
 mod mirror_planes;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_cad_import;
+mod notch_rounds_ball_saved;
 mod nudge_slivers;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
