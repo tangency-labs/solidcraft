@@ -1847,7 +1847,7 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
         warning,
         component: None,
         notice,
-        note: [r.as_ref().and_then(solidcraft_doc::FeatureResult::hole_start_note), split].into_iter().flatten().reduce(|a, b| format!("{a} {b}")),
+        note: [r.as_ref().and_then(|r| r.hole_start_note_in(&s.doc)), split].into_iter().flatten().reduce(|a, b| format!("{a} {b}")),
         ms: r.map(|r| r.ms),
         param_warnings: Vec::new(),
         picks,

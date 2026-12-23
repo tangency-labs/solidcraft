@@ -4471,7 +4471,7 @@ fn reshape(doc: &mut Document, id: u64, at: Vec3, size: [f64; 3]) {
 
 /// `model` holds what a fresh evaluation of `doc` makes, its warnings and notes too.
 fn assert_as_fresh(model: &Model, doc: &Document, what: &str) {
-    let said = |m: &Model| -> Vec<_> { m.results.iter().map(|r| (r.error.clone(), r.warning.clone(), r.info_note())).collect() };
+    let said = |m: &Model| -> Vec<_> { m.results.iter().map(|r| (r.error.clone(), r.warning.clone(), r.info_note(doc))).collect() };
     let cold = cold_model(doc);
     assert!(model.results.iter().all(|r| r.error.is_none()), "{what}: {:?}", said(model));
     assert_eq!(said(model), said(&cold), "{what}");
