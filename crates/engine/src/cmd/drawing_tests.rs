@@ -3495,7 +3495,43 @@ fn a_sheet_drag_ends_with_any_change_and_never_saves_afterwards() {
     run(&mut s, "edit.redo", json!({}));
     assert!(s.sheet_sketch_drag().is_none());
     assert!(saved_point(&s, drawing, sketch, &end).dist(cad_values::Vec2::new(50.0, 20.0)) < 1e-9);
-    assert!(s.doc.drawing(drawing).unwrap().sheet_sketch(sketch).unwrap().sketch.resolve_point("mark").is_some());
+    assert!(sketch_has(&s, drawing, sketch, "mark"));
+}
+
+/// Undo in a live drag takes back the drag, not the edit before it, which the rest of the drag
+/// would then overwrite for good. It does so in a file just opened too, with no step to undo.
+#[test]
+fn undo_in_a_live_sheet_drag_takes_back_the_drag_alone() {
+    for (on_view, opened) in [(false, false), (true, false), (false, true)] {
+        let (mut s, drawing, sketch, line) = sheet_with_a_line(on_view);
+        let end = format!("{line}.end");
+        run(&mut s, "sketch.point", json!({"point":[80,80],"id":"mark","connect":false}));
+        if opened {
+            s.undo.clear();
+        }
+        let (before, steps) = (s.doc.clone(), (s.undo.len(), s.redo.len()));
+        live_frames(&mut s, &end);
+        let undone = run(&mut s, "edit.undo", json!({}));
+        assert_eq!(undone["undone"], json!("Drag Sketch Geometry"), "{undone}");
+        assert!(s.sheet_sketch_drag().is_none() && !s.live_drag_open());
+        assert!(Arc::ptr_eq(&s.doc, &before) && s.sheet_sketching(), "the edit before the drag stays, and the sketch stays open");
+        assert_eq!((s.undo.len(), s.redo.len()), steps);
+        // The button is still held: the rest of the drag starts from the sketch as it was.
+        live_frames(&mut s, &end);
+        run(&mut s, "sketch.drag_end", json!({}));
+        assert!(sketch_has(&s, drawing, sketch, "mark"));
+        assert!(saved_point(&s, drawing, sketch, &end).dist(cad_values::Vec2::new(54.0, 28.0)) < 1e-9);
+        run(&mut s, "edit.undo", json!({}));
+        assert!(sketch_has(&s, drawing, sketch, "mark"), "one step for the drag, and the edit under it");
+        if !opened {
+            run(&mut s, "edit.undo", json!({}));
+            assert!(!sketch_has(&s, drawing, sketch, "mark"));
+        }
+    }
+}
+
+fn sketch_has(s: &Session, drawing: u64, sketch: u64, point: &str) -> bool {
+    s.doc.drawing(drawing).unwrap().sheet_sketch(sketch).unwrap().sketch.resolve_point(point).is_some()
 }
 
 /// Its owner can't be deleted and no other drawing made while the sketch is edited; those
