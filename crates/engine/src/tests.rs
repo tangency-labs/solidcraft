@@ -2313,6 +2313,7 @@ mod primitive_points;
 mod rim_blend_past_the_side_saved;
 mod rim_cut;
 mod robustness;
+mod rod_lost_from_its_join_saved;
 mod round_both_pieces_saved;
 mod rounded_loft_face;
 mod seam_point_follows_height_saved;
