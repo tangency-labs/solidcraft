@@ -281,6 +281,33 @@ fn a_g2_match_to_an_edge_two_faces_share_at_a_knot_builds() {
     assert!(order.conditions() >= Continuity::G2.conditions(), "{order:?}");
 }
 
+/// Inspect Continuity reads each face on its own side of such a knot: the sewn parts' curvatures
+/// there, 55 / 61^1.5 and -50 / 61^1.5 (above), differ by 105 / 61^1.5, though they lie on one
+/// surface, and a sheet matched to one part has the curvature of that part.
+#[test]
+fn the_continuity_of_a_seam_at_a_knot_is_that_of_the_faces_beside_it() {
+    let jump = |a: &Body, b: &Body| {
+        let sewn = stitch(&[a, b], 1e-6).unwrap();
+        let report = crate::continuity::seam_diagnostics(&sewn, &[], 9, Default::default()).unwrap();
+        assert_eq!((report.seams.len(), report.unmeasured), (1, 0));
+        let seam = &report.seams[0];
+        assert!(seam.normal_angle_deg.value < 1e-3, "{:?}", seam.normal_angle_deg);
+        seam.curvature_jump_per_mm.value
+    };
+    let (below, above) = (part_cut_at_the_knot((6.5, 0.5)), part_cut_at_the_knot((16.5, 2.0)));
+    let got = jump(&below, &above);
+    assert!((got - 105.0 / (61.0 * 61f64.sqrt())).abs() < 1e-9, "{got}");
+    let cases = [
+        (&below, flat((12.0, 1.6), (21.5, 13.0)), Vec3::new(16.5, 7.0, 15.0)),
+        (&above, flat((11.0, 0.4), (1.5, -11.0)), Vec3::new(6.5, -5.0, 15.0)),
+    ];
+    for (part, sheet, pick) in cases {
+        let made = match_surface(&sheet, &[pick], part, &[Vec3::new(11.5, 1.0, 15.0)], Continuity::G2).unwrap();
+        let got = jump(&made, part);
+        assert!(got < 1e-6, "{pick:?}: {got}");
+    }
+}
+
 // ---- Holes (#34058) -------------------------------------------------------------------------
 
 /// A rectangle in XY from `(x0, y0)` to `(x1, y1)`.

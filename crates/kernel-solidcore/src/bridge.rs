@@ -382,7 +382,7 @@ impl ChainLine {
 
 /// Whether the boundary of face `face` runs along its edge `edge` (`Some(true)`) or against it.
 /// `None` unless the face uses the edge just once: a seam has the face on both sides.
-fn boundary_runs_along(r: &Brep, face: usize, edge: usize) -> Option<bool> {
+pub(crate) fn boundary_runs_along(r: &Brep, face: usize, edge: usize) -> Option<bool> {
     let mut uses = r
         .faces
         .get(face)?
