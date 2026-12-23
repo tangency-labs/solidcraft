@@ -94,6 +94,10 @@ CommandSpec::new("view.home", "Home View", crate::checked!("view.home", home))
     .icon("home").key("Home").noundo().doc_only().any_part()
     .contract(&FIT_HOME_CONTRACT).output(output_schema_for::<FitHomeResult>)
     .params("no parameters → home orientation framing the active canvas (with a drawing open, its whole sheet); display only"),
+CommandSpec::new("view.level", "Level View", crate::checked!("view.level", level))
+    .icon("camera").noundo().doc_only().any_part()
+    .contract(&FIT_HOME_CONTRACT).output(output_schema_for::<FitHomeResult>)
+    .params("no parameters → turn a rolled view about its line of sight until up (the design's own top, when it has one) is up on the screen; keeps the direction, target, zoom and projection; display only"),
 CommandSpec::new("view.tool", "Navigation Tool", crate::checked!("view.tool", tool))
     .icon("orbit").noundo().doc_only().any_part()
     .contract(&TOOL_CONTRACT).output(output_schema_for::<ToolResult>)
@@ -122,10 +126,18 @@ CommandSpec::new("view.visual_style", "Visual Style", crate::checked!("view.visu
     .icon("style").noundo().doc_only()
     .contract(&VISUAL_STYLE_CONTRACT).output(output_schema_for::<VisualStyleResult>)
     .params("style: shaded_with_edges|shaded|wireframe|shaded_with_hidden_edges → style, index (0..3 in that order)"),
+CommandSpec::new("view.wireframe", "Toggle Wireframe", crate::checked!("view.wireframe", wireframe))
+    .icon("style_wireframe").noundo().doc_only()
+    .contract(&DISPLAY_TOGGLE_CONTRACT).output(output_schema_for::<DisplayToggleResult>)
+    .params("on?: bool (omitted: toggle) → on?; switch between wireframe and this view's last shaded style"),
 CommandSpec::new("view.grid", "Grid", crate::checked!("view.grid", grid))
     .icon("style").noundo().doc_only()
     .contract(&DISPLAY_TOGGLE_CONTRACT).output(output_schema_for::<DisplayToggleResult>)
     .params("on?: bool (omitted: toggle) → on?; show the viewport grid"),
+CommandSpec::new("view.quick_measure", "Quick Measurement", crate::checked!("view.quick_measure", quick_measure))
+    .icon("measure").noundo().doc_only()
+    .contract(&DISPLAY_TOGGLE_CONTRACT).output(output_schema_for::<DisplayToggleResult>)
+    .params("on?: bool (omitted: toggle) → on?; show measurements for the current selection in the bottom right corner of the view"),
 CommandSpec::new("view.ground_shadow", "Ground Shadow", crate::checked!("view.ground_shadow", ground_shadow))
     .icon("style").noundo().doc_only()
     .contract(&GROUND_SHADOW_CONTRACT).output(output_schema_for::<crate::schema::view_navigation::GroundShadowReply>)
@@ -210,14 +222,14 @@ CommandSpec::new("view.navigate", "Navigate View", crate::checked!("view.navigat
     .doc_only()
     .contract(&NAVIGATE_CONTRACT)
     .output(output_schema_for::<NavigateResult>)
-    .params("camera: Camera; direction?: [x,y,z] in the camera's up-axis frame; or action: left|right|up|down|clockwise|counterclockwise|turn_around|home|fit, degrees?: 0..180 (how far left|right|up|down|clockwise|counterclockwise turn; default 90), fit?: bool (frame the whole model from the new direction as well, as home does; default false); or motion: pan|orbit|zoom, delta?: [dx,dy] (pixels, each ±10000), free_orbit?: bool (orbit through poles, default false), viewport?: [width,height] (1..1000000, required for pan or pivot), pivot?: [x,y,z] (also keeps a pivot fixed across direction or turn actions), factor?: 0.05..20 (required for zoom), anchor?: [x,y,z] → camera, fit, continuous?"),
+    .params("camera: Camera; direction?: [x,y,z] in the camera's up-axis frame; or action: left|right|up|down|clockwise|counterclockwise|turn_around|level|home|fit, degrees?: 0..180 (how far left|right|up|down|clockwise|counterclockwise turn; default 90), fit?: bool (frame the whole model from the new direction as well, as home does; default false); or motion: pan|orbit|zoom, delta?: [dx,dy] (pixels, each ±10000), free_orbit?: bool (orbit through poles, default false), viewport?: [width,height] (1..1000000, required for pan or pivot), pivot?: [x,y,z] (also keeps a pivot fixed across direction or turn actions), factor?: 0.05..20 (required for zoom), anchor?: [x,y,z] → camera, fit, continuous?"),
 CommandSpec::new("view.normal_to", "Normal to Selection", crate::checked!("view.normal_to", normal_to))
         .icon("camera")
         .noundo()
-        .enabled(|s| normal_target(s).map(|_| ()).ok_or_else(|| "select a planar face or plane".into()))
+        .enabled(|s| normal_target(s).map(|_| ()).ok_or_else(|| NORMAL_TO_NEEDS.into()))
         .contract(&NORMAL_TO_CONTRACT)
         .output(output_schema_for::<CameraReply>)
-        .params("camera?: Camera (default: current session camera or home view) → camera; Look At the first selected planar face or plane, centered on the picked point; repeat while aligned to flip the side; preserves scale and projection"),
+        .params("camera?: Camera (default: current session camera or home view) → camera; Look At the first selected planar face, plane or profile of a finished sketch, centered on the picked point (a profile: its centroid); repeat while aligned to flip the side; preserves scale and projection"),
 CommandSpec::new("view.front", "Front View", crate::checked!("view.front", front)).icon("camera").noundo().key("Ctrl+1").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
 CommandSpec::new("view.back", "Back View", crate::checked!("view.back", back)).icon("camera").noundo().key("Ctrl+2").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
 CommandSpec::new("view.left", "Left View", crate::checked!("view.left", left)).icon("camera").noundo().key("Ctrl+3").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
@@ -307,6 +319,8 @@ fn turn_to(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
     camera_reply(cmd, cam)
 }
 
+const NORMAL_TO_NEEDS: &str = "select a planar face, a plane or a sketch profile";
+
 fn normal_target(s: &Session) -> Option<(cad_values::Vec3, cad_values::Vec3)> {
     let state = s.world_state().ok()?;
     s.selection.iter().find_map(|selection| match selection {
@@ -331,6 +345,13 @@ fn normal_target(s: &Session) -> Option<(cad_values::Vec3, cad_values::Vec3)> {
             };
             plane.map(|plane| (plane.origin, plane.normal()))
         }
+        // A finished sketch over a face takes the click there, so its profile stands for the face
+        // (#33732). Look At frames the whole of the sketch being edited instead.
+        Sel::Profile { sketch, index } if s.active_sketch != Some(*sketch) => {
+            let solved = state.sketch(*sketch)?;
+            let profile = solved.profiles.get(*index)?;
+            Some((solved.plane.to_world(profile.centroid), solved.plane.normal()))
+        }
         _ => None,
     })
 }
@@ -354,7 +375,7 @@ fn status_details(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn normal_to(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "view.normal_to";
-    let (point, normal) = normal_target(s).ok_or_else(|| bad(cmd, "select a planar face or plane"))?;
+    let (point, normal) = normal_target(s).ok_or_else(|| bad(cmd, NORMAL_TO_NEEDS))?;
     let cam = given_camera(s, p)?
         .filter(|cam| cam.yaw.abs() <= 1e6 && cam.roll.abs() <= 1e6 && cam.pitch.abs() <= std::f64::consts::FRAC_PI_2)
         .ok_or_else(|| bad(cmd, "invalid camera"))?;
@@ -384,6 +405,11 @@ fn fit(_s: &mut Session, p: &Value) -> Result<Value> {
 
 fn home(_s: &mut Session, p: &Value) -> Result<Value> {
     view_params(p, "view.home", &[])?;
+    Ok(json!({}))
+}
+
+fn level(_s: &mut Session, p: &Value) -> Result<Value> {
+    view_params(p, "view.level", &[])?;
     Ok(json!({}))
 }
 
@@ -440,8 +466,14 @@ fn zoom_mode(_s: &mut Session, p: &Value) -> Result<Value> {
 fn spin(_s: &mut Session, p: &Value) -> Result<Value> {
     view_toggle(p, "view.spin", "on")
 }
+fn wireframe(_s: &mut Session, p: &Value) -> Result<Value> {
+    view_toggle(p, "view.wireframe", "on")
+}
 fn grid(_s: &mut Session, p: &Value) -> Result<Value> {
     view_toggle(p, "view.grid", "on")
+}
+fn quick_measure(_s: &mut Session, p: &Value) -> Result<Value> {
+    view_toggle(p, "view.quick_measure", "on")
 }
 fn ground_shadow(_s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(mode) = p.get("mode") {
@@ -749,6 +781,9 @@ fn navigate(_s: &mut Session, p: &Value) -> Result<Value> {
             Some("clockwise") => cam.roll = (cam.roll + step_rad).rem_euclid(std::f64::consts::TAU),
             Some("counterclockwise") => cam.roll = (cam.roll - step_rad).rem_euclid(std::f64::consts::TAU),
             Some("turn_around") => cam.rotate_in_view(cad_values::Vec3::new(0.0, std::f64::consts::PI, 0.0)),
+            // Up is up again: the roll goes, the direction stays (#29141). Roll 0 is upright in
+            // the design's own frame when it has one, as the angles are.
+            Some("level") => cam.roll = 0.0,
             Some("home") => {
                 cam.set_view(StandardView::Iso);
                 fit = true;
@@ -854,7 +889,9 @@ mod tests {
             ("view.orbit_mode", "on"),
             ("view.zoom_mode", "on"),
             ("view.spin", "on"),
+            ("view.wireframe", "on"),
             ("view.grid", "on"),
+            ("view.quick_measure", "on"),
             ("view.ground_shadow", "on"),
             ("view.navigation_bar", "visible"),
             ("view.parts_library", "visible"),
@@ -879,7 +916,9 @@ mod tests {
             "view.zoom_mode",
             "view.spin",
             "view.visual_style",
+            "view.wireframe",
             "view.grid",
+            "view.quick_measure",
             "view.ground_shadow",
             "view.navigation_bar",
             "view.parts_library",
@@ -1113,6 +1152,51 @@ mod tests {
             assert!(to.back().dist(face.plane_normal.unwrap()) < 2e-6);
             assert!(to.target.dist(face.centroid) < 1e-9);
         }
+    }
+
+    /// A finished sketch over a face: a click there picks its profile, not the face (#33732).
+    #[test]
+    fn normal_to_selection_faces_the_plane_of_a_selected_sketch_profile() {
+        let mut s = Session::default();
+        s.execute("component.create", &json!({"name":"Part","grounded":false})).unwrap();
+        s.execute("solid.box", &json!({"length":40,"width":30,"height":20})).unwrap();
+        s.execute("sketch.create", &json!({"plane":{"face":[20,15,20]}})).unwrap();
+        let sketch = s.active_sketch.unwrap();
+        s.execute("sketch.rectangle.two_point", &json!({"p0":[2,3],"p1":[12,9]})).unwrap();
+        // The open sketch's own profile stays with Look At, which frames the whole sketch.
+        s.selection = vec![Sel::Profile { sketch, index: 0 }];
+        assert!(s.execute("view.normal_to", &json!({})).is_err());
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let cam = Camera { roll: 1.4, distance: 123.0, ..Default::default() };
+        let document = s.doc.to_json();
+        let undo = s.undo.len();
+        let look = |s: &mut Session, cam: Camera| -> Camera {
+            s.selection = vec![Sel::Profile { sketch, index: 0 }];
+            let result = s.execute("view.normal_to", &json!({"camera":cam})).unwrap();
+            serde_json::from_value(result["camera"].clone()).unwrap()
+        };
+        let to = look(&mut s, cam);
+        assert!(to.back().dist(Vec3::Z) < 2e-6, "{:?}", to.back());
+        assert!((to.target.z - 20.0).abs() < 1e-9, "centred on the profile, on the face: {:?}", to.target);
+        assert_eq!((to.distance, to.fov, to.up, to.roll), (cam.distance, cam.fov, cam.up, 0.0));
+        let flipped = look(&mut s, to);
+        assert!(flipped.back().dist(-Vec3::Z) < 2e-6, "asked again, the other side: {:?}", flipped.back());
+        assert_eq!(s.doc.to_json(), document);
+        assert_eq!(s.undo.len(), undo);
+
+        // The part stands up (90 degrees about X) and moves: the sketch goes with it.
+        s.execute("occurrence.move", &json!({"occurrence":"Part:1","translate":[50,0,0],"axis":[1,0,0],"angle":"90 deg"})).unwrap();
+        let moved = look(&mut s, cam);
+        let state = s.world_state().unwrap();
+        let ss = state.sketch(sketch).unwrap();
+        assert!(ss.plane.normal().dist(-Vec3::Y) < 1e-9, "{:?}", ss.plane.normal());
+        assert!(moved.back().dist(-Vec3::Y) < 2e-6, "{:?}", moved.back());
+        assert!(moved.target.dist(ss.plane.to_world(ss.profiles[0].centroid)) < 1e-9, "{:?}", moved.target);
+
+        s.selection = vec![Sel::Profile { sketch, index: 99 }];
+        assert!(s.execute("view.normal_to", &json!({})).is_err(), "a profile that is gone");
+        s.selection = vec![Sel::Profile { sketch: u64::MAX, index: 0 }];
+        assert!(s.execute("view.normal_to", &json!({})).is_err(), "a sketch that is gone");
     }
 
     /// #1541: left, right, up and down turn a quarter turn, or `degrees` (the arrow keys' 15°).
@@ -1375,6 +1459,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// #29141: Level turns a rolled view about its line of sight until up is up. It looks the
+    /// same way at the same point from as far, and an upright view stays as it is.
+    #[test]
+    fn level_stands_a_rolled_view_upright_and_keeps_where_it_looks() {
+        let mut s = Session::default();
+        for (yaw, pitch, roll) in [(0.8, 0.6, 0.4), (-0.5, -0.3, 1.7), (2.0, 1.2, std::f64::consts::PI), (0.3, 0.2, 0.0)] {
+            let cam = Camera { yaw, pitch, roll, target: Vec3::new(5.0, -3.0, 2.0), distance: 120.0, ..Camera::default() };
+            let reply = s.execute("view.navigate", &json!({"camera": cam, "action": "level"})).unwrap();
+            let to: Camera = serde_json::from_value(reply["camera"].clone()).unwrap();
+            assert_eq!(to.roll, 0.0, "upright from {cam:?}");
+            assert!((to.back() - cam.back()).len() < 1e-12, "same direction from {cam:?}");
+            assert_eq!((to.target, to.distance, to.fov, to.yaw, to.pitch), (cam.target, cam.distance, cam.fov, cam.yaw, cam.pitch));
+        }
+        assert_eq!(s.execute("view.level", &json!({})).unwrap(), json!({}));
+        assert!(s.execute("view.level", &json!({"roll": 1})).is_err(), "no parameters");
+        assert!(s.undo.is_empty(), "display only");
     }
 
     #[test]

@@ -80,9 +80,10 @@ pub(crate) fn legend(app: &SolveApp) -> Option<Details> {
 }
 
 thread_local! {
-    /// The model the legend last read and the kinds of face it has: read again only when the
-    /// model changes, so a large model is not walked every frame.
-    static SHOWN_KINDS: std::cell::RefCell<Option<(std::sync::Arc<solidcraft_engine::doc::ModelState>, Vec<FaceKind>)>> =
+    /// The model the legend last read (held weakly: a closed design's is freed) and the kinds of
+    /// face it has: read again only when the model changes, so a large model is not walked every
+    /// frame.
+    static SHOWN_KINDS: std::cell::RefCell<Option<(std::sync::Weak<solidcraft_engine::doc::ModelState>, Vec<FaceKind>)>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -91,7 +92,7 @@ fn shown_kinds(app: &SolveApp) -> Vec<FaceKind> {
     let Ok(state) = app.session.world_state() else { return Vec::new() };
     SHOWN_KINDS.with_borrow_mut(|kept| {
         if let Some((model, kinds)) = kept.as_ref()
-            && std::sync::Arc::ptr_eq(model, &state)
+            && std::ptr::eq(model.as_ptr(), std::sync::Arc::as_ptr(&state))
         {
             return kinds.clone();
         }
@@ -100,7 +101,7 @@ fn shown_kinds(app: &SolveApp) -> Vec<FaceKind> {
             found.extend(solidcraft_kernel::face_kinds(&b.body));
         }
         let kinds: Vec<FaceKind> = found.into_iter().collect();
-        *kept = Some((state, kinds.clone()));
+        *kept = Some((std::sync::Arc::downgrade(&state), kinds.clone()));
         kinds
     })
 }
@@ -112,6 +113,7 @@ fn info(app: &mut SolveApp, ctx: &egui::Context, body: &str, face: usize) -> Opt
     let mut h = std::collections::hash_map::DefaultHasher::new();
     body.hash(&mut h);
     face.hash(&mut h);
+    app.session.uid.hash(&mut h);
     (std::sync::Arc::as_ptr(&app.session.doc) as usize).hash(&mut h);
     (std::sync::Arc::as_ptr(&app.session.model.state()) as usize).hash(&mut h);
     let key = h.finish();
@@ -188,7 +190,9 @@ pub(crate) fn describe(v: &Value) -> Lines {
     let mut rows = Vec::new();
     let n = |key: &str| v[key].as_u64().unwrap_or(0).to_string();
     let body = v["body"].as_str().unwrap_or_default();
-    rows.push(tr!("ui.surface_types_face", index = &n("face"), body = body).to_string());
+    // Counted from 1, as Select Other lists it; the command's `face` is the 0-based index (#34670).
+    let face = v["face"].as_u64().and_then(|i| usize::try_from(i).ok()).map(solidcraft_engine::doc::face_numbers::number).unwrap_or(0);
+    rows.push(tr!("ui.surface_types_face", index = &face.to_string(), body = body).to_string());
     if let Some(name) = v["name"].as_str() {
         rows.push(if v["exact"].as_bool() == Some(false) { tr!("ui.surface_types_name_guessed", name = name).to_string() } else { name.to_owned() });
     }

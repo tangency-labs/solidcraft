@@ -86,6 +86,8 @@ fn load(source: &Source) -> Result<Session, String> {
     let script = match source {
         Source::Sample(script) => script(),
         Source::File(path) if solidcraft_engine::io::is_design_container_path(path) => {
+            let copy = if without_model_cache() { without_cache(path)? } else { None };
+            let path = copy.as_deref().unwrap_or(path);
             s.execute("doc.open", &json!({"path": path.to_string_lossy()})).map_err(|e| e.to_string())?;
             return Ok(s);
         }
@@ -116,6 +118,52 @@ fn load(source: &Source) -> Result<Session, String> {
         let _ = s.execute("sketch.finish", &json!({}));
     }
     Ok(s)
+}
+
+/// Whether design files are opened without their model cache: when comparing with another
+/// kernel (`NAMING_CORPUS_KERNEL`, and its run on the kernel, which this test starts with
+/// `NAMING_CORPUS_WITHOUT_MODEL_CACHE`). A file's cache is taken only by the kernel route that
+/// wrote it (#31679, `native_cache` standing): opened on solidcore, a cache an older build wrote
+/// on solidcore stands and the open keeps the bodies it saved where the rebuild differs (appended
+/// "Saved Model" features), while on another kernel the same file is built from its history. Both
+/// sides build from history instead, so the comparison is of the kernels' builds.
+fn without_model_cache() -> bool {
+    std::env::var_os("NAMING_CORPUS_KERNEL").is_some_and(|k| !k.is_empty()) || std::env::var_os("NAMING_CORPUS_WITHOUT_MODEL_CACHE").is_some()
+}
+
+/// Where this run keeps the design files it copies without their model cache.
+fn copies_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("naming-corpus-without-cache-{}", std::process::id()))
+}
+
+/// A copy of the design container at `path` without its model cache (its `cache/` parts), under
+/// [`copies_dir`] with the same file name, or `None` when it has no cache (also a design file
+/// that holds JSON, not a container).
+fn without_cache(path: &Path) -> Result<Option<PathBuf>, String> {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !solidcraft_engine::io::is_design_container(&bytes) {
+        return Ok(None);
+    }
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !archive.file_names().any(|name| name.is_ok_and(|name| name.starts_with("cache/"))) {
+        return Ok(None);
+    }
+    let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for i in 0..archive.len() {
+        let part = archive.by_index_raw(i).map_err(|e| format!("{}: {e}", path.display()))?;
+        let cache = part.name().map_err(|e| format!("{}: {e}", path.display()))?.starts_with("cache/");
+        if !cache {
+            out.raw_copy_file(part).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+    }
+    let copy = out.finish().map_err(|e| format!("{}: {e}", path.display()))?.into_inner();
+    // A folder for each copy: the file keeps its name, and two builds of one design never share a file.
+    let dir = copies_dir().join(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed).to_string());
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let to = dir.join(path.file_name().unwrap_or_default());
+    std::fs::write(&to, copy).map_err(|e| format!("{}: {e}", to.display()))?;
+    Ok(Some(to))
 }
 
 /// What decides a name beyond its text: `[geometric]` when it was worked out from geometry, not
@@ -167,6 +215,31 @@ fn face_label(st: &ModelState, body: usize, face: usize) -> String {
     }
 }
 
+/// The body the edge `name`, picked at `p`, of a fillet or chamfer is on. One fillet can round edges
+/// of several bodies, so each edge is looked for on its own, as the feature does: on the body it
+/// names, else on the one body where the name finds an edge, or where it finds one at the pick
+/// when several bodies have the name. Where no body has it, the body nearest the pick, on which it
+/// is then reported as gone.
+fn blend_edge_body<'a>(st: &'a ModelState, body: &Option<solidcraft_engine::doc::BodyName>, name: &str, p: Vec3) -> Option<&'a ModelBody> {
+    if body.is_none() {
+        let hits: Vec<(&ModelBody, bool)> = st
+            .bodies
+            .iter()
+            .filter(|b| !b.body.is_mesh())
+            .filter_map(|b| naming::locate_edge(b, name, p).ok().map(|hit| (b, hit.on_point)))
+            .collect();
+        let at_pick: Vec<&ModelBody> = hits.iter().filter(|(_, on)| *on).map(|(b, _)| *b).collect();
+        match (hits.as_slice(), at_pick.as_slice()) {
+            ([(b, _)], _) => return Some(b),
+            (_, [b]) => return Some(b),
+            // The feature takes none of them: it asks for the edge to be picked again.
+            ([_, ..], _) => return None,
+            ([], _) => {}
+        }
+    }
+    solidcraft_engine::doc::blend_target(st, body, &[p]).ok().and_then(|i| st.bodies.get(i))
+}
+
 /// Every name feature `f` stores, with what it finds in the model before it, as a feature
 /// rebuilding finds it, and whether it finds anything.
 fn record_refs(out: &mut Vec<(String, bool)>, s: &Session, f: &Feature) {
@@ -213,15 +286,12 @@ fn record_refs(out: &mut Vec<(String, bool)>, s: &Session, f: &Feature) {
         match &f.kind {
             FeatureKind::Fillet { edges, body, .. } | FeatureKind::Chamfer { edges, body, .. } => {
                 let pts: Vec<Vec3> = solidcraft_engine::doc::plain(edges);
-                match solidcraft_engine::doc::blend_target(&before, body, &pts).ok().and_then(|i| before.bodies.get(i)) {
-                    Some(b) => {
-                        for (k, p) in pts.iter().enumerate() {
-                            if let Some(n) = named(k) {
-                                edge(out, b, k, n, *p);
-                            }
-                        }
+                for (k, p) in pts.iter().enumerate() {
+                    let Some(n) = named(k) else { continue };
+                    match blend_edge_body(&before, body, n, *p) {
+                        Some(b) => edge(out, b, k, n, *p),
+                        None => out.push((format!("{who} edge {k} `{n}` -> no body to round"), false)),
                     }
-                    None => out.push((format!("{who} edges: no body to round"), false)),
                 }
             }
             FeatureKind::SheetConvert { body, bends, .. } => match before.body(body) {
@@ -407,12 +477,25 @@ impl Compared {
     }
 }
 
+/// Whether two dump lines ([`dump_lines`]) say the same: the same text, or the same face or edge
+/// name at one place ([`same_place`]). Kernels compare no closer than two builds on one kernel
+/// do ([`differences`]).
+fn alike(a: &str, b: &str) -> bool {
+    fn place(line: &str) -> Option<(&str, [f64; 4])> {
+        let (head, at) = line.rsplit_once('\t')?;
+        let at: Vec<f64> = at.strip_prefix('[')?.strip_suffix(']')?.split(", ").map(|x| x.parse().ok()).collect::<Option<_>>()?;
+        Some((head, at.try_into().ok()?))
+    }
+    a == b || matches!((place(a), place(b)), (Some((n, x)), Some((m, y))) if n == m && same_place(&x, &y))
+}
+
 /// Design `name` on another kernel (`other`, its dump lines) against solidcore (`ours`): how it
 /// compares, with the lines that differ (solidcore's `-`, the other kernel's `+`, at most 40).
+/// A face or edge counts as where solidcore has it within the mesh's rounding ([`alike`]).
 fn compare(ours: &[String], other: &[String]) -> (Compared, Vec<String>) {
     let fails = |lines: &[String]| lines.iter().any(|l| l.split('\t').nth(1) == Some("does not load"));
-    let mut apart: Vec<String> = ours.iter().filter(|l| !other.contains(l)).map(|l| format!("- {l}")).collect();
-    apart.extend(other.iter().filter(|l| !ours.contains(l)).map(|l| format!("+ {l}")));
+    let mut apart: Vec<String> = ours.iter().filter(|l| !other.iter().any(|o| alike(l, o))).map(|l| format!("- {l}")).collect();
+    apart.extend(other.iter().filter(|l| !ours.iter().any(|o| alike(l, o))).map(|l| format!("+ {l}")));
     let how = if fails(other) && !fails(ours) {
         Compared::FailsToBuild
     } else if apart.is_empty() && ours.len() == other.len() {
@@ -426,6 +509,62 @@ fn compare(ours: &[String], other: &[String]) -> (Compared, Vec<String>) {
     };
     apart.truncate(40);
     (how, apart)
+}
+
+/// A face or edge another kernel places where solidcore does, to the mesh's last bits, compares
+/// identical, as two builds on solidcore do; one placed elsewhere, or under another name, does not.
+#[test]
+fn kernels_compare_places_to_the_meshs_rounding() {
+    let lines = |name: &str, at: &str| vec![format!("d\tBody1 (1) edge {name}\t{at}"), "d\tref\tF (1): F1:top\ttrue".to_owned()];
+    // fixtures/t4812-spline-cut-sliver-rim-round's edge, as two runs on solidcore placed it.
+    let (a, b) = (
+        "[21.212188115677257, -50.68410665063372, 32.61898752997683, 14.77572830453223]",
+        "[21.212188115677257, -50.68410665063372, 32.61898752997683, 14.775728304532226]",
+    );
+    assert_eq!(compare(&lines("F7:blend", a), &lines("F7:blend", b)), (Compared::Identical, Vec::new()));
+    let moved = "[21.212188115677257, -50.68410665063372, 32.61898752997683, 14.8]";
+    assert_eq!(compare(&lines("F7:blend", a), &lines("F7:blend", moved)).0, Compared::VerifiedDiffer);
+    assert_eq!(compare(&lines("F7:blend", a), &lines("F8:blend", a)).0, Compared::VerifiedDiffer);
+    let mut refs = lines("F7:blend", a);
+    refs[1] = "d\tref\tF (1): F1:top\tfalse".to_owned();
+    assert_eq!(compare(&lines("F7:blend", a), &refs).0, Compared::VerifiedDiffer);
+}
+
+/// fixtures/t4812-spline-cut-sliver-rim-round, built five times side by side in one process,
+/// places every face and edge alike to the bit: each face's area and centre, each edge's length
+/// and middle. Its feature checks run beside its evaluation and share one memo of the
+/// neighbourhoods they found clean (solidcore's check memo). A check that skipped a
+/// neighbourhood another check had found clean before writing to it left its body without the
+/// tolerances that check's trims had raised, so the fillets after the cut came out with other
+/// last bits from one build to the next.
+#[test]
+fn t4812_builds_side_by_side_place_alike_to_the_bit() {
+    let name = "fixtures/t4812-spline-cut-sliver-rim-round";
+    let (_, source) = designs().into_iter().find(|(n, _)| n == name).expect("t4812 is in the corpus");
+    let places = || -> Vec<(String, [u64; 4])> {
+        let s = load(&source).unwrap_or_else(|e| panic!("{name} does not load: {e}"));
+        build(s).names.iter().map(|(n, at)| (n.clone(), at.map(f64::to_bits))).collect()
+    };
+    let builds: Vec<Vec<(String, [u64; 4])>> = std::thread::scope(|scope| {
+        let builds: Vec<_> =
+            (0..5).map(|_| std::thread::Builder::new().stack_size(8 << 20).spawn_scoped(scope, places).expect("a thread for a build")).collect();
+        builds.into_iter().map(|b| b.join().expect("a build of t4812")).collect()
+    });
+    assert!(!builds[0].is_empty(), "{name} places no face or edge");
+    for (i, b) in builds.iter().enumerate().skip(1) {
+        let apart: Vec<String> = builds[0]
+            .iter()
+            .zip(b)
+            .filter(|(x, y)| x != y)
+            .take(8)
+            .map(|((n, x), (_, y))| format!("{n}: {:?} then {:?}", x.map(f64::from_bits), y.map(f64::from_bits)))
+            .collect();
+        assert!(
+            b.len() == builds[0].len() && apart.is_empty(),
+            "build {i} of {name} placed its faces and edges otherwise than the first:\n{}",
+            apart.join("\n")
+        );
+    }
 }
 
 /// With `NAMING_CORPUS_KERNEL=<name>`: the corpus built again with `SOLIDCRAFT_KERNEL=<name>` (a
@@ -491,7 +630,9 @@ fn kernel_run(results: &[(String, Result<(Build, Build), String>)], kernel: &str
         .env_remove("NAMING_CORPUS_KERNEL_REPORT")
         .env_remove("NAMING_CORPUS_KERNEL_STRICT")
         .env_remove("NAMING_CORPUS_KERNEL_ROUTE")
-        .env("NAMING_CORPUS_DUMP", &other_dump);
+        .env("NAMING_CORPUS_DUMP", &other_dump)
+        // Its designs open without their model cache, as they do here ([`without_model_cache`]).
+        .env("NAMING_CORPUS_WITHOUT_MODEL_CACHE", "1");
     // With a route, solidcore makes every body the route does not send to the kernel, and the
     // kernel takes only the operations the route names (importing their operands).
     match route {
@@ -547,9 +688,20 @@ fn record_reads_report() -> Option<String> {
     Some(out)
 }
 
-fn build(s: &Session) -> Build {
+/// The build of `s`: its names and how it saves, as the design was opened, then what its stored
+/// names find. A design saved rolled back is rolled to its end for those: the steps after the
+/// marker are not built where it was saved, and their names must find their faces and edges once
+/// they are.
+fn build(mut s: Session) -> Build {
     let names = s.model.state().bodies.iter().flat_map(placed_names).collect();
+    let saves_alike = saves_alike(&s);
     let mut refs = Vec::new();
+    if s.doc.marker.is_some()
+        && let Err(e) = s.execute("timeline.roll_to_end", &json!({}))
+    {
+        refs.push((format!("the design does not roll to its end: {e}"), false));
+    }
+    let s = &s;
     for f in s.doc.features.iter().filter(|f| !f.suppressed) {
         let from = refs.len();
         record_refs(&mut refs, s, f);
@@ -559,7 +711,7 @@ fn build(s: &Session) -> Build {
             refs.iter_mut().skip(from).for_each(|(_, ok)| *ok = true);
         }
     }
-    Build { names, refs, saves_alike: saves_alike(s) }
+    Build { names, refs, saves_alike }
 }
 
 /// Where two builds name their faces and edges apart (at most `cap` of them): a name only one
@@ -570,8 +722,7 @@ fn differences(a: &Build, b: &Build, cap: usize) -> Vec<String> {
         out.push(format!("{} named faces and edges, then {}", a.names.len(), b.names.len()));
     }
     for ((n, x), (m, y)) in a.names.iter().zip(&b.names) {
-        let scale = x.iter().chain(y).fold(1.0f64, |s, v| s.max(v.abs()));
-        if n != m || x.iter().zip(y).any(|(p, q)| (p - q).abs() > 1e-6 * scale) {
+        if n != m || !same_place(x, y) {
             out.push(format!("{n} at {x:?}, then {m} at {y:?}"));
         }
     }
@@ -587,6 +738,14 @@ fn differences(a: &Build, b: &Build, cap: usize) -> Vec<String> {
     out
 }
 
+/// Whether two places of a face or edge ([`placed_names`]) are one: apart by no more than 1e-6 of
+/// its size, to the mesh's rounding. Two builds of a design need not repeat a mesh's last bits
+/// (fixtures/t4812-spline-cut-sliver-rim-round does not, on solidcore, from one run to the next).
+fn same_place(x: &[f64; 4], y: &[f64; 4]) -> bool {
+    let scale = x.iter().chain(y).fold(1.0f64, |s, v| s.max(v.abs()));
+    x.iter().zip(y).all(|(p, q)| (p - q).abs() <= 1e-6 * scale)
+}
+
 /// Designs whose names differ from one build to the next today: (design, why). Their
 /// differences are printed, not failed on, until the cause is fixed; a stored name that finds
 /// nothing still fails.
@@ -594,6 +753,44 @@ const UNSTABLE: [(&str, &str); 1] = [(
     "regressions/closed_sweep_torus_cut",
     "the halves of each swept wall lie level along every axis, so which is `#1` and which `#2` follows the order the kernel gives the faces in, which changes from one build to the next",
 )];
+
+/// What fails today, one design and one problem a line: (design, how its problem starts, why). It is
+/// printed, not failed on. Any other problem fails the test, of these designs too, and so does a
+/// line here whose problem is gone. It is kept here and not in `tests/KNOWN_FAILING_TESTS`, which
+/// lists whole tests: there, one design that fails hid every design that failed after it.
+const KNOWN: [(&str, &str, &str); 1] = [(
+    "regressions/fuzz_seed_158_shell",
+    "does not load: step 8 (solid.shell): SMLib shell: operation: the offset is refused at face 7: a bridge across a gap",
+    "#24551: two cylinders cross under the open face, and the gap in the offset's loops there cannot be bridged (solidcore#3454); never built",
+)];
+
+/// Of `problems` (design, what is wrong), those `known` does not list, then the lines of `known`
+/// whose design is one of `designs` but whose problem is gone.
+fn not_known(problems: &[(String, String)], designs: &[&str], known: &[(&str, &str, &str)]) -> Vec<String> {
+    let is = |(design, starts, _): &(&str, &str, &str), (name, what): &(String, String)| design == name && what.starts_with(starts);
+    let new = problems.iter().filter(|p| !known.iter().any(|k| is(k, p))).map(|(name, what)| format!("{name}: {what}"));
+    let gone = known
+        .iter()
+        .filter(|k| designs.contains(&k.0) && !problems.iter().any(|p| is(k, p)))
+        .map(|(design, starts, _)| format!("{design}: KNOWN lists a problem it no longer has, remove it: {starts}"));
+    new.chain(gone).collect()
+}
+
+/// A problem [`KNOWN`] lists hides neither another design's problem nor another one of its own
+/// design, and a line whose problem is gone is reported.
+#[test]
+fn a_known_problem_hides_no_other() {
+    let known = [("a", "does not load: step 8", "why")];
+    let p = |name: &str, what: &str| (name.to_owned(), what.to_owned());
+    let listed = p("a", "does not load: step 8 (solid.shell): refused");
+    assert!(not_known(std::slice::from_ref(&listed), &["a", "b"], &known).is_empty());
+    assert_eq!(not_known(&[listed.clone(), p("b", "does not load: step 8")], &["a", "b"], &known), ["b: does not load: step 8"]);
+    assert_eq!(not_known(&[listed, p("a", "two builds name it apart")], &["a"], &known), ["a: two builds name it apart"]);
+    let gone = not_known(&[p("a", "does not load: step 2")], &["a"], &known);
+    assert!(gone.len() == 2 && gone[0] == "a: does not load: step 2" && gone[1].contains("remove it"), "{gone:?}");
+    // A run without the design (the sample) says nothing of it.
+    assert!(not_known(&[], &["b"], &known).is_empty());
+}
 
 /// The designs that take longest to build, heaviest first, with one build's time (ci profile,
 /// `load` and `build` of this test with one worker, 2026-11-21). Each of the 38 designs that took
@@ -696,12 +893,13 @@ fn check(designs: Vec<(String, Source)>, whole: bool) {
         for _ in 0..workers {
             scope.spawn(|| {
                 while let Some(&(d, which)) = jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                    let got = load(&designs[d].1).map(|s| build(&s));
+                    let got = load(&designs[d].1).map(build);
                     builds.lock().unwrap_or_else(|e| e.into_inner()).insert((d, which), got);
                 }
             });
         }
     });
+    let _ = std::fs::remove_dir_all(copies_dir());
     let mut builds = builds.into_inner().unwrap_or_else(|e| e.into_inner());
     let mut results: Vec<(String, Result<(Build, Build), String>)> = designs
         .iter()
@@ -752,29 +950,38 @@ fn check(designs: Vec<(String, Source)>, whole: bool) {
             problems.push(e);
         }
     }
+    let mut of_designs: Vec<(String, String)> = Vec::new();
     for (name, got) in &results {
+        let mut wrong = |what: String| of_designs.push((name.clone(), what));
         let (first, second) = match got {
             Ok(builds) => builds,
             Err(e) => {
-                problems.push(format!("{name}: does not load: {e}"));
+                wrong(format!("does not load: {e}"));
                 continue;
             }
         };
         // Both builds save, open and save again. One problem is enough, from either of them.
         if let Some(e) = first.saves_alike.as_ref().err().or(second.saves_alike.as_ref().err()) {
-            problems.push(format!("{name}: {e}"));
+            wrong(e.clone());
         }
         let lost: Vec<&str> = first.refs.iter().filter(|(_, ok)| !ok).map(|(r, _)| r.as_str()).collect();
         if !lost.is_empty() {
-            problems.push(format!("{name}: stored names that find nothing, in features that build:\n  {}", lost.join("\n  ")));
+            wrong(format!("stored names that find nothing, in features that build:\n  {}", lost.join("\n  ")));
         }
         let apart = differences(first, second, 40);
         if !apart.is_empty() {
             match UNSTABLE.iter().find(|(design, _)| design == name) {
                 Some((_, why)) => eprintln!("{name} (not checked: {why}):\n  {}", apart.join("\n  ")),
-                None => problems.push(format!("{name}: two builds name it apart (first, then second):\n  {}", apart.join("\n  "))),
+                None => wrong(format!("two builds name it apart (first, then second):\n  {}", apart.join("\n  "))),
             }
         }
     }
-    assert!(problems.is_empty(), "{} of {} design(s) of the corpus:\n{}", problems.len(), results.len(), problems.join("\n"));
+    for (name, what) in &of_designs {
+        if let Some((_, _, why)) = KNOWN.iter().find(|(design, starts, _)| design == name && what.starts_with(starts)) {
+            eprintln!("{name} (known, {why}): {what}");
+        }
+    }
+    let checked: Vec<&str> = results.iter().map(|(name, _)| name.as_str()).collect();
+    problems.extend(not_known(&of_designs, &checked, &KNOWN));
+    assert!(problems.is_empty(), "{} problem(s) in {} design(s) of the corpus:\n{}", problems.len(), results.len(), problems.join("\n"));
 }

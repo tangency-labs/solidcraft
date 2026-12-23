@@ -197,6 +197,75 @@ fn every_sketch_command_publishes_the_created_its_reply_carries() {
     }
 }
 
+/// A sketch tool whose contract takes `sketch` works on the sketch it names with no sketch open
+/// (`CommandSpec::allowed_for`), while `engine.commands` lists it as not enabled. Its parameter
+/// text is all a program over the control channel reads, so it names `sketch` as a parameter
+/// (`sketch_target_doc!()` in crates/engine/src/cmd/mod.rs).
+#[test]
+fn a_sketch_tool_that_takes_sketch_documents_it() {
+    // `sketch` as a parameter: `sketch?:` or `sketch:`, not part of a longer word or an id.
+    let names_param = |doc: &str| {
+        doc.match_indices("sketch").any(|(i, _)| {
+            let before = doc[..i].chars().next_back();
+            let after = doc[i + "sketch".len()..].chars().next();
+            !before.is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '`')) && matches!(after, Some('?' | ':'))
+        })
+    };
+    let in_sketch = crate::cmd::in_sketch as crate::cmd::Enabled;
+    let mut missing = Vec::new();
+    for c in command_specs() {
+        let takes_sketch = c.contract.is_some_and(|k| k.allowed_keys().contains("sketch"));
+        if takes_sketch && std::ptr::fn_addr_eq(c.enabled, in_sketch) && !names_param(c.params) {
+            missing.push(c.id);
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "{} sketch tool(s) take `sketch` but their parameter text does not name it (add `sketch_target_doc!()`): {}",
+        missing.len(),
+        missing.join(", ")
+    );
+}
+
+/// `engine.commands`, `engine.describe` and the MCP command search give each command's
+/// description (`.params(…)`), and an agent or a script reads it to learn what the command does,
+/// what it takes and what it replies. `CommandSpec::new` starts it empty, so every built command
+/// sets one; a `planned!` placeholder is not built and needs none.
+#[test]
+fn every_built_command_has_a_description() {
+    let empty: Vec<&str> = command_specs().into_iter().filter(|c| c.planned.is_none() && c.params.trim().is_empty()).map(|c| c.id).collect();
+    assert!(
+        empty.is_empty(),
+        "{} built command(s) have no description: give each `.params(\"…\")` saying what it does, what it takes (or \"no parameters\") \
+         and, after `→`, what it replies: {}",
+        empty.len(),
+        empty.join(", ")
+    );
+}
+
+/// A program reads a command's description as it is, so a description is one run of plain text: a
+/// line break, a tab or two spaces in a row there is a joined source line's indentation, not text.
+#[test]
+fn every_built_command_description_holds_no_line_break_tab_or_double_space() {
+    let spaced: Vec<String> = command_specs()
+        .into_iter()
+        .filter(|c| c.planned.is_none())
+        .filter_map(|c| {
+            let breaks = c.params.matches(['\n', '\r']).count();
+            let tabs = c.params.matches('\t').count();
+            let runs = c.params.split(|ch: char| ch != ' ').filter(|run| run.len() > 1).count();
+            (breaks + tabs + runs > 0).then(|| format!("{} ({breaks} line breaks, {tabs} tabs, {runs} runs of spaces)", c.id))
+        })
+        .collect();
+    assert!(
+        spaced.is_empty(),
+        "{} built command description(s) hold a line break, a tab or two spaces in a row: write each `.params(\"…\")` \
+         as one line of text, ending a source line with `\\` and no `\\n`: {}",
+        spaced.len(),
+        spaced.join(", ")
+    );
+}
+
 /// Whether a schema describes the property `key` at any depth: a reply type that flattens or nests
 /// another result type describes it there.
 fn describes_property(schema: &Value, key: &str, depth: usize) -> bool {

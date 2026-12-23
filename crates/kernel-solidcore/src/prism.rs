@@ -16,8 +16,40 @@ use crate::{BoolOp, KernelError, Result};
 const MAX_PLANAR_SEGMENTS: usize = 8192;
 
 /// How far a free-form boundary may be replaced by lines and arcs where a caller needs lines and
-/// arcs only (sheet metal's flat patterns, mm). The booleans here keep free-form curves exact.
-pub const PLANAR_FIT_TOL: f64 = 1e-3;
+/// arcs only: kernel-api's value. The booleans here keep free-form curves exact.
+pub use solidcraft_kernel_api::op_values::PLANAR_FIT_TOL;
+
+/// Exact round offset of planar line-and-arc regions; positive grows material, negative shrinks
+/// it. Holes offset with the material. An inward offset may remove a region completely.
+pub fn offset_planar_regions(regions: &[Region2], distance: f64) -> Result<Vec<Region2>> {
+    crate::guard("planar round offset", || {
+        solidcore_ops::prism::offset_planar_regions(regions, distance).map_err(|error| match error {
+            solidcore_ops::Error::Argument => {
+                KernelError::Invalid("planar round offset needs a finite distance and a bounded line-and-arc profile".into())
+            }
+            error => planar_error(error),
+        })
+    })
+}
+
+/// The closed region within `radius` of a planar path of lines and circular arcs, including
+/// round ends and joins, from solidcore's exact circular buffer and planar boolean.
+pub fn buffer_planar_path(segments: &[Seg2], radius: f64) -> Result<Vec<Region2>> {
+    crate::guard("planar path buffer", || {
+        solidcore_ops::prism::buffer_planar_path(segments, radius).map_err(|error| match error {
+            solidcore_ops::Error::Argument => {
+                KernelError::Invalid("planar path buffer needs a positive finite radius and a bounded line-and-arc path".into())
+            }
+            error => planar_error(error),
+        })
+    })
+}
+
+/// Subtract independent openings as holes and boolean only touching groups. The count reports
+/// groups refused within the planar geometry limits; existing base holes are preserved.
+pub fn subtract_planar_openings(base: &[Region2], openings: &[Region2]) -> Result<(Vec<Region2>, usize)> {
+    crate::guard("grouped planar openings", || solidcore_ops::prism::subtract_planar_openings(base, openings).map_err(planar_error))
+}
 
 /// Boolean of planar regions bounded by straight lines, circular arcs and free-form segments,
 /// exact: every boundary of the result is a piece of a boundary of `a` or `b`, cut where it
@@ -73,6 +105,26 @@ pub fn planar_faces_on(body: &Body, plane: &Plane, tolerance: f64) -> Result<Vec
     let (ops, order) = &*form;
     crate::guard("planar faces on a plane", || {
         solidcore_ops::prism::planar_faces_on(ops, order, plane, tolerance).map_err(|e| plane_read_error("planar faces on a plane", e))
+    })
+}
+
+/// `body`'s faces seen along `plane`'s normal: its planar faces parallel to the plane as regions
+/// in the plane's coordinates, each with its level and whether it faces along the normal, and the
+/// counts of walls and other faces, read to the body's own tolerance. A mesh body, a body without
+/// edges and a face not read exactly are [`KernelError::Invalid`]. solidcore's
+/// ([`solidcore_ops::prism::parallel_faces`]).
+pub fn parallel_faces(body: &Body, plane: &Plane) -> Result<solidcraft_kernel_api::ParallelFaces> {
+    let form = body.ops_body_result("parallel faces", || KernelError::Invalid("parallel faces need an exact body".into()))?;
+    let (ops, _) = &*form;
+    crate::guard("parallel faces", || match solidcore_ops::prism::parallel_faces(ops, plane) {
+        Ok(read) => Ok(solidcraft_kernel_api::ParallelFaces {
+            faces: read.faces.into_iter().map(|f| solidcraft_kernel_api::ParallelFace { regions: f.regions, level: f.level, up: f.up }).collect(),
+            walls: read.walls,
+            other: read.other,
+            tolerance: read.tolerance,
+        }),
+        Err(solidcore_ops::Error::Empty) => Err(KernelError::Invalid("parallel faces: a body without edges".into())),
+        Err(e) => Err(plane_read_error("parallel faces", e)),
     })
 }
 
@@ -132,12 +184,22 @@ pub fn fill_channel(
     depth_normal: Option<Vec2>,
     options: &FillOptions,
 ) -> Result<std::result::Result<ChannelFill, FillRefusal>> {
-    crate::guard("channel fill", || {
-        solidcore_ops::prism::fill_channel(left, right, depth_normal, options).map_err(|e| match e {
+    let filled = crate::guard("channel fill", || {
+        solidcore_ops::prism::fill_channel(left, right, depth_normal, &ops_options(options)).map_err(|e| match e {
             solidcore_ops::Error::Refused { .. } | solidcore_ops::Error::Argument => KernelError::Invalid(format!("channel fill: {e}")),
             solidcore_ops::Error::Internal(message) => KernelError::Internal(format!("channel fill: {message}")),
             e => KernelError::Failed(format!("channel fill: {e}")),
         })
+    })?;
+    Ok(match filled {
+        Ok(f) => Ok(ChannelFill {
+            notes: f.notes.into_iter().map(note).collect::<Result<_>>()?,
+            region: f.region,
+            channel_depth: f.channel_depth,
+            filled_depth: f.filled_depth,
+            through: f.through,
+        }),
+        Err(r) => Err(refusal(r)?),
     })
 }
 
@@ -167,16 +229,75 @@ pub fn fill_margin(left: &[Seg2], right: &[Seg2]) -> Result<f64> {
 /// [`KernelError::Invalid`] for walls, a side or a depth the kernel refuses as input;
 /// [`KernelError::Failed`] for the kernel's other failures.
 pub fn bridge_walls(left: &Seg2, right: &Seg2, up: Vec2, below: f64) -> Result<std::result::Result<BridgedWalls, FillRefusal>> {
-    crate::guard("bridge walls", || {
+    let bridged = crate::guard("bridge walls", || {
         solidcore_ops::prism::bridge_walls(left, right, up, below).map_err(|e| match e {
             solidcore_ops::Error::Refused { .. } | solidcore_ops::Error::Argument => KernelError::Invalid(format!("bridge walls: {e}")),
             solidcore_ops::Error::Internal(message) => KernelError::Internal(format!("bridge walls: {message}")),
             e => KernelError::Failed(format!("bridge walls: {e}")),
         })
+    })?;
+    Ok(match bridged {
+        Ok(b) => Ok(BridgedWalls { left: b.left, right: b.right, toes: b.toes, normal: b.normal, depth: b.depth }),
+        Err(r) => Err(refusal(r)?),
     })
 }
 
-pub use solidcore_ops::prism::{BridgedWalls, ChannelFill, Contour, FillFailure, FillNote, FillOptions, FillRefusal, FillSide};
+pub use solidcraft_kernel_api::op_values::{BridgedWalls, ChannelFill, Contour, FillFailure, FillNote, FillOptions, FillRefusal, FillSide};
+
+/// A contour as solidcore takes it.
+fn ops_contour(c: Contour) -> solidcore_ops::prism::Contour {
+    use solidcore_ops::prism::Contour as Ops;
+    match c {
+        Contour::Flat => Ops::Flat,
+        Contour::Convex { height } => Ops::Convex { height },
+        Contour::ConvexBlended { height, overlap } => Ops::ConvexBlended { height, overlap },
+        Contour::Concave { depth } => Ops::Concave { depth },
+    }
+}
+
+/// Fill options as solidcore takes them.
+fn ops_options(o: &FillOptions) -> solidcore_ops::prism::FillOptions {
+    solidcore_ops::prism::FillOptions { face: ops_contour(o.face), second_face: o.second_face.map(ops_contour), depth: o.depth, run_out: o.run_out }
+}
+
+/// solidcore's fill side as kernel-api's.
+fn side(s: solidcore_ops::prism::FillSide) -> FillSide {
+    match s {
+        solidcore_ops::prism::FillSide::Face => FillSide::Face,
+        solidcore_ops::prism::FillSide::Second => FillSide::Second,
+    }
+}
+
+/// solidcore's fill note as kernel-api's. A note solidcore adds and kernel-api has no copy of
+/// yet is the kernel's fault here, never dropped.
+fn note(n: solidcore_ops::prism::FillNote) -> Result<FillNote> {
+    use solidcore_ops::prism::FillNote as Ops;
+    Ok(match n {
+        Ops::DeeperThanChannel { asked, channel } => FillNote::DeeperThanChannel { asked, channel },
+        Ops::DeeperThanOpening { asked, opening } => FillNote::DeeperThanOpening { asked, opening },
+        Ops::BuiltFlat { side: s, asked } => FillNote::BuiltFlat { side: side(s), asked },
+        Ops::SharpToes { side: s, overlap, asked, height } => FillNote::SharpToes { side: side(s), overlap, asked, height },
+        Ops::BelowToes { side: s, depth, below, ratio } => FillNote::BelowToes { side: side(s), depth, below, ratio },
+        other => return Err(KernelError::Internal(format!("channel fill: a note kernel-api has no copy of: {other:?}"))),
+    })
+}
+
+/// solidcore's fill refusal as kernel-api's. A reason solidcore adds and kernel-api has no copy
+/// of yet is the kernel's fault here.
+fn refusal(r: solidcore_ops::prism::FillRefusal) -> Result<FillRefusal> {
+    use solidcore_ops::prism::FillFailure as Ops;
+    let why = match r.why {
+        Ops::ConcaveFaceCrossesWall { side: s, depth } => FillFailure::ConcaveFaceCrossesWall { side: side(s), depth },
+        Ops::ConcaveFaceTooDeep { side: s, depth } => FillFailure::ConcaveFaceTooDeep { side: side(s), depth },
+        Ops::FaceTooShallow { side: s, size } => FillFailure::FaceTooShallow { side: side(s), size },
+        Ops::ConvexFaceTooHigh { side: s, height } => FillFailure::ConvexFaceTooHigh { side: side(s), height },
+        Ops::BlendedToesOffChord { side: s } => FillFailure::BlendedToesOffChord { side: side(s) },
+        Ops::NoTouchingLine => FillFailure::NoTouchingLine,
+        Ops::FaceBelowRoot { below } => FillFailure::FaceBelowRoot { below },
+        other => return Err(KernelError::Internal(format!("channel fill: a refusal kernel-api has no copy of: {other}"))),
+    };
+    Ok(FillRefusal { why, fit: r.fit })
+}
 
 /// Each loop closed within ten times `tol` and within the segment budget, each segment finite
 /// and of some length (a line's ends apart, an arc of a positive radius turning at most once).
@@ -433,6 +554,84 @@ mod planar_tests {
     use cad_geom::det::DetMath;
     use solidcore_record::Loop2;
     #[test]
+    fn solder_mask_ring_island_receives_its_own_opening() {
+        let base = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(-5.0, -5.0), Vec2::new(5.0, -5.0), Vec2::new(5.0, 5.0), Vec2::new(-5.0, 5.0)]),
+            holes: Vec::new(),
+        };
+        let ring = Region2 { outer: Loop2::circle(Vec2::ZERO, 2.0), holes: vec![Loop2::circle(Vec2::ZERO, 1.0).reversed()] };
+        let disc = Region2 { outer: Loop2::circle(Vec2::ZERO, 0.25), holes: Vec::new() };
+        let (regions, skipped) = subtract_planar_openings(&[base], &[ring, disc]).unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(regions.len(), 2);
+        assert!(regions.iter().all(|r| r.holes.len() == 1));
+        // A 10 by 10 board loses a radius-2/radius-1 annulus and radius-0.25 disc.
+        let expected = 100.0 - std::f64::consts::PI * (4.0 - 1.0 + 0.0625);
+        let actual = regions.iter().map(Region2::area).sum::<f64>();
+        assert!((actual - expected).abs() < 1e-7, "expected {expected}, measured {actual}");
+    }
+
+    #[test]
+    fn solder_mask_base_island_keeps_its_opening_inside_another_regions_cutout() {
+        let square = |half: f64| Loop2::polygon(&[Vec2::new(-half, -half), Vec2::new(half, -half), Vec2::new(half, half), Vec2::new(-half, half)]);
+        let board = Region2 { outer: square(5.0), holes: vec![square(2.0).reversed()] };
+        let island = Region2 { outer: square(1.0), holes: Vec::new() };
+        let opening = Region2 { outer: Loop2::circle(Vec2::ZERO, 0.25), holes: Vec::new() };
+        let (regions, skipped) = subtract_planar_openings(&[board, island], &[opening]).unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(regions.len(), 2);
+        assert!(regions.iter().all(|r| r.holes.len() == 1));
+        // Outer 100 minus cutout 16 plus island 4 minus the radius-0.25 pad opening.
+        let expected = 88.0 - std::f64::consts::PI * 0.0625;
+        let actual = regions.iter().map(Region2::area).sum::<f64>();
+        assert!((actual - expected).abs() < 1e-7, "expected {expected}, measured {actual}");
+    }
+
+    #[test]
+    fn solder_mask_grouped_openings_keep_sparse_holes_and_edge_cuts() {
+        let base = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(62.0, 0.0), Vec2::new(62.0, 52.0), Vec2::new(0.0, 52.0)]),
+            holes: vec![Loop2::circle(Vec2::new(61.0, 51.0), 0.2).reversed()],
+        };
+        let mut openings: Vec<Region2> = (0..3000)
+            .map(|i| Region2 { outer: Loop2::circle(Vec2::new(1.0 + f64::from(i % 60), 1.0 + f64::from(i / 60)), 0.25), holes: Vec::new() })
+            .collect();
+        // A circle centred on the left edge removes half its area; the other 3000
+        // circles and the original drill each lie wholly inside the board.
+        openings.push(Region2 { outer: Loop2::circle(Vec2::new(0.0, 51.0), 0.25), holes: Vec::new() });
+        let (regions, skipped) = subtract_planar_openings(&[base], &openings).unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].holes.len(), 3001);
+        let actual = regions.iter().map(Region2::area).sum::<f64>();
+        let expected = 62.0 * 52.0 - std::f64::consts::PI * (3000.5 * 0.25 * 0.25 + 0.2 * 0.2);
+        assert!((actual - expected).abs() < 1e-6, "expected {expected}, measured {actual}");
+    }
+
+    #[test]
+    fn solder_mask_one_oversized_group_keeps_other_openings() {
+        let base = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(-2.0, -2.0), Vec2::new(5.0, -2.0), Vec2::new(5.0, 2.0), Vec2::new(-2.0, 2.0)]),
+            holes: vec![Loop2::circle(Vec2::ZERO, 0.1).reversed()],
+        };
+        let points: Vec<Vec2> = (0..8193)
+            .map(|i| {
+                let angle = std::f64::consts::TAU * f64::from(i) / 8193.0;
+                Vec2::new(0.5 * angle.det_cos(), 0.5 * angle.det_sin())
+            })
+            .collect();
+        let bad = Region2 { outer: Loop2::polygon(&points), holes: Vec::new() };
+        let mut openings = vec![bad];
+        openings.push(Region2 { outer: Loop2::circle(Vec2::new(3.0, 0.0), 0.25), holes: Vec::new() });
+        let (regions, skipped) = subtract_planar_openings(&[base], &openings).unwrap();
+        assert_eq!(skipped, 1);
+        assert_eq!(regions[0].holes.len(), 2);
+        // Only the valid opening and original drill are removed from the 7 by 4 board.
+        let expected = 28.0 - std::f64::consts::PI * (0.25 * 0.25 + 0.1 * 0.1);
+        assert!((regions[0].area() - expected).abs() < 1e-8);
+    }
+
+    #[test]
     fn single_prism_intersection_uses_common_height_in_both_orders() {
         for k in [1.0, 0.05] {
             for (lo, height, expected) in [
@@ -583,6 +782,50 @@ mod planar_tests {
         assert_eq!(body.face_count(), 4 + 4 + 2);
         let v = crate::measure(&body).unwrap().volume;
         assert!((v - exact * 2.0).abs() < 1e-3 * exact, "{v}");
+    }
+    /// #26442: a letter's bowl as some fonts draw it, two cubics meeting at a point with the
+    /// handle on that point collapsed on both sides (the cubic into it has P2 = P3, the one out
+    /// of it P0 = P1), so each stops there with zero speed. Sketch text passes such cubics on as
+    /// they are. The loop, closed by a line, meets there at a corner and, with the other handles
+    /// level with the point, smoothly; each extrudes straight and with exact regions to one solid
+    /// of the loop's area times the height, which passes SMLib's full check.
+    #[test]
+    fn a_glyph_whose_cubics_have_collapsed_handles_extrudes() {
+        let v = |x: f64, y: f64| Vec2::new(x, y);
+        let mut failed = Vec::new();
+        for (name, into, out_of) in [("corner", v(6.0, 0.0), v(6.0, 20.0)), ("smooth", v(10.0, 0.0), v(10.0, 20.0))] {
+            let tip = v(10.0, 10.0);
+            let outline = Loop2 {
+                segs: vec![
+                    Seg2::Cubic { p0: v(0.0, 0.0), p1: into, p2: tip, p3: tip },
+                    Seg2::Cubic { p0: tip, p1: tip, p2: out_of, p3: v(0.0, 20.0) },
+                    Seg2::Line { a: v(0.0, 20.0), b: v(0.0, 0.0) },
+                ],
+            };
+            let region = Region2 { outer: outline, holes: vec![] };
+            let area = region.area();
+            assert!(area > 100.0, "{name}: {area}");
+            let straight = crate::extrude_whole_sides(&Plane::XY, std::slice::from_ref(&region), 0.0, 3.0, &|_, _| false);
+            let exact = extrude_planar_regions(&Plane::XY, std::slice::from_ref(&region), 0.0, 3.0);
+            for (how, body) in [("straight", straight.map(|mut b| b.remove(0))), ("exact regions", exact)] {
+                let body = match body {
+                    Ok(body) => body,
+                    Err(e) => {
+                        failed.push(format!("{name}, {how}: {e}"));
+                        continue;
+                    }
+                };
+                assert!(!body.is_mesh(), "{name}, {how}: mesh body");
+                assert!(body.smlib_refusal().is_none(), "{name}, {how}: refused body: {:?}", body.smlib_refusal());
+                assert!(body.smlib().is_ok(), "{name}, {how}: no exact solid");
+                if let Some(check) = crate::validation::failing_check(&body).unwrap().into_failure() {
+                    failed.push(format!("{name}, {how}: {check}"));
+                }
+                let volume = crate::measure(&body).unwrap().volume;
+                assert!((volume - 3.0 * area).abs() < 1e-6 * area, "{name}, {how}: {volume} for {area} mm² extruded 3 mm");
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
     }
     #[test]
     fn free_form_loops_that_are_not_finite_are_refused() {
@@ -795,6 +1038,10 @@ mod planar_tests {
         bad.outer.segs[0] = Seg2::Line { a: Vec2::new(f64::NAN, 0.0), b: Vec2::X };
         assert!(planar_regions_boolean(&[bad], &[], BoolOp::Union, 1e-7).is_err());
         let many = vec![plate; MAX_PLANAR_SEGMENTS / 4 + 1];
-        assert!(planar_regions_boolean(&many, &[], BoolOp::Union, 1e-7).is_err());
+        let error = planar_regions_boolean(&many, &[], BoolOp::Union, 1e-7).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid input: planar boolean: planar profile refused: at least 8196 segments, past the limit of 8192. Simplify the profile."
+        );
     }
 }

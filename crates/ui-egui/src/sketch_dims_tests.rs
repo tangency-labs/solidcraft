@@ -1374,8 +1374,8 @@ fn a_box_typed_name_equals_value_defines_the_parameter_driving_the_dimension() {
 
 /// #8899: after a centre-point circle is placed, another circle started on the same centre must
 /// keep its Diameter field after the button is released. A press places the centre for
-/// drag-to-draw (#1630); releasing on that same centre (a click, or a drag that ends there)
-/// must not clear the Diameter box (#2448 / #8899).
+/// drag-to-draw (#1630); letting go on that same centre or a short drift off it (a click, or a
+/// short drag) must not clear the Diameter box (#2448 / #8899).
 #[test]
 fn a_second_circle_on_the_same_centre_keeps_its_diameter_box_after_release() {
     for (label, drive) in [("short-drag", "short"), ("zero-move", "zero"), ("click", "click")] {
@@ -1391,7 +1391,9 @@ fn a_second_circle_on_the_same_centre_keeps_its_diameter_box_after_release() {
         let (x, y) = (p[0].as_f64().unwrap(), p[1].as_f64().unwrap());
         match drive {
             "short" => {
-                h.call("ui.drag", json!({"x0": x - 12.0, "y0": y, "x1": x, "y1": y, "steps": 4}));
+                // Pressed on the centre and let go 12 points off it: the press places the point
+                // (#35751), so the press is on the centre.
+                h.call("ui.drag", json!({"x0": x, "y0": y, "x1": x + 12.0, "y1": y, "steps": 4}));
             }
             "zero" => {
                 h.call("ui.drag", json!({"x0": x, "y0": y, "x1": x, "y1": y, "steps": 1, "hold": 5}));
@@ -1404,6 +1406,7 @@ fn a_second_circle_on_the_same_centre_keeps_its_diameter_box_after_release() {
 
         let tool = h.app.tool.as_ref().unwrap_or_else(|| panic!("{label}: tool ended; status={:?}", h.app.status));
         assert_eq!(tool.pts.len(), 1, "{label}: pts={:?} status={:?}", tool.pts, h.app.status);
+        assert!(tool.pts[0].0.len() < 1e-9, "{label}: the centre is the existing one: {:?}", tool.pts);
         assert_eq!(
             tool.dims.iter().map(|d| d.label).collect::<Vec<_>>(),
             ["Diameter"],
@@ -1585,6 +1588,43 @@ fn edge_center_rectangle_typed_length_and_width_become_dimensions() {
     let state = h.app.session.world_state().unwrap();
     let sketch = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
     assert_eq!(sketch.sketch.constraints.iter().filter(|c| c.kind.is_dimension()).count(), 2);
+}
+
+/// #29733: the 3-Point Rectangle shows Length and Angle for its first edge and the Width across
+/// it, and typed values place the edge and the rectangle as the boxes say.
+#[test]
+fn a_three_point_rectangle_shows_its_edge_length_angle_and_width_boxes() {
+    use solidcraft_engine::sketch::ConstraintKind;
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.step(&json!({"start": "sketch.rectangle.three_point"})).unwrap();
+    h.step(&json!({"click": {"sketch": [0, 0]}})).unwrap();
+    h.step(&json!({"move": {"sketch": [10, 5]}})).unwrap();
+    assert_eq!(h.app.tool.as_ref().unwrap().dims.iter().map(|d| d.label).collect::<Vec<_>>(), ["Length", "Angle"]);
+    type_value(&mut h, "30");
+    tab(&mut h, false);
+    type_value(&mut h, "0 deg");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    // The typed length and angle place the first edge exactly as a line's would.
+    let t = h.app.tool.as_ref().unwrap();
+    assert_eq!(t.pts.len(), 2);
+    let b = t.pts[1].0;
+    assert!((b.x - 30.0).abs() < 1e-6 && b.y.abs() < 1e-6, "{b:?}");
+    // Once the edge is placed the Width box asks for the width across it.
+    h.step(&json!({"move": {"sketch": [30, 9]}})).unwrap();
+    assert_eq!(h.app.tool.as_ref().unwrap().dims.iter().map(|d| d.label).collect::<Vec<_>>(), ["Width"]);
+    type_value(&mut h, "12");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(!h.app.status.as_ref().is_some_and(|s| s.2), "{:?}", h.app.status);
+    let state = h.app.session.world_state().unwrap();
+    let sk = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+    // The cursor at (30, 9) only picked the side: 30 long, 12 wide, above the edge.
+    let mut corners: Vec<_> = sk.points.iter().map(|p| (p.pos.x.round() as i64, p.pos.y.round() as i64)).collect();
+    corners.sort_unstable();
+    corners.dedup();
+    assert_eq!(corners, [(0, 0), (0, 12), (30, 0), (30, 12)], "{corners:?}");
+    assert_eq!(sk.constraints.iter().filter(|c| c.kind.is_dimension()).count(), 3, "length, angle and width drive it: {:?}", sk.constraints);
+    assert!(!sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Equal { .. })), "a typed width fixes the shape on its own");
 }
 
 /// #20719: the third point of a typed sweep keeps its height off the chord for a tiny sweep, where

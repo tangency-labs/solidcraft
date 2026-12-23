@@ -67,6 +67,12 @@ pub struct RailLoft {
     pub max_wires: usize,
     /// Whether the loft is capped into a solid (the sections closed).
     pub cap: bool,
+    /// Whether stations warped along three or more rails lean, as in lofts made before that was
+    /// mended ([`RailLoftOptions::leaning_warp`]).
+    pub leaning_warp: bool,
+    /// Whether the sections and stations are spaced as before tangency-labs/solidcraft#33625
+    /// ([`super::LoftOptions::homogeneous_spacing`]).
+    pub homogeneous_spacing: bool,
 }
 
 impl RailLoft {
@@ -79,6 +85,8 @@ impl RailLoft {
             tolerance: Tolerance::Absolute(tolerance),
             max_wires: DEFAULT_MAX_WIRES,
             cap: true,
+            leaning_warp: false,
+            homogeneous_spacing: false,
         }
     }
 
@@ -145,6 +153,8 @@ pub fn loft_rails(sections: &[RailSection], rails: &[Curve], how: &RailLoft) -> 
             cap: how.cap,
             tolerance: how.tolerance,
             max_wires: how.max_wires,
+            leaning_warp: how.leaning_warp,
+            homogeneous_spacing: how.homogeneous_spacing,
         };
         match kernel_loft_rails(k, &kernel_sections, &rail_refs, &opts) {
             Ok(made) => finish_closed(
@@ -215,6 +225,8 @@ pub fn loft_rails_space(
             cap: how.cap,
             tolerance: how.tolerance,
             max_wires: how.max_wires,
+            leaning_warp: how.leaning_warp,
+            homogeneous_spacing: how.homogeneous_spacing,
         };
         match kernel_loft_rails_space(k, &kernel_sections, &rail_refs, &opts) {
             Ok(made) => finish_closed(
@@ -250,7 +262,8 @@ pub fn refine_for_rails(
 /// them, as the kernel's railed loft warps its own stations
 /// ([`solidcore::sweep::loft_rails::warp_rail_station`]): `pairs` holds each guided point, at
 /// wire parameter `gs` (a curve's index plus the fraction of its parameter range), with its
-/// rail's point; `normal` is the station's plane's normal and `size` the loft's size.
+/// rail's point; `normal` is the station's plane's normal, `size` the loft's size and `leaning`
+/// [`RailLoft::leaning_warp`].
 ///
 /// # Errors
 /// [`Error::Refused`] in the kernel's words: counts that disagree, a value not finite, rails
@@ -261,10 +274,11 @@ pub fn warp_rail_station(
     pairs: &[([f64; 3], [f64; 3])],
     normal: [f64; 3],
     size: f64,
+    leaning: bool,
 ) -> Result<Vec<super::LoftCurve>> {
     let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
     let pairs: Vec<(Vec3, Vec3)> = pairs.iter().map(|(p, q)| (v(*p), v(*q))).collect();
-    solidcore::sweep::loft_rails::warp_rail_station(station, gs, &pairs, v(normal), size)
+    solidcore::sweep::loft_rails::warp_rail_station(station, gs, &pairs, v(normal), size, leaning)
         .map_err(refused)
 }
 
@@ -313,8 +327,9 @@ pub fn loft_side_planes(
 /// # Errors
 /// [`Error::Refused`] in the kernel's words: a value not finite, a direction or a plane's normal
 /// not of unit length, planes in more than two directions, rails through the station's middle
-/// or meeting. A station whose rails ask sizes that cannot keep every plane (the rails crossing
-/// one, a way the chord does not run, two almost parallel planes sized apart), decided from the
+/// or meeting. A station whose rails ask sizes that cannot keep every plane and land the guided
+/// points (the rails crossing one, a way the chord does not run, two almost parallel planes
+/// sized apart, a move whose rounding would pass the loft's tolerance), decided from the
 /// geometry before the move is built, is turned, as without them.
 pub fn move_rail_station(
     station: &[super::LoftCurve],
@@ -625,6 +640,74 @@ pub fn point_frames(
             .collect()),
         Err(e) => Err(status(e)),
     }
+}
+
+/// The frames of a cross-section held by position alone (an interior section, or an end at G0):
+/// the chain of edges `edges` of `body` at the stations [`section_frames`] puts on it, one frame
+/// at each, leaving along `leave` made a unit vector, with no bend
+/// ([`solidcore::sweep::section_blend::section_positions`]). No face is read.
+///
+/// # Errors
+/// [`Error::Argument`] for an edge index off the body; the kernel's refusals ([`Error::Refused`]
+/// in its words: stations out of range, `leave` not finite or of no length, a chain that is
+/// empty or does not join).
+pub fn section_positions(
+    body: &Body,
+    edges: &[usize],
+    leave: [f64; 3],
+    stations: usize,
+) -> Result<Vec<BlendFrame>> {
+    section_positions_ordered(body, None, edges, leave, stations)
+}
+
+/// [`section_positions`] with `edges` as indices into the body's record through `order` (its
+/// record's [`crate::Order`]), or into the body's own edge list without one.
+///
+/// # Errors
+/// As [`section_positions`].
+pub fn section_positions_ordered(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    leave: [f64; 3],
+    stations: usize,
+) -> Result<Vec<BlendFrame>> {
+    use solidcore::sweep::section_blend::section_positions as kernel_positions;
+    let arr = |v: Vec3| [v.x, v.y, v.z];
+    crate::session::read_body("section_positions", body, |k, b| {
+        let list = b.edge_list();
+        let mut chain = Vec::with_capacity(edges.len());
+        for &i in edges {
+            let e = match order {
+                Some(order) => crate::order::edge(order, i).ok(),
+                None => list.get(i).copied(),
+            };
+            let Some(e) = e else {
+                return Ok(Err(Error::Argument));
+            };
+            chain.push(e);
+        }
+        Ok(
+            match kernel_positions(
+                k,
+                b,
+                &chain,
+                Vec3::new(leave[0], leave[1], leave[2]),
+                stations,
+            ) {
+                Ok(frames) => Ok(frames
+                    .into_iter()
+                    .map(|f| BlendFrame {
+                        p: arr(f.p),
+                        leave: arr(f.leave),
+                        bend: arr(f.bend),
+                        bend_change: arr(f.bend_change),
+                    })
+                    .collect()),
+                Err(e) => Err(status(e)),
+            },
+        )
+    })?
 }
 
 /// Which open cross-sections of a blend to turn round so that each runs the way the one before

@@ -920,6 +920,8 @@ mod tests {
             ends: ZoneEnds { near: (0.0, 100.0), far: (0.0, 100.0) },
             tails: (Tail::Keep, Tail::Trim),
             relief: (Relief::None, Relief::None),
+            k_factor: None,
+            keeps_overhang: [[false; 2]; 2],
         };
         Sheet {
             thickness: 2.0,

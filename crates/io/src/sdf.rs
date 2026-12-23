@@ -17,8 +17,8 @@ use solidcraft_geom::Mesh;
 use solidcraft_geom::prelude::*;
 
 use crate::urdf::{
-    BodyMass, CollisionGeom, DECAL_LIFT_MM, Inertial, Names, Note, RobotOptions, RobotReport, Step, UrdfJoint, UrdfOptions, attr, image_kind, metres,
-    num, token, triple, walk, xyz_rpy,
+    BodyMass, CollisionGeom, DECAL_LIFT_MM, Inertial, Names, Note, RobotOptions, RobotReport, Step, UrdfJoint, UrdfOptions, attr, image_kind, num,
+    token, triple, walk, xyz_rpy,
 };
 use crate::{IoError, MeshQuality, Result};
 
@@ -159,8 +159,10 @@ pub struct SdfPackage {
     pub report: Option<RobotReport>,
 }
 
-/// The design `world` holds (bodies placed, coloured as shown) as a Gazebo model.
-pub fn sdf_model(doc: &Document, world: &ModelState, options: &SdfOptions) -> Result<SdfPackage> {
+/// The design `world` holds (bodies placed, coloured as shown) as a Gazebo model. `definitions`
+/// is the state `world` was placed from: the placed bodies are weighed, not their meshes, and a
+/// sheet's perforation holes are found from where its body was.
+pub fn sdf_model(doc: &Document, definitions: &ModelState, world: &ModelState, options: &SdfOptions) -> Result<SdfPackage> {
     let name = options.name.trim();
     if name.is_empty() || name.len() > 255 || name.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':')) {
         return Err(IoError::Invalid(format!("model name `{name}`: give a name with no `/`, `\\` or `:`")));
@@ -176,7 +178,7 @@ pub fn sdf_model(doc: &Document, world: &ModelState, options: &SdfOptions) -> Re
     let (meshed, mut warnings) = if sel.is_empty() {
         (Vec::new(), Vec::new())
     } else {
-        crate::per_placed_body(&sel, crate::MeshFailures::KeepSuccessfulBodies, |b, body| crate::body_mesh(b, body, options.quality))?
+        crate::per_placed_body(&sel, crate::MeshFailures::KeepSuccessfulBodies, |b, body| crate::body_mesh(b, body, options.quality.into()))?
     };
     let uri = |file: &str| if options.model_uris { format!("model://{}/{file}", options.folder) } else { file.to_string() };
     let mut out = SdfPackage::default();
@@ -184,14 +186,16 @@ pub fn sdf_model(doc: &Document, world: &ModelState, options: &SdfOptions) -> Re
     let mut visuals = String::new();
     let mut masses: Vec<BodyMass> = Vec::new();
     for (b, mesh) in &meshed {
-        let (positions, triangles) = crate::weld(&mesh.positions, &mesh.triangles, crate::weld_eps(&b.body));
-        let welded = Mesh { positions, triangles, ..Mesh::default() };
-        if welded.triangles.is_empty() {
+        let (positions, triangles, _) = crate::weld_body_mesh(&b.body, &mesh.positions, &mesh.triangles, false);
+        let (stl_mesh, has_facets, stl_closed) = crate::prepare_metres_stl(&b.body, &positions, &triangles);
+        let stl_bytes = crate::stl_binary(&[stl_mesh], &b.name);
+        if !has_facets || crate::stl_binary_facet_count(&stl_bytes) == 0 {
             warnings.push(format!("body `{}` has nothing to draw: left out", b.name));
             continue;
         }
+        let welded = Mesh { positions, triangles, ..Mesh::default() };
         let file = in_sub(MESHES, &names.file_with(&b.name, "stl"));
-        out.files.push((file.clone(), crate::stl_binary(&[metres(&welded)], &b.name)));
+        out.files.push((file.clone(), stl_bytes));
         let [r, g, bl] = b.body.color().unwrap_or(crate::GLB_DEFAULT_COLOR.map(|c| f32::from(c) / 255.0));
         let opacity = b.body.paint().map(|p| p.opacity).filter(|o| o.is_finite()).map_or(1.0, |o| o.clamp(0.0, 1.0));
         let colour = format!("{} {} {} 1", num(f64::from(r)), num(f64::from(g)), num(f64::from(bl)));
@@ -202,18 +206,31 @@ pub fn sdf_model(doc: &Document, world: &ModelState, options: &SdfOptions) -> Re
             "      <visual name=\"{}\">\n        {geometry}\n        <material>\n          <ambient>{colour}</ambient>\n          <diffuse>{colour}</diffuse>\n          <specular>0 0 0 1</specular>\n        </material>{transparency}\n      </visual>\n",
             attr(&names.take(&format!("{}_visual", b.name))),
         );
-        match welded.mass_properties() {
-            Some(mp) => {
-                visuals += &format!(
-                    "      <collision name=\"{}\">\n        {geometry}\n      </collision>\n",
-                    attr(&names.take(&format!("{}_collision", b.name)))
-                );
-                // g/cm³ to kg/mm³. Materials are assigned to the body's definition, which every
-                // occurrence of its component shares, not to the occurrence's display name.
-                let rho = doc.density(b.definition_name()) * 1e-6;
-                masses.push((rho * mp.volume, mp.centroid, mp.inertia.map(|row| row.map(|x| x * rho))));
+        // What it collides with is a matter of its mesh, whether or not it can be weighed.
+        let collides = welded.mass_properties().is_some() && stl_closed;
+        if collides {
+            visuals += &format!(
+                "      <collision name=\"{}\">\n        {geometry}\n      </collision>\n",
+                attr(&names.take(&format!("{}_collision", b.name)))
+            );
+        }
+        // The exact definition is weighed and moved where it is placed, as for URDF. Materials are
+        // assigned to the definition, which every occurrence of its component shares.
+        let (definition, at) = placed_from(definitions, b);
+        if !doc.adds_mass(b.definition_name()) {
+            // Left out of the mass (`body.mass`): drawn, and colliding as its mesh says.
+            out.bodies += 1;
+            continue;
+        }
+        match crate::urdf::weigh_body(definitions, definition, &at, doc.density(b.definition_name())) {
+            Ok(Some(mass)) => {
+                masses.push(mass);
+                if !collides {
+                    warnings.push(format!("body `{}` has no closed STL mesh at 32-bit float precision: it is drawn, with no collision", b.name));
+                }
             }
-            None => warnings.push(format!("body `{}` is not a closed solid: it is drawn, with no collision or mass", b.name)),
+            Ok(None) => warnings.push(format!("body `{}` is not a closed solid: it is drawn, with no collision or mass", b.name)),
+            Err(e) => warnings.push(format!("body `{}`: its mass could not be measured: {e}", b.name)),
         }
         out.bodies += 1;
     }
@@ -276,6 +293,14 @@ pub fn sdf_model(doc: &Document, world: &ModelState, options: &SdfOptions) -> Re
     out.files.push(("model.sdf".into(), sdf.into_bytes()));
     out.warnings = warnings;
     Ok(out)
+}
+
+/// `b`'s definition body and the placement that took it to where `b` is.
+fn placed_from<'a>(definitions: &'a ModelState, b: &'a ModelBody) -> (&'a ModelBody, solidcraft_doc::Mat) {
+    definitions
+        .body(b.definition_name())
+        .and_then(|d| Some((d, solidcraft_doc::mat_mul(&b.source_transform, &solidcraft_doc::mat_inverse(&d.source_transform)?))))
+        .unwrap_or((b, IDENTITY))
 }
 
 /// What an SDF model says of one joint's motion link: SDFormat 1.9 has no element for it.
@@ -631,7 +656,7 @@ mod tests {
         let world = ModelState::default();
         let corners = [Vec3::new(0.0, 0.0, 10.0), Vec3::new(40.0, 0.0, 10.0), Vec3::new(40.0, 20.0, 10.0), Vec3::new(0.0, 20.0, 10.0)];
         let decal = SdfDecal { name: "Aruco 13".into(), corners, image: png() };
-        let pkg = sdf_model(&doc, &world, &options(vec![decal.clone()])).unwrap();
+        let pkg = sdf_model(&doc, &world, &world, &options(vec![decal.clone()])).unwrap();
         let files: Vec<&str> = pkg.files.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(files, ["textures/Aruco_13.png", "meshes/Aruco_13.obj", "model.config", "model.sdf"]);
         assert_eq!(pkg.files[0].1, png(), "the image is written as it is");
@@ -669,7 +694,7 @@ mod tests {
         assert_eq!(obj.lines().filter(|l| l.starts_with("f ")).count(), 4, "two triangles a side: {obj}");
 
         // Found through a model path: every file as model://Panel/….
-        let pkg = sdf_model(&doc, &world, &SdfOptions { model_uris: true, ..options(vec![decal.clone()]) }).unwrap();
+        let pkg = sdf_model(&doc, &world, &world, &SdfOptions { model_uris: true, ..options(vec![decal.clone()]) }).unwrap();
         let sdf = String::from_utf8(pkg.files[3].1.clone()).unwrap();
         assert!(
             sdf.contains("<uri>model://Panel/meshes/Aruco_13.obj</uri>")
@@ -678,7 +703,7 @@ mod tests {
         );
 
         // Not static: a token mass, with a warning, when nothing gives it one.
-        let pkg = sdf_model(&doc, &world, &SdfOptions { is_static: false, ..options(vec![decal.clone()]) }).unwrap();
+        let pkg = sdf_model(&doc, &world, &world, &SdfOptions { is_static: false, ..options(vec![decal.clone()]) }).unwrap();
         let sdf = String::from_utf8(pkg.files[3].1.clone()).unwrap();
         assert!(sdf.contains("<static>false</static>") && sdf.contains("<mass>1e-6</mass>"), "{sdf}");
         assert!(pkg.warnings.iter().any(|w| w.contains("token mass")), "{:?}", pkg.warnings);
@@ -695,14 +720,14 @@ mod tests {
             SdfDecal { name: "Gif".into(), corners: [Vec3::ZERO, Vec3::X, Vec3::new(1.0, 1.0, 0.0), Vec3::Y], image: b"GIF89a".to_vec() },
             SdfDecal { name: "Line".into(), corners, image: png() },
         ];
-        let pkg = sdf_model(&doc, &world, &options(bad)).unwrap();
+        let pkg = sdf_model(&doc, &world, &world, &options(bad)).unwrap();
         let files: Vec<&str> = pkg.files.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(files, ["model.config", "model.sdf"]);
         assert_eq!(pkg.warnings.len(), 2, "{:?}", pkg.warnings);
-        assert!(matches!(sdf_model(&doc, &world, &options(Vec::new())), Err(IoError::Empty)));
-        assert!(sdf_model(&doc, &world, &SdfOptions { bodies: vec!["Nope".into()], ..options(Vec::new()) }).is_err());
+        assert!(matches!(sdf_model(&doc, &world, &world, &options(Vec::new())), Err(IoError::Empty)));
+        assert!(sdf_model(&doc, &world, &world, &SdfOptions { bodies: vec!["Nope".into()], ..options(Vec::new()) }).is_err());
         for name in ["", "  ", "a/b", "a\\b", "c:", "x\ny"] {
-            assert!(sdf_model(&doc, &world, &SdfOptions { name: name.into(), ..options(Vec::new()) }).is_err(), "{name:?}");
+            assert!(sdf_model(&doc, &world, &world, &SdfOptions { name: name.into(), ..options(Vec::new()) }).is_err(), "{name:?}");
         }
     }
 
@@ -761,5 +786,39 @@ mod tests {
         assert!(none.is_empty() && zero == 0);
         let (free, zero) = world_anchors(&links, &[0], false, &mut taken);
         assert!(free.is_empty() && zero == 0, "{free}");
+    }
+
+    #[test]
+    fn zero_facet_f32_mesh_is_omitted_from_sdf_files_and_collision() {
+        let base = Vec3::new(1e6, 1e6, 1e6);
+        let tiny_pos = [base, base + Vec3::new(0.01, 0.0, 0.0), base + Vec3::new(0.0, 0.01, 0.0), base + Vec3::new(0.0, 0.0, 0.01)];
+        let mut obj_tet = String::new();
+        for p in tiny_pos {
+            obj_tet += &format!("v {} {} {}\n", p.x, p.y, p.z);
+        }
+        for t in [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]] {
+            obj_tet += &format!("f {} {} {}\n", t[0] + 1, t[1] + 1, t[2] + 1);
+        }
+        let imp = crate::mesh_import_feature(obj_tet.as_bytes(), "tiny.obj").unwrap();
+        let mut doc = Document::new("t");
+        let id = doc.add_feature(imp.kind, Some(&imp.name)).unwrap();
+        let mut model = solidcraft_doc::Model::new();
+        model.evaluate(&doc);
+        assert!(model.result(id).unwrap().error.is_none());
+        let world = model.state();
+        let pkg = sdf_model(
+            &doc,
+            &world,
+            &world,
+            &options(vec![SdfDecal {
+                name: "D".into(),
+                corners: [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 0.0), Vec3::new(0.0, 10.0, 0.0)],
+                image: png(),
+            }]),
+        )
+        .unwrap();
+        assert_eq!(pkg.bodies, 0);
+        assert!(pkg.files.iter().all(|(path, _)| !path.ends_with(".stl")), "{:?}", pkg.files.iter().map(|(p, _)| p).collect::<Vec<_>>());
+        assert!(pkg.warnings.iter().any(|w| w.contains("has nothing to draw")), "{:?}", pkg.warnings);
     }
 }

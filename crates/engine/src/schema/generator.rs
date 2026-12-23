@@ -63,8 +63,10 @@ pub struct GeneratorTemplateParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct GeneratorInsertParams {
-    /// The generator: an installed package's id, or the path of its folder.
-    pub generator: String,
+    /// The generator: an installed package's id, or the path of its folder. Omit with `code` to
+    /// pick the installed generator whose prefixes match the code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generator: Option<String>,
     /// The ordering code. Give this or `parameters`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
@@ -108,6 +110,9 @@ pub struct GeneratorProvenance {
 /// One installed generator.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct GeneratorSummary {
+    /// Originating Parts Library id, absent for standalone packages.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub library: Option<String>,
     pub id: String,
     pub name: String,
     pub description: String,

@@ -12,7 +12,7 @@ use solidcraft_theme::Tokens;
 /// every row without scrolling the fields.
 fn shaft() -> Harness {
     let mut h = Harness::new();
-    h.call("ui.resize", json!({"width":1600,"height":1400}));
+    h.call("ui.resize", json!({"width":1600,"height":1600}));
     h.app.home.open = false;
     h.app.run("solid.cylinder", json!({"radius":4,"height":10})).unwrap();
     h.app.session.selection = vec![thread_face(&h.app, "Body1")];
@@ -45,7 +45,7 @@ fn click(h: &mut Harness, handles: &[&str]) {
     h.frames(2);
 }
 
-fn choose(h: &mut Harness, row: &str, choice: &str) {
+pub(crate) fn choose(h: &mut Harness, row: &str, choice: &str) {
     click(h, &[&format!("dialog:{row}"), &format!("dialog:{row}:{choice}")]);
 }
 
@@ -224,6 +224,53 @@ fn cosmetic_thread_clears_fade_even_when_ends_are_collapsed() {
     assert_eq!(params(&h)["ease_out"], "standard", "the previous explicit fade length must not return");
 }
 
+/// A full taper still has a direction. The selected rim is optional, reaches the modelled
+/// preview and the command, and can be changed when the thread is edited (#33154).
+#[test]
+fn a_full_taper_thread_keeps_its_start_side_through_preview_and_edit() {
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width":1600,"height":1400}));
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"corner":[-30,-30,0],"length":60,"width":60,"height":20,"body_name":"Plate"})).unwrap();
+    h.app.run("solid.cylinder", json!({"base":[0,0,-1],"radius":10,"height":22,"operation":"cut","targets":["Plate"]})).unwrap();
+    h.app.session.selection = vec![thread_face(&h.app, "Plate")];
+    h.step(&json!({"start":"solid.thread"})).unwrap();
+    h.frames(2);
+    type_in(&mut h, "Designation", "1/2-14 NPT");
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs.iter().map(|i| i.label).collect::<Vec<_>>(), ["Cylindrical face", START_END]);
+    assert_eq!(d.active, 0, "the optional pick does not take the next click");
+    assert!(params(&h).get("from").is_none(), "without a rim the face pick still decides");
+
+    let pick_rim = |h: &mut Harness, z: f64| {
+        let at = scenario::rect_of(&format!("dialog:field:{START_END}")).expect("Start side picker").center();
+        h.step(&json!({"click":[at.x,at.y]})).unwrap();
+        let rim = edge_sel(&h.app.session, Vec3::new(10.0, 0.0, z)).unwrap();
+        let d = h.app.dialog.as_mut().unwrap();
+        assert_eq!(d.active, 1);
+        d.pick(&h.app.session, rim);
+        h.frames(2);
+    };
+    pick_rim(&mut h, 20.0);
+    let p = params(&h);
+    assert_eq!(p["from"], json!([10.0, 0.0, 20.0]));
+    assert!(p.get("extent").is_none() && p.get("length").is_none());
+    let mut preview = h.app.dialog.take().unwrap();
+    preview.extra.insert("modeled".into(), json!(true));
+    let commands = crate::dialogs::preview_commands(&h.app, &preview).unwrap();
+    let [(command, args)] = commands.as_slice() else { panic!("expected one thread preview: {commands:?}") };
+    assert_eq!(command, "solid.thread");
+    assert_eq!(args["modeled"], true);
+    assert_eq!(args["from"], p["from"]);
+
+    let id = h.app.run("solid.thread", p).unwrap()["feature"].as_u64().unwrap();
+    h.app.edit_feature(id);
+    h.frames(2);
+    assert_eq!(params(&h)["params"]["from"], json!([10.0, 0.0, 20.0]));
+    pick_rim(&mut h, 0.0);
+    assert_eq!(params(&h)["params"]["from"], json!([10.0, 0.0, 0.0]));
+}
+
 /// The picks: the end the thread starts from, and a plane or a face to run up to.
 #[test]
 fn the_start_end_and_up_to_picks_reach_the_command() {
@@ -348,7 +395,7 @@ fn the_command_error_is_what_the_dialog_shows() {
     assert!(d.error.as_deref().is_some_and(|e| expected.contains(e) || e.contains(&expected)), "{:?} vs {expected}", d.error);
 }
 
-/// The Series lists are the thread catalogue's: its 30 series in its order, each labelled by its
+/// The Series lists are the thread catalogue's: its 31 series in its order, each labelled by its
 /// own message (`thread.series.<its key>`) under its group's heading, every one offered by the
 /// Thread dialog, the square thread among them and Custom last. The Designation field's example
 /// is the series' size nearest 20 mm. A designation reads as its series' size: a lead names the
@@ -357,7 +404,7 @@ fn the_command_error_is_what_the_dialog_shows() {
 fn the_series_lists_are_the_catalogues_under_its_groups() {
     crate::i18n::install();
     let catalogue = solidcraft_kernel::threads::items();
-    assert_eq!(catalogue.len(), 30);
+    assert_eq!(catalogue.len(), 31);
     assert_eq!(catalogue.last().map(|c| (c.item, c.group)), Some((ThreadItem::Custom, ThreadGroup::Custom)));
     for c in &catalogue {
         let label = series_label(c.item);
@@ -434,10 +481,23 @@ fn pipe_forms_size_the_face_with_one_start_turning_one_way() {
     let mut h = open(true);
     choose_listed(&mut h, "thread.series", "thread.series.bspt_r");
     assert_eq!(size(&h), "Rc 1/2", "ISO 7-1 writes the internal taper thread Rc");
+    let has_side = |h: &Harness| h.app.dialog.as_ref().unwrap().inputs.iter().any(|i| i.label == START_END);
+    assert!(has_side(&h), "the automatic Rc size is tapered");
+    let mut automatic = params(&h);
+    assert!(automatic.get("designation").is_none());
     choose_listed(&mut h, "Size", "Rp 1/2");
     assert_eq!(size(&h), "Rp 1/2");
+    assert!(!has_side(&h), "Rp in the same series is parallel");
     let (cmd, p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
     h.app.session.execute(&cmd, &p).unwrap_or_else(|e| panic!("Rp 1/2 in its hole: {e}"));
+
+    // An automatic thread must recover its start before the dialog refills the picks.
+    let mut h = open(true);
+    automatic["from"] = json!([9.2, 0.0, 12.0]);
+    let id = h.app.run("solid.thread", automatic).unwrap()["feature"].as_u64().unwrap();
+    h.app.edit_feature(id);
+    h.frames(2);
+    assert_eq!(params(&h)["params"]["from"], json!([9.2, 0.0, 12.0]));
 }
 
 /// The face's size follows the form.
@@ -630,6 +690,103 @@ fn ordinary_thread_face_clicks_replace_the_previous_face() {
     }
 }
 
+/// Three 8 mm shafts along x (0, 30, 60), the view fitted, and the Thread window open with no
+/// face in it.
+fn three_shafts_thread() -> Harness {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    for (name, x) in [("First", 0.0), ("Second", 30.0), ("Third", 60.0)] {
+        h.app.run("solid.cylinder", json!({"base":[x,0,0],"radius":4,"height":10,"body_name":name})).unwrap();
+    }
+    h.call("ui.view", json!({"view":"home"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.app.session.selection.clear();
+    h.step(&json!({"start":"solid.thread"})).unwrap();
+    h.frames(2);
+    h
+}
+
+/// The bodies of the Thread window's faces, and whether the input takes several.
+fn thread_faces(h: &Harness) -> (Vec<String>, bool) {
+    let d = h.app.dialog.as_ref().unwrap();
+    let bodies = d.inputs[0]
+        .items
+        .iter()
+        .map(|s| match s {
+            Sel::Face { body, .. } => body.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    (bodies, d.inputs[0].multi)
+}
+
+/// A click in the view on the side of the shaft at `x`, with `modifier` held.
+fn click_shaft(h: &mut Harness, x: f64, modifier: Option<&str>) -> (Vec<String>, bool) {
+    let mut step = json!({"click": {"world": [x, -4.0, 5.0]}});
+    if let Some(m) = modifier {
+        step[m] = json!(true);
+    }
+    h.step(&step).unwrap();
+    thread_faces(h)
+}
+
+fn names(bodies: &[&str]) -> Vec<String> {
+    bodies.iter().map(|b| b.to_string()).collect()
+}
+
+/// Ctrl+click and Shift+click on another shaft in the view add its face to the open Thread
+/// window, as a box with the add key does, so one Thread threads them all; a plain click still
+/// replaces the one face (#29692). An add click of the first face, or of the face already in,
+/// keeps a single-face thread.
+#[test]
+fn an_add_click_in_the_view_adds_a_face_to_the_open_thread() {
+    let mut h = three_shafts_thread();
+    assert_eq!(click_shaft(&mut h, 0.0, Some("ctrl")), (names(&["First"]), false), "the first face, even with Ctrl");
+    assert_eq!(click_shaft(&mut h, 0.0, Some("ctrl")), (names(&["First"]), false), "the same face stays");
+    assert_eq!(click_shaft(&mut h, 30.0, None), (names(&["Second"]), false), "a plain click replaces the face");
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].1["single_face_selection"], true);
+    assert_eq!(click_shaft(&mut h, 0.0, Some("ctrl")), (names(&["Second", "First"]), true));
+    assert_eq!(click_shaft(&mut h, 60.0, Some("shift")), (names(&["Second", "First", "Third"]), true));
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    let bodies: Vec<&str> = commands[0].1["faces"].as_array().unwrap().iter().map(|f| f["body"].as_str().unwrap()).collect();
+    assert_eq!(bodies, ["Second", "First", "Third"]);
+    assert!(commands[0].1.get("single_face_selection").is_none());
+    // A face already in comes out again on an add click.
+    assert_eq!(click_shaft(&mut h, 0.0, Some("ctrl")), (names(&["Second", "Third"]), true));
+    crate::dialogs::cancel(&mut h.app);
+}
+
+/// An add pick the face input refuses (an edge) leaves the one face single, so the next plain
+/// click still replaces it (#29692).
+#[test]
+fn a_refused_add_pick_keeps_the_thread_to_one_face() {
+    let mut h = three_shafts_thread();
+    assert_eq!(click_shaft(&mut h, 0.0, None), (names(&["First"]), false));
+    let edge = edge_sel(&h.app.session, Vec3::new(34.0, 0.0, 10.0)).unwrap();
+    let mut d = h.app.dialog.take().unwrap();
+    d.add_thread_face(&h.app.session, &edge);
+    h.app.dialog = Some(d);
+    assert_eq!(thread_faces(&h), (names(&["First"]), false));
+    assert_eq!(click_shaft(&mut h, 30.0, None), (names(&["Second"]), false));
+    crate::dialogs::cancel(&mut h.app);
+}
+
+/// A face chosen with the add key from the Select Other list adds to Thread's faces, as an add
+/// click in the view does (#29692).
+#[test]
+fn a_face_added_from_select_other_joins_the_threads_faces() {
+    let mut h = three_shafts_thread();
+    assert_eq!(click_shaft(&mut h, 0.0, None), (names(&["First"]), false));
+    h.step(&json!({"hold": {"world": [30.0, -4.0, 5.0]}})).unwrap();
+    let rows = crate::select_other::describe(&h.app)["rows"].clone();
+    let row =
+        rows.as_array().unwrap().iter().position(|r| r["sel"]["type"] == "face" && r["sel"]["body"] == "Second").unwrap_or_else(|| panic!("{rows}"));
+    crate::select_other::choose(&mut h.app, row, true, false).unwrap();
+    assert_eq!(thread_faces(&h), (names(&["First", "Second"]), true));
+    crate::dialogs::cancel(&mut h.app);
+}
+
 /// A Ø150 shaft, past ISO metric coarse's last size, takes the size the thread service fits to it
 /// automatically, as any face does: ISO 261's 150 mm size at its coarsest pitch, 8 mm (ISO 261
 /// lists 8, 6, 4, 3 and 2 mm at 150 mm), M150x8. The next face's automatic size replaces it, while
@@ -698,9 +855,9 @@ fn thread_box_selection_keeps_one_face_until_explicit_add() {
         d.take_box(&h.app.session, picks[2..].to_vec(), false);
         assert_eq!(d.inputs[0].items, picks[2..]);
         // Start/Up To inputs keep their existing single-selection contract.
-        let Kind::Thread { options, .. } = &mut d.kind else { panic!("Thread") };
+        let Kind::Thread { options, designation, .. } = &mut d.kind else { panic!("Thread") };
         options.extent = UP_TO_EXTENT;
-        sync_inputs(&mut d.inputs, &mut d.active, options, &h.app.session.doc, &mut Default::default());
+        sync_inputs(&mut d.inputs, &mut d.active, options, designation, &h.app.session.doc, &mut Default::default());
         let up_to = d.inputs.iter().position(|i| i.label == UP_TO).unwrap();
         d.active = up_to;
         d.take_box(&h.app.session, picks[..2].to_vec(), false);
@@ -1106,6 +1263,22 @@ fn grouped_thread_dialog_preserves_coincident_body_identities_and_missing_slots(
     assert!(apply_commands(&app, &d).is_err());
 }
 
+/// End can be chosen with or without an offset, and stays End when both ends become free.
+#[test]
+fn thread_end_chamfer_is_available_with_and_without_offset() {
+    let mut h = shaft();
+    choose(&mut h, "Chamfer", "End");
+    assert_eq!(params(&h)["tip"], "end");
+    assert!(shown("Chamfer Angle") && shown("Chamfer Depth"));
+    choose(&mut h, "Chamfer", "None");
+    type_in(&mut h, "Offset", "2 mm");
+    choose(&mut h, "Chamfer", "End");
+    let p = params(&h);
+    assert_eq!((&p["tip"], &p["offset"]), (&json!("end"), &json!("2 mm")));
+    type_in(&mut h, "Offset", "0 mm");
+    assert_eq!(params(&h)["tip"], "end");
+}
+
 /// A stud is chamfered at both ends: the Chamfer row's Both sends the command's `tip: both`, and
 /// its Start goes back to the start alone (#20629). Both is a choice of the row, not a check box.
 #[test]
@@ -1134,14 +1307,14 @@ fn an_offset_is_sent_only_when_typed_and_asks_for_the_start_end() {
     let mut p = json!({});
     put_params(&mut p, "", &o, &[]);
     assert_eq!(p.get("offset"), None, "{p}");
-    assert!(!o.starts_at_an_end(&doc));
+    assert!(!o.starts_at_an_end(&doc, "M8"));
     for none in ["  ", "0", "0 mm", "0 in", "lead_in"] {
         o.offset = none.into();
-        assert!(!o.has_offset(&doc) && !o.starts_at_an_end(&doc), "`{none}` is no offset");
+        assert!(!o.has_offset(&doc) && !o.starts_at_an_end(&doc, "M8"), "`{none}` is no offset");
     }
     for given in ["4 mm", "-1 mm", "no_such_param"] {
         o.offset = given.into();
-        assert!(o.has_offset(&doc) && o.starts_at_an_end(&doc), "`{given}` is an offset");
+        assert!(o.has_offset(&doc) && o.starts_at_an_end(&doc, "M8"), "`{given}` is an offset");
     }
     o.offset = "4 mm".into();
     let mut p = json!({});
@@ -1150,8 +1323,8 @@ fn an_offset_is_sent_only_when_typed_and_asks_for_the_start_end() {
 }
 
 /// Review of #23145: with an offset the start lies inside the face, which no chamfer reaches, so
-/// the Chamfer row offers no Start, and its Both is the command's `tip: both`, the far end, as the
-/// refusal of `tip: start` advises. The stud it makes builds, the far end its free one. An offset
+/// the Chamfer row offers no Start. Both still sends `tip: both`, which chamfers the free
+/// far end on this stud. An offset
 /// of 0 is none: the start-end pick stays away and Start chamfers the start again.
 #[test]
 fn a_chamfer_with_an_offset_is_the_far_ends_and_a_zero_offset_is_none() {
@@ -1165,7 +1338,7 @@ fn a_chamfer_with_an_offset_is_the_far_ends_and_a_zero_offset_is_none() {
     type_in(&mut h, "Offset", "2 mm");
     assert_eq!(inputs(&h), ["Cylindrical face", START_END], "an offset starts at an end");
     click(&mut h, &["dialog:Chamfer"]);
-    for (choice, offered) in [("None", true), ("Start", false), ("Both", true)] {
+    for (choice, offered) in [("None", true), ("Start", false), ("End", true), ("Both", true)] {
         assert_eq!(scenario::handle_at(&format!("dialog:Chamfer:{choice}")).is_some(), offered, "{choice} with an offset");
     }
     click(&mut h, &["dialog:Chamfer:Both"]);
@@ -1202,6 +1375,18 @@ fn an_offset_typed_in_an_inch_design_is_inches() {
     h.frames(2);
     type_in(&mut h, "Offset", "0.1");
     assert_eq!(params(&h)["offset"], "0.1 in");
+}
+
+/// #4087 (review): a clearance is a length like the offset, so a bare number in an inch design is
+/// inches (sent with its unit), not millimetres.
+#[test]
+fn a_clearance_typed_in_an_inch_design_is_inches() {
+    let mut h = shaft();
+    h.app.run("document.units", json!({ "units": "in" })).unwrap();
+    h.frames(2);
+    click(&mut h, &["dialog:Modeled"]);
+    type_in(&mut h, "ui.thread_clearance", "0.01");
+    assert_eq!(params(&h)["clearance"], "0.01 in");
 }
 
 /// A tapped hole's Series row offers the thread catalogue's Unified series beside UNC and UNF:
@@ -1321,6 +1506,29 @@ fn the_thread_dialog_offers_a_bsw_size_and_its_classes() {
     // The class goes with a size of another series that has no class of that name.
     choose_listed(&mut h, "thread.series", "thread.series.unc");
     assert!(params(&h).get("class").is_none());
+}
+
+/// A class chosen for a size is not sent when the size goes back to automatic: the command takes a
+/// class only with its designation. The Class row then shows none, and choosing one keeps the size
+/// (#35314).
+#[test]
+fn a_class_is_not_sent_once_the_size_is_automatic_again() {
+    let mut h = shaft();
+    choose_listed(&mut h, "thread.series", "thread.series.unc");
+    click(&mut h, &["dialog:Automatic size"]);
+    choose_listed(&mut h, "Size", "1/4-20 UNC");
+    click(&mut h, &["dialog:thread.class"]);
+    click(&mut h, &["dialog:thread.class:2A"]);
+    assert_eq!(params(&h)["class"], "2A");
+    click(&mut h, &["dialog:Automatic size"]);
+    let p = params(&h);
+    assert!(p.get("designation").is_none() && p.get("class").is_none(), "{p}");
+    assert!(options(&h).class.is_none(), "the Class row shows none with the size automatic");
+    click(&mut h, &["dialog:thread.class"]);
+    click(&mut h, &["dialog:thread.class:2A"]);
+    let p = params(&h);
+    assert_eq!(p["class"], "2A", "{p}");
+    assert!(p["designation"].is_string(), "choosing a class keeps the size: {p}");
 }
 
 /// The Hole dialog offers the Pg series for a tapped hole and its sizes: Pg 9 (DIN 40430, 15.2 mm,
@@ -1645,4 +1853,400 @@ fn thread_dialog_sends_the_original_expression_and_leaves_validation_to_the_comm
             assert!(error.contains("unknown thread `unknown_size`"), "{error}");
         }
     }
+}
+
+/// Regression for #29900: entering a length parameter (`ScrewDiameter`) in the Custom Diameter
+/// field of a custom tapped hole must keep the parameter expression on apply, recompute the
+/// designation, tap drill and modeled thread when `ScrewDiameter` changes, survive parameter
+/// renames and save/reload, and reopen with the parameter expression intact (even when the
+/// parameter is later changed to a value the thread service refuses).
+#[test]
+fn custom_tapped_hole_keeps_diameter_parameter_expression_through_apply_change_and_reopen() {
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width":1600,"height":1400}));
+    h.app.home.open = false;
+    h.app.run("parameters.add", json!({"name":"ScrewDiameter","expression":"15 mm"})).unwrap();
+    h.app.run("solid.box", json!({"length":40,"width":40,"height":12,"body_name":"Plate"})).unwrap();
+    h.app.session.selection = vec![Sel::Face { body: "Plate".into(), index: 5, point: Vec3::new(20.0, 20.0, 12.0) }];
+    h.app.dialog = crate::dialogs::Dialog::for_command(&h.app, "solid.hole");
+    h.frames(3);
+    choose(&mut h, "Hole Tap Type", "Tapped");
+    if let Some(Kind::Hole { opts, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        opts.modeled = true;
+    }
+    h.frames(2);
+
+    choose_listed(&mut h, "thread.series", "thread.series.custom");
+    type_in(&mut h, "thread.pitch", "2 mm");
+    type_in(&mut h, "thread.diameter", "ScrewDiameter");
+
+    let (cmd, p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    let authored = p["thread"].as_str().expect("thread param").to_string();
+    assert!(authored.contains("ScrewDiameter"), "expected parameter reference in thread designation, got `{authored}`");
+    assert_eq!(p["modeled"], json!(true));
+    let hole_cmd = cmd.clone();
+    let mut drill_p = p.clone();
+    let id = h.app.run(&cmd, p).unwrap()["feature"].as_u64().unwrap();
+
+    let check_hole = |h: &Harness, want_desig: &str, want_param: &str| -> f64 {
+        let FeatureKind::Hole { thread: Some(source), modeled: true, .. } = &h.app.session.doc.feature(id).unwrap().kind else {
+            panic!("expected modeled tapped hole");
+        };
+        assert!(source.contains(want_param), "expected `{want_param}` in `{source}`");
+        let evaluated = h.app.session.doc.eval_thread_designation(source, &h.app.session.doc.param_values().0);
+        let parsed = threads::read_thread(&evaluated).expect("valid custom thread");
+        assert_eq!(parsed.designation, want_desig);
+        let world = crate::open_meshing::session_world(&h.app.session);
+        assert!(world.threads.is_empty(), "modeled tapped hole cuts helical geometry instead of a cosmetic marking");
+        solidcraft_engine::kernel::measure(&world.bodies[0].body).unwrap().volume
+    };
+    let vol_15 = check_hole(&h, "Custom 15x2x60", "ScrewDiameter");
+
+    // Changing ScrewDiameter recomputes the custom designation and modeled thread.
+    h.app.run("parameters.change", json!({"name":"ScrewDiameter","expression":"20 mm"})).unwrap();
+    let vol_20 = check_hole(&h, "Custom 20x2x60", "ScrewDiameter");
+    assert!(vol_20 < vol_15 - 1000.0, "larger tapped hole should remove more material: vol_20={vol_20}, vol_15={vol_15}");
+
+    // Drill-only control at the same 20 mm custom size proves the modeled helical groove was
+    // actually cut on rebuild, not only the larger tap drill.
+    let mut control = Harness::new();
+    control.app.run("solid.box", json!({"length":40,"width":40,"height":12,"body_name":"Plate"})).unwrap();
+    drill_p["modeled"] = json!(false);
+    drill_p["thread"] = json!("Custom 20x2x60");
+    control.app.run(&hole_cmd, drill_p).unwrap();
+    let control_world = crate::open_meshing::session_world(&control.app.session);
+    let vol_20_drill_only = solidcraft_engine::kernel::measure(&control_world.bodies[0].body).unwrap().volume;
+    assert!(
+        vol_20 < vol_20_drill_only - 10.0,
+        "modeled thread groove must remove more material than a drill-only control: modeled={vol_20}, drill_only={vol_20_drill_only}"
+    );
+
+    // Reopening the hole preserves the Custom series and the ScrewDiameter expression.
+    let rows = |h: &Harness| match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Hole { opts, .. } => (opts.thread_series, opts.custom_rows.clone()),
+        k => panic!("{k:?}"),
+    };
+    h.app.dialog = None;
+    h.app.edit_feature(id);
+    h.frames(2);
+    let (series, custom) = rows(&h);
+    let custom = custom.expect("custom rows on reopen");
+    assert_eq!(series, ThreadItem::Custom);
+    assert_eq!((custom.profile, custom.diameter.as_str(), custom.pitch.as_str()), (0, "ScrewDiameter", "2 mm"));
+
+    // Renaming the parameter rewrites the stored expression and reopens with the new name.
+    h.app.dialog = None;
+    h.app.run("parameters.rename", json!({"name":"ScrewDiameter","new_name":"BoltDiameter"})).unwrap();
+    let _ = check_hole(&h, "Custom 20x2x60", "BoltDiameter");
+    h.app.edit_feature(id);
+    h.frames(2);
+    let custom = rows(&h).1.expect("custom rows after rename");
+    assert_eq!(custom.diameter.as_str(), "BoltDiameter");
+
+    // Even if the parameter changes to a value refused by the thread service, reopening keeps
+    // Series = Custom and the parameter name so the user can see and fix it, and fixing the
+    // parameter while the dialog stays open clears the refusal warning live.
+    h.app.dialog = None;
+    h.app.run("parameters.change", json!({"name":"BoltDiameter","expression":"1 mm"})).unwrap();
+    h.app.edit_feature(id);
+    h.frames(2);
+    let (series, custom) = rows(&h);
+    let custom = custom.expect("custom rows when parameter is refused");
+    assert_eq!(series, ThreadItem::Custom);
+    assert_eq!(custom.diameter.as_str(), "BoltDiameter");
+    assert!(custom.refusal.is_some(), "expected thread service refusal for 1 mm x 2 mm");
+
+    h.app.run("parameters.change", json!({"name":"BoltDiameter","expression":"20 mm"})).unwrap();
+    h.frames(2);
+    let custom = rows(&h).1.expect("custom rows after live parameter fix");
+    assert!(custom.refusal.is_none(), "refusal warning should clear live when parameter becomes valid: {:?}", custom.refusal);
+}
+
+/// Custom thread rows keep parameter expressions in inch designs (evaluating lengths in mm), for
+/// compound expressions in diameter, pitch and V angle, for leading `=` formulas, spaced inch
+/// marks (`ShaftD + 0.01 "`), unitless parameters later changed to lengths, buttress profiles, and
+/// leave hand-authored non-6-place `number(...)` designations untouched.
+#[test]
+fn custom_thread_rows_preserve_expressions_across_units_profiles_and_thread_dialog() {
+    let mut h = shaft();
+    h.app.run("parameters.add", json!({"name":"ShaftD","expression":"8 mm"})).unwrap();
+    h.app.run("parameters.add", json!({"name":"UnitlessD","expression":"8"})).unwrap();
+    h.app.run("parameters.add", json!({"name":"ThreadPitch","expression":"1.25 mm"})).unwrap();
+    h.app.run("parameters.add", json!({"name":"FlankAngle","expression":"45 deg"})).unwrap();
+
+    // Switch design units to inches and verify Custom Diameter still resolves in mm.
+    h.app.session.doc_mut().units = "in".into();
+    choose_listed(&mut h, "thread.series", "thread.series.custom");
+    choose(&mut h, "thread.profile", "thread.profile.v_angle");
+    type_in(&mut h, "thread.diameter", "ShaftD + 0 mm");
+    type_in(&mut h, "thread.pitch", "ThreadPitch");
+    type_in(&mut h, "thread.angle", "FlankAngle");
+
+    let (cmd, p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    let desig = p["designation"].as_str().expect("designation").to_string();
+    assert!(desig.contains("ShaftD") && desig.contains("ThreadPitch") && desig.contains("FlankAngle"), "{desig}");
+    let id = h.app.run(&cmd, p).unwrap()["feature"].as_u64().unwrap();
+    let t = &h.app.session.model.state().threads[0];
+    assert_eq!(t.designation, "Custom 8x1.25x45");
+    assert!((t.major_diameter - 8.0).abs() < 1e-9);
+    assert!((t.pitch - 1.25).abs() < 1e-9);
+
+    // Reopening recovers all three expressions intact.
+    h.app.dialog = None;
+    h.app.edit_feature(id);
+    h.frames(2);
+    let rows = options(&h).custom.expect("custom rows on thread reopen");
+    assert_eq!(
+        (rows.profile, rows.diameter.as_str(), rows.pitch.as_str(), rows.angle.as_str()),
+        (V_AT_AN_ANGLE, "ShaftD + 0 mm", "ThreadPitch", "FlankAngle")
+    );
+
+    // Leading formula marker (`=ShaftD`) and spaced inch mark (`ShaftD + 0.01 "`) compose into
+    // valid words expressions that evaluate cleanly in Apply.
+    type_in(&mut h, "thread.diameter", "=ShaftD");
+    let eq_desig = params(&h)["params"]["designation"].as_str().expect("eq designation").to_string();
+    assert!(!eq_desig.contains("=ShaftD"), "leading `=` must not be embedded in number(): {eq_desig}");
+    assert_eq!(threads::read_thread(&evaluated_designation(&h.app.session.doc, &eq_desig)).unwrap().designation, "Custom 8x1.25x45");
+
+    type_in(&mut h, "thread.diameter", "ShaftD + 0.01 \"");
+    let in_desig = params(&h)["params"]["designation"].as_str().expect("spaced inch designation").to_string();
+    let parsed_in = threads::read_thread(&evaluated_designation(&h.app.session.doc, &in_desig)).unwrap();
+    assert!((parsed_in.major_diameter - 8.254).abs() < 1e-6, "expected 8.254 mm, got {}", parsed_in.major_diameter);
+
+    // A unitless parameter (`UnitlessD = 8`) stored from a length row stays in mm even when it
+    // later becomes a length (`0.5 in` -> 12.7 mm, not 0.5 mm) in an inch design.
+    type_in(&mut h, "thread.diameter", "UnitlessD");
+    let ul_desig = params(&h)["params"]["designation"].as_str().expect("unitless designation").to_string();
+    assert_eq!(threads::read_thread(&evaluated_designation(&h.app.session.doc, &ul_desig)).unwrap().designation, "Custom 8x1.25x45");
+    h.app.run("parameters.change", json!({"name":"UnitlessD","expression":"0.5 in"})).unwrap();
+    let parsed_len = threads::read_thread(&evaluated_designation(&h.app.session.doc, &ul_desig)).unwrap();
+    assert!((parsed_len.major_diameter - 12.7).abs() < 1e-6, "expected 12.7 mm, got {}", parsed_len.major_diameter);
+
+    // Hand-authored custom expressions with non-6-place precision (e.g. `number(D, 0)`) are not
+    // parsed into CustomRows so their precision is never silently rewritten to 6 places.
+    assert!(CustomRows::of("'Custom ' + number(UnitlessD, 0) + 'x1x60'").is_none());
+
+    // Parametric custom buttress thread still shows the Steep Flank row.
+    choose(&mut h, "thread.profile", "thread.profile.buttress_3_30");
+    assert!(shown("Steep Flank"), "parametric custom buttress must show Steep Flank");
+}
+
+#[test]
+fn the_thread_and_hole_dialogs_offer_camera_filter() {
+    crate::i18n::install();
+    assert_eq!(solidcraft_ui_text::tr_by_id(series_label(ThreadItem::CameraFilter)), "Camera filter (ISO 1948)");
+    let listed = sizes(ThreadItem::CameraFilter, false);
+    assert_eq!(listed.len(), 28);
+    assert_eq!(listed.first().map(String::as_str), Some("M13.5x0.5"));
+    assert_eq!(listed.last().map(String::as_str), Some("M122x1"));
+
+    let mut h = shaft();
+    choose_listed(&mut h, "thread.series", "thread.series.camera_filter");
+    choose_listed(&mut h, "Size", "M52x0.75");
+    let p = params(&h);
+    assert_eq!(p["series"], "camera_filter");
+    assert_eq!(p["designation"], "M52x0.75");
+
+    let mut hole = tapped_hole();
+    assert!(hole_series().contains(&ThreadItem::CameraFilter));
+    choose_listed(&mut hole, "thread.series", "thread.series.camera_filter");
+    choose_listed(&mut hole, "Size", "M52x0.75");
+    let hp = params(&hole);
+    assert_eq!(hp["thread"], "M52x0.75");
+    assert!(hole.widget("51.2 mm").is_some(), "ISO 2306 drill 51.2 mm for M52x0.75");
+}
+
+/// Picking the saved thread size already picked brings its rows back after a failed row edit
+/// (#6134 review): with `Ten` picked, the Diameter row is given an unknown parameter, which leaves
+/// the designation as it was; picking `Ten` again must put `10 mm` back in the row. Before the fix
+/// a pick of the size already picked was ignored, and the broken text stayed.
+#[test]
+fn picking_a_saved_size_restores_rows_a_failed_edit_left_broken() {
+    let mut h = tapped_hole();
+    h.app.preferences.thread_sizes = serde_json::from_value(json!([{"name": "Ten", "designation": "Custom 10x1.5x60"}])).unwrap();
+    choose_listed(&mut h, "thread.series", "thread.series.custom");
+    click(&mut h, &["dialog:section:thread.saved_sizes.title"]);
+    choose(&mut h, "thread.saved_sizes.size", "Ten");
+    type_in(&mut h, "thread.diameter", "no_such_parameter");
+    let rows = |h: &Harness| match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Hole { opts, .. } => opts.custom_rows.clone().expect("the Custom series' rows"),
+        k => panic!("{k:?}"),
+    };
+    assert_eq!(rows(&h).diameter, "no_such_parameter", "the failed edit is in the row");
+    choose(&mut h, "thread.saved_sizes.size", "Ten");
+    let r = rows(&h);
+    assert_eq!((r.diameter.as_str(), r.pitch.as_str()), ("10 mm", "1.5 mm"), "the saved size's rows are back");
+    assert_eq!(params(&h)["thread"], "Custom 10x1.5x60");
+}
+
+/// A saved size changed elsewhere is taken, never overwritten with the rows' older value (#6134
+/// review): with `Ten` picked and its rows untouched, another tab saves `Ten` as 12 x 1.75. The
+/// rows must take 12 mm and the dialog's thread follow it, and the size must not count as
+/// modified, so Overwrite stays off. Before the fix the rows kept 10 mm, counted as modified
+/// against the new value, and Overwrite wrote 10 x 1.5 back. An edit made here is still offered
+/// to overwrite the size.
+#[test]
+fn a_saved_size_changed_elsewhere_fills_untouched_rows_instead_of_being_overwritten() {
+    let mut h = tapped_hole();
+    h.app.preferences.thread_sizes = serde_json::from_value(json!([{"name": "Ten", "designation": "Custom 10x1.5x60"}])).unwrap();
+    choose_listed(&mut h, "thread.series", "thread.series.custom");
+    click(&mut h, &["dialog:section:thread.saved_sizes.title"]);
+    choose(&mut h, "thread.saved_sizes.size", "Ten");
+    let rows = |h: &Harness| match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Hole { opts, .. } => opts.custom_rows.clone().expect("the Custom series' rows"),
+        k => panic!("{k:?}"),
+    };
+    assert_eq!(rows(&h).diameter, "10 mm");
+    h.app.preferences.thread_sizes = serde_json::from_value(json!([{"name": "Ten", "designation": "Custom 12x1.75x60"}])).unwrap();
+    h.frames(2);
+    let r = rows(&h);
+    assert_eq!((r.diameter.as_str(), r.pitch.as_str()), ("12 mm", "1.75 mm"), "the newer value fills the untouched rows");
+    assert_eq!(params(&h)["thread"], "Custom 12x1.75x60");
+    assert_eq!(r.saved_as.as_deref(), Some("Custom 12x1.75x60"), "the size is not modified here");
+    type_in(&mut h, "thread.diameter", "14 mm");
+    h.frames(2);
+    assert_eq!(rows(&h).diameter, "14 mm", "an edit made here stays");
+    assert_ne!(rows(&h).saved_as.as_deref(), Some("Custom 14x1.75x60"), "and is still an edit to offer to overwrite");
+}
+
+/// The three follow-ups of CodeRabbit's review of the stale-size fix (#6134 review). Each picks
+/// `Ten`, lets another tab save `Ten` as 12 x 1.75, and checks what the dialog does.
+fn ten_picked(stored: &str) -> Harness {
+    let mut h = tapped_hole();
+    h.app.preferences.thread_sizes = serde_json::from_value(json!([{"name": "Ten", "designation": stored}])).unwrap();
+    choose_listed(&mut h, "thread.series", "thread.series.custom");
+    click(&mut h, &["dialog:section:thread.saved_sizes.title"]);
+    choose(&mut h, "thread.saved_sizes.size", "Ten");
+    h
+}
+
+fn custom_rows_of(h: &Harness) -> CustomRows {
+    match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Hole { opts, .. } => *opts.custom_rows.clone().expect("the Custom series' rows"),
+        k => panic!("{k:?}"),
+    }
+}
+
+fn saved_ten(h: &Harness) -> String {
+    let sizes = serde_json::to_value(&h.app.preferences.thread_sizes).unwrap();
+    sizes.as_array().into_iter().flatten().find(|s| s["name"] == "Ten").and_then(|s| s["designation"].as_str()).unwrap_or_default().to_string()
+}
+
+/// A parameter typed in a row is an edit even while it has the same value: the newer size must not
+/// replace it, and the dialog keeps the parameter (before the fix the rows' numbers matched the
+/// size's, so the refresh wrote 12 mm over `D`).
+#[test]
+fn a_parameter_in_a_row_is_kept_when_the_saved_size_changes_elsewhere() {
+    let mut h = ten_picked("Custom 10x1.5x60");
+    h.app.run("parameters.add", json!({"name": "D", "expression": "10 mm"})).unwrap();
+    type_in(&mut h, "thread.diameter", "D");
+    h.frames(2);
+    h.app.preferences.thread_sizes = serde_json::from_value(json!([{"name": "Ten", "designation": "Custom 12x1.75x60"}])).unwrap();
+    h.frames(2);
+    assert_eq!(custom_rows_of(&h).diameter, "D", "the parameter stays");
+}
+
+/// A size stored in another spelling (`custom  10 x 1.5 x 60`, which the library accepts) is the
+/// same size as the rows it fills: they count as untouched, take the newer value, and Overwrite
+/// writes nothing back (before the fix the spelling counted as an edit, and Overwrite wrote
+/// 10 x 1.5 over the newer size).
+#[test]
+fn a_size_saved_in_another_spelling_still_refreshes_and_is_not_overwritten() {
+    let mut h = ten_picked("custom  10 x 1.5 x 60");
+    assert_eq!(custom_rows_of(&h).diameter, "10 mm");
+    h.app.preferences.thread_sizes = serde_json::from_value(json!([{"name": "Ten", "designation": "Custom 12x1.75x60"}])).unwrap();
+    h.frames(2);
+    assert_eq!(custom_rows_of(&h).diameter, "12 mm", "the newer value fills the untouched rows");
+    h.step(&json!({"click": {"handle": "dialog:thread.saved_sizes:overwrite"}})).unwrap();
+    h.frames(2);
+    assert_eq!(saved_ten(&h), "Custom 12x1.75x60", "Overwrite writes nothing back");
+}
+
+/// A Designation typed that the rows can't show is an edit too: rows that still make the size's
+/// numbers must not let the newer size write over it (before the fix only the rows were
+/// compared, so the refresh replaced the typed Designation).
+#[test]
+fn a_designation_typed_over_a_picked_size_is_kept_when_the_size_changes_elsewhere() {
+    let mut h = ten_picked("Custom 10x1.5x60");
+    if let Some(Kind::Hole { opts, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        opts.thread = "Shop thread 7".into();
+    }
+    h.frames(2);
+    assert_eq!(custom_rows_of(&h).diameter, "10 mm", "the rows can't show the typed Designation");
+    h.app.preferences.thread_sizes = serde_json::from_value(json!([{"name": "Ten", "designation": "Custom 12x1.75x60"}])).unwrap();
+    h.frames(2);
+    let thread = match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Hole { opts, .. } => opts.thread.clone(),
+        k => panic!("{k:?}"),
+    };
+    assert_eq!(thread, "Shop thread 7", "the typed Designation stays");
+}
+
+/// A size deleted and saved again under the same name is another size: rows filled from the old
+/// one keep their numbers until it is picked (before the fix the refresh looked the name up and
+/// took the new size's 12 x 1.75).
+#[test]
+fn a_size_saved_again_after_a_delete_needs_a_new_pick() {
+    let mut h = ten_picked("Custom 10x1.5x60");
+    assert!(h.app.preferences.thread_sizes.remove("Ten"));
+    h.app.preferences.thread_sizes.save("Ten", Some("Custom 12x1.75x60".into())).unwrap();
+    h.frames(2);
+    assert_eq!(custom_rows_of(&h).diameter, "10 mm", "the rows keep the size they were filled from");
+    assert_eq!(params(&h)["thread"], "Custom 10x1.5x60");
+    choose(&mut h, "thread.saved_sizes.size", "Ten");
+    h.frames(2);
+    assert_eq!(custom_rows_of(&h).diameter, "12 mm", "a new pick takes the new size");
+}
+
+/// Another tab deletes the size picked here and saves a different one under its name; this tab
+/// reloads the preference. The rows keep the size they were filled from: the new size has another
+/// stamp, which the reload keeps (with the round-4 counter held in memory, the reload reset it
+/// and the rows took 12 x 1.75).
+#[test]
+fn a_size_saved_again_in_another_tab_is_not_followed_after_a_reload() {
+    let mut h = ten_picked("Custom 10x1.5x60");
+    let mut other: crate::thread_sizes::Library = serde_json::from_value(serde_json::to_value(&h.app.preferences.thread_sizes).unwrap()).unwrap();
+    assert!(other.remove("Ten"));
+    other.save("Ten", Some("Custom 12x1.75x60".into())).unwrap();
+    h.app.preferences.thread_sizes = serde_json::from_value(serde_json::to_value(&other).unwrap()).unwrap();
+    h.frames(2);
+    assert_eq!(custom_rows_of(&h).diameter, "10 mm", "the rows keep the size they were filled from");
+    choose(&mut h, "thread.saved_sizes.size", "Ten");
+    h.frames(2);
+    assert_eq!(custom_rows_of(&h).diameter, "12 mm", "a new pick takes the new size");
+}
+
+/// A size picked after an unrelated deletion here still follows an overwrite made in another tab
+/// and reloaded (with the round-4 counter, the pick remembered one deletion, the reload reset the
+/// library's count to none, and the rows never took the new value).
+#[test]
+fn a_size_picked_after_a_deletion_follows_an_overwrite_after_a_reload() {
+    let mut h = tapped_hole();
+    h.app.preferences.thread_sizes = serde_json::from_value(json!([
+        {"name": "Ten", "designation": "Custom 10x1.5x60"},
+        {"name": "Eight", "designation": "Custom 8x1.25x60"}
+    ]))
+    .unwrap();
+    assert!(h.app.preferences.thread_sizes.remove("Eight"));
+    choose_listed(&mut h, "thread.series", "thread.series.custom");
+    click(&mut h, &["dialog:section:thread.saved_sizes.title"]);
+    choose(&mut h, "thread.saved_sizes.size", "Ten");
+    h.frames(2);
+    assert_eq!(custom_rows_of(&h).diameter, "10 mm");
+    let mut stored = serde_json::to_value(&h.app.preferences.thread_sizes).unwrap();
+    stored[0]["designation"] = json!("Custom 12x1.75x60");
+    h.app.preferences.thread_sizes = serde_json::from_value(stored).unwrap();
+    h.frames(2);
+    assert_eq!(custom_rows_of(&h).diameter, "12 mm", "the overwrite made elsewhere is taken");
+}
+
+/// With Saved sizes collapsed, a size changed elsewhere still fills untouched rows, so OK applies
+/// the newer thread (before the fix the collapsed section returned before the check).
+#[test]
+fn a_collapsed_saved_sizes_section_still_takes_a_size_changed_elsewhere() {
+    let mut h = ten_picked("Custom 10x1.5x60");
+    click(&mut h, &["dialog:section:thread.saved_sizes.title"]);
+    h.app.preferences.thread_sizes = serde_json::from_value(json!([{"name": "Ten", "designation": "Custom 12x1.75x60"}])).unwrap();
+    h.frames(2);
+    assert_eq!(params(&h)["thread"], "Custom 12x1.75x60");
 }

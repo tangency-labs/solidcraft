@@ -5,8 +5,8 @@
 //! across that axis. Gaps are paper millimetres measured along the shortening axis.
 //! Removed model points and empty paper gaps
 //! have no image/preimage. Measurements must use the original geometry, never this map.
-//! This first slice handles parallel, disjoint bands and exact straight-line clipping;
-//! it neither changes a model nor creates persistent drawing objects.
+//! It handles parallel, disjoint bands, with exact clipping of straight lines and circular
+//! arcs; it neither changes a model nor creates persistent drawing objects.
 //!
 //! Classification uses a roundoff budget from the scaled break coordinates, accumulated
 //! shortening and maximum paper extent (16 machine epsilons of their combined magnitude).
@@ -24,6 +24,9 @@ pub mod placed;
 /// Bound work before sorting or producing pieces.
 pub const MAX_BREAKS: usize = 64;
 const MAX_MODEL_MM: f64 = 1e9;
+/// The sine of the largest turn [`BreakMap::keeps_direction`] takes for roundoff: far below
+/// what any angle's shown decimals can tell.
+const DIRECTION_TOLERANCE: f64 = 1e-9;
 
 /// Why a break or point cannot be represented in the requested map.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -287,6 +290,22 @@ impl BreakMap {
             return Err(Invalid("inverse point exceeds model coordinate limits"));
         }
         Ok(Some(model))
+    }
+
+    /// Whether the straight line through model points `a` and `b` is shown on paper in its own
+    /// direction: both ends are kept, and either one translation moves both, or the line runs
+    /// along the shortening axis, so the different translations of its ends slide it along
+    /// itself. A line crossing a break at a slant is turned by the break, so an angle laid out
+    /// on it would not show as it measures. Coincident ends have no direction to keep.
+    pub fn keeps_direction(&self, a: Vec2, b: Vec2) -> Result<bool> {
+        let (Some(paper_a), Some(paper_b)) = (self.to_paper(a)?, self.to_paper(b)?) else {
+            return Ok(false);
+        };
+        let (Some(model), Some(paper)) = ((b - a).normalized(), (paper_b - paper_a).normalized())
+        else {
+            return Ok(false);
+        };
+        Ok(model.dot(paper) > 0.0 && model.cross(paper).abs() <= DIRECTION_TOLERANCE)
     }
 
     /// Clip a straight model segment against every removed band, then translate retained

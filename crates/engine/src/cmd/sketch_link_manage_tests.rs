@@ -107,6 +107,9 @@ fn a_face_brings_every_boundary_loop_and_an_edge_only_itself() {
     assert!(profiles(&s, sketch) >= 2, "the plate ring and the hole");
     let e = s.execute("sketch.project", &json!({"refs":[{"edge":[110,0,10],"body":"Plate","path":[a2]}]})).unwrap_err().to_string();
     assert!(e.contains("already projected"), "a placed edge already shown is refused, as any other: {e}");
+    // And it names a reference holding the edge's line, the edge's own or the face's (#34593).
+    let names = |link: &str| e.contains(&format!("(in this sketch as projected reference {link} from "));
+    assert!(names(&edge) || names(&face), "the refusal names where the edge is: {e}");
     // Both follow A:2; the face keeps its hole where A:2 puts it.
     run(&mut s, "occurrence.move", json!({"occurrence":a2,"translate":[0,7,0]}));
     assert!((hole_centre(&s, sketch, &face) - Vec2::new(120.0, 27.0)).len() < 1e-6);
@@ -1521,4 +1524,35 @@ fn a_frozen_edge_projection_whose_edge_is_gone_is_lost_and_reproject_leaves_it_f
     assert!(stored.frozen && !stored.lost, "{stored:?}");
     let e = reference(&mut s, sketch, &edge);
     assert_eq!((&e["status"], &e["lost"]), (&json!("frozen"), &json!(true)), "{e}");
+}
+
+#[test]
+fn numbered_projection_reopens_after_a_rigid_move() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY", "name":"Circle"}));
+    run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":10}));
+    run(&mut s, "sketch.finish", json!({}));
+    let extrude = run(&mut s, "solid.extrude", json!({"sketch":"Circle","distance":20,"body_name":"Source"}))["feature"].as_u64().unwrap();
+    run(&mut s, "solid.move", json!({"bodies":["Source"],"translate":[0,25,0]}));
+    let sketch = run(&mut s, "sketch.create", json!({"plane":"XZ","name":"Receiver"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.project", json!({"refs":[{"body":"Source","face":[0,15,10]}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let whole = format!("F{extrude}:side:c1");
+    let numbered = format!("{whole}#2");
+    let expected = s.doc.sketch(sketch).unwrap().clone();
+    // Emulate the old writer's numbered cylindrical piece and saved lost flag.
+    // All geometry and features were made above through commands.
+    let link = &mut s.doc_mut().sketch_mut(sketch).unwrap().links[0];
+    assert_eq!(link.face_name.as_deref(), Some(whole.as_str()));
+    link.face_name = Some(numbered.clone());
+    link.lost = true;
+    let doc = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
+    let reopened = Session::new(doc);
+    let state = reopened.model.state();
+    let actual = &state.sketch(sketch).expect("numbered moved face must reopen").sketch;
+    assert!(!actual.links[0].lost);
+    assert_eq!(actual.links[0].face_name.as_deref(), Some(numbered.as_str()));
+    assert_eq!(actual.points, expected.points);
+    assert_eq!(actual.curves, expected.curves);
+    assert_eq!(actual.link_curves(&actual.links[0].id).len(), 4);
 }

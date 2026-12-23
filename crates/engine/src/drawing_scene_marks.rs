@@ -1,13 +1,15 @@
-//! Manual centre marks and lines on a sheet. References are resolved from the current model; a
-//! lost reference has no strokes and remains inspectable through its command.
+//! Manual centre marks, lines and pitch circles on a sheet. References are resolved from the current
+//! model; a lost reference has no strokes and remains inspectable through its command.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cad_values::Vec2;
+use cad_values::{Seg2, Vec2};
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::auto_marks::{
     CircularEdge, LineCandidate, MAX_GROUP_EDGES, MarkCandidate, axis_lines, bolt_circles, circular_edges, group_candidates, resolve_exclusions,
 };
+use solidcraft_doc::drawing::centre_line::ENDS;
+use solidcraft_doc::drawing::centre_mark::ARMS;
 use solidcraft_doc::drawing::view::ResolvedView;
 use solidcraft_feature_drawing::{detail_window, drawing_centre_mark};
 use solidcraft_geom::drawing_view::ViewFrame;
@@ -15,13 +17,14 @@ use solidcraft_geom::paper::line::{LineGroup, LineKind};
 use solidcraft_geom::paper::{Dashes, Group, Item, ObjectKind};
 use solidcraft_geom::prelude::*;
 
-use super::{CMD, is_iso_a_sheet};
+use super::{CMD, CentreEnd, CentreState, is_iso_a_sheet};
 use crate::drawing_view::{self, ShownSet, Unmeasured};
 use crate::params::bad;
 use crate::{Result, Session};
 
-// Paper millimetres, independent of view scale.
-const AUTO_OVERSHOOT_MM: f64 = 2.0;
+/// How far a centre mark reaches beyond its circle, on paper (millimetres, independent of view
+/// scale): automatic marks' and the Center Mark tool's.
+pub const CENTRE_MARK_OVERSHOOT_MM: f64 = 2.0;
 
 fn view_line_group(drawing: &Drawing, view: u64) -> LineGroup {
     drawing.resolve_view(view).map(|resolved| resolved.line_group.value).unwrap_or_else(|_| {
@@ -56,7 +59,33 @@ fn missing(status: solidcraft_doc::drawing::dimension::Status) -> String {
     }
 }
 
-pub(super) fn groups(
+/// Straight centre-mark and centreline strokes in `marks`, in their view-local paper coordinates,
+/// for linear dimensions anchored to a hole or circle centre to start their extension lines a gap
+/// past the end of the centre mark or centreline.
+pub(super) fn centre_strokes(marks: &[Mark]) -> Vec<(Vec2, Vec2)> {
+    let mut strokes = Vec::new();
+    for mark in marks {
+        if !matches!(mark.kind, ObjectKind::CentreMark | ObjectKind::CentreLine) {
+            continue;
+        }
+        let Some(group) = &mark.group else { continue };
+        for item in &group.items {
+            if let Item::Stroke { path, .. } = item {
+                for seg in path {
+                    if let Seg2::Line { a, b } = *seg {
+                        strokes.push((a, b));
+                    }
+                }
+            }
+        }
+    }
+    strokes
+}
+
+/// All centre annotations (manual and automatic centre marks, centre lines and pitch circles) on
+/// `frames`, without GD&T frames or datum features. Unlike [`groups`], this does not depend on
+/// laid-out dimensions, so it can run before dimensions are laid out.
+pub(super) fn centre_groups(
     s: &Session,
     drawing: &Drawing,
     frames: &BTreeMap<u64, (ViewFrame, Vec2)>,
@@ -65,9 +94,13 @@ pub(super) fn groups(
     let view_ids: BTreeSet<_> = frames.keys().copied().collect();
     let marks: Vec<_> = drawing.centre_marks.iter().filter(|mark| view_ids.contains(&mark.view)).collect();
     let lines: Vec<_> = drawing.centre_lines.iter().filter(|line| view_ids.contains(&line.view)).collect();
-    let gdt = super::gdt::groups(s, drawing, frames);
-    if marks.is_empty() && lines.is_empty() && !view_ids.iter().any(|id| drawing.view(*id).is_some_and(|view| view.centre_marks.is_some())) {
-        return gdt;
+    let circles: Vec<_> = drawing.centre_circles.iter().filter(|circle| view_ids.contains(&circle.view)).collect();
+    if marks.is_empty()
+        && lines.is_empty()
+        && circles.is_empty()
+        && !view_ids.iter().any(|id| drawing.view(*id).is_some_and(|view| view.centre_marks.is_some()))
+    {
+        return Vec::new();
     }
     let wanted: Vec<_> = marks.iter().map(|mark| mark.id).collect();
     let resolved = s.doc.resolve_centre_marks(&s.model, drawing, &wanted);
@@ -83,7 +116,7 @@ pub(super) fn groups(
             (id, (drawing_view::unsupported_centre_view(drawing, id), view_line_group(drawing, id), iso))
         })
         .collect();
-    let mut groups = gdt;
+    let mut groups = Vec::new();
     for (i, mark) in marks.into_iter().enumerate() {
         let (apart, line_group, iso) = view_info.get(&mark.view).copied().unwrap_or((None, drawing.line_group, false));
         let result = if let Some(apart) = apart {
@@ -91,10 +124,10 @@ pub(super) fn groups(
         } else {
             match (frames.get(&mark.view), &resolved) {
                 (Some((frame, at)), Ok(found)) => match found.get(i) {
-                    Some(found) => match (found.centre, found.radius_mm) {
-                        (Some(centre), Some(radius)) => {
-                            group(mark.id, frame.to_paper(centre) + *at, radius * frame.scale().factor(), mark.overshoot_mm, line_group, iso)
-                                .map_err(|e| e.to_string())
+                    Some(found) => match (found.centre, found.projected_radii_mm) {
+                        (Some(centre), Some(radii)) => {
+                            let paper = radii.map(|r| r * frame.scale().factor());
+                            group_ends(mark.id, frame.to_paper(centre) + *at, paper, mark.ends(), line_group, iso).map_err(|e| e.to_string())
                         }
                         _ => Err(missing(found.status.clone())),
                     },
@@ -119,7 +152,7 @@ pub(super) fn groups(
                 (Some((frame, at)), Ok(found)) => match found.get(i) {
                     Some(found) => match found.points {
                         Some(points) => {
-                            drawing_centre_mark::centre_line(frame.to_paper(points[0]) + *at, frame.to_paper(points[1]) + *at, line.overshoot_mm)
+                            drawing_centre_mark::centre_line_ends(frame.to_paper(points[0]) + *at, frame.to_paper(points[1]) + *at, line.ends())
                                 .map(|segment| Group { object: line.id, kind: ObjectKind::CentreLine, items: vec![stroke(segment, line_group, iso)] })
                                 .map_err(|e| e.to_string())
                         }
@@ -136,6 +169,37 @@ pub(super) fn groups(
             Err(why) => (None, Some(why)),
         };
         groups.push(Mark { object: line.id, view: line.view, kind: ObjectKind::CentreLine, group, why });
+    }
+    let wanted_circles: Vec<_> = circles.iter().map(|circle| circle.id).collect();
+    let resolved_circles = s.doc.resolve_centre_circles(&s.model, drawing, &wanted_circles);
+    for (i, circle) in circles.into_iter().enumerate() {
+        let (apart, line_group, iso) = view_info.get(&circle.view).copied().unwrap_or((None, drawing.line_group, false));
+        let result = if let Some(apart) = apart {
+            Err(format!("centre annotations on {apart} are not supported yet"))
+        } else {
+            match (frames.get(&circle.view), &resolved_circles) {
+                (Some((frame, at)), Ok(found)) => match found.get(i) {
+                    Some(found) => match &found.circle {
+                        Some(round) => {
+                            let paper = |p| frame.to_paper(p) + *at;
+                            let scale = frame.scale().factor();
+                            let holes: Vec<_> = round.holes.iter().map(|(centre, radius)| (paper(*centre), radius * scale)).collect();
+                            circle_group(circle.id, paper(round.centre), round.radius_mm * scale, &holes, circle.overshoot_mm, line_group, iso)
+                                .map_err(|e| e.to_string())
+                        }
+                        None => Err(missing(found.status.clone())),
+                    },
+                    None => Err("centre circle resolution returned no result".into()),
+                },
+                (_, Err(e)) => Err(e.to_string()),
+                _ => Err("its view has no frame".into()),
+            }
+        };
+        let (group, why) = match result {
+            Ok(group) => (Some(group), None),
+            Err(why) => (None, Some(why)),
+        };
+        groups.push(Mark { object: circle.id, view: circle.view, kind: ObjectKind::CentreLine, group, why });
     }
     for (id, (frame, at)) in frames {
         let Some(view) = drawing.view(*id) else { continue };
@@ -182,7 +246,7 @@ pub(super) fn groups(
                 .filter(|(_, dropped)| !**dropped)
                 .map(|(mark, _)| {
                     let centre = frame.to_paper(view.basis.to_world(mark.center)) + *at;
-                    let result = group(*id, centre, mark.radius * frame.scale().factor(), AUTO_OVERSHOOT_MM, view.line_group.value, iso);
+                    let result = group(*id, centre, mark.radius * frame.scale().factor(), CENTRE_MARK_OVERSHOOT_MM, view.line_group.value, iso);
                     automatic(*id, result.map_err(|e| e.to_string()))
                 })
                 .collect();
@@ -203,7 +267,7 @@ pub(super) fn groups(
             // its rims is excluded.
             for line in lines.iter().filter(|line| !is_excluded(&line.sources)) {
                 let [a, b] = line.ends.map(|end| frame.to_paper(end) + *at);
-                let drawn = drawing_centre_mark::centre_line(a, b, AUTO_OVERSHOOT_MM).map(|segment| Group {
+                let drawn = drawing_centre_mark::centre_line(a, b, CENTRE_MARK_OVERSHOOT_MM).map(|segment| Group {
                     object: *id,
                     kind: ObjectKind::CentreMark,
                     items: vec![stroke(segment, view.line_group.value, iso)],
@@ -230,6 +294,18 @@ pub(super) fn groups(
         }
     }
     groups
+}
+
+pub(super) fn groups(
+    s: &Session,
+    drawing: &Drawing,
+    frames: &BTreeMap<u64, (ViewFrame, Vec2)>,
+    shown: Option<&std::result::Result<ShownSet, Unmeasured>>,
+    dimensions: &super::gdt::DimensionLines,
+) -> Vec<Mark> {
+    let mut out = super::gdt::groups(s, drawing, frames, dimensions);
+    out.extend(centre_groups(s, drawing, frames, shown));
+    out
 }
 
 /// The windows of the detail views among `frames`, in the sheet coordinates the marks are built
@@ -301,6 +377,13 @@ pub(super) fn unframed(drawing: &Drawing, id: u64, status: &super::Status) -> Ve
         group: None,
         why: Some(manual_why.clone()),
     }));
+    marks.extend(drawing.centre_circles.iter().filter(|circle| circle.view == id).map(|circle| Mark {
+        object: circle.id,
+        view: id,
+        kind: ObjectKind::CentreLine,
+        group: None,
+        why: Some(manual_why.clone()),
+    }));
     if drawing.view(id).is_some_and(|view| view.centre_marks.is_some()) {
         let reason = if let Some(apart) = apart {
             apart_why(apart)
@@ -356,9 +439,68 @@ fn scan(shown: &ShownSet, view: &ResolvedView) -> Result<(Vec<CircularEdge>, Vec
 
 /// The common paper construction for manual marks and later automatic marks.
 pub(super) fn group(id: u64, centre: Vec2, radius: f64, overshoot: f64, line_group: LineGroup, iso: bool) -> Result<Group> {
-    let lines = drawing_centre_mark::strokes(centre, radius, overshoot).map_err(|e| bad(CMD, e.to_string()))?;
+    group_ends(id, centre, [radius; 2], [overshoot; 4], line_group, iso)
+}
+
+/// [`group`] with each arm its own overshoot, in [`ARMS`] order: a manual mark's [`CentreMark::ends`].
+///
+/// [`CentreMark::ends`]: solidcraft_doc::drawing::centre_mark::CentreMark::ends
+fn group_ends(id: u64, centre: Vec2, radii: [f64; 2], overshoot: [f64; 4], line_group: LineGroup, iso: bool) -> Result<Group> {
+    let lines = drawing_centre_mark::projected_strokes(centre, radii, overshoot).map_err(|e| bad(CMD, e.to_string()))?;
     let items = lines.into_iter().map(|line| stroke(line, line_group, iso)).collect();
     Ok(Group { object: id, kind: ObjectKind::CentreMark, items })
+}
+
+/// The ends of a manual centre mark's arms, or of a centre line, where `mark`'s group draws them
+/// before gaps are cut, in its record's order: for the grips that drag them on the sheet. None for an
+/// automatic mark, a pitch circle or a GD&T frame, and for one not drawn whole (a detail window cut).
+pub(super) fn ends(mark: &Mark) -> Option<CentreState> {
+    use solidcraft_kernel::api::record::Seg2;
+    if mark.object == mark.view {
+        return None;
+    }
+    let lines: Vec<(Vec2, Vec2)> = mark
+        .group
+        .as_ref()?
+        .items
+        .iter()
+        .map(|item| match item {
+            Item::Stroke { path, .. } => match path.as_slice() {
+                [Seg2::Line { a, b }] => Some((*a, *b)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    let end = |key, end_mm, from_mm| CentreEnd { key, end_mm, from_mm };
+    let ends = match (mark.kind, lines.as_slice()) {
+        // The cross: from the -x end to the +x end, then from -y to +y ([`drawing_centre_mark::strokes_ends`]).
+        (ObjectKind::CentreMark, &[(nx, px), (ny, py)]) => {
+            let [plus_x, plus_y, minus_x, minus_y] = ARMS;
+            vec![end(plus_x, px, nx), end(plus_y, py, ny), end(minus_x, nx, px), end(minus_y, ny, py)]
+        }
+        (ObjectKind::CentreLine, &[(a, b)]) => {
+            let [past_a, past_b] = ENDS;
+            vec![end(past_a, a, b), end(past_b, b, a)]
+        }
+        _ => return None,
+    };
+    Some(CentreState { object: mark.object, kind: mark.kind, ends })
+}
+
+/// A pitch circle on paper ([`drawing_centre_mark::pitch_circle`]): its two halves chain-dashed as
+/// a bolt circle's are, and a centre line through each hole. Points and radii are paper mm.
+fn circle_group(id: u64, centre: Vec2, radius: f64, holes: &[(Vec2, f64)], overshoot: f64, line_group: LineGroup, iso: bool) -> Result<Group> {
+    let (halves, lines) = drawing_centre_mark::pitch_circle(centre, radius, holes, overshoot).map_err(|e| bad(CMD, e.to_string()))?;
+    let d = LineKind::Centre.width_mm(line_group);
+    let round = halves.map(|half| Item::Stroke {
+        path: vec![half],
+        closed: false,
+        width_mm: d,
+        pattern: Some(chain(radius * std::f64::consts::PI, line_group, iso)),
+    });
+    let items = round.into_iter().chain(lines.into_iter().map(|line| stroke(line, line_group, iso))).collect();
+    Ok(Group { object: id, kind: ObjectKind::CentreLine, items })
 }
 
 /// The pitch circle of a bolt pattern as a chain-dashed stroke of two half circles, `radius`
@@ -377,7 +519,7 @@ pub(super) fn bolt_circle_group(id: u64, centre: Vec2, radius: f64, line_group: 
     Group { object: id, kind: ObjectKind::CentreMark, items }
 }
 
-fn stroke(line: cad_values::Seg2, line_group: LineGroup, iso: bool) -> Item {
+pub(super) fn stroke(line: cad_values::Seg2, line_group: LineGroup, iso: bool) -> Item {
     let (a, b) = (line.start(), line.end());
     let length = solidcraft_feature_drawing::ops::paper_gaps::straight_length([a.x, a.y], [b.x, b.y]);
     let d = LineKind::Centre.width_mm(line_group);
@@ -392,11 +534,7 @@ fn chain(length: f64, group: LineGroup, iso: bool) -> Dashes {
     let width_mm = LineKind::Centre.width_mm(group);
     let long = 20.0 * width_mm;
     let lengths_mm = vec![long, 3.0 * width_mm, width_mm, 3.0 * width_mm];
-    let period: f64 = lengths_mm.iter().sum();
-    let phase_mm = (long / 2.0 - length / 2.0).rem_euclid(period);
-    // rem_euclid can round up to the period itself, which a pattern's phase never reaches.
-    let phase_mm = if phase_mm < period { phase_mm } else { 0.0 };
-    Dashes { lengths_mm, phase_mm }
+    drawing_view::centred_dashes(lengths_mm, length)
 }
 
 /// Apply the same sheet obstacles to manual and automatic centre strokes at assembly time.

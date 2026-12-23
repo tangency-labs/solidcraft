@@ -15,10 +15,30 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<ExportStepParams>(), &["bodies", "face_names", "path", "pmi", "stamp"]);
-    assert_keys(input_schema_for::<ExportMeshParams>(), &["bodies", "chord", "path", "quality"]);
-    assert_keys(input_schema_for::<ExportStlParams>(), &["ascii", "bodies", "chord", "lay_on_print_faces", "path", "quality", "solids"]);
-    assert_keys(input_schema_for::<Export3mfParams>(), &["bodies", "chord", "lay_on_print_faces", "objects", "path", "quality"]);
+    assert_keys(
+        input_schema_for::<ExportStepParams>(),
+        &[
+            "bodies",
+            "face_names",
+            "instance_suffix",
+            "named_selections",
+            "path",
+            "persistent_face_names",
+            "pmi",
+            "stamp",
+            "structure",
+            "visible_only",
+        ],
+    );
+    assert_keys(input_schema_for::<ExportMeshParams>(), &["bodies", "chord", "curved_faces", "flat_faces", "path", "quality", "visible_only"]);
+    assert_keys(
+        input_schema_for::<ExportStlParams>(),
+        &["ascii", "bodies", "chord", "curved_faces", "flat_faces", "lay_on_print_faces", "path", "quality", "solids", "visible_only"],
+    );
+    assert_keys(
+        input_schema_for::<Export3mfParams>(),
+        &["bodies", "chord", "curved_faces", "flat_faces", "lay_on_print_faces", "objects", "path", "quality", "visible_only"],
+    );
     assert_keys(
         input_schema_for::<ExportUrdfParams>(),
         &["chord", "effort", "expand_linked", "images", "mesh_prefix", "mimic", "path", "place_meshes", "pose", "quality", "velocity"],
@@ -27,23 +47,27 @@ fn schemas_and_the_key_check_agree() {
         input_schema_for::<ExportSdfParams>(),
         &["bodies", "chord", "expand_linked", "gravity", "kinematics", "model_uris", "name", "path", "pose", "quality", "static"],
     );
-    assert_keys(input_schema_for::<ExportMjcfParams>(), &["expand_linked", "path", "pose"]);
+    assert_keys(input_schema_for::<ExportMjcfParams>(), &["expand_linked", "path", "pose", "tendons"]);
     assert_keys(
         input_schema_for::<ExportParams>(),
         &[
             "bodies",
             "chord",
+            "curved_faces",
             "effort",
             "exact_brep",
             "expand_linked",
+            "flat_faces",
             "format",
             "gravity",
             "hierarchy",
             "images",
+            "instance_suffix",
             "kinematics",
             "lay_on_print_faces",
             "mesh_prefix",
             "mimic",
+            "model_threads",
             "model_uris",
             "name",
             "objects",
@@ -59,7 +83,9 @@ fn schemas_and_the_key_check_agree() {
             "solids",
             "stamp",
             "static",
+            "tendons",
             "velocity",
+            "visible_only",
             "writer",
         ],
     );
@@ -68,6 +94,7 @@ fn schemas_and_the_key_check_agree() {
         &[
             "body_index",
             "color",
+            "component_bodies",
             "components",
             "copper",
             "folder",
@@ -88,9 +115,11 @@ fn schemas_and_the_key_check_agree() {
             "representation",
             "reuse_import",
             "silkscreen",
+            "solder_mask",
             "split_folder",
             "split_to_files",
             "structure",
+            "svg_placement",
             "tab",
             "thickness",
             "units",
@@ -222,10 +251,12 @@ fn replies_match_the_output_schema() {
         errors: 0,
         name: "a".into(),
         read_only: None,
+        read_only_on_disk: None,
         open_elsewhere: Some(OpenElsewhere { host: "h".into(), user: "u".into(), app: "1".into(), opened: 7 }),
         newer_file: None,
         warnings: None,
         link_warning: None,
+        print_faces_left_out: Vec::new(),
         param_warnings: Vec::new(),
         signature: None,
         drawing_file: None,
@@ -238,6 +269,7 @@ fn replies_match_the_output_schema() {
         errors: 0,
         name: "a".into(),
         read_only: None,
+        read_only_on_disk: None,
         open_elsewhere: None,
         newer_file: Some(NewerFileReport {
             format: 99,
@@ -248,6 +280,7 @@ fn replies_match_the_output_schema() {
         }),
         warnings: Some(vec!["Saved by a newer SolidCraft".into(), "Not read: feature 3. Saving keeps it.".into()]),
         link_warning: None,
+        print_faces_left_out: Vec::new(),
         param_warnings: Vec::new(),
         signature: None,
         drawing_file: None,
@@ -591,6 +624,16 @@ fn export_replies_match_the_output_schema() {
             "skipped": ["BrokenBody"]
         });
         assert!(conforms(schema, schema, &reply_with_skipped));
+        // #24613: a STEP export with modelled threads says how many it modelled, and the schema
+        // declares that key (it accepts undeclared keys, so conforming alone would not show it).
+        let reply_with_threads = json!({
+            "path": at("n.step"),
+            "bytes": 2048,
+            "format": "Step",
+            "modelled_threads": 2
+        });
+        assert!(conforms(schema, schema, &reply_with_threads), "{reply_with_threads} doesn't match {schema}");
+        assert!(schema.to_string().contains("\"modelled_threads\""), "the export reply declares modelled_threads: {schema}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -613,4 +656,52 @@ fn a_misspelt_or_wrong_typed_export_key_is_reported() {
     assert!(e.contains("qualty"), "{e}");
     assert!(!dir.join("c.stl").exists(), "nothing written");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The window can answer from a tab without loading the file. The counts then describe the
+/// in-memory design. A fresh load has its own fields, such as `print_faces_left_out`.
+#[test]
+fn doc_open_describes_a_reused_tab() {
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
+    let described = s.execute("engine.describe", &json!({"command": "doc.open"})).unwrap();
+    let output = &described["output"];
+    let mut reused = json!({
+        "path": "plate.sc", "name": "Plate", "features": 2, "errors": 0,
+        "already_open": true, "reloaded": false, "dirty": true
+    });
+    assert!(conforms(output, output, &reused), "{reused}");
+    reused["dirty"] = json!(false);
+    reused["read_only"] = json!(true);
+    assert!(conforms(output, output, &reused), "{reused}");
+    for key in ["already_open", "reloaded", "dirty"] {
+        let mut bad = reused.clone();
+        bad[key] = json!("true");
+        assert!(!conforms(output, output, &bad), "{bad}");
+    }
+}
+
+/// The keys the desktop window adds to a `doc.open` reply when the design opened behind the shown
+/// one (`background`, `note`) are in the command's published output schema, and the engine's own
+/// reply leaves both out.
+#[test]
+fn doc_open_describes_the_opened_behind_keys_the_engine_leaves_out() {
+    let d = dir("behind");
+    let path = d.join("part.sc").to_string_lossy().to_string();
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
+    s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap_or_else(|e| panic!("{e}"));
+    s.execute("file.save_as", &json!({"path": path})).unwrap_or_else(|e| panic!("{e}"));
+    let design = s.execute("doc.open", &json!({"path": path})).unwrap_or_else(|e| panic!("{e}"));
+    assert!(design.get("background").is_none() && design.get("note").is_none(), "{design}");
+
+    let described = s.execute("engine.describe", &json!({"command": "doc.open"})).unwrap_or_else(|e| panic!("{e}"));
+    let output = &described["output"];
+    assert_eq!(output["properties"]["background"]["type"], "boolean", "{output}");
+    assert!(output["properties"]["note"].is_object(), "{output}");
+    let mut behind = design.clone();
+    behind["background"] = json!(true);
+    behind["note"] = json!("Opened behind the shown design.");
+    for reply in [&design, &behind] {
+        assert!(conforms(output, output, reply), "{reply} doesn't match {output}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
 }

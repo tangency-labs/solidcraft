@@ -40,6 +40,8 @@ pub enum PatternDistance {
     /// The count and the extent from the first copy to the last: the spacing is the extent
     /// divided by one less than the count.
     CountExtent,
+    /// The count and occupied length, including the seed width (solid patterns only).
+    CountTotal,
     /// The spacing and the extent: as many evenly spaced copies as fit in the extent.
     SpacingExtent,
     /// The count and a list of spacings, used in turn and from the start again.
@@ -56,6 +58,7 @@ impl PatternDistance {
         match self {
             Self::CountSpacing => "count_spacing",
             Self::CountExtent => "count_extent",
+            Self::CountTotal => "count_total",
             Self::SpacingExtent => "spacing_extent",
             Self::CountList => "count_list",
         }
@@ -63,7 +66,7 @@ impl PatternDistance {
 
     /// Read [`PatternDistance::as_str`]'s word.
     pub fn from_word(word: &str) -> Option<Self> {
-        [Self::CountSpacing, Self::CountExtent, Self::SpacingExtent, Self::CountList].into_iter().find(|d| d.as_str() == word)
+        [Self::CountSpacing, Self::CountExtent, Self::CountTotal, Self::SpacingExtent, Self::CountList].into_iter().find(|d| d.as_str() == word)
     }
 
     /// Whether the count is given (else worked out from the spacing and the extent).
@@ -79,7 +82,7 @@ impl PatternDistance {
 
     /// Whether an extent is given.
     pub fn uses_extent(self) -> bool {
-        matches!(self, Self::CountExtent | Self::SpacingExtent)
+        matches!(self, Self::CountExtent | Self::CountTotal | Self::SpacingExtent)
     }
 
     /// Whether a list of spacings is given.
@@ -196,6 +199,11 @@ impl SketchPatternKind {
             Self::Rectangular { row, row2, .. } => Some([row.as_ref(), row2.as_ref()]),
             Self::Circular { .. } => None,
         }
+    }
+
+    /// Whether a rectangular pattern has a copy along its second direction, or its first.
+    pub(crate) fn steps(&self, second: bool) -> bool {
+        matches!(self, Self::Rectangular { count, count2, .. } if (if second { *count2 } else { *count }) > 1)
     }
 
     /// The rows' length expressions with the name of the input each one is: `extent`,
@@ -945,7 +953,7 @@ impl Sketch {
             .iter()
             .enumerate()
             .filter_map(|(index, pattern)| {
-                let which = [false, true].map(|second| driven.contains(&(pattern.id.as_str(), second)));
+                let which = [false, true].map(|second| driven.contains(&(pattern.id.as_str(), second)) && pattern.kind.steps(second));
                 if !which.contains(&true) {
                     return None;
                 }
@@ -1038,12 +1046,13 @@ impl Sketch {
     }
 
     /// Set each pattern's spacings from their driving dimensions, and refuse a driven one the
-    /// solve can't find.
+    /// solve can't find. A driven spacing with no copy along it, a count a parameter took to 1,
+    /// waits for one.
     pub fn refresh_pattern_spacings(&mut self) -> Result<(), SketchError> {
         for (index, second, value, driven) in self.spacing_dimensions() {
             if driven {
-                let which = [!second, second];
-                if self.driven_pattern(index, which).is_none() {
+                let steps = self.patterns.get(index).is_some_and(|p| p.kind.steps(second));
+                if steps && self.driven_pattern(index, [!second, second]).is_none() {
                     return Err(SketchError::Invalid("only a rectangular pattern set by count and spacing can have a driven spacing".into()));
                 }
                 continue;

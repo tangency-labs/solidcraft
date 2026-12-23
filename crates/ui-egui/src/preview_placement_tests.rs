@@ -329,3 +329,26 @@ fn a_fillet_reduced_in_a_component_reports_the_radius_it_used() {
     let (lo, hi) = built.applied.expect("the preview reports the radius the fillet used");
     assert!(lo > 0.0 && hi <= 9.0 + 1e-9, "applied {lo} … {hi}");
 }
+
+/// A preview compares every body of the design and reads the box around them all, and makes no
+/// mesh of a placed part for it: a moved copy of the part's every triangle, one for each
+/// placement, which a large assembly's first preview made and kept.
+#[test]
+fn a_preview_makes_no_mesh_of_the_placed_parts_it_leaves_alone() {
+    let mut s = solidcraft_engine_app::session();
+    let pin = run(&mut s, "component.create", json!({"name": "Pin", "grounded": false}))["component"].clone();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Pin"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    for i in 1..4 {
+        run(&mut s, "occurrence.copy", json!({"component": pin, "translate": [30 * i, 0, 0]}));
+    }
+    let world = s.world_state().unwrap();
+    let placed: Vec<_> = world.bodies.iter().filter(|b| b.placed_definition().is_some() && b.cached_mesh().is_none()).collect();
+    assert!(!placed.is_empty(), "the copies are drawn from the pin's own triangles");
+    let colors = crate::preview::Colors::from_tokens(&solidcraft_theme::Tokens::dark());
+    let commands = vec![("solid.box".to_string(), json!({"length": 5, "width": 5, "height": 5, "corner": [0, 100, 0]}))];
+    let built = crate::preview::compute(&s, &commands, colors).unwrap();
+    assert!(built.replaced.is_empty() && !built.scene.tris.is_empty(), "the new box alone is drawn: {:?}", built.replaced);
+    assert!(built.bounds.min.dist(Vec3::ZERO) < 1e-6 && built.bounds.max.dist(Vec3::new(100.0, 105.0, 10.0)) < 1e-6, "{:?}", built.bounds);
+    assert!(placed.iter().all(|b| b.cached_mesh().is_none()), "no moved copy is made");
+}

@@ -38,7 +38,8 @@ pub struct ConfigFaceTarget {
     pub body: String,
     pub origin_feature: u64,
     pub name: String,
-    /// Definition-frame point for diagnostics and rendering; never a resolver fallback.
+    /// Definition-frame point for diagnostics and rendering, never a resolver fallback.
+    /// Anchored planes keep their own pick in PlaneRef::Face.at.
     pub point: Vec3,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certificate: Option<super::FaceCertificate>,
@@ -114,20 +115,45 @@ pub(crate) fn validate_column_value(column: &Value) -> Result<()> {
 }
 
 pub(crate) fn validate_face_appearance_value(face: &Value) -> Result<()> {
-    if let Some(certificate) = face.get("certificate") {
-        super::validate_certificate_json(certificate)?;
-        if !certificate.is_null()
-            && (face.get("strict_name").and_then(Value::as_bool) != Some(true)
-                || face.get("body").and_then(Value::as_str).is_none_or(|body| body.is_empty() || body.chars().count() > 128)
-                || face.get("name").and_then(Value::as_str).is_none_or(|name| name.is_empty() || name.len() > MAX_REFERENCE_NAME_BYTES)
-                || face.get("point").and_then(Value::as_array).is_none_or(|point| {
-                    point.len() != 3 || point.iter().any(|value| value.as_f64().is_none_or(|value| !value.is_finite() || value.abs() > 1e9))
-                }))
-        {
-            return Err(DocError::Invalid("invalid certified face appearance".into()));
-        }
+    let Some(certificate) = face.get("certificate") else { return Ok(()) };
+    super::validate_certificate_json(certificate)?;
+    if certificate.is_null() {
+        return Ok(());
     }
-    Ok(())
+    let problem =
+        if face.get("strict_name").and_then(Value::as_bool) != Some(true) {
+            "only a configuration's face appearance may keep a face certificate".to_string()
+        } else if face.get("body").and_then(Value::as_str).is_none_or(|body| body.is_empty() || body.chars().count() > 128) {
+            "its body name is missing, empty or longer than 128 characters".to_string()
+        } else if face.get("name").and_then(Value::as_str).is_none_or(|name| name.is_empty() || name.len() > MAX_REFERENCE_NAME_BYTES) {
+            format!("its face name is missing, empty or longer than {MAX_REFERENCE_NAME_BYTES} bytes")
+        } else if face.get("point").and_then(Value::as_array).is_none_or(|point| {
+            point.len() != 3 || point.iter().any(|value| value.as_f64().is_none_or(|value| !value.is_finite() || value.abs() > 1e9))
+        }) {
+            "its point is not three numbers within 1e9 mm of the origin".to_string()
+        } else {
+            return Ok(());
+        };
+    Err(DocError::Invalid(format!("invalid certified face appearance ({}): {problem}", describe_face_appearance(face))))
+}
+
+/// A stored face appearance as a person can find it again: its body, face name, point and appearance name.
+/// Each value is cut short, so a damaged record cannot make the message huge.
+fn describe_face_appearance(face: &Value) -> String {
+    fn short(text: &str, limit: usize) -> String {
+        let mut cut: String = text.chars().take(limit).collect();
+        if text.chars().nth(limit).is_some() {
+            cut.push_str("...");
+        }
+        cut
+    }
+    let quoted = |value: Option<&Value>| value.and_then(Value::as_str).map(|text| format!("{:?}", short(text, 64)));
+    let body = quoted(face.get("body")).map_or_else(|| "no body".to_string(), |body| format!("body {body}"));
+    let name = quoted(face.get("name")).map_or_else(|| "no face name".to_string(), |name| format!("face {name}"));
+    let point = face.get("point").map_or_else(|| "no point".to_string(), |point| format!("point {}", short(&point.to_string(), 80)));
+    let look = quoted(face.get("look").and_then(|look| look.get("name")))
+        .map_or_else(|| "no appearance name".to_string(), |look| format!("appearance {look}"));
+    format!("{body}, {name}, {point}, {look}")
 }
 
 impl Document {
@@ -211,6 +237,25 @@ impl Document {
         }
         Ok(())
     }
+    /// The cap a straight extrude certified, as a history-name target, once an edit has drafted
+    /// that extrude (a thin wall's cap and any other producer are not read this way): the cap
+    /// closing the same end, by the end's name without its loop. `None` for any other target and
+    /// while the extrude is straight, which the certificate answers itself.
+    fn drafted_cap_target(&self, target: &ConfigFaceTarget) -> Option<ConfigFaceTarget> {
+        let Some(super::FaceCertificate::ExtrudeCap { sketch, .. }) = &target.certificate else { return None };
+        let feature = self.feature(target.origin_feature)?;
+        let FeatureKind::Extrude {
+            sketch: producer_sketch, extent, operation: crate::Operation::NewBody | crate::Operation::Join, thin: None, ..
+        } = &feature.kind
+        else {
+            return None;
+        };
+        if sketch != producer_sketch || untapered(extent) {
+            return None;
+        }
+        let name = crate::history_names::cap_end_name(&target.name).into_owned();
+        Some(ConfigFaceTarget { name, certificate: Some(super::FaceCertificate::Lineage), ..target.clone() })
+    }
     /// A face target for messages: its role on its feature where the certificate tells it, else
     /// its name, and its body (`the top cap of E1 on `Body1``).
     pub(crate) fn describe_face_target(&self, target: &ConfigFaceTarget) -> String {
@@ -232,6 +277,16 @@ impl Document {
 
     /// Verify the current named pieces describe one surface, not ambiguous generated roles.
     pub fn configuration_face_indices(&self, body: &crate::ModelBody, target: &ConfigFaceTarget) -> Result<Vec<usize>> {
+        // A cap certified while its extrude was straight: an edit that drafts the extrude later
+        // leaves no certified cap (only straight extrudes are certified), but the cap keeps the
+        // name of the end it closes. The one face that name finds is the cap.
+        if let Some(by_end) = self.drafted_cap_target(target) {
+            let found = self.configuration_face_indices(body, &by_end)?;
+            return match found.as_slice() {
+                [_] => Ok(found),
+                _ => Err(DocError::Invalid(format!("{} no longer exists", self.describe_face_target(target)))),
+            };
+        }
         self.certify_config_face(target)?;
         if body.body.is_mesh() || body.definition_name() != target.body {
             return Err(DocError::Invalid("configured face definition does not match".into()));
@@ -470,8 +525,27 @@ impl Document {
         Ok(result)
     }
     /// Maintain columns and row cell alignment when component definitions are deleted.
+    pub fn remove_configuration_bodies(&mut self, gone: &std::collections::BTreeSet<String>) {
+        let keep: Vec<bool> =
+            self.configs.columns.iter().map(|c| !matches!(c, Column::Material(body) | Column::Appearance(body) if gone.contains(body))).collect();
+        self.retain_configuration_columns(&keep);
+    }
+
     pub fn remove_configuration_components(&mut self, ids: &[u64]) {
         let keep: Vec<bool> = self.configs.columns.iter().map(|c| !matches!(c,Column::ComponentAppearance(id) if ids.contains(id))).collect();
+        self.retain_configuration_columns(&keep);
+        self.appearances.components.retain(|id, _| !ids.contains(id));
+    }
+
+    /// Removing a placement also removes its suppression column, that column's cells and the
+    /// suppression the active row applied to it.
+    pub fn remove_configuration_occurrences(&mut self, ids: &std::collections::BTreeSet<u64>) {
+        self.configs.suppressed_occurrences.retain(|id| !ids.contains(id));
+        let keep: Vec<bool> = self.configs.columns.iter().map(|c| !matches!(c, Column::SuppressOccurrence(id) if ids.contains(id))).collect();
+        self.retain_configuration_columns(&keep);
+    }
+
+    fn retain_configuration_columns(&mut self, keep: &[bool]) {
         // Rows another snapshot shares are copied only when a column actually goes.
         if keep.contains(&false) {
             let mut mask = keep.iter();
@@ -482,6 +556,5 @@ impl Document {
                 row.cells.retain(|_| mask.next().copied().unwrap_or(false));
             }
         }
-        self.appearances.components.retain(|id, _| !ids.contains(id));
     }
 }

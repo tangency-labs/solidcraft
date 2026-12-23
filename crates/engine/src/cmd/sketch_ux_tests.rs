@@ -234,6 +234,21 @@ fn fixing_curves_holds_their_points_and_radius() {
 }
 
 #[test]
+fn fixing_counts_only_the_curves_it_changed() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"center": [10, 10], "radius": 5}));
+    run(&mut s, "sketch.line", json!({"points": [[30, 0], [50, 0]]}));
+    let fix = |s: &mut Session, entities: Value, fixed: bool| run(s, "sketch.constraint.fix", json!({"entities": entities, "fixed": fixed}));
+    assert_eq!(fix(&mut s, json!(["l1"]), true)["result"]["changed"], 1);
+    // `l1` already is fixed: only the circle changes.
+    assert_eq!(fix(&mut s, json!(["l1", "c1"]), true)["result"]["changed"], 1);
+    assert_eq!(fix(&mut s, json!(["l1", "c1"]), true)["result"]["changed"], 0, "nothing to change");
+    // A curve listed twice is released once, and counted once.
+    assert_eq!(fix(&mut s, json!(["c1", "c1"]), false)["result"]["changed"], 1);
+    assert!(sketch(&s).curves.iter().all(|c| c.fixed == (c.id == "l1")));
+}
+
+#[test]
 fn projected_geometry_counts_as_fixed() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
@@ -1602,6 +1617,31 @@ fn three_d_curves_need_the_option_and_move_joined() {
     assert!(sketch(&s).wire_index(&curve_ids(&sp)[0]).is_none());
 }
 
+/// Refs #5878: a pipe must use the sketch frame for both position and direction.
+#[test]
+fn pipe_follows_a_line_on_a_translated_rotated_sketch_plane() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [12, 23, 34], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 20], [40, 60]], "ids": ["l4"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.pipe", json!({"path_sketch": "Path", "path": ["l4"], "diameter": 10, "wall": 2}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(measured["body_count"], 1);
+    let body = &measured["bodies"][0];
+    assert_eq!(body["closed"], true);
+    // World endpoints (12,33,54), (12,63,94): length 50, radii 5 and 3.
+    let expected = 800.0 * std::f64::consts::PI;
+    assert!((body["volume_mm3"].as_f64().unwrap() - expected).abs() < 1e-5);
+    // Axis midpoint, and radius-5 cross sections perpendicular to (0,3,4).
+    for (field, expected) in [("center_of_mass", [12.0, 48.0, 74.0]), ("min", [7.0, 29.0, 51.0]), ("max", [17.0, 67.0, 97.0])] {
+        let values = if field == "center_of_mass" { &body[field] } else { &body["bbox"][field] };
+        for (i, coordinate) in expected.into_iter().enumerate() {
+            assert!((values[i].as_f64().unwrap() - coordinate).abs() < 1e-5, "{body}");
+        }
+    }
+}
+
 #[test]
 fn pipe_and_sweep_follow_3d_sketch_curves() {
     let mut s = Session::default();
@@ -2238,6 +2278,29 @@ fn the_first_dimension_scales_a_profile_symmetric_about_the_sketch_axis() {
     }
 }
 
+/// #29994: a value placed in its stored form (`text_offset`, as the Dimension tool's automatic
+/// placement sends it) keeps that form when the first dimension scales the sketch, so it lands
+/// where the scaled preview showed it. The same spot sent only as a sketch point is converted
+/// against the sketch as the command leaves it, scaled ×2, and lands elsewhere: that point was
+/// the spot against the sketch before scaling.
+#[test]
+fn a_first_dimension_that_scales_the_sketch_keeps_its_text_offset() {
+    let stored = |offset: Option<[f64; 2]>| {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10, 20], "p1": [10, 30]}));
+        run(&mut s, "sketch.constraint.symmetry", json!({"a": "l1.start", "b": "l1.end", "line": "y"}));
+        let mut p = json!({"entities": ["l1"], "value": "40 mm", "scale_sketch": true, "text_at": [0, 13]});
+        if let Some(o) = offset {
+            p["text_offset"] = json!(o);
+        }
+        let out = run(&mut s, "sketch.dimension", p);
+        assert_eq!(out["scaled"], 2.0, "{out}");
+        sketch(&s).constraints.last().and_then(|c| c.text).unwrap()
+    };
+    assert_eq!(stored(Some([0.0, -7.0])), v(0.0, -7.0), "kept as given");
+    assert!(stored(None).dist(v(0.0, -7.0)) > 1.0, "a sketch point alone is converted against the scaled sketch");
+}
+
 #[test]
 fn the_first_dimension_leaves_another_profile_on_the_same_sketch_axis_alone() {
     let mut s = new_sketch();
@@ -2782,6 +2845,32 @@ fn cancel_removes_a_new_sketch_with_its_dimensions_and_undo_brings_it_back() {
     assert_eq!(s.doc.to_json(), before);
 }
 
+/// #30199: after a cancelled sketch the design's id counter is behind the ids the session
+/// gave out, and the next Create Sketch raises it. Cancel still takes that sketch back.
+#[test]
+fn cancel_works_again_on_a_sketch_created_after_a_cancelled_one() {
+    // The id counter moves on past cancelled ids (#28014): the rest of the design comes back.
+    let without_counter = |s: &Session| {
+        let mut doc = (*s.doc).clone();
+        doc.next_id = 0;
+        doc.to_json()
+    };
+    for drawn in [false, true] {
+        let mut s = Session::default();
+        for round in 0..3 {
+            let before = without_counter(&s);
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+            if drawn {
+                run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 5]]}));
+            }
+            let r = run(&mut s, "sketch.cancel", json!({}));
+            assert_eq!(r["removed"], true, "round {round}");
+            assert_eq!(s.active_sketch, None);
+            assert_eq!(without_counter(&s), before, "round {round}");
+        }
+    }
+}
+
 #[test]
 fn cancel_puts_an_edited_sketch_back_as_it_was_opened() {
     let mut s = Session::default();
@@ -2936,8 +3025,41 @@ fn cancel_refuses_once_undo_has_gone_back_past_where_the_sketch_was_opened() {
     assert!(s.active_sketch.is_some());
     let before = s.doc.to_json();
     let e = s.execute("sketch.cancel", &json!({})).unwrap_err().to_string();
-    assert!(e.contains("Undo"), "{e}");
+    // What it names leaves the sketch from here; Undo, which led here, doesn't (#35188).
+    assert!(e.contains("Finish Sketch") && !e.contains("use Undo"), "{e}");
     assert_eq!(s.doc.to_json(), before, "nothing changed");
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(s.active_sketch, None);
+    assert!(s.doc.sketch(s.doc.features[0].id).unwrap().curves.is_empty(), "the sketch stays as Undo left it");
+}
+
+/// A sketch opened in the window that Undo has emptied goes when it is finished, so the refused
+/// Cancel Sketch says that instead of promising to leave it as it is (#35188). With something
+/// left in it, the sketch stays and the message says so.
+#[test]
+fn a_refused_cancel_says_when_finish_sketch_removes_the_emptied_sketch() {
+    for (drawn_first, goes) in [(1, true), (2, false)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        for y in 0..drawn_first {
+            run(&mut s, "sketch.line", json!({"points": [[0, y], [10, y]], "infer": false}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+        s.mark_sketch_entered_by_person();
+        run(&mut s, "sketch.line", json!({"points": [[0, 5], [10, 5]], "infer": false}));
+        // The line of this edit, then the last one drawn before it.
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        let id = s.active_sketch.expect("the sketch is still open");
+        assert_eq!(s.doc.sketch(id).unwrap().curves.is_empty(), goes);
+        let e = s.execute("sketch.cancel", &json!({})).unwrap_err().to_string();
+        assert_eq!(e.contains("Finish Sketch to leave it, which removes the sketch because it is empty now"), goes, "{e}");
+        assert_eq!(e.contains("Finish Sketch to leave it as it is now"), !goes, "{e}");
+        run(&mut s, "sketch.finish", json!({}));
+        assert_eq!(s.active_sketch, None);
+        assert_eq!(s.doc.feature(id).is_none(), goes, "Finish Sketch does what the message says");
+    }
 }
 
 /// A line tangent to a free circle, one end dragged off the line: the other end stays where it
@@ -3282,4 +3404,62 @@ fn a_long_line_makes_the_same_sketch_through_a_batch_as_one_by_one() {
         assert_eq!(batched, draw(true, ids), "{ids:?}");
         assert_eq!(batched.0.is_ok(), ids[1] == "p9", "{:?}", batched.0);
     }
+}
+
+/// A polygon's sides or angle, an arc's sweep, a conic's rho or a sketch plane's offset given as no number (a number past
+/// 1e9, `true`, a list) is refused naming it, never read as left out. Before, `sides: 1e10` drew a
+/// hexagon, `angle: true` turned it to the default 90° and `rho: true` drew the default 0.5 conic.
+/// Left out, each still takes its default, and nothing is drawn on a refusal.
+#[test]
+fn a_sketch_number_given_as_no_number_is_refused_naming_it() {
+    let mut s = new_sketch();
+    let cases: [(&str, Value, &[&str]); 4] = [
+        ("sketch.polygon.inscribed", json!({"center": [0, 0], "radius": 8}), &["sides", "angle"]),
+        ("sketch.polygon.circumscribed", json!({"center": [0, 0], "radius": 8}), &["angle"]),
+        ("sketch.arc.center_point", json!({"center": [0, 0], "start": [8, 0], "end": [0, 8]}), &["sweep"]),
+        ("sketch.conic", json!({"start": [0, 0], "end": [20, 0], "apex": [10, 10], "connect": false}), &["rho"]),
+    ];
+    let before = sketch(&s).curves.len();
+    let mut wrong = Vec::new();
+    for (command, p, keys) in &cases {
+        for key in *keys {
+            for (given, want) in [
+                (json!(1e10), format!("`{key}` must be a number between -1e9 and 1e9")),
+                (json!(true), format!("`{key}` must be a number")),
+                (json!([]), format!("`{key}` must be a number")),
+            ] {
+                let mut q = p.clone();
+                q[*key] = given.clone();
+                let want = if *key == "sides" { "sides must be an integer from 3 to 200".to_string() } else { want };
+                match s.execute(command, &q) {
+                    Ok(_) => wrong.push(format!("{command} {key}={given}: drawn")),
+                    Err(e) if !e.to_string().contains(&want) => wrong.push(format!("{command} {key}={given}: {e}")),
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{}",
+        wrong.join(
+            "
+"
+        )
+    );
+    assert_eq!(sketch(&s).curves.len(), before);
+    // Left out, or null: a hexagon at the default angle, and the default conic.
+    let hexagon = curve_ids(&run(&mut s, "sketch.polygon.inscribed", json!({"center": [0, 0], "radius": 8, "sides": null, "angle": null})));
+    assert_eq!(hexagon.len(), 6, "{hexagon:?}");
+    run(&mut s, "sketch.conic", json!({"start": [0, 30], "end": [20, 30], "apex": [10, 40], "connect": false}));
+    // A sketch plane's offset as well: never the plane with no offset.
+    for (given, want) in
+        [(json!(1e10), "`offset` must be a number between -1e9 and 1e9"), (json!(true), "`offset` must be a number or an expression")]
+    {
+        let mut s = Session::default();
+        let e = s.execute("sketch.create", &json!({"plane": "XY", "offset": given})).map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains(want), "{given}: {e}");
+        assert!(s.doc.features.is_empty(), "{given}");
+    }
+    run(&mut Session::default(), "sketch.create", json!({"plane": "XY", "offset": ""}));
 }
