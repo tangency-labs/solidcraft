@@ -81,7 +81,7 @@ fn offset_curve(s: &mut Session, p: &Value) -> Result<Value> {
             src,
             |old| matches!(old, LinkSource::FaceOffset { .. }),
             |st, old, src| {
-                solidcraft_doc::project::keep_offset_side(st, old, src);
+                solidcraft_doc::project::keep_offset_side(old, src);
                 report(st, src)
             },
         )?,

@@ -17,7 +17,9 @@ use std::collections::BTreeMap;
 
 use cad_values::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::Mesh;
-use solidcraft_sketch::{CurveKind, FaceOffsetSide, Link, LinkGeom, LinkKind, LinkPlacement, LinkSource, Sketch, SurfaceDirection, WireCurve};
+use solidcraft_sketch::{
+    CurveKind, FaceOffsetSide, Link, LinkGeom, LinkKind, LinkPlacement, LinkSource, PickedSide, Sketch, SurfaceDirection, WireCurve,
+};
 
 use crate::eval::ModelState;
 use crate::expr::Value;
@@ -1840,8 +1842,10 @@ pub fn face_offset(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f64
                 return Err(DocError::Invalid(format!("sketch curve {curve} has no exact form to offset")));
             }
             let curves: Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])> = pieces.into_iter().map(|w| (w.curve, w.interval)).collect();
-            // The side kept from when the point was picked; without one, the side it is on now.
-            let toward = match side {
+            // The side kept from when the point was picked (the link's point, or a new one that
+            // lands on it); without one, or with another point, the side the point is on now.
+            let same = |p: Vec3| cad_geom::loop_flatten::within(p, *at, size * 1e-6) || cad_geom::loop_flatten::within(p, q, size * 1e-6);
+            let toward = match side.filter(|kept| same(kept.at)).map(|kept| kept.side) {
                 Some(FaceOffsetSide::Left) => OffsetToward::Side(CurveSide::Left),
                 Some(FaceOffsetSide::Right) => OffsetToward::Side(CurveSide::Right),
                 None => OffsetToward::Point(q),
@@ -1851,9 +1855,12 @@ pub fn face_offset(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f64
         }
         _ => return Err(DocError::Invalid("an offset curve is taken from an edge of the face or a curve of another sketch lying on it".into())),
     };
-    let side = offset.side.map(|side| match side {
-        CurveSide::Left => FaceOffsetSide::Left,
-        CurveSide::Right => FaceOffsetSide::Right,
+    let side = offset.side.map(|side| PickedSide {
+        side: match side {
+            CurveSide::Left => FaceOffsetSide::Left,
+            CurveSide::Right => FaceOffsetSide::Right,
+        },
+        at: q,
     });
     let found = LinkSource::FaceOffset {
         body: target.name.clone(),
@@ -1867,21 +1874,17 @@ pub fn face_offset(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f64
     Ok((found, size, offset))
 }
 
-/// Give `src`, the new values of the offset curve `old`, the side `old` keeps, when both have the
-/// same face point and are taken from the same curve: a change of the distance alone must not
-/// pick the side again from a point the curve has since moved past (#37146). A face point picked
-/// elsewhere, or another curve, picks its own side.
-pub fn keep_offset_side(st: &ModelState, old: &LinkSource, src: &mut LinkSource) {
-    let LinkSource::FaceOffset { body: old_body, at: old_at, from: old_from, side: Some(kept), .. } = old else { return };
-    let mut keeping = src.clone();
-    match &mut keeping {
-        LinkSource::FaceOffset { from, side, .. } if from == old_from => *side = Some(*kept),
-        _ => return,
-    }
-    // The link holds its point moved onto the face, so the new one is compared once it is too.
-    let Ok((LinkSource::FaceOffset { body, at, .. }, size, _)) = face_offset(st, &keeping) else { return };
-    if body == *old_body && at.dist(*old_at) <= size * 1e-6 {
-        *src = keeping;
+/// Give `src`, the new values of the offset curve `old`, the side `old` keeps, when both are taken
+/// from the same curve: a change of the distance alone must not pick the side again from a point
+/// the curve has since moved past (#37146). [`face_offset`] uses it only if `src` has the face
+/// point it was picked by; a point picked elsewhere, or another curve, picks its own side.
+pub fn keep_offset_side(old: &LinkSource, src: &mut LinkSource) {
+    let LinkSource::FaceOffset { body: old_body, from: old_from, side: kept, .. } = old else { return };
+    if let LinkSource::FaceOffset { body, from, side, .. } = src
+        && from == old_from
+        && (body.is_empty() || body == old_body)
+    {
+        *side = *kept;
     }
 }
 

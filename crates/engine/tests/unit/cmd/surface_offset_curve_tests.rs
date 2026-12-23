@@ -239,13 +239,37 @@ fn offset_curve_stays_on_its_side_when_the_curve_moves_past_the_face_point() {
     let r = run(&mut s, "surface.offset_curve", edit.clone());
     is_at(&s, &r, 30.0);
     edit["flip"] = json!(true);
-    let r = run(&mut s, "surface.offset_curve", edit);
+    let r = run(&mut s, "surface.offset_curve", edit.clone());
     is_at(&s, &r, 20.0);
+    edit["flip"] = json!(false);
+    // A distance that does not fit on the kept side is refused, not put on the other side (x = 29),
+    // and one that fits stays: the line at 35, the face point still at 22, the plate's edge at 40.
+    edit["distance"] = json!(2);
+    run(&mut s, "surface.offset_curve", edit.clone());
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.change", json!({"name": "xc", "expression": "35 mm"}));
+    run(&mut s, "sketch.edit", json!({"sketch": "Offsets"}));
+    is_at(&s, &right, 37.0);
+    edit["distance"] = json!(6);
+    let before = the_link(&s, &link);
+    s.execute("surface.offset_curve", &edit).unwrap_err();
+    assert_eq!(the_link(&s, &link), before);
+    edit["distance"] = json!(3);
+    let r = run(&mut s, "surface.offset_curve", edit);
+    is_at(&s, &r, 38.0);
+    // An older version picks another face point and leaves the side it does not know: the new
+    // point decides (x = 35 - 3), not the side of the old one.
+    let mut picked = serde_json::to_value(the_link(&s, &link)).unwrap();
+    picked["at"] = serde_json::to_value(Vec3::new(10.0, 15.0, 0.0)).unwrap();
+    let picked: solidcraft_sketch::LinkSource = serde_json::from_value(picked).unwrap();
+    let (_, _, offset) = solidcraft_doc::project::face_offset(&s.model.state(), &picked).unwrap();
+    let (curve, [t, _]) = &offset.curves[0];
+    assert!((solidcraft_kernel::record_curve(curve).unwrap().point(*t).unwrap().x - 32.0).abs() < 1e-6);
     // A face point picked elsewhere picks its own side.
     let mut moved = call(10.0, 5.0);
     moved["link"] = json!(link);
     let r = run(&mut s, "surface.offset_curve", moved);
-    is_at(&s, &r, 20.0);
+    is_at(&s, &r, 30.0);
 }
 
 /// `link`: an offset curve changed in place keeps its link and 3D curve ids, in one undo step.
