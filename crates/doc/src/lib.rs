@@ -201,6 +201,7 @@ pub mod thread_forms;
 pub mod tolerance;
 pub mod tspline_surface;
 pub mod weld_beads;
+pub mod weld_copy;
 pub mod weld_follow;
 // The weld builders live in solidcraft-feature-weld; doc keeps the paths they always had.
 pub use solidcraft_feature_weld::{
@@ -313,6 +314,7 @@ pub use eval::map_wire;
 pub use eval::mesh_content_digest;
 pub use eval::object_height;
 pub use eval::on_a_face_exactly;
+pub use eval::pattern_edge_solves;
 pub use eval::pattern_instance_markers;
 pub use eval::pattern_matrices;
 pub use eval::pattern_row;
