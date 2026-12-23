@@ -1148,6 +1148,31 @@ fn a_round_ending_on_an_earlier_round_meshes_every_face_at_ultra() {
     });
 }
 
+/// A 20 mm cube with all twelve edges filleted at 10.001 mm, reduced to fit. SolidCraft 0.69.0
+/// saved it as `reduced-cube-half-side-0.69.0.sc` with the radius 9.99, the size its refusal
+/// named: the cube rounded so has the volume a^3 + 6 a^2 r + 3 pi a r^2 + 4/3 pi r^3, a = 20 - 2 r
+/// (its core, six slabs, twelve quarter rounds and eight corners of a ball). The search for the
+/// largest radius that fits now goes on to 10, half the side, where a = 0 and only the ball is left:
+/// it was refused, and builds (the blend family's pending result version,
+/// `blend-ball-filled-part.txt`). The saved rounds keep their size until they are given another.
+#[test]
+fn a_cube_reduced_to_fit_saved_by_0_69_0_keeps_its_size() {
+    let rounded = |r: f64| {
+        let a = 20.0 - 2.0 * r;
+        a * a * a + 6.0 * a * a * r + 3.0 * PI * a * r * r + 4.0 / 3.0 * PI * r * r * r
+    };
+    let mut fresh = Session::default();
+    run(&mut fresh, "solid.box", json!({"length": 20, "width": 20, "height": 20, "center": [0, 0, 0], "body_name": "Cube"}));
+    let mut edges = Vec::new();
+    for (a, b) in [(10, 10), (10, -10), (-10, 10), (-10, -10)] {
+        edges.extend([json!([0, a, b]), json!([a, 0, b]), json!([a, b, 0])]);
+    }
+    run(&mut fresh, "solid.fillet", json!({"edges": edges, "radius": 10.001, "fit": "reduce"}));
+    assert!((volume(&mut fresh) - rounded(10.0)).abs() < 1e-6, "built here: {}", volume(&mut fresh));
+
+    stays_as_saved_until_its_size_changes("reduced-cube-half-side-0.69.0.sc", "Round", 9.99, rounded(9.99), rounded(10.0));
+}
+
 /// The design of `rounded-rim-over-a-hole-0.67.1.sc` (#33635): a disc of radius 20, 10 thick,
 /// a hole of radius 0.5 at (18.5, 0) cut 2 down from the top, and the top rim rounded 3. The
 /// hole stands inside the round's band (the round's face reaches 17 from the axis), and its

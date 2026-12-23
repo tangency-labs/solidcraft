@@ -215,9 +215,8 @@ fn missing_point(st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<String> {
     }
 }
 
-/// The kind of a picked sketch curve that Measure doesn't read (the picks it does read are line,
-/// circle and arc), so the refusal can name it.
-fn unmeasured_curve(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<&'static str> {
+/// The kind of a picked free-form sketch curve, so a refusal can name it.
+fn freeform_curve(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<&'static str> {
     use solidcraft_sketch::CurveKind;
     let (ss, id) = match sel {
         Sel::SketchCurve { id, sketch } => (sketch_of(s, st, *sketch, |sk| sk.curve_index(id).is_some())?, id),
@@ -232,7 +231,9 @@ fn unmeasured_curve(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> 
     }
 }
 
-fn sketch_curve(ss: &solidcraft_doc::SolvedSketch, id: &str) -> Option<Item> {
+/// A sketch curve. A spline or a conic is described only when `measure`: its length is all that is
+/// known of it, and a hover ([`shape_of`]) has no use for that.
+fn sketch_curve(ss: &solidcraft_doc::SolvedSketch, id: &str, measure: bool) -> Option<Item> {
     use solidcraft_sketch::CurveKind;
     let sk = &ss.sketch;
     let Some(index) = sk.curve_index(id) else { return sketch_wire(sk, id) };
@@ -274,6 +275,13 @@ fn sketch_curve(ss: &solidcraft_doc::SolvedSketch, id: &str) -> Option<Item> {
                 Exact::Ellipse(Curve::Ellipse { frame: Frame { origin: center.into(), x_axis, y_axis }, radii: [major, r] })
             });
             return Some(Item { geo: Geo::Points(pts), dir: None, json, shape: Shape::Other, slot: None, exact });
+        }
+        // The length of the curve itself, not of the polyline drawn for it (#30971).
+        CurveKind::Spline { .. } | CurveKind::Conic { .. } if measure => {
+            let length = super::sketch::exact_curve_length(sk, index)?;
+            let pts: Vec<Vec3> = sk.polyline(index).into_iter().map(|p| ss.plane.to_world(p)).collect();
+            let json = json!({"type": "sketch_curve", "id": id, "length_mm": length});
+            return Some(Item { geo: Geo::Points(pts), dir: None, json, shape: Shape::Other, slot: None, exact: None });
         }
         _ => return None,
     };
@@ -609,9 +617,9 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
             })
         }
         Sel::SketchCurve { id, sketch } => {
-            sketch_curve(sketch_of(s, st, *sketch, |sk| sk.curve_index(id).is_some() || sk.wire_index(id).is_some())?, id)
+            sketch_curve(sketch_of(s, st, *sketch, |sk| sk.curve_index(id).is_some() || sk.wire_index(id).is_some())?, id, measure)
         }
-        Sel::ExternalSketchCurve { sketch, id } => sketch_curve(sketch_of(s, st, Some(*sketch), |_| true)?, id),
+        Sel::ExternalSketchCurve { sketch, id } => sketch_curve(sketch_of(s, st, Some(*sketch), |_| true)?, id, measure),
         Sel::SketchPoint { id } | Sel::ExternalSketchPoint { id, .. } => {
             let given = match sel {
                 Sel::ExternalSketchPoint { sketch, .. } => Some(*sketch),
@@ -1139,9 +1147,18 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
     let world = s.world_state()?;
     let mut described = Vec::new();
     for x in &sels {
-        described.push(describe(s, &world, x).ok_or_else(|| match (missing_point(&world, x), unmeasured_curve(s, &world, x)) {
+        // Nothing finds the exact distance from a spline or a conic to another item yet.
+        if sels.len() > 1
+            && let Some(kind @ ("spline" | "conic")) = freeform_curve(s, &world, x)
+        {
+            return Err(bad(
+                cmd,
+                format!("a sketch {kind} can only be measured on its own: Measure gives its length, but not yet its distance to another item"),
+            ));
+        }
+        described.push(describe(s, &world, x).ok_or_else(|| match (missing_point(&world, x), freeform_curve(s, &world, x)) {
             (Some(why), _) => bad(cmd, why),
-            (None, Some(kind)) => bad(cmd, format!("a sketch {kind} can't be measured yet: Measure reads sketch lines, circles and arcs (#30971)")),
+            (None, Some(kind)) => bad(cmd, format!("this sketch {kind} can't be measured: its exact length can't be found")),
             (None, None) => bad(cmd, "an item can't be measured (pick vertices, edges, faces, bodies, sketch curves or profiles)"),
         })?);
     }

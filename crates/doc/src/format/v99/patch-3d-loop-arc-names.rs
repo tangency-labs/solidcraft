@@ -24,10 +24,14 @@
 //!
 //! Designs with no such patch, or no such pick, are left as they are. The last release warns about
 //! the newer format number and opens the design; it cannot find the picks by their new names.
+//!
+//! The new numbers need the design built, so the step reads its text as the document it is, and then
+//! rewrites the parts that hold such a name, one at a time: no design is held as JSON values.
 use crate::{Document, FeatureKind, ModelBody, ModelState};
 use cad_values::Vec3;
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 use solidcraft_geom::prelude::*;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 /// The farthest an old edge's ends lie from the edge that replaced it (mm): the reach the ends of a
@@ -88,26 +92,169 @@ fn visit_feature(feature: &mut Value, f: &mut dyn FnMut(&mut String)) {
     parts.for_each(|(_, v)| visit(v, f));
 }
 
-/// Every such string the design keeps outside its timeline: joints, face colours and the like.
-fn visit_rest(design: &mut Value, f: &mut dyn FnMut(&mut String)) {
-    let text = |k: &str| matches!(k, "features" | "name" | "metadata" | "notes" | "param_comments");
-    let parts = design.as_object_mut().into_iter().flatten().filter(|(k, _)| !text(k));
-    parts.for_each(|(_, v)| visit(v, f));
+/// The parts of a design outside its timeline that name no edge or face: text, and drawings, which
+/// are read by their own rules.
+const NO_NAMES: [&str; 7] = ["features", "drawings", "name", "metadata", "notes", "param_comments", "format"];
+
+/// Whether `text` may hold a name with `stem` in it: with an escape, it may be spelled another way.
+fn mentions(text: &str, stem: &str) -> bool {
+    text.contains(stem) || text.contains("\\u")
+}
+
+/// More fields than any design has beside its features: a file made to hold millions of them is not listed.
+const MOST_FIELDS: usize = 10_000;
+
+/// A design's text in parts: each is read as a `Value` only while it is looked at or rewritten.
+struct Saved<'a> {
+    /// Its fields but `features`, as they come in the text.
+    fields: Vec<(String, Cow<'a, str>)>,
+    features: Vec<Cow<'a, str>>,
+    /// Whether something was rewritten.
+    changed: bool,
+}
+
+impl<'a> Saved<'a> {
+    /// `None` for text that is no design with a timeline: its reader says so.
+    fn read(text: &'a str) -> Option<Self> {
+        struct Fields;
+        impl<'de> serde::de::Visitor<'de> for Fields {
+            type Value = Vec<(String, &'de RawValue)>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a design")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(field) = map.next_entry()? {
+                    if out.len() == MOST_FIELDS {
+                        return Err(serde::de::Error::custom("too many fields"));
+                    }
+                    out.push(field);
+                }
+                Ok(out)
+            }
+        }
+        let mut de = serde_json::Deserializer::from_str(text);
+        let mut fields = serde::Deserializer::deserialize_map(&mut de, Fields).ok()?;
+        let at = fields.iter().position(|(key, _)| key == "features")?;
+        let (_, timeline) = fields.remove(at);
+        let features: Vec<&RawValue> = serde_json::from_str(timeline.get()).ok()?;
+        Some(Saved {
+            fields: fields.into_iter().map(|(key, value)| (key, value.get().into())).collect(),
+            features: features.into_iter().map(|f| f.get().into()).collect(),
+            changed: false,
+        })
+    }
+
+    /// The part of the text `part` is, as a `Value`.
+    fn value(part: &str) -> crate::Result<Value> {
+        crate::format::value_to_upgrade(part, crate::format::feature_budget(part.len()))
+    }
+
+    /// Run `f` on feature `index`, and write it back when `f` changed it.
+    fn edit(&mut self, index: usize, f: impl FnOnce(&mut Value)) -> crate::Result<()> {
+        if let Some(part) = self.features.get_mut(index) {
+            self.changed |= edit(part, f)?;
+        }
+        Ok(())
+    }
+
+    /// Run `f` on every string outside the timeline that can name an edge or a face, in the parts that
+    /// mention `stem`. Whether it changed one.
+    fn visit_rest(&mut self, stem: &str, f: &mut dyn FnMut(&mut String)) -> crate::Result<bool> {
+        let mut changed = false;
+        for (key, part) in &mut self.fields {
+            if !NO_NAMES.contains(&key.as_str()) && mentions(part, stem) {
+                changed |= edit(part, |v| visit(v, f))?;
+            }
+        }
+        self.changed |= changed;
+        Ok(changed)
+    }
+
+    /// The design's text again, `renumbered` when faces something outside the timeline is on have other names.
+    fn text(&self, renumbered: bool) -> crate::Result<String> {
+        let mut out = String::from("{");
+        if renumbered {
+            out.push_str(crate::format::FACES_RENUMBERED);
+        }
+        for (key, value) in &self.fields {
+            let key = serde_json::to_string(key).map_err(|e| crate::DocError::Invalid(format!("design file: {e}")))?;
+            out.extend([key.as_str(), ":", value, ","]);
+        }
+        out.push_str("\"features\":[");
+        for (i, feature) in self.features.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(feature);
+        }
+        out.push_str("]}");
+        Ok(out)
+    }
+}
+
+/// Run `f` on a part of a design's text, and write it back when `f` changed it: whether it did.
+fn edit(part: &mut Cow<'_, str>, f: impl FnOnce(&mut Value)) -> crate::Result<bool> {
+    let written = |v: &Value| serde_json::to_string(v).map_err(|e| crate::DocError::Invalid(format!("design file: {e}")));
+    let mut value = Saved::value(part)?;
+    let before = written(&value)?;
+    f(&mut value);
+    let after = written(&value)?;
+    let changed = before != after;
+    if changed {
+        *part = after.into();
+    }
+    Ok(changed)
+}
+
+/// What the step needs to know of every feature, read without the rest of it.
+#[derive(Default)]
+struct Facts {
+    id: Option<u64>,
+    /// It patches loops of a 3D sketch.
+    loops: bool,
+    /// The bodies it works on.
+    bodies: Vec<String>,
+}
+
+impl Facts {
+    fn of(feature: &str) -> Facts {
+        #[derive(serde::Deserialize)]
+        struct Fields<'a> {
+            #[serde(borrow)]
+            id: Option<&'a RawValue>,
+            #[serde(borrow)]
+            profiles_3d: Option<&'a RawValue>,
+            #[serde(borrow)]
+            bodies: Option<&'a RawValue>,
+            #[serde(borrow)]
+            body: Option<&'a RawValue>,
+        }
+        let Ok(f) = serde_json::from_str::<Fields>(feature) else { return Facts::default() };
+        let value = |v: Option<&RawValue>| Saved::value(v?.get()).ok();
+        Facts {
+            id: value(f.id).and_then(|v| v.as_u64()),
+            loops: f.profiles_3d.is_some_and(|v| serde_json::from_str::<Vec<serde::de::IgnoredAny>>(v.get()).is_ok_and(|loops| !loops.is_empty())),
+            bodies: bodies_of(value(f.bodies).as_ref(), value(f.body).as_ref()),
+        }
+    }
 }
 
 /// The first `upto` features of `doc` worked out: as saved, and with none of them suppressed where some are.
-fn worked_out(mut doc: Document, upto: usize) -> Vec<crate::Model> {
+fn worked_out(doc: &mut Document, upto: usize) -> Vec<crate::Model> {
     let work = |doc: &Document| {
         let mut model = crate::Model::new();
         model.evaluate(doc);
         model
     };
-    doc.marker = Some(upto);
-    let mut out = vec![work(&doc)];
+    let marker = doc.marker.replace(upto);
+    let mut out = vec![work(doc)];
     if doc.features.iter().take(upto).any(|f| f.suppressed) {
-        doc.features.iter_mut().for_each(|f| f.suppressed = false);
-        out.push(work(&doc));
+        let suppressed: Vec<bool> = doc.features.iter_mut().map(|f| std::mem::take(&mut f.suppressed)).collect();
+        out.push(work(doc));
+        doc.features.iter_mut().zip(suppressed).for_each(|(f, was)| f.suppressed = was);
     }
+    doc.marker = marker;
     out
 }
 
@@ -129,10 +276,10 @@ fn same_edges(a: &ModelBody, b: &ModelBody) -> bool {
     a.len() == b.len() && a.iter().all(|p| b.iter().any(|q| p.dist(*q) <= REACH))
 }
 
-/// The names of the bodies a saved feature works on.
-fn bodies_of(feature: &Value) -> Vec<String> {
-    let listed = feature.get("bodies").and_then(Value::as_array).into_iter().flatten();
-    listed.chain(feature.get("body")).filter_map(Value::as_str).map(str::to_owned).collect()
+/// The names of the bodies a saved feature works on, by its `bodies` and `body`.
+fn bodies_of(bodies: Option<&Value>, body: Option<&Value>) -> Vec<String> {
+    let listed = bodies.and_then(Value::as_array).into_iter().flatten();
+    listed.chain(body).filter_map(Value::as_str).map(str::to_owned).collect()
 }
 
 /// Whether `name`, holding the edge number of patch `F{id}` that `n` is, runs along the sheet's
@@ -166,20 +313,18 @@ fn middle(line: &[Vec3]) -> Option<Vec3> {
     Some((*line.get(last / 2)? + *line.get(line.len() / 2)?) * 0.5)
 }
 
-/// The edges feature `id` of `v` also blends by the tangent chains of its other picks: the point, name
-/// and reference of each. `None` when a pick is not found, or the kernel can't tell.
-fn others_chains(v: &Value, id: u64, short: &Short) -> Option<Vec<(Vec3, String, Value)>> {
-    let feature = v.get("features")?.as_array()?.iter().find(|f| f.get("id").and_then(Value::as_u64) == Some(id))?;
+/// The edges `feature` (`id` of `doc`) also blends by the tangent chains of its other picks: the point,
+/// name and reference of each. `None` when a pick is not found, or the kernel can't tell.
+fn others_chains(doc: &mut Document, feature: &Value, id: u64, short: &Short) -> Option<Vec<(Vec3, String, Value)>> {
     let (edges, faces) = (strings(feature, "edge_names"), strings(feature, "face_names"));
     if short.edges.len() == edges.len() && short.faces.len() == faces.len() {
         return Some(Vec::new());
     }
-    let doc = serde_json::from_value::<Document>(v.clone()).ok()?;
     let place = doc.features.iter().position(|f| f.id == id)?;
     let component = doc.features.get(place)?.component;
-    worked_out(doc.clone(), place).iter().find_map(|model| {
+    worked_out(doc, place).iter().find_map(|model| {
         let state = model.state();
-        let state = crate::eval::state_in_frame(&doc, &state, component).ok()?;
+        let state = crate::eval::state_in_frame(doc, &state, component).ok()?;
         chains_in(&state, feature, short)
     })
 }
@@ -187,7 +332,7 @@ fn others_chains(v: &Value, id: u64, short: &Short) -> Option<Vec<(Vec3, String,
 /// [`others_chains`] of `feature` on the bodies of `state`.
 fn chains_in(state: &ModelState, feature: &Value, short: &Short) -> Option<Vec<(Vec3, String, Value)>> {
     let (edges, faces) = (strings(feature, "edge_names"), strings(feature, "face_names"));
-    let on = bodies_of(feature);
+    let on = bodies_of(feature.get("bodies"), feature.get("body"));
     let mut out = Vec::new();
     let (mut edges_found, mut faces_found) = (0, 0);
     for body in state.bodies.iter().filter(|b| !b.body.is_mesh() && (on.is_empty() || on.contains(&b.name))) {
@@ -242,11 +387,9 @@ fn takes_more(feature: &Value) -> bool {
     }
 }
 
-/// Keep feature `id` to the edges it blended (see the module's text).
-fn stay(v: &mut Value, id: u64, short: &Short) {
-    let more = others_chains(v, id, short);
-    let features = v.get_mut("features").and_then(Value::as_array_mut);
-    let Some(feature) = features.into_iter().flatten().find(|f| f.get("id").and_then(Value::as_u64) == Some(id)) else { return };
+/// Keep `feature` (`id` of `doc`) to the edges it blended (see the module's text).
+fn stay(doc: &mut Document, feature: &mut Value, id: u64, short: &Short) {
+    let more = others_chains(doc, feature, id, short);
     let more = more.filter(|more| more.is_empty() || takes_more(feature));
     let Some(o) = feature.as_object_mut() else { return };
     o.insert("tangent_chain".into(), Value::Bool(false));
@@ -324,20 +467,26 @@ fn renumbered(st: &ModelState, id: u64, sketch: u64, loops: &[usize], wanted: &[
     Some(out)
 }
 
-pub fn step(v: &mut Value) -> crate::Result<()> {
-    if v.get(crate::format::PATCH_LOOPS_EXACT).and_then(Value::as_bool) == Some(true) {
-        return Ok(());
+/// Every edge number the step looks for is in a name with this (see `README.md`).
+pub const TEXT_WORDS: &[&str] = &[":face:0~"];
+
+pub fn text_step(text: &str, applied: Option<&[String]>) -> crate::Result<Option<String>> {
+    // A design it can't work out opens as it is, with a warning, and the features that lose their edge say so: this
+    // never refuses one.
+    Ok(renumber(text, applied)
+        .unwrap_or_else(|_| text.trim_start().strip_prefix('{').map(|fields| format!("{{{}{fields}", crate::format::EDGES_KEPT))))
+}
+
+fn renumber(text: &str, applied: Option<&[String]>) -> crate::Result<Option<String>> {
+    // The nightly of 2026-12-22 saved exact patches, and lists this change, which came after them.
+    if applied.is_some_and(|names| names.iter().any(|n| n == "corner-join-miter")) {
+        return Ok(None);
     }
-    let Some(features) = v.get_mut("features").and_then(Value::as_array_mut) else {
-        return Ok(());
-    };
+    let Some(mut saved) = Saved::read(text) else { return Ok(None) };
+    let facts: Vec<Facts> = saved.features.iter().map(|f| Facts::of(f)).collect();
     // Which patches of 3D loops have numbered edges picked, and the last feature they were picked for.
-    let patches: Vec<u64> = features
-        .iter()
-        .filter(|f| f.get("profiles_3d").and_then(Value::as_array).is_some_and(|loops| !loops.is_empty()))
-        .filter_map(|f| f.get("id")?.as_u64())
-        .collect();
-    let place: BTreeMap<u64, usize> = features.iter().enumerate().filter_map(|(i, f)| Some((f.get("id")?.as_u64()?, i))).collect();
+    let patches: Vec<(u64, String)> = facts.iter().filter(|f| f.loops).filter_map(|f| f.id).map(|id| (id, format!("F{id}:face:0~"))).collect();
+    let place: BTreeMap<u64, usize> = facts.iter().enumerate().filter_map(|(i, f)| Some((f.id?, i))).collect();
     let mut picked: BTreeMap<u64, Vec<String>> = BTreeMap::new();
     let mut last = 0;
     let mut note = |id: u64, stem: &str, s: &str, index: usize| {
@@ -349,24 +498,22 @@ pub fn step(v: &mut Value) -> crate::Result<()> {
             last = last.max(n.maker.and_then(|m| place.get(&m).copied()).unwrap_or(index));
         }
     };
-    for &id in &patches {
-        let stem = format!("F{id}:face:0~");
-        for (index, feature) in features.iter_mut().enumerate() {
-            visit_feature(feature, &mut |s| note(id, &stem, s, index));
+    if patches.is_empty() {
+        return Ok(None);
+    }
+    for index in 0..saved.features.len() {
+        if saved.features.get(index).is_some_and(|f| patches.iter().any(|(_, stem)| mentions(f, stem))) {
+            saved.edit(index, |feature| visit_feature(feature, &mut |s| patches.iter().for_each(|(id, stem)| note(*id, stem, s, index))))?;
         }
     }
-    let end = features.len();
-    for &id in &patches {
-        let stem = format!("F{id}:face:0~");
-        visit_rest(v, &mut |s| note(id, &stem, s, end));
+    let end = saved.features.len();
+    for (id, stem) in &patches {
+        saved.visit_rest(stem, &mut |s| note(*id, stem, s, end))?;
     }
     if picked.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
-    // Deserialize directly: calling the public reader here would reenter upgrades.
-    let Ok(doc) = serde_json::from_value::<Document>(v.clone()) else {
-        return Ok(());
-    };
+    let mut doc = crate::format::typed(text)?;
     let has_arcs = |sketch: u64| {
         doc.features
             .iter()
@@ -382,13 +529,14 @@ pub fn step(v: &mut Value) -> crate::Result<()> {
         })
         .collect();
     if jobs.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
-    let used: BTreeMap<u64, Vec<String>> =
-        v.get("features").and_then(Value::as_array).into_iter().flatten().filter_map(|f| Some((f.get("id")?.as_u64()?, bodies_of(f)))).collect();
+    let used: BTreeMap<u64, Vec<String>> = facts.into_iter().filter_map(|f| Some((f.id?, f.bodies))).collect();
     // Only what that feature was given is needed, nothing after it.
-    let models = worked_out(doc, last);
+    let models = worked_out(&mut doc, last);
+    drop(doc);
     let mut shorts: BTreeMap<u64, Short> = BTreeMap::new();
+    let mut faces_renumbered = false;
     for (id, sketch, loops) in jobs {
         let Some(wanted) = picked.get(&id) else { continue };
         let built: Vec<_> = models.iter().filter_map(|m| Some((m, renumbered(&m.state_before(id), id, sketch, &loops, wanted)?))).collect();
@@ -429,46 +577,55 @@ pub fn step(v: &mut Value) -> crate::Result<()> {
                 s.replace_range(from..at + len, &new);
             }
         };
-        let mut renumbered = false;
-        visit_rest(v, &mut |s| {
-            let saved = s.clone();
-            rewrite(s, None);
-            renumbered |= *s != saved;
-        });
-        if renumbered && let Some(design) = v.as_object_mut() {
-            design.insert(crate::format::FACES_RENUMBERED.into(), Value::Bool(true));
-        }
-        for feature in v.get_mut("features").and_then(Value::as_array_mut).into_iter().flatten() {
-            let Some(own) = feature.get("id").and_then(Value::as_u64) else { continue };
-            if matches!(feature.get("type").and_then(Value::as_str), Some("fillet" | "chamfer"))
-                && feature.get("tangent_chain").and_then(Value::as_bool) != Some(false)
-            {
-                let short = |key: &str| -> Vec<usize> {
-                    let stops = |name: &String| {
-                        matches!(numbered(name, &stem).as_slice(), [n] if along_outline(name, n, id)
+        faces_renumbered |= saved.visit_rest(&stem, &mut |s| rewrite(s, None))?;
+        for index in 0..saved.features.len() {
+            if !saved.features.get(index).is_some_and(|f| mentions(f, &stem)) {
+                continue;
+            }
+            saved.edit(index, |feature| {
+                let Some(own) = feature.get("id").and_then(Value::as_u64) else { return };
+                if matches!(feature.get("type").and_then(Value::as_str), Some("fillet" | "chamfer"))
+                    && feature.get("tangent_chain").and_then(Value::as_bool) != Some(false)
+                {
+                    let short = |key: &str| -> Vec<usize> {
+                        let stops = |name: &String| {
+                            matches!(numbered(name, &stem).as_slice(), [n] if along_outline(name, n, id)
                             && now(n.maker.or(Some(own)), n.number).is_some_and(|now| now.runs_on))
+                        };
+                        strings(feature, key).iter().enumerate().filter(|(_, name)| stops(name)).map(|(k, _)| k).collect()
                     };
-                    strings(feature, key).iter().enumerate().filter(|(_, name)| stops(name)).map(|(k, _)| k).collect()
-                };
-                let (edges, faces) = (short("edge_names"), short("face_names"));
-                if !edges.is_empty() || !faces.is_empty() {
-                    let all = shorts.entry(own).or_default();
-                    all.edges.extend(edges);
-                    all.faces.extend(faces);
+                    let (edges, faces) = (short("edge_names"), short("face_names"));
+                    if !edges.is_empty() || !faces.is_empty() {
+                        let all = shorts.entry(own).or_default();
+                        all.edges.extend(edges);
+                        all.faces.extend(faces);
+                    }
+                }
+                visit_feature(feature, &mut |s| rewrite(s, Some(own)));
+            })?;
+        }
+    }
+    drop(models);
+    // A pick can keep its number and still have stopped short (`patch-slot-end-0.69.0.sc`).
+    if !saved.changed && shorts.is_empty() {
+        return Ok(None);
+    }
+    if !shorts.is_empty() {
+        // These are worked out on the design with its new names.
+        let mut doc = crate::format::typed(&saved.text(false)?)?;
+        // In the order they are built: each is worked out on what the ones before it leave.
+        let mut order: Vec<u64> = shorts.keys().copied().collect();
+        order.sort_by_key(|id| place.get(id));
+        for id in order {
+            if let (Some(short), Some(&index)) = (shorts.get(&id), place.get(&id)) {
+                saved.edit(index, |feature| stay(&mut doc, feature, id, short))?;
+                if let (Some(old), Some(part)) = (doc.features.get_mut(index), saved.features.get(index)) {
+                    *old = crate::format::typed_feature(part)?;
                 }
             }
-            visit_feature(feature, &mut |s| rewrite(s, Some(own)));
         }
     }
-    // In the order they are built: each is worked out on what the ones before it leave.
-    let mut order: Vec<u64> = shorts.keys().copied().collect();
-    order.sort_by_key(|id| place.get(id));
-    for id in order {
-        if let Some(short) = shorts.get(&id) {
-            stay(v, id, short);
-        }
-    }
-    Ok(())
+    saved.text(faces_renumbered).map(Some)
 }
 
 #[cfg(test)]
@@ -486,5 +643,20 @@ mod tests {
         assert_eq!(read("F3:blend(F1:side|F2:face:0~2)"), []);
         assert_eq!(read("F12:face:0~2"), []);
         assert_eq!(read("F2:face:0"), []);
+    }
+    /// A design with a feature no reader takes is left to the reader, which says what is wrong with it.
+    #[test]
+    fn a_design_that_cannot_be_read_is_left_as_it_is() {
+        let saved = |radius: &str| {
+            format!(
+                r#"{{"name":"A","units":"mm","params":[],"next_id":4,"features":[{{"id":2,"name":"P","type":"patch","sketch":1,"profiles_3d":[0]}},
+                {{"id":3,"name":"R","type":"fillet","body":"P","edges":[],"edge_names":["F2:face:0~57"],"radius":{radius}}}]}}"#
+            )
+        };
+        assert!(crate::format::typed(&saved("[]")).is_err());
+        let kept = text_step(&saved("[]"), None).unwrap().unwrap();
+        assert_eq!(kept.replacen(crate::format::EDGES_KEPT, "", 1), saved("[]"), "marked, and otherwise as it was");
+        assert!(crate::format::read(&saved("[]").replacen('{', r#"{"format":"solidcraft/98","#, 1)).is_err());
+        assert!(matches!(text_step("{", None), Ok(None)));
     }
 }
