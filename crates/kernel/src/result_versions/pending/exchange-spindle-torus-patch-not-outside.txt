@@ -1,0 +1,1 @@
+exchange: STEP import turns over a patch of a spindle torus with a flat beside it whose same_sense takes the normal out of the tube, instead of reading it as the rest of the surface round its loop

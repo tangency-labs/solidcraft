@@ -199,6 +199,27 @@ fn rims(face: &super::FaceB) -> Option<Vec<Vec<(u32, bool)>>> {
     loops.collect::<Option<Vec<_>>>().filter(|l| !l.is_empty())
 }
 
+/// Whether a revolution's `profile` about `ax`, from pole to pole, is the inner sheet of a
+/// spindle torus: an arc of a circle whose centre lies on the far side of the axis. Through a point
+/// `ρ` from the axis and `h` above the middle of the poles, `2b` apart, such a circle has its
+/// centre `(ρ² + h² − b²) / 2ρ` from the axis, towards the arc: below zero here, zero for a
+/// sphere. An ellipse gives another value at each point.
+fn spindle_inner_sheet(profile: &BCurve, ax: &Axis, tol: f64) -> bool {
+    let ([Some(first), Some(last)], Ok(c), solidcore_record::brep::Natural::Range(a, b)) =
+        (ax.poles, CurveEval::new(profile), profile.natural())
+    else {
+        return false;
+    };
+    let (middle, half) = ((first + last) * 0.5, (last - first).len() * 0.5);
+    let centre = |s: f64| {
+        let d = c.point(a + (b - a) * s)? - middle;
+        let h = d.dot(ax.z);
+        let rho = (d - ax.z * h).len();
+        (rho > tol).then(|| (rho * rho + h * h - half * half) / (2.0 * rho))
+    };
+    matches!((centre(0.25), centre(0.5)), (Some(p), Some(q)) if (p - q).abs() <= tol && q < -tol)
+}
+
 /// The path a slit runs out along: a loop that runs out along a chain of edges and straight back
 /// along it, each edge used once each way, started at one of its two turns; `None` for any
 /// other loop.
@@ -2540,6 +2561,13 @@ impl Assembly<'_> {
     /// The face gets the surface's seam as its outer bound, its loops being holes: the profile
     /// turned to the first quarter line clear of them, since a revolution's form starts on one
     /// ([`Self::band_seam`]). Returns whether the face was completed.
+    ///
+    /// A spindle torus's face is read on such a revolution too. On its inner sheet
+    /// ([`spindle_inner_sheet`]) ∂u × ∂v points into the tube, and some files take the face's
+    /// sense from out of the tube instead: a patch of it then runs clockwise about ∂u × ∂v, and
+    /// the faces beside it agree with its loops either way. So such a face is completed only where
+    /// every face beside it is a cylinder or a cone, the walls of holes drilled in it. A patch
+    /// with a flat beside it is turned over, as its loops say.
     fn complete_revolved_outside(&mut self, fi: usize, users: &HashMap<u32, Vec<(usize, bool)>>, sides: &HashMap<usize, bool>) -> R<bool> {
         let Some(face) = self.faces.get(fi) else { return Ok(false) };
         let (Some(loops), Some(ax)) = (rims(face), axis(&face.surface)) else { return Ok(false) };
@@ -2565,6 +2593,22 @@ impl Assembly<'_> {
             (false, true) => -1.0,
             _ => return Ok(false),
         };
+        let round_wall = |gi: usize| {
+            gi == fi
+                || self.faces.get(gi).is_some_and(|g| {
+                    matches!(g.surface, BSurface::Cylinder { .. } | BSurface::Cone { .. })
+                })
+        };
+        let holes_only = loops.iter().flatten().all(|(e, _)| {
+            users
+                .get(e)
+                .into_iter()
+                .flatten()
+                .all(|&(gi, _)| round_wall(gi))
+        });
+        if spindle_inner_sheet(profile, &ax, self.tol) && !holes_only {
+            return Ok(false);
+        }
         let about = Perpendicular::new(&ax);
         for l in &loops {
             let hole = self.sweep(l, &about).is_some_and(|s| s.turns == 0 && way * s.area < -s.error);
