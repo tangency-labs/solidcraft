@@ -632,7 +632,7 @@ fn exactly_one_target(schema: &mut Schema) {
 /// 128 bytes, with the handler's message for anything else.
 fn row_name<'de, D: Deserializer<'de>>(d: D) -> Result<RowRef, D::Error> {
     match RowRef::read(&Value::deserialize(d)?) {
-        Some(RowRef::Name(name)) if !is_row_name(&name) => Err(D::Error::custom(whole("`name` is required"))),
+        Some(RowRef::Name(name)) if !is_row_name(&name) => Err(D::Error::custom(whole(row_name_refusal(Some(&name))))),
         Some(row) => Ok(row),
         None => Err(D::Error::custom(whole("`name` is required"))),
     }
@@ -661,9 +661,21 @@ fn some_row<'de, D: Deserializer<'de>>(d: D) -> Result<Option<RowRef>, D::Error>
     }
 }
 
+/// The most bytes a row's name takes once spaces at either end are dropped.
+pub(crate) const MAX_ROW_NAME_BYTES: usize = 128;
+
 fn is_row_name(name: &str) -> bool {
     let name = name.trim();
-    !name.is_empty() && name.len() <= 128
+    !name.is_empty() && name.len() <= MAX_ROW_NAME_BYTES
+}
+
+/// What `config.row` says of a `name` that is no row's name: text over the limit says how long it
+/// is, anything else (empty text, a missing name, another type) is a name that was not given.
+pub(crate) fn row_name_refusal(given: Option<&str>) -> String {
+    match given.map(|name| name.trim().len()) {
+        Some(len) if len > MAX_ROW_NAME_BYTES => format!("`name` is {len} bytes, and a row's name is at most {MAX_ROW_NAME_BYTES} bytes"),
+        _ => "`name` is required".into(),
+    }
 }
 
 /// `rename`: given, `null` included, it must be a row name ([`row_name`]), with the handler's

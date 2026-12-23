@@ -645,6 +645,37 @@ fn shelled_cylinder_floor_keeps_its_cap_identity() {
     );
 }
 
+/// `shelled-cylinder-inner-steps-0.69.0.sc`, saved by SolidCraft 0.69.0: a cylinder r 10, 40 high,
+/// shelled 2 with its top open, a boss r 3, 5 high on the inner floor, and the inner wall offset 1
+/// into the cavity (#33075, which names a shell's moved faces anew on open). Both later steps pick
+/// a face by the name the shell gave it. It opens and rebuilds as saved, and still finds both
+/// faces when the cylinder grows.
+///
+/// By hand: the cylinder less a cavity of radius r = 10 - 2 - 1 = 7 over the h - 2 above the floor,
+/// plus the boss: `pi (100 h - 49 (h - 2) + 9 5)`. That is `2183 pi` at h = 40 and `2438 pi` at 45.
+#[test]
+fn steps_on_a_shelled_cylinders_inner_faces_saved_by_0_69_0_still_find_them() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shelled-cylinder-inner-steps-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let near = |s: &mut Session, when: &str, want: f64| {
+        let got = run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((got - want).abs() < 1e-9 * want, "{when}: {got} against {want}");
+    };
+    let clean = |s: &Session| {
+        assert!(s.model.results.iter().all(|result| result.error.is_none() && result.warning.is_none()), "{:?}", s.model.results);
+    };
+    near(&mut s, "shown as saved", 2183.0 * PI);
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty() && !s.is_dirty(), "the same shape: {said:?}");
+    clean(&s);
+    near(&mut s, "rebuilt on open", 2183.0 * PI);
+    run(&mut s, "timeline.edit", json!({"feature":"Post","set":{"height":"45"}}));
+    s.refresh();
+    clean(&s);
+    near(&mut s, "taller", 2438.0 * PI);
+}
+
 /// #13704: a capsule end (a cylinder r 5, 10 high, under a half ball r 5) shelled inward and
 /// open at its dome keeps the dome up to where the inner wall meets it, and rebuilds as the
 /// wall changes. The inner wall, r 5 - t, meets the dome h = sqrt(25 - (5 - t)^2) above the

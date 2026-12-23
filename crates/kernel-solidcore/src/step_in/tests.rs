@@ -6172,6 +6172,31 @@ fn faces_smaller_than_a_coarse_tolerance_read() {
     assert!(rel(m.area, area) < 1e-3, "area {} vs {area}", m.area);
 }
 
+/// `tiny_rounds_stepped_bar` (tests/step-regressions): a stepped bar 1 mm deep with two of its
+/// edges rounded 0.008 mm through 45 degrees, in a file stating 0.01 mm. The round's arcs are
+/// 0.0061 mm long, and at the stated tolerance a round's loop encloses no (u, v) area, so the bar
+/// came in as open surfaces. It is read again at a quarter of that arc, as one closed solid with
+/// all 11 faces and the profile's area times the depth: 8 + 3.5 u - u^2 with sharp corners, where
+/// u = r (sqrt 2 - 1) is the height of the middle step, less r^2 (tan(pi / 8) - pi / 8) for each
+/// round.
+#[test]
+fn a_round_with_no_area_at_the_stated_tolerance_is_read_finer() {
+    let imp = step_import(include_str!("../../../../tests/step-regressions/tiny_rounds_stepped_bar.step")).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    let body = &imp.bodies[0];
+    assert!(body.closed, "{:?}", imp.warnings);
+    assert_eq!(body.body.face_count(), 11);
+    let note = "the file states a tolerance of 0.01 mm, but at it a face with edges as short as 6.123e-3 mm encloses no area: read at 1.531e-3 mm";
+    assert!(imp.warnings.iter().any(|w| w.ends_with(note)), "{:?}", imp.warnings);
+    assert_eq!(crate::validation::failing_check(&body.body).unwrap(), crate::validation::Checked::Passed, "{:?}", imp.warnings);
+    let r = 0.008;
+    let t = std::f64::consts::SQRT_2 - 1.0;
+    let u = r * t;
+    let volume = 8.0 + 3.5 * u - u * u - 2.0 * r * r * (t - std::f64::consts::FRAC_PI_8);
+    let m = measure(&body.body).unwrap();
+    assert!(rel(m.volume, volume) < 1e-9, "volume {} vs {volume}", m.volume);
+}
+
 /// Knot insertion leaves a rational quarter-cylinder unchanged. A ball as wide as
 /// the quarter-cylinder rounds its top edge into an octant of the sphere (#431).
 #[test]
