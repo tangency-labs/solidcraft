@@ -31948,22 +31948,6 @@ struct CheckedCopy {
     rechained: Vec<(usize, Vec<(usize, Vec3)>, Vec<Vec3>)>,
 }
 
-/// Whether the straight edges among `edges` run in two directions or more. A copy whose straight
-/// edges all lie on the moved seed's lines is then where the seed's would be: along one direction
-/// alone it could have slid.
-fn sides_fix_the_place(edges: &[&SeedPick<'_>]) -> bool {
-    /// The sine of the least angle between two directions that count as two (about 6 degrees).
-    const APART: f64 = 0.1;
-    let dirs: Vec<Vec3> = edges
-        .iter()
-        .filter_map(|seed| match seed.carrier {
-            Some(cad_geom::vector::EdgeCarrier::Line([a, b])) => (Vec3::from(b) - Vec3::from(a)).normalized(),
-            _ => None,
-        })
-        .collect();
-    dirs.first().is_some_and(|first| dirs.iter().any(|d| first.cross(*d).len() > APART))
-}
-
 /// Apply a replay plan without changing its flattened face instances.
 #[allow(clippy::too_many_arguments)]
 fn replay_planned(
@@ -32883,8 +32867,8 @@ fn replay_planned(
                         }
                         // Every straight edge matches. Where they fix the copy's place, only its
                         // corners are other ones: the chain runs on along the copy's own.
-                        let sides: Vec<&SeedPick<'_>> = kept.iter().filter_map(|(i, _)| seed_picks.get(*i)?.as_ref()).collect();
-                        if !sides_fix_the_place(&sides) {
+                        let sides = kept.iter().filter_map(|(i, _)| seed_picks.get(*i)?.as_ref()?.carrier);
+                        if !cad_geom::vector::straight_edges_fix_the_place(sides) {
                             missing = true;
                             continue;
                         }
