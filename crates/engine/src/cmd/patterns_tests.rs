@@ -3147,7 +3147,7 @@ fn a_fillet_mirrored_onto_the_sharp_image_of_its_corner_rounds_it() {
     run(&mut s, "solid.fillet", json!({"body": "Body1", "edges": [[-12, -4, 10]], "radius": "2"}));
     run(&mut s, "solid.mirror", json!({"plane": "YZ", "features": ["Fillet1"]}));
     let v = volume(&mut s);
-    assert!((v - pocket_plate_volume(2.0, 1.0)).abs() < 1e-3, "{v}");
+    assert!((v - pocket_plate_volume(2.0, 2.0)).abs() < 1e-3, "{v}");
 }
 
 /// #37045: `mirror-onto-rounded-corner-0.69.0.sc`, saved by the 0.69.0 release, holds the mirror of
