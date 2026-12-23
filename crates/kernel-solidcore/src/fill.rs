@@ -272,10 +272,11 @@ fn general_fill(
     let spec =
         IsoSpec { tol: face_tolerance(body), angle_tol: PATCH_ANGLE_TOL_DEG.to_radians(), crown, corner_turn: CORNER_TURN_DEG.to_radians(), points };
     // A three-sided fill has a pole, so the edge it starts from shapes it: chosen from the loop,
-    // not from the order of the picks, and another corner only when that one is refused.
+    // not from the order of the picks, and another corner only when that one is refused, by the
+    // fill or by the checks on the sheet built from it (a flat corner).
     let mut starts = solidcraft_geom::fill_iso::pole_starts(&edges, spec.corner_turn).into_iter();
     let mut first = 0;
-    let mut fill_from = |start: usize| {
+    let mut fill_from = |start: usize| -> Result<(Body, IsoFill)> {
         let by = (start + edges.len() - first) % edges.len().max(1);
         pieces.rotate_left(by);
         edges.rotate_left(by);
@@ -288,13 +289,23 @@ fn general_fill(
                 Some(Some(side)) => ts.iter().map(|t| side.across(record, *t).map_err(|e| e.to_string())).collect(),
             }
         };
-        solidcraft_geom::fill_iso::iso_fill(&edges, &mut across, &spec)
+        let fill = solidcraft_geom::fill_iso::iso_fill(&edges, &mut across, &spec).map_err(spline_error)?;
+        let made = quilt_body(body, record, &pieces, &fill, face_tolerance(body))?;
+        refuse_flat_corners(&made)?;
+        Ok((made, fill))
     };
-    let fill = fill_from(starts.next().unwrap_or(0))
-        .or_else(|refused| starts.find_map(|start| fill_from(start).ok()).ok_or(refused))
-        .map_err(spline_error)?;
-    let made = quilt_body(body, record, &pieces, &fill, face_tolerance(body))?;
-    refuse_flat_corners(&made)?;
+    // Stopped work (cancelled, out of fuel) and a caught panic are no refusal of this corner:
+    // no other is tried.
+    let refusal = |e: &KernelError| !matches!(e, KernelError::Stopped(_) | KernelError::Internal(_));
+    let (made, fill) = match fill_from(starts.next().unwrap_or(0)) {
+        Err(refused) if refusal(&refused) => starts
+            .find_map(|start| match fill_from(start) {
+                Err(e) if refusal(&e) => None,
+                answer => Some(answer),
+            })
+            .unwrap_or(Err(refused)),
+        answer => answer,
+    }?;
     let a = fill.achieved;
     let report = PatchReport {
         general: true,

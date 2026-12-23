@@ -10785,6 +10785,58 @@ mod tests {
         assert!(s.execute("surface.trim", &json!({"body": "Sheet"})).is_err());
     }
 
+    /// A flat hole bounded by two arcs and a line, the arcs leaving one corner along one line (a
+    /// cusp), patched G2 to the upright walls around it. A three-sided fill has a pole, and only
+    /// with the pole at the cusp is no corner of the sheet flat: it is tried there after the
+    /// other corners are refused, whichever edge is picked first.
+    #[test]
+    fn a_patch_on_a_hole_with_a_cusp_is_filled_for_every_pick_order() {
+        let a = [-0.6561562714447543, -1.179105395353448];
+        let b = [0.7519467741295831, -0.6565223041661287];
+        let c = [-0.27301296723255797, 0.4553777805416608];
+        let (ab, ca) = ([-0.01779261407836466, -0.7408175310573881], [-0.2591326774344732, -0.4100243128420367]);
+        let depth = 2.1695157350336576;
+        // The hole is the triangle abc, ((b − a) × (c − a)) / 2 = 1.0506482628174925, less the
+        // segment between each arc and its chord, both arcs bulging into the triangle. A segment
+        // is r² (θ − sin θ) / 2; the circles through each arc's three points have radii
+        // r₁ = 1.587998839740464 (ab) and r₂ = 1.7749722486076902 (ca), and both arcs turn
+        // θ = 0.985171563626732. So 1.0506482628 − 0.1914059331 − 0.2391322603 = 0.6201100694.
+        let (r1, r2, theta) = (1.587998839740464_f64, 1.7749722486076902_f64, 0.985171563626732_f64);
+        let hole = 1.0506482628174925 - (r1 * r1 + r2 * r2) * (theta - theta.det_sin()) / 2.0;
+        let z = |p: [f64; 2]| [p[0], p[1], depth];
+        // A point on each edge of the hole: the two arcs' own middle points and the line's middle.
+        let [first, second, third] = [z(ab), z([(b[0] + c[0]) / 2.0, (b[1] + c[1]) / 2.0]), z(ca)];
+        let mut areas = Vec::new();
+        for edges in [[first, second, third], [second, third, first], [third, first, second]] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            run(&mut s, "sketch.arc.three_point", json!({"start": a, "through": ab, "end": b}));
+            run(&mut s, "sketch.line", json!({"points": [b, c]}));
+            run(&mut s, "sketch.arc.three_point", json!({"start": c, "through": ca, "end": a}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": depth, "operation": "new", "body_name": "P"}));
+            // The top face comes off as `Body1`: the hole, exactly.
+            run(&mut s, "surface.unstitch", json!({"body": "P", "faces": [[-0.059074154849243055, -0.460083306325972, depth]]}));
+            let top = area(&s, "Body1");
+            assert!((top - hole).abs() < 1e-9, "{top} against {hole}");
+            run(&mut s, "surface.patch", json!({"body": "P", "edges": edges, "continuity": "g2", "crown": 0, "body_name": "Lid"}));
+            let st = s.world_state().unwrap();
+            let lid = &st.body("Lid").unwrap().body;
+            assert!(lid.is_surface() && lid.face_count() == 1, "{edges:?}: {} faces", lid.face_count());
+            // It leaves the walls upward, so it is larger than the hole it spans.
+            let patch = area(&s, "Lid");
+            assert!(patch > hole, "{edges:?}: {patch} against {hole}");
+            areas.push(patch);
+            // It closes the prism: a valid solid, holding more than the prism under the hole.
+            run(&mut s, "surface.stitch", json!({"bodies": ["P", "Lid"]}));
+            let st = s.world_state().unwrap();
+            let solid = &st.body("P").unwrap().body;
+            assert!(!solid.is_surface() && solid.validity().is_empty(), "{edges:?}: {:?}", solid.validity());
+            assert!(volume(&s, "P") > hole * depth, "{edges:?}: {}", volume(&s, "P"));
+        }
+        assert!(areas.iter().all(|x| (x - areas[0]).abs() < 1e-5 * areas[0]), "one patch for every pick order: {areas:?}");
+    }
+
     /// #9867: a cut or an intersect whose named target is a surface body is refused, and the
     /// reason says what to do (Trim, or Thicken first). The surface body is left as it was.
     #[test]
