@@ -1,4 +1,4 @@
-//! Not upstream: the holes and bosses standing inside a constant round's band, for the
+//! Not upstream: the holes and bosses standing inside a round's band (one size along its edge), for the
 //! round's caller to watch (solidcraft#33635-#33637, #33618): an island is a connected set of
 //! faces whose whole boundary lies on a face the round rolls on (a hole's or pocket's walls
 //! and floor, a boss's sides and top) with its rim reaching into the band, the strip of the
@@ -28,6 +28,18 @@ const RIM_SAMPLES: usize = 8;
 /// on each face, for planes).
 fn band_width(r: f64, wedge: f64) -> f64 {
     r * crate::math::det::tan(wedge / 2.0)
+}
+
+/// The radius of the circular round of edge `e` of `b` whose chord is `chord` wide, at the edge's
+/// middle: its rails lie `r tan(wedge / 2)` from the edge, `2 r sin(wedge / 2)` apart. Not finite
+/// where the faces are tangent along the edge.
+pub fn chord_radius(k: &Kernel, b: &mut Brep, e: EdgeId, chord: f64) -> Result<f64> {
+    Ok(radius_of_chord(chord, wedge_at_middle(k, b, e)?))
+}
+
+/// [`chord_radius`] between faces whose outward normals are `wedge` apart.
+fn radius_of_chord(chord: f64, wedge: f64) -> f64 {
+    chord / (2.0 * crate::math::det::sin(wedge / 2.0))
 }
 
 /// The islands of `b` whose rim reaches into the band of the round of radius `r` on each
@@ -276,11 +288,24 @@ fn probe(
 
 #[cfg(test)]
 mod tests {
-    use super::band_width;
+    use super::{band_width, radius_of_chord};
 
     #[test]
     fn a_square_edges_band_is_its_radius_wide() {
         let w = band_width(3.0, std::f64::consts::FRAC_PI_2);
         assert!((w - 3.0).abs() < 1e-12, "{w}");
+    }
+
+    /// A chord across rails `d` from an edge, whose faces meet at `pi - wedge` inside the part, is
+    /// `2 d cos(wedge / 2)` wide (the triangle's base): its round's band is `d` wide.
+    #[test]
+    fn a_chords_round_has_its_rails_at_the_chords_ends() {
+        for degrees in [30.0_f64, 60.0, 90.0, 120.0, 150.0] {
+            let wedge = degrees.to_radians();
+            let d = 3.0;
+            let chord = 2.0 * d * crate::math::det::cos(wedge / 2.0);
+            let w = band_width(radius_of_chord(chord, wedge), wedge);
+            assert!((w - d).abs() < 1e-12, "{degrees}: {w}");
+        }
     }
 }

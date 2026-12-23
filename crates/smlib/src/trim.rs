@@ -4,6 +4,9 @@
 
 use serde_json::json;
 pub use solidcore_ops::extend::{ExtendNote, Measure};
+/// What [`Brep::untrim_face`] does with the face's outer boundary (`true` and `false` convert:
+/// back on the surface's box, kept).
+pub use solidcore_ops::untrim::Outer;
 
 use crate::sweeps::Curve;
 use crate::trace;
@@ -29,6 +32,15 @@ pub enum Holes<'a> {
     All,
     /// The inner loop nearest each point (within the tolerance, else [`crate::Error::NoMatch`]).
     At(&'a [[f64; 3]]),
+}
+
+/// `outer` as a trace records it: `true` or `false` as before [`Outer::Full`], which is `"full"`.
+fn trace_outer(outer: Outer) -> serde_json::Value {
+    match outer {
+        Outer::Kept => json!(false),
+        Outer::Span => json!(true),
+        Outer::Full => json!("full"),
+    }
 }
 
 impl Brep {
@@ -61,11 +73,14 @@ impl Brep {
     }
 
     /// The face nearest `point` (within `tolerance`) restored towards its surface: the holes
-    /// `holes` names taken away and, with `outer`, its outer boundary back on the surface's
-    /// parameter box (a free-form surface's own, an analytic one's the box of the face's span; one
-    /// all the way round closes on the surface's seam). The face alone, or
+    /// `holes` names taken away and its outer boundary as `outer` says ([`Outer`]): kept, or back
+    /// on the surface's parameter box (a free-form surface's own, an analytic one's the box of the
+    /// face's span; one all the way round closes on the surface's seam), or with
+    /// [`Outer::Full`] a surface of revolution grown past the span to its full turn and its poles
+    /// where it closes. The face alone, or
     /// with `in_place` the whole body with it replaced. Tags follow the face and its edges.
-    pub fn untrim_face(&self, point: [f64; 3], tolerance: f64, holes: Holes, outer: bool, in_place: bool) -> Result<Brep> {
+    pub fn untrim_face(&self, point: [f64; 3], tolerance: f64, holes: Holes, outer: impl Into<Outer>, in_place: bool) -> Result<Brep> {
+        let outer = outer.into();
         let holes = match holes {
             Holes::All => None,
             Holes::At(at) => Some(at),
@@ -75,7 +90,7 @@ impl Brep {
             "untrim_face",
             &[self],
             &r,
-            || json!({"face": trace::picks(self, trace::PickKind::NearestFace, &[point], tolerance), "holes": holes, "outer": outer, "in_place": in_place}),
+            || json!({"face": trace::picks(self, trace::PickKind::NearestFace, &[point], tolerance), "holes": holes, "outer": trace_outer(outer), "in_place": in_place}),
         );
         r
     }
