@@ -14899,6 +14899,39 @@ fn a_round_hole_drawn_where_a_flanges_bend_runs_is_cut_on_through_the_bend() {
     }
 }
 
+/// A 100 x 60 x 2 flange (K = 0.5) with a 70 high edge flange folded sharply, unfolded, and a Ø10
+/// hole cut in the flat beside the bend. The bend's sharp lies R tan(angle/2) past its tangent
+/// line, farther than the bend is wide, (R + 1) angle: at 150° and R 4, 14.93 against 13.09; at
+/// R 10, 37.32 against 28.80; at 165° and R 4, 30.38 against 14.40. So each panel's chart reaches
+/// under the bend onto the other's flat material, and a hole there is not that panel's: the flat,
+/// and the sheet folded again, lose the hole's area times the thickness, π 5² 2 = 50π, and nothing
+/// in the bend. The base's flat ends at x 100, the flange's starts the bend's width past it. A
+/// hole centred at x 98 does run into the bend: with the neutral surface midway (K = 0.5) the
+/// bend's material weighs as it does flat, so it too takes 50π.
+#[test]
+fn a_hole_beside_a_sharply_folded_bend_cuts_no_slit_in_it() {
+    let hole = PI * 25.0 * 2.0;
+    for (radius, degrees, gap) in [(4.0, 150.0_f64, 1.0), (10.0, 150.0, 4.0), (4.0, 165.0, 4.0)] {
+        let width = (radius + 1.0) * degrees.to_radians();
+        for x in [100.0 - gap - 5.0, 100.0 + width + gap + 5.0, 98.0] {
+            let case = format!("R {radius}, {degrees}°, hole at x {x}");
+            let mut s = Session::default();
+            run(&mut s, "sheet.manage_rules", json!({"name": "r", "thickness": 2, "k_factor": 0.5, "bend_radius": radius, "active": true}));
+            base(&mut s, 100.0, 60.0);
+            run(&mut s, "sheet.flange", json!({"edges": [[100, 30, 2]], "height": 70, "angle": format!("{degrees} deg"), "position": "outside"}));
+            let folded = exact_volume(&s);
+            run(&mut s, "sheet.unfold", json!({}));
+            let flat = exact_volume(&s);
+            run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 30, "base": [x, 30, -10], "axis": "Z", "operation": "cut"}));
+            let cut = exact_volume(&s);
+            assert!((flat - cut - hole).abs() < 0.01, "{case}: the flat lost {}", flat - cut);
+            run(&mut s, "sheet.refold", json!({}));
+            let refolded = exact_volume(&s);
+            assert!((folded - refolded - hole).abs() < 0.01, "{case}: folded again it lost {}", folded - refolded);
+        }
+    }
+}
+
 /// `sheet-slot-under-bend-0.66.0.sc` is the slot above, saved with its model by the 0.66.0
 /// release, before a hole drawn where a bend runs was cut on through it: 16470.478 mm³, the bend
 /// whole under the slot. Cut on, the bend loses the 6 mm wide wedge between radii 2 and 4 short of
