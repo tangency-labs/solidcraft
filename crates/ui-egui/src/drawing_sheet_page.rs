@@ -324,6 +324,8 @@ pub struct Page {
     /// The sheet the last frame drew and where its paper was on screen: a right-click's menu finds
     /// the model line under the pointer with it ([`line_under`]).
     drawn_at: Option<(u64, OnScreen)>,
+    /// The camera the sketch open in this view was last drawn through ([`camera_of_sketch`]).
+    sketch_cam: Option<Camera>,
     /// What the last frame showed, for `ui.inspect`.
     shown: Option<Value>,
     /// On-screen stroke width for this sheet view. Never saved. Paper is the start.
@@ -349,6 +351,7 @@ impl Default for Page {
             hover: None,
             parts_list: None,
             drawn_at: None,
+            sketch_cam: None,
             shown: None,
             line_width: LineWidthDisplay::Paper,
             line_width_scale: 1.0,
@@ -495,7 +498,26 @@ pub(crate) fn select_sheet(app: &mut SolveApp, sheet: u64) {
         page.hover = None;
         page.parts_list = None;
         page.drawn_at = None;
+        page.sketch_cam = None;
         page.shown = None;
+    }
+}
+
+/// The camera of the sketch open in the view being painted, in its own coordinates, as the page last
+/// drew it. `None` with no sketch open here, or while its view isn't drawn.
+pub(crate) fn sketch_camera(app: &SolveApp) -> Option<Camera> {
+    app.drawing_workspace.page.sketch_cam.filter(|_| crate::sketch_view::on_sheet(app))
+}
+
+/// The camera to draw the open sketch through: the paper's for a sketch of this sheet; for one of a
+/// view on it, the paper's through where the view lies, so the lines are drawn where they print.
+fn camera_of_sketch(app: &SolveApp, sheet: u64, drawn: &drawing_scene::SheetView) -> Option<Camera> {
+    use solidcraft_engine::doc::drawing::Owner;
+    let open = app.session.active_sheet_sketch.as_ref().filter(|_| crate::sketch_view::on_sheet(app))?;
+    let paper = app.drawing_workspace.page.cam;
+    match open.owner {
+        Owner::Sheet(owner) => (owner == sheet).then_some(paper),
+        Owner::View(_) => Some(paper.through(&drawn.sketches.iter().find(|state| state.sketch == open.sketch)?.place?)),
     }
 }
 
@@ -794,10 +816,19 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let before_navigation = OnScreen::of(&page.cam, canvas);
     // As in the model, a primary drag the navigation does not take is a box selection.
     let mut box_free = true;
-    if !owns_tools || !view_tools::owns_drag(app, &response, before_navigation, &drawing, &view.objects, &view.stale, &view.balloons, &view.centres) {
+    // With a sketch open here every press and drag is the sketch's, but for the ones that move the
+    // sheet: nothing else on the sheet answers the pointer until it is finished.
+    let sketching = crate::sketch_view::on_sheet(app);
+    let mut input = None;
+    if sketching
+        || !owns_tools
+        || !view_tools::owns_drag(app, &response, before_navigation, &drawing, &view.objects, &view.stale, &view.balloons, &view.centres)
+    {
         with_sheet_camera(app, |app| {
-            let input = crate::navigation::handle(app, ui, canvas, &response, crate::navigation::NavCaps { orbit: false, pick: false });
-            box_free = input.primary_nav.is_none() && input.mode.is_none();
+            let caps = crate::navigation::NavCaps { orbit: false, pick: sketching };
+            let moved = crate::navigation::handle(app, ui, canvas, &response, caps);
+            box_free = moved.primary_nav.is_none() && moved.mode.is_none();
+            input = Some(moved);
         });
     } else {
         box_free = false;
@@ -820,6 +851,11 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         page.fitted_on = None;
     }
     let at = OnScreen::of(&page.cam, canvas);
+    let sketch_cam = camera_of_sketch(app, sheet, &view);
+    let page = &mut app.drawing_workspace.page;
+    page.sketch_cam = sketch_cam;
+    let sketch_input = input.filter(|_| owns_tools);
+    let owns_tools = owns_tools && !sketching;
     let ppp = f64::from(ui.ctx().pixels_per_point().max(0.1));
     // One flattening per zoom octave: finer than a fifth of a pixel at its most zoomed out.
     let wanted = (TOLERANCE_PX / (at.scale * ppp)).max(1e-5);
@@ -840,7 +876,10 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     painter.rect_stroke(sheet_rect, PAPER_CORNER, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
     let visible = at.visible(canvas);
     // A dimension a sheet drag lays out where it goes isn't drawn where it was, nor lit there.
-    let live = crate::dim_view::preview().map(|(items, way, _)| view_tools::live_dimensions(&drawing, &items, way)).unwrap_or_default();
+    let mut live = crate::dim_view::preview().map(|(items, way, _)| view_tools::live_dimensions(&drawing, &items, way)).unwrap_or_default();
+    // Nor is the open sketch: it is drawn as it is now, with its points and dimensions, further down.
+    let open_sketch = app.session.active_sheet_sketch.as_ref().filter(|_| sketch_cam.is_some()).map(|open| open.sketch);
+    live.extend(open_sketch);
     let page = &app.drawing_workspace.page;
     let ideal = page.line_width == LineWidthDisplay::Ideal;
     let pen_scale = line_width_scale(page.line_width_scale);
@@ -852,7 +891,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     if app.drawing_workspace.page_view != 0 {
         crate::scenario::publish_rect(&format!("sheet:paper:{}", app.drawing_workspace.page_view), sheet_rect);
     }
-    let hover_screen = response.hover_pos().filter(|p| !crate::shell::covered(app, *p));
+    let hover_screen = response.hover_pos().filter(|p| !sketching && !crate::shell::covered(app, *p));
     // Views and annotations use sheet coordinates throughout the unobstructed canvas.
     // Preview them with the same clip as their ink. Images and the title block stay on paper.
     let hover = hover_screen.map(|p| at.paper(p)).filter(|p| p.is_finite());
@@ -1077,6 +1116,16 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     if owns_tools {
         view_tools::set_balloon_tip_cursor(ui, hovered_balloon_tip.is_some());
     }
+    if let Some(mut cam) = sketch_cam {
+        // In the colours that read on this paper, whatever the theme gives the model's view.
+        let _side = solidcraft_theme::scoped_viewport_dark(lightness(paper) < 0.5);
+        crate::navigation::with_camera(app, &mut cam, |app| {
+            let canvas = crate::viewport::sheet_sketch::Canvas { resp: &response, painter: &painter, input: sketch_input.as_ref() };
+            crate::viewport::sheet_sketch::show(app, ui, &canvas);
+        });
+    } else if sketching && !working {
+        hint(&painter, free_area(app, canvas), &tr!(app, "sketch_sheet.view_not_drawn"));
+    }
     let first_lines = waiting_views(&painter, &at, &drawing, &view);
     // Views a deferred drawing holds stay out of date without being worked on: their words say so.
     let waiting = view.stale.len() + view.stale_dimensions.len();
@@ -1110,6 +1159,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         "ink": hex(colours[0]),
         "lines": colours[1..].iter().copied().map(hex).collect::<Vec<_>>(),
         "generation": view.generation,
+        "sketch": open_sketch.map(encode),
         "views": states,
         "waiting_views": first_lines.iter().copied().map(encode).collect::<Vec<_>>(),
         "pictures": app.drawing_workspace.page.pictures.inspect(),

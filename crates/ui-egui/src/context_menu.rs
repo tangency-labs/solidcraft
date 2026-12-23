@@ -3074,7 +3074,8 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     {
         let mut params = json!({ "curve": curve, "point": point });
         if let Some(rect) = app.viewport.rect
-            && let Some(px_per_mm) = crate::sketch_tools::sketch_px_per_mm(&ss.plane, &crate::viewport::projection(app, rect), cad_values::Vec2::ZERO)
+            && let Some(px_per_mm) =
+                crate::sketch_tools::sketch_px_per_mm(&ss.plane, &crate::viewport::canvas_projection(app, rect), cad_values::Vec2::ZERO)
         {
             params["distance"] = json!(10.0 / f64::from(px_per_mm.max(1e-3)));
         }
@@ -3215,7 +3216,7 @@ fn legacy_constraint_order(l: usize, r: usize, p: usize, curves: usize, n: usize
 /// Where on the active sketch's plane the viewport menu was opened (sketch coordinates).
 fn menu_sketch_point(app: &SolveApp, plane: &cad_values::Plane) -> Option<cad_values::Vec2> {
     let (at, _) = app.menu.opened?;
-    let proj = crate::viewport::projection(app, app.viewport.rect?);
+    let proj = crate::viewport::canvas_projection(app, app.viewport.rect?);
     let (o, d) = proj.ray(at);
     Some(plane.to_local(plane.intersect_ray(o, d)?))
 }

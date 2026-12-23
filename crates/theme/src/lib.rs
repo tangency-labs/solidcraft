@@ -1929,6 +1929,23 @@ pub fn set_viewport_dark(dark: Option<bool>) {
     VIEWPORT_DARK.set(dark);
 }
 
+/// Draw what lies on the 3D view or on a drawing's paper in the colours of a light or a `dark` view
+/// until the guard drops: a sketch open on white paper reads there whatever the window's theme.
+pub fn scoped_viewport_dark(dark: bool) -> impl Drop {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            set_viewport_dark(self.0);
+        }
+    }
+    let restore = Restore(VIEWPORT_DARK.get());
+    // Left as it is when that is what it draws in already, so the frame's published palette holds.
+    if viewport_dark() != dark {
+        set_viewport_dark(Some(dark));
+    }
+    restore
+}
+
 /// Give the 3D view a background of its own (#7688, #9230), or `None` for the theme's gradient.
 pub fn set_viewport_background(background: Option<ViewBackground>) {
     VIEWPORT_BACKGROUND.set(background);

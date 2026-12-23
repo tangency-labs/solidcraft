@@ -7698,6 +7698,7 @@ dependencies = [
  "cad-mesh",
  "cad-values",
  "image",
+ "proptest",
  "serde",
  "serde_json",
  "solidcraft-color",

@@ -1,5 +1,5 @@
 use crate::vec::{Bounds, Vec3Ops};
-use cad_values::Vec3;
+use cad_values::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 
 /// Column-major 4×4 matrix.
@@ -755,6 +755,13 @@ impl Camera {
             (o, -b)
         }
     }
+    /// This camera, looking flat down on the XY plane, as a drawing placed on that plane by `place`
+    /// sees it: a point `p` of the drawing shows through the camera returned where `place.apply(p)`
+    /// shows through this one, whatever the window.
+    pub fn through(&self, place: &cad_geom::profile::Similarity2) -> Camera {
+        let target = place.unapply(Vec2::new(self.target.x, self.target.y));
+        Camera { target: Vec3::new(target.x, target.y, 0.0), distance: self.distance / place.scale(), roll: self.roll - place.angle(), ..*self }
+    }
     /// Zoom by `factor` (< 1 zooms in) toward a world point that stays put on screen. The distance
     /// stays within 1e-3 to 1e7, except that a camera already past a bound (Fit frames a model
     /// some kilometres across from farther than 1e7) is never pulled to it: zooming in from there
@@ -1174,9 +1181,64 @@ fn wrap_half_turn(a: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::profile::Similarity2;
 
     fn close(a: Vec3, b: Vec3) -> bool {
         a.dist(b) < 1e-5
+    }
+
+    /// The pixel a point of the XY plane shows at in a window of `size`.
+    fn pixel(cam: &Camera, p: Vec2, size: (f64, f64)) -> (f64, f64) {
+        let (x, y, _) = cam.to_screen(Vec3::new(p.x, p.y, 0.0), size.0, size.1, 1e4).unwrap();
+        (x, y)
+    }
+
+    /// A paper camera: flat, from the top.
+    fn paper(target: Vec2, distance: f64) -> Camera {
+        let (yaw, pitch) = StandardView::Top.angles();
+        Camera { target: Vec3::new(target.x, target.y, 0.0), yaw, pitch, distance, ..Camera::default() }
+    }
+
+    /// A 1:2 view turned a quarter turn, its middle at (100, 50) on the paper. Its own point (20, 0)
+    /// is 10 mm up the paper from there, so it shows straight above the view's middle.
+    #[test]
+    fn a_turned_and_scaled_drawing_shows_where_it_lies_on_the_paper() {
+        let page = paper(Vec2::new(100.0, 50.0), 250.0);
+        let place = Similarity2::new(0.5, std::f64::consts::FRAC_PI_2, Vec2::new(100.0, 50.0)).unwrap();
+        let seen = page.through(&place);
+        // 250 × 0.4 is 100 mm of paper from the middle to the top edge: 4 px a millimetre.
+        let size = (1200.0, 800.0);
+        let (x, y) = pixel(&seen, Vec2::ZERO, size);
+        assert!((x - 600.0).abs() < 1e-6 && (y - 400.0).abs() < 1e-6, "{x} {y}");
+        let (x, y) = pixel(&seen, Vec2::new(20.0, 0.0), size);
+        assert!((x - 600.0).abs() < 1e-6 && (y - 360.0).abs() < 1e-6, "{x} {y}");
+    }
+
+    proptest::proptest! {
+        /// Any place on the paper, any zoom: the drawing's points show where their paper points do,
+        /// and a press on one of them finds it again.
+        #[test]
+        fn a_drawing_seen_through_its_place_matches_the_paper(
+            scale in 0.001f64..1000.0,
+            angle in -10.0f64..10.0,
+            shift in (-2000.0f64..2000.0, -2000.0f64..2000.0),
+            target in (-2000.0f64..2000.0, -2000.0f64..2000.0),
+            distance in 1.0f64..1e5,
+            // Where on the screen, as a share of the window from its middle.
+            at in (-0.5f64..0.5, -0.5f64..0.5),
+        ) {
+            let size = (1273.0, 801.0);
+            let page = paper(Vec2::new(target.0, target.1), distance);
+            let place = Similarity2::new(scale, angle, Vec2::new(shift.0, shift.1)).unwrap();
+            let mm = 2.0 * page.half_height() / size.1;
+            let on_paper = Vec2::new(target.0 + at.0 * size.0 * mm, target.1 + at.1 * size.1 * mm);
+            let seen = page.through(&place);
+            let p = place.unapply(on_paper);
+            let (a, b) = (pixel(&page, on_paper, size), pixel(&seen, p, size));
+            proptest::prop_assert!((a.0 - b.0).abs() < 1e-3 && (a.1 - b.1).abs() < 1e-3, "{a:?} {b:?}");
+            let (o, _) = seen.ray(b.0, b.1, size.0, size.1);
+            proptest::prop_assert!((o.x - p.x).hypot(o.y - p.y) * scale < 1e-3 * mm.max(1e-3), "{o:?} {p:?}");
+        }
     }
 
     /// The default frame is the Z-up world: front −Y, top +Z, right +X.

@@ -951,7 +951,7 @@ fn hierarchy_for(app: &SolveApp, sel: &Sel) -> Vec<GroupSeg> {
 // ---------------------------------------------------------------------------------------------
 
 fn projection_now(app: &SolveApp) -> Option<Proj> {
-    app.viewport.rect.map(|r| crate::viewport::projection(app, r))
+    app.viewport.rect.map(|r| crate::viewport::canvas_projection(app, r))
 }
 
 /// Open the list at a screen point; false (with a status message) when nothing is there. `held`:

@@ -2138,10 +2138,7 @@ fn ui_at(app: &mut SolveApp, at: params::At) -> Outcome {
         }
         At::Dimension(d) => return shown(crate::dim_view::text_at(&d), format!("dimension {d} is not shown")),
         At::World(w) => Some(w),
-        At::Sketch(s) => {
-            let st = crate::open_meshing::session_world(&app.session);
-            app.session.active_sketch.and_then(|id| st.sketch(id)).map(|ss| ss.plane.to_world(s))
-        }
+        At::Sketch(s) => crate::sketch_view::tool_solved(app).map(|ss| ss.plane.to_world(s)),
         At::Plane(n) => {
             let Some(rect) = app.viewport.rect else { return err("no viewport") };
             crate::viewport::origin_plane_target(app, &crate::viewport::projection(app, rect), &n)
@@ -2153,7 +2150,7 @@ fn ui_at(app: &mut SolveApp, at: params::At) -> Outcome {
         At::Gizmo { name, by, turn } => crate::gizmo::handle_point(&name, by, turn),
     };
     let Some(rect) = app.viewport.rect else { return err("no viewport") };
-    let proj = crate::viewport::projection(app, rect);
+    let proj = crate::viewport::canvas_projection(app, rect);
     shown(world.and_then(|w| proj.to_screen(w)), "not on screen".into())
 }
 
@@ -2169,11 +2166,10 @@ fn ui_world_to_screen(app: &mut SolveApp, q: params::Points<[f64; 3]>) -> Outcom
 /// `ui.sketchToScreen {points}`: screen points of active-sketch coordinates.
 fn ui_sketch_to_screen(app: &mut SolveApp, q: params::Points<[f64; 2]>) -> Outcome {
     // Screen points of active-sketch coordinates (for driving sketch interaction).
-    let st = crate::open_meshing::session_world(&app.session);
-    let (Some(rect), Some(ss)) = (app.viewport.rect, app.session.active_sketch.and_then(|s| st.sketch(s))) else {
+    let (Some(rect), Some(ss)) = (app.viewport.rect, crate::sketch_view::tool_solved(app)) else {
         return err("no active sketch in a drawn viewport");
     };
-    let proj = crate::viewport::projection(app, rect);
+    let proj = crate::viewport::canvas_projection(app, rect);
     let pts: Vec<Value> = q
         .points
         .iter()

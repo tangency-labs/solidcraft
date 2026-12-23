@@ -1,0 +1,26 @@
+{
+  "en": {
+    "sketch_sheet.view_not_drawn": "This sketch’s view isn’t drawn, so the sketch can’t be shown."
+  },
+  "ar": {
+    "sketch_sheet.view_not_drawn": "لم يُرسم عرض هذا الرسم، لذا لا يمكن إظهار الرسم."
+  },
+  "he": {
+    "sketch_sheet.view_not_drawn": "התצוגה של הסקיצה הזו לא מצוירת, ולכן אי אפשר להציג את הסקיצה."
+  },
+  "ja": {
+    "sketch_sheet.view_not_drawn": "このスケッチのビューが描画されていないため、スケッチを表示できません。"
+  },
+  "vi": {
+    "sketch_sheet.view_not_drawn": "Khung nhìn của phác thảo này chưa được vẽ nên không thể hiển thị phác thảo."
+  },
+  "zh": {
+    "sketch_sheet.view_not_drawn": "此草图所在的视图未绘制，因此无法显示草图。"
+  },
+  "de": {
+    "sketch_sheet.view_not_drawn": "Die Ansicht dieser Skizze ist nicht gezeichnet, daher kann die Skizze nicht angezeigt werden."
+  },
+  "ko": {
+    "sketch_sheet.view_not_drawn": "이 스케치의 뷰가 그려지지 않아 스케치를 표시할 수 없습니다."
+  }
+}
