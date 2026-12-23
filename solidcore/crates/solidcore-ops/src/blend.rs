@@ -3972,7 +3972,7 @@ fn apart_at_a_corner(e: &Error) -> bool {
             class: solidcore::error::ErrorKind::CornerEdgesNotComputed,
             ..
         } | Error::NotSolid
-            | Error::NotSolidBecause(crate::SolidTest::PointersInvalid)
+            | Error::NotSolidBecause(crate::SolidTest::PointersInvalid | crate::SolidTest::Invalid)
     )
 }
 

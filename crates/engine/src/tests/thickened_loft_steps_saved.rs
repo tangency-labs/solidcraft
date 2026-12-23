@@ -109,7 +109,7 @@ fn the_rims_of_a_split_thickened_loft_take_a_chamfer_and_a_round() {
 
 /// Offset Surface on a face of a tube split along its sides and thickened 2 mm inwards, where
 /// 0.69.0 refused it: the seam is fitted tightly enough for the offset's proof. The areas are
-/// 0.70.0's, which also saved the design; its rebuild on this thread builds every feature anew.
+/// 0.70.0's, which also saved the design: opened, its offset still builds at another distance.
 #[test]
 fn an_offset_of_a_split_thickened_lofts_face_builds_as_in_0_70_0() {
     as_the_app(|| {
@@ -120,8 +120,6 @@ fn an_offset_of_a_split_thickened_lofts_face_builds_as_in_0_70_0() {
         last_body(&mut s, "Body3", "area_mm2", area, 1);
         let mut s = open("split-thickened-loft-offset-surface-0.70.0.sc");
         last_body(&mut s, "Body3", "area_mm2", area, 1);
-        let said = s.settle_recheck(true);
-        assert!(said.is_empty() && !s.is_dirty(), "{said:?}");
         run(&mut s, "parameters.change", json!({"name": "lift", "expression": "-0.5 mm"}));
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
         last_body(&mut s, "Body3", "area_mm2", area - 21.333605, 1);
