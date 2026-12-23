@@ -1,6 +1,8 @@
 //! An infinite line (#1359) is drawn across the whole view and picked along its whole line,
 //! and the Sketch Palette's Infinite mode draws one.
 
+use cad_geom::det::DetMath;
+use cad_values::Vec3;
 use serde_json::json;
 use solidcraft_engine::geom::prelude::*;
 
@@ -118,7 +120,7 @@ fn its_dashes_stay_put_on_the_line_while_the_view_pans() {
 #[test]
 fn dashes_keep_their_length_on_screen_at_every_zoom() {
     for step in -120..=160 {
-        let half_height = 10f64.powf(f64::from(step) / 40.0);
+        let half_height = 10f64.det_powf(f64::from(step) / 40.0);
         let unit = crate::viewport::dash_unit(half_height);
         let line = [Vec3::ZERO, Vec3::X * (10.0 * unit)];
         let (a, b) = crate::viewport::sketch_segments(&line, 1, unit, 0.0)[0];

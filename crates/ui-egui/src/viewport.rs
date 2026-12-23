@@ -5930,7 +5930,7 @@ pub(crate) fn dash_unit(half_height: f64) -> f64 {
     if !tenth.is_finite() || tenth <= 0.0 {
         return 1.0;
     }
-    let power = 10f64.powi(tenth.log10().floor() as i32);
+    let power = 10f64.det_powi(tenth.det_log10().floor() as i32);
     let step = [5.0, 2.0].into_iter().find(|step| tenth >= step * power).unwrap_or(1.0);
     (step * power).max(1e-9)
 }
