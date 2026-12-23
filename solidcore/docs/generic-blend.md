@@ -1093,14 +1093,18 @@ past (the default of saved designs and of chamfers SolidCraft makes), it is buil
 
 A chamfer is no ball: its flat runs through its two contacts on the edge's own faces, a narrow one
 carried on past its far edge. The ball with those contacts keeps its radius as it rolls onto a face
-that turns away, and its contacts there leave that flat, so between flat faces a chamfer does not
-roll over a crease, however slight, that the solver's tangency tolerance (10 degrees) lets a round
-roll over (tangency-labs/solidcraft#37509). It is trimmed at the crease as past a sharper one: the
-solver takes for smooth only what turns less than half as much. Mitred with another blend at an end
-of its edge, or over a turn below the kernel's angle tolerance, it stays on the face beyond instead,
-on the two offsets whose feet are where that flat crosses the two faces
-(`fillet_tangent_rollover::chamfer_at_crease`). Onto a curved face beyond it rolls as a round does,
-and so does one that runs on tangentially into another chamfer. Tests: `tangent_rollover.rs`
+that turns away, and its contacts there leave that flat, so between flat faces a chamfer that takes
+material off does not roll over a crease, however slight, that the solver's tangency tolerance
+(10 degrees) lets a round roll over (tangency-labs/solidcraft#37509). It is trimmed at the crease as
+past a sharper one: the solver takes for smooth only what turns less than half as much. Where the
+flat then crosses a further face too, the executives refuse it, and it is cut as its half-space
+(`blend::run_out::plan_chamfer_cut`). Mitred with another blend at an end of its edge, over a turn
+below the kernel's angle tolerance, or adding material, it stays on the face beyond instead, on the
+two offsets whose feet are where the flat crosses the two faces
+(`fillet_tangent_rollover::chamfer_at_crease`). Where the flat does not reach the face beyond (one
+that rises over it, or falls away from a ledge) a chamfer that adds material, or a mitred one, still
+rolls onto it as a round does, which is not yet the flat asked for. So does one onto a curved face,
+and one that runs on tangentially into another chamfer. Tests: `tangent_rollover.rs`
 `a_chamfer_past_a_short_side_keeps_its_flat_over_a_slight_crease` and the tests after it.
 
 A convex chamfer whose rail runs off its face into the body's material, past the top edge of a wall

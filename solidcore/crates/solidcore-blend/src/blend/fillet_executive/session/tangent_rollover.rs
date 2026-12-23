@@ -18,7 +18,7 @@
 //!
 //! | Rust                                     | Upstream |
 //! |------------------------------------------|----------|
-//! | `FilletSession::roll_over_tangent_edges`, `round_apart`, `rounds_ends`, `face_vertices`, `runs_on_into_another`, `offset_rail_by`, `fresh_offset_key` (private) | none |
+//! | `FilletSession::roll_over_tangent_edges`, `round_apart`, `rounds_ends`, `face_vertices`, `runs_on_into_another`, `offset_rails_by`, `offset_rail_by`, `fresh_offset_key` (private) | none |
 //! | `rails_wholly_past`, `sides_wholly_off`, `carried` (private) | none (the tangent case `ProcessFullRollOver` refuses as "Unimplemented Tangent Rollover Case") |
 //! | `is_ball_at`, `contact_at`, `offset_proved_regular`, `offset_proved_on_meridian`, `nurb_offset_unfolded` (private) | none |
 //! | `SessionObjects::rolled_rails_on_their_faces`, `rail_within_face`, `rail_clear_of` (private) | none |
@@ -67,6 +67,7 @@ use crate::math::{Point2, Point3, Vec3, EFF_ZERO};
 use crate::nurbs::knots::Side as KnotSide;
 use crate::query::api_queries::face_normal_at_uv;
 use crate::surface::offset_surface::SS_UNKNOWN;
+use crate::surface::procedural_blend::chamfer::ChamferDefinition;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
@@ -413,7 +414,12 @@ impl FilletSession<'_> {
             };
             let mut flat = None;
             if let Some(crease) = crease {
-                if (lone || apart != Apart::No) && crease.turn > ANG_TOL_RAD {
+                // only a chamfer that takes material off is trimmed there: one that adds
+                // keeps its roll where its flat does not reach the face beyond
+                let trims = (lone || apart != Apart::No)
+                    && crease.turn > ANG_TOL_RAD
+                    && !own_edge_concave(k, &mut *self.objects.target, inputs)?;
+                if trims {
                     // it is trimmed at the crease, as past any sharper one: the solver takes
                     // for smooth only what turns less than half as much
                     let base = self.objects.solver_mut(id)?.base_mut();
@@ -424,9 +430,9 @@ impl FilletSession<'_> {
                         }
                     }
                 } else if !self.runs_on_into_another(k, i, &all_inputs)? {
-                    // where it meets another at a corner, or the faces turn by less than the
-                    // kernel tells two directions apart by, it stays on the face beyond, on the
-                    // offsets of that flat
+                    // where it meets another at a corner, adds material, or the faces turn by
+                    // less than the kernel tells two directions apart by, it stays on the face
+                    // beyond, on the offsets of that flat
                     flat = crease.offsets;
                 }
             }
@@ -436,8 +442,8 @@ impl FilletSession<'_> {
                     self.roll_rail_over(k, id, rail, rollover)?;
                 }
             }
-            for (rail, distance) in flat.into_iter().flatten().enumerate() {
-                self.offset_rail_by(k, id, rail, distance)?;
+            if let Some((distances, wedge)) = flat {
+                self.offset_rails_by(k, id, distances, wedge)?;
             }
         }
         Ok(())
@@ -628,6 +634,34 @@ impl FilletSession<'_> {
         let chains = chains_among(k, self.objects.target, &edges, own.tangency)?;
         let own = edges.iter().zip(&chains).find(|(e, _)| **e == own.edge);
         Ok(own.is_some_and(|(_, chain)| chains.iter().filter(|&c| c == chain).count() > 1))
+    }
+
+    /// Solver `id`'s two rails offset by the signed `distances` from the faces they run on, whose
+    /// tangent planes meet at `wedge`. The solver's radii and its chamfer's definition are set
+    /// with the surfaces: each solve puts the surfaces' offsets back from its radii.
+    fn offset_rails_by(
+        &mut self,
+        k: &Kernel,
+        id: FilletSolverId,
+        distances: [f64; 2],
+        wedge: f64,
+    ) -> Result<()> {
+        for (rail, distance) in distances.into_iter().enumerate() {
+            self.offset_rail_by(k, id, rail, distance)?;
+        }
+        let SolverObject::ConstantRadius(solver) = self.objects.solver_mut(id)? else {
+            return Err(defect(
+                "a chamfer kept on the face beyond a crease has no constant offsets: its \
+                 roll-over inputs are read only from a solver that has them",
+                SM_ERR,
+            ));
+        };
+        let [d0, d1] = distances;
+        let [o0, o1] = solver.solver.orientations;
+        let radii = [d0 * o0, d1 * o1];
+        solver.fillet_radii = radii;
+        solver.solver.chamfer = Some(ChamferDefinition::of_offsets(radii, wedge)?);
+        Ok(())
     }
 
     /// Solver `id`'s rail `rail` offset by the signed `distance` from the face it runs on, in the

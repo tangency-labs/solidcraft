@@ -323,9 +323,10 @@ pub(crate) struct ChamferCrease {
     /// Which of its two rails was rolled over a crease.
     pub rails: [bool; 2],
     /// The signed offsets of the two faces it runs on once rolled, from which its section joins
-    /// the points where the flat asked for crosses them. `None` where that flat does not leave
-    /// the part through the face beyond (one that rises over the flat).
-    pub offsets: Option<[f64; 2]>,
+    /// the points where the flat asked for crosses them, and the angle (radians) between those
+    /// faces' tangent planes, inside the wedge the flat cuts across. `None` where that flat does
+    /// not leave the part through the face beyond (one that rises over the flat).
+    pub offsets: Option<([f64; 2], f64)>,
 }
 
 /// Whether the chamfer of `offsets` on `faces` along the straight edge `filleted`, rolled as
@@ -411,11 +412,19 @@ pub(crate) fn chamfer_at_crease(
         turn,
         rails,
         offsets: if leaves {
-            offsets_of_flat(contacts, lines)
+            offsets_of_flat(contacts, lines).map(|offsets| (offsets, wedge_of(offsets, lines)))
         } else {
             None
         },
     }))
+}
+
+/// The angle (radians) between two lines' tangent planes, inside the wedge their chamfer of
+/// `offsets` cuts across: each normal turned by its offset's sign points into it.
+fn wedge_of([s, t]: [f64; 2], lines: [((f64, f64), f64, f64); 2]) -> f64 {
+    let [((nx, ny), _, _), ((ox, oy), _, _)] = lines;
+    let turned = if (s < 0.0) == (t < 0.0) { 1.0 } else { -1.0 };
+    det::atan2((nx * oy - ny * ox).abs(), -turned * (nx * ox + ny * oy))
 }
 
 /// The signed offsets of two lines (each a unit normal `n`, its `h` with `n . q = h`, and the

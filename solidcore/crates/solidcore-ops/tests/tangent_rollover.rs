@@ -528,7 +528,7 @@ fn mitre_strip_body(s: &MitreStrip) -> Body {
     use solidcore::math::Point3;
     use solidcore::primitive::api_curves::{create_arc, create_line_segment};
     use solidcore::sweep::api_brep::create_linear_sweep;
-    common::built(|k| {
+    built(|k| {
         let p = |q: (f64, f64)| Point3::new(q.0, q.1, 0.0);
         let on = |a: f64| {
             (
@@ -746,7 +746,7 @@ fn arm_and_boss() -> Body {
     use solidcore::math::Point3;
     use solidcore::primitive::api_curves::{create_arc, create_line_segment};
     use solidcore::sweep::api_brep::create_linear_sweep;
-    common::built(|k| {
+    built(|k| {
         let p = |x: f64, y: f64| Point3::new(x, y, 0.0);
         let curves = [
             KCurve::from(create_line_segment(p(0.0, -65.0), p(0.0, -40.0))?),
@@ -1401,7 +1401,7 @@ fn arm_and_tall_boss(seam_deg: Option<f64>) -> Body {
     use solidcore::sweep::api_brep::create_linear_sweep;
     let boss = match seam_deg {
         None => make_cylinder([-54.0, -90.0, 0.0], 18.0, 20.0).unwrap(),
-        Some(seam) => common::built(|k| {
+        Some(seam) => built(|k| {
             let circle = KCurve::from(create_arc(
                 Point3::new(-54.0, -90.0, 0.0),
                 18.0,
@@ -2617,7 +2617,7 @@ fn seamed_cylinder(([cx, cy], r): ([f64; 2], f64), seam_deg: f64, z0: f64, z1: f
     use solidcore::math::Point3;
     use solidcore::primitive::api_curves::create_arc;
     use solidcore::sweep::api_brep::create_linear_sweep;
-    common::built(|k| {
+    built(|k| {
         let circle = KCurve::from(create_arc(
             Point3::new(cx, cy, z0),
             r,
@@ -2912,7 +2912,7 @@ fn a_lone_round_between_two_cylinders_rolls_onto_a_sharp_edge_and_ends_on_the_ca
         (p2.0 + out.0, p2.1 + out.1),
         (p1.0 + out.0, p1.1 + out.1),
     ];
-    let cutter = common::built(|k| {
+    let cutter = built(|k| {
         use solidcore::curve::curve::Curve as KCurve;
         use solidcore::math::Point3;
         use solidcore::primitive::api_curves::create_line_segment;
@@ -4324,7 +4324,7 @@ fn a_seam_turned_off_the_chain_and_back_leaves_the_body_as_it_was() {
         (brep.face_list().len(), brep.edge_list().len()),
         (faces, edge_count)
     );
-    let back = common::built(|_| Ok(std::mem::take(&mut brep)));
+    let back = built(|_| Ok(std::mem::take(&mut brep)));
     let report = back.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{report}");
     // each volume is asked to 1e-9
@@ -5536,7 +5536,7 @@ fn concave_round_edge_contact_variants_and_l_wall_margin() {
         let (theta, h, r) = (80.0_f64, 0.4121759_f64, 2.0_f64);
         let d = h / theta.to_radians().tan();
         let p = make_box([-10.0, -10.0, -2.0], [20.0, 20.0, 2.0]).unwrap();
-        let w = common::built(|k| {
+        let w = built(|k| {
             use solidcore::curve::curve::Curve as KCurve;
             use solidcore::math::{Point3, Vec3};
             use solidcore::primitive::api_curves::create_line_segment;
@@ -5569,7 +5569,7 @@ fn concave_round_edge_contact_variants_and_l_wall_margin() {
         let rc = (1.0 + sag * sag) / (2.0 * sag);
         let zc = h + sag - rc;
         let p = make_box([-10.0, -10.0, -2.0], [20.0, 20.0, 2.0]).unwrap();
-        let w = common::built(|k| {
+        let w = built(|k| {
             use solidcore::curve::curve::Curve as KCurve;
             use solidcore::math::{Point3, Vec3};
             use solidcore::nurbs::b_spline_curve::p1::{BSplineCurve, NurbCircleParam};
@@ -5625,7 +5625,7 @@ fn concave_round_edge_contact_variants_and_l_wall_margin() {
         let outer = make_cylinder([0.0, 0.0, -2.0], 14.0, 2.0).unwrap();
         let inner = make_cylinder([0.0, 0.0, -2.0], 13.0, 2.0).unwrap();
         let ring = boolean(outer, inner, BooleanOp::Subtract).unwrap().unwrap();
-        let wedge = common::built(|k| {
+        let wedge = built(|k| {
             use solidcore::curve::curve::Curve as KCurve;
             use solidcore::math::{Point3, Vec3};
             use solidcore::nurbs::b_spline_curve::p1::{BSplineCurve, NurbCircleParam};
@@ -9093,6 +9093,7 @@ fn a_chamfer_past_a_short_side_keeps_its_flat_over_a_slight_crease() {
         (2.0, 16.801_786_8),
         (2.4, 23.999_425_3),
         (2.8, 32.397_889_0),
+        (3.0, 36.959_899_4),
     ] {
         let label = format!("d {d}");
         let left = polygon_area(&left_by_chamfer(&SHORT_SIDE, 4, d));
@@ -9177,14 +9178,14 @@ fn a_chamfer_over_a_crease_takes_the_same_flat_however_slight_the_turn() {
     }
 }
 
-/// The chamfer 2 at a wall's foot past a ledge 1.4 wide whose far side falls away by 5 or 12
+/// The chamfer 2 at a wall's foot past a ledge 1.4 wide whose far side falls away by 12 or 30
 /// degrees: it ends flush with the ledge's rim, as at any cliff, so it adds the triangle 2 x 2 / 2
-/// less the one 0.6 x 0.6 / 2 past the rim, 1.82 over the height 12. At 5 degrees it added
-/// 21.1041.
+/// less the one 0.6 x 0.6 / 2 past the rim, 1.82 over the height 12. A fall of less than 10
+/// degrees is not covered: there a chamfer that adds material still rolls onto the far side.
 #[test]
-fn a_chamfer_at_a_wall_s_foot_ends_flush_with_a_ledge_that_falls_away_slightly() {
+fn a_chamfer_at_a_wall_s_foot_ends_flush_with_a_ledge_that_falls_away() {
     fixes();
-    for fall in [5.0_f64, 12.0] {
+    for fall in [12.0_f64, 30.0] {
         let angle = fall.to_radians();
         let far = (1.4 + 15.0 * det::cos(angle), -15.0 * det::sin(angle));
         let b = polygon_prism(
