@@ -916,17 +916,59 @@ fn add_texts(s: &mut Session, id: u64, texts: Vec<Geom2>, angle: f64) -> Result<
     Ok(n)
 }
 
+fn binary_airfoil_error(p: &Value) -> EngineError {
+    airfoil_error(p, "Insert Airfoil needs a Selig or Lednicer .dat coordinate file. This file contains binary data.".into())
+}
+
+/// Keep binary controls out of line errors, which quote the offending token. Older
+/// files can have a name and comments in a local encoding above the coordinates.
+fn binary_airfoil(bytes: &[u8], prefix: bool) -> bool {
+    if bytes.iter().any(|&b| b.is_ascii_control() && !char::from(b).is_whitespace()) {
+        return true;
+    }
+    // A prefix can end in the middle of a UTF-8 character.
+    let undecodable = |line: &[u8]| std::str::from_utf8(line).is_err_and(|e| !prefix || e.error_len().is_some());
+    if !undecodable(bytes) {
+        return false;
+    }
+    if !bytes.contains(&b'\n') {
+        // The prefix may be just the start of a long name in a local encoding.
+        return !prefix;
+    }
+    bytes.split(|&b| b == b'\n').map(<[u8]>::trim_ascii).filter(|line| !line.is_empty() && !line.starts_with(b"#")).skip(1).any(undecodable)
+}
+
+/// An oversized image needs the same hint as a small one. Inspect only the first 4 KiB.
+fn binary_airfoil_prefix(path: &str) -> bool {
+    solidcraft_io::vfs::with_reader(path, |file| {
+        let mut head = [0; 4096];
+        file.read_exact(&mut head).is_ok() && binary_airfoil(&head, true)
+    })
+    .unwrap_or(false)
+}
+
 /// The airfoil file's text, from `text` or the file at `path`.
 fn airfoil_text(p: &Value, cmd: &str) -> Result<String> {
     if let Some(t) = str_(p, "text") {
         if t.len() > MAX_AIRFOIL_BYTES {
             return Err(bad(cmd, "the airfoil file is too large"));
         }
+        if binary_airfoil(t.as_bytes(), false) {
+            return Err(binary_airfoil_error(p));
+        }
         return Ok(t.to_string());
     }
     let path = str_(p, "path").filter(|x| !x.trim().is_empty() && x.len() < 4096).ok_or_else(|| bad(cmd, "give `path` or `text`"))?;
-    let bytes = solidcraft_io::vfs::read(path, MAX_AIRFOIL_BYTES).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
-    Ok(String::from_utf8_lossy(&bytes).to_string())
+    let bytes = solidcraft_io::vfs::read(path, MAX_AIRFOIL_BYTES).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::InvalidData && binary_airfoil_prefix(path) {
+            return binary_airfoil_error(p);
+        }
+        EngineError::Other(format!("{path}: {e}"))
+    })?;
+    if binary_airfoil(&bytes, false) {
+        return Err(binary_airfoil_error(p));
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// A problem with the airfoil file's contents, named after the file (or "airfoil" for text).
@@ -1112,8 +1154,10 @@ fn drawn_profiles(profiles: &[Profile]) -> Vec<(&Profile, bool)> {
     drawn
 }
 
-/// The parts of the profiles' lines and arcs that no drawn outline covers: an end that runs on
-/// past the loop it helps to close. An outline holds only the pieces that bound its region.
+/// The parts of the profiles' open curves (lines, arcs, splines and conics) that no drawn outline
+/// covers: an end that runs on past the loop it helps to close. An outline holds only the pieces
+/// that bound its region. A closed curve (a circle, an ellipse, a periodic spline) bounds a region
+/// itself, so it has no such end.
 fn past_outlines(sk: &Sketch, drawn: &[(&Profile, bool)], in_profile: &HashSet<&str>) -> Vec<Seg2> {
     // Closer than this is the same place: outline ends are joined across smaller gaps.
     const TOL: f64 = 1e-3;
@@ -1125,10 +1169,19 @@ fn past_outlines(sk: &Sketch, drawn: &[(&Profile, bool)], in_profile: &HashSet<&
         .collect();
     let mut past = Vec::new();
     for (i, c) in sk.curves.iter().enumerate() {
-        if c.construction || !matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. }) || !in_profile.contains(c.id.as_str()) {
+        let open =
+            matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. } | CurveKind::Conic { .. } | CurveKind::Spline { periodic: false, .. });
+        if c.construction || !open || !in_profile.contains(c.id.as_str()) {
             continue;
         }
-        for seg in sk.segs(i) {
+        // The pieces the outlines are cut from: exact, as a spline's or a conic's loop pieces are.
+        let pieces = sk.exact_pieces(i);
+        // A curve that ends where it starts (a spline whose last control point is its first) bounds a
+        // region itself, as a periodic one does: it is the outline, with no end running past.
+        if pieces.first().zip(pieces.last()).is_some_and(|(first, last)| first.start().dist(last.end()) <= TOL) {
+            continue;
+        }
+        for seg in pieces {
             // Only the outline segments whose boxes meet this one's can run along it.
             let bounds = seg.bounds();
             let near: Vec<Seg2> = outlines.iter().filter(|(b, _)| b.overlaps(&bounds)).map(|(_, o)| *o).collect();
@@ -1367,7 +1420,12 @@ fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let in_profile = outline_ids.union(&cut_ids).copied().collect();
         for seg in past_outlines(sk, &drawn, &in_profile) {
-            let shapes = solidcraft_io::path_shapes(solidcraft_io::DxfPath::Open(&[seg]), style.unwrap_or(solidcraft_io::DxfPathStyle::Exact))
+            let path = [seg];
+            let write = |style| solidcraft_io::path_shapes(solidcraft_io::DxfPath::Open(&path), style);
+            // With no style asked for, an end the exact writer refuses goes as a polyline, as the
+            // loose open curves do, rather than failing the whole export.
+            let shapes = write(style.unwrap_or(solidcraft_io::DxfPathStyle::Exact))
+                .or_else(|e| if style.is_none() { write(solidcraft_io::DxfPathStyle::Polyline) } else { Err(e) })
                 .map_err(|e| EngineError::Other(format!("{cmd}: {e}")))?;
             entities.extend(shapes.into_iter().map(|shape| DxfEntity { layer: base_layer.into(), shape: shape.scaled(scale) }));
         }
@@ -3490,6 +3548,56 @@ EOF
         assert!((widest.x - 16.0).abs() < 0.005 && (widest.y - 9.66).abs() < 0.05, "{widest:?}");
     }
 
+    #[test]
+    fn airfoil_rejects_binary_files_before_reporting_size_or_printing_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::default();
+        let max = solidcraft_io::MAX_AIRFOIL_BYTES;
+        let hint = "Insert Airfoil needs a Selig or Lednicer .dat coordinate file. This file contains binary data.";
+        let jpeg = b"\xff\xd8\xff\xe0\0\x10JFIF\0\n\x01BIN\0\xfe 0\n";
+        for (name, size, data) in [("small.jpeg", 3072, jpeg.as_slice()), ("renamed.dat", 65536, b"\xff\xfe"), ("large.jpeg", max + 1, jpeg)] {
+            let path = dir.path().join(name);
+            let mut bytes = data.to_vec();
+            bytes.resize(size, 0xff);
+            std::fs::write(&path, bytes).unwrap();
+            let e = s.execute("sketch.insert_airfoil", &json!({"path": path, "chord": 100})).unwrap_err().to_string();
+            assert_eq!(e, format!("{name}: {hint}"));
+        }
+        let e = s.execute("sketch.insert_airfoil", &json!({"text": "Wing\n0 \0BIN", "chord": 100})).unwrap_err().to_string();
+        assert_eq!(e, format!("airfoil: {hint}"));
+        assert!(s.active_sketch.is_none());
+    }
+
+    #[test]
+    fn airfoil_still_recognizes_coordinate_text_by_content_and_limits_its_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wing.jpeg");
+        let params = json!({"path": path, "chord": 100});
+        let mut s = Session::default();
+        // The 4 KiB prefix ends between the two bytes of é.
+        let mut large = "#".repeat(4095);
+        large.push('é');
+        large.push_str(&" ".repeat(solidcraft_io::MAX_AIRFOIL_BYTES));
+        std::fs::write(&path, large).unwrap();
+        let e = s.execute("sketch.insert_airfoil", &params).unwrap_err().to_string();
+        assert!(e.contains("file too large"), "{e}");
+        let mut long_name = b"Fl\xfcgel".to_vec();
+        long_name.resize(solidcraft_io::MAX_AIRFOIL_BYTES, b' ');
+        long_name.extend_from_slice(b"\n1 0\n");
+        std::fs::write(&path, long_name).unwrap();
+        let e = s.execute("sketch.insert_airfoil", &params).unwrap_err().to_string();
+        assert!(e.contains("file too large"), "{e}");
+        std::fs::write(&path, b"Fl\xfcgel\n1 0\n0.5 ......\n").unwrap();
+        let e = s.execute("sketch.insert_airfoil", &params).unwrap_err().to_string();
+        assert_eq!(e, "wing.jpeg: line 3: not a number: `......`");
+        for name in ["\u{feff}Flügel".as_bytes(), b"Fl\xfcgel"] {
+            std::fs::write(&path, [name, b"\r\n1\t0\r\n0.5\x0b0.05\r\n0 0\r\n0.5 -0.05\r\n1 0\r\n"].concat()).unwrap();
+            let r = Session::default().execute("sketch.insert_airfoil", &params).unwrap();
+            assert_eq!(r["format"], "selig");
+            assert_eq!(r["points"], 5);
+        }
+    }
+
     /// #14202: errors name the file and the line, a placeholder is never read as 0, more points
     /// than a spline takes is said with both numbers, and a refused insert leaves no sketch.
     #[test]
@@ -3942,6 +4050,80 @@ EOF
                 assert!((length - outlines - past).abs() < 0.01, "{format} {params}: {length} for {outlines} and {past} past them");
             }
         }
+    }
+
+    /// A spline or a conic that runs on past the outline it helps to close keeps that end, as a line
+    /// or an arc does; a curve from side to side has none.
+    #[test]
+    fn export_keeps_the_ends_of_splines_and_conics_that_run_past_an_outline() {
+        use super::{drawn_profiles, past_outlines};
+        use cad_values::Seg2;
+        use solidcraft_geom::Seg2Geom;
+        use std::collections::HashSet;
+        let (width, height) = (40.0, 20.0);
+        let cases = [
+            ("sketch.spline.fit_point", json!({"points": [[10, -10], [15, 10], [30, 30]]})),
+            ("sketch.spline.control_point", json!({"points": [[10, -10], [12, 12], [28, 8], [30, 30]]})),
+            ("sketch.conic", json!({"start": [10, -10], "end": [30, 30], "apex": [30, -10], "rho": 0.5, "connect": false})),
+            // From side to side: nothing runs past.
+            ("sketch.spline.fit_point", json!({"points": [[0, 5], [20, 12], [40, 5]]})),
+        ];
+        for (cmd, params) in cases {
+            let mut s = Session::default();
+            s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+            s.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [width, height]})).unwrap();
+            s.execute(cmd, &params).unwrap();
+            let state = s.model.state();
+            let ss = &state.sketches[0];
+            // The curve's own length outside the rectangle, from the chords it is sampled in.
+            let poly = ss.sketch.polyline(4);
+            let outside = |p: Vec2| p.x < -1e-9 || p.x > width + 1e-9 || p.y < -1e-9 || p.y > height + 1e-9;
+            let expected: f64 = poly.windows(2).filter(|w| outside((w[0] + w[1]) * 0.5)).map(|w| w[0].dist(w[1])).sum();
+            let drawn = drawn_profiles(&ss.profiles);
+            let mut in_profile = HashSet::new();
+            for prof in &ss.profiles {
+                in_profile.extend(prof.outer_curves.iter().chain(prof.hole_curves.iter().flatten()).map(String::as_str));
+            }
+            let past = past_outlines(&ss.sketch, &drawn, &in_profile);
+            let length: f64 = past.iter().map(|seg| seg.length()).sum();
+            // The chords it is sampled in straddle each crossing, so they are off by up to a chord there.
+            assert!((length - expected).abs() < 2.5, "{cmd} {params}: {length} past the outlines, {expected} outside them");
+            // The pieces reach both writers: the ends outside are in the DXF, and the SVG draws them.
+            let svg = s.execute("sketch.export_svg", &json!({})).unwrap();
+            assert_eq!(svg["elements"].as_u64(), Some((drawn.len() + past.len()) as u64), "{cmd} {params}");
+            let dxf = s.execute("sketch.export_dxf", &json!({"join": true})).unwrap();
+            let mut read = Session::default();
+            let r = read.execute("sketch.insert_dxf", &json!({"text": dxf["dxf"]})).unwrap();
+            let state = read.model.state();
+            let sk = &state.sketch(r["sketch"].as_u64().unwrap()).unwrap().sketch;
+            let written: Vec<Seg2> = (0..sk.curves.len()).flat_map(|i| sk.segs(i)).collect();
+            for end in [poly.first(), poly.last()].into_iter().flatten().filter(|p| outside(**p)) {
+                let near = written.iter().map(|seg| seg.distance_to(*end)).fold(f64::INFINITY, f64::min);
+                assert!(near < 0.05, "{cmd} {params}: the end {end:?} is {near} from the file");
+            }
+        }
+    }
+
+    /// A spline that ends where it starts, though not periodic, is its own outline: the export does
+    /// not draw it a second time as an end running past one.
+    #[test]
+    fn export_draws_a_closed_spline_once() {
+        use super::{drawn_profiles, past_outlines};
+        use std::collections::HashSet;
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        s.execute("sketch.spline.control_point", &json!({"points": [[0, 0], [30, 30], [-30, 30], [0, 0]]})).unwrap();
+        let state = s.model.state();
+        let ss = &state.sketches[0];
+        assert!(!ss.profiles.is_empty(), "the closed spline bounds a region");
+        let drawn = drawn_profiles(&ss.profiles);
+        let mut in_profile = HashSet::new();
+        for prof in &ss.profiles {
+            in_profile.extend(prof.outer_curves.iter().chain(prof.hole_curves.iter().flatten()).map(String::as_str));
+        }
+        assert!(past_outlines(&ss.sketch, &drawn, &in_profile).is_empty());
+        let svg = s.execute("sketch.export_svg", &json!({})).unwrap();
+        assert_eq!(svg["elements"].as_u64(), Some(drawn.len() as u64), "{svg}");
     }
 
     /// Outlines nested two deep and more, and crossing circles in a hole, all reach the file.
