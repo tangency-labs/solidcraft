@@ -11,6 +11,10 @@ pub enum AssistantEntryState {
     NeedsAuth,
     Stopped,
     Waiting(usize),
+    /// This many designs' Assistants work (a number on the busy colour).
+    BusyCount(usize),
+    /// A turn ended in a design nobody has looked at since: a small dot.
+    UnreadDone,
 }
 
 /// Paint the compact entry point in its caller-owned target. The caller owns state and actions.
@@ -55,14 +59,21 @@ pub fn assistant_entry(ui: &egui::Ui, response: &Response, state: AssistantEntry
                 .collect();
             ui.painter().add(egui::Shape::line(points, Stroke::new(1.8, t.agent_busy)));
         }
-        AssistantEntryState::Waiting(count) => {
-            let text = count.to_string();
-            let font = FontId::proportional(t.font_badge);
-            let galley = ui.painter().layout_no_wrap(text, font, t.app_bar);
-            let badge = Rect::from_center_size(c, vec2((galley.size().x + t.space_6).max(t.space_14), t.space_14));
-            ui.painter().rect_filled(badge.expand(1.5), Tokens::outset_radius(f32::from(t.sketch_mode_radius), 1.5), ring);
-            ui.painter().rect_filled(badge, t.sketch_mode_radius, t.warning);
-            ui.painter().galley(crate::text::centred_in(ui.painter(), &galley, badge.center()), galley, t.app_bar);
+        AssistantEntryState::UnreadDone => {
+            ui.painter().circle_filled(c, 4.5, ring);
+            ui.painter().circle_filled(c, 3.0, t.agent_ok);
         }
+        AssistantEntryState::Waiting(count) => count_pill(ui, c, ring, count, t.warning),
+        AssistantEntryState::BusyCount(count) => count_pill(ui, c, ring, count, t.agent_busy),
     }
+}
+
+/// A number on a pill of `fill`, centred on `c`, with the bar's `ring` around it.
+fn count_pill(ui: &egui::Ui, c: egui::Pos2, ring: egui::Color32, count: usize, fill: egui::Color32) {
+    let t = Tokens::get();
+    let galley = ui.painter().layout_no_wrap(count.to_string(), FontId::proportional(t.font_badge), t.app_bar);
+    let badge = Rect::from_center_size(c, vec2((galley.size().x + t.space_6).max(t.space_14), t.space_14));
+    ui.painter().rect_filled(badge.expand(1.5), Tokens::outset_radius(f32::from(t.sketch_mode_radius), 1.5), ring);
+    ui.painter().rect_filled(badge, t.sketch_mode_radius, fill);
+    ui.painter().galley(crate::text::centred_in(ui.painter(), &galley, badge.center()), galley, t.app_bar);
 }

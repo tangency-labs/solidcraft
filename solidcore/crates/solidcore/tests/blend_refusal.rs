@@ -12,6 +12,9 @@
 //!   crease whose faces turn by delta, a round of radius r lies r (sec(delta/2) - 1) inside
 //!   the edge; below the edge's tolerance it is refused with the smallest radius that rounds
 //!   it, tolerance / (sec(delta/2) - 1).
+//! - A variable round of a closed edge (a cylinder's rim) whose law's end radii differ by the
+//!   body's intersection tolerance or more: `LawEndsApart`, its two balls at the one vertex
+//!   not one; within the tolerance, and on an open edge, no refusal.
 //! - A setback asked for that does not fit on the corner's edges, or stops short of where the
 //!   rails cross (#2310's box corner): `SetbackTooLong { largest }`, `SetbackTooShort { least }`.
 
@@ -23,8 +26,8 @@
 )] // test helpers
 
 use solidcore::blend::blend_refusal::{
-    round_too_small, tangent_chain, BlendRefusal, NotBlendable, SetbackTooLongWhy,
-    SetbackTooShortWhy,
+    chain_continuation, round_too_small, tangent_chain, BlendRefusal, NotBlendable,
+    SetbackTooLongWhy, SetbackTooShortWhy, SetbackUncertifiedWhy,
 };
 use solidcore::blend::fillet_executive::api::fillet_edges;
 use solidcore::blend::fillet_executive::session::FilletSession;
@@ -174,6 +177,40 @@ fn the_corner_arc_runs_on_round_the_tab() {
     assert!(tangent_chain(&k, &mut b, &[arc], 0.0).is_err());
 }
 
+/// The corner arc alone runs on, at each of its ends, into an edge of the tab's chain that is
+/// not among the edges given: the first of them is the chain's next edge, at one of the arc's
+/// vertices; with every edge of the chain given, none. A tangency that is no angle between 0
+/// and a right angle (0, not a number, a right angle) is refused, as the chain refuses it.
+#[test]
+fn the_corner_arc_runs_on_into_the_next_edge_of_its_chain() {
+    let mut k = kernel(|_| {});
+    let mut b = plate(&mut k);
+    let arc = pick(&k, &b, CORNER);
+    let tangency = 0.5_f64.to_radians();
+    let chain = tangent_chain(&k, &mut b, &[arc], tangency).unwrap();
+    let (from, at, into) = chain_continuation(&k, &mut b, &[arc], tangency)
+        .unwrap()
+        .expect("the arc runs on into the tab's next edge");
+    assert_eq!(from, arc);
+    assert!(chain[1..].contains(&into), "{into:?} not in {chain:?}");
+    let ends = [
+        edge::start_vertex(&b, arc).unwrap(),
+        edge::end_vertex(&b, arc).unwrap(),
+    ];
+    assert!(ends.contains(&Some(at)));
+    assert_eq!(
+        chain_continuation(&k, &mut b, &chain, tangency).unwrap(),
+        None
+    );
+    for bad in [0.0, f64::NAN, 0.5 * PI] {
+        assert!(
+            chain_continuation(&k, &mut b, &[arc], bad).is_err(),
+            "tangency {bad}"
+        );
+        assert!(chain_continuation(&k, &mut b, &[], bad).is_err(), "{bad}");
+    }
+}
+
 /// A box edge runs on into no other: the edges at its ends turn a right angle.
 #[test]
 fn a_box_edge_is_its_own_chain() {
@@ -184,6 +221,64 @@ fn a_box_edge_is_its_own_chain() {
         tangent_chain(&k, &mut b, &[e], 0.5_f64.to_radians()).unwrap(),
         vec![e]
     );
+}
+
+/// A circular rim split into a thousand exact arcs is one tangent chain. The chain grouping
+/// labels every rim edge alike, and a seed expands in the topology's edge order: the previous
+/// arc at the start vertex, then the next arc at the end vertex, outwards from both sides.
+#[test]
+fn a_thousand_edge_rim_preserves_chain_labels_and_order() {
+    const EDGES: usize = 1_000;
+    const HEIGHT: f64 = 2.0;
+    let mut k = kernel(|_| {});
+    let curves: Vec<_> = (0..EDGES)
+        .map(|i| {
+            let a = 2.0 * PI * i as f64 / EDGES as f64;
+            let b = 2.0 * PI * (i + 1) as f64 / EDGES as f64;
+            arc((0.0, 0.0), 25.0, a, b)
+        })
+        .collect();
+    let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+    let mut b = create_linear_sweep(&mut k, &refs, Vec3::new(0.0, 0.0, 1.0), HEIGHT, true).unwrap();
+    let mut rim: Vec<EdgeId> = solidcore::topology::brep::p1::edges(&b, None)
+        .unwrap()
+        .into_iter()
+        .filter(|&e| end_heights(&b, e) == [HEIGHT, HEIGHT])
+        .collect();
+    assert_eq!(
+        rim.len(),
+        EDGES,
+        "the cap must have one edge per profile arc"
+    );
+    rim.sort_by_key(|&e| {
+        let at = b
+            .vertex(edge::start_vertex(&b, e).unwrap().unwrap())
+            .unwrap()
+            .point;
+        let angle = det::atan2(at.y, at.x).rem_euclid(2.0 * PI);
+        (angle * 1_000_000_000.0).round() as u64
+    });
+    let tangency = 0.5_f64.to_radians();
+    let labels = solidcore::blend::blend_refusal::chains_among(&k, &mut b, &rim, tangency).unwrap();
+    assert_eq!(labels, vec![0; EDGES]);
+
+    let chain = tangent_chain(&k, &mut b, std::slice::from_ref(&rim[0]), tangency).unwrap();
+    let mut expected = vec![rim[0]];
+    let neighbours = |e: EdgeId| {
+        let i = rim.iter().position(|&candidate| candidate == e).unwrap();
+        [rim[(i + EDGES - 1) % EDGES], rim[(i + 1) % EDGES]]
+    };
+    let mut next = 0;
+    let mut seen = std::collections::HashSet::from([rim[0]]);
+    while let Some(&e) = expected.get(next) {
+        next += 1;
+        for f in neighbours(e) {
+            if seen.insert(f) {
+                expected.push(f);
+            }
+        }
+    }
+    assert_eq!(chain, expected);
 }
 
 /// The seam where the corner's cylinder runs into the tab's flat side has no blend: its faces
@@ -343,6 +438,65 @@ fn a_round_refused_as_too_small_leaves_the_body_as_it_was() {
     assert!(refused >= 10, "{refused} refused");
 }
 
+/// A variable round of a closed edge ends twice at its one vertex: a law whose end radii
+/// differ by the body's intersection tolerance or more has two balls there that are not one,
+/// and is refused before the trace, naming the edge, both radii and the tolerance; one whose
+/// radii differ by less is left to the trace. On a cylinder's top rim (r 5, h 10) through the
+/// kernel's query, and through `variable_radius_fillet` (the session's one-law preparation),
+/// which leaves the body as it was. An open edge has two ends, and no such refusal.
+#[test]
+fn a_closed_edge_s_law_ending_at_another_radius_is_refused() {
+    use solidcore::blend::blend_refusal::law_ends_apart;
+    use solidcore::blend::fillet_executive::api::variable_radius_fillet;
+    use solidcore::blend::fillet_standard_solver::p1::FilletLaw;
+    use solidcore::topology::vertex::corner::xsect_tol_3d_of_brep;
+    let mut k = kernel(|_| {});
+    let mut b = create_cylinder(&mut k, Point3::ZERO, 5.0, 10.0).unwrap();
+    let rim = pick(&k, &b, [0.0, 5.0, 10.0]);
+    assert!(edge::is_closed(&b, rim).unwrap());
+    let tol = xsect_tol_3d_of_brep(&k, &b);
+    assert!(tol > 0.0 && tol < 1e-3, "{tol}");
+    let apart = 1.0 + 2.0 * tol;
+    let Some(BlendRefusal::LawEndsApart {
+        edge,
+        start_radius,
+        end_radius,
+        tolerance,
+    }) = law_ends_apart(&k, &b, rim, &FilletLaw::linear(1.0, apart, None)).unwrap()
+    else {
+        panic!("not refused");
+    };
+    assert_eq!((edge, start_radius, tolerance), (rim, 1.0, tol));
+    assert!(
+        (end_radius - apart).abs() <= 4.0 * f64::EPSILON * apart,
+        "{end_radius}"
+    );
+    let within = FilletLaw::linear(1.0, 1.0 + 0.5 * tol, None);
+    assert_eq!(law_ends_apart(&k, &b, rim, &within).unwrap(), None);
+    let mut boxed = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+    let open = pick(&k, &boxed, [5.0, 0.0, 0.0]);
+    let law = FilletLaw::linear(1.0, 0.5, None);
+    assert_eq!(law_ends_apart(&k, &boxed, open, &law).unwrap(), None);
+    let faces = boxed.face_list().len();
+    variable_radius_fillet(&mut k, &mut boxed, &[open], 1.0, 0.5, 1, 1).unwrap();
+    assert_eq!(boxed.face_list().len(), faces + 1);
+    // through the session's one-law preparation: refused, status SM_ERR, the body unchanged
+    let (faces, before) = (b.face_list().len(), volume(&k, &mut b));
+    let err = variable_radius_fillet(&mut k, &mut b, &[rim], 1.0, 0.5, 1, 1).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SolidError::BlendRefused {
+                code: SM_ERR,
+                refusal: BlendRefusal::LawEndsApart { edge, .. },
+                ..
+            } if edge == rim
+        ),
+        "{err:?}"
+    );
+    assert_eq!((b.face_list().len(), volume(&k, &mut b)), (faces, before));
+}
+
 #[test]
 fn a_setback_asked_that_does_not_fit_or_stops_short_is_refused() {
     let at = [[30.0, 40.0, 20.0], [60.0, 20.0, 20.0], [60.0, 40.0, 10.0]];
@@ -426,6 +580,90 @@ fn a_setback_asked_that_does_not_fit_or_stops_short_is_refused() {
         "{err:?}"
     );
     run(8.0).0.unwrap();
+}
+
+/// The top corner of a `size` box, its three edges rounded at `radii` (along x, y and z) and,
+/// where `asked`, set back that far: the filleting's result, the setback it names and the
+/// corner's vertex.
+fn box_corner_rounded(
+    size: [f64; 3],
+    radii: [f64; 3],
+    asked: Option<f64>,
+) -> (Result<(), SolidError>, f64, VertexId) {
+    let [x, y, z] = size;
+    let mut k = kernel(|_| {});
+    let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), x, y, z).unwrap();
+    let edges: Vec<EdgeId> = [[0.5 * x, y, z], [x, 0.5 * y, z], [x, y, 0.5 * z]]
+        .iter()
+        .map(|&p| pick(&k, &b, p))
+        .collect();
+    let corner = Point3::new(x, y, z);
+    let v = b
+        .vertices()
+        .ids()
+        .find(|&v| b.vertex(v).unwrap().point.distance(corner) < 1e-9)
+        .unwrap();
+    let xs = vec![FilletSurfaceGeneratorType::Circular; 3];
+    let mut s = FilletSession::new(&mut k, &mut b).unwrap();
+    s.prepare_per_edge_constant_radius(&mut k, &edges, &radii, &xs, 1, 1.0)
+        .unwrap();
+    if let Some(asked) = asked {
+        s.set_set_back_fill(v, asked, 0.0, false);
+    }
+    s.create_corners(&k, None).unwrap();
+    let result = s.do_filleting(&mut k, None);
+    (result, s.fit_setback(), v)
+}
+
+/// Rounds of 2, 3 and 4 at a box corner: the rule's setbacks, max(1.5 r, crossing + r / 4),
+/// are 4.5, 4.75 and 6, and their fill is convex only from 1.056 times them (`certified_scale`'s
+/// own test, which also holds them there and finds no scale). The box's edges are 5, 5.5 and 7
+/// long, so less the quarter radius kept free they are exactly the rule's setbacks: each fits
+/// and none can grow. No setback is certified: refused at the corner's vertex, naming none.
+#[test]
+fn a_box_corner_with_no_room_for_a_convex_fill_is_refused_at_its_vertex() {
+    let (result, fit, v) = box_corner_rounded([5.0, 5.5, 7.0], [2.0, 3.0, 4.0], None);
+    let err = result.unwrap_err();
+    assert_eq!(err.sm_status(), Some(SM_ERR));
+    assert_eq!(fit, 0.0);
+    assert!(
+        matches!(
+            err,
+            SolidError::BlendRefused {
+                refusal: BlendRefusal::SetbackUncertified {
+                    vertex,
+                    why: SetbackUncertifiedWhy::ConvexFill,
+                },
+                ..
+            } if vertex == v
+        ),
+        "{err:?}"
+    );
+}
+
+/// Rounds of 3 at a box corner asked a setback of 3.5: the fill is convex only from 3.5595
+/// (1.017 times it, `issue_2365_nxn_setback_corners`), and the upright edge is 3.55 long. The
+/// setback asked fits there, the one that builds does not: refused at the corner's vertex,
+/// naming none.
+#[test]
+fn a_setback_that_builds_only_past_its_edge_is_refused_at_its_vertex() {
+    let (result, fit, v) = box_corner_rounded([40.0, 30.0, 3.55], [3.0; 3], Some(3.5));
+    let err = result.unwrap_err();
+    assert_eq!(err.sm_status(), Some(SM_ERR));
+    assert_eq!(fit, 0.0);
+    assert!(
+        matches!(
+            err,
+            SolidError::BlendRefused {
+                refusal: BlendRefusal::SetbackUncertified {
+                    vertex,
+                    why: SetbackUncertifiedWhy::PastRoom,
+                },
+                ..
+            } if vertex == v
+        ),
+        "{err:?}"
+    );
 }
 
 /// A setback asked with an ease past where a far corner cuts a round (#2835). The box's top
@@ -654,10 +892,12 @@ fn an_n_by_n_setback_that_overlaps_names_the_open_bound_less_the_margin() {
 }
 
 // #21435: the refusals before a round or chamfer is built solve the ball's sections along each
-// blended edge. Where every section along the edge is one section moved along it (a straight
-// edge between planes, a rim between coaxial faces), the regularity check does not search
-// between its 32 stations for a lower margin, and the break-through check reuses the cut
-// check's sections at the same stations. The counts are of `ball_section_at`'s solves.
+// blended edge. Where every section along the edge is one section moved rigidly along it (a
+// straight edge between planes, a rim between coaxial faces) and its rails stay inside both
+// faces' natural domains, the regularity check proves the whole interval from a single midpoint
+// section solve (with convex-hull domain enclosure), the cut check lifts one cached midpoint
+// section across all 32 stations, and the break-through check reuses that cached midpoint
+// section for its band events and stations. The counts are of `ball_section_at`'s solves.
 fn pick_near_edge(k: &Kernel, b: &Brep, q: Point3) -> EdgeId {
     b.edges()
         .ids()
@@ -702,9 +942,9 @@ fn block(k: &mut Kernel) -> Brep {
 }
 
 /// A 40 x 30 x 20 block's top front edge rounded r 2 and chamfered 2: a straight edge between
-/// planes. The ball's regularity is judged at the 32 stations and the cut check solves the same
-/// 32; the search for the least margin between them (84 more) does not run, as every section
-/// is the first moved along the edge. 148 on main.
+/// planes. Translational symmetry solves one midpoint section for `ball_is_regular` (certified
+/// over the full edge interval) and one cached midpoint section for `band_sections`, lifted
+/// rigidly to all 32 cut-check stations (`1 + 1 = 2`; 64 after #21435, 148 before).
 #[test]
 fn a_block_edge_skips_the_search_between_its_stations() {
     for (xsect, lost) in [(1, (1.0 - PI / 4.0) * 4.0), (0, 2.0)] {
@@ -716,12 +956,14 @@ fn a_block_edge_skips_the_search_between_its_stations() {
             (v - want).abs() <= 1e-9 * want,
             "xsect {xsect}: {v} vs {want}"
         );
-        assert_eq!(sections, 2 * 32, "xsect {xsect}");
+        assert_eq!(sections, 1 + 1, "xsect {xsect}");
     }
 }
 
 /// A cylinder r 5, h 10, its top rim rounded r 1: a circle between a plane square to its axis
-/// and a coaxial cylinder, every section the first turned about the axis.
+/// and a coaxial cylinder, every section the first turned about the axis. Rotational symmetry
+/// solves one midpoint section for `ball_is_regular` and one for `band_sections` (`1 + 1 = 2`;
+/// 64 after #21435, 148 before).
 #[test]
 fn a_cylinder_rim_skips_the_search_between_its_stations() {
     let mut k = Kernel::default();
@@ -732,12 +974,13 @@ fn a_cylinder_rim_skips_the_search_between_its_stations() {
     let rho = 5.0 - (10.0 - 3.0 * pi) / (12.0 - 3.0 * pi);
     let want = pi * 250.0 - (1.0 - pi / 4.0) * 2.0 * pi * rho;
     assert!((v - want).abs() <= 1e-7 * want, "{v} vs {want}");
-    assert_eq!(sections, 2 * 32);
+    assert_eq!(sections, 1 + 1);
 }
 
 /// A boss r 5 on a 30 x 30 x 5 plate, its root rounded r 1: a concave circle between the
 /// plate's top and the coaxial boss. No cut or break-through check runs for a concave edge:
-/// the 32 stations and one more section. 117 on main.
+/// rotational symmetry solves one midpoint section for `ball_is_regular`, plus one rollover
+/// probe section at the boss cylinder's smooth seam (`1 + 1 = 2`; 33 after #21435, 117 before).
 #[test]
 fn a_boss_root_skips_the_search_between_its_stations() {
     let mut k = Kernel::default();
@@ -745,13 +988,15 @@ fn a_boss_root_skips_the_search_between_its_stations() {
     let boss = create_cylinder(&mut k, Point3::new(0.0, 0.0, 5.0), 5.0, 5.0).unwrap();
     let b = boolean_union(&mut k, plate, boss).unwrap();
     let (sections, _) = blend(&mut k, b, &[Point3::new(5.0, 0.0, 5.0)], 1.0, 1);
-    assert_eq!(sections, 32 + 1);
+    assert_eq!(sections, 1 + 1);
 }
 
 /// The block over a pocket cut up from below to 5 under its top: the pocket's faces share no
-/// edge with the blended faces, so the break-through check judges the round's sections too. It
-/// reuses the cut check's 32 (the same stations, solved from the same guesses), solving only
-/// its own stations between the band's events.
+/// edge with the blended faces, so the break-through check judges the round's sections too.
+/// Translational symmetry solves one midpoint section for `ball_is_regular` and one cached
+/// midpoint section for `band_sections`; `band_breaks_through` reuses that cached midpoint
+/// section for both `band_with_events` and all 32 + event-interval stations (`1 + 1 + 0 = 2`;
+/// 66 after #21435, 182 before).
 #[test]
 fn the_break_through_check_reuses_the_cut_check_s_sections() {
     let mut k = Kernel::default();
@@ -761,13 +1006,14 @@ fn the_break_through_check_reuses_the_cut_check_s_sections() {
     let (sections, v) = blend(&mut k, b, &[Point3::new(20.0, 0.0, 20.0)], 2.0, 1);
     let want = 24000.0 - 30.0 * 20.0 * 15.0 - 40.0 * (1.0 - PI / 4.0) * 4.0;
     assert!((v - want).abs() <= 1e-9 * want, "{v} vs {want}");
-    // the regularity's 32, the cut check's 32 and 2 of the break-through check's own; 182 on
-    // main (116, 32 and 34)
-    assert_eq!(sections, 32 + 32 + 2);
+    // 1 for ball_is_regular, 1 cached midpoint for band_sections reused by band_breaks_through
+    // (0 extra); was 66 (32 + 32 + 2) after #21435 and 182 (116 + 32 + 34) before.
+    assert_eq!(sections, 1 + 1);
 }
 
-/// A 40 x 40 x 10 plate with 3 x 3 holes r 2, every top rim rounded 0.5: 64 sections a rim.
-/// 148 a rim on main.
+/// A 40 x 40 x 10 plate with 3 x 3 holes r 2, every top rim rounded 0.5: 2 section solves a
+/// rim (`1` in `ball_is_regular` + `1` in `band_sections`, `2 * 9 = 18`; 64 a rim after
+/// #21435, 148 a rim before).
 #[test]
 fn hole_rims_skip_the_search_between_their_stations() {
     let n = 3;
@@ -783,5 +1029,83 @@ fn hole_rims_skip_the_search_between_their_stations() {
         }
     }
     let (sections, _) = blend(&mut k, b, &rims, 0.5, 1);
-    assert_eq!(sections, 2 * 32 * rims.len() as u64);
+    assert_eq!(sections, 2 * rims.len() as u64);
+}
+
+/// #25320: a sharp notch corner's round crosses the cylinder/boss's G1 seam.
+/// Expected volumes are the issue's independent Green-theorem arc integrals,
+/// multiplied by the notch depth 2, rather than measurements of this construction.
+#[test]
+fn notch_round_crosses_tangent_boss_seam() {
+    let mut k = kernel(|_| {});
+    let cy = det::sqrt(24.0_f64 * 24.0 - 7.0 * 7.0);
+    let t = det::atan2(cy, 7.0);
+    let tx = 20.0 * 7.0 / 24.0;
+    let ty = 20.0 * cy / 24.0;
+    let curves = [
+        line((3.0, 24.0), (3.0, cy)),
+        arc((7.0, cy), 4.0, PI, PI + t),
+        line((tx, ty), (0.75 * tx, 0.75 * ty)),
+        arc((0.0, 0.0), 15.0, t, PI - t),
+        line((-0.75 * tx, 0.75 * ty), (-tx, ty)),
+        arc((-7.0, cy), 4.0, -t, 0.0),
+        line((-3.0, cy), (-3.0, 24.0)),
+        line((-3.0, 24.0), (3.0, 24.0)),
+    ];
+    let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+    let boss = create_linear_sweep(&mut k, &refs, Vec3::new(0.0, 0.0, -1.0), 20.0, true).unwrap();
+    let cylinder = create_cylinder(&mut k, Point3::new(0.0, 0.0, -20.0), 20.0, 20.0).unwrap();
+    let body = boolean_union(&mut k, cylinder, boss).unwrap();
+    // For the near notch/cylinder intersection at angle a = t - S/20, the
+    // notch centre is at a - alpha: the cosine rule gives cos(alpha) =
+    // (20^2 + 21^2 - 4^2)/(2*20*21). The section does not depend on z.
+    let alpha = det::acos(825.0 / 840.0);
+    for (separation, radius, expected) in [
+        (1.0, 0.5, 25663.545616668),
+        (0.2, 0.5, 25663.549470859),
+        (0.05, 0.5, 25663.554842475),
+        (0.2, 0.3, 25663.585996346),
+    ] {
+        let angle = t - separation / 20.0;
+        let centre_angle = angle - alpha;
+        let notch = create_cylinder(
+            &mut k,
+            Point3::new(
+                21.0 * det::cos(centre_angle),
+                21.0 * det::sin(centre_angle),
+                -2.0,
+            ),
+            4.0,
+            2.0,
+        )
+        .unwrap();
+        let mut rounded =
+            boolean_difference(&mut k, body.clone_standing_for_self().unwrap(), notch).unwrap();
+        let before = volume(&k, &mut rounded);
+        assert!(
+            (before - 25663.610291635).abs() < 1e-5,
+            "S={separation}: unrounded volume {before}"
+        );
+        let e = pick(
+            &k,
+            &rounded,
+            [20.0 * det::cos(angle), 20.0 * det::sin(angle), -1.0],
+        );
+        fillet_edges(&mut k, &mut rounded, &[e], radius, 1, 1, 1.0).unwrap();
+        let after = volume(&k, &mut rounded);
+        assert!(
+            (after - expected).abs() < 1e-5,
+            "S={separation}, r={radius}: rounded volume {after}, expected {expected}"
+        );
+        let validation = solidcore::topology::brep::validation::check_brep(
+            &mut k,
+            &mut rounded,
+            solidcore::topology::brep::validation::CheckLevel::Level2,
+        )
+        .unwrap();
+        assert!(
+            validation.lines().is_empty(),
+            "S={separation}, r={radius}: {validation:?}"
+        );
+    }
 }

@@ -416,6 +416,14 @@ impl CurveMemoKey {
         })
     }
 
+    /// This key with the owner zone tolerance `zone_tol_3d` a build was given.
+    pub(crate) fn with_owner_zone_tol(self, zone_tol_3d: Option<f64>) -> Self {
+        Self {
+            owner_zone_tol_bits: zone_tol_3d.map(f64::to_bits),
+            ..self
+        }
+    }
+
     /// The kernel part of a memo key, for any memo of a build that reads `k` only
     /// through its tolerances and context scalars; `None` when the memo is off.
     pub(crate) fn of_kernel(k: &Kernel) -> Option<Self> {
@@ -434,6 +442,63 @@ impl CurveMemoKey {
             fixes: k.fixes,
             owner_zone_tol_bits: None,
         })
+    }
+
+    /// [`Self::of_kernel`] without the Boolean flag, for a memo of work that never reads it:
+    /// the edge/face gap samples ([`crate::topology::edgeuse::p3::fit_tolerance`],
+    /// [`crate::topology::edgeuse::p1::calc_max_edge_face_gap`]) evaluate the edge's curve and
+    /// drop its points on the face's surface, and no evaluation or drop reads
+    /// `Context::doing_boolean` (only Boolean, split, trim, stitch and primitive-building
+    /// steps do). So a Boolean's kernel finds the gaps its operand's check measured.
+    pub(crate) fn of_kernel_outside_boolean(k: &Kernel) -> Option<Self> {
+        Self::of_kernel(k).map(|key| Self {
+            context_flags: [false],
+            ..key
+        })
+    }
+
+    /// Not upstream: writes every field of this key into `d` bit for bit as structured
+    /// binary words (destructured exhaustively so adding a field cannot silently drop it
+    /// from memo digests). Replaces formatting a multi-kilobyte `Debug` string on every
+    /// memo lookup.
+    pub(crate) fn write_debug(&self, _k: &Kernel, d: &mut crate::geom::content::Digest) {
+        let Self {
+            tolerances:
+                crate::kernel::Tolerances {
+                    zone_tol_3d,
+                    xsect_tol_3d,
+                    approx_tol_3d,
+                    ang_tol_deg,
+                    tol_gap_gain,
+                    model_size_estimate,
+                    large_small_size_ratio,
+                },
+            context_bits,
+            context_flags,
+            fixes,
+            owner_zone_tol_bits,
+        } = *self;
+        d.tag(0x434D_4B31);
+        d.f64(zone_tol_3d);
+        d.f64(xsect_tol_3d);
+        d.f64(approx_tol_3d);
+        d.f64(ang_tol_deg);
+        d.f64(tol_gap_gain);
+        d.f64(model_size_estimate);
+        d.f64(large_small_size_ratio);
+        for bits in context_bits {
+            d.u64(bits);
+        }
+        for flag in context_flags {
+            d.bool(flag);
+        }
+        d.usize(crate::kernel::UpstreamFixes::NAMES.len());
+        let flag_count = fixes.for_each_flag_word(|word| d.u64(word));
+        d.usize(flag_count);
+        d.bool(owner_zone_tol_bits.is_some());
+        if let Some(bits) = owner_zone_tol_bits {
+            d.u64(bits);
+        }
     }
 }
 
@@ -481,6 +546,25 @@ struct CurveMemoEntry {
     cache: CurveCache<()>,
 }
 
+/// What the tessellation of a UV trim curve in a trimmed surface cache's tree build
+/// reads besides the curve (not upstream, T-5008): the kernel key with the owner zone
+/// tolerance, and the off-axis tolerance the cache's domain gives
+/// ([`crate::surface::trim_srf_cache`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct TrimTessellationKey {
+    pub(crate) kernel: CurveMemoKey,
+    pub(crate) off_axis_tolerance_bits: u64,
+}
+
+/// The memo's slots: the [`make_curve_cache`] build and, for a UV trim curve, the
+/// tessellation a trimmed surface cache's tree build made of it (a different build of
+/// the same curve, so it has a slot of its own).
+#[derive(Debug, Default)]
+struct CurveMemoSlots {
+    build: Option<CurveMemoEntry>,
+    trim: Option<(TrimTessellationKey, Arc<CurveCache<()>>)>,
+}
+
 /// The memo of a curve's [`CurveCache`] (not upstream; upstream keeps the cache in
 /// `SmCacheMgr`, keyed by the curve object). It lives in the [`Curve`] value: a clone
 /// shares it (same geometry, same cache), an edit through `&mut Curve` replaces it with
@@ -490,7 +574,7 @@ struct CurveMemoEntry {
 /// auto-trait bound ([`Curve`] is `Send` and not `Sync`, as without it) and needs no
 /// `unsafe`.
 #[derive(Default)]
-pub(crate) struct CurveMemo(OnceLock<Arc<Mutex<Option<CurveMemoEntry>>>>);
+pub(crate) struct CurveMemo(OnceLock<Arc<Mutex<CurveMemoSlots>>>);
 
 impl core::fmt::Debug for CurveMemo {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -513,6 +597,15 @@ impl CurveMemo {
         Self(shared)
     }
 
+    /// Whether `other` shares this memo: a clone of the same curve value, with no edit
+    /// of either since (an edit replaces the memo, [`Curve::kind_mut`]).
+    pub(crate) fn is_shared_with(&self, other: &Self) -> bool {
+        match (self.0.get(), other.0.get()) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
     /// The memoised cache for `key`, as a copy naming `handle`.
     fn lookup<O: Copy + PartialEq>(
         &self,
@@ -524,6 +617,7 @@ impl CurveMemo {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         entry
+            .build
             .as_ref()
             .filter(|e| e.key == *key)
             .and_then(|e| e.cache.retag(handle))
@@ -536,7 +630,12 @@ impl CurveMemo {
         let entry = slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let tree = entry.as_ref().filter(|e| e.key == *key)?.cache.tree()?;
+        let tree = entry
+            .build
+            .as_ref()
+            .filter(|e| e.key == *key)?
+            .cache
+            .tree()?;
         tree.node(tree.top_node()?).ok().map(|n| n.bbox)
     }
 
@@ -545,7 +644,46 @@ impl CurveMemo {
         let mut entry = slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *entry = Some(CurveMemoEntry { key: *key, cache });
+        entry.build = Some(CurveMemoEntry { key: *key, cache });
+    }
+
+    /// The memoised trim curve tessellation for `key`, shared (not copied).
+    pub(crate) fn trim_tessellation(
+        &self,
+        key: &TrimTessellationKey,
+    ) -> Option<Arc<CurveCache<()>>> {
+        let slot = self.0.get()?;
+        let entry = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entry
+            .trim
+            .as_ref()
+            .filter(|(kept, _)| kept == key)
+            .map(|(_, cache)| Arc::clone(cache))
+    }
+
+    /// The memoised trim curve tessellation, whatever its key (tests).
+    #[cfg(test)]
+    pub(crate) fn trim_tessellation_for_tests(&self) -> Option<Arc<CurveCache<()>>> {
+        let slot = self.0.get()?;
+        let entry = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entry.trim.as_ref().map(|(_, cache)| Arc::clone(cache))
+    }
+
+    /// Memoises the trim curve tessellation `cache` for `key`.
+    pub(crate) fn store_trim_tessellation(
+        &self,
+        key: &TrimTessellationKey,
+        cache: &Arc<CurveCache<()>>,
+    ) {
+        let slot = self.0.get_or_init(Arc::default);
+        let mut entry = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entry.trim = Some((*key, Arc::clone(cache)));
     }
 }
 
@@ -3543,7 +3681,7 @@ mod tests {
         fn snapshot(curve: &Curve) -> Snapshot {
             let slot = curve.memo().0.get()?;
             let state = slot.lock().unwrap();
-            let entry = state.as_ref().map(|e| {
+            let entry = state.build.as_ref().map(|e| {
                 (
                     e.key,
                     e.cache.spans().as_ptr() as usize,
@@ -3624,5 +3762,54 @@ mod tests {
         let error = is_arc_base(&query, &unevaluable(), |_, _| Ok(false), 10, 1e-6).unwrap_err();
         assert!(matches!(error, SolidError::OutOfFuel { operation, .. }
             if operation == "curve::curve::p5::is_arc_base"));
+    }
+
+    #[test]
+    fn curve_memo_key_binary_digest_distinguishes_every_field_and_fix_flag() {
+        let digest_of = |k: &Kernel, key: CurveMemoKey| {
+            let mut d = crate::geom::content::Digest::new();
+            key.write_debug(k, &mut d);
+            d.finish()
+        };
+
+        let k = Kernel::default();
+        let base_key = CurveMemoKey::of_kernel(&k).unwrap();
+        let base = digest_of(&k, base_key);
+
+        // Determinism across repeated calls.
+        assert_eq!(base, digest_of(&k, base_key));
+
+        // Signed zero distinction on tolerances and owner zone tolerance.
+        let mut neg_zero = base_key;
+        neg_zero.tolerances.zone_tol_3d = 0.0;
+        let d_pos = digest_of(&k, neg_zero);
+        neg_zero.tolerances.zone_tol_3d = -0.0;
+        let d_neg = digest_of(&k, neg_zero);
+        assert_ne!(d_pos, d_neg);
+
+        // None vs Some(0.0) on owner_zone_tol_bits.
+        assert_ne!(base, digest_of(&k, base_key.with_owner_zone_tol(Some(0.0))));
+        assert_ne!(
+            digest_of(&k, base_key.with_owner_zone_tol(Some(0.0))),
+            digest_of(&k, base_key.with_owner_zone_tol(Some(-0.0)))
+        );
+
+        // Each context bit and doing_boolean flag changes the digest.
+        for i in 0..base_key.context_bits.len() {
+            let mut changed = base_key;
+            changed.context_bits[i] ^= 1;
+            assert_ne!(base, digest_of(&k, changed), "context_bits[{i}]");
+        }
+        let mut flipped_bool = base_key;
+        flipped_bool.context_flags[0] = !flipped_bool.context_flags[0];
+        assert_ne!(base, digest_of(&k, flipped_bool));
+
+        // Flipping every single UpstreamFixes flag produces a distinct digest from base.
+        for &name in crate::kernel::UpstreamFixes::NAMES {
+            let mut changed = base_key;
+            let flag = changed.fixes.flag_mut(name).unwrap();
+            *flag = !*flag;
+            assert_ne!(base, digest_of(&k, changed), "UpstreamFixes::{name}");
+        }
     }
 }

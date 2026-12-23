@@ -1,5 +1,6 @@
 //! New-design defaults, with inline precision specimens.
 use super::*;
+use solidcraft_engine::doc::{display_units, expr};
 use solidcraft_ui_kit::BackingTooltipExt as _;
 
 pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
@@ -8,7 +9,12 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         "ui.units_of_new_designs",
         "ui.length_decimals",
         "ui.angle_decimals",
+        "ui.mass_unit",
+        "ui.mass_decimals",
         "prefs.parameter_list_rows",
+        "prefs.grid_match_design_unit",
+        "prefs.grid_step",
+        "prefs.grid_unit",
         "prefs.origin_plane_names",
         "prefs.origin_plane_size",
         "prefs.stand_up_unknown",
@@ -72,6 +78,28 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     });
                     ui.add_space(t.space_6);
                     ui_kit::settings_precision_sample(ui, &format!("{:.*}°", usize::from(app.preferences.angle_decimals.min(6)), 45.0));
+                });
+                ui_kit::row(ui, tr!(app, "ui.mass_unit"), |ui| {
+                    let units = mass_units();
+                    // Another saved unit shows as kilograms, as `show_mass` reads it.
+                    let default = units.iter().position(|u| *u == expr::Kind::Mass.default_unit()).unwrap_or(0);
+                    let mut selected = units.iter().position(|u| *u == app.preferences.mass_unit).unwrap_or(default);
+                    ui_kit::segmented(ui, &mut selected, &units, ui_kit::Segments { intrinsic: true, ..Default::default() });
+                    if let Some(unit) = units.get(selected)
+                        && app.preferences.mass_unit != *unit
+                    {
+                        app.preferences.mass_unit = (*unit).into();
+                    }
+                });
+                ui_kit::row(ui, tr!(app, "ui.mass_decimals"), |ui| {
+                    ui.scope(|ui| {
+                        ui.spacing_mut().interact_size.x = t.space_24 * 2.0 + t.space_8;
+                        // Up to what `ui.prefs` accepts, so drawing the page never changes a saved value.
+                        let response = ui_kit::whole_number_field(ui, &mut app.preferences.mass_decimals, 0..=display_units::MAX_DECIMALS, "");
+                        crate::scenario::publish_target("prefs:mass_decimals", response.rect);
+                    });
+                    ui.add_space(t.space_6);
+                    ui_kit::settings_precision_sample(ui, &show_mass(app, 9420.0));
                 });
                 ui_kit::settings_row_help(ui, tr!(app, "prefs.parameter_list_rows"), tr!(app, "prefs.parameter_list_rows_tip"), |ui| {
                     let response = ui_kit::named_control(ui, tr!(app, "prefs.design_tools.rows"), |ui| {
@@ -146,8 +174,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     ("ui.template_for_new_assembly_drawings", "pref_assembly_drawing_template", &mut p.assembly_drawing_template, true),
                 ] {
                     let file = super::is_template_file(chosen).then(|| chosen.clone());
-                    let mut names: Vec<String> =
-                        template::BUILT_INS.iter().copied().filter(|name| super::is_template_for(name, assembly)).map(str::to_string).collect();
+                    let mut names: Vec<String> = super::templates_for(assembly).into_iter().map(str::to_string).collect();
                     let mut titles: Vec<String> = names.iter().filter_map(|name| template::title(name)).collect();
                     if let Some(file) = &file {
                         let shown = std::path::Path::new(file).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| file.clone());
@@ -179,7 +206,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     });
                 }
                 if let Some(assembly) = browse {
-                    app.pick_open_for(&["scdwg", "json"], move |app, path| {
+                    app.pick_open_for(&[solidcraft_engine::io::TEMPLATE_EXT, solidcraft_engine::io::DRAWING_EXT, "json"], move |app, path| {
                         // Preferences closed (Cancel or OK) while the dialog was open: its answer
                         // belongs to nothing any more.
                         if !app.prefs_window.shell.open {
@@ -192,6 +219,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 }
                 let label = tr!(app, "ui.sheet_page.colour").to_owned();
                 ui_kit::row(ui, &label, |ui| crate::drawing_sheet_page::colour_choice(app, ui));
+                crate::drawing_sheet_page::line_colour_rows(app, ui);
                 let label = tr!(app, "ui.drawing_sheets.visibility").to_string();
                 ui_kit::row(ui, &label, |ui| crate::drawing_workspace::sheets_visibility_choice(app, ui));
                 setting::drawing_calibration(app, ui);
@@ -278,9 +306,8 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         export_name(app, ui, label_width);
         folders(app, ui, label_width);
         origin_plane_names(app, ui, label_width);
+        viewport_grid(app, ui, label_width);
         ui_kit::settings_section(ui, "forms", tr!(app, "prefs.forms"), |ui| {
-            let response = setting::forms_compact_editor(app, ui).backing_on_hover_text(tr!(app, "prefs.forms_compact_editor_help"));
-            crate::scenario::publish_target("prefs:forms_compact_editor", response.rect);
             let response = setting::forms_drag_feedback(app, ui).backing_on_hover_text(tr!(app, "prefs.forms_drag_feedback_help"));
             crate::scenario::publish_target("prefs:forms_drag_feedback", response.rect);
             if cfg!(not(target_arch = "wasm32")) {
@@ -396,6 +423,14 @@ fn export_name(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
                 ui_kit::help_icon(ui, tr!(app, "ui.glb_export_hierarchy_help"));
             }
         });
+        // STEP assembly export occurrence `:n` index suffixes (#31153).
+        ui.horizontal_wrapped(|ui| {
+            let response = setting::step_export_instance_suffix(app, ui);
+            crate::scenario::publish_target("prefs:step_export_instance_suffix", response.rect);
+            if !crate::ui_kit::settings_search::suppress_chrome(ui) {
+                ui_kit::help_icon(ui, tr!(app, "ui.step_export_instance_suffix_help"));
+            }
+        });
     });
 }
 
@@ -467,6 +502,46 @@ fn folder_row(app: &mut SolveApp, ui: &mut egui::Ui, folder: Folder) {
             }
             let (_, response) = ui_kit::text_field_reserving(ui, folder.value(&mut app.preferences), &hint, 0.0);
             crate::scenario::publish_target(&format!("prefs:{name}"), response.rect);
+        });
+    });
+}
+
+fn viewport_grid(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
+    ui_kit::settings_section(ui, "viewport_grid", tr!(app, "prefs.grid"), |ui| {
+        ui_kit::settings_form(ui, label_width, |ui| {
+            let match_unit =
+                ui_kit::row(ui, tr!(app, "prefs.grid_match_design_unit"), |ui| ui_kit::checkbox(ui, "", &mut app.preferences.grid_match_design_unit))
+                    .backing_on_hover_text(tr!(app, "prefs.grid_match_design_unit_hint"));
+            crate::scenario::publish_target("prefs:grid_match_design_unit", match_unit.rect);
+            ui_kit::row(ui, tr!(app, "prefs.grid_unit"), |ui| {
+                let shown = crate::prefs::grid_length_unit(&app.preferences, &app.session.doc.units);
+                let mut selected = UNITS.iter().position(|u| **u == *shown).unwrap_or(0);
+                ui.add_enabled_ui(!app.preferences.grid_match_design_unit, |ui| {
+                    if ui_kit::segmented(
+                        ui,
+                        &mut selected,
+                        UNITS,
+                        ui_kit::Segments {
+                            intrinsic: true,
+                            targets: &[
+                                "prefs:grid_units:mm",
+                                "prefs:grid_units:cm",
+                                "prefs:grid_units:m",
+                                "prefs:grid_units:in",
+                                "prefs:grid_units:ft",
+                            ],
+                            ..Default::default()
+                        },
+                    ) && let Some(unit) = UNITS.get(selected)
+                    {
+                        app.preferences.grid_units = (*unit).into();
+                    }
+                })
+                .response
+            })
+            .backing_on_hover_text(tr!(app, "prefs.grid_unit_hint"));
+            ui_kit::row(ui, tr!(app, "prefs.grid_step"), |ui| ui_kit::whole_number_field(ui, &mut app.preferences.grid_subdivisions, 2..=1000, ""))
+                .backing_on_hover_text(tr!(app, "prefs.grid_subdivisions_hint"));
         });
     });
 }

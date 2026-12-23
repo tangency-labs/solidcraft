@@ -12,6 +12,9 @@ use solidcraft_ui_registry as registry;
 struct NoAppHost {
     navigation: NavigationSettings,
     window: State<NavigationSettings>,
+    /// The host has an editor for the radial menu, and how often the page asked for it.
+    radial_editor: bool,
+    radial_editor_opened: usize,
 }
 
 impl Host for NoAppHost {
@@ -40,6 +43,12 @@ impl PrefsHost for NoAppHost {
     }
     fn set_navigation(&mut self, settings: NavigationSettings) {
         self.navigation = settings;
+    }
+    fn has_radial_menu_editor(&self) -> bool {
+        self.radial_editor
+    }
+    fn open_radial_menu_editor(&mut self) {
+        self.radial_editor_opened += 1;
     }
 }
 
@@ -153,4 +162,29 @@ fn restore_defaults_resets_the_navigation_page_and_cancel_returns_to_the_snapsho
     assert_eq!(host.navigation, NavigationSettings::default(), "Cancel puts the snapshot back");
     assert!(!host.window.open);
     assert!(press(&mut host, PAGES, Button::Ok).is_ok());
+}
+
+#[test]
+fn customize_shows_only_where_the_host_has_a_radial_menu_editor_and_opens_it() {
+    let (ctx, mut host) = opened();
+    assert!(registry::rect_of("prefs:radial_customize").is_none(), "this host has no editor");
+    host.radial_editor = true;
+    // A search brings the row into view: the page is taller than the window.
+    host.window.filter = "radial".into();
+    for _ in 0..3 {
+        frame(&ctx, &mut host, Vec::new());
+    }
+    click(&ctx, &mut host, "prefs:radial_customize");
+    assert_eq!(host.radial_editor_opened, 1);
+    assert_eq!(host.navigation, NavigationSettings::default(), "opening the editor changes no setting");
+}
+
+#[test]
+fn the_legend_shows_catias_tap_until_the_middle_button_is_the_users_own() {
+    let mut s = NavigationSettings::default();
+    s.choose_preset(nav_preset("catia"));
+    let zooms = |s: &NavigationSettings| mapping_rows(s).into_iter().filter(|(keys, _)| keys.len() == 3).count();
+    assert_eq!(zooms(&s), 1, "middle, a side button, tap");
+    s.nav_button_map.insert("middle".into(), "orbit".into());
+    assert_eq!(zooms(&s), 0);
 }

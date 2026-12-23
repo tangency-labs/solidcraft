@@ -97,7 +97,7 @@ use super::p4::{
     create_coons_boundary_crvs, create_cross_boundary_deriv_crv, rotation_rate_of_change,
     sweep_cross_tangent_crv, CoonsBoundary, Mat3, ZSource,
 };
-use super::p5::{create_skin_srf_boundary_continuity, BoundaryContinuity, SkinBoundaryOptions};
+use super::p5::{skin_sweep_stations, BoundaryContinuity, SkinBoundaryOptions};
 
 const OP_SWEEP: &str = "nurbs::srf_adv::p6::create_sweep_scale";
 const OP_FILL: &str = "nurbs::srf_adv::p6::fill_n_sided_hole";
@@ -383,7 +383,7 @@ fn weight_section(c: &mut Curve, wt: f64, rat_c: bool) {
 ///
 /// # Errors
 ///
-/// [`NurbsFailure::Input`] for a degree-1 trajectory that is not a line; errors of the
+/// [`NurbsFailure::BentLinearTrajectory`] for a degree-1 trajectory that is not a line; errors of the
 /// called routines; `InvalidInput` for the cases listed in the module notes.
 pub fn create_sweep_scale(
     cur_t: &Curve,
@@ -415,7 +415,7 @@ pub struct SweepTrace {
 
 /// Whether the first or the last control point of the placed sections stays within
 /// `MODEL_TOL` along the piece: the chord length G1 skinning rescales by is then no
-/// magnitude (`create_skin_srf_boundary_continuity` measures the same polygons).
+/// magnitude (`skin_sweep_stations` measures the same polygons).
 fn profile_end_is_fixed(sections: &[Curve]) -> Result<bool> {
     let mut first = Vec::new();
     let mut last = Vec::new();
@@ -508,7 +508,7 @@ fn sweep_scale(
     let seg_pbnds: Vec<LinearSeg> = if pt == 1 {
         // Error check: curT better be linear.
         if !cur_t.is_line(MODEL_TOL) {
-            return Err(SolidError::nurbs(OP, NurbsFailure::Input));
+            return Err(SolidError::nurbs(OP, NurbsFailure::BentLinearTrajectory));
         }
         let (start, end) = cur_t.param_bounds();
         match cur_s {
@@ -932,8 +932,9 @@ fn sweep_scale(
                 dir: Direction::V,
                 ts: Some(sp.clone()),
                 kns: None,
+                homogeneous_spacing: false,
             };
-            let s2 = create_skin_srf_boundary_continuity(&mut sects1, &mut o1)?;
+            let s2 = skin_sweep_stations(&mut sects1, &mut o1)?;
             let mut o2 = SkinBoundaryOptions {
                 der: Some([Some(ds1), Some(de1)]),
                 cmp: true,
@@ -945,8 +946,9 @@ fn sweep_scale(
                 dir: Direction::V,
                 ts: Some(sp.clone()),
                 kns: None,
+                homogeneous_spacing: false,
             };
-            let s3 = create_skin_srf_boundary_continuity(&mut sects2, &mut o2)?;
+            let s3 = skin_sweep_stations(&mut sects2, &mut o2)?;
             join(&s2, &s3, Direction::U, MODEL_TOL)?
         } else {
             let ct10 =
@@ -998,8 +1000,9 @@ fn sweep_scale(
                 dir: Direction::V,
                 ts,
                 kns: None,
+                homogeneous_spacing: false,
             };
-            create_skin_srf_boundary_continuity(&mut sects1, &mut o)?
+            skin_sweep_stations(&mut sects1, &mut o)?
         };
 
         // Merge surfaces.
@@ -2008,7 +2011,7 @@ mod tests {
         let r = create_sweep_scale(&t, &section(), Vec3::Z, &SweepScaleOptions::default());
         assert!(matches!(
             r,
-            Err(ref e) if matches!(e.nurbs_failure(), Some(NurbsFailure::Input))
+            Err(ref e) if matches!(e.nurbs_failure(), Some(NurbsFailure::BentLinearTrajectory))
         ));
     }
 

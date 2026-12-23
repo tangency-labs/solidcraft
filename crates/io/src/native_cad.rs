@@ -1,5 +1,5 @@
 //! Other CAD formats read through [cadmpeg](https://github.com/cadmpeg/cadmpeg): FreeCAD
-//! `.FCStd` files are read, and Rhino `.3dm` and OpenUSD files read and written
+//! `.FCStd` and Creo `.prt`/`.asm` files are read, and Rhino `.3dm` and OpenUSD files read and written
 //! ([`usd`], [`cadmpeg_export`]); STEP and IGES files are read when the cadmpeg reader is
 //! chosen ([`cadmpeg_step_records`], [`cadmpeg_iges_records`]) and written through it. cadmpeg decodes the file into its neutral model (CADIR). By default
 //! cadmpeg's STEP writer restates that as STEP, which the Import feature then reads and keeps like
@@ -7,9 +7,14 @@
 //! switch "Import with cadmpeg", off by default) the model is read straight into B-rep records
 //! ([`native_cad_records`]) and the Import feature keeps those records, with no STEP text in between.
 //!
-//! Only codecs for open formats are compiled in (the workspace enables cadmpeg-registry's
-//! `fcstd`, `iges`, `rhino`, `step` and `usd` features alone). cadmpeg's codecs for commercial formats, and its
-//! `sat` codec (a ShapeManager stream decoder that reads ACIS as one dialect), are not built.
+//! Only the codecs SolidCraft reads with are compiled in (cadmpeg-registry's `creo`, `fcstd`,
+//! `iges`, `rhino`, `step` and `usd` features alone). cadmpeg's other codecs for commercial formats,
+//! and its `sat` codec (a ShapeManager stream decoder that reads ACIS as one dialect), are not built.
+//!
+//! A Creo file always takes the records route ([`native_cad_records`]): an assembly's parts are
+//! files of their own, read from the assembly's folder where there is one (not in the browser),
+//! and placed as the assembly places them. Creo saves each version as its own file (`part.prt.3`):
+//! the version is not part of the extension ([`cad_extension`]).
 //!
 //! Every file is decoded, and every model read into records, by `crates/cadmpeg`
 //! ([`solidcraft_cadmpeg::import`], and `solidcraft_cadmpeg::staged` for the routes that have not
@@ -19,11 +24,65 @@
 //! compare with our own STEP reader, without changing that reader.
 
 /// File extensions read through cadmpeg (lower case).
-pub const NATIVE_CAD_EXTS: [&str; 2] = ["fcstd", "3dm"];
+pub const NATIVE_CAD_EXTS: [&str; 4] = ["fcstd", "3dm", "prt", "asm"];
 
-/// Is this a FreeCAD or Rhino file name (any case)?
+/// Creo's extensions (lower case): a part and an assembly.
+const CREO_EXTS: [&str; 2] = ["prt", "asm"];
+
+/// A file name's extension, lower case, as a format is chosen by it: a Creo version number after
+/// it (`part.prt.3`, `top.ASM.12`) is not the extension. `None` without one.
+pub fn cad_extension(path: &str) -> Option<String> {
+    let path = std::path::Path::new(path);
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    if !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_digit()) {
+        let inner = std::path::Path::new(path.file_stem()?).extension()?.to_str()?.to_ascii_lowercase();
+        if CREO_EXTS.contains(&inner.as_str()) {
+            return Some(inner);
+        }
+    }
+    Some(ext)
+}
+
+/// `file` without a Creo version number after its extension: `part.prt.3` is `part.prt`; any
+/// other name is itself.
+pub fn creo_unversioned(file: &str) -> String {
+    match file.rsplit_once('.') {
+        Some((rest, version)) if !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit()) && is_creo_path(rest) => rest.to_string(),
+        _ => file.to_string(),
+    }
+}
+
+/// What a file dialog with wildcards lists for the extension `ext`, given as a pattern after `*.`:
+/// itself, and for a Creo one each version of a file too (`prt.1*` to `prt.9*`: `part.prt.12`). A
+/// version starts with a digit, so `part.prt.bak` is not listed.
+pub fn dialog_patterns(ext: &str) -> Vec<String> {
+    let versions = 1..=if CREO_EXTS.contains(&ext) { 9 } else { 0 };
+    std::iter::once(ext.to_string()).chain(versions.map(|digit| format!("{ext}.{digit}*"))).collect()
+}
+
+/// [`dialog_patterns`] for a dialog without wildcards (a browser's): the extension, and for a Creo
+/// one its first 99 versions (`prt.1` to `prt.99`). Later ones are under the dialog's "All files".
+pub fn dialog_extensions(ext: &str) -> Vec<String> {
+    let versions = 1..=if CREO_EXTS.contains(&ext) { 99 } else { 0 };
+    std::iter::once(ext.to_string()).chain(versions.map(|version| format!("{ext}.{version}"))).collect()
+}
+
+/// [`dialog_patterns`] for a dialog that goes by a name's last extension alone (macOS's): the
+/// extension, and for a Creo one its first 99 versions, which is all such a dialog sees of
+/// `part.prt.12`. It lists other files ending in such a number too; opening one says what it is not.
+pub fn dialog_last_extensions(ext: &str) -> Vec<String> {
+    let versions = 1..=if CREO_EXTS.contains(&ext) { 99 } else { 0 };
+    std::iter::once(ext.to_string()).chain(versions.map(|version: u32| version.to_string())).collect()
+}
+
+/// Is this a FreeCAD, Rhino or Creo file name (any case, a Creo version number allowed)?
 pub fn is_native_cad_path(path: &str) -> bool {
-    std::path::Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|e| NATIVE_CAD_EXTS.iter().any(|x| e.eq_ignore_ascii_case(x)))
+    cad_extension(path).is_some_and(|e| NATIVE_CAD_EXTS.contains(&e.as_str()))
+}
+
+/// Is this a Creo part or assembly file name (`.prt`, `.asm`, any case, a version number allowed)?
+pub fn is_creo_path(path: &str) -> bool {
+    cad_extension(path).is_some_and(|e| CREO_EXTS.contains(&e.as_str()))
 }
 
 /// Is this a FreeCAD file name (any case)?
@@ -70,7 +129,7 @@ const STEP_HEADER_ENDS: usize = 64;
 
 /// A STEP file's FILE_NAME originating system and preprocessor version and its FILE_DESCRIPTION,
 /// read by SolidCraft's own STEP parser from the file's HEADER section alone, so they are exactly
-/// what a read of the whole file with SolidCraft's reader gives. cadmpeg's STEP decoder (0.6.12)
+/// what a read of the whole file with SolidCraft's reader gives. cadmpeg's STEP decoder (0.7.0)
 /// checks the header and keeps none of it. The header ends at an `ENDSEC`; one inside a string or
 /// comment is not it, so each is tried in turn until the header parses. Empty when the start of
 /// the file holds no header that parses.
@@ -451,9 +510,9 @@ fn file_name(file: &str) -> String {
     std::path::Path::new(file).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| file.to_string())
 }
 
-/// `name`'s extension, lower case.
+/// `name`'s extension, lower case ([`cad_extension`]: a Creo version number is not it).
 fn extension(name: &str) -> String {
-    name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default()
+    cad_extension(name).unwrap_or_default()
 }
 
 /// `imported` as an import kept as B-rep records, with what cadmpeg could not bring over.
@@ -467,23 +526,70 @@ fn records_read(imported: solidcraft_cadmpeg::Imported) -> RecordsRead {
     }
 }
 
-/// Read a FreeCAD or Rhino file (`file` is its name) into an import kept as B-rep records,
-/// with what cadmpeg could not bring over, and whether its contents are a FreeCAD design: the
-/// contents say which of the two it is (a Rhino file can be called `.FCStd`), the name only where
-/// they do not. Panics inside cadmpeg or the reader become errors.
+/// Read a FreeCAD, Rhino or Creo file (`file` is its name; its path, for a Creo assembly whose
+/// parts are read from beside it) into an import kept as B-rep records, with what cadmpeg could
+/// not bring over, and whether its contents are a FreeCAD design: the contents say which format
+/// it is (a Rhino file can be called `.FCStd`), the name only where they do not. Panics inside
+/// cadmpeg or the reader become errors.
 pub fn native_cad_records(bytes: &[u8], file: &str) -> Result<RecordsRead, String> {
     use solidcraft_cadmpeg::Format;
-    let name = file_name(file);
+    let name = creo_unversioned(&file_name(file));
     let ext = extension(&name);
     if !NATIVE_CAD_EXTS.contains(&ext.as_str()) {
-        return Err(format!("{name}: not supported (FreeCAD .FCStd and Rhino .3dm only)"));
+        return Err(format!("{name}: not supported (FreeCAD .FCStd, Rhino .3dm and Creo .prt and .asm only)"));
     }
-    let format = match solidcraft_cadmpeg::detect(bytes) {
-        Some(f @ (Format::FreeCad | Format::Rhino)) => f,
+    let detected = solidcraft_cadmpeg::detect(bytes);
+    let format = match detected {
+        Some(f @ (Format::FreeCad | Format::Rhino | Format::Creo)) => f,
         _ if ext == "fcstd" => Format::FreeCad,
+        _ if CREO_EXTS.contains(&ext.as_str()) => Format::Creo,
         _ => Format::Rhino,
     };
-    solidcraft_cadmpeg::import(bytes, format, &cadmpeg_options(&name)).map(records_read).map_err(|e| e.to_string())
+    let options = solidcraft_cadmpeg::ImportOptions { siblings: creo_siblings(file), ..cadmpeg_options(&name) };
+    solidcraft_cadmpeg::import(bytes, format, &options).map(records_read).map_err(|e| {
+        // Other programs save parts and assemblies under the same extensions.
+        if format == Format::Creo && detected.is_none() { format!("{name}: not a Creo file, though it is named like one") } else { e.to_string() }
+    })
+}
+
+/// Where a Creo assembly at `file` reads the parts it places: the files in its folder, matched by
+/// the model name the assembly stores and the extension, any case, the highest version where
+/// Creo kept several (`bracket.prt.3` over `bracket.prt.2` and `bracket.prt`). The name comes
+/// from the file being read, so it is only compared with the names the folder lists, never joined
+/// onto a path. Each file is read under the import limit and, as the assembly itself is, within
+/// the folders the caller may read ([`crate::vfs`]). `None` without a folder, and in the browser,
+/// which has none.
+fn creo_siblings(file: &str) -> Option<solidcraft_cadmpeg::Siblings> {
+    let dir = creo_folder(file).filter(|dir| dir.is_dir() && dir.to_str().is_some_and(|d| crate::vfs::check(d).is_ok()))?;
+    Some(solidcraft_cadmpeg::Siblings(std::sync::Arc::new(move |object: &str, ext: &str| {
+        let object = object.to_ascii_lowercase();
+        let exts: &[&str] = if ext.is_empty() { &CREO_EXTS } else { &[ext] };
+        let mut best: Option<(u64, std::path::PathBuf, String)> = None;
+        for entry in std::fs::read_dir(&dir).ok()?.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let unversioned = creo_unversioned(&name);
+            let version = if unversioned.len() < name.len() { name.get(unversioned.len() + 1..)?.parse::<u64>().unwrap_or(0) } else { 0 };
+            let Some((stem, e)) = unversioned.rsplit_once('.') else { continue };
+            if stem.to_ascii_lowercase() != object || !exts.iter().any(|x| e.eq_ignore_ascii_case(x)) {
+                continue;
+            }
+            if best.as_ref().is_none_or(|(v, ..)| version > *v) {
+                best = Some((version, entry.path(), name));
+            }
+        }
+        let (_, path, name) = best?;
+        Some((name, crate::vfs::read(path.to_str()?, usize::try_from(cadmpeg_limit()).unwrap_or(usize::MAX)).ok()?))
+    })))
+}
+
+/// The folder of the Creo assembly at `file`: the current one for a bare name (`top.asm`), as the
+/// assembly itself is opened from there. `None` in the browser, where a name has no folder.
+fn creo_folder(file: &str) -> Option<std::path::PathBuf> {
+    if cfg!(target_arch = "wasm32") {
+        return None;
+    }
+    let dir = std::path::Path::new(file).parent()?;
+    Some(if dir.as_os_str().is_empty() { std::path::PathBuf::from(".") } else { dir.to_path_buf() })
 }
 
 /// Read a STEP file (`file` is its name) with cadmpeg's STEP decoder into an import kept as
@@ -562,6 +668,15 @@ pub fn native_cad_sketches(bytes: &[u8], file: &str) -> Result<NativeDesign, Str
     })
 }
 
+/// The sketches of a FreeCAD file that holds no solid or surface, only sketches or other edges
+/// (#26882), as [`native_cad_sketches`] makes them, for a file whose solids import finds nothing
+/// to build: `None` when the file holds a face, or when its design cannot be read (the import's
+/// own error then stands); else the sketches, or why none can be read.
+pub fn native_cad_shapeless_sketches(bytes: &[u8], file: &str) -> Option<Result<NativeDesign, String>> {
+    let name = std::path::Path::new(file).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| file.to_string());
+    solidcraft_kernel::guard("cadmpeg sketches", || Ok(convert::shapeless_sketches(&name, bytes))).ok().flatten()
+}
+
 mod design;
 pub use design::NativeDesign;
 
@@ -570,7 +685,6 @@ pub use usd::{USD_EXTS, is_usd_path};
 
 mod cadir_out;
 mod cadir_physics;
-mod cadir_textures;
 mod export;
 
 /// What the design's view hides, for an export that writes it: bodies by their world name
@@ -598,81 +712,12 @@ pub struct CadmpegOptions {
     /// OpenUSD: each body as its mesh alone, without its exact shape (B-rep), for a file a
     /// viewer or a game engine shows rather than a CAD program edits.
     pub meshes_only: bool,
+    /// STEP: omit the trailing `:1`, `:2`, ... occurrence index suffix on exported assembly
+    /// occurrence names (#31153).
+    pub omit_instance_suffix: bool,
 }
 
-/// The optics a render setup gives one placement of a body: a dielectric (glass) of index `ior`
-/// absorbing `absorption_per_mm` (red, green, blue, per mm) inside, its surface a thin sheet or
-/// the boundary of a closed volume.
-#[derive(Clone, Debug, PartialEq)]
-pub struct OpticsPlan {
-    /// The render setup's name.
-    pub setup: String,
-    /// The body as the design holds it: its definition name and the component holding it (0:
-    /// the design itself). An export with the design's components matches these and `path`.
-    pub definition: String,
-    pub component: u64,
-    /// The placement bound: its occurrence path from the design (empty for a body of the design
-    /// itself).
-    pub path: Vec<u64>,
-    /// The body's world name, which an export of bodies where the design shows them (no
-    /// components) matches.
-    pub world: String,
-    /// The index of refraction.
-    pub ior: f64,
-    /// How much of red, green and blue the inside absorbs, per mm.
-    pub absorption_per_mm: [f64; 3],
-    /// The surface is a thin sheet, not the boundary of a closed volume.
-    pub thin_sheet: bool,
-}
-
-/// A picture shown on the model: its image on a quad.
-#[derive(Clone, Debug)]
-pub struct DecalPlan {
-    pub name: String,
-    /// The component it belongs to (0: the design itself).
-    pub component: u64,
-    /// Its corners (bottom-left, bottom-right, top-right, top-left) in its component's frame and
-    /// in the world, mm.
-    pub local: [[f64; 3]; 4],
-    pub world: [[f64; 3]; 4],
-    /// Its PNG or JPEG image, and the image's SHA-256 (hex), naming the file it is written as.
-    pub image: SurfaceMap,
-}
-
-/// One image map of a [`SurfacePlan`]: its SHA-256 (hex), naming the file it is written as, and its
-/// PNG or JPEG bytes.
-#[derive(Clone, Debug)]
-pub struct SurfaceMap {
-    pub sha256: String,
-    pub bytes: std::sync::Arc<[u8]>,
-}
-
-/// The image maps a render setup gives one placement of a body: the textures of the body's look
-/// for an OpenUSD export.
-#[derive(Clone, Debug)]
-pub struct SurfacePlan {
-    /// The render setup's name.
-    pub setup: String,
-    /// The body as the design holds it: its definition name and component.
-    pub definition: String,
-    pub component: u64,
-    /// The placement bound (empty for a body of the design itself) and the body's world name.
-    pub path: Vec<u64>,
-    pub world: String,
-    /// The projection, in the body's definition frame (mm): a point `p` is at
-    /// `((p − origin)·u / |u|², (p − origin)·v / |v|²)` in the images, repeating.
-    pub origin: [f64; 3],
-    pub u: [f64; 3],
-    pub v: [f64; 3],
-    /// The image's v runs the other way (the built-in surfaces' images are stored so).
-    pub flip_v: bool,
-    /// How strongly the normal map tilts the surface, 0 to 1.
-    pub normal_strength: f64,
-    pub base_color: Option<SurfaceMap>,
-    pub normal: Option<SurfaceMap>,
-    pub roughness: Option<SurfaceMap>,
-    pub metallic: Option<SurfaceMap>,
-}
+pub use solidcraft_cadmpeg::{DecalPlan, OpticsPlan, SurfaceMap, SurfacePlan};
 
 impl CadmpegOptions {
     /// Whether an export of `bodies` (all when empty) of `doc` writes the physics
@@ -755,89 +800,32 @@ pub(crate) use convert::step_route::hidden_items;
 pub use convert::step_route::native_cad_to_step;
 
 mod convert {
-    use cadmpeg_core::decode::WorkBudget;
-    use cadmpeg_ir::document::CadIr;
-    use cadmpeg_ir::eval::{admission::EvaluationAdmission, finite_or_refusal, model_curve_point_by_id};
-    use cadmpeg_ir::index::ModelIndex;
-
-    /// The codecs a FreeCAD or Rhino file is read with (cadmpeg codec ids).
-    const ACCEPTED: [&str; 2] = ["fcstd", "rhino"];
-
     pub(super) mod step_route;
+
+    /// The design history of a FreeCAD file (`name`), as `crates/cadmpeg` reads it, whether or not
+    /// the file's bodies read.
+    pub(super) fn history(name: &str, bytes: &[u8]) -> Result<solidcraft_cadmpeg::DesignHistory, String> {
+        let format = solidcraft_cadmpeg::detect(bytes).unwrap_or(solidcraft_cadmpeg::Format::FreeCad);
+        let options = solidcraft_cadmpeg::ImportOptions { bodies: false, history: true, ..super::cadmpeg_options(name) };
+        let imported = solidcraft_cadmpeg::import(bytes, format, &options).map_err(|e| e.to_string())?;
+        imported.history.unwrap_or_else(|| Err(format!("{} files carry no feature history to rebuild", imported.format.info().name.to_lowercase())))
+    }
 
     /// The design history of a FreeCAD file (`name`), rebuilt.
     pub(super) fn design(name: &str, bytes: &[u8]) -> Result<super::NativeDesign, String> {
-        let (ir, arenas) = read_design(name, bytes)?;
-        let index = std::cell::OnceCell::new();
-        let work = WorkBudget::new(EDGE_WORK);
-        let edge_point = |id: &str| edge_point(&ir, index.get_or_init(|| ModelIndex::build(&ir)), &work, id);
-        super::design::rebuild(&arenas, &edge_point)
+        super::design::rebuild(&history(name, bytes)?)
     }
 
     /// The sketches of a FreeCAD file (`name`) alone.
     pub(super) fn sketches(name: &str, bytes: &[u8]) -> Result<super::NativeDesign, String> {
-        let (_, arenas) = read_design(name, bytes)?;
-        super::design::sketches(&arenas)
+        super::design::sketches(&history(name, bytes)?)
     }
 
-    /// A FreeCAD file (`name`) decoded at full depth, with its design arenas and placements.
-    fn read_design(name: &str, bytes: &[u8]) -> Result<(CadIr, super::design::Arenas), String> {
-        let ext = super::extension(name);
-        let (format, decoded) = solidcraft_cadmpeg::staged::decode(name, &ext, bytes, &ACCEPTED, super::cadmpeg_limit())?;
-        if format != "fcstd" {
-            return Err(format!("{format} files carry no feature history to rebuild"));
-        }
-        let (ir, _, _) = decoded.into_parts();
-        let mut arenas = super::design::Arenas::of(&ir.model)?;
-        // Each object's placement, from cadmpeg's record of FreeCAD's attachments.
-        for r in ir.native.namespace("fcstd").and_then(|n| n.arenas().get("attachments")).into_iter().flatten() {
-            let object = r.field("object").and_then(|o| o.as_str().and_then(|o| o.rsplit_once('#')).map(|(_, n)| n.to_string()));
-            let placement = r.field("placement").and_then(|m| serde_json::from_value::<super::design::Mat4>(m).ok());
-            if let (Some(object), Some(m)) = (object, placement)
-                && m.iter().flatten().all(|v| v.is_finite())
-            {
-                arenas.placements.insert(object, m);
-            }
-        }
-        // The origin axes patterns name: an `App::Line` runs along its placement's first column.
-        let native = ir.native.namespace("fcstd").map(|n| n.arenas());
-        let object_name = |v: &serde_json::Value| v.as_str().and_then(|o| o.rsplit_once('#')).map(|(_, n)| n.to_string());
-        let lines: std::collections::HashSet<String> = native
-            .and_then(|a| a.get("objects"))
-            .into_iter()
-            .flatten()
-            .filter(|r| r.field("type_name").is_some_and(|t| t == "App::Line"))
-            .filter_map(|r| r.field("name").and_then(|n| n.as_str().map(str::to_string)))
-            .collect();
-        for r in native.and_then(|a| a.get("properties")).into_iter().flatten() {
-            if !r.field("name").is_some_and(|n| n == "Direction" || n == "Axis") {
-                continue;
-            }
-            let (Some(owner), Some(links)) = (r.field("owner").as_ref().and_then(object_name), r.field("links")) else { continue };
-            let Some([link]) = links.as_array().map(Vec::as_slice) else { continue };
-            let whole = link.get("subelements").and_then(|s| s.as_array()).is_none_or(|s| s.iter().all(|e| e.as_str().is_none_or(str::is_empty)));
-            let Some(line) = link.get("object").and_then(object_name).filter(|l| whole && lines.contains(l)) else { continue };
-            if let Some(m) = arenas.placements.get(&line) {
-                let at = solidcraft_kernel::api::record::Vec3::new(m[0][3], m[1][3], m[2][3]);
-                let along = solidcraft_kernel::api::record::Vec3::new(m[0][0], m[1][0], m[2][0]);
-                arenas.pattern_axes.insert(owner, (at, along));
-            }
-        }
-        Ok((ir, arenas))
-    }
-
-    /// Curve evaluation steps spent placing fillet and chamfer edges, at most.
-    const EDGE_WORK: usize = 1 << 22;
-
-    /// A point on model edge `id`: its carrier at the middle of its range.
-    fn edge_point(ir: &CadIr, index: &ModelIndex<'_>, work: &WorkBudget, id: &str) -> Option<solidcraft_kernel::api::record::Vec3> {
-        let edge = ir.model.edges.iter().find(|e| e.id.as_str() == id)?;
-        let curve = edge.carrier.curve()?;
-        let [a, b] = edge.param_range()?.get();
-        let t = 0.5 * (a + b);
-        let p =
-            finite_or_refusal(EvaluationAdmission::Standard.within_work_slice(work, |adm| model_curve_point_by_id(adm, index, curve, t))).ok()??;
-        Some(solidcraft_kernel::api::record::Vec3::new(p.x, p.y, p.z))
+    /// The sketches of a FreeCAD file (`name`) that holds no face; `None` when it holds one, or
+    /// when its design cannot be read.
+    pub(super) fn shapeless_sketches(name: &str, bytes: &[u8]) -> Option<Result<super::NativeDesign, String>> {
+        let arenas = history(name, bytes).ok()?;
+        (arenas.faces == 0).then(|| super::design::sketches(&arenas))
     }
 }
 

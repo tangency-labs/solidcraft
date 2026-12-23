@@ -100,7 +100,7 @@
 // Branches keep upstream's `if( x NEQ NL_NOZ ) ... else ...` order for traceability.
 #![allow(clippy::if_not_else)]
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::error::{nurbs::NurbsFailure, Result, SolidError};
 use crate::geom::context::ProofWork;
@@ -129,6 +129,59 @@ fn invalid(operation: &'static str, reason: &'static str) -> SolidError {
     SolidError::InvalidInput { operation, reason }
 }
 
+/// Knot storage shared copy-on-write across curve clones, caching the length of its
+/// leading finite non-decreasing prefix so repeated span queries avoid rescanning long
+/// knot vectors.
+struct KnotStorage {
+    knots: Vec<f64>,
+    nondecreasing_prefix: OnceLock<usize>,
+}
+
+impl std::fmt::Debug for KnotStorage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.knots, f)
+    }
+}
+
+impl KnotStorage {
+    fn new(knots: Vec<f64>) -> Self {
+        Self {
+            knots,
+            nondecreasing_prefix: OnceLock::new(),
+        }
+    }
+
+    fn nondecreasing_prefix(&self) -> usize {
+        *self.nondecreasing_prefix.get_or_init(|| {
+            let mut prev = f64::NEG_INFINITY;
+            for (i, &u) in self.knots.iter().enumerate() {
+                if !u.is_finite() || u < prev {
+                    return i;
+                }
+                prev = u;
+            }
+            self.knots.len()
+        })
+    }
+
+    fn knots_mut(&mut self) -> &mut Vec<f64> {
+        self.nondecreasing_prefix = OnceLock::new();
+        &mut self.knots
+    }
+}
+
+impl Clone for KnotStorage {
+    fn clone(&self) -> Self {
+        Self::new(self.knots.clone())
+    }
+}
+
+impl PartialEq for KnotStorage {
+    fn eq(&self, other: &Self) -> bool {
+        self.knots == other.knots
+    }
+}
+
 /// A NURBS curve (upstream `NL_CURVE`): control points `Pw[0..=n]`, degree `p`,
 /// knots `U[0..=m]`.
 ///
@@ -137,18 +190,63 @@ fn invalid(operation: &'static str, reason: &'static str) -> SolidError {
 ///
 /// The control point and knot storage are shared copy-on-write (`Arc`, written
 /// through [`Arc::make_mut`]): a clone shares them until one side writes.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Curve {
     /// Control point storage, at least `n + 1` entries.
     pw: Arc<Vec<CPoint>>,
     n: usize,
     p: usize,
     /// Knot storage, at least `m + 1` entries.
-    u: Arc<Vec<f64>>,
+    u: Arc<KnotStorage>,
     m: usize,
+    /// The curve's content digest, worked out once and shared by its clones ([`DigestMemo`]).
+    digest: DigestMemo,
+}
+
+/// Not upstream: the content digest of a curve ([`crate::geom::content`]), kept once worked
+/// out. Checks key each edge by its curve's digest, and a body carried from operation to
+/// operation brings the same curves (clones sharing their storage) to every check: about 88%
+/// of the control points hashed opening a design were a curve hashed before (T-7072, 1.1
+/// million points). Shared by clones, as the storage is, and dropped by every write to the
+/// curve ([`Curve::written`]), so a digest is never a curve's from before a write. Not part of
+/// what the curve is: equal curves are equal whatever either has worked out.
+#[derive(Debug, Clone, Default)]
+struct DigestMemo(Arc<OnceLock<Option<crate::geom::content::ContentId>>>);
+
+/// The curve as it is, without what it has worked out ([`DigestMemo`]): two equal curves read
+/// alike whether or not either has been digested (structural snapshots compare these).
+impl std::fmt::Debug for Curve {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            pw,
+            n,
+            p,
+            u,
+            m,
+            digest: _,
+        } = self;
+        f.debug_struct("Curve")
+            .field("pw", pw)
+            .field("n", n)
+            .field("p", p)
+            .field("u", u)
+            .field("m", m)
+            .finish()
+    }
+}
+
+impl PartialEq for DigestMemo {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 impl Curve {
+    /// Drops the curve's digest ([`DigestMemo`]) ahead of a write: its clones keep theirs.
+    fn written(&mut self) {
+        self.digest = DigestMemo::default();
+    }
+
     /// Curve over whole arrays (`n = pw.len() - 1`, `m = u.len() - 1`).
     ///
     /// # Errors
@@ -168,8 +266,9 @@ impl Curve {
             pw: Arc::new(pw),
             n,
             p,
-            u: Arc::new(u),
+            u: Arc::new(KnotStorage::new(u)),
             m,
+            digest: DigestMemo::default(),
         })
     }
 
@@ -197,8 +296,9 @@ impl Curve {
             pw: Arc::new(pw),
             n,
             p,
-            u: Arc::new(u),
+            u: Arc::new(KnotStorage::new(u)),
             m,
+            digest: DigestMemo::default(),
         })
     }
 
@@ -211,8 +311,11 @@ impl Curve {
             pw: Arc::new(limits::try_filled(np, CPoint::default()).ok_or_else(mem)?),
             n,
             p,
-            u: Arc::new(limits::try_filled(nk, 0.0).ok_or_else(mem)?),
+            u: Arc::new(KnotStorage::new(
+                limits::try_filled(nk, 0.0).ok_or_else(mem)?,
+            )),
             m,
+            digest: DigestMemo::default(),
         })
     }
 
@@ -261,6 +364,7 @@ impl Curve {
 
     /// Mutable control points in use, `Pw[0..=n]`.
     pub fn cpts_mut(&mut self) -> &mut [CPoint] {
+        self.written();
         Arc::make_mut(&mut self.pw)
             .get_mut(..=self.n)
             .unwrap_or(&mut [])
@@ -269,21 +373,95 @@ impl Curve {
     /// The knots in use, `U[0..=m]` (`N_CrvGetKnots`).
     #[must_use]
     pub fn knots(&self) -> &[f64] {
-        self.u.get(..=self.m).unwrap_or(&[])
+        self.u.knots.get(..=self.m).unwrap_or(&[])
     }
 
     /// Mutable knots in use, `U[0..=m]`.
     pub fn knots_mut(&mut self) -> &mut [f64] {
+        self.written();
         Arc::make_mut(&mut self.u)
+            .knots_mut()
             .get_mut(..=self.m)
             .unwrap_or(&mut [])
+    }
+
+    /// Whether the knots in use (`U[0..=m]`) are all finite and non-decreasing, cached
+    /// per shared knot storage so repeated interval queries run in constant time.
+    #[must_use]
+    pub(crate) fn knots_are_nondecreasing(&self) -> bool {
+        self.u.knots.len() > self.m && self.u.nondecreasing_prefix() > self.m
+    }
+
+    /// Inclusive range of control-point indices active over `[lo, hi]` inside the natural
+    /// domain `[U[p], U[n+1]]`. Returns `None` if the knot vector or degree is malformed
+    /// or `[lo, hi]` lies outside the natural domain.
+    #[must_use]
+    pub(crate) fn active_cpts_range(&self, lo: f64, hi: f64) -> Option<(usize, usize)> {
+        let p = self.p;
+        let n = self.n;
+        let expected_m = n.checked_add(p)?.checked_add(1)?;
+        if p == 0
+            || n < p
+            || self.m != expected_m
+            || self.pw.len() <= n
+            || !self.knots_are_nondecreasing()
+            || !lo.is_finite()
+            || !hi.is_finite()
+            || lo > hi
+        {
+            return None;
+        }
+        let knots = self.knots();
+        let dom_lo = *knots.get(p)?;
+        let dom_hi = *knots.get(n + 1)?;
+        if lo < dom_lo || hi > dom_hi {
+            return None;
+        }
+        let domain_knots = knots.get(p..=n + 1)?;
+        if lo == hi {
+            if lo == dom_hi {
+                let c_lo = n.checked_sub(p)?;
+                return Some((c_lo, n));
+            }
+            let first_gt = p + domain_knots.partition_point(|&u| u <= lo);
+            let k_right = first_gt.checked_sub(1)?.min(n);
+            let first_ge = p + domain_knots.partition_point(|&u| u < lo);
+            let k_left = if first_ge > p {
+                let left = (first_ge - 1).min(k_right);
+                if k_right.saturating_sub(left) > p {
+                    left
+                } else {
+                    k_right
+                }
+            } else {
+                k_right
+            };
+            let c_lo = k_left.checked_sub(p)?;
+            return Some((c_lo, k_right));
+        }
+        // `dom_lo <= lo < hi <= dom_hi`, so `first_gt_lo <= n + 1` and `first_ge_hi > p`.
+        let first_gt_lo = p + domain_knots.partition_point(|&u| u <= lo);
+        let k_lo = first_gt_lo.checked_sub(1)?.min(n);
+        let first_ge_hi = p + domain_knots.partition_point(|&u| u < hi);
+        let mut k_hi = first_ge_hi.checked_sub(1)?.min(n);
+        if k_hi < k_lo {
+            k_hi = k_lo;
+        }
+        // A discontinuity knot of multiplicity >= p + 1 at `hi` evaluates on the right span.
+        let first_gt_hi = p + domain_knots.partition_point(|&u| u <= hi);
+        let k_end = first_gt_hi.checked_sub(1)?.min(n);
+        if k_end.saturating_sub(k_hi) > p {
+            k_hi = k_end;
+        }
+        let c_lo = k_lo.checked_sub(p)?;
+        Some((c_lo, k_hi))
     }
 
     /// Sizes of the control point and knot storage (highest storable indices plus
     /// one).
     #[must_use]
     pub fn storage(&self) -> (usize, usize) {
-        (self.pw.len(), self.u.len())
+        (self.pw.len(), self.u.knots.len())
     }
 
     /// The knot vector `U[0..=m]` over the knot storage (`N_CrvGetKnotVector`).
@@ -293,7 +471,7 @@ impl Curve {
     /// `InvalidInput` when the knot storage does not hold `m + 1` knots (never
     /// for a curve built by the constructors).
     pub fn knot_vector(&self) -> Result<KnotVector<'_>> {
-        KnotVector::new(&self.u, self.m)
+        KnotVector::new(&self.u.knots, self.m)
     }
 
     /// Replaces the control point and knot storage, keeping the indices
@@ -304,6 +482,7 @@ impl Curve {
     /// `InvalidInput` (and changes nothing) when the new storage does not
     /// hold the current indices.
     pub fn set_cpts_and_knots(&mut self, pw: Vec<CPoint>, u: Vec<f64>) -> Result<()> {
+        self.written();
         if pw.len() <= self.n || u.len() <= self.m {
             return Err(invalid(
                 "nurbs::crv_basic::Curve::set_cpts_and_knots",
@@ -311,7 +490,7 @@ impl Curve {
             ));
         }
         self.pw = Arc::new(pw);
-        self.u = Arc::new(u);
+        self.u = Arc::new(KnotStorage::new(u));
         Ok(())
     }
 
@@ -332,7 +511,8 @@ impl Curve {
     /// `InvalidInput` (and changes nothing) when the storage does not hold
     /// the new indices (upstream would index past its arrays later).
     pub fn set_size_indices(&mut self, n: usize, p: usize, m: usize) -> Result<()> {
-        if self.pw.len() <= n || self.u.len() <= m {
+        self.written();
+        if self.pw.len() <= n || self.u.knots.len() <= m {
             return Err(invalid(
                 "nurbs::crv_basic::Curve::set_size_indices",
                 "storage smaller than the indices",
@@ -346,7 +526,10 @@ impl Curve {
 
     /// Shrinks the storage to exactly the indices in use (`N_CrvCompress`).
     pub fn compress(&mut self) {
-        if self.pw.len() == self.n.saturating_add(1) && self.u.len() == self.m.saturating_add(1) {
+        self.written();
+        if self.pw.len() == self.n.saturating_add(1)
+            && self.u.knots.len() == self.m.saturating_add(1)
+        {
             // (already exactly the indices in use: the same storage values, kept
             // shared)
             return;
@@ -354,7 +537,7 @@ impl Curve {
         let pw = self.cpts().to_vec();
         let u = self.knots().to_vec();
         self.pw = Arc::new(pw);
-        self.u = Arc::new(u);
+        self.u = Arc::new(KnotStorage::new(u));
     }
 
     /// Copies this curve into `dst` (`N_CrvCopy`): a NULL (`None`) destination is
@@ -836,6 +1019,7 @@ impl Curve {
 
     /// Sets every `z` to [`NOZ`] (`N_Crv3dTo2d`).
     pub fn to_2d(&mut self) {
+        self.written();
         for pw in self.cpts_mut() {
             pw.z = NOZ;
         }
@@ -843,6 +1027,7 @@ impl Curve {
 
     /// Sets every `z` to `0.0` (`N_Crv2dTo3d`).
     pub fn to_3d(&mut self) {
+        self.written();
         for pw in self.cpts_mut() {
             pw.z = 0.0;
         }
@@ -850,6 +1035,7 @@ impl Curve {
 
     /// Sets every weight to [`NOW`] without dividing (`N_CrvRatToNonRat`).
     pub fn rat_to_non_rat(&mut self) {
+        self.written();
         for pw in self.cpts_mut() {
             pw.w = NOW;
         }
@@ -858,6 +1044,7 @@ impl Curve {
     /// Sets every weight to `1.0` (`N_CrvNonRatToRat`); the other coordinates are
     /// kept as they are.
     pub fn non_rat_to_rat(&mut self) {
+        self.written();
         for pw in self.cpts_mut() {
             pw.w = 1.0;
         }
@@ -866,6 +1053,7 @@ impl Curve {
     /// Maps every control point to its Euclidean image `(x, y, z, NOW)`
     /// (`N_CrvMakeNonRat`).
     pub fn make_non_rat(&mut self) {
+        self.written();
         for pw in self.cpts_mut() {
             *pw = pw.unweighted();
         }
@@ -874,6 +1062,7 @@ impl Curve {
     /// Converts a rational curve with equal weights to non-rational form and, when
     /// `to_2d_if_flat`, a curve in the `z = 0` plane to 2D (`N_CrvPruneRat`).
     pub fn prune_rat(&mut self, to_2d_if_flat: bool) {
+        self.written();
         if self.is_rational() && self.are_weights_equal() {
             self.make_non_rat();
         }
@@ -892,6 +1081,7 @@ impl Curve {
     /// `InvalidInput` (changing nothing) when `m < p` and the knots would
     /// be rescaled, where upstream writes outside the array.
     pub fn reparam_to_interval(&mut self, interval: Interval) -> Result<()> {
+        self.written();
         let oob = || {
             invalid(
                 "nurbs::crv_basic::Curve::reparam_to_interval",
@@ -1392,13 +1582,28 @@ pub fn cross_bound_deriv_crv_non_rat_srf(
 /// degree and the knots, the storage beyond the indices in use too.
 impl crate::geom::content::Content for Curve {
     fn content(&self, d: &mut crate::geom::content::Digest) -> Option<()> {
-        let Self { pw, n, p, u, m } = self;
-        d.tag(0xC0);
-        pw.as_slice().content(d)?;
-        d.usize(*n);
-        d.usize(*p);
-        d.f64s(u);
-        d.usize(*m);
+        let Self {
+            pw,
+            n,
+            p,
+            u,
+            m,
+            digest,
+        } = self;
+        let own = digest.0.get_or_init(|| {
+            let mut own = crate::geom::content::Digest::new();
+            own.tag(0xC0);
+            pw.as_slice().content(&mut own)?;
+            own.usize(*n);
+            own.usize(*p);
+            own.f64s(&u.knots);
+            own.usize(*m);
+            Some(own.finish())
+        });
+        // The curve's own digest stands for its fields: the same content gives the same digest.
+        d.tag(0xC1);
+        d.u64(*own.as_ref()? as u64);
+        d.u64((*own.as_ref()? >> 64) as u64);
         Some(())
     }
 }
@@ -1421,6 +1626,54 @@ mod tests {
         assert!(!Arc::ptr_eq(&a.pw, &b.pw));
         assert_eq!(a, line2());
         assert_ne!(a, b);
+    }
+
+    /// A curve's digest is worked out once and kept with it ([`DigestMemo`]), and every write
+    /// drops it: a written curve gets the digest of its new content (the digest a fresh curve
+    /// of that content gets), while a clone taken before the write keeps the old one, as it
+    /// keeps the old storage. Each writing method drops it, not only the storage's.
+    #[test]
+    fn a_written_curve_is_digested_anew_and_its_clone_keeps_its_digest() {
+        use crate::geom::content::content_id;
+        let fresh = |c: &Curve| {
+            content_id(&Curve::new(c.cpts().to_vec(), c.degree(), c.knots().to_vec()).unwrap())
+        };
+        let a = arc();
+        let before = content_id(&a).unwrap();
+        assert_eq!(content_id(&a), Some(before), "the kept digest");
+        assert_eq!(
+            format!("{a:?}"),
+            format!("{:?}", arc()),
+            "the memo shows in Debug"
+        );
+        assert_eq!(a, arc(), "the memo counts in equality");
+        let mut b = a.clone();
+        assert_eq!(content_id(&b), Some(before));
+        b.cpts_mut()[1].z = 0.5;
+        assert_ne!(
+            content_id(&b),
+            Some(before),
+            "a written curve kept its old digest"
+        );
+        assert_eq!(content_id(&b), fresh(&b));
+        assert_eq!(content_id(&a), Some(before), "the clone lost its digest");
+        let mut c = a.clone();
+        c.knots_mut()[3] = 0.9;
+        assert_ne!(content_id(&c), Some(before));
+        assert_eq!(content_id(&c), fresh(&c));
+        let mut d = a.clone();
+        d.reparam_to_interval(Interval::new(0.0, 2.0)).unwrap();
+        assert_ne!(content_id(&d), Some(before));
+        assert_eq!(content_id(&d), fresh(&d));
+        let mut e = a.clone();
+        e.rat_to_non_rat();
+        assert_ne!(content_id(&e), Some(before));
+        assert_eq!(content_id(&e), fresh(&e));
+        assert_eq!(
+            content_id(&arc()),
+            Some(before),
+            "equal content, equal digest"
+        );
     }
 
     fn line2() -> Curve {
@@ -1491,7 +1744,7 @@ mod tests {
         let original = line2();
         let mut slot = Some(original.clone());
         let pw = slot.as_ref().unwrap().pw.as_ptr();
-        let u = slot.as_ref().unwrap().u.as_ptr();
+        let u = slot.as_ref().unwrap().u.knots.as_ptr();
         let curve = size_arrays(&mut slot, 1, usize::MAX, 3).unwrap();
         assert_eq!(curve.array_sizes(), (1, 3));
         assert_eq!(curve.degree(), usize::MAX);
@@ -1499,7 +1752,7 @@ mod tests {
         assert_eq!(curve.pw, original.pw);
         assert_eq!(curve.u, original.u);
         assert_eq!(curve.pw.as_ptr(), pw);
-        assert_eq!(curve.u.as_ptr(), u);
+        assert_eq!(curve.u.knots.as_ptr(), u);
 
         let unchanged = slot.clone();
         for (n, m) in [(2, 3), (1, 4), (usize::MAX, 3), (1, usize::MAX)] {
@@ -1579,7 +1832,7 @@ mod tests {
                 "nurbs::crv_basic::Curve::counts_are_valid: degree {p} is above the largest degree, {MAX_DEGREE}"
             )
         );
-        assert_eq!(e.kind(), ErrorKind::Failed);
+        assert_eq!(e.kind(), ErrorKind::InvalidInput);
         assert_eq!(e.sm_status(), Some(crate::error::SM_ERR));
 
         // a rational curve with a weight outside [WEIGHT_MIN, WEIGHT_MAX]
@@ -1698,5 +1951,39 @@ mod tests {
             Err(SolidError::OutOfFuel { .. })
         ));
         assert_eq!(conic_data(ConicType::Quadratic, 0.0, 360.0).unwrap(), got);
+    }
+
+    #[test]
+    fn active_cpts_range_isolates_single_span_and_handles_discontinuity_knots() {
+        // 4-span degree-1 polyline: knots [0, 0, 1, 2, 3, 4, 4], 5 control points.
+        let pts: Vec<CPoint> = (0..5)
+            .map(|i| CPoint::new(f64::from(i), 0.0, 0.0, NOW))
+            .collect();
+        let mut poly = Curve::new(pts, 1, vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0]).unwrap();
+        assert!(poly.knots_are_nondecreasing());
+        assert_eq!(poly.active_cpts_range(0.0, 1.0), Some((0, 1)));
+        assert_eq!(poly.active_cpts_range(1.0, 2.0), Some((1, 2)));
+        assert_eq!(poly.active_cpts_range(2.25, 2.75), Some((2, 3)));
+        assert_eq!(poly.active_cpts_range(1.5, 3.5), Some((1, 4)));
+        assert_eq!(poly.active_cpts_range(4.0, 4.0), Some((3, 4)));
+        assert_eq!(poly.active_cpts_range(-0.1, 1.0), None);
+        assert_eq!(poly.active_cpts_range(2.0, 4.1), None);
+
+        // Mutating a knot out of order invalidates the cached non-decreasing prefix.
+        poly.knots_mut()[3] = 0.5;
+        assert!(!poly.knots_are_nondecreasing());
+        assert_eq!(poly.active_cpts_range(0.0, 1.0), None);
+
+        // Discontinuous degree-1 curve with multiplicity p+1 = 2 at u = 1.0.
+        let jump_pts = vec![
+            CPoint::new(0.0, 0.0, 0.0, NOW),
+            CPoint::new(1.0, 0.0, 0.0, NOW),
+            CPoint::new(10.0, 0.0, 0.0, NOW),
+            CPoint::new(11.0, 0.0, 0.0, NOW),
+        ];
+        let jump = Curve::new(jump_pts, 1, vec![0.0, 0.0, 1.0, 1.0, 2.0, 2.0]).unwrap();
+        assert_eq!(jump.active_cpts_range(0.0, 1.0), Some((0, 3)));
+        assert_eq!(jump.active_cpts_range(1.0, 1.0), Some((0, 3)));
+        assert_eq!(jump.active_cpts_range(1.0, 2.0), Some((2, 3)));
     }
 }

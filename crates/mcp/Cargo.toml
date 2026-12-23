@@ -11,20 +11,34 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+# det: the transcendental functions, the same bits on every platform (#13866).
+cad-geom = { workspace = true }
 solidcraft-viewport-gpu = { workspace = true }
 solidcraft-viewport = { workspace = true }
-solidcraft-engine = { workspace = true }
+# plugins: the MCP server lists and runs plugin tools (`plugin_tools.rs`).
+solidcraft-engine = { workspace = true, features = ["plugins"] }
+# TypeScript code mode (`run_script`): the runtime the engine binds the commands to.
+craft-script = { workspace = true }
 solidcraft-control = { workspace = true }
 solidcraft-mcp-server = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+# Every command family installed when a test binary loads (engine-app's `test-support`), so no
+# test has to call solidcraft_engine_app::install() itself.
+solidcraft-engine-app = { workspace = true, features = ["test-support"] }
 # The renderer `solidcraft-cli mcp` installs, so the tests' screenshots are drawn as the server's.
 solidcraft-gpu = { workspace = true }
 # Synthetic reference pictures for the compare_picture test.
 image = { workspace = true }
 # A temporary folder per test, removed when the test ends, a failure included.
-tempfile = "3.27"
+tempfile = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-wat = "1"
+wat = { workspace = true }
+
+[features]
+default = ["solidcore"]
+# solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
+# (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
+solidcore = ["solidcraft-engine/solidcore"]

@@ -20,11 +20,22 @@ use crate::format::MAX_REAL;
 use crate::json_budget::{
     BorrowedKey, MAX_SMALL_VALUE_BYTES, MAX_VALUE_MEMORY_BYTES, NumberDepthSeed, check_numbers_str, from_str_bounded, from_str_bounded_typed,
 };
+use crate::profile_refs::{MAX_SIDED_CURVES, MAX_SIDED_LOOP_CURVES, MAX_SIDED_PROFILES};
 use crate::{DocError, Result};
+
+/// Upper bound on arrays and objects visited looking for face anchors.
+const MAX_ANCHOR_VISITS: usize = 2_000_000;
 
 /// Keys the face-anchor walk does not enter (bulk geometry and payloads that hold no anchors).
 fn skips_anchors(key: &str) -> bool {
     matches!(key, "sketch" | "meshes" | "step" | "configs" | "appearances" | "materials")
+}
+
+fn validate_raw_face_anchor(raw: Option<&RawValue>) -> Result<()> {
+    let Some(raw) = raw.filter(|raw| raw.get() != "null") else { return Ok(()) };
+    // An extrude-cap attachment can store 2,000 curve names of 128 bytes, plus their JSON value slots.
+    let anchor = from_str_bounded(raw.get(), MAX_SMALL_VALUE_BYTES).map_err(|e| DocError::Invalid(format!("invalid face anchor: {e}")))?;
+    crate::face_anchor::validate_face_anchor_json(&anchor)
 }
 
 /// Validate a design's JSON text (the file itself for the current format, an upgraded older one
@@ -46,6 +57,12 @@ pub(crate) fn validate_raw_streaming(s: &str) -> Result<()> {
                 match key.0.as_ref() {
                     "metadata" | "drawings" => {
                         map.next_value::<IgnoredAny>()?;
+                    }
+                    "components" => {
+                        map.next_value_seed(ComponentsSeed { error: self.error, anchor_visited: &mut anchor_visited })?;
+                    }
+                    "links" => {
+                        map.next_value_seed(LinksSeed { error: self.error, anchor_visited: &mut anchor_visited })?;
                     }
                     "user_materials" => {
                         map.next_value_seed(UserMaterialsSeed { error: self.error, anchor_visited: &mut anchor_visited })?;
@@ -143,7 +160,7 @@ impl<'de> Visitor<'de> for NumberDepthAnchorSeed<'_> {
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
         if self.check_anchors {
             *self.anchor_visited = self.anchor_visited.saturating_add(1);
-            if *self.anchor_visited > 2_000_000 {
+            if *self.anchor_visited > MAX_ANCHOR_VISITS {
                 return Err(fail(self.error, DocError::Invalid("face anchor structure exceeds work limits".into())));
             }
         }
@@ -161,7 +178,7 @@ impl<'de> Visitor<'de> for NumberDepthAnchorSeed<'_> {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
         if self.check_anchors {
             *self.anchor_visited = self.anchor_visited.saturating_add(1);
-            if *self.anchor_visited > 2_000_000 {
+            if *self.anchor_visited > MAX_ANCHOR_VISITS {
                 return Err(fail(self.error, DocError::Invalid("face anchor structure exceeds work limits".into())));
             }
         }
@@ -191,15 +208,8 @@ impl<'de> Visitor<'de> for NumberDepthAnchorSeed<'_> {
                 })?;
             }
         }
-        if is_face_type
-            && let Some(raw) = raw_anchor
-            && raw.get() != "null"
-        {
-            let anchor = from_str_bounded(raw.get(), 64 * 1024)
-                .map_err(|_| fail::<A::Error>(self.error, DocError::Invalid("face anchor must be an object".into())))?;
-            if let Err(err) = crate::face_anchor::validate_face_anchor_json(&anchor) {
-                return Err(fail(self.error, err));
-            }
+        if is_face_type && let Err(err) = validate_raw_face_anchor(raw_anchor) {
+            return Err(fail(self.error, err));
         }
         Ok(())
     }
@@ -213,6 +223,187 @@ fn check_slice_numbers_and_anchors(s: &str, depth: usize, check_anchors: bool, a
         return Err(err);
     }
     res.map_err(|e| DocError::Invalid(format!("damaged design: {e}")))
+}
+
+struct ComponentsSeed<'a> {
+    error: &'a mut Option<DocError>,
+    anchor_visited: &'a mut usize,
+}
+
+impl<'de> DeserializeSeed<'de> for ComponentsSeed<'_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ComponentsSeed<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("components array")
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E: de::Error>(self, x: f64) -> std::result::Result<(), E> {
+        if !(x.is_finite() && x.abs() <= MAX_REAL) {
+            return Err(fail(self.error, DocError::Invalid(format!("damaged design: the number {x} is out of range"))));
+        }
+        Ok(())
+    }
+    fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_none<E: de::Error>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<(), A::Error> {
+        NumberDepthAnchorSeed { depth: 1, check_anchors: true, anchor_visited: self.anchor_visited, error: self.error }.visit_map(map)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
+        while seq
+            .next_element_seed(ObjectWithIgnoredFieldSeed {
+                ignored_key: "metadata",
+                depth: 2,
+                error: self.error,
+                anchor_visited: self.anchor_visited,
+            })?
+            .is_some()
+        {}
+        Ok(())
+    }
+}
+
+struct LinksSeed<'a> {
+    error: &'a mut Option<DocError>,
+    anchor_visited: &'a mut usize,
+}
+
+impl<'de> DeserializeSeed<'de> for LinksSeed<'_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for LinksSeed<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("links map")
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E: de::Error>(self, x: f64) -> std::result::Result<(), E> {
+        if !(x.is_finite() && x.abs() <= MAX_REAL) {
+            return Err(fail(self.error, DocError::Invalid(format!("damaged design: the number {x} is out of range"))));
+        }
+        Ok(())
+    }
+    fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_none<E: de::Error>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> std::result::Result<(), A::Error> {
+        NumberDepthAnchorSeed { depth: 1, check_anchors: true, anchor_visited: self.anchor_visited, error: self.error }.visit_seq(seq)
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+        while map.next_key::<BorrowedKey<'de>>()?.is_some() {
+            map.next_value_seed(ObjectWithIgnoredFieldSeed {
+                ignored_key: "inherited_metadata",
+                depth: 2,
+                error: self.error,
+                anchor_visited: self.anchor_visited,
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// Streaming validator for an object entry whose opaque `Metadata` field (`ignored_key`) follows
+/// the same rules as top-level `metadata`, while every other field stays subject to depth,
+/// float-range and face-anchor checks.
+struct ObjectWithIgnoredFieldSeed<'a> {
+    ignored_key: &'static str,
+    depth: usize,
+    error: &'a mut Option<DocError>,
+    anchor_visited: &'a mut usize,
+}
+
+impl<'de> DeserializeSeed<'de> for ObjectWithIgnoredFieldSeed<'_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ObjectWithIgnoredFieldSeed<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("design entry object")
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E: de::Error>(self, x: f64) -> std::result::Result<(), E> {
+        if !(x.is_finite() && x.abs() <= MAX_REAL) {
+            return Err(fail(self.error, DocError::Invalid(format!("damaged design: the number {x} is out of range"))));
+        }
+        Ok(())
+    }
+    fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_none<E: de::Error>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> std::result::Result<(), A::Error> {
+        NumberDepthAnchorSeed { depth: self.depth, check_anchors: true, anchor_visited: self.anchor_visited, error: self.error }.visit_seq(seq)
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+        while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
+            if key.0.as_ref() == self.ignored_key {
+                map.next_value::<IgnoredAny>()?;
+            } else {
+                map.next_value_seed(NumberDepthAnchorSeed {
+                    depth: self.depth + 1,
+                    check_anchors: !skips_anchors(key.0.as_ref()),
+                    anchor_visited: self.anchor_visited,
+                    error: self.error,
+                })?;
+            }
+        }
+        Ok(())
+    }
 }
 
 struct UserMaterialsSeed<'a> {
@@ -525,7 +716,7 @@ impl<'de> Visitor<'de> for AppearanceFacesSeed<'_> {
             }
             if raw.get().contains("certificate") || raw.get().contains("\\u") {
                 let val = from_str_bounded(raw.get(), MAX_SMALL_VALUE_BYTES)
-                    .map_err(|_| fail::<A::Error>(self.error, DocError::Invalid("invalid certified face appearance".into())))?;
+                    .map_err(|e| fail::<A::Error>(self.error, DocError::Invalid(format!("unreadable face appearance: {e}"))))?;
                 if let Err(err) = crate::config::validate_face_appearance_value(&val) {
                     return Err(fail(self.error, err));
                 }
@@ -582,7 +773,7 @@ impl<'de> Visitor<'de> for FeaturesSeed<'_> {
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
         *self.anchor_visited = self.anchor_visited.saturating_add(1);
-        if *self.anchor_visited > 2_000_000 {
+        if *self.anchor_visited > MAX_ANCHOR_VISITS {
             return Err(fail(self.error, DocError::Invalid("face anchor structure exceeds work limits".into())));
         }
         while seq
@@ -595,6 +786,27 @@ impl<'de> Visitor<'de> for FeaturesSeed<'_> {
         {}
         Ok(())
     }
+}
+
+// An import's inline geometry must fit even when only the feature itself can still be
+// visited by the face anchor walk (#33022). Keep the fixture small by starting near the limit.
+#[test]
+fn import_records_do_not_spend_the_face_anchor_budget() {
+    let check = |feature: &str| {
+        let mut error = None;
+        let mut visited = MAX_ANCHOR_VISITS - 1;
+        let result = FeatureItemSeed { error: &mut error, total_offset_roles: &mut 0, anchor_visited: &mut visited }
+            .deserialize(&mut serde_json::Deserializer::from_str(feature));
+        result.map_err(|_| error.unwrap().to_string())
+    };
+    check(r#"{"type":"import","records":{"bodies":[{"name":"Part","mesh":{"positions":[[0,0,0]],"triangles":[]}}]}}"#).unwrap();
+    let extra = check(r#"{"type":"import","records":{},"plane":{"type":"face"}}"#).unwrap_err();
+    assert!(extra.contains("face anchor structure exceeds work limits"), "{extra}");
+    let large = check(r#"{"records":{"bodies":[{"placement":[[1e12]]}]},"type":"import"}"#).unwrap_err();
+    assert!(large.contains("out of range"), "{large}");
+    let deep = format!(r#"{{"type":"import","records":{}0{}}}"#, "[".repeat(65), "]".repeat(65));
+    let nested = check(&deep).unwrap_err();
+    assert!(nested.contains("nested too deeply"), "{nested}");
 }
 
 struct FeatureItemSeed<'a> {
@@ -644,7 +856,7 @@ impl<'de> Visitor<'de> for FeatureItemSeed<'_> {
     }
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
         *self.anchor_visited = self.anchor_visited.saturating_add(1);
-        if *self.anchor_visited > 2_000_000 {
+        if *self.anchor_visited > MAX_ANCHOR_VISITS {
             return Err(fail(self.error, DocError::Invalid("face anchor structure exceeds work limits".into())));
         }
         let mut feature_type: Option<String> = None;
@@ -700,7 +912,9 @@ impl<'de> Visitor<'de> for FeatureItemSeed<'_> {
                 "sketch" => {
                     sketch = Some(map.next_value_seed(SketchSeed { error: self.error })?);
                 }
-                "step" | "meshes" => {
+                // JSON embeds the import records that a native design keeps in a blob.
+                // They hold geometry, never design face anchors (#33022).
+                "step" | "meshes" | "records" => {
                     map.next_value_seed(NumberDepthSeed { noun: "design", depth: 3, error: self.error })?;
                 }
                 _ => {
@@ -715,14 +929,9 @@ impl<'de> Visitor<'de> for FeatureItemSeed<'_> {
         }
 
         if feature_type.as_deref() == Some("face")
-            && let Some(raw) = raw_anchor
-            && raw.get() != "null"
+            && let Err(err) = validate_raw_face_anchor(raw_anchor)
         {
-            let anchor = from_str_bounded(raw.get(), 64 * 1024)
-                .map_err(|_| fail::<A::Error>(self.error, DocError::Invalid("face anchor must be an object".into())))?;
-            if let Err(err) = crate::face_anchor::validate_face_anchor_json(&anchor) {
-                return Err(fail(self.error, err));
-            }
+            return Err(fail(self.error, err));
         }
 
         match feature_type.as_deref() {
@@ -788,6 +997,8 @@ fn validate_profile_slice(s: &str) -> Result<()> {
         && !s.contains("linked_faces")
         && !s.contains("sided_curves")
         && !s.contains("sides")
+        && !s.contains("mixed")
+        && !s.contains("drawn_material")
         && !s.contains("\\u")
     {
         return Ok(());
@@ -1437,7 +1648,7 @@ impl<'de> Visitor<'de> for CurveItemSeed<'_, 'de> {
                         }
                     }
                 }
-                "spline_handle_of" | "spline_control_polygon_of" => {
+                "spline_handle_of" | "spline_control_polygon_of" | "cut_from" => {
                     let raw = map.next_value::<&'de RawValue>()?;
                     if let Err(err) = check_numbers_str(raw.get(), "design", 6) {
                         return Err(fail(self.error, err));
@@ -2157,6 +2368,7 @@ impl<'de> Visitor<'de> for WireItemSeed<'_, 'de> {
     }
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
         let mut id: Option<String> = None;
+        let mut has_link = false;
         let mut link_bad = false;
         let mut space_bad = false;
         let mut pts: Option<(bool, usize)> = None;
@@ -2175,7 +2387,11 @@ impl<'de> Visitor<'de> for WireItemSeed<'_, 'de> {
                     if let Err(err) = check_numbers_str(raw.get(), "design", 6) {
                         return Err(fail(self.error, err));
                     }
-                    if raw.get() != "null" && !serde_json::from_str::<String>(raw.get()).is_ok_and(|s| !s.is_empty() && s.len() <= 512) {
+                    if raw.get() == "null" {
+                        has_link = false;
+                    } else if serde_json::from_str::<String>(raw.get()).is_ok_and(|s| !s.is_empty() && s.len() <= 512) {
+                        has_link = true;
+                    } else {
                         link_bad = true;
                     }
                 }
@@ -2220,7 +2436,14 @@ impl<'de> Visitor<'de> for WireItemSeed<'_, 'de> {
         };
         let fit_len = fit.map_or(0, |(_, n)| n);
         *self.work = self.work.saturating_add(pts_len).saturating_add(fit_len);
-        if !id_ok || link_bad || space_bad || !pts_ok || !fit_ok || *self.work > 1_000_000 || (pts_len == 1 && fit_len != 1) {
+        if !id_ok
+            || link_bad
+            || space_bad
+            || !pts_ok
+            || !fit_ok
+            || *self.work > 1_000_000
+            || (pts_len == 1 && fit_len != 1 && !(fit_len == 0 && has_link))
+        {
             self.mark_invalid();
         }
         Ok(())
@@ -2609,11 +2832,18 @@ impl<'de> DeserializeSeed<'de> for OptStrSeed {
 }
 
 /// Stream-validate a `profiles` selection (`whole_boundaries`, `offset_boundaries`,
-/// `text_regions`, `linked_faces`, `sided_curves`, or `curves` with `sides`) directly without
-/// allocating a `serde_json::Value` tree. Also the check behind the `*_selection_from_value`
-/// entry points of [`crate::format_offsets`], so a profile reference is judged by one function.
+/// `text_regions`, `linked_faces`, `sided_curves`, `curves` with `sides`, or `mixed`, whose picks
+/// are each judged as a selection of their own) directly without allocating a `serde_json::Value`
+/// tree. Also the check behind the `*_selection_from_value` entry points of
+/// [`crate::format_offsets`], so a profile reference is judged by one function.
 pub(crate) fn validate_profile_selection(s: &str) -> Result<()> {
-    struct OuterVisitor<'a>(&'a mut Option<DocError>);
+    validate_selection(s, false)
+}
+
+/// [`validate_profile_selection`]; `in_mixed` when `s` is a pick of a mixed list, which may not be
+/// a mixed list itself.
+fn validate_selection(s: &str, in_mixed: bool) -> Result<()> {
+    struct OuterVisitor<'a>(&'a mut Option<DocError>, bool);
     impl<'de> Visitor<'de> for OuterVisitor<'_> {
         type Value = ();
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -2651,6 +2881,7 @@ pub(crate) fn validate_profile_selection(s: &str) -> Result<()> {
             let mut links: Option<&'de RawValue> = None;
             let mut loops: Option<&'de RawValue> = None;
             let mut sides: Option<&'de RawValue> = None;
+            let mut picks: Option<&'de RawValue> = None;
             let mut other_key = false;
             while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
                 match key.0.as_ref() {
@@ -2660,13 +2891,27 @@ pub(crate) fn validate_profile_selection(s: &str) -> Result<()> {
                     "links" => links = Some(map.next_value::<&'de RawValue>()?),
                     "loops" => loops = Some(map.next_value::<&'de RawValue>()?),
                     "sides" => sides = Some(map.next_value::<&'de RawValue>()?),
+                    "picks" => picks = Some(map.next_value::<&'de RawValue>()?),
                     _ => {
                         other_key = true;
                         map.next_value::<IgnoredAny>()?;
                     }
                 }
             }
+            // `picks` belongs to a mixed list alone.
+            let other_key = other_key || (picks.is_some() && kind.as_deref() != Some("mixed"));
             match kind.as_deref() {
+                Some("mixed") => {
+                    if self.1 || other_key || profiles.is_some() || associations.is_some() || links.is_some() || loops.is_some() || sides.is_some() {
+                        return Err(fail(self.0, invalid_offset_ref()));
+                    }
+                    let Some(raw) = picks else {
+                        return Err(fail(self.0, invalid_offset_ref()));
+                    };
+                    if let Err(err) = validate_mixed_picks_str(raw.get()) {
+                        return Err(fail(self.0, err));
+                    }
+                }
                 Some("whole_boundaries") => {
                     if other_key || associations.is_some() || links.is_some() || loops.is_some() || sides.is_some() {
                         return Err(fail(self.0, invalid_offset_ref()));
@@ -2710,6 +2955,13 @@ pub(crate) fn validate_profile_selection(s: &str) -> Result<()> {
                         }
                     }
                 }
+                // What a feature left without `profiles` takes (#33362): the type alone, and never a
+                // pick of a mixed list, which names one profile.
+                Some("drawn_material") => {
+                    if self.1 || other_key || profiles.is_some() || associations.is_some() || links.is_some() || loops.is_some() || sides.is_some() {
+                        return Err(fail(self.0, invalid_offset_ref()));
+                    }
+                }
                 Some("offset_boundaries") => {
                     if other_key || profiles.is_some() || links.is_some() || loops.is_some() || sides.is_some() {
                         return Err(fail(self.0, invalid_offset_ref()));
@@ -2728,7 +2980,41 @@ pub(crate) fn validate_profile_selection(s: &str) -> Result<()> {
     }
     let mut error = None;
     let mut de = serde_json::Deserializer::from_str(s);
-    let res = de.deserialize_any(OuterVisitor(&mut error)).and_then(|()| de.end());
+    let res = de.deserialize_any(OuterVisitor(&mut error, in_mixed)).and_then(|()| de.end());
+    if let Some(err) = error {
+        return Err(err);
+    }
+    res.map_err(|_| invalid_offset_ref())
+}
+
+/// A mixed list's picks: 1 to 128 of them, each a selection of one form judged as it is alone.
+fn validate_mixed_picks_str(s: &str) -> Result<()> {
+    struct PicksVisitor<'a>(&'a mut Option<DocError>);
+    impl<'de> Visitor<'de> for PicksVisitor<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("mixed profile picks")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
+            let mut count = 0usize;
+            while let Some(pick) = seq.next_element::<&'de RawValue>()? {
+                count = count.saturating_add(1);
+                if count > 128 {
+                    return Err(de::Error::custom("too many mixed profile picks"));
+                }
+                if let Err(err) = validate_selection(pick.get(), true) {
+                    return Err(fail(self.0, err));
+                }
+            }
+            if count == 0 {
+                return Err(de::Error::custom("empty mixed profile picks"));
+            }
+            Ok(())
+        }
+    }
+    let mut error = None;
+    let mut de = serde_json::Deserializer::from_str(s);
+    let res = de.deserialize_seq(PicksVisitor(&mut error)).and_then(|()| de.end());
     if let Some(err) = error {
         return Err(err);
     }
@@ -2739,7 +3025,7 @@ fn validate_link_ids_str(s: &str) -> Result<()> {
     validate_offset_associations_str(s)
 }
 
-fn parse_sided_loop_curves(s: &str) -> Result<BTreeSet<String>> {
+fn parse_sided_loop_curves(s: &str, remaining: &mut usize) -> Result<BTreeSet<String>> {
     struct EntrySeed;
     impl<'de> DeserializeSeed<'de> for EntrySeed {
         type Value = String;
@@ -2784,7 +3070,7 @@ fn parse_sided_loop_curves(s: &str) -> Result<BTreeSet<String>> {
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<BTreeSet<String>, A::Error> {
             let mut seen = BTreeSet::new();
             while let Some(curve) = seq.next_element_seed(EntrySeed)? {
-                if seen.len() >= 512 || !seen.insert(curve) {
+                if seen.len() >= MAX_SIDED_LOOP_CURVES || !seen.insert(curve) {
                     return Err(de::Error::custom("too many or duplicate sided curves"));
                 }
             }
@@ -2795,7 +3081,9 @@ fn parse_sided_loop_curves(s: &str) -> Result<BTreeSet<String>> {
         }
     }
     let mut de = serde_json::Deserializer::from_str(s);
-    de.deserialize_seq(LoopVisitor).and_then(|seen| de.end().map(|()| seen)).map_err(|_| invalid_offset_ref())
+    let seen = de.deserialize_seq(LoopVisitor).and_then(|seen| de.end().map(|()| seen)).map_err(|_| invalid_offset_ref())?;
+    *remaining = remaining.checked_sub(seen.len()).ok_or_else(invalid_offset_ref)?;
+    Ok(seen)
 }
 
 fn validate_sided_loops_str(s: &str) -> Result<()> {
@@ -2807,12 +3095,13 @@ fn validate_sided_loops_str(s: &str) -> Result<()> {
         }
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
             let mut count = 0usize;
+            let mut remaining = MAX_SIDED_CURVES;
             while let Some(raw) = seq.next_element::<&'de RawValue>()? {
-                count += 1;
-                if count > 128 {
+                count = count.saturating_add(1);
+                if count > MAX_SIDED_PROFILES {
                     return Err(de::Error::custom("too many sided loops"));
                 }
-                parse_sided_loop_curves(raw.get()).map_err(|_| de::Error::custom("invalid sided loop"))?;
+                parse_sided_loop_curves(raw.get(), &mut remaining).map_err(|_| de::Error::custom("invalid sided loop"))?;
             }
             if count == 0 {
                 return Err(de::Error::custom("empty sided loops"));
@@ -2884,16 +3173,17 @@ fn validate_curve_sides_str(loops_s: &str, sides_s: &str) -> Result<()> {
         let mut de = serde_json::Deserializer::from_str(s);
         de.deserialize_seq(NamesVisitor(named)).and_then(|()| de.end()).map_err(|_| invalid_offset_ref())
     }
-    let loops = parse_raw_list(loops_s, 128)?;
-    let sides = parse_raw_list(sides_s, 128)?;
+    let loops = parse_raw_list(loops_s, MAX_SIDED_PROFILES)?;
+    let sides = parse_raw_list(sides_s, MAX_SIDED_PROFILES)?;
     if sides.len() != loops.len() {
         return Err(invalid_offset_ref());
     }
+    let mut remaining = MAX_SIDED_CURVES;
     for (curves_raw, loop_sides_raw) in loops.iter().zip(&sides) {
         if is_empty_array(loop_sides_raw.get()) {
             continue;
         }
-        let named = parse_sided_loop_curves(loop_sides_raw.get())?;
+        let named = parse_sided_loop_curves(loop_sides_raw.get(), &mut remaining)?;
         check_curve_names_match(curves_raw.get(), &named)?;
     }
     Ok(())
@@ -2945,7 +3235,7 @@ fn validate_whole_profiles_str(s: &str) -> Result<()> {
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Vec<Vec<String>>, A::Error> {
             let mut holes = Vec::new();
             while let Some(raw) = seq.next_element::<&'de RawValue>()? {
-                if holes.len() >= 128 {
+                if holes.len() >= crate::profile_refs::MAX_MODEL_WHOLE_HOLES {
                     return Err(de::Error::custom("too many holes"));
                 }
                 let hole = parse_whole_loop(raw.get(), self.total).map_err(|_| de::Error::custom("invalid hole"))?;
@@ -3116,7 +3406,7 @@ fn validate_freeform_chain_offsets_str(s: &str) -> Result<()> {
             let mut count = 0usize;
             let mut outputs = BTreeSet::new();
             while let Some(raw) = seq.next_element::<&'de RawValue>()? {
-                count += 1;
+                count = count.saturating_add(1);
                 if count > 128 {
                     return Err(de::Error::custom("too many chain offset records"));
                 }
@@ -3621,6 +3911,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         component: u64,
         #[serde(default)]
+        started_component: u64,
+        #[serde(default)]
         edge_refs: Vec<crate::EdgeRef>,
         #[serde(default)]
         edge_names: Vec<String>,
@@ -3628,6 +3920,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         face_names: Vec<String>,
         #[serde(default)]
         plain_face_names: bool,
+        #[serde(default)]
+        piece_face_names: bool,
         #[serde(default)]
         participants: Vec<String>,
         #[serde(default)]
@@ -3641,7 +3935,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         pattern_names_in_order: bool,
         #[serde(default)]
-        inserted: bool,
+        made_component: Option<u64>,
         #[serde(default)]
         link_faces: Vec<Vec<String>>,
         #[serde(default)]
@@ -3663,20 +3957,29 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 requested_body_names: w.requested_body_names,
                 param_names: w.param_names,
                 component: w.component,
+                started_component: w.started_component,
                 edge_refs: w.edge_refs,
                 edge_names: w.edge_names,
                 face_names: w.face_names,
                 plain_face_names: w.plain_face_names,
+                piece_face_names: w.piece_face_names,
                 participants: w.participants,
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
                 least_face_piece_order: w.least_face_piece_order,
+                name_kept_by: None,
                 section_face_order: w.section_face_order,
+                plate_face_history: false,
+                closed_surface_models: false,
                 pattern_names_in_order: w.pattern_names_in_order,
-                inserted: w.inserted,
+                made_component: w.made_component,
                 link_faces: w.link_faces,
                 link_threads: w.link_threads,
                 touching: w.touching,
+                keep_removed: false,
+                kept_names: Vec::new(),
+                requested_kept_names: Vec::new(),
+                split_names: Vec::new(),
                 profile_frame: w.profile_frame,
                 kind: crate::FeatureKind::Sketch { plane: w.plane, sketch: w.sketch },
             }
@@ -3698,6 +4001,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         component: u64,
         #[serde(default)]
+        started_component: u64,
+        #[serde(default)]
         edge_refs: Vec<crate::EdgeRef>,
         #[serde(default)]
         edge_names: Vec<String>,
@@ -3705,6 +4010,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         face_names: Vec<String>,
         #[serde(default)]
         plain_face_names: bool,
+        #[serde(default)]
+        piece_face_names: bool,
         #[serde(default)]
         participants: Vec<String>,
         #[serde(default)]
@@ -3716,9 +4023,11 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         section_face_order: bool,
         #[serde(default)]
+        closed_surface_models: bool,
+        #[serde(default)]
         pattern_names_in_order: bool,
         #[serde(default)]
-        inserted: bool,
+        made_component: Option<u64>,
         #[serde(default)]
         link_faces: Vec<Vec<String>>,
         #[serde(default)]
@@ -3748,20 +4057,29 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 requested_body_names: w.requested_body_names,
                 param_names: w.param_names,
                 component: w.component,
+                started_component: w.started_component,
                 edge_refs: w.edge_refs,
                 edge_names: w.edge_names,
                 face_names: w.face_names,
                 plain_face_names: w.plain_face_names,
+                piece_face_names: w.piece_face_names,
                 participants: w.participants,
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
                 least_face_piece_order: w.least_face_piece_order,
+                name_kept_by: None,
                 section_face_order: w.section_face_order,
+                plate_face_history: false,
+                closed_surface_models: w.closed_surface_models,
                 pattern_names_in_order: w.pattern_names_in_order,
-                inserted: w.inserted,
+                made_component: w.made_component,
                 link_faces: w.link_faces,
                 link_threads: w.link_threads,
                 touching: w.touching,
+                keep_removed: false,
+                kept_names: Vec::new(),
+                requested_kept_names: Vec::new(),
+                split_names: Vec::new(),
                 profile_frame: w.profile_frame,
                 kind: crate::FeatureKind::Import {
                     file: w.file,
@@ -3790,6 +4108,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         component: u64,
         #[serde(default)]
+        started_component: u64,
+        #[serde(default)]
         edge_refs: Vec<crate::EdgeRef>,
         #[serde(default)]
         edge_names: Vec<String>,
@@ -3797,6 +4117,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         face_names: Vec<String>,
         #[serde(default)]
         plain_face_names: bool,
+        #[serde(default)]
+        piece_face_names: bool,
         #[serde(default)]
         participants: Vec<String>,
         #[serde(default)]
@@ -3810,7 +4132,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         pattern_names_in_order: bool,
         #[serde(default)]
-        inserted: bool,
+        made_component: Option<u64>,
         #[serde(default)]
         link_faces: Vec<Vec<String>>,
         #[serde(default)]
@@ -3832,20 +4154,29 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 requested_body_names: w.requested_body_names,
                 param_names: w.param_names,
                 component: w.component,
+                started_component: w.started_component,
                 edge_refs: w.edge_refs,
                 edge_names: w.edge_names,
                 face_names: w.face_names,
                 plain_face_names: w.plain_face_names,
+                piece_face_names: w.piece_face_names,
                 participants: w.participants,
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
                 least_face_piece_order: w.least_face_piece_order,
+                name_kept_by: None,
                 section_face_order: w.section_face_order,
+                plate_face_history: false,
+                closed_surface_models: false,
                 pattern_names_in_order: w.pattern_names_in_order,
-                inserted: w.inserted,
+                made_component: w.made_component,
                 link_faces: w.link_faces,
                 link_threads: w.link_threads,
                 touching: w.touching,
+                keep_removed: false,
+                kept_names: Vec::new(),
+                requested_kept_names: Vec::new(),
+                split_names: Vec::new(),
                 profile_frame: w.profile_frame,
                 kind: crate::FeatureKind::MeshImport { file: w.file, meshes: w.meshes },
             }

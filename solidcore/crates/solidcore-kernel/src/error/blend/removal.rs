@@ -16,6 +16,13 @@ use crate::error::{ErrorKind, SM_ERR, SM_ERR_NULL_POINTER};
 pub enum RemovalRefusal {
     /// Two adjacent edges of the fillet face are both tangent.
     AdjacentEdgesTangent,
+    /// A ring chamfer's neighbours are not a plane, cylinder or cone about one axis.
+    ChamferNeighboursNotCoaxial,
+    /// No tangent edge, and both opposite pairs run where the faces across them meet.
+    ChamferSidesAmbiguous,
+    /// No tangent edge, and an edge is not straight or a face across one is not a plane, so
+    /// which pair are the chamfer's sides is not decided.
+    ChamferSidesUndecided,
     /// A corner of more than three edges keeps its end edge, which would need a fitted
     /// intersection to run on to the new corner.
     CornerNeedsFittedIntersection,
@@ -35,7 +42,7 @@ pub enum RemovalRefusal {
     FaceGrowsPastDomain,
     /// The ring fillet has more than two rails.
     MoreThanTwoRails,
-    /// Neither of the fillet face's first two edges is tangent.
+    /// No tangent edge, and no opposite pair runs where the faces across it meet.
     NoTangentEdge,
     /// The face is not a ring fillet.
     NotARing,
@@ -88,6 +95,9 @@ pub const fn removal_class(reason: RemovalRefusal) -> ErrorKind {
     use RemovalRefusal as R;
     match reason {
         R::AdjacentEdgesTangent => ErrorKind::NotARemovableFillet,
+        R::ChamferNeighboursNotCoaxial => ErrorKind::NotARemovableFillet,
+        R::ChamferSidesAmbiguous => ErrorKind::NotARemovableFillet,
+        R::ChamferSidesUndecided => ErrorKind::NotARemovableFillet,
         R::CornerNeedsFittedIntersection => ErrorKind::RemovalNotExact,
         R::CornerOffSideLine => ErrorKind::RemovalNotExact,
         R::EdgeNotBetweenTwoFaces => ErrorKind::NotARemovableFillet,
@@ -250,6 +260,12 @@ pub enum RemovalStop {
     /// The drop of rail 0's middle onto the sharp curve stopped
     /// ([`ErrorKind::NotConverged`]).
     SharpDropStopped,
+    /// The drop of the sharp edge onto a tangent face's surface stopped, or ended farther
+    /// from the edge than the tolerance ([`ErrorKind::NotConverged`]).
+    SharpEdgeDropStopped,
+    /// The sharp edge's UV trims left it wider than the tolerance and than the rail it took
+    /// over ([`ErrorKind::NotWithinTolerance`]).
+    SharpEdgeOffItsFaces,
     /// The drop of the new corner onto a side edge failed ([`ErrorKind::Failed`]; the
     /// drop's error is kept as the cause).
     SideEdgeDropFailed,
@@ -258,6 +274,9 @@ pub enum RemovalStop {
     /// The intersection of an end face and a tangent face from the old corner to the new
     /// one finds no curve ([`ErrorKind::NotFound`]).
     SideExtensionNotFound,
+    /// A ring's rail split in two where its tangent face's seam meets it is not joined back
+    /// into one closed edge once the ring has gone ([`ErrorKind::Failed`]).
+    SplitRailNotJoined,
     /// The intersection of the two tangent faces through the new corners finds no curve
     /// ([`ErrorKind::NotFound`]).
     TangentIntersectionNotFound,
@@ -304,11 +323,14 @@ impl RemovalStop {
             Self::SeamParameterNotFinite => ErrorKind::Degenerate,
             Self::SharpCurveNotDecided => ErrorKind::NotConverged,
             Self::SharpDropStopped => ErrorKind::NotConverged,
+            Self::SharpEdgeDropStopped => ErrorKind::NotConverged,
+            Self::SharpEdgeOffItsFaces => ErrorKind::NotWithinTolerance,
             Self::SideEdgeDropFailed => ErrorKind::Failed,
             Self::SideEdgeDropStopped => ErrorKind::NotConverged,
             Self::SideExtensionNotFound => ErrorKind::NotFound,
+            Self::SplitRailNotJoined => ErrorKind::Failed,
             Self::TangentIntersectionNotFound => ErrorKind::NotFound,
-            Self::UvTrimNotMade => ErrorKind::Missing,
+            Self::UvTrimNotMade => ErrorKind::InvalidInput,
             Self::VertexNotGiven => ErrorKind::InvalidInput,
             Self::VertexNotOnEdge => ErrorKind::InvalidInput,
         }
@@ -387,10 +409,19 @@ impl RemovalStop {
                 "a drop onto a candidate sharp curve stopped, so no candidate is decided"
             }
             Self::SharpDropStopped => "the drop of a rail onto the sharp curve stopped",
+            Self::SharpEdgeDropStopped => {
+                "the drop of the sharp edge onto a tangent face's surface stopped or ended off it"
+            }
+            Self::SharpEdgeOffItsFaces => {
+                "the sharp edge lies farther from its faces than the tolerance"
+            }
             Self::SideEdgeDropFailed => "the drop of the new corner onto a side edge failed",
             Self::SideEdgeDropStopped => "the drop of the new corner onto a side edge stopped",
             Self::SideExtensionNotFound => {
                 "the end and tangent faces' intersection to the new corner finds no curve"
+            }
+            Self::SplitRailNotJoined => {
+                "a ring's rail split at its tangent face's seam is not joined back into one edge"
             }
             Self::TangentIntersectionNotFound => {
                 "the tangent faces' intersection through the new corners finds no curve"

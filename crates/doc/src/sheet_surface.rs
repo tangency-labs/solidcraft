@@ -1,12 +1,13 @@
 //! The flat of a sheet made from surfaces (#6748). The sheet, its panels on their surfaces where
 //! they lie folded and the joints between them, is the master; its flat is derived from it by
-//! `solidcraft_develop::develop`. Here are the pieces the development lays out (each placed panel
+//! `solidcraft_feature_sheet_metal::develop`. Here are the pieces the development lays out (each placed panel
 //! less its trims, the bend zones, and the tabs cuts leave), and the planar booleans they are cut
 //! and joined by. The flat pattern is made of these pieces, and the folded solid of the same
 //! pieces carried back onto the panels' surfaces, edge for edge.
 
-use solidcore_record::{Loop2, Region2, Seg2, Vec2};
-use solidcraft_develop::{Development, Zone, crossings, overlap_across, shared_edge_ways, zone_middle, zones_cross};
+use cad_geom::det::DetMath;
+use cad_values::{Loop2, Region2, Seg2, Vec2};
+use solidcraft_feature_sheet_metal::{Development, Zone, crossings, overlap_across, shared_edge_ways, zone_middle, zones_cross};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, Ring};
 use solidcraft_kernel::BoolOp;
@@ -72,7 +73,7 @@ impl RegionOrigins {
     }
 
     /// Follow a development's own recorded parent segment or the source of a generated rip.
-    fn developed(flat: &solidcraft_develop::FlatPanel, own: Option<&Self>, rips: &[Option<ConvertedEdge>], work: &mut FlatWork) -> Self {
+    fn developed(flat: &solidcraft_feature_sheet_metal::FlatPanel, own: Option<&Self>, rips: &[Option<ConvertedEdge>], work: &mut FlatWork) -> Self {
         let cost = (|| {
             let mut count = 0usize;
             for lp in std::iter::once(&flat.region.outer).chain(&flat.region.holes) {
@@ -89,10 +90,10 @@ impl RegionOrigins {
                 .iter()
                 .enumerate()
                 .map(|(si, _)| match flat.origins.get(li).and_then(|l| l.get(si)) {
-                    Some(solidcraft_develop::EdgeFrom::Own(k)) => {
+                    Some(solidcraft_feature_sheet_metal::EdgeFrom::Own(k)) => {
                         split_sources(own.and_then(|o| o.loop_at(li)).and_then(|l| l.get(*k)).unwrap_or(&None))
                     }
-                    Some(solidcraft_develop::EdgeFrom::Rip(j)) => rips.get(*j).copied().flatten().map(|e| vec![e]),
+                    Some(solidcraft_feature_sheet_metal::EdgeFrom::Rip(j)) => rips.get(*j).copied().flatten().map(|e| vec![e]),
                     None => None,
                 })
                 .collect::<Vec<_>>()
@@ -277,10 +278,10 @@ const CLEAR: f64 = 1e-6;
 const ON_LINE: f64 = 1e-7;
 
 /// A development's pieces before they are joined: each placed panel less its trims, and the
-/// zones, all less what the development cuts from the flat (the corners' reliefs and the sheet's
-/// cuts), with each piece of a zone sorted by what still holds it (see [`sort_zones`]), and their
-/// longest arcs halved (see [`halved`]). The flat pattern and the folded solid are both made of
-/// them, edge for edge.
+/// zones less what their panels leave out under them, all less what the development cuts from the
+/// flat (the corners' reliefs and the sheet's cuts), with each piece of a zone sorted by what still
+/// holds it (see [`sort_zones`]), and their longest arcs halved (see [`halved`]). The flat pattern
+/// and the folded solid are both made of them, edge for edge.
 pub(crate) fn pieces(dev: &Development, seeds: &[RegionOrigins], rips: &[Option<ConvertedEdge>], work: &mut FlatWork) -> Result<Pieces> {
     #[cfg(test)]
     crate::eval::cost_tests::count_flat();
@@ -305,11 +306,51 @@ pub(crate) fn pieces(dev: &Development, seeds: &[RegionOrigins], rips: &[Option<
             origins.extend(left.origins);
         }
     }
-    pieces.extend(dev.zones.iter().enumerate().map(|(z, zone)| (Piece::Zone(z), on_grid(&zone.region))));
-    origins.extend(dev.zones.iter().map(|zone| RegionOrigins::unknown(&zone.region)));
+    // Each zone less what its panels leave out under the bend (see `Zone::cuts`): a cut clear
+    // inside the zone is a hole of it as it is, the rest are cut from it, and from no other piece.
+    // What a zone and its cuts come from is not known, as for a zone left whole.
+    let mut cut_zones = false;
+    for (z, zone) in dev.zones.iter().enumerate() {
+        let region = on_grid(&zone.region);
+        if zone.cuts.is_empty() {
+            origins.push(RegionOrigins::unknown(&region));
+            pieces.push((Piece::Zone(z), region));
+            continue;
+        }
+        cut_zones = true;
+        let cuts = stage(
+            &format!("joining what bend {}'s panels leave out under it", z + 1),
+            planar_union(Regions::unknown(zone.cuts.iter().map(on_grid).collect()), work),
+        )?;
+        let (inside, across): (Vec<Region2>, Vec<Region2>) = cuts.geometry.into_iter().partition(|c| holds_clear(&region, c));
+        let mut left = if across.is_empty() {
+            Regions::unknown(vec![region])
+        } else {
+            let source = [RegionOrigins::unknown(&region)];
+            let tools: Vec<RegionOrigins> = across.iter().map(RegionOrigins::unknown).collect();
+            stage(&format!("cutting bend {}", z + 1), boolean_past_holes(&[region], &across, BoolOp::Cut, &source, &tools, work))?
+        };
+        for c in inside {
+            match left.geometry.iter_mut().zip(&mut left.origins).find(|(r, _)| holds_clear(r, &c)) {
+                Some((r, source)) => {
+                    source.holes.push(vec![None; c.outer.segs.len()]);
+                    r.holes.push(c.outer.ccw().reversed());
+                }
+                None => {
+                    let tool = [RegionOrigins::unknown(&c)];
+                    left = stage(
+                        &format!("cutting bend {}", z + 1),
+                        boolean_past_holes(&left.geometry, std::slice::from_ref(&c), BoolOp::Cut, &left.origins, &tool, work),
+                    )?;
+                }
+            }
+        }
+        pieces.extend(left.geometry.into_iter().map(|r| (Piece::Zone(z), r)));
+        origins.extend(left.origins);
+    }
     let pieces = Regions { geometry: pieces, origins };
     if dev.cuts.is_empty() {
-        return Ok(halved(pieces, work));
+        return Ok(halved(if cut_zones { sort_zones(dev, pieces, work)? } else { pieces }, work));
     }
     // A cut clear inside one piece is a hole of it as it is, its curves kept; the rest are cut
     // from every piece they reach. A cut that came clear of the pieces but meets what the others
@@ -426,13 +467,13 @@ pub(crate) fn holds_clear(region: &Region2, cut: &Region2) -> bool {
                     return None;
                 }
                 let tol = sag.max(radius.abs() * 1e-6).max(1e-9);
-                let step = if tol < radius { 2.0 * (1.0 - tol / radius).clamp(-1.0, 1.0).acos() } else { std::f64::consts::TAU / 8.0 };
+                let step = if tol < radius { 2.0 * (1.0 - tol / radius).clamp(-1.0, 1.0).det_acos() } else { std::f64::consts::TAU / 8.0 };
                 let n = ((sweep.abs() / step).ceil() as usize).clamp(2, 4096);
                 let half = sweep.abs() / (2.0 * n as f64);
                 if half > std::f64::consts::FRAC_PI_2 {
                     return None;
                 }
-                Some(radius * (1.0 - half.cos()))
+                Some(radius * (1.0 - half.det_cos()))
             }
             _ => None,
         }
@@ -662,25 +703,26 @@ enum Meets {
 /// fold's zone runs past a slanted slit onto the sheet, a collar's tab, #11903's Fold route, what
 /// is left of it there stays with the sheet: see [`sort_zones`]).
 pub(crate) fn refuse_overlaps(
-    sheet: &solidcraft_develop::Sheet,
+    sheet: &solidcraft_feature_sheet_metal::Sheet,
     junctions: &[[usize; 2]],
     dev: &Development,
     pieces: &[(Piece, Region2)],
     work: &mut FlatWork,
 ) -> Result<()> {
-    use solidcraft_develop::JointKind;
+    use solidcraft_feature_sheet_metal::JointKind;
     use std::collections::{BTreeMap, BTreeSet};
 
     // A point of panel `q` as laid out before its trims and the flat's cuts: its outline's
-    // corners' mean, where the panel holds it.
+    // corners' centroid, as the kernel reads it, where the panel holds it.
     let inner = |q: usize| {
         let region = &dev.panels.get(q).and_then(Option::as_ref)?.region;
-        let corners = &region.outer.segs;
-        let mean = corners.iter().fold(Vec2::new(0.0, 0.0), |sum, s| sum + s.start()) * (1.0 / corners.len().max(1) as f64);
+        let corners: Vec<[f64; 2]> = region.outer.segs.iter().map(|s| [s.start().x, s.start().y]).collect();
+        let [x, y] = solidcraft_kernel::points::centroid_and_mean_radius(&corners).ok()?.centroid;
+        let mean = Vec2::new(x, y);
         region_holds(region, mean).then_some(mean)
     };
-    // The bends laid out in a hole of a panel they bend from (the zone's middle in the hole, or
-    // the flange's panel): the zone, that panel and the flange's.
+    // The bends laid out in a hole of a panel they bend from (the zone's middle in the hole, the
+    // flange's panel, or where the flange starts): the zone, that panel and the flange's.
     let mut tongues = Vec::new();
     for (z, zone) in dev.zones.iter().enumerate() {
         let m = zone_middle(zone);
@@ -699,11 +741,16 @@ pub(crate) fn refuse_overlaps(
         // allowance: across the hole's edge, its middle on the panel's side, where the allowance
         // is the longer (R 0.5, T 0.8, a right angle), and wholly on that side where the setback
         // is (R 1, T 2). Its flange is laid out in the hole all the same.
+        // Or where the other panel starts, right past the bend (the middle of the zone's edge on its
+        // side): a flange laid out far past the hole (#9961), its corners' centroid past the hole's
+        // far edge and its flat cutting the hole open through the outline, still starts in it.
         let [a, b] = zone.panels;
-        let in_hole_of = |p: usize, other: usize| in_hole_at(p, m) || inner(other).is_some_and(|q| in_hole_at(p, q));
-        if in_hole_of(a, b) {
+        let start = |[p, q]: [Vec2; 2]| (p + q) * 0.5;
+        let in_hole_of =
+            |p: usize, other: usize, past: Vec2| in_hole_at(p, m) || in_hole_at(p, past) || inner(other).is_some_and(|q| in_hole_at(p, q));
+        if in_hole_of(a, b, start(zone.far)) {
             tongues.push((z, a, b));
-        } else if in_hole_of(b, a) {
+        } else if in_hole_of(b, a, start(zone.near)) {
             tongues.push((z, b, a));
         }
     }
@@ -771,7 +818,8 @@ pub(crate) fn refuse_overlaps(
     for &(z, parent, child) in &tongues {
         let Some(j) = dev.zones.get(z).map(|zone| zone.joint) else { continue };
         let hang = beyond(j, child, z);
-        // A ring of bends back to the panel: the layout refuses it (`Development::loops`).
+        // A ring of bends back to the panel (strips side by side, laid out only where the ring
+        // closes, `Development::loops`): no flange hanging in the hole.
         if !hang.contains_key(&parent) {
             laid.push((z, j, parent, riding(&hang, z)));
         }

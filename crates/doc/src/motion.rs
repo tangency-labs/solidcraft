@@ -2,8 +2,8 @@
 //! motion studies (joint values keyed along a timeline) and exploded views (occurrence moves
 //! shown without changing the design).
 
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
 
 /// The motion retained by an associative trace. Joint bounds keep their expressions, in
 /// command units (degrees or millimetres); studies are referenced by their stable identity.
@@ -36,6 +36,36 @@ pub struct ContactSet {
     pub occurrences: Vec<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub suppressed: bool,
+}
+
+/// Two parts that touch or overlap by design, and why (#32248): a wire soldered to its pad, a
+/// plug seated in its socket. Interference and clearance checks list such a pair as intended,
+/// apart from the clashes to fix.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntendedContact {
+    pub a: ContactSide,
+    pub b: ContactSide,
+    /// Why the two are meant to meet, as the user wrote it.
+    pub reason: String,
+}
+
+/// One side of an [`IntendedContact`]: a body by its name in the design, or an occurrence by
+/// id, which means every body under it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContactSide {
+    Body(String),
+    Occurrence(u64),
+    /// A body side whose body is gone, by the name it had: another body was later renamed to
+    /// that name, so the side keeps the name to be listed and removed by, and matches no body.
+    GoneBody(String),
+}
+
+impl IntendedContact {
+    /// Whether this is the pair `a`, `b`, in either order.
+    pub fn is_pair(&self, a: &ContactSide, b: &ContactSide) -> bool {
+        (&self.a == a && &self.b == b) || (&self.a == b && &self.b == a)
+    }
 }
 
 /// Easing shape across a segment `points[i]..=points[i + 1]` in a [`StudyKey`].

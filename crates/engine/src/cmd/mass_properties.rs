@@ -24,8 +24,8 @@
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_doc::joints::{self, JointKind, MAX_JOINTS};
 use solidcraft_doc::{
     Document, IDENTITY, MAX_PLACEMENT_DEPTH, MAX_PLACEMENTS, Mat, ModelState, Occurrence, WorldNames, apply_point, mat_inverse, mat_mul,
@@ -55,14 +55,17 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Mass Properties",
          groups: [{group, occurrences, fixed, frame_occurrence, frame, mass}] (occurrences an unsuppressed rigid joint ties \
          together, and a nested occurrence no joint places with its parent; fixed: holds the design or a grounded occurrence), \
          warnings. mass: {mass_kg, center_of_mass_mm (world), center_of_mass_local_mm, inertia_world_kg_mm2, \
-         inertia_local_kg_mm2 (about the centre of mass, in world and frame axes; null when a closed body's mesh does not close, \
+         inertia_local_kg_mm2 (about the centre of mass, in world and frame axes; integrated on the exact surfaces, a mesh \
+         body's summed over its triangles; null when a closed body's inertia is unknown (a mesh body whose mesh does not \
+         close, or a failed exact integration, named in warnings), \
          then partial_inertia_world_kg_mm2 and partial_inertia_local_kg_mm2 hold the tensor of the other bodies about the same \
          centre, and the occurrence or group lists inertia_omitted_bodies)} or null when massless. Read-only; pending \
          moves count; each body at its material's density (the default material's when none is assigned)",
     )];
 
 /// One rigid body's mass properties: mass (kg), centre of mass (mm, world) and the inertia
-/// tensor about it (kg·mm², world axes; `None` when a closed body's mesh did not close).
+/// tensor about it (kg·mm², world axes; `None` when a closed body's inertia is unknown: a mesh
+/// body whose mesh did not close, or a failed exact integration).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct MassBody {
     pub mass: f64,
@@ -420,9 +423,11 @@ pub fn assembly(doc: &Document, state: &ModelState, every_placement: bool) -> Re
     let owners = doc.model_body_components(state);
     let world_names = WorldNames::new(doc, state);
     let placed: HashSet<u64> = ids.iter().map(|id| if *id == 0 { 0 } else { occ_by_id.get(id).map_or(u64::MAX, |o| o.component) }).collect();
-    let measured: Vec<usize> = (0..state.bodies.len()).filter(|i| owners.get(*i).is_some_and(|c| placed.contains(c))).collect();
+    // A body left out of the mass (`body.mass`) is not measured and not listed: it adds nothing.
+    let adds_mass = |i: usize| state.bodies.get(i).is_some_and(|b| doc.adds_mass(&b.name));
+    let measured: Vec<usize> = (0..state.bodies.len()).filter(|i| adds_mass(*i) && owners.get(*i).is_some_and(|c| placed.contains(c))).collect();
     let mut bodies_by_comp: HashMap<u64, Vec<usize>> = HashMap::new();
-    for (k, &owner) in owners.iter().enumerate() {
+    for (k, &owner) in owners.iter().enumerate().filter(|(k, _)| adds_mass(*k)) {
         bodies_by_comp.entry(owner).or_default().push(k);
     }
     let shapes = solidcraft_kernel::map_on_threads(&measured, 16, |&i| -> Shape {
@@ -459,7 +464,7 @@ pub fn assembly(doc: &Document, state: &ModelState, every_placement: bool) -> Re
                 };
             }
         };
-        let (gyration, inertia_error) = match solidcraft_io::mass_properties(&body.body) {
+        let (gyration, inertia_error) = match solidcraft_io::inertia_properties(&body.body) {
             Ok(Some(mut moments)) => {
                 if let Some(sheet) = sheet {
                     match sheet.correct_perforation_mass_properties(&mut moments, &IDENTITY) {

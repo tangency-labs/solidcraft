@@ -9,7 +9,7 @@ use solidcraft_theme::Tokens;
 use solidcraft_ui_registry as registry;
 
 /// What the Navigation page needs from its host: the settings, read and written as a whole, and
-/// the two parts of the page the host draws itself.
+/// the parts of the page the host draws itself.
 pub trait PrefsHost {
     /// The settings as they are now.
     fn navigation(&self) -> NavigationSettings;
@@ -23,6 +23,16 @@ pub trait PrefsHost {
     /// gestures). They edit `settings`, the page's draft, so the host's edits and the kit
     /// controls' reach the host in the one write at the end of the frame.
     fn mouse_gesture_rows(&mut self, _settings: &mut NavigationSettings, _ui: &mut Ui) {}
+    /// Whether the host has an editor for the radial context menu's tools: the page then shows
+    /// Customize beside the menu's switch.
+    fn has_radial_menu_editor(&self) -> bool {
+        false
+    }
+    /// Customize was clicked: the host opens its editor.
+    fn open_radial_menu_editor(&mut self) {}
+    /// Rows the host draws at the end of the Orbit style section, below the keys that change an
+    /// orbit drag (SolidCraft's Keep level key, which its command shortcuts can take).
+    fn orbit_key_rows(&mut self, _ui: &mut Ui) {}
     /// Whether the platform the host runs on can deliver what `option` needs. An option it can't is
     /// not drawn, so nobody turns on a setting that silently does nothing; the saved value is kept.
     fn platform_delivers(&self, _option: PlatformOption) -> bool {
@@ -61,7 +71,7 @@ pub fn navigation_page<H: PrefsHost>(ui: &mut Ui, host: &mut H) {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
         crate::settings_heading_with_tag(ui, text("prefs.navigation"), text("prefs.structure.navigation_note"), host.heading_tag());
         mouse(&mut s, host, ui, &t);
-        orbit(&mut s, ui, &t);
+        orbit(&mut s, host, ui, &t);
         wheel(&mut s, host, ui, &t);
         view(&mut s, host, ui, &t);
     });
@@ -109,6 +119,13 @@ pub fn mapping_rows(s: &NavigationSettings) -> Vec<(Vec<String>, String)> {
             names.push(button_label(*other));
             (names, action)
         }));
+        // CATIA: tapping that second button with the middle one still down switches the drag
+        // (#14589).
+        if let Some(mode) = nav_preset(&s.nav).chord_release {
+            let (mut names, action) = row(NavButton::Middle, NavKeys::default(), mode);
+            names.extend([text("nav.chord.side").to_owned(), text("nav.chord.tap").to_owned()]);
+            gestures.push((names, action));
+        }
     }
     gestures.extend(NavButton::ALL.into_iter().chain(NavButton::mapped_numbered(s)).filter_map(|button| {
         let choice = chosen(button)?;
@@ -221,9 +238,6 @@ fn mouse(s: &mut NavigationSettings, host: &mut impl PrefsHost, ui: &mut Ui, t: 
                 });
             });
         });
-        let touch =
-            crate::checkbox(ui, text("nav.touchscreen.label"), &mut s.touchscreen_navigation).backing_on_hover_text(text("nav.touchscreen.help"));
-        registry::publish_target("prefs:touchscreen_navigation", touch.rect);
         if s.nav == "maya" {
             let axis = crate::checkbox(ui, text("nav.zoom_drag_horizontal.label"), &mut s.maya_horizontal_zoom)
                 .backing_on_hover_text(text("nav.maya_horizontal_zoom.help"));
@@ -275,8 +289,14 @@ fn mouse(s: &mut NavigationSettings, host: &mut impl PrefsHost, ui: &mut Ui, t: 
             Some(text("nav.mark_orbit_point.help")),
             Some("prefs:mark_orbit_point"),
         );
-        crate::checkbox(ui, text("Radial context menu"), &mut s.radial_context_menu).backing_on_hover_text(text("prefs.navigation.radial_help"));
-        crate::checkbox(ui, text("prefs.quick_menu_after_selection"), &mut s.quick_menu_after_selection);
+        radial_menu(s, host, ui);
+        check(
+            ui,
+            text("prefs.quick_menu_after_selection"),
+            &mut s.quick_menu_after_selection,
+            Some(text("prefs.quick_menu_after_selection_tip")),
+            None,
+        );
         let label = text("prefs.middle_double_click");
         let width = crate::ContentWidth::label(ui, label);
         crate::settings_form(ui, width, |ui| {
@@ -302,7 +322,29 @@ fn mouse(s: &mut NavigationSettings, host: &mut impl PrefsHost, ui: &mut Ui, t: 
     });
 }
 
-fn orbit(s: &mut NavigationSettings, ui: &mut Ui, t: &Tokens) {
+/// The radial context menu's switch and, where the host has an editor for its tools, Customize.
+fn radial_menu(s: &mut NavigationSettings, host: &mut impl PrefsHost, ui: &mut Ui) {
+    let (label, help) = (tr_label("Radial context menu"), text("prefs.navigation.radial_help"));
+    if !host.has_radial_menu_editor() {
+        crate::checkbox(ui, &label, &mut s.radial_context_menu).backing_on_hover_text(help);
+        return;
+    }
+    let customize = text("radial.customize");
+    if settings_search::visible(ui, &[&label, customize]) {
+        settings_search::push_passthrough(ui);
+        ui.horizontal_wrapped(|ui| {
+            crate::checkbox(ui, &label, &mut s.radial_context_menu).backing_on_hover_text(help);
+            let button = crate::button(ui, customize, crate::Button::Normal);
+            registry::publish_target("prefs:radial_customize", button.rect);
+            if button.clicked() {
+                host.open_radial_menu_editor();
+            }
+        });
+        settings_search::pop_passthrough(ui);
+    }
+}
+
+fn orbit(s: &mut NavigationSettings, host: &mut impl PrefsHost, ui: &mut Ui, t: &Tokens) {
     crate::settings_section(ui, "orbit_pivot", text("ui.orbit_around"), |ui| {
         let options = [
             crate::PictureChoice { key: "Origin", label: text("ui.origin"), figure: crate::paint_orbit_origin },
@@ -334,6 +376,22 @@ fn orbit(s: &mut NavigationSettings, ui: &mut Ui, t: &Tokens) {
                 registry::publish_target(&format!("prefs:option:{}", option.label), rect);
             }
         }
+        check(
+            ui,
+            text("nav.orbit_around_selection.label"),
+            &mut s.orbit_around_selection,
+            Some(text("nav.orbit_around_selection.help")),
+            Some("prefs:orbit_around_selection"),
+        );
+        ui.add_enabled_ui(s.orbit_around_selection, |ui| {
+            check(
+                ui,
+                text("nav.orbit_keep_selection_centre.label"),
+                &mut s.orbit_keep_selection_centre,
+                Some(text("nav.orbit_keep_selection_centre.help")),
+                Some("prefs:orbit_keep_selection_centre"),
+            );
+        });
     });
     crate::settings_section(ui, "orbit_style", text("prefs.navigation.orbit_style"), |ui| {
         let label = text("ui.orbit");
@@ -365,6 +423,19 @@ fn orbit(s: &mut NavigationSettings, ui: &mut Ui, t: &Tokens) {
                 }
             });
         });
+        check(ui, text("nav.arcball_orbit.label"), &mut s.arcball_orbit, Some(text("nav.arcball_orbit.help")), Some("prefs:arcball_orbit"));
+        ui.add_enabled_ui(s.arcball_orbit, |ui| {
+            crate::row(ui, text("ui.arcball_sensitivity"), |ui| {
+                let response = crate::slider(
+                    ui,
+                    &mut s.arcball_sensitivity,
+                    ARCBALL_SENSITIVITY,
+                    crate::Slider { step: Some(0.05), format: |v| format!("{v:.2}×"), ..Default::default() },
+                );
+                registry::publish_rect("prefs:arcball_sensitivity", response.rect);
+                response
+            });
+        });
         ui.add_enabled_ui(s.free_orbit, |ui| {
             check(
                 ui,
@@ -376,6 +447,7 @@ fn orbit(s: &mut NavigationSettings, ui: &mut Ui, t: &Tokens) {
         });
         key_row(s, ui, t, KeyRow::FreeOrbit);
         key_row(s, ui, t, KeyRow::Roll);
+        host.orbit_key_rows(ui);
     });
 }
 
@@ -445,22 +517,30 @@ fn wheel(s: &mut NavigationSettings, host: &mut impl PrefsHost, ui: &mut Ui, t: 
             ui.spacing_mut().item_spacing.x = gap;
             ui.allocate_ui_with_layout(egui::vec2(left, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                 check(ui, &tr_label("Zoom to the cursor"), &mut s.zoom_to_cursor, Some(&tr_label(ZOOM_TO_CURSOR_HELP)), None);
-                check(ui, &tr_label("Reverse zoom direction"), &mut s.zoom_reverse, None, None);
+                check(ui, &tr_label("Reverse zoom direction"), &mut s.zoom_reverse, Some(text("ui.reverse_zoom_direction_tip")), None);
                 check(ui, &tr_label("ui.reverse_horizontal_pan_direction"), &mut s.pan_reverse_x, Some(&tr_label(PAN_X_HELP)), None);
                 check(ui, &tr_label("ui.reverse_vertical_pan_direction"), &mut s.pan_reverse_y, Some(&tr_label(PAN_Y_HELP)), None);
             });
             ui.allocate_ui_with_layout(egui::vec2(right, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                 check(ui, &tr_label("Smooth wheel zoom"), &mut s.smooth_wheel_zoom, Some(&tr_label(SMOOTH_HELP)), None);
-                let touchpad = s.nav == TOUCHPAD_NAV;
-                ui.add_enabled_ui(!touchpad, |ui| {
-                    let response = crate::checkbox(ui, text("ui.two_finger_scroll_pans"), &mut s.trackpad_pan);
-                    let response = if touchpad {
-                        response.backing_on_disabled_hover_text(text("nav.touchpad.scroll"))
-                    } else {
-                        response.backing_on_hover_text(text("ui.trackpad_pan_tip"))
+                // Two mappings use two fingers for zoom, whatever the saved choice for the others.
+                let zooms = match s.nav.as_str() {
+                    TOUCHPAD_NAV => Some("nav.touchpad.scroll"),
+                    FREECAD_GESTURE_NAV => Some("nav.freecad_gesture.scroll"),
+                    _ => None,
+                };
+                let mut pans = zooms.is_none() && s.trackpad_pan;
+                ui.add_enabled_ui(zooms.is_none(), |ui| {
+                    let response = crate::checkbox(ui, text("ui.two_finger_scroll_pans"), &mut pans);
+                    let response = match zooms {
+                        Some(why) => response.backing_on_disabled_hover_text(text(why)),
+                        None => response.backing_on_hover_text(text("ui.trackpad_pan_tip")),
                     };
                     registry::publish_target("prefs:trackpad_pan", response.rect);
                 });
+                if zooms.is_none() {
+                    s.trackpad_pan = pans;
+                }
                 check(ui, &tr_label("ui.reverse_trackpad_orbit_direction"), &mut s.orbit_reverse, Some(&tr_label(ORBIT_HELP)), None);
                 if host.platform_delivers(PlatformOption::TrackpadTwist) {
                     check(
@@ -625,7 +705,7 @@ fn view(s: &mut NavigationSettings, host: &mut impl PrefsHost, ui: &mut Ui, t: &
         let (label, note) = (text("prefs.invert_curved_roll_arrows").to_owned(), text("prefs.invert_curved_roll_arrows_note").to_owned());
         let response = crate::checkbox(ui, &label, &mut s.invert_curved_roll_arrows).backing_on_hover_text(note);
         registry::publish_target("prefs:invert_curved_roll_arrows", response.rect);
-        crate::checkbox(ui, text("prefs.browser_arrow_keys"), &mut s.browser_arrow_keys);
+        check(ui, text("prefs.browser_arrow_keys"), &mut s.browser_arrow_keys, Some(text("prefs.browser_arrow_keys_tip")), None);
     });
 }
 

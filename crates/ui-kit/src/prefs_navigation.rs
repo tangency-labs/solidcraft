@@ -10,11 +10,14 @@ use std::ops::RangeInclusive;
 pub const MOUSE_MODE: &str = "solidworks";
 pub const OPENSCAD_NAV: &str = "openscad";
 pub const TOUCHPAD_NAV: &str = "touchpad";
+pub const FREECAD_GESTURE_NAV: &str = "freecad-gesture";
 
 /// The wheel's zoom speed, the animation speed and the home view's size, as the page accepts them.
 pub const WHEEL_ZOOM_SPEED: RangeInclusive<f32> = 0.25..=4.0;
 pub const LOOK_AT_SPEED: RangeInclusive<f32> = 0.25..=4.0;
 pub const HOME_FIT_SIZE: RangeInclusive<f32> = 0.1..=1.0;
+/// Rounded Arcball's angle multiplier, as the page accepts it.
+pub const ARCBALL_SENSITIVITY: RangeInclusive<f32> = 0.25..=4.0;
 
 /// What the view's camera does with a drag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,6 +183,7 @@ impl NavKeys {
     const CTRL: NavKeys = NavKeys { shift: false, ctrl: true, alt: false };
     const ALT: NavKeys = NavKeys { shift: false, ctrl: false, alt: true };
     const SHIFT_ALT: NavKeys = NavKeys { shift: true, ctrl: false, alt: true };
+    const SHIFT_CTRL: NavKeys = NavKeys { shift: true, ctrl: true, alt: false };
 
     /// All of these keys are held (Ctrl is Cmd on macOS).
     pub fn held(self, m: Modifiers) -> bool {
@@ -218,6 +222,13 @@ pub struct NavPreset {
     /// While the middle button drags, holding one of these buttons too does its mode instead (NX:
     /// middle + right pans, middle + left zooms, #22063). Empty: a second button changes nothing.
     pub chords: &'static [(NavButton, NavMode)],
+    /// A chord's second button let go while the middle button stays down switches the rest of
+    /// that middle drag to this mode, until the second button is pressed again (CATIA: zoom,
+    /// #14589). `None`: letting go goes back to the middle drag's own mode.
+    pub chord_release: Option<NavMode>,
+    /// A middle click (no drag) brings the point under the pointer to the middle of the view,
+    /// which the next orbit then turns about (CATIA and FreeCAD Gesture).
+    pub middle_click_centres: bool,
 }
 
 impl NavPreset {
@@ -235,13 +246,20 @@ pub const NAV_PRESETS: &[NavPreset] = &[
     NavPreset {
         id: "fusion",
         label_id: "nav.preset.fusion",
-        help: "Middle drag pans, Shift+middle orbits, right drag orbits",
+        help: "Middle drag pans, Shift+middle orbits, Ctrl+Shift+middle zooms, right drag orbits",
         reverse_zoom: false,
         reverse_drag_zoom: false,
         middle_double_click: None,
         right_drag_orbits: None,
-        bindings: &[bind(Middle, NavKeys::SHIFT, Orbit), bind(Middle, NavKeys::NONE, Pan), bind(Right, NavKeys::NONE, Orbit)],
+        bindings: &[
+            bind(Middle, NavKeys::SHIFT_CTRL, Zoom),
+            bind(Middle, NavKeys::SHIFT, Orbit),
+            bind(Middle, NavKeys::NONE, Pan),
+            bind(Right, NavKeys::NONE, Orbit),
+        ],
         chords: &[],
+        chord_release: None,
+        middle_click_centres: false,
     },
     // Public navigation documentation; no product code or assets are used.
     // https://cad.onshape.com/help/Content/View/view_navigation_and_the_view_cube.htm
@@ -256,6 +274,8 @@ pub const NAV_PRESETS: &[NavPreset] = &[
         right_drag_orbits: Some(true),
         bindings: &[bind(Right, NavKeys::CTRL, Pan), bind(Right, NavKeys::NONE, Orbit), bind(Middle, NavKeys::NONE, Pan)],
         chords: &[],
+        chord_release: None,
+        middle_click_centres: false,
     },
     NavPreset {
         id: "solidworks",
@@ -273,6 +293,8 @@ pub const NAV_PRESETS: &[NavPreset] = &[
             bind(Right, NavKeys::NONE, Orbit),
         ],
         chords: &[],
+        chord_release: None,
+        middle_click_centres: false,
     },
     // Public Creo Parametric dynamic-viewing bindings; no product code or assets are used.
     // https://support.ptc.com/help/creo/creo_pma/r12/usascii/fundamentals/fundamentals/About_Dynamic_Viewing.html
@@ -286,6 +308,28 @@ pub const NAV_PRESETS: &[NavPreset] = &[
         right_drag_orbits: None,
         bindings: &[bind(Middle, NavKeys::CTRL, Zoom), bind(Middle, NavKeys::SHIFT, Pan), bind(Middle, NavKeys::NONE, Orbit)],
         chords: &[],
+        chord_release: None,
+        middle_click_centres: false,
+    },
+    // CATIA V5's mouse (#14589): the middle button alone pans; holding left or right too turns the
+    // view (the chords); letting that button go with the middle one still down zooms for the rest
+    // of the drag (`chord_release`). A middle click centres the view on the point under the
+    // pointer. From public descriptions of CATIA-compatible navigation; no product code or
+    // assets are used.
+    // https://support.ptc.com/help/wnc/r12.1.0.0/en/Windchill_Help_Center/common_thingview/Mouse_Navigation_Modes_CATIA.html
+    NavPreset {
+        id: "catia",
+        label_id: "nav.preset.catia",
+        help: "Middle drag pans; hold middle and hold left or right to orbit; press and release that side button with middle still held to zoom; Shift+middle orbits and Ctrl+middle zooms; middle double-click fits, a middle click centers the view",
+        reverse_zoom: false,
+        // CATIA zooms in by pushing the pointer away, which is the drag up this build already does.
+        reverse_drag_zoom: false,
+        middle_double_click: Some("fit"),
+        right_drag_orbits: None,
+        bindings: &[bind(Middle, NavKeys::SHIFT, Orbit), bind(Middle, NavKeys::CTRL, Zoom), bind(Middle, NavKeys::NONE, Pan)],
+        chords: &[(Left, Orbit), (Right, Orbit)],
+        chord_release: Some(Zoom),
+        middle_click_centres: true,
     },
     NavPreset {
         id: "nx",
@@ -299,6 +343,8 @@ pub const NAV_PRESETS: &[NavPreset] = &[
         right_drag_orbits: Some(false),
         bindings: &[bind(Middle, NavKeys::SHIFT, Pan), bind(Middle, NavKeys::CTRL, Zoom), bind(Middle, NavKeys::NONE, Orbit)],
         chords: &[(Right, Pan), (Left, Zoom)],
+        chord_release: None,
+        middle_click_centres: false,
     },
     NavPreset {
         id: "inventor",
@@ -315,6 +361,8 @@ pub const NAV_PRESETS: &[NavPreset] = &[
             bind(Right, NavKeys::NONE, Orbit),
         ],
         chords: &[],
+        chord_release: None,
+        middle_click_centres: false,
     },
     NavPreset {
         id: "alias",
@@ -333,6 +381,8 @@ pub const NAV_PRESETS: &[NavPreset] = &[
             bind(Right, NavKeys::NONE, Orbit),
         ],
         chords: &[],
+        chord_release: None,
+        middle_click_centres: false,
     },
     NavPreset {
         id: "maya",
@@ -349,6 +399,8 @@ pub const NAV_PRESETS: &[NavPreset] = &[
             bind(Middle, NavKeys::NONE, Pan),
         ],
         chords: &[],
+        chord_release: None,
+        middle_click_centres: false,
     },
     NavPreset {
         id: "blender",
@@ -360,6 +412,8 @@ pub const NAV_PRESETS: &[NavPreset] = &[
         right_drag_orbits: None,
         bindings: &[bind(Middle, NavKeys::SHIFT, Pan), bind(Middle, NavKeys::CTRL, Zoom), bind(Middle, NavKeys::NONE, Orbit)],
         chords: &[],
+        chord_release: None,
+        middle_click_centres: false,
     },
     NavPreset {
         id: "tinkercad",
@@ -371,6 +425,8 @@ pub const NAV_PRESETS: &[NavPreset] = &[
         right_drag_orbits: None,
         bindings: &[bind(Right, NavKeys::SHIFT, Pan), bind(Right, NavKeys::NONE, Orbit), bind(Middle, NavKeys::NONE, Pan)],
         chords: &[],
+        chord_release: None,
+        middle_click_centres: false,
     },
     NavPreset {
         id: OPENSCAD_NAV,
@@ -388,6 +444,41 @@ pub const NAV_PRESETS: &[NavPreset] = &[
             bind(Middle, NavKeys::NONE, Pan),
         ],
         chords: &[],
+        chord_release: None,
+        middle_click_centres: false,
+    },
+    // FreeCAD's default CAD navigation scheme: middle drags pan, and with the middle held the
+    // left or right button orbits (the wiki's two rotate methods); the right button alone stays
+    // for the context menu. https://wiki.freecad.org/Mouse_navigation
+    NavPreset {
+        id: "freecad",
+        label_id: "nav.preset.freecad",
+        help: "Middle drag pans, middle + left or middle + right drag orbits; right drag leaves the camera",
+        reverse_zoom: false,
+        reverse_drag_zoom: false,
+        middle_double_click: None,
+        right_drag_orbits: Some(false),
+        bindings: &[bind(Middle, NavKeys::NONE, Pan)],
+        chords: &[(Left, Orbit), (Right, Orbit)],
+        chord_release: None,
+        middle_click_centres: false,
+    },
+    // FreeCAD's public Gesture navigation guide describes left drag to rotate, right drag to
+    // pan, wheel zoom and a middle click to choose the rotation centre. In an edit mode, Alt
+    // takes the left drag for rotation. No FreeCAD code or assets are used.
+    // https://github.com/FreeCAD/FreeCAD-documentation/blob/main/wiki/Mouse_navigation.md
+    NavPreset {
+        id: FREECAD_GESTURE_NAV,
+        label_id: "nav.preset.freecad_gesture",
+        help: "Left drag orbits, right drag pans, left+right sideways drag tilts, wheel or two-finger scroll zooms; in a sketch hold Alt and left drag to orbit; middle click sets the rotation center",
+        reverse_zoom: false,
+        reverse_drag_zoom: false,
+        middle_double_click: None,
+        right_drag_orbits: None,
+        bindings: &[bind(Left, NavKeys::ALT, Orbit), bind(Left, NavKeys::NONE, Orbit), bind(Right, NavKeys::NONE, Pan)],
+        chords: &[],
+        chord_release: None,
+        middle_click_centres: true,
     },
     NavPreset {
         id: "hfss",
@@ -401,6 +492,8 @@ pub const NAV_PRESETS: &[NavPreset] = &[
         // also take a Ctrl+click on geometry, which adds to the selection.
         bindings: &[bind(Left, NavKeys::SHIFT_ALT, Zoom), bind(Left, NavKeys::ALT, Pan)],
         chords: &[],
+        chord_release: None,
+        middle_click_centres: false,
     },
     NavPreset {
         id: TOUCHPAD_NAV,
@@ -412,6 +505,8 @@ pub const NAV_PRESETS: &[NavPreset] = &[
         right_drag_orbits: None,
         bindings: &[bind(Middle, NavKeys::NONE, Pan), bind(Right, NavKeys::NONE, Orbit)],
         chords: &[],
+        chord_release: None,
+        middle_click_centres: false,
     },
 ];
 
@@ -434,7 +529,9 @@ impl NavPreset {
 
     pub fn translated_help(&self) -> &str {
         match self.id {
+            "catia" => solidcraft_ui_text::tr_by_id("nav.catia.help"),
             "creo" => solidcraft_ui_text::tr_by_id("nav.creo.help"),
+            FREECAD_GESTURE_NAV => solidcraft_ui_text::tr_by_id("nav.freecad-gesture.help"),
             "right-drag-orbit" => solidcraft_ui_text::tr_by_id("nav.right-drag-orbit.help"),
             _ => solidcraft_ui_text::tr_label(self.help),
         }
@@ -618,7 +715,8 @@ impl FreeOrbitKey {
 pub const FIELDS: &[&str] = &[
     "nav",
     "nav_button_map",
-    "touchscreen_navigation",
+    "arcball_orbit",
+    "arcball_sensitivity",
     "free_orbit",
     "free_orbit_key",
     "roll_key",
@@ -640,6 +738,8 @@ pub const FIELDS: &[&str] = &[
     "maya_horizontal_zoom",
     "prefer_option_drag_rotation",
     "orbit_around",
+    "orbit_around_selection",
+    "orbit_keep_selection_centre",
     "orbit_cursor",
     "browser_arrow_keys",
     "zoom_to_cursor",
@@ -676,8 +776,11 @@ pub struct NavigationSettings {
     /// after any keys (`shift+`, `ctrl+`, `alt+`). A button that is absent follows the mouse
     /// mapping. Empty by default.
     pub nav_button_map: BTreeMap<String, String>,
-    /// Touchscreen drags orbit/pan; off preserves the mouse mapping's selection behaviour.
-    pub touchscreen_navigation: bool,
+    /// FreeCAD-style Rounded Arcball orbit: the sphere rolls when the pointer moves near a screen
+    /// corner. Independent of the Turntable/Free choice and of the orbit keys.
+    pub arcball_orbit: bool,
+    /// Angle multiplier for Rounded Arcball, matching FreeCAD's default sensitivity of 2.
+    pub arcball_sensitivity: f32,
     /// Opt in to rotation through both poles with roll, without the Shift axis-snap spring.
     pub free_orbit: bool,
     /// A key that, held when a mouse orbit drag starts, makes that drag the other orbit style:
@@ -723,8 +826,17 @@ pub struct NavigationSettings {
     /// Lets an Option/Alt-drag rotate a free component or ink stroke. The mouse binding still
     /// applies when no rotation can start.
     pub prefer_option_drag_rotation: bool,
-    /// What an orbit turns around.
+    /// What an orbit turns around: a drag's, and the 3D mouse's when its Orbit is Classic (the
+    /// 3D mouse's Traced orbit picks the model in the middle of the view instead, #10452).
     pub orbit_around: OrbitAround,
+    /// While something is selected, a mouse orbit, a trackpad twist and the 3D mouse turn about the
+    /// middle of the selection's box instead of the Orbit around point. Off by default: the
+    /// selection does not move the orbit point, as before.
+    pub orbit_around_selection: bool,
+    /// With Orbit around the selection on, clearing the selection keeps the middle of the last
+    /// selection as the orbit point until something else is selected. Off by default: with nothing
+    /// selected the view turns about the Orbit around point.
+    pub orbit_keep_selection_centre: bool,
     /// The cursor preference as releases before the origin option saved it (`true` = the point
     /// under the cursor). The migration folds it into `orbit_around`; this version writes `false`.
     pub orbit_cursor: bool,
@@ -776,7 +888,8 @@ impl Default for NavigationSettings {
         Self {
             nav: "fusion".into(),
             nav_button_map: BTreeMap::new(),
-            touchscreen_navigation: false,
+            arcball_orbit: false,
+            arcball_sensitivity: 2.0,
             free_orbit: false,
             free_orbit_key: "none".into(),
             roll_key: "none".into(),
@@ -798,6 +911,8 @@ impl Default for NavigationSettings {
             maya_horizontal_zoom: true,
             prefer_option_drag_rotation: false,
             orbit_around: OrbitAround::default(),
+            orbit_around_selection: false,
+            orbit_keep_selection_centre: false,
             orbit_cursor: false,
             browser_arrow_keys: true,
             zoom_to_cursor: true,

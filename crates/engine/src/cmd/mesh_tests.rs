@@ -1,8 +1,9 @@
 //! Section Stack: the planes' spacing and the slabs' heights, and the command on mesh bodies
 //! made from kernel solids, measured against values derived by hand.
 
+use cad_geom::det::DetMath;
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_derive::json;
 use solidcraft_doc::{Document, FeatureKind, MeshData};
 use solidcraft_sketch::CurveKind;
@@ -49,6 +50,7 @@ fn mesh_session(solids: &[solidcraft_kernel::Body]) -> Session {
                 triangles: triangles.into(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Imported mesh"),
@@ -247,7 +249,7 @@ fn a_box_mesh_gets_one_rectangle_sketch_on_each_plane() {
     }
     assert!(r["slabs"].as_array().unwrap().is_empty() && r["bodies"].as_array().unwrap().is_empty());
     // One folder holds the stack; the mesh body is as it was.
-    let group = r["group"].as_u64().unwrap();
+    let group = solidcraft_doc::ids::ObjectId::from_json(&r["group"]).unwrap();
     let folder = s.doc.timeline_groups.iter().find(|g| g.id == group).unwrap();
     assert_eq!(folder.features, sketches);
     assert_eq!(folder.name, "Section stack (Mesh)");
@@ -290,7 +292,7 @@ fn a_cylinder_mesh_gets_one_circle_on_each_plane() {
     let sketches = ids(&r["sketches"]);
     assert_eq!(sketches.len(), 4, "{r}");
     // The fitter's tolerance is 0.002 of the mesh's diagonal (14 x 14 x 30 mm box).
-    let tol = (14f64.powi(2) * 2.0 + 30f64.powi(2)).sqrt() * 2e-3;
+    let tol = (14f64.det_powi(2) * 2.0 + 30f64.det_powi(2)).sqrt() * 2e-3;
     for id in sketches {
         let (_, curves, _) = sketch_of(&s, id);
         let radii = circles(&curves);
@@ -316,7 +318,7 @@ fn slabs_of_a_plate_keep_its_hole_open() {
         assert_eq!((lines(&curves), circles(&curves).len()), (4, 1), "{curves:?}");
     }
     assert_eq!(ids(&r["slabs"]).len(), 3, "{r}");
-    let tol = (60f64.powi(2) + 40f64.powi(2) + 36.0).sqrt() * 2e-3;
+    let tol = (60f64.det_powi(2) + 40f64.det_powi(2) + 36.0).sqrt() * 2e-3;
     let height = 4.999;
     let want = (2400.0 - 25.0 * std::f64::consts::PI) * height;
     // A circle within `tol` of radius 5 has an area within 2π·5·tol (and tol²π) of 25π.
@@ -393,7 +395,7 @@ fn the_stack_is_one_undo_step() {
     let timeline = |s: &Session| {
         let features: Vec<(u64, String, String)> =
             s.doc.features.iter().map(|f| (f.id, f.name.clone(), format!("{:?}", std::mem::discriminant(&f.kind)))).collect();
-        let folders: Vec<(u64, Vec<u64>)> = s.doc.timeline_groups.iter().map(|g| (g.id, g.features.clone())).collect();
+        let folders: Vec<(solidcraft_doc::ids::ObjectId, Vec<u64>)> = s.doc.timeline_groups.iter().map(|g| (g.id, g.features.clone())).collect();
         (features, folders)
     };
     let mut s = box_mesh();
@@ -422,7 +424,7 @@ fn bad_calls_are_refused_and_change_nothing() {
         p
     };
     for (p, says) in [
-        (xy(json!({"body": "Solid"})), "select a mesh body"),
+        (xy(json!({"body": "Solid"})), "`Solid` is a solid body, not a mesh body"),
         (xy(json!({"body": "Nope"})), "no body `Nope`"),
         (json!({"plane": "XY", "spacing": 5}), "select a mesh body"),
         (json!({"body": "Mesh", "spacing": 5}), "`plane` is required"),
@@ -686,6 +688,36 @@ fn a_range_outside_the_body_is_refused() {
     assert!(why.contains("0 mm to 30 mm"), "{why}");
     let why = refusal(&mut s, json!({"body": "Mesh", "plane": "XY", "from": 40, "to": 50, "spacing": 5}));
     assert!(why.contains("0 mm to 30 mm"), "{why}");
+}
+
+/// What a refused stack says about lengths is in the design's own unit: the body reaches 25.4 mm along Z, which an inch
+/// design calls 1 in, and a millimetre design still says 25.4 mm.
+#[test]
+fn a_refused_stack_names_its_lengths_in_the_designs_unit() {
+    let reach = |units: &str| {
+        let mut s = mesh_session(&[boxed([0., 0., 0.], [10., 20., 25.4])]);
+        s.doc_mut().units = units.into();
+        s
+    };
+    let outside = json!({"body": "Mesh", "plane": "XY", "from": "40 mm", "to": "50 mm", "spacing": "5 mm"});
+    let many = json!({"body": "Mesh", "plane": "XY", "spacing": "0.1 mm", "max_sections": 10});
+    let mut s = reach("mm");
+    let why = refusal(&mut s, outside.clone());
+    assert!(why.contains("(40 mm to 50 mm)") && why.contains("reaches from 0 mm to 25.4 mm"), "{why}");
+    let why = refusal(&mut s, many.clone());
+    assert!(why.contains("every 0.1 mm are more than") && why.contains("a spacing of at least 2.822 mm fits"), "{why}");
+    let mut s = reach("in");
+    let why = refusal(&mut s, outside);
+    assert!(why.contains("reaches from 0 in to 1 in") && why.contains("(1.57480315 in to 1.96850394 in)") && !why.contains("mm"), "{why}");
+    let why = refusal(&mut s, many);
+    assert!(
+        why.contains("every 0.00393701 in are more than") && why.contains("a spacing of at least 0.11110236 in fits") && !why.contains("mm"),
+        "{why}"
+    );
+    let mut thin = mesh_session(&[boxed([0., 0., 0.], [10., 20., 0.0015])]);
+    thin.doc_mut().units = "in".into();
+    let why = refusal(&mut thin, json!({"body": "Mesh", "plane": "XY", "spacing": "1 mm"}));
+    assert!(why.contains("only 0.00005906 in thick") && !why.contains("mm"), "{why}");
 }
 
 /// A thin last slab runs on through the end plane only where the mesh goes on there. Two boxes
