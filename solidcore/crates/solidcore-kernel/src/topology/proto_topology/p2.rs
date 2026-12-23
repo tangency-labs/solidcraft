@@ -4931,6 +4931,8 @@ mod tests {
         edge_verts: Vec<(usize, usize, usize)>,
         /// optional real B-rep entity map for `topology_entity`
         brep_edge: Option<(Brep, crate::topology::EdgeId)>,
+        /// the B-rep each face handle names the face of its own index in, when set
+        brep_faces: Option<Brep>,
     }
 
     impl ClassGeometry<H> for Geo {
@@ -4962,6 +4964,9 @@ mod tests {
                 self.brep_edge
                     .as_ref()
                     .map(|(b, e)| (b, EntityRef::Edge(*e)))
+            } else if object.1 == ClassObjectKind::Face {
+                let face = crate::topology::FaceId::from_index(u32::try_from(object.0).ok()?);
+                self.brep_faces.as_ref().map(|b| (b, EntityRef::Face(face)))
             } else {
                 None
             }
@@ -8364,5 +8369,52 @@ mod tests {
         .unwrap();
         assert_eq!(m.vertex_def(d1).unwrap().position(), d1_before);
         assert!((m.vertex_def(d2).unwrap().position().x - 0.0152).abs() < 1e-12);
+    }
+
+    /// solidcraft#35333: a proto vertex and a proto edge made with their definitions before the
+    /// first split of a face, and listed after it, are looked at by the face's next split.
+    #[test]
+    fn definitions_listed_after_the_first_split_are_looked_at() {
+        let k = Kernel::default();
+        let geo = Geo {
+            curves: vec![line([0.0, 0.0, 0.0], [1.0, 0.0, 0.0])],
+            brep_faces: Some(Brep::new()),
+            ..Geo::default()
+        };
+        let domain = |low: f64, high: f64| {
+            Extent2d::from_points(Point2::new(low, low), Point2::new(high, high))
+        };
+        let (old, off, over) = (domain(-10.0, 10.0), domain(5.0, 6.0), domain(-1.0, 1.0));
+        let mut m = manager();
+        let pv = m
+            .new_proto_vertex_with_pcs(&k, &geo, &face_pc(F0), &face_pc(F1), Point3::ZERO, 1e-5)
+            .unwrap();
+        let ivl = Extent1d::from_min_max(0.0, 1.0);
+        let pe = m.new_proto_edge(&k, None, None, ivl).unwrap();
+        let ed = m
+            .insert_edge_definition(EdgeDefinition::new(
+                Some(H(0, ClassObjectKind::Curve)),
+                ivl,
+                F0,
+                F1,
+                1e-5,
+                None,
+                None,
+                Some(pe),
+            ))
+            .unwrap();
+        m.proto_edge_mut(pe)
+            .unwrap()
+            .edge_definitions_mut()
+            .push(ed);
+        let vds = m.proto_vertex(pv).unwrap().vertex_definitions().to_vec();
+        assert_eq!(vds.len(), 1);
+
+        let first = m.definitions_a_split_can_move(&k, &geo, 1, F0, &old, &off);
+        assert_eq!(first.unwrap(), (vec![], vec![]));
+        m.add_proto_vertex(pv);
+        m.add_proto_edge(pe);
+        let next = m.definitions_a_split_can_move(&k, &geo, 1, F0, &old, &over);
+        assert_eq!(next.unwrap(), (vds, vec![ed]));
     }
 }

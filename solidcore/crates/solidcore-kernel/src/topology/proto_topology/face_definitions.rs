@@ -13,7 +13,8 @@
 //!
 //! A UV point here only says which definitions to leave out, so it must never be out of
 //! date. A definition changes only through [`ProtoTopologyManager::vertex_def_mut`] and
-//! [`ProtoTopologyManager::edge_def_mut`], which note it; a noted definition is located again
+//! [`ProtoTopologyManager::edge_def_mut`], which note it, and listing a proto vertex or edge
+//! made before notes the definitions it holds; a noted definition is located again
 //! before the next split asks. An older entry it leaves behind can only make a split look at
 //! it once more. A definition that cannot be located is given to every split of its face.
 use std::collections::{BTreeMap, BTreeSet};

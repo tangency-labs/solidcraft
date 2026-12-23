@@ -3307,11 +3307,21 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// Lists `pv` (`AddProtoVertex`).
     pub fn add_proto_vertex(&mut self, pv: ProtoVertexId) {
         self.pvs.push(pv);
+        // (its definitions are now ones a face split can move, `face_definitions`)
+        let made = self.proto_vertex(pv).map(|v| v.vertex_defs.clone());
+        for vd in made.unwrap_or_default() {
+            self.face_definitions.note(Definition::Vertex(vd));
+        }
     }
 
     /// Lists `pe` (`AddProtoEdge`).
     pub fn add_proto_edge(&mut self, pe: ProtoEdgeId) {
         self.pes.push(pe);
+        // (as in `add_proto_vertex`)
+        let made = self.proto_edge(pe).map(|e| e.edge_defs.clone());
+        for ed in made.unwrap_or_default() {
+            self.face_definitions.note(Definition::Edge(ed));
+        }
     }
 
     /// Lists `pf` (`AddProtoFace`).
