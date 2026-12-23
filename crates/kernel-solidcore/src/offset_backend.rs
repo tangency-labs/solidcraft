@@ -322,7 +322,7 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     // with that drawing (#36869); the refusal shown is the first.
     let attempt = |t: f64| {
         let stands = |(done, _): &(Result<_>, _)| done.as_ref().err().is_none_or(crate::smlib_boolean::stopped);
-        let (done, failure) = solidcore_ops::session::settling_contacts(|| once(t), stands);
+        let (done, failure) = solidcore_ops::session::settling_node_ends(|| once(t), stands);
         if failure.is_some() {
             *seen.borrow_mut() = failure;
         }

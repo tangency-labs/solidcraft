@@ -48,7 +48,9 @@ use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcore::blend::fillet_section::definition::StationMemo;
-use solidcore::kernel::{CancelToken, ContactReadings, Kernel, KernelOptions, UpstreamFixes};
+use solidcore::kernel::{
+    CancelToken, ContactReadings, Kernel, KernelOptions, NodeEnds, UpstreamFixes,
+};
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
 use solidcore::topology::BrepEdit;
@@ -239,17 +241,42 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
 /// ([`solidcore::kernel::ContactReading`], tangency-labs/solidcraft#36480). Near the tolerance
 /// the two cannot always be told apart, so where the first answer does not stand (`stands`) and
 /// some contact was in doubt, the operation runs again with every such contact read the other
-/// way. The same holds for a curve's end drawn at a point where two surfaces touch
-/// ([`solidcore::kernel::NodeEnds`], tangency-labs/solidcraft#36869). The first answer that stands is returned, and the first of all where none does, with
+/// way. The first answer that stands is returned, and the first of all where none does, with
 /// its failure's words and code for [`take_failure_detail`] and [`take_failure_code`].
 ///
 /// `stands` is asked of an answer only where a contact was in doubt. It is to be `true` for
 /// stopped work, which is then passed on and not tried again.
-pub fn settling_contacts<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+pub fn settling_contacts<T>(attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    settling(attempt, stands, |readings| {
+        readings.others().map(ContactReadings::by).collect()
+    })
+}
+
+/// Runs `attempt`, and once more where its answer does not stand (`stands`) and an intersection
+/// drew the end of a curve straight at a point where two surfaces touch, though that turned it
+/// away from the curve it runs on into there: then with such ends as traced
+/// ([`solidcore::kernel::NodeEnds`], tangency-labs/solidcraft#36869). Which answer is returned,
+/// and what `stands` is to be, are as for [`settling_contacts`].
+pub fn settling_node_ends<T>(attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    settling(attempt, stands, |readings| {
+        let turned = readings.turned_a_pair();
+        turned
+            .then(|| ContactReadings::drawing(NodeEnds::Paired))
+            .into_iter()
+            .collect()
+    })
+}
+
+/// [`settling_contacts`], trying the readings `others` gives for those of the first attempt.
+fn settling<T>(
+    mut attempt: impl FnMut() -> T,
+    stands: impl Fn(&T) -> bool,
+    others: impl Fn(&ContactReadings) -> Vec<ContactReadings>,
+) -> T {
     let readings = ContactReadings::default();
     let first = reading_contacts(readings.clone(), &mut attempt);
-    let mut others = readings.retries().peekable();
-    if others.peek().is_none() || stands(&first) {
+    let others = others(&readings);
+    if others.is_empty() || stands(&first) {
         return first;
     }
     let (words, code) = (take_failure_detail(), take_failure_code());

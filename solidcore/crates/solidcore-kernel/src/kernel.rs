@@ -163,8 +163,8 @@ pub enum NodeEnds {
 
 /// The [`ContactReading`] and [`NodeEnds`] an operation's intersections use, and what was in
 /// doubt: which readings [`ContactReading::Measured`] gave, and whether [`NodeEnds::Straight`]
-/// drew an end that [`NodeEnds::Paired`] leaves as traced. A clone notes into the same record, so what an
-/// operation's worker threads read is known to the caller that made it.
+/// drew an end that [`NodeEnds::Paired`] leaves as traced. A clone notes into the same record, so
+/// what an operation's worker threads read is known to the caller that made it.
 #[derive(Clone, Debug, Default)]
 pub struct ContactReadings {
     reading: ContactReading,
@@ -235,13 +235,11 @@ impl ContactReadings {
         .map(|(_, other)| other)
     }
 
-    /// The readings an operation that failed with these may succeed with: [`Self::others`], and
-    /// the other [`NodeEnds`] where they draw an end otherwise.
-    pub fn retries(&self) -> impl Iterator<Item = Self> {
-        let turned = self.given.load(Ordering::Relaxed) & Self::PAIR_TURNED != 0;
-        self.others()
-            .map(Self::by)
-            .chain(turned.then(|| Self::drawing(NodeEnds::Paired)))
+    /// Whether an end was drawn straight that [`NodeEnds::Paired`] leaves as traced, so an
+    /// operation that failed with these may succeed with that drawing.
+    #[must_use]
+    pub fn turned_a_pair(&self) -> bool {
+        self.given.load(Ordering::Relaxed) & Self::PAIR_TURNED != 0
     }
 }
 
