@@ -37596,3 +37596,87 @@ fn a_concave_round_ending_on_curved_barrel_rims_builds_past_its_edge_span() {
         );
     }
 }
+
+/// tangency-labs/solidcraft#38100: a round of a B-spline radius law on the straight edge at the
+/// foot of a slot boss, blended alone. The slot's end arcs carry the edge on smoothly. They were
+/// taken for curved rims that the round ends on. The law, run on past the edge's ends, grows to
+/// a radius of 513 there, so the trace ran far past the ends and the round was refused.
+///
+/// Every section square to the edge is a fillet of the law's radius there, so the boss gains
+/// about (1 - pi / 4) ∫ r² over the 36 long edge. A ball of changing radius touches the walls a
+/// little off its own section, by an amount of the order of r'²: the gain is held to within 5 %.
+#[test]
+fn a_law_round_on_a_slot_boss_s_straight_foot_edge_builds() {
+    use solidcore_ops::affine::translation;
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let part = || {
+        // the slot 36 long between its arcs' centres, radius 10, 12 high on the plate
+        let slot = swept(
+            &[
+                segment((22.0, 15.0), (58.0, 15.0)),
+                arc_deg((58.0, 25.0), 10.0, -90.0, 90.0),
+                segment((58.0, 35.0), (22.0, 35.0)),
+                arc_deg((22.0, 25.0), 10.0, 90.0, 270.0),
+            ],
+            12.0,
+        );
+        let up = translation([0.0, 0.0, 10.0]).unwrap();
+        slot.transform(&up).unwrap();
+        let plate = make_box([0.0; 3], [80.0, 50.0, 10.0]).unwrap();
+        boolean(plate, slot, BooleanOp::Union).unwrap().unwrap()
+    };
+    let third = 1.0 / 3.0;
+    // (the edge's y, the law's degree, its knots, its radii)
+    for (y, degree, knots, radii) in [
+        (
+            15.0,
+            3,
+            [0.0, 0.0, 0.0, 0.0, third, 2.0 * third, 1.0, 1.0, 1.0, 1.0].as_slice(),
+            [0.478, 0.512, 0.91, 1.88, 0.963, 1.087].as_slice(),
+        ),
+        (
+            35.0,
+            2,
+            [0.0, 0.0, 0.0, third, 2.0 * third, 1.0, 1.0, 1.0].as_slice(),
+            [1.897, 2.312, 0.674, 0.955, 3.918].as_slice(),
+        ),
+    ] {
+        let body = part();
+        let before = volume(&body);
+        let e = edge_at(&body, [40.0, y, 10.0]);
+        fillet_variable_from(&body, e, [22.0, y, 10.0], degree, knots, radii)
+            .unwrap_or_else(|e| panic!("degree {degree}: {e:?}"));
+        assert!(
+            body.check(CheckLevel::All).unwrap().is_valid(),
+            "degree {degree}"
+        );
+        // the law by de Boor's recurrence, at the middles of 3000 equal steps
+        let law = |t: f64| {
+            let span = (degree..radii.len())
+                .rev()
+                .find(|&i| knots[i] <= t)
+                .unwrap();
+            let mut d = radii[span - degree..=span].to_vec();
+            for r in 1..=degree {
+                for j in (r..=degree).rev() {
+                    let (lo, hi) = (knots[j + span - degree], knots[j + 1 + span - r]);
+                    let a = (t - lo) / (hi - lo);
+                    d[j] = (1.0 - a) * d[j - 1] + a * d[j];
+                }
+            }
+            d[degree]
+        };
+        let squares: f64 = (0..3000)
+            .map(|i| law((f64::from(i) + 0.5) / 3000.0))
+            .map(|r| r * r)
+            .sum();
+        let want = (1.0 - PI / 4.0) * 36.0 * squares / 3000.0;
+        let gain = volume(&body) - before;
+        assert!(
+            rel(gain, want) < 0.05,
+            "degree {degree}: {gain} against {want}"
+        );
+    }
+}
