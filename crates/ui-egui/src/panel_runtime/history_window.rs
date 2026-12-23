@@ -6,14 +6,14 @@ use solidcraft_theme::Tokens;
 use super::{DesktopNativeAdapter, NativePlacement, NativeResize, native_window_chrome, production};
 use crate::ui_kit::{Container, HostChrome, Surface, panel_host_control};
 
-fn frame_margin(ctx: &egui::Context) -> egui::Vec2 {
-    Container::new(ctx, Surface::Panel).edge_frame(Tokens::get().dialog_body).total_margin().sum()
+fn panel_frame(ctx: &egui::Context) -> egui::Frame {
+    Container::new(ctx, Surface::Panel).edge_frame(Tokens::get().dialog_body)
 }
 
 pub(super) fn constrain(ctx: &egui::Context, min: &mut Size, max: Size) {
     // Keep room for two controls even at the narrowest column width.
     let width = 2.0 * Tokens::get().form_close_size + ctx.global_style().spacing.item_spacing.x;
-    let margin = frame_margin(ctx);
+    let margin = panel_frame(ctx).total_margin().sum();
     min.width = min.width.max(width + margin.x).min(max.width);
     min.height = min.height.max(native_window_chrome(ctx, true) + production::strip_height() + margin.y).min(max.height);
 }
@@ -148,7 +148,7 @@ impl HistoryWindow {
                 self.requested = Some(view);
             }
         }
-        let height = ui.min_rect().height() + ui.spacing().item_spacing.y + frame_margin(ui.ctx()).y;
+        let height = panel_frame(ui.ctx()).outer_rect(ui.min_rect()).height() + ui.spacing().item_spacing.y;
         if !waiting && self.header_height != height {
             self.header_height = height;
             // The parent builds the viewport before this row is measured.
@@ -177,7 +177,8 @@ impl HistoryWindow {
             View::Strip => plan(egui::vec2(width, bounds.0.height)),
             View::Grid => plan(egui::vec2(width, production::tall_standard_height())),
             View::Column => {
-                plan(egui::vec2(3.0 * Tokens::get().form_close_size + 2.0 * ctx.global_style().spacing.item_spacing.x + frame_margin(ctx).x, 440.0))
+                let row = egui::vec2(3.0 * Tokens::get().form_close_size + 2.0 * ctx.global_style().spacing.item_spacing.x, 440.0);
+                plan(row + panel_frame(ctx).total_margin().sum())
             }
             View::List => self.list.take(),
         };
