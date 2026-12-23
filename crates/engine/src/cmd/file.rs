@@ -10320,18 +10320,19 @@ Shape { geometry Box { size 2 2 2 } }",
         let _ = opened.settle_recheck(true);
         assert!(opened.model.results.iter().all(|r| r.error.is_none()), "this build builds it");
 
-        // An edit while it rebuilds: the edited design is rebuilt again, then taken, with the body
-        // that came out differently before the edit kept as saved (only its button switches it).
+        // An edit while it rebuilds: the edited design is rebuilt again, then taken. The edit
+        // changed Block, so it is shown as edited, not replaced by the older saved shape: the box
+        // alone, 10 x 20 x 30.
         let mut edited = windowed();
         edited.execute("doc.open", &json!({"path": path})).unwrap();
         let fillet = edited.doc.features[1].id;
         edited.execute("timeline.suppress", &json!({"feature": fillet, "suppressed": true})).unwrap();
         let said = edited.settle_recheck(true).join(" ");
         assert!(!edited.rechecking());
-        assert!(said.contains("Block Saved Model"), "{said}");
-        assert_eq!(edited.doc.features.len(), 4, "the saved Block is kept over the edit");
+        assert!(said.contains("edited before that was known"), "{said}");
+        assert_eq!(edited.doc.features.len(), 2, "no saved Block over the edit");
         assert!(edited.doc.features[1].suppressed, "the edit stays");
-        assert!((volumes(&edited)[0].1 - volumes(&other)[0].1).abs() < 1e-6, "{:?}", volumes(&edited));
+        assert!((volumes(&edited)[0].1 - 6000.0).abs() < 1e-6, "{:?}", volumes(&edited));
 
         // Rolled back while it rebuilds: rebuilt again as it stands, the marker left where it was put
         // and nothing shown past it. The saved Block is kept there, for when the marker moves on.
@@ -10595,14 +10596,11 @@ Shape { geometry Box { size 2 2 2 } }",
         opened.execute("doc.open", &json!({"path": path})).unwrap();
         assert!(close(&volumes(&opened), &volumes(&other)), "shown as saved");
         opened.execute("timeline.suppress", &json!({"feature": fillet, "suppressed": true})).unwrap();
-        // Edited meanwhile: rebuilt as it is now, with the body that came out differently kept as
-        // saved in a step of its own (an edit never takes a saved body away by itself).
+        // Edited meanwhile: rebuilt as it is now. The edit changed Block, so the older saved
+        // shape does not replace it, and the only undo step is the edit's.
         let _ = opened.settle_recheck(true);
         assert!(!opened.rechecking());
-        assert_eq!(opened.doc.features.len(), 4, "the saved Block is kept over the edit");
-        assert!(close(&volumes(&opened), &volumes(&other)), "{:?}", volumes(&opened));
-        opened.execute("edit.undo", &json!({})).unwrap();
-        assert!(opened.doc.features.len() == 2 && opened.doc.features[1].suppressed, "the rebuilt one, with the edit");
+        assert!(opened.doc.features.len() == 2 && opened.doc.features[1].suppressed, "the edit stays");
         opened.execute("edit.undo", &json!({})).unwrap();
         assert!(!opened.doc.features[1].suppressed);
         assert!(close(&volumes(&opened), &volumes(&s)), "undo evaluates with this build: {:?}", volumes(&opened));
