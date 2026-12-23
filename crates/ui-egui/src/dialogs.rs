@@ -8981,6 +8981,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // Keep the visible Move/Copy settings, but never replay the transform accumulated
         // by switching move types on the next selection (#32956).
         if matches!(d.kind, Kind::Move { .. }) {
+            crate::dialogs_move::coordinates::reset(app, &mut d);
             d.extra.retain(|key, _| matches!(key.as_str(), "object" | "copy" | "capture" | "keep_axes" | "order"));
         }
         // The next section starts square to its plane, turning about the view's centre.

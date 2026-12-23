@@ -12,6 +12,7 @@ const BASIS: &str = "move_basis";
 const SOURCE: &str = "move_source";
 const SELECTION: &str = "move_subject";
 const PICKS: &str = "move_frame_picks";
+const REVISION: &str = "move_model_revision";
 const WAIT: &str = "move_wait_for_frame";
 const DRAG: &str = "move_coordinate_drag";
 const LAST: &str = "move_frame_display";
@@ -39,7 +40,7 @@ fn read(d: &Dialog, key: &str) -> Option<Mat> {
 }
 
 pub(super) fn clear(d: &mut Dialog) {
-    for k in [MODE, PIVOT, HANDLES, BASIS, SOURCE, SELECTION, PICKS, WAIT, DRAG, LAST, DELTA] {
+    for k in [MODE, PIVOT, HANDLES, BASIS, SOURCE, SELECTION, PICKS, WAIT, DRAG, LAST, DELTA, REVISION] {
         d.extra.remove(k);
     }
 }
@@ -48,7 +49,7 @@ fn object_frame(app: &SolveApp, pick: &Sel) -> Option<Mat> {
     let s = &app.session;
     match pick {
         Sel::Occurrence { path } => s.occurrence_placement(path).ok().map(|p| p.world),
-        Sel::Body { name } => s.doc.body_frames(&s.model.state()).into_iter().find(|f| f.0 == *name).map(|f| f.3),
+        Sel::Body { name } => s.placed_document().body_frames(&s.model.state()).into_iter().find(|f| f.0 == *name).map(|f| f.3),
         _ => None,
     }
 }
@@ -66,6 +67,7 @@ fn parent_frame(app: &SolveApp, sel: &Sel) -> Option<Mat> {
 /// A straight edge supplies its tangent even when used at one of its ends.
 pub(super) fn picked_frame(app: &SolveApp, d: &Dialog, pick: &Sel) -> Option<Mat> {
     let s = &app.session;
+    let carried = chain(d).filter(|_| on_moved(&bodies_of(app, d), pick) || items(d, 0).contains(pick));
     let frame = match pick {
         Sel::Occurrence { .. } | Sel::Body { .. } => object_frame(app, pick)?,
         Sel::Plane { name, feature } => {
@@ -83,10 +85,16 @@ pub(super) fn picked_frame(app: &SolveApp, d: &Dialog, pick: &Sel) -> Option<Mat
                 joints::frame_of(circle.center, circle.axis.vec(), Some(Vec3::X))?
             } else {
                 let line = edge.edge_line(*index)?;
+                // from_shown has removed the active move. Undo earlier steps
+                // only for the endpoint comparison against the exact edge.
+                let hit = match carried {
+                    Some(c) => apply_point(&mat_inverse(&c)?, *point),
+                    None => *point,
+                };
                 let near = (line.end - line.start).len() * 0.15;
-                let origin = if (*point - line.start).len() < near {
+                let origin = if (hit - line.start).len() < near {
                     line.start
-                } else if (*point - line.end).len() < near {
+                } else if (hit - line.end).len() < near {
                     line.end
                 } else {
                     line.start.lerp(line.end, 0.5)
@@ -100,9 +108,7 @@ pub(super) fn picked_frame(app: &SolveApp, d: &Dialog, pick: &Sel) -> Option<Mat
         }
         _ => return joints::frame_of(sel_point(app, d, Some(pick))?, Vec3::Z, Some(Vec3::X)),
     };
-    if let Some(c) = chain(d)
-        && (on_moved(&bodies_of(app, d), pick) || items(d, 0).contains(pick))
-    {
+    if let Some(c) = carried {
         return Some(mat_mul(&c, &frame));
     }
     Some(frame)
@@ -151,6 +157,9 @@ fn display(app: &SolveApp, d: &mut Dialog, m: &Mat) {
 /// pivot placement to the rigid displacement of the selection.
 pub(super) fn motion(app: &SolveApp, d: &Dialog) -> Result<Mat, String> {
     let missing = || tr!("move.frame_missing").to_string();
+    if stale(app, d) {
+        return Err(missing());
+    }
     let base = read(d, BASIS).ok_or_else(missing)?;
     let inv = read(d, SOURCE).and_then(|m| mat_inverse(&m)).ok_or_else(missing)?;
     let values = fields(app, d)?;
@@ -174,10 +183,7 @@ pub(super) fn total(app: &SolveApp, d: &Dialog) -> Result<Mat, String> {
 }
 
 pub(super) fn params(app: &SolveApp, d: &Dialog) -> Result<Value, String> {
-    if d.extra.contains_key(WAIT)
-        || d.extra.get(PICKS) != Some(&json!([items(d, 1), items(d, 2)]))
-        || d.extra.get(SELECTION) != Some(&json!(items(d, 0)))
-    {
+    if d.extra.contains_key(WAIT) || d.extra.get(PICKS) != Some(&json!([items(d, 1), items(d, 2)])) {
         return Err(tr!("move.frame_missing").into());
     }
     check_no_inline_defs(d)?;
@@ -205,6 +211,10 @@ pub(super) fn set(app: &mut SolveApp, d: &mut Dialog, mode: usize, anchor: usize
     let was = index(d, PIVOT);
     let before = if active(d) { motion(app, d).ok() } else { made(app, d) };
     let Some(delta) = before else { return };
+    if mode == OFFSETS && waiting(d) {
+        reset(app, d);
+        return;
+    }
     if mode == OFFSETS {
         let picks = items(d, 0).to_vec();
         let total = chain(d).map_or(delta, |c| mat_mul(&delta, &c));
@@ -219,6 +229,7 @@ pub(super) fn set(app: &mut SolveApp, d: &mut Dialog, mode: usize, anchor: usize
         return;
     }
     if old == OFFSETS {
+        d.extra.insert(REVISION.into(), json!(app.session.model_revision()));
         d.extra.insert(SELECTION.into(), json!(items(d, 0)));
         d.extra.remove("order");
         d.extra.insert(BASIS.into(), json!(IDENTITY));
@@ -288,18 +299,30 @@ pub(crate) fn pick_active(d: &Dialog) -> bool {
     active(d) && d.active > 0 && d.active_input().is_some_and(|i| i.accept & OCCURRENCES != 0)
 }
 
+fn stale(app: &SolveApp, d: &Dialog) -> bool {
+    d.extra.get(REVISION).and_then(Value::as_u64) != Some(app.session.model_revision()) || d.extra.get(SELECTION) != Some(&json!(items(d, 0)))
+}
+
+/// Never reinterpret absolute coordinates as offsets after Apply, history
+/// navigation or a selection change. Ordinary offsets keep their repeat behaviour.
+pub(crate) fn reset(app: &SolveApp, d: &mut Dialog) {
+    if !active(d) {
+        return;
+    }
+    let selection = items(d, 0).to_vec();
+    d.kind = kind(FREE, &app.session.doc);
+    d.inputs = inputs(FREE);
+    if let Some(row) = d.inputs.first_mut() {
+        row.items = selection;
+    }
+    d.active = 0;
+    d.extra.remove("chain");
+    clear(d);
+}
+
 pub(crate) fn options(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
-    if active(d) && (d.extra.get(SELECTION) != Some(&json!(items(d, 0))) || !matches!(constraint(app, d), MoveConstraint::Free)) {
-        // Never reinterpret another part's absolute coordinates as an offset.
-        let selection = items(d, 0).to_vec();
-        d.kind = kind(FREE, &app.session.doc);
-        d.inputs = inputs(FREE);
-        if let Some(row) = d.inputs.first_mut() {
-            row.items = selection;
-        }
-        d.active = 0;
-        d.extra.remove("chain");
-        clear(d);
+    if active(d) && (stale(app, d) || !matches!(constraint(app, d), MoveConstraint::Free)) {
+        reset(app, d);
     }
     if !matches!(d.kind, Kind::Move { mode: FREE, .. })
         || d.editing.is_some()

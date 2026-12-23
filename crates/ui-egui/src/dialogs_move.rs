@@ -125,7 +125,8 @@ fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
     };
     // A type whose picks are missing or whose values don't evaluate adds nothing.
     if carried.is_none()
-        && let Some(made) = made(app, d)
+        && let Ok(Step::Made(p)) = step(app, d)
+        && let Ok(made) = transform(app, &p)
     {
         let total = chain(d).map_or(made, |c| mat_mul(&made, &c));
         d.extra.insert("chain".into(), json!(total));
@@ -913,7 +914,12 @@ pub fn commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, Stri
         let mut moved = Vec::new();
         if !is_identity(&m) || has_expr {
             let matrix = chained.then(|| matrix_rows(&m));
-            let expanded = expanded_placements(app, &places);
+            let mut expanded = expanded_placements(app, &places);
+            if coordinates::active(d) {
+                // A joint may add a child before its selected ancestor. Set the
+                // parent first so the child receives its final world target once.
+                expanded.sort_by_key(Vec::len);
+            }
             for path in &expanded {
                 let Some(&occurrence) = path.last() else { continue };
                 moved.push(occurrence);
