@@ -6,6 +6,7 @@
 //! (`timeline.use_rebuilt`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde_json::{Value, json};
 use solidcraft_doc::face_anchor::KeptFace;
@@ -100,9 +101,42 @@ pub(crate) struct Watch {
     first: BTreeMap<u64, ModelBody>,
     traversals: u64,
     ignored: Vec<String>,
+    /// What saves worked out behind each kept body, by base feature. Shared with the session's
+    /// copies, which saves run on.
+    noted: Arc<Mutex<BTreeMap<u64, Noted>>>,
+    /// The saved faces matched by place for a save.
+    #[cfg(test)]
+    pub(super) matched: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// A body and the names of its faces.
+type Named = (solidcraft_kernel::Body, Arc<Vec<String>>);
+
+/// What saves worked out behind one kept body. Good only while the saved body and the rebuilt one
+/// from before any edit are the very ones it was worked out from, under the same face names: it
+/// is checked at every save, so an edit, an undo, a redo or another design cannot leave it stale.
+#[derive(Clone, Debug)]
+struct Noted {
+    saved: Named,
+    first: Named,
+    /// The rebuilt body last compared with the first one, and whether it differs.
+    differs: Option<(solidcraft_kernel::Body, bool)>,
+    /// Each face of the saved body asked about so far, by name, and what a save writes for it.
+    faces: BTreeMap<String, Option<KeptFace>>,
+}
+
+impl Noted {
+    fn read(&self, saved: &Named, first: &Named) -> bool {
+        let same = |a: &Named, b: &Named| a.0.same(&b.0) && a.1 == b.1;
+        same(&self.saved, saved) && same(&self.first, first)
+    }
 }
 
 impl Watch {
+    fn noted(&self) -> MutexGuard<'_, BTreeMap<u64, Noted>> {
+        self.noted.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The rebuilt bodies in `first`, by base feature, were there before the edits a design was
     /// kept with.
     pub(super) fn unedited(&mut self, first: BTreeMap<u64, ModelBody>) {
@@ -136,6 +170,7 @@ impl Session {
     /// What a save writes into [`Document::kept_faces`]: once an edit has changed the body behind
     /// a kept one, only this session still has that body as it was, where the saved faces lie. For
     /// each saved face something is on, and not written already, the face of that body it is.
+    /// Matching faces by place is slow, so each face is matched once ([`Noted`]).
     pub(crate) fn kept_faces_to_save(&self) -> Vec<(String, KeptFace)> {
         let mut out = Vec::new();
         for k in kept_as_saved(&self.doc) {
@@ -143,18 +178,46 @@ impl Session {
             let Some(base) = self.model.result(k.base).filter(|r| !r.skipped && !r.stale) else { continue };
             let before = self.model.state_before(remove);
             let (Some(saved), Some(now)) = (base.state.body(&k.body), before.body(&k.rebuilt)) else { continue };
-            let Ok(Some(named)) = named_faces_of(&self.doc, k.base) else { continue };
+            let Ok(Some(named)) = named_faces_of(&self.doc, k.base, false) else { continue };
             let faces = solidcraft_doc::naming::face_names(saved);
-            let wanted: Vec<bool> =
+            let used: Vec<bool> =
                 faces.iter().map(|name| !name.is_empty() && named.has(k.base, name) && !self.doc.kept_faces.contains_key(name)).collect();
-            if !wanted.contains(&true) || difference(first, Some(now)).is_none() {
+            if !used.contains(&true) {
                 continue;
             }
-            for (old, new) in faces.iter().zip(rebuilt_names(saved, None, first, &wanted)) {
-                if let Some(face) = new.and_then(|new| self.doc.kept_face(first, &new)) {
-                    out.push((old.clone(), face));
+            let read_saved = (saved.body.clone(), faces.clone());
+            let read_first = (first.body.clone(), solidcraft_doc::naming::face_names(first));
+            // Taken out, so the lock is not held over the slow part.
+            let held = self.kept_watch.noted().remove(&k.base);
+            let mut noted = held.filter(|noted| noted.read(&read_saved, &read_first)).unwrap_or_else(|| Noted {
+                saved: read_saved,
+                first: read_first,
+                differs: None,
+                faces: BTreeMap::new(),
+            });
+            let differs = match &noted.differs {
+                Some((body, differs)) if body.same(&now.body) => *differs,
+                _ => difference(first, Some(now)).is_some(),
+            };
+            noted.differs = Some((now.body.clone(), differs));
+            if differs {
+                let wanted: Vec<bool> = faces.iter().zip(&used).map(|(name, used)| *used && !noted.faces.contains_key(name)).collect();
+                if wanted.contains(&true) {
+                    #[cfg(test)]
+                    self.kept_watch.matched.fetch_add(wanted.iter().filter(|w| **w).count(), std::sync::atomic::Ordering::Relaxed);
+                    let names = rebuilt_names(saved, None, first, &wanted);
+                    for ((old, new), _) in faces.iter().zip(names).zip(&wanted).filter(|(_, wanted)| **wanted) {
+                        let face = new.and_then(|new| self.doc.kept_face(first, &new));
+                        let slot = noted.faces.entry(old.clone()).or_default();
+                        if face.is_some() {
+                            *slot = face;
+                        }
+                    }
                 }
+                let known = faces.iter().zip(&used).filter(|(_, used)| **used);
+                out.extend(known.filter_map(|(old, _)| Some((old.clone(), noted.faces.get(old)?.clone()?))));
             }
+            self.kept_watch.noted().insert(k.base, noted);
         }
         out
     }
@@ -293,6 +356,7 @@ impl Session {
             self.kept_watch.hidden.clear();
             self.kept_watch.first.clear();
             self.kept_watch.ignored.clear();
+            self.kept_watch.noted().clear();
             return Vec::new();
         }
         let quiet = quiet || self.kept_watch.traversals != self.history_traversals;
@@ -300,6 +364,7 @@ impl Session {
         self.kept_watch.hidden.retain(|base, _| kept.iter().any(|k| k.base == *base));
         self.kept_watch.first.retain(|base, _| kept.iter().any(|k| k.base == *base));
         self.kept_watch.ignored.retain(|body| kept.iter().any(|k| k.body == *body));
+        self.kept_watch.noted().retain(|base, _| kept.iter().any(|k| k.base == *base));
         let mut changed = Vec::new();
         for k in &kept {
             // With no rebuilt body to use, there is nothing to switch to, until an edit builds one.
@@ -448,13 +513,22 @@ fn face_number(text: &str) -> Option<usize> {
 }
 
 /// The faces of the base feature `base` that anything in `doc` after it, or beside the history,
-/// names; `None` when nothing does.
-fn named_faces_of(doc: &Document, base: u64) -> Result<Option<NamedFaces>> {
+/// names; `None` when nothing does. Without `projected_edges`, the faces a sketch names only as the
+/// other side of an edge it projected are left out: nothing is on them, and a face with many holes
+/// has as many of them.
+fn named_faces_of(doc: &Document, base: u64, projected_edges: bool) -> Result<Option<NamedFaces>> {
     let at = doc.feature_index(base).unwrap_or(usize::MAX);
     let mut rest = doc.clone();
     rest.features = doc.features.iter().skip(at.saturating_add(1)).cloned().collect();
     // What a save noted of the faces is nothing put on them.
     rest.kept_faces.clear();
+    if !projected_edges {
+        for feature in &mut rest.features {
+            if let FeatureKind::Sketch { sketch, .. } = &mut feature.kind {
+                sketch.links.iter_mut().for_each(|link| link.curve_edges.clear());
+            }
+        }
+    }
     let text = serde_json::to_string(&rest).map_err(|e| bad(CMD, e.to_string()))?;
     if !text.contains(&format!("F{base}:face")) {
         return Ok(None);
@@ -582,7 +656,7 @@ fn use_rebuilt(s: &mut Session, p: &Value) -> Result<Value> {
         let (Some(remove), Some(base)) = (k.remove, model.result(k.base)) else { continue };
         let before = model.state_before(remove);
         let (Some(saved), Some(rebuilt)) = (base.state.body(&k.body), before.body(&k.rebuilt)) else { continue };
-        let Some(named) = named_faces_of(&doc, k.base)? else { continue };
+        let Some(named) = named_faces_of(&doc, k.base, true)? else { continue };
         let faces = solidcraft_doc::naming::face_names(saved);
         let wanted: Vec<bool> = faces.iter().map(|name| named.has(k.base, name)).collect();
         let mut map: BTreeMap<String, Option<String>> = BTreeMap::new();
