@@ -2069,6 +2069,39 @@ fn a_waiting_run_outlasts_the_check_of_the_hooks_values() {
     assert_eq!(request.params["params"]["params"]["width"].as_f64(), Some(24.0), "{}", request.params);
 }
 
+/// Run waits with the picks it was pressed with: picking in the view stops at once, so a later click
+/// cannot change what runs.
+#[test]
+fn a_waiting_run_keeps_the_picks_it_was_pressed_with() {
+    let mut h = box_and_pick_plugin();
+    h.app.plugin_menu.listed[0].entries[0].dialog_hook = true;
+    h.app.plugin_menu.listed[0].entries[0].input_schema["required"] = json!(["edges"]);
+    open_dialog(&mut h);
+    let (_send, receive) = std::sync::mpsc::channel();
+    let hook = h.app.plugin_menu.dialogs.last_mut().unwrap().hook.as_mut().unwrap();
+    hook.submitted = Some(hook.generation);
+    hook.pending = Some((hook.generation, receive));
+    let id = h.app.plugin_menu.dialog().unwrap().id;
+    assert_eq!(picking(&h.app), Some(id));
+    h.step(&json!({"click":{"world":[10,0,10]}})).unwrap();
+    h.frames(2);
+    let picked = picks(&h);
+    assert_eq!(picked[0].len(), 1, "one edge is picked: {picked:?}");
+    run(&mut h.app).unwrap();
+    assert_eq!(picking(&h.app), None, "picking stops when Run is pressed");
+    h.step(&json!({"click":{"world":[20,10,10]}})).unwrap();
+    h.frames(2);
+    let dialog = h.app.plugin_menu.dialog().unwrap();
+    assert!(dialog.run_when_settled && dialog.error.is_none() && h.app.control_held.is_empty());
+    assert_eq!(picks(&h), picked, "a click while it waits is not a pick");
+    let hook = h.app.plugin_menu.dialogs.last_mut().unwrap().hook.as_mut().unwrap();
+    hook.pending = None;
+    hook.submitted = Some(hook.generation);
+    run_settled(&mut h.app);
+    let request = h.app.control_held.pop_back().expect("the run is sent once the hook has answered");
+    assert_eq!(request.params["params"]["params"]["edges"].as_array().map(Vec::len), Some(1), "{}", request.params);
+}
+
 /// A value typed right before Run is one the hook has not seen: Run waits for that answer too.
 #[test]
 fn run_waits_for_the_dialog_hook_to_see_the_last_edit() {

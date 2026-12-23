@@ -2665,7 +2665,7 @@ pub(crate) fn before_sketch(app: &mut SolveApp) -> Vec<(u64, SketchFaces)> {
         .iter()
         .filter_map(|dialog| {
             if dialog.session != app.session.uid
-                || dialog.running.is_some()
+                || dialog.busy()
                 || dialog.form_guard.is_some()
                 || dialog.picked_on.as_ref().is_none_or(|doc| !Arc::ptr_eq(doc, &app.session.doc))
             {
@@ -2713,9 +2713,7 @@ fn sync_picks(app: &mut SolveApp) {
                     })
             });
         if !panel_owner
-            && owner.is_none_or(|d| {
-                d.session != app.session.uid || d.running.is_some() || app.dialog.as_ref().is_some_and(|picker| !d.pickable(picker.active))
-            })
+            && owner.is_none_or(|d| d.session != app.session.uid || d.busy() || app.dialog.as_ref().is_some_and(|picker| !d.pickable(picker.active)))
         {
             if let Some(d) = app.dialog.take() {
                 keep_picks(app, &d);
@@ -2778,7 +2776,10 @@ fn start_newly_available_picking(app: &mut SolveApp) {
     for dialog in &mut app.plugin_menu.dialogs {
         let available = available_pick_keys(dialog.fields.as_deref().unwrap_or_default());
         let next = available.iter().find(|key| !dialog.available_pick_fields.contains(key)).cloned();
-        dialog.available_pick_fields = available;
+        if !dialog.run_when_settled {
+            // A field the hook shows while Run waits can still start picking if that run is refused.
+            dialog.available_pick_fields = available;
+        }
         if !idle || start.is_some() || dialog.session != app.session.uid || dialog.busy() || dialog.sketch_faces.is_some() {
             continue;
         }
@@ -2838,7 +2839,6 @@ impl EntryDialog {
         })
     }
 
-    /// The parameters to run with, or why Run is off (in words for the dialog).
     /// Whether the dialog hook still has to answer for the values shown: it has not been asked
     /// yet, is computing, or a field or the design changed since. Its answer can change what Run
     /// sends. A hook that failed has answered.
@@ -2862,6 +2862,7 @@ impl EntryDialog {
         self.running.is_some() || self.run_when_settled
     }
 
+    /// The parameters to run with, or why Run is off (in words for the dialog).
     pub(crate) fn ready(&self, app: &SolveApp) -> Result<Value, String> {
         self.ready_with_font_preview(app, None)
     }
@@ -3055,8 +3056,14 @@ pub(crate) fn run_dialog(app: &mut SolveApp, id: u64) -> Result<(), String> {
     }
     let params = dialog.ready(app)?;
     let consent = dialog.folder_consent()?;
+    // The picks are sent as they are now: picking stops while the entry waits or runs.
+    if picking(app) == Some(id)
+        && let Some(d) = app.dialog.take()
+    {
+        keep_picks(app, &d);
+    }
     // Run must send the values the form is about to show, not those from before the hook's answer.
-    let waits = dialog.hook_unsettled();
+    let waits = app.plugin_menu.dialogs.iter().any(|d| d.id == id && d.hook_unsettled());
     if let Some(dialog) = app.plugin_menu.dialogs.iter_mut().find(|d| d.id == id) {
         dialog.run_when_settled = waits;
     }
@@ -3072,12 +3079,6 @@ pub(crate) fn run_dialog(app: &mut SolveApp, id: u64) -> Result<(), String> {
         let message = tr!(app, "ui.plugin_hook_no_answer").to_owned();
         app.set_status(message.clone(), true);
         return Err(message);
-    }
-    // The picks are sent as they are now: picking stops while the entry runs.
-    if picking(app) == Some(id)
-        && let Some(d) = app.dialog.take()
-    {
-        keep_picks(app, &d);
     }
     let Some(dialog) = app.plugin_menu.dialogs.iter().find(|d| d.id == id) else { return Ok(()) };
     // A selected importer file opens with the form's options on the file worker. The legacy
