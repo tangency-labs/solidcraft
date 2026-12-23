@@ -20959,7 +20959,8 @@ fn a_capsule_notched_at_its_rim_keeps_the_rim_bridged() {
 }
 
 /// The profile of #36371 in the xz plane, turned `angle` about z: straight from (10, 20) down to
-/// (10, 0), out to (40, 0) and up to (40, 20), closed by `top` back to (10, 20).
+/// (10, 0), out to (40, 0) and up to (40, 20), closed by `top` back to (10, 20). Read back from its
+/// record, as SolidCraft passes a body between features: `top`'s face is a spline surface there.
 fn revolved_under(top: crate::sweep::Curve, angle: f64) -> Body {
     use crate::sweep::{revolve, Curve};
     let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
@@ -20972,7 +20973,9 @@ fn revolved_under(top: crate::sweep::Curve, angle: f64) -> Body {
         line([40.0, 0.0], [40.0, 20.0]),
         top,
     ];
-    revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], angle, true).unwrap()
+    let made = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], angle, true).unwrap();
+    let record = made.to_record().unwrap().0;
+    Body::from_record(&record, true).unwrap().0
 }
 
 /// #36371: the doubly curved top of a revolve moved by itself. On a part turn it was refused at

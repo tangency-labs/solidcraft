@@ -4763,7 +4763,13 @@ pub fn local_extension_reach_across(
                         b.extend(n.bits());
                         b
                     });
-                    pieces(&piece, bounds, pair, surfaces.as_deref())?
+                    // a moved net's reach to within the move ([`Slack::Attained`])
+                    let slack = if net_moved {
+                        Slack::Attained
+                    } else {
+                        Slack::Tolerance
+                    };
+                    pieces_to(&piece, slack, bounds, pair, surfaces.as_deref())?
                 }
                 (Exact::Quadric(q), Exact::Net(n)) | (Exact::Net(n), Exact::Quadric(q)) => {
                     let guess = std::cell::Cell::new(None);
@@ -9705,15 +9711,17 @@ mod tests {
                     Ok(plane_net_piece(over, mid, dt, end, &net, &guess))
                 };
                 let whole = crate::geom::extent1d::Extent1d::from_raw(0.0, 1.0);
-                let found = interval_maximum(&k, &edge, whole, &piece, tolerance, Slack::Tolerance)
-                    .unwrap();
+                let found =
+                    interval_maximum(&k, &edge, whole, &piece, tolerance, Slack::Attained).unwrap();
                 let pieces = pieces.get();
                 let Some((reach, apart, _)) = found else {
                     panic!("{name} {d}: no certified bound after {pieces} pieces");
                 };
                 assert!(!apart, "{name} {d}");
-                let over = reach - d.abs();
-                assert!((-1e-12..=tolerance).contains(&over), "{name} {d}: {reach}");
+                // at least the meeting's distance, and at most as much again
+                let by = d.abs();
+                let within = reach >= by - 1e-12 && reach <= 2.0 * by + tolerance;
+                assert!(within, "{name} {d}: {reach}");
                 println!("{name} {d}: {pieces} pieces");
                 assert!(pieces < MAX_INTERVALS / 16, "{name} {d}: {pieces} pieces");
             }
