@@ -1143,7 +1143,12 @@ pub(crate) fn merge_eye_drag(app: &mut SolveApp, dragged: bool) {
     // from being merged wrongly.
     let undo = &mut app.session.undo;
     if undo.len() > depth + 1 && undo.get(depth).is_some_and(|s| Arc::ptr_eq(&s.doc, &doc) && without_origin(s.visibility.clone()) == visibility) {
+        // The welds' beads as they were hidden before the drag's first step that hid or showed any.
+        let weld_beads = undo.get(depth..).and_then(|dragged| dragged.iter().find_map(|s| s.hidden_weld_beads.clone()));
         undo.truncate(depth + 1);
+        if let Some(step) = undo.last_mut() {
+            step.hidden_weld_beads = step.hidden_weld_beads.take().or(weld_beads);
+        }
     }
 }
 

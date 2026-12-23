@@ -1508,6 +1508,29 @@ fn eye_drag_leaves_an_eye_already_in_the_target_state_alone() {
     assert!(!body_hidden(&h, "Two"), "the hide before the drag is its own undo step");
 }
 
+/// #36094: an eye drag that starts on a body and passes a weld's eye is one step, whose undo shows
+/// the weld's bead with its symbol.
+#[test]
+fn an_eye_drag_from_a_body_over_a_weld_undoes_its_bead_too() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":80,"width":40,"height":30,"body_name":"Box"})).unwrap();
+    let spot = json!({"weld_type":"spot","size":{"d":"6"},"picks":{"point":[{"point":[20,20,30]}]}});
+    let weld = h.app.run("weld.create", spot).unwrap()["id"].as_u64().unwrap();
+    h.settle();
+    let steps = h.app.session.undo.len();
+    // What the button going down on the body's eye notes, and the steps of the eyes it passes.
+    let press = (h.app.session.uid, h.app.session.doc.clone(), steps, without_origin(h.app.session.visibility.clone()));
+    h.app.tree.eye_press = Some(press);
+    h.app.run("browser.visibility", json!({"items":["Box"],"visible":false})).unwrap();
+    h.app.run("weld.symbol.visibility", json!({"ids":[weld],"visible":false,"beads":true})).unwrap();
+    merge_eye_drag(&mut h.app, true);
+    assert!(body_hidden(&h, "Box") && h.app.session.weld_hidden(weld));
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one step");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(!body_hidden(&h, "Box") && !h.app.session.weld_hidden(weld));
+    assert!(h.app.session.visibility.hidden_weld_symbols.is_empty());
+}
+
 /// #9680: a plain click on an eye still toggles that one row, as one undo step.
 #[test]
 fn a_plain_eye_click_still_toggles_one_row_as_one_undo_step() {

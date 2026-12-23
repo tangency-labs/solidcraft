@@ -1041,6 +1041,21 @@ pub(crate) fn tee_weld(s: &mut Session, n: u32, extra: Value) -> Value {
     weld
 }
 
+/// A design with two fillet welds, each on a T joint of its own ([`tee_weld`]), and their ids.
+pub(crate) fn two_welds() -> (Session, u64, u64) {
+    let mut s = Session::default();
+    let [a, b] = [0, 1].map(|n| {
+        let weld = tee_weld(&mut s, n, json!({}));
+        s.execute("weld.create", &weld).unwrap()["id"].as_u64().unwrap()
+    });
+    (s, a, b)
+}
+
+/// Whether each weld shows its bead and its symbol, in the design's order.
+pub(crate) fn welds_shown(s: &Session) -> Vec<(bool, bool)> {
+    s.doc.welds.iter().map(|w| (!s.weld_hidden(w.id), !s.visibility.hidden_weld_symbols.contains(&w.id))).collect()
+}
+
 pub(crate) mod mesh_convert;
 
 /// Counts the copies `Session::doc_mut` makes of a shared document.

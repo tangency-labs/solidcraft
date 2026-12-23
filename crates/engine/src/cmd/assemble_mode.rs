@@ -60,6 +60,10 @@ const GEOMETRY: &[&str] = &[
     "shaft_spline",
 ];
 
+/// The commands of those families that only hide or show things, which works in the mode as hiding
+/// a body does.
+const SHOW_OR_HIDE: &[&str] = &["weld.symbol.visibility"];
+
 /// The timeline commands that change what the features build: refused while Assemble mode is
 /// open, as the geometry commands are. Rolling the timeline, renaming and grouping still work.
 const TIMELINE_EDITS: &[&str] = &[
@@ -83,6 +87,9 @@ const OTHER_MODES: &[&str] = &["sketch.create", "sketch.create3d", "sketch.edit"
 pub(super) fn verdict(spec: &CommandSpec) -> Verdict {
     if OTHER_MODES.contains(&spec.id) {
         return Verdict::Exits;
+    }
+    if SHOW_OR_HIDE.contains(&spec.id) {
+        return Verdict::Inside;
     }
     let family = spec.id.split('.').next().unwrap_or_default();
     let changes = spec.undoable || !matches!(spec.edit_start, crate::EditStart::Preserve);

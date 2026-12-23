@@ -9178,6 +9178,53 @@ fn a_body_a_plugin_run_hides_stays_hidden_beside_one_hidden_meanwhile() {
     assert_eq!(shown(&live), [false, false, true]);
 }
 
+/// #36094: a weld hidden whole on a copy, as a plugin's run hides it, loses its bead and its
+/// symbol in the window's session too, and one undo shows both; one hidden meanwhile stays hidden.
+#[test]
+fn a_weld_hidden_on_a_copy_takes_its_bead_and_its_symbol() {
+    const COMMAND: &str = "weld.symbol.visibility";
+    let (mut s, a, b) = crate::tests::two_welds();
+    let shown = crate::tests::welds_shown;
+    let (both, none) = ((true, true), (false, false));
+    let hide = |id: u64| json!({"ids": [id], "visible": false, "beads": true});
+    for (meanwhile, a_shows) in [(false, both), (true, none)] {
+        let mut copy = s.scratch();
+        copy.execute(COMMAND, &hide(b)).unwrap();
+        assert_eq!(shown(&s), [both, both], "nothing before the copy is accepted");
+        if meanwhile {
+            s.execute(COMMAND, &hide(a)).unwrap();
+        }
+        s.accept_computed(copy).unwrap();
+        assert_eq!(shown(&s), [a_shows, none], "meanwhile={meanwhile}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(shown(&s), [a_shows, both], "meanwhile={meanwhile}: one undo");
+    }
+}
+
+/// #36094: a plugin run that hides only a weld's bead (its symbol was hidden already) is a change
+/// too, and is not dropped.
+#[test]
+fn a_plugin_run_that_hides_only_a_weld_bead_is_accepted() {
+    let (mut s, _, b) = crate::tests::two_welds();
+    s.execute("weld.symbol.visibility", &json!({"ids": [b], "visible": false})).unwrap();
+    let command = crate::cmd::CommandSpec::new("plugin.run", "Run Plugin", |session, _| {
+        let mut host = SolidCraftHost { session: session.scratch(), ..panel_host() };
+        let ids: Vec<u64> = session.doc.welds.iter().skip(1).map(|w| w.id).collect();
+        host.begin_transaction().unwrap();
+        host.run_command("weld.symbol.visibility", &json!({"ids": ids, "visible": false, "beads": true})).unwrap();
+        host.commit_transaction().unwrap();
+        accept_plugin_session(session, host.session)?;
+        Ok(json!({}))
+    })
+    .icon("play");
+    let mut computed = s.scratch();
+    computed.execute_spec(&command, &json!({})).unwrap();
+    s.accept_computed(computed).unwrap();
+    assert_eq!(crate::tests::welds_shown(&s), [(true, true), (false, false)]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(crate::tests::welds_shown(&s), [(true, true), (true, false)], "undo brings back the bead alone");
+}
+
 #[test]
 fn precompile_refuses_unknown_plugin() {
     let mut s = Session::default();

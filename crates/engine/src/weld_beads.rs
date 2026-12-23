@@ -1415,7 +1415,7 @@ impl Session {
     }
 
     /// What a copy hides of its own, once it changed that; none for a session that is no copy.
-    fn copy_hidden_weld_beads(&self) -> Option<BTreeSet<u64>> {
+    pub(crate) fn copy_hidden_weld_beads(&self) -> Option<BTreeSet<u64>> {
         if !self.is_copy {
             return None;
         }

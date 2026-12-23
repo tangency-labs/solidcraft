@@ -1388,9 +1388,11 @@ impl ComputedCommands {
             }
         }
         let steps = self.computed.undo.iter().map(|s| s.steps).sum::<usize>().max(1);
+        // The welds' beads as they were hidden before the first step that hid or showed any.
+        let hidden_weld_beads = self.computed.undo.iter().find_map(|step| step.hidden_weld_beads.clone());
         self.computed.undo.truncate(1);
         if let Some(first) = self.computed.undo.first_mut() {
-            *first = Snapshot { part, numbers, steps, ..Snapshot::of(&self.source, label) };
+            *first = Snapshot { part, numbers, steps, hidden_weld_beads, ..Snapshot::of(&self.source, label) };
         }
     }
 
@@ -2044,6 +2046,8 @@ pub(crate) struct Checkpoint {
     pub redo: Vec<Snapshot>,
     redo_watch: Option<RedoWatch>,
     pub section: SectionState,
+    /// The welds whose beads were hidden then ([`Session::hidden_weld_beads`]).
+    hidden_weld_beads: std::collections::BTreeSet<u64>,
     pub internal: bool,
 }
 
@@ -2072,6 +2076,7 @@ impl std::fmt::Debug for Checkpoint {
             .field("redo", &self.redo)
             .field("redo_watch", &self.redo_watch)
             .field("section", &self.section)
+            .field("hidden_weld_beads", &self.hidden_weld_beads)
             .finish()
     }
 }
@@ -6521,6 +6526,7 @@ impl Session {
             redo: self.redo.iter().map(Snapshot::clone_without_evaluated).collect(),
             redo_watch: self.redo_watch.clone(),
             section: self.section_state(),
+            hidden_weld_beads: self.hidden_weld_beads(),
             internal,
         });
         if self.checkpoints.iter().filter(|c| c.internal == internal).count() > MAX_CHECKPOINTS
@@ -6600,6 +6606,9 @@ impl Session {
         self.redo_watch = c.redo_watch;
         if self.section_state() != c.section {
             self.set_section_state(c.section);
+        }
+        if self.hidden_weld_beads() != c.hidden_weld_beads {
+            self.set_hidden_weld_beads(c.hidden_weld_beads);
         }
         self.clear_selection();
         self.prune_sheet_sketch_edit();
@@ -7778,6 +7787,18 @@ impl Session {
             rebase_hidden(&mut before.visibility.disabled_occurrences, &live.disabled_occurrences, &start.disabled_occurrences);
             rebase_hidden(&mut before.visibility.hidden_folders, &live.hidden_folders, &start.hidden_folders);
             rebase_hidden(&mut before.visibility.hidden_joint_origins, &live.hidden_joint_origins, &start.hidden_joint_origins);
+            rebase_hidden(&mut before.visibility.hidden_weld_symbols, &live.hidden_weld_symbols, &start.hidden_weld_symbols);
+        }
+        // The welds' beads the copy hid or showed, with their symbols. Its first step that changed
+        // any holds them as they were when it did; without one (a plugin's transaction keeps no
+        // steps) the copy's own are taken as they are.
+        if let Some(ran) = computed.copy_hidden_weld_beads() {
+            let live = self.hidden_weld_beads();
+            let start = computed.undo.iter().find_map(|step| step.hidden_weld_beads.clone()).unwrap_or_else(|| live.clone());
+            for step in computed.undo.iter_mut().filter_map(|step| step.hidden_weld_beads.as_mut()) {
+                *step = merged_beads(&live, &start, step);
+            }
+            self.set_hidden_weld_beads(merged_beads(&live, &start, &ran));
         }
         // The rest of what is shown, in the copy's names, before the remap below takes this
         // session's hidden bodies into it.
@@ -8415,7 +8436,7 @@ fn merge_hidden<T: Eq + std::hash::Hash + Clone>(live: &mut Vec<T>, start: &[T],
 }
 
 /// What a computation that began at `start` and ended at `ran` changed of the sketches, origin
-/// items, joints, profiles, dimensions, locks and Isolate, on top of `live`'s own.
+/// items, joints, weld symbols, profiles, dimensions, locks and Isolate, on top of `live`'s own.
 /// [`Session::accept_computed`] merges the hidden bodies, placements, folders and opacity itself.
 fn merge_view(live: &mut Visibility, start: &Visibility, ran: Visibility) {
     merge_hidden(&mut live.hidden_origin, &start.hidden_origin, &ran.hidden_origin);
@@ -8433,6 +8454,7 @@ fn merge_view(live: &mut Visibility, start: &Visibility, ran: Visibility) {
     live.hidden_sketches.extend(ran.hidden_sketches.iter().filter(|id| moved.contains(id)));
     live.shown_sketches.extend(ran.shown_sketches.iter().filter(|id| moved.contains(id)));
     merge_hidden(&mut live.hidden_joints, &start.hidden_joints, &ran.hidden_joints);
+    merge_hidden(&mut live.hidden_weld_symbols, &start.hidden_weld_symbols, &ran.hidden_weld_symbols);
     merge_hidden(&mut live.shown_component_origins, &start.shown_component_origins, &ran.shown_component_origins);
     merge_hidden(&mut live.hidden_profiles, &start.hidden_profiles, &ran.hidden_profiles);
     merge_hidden(&mut live.shown_dimensions, &start.shown_dimensions, &ran.shown_dimensions);
@@ -8453,6 +8475,16 @@ fn rebase_hidden<T: Eq + std::hash::Hash + Clone>(step: &mut Vec<T>, live: &[T],
     let mut rebased = live.to_vec();
     merge_hidden(&mut rebased, start, step);
     *step = rebased;
+}
+
+/// [`merge_hidden`] for the welds whose beads are hidden: `live`, with what a computation that
+/// began at `start` and ended at `ran` hid or showed.
+fn merged_beads(
+    live: &std::collections::BTreeSet<u64>,
+    start: &std::collections::BTreeSet<u64>,
+    ran: &std::collections::BTreeSet<u64>,
+) -> std::collections::BTreeSet<u64> {
+    live.iter().filter(|&id| !start.contains(id) || ran.contains(id)).chain(ran.difference(start)).copied().collect()
 }
 
 pub(crate) fn as_saved<'a>(doc: &'a Document, visibility: &Visibility, dimension_values: &DimensionValues) -> std::borrow::Cow<'a, Document> {

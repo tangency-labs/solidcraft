@@ -1043,3 +1043,18 @@ fn hidden_joints_follow_the_session_through_prepared_commands_and_an_editor_canc
     session.restore_editor(&source, original).unwrap();
     assert_eq!(session.visibility.hidden_joints, [7]);
 }
+
+/// A batch made one step takes back the beads of the welds it hid with their symbols (#36094).
+#[test]
+fn a_batch_made_one_step_undoes_a_hidden_weld_with_its_bead() {
+    let (mut session, a, b) = crate::tests::two_welds();
+    let hide = |params| ("weld.symbol.visibility".to_string(), params);
+    let commands = [hide(json!({"ids":[a],"visible":false})), hide(json!({"ids":[b],"visible":false,"beads":true}))];
+    let steps = session.undo.len();
+    let mut prepared = session.scratch().compute_commands(&commands, None).unwrap();
+    prepared.coalesce_undo("Hide Welds");
+    session.accept_commands(prepared).unwrap();
+    assert_eq!((crate::tests::welds_shown(&session), session.undo.len()), (vec![(true, false), (false, false)], steps + 1));
+    session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(crate::tests::welds_shown(&session), [(true, true); 2]);
+}
