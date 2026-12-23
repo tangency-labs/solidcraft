@@ -118,6 +118,28 @@ pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
                 },
             ..
         } if op == "offset faces" => KernelError::Invalid(format!("{op}: {why}; a smaller distance may work")),
+        // The faces beside the moved one could not be carried on to meet it, or not to make a sound
+        // solid: some of a ring's flat's moves after earlier ones (#36429).
+        SmError::Refused(solidcore_ops::Error::OffsetRefused {
+            why:
+                solidcore_ops::OffsetRefusal::LoopGapUncertified
+                | solidcore_ops::OffsetRefusal::ReachUncertified
+                | solidcore_ops::OffsetRefusal::Unsound { .. },
+            ..
+        })
+        | SmError::RefusedWithDiagnostic {
+            refusal:
+                solidcore_ops::Error::OffsetRefused {
+                    why:
+                        solidcore_ops::OffsetRefusal::LoopGapUncertified
+                        | solidcore_ops::OffsetRefusal::ReachUncertified
+                        | solidcore_ops::OffsetRefusal::Unsound { .. },
+                    ..
+                },
+            ..
+        } if matches!(op, "offset faces" | "transform face") => {
+            KernelError::Invalid(format!("{op}: the face can't be moved by this amount; another distance may work, or one move in place of several"))
+        }
         // A drafted cone or cylinder whose angle closes it within the face, or whose neutral plane
         // lies at or past its apex (#22807): a geometric refusal, not an unsupported feature.
         SmError::Refused(solidcore_ops::Error::OffsetRefused {
@@ -306,13 +328,21 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     // wall the refusal names does build. The kernel's shell gives its result by the topology test
     // alone (the plain call's contract), so this check is the one the result gets.
     // A refusal comes with the kernel's own, where the shell itself was refused.
-    let attempt = |t: f64| {
+    let once = |t: f64| {
         crate::validation::validating(crate::Validation::EachStep, || {
             let (result, walls) =
                 tagged.shell_faces_with_walls(&opened, -t).map_err(|e| Box::new((refused("shell", Some(t), e.clone()), Some(e))))?;
             finish_run("shell", b, &sb, order.clone(), result).map(|made| (made, walls)).map_err(|e| Box::new((e, None)))
         })
         .0
+    };
+    // A refused wall whose intersections could be drawn otherwise where two faces touch is tried
+    // with that drawing (#36869); the refusal shown is the first.
+    let attempt = |t: f64| {
+        let stands = |done: &std::result::Result<_, Box<(KernelError, Option<SmError>)>>| {
+            done.as_ref().err().is_none_or(|refusal| crate::smlib_boolean::stopped(&refusal.0))
+        };
+        solidcore_ops::session::settling_node_ends(|| once(t), stands)
     };
     let ((r, h), walls) = match attempt(thickness) {
         Ok(done) => done,
