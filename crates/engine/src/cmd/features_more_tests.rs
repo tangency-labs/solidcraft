@@ -493,6 +493,43 @@ fn a_sketch_on_a_top_level_body_beside_a_turned_part_cuts_only_that_body() {
     assert!((body_volume(&s, "Stock") - 1000.0).abs() < 1e-6);
 }
 
+/// A box given both `corner` and `center` that are not the same box, and a scale given `factor`
+/// beside `factors`: one was used and the other dropped without a word.
+#[test]
+fn a_box_or_scale_given_two_ways_that_disagree_is_refused() {
+    let mut s = Session::default();
+    let box_at = |extra: Value| {
+        let mut p = json!({"length": 4, "width": 4, "height": 4});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        p
+    };
+    let e = s.execute("solid.box", &box_at(json!({"corner": [20, 20, 20], "center": [0, 0, 0]}))).unwrap_err().to_string();
+    assert!(e.contains("corner") && e.contains("center") && e.contains("22"), "{e}");
+    assert!(s.doc.features.is_empty());
+    // The same box said both ways builds.
+    run(&mut s, "solid.box", box_at(json!({"corner": [-2, -2, -2], "center": [0, 0, 0]})));
+    let e = s.execute("solid.scale", &json!({"bodies": ["Body1"], "factor": 2, "factors": [1, 1, 3]})).unwrap_err().to_string();
+    assert!(e.contains("factor") && e.contains("factors") && e.contains('3'), "{e}");
+    let before = s.doc.features.len();
+    run(&mut s, "solid.scale", json!({"bodies": ["Body1"], "factor": 1, "factors": [1, 1, 3]}));
+    assert_eq!(s.doc.features.len(), before + 1);
+    // Agreeing to everyday rounding is the same: a centre given to four decimals places the same
+    // box, and a `factor` of 2 beside `factors` [2.0001, 2, 2] is the same scale. 0.1 % off is not.
+    run(&mut s, "solid.box", box_at(json!({"corner": [-2, -2, -2], "center": [0.0001, 0, -0.0001]})));
+    let e = s.execute("solid.box", &box_at(json!({"corner": [-2, -2, -2], "center": [0.01, 0, 0]}))).unwrap_err().to_string();
+    assert!(e.contains("corner") && e.contains("center"), "{e}");
+    // The tolerance is the box's size along each axis, not its longest: a centre a whole thin side
+    // away from the box at `corner` is a different box however long the box is.
+    let long = |center: [f64; 3]| box_at(json!({"length": 100000, "width": 1, "height": 1, "corner": [0, 0, 0], "center": center}));
+    let e = s.execute("solid.box", &long([50000.0, 1.5, 0.5])).unwrap_err().to_string();
+    assert!(e.contains("corner") && e.contains("center"), "{e}");
+    let before = s.doc.features.len();
+    run(&mut s, "solid.scale", json!({"bodies": ["Body1"], "factor": 2, "factors": [2.0001, 2, 2]}));
+    assert_eq!(s.doc.features.len(), before + 1);
+    let e = s.execute("solid.scale", &json!({"bodies": ["Body1"], "factor": 2, "factors": [2.01, 2, 2]})).unwrap_err().to_string();
+    assert!(e.contains("factor") && e.contains("factors"), "{e}");
+}
+
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
     match s.execute(id, &p) {
         Ok(v) => v,
@@ -1050,6 +1087,60 @@ fn rib_symmetric_grows_to_both_sides_of_its_curves() {
         let again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         assert_eq!(again.model.state().bodies.len(), 1, "{direction}: reload");
     }
+}
+
+/// A floor and a wall, and a slanted line above them run on to both (#32930). The line's other
+/// side faces no body, so a symmetric rib grows toward the floor and the wall alone: it is the
+/// one-sided rib, face for face. It had a point of its outline for every sample along the line
+/// instead of the line, and the wall's free side came out as 152 sliver faces (162 faces, 480
+/// edges).
+fn rib_over_a_floor_and_a_wall(symmetric: bool) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "YZ"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 3], [0, 3]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "40", "operation": "new", "sketch": 1, "profiles": [0]}));
+    run(&mut s, "solid.box", json!({"length": 3, "width": 40, "height": 35, "corner": [0, 0, 0], "operation": "join"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 20, "name": "R"}));
+    run(&mut s, "sketch.line", json!({"points": [[5, -25], [30, -5]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.rib", json!({"sketch": "R", "curves": ["l1"], "thickness": "1", "extend": true, "symmetric": symmetric}));
+    s
+}
+
+/// The one body's kernel face and edge counts.
+fn kernel_counts(s: &mut Session) -> (u64, u64) {
+    let m = measure(s);
+    let kernel = &m["bodies"][0]["kernel"];
+    (kernel["faces"].as_u64().unwrap(), kernel["edges"].as_u64().unwrap())
+}
+
+#[test]
+fn rib_symmetric_with_one_open_side_is_the_one_sided_wall() {
+    let mut one = rib_over_a_floor_and_a_wall(false);
+    let mut both = rib_over_a_floor_and_a_wall(true);
+    assert_eq!(kernel_counts(&mut one), (11, 27));
+    assert_eq!(kernel_counts(&mut both), (11, 27));
+    assert!(rel(volume(&mut both), volume(&mut one)) < 1e-12, "{} against {}", volume(&mut both), volume(&mut one));
+    // The option is saved and the reloaded rib is the same.
+    let mut again = Session::new(solidcraft_doc::Document::from_json(&both.doc.to_json()).unwrap());
+    assert_eq!(kernel_counts(&mut again), (11, 27));
+}
+
+/// `rib-symmetric-open-side-0.64.0.sc` was saved by the SolidCraft 0.64.0 release CLI from the
+/// symmetric rib above, its wall's free side 152 sliver faces (#32930). Opened now, the rebuild
+/// says the body came out differently and keeps it as saved; Undo shows it rebuilt, one wall.
+#[test]
+fn a_symmetric_rib_saved_by_0_64_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/rib-symmetric-open-side-0.64.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Default::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert_eq!(kernel_counts(&mut opened), (162, 480), "shown as 0.64.0 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert_eq!(kernel_counts(&mut opened), (162, 480), "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert_eq!(kernel_counts(&mut opened), (11, 27));
 }
 
 #[test]
