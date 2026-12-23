@@ -897,7 +897,7 @@ fn reach(x: &Body, m: &Meet, other: &Body, one: bool, sheet: &Body, name: &str) 
 /// middles of the boundary edges it was extended at.
 pub(crate) struct Grown {
     pub(crate) body: Body,
-    at: Vec<Vec3>,
+    pub(crate) at: Vec<Vec3>,
 }
 
 /// What a surface short of the other grows up to: the surface (extended) of `tool`, the other's
@@ -1060,7 +1060,8 @@ fn said(e: &KernelError) -> String {
 /// The sides of `x` to grow on, besides those `grown` grew at ([`every_short_side`]): `None`
 /// where `grown` reaches every line it cuts `cut` along, or no other side of `x` heads toward a
 /// line it misses; else `x`'s boundary and record, the gap to the target, the middles of the
-/// edges to grow at (those `grown` grew at first), and the middle of the first side found.
+/// edges to grow at (those `grown` grew at first, unless it meets the other nowhere there), and
+/// the middle of the first side found.
 fn other_short_sides<'a>(
     x: &Body,
     grown: &Grown,
@@ -1068,14 +1069,14 @@ fn other_short_sides<'a>(
     other: &Body,
     cut: &Body,
 ) -> Result<Option<(Boundary, solidcore_record::brep::Brep, Gap<'a>, Vec<Vec3>, Vec3)>> {
-    let lines = unmet_cuts(&grown.body, other, cut)?;
+    let (lines, reached) = unmet_cuts(&grown.body, other, cut)?;
     if lines.is_empty() {
         return Ok(None);
     }
     let rim = boundary(x)?;
     let record = crate::native::brep_record(x)?;
     let gap = target.gap(x)?;
-    let mut at = grown.at.clone();
+    let mut at = Vec::new();
     let mut first = None;
     for line in &lines {
         let Some(run) = short_side_facing(x, &rim, &record, &gap, cut, line, &grown.at)? else { continue };
@@ -1089,7 +1090,13 @@ fn other_short_sides<'a>(
             }
         }
     }
-    Ok(first.map(|first| (rim, record, gap, at, first)))
+    let Some(first) = first else { return Ok(None) };
+    // The side nearest the target's surface can come down beside the other, which ends before it: it
+    // meets nothing there, so it is not grown where another side does meet it.
+    if reached || ends_on(&grown.body, other)? {
+        at.splice(0..0, grown.at.iter().copied());
+    }
+    Ok(Some((rim, record, gap, at, first)))
 }
 
 /// Of the lines `regrown` (`x` grown at every side found, [`every_short_side`]) still misses in
@@ -1106,7 +1113,7 @@ fn still_short(
     other: &Body,
     cut: &Body,
 ) -> Result<Option<Vec3>> {
-    for line in unmet_cuts(regrown, other, cut)? {
+    for line in unmet_cuts(regrown, other, cut)?.0 {
         if let Some(run) = short_side_facing(x, rim, record, gap, cut, &line, &grown.at)?
             && !run.iter().any(|p| grown.at.contains(p))
         {
@@ -1134,8 +1141,8 @@ fn distance_to(p: Vec3, body: &Body, to: crate::distance::Members) -> Result<f64
 /// [`touch_of`]; edges that share a vertex are one line (a cut across a join of its faces). It
 /// is reached where any point of it lies within [`touch_of`] of the faces of `grown`, so a line
 /// `grown` meets over part of its length (a wall narrower than its floor) is reached. Each line
-/// by the indices of its edges in `cut`.
-fn unmet_cuts(grown: &Body, other: &Body, cut: &Body) -> Result<Vec<Vec<usize>>> {
+/// by the indices of its edges in `cut`; and whether any line is reached.
+fn unmet_cuts(grown: &Body, other: &Body, cut: &Body) -> Result<(Vec<Vec<usize>>, bool)> {
     use crate::distance::Members;
     let touch = touch_of(other).max(touch_of(grown));
     let sides = boundary(other)?.ids;
@@ -1165,14 +1172,25 @@ fn unmet_cuts(grown: &Body, other: &Body, cut: &Body) -> Result<Vec<Vec<usize>>>
         lines.push((edges, ends));
     }
     let faces: Vec<usize> = (0..grown.face_count()).collect();
-    let mut unmet = Vec::new();
+    let (mut unmet, mut reached) = (Vec::new(), false);
     for (line, _) in lines {
         let reach = crate::distance::edges_closest(cut, &line, grown, Members::Faces(&faces))?.ok_or_else(unmeasured)?;
         if reach.distance > touch {
             unmet.push(line);
+        } else {
+            reached = true;
         }
     }
-    Ok(unmet)
+    Ok((unmet, reached))
+}
+
+/// Whether a boundary edge of `grown` lies on or ends at `other`, within [`touch_of`]: also along
+/// `other`'s own side, where it is cut along no line ([`unmet_cuts`]).
+fn ends_on(grown: &Body, other: &Body) -> Result<bool> {
+    let faces: Vec<usize> = (0..other.face_count()).collect();
+    let ends = boundary(grown)?.ids;
+    let reach = crate::distance::edges_closest(grown, &ends, other, crate::distance::Members::Faces(&faces))?.ok_or_else(unmeasured)?;
+    Ok(reach.distance <= touch_of(other).max(touch_of(grown)))
 }
 
 /// The side of `x` (its boundary `rim`) facing the line `line` of `cut` ([`unmet_cuts`]): of
@@ -2828,7 +2846,7 @@ mod tests {
         let plus = boundary(&a).unwrap().edges.iter().map(|(mid, _)| *mid).find(|mid| mid.x > 4.9).unwrap();
         let grown = Grown { body: crate::extend_surface(&a, &[plus], &natural(ExtendLimit::UpTo(&on_floor))).unwrap(), at: vec![plus] };
         let cut = cut_by(&floor, &SplitTool::Face { body: &grown.body, face: 0 }, TrimKeep::Side(Vec3::new(0.0, 5.0, 0.0)), true, "first").unwrap();
-        assert_eq!(unmet_cuts(&grown.body, &floor, &cut).unwrap().len(), 1, "the floor's cut under the −x end is unmet");
+        assert_eq!(unmet_cuts(&grown.body, &floor, &cut).unwrap().0.len(), 1, "the floor's cut under the −x end is unmet");
         let below = SplitTool::Plane(Plane::new(Vec3::new(0.0, 0.0, -4.5), Vec3::X, Vec3::Y).unwrap());
         let target = Target { one: true, tool: &below, sheet: &floor };
         let (ta, tf, note) = every_short_side(&a, &grown, &target, &floor, cut.clone(), None, ShortSides::Every, "second").unwrap();
@@ -2871,6 +2889,46 @@ mod tests {
         assert!(rel(area(&ta), want) < 1e-6, "arch {} against {want}", area(&ta));
         let note = note.iter().find_map(FurtherSide::note).unwrap();
         assert!(note.contains("the second surface is extended at one side only: its side at (-4.330, 5.000, 6.500)"), "{note}");
+    }
+
+    /// The side nearest the other's surface is not grown where it would come down beside the other
+    /// sheet and meet nothing, while another side meets it (#36215); in either order.
+    /// - The arch of radius 5 about z = 0, y 2…8, from 20° to 150°, over a floor z = −5/2 that ends
+    ///   at x = −5/2: its circle reaches the floor's plane at −30° and 210°, x = ±(5/2)√3 ≈ ±4.330, so the
+    ///   20° end, the nearer one, comes down beside the floor. The arch runs on from 150° to 210°
+    ///   alone: 5 × 190° × 6 = 30 × 19π/18, and the floor, x −20…−5/2 and y 0…10, keeps
+    ///   (20 − (5/2)√3) × 10. With a floor whose own side is where the 20° end lands, x −20…(5/2)√3,
+    ///   that end meets the side and stays grown: 5 × 240° × 6 = 40π.
+    /// - The square of side 12√2 in the plane y = 20 standing on its corner (0, 2) in x and z, its two
+    ///   lower sides as near the floor z = 0. Only the left one is over the floor x −40…−5, y 0…40. It
+    ///   runs on square to itself by 2√2 at the corner and 14√2 at the far end: 288 + 12√2 × 8√2 = 480,
+    ///   and the floor keeps 35 × 20.
+    #[test]
+    fn a_side_that_would_come_down_beside_the_other_sheet_is_not_grown() {
+        let flat = |z: f64| Plane::new(Vec3::new(0.0, 0.0, z), Vec3::X, Vec3::Y).unwrap();
+        let foot = 2.5 * 3.0_f64.sqrt();
+        let ends = arch(0.0, &[(PI / 9.0, 13.0 * PI / 18.0)]);
+        let h = 0.5_f64.sqrt();
+        let square = rect(&Plane::new(Vec3::new(0.0, 20.0, 2.0), Vec3::new(h, 0.0, h), Vec3::new(-h, 0.0, h)).unwrap(), 0.0, 0.0, 12.0 / h, 12.0 / h);
+        let (top, kept) = (Vec3::new(0.0, 5.0, 5.0), Vec3::new(-10.0, 5.0, -2.5));
+        let cases = [
+            ("arch beside", &ends, rect(&flat(-2.5), -20.0, 0.0, -2.5, 10.0), top, kept, 30.0 * 19.0 * PI / 18.0, 10.0 * (20.0 - foot)),
+            ("arch on its side", &ends, rect(&flat(-2.5), -20.0, 0.0, foot, 10.0), top, kept, 40.0 * PI, 10.0 * (20.0 - foot)),
+            ("square", &square, rect(&flat(0.0), -40.0, 0.0, -5.0, 40.0), Vec3::new(0.0, 20.0, 14.0), Vec3::new(-39.0, 5.0, 0.0), 480.0, 700.0),
+        ];
+        for (what, x, floor, on_x, on_floor, want_x, want_floor) in &cases {
+            let (kx, kf) = (TrimKeep::Side(*on_x), TrimKeep::Side(*on_floor));
+            for swapped in [false, true] {
+                let (tx, tf) = if swapped {
+                    let (tf, tx) = mutual_trim(floor, x, kf, kx, true).unwrap();
+                    (tx, tf)
+                } else {
+                    mutual_trim(x, floor, kx, kf, true).unwrap()
+                };
+                assert!(rel(area(&tx), *want_x) < 1e-6, "{what}, swapped {swapped}: {} against {want_x}", area(&tx));
+                assert!(rel(area(&tf), *want_floor) < 1e-6, "{what}, swapped {swapped}: floor {} against {want_floor}", area(&tf));
+            }
+        }
     }
 
     /// The trim tells the further side it extends a surface at, and extends it at the nearest alone
