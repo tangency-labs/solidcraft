@@ -196,6 +196,7 @@ impl ExecutiveAccess<Handle> for Access {
             continued_cliffs: Vec::new(),
             wraps_past_both_ends: false,
             concave_overflow_trim: false,
+            end_rim_passed: false,
             across_cliff_join: false,
         })
     }
@@ -817,6 +818,8 @@ fn state() -> FilletExecutive<Handle> {
         roll_over_pass: false,
         seam_split: false,
         concave_overflow_trim: true,
+        end_rim_trim: false,
+        passed_end_rim: false,
         keep_edges: true,
         split_ends_at_notches: false,
         took_concave_overflow_trim: false,

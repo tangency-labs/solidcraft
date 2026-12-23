@@ -4064,6 +4064,22 @@ impl<'target> FilletSession<'target> {
         self.executive.concave_overflow_trim = on;
     }
 
+    /// Not the fork's (#32426): whether an open concave round whose rail leaves its face across
+    /// the rim beside the edge's end wall is trimmed by that rim's wall and the end wall
+    /// together. Off by default: a caller turns it on only to build again a blend that failed
+    /// after [`Self::passed_end_rim`], so every blend that builds without it keeps its faces.
+    /// Set it before [`Self::do_filleting`].
+    pub fn set_end_rim_trim(&mut self, on: bool) {
+        self.executive.end_rim_trim = on;
+    }
+
+    /// Whether a rail of this session's blends left its face across a rim that
+    /// [`Self::set_end_rim_trim`] would have trimmed it by, whatever the session's outcome.
+    #[must_use]
+    pub fn passed_end_rim(&self) -> bool {
+        self.executive.passed_end_rim
+    }
+
     /// Whether a lone round bigger than a face beside its edge keeps that face's far edge
     /// (`true`: the ball touches the edge and stays tangent to the other face,
     /// [`crate::blend::fillet_outline`]) or rolls past it on the face continued and is trimmed
@@ -7596,6 +7612,9 @@ impl crate::blend::fillet_solver::p5::RailClassificationContext for SessionRollO
     }
     fn trims_concave_overflow(&self) -> bool {
         self.executive.concave_overflow_trim
+    }
+    fn trims_end_rims(&self) -> bool {
+        self.executive.end_rim_trim
     }
     fn continued_cliff(&self, vertex: VertexId, edge: EdgeId) -> Option<FaceId> {
         use crate::blend::blend_corner::BlendCornerEvent;

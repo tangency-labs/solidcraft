@@ -1,0 +1,1 @@
+offset: Offset Face puts back a rib's foot round clipped by the block's end wall and rim, where it was refused (#32426)

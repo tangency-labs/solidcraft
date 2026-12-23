@@ -3907,14 +3907,37 @@ impl OffsetFacesExecutive {
         for f in crate::topology::brep::p1::faces(b, None)? {
             FollowedBlendMark::add(b, Some(EntityRef::Face(f)), MARK_BEFORE)?;
         }
-        let (status, code, comment) = {
+        let put_back = |k: &mut Kernel, b: &mut Brep, end_rims: bool| {
             let mut session = FilletSession::new(k, b)?;
+            session.set_end_rim_trim(end_rims);
             let status = session
                 .prepare_per_edge_solvers(k, &edges, &sizes, &sections, &solvers, 1, 1.0)
                 .and_then(|()| session.do_fillet(k));
             let info = session.error_info();
-            (status, info.code, info.comment.clone())
+            let (code, comment) = (info.code, info.comment.clone());
+            Ok((status, code, comment, session.passed_end_rim()))
         };
+        let log = k.blend_face_log.clone();
+        let mut done = b.with_rollback(
+            |b| put_back(k, b, false),
+            |r| !matches!(r, Ok((Err(_), _, _, true))),
+        )?;
+        // (not in the fork, #32426) blends that do not go back, a rail having left its face
+        // across the rim beside an end wall: tried again trimmed by both walls, as the blend
+        // was made. Where that fails too, the first failure is the answer
+        if matches!(&done, (Err(e), _, _, true) if !e.is_unported_or_cancelled()) {
+            let failed_log = std::mem::replace(&mut k.blend_face_log, log);
+            let again = b.with_rollback(
+                |b| put_back(k, b, true),
+                |r| matches!(r, Ok((Ok(()), _, _, _))),
+            );
+            match again {
+                Ok(made @ (Ok(()), _, _, _)) => done = made,
+                Ok((Err(e), _, _, _)) | Err(e) if e.is_cancelled() => return Err(e),
+                Ok(_) | Err(_) => k.blend_face_log = failed_log,
+            }
+        }
+        let (status, code, comment, _) = done;
         if let Err(e) = status {
             if e.is_unported_or_cancelled() {
                 return Err(e);

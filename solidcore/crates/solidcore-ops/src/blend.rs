@@ -1413,15 +1413,18 @@ impl ConcaveTrim {
     /// untouched body so the caller gets the pre-trim refusal (a named size, not a bare corner
     /// failure).
     fn run_or_retry<T>(f: impl Fn(&Self) -> Result<T>) -> Result<T> {
-        let trim = Self::on();
-        match f(&trim) {
-            Err(e)
-                if trim.taken.get() && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
-            {
-                f(&Self::with(false))
+        then_at_end_rims(|| {
+            let trim = Self::on();
+            match f(&trim) {
+                Err(e)
+                    if trim.taken.get()
+                        && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
+                {
+                    f(&Self::with(false))
+                }
+                other => other,
             }
-            other => other,
-        }
+        })
     }
 }
 
@@ -1989,6 +1992,7 @@ fn pass_on(
         }
         s.set_mark_corner_patches(p.patches);
         s.set_concave_overflow_trim(p.trim.on);
+        s.set_end_rim_trim(END_RIMS.with(std::cell::Cell::get) == EndRims::Trimmed);
         let call = SessionCall {
             corner,
             patches: p.patches,
@@ -2043,6 +2047,9 @@ fn pass_on(
         // [`blend_session`]'s retry
         if s.took_concave_overflow_trim() {
             p.trim.taken.set(true);
+        }
+        if s.passed_end_rim() && END_RIMS.with(std::cell::Cell::get) != EndRims::Off {
+            END_RIMS.with(|c| c.set(EndRims::Watching(true)));
         }
         if s.auto_turn_asked() {
             p.trim.auto_turn_asked.set(true);
@@ -3917,6 +3924,65 @@ fn with_seam_split<T>(state: SeamSplit, run: impl FnOnce() -> T) -> (T, SeamSpli
     (made, left)
 }
 
+/// (not upstream, #32426) Whether this thread's blends trim an open concave round by the rim
+/// beside its end wall ([`FilletSession::set_end_rim_trim`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EndRims {
+    /// Outside [`then_at_end_rims`]: no.
+    Off,
+    /// No, on the first try; `true` once a session's rail left its face across such a rim
+    /// ([`FilletSession::passed_end_rim`]).
+    Watching(bool),
+    /// Yes: the second try.
+    Trimmed,
+}
+
+thread_local! {
+    static END_RIMS: std::cell::Cell<EndRims> = const { std::cell::Cell::new(EndRims::Off) };
+}
+
+/// `run` as it is without the end-rim trim; only where all of it is refused, and a rail left
+/// its face across a rim beside an end wall, `run` again with the trim. Where that does not
+/// build either, the first refusal stands. So the trim changes no blend that builds without it.
+fn then_at_end_rims<T>(run: impl Fn() -> Result<T>) -> Result<T> {
+    struct Restore(EndRims);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            let _ = END_RIMS.try_with(|c| c.set(before));
+        }
+    }
+    if END_RIMS.with(std::cell::Cell::get) != EndRims::Off {
+        return run();
+    }
+    let _restore = Restore(EndRims::Off);
+    END_RIMS.with(|c| c.set(EndRims::Watching(false)));
+    let refused = match run() {
+        Err(e)
+            if !matches!(
+                e,
+                Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+            ) =>
+        {
+            e
+        }
+        done => return done,
+    };
+    if END_RIMS.with(std::cell::Cell::get) != EndRims::Watching(true) {
+        return Err(refused);
+    }
+    let note = crate::session::note();
+    END_RIMS.with(|c| c.set(EndRims::Trimmed));
+    match crate::attempts::run("ops.blend.end_rims", &run) {
+        Ok(made) => Ok(made),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Err(_) => {
+            crate::session::note_back(note);
+            Err(refused)
+        }
+    }
+}
+
 /// [`blend_impl`], `in_turn` saying whether it builds a turn of [`crossing_in_turns`]. Every
 /// route of [`blend_routes`] runs first as it does without the split; only where they all
 /// refuse and a session saw a round whose contact may cross a seam does the blend run again
@@ -3941,26 +4007,28 @@ fn blend_impl_in(
             body, order, kind, edges, sizes, edge_turns, setbacks, corners, options, in_turn, split,
         )
     };
-    if seam_split() != SeamSplit::Off {
-        return run();
-    }
-    match with_seam_split(SeamSplit::Watching(false), run) {
-        (Err(refused), SeamSplit::Watching(true))
-            if !matches!(
-                refused,
-                Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
-            ) =>
-        {
-            match with_seam_split(SeamSplit::Armed, run).0 {
-                Ok(made) => Ok(made),
-                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
-                    Err(e)
-                }
-                Err(_) => Err(refused),
-            }
+    then_at_end_rims(|| {
+        if seam_split() != SeamSplit::Off {
+            return run();
         }
-        (made, _) => made,
-    }
+        match with_seam_split(SeamSplit::Watching(false), run) {
+            (Err(refused), SeamSplit::Watching(true))
+                if !matches!(
+                    refused,
+                    Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+                ) =>
+            {
+                match with_seam_split(SeamSplit::Armed, run).0 {
+                    Ok(made) => Ok(made),
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => Err(e),
+                    Err(_) => Err(refused),
+                }
+            }
+            (made, _) => made,
+        }
+    })
 }
 
 /// The routes of [`blend_impl_in`], without the split's last try.

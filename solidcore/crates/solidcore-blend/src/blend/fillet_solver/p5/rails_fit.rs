@@ -101,6 +101,10 @@ pub struct RailsFit {
     /// walls a concave blend's run off its face is trimmed by (keep-surface overflow, only
     /// where [`RailClassificationContext::trims_concave_overflow`]).
     pub concave_overflow_trim: bool,
+    /// Not the fork's (#32426): a concave round's rail runs off its face across the rim beside
+    /// the edge's end wall ([`end_wall_past_rim`]), and was judged as if it did not, because
+    /// [`RailClassificationContext::trims_end_rims`] is off.
+    pub end_rim_passed: bool,
     /// Not the fork's (tangency-labs/solidcore#3466): whether a crossing in
     /// [`Self::continued_cliffs`] is a cliff join's rim (a corner's [`continued_cliff`]
     /// crossing), not a wall the concave overflow's trim found.
@@ -1165,6 +1169,7 @@ impl FilletSolver {
         let mut across_cliff_join = false;
         let mut wraps_past_both_ends = false;
         let mut concave_overflow_trim = false;
+        let mut end_rim_passed = false;
         let trims_concave_overflow = context.trims_concave_overflow();
         // the filleted edge (a rail that leaves its face across it is not leaving past a cliff)
         let filleted = match solver.solver().edgeuse(0)? {
@@ -1187,6 +1192,7 @@ impl FilletSolver {
                         continued_cliffs: Vec::new(),
                         wraps_past_both_ends: false,
                         concave_overflow_trim: false,
+                        end_rim_passed: false,
                         across_cliff_join: false,
                     },
                     passed_crossings,
@@ -1410,12 +1416,15 @@ impl FilletSolver {
                         }
 
                         // A rim can clip the end section even when the crossing projects
-                        // beyond the source edge. Record both walls before skipping that run.
+                        // beyond the source edge: both walls are recorded before that run is
+                        // skipped. Only in a blend's second try (`trims_end_rims`); the first
+                        // notes the rim and judges the run as it would without it, so a round
+                        // that builds that way keeps its faces.
                         if trims_concave_overflow
                             && !(j == 0 && j_last + 1 == n)
                             && !curve.is_closed(k, &natural, 0.0)?
                         {
-                            if let Some(walls) = concave_blend_walls_past(
+                            let walls = match concave_blend_walls_past(
                                 solver.solver(),
                                 k,
                                 target,
@@ -1424,14 +1433,24 @@ impl FilletSolver {
                                 &[leave],
                                 ivl.interval.evaluate(0.5),
                                 true,
-                            )? {
-                                concave_overflow_trim = true;
-                                for wall in walls {
-                                    if !continued_cliffs.contains(&wall) {
-                                        continued_cliffs.push(wall);
+                            ) {
+                                Ok(walls) => walls,
+                                Err(e) if e.is_cancelled() => return Err(e),
+                                // walls that cannot be read are none: the run is judged without
+                                Err(_) => None,
+                            };
+                            match walls {
+                                Some(walls) if context.trims_end_rims() => {
+                                    concave_overflow_trim = true;
+                                    for wall in walls {
+                                        if !continued_cliffs.contains(&wall) {
+                                            continued_cliffs.push(wall);
+                                        }
                                     }
+                                    continue;
                                 }
-                                continue;
+                                Some(_) => end_rim_passed = true,
+                                None => {}
                             }
                         }
                         if leaves_past_an_end(
@@ -1796,6 +1815,7 @@ impl FilletSolver {
                 continued_cliffs,
                 wraps_past_both_ends,
                 concave_overflow_trim,
+                end_rim_passed,
                 across_cliff_join,
             },
             passed_crossings,

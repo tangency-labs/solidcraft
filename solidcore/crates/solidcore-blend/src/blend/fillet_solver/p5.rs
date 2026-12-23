@@ -95,6 +95,13 @@ pub trait RailClassificationContext {
     fn trims_concave_overflow(&self) -> bool {
         true
     }
+    /// Not the fork's (#32426): whether an open concave round whose rail leaves its face across
+    /// the rim beside the edge's end wall is trimmed by both walls, where that run is otherwise
+    /// passed to the end or refused ([`RailsFit::end_rim_passed`]). The live session's says what
+    /// its caller set (`FilletSession::set_end_rim_trim`); off everywhere else.
+    fn trims_end_rims(&self) -> bool {
+        false
+    }
     /// The planar cliff closing this rim at the blend's joined endpoint.
     fn continued_cliff(
         &self,
