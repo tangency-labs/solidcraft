@@ -990,7 +990,9 @@ pub(super) struct DetourFaces<'b> {
 }
 
 /// [`DetourFaces`] of faces `fa` (A) and `fb` (B): `None` when B's surface is not a plane or
-/// a cone, or A has no certified net ([`net_of`]).
+/// a cone, or A has no certified net ([`net_of`], its bound proved: a blend or offset sheet
+/// built with "Certify geometry" off, or a weld bead's shaped end, only states one, and the
+/// strip's certificate rests on it).
 ///
 /// # Errors
 ///
@@ -1018,6 +1020,9 @@ pub(super) fn detour_faces<O: ClassObject + SolutionObject + Ord>(
     let Some(surface) = b.face(fa)?.surface.as_ref() else {
         return Ok(None);
     };
+    if !kept_bound_proved(surface) {
+        return Ok(None);
+    }
     let Some((net, net_bound)) = net_of(surface) else {
         return Ok(None);
     };
@@ -1528,14 +1533,10 @@ enum Far {
 /// A's net and its certified distance `ε` from A's surface: a B-spline surface is its own
 /// net, `ε` the bound of the definition it is kept as the net of (a round's, a corner's, a
 /// draft's, a section blend's or a sweep's) or 0 for a plain one; a procedural blend its
-/// net with the net's bound. `None` for every other kind, for a bound that is not a finite
-/// number at least 0, and for a bound that is stated, not proved
-/// ([`kept_bound_proved`]: a blend or offset sheet built with "Certify geometry" off, whose
-/// bound is a sampled estimate, or a weld bead's shaped end): the certificate rests on it.
+/// net with the net's bound. `None` for every other kind, and for a bound that is not a
+/// finite number at least 0. The bound may be stated, not proved: a caller whose decision
+/// needs a proved one asks [`kept_bound_proved`] itself ([`detour_faces`] does).
 pub fn net_of(surface: &Surface) -> Option<(BSplineSurface, f64)> {
-    if !kept_bound_proved(surface) {
-        return None;
-    }
     let net = match surface.kind() {
         SurfaceKind::BSpline(b) => b,
         SurfaceKind::ProceduralBlend(pb) => pb.net(),
