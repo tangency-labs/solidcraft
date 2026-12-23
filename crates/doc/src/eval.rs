@@ -3145,6 +3145,9 @@ pub(crate) struct UncheckedBuild {
     check_warning: Option<String>,
     /// Its warning as the cache keeps it (without the notes that follow the sketches).
     warning: Option<String>,
+    /// The rigor its bodies were built at: a certified preview's ([`Model::set_preview_certified`])
+    /// is not the design's. Their check keeps it.
+    rigor: kernel::rigor::Rigor,
 }
 
 /// Which cache key of a feature its new bodies were stamped with ([`ModelState::stamp`]).
@@ -13144,14 +13147,18 @@ impl Model {
                                 import_report: r.import_report.clone(),
                                 repair: r.repair.clone(),
                                 ms: r.ms,
-                                // Refused in line, OK's own build of it is run again certified.
-                                retry: feature_rigor(doc, f) == kernel::rigor::Rigor::Fast && self.preview == PreviewRigor::Off,
+                                // Refused in line, OK's own fast build of it is run again certified;
+                                // a certified preview's build is that run already.
+                                retry: build.rigor == kernel::rigor::Rigor::Fast && self.preview == PreviewRigor::Off,
                             };
                             let name = f.name.clone();
                             let pool = checks.threads();
                             // (a check that could not start beside the evaluation ran here: the
                             // feature is built and checked as usual instead)
-                            checks.start(i, f.id, key.whole, saved, failure, move || kernel::guard(&name, || run_kept(after, inputs, &pool))).is_ok()
+                            kernel::with_rigor(build.rigor, || {
+                                checks.start(i, f.id, key.whole, saved, failure, move || kernel::guard(&name, || run_kept(after, inputs, &pool)))
+                            })
+                            .is_ok()
                         }
                         None => !build.deferred,
                     };
@@ -13631,6 +13638,7 @@ impl Model {
                             stamped_by,
                             check_warning: check_warning.clone(),
                             warning: warning.clone(),
+                            rigor: ran_at,
                         })
                     });
                 let error = match r {
