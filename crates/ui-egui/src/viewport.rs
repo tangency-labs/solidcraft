@@ -5427,7 +5427,11 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
             std::collections::HashMap::new()
         };
         // Closed profiles are shaded (lifted off a face they may lie on); a failed sketch has none.
-        let lift = if lies_on_section(app, ss.plane.origin, ss.plane.normal()) { Vec3::ZERO } else { ss.plane.normal() * 0.01 };
+        let lift = if lies_on_section(app, ss.plane.origin, ss.plane.normal()) {
+            Vec3::ZERO
+        } else {
+            ss.plane.normal() * sketch_fill_lift(app.cam.half_height())
+        };
         let hidden = failed || app.session.visibility.hidden_profiles.contains(&sid) || ss.sketch.view.hide_profile;
         let profiles = if hidden { &[][..] } else { &ss.profiles[..] };
         let profile_fill = sc.color(if faded { faded_colour(c4(tk.profile_fill)) } else { c4(tk.profile_fill) });
@@ -10380,6 +10384,13 @@ fn hidden_face_outline(sc: &mut GpuScene, m: &solidcraft_engine::geom::Mesh, fac
             }
         }
     }
+}
+
+/// How far a sketch's profile fill is lifted off its plane, so that it shows over a face it lies
+/// on: 0.01 mm, and less in a view under 10 mm tall, where that would draw the fill visibly away
+/// from its outline when the plane is seen at a slant (#37727).
+fn sketch_fill_lift(half_height: f64) -> f64 {
+    (half_height * 0.002).min(0.01)
 }
 
 pub(crate) fn profile_fill(sc: &mut GpuScene, app: &SolveApp, sketch: u64, index: usize, fill: Color32, edge: Color32) {
@@ -30389,6 +30400,17 @@ mod grid_plane_tests {
             faded_ink * 4 < full_ink,
             "the grid still shows at full strength where the far plane cuts the ground: {faded_ink} against {full_ink}"
         );
+    }
+
+    /// #37727: a fill lifted 0.01 mm off a 0.002 mm profile was drawn five profiles away from its
+    /// outline. The lift is 0.002 of the half height, at most 0.01 mm, which it reaches at a half
+    /// height of 0.01 / 0.002 = 5 mm.
+    #[test]
+    fn a_profile_fills_lift_shrinks_with_a_close_view() {
+        assert_eq!(sketch_fill_lift(50.0), 0.01);
+        assert_eq!(sketch_fill_lift(5.0), 0.01);
+        // 0.001 * 0.002 = 0.000002 mm: a thousandth of a 0.002 mm profile.
+        assert!((sketch_fill_lift(0.001) - 2e-6).abs() < 1e-18);
     }
 
     /// An open sketch has its grid, on its own plane, whatever the Grid switch and the
