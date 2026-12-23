@@ -2704,10 +2704,11 @@ fn feature_items(s: &Session, p: &Value, cmd: &str) -> Result<Vec<Shown>> {
 
 fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "document.units";
-    let u = str_(p, "units").ok_or_else(|| bad(cmd, "`units` is required"))?;
-    if !["mm", "cm", "m", "in", "ft"].contains(&u) {
-        return Err(bad(cmd, "`units` must be mm, cm, m, in or ft"));
-    }
+    let u = match p.get("units") {
+        None => return Err(bad(cmd, "`units` is required")),
+        Some(Value::String(u)) if crate::schema::browser::DESIGN_UNITS.contains(&u.as_str()) => u.as_str(),
+        Some(other) => return Err(bad(cmd, format!("`units` {}", crate::schema::browser::DesignUnits::refusal(other)))),
+    };
     let old = s.doc.units.clone();
     let reply = |kept: Vec<String>| {
         serde_json::to_value(DocumentUnitsResult { units: u.to_string(), kept, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
@@ -6904,6 +6905,39 @@ mod tests {
         assert!(s.doc.param("n").is_some_and(|p| p.expr == "3"), "the count stays bare");
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(s.doc.units, "mm");
+    }
+
+    /// A units value the command cannot use is refused with what is wrong with it and the units it
+    /// takes: a number, a list or a flag is not text (it used to be called missing), and a unit
+    /// in the wrong letter case or with a space is named back as it was typed.
+    #[test]
+    fn a_design_units_value_that_cannot_be_used_is_refused_naming_the_cause_and_the_units() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5}));
+        let (undo, units) = (s.undo.len(), s.doc.units.clone());
+        let refused =
+            |s: &mut Session, p: Value| s.execute("document.units", &p).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("accepted: {p}"));
+        for (given, cause) in [
+            (json!({}), "is required"),
+            (json!({"units": null}), "(it is null)"),
+            (json!({"units": 5}), "(it is a number)"),
+            (json!({"units": true}), "(it is a true or false value)"),
+            (json!({"units": ["in"]}), "(it is a list)"),
+            (json!({"units": {"in": 1}}), "(it is an object)"),
+            (json!({"units": "MM"}), "(not `MM`)"),
+            (json!({"units": " mm"}), "(not ` mm`)"),
+            (json!({"units": "furlong"}), "(not `furlong`)"),
+            (json!({"units": ""}), "(not ``)"),
+        ] {
+            let message = refused(&mut s, given.clone());
+            assert!(message.contains(cause), "{given}: {message}");
+            assert!(cause == "is required" || message.contains("mm, cm, m, in, ft"), "the units it takes: {given}: {message}");
+        }
+        let long = refused(&mut s, json!({"units": "x".repeat(5000)}));
+        assert!(long.len() < 300, "a long value is not echoed whole: {} bytes", long.len());
+        assert_eq!((s.undo.len(), s.doc.units.clone()), (undo, units), "a refusal changes nothing");
+        run(&mut s, "document.units", json!({"units": "in"}));
+        assert_eq!(s.doc.units, "in");
     }
 
     /// A sum or a parameter with no unit typed straight into a feature is a length in the
