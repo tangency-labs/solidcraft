@@ -85,18 +85,16 @@ fn is_ring(s: &mut Session, outer: f64, faces: u64, edges: u64, what: &str) {
     assert_eq!((b["kernel"]["faces"].as_u64(), b["kernel"]["edges"].as_u64()), (Some(faces), Some(edges)), "{what}");
 }
 
-/// Opens `fixture` (saved by 0.69.0) and checks that it shows as saved (`outer`, 6 faces, 12 edges),
-/// that the rebuild says it came out differently and keeps the saved body, and that Undo shows it
-/// rebuilt with every step in place.
+/// Opens `fixture` and checks that it shows as the release saved it (`saved`), then as rebuilt here
+/// with every step in place: the shape is the same and only its faces differ (a turn's halves are one
+/// wall), so nothing is said to have come out differently.
 fn opened_and_rebuilt(fixture: &str, saved: impl Fn(&mut Session, &str)) -> Session {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(fixture);
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({"path": path}));
-    saved(&mut opened, "shown as 0.69.0 saved it at first");
+    saved(&mut opened, "shown as saved at first");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("A came out differently"), "{said}");
-    saved(&mut opened, "kept as saved");
-    run(&mut opened, "edit.undo", json!({}));
+    assert!(!said.contains("came out differently"), "{fixture}: {said}");
     for f in &opened.doc.features {
         assert_eq!(opened.model.result(f.id).and_then(|r| r.error.clone()), None, "{}", f.name);
     }
@@ -107,8 +105,8 @@ fn opened_and_rebuilt(fixture: &str, saved: impl Fn(&mut Session, &str)) -> Sess
 /// faces, 12 edges); joined here, each wall is one face with one seam (4 faces, 6 edges: two rims
 /// and a seam on each wall). Offset Face moved the whole wall from a pick on either half in
 /// 0.69.0, so its saved ring is the one built fresh here, radius 20 + 2 - 1 = 21. The saved offset
-/// names `B`'s half, a part of the turn that is one wall now, so it still finds that wall: Undo
-/// shows the same ring rebuilt.
+/// names `B`'s half, a part of the turn that is one wall now, so it still finds that wall and the
+/// design opens as the same ring rebuilt.
 #[test]
 fn half_rings_joined_and_offset_saved_by_0_69_0_keep_their_shape() {
     let mut fresh = Session::default();
