@@ -1,0 +1,20 @@
+{
+  "en": {
+    "timeline.separate_touching": "Separate Touching Pieces"
+  },
+  "de": {
+    "timeline.separate_touching": "Sich berührende Teile trennen"
+  },
+  "ja": {
+    "timeline.separate_touching": "接しているだけの部分を分離"
+  },
+  "zh": {
+    "timeline.separate_touching": "分离仅接触的部分"
+  },
+  "ko": {
+    "timeline.separate_touching": "맞닿기만 한 조각 분리"
+  },
+  "vi": {
+    "timeline.separate_touching": "Tách các phần chỉ chạm nhau"
+  }
+}
