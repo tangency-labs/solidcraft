@@ -34,12 +34,8 @@
 //! bodies themselves and leave them unchanged. While a failure callback is installed, the body
 //! is written before the call, so a failure reports it as it came in.
 
-use solidcore::curve::curve::CurveKind;
-use solidcore::curve::proximity::Overlap;
-use solidcore::geom::extent3d::Extent3d;
 use solidcore::kernel::Kernel;
 use solidcore::mass::integrator::properties::region_material;
-use solidcore::nurbs::b_spline_curve::p2::BoundingBoxRequest;
 use solidcore::query::brep::BrepQuery;
 use solidcore::topology::brep::p1 as bl;
 use solidcore::topology::brep::p1::SetRegionVoidType;
@@ -58,14 +54,13 @@ use solidcore::topology::edgeuse::p1::edge_is_lamina;
 use solidcore::topology::face::p2::{self as face_p2, face_side_regions};
 use solidcore::topology::topology_traverser::Marks;
 use solidcore::topology::{edge, Brep, EdgeId, FaceId, FaceuseId, RegionId, VertexId};
-use solidcore::Point3;
 
 use crate::body::{finish, finish_under, Body, Contract, Expect, Proof};
 use crate::error::status;
 use crate::history::{self, History, Made};
 use crate::order::{self, Order};
 use crate::pick::{self, Miss};
-use crate::session::{run_on, run_taking, with_body};
+use crate::session::{read_body, run_on, run_taking, with_body};
 use crate::{Error, Result};
 
 type Out<T> = std::result::Result<T, Error>;
@@ -251,176 +246,24 @@ pub fn open_edges(body: &Body) -> Result<Vec<usize>> {
     })
 }
 
-/// An edge lying along one two other faces share ([`edges_on_shared_edges`]), in record edge
-/// indices.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EdgeOnShared {
-    /// The edge.
-    pub edge: usize,
-    /// The edge of two other faces it lies along, the first such in record order.
-    pub shared: usize,
-}
-
-/// An edge of one face or more with what [`edges_on_shared_edges`] asks of it.
-struct Candidate {
-    /// Its record index.
-    index: usize,
-    id: EdgeId,
-    faces: Vec<FaceId>,
-    tolerance: f64,
-    /// Its curve's start.
-    start: Point3,
-    /// A box holding its curve.
-    holds: Extent3d,
-}
-
-impl Candidate {
-    fn shared(&self) -> bool {
-        self.faces.len() > 1
-    }
-}
+pub use solidcore::query::shared_edges::EdgeOnShared;
 
 /// The edges of `body` (`order` its record's) that lie whole along an edge two other faces share:
 /// where a third face, or a further pair, meets two that are already sewn. An edge joins at most
 /// two faces there, so a stitch leaves each such edge beside the shared one, open or joining a
-/// pair of its own. In record order; the body is only read.
-///
-/// "Along" is the kernel's proof ([`solidcore::curve::curve::Curve::certified_overlap`]: every
-/// point of each curve within the distance of the other), never a sample, over the whole of the
-/// edge; an edge it can't prove there, or whose curve doesn't evaluate, is not listed. The
-/// distance is the two edges' tolerances together; for an edge one face uses it is `reach` where
-/// that is more, the distance the stitch pairs edges at. Of two shared edges that lie along
-/// each other the later is the one listed. An edge of the faces beside the shared one (the far
-/// side of a strip narrower than the distance) is not another face's, and a face's own seam is
-/// no shared edge.
+/// pair of its own. In record edge indices and record order; the body is only read. The kernel
+/// says which ([`solidcore::query::shared_edges::edges_on_shared_edges`], by proof and never by a
+/// sample), `reach` being the distance the stitch pairs edges at.
 ///
 /// # Errors
 /// [`Error::Argument`] for a `reach` that is not finite and at least 0; the kernel's error.
 pub fn edges_on_shared_edges(body: &Body, order: &Order, reach: f64) -> Result<Vec<EdgeOnShared>> {
-    const CALL: &str = "stitch::edges_on_shared_edges";
     if !(reach.is_finite() && reach >= 0.0) {
         return Err(Error::Argument);
     }
-    with_body(CALL, body, |k, b| {
-        let mut edges = candidates(k, b, order)?;
-        // Swept along x, so that only edges whose boxes meet there are compared.
-        edges.sort_by(|a, c| a.start.x.total_cmp(&c.start.x));
-        let mut shared: Vec<&Candidate> = edges.iter().filter(|e| e.shared()).collect();
-        shared.sort_by(|a, c| a.holds.min.x.total_cmp(&c.holds.min.x));
-        let widest = edges.iter().fold(0.0_f64, |w, e| w.max(e.tolerance));
-        let mut ahead = shared.into_iter().peekable();
-        let mut near: Vec<&Candidate> = Vec::new();
-        let mut found = Vec::new();
-        for e in &edges {
-            k.check_cancelled(CALL)?;
-            let slack = reach.max(widest + e.tolerance);
-            while let Some(s) = ahead.next_if(|s| s.holds.min.x <= e.start.x + slack) {
-                near.push(s);
-            }
-            // The starts only grow, but the slack need not: no edge is let go within the most.
-            near.retain(|s| s.holds.max.x >= e.start.x - reach.max(2.0 * widest));
-            let mut on: Option<usize> = None;
-            for s in &near {
-                if on.is_some_and(|o| o <= s.index) || !lies_along(k, b, e, s, reach)? {
-                    continue;
-                }
-                // Along each other: the later is the one left beside the first.
-                if e.shared() && s.index > e.index && lies_along(k, b, s, e, reach)? {
-                    continue;
-                }
-                on = Some(s.index);
-            }
-            if let Some(shared) = on {
-                found.push(EdgeOnShared {
-                    edge: e.index,
-                    shared,
-                });
-            }
-        }
-        found.sort_by_key(|f| f.edge);
-        Ok(Ok(found))
+    read_body("stitch::edges_on_shared_edges", body, |k, b| {
+        solidcore::query::shared_edges::edges_on_shared_edges(k, b, &order.edges, reach).map(Ok)
     })?
-}
-
-/// The edges of `b` a face uses and whose curve can be proved to lie along another, but for a
-/// face's own seams.
-fn candidates(k: &Kernel, b: &Brep, order: &Order) -> solidcore::Result<Vec<Candidate>> {
-    let request = BoundingBoxRequest {
-        normal: true,
-        pseudo: false,
-        polar: false,
-    };
-    let mut out = Vec::new();
-    for (index, &id) in order.edges.iter().enumerate() {
-        let faces = edge::faces(b, id, None)?;
-        if faces.is_empty() || (faces.len() == 1 && !edge_is_lamina(b, id)?) {
-            continue;
-        }
-        let Some(curve) = edge::curve(b, id)? else {
-            continue;
-        };
-        // Nothing is proved of a composite curve, which has no evaluation of its own either.
-        if matches!(curve.kind(), CurveKind::Composite(_)) {
-            continue;
-        }
-        let Some(start) = known(curve.evaluate_point(k, edge::interval(b, id)?.min()))? else {
-            continue;
-        };
-        let bounds = solidcore::query::edge::calculate_bounding_box(k, b, id, request, false);
-        let Some(holds) = known(bounds)?.and_then(|b| b.normal) else {
-            continue;
-        };
-        out.push(Candidate {
-            index,
-            id,
-            faces,
-            tolerance: edge::tolerance(b, id)?,
-            start,
-            holds,
-        });
-    }
-    Ok(out)
-}
-
-/// `answer`, or `None` for a curve the kernel can't answer for; a stop is passed on.
-fn known<T>(answer: solidcore::Result<T>) -> solidcore::Result<Option<T>> {
-    match answer {
-        Ok(answer) => Ok(Some(answer)),
-        Err(e) if e.is_cancelled() => Err(e),
-        Err(_) => Ok(None),
-    }
-}
-
-/// Whether the whole of edge `e` is proved to lie along edge `s` of two other faces
-/// ([`edges_on_shared_edges`]).
-fn lies_along(
-    k: &Kernel,
-    b: &Brep,
-    e: &Candidate,
-    s: &Candidate,
-    reach: f64,
-) -> solidcore::Result<bool> {
-    let own = e.tolerance + s.tolerance;
-    let distance = if e.shared() { own } else { own.max(reach) };
-    if !(distance.is_finite() && distance > 0.0)
-        || e.faces.iter().any(|f| s.faces.contains(f))
-        || !s.holds.contains_point(e.start, distance)
-    {
-        return Ok(false);
-    }
-    let (Some(along), Some(onto)) = (edge::curve(b, e.id)?, edge::curve(b, s.id)?) else {
-        return Ok(false);
-    };
-    let whole = edge::interval(b, e.id)?;
-    let run =
-        match known(along.certified_overlap(k, &whole, onto, &edge::interval(b, s.id)?, distance))?
-        {
-            Some(Overlap::Proved(run)) => run,
-            Some(Overlap::Apart | Overlap::Unproved(_)) | None => return Ok(false),
-        };
-    // The run starts and ends at the edge's own ends where those lie on the other edge.
-    let [part, _] = run.intervals;
-    Ok(part.min() <= whole.min() && part.max() >= whole.max())
 }
 
 /// A body with no lamina edge that is a manifold solid but has no material region (a closed

@@ -341,6 +341,41 @@ fn shared_edge_note(locale: Locale, text: &str) -> Option<String> {
     Some(format!("{}{message}{}", found.before, found.after))
 }
 
+/// Each Stitch result said to remain open in `text`, with what the Stitch says after it, translated
+/// where it stands: a pattern of a Stitch says so of each of its results, joined as
+/// `append_warning` joins notes. `None` where there is none.
+fn stitch_results_open(locale: Locale, text: &str) -> Option<String> {
+    const JOIN: &str = "; ";
+    let (mut out, mut rest, mut changed) = (String::new(), text, false);
+    loop {
+        // One result's part of the text: up to the next one's.
+        let next = rest.find("; Stitch result `");
+        let (one, more) = next.and_then(|at| rest.split_at_checked(at)).unwrap_or((rest, ""));
+        let translated = stitch_result_open(locale, one);
+        changed |= translated.is_some();
+        out.push_str(translated.as_deref().unwrap_or(one));
+        let Some(after) = more.strip_prefix(JOIN) else { break };
+        out.push_str(JOIN);
+        rest = after;
+    }
+    changed.then_some(out)
+}
+
+/// The one Stitch result `text` says remains open ([`stitch_results_open`]).
+fn stitch_result_open(locale: Locale, text: &str) -> Option<String> {
+    let (before, detail) = text.split_once("Stitch result `")?;
+    let (body, detail) = detail.rsplit_once("` remains open (boundary edges: ")?;
+    let (count, after) = detail.split_once(").")?;
+    let counted = !count.is_empty() && count.bytes().all(|c| c.is_ascii_digit()) && count.parse::<usize>().is_ok_and(|count| count > 0);
+    if body.is_empty() || !counted {
+        return None;
+    }
+    let body = locale.given_name(body);
+    let message = tr!(locale, "diagnostic.stitch_open_edges", body = &body, count = count);
+    let after = shared_edge_note(locale, after).unwrap_or_else(|| after.to_string());
+    Some(format!("{before}{message}{after}"))
+}
+
 /// The curve-pick errors refuse a cut or extrude when its saved curves no longer name exactly
 /// one profile. The engine has no catalog; translate them where they are shown. Generated
 /// sketch names follow the interface language, curve ids stay as the engine wrote them.
@@ -551,18 +586,8 @@ impl LocaleNames for Locale {
                 _ => self.format("diagnostic.lost_projections_more", &args),
             };
         }
-        if let Some((before, detail)) = text.split_once("Stitch result `")
-            && let Some((body, detail)) = detail.rsplit_once("` remains open (boundary edges: ")
-            && let Some((count, after)) = detail.split_once(").")
-            && !body.is_empty()
-            && !count.is_empty()
-            && count.bytes().all(|c| c.is_ascii_digit())
-            && count.parse::<usize>().is_ok_and(|count| count > 0)
-        {
-            let body = self.given_name(body);
-            let message = tr!(self, "diagnostic.stitch_open_edges", body = &body, count = count);
-            let after = shared_edge_note(self, after).unwrap_or_else(|| after.to_string());
-            return format!("{before}{message}{after}");
+        if let Some(message) = stitch_results_open(self, text) {
+            return message;
         }
         // The profile search reuses a close profile when an exact pick is gone. The engine keeps
         // the English wording; this warning is shown in the timeline, so translate it here.
@@ -1483,6 +1508,18 @@ mod tests {
                 assert_eq!(locale.diagnostic(&text), expected, "{language}");
                 assert!(!expected.contains("two") && expected.contains(at) && expected.contains(count), "{language}: {expected}");
             }
+        }
+        // A pattern of a Stitch says it of each result left open: each is translated as it is alone,
+        // and what stands around them is kept.
+        let other = "Stitch result `B (1)` remains open (boundary edges: 9).";
+        let text = format!("a warning; {open} {one}; {other} {several}; another warning");
+        assert_eq!(Locale::for_language("en").diagnostic(&text), text);
+        for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
+            let locale = Locale::for_language(language);
+            let alone = |said: String| locale.diagnostic(&said);
+            let expected = format!("a warning; {}; {}; another warning", alone(format!("{open} {one}")), alone(format!("{other} {several}")));
+            assert_eq!(locale.diagnostic(&text), expected, "{language}");
+            assert!(!expected.contains("remains open") && !expected.contains("two other faces"), "{language}: {expected}");
         }
     }
 

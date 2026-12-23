@@ -53,20 +53,26 @@ pub struct SharedEdgeParts<'a> {
 /// The first sentence of this module in `text`, whatever stands around it (a command's name, other
 /// warnings); `None` where it holds none.
 pub fn shared_edge_parts(text: &str) -> Option<SharedEdgeParts<'_>> {
-    let point_to = |rest: &'_ str, end: &str| -> Option<(usize, usize)> {
-        let at = rest.find(end)?;
-        let named = rest.get(..at)?;
-        (named.starts_with('(') && named.ends_with(')')).then_some((at, at + end.len()))
-    };
-    if let Some((before, rest)) = text.split_once(TRIM) {
-        let (at, end) = point_to(rest, TRIM_END)?;
-        return Some(SharedEdgeParts { before, said: SharedEdgeText::Trim, at: rest.get(..at)?, after: rest.get(end..)? });
-    }
-    let (head, rest) = text.split_once(ONE).or_else(|| text.split_once(SEVERAL))?;
+    [trim(text), stitch(text, ONE), stitch(text, SEVERAL)].into_iter().flatten().min_by_key(|p| p.before.len())
+}
+
+/// The point at the start of `text`, up to `end`, and what follows `end`.
+fn point_to<'a>(text: &'a str, end: &str) -> Option<(&'a str, &'a str)> {
+    text.split_once(end).filter(|(at, _)| at.starts_with('(') && at.ends_with(')'))
+}
+
+fn trim(text: &str) -> Option<SharedEdgeParts<'_>> {
+    let (before, rest) = text.split_once(TRIM)?;
+    let (at, after) = point_to(rest, TRIM_END)?;
+    Some(SharedEdgeParts { before, said: SharedEdgeText::Trim, at, after })
+}
+
+fn stitch<'a>(text: &'a str, said: &str) -> Option<SharedEdgeParts<'a>> {
+    let (head, rest) = text.split_once(said)?;
     let before = head.trim_end_matches(|c: char| c.is_ascii_digit());
     let count = head.get(before.len()..)?.parse().ok().filter(|n| *n > 0)?;
-    let (at, end) = point_to(rest, STITCH_END)?;
-    Some(SharedEdgeParts { before, said: SharedEdgeText::Stitch(count), at: rest.get(..at)?, after: rest.get(end..)? })
+    let (at, after) = point_to(rest, STITCH_END)?;
+    Some(SharedEdgeParts { before, said: SharedEdgeText::Stitch(count), at, after })
 }
 
 #[cfg(test)]
@@ -102,6 +108,27 @@ mod tests {
             "the trimmed surfaces don't meet along an edge: they can't be stitched",
         ] {
             assert_eq!(shared_edge_parts(other), None, "{other}");
+        }
+    }
+
+    /// Of two sentences the first in the text is read, whichever they are, and what follows it
+    /// holds the second.
+    #[test]
+    fn the_first_of_two_sentences_is_read_first() {
+        let at = Vec3::new(0.0, 0.0, 10.0);
+        let all = [
+            (stitch_shared_edges(1, at), SharedEdgeText::Stitch(1)),
+            (stitch_shared_edges(2, at), SharedEdgeText::Stitch(2)),
+            (trim_shared_edge(at), SharedEdgeText::Trim),
+        ];
+        for (first, said) in &all {
+            for (second, then) in &all {
+                let text = format!("{first}; {second}");
+                let found = shared_edge_parts(&text).unwrap();
+                assert_eq!((found.before, found.said), ("", *said), "{text}");
+                let next = shared_edge_parts(found.after).unwrap();
+                assert_eq!((next.before, next.said, next.after), ("; ", *then, ""), "{text}");
+            }
         }
     }
 }
