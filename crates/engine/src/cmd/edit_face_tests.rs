@@ -592,13 +592,14 @@ fn a_convert_put_before_a_saved_freeform_edit_keeps_its_shape() {
     }
 }
 
-/// A plane whose net can't be all of it after a conversion says so, twice. A 60° sector (radius 10)
-/// cut from a quarter disc has an arc cut from a longer one: a rational arc of 90° with weights
-/// 1, 1/√2, 1 has a smaller weight inside it than at its end, so the cut arc's end weights differ,
-/// and the net, which has even ones, runs along the arc at another pace. Edit Face takes the
-/// sector's net before (3 by 2 points). Convert to NURBS put before that edit replies
-/// `trimmed: true` and keeps the area (π·10²/6 = 52.360 mm²), and the edit then fails, naming the
-/// trim and the conversion.
+/// A plane whose net can't be all of it after a conversion says so, twice. A 60° sector (radius 10,
+/// from 30° to 90°) cut from a quarter disc has an arc cut from a longer one: a rational arc of 90°
+/// with weights 1, 1/√2, 1 has a smaller weight inside it than at its end, so the cut arc's end
+/// weights differ, and the net, which has even ones, runs along the arc at another pace. Edit Face
+/// takes the sector's net before (2 by 3 points: the centre's row, then the arc's). Convert to NURBS
+/// put before that edit replies `trimmed: true` and keeps the area (π·10²/6 = 52.360 mm²), and the
+/// edit then fails, naming the trim and the conversion. (Edit Face refuses the other 60° sector, from
+/// 0° to 60°, before any conversion: #36725.)
 #[test]
 fn a_saved_edit_after_a_conversion_that_trims_its_face_says_so() {
     let mut s = Session::default();
@@ -608,13 +609,13 @@ fn a_saved_edit_after_a_conversion_that_trims_its_face_says_so() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "surface.patch", json!({"sketch": "S", "body_name": "P"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "T"}));
-    let cut = run(&mut s, "sketch.line", json!({"points": [[0, 0], ["20*cos(60)", "20*sin(60)"]]}))["curves"][0].clone();
+    let cut = run(&mut s, "sketch.line", json!({"points": [[0, 0], ["20*cos(30)", "20*sin(30)"]]}))["curves"][0].clone();
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "surface.extrude", json!({"sketch": "T", "curves": [cut], "distance": 5, "direction": "symmetric", "body_name": "W"}));
-    let face = json!([8, 4, 0]);
+    let face = json!([3, 6, 0]);
     run(&mut s, "surface.trim", json!({"body": "P", "tool": {"body": "W"}, "keep": face}));
     let net = run(&mut s, "model.control_net", json!({"body": "P", "face": face, "edit": true}));
-    assert_eq!((&net["count"], &net["trimmed"]), (&json!({"u": 3, "v": 2}), &json!(false)), "{net}");
+    assert_eq!((&net["count"], &net["trimmed"]), (&json!({"u": 2, "v": 3}), &json!(false)), "{net}");
     run(&mut s, "surface.edit_face", json!({"face": face, "body": "P", "moves": [{"at": [1, 1], "by": [0, 0, 2]}], "freeform": true}));
     let edit_at = s.doc.features.len() - 1;
     run(&mut s, "timeline.rollback", json!({"position": edit_at}));
