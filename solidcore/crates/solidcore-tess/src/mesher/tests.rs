@@ -1633,7 +1633,8 @@ fn the_chord_index_finds_a_chord_too_long_to_file_everywhere() {
 /// Every edge's gap is what measuring each of its nodes against every chord of its faces' other
 /// edges gives, to the last bit, though only edges whose boxes come near are measured and only the
 /// grid cells that can hold a chord in reach are searched: on bodies with holes, seams, coils and a
-/// thread, from the display's own reach (nearly every edge has nothing near) to half the body.
+/// thread, from the display's own reach (nearly every edge has nothing near) to half the body, and
+/// at a reach near the largest number there is.
 #[test]
 fn edge_gaps_are_those_of_every_chord_measured_directly() {
     use crate::fixtures::{fixture, size_of};
@@ -1654,7 +1655,7 @@ fn edge_gaps_are_those_of_every_chord_measured_directly() {
         let tol = 1e-3 * size_of(name);
         let rules = size::Rules { tol, max_len: f64::INFINITY, turn: None };
         let nodes: Vec<edges::Nodes> = (0..b.edges.len()).map(|e| edges::sample_edge(&b, e, &rules, f64::INFINITY).unwrap()).collect();
-        for reach in [2.0 * tol, 50.0 * tol, 500.0 * tol] {
+        for reach in [2.0 * tol, 50.0 * tol, 500.0 * tol, 8e307] {
             let gaps = edge_gaps(&b, &nodes, reach);
             let mut direct = vec![reach; nodes.len()];
             for f in &b.faces {
@@ -1695,7 +1696,9 @@ fn holes_out_of_reach_of_each_other_are_not_measured() {
     let all: Vec<usize> = (0..holes.len()).collect();
     let pairs = |reach: f64| {
         let boxes: Vec<EdgeBox> = holes.iter().map(|h| EdgeBox::new(h, reach)).collect();
-        near_edges(&all, &boxes)
+        let mut pairs = Vec::new();
+        near_edges(&all, &boxes, |_| true, |a, b| pairs.push((a, b)));
+        pairs
     };
     assert!(pairs(0.6).is_empty(), "{:?}", pairs(0.6));
     // Boxes, not circles: a diagonal neighbour's box is 6 away in both directions as well.
@@ -1703,6 +1706,48 @@ fn holes_out_of_reach_of_each_other_are_not_measured() {
     assert_eq!(near.len(), 2 * 20 * 19 + 2 * 19 * 19);
     let once: std::collections::BTreeSet<(usize, usize)> = near.iter().map(|&(a, b)| (a.min(b), a.max(b))).collect();
     assert_eq!(once.len(), near.len(), "each pair once");
+}
+
+/// Many short straight edges, all within the reach of each other, beside one round hole: only the
+/// hole is paired with them, once each, so the pairs grow with the edges, not with their square
+/// (3,600 square holes gave over 100 million pairs of straight edges, 1.6 GB, none of them used).
+/// The hole's number puts it first, amid and last in the sweep's order.
+#[test]
+fn straight_edges_are_not_paired_with_each_other() {
+    let square = |x: f64, y: f64| {
+        let c = [Vec3::new(x, y, 0.0), Vec3::new(x + 0.02, y, 0.0), Vec3::new(x + 0.02, y + 0.02, 0.0), Vec3::new(x, y + 0.02, 0.0)];
+        [vec![c[0], c[1]], vec![c[1], c[2]], vec![c[2], c[3]], vec![c[3], c[0]]]
+    };
+    let sides: Vec<Vec<Vec3>> = (0..900).flat_map(|i| square(0.08 * f64::from(i % 30), 0.08 * f64::from(i / 30))).collect();
+    for at in [-2.0, 1.2, 4.4] {
+        let hole: Vec<Vec3> = (0..=24).map(|i| f64::from(i) * std::f64::consts::TAU / 24.0).map(|a| Vec3::new(at + det::cos(a), 1.2 + det::sin(a), 0.0)).collect();
+        let boxes: Vec<EdgeBox> = sides.iter().chain([&hole]).map(|e| EdgeBox::new(e, 10.0)).collect();
+        let (all, round) = ((0..boxes.len()).collect::<Vec<usize>>(), sides.len());
+        let mut met = vec![0; sides.len()];
+        near_edges(&all, &boxes, |e| e == round, |a, b| {
+            assert!((a == round) != (b == round), "{a} and {b}");
+            met[a.min(b)] += 1;
+        });
+        assert!(met.iter().all(|&n| n == 1), "hole at {at}: every side once");
+    }
+}
+
+/// However large the reach, a point's search takes in at most four cells along each axis: the reach
+/// is no more than one cell. At 8e307 the range was once worked out as a length, overflowed, and
+/// ran over every cell there is.
+#[test]
+fn a_search_takes_in_few_cells_at_any_reach() {
+    let line = edges::Nodes { points: vec![Vec3::new(-20.0, 3.0, 0.0), Vec3::new(20.0, 3.0, 0.0)], params: vec![0.0, 1.0], ..edges::Nodes::default() };
+    for reach in [1e-6, 0.5, 40.0, 1e100, 1e307, 8e307, 1.7e308, f64::MAX, f64::INFINITY] {
+        let index = ChordIndex::new(&[0], std::slice::from_ref(&line), reach);
+        for p in [Vec3::ZERO, Vec3::new(-19.0, 2.9, 7.0), Vec3::new(1e6, -1e6, 0.1)] {
+            for (from, to) in index.cells_near(p, reach) {
+                assert!((0..4).contains(&(to - from)), "reach {reach}, {p:?}: cells {from} to {to}");
+            }
+        }
+        let found = index.nearest(&[Vec3::ZERO], reach, |_| true);
+        assert_eq!(found, reach.min(3.0), "reach {reach}");
+    }
 }
 
 /// Each rule of a stopped chord shows in its excess alone: a chord within every other rule that

@@ -2962,19 +2962,16 @@ fn edge_gaps(b: &brep::Brep, nodes: &[edges::Nodes], reach: f64) -> Vec<f64> {
             continue;
         }
         // Each edge to measure, and every edge near one: the only chords that can be the nearest.
-        let (mut asking, mut near) = (Vec::new(), Vec::new());
-        for (e, k) in near_edges(&es, &boxes) {
-            if (curved(e) || curved(k)) && !meet(e, k) {
-                asking.extend([e, k].into_iter().filter(|&x| curved(x)));
+        let mut near = std::collections::BTreeSet::new();
+        near_edges(&es, &boxes, curved, |e, k| {
+            if !(near.contains(&e) && near.contains(&k)) && !meet(e, k) {
                 near.extend([e, k]);
             }
-        }
+        });
+        let near: Vec<usize> = near.into_iter().collect();
+        let asking: Vec<usize> = near.iter().copied().filter(|&e| curved(e)).collect();
         if asking.is_empty() {
             continue;
-        }
-        for list in [&mut asking, &mut near] {
-            list.sort_unstable();
-            list.dedup();
         }
         let index = ChordIndex::new(&near, nodes, reach);
         for e in asking {
@@ -3015,9 +3012,11 @@ impl EdgeBox {
     }
 }
 
-/// The pairs of `edges` whose boxes (indexed by edge) meet, each once: the boxes in order along
-/// the axis they spread over most, each against those that start before it ends.
-fn near_edges(edges: &[usize], boxes: &[EdgeBox]) -> Vec<(usize, usize)> {
+/// Gives `pair` each pair of `edges`, at least one of them `curved`, whose boxes (indexed by
+/// edge) meet, once: the boxes in order along the axis they spread over most, each against those
+/// that start before it ends. Two straight edges are not even compared, and no pair is kept: a
+/// face may have thousands of short straight edges all within the reach of each other.
+fn near_edges(edges: &[usize], boxes: &[EdgeBox], curved: impl Fn(usize) -> bool, mut pair: impl FnMut(usize, usize)) {
     let mut order: Vec<(usize, EdgeBox)> = edges.iter().filter_map(|&e| boxes.get(e).map(|x| (e, *x))).collect();
     let along = |axis: usize, x: &EdgeBox| x.lo.get(axis).copied().unwrap_or(0.0);
     let spread = |axis: usize| {
@@ -3026,12 +3025,21 @@ fn near_edges(edges: &[usize], boxes: &[EdgeBox]) -> Vec<(usize, usize)> {
     };
     let axis = (0..3).max_by(|&i, &j| spread(i).total_cmp(&spread(j))).unwrap_or(0);
     order.sort_by(|(_, p), (_, q)| along(axis, p).total_cmp(&along(axis, q)));
-    let mut pairs = Vec::new();
+    let bent: Vec<(usize, EdgeBox)> = order.iter().copied().filter(|&(e, _)| curved(e)).collect();
+    // How many of `bent` come up to and with the edge at hand: a straight edge meets only the rest.
+    let mut passed = 0;
     for (i, (e, p)) in order.iter().enumerate() {
-        let after = order.iter().skip(i + 1).take_while(|(_, q)| along(axis, q) <= p.hi.get(axis).copied().unwrap_or(f64::INFINITY));
-        pairs.extend(after.filter(|(_, q)| p.meets(q)).map(|(k, _)| (*e, *k)));
+        let after = if curved(*e) {
+            passed += 1;
+            order.get(i + 1..)
+        } else {
+            bent.get(passed..)
+        };
+        let end = p.hi.get(axis).copied().unwrap_or(f64::INFINITY);
+        for (k, _) in after.unwrap_or_default().iter().take_while(|(_, q)| along(axis, q) <= end).filter(|(_, q)| p.meets(q)) {
+            pair(*e, *k);
+        }
     }
-    pairs
 }
 
 /// Most cells one chord is filed under in a [`ChordIndex`]: a chord is filed every half cell
@@ -3098,6 +3106,15 @@ impl ChordIndex {
         ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64, (p.z / cell).floor() as i64)
     }
 
+    /// The first and last cell along each axis that can hold a filing of a chord within `reach`
+    /// of `p`. A chord is filed every half cell, so its nearest point to `p` lies within a quarter
+    /// cell of a filing. Worked out in cells, of which the reach is at most one: a length could
+    /// overflow at a huge reach, and the range then be every cell there is.
+    fn cells_near(&self, p: Vec3, reach: f64) -> [(i64, i64); 3] {
+        let r = reach / self.cell + 0.2501;
+        [p.x, p.y, p.z].map(|x| ((x / self.cell - r).floor() as i64, (x / self.cell + r).floor() as i64))
+    }
+
     /// The least distance, up to `reach`, from one of `points` to a chord whose edge `keep` takes.
     fn nearest(&self, points: &[Vec3], reach: f64, keep: impl Fn(usize) -> bool) -> f64 {
         let to_chord = |p: Vec3, a: Vec3, b: Vec3| {
@@ -3111,19 +3128,15 @@ impl ChordIndex {
                 (a + d * (along / d.dot(d)) - p).length()
             }
         };
-        // A chord is filed every half cell, so its nearest point to `p` lies within a quarter cell
-        // of a filing: only the cells this near `p` can hold a chord within the reach.
-        let r = reach + 0.2501 * self.cell;
-        let around = Vec3::new(r, r, r);
         let mut gap = reach;
         for &p in points {
             for &(a, b, _) in self.long.iter().filter_map(|&c| self.chords.get(c)).filter(|ch| keep(ch.2)) {
                 gap = gap.min(to_chord(p, a, b));
             }
-            let (from, to) = (Self::key(self.cell, p - around), Self::key(self.cell, p + around));
-            for i in from.0..=to.0 {
-                for j in from.1..=to.1 {
-                    for k in from.2..=to.2 {
+            let [x, y, z] = self.cells_near(p, reach);
+            for i in x.0..=x.1 {
+                for j in y.0..=y.1 {
+                    for k in z.0..=z.1 {
                         for &c in self.grid.get(&(i, j, k)).map_or(&[][..], |v| &v[..]) {
                             if let Some(&(a, b, _)) = self.chords.get(c).filter(|ch| keep(ch.2)) {
                                 gap = gap.min(to_chord(p, a, b));
