@@ -19,7 +19,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use solidcore::boolean::apart::{union_if_apart, Apart};
 use solidcore::boolean::api_brep::{self as sm, Boolean2dOutcome};
 use solidcore::boolean::merge::MergeOptions;
-use solidcore::boolean::operand_tolerances::{matched_tolerances, sized_tolerances};
+use solidcore::boolean::operand_tolerances::{
+    matched_tolerances, sized_tolerances, CarriedTolerance,
+};
 use solidcore::error::boolean::BooleanFailure;
 use solidcore::error::topology::TopologyFailure;
 use solidcore::error::Reason;
@@ -31,6 +33,7 @@ use solidcore::primitive::primitive_creation::p1::Boolean2d;
 use solidcore::query::self_intersection::{
     face_boxes, find_non_adjacent_crossing, SelfIntersectionProbeOptions, DEFAULT_MAX_PAIR_TESTS,
 };
+use solidcore::surface::surface::SurfaceKind;
 use solidcore::topology::api_files::rebuild_native;
 use solidcore::topology::brep::p3::{
     brep_copy, brep_copy_with_source_map, collapse_proved_coincident_two_edge_faces,
@@ -98,9 +101,12 @@ fn finished(k: &mut Kernel, r: Brep, expect: Expect, contract: Contract) -> Kern
 /// elsewhere tolerances only grow. Without it, the validity check of [`finished`] refuses a
 /// sound result for a sub-micron gap. Either can itself fail with the kernel's error, which
 /// then comes back in place of the [`Error::NotSolidBecause`] the check would have given.
-fn after_boolean(k: &mut Kernel, r: &mut Brep) -> KernelResult<()> {
+/// Last, a tolerance `carried` in by an operand is made one the result's own allows
+/// ([`CarriedTolerance::cover`]).
+fn after_boolean(k: &mut Kernel, r: &mut Brep, carried: CarriedTolerance) -> KernelResult<()> {
     shrink_folded_faces(k, r)?;
     update_tolerances_after_boolean(k, r)?;
+    carried.cover(k, r)?;
     collapse_proved_coincident_two_edge_faces(k, r)?;
     Ok(())
 }
@@ -162,6 +168,29 @@ fn take(b: &Body) -> (Brep, Proof) {
     b.take_held()
 }
 
+/// Sets how the spheres of `b`'s faces take a point's latitude
+/// ([`Sphere::set_latitude_from_axis`](solidcore::surface::sphere::Sphere::set_latitude_from_axis)).
+fn latitudes_from_axis(b: &mut Brep, on: bool) -> KernelResult<()> {
+    for f in b.face_list().to_vec() {
+        if let Some(surface) = b.face_mut(f)?.surface.as_mut() {
+            if matches!(surface.kind(), SurfaceKind::Sphere(_)) {
+                if let SurfaceKind::Sphere(sphere) = surface.kind_mut() {
+                    sphere.set_latitude_from_axis(on);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `done` with its body's spheres taking a point's latitude as every other body's do.
+fn latitudes_put_back(mut done: Done) -> KernelResult<Done> {
+    if let Done::Body(b, _) = &mut done {
+        latitudes_from_axis(b, false)?;
+    }
+    Ok(done)
+}
+
 fn operation(op: BooleanOp) -> BooleanOperation {
     match op {
         BooleanOp::Union => BooleanOperation::Union,
@@ -201,11 +230,16 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
     // imprinted: refused here by that reason. Only here: inside a fillet or an offset the same
     // kernel failure stays the generic one their fallbacks act on.
     let not_imprinted = std::cell::Cell::new(None);
+    let from_axis = crate::session::latitude_from_axis();
     let d = run_taking("SmApiBoolean", &operands(&both), |k| {
         let [a, b] = &both;
         let mut operands = [take(a), take(b)];
         let expect = expect_of(k, &mut operands, contract)?;
         let [(mut ca, _), (mut cb, _)] = operands;
+        if from_axis {
+            latitudes_from_axis(&mut ca, true)?;
+            latitudes_from_axis(&mut cb, true)?;
+        }
         sized_tolerances(k, &mut ca, &mut cb)?;
         matched_tolerances(k, &mut ca, &mut cb)?;
         let primary_orig_slots = ca
@@ -214,6 +248,7 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
             .next_back()
             .map_or(0, |f| f.index().saturating_add(1));
         let witnesses = Witnesses::of(k, &ca, &cb, op, expect)?;
+        let carried = CarriedTolerance::of([&ca, &cb])?;
         let held = if op == BooleanOp::Union {
             Held::of(k, &[&ca, &cb], expect)?
         } else {
@@ -224,8 +259,16 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
         } else {
             sm::boolean_with_empty_crossing_diagnostic(k, ca, cb, operation(op))
         };
-        let done = finish_or_refute_empty(k, res, witnesses, expect, contract, primary_orig_slots)
-            .map(|d| held.refute(k, d));
+        let done = finish_or_refute_empty(
+            k,
+            res,
+            witnesses,
+            expect,
+            contract,
+            primary_orig_slots,
+            carried,
+        )
+        .map(|d| held.refute(k, d));
         if let Err(e) = &done {
             if matches!(
                 e.boolean_failure(),
@@ -233,6 +276,9 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
             ) {
                 not_imprinted.set(Some(e.operation()));
             }
+        }
+        if from_axis {
+            return latitudes_put_back(done?);
         }
         done
     });
@@ -421,8 +467,9 @@ fn union_pair(
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
     let held = Held::of(k, &[&a, &b], expect)?;
+    let carried = CarriedTolerance::of([&a, &b])?;
     let mut r = sm::boolean_union(k, a, b)?;
-    after_boolean(k, &mut r)?;
+    after_boolean(k, &mut r, carried)?;
     let done = finished(k, r, expect, contract)?;
     Ok(held.refute(k, done))
 }
@@ -437,8 +484,9 @@ fn union_pair_constrained(
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
     let held = Held::of(k, &[&a, &b], expect)?;
+    let carried = CarriedTolerance::of([&a, &b])?;
     let mut r = sm::boolean_union_constrained(k, a, b)?;
-    after_boolean(k, &mut r)?;
+    after_boolean(k, &mut r, carried)?;
     let done = finished(k, r, expect, contract)?;
     Ok(held.refute(k, done))
 }
@@ -520,8 +568,17 @@ fn intersect_pair(
         .next_back()
         .map_or(0, |f| f.index().saturating_add(1));
     let witnesses = Witnesses::of(k, &a, &b, BooleanOp::Intersect, expect)?;
+    let carried = CarriedTolerance::of([&a, &b])?;
     let res = sm::boolean_with_empty_crossing_diagnostic(k, a, b, operation(BooleanOp::Intersect));
-    finish_or_refute_empty(k, res, witnesses, expect, contract, primary_orig_slots)
+    finish_or_refute_empty(
+        k,
+        res,
+        witnesses,
+        expect,
+        contract,
+        primary_orig_slots,
+        carried,
+    )
 }
 
 /// Finishes a Boolean result, letting operand-vertex refutation (`EmptyRefuted`) keep priority
@@ -536,6 +593,7 @@ fn finish_or_refute_empty(
     expect: Expect,
     contract: Contract,
     primary_orig_slots: u32,
+    carried: CarriedTolerance,
 ) -> KernelResult<Done> {
     let (mut r, empty_crossing) = match res {
         Ok(r) => r,
@@ -555,9 +613,12 @@ fn finish_or_refute_empty(
         }
         Err(e) => return Err(e),
     };
-    after_boolean(k, &mut r)?;
+    after_boolean(k, &mut r, carried)?;
     match finish_under_or_keep(k, r, expect.touching(), contract)? {
-        Ok((b, outward)) => Ok(Done::Body(Box::new(b), outward)),
+        Ok((b, outward)) => Ok(match witnesses.tool_missed(k, &b, primary_orig_slots) {
+            Some(at) => Done::Refused(Error::ToolMissed { at }),
+            None => Done::Body(Box::new(b), outward),
+        }),
         Err((Error::Empty, _)) => {
             let done = witnesses.refute(k);
             if let (Done::Refused(Error::EmptyRefuted { .. }), Some(crossing)) =
@@ -643,13 +704,14 @@ struct WitnessCheck {
     material: bool,
 }
 
-/// The witness checks held across a boolean so an empty answer can be verified.
-struct Witnesses(Vec<WitnessCheck>);
+/// The witness checks held across a boolean so an empty answer can be verified, and the second
+/// operand's vertices, which verify an answer that is the first operand whole.
+struct Witnesses(Vec<WitnessCheck>, Vec<([f64; 3], f64)>);
 
 impl Witnesses {
     fn of(k: &Kernel, a: &Brep, b: &Brep, op: BooleanOp, expect: Expect) -> KernelResult<Self> {
         if !expect.solid() {
-            return Ok(Self(Vec::new()));
+            return Ok(Self(Vec::new(), Vec::new()));
         }
         let pairs: &[(&Brep, &Brep, bool)] = match op {
             BooleanOp::Union => &[],
@@ -664,7 +726,43 @@ impl Witnesses {
                 material,
             });
         }
-        Ok(Self(held))
+        let tool = match op {
+            BooleanOp::Union => Vec::new(),
+            BooleanOp::Subtract | BooleanOp::Intersect => vertices(k, b)?,
+        };
+        Ok(Self(held, tool))
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#37976): a vertex of the second operand strictly
+    /// inside the material of `result`, a difference or an intersection that holds no face but
+    /// the first operand's own (their slots are those below `primary_orig_slots`; the merge
+    /// gives a face it copies in or splits off a new one). Every point of the second operand's
+    /// boundary lies on the result's boundary or outside it, so such a vertex shows the
+    /// operands met and the merge took none of it: a ring cut by a coil that touched its bore
+    /// came back whole. A result with any other face is not looked at, so a cut that made one
+    /// pays nothing.
+    fn tool_missed(&self, k: &Kernel, result: &Brep, primary_orig_slots: u32) -> Option<[f64; 3]> {
+        if self.1.is_empty()
+            || result
+                .faces()
+                .ids()
+                .any(|f| f.index() >= primary_orig_slots)
+        {
+            return None;
+        }
+        self.1
+            .iter()
+            .zip(locate_points_with_tolerances(k, result, &self.1))
+            .find(|(_, l)| {
+                matches!(
+                    l,
+                    Ok(Located::InRegion {
+                        material: Some(true),
+                        ..
+                    })
+                )
+            })
+            .map(|(&(at, _), _)| at)
     }
 
     fn refute(self, k: &Kernel) -> Done {
@@ -856,13 +954,19 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
         return Err(Error::Argument);
     }
     usable("union_all", &bodies)?;
+    let from_axis = crate::session::latitude_from_axis();
     let d = run_taking("union_all", &operands(&bodies), |k| {
         let mut held: Vec<(Brep, Proof)> = bodies.iter().map(take).collect();
         let expect = expect_of(k, &mut held, contract)?;
-        let breps: Vec<Brep> = held.into_iter().map(|(b, _)| b).collect();
+        let mut breps: Vec<Brep> = held.into_iter().map(|(b, _)| b).collect();
+        if from_axis {
+            for b in &mut breps {
+                latitudes_from_axis(b, true)?;
+            }
+        }
         let kept = Held::of(k, &breps.iter().collect::<Vec<_>>(), expect)?;
         let booleans = AtomicBool::new(false);
-        match sm::union_all_breps_with(k, breps, |kernel, pairs| {
+        let done = match sm::union_all_breps_with(k, breps, |kernel, pairs| {
             crate::session::run_parallel(kernel, pairs, |wk, (a, b)| {
                 union_step(wk, a, b, &booleans)
             })
@@ -888,7 +992,11 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
                 Ok(kept.refute(k, done))
             }
             None => Ok(Done::Empty),
+        }?;
+        if from_axis {
+            return latitudes_put_back(done);
         }
+        Ok(done)
     })?;
     result(d, Err(Error::Empty))?.ok_or(Error::Empty)
 }
@@ -906,6 +1014,7 @@ fn union_step(
 ) -> KernelResult<Brep> {
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
+    let carried = CarriedTolerance::of([&a, &b])?;
     let mut r = match union_if_apart(k, a, b)? {
         Apart::United(r) => *r,
         Apart::NotProved(a, b) => {
@@ -913,7 +1022,7 @@ fn union_step(
             sm::boolean_union_constrained(k, *a, *b)?
         }
     };
-    after_boolean(k, &mut r)?;
+    after_boolean(k, &mut r, carried)?;
     Ok(r)
 }
 
@@ -1548,6 +1657,93 @@ mod tests {
         Body::from_record(&r, true).unwrap().0
     }
 
+    /// A unit cube at body tolerance `body`, the four edges of its bottom bowed 0.03 up off the
+    /// bottom's plane, at tolerance `wide` with their corners, as a file whose edges lie off
+    /// their faces is read. (A wide tolerance on an edge with no gap says nothing: the boolean
+    /// measures it again and gives it a small one.)
+    fn cube_with_wide_edges(at: [f64; 3], body: f64, wide: f64) -> Body {
+        let (mut r, _) = cube_at_tolerance(at, body).to_record().unwrap();
+        let bottom = |p: [f64; 3]| (p[2] - at[2]).abs() < 1e-9;
+        let points: Vec<[f64; 3]> = r.vertices.iter().map(|v| v.point).collect();
+        for e in &mut r.edges {
+            let [p, q] = e.vertices.map(|v| points[v as usize]);
+            if bottom(p) && bottom(q) {
+                let mid = [(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0, p[2] + 0.06];
+                let [t0, t1] = e.interval;
+                e.curve = solidcore_record::brep::Curve::Spline {
+                    knots: vec![t0, t0, t0, t1, t1, t1],
+                    points: vec![p, mid, q],
+                };
+                e.nurbs = None;
+                e.tolerance = wide;
+            }
+        }
+        r.vertices
+            .iter_mut()
+            .filter(|v| bottom(v.point))
+            .for_each(|v| v.tolerance = wide);
+        Body::from_record(&r, true).unwrap().0
+    }
+
+    /// A cube read at 0.003 with edges 0.08 wide stands through the top of a 10 x 10 x 10 box at
+    /// the default 0.00002, half in it: box less cube 999.5, both 0.5, either 1000.5, whichever
+    /// comes first. With the box first the result had the box's tolerance and the cube's edges,
+    /// which the check refuses (tangency-labs/solidcraft#32173).
+    #[test]
+    fn edges_as_wide_as_an_operand_allows_pass_the_check_in_the_result() {
+        all_fixes();
+        let block = || make_box([0.0; 3], [10.0; 3]).unwrap();
+        let part = || cube_with_wide_edges([4.5, 4.5, 9.5], 0.003, 0.08);
+        assert_eq!(part().check(CheckLevel::All).unwrap().failures, 0);
+        for (name, made, volume) in [
+            (
+                "box - part",
+                boolean(block(), part(), BooleanOp::Subtract),
+                999.5,
+            ),
+            (
+                "part - box",
+                boolean(part(), block(), BooleanOp::Subtract),
+                0.5,
+            ),
+            (
+                "box & part",
+                boolean(block(), part(), BooleanOp::Intersect),
+                0.5,
+            ),
+            ("copies &", intersect_copies(&block(), &part()), 0.5),
+            (
+                "box + part",
+                boolean(block(), part(), BooleanOp::Union),
+                1000.5,
+            ),
+            ("copies +", union_copies(&block(), &part()), 1000.5),
+            ("all", union_all(vec![block(), part()]).map(Some), 1000.5),
+        ] {
+            let r = made.unwrap().unwrap();
+            let check = r.check(CheckLevel::All).unwrap();
+            assert_eq!(check.failures, 0, "{name}: {check}");
+            let v = r.volume(1e-6).unwrap();
+            assert!((v - volume).abs() < 1e-6, "{name}: {v}");
+        }
+    }
+
+    /// Only a tolerance its own body allows is carried in: a cube at 0.00002 with edges 0.08 wide
+    /// fails the check by itself, and so does a box cut by it.
+    #[test]
+    fn edges_wider_than_their_own_body_allows_still_fail_the_check() {
+        all_fixes();
+        let block = make_box([0.0; 3], [10.0; 3]).unwrap();
+        let bad = cube_with_wide_edges([4.5, 4.5, 9.5], 2e-5, 0.08);
+        assert!(bad.check(CheckLevel::All).unwrap().failures > 0);
+        let refused = match boolean(block, bad, BooleanOp::Subtract) {
+            Ok(Some(r)) => r.check(CheckLevel::All).unwrap().failures > 0,
+            Ok(None) => false,
+            Err(_) => true,
+        };
+        assert!(refused);
+    }
+
     /// The vertices of a record as points, sorted, with their tolerances.
     fn sorted_vertices(r: &Record) -> Vec<([f64; 3], f64)> {
         let mut v: Vec<([f64; 3], f64)> =
@@ -1788,6 +1984,40 @@ mod tests {
         assert!((a.volume(1e-10).unwrap() - 1.0).abs() < 1e-9);
         assert!((overlap.volume(1e-10).unwrap() - 1.0).abs() < 1e-9);
         assert!((flush.volume(1e-10).unwrap() - 1.0).abs() < 1e-9);
+    }
+
+    /// solidcraft#37976: a result that is the first operand whole is refuted by a vertex of the
+    /// second strictly inside it, and by none that lies outside it or on its boundary. A result
+    /// with a face of its own is not looked at.
+    #[test]
+    fn a_whole_first_operand_is_refuted_by_a_tool_vertex_inside_it() {
+        all_fixes();
+        let block = make_box([0.0; 3], [4.0; 3]).unwrap();
+        // the tool's lowest z: its lower corners lie this high, inside the block's outline
+        let missed = |z: f64, op: BooleanOp, slots: Option<u32>| {
+            let tool = make_box([1.0, 1.0, z], [1.0, 1.0, 8.0]).unwrap();
+            session::run("tool_missed", |k| {
+                let a = block.lock();
+                let b = tool.lock();
+                let own = a.faces().ids().map(|f| f.index() + 1).max().unwrap();
+                let w = Witnesses::of(k, &a, &b, op, Expect::SOLID)?;
+                Ok(Some(w.tool_missed(k, &a, slots.unwrap_or(own))))
+            })
+            .unwrap()
+            .unwrap()
+        };
+        for op in [BooleanOp::Subtract, BooleanOp::Intersect] {
+            let at = missed(3.0, op, None).unwrap();
+            assert!((at[2] - 3.0).abs() < 1e-12, "{at:?}");
+            assert_eq!(missed(4.0, op, None), None, "on the block's top");
+            assert_eq!(missed(5.0, op, None), None, "over the block");
+            assert_eq!(
+                missed(3.0, op, Some(1)),
+                None,
+                "a result with its own faces"
+            );
+        }
+        assert_eq!(missed(3.0, BooleanOp::Union, None), None);
     }
 
     /// solidcraft#28340: an empty-result witness vertex carries its own 3D zone tolerance.
