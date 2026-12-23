@@ -1204,10 +1204,10 @@ pub fn faces_crossed_from(
         };
         let Some(g) = grown.as_ref().filter(|_| sides == ShortSides::Every) else { break faces };
         let taken = if faces.len() < 2 { picked.clone() } else { copied(solid, &faces)? };
-        let Some((on, first)) = crate::surface_trim::grown_on_for(sheet, g, &picked, &taken, at, further.is_none())? else { break faces };
+        let Some((on, side)) = crate::surface_trim::grown_on_for(sheet, g, &picked, &taken, at, further.is_none())? else { break faces };
         found = Some(faces);
         grown = Some(on);
-        further = further.or(Some(FurtherSide { surface: "first", at: Some(first), left_short: None, nearest_let_go: false, other_cut: true }));
+        further = further.or(Some(side));
     };
     if faces.len() < 2 {
         return Ok(None);
@@ -6580,7 +6580,9 @@ mod tests {
         let three = split(&strip, Vec3::new(1.0, 2.0, 0.0), across_x);
         for pick in [Vec3::new(0.0, -2.0, 0.0), Vec3::new(-2.0, 2.0, 0.0), Vec3::new(2.0, 2.0, 0.0)] {
             let (taken, further) = faces_crossed_from(&three, &arch, pick, top, true, ShortSides::Every).unwrap().expect("the faces under both feet");
-            assert!((further.unwrap().at.unwrap() - Vec3::new(5.0, 0.0, 1.0)).len() < 1e-9, "the foot at x > 0");
+            let further = further.unwrap();
+            assert!((further.at.unwrap() - Vec3::new(5.0, 0.0, 1.0)).len() < 1e-9, "the foot at x > 0");
+            assert!(!further.nearest_let_go, "both feet come down");
             assert_eq!(taken.face_count(), 3, "{pick:?}");
             let area = crate::measure(&taken).unwrap().area;
             assert!((area - 128.0).abs() < 1e-9, "{pick:?}: {area}");
@@ -6599,7 +6601,8 @@ mod tests {
     /// the farther one (#36215): radius 5 about z = 4, y −4…4, from −50° over the top to 150°, over a
     /// box x −20…2 with its top z = 0 split at y = 0. The −50° end comes down at x = 3, the other at
     /// x = −3, and one extension of both would wrap past a full turn. The farther end alone crosses
-    /// both halves of the top (22 × 8 = 176), and it is the side told, at (−5 cos 30°, 0, 6.5).
+    /// both halves of the top (22 × 8 = 176), and it is the side told, at (−5 cos 30°, 0, 6.5), with
+    /// the nearer one let go.
     #[test]
     fn faces_crossed_from_takes_the_faces_under_the_far_end_where_the_near_one_cant_come_down_too() {
         let bx = box_solid(Vec3::new(-20.0, -4.0, -10.0), Vec3::new(2.0, 4.0, 0.0)).unwrap();
@@ -6612,7 +6615,9 @@ mod tests {
             let (taken, further) = faces_crossed_from(&bx, &arch, pick, top, true, ShortSides::Every).unwrap().expect("both halves of the top");
             assert_eq!(taken.face_count(), 2, "{y}");
             assert!((crate::measure(&taken).unwrap().area - 176.0).abs() < 1e-9, "{y}");
-            assert!((further.unwrap().at.unwrap() - Vec3::new(-2.5 * 3.0_f64.sqrt(), 0.0, 6.5)).len() < 1e-9, "{y}");
+            let further = further.unwrap();
+            assert!((further.at.unwrap() - Vec3::new(-2.5 * 3.0_f64.sqrt(), 0.0, 6.5)).len() < 1e-9, "{y}");
+            assert!(further.nearest_let_go, "{y}: the nearer end stays up");
         }
     }
 
