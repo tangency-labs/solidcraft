@@ -1889,7 +1889,7 @@ fn a_tool_card_asks_for_the_width_its_row_of_footer_actions_needs() {
                 let panel = Panel::new("Fillet", egui::Id::unique("row_of_actions"), anchor, vp, side, frame)
                     .actions(ok, cancel)
                     .width(width)
-                    .grow_label(grow_key);
+                    .grow_label(grow_key, design);
                 panel.window(&ctx).show(&ctx, |ui| {
                     let heading = FeatureOptions {
                         icon: "fillet",
@@ -1958,8 +1958,10 @@ fn growing_card_width_settles_across_label_lengths_choices_and_display_scales() 
                         let side = crate::frame::Side::Right;
                         let anchor = egui::pos2(vp.right() - crate::SHELL_GAP, vp.top());
                         let frame = Panel::feature_frame(&ctx, layout, side);
-                        let mut panel =
-                            Panel::new("Plugin", window_id, anchor, vp, side, frame).actions("Run", "Cancel").width(width).grow_label(grow_key);
+                        let mut panel = Panel::new("Plugin", window_id, anchor, vp, side, frame)
+                            .actions("Run", "Cancel")
+                            .width(width)
+                            .grow_label(grow_key, t.form_card_width);
                         if with_scroll {
                             panel = panel.body_rows(4.0);
                         }
@@ -2014,6 +2016,52 @@ fn growing_card_width_settles_across_label_lengths_choices_and_display_scales() 
         }
     }
     assert!(failures.is_empty(), "FAILURES ({}):\n{}", failures.len(), failures.join("\n"));
+
+    // A growing card that starts wide (such as Equation Curve at 2x card width) keeps the wide
+    // 104 pt label column and 10 pt gutter for short labels, while a card whose pre-growth row
+    // width stays below the wide threshold (such as Frame at form_card_width + 2 * space_24)
+    // keeps the compact 70 pt label column and 8 pt gutter.
+    for (name, base_width, expected_label, expected_gap) in [
+        ("wide_card", t.form_card_width * 2.0, t.form_label_width + t.space_24 + t.space_10, t.space_10),
+        ("compact_plus_48", t.form_card_width + t.space_24 * 2.0, t.form_label_width, t.space_8),
+    ] {
+        let ctx = crate::test_support::context();
+        let window_id = egui::Id::unique(("wide_growing_baseline", name));
+        let grow_key = window_id.with("label_grow");
+        for _ in 0..3 {
+            registry::clear_handles();
+            let label_grow = ctx.data(|d| d.get_temp::<f32>(grow_key)).unwrap_or(0.0);
+            crate::test_support::raw_frame(&ctx, egui::RawInput { screen_rect: Some(vp), ..Default::default() }, |_| {
+                let side = crate::frame::Side::Right;
+                let anchor = egui::pos2(vp.right() - crate::SHELL_GAP, vp.top());
+                let frame = Panel::feature_frame(&ctx, crate::LayoutMode::Floating, side);
+                let panel = Panel::new("Wide", window_id, anchor, vp, side, frame)
+                    .actions("OK", "Cancel")
+                    .width(base_width + label_grow)
+                    .grow_label(grow_key, base_width);
+                panel.window(&ctx).show(&ctx, |ui| {
+                    let heading = FeatureOptions {
+                        icon: "fillet",
+                        title: "Wide",
+                        drag_key: "wide_baseline",
+                        moved: egui::Vec2::ZERO,
+                        docked: anchor,
+                        apply_label: None,
+                    };
+                    panel.feature(ui, heading, false, true, |ui| {
+                        let mut val = "10 mm".to_owned();
+                        row(ui, "X", |ui| field(ui, &mut val));
+                        ComputeStatus { text: None, busy: false, applying: false }
+                    });
+                });
+            });
+        }
+        let label_rect = registry::rect_of("dialog:label:X").unwrap();
+        let control_rect = registry::rect_of("dialog:control:X").unwrap();
+        let gap = control_rect.left() - label_rect.right();
+        assert!((label_rect.width() - expected_label).abs() < 0.5, "{name}: expected label {expected_label}, got {}", label_rect.width());
+        assert!((gap - expected_gap).abs() < 0.5, "{name}: expected gap {expected_gap}, got {gap}");
+    }
 }
 
 #[test]

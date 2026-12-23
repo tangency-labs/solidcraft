@@ -1517,12 +1517,13 @@ fn note_choice_width<'a>(ui: &Ui, options: impl Iterator<Item = &'a str>, lead: 
     if !(ui.is_visible() || ui.is_sizing_pass() || ui.ctx().will_discard()) {
         return;
     }
-    let Some(&key) = ui.stack().iter().find_map(|node| node.tags().get_downcast::<egui::Id>(super::layout::GROW_LABEL)) else {
+    let Some(grow) = ui.stack().iter().find_map(|node| node.tags().get_downcast::<super::layout::GrowLabel>(super::layout::GROW_LABEL)).copied()
+    else {
         return;
     };
     let options: Vec<&str> = options.map(solidcraft_ui_text::tr_label).collect();
     let needed = super::ContentWidth::dropdown(ui, &options) + lead;
-    let key = super::Panel::choice_needed_key(key);
+    let key = super::Panel::choice_needed_key(grow.key);
     let pass = ui.ctx().cumulative_pass_nr();
     ui.ctx().data_mut(|d| {
         let noted = match d.get_temp::<(u64, f32)>(key) {

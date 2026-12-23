@@ -3482,7 +3482,7 @@ fn docked_card<'a>(
     ctx.data_mut(|d| d.insert_temp(window_id.with(CARD_GROWN), width - t.form_card_width));
     let panel = ui_kit::Panel::new(title, window_id, anchor, drag_bounds, side, ui_kit::Panel::feature_frame(ctx, app.ui.layout, side))
         .width(width)
-        .grow_label(grow_key);
+        .grow_label(grow_key, t.form_card_width);
     Some((panel, drag_key, moved, docked))
 }
 
