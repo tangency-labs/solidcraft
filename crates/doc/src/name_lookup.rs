@@ -1755,10 +1755,24 @@ fn resuffixed_edge(b: &ModelBody, edge_faces: &[Vec<u32>], faces: &Names, wanted
         let (core, at) = crate::history_names::instance_suffix(&today);
         *stem_counts.entry((strip_piece(core).to_string(), at.to_string())).or_default() += 1;
     }
+    // The (face name, other face name) pairs whose listed neighbours all still border faces
+    // that answer to the name: what told the piece apart is all accounted for.
+    let mut bordered: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
     for (k, _) in wanted.match_indices('|') {
-        for part in [wanted.get(..k), wanted.get(k + 1..)].into_iter().flatten() {
+        let (Some(x), Some(y)) = (wanted.get(..k), wanted.get(k + 1..)) else { continue };
+        for (part, other) in [(x, y), (y, x)] {
             if qualified(part) {
                 resuffixed_cache.entry(part).or_insert_with(|| unique_resuffixed_on_body(faces, part));
+                let unmet = (0..faces.faces.len())
+                    .filter_map(|f| crate::history_names::qualifier_status(faces, f, part, other))
+                    .map(|s| s.missing)
+                    .reduce(|mut unmet, missing| {
+                        unmet.retain(|m| missing.contains(m));
+                        unmet
+                    });
+                if unmet.is_some_and(|unmet| unmet.is_empty()) {
+                    bordered.insert((part, other));
+                }
             }
         }
     }
@@ -1800,7 +1814,10 @@ fn resuffixed_edge(b: &ModelBody, edge_faces: &[Vec<u32>], faces: &Names, wanted
         let has_overlap = status.as_ref().is_some_and(|s| s.matched > 0 && !s.missing.iter().any(|m| crate::history_names::is_piece_role(m)));
         let unqualified_piece = || told_apart_by_index_only(x) && beside_index.get(f).copied().unwrap_or(false);
         if is_split {
-            return Some((true, has_overlap));
+            // A piece beside none of the listed neighbours is not the named one while the
+            // others are beside all of them: the pick alone would cross to the far side of a cut.
+            let elsewhere = status.as_ref().is_some_and(|s| s.matched == 0) && bordered.contains(&(x, other_face));
+            return (!elsewhere).then_some((true, has_overlap));
         }
         if qualified(own) || resuffixed_cache.get(x).copied().flatten() == Some(f) {
             return Some((true, has_overlap));

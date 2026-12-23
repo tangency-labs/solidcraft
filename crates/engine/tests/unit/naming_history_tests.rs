@@ -3621,3 +3621,35 @@ fn numbered_round_wall_rim_keeps_its_qualified_cap_on_reopen() {
     rim["edges"] = json!([[27, 15, 6], [33, 15, 6]]);
     assert!(reselect(&reopen(&saved), "Rim").is_some());
 }
+
+/// A chamfer or round saved on the edge right of a slot stays on that side. The slot moves past
+/// the pick and a second slot splits the right side: the pick now lies only on the left side,
+/// which the saved name's faces do not border, so the edge is asked for again.
+#[test]
+fn a_blend_on_one_side_of_a_slot_does_not_cross_to_the_other_when_its_side_is_split() {
+    // With size 2, what each takes off per mm of edge.
+    let round = 4.0 * (1.0 - std::f64::consts::PI / 4.0);
+    for (command, size, per_mm) in [("solid.chamfer", "distance", 2.0), ("solid.fillet", "radius", round)] {
+        let mut s = crate::session();
+        let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "name": "Plate"}));
+        let slot = |s: &mut Session, name: &str, x: f64, width: f64| {
+            let p = json!({"length": width, "width": 30, "height": 3, "corner": [x, 0, 7], "operation": "cut", "name": name});
+            run(s, "solid.box", p);
+        };
+        slot(&mut s, "Slot", 18.0, 4.0);
+        run(&mut s, command, json!({"edges": [[25, 30, 10]], size: 2, "name": "Blend"}));
+        assert_eq!(error(&s, "Blend"), None, "{command}");
+        run(&mut s, "timeline.roll_to", json!({"position": 2}));
+        slot(&mut s, "Second", 36.0, 2.0);
+        run(&mut s, "timeline.roll_to", json!({}));
+        // The pick lies on the piece between the slots, 14 mm long.
+        let between = volume(&mut s);
+        assert!((between - (12_000.0 - 360.0 - 180.0 - 14.0 * per_mm)).abs() < 1e-3, "{command}: {between}");
+        run(&mut s, "timeline.edit", json!({"feature": "Slot", "set": {"corner": [30, 0, 7]}}));
+        assert!(reselect(&s, "Blend").is_some(), "{command}: {:?}", error(&s, "Blend"));
+        // The plate less the two slots: nothing is blended.
+        let sharp = volume(&mut s);
+        assert!((sharp - (12_000.0 - 360.0 - 180.0)).abs() < 1e-6, "{command}: {sharp}");
+    }
+}
