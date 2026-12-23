@@ -787,7 +787,7 @@ fn stl_export_is_closed_where_faces_meet() {
     for name in ["BoxFillet", "CylHole"] {
         let body = &state.bodies.iter().find(|b| b.name == name).unwrap().body;
         let expected = solidcraft_kernel::measure(body).unwrap().volume;
-        for format in [solidcraft_io::Format::StlBinary, solidcraft_io::Format::StlAscii] {
+        for format in [solidcraft_io::Format::STL_BINARY, solidcraft_io::Format::STL_ASCII] {
             let bytes = solidcraft_io::export(&state, &[name.to_string()], format, name).unwrap();
             let tris = solidcraft_io::read_stl(&bytes).unwrap();
             let key = |p: [f32; 3]| p.map(f32::to_bits);
@@ -803,7 +803,7 @@ fn stl_export_is_closed_where_faces_meet() {
             let p = |v: [f32; 3]| Vec3::new(v[0] as f64, v[1] as f64, v[2] as f64);
             let v: f64 = tris.iter().map(|t| p(t[0]).dot(p(t[1]).cross(p(t[2]))) / 6.0).sum();
             assert!((v - expected).abs() <= expected * 1e-3, "{name} {format:?}: STL volume {v}, body {expected}");
-            let mf = solidcraft_io::export(&state, &[name.to_string()], solidcraft_io::Format::ThreeMf, name).unwrap();
+            let mf = solidcraft_io::export(&state, &[name.to_string()], solidcraft_io::Format::THREE_MF, name).unwrap();
             let (objs, _) = solidcraft_io::read_3mf(&mf).unwrap();
             assert_eq!(tris.len(), objs.iter().map(|o| o.triangles.len()).sum::<usize>(), "{name} {format:?}: STL and 3MF triangles");
         }
