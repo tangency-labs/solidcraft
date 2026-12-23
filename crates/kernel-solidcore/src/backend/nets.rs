@@ -319,6 +319,7 @@ fn convert_refused(r: ConvertRefusal) -> ConvertRefused {
         ConvertRefusal::NoFace { face, faces } => ConvertRefused::NoFace { face, faces },
         ConvertRefusal::Definition { face, kind } => ConvertRefused::Definition { face, kind },
         ConvertRefusal::NoForm { face, kind } => ConvertRefused::NoForm { face, kind },
+        ConvertRefusal::Check { tests } => ConvertRefused::Check(tests.join("; ")),
         // stopped work (cancelled, out of fuel) is passed on as stopped, not as a failure
         ConvertRefusal::Failed(e) if crate::body::ops_stopped(&e) => ConvertRefused::Stopped(e.to_string()),
         ConvertRefusal::Failed(e) => ConvertRefused::Failed(e.to_string()),
@@ -617,6 +618,9 @@ mod tests {
             assert_eq!(r.code(), "stopped");
         }
         assert!(matches!(super::convert_refused(ConvertRefusal::Failed(solidcore_ops::Error::Degenerate)), ConvertRefused::Failed(_)));
+        let fails = ConvertRefusal::Check { tests: vec!["SmFace::Test #1".into(), "SmEdge::Test #2".into()] };
+        let r = super::convert_refused(fails);
+        assert_eq!((r.clone(), r.code()), (ConvertRefused::Check("SmFace::Test #1; SmEdge::Test #2".into()), "check"));
         let points = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)];
         let mesh = crate::mesh_body(&points, &[[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]]).unwrap();
         let r = Solidcore.convert_to_nurbs(&mesh, &[0]).unwrap_err();

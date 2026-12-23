@@ -1,5 +1,6 @@
 use super::*;
 use crate::body::{make_box, make_cone, make_cylinder, make_sphere, make_torus};
+use crate::boolean::{boolean, BooleanOp};
 use crate::check::CheckLevel;
 use crate::surface_cvs::{face_edit_net, face_surface_net, FaceNet};
 use crate::sweep::{extrude, Curve as Profile, DraftCorner};
@@ -419,6 +420,214 @@ fn a_planar_face_with_an_arc_is_its_whole_rational_net() {
         let a = converted.face_area(&order, f, 1e-9).unwrap();
         assert!((a - 25.0 * PI).abs() <= 1e-6 * 25.0 * PI, "area {a}");
     }
+}
+
+/// The straight outline sides between `corners`, in order and closed, each ending `gap` past the
+/// corner the next starts at (along x): a sketch's lines meet at a corner only within its tolerance.
+fn outline(corners: &[[f64; 2]], gap: f64) -> Vec<Profile> {
+    let at = |i: usize| corners[i % corners.len()];
+    (0..corners.len())
+        .map(|i| {
+            let ([x0, y0], [x1, y1]) = (at(i), at(i + 1));
+            Profile::Line {
+                start: [x0, y0, 0.0],
+                end: [x1 + gap, y1, 0.0],
+            }
+        })
+        .collect()
+}
+
+/// The half circle of radius 5 round (`x`, 5) from the angle `from`, counter-clockwise.
+fn half_circle(x: f64, from: f64) -> Profile {
+    Profile::Arc {
+        center: [x, 5.0, 0.0],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 5.0,
+        start: from,
+        end: from + PI,
+    }
+}
+
+/// The triangle with two sides of 20 from the origin, `tip` degrees between them.
+fn thin(tip: f64) -> [[f64; 2]; 3] {
+    let (y, x) = (tip * PI / 180.0).sin_cos();
+    [[0.0, 0.0], [20.0, 0.0], [20.0 * x, 20.0 * y]]
+}
+
+/// A body with a converted flat face takes the next operation: a prism 8 mm tall is drilled through
+/// (a hole of radius r), joined to a post (2r square, 2 mm out of its top) and cut by a pocket (2r
+/// square, 3 mm into its top), once with its top converted and once with every face, and each volume
+/// is the outline's area times 8, less π r² 8, plus 8 r², less 12 r².
+///
+/// On the net of its edges the first three outlines' top has a corner whose two sides run on smoothly,
+/// or 0.1° off it, where the kernel's check refuses the surface: they are trimmed instead. The
+/// outlines: 15 by 10 with a half circle of radius 5 on the right (with r = 1, 1489.0265 mm³ after
+/// the hole), the slot with one on both ends, and the triangle (0, 0), (20, 0), (10, 15) with a fourth
+/// corner 0.1° off straight in its base (d = 10 tan 0.05° below its middle, half the angle on either
+/// side: 10 d more area). The triangles, tips of 1° to 60° between two sides of 20 (200 sin tip mm²),
+/// have ends of their sides 8e-10 mm apart at the corners, as a sketch leaves them: their net's
+/// collapsed side is one point all the same, and it is the face's whole net.
+#[test]
+fn a_body_with_a_converted_flat_face_takes_the_next_operation() {
+    let line = |start: [f64; 2], end: [f64; 2]| Profile::Line {
+        start: [start[0], start[1], 0.0],
+        end: [end[0], end[1], 0.0],
+    };
+    let (left, right) = ([[0.0, 10.0], [0.0, 0.0]], [[15.0, 0.0], [15.0, 10.0]]);
+    let round = vec![
+        line(left[0], left[1]),
+        line(left[1], right[0]),
+        half_circle(15.0, -PI / 2.0),
+        line(right[1], left[0]),
+    ];
+    let slot = vec![
+        line(left[1], right[0]),
+        half_circle(15.0, -PI / 2.0),
+        line(right[1], left[0]),
+        half_circle(0.0, PI / 2.0),
+    ];
+    let d = 10.0 * (0.05 * PI / 180.0).tan();
+    let straight = [[0.0, 0.0], [10.0, -d], [20.0, 0.0], [10.0, 15.0]];
+    let half = PI * 25.0 / 2.0;
+    let mut cases = vec![
+        (
+            "round end".to_owned(),
+            round,
+            150.0 + half,
+            [10.0, 5.0],
+            1.0,
+            true,
+        ),
+        (
+            "slot".to_owned(),
+            slot,
+            150.0 + 2.0 * half,
+            [7.0, 5.0],
+            1.0,
+            true,
+        ),
+        (
+            "0.1 degrees off straight".to_owned(),
+            outline(&straight, 0.0),
+            150.0 + 10.0 * d,
+            [10.0, 5.0],
+            1.0,
+            true,
+        ),
+    ];
+    for tip in [1.0, 5.0, 10.0, 30.0, 45.0, 60.0] {
+        let corners = thin(tip);
+        let middle = [0, 1].map(|c| corners.iter().map(|p| p[c]).sum::<f64>() / 3.0);
+        let area = 200.0 * (tip * PI / 180.0).sin();
+        // a third of the centroid's height over the base
+        let r = 20.0 * (tip * PI / 180.0).sin() / 9.0;
+        let name = format!("tip of {tip} degrees");
+        cases.push((name, outline(&corners, 8e-10), area, middle, r, false));
+    }
+    for (what, sides, area, [x, y], r, trimmed) in cases {
+        let up = [0.0, 0.0, 1.0];
+        let body = extrude(&sides, up, 8.0, 0.0, DraftCorner::Curvature, true).unwrap();
+        let (record, _) = body.to_record().unwrap();
+        let top = *ends(&record)
+            .iter()
+            .find(|&&f| top_of(&record, f) > 4.0)
+            .unwrap();
+        let all: Vec<usize> = (0..record.faces.len()).collect();
+        for faces in [&[top][..], &all[..]] {
+            let what = format!("{what}, {} converted", faces.len());
+            let (after, _) = convert_faces(&record, faces).unwrap();
+            let net = face_surface_net(&after, top, 1 << 16).unwrap();
+            assert_eq!(net.trimmed, trimmed, "{what}: {net:?}");
+            let converted = || Body::from_record(&after, true).unwrap().0;
+            let found = converted().check(CheckLevel::All).unwrap();
+            assert!(found.is_valid(), "{what}: {found}");
+            let square = |low: f64, high: f64| {
+                make_box([x - r, y - r, low], [2.0 * r, 2.0 * r, high - low]).unwrap()
+            };
+            let drill = make_cylinder([x, y, -1.0], r, 10.0).unwrap();
+            for (tool, op, more) in [
+                (drill, BooleanOp::Subtract, -PI * r * r * 8.0),
+                (square(7.0, 10.0), BooleanOp::Union, 8.0 * r * r),
+                (square(5.0, 9.0), BooleanOp::Subtract, -12.0 * r * r),
+            ] {
+                let made = boolean(converted(), tool, op)
+                    .unwrap_or_else(|e| panic!("{what}, {op:?}: {e}"))
+                    .unwrap();
+                let found = made.check(CheckLevel::All).unwrap();
+                assert!(found.is_valid(), "{what}, {op:?}: {found}");
+                let (v, want) = (made.volume(1e-9).unwrap(), area * 8.0 + more);
+                assert!(
+                    (v - want).abs() <= 1e-6 * want,
+                    "{what}, {op:?}: {v}, not {want}"
+                );
+            }
+        }
+    }
+}
+
+/// The height of a face square to z: that of its first vertex.
+fn top_of(record: &Brep, f: usize) -> f64 {
+    let Loop::Edges { edges } = &record.faces[f].loops[0] else {
+        panic!("a prism's end has edges")
+    };
+    let v = record.edges[edges[0].edge as usize].vertices[0];
+    record.vertices[v as usize].point[2]
+}
+
+/// The net of a triangle's three edges has its collapsed side in one point bit for bit, though the
+/// edges' ends lie 8e-10 mm apart there: the first point of the side's row, at the index it had. The
+/// other two points are the triangle's other corners, within that gap. A net Edit Face reads and a
+/// converted face's are the same one.
+#[test]
+fn a_triangle_s_collapsed_side_is_one_point() {
+    let corners = thin(60.0);
+    let up = [0.0, 0.0, 1.0];
+    let sides = outline(&corners, 8e-10);
+    let body = extrude(&sides, up, 8.0, 0.0, DraftCorner::Curvature, true).unwrap();
+    let (record, _) = body.to_record().unwrap();
+    let flat = ends(&record);
+    assert_eq!(flat.len(), 2);
+    let (counts, after) = keeps_the_edit_nets(&record, &flat, "triangle");
+    assert_eq!(counts, [2, 0]);
+    for f in flat {
+        for net in [
+            face_edit_net(&record, f, 1 << 16).unwrap().net,
+            face_surface_net(&after, f, 1 << 16).unwrap().net,
+        ] {
+            assert_eq!((net.rows, net.cols), (2, 2));
+            let [a, b, c, d] = net.points[..] else {
+                panic!("four points: {net:?}")
+            };
+            assert_eq!(a, b, "the collapsed side: {net:?}");
+            assert_eq!(net.ties, vec![vec![(0, 0), (0, 1)]]);
+            for [x, y] in corners {
+                let near = |p: &[f64; 3]| (p[0] - x).abs() < 2e-9 && (p[1] - y).abs() < 2e-9;
+                assert_eq!([a, c, d].iter().filter(|p| near(p)).count(), 1, "{net:?}");
+            }
+        }
+    }
+}
+
+/// A conversion that made a body fail a test it passed is refused, naming the test; one of a body
+/// that fails the same tests as it comes is not. A 10 mm cube, and that cube with a corner moved
+/// 0.5 mm off its three edges.
+#[test]
+fn a_result_that_fails_more_of_the_check_is_refused() {
+    let (cube, _) = faces_of(&make_box([0.0; 3], [10.0; 3]).unwrap(), "plane");
+    let mut moved = cube.clone();
+    moved.vertices[0].point[2] += 0.5;
+    let after = Body::from_record(&moved, true).unwrap().0;
+    let Err(ConvertRefusal::Check { tests }) = stays_valid(&cube, &after, &[]) else {
+        panic!("a corner off its edges passed")
+    };
+    assert!(
+        !tests.is_empty() && tests.iter().all(|t| t.contains("::Test #")),
+        "{tests:?}"
+    );
+    assert_eq!(stays_valid(&moved, &after, &[]), Ok(()));
+    let whole = Body::from_record(&cube, true).unwrap().0;
+    assert_eq!(stays_valid(&cube, &whole, &[]), Ok(()));
 }
 
 /// A cylinder label written without its NURBS form (as another producer may: its pcurves in the

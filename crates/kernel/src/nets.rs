@@ -103,7 +103,8 @@ pub fn edit_nets(body: &crate::Body, edits: &[FaceEdit], limits: &EditLimits) ->
 ///
 /// # Errors
 /// [`ConvertRefused`]: no faces, no such face, a blend or sweep face, a face with no exact NURBS
-/// form, a mesh body, the kernel's failure.
+/// form, a result that fails a test of the kernel's check the body passed, a mesh body, the
+/// kernel's failure.
 pub fn convert_to_nurbs(body: &crate::Body, faces: &[usize]) -> Result<(crate::Body, Vec<FaceConverted>), ConvertRefused> {
     crate::result_versions::mark_family(crate::result_versions::Family::Offset);
     match which(OpKind::ControlNets) {
