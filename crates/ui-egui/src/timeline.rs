@@ -941,6 +941,7 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     if !rule.many {
         v.extend(convert_blend_items(&feature.kind, id));
         v.extend(transfer_items(&feature.kind, id));
+        v.extend(kept_items(doc, id));
     }
     v.extend([
         Item::sep(),
@@ -1275,12 +1276,85 @@ pub(crate) fn tick_open_rebuild(app: &mut SolveApp, ctx: &egui::Context) {
     let said = app.session.settle_recheck(false);
     if !said.is_empty() {
         app.set_status(said.join(" "), false);
+        app.status_use_rebuilt = rebuilt_to_use(app);
     }
     if app.session.recheck_waiting() {
         // A design edited while it rebuilt is rebuilt again from a later idle frame, which nothing
         // else asks for.
         ctx.request_repaint_after(std::time::Duration::from_secs_f32(OPEN_REBUILD_IDLE));
     }
+}
+
+/// Whether a body of the design is kept as it was saved and there is a rebuilt one to use, for each
+/// of those the message names.
+fn rebuilt_to_use(app: &SolveApp) -> bool {
+    let bodies = app.session.rebuilt_to_use();
+    !bodies.is_empty() && app.status_rebuilt_bodies.iter().all(|b| bodies.contains(b))
+}
+
+/// The status line of an open whose `reply` says a body is kept as it was saved offers the
+/// rebuilt one.
+pub(crate) fn offer_rebuilt(app: &mut SolveApp, reply: &Value) {
+    let says = |w: &Value| w.as_str().is_some_and(|w| w.contains("The body as it was saved is kept"));
+    if reply.get("warnings").and_then(Value::as_array).and_then(|w| w.first()).is_some_and(says) {
+        app.status_use_rebuilt = rebuilt_to_use(app);
+        app.notice_frame.status_history = app.undo_history();
+    }
+}
+
+/// An edit of a feature before a body kept as it was saved changes nothing in the body shown: say
+/// so on the status line, with the button that shows the rebuilt body. However the edit was made
+/// (a dialog, a sketch, a parameter), it is seen in the design it left. An error the edit gave
+/// stays in front.
+pub(crate) fn tick_kept_bodies(app: &mut SolveApp) {
+    if app.kept_seen == Some((app.session.uid, app.session.revision)) {
+        return;
+    }
+    app.kept_seen = Some((app.session.uid, app.session.revision));
+    if app.offers_rebuilt() && !rebuilt_to_use(app) {
+        // Switched or undone: there is no rebuilt body to offer any more.
+        app.status = None;
+        app.status_use_rebuilt = false;
+    }
+    let bodies = app.session.take_ignored_edits();
+    if bodies.is_empty() {
+        return;
+    }
+    let names = bodies.iter().map(|b| crate::i18n::tr_name(b)).collect::<Vec<_>>().join(", ");
+    let said = match bodies.len() {
+        1 => tr!("kept_body.edit_ignored_one", body = &names),
+        _ => tr!("kept_body.edit_ignored_other", bodies = &names),
+    };
+    match app.status.take() {
+        Some((failed, _, true)) => app.set_localized_status(format!("{failed} {said}"), true),
+        _ => app.set_localized_status(said, false),
+    }
+    // The button switches the bodies named, not others kept as well.
+    let to_use = app.session.rebuilt_to_use();
+    app.status_rebuilt_bodies = bodies.into_iter().filter(|b| to_use.contains(b)).collect();
+    app.status_use_rebuilt = !app.status_rebuilt_bodies.is_empty();
+}
+
+/// What a feature that keeps a body as it was saved is for, in its tooltip.
+pub(crate) fn kept_tip(doc: &Document, id: u64) -> Option<String> {
+    let feature = doc.feature(id)?;
+    if !matches!(feature.kind, FeatureKind::Import { .. } | FeatureKind::Remove { .. }) {
+        return None;
+    }
+    let kept = solidcraft_engine::cmd::kept_body::kept_as_saved(doc);
+    let k = kept.iter().find(|k| k.base == id || k.remove == Some(id))?;
+    let body = crate::i18n::tr_name(&k.body);
+    Some(if k.base == id { tr!("kept_body.saved_tip", body = &body) } else { tr!("kept_body.remove_tip", body = &body) })
+}
+
+/// Use Rebuilt Body, in the menus of the two features that keep a body as it was saved.
+pub(crate) fn kept_items(doc: &Document, id: u64) -> Vec<Item> {
+    use solidcraft_engine::cmd::kept_body::{kept_as_saved, shown_name};
+    let kept = kept_as_saved(doc);
+    kept.iter()
+        .filter(|k| k.remove.is_some() && (k.base == id || k.remove == Some(id)))
+        .map(|k| Item::action("timeline.use_rebuilt", tr!("cmd.timeline.use_rebuilt"), "compute").with(json!({ "bodies": [shown_name(&kept, k)] })))
+        .collect()
 }
 
 /// SMLib's check of an import's parts runs on after the design shows (#17697). When it ends,
@@ -1327,6 +1401,21 @@ pub(crate) fn import_summary(report: &ImportReport) -> String {
     let counted =
         |key: &str, n: usize| solidcraft_ui_text::format(&format!("{key}_{}", if n == 1 { "one" } else { "other" }), &[("count", &n.to_string())]);
     let mut out = Vec::new();
+    // The unit is each file's own: in an assembly the sentence names the files, the first few.
+    let files_of = |kind: IssueKind| {
+        let files: Vec<&str> = report.issues.iter().filter(|i| i.kind == kind && !i.part.is_empty()).map(|i| i.part.as_str()).collect();
+        let more = if files.len() > 3 { ", …" } else { "" };
+        (!files.is_empty()).then(|| format!("{}{more}", files.iter().take(3).copied().collect::<Vec<_>>().join(", ")))
+    };
+    if report.issues.iter().any(|i| i.kind == IssueKind::UnitAssumed && i.part.is_empty()) {
+        out.push(tr!("import_report.unit_assumed").to_string());
+    }
+    if let Some(files) = files_of(IssueKind::UnitAssumed) {
+        out.push(tr!("import_report.unit_assumed_parts", files = &files));
+    }
+    if let Some(files) = files_of(IssueKind::PositionUnitAssumed) {
+        out.push(tr!("import_report.unit_assumed_positions", files = &files));
+    }
     if report.parts > 1 && report.solids < report.parts {
         out.push(tr!("import_report.solids", solids = &report.solids.to_string(), parts = &report.parts.to_string()));
     }
@@ -1985,7 +2074,10 @@ impl history_bar::Contents for BarSteps<'_> {
             let sketch_state = matches!(kind, TimelineKind::Sketch).then(|| sketch_states.get(*id)).flatten();
             let res = results.get(&app.session.model, at, *id);
             let rolled = i >= self.marker_view;
-            let transfer = || app.session.doc.feature(*id).and_then(|f| transfer_tip(&app.session.doc, &f.kind));
+            let transfer = || {
+                let doc = &app.session.doc;
+                doc.feature(*id).and_then(|f| transfer_tip(doc, &f.kind)).or_else(|| kept_tip(doc, *id))
+            };
             let tip = || feature_tooltip(name, ty, res, rolled, sketch_state, transfer());
             let display_name = crate::i18n::tr_name(name);
             let rect = s.step(&history_bar::Step {
@@ -2447,6 +2539,26 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(super::import_summary(&repaired), "Small flaws were repaired in 1 part.");
+        // A unit the reader does not know: the sentence says so and how to put the size right.
+        let assumed = ImportReport { issues: vec![issue(IssueKind::UnitAssumed, None, 0, "…")], ..repaired };
+        assert_eq!(
+            super::import_summary(&assumed),
+            "The file's length unit wasn't recognized, so its sizes were taken as millimeters. If it was drawn in inches, scale it by 25.4."
+        );
+        // In an assembly: the part files by name, and the assembly file for its positions alone.
+        let about = |kind, file: &str| ImportIssue { part: file.into(), ..issue(kind, None, 0, "…") };
+        let mut named = ImportReport { issues: vec![about(IssueKind::UnitAssumed, "BRACKEU.prt")], ..assumed };
+        assert_eq!(
+            super::import_summary(&named),
+            "Length unit not recognized in BRACKEU.prt: its sizes were taken as millimeters. If a part was drawn in inches, scale only that part by 25.4."
+        );
+        named.issues = ["a.prt", "b.prt", "c.prt", "d.prt"].map(|f| about(IssueKind::UnitAssumed, f)).to_vec();
+        assert!(super::import_summary(&named).contains("in a.prt, b.prt, c.prt, …: "), "{}", super::import_summary(&named));
+        named.issues = vec![about(IssueKind::PositionUnitAssumed, "TOP.asm")];
+        assert_eq!(
+            super::import_summary(&named),
+            "Length unit not recognized in TOP.asm: the positions of the parts it places were taken as millimeters."
+        );
     }
 
     #[test]

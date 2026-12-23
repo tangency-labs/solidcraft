@@ -53,13 +53,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("rib")
         .contract(&RIB_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("sketch, curves: [open curve ids, in order]; thickness (across the sketch plane, or across the curves when normal); depth? (default: to the next face); flip?: bool (fill to the other side); direction?: in_plane|normal (grow across the sketch plane, the default, or along its normal); extend?: bool (run the curves' open ends on to the body; default false); whole_curves?: bool (default true: in the plane, the wall's side along the curves follows them exactly, one face per spline or ellipse, and the far side too with a depth the body does not cut short; along the normal, both sides are the curves' exact offsets, one face per spline or ellipse on each side; false: they follow samples of the curves, as ribs saved before it keep); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false)", feature_common_doc!())),
+        .params(concat!("sketch, curves: [open curve ids, in order]; thickness (across the sketch plane, or across the curves when normal); depth? (default: to the next face); draft?: angle (default zero, positive narrows both wall faces along the pull); pull?: X|Y|Z|[x,y,z] (default against growth); flip?: bool (fill to the other side); direction?: in_plane|normal (grow across the sketch plane, the default, or along its normal); extend?: bool (run the curves' open ends on to the body; default false); whole_curves?: bool (default true: in the plane, the wall's side along the curves follows them exactly, one face per spline or ellipse, and the far side too with a depth the body does not cut short; along the normal, both sides are the curves' exact offsets, one face per spline or ellipse on each side; false: they follow samples of the curves, as ribs saved before it keep); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false)", feature_common_doc!())),
     CommandSpec::new("solid.web", "Web", crate::checked!("solid.web", web)).begins_edit()
         .at("SOLID", "CREATE")
         .icon("web")
         .contract(&RIB_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("sketch, curves: [open curve ids] (one wall each); thickness; depth? (default: to the next face); flip?: bool; direction?: in_plane|normal; extend?: bool (default false); whole_curves?: bool (default true, as solid.rib); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false)", feature_common_doc!())),
+        .params(concat!("sketch, curves: [open curve ids] (one wall each); thickness; depth? (default: to the next face); draft?: angle (default zero, positive narrows both wall faces along the pull); pull?: X|Y|Z|[x,y,z] (default against growth); flip?: bool; direction?: in_plane|normal; extend?: bool (default false); whole_curves?: bool (default true, as solid.rib); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false)", feature_common_doc!())),
     CommandSpec::new("solid.emboss", "Emboss", crate::checked!("solid.emboss", emboss)).begins_edit()
         .at("SOLID", "CREATE")
         .icon("emboss")
@@ -284,14 +284,23 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
     }
     let thickness = req_expr(cmd, p, "thickness")?;
     check_expr(s, &thickness, Kind::Length, cmd, "thickness")?;
-    // Given as no number or expression (past 1e9, `true`, a list), it is refused, never read as left out.
-    let depth = match p.get("depth") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(t)) if t.trim().is_empty() => None,
-        given => Some(expr(p, "depth").ok_or_else(|| bad(cmd, format!("`depth` {}", expr_problem(given))))?),
-    };
+    let depth = super::features::optional_expr(p, "depth", cmd)?;
     if let Some(d) = &depth {
         check_expr(s, d, Kind::Length, cmd, "depth")?;
+    }
+    let draft = super::features::optional_expr(p, "draft", cmd)?;
+    if let Some(d) = &draft {
+        check_expr(s, d, Kind::Angle, cmd, "draft")?;
+    }
+    let pull = p
+        .get("pull")
+        .filter(|v| !v.is_null())
+        .map(super::axis_dir_form)
+        .transpose()
+        .map_err(|_| bad(cmd, crate::schema::features_more::RIB_PULL_MESSAGE))?
+        .map(Dir);
+    if pull.is_some() && draft.is_none() {
+        return Err(bad(cmd, "a pull direction needs a draft angle"));
     }
     let flip = bool_(p, "flip").unwrap_or(false);
     let normal = match str_(p, "direction").map(str::to_ascii_lowercase).as_deref() {
@@ -306,7 +315,11 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
         None => true,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`whole_curves` must be true or false"))?,
     };
-    add_feature(s, p, FeatureKind::Rib { sketch: SketchId(sketch), curves, thickness, depth, flip, web, normal, extend, whole_curves, symmetric })
+    add_feature(
+        s,
+        p,
+        FeatureKind::Rib { sketch: SketchId(sketch), curves, thickness, depth, draft, pull, flip, web, normal, extend, whole_curves, symmetric },
+    )
 }
 
 fn rib(s: &mut Session, p: &Value) -> Result<Value> {
@@ -461,8 +474,8 @@ fn emboss_face_at<'a>(
 /// instead (#21423): the picked face's own refusal ("not fitting") hides the change the text
 /// needs. Any other error, a parameter's or the kernel's, is kept as it is.
 fn with_round_refusal(e: EngineError, why: Option<String>) -> EngineError {
-    let by_face =
-        matches!(e, EngineError::Other(_) | EngineError::Feature(_)) && solidcraft_feature_plastic::emboss::refused_by_picked_face(&e.to_string());
+    let by_face = matches!(e, EngineError::Other(_) | EngineError::Feature(_) | EngineError::RefusedFaces(_))
+        && solidcraft_feature_plastic::emboss::refused_by_picked_face(&e.to_string());
     match why {
         Some(why) if by_face => {
             bad("solid.emboss", format!("{why}: the text lies on the round wall its sketch is tangent to, not on the picked face"))

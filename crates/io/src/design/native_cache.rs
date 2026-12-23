@@ -8,6 +8,12 @@ use sha2::{Digest, Sha256};
 use solidcraft_doc::{ModelState, SavedModel};
 
 const FORMAT: &str = "solidcraft-model-cache/10";
+// Only caches with drafted walls need a reader that understands them. A reader
+// that sees the old format could turn the difference into permanent base features.
+fn model_format(records: &Value) -> &'static str {
+    if records.get("rib_draft_records").and_then(Value::as_u64) == Some(1) { "solidcraft-model-cache/10+rib-draft" } else { FORMAT }
+}
+
 const PRODUCER: &str = "solidcraft-truck-adapter/4";
 const MANIFEST: &str = "cache/model.json";
 const PAYLOAD: &str = "cache/bodies.bin";
@@ -23,6 +29,13 @@ const MIN_MANIFEST: usize = 32 << 20;
 /// large keeps its model cache (#20724). Still bounded by that limit, never unbounded.
 pub(super) fn max_manifest() -> usize {
     MIN_MANIFEST.max(max_design() / 8)
+}
+
+/// The most text a kept model's records can take: a model with more is never kept, so a caller
+/// that keeps a copy only to open faster need not make one
+/// ([`solidcraft_doc::Model::final_sketches_fit`]).
+pub fn max_model_records() -> usize {
+    max_manifest()
 }
 
 /// The build that wrote a cache (recorded; earlier builds read only their own caches). A program
@@ -772,7 +785,7 @@ impl Encoded {
             } else {
                 evaluation()
             },
-            format: FORMAT,
+            format: model_format(records),
             kernel: &kernel,
             model: records,
             payload: digest(&data),
@@ -834,7 +847,8 @@ pub enum CacheStanding {
 fn standing(manifest: &Value, document: &[u8]) -> Option<CacheStanding> {
     let kernel = solidcraft_kernel::persistent_cache_kernel()?;
     let is = |key: &str, value: &str| manifest.get(key).and_then(Value::as_str) == Some(value);
-    if !(is("format", FORMAT) && is("producer", PRODUCER) && is("kernel", &kernel) && is("document", &digest(document))) {
+    if !(is("format", model_format(manifest.get("model")?)) && is("producer", PRODUCER) && is("kernel", &kernel) && is("document", &digest(document)))
+    {
         return None;
     }
     let ours =
