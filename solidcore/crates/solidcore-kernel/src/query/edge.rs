@@ -1062,6 +1062,31 @@ fn side_by_points(angle: f64, gap: f64, reach: f64) -> bool {
     angle < SECTOR_CLEAR_ANGLE && gap > reach
 }
 
+/// Whether the classified face is inside the sector, read from how the steps have parted
+/// ([`side_by_points`]), or `None` where the binormals decide. `steps` and `binormals` are the
+/// sector face's, its radial partner's and the classified face's, square to the edge, and
+/// `normal` is the sector face's. A step within `reach` has no direction to read a side from: a
+/// zero one as a bound of the sector would put every face on one side.
+fn inside_by_steps(
+    steps: [Vec3; 3],
+    binormals: [Vec3; 3],
+    normal: Vec3,
+    reach: f64,
+) -> Option<bool> {
+    if steps.iter().any(|step| step.length() <= reach) {
+        return None;
+    }
+    let ([to1, to2, to3], [bin1, bin2, bin3]) = (steps, binormals);
+    let (gap2, gap3) = ((to3 - to1).length(), (to3 - to2).length());
+    let (beside, gap) = if gap2 <= gap3 {
+        (bin1, gap2)
+    } else {
+        (bin2, gap3)
+    };
+    let angle = beside.angle_between(bin3).ok()?;
+    side_by_points(angle, gap, reach).then(|| to3.is_inside_sector(to1, normal, to2))
+}
+
 /// The body of [`radial_sector_classify_between`] (`step` set) and
 /// [`radial_sector_classify_at_edge`] (`step` clear: `None` instead of the first step).
 #[allow(clippy::too_many_arguments)] // upstream's arguments and the step choice
@@ -1306,19 +1331,19 @@ fn sector_classify(
             // Each step from its own face's edge, square to the edge as `bin3`: the classified
             // edge may lie up to the tolerance off this one, and that offset is no side.
             let square = |v: Vec3| s1.tangent.cross(v).cross(s1.tangent);
-            let [to1, to2, to3] = [
+            let steps = [
                 square(s1.point - feet[0]),
                 square(s2.point - feet[1]),
                 square(s3.point - feet[2]),
             ];
-            let (gap2, gap3) = ((to3 - to1).length(), (to3 - to2).length());
-            let (beside, gap) = if gap2 <= gap3 { (s1, gap2) } else { (s2, gap3) };
-            let angle = beside.binormal.angle_between(bin3);
-            if angle.is_ok_and(|angle| side_by_points(angle, gap, reach)) {
-                to3.is_inside_sector(to1, norm1, to2)
+            // A face already left keeps an earlier, shorter step than the classified face's: the
+            // distance between the two is no parting, and the binormals decide.
+            let by_steps = if sector_left || radial_left {
+                None
             } else {
-                bin3.is_inside_sector(s1.binormal, norm1, s2.binormal)
-            }
+                inside_by_steps(steps, [s1.binormal, s2.binormal, bin3], norm1, reach)
+            };
+            by_steps.unwrap_or_else(|| bin3.is_inside_sector(s1.binormal, norm1, s2.binormal))
         };
 
         done = true;
@@ -2052,6 +2077,26 @@ mod tests {
         assert!(gap(0.2 * a) < 1e-5 && !side_by_points(angle(0.2 * a), gap(0.2 * a), 1e-5));
         // faces well apart in direction keep their binormals' reading
         assert!(!side_by_points(0.5, 1e-3, 1e-5));
+    }
+
+    /// A sector of 180° between the directions x and −x, its inside where y > 0, and a face that
+    /// leaves x at a slope of 0.05: inside at +0.05 and outside at −0.05. Where the sector's face
+    /// or its partner was left at the first step, that face's step is zero and shows no side.
+    #[test]
+    fn a_step_of_no_length_shows_no_side() {
+        let normal = Vec3::Y;
+        let (x, back) = (Vec3::X, Vec3::new(-1.0, 0.0, 0.0));
+        let (step, reach) = (1e-2, 1e-5);
+        for (slope, inside) in [(0.05, true), (-0.05, false)] {
+            let face = Vec3::new(1.0, slope, 0.0);
+            let binormals = [x, back, face];
+            let read =
+                |a: Vec3, b: Vec3, c: Vec3| inside_by_steps([a, b, c], binormals, normal, reach);
+            assert_eq!(read(step * x, step * back, step * face), Some(inside));
+            assert_eq!(read(Vec3::ZERO, step * back, step * face), None);
+            assert_eq!(read(step * x, Vec3::ZERO, step * face), None);
+            assert_eq!(read(step * x, step * back, Vec3::ZERO), None);
+        }
     }
 
     #[test]
