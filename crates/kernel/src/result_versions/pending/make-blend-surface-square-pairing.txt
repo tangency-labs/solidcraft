@@ -1,1 +1,1 @@
-make: Blend Surface pairs two open chains square across, leaning to the chain that turns but never more than 45 degrees off square to either chain, with stations bunched where they turn
+make: Blend Surface pairs two open chains square across, leaning to the chain that turns but never more than 45 degrees off square to either chain, with stations bunched where they turn; where that pairing folds, it pairs them evenly; each side leaves the face that carries on past its edge, never back down over a face beside it

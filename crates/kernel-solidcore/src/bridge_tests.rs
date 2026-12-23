@@ -661,6 +661,42 @@ fn the_solid_of_two_cylinders_joined_by_a_blend_shells() {
     assert_eq!((grown.face_count(), grown.edge_count(), grown.vertex_count()), (5, 7, 4), "outward");
 }
 
+/// A block whose top outline has a 0.019 mm edge between two long ones (#35276): picking the two
+/// long edges only is refused with the two picks named, the gap measured and the edge between
+/// them pointed out; picking that edge too chains all three.
+#[test]
+fn picked_edges_that_stop_short_name_the_gap_and_the_edge_between() {
+    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+    let pts = [(0.0, 0.0), (40.0, 0.0), (40.0, 10.0), (20.019, 12.0), (20.0, 12.0), (0.0, 10.0)].map(|(x, y)| Vec2::new(x, y));
+    let block = crate::extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&pts), holes: vec![] }], 0.0, 5.0).unwrap().remove(0);
+    let (left, right, tiny) = (Vec3::new(10.0, 11.0, 5.0), Vec3::new(30.0095, 11.0, 5.0), Vec3::new(20.0095, 12.0, 5.0));
+    let Err(e) = chain(&block, &[left, right]) else { panic!("two edges 0.019 mm apart were chained") };
+    assert_eq!(
+        e.to_string(),
+        "invalid input: the picked edges do not run on from one another: picked edges 1 and 2 (numbered from 1 in the order picked) end 0.019 mm apart; the body's edge between them is not picked: pick it too to join them"
+    );
+    // The pick numbers follow the order picked, the first pick of an edge given twice included.
+    let Err(e) = chain(&block, &[right, right, left]) else { panic!("picks that do not run on were chained") };
+    assert!(e.to_string().contains("picked edges 1 and 3 (numbered from 1 in the order picked) end 0.019 mm apart"), "{e}");
+    assert_eq!(chain(&block, &[left, tiny, right]).unwrap().len(), 3);
+}
+
+/// Three picked edges that meet at one corner of a cube fork there: two run on through the corner
+/// and the third starts at it. That is not a gap: no two of them end apart, and the refusal names
+/// the third pick, not a distance.
+#[test]
+fn a_picked_edge_starting_at_a_corner_the_others_pass_through_is_named_as_a_fork() {
+    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+    let pts = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)].map(|(x, y)| Vec2::new(x, y));
+    let cube = crate::extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&pts), holes: vec![] }], 0.0, 10.0).unwrap().remove(0);
+    let (along_x, along_y, upright) = (Vec3::new(5.0, 0.0, 10.0), Vec3::new(0.0, 5.0, 10.0), Vec3::new(0.0, 0.0, 5.0));
+    let Err(e) = chain(&cube, &[along_x, along_y, upright]) else { panic!("three edges at one corner were chained") };
+    assert_eq!(
+        e.to_string(),
+        "invalid input: the picked edges do not run on from one another: picked edge 3 (numbered from 1 in the order picked) forks off at a corner where two of the others already meet"
+    );
+}
+
 #[test]
 fn a_blend_between_rims_of_unequal_length_meets_them_straight_across() {
     // Two boxes 3 apart in x, the second 2 lower and starting 5 further back in y: its rim is
@@ -688,12 +724,10 @@ fn a_blend_between_rims_of_unequal_length_meets_them_straight_across() {
     }
 }
 
-#[test]
-fn a_blend_opposite_a_rounded_jog_meets_both_rims_straight_across_clear_of_it() {
-    // A box's top front rim, straight from (0, 0, 10) to (100, 0, 10), blended to the top front
-    // rim of a block 6 out and 4 higher whose front jogs back from y 6 to 14 at x = 40, both
-    // corners of the jog rounded (radius 3). 25 clear of the jog each cross-section meets both
-    // rims straight across; beside it they lean at most 6.5 along x.
+/// A box's top front rim, straight from (0, 0, 10) to (100, 0, 10), and a block 6 out and 4
+/// higher whose top front rim jogs back from y 6 to 14 at x = 40, both corners of the jog rounded
+/// (radius 3) (#35201): the box, the block, and picks along the block's rim.
+fn box_and_jogged_block() -> (Body, Body, [Vec3; 5]) {
     let low = box_solid(Vec3::new(0.0, -20.0, 0.0), Vec3::new(100.0, 0.0, 10.0)).unwrap();
     let p = solidcore_record::Vec2::new;
     let corners = [p(0.0, 6.0), p(40.0, 6.0), p(40.0, 14.0), p(100.0, 14.0), p(100.0, 26.0), p(0.0, 26.0)];
@@ -708,12 +742,45 @@ fn a_blend_opposite_a_rounded_jog_meets_both_rims_straight_across_clear_of_it() 
         Vec3::new(40.88, 13.12, 14.0),
         Vec3::new(70.0, 14.0, 14.0),
     ];
-    let (made, gap) =
-        blend_between(&low, &[Vec3::new(50.0, 0.0, 10.0)], &step, &picks, [Continuity::G1; 2], [0.0; 2], None, None, 41, false).unwrap();
+    (low, step, picks)
+}
+
+#[test]
+fn a_blend_leaves_each_edge_carrying_its_face_on_past_it() {
+    // The jog's own edge, x = 40 from y 9 to 11, runs towards the box. Its block side faces +x and
+    // holds the way to the box best, but carried on past this edge it rises; the top carried on
+    // past it runs out along +x. The blend leaves the top there, as it does the straight rim
+    // (along -y), and never back down over the side.
+    let (low, step, picks) = box_and_jogged_block();
+    let chain_b = chain(&step, &picks).unwrap();
+    let line = ChainLine::of(&step, &chain_b).unwrap();
+    let towards = (ChainLine::of(&low, &chain(&low, &[Vec3::new(50.0, 0.0, 10.0)]).unwrap()).unwrap().middle().unwrap() - line.middle().unwrap())
+        .normalized()
+        .unwrap();
+    let sides = support_faces(step.record(), &chain_b, towards, step.size()).unwrap();
+    let stations = line.stations(201, 0.0, false).unwrap();
+    let frames = frames_on(step.record(), &sides, &stations, &line, Leave::Across, &[]).unwrap();
+    let leave_at = |at: Vec3| frames.iter().min_by(|f, g| f.p.dist(at).total_cmp(&g.p.dist(at))).unwrap().leave;
+    let (jog, rim) = (leave_at(Vec3::new(40.0, 10.0, 14.0)), leave_at(Vec3::new(20.0, 6.0, 14.0)));
+    assert!(jog.dot(Vec3::X) > 0.999, "the blend leaves the jog's edge along {jog:?}");
+    assert!(rim.dot(Vec3::Y * -1.0) > 0.999, "the blend leaves the straight rim along {rim:?}");
+}
+
+#[test]
+fn a_blend_opposite_a_rounded_jog_meets_both_rims_straight_across_clear_of_it() {
+    // The box's rim blended to the jogged block's (#35201). 25 clear of the jog each cross-section
+    // meets both rims straight across; beside it they lean at most 6.5 along x. The blend passes
+    // SMLib's check and stitches to both bodies.
+    let (low, step, picks) = box_and_jogged_block();
+    let blend =
+        |stitch: bool| blend_between(&low, &[Vec3::new(50.0, 0.0, 10.0)], &step, &picks, [Continuity::G1; 2], [0.0; 2], None, None, 41, stitch);
+    let (made, gap) = blend(false).unwrap();
     let (worst, (clear, at)) = leans_along_x(&made, 40.0);
     assert!(clear < 0.05, "clear of the jog a cross-section leans {clear} along x at x = {at}");
     assert!(worst <= 6.5, "the cross-sections lean up to {worst} along x");
     assert!(gap <= BLEND_FIT, "the boundary lies {gap} off its edges");
+    assert!(crate::validation::failing_check(&made).unwrap().passed(), "SMLib's check of the blend");
+    blend(true).unwrap_or_else(|e| panic!("stitched: {e}"));
 }
 
 /// How far the blend's cross-sections (its face's lines across, from boundary to boundary) lean
@@ -735,11 +802,11 @@ fn leans_along_x(made: &Body, x: f64) -> (f64, (f64, f64)) {
 }
 
 #[test]
-fn a_blend_opposite_a_rounded_climb_meets_both_rims_straight_across_clear_of_it() {
+fn a_blend_opposite_a_rounded_climb_lies_on_both_rims_and_stitches() {
     // A box's top front rim, straight from (0, 0, 10) to (100, 0, 10), blended to the front rim of
     // a block 6 out whose top climbs from z 14 to 24 at x = 40, both corners of the climb rounded
-    // (radius 4), leaving 2 of wall between them. 25 clear of the climb each cross-section meets
-    // both rims straight across, and the boundary lies on them.
+    // (radius 4), leaving 2 of wall between them (#35201). Paired square, its control net folds,
+    // so it is blended at even stations: it passes SMLib's check, lies on both rims and stitches.
     let low = box_solid(Vec3::new(0.0, -20.0, 0.0), Vec3::new(100.0, 0.0, 10.0)).unwrap();
     let block = box_solid(Vec3::new(0.0, 6.0, 0.0), Vec3::new(100.0, 26.0, 24.0)).unwrap();
     let notch = box_solid(Vec3::new(-1.0, 5.0, 14.0), Vec3::new(40.0, 27.0, 25.0)).unwrap();
@@ -752,23 +819,28 @@ fn a_blend_opposite_a_rounded_climb_meets_both_rims_straight_across_clear_of_it(
         Vec3::new(42.83, 6.0, 22.83),
         Vec3::new(70.0, 6.0, 24.0),
     ];
-    let (made, gap) =
-        blend_between(&low, &[Vec3::new(50.0, 0.0, 10.0)], &step, &picks, [Continuity::G1; 2], [0.0; 2], None, None, 41, false).unwrap();
-    let (worst, (clear, at)) = leans_along_x(&made, 40.0);
-    assert!(clear < 0.05, "clear of the climb a cross-section leans {clear} along x at x = {at}");
-    assert!(worst <= 6.5, "the cross-sections lean up to {worst} along x");
+    let blend =
+        |stitch: bool| blend_between(&low, &[Vec3::new(50.0, 0.0, 10.0)], &step, &picks, [Continuity::G1; 2], [0.0; 2], None, None, 41, stitch);
+    let (made, gap) = blend(false).unwrap();
     assert!(gap <= BLEND_FIT, "the boundary lies {gap} off its edges");
+    assert!(crate::validation::failing_check(&made).unwrap().passed(), "SMLib's check of the blend");
+    blend(true).unwrap_or_else(|e| panic!("stitched: {e}"));
 }
 
 #[test]
-fn a_square_pairing_that_fails_to_build_falls_back_to_even_stations() {
+fn a_square_fit_that_fails_to_build_or_its_check_gives_way_to_an_even_one_that_passes() {
+    // Fits of 10 and more fail SMLib's check.
+    let fails = |made: &u8| -> Result<bool> { Ok(*made >= 10) };
     let failed = || -> Result<u8> { Err(KernelError::Failed("bridge: sample".into())) };
-    assert_eq!(square_or_even(Ok(1), || Ok(2)).unwrap(), (1, true));
-    assert_eq!(square_or_even(failed(), || Ok(2)).unwrap(), (2, false));
-    assert!(square_or_even(failed(), failed).is_err(), "neither builds");
+    assert_eq!(square_or_even(Ok(1), || Ok(2), fails).unwrap(), 1, "the square fit passes");
+    assert_eq!(square_or_even(failed(), || Ok(2), fails).unwrap(), 2, "the square fit fails to build");
+    assert_eq!(square_or_even(Ok(11), || Ok(2), fails).unwrap(), 2, "the square fit fails its check");
+    assert_eq!(square_or_even(Ok(11), || Ok(12), fails).unwrap(), 11, "both fail their check");
+    assert_eq!(square_or_even(Ok(11), failed, fails).unwrap(), 11, "the even fit fails to build");
+    assert!(square_or_even(failed(), failed, fails).is_err(), "neither builds");
     let stop = solidcore_ops::cancel::CancelToken::new();
     stop.cancel();
-    let cancelled = solidcore_ops::cancel::within(&stop, || square_or_even(failed(), || Ok(2)));
+    let cancelled = solidcore_ops::cancel::within(&stop, || square_or_even(failed(), || Ok(2), fails));
     assert!(cancelled.is_err(), "a cancelled build is not built again");
 }
 
@@ -839,4 +911,30 @@ fn closed_chain_line_keeps_last_edge_parameter_at_seam() {
     let q_end = p_start + (single_end - p_start) * 0.75;
     let (_, d_end) = single.nearest_with_distance(q_end);
     assert!(d_end.is_some_and(|d| (d - 0.25 * seam_gap).abs() < 1e-9), "expected ~0.25 * {seam_gap}, got {d_end:?}");
+}
+
+#[test]
+fn support_station_does_not_permanently_shrink_walk_step() {
+    let cyl = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
+    let f = face_at(&cyl, Vec3::new(10.0, 0.0, 10.0));
+    let mut support = Support::of(cyl.record(), f, 100.0).unwrap();
+    let orig_range = support.range;
+    let mut walk = Walk::new(100.0);
+    let initial_step = walk.step;
+    assert!((initial_step - 0.1).abs() < 1e-12, "{initial_step}");
+
+    // Narrow v-range forces pick(h) to shrink `h` several times for this station.
+    support.range[1] = (0.0, 0.01);
+    let down = |_n: Vec3| Ok(Vec3::new(0.0, 0.0, -1.0));
+    let (near_corner, _) = support.station(Vec3::new(10.0, 0.0, 0.005), &down, &mut walk, true).unwrap();
+    assert!(near_corner.bend.is_finite() && near_corner.bend_change.is_finite());
+    assert_eq!(walk.step, initial_step, "walk.step must remain local per station");
+
+    // Subsequent interior station still uses the initial step and reads exact cylinder curvature.
+    support.range = orig_range;
+    let around = |_n: Vec3| Ok(Vec3::new(0.0, 1.0, 0.0));
+    let (interior, _) = support.station(Vec3::new(10.0, 0.0, 10.0), &around, &mut walk, true).unwrap();
+    assert!((interior.bend - Vec3::new(-0.1, 0.0, 0.0)).len() < 1e-5, "{:?}", interior.bend);
+    assert!(interior.bend_change.is_finite() && (interior.bend_change - Vec3::new(0.0, -0.01, 0.0)).len() < 1e-4, "{:?}", interior.bend_change);
+    assert_eq!(walk.step, initial_step);
 }

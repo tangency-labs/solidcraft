@@ -1099,6 +1099,124 @@ fn weld_tack_modes_and_butt_choices_save_only_applicable_dimensions() {
     assert_eq!(p["symbol_standard"], "aws_a2_4_2020");
 }
 
+/// A row of spots by command, 10 mm in from the long edge of the upper of two sheets (100 x 40 x 2), by
+/// `rule` (its count `n` or its pitch `e`), the lower sheet picked under it: its identity.
+fn spot_row_weld(h: &mut crate::scenario::Harness, rule: &Value) -> u64 {
+    let at = |x: f64, y: f64, z: f64| cad_values::Vec3::new(x, y, z);
+    for (name, z) in [("Under", 0.0), ("Top", 2.0)] {
+        h.app.run("solid.box", json!({"length":100,"width":40,"height":2,"corner":[0,0,z],"operation":"new","body_name":name})).unwrap();
+    }
+    let world = h.app.session.world_state().unwrap();
+    let (top, under) = (&world.body("Top").unwrap().body, &world.body("Under").unwrap().body);
+    let face_at = |body: &Body, p: cad_values::Vec3| {
+        (0..body.face_count()).find(|&f| body.point_lies_on_face(f, p, 1e-6).ok().flatten().is_some()).expect("a face there")
+    };
+    let edge = (0..top.edge_count())
+        .find(|&e| {
+            let curve = top.edge_curve(e).unwrap();
+            let [a, b] = curve.interval();
+            curve.point(0.5 * (a + b)).is_some_and(|p| (p.x - 50.0).abs() < 1e-6 && p.y.abs() < 1e-6 && (p.z - 4.0).abs() < 1e-6)
+        })
+        .expect("the top sheet's long edge");
+    let mut size = json!({"d": 5, "o": 10});
+    size.as_object_mut().unwrap().extend(rule.as_object().unwrap().clone());
+    let weld = json!({"weld_type": "spot", "process": "21", "size": size, "picks": {
+        "line": [{"edge": [50, 0, 4], "body": "Top", "index": edge}],
+        "point": [{"face": [50, 20, 4], "body": "Top", "index": face_at(top, at(50.0, 20.0, 4.0))}],
+        "area": [{"face": [50, 20, 0], "body": "Under", "index": face_at(under, at(50.0, 20.0, 0.0))}],
+    }});
+    h.app.run("weld.create", weld).unwrap()["id"].as_u64().unwrap()
+}
+
+/// #36001: a row of spots along an edge (made by command, by count or by pitch) opens in the panel
+/// with its edge, its inset and its count or pitch, and OK keeps the whole weld; a count typed in
+/// its box lays that many. The sheet picked under it stays the sheet under it, no second spot.
+#[test]
+fn a_row_of_spots_opened_in_the_panel_stays_a_row() {
+    use crate::weld_panel::SpotRow;
+    for (rule, row) in [(json!({"n": 4}), SpotRow::Count), (json!({"e": 22.0}), SpotRow::Pitch)] {
+        let mut h = crate::scenario::Harness::new();
+        let id = spot_row_weld(&mut h, &rule);
+        // (names and distances the weld follows its parts by are given again by the engine)
+        let saved = |h: &crate::scenario::Harness| {
+            let mut record = h.app.session.doc.welds[0].clone();
+            for pick in record.settings.picks.values_mut().flatten() {
+                (pick.name, pick.from_edges) = (None, None);
+            }
+            record
+        };
+        let before = saved(&h);
+        edit(&mut h.app, id);
+        h.frames(2);
+        let d = h.app.dialog.as_mut().expect("Edit Weld opens the Weld panel");
+        assert_eq!(d.inputs[0].items.len(), 3, "the edge, the click beside it and the sheet under it");
+        let Kind::Weld(state) = &d.kind else { panic!() };
+        assert_eq!((state.panel.spot_row, state.panel.size.o.as_str()), (Some(row), "10"));
+        assert_eq!(state.panel.spot_points.len(), 1, "one click beside the edge");
+        d.confirm = true;
+        h.frames(4);
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+        assert_eq!(saved(&h), before, "OK with nothing changed keeps the row");
+        edit(&mut h.app, id);
+        h.frames(2);
+        // An emptied distance is refused, by pitch too: the row never turns into single spots.
+        let d = h.app.dialog.as_mut().unwrap();
+        let Kind::Weld(state) = &mut d.kind else { panic!() };
+        state.panel.size.o.clear();
+        let emptied = request(d).unwrap();
+        assert!(h.app.session.weld_settings(&emptied).is_err(), "{emptied}");
+        if row == SpotRow::Pitch {
+            continue;
+        }
+        let d = h.app.dialog.as_mut().unwrap();
+        let Kind::Weld(state) = &mut d.kind else { panic!() };
+        state.panel.size.o = "10".into();
+        state.panel.size.n = "6".into();
+        d.confirm = true;
+        h.frames(4);
+        let mut six = before;
+        six.settings.size.insert("n".into(), 6.0);
+        assert_eq!(saved(&h).settings, six.settings, "six spots, the rest as it was");
+    }
+}
+
+/// #36001: Edit Weld and OK with nothing changed keeps every setting, also those the panel has no
+/// control for; a new weld made after it in the same panel does not take them.
+#[test]
+fn an_edited_weld_keeps_the_settings_the_panel_does_not_show() {
+    for weld in [
+        json!({"weld_type":"tack","process":"135","size":{"l":5,"n":3},"tack_mode":"count"}),
+        json!({"weld_type":"spot","process":"21","size":{"d":6},"spot_look":"marks_pin","picks":{"point":[
+            {"point":[0,0,0],"source":{"id":"SP1","system":"line 4"}}, {"point":[20,0,0],"source":{"id":"SP2"}}, {"point":[20,0,0],"source":{"id":"SP3"}}]}}),
+        json!({"weld_type":"seam","process":"22","size":{"w":5},"spot_look":"marks_ball","nugget_depth":0.3}),
+        json!({"weld_type":"edge","process":"141","size":{"w":4,"h":2,"c":1},"corners":"rounded"}),
+        json!({"weld_type":"butt","process":"135","size":{"h":1,"a":4},"face":"convex","groove":"bevel","add_fillet":true,"root_gap":1.5}),
+        json!({"weld_type":"fillet","process":"135","size":{"a":3,"h":1,"s":5},"penetration_shown":true,"merge_crossing":false,
+            "treatment":{"preheat":"min 100 C","low_hydrogen":true}}),
+    ] {
+        let mut app = app();
+        let id = saved_unplaced(&mut app.session, &weld);
+        let saved = app.session.doc.welds[0].settings.clone();
+        edit(&mut app, id);
+        let d = app.dialog.as_mut().expect("Edit Weld opens the Weld panel");
+        let again = app.session.weld_settings(&request(d).unwrap()).unwrap();
+        assert_eq!(again, saved, "{weld}");
+        let mut d = app.dialog.take().unwrap();
+        let Kind::Weld(state) = &mut d.kind else { panic!() };
+        // A spot's look stays with the spot: another type starts with its own, and it is back with it.
+        let (kind, look) = (state.panel.weld_type, state.panel.spot_look);
+        use crate::weld_panel::WeldType::{Seam, Spot};
+        state.panel.pick_type(if kind == Seam { Spot } else { Seam });
+        assert_eq!(params(state).unwrap()["spot_look"], "marks", "{weld}");
+        state.panel.pick_type(kind);
+        assert_eq!(state.panel.spot_look, look, "{weld}");
+        applied_again(&app, state);
+        d.inputs[0].items.clear();
+        let new = app.session.weld_settings(&request(&d).unwrap()).unwrap();
+        assert!(new.treatment.is_none() && new.merge_crossing && new.nugget_depth.is_none() && !new.add_fillet && new.root_gap.is_none(), "{weld}");
+    }
+}
+
 #[test]
 fn weld_standard_preference_is_validated_reset_on_design_and_copied_at_start() {
     let mut app = app();
