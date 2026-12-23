@@ -639,6 +639,7 @@ sheet.jog                         two folds made as one feature: crates/engine/t
 sheet.measure_body                measures a body's thickness and modelled bend radii, makes nothing: crates/engine/src/cmd/sheet_recognize_tests.rs
 sheet.rule_library                the standard library's listing, makes nothing: crates/engine/src/cmd/sheet_tests.rs and crates/doc/src/sheet_library_tests.rs
 sheet.rules                       a listing of sheet metal rules
+sheet.secondary_operations        a mark in the timeline, no kernel operation of its own: crates/engine/tests/unit/cmd/sheet_secondary_tests.rs
 sheet.tab                         a sketch region joined to a panel: crates/engine/tests/unit/cmd/sheet_surface_tab_tests.rs
 sketch.arc.tangent                2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.auto_constrain             2D sketch only (the sketch solver and engine tests); no kernel operation
