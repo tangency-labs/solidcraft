@@ -685,7 +685,9 @@ to. The meeting leaves the face almost along it there, so its ends are held to t
 within the body's tolerance, not the offset's approximation tolerance; and where one wall's seam
 crosses the meeting inside the other wall, the cut in that wall runs to a vertex made at the
 joint and on from it. Walls tangent to each other through the vertex (a cylinder touching a block's side along a
-line) keep the one vertex: their offsets meet in one point.
+line) keep the one vertex: their offsets meet in one point. Parallel walls that stop just short of
+each other meet the moved face in no point; where their axes differ by a rounding, the reach
+proves that within a ball that must hold the extended face (`reach::corner_missed_near`).
 
 **A wall moved through a side.** A bore's wall moved sideways until it breaks through a side of
 the block leaves a slot. On the top and on the bottom the moved rim crosses the side's edge twice,
