@@ -21243,6 +21243,49 @@ fn a_flat_moved_past_a_bevel_leaves_what_is_not_behind_it() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// #33705: the top of a 20 x 20 x 10 block, its edge at y = 20 chamfered 1.5, moved 6 in past
+/// closed cylindrical cavities. The layer from z = 4 up goes, so a cavity in it goes with it and
+/// 20 20 4 is left; one the new top cuts is left as a pocket below z = 4:
+///
+/// - radius 3 from z = 4.4 to 8.4, all in the layer;
+/// - radius 1 from z = 4 to 6, its floor on the new top;
+/// - radius 2 from z = 2.8 to 5.8 with radius 1 from z = 4.4 to 6.4 run into it: 1.2 of the
+///   wider one stays, less 1.2 4 pi.
+///
+/// The layer's Booleans took a cavity's floor for a step of the body's outside and refused the
+/// first and the last; the general move left a cavity in the layer standing as a loose piece.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_flat_moved_past_a_bevel_takes_the_cavities_in_the_layer() {
+    all_fixes();
+    let cases: [(&[([f64; 3], f64, f64)], f64); 3] = [
+        (&[([12.7, 5.2, 4.4], 3.0, 4.0)], 1600.0),
+        (&[([9.7, 10.3, 4.0], 1.0, 2.0)], 1600.0),
+        (
+            &[([5.2, 8.8, 4.4], 1.0, 2.0), ([4.3, 10.9, 2.8], 2.0, 3.0)],
+            1600.0 - 4.8 * PI,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (cavities, want) in cases {
+        let b = make_box([0.0; 3], [20.0, 20.0, 10.0]).unwrap();
+        let e = edge_through(&b, &order(&b), [10.0, 20.0, 10.0]);
+        blend(&b, Blend::Chamfer, &[e], &[1.5], &[], Corners::Filled).unwrap();
+        let b = cavities.iter().fold(b, |b, &(at, r, h)| {
+            let tool = make_cylinder(at, r, h).unwrap();
+            crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap()
+        });
+        let (b, _) = Body::from_record(&b.to_record().unwrap().0, true).unwrap();
+        let got = face_at_z_moved_with(&b, 10.0, (10.0, 10.0), -6.0, Contract::Closed);
+        if !got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9) {
+            wrong.push(format!("{cavities:?}: {got:?}, expected {want}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// #33705: a 20 x 20 x 10 block with a boss 6 x 5 on it from y = 9 up to z = 15 and a groove of
 /// radius 2 along y about (4, 11), from the front to y = 11 or right through, as the application
 /// hands them over; one has its edge at x = 20 chamfered 1.5. The top right of the groove moves

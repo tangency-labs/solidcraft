@@ -298,7 +298,8 @@ struct Moved<'a> {
     beside: Vec<FaceId>,
     /// The body's faces, in the order of their marks.
     faces: Vec<FaceId>,
-    /// The other plane faces that face the way the moved ones do.
+    /// The other plane faces that face the way the moved ones do, but for those of a closed
+    /// cavity the moved ones are not in ([`outside`]): its floor is no step of the body's outside.
     level: Vec<FaceId>,
     /// A point of the old plane.
     origin: Point3,
@@ -1220,6 +1221,17 @@ pub fn offset_flat_past_neighbours(
     )
 }
 
+/// The region outside the solid that face `f` bounds: the space round the body, or a closed
+/// cavity. `None` for a face with solid on both sides.
+fn outside(b: &Brep, f: FaceId) -> Result<Option<RegionId>> {
+    for r in face_ops::face_side_regions(b, f)?.into_iter().flatten() {
+        if b.region(r)?.is_void() != 0 {
+            return Ok(Some(r));
+        }
+    }
+    Ok(None)
+}
+
 /// The move of `picked` by `distance`; `None` where they are not faces of one plane facing one
 /// way.
 fn moved_faces<'a>(
@@ -1303,8 +1315,13 @@ fn moved_past(
     let Some(mut m) = moved_faces(k, b, picked, distance)? else {
         return Ok(None);
     };
+    let open = picked
+        .iter()
+        .map(|&f| outside(b, f))
+        .collect::<Result<Vec<_>>>()?;
     for &f in &m.faces {
-        if picked.contains(&f) {
+        let round = outside(b, f)?;
+        if picked.contains(&f) || (round.is_some() && !open.contains(&round)) {
             continue;
         }
         let flat = face_ops::surface(b, f)?

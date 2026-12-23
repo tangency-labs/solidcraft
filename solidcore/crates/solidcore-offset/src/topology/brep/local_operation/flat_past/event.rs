@@ -911,11 +911,11 @@ fn passed(k: &Kernel, b: &Brep, m: &Moved<'_>, depth: f64) -> Result<Option<Flat
 /// one line or circle, the outline's inside on the same side of both.
 fn parted_run_on(now: &[Vec<Piece>], tol: f64) -> bool {
     now.iter().all(|one| {
-        (0..one.len()).all(|i| {
-            let before = &one[(i + one.len() - 1) % one.len()];
-            let after = &one[(i + 1) % one.len()];
-            !one[i].closed || (before.runs_on(after, tol) && before.runs_with(after))
-        })
+        let before = one.iter().cycle().skip(one.len().saturating_sub(1));
+        let after = one.iter().cycle().skip(1);
+        one.iter()
+            .zip(before.zip(after))
+            .all(|(p, (a, z))| !p.closed || (a.runs_on(z, tol) && a.runs_with(z)))
     })
 }
 
