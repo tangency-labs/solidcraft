@@ -15680,7 +15680,7 @@ fn edge_flange_feature_profile_moves_with_each_copy() {
 fn edge_flange_feature_copies_keep_each_setback_at_its_own_end() {
     let middle = |s: &mut Session| {
         let m = run(s, "inspect.measure", json!({}));
-        let c = m["total"]["center_of_mass"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
+        let c = m["bodies"][0]["center_of_mass"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
         (m["total"]["volume_mm3"].as_f64().unwrap(), c)
     };
     for (command, params) in [
@@ -15709,7 +15709,7 @@ fn edge_flange_feature_copies_keep_each_segment_at_its_own_end() {
     let moment = |s: &mut Session| {
         let m = run(s, "inspect.measure", json!({}));
         let v = m["total"]["volume_mm3"].as_f64().unwrap();
-        (v, v * m["total"]["center_of_mass"][1].as_f64().unwrap())
+        (v, v * m["bodies"][0]["center_of_mass"][1].as_f64().unwrap())
     };
     let mut s = Session::default();
     base(&mut s, 70.0, 45.0);
