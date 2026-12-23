@@ -1,7 +1,8 @@
 //! Exact queries on a B-rep record: points and tangents along its edges, how far a point is from
-//! an edge, where a point lies on its faces and which way they face there, and which faces a ray
-//! meets. Every answer comes from the record's own curves, surfaces and pcurves in the kernel's
-//! evaluation types ([`Curve`], [`Surface`], [`Curve2`]); nothing here meshes the body. Build a
+//! an edge, where a point lies on its faces and which way they face there, which face an edge
+//! carries on past in a direction, and which faces a ray meets. Every answer comes from the
+//! record's own curves, surfaces and pcurves in the kernel's evaluation types ([`Curve`],
+//! [`Surface`], [`Curve2`]); nothing here meshes the body. Build a
 //! [`Query`] once per record: it keeps each curve and surface ready to evaluate.
 //!
 //! The record reaches the kernel as plain data ([`Record`]): `solidcore-ops`' `query` copies an
@@ -90,6 +91,17 @@ pub struct AxialExtent {
     /// Whether every boundary edge's axial extent met the requested tolerance (not capped by a
     /// subdivision budget).
     pub within_tolerance: bool,
+}
+
+/// The face an edge carries on past in a direction ([`Query::face_past_edge`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FacePast {
+    /// Into the record's faces.
+    pub face: usize,
+    /// Whether the face's loop runs along the edge.
+    pub forward: bool,
+    /// The length of the direction's part in the face's tangent plane there.
+    pub held: f64,
 }
 
 /// A homogeneous control point `[x w, y w, z w, w]`.
@@ -363,6 +375,55 @@ impl Query {
         } else {
             -n
         })
+    }
+
+    /// Of the faces edge `e` bounds, once per use, the one whose direction past the edge at its
+    /// parameter `t` runs most along `leave`. A face's direction past its edge lies in its tangent
+    /// plane, square to the edge and away from the face: its loops run counter-clockwise about
+    /// its natural normal, so that is the loop's direction along the edge crossed with the
+    /// natural normal. `None` where the edge or none of its faces can be evaluated there.
+    #[must_use]
+    pub fn face_past_edge(&self, e: usize, t: f64, leave: Vec3, accept: f64) -> Option<FacePast> {
+        let (point, tangent) = self.edge_at(e, t)?;
+        let mut seen = BTreeSet::new();
+        let mut best: Option<(f64, FacePast)> = None;
+        for &f in &self.record.edges.get(e)?.faces {
+            if !seen.insert(f) {
+                continue;
+            }
+            let Some(n) = self.face_uv(f, point, accept).and_then(|uv| {
+                let (_, su, sv) = self.surfaces.get(f)?.as_ref()?.derivs(uv[0], uv[1])?;
+                su.cross(sv).normalized()
+            }) else {
+                continue;
+            };
+            let Some(face) = self.record.faces.get(f) else {
+                continue;
+            };
+            let uses = face.loops.iter().flat_map(|l| match l {
+                Loop::Edges(uses) => uses.as_slice(),
+                Loop::Vertex(_) => &[],
+            });
+            for u in uses.filter(|u| u.edge == e) {
+                let along = if u.forward { tangent } else { -tangent };
+                let Some(past) = along.cross(n).normalized() else {
+                    continue;
+                };
+                let score = past.dot(leave);
+                if best.is_none_or(|(b, _)| score > b) {
+                    let held = n.cross(leave).len();
+                    best = Some((
+                        score,
+                        FacePast {
+                            face: f,
+                            forward: u.forward,
+                            held,
+                        },
+                    ));
+                }
+            }
+        }
+        best.map(|(_, past)| past)
     }
 
     /// Whether `p` lies on face `f`: within `accept` mm of its surface, and inside its loops
