@@ -2556,6 +2556,47 @@ fn a_saved_flange_on_the_half_no_longer_kept_says_it_came_out_differently() {
     assert!(s.model.results.iter().any(|r| r.error.is_some()), "and says so");
 }
 
+/// #31849: `sheet-cut-tangent-to-bend-refused-0.69.0.sc`, saved by the 0.69.0 release CLI, is a
+/// 60 x 30 x 2.5 sheet with a flange 20 high bent up inside its edge at y = 0 (inner radius 2.5),
+/// and a circle of radius 1 cut through it (`Hole`). The circle's centre was at y = 3.99, which
+/// 0.69.0 cut, and then at y = 4, where it touches the bend line at y = 5 and 0.69.0 refused it.
+///
+/// The bend takes 5 mm of each leg, so the sheet holds 60 (25 + 15) 2.5 mm^3 flat and
+/// 60 pi/4 (5^2 - 2.5^2) in the bend. The cut is square through the thickness: every fibre that
+/// meets the cylinder goes. In the bend, fibres are radial from the axis y = 5, z = 5, at the angle
+/// u from the bend line, and hold the points y = 5 - r sin u, r in [2.5, 5]. At x = 30 + sin a the
+/// cylinder spans 4 - c .. 4 + c, c = cos a, so the fibres with 5 sin u >= 1 - c and
+/// 2.5 sin u <= 1 + c meet it. A radian of the bend holds (5^2 - 2.5^2) / 2 = 9.375 mm^3 per mm of
+/// x, and dx = c da (Simpson). Nothing past the bend line is cut. The design opens as saved, the
+/// note says that it came out differently, and Undo shows it cut.
+#[test]
+fn a_cut_tangent_to_the_bend_line_refused_by_0_69_0_goes_through_when_opened() {
+    let whole = 60.0 * (40.0 * 2.5 + PI / 4.0 * 18.75);
+    let n = 8192;
+    let step = PI / f64::from(n);
+    let sum: f64 = (0..=n)
+        .map(|i| {
+            let c = (-PI / 2.0 + f64::from(i) * step).det_cos();
+            let weight = if i == 0 || i == n { 1.0 } else { f64::from(2 + 2 * (i % 2)) };
+            weight * c * (((1.0 + c) / 2.5).det_asin() - ((1.0 - c) / 5.0).det_asin())
+        })
+        .sum();
+    let cut = whole - 9.375 * sum * step / 3.0;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-cut-tangent-to-bend-refused-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((volume(&mut opened) - whole).abs() < 1e-6, "shown as 0.69.0 saved it: {} vs {whole}", volume(&mut opened));
+    assert!(opened.model.results.iter().any(|r| r.name == "Hole" && r.error.is_some()), "0.69.0 refused the cut");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Body1 came out differently"), "{said}");
+    assert!((volume(&mut opened) - whole).abs() < 1e-6, "kept as saved: {}", volume(&mut opened));
+    run(&mut opened, "edit.undo", json!({}));
+    // The outline's curves in the bend are fitted through points, not held exactly.
+    assert!((volume(&mut opened) - cut).abs() < 5e-3, "rebuilt: {} vs {cut}", volume(&mut opened));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+}
+
 /// A Base Flange is a lone panel: a slot down its middle leaves two equal halves, and the panel
 /// keeps the left one, so a flange goes on the edge at x = 0 (the right half's was kept before).
 #[test]
