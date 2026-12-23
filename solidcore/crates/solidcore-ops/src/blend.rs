@@ -5593,13 +5593,12 @@ fn off_seams_for_turns(
     edges: &[usize],
     sizes: TurnSizes<'_>,
 ) -> Result<Option<OffSeams>> {
-    let (out, order) = match order {
-        Some(order) => body.copy_with_order(order)?,
-        None => {
-            let out = body.copy()?;
-            let order = out.own_order();
-            (out, order)
-        }
+    let (out, order) = if let Some(order) = order {
+        body.copy_with_order(order)?
+    } else {
+        let out = body.copy()?;
+        let order = out.own_order();
+        (out, order)
     };
     let found = with_body("chamfer_turns_off_seams", &out, |k, b| {
         let Ok(picked) = each_once(&order.edges, edges) else {
@@ -9338,17 +9337,14 @@ fn sides_off_short_seam_pieces(
     };
     let mut along = Vec::new();
     for &(i, e) in &kept {
-        let first = faces.get(i).copied().filter(|&f| b.face(f).is_ok());
-        let first = match first {
-            Some(f) => Some(f),
+        let mut first = faces.get(i).copied().filter(|&f| b.face(f).is_ok());
+        if first.is_none() {
             // the face joined across the seam took its place on the edge
-            None => {
-                let other = across.get(i).copied().flatten();
-                edge::faces(b, e, None)?
-                    .into_iter()
-                    .find(|&x| Some(x) != other)
-            }
-        };
+            let other = across.get(i).copied().flatten();
+            first = edge::faces(b, e, None)?
+                .into_iter()
+                .find(|&x| Some(x) != other);
+        }
         let Some(first) = first else {
             return Err(SolidError::Unsupported {
                 operation: "chamfer_sides",
