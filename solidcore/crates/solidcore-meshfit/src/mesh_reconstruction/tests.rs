@@ -968,6 +968,42 @@ fn a_fold_in_a_flat_face_cancels_to_the_area_that_is_left() {
     }
 }
 
+/// The pyramid of [`a_fold_in_a_flat_face_cancels_to_the_area_that_is_left`] 1e9 mm from the
+/// origin, where a product of two coordinates is 1e18 and its last digit 128 mm2: the base still
+/// has the 30 mm2 that is left, so it still converts to the same 5 faces.
+#[test]
+fn a_fold_far_from_the_origin_cancels_too() {
+    let triangles = [
+        [0, 2, 3],
+        [0, 1, 2],
+        [1, 0, 4],
+        [2, 1, 4],
+        [3, 2, 4],
+        [0, 3, 4],
+    ];
+    for offset in [
+        Vec3::new(1e9, 1e9, 0.),
+        Vec3::new(1e9, 7e8, 0.),
+        Vec3::new(-1e9, 1e9, 0.),
+    ] {
+        let positions = [
+            Vec3::ZERO,
+            Vec3::new(5., 8., 0.),
+            Vec3::new(10., 0., 0.),
+            Vec3::new(5., 2., 0.),
+            Vec3::new(5., 4., 6.),
+        ]
+        .map(|p| p + offset);
+        for order in triangle_orders(&triangles) {
+            let name = format!("at {offset:?}: {order:?}");
+            let mut k = Kernel::default();
+            let result = reconstruct(&mut k, &positions, &order, 0.05)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(topology_counts(&result.body), [5, 8, 5, 5], "{name}");
+        }
+    }
+}
+
 /// A pyramid 6 mm high on a 10 mm square whose base is a fan about one point of its plane. The
 /// fan's signed areas add up to the square wherever the point lies. Beside one side of the
 /// square one triangle of the fan folds back, beside a corner two do, and what sticks out is

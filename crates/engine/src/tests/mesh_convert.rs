@@ -2193,3 +2193,21 @@ fn a_folded_mesh_converted_by_0_69_1_is_rebuilt_with_one_base_face() {
     assert_no_errors(&opened);
     assert_eq!(counts(&mut opened), [5, 8, 5, 1], "one base face");
 }
+
+/// `folded-pyramid-side-0.69.1.sc`, saved by the 0.69.1 release CLI: the same pyramid with a 1 mm
+/// block on a sketch on the side through (0, 0, 0), (5, 8, 0) and the apex. The fold took a face
+/// away, so the sides have other numbers than the saved name counts. The rebuild says that the
+/// sketch's face is gone; under the saved name it found the next side and moved the block there.
+#[test]
+fn a_sketch_on_a_folded_mesh_converted_by_0_69_1_does_not_move_to_another_side() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/folded-pyramid-side-0.69.1.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let _ = opened.settle_recheck(true);
+    run(&mut opened, "edit.undo", json!({}));
+    let errors: Vec<String> = opened.model.results.iter().filter_map(|r| r.error.as_ref().map(ToString::to_string)).collect();
+    assert!(errors.iter().any(|e| e.contains("no longer exists")), "{errors:?}");
+    let state = opened.world_state().unwrap();
+    let bodies: Vec<_> = state.bodies.iter().map(|b| (b.name.as_str(), b.body.face_count())).collect();
+    assert_eq!(bodies, [("folded-pyramid", 5)]);
+}
