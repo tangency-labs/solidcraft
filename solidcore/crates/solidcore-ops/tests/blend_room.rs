@@ -2864,7 +2864,11 @@ fn a_round_swallowing_a_strip_notched_unevenly_takes_the_longer_pick() {
 
 /// One cut over opposite picks would also take both unpicked spans, and no
 /// cut can take one pick without the other's strip. The round is refused
-/// and the solid kept.
+/// and the solid kept. The refusal names the bound past which each round's
+/// rail leaves the strip (#10843): a round of an edge that turns 45 degrees
+/// sets back `r tan(22.5°)`, the strip is `0.2 √2` wide, so `r = 0.2 √2 /
+/// tan(22.5°) = 0.4 + 0.2 √2`. The two picks were tried just under it and
+/// refused, so no size is named.
 #[test]
 fn a_strip_with_opposite_spans_picked_is_refused_whole() {
     all_fixes();
@@ -2873,7 +2877,21 @@ fn a_strip_with_opposite_spans_picked_is_refused_whole() {
     let mut edges = [edge_at(&b, [0.2, 20., 5.]), edge_at(&b, [0., 19.8, 15.])];
     for _ in 0..2 {
         let refused = blend(&b, Blend::Round, &edges, &[1., 1.], &[], Corners::Filled);
-        assert!(matches!(refused, Err(Error::NoRoom)), "{refused:?}");
+        let Err(Error::TooLarge {
+            size,
+            kind: FitKind::Radius,
+            builds: false,
+            below: Some(below),
+            ..
+        }) = refused
+        else {
+            panic!("{refused:?}");
+        };
+        assert_eq!(size, 0.0);
+        assert!(
+            (below - (0.4 + 0.2 * det::sqrt(2.0))).abs() < 1e-9,
+            "{below}"
+        );
         assert!(b.check(CheckLevel::All).unwrap().is_valid());
         assert_eq!(b.volume(1e-12).unwrap(), before);
         edges.reverse();
