@@ -1338,6 +1338,11 @@ pub(super) fn copy_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return Err(bad(cmd, why));
     }
+    // A copy of a component holds what the component holds: not a place for it to go.
+    if s.doc.inside_component(parent, comp) {
+        let name = s.doc.components.iter().find(|c| c.id == comp).map_or("", |c| c.name.as_str());
+        return Err(bad(cmd, format!("can't place a copy of {name} inside itself or a component within it")));
+    }
     let t = move_vector(p, "translate", Vec3::ZERO, true, cmd)?;
     let m = if bool_(p, "in_place") == Some(true) {
         placing::in_place(s, &occurrence_path(s, p, src.id, cmd)?, parent, placing::parent_path(p, cmd)?.as_deref(), t, cmd)?
