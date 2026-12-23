@@ -322,7 +322,7 @@ fn slid(from: &solidcraft_kernel::Body, edge: usize, to: &Target, p: [f64; 3], t
     to.near(p).into_iter().any(|m| {
         let Ok(Some(c)) = to.body.closest_to_point(&[], &[m], p) else { return false };
         let Some([f, g]) = pair(to.query.edge_faces(m)).filter(|_| c.distance <= SLIDE) else { return false };
-        let normal = |f: usize| to.body.face_normal_at(f, v(c.to)).ok().flatten();
+        let normal = |f: usize| to.query.face_uv(f, v(c.to), tol + BASE_TOL).and_then(|uv| to.query.face_normal(f, uv));
         holds(f)
             && holds(g)
             && normal(f).zip(normal(g)).is_some_and(|(x, y)| x.dot(y) >= SMOOTH)
