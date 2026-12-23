@@ -2048,6 +2048,25 @@ fn tiny_edges_note(name: &str, body: &solidcraft_kernel::Body) -> Option<String>
     ))
 }
 
+/// [`tiny_edges_note`] of each body the products below `start` hold, `start`'s own included, in
+/// product order: the bodies the writer puts in the file. A component no occurrence places is a
+/// product nothing leads to, and gets none. A body in more than one product (a component with
+/// posed arrangements) gets one.
+fn tiny_edges_in_products(products: &[solidcraft_kernel::ExportProduct], start: usize) -> Vec<String> {
+    let mut reached = std::collections::BTreeSet::new();
+    let mut next = vec![start];
+    while let Some(at) = next.pop() {
+        if let Some(product) = products.get(at)
+            && reached.insert(at)
+        {
+            next.extend(product.children.iter().map(|(child, _, _)| *child));
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let bodies = reached.iter().filter_map(|at| products.get(*at)).flat_map(|p| &p.bodies);
+    bodies.filter(|b| seen.insert(std::ptr::from_ref(b.body))).filter_map(|b| tiny_edges_note(&b.name, b.body)).collect()
+}
+
 /// Write each selected body (all when `bodies` is empty) as its own STEP product under one
 /// assembly. Unlike [`step_assembly`], this takes placed bodies, so the occurrences need no
 /// further transform. Mesh bodies are skipped with a note as for a flat STEP export.
@@ -2989,9 +3008,7 @@ pub fn step_assembly_from(
             continue;
         }
         let Some(p) = index.get(&comp).and_then(|i| products.get_mut(*i)) else { continue };
-        let body = framed.as_ref().unwrap_or(&b.body);
-        notes.extend(tiny_edges_note(&b.name, body));
-        p.bodies.push(ExportBody { name: b.name.clone(), body, color: b.body.color() });
+        p.bodies.push(ExportBody { name: b.name.clone(), body: framed.as_ref().unwrap_or(&b.body), color: b.body.color() });
     }
     // An occurrence that has poses (`Assembly::poses`: a flexible occurrence of a linked
     // subassembly, or an occurrence kept for one that is flexible in its linked design) shows
@@ -3017,6 +3034,7 @@ pub fn step_assembly_from(
             _ => return Err(IoError::Invalid("`structure: component` needs exactly one top-level occurrence".into())),
         },
     };
+    notes.extend(tiny_edges_in_products(&products, start));
     Ok((solidcraft_kernel::step_export_products(&products, start, &step_header(format!("{name}.step"), &doc.metadata))?.into_bytes(), notes))
 }
 
@@ -4155,6 +4173,42 @@ mod tests {
         for (case, body) in [("ball", ball), ("rod", rod), ("ball on a rod", both)] {
             assert_eq!(tiny_edges_note(case, &body), None);
         }
+    }
+
+    /// A STEP assembly warns about tiny edges only on the bodies in the file: a body of a placed
+    /// component gets one warning however often the component is placed, and none once no
+    /// occurrence places it, when the file doesn't have it.
+    #[test]
+    fn a_step_assembly_warns_about_tiny_edges_only_on_placed_bodies() {
+        let (mut doc, _) = model();
+        let arm = doc.add_component(Some("Arm"), 0).unwrap();
+        let shifted = solidcraft_doc::rigid(Vec3::new(40.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0);
+        doc.add_occurrence(arm, 0, shifted).unwrap();
+        let plate = FeatureKind::Box {
+            corner: point_expr(Vec3::ZERO),
+            length: "10".into(),
+            width: "20".into(),
+            height: "0.0002".into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        };
+        let id = doc.add_feature(plate, None).unwrap();
+        let feature = doc.feature_mut(id).unwrap();
+        feature.component = arm;
+        feature.body_names = vec!["Foil".into()];
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        let st = m.state();
+        let export = |doc: &Document| {
+            let (bytes, notes) = step_assembly(doc, &st, "t").unwrap();
+            (String::from_utf8(bytes).unwrap().matches("MANIFOLD_SOLID_BREP(").count(), notes)
+        };
+        let (solids, notes) = export(&doc);
+        assert_eq!(solids, 2);
+        assert!(matches!(notes.as_slice(), [note] if note.starts_with("Foil: 4 edges are shorter than")), "{notes:?}");
+        doc.occurrences.clear();
+        assert_eq!(export(&doc), (1, Vec::new()));
     }
 
     /// A refusal of an all-mesh STEP or IGES export names the first three meshes and counts the
