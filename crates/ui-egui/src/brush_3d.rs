@@ -57,7 +57,7 @@ pub(crate) fn select_mode(app: &mut SolveApp, mode: Mode) -> bool {
 }
 
 pub(crate) fn editing(app: &SolveApp) -> bool {
-    crate::workspace::focused_sketch(app).is_some_and(|sketch| {
+    crate::workspace::focused_model_sketch(app).is_some_and(|sketch| {
         app.ink_sketches.get(&app.session.uid) == Some(&sketch)
             || app.session.doc.sketch(sketch).is_ok_and(|sk| sk.wires.iter().any(|wire| wire.ink_diameter.is_some()))
     })

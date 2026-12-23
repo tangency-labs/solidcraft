@@ -261,3 +261,45 @@ fn the_options_panel_on_a_sheet_says_what_its_sizes_are() {
     h.frames(6);
     assert!(model.iter().all(|label| h.widget(label).is_some()), "{}", h.call("ui.inspect", json!({})));
 }
+
+/// Move's window on a sheet has the handles it has in the model: dragging one shows where the line
+/// will go, and OK moves it there in one undo step.
+#[test]
+fn move_on_a_sheet_has_its_handles_and_shows_the_result() {
+    for place in PLACES {
+        let mut h = sketching(place);
+        h.app.run("sketch.line", json!({"points": [[10, 10], [40, 10]], "infer": false})).unwrap();
+        h.frames(3);
+        let steps = h.app.session.undo.len();
+        h.run(&json!([{"start": "sketch.move"}, {"click": at([18.0, 10.0])}, {"frames": 3}])).unwrap();
+        let [x, y] = h.at(&json!({"handle": "move_y"})).unwrap_or_else(|err| panic!("{place:?}: no Move handles: {err}"));
+        h.run(&json!([{"drag": [[x, y], [x, y - 60.0]], "steps": 6}, {"frames": 3}])).unwrap();
+        h.settle();
+        let shown = h.app.preview.sketches.first().unwrap_or_else(|| panic!("{place:?}: no preview: {:?}", h.app.preview.error));
+        let [curve] = shown.curves[..] else { panic!("{place:?}: {:?}", shown.curves) };
+        let pts = shown.sketch.sketch.polyline(curve);
+        let (from, to) = (pts.first().unwrap(), pts.last().unwrap());
+        assert!(from.y > 11.0 && (from.y - to.y).abs() < 1e-9 && (from.x - 10.0).abs() < 1e-6, "{place:?}: {from:?} {to:?}");
+        assert!(close(lines(&h)[0][0], [10.0, 10.0], 1e-9), "{place:?}: a drag changes nothing before OK");
+        let expected = [from.x, from.y];
+        h.run(&json!([{"key": "Enter"}, {"frames": 3}])).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none(), "{place:?}: {:?}", h.app.status);
+        assert!(close(lines(&h)[0][0], expected, 1e-6), "{place:?}: {:?}, not {expected:?}", lines(&h));
+        assert_eq!(h.app.session.undo.len(), steps + 1, "{place:?}");
+    }
+}
+
+/// A preview of a sheet's sketch holds only what changes in it, and one that can't be made says why.
+#[test]
+fn a_sheet_preview_holds_only_the_sketch() {
+    let mut h = sketching(Place::Sheet);
+    h.app.run("sketch.line", json!({"points": [[10, 10], [40, 10]], "ids": ["low"], "infer": false})).unwrap();
+    let colors = crate::preview::colors(&h.app);
+    let moved = ("sketch.move".to_string(), json!({"entities": ["low"], "translate": [0, 5]}));
+    let built = crate::preview::compute(&h.app.session, &[moved], colors).unwrap();
+    assert_eq!(built.sketches.len(), 1);
+    assert!(built.interaction.is_none() && built.replaced.is_empty());
+    let missing = ("sketch.move".to_string(), json!({"entities": ["nope"], "translate": [0, 5]}));
+    assert!(crate::preview::compute(&h.app.session, &[missing], colors).is_err());
+}

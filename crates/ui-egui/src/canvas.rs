@@ -18,6 +18,7 @@ use solidcraft_engine::geom::prelude::*;
 
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
+use crate::sketch_view::InHand;
 use crate::viewport::{Proj, projected_polygon};
 use solidcraft_theme::Tokens;
 
@@ -77,7 +78,7 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
     let Some(first) = &item else { return stored_plane(d) };
     // Placed only for a dialog with a pick to sit on: a dialog without one (a motion study playing
     // over a drag's frames) would place the whole world again at every frame.
-    let st = crate::open_meshing::session_world(&app.session);
+    let st = crate::sketch_view::tool_world(app);
     // Move/Copy's triad sits on a picked 3D sketch curve too, at the middle of its box: such a
     // curve is a wire, not one of the sketch's own curves (#26629).
     if let (Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { .. }), Sel::SketchCurve { id, sketch }) = (&d.kind, first)
@@ -266,7 +267,7 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
         // lies in the sketch plane. Scale has no arrow: a factor is not a length, and the
         // square handle it wants is its own change.
         Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { .. }) => {
-            (at, app.session.active_sketch.and_then(|id| st.sketch(id)).and_then(|ss| ss.plane.x.normalized()))
+            (at, crate::sketch_view::tool_solved(app).and_then(|ss| ss.plane.x.normalized()))
         }
         // The rectangular pattern's spacing grows along the direction it was given, which the
         // module works out per variant. Offset's arrow is already computed above, per picked
@@ -735,7 +736,14 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         crate::gizmo::cancel(ui.ctx(), sketch_move_id);
         return;
     }
-    quick_measure_paths(app, ui, painter, proj);
+    // A window opened for a sheet's sketch belongs to its sheet: this view neither draws its handles
+    // nor lets go of the one being dragged there.
+    if crate::sketch_view::elsewhere(app) {
+        return;
+    }
+    if !crate::sketch_view::on_sheet(app) {
+        quick_measure_paths(app, ui, painter, proj);
+    }
     let Some(mut d) = app.dialog.take() else {
         crate::gizmo::cancel(ui.ctx(), sketch_move_id);
         return;
@@ -1084,8 +1092,8 @@ pub(crate) fn sketch_move_triad(app: &SolveApp, d: &Dialog, pivot: Vec3) -> Opti
         return None;
     }
     let Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { x, y, z, angle, three_d, .. }) = &d.kind else { return None };
-    let st = crate::open_meshing::session_world(&app.session);
-    let plane = app.session.active_sketch.and_then(|id| st.sketch(id))?.plane;
+    let st = crate::sketch_view::tool_world(app);
+    let plane = st.sketch(crate::sketch_view::tool_sketch(app)?.id())?.plane;
     let (px, py, pn) = (plane.x, plane.y, plane.normal());
     let len = |v: &String| sketch_move_len(app, v);
     let dz = if *three_d { len(z) } else { 0.0 };
@@ -1234,10 +1242,13 @@ pub(crate) fn format_len(doc: &solidcraft_engine::doc::Document, v: f64) -> Stri
 }
 
 /// Where a sketch point picked as "<sketch id>:<point id>" (or a bare id of the active sketch) is.
+/// Only a sketch of the model is named by its number.
 pub(crate) fn sketch_point_at(app: &SolveApp, st: &solidcraft_engine::doc::ModelState, id: &str) -> Option<Vec3> {
-    let (sketch, point) = match id.split_once(':') {
-        Some((sketch, point)) => (sketch.parse().ok()?, point),
-        None => (app.session.active_sketch?, id),
+    let hand = crate::sketch_view::tool_sketch(app);
+    let (sketch, point) = match (hand, id.split_once(':')) {
+        (Some(InHand::Sheet { sketch, .. }), _) => (sketch, id),
+        (_, Some((sketch, point))) => (sketch.parse().ok()?, point),
+        (_, None) => (app.session.active_sketch?, id),
     };
     let ss = st.sketch(sketch)?;
     // A drawn 3D point, `<wire>@<index>` (Move/Copy in a 3D sketch picks these).

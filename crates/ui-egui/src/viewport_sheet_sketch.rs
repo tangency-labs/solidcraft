@@ -235,6 +235,7 @@ fn right_click(app: &mut SolveApp, p: Pos2, mods: egui::Modifiers) {
 fn draw(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, pointer: Option<Pos2>, mods: egui::Modifiers) {
     let viewport = ui.ctx().viewport_id();
     paint(app, painter, proj);
+    crate::preview::paint_sketches(app, painter, proj);
     open_sketch_overlay(app, painter, proj);
     if !ui.input(|i| i.pointer.primary_down() || i.pointer.primary_pressed()) {
         crate::dim_view::clear_consumed_outside_press(viewport);
@@ -253,6 +254,7 @@ fn draw(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &P
     if let Some(tool) = app.tool.as_ref() {
         crate::tools::preview(app, tool, painter, proj);
     }
+    crate::canvas::show(app, ui, painter, proj);
     crate::sketch_tools::show(app, ui, painter, proj);
     paint_loose_ends(app, painter, proj);
     crate::drag_snap::show(app, painter, proj);

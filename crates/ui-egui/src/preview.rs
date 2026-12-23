@@ -38,6 +38,7 @@ use solidcraft_engine::kernel::history::Change;
 
 use crate::SolveApp;
 use crate::gpu::{GpuScene, SceneSlot};
+use crate::sketch_view::InHand;
 use solidcraft_theme::Tokens;
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -1697,6 +1698,11 @@ pub fn compute(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
 }
 
 fn compute_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors) -> WorkerResult {
+    if let Some(hand @ InHand::Sheet { .. }) = InHand::of(s)
+        && cmds.iter().all(|(command, _)| command.starts_with("sketch."))
+    {
+        return sheet_sketch_outcome(s, hand, cmds, colors);
+    }
     if cmds.iter().any(|(command, params)| {
         matches!(
             command.as_str(),
@@ -1755,6 +1761,18 @@ fn compute_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Wor
         }
         None => compute_whole_outcome(s, cmds, colors, &[]),
     }
+}
+
+/// What `cmds` change in the sheet's sketch being edited. The model, which they can't change, is
+/// not evaluated.
+fn sheet_sketch_outcome(s: &Session, hand: InHand, cmds: &[(String, Value)], colors: Colors) -> WorkerResult {
+    let mut after = s.scratch();
+    for (id, params) in cmds {
+        if let Err(error) = after.execute(id, params) {
+            return WorkerResult::err(error);
+        }
+    }
+    WorkerResult::settled(Ok(build(&hand.world(s), &hand.world(&after), colors)))
 }
 
 /// The whole result of `cmds`, drawn in place of the bodies it changes (a Join as the joined body,
@@ -3031,7 +3049,8 @@ pub fn point_triangle_dist(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f64 {
 
 /// The same computed sketch preview is drawn over both native GPU and CPU viewports.
 pub fn paint_sketches(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewport::Proj) {
-    if app.preview.rolled_back {
+    // A sheet sketch's preview is drawn on its sheet only.
+    if app.preview.rolled_back || crate::sketch_view::elsewhere(app) {
         return;
     }
     // Offset Curve's result is a linked 3D curve of the sketch being edited, which only this

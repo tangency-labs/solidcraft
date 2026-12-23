@@ -90,6 +90,12 @@ pub(crate) fn canvas_world(app: &SolveApp) -> Arc<ModelState> {
     in_hand(app).map_or_else(|| crate::open_meshing::shown_world(app), |hand| hand.shown_world(app))
 }
 
+/// The world the open window's picks are placed in: the sheet sketch's, where the view being painted
+/// edits one, else the model's.
+pub(crate) fn tool_world(app: &SolveApp) -> Arc<ModelState> {
+    tool_sketch(app).map_or_else(|| crate::open_meshing::session_world(&app.session), |hand| hand.world(&app.session))
+}
+
 /// Whether the view being painted is a drawing's sheet with its sketch open.
 pub(crate) fn on_sheet(app: &SolveApp) -> bool {
     matches!(in_hand(app), Some(InHand::Sheet { .. }))
