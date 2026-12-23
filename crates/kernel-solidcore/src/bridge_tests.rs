@@ -688,12 +688,10 @@ fn a_blend_between_rims_of_unequal_length_meets_them_straight_across() {
     }
 }
 
-#[test]
-fn a_blend_opposite_a_rounded_jog_meets_both_rims_straight_across_clear_of_it() {
-    // A box's top front rim, straight from (0, 0, 10) to (100, 0, 10), blended to the top front
-    // rim of a block 6 out and 4 higher whose front jogs back from y 6 to 14 at x = 40, both
-    // corners of the jog rounded (radius 3). 25 clear of the jog each cross-section meets both
-    // rims straight across; beside it they lean at most 6.5 along x.
+/// A box's top front rim, straight from (0, 0, 10) to (100, 0, 10), and a block 6 out and 4
+/// higher whose top front rim jogs back from y 6 to 14 at x = 40, both corners of the jog rounded
+/// (radius 3) (#35201): the box, the block, and picks along the block's rim.
+fn box_and_jogged_block() -> (Body, Body, [Vec3; 5]) {
     let low = box_solid(Vec3::new(0.0, -20.0, 0.0), Vec3::new(100.0, 0.0, 10.0)).unwrap();
     let p = solidcore_record::Vec2::new;
     let corners = [p(0.0, 6.0), p(40.0, 6.0), p(40.0, 14.0), p(100.0, 14.0), p(100.0, 26.0), p(0.0, 26.0)];
@@ -708,12 +706,45 @@ fn a_blend_opposite_a_rounded_jog_meets_both_rims_straight_across_clear_of_it() 
         Vec3::new(40.88, 13.12, 14.0),
         Vec3::new(70.0, 14.0, 14.0),
     ];
-    let (made, gap) =
-        blend_between(&low, &[Vec3::new(50.0, 0.0, 10.0)], &step, &picks, [Continuity::G1; 2], [0.0; 2], None, None, 41, false).unwrap();
+    (low, step, picks)
+}
+
+#[test]
+fn a_blend_leaves_each_edge_carrying_its_face_on_past_it() {
+    // The jog's own edge, x = 40 from y 9 to 11, runs towards the box. Its block side faces +x and
+    // holds the way to the box best, but carried on past this edge it rises; the top carried on
+    // past it runs out along +x. The blend leaves the top there, as it does the straight rim
+    // (along -y), and never back down over the side.
+    let (low, step, picks) = box_and_jogged_block();
+    let chain_b = chain(&step, &picks).unwrap();
+    let line = ChainLine::of(&step, &chain_b).unwrap();
+    let towards = (ChainLine::of(&low, &chain(&low, &[Vec3::new(50.0, 0.0, 10.0)]).unwrap()).unwrap().middle().unwrap() - line.middle().unwrap())
+        .normalized()
+        .unwrap();
+    let sides = support_faces(step.record(), &chain_b, towards, step.size()).unwrap();
+    let stations = line.stations(201, 0.0, false).unwrap();
+    let frames = frames_on(step.record(), &sides, &stations, &line, Leave::Across, &[]).unwrap();
+    let leave_at = |at: Vec3| frames.iter().min_by(|f, g| f.p.dist(at).total_cmp(&g.p.dist(at))).unwrap().leave;
+    let (jog, rim) = (leave_at(Vec3::new(40.0, 10.0, 14.0)), leave_at(Vec3::new(20.0, 6.0, 14.0)));
+    assert!(jog.dot(Vec3::X) > 0.999, "the blend leaves the jog's edge along {jog:?}");
+    assert!(rim.dot(Vec3::Y * -1.0) > 0.999, "the blend leaves the straight rim along {rim:?}");
+}
+
+#[test]
+fn a_blend_opposite_a_rounded_jog_meets_both_rims_straight_across_clear_of_it() {
+    // The box's rim blended to the jogged block's (#35201). 25 clear of the jog each cross-section
+    // meets both rims straight across; beside it they lean at most 6.5 along x. The blend passes
+    // SMLib's check and stitches to both bodies.
+    let (low, step, picks) = box_and_jogged_block();
+    let blend =
+        |stitch: bool| blend_between(&low, &[Vec3::new(50.0, 0.0, 10.0)], &step, &picks, [Continuity::G1; 2], [0.0; 2], None, None, 41, stitch);
+    let (made, gap) = blend(false).unwrap();
     let (worst, (clear, at)) = leans_along_x(&made, 40.0);
     assert!(clear < 0.05, "clear of the jog a cross-section leans {clear} along x at x = {at}");
     assert!(worst <= 6.5, "the cross-sections lean up to {worst} along x");
     assert!(gap <= BLEND_FIT, "the boundary lies {gap} off its edges");
+    assert!(crate::validation::failing_check(&made).unwrap().passed(), "SMLib's check of the blend");
+    blend(true).unwrap_or_else(|e| panic!("stitched: {e}"));
 }
 
 /// How far the blend's cross-sections (its face's lines across, from boundary to boundary) lean
