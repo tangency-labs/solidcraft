@@ -5682,7 +5682,11 @@ pub fn assembly_joints(
         return None;
     }
     let joints = owned_joints(&app.session.doc, path, component);
-    let eye = joints.first().and_then(|j| owner_folder(&app.session.doc, j.id));
+    // A flexible copy of a linked subassembly has joints of its own, beside any made here between
+    // the parts of another copy, which are listed at every copy: its eye is its own folder's.
+    let own = Session::joints_folder(path);
+    let folders: Vec<String> = joints.iter().filter_map(|j| owner_folder(&app.session.doc, j.id)).collect();
+    let eye = if folders.contains(&own) { Some(own) } else { folders.into_iter().next() };
     joint_group(app, rows, &joints, &format!("{key}/own-joints"), eye.as_deref(), "joint", "Joints", depth)
 }
 
