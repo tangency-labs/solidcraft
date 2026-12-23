@@ -865,6 +865,75 @@ fn boxes_touching_along_an_edge_union_to_a_closed_body() {
     assert_eq!(u.solid_count().unwrap(), 2);
 }
 
+/// tangency-labs/solidcraft#32209: two cubes of side s that overlap by e along an edge, their
+/// tops and bottoms in one plane, at the origin and moved to (100000, -200000, 50000), square to
+/// the axes and turned. Moved far away and turned, a corner's coordinates are rounded by more
+/// than its offset from its own face's origin shows, so the corner was read as off that face and
+/// the shared square's opposite corners were made one: the union was refused at 1.5e-5 to 2e-5.
+///
+/// The outline of the top is two squares less the square they share: three corners of each and
+/// the two crossings, 8 vertices and 8 sides, of length 8 s - 4 e. So the solid has 8 walls, a
+/// top and a bottom, 3 * 8 edges and 2 * 8 vertices. Its volume is 2 s³ - e² s, and its area
+/// 2 (2 s² - e²) + s (8 s - 4 e). The area is held to half of the 4 e s of wall the overlap
+/// takes away, which the volume is too coarse to show.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops geometry
+fn cubes_overlapping_by_a_hair_along_an_edge_join_in_every_pose() {
+    use solidcore_ops::affine::rotation;
+
+    all_fixes();
+    let mut wrong = Vec::new();
+    for (axis, degrees) in [
+        ([0.0, 0.0, 1.0], 0.0_f64),
+        ([0.0, 0.0, 1.0], 30.0),
+        ([1.0, 2.0, 3.0], 37.0),
+        ([1.0, 0.0, 0.0], 45.0),
+    ] {
+        for to in [[0.0; 3], [100_000.0, -200_000.0, 50_000.0]] {
+            let mut pose = rotation([0.0; 3], axis, degrees.to_radians()).unwrap();
+            pose[3][..3].copy_from_slice(&to);
+            for s in [0.2, 20.0, 20_000.0] {
+                for e in [1.5e-5, 1.9e-5, 2e-5, 3e-5, 1e-4] {
+                    let cube = |at: f64| {
+                        let b = make_box([at, at, 0.0], [s; 3]).unwrap();
+                        b.transform(&pose).unwrap();
+                        b
+                    };
+                    let case = format!("s {s} e {e:e} turned {degrees} about {axis:?} at {to:?}");
+                    let u = match boolean(cube(0.0), cube(s - e), BooleanOp::Union) {
+                        Ok(Some(u)) => u,
+                        Ok(None) => {
+                            wrong.push(format!("{case}: empty"));
+                            continue;
+                        }
+                        Err(err) => {
+                            wrong.push(format!("{case}: {err}"));
+                            continue;
+                        }
+                    };
+                    let report = u.check(CheckLevel::All).unwrap();
+                    let got = (u.solid_count().unwrap(), u.counts().unwrap());
+                    let (v, a) = (u.volume(1e-11).unwrap(), u.area(1e-12).unwrap());
+                    let want_v = 2.0 * s * s * s - e * e * s;
+                    let want_a = 2.0 * (2.0 * s * s - e * e) + s * (8.0 * s - 4.0 * e);
+                    if !(report.is_valid()
+                        && got == (1, [10, 24, 16])
+                        && (v - want_v).abs() <= 1e-9 * want_v
+                        && (a - want_a).abs() <= 2.0 * e * s)
+                    {
+                        wrong.push(format!(
+                            "{case}: solids and counts {got:?}, volume {v} of {want_v}, \
+                             area {a} of {want_a}, {}",
+                            report.text
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// A 20 mm box with a closed void at its middle: a 10 mm cube void, or a sphere void of radius 5.
 fn box_with_void(cube: bool) -> Body {
     let tool = if cube {
@@ -4146,6 +4215,50 @@ fn a_ball_whose_pole_lies_on_a_posts_wall_joins_it_at_every_size() {
         (8.0, 3.0, [3, 5, 4]),
     ] {
         failed.extend(ball_on_wall_failures(r, 5.0, big, r, &join, Some(counts)));
+    }
+    assert!(failed.is_empty(), "{} failed: {failed:#?}", failed.len());
+}
+
+/// #32499: the ball of #31802 on the post's -y side. From the pole the wall leaves the ball's
+/// seam by x²/2r at x along it, and the end of the piece the two share lies at x²/2r = 1.33e-5
+/// mm (post r 2, x = 0.0073), 1.34e-5 (r 2.5, x = 0.0082) and 1.009e-5 (r 1.5, x = 0.0055):
+/// past the joined edge's 1e-5, within the 2e-5 of both edges by which they were made one. The
+/// edge's trim on the ball stayed at the far end of the period (a gap in U of 0.9997 in the
+/// loop) though the volume was right. The reference integrates the circular section overlap
+/// independently of the boolean; the rounded volumes are from the report.
+#[test]
+fn a_ball_on_the_minus_y_wall_joins_at_the_four_remaining_sizes() {
+    all_fixes();
+    let mut failed = Vec::new();
+    for (r, h, big, rounded) in [
+        (2.0, 5.0, 3.0, 146.9853),
+        (2.5, 5.0, 5.0, 566.0309),
+        (1.5, 5.0, 6.0, 913.9107),
+        (1.5, 12.0, 6.0, 913.9107),
+    ] {
+        let want = PI * r * r * h + 4.0 / 3.0 * PI * big * big * big
+            - ball_on_wall_inside(r, h, big, big + 1.0);
+        assert!(
+            (want - rounded).abs() < 0.00005,
+            "post r {r} h {h}, ball r {big}: integral {want}, report {rounded}"
+        );
+        // both orders on this side, and the other side; every size is reported
+        failed.extend(ball_on_wall_failures(
+            r,
+            h,
+            big,
+            -r,
+            &[(BooleanOp::Union, false), (BooleanOp::Union, true)],
+            None,
+        ));
+        failed.extend(ball_on_wall_failures(
+            r,
+            h,
+            big,
+            r,
+            &[(BooleanOp::Union, false)],
+            None,
+        ));
     }
     assert!(failed.is_empty(), "{} failed: {failed:#?}", failed.len());
 }
@@ -15192,6 +15305,72 @@ fn issue_31839_sphere_nearly_tangent_to_cone_base_circle_step_nurb() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+/// #29915: a cone of base radius 30 and height 40 intersected with a ball about its apex that
+/// reaches `e` past the base. For `e` of exactly 0.00002, the sum of the two edges' tolerances,
+/// the ball's lowest point is that far from the base, and the side of the base the ball is on was
+/// read there from their directions, which are parallel: rounding decided it, at some positions
+/// wrongly, the disc the ball cuts from the base was dropped, and the cut was refused ("every
+/// region of it is void").
+/// By hand, with ρ = 40 + e: the sector 2π ρ³ (1 − 0.8) / 3 less the cap π e² (3ρ − e) / 3 below
+/// the base, 26808.297522989 for 0.00002.
+#[test]
+fn a_ball_about_a_cones_apex_reaching_twice_the_tolerance_past_the_base_is_cut_at_every_position() {
+    all_fixes();
+    let mut wrong = Vec::new();
+    for at in [
+        [0.0, 0.0, 0.0],
+        [1000.0, 0.0, 50_000.0],
+        [100_000.0, 0.0, 50_000.0],
+        [100_000.0, -200_000.0, 49_000.0],
+        [100_000.0, -200_000.0, 50_000.0],
+        [100_000.0, -200_000.0, 55_000.0],
+        [100_000.0, -200_000.0, 60_000.0],
+    ] {
+        let [x, y, z] = at;
+        let line = |start: [f64; 3], end: [f64; 3]| Curve::Line { start, end };
+        let (rim, apex) = ([x + 30.0, y, z], [x, y, z + 40.0]);
+        let section = [line(at, rim), line(rim, apex), line(apex, at)];
+        let rim = [x, y + 30.0, z];
+        let quarter = [line(at, rim), line(rim, apex), line(apex, at)];
+        for e in [1.99e-5, 2e-5, 2.01e-5] {
+            let reach = 40.0 + e;
+            let want =
+                2.0 * PI * reach * reach * reach * 0.2 / 3.0 - PI * e * e * (3.0 * reach - e) / 3.0;
+            for (how, cone) in [
+                ("made", make_cone(at, 30.0, 0.0, 40.0).unwrap()),
+                (
+                    "turned",
+                    revolve(&section, at, [0.0, 0.0, 1.0], TAU, true).unwrap(),
+                ),
+                (
+                    "turned the other way, as SolidCraft's Cone",
+                    revolve(&section, at, [0.0, 0.0, -1.0], TAU, true).unwrap(),
+                ),
+                (
+                    "that one a quarter turn on (#31834)",
+                    revolve(&quarter, at, [0.0, 0.0, -1.0], TAU, true).unwrap(),
+                ),
+            ] {
+                let ball = make_sphere(apex, reach).unwrap();
+                match boolean(round_tripped(&cone), ball, BooleanOp::Intersect) {
+                    Ok(Some(got)) => {
+                        let report = got.check(CheckLevel::All).unwrap();
+                        let (n, v) = (got.solid_count().unwrap(), volume(&got));
+                        if !report.is_valid() || n != 1 || (v - want).abs() > 1e-9 * want {
+                            wrong.push(format!(
+                                "{how} at {at:?}, {e}: {n} solids of {v}, by hand {want}: {}",
+                                report.text
+                            ));
+                        }
+                    }
+                    other => wrong.push(format!("{how} at {at:?}, {e}: {other:?}")),
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// #32157: intersecting a block holding a spherical void of radius `r` with a concentric ball
