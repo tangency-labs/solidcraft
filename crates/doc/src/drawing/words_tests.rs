@@ -7,7 +7,7 @@ use crate::drawing::view::ViewLabel;
 use crate::format::DRAWING;
 
 /// [`plate`] with everything a new drawing's records have that a release from before them can't read:
-/// the built-in title block and its template's words over a cell, a parts list, a revision table and
+/// the built-in title block and its template's words over two cells, a parts list, a revision table and
 /// a labelled view.
 fn worded() -> Drawing {
     use crate::drawing::SheetComponent;

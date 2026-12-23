@@ -195,7 +195,7 @@ pub struct SheetSettings {
     pub orientation: Option<String>,
     /// Its title block: a definition (`size_mm`, `outline_line_mm`, `cell_line_mm`, `cells`) that
     /// sits on the drawing border's lower-right corner and must fit inside it, `"built-in"` for the
-    /// built-in block (150 x 40 mm), `"iso-7200"` for the 180 x 61 mm one with every ISO 7200 cell,
+    /// built-in block (170 x 45 mm), `"iso-7200"` for the 180 x 61 mm one with every ISO 7200 cell,
     /// `"compact"` for its lower 49 mm alone, or `null` for none.
     #[serde(default, deserialize_with = "title_block", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Value")]
@@ -230,9 +230,9 @@ pub struct SheetSettings {
     pub excluded: Option<Map<String, Value>>,
     /// Text shown in place of its title block cells' values, by cell name (each a text cell of
     /// its block; the built-in block's are `title`, `reference`, `created_by`, `approved_by`,
-    /// `date_of_issue`, `units`, `material`, `finish`, `mass`, `scale`, `language`, `sheet`,
-    /// `legal_owner` and `general_tolerances`; the ISO 7200 block has no `reference`, and has
-    /// `identification_number`, `document_type`, `document_status`, `revision` and `department`):
+    /// `document_type`, `date_of_issue`, `language`, `sheet`, `material`, `finish`, `mass`, `scale`,
+    /// `units`, `legal_owner` and `general_tolerances`; the ISO 7200 block has no `reference`, and has
+    /// `identification_number`, `document_status`, `revision` and `department`):
     /// `{cell: text}`, merged into the ones it has, a text also as the `{"message": id}` `drawing.inspect` gives for a built-in template's
     /// words; `null` for a cell drops its override, `null` for all of them drops them all. The values
     /// are still worked out, and `drawing.inspect` shows them beside.

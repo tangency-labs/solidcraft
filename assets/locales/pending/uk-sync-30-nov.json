@@ -1489,7 +1489,6 @@
         "ui.drawing_panel.bodies_in_view": "Тіла в цьому виді",
         "ui.drawing_panel.bodies_in_view_hint": "Зніміть прапорець із тіла або компонента, щоб виключити його з цього виду.",
         "ui.drawing_panel.bodies_in_view_hint_design": "Те, що приховано в проєкті, також виключається. Зніміть прапорець із тіла або компонента, щоб виключити більше в цьому виді.",
-        "ui.drawing_panel.compact": "SolidCraft · компактно",
         "ui.drawing_panel.from_parent": "З батьківського виду",
         "ui.drawing_panel.not_found": "Не знайдено в проєкті: {body}",
         "ui.drawing_panel.shows": "Показує",

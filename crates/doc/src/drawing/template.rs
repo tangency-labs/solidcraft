@@ -13,8 +13,9 @@
 //! The built-ins ([`BUILT_INS`]) are made in code when asked for, never stored: ISO A4 to A0, each
 //! for a part and for an assembly, one sheet with the ISO border and the built-in title block
 //! ([`default_block`](title_block::default_block)), the kind's general tolerances over its cell
-//! ([`PART_NOTE`], [`ASSEMBLY_NOTE`]), a built-in message that prints in the drawing's language (#19884)
-//! until someone types over it. A part's drawing starts from ISO A3 and an assembly's from
+//! ([`PART_NOTE`], [`ASSEMBLY_NOTE`]) and its document type over its type cell ([`PART_TYPE`],
+//! [`ASSEMBLY_TYPE`]), each a built-in message that prints in the drawing's language (#19884) until
+//! someone types over it. A part's drawing starts from ISO A3 and an assembly's from
 //! ISO A2 ([`default_for`]). A drawing saved as a template replaces or changes them: a copy of a
 //! built-in with a company's changes, its own note among them, is a template like any other. A later
 //! built-in never changes a drawing made from an earlier one: a drawing keeps copies, never names.
@@ -65,6 +66,11 @@ pub const PART_NOTE: &str = "drawing.paper.template.part_note";
 pub const ASSEMBLY_NOTE: &str = "drawing.paper.template.assembly_note";
 /// The title block cell the notes are given over.
 const TOLERANCES_CELL: &str = "general_tolerances";
+/// The built-in messages a part's built-ins and an assembly's call their document by ("Part drawing",
+/// "Assembly" in English), over the block's type cell.
+pub const PART_TYPE: &str = "drawing.paper.template.part_type";
+pub const ASSEMBLY_TYPE: &str = "drawing.paper.template.assembly_type";
+const TYPE_CELL: &str = "document_type";
 
 /// The built-in a new drawing starts from when nothing else is chosen: ISO A3 for a part, ISO A2 for
 /// an assembly.
@@ -495,20 +501,21 @@ pub fn assembly(name: &str) -> Option<bool> {
 /// The built-in template `name` ([`BUILT_INS`]), made now; none for another name.
 pub fn built_in(name: &str) -> Option<Result<Drawing>> {
     let (size, title, assembly) = parse(name)?;
-    let note = if assembly { ASSEMBLY_NOTE } else { PART_NOTE };
+    let (note, kind) = if assembly { (ASSEMBLY_NOTE, ASSEMBLY_TYPE) } else { (PART_NOTE, PART_TYPE) };
     // Every size lies flat, A4 too: a sheet stands upright only when Portrait is chosen (#21676).
-    Some(made(&title, drawing_sheet::Sheet::standard(size, Orientation::Landscape), note))
+    Some(made(&title, drawing_sheet::Sheet::standard(size, Orientation::Landscape), note, kind))
 }
 
-/// One sheet of `paper` with the ISO border and the built-in title block, the built-in message `note`
-/// over its general tolerances.
-fn made(title: &str, paper: drawing_sheet::Sheet, note: &str) -> Result<Drawing> {
+/// One sheet of `paper` with the ISO border and the built-in title block, the built-in messages
+/// `note` over its general tolerances and `kind` over its document type.
+fn made(title: &str, paper: drawing_sheet::Sheet, note: &str, kind: &str) -> Result<Drawing> {
     let mut id_source = IdSource::seeded(BUILT_IN_SEED);
     let mut d = Drawing::new(title, "en", "Sheet 1", paper, Some(DrawingBorderProfile::iso()), &BTreeSet::new(), &mut id_source)?;
     if let Some(first) = d.sheets.first_mut() {
         let first = Arc::make_mut(first);
         first.title_block = Some(title_block::default_block());
         first.title_block_overrides.insert(TOLERANCES_CELL.into(), PaperText::built_in(note));
+        first.title_block_overrides.insert(TYPE_CELL.into(), PaperText::built_in(kind));
     }
     check(&d)?;
     Ok(d)

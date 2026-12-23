@@ -182,15 +182,16 @@ fn symbol_size(room: Vec2) -> Option<f64> {
     SYMBOL_SIZES_MM.into_iter().rev().find(|h| 5.5 * h <= room.x && 2.5 * h <= room.y)
 }
 
-/// The built-in block, 150 x 40 mm (#22084): fifteen cells in four rows, small enough to leave an A4
-/// sheet its room. Labels are 1.8 mm high (ISO 3098-0's smallest lettering), values 2.5 mm, and the title
-/// and the reference, which share the bottom row, 3.5 mm. Values come from the component the sheet
+/// The built-in block, 170 x 45 mm (#22084): sixteen cells in four rows, narrow enough for an A4 sheet
+/// with room beside it. Labels are 1.8 mm high (ISO 3098-0's smallest lettering), values 2.5 mm, and the
+/// title and the reference, which share the bottom row, 3.5 mm. Values come from the component the sheet
 /// documents, the drawing, its newest revision and the sheet, as in [`iso_7200_block`]; the title is the
 /// documented component's name and the reference is the name of the file the drawing is in
-/// (`drawing.file_name`). The general tolerances start empty, for a shop's own.
+/// (`drawing.file_name`). The document type and the general tolerances start empty: a template writes
+/// its own there.
 ///
-/// It is narrower than ISO 7200's 180 mm and leaves out its identification number and document type, and
-/// the revision, the status and the department: [`iso_7200_block`] has them all.
+/// It is narrower than ISO 7200's 180 mm and has a reference for its identification number. It leaves
+/// out the revision, the status and the department: [`iso_7200_block`] has them.
 pub fn default_block() -> TitleBlock {
     use CellAlign::{Centre, Left, Start};
     use Source::{Component, Drawing, Revision, Sheet};
@@ -200,25 +201,25 @@ pub fn default_block() -> TitleBlock {
         cell.date_format = true;
     }
     let cells = [
-        ("title", [-150.0, 0.0, -70.0, 10.0], text_value(3.5, Start, title_fit(), vec![field(Component, "name")])),
-        ("reference", [-70.0, 0.0, 0.0, 10.0], text_value(3.5, Start, whole, vec![field(Drawing, "file_name")])),
-        ("created_by", [-150.0, 10.0, -103.0, 20.0], text_value(2.5, Start, most(20), vec![field(Revision, "designer")])),
-        ("approved_by", [-103.0, 10.0, -56.0, 20.0], text_value(2.5, Start, most(20), vec![field(Revision, "checker")])),
+        ("title", [-170.0, 0.0, -100.0, 10.0], text_value(3.5, Start, title_fit(), vec![field(Component, "name")])),
+        ("reference", [-100.0, 0.0, -30.0, 10.0], text_value(3.5, Start, whole, vec![field(Drawing, "file_name")])),
+        ("document_type", [-30.0, 0.0, 0.0, 10.0], text_value(2.5, Start, most(24), Vec::new())),
+        ("created_by", [-170.0, 10.0, -120.0, 20.0], text_value(2.5, Start, most(20), vec![field(Revision, "designer")])),
+        ("approved_by", [-120.0, 10.0, -70.0, 20.0], text_value(2.5, Start, most(20), vec![field(Revision, "checker")])),
         // Tall enough for the date with its format under it.
-        ("date_of_issue", [-56.0, 10.0, -28.0, 20.0], date),
-        ("units", [-28.0, 10.0, 0.0, 20.0], text_value(2.5, Centre, most(8), vec![field(Drawing, "units")])),
-        ("material", [-150.0, 20.0, -101.0, 27.9], text_value(2.5, Start, whole, vec![field(Component, "material")])),
-        ("finish", [-101.0, 20.0, -60.0, 27.9], text_value(2.5, Start, whole, vec![field(Component, "finish")])),
-        ("mass", [-60.0, 20.0, -40.5, 27.9], text_value(2.5, Centre, whole, vec![field(Component, "mass")])),
-        ("scale", [-40.5, 20.0, -26.5, 27.9], text_value(2.5, Centre, most(9), vec![field(Sheet, "scale")])),
-        ("language", [-26.5, 20.0, -13.0, 27.9], text_value(2.5, Centre, most(5), vec![field(Drawing, "language")])),
-        ("sheet", [-13.0, 20.0, 0.0, 27.9], text_value(2.5, Centre, most(9), sheet_of_count())),
-        // Two lines of 2.5 mm just fit under these labels.
-        ("legal_owner", [-150.0, 27.9, -98.0, 40.0], text_value(2.5, Start, wrap, vec![field(Drawing, "organization")])),
-        ("general_tolerances", [-98.0, 27.9, -18.0, 40.0], text_value(2.5, Start, wrap, Vec::new())),
-        ("projection", [-18.0, 27.9, 0.0, 40.0], CellKind::ProjectionSymbol),
+        ("date_of_issue", [-70.0, 10.0, -40.0, 20.0], date),
+        ("language", [-40.0, 10.0, -20.0, 20.0], text_value(2.5, Centre, most(5), vec![field(Drawing, "language")])),
+        ("sheet", [-20.0, 10.0, 0.0, 20.0], text_value(2.5, Centre, most(9), sheet_of_count())),
+        ("material", [-170.0, 20.0, -120.0, 30.0], text_value(2.5, Start, whole, vec![field(Component, "material")])),
+        ("finish", [-120.0, 20.0, -70.0, 30.0], text_value(2.5, Start, whole, vec![field(Component, "finish")])),
+        ("mass", [-70.0, 20.0, -40.0, 30.0], text_value(2.5, Centre, whole, vec![field(Component, "mass")])),
+        ("scale", [-40.0, 20.0, -20.0, 30.0], text_value(2.5, Centre, most(9), vec![field(Sheet, "scale")])),
+        ("units", [-20.0, 20.0, 0.0, 30.0], text_value(2.5, Centre, most(8), vec![field(Drawing, "units")])),
+        ("legal_owner", [-170.0, 30.0, -107.5, 45.0], text_value(2.5, Start, wrap, vec![field(Drawing, "organization")])),
+        ("general_tolerances", [-107.5, 30.0, -40.0, 45.0], text_value(2.5, Start, wrap, Vec::new())),
+        ("projection", [-40.0, 30.0, 0.0, 45.0], CellKind::ProjectionSymbol),
     ];
-    built_in(Vec2::new(150.0, 40.0), 1.8, cells)
+    built_in(Vec2::new(170.0, 45.0), 1.8, cells)
 }
 
 /// The ISO 7200 block, 180 x 61 mm, the built-in one until #22084: the twelve cells of the layout

@@ -61,7 +61,7 @@ fn text_of(cell: &Cell) -> &TextCell {
 
 #[test]
 fn the_built_in_geometry_validates_and_its_cells_tile_the_block() {
-    for (block, cells, size_mm) in [(default_block(), 15, Vec2::new(150.0, 40.0)), (iso_7200_block(), 19, Vec2::new(180.0, 61.0))] {
+    for (block, cells, size_mm) in [(default_block(), 16, Vec2::new(170.0, 45.0)), (iso_7200_block(), 19, Vec2::new(180.0, 61.0))] {
         tiled(&block, cells, size_mm);
     }
 }
@@ -93,16 +93,17 @@ fn the_built_in_blocks_cells() {
     let expected = [
         "title",
         "reference",
+        "document_type",
         "created_by",
         "approved_by",
         "date_of_issue",
-        "units",
+        "language",
+        "sheet",
         "material",
         "finish",
         "mass",
         "scale",
-        "language",
-        "sheet",
+        "units",
         "legal_owner",
         "general_tolerances",
         "projection",
@@ -112,6 +113,7 @@ fn the_built_in_blocks_cells() {
     assert_eq!(cell("title").content, Content(vec![field(Source::Component, "name")]));
     assert_eq!(cell("reference").content, Content(vec![field(Source::Drawing, "file_name")]));
     assert_eq!(cell("general_tolerances").content, Content(Vec::new()));
+    assert_eq!(cell("document_type").content, Content(Vec::new()));
     for shown in &block.cells {
         let label = shown.label.as_ref().unwrap();
         assert_eq!((label.cap_mm, label.align), (1.8, CellAlign::Start), "{}", shown.name);
@@ -124,7 +126,7 @@ fn the_built_in_blocks_cells() {
 
 /// The built-in block on the smallest sheets and A3, in the drawing border's lower-right corner: two
 /// lines of general tolerances and of the legal owner fit their cells and a third doesn't, and the
-/// projection cell holds the 2.5 mm symbol. A5 upright is too narrow for it, as for the ISO 7200 one.
+/// projection cell holds the 3.5 mm symbol. A5 upright is too narrow for it, as for the ISO 7200 one.
 #[test]
 fn the_built_in_block_fits_its_sheets_and_two_lines_of_tolerances() {
     let block = default_block();
@@ -137,8 +139,8 @@ fn the_built_in_block_fits_its_sheets_and_two_lines_of_tolerances() {
         let sheet = iso(size, orientation);
         let layout = block.layout(&sheet).unwrap();
         let corner = Vec2::new(sheet.drawing_border.max.x, sheet.drawing_border.min.y);
-        assert!(near(layout.outline, rect(corner.x - 150.0, corner.y, corner.x, corner.y + 40.0)), "{size:?}: {:?}", layout.outline);
-        assert_eq!(cell_named(&block, &layout, "projection").symbol_mm, Some(2.5), "{size:?}");
+        assert!(near(layout.outline, rect(corner.x - 170.0, corner.y, corner.x, corner.y + 45.0)), "{size:?}: {:?}", layout.outline);
+        assert_eq!(cell_named(&block, &layout, "projection").symbol_mm, Some(3.5), "{size:?}");
         for name in ["legal_owner", "general_tolerances"] {
             let text = text_of(block.cells.iter().find(|c| c.name == name).unwrap());
             let room = cell_named(&block, &layout, name).value_box;

@@ -1155,7 +1155,7 @@ pub(super) fn add_window(app: &mut SolveApp, ctx: &egui::Context, mut form: AddS
                     tr!("ui.drawing_panel.inherit"),
                     tr!("ui.drawing_panel.built_in"),
                     tr!("ui.drawing_panel.none"),
-                    tr!("ui.drawing_panel.compact"),
+                    tr!("ui.drawing_panel.block_180x49"),
                     tr!("ui.drawing_panel.iso_7200"),
                 ];
                 let inherited = match after.title_block.as_ref().map(built_in_block) {
@@ -1799,7 +1799,7 @@ fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet, owner: (u6
     }
     let built_in = tr!("ui.drawing_panel.built_in");
     let none = tr!("ui.drawing_panel.none");
-    let compact = tr!("ui.drawing_panel.compact");
+    let compact = tr!("ui.drawing_panel.block_180x49");
     let iso_7200 = tr!("ui.drawing_panel.iso_7200");
     let current = match sheet.title_block.as_ref().map(built_in_block) {
         Some(Some(BuiltInBlock::Standard)) => built_in,

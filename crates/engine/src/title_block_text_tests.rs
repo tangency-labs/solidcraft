@@ -695,12 +695,13 @@ fn a_sheet_saved_before_built_in_words_prints_and_saves_as_it_did() {
     }
 }
 
-/// A built-in template's general tolerances print in the drawing's language (#19884) on a drawing from each
-/// built-in template, and a change of the language reprints them, on the window's sheet as on an export's.
-/// A note someone typed over the cell prints as typed in every language and saves as plain text.
+/// A built-in template's general tolerances and document type print in the drawing's language
+/// (#19884) on a drawing from each built-in template, and a change of the language reprints them, on
+/// the window's sheet as on an export's. A note someone typed over the cell prints as typed in every
+/// language and saves as plain text; the document type beside it stays the built-in message.
 #[test]
-fn a_templates_note_prints_in_the_drawings_language_and_a_typed_one_as_typed() {
-    use solidcraft_doc::drawing::template::{self, ASSEMBLY_NOTE};
+fn a_templates_note_and_type_print_in_the_drawings_language_and_typed_ones_as_typed() {
+    use solidcraft_doc::drawing::template::{self, ASSEMBLY_NOTE, ASSEMBLY_TYPE};
 
     crate::paper_words::install_test_catalogs();
     let (mut s, _) = drawing();
@@ -711,15 +712,17 @@ fn a_templates_note_prints_in_the_drawings_language_and_a_typed_one_as_typed() {
     for name in template::BUILT_INS {
         run(&mut s, "drawing.close", json!({}));
         run(&mut s, "drawing.create", json!({"template": name, "name": name, "language": "fr"}));
-        let note = if template::assembly(name) == Some(true) {
-            "Sauf indication contraire : positions d'assemblage ±0.5 mm, angles ±1°. Les tolérances des pièces figurent sur les plans de pièces."
+        let (note, kind) = if template::assembly(name) == Some(true) {
+            let note =
+                "Sauf indication contraire : positions d'assemblage ±0.5 mm, angles ±1°. Les tolérances des pièces figurent sur les plans de pièces.";
+            (note, "Assemblage")
         } else {
-            "Sauf indication contraire : linéaire ±0.2 mm, angles ±0.5°. Casser les arêtes vives 0.2 mm."
+            ("Sauf indication contraire : linéaire ±0.2 mm, angles ±0.5°. Casser les arêtes vives 0.2 mm.", "Plan de pièce")
         };
-        assert_eq!(shown(&mut s, "general_tolerances"), json!(note), "{name}");
-        // The assembly's is longer than its cell holds, so its end may be cut.
+        assert_eq!((shown(&mut s, "general_tolerances"), shown(&mut s, "document_type")), (json!(note), json!(kind)), "{name}");
         let text = printed(&s);
-        assert!(text.contains("Sauf indication contraire") && !text.contains("Unless stated"), "{name}: {text}");
+        // The assembly's note is longer than its cell holds, so its end may be cut.
+        assert!(text.contains("Sauf indication contraire") && text.contains(kind) && !text.contains("Unless stated"), "{name}: {text}");
     }
     let window = |s: &mut Session| {
         let at = sheet(s);
@@ -730,18 +733,21 @@ fn a_templates_note_prints_in_the_drawings_language_and_a_typed_one_as_typed() {
     assert_eq!(window(&mut s), printed(&s), "the window's sheet is the export's");
     // The last drawing made, an assembly's: back in English, then a note typed over the built-in one.
     assert!(template::BUILT_INS.last().is_some_and(|name| template::assembly(name) == Some(true)));
-    let english = crate::paper_words::english(ASSEMBLY_NOTE).unwrap();
+    let last = (ASSEMBLY_NOTE, ASSEMBLY_TYPE);
+    let english = |id: &str| json!(crate::paper_words::english(id).unwrap());
     run(&mut s, "drawing.set", json!({"language": "en"}));
-    assert_eq!(shown(&mut s, "general_tolerances"), json!(english), "reprinted");
-    assert!(window(&mut s).contains(english), "reprinted on the window's sheet");
+    assert_eq!((shown(&mut s, "general_tolerances"), shown(&mut s, "document_type")), (english(last.0), english(last.1)), "reprinted");
+    assert!(window(&mut s).contains(english(last.1).as_str().unwrap()), "reprinted on the window's sheet");
     typed(&mut s, json!({"general_tolerances": "ISO 2768-mK"}));
     for language in ["fr", "de", "en"] {
         run(&mut s, "drawing.set", json!({"language": language}));
         assert_eq!(shown(&mut s, "general_tolerances"), json!("ISO 2768-mK"), "{language}");
         assert!(printed(&s).contains("ISO 2768-mK"), "{language}");
     }
+    run(&mut s, "drawing.set", json!({"language": "fr"}));
+    assert_eq!(shown(&mut s, "document_type"), json!("Assemblage"), "the type beside it is still built in");
     let saved = serde_json::to_value(&s.drawing("test").unwrap().sheets[0].title_block_overrides).unwrap();
-    assert_eq!(saved, json!({"general_tolerances": "ISO 2768-mK"}));
+    assert_eq!(saved, json!({"document_type": {"message": last.1}, "general_tolerances": "ISO 2768-mK"}));
 }
 
 /// An untitled design's Title cell prints its default name in the drawing's language (#19884), as the

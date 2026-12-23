@@ -4,8 +4,8 @@
 //! In the record a title block's label, a table's heading, a view label's words and a built-in
 //! template's text over a cell are [`PaperText`] messages, words can sit at their start side
 //! ([`CellAlign::Start`]), a date's cell can print the date's format and a cell can read the name of the
-//! drawing's file. A release from before reads none of these: one of them in a sheet, a table or a view makes it set that whole record aside. So a
-//! save writes what such a release wrote, the English text and the side English puts it, and what it
+//! drawing's file. A release from before reads none of these: one of them in a sheet, a table or a view
+//! makes it set that whole record aside. So a save writes what such a release wrote, the English text and the side English puts it, and what it
 //! left out in a field of its own at the record's top level ([`FIELD`]), which that release keeps as it
 //! came, opening the rest, as it does an image part. Reading puts them back ([`take_back`]).
 
@@ -72,7 +72,9 @@ pub const MESSAGES: &[(&str, &str)] = &[
     ("drawing.paper.heading.quantity", "QTY"),
     ("drawing.paper.heading.revision", "REV"),
     ("drawing.paper.template.assembly_note", "Unless stated: positions ±0.5 mm, angles ±1°. Part tolerances: part drawings."),
+    ("drawing.paper.template.assembly_type", "Assembly"),
     ("drawing.paper.template.part_note", "Unless stated: linear ±0.2 mm, angles ±0.5°. Break sharp edges 0.2 mm."),
+    ("drawing.paper.template.part_type", "Part drawing"),
     ("drawing.paper.view_label.detail", "DETAIL"),
     ("drawing.paper.view_label.scale", "SCALE"),
     ("drawing.paper.view_label.view", "VIEW"),

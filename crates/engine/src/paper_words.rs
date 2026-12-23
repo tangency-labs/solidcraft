@@ -212,6 +212,7 @@ pub(crate) fn install_test_catalogs() {
             "drawing.paper.view_label.view": "VUE", "drawing.paper.view_label.detail": "DÉTAIL",
             "drawing.paper.view_label.scale": "ÉCHELLE", "ui.untitled": "Sans titre",
             "browser.component_name": "Composant{number}",
+            "drawing.paper.template.part_type": "Plan de pièce", "drawing.paper.template.assembly_type": "Assemblage",
             "drawing.paper.template.part_note": "Sauf indication contraire : linéaire ±0.2 mm, angles ±0.5°. Casser les arêtes vives 0.2 mm.",
             "drawing.paper.template.assembly_note": "Sauf indication contraire : positions d'assemblage ±0.5 mm, angles ±1°. Les tolérances des pièces figurent sur les plans de pièces.",
             "drawing.paper.callout.through": "DÉBOUCHANT"}"#,
@@ -277,14 +278,14 @@ mod tests {
         named.extend(default_block().cells.into_iter().chain(iso_7200_block().cells).filter_map(|cell| cell.label).map(|label| label.text));
         named.extend([list, Kind::Revision].iter().flat_map(|kind| kind.default_table().columns).map(|column| column.heading));
         named.extend([label.words, label.scale_words, PaperText::built_in(DETAIL_WORDS)]);
-        // Each template's note, over its first sheet's cell.
+        // Each template's note and document type, over its first sheet's cells.
         for name in BUILT_INS {
             let template = built_in(name).unwrap_or_else(|| panic!("no built-in {name}")).unwrap();
             named.extend(template.sheets.iter().flat_map(|sheet| sheet.title_block_overrides.values().cloned()));
         }
         // Every cell of both built-in blocks has a label, however many cells they come to hold.
         let cells = default_block().cells.len() + iso_7200_block().cells.len();
-        assert_eq!(named.len(), cells + 12 + 3 + 10);
+        assert_eq!(named.len(), cells + 12 + 3 + 10 * 2);
         for text in &named {
             let id = text.message().unwrap_or_else(|| panic!("{text:?} is typed: a built-in word is a message"));
             assert!(english(id).is_some(), "{id} has no English");
