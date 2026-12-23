@@ -176,6 +176,14 @@ pub enum Target {
     },
     /// The browser's Analysis folder.
     Analysis,
+    /// A weld in the browser's Welds folder (its id).
+    Weld {
+        id: u64,
+    },
+    /// A weld's symbol in the browser's Annotations folder (its weld's id).
+    WeldSymbol {
+        id: u64,
+    },
     /// A saved section in the browser's Analysis folder (its name).
     SavedSection {
         name: String,
@@ -187,7 +195,7 @@ pub enum Target {
     /// The cage of the T-spline Surface being edited: Split in Four, Finish, Cancel (#446).
     TsplineCage,
     /// A component's Bodies, Sketches or Construction folder, under the design (`scope` `c0`)
-    /// or a placement (`o:<path>`).
+    /// or a placement (`o:<path>`), or the design's Canvases folder (`c0`).
     Folder {
         component: u64,
         folder: String,
@@ -255,7 +263,7 @@ pub(crate) fn cmd(app: &SolveApp, id: &str, label: &str) -> Item {
     let info = solidcraft_engine::find_command(id).map(|c| c.info(&app.session));
     let shortcut = match id {
         "edit.undo" | "edit.redo" => crate::keymap::keys(app, id).iter().map(|key| crate::ui_kit::chord_label(key)).collect::<Vec<_>>().join(", "),
-        _ => crate::keymap::display_for(app, id).unwrap_or_default(),
+        _ => key_of(app, id),
     };
     Item {
         id: id.into(),
@@ -274,6 +282,13 @@ pub(crate) fn cmd(app: &SolveApp, id: &str, label: &str) -> Item {
         tip: None,
         ..Default::default()
     }
+}
+
+/// The key a row standing for `command` shows: the one that runs it where the view is now, from
+/// the shared lookup ([`crate::keymap::display_for`]); none when it has no key (#35620). A row never
+/// names a key of its own: the user may have given that key to another command.
+pub(crate) fn key_of(app: &SolveApp, command: &str) -> String {
+    crate::keymap::display_for(app, command).unwrap_or_default()
 }
 
 /// Apply the engine's check for the argument represented by this row.
@@ -694,12 +709,22 @@ fn isolates_nothing(app: &SolveApp, item: &Item) -> bool {
             .map(|names| names.iter().filter_map(Value::as_str).map(str::to_owned).collect())
             .unwrap_or_default(),
         "ui.isolateOccurrence" => {
-            let path: Vec<u64> = params
-                .and_then(|p| p.get("path"))
-                .and_then(Value::as_array)
-                .map(|ids| ids.iter().filter_map(Value::as_u64).collect())
-                .unwrap_or_default();
-            app.session.occurrence_bodies(&path, true).unwrap_or_default()
+            if let Some(paths) = params.and_then(|p| p.get("paths")).and_then(Value::as_array) {
+                let mut bodies = Vec::new();
+                for entry in paths {
+                    let Some(ids) = entry.as_array() else { continue };
+                    let path: Vec<u64> = ids.iter().filter_map(Value::as_u64).collect();
+                    bodies.extend(app.session.occurrence_bodies(&path, true).unwrap_or_default());
+                }
+                bodies
+            } else {
+                let path: Vec<u64> = params
+                    .and_then(|p| p.get("path"))
+                    .and_then(Value::as_array)
+                    .map(|ids| ids.iter().filter_map(Value::as_u64).collect())
+                    .unwrap_or_default();
+                app.session.occurrence_bodies(&path, true).unwrap_or_default()
+            }
         }
         _ => return false,
     };
@@ -879,6 +904,8 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::ViewGizmo => view_gizmo_items(app),
         Target::Section { plane } => crate::browser::section_items(app, *plane),
         Target::Analysis => crate::browser::analysis_items(app),
+        Target::Weld { id } => crate::browser::weld_items(app, *id),
+        Target::WeldSymbol { id } => crate::browser::weld_symbol_items(app, *id),
         Target::SavedSection { name } => crate::browser::saved_section_items(app, name),
         Target::FrameTubes => crate::dialogs_frame::menu_items(app),
         Target::LoftOutline => crate::loft_handles::menu_items(app),
@@ -1243,6 +1270,7 @@ fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     if let Some(f) = feature.filter(|_| !rule.many) {
         items.extend(crate::timeline::convert_blend_items(&f.kind, id));
         items.extend(crate::timeline::transfer_items(&f.kind, id));
+        items.extend(crate::timeline::kept_items(&app.session.doc, id));
     }
     // With the history in the browser its rows put features in timeline folders, as the
     // History's feature menu does (#7221).
@@ -1561,7 +1589,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(cmd(app, "solid.shell", "Shell"));
         v.push(cmd(app, "solid.dome", "Dome"));
         if crate::joint_handles::selected_occurrence(app).is_some() {
-            v.push(cmd(app, "occurrence.move", "Move"));
+            v.push(cmd(app, "occurrence.move", "Move/Copy"));
         }
         // A fillet's or chamfer's face: its editor opens with the arrow and value box on the edge
         // of the face right-clicked, as a double-click there opens it (#4986), not on the
@@ -1594,7 +1622,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
             v.push(act("ui.sectionView", "Section View", "section").with(json!({ "face": face })));
         }
         v.push(Item::sep());
-        v.push(act("ui.appearance", "Appearance", "appearance").key("A"));
+        v.push(act("ui.appearance", "Appearance", "appearance").key(&key_of(app, "appearance.assign")));
         // The bodies of everything selected, as Show/Hide and Opacity take them.
         let touched = touched_bodies(app);
         v.push(act("ui.properties", "Properties", "measure").with(json!({ "bodies": touched })));
@@ -1729,9 +1757,17 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(act("ui.home", "Home View", "home"));
         v.push(Item::sep());
         let can_unisolate = !app.session.visibility.hidden_bodies.is_empty() || !app.session.visibility.hidden_occurrences.is_empty();
-        let anything_hidden =
-            can_unisolate || !app.session.visibility.hidden_sketches.is_empty() || !app.session.visibility.hidden_folders.is_empty();
-        v.push(act("ui.showAll", "Show All", "eye").on(anything_hidden));
+        let vis = &app.session.visibility;
+        // Swap Shown and Hidden can leave only Origin items or joints hidden; Show All shows them.
+        let anything_hidden = can_unisolate
+            || !vis.hidden_sketches.is_empty()
+            || !vis.hidden_folders.is_empty()
+            || !vis.hidden_origin.is_empty()
+            || !vis.hidden_joints.is_empty();
+        let show_all_key = crate::keymap::display_for(app, "browser.show_all").unwrap_or_default();
+        v.push(act("ui.showAll", "Show All", "eye").key(&show_all_key).on(anything_hidden));
+        // Flips what shows and what is hidden, for working on the hidden parts and back.
+        v.push(cmd(app, "browser.swap_visibility", "Swap Shown and Hidden"));
         // The same Unisolate as the toggled Isolate entry on the item menus (#8120).
         let key = crate::keymap::display_for(app, "browser.unisolate").unwrap_or_default();
         v.push(act("ui.unisolate", "Exit Isolation", "eye").key(&key).on(can_unisolate || isolating(app)));
@@ -1807,11 +1843,11 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
     let items = json!(bodies.iter().map(|b| json!({"type": "body", "name": b})).collect::<Vec<_>>());
     let several = rename_selected(app, bodies);
     let mut v = vec![
-        act("ui.moveBodies", "Move/Copy", "move").key("M").with(json!({ "bodies": names })).on(!locked),
+        act("ui.moveBodies", "Move/Copy", "move").key(&key_of(app, "solid.move")).with(json!({ "bodies": names })).on(!locked),
         cmd(app, "component.from_bodies", "Create Components from Bodies").with(json!({ "bodies": names })),
         Item::sep(),
         act("ui.material", "Physical Material", "material").with(json!({ "bodies": names })),
-        act("ui.appearance", "Appearance", "appearance").key("A").with(json!({ "bodies": names })),
+        act("ui.appearance", "Appearance", "appearance").key(&key_of(app, "appearance.assign")).with(json!({ "bodies": names })),
         act("ui.properties", "Properties", "measure").with(json!({ "bodies": names })),
         Item::sep(),
         act("ui.saveMesh", "Save As Mesh", "export").with(json!({ "bodies": names })),
@@ -1950,7 +1986,7 @@ fn sketch_items(app: &SolveApp, id: u64, in_viewport: bool) -> Vec<Item> {
             .with(json!({ "items": targets.iter().map(|id| json!({"type": "feature", "id": id})).collect::<Vec<_>>() }))
     };
     let mut items = vec![
-        act("ui.extrudeSketch", "Extrude", "extrude").key("E").with(json!({ "sketch": id })).on(has_profiles && !editing),
+        act("ui.extrudeSketch", "Extrude", "extrude").key(&key_of(app, "solid.extrude")).with(json!({ "sketch": id })).on(has_profiles && !editing),
         act("ui.revolveSketch", "Revolve", "revolve").with(json!({ "sketch": id })).on(has_profiles && !editing),
         Item::sep(),
         rule.one(act("ui.editSketch", "Edit Sketch", "sketch").with(json!({ "sketch": id })).on(!editing)),
@@ -2377,7 +2413,8 @@ fn turn_up_axis(occurrence: u64, enabled: bool) -> Item {
 fn bodies_hidden(app: &SolveApp) -> bool {
     let s = &app.session;
     let world = s.world_state().unwrap_or_default();
-    let groups: Vec<String> = s.doc.browser_groups.iter().filter(|g| g.folder == "bodies").map(|g| format!("/g{}", g.id)).collect();
+    let groups: Vec<String> =
+        s.doc.browser_groups.iter().filter(|g| g.folder == "bodies" || g.folder == "components").map(|g| format!("/g{}", g.id)).collect();
     s.visibility.hidden_bodies.iter().any(|b| world.body(b).is_some())
         || !s.visibility.hidden_occurrences.is_empty()
         || s.visibility.hidden_folders.iter().any(|k| k.ends_with("/bodies") || groups.iter().any(|g| k.ends_with(g.as_str())))
@@ -2454,7 +2491,7 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
         let grounded = occ.is_some_and(|o| o.grounded);
         let oid = occ.map(|o| o.id).unwrap_or(0);
         let movable = !grounded && occ.is_some() && app.session.held_by_rigid_group(oid).is_none();
-        v.push(act("ui.moveOccurrence", "Move/Copy", "move").key("M").with(json!({ "occurrence": oid })).on(movable));
+        v.push(act("ui.moveOccurrence", "Move/Copy", "move").key(&key_of(app, "solid.move")).with(json!({ "occurrence": oid })).on(movable));
         let moved = app.session.moved_uncaptured();
         let joints = &app.session.doc.assembly.joints;
         let mut placement = vec![
@@ -2517,7 +2554,7 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
     own.push(Item::sep());
     own.push(
         act("ui.appearance", "Appearance", "appearance")
-            .key("A")
+            .key(&key_of(app, "appearance.assign"))
             .with(if id == 0 { json!({ "bodies": names }) } else { json!({"component": id}) })
             .on(id != 0 || !bodies.is_empty()),
     );
@@ -2909,7 +2946,7 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
         v.push(act("ui.editHelix", "ui.edit_helix", "helix").with(json!({ "link": link })));
     }
     v.push(cmd(app, "sketch.move", "Move/Copy"));
-    v.push(cmd(app, "sketch.transform", "Transform").key("G"));
+    v.push(cmd(app, "sketch.transform", "Transform"));
     // Points switch too (#18448): a construction point is reference geometry a Hole leaves out.
     // The origin is the sketch's own and is not offered.
     let construction_points: Vec<&str> =
@@ -3260,6 +3297,55 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
             crate::dialogs_insert_design::open(app, path, note);
         }
         "ui.insertBrowse" => app.pick_design_to_insert(),
+        "ui.weldEdit" => {
+            if let Some(id) = p.get("weld").and_then(Value::as_u64) {
+                crate::dialogs_weld::edit(app, id);
+            }
+        }
+        // a weld folder listed by type and size, or by the user's groups again (W41)
+        "ui.weldsByKind" => {
+            if let Some(folder) = p.get("folder").and_then(Value::as_str)
+                && !app.tree.weld_kind_folders.remove(folder)
+            {
+                app.tree.weld_kind_folders.insert(folder.to_string());
+            }
+        }
+        // every weld picked with the one clicked (W87): all shown when any was hidden, else all hidden
+        "ui.weldVisible" => {
+            let ids: Vec<u64> = p.get("welds").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
+            let hide = ids.iter().all(|id| !app.session.weld_hidden(*id));
+            for id in ids {
+                app.session.set_weld_hidden(id, hide);
+            }
+        }
+        // welds as bodies (W78); the ones left as they are say why. No weld named is none here, where
+        // the command takes every one.
+        "ui.weldToBodies" if p.get("welds").and_then(Value::as_array).is_none_or(Vec::is_empty) => {}
+        "ui.weldToBodies" => match app.run("weld.to_bodies", json!({ "ids": p.get("welds") })) {
+            Ok(made) => {
+                let text = |w: &Value, key: &str| w.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
+                let left: Vec<String> = made
+                    .get("skipped")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(|w| format!("{}: {}", text(w, "name"), crate::i18n::tr_diagnostic(&text(w, "why"))))
+                    .collect();
+                if !left.is_empty() {
+                    app.set_localized_status(tr!("ui.weld.not_converted", welds = &left.join("; ")), true);
+                }
+            }
+            Err(why) => app.set_status(why, true),
+        },
+        "ui.weldDelete" => {
+            let ids: Vec<u64> = p.get("welds").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
+            if !ids.is_empty() {
+                app.tree.selected_weld = None;
+                if let Err(why) = app.run("weld.delete", json!({ "ids": ids })) {
+                    app.set_status(why, true);
+                }
+            }
+        }
         "ui.toolbarPin"
         | "ui.toolbarRemove"
         | "ui.toolbarSize"
@@ -4001,8 +4087,11 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
             // Notes alone show the root's (they are design-wide).
             let annotations =
                 folder == "annotations" && (doc.annotations.planes.iter().any(|p| p.component == *id) || (*id == 0 && !doc.notes.is_empty()));
+            // the design's weld folders are there while it has a weld (W41)
+            let welds = ["welds", "weld_symbols"].contains(&folder.as_str()) && *id == 0 && !doc.welds.is_empty();
+            let canvases = folder == "canvases" && *id == 0 && !doc.canvases.is_empty();
             component(*id)
-                && (["bodies", "sketches", "construction"].contains(&folder.as_str()) || annotations)
+                && (["bodies", "sketches", "construction"].contains(&folder.as_str()) || annotations || welds || canvases)
                 && crate::browser::scope_shows(app, scope, *id)
         }
         Target::Joint { id } => doc.assembly.joints.iter().any(|j| j.id == *id),
@@ -4020,6 +4109,8 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         // Shown or hidden, the browser lists it, in the Analysis folder while it has any plane.
         Target::Section { plane } => app.session.section.iter().chain(&app.session.section_hidden).any(|c| c.id == *plane),
         Target::Analysis => !app.session.section.is_empty() || !app.session.section_hidden.is_empty() || !doc.saved_sections.is_empty(),
+        Target::Weld { id } => doc.welds.iter().any(|w| w.id == *id),
+        Target::WeldSymbol { id } => doc.welds.iter().any(|w| w.id == *id && !w.symbol_deleted),
         Target::SavedSection { name } => doc.saved_sections.iter().any(|s| s.name == *name),
         Target::FrameTubes => matches!(app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Frame(m)) if !m.picked_tubes.is_empty()),
         // The list is the one selected view's: it goes with that selection.
@@ -4355,6 +4446,32 @@ mod tests {
         }
     }
 
+    /// Swap Shown and Hidden from the viewport's menu and from its key, with Show All's key beside
+    /// it; started by the key, it counts an Origin the preference hides as hidden.
+    #[test]
+    fn swap_shown_and_hidden_from_the_menu_and_its_key() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.hide_origin = crate::prefs::OriginDisplay::Hidden;
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "A"})).unwrap();
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0], "body_name": "B"})).unwrap();
+        h.app.run("browser.visibility", json!({"items": ["A"], "visible": false})).unwrap();
+        assert!(!h.app.origin_shown());
+        let menu = items(&h.app, &Target::Viewport);
+        let show_all = menu.iter().find(|i| i.id == "ui.showAll").expect("Show All");
+        assert_eq!(show_all.shortcut, crate::ui_kit::chord_label("Ctrl+Shift+U"));
+        let swap = menu.iter().find(|i| i.id == "browser.swap_visibility").expect("Swap Shown and Hidden").clone();
+        assert_eq!(swap.shortcut, crate::ui_kit::chord_label("Ctrl+Shift+B"));
+        run_item(&mut h.app, &swap, Pos2::ZERO);
+        assert!(h.app.session.body_visible("A") && !h.app.session.body_visible("B"));
+        assert!(h.app.origin_shown(), "the Origin the preference hid shows");
+        // The key starts the same command: swapped back, exactly as before.
+        h.app.start("browser.swap_visibility");
+        assert!(!h.app.session.body_visible("A") && h.app.session.body_visible("B"));
+        assert!(!h.app.origin_shown());
+        h.app.start("browser.show_all");
+        assert!(h.app.session.body_visible("A") && h.app.session.body_visible("B"));
+    }
+
     #[test]
     fn view_family_handles_its_menu_items() {
         let mut h = crate::scenario::Harness::new();
@@ -4386,6 +4503,7 @@ mod tests {
             "ui.isolateOccurrence",
             "ui.setHome",
             "ui.navigatorStyle",
+            "ui.navigatorPosition",
             "ui.navPreset",
             "ui.findJoint",
             "ui.newView",
@@ -4399,6 +4517,7 @@ mod tests {
             "ui.groupContentsVisible",
             "ui.bodiesFolderVisible",
             "ui.sketchesFolderVisible",
+            "ui.canvasesFolderVisible",
             "ui.originAll",
             "ui.originPart",
             "ui.lookAt",
