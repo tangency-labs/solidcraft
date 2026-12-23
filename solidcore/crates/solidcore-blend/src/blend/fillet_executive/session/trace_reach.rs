@@ -117,6 +117,9 @@ fn straight_side(curve: &Curve, chord: f64) -> bool {
     }
 }
 
+/// Cosine threshold for an edge that carries another on smoothly past their vertex (~0.8 deg).
+const SEAM_COS: f64 = 1.0 - 1.0e-4;
+
 /// Smooth continuation of `cur_edge` past `far_v` across a seam vertex: an unvisited open
 /// edge incident on `far_v` between the same two faces whose tangent continues `cur_edge`
 /// smoothly. Returns `None` when none or more than one matches.
@@ -127,8 +130,6 @@ fn seam_continuation(
     far_v: VertexId,
     visited: &[Option<EdgeId>],
 ) -> Result<Option<EdgeId>> {
-    // Cosine threshold for G1 continuation across a seam vertex (~0.8 deg).
-    const SEAM_COS: f64 = 1.0 - 1.0e-4;
     let cur_faces = edge::faces(target, cur_edge, None)?;
     if cur_faces.len() != 2 {
         return Ok(None);
@@ -333,7 +334,8 @@ fn oblique_end_reach(
 /// How far past an end vertex a rail can project along a straight concave `edge_id` when a
 /// sharp curved side edge of one of its faces (e.g. a circular bore or barrel rim) bends
 /// backward past the end within `d_rail` of the blended edge's line. Returns `0.0` for
-/// convex, curved, or closed filleted edges, and skips smooth tangent side edges.
+/// convex, curved, or closed filleted edges, and skips smooth tangent side edges and sides that
+/// carry the blended edge on smoothly past the end (solidcraft#38100).
 fn curved_concave_end_reach(
     k: &Kernel,
     target: &mut Brep,
@@ -383,6 +385,11 @@ fn curved_concave_end_reach(
             };
             let chord = vertex::point(target, a)?.distance(vertex::point(target, b)?);
             if straight_side(side_curve, chord) {
+                continue;
+            }
+            // A side that carries the blended edge on smoothly (the arc of a slot's foot after
+            // its straight edge) is no rim the round ends on: the round stops where it starts.
+            if leaving_tangent(k, target, side, v)?.is_some_and(|t| (-t_fil).dot(t) >= SEAM_COS) {
                 continue;
             }
             let sharp_side = match test_manifold_tangent_rollover(k, target, side, ANG_TOL_RAD) {
