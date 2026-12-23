@@ -2288,6 +2288,7 @@ mod openusd;
 mod path_scope;
 mod pleat_join;
 mod primitive_points;
+mod rib_round_at_boss_seam_saved;
 mod rim_cut;
 mod robustness;
 mod rounded_loft_face;
