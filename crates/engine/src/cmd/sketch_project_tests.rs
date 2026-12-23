@@ -3386,6 +3386,60 @@ fn an_included_sheet_edge_that_had_moved_in_0_70_0_goes_back_when_rebuilt() {
     assert!(a.dist(Vec3::new(0.0, 0.0, 141.0)) < 1e-6 && b.dist(Vec3::new(100.0, 0.0, 141.0)) < 1e-6, "{a:?} to {b:?}");
 }
 
+/// A line from (0, 0) to (40, 0) extruded as a sheet H = 95 high and turned about Y by A = 0, with
+/// the sheet's top edge, (20, 0, 95), projected onto sketch K on XZ and included in sketch I on
+/// XY. Each height of `heights` is then set, A is set to 90°, and both links are checked to be on
+/// the top edge still. A turn of 90° about Y takes (x, y, z) to (z, y, -x), so that edge runs from
+/// (H, 0, 0) to (H, 0, -40): on XZ, whose y is world -Z, from (H, 0) to (H, 40). The four free
+/// edges' saved numbers follow the turned sheet, while the line each sketch holds is still along X.
+fn a_turned_sheet_keeps_its_top_edge_linked(heights: &[u32]) {
+    use cad_values::{Vec2, Vec3};
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "H", "expression": "95 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "A", "expression": "0 deg"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "P", "curves": ["l1"], "distance": "H", "body_name": "S"}));
+    run(&mut s, "solid.move", json!({"bodies": ["S"], "axis": [0, 1, 0], "angle": "A"}));
+    for (name, plane, command) in [("K", "XZ", "sketch.project"), ("I", "XY", "sketch.include_3d")] {
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": name}));
+        run(&mut s, command, json!({"refs": [{"edge": [20, 0, 95], "body": "S"}]}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    for h in heights {
+        run(&mut s, "parameters.change", json!({"name": "H", "expression": format!("{h} mm")}));
+    }
+    run(&mut s, "parameters.change", json!({"name": "A", "expression": "90 deg"}));
+    let h = f64::from(heights.last().copied().unwrap_or(95));
+    let st = s.model.state();
+    let sketch = |name: &str| &st.sketches.iter().find(|k| k.name == name).unwrap().sketch;
+
+    let k = sketch("K");
+    let curves = k.link_curves(&k.links[0].id);
+    assert_eq!(curves.len(), 1);
+    let points = k.polyline(curves[0]);
+    let (a, b) = (*points.first().unwrap(), *points.last().unwrap());
+    let (a, b) = if a.y <= b.y { (a, b) } else { (b, a) };
+    assert!(a.dist(Vec2::new(h, 0.0)) < 1e-6 && b.dist(Vec2::new(h, 40.0)) < 1e-6, "H = {h}: {a:?} to {b:?}");
+
+    let i = sketch("I");
+    assert_eq!(i.wires.len(), 1);
+    let (a, b) = (*i.wires[0].pts.first().unwrap(), *i.wires[0].pts.last().unwrap());
+    let (a, b) = if a.z <= b.z { (a, b) } else { (b, a) };
+    assert!(a.dist(Vec3::new(h, 0.0, -40.0)) < 1e-6 && b.dist(Vec3::new(h, 0.0, 0.0)) < 1e-6, "H = {h}: {a:?} to {b:?}");
+}
+
+#[test]
+fn a_linked_sheet_edge_stays_on_it_when_a_move_turns_the_sheet() {
+    a_turned_sheet_keeps_its_top_edge_linked(&[]);
+}
+
+#[test]
+fn a_linked_sheet_edge_stays_on_it_when_the_sheet_changes_size_and_turns() {
+    a_turned_sheet_keeps_its_top_edge_linked(&[60]);
+}
+
 /// Project to Surface of a fitted spline across a sphere's top: SMLib gives its projection as a
 /// fitted curve of many knot spans, whose part across the projection is fit noise, not the zero
 /// an exact circle's is. The search for where it turns back (it never does: it stays on the

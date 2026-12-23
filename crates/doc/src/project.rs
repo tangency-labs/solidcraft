@@ -2128,6 +2128,27 @@ fn saved_arc_on_circle(sk: &Sketch, link: &Link, pick: Vec2, center: Vec2, radiu
     None
 }
 
+/// Whether nothing in the history up to sketch `sketch_id` (all of it without one) turns a body:
+/// the other features are sketches on fixed planes and extrusions, all in the root component. A
+/// Move, Mirror, pattern, component or plane at an angle can, and the line a sketch holds does not
+/// say how the body lay when it was read, so a line now running another way is then no sign of
+/// another edge (#37144). Suppressed features count: suppressing a Move turns its body back.
+fn history_turns_no_body(doc: &Document, sketch_id: Option<u64>) -> bool {
+    fn fixed(plane: &PlaneRef) -> bool {
+        match plane {
+            PlaneRef::Offset { base, .. } => fixed(base),
+            other => matches!(other, PlaneRef::Origin { .. } | PlaneRef::Custom { .. }),
+        }
+    }
+    let end = sketch_id.and_then(|id| doc.feature_index(id)).map_or(doc.features.len(), |i| i.saturating_add(1));
+    doc.features.iter().take(end).all(|f| {
+        f.component == 0
+            && (sketch_id == Some(f.id)
+                || matches!(&f.kind, crate::FeatureKind::Sketch { plane, .. } if fixed(plane))
+                || matches!(f.kind, crate::FeatureKind::Extrude { .. } | crate::FeatureKind::SurfaceExtrude { .. }))
+    })
+}
+
 /// The edge a numbered edge name meant when its number now finds edge `found`, which does not
 /// run the way the link's straight line does. Numbers follow the axis along which the pieces
 /// spread most, so a change of proportions renumbers them (#37144). It is the one edge with that
@@ -3727,6 +3748,7 @@ pub(crate) fn refresh_sketch_links_with(
                 };
                 if relative.is_none()
                     && !hit.on_point
+                    && history_turns_no_body(doc, sketch_id)
                     && let Some(edge) = edge_numbered_before_spread_turned(st, plane, sk, l, &body, name, hit.edge, *at)
                 {
                     hit.edge = edge;
