@@ -1295,7 +1295,11 @@ fn brushing(p: vec3<f32>, n: vec3<f32>, metallic: f32, roughness: f32, turn_at: 
 /// encoded as `lit_color` does.
 fn finished(i: TOut, n: vec3<f32>, visibility: f32, base: vec4<f32>) -> vec4<f32> {
     let pbr = (i.h >> 24u) != 0u;
-    let metallic = select(SATIN_METALLIC, f32((i.h >> 8u) & 255u) / 255.0, pbr);
+    // Metal reflects by its colour and scatters nothing, so a dark one would lose what little light
+    // it has: the darker the colour, the more it is paint.
+    let own = srgb_decode(base.rgb);
+    let light = smoothstep(0.02, 0.25, max(own.r, max(own.g, own.b)));
+    let metallic = select(SATIN_METALLIC * light, f32((i.h >> 8u) & 255u) / 255.0, pbr);
     let satin = select(SATIN_ROUGHNESS, f32((i.h >> 16u) & 255u) / 255.0, pbr);
     let brush = brushing(i.wp, n, metallic, satin, i.turn_at, i.turn_along);
     let roughness = clamp(satin + BRUSH_ROUGHNESS * brush.grain, 0.045, 1.0);
@@ -1336,7 +1340,7 @@ fn finished(i: TOut, n: vec3<f32>, visibility: f32, base: vec4<f32>) -> vec4<f32
     // Filament SpecularAO_Lagarde, whose roughness is a.
     let specular_ao = clamp(pow(nv + visibility, exp2(-16.0 * a - 1.0)) - 1.0 + visibility, 0.0, 1.0);
     let specular = textureSampleLevel(studio_specular, studio_s, studio_uv(rl), lod).rgb * specular_ao;
-    let albedo = srgb_decode(base.rgb) * (1.0 + BRUSH_SHADE * brush.grain);
+    let albedo = own * (1.0 + BRUSH_SHADE * brush.grain);
     let diffuse = textureSampleLevel(studio_diffuse, studio_s, studio_uv(nl), 0.0).rgb * albedo * visibility;
     // Khronos pbr.frag: a dielectric (F0 0.04, glTF's IOR 1.5) and a metal, mixed by metallic.
     let dielectric = mix(diffuse, specular, ibl_ggx_fresnel(nv, roughness, vec3<f32>(select(SATIN_F0, 0.04, pbr))));
