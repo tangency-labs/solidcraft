@@ -24,7 +24,7 @@ use solidcore::error::boolean::BooleanFailure;
 use solidcore::error::topology::TopologyFailure;
 use solidcore::error::Reason;
 use solidcore::geom::a_object::BooleanOperation;
-use solidcore::geom::tol::{brep_zone_tol_3d, zone_tol3d, SmallTopoType};
+use solidcore::geom::tol::{brep_zone_tol_3d, skin_reach_3d, zone_tol3d, SmallTopoType};
 use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
 use solidcore::kernel::Kernel;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
@@ -42,6 +42,7 @@ use solidcore::topology::proto_topology::p1::CopyBrepMap;
 use solidcore::Result as KernelResult;
 use solidcore::{Brep, EntityRef, SolidError};
 
+use crate::blend::middle;
 use crate::body::{finish_under, finish_under_or_keep, Body, Contract, Expect, Outward, Proof};
 use crate::measure::{locate_points_with_tolerances, Located};
 use crate::session::{read_locked, run_on, run_taking};
@@ -701,6 +702,13 @@ impl Witnesses {
 /// with the seam vertex of two of the pocket's walls located in the result's void, over 1.2 mm
 /// from any face (#20515's run-on of a round across an arched pocket). A lost operand keeps
 /// vertices clear of the other operand, as the tube's far end was.
+///
+/// Nor is a vertex outside the result by no more than [`skin_reach_3d`], where nothing else of
+/// its operand is farther out: the boolean takes a wall that parts from another by so little as
+/// lying on it, and drops the skin between them. A coil of an elliptic wire inside a rod, 2e-5
+/// past its wall, joins to the rod, its volume right to that skin. The middles of the operand's
+/// edges say whether that is all: a wire lost outside the rod has its one corner as near the
+/// wall, and the middle of its end's edge a wire's width away.
 #[derive(Default)]
 struct Held {
     /// Each vertex: point, 3D zone tolerance, and the operand it is a vertex of.
@@ -734,8 +742,35 @@ impl Held {
         })
     }
 
+    /// Whether the vertex `at` (tolerance `tol`) of operand `of`, in the void of `result`, lies
+    /// within [`skin_reach_3d`] of its boundary, and so does the middle of every edge of that
+    /// operand that is not in its material. A middle that cannot be located is no such proof.
+    fn only_a_skin(&self, k: &Kernel, result: &Brep, at: [f64; 3], tol: f64, of: usize) -> bool {
+        let hair = skin_reach_3d(tol);
+        let kept = |points: &[([f64; 3], f64)]| {
+            locate_points_with_tolerances(k, result, points)
+                .into_iter()
+                .all(|l| {
+                    matches!(
+                        l,
+                        Ok(Located::OnBoundary
+                            | Located::InRegion {
+                                material: Some(true),
+                                ..
+                            })
+                    )
+                })
+        };
+        kept(&[(at, hair)])
+            && self
+                .operands
+                .get(of)
+                .and_then(|b| edge_middles(k, b, hair).ok())
+                .is_some_and(|middles| kept(&middles))
+    }
+
     /// `done` as it is, or [`Error::UnionLostMaterial`] for a result that leaves a vertex of an
-    /// operand, clear of the other operands' boundaries, in its void.
+    /// operand, clear of the other operands' boundaries, in its void by more than a skin.
     fn refute(&self, k: &Kernel, done: Done) -> Done {
         let Done::Body(result, outward) = done else {
             return done;
@@ -751,12 +786,26 @@ impl Held {
                     ..
                 })
             ) && !self.on_another(k, at, tol, of)
+                && !self.only_a_skin(k, &result, at, tol, of)
         });
         match lost {
             Some((&(at, _, _), _)) => Done::Refused(Error::UnionLostMaterial { at }),
             None => Done::Body(result, outward),
         }
     }
+}
+
+/// The middle of each edge of `b` that has a curve, with the tolerance `tol`.
+fn edge_middles(k: &Kernel, b: &Brep, tol: f64) -> KernelResult<Vec<([f64; 3], f64)>> {
+    let mut middles = Vec::new();
+    for e in b.edges().ids() {
+        let edge = b.edge(e)?;
+        if let Some(curve) = edge.curve.as_ref() {
+            let p = curve.evaluate_point(k, middle(edge.interval.min(), edge.interval.max()))?;
+            middles.push(([p.x, p.y, p.z], tol));
+        }
+    }
+    Ok(middles)
 }
 
 fn vertices(k: &Kernel, b: &Brep) -> KernelResult<Vec<([f64; 3], f64)>> {
