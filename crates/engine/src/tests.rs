@@ -2317,6 +2317,7 @@ mod round_both_pieces_saved;
 mod rounded_loft_face;
 mod seam_point_follows_height_saved;
 mod shell_lost_pocket_saved;
+mod shell_lost_top_saved;
 mod sphere_lens;
 mod spiral_join;
 mod spline_corner_side_saved;

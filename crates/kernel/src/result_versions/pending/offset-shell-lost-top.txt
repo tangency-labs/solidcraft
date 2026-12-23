@@ -1,0 +1,1 @@
+offset: a shell of a block where a wall with a hole through it also has a leg thinner than two walls makes the hollow behind that wall too, where it was left solid (#37404)
