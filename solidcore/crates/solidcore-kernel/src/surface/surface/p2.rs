@@ -281,7 +281,8 @@ use crate::intersect::point_class::{ClassGeometry, ClassObject, PointClassType};
 use crate::intersect::surface_intersector::p1::{SrfIndex, TsectId, TsectPnt};
 use crate::intersect::surface_intersector::p4::PointIntersectionOptions;
 use crate::kernel::Kernel;
-use crate::math::{EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI, UNDEF_DOUBLE};
+use crate::math::det;
+use crate::math::{EFF_ZERO, EFF_ZERO_DEG, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI, UNDEF_DOUBLE};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::{BSplineSurface, LocationType, SurfParamType};
 use crate::nurbs::b_spline_surface_n_lib::p2::{
@@ -6280,6 +6281,52 @@ fn clear_of_axis(t: &Torus, approx_tol_3d: Option<f64>) -> bool {
     major - minor > tol
 }
 
+/// Puts `given` in `order`, which holds each entry's place in it (after the value sorted by).
+fn reordered<T: Clone>(given: &mut Vec<T>, order: &[(f64, usize)]) {
+    *given = order
+        .iter()
+        .filter_map(|&(_, i)| given.get(i).cloned())
+        .collect();
+}
+
+/// Puts the circles `out` in which `t` meets a torus about its axis in the order the general
+/// intersector gives them: as they come along `t`'s tube from the start of `uv_domain`, in its
+/// NURB's direction. A saved design names an edge of a cut by its place among the edges, so
+/// circles in the generators' order would put its round on another circle.
+fn in_tube_order(
+    t: &Torus,
+    k: &Kernel,
+    uv_domain: &Extent2d,
+    out: &mut SurfaceIntersection,
+) -> Result<()> {
+    if out.curves_3d.len() < 2 {
+        return Ok(());
+    }
+    let from = t.convert_uv_from_nurbs_to_step(k, uv_domain.min())?.y;
+    let to = t.convert_uv_from_nurbs_to_step(k, uv_domain.max())?.y;
+    let position = &t.base().position;
+    let (origin, axis) = (position.origin(), position.z_axis());
+    let mut order = Vec::new();
+    for (i, curve) in out.curves_3d.iter().enumerate() {
+        let from_origin = curve.evaluate_point(k, curve.natural_interval().min())? - origin;
+        let up = axis.dot(from_origin);
+        let outward = (from_origin - up * axis).length() - t.major_radius();
+        let at = det::atan2(up, outward).to_degrees();
+        let along = if from <= to { at - from } else { from - at };
+        // (a circle at the start, a rounding before it, is the first and not the last)
+        let along = (along + EFF_ZERO_DEG).rem_euclid(360.0);
+        order.push((along, i));
+    }
+    // (stable: the pieces of one circle keep their order)
+    order.sort_by(|a, b| a.0.total_cmp(&b.0));
+    reordered(&mut out.curves_3d, &order);
+    reordered(&mut out.surface1_uv_curves, &order);
+    reordered(&mut out.surface2_uv_curves, &order);
+    reordered(&mut out.curve_types, &order);
+    reordered(&mut out.deviations, &order);
+    Ok(())
+}
+
 /// The special cases of the torus `t` (held by `this`, over `uv_domain`) against `other`,
 /// into `out`, and whether the general intersection is still needed: the inherited
 /// `SmSurfOfRevolution::GlobalSurfaceIntersect`. The plane case runs the inherited
@@ -6348,13 +6395,17 @@ fn torus_special_cases_into(
             true
         }
         SurfaceKind::Torus(o) => {
-            revolved(o.as_ref(), out)?
+            let more = revolved(o.as_ref(), out)?
                 || out.curve_types.iter().any(|ty| {
                     matches!(
                         ty,
                         TsectCurveType::RegionBoundary | TsectCurveType::Coincident
                     )
-                })
+                });
+            if !more {
+                in_tube_order(t, k, uv_domain, out)?;
+            }
+            more
         }
         // (IntersectWithSurfOfRevolution checks the generator itself)
         SurfaceKind::SurfOfRevolution(o) => intersect_revolved_into(
@@ -11657,6 +11708,90 @@ mod order_dependence_tests {
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// The circles of two tori about one axis come in the order the general intersector gives
+    /// them, over whole tori and over parts of the first one's tube, inside out or not: a saved
+    /// design names the edges of a cut by their order (#29892).
+    #[test]
+    fn coaxial_tori_give_their_circles_in_the_general_order() {
+        let k = Kernel::default();
+        let made = |at: &Axis2Placement, major: f64, minor: f64, inside_out: bool| {
+            let options = TorusOptions {
+                inside_out,
+                ..TorusOptions::default()
+            };
+            Surface::from(Torus::create_canonical(&k, at, major, minor, options, None).unwrap())
+        };
+        // (each circle by its radius and height, to a thousandth: the general one is fitted)
+        let circles = |out: &SurfaceIntersection| -> Vec<(f64, f64)> {
+            let round = |x: f64| (x * 1e3).round() / 1e3 + 0.0;
+            points(&k, out)
+                .iter()
+                .map(|c| (round(det::hypot(c[0].x, c[0].y)), round(c[0].z)))
+                .collect()
+        };
+        let mut failures = Vec::new();
+        let mut compared = 0;
+        for (r1, m1, r2, m2, h) in [
+            (10.0, 3.0, 10.0, 3.0, 4.0),
+            (10.0, 3.0, 10.0, 2.0, 4.0),
+            (10.0, 3.0, 12.0, 3.0, 0.0),
+            (10.0, 3.0, 12.0, 3.0, 1.0),
+            (10.0, 3.0, 8.0, 3.0, 2.0),
+            (30.0, 8.0, 36.0, 5.0, -4.0),
+            (30.0, 8.0, 24.0, 5.0, -4.0),
+            (15.0, 3.0, 16.0, 2.0, 1.5),
+        ] {
+            for (down, inside_out) in [(false, false), (true, false), (false, true), (true, true)] {
+                let y = if down { -Vec3::Y } else { Vec3::Y };
+                let a = made(&frame(0.0), r1, m1, inside_out);
+                let at = Axis2Placement::new(Point3::new(0.0, 0.0, h), Vec3::X, y);
+                let b = made(&at, r2, m2, false);
+                for (which, one, two) in [("ab", &a, &b), ("ba", &b, &a)] {
+                    let whole = one.natural_uv_domain_with_nurb(&k).unwrap();
+                    let other = two.natural_uv_domain_with_nurb(&k).unwrap();
+                    for (start, end) in [(0.0, 1.0), (0.05, 0.95), (0.4, 1.0), (0.0, 0.7)] {
+                        let v = whole.v_interval();
+                        let at = |t: f64| v.min() + t * v.length();
+                        let mut part = Extent2d::new();
+                        part.add_point(Point2::new(whole.min().x, at(start)));
+                        part.add_point(Point2::new(whole.max().x, at(end)));
+                        let exact = one
+                            .global_surface_intersect(
+                                &k, &part, two, &other, [false; 2], None, None,
+                            )
+                            .unwrap();
+                        let general = base_global_surface_intersect_in::<
+                            crate::surface::surface::p4::NoObject,
+                        >(
+                            &k, one, &part, two, &other, [false; 2], None, None, None
+                        )
+                        .unwrap();
+                        let (exact, general) = (circles(&exact), circles(&general));
+                        // (the closed form gives the whole tube's circles, which the caller clips)
+                        let inside: Vec<_> = exact
+                            .iter()
+                            .filter(|c| general.contains(c))
+                            .copied()
+                            .collect();
+                        compared += usize::from(general.len() == 2);
+                        if inside != general {
+                            failures.push(format!(
+                                "R {r1} r {m1}, R {r2} r {m2} h {h}, down {down}, inside out \
+                                 {inside_out}, {which}, {start}..{end}: {exact:?}, general {general:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} of them: {failures:#?}",
+            failures.len()
+        );
+        assert!(compared > 100, "only {compared} pairs of circles compared");
     }
 
     /// Only tori about one axis take the closed form. Its limit is the other revolved pairs':
