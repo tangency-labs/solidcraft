@@ -348,8 +348,9 @@ fn owner_frame(s: &Session, id: u64, cmd: &str) -> Result<solidcraft_doc::Mat> {
 }
 
 /// `sketch.create3d`: a new sketch with 3D Sketch on, with no plane to choose. A sketch always
-/// has a plane, so this one rests on the XY origin plane of the active component: a click in
-/// empty space lands there, and nothing new is saved in the design.
+/// has a plane, so this one rests on the XY origin plane of the active component, and its view
+/// says that nobody chose that plane: a click in empty space lands on the frame plane facing the
+/// view.
 fn create3d(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.create3d";
     s.requested_sketch_view(p, cmd)?;
@@ -364,6 +365,7 @@ fn create3d(s: &mut Session, p: &Value) -> Result<Value> {
     let made = super::sketch::sketch_on_plane(s, &Value::Object(keys), solidcraft_doc::PlaneRef::Origin { name: "XY".into() }, None)?;
     sketch_store::update(s, made.sketch, |_, _, sk| {
         sk.view.three_d = true;
+        sk.view.no_plane_chosen = true;
         Ok(())
     })?;
     reply(cmd, Create3dResult { sketching_view: made.sketching_view, sketch: made.sketch, name: made.name, param_warnings: Vec::new() })
@@ -793,7 +795,7 @@ pub(super) fn coincident_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opt
 
 /// Whether a ref names 3D sketch geometry: a 3D point, a drawn or included 3D curve, or an
 /// included curve's end.
-fn is_3d(sk: &solidcraft_sketch::Sketch, r: &str) -> bool {
+pub(super) fn is_3d(sk: &solidcraft_sketch::Sketch, r: &str) -> bool {
     sk.wire_point(r).is_some() || sk.wire_index(r).is_some() || r.rsplit_once(['.', '@']).is_some_and(|(id, _)| sk.wire_index(id).is_some())
 }
 

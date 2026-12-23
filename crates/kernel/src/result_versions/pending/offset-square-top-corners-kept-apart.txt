@@ -1,0 +1,1 @@
+offset: a stitched offset keeps apart two vertices joined through a third one between them where an edge there is as long as its tolerance or longer, and a local operation drops a flat face whose sides are all within their tolerance to rounding, so four sides drafted to a square top of 0.00001 to 0.00001414 build instead of being refused (#32548)
