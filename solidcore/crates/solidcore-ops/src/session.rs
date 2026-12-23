@@ -48,7 +48,7 @@ use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcore::blend::fillet_section::definition::StationMemo;
-use solidcore::kernel::{CancelToken, Kernel, KernelOptions, UpstreamFixes};
+use solidcore::kernel::{CancelToken, ContactReadings, Kernel, KernelOptions, UpstreamFixes};
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
 use solidcore::topology::BrepEdit;
@@ -221,6 +221,48 @@ pub fn certifies() -> bool {
     CERTIFY.with(Cell::get)
 }
 
+/// Runs `f` with this thread's calls reading contacts by `readings` ([`ContactReadings`]),
+/// putting back the thread's own after it, also when `f` panics.
+fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
+    struct Restore(ContactReadings);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CONTACTS.with(|c| c.replace(std::mem::take(&mut self.0)));
+        }
+    }
+    let _restore = Restore(CONTACTS.with(|c| c.replace(readings)));
+    f()
+}
+
+/// `attempt`, an operation whose booleans may fail because an intersection took a narrow strip
+/// where two surfaces coincide for a line along which they touch, or the other way round
+/// ([`solidcore::kernel::ContactReading`], tangency-labs/solidcraft#36480). Near the tolerance
+/// the two cannot always be told apart, so where the first answer does not stand (`stands`) and
+/// some contact was in doubt, the operation runs again with every such contact read the other
+/// way. The first answer that stands is returned, and the first of all where none does, with
+/// its failure's words and code for [`take_failure_detail`] and [`take_failure_code`].
+///
+/// `stands` is asked of an answer only where a contact was in doubt. It is to be `true` for
+/// stopped work, which is then passed on and not tried again.
+pub fn settling_contacts<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    let readings = ContactReadings::default();
+    let first = reading_contacts(readings.clone(), &mut attempt);
+    let mut others = readings.others().peekable();
+    if others.peek().is_none() || stands(&first) {
+        return first;
+    }
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    for other in others {
+        let answer = reading_contacts(ContactReadings::by(other), &mut attempt);
+        if stands(&answer) {
+            return answer;
+        }
+    }
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
+    first
+}
+
 /// The names of the fixes the kernel runs with now.
 #[must_use]
 pub fn fixes() -> Vec<&'static str> {
@@ -231,7 +273,7 @@ pub fn fixes() -> Vec<&'static str> {
         .collect()
 }
 
-fn current_fixes() -> UpstreamFixes {
+pub(crate) fn current_fixes() -> UpstreamFixes {
     if let Some(fixes) = THREAD_FIXES.with(Cell::get) {
         return fixes;
     }
@@ -320,6 +362,7 @@ where
     let force_serial = PROFILES.with(|p| p.borrow().is_some());
     #[cfg(not(feature = "profile"))]
     let force_serial = false;
+    let force_serial = force_serial || crate::fuel::is_counting();
     // a panic in `work` is the item's Error::Internal here as on the workers
     let guarded = |item: T| {
         catch_unwind(AssertUnwindSafe(|| work(item))).unwrap_or_else(|p| {
@@ -337,6 +380,7 @@ where
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
     let (fixes, certify) = (current_fixes(), certifies());
+    let contacts = CONTACTS.with(|c| c.borrow().clone());
     let (fuel, token) = (crate::fuel::current(), crate::cancel::current());
     let run_loop = || loop {
         if stop.load(Ordering::Acquire) {
@@ -360,9 +404,11 @@ where
     let as_caller = || {
         with_thread_fixes(fixes, || {
             certifying(certify, || {
-                crate::fuel::within(fuel, || match &token {
-                    Some(t) => crate::cancel::within(t, run_loop),
-                    None => run_loop(),
+                reading_contacts(contacts.clone(), || {
+                    crate::fuel::within(fuel, || match &token {
+                        Some(t) => crate::cancel::within(t, run_loop),
+                        None => run_loop(),
+                    });
                 });
             });
         });
@@ -496,6 +542,7 @@ where
         let cancel = k.cancel.clone();
         let memoize = k.memoize_curve_caches;
         let certify = k.certify_geometry;
+        let contacts = k.contact_readings().clone();
         // the caller's memos, which a pooled kernel may hold another thread's in place of
         let memos = k.shared_memos();
         let call = CURRENT.with(Cell::get);
@@ -531,6 +578,7 @@ where
                 let stop = &stop;
                 let memos = &memos;
                 let cancel = cancel.clone();
+                let contacts = contacts.clone();
                 handles.push(scope.spawn(move || {
                     CURRENT.with(|c| c.set(call));
                     IN_CALL.with(|d| d.set(1));
@@ -542,6 +590,7 @@ where
                     wk.cancel.clone_from(&cancel);
                     wk.memoize_curve_caches = memoize;
                     wk.certify_geometry = certify;
+                    wk.set_contact_readings(contacts);
                     #[cfg(test)]
                     let w_start = counter_fn.map(|counter| counter(&wk.work_counters));
                     run_loop(&mut wk);
@@ -626,6 +675,9 @@ thread_local! {
     static THREAD_FIXES: Cell<Option<UpstreamFixes>> = const { Cell::new(None) };
     /// This thread's "Certify geometry" ([`certifying`]).
     static CERTIFY: Cell<bool> = const { Cell::new(true) };
+    /// How this thread's calls read contacts ([`settling_contacts`]).
+    static CONTACTS: std::cell::RefCell<ContactReadings> =
+        std::cell::RefCell::new(ContactReadings::default());
     /// How many kernel calls this thread is inside: a panic now is caught ([`run_on`]).
     static IN_CALL: Cell<u32> = const { Cell::new(0) };
     /// Whether this thread is running the failure callback.
@@ -1003,7 +1055,11 @@ fn run_with<T: Answer>(
     // its own change no result, only the work, so what they hold, which depends on the calls that
     // ran on it before (other threads' among them), would change the count. The memos kernels
     // share it shares as every call does: the application's, or this thread's.
-    let counted = token.as_ref().is_some_and(|c| c.polls().is_some());
+    let counting_fuel = crate::fuel::is_counting();
+    let fuel_limit = crate::fuel::limit(call);
+    let counted = counting_fuel
+        || fuel_limit.is_some()
+        || token.as_ref().is_some_and(|c| c.polls().is_some());
     let mut k = if counted { fresh() } else { take() };
     if let Some(memos) = thread_memos() {
         k.share_memos(&memos);
@@ -1011,9 +1067,14 @@ fn run_with<T: Answer>(
     start_clean(&mut k);
     k.fixes = current_fixes();
     k.certify_geometry = certifies();
+    k.set_contact_readings(CONTACTS.with(|c| c.borrow().clone()));
     // The call's fuel: a tank the kernel's checks spend, joined with the application's token
     // so that either stops it. Counting changes nothing the kernel computes.
-    let tank = crate::fuel::limit(call).map(CancelToken::with_fuel);
+    let tank = match fuel_limit {
+        Some(limit) => Some(CancelToken::with_fuel(limit)),
+        None if counting_fuel => Some(CancelToken::after_polls(u64::MAX)),
+        None => None,
+    };
     k.cancel = match (&tank, &token) {
         (Some(t), Some(c)) => Some(t.either(c)),
         (Some(t), None) => Some(t.clone()),
@@ -1070,6 +1131,11 @@ fn run_with<T: Answer>(
     let empty = EMPTY
         .with(Cell::take)
         .map_or_else(|| tank.as_ref().and_then(CancelToken::out_of_fuel), |e| e.0);
+    if counting_fuel {
+        if let Some(spent) = tank.as_ref().and_then(CancelToken::polls) {
+            crate::fuel::add_spent(spent);
+        }
+    }
     TANK.with(|t| t.replace(None));
     let noted = NOTED.with(Cell::take);
     let words = WORDS.with(std::cell::RefCell::take);

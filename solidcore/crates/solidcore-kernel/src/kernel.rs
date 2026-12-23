@@ -36,7 +36,7 @@
 //! chosen for each point), so a result never depends on the calls before it.
 
 use core::cell::{Cell, RefCell};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::error::SolidError;
@@ -128,6 +128,75 @@ impl Rng {
     }
 }
 
+/// How an intersection reads a contact at which two surfaces stay within the tolerance of each
+/// other around a point and part beyond it on both sides (not upstream,
+/// tangency-labs/solidcraft#36480): `z = x^4` on a plane touches it along a line, and a spline
+/// that lies in the plane for one span and then leaves it coincides with it over a strip. Near
+/// the tolerance the two cannot always be told apart, and a boolean may build from one reading
+/// and not from the other.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ContactReading {
+    /// By how the gap between the surfaces grows from the point.
+    #[default]
+    Measured,
+    /// Each such contact is a region where the surfaces coincide.
+    Coincident,
+    /// Each such contact is a line along which the surfaces touch.
+    Touching,
+}
+
+/// The [`ContactReading`] an operation's intersections use, and which readings
+/// [`ContactReading::Measured`] gave. A clone notes into the same record, so what an
+/// operation's worker threads read is known to the caller that made it.
+#[derive(Clone, Debug, Default)]
+pub struct ContactReadings {
+    reading: ContactReading,
+    given: Arc<AtomicU8>,
+}
+
+impl ContactReadings {
+    const COINCIDENT: u8 = 1;
+    const TOUCHING: u8 = 2;
+
+    /// Readings by `reading`, with none given yet.
+    #[must_use]
+    pub fn by(reading: ContactReading) -> Self {
+        Self {
+            reading,
+            given: Arc::default(),
+        }
+    }
+
+    /// How contacts are read.
+    #[must_use]
+    pub const fn reading(&self) -> ContactReading {
+        self.reading
+    }
+
+    /// Notes that a contact was measured as a touching line (`touching`) or a coincident region.
+    pub(crate) fn note(&self, touching: bool) {
+        let given = if touching {
+            Self::TOUCHING
+        } else {
+            Self::COINCIDENT
+        };
+        self.given.fetch_or(given, Ordering::Relaxed);
+    }
+
+    /// The readings that would have read some contact otherwise than it was measured: none where
+    /// no contact was in doubt.
+    pub fn others(&self) -> impl Iterator<Item = ContactReading> {
+        let given = self.given.load(Ordering::Relaxed);
+        [
+            (Self::TOUCHING, ContactReading::Coincident),
+            (Self::COINCIDENT, ContactReading::Touching),
+        ]
+        .into_iter()
+        .filter(move |(bit, _)| given & bit != 0)
+        .map(|(_, other)| other)
+    }
+}
+
 /// Memoisation caches owned by a [`Kernel`] (upstream `SmCacheMgr*`).
 ///
 /// Clearing must never change results, only speed.
@@ -174,6 +243,12 @@ pub struct Caches {
     /// which so takes `bValidateOnly` as its argument instead of setting and restoring the
     /// flag on the body it checks. Crate-private: not a kernel option.
     pub(crate) hold_trim_raise: Cell<bool>,
+    /// Magnitude of the temporary world-coordinate origin shift currently active during a
+    /// boolean (`TemporaryBrepTransform::shift_scale`), or `0.0` when operands were not
+    /// shifted. Coordinates shifted from distance `S` back to the origin still carry
+    /// quantization rounding proportional to `S`; parallel-cylinder tangent membership
+    /// accounts for that rounding rather than testing solely against shifted magnitude.
+    pub(crate) origin_shift_scale: Cell<f64>,
     /// Not upstream (tangency-labs/solidcore#3399): whether a UV trim built now that would
     /// raise its edge's tolerance is fitted again, tighter, before it does
     /// (`topology::edgeuse::p3::refit_raising_trim`). Set only while a boolean's cleanup tests
@@ -215,6 +290,20 @@ pub struct Caches {
     /// second; every other trim keeps the bound it had. A [`Cell`] as
     /// [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
     pub(crate) close_trim_proofs_at_largest_gap: Cell<bool>,
+    /// Not upstream (tangency-labs/solidcraft#24694): whether a curve meets a loose vertex
+    /// (one whose edges end more than a quarter of its tolerance from its point) only
+    /// within half its tolerance of those ends as well
+    /// (`intersect::curve_class::p5::loose_vertex_end_gap`). Set only for a boolean's second
+    /// try after the first was refused with
+    /// [`crate::error::boolean::BooleanFailure::MergedVertexReaches`]
+    /// ([`Kernel::with_loose_vertex_reach`]); every boolean that builds today keeps
+    /// upstream's contact. A [`Cell`] as [`Self::refit_raising_trims`]. Crate-private: not a
+    /// kernel option.
+    pub(crate) loose_vertex_reach: Cell<bool>,
+    /// Not upstream (tangency-labs/solidcraft#36480): how the intersections read a contact that
+    /// could be a touching line or a narrow coincident strip, and what they read
+    /// ([`Kernel::set_contact_readings`]).
+    pub(crate) contacts: ContactReadings,
 }
 
 impl Default for Caches {
@@ -227,11 +316,14 @@ impl Default for Caches {
             layer_memo: Arc::default(),
             prove_lazy_trim_raise: true,
             hold_trim_raise: Cell::new(false),
+            origin_shift_scale: Cell::new(0.0),
             refit_raising_trims: Cell::new(false),
             refit_loose_trims: Cell::new(false),
             cover_across_sweeps: Cell::new(false),
             cover_spline_by_analytic: Cell::new(false),
             close_trim_proofs_at_largest_gap: Cell::new(false),
+            loose_vertex_reach: Cell::new(false),
+            contacts: ContactReadings::default(),
         }
     }
 }
@@ -243,6 +335,7 @@ impl Caches {
         *self = Self {
             prove_lazy_trim_raise: self.prove_lazy_trim_raise,
             hold_trim_raise: Cell::new(self.hold_trim_raise.get()),
+            origin_shift_scale: Cell::new(self.origin_shift_scale.get()),
             refit_raising_trims: Cell::new(self.refit_raising_trims.get()),
             refit_loose_trims: Cell::new(self.refit_loose_trims.get()),
             cover_across_sweeps: Cell::new(self.cover_across_sweeps.get()),
@@ -250,13 +343,15 @@ impl Caches {
             close_trim_proofs_at_largest_gap: Cell::new(
                 self.close_trim_proofs_at_largest_gap.get(),
             ),
+            loose_vertex_reach: Cell::new(self.loose_vertex_reach.get()),
+            contacts: self.contacts.clone(),
             ..Self::default()
         };
     }
 }
 
 /// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 91;
+const COUNTERS: usize = 92;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
@@ -367,6 +462,7 @@ pub struct WorkCounters {
     flat_wall_snapshots: Cell<u64>,
     heal_candidate_snapshots: Cell<u64>,
     heal_candidate_checks: Cell<u64>,
+    inner_shell_ray_solves: Cell<u64>,
 }
 
 impl WorkCounters {
@@ -1122,6 +1218,14 @@ impl WorkCounters {
         self.heal_candidate_checks.get()
     }
 
+    /// Lines intersected with a face to tell which side of a shell is its inside
+    /// ([`is_inner_shell`](crate::topology::topology_traverser::is_inner_shell),
+    /// SolidCraft#36481). Not the fork's.
+    #[must_use]
+    pub fn inner_shell_ray_solves(&self) -> u64 {
+        self.inner_shell_ray_solves.get()
+    }
+
     /// Zeroes every count (`SmWorkCounters::Reset`).
     pub fn reset(&self) {
         self.face_pairs.set(0);
@@ -1215,6 +1319,7 @@ impl WorkCounters {
         self.flat_wall_snapshots.set(0);
         self.heal_candidate_snapshots.set(0);
         self.heal_candidate_checks.set(0);
+        self.inner_shell_ray_solves.set(0);
     }
 
     /// Counts one solve of an edge curve's tight box.
@@ -1580,6 +1685,12 @@ impl WorkCounters {
             .set(self.heal_candidate_checks.get().saturating_add(1));
     }
 
+    /// Counts one line intersected with a face to tell which side of a shell is its inside.
+    pub(crate) fn add_inner_shell_ray_solve(&self) {
+        self.inner_shell_ray_solves
+            .set(self.inner_shell_ray_solves.get().saturating_add(1));
+    }
+
     /// Counts one evaluation of a mass-property iso-curve integrand.
     pub(crate) fn add_mass_iso_evaluation(&self) {
         self.mass_iso_evaluations
@@ -1693,6 +1804,7 @@ impl WorkCounters {
             flat_wall_snapshots,
             heal_candidate_snapshots,
             heal_candidate_checks,
+            inner_shell_ray_solves,
         } = self;
         [
             face_pairs,
@@ -1786,6 +1898,7 @@ impl WorkCounters {
             flat_wall_snapshots,
             heal_candidate_snapshots,
             heal_candidate_checks,
+            inner_shell_ray_solves,
         ]
     }
 
@@ -2253,7 +2366,8 @@ impl CancelToken {
     /// [`Self::after_polls`], [`Self::with_fuel`], or a proof observer), here or in a token
     /// it was joined with: work polled on several threads at once would count its polls in
     /// another order, so such work runs on one thread.
-    pub(crate) fn counts_polls(&self) -> bool {
+    #[must_use]
+    pub fn counts_polls(&self) -> bool {
         self.polls.is_some()
             || self.observer.is_some()
             || self.also.as_deref().is_some_and(CancelToken::counts_polls)
@@ -2705,6 +2819,10 @@ impl Kernel {
                 close_trim_proofs_at_largest_gap: Cell::new(
                     k.caches.close_trim_proofs_at_largest_gap.get(),
                 ),
+                // (a boolean's workers classify as the boolean does)
+                loose_vertex_reach: Cell::new(k.caches.loose_vertex_reach.get()),
+                // (a boolean's workers read contacts as the boolean does, into its record)
+                contacts: k.caches.contacts.clone(),
                 ..Caches::default()
             },
             context: context.metadata_copy(),
@@ -2925,6 +3043,28 @@ impl Kernel {
         out
     }
 
+    /// Runs `f` with a curve meeting a loose vertex only within half its tolerance of its
+    /// edges' ends as well ([`Caches::loose_vertex_reach`]), then restores the previous mode,
+    /// whether `f` returns a value or an error (tangency-labs/solidcraft#24694).
+    pub(crate) fn with_loose_vertex_reach<T>(&mut self, f: impl FnOnce(&mut Kernel) -> T) -> T {
+        let held = self.caches.loose_vertex_reach.replace(true);
+        let out = f(self);
+        self.caches.loose_vertex_reach.set(held);
+        out
+    }
+
+    /// How this kernel's intersections read a contact that could be a touching line or a
+    /// narrow coincident strip, and where they note what they read ([`ContactReadings`]).
+    #[must_use]
+    pub const fn contact_readings(&self) -> &ContactReadings {
+        &self.caches.contacts
+    }
+
+    /// Reads such contacts by `readings` from now on ([`Kernel::contact_readings`]).
+    pub fn set_contact_readings(&mut self, readings: ContactReadings) {
+        self.caches.contacts = readings;
+    }
+
     /// Runs `f` with each new UV trim's distance proof closing its pieces at the largest gap
     /// it has evaluated ([`Caches::close_trim_proofs_at_largest_gap`]), then restores the
     /// previous mode, whether `f` returns a value or an error (T349).
@@ -2961,6 +3101,13 @@ impl Kernel {
         let held = self.caches.hold_trim_raise.replace(true);
         let _guard = Guard(&self.caches.hold_trim_raise, held);
         f(self)
+    }
+
+    /// Magnitude of the temporary origin shift currently active on this kernel (`0.0` when
+    /// none).
+    #[must_use]
+    pub(crate) fn origin_shift_scale(&self) -> f64 {
+        self.caches.origin_shift_scale.get()
     }
 
     /// What the profiler recorded since the last call (feature `profile`;
