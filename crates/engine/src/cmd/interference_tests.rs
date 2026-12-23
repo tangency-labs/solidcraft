@@ -1751,6 +1751,7 @@ fn old_interference(s: &mut Session, p: &Value) -> Result<Value> {
         total_volume_mm3: None,
         omitted: None,
         thread_engagements,
+        assumed_thread_engagements: Vec::new(),
         thread_hand_mismatches,
         interferences: hits,
         // With `against`, the bodies of `bodies` that were solid, as inspect.clearance counts.

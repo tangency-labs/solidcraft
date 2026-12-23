@@ -3396,6 +3396,8 @@ fn design_images(part: &Session, shown: &str) -> LinkedImages {
                 image.plane = solidcraft_doc::PlaneRef::Custom { plane };
                 image.width = width;
                 image.angle = 0.0;
+                // the fitted width at the image's own aspect: no stretch of its own
+                image.height = None;
                 let height = image.height();
                 image.center = Vec2::new(image.width / 2.0, height / 2.0);
                 if stretched {
@@ -6752,6 +6754,15 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
             warnings.extend(sol.errors.iter().chain(&sol.conflicts).map(|(_, name, why)| format!("joint {name}: {why}")));
         }
     }
+    // A link that took a new source but whose bodies a later feature removes shows none of it.
+    let taken: Vec<(u64, u64)> = s
+        .doc
+        .links
+        .iter()
+        .filter(|(comp, _)| s.doc.components.iter().any(|c| c.id == **comp && updated.contains(&c.name)))
+        .map(|(comp, link)| (*comp, link.feature))
+        .collect();
+    warnings.extend(taken.into_iter().filter_map(|(comp, feature)| masked_link_warning(s, comp, feature)));
     crate::plugin::record_link_reads(s, &read_components);
     reply(cmd, UpdateLinksResult { updated, unchanged, warnings, failed, param_warnings: Vec::new() })
 }
@@ -8508,6 +8519,58 @@ fn link_mode(s: &mut Session, p: &Value) -> Result<Value> {
     )
 }
 
+/// What to tell when a later feature of the timeline removes bodies of link `feature` (a Remove,
+/// as a frozen "Saved Model" copy puts before itself): the linked design is read, but the bodies
+/// shown after that feature are not its. Only a Remove that runs counts (not a suppressed one, or
+/// one past the timeline marker). `None` when none is removed.
+fn masked_link_warning(s: &Session, comp: u64, feature: u64) -> Option<String> {
+    let at = s.doc.features.iter().position(|f| f.id == feature)?;
+    let made: Vec<String> = s.model.result(feature)?.state.bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.clone()).collect();
+    let mut first = None;
+    let mut removes: Vec<&str> = Vec::new();
+    let mut gone: Vec<String> = Vec::new();
+    for (i, f) in s.doc.features.iter().enumerate().skip(at + 1) {
+        let FeatureKind::Remove { bodies, body_features } = &f.kind else { continue };
+        if !s.model.result(f.id).is_some_and(|r| !r.skipped && r.error.is_none()) {
+            continue;
+        }
+        // A Remove names the bodies it takes, or the features whose bodies it takes.
+        let mut hit: Vec<String> = bodies.iter().filter(|b| made.contains(&b.0)).map(|b| b.0.clone()).collect();
+        if body_features.iter().any(|id| id.0 == feature) {
+            hit.extend(made.iter().filter(|n| !hit.contains(n)).cloned().collect::<Vec<_>>());
+        }
+        if !hit.is_empty() {
+            if first.is_none() {
+                first = Some(i);
+            }
+            removes.push(f.name.as_str());
+            for n in hit {
+                if !gone.contains(&n) {
+                    gone.push(n);
+                }
+            }
+        }
+    }
+    let first = first?;
+    // The first later feature of this component that makes a body of the same name again.
+    let again = s.doc.features.iter().skip(first + 1).find(|f| {
+        f.component == comp
+            && s.model.result(f.id).is_some_and(|r| !r.skipped && r.state.bodies.iter().any(|b| b.feature == f.id && gone.contains(&b.name)))
+    });
+    let name = s.doc.components.iter().find(|c| c.id == comp).map_or_else(|| comp.to_string(), |c| c.name.clone());
+    let back = again.map(|f| format!(" and `{}` makes them again", f.name)).unwrap_or_default();
+    let (gone_list, by) = (gone.join(", "), removes.join("`, `"));
+    Some(if gone.len() >= made.len() {
+        format!(
+            "{name}: all the linked bodies ({gone_list}) are removed by `{by}`{back}, so the linked design is read but not shown: delete those features (timeline.delete) to show it"
+        )
+    } else {
+        format!(
+            "{name}: these linked bodies are not shown: {gone_list} are removed by `{by}`{back}; delete those features (timeline.delete) to show them"
+        )
+    })
+}
+
 /// Linked component `comp` takes the design at `file`, kept as `keep` says: its bodies replace
 /// the link's, and the components and joints the link keeps follow. Returns the file as the
 /// link stores it, whether the geometry changed, what to tell and what the link now keeps.
@@ -8699,6 +8762,7 @@ fn take_design(
             found_again.join(", ")
         ));
     }
+    warnings.extend(masked_link_warning(s, comp, link.feature));
     Ok((path, geometry_changed, warnings, kept))
 }
 
