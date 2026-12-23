@@ -5036,6 +5036,17 @@ fn section_analysis_refuses_a_flag_it_cannot_read() {
         }
     }
     assert!(s.section.is_empty(), "a refused section leaves none on show: {:?}", s.section);
+    // A flag that cannot be read is refused beside `clear: true` too, and the section is not cleared.
+    run(&mut s, "inspect.section", json!({"plane": "XY"}));
+    let shown = s.section.clone();
+    for key in ["flip", "hatch", "add"] {
+        let why = refused(&mut s, json!({"plane": "XY", "clear": true, key: "yes"}));
+        assert!(why.contains(&format!("`{key}` must be true or false")), "clear with {key}: {why}");
+        assert_eq!(s.section, shown, "a refused clear with {key} leaves the whole plane as it was");
+    }
+    assert_eq!(s.section.len(), 1, "a refused clear leaves the section as it was: {:?}", s.section);
+    run(&mut s, "inspect.section", json!({"clear": true}));
+    assert!(s.section.is_empty());
     // Not given: left out or null.
     let made = run(&mut s, "inspect.section", json!({"plane": "XY", "flip": null, "hatch": null}));
     assert_eq!((made["section"]["normal"].clone(), made["section"]["hatch"].clone()), (json!([0.0, 0.0, 1.0]), json!(true)), "{made}");
