@@ -738,6 +738,10 @@ pub fn shell_with(
 /// [`shell_with`], with each place where a feature it left solid leaves the wall thicker than
 /// asked: none for most shells.
 ///
+/// A shell refused on a body with a curved wall at a corner of four faces is made once more, by
+/// the offsets' rules for such a wall ([`Kernel::with_touching_wall_rules`], solidcore#3776).
+/// Where that is refused too, the first refusal is the answer.
+///
 /// # Errors
 /// Those of [`shell_with`].
 pub fn shell_with_walls(
@@ -790,27 +794,128 @@ pub fn shell_with_walls(
                 return Ok(Err(e));
             }
         }
-        // (solidcraft#29727) an inward wall with no face open bounds a cavity of its own, a
-        // region more than the solid had: without one the offset's walls were lost
-        let closed_inset = thickness < 0.0 && open.is_empty() && expect.solid();
-        let regions = b.regions().iter().count();
-        match shell_brep_full_with_walls(k, b, thickness, &open) {
-            Ok((made, _)) if closed_inset && made.regions().iter().count() <= regions => {
-                Ok(Err(Error::Internal(
-                    "SmApiShellBrepFull: the closed shell came out with no cavity".into(),
-                )))
-            }
-            Ok((made, walls)) => {
+        let wall = ShellWall {
+            open: &open,
+            thickness,
+            expect,
+            contract,
+        };
+        let first = crate::attempts::run("ops.shell", || shell_once(k, b, wall, kept));
+        let refused = match first {
+            Ok(walls) => {
                 thick = walls;
-                match contract {
-                    Contract::Proved => replace_keeping(k, b, made, expect, kept),
-                    Contract::Closed => replace_closed(k, b, made, expect),
-                }
+                return Ok(Ok(()));
             }
-            Err(e) => Ok(Err(status(e, &in_order(order)))),
+            Err(e) if e.stops() || !curved_wall_at_four_face_corner(b)? => return e.answer(order),
+            Err(e) => e,
+        };
+        // (solidcore#3776) by the rules for a curved wall that touches its neighbours there: only
+        // where the shell without them was refused, whose refusal stands where they refuse too
+        let second = crate::attempts::run("ops.shell.touching_walls", || {
+            k.with_touching_wall_rules(|k| shell_once(k, b, wall, kept))
+        });
+        match second {
+            Ok(walls) => {
+                thick = walls;
+                Ok(Ok(()))
+            }
+            Err(e) if e.stops() => e.answer(order),
+            Err(_) => refused.answer(order),
         }
     })??;
     Ok(thick)
+}
+
+/// What a shell is asked for ([`shell_once`]): the faces open, the wall, and what the result
+/// has to be under which contract.
+#[derive(Clone, Copy)]
+struct ShellWall<'a> {
+    open: &'a [FaceId],
+    thickness: f64,
+    expect: Expect,
+    contract: Contract,
+}
+
+/// Why [`shell_once`] left the body as it was.
+#[derive(Debug)]
+enum ShellRefused {
+    /// The kernel's shell refused it.
+    Shell(SolidError),
+    /// The test of the result failed.
+    Test(SolidError),
+    /// The result is not what was asked for.
+    Result(Error),
+}
+
+impl ShellRefused {
+    /// Whether the caller stopped the work (a cancellation, or its fuel spent).
+    fn stops(&self) -> bool {
+        match self {
+            Self::Shell(e) | Self::Test(e) => e.is_cancelled(),
+            Self::Result(_) => false,
+        }
+    }
+
+    /// The refusal as the call's answer, the kernel's shell's typed with the body's `order`.
+    fn answer(self, order: &Order) -> solidcore::Result<Result<()>> {
+        match self {
+            Self::Shell(e) => Ok(Err(status(e, &in_order(order)))),
+            Self::Test(e) => Err(e),
+            Self::Result(e) => Ok(Err(e)),
+        }
+    }
+}
+
+/// `b` shelled as `wall` asks, once: put in its place where the result meets the contract, with
+/// its proof in `kept`, and the walls left thicker than asked.
+fn shell_once(
+    k: &mut Kernel,
+    b: &mut Brep,
+    wall: ShellWall<'_>,
+    kept: &mut Proof,
+) -> std::result::Result<Vec<ThickWall>, ShellRefused> {
+    let ShellWall {
+        open,
+        thickness,
+        expect,
+        contract,
+    } = wall;
+    // (solidcraft#29727) an inward wall with no face open bounds a cavity of its own, a
+    // region more than the solid had: without one the offset's walls were lost
+    let closed_inset = thickness < 0.0 && open.is_empty() && expect.solid();
+    let regions = b.regions().iter().count();
+    let (made, walls) =
+        shell_brep_full_with_walls(k, b, thickness, open).map_err(ShellRefused::Shell)?;
+    if closed_inset && made.regions().iter().count() <= regions {
+        return Err(ShellRefused::Result(Error::Internal(
+            "SmApiShellBrepFull: the closed shell came out with no cavity".into(),
+        )));
+    }
+    match contract {
+        Contract::Proved => replace_keeping(k, b, made, expect, kept),
+        Contract::Closed => replace_closed(k, b, made, expect),
+    }
+    .map_err(ShellRefused::Test)?
+    .map_err(ShellRefused::Result)?;
+    Ok(walls)
+}
+
+/// Whether four faces or more meet at a vertex of `b`, one of them curved: where the rules of
+/// [`Kernel::with_touching_wall_rules`] can offset the body otherwise than without them.
+fn curved_wall_at_four_face_corner(b: &Brep) -> solidcore::Result<bool> {
+    for &v in b.vertex_list() {
+        let at = solidcore::topology::vertex::faces(b, v)?;
+        if at.len() < 4 {
+            continue;
+        }
+        for f in at {
+            let surface = b.face(f)?.surface.as_ref();
+            if surface.is_some_and(|s| !matches!(s.kind(), SurfaceKind::Plane(_))) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// The faces of the solid `body` with record indices `faces` (through `order`, its record's

@@ -1204,8 +1204,11 @@ impl OffsetExecutive {
         // block's plane beside a loft's curved wall the chord stood 0.003 off it, two edges
         // where there is one. Both faces take the chord within the same tolerance, so that they
         // close the gap alike.
-        let section = if pinched {
-            // a face's outline touches itself at the vertex: no section is sought there
+        //
+        // Only by the rules of a shell's second try: without them the chord on this face is
+        // taken.
+        let section = if pinched || (straight && !kernel.touching_wall_rules()) {
+            // (a face's outline touches itself at a pinched vertex: no section is sought there)
             None
         } else {
             let made = self.section_bridge(
@@ -4116,10 +4119,11 @@ impl OffsetExecutive {
     /// changes the operation's outcome or names an intermediate body's ids.
     /// Generalization of [`corner_split`] to a 4-face, 4-edge corner where one or more
     /// faces are curved (e.g. a chamfer blend meeting a plane, cylinder, and cone).
-    /// The two ends of the new edge lie on the side of their fourth face's offset that the
-    /// corner's convex and concave edges ask for ([`side_of_other`]), read where the ends are: a
-    /// loft wall turns along its edge, leaning in at the vertex and flaring out a wall's
-    /// thickness beside it.
+    /// The two ends of the new edge lie inside their fourth face's offset, by the normals of the
+    /// offset's own surfaces. By the rules of a shell's second try
+    /// ([`Kernel::with_touching_wall_rules`]) they lie on the side of it that the corner's convex
+    /// and concave edges ask for ([`side_of_other`]), read where the ends are: a loft wall turns
+    /// along its edge, leaning in at the vertex and flaring out a wall's thickness beside it.
     #[allow(clippy::too_many_lines)]
     fn curved_corner_split(
         &mut self,
@@ -4181,9 +4185,13 @@ impl OffsetExecutive {
         // way (solidcore#3776: a loft's walls, whose corner then split between the wrong two
         // faces)
         let sine = det::sin(self.tangency_tol_degrees().to_radians());
-        let Some((corner, outward_signs)) = corner_edges(kernel, original, v0, &edges, &faces)?
-        else {
-            return Ok(None);
+        let (corner, mut outward_signs) = if kernel.touching_wall_rules() {
+            let Some((corner, signs)) = corner_edges(kernel, original, v0, &edges, &faces)? else {
+                return Ok(None);
+            };
+            (Some(corner), signs)
+        } else {
+            (None, Vec::with_capacity(4))
         };
 
         let mut edge_end_pts: Vec<Point3> = Vec::new();
@@ -4240,6 +4248,13 @@ impl OffsetExecutive {
                 .get_create_extended_surface(kernel, key, &srf, margin)?
                 .clone();
             let dom = ext.natural_uv_domain_with_nurb(kernel)?;
+            if corner.is_none() {
+                let upward = face2::upward_faceuse(b, sheet)?;
+                outward_signs.push(match upward {
+                    Some(fu) if b.faceuse(fu)?.orientation == OrientType::Opposite => -1.0,
+                    _ => 1.0,
+                });
+            }
             exts.push(ext);
             doms.push(dom);
         }
@@ -4288,6 +4303,12 @@ impl OffsetExecutive {
         // whether the offset opens the corner into `t_b`, off the face `d`, and `t_d`, off `b`
         let opens =
             |kernel: &Kernel, [b, d]: [usize; 2], t_b: Point3, t_d: Point3| -> Result<bool> {
+                let Some(corner) = &corner else {
+                    let inside = |i: usize, p: Point3| -> Result<bool> {
+                        Ok(outside_surf(kernel, i, p)?.is_some_and(|(far, _)| far < -tol))
+                    };
+                    return Ok(inside(d, t_b)? && inside(b, t_d)?);
+                };
                 // each edge is one of `b`'s or of `d`'s: the normals where it ends
                 let mut at_b = [Vec3::new(0.0, 0.0, 0.0); 4];
                 let mut at_d = at_b;
@@ -4311,7 +4332,7 @@ impl OffsetExecutive {
                     .collect();
                 Ok([b, d].iter().all(|&other| {
                     let far = off.get(other).copied().unwrap_or_default();
-                    side_of_other(&corner, &convex, other).is_some_and(|inside| {
+                    side_of_other(corner, &convex, other).is_some_and(|inside| {
                         if inside {
                             far < -tol
                         } else {

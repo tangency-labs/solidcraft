@@ -523,7 +523,8 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   whole curve's). A marched piece lying on an exact line or conic of the two surfaces is replaced
   by that curve.
 - **An edge ending where its two faces touch** (`run_through_contacts`,
-  `offset_geometry_creation/contact_branches.rs`): the faces cross along the edge but are tangent
+  `offset_geometry_creation/contact_branches.rs`; only in a shell's second try, "The rules for a
+  touching wall" below): the faces cross along the edge but are tangent
   at an end of it (two walls of a loft at a corner of its rim; a wall and the cylinder on its rim,
   where the rim turns from convex to concave). Their offsets touch at Q = V + d n, their
   intersection crosses itself there, and the edge's offset is the one line through Q, which can
@@ -609,8 +610,10 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
 - **A corner of four faces** opens in the offset into two corners and an edge between them
   (`corner_split` for four planes with their edges all convex, `curved_corner_split` where a face
   is curved, `step_gaps.rs`). Which two faces that edge joins, the offsets decide: each end is
-  where three of them meet, and lies on the side of the fourth's that the corner's convex and
-  concave edges ask for (`side_of_other`). Two faces at a convex edge keep what is inside both,
+  where three of them meet, and lies inside the fourth's, by the normals of the offsets' own
+  surfaces. In a shell's second try ("The rules for a touching wall" below) each end with a curved
+  face lies instead on the side of the fourth's that the corner's convex and concave edges ask for
+  (`side_of_other`). Two faces at a convex edge keep what is inside both,
   two at a concave one what is inside either, so with all edges convex both ends lie inside the
   fourth face's offset; with one concave, `(A or B) and C and D`, the end without `A` or `B` lies
   outside it and the other inside; all concave, or all but one, the other way round. With two of
@@ -630,7 +633,9 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   `a_tube_joined_to_a_flared_loft_shells_open_at_both_ends`, `solidcore-ops/src/offset/tests.rs`).
   It is straight where a proved bound puts the whole segment within the gap's tolerance of the
   face's extended surface and of the holding face's, one tolerance for both, so that the two
-  faces close the gap alike. Where it lies on the face and no section
+  faces close the gap alike. The first try asks only the face itself, and takes the segment that
+  lies on it; the second ("The rules for a touching wall" below) asks both, and seeks the section
+  otherwise. Where the segment lies on the face and no section
   through both ends is found it is taken as well, and the result is judged with it. A section in
   a segment's place is made to a quarter of the edges' tolerance, not of the gap's, ten times
   wider: its ends are corners of the face, which the merge matches with the other faces'. Lying
@@ -1093,6 +1098,19 @@ seam left on the turned ruling. An inward closed shell refused for a thin featur
 then each other feature on its own. Each cap's rim is taken out where the cap and the face beside
 it lie on one plane (`remove_cap_rims`), so that face runs on across the footprint; left in, a
 footprint touching the face's outer edge pinched the face, and the offset refused it (solidcraft#22785).
+
+**The rules for a touching wall** (`Kernel::with_touching_wall_rules`, solidcore#3776). Three of
+the rules of §5.2 are for a curved wall that touches its neighbours at a corner of four faces: an
+edge run straight on through its faces' contact, the corner opened by its convex and concave
+edges, and the gap's section in place of a segment only one of the two faces holds. They build a
+block lofted to a cylinder whose walls touch it, but they are not better everywhere: where the
+circle also touches two of the block's sides, they refuse shells that build without them
+(`a_block_lofted_to_a_circle_two_of_its_sides_touch_shells_closed`,
+`solidcore-ops/src/offset/tests.rs`). So `shell_with_walls` (`solidcore-ops/src/offset.rs`) makes
+the shell without them first. Only where that is refused, its result's checks included, and four
+faces or more meet at a vertex with a curved one among them, is it made once more with them,
+under the same checks. Where the second is refused too, the first refusal is the answer. A shell
+that builds without the rules therefore keeps its result. No other operation takes them.
 
 On a closed spline extrusion, a blind bore parallel to the rulings can break through the wall
 at its seam. The edge above the bore floor belongs to the spline and the bore; both uses of

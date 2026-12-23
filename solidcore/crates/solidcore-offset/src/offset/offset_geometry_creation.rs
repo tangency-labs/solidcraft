@@ -9757,9 +9757,14 @@ impl OffsetGeometryCreation {
         // (not upstream, solidcore#3776) where the edge's two faces touch at an end of it, so do
         // their offsets, and their intersection's branches cross there: the marched curves,
         // which can turn from one branch onto the other, run through that point. Where a step of
-        // that fails, the intersection stays as it is.
-        let contacts = self.contacts_at_ends(k, brep, &*executive, [edgeuse, other_edgeuse], tol);
-        let contacts = contact_branches::as_found_unless_defect(contacts)?.unwrap_or_default();
+        // that fails, the intersection stays as it is. Only by the rules of a shell's second try.
+        let contacts = if k.touching_wall_rules() {
+            let ends = [edgeuse, other_edgeuse];
+            let found = self.contacts_at_ends(k, brep, &*executive, ends, tol);
+            contact_branches::as_found_unless_defect(found)?.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         if !contacts.is_empty() {
             let through = contact_branches::run_through_contacts(
                 k,
