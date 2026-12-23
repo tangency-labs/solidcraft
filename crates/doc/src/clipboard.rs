@@ -518,6 +518,7 @@ pub(crate) fn remap_link(source: &mut solidcraft_sketch::LinkSource, ids: &BTree
         | LinkSource::Body { body }
         | LinkSource::Vertex { body, .. }
         | LinkSource::Iso { body, .. }
+        | LinkSource::Helix { body, .. }
         | LinkSource::Spun { body, .. } => mapped_name(body, bodies),
         LinkSource::SketchCurve { sketch, .. } | LinkSource::SketchPoint { sketch, .. } => {
             if let Some(new) = ids.get(sketch) {
@@ -1002,9 +1003,9 @@ fn checked_plane(p: &PlaneRef, depth: usize) -> crate::Result<()> {
             checked_geo(b, depth + 1)?;
             checked_geo(c, depth + 1)?;
         }
-        PlaneRef::Tangent { face, reference, .. } => {
+        PlaneRef::Tangent { face, reference, point, .. } => {
             checked_geo(face, depth + 1)?;
-            if let Some(r) = reference {
+            for r in [reference, point].into_iter().flatten() {
                 checked_geo(r, depth + 1)?;
             }
         }

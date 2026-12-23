@@ -135,6 +135,10 @@ pub(crate) fn transform_face_owner<'a>(
     };
     if let Some(name) = body {
         let b = st.body(name).ok_or_else(|| bad(cmd, super::no_body(name, st.bodies.iter().map(|b| b.name.as_str()))))?;
+        // A mesh body has no faces: name it and the way out, not the picked point (#33734).
+        if b.body.is_mesh() {
+            return Err(bad(cmd, format!("`{name}` is a mesh body, which has no faces; use Convert Mesh to make it a solid first")));
+        }
         return holds(b)?.then_some(b).ok_or_else(|| bad(cmd, format!("the picked point is not on a face of `{name}`")));
     }
     let mut owner: Option<&solidcraft_doc::ModelBody> = None;
@@ -146,7 +150,10 @@ pub(crate) fn transform_face_owner<'a>(
             owner = Some(b);
         }
     }
-    owner.ok_or_else(|| bad(cmd, "the picked point is not on a body face"))
+    owner.ok_or_else(|| {
+        let why = solidcraft_doc::construct::mesh_pick_refusal(st, point);
+        bad(cmd, why.as_deref().unwrap_or("the picked point is not on a body face"))
+    })
 }
 
 /// The body a command that works on one body's faces applies to: `body` when given, or else the
@@ -194,6 +201,21 @@ pub(super) fn bodies_on_boundary(st: &solidcraft_doc::ModelState, p: Vec3) -> Ve
     if let Some(names) = crate::frames::picked(p).filter(|n| !n.is_empty()) {
         return model_names(st, &names);
     }
+    bodies_holding(st, p)
+}
+
+/// [`bodies_on_boundary`] for the running command's `nth` pick seen at `p` (counting from 0): two
+/// picks on parts placed apart can be one point in their own frames, and the first pick's bodies
+/// are not the second's.
+pub(super) fn bodies_on_boundary_nth(st: &solidcraft_doc::ModelState, p: Vec3, nth: usize) -> Vec<String> {
+    match crate::frames::picked_nth(p, nth).filter(|n| !n.is_empty()) {
+        Some(names) => model_names(st, &names),
+        None => bodies_holding(st, p),
+    }
+}
+
+/// The bodies whose exact boundary holds `p`, in model order.
+fn bodies_holding(st: &solidcraft_doc::ModelState, p: Vec3) -> Vec<String> {
     st.bodies
         .iter()
         .filter(|b| near_bounds(b, p))
@@ -471,7 +493,7 @@ pub(super) fn sketch_of_faces(s: &mut Session, points: &[Vec3], cmd: &str, face_
         if !hit.near() {
             return Err(bad(cmd, "no body face at a selected point"));
         }
-        let (index, name, mesh) = (hit.face, hit.body, body.mesh());
+        let (index, name) = (hit.face, hit.body);
         if let Some((previous, base)) = &common {
             if *previous != name || base.normal().dot(plane.normal()) < 1.0 - 1e-9 || base.height(plane.origin).abs() > tolerance {
                 return Err(bad(cmd, "faces must be coplanar, equally oriented faces of one body"));
@@ -482,15 +504,7 @@ pub(super) fn sketch_of_faces(s: &mut Session, points: &[Vec3], cmd: &str, face_
         if picked.iter().any(|(face, _)| *face == index as usize) {
             continue;
         }
-        let inside = mesh
-            .triangles
-            .iter()
-            .zip(&mesh.tri_face)
-            .filter(|(_, face)| **face == index)
-            .filter_map(|(triangle, _)| mesh.tri(triangle))
-            .max_by(|[a, b, c], [x, y, z]| ((*b - *a).cross(*c - *a).len()).total_cmp(&((*y - *x).cross(*z - *x).len())))
-            .map(|[a, b, c]| (a + b + c) / 3.0)
-            .ok_or_else(|| bad(cmd, "degenerate face"))?;
+        let inside = point_inside(body, index).unwrap_or(point);
         picked.push((index as usize, inside));
     }
     let (id, first_inside, _) = sketch_of_face(s, first, cmd, face_body, fixed)?;
@@ -521,6 +535,13 @@ pub(super) fn sketch_of_faces(s: &mut Session, points: &[Vec3], cmd: &str, face_
     let mut selected = vec![first_inside];
     selected.extend(picked.iter().skip(1).map(|(_, point)| plane.to_local(apply_point(&into_author, *point))));
     Ok((id, selected, body))
+}
+
+/// A point inside face `face` of `b`, off its boundary, from the kernel
+/// ([`solidcraft_kernel::Body::point_inside_face`]): a B-rep face's internal point, or a mesh
+/// body's facet's, the centroid of its largest triangle.
+fn point_inside(b: &solidcraft_doc::ModelBody, face: u32) -> Option<Vec3> {
+    b.body.point_inside_face(face as usize).ok().filter(|p| p.is_finite())
 }
 
 /// Most edges a face used as a profile may have. Each one goes into the sketch, and with
@@ -556,24 +577,30 @@ pub(super) fn sketch_of_face(s: &mut Session, point: Vec3, cmd: &str, face_body:
         return Err(none());
     }
     let tol = hit.tolerance();
-    let m = s.model.state().body(&hit.body).ok_or_else(none)?.mesh();
     let (f, body) = (hit.face, hit.body);
-    let tris: Vec<[Vec3; 3]> = m.triangles.iter().zip(&m.tri_face).filter(|(_, tf)| **tf == f).filter_map(|(t, _)| m.tri(t)).collect();
-    let normal = tris.iter().find_map(|[a, b, c]| (*b - *a).cross(*c - *a).normalized()).ok_or_else(|| bad(cmd, "degenerate face"))?;
-    if tris.iter().any(|[a, b, c]| (*b - *a).cross(*c - *a).normalized().is_some_and(|n| n.dot(normal) < 1.0 - 1e-6)) {
+    let (planar, inside, edges) = {
+        let st = s.model.state();
+        let picked = st.body(&body).ok_or_else(none)?;
+        if picked.body.is_mesh() {
+            // A mesh body has no exact faces: its facet is planar when its triangles all face one way.
+            let normals = super::mesh::facet_normals(picked, f);
+            let n0 = *normals.first().ok_or_else(|| bad(cmd, "degenerate face"))?;
+            (normals.iter().all(|n| n.dot(n0) >= 1.0 - 1e-6), point_inside(picked, f), super::mesh::facet_edges(picked, f))
+        } else {
+            // A B-rep face is planar when the kernel finds its exact surface flat, as New Sketch's
+            // picker takes it; its outline is its edges' exact curves.
+            let flat = matches!(picked.body.sketch_plane_of_face(f as usize), SketchPlane::Flat(_));
+            (flat, point_inside(picked, f), picked.body.face_edge_polylines(f as usize))
+        }
+    };
+    if !planar {
         // Offset Face is the way to move a curved face, so an extrude says so.
         let hint = if cmd == "solid.extrude" { "; to move a curved face, use Offset Face" } else { "" };
         let what = if cmd == "solid.loft" { "be loft sections" } else { "be extruded" };
         return Err(bad(cmd, format!("only planar faces can {what}{hint}")));
     }
-    // A point well inside the face: the centroid of its largest triangle.
-    let inside = tris
-        .iter()
-        .max_by(|x, y| (x[1] - x[0]).cross(x[2] - x[0]).len().total_cmp(&(y[1] - y[0]).cross(y[2] - y[0]).len()))
-        .map(|[a, b, c]| (*a + *b + *c) / 3.0)
-        .unwrap_or(point);
-    let edges: Vec<Vec<Vec3>> =
-        m.face_edges(f).into_iter().filter(|e| !m.seams.get(*e).copied().unwrap_or(false)).filter_map(|e| m.edges.get(e).cloned()).collect();
+    // A point well inside the face, or the pick where none can be found.
+    let inside = inside.unwrap_or(point);
     profile_edge_count(cmd, edges.len())?;
     let run = |s: &mut Session, id: &str, p: Value| -> Result<Value> {
         let spec = crate::find_command(id).ok_or_else(|| bad(cmd, id))?;
