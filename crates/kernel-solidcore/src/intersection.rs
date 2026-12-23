@@ -74,22 +74,81 @@ pub(crate) fn imprinted_edges(a: &Body, a_face: Option<&[usize]>, b: &Body, b_fa
 /// makes, with a polyline for drawing it at the requested `chord` tolerance. Empty where they
 /// do not meet, or only along edges both already have.
 ///
-/// Where `a` ends on `b` they meet along `a`'s own edge, so the imprint of `a` makes no edge, while
-/// in `b`'s face the same line is new: `b` is imprinted by `a` where the first makes none (#37151).
+/// The imprint of `a` makes no edge where `a` ends on `b`, as they meet along `a`'s own edge there;
+/// in `b`'s face the same line is new. So the edges `a`'s imprint makes come first, in its order,
+/// then those only `b`'s shows ([`along_own_edges`]), and either order of the two bodies gives the
+/// whole curve (#37151). Where only the second imprint fails, the first's edges are the answer.
 pub fn meeting_edges(a: &Body, a_face: Option<&[usize]>, b: &Body, b_face: Option<&[usize]>, chord: f64) -> Result<Vec<MeetingEdge>> {
-    let met = match imprinted_edges(a, a_face, b, b_face)? {
-        Some(met) => Some(met),
-        None => imprinted_edges(b, b_face, a, a_face)?,
+    let first = imprinted_edges(a, a_face, b, b_face)?;
+    let mut out = match &first {
+        Some((body, indices)) => drawn(body, indices, chord, false)?,
+        None => Vec::new(),
     };
-    let Some((body, indices)) = met else { return Ok(Vec::new()) };
+    match along_own_edges(a, a_face, b, b_face, first.as_ref(), chord) {
+        Ok(more) => out.extend(more),
+        Err(e) if out.is_empty() || stopped(&e) => return Err(e),
+        Err(e) => log::warn!("intersection curve: parts along the first body's own edges are not looked for: {e}"),
+    }
+    Ok(out)
+}
+
+/// The edges `b`'s imprint by `a` makes that `first` (`a`'s imprint by `b` and its new edges)
+/// can't show: those on one of `a`'s own edges. An ordinary crossing is new in both, so it is left
+/// out here, as is an edge that one of `first`'s covers or lies on. All of them where `first` has
+/// none.
+fn along_own_edges(
+    a: &Body,
+    a_face: Option<&[usize]>,
+    b: &Body,
+    b_face: Option<&[usize]>,
+    first: Option<&(Body, Vec<usize>)>,
+    chord: f64,
+) -> Result<Vec<MeetingEdge>> {
+    let Some((cut, indices)) = imprinted_edges(b, b_face, a, a_face)? else { return Ok(Vec::new()) };
+    let Some((body, new)) = first else { return drawn(&cut, &indices, chord, true) };
+    let own = part(a, a_face)?;
+    let edges: Vec<usize> = (0..own.record().edges.len()).collect();
+    let tol = crate::surface_extend::on_tolerance(a, b);
+    let mut kept = Vec::new();
+    for at in indices {
+        if !lies_on(&cut, at, &own, &edges, tol)? || lies_on(&cut, at, body, new, tol)? {
+            continue;
+        }
+        let mut shown = false;
+        for n in new {
+            shown = shown || lies_on(body, *n, &cut, &[at], tol)?;
+        }
+        if !shown {
+            kept.push(at);
+        }
+    }
+    drawn(&cut, &kept, chord, true)
+}
+
+/// Whether edge `at` of `cut` lies within `tol` of one of the edges `edges` of `body` over its whole
+/// interval.
+fn lies_on(cut: &Body, at: usize, body: &Body, edges: &[usize], tol: f64) -> Result<bool> {
+    let e = cut.record().edges.get(at).ok_or_else(|| failed("history", format!("edge {at} is not in the imprinted body")))?;
+    let form = body.ops_body_result("SMLib intersection curve", || failed("edges", "the body has no solidcore form"))?;
+    let (ops, order) = &*form;
+    ops.curve_on_edges(order, edges, e.parameters(), e.interval, tol).map_err(|e| crate::body::ops_failure("SMLib intersection curve: edges", e))
+}
+
+/// Whether `e` is work that was stopped, or came while it was being stopped: no answer.
+fn stopped(e: &KernelError) -> bool {
+    matches!(e, KernelError::Stopped(_)) || crate::watch::cancelled() || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped())
+}
+
+/// The edges `indices` of the imprinted `body`, each with its polyline at `chord`.
+fn drawn(body: &Body, indices: &[usize], chord: f64, on_own_edge: bool) -> Result<Vec<MeetingEdge>> {
     let record = body.record();
     let tolerance = MeshTolerance::chord(chord);
     let size = body.size();
     let mut out = Vec::new();
-    for at in indices {
+    for &at in indices {
         let e = record.edges.get(at).ok_or_else(|| failed("history", format!("edge {at} is not in the imprinted body")))?;
         let points = solidcore_tess::edge_curve_points(record, at, tolerance, size).map_err(crate::tess_error)?.into_iter().map(Into::into).collect();
-        out.push(MeetingEdge { curve: e.parameters().clone(), interval: e.interval, points });
+        out.push(MeetingEdge { curve: e.parameters().clone(), interval: e.interval, points, on_own_edge });
     }
     Ok(out)
 }

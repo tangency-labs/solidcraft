@@ -1,1 +1,1 @@
-sketch: Intersection Curve of a sheet that ends on another gives the seam whichever is picked first, where it was refused with the ending sheet first (#37151)
+sketch: Intersection Curve gives the whole curve whichever side is picked first, with the parts where the first side ends on the second, which were refused or left out (#37151)
