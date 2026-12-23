@@ -307,6 +307,28 @@ fn neg_zero_positions<T: serde::Serialize>(value: &T) -> Option<Vec<usize>> {
     Some(visitor.neg_zeros)
 }
 
+/// A JSON object of these values, moved in. `json!` copies the values it is given: a large
+/// model's records were held twice while they were put together (#37011).
+fn moved<const N: usize>(fields: [(&str, Json); N]) -> Json {
+    Json::Object(fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+}
+
+/// Counts the text written to it and stops the writer once there is more than `left` bytes.
+struct UpTo {
+    left: usize,
+}
+
+impl std::io::Write for UpTo {
+    fn write(&mut self, text: &[u8]) -> std::io::Result<usize> {
+        self.left = self.left.checked_sub(text.len()).ok_or_else(|| std::io::Error::other("past the limit"))?;
+        Ok(text.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn hex(v: u64) -> String {
     format!("{v:016x}")
 }
@@ -701,11 +723,13 @@ impl Writer {
         if let Some(i) = self.sketch_index.get(&id) {
             return Some(*i);
         }
-        let r = json!({
-            "feature": s.feature, "name": s.name, "plane": serde_json::to_value(s.plane).ok()?,
-            "sketch": serde_json::to_value(&s.sketch).ok()?, "report": serde_json::to_value(&s.report).ok()?,
-        });
-        self.sketches.push(r);
+        self.sketches.push(moved([
+            ("feature", json!(s.feature)),
+            ("name", json!(s.name)),
+            ("plane", serde_json::to_value(s.plane).ok()?),
+            ("sketch", serde_json::to_value(&s.sketch).ok()?),
+            ("report", serde_json::to_value(&s.report).ok()?),
+        ]));
         self.sketch_index.insert(id, self.sketches.len() - 1);
         Some(self.sketches.len() - 1)
     }
@@ -940,6 +964,21 @@ impl Model {
         None
     }
 
+    /// Whether the solved sketches of the state a saved model always keeps (its final one,
+    /// [`SavedModel::thinned`]) take at most `limit` bytes as text. When they take more, the
+    /// model's records do too, however few states are kept: a model kept with records of at most
+    /// `limit` bytes cannot be made, so there is no need to put its records together (they take
+    /// many times their text in memory, #37011). Stops counting at `limit`.
+    pub fn final_sketches_fit(&self, limit: usize) -> bool {
+        let Some(last) = self.results.iter().rev().find(|r| !r.skipped && (r.error.is_none() || r.failure_saved())) else {
+            return true;
+        };
+        let mut text = UpTo { left: limit };
+        let mut counted = std::collections::HashSet::new();
+        // The text written is the record's own sketch: the rest of the record only adds to it.
+        last.state.sketches.iter().all(|s| !counted.insert(Arc::as_ptr(s)) || serde_json::to_writer(&mut text, &s.sketch).is_ok())
+    }
+
     /// [`Self::saved`] without waiting for the imports' checks: the records hold what each import
     /// found before its check, and [`PendingChecks::settle`] adds what the check finds.
     pub fn saved_now(&self, doc: &Document) -> Option<(SavedModel, PendingChecks)> {
@@ -1052,13 +1091,19 @@ impl Model {
                 features.push(f);
             }
             // The check mode the results were evaluated under: they are another mode's results.
-            let mut records = json!({
-                "features": features, "states": w.states, "model_bodies": w.model_bodies, "names": w.names, "sketches": w.sketches,
-                "surface_sheets": w.surface_sheets, "threads": w.threads, "validation": self.validation().id(),
-                "rounds": w.rounds,
-                "sketch_key_sets": w.sketch_key_sets,
-                "named_faces": w.named_faces,
-            });
+            let mut records = moved([
+                ("features", Json::Array(features)),
+                ("states", Json::Array(w.states)),
+                ("model_bodies", Json::Array(w.model_bodies)),
+                ("names", Json::Array(w.names)),
+                ("sketches", Json::Array(w.sketches)),
+                ("surface_sheets", Json::Array(w.surface_sheets)),
+                ("threads", Json::Array(w.threads)),
+                ("validation", json!(self.validation().id())),
+                ("rounds", Json::Array(w.rounds)),
+                ("sketch_key_sets", Json::Array(w.sketch_key_sets)),
+                ("named_faces", Json::Array(w.named_faces)),
+            ]);
             // Evaluated with the tolerance heal off: recorded only then, so the models saved
             // with it on (the default) are as before.
             if !self.heals()
@@ -2798,11 +2843,11 @@ fn cache_adopted_result(
         // key without them; one saved before that key, with the other.
         let relative = key.relative.filter(|_| change.relative().is_some());
         if let Some(k) = relative.into_iter().chain([*k]).find(|k| change.made_bodies_stamped(*k)) {
-            let bytes = change.retained_bytes();
-            cache.changes.put(k, whole.with(change), bytes, r.ms);
+            let (bytes, display) = (change.retained_bytes(), change.display_units());
+            cache.changes.put_with_display(k, whole.with(change), bytes, r.ms, &display);
         }
     }
-    cache.states.put(key.whole, whole, r.state.retained_bytes(), r.ms);
+    cache.states.put_with_display(key.whole, whole, r.state.retained_bytes(), r.ms, &r.state.display_units());
     key.reached
 }
 
