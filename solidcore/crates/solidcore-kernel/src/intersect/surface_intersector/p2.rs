@@ -1263,7 +1263,7 @@ impl SurfaceIntersector<'_> {
         let mut end = b.clone();
         end.curve_parameter = a.curve_parameter + length;
         let kept = length > 0.0
-            && span_speed(a, &end) >= length
+            && span_speed(a, &end) >= end.curve_parameter - a.curve_parameter
             && self.run_span_keeps_accuracy(k, a, &end)?
             && ignored(self.span_near_crossing(k, a, &end))?.unwrap_or(false);
         Ok(kept.then_some(length))
