@@ -5414,22 +5414,20 @@ mod tests {
 
     /// A long run of zeros next to an end does not hide a small coefficient after it: with
     /// `c_8 = -1e-10`, `c_17 = 1` and the rest 0, `C(17, 8) 1e-10 t^8 (1 - t)^9 = t^17` where
-    /// `t / (1 - t) = (24310e-10)^(1/9)`, a crossing at 0.19211.
+    /// `(t / (1 - t))^9 = 24310e-10`, a crossing at 0.19211.
     #[test]
     fn a_small_coefficient_past_a_run_of_zeros_keeps_its_crossing() {
         let mut c = vec![0.0; 18];
         c[8] = -1e-10;
         c[17] = 1.0;
         let found = bernstein_roots_and_contacts(&c, gamma(113)).unwrap();
-        let ratio = 24310e-10_f64.powf(1.0 / 9.0);
         let [start, crossing] = found[..] else {
             panic!("{found:?}");
         };
         assert_eq!(start, 0.0);
-        assert!(
-            (crossing - ratio / (1.0 + ratio)).abs() < 1e-12,
-            "{crossing}"
-        );
+        let ratio = crossing / (1.0 - crossing);
+        let ninth = (0..9).fold(1.0, |p, _| p * ratio);
+        assert!((ninth / 24310e-10 - 1.0).abs() < 1e-10, "{crossing}");
     }
 
     /// Coefficients all within their rounding hold no isolated root: refused, not the two ends.
