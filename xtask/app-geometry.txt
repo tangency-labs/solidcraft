@@ -1548,10 +1548,8 @@ crates/kernel-solidcore/src/fair.rs:Net::fair solve=1
 crates/kernel-solidcore/src/fill.rs:Beside::across cross=2,normalized=3
 crates/kernel-solidcore/src/fill.rs:Projection::pcurve dot=2
 crates/kernel-solidcore/src/fill.rs:Side::direction normalized=1
-crates/kernel-solidcore/src/fill.rs:conic_on dot=1
 crates/kernel-solidcore/src/fill.rs:matched_patch dot=1
 crates/kernel-solidcore/src/fill.rs:normal_curvature dot=6
-crates/kernel-solidcore/src/fill.rs:planar cross=3,dot=5,normalized=3
 crates/kernel-solidcore/src/helix.rs:check_turns_clear cross=1,dot=4,normalized=1
 crates/kernel-solidcore/src/helix.rs:helix_profile normalized=1
 crates/kernel-solidcore/src/iso.rs:iso_record cross=1
@@ -1578,9 +1576,7 @@ crates/kernel-solidcore/src/meshbody.rs:finish_mesh triangles=2
 crates/kernel-solidcore/src/meshbody.rs:mesh_ray cross=1,dot=1,normalized=1,raycast=1,triangles=1
 crates/kernel-solidcore/src/meshbody.rs:weld_mesh normalized=1,triangles=2
 crates/kernel-solidcore/src/native/preview.rs:native_preview_mesh triangles=2
-crates/kernel-solidcore/src/offset_backend.rs:area cross=1
 crates/kernel-solidcore/src/offset_backend.rs:draft dot=1,normalized=2
-crates/kernel-solidcore/src/offset_backend.rs:with_offsets closest_on_triangle=1,triangles=1
 crates/kernel-solidcore/src/ops.rs:transform components=21,normalized=1
 crates/kernel-solidcore/src/planar_sources.rs:PlaneIndex::near dot=1
 crates/kernel-solidcore/src/planar_sources.rs:PlaneIndex::new dot=1

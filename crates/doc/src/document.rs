@@ -621,6 +621,35 @@ impl FilletTrim {
     }
 }
 
+/// The cross-section of a Surface Fillet's round (#32435), as Fillet's `type` names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceFilletType {
+    /// A circular arc of the radius.
+    #[default]
+    Constant,
+    /// A circular arc whose chord (the width across the round, between where it meets the two
+    /// surfaces) is the radius value.
+    Chord,
+    /// Curvature-continuous (G2) with both surfaces, meeting them where a circular round of the
+    /// radius would.
+    Curvature,
+}
+
+impl SurfaceFilletType {
+    pub fn is_default(&self) -> bool {
+        *self == SurfaceFilletType::Constant
+    }
+
+    /// What the feature's `radius` is in this type (the label of its parameter).
+    pub fn radius_label(&self) -> &'static str {
+        match self {
+            SurfaceFilletType::Constant | SurfaceFilletType::Curvature => "Radius",
+            SurfaceFilletType::Chord => "Chord length",
+        }
+    }
+}
+
 /// How a ruled surface's strips meet at sharp corners of its edge chain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2849,6 +2878,9 @@ pub enum FeatureKind {
     /// the curves toward the body (to the next face, or `depth`), or with `normal` along the
     /// sketch normal. A web makes one per curve.
     Rib {
+        /// Keep fitted walls separate from the solids that limit them.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        new_body: bool,
         sketch: SketchId,
         curves: Vec<String>,
         #[walk(length = "Thickness")]
@@ -4157,6 +4189,11 @@ pub enum FeatureKind {
         /// How the rails reshape the sections between.
         #[serde(default, skip_serializing_if = "RailFit::is_scale")]
         rail_fit: RailFit,
+        /// A centerline the walls follow between the sections, as a solid loft's does (#7754;
+        /// `format/pending/surface-loft-centerline.rs`): the walls of the solid loft along it,
+        /// without its two ends. None: the loft runs from section to section as it always did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        centerline: Option<SweepRail>,
         /// The walls through planar sketch sections (and closed 3D sketch ones, in their mean
         /// planes) face the side Surface Extrude's would at the first section: out of the region
         /// closed sections bound, as a solid loft's faces do,
@@ -4572,12 +4609,15 @@ pub enum FeatureKind {
         a: FaceAt,
         #[walk(picks_faces)]
         b: FaceAt,
-        #[walk(length = "Radius")]
+        #[walk(length = section.radius_label())]
         radius: Expr,
         #[serde(default, skip_serializing_if = "FilletTrim::is_default")]
         trim: FilletTrim,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         extend: bool,
+        /// The round's cross-section: circular (the default), by chord, or curvature-continuous.
+        #[serde(default, skip_serializing_if = "SurfaceFilletType::is_default")]
+        section: SurfaceFilletType,
     },
     /// A chamfer between two surface bodies (#769): as [`FeatureKind::SurfaceFillet`], the two
     /// surfaces cut each other where they meet and the seam between them is bevelled `distance`
