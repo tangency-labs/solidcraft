@@ -4031,7 +4031,7 @@ mod tests {
             p3: Vec2::new(to, y(to)),
         };
         // the arc from −5 to 5, by Simpson's rule over 1000 steps
-        let speed = |i: u32| slope(-5.0 + 0.01 * f64::from(i)).hypot(1.0);
+        let speed = |i: u32| slope(-5.0 + 0.01 * f64::from(i)).det_hypot(1.0);
         let inner: f64 = (1..1000).map(|i| if i % 2 == 1 { 4.0 * speed(i) } else { 2.0 * speed(i) }).sum();
         let arc = (speed(0) + inner + speed(1000)) * 0.01 / 3.0;
         let (a, b) = (extrude_sheet(&Plane::XY, &[vec![curve]], 0.0, 10.0).unwrap(), spline_floor(-3.0, 12.0));
