@@ -9099,6 +9099,10 @@ fn body_with_face_at(
         .filter(|b| !b.body.is_mesh() && keep(b))
         .filter_map(|b| {
             let tolerance = solidcraft_doc::appearance::pick_tolerance(b);
+            // Its exact box is asked first: it holds every face, and needs no display mesh made.
+            if b.body.exact_bounds().is_ok_and(|bounds| out_of_pick_reach(&bounds, p, tolerance)) {
+                return None;
+            }
             // A body whose display mesh lies out of reach has no face within the tolerance: the
             // scan of its triangles would drop it, so it is dropped without one (#28134).
             if out_of_pick_reach(&b.mesh_bounds(), p, tolerance) {
@@ -10566,6 +10570,41 @@ mod optional_value_tests {
     fn run(s: &mut Session, id: &str, p: Value) {
         if let Err(e) = s.execute(id, &p) {
             panic!("{id} {p}: {e}");
+        }
+    }
+
+    /// Body Scale accepts factors between 1e-9 and 1e6. A positive factor outside them was told it
+    /// "must be positive"; it is told the limits, as Sketch Scale tells it.
+    #[test]
+    fn a_body_scale_factor_out_of_range_is_named_as_out_of_range() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", solidcraft_derive::json!({"length": 10, "width": 10, "height": 10, "body_name": "A"}));
+        let made = s.doc.features.len();
+        let mut refusal = |mut p: Value| {
+            p["bodies"] = solidcraft_derive::json!(["A"]);
+            let err = s.execute("solid.scale", &p).expect_err("refused").to_string();
+            assert_eq!(s.doc.features.len(), made, "{p}: a refused Scale left a feature");
+            err
+        };
+        for p in [
+            solidcraft_derive::json!({"factor": 1e6}),
+            solidcraft_derive::json!({"factor": 1e7}),
+            solidcraft_derive::json!({"factor": 1e-10}),
+            solidcraft_derive::json!({"factor": "1000 * 10000"}),
+            solidcraft_derive::json!({"factors": [1, 1e8, 1]}),
+        ] {
+            let err = refusal(p.clone());
+            assert!(err.contains("between 1e-9 and 1e6"), "{p}: {err}");
+        }
+        // Not a size problem: zero and a negative are still "positive", also beside a huge one.
+        for p in [
+            solidcraft_derive::json!({"factor": 0}),
+            solidcraft_derive::json!({"factor": -2}),
+            solidcraft_derive::json!({"factors": [1, 0, 1]}),
+            solidcraft_derive::json!({"factors": [1e8, -1, 1]}),
+        ] {
+            let err = refusal(p.clone());
+            assert!(err.contains("must be positive"), "{p}: {err}");
         }
     }
 
