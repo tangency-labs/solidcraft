@@ -66,7 +66,8 @@ pub const INSTANCE_SIZE: usize = 64;
 /// Copies of a part placed many times share their palette entries, so each copy's own motion is
 /// named here.
 pub const INSTANCE_MOTION_AT: usize = 60;
-/// Model edges drawn this wide (pixels), as a body's edges in its block are.
+/// Model edges drawn this wide (pixels), as a body's edges in its block are. The shader knows a
+/// model edge by this exact width (`MODEL_EDGE`) and draws it lighter where the studio lights the faces.
 pub const EDGE_WIDTH: f32 = 1.3;
 /// Hidden model edges drawn this wide (pixels).
 pub const HIDDEN_EDGE_WIDTH: f32 = 1.0;

@@ -1084,34 +1084,35 @@ fn merging_finds_the_turns_start_when_the_history_was_trimmed() {
     let doc = |_: usize| Arc::new(solidcraft_engine::doc::Document::default());
     let snap = |d: &Arc<solidcraft_engine::doc::Document>| solidcraft_engine::Snapshot::with_doc(d.clone());
     let docs: Vec<_> = (0..6).map(doc).collect();
+    let steps: Vec<_> = docs.iter().map(snap).collect();
     // The turn began at depth 3 with docs[3]; the history then lost its oldest step.
-    let start = UndoMark { depth: 3, top: Some(Box::new(snap(&docs[2]))) };
-    let mut undo: Vec<_> = docs[1..6].iter().map(snap).collect();
+    let start = UndoMark { depth: 3, top: Some(steps[2].id) };
+    let mut undo = steps[1..6].to_vec();
     assert_eq!(merge_undo(&mut undo, &docs[3], &start, "Agent"), 3);
     assert_eq!(undo.len(), 3);
     assert!(Arc::ptr_eq(&undo[2].doc, &docs[3]) && undo[2].label == "Agent");
     // The step on top at the start is gone too: the first step is found by its design.
-    let mut undo: Vec<_> = docs[3..6].iter().map(snap).collect();
+    let mut undo = steps[3..6].to_vec();
     assert_eq!(merge_undo(&mut undo, &docs[3], &start, "Agent"), 3);
     // A section step in the turn: the merged step brings back the section before it.
-    let mut undo: Vec<_> = docs[1..6].iter().map(snap).collect();
+    let mut undo = steps[1..6].to_vec();
     let before = solidcraft_engine::SectionState { hatch: true, ..Default::default() };
     undo[3].section = Some(before.clone());
     merge_undo(&mut undo, &docs[3], &start, "Agent");
     assert_eq!(undo[2].section, Some(before.clone()));
     // A start that is no longer in the history: nothing is merged.
-    let mut undo: Vec<_> = docs[1..6].iter().map(snap).collect();
-    let gone = UndoMark { depth: 3, top: Some(Box::new(snap(&doc(8)))) };
+    let mut undo = steps[1..6].to_vec();
+    let gone = UndoMark { depth: 3, top: Some(snap(&doc(8)).id) };
     assert_eq!(merge_undo(&mut undo, &doc(9), &gone, "Agent"), 0);
     assert_eq!(undo.len(), 5);
     // A drawing's step among the model's: each part keeps its own steps.
-    let mut undo: Vec<_> = docs[1..6].iter().map(snap).collect();
+    let mut undo = steps[1..6].to_vec();
     undo[3].part = Some(7);
     assert_eq!(merge_undo(&mut undo, &docs[3], &start, "Agent"), 0);
     assert_eq!(undo.len(), 5);
     // A turn that made no step leaves the user's own last step alone, though a section step
     // keeps the design it began with.
-    let mut undo: Vec<_> = docs[1..4].iter().map(snap).collect();
+    let mut undo = steps[1..4].to_vec();
     undo[2].section = Some(before.clone());
     undo[2].doc = docs[3].clone();
     let start = UndoMark::of(&undo);
@@ -1124,8 +1125,9 @@ fn merging_finds_the_turns_start_when_the_history_was_trimmed() {
         s.label = i.to_string();
         s
     };
-    let start = UndoMark::of(&[step(1), step(2), step(3)]);
-    let mut undo = vec![step(3), step(4), step(5)];
+    let steps: Vec<_> = (1..6).map(step).collect();
+    let start = UndoMark::of(&steps[..3]);
+    let mut undo = steps[2..].to_vec();
     assert_eq!(merge_undo(&mut undo, &docs[3], &start, "Agent"), 2);
 }
 
@@ -1140,7 +1142,7 @@ fn a_mark_of_the_undo_history_keeps_no_model() {
     s.execute("body.rename", &json!({"body": "Box0", "name": "Renamed"})).unwrap();
     assert!(s.undo.last().is_some_and(|step| step.evaluated.is_some()), "the history keeps the model the step goes back to");
     let mark = UndoMark::of(&s.undo);
-    assert!(mark.top.as_ref().is_some_and(|top| top.evaluated.is_none()));
+    assert_eq!(mark.top, s.undo.last().map(|step| step.id), "it keeps which step was on top, not the step");
     assert!(mark.is_at(&s.undo), "and it still says where the history stood");
 }
 
@@ -1149,10 +1151,11 @@ fn merge_undo_counts_commands_across_a_second_merge() {
     let doc = |_: usize| Arc::new(solidcraft_engine::doc::Document::default());
     let snap = |d: &Arc<solidcraft_engine::doc::Document>| solidcraft_engine::Snapshot::with_doc(d.clone());
     let docs: Vec<_> = (0..7).map(doc).collect();
-    let start = UndoMark { depth: 1, top: Some(Box::new(snap(&docs[0]))) };
+    let steps: Vec<_> = docs.iter().map(snap).collect();
+    let start = UndoMark { depth: 1, top: Some(steps[0].id) };
 
     // First merge collapses 3 single-command steps into one step counting 3 commands.
-    let mut undo: Vec<_> = docs[0..4].iter().map(snap).collect();
+    let mut undo = steps[0..4].to_vec();
     assert_eq!(merge_undo(&mut undo, &docs[1], &start, "Agent"), 3);
     assert_eq!(undo.len(), 2);
     assert_eq!(undo[1].steps, 3);

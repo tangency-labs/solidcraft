@@ -1166,6 +1166,7 @@ crates/solidcore-kernel/src/sweep/topology_sweep/store.rs	body_pair_mut	split_at
 crates/solidcore-kernel/src/tab_slot.rs	vary	with_capacity	1	proven	Vec::with_capacity(starts.len())	starts.len() of a slice already in memory
 crates/solidcore-kernel/src/topology.rs	Brep::add_loop	with_capacity	1	open	Vec::with_capacity(edges.len())	
 crates/solidcore-kernel/src/topology.rs	Brep::end_surface_owner_cleared	Vec::remove	1	open	remove(i)	
+crates/solidcore-kernel/src/topology.rs	remove_listed	Vec::remove	1	proven	remove(at)	guarded by if at < list.len() just above
 crates/solidcore-offset/src/topology/brep/local_operation.rs	local_operation	with_capacity	1	open	Vec::with_capacity(all_faces.len())	
 crates/solidcore-kernel/src/topology/brep/p1.rs	Brep::fix_region_order	rotate	1	proven	rotate_left(pos)	pos is position() in the same region order Vec
 crates/solidcore-kernel/src/topology/brep/p1.rs	Brep::set_region_list_head	rotate	1	proven	rotate_left(pos)	pos is position() in the same region order Vec
