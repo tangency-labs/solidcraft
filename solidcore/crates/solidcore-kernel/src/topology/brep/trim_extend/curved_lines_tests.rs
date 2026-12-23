@@ -670,7 +670,7 @@ fn an_edge_off_the_surface_everywhere_asks_for_no_side() {
 ///   s = 10.00185, past it. The side is continued past then, where the rows are all mirrored
 ///   alike and nothing creases.
 /// - The cut to (9.99, 10), leaning out by 0.0333, comes back before the corner: that is inside, at
-///   s = 9.99816, but the edge to it runs out to s = 10.00888 at `h` = 11.11. The side is continued
+///   s = 9.99816, but the edge to it runs out to s = 10.00888 at `h` = 11.12. The side is continued
 ///   past.
 ///
 /// (All by quadrature of the profile's length.)
