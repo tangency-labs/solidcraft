@@ -1726,6 +1726,60 @@ fn screw_from(body: &Body, from: f64, to: f64, per_turn: f64) -> Motion {
     }
 }
 
+/// The area two circles of radius `a` have in common, their centres `l` apart.
+fn lens(a: f64, l: f64) -> f64 {
+    if l >= 2.0 * a {
+        return 0.0;
+    }
+    2.0 * a * a * det::acos(l / (2.0 * a)) - 0.5 * l * det::sqrt(4.0 * a * a - l * l)
+}
+
+/// A torus of radii 3 and 1 slid in its own plane, short of its hole's width, past the width of
+/// the hole at its waist, and clear of itself. Its outer and its hole's walls are each two or
+/// more faces side by side on the one torus, which sweep one prism.
+///
+/// At height z the torus is the ring between radii a = 3 − w and b = 3 + w, w = √(1 − z²).
+/// Slid by L, the disc of radius b sweeps πb² + 2bL, and what no copy of the ring covers is what
+/// every copy's hole has in common: the holes at the two ends' common part (the hole is convex,
+/// so a point in it at both ends is in it all the way), a lens of two circles of radius a, L
+/// apart. The volumes are ∫ (πb² + 2bL − lens(a, L)) dz over [−1, 1], by Simpson's rule in the
+/// tube's angle, split where the lens closes (2a = L), the same to 1e-12 at 2000 and 200 000
+/// steps.
+#[test]
+fn a_ring_slid_in_its_plane() {
+    for (l, volume) in [
+        (1.5, 94.956_456_745_44),
+        (5.0, 165.925_115_231_7),
+        (8.0, 211.479_012_401_4),
+    ] {
+        for by in [[l, 0.0, 0.0], [0.0, -l, 0.0], [0.6 * l, 0.8 * l, 0.0]] {
+            let v = slid(&make_torus([0.0; 3], 3.0, 1.0).unwrap(), by)
+                .volume(1e-10)
+                .unwrap();
+            assert!(
+                (v - volume).abs() <= 1e-7 * volume,
+                "slid by {by:?}: volume {v}, expected {volume}"
+            );
+        }
+    }
+}
+
+/// A tube of radii 3 and 1.5 and height 4 slid square to its axis by L: the disc sweeps
+/// π·9 + 6L, less the lens the two ends' bores have in common, times the height.
+#[test]
+fn a_tube_slid_across() {
+    for l in [0.4, 2.0, 3.5] {
+        let bore = make_cylinder([0.0, 0.0, -1.0], 1.5, 6.0).unwrap();
+        let tube = cut(make_cylinder([0.0; 3], 3.0, 4.0).unwrap(), bore);
+        let expected = 4.0 * (PI * 9.0 + 6.0 * l - lens(1.5, l));
+        let v = slid(&tube, [0.6 * l, 0.8 * l, 0.0]).volume(1e-10).unwrap();
+        assert!(
+            (v - expected).abs() <= 1e-7 * expected,
+            "slid by {l}: volume {v}, expected {expected}"
+        );
+    }
+}
+
 /// swept/torus-screwed-through-rod: a wheel (a torus of radii 6 and 2, centred at (11.5, 0, 0),
 /// its axis (0, cos h, −sin h), h the helix angle at radius 5.5) screwed through the rod at a
 /// lead of 30. A torus screwed about an axis other than its own has no closed-form
