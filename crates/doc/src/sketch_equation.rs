@@ -5,7 +5,8 @@
 //! between the points, up to the most a spline takes. When the parameters change, a plane
 //! curve's same number of points is placed again (`Document::apply_equation_values`), before
 //! every solve; so are a 3D curve's, unless they no longer keep it within its tolerance: then
-//! it is fitted again as a new curve is, unless a 3D constraint names it.
+//! it is fitted again as a new curve is, unless a 3D constraint, a feature or another sketch
+//! names one of its fit points.
 //!
 //! A `z` formula (#12662) gives a 3D curve: the sketch keeps it as a drawn 3D curve (a wire),
 //! whose smooth spline is the centripetal Catmull–Rom curve through the points, so the same

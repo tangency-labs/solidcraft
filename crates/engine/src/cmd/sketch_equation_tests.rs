@@ -634,6 +634,36 @@ fn a_design_saved_with_a_3d_curve_kept_out_of_tolerance_is_fitted_again_on_open(
     assert_eq!(wire_points(&kept, &id).len(), small.len());
 }
 
+/// `equation-curve-sweep-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: a circle of
+/// radius 1 mm swept along [`helix`] made at 10 mm, then `r` changed to 200 mm, so the coil
+/// follows the 10 mm curve's 123 points (#29376). Opened now, the rebuild says the coil came out
+/// differently and keeps it as saved; Undo shows it rebuilt, the coil a new design at 200 mm has.
+#[test]
+fn a_sweep_along_a_3d_curve_saved_by_0_69_0_out_of_tolerance_says_it_came_out_differently() {
+    let mut new = Session::default();
+    let id = helix(&mut new, "200 mm");
+    run(&mut new, "sketch.create", json!({"plane": "XZ", "name": "Prof"}));
+    run(&mut new, "sketch.circle.center", json!({"center": ["r", "0"], "radius": 1}));
+    run(&mut new, "sketch.finish", json!({}));
+    run(&mut new, "solid.sweep", json!({"sketch": "Prof", "path_sketch": "S", "path": [id], "operation": "new", "body_name": "Coil"}));
+    no_trouble(&new);
+    let want = volume(&mut new);
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/equation-curve-sweep-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = volume(&mut opened);
+    near(saved, 7_885.167_336, 1e-6);
+    assert!(want - saved > 5.0, "the saved coil is not the new one: {saved}, new {want}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Coil came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    near(volume(&mut opened), saved, 1e-9);
+    run(&mut opened, "edit.undo", json!({}));
+    no_trouble(&opened);
+    assert_eq!(wire_points(&opened, &id).len(), wire_points(&new, &id).len());
+    near(volume(&mut opened), want, 1e-9);
+}
+
 /// A circle swept up a 3D curve from a formula: the path is a line straight up, so the sweep is a
 /// tube 30 long.
 #[test]
