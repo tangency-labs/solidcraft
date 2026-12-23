@@ -7439,9 +7439,10 @@ fn surface_under_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, options: &Pick
         None => BodyIndices::All(0..st.bodies.len()),
     };
     let (mut enabled, mut disabled): (Option<(f64, Vec3)>, Option<(f64, Vec3)>) = (None, None);
+    let wireframe = uniform_wireframe(app);
     for i in candidates {
         let Some(b) = st.bodies.get(i) else { continue };
-        if !crate::viewport::body_shown(app, &b.name) || frame_ghosted(app, b) || wire_ghost(app, b) {
+        if !crate::viewport::body_shown(app, &b.name) || frame_ghosted(app, b) || wire_faces_absent(app, b, wireframe) {
             continue;
         }
         let end_faces = match &ends {

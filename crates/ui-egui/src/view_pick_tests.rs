@@ -57,13 +57,21 @@ fn the_centre_pixel_of_a_box_hits_its_facing_face() {
 fn body_visual_style_lets_a_pick_through_a_wireframe_cover() {
     let mut h = top_view();
     h.app.run("solid.box", json!({"length":10,"width":10,"height":1,"corner":[0,0,15],"operation":"new","body_name":"Cover"})).unwrap();
+    let zoom_height = |h: &mut Harness| {
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960., 600.));
+        let proj = crate::viewport::projection(&h.app, rect);
+        crate::viewport::surface_under(&mut h.app, &proj, rect.center()).unwrap().z
+    };
     let ray = json!({"rays":[{"origin":[5,5,50],"dir":[0,0,-1]}]});
     let front = |h: &mut Harness| pick(h, ray.clone())["hits"][0]["point"][2].as_f64().unwrap();
     assert!((front(&mut h) - 16.).abs() < 1e-8);
+    assert!((zoom_height(&mut h) - 16.).abs() < 1e-6);
     h.app.run("body.visual_style", json!({"body":"Cover","style":"wireframe"})).unwrap();
     assert!((front(&mut h) - 10.).abs() < 1e-8);
+    assert!((zoom_height(&mut h) - 10.).abs() < 1e-6);
     h.app.run("view.body_styles", json!({"enabled":false})).unwrap();
     assert!((front(&mut h) - 16.).abs() < 1e-8);
+    assert!((zoom_height(&mut h) - 16.).abs() < 1e-6);
 }
 
 #[test]
