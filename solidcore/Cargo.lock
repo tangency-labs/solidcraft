@@ -72,9 +72,9 @@ dependencies = [
 
 [[package]]
 name = "cadmpeg-core"
-version = "0.7.12"
+version = "0.7.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dfb9584d19c2b9adfff7f6da74a155f36902abbcaa4b9aa2fdd1afb62d8d4dd9"
+checksum = "7e1abd219da2234fe318ac64a6f6e54630c9eba4f45f08df4b3f5f7c53e69cf4"
 dependencies = [
  "cadmpeg-derive",
  "flate2",
@@ -92,15 +92,15 @@ dependencies = [
 
 [[package]]
 name = "cadmpeg-derive"
-version = "0.7.12"
+version = "0.7.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "de590b558dbaac4ff76ac3c45834e41a19bb1dbca7e48c516eca07bed851ba10"
+checksum = "95cef9094270b6306204699d7429d724c796ffbd57c62dafb881bacd5baa4ccb"
 
 [[package]]
 name = "cadmpeg-ir"
-version = "0.7.12"
+version = "0.7.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "45f920bb1f7e725bfb69bae1b25b3ee4a333267c7bacf3b81f3fdd8491ca4c87"
+checksum = "89b0ba66d295a4f4bf61adb700480a554a9399f31790672b323dc69d35d42b93"
 dependencies = [
  "base64",
  "cadmpeg-core",
