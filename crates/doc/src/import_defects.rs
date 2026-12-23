@@ -254,11 +254,6 @@ mod tests {
         assert_eq!(per_lump[1].len(), 1);
         assert_eq!(per_lump[1][0].item, Some(2));
     }
-}
-
-#[cfg(test)]
-mod attention_tests {
-    use super::*;
 
     /// A note filed as a repair still asks for attention where it says something is left to do.
     #[test]
