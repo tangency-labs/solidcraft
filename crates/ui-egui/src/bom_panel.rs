@@ -64,7 +64,10 @@ impl BomPanel {
     }
 
     fn reconcile_pick(&mut self, rows: &[Value]) {
-        let matches_target = |row: &Value| self.target.as_ref().is_some_and(|(ids, names)| &row["components"] == ids && &row["definition"] == names);
+        let matches_target = |row: &Value| {
+            row["components"].as_array().is_some_and(|c| !c.is_empty())
+                && self.target.as_ref().is_some_and(|(ids, names)| &row["components"] == ids && &row["definition"] == names)
+        };
         if let Some(index) = self.picked
             && !rows.get(index).is_some_and(matches_target)
         {
@@ -418,10 +421,15 @@ fn table(ui: &mut egui::Ui, d: &mut BomPanel, rows: &[Value]) {
         ui_kit::table_custom(ui, "bom", &columns, tr!("manage.empty"), |ui, table| {
             table.headers(ui, |_, _| false);
             for (i, row) in rows.iter().enumerate() {
-                let picked = d.picked == Some(i);
+                let editable = row["components"].as_array().is_some_and(|c| !c.is_empty());
+                let picked = editable && d.picked == Some(i);
                 table.row(ui, &i.to_string(), picked, |cells| {
                     cells.cell(|ui| {
                         let item = text(row, "item");
+                        if !editable {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui_kit::text(ui, &item, ui_kit::Text::MonoInline));
+                            return;
+                        }
                         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                         let response = ui
                             .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -739,8 +747,8 @@ mod tests {
         let h = Harness::new();
         let ctx = h.ctx.clone();
         let rows = [
-            json!({"item": 1234, "part_number": "PL-100", "description": "Socket head cap screw ".repeat(20), "count": 12}),
-            json!({"item": 4321, "part_number": "HG-200", "description": "Bolt", "count": 34}),
+            json!({"item": 1234, "components": [1], "part_number": "PL-100", "description": "Socket head cap screw ".repeat(20), "count": 12}),
+            json!({"item": 4321, "components": [2], "part_number": "HG-200", "description": "Bolt", "count": 34}),
         ];
         for width in [720.0, 420.0, 280.0, 250.0, 240.0] {
             let mut painted = Vec::new();
