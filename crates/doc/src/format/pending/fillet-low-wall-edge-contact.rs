@@ -16,6 +16,8 @@
 //! builds the part without it, and saving keeps it.
 use serde_json::Value;
 
+pub const EACH_FEATURE: &[&str] = &["fillet"];
+
 pub fn step(v: &mut Value) -> crate::Result<()> {
     for feature in v.get_mut("features").and_then(Value::as_array_mut).into_iter().flatten() {
         if feature.get("type").and_then(Value::as_str) != Some("fillet") {
