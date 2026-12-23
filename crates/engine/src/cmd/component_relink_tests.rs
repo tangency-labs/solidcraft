@@ -207,7 +207,7 @@ fn linked_cosmetic_threads_keep_their_bodies_placements_and_saved_records() {
     let f = renumbered.feature_mut(feature).unwrap();
     assert_eq!(f.body_names.len(), 2);
     f.body_names.reverse();
-    f.link_faces.reverse();
+    std::sync::Arc::make_mut(&mut f.link_faces).reverse();
     f.link_threads.reverse();
     fn reverse_indices(nodes: &mut [solidcraft_doc::kernel::StepNode]) {
         for node in nodes {

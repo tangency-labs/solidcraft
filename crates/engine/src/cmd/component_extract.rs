@@ -1557,7 +1557,7 @@ fn extract_finding_copies(s: &mut Session, p: &Value, find_copies: bool) -> Resu
     let source_names = sf.body_names.clone();
     if let Some(f) = d.feature_mut(id) {
         f.body_names = if solids.len() == sf.body_names.len() { solids } else { sf.body_names };
-        f.link_faces = faces;
+        f.link_faces = faces.into();
     }
     let path = stored(s.path.as_deref(), &file);
     s.doc_mut().links.insert(comp, DesignLink { path: file.to_string_lossy().into_owned(), feature: id, source_names, ..Default::default() });
