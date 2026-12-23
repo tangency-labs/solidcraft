@@ -4123,6 +4123,8 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
                 Some("start") => false,
                 _ => far_end,
             };
+            // What this corner uses up, apart from what the other corners do.
+            let drawn = drawn_ids(sk);
             let (arc, mut c, k) = fillet_corner(doc, sk, q, r, entry_far_end, cmd)?;
             kept.push(k);
             // One radius for them all: the first carries the dimension, the rest are equal to it.
@@ -4131,12 +4133,13 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
                 Some(first) => c.push(add_c(sk, ConstraintKind::Equal { a: first, b: arc })?),
             }
             cons.extend(c);
-            arcs.push(sk.curves.get(arc).map(|c| c.id.clone()).unwrap_or_default());
+            let arc_id = sk.curves.get(arc).map(|c| c.id.clone()).unwrap_or_default();
+            follow_corners(doc, design_sketch, &drawn, sk, std::slice::from_ref(&arc_id));
+            arcs.push(arc_id);
         }
         // A later corner that uses up a line takes the tangency an earlier one put on it.
         cons.retain(|id| sk.constraints.iter().any(|c| c.id == *id));
         let used_up = UsedUp::of(&mut kept, &held);
-        follow_corners(doc, design_sketch, &drawn, sk, &arcs);
         Ok((arcs, cons, pname, kept_json(kept), released, used_up))
     })?;
     let (curves, constraints, param, (virtual_corners, moved_to_virtual_corner), offset_released, used_up) = out;
@@ -4765,7 +4768,6 @@ fn chamfer(s: &mut Session, p: &Value, cmd: &str, distance: f64, second: Chamfer
             refuse_group_corner(sk, q, cmd)?;
         }
         let released = release_corner_offsets(sk, doc, design_sketch, &corners, cmd)?;
-        let drawn = drawn_ids(sk);
         // Every corner is cut alike, in one edit: a corner that can't be cut refuses them all.
         // A corner named twice (its point, then its two lines, say) would be cut again where
         // the first cut left a new corner, so it is refused. Two lines that share no end are
@@ -4785,6 +4787,8 @@ fn chamfer(s: &mut Session, p: &Value, cmd: &str, distance: f64, second: Chamfer
         let mut params: Option<[String; 2]> = None;
         let (mut lines, mut kept) = (Vec::new(), Vec::new());
         for q in &corners {
+            // What this corner uses up, apart from what the other corners do.
+            let drawn = drawn_ids(sk);
             // A corner with an arc, a conic or a spline as a side: both sides cut back exactly
             // and joined by a line. The corner goes, so no dimension measures from it.
             if corner(sk, q, cmd).is_err() && super::sketch_corner_freeform::curved_corner(sk, q) {
@@ -4796,6 +4800,7 @@ fn chamfer(s: &mut Session, p: &Value, cmd: &str, distance: f64, second: Chamfer
                     }
                 };
                 if let Some(line) = super::sketch_corner_freeform::chamfer_freeform_corner(sk, q, distance, db, cmd)? {
+                    follow_corners(doc, design_sketch, &drawn, sk, &ids_of(sk, &[line]));
                     lines.push(line);
                     kept.push(CornerKept::default());
                     continue;
@@ -4814,12 +4819,11 @@ fn chamfer(s: &mut Session, p: &Value, cmd: &str, distance: f64, second: Chamfer
                 }
             };
             let (l, k) = chamfer_corner(sk, q, cmd, distance, second, &params)?;
+            follow_corners(doc, design_sketch, &drawn, sk, &ids_of(sk, &[l]));
             lines.push(l);
             kept.push(k);
         }
-        let lines = ids_of(sk, &lines);
-        follow_corners(doc, design_sketch, &drawn, sk, &lines);
-        Ok((lines, kept_json(kept), released))
+        Ok((ids_of(sk, &lines), kept_json(kept), released))
     })?;
     let (curves, (virtual_corners, moved_to_virtual_corner), offset_released) = out;
     reply(

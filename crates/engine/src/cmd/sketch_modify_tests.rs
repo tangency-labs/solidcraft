@@ -12087,6 +12087,34 @@ fn features_follow_the_curve_a_fillet_or_chamfer_draws_across_a_corner() {
     assert!(report["timeline"].as_array().unwrap().iter().all(|f| f["error"].is_null()), "{report}");
     let area = solidcraft_kernel::measure(&s.model.state().bodies[0].body).unwrap().area;
     assert!((area - 10.0 * (55.0 + 2.5 * std::f64::consts::PI)).abs() < 0.5, "{area}");
+    // Two corners in one command, each using up its own 5 mm leg, and a corner using up both of
+    // its legs: each list trades its own used-up lines for its own round.
+    let quarter = 2.5 * std::f64::consts::PI;
+    let runs: [(&[[[i32; 2]; 2]], Value, f64); 2] = [
+        (
+            &[[[0, 0], [30, 0]], [[30, 0], [30, 5]], [[0, 50], [30, 50]], [[30, 50], [30, 55]]],
+            json!({"points": [{"a": "c0", "b": "c1"}, {"a": "c2", "b": "c3"}], "radius": 5}),
+            20.0 * (25.0 + quarter),
+        ),
+        (&[[[0, 0], [5, 0]], [[5, 0], [5, 5]]], json!({"a": "c0", "b": "c1", "radius": 5}), 10.0 * quarter),
+    ];
+    for (lines, args, expected) in runs {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+        let ids: Vec<String> = (0..lines.len()).map(|i| format!("c{i}")).collect();
+        for (points, id) in lines.iter().zip(&ids) {
+            run(&mut s, "sketch.line", json!({"points": points, "ids": [id]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "Path", "curves": ids, "distance": 10, "body_name": "B"}));
+        run(&mut s, "sketch.edit", json!({"sketch": "Path"}));
+        run(&mut s, "sketch.fillet", args);
+        run(&mut s, "sketch.finish", json!({}));
+        let report = run(&mut s, "document.inspect", json!({"measure": false}));
+        assert!(report["timeline"].as_array().unwrap().iter().all(|f| f["error"].is_null()), "{report}");
+        let area: f64 = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().area).sum();
+        assert!((area - expected).abs() < 0.5, "{area} of {expected}");
+    }
     // A pipe along two drawn 3D lines follows the bend's arc.
     let mut s = Session::default();
     run(&mut s, "sketch.create3d", json!({"name": "Route"}));

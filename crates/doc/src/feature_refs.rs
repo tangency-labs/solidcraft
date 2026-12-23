@@ -58,8 +58,10 @@ impl Joined<'_> {
         let drop: Vec<usize> = mine.iter().enumerate().filter(|(_, c)| c.is_some_and(|c| self.gone.iter().any(|g| g == c))).map(|(i, _)| i).collect();
         let [a, b] = self.sides.map(side);
         let at = match (a, b) {
-            (Some(a), Some(b)) if a != b => a + 1,
+            (Some(a), Some(b)) if a != b => a.min(b) + 1,
             (Some(_), _) | (_, Some(_)) => *drop.first()?,
+            // Both sides used up whole, so no curve meets the new one: the list named them both.
+            _ if drop.len() > 1 => *drop.first()?,
             _ => return None,
         };
         Some((drop, at))
