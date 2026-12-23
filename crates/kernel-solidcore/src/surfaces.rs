@@ -1720,11 +1720,7 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
     if body.is_surface() {
         let meetings = meetings(body)?;
         if let Some(first) = meetings.first() {
-            return if symmetric {
-                thicken_sheet_by_sheet(body, &meetings, first.at, thickness)
-            } else {
-                thicken_one_side(body, first.at, thickness)
-            };
+            return thicken_sheet_by_sheet(body, &meetings, first.at, thickness, symmetric);
         }
     }
     imp::thicken(body, thickness, symmetric)
@@ -1830,90 +1826,11 @@ fn refused_where_sheets_meet(at: Vec3, why: &str) -> KernelError {
     ))
 }
 
-/// [`thicken`] to one side of a body with [`meetings`]: SMLib's thicken of the whole body where
-/// every face has its wall in it ([`missing_wall`]), else refused, naming the edge at `at` and what
-/// is wrong with the thickened whole: there it can leave a wall out, or turn one inside out, and
-/// say nothing (#37023).
-fn thicken_one_side(body: &Body, at: Vec3, thickness: f64) -> Result<Body> {
-    let why = match imp::thicken(body, thickness, false) {
-        Ok(made) if made.is_surface() => "the thickened whole does not close".to_owned(),
-        Ok(made) => match missing_wall(body, &made, thickness)? {
-            Some(why) => why,
-            None => return Ok(made),
-        },
-        Err(e @ KernelError::Stopped(_)) => return Err(e),
-        Err(e) => format!("the whole does not thicken: {e}"),
-    };
-    let refused = refused_where_sheets_meet(at, "to one side (Symmetric thickens them)");
-    Err(match refused {
-        KernelError::Invalid(said) => invalid(format!("{said} ({why})")),
-        other => other,
-    })
-}
-
-/// `None` where `made` holds the wall of every face of the sheet `body` thickened to one side by
-/// `thickness`, else which face's wall it lacks, and where. A face's wall runs `thickness` from the
-/// face, so the face's offset by half of that lies in the material: in its own wall, or past a
-/// mitre in its neighbour's. A wall left out or inside out leaves those points outside.
-/// The thicken can grow one of several sheets against the side its record gives it, so a wall on
-/// the other side is there too, as long as `made` is not short of a whole wall by volume: less
-/// than the smallest face's wall under the walls' sum (a mitre shares a little of it). A wall
-/// inside out, found from the other side, fails that.
-fn missing_wall(body: &Body, made: &Body, thickness: f64) -> Result<Option<String>> {
-    // (the record the thicken itself works on: one made from another kernel's form of the body can
-    // have a sheet turned over, and its wall would be looked for on the other side)
-    let r = body.kernel_record();
-    let mut walls: Vec<f64> = Vec::new();
-    let mut turned: Option<String> = None;
-    for f in 0..r.faces.len() {
-        let area = match wall_at(r, f, made, thickness / 2.0, thickness)? {
-            Ok(area) => area,
-            Err(why) => match wall_at(r, f, made, -thickness / 2.0, thickness)? {
-                Ok(area) => {
-                    turned.get_or_insert(why);
-                    area
-                }
-                Err(_) => return Ok(Some(why)),
-            },
-        };
-        walls.push(area * thickness.abs());
-    }
-    let Some(why) = turned else { return Ok(None) };
-    let smallest = walls.iter().copied().fold(f64::INFINITY, f64::min);
-    let short = walls.iter().sum::<f64>() - crate::measure(made)?.volume;
-    Ok((short >= smallest).then_some(why))
-}
-
-/// The area of face `f` of `r` offset by `half` where that offset lies in the material of `made`,
-/// else what is missing there. Asked at a point inside the offset and at one by each of its edges,
-/// keeping `thickness` clear of it (less on a narrower face).
-fn wall_at(r: &Brep, f: usize, made: &Body, half: f64, thickness: f64) -> Result<std::result::Result<f64, String>> {
-    let offset = match imp::offset_face(r, f, half) {
-        Ok(offset) => offset,
-        Err(e @ KernelError::Stopped(_)) => return Err(e),
-        Err(e) => return Ok(Err(format!("face {f} does not offset: {e}"))),
-    };
-    let (sheet, _) = record_body(&offset)?;
-    let mut points = vec![sheet.point_inside_face(0)?];
-    for edge in &offset.edges {
-        if let Some(&near) = crate::heal::curve_points(edge.parameters(), edge.interval).get(2)
-            && let Some(p) = sheet.face_point_clear_of_edges(0, near, thickness.abs())?
-        {
-            points.push(p);
-        }
-    }
-    let classes = made.classify_points(&points)?;
-    if let Some((p, _)) = points.iter().zip(&classes).find(|(_, class)| **class == crate::PointClass::Outside) {
-        let mm = crate::blend::trimmed_mm;
-        return Ok(Err(format!("the wall of face {f} is missing at ({}, {}, {}) mm", mm(p.x), mm(p.y), mm(p.z))));
-    }
-    Ok(Ok(crate::measure(&sheet)?.area))
-}
-
-/// Symmetric [`thicken`] of a body with [`meetings`]: SMLib's thicken leaves a wall out there, so
-/// each sheet (the faces joined across edges two faces share) is thickened on its own and the
-/// walls are united. Refused, naming the edge, where a sheet itself comes back to meet it.
-fn thicken_sheet_by_sheet(body: &Body, meetings: &[Meeting], at: Vec3, thickness: f64) -> Result<Body> {
+/// [`thicken`] of a body with [`meetings`]: SMLib's thicken of the whole body can leave a wall out
+/// there, or turn one inside out, and say nothing (#37023), so each sheet (the faces joined across
+/// edges two faces share) is thickened on its own and the walls are united. Refused, naming the
+/// edge, where a sheet itself comes back to meet it.
+fn thicken_sheet_by_sheet(body: &Body, meetings: &[Meeting], at: Vec3, thickness: f64, symmetric: bool) -> Result<Body> {
     let r = body.record();
     let mut parent: Vec<usize> = (0..r.faces.len()).collect();
     for edge in &r.edges {
@@ -1934,7 +1851,7 @@ fn thicken_sheet_by_sheet(body: &Body, meetings: &[Meeting], at: Vec3, thickness
     let mut made: Option<Body> = None;
     for picked in sheets.values() {
         let part = taken(body, r, picked)?;
-        let wall = thicken(&part, thickness, true)?;
+        let wall = thicken(&part, thickness, symmetric)?;
         // The wall's history over `body`, through the sheet taken from it.
         let history = wall.history().cloned().zip(part.history()).and_then(|(mut h, inner)| h.substitute(0, inner).ok().map(|()| h));
         let wall = wall.with_checked_history(history, &record::counts(&[body]));
@@ -6324,8 +6241,14 @@ mod tests {
     /// (#37023): three 40 × 1 walls 20 tall. Two of them overlap, with h = 1/2, where y runs from
     /// 0 to h between x = 0 and x = min(√3·y, (2h − y)/√3) of one wall's frame, an area of
     /// h²/√3; the three meet in no area. So the section is 3·40 − 3·h²/√3 = 120 − √3/4 and the
-    /// volume 2400 − 5√3. To one side only it is refused: the thicken of the whole body refuses
-    /// one side and leaves a wall out of the other.
+    /// volume 2400 − 5√3.
+    ///
+    /// To one side, two of the sheets are sewn and their walls mitred: on the side of the 120°
+    /// between them each loses a triangle of legs 1 and cot 60° = 1/√3, on the other side each
+    /// gains one, a section of 80 ∓ 1/√3. On the inner side the third wall is clear of them:
+    /// 20·(120 − 1/√3) = 2400 − 20/√3. On the outer side it lies across one of them in a section
+    /// of √3/2 (between x = 0 and x = (1 − u/2)·2/√3 for u from 0 to 1):
+    /// 20·(120 + 1/√3 − √3/2) = 2400 − 10/√3. Which side is which follows the pair sewn.
     #[test]
     fn thicken_three_sheets_on_one_edge_keeps_every_wall() {
         let h = 3f64.sqrt() / 2.0;
@@ -6342,14 +6265,18 @@ mod tests {
         let v = measure(&t).unwrap().volume;
         let want = 2400.0 - 5.0 * 3f64.sqrt();
         assert!(!t.is_surface() && rel(v, want) < 1e-9 && t.validity().is_empty(), "{v} vs {want}");
-        for one_side in [1.0, -1.0] {
-            let why = thicken(&s, one_side, false).unwrap_err().to_string();
-            assert!(why.contains("more than two sheets meet"), "{why}");
-        }
+        let mut sides = [1.0, -1.0].map(|one_side| {
+            let t = thicken(&s, one_side, false).unwrap();
+            assert!(!t.is_surface());
+            measure(&t).unwrap().volume
+        });
+        sides.sort_by(f64::total_cmp);
+        let want = [2400.0 - 20.0 / 3f64.sqrt(), 2400.0 - 10.0 / 3f64.sqrt()];
+        assert!(sides.iter().zip(want).all(|(&v, w)| rel(v, w) < 1e-9), "{sides:?} vs {want:?}");
     }
 
     /// Sheets 38.11, 19.97 and 37.81 long and 50 tall on the Z axis at 0°, 240° and 120°,
-    /// thickened by 1 to one side (#37023). Stitch sews the first two, whose walls turn into the
+    /// thickened by 1 to one side (#37023). Stitch sews two of them, whose walls turn into the
     /// 120° between them and are mitred; the third's wall is in another third of the turn. Each
     /// of the two sewn walls has a triangle of legs 1 and cot 60° = 1/√3 beyond the mitre, so
     /// they share 2 · 1/(2√3) = 1/√3 of section: (38.11 + 19.97 + 37.81)·50 − 50/√3 =
@@ -6374,10 +6301,10 @@ mod tests {
 
     /// A 50 × 40 floor and a web 50 wide and 10 along its slope, leaning 30° from the floor's
     /// middle, thickened by 1 to one side (#37023). With the web above and the floor's wall
-    /// below, the two share nothing: 50·40 + 50·10 = 2500. With the web below, the thicken of the
-    /// whole body turns the web's wall inside out (2000 − 500), which is refused.
+    /// below, the two share nothing: 50·40 + 50·10 = 2500. With the web below and the floor's
+    /// wall above, the same.
     #[test]
-    fn thicken_a_leaning_web_to_one_side_is_whole_or_refused() {
+    fn thicken_a_leaning_web_to_one_side_keeps_both_walls() {
         let h = 3f64.sqrt() / 2.0;
         let sheet = |plane: Plane, height: f64| {
             let r = Region2 {
@@ -6391,11 +6318,11 @@ mod tests {
             let web = sheet(Plane { origin: Vec3::new(50.0, 20.0, 0.0), x: -Vec3::X, y: Vec3::new(0.0, 0.5, up * h) }, 10.0);
             stitch(&[&floor, &web], 1e-3).unwrap()
         };
-        let t = thicken(&webbed(1.0), -1.0, false).unwrap();
-        let v = measure(&t).unwrap().volume;
-        assert!(!t.is_surface() && rel(v, 2500.0) < 1e-9, "{v}");
-        let why = thicken(&webbed(-1.0), 1.0, false).unwrap_err().to_string();
-        assert!(why.contains("more than two sheets meet"), "{why}");
+        for up in [1.0, -1.0] {
+            let t = thicken(&webbed(up), -up, false).unwrap();
+            let v = measure(&t).unwrap().volume;
+            assert!(!t.is_surface() && rel(v, 2500.0) < 1e-9, "{up}: {v}");
+        }
     }
 
     /// A 100 × 80 floor and a 100 × 50 web standing on its middle, thickened by 3 half each way

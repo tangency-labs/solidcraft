@@ -1,1 +1,1 @@
-offset: a thicken where more than two sheets meet keeps every wall (symmetric), and to one side is refused where one would be lost (#37023)
+offset: a thicken where more than two sheets meet keeps every wall, symmetric or to one side (#37023)
