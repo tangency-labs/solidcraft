@@ -1,5 +1,4 @@
-//! Offset Face on the top of a plate with a flange: the bend's inside round follows the top down
-//! and its outside round stays.
+//! Offset Face on the top of a bent sheet: the round of each bend that rolls on the top follows it.
 
 use super::*;
 
@@ -11,34 +10,39 @@ fn sheet(s: &mut Session) -> (f64, u64) {
     (b["volume_mm3"].as_f64().unwrap(), b["faces"].as_u64().unwrap())
 }
 
-/// `offset-flanged-plate-0.69.0.sc`, saved by SolidCraft 0.69.0: an 80 x 50 plate of 2.5 mm sheet
-/// with a 15 mm flange on its long edge, bent with 2.5 mm inside, its top moved in by 1 mm. It
-/// opens as it was. The top and the inside round go down together, over the 47.5 mm from the
-/// plate's far edge to the flange's inside, so a move by `d` takes off `80 * 47.5 * d`. By 2 mm
-/// it was refused ("its offset's loops cross"); it leaves 12178.0972 - 7600 = 4578.0972 mm³, and
-/// the bend's two rounds, whose names later features keep.
+/// A sheet `t` thick and 50 wide, flat for 30, bent up at one end and down at the other with `r`
+/// inside, each leg 18 long; the flat's top is moved in by `d`. The up bend's inside round and the
+/// down bend's outside round go with the top, so the section loses `d` over the 30, over `r` at the
+/// up bend and over `r + t` at the down bend. From some depth on it was refused ("its offset's
+/// loops cross"): each bend's inside corner, sharp until its round is back, reaches past the round
+/// outside it, and the two bends have that round on opposite sides of the sheet.
 #[test]
-fn the_top_of_a_flanged_plate_from_0_69_0_moves_in_by_most_of_its_thickness() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-flanged-plate-0.69.0.sc");
-    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-    run(&mut s, "doc.open", json!({"path": path}));
-    let said = s.settle_recheck(true).join(" ");
-    assert!(!said.contains("differently"), "{said}");
-    let round = |r: f64, turn: f64| turn * std::f64::consts::PI / 4.0 * r * r;
-    let whole = 80.0 * (2.5 * 45.0 + round(5.0, 1.0) - round(2.5, 1.0) + 2.5 * 10.0);
-    let at = |s: &mut Session, d: f64| {
-        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
-        assert!(errors.is_empty(), "{d}: {errors:?}");
-        let (volume, faces) = sheet(s);
-        let want = whole - 80.0 * 47.5 * d;
-        assert!(rel(volume, want) < 1e-6 && faces == 10, "{d}: {volume} with {faces} faces, against {want}");
-    };
-    at(&mut s, 1.0);
-    for d in [2.0, 2.25, 0.5, 1.0] {
-        run(&mut s, "timeline.edit", json!({"feature": "OffsetFace1", "set": {"distance": -d}}));
-        at(&mut s, d);
+fn the_top_of_a_sheet_bent_up_and_down_moves_in_by_most_of_its_thickness() {
+    let half = 0.5_f64.sqrt();
+    for (t, r) in [(2.5, 2.5), (3.0, 3.0), (1.0, 1.0), (2.0, 3.0)] {
+        for share in [0.3, 0.6, 0.8, 0.9] {
+            let (d, big) = (share * t, r + t);
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+            let mut line = |points: Value| run(&mut s, "sketch.line", json!({"points": points}));
+            line(json!([[0, 0], [30, 0]]));
+            line(json!([[30.0 + big, big], [30.0 + big, big + 18.0], [30.0 + r, big + 18.0], [30.0 + r, big]]));
+            line(json!([[30, t], [0, t]]));
+            line(json!([[-big, -r], [-big, -r - 18.0], [-r, -r - 18.0], [-r, -r]]));
+            let mut arc = |start: [f64; 2], end: [f64; 2], through: [f64; 2]| {
+                run(&mut s, "sketch.arc.three_point", json!({"start": start, "end": end, "through": through}));
+            };
+            arc([30.0, 0.0], [30.0 + big, big], [30.0 + big * half, big - big * half]);
+            arc([30.0 + r, big], [30.0, t], [30.0 + r * half, big - r * half]);
+            arc([0.0, t], [-big, -r], [-big * half, big * half - r]);
+            arc([-r, -r], [0.0, 0.0], [-r * half, r * half - r]);
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 50, "body_name": "B"}));
+            let (whole, faces) = sheet(&mut s);
+            run(&mut s, "solid.offset_face", json!({"faces": [[15, 25, -t]], "distance": -d}));
+            let (volume, now) = sheet(&mut s);
+            let want = whole - 50.0 * (30.0 + r + big) * d;
+            assert!(rel(volume, want) < 1e-6 && now == faces, "{t} {r} {d}: {volume} with {now} faces, against {want} with {faces}");
+        }
     }
-    run(&mut s, "timeline.edit", json!({"feature": "OffsetFace1", "set": {"distance": -2}}));
-    let (volume, _) = sheet(&mut s);
-    assert!((volume - 4578.097).abs() < 1e-3, "{volume}");
 }
