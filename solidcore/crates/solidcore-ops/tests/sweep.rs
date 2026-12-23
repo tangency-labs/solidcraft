@@ -2454,6 +2454,7 @@ fn a_ruled_loft_between_circles_a_quarter_turn_apart_keeps_its_twist_when_asked(
     };
     let as_drawn = LoftOptions {
         align_circle_seams: false,
+        ..LoftOptions::default()
     };
     let hyperboloid = 500.0 * PI / 3.0;
     let b = loft_with(&[lower(), upper()], 1, true, as_drawn).unwrap();
@@ -2633,7 +2634,7 @@ fn square_end(weight: f64) -> LoftEnd {
 /// The valid solid `loft_with_ends` makes of `sections`.
 fn lofted(sections: &[Vec<Curve>], ends: [LoftEnd; 2]) -> Body {
     rig_fixes();
-    let b = loft_with_ends(sections, true, ends).unwrap();
+    let b = loft_with_ends(sections, true, ends, false).unwrap();
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
     b
 }
@@ -3032,7 +3033,7 @@ fn a_loft_sheet_with_square_ends_is_the_loft_s_skin() {
         [order(1.0, 2), order(1.0, 2)],
         [LoftEnd::Free, order(0.5, 3)],
     ] {
-        let (b, sources) = loft_sheet_with_ends(&stacked, ends).unwrap();
+        let (b, sources) = loft_sheet_with_ends(&stacked, ends, false).unwrap();
         assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{ends:?}");
         assert!(rel(b.area(1e-8).unwrap(), 280.0) < 1e-9, "{ends:?}");
         let mut sides: Vec<Vec<usize>> = sources.expect("traced");
@@ -3047,7 +3048,7 @@ fn a_loft_sheet_with_square_ends_is_the_loft_s_skin() {
     let flare = [centred(5.0, 0.0), centred(10.0, 12.0)];
     let mut areas = Vec::new();
     for o in 1..=3 {
-        let (sheet, _) = loft_sheet_with_ends(&flare, [order(1.0, o); 2]).unwrap();
+        let (sheet, _) = loft_sheet_with_ends(&flare, [order(1.0, o); 2], false).unwrap();
         let solid = lofted(&flare, [order(1.0, o); 2]);
         let caps = 10.0 * 10.0 + 20.0 * 20.0;
         let area = sheet.area(1e-9).unwrap();
@@ -3062,7 +3063,7 @@ fn a_loft_sheet_with_square_ends_is_the_loft_s_skin() {
         "{areas:?}"
     );
     assert!(matches!(
-        loft_sheet_with_ends(&stacked, [LoftEnd::Free; 2]),
+        loft_sheet_with_ends(&stacked, [LoftEnd::Free; 2], false),
         Err(Error::Argument)
     ));
     for bad in [
@@ -3072,7 +3073,7 @@ fn a_loft_sheet_with_square_ends_is_the_loft_s_skin() {
         order(1.0, 4),
     ] {
         assert!(matches!(
-            loft_sheet_with_ends(&stacked, [bad, LoftEnd::Free]),
+            loft_sheet_with_ends(&stacked, [bad, LoftEnd::Free], false),
             Err(Error::Argument)
         ));
     }
@@ -3113,7 +3114,7 @@ fn an_open_planar_loft_sheet_with_square_ends_leaves_square_to_its_planes() {
         [sq(1.0, 2), sq(1.0, 2)],
         [sq(1.0, 3), LoftEnd::Free],
     ] {
-        let (b, sources) = loft_sheet_with_ends(&stacked, ends).unwrap();
+        let (b, sources) = loft_sheet_with_ends(&stacked, ends, false).unwrap();
         assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{ends:?}");
         assert!(rel(b.area(1e-8).unwrap(), want_area) < 1e-9, "{ends:?}");
         let (rec, _) = b.to_record().unwrap();
@@ -3162,7 +3163,7 @@ fn an_open_planar_loft_sheet_with_square_ends_leaves_square_to_its_planes() {
         ([sq(1.0, 3), LoftEnd::Free], Some(3), None),
         ([LoftEnd::Free, sq(1.0, 3)], None, Some(3)),
     ] {
-        let (b, sources) = loft_sheet_with_ends(&pair, ends).unwrap();
+        let (b, sources) = loft_sheet_with_ends(&pair, ends, false).unwrap();
         assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{ends:?}");
         let (rec, _) = b.to_record().unwrap();
         assert_eq!(
@@ -3241,7 +3242,7 @@ fn an_open_planar_loft_sheet_with_square_ends_leaves_square_to_its_planes() {
         knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
     }];
     let (spline_pair, spline_sources) =
-        loft_sheet_with_ends(&[spline_z0, spline_z50], [sq(1.0, 1), LoftEnd::Free]).unwrap();
+        loft_sheet_with_ends(&[spline_z0, spline_z50], [sq(1.0, 1), LoftEnd::Free], false).unwrap();
     assert!(spline_pair.check(CheckLevel::All).unwrap().is_valid());
     let (srec, _) = spline_pair.to_record().unwrap();
     assert_eq!(
@@ -3278,6 +3279,7 @@ fn an_open_planar_loft_sheet_with_square_ends_leaves_square_to_its_planes() {
     let (tilted, _) = loft_sheet_with_ends(
         &[quarter(0.0), tilted_wide_arc],
         [sq(1.0, 1), LoftEnd::Free],
+        false,
     )
     .unwrap();
     assert!(tilted.check(CheckLevel::All).unwrap().is_valid());
@@ -3312,7 +3314,8 @@ fn an_open_planar_loft_sheet_with_square_ends_leaves_square_to_its_planes() {
     assert_eq!(
         refusal_reason(loft_sheet_with_ends(
             &[straight, arc_z50.clone()],
-            [sq(1.0, 1), LoftEnd::Free]
+            [sq(1.0, 1), LoftEnd::Free],
+            false
         )),
         "an end square to its section needs planar sections"
     );
@@ -3329,7 +3332,8 @@ fn an_open_planar_loft_sheet_with_square_ends_leaves_square_to_its_planes() {
     assert_eq!(
         refusal_reason(loft_sheet_with_ends(
             &[non_planar, arc_z50],
-            [sq(1.0, 1), LoftEnd::Free]
+            [sq(1.0, 1), LoftEnd::Free],
+            false
         )),
         "an end square to its section needs planar sections"
     );
@@ -3344,7 +3348,8 @@ fn an_open_planar_loft_sheet_with_square_ends_leaves_square_to_its_planes() {
     assert_eq!(
         refusal_reason(loft_sheet_with_ends(
             &[quarter(0.0), shifted_arc_z0],
-            [sq(1.0, 1), LoftEnd::Free]
+            [sq(1.0, 1), LoftEnd::Free],
+            false
         )),
         "the next section's centre lies in the end section's plane: no side to leave to"
     );
@@ -3354,7 +3359,11 @@ fn an_open_planar_loft_sheet_with_square_ends_leaves_square_to_its_planes() {
         order: 1,
     };
     assert_eq!(
-        refusal_reason(loft_sheet_with_ends(&stacked, [drafted, LoftEnd::Free])),
+        refusal_reason(loft_sheet_with_ends(
+            &stacked,
+            [drafted, LoftEnd::Free],
+            false
+        )),
         "a drafted end needs a closed section"
     );
 }
@@ -3365,14 +3374,15 @@ fn an_open_planar_loft_sheet_with_square_ends_leaves_square_to_its_planes() {
 fn a_loft_s_hostile_ends_are_refused() {
     rig_fixes();
     let stacked = [square(0.0, 0.0, 10.0, 0.0), square(0.0, 0.0, 10.0, 7.0)];
-    let refused = |sections: &[Vec<Curve>], ends| loft_with_ends(sections, true, ends).is_err();
+    let refused =
+        |sections: &[Vec<Curve>], ends| loft_with_ends(sections, true, ends, false).is_err();
     assert!(matches!(
-        loft_with_ends(&stacked, true, [LoftEnd::Free; 2]),
+        loft_with_ends(&stacked, true, [LoftEnd::Free; 2], false),
         Err(Error::Argument)
     ));
     for weight in [0.0, -1.0, f64::NAN, f64::INFINITY] {
         assert!(matches!(
-            loft_with_ends(&stacked, true, [square_end(weight), LoftEnd::Free]),
+            loft_with_ends(&stacked, true, [square_end(weight), LoftEnd::Free], false),
             Err(Error::Argument)
         ));
         assert!(refused(&stacked, [LoftEnd::Free, square_end(weight)]));
@@ -3384,7 +3394,8 @@ fn a_loft_s_hostile_ends_are_refused() {
             loft_with_ends(
                 &stacked,
                 true,
-                [LoftEnd::Square { weight: 1.0, order }, LoftEnd::Free]
+                [LoftEnd::Square { weight: 1.0, order }, LoftEnd::Free],
+                false
             ),
             Err(Error::Argument)
         ));
@@ -5206,7 +5217,7 @@ fn loft_end_frames_read_the_free_skin_at_its_ends() {
         curve: 0,
         fraction: 0.5,
     };
-    let [bottom, top] = loft_end_frames(&[square, circle], 1, true, [middle; 2]).unwrap();
+    let [bottom, top] = loft_end_frames(&[square, circle], 1, true, [middle; 2], false).unwrap();
     let near = |a: [f64; 3], b: [f64; 3]| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-9);
     let chord = (20.0f64 * 20.0 + 80.0 * 80.0).sqrt();
     let up = [-20.0 / chord, 0.0, 80.0 / chord];
@@ -5252,7 +5263,7 @@ fn a_loft_whose_end_angle_and_strength_fold_its_walls_is_refused() {
         angle: -deg.to_radians(),
         strength,
     };
-    let folded = loft_leaving(&sections, 1, true, [leave(80.0, 2.9); 2]);
+    let folded = loft_leaving(&sections, 1, true, [leave(80.0, 2.9); 2], false);
     let reason = match folded {
         Err(Error::Refused { reason, .. }) => reason,
         other => panic!("{:?}", other.err()),
@@ -5261,7 +5272,7 @@ fn a_loft_whose_end_angle_and_strength_fold_its_walls_is_refused() {
         reason.contains("fold") && reason.contains("both"),
         "{reason}"
     );
-    let mild = loft_leaving(&sections, 1, true, [leave(20.0, 1.2); 2]).unwrap();
+    let mild = loft_leaving(&sections, 1, true, [leave(20.0, 1.2); 2], false).unwrap();
     assert!(mild.check(CheckLevel::All).unwrap().is_valid());
 }
 
@@ -5296,6 +5307,7 @@ fn matched_sections_on_turned_planes_keep_their_starts_through_the_skin() {
             1,
             true,
             [LoftLeave::default(); 2],
+            false,
         )
         .unwrap();
         assert!(
@@ -6834,7 +6846,7 @@ fn issue_33625_loft_volume_is_invariant_under_translation() {
     ];
     let mut base_leave: Option<(f64, f64)> = None;
     for &shift in &shifts {
-        let body = loft_leaving(&sections_at(shift), 3, true, leaves)
+        let body = loft_leaving(&sections_at(shift), 3, true, leaves, false)
             .unwrap_or_else(|e| panic!("loft_leaving shift={shift:?}: {e:?}"));
         let chk = body.check(CheckLevel::All).unwrap();
         assert!(
