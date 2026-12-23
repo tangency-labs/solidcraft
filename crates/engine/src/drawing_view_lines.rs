@@ -116,6 +116,8 @@ pub struct Lines {
 /// from the mesh.
 #[derive(Clone, Debug, Default)]
 pub struct Made {
+    /// Omitted hidden edges of exact bodies, for picking only.
+    pub(crate) covered_edges: Vec<(usize, Source, Seg2)>,
     pub exact: usize,
     pub from_mesh: BTreeMap<Fallback, usize>,
     /// Edges of the bodies drawn exact that came from the mesh: splits between two faces of one
@@ -221,6 +223,9 @@ fn lines_with(
         occlusion_ms: drawn.occlusion_ms,
         ..Stats::default()
     };
+    // A later refusal can have sent an entire body to the mesh projection.
+    made.covered_edges = drawn.covered_edges;
+    made.covered_edges.retain(|(i, _, _)| drawn.drawn.get(*i).is_some_and(|lines| lines.is_ok()));
     let mut covered = drawn.covered;
     let mut out = Vec::new();
     let mut from_mesh = vec![false; placed.len()];
@@ -1175,6 +1180,7 @@ mod tests {
             closed: None,
             cut: Default::default(),
             section_edges: Default::default(),
+            part_names: Default::default(),
         };
         let mut prepared = PreparedBodies::default();
         let drawn = |set: &ShownSet, prepared: &mut PreparedBodies| lines(&s, set, &frame, &request, prepared, "test").unwrap();
