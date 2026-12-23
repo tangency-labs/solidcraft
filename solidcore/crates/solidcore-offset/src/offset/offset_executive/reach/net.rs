@@ -1206,9 +1206,12 @@ impl Net {
     /// [`Net::meeting_circle`]'s proof with the parameter direction `round` (0 = u, 1 = v)
     /// taken to go round the axis `axis` through `origin`.
     ///
-    /// The meeting is proved in the meridian through `x`'s foot on the net: one equation, `q`
-    /// of the net's point, in the profile's parameter, by Krawczyk's operator, on `q`'s own
-    /// nappe and on the surface's own profile (not past its ends). That the net's row through
+    /// The meeting is proved in the meridian at the start of the round direction (every
+    /// meridian holds it): one equation, `q` of the net's point, in the profile's parameter,
+    /// by Krawczyk's operator, on `q`'s own nappe and on the surface's own profile (not past
+    /// its ends). Newton starts at the profile point, inside a knot span, whose distance from
+    /// the axis and height are nearest `x`'s: not at `x`'s foot on the net, which can be a
+    /// pole (a dome's apex), where the equation has no derivative. That the net's row through
     /// it is a circle about the axis is proved on the row's control points
     /// ([`curve_off_bound`] from the plane across the axis and the cylinder about it, each
     /// within [`Net::tolerance`]); those bounds widen the radius and height.
@@ -1230,12 +1233,45 @@ impl Net {
             }
             _ => quadric_value_and_gradient(q, p),
         };
-        let Some([u, v]) = self.foot(x, None)? else {
+        // `s` runs along the profile, `turn` round the axis
+        let (profile, knots) = if round == 0 {
+            (1, &self.cn.v)
+        } else {
+            (0, &self.cn.u)
+        };
+        let (Some(&(low, high)), Some(&(turn, _))) =
+            (self.range.get(profile), self.range.get(round))
+        else {
             return Ok(None);
         };
-        // `s` runs along the profile, `turn` round the axis
-        let (s0, turn, profile) = if round == 0 { (v, u, 1) } else { (u, v, 0) };
-        let Some(&(low, high)) = self.range.get(profile) else {
+        // a point's distance from the axis and height along it
+        let meridian = |p: Vec3| {
+            let height = (p - origin).dot(axis);
+            ((p - origin - axis * height).length(), height)
+        };
+        let (rho_x, h_x) = meridian(x);
+        let mut start: Option<(f64, f64)> = None;
+        for span in knots.windows(2) {
+            let [a, b] = *span else {
+                continue;
+            };
+            if !(a < b && a >= low && b <= high) {
+                continue;
+            }
+            for i in 1..GUESS_GRID {
+                let s = a + (b - a) * f64::from(i) / f64::from(GUESS_GRID);
+                let (u, v) = if round == 0 { (turn, s) } else { (s, turn) };
+                let Some((p, _, _)) = self.at(u, v)? else {
+                    continue;
+                };
+                let (rho, h) = meridian(p);
+                let off = (rho - rho_x) * (rho - rho_x) + (h - h_x) * (h - h_x);
+                if off.is_finite() && start.is_none_or(|(best, _)| off < best) {
+                    start = Some((off, s));
+                }
+            }
+        }
+        let Some((_, s0)) = start else {
             return Ok(None);
         };
         let turn_at = Ivl::from(turn);
@@ -1315,8 +1351,7 @@ impl Net {
         else {
             return Ok(None);
         };
-        let height = (base - origin).dot(axis);
-        let radius = (base - origin - axis * height).length();
+        let (radius, height) = meridian(base);
         let direction = if round == 0 {
             Direction::U
         } else {
