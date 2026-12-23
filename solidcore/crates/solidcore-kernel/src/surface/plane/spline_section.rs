@@ -1,7 +1,9 @@
 //! Plane sections of a loft between translated spline profiles. If each row has a constant signed
 //! height and the heights have opposite signs, the plane equation on the net
 //! is linear in the loft parameter and independent of the profile parameter.
-//! The isocurve keeps the knots of the profile, including across joined spans.
+//! The isocurve keeps the knots of the profile, including across joined spans. Where two of those
+//! knots are so close that the piece between them is shorter than a curve can be, the section is
+//! left to the general intersector, which drops that piece from its trace.
 
 use super::p2::ClipPurpose;
 use super::Plane;
@@ -9,6 +11,7 @@ use crate::curve::curve::{Curve, CurveKind};
 use crate::error::Result;
 use crate::geom::expansion as exact;
 use crate::geom::extent2d::Extent2d;
+use crate::geom::tol::ZONE_TOL_3D;
 use crate::geom::vector3d::Point3;
 use crate::kernel::Kernel;
 use crate::math::EFF_ZERO;
@@ -233,6 +236,14 @@ pub(crate) fn intersect(
     }
     let mut result = SurfaceIntersection::default();
     for curve in clip.curves {
+        // The isocurve's own knots and poles cannot be merged here: the general intersector's
+        // trace does that, and keeps a true corner of the profile
+        // (`SurfaceIntersector::collapse_pole_spans`, at the same tolerance).
+        if let CurveKind::BSpline(piece) = curve.kind() {
+            if piece.has_internal_pole(k, ZONE_TOL_3D / 10.0)? {
+                return Ok(None);
+            }
+        }
         let Some(bound) = plane
             .curve_deviation(&curve)
             .filter(|&gap| gap <= tolerance)

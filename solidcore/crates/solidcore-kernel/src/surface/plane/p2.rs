@@ -2370,6 +2370,89 @@ mod tests {
         .is_none());
     }
 
+    /// Two triple knots 2e-9 apart leave four control points within 1e-7 of each other: the
+    /// isocurve would hold a piece too short to be a curve, so the general intersector traces the
+    /// section. One triple knot, a true corner of the profile, keeps the exact isocurve.
+    #[test]
+    fn a_profile_with_two_breaks_a_hair_apart_defers_and_one_break_does_not() {
+        use crate::nurbs::math::CPoint;
+        use crate::surface::plane::spline_section;
+
+        let k = Kernel::default();
+        let plane = rect();
+        let section = |xy: &[(f64, f64)], knots: &[f64]| {
+            let rows: Vec<Vec<CPoint>> = [-1.0, 1.0]
+                .iter()
+                .map(|&z| {
+                    xy.iter()
+                        .map(|&(x, y)| CPoint::from_point(Vec3::new(x, y, z)))
+                        .collect()
+                })
+                .collect();
+            let spline = BSplineSurface::from_data(
+                1,
+                xy.len() - 1,
+                1,
+                3,
+                3,
+                knots.len() - 1,
+                &rows,
+                &[0.0, 0.0, 1.0, 1.0],
+                knots,
+            )
+            .unwrap();
+            spline_section::intersect(
+                &k,
+                &spline,
+                &spline.natural_uv_domain(),
+                &plane,
+                &plane.natural_uv_domain(),
+                1e-6,
+            )
+            .unwrap()
+        };
+        let corner = [
+            (-3.0, 0.0),
+            (-2.0, 1.0),
+            (-1.0, 1.0),
+            (0.0, 0.0),
+            (1.0, 1.0),
+            (2.0, 1.0),
+            (3.0, 0.0),
+        ];
+        assert!(section(&corner, &[0., 0., 0., 0., 0.5, 0.5, 0.5, 1., 1., 1., 1.]).is_some());
+        // a smooth wall split twice, the middle piece 1e-7 long
+        let hair = [
+            (-3.0, 0.0),
+            (-2.0, 1.0),
+            (-1.0, 0.0),
+            (0.0, 0.0),
+            (3e-8, 0.0),
+            (7e-8, 0.0),
+            (1e-7, 0.0),
+            (1.0, 0.0),
+            (2.0, -1.0),
+            (3.0, 0.0),
+        ];
+        let knots = [
+            0.,
+            0.,
+            0.,
+            0.,
+            0.5,
+            0.5,
+            0.5,
+            0.500_000_002,
+            0.500_000_002,
+            0.500_000_002,
+            1.,
+            1.,
+            1.,
+            1.,
+        ];
+        assert!(section(&hair, &knots).is_none());
+    }
+
     #[test]
     fn a_section_with_an_isolated_endpoint_and_a_crossing_defers_to_the_full_intersector() {
         use crate::nurbs::math::CPoint;
