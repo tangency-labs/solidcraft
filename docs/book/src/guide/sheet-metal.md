@@ -263,6 +263,10 @@ zero or more.
  "start_extension":"4 mm","end_extension":"4 mm"}}
 ```
 
+A flange, a path flange or a hem can be long or steep enough to come down through another wall
+of the sheet once it is folded. It is built as asked, and the feature's warning says where the
+two meet: make it shorter, turn it away, or cut the wall back there.
+
 Where a cut-out has taken part of an edge away (a corner cut off the plate, a notch in the
 middle of an edge), an edge flange picked on that edge runs along the stretch the cut-outs
 leave nearest the pick, and takes its setback off that stretch only. The base on the other
