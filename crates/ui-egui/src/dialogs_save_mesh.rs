@@ -423,9 +423,18 @@ pub fn tick_wait(app: &mut SolveApp, ctx: &egui::Context) {
 }
 
 /// Open the dialog with `format` (`stl`, `3mf` or `3mf-tagged`) chosen, whatever was used last:
-/// File › Export STL… and Export 3MF…. The user can still change it in the dialog.
+/// File › Export STL… and Export 3MF…. The user can still change it in the dialog. With File ›
+/// Export › Visible bodies only ticked, Bodies starts with the bodies the view shows (#26619).
 pub fn start_with_format(app: &mut SolveApp, format: &str) {
     app.start("file.save_mesh");
+    if app.preferences.export_visible_only {
+        let visible = body_picks(app, true);
+        if let Some(dialog) = app.dialog.as_mut().filter(|d| matches!(d.kind, Kind::SaveMesh(_)))
+            && let Some(input) = dialog.inputs.first_mut()
+        {
+            input.items = visible;
+        }
+    }
     // A format the organization set stays: Export STL… opens the dialog with it.
     if !app.policy.locks("save_mesh_format")
         && let Some(index) = FORMATS.iter().position(|f| f.1 == format)
