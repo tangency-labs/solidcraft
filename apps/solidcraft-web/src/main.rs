@@ -821,19 +821,22 @@ mod web {
                 let design = solidcraft_engine::io::is_design_path(&name);
                 let path = if design && intent == Intent::Open {
                     // A design from the computer is kept in the browser (a copy), so Save works.
-                    let path = files::free_name(&name);
-                    if let Err(e) = vfs::write(&path, &bytes) {
+                    // It comes round again once the storage has given it an unused path.
+                    files::keep_arrival(&self.files, name, bytes);
+                    continue;
+                } else if intent == Intent::Kept {
+                    if let Err(e) = vfs::write(&name, &bytes) {
                         self.app.set_status(e.to_string(), true);
                     }
                     files::flush(&self.files);
-                    path
+                    name
                 } else {
                     let path = format!("{}{name}", files::UPLOAD);
                     vfs::insert(&path, bytes);
                     path
                 };
                 match intent {
-                    Intent::Open => self.app.open_path_async(&path),
+                    Intent::Open | Intent::Kept => self.app.open_path_async(&path),
                     Intent::Insert | Intent::Theme => self.app.drop_path(&path),
                 }
                 self.files.panel.set(false);
@@ -1838,7 +1841,10 @@ mod web {
                         let (panel, opener, saver, shown) = (files.clone(), files.clone(), files.clone(), files.clone());
                         let (many_panel, many_opener) = (files.clone(), files.clone());
                         let (restorable, restorer, writer) = (files.clone(), files.clone(), files.clone());
+                        // The saving design's own files, which the browser's storage may replace.
+                        let own = std::rc::Rc::<std::cell::RefCell<Vec<String>>>::default();
                         let mut services = if !launch.persists() { Services::default() } else { Services {
+                            save_dialog_own: own.clone(),
                             // Open shows the browser's open dialog for a design where it has one
                             // (the file keeps its handle, so Save writes back to it), else the
                             // browser's files window. A command that reads another kind of file
@@ -1882,7 +1888,11 @@ mod web {
                                     SaveTarget::Disk => Box::pin(disk::pick_save(&saver, name)),
                                     SaveTarget::Browser => {
                                         saver.say("This browser saves designs in browser storage. File > Download design makes a copy on your computer.", false);
-                                        Box::pin(std::future::ready(Some(format!("{}{name}", files::OPFS))))
+                                        let (files, name, own) = (saver.clone(), name.to_string(), own.borrow().clone());
+                                        Box::pin(async move {
+                                            let path = files::unused_save_path(&files, &name, &own).await;
+                                            path.map_err(|e| files.say(format!("save: {e}"), true)).ok()
+                                        })
                                     }
                                     SaveTarget::Download => Box::pin(std::future::ready(Some(format!("{}{name}", files::DOWNLOADS)))),
                                 }

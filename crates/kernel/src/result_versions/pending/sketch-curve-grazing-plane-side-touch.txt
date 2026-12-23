@@ -1,1 +1,0 @@
-sketch: a sphere, cylinder or other analytic section that touches a side of a bounded plane from outside keeps its touch point instead of dropping it (#33610)
