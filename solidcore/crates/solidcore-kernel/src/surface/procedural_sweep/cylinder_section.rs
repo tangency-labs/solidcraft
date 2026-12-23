@@ -1190,7 +1190,8 @@ fn clear_of_radius(v: &[Ivl], w: &[Ivl], radius: f64, distance: f64) -> bool {
 /// passed over. The latter must join to one band
 /// inside the profile, no wider than a contact's: the profile is on the same side before it and
 /// after it, and its distance from the axis turns once in it, at right angles to the radius
-/// (within a thousandth of a radian). The touch is that turn, found by bisection.
+/// (within a thousandth of a radian), and bends away from it on both sides. The touch is that turn,
+/// found by bisection.
 ///
 /// # Errors
 ///
@@ -1271,6 +1272,7 @@ fn touch(
     if !(side * before < 0.0 && side * after > 0.0) {
         return Ok(None);
     }
+    let ends = [(a, before), (b, after)];
     for _ in 0..BISECTIONS {
         let mid = 0.5 * a + 0.5 * b;
         if !(a < mid && mid < b) {
@@ -1286,7 +1288,20 @@ fn touch(
         }
     }
     let w = 0.5 * a + 0.5 * b;
-    Ok(rate(w)?.filter(|sine| sine.abs() <= 1e-3).map(|_| w))
+    if rate(w)?.is_none_or(|sine| sine.abs() > 1e-3) {
+        return Ok(None);
+    }
+    // half way out the profile has turned from the radius half as far as at the band's end: a
+    // stretch that lies along the radius has not, and is a strip the surfaces share, no touch
+    for (end, turned) in ends {
+        let Some(half) = rate(0.5 * w + 0.5 * end)? else {
+            return Ok(None);
+        };
+        if !(half / turned >= 0.25) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(w))
 }
 
 /// [`line_crossings`] for a profile of any degree (a fitted flank, an arc): where its distance
@@ -1849,7 +1864,7 @@ mod tests {
     /// about the z axis (#36481): at its outermost point from inside (`x = 10`), at its innermost from
     /// outside (`x = 12`), also a tenth of the tolerance short of it or past it. One that crosses the
     /// radius, stays clear of it or crosses it after touching is no touch, and neither is one that
-    /// touches at its own end.
+    /// touches at its own end or runs along the radius for a stretch.
     #[test]
     fn a_round_profile_touches_the_radius_at_its_outermost_or_innermost_point() {
         use crate::math::det;
@@ -1908,6 +1923,34 @@ mod tests {
         for from in [0.0, 1.0] {
             let p = find(&round(12.0, from)).unwrap();
             assert!((p - Point3::new(11.0, 0.0, 0.0)).length() < 1e-7, "{p:?}");
+        }
+        // two quarter arcs with a straight stretch between them, along the radius: a strip
+        for land in [0.01, 2.0] {
+            let half = 0.5 * land;
+            let w = std::f64::consts::FRAC_1_SQRT_2;
+            let points = [
+                (10.0, -half - 1.0),
+                (11.0, -half - 1.0),
+                (11.0, -half),
+                (11.0, 0.0),
+                (11.0, half),
+                (11.0, half + 1.0),
+                (10.0, half + 1.0),
+            ]
+            .map(|(x, z)| Point3::new(x, 0.0, z));
+            let c = BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 2,
+                control_points: &points,
+                form: BSplineCurveForm::Unspecified,
+                knot_multiplicities: &[3, 2, 2, 3],
+                knots: &[0.0, 0.4, 0.6, 1.0],
+                knot_type: KnotType::Unspecified,
+                weights: Some(&[1.0, w, 1.0, 1.0, 1.0, w, 1.0]),
+                trim: None,
+            })
+            .unwrap();
+            assert_eq!(find(&c), None, "a stretch of {land} on the radius");
         }
         for (x, from) in [
             (10.5, 1.0),
