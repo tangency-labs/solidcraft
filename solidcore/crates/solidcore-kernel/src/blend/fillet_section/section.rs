@@ -80,6 +80,13 @@ use std::sync::Arc;
 /// of curvature), and halving further only multiplies the work, the stations doubling
 /// each round to the cap.
 const MAX_STALLED_HALVINGS: u32 = 4;
+/// The levels of halving after which a first span still unproved in every one of its pieces
+/// (64 of them, none with a finite bound) is refused as not certified, whatever is left of the
+/// budget. The certificate cannot prove any part of it, so its pieces only double each round: a
+/// variable round's run past its edge's end over a hole there spent the whole budget on one (1,641
+/// halvings, minutes; #29650). A span proved in even one piece goes on. A few wide first spans at
+/// a tight tolerance are first proved after more than four levels. Not upstream.
+const MAX_UNPROVED_LEVELS: u32 = 6;
 const OP: &str = "blend::fillet_section::GnSectionFsg";
 const OP_BUILD: &str = "blend::fillet_section::GnSectionFsg::build";
 const OP_CERTIFY: &str = "blend::fillet_section::GnSectionFsg::certify";
@@ -1303,6 +1310,26 @@ impl NetForm {
         }
         (homog, wv)
     }
+}
+
+/// Whether some first span is, after `rounds` rounds of halvings ([`MAX_UNPROVED_LEVELS`] or
+/// more), halved throughout into pieces of which none has a proved (finite) bound. `origins`
+/// holds the first span each of `bounds` is a piece of, in order.
+fn unproved_throughout(bounds: &[f64], origins: &[usize], rounds: u32) -> bool {
+    if rounds < MAX_UNPROVED_LEVELS {
+        return false;
+    }
+    let all = 1_usize.checked_shl(rounds).unwrap_or(usize::MAX);
+    let mut run = (usize::MAX, 0_usize);
+    bounds.iter().zip(origins).any(|(bound, &origin)| {
+        if run.0 != origin {
+            run = (origin, 0);
+        }
+        if !bound.is_finite() {
+            run.1 += 1;
+        }
+        run.1 >= all
+    })
 }
 
 impl GnSectionFsg {
@@ -2649,6 +2676,8 @@ impl GnSectionFsg {
         // half the parent's
         let mut parents: Vec<Option<f64>> = vec![None; bounds.len()];
         let mut stalled: Vec<u32> = vec![0; bounds.len()];
+        // for each span, the first span it is a piece of
+        let mut origins: Vec<usize> = (0..bounds.len()).collect();
         // the halving rounds taken so far
         let mut rounds = 0_u32;
         loop {
@@ -2831,7 +2860,10 @@ impl GnSectionFsg {
                 .count();
             // the certificate's work budget, or the fork's stop: refused, not certified
             // ("the blend could not be certified within its tolerance")
-            if halvings + over > budget || stations.len() > GN_MAX_STATIONS {
+            if halvings + over > budget
+                || stations.len() > GN_MAX_STATIONS
+                || unproved_throughout(&bounds, &origins, rounds)
+            {
                 return Err(SolidError::blend(
                     OP_CERTIFY,
                     BlendFailure::NotCertified {
@@ -2846,8 +2878,13 @@ impl GnSectionFsg {
             let mut next_levels: Vec<Option<Arc<CertifiedLevel>>> = Vec::new();
             let mut next_parents: Vec<Option<f64>> = Vec::new();
             let mut next_stalled: Vec<u32> = Vec::new();
-            for (((pair, &bj), lj), &uj) in
-                stations.windows(2).zip(&bounds).zip(&levels).zip(&stalled)
+            let mut next_origins: Vec<usize> = Vec::new();
+            for ((((pair, &bj), lj), &uj), &oj) in stations
+                .windows(2)
+                .zip(&bounds)
+                .zip(&levels)
+                .zip(&stalled)
+                .zip(&origins)
             {
                 k.check_cancelled(OP_CERTIFY)?;
                 let [a, b] = pair else { continue };
@@ -2857,6 +2894,7 @@ impl GnSectionFsg {
                     next_levels.push(None);
                     next_parents.push(None);
                     next_stalled.push(0);
+                    next_origins.push(oj);
                     continue;
                 }
                 let mid = 0.5 * (a.s + b.s);
@@ -2887,6 +2925,8 @@ impl GnSectionFsg {
                 next_parents.push(Some(bj));
                 next_stalled.push(uj);
                 next_stalled.push(uj);
+                next_origins.push(oj);
+                next_origins.push(oj);
             }
             if let Some(last) = stations.last() {
                 next.push(*last);
@@ -2896,6 +2936,7 @@ impl GnSectionFsg {
             levels = next_levels;
             parents = next_parents;
             stalled = next_stalled;
+            origins = next_origins;
             rounds = rounds.saturating_add(1);
         }
         let mut bound = 0.0_f64;
@@ -3605,6 +3646,23 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    /// A first span none of whose pieces is proved after six levels of halving is refused
+    /// ([`MAX_UNPROVED_LEVELS`]); one proved in a single piece, or not yet halved that often,
+    /// goes on.
+    #[test]
+    fn a_first_span_unproved_in_every_piece_after_six_levels_is_given_up() {
+        let mut bounds = vec![1e-7, 2e-7];
+        let mut origins = vec![0, 1];
+        bounds.extend([f64::INFINITY; 64]);
+        origins.extend([2; 64]);
+        assert!(unproved_throughout(&bounds, &origins, 6));
+        // (64 pieces are all of it only while it was halved six times)
+        assert!(!unproved_throughout(&bounds, &origins, 7));
+        assert!(!unproved_throughout(&bounds, &origins, 5));
+        bounds[9] = 1e-3;
+        assert!(!unproved_throughout(&bounds, &origins, 6));
     }
 
     /// A round that halves every first span through two full levels builds on the per-span

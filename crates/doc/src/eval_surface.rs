@@ -3321,13 +3321,13 @@ mod tests {
         let start = Vec3::new(0.0, 0.0, 10.0);
         let law = kernel::RadiusSpline::of_points(&[(0.0, 2.5), (1.0, 3.0)], false).unwrap();
         let input = Traced::unnamed(body.clone());
-        let first = law_in_turns(input.clone(), &picks, start, &law, false, &mut None).err().expect("wider than the wall");
+        let first = law_in_turns(input.clone(), &picks, start, &law, false, &mut None).expect_err("wider than the wall");
         let code = super::super::feature_failure_code(&first);
         assert!(code.is_some(), "{first}");
         kernel::failure::clear();
         assert!(law_in_one_blend(&body, &picks, start, &law, false).is_err(), "wider than the wall");
         kernel::failure::clear();
-        let err = law_by_law(input, &picks, start, &law, false, &mut None).err().expect("wider than the wall");
+        let err = law_by_law(input, &picks, start, &law, false, &mut None).expect_err("wider than the wall");
         assert_eq!(err.to_string(), first.to_string());
         assert_eq!(super::super::feature_failure_code(&err), code, "{err}");
         kernel::failure::clear();

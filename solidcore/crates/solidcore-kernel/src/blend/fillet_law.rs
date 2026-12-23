@@ -71,6 +71,18 @@ pub enum RoundSection {
     SquareToEdge,
 }
 
+/// Which end's station a point takes when its foot is past one end of an edge that nearly closes
+/// on itself, on the edge's extension there, and the edge's other end is nearer (not upstream,
+/// #29650).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PastEnd {
+    /// The extension's, as everywhere else.
+    #[default]
+    Extension,
+    /// The one past the nearer end.
+    NearerEnd,
+}
+
 /// A fillet law (`SmFilletLaw`, CO-PORTED from unit `blend.fillet_executive_p1`,
 /// whose [`FilletLaw::evaluate`](crate::blend::fillet_executive::p1) lives in that
 /// unit): the radius along the filleted edge and the extended edge curve it keeps.
@@ -87,6 +99,9 @@ pub struct FilletLaw {
     pub extended: Option<BSplineCurve>,
     /// Not upstream: the round the law builds ([`RoundSection::RollingBall`] by default).
     pub section: RoundSection,
+    /// Not upstream: the station of a point past the edge's end ([`PastEnd::Extension`] by
+    /// default).
+    pub past_end: PastEnd,
 }
 
 impl FilletLaw {
@@ -100,6 +115,7 @@ impl FilletLaw {
             edge_arc_length: 0.0,
             extended: None,
             section: RoundSection::RollingBall,
+            past_end: PastEnd::Extension,
         }
     }
 
@@ -107,6 +123,13 @@ impl FilletLaw {
     #[must_use]
     pub fn with_section(mut self, section: RoundSection) -> Self {
         self.section = section;
+        self
+    }
+
+    /// This law with a point past the edge's end stationed as `past_end` says ([`PastEnd`]).
+    #[must_use]
+    pub fn with_past_end(mut self, past_end: PastEnd) -> Self {
+        self.past_end = past_end;
         self
     }
 

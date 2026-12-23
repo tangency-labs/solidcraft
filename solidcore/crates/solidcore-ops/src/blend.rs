@@ -75,10 +75,12 @@ use solidcore::blend::fillet_executive::session::{
 };
 use solidcore::blend::fillet_executive::FilletLaw;
 use solidcore::blend::fillet_geom::p1::{FilletCornerType, FilletErrorType};
+use solidcore::blend::fillet_law::PastEnd;
 pub use solidcore::blend::fillet_law::RoundSection;
 use solidcore::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA;
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
+use solidcore::blend::fillet_standard_solver::p2::curve_nearly_closes;
 use solidcore::blend::fit_search::candidate_under;
 use solidcore::blend::pinched_wall::{
     plan as pinched_wall_plan, plan_run_on as run_on_step_plan, PinchedWall,
@@ -9755,6 +9757,55 @@ pub fn fillet_variable_chains_from(
     fillet_variable_chains_impl(body, &chains, start, degree, knots, radii, section)
 }
 
+/// How one attempt at a variable round takes the stations past an edge's end ([`PastEnd`]), and
+/// what it found out about its edges.
+struct Ends {
+    past: PastEnd,
+    /// Whether one of its edges nearly closes on itself.
+    nearly_close: std::cell::Cell<bool>,
+}
+
+impl Ends {
+    fn new(past: PastEnd) -> Self {
+        Self {
+            past,
+            nearly_close: std::cell::Cell::new(false),
+        }
+    }
+
+    /// Notes whether one of the round's `edges` nearly closes on itself.
+    fn note(&self, k: &Kernel, b: &Brep, edges: &[EdgeId]) -> solidcore::Result<()> {
+        for &e in edges {
+            if let Some(curve) = &b.edge(e)?.curve {
+                if curve_nearly_closes(k, curve, edge::tolerance(b, e)?)? {
+                    self.nearly_close.set(true);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Runs `f`, a variable round, with the stations past an edge's end on the edge's extension; where
+/// that is refused and one of its edges nearly closes on itself, runs it again on the untouched
+/// body with them past the nearer end ([`PastEnd`], #29650). A round refused both ways gives the
+/// first refusal. A stop is passed on, and a round refused for the work its certificate takes is
+/// not tried again.
+fn past_either_end<T>(f: impl Fn(&Ends) -> Result<T>) -> Result<T> {
+    let stopped = |e: &Error| matches!(e, Error::Cancelled | Error::OutOfFuel { .. });
+    let ends = Ends::new(PastEnd::Extension);
+    match f(&ends) {
+        Err(first)
+            if ends.nearly_close.get()
+                && !stopped(&first)
+                && !matches!(first, Error::Argument | Error::BlendNotCertified { .. }) =>
+        {
+            f(&Ends::new(PastEnd::NearerEnd)).map_err(|e| if stopped(&e) { e } else { first })
+        }
+        other => other,
+    }
+}
+
 /// [`fillet_variable_chain_from_section`] of each of `chains`, in one pass.
 fn fillet_variable_chains_impl(
     body: &Body,
@@ -9764,6 +9815,23 @@ fn fillet_variable_chains_impl(
     knots: &[f64],
     radii: &[f64],
     section: RoundSection,
+) -> Result<()> {
+    past_either_end(|ends| {
+        fillet_variable_chains_once(body, chains, start, degree, knots, radii, section, ends)
+    })
+}
+
+/// [`fillet_variable_chains_impl`], the stations past an edge's end as `ends` says.
+#[allow(clippy::too_many_arguments)] // the plain call's, the section and the ends
+fn fillet_variable_chains_once(
+    body: &Body,
+    chains: &[&[usize]],
+    start: [f64; 3],
+    degree: usize,
+    knots: &[f64],
+    radii: &[f64],
+    section: RoundSection,
+    ends: &Ends,
 ) -> Result<()> {
     let contract = Contract::Closed;
     if !law_ok(degree, knots, radii) || chains.is_empty() || chains.iter().any(|c| c.is_empty()) {
@@ -9803,8 +9871,13 @@ fn fillet_variable_chains_impl(
                         "a radius law along edges that are not one open tangent chain",
                     )));
                 };
-                laws.extend(along.into_iter().map(|law| law.with_section(section)));
+                laws.extend(
+                    along
+                        .into_iter()
+                        .map(|law| law.with_section(section).with_past_end(ends.past)),
+                );
             }
+            ends.note(k, b, &ids)?;
             let expect = blend_expect(k, b, contract)?;
             let (r0, r1) = (
                 radii.first().copied().unwrap_or(0.0),
@@ -9853,6 +9926,27 @@ fn fillet_variable_impl(
     contract: Contract,
     section: RoundSection,
 ) -> Result<()> {
+    past_either_end(|ends| {
+        fillet_variable_once(
+            body, order, edge, start, degree, knots, radii, contract, section, ends,
+        )
+    })
+}
+
+/// [`fillet_variable_impl`], the stations past an edge's end as `ends` says.
+#[allow(clippy::too_many_arguments)] // as above, and the ends
+fn fillet_variable_once(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edge: usize,
+    start: VariableStart,
+    degree: usize,
+    knots: &[f64],
+    radii: &[f64],
+    contract: Contract,
+    section: RoundSection,
+    ends: &Ends,
+) -> Result<()> {
     if !law_ok(degree, knots, radii) {
         return Err(Error::Argument);
     }
@@ -9897,7 +9991,10 @@ fn fillet_variable_impl(
             // a law wider than its band's room is no refusal of its own: the round overflows
             // across the cliff there (docs/generic-blend.md §3.4), and the construction's own
             // checks refuse what does not build (§3.3 to §3.5)
-            let law = FilletLaw::of_radii(degree, knots, radii, reversed)?.with_section(section);
+            let law = FilletLaw::of_radii(degree, knots, radii, reversed)?
+                .with_section(section)
+                .with_past_end(ends.past);
+            ends.note(k, b, &[e])?;
             // (#24765) a closed edge whose law has a corner where the edge closes: the round's two
             // ends there are two circles of one ball, which the closed round joins only where they
             // nearly coincide. Where the round then fails with no reason of its own (a generic

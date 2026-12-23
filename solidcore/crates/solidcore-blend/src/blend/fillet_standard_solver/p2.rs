@@ -116,7 +116,7 @@ use crate::blend::fillet_geom::p1::{
     FilStatus, FilletBrep, FilletGeomId, FilletSolverId, FilletVertexType,
 };
 use crate::blend::fillet_intersector::FilletIntersector;
-use crate::blend::fillet_law::RoundSection;
+use crate::blend::fillet_law::{PastEnd, RoundSection};
 use crate::blend::fillet_solver::p1::{
     seam_periods, wrap_closed_directions, FilletSolver, FilletSolverOps, FilletSphereSolveEnfo,
     OffsetSurfaceSlot, SeamDomain,
@@ -1759,6 +1759,17 @@ pub(crate) fn curve_room_to_run_on(k: &Kernel, curve: &Curve, tol: f64) -> Resul
     Ok(room_to_run_on(turn_of(k, curve, &whole)?))
 }
 
+/// Whether the open `curve` of an edge turns through more than half of a full turn, so that its
+/// two ends face each other across a gap: a rim cut by a notch or a flat ([`PastEnd`], #29650).
+///
+/// # Errors
+///
+/// [`SolidError::Unported`] and a cancellation from the curve's evaluation.
+pub fn curve_nearly_closes(k: &Kernel, curve: &Curve, tol: f64) -> Result<bool> {
+    // the gap's turn is less than the curve's own
+    Ok(curve_room_to_run_on(k, curve, tol)?.is_some_and(|room| room < 0.25))
+}
+
 impl VariableRadiusFs {
     /// Not upstream: caps how far the trace's base surface domains run on past their own
     /// (the solver's extension factor, upstream's 0.5 of each domain's size) where a variable
@@ -2652,13 +2663,21 @@ impl VariableRadiusFs {
 
     /// Not upstream (#29650): the station of `pnt`, whose foot `t` is on the edge curve's
     /// extension past one end, where the point is nearer the edge's other end: the one past
-    /// that end. `None` where it is not, or the curve is not extended.
+    /// that end. `None` where it is not, or the curve is not extended, or the law asks for the
+    /// extension's stations ([`PastEnd::Extension`]).
     ///
     /// The curve is extended past one end at a time. On an edge that nearly closes (a rim with
     /// a notch) that extension runs on towards the other end, and a point just before the
     /// start has its only foot there, past the end: the trace then gave the stations at the
     /// start the parameters and the radii of the end.
+    ///
+    /// A trace that runs on through the gap between the ends gets there too, and the change of
+    /// end stops it, which can lose a round the extension builds. So this is only the second
+    /// attempt at a round (`solidcore_ops`'s variable fillets).
     fn nearer_other_end(&self, k: &Kernel, t: f64, pnt: Point3) -> Result<Option<f64>> {
+        if self.law.past_end == PastEnd::Extension {
+            return Ok(None);
+        }
         let (Some(_), Some(original)) = (&self.curve_based.extended, &self.curve_based.original)
         else {
             return Ok(None);
@@ -2672,7 +2691,9 @@ impl VariableRadiusFs {
             return Ok(None);
         };
         let gap = original.evaluate_point(k, this)?.distance(pnt);
-        if original.evaluate_point(k, other)?.distance(pnt) < gap {
+        // (nearer by a tenth: in the middle of the gap, where the ends are as near, neighbouring
+        // stations would go to one end and the other in turn)
+        if original.evaluate_point(k, other)?.distance(pnt) < 0.9 * gap {
             return law_station(k, original, other, pnt).map(Some);
         }
         Ok(None)
