@@ -32,6 +32,8 @@ pub use measure::MassProperties;
 pub use measure::PointClass;
 pub use ops::Blend;
 pub use ops::BooleanOp;
+pub use ops::ChamferCorner;
+pub use ops::ChamferCornerScope;
 pub use ops::ChamferSecond;
 pub use ops::EdgeTurn;
 pub use ops::Hole;
@@ -42,6 +44,8 @@ pub use ops::Overflow;
 pub use ops::OverflowScope;
 pub use ops::PickedFace;
 pub use ops::Turn;
+pub use ops::chamfer_corner;
+pub use ops::chamfer_corner_scope;
 pub use ops::overflow;
 pub use ops::overflow_scope;
 
@@ -188,6 +192,7 @@ pub enum Error {
 /// ([`Error::TooLarge`]): ops' own, as its refusal gives them.
 pub use solidcore_ops::FitKind;
 pub use solidcore_ops::RoomReason;
+pub use solidcore_ops::offset::ThickWall;
 
 impl Error {
     /// Whether this error is a failed radial-sector search during `make_faceuse`, for which a
