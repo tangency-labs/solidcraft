@@ -2053,7 +2053,7 @@ fn align_frame_rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) ->
     if on {
         picks_range(host, d, &app.session, 3..5, PickLayout::Inline);
         let mut enabled = frames::axes(d);
-        let directions = ["U V W", "U", "V", "W", "U V", "U W", "V W", tr("None")];
+        let directions = ["U V W", "U", "V", "W", "U V", "U W", "V W", tr!("None")];
         let masks = [7u8, 1, 2, 4, 3, 5, 6, 0];
         for (start, id, label) in [(0, "align_travel", tr!("align.travel")), (3, "align_turn", tr!("align.turn"))] {
             let bits = |m: u8| [m & 1 != 0, m & 2 != 0, m & 4 != 0];

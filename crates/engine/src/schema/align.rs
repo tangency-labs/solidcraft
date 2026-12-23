@@ -232,6 +232,7 @@ pub struct AlignParams {
     /// Match both frames. Enable source-local X/Y/Z translations, then X/Y/Z turns.
     /// Omit to keep the shortest normal-only alignment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "[bool; 6]")]
     pub match_axes: Option<[bool; 6]>,
     /// Which world axes the offset moves along, with a point on each side: [x, y, z] booleans,
     /// at least one true. Default: all three. Refused with a side that faces a way.

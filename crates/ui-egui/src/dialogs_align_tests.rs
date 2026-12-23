@@ -800,3 +800,24 @@ fn align_frame_match_uses_a_named_frame_and_holds_the_preview_on_conflict() {
     h.settle();
     assert_eq!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap(), initial);
 }
+
+#[test]
+fn align_frame_match_rejects_the_browser_target_when_the_source_face_moves_it() {
+    let mut h = Harness::new();
+    let c = h.app.run("component.create", json!({"name":"Beam"})).unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":60,"body_name":"Beam"})).unwrap();
+    h.app.run("component.activate", json!({"component":"root"})).unwrap();
+    let first = h.app.session.doc.occurrences[0].id;
+    let second = h.app.run("occurrence.copy", json!({"component":c["component"],"translate":[40,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.start("solid.align");
+    h.frames(2);
+    let from = crate::dialogs::face_sel(&h.app.session, Vec3::new(45., 5., 0.)).unwrap();
+    let d = h.app.dialog.as_mut().unwrap();
+    d.kind = Kind::Align { flip: false, components: true, axes: [true; 3], angle: String::new() };
+    d.extra.insert("match_axes".into(), json!([true, true, true, true, true, true]));
+    d.inputs[1].items = vec![from];
+    d.inputs[2].items = vec![Sel::Occurrence { path: vec![second] }];
+    assert!(crate::dialogs::align_components(&h.app, h.app.dialog.as_ref().unwrap()).is_err());
+    h.app.dialog.as_mut().unwrap().inputs[2].items = vec![Sel::Occurrence { path: vec![first] }];
+    assert_eq!(crate::dialogs::align_components(&h.app, h.app.dialog.as_ref().unwrap()).unwrap(), vec![vec![second]]);
+}

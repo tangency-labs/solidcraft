@@ -4,6 +4,7 @@ use super::{Dialog, Kind, Mat, Sel, SolveApp, Value, Vec3, construct_ref, json, 
 use crate::dialogs_assembly as assembly;
 use crate::selection::{AXES, CONSTRUCTION_POINTS, EDGES, OCCURRENCES, SKETCH_LINES, SelInput};
 use crate::viewport::Proj;
+use cad_geom::vec_geom::Vec2Geom as _;
 use solidcraft_theme::Tokens;
 
 pub(crate) fn enabled(d: &Dialog) -> bool {
@@ -144,7 +145,7 @@ fn triads(app: &SolveApp, d: &Dialog, ctx: &egui::Context) -> [Option<Mat>; 2] {
     let frames = [1, 2].map(|i| {
         let p = reference(app, d, i).ok()?;
         let origin = s.joint_origin_for_alignment(&p).ok()?;
-        s.placed_document().origin_world(&s.model.state(), &origin).ok()
+        solidcraft_engine::doc::joints::resolve_for_align(&s.placed_document(), &s.model.state(), &origin, true).ok()
     });
     ctx.data_mut(|data| data.insert_temp(id, (key, frames)));
     frames
@@ -172,8 +173,8 @@ pub(crate) fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &
                 painter.arrow(start, delta, egui::Stroke::new(4.0, t.icons.marker_halo));
                 painter.arrow(start, delta, egui::Stroke::new(2.0, color));
             }
-            if delta.length() > 14. {
-                let center = end + delta.normalized() * 12.;
+            if let Some(dir) = cad_values::Vec2::new(delta.x.into(), delta.y.into()).unit_above(14.) {
+                let center = end + egui::vec2(dir.x as f32, dir.y as f32) * 12.;
                 painter.circle_filled(center, 9., t.panel);
                 painter.circle_stroke(center, 9., egui::Stroke::new(1.5, color));
                 painter.text(center, egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(t.font_small), t.text);

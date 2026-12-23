@@ -821,6 +821,12 @@ impl PreviewState {
 
     fn apply(&mut self, key: u64, job: Job) {
         self.note_fit(self.stream_now, &job);
+        // An Align result is accepted only for its own command key. Its
+        // animation can still paint after the user picks a different frame.
+        // Those later paints must not associate the old pose with the new picks.
+        if job.is_ok() {
+            self.shown_frame_picks = self.frame_picks.clone();
+        }
         // An Align's result is eased to from where its bodies are shown (`step_align`).
         if let Ok(b) = &job
             && b.error.is_none()
@@ -857,7 +863,6 @@ impl PreviewState {
         self.ms = crate::now_ms() - self.started;
         match job {
             Ok(b) => {
-                self.shown_frame_picks = self.frame_picks.clone();
                 self.evaluated = b.evaluated;
                 self.interaction = b.interaction;
                 self.routes = b.routes;
@@ -3341,6 +3346,26 @@ mod tests {
             update(app, ui.ctx());
             assert!(!app.preview.active, "the completed value reaches the scheduler immediately; no dialog clears this preview");
         });
+    }
+
+    #[test]
+    fn align_frame_match_does_not_relabel_an_old_animation_when_picks_change() {
+        use crate::dialogs_align::frames::preview_picks;
+        let mut h = crate::scenario::Harness::new();
+        h.app.start("solid.align");
+        let d = h.app.dialog.as_mut().unwrap();
+        d.extra.insert("match_axes".into(), json!([true, true, true, true, true, true]));
+        d.awaiting_pick = false;
+        d.inputs[2].items = vec![solidcraft_engine::Sel::JointOrigin { name: "First".into() }];
+        let mut pv = PreviewState { frame_picks: preview_picks(&h.app), ..Default::default() };
+        pv.apply(1, Ok(pose()));
+        assert!(pv.keep_pose());
+        h.app.dialog.as_mut().unwrap().inputs[2].items = vec![solidcraft_engine::Sel::JointOrigin { name: "Second".into() }];
+        pv.frame_picks = preview_picks(&h.app);
+        pv.show(1, Ok(pose()));
+        assert!(!pv.keep_pose());
+        pv.apply(2, Err("invalid alignment".into()));
+        assert!(!pv.active);
     }
 
     #[test]

@@ -4699,7 +4699,6 @@ fn feature_body_selection_review_regressions() {
                     axes: None,
                     from_frame: None,
                     to_frame: None,
-                    match_axes: None,
                     angle: None,
                 },
                 Some("LegacyAlign"),

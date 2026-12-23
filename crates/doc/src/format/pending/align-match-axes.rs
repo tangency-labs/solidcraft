@@ -1,3 +1,4 @@
-//! Align saves six optional local movement choices with its two frame picks.
-//! Older designs omit them and keep the normal-only match. The last release
-//! warns on opening the newer format and keeps the fields it cannot read.
+//! Align saves local movement choices as an object in place of its optional
+//! world-axis list. Older designs keep their list and normal-only alignment.
+//! The last release warns and preserves the unread feature without
+//! evaluating a different placement under the older rules.

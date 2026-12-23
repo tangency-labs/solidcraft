@@ -11510,6 +11510,12 @@ fn align_frame_match_keeps_the_key_and_saved_local_choices() {
     let mut full = s.scratch();
     run(&mut full, "solid.align", p.clone());
     assert_bounds(&mut full, "Tab", [26., 10., 5.], [30., 20., 7.]);
+    // The old reader must reject a frame constraint instead of quietly
+    // rebuilding the above tab as a normal-only alignment.
+    let saved: Value = serde_json::from_str(&full.doc.to_json()).unwrap();
+    let axes = &saved["features"][1]["axes"];
+    assert_eq!(axes["match_axes"], p["match_axes"]);
+    assert!(serde_json::from_value::<Vec<solidcraft_doc::Dir>>(axes.clone()).is_err());
     let mut reopened = Session::new(solidcraft_doc::Document::from_json(&full.doc.to_json()).unwrap());
     assert_bounds(&mut reopened, "Tab", [26., 10., 5.], [30., 20., 7.]);
 
@@ -11532,7 +11538,9 @@ fn align_frame_match_keeps_the_key_and_saved_local_choices() {
     let mut rolled = s.scratch();
     run(&mut rolled, "solid.align", p.clone());
     assert_bounds(&mut rolled, "Tab", [-4., 0., 0.], [0., 10., 2.]);
-    for bad in [json!([false, false, false, false, false, false]), json!([true]), json!("x")] {
+    let schema = schemars::schema_for!(crate::schema::align::AlignParams);
+    assert_eq!(schema.as_value()["properties"]["match_axes"]["type"], "array");
+    for bad in [json!([false, false, false, false, false, false]), json!([true]), json!("x"), Value::Null] {
         p["match_axes"] = bad;
         assert!(s.execute("solid.align", &p).is_err());
     }
@@ -11553,7 +11561,13 @@ fn align_frame_match_recomputes_a_linked_turn_and_rejects_parallel_axes() {
         "from_frame":{"occurrence":0,"face":[5,2,2],"x":[1,0,0]},
         "to_frame":{"occurrence":0,"face":[20,2,2],"x":{"reference":{"type":"sketch_line","sketch":sketch,"curve":"direction"}}},
         "match_axes":[true,true,true,true,true,true]});
-    for bad in [json!({"occurrence":0,"frame":{"origin":[20,2,2],"x":[0,0,1],"z":[0,0,1]}}), json!({"occurrence":0,"face":[20,2,2],"x":[0,0,1]})] {
+    let top = solidcraft_doc::joints::face_name_at(&s.doc, &s.model.state(), 0, Vec3::new(20., 2., 2.), false).unwrap();
+    for bad in [
+        json!({"occurrence":0,"frame":{"origin":[20,2,2],"x":[0,0,1],"z":[0,0,1]}}),
+        json!({"occurrence":0,"face":[20,2,2],"x":[0,0,1]}),
+        json!({"occurrence":0,"face":[20,2,2],"x":top}),
+        json!({"occurrence":0,"face":[20,2,2],"x":{"face":[20,2,0]}}),
+    ] {
         let mut attempt = p.clone();
         attempt["to_frame"] = bad;
         let error = s.execute("solid.align", &attempt).unwrap_err().to_string();

@@ -1369,6 +1369,16 @@ impl<'de> Deserialize<'de> for FlangeEdge {
     }
 }
 
+/// A stored Align allows either world travel or source-local frame movement.
+/// Preserve the original array for world travel. Older readers cannot evaluate
+/// the frame form as a normal-only alignment, so they keep the feature unread.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(untagged)]
+pub enum AlignAxes {
+    World(Vec<Dir>),
+    Frame { match_axes: [bool; 6] },
+}
+
 /// One side of an Align by frames (#6257): an origin and a z direction, found again from the
 /// geometry each time the design is evaluated, so the bodies follow it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
@@ -1383,27 +1393,6 @@ pub enum AlignFrame {
 }
 
 impl AlignFrame {
-    /// An explicitly given X must not be discarded in favour of an arbitrary perpendicular.
-    pub fn check_directions(origin: &crate::joints::JointOrigin, doc: &Document, st: &crate::ModelState) -> Result<()> {
-        use crate::joints::{JointOrigin, Snap};
-        let (x, z) = match &origin.snap {
-            Snap::Frame { z, x: Some(x), .. } => (*x, *z),
-            Snap::Point { z, x: Some(x), .. } => (*x, z.unwrap_or(Vec3::Z)),
-            // A literal direction on a linked face or plane is given in its
-            // part's own coordinates. A named secondary reference is already
-            // checked by the joint resolver, including on a later rebuild.
-            snap => {
-                let Some(x) = snap.frame_x() else { return Ok(()) };
-                let local = JointOrigin::new(origin.part(), snap.clone());
-                let m = crate::joints::resolve_origin_as_designed(doc, st, &local)?;
-                (x, Vec3::new(m[2][0], m[2][1], m[2][2]))
-            }
-        };
-        cad_geom::frame::z_frame(z.into(), Some(x.into()))
-            .map_err(|_| DocError::Invalid("Align needs an X direction outside the frame's Z axis".into()))?;
-        Ok(())
-    }
-
     /// Apply identical placement rules to saved body features and one-shot occurrence moves.
     pub fn motion(from: &crate::Mat, to: &crate::Mat, flip: bool, angle: f64, enabled: [bool; 6]) -> Result<crate::Mat> {
         if !enabled.contains(&true) {
@@ -1417,10 +1406,7 @@ impl AlignFrame {
     /// in-plane axes, including when its plane is later repositioned.
     pub fn placement(&self, doc: &Document, st: &crate::ModelState) -> Result<crate::Mat> {
         let id = match self {
-            Self::Origin { origin } => {
-                Self::check_directions(origin, doc, st)?;
-                return crate::joints::resolve_origin_as_designed(doc, st, origin);
-            }
+            Self::Origin { origin } => return crate::joints::resolve_for_align(doc, st, origin, false),
             Self::SketchPoint { sketch, .. } | Self::SketchCurve { sketch, .. } => sketch.0,
         };
         let (p, z) = self.resolve(doc, st)?;
@@ -3011,15 +2997,10 @@ pub enum FeatureKind {
         /// bodies follow. Replaces `to`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to_plane: Option<PlaneRef>,
-        /// Point-to-point alignment: the directions the offset moves along (the chosen world
-        /// X/Y/Z axes in the frame of the bodies being moved). `None`: all three axes, the
-        /// offset in full.
+        /// Chosen world directions for a point move, or six source-local switches
+        /// (translations then turns in X/Y/Z order) for matching complete frames.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        axes: Option<Vec<Dir>>,
-        /// Match both reference frames. These are allowed movements in the source
-        /// frame: three translations then three turns, in X/Y/Z order.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        match_axes: Option<[bool; 6]>,
+        axes: Option<AlignAxes>,
         /// A frame on the bodies (#6257), found again on every evaluation: its origin and z are
         /// the `from` point and normal. Replaces `from`, `from_normal` and `from_plane`.
         #[serde(default, skip_serializing_if = "Option::is_none")]

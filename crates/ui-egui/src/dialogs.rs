@@ -5933,17 +5933,12 @@ pub(crate) fn align_components(app: &SolveApp, d: &Dialog) -> Result<Vec<Vec<u64
         _ => None,
     };
     let mut paths = occurrence_paths(s, sels(d, 0));
-    if crate::dialogs_align::frames::enabled(d) {
-        if paths.is_empty()
-            && let Some(Sel::Occurrence { path }) = sels(d, 1).first()
-        {
-            paths.push(path.clone());
-        }
-        if let Some(Sel::Occurrence { path }) = sels(d, 2).first()
-            && paths.iter().any(|m| path.starts_with(m))
-        {
-            return Err(tr!("ui.align_faces_same_part").into());
-        }
+    let matching = crate::dialogs_align::frames::enabled(d);
+    if matching
+        && paths.is_empty()
+        && let Some(Sel::Occurrence { path }) = sels(d, 1).first()
+    {
+        paths.push(path.clone());
     }
     if paths.is_empty() {
         let body = body_of(1).ok_or("select components first")?;
@@ -5955,6 +5950,12 @@ pub(crate) fn align_components(app: &SolveApp, d: &Dialog) -> Result<Vec<Vec<u64
             crate::occurrence_drag::placement_of(app, &body)
         };
         paths.push(path.ok_or_else(|| tr!("ui.align_faces_not_a_part").to_string())?);
+    }
+    if matching
+        && let Some(Sel::Occurrence { path }) = sels(d, 2).first()
+        && paths.iter().any(|m| path.starts_with(m))
+    {
+        return Err(tr!("ui.align_faces_same_part").into());
     }
     if let Some(target) = body_of(2)
         && paths.iter().any(|path| crate::occurrence_drag::moving_bodies(app, path, &[]).binary_search(&target).is_ok())

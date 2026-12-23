@@ -186,8 +186,7 @@ pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let world = |key: &str| -> Result<_> {
             let origin = super::super::joints::origin_param(s, p.get(key), cmd)?;
-            solidcraft_doc::AlignFrame::check_directions(&origin, &s.doc, &s.model.state()).map_err(|e| bad(cmd, e.to_string()))?;
-            s.placed_document().origin_world(&s.model.state(), &origin).map_err(|e| bad(cmd, e.to_string()))
+            solidcraft_doc::joints::resolve_for_align(&s.placed_document(), &s.model.state(), &origin, true).map_err(|e| bad(cmd, e.to_string()))
         };
         let angle = if p.get("angle").is_some() {
             let e = crate::params::expr(p, "angle").ok_or_else(|| bad(cmd, "expected an angle in degrees or an expression"))?;
