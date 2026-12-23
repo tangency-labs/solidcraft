@@ -198,6 +198,39 @@ fn a_box_bounds_class_and_counts() {
     assert_eq!(b.solid_count().unwrap(), 1);
 }
 
+/// #36483: a point above a turned body's flat top is outside, though the ray fired from it
+/// passes a rim within tolerance. The cylinder has radius 2 and height 1 and is turned 1.1 rad
+/// about the axis (2, -1, 3). In the cylinder's own frame the ray along world x has the
+/// direction d, the x axis turned back; d's z is about -0.004, so it falls slowly. Each point is
+/// 3.5 back along d from a point `over` above the rim where d leaves the wall radially, so it
+/// is `over` + 3.5 |d.z|, about 0.014, above the top plane, and so outside. The ray meets the
+/// top plane only after it has passed the rim, beyond the radius.
+#[test]
+fn a_point_above_a_turned_top_is_outside_though_its_ray_passes_the_rim() {
+    all_fixes();
+    let axis = [2.0, -1.0, 3.0];
+    let turn = solidcore_ops::affine::rotation([0.0; 3], axis, 1.1).unwrap();
+    let back = solidcore_ops::affine::rotation([0.0; 3], axis, -1.1).unwrap();
+    let [dx, dy, dz] = solidcore_ops::affine::apply_point(&back, [1.0, 0.0, 0.0]);
+    assert!(dz < -0.004 && dz > -0.0041, "{dz}");
+    let radial = (dx * dx + dy * dy).sqrt();
+    let (qx, qy) = (2.0 * dx / radial, 2.0 * dy / radial);
+    let body = make_cylinder([0.0; 3], 2.0, 1.0).unwrap();
+    body.transform(&turn).unwrap();
+    for over in [5e-6, 1.2e-5, 1.5e-5, 1.8e-5, 5e-5, 1e-3] {
+        let p = [qx - 3.5 * dx, qy - 3.5 * dy, 1.0 + over - 3.5 * dz];
+        let turned = solidcore_ops::affine::apply_point(&turn, p);
+        assert_eq!(
+            body.classify_point(turned).unwrap(),
+            PointClass::Outside,
+            "{over}"
+        );
+    }
+    // the middle of the body is still inside
+    let middle = solidcore_ops::affine::apply_point(&turn, [0.0, 0.0, 0.5]);
+    assert_eq!(body.classify_point(middle).unwrap(), PointClass::Inside);
+}
+
 /// Many points at once classify as each does alone, in order, a point that is not finite
 /// refused in its place; a batch of only such points is refused point by point.
 #[test]

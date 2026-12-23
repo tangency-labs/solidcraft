@@ -149,6 +149,9 @@ pub enum QueryFailure {
     /// into another ring ([`crate::query::poly::PolyBrep::link_radials`] given an edge
     /// that already had radials). [`ErrorKind::InvalidInput`].
     PolyRadialRingNotClosed,
+    /// The ray fired to classify a point meets one face only, on that face's boundary (within
+    /// tolerance): which side it crosses to is not certain. Class `failed`.
+    HitOnFaceBoundary,
     /// The ray fired to classify a point reaches the edge it hits in the surface of one of the
     /// edge's faces: stepping back from the hit runs on the boundary between two of the edge's
     /// sectors, so neither holds the ray. Class `failed`.
@@ -220,6 +223,7 @@ impl QueryFailure {
             | Self::PolyLoopEmpty
             | Self::PolyLoopNotClosed
             | Self::PolyRadialRingNotClosed
+            | Self::HitOnFaceBoundary
             | Self::RayAlongFace
             | Self::RegionNotFound
             | Self::RegionWithoutShells
@@ -272,6 +276,7 @@ impl QueryFailure {
             | Self::NoLoopClassifies
             | Self::NoLoopTouches
             | Self::NoStationDropped
+            | Self::HitOnFaceBoundary
             | Self::RayAlongFace
             | Self::RegionNotFound
             | Self::RegionWithoutShells
@@ -365,6 +370,9 @@ impl core::fmt::Display for QueryFailure {
             Self::PolyRadialRingNotClosed => {
                 f.write_str("the poly edge's radial ring does not lead back to it")
             }
+            Self::HitOnFaceBoundary => {
+                f.write_str("the ray meets one face only, on the face's boundary")
+            }
             Self::RayAlongFace => f.write_str(
                 "the ray reaches the edge it hits in the surface of one of the edge's faces",
             ),
@@ -440,6 +448,7 @@ pub(super) mod tests {
             (QueryFailure::NoLoopClassifies, ErrorKind::Failed),
             (QueryFailure::NoLoopTouches, ErrorKind::Failed),
             (QueryFailure::NoStationDropped, ErrorKind::Failed),
+            (QueryFailure::HitOnFaceBoundary, ErrorKind::Failed),
             (QueryFailure::RayAlongFace, ErrorKind::Failed),
             (QueryFailure::RegionNotFound, ErrorKind::Failed),
             (QueryFailure::RegionWithoutShells, ErrorKind::Failed),
@@ -524,6 +533,7 @@ pub(super) mod tests {
             (F::NoFoot, SM_ERR, K::Failed),
             (F::SteppedOffOnFirstStep, SM_ERR, K::Failed),
             (F::TangentAlongEdge, SM_ERR, K::Failed),
+            (F::HitOnFaceBoundary, SM_ERR, K::Failed),
             (F::RayAlongFace, SM_ERR, K::Failed),
             (F::RegionWithoutShells, SM_ERR, K::Failed),
             (F::NoEdgeGiven, SM_ERR_NULL_POINTER, K::InvalidInput),

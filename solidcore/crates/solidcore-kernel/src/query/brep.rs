@@ -1726,6 +1726,7 @@ impl<'a> BrepQuery<'a> {
             direction,
             tolerance,
             limit,
+            None,
             |b, point, options| {
                 solve_mutable_brep_point_kept(
                     k,
@@ -1942,7 +1943,10 @@ impl<'a> BrepQuery<'a> {
     /// lies on (`BrepPointSolve`, `SM_SO_INTERSECT`, single solution) is the answer when
     /// there is one. Otherwise the region: the only one when there is one, else the
     /// region a ray fire ([`bp2::ray_fire`]) from the point finds along `+x` (then `-x`
-    /// when that fails), then `+y`/`-y`, then `+z`/`-z` while none was found. The ray
+    /// when that fails), then `+y`/`-y`, then `+z`/`-z` while none was found. A ray whose
+    /// nearest hit is on one face only, on that face's boundary within tolerance, is passed
+    /// over for the next; when every ray fails and one did for this, they are fired again
+    /// with such hits taken. The ray
     /// fires may make missing UV trim curves on `b` (upstream's `const` method makes them
     /// too); a caller holding the B-rep shared classifies on a copy.
     ///
@@ -2079,7 +2083,9 @@ impl<'a> BrepQuery<'a> {
             self.cylinders.get_or_init(|| c)
         };
         let rays = classify_rays(cylinders, point, point_zone_tol_3d);
-        let mut fire = |direction: Vec3| -> Result<Option<Option<RegionId>>> {
+        let mut fire = |direction: Vec3,
+                        boundary_hit: Option<&mut bool>|
+         -> Result<Option<Option<RegionId>>> {
             let b = target.mutable()?;
             let fired = self.cache(k, b).and_then(|cache| {
                 let bbox = self.bounding_box(k, b)?;
@@ -2091,6 +2097,7 @@ impl<'a> BrepQuery<'a> {
                     direction,
                     point_zone_tol_3d,
                     None,
+                    boundary_hit,
                     |b, point, options| {
                         solve_mutable_brep_point_kept(
                             k,
@@ -2106,13 +2113,21 @@ impl<'a> BrepQuery<'a> {
             });
             Ok(native_failure(fired)?.map(|r| r.region))
         };
+        // (not upstream, solidcraft#36483) first only rays whose nearest hit is certain; where
+        // none is, and some were refused for that alone, the rays again with every hit taken
         let mut region = None;
-        for (forward, backward) in rays {
-            region = match fire(forward)? {
-                Some(r) => r,
-                None => fire(backward)?.flatten(),
-            };
-            if region.is_some() {
+        let mut refused = false;
+        for certain_only in [true, false] {
+            for &(forward, backward) in &rays {
+                region = match fire(forward, certain_only.then_some(&mut refused))? {
+                    Some(r) => r,
+                    None => fire(backward, certain_only.then_some(&mut refused))?.flatten(),
+                };
+                if region.is_some() {
+                    break;
+                }
+            }
+            if region.is_some() || !refused {
                 break;
             }
         }

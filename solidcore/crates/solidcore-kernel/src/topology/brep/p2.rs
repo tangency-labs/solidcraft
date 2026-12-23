@@ -115,7 +115,9 @@ use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::brep::{self as qbrep, BoundingBoxOptions};
 use crate::query::edge as qedge;
 use crate::query::face::p1 as qface1;
-use crate::query::face::p2::{curve_on_classify_mut, CurveOnClassifyBrep};
+use crate::query::face::p2::{
+    curve_on_classify_mut, point_classify, CurveOnClassifyBrep, PointClassifyOptions,
+};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::trim_srf_cache::TrimSrfCache;
 use crate::topology::brep::p1;
@@ -2335,10 +2337,17 @@ pub(crate) fn ray_fire_with_solver<'e>(
         direction,
         ray_zone_tol_3d,
         answer_limit,
+        None,
         solve,
     )
 }
 
+/// [`ray_fire_with_solver`] with the B-rep's box given. With `boundary_hit` (not upstream,
+/// solidcraft#36483) a hit on one face only that lies on that face's boundary within
+/// tolerance is refused ([`QueryFailure::HitOnFaceBoundary`], and the flag set): a face takes
+/// hits a tolerance beyond its edges, so such a ray may only pass by the face, and sectoring
+/// it by that face alone says nothing certain about the region the ray starts in.
+#[allow(clippy::too_many_arguments)] // one upstream routine
 pub(crate) fn ray_fire_with_bbox_and_solver<'e>(
     k: &Kernel,
     b: impl Into<BrepEdit<'e>>,
@@ -2347,6 +2356,7 @@ pub(crate) fn ray_fire_with_bbox_and_solver<'e>(
     direction: Vec3,
     ray_zone_tol_3d: f64,
     answer_limit: Option<f64>,
+    boundary_hit: Option<&mut bool>,
     solve: impl FnOnce(
         BrepEdit<'_>,
         Point3,
@@ -2470,6 +2480,19 @@ pub(crate) fn ray_fire_with_bbox_and_solver<'e>(
         }
     }
 
+    // Not upstream (solidcraft#36483): see the function's documentation. A hit that two faces
+    // share is an edge or a vertex by now, and classified by it.
+    if let (Some(flag), PointClassType::Face, Some(EntityRef::Face(f))) = (
+        boundary_hit,
+        intersection.point_class(),
+        intersection.object(),
+    ) {
+        if hit_on_boundary(k, b.edit()?, f, intersection.uv_param(), ray_zone_tol_3d)? {
+            *flag = true;
+            return Err(SolidError::query(OP, QueryFailure::HitOnFaceBoundary));
+        }
+    }
+
     // Not upstream (#22582): a ray that grazes a curved edge says nothing about the edge's
     // sectors, and the next ray is fired instead.
     if let (PointClassType::Edge, Some(EntityRef::Edge(e))) =
@@ -2518,6 +2541,34 @@ pub(crate) fn ray_fire_with_bbox_and_solver<'e>(
         region,
         intersection,
     })
+}
+
+/// Whether `uv` of face `f` is on one of the face's edges or vertices within the tolerances
+/// the ray's hits are accepted at. A classification the kernel cannot make says no.
+///
+/// # Errors
+///
+/// Cancellation and port errors of the classification.
+fn hit_on_boundary(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    uv: Point2,
+    ray_zone_tol_3d: f64,
+) -> Result<bool> {
+    let mut pc = PointClassification::new(ray_zone_tol_3d);
+    let options = PointClassifyOptions {
+        src_zone_tol_3d: ray_zone_tol_3d,
+        do_boundary_intersections: true,
+        use_uv_classification: true,
+        ..PointClassifyOptions::default()
+    };
+    let classified = native_failure(point_classify(k, b, f, uv, &mut pc, options))?;
+    Ok(classified.is_some()
+        && matches!(
+            pc.point_class(),
+            PointClassType::Edge | PointClassType::Vertex
+        ))
 }
 
 /// Whether `ray` (a unit direction) meets edge `e` of `b` at its curve parameter `t` too close
