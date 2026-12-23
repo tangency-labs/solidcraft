@@ -20957,3 +20957,65 @@ fn a_capsule_notched_at_its_rim_keeps_the_rim_bridged() {
         );
     }
 }
+
+/// solidcraft#38060: a 30 x 12 x 5 block cut 1 deep over x 6..21 from `film` off y = 0 out past
+/// y = 12, with round holes of radius 1.5 through it, shelled 0.3 inward open at the bottom. The
+/// top is one face, its two sides joined by a strip `film` wide; moved in it comes apart into the
+/// two, and a hole in either was refused.
+///
+/// The solid is `1800 - 15 (12 - film)` less `pi 1.5^2` times 5 for a hole beside the cut and 4
+/// for one in its floor. The cavity is `29.4 * 11.4 * 4.7` less the cut grown by the wall, 15.6
+/// long, 1 deep and the cavity's whole 11.4 wide, less `pi 1.8^2` times 4.7 or 3.7 a hole.
+#[test]
+#[allow(clippy::disallowed_methods)] // the closed form, not ops geometry
+fn a_top_joined_by_a_thin_strip_shells_with_holes() {
+    all_fixes();
+    let wall = 0.3;
+    let mut failures = Vec::new();
+    let sides: [&[[f64; 2]]; 6] = [
+        &[],
+        &[[26.0, 6.0]],
+        &[[3.0, 6.0]],
+        &[[3.0, 6.0], [26.0, 6.0]],
+        &[[25.0, 3.5], [25.0, 8.5], [3.0, 6.0]],
+        &[[13.0, 6.0], [26.0, 6.0]],
+    ];
+    for film in [1.1e-5, 1.5e-5, 5.0e-5, 1.0e-3] {
+        for holes in sides {
+            let what = format!("strip {film}, holes {holes:?}");
+            let mut b = make_box([0.0; 3], [30.0, 12.0, 5.0]).unwrap();
+            let tool = make_box([6.0, film, 4.0], [15.0, 12.0, 5.0]).unwrap();
+            b = crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let mut solid = 1800.0 - 15.0 * (12.0 - film);
+            let mut cavity = 29.4 * 11.4 * 4.7 - 15.6 * 11.4;
+            for &[x, y] in holes {
+                let tool = make_cylinder([x, y, -1.0], 1.5, 8.0).unwrap();
+                b = crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap();
+                let less = if (6.0..21.0).contains(&x) { 1.0 } else { 0.0 };
+                solid -= PI * 2.25 * (5.0 - less);
+                cavity -= PI * 3.24 * (4.7 - less);
+            }
+            assert!(rel(volume(&b), solid) < 1e-9, "{what}: {}", volume(&b));
+            let o = order(&b);
+            let open = face(&b, &o, |bx| {
+                bx.min().z.abs() < 1e-8 && bx.max().z.abs() < 1e-8
+            });
+            if let Err(e) = shell(&b, &o, &[open], -wall) {
+                failures.push(format!("{what}: {e}"));
+                continue;
+            }
+            let (got, want) = (volume(&b), solid - cavity);
+            if rel(got, want) > 1e-8
+                || !b.is_manifold_solid().unwrap()
+                || b.check(crate::CheckLevel::All).unwrap().failures > 0
+            {
+                failures.push(format!("{what}: {got} {want}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

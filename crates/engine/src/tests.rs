@@ -2321,6 +2321,7 @@ mod rounded_loft_face;
 mod seam_point_follows_height_saved;
 mod shell_lost_pocket_saved;
 mod shell_lost_top_saved;
+mod shell_strip_beside_hole_saved;
 mod solid_sweep_saved;
 mod sphere_lens;
 mod spiral_join;
