@@ -122,7 +122,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "measure?: bool (include body measurements); sketch_counts?: bool (each sketch also gives its plane and its number of points and constraints); \
              timeline?: true (default) | \"summary\" (each feature as id, name, type, with error, warning, suppressed and rolled_back only when set) | false (left out); \
-             bodies?: true (default) | \"names\" (only the body names, nothing measured) | false (left out); \
+             bodies?: true (default; each body with visible, false when it is hidden itself, by a placement above it, by its Browser folder or by an Isolate) | \
+             \"names\" (only the body names, nothing measured) | false (left out); \
              limit?: integer (>=1, at most this many entries in bodies and in timeline; adds bodies_total, bodies_truncated, timeline_total, timeline_truncated, offset and truncated); \
              offset?: integer (>=0, skip this many entries first in bodies and in timeline)",
         ),
