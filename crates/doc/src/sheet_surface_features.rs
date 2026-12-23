@@ -1764,6 +1764,7 @@ impl SurfaceSheet {
                 tails: (Tail::Keep, Tail::Keep),
                 relief: (Relief::None, Relief::None),
                 k_factor: None,
+                keeps_overhang: [[false; 2]; 2],
             };
             // Its sides carry on the edges beside it on the part's surfaces: the plate's and the
             // flange's surfaces unfolded about the sharp, each side runs straight on from the
@@ -2105,6 +2106,7 @@ impl SurfaceSheet {
             tails: (Tail::Keep, Tail::Keep),
             relief: (Relief::None, Relief::None),
             k_factor: None,
+            keeps_overhang: [[false; 2]; 2],
         };
         let flat_area = dev.panels.iter().map(|p| p.as_ref().map_or(0.0, |p| p.region.area())).collect();
         // The sheet's cuts across joints, each drawn in the chart of a panel it reaches, in this
@@ -3302,6 +3304,9 @@ impl SurfaceSheet {
                     b.ends = ZoneEnds { near: (l - b.ends.near.1, l - b.ends.near.0), far: (l - b.ends.far.1, l - b.ends.far.0) };
                     b.tails = (b.tails.1, b.tails.0);
                     b.relief = (b.relief.1, b.relief.0);
+                    for ends in &mut b.keeps_overhang {
+                        ends.reverse();
+                    }
                 }
                 JointKind::Seam => {
                     turn(&mut j.a, 0.0);
@@ -4237,6 +4242,7 @@ impl SurfaceSheet {
             tails: (Tail::Keep, Tail::Keep),
             relief: (Relief::None, Relief::None),
             k_factor: None,
+            keeps_overhang: [[false; 2]; 2],
         };
         let panel = self.add_panel("hem", &edge, a + d * inset.0, d, len, leg, bend);
         // Where it meets another hem at a corner of the panel, the two are each the sheet carried
@@ -6009,6 +6015,7 @@ mod tests {
                 tails: (Tail::Keep, Tail::Keep),
                 relief: (Relief::None, Relief::None),
                 k_factor: None,
+                keeps_overhang: [[false; 2]; 2],
             })
         };
         let first_edge = Seg2::Line { a: Vec2::new(120.0, -40.0), b: Vec2::new(120.0, 0.0) };
@@ -6642,6 +6649,7 @@ mod tests {
             tails: (Tail::Keep, Tail::Keep),
             relief: (Relief::None, Relief::None),
             k_factor: None,
+            keeps_overhang: [[false; 2]; 2],
         };
         let sheet = Sheet {
             thickness: 2.0,

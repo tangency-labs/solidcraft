@@ -11043,6 +11043,22 @@ mod dome_emboss {
         assert_eq!(classes, [PointClass::Inside, PointClass::Outside]);
     }
 
+    /// An emboss that takes the slab cropped under its profiles names the offset family in its saved
+    /// tag, as one that offsets the whole face does (#34218): the slab is an offset of the face's
+    /// pieces, so a build whose offset makes another evaluates the emboss again. The dome's face
+    /// reaches its pole, where it cannot be offset whole, so an emboss that builds on it took the
+    /// cropped slab.
+    #[test]
+    fn an_emboss_with_a_cropped_slab_names_the_offset_family() {
+        let mut s = dome();
+        let side = json!({"origin": [0, -60, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+        let at = nearest_on(&s, "Dome", Vec3::new(0.0, -20.0, 10.0));
+        let added = emboss_mark(&mut s, side, &[[-3.0, 8.0], [3.0, 12.0]], "Dome", at).unwrap();
+        assert!(added > 0.0, "{added}");
+        let tag = s.model.results.last().and_then(|r| r.result_tag()).unwrap_or_default();
+        assert!(tag.iter().any(|(family, _)| *family == "offset"), "{tag:?}");
+    }
+
     /// Over the pole, the dome's emboss is refused by name.
     #[test]
     fn an_emboss_over_a_dome_s_pole_is_refused_by_name() {
@@ -11372,4 +11388,102 @@ fn a_nut_chamfer_revolved_about_any_origin_on_the_prisms_axis_cuts_the_same_body
         let v = volume(&mut s);
         assert!(rel(v, want) < 1e-9, "origin {origin}: {v} vs {want}");
     }
+}
+
+/// The bodies of #28150: `post` (radius 8, z -3..9) shown, with `bottom_plate` (60 x 60 x 5, z
+/// -8..-3) under it and `top_plate` (z 30..35) above it, both hidden. The sketch `Pin`, a circle
+/// of radius 3, lies on XY inside `post`.
+fn a_post_between_hidden_plates() -> Session {
+    let mut s = Session::default();
+    for (name, z) in [("bottom_plate", -8), ("top_plate", 30)] {
+        run(&mut s, "solid.box", json!({"corner": [-30, -30, z], "length": 60, "width": 60, "height": 5, "body_name": name}));
+    }
+    run(&mut s, "solid.cylinder", json!({"radius": 8, "height": 12, "base": [0, 0, -3], "axis": "Z", "operation": "new", "body_name": "post"}));
+    run(&mut s, "browser.visibility", json!({"items": ["bottom_plate", "top_plate"], "visible": false}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pin"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// The bodies and whether each is shown.
+fn shown_bodies(s: &Session) -> Vec<(String, bool)> {
+    s.model.state().bodies.iter().map(|b| (b.name.clone(), s.body_visible(&b.name))).collect()
+}
+
+/// #28150: a Join at All takes in hidden bodies too. The shown `post` goes into the hidden
+/// `bottom_plate`, which keeps its name: the joined body is shown, so the body worked on does not
+/// vanish. Undo hides the plate again.
+#[test]
+fn a_join_that_takes_a_shown_body_into_a_hidden_one_stays_shown() {
+    let mut s = a_post_between_hidden_plates();
+    let before = shown_bodies(&s);
+    run(&mut s, "solid.extrude", json!({"sketch": "Pin", "distance": 26, "direction": "symmetric", "operation": "join", "all_bodies_touched": true}));
+    assert_eq!(shown_bodies(&s), [("bottom_plate".to_string(), true), ("top_plate".to_string(), false)]);
+    // The pin (z -13..13) sticks 5 out of the plate and 4 out of the post, which stands on it.
+    let pi = std::f64::consts::PI;
+    let want = 60.0 * 60.0 * 5.0 + pi * 64.0 * 12.0 + pi * 9.0 * (5.0 + 4.0);
+    let got = solidcraft_kernel::measure(&s.model.state().body("bottom_plate").unwrap().body).unwrap().volume;
+    assert!((got - want).abs() < 1e-6 * want, "{got} vs {want}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(shown_bodies(&s), before);
+}
+
+/// A hidden body a Join adds to without taking in a shown one stays hidden (#28150): this pin
+/// goes down into `bottom_plate` beside `post`.
+#[test]
+fn a_join_into_a_hidden_body_alone_leaves_it_hidden() {
+    let mut s = a_post_between_hidden_plates();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Apart"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [20, 0], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    let before = shown_bodies(&s);
+    run(&mut s, "solid.extrude", json!({"sketch": "Apart", "distance": -10, "operation": "join", "all_bodies_touched": true}));
+    assert_eq!(shown_bodies(&s), before);
+}
+
+/// An edit that makes a Join reach a hidden body shows the joined body as a new Join does. One
+/// that changes a Join already in that body leaves it as it is: hidden since, it stays hidden,
+/// also with the history rolled back to the Join, as the Extrude window edits it (#28150).
+#[test]
+fn an_edited_join_shows_a_hidden_body_only_when_it_newly_takes_in_a_shown_one() {
+    let edit = |s: &mut Session, distance: i64| {
+        let params = json!({"sketch": "Pin", "distance": distance, "direction": "symmetric", "operation": "join", "all_bodies_touched": true});
+        run(s, "timeline.redefine", json!({"feature": "Ext", "command": "solid.extrude", "params": params}));
+    };
+    for rolled_back in [false, true] {
+        let mut s = a_post_between_hidden_plates();
+        // 4 long: inside the post, clear of the plate.
+        run(
+            &mut s,
+            "solid.extrude",
+            json!({"sketch": "Pin", "distance": 4, "direction": "symmetric", "operation": "join", "all_bodies_touched": true, "name": "Ext"}),
+        );
+        let at = s.doc.features.iter().position(|f| f.name == "Ext").unwrap();
+        let edited = |s: &mut Session, distance: i64| {
+            if rolled_back {
+                run(s, "timeline.roll_to", json!({"position": at}));
+            }
+            edit(s, distance);
+            run(s, "timeline.roll_to", json!({}));
+        };
+        assert!(!s.body_visible("bottom_plate"));
+        edited(&mut s, 26);
+        assert_eq!(shown_bodies(&s), [("bottom_plate".to_string(), true), ("top_plate".to_string(), false)], "rolled back: {rolled_back}");
+        run(&mut s, "browser.visibility", json!({"items": ["bottom_plate"], "visible": false}));
+        edited(&mut s, 28);
+        assert!(!s.body_visible("bottom_plate"), "hidden since, rolled back: {rolled_back}");
+        // 80 long newly takes in the hidden top plate, but no shown body: still hidden.
+        edited(&mut s, 80);
+        assert_eq!(shown_bodies(&s), [("bottom_plate".to_string(), false)], "newly took in a hidden body, rolled back: {rolled_back}");
+    }
+}
+
+/// A Combine Join is a Join too (#28150): the shown tool goes into the hidden target, which keeps
+/// its name, and the joined body is shown.
+#[test]
+fn a_combine_join_of_a_shown_tool_into_a_hidden_target_shows_the_result() {
+    let mut s = a_post_between_hidden_plates();
+    run(&mut s, "solid.combine", json!({"target": "bottom_plate", "tools": ["post"], "operation": "join"}));
+    assert_eq!(shown_bodies(&s), [("bottom_plate".to_string(), true), ("top_plate".to_string(), false)]);
 }

@@ -9008,6 +9008,91 @@ fn a_torus_cut_a_hair_inside_its_seams_tangency_keeps_its_half() {
     }
 }
 
+/// solidcraft#31834: a torus about Z (R 30000, r 8000) and a block whose base, square to the axis,
+/// passes g = 1e-4 below the torus's top circle. The plane crosses the tube at rho = R -+ h, h =
+/// sqrt(g (2 r - g)) = 1.26491, so it cuts the torus in two circles, and the block holds the thin
+/// ring between them. The meridian's two crossings with the plane are 5.6e-5 of the meridian's
+/// interval apart, and were called one (within 1e-4 of it): one circle was lost, and both the
+/// intersection and the difference were refused. The same bodies turned, and turned far from the
+/// origin, are cut alike.
+///
+/// The ring is the tube's circular segment turned about the axis (Pappus: the segment is
+/// symmetric about rho = R), V = 2 pi R r^2 (x - sin x) / 2 with x = 2 asin(h / r) and g = 8000 -
+/// 7999.9999 as the block's base has it: 31.790682487395287. What the cut takes off the torus,
+/// 2 pi^2 R r^2 = 37899280900183.137, is read to the rounding of that volume (0.0078 a place).
+/// The ring's own volume is the difference of two faces' of 1.5e9 each and reads only to about
+/// 1e-3 of it, so the ring is proved by its two faces, the two circles and its middle instead.
+///
+/// The same plane 1.2e-5 below the top is within the intersection tolerance (2e-5) of the torus
+/// all over the ring, which no boolean can place: the torus is left whole, as before, its one
+/// face and all of its volume (the ring there would be 1.32151, by the same formula).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_plane_a_hair_below_a_large_toruss_top_cuts_its_ring() {
+    all_fixes();
+    let (major, r, base) = (30000.0, 8000.0, 7999.9999);
+    let (ring, whole) = (31.790_682_487_395_287, 37_899_280_900_183.137);
+    let depth: f64 = r - base;
+    let h = (depth * (2.0 * r - depth)).sqrt();
+    let turn = |angle| solidcore_ops::affine::rotation([0.0; 3], [1.0, 2.0, 3.0], angle).unwrap();
+    let cut = |at: [f64; 3], turned: bool, base: f64, op: BooleanOp| {
+        let torus = solidcore_ops::make_torus(at, major, r).unwrap();
+        let corner = [at[0] - 4e4, at[1] - 4e4, at[2] + base];
+        let block = make_box(corner, [8e4, 8e4, 1e4]).unwrap();
+        if turned {
+            torus.transform(&turn(0.7)).unwrap();
+            block.transform(&turn(0.7)).unwrap();
+        }
+        boolean(torus, block, op).unwrap_or_else(|e| panic!("{at:?} {turned} {base} {op:?}: {e}"))
+    };
+    let far = [1e5, -2e5, 5e4];
+    for (at, turned) in [([0.0; 3], false), ([0.0; 3], true), (far, true)] {
+        for op in [BooleanOp::Intersect, BooleanOp::Subtract] {
+            let what = format!("{at:?} {turned} {op:?}");
+            let d = cut(at, turned, base, op).unwrap_or_else(|| panic!("{what}: nothing left"));
+            assert!(d.is_manifold_solid().unwrap(), "{what}");
+            assert_eq!(d.check(CheckLevel::All).unwrap().failures, 0, "{what}");
+            assert_eq!(d.solid_count().unwrap(), 1, "{what}");
+            // the ring's two faces; the rest is the plane's ring and the tube either side of its
+            // seam round the torus's outside
+            let kept = op == BooleanOp::Intersect;
+            assert_eq!(d.counts().unwrap()[0], if kept { 2 } else { 3 }, "{what}");
+            if !kept {
+                let taken = whole - volume(&d);
+                assert!((taken - ring).abs() <= 0.1, "{what}: {taken} {ring}");
+            }
+            if turned {
+                d.transform(&turn(-0.7)).unwrap();
+            }
+            // the middle of the ring at the top of the tube: in the ring, gone from the rest
+            let middle = [at[0], at[1] - major, at[2] + 0.5 * (base + r)];
+            let class = d.classify_point(middle).unwrap();
+            assert_eq!(class == PointClass::Inside, kept, "{what}: {class:?}");
+            // a circle at each crossing, h either side of R: a vertex on each
+            let (_, brep) = common::kernel_copy(&d);
+            let off: Vec<f64> = brep
+                .vertices()
+                .ids()
+                .map(|v| brep.vertex(v).unwrap().point)
+                .filter(|p| (p.z - at[2] - base).abs() < 1e-8)
+                .map(|p| det::hypot(p.x - at[0], p.y - at[1]) - major)
+                .collect();
+            for side in [-h, h] {
+                assert!(
+                    off.iter().any(|x| (x - side).abs() < 1e-5),
+                    "{what}: no vertex {side} off {major}: {off:?}"
+                );
+            }
+        }
+    }
+    let thin = r - 1.2e-5;
+    assert!(cut([0.0; 3], false, thin, BooleanOp::Intersect).is_none());
+    let left = cut([0.0; 3], false, thin, BooleanOp::Subtract).unwrap();
+    // (the ring there is 1.32, so losing it would show)
+    assert!((volume(&left) - whole).abs() <= 0.1);
+    assert_eq!(left.counts().unwrap()[0], 1);
+}
+
 /// The blind coaxial cut in issue #29913 leaves one connected solid. Its two cylinder walls,
 /// two full discs and top annulus make five faces. Four circles and two cylinder seams make
 /// six edges and put one vertex on each circle.
@@ -17544,4 +17629,109 @@ fn a_boolean_whose_new_edge_use_finds_no_radial_sector_names_it() {
     );
     assert_eq!(other.name(), "Status", "{other:?}");
     assert_eq!(other.to_string(), "solidcore failed (status 1001)");
+}
+
+/// Stacked B-spline extrusions sharing the same generator domain must merge across their seam
+/// even when an end control leg is short enough that the 2% cover-domain pad would push the
+/// polynomial continuation past a fold (`cover_coincident_surface_deferring_trims`).
+#[test]
+fn stacked_bspline_extrusions_with_short_end_leg_merge_without_spurious_continuation_fold() {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+
+    all_fixes();
+    // tan(1.5°) without trig in ops tests (docs/layers.md §4).
+    let slope = 0.026_185_921_565_859_996_f64;
+    let b_coeff = (30.0 - 40.0 * slope) / 1600.0;
+    let mut knots = vec![0.0; 4];
+    for i in 1..=8_i32 {
+        knots.push(f64::from(i) / 18.0);
+    }
+    knots.extend([0.5, 0.5, 0.5]);
+    for i in 10..=17_i32 {
+        knots.push(f64::from(i) / 18.0);
+    }
+    knots.extend([1.0; 4]);
+    assert_eq!(knots.len(), 27);
+
+    let profile = |z: f64, leg: f64| -> Vec<Curve> {
+        let mut left: Vec<[f64; 4]> = (0..23_i32)
+            .map(|i| {
+                let x = -40.0 + 40.0 * f64::from(i) / 22.0;
+                let y = 30.0 + slope * x - b_coeff * x * x;
+                [x, y, z, 1.0]
+            })
+            .collect();
+        left[11] = [
+            0.5 * (left[10][0] + left[12][0]),
+            0.5 * (left[10][1] + left[12][1]),
+            z,
+            1.0,
+        ];
+        left[21] = [
+            left[22][0] + leg * (left[21][0] - left[22][0]),
+            left[22][1] + leg * (left[21][1] - left[22][1]),
+            z,
+            1.0,
+        ];
+        let right: Vec<[f64; 4]> = left.iter().rev().map(|p| [-p[0], p[1], z, 1.0]).collect();
+        vec![
+            Curve::Nurbs {
+                degree: 3,
+                points: left,
+                knots: knots.clone(),
+            },
+            Curve::Nurbs {
+                degree: 3,
+                points: right,
+                knots: knots.clone(),
+            },
+            Curve::Line {
+                start: [40.0, 0.0, z],
+                end: [-40.0, 0.0, z],
+            },
+        ]
+    };
+
+    for leg in [1.0, 0.3, 0.1, 0.01] {
+        let lower = extrude(
+            &profile(0.0, leg),
+            [0.0, 0.0, 1.0],
+            21.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let upper = extrude(
+            &profile(21.0, leg),
+            [0.0, 0.0, 1.0],
+            40.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let want_vol = lower.volume(1e-9).unwrap() + upper.volume(1e-9).unwrap();
+        let joined = boolean(lower, upper, BooleanOp::Union).unwrap().unwrap();
+        {
+            let mut k = solidcore::Kernel::default();
+            let mut b = joined.lock();
+            let edges = b.edge_list().to_vec();
+            let verts: Vec<_> = b.vertices().ids().collect();
+            solidcore::topology::brep::p5::remove_topological_joins(&mut k, &mut b, &edges, &verts)
+                .unwrap();
+        }
+        let faces = joined.lock().face_list().len();
+        assert_eq!(
+            faces, 5,
+            "leg={leg}: expected 5 merged faces after remove_topological_joins, got {faces}"
+        );
+        let got_vol = joined.volume(1e-9).unwrap();
+        assert!(
+            (got_vol - want_vol).abs() <= 1e-7 * want_vol,
+            "leg={leg}: volume {got_vol} vs {want_vol}"
+        );
+        let report = joined.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "leg={leg}: {}", report.text);
+    }
 }
