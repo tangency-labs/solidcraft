@@ -84,7 +84,7 @@ threads against 3:36 at 8, and the measurements at 8 and 16 threads are identica
 Every file imports the same bodies and triangles, and the measurements of the saved designs are
 identical, each read by the build that saved it.
 
-## STEP import: the repair refuses a thin face wider than its tolerance on one point (2026-12-22)
+## STEP import: the repair refuses a thin face wider than its tolerance on one point (2026-12-23)
 
 A body's tolerance repair tries to collapse every face bounded by two edges, such as the sliver
 between an arc and its chord (`plan_two_edge_face_collapse`). It may do so only where the two edges
@@ -101,14 +101,14 @@ bound decides as it did.
 
 Imports of a bar with a closed hollow (the shape of #36322, made again from its description), whose
 outer shell has one sliver per arc and nothing to repair, and whose hollow has 24 loose edges.
-Medians of three runs of the whole import with its check and repair (two before for 360 arcs), on
-Linux, a shared 4-core machine, `ci` build:
+Medians of three alternating runs of the whole import with its check and repair, on Linux, a
+shared 4-core machine, `ci` build:
 
 | Arcs of the outer shell | Before | After |
 |---:|---:|---:|
-| 45 | 12.5 s (11.8-13.6) | 2.5 s (2.2-2.7) |
-| 180 | 33.3 s (29.5-35.5) | 3.6 s (3.2-3.8) |
-| 360 | 55.4 s (53.5-57.3) | 6.9 s (5.8-7.2) |
+| 45 | 8.5 s (8.3-12.2) | 1.5 s (1.4-1.9) |
+| 180 | 26.6 s (25.1-33.7) | 2.6 s (2.3-3.4) |
+| 360 | 48.0 s (42.0-57.0) | 5.8 s (5.1-6.2) |
 
 The healed records, exported STEP text, volumes, areas and import remarks are identical before and
 after, for these and for the 91 STEP files in the repository. What is left of the repair is the
