@@ -1659,13 +1659,22 @@ pub fn face_count_message(sent: usize) -> String {
     format!("select 1…{MAX_FACE_PICKS} faces, not {sent}")
 }
 
-/// The refusal for an `edges` list that is empty or longer than [`MAX_EDGE_PICKS`].
-fn edge_count_message(_sent: usize) -> String {
-    "select 1…1000 edges".into()
+/// The refusal for an `edges` list of `sent` items, when it is empty or longer than
+/// [`MAX_EDGE_PICKS`]. The handler (`features::edge_points`) and [`EdgeRefs`] both give it, and
+/// the Fillet and Chamfer windows show it before OK: a face pick stands for every edge of the
+/// face, so a list that is too long names its length, the limit and the way out (#35866).
+pub fn edge_count_message(sent: usize) -> String {
+    if sent == 0 {
+        format!("select 1…{MAX_EDGE_PICKS} edges")
+    } else {
+        format!("the selection has {sent} edges and one feature takes at most {MAX_EDGE_PICKS}: select fewer edges, or one face at a time")
+    }
 }
 
-/// The most edges one command takes in an `edges` list.
-const MAX_EDGE_PICKS: usize = 1000;
+/// The most edges one command takes in an `edges` list (Fillet, Chamfer, Dogbone). solidcore's
+/// blends refuse more too (`crates/kernel-solidcore/src/blend.rs`), and the rebuild blends a
+/// pattern's copies together only up to as many (`KERNEL_MAX_PICKS` in `crates/doc/src/eval.rs`).
+pub const MAX_EDGE_PICKS: usize = 1000;
 
 /// A list of 1 to `$max` picks, with the handler's messages for the list itself: `$count` gives
 /// the message for a list of the wrong length from the number of items sent. Like the handler,
@@ -2459,16 +2468,16 @@ impl JsonSchema for RevolveAxis {
     }
 }
 
-/// Revolve's `direction`: only `symmetric` (any case, not trimmed) does anything; the handler
-/// ignores every other value.
+/// Revolve's `direction`: `symmetric` or `positive` (any case, not trimmed); the command reads
+/// which from the text, and refuses every other value, `null` aside, whatever the parameter check.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RevolveDirection;
 
 impl<'de> Deserialize<'de> for RevolveDirection {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         match Value::deserialize(d)? {
-            Value::String(s) if s.eq_ignore_ascii_case("symmetric") => Ok(RevolveDirection),
-            _ => Err(D::Error::custom("must be symmetric")),
+            Value::String(s) if s.eq_ignore_ascii_case("symmetric") || s.eq_ignore_ascii_case("positive") => Ok(RevolveDirection),
+            _ => Err(D::Error::custom("must be symmetric or positive")),
         }
     }
 }
@@ -2479,8 +2488,8 @@ impl JsonSchema for RevolveDirection {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         enum_schema(
-            &["symmetric"],
-            "symmetric: the angle is split either side of the sketch plane, whichever way the axis points. The same as `symmetric: true`. Matching ignores case.",
+            &["symmetric", "positive"],
+            "symmetric: the angle is split either side of the sketch plane, whichever way the axis points. The same as `symmetric: true`. positive: the angle turns one way, the same as no direction. Matching ignores case.",
         )
     }
 }
