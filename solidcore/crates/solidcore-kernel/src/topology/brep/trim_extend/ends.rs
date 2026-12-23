@@ -146,6 +146,7 @@ pub(super) enum Side {
 }
 
 /// A curve a neighbour is carried on along, or joined to the moved edge by, from its corner.
+#[derive(Clone)]
 pub(super) struct Along {
     pub(super) curve: Curve,
     /// Whether the curve runs away from the corner, not towards it.

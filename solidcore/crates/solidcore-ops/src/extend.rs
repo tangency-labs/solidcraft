@@ -40,8 +40,9 @@
 //! [`extend_trim_keeping_on_surface`] makes it: the edge moved `distance` outward across the
 //! surface (its geodesic offset), its neighbours carried on to meet it, each as one longer edge:
 //! along the surface's own parameter line where it runs along one, else along the geodesic
-//! leaving its end along its tangent (or, at a rounded or an inside corner, kept or cut back), its
-//! holes kept, and the surface continued as asked past the sides of its box the new trim crosses.
+//! leaving its end along its tangent (or, at a rounded or an inside corner, kept or cut back; one
+//! whose corner another face has too by an edge of its own, [`extend_sheet_keeping`]), its holes
+//! kept, and the surface continued as asked past the sides of its box the new trim crosses.
 //!
 //! The edge is a record index ([`Order`]); which edge a pick means is the application's.
 //!

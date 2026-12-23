@@ -704,11 +704,16 @@ fn call_with_copy(
                     )));
                 }
             };
-            // the sides that keep their corners, for a face of a sheet of several
+            // the sides that keep their corners, for a face of a sheet of several; a point near no
+            // side names none
             let kept = if p["kept"].is_null() {
                 Vec::new()
             } else {
-                record_picks("extend_sheet", &p["kept"], "edge", order.edges.len())?
+                let mut named = p["kept"].clone();
+                if let Some(picks) = named["picked"].as_array_mut() {
+                    picks.retain(|pick| pick.get("miss").is_none());
+                }
+                record_picks("extend_sheet", &named, "edge", order.edges.len())?
             };
             made(
                 extend_sheet_keeping(&s.body, order, edge, &kept, distance, how, measure)

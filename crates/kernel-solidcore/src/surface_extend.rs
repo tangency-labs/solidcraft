@@ -19,9 +19,10 @@
 //! (the edge not a whole side of its box: a trimmed edge) grows its trim instead: the edge moved
 //! out across the surface by the distance, the edges next to it carried on to meet it (each one
 //! longer edge: along the surface's own parameter line where it runs along one, else along its
-//! tangent), the surface continued past its box (as the mode says) only where the moved edge
-//! needs it, and the face stays one face (solidcore-ops' Extend, solidcore's
-//! `extend_trim_on_surface`; a plane's trim grows within its plane the same way).
+//! tangent; one whose corner another face has too by an edge of its own, [`corners_kept`]), the
+//! surface continued past its box (as the mode says) only where the moved edge needs it, and the
+//! face stays one face (solidcore-ops' Extend, solidcore's `extend_trim_on_surface`; a plane's
+//! trim grows within its plane the same way).
 //!
 //! A body of several faces grows face by face, each extended alone as above and the faces sewn
 //! back together. A side that lengthens is shared with the face next to it: that face grows too,
@@ -3995,8 +3996,9 @@ mod tests {
         let foot = 5.0 - ((a * a + 9.0).sqrt() - a) / slant;
         let lowest = out.record().vertices.iter().map(|v| v.point[2]).fold(f64::MAX, f64::min);
         assert!((lowest - foot).abs() < 1e-5, "{lowest}, not {foot}");
-        let highest = out.record().vertices.iter().map(|v| v.point[2]).fold(f64::MIN, f64::max);
-        assert!((highest - 20.0).abs() < 1e-5, "{highest}");
+        // both ends of the top: on its tangent the new one would be 0.09 lower
+        let level = out.record().vertices.iter().filter(|v| (v.point[2] - 20.0).abs() < 1e-5).count();
+        assert_eq!(level, 2);
     }
 
     /// The same on a cylinder cut aslant, its foot half an ellipse: no parameter line, so the foot

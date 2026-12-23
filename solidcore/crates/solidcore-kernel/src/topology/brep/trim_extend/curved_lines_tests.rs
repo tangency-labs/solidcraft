@@ -346,8 +346,10 @@ fn lines_that_cross_before_the_moved_side_are_not_followed() {
 
 /// A line can run into the face's own outline where the geodesic passes it: on the cone unrolled
 /// the circle `h` = 0 past (7, 0) would cross the finger 0.15 above it, 4.5 to 5.5 on, and its
-/// tangent there is t^2 / (2 r) above the circle, 0.25 and more. The sheet gains the rectangle 6
-/// by 3 between the two circles' tangents.
+/// tangent there is t^2 / (2 r) above the circle, 0.25 and more. So the lower side leaves its line,
+/// and the upper one, in nobody's way, stays on the circle `h` = 3. With x along the tangent, the
+/// sheet gains what lies between it, at `r` from the apex, and the circle of radius `a` = r + 3:
+/// the integral of sqrt(a^2 - x^2) - r over x from 0 to 6.
 #[test]
 fn a_line_through_the_outline_is_not_followed() {
     let mut k = Kernel::default();
@@ -369,7 +371,13 @@ fn a_line_through_the_outline_is_not_followed() {
     let outline = outline.collect();
     let (mut b, f) = on.face(&mut k, outline);
     let mut out = grown_by(&mut k, &on, (&b, f), [7.0, 1.5], 6.0, Continuity::Natural);
-    assert_grown(&k, on.name, (&mut b, f), &mut out, 18.0, [10, 0]);
+    let r = 18.0 * 5f64.sqrt();
+    let a = r + 3.0;
+    let turn = det::asin(6.0 / a);
+    let gain = 0.5 * (6.0 * (a * a - 36.0).sqrt() + a * a * turn) - 6.0 * r;
+    assert_grown(&k, on.name, (&mut b, f), &mut out, gain, [10, 0]);
+    let low = [7.0 + r * det::atan2(6.0, r), (r * r + 36.0).sqrt() - r];
+    on.assert_corners(&out.brep, &[low, [7.0 + r * turn, 3.0]]);
 }
 
 /// Lines whose corners lie past the surface the face is built on are not followed: a square's side
