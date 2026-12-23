@@ -130,18 +130,27 @@ fn a_path_whose_parts_do_not_join_says_so() {
     }
 }
 
-/// A tool that no turn takes says so at a whole turn too, not that less than one would do.
+/// A tool that no turn takes, here a box that meets the axis at one corner alone, says so at a whole
+/// turn too, not that less than one would do. About one of its own edges the same box, 6 by 1 by 1,
+/// builds: each radius up to `√37` is covered over one arc, longer by the turn, so a quarter turn
+/// makes `6 + 37 π / 4` and a whole one the disc of that radius.
 #[test]
 fn a_whole_turn_is_refused_for_what_stops_any_turn() {
     let mut s = crate::session();
     run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 6, "width": 1, "height": 1, "body_name": "Bar"}));
     let mut said = Vec::new();
     for angle in ["359 deg", "360 deg"] {
-        let turn = json!({"tool": "Bar", "motion": "turn", "axis": [0, 0, 1], "angle": angle, "body_name": "Swept"});
+        let turn = json!({"tool": "Bar", "motion": "turn", "axis": [1, -1, 0], "angle": angle, "body_name": "Swept"});
         said.push(s.execute("solid.solid_sweep", &turn).unwrap_err().to_string());
     }
     assert!(said[1].contains("corner on the axis"), "{said:?}");
     assert_eq!(said[0], said[1]);
+    let pi = std::f64::consts::PI;
+    for (angle, name, closed) in [("90 deg", "Quarter", 6.0 + 37.0 * pi / 4.0), ("360 deg", "Whole", 37.0 * pi)] {
+        run(&mut s, "solid.solid_sweep", json!({"tool": "Bar", "motion": "turn", "axis": [0, 0, 1], "angle": angle, "body_name": name}));
+        let volume = volume_of(&s, name);
+        assert!((volume - closed).abs() < 1e-6 * closed, "{angle}: {volume}, closed form {closed}");
+    }
 }
 
 /// A ball turned a whole turn about an axis clear of it is a torus: `2π²Rr²`. A hair of rounding
