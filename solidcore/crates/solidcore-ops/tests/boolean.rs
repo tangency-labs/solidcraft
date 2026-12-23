@@ -17071,3 +17071,58 @@ fn half_cut_cone_near_seam_keeps_single_wall_and_single_round() {
         assert!(round_face < 5);
     }
 }
+
+/// #13802 / PR #35173 review (`cone2.json`): a slim tilted box cut grazing a cone's seam already
+/// builds cleanly with 5 faces on `main` (volume `207.343089 mm³`). Turning the seam anyway
+/// leaves a seam running into the surviving upper cone wall and splits the top-edge round into
+/// two faces instead of one. Keeping the untouched 5-face cut preserves the single round face.
+#[test]
+fn slim_cut_cone_near_seam_keeps_single_wall_and_single_round() {
+    all_fixes();
+    let cone = make_cone([0.0, 0.0, 0.0], 5.0, 2.5, 5.0).unwrap();
+    let cutter = make_box([2.0, -5e-6, -5.0], [98.0, 100.0, 15.0]).unwrap();
+    let angle = 0.005_729_577_951_308_232_3_f64.to_radians();
+    let (sn, cs) = (det::sin(angle), det::cos(angle));
+    let z0 = 1.5_f64;
+    cutter
+        .transform(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, cs, sn, 0.0],
+            [0.0, -sn, cs, 0.0],
+            [0.0, z0 * sn, z0 * (1.0 - cs), 1.0],
+        ])
+        .unwrap();
+    let cut = boolean(cone, cutter, BooleanOp::Subtract)
+        .expect("slim cut cone must succeed")
+        .expect("slim cut cone leaves a solid");
+    assert_eq!(
+        cut.counts().unwrap()[0],
+        5,
+        "slim cut cone must keep 5 faces without splitting the surviving cone wall"
+    );
+    let report = cut.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let vol = cut.volume(1e-7).unwrap();
+    assert!(
+        (vol - 207.343_089).abs() < 1e-4,
+        "slim cut cone volume {vol} vs expected 207.343089"
+    );
+
+    let top_edge = common::edge_at(&cut, [0.0, -2.5, 5.0]);
+    blend(
+        &cut,
+        Blend::Round,
+        &[top_edge],
+        &[0.25],
+        &[],
+        Corners::Filled,
+    )
+    .expect("rounding top edge of slim-cut cone must succeed");
+    assert_eq!(
+        cut.counts().unwrap()[0],
+        6,
+        "round on slim-cut cone must be one single face (6 faces total)"
+    );
+    let report = cut.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+}

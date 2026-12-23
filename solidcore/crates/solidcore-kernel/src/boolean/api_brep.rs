@@ -1256,22 +1256,30 @@ fn merge_boolean_with_driver_in(
     let retry_state = if seam_plan.is_empty() {
         None
     } else {
+        let max_input_tol = max_entity_tolerance(&brep1).max(max_entity_tolerance(&brep2));
         match (driver.fresh_for_retry(), brep1.snapshot(), brep2.snapshot()) {
-            (Some(retry_driver), Ok(s1), Ok(s2)) => {
-                Some((retry_driver, s1, s2, k.upstream_ub_passed.clone()))
-            }
+            (Some(retry_driver), Ok(s1), Ok(s2)) => Some((
+                retry_driver,
+                s1,
+                s2,
+                k.upstream_ub_passed.clone(),
+                max_input_tol,
+            )),
             _ => None,
         }
     };
 
     let attempt1 = run_boolean_merge_attempt(k, brep1, brep2, operation, options, method, driver);
-    let Some((retry_driver, s1, s2, saved_ub)) = retry_state else {
+    let Some((retry_driver, s1, s2, saved_ub, max_input_tol)) = retry_state else {
         return attempt1;
     };
     let needs_retry = match &attempt1 {
         Err(e) if e.is_cancelled() => return attempt1,
         Err(_) => true,
-        Ok((outcome, _, _)) => grazing_attempt_has_defect(k, &outcome.result, &seam_plan)?,
+        Ok((outcome, _, _)) => {
+            has_grazing_seam_sliver(k, &outcome.result, &seam_plan)?
+                || has_blown_tolerance(&outcome.result, max_input_tol)
+        }
     };
     if !needs_retry {
         return attempt1;
@@ -1298,7 +1306,9 @@ fn merge_boolean_with_driver_in(
     ) {
         Err(e) if e.is_cancelled() => Err(e),
         Ok(out2) => {
-            if attempt1.is_err() || !grazing_attempt_has_defect(k, &out2.0.result, &seam_plan)? {
+            let out2_bad = has_grazing_seam_sliver(k, &out2.0.result, &seam_plan)?
+                || has_blown_tolerance(&out2.0.result, max_input_tol);
+            if attempt1.is_err() || !out2_bad {
                 Ok(out2)
             } else {
                 k.upstream_ub_passed = attempt1_ub;
@@ -1643,33 +1653,37 @@ fn apply_grazing_seam_plan(
     Ok(moved)
 }
 
-/// Checks whether a grazing-seam boolean result either contains a narrow sliver face along
-/// one of the original grazing seams (`has_grazing_seam_sliver`) or fails Level 2 validation
-/// (e.g. face test 36 or pointer proximity across the grazing seam). Runs validation on a
-/// private standing copy and restores `k.upstream_ub_passed` so an accepted Attempt 1 keeps
-/// zero side effects.
-fn grazing_attempt_has_defect(
-    k: &mut Kernel,
-    result: &Brep,
-    plan: &GrazingSeamPlan,
-) -> Result<bool> {
-    if result.face_list().is_empty() {
-        return Ok(false);
-    }
-    if has_grazing_seam_sliver(k, result, plan)? {
-        return Ok(true);
-    }
-    let Ok(mut copy) = result.clone_standing_for_self_keeping_definitions() else {
-        return Ok(false);
-    };
-    let saved_ub = k.upstream_ub_passed.clone();
-    let check = crate::topology::brep::validation::soundness(k, &mut copy);
-    k.upstream_ub_passed = saved_ub;
-    match check {
-        Err(e) if e.is_cancelled() => Err(e),
-        Ok(sound) => Ok(!sound.check.is_valid()),
-        Err(_) => Ok(false),
-    }
+fn max_entity_tolerance(b: &Brep) -> f64 {
+    let e_max = b
+        .edges()
+        .iter()
+        .map(|(_, e)| e.tolerance)
+        .filter(|t| t.is_finite())
+        .fold(0.0_f64, f64::max);
+    let v_max = b
+        .vertices()
+        .iter()
+        .map(|(_, v)| v.tolerance)
+        .filter(|t| t.is_finite())
+        .fold(0.0_f64, f64::max);
+    e_max.max(v_max)
+}
+
+/// Returns `true` if `result` has any edge or vertex whose stored tolerance exceeds
+/// `SmBrep::Test #59` (`1000 * brep.tolerance()`) / `Test #82` (`2000 * brep.tolerance()`)
+/// and `max_input_tol`. Unlike running a full Level 2 check, this reads only the stored
+/// tolerances in `O(E + V)` and never triggers a retry on any cut that `main` passes.
+fn has_blown_tolerance(result: &Brep, max_input_tol: f64) -> bool {
+    let edge_limit = (result.tolerance() * 1000.0).max(max_input_tol);
+    let vert_limit = (result.tolerance() * 2000.0).max(max_input_tol);
+    result
+        .edges()
+        .iter()
+        .any(|(_, e)| e.tolerance.is_finite() && e.tolerance > edge_limit)
+        || result
+            .vertices()
+            .iter()
+            .any(|(_, v)| v.tolerance.is_finite() && v.tolerance > vert_limit)
 }
 
 /// Checks whether a boolean result contains a narrow, elongated sliver face on a cylinder or
@@ -1843,17 +1857,12 @@ fn plan_grazing_seams_against(
     use crate::nurbs::b_spline_surface::p1::SurfParamType;
     use crate::surface::surface::SurfaceKind;
     use crate::topology::{edge, face::p4 as fp4, vertex};
-    use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+    use std::f64::consts::PI;
 
-    const ANGLES: [f64; 7] = [
-        PI,
-        FRAC_PI_2,
-        3.0 * FRAC_PI_2,
-        FRAC_PI_4,
-        3.0 * FRAC_PI_4,
-        5.0 * FRAC_PI_4,
-        7.0 * FRAC_PI_4,
-    ];
+    // 31 non-zero multiples of PI/16 plus ±PI/32 so even a slim cut wedge has a candidate
+    // generator with both ends strictly inside the removed region.
+    const STEP_16: f64 = PI / 16.0;
+    const STEP_32: f64 = PI / 32.0;
 
     // Fast pre-scan: collect plain full-period cylinder/cone seam candidates on `a`.
     struct SeamCandidate {
@@ -1875,6 +1884,13 @@ fn plan_grazing_seams_against(
         surf_normal: crate::math::Vec3,
         tol: f64,
     }
+
+    let mut candidate_angles = Vec::new();
+    for i in 1..32_u8 {
+        candidate_angles.push(f64::from(i) * STEP_16);
+    }
+    candidate_angles.push(STEP_32);
+    candidate_angles.push(63.0 * STEP_32);
 
     let mut seam_candidates = Vec::new();
     for &f in a.face_list() {
@@ -2018,10 +2034,24 @@ fn plan_grazing_seams_against(
             acc
         };
         // Score candidate rotation angles: reject any that also graze a peer plane (whether
-        // transversely or tangentially), and prefer angles whose generator midpoint lies on
-        // the side removed by the boolean (then farthest from all peer planes).
+        // transversely or tangentially), and prefer angles where both ends of the generator
+        // (and its midpoint) lie on the side removed by the boolean (then farthest from all
+        // peer planes).
+        let in_removed_side = |p: crate::math::Point3| -> bool {
+            let outside_box = p.x < b_box.min.x
+                || p.x > b_box.max.x
+                || p.y < b_box.min.y
+                || p.y > b_box.max.y
+                || p.z < b_box.min.z
+                || p.z > b_box.max.z;
+            if prefer_outside {
+                outside_box
+            } else {
+                !outside_box
+            }
+        };
         let mut ranked: Vec<(bool, f64, f64)> = Vec::new();
-        for &theta in &ANGLES {
+        for &theta in &candidate_angles {
             let (sin, cos) = crate::math::det::sin_cos(theta);
             let radial = cand.x * cos + cand.y * sin;
             let q0 = cand.origin + cand.z * cand.v0 + radial * cand.r0;
@@ -2036,20 +2066,14 @@ fn plan_grazing_seams_against(
                 continue;
             }
             let mid = q0 + (q1 - q0) * 0.5;
-            let outside_box = mid.x < b_box.min.x
-                || mid.x > b_box.max.x
-                || mid.y < b_box.min.y
-                || mid.y > b_box.max.y
-                || mid.z < b_box.min.z
-                || mid.z > b_box.max.z;
-            let preferred = if prefer_outside {
-                outside_box
-            } else {
-                !outside_box
-            };
+            let preferred = in_removed_side(q0) && in_removed_side(q1) && in_removed_side(mid);
             let min_plane_dist = planes
                 .iter()
-                .map(|pl| (mid - pl.origin).dot(pl.normal).abs())
+                .flat_map(|pl| {
+                    [q0, mid, q1]
+                        .into_iter()
+                        .map(|pt| (pt - pl.origin).dot(pl.normal).abs())
+                })
                 .fold(f64::INFINITY, f64::min);
             ranked.push((preferred, min_plane_dist, theta));
         }
