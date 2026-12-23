@@ -51,3 +51,27 @@ fn combines_touching_a_side_from_outside_saved_by_0_69_0_reopen_as_saved() {
         assert!(rel(rebuilt.0, want) < 1e-9 && rebuilt.1 == built.1, "{operation} rebuilt: {rebuilt:?} against {want}");
     }
 }
+
+/// #38047: `shallow-crossing-cut-0.69.0.sc`, saved by SolidCraft 0.69.0, is a plate 7.116226 high
+/// whose lower side is one cubic, cut by a bar whose flat y = 0 touches that side near x = 12.786
+/// and crosses it near x = 13.092 at about 1e-5 rad. 0.69.0 saved the plate uncut, at 527.331574.
+/// Past the crossing the side lies below the flat: that area, the integral of -y from the crossing
+/// to the end, over the bar's height 1.423245 is 0.734690, so the cut leaves 526.596884. The
+/// boolean family's pending result version (`boolean-shallow-crossing-past-a-touch.txt`) shows the
+/// plate as saved, says that it came out differently, and Undo shows it cut.
+#[test]
+fn a_cut_lost_past_a_shallow_crossing_saved_by_0_69_0_says_it_came_out_differently() {
+    let (saved, cut) = (527.331_574, 526.596_884);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shallow-crossing-cut-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let shown = volume(&mut opened);
+    assert!((shown - saved).abs() < 1e-4, "shown as 0.69.0 saved it: {shown}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-4, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = volume(&mut opened);
+    assert!((rebuilt - cut).abs() < 1e-4, "rebuilt: {rebuilt} vs {cut}");
+}

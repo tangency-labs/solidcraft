@@ -18519,15 +18519,19 @@ fn stacked_bspline_extrusions_with_short_end_leg_merge_without_spurious_continua
     }
 }
 
-/// Temporary (#38047): fails on purpose, with what the kernel finds and decides on its way.
+/// #38047: a plate whose spline side touches a bar's flat and crosses it a little further on.
 ///
-/// The plate's lower side is one cubic from (0, 0.2220571) to (24.7672821, -0.1738611), 7.116226
-/// high. The bar's flat y = 0 touches it near x = 12.786 and crosses it near x = 13.092 at about
-/// 1e-5 rad, so past x = 13.092 the bar cuts into the plate. The bar is made at z = 0 and moved
-/// up, as the application does. The volume of the cut plate is 527.331574 less 0.734690, which
-/// is 526.596884; a cut that loses the crossing leaves all 527.331574.
+/// The side is one cubic from (0, 0.2220571) to (24.7672821, -0.1738611), 7.116226 high, under
+/// a plate that reaches y = 3. The bar's flat y = 0 touches it near x = 12.786 and crosses it
+/// near x = 13.092 at about 1e-5 rad. The plate's volume is 527.331574. Past the crossing the
+/// side lies below the flat: that area, the integral of -y from the crossing to the end, over
+/// the bar's height 1.423245 is 0.734690, so a bar below the flat leaves 526.596884. A bar above
+/// the flat takes the rest of its height there, the plate's area above y = 0 times 1.423245,
+/// and leaves 422.599950. A bar below the flat that ends at x = 12.9 meets the touch alone and
+/// takes nothing. The bodies go through records, as the application's do: a record holds the
+/// spline side as its net, not as an extrusion.
 #[test]
-fn probe_38047_where_a_shallow_crossing_is_lost() {
+fn a_bar_cuts_a_plate_past_where_its_spline_side_touches_and_then_crosses_the_flat() {
     let loop_of = |points: &[[f64; 3]]| -> Vec<Curve> {
         let ends = points.iter().skip(1).chain(points.first());
         let sides = points.iter().zip(ends);
@@ -18535,9 +18539,18 @@ fn probe_38047_where_a_shallow_crossing_is_lost() {
             .map(|(&start, &end)| Curve::Line { start, end })
             .collect()
     };
-    let up = |curves: &[Curve], height: f64| {
+    let through_record = |curves: &[Curve], height: f64, z: f64| {
         let corner = DraftCorner::default();
-        extrude(curves, [0.0, 0.0, 1.0], height, 0.0, corner, true).unwrap()
+        let body = extrude(curves, [0.0, 0.0, 1.0], height, 0.0, corner, true).unwrap();
+        body.transform(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, z, 1.0],
+        ])
+        .unwrap();
+        let record = body.to_record().unwrap().0;
+        Body::from_record(&record, true).unwrap().0
     };
     let plate = || {
         let far = 24.767_282_132_005_487;
@@ -18561,73 +18574,31 @@ fn probe_38047_where_a_shallow_crossing_is_lost() {
         // the three lines; the spline takes the place of the one that closes the loop
         let mut sides = vec![spline];
         sides.extend(loop_of(&corners).into_iter().take(3));
-        up(&sides, 7.116_226_004_038_041)
+        through_record(&sides, 7.116_226_004_038_041, 0.0)
     };
-    let bar = |from: f64, z: f64| {
-        let (to, low) = (25.767_282_132_005_487, -3.264_304_313_813_364_7);
-        let corners = [[from, low, z], [to, low, z], [to, 0.0, z], [from, 0.0, z]];
-        up(&loop_of(&corners), 1.423_245_200_807_608_4)
+    let bar = |to: f64, y0: f64, y1: f64| {
+        let corners = [
+            [-1.0, y0, 0.0],
+            [to, y0, 0.0],
+            [to, y1, 0.0],
+            [-1.0, y1, 0.0],
+        ];
+        through_record(
+            &loop_of(&corners),
+            1.423_245_200_807_608_4,
+            0.355_811_300_201_902_1,
+        )
     };
-    let lift = 0.355_811_300_201_902_1;
-    let moved = |from: f64| {
-        let bar = bar(from, 0.0);
-        bar.transform(&[
-            [1.0, 0.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 0.0],
-            [0.0, 0.0, lift, 1.0],
-        ])
-        .unwrap();
-        bar
-    };
-    let through_record = |b: Body| {
-        let record = b.to_record().unwrap().0;
-        Body::from_record(&record, true).unwrap().0
-    };
-    // whether the cut is right, its volume, and what the kernel wrote down
-    let cut = |plate: Body, bar: Body| {
-        solidcore::probe_38047::start();
-        let made = boolean(plate, bar, BooleanOp::Subtract);
-        let log = solidcore::probe_38047::take();
-        match made {
-            Ok(Some(b)) => {
-                let v = volume(&b);
-                (
-                    (v - 526.596_884).abs() < 1e-4,
-                    format!("volume {v:.9}"),
-                    log,
-                )
-            }
-            Ok(None) => (false, "nothing left".to_owned(), log),
-            Err(e) => (false, format!("refused: {e:?}"), log),
-        }
-    };
+    let (to, low) = (25.767_282_132_005_487, -3.264_304_313_813_364_7);
 
     all_fixes();
-    let runs = [
-        (
-            "bar moved up, as the application does",
-            cut(plate(), moved(-1.0)),
-        ),
-        ("bar made in place", cut(plate(), bar(-1.0, lift))),
-        (
-            "both through records",
-            cut(through_record(plate()), through_record(moved(-1.0))),
-        ),
-        // its flat holds the touch and the crossing as well, and the released program cuts it
-        ("control, bar from x = 0.5", cut(plate(), moved(0.5))),
-    ];
-    let mut text = vec!["the cut should leave 526.596884:".to_owned()];
-    for (name, (right, outcome, _)) in &runs {
-        text.push(format!("  {name}: {outcome}, right {right}"));
+    for (name, bar, want) in [
+        ("below the flat", bar(to, low, 0.0), 526.596_884),
+        ("above the flat", bar(to, 0.0, 5.0), 422.599_950),
+        ("up to the touch only", bar(12.9, low, 0.0), 527.331_574),
+    ] {
+        let cut = boolean(plate(), bar, BooleanOp::Subtract).unwrap().unwrap();
+        let got = volume(&cut);
+        assert!((got - want).abs() < 1e-4, "{name}: {got} vs {want}");
     }
-    // the first wrong cut in full, or the application's if none is wrong, and the control
-    let wrong = runs.iter().position(|(_, (right, ..))| !right).unwrap_or(0);
-    let control = runs.len() - 1;
-    for (n, (name, (.., log))) in runs.iter().enumerate() {
-        if n == wrong || n == control {
-            text.push(format!("===== {name} =====\n{log}"));
-        }
-    }
-    panic!("{}", text.join("\n"));
 }

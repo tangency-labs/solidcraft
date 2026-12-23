@@ -1403,19 +1403,6 @@ impl Plane {
             (starts, ends, keeps) = (s_out, e_out, k_out);
         }
 
-        crate::probe_38047::note(|| {
-            let mut lines = vec![format!(
-                "  a curve cut to a plane's domain, tolerance {tol_3d:e}, grazes skipped at \
-                 {grazes:?}:"
-            )];
-            for ((&s_param, &e_param), &keep) in starts.iter().zip(&ends).zip(&keeps) {
-                let stretch = Extent1d::from_min_max(s_param, e_param);
-                let piece = crate::probe_38047::piece(k, curve, &stretch);
-                lines.push(format!("    kept {}: {piece}", keep == 1));
-            }
-            lines.join("\n")
-        });
-
         // build an output curve for every keeper interval
         let mut prev_keep: Option<u8> = None;
         let mut touches: Vec<Point3> = Vec::new();

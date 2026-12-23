@@ -59,7 +59,6 @@ pub mod nurbs;
 pub mod offset;
 pub mod primitive;
 pub mod prism;
-pub mod probe_38047;
 pub mod profile;
 pub mod query;
 pub mod surface;

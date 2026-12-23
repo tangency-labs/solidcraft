@@ -1091,20 +1091,6 @@ impl SurfOfExtrusion {
             let sols = solutions.as_slice();
 
             let is_closed = gen.is_closed(k, &gen_curve_nurb_ivl, 0.0)?;
-            crate::probe_38047::note(|| {
-                let mut lines = vec![format!("  profile against the plane, tolerance {tol:e}:")];
-                for s in sols {
-                    let t = s.start.parameters.first().copied().unwrap_or(f64::NAN);
-                    lines.push(format!(
-                        "    {:?} t {t:.12} off the plane {:e} at {}, end t {:?}",
-                        s.solution_type,
-                        s.start.solution_value,
-                        crate::probe_38047::on_curve(k, gen, t),
-                        s.end.parameters.first()
-                    ));
-                }
-                lines.join("\n")
-            });
 
             // for every SweptCurve/Plane intersection: a range is a Surf/Surf
             // coincidence. Not upstream (which hands it to the general intersection,
@@ -1215,9 +1201,6 @@ impl SurfOfExtrusion {
                     plane.trim_plane_line_to_plane_domain(other_uv_domain, start_pt, end_pt, tol)
                 else {
                     // only use curves that intersect plane domain
-                    crate::probe_38047::note(|| {
-                        format!("    root {ii} dropped: its line misses the plane's domain")
-                    });
                     continue;
                 };
 
@@ -1256,9 +1239,6 @@ impl SurfOfExtrusion {
                     let value = sol.start.solution_value;
                     // remove multiple solutions due to tangent points
                     if tangent && last_tangent && last_crv_pt.distance(pt0) < tol {
-                        crate::probe_38047::note(|| {
-                            format!("    root {ii} and the one before are one tangent root")
-                        });
                         let prev = sols.get(ii - 1).map_or(0.0, |s| s.start.solution_value);
                         if value < prev {
                             // replace the last saved solution with this solution

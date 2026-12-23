@@ -2,6 +2,10 @@
 //! height and the heights have opposite signs, the plane equation on the net
 //! is linear in the loft parameter and independent of the profile parameter.
 //! The isocurve keeps the knots of the profile, including across joined spans.
+//!
+//! [`rulings`] is the other way round: the two rows are one profile moved along a
+//! straight line that runs along the plane, so the section is that line at each
+//! place the profile meets the plane.
 
 use super::p2::ClipPurpose;
 use super::Plane;
@@ -17,6 +21,7 @@ use crate::nurbs::b_spline_surface::{BSplineSurface, IsoCurveOptions, SurfParamT
 use crate::nurbs::crv_basic::Curve as NurbCurve;
 use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::nurbs::srf_basic::Direction;
+use crate::surface::surf_of_extrusion::{CurveOrientType, SurfOfExtrusion};
 use crate::surface::surface::p2::{SurfaceIntersection, TsectCurveType};
 
 fn height(plane: &Plane, p: CPoint) -> Option<Vec<f64>> {
@@ -263,4 +268,151 @@ pub(crate) fn intersect(
         result.surface2_uv_curves.push(uv2);
     }
     Ok(Some(result))
+}
+
+/// A spline net that is one profile and its exact translate, joined by straight lines.
+struct Swept<'a> {
+    /// Whether the straight direction is u.
+    along_u: bool,
+    degree: usize,
+    profile_knots: &'a [f64],
+    /// The two parameters the rows stand at.
+    rows_at: (f64, f64),
+    /// The first row's control points.
+    profile: Vec<CPoint>,
+    /// From a point of the first row to its image on the second.
+    by: Point3,
+}
+
+fn swept(spline: &BSplineSurface) -> Option<Swept<'_>> {
+    let net = spline.gw_nurb()?;
+    let (along_u, degree, last, profile_knots, ruling_knots) =
+        match (net.p(), net.n(), net.q(), net.m()) {
+            (1, 1, degree, last) if degree > 1 => {
+                (true, degree, last, net.v_knots(), net.u_knots())
+            }
+            (degree, last, 1, 1) if degree > 1 => {
+                (false, degree, last, net.u_knots(), net.v_knots())
+            }
+            _ => return None,
+        };
+    let &[a, b, c, d] = ruling_knots else {
+        return None;
+    };
+    #[allow(clippy::float_cmp)] // clamped end knots repeated as stored
+    let clamped = a == b && c == d && b < c;
+    if !clamped {
+        return None;
+    }
+    let row = |row: usize| -> Option<Vec<CPoint>> {
+        (0..=last)
+            .map(|i| {
+                let p = if along_u {
+                    net.cpt(row, i)
+                } else {
+                    net.cpt(i, row)
+                };
+                p.ok().filter(|p| (p.w == NOW || p.w == 1.0) && p.z != NOZ)
+            })
+            .collect()
+    };
+    let (low, high) = (row(0)?, row(1)?);
+    let shift = |p: &CPoint, q: &CPoint| {
+        [(p.x, q.x), (p.y, q.y), (p.z, q.z)].map(|(x, y)| exact::sub(&[y], &[x]))
+    };
+    let (first, moved) = (low.first()?, high.first()?);
+    let by = shift(first, moved);
+    let translated = low.iter().zip(&high).all(|(p, q)| {
+        shift(p, q)
+            .iter()
+            .zip(&by)
+            .all(|(delta, reference)| exact::is_zero(&exact::sub(delta, reference)))
+    });
+    let by = Point3::new(moved.x - first.x, moved.y - first.y, moved.z - first.z);
+    translated.then_some(Swept {
+        along_u,
+        degree,
+        profile_knots,
+        rows_at: (b, c),
+        profile: low,
+        by,
+    })
+}
+
+/// The plane section of a spline wall that is one profile moved along a straight line (an
+/// extrusion kept as its net, as a body read from a record holds it), solved on the profile
+/// as the surface of extrusion's own section is. `None` leaves the pair to the general
+/// intersector: the rows are not exact translates, the line does not run along the plane,
+/// or no ruling is tangent to it.
+///
+/// A plane within a few degrees of the wall is where the general march is weak: a profile
+/// that touches the plane and crosses it a little further on gave the touch alone (#38047).
+pub(crate) fn rulings(
+    k: &Kernel,
+    spline: &BSplineSurface,
+    domain: &Extent2d,
+    plane: &Plane,
+    plane_domain: &Extent2d,
+    approx_tol_3d: Option<f64>,
+) -> Result<Option<SurfaceIntersection>> {
+    let Some(net) = swept(spline) else {
+        return Ok(None);
+    };
+    let (Some(&start), Some(&end), Some(first)) = (
+        net.profile_knots.first(),
+        net.profile_knots.last(),
+        net.profile.first(),
+    ) else {
+        return Ok(None);
+    };
+    let origin = Point3::new(first.x, first.y, first.z);
+    let (profile, ruling) = if net.along_u {
+        (domain.v_interval(), domain.u_interval())
+    } else {
+        (domain.u_interval(), domain.v_interval())
+    };
+    // the extrusion runs from 0 to 1 over the net's two rows
+    let (low, high) = net.rows_at;
+    let v0 = (ruling.min() - low) / (high - low);
+    let v1 = (ruling.max() - low) / (high - low);
+    if !(v0 >= 0.0 && v1 <= 1.0 && profile.min() >= start && profile.max() <= end) {
+        return Ok(None);
+    }
+    let knots = net.profile_knots.to_vec();
+    let generator = Curve::from(BSplineCurve::from_nurb(
+        NurbCurve::new(net.profile, net.degree, knots)?,
+        3,
+        false,
+    ));
+    let mut extrusion = SurfOfExtrusion::new(
+        k,
+        generator,
+        origin,
+        net.by,
+        Extent2d::from_bounds(start, 0.0, end, 1.0),
+        false,
+    )?;
+    // a profile swept within its own plane has no rulings to solve for
+    if matches!(
+        extrusion.orientation(),
+        CurveOrientType::Linear | CurveOrientType::Coplanar
+    ) {
+        return Ok(None);
+    }
+    extrusion.make_nurb(k)?;
+    let section = extrusion.intersect_with_plane(
+        k,
+        &Extent2d::from_bounds(profile.min(), v0, profile.max(), v1),
+        plane,
+        plane_domain,
+        approx_tol_3d,
+    )?;
+    let tangent = section.curve_types.contains(&TsectCurveType::Tangent);
+    let patch = section
+        .curve_types
+        .contains(&TsectCurveType::RegionBoundary);
+    if section.needs_more_intersections || patch || !tangent {
+        return Ok(None);
+    }
+    Ok(Some(SurfaceIntersection::from(section)))
 }

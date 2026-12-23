@@ -3222,12 +3222,6 @@ pub fn face_intersect_breps_cached(
         coincidence_check(k, surface_of(b, f)?, surface_of(ob, other)?, approx_tol_3d)?
     };
 
-    crate::probe_38047::note(|| {
-        format!(
-            "intersecting {f:?} with {other:?}, two bodies {other_side}, coincident \
-             {are_coincident}, tolerance {approx_tol_3d:e}, zone {zone_tol:e}"
-        )
-    });
     let mut have_curves = false;
     if are_coincident && coinc_dist < approx_tol_3d {
         have_curves = true;
@@ -3346,14 +3340,6 @@ pub fn face_intersect_breps_cached(
             curve_types = r.curve_types;
             curve_own_edges.clear();
             curve_edge_tols.clear();
-            crate::probe_38047::note(|| {
-                let mut lines = vec!["  curves of the two surfaces:".to_owned()];
-                for (c, t) in curves_3d.iter().zip(&curve_types) {
-                    let piece = crate::probe_38047::piece(k, c, &c.natural_interval());
-                    lines.push(format!("    {t:?} {piece}"));
-                }
-                lines.join("\n")
-            });
 
             // A crossing curve that bounds a cap within the tolerance is a touch at the
             // B-rep's tolerance (not upstream; WR-79, #2412): it becomes the touching point at
@@ -3389,10 +3375,6 @@ pub fn face_intersect_breps_cached(
                     ii += 1;
                     continue;
                 };
-                crate::probe_38047::note(|| {
-                    let centre = crate::probe_38047::at(centre);
-                    format!("  curve {ii} taken for a touch at {centre} by the cap rule")
-                });
                 if caps.iter().any(|c| c.distance(centre) <= approx_tol_3d) {
                     // another piece of a cap already made a point
                     remove_intersection_entry(
@@ -3449,9 +3431,6 @@ pub fn face_intersect_breps_cached(
                     }
                 }
                 if beside {
-                    crate::probe_38047::note(|| {
-                        format!("  curve {ii} dropped: a crossing beside a tangent curve")
-                    });
                     remove_intersection_entry(
                         &mut curves_3d,
                         &mut uv_curves1,
@@ -3650,24 +3629,6 @@ pub fn face_intersect_breps_cached(
         };
         cc1.set_tangency_partner(None);
         cc2.set_tangency_partner(None);
-        crate::probe_38047::note(|| {
-            let objects = IntersectObjects {
-                b: this_brep,
-                other: other_brep.as_deref().unwrap_or(this_brep),
-                side: false,
-                curves_3d: &curves_3d,
-                uv1: &uv_curves1,
-                uv2: &uv_curves2,
-            };
-            let [on_this, on_other] = [&cc1, &cc2]
-                .map(|cc| crate::probe_38047::classification(k, &objects, Some(curve), cc));
-            format!(
-                "  curve {ii} ({curve_type:?}) gives {} curves and {} points in both faces\n    \
-                 on {f:?}:\n{on_this}\n    on {other:?}:\n{on_other}",
-                ex.curves_3d.len(),
-                ex.points_3d.len()
-            )
-        });
         let found = !ex.curves_3d.is_empty();
         out.curves_3d.extend(ex.curves_3d);
         if let Some(v) = out.this_uv_curves.as_mut() {

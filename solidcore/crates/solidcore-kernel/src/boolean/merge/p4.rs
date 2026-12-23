@@ -4062,32 +4062,6 @@ fn void_sided_cone(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Result<bool> {
         && pc.object() == without.infinite_region().map(EntityRef::Region))
 }
 
-/// Temporary (#38047): the class of every face piece of both operands, `on` those found to lie on
-/// a face of the other one.
-fn note_classes(
-    stage: &str,
-    kernels: &BooleanKernels<'_>,
-    primary: &Brep,
-    other: &Brep,
-    faces: &Faces,
-    [on, other_on]: &[Vec<FaceId>; 2],
-) {
-    crate::probe_38047::classes(
-        stage,
-        kernels.primary,
-        "target",
-        primary,
-        [&faces.keep, &faces.delete, on],
-    );
-    crate::probe_38047::classes(
-        stage,
-        kernels.other(),
-        "tool",
-        other,
-        [&faces.other_keep, &faces.other_delete, other_on],
-    );
-}
-
 // true means imprint-only or imprint/classify: preserve normal topology and exit.
 fn editing_stages(
     kernels: &mut BooleanKernels<'_>,
@@ -4151,13 +4125,6 @@ fn editing_stages(
         ) {
             mark_edges_beside_common(kernels, primary, other, state, marks)?;
         }
-        crate::probe_38047::common_edges(
-            kernels.primary,
-            primary,
-            &state.edges,
-            &state.other_edges,
-            state.intersection_loop_closed,
-        );
         let mut done = true;
         // A snapshot is required: coincidence repair can invalidate the current
         // common-edge lists and forces a new outer iteration before continuing.
@@ -4198,17 +4165,6 @@ fn editing_stages(
                 done = false;
                 break;
             }
-            crate::probe_38047::note(|| {
-                format!(
-                    "after target {e:?}, tool {oe:?}: target keeps {:?}, drops {:?}, tool keeps \
-                     {:?}, drops {:?}, tangent patches {}",
-                    faces.keep,
-                    faces.delete,
-                    faces.other_keep,
-                    faces.other_delete,
-                    faces.tangent_patches.len()
-                )
-            });
         }
         if done {
             settled = true;
@@ -4227,20 +4183,7 @@ fn editing_stages(
     } else {
         open_loop_evidence(kernels, primary, other, state, operation, faces)?
     };
-    let on: [Vec<FaceId>; 2] = [false, true].map(|tool| {
-        let patches = faces.tangent_patches.iter();
-        patches.map(|p| if tool { p.of } else { p.pf }).collect()
-    });
-    note_classes("at the common edges", kernels, primary, other, faces, &on);
     resolve_tangent_patches(kernels, state, faces, marks);
-    note_classes(
-        "after the tangent patches",
-        kernels,
-        primary,
-        other,
-        faces,
-        &on,
-    );
     let candidates = classify_remaining(kernels, primary, other, state, operation, marks, faces)?;
     if solid_operands && manifold && !options.cookie_cutter && !options.imprint_and_classify_faces {
         decide_live_faces(kernels, primary, other, operation, faces, &candidates)?;
@@ -4248,7 +4191,6 @@ fn editing_stages(
     if operation != BooleanOperation::ExtractSeparate {
         repair_lists(primary, other, operation, faces)?;
     }
-    note_classes("at the end", kernels, primary, other, faces, &on);
     if operation == BooleanOperation::ImprintClassify || options.imprint_and_classify_faces {
         label_classification(state, intersector, faces, attributes)?;
         return Ok(true);
@@ -4563,11 +4505,6 @@ fn manifold_boolean_transformed(
     // leaves its mark/edit scopes, then restores only surviving operands.
     let shift_scale = transform.shift_scale();
     let inverse_shift = transform.inverse_placement();
-    crate::probe_38047::set_back(
-        inverse_shift
-            .as_ref()
-            .map_or(Vec3::ZERO, Axis2Placement::origin),
-    );
     let mut environment = (kernels, intersector, attributes, kept);
     let outcome = transform.run(
         primary,
@@ -4891,8 +4828,6 @@ fn manifold_boolean_translated(
     let caller_owned = caller_lock.is_some();
     let lock = caller_lock.unwrap_or(&mut local_lock);
     let second = usize::from(kernels.other.is_some());
-    crate::probe_38047::operand("target", a);
-    crate::probe_38047::operand("tool", b);
     // Intersections precede binding the classification mark lock upstream.
     let intersect = intersector
         .intersect_insert_relate(kernels, a, b, attributes)
