@@ -604,6 +604,32 @@ fn rounds_of_opposite_edges_that_just_meet_are_built() {
     }
 }
 
+/// Whether a blend is turned inside out is decided by a cheap volume where that is clear, and by a
+/// measure only where it isn't. #33882's block again: with R25 the cheap test passes, so the
+/// result comes back unmeasured; SMLib's own result with R50 (volume below zero) never passes it.
+/// Nor does a box of 100 with walls of 0.1, 0.6 % of its box, though it does enclose volume: its
+/// fillet is measured and accepted.
+#[test]
+fn only_a_blend_that_does_not_clearly_enclose_volume_is_measured() {
+    let measured = |b: &Body| b.mass.lock().unwrap().values.is_some();
+    let block = extrude(&Plane::XY, &[rect(40.0, 30.0)], 0.0, 20.0).unwrap().pop().unwrap();
+    let edges = [Vec3::new(40.0, 0.0, 10.0), Vec3::new(0.0, 30.0, 10.0)];
+    let fits = fillet(&block, &edges, 25.0).unwrap();
+    assert!(crate::blend::clearly_encloses_volume(&fits));
+    assert!(!measured(&fits));
+    let inverted = crate::blend_smlib::fillet(&block, &edges, 50.0, FilletTurn::Mitre).unwrap();
+    assert!(!crate::blend::clearly_encloses_volume(&inverted));
+
+    let outer = box_solid(Vec3::ZERO, Vec3::new(100.0, 100.0, 100.0)).unwrap();
+    let inner = box_solid(Vec3::new(0.1, 0.1, 0.1), Vec3::new(99.9, 99.9, 99.9)).unwrap();
+    let thin = boolean(&outer, &inner, BoolOp::Cut).unwrap().unwrap();
+    let round = fillet(&thin, &[Vec3::new(100.0, 0.0, 50.0)], 0.05).unwrap();
+    assert!(!crate::blend::clearly_encloses_volume(&round));
+    assert!(measured(&round));
+    let want = 1e6 - 99.8 * 99.8 * 99.8 - (1.0 - PI / 4.0) * 0.05 * 0.05 * 100.0;
+    assert!(rel(measure(&round).unwrap().volume, want) < 1e-6, "{}", measure(&round).unwrap().volume);
+}
+
 /// T-5606: rounds of both bottom rims of a tube with 1 mm walls (radii 4 and 5) meet at the
 /// wall's middle at 0.5, so R1 on both is refused naming 0.5, which builds. Searching from that
 /// name the search builds it and refuses the next size up (0.501): two blends, where bisecting

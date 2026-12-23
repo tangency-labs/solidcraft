@@ -228,6 +228,13 @@ fn translated_detail(locale: Locale, text: &str, id: &str) -> Option<String> {
     Some(format!("{before}{}{after}", locale.text(id)))
 }
 
+/// An airfoil error ends in the hint. The filename may itself contain the same words.
+fn airfoil_binary_hint(locale: Locale, text: &str) -> Option<String> {
+    let id = "diagnostic.airfoil_binary_file";
+    let before = text.strip_suffix(Locale::new(&ENGLISH).text(id))?;
+    Some(format!("{before}{}", locale.text(id)))
+}
+
 /// A revolve can report the same axis hint in a command error or a timeline diagnostic.
 fn revolve_axis_hint(locale: Locale, text: &str) -> Option<String> {
     if !text.ends_with('?') {
@@ -513,6 +520,9 @@ impl LocaleNames for Locale {
     }
 
     fn diagnostic(self, text: &str) -> String {
+        if let Some(message) = airfoil_binary_hint(self, text) {
+            return message;
+        }
         // A linked design's name is user text, even when it contains a backtick.
         if let Some((before, after)) = Locale::new(&ENGLISH).text("diagnostic.bom_missing_suppressions").split_once("{design}")
             && let Some(design) = text.strip_prefix(before).and_then(|rest| rest.strip_suffix(after))
@@ -693,7 +703,8 @@ pub fn tr_engine_error(error: &str) -> String {
     // `EngineError::BadParams` carries `invalid parameters for `<command>`: ` in front.
     let text = error.strip_prefix("invalid parameters for `").and_then(|rest| rest.split_once("`: ")).map_or(error, |(_, text)| text);
     let locale = solidcraft_ui_text::locale();
-    if let Some(message) = revolve_axis_hint(locale, text)
+    if let Some(message) = airfoil_binary_hint(locale, text)
+        .or_else(|| revolve_axis_hint(locale, text))
         .or_else(|| translated_detail(locale, text, "diagnostic.blend_open_rim"))
         .or_else(|| translated_detail(locale, text, "diagnostic.thread_flat_face"))
     {
@@ -880,6 +891,27 @@ mod tests {
         assert_eq!(super::tr_engine_error(&message), expected);
         assert_eq!(super::tr_engine_error(&format!("invalid parameters for `component.delete`: {message}")), expected);
         assert_eq!(super::tr_engine_error("another error"), "another error");
+    }
+
+    #[test]
+    fn binary_airfoil_errors_keep_the_filename_in_commands_and_previews() {
+        install();
+        let id = "diagnostic.airfoil_binary_file";
+        let english = "Insert Airfoil needs a Selig or Lednicer .dat coordinate file. This file contains binary data.";
+        assert_eq!(Locale::for_language("en").text(id), english);
+        let message = format!("wing.png: {english}");
+        for language in ["en-GB", "ar", "de", "he", "ja", "ko", "vi", "zh"] {
+            let _scope = scope(language);
+            let translated = Locale::for_language(language).text(id);
+            assert_ne!(translated, english, "{language}");
+            let expected = format!("wing.png: {translated}");
+            assert_eq!(super::tr_engine_error(&message), expected);
+            assert_eq!(super::tr_diagnostic(&message), expected);
+            let repeated = format!("{english}.png: {english}");
+            let expected = format!("{english}.png: {translated}");
+            assert_eq!(super::tr_engine_error(&repeated), expected);
+            assert_eq!(super::tr_diagnostic(&repeated), expected);
+        }
     }
 
     #[test]

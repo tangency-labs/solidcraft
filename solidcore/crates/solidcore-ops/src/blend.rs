@@ -71,7 +71,7 @@ use solidcore::blend::fillet_executive::p3::{
     ErrorInfo, FitKind as KernelFit, FitSize as KernelFitSize, NoRoomReason,
 };
 use solidcore::blend::fillet_executive::session::{
-    FilletObject, FilletSession, BAND_CHAIN_TANGENCY,
+    runs_on_across_seams, FilletObject, FilletSession, BAND_CHAIN_TANGENCY,
 };
 use solidcore::blend::fillet_executive::FilletLaw;
 use solidcore::blend::fillet_geom::p1::{FilletCornerType, FilletErrorType};
@@ -84,6 +84,7 @@ use solidcore::blend::pinched_wall::{
     plan as pinched_wall_plan, plan_run_on as run_on_step_plan, PinchedWall,
 };
 use solidcore::blend::round_room::rounds_cross;
+use solidcore::blend::rounds_run_into::rounds_run_into;
 use solidcore::blend::seam_pieces::{
     chain_off_short_seam_pieces, short_seam_piece_faces, swept_walls, with_swept_walls,
 };
@@ -1364,15 +1365,27 @@ struct ConcaveTrim {
     auto_turn_asked: std::cell::Cell<bool>,
     /// A session of the blend came to a Turn corner ([`FilletSession::met_a_turn`]).
     met_a_turn: std::cell::Cell<bool>,
-    /// A session of the blend refused it for taking polygon faces whole exactly at their limit
-    /// ([`FilletSession::polygons_taken_at_their_limit`]).
-    at_limit: std::cell::Cell<bool>,
+    /// What a session of the blend noted of polygon faces its blends take whole
+    /// ([`PolygonLimit`]).
+    limit: std::cell::Cell<PolygonLimit>,
     /// Lone rounds keep the far edges of faces they are bigger than ([`EdgeOverflow`]).
     keep_edges: bool,
     /// Its sessions build an End across a notch split along the notch's line
     /// ([`FilletSession::set_split_ends_at_notches`], #34108): only a round's second try
     /// ([`SplitEnds`]).
     split_ends_at_notches: bool,
+}
+
+/// What the sessions of a blend noted of the polygon faces its blends take whole
+/// ([`taken_whole::at_limit_apart`]).
+#[derive(Clone, Copy, Default)]
+struct PolygonLimit {
+    /// Refused for taking them whole exactly at their limit, within the edges' tolerance
+    /// ([`FilletSession::polygons_taken_at_their_limit`]).
+    at: bool,
+    /// Some taken nearly whole, within the fit margin of the limit
+    /// ([`FilletSession::polygons_near_their_limit`]).
+    near: bool,
 }
 
 impl ConcaveTrim {
@@ -1404,7 +1417,7 @@ impl ConcaveTrim {
             taken: std::cell::Cell::new(false),
             auto_turn_asked: std::cell::Cell::new(false),
             met_a_turn: std::cell::Cell::new(false),
-            at_limit: std::cell::Cell::new(false),
+            limit: std::cell::Cell::new(PolygonLimit::default()),
             keep_edges: true,
             split_ends_at_notches: false,
         }
@@ -2064,9 +2077,10 @@ fn pass_on(
         if s.met_a_turn() {
             p.trim.met_a_turn.set(true);
         }
-        if s.polygons_taken_at_their_limit() {
-            p.trim.at_limit.set(true);
-        }
+        let mut limit = p.trim.limit.get();
+        limit.at |= s.polygons_taken_at_their_limit();
+        limit.near |= s.polygons_near_their_limit();
+        p.trim.limit.set(limit);
         ran
     };
     let (set_back, marked) = match done? {
@@ -2599,9 +2613,10 @@ fn mixed_saddle_passes(
 /// before the round it meets there. Each other asked edge is then what is left of it, the
 /// edges carrying its tag, rounded at its size in a second pass that is handed the faces the
 /// first made, so it meets the first rounds as one blend. An asked edge with nothing left is
-/// `dropped`. Two rounds coupled at a mitre or an overflowing end go first together. Where none goes
-/// first, or all do, the edges are rounded together as before. Every pass turns as `turn`. The
-/// result is `fresh`, untagged.
+/// `dropped`. Where a first round took one whole that it runs on into, all are first tried in one
+/// pass, which leaves none sharp ([`chain_as_one`]). Two rounds coupled at a mitre or an
+/// overflowing end go first together. Where none goes first, or all do, the edges are rounded
+/// together as before. Every pass turns as `turn`. The result is `fresh`, untagged.
 #[allow(clippy::too_many_arguments)] // the C API's overflow_first
 fn overflow_first(
     k: &mut Kernel,
@@ -2615,6 +2630,7 @@ fn overflow_first(
     overflowing: &[EdgeId],
     coupled: &[[EdgeId; 2]],
     dropped: &mut [bool],
+    expect: Expect,
     contract: Contract,
     trim: &ConcaveTrim,
 ) -> solidcore::Result<Result<Brep>> {
@@ -2746,6 +2762,20 @@ fn overflow_first(
         untagged(&mut fresh)?;
         return Ok(Ok(fresh));
     }
+    // the picks a round of a lead edge runs on into, and the input for them all in one pass where
+    // it takes one of them whole. Failing to tell is none, a cancel aside
+    let run_on = match rounds_run_into(k, &mut fresh, &again, sizes, &goes_first) {
+        Err(e) if e.is_cancelled() => return Err(e),
+        run_on => run_on.unwrap_or_default(),
+    };
+    let mut whole = if run_on.is_empty() {
+        None
+    } else {
+        match brep_copy(k, &fresh) {
+            Err(e) if e.is_cancelled() => return Err(e),
+            copy => copy.ok().map(|copy| (copy, k.blend_face_log.clone())),
+        }
+    };
     let lead_pass = together(
         &lead,
         section(&lead_sizes),
@@ -2773,6 +2803,27 @@ fn overflow_first(
             }
         }
         if !left {
+            let taken = if run_on.contains(&i) {
+                whole.take()
+            } else {
+                None
+            };
+            if let Some((whole, log)) = taken {
+                // the faces logged so far are the first round's, given up if the one pass builds
+                let first_log = std::mem::replace(&mut k.blend_face_log, log);
+                let note = crate::session::note();
+                let all = (edges, sizes, edge_turns);
+                match chain_as_one(k, b, whole, all, section, turn, expect, contract, trim)? {
+                    Ok(Some(made)) => {
+                        dropped.fill(false);
+                        return Ok(Ok(made));
+                    }
+                    Ok(None) => {}
+                    Err(e) => return Ok(Err(e)),
+                }
+                k.blend_face_log = first_log;
+                crate::session::note_back(note);
+            }
             if let Some(flag) = dropped.get_mut(i) {
                 *flag = true;
             }
@@ -2795,6 +2846,59 @@ fn overflow_first(
     }
     untagged(&mut fresh)?;
     Ok(Ok(fresh))
+}
+
+/// The picks `all` (edges of `b`, sizes, turns) in one pass on `whole` (the untouched input, a
+/// copy in `b`'s order), where the round going first took a pick whole that it runs on into
+/// ([`rounds_run_into`]): a ball rolled along both leaves neither sharp (#37198). The result is
+/// untagged and has passed the operation's own check. `None` where the pass or that check fails.
+///
+/// # Errors
+/// A cancellation, or the fuel run out.
+#[allow(clippy::too_many_arguments)] // as overflow_first
+fn chain_as_one(
+    k: &mut Kernel,
+    b: &Brep,
+    mut whole: Brep,
+    all: (&[EdgeId], &[f64], &[EdgeEndTurns]),
+    section: fn(&[f64]) -> Section<'_>,
+    turn: Turn,
+    expect: Expect,
+    contract: Contract,
+    trim: &ConcaveTrim,
+) -> solidcore::Result<Result<Option<Brep>>> {
+    let (edges, sizes, edge_turns) = all;
+    let (order, copied) = (b.edge_list(), whole.edge_list());
+    let again: Option<Vec<EdgeId>> = edges
+        .iter()
+        .map(|e| {
+            let at = order.iter().position(|x| x == e)?;
+            copied.get(at).copied()
+        })
+        .collect();
+    let Some(again) = again else {
+        return Ok(Ok(None));
+    };
+    let turns: Vec<(EdgeId, EdgeEndTurns)> = again
+        .iter()
+        .copied()
+        .zip(edge_turns.iter().copied())
+        .collect();
+    let build = || {
+        let proved = proved_as_given(k, &whole, expect, contract)?;
+        let one = together(&again, section(sizes), turn, &turns, &[], contract, trim);
+        if let Err(e) = pass_or_refuse(k, &mut whole, one)? {
+            return Ok(Err(e));
+        }
+        untagged(&mut whole)?;
+        finish(k, whole, proved)
+    };
+    match build() {
+        Err(e) if e.is_cancelled() => Err(e),
+        Ok(Err(e @ (Error::Cancelled | Error::OutOfFuel { .. }))) => Ok(Err(e)),
+        Ok(Ok(made)) => Ok(Ok(Some(made))),
+        Ok(Err(_)) | Err(_) => Ok(Ok(None)),
+    }
 }
 
 /// What the Roll-over's second pass asked on its own is asked ([`chain_alone`]).
@@ -4317,7 +4421,7 @@ fn blend_routes(
     let met_a_turn = std::cell::Cell::new(false);
     // whether a session refused the blend for taking polygon faces whole exactly at their
     // limit ([`taken_whole::at_limit_apart`])
-    let at_limit = std::cell::Cell::new(false);
+    let limit = std::cell::Cell::new(PolygonLimit::default());
     let first = crate::attempts::run("ops.blend.session", || {
         blend_session(
             body,
@@ -4332,7 +4436,7 @@ fn blend_routes(
             &mut crossing,
             &auto_turn_asked,
             &met_a_turn,
-            &at_limit,
+            &limit,
             split,
         )
     });
@@ -4372,7 +4476,7 @@ fn blend_routes(
                     &mut crossing,
                     &auto_turn_asked,
                     &met_a_turn,
-                    &at_limit,
+                    &limit,
                     split,
                 )
             }) {
@@ -4456,7 +4560,7 @@ fn blend_routes(
                     &mut crossing,
                     &std::cell::Cell::new(false),
                     &std::cell::Cell::new(false),
-                    &at_limit,
+                    &limit,
                     split,
                 );
                 tried.end(&session);
@@ -4629,6 +4733,50 @@ fn blend_routes(
                 Ok(None) | Err(_) => {
                     crate::session::note_back(note);
                     Err(refused)
+                }
+            }
+        }
+        other => other,
+    };
+    // (not upstream) blends that take a polygon face nearly whole, a strip of it narrower than
+    // the fit margin left, which the traced build failed to make: each blend alone, the bodies
+    // intersected, which keeps the strip ([`taken_whole::at_limit_apart`]). Refusals are not
+    // this: they say what to change
+    let blended = match blended {
+        Err(failed)
+            if in_turn == InTurn::No
+                && limit.get().near
+                && matches!(kind, Blend::Round | Blend::Chamfer)
+                && corners == Corners::Filled
+                && setbacks.is_empty()
+                && edge_turns.is_empty()
+                && !any_swept(turn, edge_turns)
+                && !matches!(
+                    failed,
+                    Error::Cancelled
+                        | Error::OutOfFuel { .. }
+                        | Error::ChangedMeanwhile
+                        | Error::TooLarge { .. }
+                        | Error::NoRoom
+                ) =>
+        {
+            let note = crate::session::note();
+            match crate::attempts::run_opt("ops.blend.taken_whole_near_limit", || {
+                taken_whole::at_limit_apart(body, order, kind, edges, &each, options)
+            }) {
+                Ok(Some(made)) => {
+                    return Ok(Blended {
+                        dropped: vec![false; edges.len()],
+                        holes: Vec::new(),
+                        made,
+                    });
+                }
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    return Err(e)
+                }
+                Ok(None) | Err(_) => {
+                    crate::session::note_back(note);
+                    Err(failed)
                 }
             }
         }
@@ -4816,7 +4964,7 @@ fn blend_routes(
             // builds the face's limiting topology (a roof's ridge, a pyramid's apex)
             // ([`taken_whole::at_limit_apart`])
             let taken_at_limit = in_turn == InTurn::No
-                && at_limit.get()
+                && limit.get().at
                 && corners == Corners::Filled
                 && edge_turns.is_empty()
                 && !any_swept(turn, edge_turns)
@@ -4828,9 +4976,28 @@ fn blend_routes(
                     }
                 );
             if taken_at_limit {
+                // a round within the tolerance of the limit is built at it, the radius the
+                // kernel's bound names (`below`): one coincidence, the faces' rims then one
+                // edge, as at the limit itself, not two surfaces a tolerance apart that the
+                // intersection would have to tell from one. A chamfer's bound is its offset's,
+                // not its distance's: chamfers are built at their own size, their planes meeting
+                // in one line either way. Edges of several radii keep their own: the bound is
+                // one face's, and is no radius for the others
+                let one_size = each.iter().all(|r| each.first() == Some(r));
+                let at = match (&refused, kind) {
+                    (
+                        Error::TooLarge {
+                            below: Some(bound), ..
+                        },
+                        Blend::Round,
+                    ) if one_size && bound.is_finite() && *bound > 0.0 => {
+                        vec![*bound; each.len()]
+                    }
+                    _ => each.clone(),
+                };
                 let note = crate::session::note();
                 match crate::attempts::run_opt("ops.blend.taken_whole_at_limit", || {
-                    taken_whole::at_limit_apart(body, order, kind, edges, &each, options)
+                    taken_whole::at_limit_apart(body, order, kind, edges, &at, options)
                 }) {
                     Ok(Some(made)) => {
                         return Ok(Blended {
@@ -6268,7 +6435,7 @@ fn blend_session(
     crossing: &mut Vec<[usize; 2]>,
     auto_turn_asked: &std::cell::Cell<bool>,
     met_a_turn: &std::cell::Cell<bool>,
-    at_limit: &std::cell::Cell<bool>,
+    limit: &std::cell::Cell<PolygonLimit>,
     split: SplitEnds,
 ) -> Result<Blended> {
     let run = |crossing: &mut Vec<[usize; 2]>, trim: &ConcaveTrim| {
@@ -6284,9 +6451,10 @@ fn blend_session(
         if trim.met_a_turn.get() {
             met_a_turn.set(true);
         }
-        if trim.at_limit.get() {
-            at_limit.set(true);
-        }
+        let (mut all, noted) = (limit.get(), trim.limit.get());
+        all.at |= noted.at;
+        all.near |= noted.near;
+        limit.set(all);
         ran?
     };
     // A round asked alone keeps the edges past a face it is bigger than (#30466); a round
@@ -7075,6 +7243,7 @@ fn blend_on_body_inner(
                 &overflowing,
                 &coupled,
                 &mut first_picks,
+                expect,
                 contract,
                 trim,
             )
@@ -10234,6 +10403,68 @@ fn fillet_variable_impl(
             // across the cliff there (docs/generic-blend.md §3.4), and the construction's own
             // checks refuse what does not build (§3.3 to §3.5)
             let law = FilletLaw::of_radii(degree, knots, radii, reversed)?.with_section(section);
+            // A seam splits the representation, not the requested round. Give every
+            // continuation its share of one law, rather than ending a variable round
+            // at the seam or repeating the whole law on each piece.
+            let mut chain = vec![e];
+            chain.extend(
+                runs_on_across_seams(k, b, &[e], 10.0)?
+                    .into_iter()
+                    .map(|piece| piece.edge),
+            );
+            let laws = if chain.len() == 1 {
+                vec![law.clone()]
+            } else {
+                // A vertex inside the chain is a seam's, not an end the law can start from.
+                if let VariableStart::Vertex(start) = start {
+                    let Some(&v) = b.vertex_list().get(start) else {
+                        return Ok(Err(Error::Argument));
+                    };
+                    for &piece in chain.iter().skip(1) {
+                        if room::runs_back(b, piece, v)?.is_some() {
+                            return Ok(Err(Error::Argument));
+                        }
+                    }
+                }
+                let edge = b.edge(e)?;
+                let curve = edge.curve.as_ref().ok_or_else(|| {
+                    SolidError::invalid_input("fillet_variable", "an edge without a curve")
+                })?;
+                let start_point = match start {
+                    VariableStart::Point([x, y, z]) => Vec3::new(x, y, z),
+                    VariableStart::Vertex(_) => curve.evaluate_point(
+                        k,
+                        if reversed {
+                            edge.interval.max()
+                        } else {
+                            edge.interval.min()
+                        },
+                    )?,
+                };
+                let Some(laws) =
+                    FilletLaw::chain_of_radii(k, b, &chain, start_point, degree, knots, radii)?
+                else {
+                    return Ok(Err(Error::Unsupported(
+                    "a radius law across seams requires one open chain: split a closed loop at a physical end",
+                )));
+                };
+                // A piece with a corner inside it reads the law in its parameter
+                // (`FilletLaw::along_arc_length` declines it). The other pieces must too:
+                // read along arc length, their radius would change at another rate where
+                // the pieces meet, and the two rounds would end on different circles of
+                // one ball, leaving the body open.
+                let cornered = !law.corner_parameters(&edge.interval, false)?.is_empty();
+                laws.into_iter()
+                    .map(|law| {
+                        let law = law.with_section(section);
+                        if cornered {
+                            law.keeping_parameter()
+                        } else {
+                            law
+                        }
+                    })
+                    .collect()
+            };
             // (#24765) a closed edge whose law has a corner where the edge closes: the round's two
             // ends there are two circles of one ball, which the closed round joins only where they
             // nearly coincide. Where the round then fails with no reason of its own (a generic
@@ -10262,9 +10493,9 @@ fn fillet_variable_impl(
                 radii.last().copied().unwrap_or(0.0),
             );
             let p = Pass {
-                edges: &[e],
+                edges: &chain,
                 section: Section::Variable(if r0 > r1 { r0 } else { r1 }),
-                laws: vec![law],
+                laws,
                 setbacks: &[],
                 earlier: &[],
                 patches: false,
