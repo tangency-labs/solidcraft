@@ -1217,6 +1217,12 @@ still succeeds. Combine numeric and visual checks after each stage:
   with `summary: true` (`volume_mm3`, `bbox`, `faces`, `closed`).
 - **Hole and boss positions:** call `body_topology` with `faces: "cylinders"` to inspect every
   merged cylindrical axis, origin, radius, and extent in a few lines.
+- **Hole spacing:** before export, pass the two cylindrical hole faces as `items` to `measure`.
+  For parallel holes, compare `center_distance` (the distance between the axes) with the
+  spacing on the drawing. For example, if each centre moves 0.04 mm outwards, both stay
+  within 0.05 mm of their targets, but the spacing grows from 40.00 to 40.08 mm. For a
+  drawing that specifies 40.00 ± 0.05 mm, that is 0.03 mm over the limit. Adjust the pitch
+  and measure again.
 - **Assembly overlaps and clearances:** call `execute` with `inspect.clearance` or
   `inspect.interference` (and `inspect.compare` to compare bodies).
 - **Parametric robustness:** call `check_parameters` (`{"set": {"width": "60 mm"}}`) to rebuild,
@@ -1226,15 +1232,6 @@ still succeeds. Combine numeric and visual checks after each stage:
   `screenshot {"source": "model", "view": "iso", "grid": false}`, and when matching a reference
   photo or concept view use `compare_picture` (`reference`, `view`, `fit`) to get quantitative
   edge-offset errors in millimetres plus an overlay PNG.
-- **Exported STL:** have the agent check the file against the original drawing. If two holes
-  each move 0.04 mm outwards, both centres stay within 0.05 mm of their targets, but the
-  spacing reaches 40.08 mm, outside the specified 40.00 ± 0.05 mm.
-  In the [two-hole plate example](https://github.com/alphadl/mesh-repair-mcp/blob/98395ac43271b328b9c6e0d631de56f51e634ff6/examples/solidcraft/README.md#run-both-mcp-servers-locally),
-  an external MCP client runs SolidCraft and the optional Mesh Repair MCP checker as separate
-  local servers. After export, it calls `mesh_check` with the STL's absolute path as `input_path`
-  and the drawing requirements as the `acceptance` object. The report's `status` is `failed`.
-  Set `pitch` to 40.00 mm in SolidCraft, export to a new file and repeat the check with the same
-  `acceptance` object. The result is now `ready`. Omitting `acceptance` skips the spacing check.
 
 ### Safe folder grants and permissions
 
