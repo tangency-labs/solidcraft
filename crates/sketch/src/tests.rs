@@ -1363,7 +1363,9 @@ fn issue_28810_sketch(side_x: Option<f64>) -> Sketch {
 /// 0.01 mm apart. A second line drawn on the first from the touch, between the two crossings,
 /// lies on both curves there. The disc and the plate around it stay regions, whichever curve is
 /// drawn first and wherever between the crossings the second line starts. The areas are those of
-/// the circle and of the rectangle less the circle; the cap over the line is under 3e-8 mm2.
+/// the circle and of the rectangle less the circle. The cap over the line is under 3e-8 mm2, and
+/// pieces that join up to 3e-6 mm apart change an area by up to that times half the plate's
+/// diagonal of 45 mm, 7e-5 mm2.
 #[test]
 fn a_line_ending_where_a_circle_touches_a_side_keeps_the_disc() {
     let disc = std::f64::consts::PI * 16.0;
@@ -1395,7 +1397,7 @@ fn a_line_ending_where_a_circle_touches_a_side_keeps_the_disc() {
                 let case = format!("rise {rise:e}, start {start}, circle first {circle_first}");
                 for (at, area) in [(v(10.0, 13.0), disc), (v(30.0, 5.0), 800.0 - disc)] {
                     let found = ps.iter().find(|p| p.contains(at)).unwrap_or_else(|| panic!("{case}: no region at {at:?}"));
-                    assert!((found.area - area).abs() < 1e-6, "{case}: area {} at {at:?}, not {area}", found.area);
+                    assert!((found.area - area).abs() < 1e-4, "{case}: area {} at {at:?}, not {area}", found.area);
                 }
             }
         }
