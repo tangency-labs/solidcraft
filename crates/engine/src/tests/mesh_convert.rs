@@ -2168,3 +2168,59 @@ fn transform_face_on_a_mesh_body_is_refused_naming_convert_mesh() {
     assert!(error.contains("the picked point is not on a body face"), "{error}");
     assert_eq!(s.doc.to_json(), before);
 }
+
+/// #38379: three cones on one axis, meshed 72 round, came back with the upper two bands as one torus through their
+/// three circles, 4360.04 mm³ and no warning.
+///
+/// Each frustum is `π h (R² + R r + r²) / 3`: 520.25, 586.51, and 2953.46, together 4060.22 mm³.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_takes_unevenly_turning_frusta_as_cones() {
+    let n = 72u32;
+    let rings: [(f64, f64); 4] = [(0.0, 7.557_565), (3.147_357, 6.945_479), (5.792_896, 9.775_9), (13.546_573, 12.202_003)];
+    let mut positions = Vec::new();
+    for (z, r) in rings {
+        for i in 0..n {
+            let (sin, cos) = (std::f64::consts::TAU * f64::from(i) / f64::from(n)).det_sin_cos();
+            positions.extend([r * cos, r * sin, z]);
+        }
+    }
+    positions.extend([0.0, 0.0, 0.0, 0.0, 0.0, 13.546_573]);
+    let (bottom, top) = (4 * n, 4 * n + 1);
+    let mut triangles = Vec::new();
+    for i in 0..n {
+        let k = (i + 1) % n;
+        for band in [0, n, 2 * n] {
+            let (a, b) = (band, band + n);
+            triangles.extend([a + i, a + k, b + k, a + i, b + k, b + i]);
+        }
+        triangles.extend([bottom, k, i, top, 3 * n + i, 3 * n + k]);
+    }
+    let mesh = MeshData {
+        name: "Mesh".into(),
+        positions: positions.into(),
+        triangles: triangles.into(),
+        color: None,
+        corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
+    };
+    let mut doc = Document::default();
+    doc.add_feature(FeatureKind::MeshImport { file: "three-cones.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
+    let mut s = Session::new(doc);
+    run(&mut s, "mesh.convert", json!({"body": "Mesh", "method": "reconstruct", "tolerance": "0.05 mm"}));
+    assert_no_errors(&s);
+    {
+        let state = s.model.state();
+        let solid = &state.body("Mesh").unwrap().body;
+        assert!(!solid.is_mesh());
+        assert!(solid.validity().is_empty());
+        let measurement = solidcraft_kernel::measure(solid).unwrap();
+        let faces = &measurement.merged.face_types;
+        assert_eq!((faces.get("plane"), faces.get("cone"), faces.values().sum::<usize>()), (Some(&2), Some(&3), 5), "{faces:?}");
+    }
+    let frustum = |h: f64, r: f64, big: f64| PI * h * (big * big + big * r + r * r) / 3.0;
+    let exact: f64 = rings.windows(2).map(|w| frustum(w[1].0 - w[0].0, w[0].1, w[1].1)).sum();
+    assert!((exact - 4_060.22).abs() < 0.01, "{exact}");
+    let got = volume(&mut s);
+    assert!((got - exact).abs() < 0.05, "{got} against {exact}");
+}
