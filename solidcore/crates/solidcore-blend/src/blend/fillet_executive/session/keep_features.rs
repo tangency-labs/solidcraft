@@ -550,10 +550,11 @@ fn rails_on(
 }
 
 /// Not the fork's: whether the footprint `rim_curves` on `support` stays out of the bands of
-/// `rails`, touching them at most: no part of it lies further than `tol` past a rail. Each curve is
-/// cut where it meets a rail (within `on_tol`) and at eighths of its interval, and read at every
-/// cut and half way between: between two meetings it is on one side. `false` where a side cannot
-/// be told.
+/// `rails`, touching them at most. Each curve is cut where it meets a rail (within `on_tol`) and
+/// at eighths of its interval, and no cut, nor the point half way between two, may lie further
+/// than `tol` past a rail. Off its meetings a curve is on one side. Along a stretch that meets the
+/// rail it is within `on_tol` of it, so between the points read it lies at most that far past it,
+/// and the finished body's check judges what that leaves. `false` where a side cannot be told.
 fn clear_of_bands(
     k: &Kernel,
     target: &mut Brep,
