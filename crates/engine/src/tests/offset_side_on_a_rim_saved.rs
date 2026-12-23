@@ -78,7 +78,8 @@ fn a_five_sided_boss_on_the_rim_keeps_building_with_its_side_moved_in() {
         let (u, v) = ([one[0] - at[0], one[1] - at[1]], [other[0] - at[0], other[1] - at[1]]);
         (u[0] * v[0] + u[1] * v[1]) / (u[0] * v[1] - u[1] * v[0]).abs()
     };
-    let length = (d_[0] - c[0]).hypot(d_[1] - c[1]);
+    let (along, across) = (d_[0] - c[0], d_[1] - c[1]);
+    let length = (along * along + across * across).sqrt();
     let cots = cot(c, b, d_) + cot(d_, c, e);
     for d in [2.0, 3.0, 4.0, 6.0] {
         let mut s = Session::default();
