@@ -1530,7 +1530,14 @@ impl Cone {
             };
 
         // when top and bot radius values are nearly equal - make them exactly equal
-        if (bot.radius - top.radius).abs() < EFF_ZERO * (1.0 + bot.radius) {
+        // Not upstream (#31451): or when they differ by no more than the rounding of the
+        // coordinates they were read from. A radius is the distance between two points, each
+        // coordinate of which carries up to one rounding step, so two equal radii read at most
+        // `4 sqrt(3)` (under 7) steps apart. 2e5 from the origin that is 3e-10, far above the
+        // test by radius alone: a 5 mm round there was read as a cone with its apex 1e12 away.
+        let radius_rounding = 8.0 * f64::EPSILON * coordinate;
+        let radii_differ_by = (bot.radius - top.radius).abs();
+        if radii_differ_by < EFF_ZERO * (1.0 + bot.radius) || radii_differ_by <= radius_rounding {
             top.radius = bot.radius;
         }
 
@@ -4636,6 +4643,69 @@ mod tests {
                 "{origin:?} r={radius} end={end_ang}: {failed:?}"
             );
         }
+    }
+
+    /// #31451: a quarter cylinder turned and moved far from the origin, its net's coordinates
+    /// rounded there, is recognised with one radius at both ends. Its two end circles read radii
+    /// that differ by the coordinates' rounding (1e-10 at 2e5), which the test by radius alone
+    /// took for a taper: a cone with its apex 1e12 away. A real taper of 1e-7, some 300 times
+    /// that rounding at 2e5, stays a cone.
+    #[test]
+    fn a_turned_cylinder_far_from_the_origin_has_one_radius() {
+        let k = kernel();
+        let mut read_apart = 0;
+        for (n, at) in [1e4, 5e4, 2e5]
+            .into_iter()
+            .flat_map(|far| (0..8_u8).map(move |n| (n, far)))
+        {
+            let angle = 0.3 + 0.7 * f64::from(n);
+            let z = Vec3::new(det::cos(angle), 0.6, det::sin(angle))
+                .unitize()
+                .unwrap();
+            let x = z.cross(Vec3::new(0.2, -0.5, 0.8)).unitize().unwrap();
+            let origin = Point3::new(0.7 * at, -at, 0.4 * at);
+            let quarter = |top: f64| {
+                let mut cone = Cone::new_bounded(
+                    origin,
+                    x,
+                    z.cross(x),
+                    5.0,
+                    top,
+                    0.0,
+                    90.0,
+                    25.0,
+                    false,
+                    false,
+                    false,
+                );
+                cone.make_nurb(&k).unwrap();
+                cone.rev().base().clone()
+            };
+            let straight = quarter(5.0);
+            let found = Cone::is_nurb_surface_cone(&k, &straight, 1.0)
+                .unwrap()
+                .unwrap();
+            assert_eq!(found.bot_radius(), found.top_radius(), "{at} {n}");
+            assert!(found.is_cylinder(), "{at} {n}");
+            assert!((found.bot_radius() - 5.0).abs() < 1e-9, "{at} {n}");
+
+            // the net does read two radii apart by more than the test by radius allows
+            let uv = straight.natural_uv_domain();
+            let end = |v: f64| {
+                let p = straight.evaluate_point(Point2::new(uv.min().x, v)).unwrap();
+                let (radius, _) = line_point_distance(origin, z, p);
+                radius
+            };
+            if (end(uv.min().y) - end(uv.max().y)).abs() > EFF_ZERO * 6.0 {
+                read_apart += 1;
+            }
+
+            let tapered = Cone::is_nurb_surface_cone(&k, &quarter(5.0 - 1e-7), 1.0)
+                .unwrap()
+                .unwrap();
+            assert!(!tapered.is_cylinder(), "{at} {n}");
+        }
+        assert!(read_apart > 0);
     }
 
     /// A tall small-radius cylinder or cone far from the origin (#29848): rational-weight
