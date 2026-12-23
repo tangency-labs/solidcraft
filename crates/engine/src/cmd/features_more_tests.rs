@@ -9574,6 +9574,54 @@ fn opening_the_oloid_patch_refused_by_0_69_0_builds_one_sheet() {
     assert!((area - expected).abs() < 1e-3 * expected, "area {area} vs {expected}");
 }
 
+/// The oloid's patch above, and the solid its four mirror images make, cut by planes through the
+/// corners where the patch's two directions are parallel (#37321): x = 0, which passes through
+/// both and halves patch and solid by symmetry, and slanted ones through one corner. The pieces
+/// add up to the whole.
+#[cfg(feature = "solidcore")]
+#[test]
+fn an_oloid_is_cut_through_its_flat_corners() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/oloid-patch-0.69.0.sc");
+    let h = 30.0 * 0.75_f64.sqrt();
+    let planes = [
+        json!({"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}),
+        json!({"origin": [0, 0, h], "x_dir": [0.6, 0.8, 0], "y_dir": [0, 0, 1]}),
+        json!({"origin": [0, 0, h], "x_dir": [0.8, 0.6, 0], "y_dir": [0.36, -0.48, 0.8]}),
+        json!({"origin": [0, h, 0], "x_dir": [0.6, 0.8, 0], "y_dir": [0, 0, 1]}),
+        json!({"origin": [0, h, 0], "x_dir": [0.8, -0.6, 0], "y_dir": [0.36, 0.48, 0.8]}),
+    ];
+    let mut failed = Vec::new();
+    for solid in [false, true] {
+        for (i, plane) in planes.iter().enumerate() {
+            let mut s = Session::default();
+            run(&mut s, "doc.open", json!({"path": path}));
+            if solid {
+                run(&mut s, "solid.mirror", json!({"bodies": ["Patch"], "plane": "XZ", "body_names": ["Q"]}));
+                run(&mut s, "solid.mirror", json!({"bodies": ["Patch", "Q"], "plane": "XY", "body_names": ["R", "S"]}));
+                run(&mut s, "surface.stitch", json!({"bodies": ["Patch", "Q", "R", "S"], "body_name": "Oloid"}));
+            }
+            let size = |s: &Session| -> Vec<f64> {
+                let of = |m: solidcraft_kernel::BodyMeasure| if solid { m.volume } else { m.area };
+                s.model.state().bodies.iter().map(|b| of(solidcraft_kernel::measure(&b.body).unwrap())).collect()
+            };
+            let whole: f64 = size(&s).iter().sum();
+            let body = if solid { "Oloid" } else { "Patch" };
+            if let Err(e) = s.execute("solid.split_body", &json!({"body": body, "plane": plane})) {
+                failed.push(format!("{body}, plane {i}: {e}"));
+                continue;
+            }
+            let pieces = size(&s);
+            assert_eq!(pieces.len(), 2, "{body}, plane {i}");
+            let sum: f64 = pieces.iter().sum();
+            assert!((sum - whole).abs() < 1e-6 * whole, "{body}, plane {i}: {pieces:?} of {whole}");
+            if i == 0 {
+                assert!((pieces[0] - pieces[1]).abs() < 1e-6 * whole, "{body}: {pieces:?}");
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
 /// The whole oloid of #30146 (R = 30): its patch lofted between the two arcs with connectors on
 /// exact rulings, mirrored across XZ and XY, and the four stitched. The result is one closed
 /// solid with the oloid's volume, 3.0524184684 R^3 (Dirnböck and Stachel), and area, 4 pi R^2.
