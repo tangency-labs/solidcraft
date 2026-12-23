@@ -441,6 +441,30 @@ fn shell_of_a_stitched_railed_loft_with_split_rims() {
     }
 }
 
+/// #24206: a 40 × 20 × 10 block with one spline wall whose knots end in five triple breaks
+/// 1.2e-8 apart, shelled 1.5 mm with the top open. The breaks are a rounding under the knot
+/// clean-up's distance, and the shell extends the wall's offset on them.
+///
+/// The wall is the cubic with points (40, 20), (33, 26), (20, 14), (8, 27), (0, 20) and one knot
+/// at its middle; the area under it is 870.7 mm² by the integral of its two Bezier pieces, so the
+/// block is 8707 mm³. 2794.751476 mm³ is the shell 0.69.0 builds of the same wall with the clean
+/// knot vector.
+#[test]
+fn a_shell_of_a_wall_with_very_close_breaks_builds() {
+    let step = include_str!("../src/tests/fixtures/shell-close-knot-wall.step");
+    let imported = solidcraft_io::step_import_feature(step.as_bytes(), "wall.step").expect("the STEP reads");
+    let mut doc = solidcraft_doc::Document::new("Close breaks");
+    let feature = doc.add_feature(imported.kind, None).expect("the import is added");
+    doc.feature_mut(feature).expect("the import").body_names = imported.body_names;
+    let mut s = crate::session_new(doc);
+    let solid = volume(&s);
+    assert!((solid - 8707.0).abs() < 1e-6, "block: {solid}");
+    run(&mut s, "solid.shell", json!({"faces": [[20, 5, 10]], "thickness": 1.5}));
+    sound(&s);
+    let got = volume(&s);
+    assert!((got - 2_794.751_476).abs() < 1e-5, "shell volume {got}");
+}
+
 /// A cylinder cut through the wall of a closed shell into its void (#20766).
 /// SMLib boolean difference creates cellular decomposition in void space outside
 /// the solid; the export must omit void-void partition faces rather than failing.
@@ -719,28 +743,4 @@ fn a_shell_over_a_cavity_saved_by_0_64_0_says_it_came_out_differently() {
     assert_eq!(opened.model.state().bodies.len(), 2, "outer wall and disconnected cavity skin");
     let rebuilt = volume(&opened);
     assert!(near(rebuilt, 9296.0), "{rebuilt}");
-}
-
-/// #24206: a 40 × 20 × 10 block with one spline wall whose knots end in five triple breaks
-/// 1.2e-8 apart, shelled 1.5 mm with the top open. The breaks are a rounding under the knot
-/// clean-up's distance, and the shell extends the wall's offset on them.
-///
-/// The wall is the cubic with points (40, 20), (33, 26), (20, 14), (8, 27), (0, 20) and one knot
-/// at its middle; the area under it is 870.7 mm² by the integral of its two Bezier pieces, so the
-/// block is 8707 mm³. 2794.751476 mm³ is the shell 0.69.0 builds of the same wall with the clean
-/// knot vector.
-#[test]
-fn a_shell_of_a_wall_with_very_close_breaks_builds() {
-    let step = include_str!("../src/tests/fixtures/shell-close-knot-wall.step");
-    let imported = solidcraft_io::step_import_feature(step.as_bytes(), "wall.step").expect("the STEP reads");
-    let mut doc = solidcraft_doc::Document::new("Close breaks");
-    let feature = doc.add_feature(imported.kind, None).expect("the import is added");
-    doc.feature_mut(feature).expect("the import").body_names = imported.body_names;
-    let mut s = crate::session_new(doc);
-    let solid = volume(&s);
-    assert!((solid - 8707.0).abs() < 1e-6, "block: {solid}");
-    run(&mut s, "solid.shell", json!({"faces": [[20, 5, 10]], "thickness": 1.5}));
-    sound(&s);
-    let got = volume(&s);
-    assert!((got - 2_794.751_476).abs() < 1e-5, "shell volume {got}");
 }
