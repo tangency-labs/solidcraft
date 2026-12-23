@@ -748,6 +748,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 tolerance: f64,
                 /// Put the drawing's 0,0 on the model's origin instead of the camera target.
                 zero_origin: bool,
+                /// Leave out the edges where two faces run smoothly into each other (#37109).
+                omit_tangent: bool,
             },
             /// Insert SVG / DXF: where the picked drawing goes (`dialogs_insert_drawing`).
             InsertDrawing(crate::dialogs_insert_drawing::Place),
@@ -10541,8 +10543,8 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
     if let Kind::ModelGdt(k) = &d.kind {
         return crate::model_gdt::run(app, k, &d.inputs);
     }
-    if let Kind::ViewDxf { dashed, tolerance, zero_origin } = &d.kind {
-        return crate::dialogs_view_dxf::run(app, *dashed, *tolerance, *zero_origin);
+    if let Kind::ViewDxf { dashed, tolerance, zero_origin, omit_tangent } = &d.kind {
+        return crate::dialogs_view_dxf::run(app, *dashed, *tolerance, *zero_origin, *omit_tangent);
     }
     if let Kind::ViewNavigator(form) = &d.kind {
         return crate::view_gizmo::run_dialog(app, form, &d.inputs);

@@ -382,6 +382,10 @@ pub struct ExportViewDxfParams {
     #[serde(default, deserialize_with = "curves", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "curves_schema")]
     pub curves: Option<DxfCurves>,
+    /// Whether to draw the edges where two faces run smoothly into each other, as a flat face into
+    /// a fillet. One that is also the outline is always drawn. Default: true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tangent_edges: Option<bool>,
     /// The `.dxf` file to write. Default: the reply carries the DXF text instead.
     #[serde(default, deserialize_with = "export_path", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "path_schema")]
