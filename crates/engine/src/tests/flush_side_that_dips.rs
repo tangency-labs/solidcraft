@@ -2,7 +2,7 @@ use super::*;
 
 /// Runs `commands`, each with its parameters; the last must combine two bodies. The volume of what it
 /// leaves, or its error.
-fn combined(commands: &[(&str, Value)]) -> Result<f64, String> {
+fn combined(commands: &[(&str, Value)]) -> std::result::Result<f64, String> {
     let mut s = Session::default();
     let ((id, params), before) = commands.split_last().expect("commands");
     for (id, params) in before {
