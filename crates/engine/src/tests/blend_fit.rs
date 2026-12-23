@@ -2059,6 +2059,25 @@ fn every_blend_reaching_a_cavity_opens_it() {
     }
 }
 
+/// A cavity 8 x 16 x 8 lying 3 in from the x = 40 face and 1 below the top of the 40 x 20 x 20
+/// block, so the two legs of a chamfer do not reach it alike. The first distance, 7, runs along the
+/// top face and the second, 4, down the side; `flip` swaps them. A chamfer of legs p (in x) and q
+/// (in z) takes `20 p q / 2 = 280`, and the part of its triangle past (3, 1) is that triangle
+/// scaled by `t = 1 - 3/p - 1/q`, already empty along the cavity's 16. For 7 x 4, t = 9/28 and
+/// that is `16 · 81 · 28 / (2 · 784)` = 162/7; flipped, 4 x 7, t = 3/28 and it is 18/7.
+#[test]
+fn a_two_size_chamfer_keeps_its_sides_in_a_lopsided_cavity() {
+    for (flip, already) in [(false, 162.0 / 7.0), (true, 18.0 / 7.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 20, "height": 20}));
+        run(&mut s, "solid.box", json!({"corner": [29, 2, 11], "length": 8, "width": 16, "height": 8, "operation": "cut"}));
+        run(&mut s, "solid.chamfer", json!({"edges": [[40, 10, 20]], "distance": 7, "distance2": 4, "flip": flip, "name": "Blend"}));
+        assert_eq!(feature_error(&s, "Blend"), None, "flip {flip}");
+        let (got, want) = (volume(&mut s), 14976.0 - 280.0 + already);
+        assert!((got - want).abs() < 1e-3, "flip {flip}: {got} vs {want}");
+    }
+}
+
 /// Blends of those kinds too small to reach the cavity, which starts 2 in from each face, leave it
 /// closed: a round of 3 takes `(1 - π/4) 9` along the 20, a chord of 4 is a radius of `√8`, and a
 /// chamfer of 2 x 1 takes `20 · 2 · 1 / 2`.
