@@ -398,6 +398,89 @@ pub fn segment(p: usize, knots: &[f64], ctrl: &[HPoint], a: f64, b: f64) -> Spli
     Ok((out, points))
 }
 
+/// The most times [`strays`] halves a piece before it stops looking and answers that the curve
+/// strays.
+const MAX_STRAY_CUTS: usize = 256;
+
+/// Whether the B-spline (`knots`, homogeneous control points; the degree is what their counts
+/// leave) goes farther than `within` from the straight segment `from`-`to` anywhere between the
+/// parameters `range` (in either order; a part outside the domain is not looked at): what a
+/// polyline's segment is accepted by.
+///
+/// It is decided for the whole piece, not at sample parameters. A spline with positive weights
+/// lies in the hull of its control points, and the distance from a segment is convex, so a piece
+/// whose control points are all within `within` is within it. A clamped piece's first and last
+/// control points are on the curve, so one of them farther off is a point of the curve farther
+/// off. Otherwise the piece is halved; each half's control points lie closer to its curve.
+///
+/// `false` where there is no such bound to give: `within` is not a positive finite number, a
+/// weight is not positive, or the piece cannot be cut. `true` when 256 halvings
+/// (or the parameters' last bits) leave it open, so that `false` from a bound always holds.
+pub fn strays(
+    knots: &[f64],
+    ctrl: &[HPoint],
+    range: [f64; 2],
+    [from, to]: [Vec3; 2],
+    within: f64,
+) -> bool {
+    use cad_geom::vec_geom::Vec3Geom as _;
+    let n = ctrl.len();
+    let Some(p) = knots
+        .len()
+        .checked_sub(n + 1)
+        .filter(|p| (1..=MAX_SPLINE_DEGREE).contains(p))
+    else {
+        return false;
+    };
+    let (Some(&lo), Some(&hi)) = (knots.get(p), knots.get(n)) else {
+        return false;
+    };
+    let [a, b] = range;
+    let (start, end) = (a.min(b).max(lo), a.max(b).min(hi));
+    if !(within > 0.0 && within.is_finite() && start < end) {
+        return false;
+    }
+    let off = |q: Vec3| q.dist_to_segment(from, to);
+    let Ok(whole) = segment(p, knots, ctrl, start, end) else {
+        return false;
+    };
+    let mut open = vec![([start, end], whole)];
+    let mut cuts = 0;
+    while let Some(([u, v], (piece_knots, piece))) = open.pop() {
+        let mut inside = true;
+        for h in &piece {
+            match h.project() {
+                Some(q) if h.w > 0.0 => inside &= off(q) <= within,
+                _ => return false,
+            }
+        }
+        if inside {
+            continue;
+        }
+        if piece
+            .first()
+            .into_iter()
+            .chain(piece.last())
+            .filter_map(|h| h.project())
+            .any(|q| off(q) > within)
+        {
+            return true;
+        }
+        let m = 0.5 * (u + v);
+        if cuts >= MAX_STRAY_CUTS || !(u < m && m < v) {
+            return true;
+        }
+        cuts += 1;
+        for half in [[u, m], [m, v]] {
+            let Ok(cut) = segment(p, &piece_knots, &piece, half[0], half[1]) else {
+                return false;
+            };
+            open.push((half, cut));
+        }
+    }
+    false
+}
+
 /// Bernstein polynomial `Bᵢ,ₚ(x)`.
 pub fn bernstein(p: usize, i: usize, x: f64) -> f64 {
     if i > p {
