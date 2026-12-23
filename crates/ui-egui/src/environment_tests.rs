@@ -155,8 +155,6 @@ fn a_form_opens_form_mode_and_finish_makes_a_solid() {
         "form.pipe",
         "form.extrude",
         "form.revolve",
-        "form.loft",
-        "form.sweep",
         "form.prototype.insert_edge",
         "form.prototype.weld",
         "form.prototype.validate",
@@ -165,6 +163,10 @@ fn a_form_opens_form_mode_and_finish_makes_a_solid() {
     ] {
         assert!(crate::scenario::handle_at(&format!("button:{id}")).is_some(), "{id} is in the header");
     }
+    // A panel shows four large buttons; the further ways to start a Form sit in its menu.
+    let specs = solidcraft_engine_app::command_specs();
+    let (create, promoted) = crate::workspace::layout(FORM_TAB, "CREATE", &specs).unwrap();
+    assert_eq!(create.iter().skip(promoted).map(|c| c.id).collect::<Vec<_>>(), ["form.loft", "form.sweep"]);
 
     // A tool that would change the design waits for the Form; the Form stays open.
     h.app.start("solid.extrude");

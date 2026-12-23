@@ -106,8 +106,8 @@ fn refusal(refused: Refused) -> super::SubdivisionError {
              and an end scale of {MIN_SCALE} to {MAX_SCALE}"
         )),
         Refused::WideStep => {
-            bad("each segment along the path must twist the profile by less than a half turn, the turn that a path out of one plane adds included: \
-             use more segments along the path")
+            bad("each segment along the path must twist the profile by less than a half turn, counted with the turn a path out of one plane \
+             gives it one way or the other: use more segments along the path")
         }
         Refused::Source => bad("the profile has too many points for Form Sweep, or a point that is not finite or lies beyond 100000 mm"),
         Refused::Gap => bad("the profile's curves do not join end to end"),
@@ -130,7 +130,7 @@ fn refusal(refused: Refused) -> super::SubdivisionError {
         Refused::PathCrowded => bad("two neighbouring rings along the path fall together: use fewer segments along the path"),
         Refused::Reverses => bad("the path turns straight back on itself"),
         Refused::AlongPath => bad("the profile lies along the path where the path starts, or two neighbouring points of the swept profile do: \
-             draw it across the path, or use another number of segments around the profile"),
+             draw it across the path, or, where only a strip of an open profile does, use another number of segments around it"),
         Refused::TooWide { reach, room } if reach.is_finite() && room.is_finite() => bad(&format!(
             "the profile reaches {reach:.3} mm into a corner or bend of the path where the path leaves it {room:.3} mm \
              (the length between its corners and ends, or the radius of the bend): the Form would fold. \
@@ -330,7 +330,10 @@ mod tests {
             strip.contains("the profile lies along the path where the path starts, or two neighbouring points of the swept profile do"),
             "{strip}"
         );
-        assert!(strip.contains("draw it across the path, or use another number of segments around the profile"), "{strip}");
+        assert!(
+            strip.contains("draw it across the path, or, where only a strip of an open profile does, use another number of segments around it"),
+            "{strip}"
+        );
     }
 
     #[test]
