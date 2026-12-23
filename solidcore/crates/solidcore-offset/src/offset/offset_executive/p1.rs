@@ -3029,12 +3029,14 @@ impl OffsetExecutive {
         // (not upstream, solidcraft#37280) the pieces of a convex polyhedron's rounded outset
         // only touch where they are sewn: each point outside it has one nearest point on it.
         // Cutting them against each other can only lose some, so they are sewn as they are
-        // (where the sewing closes; else the merge takes them as before)
+        // (where the sewing closes; else the merge takes them as before). Only an outset longer
+        // than an edge loses pieces to the merge, so a shorter one is merged as ever.
         if !self.inset()
             && !self.extend_convex_edges()
             && self.shell_faces().is_empty()
             && self.unmated_edgeuses.is_empty()
             && faceuses.len() == original.face_list().len()
+            && self.reaches_past_an_edge(original)?
             && self.every_corner_rounded(original)?
             && is_convex_polyhedron(kernel, original)?
             && sews_into_a_solid(kernel, result)?
@@ -3058,6 +3060,20 @@ impl OffsetExecutive {
         );
         self.offset_brep = offset;
         result
+    }
+
+    /// Whether the offset distance is longer than some edge of `original`, by its ends.
+    fn reaches_past_an_edge(&self, original: &Brep) -> Result<bool> {
+        for &edge in original.edge_list() {
+            let (Some(start), Some(end)) = edge::start_end_vertices(original, edge)? else {
+                continue;
+            };
+            let span = original.vertex(end)?.point - original.vertex(start)?.point;
+            if span.length() < self.offset_distance.abs() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether every edge of `original` has a face along it, and every vertex, where three
