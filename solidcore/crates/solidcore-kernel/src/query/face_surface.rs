@@ -7,7 +7,7 @@
 //! | Rust | Upstream |
 //! |------|----------|
 //! | [`face_surface_intersect`] | `SmSurface::GlobalSurfaceIntersect` on a face's surface |
-//! | [`face_surface_feet`] | not upstream: `SmSurface::GlobalPointSolve` (minimize) on a face's surface, untrimmed |
+//! | [`face_surface_feet`], [`UntrimmedSurface`] | not upstream: `SmSurface::GlobalPointSolve` (minimize) on a face's surface, untrimmed |
 //! | [`face_line_hits`], [`FaceLineHit`] | not upstream: `SmFace::GlobalLineIntersect` over the whole line, each place once |
 //!
 //! Deviations: this convenience entry point binds the arena face and its trimmed
@@ -188,18 +188,61 @@ pub fn face_surface_feet(
     id: FaceId,
     points: &[Point3],
 ) -> Result<Vec<Option<SurfaceFoot>>> {
-    let stored = face::surface(brep, id)?
-        .ok_or_else(|| {
-            SolidError::query("query::face_surface_feet", QueryFailure::FaceWithoutSurface)
-        })?
-        .clone_for_evaluation()?;
-    let surface = untrimmed(k, stored, points)?;
-    let domain = surface.natural_uv_domain_with_nurb(k)?;
-    let tolerance = face::tolerance(brep, id)?;
-    points
-        .iter()
-        .map(|&p| surface_foot(k, &surface, &domain, tolerance, p))
-        .collect()
+    let surface = UntrimmedSurface::new(k, brep, id, points)?;
+    points.iter().map(|&p| surface.foot(k, p)).collect()
+}
+
+/// A face's surface untrimmed ([`face_surface_feet`]), made once for the feet of points that are
+/// not all known beforehand.
+pub struct UntrimmedSurface {
+    surface: Surface,
+    domain: Extent2d,
+    tolerance: f64,
+}
+
+impl UntrimmedSurface {
+    /// The surface of face `id`, an analytic one continued as far as the feet of `points` need,
+    /// and so of every point no farther than they are from the middle of its box.
+    ///
+    /// # Errors
+    /// Those of [`face_surface_feet`] but the solve's.
+    pub fn new(k: &Kernel, brep: &Brep, id: FaceId, points: &[Point3]) -> Result<Self> {
+        let stored = face::surface(brep, id)?
+            .ok_or_else(|| {
+                SolidError::query("query::face_surface_feet", QueryFailure::FaceWithoutSurface)
+            })?
+            .clone_for_evaluation()?;
+        let surface = untrimmed(k, stored, points)?;
+        let domain = surface.natural_uv_domain_with_nurb(k)?;
+        let tolerance = face::tolerance(brep, id)?;
+        Ok(Self {
+            surface,
+            domain,
+            tolerance,
+        })
+    }
+
+    /// The foot of `p`, as [`face_surface_feet`] gives it.
+    ///
+    /// # Errors
+    /// Those of the global solve and the evaluations at the foot.
+    pub fn foot(&self, k: &Kernel, p: Point3) -> Result<Option<SurfaceFoot>> {
+        let Some((foot, normal)) = self.nearest(k, p)? else {
+            return Ok(None);
+        };
+        let along = (p - foot.point).cross(normal).length();
+        Ok((along <= self.tolerance).then_some(foot))
+    }
+
+    /// The surface's point nearest `p`, held on a side of its domain or not, and the surface's
+    /// unit normal there. The plane through the one square to the other is the surface run on
+    /// straight past that side.
+    ///
+    /// # Errors
+    /// As [`UntrimmedSurface::foot`].
+    pub fn nearest(&self, k: &Kernel, p: Point3) -> Result<Option<(SurfaceFoot, Vec3)>> {
+        surface_nearest(k, &self.surface, &self.domain, self.tolerance, p)
+    }
 }
 
 /// `surface` as far as its definition reaches for `points` ([`face_surface_feet`]): a surface
@@ -234,14 +277,15 @@ fn untrimmed(k: &Kernel, surface: Surface, points: &[Point3]) -> Result<Surface>
 /// The middle of a box side's normalised parameter.
 const MIDDLE: f64 = 0.5;
 
-/// One point's foot on `surface` over `domain` ([`face_surface_feet`]).
-fn surface_foot(
+/// The point of `surface` over `domain` nearest `p`, and its normal there
+/// ([`UntrimmedSurface::nearest`]).
+fn surface_nearest(
     k: &Kernel,
     surface: &Surface,
     domain: &Extent2d,
     tolerance: f64,
     p: Point3,
-) -> Result<Option<SurfaceFoot>> {
+) -> Result<Option<(SurfaceFoot, Vec3)>> {
     let solutions = surface.global_point_solve_point_test_off::<NoObject>(
         k,
         None,
@@ -269,8 +313,7 @@ fn surface_foot(
         return Ok(None);
     };
     let normal = surface.evaluate_normal(k, foot.uv, Side::Left, Side::Left)?;
-    let along = (p - foot.point).cross(normal).length();
-    Ok((along <= tolerance).then_some(foot))
+    Ok(Some((foot, normal)))
 }
 
 #[cfg(test)]

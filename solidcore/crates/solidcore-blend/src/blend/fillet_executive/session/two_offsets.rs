@@ -157,7 +157,7 @@ struct Prepared {
 /// to the edge at parameter `t` (1/length, [`crate::blend::chamfer_section`]): its normal
 /// curvature along the direction into the face, signed towards the other face. `None` where a
 /// face has no curvature there (a pole), which leaves the section straight.
-fn section_bends(
+pub(crate) fn section_bends(
     k: &Kernel,
     b: &mut crate::Brep,
     u0: EdgeuseId,

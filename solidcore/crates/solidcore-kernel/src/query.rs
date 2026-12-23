@@ -63,6 +63,7 @@ pub mod walls_square;
 
 pub use face_surface::{
     face_line_hits, face_surface_feet, face_surface_intersect, FaceLineHit, SurfaceFoot,
+    UntrimmedSurface,
 };
 pub use line_meeting::{
     distance_across_surface, line_unit_direction, nearer_line_meeting, nearest_line_hit,
