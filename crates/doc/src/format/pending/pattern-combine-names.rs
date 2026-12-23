@@ -8,53 +8,126 @@
 //! one for a skipped copy: a pattern with an empty name is left as it is. The last
 //! release warns about the newer format number, opens the design and reads the names by place: a
 //! rebuild there can rename the copies, as it does with its own designs.
+//!
+//! Which patterns these are depends on the features they copy, so the step takes the design's text. It
+//! reads of every feature only what it needs to know, and holds none but a pattern it marks as JSON
+//! values, one at a time.
 use serde_json::Value;
+use serde_json::value::RawValue;
 use std::collections::{BTreeMap, BTreeSet};
+
+/// What the step needs to know of a feature, read without the rest of it.
+#[derive(Default)]
+struct Facts {
+    id: Option<u64>,
+    /// A Combine that changes its target.
+    combines: bool,
+    pattern: bool,
+    /// A pattern with a copy, or a member of one, left out.
+    skips: bool,
+    /// The features a pattern copies.
+    copied: Vec<u64>,
+    /// Its copies have stored names, none of them empty, and it doesn't join them.
+    named: bool,
+}
+
+/// A field of a feature as a `T`: `None` where it isn't there or is something else.
+fn field<'a, T: serde::Deserialize<'a>>(value: Option<&'a RawValue>) -> Option<T> {
+    serde_json::from_str(value?.get()).ok()
+}
+
+fn filled(value: Option<&RawValue>) -> bool {
+    field::<Vec<serde::de::IgnoredAny>>(value).is_some_and(|list| !list.is_empty())
+}
+
+impl Facts {
+    fn of(feature: &str) -> Facts {
+        #[derive(serde::Deserialize)]
+        struct Fields<'a> {
+            #[serde(borrow)]
+            id: Option<&'a RawValue>,
+            #[serde(borrow, rename = "type")]
+            kind: Option<&'a RawValue>,
+            #[serde(borrow)]
+            operation: Option<&'a RawValue>,
+            #[serde(borrow)]
+            features: Option<&'a RawValue>,
+            #[serde(borrow)]
+            pattern: Option<&'a RawValue>,
+            #[serde(borrow)]
+            bodies: Option<&'a RawValue>,
+            #[serde(borrow)]
+            body_names: Option<&'a RawValue>,
+            #[serde(borrow)]
+            join: Option<&'a RawValue>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Skips<'a> {
+            #[serde(borrow)]
+            skip: Option<&'a RawValue>,
+            #[serde(borrow)]
+            skip_members: Option<&'a RawValue>,
+        }
+        let Ok(f) = serde_json::from_str::<Fields>(feature) else { return Facts::default() };
+        let kind = field::<String>(f.kind);
+        let pattern = kind.as_deref() == Some("pattern");
+        let names: Vec<String> = if pattern { field(f.body_names).unwrap_or_default() } else { Vec::new() };
+        Facts {
+            id: field(f.id),
+            combines: kind.as_deref() == Some("combine") && field::<String>(f.operation).as_deref() != Some("new_body"),
+            pattern,
+            skips: pattern && field::<Skips>(f.pattern).is_some_and(|p| filled(p.skip) || filled(p.skip_members)),
+            copied: if pattern { field(f.features).unwrap_or_default() } else { Vec::new() },
+            named: !names.is_empty() && names.iter().all(|name| !name.trim().is_empty()) && !filled(f.bodies) && field::<bool>(f.join) != Some(true),
+        }
+    }
+}
 
 /// Whether the pattern `id` or a pattern it copies has a skip, and whether one copies a Combine
 /// that changes its target.
-fn skips_and_combines(kinds: &BTreeMap<u64, &Value>, id: u64) -> (bool, bool) {
+fn skips_and_combines(facts: &BTreeMap<u64, &Facts>, id: u64) -> (bool, bool) {
     let (mut skips, mut combines) = (false, false);
     let (mut stack, mut seen) = (vec![id], BTreeSet::new());
     while let Some(id) = stack.pop() {
-        let Some(f) = kinds.get(&id).filter(|_| seen.insert(id)) else { continue };
-        let kind = f.get("type").and_then(Value::as_str);
-        combines |= kind == Some("combine") && f.get("operation").and_then(Value::as_str) != Some("new_body");
-        if kind == Some("pattern") {
-            let skipped = |key: &str| f.pointer(&format!("/pattern/{key}")).and_then(Value::as_array).is_some_and(|s| !s.is_empty());
-            skips |= skipped("skip") || skipped("skip_members");
-            stack.extend(f.get("features").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64));
-        }
+        let Some(f) = facts.get(&id).filter(|_| seen.insert(id)) else { continue };
+        combines |= f.combines;
+        skips |= f.skips;
+        stack.extend(&f.copied);
     }
     (skips, combines)
 }
 
-pub fn step(v: &mut Value) -> crate::Result<()> {
-    let Some(Value::Array(features)) = v.get("features") else { return Ok(()) };
-    let kinds: BTreeMap<u64, &Value> = features.iter().filter_map(|f| Some((f.get("id")?.as_u64()?, f))).collect();
-    let filled = |f: &Value, key: &str| f.get(key).and_then(Value::as_array).is_some_and(|a| !a.is_empty());
-    let by_place = |f: &Value| {
-        let names = f.get("body_names").and_then(Value::as_array);
-        names.is_some_and(|names| names.iter().any(|name| name.as_str().is_some_and(|name| name.trim().is_empty())))
-    };
-    let marked: Vec<bool> = features
-        .iter()
-        .map(|f| {
-            f.get("type").and_then(Value::as_str) == Some("pattern")
-                && !filled(f, "bodies")
-                && filled(f, "body_names")
-                && !by_place(f)
-                && f.get("join").and_then(Value::as_bool) != Some(true)
-                && f.get("id").and_then(Value::as_u64).is_some_and(|id| skips_and_combines(&kinds, id) == (true, true))
-        })
-        .collect();
-    let Some(Value::Array(features)) = v.get_mut("features") else { return Ok(()) };
-    for (feature, _) in features.iter_mut().zip(marked).filter(|(_, marked)| *marked) {
-        if let Value::Object(o) = feature {
-            o.insert("pattern_names_in_order".into(), Value::Bool(true));
-        }
+/// Every design it changes has a Combine (see `README.md`).
+pub const TEXT_WORDS: &[&str] = &["combine"];
+
+pub fn text_step(text: &str, _applied: Option<&[String]>) -> crate::Result<Option<String>> {
+    #[derive(serde::Deserialize)]
+    struct Timeline<'a> {
+        #[serde(borrow, default)]
+        features: Option<&'a RawValue>,
     }
-    Ok(())
+    // Anything but a list of features is refused by their reader, which says so.
+    let Some(list) = serde_json::from_str::<Timeline>(text).ok().and_then(|timeline| timeline.features) else { return Ok(None) };
+    let Ok(features) = serde_json::from_str::<Vec<&RawValue>>(list.get()) else { return Ok(None) };
+    let facts: Vec<Facts> = features.iter().map(|f| Facts::of(f.get())).collect();
+    let by_id: BTreeMap<u64, &Facts> = facts.iter().filter_map(|f| Some((f.id?, f))).collect();
+    let marked = |f: &Facts| f.pattern && f.named && f.id.is_some_and(|id| skips_and_combines(&by_id, id) == (true, true));
+    let mut out = String::new();
+    let mut copied = 0;
+    for (feature, _) in features.iter().map(|f| f.get()).zip(&facts).filter(|(_, facts)| marked(facts)) {
+        let mut value = crate::format::value_to_upgrade(feature, crate::format::feature_budget(feature.len()))?;
+        value["pattern_names_in_order"] = Value::Bool(true);
+        // A feature is a slice of the design's text: where it starts is how far into it it is.
+        let start = feature.as_ptr() as usize - text.as_ptr() as usize;
+        out.push_str(&text[copied..start]);
+        out.push_str(&value.to_string());
+        copied = start + feature.len();
+    }
+    if copied == 0 {
+        return Ok(None);
+    }
+    out.push_str(&text[copied..]);
+    Ok(Some(out))
 }
 
 #[cfg(test)]
@@ -71,7 +144,7 @@ mod tests {
         unnamed["body_names"] = json!([]);
         let mut by_place = pattern(12, &[1, 2], &skip);
         by_place["body_names"] = json!(["", "Peg (2)", "Peg (3)"]);
-        let mut v = json!({"features": [
+        let v = json!({"features": [
             {"type": "box", "id": 1, "body_names": ["Plate"]},
             {"type": "combine", "id": 2, "operation": "cut"},
             {"type": "combine", "id": 3, "operation": "new_body"},
@@ -85,7 +158,9 @@ mod tests {
             pattern(11, &[11, 1, 2], &json!({"type": "rectangular", "skip_members": [[[[0, 1, 0]], 1, {"type": "single"}]]})),
             by_place,
         ]});
-        super::step(&mut v).unwrap();
+        let saved = v.to_string();
+        let text = super::text_step(&saved, None).unwrap().unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
         let marked: Vec<u64> = v["features"]
             .as_array()
             .unwrap()
@@ -94,8 +169,10 @@ mod tests {
             .map(|f| f["id"].as_u64().unwrap())
             .collect();
         assert_eq!(marked, [4, 10, 11]);
-        let mut empty = json!({"name": "Untitled"});
-        super::step(&mut empty).unwrap();
-        assert_eq!(empty, json!({"name": "Untitled"}));
+        // Every other byte is as it was.
+        assert_eq!(text.replace(r#""pattern_names_in_order":true,"#, ""), saved);
+        for unchanged in [r#"{"name":"combine"}"#, r#"{"features":null}"#, r#"{"features":[{"id":1,"type":"combine"},null,7]}"#] {
+            assert_eq!(super::text_step(unchanged, None).unwrap(), None, "{unchanged}");
+        }
     }
 }

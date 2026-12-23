@@ -119,3 +119,21 @@ fn copies_of_a_peg_0_69_0_named_by_place_keep_their_names_and_the_later_cut() {
         }
     }
 }
+
+/// A design 0.69.0 saved with such a pattern opens however large it is, and its names are read in
+/// order as in a small one: 18 sketches of 5,000 lines take more memory as JSON values than an older
+/// design may.
+#[test]
+fn a_large_design_with_a_patterned_combine_saved_by_0_69_0_opens() {
+    use super::patch_half_discs_saved::{fixture_text, with_large_sketches};
+    use solidcraft_doc::{format::read, json_budget};
+    let text = fixture_text("pattern-of-a-cut-plate-skipping-a-copy-0.69.0.sc");
+    let large = with_large_sketches(&text);
+    assert!(json_budget::from_str_bounded(&large, json_budget::MAX_VALUE_MEMORY_BYTES).is_err(), "larger than an older design may be");
+    let (small, opened) = (read(&text).unwrap(), read(&large).unwrap());
+    let own = small.features.len();
+    assert_eq!(opened.features.len(), own + 18);
+    assert_eq!(opened.features[..own], small.features[..]);
+    let marked: Vec<&str> = opened.features.iter().filter(|f| f.pattern_names_in_order).map(|f| f.name.as_str()).collect();
+    assert_eq!(marked, ["Row"]);
+}
