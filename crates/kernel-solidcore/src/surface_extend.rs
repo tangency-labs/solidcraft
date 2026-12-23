@@ -449,7 +449,7 @@ fn past_seams(body: &Body, at: &[Vec3]) -> Result<Vec<Vec3>> {
         let mut seam = f64::INFINITY;
         let mut outline: Option<(f64, usize)> = None;
         for (i, e) in r.edges.iter().enumerate() {
-            let Some(c) = ops.edge_closest_point(order, i, [p.x, p.y, p.z]).map_err(|err| failed("pick", err.to_string()))? else { continue };
+            let Some(c) = ops.edge_closest_point(order, i, [p.x, p.y, p.z]).map_err(|err| crate::body::ops_failure("pick", err))? else { continue };
             if is_seam(e) {
                 seam = seam.min(c.distance);
             } else if on_an_outline(e) && outline.is_none_or(|(d, _)| c.distance < d) {
