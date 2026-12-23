@@ -2534,7 +2534,11 @@ pub(crate) fn cover_plane_faces(b: &mut Built, p: &solidcraft_engine::Preview) {
             .doc
             .feature(plane.feature)
             .and_then(|f| solidcraft_engine::view::construction_plane_face(&p.doc, &st, f))
-            .and_then(|(body, faces)| crate::viewport::face_cover(&plane.plane, &p.after.body(&body)?.mesh(), &faces));
+            // A hidden body is left out of `after`, and its face still sizes the finished plane.
+            .and_then(|(body, faces)| {
+                let made_from = p.after.body(&body).or_else(|| st.body(&body))?;
+                crate::viewport::face_cover(&plane.plane, &made_from.mesh(), &faces)
+            });
     }
 }
 

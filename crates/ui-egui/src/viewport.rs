@@ -11794,7 +11794,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 sc.xray_tri(q[i].to_f32(), n, fill);
             }
             for i in 0..4 {
-                sc.line(q[i].to_f32(), q[(i + 1) % 4].to_f32(), edge, 1.3, true);
+                sc.line(q[i].to_f32(), q[(i + 1) % 4].to_f32(), edge, 1.2, true);
             }
         }
     }
