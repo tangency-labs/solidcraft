@@ -3580,19 +3580,21 @@ fn blend_impl_tried(
         let each = vec![size; sizes.len()];
         let mut tried = crate::attempts::begin("ops.blend.estimate_verify");
         tried.note("size", &size);
-        let verified = blend_impl_in(
-            &copy,
-            mapped.as_ref(),
-            kind,
-            edges,
-            &each,
-            edge_turns,
-            setbacks,
-            corners,
-            options,
-            InTurn::No,
-            SplitEnds::No,
-        );
+        let verified = with_estimated_sizes(|| {
+            blend_impl_in(
+                &copy,
+                mapped.as_ref(),
+                kind,
+                edges,
+                &each,
+                edge_turns,
+                setbacks,
+                corners,
+                options,
+                InTurn::No,
+                SplitEnds::No,
+            )
+        });
         tried.end(&verified);
         match verified {
             Ok(_) => return Err(too_large(size, true)),
@@ -3678,7 +3680,8 @@ fn estimated_sizes() -> bool {
 /// estimate of the largest size that fits ([`Error::TooLarge`] with `builds` false), as
 /// before any size is tried: for a caller that searches the sizes itself and reads the
 /// refusals only for where to look next, which would otherwise pay a blend more for each size
-/// it tries.
+/// it tries. Rounds that overrun each other are not tried one side first there either: that is
+/// for the size asked.
 pub fn with_estimated_sizes<T>(f: impl FnOnce() -> T) -> T {
     struct Restore(bool);
     impl Drop for Restore {
@@ -4543,7 +4546,10 @@ fn blend_impl_in(
                 && in_turn == InTurn::No
                 && corners == Corners::Filled
                 && setbacks.is_empty()
-                && !any_swept(turn, edge_turns) =>
+                && !any_swept(turn, edge_turns)
+                // a size only tried to see what fits: two builds more for each would make a
+                // refusal wait seconds for its answer
+                && !estimated_sizes() =>
         {
             let note = crate::session::note();
             let failed = crate::session::failed_so_far();

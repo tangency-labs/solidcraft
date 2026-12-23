@@ -1750,6 +1750,27 @@ fn a_round_builds_at_the_crossing_of_spherical_valleys() {
     assert_eq!(corner_faces, 2);
 }
 
+/// While a caller only searches for a size that fits, a size is not tried one side first: the
+/// wall's height, which builds when it is asked for, is refused there as too large, at once.
+#[test]
+fn a_size_search_does_not_round_a_boss_wall_one_side_first() {
+    all_fixes();
+    let (part, edges) = boss_on_disc();
+    for r in [0.6, 1.0] {
+        let c = part.copy().unwrap();
+        let _ = attempts::take_jsonl();
+        let refused = with_estimated_sizes(|| {
+            blend(&c, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap_err()
+        });
+        let log = attempts::take_jsonl();
+        assert!(
+            matches!(refused, Error::TooLarge { .. }),
+            "{r}: {refused:?}"
+        );
+        assert!(!log.contains("_first_in_turns"), "{r}");
+    }
+}
+
 /// Bar 90 x 9 x 10, with the X-axis ring spanning x = 50..62.
 /// Work in the ring's YZ section, with its centre translated to (0, 0).
 /// Its outer circle has R = 25, the bar top is z = 5, its near side y = 23.5.
