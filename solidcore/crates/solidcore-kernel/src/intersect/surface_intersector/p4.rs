@@ -2760,6 +2760,12 @@ fn close_to_boundary_end_point<'s, V: IntersectorVirtuals<'s> + ?Sized>(
     if !closing.deviation.is_finite() || closing.deviation > v.intersector().this_approx_tol_3d {
         return Ok(());
     }
+    let uv_domains = v.intersector().uv_domains;
+    if !(uv_domains[0].contains_point(closing.uv_pos(SrfIndex::First), 0.0)
+        && uv_domains[1].contains_point(closing.uv_pos(SrfIndex::Second), 0.0))
+    {
+        return Ok(());
+    }
     let step = last_tsp.crv_pos().distance(closing.crv_pos());
     if !step.is_finite() || step <= EFF_ZERO {
         return Ok(());
@@ -4071,5 +4077,20 @@ mod tests {
         close_to_boundary_end_point(&mut si_far, k).unwrap();
         assert_eq!(si_far.curve_points().len(), 2);
         assert!(si_far.point(fep).unwrap().curve_parameter < 0.0);
+
+        // On first domain's boundary (u = 1.0) but outside the second domain (u <= 0.9995):
+        // must not append even when the gap (5e-4) is inside tolerance (1e-3).
+        let dom2_short = Extent2d::from_bounds(0.0, 0.0, 0.9995, 1.0);
+        let mut si_oob = SurfaceIntersector::new(k, &a, &unit(), &b, &dom2_short, false).unwrap();
+        si_oob.this_approx_tol_3d = 0.001;
+        let op0 = si_oob.alloc_point(make_pt(&si_oob, 0.5, 0.0));
+        let op1 = si_oob.alloc_point(make_pt(&si_oob, 0.9995, 0.4995));
+        let oep = si_oob.alloc_point(make_pt(&si_oob, 1.0, -1.0));
+        si_oob.add_point_to_curve(op0).unwrap();
+        si_oob.add_point_to_curve(op1).unwrap();
+        si_oob.end_point = Some(oep);
+        close_to_boundary_end_point(&mut si_oob, k).unwrap();
+        assert_eq!(si_oob.curve_points().len(), 2);
+        assert!(si_oob.point(oep).unwrap().curve_parameter < 0.0);
     }
 }
