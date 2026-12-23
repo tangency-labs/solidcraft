@@ -43,8 +43,8 @@ fn the_top_of_a_flanged_plate_from_0_69_0_moves_in_by_most_of_its_thickness() {
     assert!((volume - 4578.097).abs() < 1e-3, "{volume}");
 }
 
-/// #37278: the volume of a plate 80 long and `wide`, `t` thick, with a flange `high` on its short edge, bent
-/// with `r` inside, less what its top moved in by `d` takes off: the top and the inside round go
+/// #37278: the volume of a plate 80 long and `wide`, `t` thick, with a flange `high` on its short
+/// edge, bent with `r` inside, less what its top moved in by `d` takes off: the top and the inside round go
 /// down together over the `80 - t` from the far edge to the flange's inside.
 fn flanged(wide: f64, t: f64, r: f64, high: f64, d: f64) -> f64 {
     let bend = std::f64::consts::PI / 4.0 * ((r + t) * (r + t) - r * r);
@@ -101,6 +101,125 @@ fn a_plate_saved_with_a_step_opens_as_saved_and_says_so() {
             let (volume, faces) = sheet(&mut s);
             let want = flanged(50.0, 3.0, 3.0, 15.0, d);
             assert!(rel(volume, want) < 1e-6 && faces == 10, "{release} {d}: {volume} with {faces} faces, against {want}");
+        }
+    }
+}
+
+/// #37278: a 40 x 30 box `H` high with one long edge rounded `R`, the corner cut away and a whole
+/// cylinder joined there. A round made so was no round to the move, and stayed behind. All four
+/// edges follow now, the one that the cylinder's seam splits too: the end section is the box's, `d`
+/// higher, less the corner's `(1 - pi / 4) R^2`.
+#[test]
+fn a_round_made_by_joining_a_cylinder_follows_the_face_at_every_edge() {
+    let (high, r) = (19.47, 8.33);
+    for (right, top) in [(false, false), (true, false), (false, true), (true, true)] {
+        for d in [-0.684, 1.2] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": high, "body_name": "Part"}));
+            let corner = json!([if right { 40.0 - r } else { 0.0 }, 0, if top { high - r } else { 0.0 }]);
+            let cut = json!({"corner": corner, "length": r, "width": 30, "height": r, "operation": "cut", "targets": ["Part"]});
+            run(&mut s, "solid.box", cut);
+            let base = json!([if right { 40.0 - r } else { r }, 0, if top { high - r } else { r }]);
+            run(&mut s, "solid.cylinder", json!({"base": base, "axis": [0, 1, 0], "radius": r, "height": 30, "operation": "join"}));
+            let on = json!([20, 15, if top { high } else { 0.0 }]);
+            run(&mut s, "solid.offset_face", json!({"faces": [on], "distance": d}));
+            let (volume, faces) = sheet(&mut s);
+            let want = 30.0 * (40.0 * (high + d) - (1.0 - std::f64::consts::PI / 4.0) * r * r);
+            assert!(rel(volume, want) < 1e-6 && faces == 7, "{right} {top} {d}: {volume} with {faces} faces, against {want}");
+        }
+    }
+}
+
+/// The sides of a link: from the round `a` about the origin to the round `b` about `(l, 0)`, the
+/// upper tangent points of both.
+fn link_side(a: f64, b: f64, l: f64) -> [[f64; 2]; 2] {
+    let s = (a - b) / l;
+    let c = (1.0 - s * s).sqrt();
+    [[a * s, a * c], [l + b * s, b * c]]
+}
+
+/// #37278: one side of a link 8 thick, a plate with a cylinder joined at each end, moved in. Its
+/// large end turns more than half a circle, so the sides meet behind it and it rounds no corner
+/// between them; the small end goes with it. Both stay, as they always did, and so they do where
+/// the link is drawn with arcs, which was refused. The move takes off the strip `d` deep along the
+/// side, `l cos` long, and beyond each tangent point the half of the round's segment `d` deep.
+#[test]
+fn a_link_s_side_moves_between_its_round_ends() {
+    let half = |r: f64, d: f64| (r * r * ((r - d) / r).det_acos() - (r - d) * (r * r - (r - d) * (r - d)).sqrt()) / 2.0;
+    for (a, b, l, d) in [(10.01, 2.83, 49.5, 0.766), (12.0, 5.0, 30.0, 1.5), (6.0, 6.0, 40.0, 1.0)] {
+        let [p, q] = link_side(a, b, l);
+        let on = json!([[(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0, 4]]);
+        for arcs in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"name": "S", "plane": "XY"}));
+            let (below_p, below_q) = ([p[0], -p[1]], [q[0], -q[1]]);
+            if arcs {
+                run(&mut s, "sketch.line", json!({"sketch": "S", "points": [p, q]}));
+                run(&mut s, "sketch.arc.three_point", json!({"sketch": "S", "start": q, "end": below_q, "through": [l + b, 0]}));
+                run(&mut s, "sketch.line", json!({"sketch": "S", "points": [below_q, below_p]}));
+                run(&mut s, "sketch.arc.three_point", json!({"sketch": "S", "start": below_p, "end": p, "through": [-a, 0]}));
+            } else {
+                run(&mut s, "sketch.line", json!({"sketch": "S", "points": [p, q, below_q, below_p, p]}));
+            }
+            run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 8, "body_name": "Link"}));
+            if !arcs {
+                for (x, r) in [(0.0, a), (l, b)] {
+                    run(&mut s, "solid.cylinder", json!({"base": [x, 0, 0], "axis": [0, 0, 1], "radius": r, "height": 8, "operation": "join"}));
+                }
+            }
+            let whole = sheet(&mut s).0;
+            run(&mut s, "solid.offset_face", json!({"faces": on, "distance": -d}));
+            let (volume, faces) = sheet(&mut s);
+            let side = (l * l - (a - b) * (a - b)).sqrt();
+            let want = whole - 8.0 * (side * d + half(a, d) + half(b, d));
+            assert!(rel(volume, want) < 1e-6 && faces == 6, "{a} {b} {arcs}: {volume} with {faces} faces, against {want}");
+        }
+    }
+}
+
+/// #37278: the tip of a lug, a round between two sides that meet beyond it, follows a side that
+/// moves whether it was drawn with an arc, as it always did, or made by joining a cylinder, and
+/// wherever the cylinder's seam lies on it. The sharp outline is a triangle on the line `x = 0`
+/// with its sides at `h` to the x axis; its tip loses `r^2 (cot h - (pi / 2 - h))` to the round.
+#[test]
+fn a_lug_s_tip_follows_its_side_however_it_was_made() {
+    let (r, l, d) = (4.0, 30.0, -0.7);
+    for degrees in [45.0_f64, 30.0, 10.0] {
+        let h = degrees.to_radians();
+        let (n, c) = ([h.det_sin(), h.det_cos()], h.det_sin() * l + r);
+        // the base's half, and the moved side's end on it; the corner the two sides meet at
+        let (base, moved) = (c / n[1], (c + d) / n[1]);
+        let corner = (2.0 * c + d) / (2.0 * n[0]);
+        let round = r * r * (1.0 / h.det_tan() - (std::f64::consts::FRAC_PI_2 - h));
+        let want = 8.0 * ((base + moved) * corner / 2.0 - round);
+        for turn in 0..4 {
+            let at = |x: f64, y: f64| match turn {
+                0 => [x, y],
+                1 => [-y, x],
+                2 => [-x, -y],
+                _ => [y, -x],
+            };
+            let t = [l + r * n[0], r * n[1]];
+            let (foot, head, above, below) = (at(0.0, -base), at(0.0, base), at(t[0], t[1]), at(t[0], -t[1]));
+            for arc in [false, true] {
+                let mut s = Session::default();
+                run(&mut s, "sketch.create", json!({"name": "S", "plane": "XY"}));
+                if arc {
+                    run(&mut s, "sketch.line", json!({"sketch": "S", "points": [below, foot, head, above]}));
+                    run(&mut s, "sketch.arc.three_point", json!({"sketch": "S", "start": above, "end": below, "through": at(l + r, 0.0)}));
+                } else {
+                    run(&mut s, "sketch.line", json!({"sketch": "S", "points": [foot, head, above, below, foot]}));
+                }
+                run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 8, "body_name": "Lug"}));
+                if !arc {
+                    let [x, y] = at(l, 0.0);
+                    run(&mut s, "solid.cylinder", json!({"base": [x, y, 0], "axis": [0, 0, 1], "radius": r, "height": 8, "operation": "join"}));
+                }
+                let [x, y] = at(t[0] / 2.0, (base + t[1]) / 2.0);
+                run(&mut s, "solid.offset_face", json!({"faces": [[x, y, 4]], "distance": d}));
+                let (volume, _) = sheet(&mut s);
+                assert!(rel(volume, want) < 1e-6, "{degrees} {turn} {arc}: {volume} against {want}");
+            }
         }
     }
 }
