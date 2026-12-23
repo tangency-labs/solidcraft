@@ -218,11 +218,6 @@ pub struct SPoint {
     /// Not saved when false, so a design without one is written as it was.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub construction: bool,
-    /// A name of the user's (`mount`), as a parameter has one: expressions anywhere in the design
-    /// read the point's coordinates in its part's frame as `mount.x`, `mount.y` and `mount.z`
-    /// (#34665). Not saved when absent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
 }
 
 /// The expressions of a point placed by parameters, over the design's parameters; a coordinate
@@ -1231,6 +1226,13 @@ pub struct Sketch {
     /// Display options (Sketch Palette).
     #[serde(default, skip_serializing_if = "is_default_view")]
     pub view: SketchView,
+    /// The names the user gave points (`mount`), by point id, as a parameter has one: expressions
+    /// anywhere in the design read the point's coordinates in its part's frame as `mount.x`,
+    /// `mount.y` and `mount.z` (#34665). On the sketch and not on its points, because 0.69 drops
+    /// what it doesn't know in a point and keeps it here. An id the sketch no longer has names
+    /// nothing. Not saved when empty.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    point_names: std::collections::BTreeMap<String, String>,
 }
 
 impl Sketch {
@@ -1255,6 +1257,7 @@ impl Sketch {
             equations,
             counters: _,
             view: _,
+            point_names: _,
             frame,
         } = self;
         format!(
@@ -1295,8 +1298,7 @@ impl Sketch {
 
     pub fn new() -> Self {
         Sketch {
-            points: vec![SPoint { id: "origin".into(), pos: Vec2::ZERO, fixed: true, link: None, exprs: None, construction: false, name: None }]
-                .into(),
+            points: vec![SPoint { id: "origin".into(), pos: Vec2::ZERO, fixed: true, link: None, exprs: None, construction: false }].into(),
             curves: SharedVec::default(),
             constraints: Vec::new(),
             patterns: Vec::new(),
@@ -1312,6 +1314,7 @@ impl Sketch {
             equations: Vec::new(),
             counters: Default::default(),
             view: SketchView::default(),
+            point_names: Default::default(),
         }
     }
 
@@ -1483,7 +1486,9 @@ impl Sketch {
             return Err(SketchError::TooLarge);
         }
         let id = self.new_id(id, "p", taken)?;
-        self.points.push(SPoint { id, pos: p, fixed: false, link: None, exprs: None, construction: false, name: None });
+        // A new point has no name, whatever a point deleted before it had by this id.
+        self.point_names.remove(&id);
+        self.points.push(SPoint { id, pos: p, fixed: false, link: None, exprs: None, construction: false });
         Ok(self.points.len() - 1)
     }
 
@@ -3500,7 +3505,23 @@ impl Sketch {
 
     /// The points with a name of the user's (#34665): (index, name), in the sketch's order.
     pub fn named_points(&self) -> impl Iterator<Item = (usize, &str)> {
-        self.points.iter().enumerate().filter_map(|(i, p)| p.name.as_deref().map(|n| (i, n)))
+        // A sketch without names, as nearly all are, is not walked.
+        let points = if self.point_names.is_empty() { &[][..] } else { &self.points[..] };
+        points.iter().enumerate().filter_map(|(i, p)| self.point_names.get(&p.id).map(|n| (i, n.as_str())))
+    }
+
+    /// The name the user gave the point at `index` (#34665).
+    pub fn point_name(&self, index: usize) -> Option<&str> {
+        self.point_names.get(&self.points.get(index)?.id).map(String::as_str)
+    }
+
+    /// Give the point at `index` a name, or take its name away (#34665).
+    pub fn name_point(&mut self, index: usize, name: Option<&str>) {
+        let Some(id) = self.points.get(index).map(|p| p.id.clone()) else { return };
+        match name {
+            Some(n) => self.point_names.insert(id, n.to_string()),
+            None => self.point_names.remove(&id),
+        };
     }
 
     /// The point named `name` by the user (#34665), not by its id.

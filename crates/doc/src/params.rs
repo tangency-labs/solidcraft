@@ -1690,7 +1690,8 @@ impl Document {
             let mut names = BTreeMap::new();
             for (from, to) in &edits {
                 qualified_group(to, &paths)?;
-                if !taken.insert(to.as_str()) {
+                // A named point's coordinate (`mount.z`, #34665) has its name too.
+                if !taken.insert(to.as_str()) || self.is_driven_param(to) {
                     return Err(DocError::Invalid(format!("there is already a parameter `{to}`")));
                 }
                 names.insert(from.as_str(), to.as_str());

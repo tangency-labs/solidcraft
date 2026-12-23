@@ -32,7 +32,9 @@ impl Document {
     /// Every named point and datum, in timeline order: named sketch points, then each
     /// construction point whose feature name is a parameter name (`mount`, not `Point 1`) and no
     /// other construction point's. Two components may each hold a point of the same name
-    /// (#11258); neither publishes then, so `P.x` never reads the wrong one.
+    /// (#11258); neither publishes then, so `P.x` never reads the wrong one. Nor does a construction
+    /// point whose `z` would be the name of a parameter (`hole.z` in a group `hole`): the parameter
+    /// keeps its name.
     pub fn published_points(&self) -> Vec<PublishedPoint> {
         let mut out = Vec::new();
         for (feature_index, f) in self.features.iter().enumerate() {
@@ -49,16 +51,14 @@ impl Document {
                         });
                     }
                 }
-                FeatureKind::ConstructionPoint { .. } if publishes(&f.name) && self.construction_points_named(&f.name) == 1 => {
-                    out.push(PublishedPoint {
-                        name: f.name.clone(),
-                        feature_index,
-                        feature_id: f.id,
-                        feature_name: f.name.clone(),
-                        point_id: None,
-                        linked: None,
-                    })
-                }
+                FeatureKind::ConstructionPoint { .. } if self.construction_name_publishes(&f.name) => out.push(PublishedPoint {
+                    name: f.name.clone(),
+                    feature_index,
+                    feature_id: f.id,
+                    feature_name: f.name.clone(),
+                    point_id: None,
+                    linked: None,
+                }),
                 _ => {}
             }
         }
@@ -118,9 +118,20 @@ impl Document {
     pub fn has_published_points(&self) -> bool {
         self.features.iter().any(|f| match &f.kind {
             FeatureKind::Sketch { sketch, .. } => sketch.named_points().next().is_some(),
-            FeatureKind::ConstructionPoint { .. } => publishes(&f.name) && self.construction_points_named(&f.name) == 1,
+            FeatureKind::ConstructionPoint { .. } => self.construction_name_publishes(&f.name),
             _ => false,
         }) || self.links.values().any(|l| !l.points.is_empty())
+    }
+
+    /// Whether the construction point called `name` publishes its coordinates in this design.
+    fn construction_name_publishes(&self, name: &str) -> bool {
+        publishes(name) && self.construction_points_named(name) == 1 && !self.has_z_parameter(name)
+    }
+
+    /// Whether a parameter has the name a point `name` would publish its `z` under.
+    fn has_z_parameter(&self, name: &str) -> bool {
+        let z = format!("{name}.z");
+        self.param(&z).is_some() || self.text_param(&z).is_some()
     }
 
     /// How many construction points, in any component, are called `name`.
@@ -139,6 +150,9 @@ impl Document {
             self.published_points().into_iter().any(|p| p.name == name && !(p.feature_id == sketch_id && p.point_id.as_deref() == Some(point)));
         if taken || (publishes(name) && self.construction_points_named(name) > 0) {
             return Some(format!("there is already a point or datum named `{name}`"));
+        }
+        if self.has_z_parameter(name) {
+            return Some(format!("there is already a parameter `{name}.z`, so a point can't be named `{name}`: its coordinate would have that name"));
         }
         let is_id = self.features.iter().any(|f| match &f.kind {
             FeatureKind::Sketch { sketch, .. } => sketch.points.iter().any(|p| p.id == name) || sketch.curves.iter().any(|c| c.id == name),
@@ -213,16 +227,14 @@ impl Document {
         {
             return Err(DocError::Invalid(why));
         }
-        if let Some(old) = sk.points.get(index).and_then(|p| p.name.clone())
-            && name != Some(old.as_str())
-            && let Some(why) = self.point_read_problem(&old)
+        if let Some(old) = sk.point_name(index)
+            && name != Some(old)
+            && let Some(why) = self.point_read_problem(old)
         {
             return Err(DocError::Invalid(why));
         }
         let mut next = self.clone();
-        if let Some(p) = next.sketch_mut(sketch_id)?.points.get_mut(index) {
-            p.name = name.map(str::to_string);
-        }
+        next.sketch_mut(sketch_id)?.name_point(index, name);
         next.check_driven_timeline()?;
         *self = next;
         Ok(())
@@ -230,6 +242,45 @@ impl Document {
 }
 
 impl Document {
+    /// Why the linked component `component` can't be renamed to `new` (#34665): expressions read
+    /// its design's points under its present name (`head::mount.z`), or read another linked
+    /// component's under `new`. `None` for a component that is no link.
+    pub fn link_rename_problem(&self, component: u64, new: &str) -> Option<String> {
+        if !self.links.contains_key(&component) {
+            return None;
+        }
+        let old = self.link_alias(component);
+        if old == Some(new) {
+            return None;
+        }
+        let used = self.referenced_names();
+        let read_under = |alias: &str| -> Vec<String> {
+            let prefix = format!("{alias}::");
+            let mut read: Vec<String> = used.iter().filter(|n| n.starts_with(&prefix)).cloned().collect();
+            read.sort();
+            read
+        };
+        let listed = |read: &[String]| {
+            let mut users: Vec<String> = read.iter().flat_map(|n| self.param_users(n)).map(|u| u.describe()).collect();
+            users.sort();
+            users.dedup();
+            let names = read.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
+            if users.is_empty() { names } else { format!("{names} (by {})", users.join(", ")) }
+        };
+        if let Some(old) = old {
+            let read = read_under(old);
+            if !read.is_empty() {
+                return Some(format!(
+                    "the points of the linked design `{old}` are read as {}: change what reads them before renaming it",
+                    listed(&read)
+                ));
+            }
+        }
+        let taken = self.links.keys().any(|&c| c != component && self.link_alias(c) == Some(new));
+        let read = if taken { read_under(new) } else { Vec::new() };
+        (!read.is_empty()).then(|| format!("another linked design is called `{new}`, and its points are read as {}", listed(&read)))
+    }
+
     /// The points of the linked component `component`'s design that this design's expressions
     /// read (`head::mount.x` reads `mount`) and the link no longer has (#34665): a design relinked
     /// to one without such a point, or one whose point was renamed. Each once, sorted.

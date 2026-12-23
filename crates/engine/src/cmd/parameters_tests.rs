@@ -2915,6 +2915,51 @@ fn bench_param_conflict_precheck() {
     measure_edit("accepted_20sketches", p20sk, "45 mm", true);
 }
 
+/// A design 0.69.2 saved, with a parameter `hole.z` in the group `hole`, one that reads it and a
+/// box on both.
+const Z_PARAMETER_SAVED_BY_0_69: &str = r#"{"features":[{"body_names":["Body1"],"corner":[0.0,0.0,0.0],"height":"depth","id":2,"length":"hole.z","name":"Block","operation":"new_body","param_names":["d1","d2","d3"],"suppressed":false,"type":"box","width":"10 mm"}],"format":"solidcraft/98","name":"hole","next_component_color_index":0,"next_id":3,"params":[{"expr":"5 mm","model":false,"name":"hole.z","unit":"mm"},{"expr":"hole.z * 2","model":false,"name":"depth","unit":"mm"}],"reserved_body_names":["Body1"],"units":"mm","user_parameter_groups":{"groups":[{"id":1,"name":"hole","namespace":true}],"members":{"hole.z":1}}}"#;
+
+/// #34665: a parameter whose name ends in `.z` stays a parameter beside named points: it can be
+/// changed, and a rename of it or of its group reaches what reads it.
+#[test]
+fn a_saved_parameter_ending_in_z_is_changed_and_renamed_as_any_other() {
+    let open = || Session::new(solidcraft_doc::Document::from_json(Z_PARAMETER_SAVED_BY_0_69).unwrap());
+    let expr = |s: &Session, name: &str| s.doc.param(name).unwrap().expr.clone();
+    let mut s = open();
+    assert!(rel(volume(&mut s), 5.0 * 10.0 * 10.0) < 1e-9, "{}", volume(&mut s));
+    run(&mut s, "parameters.change", json!({"name": "hole.z", "expression": "6 mm"}));
+    assert!(rel(volume(&mut s), 6.0 * 10.0 * 12.0) < 1e-9, "{}", volume(&mut s));
+    run(&mut s, "parameters.rename", json!({"name": "hole.z", "new_name": "hole.deep"}));
+    assert_eq!(expr(&s, "depth"), "hole.deep * 2");
+    assert!(rel(volume(&mut s), 6.0 * 10.0 * 12.0) < 1e-9, "{}", volume(&mut s));
+
+    // Its group renamed: the parameter and what reads it follow.
+    let mut s = open();
+    run(&mut s, "parameters.group.rename", json!({"group": 1, "name": "bore"}));
+    assert_eq!(expr(&s, "depth"), "bore.z * 2");
+    assert!(rel(volume(&mut s), 5.0 * 10.0 * 10.0) < 1e-9, "{}", volume(&mut s));
+
+    // A point can't take the parameter's name: a sketch point is refused `hole`, and a
+    // construction point called so, as an older design may have one, publishes nothing.
+    let mut s = open();
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    let rect = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let corner = rect["corners"]["top_right"].clone();
+    let e = err(&mut s, "parameters.name_point", json!({"sketch": sketch, "point": corner, "name": "hole"}));
+    assert!(e.contains("already a parameter `hole.z`"), "{e}");
+    run(&mut s, "construct.point.vertex", json!({"point": {"point": [1, 2, 3]}, "name": "hole"}));
+    let list = run(&mut s, "parameters.list", json!({}));
+    assert_eq!(row(&list, "hole.z")["value"].as_f64(), Some(5.0), "{list}");
+    run(&mut s, "parameters.change", json!({"name": "hole.z", "expression": "7 mm"}));
+    assert!(rel(volume(&mut s), 7.0 * 10.0 * 14.0) < 1e-9, "{}", volume(&mut s));
+
+    // Nor can a group's rename give a parameter the name of a point's coordinate.
+    run(&mut s, "parameters.name_point", json!({"sketch": sketch, "point": corner, "name": "mount"}));
+    let e = err(&mut s, "parameters.group.rename", json!({"group": 1, "name": "mount"}));
+    assert!(e.contains("already a parameter `mount.z`"), "{e}");
+}
+
 #[test]
 fn parameter_group_paths_drive_geometry_and_survive_history() {
     let mut s = Session::default();

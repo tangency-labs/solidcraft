@@ -600,10 +600,11 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
                     i += 1;
                 }
             }
-            // Only .x, .y and .z select a point's coordinates (.z only a named point's or datum's,
-            // #34665). Keep those as member tokens even outside sketches. A qualified parameter is
-            // one identifier and one source span for lookup, dependency scans and reference
-            // rewrites.
+            // Only .x and .y select sketch coordinates. Keep those as member tokens
+            // even outside sketches. A qualified parameter is one identifier and one
+            // source span for lookup, dependency scans and reference rewrites. A name ending in
+            // .z is one identifier too: a parameter's (`hole.z`), or the coordinate a named point
+            // or datum publishes (`mount.z`, #34665).
             let first_end = i;
             let mut leaf = st;
             while cs.get(i).is_some_and(|(_, c)| *c == '.') && cs.get(i + 1).is_some_and(|(_, c)| c.is_alphabetic() || *c == '_') {
@@ -614,7 +615,7 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
                 }
             }
             let id = |a, b| (Tok::Id(s.get(at(a)..at(b)).unwrap_or_default().to_string()), at(a), at(b));
-            if leaf != st && matches!(s.get(at(leaf)..at(i)), Some("x" | "y" | "z")) {
+            if leaf != st && matches!(s.get(at(leaf)..at(i)), Some("x" | "y")) {
                 out.push(id(st, first_end));
                 let mut dot = first_end;
                 while dot < i {
@@ -1065,11 +1066,11 @@ pub(crate) fn is_name_shaped(s: &str) -> bool {
     matches!(cs.next(), Some(c) if c.is_alphabetic() || c == '_') && cs.all(|c| c.is_alphanumeric() || c == '_')
 }
 
-/// The spelling of a parameter path. The coordinate suffixes always belong to points (`.x` and
-/// `.y` to sketch points, all three to named points and datums, #34665), independent of the
-/// contents of a design.
+/// The spelling of a parameter path. The two coordinate suffixes always
+/// belong to sketch points, independent of the contents of a design. A name ending in `.z` can be
+/// a parameter's: a named point or datum whose `.z` would be that name publishes nothing (#34665).
 pub(crate) fn parameter_path(s: &str) -> bool {
-    !s.ends_with(".x") && !s.ends_with(".y") && !s.ends_with(".z") && s.split('.').all(is_name_shaped)
+    !s.ends_with(".x") && !s.ends_with(".y") && s.split('.').all(is_name_shaped)
 }
 
 /// A value typed as a definition, `name = expression` (or `#name = expression`, #2371): the name
@@ -1340,7 +1341,15 @@ impl Parser<'_> {
                 if let Some(u) = unit(&id) {
                     return Ok(u);
                 }
-                (self.lookup)(&id)
+                let read = (self.lookup)(&id);
+                // No parameter of this name: say it as a point's coordinate (#34665).
+                if let (Err(_), Some(point)) = (&read, id.strip_suffix(".z")) {
+                    return match self.members {
+                        Some(members) => members(point, "z"),
+                        None => published_coordinate(self.lookup, point, "z"),
+                    };
+                }
+                read
             }
             Some(Tok::Op(c)) => Err(DocError::Expr(format!("unexpected `{c}`"))),
             None => Err(DocError::Expr("unexpected end of expression".into())),
@@ -1379,6 +1388,9 @@ pub fn published_coordinate(lookup: &dyn Fn(&str) -> Result<Value, DocError>, po
             Some((alias, inner)) => format!(
                 "the design linked as `{alias}` has no named point or datum `{inner}` (or no linked component is named `{alias}`): `{name}` reads the coordinate of a point the linked design names"
             ),
+            None if member == "z" => {
+                format!("no parameter `{name}`, and no named point or datum `{point}`: `{name}` reads the coordinate of a point given a name")
+            }
             None => format!("no named point or datum `{point}`: `{name}` reads the coordinate of a point given a name"),
         }),
         e => e,
@@ -1948,7 +1960,7 @@ pub(crate) fn eval_params_uncached_with(
                 Read::Known(Err(DocError::Expr(format!("`{name}` has an error: {}", quoted_error(e)))))
             } else if let Some(def) = index.get(name.as_str()).copied() {
                 place.get(name.as_str()).map_or(Read::Open(def), |at| Read::Loop(*at))
-            } else if let Some((point, member)) = split_coordinate(&name) {
+            } else if let Some((point, member)) = split_coordinate(&name).filter(|(_, m)| COORDINATES.contains(m)) {
                 Read::Known(published_coordinate(&|n| Err(DocError::Expr(format!("unknown parameter `{n}`"))), point, member))
             } else {
                 Read::Known(Err(DocError::Expr(format!("unknown parameter `{name}`"))))
@@ -2790,8 +2802,10 @@ mod tests {
         // is a reference too, after the parameters, and never renamed as a parameter.
         assert_eq!(references(mixed), ["servo.width", "servo.x", "line.start.y"]);
         assert_eq!(references("mount.z + head::mount.z"), ["mount.z", "head::mount.z"]);
-        assert_eq!(point_members("mount.z"), [("mount".into(), "z".into())]);
-        assert!(definition("mount.z = 1").is_none(), "`.z` is a point's coordinate, never a parameter's name");
+        // `.z` is one name: a parameter's, as designs have them, or a named point's coordinate.
+        assert!(point_members("mount.z").is_empty());
+        assert_eq!(definition("hole.z = 1"), Some(("hole.z", "1")));
+        assert_eq!(rename_reference("hole.z * 2", "hole.z", "hole.deep"), "hole.deep * 2");
         assert_eq!(point_members(mixed), [("servo".into(), "x".into()), ("line.start".into(), "y".into())]);
         assert_eq!(rename_reference(mixed, "servo.width", "pcb.width"), "pcb.width + servo.x + line.start.y");
         let defs = [def("servo.width", "2.5 cm", "mm"), def("servo.mounting.hole", "1 mm", "mm"), def("answer", e, "mm")];

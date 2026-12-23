@@ -57,9 +57,13 @@ fn a_named_sketch_point_publishes_its_place_in_the_part_and_parameters_follow_it
     let want = plane.origin + plane.x * 20.0 + plane.y * 45.0;
     assert!(near(doc.param_values_with(Some(&live)).0["carriage_z"].v, 50.0 + want.z));
 
-    // The name is saved with the point, and a design read back publishes the same coordinates.
+    // The name is saved on the sketch, by the point's id: 0.69 keeps a field it doesn't know there
+    // and drops one inside a point. A design read back publishes the same coordinates.
     let json = doc.to_json();
-    assert!(json.contains("\"name\":\"mount\"") || json.contains("\"name\": \"mount\""));
+    let saved: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let sketch = saved["features"].as_array().unwrap().iter().find_map(|f| f.get("sketch")).unwrap();
+    assert_eq!(sketch["point_names"], serde_json::json!({"p1": "mount"}), "{sketch}");
+    assert!(sketch["points"].as_array().unwrap().iter().all(|p| p.get("name").is_none()), "{sketch}");
     let back = Document::from_json(&json).unwrap();
     assert_eq!(back.published_points().len(), 1);
     assert!(near(evaluated(&back).state().driven_params()["mount.z"].v, want.z));
@@ -108,7 +112,7 @@ fn reading_a_coordinate_refuses_unknown_names_other_members_and_reads_before_the
     let unknown = check(&mut doc, "nozzle.y");
     assert!(unknown.contains("no named point or datum `nozzle`"), "{unknown}");
     let w = check(&mut doc, "mount.w");
-    assert!(w.contains("`x`, `y` or `z`, not `w`"), "{w}");
+    assert!(w.contains("unknown parameter `mount.w`"), "spelled as a grouped parameter is: {w}");
 
     // A name is unique, is a parameter name and is no sketch entity's id.
     assert!(doc.set_point_name(s, "p1", Some("2fast")).unwrap_err().to_string().contains("not a valid"));

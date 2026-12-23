@@ -5715,8 +5715,13 @@ fn a_gantry_reads_its_linked_toolheads_named_mount_and_keeps_the_tip_on_target()
     assert_eq!(values(&mut s), (120.0, 86.0));
     assert!(near3(tip(&s), target), "after Update Links the tip is at {:?}", tip(&s));
 
-    // Relinked to the taller toolhead, the carriage and the belt follow its mount at once.
+    // Expressions read the mount under the component's name, which stays while they do.
     let component = s.doc.links.keys().next().copied().unwrap();
+    let e = s.execute("component.rename", &json!({"component": component, "name": "tool"})).unwrap_err().to_string();
+    assert!(e.contains("`head::mount.z`") && e.contains("carriage_z"), "{e}");
+    assert_eq!(values(&mut s), (120.0, 86.0));
+
+    // Relinked to the taller toolhead, the carriage and the belt follow its mount at once.
     run(&mut s, "component.relink", json!({"component": component, "path": tall}));
     assert_eq!(values(&mut s), (128.0, 95.0));
     assert!(near3(tip(&s), target), "after relinking the tip is at {:?}", tip(&s));
@@ -5731,6 +5736,24 @@ fn a_gantry_reads_its_linked_toolheads_named_mount_and_keeps_the_tip_on_target()
     run(&mut opened, "doc.open", json!({"path": saved}));
     assert_eq!(values(&mut opened), (128.0, 95.0));
     assert!(near3(tip(&opened), target), "opened offline the tip is at {:?}", tip(&opened));
+}
+
+/// A linked design whose points nothing reads is renamed freely, but not to a name another linked
+/// design's points are read under (#34665).
+#[test]
+fn a_linked_component_is_renamed_unless_its_new_name_is_one_expressions_read() {
+    let dir = folder("named-mount-rename");
+    let head = dir.join("head.sc");
+    let tall = dir.join("head_tall.sc");
+    toolhead(&head, 20.0, 30.0);
+    toolhead(&tall, 28.0, 45.0);
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": head, "name": "head"}));
+    let other = run(&mut s, "component.insert_design", json!({"path": tall, "name": "spare"}))["component"].clone();
+    run(&mut s, "parameters.add", json!({"name": "up", "expression": "head::mount.z"}));
+    run(&mut s, "component.rename", json!({"component": other, "name": "tool"}));
+    let e = s.execute("component.rename", &json!({"component": other, "name": "head"})).unwrap_err().to_string();
+    assert!(e.contains("another linked design is called `head`") && e.contains("`head::mount.z`"), "{e}");
 }
 
 #[test]

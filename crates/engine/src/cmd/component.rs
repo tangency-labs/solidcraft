@@ -901,6 +901,17 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
         .map(str::trim)
         .filter(|n| !n.is_empty() && n.chars().count() <= 128)
         .ok_or_else(|| bad(cmd, "`name` must be 1…128 characters"))?;
+    // Expressions read a linked design's points under this name (`head::mount.z`, #34665).
+    if let Some(why) = s.doc.link_rename_problem(id, name) {
+        return Err(bad(cmd, why));
+    }
+    if let Some(alias) = s.doc.link_alias(id).filter(|a| *a != name)
+        && let Some(link) = s.doc.links.get(&id)
+    {
+        for point in link.points.keys() {
+            super::parameters::check_pending_point_reads(s, &format!("{alias}::{point}"), cmd)?;
+        }
+    }
     let st = s.model.state();
     let placed = s.doc.body_frames_with_source(&st);
     let d = s.doc_mut();

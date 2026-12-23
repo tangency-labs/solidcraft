@@ -890,8 +890,9 @@ fn name_point(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad(cmd, "`name` must be text, or null to take the name away")),
     };
     let sk = sketch_store::read(&s.doc, sketch)?;
-    let (id, old) =
-        sk.point_by_ref(&point).map(|q| (q.id.clone(), q.name.clone())).ok_or_else(|| bad(cmd, format!("the sketch has no point `{point}`")))?;
+    let index = sk.resolve_point(&point).ok_or_else(|| bad(cmd, format!("the sketch has no point `{point}`")))?;
+    let id = sk.points.get(index).map(|q| q.id.clone()).unwrap_or_default();
+    let old = sk.point_name(index).map(str::to_string);
     // A captured joint's position not yet kept may read the old name: it would come back reading nothing.
     if let Some(old) = old.filter(|o| name.as_deref() != Some(o.as_str())) {
         check_pending_point_reads(s, &old, cmd)?;

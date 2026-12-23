@@ -258,11 +258,15 @@ As with a driven dimension, only what comes after the point in the timeline can 
 joints, which are solved after every feature. The sketch the point is in can't read it by its
 name; its own dimensions and points read it by its id (`p3.x`, in the sketch's own plane).
 
+A parameter in a group can have a name that ends in `.z` too (`hole.z` in the group `hole`). It
+keeps that name: a sketch point can't be named `hole` then, and a construction point called
+`hole` can't be read.
+
 A design that inserts another one (`component.insert_design`) reads the inserted design's named
 points under the component's name: `head::mount.z` in an assembly that inserted `head.sc` as
 `head`. The link keeps where they were, so the assembly also opens when the file is missing.
 Update Links and Relink Source read them again, and say so when a point an expression reads is
-gone. For example, a carriage placed at `target_tip_z + head::mount.z` keeps a toolhead's tip
+gone. While expressions read its points, the component can't be renamed. For example, a carriage placed at `target_tip_z + head::mount.z` keeps a toolhead's tip
 on target when the toolhead's mount moves, or when the link is changed to another toolhead.
 
 ## Checking a design across a parameter's range
