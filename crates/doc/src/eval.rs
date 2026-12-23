@@ -2,6 +2,8 @@
 
 use cad_geom::det::DetMath;
 
+#[path = "eval_full_round.rs"]
+mod full_round;
 #[path = "eval_overlap.rs"]
 mod overlap;
 #[path = "eval_parallel.rs"]
@@ -1507,6 +1509,28 @@ fn fillet_as_fitted(
     }
 }
 
+/// Resolve one ordered face reference against the current solid, using its persistent
+/// name on replay. A shared point alone cannot identify which body to round.
+fn fillet_face(st: &ModelState, f: &Feature, body: &Option<crate::BodyName>, slot: usize, face: &crate::FacePick) -> Result<(usize, usize)> {
+    let mut hit = None;
+    for (ti, mb) in st.bodies.iter().enumerate() {
+        if body.as_ref().is_some_and(|b| b.0 != mb.name) {
+            continue;
+        }
+        let index = match f.face_names.get(slot).filter(|name| !name.is_empty()) {
+            Some(name) => crate::name_lookup::locate_face_on_body(st, Some(&mb.name), name, face.0).filter(|hit| hit.body == ti).map(|hit| hit.face),
+            None => mb.body.face_at_point(face.0)?,
+        };
+        if let Some(fi) = index {
+            if hit.is_some() {
+                return Err(DocError::Invalid("fillet face is shared by several bodies: name its body".into()));
+            }
+            hit = Some((ti, fi));
+        }
+    }
+    hit.ok_or_else(|| DocError::Invalid("fillet face no longer exists".into()))
+}
+
 /// The warning of a fillet some of whose edges a larger round, overflowing its faces, removed
 /// whole: they are gone, so they are not rounded.
 fn removed_note(gone: &[Vec3]) -> String {
@@ -2071,7 +2095,7 @@ pub(crate) fn show_mm(v: f64) -> String {
 }
 
 impl ModelState {
-    /// The smallest radius fillet `feature` used when it reduced a radius too large for its edges.
+    /// A full round's radius or the smallest radius fillet `feature` used when it reduced its size.
     pub fn fitted_radius(&self, feature: u64) -> Option<f64> {
         self.fitted_range(feature).map(|(lo, _)| lo)
     }
@@ -6699,7 +6723,9 @@ fn chain_fingerprint(
     // A thread with chamfered ends cut by their cone (`cone_tip`) no longer leaves a ring ledge
     // where an end opens into a countersink (#33713), so one saved before rebuilds once. A thread
     // without chamfered ends or without `cone_tip` keeps the key it had.
-    if !rolled_back && !f.suppressed && thread_has_cone_tips(f) { fp ^ thread_cone_tip_salt() } else { fp }
+    let fp = if !rolled_back && !f.suppressed && thread_has_cone_tips(f) { fp ^ thread_cone_tip_salt() } else { fp };
+    // A SheetUnfold (unfold or refold) on a sheet with flat cuts rebuilds once (#35449).
+    if !rolled_back && !f.suppressed && st.is_some_and(|st| more::sheet_unfold_on_cut_sheet(f, st)) { fp ^ refold_cut_salt() } else { fp }
 }
 
 /// Invalidates results whose start face or object limit was chosen from a display mesh.
@@ -32507,6 +32533,11 @@ fn replay_planned(
             if let Some(batch) = pending.take() {
                 flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
             }
+            // Edge replay cannot establish which face should disappear at the destination,
+            // or whether the copied walls there are still parallel and the same distance apart.
+            if matches!(src.kind, FeatureKind::Fillet { style: crate::FilletStyle::FullRound, .. }) {
+                return Err(DocError::Invalid("a full round needs its three faces at each end. Mirror or pattern the finished body instead".into()));
+            }
             let r = val(vals, radius, Kind::Length)?;
             // A fillet's own per-edge radii, in the order of its picks (as it saved its edges).
             let each_r: Option<Vec<f64>> = match &src.kind {
@@ -33879,7 +33910,7 @@ mod model_cache;
 mod more;
 pub use cable_body::{installation_now, solved_shape, swept_cable_body};
 pub use model_cache::{PendingChecks, SavedModel};
-pub use more::{align_motion, edge_flange_cut_salt};
+pub use more::{align_motion, edge_flange_cut_salt, refold_cut_salt};
 #[path = "eval_ancestry.rs"]
 mod ancestry;
 #[path = "eval_cell_grid.rs"]
@@ -38066,6 +38097,7 @@ fn eval_feature_kind(
             }
             Ok(())
         }
+        FeatureKind::Fillet { style: crate::FilletStyle::FullRound, .. } => full_round::apply(st, f),
         FeatureKind::Fillet { edges, radius, body, .. } | FeatureKind::Chamfer { edges, distance: radius, body, .. } => {
             let r = val(vals, radius, Kind::Length)?;
             if let FeatureKind::Fillet { continuity: Some(_), fit, corner, setbacks, turn, .. } = &f.kind
@@ -38202,25 +38234,7 @@ fn eval_feature_kind(
             // boundary edges. Use the current exact topology after persistent face replay.
             if let FeatureKind::Fillet { faces, .. } = &f.kind {
                 for (slot, face) in faces.iter().enumerate() {
-                    let mut hit = None;
-                    for (ti, mb) in st.bodies.iter().enumerate() {
-                        if body.as_ref().is_some_and(|b| b.0 != mb.name) {
-                            continue;
-                        }
-                        let index = match f.face_names.get(slot).filter(|name| !name.is_empty()) {
-                            Some(name) => crate::name_lookup::locate_face_on_body(st, Some(&mb.name), name, face.0)
-                                .filter(|hit| hit.body == ti)
-                                .map(|hit| hit.face),
-                            None => mb.body.face_at_point(face.0)?,
-                        };
-                        if let Some(fi) = index {
-                            if hit.is_some() {
-                                return Err(DocError::Invalid("fillet face is shared by several bodies: name its body".into()));
-                            }
-                            hit = Some((ti, fi));
-                        }
-                    }
-                    let (ti, fi) = hit.ok_or_else(|| DocError::Invalid("fillet face no longer exists".into()))?;
+                    let (ti, fi) = fillet_face(st, f, body, slot, face)?;
                     let mb = st.bodies.get(ti).ok_or_else(|| DocError::Invalid("fillet body".into()))?;
                     let mut points = Vec::new();
                     let topology = mb.body.topology();

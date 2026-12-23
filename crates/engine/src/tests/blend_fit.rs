@@ -1241,6 +1241,80 @@ fn a_rim_round_that_lost_a_hole_saved_by_0_67_1_reopens_to_its_refusal() {
     assert!((volume(&mut s) - unrounded).abs() < 1e-6 * unrounded, "the rebuild keeps the hole: {}", volume(&mut s));
 }
 
+/// The two rounds meet at the end of the bar, removing two square corners less
+/// their quarter circles. Moving a wall changes both radii, even after reopening.
+#[test]
+fn full_round_tracks_the_spacing_of_the_picked_walls() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":6,"height":10,"name":"Bar"}));
+    let out = run(&mut s, "solid.fillet", json!({"type":"full_round","faces":[[20,0,5],[40,3,5],[20,6,5]],"name":"End"}));
+    let expected = |width: f64| (40.0 * width - 2.0 * (1.0 - PI / 4.0) * (width / 2.0).det_powi(2)) * 10.0;
+    assert_eq!(out["radius_applied"], 3.0, "{out}");
+    assert!(rel(volume(&mut s), expected(6.0)) < 1e-8);
+    let invalid = json!({"feature":"End","set":{"continuity":"g3"}});
+    assert!(s.execute("timeline.edit", &invalid).unwrap_err().to_string().contains("a full round is always tangent"));
+    let feature = s.doc.find_feature("End").unwrap();
+    assert_eq!(feature.face_names.len(), 3);
+    assert!(feature.kind.inputs().is_empty(), "the walls set the radius");
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    run(&mut s, "timeline.edit", json!({"feature":"Bar","set":{"width":"8 mm"}}));
+    assert!(rel(volume(&mut s), expected(8.0)) < 1e-8);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(rel(volume(&mut s), expected(6.0)) < 1e-8);
+}
+
+/// A feature mirror only has edge picks at the destination. It cannot verify
+/// that the walls survive and the selected end disappears there.
+#[test]
+fn full_round_refuses_edge_only_feature_replay() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":6,"height":10,"corner":[0,10,0]}));
+    run(&mut s, "solid.fillet", json!({"type":"full_round","faces":[[20,10,5],[40,13,5],[20,16,5]],"name":"End"}));
+    let before = s.doc.to_json();
+    let err = s.execute("solid.mirror", &json!({"features":["End"],"plane":"XZ"})).unwrap_err().to_string();
+    assert!(err.contains("a full round needs its three faces"), "{err}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// The sloping end is 10 mm wide, but the sides are 6 mm apart. Their midplane
+/// x = 3 meets the inward offset of 3y - 4x = 48 at y = 15. What remains is
+/// the 6 x 15 rectangle and a semicircle of radius 3, extruded 10.
+#[test]
+fn full_round_is_tangent_to_a_sloping_end_in_either_side_order() {
+    for sides in [[0, 6], [6, 0]] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane":"XY"}));
+        run(&mut s, "sketch.line", json!({"points":[[0,0],[6,0],[6,24],[0,16]],"closed":true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance":10}));
+        let out = run(&mut s, "solid.fillet", json!({"type":"full_round","faces":[[sides[0],8,5],[3,20,5],[sides[1],8,5]]}));
+        assert_eq!(out["radius_applied"], 3.0, "{out}");
+        assert!(rel(volume(&mut s), (90.0 + 4.5 * PI) * 10.0) < 1e-8);
+        assert!(s.model.state().bodies[0].body.validity().is_empty());
+    }
+}
+
+#[test]
+fn full_round_refuses_ambiguous_faces_or_a_manual_size_without_changing_the_bar() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":6,"height":10}));
+    let faces = [[20, 0, 5], [40, 3, 5], [20, 6, 5]];
+    for params in [
+        json!({"type":"full_round","faces":[faces[0],faces[1]]}),
+        json!({"type":"full_round","faces":[faces[0],faces[1],faces[0]]}),
+        json!({"type":"full_round","faces":[faces[0],faces[1],[20,3,10]]}),
+        json!({"type":"full_round","faces":faces,"radius":3}),
+        json!({"type":"full_round","faces":faces,"continuity":"g4"}),
+        json!({"type":"full_round","faces":faces,"edges":[[40,0,5]]}),
+        json!({"type":"full_round","faces":faces,"fit":"reduce"}),
+    ] {
+        let error = s.execute("solid.fillet", &params).unwrap_err().to_string();
+        assert!(error.contains("full round"), "{error}");
+        assert_eq!(s.doc.features.len(), 1);
+        assert!(rel(volume(&mut s), 2400.0) < 1e-8);
+    }
+}
+
 /// #4782 (the rig's `4782-fillet-two-end-verticals-past-a-full-round-reduce-fit`): both vertical
 /// edges of an 80 x 15 x 20 box's end rounded 10 with fit reduce. The faces beyond the 15 wide
 /// end are the box's parallel sides, so the end is not swallowed (no corner past it for a ball to
