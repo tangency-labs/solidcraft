@@ -640,7 +640,7 @@ fn identify_round(
             let keys = |e: EntityRef| {
                 crate::topology::owner_identity_of(naming, recorded.get(&e).copied(), e)
             };
-            crate::topology::face::p1::shrink_geometry(k, b, f, &keys)?;
+            crate::topology::face::p1::shrink_geometry_exactly(k, b, f, &keys)?;
             let mut id = identify_fillet(k, b, f, options)?;
             for &e in id.rail_edges_min.iter().chain(&id.rail_edges_max) {
                 if let Some(beside) = face_across(b, e, f)? {
