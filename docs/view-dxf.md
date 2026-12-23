@@ -58,9 +58,9 @@ is embedded in the file. The polyline flags follow the
 Edges are split where another surface occludes them, including partial occlusion by another
 body. Hidden edges are never included in omit mode.
 Tangent edges are those where two faces run smoothly into each other, such as a flat face into
-a fillet. **Do not export tangent edges** (`"tangent_edges": false`) leaves them out, so a CNC
-program sees only the outline; one that is also the outline stays. Triangle diagonals and smooth seams
-are excluded; curved-body silhouettes are included. Very complex drawings fail with an
+a fillet. **Do not export tangent edges** (`"tangent_edges": false`) leaves them out. One
+that is also the outline stays, and so do the other edges inside it, such as a chamfer's.
+Triangle diagonals and smooth seams are excluded; curved-body silhouettes are included. Very complex drawings fail with an
 error rather than returning an incomplete export. If geometry crosses the perspective
 camera's eye plane, zoom out before exporting.
 

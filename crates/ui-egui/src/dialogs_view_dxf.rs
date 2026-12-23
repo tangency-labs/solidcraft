@@ -277,6 +277,8 @@ mod tests {
     #[test]
     fn view_dxf_leaves_out_tangent_edges_when_told_to() {
         let mut h = crate::scenario::Harness::new();
+        // Also with the last dialog's values remembered, each export starts with every edge.
+        h.app.preferences.remember_dialog_values = true;
         h.app.run("solid.box", json!({"length":40,"width":30,"height":10})).unwrap();
         h.app.run("solid.fillet", json!({"edges":[[0,0,5]],"radius":5})).unwrap();
         h.app.cam.fov = 0.0;
