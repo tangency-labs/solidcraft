@@ -839,6 +839,7 @@ impl Builder {
                     tangent_chain: true,
                     measure: solidcraft_doc::ChamferMeasure::NEW,
                     corner: solidcraft_doc::ChamferCorner::Mitre,
+                    overflow: solidcraft_doc::FilletOverflow::NEW_CHAMFER,
                 }
             };
             let label = if groups.len() > 1 { format!("{name} {}", i + 1) } else { name.to_string() };
