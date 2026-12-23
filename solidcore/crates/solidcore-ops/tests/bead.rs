@@ -2409,6 +2409,9 @@ fn a_concave_half_sized_by_its_throat_is_refused_with_a_fit_at_that_throat() {
     }
 }
 
+/// A weld of a face size (mm) to try.
+type Weld<'a> = &'a dyn Fn(f64) -> Result<Body, Error>;
+
 /// A concave arc sized by its throat is refused with the fit at that throat, whatever depth was
 /// asked (#31456), on one part and between two. At 90 degrees the throat a and the dip h give a
 /// chord of 2 (a + h) and toes of 45 degrees, so h stays below (a + h) tan(22.5) =
@@ -2436,8 +2439,7 @@ fn a_concave_arc_sized_by_its_throat_is_refused_with_the_fit_at_that_throat() {
     let square = [End::Square; 2];
     let on_one = |h: f64| weld_body(&t, &order, &runs, BeadFace::Arc(h), &[], square);
     let on_two = |h: f64| weld_among(&parts, &between, BeadFace::Arc(h), &[], square);
-    type Weld<'a> = &'a dyn Fn(f64) -> Result<Body, Error>;
-    let builds: [(&str, Weld); 2] = [("one part", &on_one), ("two parts", &on_two)];
+    let builds = [("one part", &on_one as Weld), ("two parts", &on_two)];
     let want = 3.0 * std::f64::consts::FRAC_1_SQRT_2;
     for (name, weld) in builds {
         for asked in [2.2, 3.0, 20.0] {
