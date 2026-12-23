@@ -1,0 +1,1 @@
+make: where a bent pipe meets the straight pipe of its own radius, the circle they touch along is exact, and edges beside it can be split elsewhere (#37411)

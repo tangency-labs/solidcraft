@@ -322,9 +322,42 @@ fn a_ring_and_its_tube_meet_in_the_arcs_both_hold() {
     assert!(agreed >= 15, "marched the contact in {agreed} pairs only");
 }
 
+/// The deviation bounds how far the arcs are from both surfaces, also with the cylinder's axis
+/// 1e-13 off the torus's centre circle, which still counts as rounding at these coordinates:
+/// 64 units of 1.1e-16 of some 35 mm are 2.5e-13.
+#[test]
+fn the_deviation_holds_for_an_axis_a_rounding_off() {
+    let k = Kernel::default();
+    let up = frame()[1].cross(frame()[2]);
+    for off in [0.0, 1e-13, -1e-13] {
+        let pair = Pair {
+            off: [0.0, off, 0.0],
+            ..Pair::HALVES
+        };
+        let (t, c) = pair.make(&k);
+        let out = pair.meet(&k, false);
+        assert_eq!(out.curve_types, vec![TsectCurveType::Tangent], "{off:e}");
+        let (ring, tube) = (t.base().position, c.rev().position);
+        for p in points(&k, &out.curves_3d[0]) {
+            let d = p - ring.origin();
+            let h = d.dot(up);
+            let from_ring = det::hypot((d - up * h).length() - RING, h) - TUBE;
+            let e = p - tube.origin();
+            let from_tube = (e - tube.z_axis() * e.dot(tube.z_axis())).length() - TUBE;
+            assert!(
+                from_ring.abs().max(from_tube.abs()) <= out.deviations[0],
+                "{off:e}: {from_ring:e} {from_tube:e} against {:e}",
+                out.deviations[0]
+            );
+        }
+        assert!(out.deviations[0] < 1e-11, "{:e}", out.deviations[0]);
+    }
+}
+
 /// Where the rim is not all, or not plainly there, the general intersector answers: an arch
 /// `z² = −4 R x` in both domains, a rim off one of them, two halves that meet at two points
-/// only, and a radius, an axis or an angle a hair off.
+/// only, an end a hair past the rim, an arc a hair short of a circle, and a radius, an axis or an
+/// angle a hair off.
 #[test]
 fn a_pair_that_is_not_plainly_a_rim_is_marched() {
     let k = Kernel::default();
@@ -357,6 +390,31 @@ fn a_pair_that_is_not_plainly_a_rim_is_marched() {
             Pair {
                 turn: [90.0, 270.0],
                 ..h
+            },
+        ),
+        (
+            "a tube from a hair before the rim",
+            Pair {
+                heights: [-1e-6, 5.0],
+                turn: [-90.0, 90.0],
+                sweep: whole,
+                at: 75.0,
+                ..h
+            },
+        ),
+        (
+            "a ring to a hair past the rim",
+            Pair {
+                sweep: [0.0, 180.0 + 1e-3],
+                heights: [-3.0, 5.0],
+                ..h
+            },
+        ),
+        (
+            "a tube open by less than a circle closes",
+            Pair {
+                turn: [0.0, 359.995],
+                ..tubes
             },
         ),
         (

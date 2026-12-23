@@ -110,6 +110,14 @@ impl TubeRim {
                 rounding,
             })
     }
+
+    /// How far a point of the rim's circle, of the torus's tube radius about [`Self::origin`],
+    /// can be from either surface: [`Self::of`] takes the centre up to one `rounding` off the
+    /// torus's centre circle in its plane and one off that plane, and the radii one apart. The
+    /// fourth is for the frame's directions and the circle's own evaluation.
+    fn deviation(&self) -> f64 {
+        4.0 * self.rounding
+    }
 }
 
 /// The angle of `v` in the frame of `x` and `y`, degrees.
@@ -133,7 +141,10 @@ fn in_half_turn(ivl: Extent1d, centre: f64, slack: f64) -> bool {
 /// [`TubeRim::of`] does not take or whose rounding is not far below `tol`; a horn or spindle
 /// torus; an arch that may lie in both domains; a rim off either domain (the surfaces stay
 /// within a tolerance of each other some way past it), and arcs too short to tell from a
-/// touching point.
+/// touching point; an end of either surface beside the rim but not on it, within the band about it
+/// where the two are a tolerance apart (that end's own edge lies along the rim there, and the
+/// marched contact is what the pieces were joined by before); and an arc open by less than a
+/// circle's closing.
 ///
 /// # Errors
 ///
@@ -148,6 +159,11 @@ pub(crate) fn rim_contact(
 ) -> Result<Option<SurfaceIntersection>> {
     /// How far below the tolerance the rounding is to be, and how far above it an arc's length.
     const CLEAR: f64 = 100.0;
+    /// How far below the tolerance an end that lies on the rim may be off it.
+    const ON: f64 = 1e4;
+    /// The least opening of an arc that is no whole circle, degrees: twice what
+    /// [`Ellipse::new_circle`] closes.
+    const OPEN_DEG: f64 = 0.02;
     if !(t.base().planar_generator && c.is_cylinder_class()) {
         return Ok(None);
     }
@@ -186,6 +202,26 @@ pub(crate) fn rim_contact(
     let at = angle_deg(rim.radial, ring.x_axis(), ring.y_axis());
     let at = at + 360.0 * ((sweep.min() - slack - at) / 360.0).ceil();
     if at.is_nan() || at > sweep.max() + slack {
+        return Ok(None);
+    }
+
+    // each end on the rim or clear of the band about it where the two surfaces are within `tol`
+    // of each other: `z` along the cylinder from the rim, their outermost points are
+    // `z² / 2(R + r)` apart
+    let beside = |end: f64| {
+        let off = end.abs();
+        off > rim.rounding.max(tol / ON) && off < (2.0 * (rim.major + rim.minor) * tol).sqrt()
+    };
+    let along_ring = |angle: f64| (angle - at).to_radians() * rim.major;
+    if [heights.min() - height, heights.max() - height]
+        .into_iter()
+        .chain(
+            [sweep.min(), sweep.max()]
+                .into_iter()
+                .flat_map(|e| [-360.0, 0.0, 360.0].map(|turn| along_ring(e + turn))),
+        )
+        .any(beside)
+    {
         return Ok(None);
     }
 
@@ -229,7 +265,11 @@ pub(crate) fn rim_contact(
         let turns = 360.0 * (first + f64::from(i));
         let from = on_ring_tube.min().max(on_cylinder.min() + turns);
         let to = on_ring_tube.max().min(on_cylinder.max() + turns);
-        if to - from >= clear {
+        if to - from >= 360.0 - slack {
+            arcs.push(Extent1d::from_min_max(from, from + 360.0));
+        } else if to - from > 360.0 - OPEN_DEG {
+            return Ok(None);
+        } else if to - from >= clear {
             arcs.push(Extent1d::from_min_max(from, to));
         } else if to - from > slack {
             return Ok(None);
@@ -264,7 +304,7 @@ pub(crate) fn rim_contact(
         out.surface1_uv_curves.push(None);
         out.surface2_uv_curves.push(None);
         out.curve_types.push(TsectCurveType::Tangent);
-        out.deviations.push((rim.radius - rim.minor).abs());
+        out.deviations.push(rim.deviation());
     }
     Ok(Some(out))
 }
