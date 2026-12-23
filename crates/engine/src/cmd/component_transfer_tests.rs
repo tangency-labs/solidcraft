@@ -772,10 +772,12 @@ fn move_features_refuses_a_boolean_whose_inputs_would_be_split() {
     assert_eq!(s.doc.to_json(), before);
 }
 
-/// A 20 x 10 x 5 mm box `Bar` made by Box1, and the empty component Dest turned a quarter turn
-/// about Z. Returns Dest.
-fn bar_and_turned_component(s: &mut Session) -> u64 {
+/// A 20 x 10 x 5 mm box `Bar` made by Box1, copied by feature P (`command` with `params`), then the
+/// empty component Dest turned a quarter turn about Z. P is made while the design has no placements,
+/// so it saves none for the bodies it copies. Returns Dest.
+fn copied_bar_and_turned_component(s: &mut Session, command: &str, params: &Value) -> u64 {
     run(s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Bar", "name": "Box1"}));
+    s.execute(command, params).unwrap();
     let dest = run(s, "component.create", json!({"name": "Dest", "activate": false}));
     let turn = json!({"occurrence": dest["occurrence"], "axis": [0, 0, 1], "angle": "90 deg", "capture": true, "move_grounded": true});
     run(s, "occurrence.move", turn);
@@ -797,8 +799,8 @@ fn assert_spans(s: &Session, name: &str, min: [f64; 3], max: [f64; 3], what: &st
 fn move_features_keeps_a_mirrored_body_in_place_when_the_mirror_and_its_body_part() {
     for moves in [json!(["Box1"]), json!(["P"]), json!(["Box1", "P"])] {
         let mut s = Session::default();
-        let dest = bar_and_turned_component(&mut s);
-        run(&mut s, "solid.mirror", json!({"bodies": ["Bar"], "plane": "YZ", "name": "P"}));
+        let copies = json!({"bodies": ["Bar"], "plane": "YZ", "name": "P"});
+        let dest = copied_bar_and_turned_component(&mut s, "solid.mirror", &copies);
         let check = |s: &Session, what: &str| {
             assert_spans(s, "Bar", [0.0, 0.0, 0.0], [20.0, 10.0, 5.0], what);
             assert_spans(s, "Bar (2)", [-20.0, 0.0, 0.0], [0.0, 10.0, 5.0], what);
@@ -819,8 +821,8 @@ fn move_features_keeps_a_mirrored_body_in_place_when_the_mirror_and_its_body_par
 #[test]
 fn move_features_keeps_a_mirror_joined_to_its_body_in_place() {
     let mut s = Session::default();
-    let dest = bar_and_turned_component(&mut s);
-    run(&mut s, "solid.mirror", json!({"bodies": ["Bar"], "plane": "YZ", "combine": true, "name": "P"}));
+    let copies = json!({"bodies": ["Bar"], "plane": "YZ", "combine": true, "name": "P"});
+    let dest = copied_bar_and_turned_component(&mut s, "solid.mirror", &copies);
     assert_spans(&s, "Bar", [-20.0, 0.0, 0.0], [20.0, 10.0, 5.0], "before the move");
     run(&mut s, "component.move_features", json!({"features": ["Box1"], "component": dest}));
     assert_spans(&s, "Bar", [-20.0, 0.0, 0.0], [20.0, 10.0, 5.0], "after the move");
@@ -839,8 +841,7 @@ fn move_features_refuses_to_shift_the_copies_of_a_moved_feature() {
     ];
     for (command, params, min, max) in cases {
         let mut s = Session::default();
-        let dest = bar_and_turned_component(&mut s);
-        run(&mut s, command, params);
+        let dest = copied_bar_and_turned_component(&mut s, command, &params);
         let copy = s.model.state().bodies.iter().map(|b| b.name.clone()).find(|n| n != "Bar").unwrap();
         assert_spans(&s, &copy, min, max, command);
         let (before, steps) = (s.doc.to_json(), s.undo.len());
@@ -859,8 +860,8 @@ fn move_features_refuses_to_shift_the_copies_of_a_moved_feature() {
 #[test]
 fn move_features_keeps_a_patterned_body_in_place() {
     let mut s = Session::default();
-    let dest = bar_and_turned_component(&mut s);
-    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Bar"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 30, "name": "P"}));
+    let copies = json!({"bodies": ["Bar"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 30, "name": "P"});
+    let dest = copied_bar_and_turned_component(&mut s, "solid.pattern.rectangular", &copies);
     run(&mut s, "component.move_features", json!({"features": ["Box1"], "component": dest}));
     assert_spans(&s, "Bar", [0.0, 0.0, 0.0], [20.0, 10.0, 5.0], "body");
     assert_spans(&s, "Bar (2)", [0.0, 30.0, 0.0], [20.0, 40.0, 5.0], "copy");
