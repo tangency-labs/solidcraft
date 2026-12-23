@@ -244,6 +244,42 @@ fn circles_loft_along_a_spline_that_bends_both_ways() {
     assert!(check.ok(), "{check:?}");
 }
 
+/// A spline through eight points that bends the other way five times, sharply: the tube's volume
+/// is still its circle times the spline's length. The length, 287.175277837, is Simpson's rule
+/// with 400 steps a piece over the natural cubic through the points (chord-length parameters),
+/// computed outside the kernel; the circle's radius is 0.3 of the sharpest bend's.
+#[test]
+fn circles_loft_along_a_spline_with_five_sharp_turns_back() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    let points = json!([
+        [0, 0],
+        [31.1728, -13.025],
+        [47.8445, 20.8353],
+        [80.8704, -21.7718],
+        [102.7454, 16.9063],
+        [119.3102, -7.326],
+        [142.7284, 14.8866],
+        [170.8974, -17.6658]
+    ]);
+    let curve = run(&mut s, "sketch.spline.fit_point", json!({"points": points}))["curves"][0].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    let radius = 0.5922;
+    for (name, t) in [("Start", 0.0), ("End", 1.0)] {
+        let plane = format!("{name}Plane");
+        run(&mut s, "construct.plane.along_path", json!({"path": {"sketch": "Path", "curve": curve}, "t": t, "name": plane}));
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": name}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": radius}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    loft(&mut s, ["Start", "End"], "Snake", json!({"centerline": {"sketch": "Path", "curves": [curve]}})).unwrap();
+    let want = PI * radius * radius * 287.175_277_837;
+    let got = volume(&s, "Snake");
+    assert!((got - want).abs() < 1e-5 * want, "{got} vs {want}");
+    let check = solidcraft_kernel::validity(&s.world_state().unwrap().body("Snake").unwrap().body);
+    assert!(check.ok(), "{check:?}");
+}
+
 /// Breaking the centerline's curve keeps the loft along the whole of it.
 #[test]
 fn a_broken_centerline_curve_is_still_followed_whole() {
