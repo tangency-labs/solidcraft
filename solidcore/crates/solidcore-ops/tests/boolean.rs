@@ -4845,6 +4845,95 @@ fn a_refused_empty_cut_names_a_vertex_of_the_body_outside_the_tool() {
     }
 }
 
+/// The volume of a tube of radius 1 swept 20 along +x from a circle on a plane turned `deg`
+/// about z from square to x, joined to a ball of radius 1 centred on the far cap's centre
+/// (#35905). The tube is an oblique cylinder: its volume is the disc's area times its height
+/// along the disc's normal, 20 pi cos a. A point of it is `c + rho u + t x` with `u` a unit
+/// vector of the cap's plane at angle `th`, `u . x = -sin a sin th`, and `t <= 0` from the far
+/// cap, so it lies in the ball where `rho^2 + t^2 - 2 t rho sin a sin th <= 1`: for `t` between
+/// the roots, of product `rho^2 - 1 <= 0`, the length on `t <= 0` is
+/// `sqrt(1 - rho^2 (1 - s^2 sin^2 th)) - rho s sin th` (`s = sin a`). The second term
+/// integrates to 0 over a turn, and with the volume element `cos a rho` the overlap is
+/// `cos a Int_0^2pi (1 - |s sin th|^3) / (3 (1 - s^2 sin^2 th)) dth` (2 pi / 3, half the ball,
+/// at 0), taken by Simpson's rule over a quarter turn (a smooth integrand there; 2000
+/// intervals leave an error far below 1e-12). Returns (tube, union).
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn tilted_tube_and_ball(deg: f64) -> (f64, f64) {
+    let (s, c) = det::sin_cos(deg.to_radians());
+    let f = |th: f64| {
+        let q = s * det::sin(th);
+        (1.0 - det::powi(q, 3)) / (3.0 * (1.0 - q * q))
+    };
+    let n: u32 = 2000;
+    let h = PI / 2.0 / f64::from(n);
+    let mut sum = f(0.0) + f(PI / 2.0);
+    for i in 1..n {
+        sum += f(f64::from(i) * h) * if i % 2 == 1 { 4.0 } else { 2.0 };
+    }
+    let overlap = c * 4.0 * sum * h / 3.0;
+    let tube = 20.0 * PI * c;
+    (tube, tube + 4.0 * PI / 3.0 - overlap)
+}
+
+/// #35905: a ball joined onto the far end of a tube swept with its circle 0.75°, 1° or 1.5° off
+/// square to its path (the app's bodies, `data/issue_35905_tilted_tube_and_ball.bodies.json.gz`)
+/// came back as the ball alone, 4 pi / 3, with no error: the kernel missed where the tube's
+/// side crosses the ball beside the cap's circle, which lies on the ball, and dropped every
+/// face of the tube. A union holds all of both operands, so the result is the closed form or
+/// a refusal naming a vertex of an operand the result left outside; never a body smaller than
+/// the tube.
+#[test]
+fn a_ball_on_the_end_of_a_slightly_tilted_tube_joins_or_is_refused() {
+    all_fixes();
+    let body = traced_operands("issue_35905_tilted_tube_and_ball");
+    for (key, deg) in [
+        ("tube_0_75deg", 0.75),
+        ("tube_1deg", 1.0),
+        ("tube_1_5deg", 1.5),
+    ] {
+        let (tube, want) = tilted_tube_and_ball(deg);
+        assert!(
+            near(volume(&body(key)), tube),
+            "{deg}°: tube {}",
+            volume(&body(key))
+        );
+        let tries = [
+            (
+                "boolean",
+                boolean(body(key), body("ball"), BooleanOp::Union),
+            ),
+            ("union_copies", union_copies(&body(key), &body("ball"))),
+            (
+                "union_all",
+                union_all(vec![body(key), body("ball")]).map(Some),
+            ),
+        ];
+        for (call, r) in tries {
+            match r {
+                Ok(Some(u)) => {
+                    let v = volume(&u);
+                    assert!(
+                        (v - want).abs() <= 1e-6 * want,
+                        "{deg}° {call}: {v}, want {want}"
+                    );
+                    assert_eq!(u.solid_count().unwrap(), 1, "{deg}° {call}");
+                }
+                Err(Error::UnionLostMaterial { at }) => {
+                    let (t, b) = (body(key), body("ball"));
+                    let on = |c: PointClass| c == PointClass::OnBoundary;
+                    assert!(
+                        on(t.classify_point(at).unwrap()) || on(b.classify_point(at).unwrap()),
+                        "{deg}° {call}: {at:?} is no operand's vertex"
+                    );
+                }
+                // the kernel's own refusals of this family (#35904) leave the tube as it was
+                Err(e) => println!("{deg}° {call}: refused: {e}"),
+                Ok(None) => panic!("{deg}° {call}: an empty union of two solids"),
+            }
+        }
+    }
+}
+
 #[test]
 fn truly_empty_differences_and_intersections_are_not_refuted() {
     all_fixes();
