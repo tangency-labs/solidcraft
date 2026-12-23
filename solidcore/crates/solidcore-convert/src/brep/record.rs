@@ -29,12 +29,15 @@
 //!   pair of faces the kernel's radial order puts across one sector round it.
 //! - **Order:** faces, edges and vertices renumbered in the record's canonical walk, each edge's
 //!   uses from that walk (`upper = !forward`); [`Order`] names each record entity's kernel one.
+//! - **Offsets:** an implicit offset surface is written as its certified net, and a free edge
+//!   along a side of that net as the net's own boundary curve ([`side_edge`]).
 //! - **Tolerances:** each edge's and vertex's own (the largest of its own, the body's and its
 //!   faces'), the body's the least of them.
 
 use std::collections::HashMap;
 
 use solidcore::curve::from_parameters::{intersection_tolerance, record_of, record_trim};
+use solidcore::eval::pcurve::side_edge;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::extent1d::Extent1d;
 use solidcore::kernel::Kernel;
@@ -48,6 +51,7 @@ use solidcore::topology::brep::outer_shells::outer_shells;
 use solidcore::topology::brep::p1 as bl;
 use solidcore::topology::brep_data::{BrepData, NO_OBJECT, UNDEF_ULONG};
 use solidcore::topology::brep_data_write::{data_regions, FromBrepEnv};
+use solidcore::topology::edgeuse::p1::edge_is_lamina;
 use solidcore::topology::loopuse::notify_ref;
 use solidcore::topology::topology::NotifyRecords;
 use solidcore::topology::EdgeuseId;
@@ -245,6 +249,12 @@ pub fn to_record(k: &mut Kernel, b: &mut Brep) -> R<(r::Brep, Order)> {
             _ => surface,
         };
         let made = record_face(k, surface, &fd.uv_domain)?;
+        // the net standing in for an offset, whose sides its free edges are ([`side_edge`])
+        let net = matches!(
+            b.face(f)?.surface.as_ref().map(|s| s.kind()),
+            Some(SurfaceKind::OffsetSurface(_))
+        )
+        .then(|| made.nurbs.clone().unwrap_or_else(|| made.surface.clone()));
         let (label, form) = with_definition(
             k,
             surface,
@@ -284,13 +294,38 @@ pub fn to_record(k: &mut Kernel, b: &mut Brep) -> R<(r::Brep, Order)> {
                 let u = data_index(ld.start_eu.saturating_add(j))?;
                 let ud = at(&bd.edgeuses, u)?;
                 let e = data_index(ud.edge)?;
-                let edge = at(&edges, e)?;
+                let interval = at(&edges, e)?.interval;
                 if ud.uv_curve == NO_OBJECT {
                     return Err(Unsupported::Invalid("an edgeuse without its UV trim"));
                 }
                 let trim = &at(&bd.uv_curves, data_index(ud.uv_curve)?)?.object;
                 let from: &Extent1d = at(&kernel_intervals, e)?;
-                let pcurve = record_trim(k, trim, from, edge.interval, made.scale)?;
+                let mut pcurve = record_trim(k, trim, from, interval, made.scale)?;
+                // A free edge along a side of an offset's net is that side. The kernel's curve
+                // is a fit to the offset, which can lie off the side by more than rounding, so
+                // the face would read as trimmed: the edge is written as the net's own curve.
+                // An edge two faces share keeps its curve, which lies on both.
+                if let Some(net) = &net {
+                    let edge = edges.get_mut(e).ok_or(Unsupported::Invalid("an edge"))?;
+                    if matches!(edge.curve, r::Curve::Spline { .. })
+                        && edge_is_lamina(b, *at(&edge_ids, e)?)?
+                    {
+                        let mut ends = [[0.0; 3]; 2];
+                        let mut within = *at(&tolerances.edges, e)?;
+                        for (end, &v) in ends.iter_mut().zip(&edge.vertices) {
+                            let v = data_index(u64::from(v))?;
+                            let p = vertex::point(b, *at(&vertex_ids, v)?)?;
+                            *end = [p.x, p.y, p.z];
+                            within = within.min(*at(&tolerances.vertices, v)?);
+                        }
+                        if let Some((curve, line)) = side_edge(net, &pcurve, interval, ends, within)
+                        {
+                            edge.curve = crate::record_curve(curve)?;
+                            edge.nurbs = None;
+                            pcurve = line;
+                        }
+                    }
+                }
                 uses.push((index(e)?, ud.orientation == 1));
                 recs.push(u);
                 pcs.push(crate::record_curve2(pcurve));

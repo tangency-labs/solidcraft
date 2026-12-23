@@ -69,6 +69,27 @@ fn near(a: [f64; 3], b: [f64; 3]) -> bool {
     a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-9)
 }
 
+/// A loft of two control-point splines offset by 0.5 mm: nothing cuts the offset, so its face
+/// is its surface's whole box and reads as untrimmed. One side of it is a fit to the offset that
+/// lies 10^-8 off the surface's side, which is no trim.
+#[test]
+fn an_offset_of_a_loft_of_two_splines_is_not_trimmed() {
+    let mut s = Session::default();
+    let spline = |s: &mut Session, plane: &str, name: &str, points: Value| {
+        run(s, "sketch.create", json!({"plane": plane, "name": name}));
+        let r = run(s, "sketch.spline.control_point", json!({"points": points}));
+        run(s, "sketch.finish", json!({}));
+        r["curves"][0].clone()
+    };
+    let a = spline(&mut s, "XY", "S1", json!([[0, 0], [10, 7.76], [20, 2.06], [30, 0]]));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 30, "name": "Up"}));
+    let b = spline(&mut s, "Up", "S2", json!([[0, 1.78], [10, 8.87], [20, 5.39], [30, 2.29]]));
+    run(&mut s, "surface.loft", json!({"sections": [{"sketch": "S1", "curves": [a]}, {"sketch": "S2", "curves": [b]}], "body_name": "Skin"}));
+    run(&mut s, "surface.offset", json!({"body": "Skin", "faces": [[0, 0, 0]], "distance": 0.5, "body_name": "Off"}));
+    let r = run(&mut s, "model.control_net", json!({"body": "Off", "face": {"index": 0}}));
+    assert_eq!(r["trimmed"], json!(false));
+}
+
 /// An inner point moved: the edited net is the old one with that point displaced and every other
 /// point (each side's row with it) where it was, one face as before, and undo takes it back.
 #[test]

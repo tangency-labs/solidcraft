@@ -1,0 +1,1 @@
+offset: a free edge of an offset sheet along a side of its certified net is that side of the net, not the fitted curve, so the face reads as untrimmed (#37445)

@@ -458,6 +458,158 @@ pub fn boundary_iso(
     })
 }
 
+/// How far a pcurve's control points may stray from a side of their patch's box, as a share of
+/// 1 + the box's range, for [`side_edge`] to read the pcurve as one along that side: a pcurve
+/// fitted through an edge that is itself a fit strays by the fits' accuracy (2 x 10⁻⁸ on a box
+/// of [0, 1], on an offset of a lofted sheet).
+const SIDE_BAND: f64 = 1e-7;
+
+/// The edge and pcurve, on `interval`, of the stretch of a side of the polynomial patch
+/// `surface`'s box that `pcurve` runs along: the patch's own boundary curve there (its end row,
+/// cut to the stretch, on `interval` by an affine map of its knots) and the straight (u, v) line
+/// along it, in `pcurve`'s direction.
+///
+/// `pcurve` runs along a side where all its control points are within [`SIDE_BAND`] of it, so
+/// by their convex hull the whole pcurve is. The patch at those points must also be within
+/// `tolerance` mm of the patch at their feet on the side, so a large patch does not move an edge
+/// further than it may lie from its face.
+///
+/// `None` for a surface that is not a clamped polynomial spline, a pcurve that is not a
+/// polynomial spline along one of its sides, or a stretch whose curve's ends are not within
+/// `tolerance` of `ends`, the edge's vertices in order.
+pub fn side_edge(
+    surface: &Surface,
+    pcurve: &Curve2,
+    interval: [f64; 2],
+    ends: [[f64; 3]; 2],
+    tolerance: f64,
+) -> Option<(Curve, Curve2)> {
+    let Surface::Spline {
+        u_knots,
+        v_knots,
+        points,
+    } = surface
+    else {
+        return None;
+    };
+    let Curve2::Spline { points: uv, .. } = pcurve else {
+        return None;
+    };
+    let [t0, t1] = interval;
+    #[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing
+    if !(t0 < t1 && t0.is_finite() && t1.is_finite()) {
+        return None;
+    }
+    let clamped = |knots: &[f64], count: usize| -> Option<(usize, [f64; 2])> {
+        let degree = knots.len().checked_sub(count.checked_add(1)?)?;
+        let (lo, hi) = (*knots.first()?, *knots.last()?);
+        (degree > 0 && lo < hi && knots.get(degree) == Some(&lo) && knots.get(count) == Some(&hi))
+            .then_some((degree, [lo, hi]))
+    };
+    let (p, u) = clamped(u_knots, points.len())?;
+    let (q, v) = clamped(v_knots, points.first()?.len())?;
+    let domain = [u, v];
+    let band = |r: [f64; 2]| SIDE_BAND * (1.0 + (r[1] - r[0]));
+    // The parameter held (0 for u, 1 for v) and the end of its range it is held at.
+    let (held, end) =
+        [(1, 0), (1, 1), (0, 0), (0, 1)]
+            .into_iter()
+            .find(|&(k, end): &(usize, usize)| {
+                let (Some(r), Some(at)) = (domain.get(k), domain.get(k).and_then(|r| r.get(end)))
+                else {
+                    return false;
+                };
+                uv.iter()
+                    .all(|x| x.get(k).is_some_and(|x| (x - at).abs() <= band(*r)))
+            })?;
+    let run = 1 - held;
+    let at = *domain.get(held)?.get(end)?;
+    let range = *domain.get(run)?;
+    let [lo, hi] = range;
+    // The stretch: the pcurve's ends, on the box's own ends where they are within the band.
+    let snap = |x: f64| {
+        if (x - lo).abs() <= band(range) {
+            lo
+        } else if (x - hi).abs() <= band(range) {
+            hi
+        } else {
+            x.clamp(lo, hi)
+        }
+    };
+    let a = snap(*uv.first()?.get(run)?);
+    let b = snap(*uv.last()?.get(run)?);
+    let (from, to) = (a.min(b), a.max(b));
+    if !(from < to)
+        || !uv.iter().all(|x| {
+            x.get(run)
+                .is_some_and(|x| *x >= from - band(range) && *x <= to + band(range))
+        })
+    {
+        return None;
+    }
+    let on_side = |along: f64| {
+        if held == 0 {
+            [at, along]
+        } else {
+            [along, at]
+        }
+    };
+    let eval = SurfaceEval::new(surface).ok()?;
+    for x in uv {
+        let along = x.get(run)?.clamp(lo, hi);
+        let here = [x[0].clamp(u[0], u[1]), x[1].clamp(v[0], v[1])];
+        let off = eval.point(here)?.dist(eval.point(on_side(along))?);
+        #[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing
+        if !(off <= tolerance) {
+            return None;
+        }
+    }
+    let (degree, knots, row): (usize, &[f64], Vec<[f64; 3]>) = if held == 0 {
+        let row = if end == 0 {
+            points.first()
+        } else {
+            points.last()
+        };
+        (q, v_knots, row?.clone())
+    } else {
+        let row = points
+            .iter()
+            .map(|c| if end == 0 { c.first() } else { c.last() }.copied())
+            .collect::<Option<Vec<_>>>()?;
+        (p, u_knots, row)
+    };
+    let (knots, row) = if [from, to] == range {
+        (knots.to_vec(), row)
+    } else {
+        let homogeneous: Vec<[f64; 4]> = row.iter().map(|&[x, y, z]| [x, y, z, 1.0]).collect();
+        let (knots, cut) = segment(degree, knots, &homogeneous, from, to).ok()?;
+        let cut = cut
+            .iter()
+            .map(|&[x, y, z, w]| [x / w, y / w, z / w])
+            .collect();
+        (knots, cut)
+    };
+    let reversed = a > b;
+    let knots = mapped_knots(&knots, reversed, interval)?;
+    let mut row = row;
+    if reversed {
+        row.reverse();
+    }
+    for (point, vertex) in [row.first()?, row.last()?].into_iter().zip(ends) {
+        let off = Vec3::new(point[0], point[1], point[2])
+            .dist(Vec3::new(vertex[0], vertex[1], vertex[2]));
+        #[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing
+        if !(off <= tolerance) {
+            return None;
+        }
+    }
+    let line = Curve2::Spline {
+        knots: vec![t0, t0, t1, t1],
+        points: vec![on_side(a), on_side(b)],
+    };
+    Some((Curve::Spline { knots, points: row }, line))
+}
+
 /// A curve record the boundary proofs take: well formed, every number finite.
 fn check_boundary_curve(curve: &Curve) -> Result<()> {
     super::check::curve(curve).map_err(|e| Error::Invalid(e.to_string()))?;

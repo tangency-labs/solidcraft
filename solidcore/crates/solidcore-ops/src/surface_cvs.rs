@@ -2132,6 +2132,52 @@ mod tests {
     use solidcore::nurbs::knots::Side;
     use solidcore_record::brep::Curve;
 
+    /// Each edge of an offset of a lofted sheet is one of the four sides of the net that stands
+    /// in for the offset: the net's own end row or column, point for point, run either way. So
+    /// the face covers its net and reads as untrimmed. The sheet is ruled between the two
+    /// splines of four points, 30 apart in z.
+    #[test]
+    fn the_edges_of_an_offset_sheet_are_its_nets_own_sides() {
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let row = |z: f64, y: [f64; 4]| Curve::Spline {
+            knots: knots.clone(),
+            points: (0..4)
+                .zip(y)
+                .map(|(i, y)| [f64::from(i) * 10.0, y, z])
+                .collect(),
+        };
+        let skin = ruled(
+            &row(0.0, [0.0, 7.76, 2.06, 0.0]),
+            &row(30.0, [1.78, 8.87, 5.39, 2.29]),
+            false,
+        )
+        .unwrap();
+        let (body, _) = Body::from_record(&skin, true).unwrap();
+        crate::offset::offset_sheet(&body, 0.5).unwrap();
+        let (offset, _) = body.to_record().unwrap();
+        assert!(!face_surface_net(&offset, 0, 100_000).unwrap().trimmed);
+        let face = &offset.faces[0];
+        let Surface::Spline { points, .. } = face.nurbs.as_ref().unwrap_or(&face.surface) else {
+            panic!("an offset's net is a polynomial spline");
+        };
+        let mut sides = vec![
+            points[0].clone(),
+            points[points.len() - 1].clone(),
+            points.iter().map(|c| c[0]).collect(),
+            points.iter().map(|c| c[c.len() - 1]).collect(),
+        ];
+        assert_eq!(offset.edges.len(), 4);
+        for edge in &offset.edges {
+            let Curve::Spline { points, .. } = &edge.curve else {
+                panic!("a side of the net is a spline: {:?}", edge.curve);
+            };
+            let mut back = points.clone();
+            back.reverse();
+            let at = sides.iter().position(|s| *s == *points || *s == back);
+            sides.remove(at.unwrap_or_else(|| panic!("no side of the net: {points:?}")));
+        }
+    }
+
     /// The ruled sheet between two cubic splines, a one-face untrimmed sheet.
     fn sheet() -> Brep {
         let a = Curve::Spline {

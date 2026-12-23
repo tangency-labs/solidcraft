@@ -4328,3 +4328,47 @@ fn a_net_of_869_by_515_points_evaluates_and_takes_its_pcurves() {
         assert!(lift_error(&surface, curve, [0., 1.], pc) <= 1e-9, "{pc:?}");
     }
 }
+
+/// A ruled patch from a cubic at y = 0 to another at y = 4, u along the cubics: its side at
+/// v = 1 is the second cubic. A pcurve 2 x 10⁻⁸ inside that side, run from u = 1 to u = 0, is
+/// that side run backwards: on the edge's interval [2, 5] its points are the cubic's in reverse
+/// order. Its knots are the cubic's, 0 and 1, mapped to 2 and 5.
+#[test]
+fn a_pcurve_a_fit_off_a_side_gives_that_side() {
+    let top = [[0., 4., 0.], [1., 4., 2.], [2., 4., -1.], [3., 4., 0.]];
+    let low = [[0., 0., 0.], [1., 0., 1.], [2., 0., 1.], [3., 0., 0.]];
+    let surface = Surface::Spline {
+        u_knots: vec![0., 0., 0., 0., 1., 1., 1., 1.],
+        v_knots: vec![0., 0., 1., 1.],
+        points: low.iter().zip(top).map(|(&a, b)| vec![a, b]).collect(),
+    };
+    let near = 1.0 - 2e-8;
+    let pcurve = Curve2::Spline {
+        knots: vec![2., 2., 2., 5., 5., 5.],
+        points: vec![[1.0, near], [0.5, 1.0], [0.0, near]],
+    };
+    let ends = [top[3], top[0]];
+    let (curve, line) = side_edge(&surface, &pcurve, [2., 5.], ends, 1e-6).unwrap();
+    let mut back = top.to_vec();
+    back.reverse();
+    assert_eq!(
+        curve,
+        Curve::Spline {
+            knots: vec![2., 2., 2., 2., 5., 5., 5., 5.],
+            points: back,
+        }
+    );
+    assert_eq!(
+        line,
+        Curve2::Spline {
+            knots: vec![2., 2., 5., 5.],
+            points: vec![[1., 1.], [0., 1.]],
+        }
+    );
+    // 10⁻³ off the side is a trim
+    let cut = Curve2::Spline {
+        knots: vec![2., 2., 5., 5.],
+        points: vec![[1.0, 0.999], [0.0, 0.999]],
+    };
+    assert_eq!(side_edge(&surface, &cut, [2., 5.], ends, 1e-6), None);
+}
