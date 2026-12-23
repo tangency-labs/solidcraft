@@ -118,6 +118,28 @@ pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
                 },
             ..
         } if op == "offset faces" => KernelError::Invalid(format!("{op}: {why}; a smaller distance may work")),
+        // The faces beside the moved one could not be carried on to meet it, or not to make a sound
+        // solid: some of a ring's flat's moves after earlier ones (#36429).
+        SmError::Refused(solidcore_ops::Error::OffsetRefused {
+            why:
+                solidcore_ops::OffsetRefusal::LoopGapUncertified
+                | solidcore_ops::OffsetRefusal::ReachUncertified
+                | solidcore_ops::OffsetRefusal::Unsound { .. },
+            ..
+        })
+        | SmError::RefusedWithDiagnostic {
+            refusal:
+                solidcore_ops::Error::OffsetRefused {
+                    why:
+                        solidcore_ops::OffsetRefusal::LoopGapUncertified
+                        | solidcore_ops::OffsetRefusal::ReachUncertified
+                        | solidcore_ops::OffsetRefusal::Unsound { .. },
+                    ..
+                },
+            ..
+        } if matches!(op, "offset faces" | "transform face") => {
+            KernelError::Invalid(format!("{op}: the face can't be moved by this amount; another distance may work, or one move in place of several"))
+        }
         // A drafted cone or cylinder whose angle closes it within the face, or whose neutral plane
         // lies at or past its apex (#22807): a geometric refusal, not an unsupported feature.
         SmError::Refused(solidcore_ops::Error::OffsetRefused {
@@ -306,15 +328,27 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     // builds is one SMLib's check accepts, so the first wall stands or falls by it and a thinner
     // wall the refusal names does build. The kernel's shell gives its result by the topology test
     // alone (the plain call's contract), so this check is the one the result gets.
-    let attempt = |t: f64| {
-        crate::validation::validating(crate::Validation::EachStep, || {
+    let once = |t: f64| {
+        let mut failure = None;
+        let done = crate::validation::validating(crate::Validation::EachStep, || {
             let (result, walls) = tagged.shell_faces_with_walls(&opened, -t).map_err(|e| {
-                *seen.borrow_mut() = Some(e.clone());
+                failure = Some(e.clone());
                 refused("shell", Some(t), e)
             })?;
             finish_run("shell", b, &sb, order.clone(), result).map(|made| (made, walls))
         })
-        .0
+        .0;
+        (done, failure)
+    };
+    // A refused wall whose intersections could be drawn otherwise where two faces touch is tried
+    // with that drawing (#36869); the refusal shown is the first.
+    let attempt = |t: f64| {
+        let stands = |(done, _): &(Result<_>, _)| done.as_ref().err().is_none_or(crate::smlib_boolean::stopped);
+        let (done, failure) = solidcore_ops::session::settling_node_ends(|| once(t), stands);
+        if failure.is_some() {
+            *seen.borrow_mut() = failure;
+        }
+        done
     };
     let ((r, h), walls) = match attempt(thickness) {
         Ok(done) => done,
@@ -841,33 +875,38 @@ pub(crate) fn on_face(error: KernelError, face: Option<usize>) -> KernelError {
     }
 }
 
-fn area([a, b, c]: &[Vec3; 3]) -> f64 {
-    (*b - *a).cross(*c - *a).len()
-}
-
 /// `h` over `[input]` with each result face that lies `distance` (more than half of it) from
 /// the input face it is tagged with recorded as that face's offset, the faces left on their
 /// input face Split only where several still share it, and every edge of an offset face as
 /// where its faces meet. `None` where a face cannot be measured.
-fn with_offsets(result: &Body, input: &Body, mut h: History, distance: f64) -> Option<History> {
-    let chord = (input.size().max(result.size()) * 1e-3).min(distance / 8.0).max(1e-6);
-    let source = input.mesh(&crate::MeshTolerance::chord(chord)).ok()?;
-    let made = result.mesh(&crate::MeshTolerance::chord(chord)).ok()?;
-    let at = |mesh: &solidcraft_geom::Mesh, face: usize| -> Vec<[Vec3; 3]> {
-        mesh.triangles.iter().zip(&mesh.tri_face).filter(|(_, t)| **t as usize == face).filter_map(|(t, _)| mesh.tri(t)).collect()
-    };
+pub(crate) fn with_offsets(result: &Body, input: &Body, mut h: History, distance: f64) -> Option<History> {
+    let bounds = result.exact_bounds().ok()?;
+    let centre = solidcore_ops::measure::point_bounds_center([bounds.min, bounds.max].map(|p| [p.x, p.y, p.z]))?;
+    // Ask solidcore for a point on each exact trimmed result face, then its
+    // distance to the exact trimmed source face. A triangle centroid lies
+    // inside a curved support and changes with the display tessellation.
+    // One call a body: a call a face reads the whole body again for each.
+    let (at, sources): (Vec<usize>, Vec<usize>) = h
+        .faces
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| match f.origins[..] {
+            [FaceOrigin::Face { operand: 0, face }] => Some((i, face)),
+            _ => None,
+        })
+        .unzip();
+    let asked: Vec<_> = at.iter().map(|&i| (i, centre)).collect();
+    let points = result.closest_on_faces(&asked).ok()?;
+    let pairs = sources.iter().zip(points).map(|(&face, c)| Some((face, c?.to))).collect::<Option<Vec<_>>>()?;
+    let measured = input.closest_on_faces(&pairs).ok()?;
     let mut offset = vec![false; h.faces.len()];
-    for (i, f) in h.faces.iter_mut().enumerate() {
-        let [FaceOrigin::Face { operand: 0, face }] = f.origins[..] else { continue };
-        let tris = at(&made, i);
-        let p = tris.iter().max_by(|x, y| area(x).total_cmp(&area(y))).map(|[a, b, c]| (*a + *b + *c) * (1.0 / 3.0))?;
-        let under = at(&source, face);
-        let d = under.iter().map(|[a, b, c]| solidcraft_geom::compare::closest_on_triangle(p, *a, *b, *c).dist(p)).fold(f64::INFINITY, f64::min);
+    for ((&i, &face), c) in at.iter().zip(&sources).zip(measured) {
+        let d = c?.distance;
         if !d.is_finite() {
             return None;
         }
         if d > distance / 2.0 {
-            *f = record::generated(vec![FaceOrigin::Offset { operand: 0, face }]);
+            h.faces[i] = record::generated(vec![FaceOrigin::Offset { operand: 0, face }]);
             offset[i] = true;
         }
     }
