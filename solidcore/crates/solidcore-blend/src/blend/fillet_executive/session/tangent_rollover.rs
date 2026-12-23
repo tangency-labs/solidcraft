@@ -1,6 +1,8 @@
 //! A round rolls over a smooth far edge of its face, the whole length (not upstream;
 //! solidcore-native), and a chamfer the same way (#3465: its linear section joins the feet of
-//! the point a fixed offset from each face, so it rolls as the ball does): before its trace, a
+//! the point a fixed offset from each face, so it rolls as the ball does; but over a crease
+//! between flat faces that the tangency tolerance lets pass, it keeps the flat through its
+//! contacts on its own faces, tangency-labs/solidcraft#37509): before its trace, a
 //! round's solver rolls its ball on the face beyond on
 //! each side where the ball's contact lies past the face's smooth far edge all along the
 //! round's edge. A lone round is decided in closed form, along a straight edge between faces
@@ -16,7 +18,7 @@
 //!
 //! | Rust                                     | Upstream |
 //! |------------------------------------------|----------|
-//! | `FilletSession::roll_over_tangent_edges`, `round_apart`, `rounds_ends`, `face_vertices` (private) | none |
+//! | `FilletSession::roll_over_tangent_edges`, `round_apart`, `rounds_ends`, `face_vertices`, `runs_on_into_another`, `offset_rail_by`, `fresh_offset_key` (private) | none |
 //! | `rails_wholly_past`, `sides_wholly_off`, `carried` (private) | none (the tangent case `ProcessFullRollOver` refuses as "Unimplemented Tangent Rollover Case") |
 //! | `is_ball_at`, `contact_at`, `offset_proved_regular`, `offset_proved_on_meridian`, `nurb_offset_unfolded` (private) | none |
 //! | `SessionObjects::rolled_rails_on_their_faces`, `rail_within_face`, `rail_clear_of` (private) | none |
@@ -38,6 +40,7 @@ use std::collections::BTreeMap;
 
 use super::ball_regular::{ball_section_at, ball_section_from, set_ball_radius};
 use super::{FilletObject, FilletSession, SessionObjects, SolverObject};
+use crate::blend::blend_refusal::chains_among;
 use crate::blend::contact_crossings::{END_CLEARANCE, END_STUB};
 use crate::blend::edge_support::{
     edge_support, EdgeSupport, FanParameter, CURVE_TOL, LINE_SAMPLES,
@@ -49,7 +52,9 @@ use crate::blend::fillet_solver::p1::{
     FilletSurfaceGeneratorType, OffsetSurfaceSlot, RolledEdge, RolloverProof, SeamDomain,
 };
 use crate::blend::fillet_solver::p5::{edge_bounds_material, is_concave_edge};
-use crate::blend::fillet_tangent_rollover::{tangent_rollover_supports, Rollover};
+use crate::blend::fillet_tangent_rollover::{
+    chamfer_at_crease, tangent_rollover_supports, Rollover,
+};
 use crate::curve::curve::Curve;
 use crate::error::blend::BlendFailure;
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
@@ -391,10 +396,48 @@ impl FilletSession<'_> {
                 }
             }
 
+            // (tangency-labs/solidcraft#37509) a chamfer is no ball: over a crease between flat
+            // faces its flat runs on through its contacts on its own faces
+            let crease = if inputs.chamfer {
+                probe(chamfer_at_crease(
+                    k,
+                    &*self.objects.target,
+                    inputs.edge,
+                    inputs.faces,
+                    inputs.offsets,
+                    &rollovers,
+                ))?
+                .flatten()
+            } else {
+                None
+            };
+            let mut flat = None;
+            if let Some(crease) = crease {
+                if (lone || apart != Apart::No) && crease.turn > ANG_TOL_RAD {
+                    // it is trimmed at the crease, as past any sharper one: the solver takes
+                    // for smooth only what turns less than half as much
+                    let base = self.objects.solver_mut(id)?.base_mut();
+                    base.tangency_tolerance = base.tangency_tolerance.min(0.5 * crease.turn);
+                    for (rollover, creased) in rollovers.iter_mut().zip(crease.rails) {
+                        if creased {
+                            *rollover = None;
+                        }
+                    }
+                } else if !self.runs_on_into_another(k, i, &all_inputs)? {
+                    // where it meets another at a corner, or the faces turn by less than the
+                    // kernel tells two directions apart by, it stays on the face beyond, on the
+                    // offsets of that flat
+                    flat = crease.offsets;
+                }
+            }
+
             for (rail, rollover) in rollovers.into_iter().enumerate() {
                 if let Some(rollover) = rollover {
                     self.roll_rail_over(k, id, rail, rollover)?;
                 }
+            }
+            for (rail, distance) in flat.into_iter().flatten().enumerate() {
+                self.offset_rail_by(k, id, rail, distance)?;
             }
         }
         Ok(())
@@ -567,6 +610,67 @@ impl FilletSession<'_> {
         }))
     }
 
+    /// Whether the edge of blend `i` runs on tangentially into another blended edge, the two
+    /// one blend whose rails meet end to end ([`chains_among`]).
+    ///
+    /// # Errors
+    /// Those of [`chains_among`].
+    fn runs_on_into_another(
+        &mut self,
+        k: &Kernel,
+        i: usize,
+        all: &[Option<Inputs>],
+    ) -> Result<bool> {
+        let Some(own) = all.get(i).and_then(Option::as_ref) else {
+            return Ok(false);
+        };
+        let edges: Vec<EdgeId> = all.iter().flatten().map(|other| other.edge).collect();
+        let chains = chains_among(k, self.objects.target, &edges, own.tangency)?;
+        let own = edges.iter().zip(&chains).find(|(e, _)| **e == own.edge);
+        Ok(own.is_some_and(|(_, chain)| chains.iter().filter(|&c| c == chain).count() > 1))
+    }
+
+    /// Solver `id`'s rail `rail` offset by the signed `distance` from the face it runs on, in the
+    /// solver and in its fillet geometries.
+    fn offset_rail_by(
+        &mut self,
+        k: &Kernel,
+        id: FilletSolverId,
+        rail: usize,
+        distance: f64,
+    ) -> Result<()> {
+        let offset_by = |own: &OffsetSurface| -> Result<OffsetSurface> {
+            let mut surface = OffsetSurface::new(
+                k,
+                distance,
+                own.base_surface().clone_for_evaluation()?,
+                own.base_id,
+                SS_UNKNOWN,
+            )?;
+            surface
+                .surface
+                .set_allow_extension(own.surface.allow_extension());
+            Ok(surface)
+        };
+        let geoms = self.objects.solver(id)?.base().fillet_geoms();
+        let solver = self.objects.solver_mut(id)?.base_mut();
+        let old = solver
+            .surface(rail)?
+            .ok_or_else(|| defect(SOLVER_OFFSETS, SM_ERR_NULL_POINTER))?;
+        let surface = offset_by(&old.surface)?;
+        let key = fresh_offset_key(solver)?;
+        solver.set_surface(rail, Some(OffsetSurfaceSlot { key, surface }))?;
+        for &g in &geoms {
+            let Some(slot) = self.objects.pseudo.geom_mut(g)?.off_surfs.get_mut(rail) else {
+                continue;
+            };
+            if let Some(own) = slot.as_ref() {
+                *slot = Some(offset_by(own)?);
+            }
+        }
+        Ok(())
+    }
+
     /// Solver `id`'s rail `rail` rolls on `rollover.face`: its offset surface there, in the
     /// solver and in its fillet geometries, of the same offset, its sign (and the solver's
     /// orientation on that side) following the faces' normals across the edge.
@@ -637,6 +741,20 @@ impl FilletSession<'_> {
     }
 }
 
+/// A key none of `solver`'s offset surfaces has had: a new surface object.
+fn fresh_offset_key(solver: &FilletSolver) -> Result<u64> {
+    solver
+        .surfaces
+        .iter()
+        .flatten()
+        .chain(solver.detached.iter())
+        .map(|s| s.key)
+        .max()
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or_else(|| SolidError::invalid_input(OP, "offset identity exhausted"))
+}
+
 /// `solver`'s offset surface on side `rail` replaced by one of the same offset on `support`,
 /// the surface of `rollover.face`, owned by that face (its sign, and the solver's orientation on
 /// that side, turned where the faces' normals are opposite across the edge), and that face
@@ -658,16 +776,7 @@ fn roll_solver_surface(
         old.surface.offset_distance() * sign,
         old.surface.surface.allow_extension(),
     );
-    let key = solver
-        .surfaces
-        .iter()
-        .flatten()
-        .chain(solver.detached.iter())
-        .map(|s| s.key)
-        .max()
-        .unwrap_or(0)
-        .checked_add(1)
-        .ok_or_else(|| SolidError::invalid_input(OP, "offset identity exhausted"))?;
+    let key = fresh_offset_key(solver)?;
     let mut surface = OffsetSurface::new(
         k,
         distance,

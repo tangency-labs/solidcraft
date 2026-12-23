@@ -278,3 +278,28 @@ fn a_root_round_on_one_of_two_conic_walls_is_one_valid_shell() {
     assert_eq!(b.shell_count(), 1);
     assert!(b.validity().is_empty(), "{:?}", b.validity());
 }
+
+/// `chamfer-past-a-short-side-0.69.0.sc`, saved by the 0.69.0 release CLI (#37509): an eight-sided
+/// block 12 high, the upright edge between its sides of 20.141 and 1.423 chamfered 2. 0.69.0 took
+/// 21.9210 off it, the chamfer rolled onto the side after the short one as a round is.
+///
+/// The outline's area is 390.07662047 (the shoelace formula), the block 4680.91944564. The flat runs
+/// through the points 2 from the edge along both sides, (7.19697, 24.98003) and, on the short side
+/// carried on, (5.08772, 21.94382), and meets the next side at (5.14672, 22.02877). With the edge
+/// and the short side's end that is a quadrilateral of area 1.40014890, so 16.80178680 comes off.
+/// The design opens as saved, the note says that it came out differently, and Undo shows it with
+/// the chamfer in its place.
+#[test]
+fn a_chamfer_past_a_short_side_saved_by_0_69_0_says_it_came_out_differently() {
+    let saved_volume = 4658.998470884748;
+    let right = 4680.91944564 - 16.80178680;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-past-a-short-side-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((volume(&mut opened) - saved_volume).abs() < 1e-6, "shown as 0.69.0 saved it: {}", volume(&mut opened));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Block came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved_volume).abs() < 1e-6, "kept as saved: {}", volume(&mut opened));
+    run(&mut opened, "edit.undo", json!({}));
+    assert!((volume(&mut opened) - right).abs() < 1e-6, "rebuilt: {} vs {right}", volume(&mut opened));
+}

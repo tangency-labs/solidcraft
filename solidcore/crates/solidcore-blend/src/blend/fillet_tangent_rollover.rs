@@ -32,6 +32,7 @@
 //! | [`rolled_edge_point`] | none (solidcore-native) |
 //! | `section_seeds`, `SectionSeed` (crate) | none (solidcore-native) |
 //! | `planar_section`, `PlanarSection` (crate) | none (solidcore-native) |
+//! | `chamfer_at_crease`, `ChamferCrease` (crate), `offsets_of_flat` (private) | none (solidcore-native) |
 //!
 //! Deviations: none of upstream's; there is no recursion.
 //!
@@ -312,6 +313,142 @@ pub(crate) fn planar_section(
         n2,
         centre,
     }))
+}
+
+/// What a chamfer rolled over a crease between flat faces has to do instead ([`chamfer_at_crease`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ChamferCrease {
+    /// The least angle (radians) its faces turn by at a crease it was rolled over.
+    pub turn: f64,
+    /// Which of its two rails was rolled over a crease.
+    pub rails: [bool; 2],
+    /// The signed offsets of the two faces it runs on once rolled, from which its section joins
+    /// the points where the flat asked for crosses them. `None` where that flat does not leave
+    /// the part through the face beyond (one that rises over the flat).
+    pub offsets: Option<[f64; 2]>,
+}
+
+/// Whether the chamfer of `offsets` on `faces` along the straight edge `filleted`, rolled as
+/// `rollovers` says, was rolled over a crease between flat faces, not a smooth edge.
+///
+/// A chamfer's flat runs through its two contacts on the edge's own faces, carried on past a
+/// narrow one. The ball whose feet those contacts are keeps its radius as it rolls onto a face
+/// that turns away, so its feet there leave that flat: the contact on the face beyond moves
+/// along it by up to the offset times the sine of the turn, and the one on the other face moves
+/// too (tangency-labs/solidcraft#37509). Where that is within the body's tolerance the faces are
+/// one plane to the chamfer and it rolls (`None`). `None` too where a face beyond is curved, or
+/// the section is not one of planes ([`planar_section`]).
+///
+/// # Errors
+/// Those of [`planar_section`], [`prismatic_profile`] and the evaluations.
+pub(crate) fn chamfer_at_crease(
+    k: &Kernel,
+    target: &Brep,
+    filleted: EdgeId,
+    faces: [FaceId; 2],
+    offsets: [f64; 2],
+    rollovers: &[Option<Rollover>; 2],
+) -> Result<Option<ChamferCrease>> {
+    if rollovers.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    let Some(PlanarSection {
+        d,
+        m,
+        x,
+        y,
+        n2,
+        centre,
+        ..
+    }) = planar_section(k, target, filleted, faces, offsets)?
+    else {
+        return Ok(None);
+    };
+    let tol = target.tolerance();
+    let mut turn = f64::INFINITY;
+    let mut leaves = true;
+    let mut rails = [false; 2];
+    // each rail's contact on its own face, and the line of the face it runs on, with its offset
+    let mut contacts = [(0.0, 0.0); 2];
+    let mut lines = [((0.0, 0.0), 0.0, 0.0); 2];
+    for (((((contact, line), creased), &n), &offset), rollover) in contacts
+        .iter_mut()
+        .zip(&mut lines)
+        .zip(&mut rails)
+        .zip(&n2)
+        .zip(&offsets)
+        .zip(rollovers)
+    {
+        *contact = (centre.0 - n.0 * offset, centre.1 - n.1 * offset);
+        *line = (n, 0.0, offset);
+        let Some(r) = rollover else {
+            continue;
+        };
+        let Some(curve) = edge::curve(target, r.edge)? else {
+            return Ok(None);
+        };
+        let far = curve.evaluate_point(k, edge::interval(target, r.edge)?.evaluate(0.5))?;
+        let Some(Profile::Line { n: nb, h }) =
+            prismatic_profile(k, target, r.face, far, m, [d, x, y], tol)?
+        else {
+            return Ok(None);
+        };
+        let offset = if r.opposite_normals { -offset } else { offset };
+        *line = (nb, h, offset);
+        let sine = (n.0 * nb.1 - n.1 * nb.0).abs();
+        if sine * offset.abs() <= tol {
+            continue;
+        }
+        *creased = true;
+        turn = turn.min(det::asin(sine.min(1.0)));
+        // the face carried on stands clear of the face beyond on the side away from the ball
+        leaves &= (nb.0 * contact.0 + nb.1 * contact.1 - h) * offset < 0.0;
+    }
+    if !turn.is_finite() {
+        return Ok(None);
+    }
+    Ok(Some(ChamferCrease {
+        turn,
+        rails,
+        offsets: if leaves {
+            offsets_of_flat(contacts, lines)
+        } else {
+            None
+        },
+    }))
+}
+
+/// The signed offsets of two lines (each a unit normal `n`, its `h` with `n . q = h`, and the
+/// offset whose sign the answer keeps) whose offsets meet in the point with its feet where the
+/// line through `contacts` crosses them. `None` where it runs along one of them, the lines are
+/// parallel, or an offset would change sides.
+fn offsets_of_flat(
+    contacts: [(f64, f64); 2],
+    lines: [((f64, f64), f64, f64); 2],
+) -> Option<[f64; 2]> {
+    let [(ax, ay), (bx, by)] = contacts;
+    let along = (bx - ax, by - ay);
+    let length = (along.0 * along.0 + along.1 * along.1).sqrt();
+    let mut feet = [(0.0, 0.0); 2];
+    for (foot, &((nx, ny), h, _)) in feet.iter_mut().zip(&lines) {
+        let rate = nx * along.0 + ny * along.1;
+        if rate.is_nan() || rate.abs() <= DIR_TOL * length {
+            return None;
+        }
+        let t = (h - (nx * ax + ny * ay)) / rate;
+        *foot = (ax + along.0 * t, ay + along.1 * t);
+    }
+    // the normals at the feet meet: p + s n = q + t o
+    let [(px, py), (qx, qy)] = feet;
+    let [((nx, ny), _, first), ((ox, oy), _, second)] = lines;
+    let cross = nx * oy - ny * ox;
+    if cross.is_nan() || cross.abs() <= DIR_TOL {
+        return None;
+    }
+    let (dx, dy) = (qx - px, qy - py);
+    let s = (dx * oy - dy * ox) / cross;
+    let t = (dx * ny - dy * nx) / cross;
+    (s * first > 0.0 && t * second > 0.0).then_some([s, t])
 }
 
 /// A face's section square to a straight edge along `d`, in the section's frame (its origin the
@@ -1488,7 +1625,9 @@ fn offset_folds(
 
 #[cfg(test)]
 mod tests {
-    use super::{prismatic_profile, seam_side_hint, section_seeds, Profile, SectionSeed};
+    use super::{
+        offsets_of_flat, prismatic_profile, seam_side_hint, section_seeds, Profile, SectionSeed,
+    };
     use crate::blend::fillet_solver::p1::FilletSolver;
     use crate::curve::curve::Curve;
     use crate::kernel::Kernel;
@@ -1703,6 +1842,32 @@ mod tests {
                 "{point:?}"
             );
         }
+    }
+
+    /// tangency-labs/solidcraft#37509, in the section: the edge at the origin, one side down the
+    /// y axis, the short one along x to (1, 0), and the face beyond falling 1 in 10 from there.
+    /// The chamfer 2 lies on the line through (0, -2) and (2, 0), y = x - 2: its feet are where
+    /// that line crosses each face, and the offsets' point stands on both normals there.
+    #[test]
+    fn a_flat_s_offsets_put_its_feet_on_the_flat() {
+        // the faces x = 0 (outward normal -x) and, past (1, 0), y = -(x - 1) / 10
+        let l = (1.0_f64 + 0.01).sqrt();
+        let beyond = (0.1 / l, 1.0 / l);
+        let lines = [((-1.0, 0.0), 0.0, -2.0), (beyond, 0.1 / l, -2.0)];
+        let [s, t] = offsets_of_flat([(0.0, -2.0), (2.0, 0.0)], lines).unwrap();
+        // the flat y = x - 2 meets y = -(x - 1) / 10 at x = 21 / 11, y = -1 / 11
+        let (fx, fy) = (21.0 / 11.0, -1.0 / 11.0);
+        let from_first = (-s, -2.0);
+        let from_second = (fx + beyond.0 * t, fy + beyond.1 * t);
+        assert!(s < 0.0 && t < 0.0, "{s} {t}");
+        assert!(
+            (from_first.0 - from_second.0).abs() < 1e-12
+                && (from_first.1 - from_second.1).abs() < 1e-12,
+            "{from_first:?} {from_second:?}"
+        );
+        // a flat that runs along a face does not cross it
+        let level = [((-1.0, 0.0), 0.0, -2.0), ((0.0, 1.0), 0.0, -2.0)];
+        assert_eq!(offsets_of_flat([(0.0, -2.0), (2.0, -2.0)], level), None);
     }
 
     /// A rolled rail's seam-side hint is the direction to the rolled-over edge's point, and no

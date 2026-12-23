@@ -1091,6 +1091,18 @@ edge taken off, and the narrow face is swallowed (`blend::run_out::plan_past_nar
 past (the default of saved designs and of chamfers SolidCraft makes), it is built as below. Test:
 `blend_room.rs` `a_chamfer_wider_than_a_low_step_keeps_its_foot_or_keeps_main_s_shelf_rolled_past`.
 
+A chamfer is no ball: its flat runs through its two contacts on the edge's own faces, a narrow one
+carried on past its far edge. The ball with those contacts keeps its radius as it rolls onto a face
+that turns away, and its contacts there leave that flat, so between flat faces a chamfer does not
+roll over a crease, however slight, that the solver's tangency tolerance (10 degrees) lets a round
+roll over (tangency-labs/solidcraft#37509). It is trimmed at the crease as past a sharper one: the
+solver takes for smooth only what turns less than half as much. Mitred with another blend at an end
+of its edge, or over a turn below the kernel's angle tolerance, it stays on the face beyond instead,
+on the two offsets whose feet are where that flat crosses the two faces
+(`fillet_tangent_rollover::chamfer_at_crease`). Onto a curved face beyond it rolls as a round does,
+and so does one that runs on tangentially into another chamfer. Tests: `tangent_rollover.rs`
+`a_chamfer_past_a_short_side_keeps_its_flat_over_a_slight_crease` and the tests after it.
+
 A convex chamfer whose rail runs off its face into the body's material, past the top edge of a wall
 that hangs from the face, is built as if the face went on: the face is continued along its plane
 under the chamfer, and the chamfer takes exactly what lies in the body. The wall keeps its top as a

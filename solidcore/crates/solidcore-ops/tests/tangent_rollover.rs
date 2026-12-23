@@ -18,7 +18,10 @@
     clippy::panic,
     clippy::indexing_slicing
 )] // test
+use solidcore::curve::curve::Curve;
 use solidcore::math::det;
+use solidcore::primitive::api_curves::create_line_segment;
+use solidcore::sweep::api_brep::create_taper_extrude;
 
 #[path = "../../solidcore/tests/support/solidcraft_fixes.rs"]
 mod solidcraft_fixes;
@@ -27,7 +30,7 @@ mod common;
 
 use std::f64::consts::PI;
 
-use common::edge_at;
+use common::{built, edge_at};
 use solidcore_ops::blend::{blend, Blend, Corners};
 use solidcore_ops::boolean::boolean;
 use solidcore_ops::split::{split_faces, Tool};
@@ -8980,5 +8983,244 @@ fn partway_chained_tangent_rollover_refuses_too_large() {
             ),
             "tail_sign={tail_sign}: expected TooLarge(Radius), got {err:?}"
         );
+    }
+}
+
+/// The prism of the counter-clockwise polygon `pts` (in xy) from z = 0 to `h`.
+fn polygon_prism(pts: &[(f64, f64)], h: f64) -> Body {
+    let pts = pts.to_vec();
+    built(move |k| {
+        let mut curves = Vec::new();
+        for (i, a) in pts.iter().enumerate() {
+            let c = pts[(i + 1) % pts.len()];
+            curves.push(Curve::from(create_line_segment(
+                solidcore::Vec3::new(a.0, a.1, 0.0),
+                solidcore::Vec3::new(c.0, c.1, 0.0),
+            )?));
+        }
+        let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+        create_taper_extrude(k, &refs, h, 0.0, 3, false)
+    })
+}
+
+/// The part of the convex polygon `pts` to the right of the line from `p` to `q`.
+fn right_of(pts: &[(f64, f64)], p: (f64, f64), q: (f64, f64)) -> Vec<(f64, f64)> {
+    let side = |a: (f64, f64)| (q.0 - p.0) * (a.1 - p.1) - (q.1 - p.1) * (a.0 - p.0);
+    let mut out = Vec::new();
+    for (i, &a) in pts.iter().enumerate() {
+        let c = pts[(i + 1) % pts.len()];
+        let (sa, sc) = (side(a), side(c));
+        if sa <= 0.0 {
+            out.push(a);
+        }
+        if sa * sc < 0.0 {
+            let t = sa / (sa - sc);
+            out.push((a.0 + t * (c.0 - a.0), a.1 + t * (c.1 - a.1)));
+        }
+    }
+    out
+}
+
+/// The area of a polygon (the shoelace formula).
+fn polygon_area(pts: &[(f64, f64)]) -> f64 {
+    let twice: f64 = (0..pts.len())
+        .map(|i| {
+            let (a, c) = (pts[i], pts[(i + 1) % pts.len()]);
+            a.0 * c.1 - c.0 * a.1
+        })
+        .sum();
+    twice.abs() / 2.0
+}
+
+/// The point `d` from `from` towards `to`.
+fn towards(from: (f64, f64), to: (f64, f64), d: f64) -> (f64, f64) {
+    let (x, y) = (to.0 - from.0, to.1 - from.1);
+    let length = (x * x + y * y).sqrt();
+    (from.0 + x * d / length, from.1 + y * d / length)
+}
+
+/// What a chamfer `d` of the upright edge at corner `i` leaves of the counter-clockwise convex
+/// polygon `pts`: the polygon cut by the line through the two points `d` from the corner along
+/// its two sides, each side carried on past its end where it is shorter than `d`.
+fn left_by_chamfer(pts: &[(f64, f64)], i: usize, d: f64) -> Vec<(f64, f64)> {
+    let n = pts.len();
+    let first = towards(pts[i], pts[(i + n - 1) % n], d);
+    let second = towards(pts[i], pts[(i + 1) % n], d);
+    // the corner lies to the right of the line from the first point to the second
+    right_of(pts, second, first)
+}
+
+/// Chamfers `d` along the edges at `at` of `b`, and the volume the result has more than `b`,
+/// checked valid.
+fn chamfer_changes(b: &Body, at: &[[f64; 3]], d: f64, label: &str) -> f64 {
+    let before = b.volume(1e-12).unwrap();
+    let edges: Vec<usize> = at.iter().map(|&p| edge_at(b, p)).collect();
+    let sizes = vec![d; edges.len()];
+    blend(b, Blend::Chamfer, &edges, &sizes, &[], Corners::Filled)
+        .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{label}: {report}");
+    b.volume(1e-12).unwrap() - before
+}
+
+/// The outline of tangency-labs/solidcraft#37509: corner 4 lies between a side of 20.141 and one
+/// of 1.423, and the side after that turns from it by 4.69 degrees.
+const SHORT_SIDE: [(f64, f64); 8] = [
+    (34.2287, 24.7481),
+    (33.4542, 26.6321),
+    (27.247, 33.1332),
+    (22.4516, 34.7983),
+    (5.5152, 23.8976),
+    (5.211, 22.5073),
+    (5.0736, 21.4844),
+    (9.7319, 9.0654),
+];
+
+/// tangency-labs/solidcraft#37509: a chamfer wider than the short side beside its edge, the next
+/// side turning only a little from it. The flat runs through the two points the distance from
+/// the edge along its sides, the short one carried on, and is cut off by the next side (past
+/// 2.656 by the one after it too). At 2 those points are (7.19697, 24.98003) and (5.08772,
+/// 21.94382), and the flat meets the next side at (5.14672, 22.02877): with the corner and the
+/// short side's end that is a quadrilateral of area 1.4001489, 16.8017868 over the height 12.
+/// Rolled over the crease as a ball is, the chamfer took 21.9210 there.
+#[test]
+fn a_chamfer_past_a_short_side_keeps_its_flat_over_a_slight_crease() {
+    fixes();
+    for (d, removed) in [
+        (1.42, 8.538_677_7),
+        (1.43, 8.659_345_2),
+        (1.584, 10.614_263_4),
+        (2.0, 16.801_786_8),
+        (2.4, 23.999_425_3),
+        (2.8, 32.397_889_0),
+    ] {
+        let label = format!("d {d}");
+        let left = polygon_area(&left_by_chamfer(&SHORT_SIDE, 4, d));
+        let want = 12.0 * (left - polygon_area(&SHORT_SIDE));
+        assert!((want + removed).abs() < 1e-6, "{label}: {want}");
+        let b = polygon_prism(&SHORT_SIDE, 12.0);
+        let got = chamfer_changes(&b, &[[5.5152, 23.8976, 6.0]], d, &label);
+        assert!((got - want).abs() < 1e-6, "{label}: {got}, expected {want}");
+    }
+}
+
+/// The same chamfer mitred with one along the long side's top edge. What each takes off is its
+/// wedge's prism: under the top `d` the outline left by the upright chamfer, and in it the same
+/// less a strip along the long side that widens from 0 to `d`. Its area is a quadratic of the
+/// strip's width between the outline's corners, so the sum by Simpson's rule is exact but for
+/// the slice a corner lies in. It took 31.3061.
+#[test]
+fn a_chamfer_past_a_short_side_mitred_with_a_top_edge_keeps_its_flat() {
+    fixes();
+    let (d, h) = (1.43, 12.0);
+    let left = left_by_chamfer(&SHORT_SIDE, 4, d);
+    // the long side runs from corner 3 to corner 4, the part to its left
+    let (from, to) = (SHORT_SIDE[3], SHORT_SIDE[4]);
+    let unit = towards((0.0, 0.0), (to.0 - from.0, to.1 - from.1), 1.0);
+    let within = |s: f64| {
+        let shift = |p: (f64, f64)| (p.0 - unit.1 * s, p.1 + unit.0 * s);
+        polygon_area(&right_of(&left, shift(to), shift(from)))
+    };
+    let n = 1000;
+    let step = d / f64::from(n);
+    let top: f64 = (0..n)
+        .map(|i| {
+            let s = step * f64::from(i);
+            (within(s) + 4.0 * within(s + 0.5 * step) + within(s + step)) * step / 6.0
+        })
+        .sum();
+    let want = (h - d) * polygon_area(&left) + top - h * polygon_area(&SHORT_SIDE);
+    assert!((want + 29.332_745).abs() < 1e-5, "{want}");
+    let b = polygon_prism(&SHORT_SIDE, h);
+    let middle = [0.5 * (from.0 + to.0), 0.5 * (from.1 + to.1), h];
+    let got = chamfer_changes(&b, &[[5.5152, 23.8976, 6.0], middle], d, "mitred");
+    assert!((got - want).abs() < 1e-6, "{got}, expected {want}");
+}
+
+/// The chamfer 2 of an edge between a side of 20 and one of 1.4 at 135 degrees, the next side
+/// turning from the short one by `turn` degrees. Turned in, the flat is cut off by it, whether
+/// the kernel tells the two sides' directions apart (half a degree) or not. Turned out, the wall
+/// beyond keeps a shelf in the short side's plane, as past any concave edge, so the chamfer
+/// takes the whole triangle 2 x 2 x sin(135) / 2. Every one was rolled over as a ball is up to
+/// 10 degrees.
+#[test]
+fn a_chamfer_over_a_crease_takes_the_same_flat_however_slight_the_turn() {
+    fixes();
+    let (d, h, short) = (2.0, 12.0, 1.4);
+    let root = std::f64::consts::FRAC_1_SQRT_2;
+    let end = (-short * root, short * root);
+    for turn in [0.3_f64, 1.0, 5.0, 9.9, 12.0, -5.0, -12.0] {
+        let label = format!("turn {turn}");
+        let angle = (135.0 - turn).to_radians();
+        let far = (
+            end.0 + 15.0 * det::cos(angle),
+            end.1 + 15.0 * det::sin(angle),
+        );
+        // counter-clockwise, the edge at the origin first and the short side last
+        let pts = [
+            (0.0, 0.0),
+            (20.0, 0.0),
+            (20.0, 30.0),
+            (far.0, 30.0),
+            far,
+            end,
+        ];
+        let want = if turn > 0.0 {
+            // the corner's two sides are the last and the first
+            h * (polygon_area(&left_by_chamfer(&pts, 0, d)) - polygon_area(&pts))
+        } else {
+            -h * 0.5 * d * d * root
+        };
+        let b = polygon_prism(&pts, h);
+        let got = chamfer_changes(&b, &[[0.0, 0.0, 6.0]], d, &label);
+        assert!((got - want).abs() < 1e-6, "{label}: {got}, expected {want}");
+    }
+}
+
+/// The chamfer 2 at a wall's foot past a ledge 1.4 wide whose far side falls away by 5 or 12
+/// degrees: it ends flush with the ledge's rim, as at any cliff, so it adds the triangle 2 x 2 / 2
+/// less the one 0.6 x 0.6 / 2 past the rim, 1.82 over the height 12. At 5 degrees it added
+/// 21.1041.
+#[test]
+fn a_chamfer_at_a_wall_s_foot_ends_flush_with_a_ledge_that_falls_away_slightly() {
+    fixes();
+    for fall in [5.0_f64, 12.0] {
+        let angle = fall.to_radians();
+        let far = (1.4 + 15.0 * det::cos(angle), -15.0 * det::sin(angle));
+        let b = polygon_prism(
+            &[
+                (0.0, 0.0),
+                (0.0, 20.0),
+                (-10.0, 20.0),
+                (-10.0, -20.0),
+                (far.0, -20.0),
+                far,
+                (1.4, 0.0),
+            ],
+            12.0,
+        );
+        let got = chamfer_changes(&b, &[[0.0, 0.0, 6.0]], 2.0, &format!("fall {fall}"));
+        assert!((got - 12.0 * 1.82).abs() < 1e-6, "fall {fall}: {got}");
+    }
+}
+
+/// A 20 x 20 block with a corner cut off 2 back along both sides, a cut 2.828 wide that turns 45
+/// degrees into each side: the chamfer of an edge of the cut, narrower and wider than the cut,
+/// as before.
+#[test]
+fn a_chamfer_past_a_cut_corner_keeps_its_flat() {
+    fixes();
+    let pts = [
+        (0.0, 0.0),
+        (20.0, 0.0),
+        (20.0, 18.0),
+        (18.0, 20.0),
+        (0.0, 20.0),
+    ];
+    for d in [1.0, 2.0, 3.0, 5.0] {
+        let want = 12.0 * (polygon_area(&left_by_chamfer(&pts, 2, d)) - polygon_area(&pts));
+        let b = polygon_prism(&pts, 12.0);
+        let got = chamfer_changes(&b, &[[20.0, 18.0, 6.0]], d, &format!("d {d}"));
+        assert!((got - want).abs() < 1e-6, "d {d}: {got}, expected {want}");
     }
 }
