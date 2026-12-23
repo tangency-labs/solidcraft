@@ -140,11 +140,11 @@ fn resolve(top: &Raw, own: &Raw, what: &str) -> Result<Choice> {
     let (stiffness, damping) = (own.stiffness.or(top.stiffness), own.damping.or(top.damping));
     if let Some(stiffness) = stiffness {
         if !(stiffness.is_finite() && stiffness > 0.0 && stiffness < 1e12) {
-            return Err(bad(CMD, format!("{what}: `stiffness` must be a number above 0")));
+            return Err(bad(CMD, format!("{what}: `stiffness` must be a number above 0 and below 1e12")));
         }
         let damping = damping.unwrap_or(0.0);
         if !(damping.is_finite() && (0.0..1e12).contains(&damping)) {
-            return Err(bad(CMD, format!("{what}: `damping` must be 0 or more")));
+            return Err(bad(CMD, format!("{what}: `damping` must be 0 or more and below 1e12")));
         }
         return Ok(Choice::Compliant { stiffness, damping });
     }
@@ -333,7 +333,7 @@ fn damper_force(d: &DamperParam, angle: bool, what: &str, h: f64, m: f64) -> Res
             }
             let c = d.c.ok_or_else(|| bad(CMD, format!("{what}: the model needs a coefficient `c`")))?;
             if !(c.is_finite() && (0.0..1e12).contains(&c)) {
-                return Err(bad(CMD, format!("{what}: `c` must be 0 or more")));
+                return Err(bad(CMD, format!("{what}: `c` must be 0 or more and below 1e12")));
             }
             let c = scaled(c, angle, "c", what)?;
             Ok(if model == DamperModelParam::Linear { DamperForce::Linear { c } } else { DamperForce::Quadratic { c } })
@@ -350,7 +350,9 @@ fn damper_force(d: &DamperParam, angle: bool, what: &str, h: f64, m: f64) -> Res
             if !ordered || !points.iter().all(|p| p[0].is_finite() && p[0] >= 0.0 && p[1].is_finite() && p[1] >= 0.0 && p[1] < 1e12) {
                 return Err(bad(
                     CMD,
-                    format!("{what}: `table` points are [stroke, force] with strokes of 0 or more, increasing, and forces of 0 or more"),
+                    format!(
+                        "{what}: `table` points are [stroke, force] with strokes of 0 or more, increasing, and forces of 0 or more and below 1e12"
+                    ),
                 ));
             }
             let mut solver = Vec::with_capacity(points.len());
@@ -435,7 +437,7 @@ fn dampers(s: &Session, params: &SimulateParams, map: &Mapping, model: &mut Mode
             Some(r) => {
                 let preload = r.preload.unwrap_or(0.0);
                 if !(r.stiffness.is_finite() && (0.0..1e12).contains(&r.stiffness)) || !(preload.is_finite() && (0.0..1e12).contains(&preload)) {
-                    return Err(bad(CMD, format!("{what}: the `return_spring`'s stiffness and preload must be 0 or more")));
+                    return Err(bad(CMD, format!("{what}: the `return_spring`'s stiffness and preload must each be 0 or more and below 1e12")));
                 }
                 (scaled(r.stiffness, angle, "return_spring.stiffness", &what)?, scaled(preload, angle, "return_spring.preload", &what)?)
             }

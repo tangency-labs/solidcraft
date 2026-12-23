@@ -105,6 +105,32 @@ fn world_picks_map_into_the_component() {
     assert!(near(lo, Vec3::new(100.0, 0.0, 0.0)), "{lo:?}");
 }
 
+/// (b) A box given both `corner` and `center`, in the world, in a component that is moved or
+/// turned a quarter: the two are compared in one frame, so the box is made where asked when
+/// they agree, and refused when they do not.
+#[test]
+fn a_box_given_by_corner_and_centre_maps_both_into_the_component() {
+    let part = |motion: Value| {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1}));
+        run(&mut s, "occurrence.move", motion);
+        s
+    };
+    let moved = || part(json!({"occurrence": "Part:1", "translate": [0, 50, 0]}));
+    let turned = || part(json!({"occurrence": "Part:1", "axis": [0, 0, 1], "angle": "90 deg", "origin": [0, 0, 0]}));
+    for (mut s, width, centre) in [(moved(), 10.0, [5.0, 55.0, 5.0]), (turned(), 20.0, [5.0, 60.0, 5.0])] {
+        let p = json!({"length": 10, "width": width, "height": 10, "corner": [0, 50, 0], "center": centre, "operation": "new", "body_name": "Both"});
+        run(&mut s, "solid.box", p);
+        let (lo, hi) = world_bbox(&s, "Both");
+        assert!(near(lo, Vec3::new(0.0, 50.0, 0.0)) && near(hi, Vec3::new(10.0, 50.0 + width, 10.0)), "{lo:?} {hi:?}");
+    }
+    let mut s = moved();
+    let p = json!({"length": 10, "width": 10, "height": 10, "corner": [0, 50, 0], "center": [9, 55, 5], "operation": "new"});
+    let e = s.execute("solid.box", &p).unwrap_err().to_string();
+    assert!(e.contains("corner") && e.contains("center"), "{e}");
+}
+
 /// (b) A loft's face sections picked on a moved component, in the world (#21216): the block's
 /// top (z = 10) to the bottom of a block above it (z = 30), both 30 x 20, a prism 20 high.
 #[test]
