@@ -1,0 +1,1 @@
+blend: a round whose new edge ends off its vertex gets a tolerance that also covers measuring that gap again, so one beside a bore's rim is no longer refused (#32351)
