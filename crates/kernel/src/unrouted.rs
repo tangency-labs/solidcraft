@@ -136,9 +136,9 @@ pub fn boundary_patch(boundaries: &[Boundary], crown: f64, samples: usize) -> Re
 }
 
 /// [`solidcraft_kernel_solidcore::crown_loop_sheet`], marking the Loft operation's family used.
-pub fn crown_loop_sheet(sheet: &Body, crown: f64) -> Result<Body> {
+pub fn crown_loop_sheet(sheet: &Body, crown: f64, orders: &[Continuity]) -> Result<Body> {
     let _ = which(OpKind::Loft);
-    solidcraft_kernel_solidcore::crown_loop_sheet(sheet, crown)
+    solidcraft_kernel_solidcore::crown_loop_sheet(sheet, crown, orders)
 }
 
 /// [`solidcraft_kernel_solidcore::boundary_surface`], marking the Loft operation's family used.
