@@ -1775,11 +1775,10 @@ impl Surface {
                 // a sphere's domain ends a rounding short of its poles, and cutting the pad back
                 // by that much does not keep the pole out (solidcraft#38337). Some ball parts join
                 // only with the pole on the merged face and some only without it, so the pole is
-                // kept out on a boolean's second try alone ([`Sphere::set_latitude_from_axis`]).
-                let second_try =
-                    matches!(self.kind(), SurfaceKind::Sphere(s) if s.latitude_from_axis);
+                // kept out on a boolean's last try alone ([`Sphere::set_poles_out`]).
+                let poles_out = matches!(self.kind(), SurfaceKind::Sphere(s) if s.poles_out);
                 let keeps_pole = match &fold {
-                    ContinuationFold::Vanishes { uv, .. } if second_try => {
+                    ContinuationFold::Vanishes { uv, .. } if poles_out => {
                         let inside = Point2::new(
                             uv.x.max(clamped.min().x).min(clamped.max().x),
                             uv.y.max(clamped.min().y).min(clamped.max().y),

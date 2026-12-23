@@ -1,1 +1,1 @@
-offset: a surface no longer grows over its neighbour where the growth reaches one of its own poles, so a turned ball part joins again
+offset: a boolean of turned ball parts that is refused is tried once more without growing a ball's face up to its pole, so parts that 0.70.0 joins do so again (#38337)
