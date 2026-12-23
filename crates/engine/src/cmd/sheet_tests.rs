@@ -4653,6 +4653,38 @@ fn notes_on_two_flanges_of_one_edge_each_read_their_own_bend() {
     }
 }
 
+/// Three flanges on one edge, edited to two: a note whose bend can't be told any more says so. It
+/// used to take the first bend round the axis, so several notes read `B1` at one spot.
+#[test]
+fn a_note_whose_bend_cannot_be_told_from_the_others_on_its_edge_reads_no_bend() {
+    let mut s = Session::default();
+    let rule = json!({"name": "Shop", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "1 mm", "active": true});
+    run(&mut s, "sheet.manage_rules", rule);
+    base(&mut s, 100.0, 60.0);
+    let edges = |segments: Value| json!([{"point": [50, 0, 2], "segments": segments}]);
+    let three = json!([{"from": 0, "to": 0.4}, {"from": 0.4, "to": 0.6, "height": "30 mm"}, {"from": 0.6, "to": 1}]);
+    run(&mut s, "sheet.flange", json!({"edges": edges(three), "height": 20, "angle": "90 deg"}));
+    let flange = s.doc.features.last().map(|f| f.id).expect("a flange");
+    run(&mut s, "sheet.bend_notes.add", json!({}));
+    let read = |s: &mut Session| -> Vec<(String, Option<f64>)> {
+        let list = run(s, "bend_note.list", json!({}));
+        let notes = list["notes"].as_array().cloned().unwrap_or_default();
+        notes.iter().map(|n| (n["status"].as_str().unwrap_or_default().to_string(), n["anchor"][0].as_f64())).collect()
+    };
+    let before = read(&mut s);
+    assert!(before.len() == 3 && before.iter().all(|(status, _)| status == "ok"), "{before:?}");
+    let two = json!([{"from": 0, "to": 0.5}, {"from": 0.5, "to": 1, "height": "30 mm"}]);
+    run(&mut s, "timeline.edit", json!({"feature": flange, "set": {"edges": edges(two)}}));
+    assert_eq!(s.model.state().surface_sheets[0].folded_bends().expect("the sheet folds").len(), 2);
+    let after = read(&mut s);
+    let mut shown: Vec<f64> = after.iter().filter(|(status, _)| status == "ok").filter_map(|(_, x)| *x).collect();
+    let ok = shown.len();
+    shown.sort_by(f64::total_cmp);
+    shown.dedup_by(|a, b| (*a - *b).abs() < 1.0);
+    assert!(shown.len() == ok && ok < 3, "no two notes read one bend: {after:?}");
+    assert!(after.iter().all(|(status, x)| status == "ok" || (["ambiguous", "lost"].contains(&status.as_str()) && x.is_none())), "{after:?}");
+}
+
 #[test]
 fn a_bend_note_lies_on_the_annotation_plane_that_sees_its_bend_end_on() {
     // `shop_bend`'s bend runs along x. The top plane's normal (z) is square to it, so a note

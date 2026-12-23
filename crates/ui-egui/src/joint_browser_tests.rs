@@ -1954,6 +1954,46 @@ fn a_suppressed_or_plane_hidden_bend_note_fades_its_row_and_is_not_lost() {
     assert!(note(&h).faded() && !note(&h).lost && !drawn(), "{:?}", note(&h));
 }
 
+/// Of three flanges on one edge, one goes: `bend_note.list` finds the last note's bend ambiguous,
+/// not lost, and it is marked all the same, where it was with the text it had.
+#[test]
+fn a_bend_note_that_finds_no_bend_is_marked_whatever_the_reason() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    let edges = |segments: serde_json::Value| json!([{"point": [50, 0, 2], "segments": segments}]);
+    let three = json!([{"from": 0, "to": 0.3}, {"from": 0.3, "to": 0.6, "angle": "45 deg"}, {"from": 0.6, "to": 1}]);
+    for (id, p) in [
+        ("sheet.manage_rules", json!({"name": "Shop", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "1 mm", "active": true})),
+        ("sketch.create", json!({"plane": "XY", "name": "Base"})),
+        ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})),
+        ("sketch.finish", json!({})),
+        ("sheet.flange", json!({"sketch": "Base"})),
+        ("sheet.flange", json!({"edges": edges(three), "height": 20, "angle": "90 deg"})),
+        ("sheet.bend_notes.add", json!({})),
+    ] {
+        h.app.run(id, p).unwrap();
+    }
+    h.frames(3);
+    let before = crate::model_bend_notes::worked(&h.app);
+    assert!(before.len() == 3 && before.iter().all(|n| !n.lost && n.text.is_some()), "{before:?}");
+    let flange = h.app.session.doc.features.last().map(|f| f.name.clone()).unwrap();
+    let two = json!([{"from": 0, "to": 0.5, "angle": "45 deg"}, {"from": 0.5, "to": 1}]);
+    h.app.run("timeline.edit", json!({"feature": flange, "set": {"edges": edges(two)}})).unwrap();
+    h.frames(3);
+    let list = h.app.run("bend_note.list", json!({})).unwrap();
+    let after = crate::model_bend_notes::worked(&h.app);
+    let mut marked = 0;
+    for ((note, was), said) in after.iter().zip(before.iter()).zip(list["notes"].as_array().unwrap()) {
+        assert_eq!(note.lost, said["status"] != "ok", "{note:?}: {said}");
+        if note.lost {
+            marked += 1;
+            assert!(note.text == was.text && !note.faded(), "{note:?}, was {was:?}");
+        }
+    }
+    assert!(marked > 0 && list.to_string().contains("ambiguous"), "{list}");
+}
+
 /// A note whose bend goes stays where it was last drawn, with its text, marked lost, in its own
 /// design only: another design's note with the same id (ids are per design) whose bend was lost
 /// before it was ever drawn gets none of it. That note has no place to be drawn, and its row

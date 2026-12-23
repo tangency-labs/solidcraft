@@ -85,8 +85,9 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
         .iter()
         .map(|note| {
             let now = doc.bend_note_shown(&app.session.model, note);
-            let lost = matches!(now, Err(Status::Lost(..)));
             let suppressed = matches!(now, Err(Status::Suppressed));
+            // Whatever else keeps it from its bend: gone, or not to be told from others.
+            let lost = !suppressed && !matches!(now, Ok(_) | Err(Status::Ok | Status::Overridden));
             let key = (app.session.uid, note.id);
             let last = LAST.with(|last| {
                 let mut last = last.borrow_mut();

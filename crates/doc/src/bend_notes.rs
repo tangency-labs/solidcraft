@@ -107,7 +107,8 @@ impl Document {
     }
 
     /// The one of `sheet`'s `bends` that `note`'s face lies round, and the face's radius. Flanges on
-    /// stretches of one edge bend round one axis: there it is the bend the sheet made the face for.
+    /// stretches of one edge bend round one axis: there it is the bend the sheet made the face for,
+    /// and ambiguous where the sheet can't tell which that is.
     fn noted_bend<'a>(
         &self,
         model: &Model,
@@ -123,8 +124,11 @@ impl Document {
             let joint = sheet.bend_joint_for_face(&note.face.name, state.body(&sheet.body)?)?;
             round.iter().find(|b| b.info.index.checked_sub(1).and_then(|i| sheet.bends.get(i)).is_some_and(|line| line.joint == joint)).copied()
         };
-        let bend = if round.len() > 1 { own().or_else(|| round.first().copied()) } else { round.first().copied() };
-        let bend = bend.ok_or_else(|| Status::lost(format!("face `{}` is no longer round a bend", note.face.name)))?;
+        let bend = match round.as_slice() {
+            [] => return Err(Status::lost(format!("face `{}` is no longer round a bend", note.face.name))),
+            [bend] => *bend,
+            _ => own().ok_or_else(|| Status::Ambiguous(Vec::new()))?,
+        };
         Ok((bend, cylinder.radius))
     }
 
