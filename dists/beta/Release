@@ -2,28 +2,28 @@ Acquire-By-Hash: yes
 Architectures: amd64 arm64
 Codename: beta
 Components: main
-Date: Tue, 22 Dec 2026 23:06:05 +0000
+Date: Wed, 23 Dec 2026 01:14:45 +0000
 Description: SolidCraft, open-source parametric 3D CAD (beta)
 Label: SolidCraft
 Origin: SolidCraft
 Suite: beta
 MD5Sum:
- 41bbcc510c079bdc00a6cd1cf336f3aa            12991 main/binary-amd64/Packages
- 32efa6f8b32dc3eb9cb71c080da2da1f             2959 main/binary-amd64/Packages.gz
- a8959995cb0b737fc7b28a79a76ea8cd            13003 main/binary-arm64/Packages
- 175e3e787c5b4446efe4fc621dc25870             2947 main/binary-arm64/Packages.gz
+ 66900decc5363ae42a593a7ae80b26a5            14071 main/binary-amd64/Packages
+ 73edb8dc9b2b6a9044ee91ee60eafefe             3159 main/binary-amd64/Packages.gz
+ d4b52bcabc3041cab0abccc0a1446a8a            14084 main/binary-arm64/Packages
+ 62f885a5739bcee133e878d91069a24d             3147 main/binary-arm64/Packages.gz
 SHA1:
- bc03cf8386cc3b977555d225083a9f516648e808            12991 main/binary-amd64/Packages
- 874877a76740098c40582a8ccb5e965bc54854ed             2959 main/binary-amd64/Packages.gz
- 3524b79b6872785d712b3d9b6da34c6952f744d8            13003 main/binary-arm64/Packages
- 9b4a3b9aa2d8892623ee5330421f3fdddfb6277c             2947 main/binary-arm64/Packages.gz
+ 7e13cea155c9cae34042af117d0b22e17e0e3fe7            14071 main/binary-amd64/Packages
+ 36adf057152eaadd74991753a4e8d76d8bdeabb8             3159 main/binary-amd64/Packages.gz
+ e2e5e7caf1aebf2af7a9efbddc69e090c8ea77fa            14084 main/binary-arm64/Packages
+ 9dd5d8b9873372b749315e00a63b65daca6ca69a             3147 main/binary-arm64/Packages.gz
 SHA256:
- c15d9084a53fc6f7331d27d1b6e4d5b8870e936df7f8ddcf863a79c3f426d165            12991 main/binary-amd64/Packages
- 1673d13bf64550668ddceb7d1d2e51c40a2bf4d99db123538e39349c78bc277b             2959 main/binary-amd64/Packages.gz
- 9602d248b0bcdb1482ce915c2f8efd67ca71771f2753c3858e56c7525c5f2272            13003 main/binary-arm64/Packages
- 6d2d8cbdc233ca192175ba287bd88a863c3b2e87bed05a38b2ff5eb75c93a49b             2947 main/binary-arm64/Packages.gz
+ 44eee35f712565020dd4c5ba1197c33d9a10d127ad4c5f19973becafdd9e3ec3            14071 main/binary-amd64/Packages
+ d85098754363d49ab11da7a241de7bbb049a8f2bf771d9d0b49b7abed42ea642             3159 main/binary-amd64/Packages.gz
+ 48c96e9ac7a03edac561a2fb17f148418bb0997fb13fd9a827fc41e221365cb8            14084 main/binary-arm64/Packages
+ 441aa2d7fa0e064d6c4a730b7e741bda8d7906dce63a1102d7577fcedead0435             3147 main/binary-arm64/Packages.gz
 SHA512:
- 8dd8c31ccee4b7544ad68976dcfd336270016909794e71d46e32991f3746290ee354e13b9a692ce43ebb18ed439e5b8462df29ac082c15b9e9a11a5c93f5be3d            12991 main/binary-amd64/Packages
- 50e50c2af0a780c27ade0475e44718b0ab75ee1991f75f74a4b8c9ffe65bfa1eb81be01a248dcced326d5c01abdd096dc0e5e9ddcd351d941a05e22a9cd6ba0b             2959 main/binary-amd64/Packages.gz
- b8882b43aa4082f9279bd4fcabea66488e4baf0c02c990e69eedb9c897385a31d94e6ac0aee90a46677b396cc6ed74380f6ef54a52ee5d980d287790d387311e            13003 main/binary-arm64/Packages
- bd4b0e6e97e369fd4929dcf44e8f658e5e1fd9fd90aa67f8a73f4b47709dc990b59352270ac6b0de6e5ef4b9c7e75e2c3ffae74e880b4a3326e0d31a3fb80966             2947 main/binary-arm64/Packages.gz
+ 1ce40e6619eb2db3f7865cf415ce9ef8ef3ae858182f6ce6b33e660bd7ab8cd52523b26bd40f249eb0b358d2d4e9e1e5f7c00a2dc3893c827cb0cf6313a20b31            14071 main/binary-amd64/Packages
+ 985c073dd600a38b3ba0ddc76805453d9269b38cb363c9fea2db2c3b5b0ad09d7b940176d368e7664bdf28920cb5437662b9bbde2ecb8ff3462d28ff864e2f13             3159 main/binary-amd64/Packages.gz
+ 5d69d32f475ac84a21d7ae8918276480853a196c048dbcc59d5c5362b7f75271f9d7292c025619282d378c8f735c34d722b7c0fe69accb172f39526a8e3c7381            14084 main/binary-arm64/Packages
+ beae1344d52d9c31b77c538c8eadaaf86ee2471844f8cd8f37469dfdf3530e2d1b8e8338323b5359e367dcc3829922582ee27152dbc5b61d2627b888bc1352b7             3147 main/binary-arm64/Packages.gz
