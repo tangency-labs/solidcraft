@@ -1783,15 +1783,18 @@ pub(crate) fn order_lumps(bodies: &mut [crate::ModelBody], origin: &Arc<crate::n
             },
             several => several.len() > 1,
         },
-        Some([entry]) => {
-            if let Some((f, at)) = recorded_piece(bodies, &prepared, entry, origin)
-                && let Some(slot) = chosen.get_mut(f)
-            {
-                *slot = Some(at);
+        // One entry for each body split: several only in a design an older build saved.
+        Some(entries) => {
+            for entry in entries {
+                if let Some((f, at)) = recorded_piece(bodies, &prepared, entry, origin)
+                    && let Some(slot) = chosen.get_mut(f)
+                {
+                    *slot = Some(at);
+                }
             }
             false
         }
-        _ => false,
+        None => false,
     };
     for (Prepared { members, mut keys, source, own, joined, .. }, at) in prepared.into_iter().zip(chosen) {
         if let Some((at, ahead)) = at.and_then(|at| keys.get_mut(..=at).map(|ahead| (at, ahead))) {

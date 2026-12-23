@@ -81,7 +81,18 @@ pub(crate) fn settle(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String>
             .is_ok_and(|was| was.bodies.len() == shown.bodies.len() && was.bodies.iter().all(|b| difference(b, shown.body(&b.name)).is_none()))
     };
     let mut said: Vec<String> = in_one.iter().map(|(body, by)| kept_in_one(s, body, by)).collect();
-    if unsure.is_empty() || saved.filter(|m| !m.is_unchecked()).is_some_and(same) {
+    if unsure.is_empty() {
+        return said;
+    }
+    if saved.filter(|m| !m.is_unchecked()).is_some_and(same) {
+        // So the pieces have the names they were saved with too: stored, a size or a count changes none.
+        for (id, split) in &unsure {
+            keep_as_named(s, *id, split);
+        }
+        if clean {
+            s.saved = s.doc.clone();
+            s.forget_dirty_answer();
+        }
         return said;
     }
     // One line for each body, however many steps split it.
@@ -167,11 +178,7 @@ fn name_as_saved(s: &mut Session, id: u64, split: &SplitBody, was: Option<&Model
     let Some(face) = order.first().and_then(|k| split.pieces.get(*k)).and_then(|(_, face)| face.clone()) else { return as_named };
     let record = (split.source, face);
     if as_named {
-        let keep = s.model.pinned_prefix(&s.doc, &[id]);
-        if let Some(f) = s.doc_mut().feature_mut(id) {
-            keep_record(f, record);
-        }
-        s.model.refingerprint_shared(&s.doc, keep);
+        keep_as_named(s, id, split);
         return true;
     }
     let before = (s.doc.clone(), s.model.clone());
@@ -186,6 +193,17 @@ fn name_as_saved(s: &mut Session, id: u64, split: &SplitBody, was: Option<&Model
         s.refresh();
     }
     named
+}
+
+/// Store that the pieces of `split`, a body feature `id` split, keep the names they have now, where
+/// a face tells the first of them from the others. It changes no result.
+fn keep_as_named(s: &mut Session, id: u64, split: &SplitBody) {
+    let Some(face) = split.pieces.first().and_then(|(_, face)| face.clone()) else { return };
+    let keep = s.model.pinned_prefix(&s.doc, &[id]);
+    if let Some(f) = s.doc_mut().feature_mut(id) {
+        keep_record(f, (split.source, face));
+    }
+    s.model.refingerprint_shared(&s.doc, keep);
 }
 
 /// Store in `f` the piece that keeps the name of the body that feature `record.0` made.

@@ -339,3 +339,81 @@ fn a_wheel_named_as_saved_keeps_its_names_after_a_size_and_a_count_change() {
         assert!(hub == "Wheel" && (up - 10.0).abs() < 1e-6 && rim == "Wheel (1)" && low.abs() < 1e-6, "{set}: hub {hub} at {up}, rim {rim} at {low}");
     }
 }
+
+/// #37253: the app's own open, in steps, of a design with no saved bodies (as JSON) names the step to
+/// check, as `doc.open` does.
+#[test]
+fn a_wheel_opened_in_steps_without_its_model_names_the_step_to_check() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spoked-wheel-9-0.69.0.sc");
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(std::fs::read(path).unwrap())).unwrap();
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut zip.by_name("document.json").unwrap(), &mut text).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let plain = dir.path().join("wheel.json");
+    std::fs::write(&plain, text).unwrap();
+    let mut steps = crate::OpenSteps::start(&json!({"path": plain}), Default::default()).unwrap().expect("a design");
+    while steps.step() {}
+    let mut s = Session::default();
+    let reply = steps.finish(&mut s).unwrap();
+    let said = reply["warnings"].to_string();
+    assert!(said.contains("J and Pat split Wheel into Wheel and Wheel (1)") && said.contains("check that Mv, made on one of them"), "{reply}");
+    assert!(!s.is_dirty() && s.undo.is_empty());
+}
+
+/// #37253: a file with no room for the state after the pattern, whose bodies all come out as they were
+/// saved: the names are the saved ones, so they are stored, and stay after a size and a count change.
+#[test]
+fn a_wheel_that_comes_out_as_saved_keeps_its_names_without_the_state_of_the_step() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spoked-wheel-31-0.69.0.sc");
+    let (doc, mut stale) = solidcraft_io::read_design_with_stale_model(&std::fs::read(path).unwrap()).unwrap();
+    let at = doc.features.iter().position(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Pattern { .. })).unwrap();
+    let pattern = doc.features[at].name.clone();
+    assert!(stale.records["features"][at].as_object_mut().unwrap().remove("state").is_some());
+    let mut s = Session::opened(doc, None);
+    let said = crate::cmd::piece_names::settle(&mut s, Some(&stale));
+    assert!(said.is_empty(), "{said:?}");
+    assert!(!s.is_dirty() && s.undo.is_empty(), "nothing unsaved and nothing to undo");
+    assert_eq!(s.doc.features[at].name_kept_by.as_ref().map(Vec::len), Some(1), "{:?}", s.doc.features[at].name_kept_by);
+    for (feature, set) in [("SpokeF", json!({"height": 2.4})), (pattern.as_str(), json!({"pattern.count": 21}))] {
+        run(&mut s, "timeline.edit", json!({"feature": feature, "set": set}));
+        let [(hub, up), (rim, low)] = hub_and_rim(&s);
+        assert!(hub == "Wheel" && (up - 10.0).abs() < 1e-6 && rim == "Wheel (1)" && low.abs() < 1e-6, "{set}: hub {hub} at {up}, rim {rim} at {low}");
+    }
+}
+
+/// #37253: one pattern splits two bodies, each a block and a lower one beside it that a copy of a bar
+/// reaches only along an edge. A record for each, as a design an older build saved can have, keeps
+/// each name on the piece it names, whichever piece of each that is.
+#[test]
+fn a_pattern_that_splits_two_bodies_keeps_the_name_each_record_says() {
+    let mut s = Session::default();
+    for (name, y) in [("C", -100.0), ("A", 0.0), ("B", 100.0)] {
+        run(&mut s, "solid.box", json!({"corner": [0, y, 0], "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": name}));
+        if name != "C" {
+            let far = json!({"corner": [30, y + 10.0, 0], "length": 10, "width": 10, "height": 5, "operation": "join", "targets": [name]});
+            run(&mut s, "solid.box", far);
+        }
+    }
+    let bar = json!({"corner": [5, -95, 0], "length": 25, "width": 5, "height": 10, "operation": "join", "targets": ["C", "A", "B"], "name": "Bar"});
+    run(&mut s, "solid.box", bar);
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Bar"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 100}));
+    let pattern = s.doc.features.last().unwrap().id;
+    let splits = s.model.state().bodies_split_by_join(pattern);
+    assert_eq!(splits.len(), 2, "{splits:?}");
+    // How high the piece with each body's name is: 10 for the one with the bar, 5 for the other.
+    let high = |s: &Session| {
+        let state = s.model.state();
+        ["A", "B"].map(|n| state.body(n).unwrap().body.exact_bounds().unwrap().max.z.round())
+    };
+    let heights: std::collections::BTreeMap<String, f64> =
+        s.model.state().bodies.iter().map(|b| (b.name.clone(), b.body.exact_bounds().unwrap().max.z.round())).collect();
+    for pick in [[0, 0], [0, 1], [1, 0], [1, 1]] {
+        let of = |body: &str| {
+            splits.iter().zip(pick).find(|(split, _)| split.pieces[0].0 == body).map(|(split, at)| heights[&split.pieces[at].0]).unwrap()
+        };
+        let record = splits.iter().zip(pick).map(|(split, at)| (split.source, split.pieces[at].1.clone().unwrap())).collect();
+        s.doc_mut().feature_mut(pattern).unwrap().name_kept_by = Some(record);
+        s.refresh();
+        assert_eq!(high(&s), [of("A"), of("B")], "{pick:?}");
+    }
+}
