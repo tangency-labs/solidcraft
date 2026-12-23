@@ -7221,7 +7221,7 @@ fn a_cut_along_a_mating_face_hatches_no_uncut_face() {
 /// `s`'s bodies written to STEP and read back as the one feature of a new design, as an imported
 /// part arrives: no modelling history of its own.
 fn imported(s: &Session) -> Session {
-    let step = solidcraft_io::export(&s.model.state(), &[], solidcraft_io::Format::Step, "Parts").unwrap();
+    let step = solidcraft_io::export(&s.model.state(), &[], solidcraft_io::Format::STEP, "Parts").unwrap();
     let imported = solidcraft_io::step_import_feature(&step, "parts.step").unwrap();
     let mut doc = solidcraft_doc::Document::new("Imported parts");
     let import = doc.add_feature(imported.kind, None).unwrap();
@@ -7894,4 +7894,133 @@ fn a_projected_view_placed_on_the_wrong_side_of_its_parent_warns() {
     }
     let (made, _) = create(&mut s, "drawing.view.projected", json!({"parent": parent, "side": "above"}));
     assert!(made.get("warnings").is_none() && made["boundary_mm"]["min"][1].as_f64().unwrap() > 148.5, "{made}");
+}
+
+#[test]
+fn drawing_view_labels_resolve_and_ids_keep_priority() {
+    let (mut s, [front, right, _]) = three_views();
+    let by_label = run(&mut s, INSPECT, json!({"view": "Front"}));
+    let by_id = inspect_view(&mut s, front);
+    assert_eq!(by_label, by_id);
+    // Duplicated labels require ids, which still identify the original view.
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let kind = d.view(front).unwrap().kind.clone();
+    let other = Arc::make_mut(d.views.iter_mut().find(|v| v.id == right).unwrap());
+    other.kind = kind;
+    other.place = ViewPlace::At([300.0, 150.0]);
+    s.doc_mut().put_drawing(Arc::new(d));
+    assert_eq!(inspect_view(&mut s, front)["view"], json!(ids::encode(front)));
+    let why = s.execute(INSPECT, &json!({"view": "Front"})).unwrap_err().to_string();
+    assert!(why.contains("ambiguous") && why.contains("Front"), "{why}");
+    assert!(why.contains(&ids::encode(front)) && why.contains(&ids::encode(right)), "{why}");
+}
+
+#[test]
+fn unknown_drawing_view_label_lists_at_most_eight_candidates() {
+    let (mut s, [front, _, _]) = three_views();
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let original = d.view(front).unwrap().clone();
+    let mut ids_source = solidcraft_doc::ids::IdSource::seeded(35864);
+    for _ in 0..10 {
+        let mut copy = original.clone();
+        copy.id = d.allocate_id(&mut ids_source).unwrap();
+        d.add_views([Arc::new(copy)]);
+    }
+    s.doc_mut().put_drawing(Arc::new(d));
+    let why = s.execute(INSPECT, &json!({"view": "Missing"})).unwrap_err().to_string();
+    assert!(why.contains("the drawing has no view Missing") && why.contains("Front"), "{why}");
+    assert_eq!(why.matches("Front (").count(), 8, "{why}");
+}
+
+#[test]
+fn drawing_command_families_accept_view_labels() {
+    let (mut s, [front, _, _]) = three_views();
+    let section = run(
+        &mut s,
+        SECTION,
+        json!({
+            "parent": "Front",
+            "line": {"kind": "full", "points": [[50.0, -10.0], [50.0, 70.0]], "arrows": "right"},
+            "place": {"at": [150.0, 60.0]}
+        }),
+    );
+    assert_eq!(run(&mut s, INSPECT, json!({"view": section["view"]}))["parent"], json!(ids::encode(front)));
+    let detail = run(
+        &mut s,
+        DETAIL,
+        json!({
+            "parent": "Front", "boundary": {"circle": {"centre": [0.0, 0.0], "radius": 10.0}},
+            "place": {"at": [60.0, 60.0]}
+        }),
+    );
+    assert_eq!(run(&mut s, INSPECT, json!({"view": detail["view"]}))["parent"], json!(ids::encode(front)));
+    let dimension = run(
+        &mut s,
+        "drawing.dimension.add",
+        json!({
+            "view": "Front", "kind": {"overall": {"body": "Block", "direction": "horizontal"}}
+        }),
+    );
+    assert_eq!(dimension["view"], json!(ids::encode(front)));
+    let mut same = s.scratch();
+    let by_label = run(&mut s, "drawing.dimension.from_model", json!({"view": "Front"}));
+    let by_id = run(&mut same, "drawing.dimension.from_model", json!({"view": ids::encode(front)}));
+    assert_eq!(by_label, by_id);
+}
+
+#[test]
+fn drawing_view_printed_and_saved_names_resolve_with_structural_labels() {
+    let (mut s, [front, _, _]) = three_views();
+    let section = run(
+        &mut s,
+        SECTION,
+        json!({
+            "parent": ids::encode(front),
+            "line": {"kind": "full", "points": [[50.0, -10.0], [50.0, 70.0]], "arrows": "right"},
+            "place": {"at": [150.0, 60.0]}
+        }),
+    );
+    let id = ids::decode(section["view"].as_str().unwrap()).unwrap();
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let view = Arc::make_mut(d.views.iter_mut().find(|v| v.id == id).unwrap());
+    view.label.as_mut().unwrap().letter = "B".into();
+    view.name = "Cut through block".into();
+    assert_eq!(view.called().as_deref(), Some("B-B"));
+    s.doc_mut().put_drawing(Arc::new(d));
+    for text in ["B-B", " Cut through block ", "Section of Front"] {
+        assert_eq!(run(&mut s, INSPECT, json!({"view": text}))["view"], section["view"]);
+    }
+    assert!(s.execute(INSPECT, &json!({"view": "b-b"})).is_err());
+}
+
+#[test]
+fn drawing_view_duplicate_printed_labels_and_cross_form_names_are_ambiguous() {
+    let (mut s, [front, right, _]) = three_views();
+    let section = run(
+        &mut s,
+        SECTION,
+        json!({
+            "parent": ids::encode(front),
+            "line": {"kind": "full", "points": [[50.0, -10.0], [50.0, 70.0]], "arrows": "right"},
+            "place": {"at": [150.0, 60.0]}
+        }),
+    );
+    let id = ids::decode(section["view"].as_str().unwrap()).unwrap();
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let view = Arc::make_mut(d.views.iter_mut().find(|v| v.id == id).unwrap());
+    view.label.as_mut().unwrap().letter = "B".into();
+    let mut copy = view.clone();
+    copy.id = right;
+    copy.name = "Second cut".into();
+    *d.views.iter_mut().find(|v| v.id == right).unwrap() = Arc::new(copy);
+    s.doc_mut().put_drawing(Arc::new(d));
+    let why = s.execute(INSPECT, &json!({"view": "B-B"})).unwrap_err().to_string();
+    assert!(why.contains("ambiguous") && why.contains(&ids::encode(id)) && why.contains(&ids::encode(right)), "{why}");
+    // A saved name must not shadow a different view's structural label.
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    Arc::make_mut(d.views.iter_mut().find(|v| v.id == right).unwrap()).name = "Front".into();
+    s.doc_mut().put_drawing(Arc::new(d));
+    let why = s.execute(INSPECT, &json!({"view": "Front"})).unwrap_err().to_string();
+    assert!(why.contains("ambiguous") && why.contains(&ids::encode(front)) && why.contains(&ids::encode(right)), "{why}");
+    assert_eq!(inspect_view(&mut s, front)["view"], json!(ids::encode(front)));
 }
