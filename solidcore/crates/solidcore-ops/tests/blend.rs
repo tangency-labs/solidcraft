@@ -23082,7 +23082,8 @@ fn a_slot_round_across_a_revolved_cup_s_seam_builds_like_the_seam_turned_off() {
 /// wall's could not be, and the blend was built on the cup as it was; since, both are moved, and
 /// the three larger rounds and the chamfer are refused there. With the seams left where they are
 /// they build. What each round takes off is the reviewer's measurement on main, the chamfer's is
-/// measured on main too.
+/// measured on main too. The cup is turned about -Z, as the app turns a profile drawn on the
+/// XZ plane (towards the sketch's normal, -Y).
 #[test]
 fn a_leaning_slot_across_a_revolved_cup_s_seam_blends_with_the_seam_left() {
     use solidcore_ops::boolean::{boolean, BooleanOp};
@@ -23127,7 +23128,7 @@ fn a_leaning_slot_across_a_revolved_cup_s_seam_blends_with_the_seam_left() {
         (Blend::Chamfer, 1.5, 47.6933),
     ] {
         let cup =
-            solidcore_ops::sweep::revolve(&meridian, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true)
+            solidcore_ops::sweep::revolve(&meridian, [0.0; 3], [0.0, 0.0, -1.0], 2.0 * PI, true)
                 .unwrap();
         let slot = extrude(
             &profile,
@@ -23144,6 +23145,10 @@ fn a_leaning_slot_across_a_revolved_cup_s_seam_blends_with_the_seam_left() {
         edges.dedup();
         assert_eq!(edges.len(), 8, "the slot's edges");
         let before = b.volume(1e-10).unwrap();
+        assert!(
+            (before - 12574.339).abs() < 1e-3,
+            "the slotted cup: {before}"
+        );
         blend(&b, kind, &edges, &[size; 8], &[], Corners::Filled)
             .unwrap_or_else(|e| panic!("{kind:?} {size}: the slot is refused: {e:?}"));
         assert!(b.is_manifold_solid().unwrap(), "{kind:?} {size}");
