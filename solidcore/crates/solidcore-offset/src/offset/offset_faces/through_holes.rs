@@ -105,6 +105,18 @@ fn boundary_points(k: &Kernel, sides: &[Curve]) -> Result<Vec<Point3>> {
     Ok(out)
 }
 
+/// `Vec::swap_remove`, `None` past the end.
+fn take_at<T>(list: &mut Vec<T>, i: usize) -> Option<T> {
+    if i >= list.len() {
+        return None;
+    }
+    let last = list.pop()?;
+    Some(match list.get_mut(i) {
+        Some(at) => std::mem::replace(at, last),
+        None => last,
+    })
+}
+
 /// `sides` in closed loops, each piece run from the one before it, or `None` where they do not
 /// close, two at every vertex.
 fn loops_of(k: &Kernel, mut sides: Vec<Side>) -> Result<Option<Vec<Vec<Curve>>>> {
@@ -121,7 +133,9 @@ fn loops_of(k: &Kernel, mut sides: Vec<Side>) -> Result<Option<Vec<Vec<Curve>>>>
             let (Some(i), None) = (next.next(), next.next()) else {
                 return Ok(None);
             };
-            let mut side = sides.swap_remove(i);
+            let Some(mut side) = take_at(&mut sides, i) else {
+                return Ok(None);
+            };
             if side.from == at {
                 at = side.to;
             } else {
@@ -502,7 +516,9 @@ fn through_hole(k: &Kernel, b: &mut Brep, start: FaceId, tol: f64) -> Result<Opt
         let Some((i, line)) = found else {
             return Ok(None);
         };
-        let other = cuts.swap_remove(i);
+        let Some(other) = take_at(&mut cuts, i) else {
+            return Ok(None);
+        };
         for g in one.beside {
             let Some(patch) = sides.get_mut(g) else {
                 return Ok(None);
