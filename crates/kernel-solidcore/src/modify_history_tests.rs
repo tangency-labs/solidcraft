@@ -745,6 +745,27 @@ fn a_solid_as_a_surface_keeps_every_face() {
     assert!(crate::as_surface(&skin).unwrap().is_surface());
 }
 
+/// A solid emptied and filled again is the solid it was, each region as it was: a cube, and a cube
+/// of 30 round a cavity of 10, 27000 - 1000, whose inside stays empty. An open surface has nothing
+/// to fill.
+#[test]
+fn an_emptied_solid_is_filled_as_it_was() {
+    let round = |lo: f64, hi: f64| box_solid(Vec3::new(lo, lo, lo), Vec3::new(hi, hi, hi)).unwrap();
+    let hollow = boolean(&round(0.0, 30.0), &round(10.0, 20.0), BoolOp::Cut).unwrap().unwrap();
+    assert_eq!(hollow.record().regions.iter().map(|r| r.void).collect::<Vec<_>>(), [false, false, true]);
+    for (b, volume) in [(round(0.0, 30.0), 27_000.0), (hollow, 26_000.0)] {
+        let filled = crate::fill_closed_shells(&crate::as_surface(&b).unwrap()).unwrap();
+        assert!(!filled.is_surface());
+        assert_eq!(filled.record().regions, b.record().regions);
+        let got = crate::measure(&filled).unwrap().volume;
+        assert!((got - volume).abs() < 1e-9 * volume, "{got}");
+        let h = verified(&filled, &b, reach(0.0));
+        assert!(h.faces.iter().enumerate().all(|(i, f)| f.origins == [face(i)] && f.change == Change::Kept));
+    }
+    let open = crate::copy_faces(&cube(), &[Vec3::new(20.0, 15.0, 20.0)]).unwrap();
+    assert!(crate::fill_closed_shells(&open).unwrap().is_surface());
+}
+
 #[test]
 fn surfaces_keep_their_faces() {
     let b = cube();

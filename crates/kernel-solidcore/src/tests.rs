@@ -2401,6 +2401,25 @@ fn shell_just_short_of_closing_a_rim_chamfer_builds() {
     assert!(rel(v, want) < 1e-12, "{v} vs {want}");
 }
 
+/// #34135: the part of [`shell_just_short_of_closing_a_rim_chamfer_builds`] 100 m from the origin.
+/// Moving the inner cone's generator there rounded its direction, so the band's form was 1.9e-8 mm
+/// off its own cone. That cone was not proved on the form when the record was read back, and the
+/// one worked out of the band, tilted 8.4e-9 rad, left a gap of 1.18e-4 at its edges, which the
+/// check refused. The body has the same volume, 127223843759914799987/18000000 π, and seven faces.
+#[test]
+fn shell_just_short_of_closing_a_rim_chamfer_builds_far_from_the_origin() {
+    let base = Vec3::new(100_000.0, -200_000.0, 50_000.0);
+    let c = cylinder(base, Vec3::Z, 20000.0, 30000.0).unwrap();
+    let rim = base + Vec3::new(12000.0, 16000.0, 30000.0);
+    let b = chamfer_sides(&c, &[rim], 3000.0, ChamferSide::Distance(4000.0), false).unwrap();
+    let t = 5999.99;
+    let s = shell(&b, &[base], t).unwrap_or_else(|e| panic!("wall {t}: {e}"));
+    let m = measure(&s).unwrap();
+    let want = 127_223_843_759_914_799_987.0 / 18_000_000.0 * PI;
+    assert!(rel(m.volume, want) < 1e-12, "{} vs {want}", m.volume);
+    assert_eq!(m.merged.faces, 7, "{:?}", m.merged);
+}
+
 /// #31382: a closed hollow whose sphere or torus faces show a short arc. A box's eight corners
 /// cut by a ball leave a patch each that shrinks with the wall (R 37 mm, wall 1.4: a degree and a
 /// half of it), and a ring's tube cut by a small ball sweeps about half a degree of the ring. Read
@@ -6503,6 +6522,55 @@ fn exact_tangent_balls_meet_without_reference_meshes() {
     let b = crate::sphere(Vec3::new(6.0, 8.0, 0.0), 5.0).unwrap();
     assert!(a.meets(&b).unwrap());
     assert_eq!(a.meets_each(&[b]).unwrap(), vec![true]);
+}
+
+/// #34750 (#31835): a 30/8 torus at (100000, -200000, 50000), less a box from 7.99998 above its
+/// centre up. The box's floor crosses the top of the tube in two circles 0.0179 either side of
+/// the centre circle, and between them the tube's band lies within 2e-5 of the floor all round,
+/// proved and merged as a ball's band on a cone's axis (solidcore's docs/booleans.md §6). The cut
+/// was refused as not a closed solid; it is the torus less the cap, 2π² a b² − 2π a A, with A
+/// the area of the tube's segment past d = 7.99998, b² (x − sin x) / 2 for x = 2 asin(w / b),
+/// w = √(b² − d²).
+#[test]
+fn a_torus_cut_a_hair_below_its_top_keeps_the_rest() {
+    let centre = Vec3::new(100000.0, -200000.0, 50000.0);
+    let (a, b, floor) = (30.0, 8.0, 50007.99998);
+    let corner = Vec3::new(99954.0, -200046.0, floor);
+    let block = box_solid(corner, corner + Vec3::new(92.0, 92.0, 8.00002)).unwrap();
+    let cut = boolean(&torus(centre, a, b).unwrap(), &block, BoolOp::Cut).unwrap_or_else(|e| panic!("{e}")).unwrap();
+    assert!(cut.validity().is_empty(), "{:?}", cut.validity());
+    assert_eq!(cut.record().shells.len(), 1);
+    let d = floor - centre.z;
+    let w = ((b - d) * (b + d)).sqrt();
+    // x − sin x as its series: x is under 1e-2
+    let x = 2.0 * (w / b).det_asin();
+    let x2 = x * x;
+    let x_less_sin = x * x2 * (1.0 / 6.0 - x2 / 120.0 + x2 * x2 / 5040.0);
+    let want = 2.0 * PI * PI * a * b * b - PI * a * b * b * x_less_sin;
+    let volume = measure(&cut).unwrap().volume;
+    assert!((volume - want).abs() < 1e-10 * want, "{volume} vs {want}");
+}
+
+/// (#34750) A torus 8.0005/8, its hole 0.0005 across, less a coaxial cylinder of radius 0.00052:
+/// the band the cylinder crosses the tube's inner side in lies nearer the axis than a witness
+/// step, so the band's witness would land past the axis. The band is left to the boundary
+/// solve, which builds it: the torus less the sliver inside the cylinder, 2π² a b² − 2π x̄ A,
+/// with A the tube's segment past d = a − r and x̄ its centre's distance from the axis.
+#[test]
+fn a_torus_less_a_cylinder_in_its_tiny_hole_keeps_the_rest() {
+    let (a, b, r) = (8.0005, 8.0, 0.00052);
+    let tube = torus(Vec3::ZERO, a, b).unwrap();
+    let core = cylinder(Vec3::new(0.0, 0.0, -16.0), Vec3::Z, r, 32.0).unwrap();
+    let cut = boolean(&tube, &core, BoolOp::Cut).unwrap_or_else(|e| panic!("{e}")).unwrap();
+    assert!(cut.validity().is_empty(), "{:?}", cut.validity());
+    assert_eq!(cut.record().shells.len(), 1);
+    let d = a - r;
+    let w = ((b - d) * (b + d)).sqrt();
+    let area = b * b * (d / b).det_acos() - d * w;
+    let centre = a - 2.0 / 3.0 * w * w * w / area;
+    let want = 2.0 * PI * PI * a * b * b - 2.0 * PI * centre * area;
+    let volume = measure(&cut).unwrap().volume;
+    assert!((volume - want).abs() < 1e-10 * want, "{volume} vs {want}");
 }
 
 /// #35263: two equal parallel cylinders overlapping by 2e-5 must join and intersect cleanly
