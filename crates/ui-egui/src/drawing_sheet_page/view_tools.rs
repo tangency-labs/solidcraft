@@ -191,6 +191,7 @@ pub(super) fn owns_drag(
         && !drawing_workspace::placing_centre_line(app)
         && !drawing_workspace::placing_image(app)
         && !drawing_workspace::placing_sheet_sketch(app)
+        && !drawing_workspace::placing_fill(app)
         && !drawing_workspace::placing_break(app)
         && !drawing_workspace::placing_parts_list(app)
         && ((!tool && app.drawing_workspace.page.view_tools.drag.is_some())
@@ -499,6 +500,7 @@ pub(super) struct Canvas<'a> {
     pub sheet: u64,
     pub objects: &'a [SheetObject],
     pub scene: &'a solidcraft_engine::geom::paper::Scene,
+    pub fills: &'a [drawing_scene::FillState],
     /// The views drawn out of date ([`drawing_scene::SheetView::stale`]).
     pub stale: &'a [u64],
     pub balloons: &'a [BalloonState],
@@ -632,7 +634,7 @@ impl Canvas<'_> {
             let hit = hover
                 .and_then(|point| {
                     balloon_tip_at(self.balloons, only, point, self.at).map(|(id, _)| id).or_else(|| {
-                        drawing_scene::pick(self.drawing, self.scene, self.objects, self.at.paper(point), HOVER_BAND / self.at.scale)
+                        drawing_scene::pick(self.drawing, self.scene, self.objects, self.fills, self.at.paper(point), HOVER_BAND / self.at.scale)
                             .map(|hit| hit.object)
                     })
                 })

@@ -2589,6 +2589,31 @@ fn a_built_in_hatch_fill_imports_its_pattern_in_the_fills_one_undo_step() {
     assert_eq!((redone.fills.len(), redone.patterns.as_slice()), (1, filled.patterns.as_slice()));
 }
 
+/// A fill given a built-in pattern uses the drawing's own snapshot of it, whether it is made or edited
+/// so. An edit to a built-in the drawing hasn't got brings it in, in the edit's one undo step, and a
+/// refused edit brings nothing.
+#[test]
+fn fills_share_one_snapshot_of_a_built_in_pattern() {
+    let (mut s, _, _, made, boundary) = sheet_fill_fixture(true);
+    let builtin = |pattern: &str, pen: f64| json!({"kind":"builtin_hatch","pattern":pattern,"pen_width_mm":pen});
+    let create = json!({"sketch":made["sketch"],"boundary":boundary,"paint":builtin("lines_45", 0.25)});
+    let first = run(&mut s, "drawing.sketch.fill", create.clone())["fills"][0].clone();
+    let second = run(&mut s, "drawing.sketch.fill", create)["fills"][0].clone();
+    assert_eq!(open_one(&s).patterns.len(), 1);
+    assert_eq!(first["paint"], second["paint"]);
+
+    let (before, steps) = (s.doc.clone(), s.undo.len());
+    refused(&mut s, "drawing.fill.edit", json!({"fill":first["fill"],"paint":builtin("cross_hatch", 0.0)}));
+    assert!(Arc::ptr_eq(&before, &s.doc) && s.undo.len() == steps, "a refused edit brings no pattern");
+    let crossed = run(&mut s, "drawing.fill.edit", json!({"fill":first["fill"],"paint":builtin("cross_hatch", 0.35)}))["fills"][0].clone();
+    assert_eq!((open_one(&s).patterns.len(), s.undo.len()), (2, steps + 1));
+    assert_ne!(crossed["paint"]["pattern"], second["paint"]["pattern"]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(open_one(&s).patterns.len(), 1, "one undo takes back the paint and its pattern");
+    let again = run(&mut s, "drawing.fill.edit", json!({"fill":first["fill"],"paint":builtin("lines_45", 0.5)}))["fills"][0].clone();
+    assert_eq!((&again["paint"]["pattern"], open_one(&s).patterns.len()), (&second["paint"]["pattern"], 1));
+}
+
 #[test]
 fn sheet_fill_commands_have_checked_schemas_and_hostile_requests_do_not_publish() {
     use crate::schema::drawing_fill::{Patterns, Readings};

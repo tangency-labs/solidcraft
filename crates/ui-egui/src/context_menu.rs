@@ -1345,6 +1345,8 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
             }
         } else if drawing.sheet_sketch(*one).is_some() {
             v.push(act("ui.drawingEdit", "Edit Sketch", "edit").with(object));
+        } else if drawing.sheet_fill(*one).is_some() {
+            v.push(act("ui.drawingEdit", "Edit Fill", "edit").with(object));
         }
     }
     if !chosen.is_empty() {
@@ -1359,6 +1361,7 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
             ("drawing.centre_line", "Center Line"),
             ("drawing.note", "Note"),
             ("drawing.sheet_sketch", "Sheet Sketch"),
+            ("drawing.hatch", "Hatch"),
         ] {
             v.push(tool(app, id, label, true));
         }

@@ -8786,6 +8786,44 @@ fn a_fill_pick_refuses_open_profiles_crossing_curves_and_hostile_points() {
     assert!(fill_profile_at(&mut s, sheet, Vec2::new(20.0, 15.0)).is_err(), "a sheet is no sketch");
 }
 
+/// A fill picked on a sheet with several sketches takes the smallest region on paper under the point: a
+/// sketch of a 1:2 view wins over the sheet's own rectangle round it, though its own millimetres are
+/// larger. Moving the pointer over them searches each sketch once, and where nothing is closed the
+/// refusal is the engine's own.
+#[test]
+fn a_fill_picked_on_a_sheet_takes_the_smallest_region_of_all_its_sketches() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let made = run(&mut s, "drawing.sketch.create", json!({"owner":ids::encode(front)}));
+    let on_view = ids::decode(made["sketch"].as_str().unwrap()).unwrap();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    settled(&mut s, sheet);
+    let d = s.drawing("test").unwrap().clone();
+    let origin = s.drawing_scenes.views[&front].drawn.frame.unwrap().paper_map().apply(Vec2::ZERO) + d.view_centre(front).unwrap();
+    // On the sheet itself: 30 x 20 mm round the view sketch's 20 x 10 mm on paper.
+    let made = run(&mut s, "drawing.sketch.create", json!({"owner":ids::encode(sheet)}));
+    let on_sheet = ids::decode(made["sketch"].as_str().unwrap()).unwrap();
+    let corner = |x: f64, y: f64| [origin.x + x, origin.y + y];
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":corner(-5.0, -5.0),"p1":corner(25.0, 15.0)}));
+    run(&mut s, "sketch.finish", json!({}));
+    let shown = settled(&mut s, sheet);
+
+    let before = s.drawing_scenes.fill_searches;
+    for step in 0..100 {
+        let across = f64::from(step) * 0.19 + 0.5;
+        let inner = fill_under(&mut s, &shown.sketches, origin + Vec2::new(across, 5.0)).unwrap();
+        assert_eq!(inner.sketch, on_view, "at {across}");
+        assert!((inner.profile.region.area() - 800.0).abs() < 1e-6 && (inner.on_paper.area() - 200.0).abs() < 1e-6);
+    }
+    assert_eq!(s.drawing_scenes.fill_searches, before + 2, "one search for each sketch");
+    let outer = fill_under(&mut s, &shown.sketches, origin + Vec2::new(-3.0, -3.0)).unwrap();
+    assert_eq!((outer.sketch, outer.profile.region == outer.on_paper), (on_sheet, true));
+    for nowhere in [origin + Vec2::new(-50.0, 0.0), Vec2::new(f64::NAN, 5.0), Vec2::new(f64::INFINITY, 5.0)] {
+        assert_eq!(fill_under(&mut s, &shown.sketches, nowhere).unwrap_err().to_string(), NO_FILL_REGION, "{nowhere:?}");
+    }
+    assert_eq!(fill_under(&mut s, &[], origin).unwrap_err().to_string(), NO_FILL_REGION, "a sheet with no sketch");
+}
+
 /// A fill on a view's sketch: the ring between a 40 x 20 rectangle and a circle of radius 5, picked in
 /// the sketch's own millimetres. The view at 1:2 paints it at a quarter of its area, where the sketch
 /// is. The hatch's spacing and pen are paper sizes, the same once the view is 1:1; moving the view

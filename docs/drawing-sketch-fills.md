@@ -51,6 +51,24 @@ Solid paint retains the source region's exact supported paper segments, includin
 conics and higher-degree Beziers. The selected writer may refuse a curve that its
 shared grid cannot represent. It does not replace that curve with chords.
 
+### With the mouse
+
+**Drawing Layout > Insert > Hatch**, or Hatch in the sheet's right-click menu. An open sketch
+is finished first.
+
+- The closed shape under the pointer lights up: a sketch on the sheet or on one of its views.
+  Where shapes lie over each other, the smallest on paper is taken. A shape inside another is
+  its hole, and is filled by its own click.
+- Each click fills one shape and is one undo step. A shape that is filled already takes the
+  card's pattern and line width instead of a second fill.
+- The card has the pattern (solid color, lines at 45°, crossed lines at 45°, and the patterns
+  saved in the drawing) and the width of its lines. An empty width is the drawing's thin line.
+- Where nothing can be filled, a click says why. Esc, a right-click or Finish ends the tool.
+
+A fill is an object of its sheet. A click where it is painted selects it and shows its card.
+Edit Fill in the right-click menu and a double-click on the fill or on its Browser row open it
+too. Delete takes the fill away and leaves the sketch.
+
 ## Import and use patterns
 
 `drawing.pattern.import` stores independent definitions inside the drawing.
@@ -90,9 +108,10 @@ Use a saved pattern by ID, with an explicit physical pen width:
 }
 ```
 
-Or name a built-in. The fill then imports it as a new snapshot, in the fill's
-own history step: one undo removes both, and a refused fill keeps neither. The
-reply names the new snapshot's ID as any hatch's.
+Or name a built-in. The fill uses the drawing's snapshot of that built-in. If the
+drawing has none, the fill imports one in its own history step: one undo removes
+both, and a refused fill keeps neither. The reply names the snapshot's ID as any
+hatch's.
 
 ```json
 {"kind": "builtin_hatch", "pattern": "lines_45", "pen_width_mm": 0.25}
@@ -113,7 +132,7 @@ empty geometry or zero-length strokes.
 ## Edit, loss and history
 
 `drawing.fill.edit` takes an exact `fill` ID and optional replacement `boundary`
-and `paint`. A replacement boundary must resolve completely now. An unchanged
+and `paint`, in the same forms as a new fill's. A replacement boundary must resolve completely now. An unchanged
 edit adds no history step. `drawing.fill.delete` removes one fill.
 `drawing.fill.inspect` reads one ID or all fills, with their boundary and paint.
 
@@ -133,7 +152,7 @@ identities and retained regions survive reopen. Deleting a sheet with explicit
 
 The scene paints borders, views, fills and then sketch strokes. Each fill keeps
 its own object ID and `FILL` layer, and is one of the scene's objects, round its
-paint. `drawing.scene.hit` passes it over until the sheet page acts on a fill. Its `fills` status list is separate from the
+paint. `drawing.scene.hit` takes it where it is painted, not in its holes. Its `fills` status list is separate from the
 view and sketch lists. The provider shares region resolution for fills of the
 same sketch and expands one stale fill per step.
 

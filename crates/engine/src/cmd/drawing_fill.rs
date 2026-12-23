@@ -18,10 +18,10 @@ use crate::{Result, Session};
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("drawing.sketch.fill", "Fill Sheet Sketch", crate::checked!("drawing.sketch.fill", create)).begins_edit()
         .in_drawing().doc_only().icon("sketch").contract(&contract::CREATE).output(output_schema_for::<contract::Readings>)
-        .params("sketch: exact sheet-sketch id; boundary: complete canonical outer and holes curve identities; paint: {kind: solid}, {kind: hatch, pattern: exact pattern id, pen_width_mm} or {kind: builtin_hatch, pattern: lines_45|cross_hatch, pen_width_mm}, which imports that built-in as a new pattern snapshot. Saves one fill, with its new snapshot, in one drawing undo step. On a view's sketch the fill follows the view's place, scale and turn; the pattern's spacing and the pen stay paper millimetres."),
+        .params("sketch: exact sheet-sketch id; boundary: complete canonical outer and holes curve identities; paint: {kind: solid}, {kind: hatch, pattern: exact pattern id, pen_width_mm} or {kind: builtin_hatch, pattern: lines_45|cross_hatch, pen_width_mm}, which uses the drawing's snapshot of that built-in, or imports one. Saves one fill, with a snapshot it imports, in one drawing undo step. On a view's sketch the fill follows the view's place, scale and turn; the pattern's spacing and the pen stay paper millimetres."),
     CommandSpec::new("drawing.fill.edit", "Edit Sheet Fill", crate::checked!("drawing.fill.edit", edit)).begins_edit_when(crate::edit_start::changes_editor_fields)
         .in_drawing().doc_only().icon("sketch").contract(&contract::EDIT).output(output_schema_for::<contract::Readings>)
-        .params("fill: exact fill id; boundary?, paint?: replacements. A replacement boundary must match one complete current profile. Unchanged edits add no undo step."),
+        .params("fill: exact fill id; boundary?, paint?: replacements, the paint as drawing.sketch.fill takes it. A replacement boundary must match one complete current profile. Unchanged edits add no undo step."),
     CommandSpec::new("drawing.fill.delete", "Delete Sheet Fill", crate::checked!("drawing.fill.delete", delete))
         .in_drawing().doc_only().icon("delete").contract(&contract::DELETE).output(output_schema_for::<contract::DeletedFill>)
         .params("fill: exact fill id. Removes that fill in one drawing undo step."),
@@ -64,11 +64,38 @@ fn next_id(s: &mut Session, drawing: &Drawing, taken: &mut BTreeSet<u64>, cmd: &
     Ok(id)
 }
 
-fn paint(cmd: &str, value: contract::Paint) -> Result<FillPaint> {
+/// `value` as a fill of `drawing` keeps it. A built-in is the drawing's own snapshot of it when it has
+/// one, so many fills share one; else also a new snapshot, for the caller to add in the fill's own
+/// edit: one undo takes both back, and a refused fill keeps none.
+fn paint(
+    s: &mut Session,
+    drawing: &Drawing,
+    taken: &mut BTreeSet<u64>,
+    value: contract::NewPaint,
+    cmd: &str,
+) -> Result<(FillPaint, Option<Arc<PatternSnapshot>>)> {
     Ok(match value {
-        contract::Paint::Solid => FillPaint::Solid,
-        contract::Paint::Hatch { pattern, pen_width_mm } => FillPaint::Hatch { pattern: id(cmd, &pattern)?, pen_width_mm },
+        contract::NewPaint::Solid => (FillPaint::Solid, None),
+        contract::NewPaint::Hatch { pattern, pen_width_mm } => (FillPaint::Hatch { pattern: id(cmd, &pattern)?, pen_width_mm }, None),
+        contract::NewPaint::BuiltinHatch { pattern, pen_width_mm } => {
+            let pattern = builtin(pattern);
+            let saved = drawing.patterns.iter().find(|snapshot| snapshot.pattern == pattern).map(|snapshot| snapshot.id);
+            let new = match saved {
+                Some(_) => None,
+                None => Some(Arc::new(PatternSnapshot { id: next_id(s, drawing, taken, cmd)?, pattern })),
+            };
+            let pattern = saved.or(new.as_ref().map(|snapshot| snapshot.id)).ok_or_else(|| bad(cmd, "the built-in pattern has no snapshot"))?;
+            (FillPaint::Hatch { pattern, pen_width_mm }, new)
+        }
     })
+}
+
+/// Adds the snapshot [`paint`] made, if it made one, in id order.
+fn add_snapshot(drawing: &mut Drawing, snapshot: Option<Arc<PatternSnapshot>>) {
+    if let Some(snapshot) = snapshot {
+        drawing.patterns.push(snapshot);
+        drawing.patterns.sort_by_key(|record| record.id);
+    }
 }
 
 fn paint_reading(paint: &FillPaint) -> contract::Paint {
@@ -114,23 +141,11 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let boundary = p.boundary.into();
     let last_region = drawing.sheet_fill_region(&s.doc, sketch, &boundary).map_err(|error| bad(cmd, error.to_string()))?;
     let mut taken = BTreeSet::new();
-    // A built-in's snapshot joins the fill's own edit, so one undo takes both back and a refused
-    // fill keeps none.
-    let (paint, snapshot) = match p.paint {
-        contract::NewPaint::Solid => (paint(cmd, contract::Paint::Solid)?, None),
-        contract::NewPaint::Hatch { pattern, pen_width_mm } => (paint(cmd, contract::Paint::Hatch { pattern, pen_width_mm })?, None),
-        contract::NewPaint::BuiltinHatch { pattern, pen_width_mm } => {
-            let snapshot = PatternSnapshot { id: next_id(s, &drawing, &mut taken, cmd)?, pattern: builtin(pattern) };
-            (FillPaint::Hatch { pattern: snapshot.id, pen_width_mm }, Some(Arc::new(snapshot)))
-        }
-    };
+    let (paint, snapshot) = paint(s, &drawing, &mut taken, p.paint, cmd)?;
     let region = last_region.clone();
     let fill = next_id(s, &drawing, &mut taken, cmd)?;
     s.edit_drawing(cmd, |drawing| {
-        if let Some(snapshot) = snapshot {
-            drawing.patterns.push(snapshot);
-            drawing.patterns.sort_by_key(|record| record.id);
-        }
+        add_snapshot(drawing, snapshot);
         let on_view = drawing.sheet_sketch(sketch).is_some_and(|record| record.owner.view().is_some());
         drawing.fills.push(Arc::new(SketchFill { id: fill, sketch, boundary, paint, last_region, on_view }));
         drawing.fills.sort_by_key(|record| record.id);
@@ -150,12 +165,14 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         edited.boundary = boundary.into();
         edited.last_region = drawing.sheet_fill_region(&s.doc, edited.sketch, &edited.boundary).map_err(|error| bad(cmd, error.to_string()))?;
     }
+    let mut snapshot = None;
     if let Some(value) = p.paint {
-        edited.paint = paint(cmd, value)?;
+        (edited.paint, snapshot) = paint(s, &drawing, &mut BTreeSet::new(), value, cmd)?;
     }
     let resolved = drawing.resolve_sheet_fill(&s.doc, fill).map_err(|error| bad(cmd, error.to_string()))?;
     let region = if edited.boundary == original.boundary { resolved.region } else { edited.last_region.clone() };
     s.edit_drawing(cmd, |drawing| {
+        add_snapshot(drawing, snapshot);
         let slot = drawing.fills.iter_mut().find(|record| record.id == fill).ok_or_else(|| bad(cmd, "the fill changed while editing"))?;
         *slot = Arc::new(edited);
         admit_paint(drawing, fill, region, cmd)

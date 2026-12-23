@@ -732,6 +732,8 @@ A finished sketch is an object of its sheet, like a note.
 - It is not dragged on the sheet. A sketch on a view moves with the view.
 - The line work of a sheet's format is not selected: another template changes it.
 
+To fill a closed shape of it, see [Fills and hatch patterns on a sheet](drawing-sketch-fills.md#with-the-mouse).
+
 ### Project in a view's sketch
 
 `sketch.project` in a view's sketch takes edges that the view draws:

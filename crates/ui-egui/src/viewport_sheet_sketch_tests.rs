@@ -341,6 +341,163 @@ fn a_finished_sketch_is_picked_on_the_sheet_and_opened_again() {
     }
 }
 
+/// The fills of the drawing open, as `(id, sketch, paint)`.
+fn fills(h: &Harness) -> Vec<(u64, u64, solidcraft_engine::doc::drawing::FillPaint)> {
+    h.app.session.drawing("test").unwrap().fills.iter().map(|fill| (fill.id, fill.sketch, fill.paint.clone())).collect()
+}
+
+/// The screen point where the open sketch's `(x, y)` lies on the sheet, for use once it is finished.
+fn on_page(h: &mut Harness, x: f64, y: f64) -> [f32; 2] {
+    let sheet = h.app.session.drawing("test").unwrap().sheets[0].id;
+    let shown = solidcraft_engine::drawing_scene::extract(&mut h.app.session, sheet).unwrap();
+    let place = shown.sketches[0].place;
+    let at = place.map_or(Vec2::new(x, y), |place| place.apply(Vec2::new(x, y)));
+    let paper = crate::scenario::rect_of("sheet:paper").unwrap();
+    let size = shown.scene.size_mm;
+    [paper.left() + paper.width() * (at.x / size.x) as f32, paper.bottom() - paper.height() * (at.y / size.y) as f32]
+}
+
+/// The Hatch button fills the closed shape clicked, on the sheet's sketch or a view's: one undo step a
+/// click, a double-click one fill. The hole in the shape is a shape of its own. A shape filled already
+/// takes the card's paint instead of a second fill. Beside every shape, a click makes nothing and says
+/// why. Finish puts the tool away.
+#[test]
+fn the_hatch_button_fills_the_closed_shape_clicked() {
+    use solidcraft_engine::doc::drawing::FillPaint;
+    for place in PLACES {
+        let mut h = sketching(place);
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]})).unwrap();
+        h.app.run("sketch.circle.center", json!({"center": [20, 10], "radius": 6})).unwrap();
+        let sketch = h.app.session.active_sheet_sketch.as_ref().unwrap().sketch;
+        // The button finishes the open sketch first.
+        assert!(crate::drawing_workspace::start(&mut h.app, "drawing.hatch"), "{place:?}");
+        h.frames_after_preview(4);
+        assert!(h.app.session.active_sheet_sketch.is_none() && crate::drawing_workspace::placing_fill(&h.app), "{place:?}");
+        let (ring, hole, beside) = (on_page(&mut h, 4.0, 4.0), on_page(&mut h, 20.0, 10.0), on_page(&mut h, 60.0, 50.0));
+        let steps = h.app.session.undo.len();
+
+        h.run(&json!([{"move": ring}, {"frames": 3}])).unwrap();
+        assert!(fills(&h).is_empty(), "{place:?}: pointing makes nothing");
+        h.run(&json!([{"click": ring}, {"frames": 60}])).unwrap();
+        let made = fills(&h);
+        assert_eq!((made.len(), made[0].1, h.app.session.undo.len()), (1, sketch, steps + 1), "{place:?}");
+        assert!(matches!(made[0].2, FillPaint::Hatch { pen_width_mm, .. } if pen_width_mm == 0.25), "{place:?}: {:?}", made[0].2);
+        h.run(&json!([{"click": hole, "double": true}, {"frames": 60}])).unwrap();
+        assert_eq!((fills(&h).len(), h.app.session.undo.len()), (2, steps + 2), "{place:?}: the hole, once for a double-click");
+
+        h.run(&json!([{"click": beside}, {"frames": 60}])).unwrap();
+        assert_eq!((fills(&h).len(), h.app.session.undo.len()), (2, steps + 2), "{place:?}: nothing beside the shapes");
+        let said = h.app.status.as_ref().map(|(text, ..)| text.clone()).unwrap_or_default();
+        assert_eq!(said, tr!("ui.drawing_fill_tool.no_shape"), "{place:?}");
+
+        h.app.run("drawing.fill.edit", json!({"fill": ids::encode(made[0].0), "paint": {"kind": "solid"}})).unwrap();
+        h.frames_after_preview(4);
+        h.run(&json!([{"click": ring}, {"frames": 60}])).unwrap();
+        assert_eq!((fills(&h).len(), &fills(&h)[0].2), (2, &made[0].2), "{place:?}: a filled shape takes the card's paint");
+
+        let finish = h.widget("Finish").expect("the card's Finish");
+        h.run(&json!([{"click": finish}, {"frames": 3}])).unwrap();
+        assert!(!crate::drawing_workspace::placing_fill(&h.app), "{place:?}");
+        for _ in 0..4 {
+            h.app.run("edit.undo", json!({})).unwrap();
+        }
+        assert!(fills(&h).is_empty(), "{place:?}: one undo a click");
+    }
+}
+
+/// A placed fill is picked where it is painted. Its card changes its paint in one undo step, and an
+/// untouched OK changes nothing. The card follows an undo. Its right-click menu and its Browser row
+/// edit and delete it, and Delete leaves its sketch.
+#[test]
+fn a_placed_fill_is_picked_edited_and_deleted() {
+    use solidcraft_engine::{Sel, doc::drawing::FillPaint};
+    for place in PLACES {
+        let mut h = sketching(place);
+        h.app.ui.show_browser = true;
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]})).unwrap();
+        let sketch = h.app.session.active_sheet_sketch.as_ref().unwrap().sketch;
+        assert!(crate::drawing_workspace::start(&mut h.app, "drawing.hatch"));
+        h.frames_after_preview(4);
+        let at = on_page(&mut h, 11.0, 7.0);
+        h.run(&json!([{"click": at}, {"frames": 60}, {"key": "Escape"}, {"frames": 60}])).unwrap();
+        let [(fill, _, _)] = fills(&h)[..] else { panic!("{place:?}: not one fill") };
+        let sheet = h.app.session.drawing("test").unwrap().sheets[0].id;
+        h.frames_after_preview(4);
+        let steps = h.app.session.undo.len();
+
+        h.run(&json!([{"click": at}, {"frames": 60}])).unwrap();
+        assert!(
+            matches!(h.app.session.selection.as_slice(), [Sel::Drawing { object, .. }] if *object == fill),
+            "{place:?}: {:?}",
+            h.app.session.selection
+        );
+        let ok = |h: &mut Harness| {
+            h.step(&json!({"widget": tr!("ui.heading_ok")})).unwrap();
+            h.frames_after_preview(4);
+        };
+        ok(&mut h);
+        assert_eq!(h.app.session.undo.len(), steps, "{place:?}: an untouched OK changes nothing");
+
+        let edit = |h: &mut Harness| {
+            h.run(&json!([{"click": at, "button": "right"}, {"frames": 3}])).unwrap();
+            let menu = crate::context_menu::describe(&h.app);
+            let rows: Vec<&str> = menu["items"].as_array().unwrap().iter().filter_map(|item| item["label"].as_str()).collect();
+            assert_eq!(&rows[..2], ["Edit Fill", "Delete"], "{place:?}: {rows:?}");
+            crate::context_menu::pick(&mut h.app, "Edit Fill").unwrap();
+            h.frames(4);
+        };
+        let pen = |h: &Harness| match &fills(h)[0].2 {
+            FillPaint::Hatch { pen_width_mm, .. } => Some(*pen_width_mm),
+            FillPaint::Solid => None,
+        };
+        edit(&mut h);
+        let field = crate::scenario::rect_of("drawing:fill:pen").expect("a hatch has a line width").center();
+        h.step(&json!({"click": [field.x, field.y], "double": true})).unwrap();
+        h.step(&json!({"key": "A", "cmd": true})).unwrap();
+        h.step(&json!({"text": "0.5"})).unwrap();
+        ok(&mut h);
+        assert_eq!((pen(&h), h.app.session.undo.len()), (Some(0.5), steps + 1), "{place:?}");
+        edit(&mut h);
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames_after_preview(4);
+        ok(&mut h);
+        assert_eq!((pen(&h), h.app.session.undo.len()), (Some(0.25), steps), "{place:?}: the card follows an undo");
+
+        let row = format!("drawing:browser:sheet:{}:fill:{}", ids::encode(sheet), ids::encode(fill));
+        h.run(&json!([{"click": {"handle": row}, "button": "right"}, {"frames": 3}])).unwrap();
+        crate::context_menu::pick(&mut h.app, "Delete").unwrap();
+        h.frames(4);
+        assert!(fills(&h).is_empty() && h.app.session.drawing("test").unwrap().sheet_sketch(sketch).is_some(), "{place:?}: Delete");
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(fills(&h).len(), 1, "{place:?}: Undo");
+    }
+}
+
+/// The Hatch card says when the sheet has no sketch to fill, and a line width it can't read holds the
+/// click back in the card's words.
+#[test]
+fn the_hatch_card_says_what_it_needs() {
+    let mut h = sketching(Place::Sheet);
+    h.app.run("sketch.cancel", json!({})).unwrap();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.hatch"));
+    h.frames_after_preview(4);
+    let none = tr!("ui.drawing_fill_tool.no_sketch", command = tr!("cmd.drawing.sheet_sketch"));
+    assert!(h.widget(&none).is_some(), "{none}");
+    h.step(&json!({"key": "Escape"})).unwrap();
+
+    let mut h = sketching(Place::Sheet);
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [20, 20], "p1": [60, 40]})).unwrap();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.hatch"));
+    h.frames_after_preview(4);
+    let field = crate::scenario::rect_of("drawing:fill:pen").unwrap().center();
+    h.step(&json!({"click": [field.x, field.y]})).unwrap();
+    h.step(&json!({"text": "thick"})).unwrap();
+    h.frames(30);
+    let at = on_page(&mut h, 40.0, 30.0);
+    h.run(&json!([{"click": at}, {"frames": 4}])).unwrap();
+    assert!(fills(&h).is_empty(), "a width that isn't one makes no fill");
+}
+
 /// The Sheet Sketch button on a sheet with a view waits for a click: on the view, lit under the
 /// pointer, the sketch is the view's; beside it, or over it with Ctrl held, the sheet's. Esc and the
 /// right button put the tool away with nothing made. A selected view, or a sheet with no views,

@@ -1,7 +1,7 @@
 //! Pure paper emission of resolved drawing-owned fills (W38d).
 //! D6 clips hatch centre-lines and dot centres; explicit physical pen width
 //! paints lines and filled circular dots. No zero becomes a degenerate stroke.
-//! And the region a fill picked at a point of a sheet sketch takes ([`fill_profile_at`]).
+//! And the region a fill picked at a point of a sheet takes ([`fill_under`]).
 
 use std::sync::Arc;
 
@@ -13,7 +13,7 @@ use solidcraft_geom::paper::{GridItem, Group, Item, MAX_RECORDS, ObjectKind, Pie
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::hatch::Mark;
 
-use super::{SketchContext, SourceInputs};
+use super::{SketchContext, SketchState, SourceInputs};
 use crate::{EngineError, Result, Session};
 
 fn dot_item(at: Vec2, width: f64) -> std::result::Result<Item, String> {
@@ -136,7 +136,7 @@ pub const NO_FILL_REGION: &str = "No closed region here.";
 /// What a fill pick says in a region whose edges are not whole curves.
 pub const UNCERTIFIED_FILL_REGION: &str = "This region can't be filled: its edges are not whole curves.";
 
-/// One sketch's profile search for fill picks, kept in the sheet's cache and keyed as its strokes are.
+/// One sketch's profile search for fill picks, kept in the drawings' cache and keyed as its strokes are.
 pub(super) struct PickEntry {
     sketch: u64,
     source: Arc<SourceInputs>,
@@ -153,25 +153,85 @@ pub(super) struct PickEntry {
 /// sketch's curves refuse, a region whose edges are not whole curves ([`UNCERTIFIED_FILL_REGION`]),
 /// and a point in no closed region or not a finite number ([`NO_FILL_REGION`]).
 pub fn fill_profile_at(s: &mut Session, sketch: u64, point_mm: Vec2) -> Result<SheetFillProfile> {
-    let d = s.drawing(super::CMD)?.clone();
-    let (source, context) = s.drawing_scenes.sketch_inputs(&s.doc, &d);
-    let cache = &mut s.drawing_scenes;
-    let entry = match cache.fill_pick.take() {
-        Some(entry) if entry.sketch == sketch && Arc::ptr_eq(&entry.source, &source) && Arc::ptr_eq(&entry.context, &context) => entry,
-        _ => {
-            #[cfg(test)]
-            {
-                cache.fill_searches += 1;
-            }
-            let profiles = d.sheet_fill_profiles(&s.doc, sketch).map(Arc::new).map_err(|e| e.to_string());
-            PickEntry { sketch, source, context, profiles }
-        }
-    };
-    let profiles = entry.profiles.clone();
-    cache.fill_pick = Some(entry);
-    match profiles.map_err(EngineError::Other)?.at(point_mm) {
+    match searched(s, sketch)?.at(point_mm) {
         FillPick::Profile(profile) => Ok(profile.clone()),
         FillPick::Uncertified => Err(EngineError::Other(UNCERTIFIED_FILL_REGION.into())),
         FillPick::Nothing => Err(EngineError::Other(NO_FILL_REGION.into())),
+    }
+}
+
+/// The profiles of sketch `sketch` of the drawing open, searched once until an edit changes them.
+fn searched(s: &mut Session, sketch: u64) -> Result<Arc<SheetFillProfiles>> {
+    let d = s.drawing(super::CMD)?.clone();
+    let (source, context) = s.drawing_scenes.sketch_inputs(&s.doc, &d);
+    let cache = &mut s.drawing_scenes;
+    cache.fill_picks.retain(|entry| Arc::ptr_eq(&entry.source, &source) && Arc::ptr_eq(&entry.context, &context));
+    if let Some(entry) = cache.fill_picks.iter().find(|entry| entry.sketch == sketch) {
+        return entry.profiles.clone().map_err(EngineError::Other);
+    }
+    #[cfg(test)]
+    {
+        cache.fill_searches += 1;
+    }
+    let profiles = d.sheet_fill_profiles(&s.doc, sketch).map(Arc::new).map_err(|e| e.to_string());
+    cache.fill_picks.push(PickEntry { sketch, source, context, profiles: profiles.clone() });
+    profiles.map_err(EngineError::Other)
+}
+
+/// What a fill picked at a point of a sheet takes ([`fill_under`]).
+#[derive(Clone, Debug)]
+pub struct FillTarget {
+    pub sketch: u64,
+    /// The profile, in the sketch's own millimetres.
+    pub profile: SheetFillProfile,
+    /// The profile's region as it lies on the sheet, in paper millimetres.
+    pub on_paper: Region2,
+}
+
+/// The closed region a fill picked at paper point `point` of a sheet takes, of the sheet's drawn
+/// `sketches`: its own and its views'. Where regions of several sketches hold the point, the one that
+/// is smallest on paper. The sketches of the sheet's format are left out, as they are read-only. Each
+/// sketch is searched once until an edit ([`searched`]), so this can be asked at every pointer move.
+/// Refused as [`fill_profile_at`] is; a sketch that can't be searched says why only when no other can.
+pub fn fill_under(s: &mut Session, sketches: &[SketchState], point: Vec2) -> Result<FillTarget> {
+    let d = s.drawing(super::CMD)?.clone();
+    let mut smallest: Option<(f64, FillTarget)> = None;
+    let (mut any_searched, mut uncertified, mut failed) = (false, false, None);
+    for state in sketches {
+        let Some(record) = d.sheet_sketch(state.sketch).filter(|record| !record.format) else { continue };
+        let own = match (record.owner.view(), &state.place) {
+            (None, _) => point,
+            (Some(_), Some(place)) => place.unapply(point),
+            // Its view isn't drawn, so neither is the sketch.
+            (Some(_), None) => continue,
+        };
+        let profiles = match searched(s, state.sketch) {
+            Ok(profiles) => profiles,
+            Err(error) => {
+                failed = Some(error);
+                continue;
+            }
+        };
+        any_searched = true;
+        match profiles.at(own) {
+            FillPick::Profile(profile) => {
+                let on_paper = match &state.place {
+                    Some(place) => crate::drawing_view::similar(&profile.region, place),
+                    None => profile.region.clone(),
+                };
+                let area = on_paper.area();
+                if smallest.as_ref().is_none_or(|(least, _)| area < *least) {
+                    smallest = Some((area, FillTarget { sketch: state.sketch, profile: profile.clone(), on_paper }));
+                }
+            }
+            FillPick::Uncertified => uncertified = true,
+            FillPick::Nothing => {}
+        }
+    }
+    match (smallest, failed) {
+        (Some((_, target)), _) => Ok(target),
+        (None, _) if uncertified => Err(EngineError::Other(UNCERTIFIED_FILL_REGION.into())),
+        (None, Some(error)) if !any_searched => Err(error),
+        (None, _) => Err(EngineError::Other(NO_FILL_REGION.into())),
     }
 }

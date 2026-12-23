@@ -1002,6 +1002,12 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         let clicked = response.clicked() && !response.double_clicked();
         crate::drawing_workspace::revision_tag::on_sheet(app, &painter, at, point, sheet, clicked);
     }
+    let placing_fill = owns_tools && crate::drawing_workspace::placing_fill(app);
+    if placing_fill && let Some(point) = hover {
+        // One fill for a double-click, not one for each of its clicks.
+        let clicked = response.clicked() && !response.double_clicked();
+        crate::drawing_workspace::fill::on_sheet(app, &painter, at, &view.sketches, size, point, clicked);
+    }
     let placing_sketch = owns_tools && crate::drawing_workspace::placing_sheet_sketch(app);
     let sketch_on = hover.filter(|_| placing_sketch).and_then(|point| {
         let sheet_only = ui.input(|input| input.modifiers.command);
@@ -1027,6 +1033,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         || placing_centre_mark
         || placing_centre_line
         || placing_tag
+        || placing_fill
         || placing_sketch
         || gdt_clicks;
     view_tools::Canvas {
@@ -1038,6 +1045,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         sheet,
         objects: &view.objects,
         scene: &view.scene,
+        fills: &view.fills,
         stale: &view.stale,
         balloons: &view.balloons,
         centres: &view.centres,
@@ -1092,6 +1100,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
                 | ObjectKind::FeatureFrame
                 | ObjectKind::DatumFeature
                 | ObjectKind::Sketch
+                | ObjectKind::Fill
         );
         let kind = opens.then(|| crate::drawing_workspace::page_for(&drawing, hit.object)).flatten();
         // A dimension's or a note's text is edited where it is, as a sketch dimension's value is.

@@ -59,8 +59,8 @@
 //! the model as it is now instead (`drawing.auto_center_mark.inspect`'s `reason`).
 //!
 //! [`hit`] says which of a scene's objects is under a point of the sheet, the one rule for picking
-//! there: the sheet page's hover and `drawing.scene.hit`. [`fill_profile_at`] says which profile of a
-//! sheet sketch a fill picked at a point takes, from the sketch's profiles searched once.
+//! there: the sheet page's hover and `drawing.scene.hit`. [`fill_under`] says which closed
+//! region of the sheet's sketches a fill picked at a point takes, from their profiles searched once.
 //!
 //! The provider's work comes in one order (`Next`): a view out of date, then dimensions, then the
 //! sheet's fills and sketches, then a picture's setup, then its bands. The long kinds can also be
@@ -127,7 +127,7 @@ use crate::title_block_text::{self, CellText, Set};
 use crate::{EngineError, Result, Session};
 
 pub mod fill;
-pub use fill::{NO_FILL_REGION, UNCERTIFIED_FILL_REGION, fill_profile_at};
+pub use fill::{FillTarget, NO_FILL_REGION, UNCERTIFIED_FILL_REGION, fill_profile_at, fill_under};
 #[path = "drawing_scene_images.rs"]
 mod images;
 #[path = "drawing_scene_kept.rs"]
@@ -3898,9 +3898,8 @@ pub struct Cache {
     sketches: BTreeMap<u64, SketchEntry>,
     fills: BTreeMap<u64, FillEntry>,
     fill_regions: BTreeMap<u64, FillRegionEntry>,
-    /// The profiles of the sketch a fill was last picked in ([`fill_profile_at`]): one sketch, as a
-    /// Fill tool works in one.
-    fill_pick: Option<fill::PickEntry>,
+    /// The profiles of the sketches fills were picked in ([`fill_under`]), as the sketches are now.
+    fill_picks: Vec<fill::PickEntry>,
     /// Metadata only: refresh once per document Arc, without evaluating expressions.
     source: Option<(Arc<Document>, Arc<SourceInputs>)>,
     context: Option<(Arc<Drawing>, Arc<SketchContext>)>,

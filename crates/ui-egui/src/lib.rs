@@ -325,6 +325,7 @@ mod drawing_balloon_tool_panel;
 mod drawing_center_line_tool_panel;
 mod drawing_check_job;
 mod drawing_detail_tool_panel;
+mod drawing_fill_tool_panel;
 pub mod drawing_jobs;
 mod drawing_parts_list_tool_panel;
 mod drawing_revision_tag_tool_panel;

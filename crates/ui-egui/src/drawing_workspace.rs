@@ -21,6 +21,7 @@ pub(crate) mod dimension;
 pub(crate) mod drawing_settings;
 pub(crate) mod edge_pick;
 pub(crate) mod export;
+pub(crate) mod fill;
 mod first_sheet;
 pub(crate) mod gdt;
 pub(crate) mod insert_image;
@@ -51,6 +52,7 @@ pub struct State {
     placement: Option<placement::Placement>,
     note: Option<note::Draft>,
     revision_tag: Option<revision_tag::Draft>,
+    fill: Option<fill::Draft>,
     gdt: Option<gdt::Draft>,
     view_edit: Option<panels::ViewEdit>,
     /// The Drawing Browser's body rows (#30220): for each view whose Bodies row was open, the session, what the rows
@@ -148,6 +150,7 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
         app.drawing_workspace.placement = None;
         app.drawing_workspace.note = None;
         app.drawing_workspace.revision_tag = None;
+        app.drawing_workspace.fill = None;
         app.drawing_workspace.gdt = None;
         app.drawing_workspace.view_edit = None;
         app.drawing_workspace.detail = None;
@@ -431,6 +434,10 @@ pub(crate) fn placing_revision_tag(app: &SolveApp) -> bool {
     app.drawing_workspace.options == Some(Tool::RevisionTag(None))
 }
 
+pub(crate) fn placing_fill(app: &SolveApp) -> bool {
+    app.drawing_workspace.options == Some(Tool::Fill(None))
+}
+
 pub(crate) fn placing_image(app: &SolveApp) -> bool {
     app.drawing_workspace.options == Some(Tool::Image)
 }
@@ -568,6 +575,7 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
     app.drawing_workspace.placement = None;
     app.drawing_workspace.note = None;
     app.drawing_workspace.revision_tag = None;
+    app.drawing_workspace.fill = None;
     app.drawing_workspace.view_edit = None;
     app.drawing_workspace.detail = None;
     app.drawing_workspace.section = None;
@@ -748,6 +756,7 @@ pub fn start_from(app: &mut SolveApp, id: &str, opener: Option<Rect>) -> bool {
         "drawing.centre_line" => "drawing.center_line.add",
         "drawing.image" => "drawing.image.add",
         "drawing.revision.tag.add.planned" => "drawing.revision.tag.add",
+        "drawing.hatch" => "drawing.sketch.fill",
         command => command,
     };
     if !prepare_editor(app, command) {
@@ -976,6 +985,8 @@ pub(crate) fn page_for(drawing: &solidcraft_engine::doc::drawing::Drawing, objec
         Some("datum_feature")
     } else if drawing.has_object(object) && drawing.sheet_sketch(object).is_some() {
         Some("sketch")
+    } else if drawing.has_object(object) && drawing.sheet_fill(object).is_some() {
+        Some("fill")
     } else {
         None
     }
@@ -997,6 +1008,7 @@ pub(super) fn edit_object(app: &mut SolveApp, kind: &str, object: u64) {
         "balloon" => ("drawing.balloon.edit", "balloon"),
         "parts_list" | "revision_table" => ("drawing.table.edit", "table"),
         "revision_tag" => ("drawing.revision.tag.edit", "tag"),
+        "fill" => ("drawing.fill.edit", "fill"),
         "feature_frame" => ("drawing.gdt.frame.edit", "frame"),
         "datum_feature" => ("drawing.gdt.datum.edit", "datum"),
         _ => return,
@@ -1020,6 +1032,7 @@ pub(super) fn edit_object(app: &mut SolveApp, kind: &str, object: u64) {
         "note" => Tool::Note(Some(object)),
         "balloon" => Tool::Balloon(Some(object)),
         "revision_tag" => Tool::RevisionTag(Some(object)),
+        "fill" => Tool::Fill(Some(object)),
         "parts_list" => Tool::PartsList(Some(object)),
         "feature_frame" => Tool::Gdt(Some(object)),
         "datum_feature" => Tool::Datum(Some(object)),
@@ -1641,6 +1654,7 @@ pub(crate) fn tool_card(app: &mut SolveApp, ctx: &egui::Context) {
         Some(Tool::Balloon(None)) => balloon::card(app, ctx),
         Some(Tool::Balloon(Some(placed))) => balloon::editor(app, ctx, placed),
         Some(Tool::RevisionTag(selected)) => revision_tag::card(app, ctx, selected),
+        Some(Tool::Fill(selected)) => fill::card(app, ctx, selected),
         Some(Tool::PartsList(selected)) => parts_list::card(app, ctx, selected),
         _ => {}
     }
@@ -2957,6 +2971,7 @@ mod tests {
         for (tab, id, tool) in [
             ("DRAWING LAYOUT", "drawing.view.base.planned", Tool::Base),
             ("DRAWING LAYOUT", "drawing.view.section.planned", Tool::Section),
+            ("DRAWING LAYOUT", "drawing.hatch", Tool::Fill(None)),
             ("DRAWING ANNOTATE", "drawing.dimension", Tool::Dimension(None)),
             ("DRAWING ANNOTATE", "drawing.centre_mark", Tool::CentreMark),
             ("DRAWING ANNOTATE", "drawing.centre_line", Tool::CentreLine),
