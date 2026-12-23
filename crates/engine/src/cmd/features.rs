@@ -158,7 +158,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "sections: [{sketch, profiles?} | {sketch, point: id, tip?: pointed|tangent} (the loft closes at the sketch point: pointed, the default, in an apex; tangent in a dome that reaches the point tangent to the plane through it parallel to the profile's sketch plane, not with rails) | {face: [x,y,z], body?} (a planar face of a body: its outline, which follows the face)] (2…50, in order; matching hole counts, no holes at an apex); ",
             "rails?: [{sketch, curves: [ids in order]}] (1…16 guide rails from the first section to the last, through every section's outline: the loft follows them between the sections, passing through every rail; not with sections that have holes; to an apex too); ",
             "rail_fit?: scale|stretch (one or two rails; with three or more it has no effect: each section is warped between them to pass through them all; default scale: with one rail the sections grow evenly with the rail's distance from their middle, with two with the distance between the rails; stretch: only that way. A side whose edge lies in one plane in every section (within 1e-9 of the loft's size; a half body's face on its symmetry plane, a flat bottom) stays in that plane when one of one or two rails lies in it (planes in at most two directions): the sections are sized along and across the plane instead of turned: with one rail as rail_fit says (scale: the rail's size both ways; stretch: each way its share of the stretch toward the rail), with two rails each way by their distance that way, and rail_fit only decides a way the two rails do not set; where that sizing cannot keep every such plane and follow the rails the sections turn as described: a rail crossing a kept plane, two rails almost level (under 1/1000 of their distance) along a way they move apart, two kept planes almost parallel (within 1e-6 rad) or crossing at under about 1e-3 rad (for a section the rails grow k times, under about 1e-3 times the square root of k) that the rails size differently across and along them, or a section whose sizing would round past 1e-9 of the loft's size (the loft within about 1e-6 rad of square to a kept plane; one rail running ahead of the other, along the line the kept planes run along, by more than about a million times the distance between the section's two guided points across that line; rails that grow the section about a million times or more)); ",
-            "centerline?: {sketch, curves: [ids in order]} (one chain of lines and arcs meeting tangent, crossing or ending on the plane of every section, in the sections' order; it need not pass through the profiles: the loft follows it like a sweep along its path, the sections between staying square to it while they blend from one profile to the next; not with rails, an apex or sections that have holes); ",
+            "centerline?: {sketch, curves: [ids in order]} (one chain of lines, arcs and splines meeting tangent, crossing or ending on the plane of every section, in the sections' order; it need not pass through the profiles: the loft follows it like a sweep along its path, the sections between staying square to it while they blend from one profile to the next; not with rails, an apex or sections that have holes); ",
             "connectors?: [[{curve: id, at: 0…1}, …]] (at most 64, each one point on every section in order, on a curve of that section's sketch at the fraction of the curve's own parameter: the walls join these points; the vertices between pair as without them; not on sections with holes, an apex or a centerline); ",
             "leave?: [null | {angle?: degrees within 85 either way (default 0, positive turns outwards), strength?: above 0 and below 3 (default 1)}, same for the last section] (how the loft leaves its first section and arrives at its last against the loft without it; not with rails, an apex or a centerline); ",
             "continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how smoothly the loft meets the straight extrusion of its first and last section, square to the section's plane, such as the walls of a body extruded from it — g0 only passes through the section, g1 tangent, g2 curvature, g3 the change of curvature; with one or two rails the end leaves square and the loft follows the rails from there; not with three or more rails, an apex, a centerline, connectors or an end angle or strength); ",
@@ -237,8 +237,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(concat!(
             "edges?: [[x,y,z] point on edge | {body, index}], faces?: [point or face name] (round each face's boundary edges); ",
             "between_faces?: [point or face name, point or face name] (two adjacent faces on one solid, without faces, edges, edge_radii or tangent_chain: true. Only their shared edges are rounded and saved); ",
-            "radius: expr (required except with type: two_distance); ",
-            "tangent_chain?: bool (default false with between_faces, true otherwise: each picked edge's tangent chain is rounded with it; false: exactly the picked edges); ",
+            "radius: expr (required except with type: two_distance or full_round); ",
+            "type: full_round takes three flat faces on one solid in order: side, end to round, parallel side. The sides set the radius. Omit edges, between_faces and all size and edge options; ",
+            "tangent_chain?: bool (omit for full_round, default false with between_faces, true otherwise: each picked edge's tangent chain is rounded with it; false: exactly the picked edges); ",
             "body?: the body the edges are on (without it, each point is looked up on every placed body, shown or hidden, and a point on edges of 2 bodies is refused, naming them); ",
             "type?: constant|curvature (alias g2: matches the curvature of both faces, including along a closed spline edge or between lofted spline faces, with the same section area as a circular round between planes. The radius sets the equivalent circular setback. Exact fit only)|chord (radius is the width across)|two_distance (a tangent conic between two face setbacks)|variable (radius at the end nearest start, radius2 at the other; one end may be 0, where the round closes to the corner)|spline (the radius along the edge is a clamped B-spline from the end nearest start: radius is its first control radius, radii the rest, knots its knot vector from 0 to 1; one end may be 0); a variable or spline radius runs along each picked edge's whole tangent chain when tangent_chain is on and the chain has two ends (a chain that closes on itself takes the picked edge alone); ",
             "distance?, distance2?: two positive setback expressions with type: two_distance; flip?: bool swaps their faces; ",
@@ -1519,6 +1520,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     reverse_construction(p, &mut kind)?;
     // The bodies before the feature, to say which ones it changed or removed.
     let before = s.model.state();
+    let shown = shown_among_hidden(s, &before);
     // Commands speak world coordinates; the feature is authored in the active component.
     if world {
         super::component::to_active_frame(s, &mut kind);
@@ -1762,7 +1764,52 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             s.model.refingerprint_shared(&s.doc, keep);
         }
     }
-    feature_reply(s, id, &before, false)
+    let reply = feature_reply(s, id, &before, false)?;
+    show_joined(s, id, &before, &shown);
+    Ok(reply)
+}
+
+/// The names of the bodies of `st` that are shown, for [`show_joined`]; empty when no body is
+/// hidden, as nothing needs showing then.
+fn shown_among_hidden(s: &Session, st: &solidcraft_doc::ModelState) -> std::collections::HashSet<String> {
+    if s.visibility.hidden_bodies.is_empty() {
+        return Default::default();
+    }
+    st.bodies.iter().filter(|b| s.body_visible(&b.name)).map(|b| b.name.clone()).collect()
+}
+
+/// A Join keeps the name of the first body it meets, a hidden one too, and what is hidden goes by
+/// name. Where the new Join `id` took a body of `shown` into a hidden one, the joined body is
+/// shown, so the body worked on does not vanish from the view (#28150). A hidden body that only
+/// gained the feature's own material stays hidden.
+fn show_joined(s: &mut Session, id: u64, before: &solidcraft_doc::ModelState, shown: &std::collections::HashSet<String>) {
+    // A Combine's operation is its own field: `feature_operation` leaves it out on purpose.
+    let operation = s.doc.feature(id).and_then(|f| match &f.kind {
+        FeatureKind::Combine { operation, .. } => Some(*operation),
+        _ => solidcraft_doc::feature_operation(f),
+    });
+    if shown.is_empty() || operation != Some(Operation::Join) {
+        return;
+    }
+    let after = s.model.state();
+    let taken: Vec<_> = before.bodies.iter().filter(|b| shown.contains(&b.name) && after.body(&b.name).is_none()).collect();
+    if taken.is_empty() {
+        return;
+    }
+    let grown: Vec<_> = after
+        .bodies
+        .iter()
+        .filter(|b| s.visibility.hidden_bodies.contains(&b.name) && before.body(&b.name).is_some_and(|was| !was.body.same(&b.body)))
+        .collect();
+    // Which grown bodies took a body in: those that hold its material now. A hidden body that
+    // only gained a tool's material, while another tool merged shown bodies, stays hidden. One
+    // that can't be told is shown.
+    let holds = |b: &solidcraft_doc::ModelBody| taken.iter().any(|t| b.body.meets(&t.body).unwrap_or(true));
+    let joined: Vec<&str> = grown.iter().filter(|b| holds(b)).map(|b| b.name.as_str()).collect();
+    if !joined.is_empty() {
+        s.visibility.hidden_bodies.retain(|n| !joined.contains(&n.as_str()));
+        s.refresh_display();
+    }
 }
 
 /// The reply of a command that made or changed (`existing`) the feature `id`, evaluated now: the feature's
@@ -4111,6 +4158,9 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
         if solidcraft_doc::persistent_name::is_blend(&name) {
             let f = fid.and_then(|id| s.doc.feature(id)).cloned().ok_or_else(|| bad(cmd, "the blend's feature is gone"))?;
             let (key, old) = match &f.kind {
+                FeatureKind::Fillet { style: solidcraft_doc::FilletStyle::FullRound, .. } => {
+                    return Err(bad(cmd, "the sides set the radius of a full round. Edit the distance between them instead"));
+                }
                 FeatureKind::Fillet { radius, .. } => ("radius", radius.clone()),
                 FeatureKind::Chamfer { distance, .. } | FeatureKind::VertexChamfer { distance, .. } => ("distance", distance.clone()),
                 _ => return Err(bad(cmd, "that face is not a fillet's or a chamfer's")),
@@ -4262,6 +4312,16 @@ fn between_face_edges(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks> {
 
 fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.fillet";
+    let kind = str_(p, "type").map(str::to_ascii_lowercase);
+    let full_round = kind.as_deref() == Some("full_round");
+    if full_round {
+        if let Some(key) = crate::schema::features::FULL_ROUND_FORBIDDEN.iter().find(|&&k| p.get(k).is_some()) {
+            return Err(bad(cmd, format!("a full round takes three faces and sets its own radius. Omit `{key}`")));
+        }
+        if p.get("faces").and_then(Value::as_array).is_none_or(|faces| faces.len() != 3) {
+            return Err(bad(cmd, "a full round takes three flat faces in order: a side, the end to round and the parallel side"));
+        }
+    }
     // Keep these picks out of `faces`: older engines that ignore an unknown
     // option must see no selection, or they could round both perimeters.
     let between = p.get("between_faces").is_some();
@@ -4299,12 +4359,17 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     // `radius` stays the fillet's nominal radius (the first edge's, with `edge_radii`).
-    let kind = str_(p, "type").map(str::to_ascii_lowercase);
-    let size_key = if kind.as_deref() == Some("two_distance") { "distance" } else { "radius" };
-    let radius = req_expr(cmd, p, size_key)?;
-    check_expr(s, &radius, Kind::Length, cmd, size_key)?;
+    let radius = if full_round {
+        Expr::default()
+    } else {
+        let size_key = if kind.as_deref() == Some("two_distance") { "distance" } else { "radius" };
+        let radius = req_expr(cmd, p, size_key)?;
+        check_expr(s, &radius, Kind::Length, cmd, size_key)?;
+        radius
+    };
     let style = match kind.as_deref() {
         None | Some("constant") | Some("rolling_ball") => solidcraft_doc::FilletStyle::Constant,
+        Some("full_round") => solidcraft_doc::FilletStyle::FullRound,
         Some("chord") | Some("chord_length") => solidcraft_doc::FilletStyle::Chord,
         Some("two_distance") => {
             let distance2 = req_expr(cmd, p, "distance2")?;
@@ -4361,7 +4426,9 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
             }
             solidcraft_doc::FilletStyle::Spline { start: Position(start), knots, radii }
         }
-        Some(o) => return Err(bad(cmd, format!("unknown fillet type `{o}` (constant, chord, two_distance, variable, spline or curvature)"))),
+        Some(o) => {
+            return Err(bad(cmd, format!("unknown fillet type `{o}` (constant, chord, two_distance, full_round, variable, spline or curvature)")));
+        }
     };
     let fit = match str_(p, "fit").map(str::to_ascii_lowercase).as_deref() {
         // `keep_edge`, from older scripts, is the default fit now: it builds that round.
@@ -4400,7 +4467,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     // where the mitre does not build (`auto`), except one at per-edge radii, which is mitred;
     // `swept` sweeps each turn where the swept turn builds and mitres the rest.
     let turn = match str_(p, "turn").map(str::to_ascii_lowercase).as_deref() {
-        None if edge_radii.is_empty() => solidcraft_doc::FilletTurn::Auto,
+        None if edge_radii.is_empty() && !full_round => solidcraft_doc::FilletTurn::Auto,
         Some("auto") => solidcraft_doc::FilletTurn::Auto,
         None | Some("mitre") => solidcraft_doc::FilletTurn::Mitre,
         Some("swept") => solidcraft_doc::FilletTurn::Swept,
@@ -4409,7 +4476,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     // What a round bigger than a face beside its edge does at that face's far edge: a new
     // fillet keeps it (#30466); `roll_past` rolls past it and swallows it, as before.
     let overflow = overflow_param(p, cmd)?.unwrap_or(solidcraft_doc::FilletOverflow::NEW);
-    let tangent_chain = bool_(p, "tangent_chain").unwrap_or(!between);
+    let tangent_chain = bool_(p, "tangent_chain").unwrap_or(!full_round && !between);
     if !edge_radii.is_empty()
         && (!style.is_constant() || !fit.is_exact() || !corner.is_rolling() || !setbacks.is_empty() || !turn.takes_edge_radii() || tangent_chain)
     {
@@ -4434,7 +4501,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         Some(picked) => add_face_feature(picked, s, p, kind)?,
         None => add_feature(s, p, kind)?,
     };
-    // The radii the fillet used, when `fit: reduce` reduced it.
+    // The radii the fillet chose for a full round or a reduced fit.
     if let Some(id) = out.get("feature").and_then(Value::as_u64)
         && let Some(state) = s.model.result(id).map(|res| &res.state)
         && let Some(r) = state.fitted_radius(id)
@@ -9932,9 +9999,9 @@ pub(crate) fn loft_centerline_curves(cmd: &str, given: &Value) -> Result<Vec<Str
 }
 
 /// A loft's `centerline` (`{sketch, curves}`): one chain of curves of one sketch, saved as a
-/// guide rail is. What the chain must be (lines and arcs, crossing every section's plane) is the
+/// guide rail is. What the chain must be (lines, arcs and splines, crossing every section's plane) is the
 /// design's evaluation to check.
-fn loft_centerline(s: &Session, p: &Value, cmd: &str) -> Result<Option<SweepRail>> {
+pub(super) fn loft_centerline(s: &Session, p: &Value, cmd: &str) -> Result<Option<SweepRail>> {
     let given = match p.get("centerline") {
         None | Some(Value::Null) => return Ok(None),
         Some(v @ Value::Object(_)) => v,
