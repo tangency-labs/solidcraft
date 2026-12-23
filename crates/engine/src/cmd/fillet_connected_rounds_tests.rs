@@ -1924,3 +1924,28 @@ fn a_g2_round_at_two_close_bosses_saved_by_0_69_0_reopens_as_saved_and_takes_ano
         is(&mut opened, radius, want);
     }
 }
+
+/// #37479: a cylinder's rim with two round notches side by side, a variable fillet of one radius
+/// all along what is left of it. The round touches the cylinder's side along its rail and meets
+/// the same side at an angle where it ends, past the notch, and slivers of the side along the
+/// rail were taken for creases, so it was refused ("lies on the body's boundary away from its
+/// creases"). A variable fillet whose radius does not vary is the constant fillet.
+#[test]
+fn a_variable_fillet_of_one_radius_along_a_twice_notched_rim_is_the_constant_fillet() {
+    let volume_with = |fillet: serde_json::Value| {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 8, "height": 10, "base": [0, 0, 0], "operation": "new", "body_name": "Block"}));
+        for at in [[8.0, 0.0], [4.972879746165315, 6.266615277019867]] {
+            run(&mut s, "solid.cylinder", json!({"radius": 3.2, "height": 6, "base": [at[0], at[1], 5], "operation": "cut", "targets": ["Block"]}));
+        }
+        run(&mut s, "solid.fillet", fillet);
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        volume(&mut s)
+    };
+    let rim = [-7.999934255296356, 0.03243317647002506, 10.0];
+    let edges = json!([rim, [4.8, 0, 10]]);
+    let constant = volume_with(json!({"edges": edges, "radius": 2}));
+    let variable = volume_with(json!({"edges": edges, "type": "variable", "radius": 2, "radius2": 2, "start": rim}));
+    println!("constant {constant}, variable {variable}");
+    assert!((variable - constant).abs() < 1e-6 * constant, "{variable}, constant {constant}");
+}
