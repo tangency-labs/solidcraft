@@ -574,9 +574,6 @@ pub fn run_along(start: Vec3, end: Vec3, points: &[Vec3]) -> Option<f64> {
 mod tests {
     use super::*;
 
-    /// The Z line through (1, 2, 3), seen by a ray along -Y from (5, 10, 7): the nearest point
-    /// of the line is level with the ray, (1, 2, 7). Held to a reach of 2 it stops at (1, 2, 5).
-    /// A ray along Z sees the line end on; so does one within the cosine limit of it.
     /// The polyline (0, 0, 0), (10, 0, 0), (10, 10, 0) is 20 long. Of the line from (4, 0, 0) to
     /// (14, 0, 0), 10 long, the first 6 run along it, and of the polyline the 6 from x = 4 to 10 and
     /// the first 0.1 of its second piece, within 0.1 of the line: each to a 64th of its length. A line
@@ -606,6 +603,9 @@ mod tests {
         }
     }
 
+    /// The Z line through (1, 2, 3), seen by a ray along -Y from (5, 10, 7): the nearest point
+    /// of the line is level with the ray, (1, 2, 7). Held to a reach of 2 it stops at (1, 2, 5).
+    /// A ray along Z sees the line end on; so does one within the cosine limit of it.
     #[test]
     fn an_axis_line_meets_the_ray_where_the_two_pass_nearest() {
         let v = Vec3::new;

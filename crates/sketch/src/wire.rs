@@ -439,45 +439,56 @@ fn check_wire_budget(count: usize, points: usize) -> Result<()> {
 /// it lies ([`WireSource::spans`]).
 pub type WirePieces = BTreeMap<String, Vec<[f64; 3]>>;
 
+/// A way to tell a place along a piece: from where to where, and how many mm of the piece one is.
+type Reading = fn([f64; 3]) -> ([f64; 2], f64);
+
 /// How a place along a piece is told in another reading of the piece, which may be longer or shorter:
 /// by its share of the whole, by its distance from the start, or by that from the end.
-const READINGS: [fn([f64; 3]) -> [f64; 2]; 3] =
-    [|[from, to, whole]| [from / whole, to / whole], |[from, to, _]| [from, to], |[from, to, whole]| [whole - to, whole - from]];
+const READINGS: [Reading; 3] = [
+    |[from, to, whole]| ([from / whole, to / whole], whole),
+    |[from, to, _]| ([from, to], 1.0),
+    |[from, to, whole]| ([whole - to, whole - from], 1.0),
+];
 
-/// What two curves that lie in the same place have in common, in thousandths.
+/// What two curves that lie in the same place have in common.
 #[derive(Clone, Copy)]
 struct Common {
-    /// Of the shorter one.
+    /// How much of the shorter one, in thousandths.
     part: u64,
-    /// Of a mm, or of the whole piece where the places are read by their share of it: of several
-    /// curves within one the longest has the most.
+    /// Its length in thousandths of a mm, however the places are told: of several curves within one
+    /// the longest has the most.
     length: u64,
 }
 
 impl Common {
-    /// `shared` of the length `shorter` of the shorter of two curves. `None` for a half (within a
+    /// `shared` of the length `shorter` of the shorter of two curves, `mm` long. `None` for a half (within a
     /// rounding) or less: what the two share says no more than that they are near each other, and two
     /// curves beside each other may both have half of a third.
-    fn of(shared: f64, shorter: f64) -> Option<Self> {
+    fn of(shared: f64, shorter: f64, mm: f64) -> Option<Self> {
         let part = shared / shorter;
         let thousandths = |x: f64| (x * 1000.0).round() as u64;
-        (part > 0.5 + 1e-6).then(|| Self { part: thousandths(part), length: thousandths(shared) })
+        (part > 0.5 + 1e-6).then(|| Self { part: thousandths(part), length: thousandths(mm) })
     }
 }
 
-/// What two curves have in common of the pieces they share, their places along them told by `read`.
-fn same_place(a: &WirePieces, b: &WirePieces, read: fn([f64; 3]) -> [f64; 2]) -> Option<Common> {
+/// What two curves have in common of the pieces they share, their places along them told by `read`;
+/// how long that is, along the pieces as `b` has them.
+fn same_place(a: &WirePieces, b: &WirePieces, read: Reading) -> Option<Common> {
     let read = |[from, to, whole]: [f64; 3]| read([from.min(to), from.max(to), whole]);
-    let length = |spans: &[[f64; 3]]| spans.iter().map(|s| read(*s)).map(|[lo, hi]| (hi - lo).max(0.0)).sum::<f64>();
+    let length = |spans: &[[f64; 3]]| spans.iter().map(|s| read(*s).0).map(|[lo, hi]| (hi - lo).max(0.0)).sum::<f64>();
     let common = |a: [f64; 2], b: [f64; 2]| (a[1].min(b[1]) - a[0].max(b[0])).max(0.0);
-    let (mut shared, mut of_a, mut of_b) = (0.0, 0.0, 0.0);
+    let (mut shared, mut mm, mut of_a, mut of_b) = (0.0, 0.0, 0.0, 0.0);
     for (piece, a) in a {
         let Some(b) = b.get(piece) else { continue };
-        shared += a.iter().flat_map(|a| b.iter().map(|b| common(read(*a), read(*b)))).sum::<f64>();
+        for (a, b) in a.iter().flat_map(|a| b.iter().map(|b| (read(*a).0, read(*b)))) {
+            let both = common(a, b.0);
+            shared += both;
+            mm += both * b.1;
+        }
         of_a += length(a);
         of_b += length(b);
     }
-    Common::of(shared, of_a.min(of_b))
+    Common::of(shared, of_a.min(of_b), mm)
 }
 
 /// What two curves have in common, told by their points: how much of the shorter runs along the
@@ -486,7 +497,8 @@ fn same_place(a: &WirePieces, b: &WirePieces, read: fn([f64; 3]) -> [f64; 2]) ->
 fn same_line(a: &[Vec3], b: &[Vec3]) -> Option<Common> {
     let [of_a, of_b] = [a, b].map(polyline_length_3d);
     let (short, long) = if of_a <= of_b { (a, b) } else { (b, a) };
-    Common::of(length_along_polyline(short, long, 0.01 * of_a.max(of_b)), of_a.min(of_b))
+    let shared = length_along_polyline(short, long, 0.01 * of_a.max(of_b));
+    Common::of(shared, of_a.min(of_b), shared)
 }
 
 /// The places of the curves `held` along the piece they are of, as [`WireSource::spans`] gives them,
@@ -584,26 +596,27 @@ type Placed<'a> = (&'a WirePieces, &'a [Vec3]);
 /// such readings find different ones for goes on from none.
 ///
 /// Where a curve does not say where it lies (a design saved before they did), all go by their order
-/// alone, as they did then, while there are as many as before or more. Of fewer, some have gone or
-/// several are one now, which their order can't tell: the same rule is then read from where the
-/// curves are, and where that finds none for one of them (the model has changed as well), from where
-/// their lengths and the gaps between them put them along the piece.
+/// alone, as they did then, while there are as many as before or more, and so do links whose curves
+/// never say. Of fewer that say, some have gone or several are one now, which their order can't tell:
+/// the same rule is then read from where the curves are, and where that finds none for any of them
+/// (the model has changed as well), from where their lengths and the gaps between them put them along
+/// the piece.
 fn goes_on_from(was: &[Placed<'_>], now: &[Placed<'_>]) -> Vec<Option<usize>> {
     let say = |all: &[Placed<'_>]| all.iter().all(|(pieces, _)| !pieces.is_empty() && pieces.values().all(|spans| !spans.is_empty()));
     let pieces = |all: &[Placed<'_>]| all.iter().map(|(pieces, _)| (*pieces).clone()).collect::<Vec<_>>();
     if say(was) && say(now) {
         return goes_on_along(&pieces(was), &pieces(now));
     }
-    if now.len() < was.len() {
+    if now.len() < was.len() && say(now) {
         let on = |i: usize, j: usize| same_line(was.get(i)?.1, now.get(j)?.1);
         let found = goes_on_where(was.len(), now.len(), on);
-        if found.iter().all(Option::is_some) {
+        if found.iter().any(Option::is_some) {
             return found;
         }
         // all of one piece, or how they lie along it can't be told from their lengths
         let mut names = was.iter().chain(now).map(|(pieces, _)| pieces.keys().collect::<Vec<_>>());
         let one = names.next().filter(|first| first.len() == 1 && names.all(|n| n == *first)).and_then(|n| n.first().copied());
-        if let Some(piece) = one.filter(|_| say(now)) {
+        if let Some(piece) = one {
             let lines: Vec<&[Vec3]> = was.iter().map(|(_, pts)| *pts).collect();
             let spans = laid_out(&lines);
             let whole = spans.last().map_or(0.0, |s| s[1]);
@@ -1596,7 +1609,7 @@ mod tests {
         };
         let two = [[0.0, 0.4], [0.6, 1.0]];
         let three = [[0.0, 0.2], [0.3, 0.5], [0.6, 1.0]];
-        let cases: [(&[[f64; 2]], &[[f64; 2]], &str); 20] = [
+        let cases: [(&[[f64; 2]], &[[f64; 2]], &str); 21] = [
             (&two, &two[1..], "w2"),
             (&two, &two[..1], "w1"),
             (&two[1..], &two[..1], "w2"),
@@ -1608,6 +1621,8 @@ mod tests {
             (&[[0.0, 0.01], [0.02, 0.97], [0.98, 1.0]], &[[0.0, 1.0]], "w2"),
             (&[[0.0, 0.1], [0.1, 0.2], [0.2, 1.0]], &[[0.0, 1.0]], "w3"),
             (&[[0.0, 0.6], [0.6, 0.7], [0.7, 1.0]], &[[0.01, 0.99]], "w1"),
+            // the longest by 0.03 mm in 50, whichever way the places are told
+            (&[[0.0, 0.4997], [0.5, 1.0]], &[[0.0, 1.0]], "w2"),
             (&[[0.0, 0.1], [0.1, 0.5], [0.6, 0.9], [0.9, 1.0]], &[[0.0, 0.5], [0.6, 1.0]], "w2 w3"),
             (&[[0.0, 1.0]], &[[0.0, 0.2], [0.3, 1.0]], "w2 w1"),
             (&two, &[[0.0, 0.4], [0.6, 0.7], [0.8, 1.0]], "w1 w3 w2"),
@@ -1647,6 +1662,20 @@ mod tests {
             assert_eq!(read(piece, &was, &less), "w1 w5 w4");
             // not known where: by their order, as before
             assert_eq!(read(piece, &names(&[piece, piece]), &along(piece, &two[1..])), "w1");
+        }
+    }
+
+    /// A pick made anew gives a curve joined from two pieces the id of the longer one, in mm, not of
+    /// the larger share of its own piece: all of B is 10 long, all of A 100.
+    #[test]
+    fn a_curve_picked_anew_over_two_pieces_goes_on_as_the_longer() {
+        let all = |piece: &str, long: f64| (piece.to_string(), vec![[0.0, long, long]]);
+        for order in [["B", "A"], ["A", "B"]] {
+            let (mut sk, link) = link_of_pieces(&order);
+            let was = order.map(|piece| WirePieces::from([all(piece, if piece == "A" { 100.0 } else { 10.0 })]));
+            let now = WirePieces::from([all("A", 100.0), all("B", 10.0)]);
+            sk.set_link_wires_repicked(&link, &at_xs(1), &names(&[""]), &was, &[now]).unwrap();
+            assert_eq!(ids(&sk), [if order[0] == "A" { "w1" } else { "w2" }]);
         }
     }
 
@@ -1698,6 +1727,16 @@ mod tests {
                 }
             }
         }
+        // one that lies where it did keeps its id, though the other is found nowhere
+        let (mut sk, link) = saved(&[[40.0, 60.0], [70.0, 80.0], [90.0, 100.0]].map(|at| line(at, 0.0)));
+        let now = [[0.0, 10.0], [40.0, 60.0]];
+        let sources = now.map(|[from, to]| WireSource { piece: String::new(), spans: vec![[from, to, 100.0]] });
+        sk.refresh_link_wires(&link, &now.map(|at| line(at, 0.0)), &sources, &[Vec::new(), Vec::new()]).unwrap();
+        assert_eq!(ids(&sk), ["w4", "w1"]);
+        // the curves of a link that says nothing of where they lie stay in order
+        let (mut sk, link) = saved(&[[0.0, 10.0], [10.0, 20.0], [20.0, 30.0]].map(|at| line(at, 0.0)));
+        sk.set_link_wires(&link, &[[10.0, 20.0], [20.0, 30.0]].map(|at| line(at, 0.0))).unwrap();
+        assert_eq!(ids(&sk), ["w1", "w2"]);
         let arc = |from: f64, to: f64| -> Vec<Vec3> {
             (0..=90)
                 .map(|k| (from + (to - from) * f64::from(k) / 90.0).to_radians())

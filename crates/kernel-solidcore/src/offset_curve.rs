@@ -338,9 +338,11 @@ impl<'a> Region<'a> {
         if !matches!(said, Err(KernelError::Invalid(_))) {
             return said;
         }
-        match chord(&s.curve, r) {
-            Some(curve) => self.sliver_stays(&Source { curve, range: [0.0, 1.0], ..s.clone() }, [0.0, 1.0], distance, tolerance),
-            None => said,
+        let Some(curve) = chord(&s.curve, r) else { return said };
+        match self.sliver_stays(&Source { curve, range: [0.0, 1.0], ..s.clone() }, [0.0, 1.0], distance, tolerance) {
+            // the reason is the curve's own
+            Err(KernelError::Invalid(_)) => said,
+            chorded => chorded,
         }
     }
 
@@ -905,7 +907,7 @@ fn chord(curve: &brep::Curve, [from, to]: [f64; 2]) -> Option<brep::Curve> {
         return None;
     }
     let c = ExactCurve::read(curve).ok()?;
-    Some(brep::Curve::Line { start: c.point(from)?.to_array(), end: c.point(to)?.to_array() })
+    Some(brep::Curve::Line { start: c.point(from)?.into(), end: c.point(to)?.into() })
 }
 
 /// The `k`th of the [`PROBES`] + 1 probes over `range`, its ends exactly the range's own (in

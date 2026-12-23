@@ -596,8 +596,8 @@ fn an_offset_beside_many_smooth_edges_is_made_in_bounded_work() {
     let uprights = [[0.0, 0.0], [0.0, w], [l, 0.0], [l, w]].map(|[x, y]| Vec3::new(x, y, 0.5 * h));
     let posts = fillet(&block, &uprights, 3.724).unwrap();
     let body = fillet(&posts, &[Vec3::new(0.5 * l, 0.0, h)], 2.789).unwrap();
-    let points = vec![[32.347, 0.0, 21.986], [21.445, 0.0, 24.893], [28.334, 0.0, 15.144]];
-    let source = [(brep::Curve::Spline { knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], points }, [0.0, 1.0])];
+    let through = vec![[32.347, 0.0, 21.986], [21.445, 0.0, 24.893], [28.334, 0.0, 15.144]];
+    let source = [(brep::Curve::Spline { knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], points: through }, [0.0, 1.0])];
     let toward = Vec3::new(19.88, 0.0, 21.13);
     let made = |body: &Body| {
         let face = face_at(body, toward);
@@ -605,7 +605,7 @@ fn an_offset_beside_many_smooth_edges_is_made_in_bounded_work() {
     };
     let ((plain, few), (r, units)) = (made(&posts), made(&body));
     println!("units: {few} without the top edge rounded, {units} with it");
-    assert!(few <= 25_000 && units <= 25_000, "{few} {units}");
+    assert!(few <= 16_000 && units <= 16_000, "{few} {units}");
     // the end at the bottom is on both; the other, at the top, is cut off with the rounded edge
     assert_eq!((plain.curves.len(), r.curves.len()), (2, 1), "{plain:?} {r:?}");
     for o in [&plain, &r] {
