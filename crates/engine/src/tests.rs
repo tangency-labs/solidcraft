@@ -2266,6 +2266,7 @@ mod chamfer_open_rim_saved;
 mod chamfer_slanted_rim_width_saved;
 mod chamfer_two_distance_saved;
 mod chord_g2_band_features;
+mod coincident_pair_crumb_saved;
 mod component_frames;
 mod countersink_seat_saved;
 mod curvature_mitre_saved;
