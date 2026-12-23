@@ -58,7 +58,7 @@ use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::nurbs::nurbs_crv::create_bez_segments;
 use crate::surface::extend::{round_the_axis, ExtendedSides, SideExtension};
 use crate::surface::implicit::{self, AnalyticSupport, Implicit};
-use crate::surface::recognise::{analytic_of, proved_arc_of, revolved_arc_of};
+use crate::surface::recognise::{analytic_of, revolved_arc_of};
 use crate::surface::side::BoxSide;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::{p1 as eu, p3 as eu3};
@@ -987,9 +987,14 @@ fn exact_class_reading(
             }
         }
         // an arc whose centre is past the axis too, its `major` negative: the meeting is
-        // certified on its tube's own circle, or on the equation, which holds `major` squared
-        if let Some(arc) = proved_arc_of(k, surface)? {
-            return Ok(Some(Exact::Torus(arc)));
+        // certified on its tube's own circle, or on the equation, which holds `major` squared.
+        // It is read off a dense grid, a moved wall holding more rounding than a proof of its
+        // patches allows; the reach then has the body's tolerance to spare over that gap
+        // (`record_extension_reach`)
+        if let Some(arc) = arc_of(k, surface, 0.0)? {
+            if !matches!(surface.kind(), SurfaceKind::OffsetSurface(_)) {
+                return Ok(Some(Exact::Torus(arc)));
+            }
         }
     }
     let Some(support) = AnalyticSupport::of(surface) else {
