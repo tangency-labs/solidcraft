@@ -740,6 +740,117 @@ fn a_control_open_with_new_tab_lands_in_a_tab_of_its_own() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Picks two designs in one File > Open dialog, from the start tab `w` has, and waits until
+/// `open` designs with a file are open: the picked paths, and the open ones in tab order.
+fn pick_two_designs(w: &mut Win, dir: &std::path::Path, open: usize) -> (Vec<String>, Vec<String>) {
+    let paths: Vec<String> = [("a", 5), ("b", 6)]
+        .into_iter()
+        .map(|(name, side)| {
+            let mut s = solidcraft_engine_app::session();
+            s.execute("solid.box", &json!({"length": side, "width": side, "height": side})).unwrap();
+            let path = dir.join(format!("{name}.solidcraft")).to_string_lossy().into_owned();
+            s.execute("file.save", &json!({"path": path})).unwrap();
+            path
+        })
+        .collect();
+    let picked = paths.clone();
+    w.app.services.pick_open_many = Some(Box::new(move |_| Box::pin(std::future::ready(picked.clone()))));
+    w.app.pick_open_file();
+    let open_paths = |w: &Win| crate::documents::open_sessions(&w.app).iter().filter_map(|s| s.path.clone()).collect::<Vec<_>>();
+    for _ in 0..100_000 {
+        w.frame(vec![]);
+        if open_paths(w).len() == open {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let opened = open_paths(w);
+    (paths, opened)
+}
+
+/// File > Open with two designs picked in one dialog opens both: the first takes the empty start
+/// tab, as a single pick does, and the second opens in a tab of its own (as dropped files do).
+#[test]
+fn file_open_with_two_designs_picked_opens_each_in_its_own_tab() {
+    let dir = scratch("open-two-picked");
+    let mut w = Win::new();
+    let (paths, opened) = pick_two_designs(&mut w, &dir, 2);
+    assert_eq!(opened, paths, "both picked designs are open, in the order picked");
+    assert_eq!(w.app.docs.count(), 2, "the first took the empty start tab, the second a tab of its own");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The same from a design with work in it: it keeps its tab, and the picked designs follow it in
+/// the order picked.
+#[test]
+fn file_open_with_two_designs_picked_keeps_their_order_after_the_shown_design() {
+    let dir = scratch("open-two-picked-after");
+    let mut w = Win::new();
+    w.app.session.execute("solid.box", &json!({"length": 4, "width": 4, "height": 4})).unwrap();
+    let shown = dir.join("shown.solidcraft").to_string_lossy().into_owned();
+    w.app.session.execute("file.save", &json!({"path": shown})).unwrap();
+    let (paths, opened) = pick_two_designs(&mut w, &dir, 3);
+    assert_eq!(opened, [vec![shown], paths].concat(), "the shown design, then those picked, in order");
+    assert_eq!(w.app.docs.count(), 3);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A file dropped on Home answers File > Open itself where the host's dialog takes several files, as
+/// the desktop's does: no dialog shows, and an SVG gets its placement window (#34522).
+#[test]
+fn a_dropped_file_never_shows_the_dialog_for_several_files() {
+    use crate::dialogs::Kind;
+    use crate::scenario::Harness;
+
+    let window = || {
+        let mut h = Harness::new();
+        let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (one, many) = (asked.clone(), asked.clone());
+        h.app.services.pick_open = Some(Box::new(move |_| {
+            one.set(one.get() + 1);
+            Box::pin(std::future::ready(None))
+        }));
+        h.app.services.pick_open_many = Some(Box::new(move |_| {
+            many.set(many.get() + 1);
+            Box::pin(std::future::ready(Vec::new()))
+        }));
+        (h, asked)
+    };
+    for home in [true, false] {
+        let (mut h, asked) = window();
+        let path = h.dir.join("plate.svg").to_string_lossy().into_owned();
+        std::fs::write(
+            &path,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="10mm" viewBox="0 0 20 10"><rect width="20" height="10"/></svg>"#,
+        )
+        .unwrap();
+        h.app.home.open = home;
+        h.app.drop_path(&path);
+        assert_eq!(asked.get(), 0, "Home {home}: no Open dialog");
+        h.step(&json!({"until": {"dialog": "InsertDrawing"}})).unwrap();
+        let Some(Kind::InsertDrawing(p)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("the SVG placement window is open") };
+        assert_eq!(p.path, path);
+        assert!(h.app.dropped_pick.is_none(), "the drop was taken");
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.settle();
+        h.app.start("doc.open");
+        assert_eq!(asked.get(), 1, "a later File > Open asks for its files");
+    }
+    // The other kinds of file go in without File > Open: no dialog for them either.
+    for name in ["part.solidcraft", "part.step", "part.stl", "plate.dxf", "scan.xyz", "photo.png", "board.kicad_pcb"] {
+        for home in [true, false] {
+            let (mut h, asked) = window();
+            let path = h.dir.join(name).to_string_lossy().into_owned();
+            std::fs::write(&path, "0 0 0\n").unwrap();
+            h.app.home.open = home;
+            h.app.drop_path(&path);
+            h.frames(2);
+            assert_eq!(asked.get(), 0, "{name}, Home {home}: no Open dialog");
+            assert!(h.app.dropped_pick.is_none(), "{name}, Home {home}");
+        }
+    }
+}
+
 /// A control-channel (MCP) open is answered when the file is in, with the synchronous
 /// command's reply, and the window draws frames while it waits. Commands sent meanwhile wait.
 #[test]
@@ -2868,6 +2979,14 @@ fn read_only_inspection_requests_bypass_hold_while_file_load_waits() {
     let (faces_req, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "model.faces", "params": {"body": "Body1"}}));
     let (sketch_inspect, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "sketch.inspect", "params": {}}));
     let (joint_inspect, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "joint.inspect", "params": {}}));
+    let (timeline_inspect, _) =
+        crate::control::ControlRequest::new("engine.execute", json!({"command": "timeline.inspect", "params": {"feature": 1}}));
+    let (params_list, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "parameters.list", "params": {}}));
+    let (material_inspect, _) =
+        crate::control::ControlRequest::new("engine.execute", json!({"command": "material.inspect", "params": {"material": "Steel"}}));
+    let (browser_find, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "browser.find", "params": {"text": "plate"}}));
+    let (body_features, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "model.body_features", "params": {}}));
+    let (model_threads, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "model.threads", "params": {}}));
     let (mutate_box, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "solid.box", "params": {}}));
     let (open_req, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "doc.open", "params": {"path": "a.sc"}}));
     let (plugin_cmd, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "acme.gear", "params": {}}));
@@ -2884,6 +3003,16 @@ fn read_only_inspection_requests_bypass_hold_while_file_load_waits() {
     assert!(crate::control_job::is_read_only_request(&faces_req));
     assert!(crate::control_job::is_read_only_request(&sketch_inspect));
     assert!(crate::control_job::is_read_only_request(&joint_inspect));
+    for req in [&timeline_inspect, &params_list, &material_inspect, &browser_find, &body_features, &model_threads] {
+        assert!(crate::control_job::is_read_only_request(req));
+        assert!(crate::control_job::reads_design_contents(req));
+        assert!(!w.app.request_must_hold(req, true, false));
+    }
+    // Commands that mutate session or viewport state stay classified as non-read-only.
+    for cmd in ["inspect.interference", "inspect.thickness", "inspect.draft", "inspect.curvature_comb", "inspect.curvature_map"] {
+        let (req, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": cmd, "params": {}}));
+        assert!(!crate::control_job::is_read_only_request(&req), "{cmd}");
+    }
     assert!(!crate::control_job::is_read_only_request(&mutate_box));
     assert!(!crate::control_job::is_read_only_request(&open_req));
     // A plugin command may change the design: it waits for the load like any change.

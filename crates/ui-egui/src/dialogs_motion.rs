@@ -889,6 +889,9 @@ pub struct Table {
     pub active: Option<String>,
     /// Placement labels by id, shared by the picker and the headers at this design revision.
     pub occurrence_names: BTreeMap<u64, String>,
+    /// Labels, by name, of the parameters a feature or a sketch dimension made: the name with where
+    /// it comes from ("d7 (ContourFlange1, Distance)").
+    pub parameter_labels: BTreeMap<String, String>,
 }
 
 pub fn table(v: &Value) -> Table {
@@ -917,7 +920,13 @@ pub fn table(v: &Value) -> Table {
             Some((name, columns.iter().map(|c| cell(vals.and_then(|m| m.get(c)))).collect()))
         })
         .collect();
-    Table { columns, rows, active: v.get("active").and_then(Value::as_str).map(str::to_string), occurrence_names: BTreeMap::new() }
+    Table {
+        columns,
+        rows,
+        active: v.get("active").and_then(Value::as_str).map(str::to_string),
+        occurrence_names: BTreeMap::new(),
+        parameter_labels: BTreeMap::new(),
+    }
 }
 
 /// The unit a value of this kind is shown in.
