@@ -1802,8 +1802,10 @@ fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, "each entry must be {sketch, curve}"));
         };
         // A curve that is not there is a bad request, not a miss: refused before anything is
-        // projected, so it can't be listed as missing the face beside curves that land.
-        if sketch_store::read(&s.doc, sketch)?.curve_index(&curve).is_none() {
+        // projected, so it can't be listed as missing the face beside curves that land. A curve
+        // of the sketch's plane or a 3D curve of the sketch (a wire) is there.
+        let from = sketch_store::read(&s.doc, sketch)?;
+        if from.curve_index(&curve).is_none() && from.wire_index(&curve).is_none() {
             return Err(bad(cmd, format!("unknown curve `{curve}` in sketch {sketch}")));
         }
         sources.push((sketch, curve));

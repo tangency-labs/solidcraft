@@ -1698,10 +1698,22 @@ fn on_face(
         Ok(target.body.point_lies_on_face(face as usize, p, tolerance).map_err(|e| DocError::Invalid(format!("dropped curve: {e}")))?.is_some())
     };
     let record = crate::kernel::brep_record(&target.body).map_err(|e| DocError::Invalid(format!("dropped curve: {e}")))?;
-    let boundary: Vec<&solidcraft_kernel::api::record::brep::Curve> = solidcraft_kernel::face_edge_indices(&target.body, face as usize)
+    // Each edge as the curve `crossings` searches: that query takes a curve over its record's own
+    // range, which is a line's t in [0, 1] between its two points, so a line edge is given as the
+    // line between its own ends (its interval can run past 1, and the part past 1 would go
+    // unsearched). A circle's own range is its whole turn and a spline's its whole knot range,
+    // which hold the edge: a crossing past the edge only cuts a part in two, which changes no
+    // answer.
+    let boundary: Vec<solidcraft_kernel::api::record::brep::Curve> = solidcraft_kernel::face_edge_indices(&target.body, face as usize)
         .into_iter()
         .filter_map(|e| record.edges.get(e))
-        .map(solidcraft_kernel::api::record::brep::Edge::parameters)
+        .map(|edge| match edge.parameters() {
+            solidcraft_kernel::api::record::brep::Curve::Line { start, end } => {
+                let at = |t: f64| std::array::from_fn::<f64, 3, _>(|i| start[i] + t * (end[i] - start[i]));
+                solidcraft_kernel::api::record::brep::Curve::Line { start: at(edge.interval[0]), end: at(edge.interval[1]) }
+            }
+            curve => curve.clone(),
+        })
         .collect();
     let mut kept = Vec::with_capacity(curves.len());
     for (curve, interval) in curves {

@@ -3243,6 +3243,28 @@ fn project_to_surface_along_the_face_normal_keeps_to_the_face() {
     for p in &pts {
         assert!((p.z - 10.0).abs() < 1e-6 && ((p.x - 20.0).det_hypot(p.y - 20.0) - 8.0).abs() < 1e-4, "{p:?}");
     }
+    drop(st);
+
+    // A circle that lies mostly on a face and runs past its edge is refused as running off the
+    // edge, not called a miss: on the y = 20 side of a 40 x 40 x 50 box centred on (0, 0, 25), a
+    // circle of radius 4.152 about x = 19.836, z = 35.701 reaches x = 23.988, past the side's edge
+    // at x = 20. Its crossings with that edge (a line edge) used to go unfound, so its middle,
+    // past the edge, decided it and it was skipped as a curve with no part on the face.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 50, "center": [0, 0, 25], "body_name": "Block"}));
+    // On XZ the sketch's y runs along world -Z.
+    let source = run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 30, "name": "Beside"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.circle.center", json!({"center": [19.836, -35.701], "radius": 4.152, "id": "past"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create3d", json!({"name": "P"}));
+    let error = s
+        .execute(
+            "sketch.project_to_surface",
+            &json!({"curves": [{"sketch": source, "curve": "past"}], "face": [0, 20, 25], "body": "Block", "direction": "face_normal"}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("runs off the face's edge"), "{error}");
 }
 
 /// Project to Surface with a rectangle wider than the cylinder it is projected onto: its two
