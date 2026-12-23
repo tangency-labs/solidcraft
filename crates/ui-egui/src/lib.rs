@@ -1572,11 +1572,12 @@ impl Drop for SolveApp {
 
 impl SolveApp {
     /// Tells the threads drawing the Home pictures to stop, without waiting for them: for a host about
-    /// to start the app again, whose Start page must not find a recent design marked by this one as
-    /// still being built. [`Self::finish_gpu_work`] or dropping the app then waits for them.
+    /// to start the app again, which may end this process at once. Only the mark of a recent design cut off
+    /// by it is waited for, shortly: left behind, it would keep the design from being built at the next start.
+    /// [`Self::finish_gpu_work`] or dropping the app then waits for the threads.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn stop_home_pictures(&self) {
-        home::stop_pictures(&self.home);
+        home::stop_pictures_within(&self.home, std::time::Duration::from_millis(500));
     }
 
     /// For a host that ends the process without dropping the app: waits for the GPU work
