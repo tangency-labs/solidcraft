@@ -295,7 +295,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "features: [ids or names] (sketches too); component?: where they go (default: the active one) → moved, component, bodies. \
              Ids, names and timeline order stay; the geometry stays where it is in the world; the bodies the features made move with \
              them. Refused while the timeline is rolled back, for a component placed more than once, and for a move that would break \
-             a feature (nothing changes)",
+             a feature or shift a body in the world, such as the copies a pattern left behind makes of a moved feature (nothing changes)",
         ),
     CommandSpec::new("browser.reparent", "Move to Component", crate::checked!("browser.reparent", reparent_items::reparent_items))
         .icon("move")
