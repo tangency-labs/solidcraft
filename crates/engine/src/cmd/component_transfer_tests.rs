@@ -447,7 +447,7 @@ fn inherited_component_appearance_and_legacy_assignment_survive_transfer() {
     s.doc_mut()
         .appearances
         .components
-        .insert(source, solidcraft_doc::appearance::Look { name: "Green".into(), color: [0, 150, 0], opacity: 0.7, pbr: None });
+        .insert(source, solidcraft_doc::appearance::Look { name: "Green".into(), color: [0, 150, 0], opacity: 0.7, pbr: None, origin: None });
     s.refresh();
     let look = s.doc.model_body_look(s.model.state().body("Block").unwrap()).unwrap();
     run(&mut s, "component.move_bodies", json!({"component":0,"bodies":["Block"]}));
@@ -712,6 +712,194 @@ fn move_features_turns_a_moves_distance_into_a_turned_component() {
     assert_eq!(world_corners(&s), [[10.0, 0.0, 0.0]], "the cube is where it was in the world");
 }
 
+/// Every body in the world, by name: its component, volume and exact world bounds (rounded to µm).
+fn world_bodies(s: &Session) -> std::collections::BTreeMap<String, (u64, i64, [i64; 6])> {
+    let um = |v: f64| (v * 1000.0).round() as i64;
+    s.world_state()
+        .unwrap()
+        .bodies
+        .iter()
+        .map(|b| {
+            let bb = b.body.exact_bounds().unwrap();
+            let volume = b.measure().unwrap().volume;
+            (b.name.clone(), (b.component, um(volume), [bb.min.x, bb.min.y, bb.min.z, bb.max.x, bb.max.y, bb.max.z].map(um)))
+        })
+        .collect()
+}
+
+/// A body pattern made in another component copies `Bar` from the root placement. Moving the
+/// box that makes `Bar` into `Dest` (alone or with the pattern) keeps the pattern copying it
+/// where `Dest` shows it: the move goes through and every body stays where it was in the world,
+/// the copies joining `Dest` with their source (#33878).
+#[test]
+fn move_features_carries_a_body_patterns_placement_of_a_moved_body() {
+    let cases = [["Box1"].as_slice(), &["Box1", "RectangularPattern1"]].into_iter().flat_map(|moves| [(moves, false), (moves, true)]);
+    for (moves, turned) in cases {
+        let what = format!("moving {moves:?}, Dest turned {turned}");
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Bar"}));
+        run(&mut s, "component.create", json!({"name": "Other", "activate": true}));
+        run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Bar"], "count1": 2, "spacing1": 30, "dir1": [0, 0, 1]}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let dest = run(&mut s, "component.create", json!({"name": "Dest", "activate": false}));
+        if turned {
+            let mut turn = json!({"translate": [7, -3, 11], "axis": [0, 0, 1], "angle": "90 deg", "capture": true, "move_grounded": true});
+            turn["occurrence"] = dest["occurrence"].clone();
+            run(&mut s, "occurrence.move", turn);
+        }
+        let dest = dest["component"].as_u64().unwrap();
+        let before = world_bodies(&s);
+        assert_eq!(before.len(), 2, "{what}: {before:?}");
+        let r = s.execute("browser.reparent", &json!({"features": moves, "component": dest}));
+        assert!(r.is_ok(), "{what}: {r:?}");
+        let after = world_bodies(&s);
+        assert_eq!(after.len(), 2, "{what}: {after:?}");
+        for (name, (component, volume, bounds)) in &after {
+            let (_, v0, b0) = &before[name];
+            assert_eq!((volume, bounds), (v0, b0), "{what}: {name} kept its volume and place in the world");
+            assert_eq!(*component, dest, "{what}: {name} is in Dest");
+        }
+        assert!(s.doc.features.iter().all(|f| s.model.result(f.id).is_some_and(|r| r.error.is_none())), "{what}");
+        let mut reopened = Session { doc: solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into(), ..Session::default() };
+        reopened.refresh();
+        assert_eq!(world_bodies(&reopened), after, "{what}: reopened");
+    }
+}
+
+/// A copy left out of a body pattern names its body by the placement it was picked at. Moving the
+/// box that makes `Bar` into `Dest` carries that placement over, so the excluded copy stays out:
+/// the same bodies, where they were, also after reopening (#33878).
+#[test]
+fn move_features_keeps_a_body_patterns_excluded_copy_of_a_moved_body() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Bar", "name": "Box1"}));
+    run(&mut s, "component.create", json!({"name": "Other", "activate": true}));
+    let params = json!({"bodies": ["Bar"], "count1": 3, "spacing1": 30, "dir1": [1, 0, 0], "skip_members": [[2, 0, 0]]});
+    run(&mut s, "solid.pattern.rectangular", params);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let dest = run(&mut s, "component.create", json!({"name": "Dest", "activate": false}))["component"].as_u64().unwrap();
+    let before = world_bodies(&s);
+    let xs: Vec<i64> = before.values().map(|(_, _, b)| b[0]).collect();
+    assert_eq!(xs.len(), 2, "Bar and its third copy: {before:?}");
+    assert!(!xs.contains(&30_000), "the second copy is left out: {before:?}");
+    run(&mut s, "component.move_features", json!({"features": ["Box1"], "component": dest}));
+    let strip = |m: std::collections::BTreeMap<String, (u64, i64, [i64; 6])>| m.into_values().map(|(_, v, b)| (v, b)).collect::<Vec<_>>();
+    let after = world_bodies(&s);
+    assert_eq!(strip(after.clone()), strip(before.clone()), "the excluded copy stays out: {after:?}");
+    assert!(s.doc.features.iter().all(|f| s.model.result(f.id).is_some_and(|r| r.error.is_none())));
+    let mut reopened = Session { doc: solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into(), ..Session::default() };
+    reopened.refresh();
+    assert_eq!(world_bodies(&reopened), after, "reopened");
+}
+
+/// `Source` has one occurrence of its own, but sits in `Parent`, which is placed twice: the world
+/// shows `Source` twice, so there is no single frame to keep its geometry in. A root pattern or
+/// mirror that picked `Bar` through the second `Parent` would otherwise be repointed at the first
+/// placement and its copy would jump; moving into a component shown twice would add a body. The
+/// move is refused and nothing changes.
+#[test]
+fn move_features_refuses_a_component_shown_twice_through_its_parent() {
+    for (copier, into_source) in [("pattern", false), ("mirror", false), ("none", true)] {
+        let what = format!("{copier}, into Source {into_source}");
+        let mut s = Session::default();
+        let parent = run(&mut s, "component.create", json!({"name": "Parent", "parent": 0, "activate": false}));
+        let (parent, parent_occ) = (parent["component"].as_u64().unwrap(), parent["occurrence"].as_u64().unwrap());
+        let source = run(&mut s, "component.create", json!({"name": "Source", "parent": parent, "activate": true}));
+        let (source, source_occ) = (source["component"].as_u64().unwrap(), source["occurrence"].as_u64().unwrap());
+        if !into_source {
+            run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Bar", "name": "Box1"}));
+        }
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let second = run(&mut s, "occurrence.copy", json!({"occurrence": parent_occ, "translate": [100, 0, 0]}));
+        let second = second["occurrence"].as_u64().or_else(|| second["occurrences"][0].as_u64()).unwrap();
+        let picked = vec![second, source_occ];
+        match copier {
+            "pattern" => {
+                let st = s.model.state();
+                let name = s.doc.body_frames(&st).into_iter().find(|(_, _, path, _)| *path == picked).unwrap().0;
+                run(&mut s, "solid.pattern.rectangular", json!({"bodies": [name], "count1": 2, "spacing1": 30, "dir1": [1, 0, 0]}));
+            }
+            "mirror" => {
+                run(&mut s, "solid.mirror", json!({"bodies": ["Bar"], "placements": [picked], "plane": "YZ"}));
+            }
+            _ => {
+                run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Bar", "name": "Box1"}));
+            }
+        }
+        let before = world_bodies(&s);
+        let (doc, steps) = (s.doc.to_json(), s.undo.len());
+        let target = if into_source { source } else { 0 };
+        let r = s.execute("component.move_features", &json!({"features": ["Box1"], "component": target}));
+        let after = world_bodies(&s);
+        let e = r.unwrap_err().to_string();
+        assert!(e.contains("more than once"), "{what}: {e}");
+        assert_eq!((s.doc.to_json(), s.undo.len()), (doc, steps), "{what}: nothing changed");
+        assert_eq!(after, before, "{what}");
+    }
+}
+
+/// `Parent` holds `A`, with `Bar`, and `B`, and is placed twice. Inside `Parent` both parts are
+/// placed once, so they share one frame: moving the box into `B` goes through, as in 0.69.0.
+/// `copier` is a root pattern or mirror that picked `Bar` through the second `Parent` (or none):
+/// it follows `Bar` to that `Parent`'s `B`. Every body keeps its volume and place in the world,
+/// also after reopening (#33878).
+#[test]
+fn move_features_between_two_parts_of_a_subassembly_placed_twice() {
+    for copier in ["none", "pattern", "mirror"] {
+        let mut s = Session::default();
+        let parent = run(&mut s, "component.create", json!({"name": "Parent", "parent": 0, "activate": false}));
+        let (parent, parent_occ) = (parent["component"].as_u64().unwrap(), parent["occurrence"].as_u64().unwrap());
+        let a_occ = run(&mut s, "component.create", json!({"name": "A", "parent": parent, "activate": true}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Bar", "name": "Box1"}));
+        let b = run(&mut s, "component.create", json!({"name": "B", "parent": parent, "activate": false}));
+        let (b, b_occ) = (b["component"].as_u64().unwrap(), b["occurrence"].as_u64().unwrap());
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let second = run(&mut s, "occurrence.copy", json!({"occurrence": parent_occ, "translate": [100, 0, 0]}));
+        let second = second["occurrence"].as_u64().or_else(|| second["occurrences"][0].as_u64()).unwrap();
+        match copier {
+            "pattern" => {
+                let st = s.model.state();
+                let name = s.doc.body_frames(&st).into_iter().find(|(_, _, path, _)| *path == [second, a_occ]).unwrap().0;
+                run(&mut s, "solid.pattern.rectangular", json!({"bodies": [name], "count1": 2, "spacing1": 30, "dir1": [0, 1, 0]}));
+            }
+            "mirror" => {
+                run(&mut s, "solid.mirror", json!({"bodies": ["Bar"], "placements": [[second, a_occ]], "plane": "YZ"}));
+            }
+            _ => {}
+        }
+        let shape = |m: &std::collections::BTreeMap<String, (u64, i64, [i64; 6])>| {
+            let mut v: Vec<(i64, [i64; 6])> = m.values().map(|(_, v, b)| (*v, *b)).collect();
+            v.sort();
+            v
+        };
+        let before = world_bodies(&s);
+        let bars: Vec<(i64, [i64; 6])> = [0, 100_000].map(|x| (1_000_000, [x, 0, 0, x + 20_000, 10_000, 5_000])).into();
+        assert!(bars.iter().all(|bar| shape(&before).contains(bar)), "{copier}: both Bars, 1000 mm³ each: {before:?}");
+        assert_eq!(before.len(), if copier == "none" { 2 } else { 3 }, "{copier}: {before:?}");
+        let r = s.execute("component.move_features", &json!({"features": ["Box1"], "component": b}));
+        assert!(r.is_ok(), "{copier}: {r:?}");
+        let after = world_bodies(&s);
+        assert_eq!(shape(&after), shape(&before), "{copier}: every body kept its volume and place in the world: {after:?}");
+        assert_eq!(after.get("Bar").map(|(c, _, _)| *c), Some(b), "{copier}: Bar belongs to B: {after:?}");
+        assert!(s.doc.features.iter().all(|f| s.model.result(f.id).is_some_and(|r| r.error.is_none())), "{copier}");
+        let picked: Vec<Vec<u64>> = s
+            .doc
+            .features
+            .iter()
+            .filter_map(|f| match &f.kind {
+                FeatureKind::Pattern { placements, .. } | FeatureKind::Mirror { placements, .. } => Some(placements.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let expected: Vec<Vec<u64>> = if copier == "none" { vec![] } else { vec![vec![second, b_occ]] };
+        assert_eq!(picked, expected, "{copier}: picked through the second Parent's B");
+        let mut reopened = Session { doc: solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into(), ..Session::default() };
+        reopened.refresh();
+        assert_eq!(world_bodies(&reopened), after, "{copier}: reopened");
+    }
+}
+
 /// Moved without its body, or with the body moved from under it, a feature would break: the move
 /// is refused and nothing changes.
 #[test]
@@ -770,6 +958,197 @@ fn move_features_refuses_a_boolean_whose_inputs_would_be_split() {
     let e = s.execute("component.move_features", &json!({"features": ["BoxA"], "component": part})).unwrap_err().to_string();
     assert!(e.contains("split between components"), "{e}");
     assert_eq!(s.doc.to_json(), before);
+}
+
+/// A 20 x 10 x 5 mm box `Bar` made by Box1, copied by feature P (`command` with `params`), then the
+/// empty component Dest turned a quarter turn about Z. P is made while the design has no placements,
+/// so it saves none for the bodies it copies. Returns Dest.
+fn copied_bar_and_turned_component(s: &mut Session, command: &str, params: &Value) -> u64 {
+    run(s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Bar", "name": "Box1"}));
+    s.execute(command, params).unwrap();
+    let dest = run(s, "component.create", json!({"name": "Dest", "activate": false}));
+    let turn = json!({"occurrence": dest["occurrence"], "axis": [0, 0, 1], "angle": "90 deg", "capture": true, "move_grounded": true});
+    run(s, "occurrence.move", turn);
+    dest["component"].as_u64().unwrap()
+}
+
+/// Body `name` spans `min` to `max` in the world.
+fn assert_spans(s: &Session, name: &str, min: [f64; 3], max: [f64; 3], what: &str) {
+    let state = s.world_state().unwrap();
+    let b = state.body(name).unwrap_or_else(|| panic!("{what}: no body {name}")).body.exact_bounds().unwrap();
+    let [min, max] = [min, max].map(|[x, y, z]| Vec3::new(x, y, z));
+    assert!(b.min.dist(min) < 1e-9 && b.max.dist(max) < 1e-9, "{what}: {name} is at {b:?}, expected {min:?} to {max:?}");
+}
+
+/// A mirror of a body keeps its copy in place when only the body's feature, or only the mirror,
+/// moves into a turned component (#37336). The copy was mirrored from the body's coordinates in
+/// its own component, and landed at x -10 to 0, y -20 to 0.
+#[test]
+fn move_features_keeps_a_mirrored_body_in_place_when_the_mirror_and_its_body_part() {
+    for moves in [json!(["Box1"]), json!(["P"]), json!(["Box1", "P"])] {
+        let mut s = Session::default();
+        let copies = json!({"bodies": ["Bar"], "plane": "YZ", "name": "P"});
+        let dest = copied_bar_and_turned_component(&mut s, "solid.mirror", &copies);
+        let check = |s: &Session, what: &str| {
+            assert_spans(s, "Bar", [0.0, 0.0, 0.0], [20.0, 10.0, 5.0], what);
+            assert_spans(s, "Bar (2)", [-20.0, 0.0, 0.0], [0.0, 10.0, 5.0], what);
+        };
+        check(&s, "before the move");
+        run(&mut s, "component.move_features", json!({"features": moves, "component": dest}));
+        check(&s, &format!("{moves} moved"));
+        run(&mut s, "edit.undo", json!({}));
+        check(&s, &format!("{moves} undone"));
+        run(&mut s, "edit.redo", json!({}));
+        let mut reopened = Session { doc: solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into(), ..Session::default() };
+        reopened.refresh();
+        check(&reopened, &format!("{moves} reopened"));
+    }
+}
+
+/// A mirror that joins its copy to the body keeps the joined body in place too (#37336): x -20 to 20.
+#[test]
+fn move_features_keeps_a_mirror_joined_to_its_body_in_place() {
+    let mut s = Session::default();
+    let copies = json!({"bodies": ["Bar"], "plane": "YZ", "combine": true, "name": "P"});
+    let dest = copied_bar_and_turned_component(&mut s, "solid.mirror", &copies);
+    assert_spans(&s, "Bar", [-20.0, 0.0, 0.0], [20.0, 10.0, 5.0], "before the move");
+    run(&mut s, "component.move_features", json!({"features": ["Box1"], "component": dest}));
+    assert_spans(&s, "Bar", [-20.0, 0.0, 0.0], [20.0, 10.0, 5.0], "after the move");
+}
+
+/// A mirror or pattern of a feature builds the feature again in its own component, so its copies
+/// would shift when only the feature moves into a turned component (#37336): the move is refused,
+/// naming what to move with it, and with that moved too every body stays in place.
+#[test]
+fn move_features_refuses_to_shift_the_copies_of_a_moved_feature() {
+    let mirror = json!({"features": ["Box1"], "plane": {"origin": [-5, 0, 0], "normal": [1, 0, 0]}, "name": "P"});
+    let pattern = json!({"features": ["Box1"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 30, "name": "P"});
+    let cases = [
+        ("solid.mirror", mirror, [-30.0, 0.0, 0.0], [-10.0, 10.0, 5.0]),
+        ("solid.pattern.rectangular", pattern, [0.0, 30.0, 0.0], [20.0, 40.0, 5.0]),
+    ];
+    for (command, params, min, max) in cases {
+        let mut s = Session::default();
+        let dest = copied_bar_and_turned_component(&mut s, command, &params);
+        let copy = s.model.state().bodies.iter().map(|b| b.name.clone()).find(|n| n != "Bar").unwrap();
+        assert_spans(&s, &copy, min, max, command);
+        let (before, steps) = (s.doc.to_json(), s.undo.len());
+        for (moved, too) in [("Box1", "P"), ("P", "Box1")] {
+            let e = s.execute("component.move_features", &json!({"features": [moved], "component": dest})).unwrap_err().to_string();
+            assert!(e.contains(&format!("moving would shift the body {copy}, which P makes: move {too} too")), "{command}: {e}");
+            assert_eq!((s.doc.to_json(), s.undo.len()), (before.clone(), steps), "{command}");
+        }
+        run(&mut s, "component.move_features", json!({"features": ["Box1", "P"], "component": dest}));
+        assert_spans(&s, "Bar", [0.0, 0.0, 0.0], [20.0, 10.0, 5.0], command);
+        assert_spans(&s, &copy, min, max, command);
+    }
+}
+
+/// Volume and bounds of every body of the world, sorted.
+fn places(s: &Session) -> Vec<(i64, [i64; 6])> {
+    let mut v: Vec<_> = world_bodies(s).into_values().map(|(_, volume, bounds)| (volume, bounds)).collect();
+    v.sort();
+    v
+}
+
+/// `Parent` holds `A`, with `Bar` and its mirrored copy, and `B`, turned, and is placed twice, so the
+/// world shows the copy twice. Parted from its body the mirror can make its copy for one placement
+/// only: the move is refused rather than losing the other copy (#37336). Together they move. With
+/// the first `Parent` suppressed the refusal is the same.
+#[test]
+fn move_features_refuses_to_lose_the_second_showing_of_a_mirrored_copy() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Bar", "name": "Box1"}));
+    run(&mut s, "solid.mirror", json!({"bodies": ["Bar"], "plane": "YZ", "name": "P"}));
+    let parent = run(&mut s, "component.create", json!({"name": "Parent", "parent": 0, "activate": false}));
+    let id = |v: &Value| v["component"].as_u64().unwrap();
+    let a = id(&run(&mut s, "component.create", json!({"name": "A", "parent": id(&parent), "activate": false})));
+    let b = run(&mut s, "component.create", json!({"name": "B", "parent": id(&parent), "activate": false}));
+    let turn = json!({"occurrence": b["occurrence"], "axis": [0, 0, 1], "angle": "90 deg", "capture": true, "move_grounded": true});
+    run(&mut s, "occurrence.move", turn);
+    let b = id(&b);
+    run(&mut s, "component.move_features", json!({"features": ["Box1", "P"], "component": a}));
+    run(&mut s, "occurrence.copy", json!({"occurrence": parent["occurrence"], "translate": [100, 0, 0]}));
+    let before = places(&s);
+    let bar = |x: i64| (1_000_000, [x, 0, 0, x + 20_000, 10_000, 5_000]);
+    assert_eq!(before, [bar(-20_000), bar(0), bar(80_000), bar(100_000)], "each Bar and its copy");
+    let refuses = |s: &mut Session, what: &str| {
+        let doc = s.doc.to_json();
+        for moved in ["Box1", "P"] {
+            let e = s.execute("component.move_features", &json!({"features": [moved], "component": b})).unwrap_err().to_string();
+            assert!(e.contains("moving would shift the body Bar (2), which P makes"), "{what}, {moved}: {e}");
+            assert_eq!(s.doc.to_json(), doc, "{what}, {moved}: nothing changed");
+        }
+    };
+    refuses(&mut s, "both shown");
+    suppress_placement(&mut s, &parent["occurrence"]);
+    assert_eq!(places(&s), [bar(80_000), bar(100_000)], "the second Parent alone");
+    refuses(&mut s, "first suppressed");
+    run(&mut s, "component.move_features", json!({"features": ["Box1", "P"], "component": b}));
+    assert_eq!(places(&s), [bar(80_000), bar(100_000)], "moved together");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "config.activate", json!({"row": "Default"}));
+    run(&mut s, "component.move_features", json!({"features": ["Box1", "P"], "component": b}));
+    assert_eq!(places(&s), before, "moved together, both shown");
+}
+
+/// `Parent` holds `A`, with `Bar`, and `B`, turned, and is placed twice. A root mirror joins its copy
+/// to the `Bar` of the second `Parent`: moving the box into `B` keeps the joined body in place in
+/// both (#37336).
+#[test]
+fn move_features_keeps_a_mirror_joined_at_a_second_placement_in_place() {
+    let mut s = Session::default();
+    let parent = run(&mut s, "component.create", json!({"name": "Parent", "parent": 0, "activate": false}));
+    let a = run(&mut s, "component.create", json!({"name": "A", "parent": parent["component"], "activate": true}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Bar", "name": "Box1"}));
+    let b = run(&mut s, "component.create", json!({"name": "B", "parent": parent["component"], "activate": false}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let turn = json!({"occurrence": b["occurrence"], "axis": [0, 0, 1], "angle": "90 deg", "capture": true, "move_grounded": true});
+    run(&mut s, "occurrence.move", turn);
+    let second = run(&mut s, "occurrence.copy", json!({"occurrence": parent["occurrence"], "translate": [100, 0, 0]}));
+    let second = second["occurrence"].as_u64().or_else(|| second["occurrences"][0].as_u64()).unwrap();
+    let plane = json!({"origin": [100, 0, 0], "normal": [1, 0, 0]});
+    let picked = json!([[second, a["occurrence"]]]);
+    run(&mut s, "solid.mirror", json!({"bodies": ["Bar"], "placements": picked, "plane": plane, "combine": true, "name": "P"}));
+    let joined = |x: i64| (2_000_000, [x - 20_000, 0, 0, x + 20_000, 10_000, 5_000]);
+    assert_eq!(places(&s), [joined(0), joined(100_000)], "before the move");
+    run(&mut s, "component.move_features", json!({"features": ["Box1"], "component": b["component"]}));
+    assert_eq!(places(&s), [joined(0), joined(100_000)], "after the move");
+}
+
+/// Suppresses `occurrence` in a new configuration, and switches to it.
+fn suppress_placement(s: &mut Session, occurrence: &Value) {
+    let key = format!("suppress_occurrence:{occurrence}");
+    run(s, "config.configure", json!({"occurrences": [occurrence]}));
+    run(s, "config.row", json!({"name": "Without", "values": {key: true}}));
+    run(s, "config.activate", json!({"row": "Without"}));
+}
+
+/// Moved into a component whose only placement is suppressed, `Bar` would leave the world: the move
+/// is refused, says so, and changes nothing.
+#[test]
+fn move_features_refuses_a_component_that_is_not_shown() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Bar", "name": "Box1"}));
+    let dest = run(&mut s, "component.create", json!({"name": "Dest", "activate": false}));
+    suppress_placement(&mut s, &dest["occurrence"]);
+    let (doc, before) = (s.doc.to_json(), places(&s));
+    assert_eq!(before.len(), 1);
+    let params = json!({"features": ["Box1"], "component": dest["component"]});
+    let e = s.execute("component.move_features", &params).unwrap_err().to_string();
+    assert!(e.contains("every placement of the target component is suppressed"), "{e}");
+    assert_eq!((s.doc.to_json(), places(&s)), (doc, before), "nothing changed");
+}
+
+/// A rectangular pattern of a body keeps its copies in place when only the body's feature moves.
+#[test]
+fn move_features_keeps_a_patterned_body_in_place() {
+    let mut s = Session::default();
+    let copies = json!({"bodies": ["Bar"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 30, "name": "P"});
+    let dest = copied_bar_and_turned_component(&mut s, "solid.pattern.rectangular", &copies);
+    run(&mut s, "component.move_features", json!({"features": ["Box1"], "component": dest}));
+    assert_spans(&s, "Bar", [0.0, 0.0, 0.0], [20.0, 10.0, 5.0], "body");
+    assert_spans(&s, "Bar (2)", [0.0, 30.0, 0.0], [20.0, 40.0, 5.0], "copy");
 }
 
 /// Each kind moves by its own step, all or nothing, as one undo step: a block's features without

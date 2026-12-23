@@ -87,7 +87,7 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
                 "angle" => solidcraft_doc::expr::Kind::Angle,
                 _ => solidcraft_doc::expr::Kind::Length,
             };
-            let value = doc.eval(expression, kind).map_err(|e| bad(cmd, format!("`{key}`: {e}")))?;
+            let value = crate::cmd::features::typed_value(doc, expression, kind).map_err(|e| bad(cmd, format!("`{key}`: {e}")))?;
             params[key] = json!(if key == "angle" { value.to_degrees() } else { value });
         }
         if !circular
@@ -147,7 +147,7 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
             let expression =
                 expressions.remove("count").or_else(|| old.as_ref().and_then(|p| p.count_expression.clone()).filter(|_| p.get("count").is_none()));
             if let Some(expression) = &expression {
-                let value = doc.eval(expression, solidcraft_doc::expr::Kind::Unitless)?;
+                let value = crate::cmd::features::typed_value(doc, expression, solidcraft_doc::expr::Kind::Unitless)?;
                 params["count"] = json!(SketchPattern::circular_quantity(value).map_err(|e| bad(cmd, format!("`count`: {e}")))?);
             }
             expression

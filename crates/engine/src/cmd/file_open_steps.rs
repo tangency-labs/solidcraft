@@ -233,6 +233,13 @@ impl OpenSteps {
         let opened = Session { linked_bodies: self.linked_bodies, ..Session::with_model(self.doc, self.visibility, self.model) }
             .located_with(Some(&self.path), self.checked.chain.clone());
         let keep = self.kept.filter(|_| evaluated).and_then(|kept| kept.prepare(&opened));
+        // The pieces a join of an older design split a body into, named as that design has them, as
+        // `doc.open` does it. One taken as saved is looked at when its rebuild ends.
+        let mut opened = opened;
+        if evaluated && opened.doc.pieces_named_before {
+            let saved = self.stale.as_ref().or(self.taken.as_ref());
+            self.linked.extend(super::super::piece_names::settle(&mut opened, saved));
+        }
         let rebuild = (self.taken.is_some() || self.kept_stale) && !evaluated;
         // Another build's model that could not be taken after all (another check mode): the
         // design was evaluated here, and is compared with it as an open that rebuilt first is.

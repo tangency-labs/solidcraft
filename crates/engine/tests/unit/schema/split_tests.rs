@@ -153,6 +153,19 @@ fn strict_keeps_todays_errors() {
     }
 }
 
+/// #28993: a sketch tool with neither `line` nor `curves` names both ways of giving one. The
+/// engine takes a whole chain in `curves`, so a refusal that names `line` alone hides it, and the
+/// dialog that reads this contract offers one curve because of it.
+#[test]
+fn a_sketch_tool_with_no_curve_names_both_line_and_curves() {
+    let (_, cuts, _, _) = design(ParamCheck::Off);
+    for p in [json!({"body": "B", "sketch": cuts}), json!({"body": "B", "sketch": cuts, "curves": []})] {
+        let e = design(ParamCheck::Off).0.execute("solid.split_body", &p).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("{p} should fail"));
+        assert!(e.contains("`line`"), "{p}: {e}");
+        assert!(e.contains("`curves`"), "{p}: {e}");
+    }
+}
+
 /// #13127: each contract takes what its input schema allows: each call's check finds no issue
 /// exactly when the call matches the schema. A call that gives no tool matches it; the handler
 /// refuses it.
@@ -729,4 +742,64 @@ fn split_body_splits_a_surface_body_along_sketch_curves() {
         let want = [past, whole - past];
         assert!(areas.len() == 2 && areas.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3 * b), "{cut} {p}: {areas:?} want {want:?}");
     }
+}
+
+/// #35235: Split Body by a sketch circle exactly tangent to the body's top face splits the box
+/// into three closed solids (the main body below the cylinder and two slivers above it that
+/// touched along the tangent line), while a circle tangent from outside still refuses cleanly.
+/// Box [0, 700] x [-30, 30] x [0, 7] (294 000 mm³), circle on YZ at (0, -243) radius 250:
+/// each sliver has cross-section ∫₀³⁰ (250 − √(250² − y²)) dy, volume 12 627.356956 mm³, and
+/// the lower piece is 294 000 − 2 · sliver = 268 745.286088 mm³.
+#[test]
+fn split_body_by_tangent_sketch_circle_splits_into_three_closed_solids() {
+    let r = 250.0f64;
+    let w = 30.0f64;
+    let sliver = 700.0 * (r * w - 0.5 * (w * (r * r - w * w).sqrt() + r * r * (w / r).det_asin()));
+    let lower = 700.0 * 60.0 * 7.0 - 2.0 * sliver;
+    let want = [sliver, sliver, lower];
+
+    for (label, use_curves) in [("curves", true), ("line", false)] {
+        let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
+        let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{label} {id} {p}: {e}"));
+        run("solid.box", json!({"corner": [0, -30, 0], "length": 700, "width": 60, "height": 7, "body_name": "Board"}));
+        let sk = run("sketch.create", json!({"plane": "YZ", "name": "Cut"}))["sketch"].as_u64().unwrap();
+        run("sketch.circle.center", json!({"center": [0, -243], "radius": 250, "id": "cut"}));
+        run("sketch.finish", json!({}));
+        let p = if use_curves {
+            json!({"body": "Board", "sketch": sk, "curves": ["cut"], "extend": false})
+        } else {
+            json!({"body": "Board", "sketch": sk, "line": "cut"})
+        };
+        let id = run("solid.split_body", p.clone())["feature"].as_u64().unwrap();
+        let volumes = |s: &Session| {
+            let st = s.model.state();
+            let pieces: Vec<_> = st.bodies.iter().filter(|b| b.name.starts_with("Board")).collect();
+            assert!(pieces.iter().all(|b| !b.body.is_surface()), "{label}: every piece is a closed solid");
+            let mut v: Vec<f64> = pieces.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
+            v.sort_by(f64::total_cmp);
+            v
+        };
+        let got = volumes(&s);
+        assert!(got.len() == 3 && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-4 * b), "{label}: got {got:?} want {want:?}");
+        let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!(reopened.model.result(id).unwrap().error.is_none(), "{label}: reopen failed");
+        let got_reopened = volumes(&reopened);
+        assert!(
+            got_reopened.len() == 3 && got_reopened.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-4 * b),
+            "{label} reopen: got {got_reopened:?} want {want:?}"
+        );
+    }
+
+    // A circle tangent to the top face from outside (z = 257, r = 250) does not cut through.
+    let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
+    s.execute("solid.box", &json!({"corner": [0, -30, 0], "length": 700, "width": 60, "height": 7, "body_name": "Board"})).unwrap();
+    let sk = s.execute("sketch.create", &json!({"plane": "YZ", "name": "Kiss"})).unwrap()["sketch"].as_u64().unwrap();
+    s.execute("sketch.circle.center", &json!({"center": [0, 257], "radius": 250, "id": "kiss"})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    let err = s
+        .execute("solid.split_body", &json!({"body": "Board", "sketch": sk, "curves": ["kiss"], "extend": false}))
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(err.contains("do not cut"), "exterior tangent circle should be refused: {err}");
 }

@@ -19,6 +19,12 @@ the Welds folder, `weld.status` marks it `last_good_shape: true`, and the folder
 shows the bead in the theme's error colour, the app's one error red in both themes.
 The keeping lasts only for the session: nothing new is saved. A weld is built again
 only when its settings or the parts its picks name change.
+
+A configuration can suppress welds too: `config.configure {"welds": [id, ...]}` (or
+`config.column {"weld": id}`) adds a column `suppress_weld:W1` (the weld's label when it has one),
+and each row's `true` or `false` turns that weld off or on when the row is activated. Deleting
+the weld removes its column.
+
 The panel builds the symbol from the same settings for fillet and butt welds.
 Other types save a null symbol until #14654 supports more symbol kinds.
 
@@ -76,8 +82,22 @@ where the parts cannot take the other side the arrow side is built with a notice
 
 **Preferences → Design → Weld symbol standard** selects `iso2553_2019_a`
 (default), `iso2553_2019_b` or `aws_a2_4_2020`. JIS, GB and GOST are listed
-as unavailable. Each new graphic saves `symbol_standard`, so changing the
-preference does not reinterpret existing graphics. The panel uses the same
+as unavailable. A design can have a standard of its own (`weld.standard`, which
+sets, clears or reads it): the panel starts on it instead of the preference, a
+new weld takes it when it names none and is refused when it names another, and
+setting or changing it rewrites every existing weld's `symbol_standard` in one
+undo step — one standard per design keeps a drawing from mixing ISO's system A
+and B, which ISO 2553:2019 (4.7.2.1, Table 5) marks differently, so a mixed
+drawing misreads. Switching to AWS, which calls a fillet out by its leg, sizes
+a fillet given by its throat `a` by the equal leg that keeps that throat at the
+joint's own angle and with its own face (an a5 fillet becomes a 7.1 leg at a right
+angle, a 10 leg at 120°), so its bead stays the same; a new fillet in an AWS design
+is sized so too. A weld whose joints meet at different angles, where no one leg
+keeps the throat, refuses the switch, named. Every weld switches or none
+does: a weld whose symbol still has no form under the new standard (a deep
+penetration fillet under AWS) refuses the switch, named. Clearing is allowed only in a design with no welds; new welds
+then fall back to the preference. The preference itself reinterprets nothing: each new graphic
+saves `symbol_standard` when it is made. The panel uses the same
 convention: ISO A puts the identification line above for arrow side and below
 for other side. All conventions keep the arrow leader. The symbol and shared
 action bar remain pinned below the scrolling form. **New weld bead** is a framed
@@ -101,8 +121,8 @@ Unequal legs use their own `z1` and `z2` fields. Deep throat `s` maps to the
 supported ISO deep-penetration callout. Unequal legs save a null symbol, with a
 panel hint; added fillets remain sketch/settings data because the symbol record
 cannot express them. AWS can
-draw leg sizes; throat conversion and counted intermittent AWS symbols are not
-supported by the geometry record. No automatic conversion is made.
+draw leg sizes; counted intermittent AWS symbols are not supported by the geometry
+record. A throat is converted only in a design whose own standard is AWS (above).
 
 Tack `tack_mode` is `pitch` (default), `count` or `points`. Its sketch and size
 fields follow the mode. Geometry picks and tack bodies remain future work.
