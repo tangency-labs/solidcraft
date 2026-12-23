@@ -472,7 +472,6 @@ Original SolidCraft drawings, Open for owner review; no runtime assignments.
 | crates/look/icons/design/svg/flat/ground_shadow.svg | SolidCraft contributors | original icon master (64 grid) | SolidCraft Brand Licence (LICENSE-BRAND) |
 | crates/look/icons/design/svg/flat/ambient_occlusion.svg | SolidCraft contributors | original icon master (64 grid) | SolidCraft Brand Licence (LICENSE-BRAND) |
 | crates/look/icons/design/svg/model/collision_auto.svg | SolidCraft contributors | original icon master (64 grid) | SolidCraft Brand Licence (LICENSE-BRAND) |
-| crates/look/icons/design/svg/model/sheet_corner_miter.svg | SolidCraft contributors | original icon master (64 grid) | MIT OR Apache-2.0 |
 | crates/look/icons/design/svg/model/placeholder.svg | SolidCraft contributors | two-tone modelling icon master (64 grid), original SolidCraft artwork | SolidCraft Brand Licence (LICENSE-BRAND) |
 | crates/look/icons/design/svg/model/plane.svg | SolidCraft contributors | two-tone modelling icon master (64 grid), original SolidCraft artwork | SolidCraft Brand Licence (LICENSE-BRAND) |
 | crates/look/icons/design/svg/model/plane_angle.svg | SolidCraft contributors | two-tone modelling icon master (64 grid), original SolidCraft artwork | SolidCraft Brand Licence (LICENSE-BRAND) |
@@ -1313,14 +1312,16 @@ into THIRD-PARTY-LICENSES.txt when `main` regenerates it.
 
 ## FreeCAD, Rhino and OpenUSD library
 
-FreeCAD `.FCStd` files are read, Rhino `.3dm` files are read and written, OpenUSD files read and written, and STEP and IGES
+FreeCAD `.FCStd` and Creo `.prt`/`.asm` files are read, Rhino `.3dm` files are read and written, OpenUSD files read and written, and STEP and IGES
 files read and written when that is asked for, with
 [cadmpeg](https://github.com/cadmpeg/cadmpeg) 0.7.3 (Apache-2.0), linked as the crates `cadmpeg-core`,
-`cadmpeg-ir`, `cadmpeg-derive`, `cadmpeg-registry`, `cadmpeg-container`, `cadmpeg-codec-freecad`, `cadmpeg-codec-iges`,
+`cadmpeg-ir`, `cadmpeg-derive`, `cadmpeg-registry`, `cadmpeg-container`, `cadmpeg-codec-creo`, `cadmpeg-codec-freecad`, `cadmpeg-codec-iges`,
 `cadmpeg-codec-rhino`, `cadmpeg-codec-step`, `cadmpeg-codec-usd`, `cadmpeg-measure` and `cadmpeg-tessellate`
-in native and browser builds (`crates/io/src/native_cad.rs`). Only those open-format codecs are built: no
-default features, so cadmpeg's codecs for commercial CAD formats and its ShapeManager/ACIS
-codec are not compiled in. Its licence text is in THIRD-PARTY-LICENSES.txt; no code from it is
+in native and browser builds (`crates/io/src/native_cad.rs`). Only those codecs are built: no
+default features, so cadmpeg's other codecs for commercial CAD formats and its ShapeManager/ACIS
+codec are not compiled in. cadmpeg's Creo codec is clean-room, derived from files its
+contributors may possess and public information under its
+[LEGAL.md](https://github.com/cadmpeg/cadmpeg/blob/main/LEGAL.md). Its licence text is in THIRD-PARTY-LICENSES.txt; no code from it is
 copied into SolidCraft.
 
 ## Recovered contributions
