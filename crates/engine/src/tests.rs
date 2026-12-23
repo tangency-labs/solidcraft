@@ -2258,6 +2258,7 @@ fn join_of_a_lobed_disc_pattern_is_not_refused() {
 }
 
 mod ball_corner_delete_saved;
+mod ball_split_by_touching_sheet_saved;
 mod barrel_join;
 mod bent_rod_saved;
 mod blend_fit;

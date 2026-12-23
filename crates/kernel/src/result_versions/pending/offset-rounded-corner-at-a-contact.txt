@@ -1,0 +1,1 @@
+offset: an intersection curve that turns a rounded corner beside a tangent contact is split there into two edges, for an offset, shell or moved face that meets one (#31840)
