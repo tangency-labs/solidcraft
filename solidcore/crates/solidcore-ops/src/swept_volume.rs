@@ -127,7 +127,7 @@ fn swept_from_cut(cut: &Body, motion: &Motion) -> Result<Body> {
             continue;
         }
         let face = sorted.record.faces.get(fi).ok_or(Error::Exception)?;
-        let surface = surface_of(&face.surface)?;
+        let surface = surface_of(face)?;
         let edges = face_curves(&sorted.record, face)?;
         // the prism's certificate holds for faces cut where the closed forms say
         if let Err(why) = kernel::characteristic(&surface, motion, NO_REACH) {
@@ -162,7 +162,7 @@ fn envelope_embeds(cut: &Body, s: &Sorted, motion: &Motion) -> Result<bool> {
                 .record
                 .faces
                 .iter()
-                .map(|f| surface_of(&f.surface))
+                .map(surface_of)
                 .collect::<Result<Vec<_>>>()?;
             let points: Vec<[f64; 3]> = s.record.vertices.iter().map(|v| v.point).collect();
             Ok(kernel::turn_meets_once(&surfaces, &points, motion))
@@ -180,8 +180,8 @@ fn convex(cut: &Body, s: &Sorted) -> Result<bool> {
         return Ok(false);
     }
     for (face, &(p, n)) in record.faces.iter().zip(&s.inside) {
-        let surface = surface_of(&face.surface)?;
-        let carrier = face.nurbs.as_ref().map(surface_of).transpose()?;
+        let surface = surface_of(face)?;
+        let carrier = face.nurbs.as_ref().map(held_surface).transpose()?;
         if !kernel::face_bulges_out(&surface, carrier.as_ref(), face.domain, p, n) {
             return Ok(false);
         }
@@ -203,8 +203,8 @@ fn convex(cut: &Body, s: &Sorted) -> Result<bool> {
             continue;
         }
         let label = solidcore_convert::curve(&edge.curve).map_err(invalid)?;
-        let sa = surface_of(&fa.surface)?;
-        let sb = surface_of(&fb.surface)?;
+        let sa = surface_of(fa)?;
+        let sb = surface_of(fb)?;
         if !kernel::edge_turn_constant(&label, [&sa, &sb]) {
             return Ok(false);
         }
@@ -259,7 +259,7 @@ fn tools(record: &Record, motion: &Motion, trace: bool) -> Result<Cuts> {
     let surfaces = record
         .faces
         .iter()
-        .map(|f| surface_of(&f.surface))
+        .map(surface_of)
         .collect::<Result<Vec<_>>>()?;
     let reach = Reach {
         points: &points,
@@ -295,7 +295,7 @@ fn tools(record: &Record, motion: &Motion, trace: bool) -> Result<Cuts> {
                 // traced over the face's own box, on the NURBS it is parameterised on where it
                 // has one (its box is in that NURBS's parameters)
                 let face = record.faces.get(i).ok_or(Error::Exception)?;
-                let carrier = face.nurbs.as_ref().map(surface_of).transpose()?;
+                let carrier = face.nurbs.as_ref().map(held_surface).transpose()?;
                 let on = carrier.as_ref().unwrap_or(surface);
                 // a characteristic that cannot be traced keeps the reason it has no closed form
                 let traced =
@@ -439,12 +439,31 @@ fn face_curves(record: &Record, face: &Face) -> Result<Vec<solidcore::eval::geom
         .collect()
 }
 
-/// The kernel's surface of a record surface, a cone of no half angle read as the cylinder it is
-/// ([`kernel::as_cylinder`]).
-fn surface_of(s: &Surface) -> Result<solidcore::eval::geometry::Surface> {
+/// A surface the record holds as geometry (not a label), as the kernel reads it: a cone of no
+/// half angle as the cylinder it is.
+fn held_surface(s: &Surface) -> Result<solidcore::eval::geometry::Surface> {
     solidcore_convert::surface(s)
         .map(kernel::as_cylinder)
         .map_err(invalid)
+}
+
+/// A face's surface as the swept volume reads it. A label (a round's or a sweep's definition,
+/// [`is_label`]) is no surface of its own: it is read as the cylinder, cone, sphere or torus the
+/// face's NURBS form proves (a cylinder's rim rounded is a torus), else as that form.
+fn surface_of(face: &Face) -> Result<solidcore::eval::geometry::Surface> {
+    if !is_label(&face.surface) {
+        return held_surface(&face.surface);
+    }
+    let form = held_surface(face.nurbs.as_ref().ok_or(Error::Exception)?)?;
+    let proved = crate::session::run("swept_volume::label", |k| {
+        solidcore::surface::face_surface::analytic_label(k, &form, face.domain)
+    })?;
+    Ok(proved.map_or(form, kernel::as_cylinder))
+}
+
+/// Whether `s` only names how a face was made, its geometry being the face's NURBS form.
+fn is_label(s: &Surface) -> bool {
+    matches!(s, Surface::Blend { .. } | Surface::Sweep { .. })
 }
 
 /// A straight pcurve from `a` to `b` over `[t0, t1]`.
@@ -499,7 +518,7 @@ fn sort(cut: &Body, motion: &Motion) -> Result<Sorted> {
             // the interior point may lie on the characteristic (a pole on it): unless the whole
             // surface moves along itself, look inside the face for a point off it
             let face = record.faces.get(i).ok_or(Error::Exception)?;
-            let surface = surface_of(&face.surface)?;
+            let surface = surface_of(face)?;
             if kernel::characteristic(
                 &surface,
                 motion,
@@ -547,7 +566,7 @@ fn prove_one_sided(
     let surfaces = record
         .faces
         .iter()
-        .map(|f| surface_of(&f.surface))
+        .map(surface_of)
         .collect::<Result<Vec<_>>>()?;
     let points: Vec<[f64; 3]> = record.vertices.iter().map(|v| v.point).collect();
     let reach = Reach {
@@ -592,7 +611,7 @@ fn prove_one_sided(
             .first()
             .and_then(|&i| record.faces.get(i))
             .ok_or(Error::Exception)?;
-        let on = surface_of(face.nurbs.as_ref().unwrap_or(&face.surface))?;
+        let on = held_surface(face.nurbs.as_ref().unwrap_or(&face.surface))?;
         let proved = crate::session::with_body("swept_volume::one_sided", cut, |k, b| {
             use solidcore::intersect::point_class::PointClassType;
             let r = kernel::one_sided::one_sided(&on, motion, &pieces, length, |at| {
@@ -634,7 +653,7 @@ fn side_inside(
     motion: &Motion,
 ) -> Result<Side> {
     let id = *order.faces.get(i).ok_or(Error::Exception)?;
-    let surface = surface_of(face.nurbs.as_ref().unwrap_or(&face.surface))?;
+    let surface = held_surface(face.nurbs.as_ref().unwrap_or(&face.surface))?;
     let grid = kernel::grid(face.domain);
     let found = crate::session::with_body("swept_volume::side", cut, |k, b| {
         for &uv in &grid {
@@ -1124,7 +1143,7 @@ pub fn swept_volume_along(body: &Body, path: &[PathPiece]) -> Result<Body> {
                 let surfaces = record
                     .faces
                     .iter()
-                    .map(|f| surface_of(&f.surface))
+                    .map(surface_of)
                     .collect::<Result<Vec<_>>>()?;
                 reference = kernel::slides_round_as_turned(&surfaces, axis).ok_or(
                     Error::Unsupported(
@@ -1236,7 +1255,7 @@ pub fn swept_volume_along_curve(body: &Body, path: &[crate::sweep::Curve]) -> Re
     let surfaces = record
         .faces
         .iter()
-        .map(|f| surface_of(&f.surface))
+        .map(surface_of)
         .collect::<Result<Vec<_>>>()?;
     let Some((point, axis)) = kernel::revolution_axis(&surfaces) else {
         return Err(Error::Unsupported(
@@ -1381,7 +1400,7 @@ fn swept_prism(
                     .point,
             );
         }
-        faces.push((surface_of(&face.surface)?, corners));
+        faces.push((surface_of(face)?, corners));
     }
     let Some((plane, polygon, [low, high])) = kernel::planar::prism_of(&faces, moves) else {
         return Err(unsupported());
@@ -1447,7 +1466,7 @@ fn swept_prism(
     let (made, _) = swept.to_record()?;
     let mut on_ends = 0;
     for face in &made.faces {
-        if kernel::planar::is_end(&surface_of(&face.surface)?, plane) {
+        if kernel::planar::is_end(&surface_of(face)?, plane) {
             on_ends += face.loops.len();
         }
     }
@@ -1660,14 +1679,19 @@ fn upright_along(
                 "swept volume along a curve: a face of the tool has no normal inside it to judge",
             ));
         };
-        if !kernel::faces_off_axis(
-            &surface_of(&face.surface)?,
-            face.domain,
-            *at,
-            normal.value,
-            point,
-            axis,
-        ) {
+        let surface = surface_of(face)?;
+        // a label's torus keeps its NURBS form's (u, v), not its own tube angles: what it shows
+        // is read off the form's points, which proves a round that bulges out and no other
+        if is_label(&face.surface)
+            && matches!(surface, solidcore::eval::geometry::Surface::Torus { .. })
+        {
+            let form = face.nurbs.as_ref().map(held_surface).transpose()?;
+            if !kernel::face_bulges_out(&surface, form.as_ref(), face.domain, *at, normal.value) {
+                return Err(Error::Unsupported(
+                    "swept volume along a curve: a tool with a round set into it is not swept yet; a straight slide carries it",
+                ));
+            }
+        } else if !kernel::faces_off_axis(&surface, face.domain, *at, normal.value, point, axis) {
             return Err(Error::Unsupported(
                 "swept volume along a curve: a tool with a bore (its slices rings, not discs) is not swept yet",
             ));
@@ -1699,7 +1723,7 @@ fn upright_along(
     let mut pieces = Vec::new();
     let mut end = None;
     for face in &half.faces {
-        let s = surface_of(&face.surface)?;
+        let s = surface_of(face)?;
         if !kernel::along_axis(&s, axis) {
             continue;
         }
@@ -1857,7 +1881,7 @@ fn screw_cut_by_shadow(stock: &Body, tool: &Body, motion: &Motion) -> Result<Opt
     let mut faces = Vec::new();
     for face in &record.faces {
         if !matches!(face.surface, Surface::Plane { .. }) {
-            let on = surface_of(face.nurbs.as_ref().unwrap_or(&face.surface))?;
+            let on = held_surface(face.nurbs.as_ref().unwrap_or(&face.surface))?;
             faces.push((on, face.domain));
         }
     }
@@ -1932,7 +1956,7 @@ fn stock_reach(frame: &kernel::ScrewFrame, stock: &Body) -> Result<Option<f64>> 
     let surfaces = record
         .faces
         .iter()
-        .map(|f| surface_of(&f.surface))
+        .map(surface_of)
         .collect::<Result<Vec<_>>>()?;
     let curves = record
         .edges
@@ -1950,7 +1974,7 @@ fn stock_heights(frame: &kernel::ScrewFrame, stock: &Body) -> Result<Option<[f64
     let surfaces = record
         .faces
         .iter()
-        .map(|f| surface_of(&f.surface))
+        .map(surface_of)
         .collect::<Result<Vec<_>>>()?;
     let curves = record
         .edges

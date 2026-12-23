@@ -237,3 +237,25 @@ fn a_solid_sweep_makes_a_new_component_and_keeps_what_it_cut() {
     );
     assert_eq!(s.model.state().bodies.len(), bodies + 1, "the slot's material is kept as a body");
 }
+
+/// #36477: a cylinder r 3, 5 tall, with one rim or both rounded r 1, slid 20 across its axis.
+/// The round cuts from the tool's half section (3 wide, 5 tall) a corner of area `1 - π/4`,
+/// whose moment about the axis is the unit square's about `[2, 3]` less the quarter disc's:
+/// `5/2 - (π/4)(2 + 4/(3π)) = 13/6 - π/2`. So each rounded rim takes `2π(13/6 - π/2)` from the
+/// cylinder's `45π`, and `2(1 - π/4)` from the 30 mm² it shows side on. The tool is convex, so
+/// sliding it 20 adds 20 times that side view to its volume.
+#[test]
+fn a_cylinder_with_rounded_rims_slid_sideways_sweeps_its_rounds() {
+    let pi = std::f64::consts::PI;
+    for (rims, edges) in [(1.0, json!([[3, 0, 0]])), (2.0, json!([[3, 0, 0], [3, 0, 5]]))] {
+        let mut s = crate::session();
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 3, "height": 5, "body_name": "Mill"}));
+        run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 1, "body": "Mill"}));
+        run(&mut s, "solid.solid_sweep", json!({"tool": "Mill", "motion": "slide", "direction": [1, 0, 0], "distance": 20, "body_name": "Swept"}));
+        let tool = 45.0 * pi - rims * 2.0 * pi * (13.0 / 6.0 - pi / 2.0);
+        let side = 30.0 - rims * 2.0 * (1.0 - pi / 4.0);
+        let want = tool + 20.0 * side;
+        let got = volume_of(&s, "Swept");
+        assert!((got - want).abs() < 1e-6 * want, "{rims} rims: {got} != {want}");
+    }
+}

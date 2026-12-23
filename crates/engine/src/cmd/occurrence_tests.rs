@@ -5095,6 +5095,25 @@ fn move_until_contact_seats_a_part_on_the_one_below() {
     assert!((17.999..=18.0).contains(&travel), "{r}");
 }
 
+/// #36477: `until_contact` sweeps a part with rounded rims too. A cylinder r 3, 5 tall, with one
+/// rim or both rounded r 1, moved along +x towards a wall whose face is at x = 10: its side
+/// reaches x = 3, so it touches the wall after 7 mm.
+#[test]
+fn move_until_contact_carries_a_cylinder_with_rounded_rims() {
+    for edges in [json!([[3, 0, 0]]), json!([[3, 0, 0], [3, 0, 5]])] {
+        let mut s = Session::default();
+        let (_, mill) = created(&mut s, "Mill");
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 3, "height": 5, "body_name": "MillBody"}));
+        run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 1, "body": "MillBody"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        boxed(&mut s, "Wall", [10.0, -5.0, 0.0], [2.0, 10.0, 5.0]);
+        let r = run(&mut s, "occurrence.move", json!({"occurrence": mill, "translate": [20, 0, 0], "until_contact": {}}));
+        let travel = r["until_contact"]["travel_mm"].as_f64().unwrap();
+        assert!((6.98..=7.0).contains(&travel), "{edges}: {r}");
+        assert_eq!(r["until_contact"]["stopped_by"], json!({"a": "MillBody", "b": "WallBody"}), "{r}");
+    }
+}
+
 /// A slide steps by the gap it measures, so a thin plate in the way stops it however far the
 /// move asks for; a part with nothing in its way moves the whole `translate`, and `against`
 /// leaves out what it does not name.
