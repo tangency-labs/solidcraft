@@ -2383,12 +2383,23 @@ impl Assembly<'_> {
     /// about the axis through a point of `other` ([`Self::sweep`]), the first of a few that tells:
     /// a loop that runs round it counter-clockwise has the point on its left, and one that does not
     /// go round has both ends of the axis on one side, on its left where it runs clockwise.
+    ///
+    /// A loop on one circle ([`Self::circle_run`]) needs no axis: its left is the side of its plane
+    /// the circle turns counter-clockwise about. The axis would fail for two openings facing
+    /// each other, where the other end of every axis through one rim lies on the other rim.
     fn beyond(&self, l: &[(u32, bool)], other: &[(u32, bool)], o: Vec3) -> bool {
         let Some(edge) = other.first().and_then(|u| self.edges.get(u.0 as usize)) else { return false };
         let Ok(c) = CurveEval::new(&edge.curve) else { return false };
         let [lo, hi] = edge.interval;
+        let circle = self.circle_run(l);
+        let reach = self.tol.max(edge.tolerance);
         let left = |s: f64| {
-            let up = (c.point(lo + (hi - lo) * s)? - o).normalized()?;
+            let p = c.point(lo + (hi - lo) * s)?;
+            if let Some((centre, turns_about)) = circle {
+                let height = (p - centre).dot(turns_about);
+                return (height.abs() > reach).then_some(height > 0.0);
+            }
+            let up = (p - o).normalized()?;
             let Sweep { turns, area, error } = self.sweep(l, &Perpendicular::about(o, up))?;
             match turns {
                 0 => (area.abs() > error).then_some(area < 0.0),
@@ -2397,6 +2408,26 @@ impl Assembly<'_> {
             }
         };
         [0.5, 0.25, 0.75].into_iter().find_map(left) == Some(true)
+    }
+
+    /// The centre of the circle all of loop `l`'s edges lie on, and the unit axis the loop runs
+    /// counter-clockwise about. `None` for any other loop.
+    fn circle_run(&self, l: &[(u32, bool)]) -> Option<(Vec3, Vec3)> {
+        let mut run: Option<(Vec3, Vec3)> = None;
+        for &(e, forward) in l {
+            let BCurve::Circle { frame, .. } = &self.edges.get(e as usize)?.curve else { return None };
+            let centre = Vec3::from(frame.origin);
+            let normal = Vec3::from(frame.x_axis).cross(Vec3::from(frame.y_axis)).normalized()?;
+            let about = normal * if forward { 1.0 } else { -1.0 };
+            // Great circles share their centre, so the planes are compared too.
+            if let Some((c, a)) = run
+                && (c.dist(centre) > self.tol || a.dot(about) < 1.0 - 1e-12)
+            {
+                return None;
+            }
+            run = Some((centre, about));
+        }
+        run
     }
 
     /// Complete face `fi`, on a surface of revolution closed at both poles (an ellipsoid), when it
