@@ -1,0 +1,88 @@
+use super::*;
+
+/// Runs `commands`, each with its parameters; the last must combine two bodies. The volume of what it
+/// leaves, or its error.
+fn combined(commands: &[(&str, Value)]) -> Result<f64, String> {
+    let mut s = Session::default();
+    let ((id, params), before) = commands.split_last().expect("commands");
+    for (id, params) in before {
+        run(&mut s, id, params.clone());
+    }
+    s.execute(id, params).map_err(|e| e.to_string())?;
+    let m = run(&mut s, "inspect.measure", json!({}));
+    let bodies = m["bodies"].as_array().unwrap();
+    assert_eq!(bodies.len(), 1, "{m}");
+    Ok(bodies[0]["volume_mm3"].as_f64().unwrap())
+}
+
+/// #36862: a plate whose side is within 6e-5 of a box's top from x = 1.354 on, and starts 7.6e-6 below
+/// it. The place where it comes up through the top at the start, at x = 0.002, was given to the faces as
+/// a crossing of its own; its vertex reached the side's end and the cut was refused. The plate has
+/// 27.2882415 mm³; what hangs below the top is 0.00014 mm³, which may stay.
+#[test]
+fn a_side_that_starts_a_hair_below_a_box_is_still_cut() {
+    let volume = combined(&[
+        ("sketch.create", json!({"plane": "XY", "name": "S"})),
+        (
+            "sketch.spline.control_knots",
+            json!({"points": [[0.0, -7.575845968739974e-06], [0.2870363438116208, 0.0021138023450402383], [0.8240726876232416, -0.0002780116357156951], [1.4611416674017923, 0.0], [2.348210647180343, 0.0], [3.198243283147273, 0.0], [3.798275919114203, -0.00012027698404238165], [4.298275919114203, 0.0], [4.548275919114203, 0.0]], "degree": 4, "knots": [0.0, 0.0, 0.0, 0.0, 0.0, 1.1481453752464832, 2.148145375246483, 2.548275919114203, 3.548275919114203, 4.548275919114203, 4.548275919114203, 4.548275919114203, 4.548275919114203, 4.548275919114203]}),
+        ),
+        ("sketch.line", json!({"points": [[0.0, -7.575845968739974e-06], [0, 3], [4.548275919114203, 3], [4.548275919114203, 0.0]]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "S", "distance": 2, "operation": "new", "body_name": "Plate"})),
+        ("solid.box", json!({"corner": [-1, -5, -1], "length": 6.548275919114203, "width": 5, "height": 4, "operation": "new", "body_name": "Box"})),
+        ("solid.combine", json!({"target": "Plate", "tools": ["Box"], "operation": "cut"})),
+    ]);
+    let exact = 27.288101308374365;
+    assert!(volume.as_ref().is_ok_and(|v| (v - exact).abs() < 2e-4), "{volume:?}");
+}
+
+/// #36862: a small tilted plate whose side runs along a box's top, rises 1e-5 off it and dips through it
+/// by 0.13. The rise is within the bodies' tolerance: a crossing beside it made an overlap the check
+/// refused. The overlap is the integral of the dip, 0.014910052 mm³.
+#[test]
+fn a_side_that_rises_a_hair_before_it_dips_still_meets_the_box() {
+    let volume = combined(&[
+        (
+            "sketch.create",
+            json!({"name": "P", "plane": {"origin": [-14.739209906460555, 13.310551970676826, -16.78755292878371], "x_dir": [-0.0, 0.8855556172779349, 0.4645333666245042], "y_dir": [-0.8408037544116, 0.25147051455650077, -0.47938671954492706]}}),
+        ),
+        (
+            "sketch.spline.control_point_5",
+            json!({"points": [[0.0, 0.0], [0.2, 0.0], [0.4, 0.0], [0.6000000000000001, 0.0074320721957124615], [0.8, -0.26170775810617386], [1.0, 0.0], [1.2000000000000002, 0.0], [1.4000000000000001, 0.0], [1.6, 0.0], [1.8, 0.0], [2.0, 0.0], [2.2, 0.0]]}),
+        ),
+        ("sketch.line", json!({"points": [[2.2, 0.0], [2.2, 0.6000000000000001], [0, 0.6000000000000001], [0, 0.0]], "infer": false})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "P", "distance": 0.4, "operation": "new", "body_name": "Plate"})),
+        (
+            "sketch.create",
+            json!({"name": "Q", "plane": {"origin": [-14.630941897045519, 13.388668250418295, -16.936468626333227], "x_dir": [-0.0, 0.8855556172779349, 0.4645333666245042], "y_dir": [-0.8408037544116, 0.25147051455650077, -0.47938671954492706]}}),
+        ),
+        ("sketch.rectangle.two_point", json!({"p0": [-0.2, -0.6000000000000001], "p1": [2.4000000000000004, 0]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "Q", "distance": 0.5, "operation": "new", "body_name": "Box"})),
+        ("solid.combine", json!({"target": "Plate", "tools": ["Box"], "operation": "intersect", "name": "J"})),
+    ]);
+    let exact = 0.014910051593937025;
+    assert!(volume.as_ref().is_ok_and(|v| (v - exact).abs() < 1e-6), "{volume:?}");
+}
+
+/// #36862: a plate with a side of 160 control points that crosses a box's top again and again, and twice
+/// changes sides along a stretch that lies on it. The faces are not split along such a stretch, so the
+/// box cut by the plate cannot be made; with the one clean crossing between them split, it came out as
+/// 762.292621 mm³, the deepest dip left out. It is the integral, 761.546452 mm³, or refused.
+#[test]
+fn a_box_cut_by_a_side_that_changes_sides_along_its_top_is_right_or_refused() {
+    let script: Value = serde_json::from_str(include_str!("fixtures/side-along-a-box-160-points.json")).unwrap();
+    let commands: Vec<(&str, Value)> = script["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["command"].as_str().unwrap(), c["params"].clone()))
+        .filter(|(id, _)| *id != "inspect.measure")
+        .collect();
+    match combined(&commands) {
+        Ok(volume) => assert!((volume - 761.546451860475).abs() < 1e-3, "{volume}"),
+        Err(why) => assert!(why.contains("SMLib boolean"), "{why}"),
+    }
+}
