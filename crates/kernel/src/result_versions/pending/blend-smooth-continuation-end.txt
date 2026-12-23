@@ -1,0 +1,1 @@
+blend: recognize smooth-face continuations in end_at_smooth_vertex so a blend meeting a tangential mitre that bends away caps at the smooth vertex instead of leaking (#33409)
