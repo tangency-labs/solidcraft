@@ -1137,28 +1137,55 @@ pub fn sewn_along_whole_edges(sewn: &Body) -> Result<bool> {
 /// sheet that stays. The faces keep `solid`'s order and the history is over `[solid]`, as
 /// [`copy_faces`]'s is. `None` where the sheet cuts the picked face alone, or not even that one.
 /// With `extend`, a sheet that stops short of the picked face is first extended to it, as
-/// [`crate::mutual_trim`] extends it: a face its extension ends on or cuts through is crossed.
+/// [`crate::mutual_trim`] extends it: a face its extension ends on or cuts through is crossed. An
+/// arch short of the faces at both its ends comes down to them at both, so the faces under each
+/// foot are crossed, not only those under the nearer one.
 pub fn faces_crossed_from(solid: &Body, sheet: &Body, at: Vec3, kept: Vec3, extend: bool) -> Result<Option<Body>> {
     solid.require_brep("faces a seam crosses")?;
     sheet.require_brep("faces a seam crosses")?;
     let start = picked_face(solid, at)?;
-    let all: Vec<usize> = (0..solid.face_count()).collect();
     let rim: Vec<usize> = sheet.record().edges.iter().enumerate().filter(|(_, e)| e.uses.len() == 1).map(|(k, _)| k).collect();
     let touch = (solid.size() + sheet.size()) * 1e-6 + 1e-9;
     // Extended, the sheet ends on the picked face, so its own edges as they were are what a cut
     // must keep clear of, not the ones it grew.
-    let grown = if extend { crate::surface_trim::extended_to_face(sheet, &face_sheet(solid, start)?)? } else { None };
-    let sheet_now = grown.as_ref().unwrap_or(sheet);
     let clear = Rim { sheet, edges: &rim };
+    let picked = face_sheet(solid, start)?;
+    let mut grown = if extend { crate::surface_trim::extended_to_face(sheet, &picked)? } else { None };
+    // Which other sides of the sheet come down depends on the faces cut, and which faces are
+    // crossed on the sides that came down: each side is grown once, so this ends.
+    let faces = loop {
+        let faces = crossed_by(solid, grown.as_ref().map_or(sheet, |g| &g.body), &clear, start, kept, touch)?;
+        let Some(g) = &grown else { break faces };
+        let taken = if faces.len() < 2 { picked.clone() } else { copied(solid, &faces)? };
+        let Some(on) = crate::surface_trim::grown_on_for(sheet, g, &picked, &taken, at)? else { break faces };
+        grown = Some(on);
+    };
+    if faces.len() < 2 {
+        return Ok(None);
+    }
+    copied(solid, &faces).map(Some)
+}
+
+/// The faces `faces` of `solid`, in face order, as one surface body, its history over `[solid]`.
+fn copied(solid: &Body, faces: &[usize]) -> Result<Body> {
+    let picked: Vec<(usize, bool)> = faces.iter().map(|f| (*f, false)).collect();
+    taken(solid, solid.record(), &picked)
+}
+
+/// The face `start` of `solid` and every face joined to it that the seam with `sheet_now` (the
+/// sheet, extended or not) runs across, in face order ([`faces_crossed_from`]); `clear` the open
+/// edges of the sheet before it was extended.
+fn crossed_by(solid: &Body, sheet_now: &Body, clear: &Rim<'_>, start: usize, kept: Vec3, touch: f64) -> Result<Vec<usize>> {
+    let all: Vec<usize> = (0..solid.face_count()).collect();
     let mut cut = vec![false; all.len()];
     for face in 0..sheet_now.face_count() {
         let tool = crate::splitface::SplitTool::Face { body: sheet_now, face };
-        match faces_cut(solid, &all, &tool, sheet_now, &clear, touch)? {
+        match faces_cut(solid, &all, &tool, sheet_now, clear, touch)? {
             Some(by_face) => cut.iter_mut().zip(by_face).for_each(|(c, p)| *c |= p),
             // One face the tool stops inside refuses the split of them all: each face alone.
             None => {
                 for f in &all {
-                    if let (Some(c), Some(by_face)) = (cut.get_mut(*f), faces_cut(solid, &[*f], &tool, sheet_now, &clear, touch)?) {
+                    if let (Some(c), Some(by_face)) = (cut.get_mut(*f), faces_cut(solid, &[*f], &tool, sheet_now, clear, touch)?) {
                         *c |= by_face.get(*f).copied().unwrap_or(false);
                     }
                 }
@@ -1196,12 +1223,8 @@ pub fn faces_crossed_from(solid: &Body, sheet: &Body, at: Vec3, kept: Vec3, exte
             }
         }
     }
-    if faces.len() < 2 {
-        return Ok(None);
-    }
     faces.sort_unstable();
-    let picked: Vec<(usize, bool)> = faces.into_iter().map(|f| (f, false)).collect();
-    taken(solid, solid.record(), &picked).map(Some)
+    Ok(faces)
 }
 
 /// The seam of two faces with a sheet runs straight on where its directions in them are within
@@ -6418,6 +6441,35 @@ mod tests {
         assert_eq!(taken.face_count(), 2);
         let area = crate::measure(&taken).unwrap().area;
         assert!((area - 200.0).abs() < 1e-9, "{area}");
+    }
+
+    /// An arch (radius 5 about z = 1, y −4…4, from (5, 1) over the top through 185°) that stops
+    /// short of the top of a box at both its feet, the one at x < 0 nearer (#36215). The top is
+    /// split into a front strip (y −4…0) under both feet and a back split at x = 0, a half under
+    /// each. Extended, both feet come down, so all three faces (the top's 16 × 8 = 128) are
+    /// crossed, picked on the strip or on the half under either foot. Picked on a top split at
+    /// x = 0 alone, only the picked half has a cut in it: `None`.
+    #[test]
+    fn faces_crossed_from_takes_the_faces_under_both_feet_of_an_arch() {
+        let bx = box_solid(Vec3::new(-8.0, -4.0, -10.0), Vec3::new(8.0, 4.0, 0.0)).unwrap();
+        let split = |b: &Body, at: Vec3, plane: Plane| {
+            crate::split_faces(b, &[nearest_face(b, at).unwrap()], &crate::splitface::SplitTool::Plane(plane)).unwrap()
+        };
+        let across_y = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+        let across_x = Plane::new(Vec3::ZERO, Vec3::Y, Vec3::Z).unwrap();
+        let arc = vec![Seg2::Arc { center: Vec2::new(0.0, 1.0), radius: 5.0, start: 0.0, sweep: 185.0_f64.to_radians() }];
+        let arch = extrude_sheet(&Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap(), &[arc], -4.0, 4.0).unwrap();
+        let top = Vec3::new(0.0, -1.0, 6.0);
+        let strip = split(&bx, Vec3::ZERO, across_y);
+        let three = split(&strip, Vec3::new(1.0, 2.0, 0.0), across_x);
+        for pick in [Vec3::new(0.0, -2.0, 0.0), Vec3::new(-2.0, 2.0, 0.0), Vec3::new(2.0, 2.0, 0.0)] {
+            let taken = faces_crossed_from(&three, &arch, pick, top, true).unwrap().expect("the faces under both feet");
+            assert_eq!(taken.face_count(), 3, "{pick:?}");
+            let area = crate::measure(&taken).unwrap().area;
+            assert!((area - 128.0).abs() < 1e-9, "{pick:?}: {area}");
+        }
+        let halves = split(&bx, Vec3::ZERO, across_x);
+        assert!(faces_crossed_from(&halves, &arch, Vec3::new(-2.0, 1.0, 0.0), top, true).unwrap().is_none());
     }
 
     /// The faces of a 10 mm box at `points`, each alone, sewn into one surface body.

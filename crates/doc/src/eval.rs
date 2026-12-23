@@ -34410,6 +34410,15 @@ fn fit_left_to_certified_run() -> bool {
     kernel::rigor::certified_retry_follows()
 }
 
+/// The second side of a chamfer (`distance2`, else `angle`); `None` for an equal one.
+fn chamfer_side(vals: &BTreeMap<String, Value>, distance2: &Option<crate::Expr>, angle: &Option<crate::Expr>) -> Result<Option<kernel::ChamferSide>> {
+    Ok(match (distance2, angle) {
+        (Some(e), _) => Some(kernel::ChamferSide::Distance(val(vals, e, Kind::Length)?)),
+        (None, Some(e)) => Some(kernel::ChamferSide::Angle(val(vals, e, Kind::Angle)?)),
+        (None, None) => None,
+    })
+}
+
 /// A chamfer, equal or by its second distance or angle.
 fn chamfer_with(
     vals: &BTreeMap<String, Value>,
@@ -34420,12 +34429,7 @@ fn chamfer_with(
     angle: &Option<crate::Expr>,
     flip: bool,
 ) -> Result<kernel::Body> {
-    let side = match (distance2, angle) {
-        (Some(e), _) => Some(kernel::ChamferSide::Distance(val(vals, e, Kind::Length)?)),
-        (None, Some(e)) => Some(kernel::ChamferSide::Angle(val(vals, e, Kind::Angle)?)),
-        (None, None) => None,
-    };
-    Ok(match side {
+    Ok(match chamfer_side(vals, distance2, angle)? {
         Some(s) => match kernel::chamfer_sides_carrying_face(b, edges, d, s, flip) {
             // SMLib can fail a two-sided chamfer too large for the faces beside its edges inside
             // the blend (status 1001, `SM_ERR`) instead of refusing it as too large (#18545):

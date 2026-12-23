@@ -8,7 +8,7 @@ use solidcraft_kernel_api::body_values::Penetration;
 use solidcraft_kernel_api::history::History;
 use solidcraft_kernel_api::op_values::{Boundary, Frame, LoftEndFrame, LoftPoint, LoftShape, LoftShown, RadiusSpline, SpaceLoftSection, Taper};
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
-use solidcraft_kernel_api::{BoolOp, ChamferSide, Continuity, DomeShape, DraftCorner, FilletTurn, Mesh, RailFit, TrimKeep};
+use solidcraft_kernel_api::{BoolOp, ChamferSide, Continuity, DomeShape, DraftCorner, FilletTurn, Mesh, RailFit, SeamSize, TrimKeep};
 
 use super::body::{Body, SplitTool, refused};
 use super::unanswered;
@@ -1336,6 +1336,22 @@ pub fn mutual_trim(_a: &Body, _b: &Body, _keep_a: TrimKeep, _keep_b: TrimKeep, _
 /// # Errors
 /// Always, in the stub build.
 pub fn mutual_trim_noted(_a: &Body, _b: &Body, _keep_a: TrimKeep, _keep_b: TrimKeep, _extend: bool) -> Result<(Body, Body, Option<String>)> {
+    refused("mutual trim")
+}
+
+/// [`mutual_trim_noted`] of two surfaces whose seams are to be blended by `size`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn mutual_trim_to_blend(
+    _a: &Body,
+    _b: &Body,
+    _keep_a: TrimKeep,
+    _keep_b: TrimKeep,
+    _extend: bool,
+    _size: SeamSize,
+    _ends: bool,
+) -> Result<(Body, Body, Option<String>)> {
     refused("mutual trim")
 }
 

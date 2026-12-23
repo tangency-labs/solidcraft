@@ -358,7 +358,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // mitre, which carries that edge on through them: the edge is not rounded.
             let round =
                 |body: &kernel::Body, seams: &[Vec<Vec3>]| Ok(kernel::fillet_removing(body, &seams.concat(), r, kernel::FilletTurn::Mitre)?.0);
-            round_seam(doc, st, f, [a, b], *trim, *extend, &round, warning)
+            round_seam(doc, st, f, [a, b], *trim, *extend, &round, kernel::SeamSize::Round(r), warning)
         }
         FeatureKind::SurfaceChamfer { a, b, distance, distance2, angle, flip, trim, extend } => {
             let d = val(vals, distance, Kind::Length)?;
@@ -366,13 +366,14 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 return Err(DocError::Invalid("Surface Chamfer: the distance must be positive".into()));
             }
             let two_sided = distance2.is_some() || angle.is_some();
+            let size = kernel::SeamSize::Bevel { distance: d, side: super::chamfer_side(vals, distance2, angle)?, flip: *flip };
             let bevel = |body: &kernel::Body, seams: &[Vec<Vec3>]| {
                 if two_sided {
                     one_reference_along_each_seam(body, seams, *flip)?;
                 }
                 super::chamfer_with(vals, body, &seams.concat(), d, distance2, angle, *flip)
             };
-            round_seam(doc, st, f, [a, b], *trim, *extend, &bevel, warning)
+            round_seam(doc, st, f, [a, b], *trim, *extend, &bevel, size, warning)
         }
         FeatureKind::SurfaceTrim {
             body,
@@ -404,7 +405,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         .collect();
                     return several_trim(doc, st, i, &picks, &others, *stitch, *extend, warning);
                 }
-                return mutual_trim(doc, st, i, other, keeps, &crate::plain(keep_with), *stitch, *extend, warning);
+                return mutual_trim(doc, st, i, other, keeps, &crate::plain(keep_with), *stitch, *extend, None, warning);
             }
             // A tool face, a cutting sheet and curves are read where they are shown from this
             // feature's component, so the sheet is cut there too (with its points to keep), and
@@ -2021,7 +2022,8 @@ fn boundary_frames(
 /// `first`, `a`'s body is the cut-back `a` sewn to every round and `b`'s is as it was; with
 /// `none`, both are as they were and each round alone is a new surface body. When one of the two is a solid, its face at the point stands in
 /// for the second surface and the solid is left as it was ([`round_to_solid_face`]); two solids
-/// are refused.
+/// are refused. `size` is `round`'s, by which the trim tells which sides of a surface that is
+/// extended (`extend`) have room for it ([`kernel::mutual_trim_to_blend`]).
 fn round_seam(
     doc: &Document,
     st: &mut ModelState,
@@ -2030,6 +2032,7 @@ fn round_seam(
     trim: FilletTrim,
     extend: bool,
     round: SeamBlend<'_>,
+    size: kernel::SeamSize,
     warning: &mut Option<String>,
 ) -> Result<()> {
     let solid = |x: &FaceAt| st.bodies.iter().find(|m| m.name == x.body.0).is_some_and(|m| !m.body.is_surface());
@@ -2039,13 +2042,13 @@ fn round_seam(
                 "Surface Fillet and Chamfer: both bodies are solids: one of the two must be a surface body (use Fillet for a solid's edges)".into(),
             ));
         }
-        (true, false) => return round_to_solid_face(doc, st, f, b, a, trim, extend, round, warning),
-        (false, true) => return round_to_solid_face(doc, st, f, a, b, trim, extend, round, warning),
+        (true, false) => return round_to_solid_face(doc, st, f, b, a, trim, extend, round, size, warning),
+        (false, true) => return round_to_solid_face(doc, st, f, a, b, trim, extend, round, size, warning),
         (false, false) => {}
     }
     let i = st.bodies.iter().position(|x| x.name == a.body.0).ok_or_else(|| DocError::Unknown(format!("body `{}`", a.body)))?;
     let before = (trim != FilletTrim::Both).then(|| st.clone());
-    mutual_trim(doc, st, i, &b.body.0, kernel::TrimKeep::Side(a.point.0), &[b.point.0], true, extend, warning)?;
+    mutual_trim(doc, st, i, &b.body.0, kernel::TrimKeep::Side(a.point.0), &[b.point.0], true, extend, Some(size), warning)?;
     // The second body is gone now, so the sewn one may have moved down: find it again by its name.
     let sewn_at = st.bodies.iter().position(|x| x.name == a.body.0).ok_or_else(|| DocError::Invalid("the sewn body is missing".into()))?;
     let Some(sewn) = st.bodies.get(sewn_at).cloned() else { return Err(DocError::Invalid("body".into())) };
@@ -2300,6 +2303,7 @@ fn round_to_solid_face(
     trim: FilletTrim,
     extend: bool,
     round: SeamBlend<'_>,
+    size: kernel::SeamSize,
     warning: &mut Option<String>,
 ) -> Result<()> {
     let i = st.bodies.iter().position(|x| x.name == sheet.body.0).ok_or_else(|| DocError::Unknown(format!("body `{}`", sheet.body)))?;
@@ -2321,7 +2325,7 @@ fn round_to_solid_face(
         kernel::copy_faces(&solid_shown.body, &[solid.point.0])?
     };
     let face = Traced::step(face, &[&solid_shown]);
-    let one_face = match round_to_faces(st, f, i, &sb, sheet, solid, &face, trim, extend, false, round, warning) {
+    let one_face = match round_to_faces(st, f, i, &sb, sheet, solid, &face, trim, extend, false, round, size, warning) {
         Ok(true) => return Ok(()),
         Ok(false) => None,
         Err(e) if stopped(&e) => return Err(e),
@@ -2355,7 +2359,7 @@ fn round_to_solid_face(
         (None, Some(e)) => return Err(e),
         (None, None) => face,
     };
-    round_to_faces(st, f, i, &sb, sheet, solid, &faces, trim, extend, true, round, warning).map(|_| ())
+    round_to_faces(st, f, i, &sb, sheet, solid, &faces, trim, extend, true, round, size, warning).map(|_| ())
 }
 
 /// [`round_to_solid_face`] with `faces` (copied out of the solid, the face at `solid`'s point
@@ -2363,7 +2367,7 @@ fn round_to_solid_face(
 /// faces cut each other, are sewn and rounded, and the result is written to `st` (nothing is
 /// written where it is refused). `false`, and nothing written, where they are not sewn along whole
 /// edges and `partway` does not let the round end there.
-/// The trim's note ([`kernel::mutual_trim_noted`]) goes into `warning` only once the round builds.
+/// The trim's note ([`kernel::mutual_trim_to_blend`]) goes into `warning` only once the round builds.
 fn round_to_faces(
     st: &mut ModelState,
     f: &Feature,
@@ -2376,6 +2380,7 @@ fn round_to_faces(
     extend: bool,
     partway: bool,
     round: SeamBlend<'_>,
+    size: kernel::SeamSize,
     warning: &mut Option<String>,
 ) -> Result<bool> {
     let refused = |why: &str| {
@@ -2385,8 +2390,8 @@ fn round_to_faces(
             sheet.body, solid.body
         ))
     };
-    let (ts, tf, note) =
-        kernel::mutual_trim_noted(&sb.body, &faces.body, kernel::TrimKeep::Side(sheet.point.0), kernel::TrimKeep::Side(solid.point.0), extend)?;
+    let keeps = [kernel::TrimKeep::Side(sheet.point.0), kernel::TrimKeep::Side(solid.point.0)];
+    let (ts, tf, note) = kernel::mutual_trim_to_blend(&sb.body, &faces.body, keeps[0], keeps[1], extend, size, partway)?;
     let (ts, tf) = (Traced::step(ts, &[&sb.traced()]), Traced::step(tf, &[faces]));
     // Sewn along whole edges, every cut edge is sewn to the other's along all its length. A
     // surface narrower or wider than the faces leaves part of the longer cut edge free (the
@@ -2426,7 +2431,7 @@ fn round_to_faces(
 
 /// Mutual Trim: the body at `i` and `other` trimmed by each other (each keeping its picks), the
 /// kept pieces sewn into the first when `stitch`; their faces named after the faces they are
-/// pieces of.
+/// pieces of. `blend` is the size of the blend their seams are to take, where they are.
 fn mutual_trim(
     doc: &Document,
     st: &mut ModelState,
@@ -2436,6 +2441,7 @@ fn mutual_trim(
     keep_with: &[Vec3],
     stitch: bool,
     extend: bool,
+    blend: Option<kernel::SeamSize>,
     warning: &mut Option<String>,
 ) -> Result<()> {
     let j = st.bodies.iter().position(|b| b.name == other).ok_or_else(|| DocError::Unknown(format!("body `{other}`")))?;
@@ -2455,7 +2461,10 @@ fn mutual_trim(
         Some(m) => Traced::step(kernel::transform_matrix(&b.body, m)?, &[&b.traced()]),
         None => b.traced(),
     };
-    let (ta, tb, note) = kernel::mutual_trim_noted(&a.body, &shown.body, keeps, keeps_with, extend)?;
+    let (ta, tb, note) = match blend {
+        Some(size) => kernel::mutual_trim_to_blend(&a.body, &shown.body, keeps, keeps_with, extend, size, true)?,
+        None => kernel::mutual_trim_noted(&a.body, &shown.body, keeps, keeps_with, extend)?,
+    };
     note_once(warning, note);
     let (ta, tb) = (Traced::step(ta, &[&a.traced()]), Traced::step(tb, &[&shown]));
     if stitch {

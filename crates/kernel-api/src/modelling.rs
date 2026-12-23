@@ -76,6 +76,25 @@ pub enum ChamferSide {
     Angle(f64),
 }
 
+/// The round or bevel a trim's seams are to be blended by: Surface Fillet's or Surface Chamfer's
+/// size, one for every seam.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SeamSize {
+    /// A round of this radius, in millimetres.
+    Round(f64),
+    /// A bevel, as a chamfer of an edge reads its sizes: `distance` back along both faces, or
+    /// along the first face (the one facing up most, the other with `flip`) with `side` for the
+    /// other.
+    Bevel {
+        /// The setback, in millimetres.
+        distance: f64,
+        /// The second side of an unequal bevel.
+        side: Option<ChamferSide>,
+        /// The first face is the one facing down most.
+        flip: bool,
+    },
+}
+
 /// The chamfer of a thread's end, as the thread knows it: the cone through the circle
 /// `distance` in from the crest's circle on the end's flat face (out from it in a `bore`) and the
 /// circle `depth` down the crest's wall. Millimetres.
