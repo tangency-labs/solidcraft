@@ -5,16 +5,18 @@
 //! those checks, on one core. [`Checks`] detaches each check from the bodies it reads
 //! ([`kernel::detach_kept`]) and runs it on a thread of its own while the evaluation goes on. What the features after it produce stands only once it passes: their
 //! cache entries are held until then, and a refusal takes the evaluation back to the refused
-//! feature, which then fails with the check's error and warnings, as it did when the check ran
-//! in line. The results are the same either way; only the time differs.
+//! feature, which then ends as it did when the check ran in line: a fast build ("Certify
+//! geometry" off) whose check refused it is run once more certified ([`Failure::retry`]), and
+//! any other fails with the check's error and warnings. The results are the same either way;
+//! only the time differs.
 //!
 //! A window's evaluation does not wait for the checks still running when its last feature is
 //! done ([`Pending`], `Model::set_background_checks`): the results show at once, and the checks
 //! end beside the window. Their cache entries are held until then, a save keeps no model while
 //! they run, and the next evaluation waits for them first. A refusal marks the refused feature and
-//! every result after it stale and is carried into the next evaluation ([`Carried`]), which fails
-//! that feature, on the same inputs, with the check's error and warnings, as the evaluation that
-//! waited would have.
+//! every result after it stale and is carried into the next evaluation ([`Carried`]), which ends
+//! that feature, on the same inputs, as the evaluation that waited would have: run once more
+//! certified when its fast build was refused, else failed with the check's error and warnings.
 //!
 //! A window shows the checks as one operation with how far they are ([`Pending::progress`]) and a
 //! Cancel ([`Pending::cancel`]). A cancelled batch keeps nothing it found and holds no cache entry
@@ -61,6 +63,10 @@ pub(super) struct Failure {
     pub import_report: Option<Arc<kernel::ImportReport>>,
     pub repair: Option<Arc<kernel::RepairReport>>,
     pub ms: f64,
+    /// The refused bodies came from a fast build that a refusal in line runs once more certified
+    /// ("Certify geometry" off, no live preview): the feature is built again certified, as in
+    /// line, instead of failing with the check's error.
+    pub retry: bool,
 }
 
 /// A check that refused feature `index`'s bodies.
@@ -288,6 +294,8 @@ const MAX_OVERLAP_CHECKS: usize = 7;
 impl Checks {
     pub fn new(validation: kernel::Validation) -> Checks {
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        #[cfg(test)]
+        let cores = FORCED_CORES.get().unwrap_or(cores);
         let most = cores.saturating_sub(1).clamp(1, MAX_OVERLAP_CHECKS);
         Checks {
             on: validation == kernel::Validation::EachFeature && cores > 1,
@@ -364,6 +372,11 @@ impl Checks {
         failure: Failure,
         check: impl FnOnce() -> kernel::Result<()> + Send + 'static,
     ) -> kernel::Result<()> {
+        #[cfg(test)]
+        let check = {
+            let forced = refused_for_test();
+            move || forced.and_then(|()| check())
+        };
         self.cancel.check_started();
         // The thread the check runs on, held until it ends (or given back if it cannot start).
         // None is free while the checks of several bodies hold the rest: it runs here, as when
@@ -494,7 +507,14 @@ impl Checks {
             0,
             0,
             Saved::default(),
-            Failure { error: kernel::KernelError::Failed("test check".into()), warning: None, import_report: None, repair: None, ms: 0.0 },
+            Failure {
+                error: kernel::KernelError::Failed("test check".into()),
+                warning: None,
+                import_report: None,
+                repair: None,
+                ms: 0.0,
+                retry: false,
+            },
             move || loop {
                 if stop.is_stopped() {
                     return Err(kernel::KernelError::Failed("the check was stopped".into()));
@@ -522,6 +542,36 @@ impl Checks {
     fn ended(&self) -> bool {
         self.running.iter().all(|r| r.done.is_finished())
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: the cores [`Checks::new`] counts on this thread.
+    static FORCED_CORES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// For tests: the rigors at which this thread's feature checks refuse whatever they check.
+    static REFUSED_AT: std::cell::Cell<&'static [kernel::rigor::Rigor]> = const { std::cell::Cell::new(&[]) };
+}
+
+/// For tests: `f` with the feature checks of this thread's evaluations detached (`cores` over 1)
+/// or in line (1) whatever the machine has, and every check of bodies built at one of the rigors
+/// `refused` refusing them.
+#[cfg(test)]
+pub(super) fn with_checks_refused<R>(cores: usize, refused: &'static [kernel::rigor::Rigor], f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<usize>, &'static [kernel::rigor::Rigor]);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FORCED_CORES.set(self.0);
+            REFUSED_AT.set(self.1);
+        }
+    }
+    let _restore = Restore(FORCED_CORES.replace(Some(cores)), REFUSED_AT.replace(refused));
+    f()
+}
+
+/// The refusal [`with_checks_refused`] asks of a check made now, on the evaluation's thread.
+#[cfg(test)]
+pub(super) fn refused_for_test() -> kernel::Result<()> {
+    if REFUSED_AT.get().contains(&kernel::rigor::rigor()) { Err(kernel::KernelError::Failed("refused for a test".into())) } else { Ok(()) }
 }
 
 /// A check refusal an evaluation that did not wait for its checks left to the next one: the
@@ -668,7 +718,7 @@ mod tests {
     }
 
     fn failure() -> Failure {
-        Failure { error: KernelError::Failed(String::new()), warning: Some("kept".into()), import_report: None, repair: None, ms: 1.0 }
+        Failure { error: KernelError::Failed(String::new()), warning: Some("kept".into()), import_report: None, repair: None, ms: 1.0, retry: false }
     }
 
     fn entry(key: u64) -> CacheEntry {

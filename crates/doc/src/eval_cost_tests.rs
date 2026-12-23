@@ -7858,6 +7858,102 @@ fn a_round_too_large_is_refused_once_with_certify_geometry_off() {
     });
 }
 
+/// #34565: with "Certify geometry" off, a feature whose fast build the check refuses is run once
+/// more certified, whether the check runs in line (one core), beside the features after it
+/// (several cores), beside the window after the evaluation returned
+/// (`Model::set_background_checks`), or on the build a live preview recorded (#27101). The check
+/// beside the evaluation used to end the feature with the check's error instead. Where the check
+/// refuses the certified build too, the feature fails with its error after that one run.
+///
+/// solidcore has no small part known whose fast build alone its check refuses, so the check is
+/// made to refuse every build made at a rigor (`with_checks_refused`): refusing the fast ones, a
+/// feature with no error is one whose certified build was checked.
+#[test]
+fn a_fast_build_its_check_refuses_is_run_again_certified_wherever_the_check_runs() {
+    use super::overlap::with_checks_refused;
+    use kernel::rigor::Rigor;
+    kernel::rigor::following_designs(|| {
+        let mut plain = Document::new("block");
+        plain.certify_geometry = false;
+        block(&mut plain, "Block", Vec3::ZERO, [10.0, 10.0, 10.0]);
+        let (rounded, round) = with_feature(&plain, "Round", serde_json::json!({"type": "fillet", "edges": [[10.0, 5.0, 10.0]], "radius": "2"}));
+        // A feature after the round, evaluated beside its check: a 5 mm cube apart from the block.
+        let mut both = rounded.clone();
+        block(&mut both, "Cube", Vec3::new(20.0, 0.0, 0.0), [5.0, 5.0, 5.0]);
+        // The block less what an r 2 round takes off a 10 mm edge, (4 - pi) * 10, and the cube.
+        let part = 1000.0 - (4.0 - std::f64::consts::PI) * 10.0;
+        let built = |m: &Model, want: &[f64], route: &str| {
+            for r in &m.results {
+                assert_eq!(r.error, None, "{route}: {}", r.name);
+                assert!(!r.stale, "{route}: {}", r.name);
+            }
+            let mut got: Vec<f64> = m.state().bodies.iter().map(|b| kernel::measure(&b.body).unwrap().volume).collect();
+            got.sort_by(|a, b| b.total_cmp(a));
+            assert!(got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "{route}: {got:?}, want {want:?}");
+        };
+        // The window's: shown before the checks end, settled, evaluated again after a refusal.
+        let settled = |m: &mut Model, doc: &Document| {
+            for _ in 0..4 {
+                if !m.settle_feature_checks(true) {
+                    return;
+                }
+                assert!(m.is_stale());
+                m.evaluate(doc);
+            }
+            panic!("a refusal is evaluated again without end");
+        };
+        let mut before = Model::new();
+        before.evaluate(&plain);
+        // (a copy with a cache of its own: no route takes another's results)
+        let start = || {
+            let mut m = before.clone();
+            m.cache = Arc::new(std::sync::Mutex::new(super::EvalCache::default()));
+            m
+        };
+
+        const FAST: &[Rigor] = &[Rigor::Fast];
+        for (cores, route) in [(1, "in line"), (4, "beside the evaluation")] {
+            let mut m = start();
+            let work = counted(|| with_checks_refused(cores, FAST, || m.evaluate(&both)));
+            built(&m, &[part, 125.0], route);
+            assert_eq!(work.blends, 2, "{route}: the fast run and the certified one");
+            assert_eq!(work.detached_checks > 0, cores > 1, "{route}");
+        }
+        let mut shown = start();
+        shown.set_background_checks(true);
+        with_checks_refused(4, FAST, || {
+            shown.evaluate(&both);
+            settled(&mut shown, &both);
+        });
+        built(&shown, &[part, 125.0], "beside the window");
+        // OK after a live preview: the preview's build is taken and checked, its refusal is run
+        // again certified.
+        let mut ok = start();
+        let preview = previewed(&ok, &rounded);
+        ok.prime_also(&preview);
+        let work = counted(|| with_checks_refused(4, FAST, || ok.evaluate(&rounded)));
+        ok.unprime();
+        built(&ok, &[part], "OK after a preview");
+        assert_eq!((work.unchecked_builds_taken, work.blends), (1, 1), "the preview's build, then the certified run");
+
+        // Refused certified too: the check's error, after one certified run.
+        const EVERY: &[Rigor] = &[Rigor::Fast, Rigor::Certified];
+        for (cores, background) in [(1, false), (4, false), (4, true)] {
+            let mut m = start();
+            m.set_background_checks(background);
+            let work = counted(|| {
+                with_checks_refused(cores, EVERY, || {
+                    m.evaluate(&rounded);
+                    settled(&mut m, &rounded);
+                })
+            });
+            let error = m.result(round).and_then(|r| r.error.clone()).unwrap_or_default();
+            assert!(error.contains("refused for a test"), "{cores} cores, background {background}: {error}");
+            assert_eq!(work.blends, 2, "{cores} cores, background {background}: the fast run and the certified one");
+        }
+    });
+}
+
 /// A round the kernel refuses without naming a radius that fits does not make the document
 /// search for the largest radius that fits (#4282): the search cannot be guided then, and it
 /// blends every edge again for each of the sizes it tries. On the design of #4282 (a cube with

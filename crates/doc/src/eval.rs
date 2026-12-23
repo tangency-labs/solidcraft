@@ -7344,6 +7344,8 @@ impl<'a> ShapeIndex<'a> {
 /// state it started from), once its steps left their checks to its end: the first that fails is
 /// the feature's error, naming the body.
 fn check_kept(before: &ModelState, after: &ModelState) -> kernel::Result<()> {
+    #[cfg(test)]
+    overlap::refused_for_test()?;
     let prior = ShapeIndex::new(&before.bodies);
     for b in &after.bodies {
         if prior.contains(&b.body) {
@@ -12711,7 +12713,8 @@ impl Model {
         // SMLib's check of a feature's bodies runs on another thread while the features after it
         // are evaluated ([`overlap`]). Their results, and the cache entries held until every
         // check before them passed, stand only once those checks pass; a refusal takes the pass
-        // back to the refused feature, which then fails with the check's error, as it would have.
+        // back to the refused feature, which then ends as it would have in line: a fast build is
+        // run once more certified, any other fails with the check's error.
         let mut checks = overlap::Checks::new(validation);
         let has_capture = doc.has_capture_position_timeline();
         let mut stepper = CaptureStepper::new(doc, &base_vals);
@@ -12956,7 +12959,7 @@ impl Model {
                     &components,
                 );
                 // A check that refused this feature's bodies on these inputs after its evaluation
-                // returned: it fails as it would have failed there.
+                // returned: it ends as it would have ended there.
                 if let Some(c) = carried.as_ref().filter(|c| c.id == f.id && c.key == key.whole) {
                     checks.refuse(i, c.failure.clone());
                 }
@@ -13079,9 +13082,10 @@ impl Model {
                 // `Validation::Off` with its steps recorded ([`UncheckedBuild`], #27101): taken
                 // instead of built again, its bodies stamped with this evaluation's key, and
                 // checked beside the features after it as this evaluation's own build would be. A
-                // refusal takes the evaluation back here, and the feature fails with the check's
-                // error and warning, as it would have. Not where the checks run in line (one
-                // core), nor where the check could not run beside the evaluation.
+                // refusal takes the evaluation back here, and the feature ends as it would have:
+                // run again certified, or failed with the check's error and warning. Not where the
+                // checks run in line (one core), nor where the check could not run beside the
+                // evaluation.
                 let offered = if primed_unchecked.is_empty()
                     || !moved.is_empty()
                     || checks.refused_at(i).is_some()
@@ -13140,6 +13144,8 @@ impl Model {
                                 import_report: r.import_report.clone(),
                                 repair: r.repair.clone(),
                                 ms: r.ms,
+                                // Refused in line, OK's own build of it is run again certified.
+                                retry: feature_rigor(doc, f) == kernel::rigor::Rigor::Fast && self.preview == PreviewRigor::Off,
                             };
                             let name = f.name.clone();
                             let pool = checks.threads();
@@ -13327,6 +13333,15 @@ impl Model {
                 let mut apart: Option<(Vec<(String, kernel::KeptCheck)>, Vec<(ModelBody, bool)>)> = None;
                 let refused = checks.refused(i);
                 let was_refused = refused.is_some();
+                // A check that refused a fast build of it: the feature is run again certified, as
+                // the same refusal in line is, and ends with that run. Not once the evaluation is
+                // cancelled, as there.
+                let certify_refused = refused.as_ref().is_some_and(|x| x.retry) && !kernel::watch::cancelled() && !crate::progress::cancelled();
+                let refused = refused.filter(|_| !certify_refused);
+                // The fast build whose check a refusal would send to the certified run.
+                let mut fast_retry = false;
+                // The rigor of the run whose bodies stand, which their check keeps.
+                let mut ran_at = rigor;
                 // Capture the code only if the returned error matches the failed call.
                 // A recovered failure earlier in this feature is not the feature's error.
                 let mut kernel_error_code = None;
@@ -13362,6 +13377,9 @@ impl Model {
                         // A fast preview shows the fast run's refusal ([`Model::set_preview`]);
                         // a certified preview skips the failed fast pass ([`Model::set_preview_certified`]).
                         let (retry, start_at) = match (first, self.preview) {
+                            // The certified run of a fast build its check refused beside the
+                            // evaluation: the in-line retry's second run, nothing after it.
+                            _ if certify_refused => (Some(warning.clone()), kernel::rigor::Rigor::Certified),
                             (kernel::rigor::Rigor::Fast, PreviewRigor::Off) => (Some(warning.clone()), first),
                             (kernel::rigor::Rigor::Fast, PreviewRigor::FastOnly) => (None, first),
                             (kernel::rigor::Rigor::Fast, PreviewRigor::CertifiedDirect) => (None, kernel::rigor::Rigor::Certified),
@@ -13471,6 +13489,8 @@ impl Model {
                                     // A preview's refusal that the certified run would give again
                                     // is the feature's result: cached as any other.
                                     unretried &= !settled;
+                                    fast_retry = retry.is_some() && at == kernel::rigor::Rigor::Fast;
+                                    ran_at = at;
                                     // A certified run that fails without listing faces says less
                                     // than the fast run's refusal that listed them (a facts query
                                     // the proofs can't finish, C30): that refusal is the result.
@@ -13523,11 +13543,16 @@ impl Model {
                         import_report: import_report.clone(),
                         repair: repair.clone(),
                         ms: t0.elapsed().as_secs_f64() * 1000.0,
+                        retry: fast_retry,
                     };
                     let name = f.name.clone();
                     let pool = checks.threads();
                     let (after, inputs) = after;
-                    r = checks.start(i, f.id, key.whole, saved, failure, move || kernel::guard(&name, || run_kept(after, inputs, &pool)));
+                    // At the rigor the bodies were built at, as in line: a certified run's check
+                    // certifies.
+                    r = kernel::with_rigor(ran_at, || {
+                        checks.start(i, f.id, key.whole, saved, failure, move || kernel::guard(&name, || run_kept(after, inputs, &pool)))
+                    });
                 }
                 if r.is_ok() && cached.is_none() {
                     // Profiles picked by curves that no longer bound a profile exactly were found
