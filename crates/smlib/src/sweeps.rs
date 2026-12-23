@@ -101,7 +101,7 @@ impl WallClosing {
 
 /// The size of the profile's `part` that a wall leaning `draft` radians closes `depth` mm on.
 pub(crate) fn closing_size(part: ClosingPart, depth: f64, draft: f64) -> f64 {
-    let offset = depth * cad_geom::det::DetMath::det_tan(draft.abs());
+    let offset = cad_geom::extrude::draft_offset(depth, draft);
     if part == ClosingPart::Strip { 2.0 * offset } else { offset }
 }
 

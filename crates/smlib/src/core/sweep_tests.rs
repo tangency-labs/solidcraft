@@ -796,6 +796,29 @@ fn a_wall_that_closes_says_the_lowest_closing_and_what_builds() {
     }
 }
 
+/// solidcraft#36572: at the height a strip closes, its end wall closes and the corner at its foot
+/// reaches its other side. Whichever the kernel takes first, for any width beside the strip and any
+/// curve the outline starts at, it is the strip that closes: 0.2 wide and leaning in 45°, at 0.1.
+#[test]
+fn a_strip_is_named_wherever_its_outline_starts() {
+    for wide in [2.0, 10.0] {
+        for x in [0.0, 20.0] {
+            let corners = [[0.0, 0.0], [wide, 0.0], [wide, 20.0], [0.2, 20.0], [0.2, 40.0], [0.0, 40.0]].map(|[u, v]| [x + u, v, 0.0]);
+            for first in 0..corners.len() {
+                let mut outline: Vec<Curve> = corners.iter().zip(corners.iter().cycle().skip(1)).map(|(a, b)| line(*a, *b)).collect();
+                outline.rotate_left(first);
+                for lean in [0.25 * PI, 0.05] {
+                    let refused = extrude(&outline, Z, 10.0, lean, DraftCorner::Curvature, true);
+                    let at = format!("{wide} wide at {x} from curve {first}, leaning {lean}: {:?}", refused.as_ref().err());
+                    let Err(Error::Corner { why: CornerRefusal::WallCloses, closing: Some(c), .. }) = refused else { panic!("{at}") };
+                    assert_eq!(c.part, crate::sweeps::ClosingPart::Strip, "{at}");
+                    assert!((c.depth * lean.det_tan() - 0.1).abs() < 1e-6 && c.distance.is_some() && c.draft.is_some(), "{at}");
+                }
+            }
+        }
+    }
+}
+
 /// solidcraft#36572: of a stair's eight corner rounds, of radii 8 to 1 in the profile's order, the
 /// one of radius 1 closes first, though the kernel looks at it last: leaning in 45°, at 1.
 #[test]

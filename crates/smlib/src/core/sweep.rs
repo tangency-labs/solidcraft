@@ -388,7 +388,7 @@ fn first_closing(
         }
     }
     let slope = (angle / 180.0 * PI).abs();
-    let gentler = under((depth * slope.det_tan() / height.abs()).det_atan() * 180.0 / PI);
+    let gentler = under(cad_geom::extrude::draft_over(cad_geom::extrude::draft_offset(depth, slope), height) * 180.0 / PI);
     let draft = (gentler > 0.0 && matches!(build(height, gentler.copysign(angle)), Some(TaperExtrude::Solid(_)))).then_some(gentler);
     let part = match at.part {
         KPart::Strip => ClosingPart::Strip,

@@ -115,3 +115,42 @@ fn a_tapered_through_all_is_short_only_when_it_does_not_go_through() {
         assert_eq!(warning(&s).as_deref(), note, "{thick} mm");
     }
 }
+
+/// A session with sketch `S` of the closed polygons `loops`.
+fn sketched(loops: &[serde_json::Value]) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    for pts in loops {
+        run(&mut s, "sketch.line", json!({"points": pts, "closed": true}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// #36572: in the one sheet of a surface extrude a profile that runs the whole 10 mm must not hide
+/// one that closes at 1.9081 mm, and a refusal says which profile its distance was tried on.
+#[test]
+fn a_tapered_surface_extrude_reports_each_profile() {
+    let strip = json!([[0, 0], [0.2, 0], [0.2, 20], [0, 20]]);
+    let wide = json!([[5, 0], [10, 0], [10, 20], [5, 20]]);
+    let step = json!([[20, 0], [22, 0], [22, 20], [20.2, 20], [20.2, 40], [20, 40]]);
+    let extrude =
+        |s: &mut Session| s.execute("surface.extrude", &json!({"sketch": "S", "distance": 10, "taper": "-3 deg"})).map_err(|e| e.to_string());
+    let mut s = sketched(&[strip, wide.clone()]);
+    extrude(&mut s).unwrap();
+    let note = "the taper closes 1 of 2 profiles 1.908 mm from the start, short of the 10 mm asked for";
+    assert_eq!(warning(&s).as_deref(), Some(note));
+    let e = extrude(&mut sketched(&[wide, step])).unwrap_err();
+    assert!(e.contains("a distance of 1.9042 mm builds") && e.ends_with("(for profile 2 of 2 only)"), "{e}");
+}
+
+/// #36572: the distance a refusal names was tried on the outline that closes, not on the profile's
+/// holes, so with a hole it says so.
+#[test]
+fn a_refused_taper_of_a_profile_with_a_hole_names_the_outline() {
+    let step = json!([[0, 0], [10, 0], [10, 20], [0.2, 20], [0.2, 40], [0, 40]]);
+    let mut s = sketched(&[step, json!([[4, 5], [6, 5], [6, 7], [4, 7]])]);
+    let p = json!({"sketch": "S", "profiles": [{"point": [1, 1]}], "distance": 10, "taper": "-3 deg"});
+    let e = s.execute("solid.extrude", &p).unwrap_err().to_string();
+    assert!(e.contains("a distance of 1.9042 mm builds") && e.ends_with("(for one outline of the profile only)"), "{e}");
+}

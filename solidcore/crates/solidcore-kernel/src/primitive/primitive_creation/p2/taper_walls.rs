@@ -1721,14 +1721,25 @@ impl Sections<'_> {
 
     /// Refuses live wall `w` as [`TaperCornerRefusal::Apart`] at the corner of the piece it
     /// starts or ends at whose walls do not cross at `f`: where the continued curves part,
-    /// as at a tip drafted outward, which may be its end.
-    fn refuse_apart(&self, w: usize, f: f64) -> Result<Walls> {
+    /// as at a tip drafted outward, which may be its end. Two lines face to face that have come
+    /// together by `f`, within `tol`, do not cross for another reason: the strip between them has
+    /// closed, as where a reflex corner reaches the other side at the height the strip's end wall
+    /// closes at, and rounding takes it first (SolidCraft change, solidcraft#36572).
+    fn refuse_apart(&self, w: usize, f: f64, tol: f64) -> Result<Walls> {
         let p = at(&self.ins, w)?;
         let p = if self.at(p, f)?.is_some() {
             at(&self.outs, w)?
         } else {
             p
         };
+        let piece = at_ref(&self.pieces, p)?;
+        let (a, b) = (at_ref(self.walls, piece.a)?, at_ref(self.walls, piece.b)?);
+        if !a.arc && !b.arc && a.dir.dot(b.dir) < -1.0 + EFF_ZERO_SQRT {
+            let met = (b.start - a.start).dot(a.offset) / (a.offset - b.offset).dot(a.offset);
+            if met > 0.0 && met <= f + tol / self.h.length() {
+                return self.refuse_closing(p, met, ClosingPart::Strip);
+            }
+        }
         self.refuse(TaperCornerRefusal::Apart, p)
     }
 }
@@ -2167,7 +2178,7 @@ fn walls_closing_at_apexes(
                 0.0
             };
             let Some(mut len) = sections.length(w, f_cur, &mut start, hint)? else {
-                return sections.refuse_apart(w, f_cur);
+                return sections.refuse_apart(w, f_cur, tol);
             };
             let mut f_lo = f_cur;
             let mut f_hi = 1.0;
@@ -2179,7 +2190,7 @@ fn walls_closing_at_apexes(
                 let f = f_cur + (1.0 - f_cur) * f64::from(k) / f64::from(SECTION_STEPS);
                 let mut s = start;
                 let Some(l) = sections.length(w, f, &mut s, len)? else {
-                    return sections.refuse_apart(w, f);
+                    return sections.refuse_apart(w, f, tol);
                 };
                 if l <= 0.0 {
                     closes = true;
@@ -2206,7 +2217,7 @@ fn walls_closing_at_apexes(
                 let f = 0.5 * (f_lo + f_hi);
                 let mut s = start;
                 let Some(l) = sections.length(w, f, &mut s, len)? else {
-                    return sections.refuse_apart(w, f);
+                    return sections.refuse_apart(w, f, tol);
                 };
                 if l > 0.0 {
                     if f <= f_lo {
@@ -2257,7 +2268,7 @@ fn walls_closing_at_apexes(
             sections.at(w_in, f)?,
             sections.at(at(&sections.outs, w)?, f)?,
         ) else {
-            return sections.refuse_apart(w, f);
+            return sections.refuse_apart(w, f, tol);
         };
         let mut apex = 0.5 * (xa + xb);
         let pinch = apex + f * sections.h;

@@ -239,10 +239,11 @@ spline and conic sides the slope is approximate: the moved outline is a curve of
 within 2 % of the taper's offset (or 10 µm) of the true one, a curve that turns too much for
 that being cut into pieces first; where a curve bends tighter than the offset, the offset folds
 and is smoothed over. A taper steeper than the profile's details (a stroke, a curve or a gap
-narrower than it) is refused; where it is known, the refusal says how wide that part is, how far
-from the start it closes, and a distance and a taper that build. When an inward taper closes the
-whole profile before the far end, the body ends there and the feature's warning says how far it
-reached. A taper
+narrower than it) is refused. The refusal says as much as is known of how wide that part is, how
+far from the start it closes, a distance that builds and a taper that builds; with two sides,
+several profiles or a profile with holes it also says which part those are for. When an inward
+taper closes the whole profile before the far end, the body ends there and the feature's warning
+says how far it reached. A taper
 composes with a start offset (a drafted pocket that starts part way up a part): the offset moves
 the profile along the normal and the sides are drafted from there, so the profile is the section
 at the start whatever the offset. On a symmetric extrude the taper drafts both halves from the

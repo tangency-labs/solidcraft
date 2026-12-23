@@ -14999,15 +14999,16 @@ fn taper_short_note<'a>(tools: impl IntoIterator<Item = &'a Body>, start: Vec3, 
 }
 
 /// The kernel's refusal `e` of one profile's draft, saying what it was tried for where that is not
-/// the whole extrude (#36572): `side` of a two-sided one, profile `k` (from 0) of `of`. What the
-/// refusal says builds was built for that alone.
-fn refused_draft(e: DocError, side: Option<&str>, k: usize, of: usize) -> DocError {
-    let profile = (of > 1).then(|| format!("profile {} of {of}", k + 1));
-    let part = match (side, profile) {
-        (None, None) => return e,
-        (Some(side), None) => side.to_string(),
-        (None, Some(profile)) => format!("{profile} only"),
-        (Some(side), Some(profile)) => format!("{side}, {profile}"),
+/// the whole extrude (#36572): `side` of a two-sided one, profile `k` (from 0) of `regions`, one
+/// outline of a profile with holes. What the refusal says builds was built for that alone.
+fn refused_draft(e: DocError, side: Option<&str>, k: usize, regions: &[Region2]) -> DocError {
+    let profile = (regions.len() > 1).then(|| format!("profile {} of {}", k + 1, regions.len()));
+    let outline = regions.get(k).is_some_and(|r| !r.holes.is_empty()).then(|| "one outline of the profile".to_string());
+    let parts: Vec<String> = side.map(str::to_string).into_iter().chain(profile).chain(outline).collect();
+    let part = match parts.as_slice() {
+        [] => return e,
+        [side] if side == EACH_SIDE => side.clone(),
+        parts => format!("{} only", parts.join(", ")),
     };
     match e {
         DocError::Kernel(kernel::KernelError::Wrapper { call, error, note }) => {
@@ -15016,6 +15017,9 @@ fn refused_draft(e: DocError, side: Option<&str>, k: usize, of: usize) -> DocErr
         e => e,
     }
 }
+
+/// The sides of a symmetric extrude, which are alike: what builds on one builds on both.
+const EACH_SIDE: &str = "each side";
 
 /// The thin wall `r` of one closed chain of curves of `ss` (its outline the chain's outer side,
 /// `hole` its inner side) drafted by `taper` over `len` along `sign` times the normal of
@@ -23801,7 +23805,7 @@ fn feature_tools_with_constructor(
                             thin: None,
                         };
                         let tool = drafted_tool(&ss, r, &start_plane, (-a.abs(), b.abs()), b.signum(), taper, extent.corner, roles, &mut notes);
-                        tools.push(tool.map_err(|e| refused_draft(e, None, k, regions.len()))?);
+                        tools.push(tool.map_err(|e| refused_draft(e, None, k, &regions))?);
                     }
                     notes.extend(taper_short_note(tools.iter().map(|t| &t.body), start_plane.origin, n * b.signum(), taper, first_reach));
                     notes.extend(taper_short_note(tools.iter().map(|t| &t.body), start_plane.origin, n * a.signum(), taper2, second_reach));
@@ -23838,13 +23842,12 @@ fn feature_tools_with_constructor(
                                     thin: None,
                                 };
                                 let tool = drafted_tool(&ss, r, &start_plane, (0.0, reach.abs()), reach.signum(), taper, extent.corner, roles, notes);
-                                out.push(tool.map_err(|e| refused_draft(e, name, k, regions.len()))?);
+                                out.push(tool.map_err(|e| refused_draft(e, name, k, &regions))?);
                             }
                         }
                         Ok(out)
                     };
-                    // (Symmetric: the sides are alike, so what builds on the first builds on both.)
-                    let first_name = if extent.distance2.is_some() { "the first side only" } else { "each side" };
+                    let first_name = if extent.distance2.is_some() { "the first side" } else { EACH_SIDE };
                     let mut first = side(b, a, taper, first_name, &mut notes)?;
                     if let Some(((tb, (_, fi)), p)) = target
                         && !first.is_empty()
@@ -23865,7 +23868,7 @@ fn feature_tools_with_constructor(
                         )?;
                         cut_stops_short(*operation, at_body, &tb.name, warning);
                     }
-                    let second = side(a, b, taper2, "the second side only", &mut notes)?;
+                    let second = side(a, b, taper2, "the second side", &mut notes)?;
                     // (To a curved face the first side was cut back to it: the face ends it.)
                     if target.is_none() {
                         notes.extend(taper_short_note(first.iter().map(|t| &t.body), start_plane.origin, n * b.signum(), taper, first_reach));
@@ -23971,7 +23974,7 @@ fn feature_tools_with_constructor(
                             thin: thin_roles.as_ref(),
                         };
                         drafted_tool(&ss, r, &start_plane, (0.0, len), sign, taper, extent.corner, roles, &mut notes)
-                            .map_err(|e| refused_draft(e, None, k, regions.len()))
+                            .map_err(|e| refused_draft(e, None, k, &regions))
                     })
                     .collect::<Result<_>>()?;
                 // (To a curved face the tools run past it and are cut back to it.)
