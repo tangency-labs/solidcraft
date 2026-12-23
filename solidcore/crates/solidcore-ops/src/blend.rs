@@ -92,6 +92,7 @@ use solidcore::error::blend::BlendFailure;
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore::query::api_queries::point_distance;
+use solidcore::query::circle_edge::edge_circle;
 use solidcore::query::edge::edge_faces;
 use solidcore::surface::procedural_blend::chamfer::ChamferSize;
 use solidcore::surface::procedural_blend::convert::{definition_surface_afresh, face_definition};
@@ -2584,9 +2585,10 @@ fn mixed_saddle_passes(
 /// before the round it meets there. Each other asked edge is then what is left of it, the
 /// edges carrying its tag, rounded at its size in a second pass that is handed the faces the
 /// first made, so it meets the first rounds as one blend. An asked edge with nothing left is
-/// `dropped`. Two rounds coupled at a mitre or an overflowing end go first together. Where none goes
-/// first, or all do, the edges are rounded together as before. Every pass turns as `turn`. The
-/// result is `fresh`, untagged.
+/// `dropped`, or refused where no first round can have removed it ([`lost_round`]). Two rounds
+/// coupled at a mitre or an overflowing end go first together. Where none goes first, or all do,
+/// the edges are rounded together as before. Every pass turns as `turn`. The result is `fresh`,
+/// untagged.
 #[allow(clippy::too_many_arguments)] // the C API's overflow_first
 fn overflow_first(
     k: &mut Kernel,
@@ -2758,6 +2760,11 @@ fn overflow_first(
             }
         }
         if !left {
+            if matches!(section(sizes), Section::Round(_)) {
+                if let Some(refusal) = lost_round(k, b, edges, sizes, &goes_first, i)? {
+                    return Ok(Err(refusal));
+                }
+            }
             if let Some(flag) = dropped.get_mut(i) {
                 *flag = true;
             }
@@ -2780,6 +2787,54 @@ fn overflow_first(
     }
     untagged(&mut fresh)?;
     Ok(Ok(fresh))
+}
+
+/// The refusal where the rounds going first left nothing of `edges[i]` and no larger round can
+/// have removed it: it runs on tangentially into one of them (`goes_first`) whose radius is no
+/// smaller. That round only runs past its own end there, on its own faces carried straight on,
+/// which is not the ball rolling on along `edges[i]`, so the result would have the faces of
+/// `edges[i]` meeting that run-on with no blend of their own. An arc no wider than the round may
+/// still be removed: no ball of that size need roll along it. `None` where the edge may be
+/// dropped.
+///
+/// # Errors
+/// The kernel's, reading the edges; a cancel.
+fn lost_round(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    sizes: &[f64],
+    goes_first: &[bool],
+    i: usize,
+) -> solidcore::Result<Option<Error>> {
+    let (Some(&e), Some(&size)) = (edges.get(i), sizes.get(i)) else {
+        return Ok(None);
+    };
+    // asked under a rollback: the queries may build trim curves the edges lack
+    let next = b.with_rollback(
+        |t| chain_continuation(k, t, &[e], BAND_CHAIN_TANGENCY),
+        |_| false,
+    )?;
+    let Some((_, _, next)) = next else {
+        return Ok(None);
+    };
+    let outgrown = edges
+        .iter()
+        .zip(sizes)
+        .zip(goes_first)
+        .any(|((&f, &r), &first)| first && f == next && size <= r);
+    if !outgrown || edge_circle(k, b, e)?.is_some_and(|c| c.radius <= size) {
+        return Ok(None);
+    }
+    Ok(Some(Error::TooLarge {
+        size: 0.0,
+        kind: FitKind::Radius,
+        at: edge_point(k, b, e)?,
+        face: None,
+        why: None,
+        builds: false,
+        below: None,
+    }))
 }
 
 /// What the Roll-over's second pass asked on its own is asked ([`chain_alone`]).

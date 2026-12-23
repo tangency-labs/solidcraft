@@ -2194,3 +2194,53 @@ fn uneven_curvature_rounds_saved_by_0_69_0_are_said_and_rebuild_even() {
     assert!((rebuilt[0] - rebuilt[1]).abs() < 1e-6 * rebuilt[1], "mirror images: {rebuilt:?}");
     assert!((rebuilt[0] - saved[0]).abs() < 1e-3, "the even one was right: {rebuilt:?}");
 }
+
+/// The volume of the part of `fillet-narrow-round-left-sharp-0.69.0.sc` before its round. At
+/// height z it is `w(z)` wide and `l(z)` long. `w` is 30 up to z = 32, `62 - z` up to 37, then 25.
+/// The side runs from y = -0.85 at z = 9 to 19.15 at 30 (`l` is y + 4), turns on a round of
+/// radius 4.35 about (16, 33), so `l = 20 + sqrt(r^2 - u^2)` with u = 33 - z, and stands at
+/// y = 20.35 above.
+fn stepped_narrow_round_volume() -> f64 {
+    let r: f64 = 4.35;
+    let leaning = 30.0 * (3.15 * 21.0 + 20.0 / 21.0 * 441.0 / 2.0);
+    // int_0^3 and int_0^1 of sqrt(r^2 - u^2), and int_0^1 of u sqrt(r^2 - u^2)
+    let whole = (3.0 * 3.15 + r * r * (3.0 / r).det_asin()) / 2.0;
+    let first = ((r * r - 1.0).sqrt() + r * r * (1.0 / r).det_asin()) / 2.0;
+    let moment = (r * r * r - (r * r - 1.0) * (r * r - 1.0).sqrt()) / 3.0;
+    // 30 wide all along, less (1 - u) for u < 1
+    let narrow = 30.0 * (60.0 + whole) - (10.0 + first - moment);
+    let above = 108.0 * 24.35 + 25.0 * 24.35 * 19.0;
+    leaning + narrow + above
+}
+
+/// `fillet-narrow-round-left-sharp-0.69.0.sc` was saved by SolidCraft 0.69.0: a block whose side
+/// leans and turns upright on a narrow round, its end face cut back by a step that crosses the
+/// round, with the two edges of the leaning face and the round picked and rounded at 2.4. The
+/// leaning face's round ran on straight past its end and took all of the other picked edge,
+/// which was saved with no blend of its own. A ball of 2.4 rolls on round the 4.35 round, so
+/// that is no larger round removing the edge: the step is refused now, naming it. Opened, the
+/// body is said to have come out differently and is kept as saved; Undo shows it not rounded.
+#[test]
+fn a_narrow_rounds_edge_left_sharp_by_0_69_0_is_refused_by_name() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-narrow-round-left-sharp-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = volume(&mut opened);
+    assert!((saved - 24_587.698_588_929_587).abs() < 1e-6, "shown as 0.69.0 saved it: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("A came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    let why = opened.model.results.iter().find_map(|r| r.error.clone()).unwrap_or_default();
+    assert!(why.contains("larger than the faces beside its edges allow, at the edge at (15.000, 19."), "{why}");
+    let want = stepped_narrow_round_volume();
+    assert!((want - 24_626.138_587_5).abs() < 1e-6, "{want}");
+    let got = volume(&mut opened);
+    assert!(rel(got, want) < 1e-9, "{got} vs {want}");
+
+    // At 1 the ball fits along both edges, as before: each has its blend face.
+    let reply =
+        run(&mut opened, "solid.fillet", json!({"body": "A", "edges": [[15, 19.863, 31], [15, 9.15, 19.5]], "radius": 1, "tangent_chain": false}));
+    assert!(reply["warning"].is_null(), "{reply}");
+    assert_eq!(run(&mut opened, "model.faces", json!({"body": "A"}))["faces"].as_array().unwrap().len(), 12);
+}
