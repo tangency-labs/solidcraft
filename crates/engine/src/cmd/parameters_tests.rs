@@ -2025,7 +2025,16 @@ fn a_feature_on_a_failed_sketch_names_the_sketch() {
     run(&mut s, "solid.extrude", json!({"sketch": "Sketch2", "distance": 5, "operation": "new"}));
     assert!(rel(volume(&mut s), 40.0 * 20.0 * 5.0 + 500.0) < 1e-9);
 
-    let r = run(&mut s, "parameters.change", json!({"name": width, "expression": "-10"}));
+    let typed = expr_of(&mut s, &width);
+    // Typed as a parameter, the value is refused (#23248). A configuration row still opens on it.
+    let refused = err(&mut s, "parameters.change", json!({"name": width, "expression": "-10"}));
+    assert!(refused.contains("dimension value -10") && refused.contains("the values were not changed"), "{refused}");
+    assert_eq!(expr_of(&mut s, &width), typed);
+    run(&mut s, "config.configure", json!({"params": [width]}));
+    for value in ["-10", "-5"] {
+        run(&mut s, "config.row", json!({"name": value, "values": {format!("param:{width}"): value}}));
+    }
+    let r = run(&mut s, "config.activate", json!({"row": "-10"}));
     let sketch = feature_error(&s, "Sketch1").unwrap_or_default();
     assert!(sketch.contains("dimension value -10"), "{sketch}");
     let extrude = feature_error(&s, "Extrude1").unwrap_or_default();
@@ -2033,7 +2042,7 @@ fn a_feature_on_a_failed_sketch_names_the_sketch() {
     assert!(!extrude.contains("earlier in the timeline"), "{extrude}");
     assert_eq!((feature_error(&s, "Sketch2"), feature_error(&s, "Extrude2")), (None, None), "{r}");
     // Another failing value: its own error, not the earlier one from the cache.
-    run(&mut s, "parameters.change", json!({"name": width, "expression": "-5"}));
+    run(&mut s, "config.activate", json!({"row": "-5"}));
     let extrude = feature_error(&s, "Extrude1").unwrap_or_default();
     assert!(extrude.contains("dimension value -5"), "{extrude}");
     // The failed sketch renamed: its new name.
