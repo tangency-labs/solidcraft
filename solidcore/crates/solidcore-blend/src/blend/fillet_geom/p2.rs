@@ -1471,6 +1471,28 @@ fn rail_end_guesses(
         .chain(defaults.iter().skip(skip).copied())
 }
 
+/// Whether `at` lies on the edge of the edge use `eu` of `target`, within `tol` of its curve
+/// over its interval.
+///
+/// # Errors
+///
+/// Without the edge or its curve; those of the drop.
+fn on_edge_of(k: &Kernel, target: &Brep, eu: EdgeuseId, at: Point3, tol: f64) -> Result<bool> {
+    let e = eu1::edge(target, eu)?.ok_or_else(|| edge_use_without_edge(OP_RAIL_EU, eu))?;
+    let dropped = edge::curve(target, e)?
+        .ok_or_else(|| edge_without_curve(OP_RAIL_EU, e))?
+        .drop_point(
+            k,
+            &edge::interval(target, e)?,
+            at,
+            None,
+            BIG_DOUBLE,
+            None,
+            SolverOperation::Minimize,
+        )?;
+    Ok(dropped.success && dropped.distance <= tol)
+}
+
 /// The rail's point of `tsect`, the section where geometry `g`'s rail `rail_index` ends, on the
 /// rail's base surface.
 ///
@@ -4127,9 +4149,11 @@ impl FilletBrep {
     /// on the end face's tangent continuation past its side edge
     /// ([`side_edgeuse_across_end_face_run_on`]). A convex round takes material off up to the
     /// body's surface, the end face and its continuation; a concave round adds material up to
-    /// its end face's plane, which a face beyond does not bound. A chamfer keeps its End as
-    /// before, and so does a sheet's edge (no material to call it convex). `None` there, and
-    /// where a lookup fails: the run-on is then not taken, the path before #23834.
+    /// its end face's plane, which a face beyond does not bound. A chamfer's rail ends there
+    /// too, asked only (`chamfer`) where its end was found past the side edge on the edge's
+    /// line (SolidCraft #38235); a chamfer whose rail misses a curved side edge keeps its End
+    /// as before, and so does a sheet's edge (no material to call it convex). `None` there,
+    /// and where a lookup fails: the run-on is then not taken, the path before #23834.
     ///
     /// # Errors
     /// Only an unported or cancelled step's.
@@ -4146,6 +4170,7 @@ impl FilletBrep {
         solvers: &RailSolvers<'_>,
         g1: FilletGeomId,
         rail_index: usize,
+        chamfer: bool,
     ) -> Result<Option<FaceId>> {
         let mut find = || -> Result<Option<FaceId>> {
             let the_corner = corners.corner(corner)?;
@@ -4157,7 +4182,7 @@ impl FilletBrep {
             }
             let geom = self.geom(g1)?;
             match geom.fillet_solver() {
-                Some(id) if solvers.solver(id)?.chamfer.is_none() => {}
+                Some(id) if chamfer || solvers.solver(id)?.chamfer.is_none() => {}
                 _ => return Ok(None),
             }
             let Some(eu) = the_corner
@@ -4556,6 +4581,12 @@ impl FilletBrep {
             // side edge with no line to continue on holds the solve at that far end, which it
             // takes within its tolerance: a rail that misses the end by more than the corner's
             // runs past it there too.
+            // Nor is a chamfer's (SolidCraft #38235), found on the side edge's line past that
+            // end and off the edge between the rail's face and H: the end face's plane carried
+            // on past the smooth edge is not the part's surface there, and a chamfer ended on
+            // it left the material between that plane and H standing. Where the line runs on
+            // along that edge, the end found on it is the rail's.
+            let mut past_line_end = false;
             if found && !is_closed {
                 let slack = EFF_ZERO * (1.0 + ivl.length());
                 let far_is_max = edge::start_vertex(target, side_edge)? == cp_vertex;
@@ -4586,16 +4617,27 @@ impl FilletBrep {
                     let tol_deg =
                         crate::math::rad_to_deg(corners.corner(corner)?.tangency_tol_radians);
                     let rail_face = self.end_face_run_on_rail_face(
-                        k, target, corners, corner, solvers, g1, rail_index,
+                        k, target, corners, corner, solvers, g1, rail_index, past_far,
                     )?;
-                    let runs_on = match (far, rail_face) {
+                    let beyond = match (far, rail_face) {
                         (Some(far), Some(rail_face)) => {
                             crate::blend::blend_corner::end::side_edgeuse_across_end_face_run_on(
                                 k, target, side_eu1, far, rail_face, tol_deg,
                             )?
-                            .is_some()
                         }
-                        _ => false,
+                        _ => None,
+                    };
+                    let g1_solver = RailSolvers::geom_solver(self, g1)?;
+                    let runs_on = match beyond {
+                        Some(beyond) if solvers.solver(g1_solver)?.chamfer.is_some() => {
+                            let end = edge::curve(target, side_edge)?
+                                .ok_or_else(|| edge_without_curve(OP, side_edge))?
+                                .evaluate_point(k, edgeuse_parameter)?;
+                            let tol = corners.corner(corner)?.approx_tol_3d;
+                            past_line_end = !on_edge_of(k, target, beyond, end, tol)?;
+                            past_line_end
+                        }
+                        beyond => beyond.is_some(),
                     };
                     if (past_far && corners.corner(corner)?.roll_over) || runs_on {
                         found = false;
@@ -4653,7 +4695,14 @@ impl FilletBrep {
                 let mut run_on = None;
                 if next.is_none() {
                     let rail_face = self.end_face_run_on_rail_face(
-                        k, target, corners, corner, solvers, g1, rail_index,
+                        k,
+                        target,
+                        corners,
+                        corner,
+                        solvers,
+                        g1,
+                        rail_index,
+                        past_line_end,
                     )?;
                     next = match (far, rail_face) {
                         (Some(far), Some(rail_face)) => {

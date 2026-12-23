@@ -11,7 +11,8 @@
 //! the floor it runs along, built flush with the continued outer wall (#24779); a chamfer or
 //! round at a flush tab's foot built beside a rounded boss with chamfered feet (solidcore#3741);
 //! a blend that leaves a flat ring a hair wide beside a hole's rim or another blend, whichever
-//! way round the seams stand (SolidCraft #32350, #32351).
+//! way round the seams stand (SolidCraft #32350, #32351); a chamfer past the flat end of a
+//! leaning slot's wall, ended on the slot's round (SolidCraft #38235).
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)] // test helpers
 
 mod common;
@@ -3626,6 +3627,96 @@ fn a_rim_chamfer_near_the_short_face_s_height_is_the_executives_until_they_refus
                     );
                 }
             }
+        }
+    }
+}
+
+/// SolidCraft #38235: a 60 x 30 x 10 block with a slot 4 wide cut through it along y, its round
+/// ends' axes 5 either way of (30, 9) in the front plane, leaning up to the right by the angle of
+/// sine `sin` and cosine `cos`, or up to the left (`mirrored`). It cuts the top front edge in two.
+#[allow(clippy::disallowed_methods)] // the test's own set-up, not ops computing geometry
+fn block_cut_by_a_leaning_slot([sin, cos]: [f64; 2], mirrored: bool) -> Body {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::sweep::{extrude, Curve as Seg, DraftCorner};
+    use std::f64::consts::PI;
+    let side = if mirrored { -1.0 } else { 1.0 };
+    // the slot's own axes in the front plane: along it, and square to it, up
+    let (u, n) = ([side * cos, sin], [-side * sin, cos]);
+    let at = |a: f64, b: f64| {
+        let (x, z) = (a * u[0] + b * n[0], a * u[1] + b * n[1]);
+        [30.0 + x, 40.0, 9.0 + z]
+    };
+    let wall = |from: [f64; 3], to: [f64; 3]| Seg::Line {
+        start: from,
+        end: to,
+    };
+    // the half circle about the end at `a`, from the wall on the side `b` to the other one
+    let round = |a: f64, b: f64| Seg::Arc {
+        center: at(a, 0.0),
+        axis: [0.0, -side, 0.0],
+        reference: [b * n[0], 0.0, b * n[1]],
+        radius: 2.0,
+        start: 0.0,
+        end: PI,
+    };
+    let profile = [
+        wall(at(-5.0, -2.0), at(5.0, -2.0)),
+        round(5.0, -1.0),
+        wall(at(5.0, 2.0), at(-5.0, 2.0)),
+        round(-5.0, 1.0),
+    ];
+    let down = [0.0, -1.0, 0.0];
+    let slot = extrude(&profile, down, 50.0, 0.0, DraftCorner::default(), true).unwrap();
+    let block = make_box([0.0; 3], [60.0, 30.0, 10.0]).unwrap();
+    boolean(block, slot, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// SolidCraft #38235: both pieces of an edge a leaning slot cuts in two, chamfered together and
+/// one at a time. The low piece ends on the slot's upper wall, which the slot's round takes over
+/// from smoothly at z = 9 - 5 sin + 2 cos (9.638 at 15 degrees), over the chamfer's rail on the
+/// front (z = 8 for a chamfer of 2). The rail ends on the round, at x = 23.191. It was ended on the
+/// wall's plane carried on past the round, at x = 18.541 inside the part, and the wedge between the
+/// two was left standing: 1.637 too much. The high piece, whose rail passes from the round to the
+/// lower wall, was right.
+///
+/// The volumes are integrals over z of the slot's outline: with `a(z)` and `b(z)` where the slot
+/// begins and ends at height z (on a round's circle or on a wall), the slot takes `30 (b - a)`, and
+/// a chamfer `d` takes `(z - 10 + d) a(z)` from the low piece and `(z - 10 + d) (60 - b(z))` from the
+/// high one over `10 - d <= z <= 10`. At 15 degrees and 2 that is 16847.489276 less 48.670055 and
+/// 47.062267. The least fault, at 30 degrees and 2, was 0.000396 too much.
+#[test]
+fn a_chamfer_past_a_leaning_slot_s_flat_wall_ends_on_the_slot_s_round() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let (six, two) = (6.0_f64.sqrt(), 2.0_f64.sqrt());
+    // sin 15 = (sqrt 6 - sqrt 2) / 4, cos 15 = (sqrt 6 + sqrt 2) / 4, cos 30 = sqrt 3 / 2
+    let at_15 = [0.25 * (six - two), 0.25 * (six + two)];
+    let at_30 = [0.5, 0.5 * 3.0_f64.sqrt()];
+    let (low, high) = ([2.0, 0.0, 10.0], [58.0, 0.0, 10.0]);
+    for (lean, d, picks, want) in [
+        (at_15, 2.0, &[low, high][..], 16_751.756_954),
+        (at_15, 2.0, &[low][..], 16_798.819_221),
+        (at_15, 2.0, &[high][..], 16_800.427_009),
+        (at_15, 1.0, &[low, high][..], 16_823.397_167),
+        (at_15, 1.0, &[low][..], 16_835.041_275),
+        (at_30, 2.0, &[low, high][..], 16_867.687_689),
+        (at_30, 2.0, &[low][..], 16_918.545_681),
+    ] {
+        for mirrored in [false, true] {
+            let label = format!("sine {}, {d}, {picks:?}, mirrored {mirrored}", lean[0]);
+            let b = block_cut_by_a_leaning_slot(lean, mirrored);
+            let edges: Vec<usize> = picks
+                .iter()
+                .map(|&[x, y, z]| edge_at(&b, [if mirrored { 60.0 - x } else { x }, y, z]))
+                .collect();
+            let made = blend(&b, Blend::Chamfer, &edges, &[d], &[], Corners::Filled);
+            made.unwrap_or_else(|e| panic!("{label}: {e}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{label}: {report}");
+            let got = b.volume(1e-12).unwrap();
+            assert!(
+                (got - want).abs() <= 5e-5,
+                "{label}: volume {got}, want {want}"
+            );
         }
     }
 }
