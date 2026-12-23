@@ -22,7 +22,8 @@
 //!
 //! So each curve through `Q` is read clear of it: from a station on it one span, a parabola
 //! with the station's point and tangent, runs to `Q`, the longest of a halving run that is
-//! proved within the edge's tolerance of both surfaces over its length. A curve whose two
+//! proved within the edge's tolerance of both surfaces over its length, and its image in each
+//! surface's parameters within it of the span at every parameter. A curve whose two
 //! halves do not run straight on is cut at `Q`, one that ends there with another tangent than
 //! its span's is given the span, and the pieces are joined again by these tangents.
 
@@ -34,7 +35,7 @@ use super::{
 };
 use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
 use crate::query::curve_surface_gap::curve_surface_gap_bound_within;
-use crate::surface::surface::exact_pieces::{common_trim_interval, trim_unsnapped};
+use crate::surface::surface::exact_pieces::{certified_lift, common_trim_interval, trim_unsnapped};
 
 /// The longest end span tried, as a share of the half's chord.
 const LONGEST: f64 = 0.25;
@@ -298,7 +299,8 @@ fn runs_on(a: Vec3, b: Vec3, sine: f64) -> bool {
 /// `curves` from their parameter `far` towards `near` as far as `reach` from `contact`, and from
 /// there on one span to it: a parabola in 3D with the curve's point and tangent there, dropped
 /// onto each surface for the UV curves; with the bound proved on the span's distance from both
-/// `supports` and the direction it runs on in past the point. `None` where that is not within `tol`.
+/// `supports` and from its UV curves' images there, parameter by parameter, and the direction it
+/// runs on in past the point. `None` where that is not proved within `tol`.
 ///
 /// # Errors
 ///
@@ -407,23 +409,43 @@ fn half_to(
         spans.push(uv);
     }
 
-    // the three curves joined alike
+    // the three curves joined alike, and where the span lies in the 3D one
     let mut joined = Vec::with_capacity(3);
+    let mut span_at = None;
     for (rest, span) in rests.iter().zip(&spans) {
         let (Some(rest), Some(span)) = (b_spline_part(rest)?, b_spline_part(span)?) else {
             return Ok(None);
         };
         let mut segments = if at_start { [span, rest] } else { [rest, span] };
-        let curve = as_found_unless_defect(BSplineCurve::create_by_joining(&mut segments, None))?;
-        let Some(curve) = curve else {
+        let made = BSplineCurve::create_by_joining_with_breaks(&mut segments, None);
+        let Some((curve, breaks)) = as_found_unless_defect(made)? else {
             return Ok(None);
         };
+        let [first, seam, last] = breaks[..] else {
+            return Ok(None);
+        };
+        let (from, to) = if at_start {
+            (first, seam)
+        } else {
+            (seam, last)
+        };
+        span_at.get_or_insert_with(|| Extent1d::from_min_max(from, to));
         joined.push(Curve::from(curve));
     }
-    let direction = contact - middle;
-    Ok(<Curves>::try_from(joined)
-        .ok()
-        .map(|half| (half, worst, direction)))
+    let (Ok(half), Some(span_at)) = (<Curves>::try_from(joined), span_at) else {
+        return Ok(None);
+    };
+    // The drop measured its UV curves at samples: their images are proved here, as they are
+    // joined, against the 3D curve at the same parameters.
+    let [c3, uv1, uv2] = &half;
+    for ((surface, _), uv) in supports.into_iter().zip([uv1, uv2]) {
+        let lift = certified_lift(k, surface, uv, c3, span_at, tol);
+        let Some(lift) = as_found_unless_defect(lift)? else {
+            return Ok(None);
+        };
+        worst = max2(worst, lift);
+    }
+    Ok(Some((half, worst, contact - middle)))
 }
 
 #[cfg(test)]
@@ -528,17 +550,12 @@ mod tests {
                 let uv = uvs[i].as_ref().unwrap().natural_interval();
                 assert_eq!([uv.min(), uv.max()], [ivl.min(), ivl.max()]);
             }
-            for j in 0..=64 {
-                let t = ivl.evaluate(f64::from(j) / 64.0);
-                let at = c.evaluate_point(&k, t).unwrap();
-                for (surface, uvs) in [
-                    (&saddle, &turned.surface1_uv_curves),
-                    (&plane, &turned.surface2_uv_curves),
-                ] {
-                    let uv = uvs[i].as_ref().unwrap().evaluate_point(&k, t).unwrap();
-                    let lifted = surface.evaluate_point(&k, Point2::new(uv.x, uv.y)).unwrap();
-                    assert!(distance(lifted, at) < tol, "{lifted:?} {at:?}");
-                }
+            for (surface, uvs) in [
+                (&saddle, &turned.surface1_uv_curves),
+                (&plane, &turned.surface2_uv_curves),
+            ] {
+                let lift = certified_lift(&k, surface, uvs[i].as_ref().unwrap(), c, ivl, tol);
+                assert!(lift.is_ok(), "{lift:?}");
             }
         }
 

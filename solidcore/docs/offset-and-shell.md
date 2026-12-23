@@ -532,7 +532,8 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   pieces by their end tangents put the turn back into the edge. Where both faces' images of the
   vertex agree within the edge's tolerance, each intersection curve through them is therefore read
   clear of Q: a parabolic span from a station on the curve to Q, the longest, halving from a
-  quarter of the curve's half, that is proved within that tolerance of both surfaces. A curve
+  quarter of the curve's half, that is proved within that tolerance of both surfaces, its UV
+  curves' images included (`certified_lift`, at equal parameters). A curve
   whose halves do not run straight on through Q along these spans is cut there, one that ends
   there along another tangent takes its span, and the pieces that continue one another are joined.
   Where a span is not proved, the curve stays as it was, and the result is judged as before.
