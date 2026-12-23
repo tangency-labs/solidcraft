@@ -3572,6 +3572,62 @@ fn transform_stretch_refuses_only_the_dimensions_it_changes() {
     assert!(err.contains("dimension") && err.contains("factor"), "{err}");
 }
 
+/// The Sketch Scale command scales a text as a unit, as Transform and Move take it, instead of
+/// refusing its outline points as projected. The text stays one editable text.
+#[test]
+fn scale_scales_a_text_as_a_unit() {
+    let mut s = new_sketch();
+    let r = run(&mut s, "sketch.text", json!({"text": "I", "at": [10, 0], "height": 10}));
+    let link = r["link"].as_str().unwrap().to_string();
+    let curves = ids(&r["curves"]);
+    let line = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 30], [10, 30]]}))["curves"])[0].clone();
+    let before = s.doc.to_json();
+    // Three times as big about (10, -10): the baseline start (10, 0) goes to (10, 20).
+    let mut picked = curves.clone();
+    picked.push(line.clone());
+    let out = run(&mut s, "sketch.scale", json!({"entities": picked, "factor": 3, "base": [10, -10]}));
+    assert_eq!(ids(&out["curves"]).len(), picked.len(), "{out}");
+    let sk = sketch(&s);
+    let Some(LinkSource::Text { at, height, angle, .. }) = sk.link(&link).map(|l| l.source.clone()) else {
+        panic!("the text keeps its link: {:?}", sk.links);
+    };
+    assert!(at.dist(Vec2::new(10.0, 20.0)) < 1e-9, "{at:?}");
+    assert!(close(height, 30.0) && close(angle, 0.0), "{height} {angle}");
+    let end = sk.point(sk.resolve_point(&format!("{line}.end")).unwrap()).unwrap();
+    assert!(end.dist(Vec2::new(10.0, 110.0)) < 1e-9, "the line scales with the text: {end:?}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before, "one undo restores the text");
+}
+
+/// A picked text's points move with it, so a driving dimension from one of them to other picked
+/// geometry scales as any dimension inside the selection does, and one to geometry that stays is
+/// let go. Left as it was, the solve pulled the picked geometry back.
+#[test]
+fn a_dimension_on_a_scaled_texts_point_scales_or_is_let_go() {
+    for (cmd, base) in [("sketch.scale", "base"), ("sketch.transform", "center")] {
+        let mut s = new_sketch();
+        let r = run(&mut s, "sketch.text", json!({"text": "I", "at": [10, 0], "height": 10}));
+        let link = r["link"].as_str().unwrap().to_string();
+        let (t, at) = sketch(&s).points.iter().find(|q| q.link.as_deref() == Some(link.as_str())).map(|q| (q.id.clone(), q.pos)).unwrap();
+        run(&mut s, "sketch.line", json!({"points": [[40, 0], [40, 10]], "ids": ["picked"]}));
+        run(&mut s, "sketch.line", json!({"points": [[60, 0], [60, 10]], "ids": ["left"]}));
+        run(&mut s, "sketch.dimension", json!({"entities": [t.clone(), "picked.start"], "type": "horizontal"}));
+        run(&mut s, "sketch.dimension", json!({"entities": [t.clone(), "left.start"], "type": "horizontal"}));
+        assert_eq!(sketch(&s).constraints.len(), 2, "{cmd}");
+        let mut picked = ids(&r["curves"]);
+        picked.push("picked".into());
+        let mut p = json!({"entities": picked, "factor": 3});
+        p.as_object_mut().unwrap().insert(base.into(), json!([0, 0]));
+        let out = run(&mut s, cmd, p);
+        assert_eq!(out["sketch"]["solved"], true, "{cmd}: {out}");
+        let sk = sketch(&s);
+        let start = sk.point(sk.resolve_point("picked.start").unwrap()).unwrap();
+        assert!(start.dist(Vec2::new(120.0, 0.0)) < 1e-6, "{cmd}: {start:?}");
+        let values: Vec<f64> = sk.constraints.iter().filter_map(|c| c.kind.value()).collect();
+        assert!(values.len() == 1 && close(values[0].abs(), 3.0 * (40.0 - at.x).abs()), "{cmd}: {values:?}");
+    }
+}
+
 /// #14411: Scale takes the driving dimensions of what it scales with it, as Transform does: a
 /// 40 × 20 rectangle filleted r5, scaled 2× about the origin, is 80 × 40 with r10 corners, not a
 /// skewed shape the solver bent to keep the old radius.
@@ -4165,6 +4221,151 @@ fn a_reversed_spline_runs_the_other_way_along_the_same_path() {
         assert!(s.execute("sketch.spline.reverse", &json!({"curve": id})).is_err(), "{id} is refused");
     }
     assert_eq!(sketch(&s), unchanged, "refusals change nothing");
+}
+
+#[test]
+fn text_curvature_synthetic_arch_extrudes_as_one_closed_body() {
+    use cad_values::Seg2;
+    // Independent narrow arch: R(1/2)=0.015²/72, below the unchanged
+    // box-diagonal/10000 minimum. Close it with its baseline as a glyph region.
+    for scale in [1.0, 4.0, 16.0] {
+        let points = [Vec2::ZERO, Vec2::new(12.0, 12.0) * scale, Vec2::new(0.02, 12.0) * scale, Vec2::new(12.0, 0.0) * scale];
+        let build = |segments: Vec<Seg2>| {
+            let mut s = new_sketch();
+            let mut first = None;
+            let mut previous = None;
+            for segment in segments {
+                // Share the actual end point, rather than asking profile discovery to
+                // infer joints among several almost coincident ends at the sharp tip.
+                let start = previous.as_ref().map_or_else(|| json!([segment.start().x, segment.start().y]), |id: &String| json!(format!("{id}.end")));
+                let created = match segment {
+                    Seg2::Line { b, .. } => run(&mut s, "sketch.line", json!({"points":[start,[b.x,b.y]],"connect":false})),
+                    Seg2::Cubic { p1, p2, p3, .. } => run(
+                        &mut s,
+                        "sketch.spline.control_point",
+                        json!({"points":[start,[p1.x,p1.y],[p2.x,p2.y],[p3.x,p3.y]],"degree":3,"connect":false}),
+                    ),
+                    _ => panic!("unexpected synthetic outline segment"),
+                };
+                let id = created["curves"][0].as_str().unwrap().to_string();
+                first.get_or_insert_with(|| id.clone());
+                previous = Some(id);
+            }
+            run(&mut s, "sketch.line", json!({"points":[format!("{}.end",previous.unwrap()),format!("{}.start",first.unwrap())],"connect":false}));
+            assert_eq!(profiles(&s).len(), 1, "the synthetic outline is a connected closed profile");
+            run(&mut s, "sketch.finish", json!({}));
+            s
+        };
+        let [p0, p1, p2, p3] = points;
+        let mut original = build(vec![Seg2::Cubic { p0, p1, p2, p3 }]);
+        assert!(original.execute("solid.extrude", &json!({"distance":"0.75 in","operation":"new","exact_regions":true})).is_err());
+        let segments = solidcraft_geom::cubic_cleanup_corners(points, 12.0 * scale / 500.0, 2e-4, &[], solidcraft_geom::TextCorner::Pointed)
+            .expect("bounded corner");
+        let mut repaired = build(segments);
+        run(&mut repaired, "solid.extrude", json!({"distance":"0.75 in","operation":"new","exact_regions":true}));
+        let m = run(&mut repaired, "inspect.measure", json!({}));
+        assert_eq!(m["bodies"].as_array().unwrap().len(), 1);
+        assert_eq!(m["bodies"][0]["closed"], true);
+        assert!(m["bodies"][0]["volume_mm3"].as_f64().unwrap() > 0.0);
+    }
+}
+
+/// Two letters of `text-tight-curves.otf`, whose capitals are 700 units high. In units of the
+/// font, by Green's theorem over the outlines it was drawn with, J is 124586 and M 265221.75 in
+/// area; both have curves with a radius below the smallest the kernel promises to take.
+const TIGHT_J: f64 = 124_586.0;
+const TIGHT_M: f64 = 265_221.75;
+
+fn tight_font() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/text-tight-curves.otf")
+}
+
+/// The volume of `area` font units, `height` mm high and 3 mm deep.
+fn tight_volume(area: f64, height: f64) -> f64 {
+    area * (height / 700.0).det_powi(2) * 3.0
+}
+
+/// Each body's faces and volume, largest first.
+fn faces_and_volumes(s: &Session) -> Vec<(usize, f64)> {
+    let mut out: Vec<_> = s.model.state().bodies.iter().map(|b| (b.body.face_count(), solidcraft_kernel::measure(&b.body).unwrap().volume)).collect();
+    out.sort_by(|a, b| b.1.total_cmp(&a.1));
+    out
+}
+
+/// The kernel takes these letters as the font draws them, tight curves and all, so they get no
+/// corner: a side face for each of J's six segments, one for each of M's thirteen, and two caps.
+/// At 5 mm, the default height, a corner on J would be too small for the sketch to keep.
+#[test]
+fn a_letter_the_kernel_takes_as_drawn_gets_no_corners() {
+    for (letter, height, area, faces) in [("J", 5.0, TIGHT_J, 8), ("M", 19.05, TIGHT_M, 15)] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.text", json!({"text": letter, "at": [0, 0], "height": height, "font": tight_font()}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 3, "operation": "new"}));
+        let got = faces_and_volumes(&s);
+        assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), [faces], "{letter} {height}");
+        let want = tight_volume(area, height);
+        assert!((got[0].1 - want).abs() < 1e-6 * want, "{letter} {height}: {} (want {want})", got[0].1);
+    }
+}
+
+/// At 3 and 5 mm the kernel refuses M as drawn. The diagonal dips past the foot of the letter and
+/// hooks back across the foot's own line, with its tightest spot past the crossing: a corner
+/// there leaves the crossing in, so the cut has to start before it. The letter is one body.
+#[test]
+fn a_letter_with_a_hook_past_its_foot_extrudes_as_one_body() {
+    for height in [3.0, 5.0] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.text", json!({"text": "M", "at": [0, 0], "height": height, "font": tight_font()}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 3, "operation": "new"}));
+        let got = faces_and_volumes(&s);
+        assert_eq!(got.len(), 1, "{height}: {got:?}");
+        // the corners stay within a five-hundredth of the height of a few short stretches
+        let want = tight_volume(TIGHT_M, height);
+        assert!((got[0].1 - want).abs() < 1e-3 * want, "{height}: {got:?} (want {want})");
+    }
+}
+
+/// `text-tight-curves-0.69.0.sc` was saved by SolidCraft 0.69.0 from a 5 mm J and a 19.05 mm M of
+/// `text-tight-curves.otf`, extruded 3 mm. Its saved bodies are left out here and its text is
+/// pointed at the font, so the sketch and the bodies are made again: they come out as 0.69.0 made
+/// them, with the same faces.
+#[test]
+fn letters_saved_by_0_69_0_with_tight_curves_open_with_the_same_faces() {
+    use std::io::{Read as _, Write as _};
+    let saved = std::fs::read(tight_font().with_file_name("text-tight-curves-0.69.0.sc")).unwrap();
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&saved)).unwrap();
+    let mut out = std::io::Cursor::new(Vec::new());
+    let mut zip = zip::ZipWriter::new(&mut out);
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).unwrap();
+        let name = entry.name().unwrap().to_string();
+        if name.starts_with("cache/") {
+            continue;
+        }
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).unwrap();
+        if name == "document.json" {
+            let text = String::from_utf8(data).unwrap();
+            assert_eq!(text.matches(r#""/tmp/sc-fonts/tight.otf""#).count(), 2);
+            data = text.replace(r#""/tmp/sc-fonts/tight.otf""#, &json!(tight_font()).to_string()).into_bytes();
+        }
+        zip.start_file(name, zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated)).unwrap();
+        zip.write_all(&data).unwrap();
+    }
+    zip.finish().unwrap();
+    let path = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-tight-text-{}.sc", std::process::id()));
+    std::fs::write(&path, out.into_inner()).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let _ = std::fs::remove_file(&path);
+    assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()));
+    let got = faces_and_volumes(&s);
+    assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), [15, 8], "{got:?}");
+    for ((_, volume), want) in got.iter().zip([tight_volume(TIGHT_M, 19.05), tight_volume(TIGHT_J, 5.0)]) {
+        assert!((volume - want).abs() < 1e-6 * want, "{volume} (want {want})");
+    }
 }
 
 #[test]
@@ -7104,6 +7305,18 @@ fn fillet_releases_an_offsets_corners_keeping_its_distance() {
     assert_eq!(c["sketch"]["solved"], json!(true), "{c}");
     assert_eq!(ids(&c["offset_released"]).len(), 4, "{c}");
     assert!(sketch(&s).offsets.is_empty());
+}
+
+/// #35305: Trim of a spline's offset is refused, and the refusal names the command that lets it
+/// through, Break Offset Association.
+#[test]
+fn trim_refusal_on_an_offset_output_names_break_offset_association() {
+    let mut s = new_sketch();
+    let spline =
+        ids(&run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [6, 12], [14, 8], [20, 0]], "connect": false}))["curves"])[0].clone();
+    let output = ids(&run(&mut s, "sketch.offset", json!({"curves": [spline], "distance": "1 mm", "side": [10, 30]}))["curves"])[0].clone();
+    let e = s.execute("sketch.trim", &json!({"curve": output, "at": [10, 12]})).unwrap_err().to_string();
+    assert!(e.contains("break the offset association") && e.contains("sketch.offset.break"), "{e}");
 }
 
 /// #2874, #8903: an offset this PR does not release keeps its association, so Fillet and

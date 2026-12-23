@@ -235,6 +235,27 @@ fn delete_a_fillet() {
 }
 
 #[test]
+fn offset_history_ignores_cylinder_tessellation_phase() {
+    let input = cylinder(Vec3::ZERO, Vec3::Z, 1.0, 2.0).unwrap();
+    let result = crate::transform(&input, Vec3::ZERO, Vec3::ZERO, Vec3::Z, std::f64::consts::PI / 7.0).unwrap();
+    let original = History::identity(&input);
+    // Rotation about its axis preserves the radius-1 cylinder and both caps:
+    // all three faces have exactly zero separation, hence zero offset origins.
+    // The rotation shifts the angular phase of the reference mesh. Chords from
+    // different phases do not coincide, so a triangle centroid can be farther
+    // than 0.5e-7 from the other mesh despite lying on the same exact support.
+    // Refining that mesh changes the old classification as its sagitta shrinks.
+    let h = crate::offset_backend::with_offsets(&result, &input, original.clone(), 1e-7).unwrap();
+    assert_eq!(h.faces.len(), 3);
+    for (actual, expected) in h.faces.iter().zip(&original.faces) {
+        assert_eq!(actual.origins, expected.origins);
+        assert_eq!(actual.change, Change::Kept);
+    }
+    let offsets = h.faces.iter().filter(|f| matches!(f.origins.as_slice(), [FaceOrigin::Offset { .. }])).count();
+    assert_eq!(offsets, 0);
+}
+
+#[test]
 fn shell_lines_the_walls_with_offsets() {
     let b = cube();
     let top = Vec3::new(20.0, 15.0, 20.0);
@@ -313,6 +334,104 @@ fn draft_tilts_faces() {
     let r = crate::draft(&l, &[wall], &Plane::XY, Vec3::Z, 5f64.to_radians()).unwrap();
     let h = verified(&r, &l, Reach { made: 0.0, moved: 2.0 });
     assert_eq!(with(h, &[face(face_at(&l, wall))]).len(), 1);
+}
+
+/// One turn of a square-section spring about Z, right-handed: the section r 9 to 11, 2 high about
+/// z = 0 at the start (+X), pitch 8. Its four helical walls are each stored as two faces that meet at
+/// the half turn (-X), where the section's centre is at z = 4 (#11377).
+fn square_section_spring() -> Body {
+    let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let section = Region2 {
+        outer: Loop2::polygon(&[Vec2::new(9.0, -1.0), Vec2::new(11.0, -1.0), Vec2::new(11.0, 1.0), Vec2::new(9.0, 1.0)]),
+        holes: Vec::new(),
+    };
+    crate::sweep_helix(&xz, &section, Vec3::ZERO, Vec3::Z, 8.0, 1.0).unwrap()
+}
+
+/// A square-section spring's outer cylindrical wall must move radially outwards (#11377).
+#[test]
+fn offset_outer_wall_of_square_section_spring() {
+    let spring = square_section_spring();
+    // Halfway round the turn, the section centre is at z = pitch / 2.
+    let pick = Vec3::new(-11.0, 0.0, 4.0);
+    assert!(spring.face_within(pick, 1e-3).unwrap().is_some(), "outer wall selection");
+    for distance in [1.0, 2.0, 3.0, 6.6] {
+        let moved = crate::offset_faces(&spring, &[pick], distance).unwrap();
+        crate::validation::check_kept(&moved).unwrap();
+        // Integrating the 2 mm high radial section over one turn gives
+        // V = 2 * pi * (R^2 - r^2), independently of pitch; R = 11 + distance.
+        let radius = 11.0 + distance;
+        let want = 2.0 * std::f64::consts::PI * (radius * radius - 9.0 * 9.0);
+        // Keep the original 2 mm regression's bound unchanged. For the added
+        // sizes, boundary area is at most 2*pi*(R²-r²) + 16*(R-r)
+        // + 4*pi*(R+r) + 4*(R-r) < 2000 mm², using
+        // sqrt(r² + (pitch/TAU)²) <= r + pitch/TAU on each helicoid.
+        // The construction's 8e-4 mm surface certificate then permits 1.6 mm³.
+        let bound = if distance == 2.0 { 0.8 } else { 1.6 };
+        assert!((volume(&moved) - want).abs() < bound, "volume {}, expected {want}", volume(&moved));
+    }
+}
+
+/// The spring's inner cylindrical wall moves in towards the axis (#11377).
+#[test]
+fn offset_inner_wall_of_square_section_spring() {
+    let spring = square_section_spring();
+    let pick = Vec3::new(-9.0, 0.0, 4.0);
+    assert!(spring.face_within(pick, 1e-3).unwrap().is_some(), "inner wall selection");
+    for distance in [1.0, 3.0] {
+        let moved = crate::offset_faces(&spring, &[pick], distance).unwrap();
+        crate::validation::check_kept(&moved).unwrap();
+        // The section 2 mm high from r = 9 - distance to 11, over one turn: V = 2 * pi * (11² - r²).
+        let radius = 9.0 - distance;
+        let want = 2.0 * std::f64::consts::PI * (11.0 * 11.0 - radius * radius);
+        // The boundary area is under the 2000 mm² the outer wall's test allows (the body is inside
+        // its largest), so the 8e-4 mm surface certificate permits 1.6 mm³ here too.
+        assert!((volume(&moved) - want).abs() < 1.6, "volume {}, expected {want}", volume(&moved));
+    }
+}
+
+/// The spring's upper flank, a helicoid in two half-turn faces, moves along its normal (#11377).
+#[test]
+fn offset_upper_flank_of_square_section_spring() {
+    let spring = square_section_spring();
+    // A quarter and three quarters round, 1 mm over the section's centre: one point on each half.
+    let picks = [Vec3::new(0.0, 10.0, 3.0), Vec3::new(0.0, -10.0, 7.0)];
+    for pick in picks {
+        assert!(spring.face_within(pick, 1e-3).unwrap().is_some(), "flank selection");
+    }
+    let distance = 1.0;
+    let moved = crate::offset_faces(&spring, &picks, distance).unwrap();
+    crate::validation::check_kept(&moved).unwrap();
+    // The flank is z = c φ + 1, c = pitch / 2π. Its unit normal at radius r is (-c, r) / s along φ
+    // and z, s = √(r² + c²), so the point `distance` d along it is at R² = r² + (d c / s)², turned
+    // back by atan(d c / (r s)) and up by d r / s. It stands h(R) = d r / s + c atan(d c / (r s))
+    // over the old flank at its own radius and angle, whatever that angle, and the ends stay on
+    // their radial planes. V = 2π ∫ (2 + h(R)) R dR over 9 <= R <= 11, by Simpson's rule (h is
+    // smooth: 200 steps leave far less than the bound below).
+    let c = 8.0 / std::f64::consts::TAU;
+    let height = |outer: f64| {
+        let mut r = outer;
+        for _ in 0..60 {
+            r = (outer * outer - distance * distance * c * c / (r * r + c * c)).sqrt();
+        }
+        let s = (r * r + c * c).sqrt();
+        2.0 + distance * r / s + c * (distance * c / (r * s)).det_atan()
+    };
+    let step = 2.0 / 200.0;
+    let sum: f64 = (0..=200)
+        .map(|i| {
+            let r = 9.0 + step * f64::from(i);
+            let weight = match i {
+                0 | 200 => 1.0,
+                i if i % 2 == 1 => 4.0,
+                _ => 2.0,
+            };
+            weight * height(r) * r
+        })
+        .sum();
+    let want = std::f64::consts::TAU * sum * step / 3.0;
+    // The 8e-4 mm surface certificate over the under 2000 mm² of boundary, as for the outer wall.
+    assert!((volume(&moved) - want).abs() < 1.6, "volume {}, expected {want}", volume(&moved));
 }
 
 #[test]
@@ -724,6 +843,27 @@ fn a_solid_as_a_surface_keeps_every_face() {
     assert!(crate::as_surface(&skin).unwrap().is_surface());
 }
 
+/// A solid emptied and filled again is the solid it was, each region as it was: a cube, and a cube
+/// of 30 round a cavity of 10, 27000 - 1000, whose inside stays empty. An open surface has nothing
+/// to fill.
+#[test]
+fn an_emptied_solid_is_filled_as_it_was() {
+    let round = |lo: f64, hi: f64| box_solid(Vec3::new(lo, lo, lo), Vec3::new(hi, hi, hi)).unwrap();
+    let hollow = boolean(&round(0.0, 30.0), &round(10.0, 20.0), BoolOp::Cut).unwrap().unwrap();
+    assert_eq!(hollow.record().regions.iter().map(|r| r.void).collect::<Vec<_>>(), [false, false, true]);
+    for (b, volume) in [(round(0.0, 30.0), 27_000.0), (hollow, 26_000.0)] {
+        let filled = crate::fill_closed_shells(&crate::as_surface(&b).unwrap()).unwrap();
+        assert!(!filled.is_surface());
+        assert_eq!(filled.record().regions, b.record().regions);
+        let got = crate::measure(&filled).unwrap().volume;
+        assert!((got - volume).abs() < 1e-9 * volume, "{got}");
+        let h = verified(&filled, &b, reach(0.0));
+        assert!(h.faces.iter().enumerate().all(|(i, f)| f.origins == [face(i)] && f.change == Change::Kept));
+    }
+    let open = crate::copy_faces(&cube(), &[Vec3::new(20.0, 15.0, 20.0)]).unwrap();
+    assert!(crate::fill_closed_shells(&open).unwrap().is_surface());
+}
+
 #[test]
 fn surfaces_keep_their_faces() {
     let b = cube();
@@ -997,6 +1137,53 @@ mod smlib {
         let e = thinner_shell_hint(2.0, &folds, first(), |_| false).to_string();
         assert!(e.contains("no thinner wall builds either"), "{e}");
         assert!(!e.contains("shell_brep") && !e.contains("status") && !e.contains("1001"), "{e}");
+    }
+
+    /// The thinner walls are tried beside each other, and the answer is the one of trying them in
+    /// turn: the first that builds, though a later one is done sooner; and a wall that builds
+    /// stops the kernel work of those after it, never of those before.
+    #[test]
+    fn thinner_walls_tried_beside_each_other_name_the_first_that_builds() {
+        use crate::offset_backend::first_that_builds;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stopped = || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped());
+        let pause = std::time::Duration::from_millis(30);
+        let late_first = |w: f64| {
+            if w > 1.5 {
+                std::thread::sleep(pause);
+            }
+            !stopped()
+        };
+        assert_eq!(first_that_builds(&[2.0, 1.0], late_first), Some(2.0));
+        assert_eq!(first_that_builds(&[2.0, 1.0, 0.5], |w| w < 1.5), Some(1.0));
+        assert_eq!(first_that_builds(&[2.0, 1.0], |_| false), None);
+        assert_eq!(first_that_builds(&[], |_| true), None);
+        // The first wall waits for the second to begin, and the second goes on until the first
+        // stops it (each for a limited time: on one thread the second is never begun).
+        let (begun, ended) = (AtomicBool::new(false), AtomicBool::new(false));
+        let found = first_that_builds(&[2.0, 1.0], |w| {
+            let first = w > 1.5;
+            if !first {
+                begun.store(true, Ordering::Relaxed);
+            }
+            for _ in 0..200 {
+                if if first { begun.load(Ordering::Relaxed) } else { stopped() } {
+                    break;
+                }
+                std::thread::sleep(pause);
+            }
+            if !first {
+                ended.store(stopped(), Ordering::Relaxed);
+            }
+            first
+        });
+        assert_eq!(found, Some(2.0));
+        assert_eq!(ended.into_inner(), begun.into_inner());
+        // Where the kernel counts its work the walls are tried in turn, on this thread.
+        let here = std::thread::current().id();
+        let (found, _) =
+            solidcraft_smlib::stop::within_polls(1000, || first_that_builds(&[2.0, 1.0], |w| std::thread::current().id() == here && w < 1.5));
+        assert_eq!(found, Some(1.0));
     }
 
     /// Where the kernel refused a wall for folding and no thinner wall builds, the refusal says
