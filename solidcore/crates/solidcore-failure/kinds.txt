@@ -66,7 +66,7 @@ code  name                               response   allotter  since       status
 132   side_edge_degenerate               refusal    upstream  0.48.0      in_use
 133   split_end_not_planar               refusal    upstream  0.48.0      in_use
 134   corner_edges_not_computed          unclassed  upstream  unreleased  in_use
-135   setback_too_short                  -          upstream  -           allotted
+135   setback_too_short                  sized      upstream  unreleased  in_use
 200   offset_folds                       sized      upstream  0.40.0      in_use
 201   offset_walls_touch                 refusal    upstream  0.40.0      in_use
 202   offset_loops_cross                 refusal    upstream  0.40.0      in_use

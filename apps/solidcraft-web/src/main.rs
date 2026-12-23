@@ -41,6 +41,8 @@ mod pointer_stream;
 mod space_mouse;
 #[cfg(target_arch = "wasm32")]
 mod tickets;
+#[cfg(any(target_arch = "wasm32", test))]
+mod unnamed_keys;
 #[cfg(all(target_arch = "wasm32", feature = "usage-stats"))]
 mod usage;
 #[cfg(target_arch = "wasm32")]
@@ -122,6 +124,38 @@ impl Launch {
         }
         url.to_string()
     }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn linked_open_error(reply: &serde_json::Value, path: &str) -> Option<String> {
+    let error = reply["error"].as_str().unwrap_or("the file could not be opened");
+    if reply["ok"].as_bool() == Some(true) || error.contains("cancelled") {
+        return None;
+    }
+    let message = if solidcraft_engine::io::is_design_ext(path.rsplit('.').next().unwrap_or_default()) {
+        "the downloaded file is not a valid SolidCraft design"
+    } else {
+        error
+    };
+    Some(format!("Could not open design link: {message}"))
+}
+
+/// Choose the display name and loader extension from the URL path, never its query.
+#[cfg(any(target_arch = "wasm32", test))]
+fn linked_file(url: &url::Url) -> (String, String) {
+    let filename = url.path_segments().and_then(|mut segments| segments.next_back()).filter(|name| !name.is_empty()).unwrap_or("Design");
+    let decoded = percent_encoding::percent_decode_str(filename).decode_utf8_lossy();
+    let (stem, extension) = match decoded.rsplit_once('.') {
+        Some((stem, ext))
+            if !stem.is_empty()
+                && (solidcraft_engine::io::is_design_ext(ext)
+                    || solidcraft_engine::io::formats::open_extensions(true).iter().any(|known| ext.eq_ignore_ascii_case(known))) =>
+        {
+            (stem, ext.to_ascii_lowercase())
+        }
+        _ => (decoded.as_ref(), solidcraft_engine::io::DESIGN_EXT.to_owned()),
+    };
+    (stem.chars().take(255).collect(), extension)
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -1738,6 +1772,7 @@ mod web {
         let drawn = app.set_wgpu_split(rs, DEPTH_BITS, 0, requested);
         // The scene's counts (with its depth buffer), less those WebGL would draw at 1x.
         app.msaa_supported = solidcraft_ui_egui::gpu::scene_sample_choices(backend, supported);
+        app.msaa_at_setup = Some(app.preferences.msaa);
         log::info!("SolidCraft graphics: {backend:?}, MSAA {drawn}x (saved {}x)", app.preferences.msaa);
     }
 
@@ -1928,6 +1963,7 @@ mod web {
                         let pointer_stream = crate::pointer_stream::install(&window, &mouse_canvas, &cc.egui_ctx);
                         crate::pen_detection::install(&mut app, &window, &cc.egui_ctx);
                         let wheel_samples = crate::wheel_samples::install(&window);
+                        crate::unnamed_keys::install(&window);
                         let api = Api::install(sender, cc.egui_ctx.clone()).map_err(|e| format!("SolidCraft browser API: {e:?}"))?;
                         let font_language = app.preferences.language.clone();
                         let linked = crate::linked::Download::start(launch.open.as_deref(), &cc.egui_ctx);
@@ -2025,6 +2061,75 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linked_files_choose_the_name_and_loader_from_the_url_path() {
+        for (url, name, extension) in [
+            ("https://x/y/bracket.STEP?raw=1", "bracket", "step"),
+            ("https://x/arm.sc", "arm", "sc"),
+            ("https://x/arm.solidcraft", "arm", "solidcraft"),
+            ("https://x/part.igs#frag", "part", "igs"),
+            ("https://x/part", "part", "sc"),
+            ("https://x/part.unknown?name=part.step", "part.unknown", "sc"),
+        ] {
+            assert_eq!(linked_file(&url::Url::parse(url).unwrap()), (name.into(), extension.into()));
+        }
+    }
+
+    #[test]
+    fn linked_import_errors_reach_the_status() {
+        for path in ["/linked/part.igs", "/linked/part.stl"] {
+            let reply = serde_json::json!({"ok": false, "error": "invalid imported data"});
+            assert_eq!(linked_open_error(&reply, path).as_deref(), Some("Could not open design link: invalid imported data"));
+            assert!(linked_open_error(&serde_json::json!({"ok": false, "error": "cancelled"}), path).is_none());
+            assert!(linked_open_error(&serde_json::json!({"ok": true}), path).is_none());
+        }
+        assert_eq!(
+            linked_open_error(&serde_json::Value::Null, "/linked/part.igs").as_deref(),
+            Some("Could not open design link: the file could not be opened")
+        );
+        assert_eq!(
+            linked_open_error(&serde_json::Value::Null, "/linked/part.sc").as_deref(),
+            Some("Could not open design link: the downloaded file is not a valid SolidCraft design")
+        );
+    }
+
+    #[test]
+    fn linked_synchronous_imports_are_clean_named_copies() {
+        let dir = std::env::temp_dir().join(format!("sc-linked-clean-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path_buf = dir.join("a_b.stl");
+        let path = path_buf.to_str().unwrap();
+        let bytes =
+            b"solid triangle\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid triangle\n";
+        solidcraft_engine::io::vfs::write(path, bytes).unwrap();
+        let mut app = solidcraft_ui_egui::SolveApp::new(solidcraft_engine_app::session(), Default::default());
+        app.open_linked_path_with(path, &Default::default(), "a/b".into()).unwrap();
+        assert_eq!(app.session.doc.name, "a/b");
+        assert!(app.session.path.is_none());
+        assert!(!app.session.is_dirty());
+        app.session.doc_mut().name = "edited".into();
+        assert!(app.session.is_dirty());
+        let _ = solidcraft_engine::io::vfs::remove(path);
+    }
+
+    #[test]
+    fn linked_synchronous_reuse_keeps_unsaved_edits() {
+        let dir = std::env::temp_dir().join(format!("sc-linked-reuse-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path_buf = dir.join("reused.sc");
+        let path = path_buf.to_str().unwrap();
+        solidcraft_engine::io::vfs::write(path, &[]).unwrap();
+        let mut app = solidcraft_ui_egui::SolveApp::new(solidcraft_engine_app::session(), Default::default());
+        app.session.path = Some(path.into());
+        app.session.doc_mut().name = "unsaved edits".into();
+        assert!(app.session.is_dirty());
+        app.open_linked_path_with(path, &Default::default(), "replacement".into()).unwrap();
+        assert_eq!(app.session.doc.name, "unsaved edits");
+        assert!(app.session.is_dirty());
+        assert_eq!(app.session.path.as_deref(), Some(path));
+        let _ = solidcraft_engine::io::vfs::remove(path);
+    }
 
     /// The frames that compare the settings: those with input, the frame after each, and every
     /// frame after a save that changed them; not a run of pointer motion. A setting recorded a
