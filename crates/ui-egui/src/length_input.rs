@@ -78,6 +78,18 @@ pub(crate) fn expression(doc: &Document, text: &str, kind: Kind) -> String {
     }
 }
 
+/// An expression a drawing keeps, whose bare number is mm, as a value box shows it: the box
+/// reads a bare number in the design's unit ([`expression`]).
+pub(crate) fn paper(doc: &Document, kept: &str, kind: Kind) -> String {
+    if expression(doc, kept, kind) == kept.trim() {
+        kept.to_string()
+    } else if solidcraft_engine::doc::expr::is_bare_number(kept) {
+        format!("{} mm", kept.trim())
+    } else {
+        format!("({}) * 1 mm", kept.trim())
+    }
+}
+
 /// For a field whose command takes only a number, which keeps no expression to name: a typed
 /// `name = value` is refused with the way to name it, rather than defining nothing (#4071).
 pub(crate) fn no_definition(text: &str, label: &str) -> Result<(), String> {

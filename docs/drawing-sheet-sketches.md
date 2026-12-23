@@ -605,6 +605,13 @@ evaluated geometry and model history remain unchanged. Sheet dimensions refuse
 parameter and constraint workflow. The existing model sketch dimension path,
 reference dimensions and W19 drawing-view annotation ownership are unchanged.
 
+`sketch.dimension_value {dimension, value}` gives such a dimension another value,
+in one drawing-local undo step. `value` is an expression with the rules above, and
+it is kept as given. A reference dimension is refused, and so is one that a closed
+group holds. A model sketch's dimension takes its value from a parameter, so there
+the command is refused and names `parameters.change`. In a view's sketch the
+millimetres are the model's.
+
 Original R16 engine acceptance checks cover paper-mm driving values with inch
 display, stored source expressions with changed-source read-only resolution,
 saving/reopening, drawing-local undo/redo, and atomic invalid/foreign

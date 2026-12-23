@@ -49,7 +49,7 @@ pub(super) fn on(app: &SolveApp) -> bool {
 /// possible. A new dimension's value names no parameter yet (`draft`), and a drawing's text is
 /// no expression (`sheet`); both keep the preference's choice.
 pub(super) fn shows_window(app: &SolveApp, e: &Edit) -> bool {
-    on(app) || (e.draft.is_none() && e.sheet.is_none() && !parameter_rows(&app.session.doc, &e.param, &e.expr).is_empty())
+    !e.on_paper() && (on(app) || (e.draft.is_none() && e.sheet.is_none() && !parameter_rows(&app.session.doc, &e.param, &e.expr).is_empty()))
 }
 
 /// What a step adds to a length (millimetres) and to an angle (degrees). A saved value outside

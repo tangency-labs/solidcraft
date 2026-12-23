@@ -734,7 +734,7 @@
     "id": 41,
     "case": "Existing dimensions",
     "route": "mixed",
-    "commands": ["sketch.dimension", "sketch.dimension_text", "sketch.toggle_driven", "sketch.toggle_diameter", "parameters.change"],
+    "commands": ["sketch.dimension", "sketch.dimension_text", "sketch.dimension_value", "sketch.toggle_driven", "sketch.toggle_diameter", "parameters.change"],
     "mode": "Sketch text placement, driven or driving value, feature Edit Dimensions",
     "input": "References, text position, expression, driven state or feature parameter",
     "owner": "Sketch and feature dimensions",

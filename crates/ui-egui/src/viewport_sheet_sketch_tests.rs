@@ -15,9 +15,15 @@ const PLACES: [Place; 3] = [Place::Sheet, Place::View("1:1", 0.0), Place::View("
 
 /// A plate drawn on a sheet, and an empty sketch open at `place`.
 fn sketching(place: Place) -> Harness {
+    sketching_after(place, |_| {})
+}
+
+/// The same, with `before` done to the empty design first.
+fn sketching_after(place: Place, before: impl FnOnce(&mut Harness)) -> Harness {
     let mut h = Harness::new();
     h.app.preferences.workspace_follows_view = false;
     h.app.home.open = false;
+    before(&mut h);
     h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 3})).unwrap();
     crate::workspace::enter(&mut h.app, "drawing").unwrap();
     h.app.run("drawing.create", json!({})).unwrap();
@@ -48,6 +54,13 @@ fn lines(h: &Harness) -> Vec<[[f64; 2]; 2]> {
             _ => None,
         })
         .collect()
+}
+
+/// The dimensions of the open sketch: each one's id, its expression and what it holds, in mm.
+fn sizes(h: &Harness) -> Vec<(String, String, f64)> {
+    let solved = crate::sketch_view::tool_solved(&h.app).expect("a sketch is open");
+    let size = |c: &solidcraft_engine::sketch::Constraint| (c.id.clone(), c.param.clone().unwrap_or_default(), c.kind.value().unwrap_or(f64::NAN));
+    solved.sketch.constraints.iter().filter(|c| c.kind.is_dimension()).map(size).collect()
 }
 
 fn close(got: [f64; 2], want: [f64; 2], within: f64) -> bool {
@@ -149,4 +162,102 @@ fn every_sketch_tool_works_on_a_sheet_or_says_why_not() {
         }
     }
     assert!(silent.is_empty(), "{silent:#?}");
+}
+
+/// A dimension is placed with the value typed, opens again on a double-click and takes another one,
+/// in the design's units, each time as one step to undo. The model gets no parameter from it.
+#[test]
+fn a_sheet_dimension_is_typed_and_typed_again() {
+    for place in PLACES {
+        for (units, first, second) in [("mm", ("25", "25", 25.0), ("32", "32", 32.0)), ("in", ("1", "1 in", 25.4), ("1.5", "1.5 in", 38.1))] {
+            let mut h = sketching_after(place, |h| h.app.session.doc_mut().units = units.into());
+            h.app.run("sketch.line", json!({"points": [[10, 10], [40, 10]]})).unwrap();
+            h.frames(3);
+            let params = h.app.session.doc.params.clone();
+            let steps = h.app.session.undo.len();
+            h.run(&json!([{"start": "sketch.dimension"}, {"click": at([25.0, 10.0])}, {"frames": 2}])).unwrap();
+            assert!(crate::dim_view::editing(), "{place:?} {units}: {:?}", h.app.status);
+            h.run(&json!([{"text": first.0}, {"key": "Enter"}, {"key": "Escape"}, {"frames": 3}])).unwrap();
+            let is = |h: &Harness, want: (&str, &str, f64)| {
+                let sizes = sizes(h);
+                let [(_, expr, mm)] = sizes.as_slice() else { panic!("{place:?} {units}: {sizes:?}") };
+                assert!(expr == want.1 && (mm - want.2).abs() < 1e-6, "{place:?} {units}: {sizes:?}");
+                let [[a, b]] = lines(h)[..] else { panic!("{:?}", lines(h)) };
+                assert!((close(a, b, want.2 + 1e-5)) && !close(a, b, want.2 - 1e-5), "{place:?} {units}: {a:?} {b:?}");
+            };
+            is(&h, first);
+            assert_eq!(h.app.session.undo.len(), steps + 1, "{place:?} {units}");
+
+            let id = sizes(&h)[0].0.clone();
+            h.frames(40);
+            h.run(&json!([{"click": {"dimension": id}, "double": true}, {"frames": 2}])).unwrap();
+            assert!(crate::dim_view::editing(), "{place:?} {units}: {:?}", h.app.status);
+            h.run(&json!([{"text": second.0}, {"key": "Enter"}, {"frames": 3}])).unwrap();
+            assert!(!crate::dim_view::editing(), "{place:?} {units}: {:?}", h.app.status);
+            is(&h, second);
+            assert_eq!(h.app.session.undo.len(), steps + 2, "{place:?} {units}");
+            h.app.run("edit.undo", json!({})).unwrap();
+            is(&h, first);
+            assert_eq!(h.app.session.doc.params, params);
+            crate::dim_view::cancel();
+        }
+    }
+}
+
+/// Two dimensions may hold the same text: changing one leaves the other. The same value again, and a
+/// value that can't be used, change nothing.
+#[test]
+fn changing_one_sheet_dimension_leaves_its_twin() {
+    let mut h = sketching(Place::Sheet);
+    for (id, y) in [("low", 10), ("high", 60)] {
+        h.app.run("sketch.line", json!({"points": [[10, y], [40, y]], "ids": [id], "connect": false, "infer": false})).unwrap();
+        h.app.run("sketch.dimension", json!({"entities": [id], "value": 25})).unwrap();
+    }
+    h.frames(3);
+    let id = sizes(&h)[0].0.clone();
+    let held = |h: &Harness| sizes(h).into_iter().map(|(_, expr, _)| expr).collect::<Vec<_>>();
+    for (typed, open, want) in [("25", false, ["25", "25"]), ("nosuch * 2", true, ["25", "25"]), ("31", false, ["31", "25"])] {
+        let steps = h.app.session.undo.len();
+        h.frames(40);
+        h.run(&json!([{"click": {"dimension": id}, "double": true}, {"frames": 2}, {"text": typed}, {"key": "Enter"}, {"frames": 3}])).unwrap();
+        assert_eq!(crate::dim_view::editing(), open, "{typed}: {:?}", h.app.status);
+        assert_eq!(held(&h), want, "{typed}");
+        assert_eq!(h.app.session.undo.len(), steps + usize::from(typed == "31"), "{typed}");
+        crate::dim_view::cancel();
+    }
+}
+
+/// Esc twice finishes the sheet's sketch. A blank sketch of the model that has the same number stays.
+#[test]
+fn escape_twice_never_deletes_a_model_sketch_with_the_same_number() {
+    let mut h = sketching_after(Place::Sheet, |h| {
+        for _ in 0..16 {
+            h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+        }
+    });
+    h.app.preferences.escape_twice_finishes_sketch = true;
+    let number = crate::sketch_view::tool_sketch(&h.app).expect("a sketch is open").id();
+    assert!(h.app.session.doc.sketch(number).is_ok(), "no sketch of the model is numbered {number}: the test proves nothing");
+    let features = h.app.session.doc.features.len();
+    h.run(&json!([{"key": "Escape"}, {"key": "Escape"}, {"frames": 3}])).unwrap();
+    assert!(h.app.session.active_sheet_sketch.is_none(), "Esc twice finishes the sketch");
+    assert_eq!(h.app.session.doc.features.len(), features);
+}
+
+/// The Sketch options panel on a sheet says what its sizes are, and leaves out what only a sketch of
+/// the model has.
+#[test]
+fn the_options_panel_on_a_sheet_says_what_its_sizes_are() {
+    let model = ["Look At", "Slice"];
+    for (place, note) in [(Place::Sheet, "Sizes are the printed ones."), (PLACES[2], "Sizes are the model’s, drawn at the view’s scale.")] {
+        let mut h = sketching(place);
+        h.frames(3);
+        assert!(h.widget(note).is_some(), "{place:?}: {}", h.call("ui.inspect", json!({})));
+        assert!(model.iter().all(|label| h.widget(label).is_none()), "{place:?}");
+    }
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.frames(6);
+    assert!(model.iter().all(|label| h.widget(label).is_some()), "{}", h.call("ui.inspect", json!({})));
 }

@@ -11,7 +11,7 @@ use solidcraft_sketch::{
 };
 
 use super::drawing_dimension::tolerance_in;
-use super::{CommandSpec, in_sketch};
+use super::{CommandSpec, in_sheet_sketch, in_sketch};
 use crate::params::{bad, bool_, direction2, direction3, expr, move2, num, number_problem, req_expr, req_vec2, str_, string_list, vec2, vec3};
 use crate::schema::drawing_dimension::ToleranceParam;
 use crate::schema::frame::SketchSolve;
@@ -27,9 +27,9 @@ use crate::schema::sketch_dimensioned::{DrawDimensionedParams, DrawDimensionedRe
 use crate::schema::sketch_session::{
     Activated, Attachment, BrokenLink, CONSTRUCTION_IDS_FORM, ChainParams, ChainResult, ConstructionParams, ConstructionResult, CreateParams,
     CreateResult, CurveGroupKind, DeleteParams, DeleteResult, DetachPointParams, DetachPointResult, DimensionTextParams, DimensionTextResult,
-    DragEndParams, DragEndResult, DragParams, DragResult, Frame, MovePointParams, MovePointResult, MovePointsParams, MovePointsResult, MovedPoint,
-    OptionsParams, OptionsReply, OptionsResult, SetColorParams, SetColorResult, SketchOptions, SolveParams, SolveResult, UnlinkCurveGroupParams,
-    UnlinkCurveGroupResult,
+    DimensionValueParams, DimensionValueResult, DragEndParams, DragEndResult, DragParams, DragResult, Frame, MovePointParams, MovePointResult,
+    MovePointsParams, MovePointsResult, MovedPoint, OptionsParams, OptionsReply, OptionsResult, SetColorParams, SetColorResult, SketchOptions,
+    SolveParams, SolveResult, UnlinkCurveGroupParams, UnlinkCurveGroupResult,
 };
 use crate::schema::sketch_shapes::{
     ArcCenterPointParams, ArcThreePointParams, CircleCenterParams, CircleThreePointParams, CircleTwoPointParams, Created, DrawResult,
@@ -83,6 +83,7 @@ const MOVE_POINTS_CONTRACT: TypedContract<MovePointsParams> = TypedContract::new
 const DRAG_CONTRACT: TypedContract<DragParams> = TypedContract::new();
 const DRAG_END_CONTRACT: TypedContract<DragEndParams> = TypedContract::new();
 const DIMENSION_TEXT_CONTRACT: TypedContract<DimensionTextParams> = TypedContract::new();
+const DIMENSION_VALUE_CONTRACT: TypedContract<DimensionValueParams> = TypedContract::new();
 const DIMENSION_TOLERANCE_CONTRACT: TypedContract<DimensionToleranceParams> = TypedContract::new();
 const OPTIONS_CONTRACT: TypedContract<OptionsParams> = TypedContract::new();
 const SET_COLOR_CONTRACT: TypedContract<SetColorParams> = TypedContract::new();
@@ -480,6 +481,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&DIMENSION_TEXT_CONTRACT)
         .output(output_schema_for::<DimensionTextResult>)
         .params(concat!("dimension: constraint id or parameter name; at: [x,y] text centre (sketch coordinates) | reset: true (default place)", sketch_target_doc!())),
+    CommandSpec::new("sketch.dimension_value", "Change Dimension Value", crate::checked!("sketch.dimension_value", dimension_value))
+        .in_sketch_part()
+        .icon("edit")
+        .enabled(in_sheet_sketch)
+        .contract(&DIMENSION_VALUE_CONTRACT)
+        .output(output_schema_for::<DimensionValueResult>)
+        .params("dimension: constraint id; value: the new value, an expression (a bare number is mm, or degrees for an angle, whatever units the design shows; the design's parameters may be used by name); sketch?: the exact id of the sheet sketch being edited. Changes a driving dimension of a drawing's sheet or view sketch, in one undo step; a model sketch's dimension has a parameter, which parameters.change changes"),
     CommandSpec::new("sketch.dimension_tolerance", "Dimension Tolerance", crate::checked!("sketch.dimension_tolerance", dimension_tolerance))
         .icon("edit")
         .doc_only()
@@ -5586,8 +5594,8 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
     if on_sheet && bool_(p, "scale_sketch").unwrap_or(false) {
         return Err(bad(cmd, "scaling a sheet sketch through a dimension is not supported"));
     }
-    if on_sheet && value.as_ref().is_some_and(|v| solidcraft_doc::expr::definition(v.as_str()).is_some()) {
-        return Err(bad(cmd, "a sheet dimension cannot define source parameters; use a paper expression or a read-only source parameter"));
+    if on_sheet && let Some(value) = &value {
+        no_paper_definition(cmd, value.as_str())?;
     }
     if on_sheet && !driven && str_(p, "if_redundant").is_some() {
         return Err(bad(cmd, "sheet sketch driving dimensions do not support automatic reference fallback"));
@@ -6033,13 +6041,7 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
         let kind = if is_angle { Kind::Angle } else { Kind::Length };
         if on_sheet {
             let authored = value.as_ref().map(|v| v.as_str().to_string()).unwrap_or(default_expr);
-            if authored.len() > 4096 || authored.trim().is_empty() || authored.chars().any(char::is_control) {
-                return Err(bad(cmd, "sheet dimension expression must be nonempty, at most 4096 bytes and contain no controls"));
-            }
-            // eval uses paper-mm / degree defaults, not the model's display units.
-            // Source names are read-only; the same authored expression is persisted
-            // on the sheet dimension and re-resolved whenever the drawing is read.
-            let wanted = doc.eval(&authored, kind).map_err(|e| bad(cmd, format!("value: {e}")))?;
+            let wanted = paper_value(doc, cmd, &authored, kind)?;
             if let Some((alternate, alternate_value)) = alt
                 && (wanted - alternate_value).abs() < (wanted - cur).abs()
             {
@@ -6444,6 +6446,49 @@ fn place_text(sk: &mut Sketch, id: &str, at: Option<Vec2>, offset: Option<Vec2>)
     if let Some(c) = sk.constraints.get_mut(i) {
         c.text = text.filter(|t| t.is_finite() && t.x.abs() < 1e9 && t.y.abs() < 1e9);
     }
+}
+
+/// A sheet's dimension defines no parameter of the design.
+fn no_paper_definition(cmd: &str, authored: &str) -> Result<()> {
+    if solidcraft_doc::expr::definition(authored).is_some() {
+        return Err(bad(cmd, "a sheet dimension cannot define source parameters; use a paper expression or a read-only source parameter"));
+    }
+    Ok(())
+}
+
+/// What the expression of a sheet's dimension comes to, in mm or radians. A bare number is mm
+/// or degrees, whatever units the design shows. The design's parameters are only read; the expression
+/// is kept as typed, and read again whenever the drawing is.
+fn paper_value(doc: &solidcraft_doc::Document, cmd: &str, authored: &str, kind: Kind) -> Result<f64> {
+    if authored.len() > 4096 || authored.trim().is_empty() || authored.chars().any(char::is_control) {
+        return Err(bad(cmd, "sheet dimension expression must be nonempty, at most 4096 bytes and contain no controls"));
+    }
+    doc.eval(authored, kind).map_err(|e| bad(cmd, format!("value: {e}")))
+}
+
+fn dimension_value(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "sketch.dimension_value";
+    in_sheet_sketch(s).map_err(|why| bad(cmd, format!("{why}; a model sketch's dimension changes with parameters.change")))?;
+    let id = str_(p, "dimension").ok_or_else(|| bad(cmd, "`dimension` must be a dimension id"))?.to_string();
+    let value = crate::params::req_expr(cmd, p, "value")?;
+    let authored = value.as_str();
+    no_paper_definition(cmd, authored)?;
+    let ((), info) = edit_solve(s, p, cmd, false, |sk, doc| {
+        super::sketch_group::refuse_held(sk, &id, cmd)?;
+        let dimension = sk
+            .constraints
+            .iter_mut()
+            .find(|c| c.kind.is_dimension() && c.id == id)
+            .ok_or_else(|| bad(cmd, format!("no dimension `{id}` in this sketch")))?;
+        if dimension.driven {
+            return Err(bad(cmd, format!("`{id}` is a reference dimension: it measures, and takes no value")));
+        }
+        let kind = if dimension.kind.is_angle() { Kind::Angle } else { Kind::Length };
+        dimension.kind.set_value(paper_value(doc, cmd, authored, kind)?);
+        dimension.param = Some(authored.to_string());
+        Ok(())
+    })?;
+    reply(cmd, DimensionValueResult { dimension: id, expression: authored.to_string(), sketch: info, param_warnings: Vec::new() })
 }
 
 fn dimension_text(s: &mut Session, p: &Value) -> Result<Value> {

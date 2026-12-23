@@ -4867,6 +4867,87 @@ fn sheet_reviewer_driving_dimension_rejects_invalid_inputs_without_publication()
     }
 }
 
+/// A sheet dimension takes another value in one drawing step: an inch design's bare number is still
+/// paper mm, and another dimension with the same expression keeps its own.
+#[test]
+fn a_sheet_dimension_takes_another_value_and_leaves_the_rest_alone() {
+    let (mut s, drawing, sketch, _) = sheet_editor();
+    s.doc_mut().set_param("Inset", "1", Some("in"), None).unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[10, 20], [50, 20]], "ids": ["low"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 60], [50, 60]], "ids": ["high"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["low"], "value": 30}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["high"], "value": 30}));
+    let stored = |s: &Session| s.doc.drawing(drawing).unwrap().sheet_sketch(sketch).unwrap().sketch.clone();
+    let sizes = |s: &Session| {
+        let sk = stored(s);
+        let size = |c: &solidcraft_sketch::Constraint| (c.param.clone().unwrap(), solidcraft_sketch::measure_dimension(&sk, &c.kind).unwrap());
+        sk.constraints.iter().filter(|c| c.kind.is_dimension()).map(size).collect::<Vec<_>>()
+    };
+    let is = |got: &(String, f64), expr: &str, mm: f64| assert!(got.0 == expr && (got.1 - mm).abs() < 1e-5, "{got:?}, not {expr} = {mm}");
+    let id = stored(&s).constraints.iter().find(|c| c.kind.is_dimension()).unwrap().id.clone();
+    let (source, model, before) = (s.doc.clone(), s.model.state(), stored(&s));
+    let (steps, evals) = (s.undo.len(), s.evaluations);
+
+    let reply = run(&mut s, "sketch.dimension_value", json!({"dimension": id, "value": 45}));
+    assert_eq!((&reply["dimension"], &reply["expression"], &reply["sketch"]["solved"]), (&json!(id), &json!("45"), &json!(true)));
+    is(&sizes(&s)[0], "45", 45.0);
+    is(&sizes(&s)[1], "30", 30.0);
+    assert_eq!((s.undo.len(), s.undo.last().unwrap().part), (steps + 1, Some(drawing)));
+    run(&mut s, "sketch.dimension_value", json!({"dimension": id, "value": "Inset + 5"}));
+    is(&sizes(&s)[0], "Inset + 5", 30.4);
+    assert_eq!((&s.doc.features, &s.doc.params), (&source.features, &source.params));
+    assert!(Arc::ptr_eq(&s.model.state(), &model));
+    assert_eq!(s.evaluations, evals);
+
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(stored(&s), before);
+}
+
+/// A value it can't take, a dimension that has none and a model's sketch change nothing.
+#[test]
+fn a_dimension_value_that_cant_be_used_changes_nothing() {
+    let (mut s, drawing, sketch, _) = sheet_editor();
+    s.doc_mut().set_param("Angle", "90", Some("deg"), None).unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[10, 20], [50, 20]], "ids": ["line"]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["line"], "value": 30}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 60], [50, 60]], "ids": ["other"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["other"], "driven": true}));
+    let dimensions = {
+        let sk = &s.doc.drawing(drawing).unwrap().sheet_sketch(sketch).unwrap().sketch;
+        sk.constraints.iter().filter(|c| c.kind.is_dimension()).map(|c| (c.id.clone(), c.driven)).collect::<Vec<_>>()
+    };
+    let [(id, false), (reference, true)] = dimensions.as_slice() else { panic!("{dimensions:?}") };
+    let (source, steps) = (s.doc.clone(), s.undo.len());
+    for args in [
+        json!({"dimension": id, "value": "Width = 20"}),
+        json!({"dimension": id, "value": "Angle"}),
+        json!({"dimension": id, "value": "Missing + 2"}),
+        json!({"dimension": id, "value": "1 / 0"}),
+        json!({"dimension": id, "value": "1".repeat(4097)}),
+        json!({"dimension": id, "value": "  "}),
+        json!({"dimension": id, "value": null}),
+        json!({"dimension": id}),
+        json!({"dimension": reference, "value": 20}),
+        json!({"dimension": "line", "value": 20}),
+        json!({"value": 20}),
+        json!({"dimension": id, "value": 20, "sketch": -1}),
+    ] {
+        refused(&mut s, "sketch.dimension_value", args.clone());
+        assert!(Arc::ptr_eq(&s.doc, &source), "{args}");
+        assert_eq!(s.undo.len(), steps, "{args}");
+    }
+
+    let mut s = design();
+    let made = run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]], "ids": ["line"]}));
+    let param = run(&mut s, "sketch.dimension", json!({"entities": ["line"], "value": 30}))["param"].clone();
+    let source = s.doc.clone();
+    refused(&mut s, "sketch.dimension_value", json!({"dimension": param, "value": 20}));
+    refused(&mut s, "sketch.dimension_value", json!({"dimension": param, "value": 20, "sketch": made["sketch"]}));
+    assert!(Arc::ptr_eq(&s.doc, &source));
+}
+
 /// W38a R17: the existing 2D edit commands are paper-owned transactions, not model edits.
 #[test]
 fn sheet_batch_move_scale_break_trim_and_drag_publish_only_the_selected_drawing() {

@@ -887,6 +887,11 @@ pub fn in_sketch(s: &Session) -> std::result::Result<(), String> {
     }
 }
 
+/// A command only a drawing's sketch has: in the model another one does its work.
+pub fn in_sheet_sketch(s: &Session) -> std::result::Result<(), String> {
+    if s.sheet_sketching() { Ok(()) } else { Err("no sheet or view sketch is being edited".into()) }
+}
+
 /// Lifecycle actions address the one active edit even when its owning tile is not focused.
 pub fn has_sketch_edit(s: &Session) -> std::result::Result<(), String> {
     if s.active_sketch.is_some() || s.active_sheet_sketch.is_some() { Ok(()) } else { in_sketch(s) }

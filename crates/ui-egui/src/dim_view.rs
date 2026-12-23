@@ -11,7 +11,7 @@
 //! value is edited without editing the sketch. A driven dimension that nothing else fixes any
 //! more opens at its measured value too, and the value makes it driving.
 //! Everything acts through commands: `sketch.dimension_text`, `sketch.delete`,
-//! `sketch.toggle_driven`, `parameters.change`.
+//! `sketch.toggle_driven`, `parameters.change`, and `sketch.dimension_value` for a sheet's sketch.
 
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::ui_kit::{Container, Surface};
@@ -24,6 +24,7 @@ use cad_values::Vec2;
 use egui::{FontId, Pos2, Rect, Shape, Stroke, vec2};
 use serde_json::json;
 use solidcraft_engine::Sel;
+use solidcraft_engine::doc::expr::Kind;
 use solidcraft_engine::sketch::{
     ConstraintKind, DimFrame, LinearAxis, chain_centres, default_text, default_text_offset, dim_frame_at, dim_layout_reaching, dim_reach,
 };
@@ -135,6 +136,46 @@ struct Drawn {
     at: Vec2,
 }
 
+/// What names a dimension of sketch `hand` in the value box: the parameter that drives it, or its own
+/// id where it has none. That is a reference dimension, and any dimension of a sheet's sketch, which
+/// keeps its expression itself.
+fn dimension_key(hand: InHand, c: &solidcraft_engine::sketch::Constraint) -> &str {
+    parameter(hand, c).unwrap_or(&c.id)
+}
+
+/// The parameter that drives a dimension of sketch `hand`.
+fn parameter(hand: InHand, c: &solidcraft_engine::sketch::Constraint) -> Option<&str> {
+    c.param.as_deref().filter(|_| matches!(hand, InHand::Model(_)))
+}
+
+/// The expression a driving dimension of sketch `hand` takes its value from.
+fn expression_of<'a>(doc: &'a solidcraft_engine::doc::Document, hand: InHand, c: &'a solidcraft_engine::sketch::Constraint) -> Option<&'a str> {
+    match hand {
+        InHand::Model(_) => doc.param(c.param.as_deref()?).map(|p| p.expr.as_str()),
+        InHand::Sheet { .. } => c.param.as_deref(),
+    }
+}
+
+/// Whether a dimension is read as a length or as an angle.
+fn quantity(kind: &ConstraintKind) -> Kind {
+    if kind.is_angle() { Kind::Angle } else { Kind::Length }
+}
+
+/// The name of the dimension `sketch.dimension` added in `after`, as [`dimension_key`] gives it.
+fn added_dimension(
+    hand: InHand,
+    before: &solidcraft_engine::Session,
+    after: &solidcraft_engine::Session,
+    reply: &serde_json::Value,
+) -> Option<String> {
+    if let Some(param) = reply["param"].as_str() {
+        return Some(param.to_string());
+    }
+    let had = &hand.record(before)?.constraints;
+    let new = |c: &&solidcraft_engine::sketch::Constraint| c.kind.is_dimension() && !had.iter().any(|b| b.id == c.id);
+    hand.record(after)?.constraints.iter().rev().find(new).map(|c| c.id.clone())
+}
+
 /// The inline value editor: parameter, expression, where it sits, first frame.
 #[derive(Clone, Debug)]
 pub(super) struct Edit {
@@ -182,6 +223,9 @@ pub(super) struct Edit {
     /// A drawing's dimension or note, edited on its sheet with the same box: `expr` is its text
     /// and `param` what the box is headed. None: a sketch dimension's value.
     sheet: Option<SheetText>,
+    /// The sheet's sketch whose dimension this is: `param` is then the dimension's own id, and the
+    /// value goes to `sketch.dimension_value`. None for a dimension being placed.
+    paper: Option<InHand>,
     /// An explicit variable definition offered after an unknown name is refused.
     create_variable: Option<VariableOffer>,
     /// Which opening of the box or window this is, new each time one opens (a refused value
@@ -192,6 +236,13 @@ pub(super) struct Edit {
     naming: Option<name_prompt::Naming>,
     /// A selection value was explicitly requested, even with persistent dimensions hidden.
     show_when_hidden: bool,
+}
+
+impl Edit {
+    /// Whether the value belongs to a sheet's sketch, which has no parameters of its own.
+    fn on_paper(&self) -> bool {
+        self.paper.is_some() || self.draft.as_ref().is_some_and(|draft| matches!(draft.hand, InHand::Sheet { .. }))
+    }
 }
 
 /// A new [`Edit::opened`].
@@ -279,8 +330,10 @@ struct DimensionDraft {
     driven: bool,
     /// Draw ellipses with their axes, when the draft was made (see [`ellipse_as_before`]).
     half_axes: bool,
+    /// Whether its value is a length or an angle.
+    quantity: Kind,
     /// The first dimension of a sketch scales it rather than distorting it (#1365), unless the
-    /// Sketch preference is off (#4109).
+    /// Sketch preference is off (#4109). A drawing's sketch is never scaled.
     scale_sketch: bool,
     /// It scales about the sketch origin even for a drawing nothing ties there (the Sketch
     /// preference, off by default: a free drawing scales about its own middle, #11043).
@@ -298,12 +351,10 @@ struct DimensionDraft {
 }
 
 impl DimensionDraft {
-    /// The kind of the dimension this draft adds, as its preview holds it: found by its
-    /// parameter `key`, or for a driven one (which has none) by its id.
+    /// The kind of the dimension this draft adds, as its preview holds it ([`dimension_key`]).
     fn kind(&self, key: &str) -> Option<ConstraintKind> {
         let solved = self.preview.sketch(self.sketch)?;
-        let ours = |c: &&solidcraft_engine::sketch::Constraint| c.param.as_deref() == Some(key) || (c.driven && c.id == key);
-        solved.sketch.constraints.iter().find(ours).map(|c| c.kind.clone())
+        solved.sketch.constraints.iter().find(|c| dimension_key(self.hand, c) == key).map(|c| c.kind.clone())
     }
 
     fn valid(&self, app: &SolveApp) -> bool {
@@ -314,11 +365,16 @@ impl DimensionDraft {
             && app.session.pending_moves == self.pending
     }
     fn params(&self, expr: &str) -> serde_json::Value {
+        // A sheet reads a bare number as mm, and the box shows the design's unit.
+        let value = match self.hand {
+            InHand::Model(_) => expr.to_string(),
+            InHand::Sheet { .. } => crate::length_input::expression(&self.baseline, expr, self.quantity),
+        };
         // The first dimension of a sketch scales it rather than distorting it (#1365), unless the
         // Sketch preference is off (#4109).
         let mut params = json!({
             "entities": entities_value(&self.entities),
-            "value": expr,
+            "value": value,
             "scale_sketch": self.scale_sketch,
             "scale_about_origin": self.scale_about_origin,
         });
@@ -344,12 +400,12 @@ impl DimensionDraft {
         let params = self.params(expr);
         let result = scratch.execute("sketch.dimension", &params).map_err(|e| shown_error("sketch.dimension", &e.to_string()))?;
         remember_axis(self.hand, &self.entities, &params, &result);
-        let param = result.get("param").and_then(serde_json::Value::as_str).ok_or("The dimension value is unavailable")?;
+        let key = added_dimension(self.hand, &app.session, &scratch, &result).ok_or("The dimension value is unavailable")?;
         let solved = self.hand.solved(&scratch).ok_or("The dimension sketch is unavailable")?;
         if !solved.report.ok() {
             return Err("That value conflicts with the sketch constraints".into());
         }
-        if let Some(kind) = solved.sketch.constraints.iter().find(|c| c.param.as_deref() == Some(param)).map(|c| &c.kind)
+        if let Some(kind) = solved.sketch.constraints.iter().find(|c| dimension_key(self.hand, c) == key).map(|c| &c.kind)
             && !kind.is_angle()
             && let Some(value) = kind.value()
         {
@@ -569,6 +625,7 @@ fn open_draft(param: String, expr: String, draft: DimensionDraft) {
             driven: None,
             params: Default::default(),
             sheet: None,
+            paper: None,
             create_variable: None,
             opened: next_opened(),
             naming: None,
@@ -616,6 +673,7 @@ pub fn begin_live(app: &mut SolveApp, entities: Vec<String>, pointer: Option<Pos
             driven: None,
             params: Default::default(),
             sheet: None,
+            paper: None,
             create_variable: None,
             opened: next_opened(),
             naming: None,
@@ -874,10 +932,8 @@ pub(super) fn radial_prefix(app: &SolveApp, e: &Edit) -> Option<&'static str> {
     if e.sheet.is_some() {
         return None;
     }
-    let kind_for = |sk: &solidcraft_engine::sketch::Sketch, half_axes: bool| {
-        let c = sk.constraints.iter().find(|c| {
-            e.driven.as_deref().is_some_and(|id| c.id == id) || c.param.as_deref() == Some(e.param.as_str()) || (c.driven && c.id == e.param)
-        })?;
+    let kind_for = |hand: InHand, sk: &solidcraft_engine::sketch::Sketch, half_axes: bool| {
+        let c = sk.constraints.iter().find(|c| e.driven.as_deref().is_some_and(|id| c.id == id) || dimension_key(hand, c) == e.param)?;
         match c.kind {
             ConstraintKind::Radius { .. } if !matches!(shown_frame(half_axes, sk, &c.kind, None), Some(DimFrame::HalfAxis { .. })) => Some("R"),
             ConstraintKind::Diameter { .. } | ConstraintKind::LinearDiameter { .. } => Some("Ø"),
@@ -886,13 +942,11 @@ pub(super) fn radial_prefix(app: &SolveApp, e: &Edit) -> Option<&'static str> {
     };
     if let Some(draft) = &e.draft {
         let ss = draft.preview.sketch(draft.sketch)?;
-        return kind_for(&ss.sketch, draft.half_axes);
+        return kind_for(draft.hand, &ss.sketch, draft.half_axes);
     }
-    let ss = match e.sketch {
-        Some(sketch) => InHand::Model(sketch).solved(&app.session)?,
-        None => tool_solved(app)?,
-    };
-    kind_for(&ss.sketch, app.preferences.ellipse_axes)
+    let hand = e.sketch.map(InHand::Model).or_else(|| tool_sketch(app))?;
+    let ss = hand.solved(&app.session)?;
+    kind_for(hand, &ss.sketch, app.preferences.ellipse_axes)
 }
 
 #[cfg(test)]
@@ -999,14 +1053,16 @@ fn draft_of_kind(
         (scratch, far, measures) = (again, edge, chosen);
     }
     remember_axis(sketch, entities, &params, &result);
-    let (param, expr) = if driven {
-        let before = sketch.record(&app.session).map(|sk| sk.constraints.iter().map(|c| c.id.clone()).collect::<Vec<_>>()).unwrap_or_default();
-        let added = sketch.record(&scratch).and_then(|sk| sk.constraints.iter().find(|c| c.driven && !before.contains(&c.id)).map(|c| c.id.clone()));
-        (added.ok_or("The driven dimension is unavailable")?, String::new())
-    } else {
-        let param = result.get("param").and_then(serde_json::Value::as_str).ok_or("This dimension has no editable value")?.to_string();
-        let expr = scratch.doc.param(&param).ok_or("The dimension value is unavailable")?.expr.clone();
-        (param, expr)
+    let param = added_dimension(sketch, &app.session, &scratch, &result).ok_or("The dimension is unavailable")?;
+    let added = sketch.record(&scratch).and_then(|sk| sk.constraints.iter().find(|c| dimension_key(sketch, c) == param));
+    let added = added.ok_or("The dimension is unavailable")?;
+    let quantity = quantity(&added.kind);
+    // One between projected edges only measures, asked for or not: it has no expression.
+    let kept = if driven { "" } else { expression_of(&scratch.doc, sketch, added).ok_or("This dimension has no editable value")? };
+    let expr = match (sketch, added.kind.value()) {
+        // A sheet gives what it measures in mm: the box shows it in the design's unit.
+        (InHand::Sheet { .. }, Some(mm)) if !driven && quantity == Kind::Length => app.session.doc.design_length(mm).1,
+        _ => kept.to_string(),
     };
     let draft = DimensionDraft {
         baseline: app.session.doc.clone(),
@@ -1025,7 +1081,8 @@ fn draft_of_kind(
         error: None,
         driven,
         half_axes: app.preferences.ellipse_axes,
-        scale_sketch: app.preferences.first_dimension_scales,
+        quantity,
+        scale_sketch: matches!(sketch, InHand::Model(_)) && app.preferences.first_dimension_scales,
         scale_about_origin: app.preferences.first_dimension_scales_about_origin,
         radial_diameter,
         orientation,
@@ -1363,6 +1420,7 @@ fn open_model(app: &mut SolveApp, d: ModelDim) -> bool {
             driven: None,
             params: Default::default(),
             sheet: None,
+            paper: None,
             create_variable: None,
             opened: next_opened(),
             naming: None,
@@ -1488,6 +1546,28 @@ fn open_editor(app: &mut SolveApp, id: Option<String>) -> bool {
     open_drawn_editor(app, d, false)
 }
 
+/// The driving dimension `id` of the sheet's sketch being edited, with that sketch.
+fn paper_dimension<'a>(app: &'a SolveApp, id: &str) -> Option<(InHand, &'a solidcraft_engine::sketch::Constraint)> {
+    let hand = tool_sketch(app).filter(|hand| matches!(hand, InHand::Sheet { .. }))?;
+    let c = hand.record(&app.session)?.constraints.iter().find(|c| c.id == id)?;
+    c.param.is_some().then_some((hand, c))
+}
+
+/// Give the dimension `id` of the sheet's sketch `hand` the value typed for it. The same value again
+/// changes nothing, so it is no undo step.
+fn change_paper_value(app: &mut SolveApp, hand: InHand, id: &str, typed: &str) -> Result<serde_json::Value, String> {
+    let Some((_, c)) = paper_dimension(app, id).filter(|(now, _)| *now == hand) else {
+        return Err("The sketch changed; open the dimension again".into());
+    };
+    let kind = quantity(&c.kind);
+    let shown = crate::length_input::paper(&app.session.doc, c.param.as_deref().unwrap_or_default(), kind);
+    if shown.trim() == typed.trim() {
+        return Ok(json!({}));
+    }
+    let value = crate::length_input::expression(&app.session.doc, typed, kind);
+    app.run("sketch.dimension_value", json!({"dimension": id, "value": value})).map_err(|err| shown_error("sketch.dimension_value", &err))
+}
+
 /// The label of the closed group of the active sketch that holds the dimension `id`, if any.
 fn holding_group(app: &SolveApp, id: &str) -> Option<String> {
     tool_sketch(app)
@@ -1506,12 +1586,17 @@ fn open_drawn_editor(app: &mut SolveApp, d: Drawn, show_when_hidden: bool) -> bo
         app.set_status(solidcraft_ui_text::format("ui.group_held_dimension", &[("name", &name)]), false);
         return true;
     }
-    let (param, expr, driven) = match d.param {
-        Some(param) => {
+    let paper = paper_dimension(app, &d.id).map(|(hand, c)| {
+        let kept = c.param.as_deref().unwrap_or_default();
+        (hand, crate::length_input::paper(&app.session.doc, kept, quantity(&c.kind)))
+    });
+    let (param, expr, driven) = match (&paper, d.param) {
+        (Some((_, expr)), _) => (d.id.clone(), expr.clone(), None),
+        (None, Some(param)) => {
             let expr = app.session.doc.param(&param).map(|p| p.expr.clone()).unwrap_or_default();
             (param, expr, None)
         }
-        None => match freed(app, &d.id) {
+        (None, None) => match freed(app, &d.id) {
             Some((param, expr)) => (param, expr, Some(d.id.clone())),
             None => {
                 app.set_status(tr!("ui.dim_view.driven_no_value"), false);
@@ -1538,6 +1623,7 @@ fn open_drawn_editor(app: &mut SolveApp, d: Drawn, show_when_hidden: bool) -> bo
             driven,
             params: Default::default(),
             sheet: None,
+            paper: paper.map(|(hand, _)| hand),
             create_variable: None,
             opened: next_opened(),
             naming: None,
@@ -1570,6 +1656,7 @@ pub(crate) fn edit_sheet_text(target: SheetText, title: &str, text: String, at: 
             driven: None,
             params: Default::default(),
             sheet: Some(target),
+            paper: None,
             create_variable: None,
             opened: next_opened(),
             naming: None,
@@ -1725,7 +1812,8 @@ fn with_parameters(app: &mut SolveApp, e: &Edit, changes: serde_json::Map<String
 /// Offer an explicit definition only after a free, bare name was refused by the
 /// original unknown-parameter check. A single Enter never creates a variable from a typo.
 fn variable_offer(app: &SolveApp, e: &Edit, error: &str) -> Option<VariableOffer> {
-    if e.sheet.is_some() || !error.contains("unknown parameter") {
+    // A sheet's sketch defines no parameter of the design.
+    if e.sheet.is_some() || e.on_paper() || !error.contains("unknown parameter") {
         return None;
     }
     let name = e.expr.trim();
@@ -1915,8 +2003,7 @@ fn unsolved_sector(app: &SolveApp, kind: &ConstraintKind, pointer: Vec2) -> Opti
     if !matches!(kind, ConstraintKind::Angle { .. }) {
         return None;
     }
-    let sk = app.session.doc.sketch(app.session.active_sketch?).ok()?;
-    dim_frame_at(sk, kind, Some(pointer))
+    dim_frame_at(tool_sketch(app)?.record(&app.session)?, kind, Some(pointer))
 }
 
 /// Whether Automatic placement may put an angle's value at `spot` (stored form, from the
@@ -1950,8 +2037,7 @@ fn clicked_on_the_previewed_side(frame: &DimFrame, clicked: Vec2, pointer: Vec2)
 /// The frame `kind` has in the active sketch as the design holds it now, before the dimension
 /// being added is solved: the one `sketch.dimension` reads `text_at` against.
 fn unsolved_frame(app: &SolveApp, kind: &ConstraintKind) -> Option<DimFrame> {
-    let sk = app.session.doc.sketch(app.session.active_sketch?).ok()?;
-    solidcraft_engine::sketch::dim_frame(sk, kind)
+    solidcraft_engine::sketch::dim_frame(tool_sketch(app)?.record(&app.session)?, kind)
 }
 
 /// Puts the spot Automatic placement chose this frame for the dimension being placed (by its
@@ -2626,7 +2712,7 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
     let draft = editor_draft.or_else(|| placing.then(|| placement_preview(app)).flatten());
     let hand = tool_sketch(app);
     let st = typed.clone().unwrap_or_else(|| hand.map_or_else(|| crate::open_meshing::shown_world(app), |hand| hand.shown_world(app)));
-    let Some(ss) = hand.and_then(|hand| st.sketch(hand.id())) else {
+    let Some((hand, ss)) = hand.and_then(|hand| Some((hand, st.sketch(hand.id())?))) else {
         set_drawn_in((ui.ctx().viewport_id(), proj.rect), app.viewport.tile, Vec::new());
         // Only a finished sketch's dimension edited from the model view stays open, at its text.
         let model = EDIT.with(|e| {
@@ -2688,10 +2774,7 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
     let centres = chain_centres(sk);
     let draft_sketch = draft.as_ref().and_then(|(_, d)| d.preview.sketch(d.sketch));
     let draft_centres = draft_sketch.map(|solved| chain_centres(&solved.sketch));
-    // A driven draft is keyed by its constraint id (it has no parameter).
-    let ours = |c: &solidcraft_engine::sketch::Constraint| {
-        draft.as_ref().is_some_and(|(param, _)| c.param.as_deref() == Some(param.as_str()) || (c.driven && c.id == *param))
-    };
+    let ours = |c: &solidcraft_engine::sketch::Constraint| draft.as_ref().is_some_and(|(param, _)| dimension_key(hand, c) == param);
     // Drawn from the typed value's solve, the sketch already holds the draft: it is told apart
     // by its parameter, as below.
     let mut constraints = sk.constraints.iter().filter(|c| typed.is_none() || !ours(c)).map(|c| (ss, c, false)).collect::<Vec<_>>();
@@ -2722,7 +2805,7 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         let Some(px) = mm_per_pixel(to, anchor) else { continue };
         let display_doc =
             if is_draft { draft.as_ref().map(|(_, d)| d.preview_doc.as_ref()).unwrap_or(app.session.doc.as_ref()) } else { app.session.doc.as_ref() };
-        let expr = c.param.as_ref().and_then(|p| display_doc.param(p)).map(|p| p.expr.as_str());
+        let expr = expression_of(display_doc, hand, c);
         let failing = source.report.failing.contains(&c.id);
         let col = if failing {
             crate::viewport::Conflict::glyph_colour(app, &tk)
@@ -2893,7 +2976,16 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
             });
         } else if !is_draft {
             let driven = c.driven.then(|| c.driven_param.clone()).flatten();
-            drawn.push(Drawn { id: c.id.clone(), param: c.param.clone(), driven, text: r, segs, marks, extension_segs, at: lay.text });
+            drawn.push(Drawn {
+                id: c.id.clone(),
+                param: parameter(hand, c).map(str::to_string),
+                driven,
+                text: r,
+                segs,
+                marks,
+                extension_segs,
+                at: lay.text,
+            });
         }
     }
     // #25276: the hovered dimension names its parameter and expression, so it can be reused
@@ -3004,6 +3096,7 @@ pub fn edit_param(app: &SolveApp, param: &str) {
             driven: None,
             params: Default::default(),
             sheet: None,
+            paper: None,
             create_variable: None,
             opened: next_opened(),
             naming: None,
@@ -3087,6 +3180,9 @@ pub(super) fn hit_while_editing(pos: Pos2) -> Option<Hit> {
     EDIT.with(|editor| {
         let editor = editor.borrow();
         let edit = editor.as_ref()?;
+        if edit.paper.is_some() && hit(pos).as_ref() == Some(&edit.param) {
+            return Some(Hit::Own);
+        }
         hit_while_editing_active(pos, &edit.param, edit.sketch.is_some())
     })
 }
@@ -3363,7 +3459,7 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
         flush_pending(app, ctx, &mut e);
     }
     if e.at.is_none() {
-        e.at = DRAWN.with(|d| d.borrow().iter().find(|x| x.param.as_deref() == Some(e.param.as_str())).map(|x| x.text.center()));
+        e.at = text_at(&e.param);
     }
     let Some(at) = e.at else {
         // Not drawn yet (this frame's solve): try again next frame, for a few frames.
@@ -3415,6 +3511,9 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                     let name_line = |ui: &mut egui::Ui| {
                         if e.sheet.is_some() {
                             crate::ui_kit::text(ui, &e.param, crate::ui_kit::Text::Inline)
+                        } else if e.on_paper() {
+                            // Its id says nothing to a person, and it has no name to insert elsewhere.
+                            crate::ui_kit::text(ui, app.tr_command("sketch.dimension", "Sketch Dimension"), crate::ui_kit::Text::Inline)
                         } else {
                             crate::ui_kit::text(ui, &tr!("dialog.dimension_name", name = &e.param), crate::ui_kit::Text::Inline)
                                 .backing_on_hover_text(tr!("dialog.dimension_insert_hint"))
@@ -3673,6 +3772,8 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
                 } else {
                     Err("The sketch changed; place the dimension again".into())
                 }
+            } else if let Some(hand) = e.paper {
+                change_paper_value(app, hand, &e.param, &submitted)
             } else if let Some(changes) = window::parameter_changes(&app.session.doc, &e.param, &e.expr, &e.params) {
                 with_parameters(app, &e, changes)
             } else if let Some(constraint) = &e.driven {
@@ -3953,7 +4054,7 @@ pub fn draft_preview() -> Option<(String, solidcraft_engine::sketch::Constraint,
         let e = edit.as_ref()?;
         let draft = e.draft.as_ref()?;
         let sk = draft.preview.sketch(draft.sketch)?.sketch.clone();
-        let c = sk.constraints.iter().find(|c| c.param.as_deref() == Some(e.param.as_str()))?.clone();
+        let c = sk.constraints.iter().find(|c| dimension_key(draft.hand, c) == e.param)?.clone();
         Some((e.expr.clone(), c, sk))
     })
 }
@@ -3962,14 +4063,7 @@ pub fn draft_preview() -> Option<(String, solidcraft_engine::sketch::Constraint,
 #[cfg(test)]
 pub fn placement_dimension_preview(app: &SolveApp) -> Option<solidcraft_engine::sketch::Constraint> {
     let (id, draft) = placement_preview(app)?;
-    draft
-        .preview
-        .sketch(draft.sketch)?
-        .sketch
-        .constraints
-        .iter()
-        .find(|c| c.param.as_deref() == Some(id.as_str()) || (c.driven && c.id == id))
-        .cloned()
+    draft.preview.sketch(draft.sketch)?.sketch.constraints.iter().find(|c| dimension_key(draft.hand, c) == id).cloned()
 }
 
 /// Dimensions drawn last frame: (id, text centre on screen), for tests and the control channel.

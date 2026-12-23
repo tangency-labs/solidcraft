@@ -3,8 +3,8 @@ use solidcraft_derive::json;
 
 use super::{
     ChainParams, ChainResult, ConstructionParams, ConstructionResult, CreateParams, CreateResult, DeleteParams, DeleteResult, DimensionTextParams,
-    DimensionTextResult, DragEndParams, DragEndResult, DragParams, DragResult, MovePointParams, MovePointResult, MovePointsParams, MovePointsResult,
-    OptionsParams, OptionsReply, OptionsResult, SketchOptions, SolveParams, SolveResult,
+    DimensionTextResult, DimensionValueParams, DragEndParams, DragEndResult, DragParams, DragResult, MovePointParams, MovePointResult,
+    MovePointsParams, MovePointsResult, OptionsParams, OptionsReply, OptionsResult, SketchOptions, SolveParams, SolveResult,
 };
 use crate::Session;
 use crate::schema::tests::{assert_keys, conforms};
@@ -57,6 +57,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<DragParams>(), &["entity", "from", "live", "sketch", "to", "with"]);
     assert_keys(input_schema_for::<DragEndParams>(), &["cancel", "constraint", "sketch"]);
     assert_keys(input_schema_for::<DimensionTextParams>(), &["at", "dimension", "reset", "sketch"]);
+    assert_keys(input_schema_for::<DimensionValueParams>(), &["dimension", "sketch", "value"]);
     assert_keys(
         input_schema_for::<OptionsParams>(),
         &[
@@ -452,6 +453,16 @@ fn the_schemas_take_what_the_handlers_read() {
             (json!({"dimension": "d1", "reset": false}), false),
             (json!({"dimension": "d1"}), false),
             (json!({"at": [1, 2]}), false),
+        ],
+    );
+    takes(
+        input_schema_for::<DimensionValueParams>(),
+        &[
+            (json!({"dimension": "k1", "value": 5}), true),
+            (json!({"dimension": "k1", "value": "Inset + 5", "sketch": "S"}), true),
+            (json!({"dimension": "k1"}), false),
+            (json!({"value": 5}), false),
+            (json!({"dimension": "k1", "value": true}), false),
         ],
     );
     takes(

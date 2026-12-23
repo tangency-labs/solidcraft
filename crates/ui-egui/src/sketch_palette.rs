@@ -605,8 +605,18 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         return;
     }
     // The model's sketch, by its feature: what only such a sketch has is left out for a drawing's.
-    let model_sketch = match tool_sketch(app) {
+    let hand = tool_sketch(app);
+    let model_sketch = match hand {
         Some(InHand::Model(sketch)) => Some(sketch),
+        _ => None,
+    };
+    let units_note = match hand {
+        Some(InHand::Sheet { drawing, sketch }) => app
+            .session
+            .doc
+            .drawing(drawing)
+            .and_then(|drawing| drawing.sheet_sketch(sketch))
+            .map(|record| if record.owner.view().is_some() { tr!("sketch_sheet.sizes_in_view") } else { tr!("sketch_sheet.sizes_on_paper") }),
         _ => None,
     };
     let (opts, remaining, solved, total, geometry, open_ends, untied_ends, redundant) = {
@@ -747,6 +757,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::scenario::publish_target("sketch_palette:status_header", status_label.rect.union(meter.rect).intersect(ui.clip_rect()));
         crate::scenario::publish_rect("sketch_palette:meter", meter.rect);
         crate::scenario::publish_count("sketch_palette:constrained_fraction", f64::from(fraction));
+        if let Some(note) = &units_note {
+            crate::ui_kit::text(ui, note, crate::ui_kit::Text::Hint("sketch_units"));
+        }
         if !redundant.is_empty() {
             let label = tr!("sketch.select_redundant", count = &redundant.len().to_string());
             let button = crate::ui_kit::button(ui, label, crate::ui_kit::Button::Normal).backing_on_hover_text(tr!("sketch.select_redundant_tip"));

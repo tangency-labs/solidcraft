@@ -1014,6 +1014,7 @@ sketch.dimension .text_at Point2
 sketch.dimension .text_offset Point2
 sketch.dimension .value LengthExpr
 sketch.dimension_text .at Point2
+sketch.dimension_value .value LengthExpr
 sketch.drag .from Point2
 sketch.drag .to Point2
 sketch.draw.dimensioned .dimensions<DimensionValues>.diameter LengthExpr
