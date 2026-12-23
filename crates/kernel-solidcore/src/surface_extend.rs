@@ -3046,13 +3046,19 @@ struct Longer {
     length: f64,
     grown: Vec<usize>,
     free: BTreeSet<usize>,
+    /// How many separate sides it grew at: runs of picked edges that share vertices.
+    sides: usize,
 }
 
 impl Facing<'_> {
     /// The surface continued naturally `length` past its edges `picked`, or as far as the kernel
     /// names it can be where that is less: the other may still come the rest of the way.
     fn continued(&self, builds: &Builds, picked: &[(usize, usize)], length: f64) -> Attempted<Longer> {
-        let made = |length: f64| builds.continued(self.body, self.at, picked, length).map(|(body, grown, free)| Longer { body, length, grown, free });
+        let r = self.body.record();
+        let edges = picked.iter().filter_map(|(e, _)| r.edges.get(*e).map(|edge| (*e, edge.vertices))).collect();
+        let sides = crate::surface_trim::joined_at_vertices(edges).len();
+        let made =
+            |length: f64| builds.continued(self.body, self.at, picked, length).map(|(body, grown, free)| Longer { body, length, grown, free, sides });
         match made(length) {
             Err(Refusal::TooFar { largest: Some(l), .. }) if l > 0.0 && l < length => made(l),
             made => made,
@@ -3095,13 +3101,16 @@ impl Facing<'_> {
     /// `cut`, runs through it elsewhere too than where the two end on each other (at `end`, the
     /// other one cut back). A continued surface that waves or bulges can come back that way, and cut
     /// a hole or a bite out of this one. It does where, by more than the tolerance the ends of an
-    /// extension are held to ([`far_tolerance`]):
+    /// extension are held to ([`far_tolerance`], and never less than what counts as touching):
     /// - it crosses the surface as it was (its faces in the shells that grew, by the kernel's
     ///   imprint) off its outline: anywhere, not only at the points [`keeps_all_of`] asks about;
     /// - a line of the cut ([`crate::surface_trim::cut_lines`]) doesn't reach `end` at all, or has a
     ///   point ([`curve_points`]) on `other` but off `end`: cut by a part of `other` that is itself
     ///   cut away. Where this surface is the wider one, the line runs on past both, and may;
-    /// - the cut has more outlines than the surface had: a hole both ends share.
+    /// - the cut has more such lines than the surface has sides that grew. One line parts all of a
+    ///   side's far edge from it, so each other one is a hole, or a bite out of the extension's own
+    ///   side, also where both ends have the same one. A line that nowhere leaves the outline of
+    ///   the continued surface cuts nothing out.
     ///
     /// What can't be measured is an error, so no meeting is told that wasn't checked.
     fn run_through(&self, long: &Longer, cut: &Body, other: &Body, end: &Body) -> Result<bool> {
@@ -3112,39 +3121,41 @@ impl Facing<'_> {
                 .distance)
         };
         let all = |x: &Body| (0..x.face_count()).collect::<Vec<usize>>();
-        let tol = far_tolerance(self.body.size(), long.length);
+        let touch = crate::surface_trim::touch_of(&long.body).max(crate::surface_trim::touch_of(end));
+        let near = far_tolerance(self.body.size(), long.length).max(touch);
+        let outline = |r: &brep::Brep| r.edges.iter().enumerate().filter(|(_, e)| e.uses.len() == 1).map(|(i, _)| i).collect::<Vec<usize>>();
         let r = self.body.record();
         let grew = |shell: &Vec<usize>| shell.iter().any(|f| long.grown.contains(f));
         let own: Vec<usize> = connected_faces(r).into_iter().filter(grew).flatten().collect();
         if let Some((imprinted, made)) = crate::intersection::imprinted_edges(self.body, Some(&own), other, None)? {
-            let outline: Vec<usize> = r.edges.iter().enumerate().filter(|(_, e)| e.uses.len() == 1).map(|(i, _)| i).collect();
+            let rim = outline(r);
             let mut points = Vec::new();
             curve_points(&imprinted, made, &mut points)?;
             for p in points {
-                if outline.is_empty() || to(p, self.body, Members::Edges(&outline))? > tol {
+                if rim.is_empty() || to(p, self.body, Members::Edges(&rim))? > near {
                     return Ok(true);
                 }
             }
         }
-        if crate::surface_trim::outlines(cut)? > crate::surface_trim::outlines(self.body)? {
-            return Ok(true);
-        }
-        let (of_end, of_other) = (all(end), all(other));
-        let touch = crate::surface_trim::touch_of(&long.body).max(crate::surface_trim::touch_of(end));
+        let (of_end, of_other, rim) = (all(end), all(other), outline(long.body.record()));
+        let mut lines = 0;
         for line in crate::surface_trim::cut_lines(&long.body, cut, touch)? {
             let reach = crate::distance::edges_closest(cut, &line, end, Members::Faces(&of_end))?;
-            if reach.ok_or_else(|| failed("meet", "a cut can't be measured to the surface it ends on"))?.distance > touch {
+            if reach.ok_or_else(|| failed("meet", "a cut can't be measured to the surface it ends on"))?.distance > near {
                 return Ok(true);
             }
             let mut points = Vec::new();
             curve_points(cut, line, &mut points)?;
+            let mut inside = rim.is_empty();
             for p in points {
-                if to(p, end, Members::Faces(&of_end))? > tol && to(p, other, Members::Faces(&of_other))? <= tol {
+                if to(p, end, Members::Faces(&of_end))? > near && to(p, other, Members::Faces(&of_other))? <= near {
                     return Ok(true);
                 }
+                inside = inside || to(p, &long.body, Members::Edges(&rim))? > near;
             }
+            lines += usize::from(inside);
         }
-        Ok(false)
+        Ok(lines > long.sides)
     }
 }
 
@@ -6184,11 +6195,14 @@ mod tests {
         [extend_to_meet(&fx, &fy, within).unwrap(), extend_to_meet(&fy, &fx, within).unwrap().map(|(y, x)| (x, y))]
     }
 
-    /// The sheet z = (p + l y²)/40 over y −5…5, p a cubic and l a line along x: from the polar values
-    /// (x, p, l) of its four rows of points, and y²'s, 25, −25, 25.
-    fn looping_sheet(rows: [(f64, f64, f64); 4]) -> Body {
-        let across = [(-5.0, 25.0), (0.0, -25.0), (5.0, 25.0)];
-        let net: Vec<Vec3> = across.iter().flat_map(|(y, yy)| rows.map(|(x, p, l)| Vec3::new(x, *y, (p + l * yy) / 40.0))).collect();
+    /// The polar values of y² over −5…5, for [`looping_sheet`].
+    const Y_SQUARED: [f64; 3] = [25.0, -25.0, 25.0];
+
+    /// The sheet z = (p + l q)/40 over y −5…5, p a cubic and l a line along x, q a quadratic in y:
+    /// from the polar values (x, p, l) of its four rows of points, and q's.
+    fn looping_sheet(rows: [(f64, f64, f64); 4], q: [f64; 3]) -> Body {
+        let across = [-5.0, 0.0, 5.0].into_iter().zip(q);
+        let net: Vec<Vec3> = across.flat_map(|(y, q)| rows.map(|(x, p, l)| Vec3::new(x, y, (p + l * q) / 40.0))).collect();
         bezier_sheet([3, 2], &net)
     }
 
@@ -6208,7 +6222,7 @@ mod tests {
     fn a_surface_that_comes_back_through_the_other_past_where_they_meet_cuts_nothing_out_of_it() {
         let a = flat_spline_sheet();
         for e in [2.0, 6.0, 12.0] {
-            let b = looping_sheet([(e + 6.0, 980.0, 7.0), (e + 4.0, 364.0, 5.0), (e + 2.0, 120.0, 3.0), (e, 32.0, 1.0)]);
+            let b = looping_sheet([(e + 6.0, 980.0, 7.0), (e + 4.0, 364.0, 5.0), (e + 2.0, 120.0, 3.0), (e, 32.0, 1.0)], Y_SQUARED);
             for (order, met) in met_either_way(&a, Vec3::ZERO, &b, Vec3::new(e, 0.0, 0.8), f64::INFINITY).into_iter().enumerate() {
                 let (ma, mb) = met.unwrap_or_else(|| panic!("e = {e}, order {order}: they meet at x = {}", e - 1.0));
                 assert!(rel(area(&ma), 10.0 * (99.0 + e)) < 1e-6, "e = {e}, order {order}: {}", area(&ma));
@@ -6217,23 +6231,30 @@ mod tests {
         }
     }
 
-    /// Two that no length brings to one clean line (#36989) are no meeting, rather than one with a
-    /// part missing. The flat sheet's extension from x = 0 on, and
+    /// Two for which no lengths tried give one clean line (#36989) are no meeting, rather than one
+    /// with a part missing. The flat sheet's extension from x = 0 on, and
     /// - x = 12 − t, 40 z = (1 − t)((t − 5/2)² + y² − 4), over t −6…0: the circle of radius 2 about
-    ///   x = 9.5 crosses the line x = 11 they meet along, so the flat one is bitten beside it;
+    ///   x = 9.5 crosses the line x = 11 they meet along, so the flat one is bitten beside it (only
+    ///   a flat sheet ending between x = 11 and 11.5 and the other one short of t = 4.5 would do);
     /// - 40 z = (10 − x)((x − 5)² + y² − 1), over x −10…0, above the flat sheet and heading the same
     ///   way: both come to the unit circle about x = 5 before the line x = 10, so both would have the
-    ///   same hole in them.
+    ///   same hole in them;
+    /// - the same with (y − 5)² for y²: half of that circle, so both would have the same bite, π/2,
+    ///   out of their side y = 5, which leaves each its one outline.
     ///
     /// The rows are the polar values of p = 9/4 − 29t/4 + 6t² − t³, l = 1 − t over −6, 0, and of
-    /// p = 240 − 124x + 20x² − x³, l = 10 − x over −10, 0.
+    /// p = 240 − 124x + 20x² − x³, l = 10 − x over −10, 0; those of (y − 5)² are 100, 0, 0.
     #[test]
-    fn surfaces_that_only_meet_with_a_loop_beside_the_line_are_no_meeting() {
+    fn surfaces_that_only_meet_with_a_loop_or_a_bite_beside_the_line_are_no_meeting() {
         let a = flat_spline_sheet();
         let across = [(18.0, 477.75, 7.0), (16.0, 103.25, 5.0), (14.0, 16.75, 3.0), (12.0, 2.25, 1.0)];
         let before = [(-10.0, 4480.0, 20.0), (-20.0 / 3.0, 5200.0 / 3.0, 50.0 / 3.0), (-10.0 / 3.0, 1960.0 / 3.0, 40.0 / 3.0), (0.0, 240.0, 10.0)];
-        for (what, rows, at) in [("across the line", across, Vec3::new(12.0, 0.0, 2.25 / 40.0)), ("before it", before, Vec3::new(0.0, 0.0, 6.0))] {
-            for met in met_either_way(&a, Vec3::ZERO, &looping_sheet(rows), at, 40.0) {
+        for (what, rows, q, at) in [
+            ("across the line", across, Y_SQUARED, Vec3::new(12.0, 0.0, 2.25 / 40.0)),
+            ("before it", before, Y_SQUARED, Vec3::new(0.0, 0.0, 6.0)),
+            ("before it, at the side", before, [100.0, 0.0, 0.0], Vec3::new(0.0, 0.0, 12.25)),
+        ] {
+            for met in met_either_way(&a, Vec3::ZERO, &looping_sheet(rows, q), at, 40.0) {
                 assert!(met.is_none(), "{what}: {:?}", met.map(|(a, b)| (area(&a), area(&b))));
             }
         }
