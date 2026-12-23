@@ -7,8 +7,8 @@
 //! cache entries are held until then, and a refusal takes the evaluation back to the refused
 //! feature, which then ends as it did when the check ran in line: a fast build ("Certify
 //! geometry" off) whose check refused it is run once more certified ([`Failure::retry`]), and
-//! any other fails with the check's error and warnings. The results are the same either way;
-//! only the time differs.
+//! any other fails with the check's error and warnings. A certified run that fails as well leaves
+//! the first refusal as the feature's error ([`Failure::first`]).
 //!
 //! A window's evaluation does not wait for the checks still running when its last feature is
 //! done ([`Pending`], `Model::set_background_checks`): the results show at once, and the checks
@@ -67,6 +67,9 @@ pub(super) struct Failure {
     /// ("Certify geometry" off, no live preview): the feature is built again certified, as in
     /// line, instead of failing with the check's error.
     pub retry: bool,
+    /// The bodies are the certified run's of a refused build: the refusal the feature ends with
+    /// when this check refuses them too.
+    pub first: Option<Box<Failure>>,
 }
 
 /// A check that refused feature `index`'s bodies.
@@ -475,7 +478,10 @@ impl Checks {
                     id: r.id,
                     key: r.key,
                     saved: r.saved,
-                    failure: Failure { error, ..r.failure },
+                    failure: match r.failure.first {
+                        Some(first) => *first,
+                        None => Failure { error, ..r.failure },
+                    },
                 })));
             }
             let upto = self.running.front().map_or(usize::MAX, |next| next.index);
@@ -514,6 +520,7 @@ impl Checks {
                 repair: None,
                 ms: 0.0,
                 retry: false,
+                first: None,
             },
             move || loop {
                 if stop.is_stopped() {
@@ -718,7 +725,15 @@ mod tests {
     }
 
     fn failure() -> Failure {
-        Failure { error: KernelError::Failed(String::new()), warning: Some("kept".into()), import_report: None, repair: None, ms: 1.0, retry: false }
+        Failure {
+            error: KernelError::Failed(String::new()),
+            warning: Some("kept".into()),
+            import_report: None,
+            repair: None,
+            ms: 1.0,
+            retry: false,
+            first: None,
+        }
     }
 
     fn entry(key: u64) -> CacheEntry {

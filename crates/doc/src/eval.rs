@@ -3145,9 +3145,6 @@ pub(crate) struct UncheckedBuild {
     check_warning: Option<String>,
     /// Its warning as the cache keeps it (without the notes that follow the sketches).
     warning: Option<String>,
-    /// The rigor its bodies were built at: a certified preview's ([`Model::set_preview_certified`])
-    /// is not the design's. Their check keeps it.
-    rigor: kernel::rigor::Rigor,
 }
 
 /// Which cache key of a feature its new bodies were stamped with ([`ModelState::stamp`]).
@@ -13147,18 +13144,15 @@ impl Model {
                                 import_report: r.import_report.clone(),
                                 repair: r.repair.clone(),
                                 ms: r.ms,
-                                // Refused in line, OK's own fast build of it is run again certified;
-                                // a certified preview's build is that run already.
-                                retry: build.rigor == kernel::rigor::Rigor::Fast && self.preview == PreviewRigor::Off,
+                                // Refused, it is run again certified, as this evaluation's own build.
+                                retry: self.preview == PreviewRigor::Off,
+                                first: None,
                             };
                             let name = f.name.clone();
                             let pool = checks.threads();
                             // (a check that could not start beside the evaluation ran here: the
                             // feature is built and checked as usual instead)
-                            kernel::with_rigor(build.rigor, || {
-                                checks.start(i, f.id, key.whole, saved, failure, move || kernel::guard(&name, || run_kept(after, inputs, &pool)))
-                            })
-                            .is_ok()
+                            checks.start(i, f.id, key.whole, saved, failure, move || kernel::guard(&name, || run_kept(after, inputs, &pool))).is_ok()
                         }
                         None => !build.deferred,
                     };
@@ -13341,14 +13335,13 @@ impl Model {
                 let refused = checks.refused(i);
                 let was_refused = refused.is_some();
                 // A check that refused a fast build of it: the feature is run again certified, as
-                // the same refusal in line is, and ends with that run. Not once the evaluation is
-                // cancelled, as there.
+                // the same refusal in line is. Where that run fails too, the feature ends with this
+                // first refusal. Not once the evaluation is cancelled, as there.
                 let certify_refused = refused.as_ref().is_some_and(|x| x.retry) && !kernel::watch::cancelled() && !crate::progress::cancelled();
-                let refused = refused.filter(|_| !certify_refused);
+                let (refused, first_refusal) =
+                    if certify_refused { (None, refused.map(|x| overlap::Failure { retry: false, ..x })) } else { (refused, None) };
                 // The fast build whose check a refusal would send to the certified run.
                 let mut fast_retry = false;
-                // The rigor of the run whose bodies stand, which their check keeps.
-                let mut ran_at = rigor;
                 // Capture the code only if the returned error matches the failed call.
                 // A recovered failure earlier in this feature is not the feature's error.
                 let mut kernel_error_code = None;
@@ -13497,7 +13490,6 @@ impl Model {
                                     // is the feature's result: cached as any other.
                                     unretried &= !settled;
                                     fast_retry = retry.is_some() && at == kernel::rigor::Rigor::Fast;
-                                    ran_at = at;
                                     // A certified run that fails without listing faces says less
                                     // than the fast run's refusal that listed them (a facts query
                                     // the proofs can't finish, C30): that refusal is the result.
@@ -13551,13 +13543,15 @@ impl Model {
                         repair: repair.clone(),
                         ms: t0.elapsed().as_secs_f64() * 1000.0,
                         retry: fast_retry,
+                        first: first_refusal.clone().map(Box::new),
                     };
                     let name = f.name.clone();
                     let pool = checks.threads();
                     let (after, inputs) = after;
-                    // At the rigor the bodies were built at, as in line: a certified run's check
-                    // certifies.
-                    r = kernel::with_rigor(ran_at, || {
+                    // At the evaluation's rigor, whichever run built the bodies; the certified run
+                    // of a refused build is checked certified, as in line.
+                    let check_rigor = if certify_refused { kernel::rigor::Rigor::Certified } else { rigor };
+                    r = kernel::with_rigor(check_rigor, || {
                         checks.start(i, f.id, key.whole, saved, failure, move || kernel::guard(&name, || run_kept(after, inputs, &pool)))
                     });
                 }
@@ -13587,6 +13581,18 @@ impl Model {
                     if r.is_ok() {
                         note_cut_removed(doc, &state, &next, f, &mut warning);
                     }
+                }
+                // The certified run of a refused build that fails too says nothing new: the first
+                // refusal stands, with its own words. A panic and a cancel stay as they are.
+                if let Some(first) = first_refusal
+                    && r.is_err()
+                    && !matches!(r, Err(kernel::KernelError::Internal(_)))
+                    && !kernel::watch::cancelled()
+                    && !crate::progress::cancelled()
+                {
+                    r = Err(first.error);
+                    (warning, import_report, repair) = (first.warning, first.import_report, first.repair);
+                    (kernel_error_code, lost_projections, refused_faces) = (None, None, None);
                 }
                 let ms = match (&cached, refused) {
                     (Some(c), _) => c.ms,
@@ -13638,7 +13644,6 @@ impl Model {
                             stamped_by,
                             check_warning: check_warning.clone(),
                             warning: warning.clone(),
-                            rigor: ran_at,
                         })
                     });
                 let error = match r {

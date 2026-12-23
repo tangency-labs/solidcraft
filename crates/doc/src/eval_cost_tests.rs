@@ -7935,8 +7935,7 @@ fn a_fast_build_its_check_refuses_is_run_again_certified_wherever_the_check_runs
         ok.unprime();
         built(&ok, &[part], "OK after a preview");
         assert_eq!((work.unchecked_builds_taken, work.blends), (1, 1), "the preview's build, then the certified run");
-        // A certified preview's build is checked certified: nothing refuses it here, and where the
-        // certified check does, there is no other run to make.
+        // A certified preview's build is checked as any other: refused, it is run again certified.
         const EVERY: &[Rigor] = &[Rigor::Fast, Rigor::Certified];
         for (refused, fails) in [(FAST, false), (EVERY, true)] {
             let mut ok = start();
@@ -7950,7 +7949,7 @@ fn a_fast_build_its_check_refuses_is_run_again_certified_wherever_the_check_runs
             ok.unprime();
             let error = ok.result(round).and_then(|r| r.error.clone()).unwrap_or_default();
             assert_eq!(error.contains("refused for a test"), fails, "a certified preview: {error}");
-            assert_eq!((work.unchecked_builds_taken, work.blends), (1, 0), "a certified preview, refused {fails}");
+            assert_eq!((work.unchecked_builds_taken, work.blends), (1, 1), "a certified preview, refused {fails}");
         }
 
         // Refused certified too: the check's error, after one certified run.
