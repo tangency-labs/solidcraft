@@ -398,7 +398,7 @@ fn describe_returns_both_schemas() {
 
 #[test]
 fn inspect_schemas_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<DocumentInspectParams>(), &["bodies", "limit", "measure", "offset", "sketch_counts", "timeline"]);
+    assert_keys(input_schema_for::<DocumentInspectParams>(), &["bodies", "history", "limit", "measure", "offset", "sketch_counts", "timeline"]);
     assert_keys(input_schema_for::<MeasureParams>(), &["bodies", "count_only", "items", "limit", "mode", "names_only", "offset", "within"]);
     assert_keys(input_schema_for::<CommandsParams>(), &[]);
     assert_keys(input_schema_for::<MaterialListParams>(), &[]);
@@ -695,6 +695,42 @@ fn document_inspect_replies_match_its_schema() {
     let r = run(&mut s, "document.inspect", json!({}));
     matches::<DocumentInspectResult>("document.inspect", &r, false);
     assert!(r["bodies"].as_array().is_some_and(|b| b.iter().any(|b| b["removed_later"] == true)), "{r}");
+}
+
+/// `history` names the steps `edit.undo` and `edit.redo` would take, the next one first, without
+/// playing them; without it the reply is as it was.
+#[test]
+fn document_inspect_names_the_undo_and_redo_steps_without_playing_them() {
+    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0], "body_name": "Second"}));
+    run(&mut s, "parameters.add", json!({"name": "t", "expression": "3 mm"}));
+    let plain = run(&mut s, "document.inspect", json!({}));
+    assert!(plain.get("undo_history").is_none() && plain.get("redo_history").is_none(), "{plain}");
+    let labels = |r: &Value, key: &str| -> Vec<String> {
+        r[key].as_array().map(|a| a.iter().map(|x| x["label"].as_str().unwrap_or_default().to_string()).collect()).unwrap_or_default()
+    };
+
+    let (undo, redo) = (s.undo.len(), s.redo.len());
+    let r = run(&mut s, "document.inspect", json!({"history": true}));
+    matches::<DocumentInspectResult>("document.inspect", &r, false);
+    assert_eq!((s.undo.len(), s.redo.len()), (undo, redo), "nothing is played");
+    let steps = labels(&r, "undo_history");
+    assert_eq!(steps.len() as u64, r["undo"].as_u64().unwrap(), "{r}");
+    assert!(steps.iter().all(|l| !l.is_empty()), "{r}");
+    assert!(r["undo_history"][0]["steps"].as_u64().is_some_and(|n| n >= 1), "{r}");
+    assert!(r.get("redo_history").is_none(), "no redo step yet: {r}");
+
+    // The first label is the one `edit.undo` answers, and it moves to the redo list.
+    let undone = run(&mut s, "edit.undo", json!({}));
+    assert_eq!(undone["undone"], json!(steps[0]), "{undone}");
+    let r = run(&mut s, "document.inspect", json!({"history": true}));
+    assert_eq!(labels(&r, "undo_history"), steps[1..], "{r}");
+    assert_eq!(labels(&r, "redo_history"), [steps[0].clone()], "{r}");
+    assert_eq!(r["redo"], json!(1));
+    // Without `history` the counts are all there is.
+    let r = run(&mut s, "document.inspect", json!({"history": false}));
+    assert!(r.get("undo_history").is_none() && r.get("redo_history").is_none(), "{r}");
 }
 
 /// `timeline` and `bodies` make a large design's reply small (#14162): a summary row has only
