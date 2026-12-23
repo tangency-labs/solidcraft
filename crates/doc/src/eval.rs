@@ -19089,10 +19089,15 @@ fn named_body(st: &ModelState, name: &str, p: Vec3, names: &[&str]) -> Option<us
     let token = bare.find(':').map(|k| &bare[..=k]);
     let mut hits: Vec<(usize, bool)> = Vec::new();
     for (i, b) in st.bodies.iter().enumerate() {
-        if b.body.is_mesh() || token.is_some_and(|t| !crate::naming::face_names(b).iter().any(|n| n.contains(t))) {
+        // A face merged into another keeps its name as an alias (#37119).
+        let held = |t: &str| {
+            let names = crate::naming::names(b);
+            names.faces.iter().chain(names.info.iter().flat_map(|i| &i.aliases)).any(|n| n.contains(t))
+        };
+        if b.body.is_mesh() || token.is_some_and(|t| !held(t)) {
             continue;
         }
-        if let Ok(hit) = crate::name_lookup::locate_projected_edge(b, name, p)
+        if let Ok(hit) = crate::name_lookup::locate_rounded_edge(b, name, p)
             .or_else(|miss| crate::name_lookup::recover_complete_round_rim(b, name, p, names).ok_or(miss))
         {
             hits.push((i, hit.on_point));
@@ -19502,7 +19507,7 @@ fn locate_blend_edge(
     name: &str,
     p: Vec3,
 ) -> std::result::Result<crate::naming::EdgeHit, String> {
-    crate::name_lookup::locate_projected_edge(mb, name, p)
+    crate::name_lookup::locate_rounded_edge(mb, name, p)
         .or_else(|miss| crate::name_lookup::recover_complete_round_rim(mb, name, p, &trusted_blend_names(f, edges)).ok_or(miss))
 }
 

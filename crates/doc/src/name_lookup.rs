@@ -434,9 +434,14 @@ pub(crate) fn locate_projected_edge_from(b: &ModelBody, saved_body: &str, name: 
             .or_else(|| recover_positional_edge(b, name, near))
             .or_else(|| recover_numbered_rib_edge(b, name, near))
             .or_else(|| recover_edge_past_coplanar_strip(b, name, near))
-            .or_else(|| recover_edge_of_merged_face(b, name, near))
             .ok_or(miss)
     })
+}
+
+/// As [`locate_projected_edge`], for the edge of a fillet or chamfer: also by the name its wall had
+/// before it became part of another face (see [`recover_edge_of_merged_face`]).
+pub(crate) fn locate_rounded_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, String> {
+    locate_projected_edge(b, name, near).or_else(|miss| recover_edge_of_merged_face(b, name, near).ok_or(miss))
 }
 
 /// A saved edge whose wall has since become part of another face (#37119). A round wall built up

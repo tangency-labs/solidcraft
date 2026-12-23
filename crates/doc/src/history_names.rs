@@ -48,8 +48,8 @@ pub struct Names {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FaceInfo {
     /// Names of the other faces merged into it. A reference to one of them is to a face that is
-    /// not this one as it was picked: a feature's reference by one finds nothing, but for a blend's
-    /// or a projection's edge that can only be one edge of this face (`name_lookup`, #37119).
+    /// not this one as it was picked: a feature's reference by one finds nothing, but for a
+    /// fillet's or chamfer's edge that can only be one edge of this face (`name_lookup`, #37119).
     pub aliases: Vec<String>,
     /// Other names of this very face: the roles besides its first of a face the feature that
     /// built it made from several (a side drawn in collinear pieces is one face, made by each).
@@ -1239,7 +1239,14 @@ pub(crate) fn merged_from(names: &Names, index: usize, name: &str) -> bool {
     let Some((_, around)) = crate::piece_names::piece_parts(core) else { return false };
     let stem = crate::naming::strip_piece(core);
     !around.is_empty()
-        && around.iter().all(|f| info.bounds.contains(*f) || info.bounds.iter().any(|bound| rounds_the_edge(bound, stem, f)))
+        && around.iter().all(|f| {
+            // A copy's qualifier has its copy after it (`…#[F6:+x]@F9.1`), its bounds each their own.
+            info.bounds.contains(*f)
+                || info.bounds.iter().any(|bound| {
+                    let (bound, here) = instance_suffix(bound);
+                    here == at && (bound == *f || rounds_the_edge(bound, stem, f))
+                })
+        })
         && info.aliases.iter().any(|a| {
             let (alias, here) = instance_suffix(a);
             here == at && alias == stem
