@@ -2044,12 +2044,81 @@ fn round_seam(
         (false, true) => return round_to_solid_face(doc, st, f, a, b, trim, extend, round, size, warning),
         (false, false) => {}
     }
+    if !extend {
+        return round_surfaces(doc, st, f, [a, b], trim, None, round, size, warning, &mut false);
+    }
+    let (was, said) = (st.clone(), warning.clone());
+    let mut several = false;
+    match round_surfaces(doc, st, f, [a, b], trim, Some(kernel::ShortSides::Every), round, size, warning, &mut several) {
+        Err(e) if several && !stopped(&e) => or_the_nearest_side(e, warning, |warning| {
+            (*st, *warning) = (was, said);
+            round_surfaces(doc, st, f, [a, b], trim, Some(kernel::ShortSides::Nearest), round, size, warning, &mut false)
+        }),
+        done => done,
+    }
+}
+
+/// `nearest` (the blend with a surface that stops short extended at the side nearest the other
+/// alone) where the blend with it extended at every side that stops short refuses with `every`
+/// for whatever reason: whether a blend can be built is known only once it is, and the one side
+/// is what a surface that can't take them all gets. The warning then says so, and why. Where the
+/// nearest side's alone does not build either, `every` stands, with its own code.
+fn or_the_nearest_side(every: DocError, warning: &mut Option<String>, nearest: impl FnOnce(&mut Option<String>) -> Result<()>) -> Result<()> {
+    let code = match &every {
+        DocError::Kernel(e) => kernel::failure::code_for(e),
+        _ => None,
+    };
+    match nearest(warning) {
+        Ok(()) => {
+            kernel::failure::clear();
+            let why = every.to_string();
+            let why = why.lines().next().unwrap_or_default().trim_end_matches(':');
+            note_once(
+                warning,
+                Some(format!(
+                    "the surface is extended at one side only: another side of it stops short of the other too, where the other is cut, but is \
+                     left short: extended there too, the seams can't be blended ({why}); the other's cut there has no edge to meet"
+                )),
+            );
+            Ok(())
+        }
+        Err(e) if stopped(&e) => Err(e),
+        Err(_) => Err(match every {
+            DocError::Kernel(e) => {
+                if code.is_none() {
+                    kernel::failure::clear();
+                }
+                DocError::Kernel(kernel::failure::with_code(e, code))
+            }
+            e => e,
+        }),
+    }
+}
+
+/// [`round_seam`] of two surface bodies, one that stops short of the other extended at `sides`
+/// (`None`: refused). `several` is set where they meet along more than one seam. The model is
+/// left partly changed where it is refused.
+fn round_surfaces(
+    doc: &Document,
+    st: &mut ModelState,
+    f: &Feature,
+    [a, b]: [&FaceAt; 2],
+    trim: FilletTrim,
+    sides: Option<kernel::ShortSides>,
+    round: SeamBlend<'_>,
+    size: kernel::SeamSize,
+    warning: &mut Option<String>,
+    several: &mut bool,
+) -> Result<()> {
     let i = st.bodies.iter().position(|x| x.name == a.body.0).ok_or_else(|| DocError::Unknown(format!("body `{}`", a.body)))?;
     let before = (trim != FilletTrim::Both).then(|| st.clone());
-    mutual_trim(doc, st, i, &b.body.0, kernel::TrimKeep::Side(a.point.0), &[b.point.0], true, extend, Some(size), warning)?;
+    let blend = kernel::SeamsToBlend { size, ends: true, sides: sides.unwrap_or(kernel::ShortSides::Every) };
+    let extend = sides.is_some();
+    mutual_trim(doc, st, i, &b.body.0, kernel::TrimKeep::Side(a.point.0), &[b.point.0], true, extend, Some(blend), warning)?;
     // The second body is gone now, so the sewn one may have moved down: find it again by its name.
     let sewn_at = st.bodies.iter().position(|x| x.name == a.body.0).ok_or_else(|| DocError::Invalid("the sewn body is missing".into()))?;
     let Some(sewn) = st.bodies.get(sewn_at).cloned() else { return Err(DocError::Invalid("body".into())) };
+    *several = kernel::sewn_seams(&sewn.body)?.len() > 1;
     let rounded = round_the_seam(&sewn.traced(), round)?;
     let Some(before) = before else {
         // Every trim refuses a point nearer the round than its own surface (`first` and `none`
@@ -2323,16 +2392,21 @@ fn round_to_solid_face(
         kernel::copy_faces(&solid_shown.body, &[solid.point.0])?
     };
     let face = Traced::step(face, &[&solid_shown]);
-    let at = SolidFace { i, sb: &sb, sheet, solid, solid_shown: &solid_shown, face: &face };
-    match round_across_faces(st, f, &at, trim, extend, round, size, kernel::ShortSides::Every, warning)? {
-        Rounded::LeftShort(note) => {
+    let at = SolidFace { i, sb: &sb, sheet, solid, solid_shown: &solid_shown, face: &face, several: std::cell::Cell::new(false) };
+    match round_across_faces(st, f, &at, trim, extend, round, size, kernel::ShortSides::Every, warning) {
+        Ok(Rounded::LeftShort(note)) => {
             // The faces the seams of every side cross are not those of the nearest side's alone.
             round_across_faces(st, f, &at, trim, extend, round, size, kernel::ShortSides::Nearest, warning)?;
             note_once(warning, Some(note));
+            Ok(())
         }
-        Rounded::Done | Rounded::Partway => {}
+        Ok(Rounded::Done | Rounded::Partway) => Ok(()),
+        // Nothing is written where it is refused.
+        Err(e) if extend && at.several.get() && !stopped(&e) => or_the_nearest_side(e, warning, |warning| {
+            round_across_faces(st, f, &at, trim, extend, round, size, kernel::ShortSides::Nearest, warning).map(|_| ())
+        }),
+        Err(e) => Err(e),
     }
-    Ok(())
 }
 
 /// The surface and the solid's face [`round_to_solid_face`] rounds between.
@@ -2346,6 +2420,8 @@ struct SolidFace<'a> {
     /// The solid as shown from the surface, and its picked face, copied out.
     solid_shown: &'a Traced,
     face: &'a Traced,
+    /// Set once a try sews the two along more than one seam.
+    several: std::cell::Cell<bool>,
 }
 
 /// What a try of [`round_to_faces`] came to.
@@ -2374,7 +2450,7 @@ fn round_across_faces(
     sides: kernel::ShortSides,
     warning: &mut Option<String>,
 ) -> Result<Rounded> {
-    let SolidFace { sb, sheet, solid, solid_shown, face, .. } = *at;
+    let &SolidFace { sb, sheet, solid, solid_shown, face, .. } = at;
     let blend = |ends: bool| kernel::SeamsToBlend { size, ends, sides };
     let one_face = match round_to_faces(st, f, at, face, trim, extend, blend(false), round, warning) {
         Ok(Rounded::Partway) => None,
@@ -2435,7 +2511,7 @@ fn round_to_faces(
     round: SeamBlend<'_>,
     warning: &mut Option<String>,
 ) -> Result<Rounded> {
-    let SolidFace { i, sb, sheet, solid, .. } = *at;
+    let &SolidFace { i, sb, sheet, solid, .. } = at;
     let refused = |why: &str| {
         DocError::Invalid(format!(
             "Surface Fillet and Chamfer: `{}` doesn't meet the face of `{}` along whole edges{why}: the surface must reach across the \
@@ -2453,8 +2529,12 @@ fn round_to_faces(
     // surface narrower or wider than the faces leaves part of the longer cut edge free (the
     // stitch split it where the other's ends lie). No seam at all is two that don't meet.
     let sewn = kernel::stitch(&[&ts.body, &tf.body], 0.0)?;
-    if kernel::sewn_seams(&sewn)?.is_empty() {
+    let seams = kernel::sewn_seams(&sewn)?.len();
+    if seams == 0 {
         return Err(refused(""));
+    }
+    if seams > 1 {
+        at.several.set(true);
     }
     let whole = kernel::sewn_along_whole_edges(&sewn)?;
     if !whole && !blend.ends {
@@ -2487,7 +2567,7 @@ fn round_to_faces(
 
 /// Mutual Trim: the body at `i` and `other` trimmed by each other (each keeping its picks), the
 /// kept pieces sewn into the first when `stitch`; their faces named after the faces they are
-/// pieces of. `blend` is the size of the blend their seams are to take, where they are.
+/// pieces of. `blend` is the blend their seams are to take, where they are.
 fn mutual_trim(
     doc: &Document,
     st: &mut ModelState,
@@ -2497,7 +2577,7 @@ fn mutual_trim(
     keep_with: &[Vec3],
     stitch: bool,
     extend: bool,
-    blend: Option<kernel::SeamSize>,
+    blend: Option<kernel::SeamsToBlend>,
     warning: &mut Option<String>,
 ) -> Result<()> {
     let j = st.bodies.iter().position(|b| b.name == other).ok_or_else(|| DocError::Unknown(format!("body `{other}`")))?;
@@ -2518,10 +2598,7 @@ fn mutual_trim(
         None => b.traced(),
     };
     let (ta, tb, note) = match blend {
-        Some(size) => {
-            let blend = kernel::SeamsToBlend { size, ends: true, sides: kernel::ShortSides::Every };
-            kernel::mutual_trim_to_blend(&a.body, &shown.body, keeps, keeps_with, extend, blend)?
-        }
+        Some(blend) => kernel::mutual_trim_to_blend(&a.body, &shown.body, keeps, keeps_with, extend, blend)?,
         None => kernel::mutual_trim_noted(&a.body, &shown.body, keeps, keeps_with, extend)?,
     };
     note_once(warning, note);
