@@ -1539,6 +1539,7 @@ mod tests {
     #[test]
     fn replacing_unsaved_changes_asks_every_agent_under_its_own_key() {
         solidcraft_engine_app::install();
+        crate::i18n::install();
         let exec = |id: &str, p: &Value| json!({"command": id, "params": p});
         for reach in [Reach::AppOnly, Reach::OwnFiles] {
             for (id, p) in [
