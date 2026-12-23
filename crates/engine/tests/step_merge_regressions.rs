@@ -80,3 +80,80 @@ fn shelled_thin_wide_tube_keeps_its_volume() {
         assert!((a.area - b.area).abs() < 1e-3 * a.area, "{turn} deg area {} -> {}", a.area, b.area);
     }
 }
+
+/// `step-closed-surface-model-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run --in
+/// closed_surface_box.step --save`): imports a STEP `MANIFOLD_SURFACE_SHAPE_REPRESENTATION`
+/// holding a `SHELL_BASED_SURFACE_MODEL` of one `CLOSED_SHELL` (20 × 20 × 20 mm box, which
+/// 0.69.0 read as a solid) and cuts a 10 × 10 × 20 mm corner notch (`solid.box` cut -> 6000 mm³,
+/// 2200 mm², 8 faces, 18 edges).
+///
+/// Older designs lack `Feature::closed_surface_models` (defaults to `false`), so opening and even
+/// rebuilding them from scratch keeps 0.69.0's solid reading and downstream cut intact with no
+/// "came out differently" note, while freshly importing the same STEP file sets
+/// `closed_surface_models: true` and reads it as a closed surface body (#35269).
+#[test]
+fn a_0_69_0_design_importing_a_closed_surface_model_keeps_its_solid_and_cut() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/step-closed-surface-model-0.69.0.sc");
+    let mut s = crate::session();
+    s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    s.execute("doc.open", &json!({"path": path})).unwrap();
+    assert_eq!(s.model.recomputed, 0, "shown as saved at once");
+    let import_feature = s
+        .doc
+        .features
+        .iter()
+        .find(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Import { .. }))
+        .expect("saved design has an Import feature");
+    assert!(!import_feature.closed_surface_models, "0.69.0 design has no closed_surface_models flag");
+    let embedded_step = match &import_feature.kind {
+        solidcraft_engine::doc::FeatureKind::Import { step, .. } => step.clone(),
+        _ => unreachable!(),
+    };
+    assert!(embedded_step.contains("SHELL_BASED_SURFACE_MODEL(") && embedded_step.contains("CLOSED_SHELL("));
+
+    let check_l_solid = |s: &mut Session, label: &str| {
+        let m = s.execute("inspect.measure", &json!({"bodies": ["Box"]})).unwrap();
+        let b = &m["bodies"][0];
+        let vol = b["volume_mm3"].as_f64().unwrap_or_else(|| panic!("{label}: expected solid volume, got {m}"));
+        let area = b["area_mm2"].as_f64().unwrap();
+        assert!((vol - 6000.0).abs() < 1e-3, "{label}: volume {vol} vs 6000");
+        assert!((area - 2200.0).abs() < 1e-3, "{label}: area {area} vs 2200");
+        assert_eq!(b["faces"].as_u64(), Some(8), "{label}: {m}");
+        assert_eq!(b["edges"].as_u64(), Some(18), "{label}: {m}");
+        let st = s.model.state();
+        let body = st.body("Box").expect("Box body");
+        assert!(!body.is_surface(), "{label}: older design must keep Box as a solid");
+    };
+
+    check_l_solid(&mut s, "as opened");
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty() && !s.is_dirty(), "older design must reopen unchanged: {said:?}");
+
+    // Force a full rebuild from the embedded STEP text (clearing the recent-import cache so the
+    // legacy solid path actually runs from scratch).
+    solidcraft_kernel::forget_recent_step_imports();
+    s.execute("timeline.compute_all", &json!({})).unwrap();
+    for r in &s.model.results {
+        assert!(r.error.is_none(), "feature {} failed on rebuild: {:?}", r.id, r.error);
+    }
+    check_l_solid(&mut s, "after full rebuild");
+
+    // Freshly importing the exact same STEP file must set `closed_surface_models: true` and read
+    // the closed-shell `SHELL_BASED_SURFACE_MODEL` as a closed surface body, not a solid.
+    solidcraft_kernel::forget_recent_step_imports();
+    let dir = std::env::temp_dir().join(format!("solidcraft-35269-fresh-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let step_path = dir.join("closed_surface_box.step");
+    std::fs::write(&step_path, embedded_step.as_ref()).unwrap();
+    let mut fresh = crate::session();
+    fresh.execute("file.insert_step", &json!({"path": step_path})).unwrap();
+    let fresh_import =
+        fresh.doc.features.iter().find(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Import { .. })).expect("fresh import feature");
+    assert!(fresh_import.closed_surface_models, "new STEP import must mark closed_surface_models");
+    let st = fresh.model.state();
+    let box_body = st.body("Box").expect("freshly imported Box");
+    assert!(box_body.is_surface() && box_body.is_closed_sheet(), "fresh import must be a closed surface body");
+    let m = measure(&box_body.body).unwrap();
+    assert!((m.area - 2400.0).abs() < 1e-2, "fresh surface area {} vs 2400", m.area);
+    let _ = std::fs::remove_dir_all(&dir);
+}
