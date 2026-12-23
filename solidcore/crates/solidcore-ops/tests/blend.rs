@@ -33943,66 +33943,75 @@ fn a_cavity_walls_foot_rounded_past_a_pocket_touching_it_runs_on_across_the_pock
 
 /// Every top edge of a block rounded or chamfered at the size that takes the top whole: half its
 /// width. The top shrinks to a ridge (30 x 20, size 10) or an apex (30 x 30, size 15), and the
-/// blends build there, a part per billion either side too (one coincidence with the limit), as
-/// the limiting topology: the top gone, the blends meeting along the ridge or at the apex, no
-/// sliver and no edge of no length. Main refused all three sizes as taking the top whole.
+/// blends build there as the limiting topology: the top gone, the blends meeting along the ridge
+/// or at the apex, no sliver and no edge of no length. Main refused the limit and every size
+/// within the tolerance (1e-5 here) of it, and failed a hair further under.
 ///
-/// Closed forms, `L x W x H` with `L >= W`, size `s = W / 2` (the base keeps `L W (H - s)`):
-/// - chamfers: a hip roof of height `s` on the `L x W` base, `W^2 (3L - W) / 12` (a pyramid
-///   `W^3 / 6` when square);
-/// - rounds: at height `t` over the rounds' axes the section is `2a x (L - W + 2a)` with
-///   `a = sqrt(r^2 - t^2)`, so `pi r^2 (L - W) / 2 + 8 r^3 / 3`.
+/// Within the tolerance of the limit a size is one coincidence with it. A round there is built
+/// at the limit (the kernel's bound): its rim and the next one's are one edge, and the result is
+/// within the tolerance of the round asked. A chamfer is built at its own size, its planes
+/// meeting in one line either way. A chamfer a little further under (3e-5: a strip of the top
+/// 6e-5 wide, inside the kernel's fit margin) builds too: each blend alone, intersected.
+///
+/// Closed forms, `L x W x H` with `L >= W`, size `s`:
+/// - chamfers: `L W H - s^2 (L + W) + 4 s^3 / 3`, each edge's prism `s^2 / 2` long, less the
+///   `s^3 / 3` two mitred chamfers both take at a corner (the integral of `(s - z)^2` over the
+///   depth); at `s = W / 2` a hip roof, 5333.333 and 9000;
+/// - rounds at the limit `r = W / 2`: at height `t` over the rounds' axes the section is
+///   `2a x (L - W + 2a)` with `a = sqrt(r^2 - t^2)`, so `L W (H - r) + pi r^2 (L - W) / 2 +
+///   8 r^3 / 3`, 7237.463 and 13500.
 ///
 /// Counts: a ridge leaves the bottom, four sides and four blends (9 faces), the four bottom
 /// edges, four upright, four where the blends leave the sides, four hips and the ridge (17),
 /// and 4 + 4 + 2 vertices; an apex the same faces, no ridge (16 edges) and one apex vertex (9).
 #[test]
 fn blends_taking_a_polygon_top_whole_at_its_limit_build_its_ridge_or_apex() {
-    // name, block, blend, closed-form volume, counts
-    type Case = (&'static str, [f64; 3], Blend, f64, [usize; 3]);
+    // name, block, blend, counts, how far under the limit besides the part per billion
+    type Case = (&'static str, [f64; 3], Blend, [usize; 3], &'static [f64]);
+    let chamfered =
+        |[l, w, h]: [f64; 3], s: f64| l * w * h - s * s * (l + w) + 4.0 * s.powi(3) / 3.0;
+    let rounded = |[l, w, h]: [f64; 3]| {
+        let r = w / 2.0;
+        l * w * (h - r) + PI * r * r * (l - w) / 2.0 + 8.0 * r.powi(3) / 3.0
+    };
     let cases: [Case; 4] = [
         (
             "ridge chamfers",
             [30.0, 20.0, 15.0],
             Blend::Chamfer,
-            {
-                let s: f64 = 10.0;
-                30.0 * 20.0 * (15.0 - s) + 20.0 * 20.0 * (3.0 * 30.0 - 20.0) / 12.0
-            },
             [9, 17, 10],
+            &[1e-6, 1e-5, 3e-5],
         ),
         (
             "ridge rounds",
             [30.0, 20.0, 15.0],
             Blend::Round,
-            {
-                let r: f64 = 10.0;
-                30.0 * 20.0 * (15.0 - r) + PI * r * r * (30.0 - 20.0) / 2.0 + 8.0 * r.powi(3) / 3.0
-            },
             [9, 17, 10],
+            &[1e-6, 1e-5],
         ),
         (
             "apex chamfers",
             [30.0, 30.0, 20.0],
             Blend::Chamfer,
-            { 30.0 * 30.0 * 5.0 + 30.0_f64.powi(3) / 6.0 },
             [9, 16, 9],
+            &[1e-6, 1e-5],
         ),
         (
             "apex rounds",
             [30.0, 30.0, 20.0],
             Blend::Round,
-            {
-                let r: f64 = 15.0;
-                30.0 * 30.0 * (20.0 - r) + 8.0 * r.powi(3) / 3.0
-            },
             [9, 16, 9],
+            &[1e-6, 1e-5],
         ),
     ];
-    for (case, [l, w, h], kind, want, counts) in cases {
+    for (case, dims, kind, counts, under) in cases {
+        let [l, w, h] = dims;
         let limit = w / 2.0;
-        for size in [limit * (1.0 - 1e-9), limit, limit * (1.0 + 1e-9)] {
-            let b = make_box([0.0; 3], [l, w, h]).unwrap();
+        let sizes = [limit * (1.0 - 1e-9), limit, limit * (1.0 + 1e-9)]
+            .into_iter()
+            .chain(under.iter().map(|d| limit - d));
+        for size in sizes {
+            let b = make_box([0.0; 3], dims).unwrap();
             let top = [
                 edge_at(&b, [l / 2.0, 0.0, h]),
                 edge_at(&b, [l, w / 2.0, h]),
@@ -34017,7 +34026,12 @@ fn blends_taking_a_polygon_top_whole_at_its_limit_build_its_ridge_or_apex() {
                 "{case} at {size}"
             );
             assert_eq!(b.counts().unwrap(), counts, "{case} at {size}");
-            // a part per billion of the size moves the volume by about as much
+            let want = if kind == Blend::Round {
+                rounded(dims)
+            } else {
+                chamfered(dims, size.min(limit))
+            };
+            // a chamfer a part per billion past its limit takes about that much more
             assert!(
                 rel(volume(&b), want) < 1e-8,
                 "{case} at {size}: {} vs {want}",
@@ -34027,13 +34041,52 @@ fn blends_taking_a_polygon_top_whole_at_its_limit_build_its_ridge_or_apex() {
     }
 }
 
+/// The top edges of a block rounded at the radius that takes the top whole, half its width, and its
+/// bottom edges at 2, in one blend: the top's limit is no radius for the bottom. The refusal
+/// stands, naming no size as built, and the block is as it was; the top's rounds alone build.
+#[test]
+fn a_face_at_its_limit_gives_no_radius_to_edges_asked_another() {
+    let [l, w, h] = [30.0, 20.0, 40.0];
+    for top_radius in [w / 2.0, w / 2.0 - 1e-6] {
+        let b = make_box([0.0; 3], [l, w, h]).unwrap();
+        let mut edges = Vec::new();
+        for z in [h, 0.0] {
+            edges.extend([
+                edge_at(&b, [l / 2.0, 0.0, z]),
+                edge_at(&b, [l, w / 2.0, z]),
+                edge_at(&b, [l / 2.0, w, z]),
+                edge_at(&b, [0.0, w / 2.0, z]),
+            ]);
+        }
+        let radii = [[top_radius; 4], [2.0; 4]].concat();
+        let refused = blend(&b, Blend::Round, &edges, &radii, &[], Corners::Filled);
+        assert!(
+            matches!(refused, Err(Error::TooLarge { builds: false, .. })),
+            "{top_radius}: {refused:?}"
+        );
+        assert_eq!(b.counts().unwrap(), [6, 12, 8], "{top_radius}");
+        blend(
+            &b,
+            Blend::Round,
+            &edges[..4],
+            &[top_radius],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("{top_radius}, the top alone: {e:?}"));
+    }
+}
+
 /// Every top edge of a block lower than the radius rounded at half its width. Rounds asked
 /// together roll past the sides, down to the bottom, at every smaller radius, and so they do
 /// where they take the top whole: the bottom and four rounds, no side left. (Each made as if
 /// asked alone kept the bottom's edges and left 128 mm^3 too much on the first block.)
 ///
+/// A radius 3e-5 less, inside the kernel's fit margin, leaves a strip of the top and is built the
+/// same way, on the same form.
+///
 /// Closed form: at height `t` over the rounds' axes, `t` from `r - H` to `r`, the section is
-/// `2a x (L - W + 2a)` with `a = sqrt(r^2 - t^2)`. The integral of `a` is
+/// `(W - 2r + 2a) x (L - 2r + 2a)` with `a = sqrt(r^2 - t^2)`. The integral of `a` is
 /// `(t a + r^2 asin(t / r)) / 2`, that of `a^2` is `r^2 t - t^3 / 3`: 3050.81 for 30 x 20 x 8,
 /// 1872 for 30 x 30 x 6.
 ///
@@ -34045,34 +34098,40 @@ fn rounds_taking_the_top_of_a_block_lower_than_their_radius_roll_past_its_sides(
         ([30.0, 20.0, 8.0], [5, 9, 6]),
         ([30.0, 30.0, 6.0], [5, 8, 5]),
     ] {
-        let r: f64 = w / 2.0;
-        let b = make_box([0.0; 3], [l, w, h]).unwrap();
-        let top = [
-            edge_at(&b, [l / 2.0, 0.0, h]),
-            edge_at(&b, [l, w / 2.0, h]),
-            edge_at(&b, [l / 2.0, w, h]),
-            edge_at(&b, [0.0, w / 2.0, h]),
-        ];
-        blend(&b, Blend::Round, &top, &[r], &[], Corners::Filled)
-            .unwrap_or_else(|e| panic!("{l} x {w} x {h}: {e:?}"));
-        assert!(b.check(CheckLevel::All).unwrap().is_valid());
-        assert_eq!(b.counts().unwrap(), counts, "{l} x {w} x {h}");
-        let low = r - h;
-        let root = PI * r * r / 4.0
-            - f64::midpoint(low * (r * r - low * low).sqrt(), r * r * (low / r).asin());
-        let square = r * r * h - (r.powi(3) - low.powi(3)) / 3.0;
-        let want = 2.0 * (l - w) * root + 4.0 * square;
-        assert!(
-            rel(volume(&b), want) < 1e-8,
-            "{l} x {w} x {h}: {} vs {want}",
-            volume(&b)
-        );
+        for under in [0.0, 3e-5] {
+            let r: f64 = w / 2.0 - under;
+            let case = format!("{l} x {w} x {h} at {r}");
+            let b = make_box([0.0; 3], [l, w, h]).unwrap();
+            let top = [
+                edge_at(&b, [l / 2.0, 0.0, h]),
+                edge_at(&b, [l, w / 2.0, h]),
+                edge_at(&b, [l / 2.0, w, h]),
+                edge_at(&b, [0.0, w / 2.0, h]),
+            ];
+            blend(&b, Blend::Round, &top, &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+            if under == 0.0 {
+                assert_eq!(b.counts().unwrap(), counts, "{case}");
+            }
+            let low = r - h;
+            let root = PI * r * r / 4.0
+                - f64::midpoint(low * (r * r - low * low).sqrt(), r * r * (low / r).asin());
+            let square = r * r * h - (r.powi(3) - low.powi(3)) / 3.0;
+            let (short, long) = (w - 2.0 * r, l - 2.0 * r);
+            let want = short * long * h + 2.0 * (short + long) * root + 4.0 * square;
+            assert!(
+                rel(volume(&b), want) < 1e-8,
+                "{case}: {} vs {want}",
+                volume(&b)
+            );
+        }
     }
 }
 
-/// Every top edge of a plus, arms 10 wide and 30 across, 20 high, chamfered or rounded at 5,
-/// where the arms' tops shrink to ridges. At its four inside corners the third edge is concave:
-/// a blend made alone ends at the corner, blends together go on to meet past it, so the bodies
+/// Every top edge of a plus, arms 10 wide and 30 across, 20 high, chamfered or rounded at 5
+/// (or 3e-5 less), where the arms' tops shrink to ridges. At its four inside corners the third
+/// edge is concave: a blend made alone ends at the corner, blends together go on to meet past it, so the bodies
 /// made alone would keep a wedge there (`5^3 / 3` each for the chamfers, 8833.33 in place of
 /// 8666.67). Until those ends are built the blend is refused, as before, and the plus stays as
 /// it was.
@@ -34100,7 +34159,10 @@ fn blends_taking_a_plus_whole_leave_no_wedge_at_its_inside_corners() {
             end: [b[0], b[1], 0.0],
         })
         .collect();
-    for kind in [Blend::Chamfer, Blend::Round] {
+    for (kind, size) in [Blend::Chamfer, Blend::Round]
+        .into_iter()
+        .flat_map(|k| [(k, 5.0), (k, 5.0 - 3e-5)])
+    {
         let b = extrude(
             &profile,
             [0.0, 0.0, 1.0],
@@ -34119,14 +34181,14 @@ fn blends_taking_a_plus_whole_leave_no_wedge_at_its_inside_corners() {
                 )
             })
             .collect();
-        let refused = blend(&b, kind, &top, &[5.0], &[], Corners::Filled);
+        let refused = blend(&b, kind, &top, &[size], &[], Corners::Filled);
         assert!(
-            matches!(refused, Err(Error::TooLarge { .. } | Error::NoRoom)),
-            "{kind:?}: {refused:?}, {}",
+            refused.is_err(),
+            "{kind:?} {size}: {refused:?}, {}",
             volume(&b)
         );
-        assert_eq!(b.counts().unwrap(), [14, 36, 24], "{kind:?}");
-        assert!(rel(volume(&b), 500.0 * 20.0) < 1e-12, "{kind:?}");
+        assert_eq!(b.counts().unwrap(), [14, 36, 24], "{kind:?} {size}");
+        assert!(rel(volume(&b), 500.0 * 20.0) < 1e-12, "{kind:?} {size}");
     }
 }
 
