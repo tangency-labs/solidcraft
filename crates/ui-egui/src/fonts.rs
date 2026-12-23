@@ -1734,9 +1734,8 @@ mod tests {
         assert!(hangul > 100, "the Korean catalog has Hangul to check");
     }
 
-    /// In an English UI, mixed Chinese text like "草图" splits across two CJK fallbacks:
-    /// shared kanji ('草') hits the Japanese fallback first, while simplified-only '图' falls
-    /// through to the Chinese fallback. Whether the fallback faces differ by `hhea.lineGap`
+    /// No one face here has all of "語图": '語' comes from the Japanese fallback, and
+    /// simplified-only '图' from the Chinese one. Whether the fallback faces differ by `hhea.lineGap`
     /// (like Windows' Yu Gothic at 0.5 em) or by ascent/descent alone (`lineGap == 0`), every
     /// character on the line must share one baseline and one logical y-range with Latin text.
     #[test]
@@ -1777,22 +1776,22 @@ mod tests {
             let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
             output.textures_delta.clear();
 
-            let galley = ctx.fonts_mut(|f| f.layout_no_wrap("草图 Sketch".to_owned(), FontId::proportional(14.0), egui::Color32::WHITE));
+            let galley = ctx.fonts_mut(|f| f.layout_no_wrap("語图 Sketch".to_owned(), FontId::proportional(14.0), egui::Color32::WHITE));
             let glyphs = &galley.rows[0].row.glyphs;
             let find = |ch: char| glyphs.iter().find(|g| g.chr == ch).unwrap_or_else(|| panic!("{label}: missing glyph for {ch:?}"));
-            let cao = find('草');
+            let yu = find('語');
             let tu = find('图');
             let latin = find('S');
             assert!(
-                (old_baseline(cao) - old_baseline(tu)).abs() > min_old_shift,
-                "{label}: centering face heights would separate 草 ({}) and 图 ({}) by >{min_old_shift} pt",
-                old_baseline(cao),
+                (old_baseline(yu) - old_baseline(tu)).abs() > min_old_shift,
+                "{label}: centering face heights would separate 語 ({}) and 图 ({}) by >{min_old_shift} pt",
+                old_baseline(yu),
                 old_baseline(tu),
             );
-            assert_eq!(cao.pos.y, tu.pos.y, "{label}: 草 and 图 must sit on the same baseline");
-            assert_eq!(cao.pos.y, latin.pos.y, "{label}: CJK fallbacks and Latin must sit on the same baseline");
-            assert_eq!(cao.logical_rect().y_range(), tu.logical_rect().y_range(), "{label}");
-            assert_eq!(cao.logical_rect().y_range(), latin.logical_rect().y_range(), "{label}");
+            assert_eq!(yu.pos.y, tu.pos.y, "{label}: 語 and 图 must sit on the same baseline");
+            assert_eq!(yu.pos.y, latin.pos.y, "{label}: CJK fallbacks and Latin must sit on the same baseline");
+            assert_eq!(yu.logical_rect().y_range(), tu.logical_rect().y_range(), "{label}");
+            assert_eq!(yu.logical_rect().y_range(), latin.logical_rect().y_range(), "{label}");
         }
     }
 
