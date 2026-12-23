@@ -175,7 +175,7 @@
     "refused_faces.loop_gap_advice": "جرّب زاوية مختلفة قليلًا، أو أضف ميل السحب إليها وحدها.",
     "refused_faces.fails_check": "أوجه لا تجتاز فحص الجسم",
     "refused_faces.fails_check_advice": "استخدم زاوية أصغر، أو أضف ميل السحب إلى عدد أقل من الأوجه في المرة الواحدة.",
-    "refused_faces.not_manifold": "أوجه تقسم المجسم",
+    "refused_faces.not_manifold": "أوجه تقسم الجسم الصلب",
     "refused_faces.not_manifold_advice": "استخدم زاوية أصغر، أو أضف ميل السحب إلى عدد أقل من الأوجه في المرة الواحدة.",
     "refused_faces.other": "أوجه رفضتها النواة",
     "refused_faces.other_advice": "جرّب زاوية أصغر، أو أضف ميل السحب إليها وحدها.",
@@ -184,8 +184,8 @@
     "refused_faces.kind_face": "وجه",
     "refused_faces.kind_hole_wall": "جدار ثقب",
     "refused_faces.kind_round_wall": "جدار دائري",
-    "refused_faces.kind_round": "تدوير",
-    "refused_faces.kind_corner_round": "تدوير ركني",
+    "refused_faces.kind_round": "تقويس",
+    "refused_faces.kind_corner_round": "تقويس ركني",
     "refused_faces.earlier_feature": "ميزة سابقة"
   },
   "he": {

@@ -6,7 +6,7 @@
     "diagnostic.airfoil_binary_file": "Insert Aerofoil needs a Selig or Lednicer .dat coordinate file. This file contains binary data."
   },
   "ar": {
-    "diagnostic.airfoil_binary_file": "يتطلب «إدراج مقطع جناح» ملف إحداثيات ‎.dat بتنسيق Selig أو Lednicer. يحتوي هذا الملف على بيانات ثنائية."
+    "diagnostic.airfoil_binary_file": "يتطلب «إدراج مقطع جناح» ملف إحداثيات .dat بتنسيق Selig أو Lednicer. يحتوي هذا الملف على بيانات ثنائية."
   },
   "de": {
     "diagnostic.airfoil_binary_file": "„Tragflächenprofil einfügen“ benötigt eine .dat-Koordinatendatei im Selig- oder Lednicer-Format. Diese Datei enthält Binärdaten."

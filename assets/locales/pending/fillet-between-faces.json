@@ -8,8 +8,8 @@
   "ar": {
     "ui.fillet_between_faces": "بين الوجهين",
     "ui.fillet_between_faces_pair": "حدّد وجهين متجاورين على جسم صلب واحد.",
-    "ui.fillet_between_faces_tip": "دوّر الحواف المشتركة بين الوجهين فقط. يحفظ التدوير هذه الحواف.",
-    "ui.fillet_between_faces_variable": "لنصف قطر متغيّر أو منحنى سبلاين، أوقف خيار «بين الوجهين»، ثم حدّد حافة لتعيين نقطة البداية."
+    "ui.fillet_between_faces_tip": "قوّس الحواف المشتركة بين الوجهين فقط. يحفظ التقويس هذه الحواف.",
+    "ui.fillet_between_faces_variable": "لنصف قطر متغيّر أو منحنى شريحي، أوقف خيار «بين الوجهين»، ثم حدّد حافة لتعيين نقطة البداية."
   },
   "de": {
     "ui.fillet_between_faces": "Zwischen Flächen",
