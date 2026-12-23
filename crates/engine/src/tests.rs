@@ -2275,6 +2275,7 @@ mod flush_join_loft;
 mod gltf_import;
 mod graze_side_saved;
 mod import_component;
+mod import_cone_past_apex_saved;
 mod join_copies_saved;
 mod kernel_pool;
 mod kicad_import;
