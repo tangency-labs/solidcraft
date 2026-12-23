@@ -5448,11 +5448,11 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
                 }
             }
         }
-        // Construction curves are dashed, centerlines dash-dot (lengths follow the grid).
+        // Construction curves are dashed, centerlines dash-dot (lengths follow the zoom).
         // When enabled, a finished sketch's own curves sit on a wider halo (#4862) to read on a
         // shaded face. Projected (reference) curves get none: they trace the face's own edges.
         // All the halos go first, so one curve's halo never cuts into another where they meet.
-        let unit = crate::prefs::grid_ladder(&app.preferences, &app.session.doc.units).grid_step(app.cam.half_height()).0;
+        let unit = dash_unit(app.cam.half_height());
         let mut strokes = Vec::new();
         // A curve that blends into the coloured body it is drawn on gets the halo, whatever the
         // sketch's state; the copies on other occurrences keep their plain look.
@@ -5513,7 +5513,7 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         // A selected spline's tangent guides follow the selection, which this cached scene does
         // not: `overlays` draws them every frame (#6502).
     }
-    let guide_unit = crate::prefs::grid_ladder(&app.preferences, &app.session.doc.units).grid_step(app.cam.half_height()).0;
+    let guide_unit = dash_unit(app.cam.half_height());
     let warning = sc.color(c4(tk.warning));
     for points in crate::sketch_attachment_ui::display_guide_lines(app, proj) {
         for (a, b) in dashes(&points, &[guide_unit * 0.25, guide_unit * 0.15], 0.0) {
@@ -5919,6 +5919,20 @@ fn shadow_ellipse(sc: &mut GpuScene, dark: u32, at: impl Fn(f64, f64) -> [f32; 3
             }
         }
     }
+}
+
+/// The length (mm) the dashes of sketch lines are fractions of, for a view of the given half height:
+/// 1, 2 or 5 times a power of ten near a tenth of it. A dash so keeps about the same length on
+/// screen at every zoom, whatever the grid's own steps are (#37053), and stays put on its line
+/// between two steps.
+pub(crate) fn dash_unit(half_height: f64) -> f64 {
+    let tenth = half_height / 10.0;
+    if !tenth.is_finite() || tenth <= 0.0 {
+        return 1.0;
+    }
+    let power = 10f64.powi(tenth.log10().floor() as i32);
+    let step = [5.0, 2.0].into_iter().find(|step| tenth >= step * power).unwrap_or(1.0);
+    (step * power).max(1e-9)
 }
 
 /// Sketch line types share the same world-space dash phase in the scene and overlays. `phase`
@@ -11847,7 +11861,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     }
     multi_sel_faces.retain(|_, faces| faces.len() > 1);
     let mut emitted_sel_face_bodies: std::collections::HashSet<&str> = std::collections::HashSet::with_capacity(multi_sel_faces.len());
-    let (unit, proj) = (crate::prefs::grid_ladder(&app.preferences, &app.session.doc.units).grid_step(app.cam.half_height()).0, display_proj(app));
+    let (unit, proj) = (dash_unit(app.cam.half_height()), display_proj(app));
     // Keep a picked profile visible through a body, including when Select Other closes.
     let has_picked_profile = sel.iter().any(|item| matches!(item, Sel::Profile { .. })) || matches!(list_hover, Some(Sel::Profile { .. }));
     let profiles_can_be_covered = has_picked_profile && app.ui.visual_style != 2 && st.bodies.iter().any(|b| app.body_drawn(&b.name));
@@ -12020,12 +12034,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 {
                     for pts in &crate::sketch_display::curve_sample(app, *sketch, ci, &ss.plane, &display_proj(app)).parts {
                         let (mode, phase) = crate::sketch_display::stroke_pattern_drawn(app, *sketch, &ss.sketch, ci, &ss.plane, pts);
-                        for (a, b) in sketch_segments(
-                            pts,
-                            mode,
-                            crate::prefs::grid_ladder(&app.preferences, &app.session.doc.units).grid_step(app.cam.half_height()).0,
-                            phase,
-                        ) {
+                        for (a, b) in sketch_segments(pts, mode, dash_unit(app.cam.half_height()), phase) {
                             feedback.line(a.to_f32(), b.to_f32(), sel_edge, 3.5, true);
                         }
                     }
@@ -12044,21 +12053,11 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                     if let Some((a, b)) = solidcraft_engine::view::spline_handle_display_line(&ss.sketch, ci) {
                         let pts = [ss.plane.to_world(a), ss.plane.to_world(b)];
                         let (mode, phase) = crate::sketch_display::stroke_pattern(&ss.sketch, ci, &ss.plane, &pts);
-                        selected_curve_segments.extend(sketch_segments(
-                            &pts,
-                            mode,
-                            crate::prefs::grid_ladder(&app.preferences, &app.session.doc.units).grid_step(app.cam.half_height()).0,
-                            phase,
-                        ));
+                        selected_curve_segments.extend(sketch_segments(&pts, mode, dash_unit(app.cam.half_height()), phase));
                     } else {
                         for pts in &crate::sketch_display::curve_sample(app, ss.feature, ci, &ss.plane, &display_proj(app)).parts {
                             let (mode, phase) = crate::sketch_display::stroke_pattern_drawn(app, ss.feature, &ss.sketch, ci, &ss.plane, pts);
-                            selected_curve_segments.extend(sketch_segments(
-                                pts,
-                                mode,
-                                crate::prefs::grid_ladder(&app.preferences, &app.session.doc.units).grid_step(app.cam.half_height()).0,
-                                phase,
-                            ));
+                            selected_curve_segments.extend(sketch_segments(pts, mode, dash_unit(app.cam.half_height()), phase));
                         }
                     }
                 }
