@@ -1,0 +1,1 @@
+offset: honour C0 knot lines on extended offset surfaces and collapse singular-pole crawls, fixing domed shell seams (#36079)

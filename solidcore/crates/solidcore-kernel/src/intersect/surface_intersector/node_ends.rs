@@ -405,13 +405,6 @@ fn new_end(
     let (Some(end3), Some(e1), Some(e2)) = (end_of(&p3), end_of(&q1), end_of(&q2)) else {
         return Ok(None);
     };
-    // a node: another crossing curve's end meets this one
-    if !ends
-        .iter()
-        .any(|e| e.point.distance(end3) <= tol_3d && !(e.curve == ii && e.point == end3))
-    {
-        return Ok(None);
-    }
     let Some(&t0) = p3.knots.get(m) else {
         return Ok(None);
     };
@@ -421,6 +414,15 @@ fn new_end(
     let same = 1e-9 * (1.0 + end3.length());
     let (e1, flat1) = branch_end(k, srf1, e1, station1, same)?;
     let (e2, flat2) = branch_end(k, srf2, e2, station2, same)?;
+    // a node (another crossing curve's end meets this one), or a crawl into a surface's
+    // parametric singularity (a pole where the collapsed parameter is arbitrary, #36079)
+    let at_node = ends
+        .iter()
+        .any(|e| e.point.distance(end3) <= tol_3d && !(e.curve == ii && e.point == end3));
+    let at_pole = flat1.is_some() || flat2.is_some();
+    if !at_node && !at_pole {
+        return Ok(None);
+    }
     let (Some(n3), Some(n1), Some(n2)) = (
         with_end_span(&p3, m, start, d3, end3, None),
         with_end_span(&q1, m, start, d1, e1, flat1),

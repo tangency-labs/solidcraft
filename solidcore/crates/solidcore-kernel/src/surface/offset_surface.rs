@@ -800,6 +800,17 @@ impl OffsetSurface {
         self.allow_extension
     }
 
+    /// Extension, periodicity, and singularity flags for knot-line detection
+    /// (`intersect::surface_drop_lib::knot_lines`).
+    #[must_use]
+    pub(crate) const fn extension_boundary_info(&self) -> (bool, [bool; 2], u32) {
+        (
+            self.allow_extension,
+            [self.is_periodic_on_u != 0, self.is_periodic_on_v != 0],
+            self.singularities,
+        )
+    }
+
     /// `SetAllowExtension`.
     pub fn set_allow_extension(&mut self, allow_extension: bool) {
         self.allow_extension = allow_extension;
@@ -1588,7 +1599,7 @@ impl OffsetSurface {
                 highest_u_deriv,
                 highest_v_deriv,
                 flags,
-                DEFAULT_BASE_SIDES,
+                None,
             )
         })
     }
@@ -1598,7 +1609,10 @@ impl OffsetSurface {
     /// the base from its default side for every offset distance but zero, as upstream
     /// (the module notes), so at a knot across which the base is only `C0` it answers
     /// with the derivatives of the span past the knot whatever side is asked; this
-    /// answers with those of the side asked. The two agree wherever the base is smooth.
+    /// answers with those of the side asked. Where `uv` sits on a non-periodic,
+    /// non-singular boundary of the base surface's natural domain and the asked side
+    /// steps outside it, the extended base surface is evaluated on that side (creating
+    /// it when `allow_extension` is set). The two agree wherever the base is smooth.
     ///
     /// # Errors
     ///
@@ -1620,7 +1634,7 @@ impl OffsetSurface {
                 highest_u_deriv,
                 highest_v_deriv,
                 flags,
-                [flags.u_side, flags.v_side],
+                Some([flags.u_side, flags.v_side]),
             )
         })
     }
@@ -1666,7 +1680,7 @@ impl OffsetSurface {
                 highest_u_deriv,
                 highest_v_deriv,
                 flags,
-                DEFAULT_BASE_SIDES,
+                None,
             )
         })
     }
@@ -1962,6 +1976,88 @@ impl OffsetSurface {
         Ok((use_ext, uv, domain))
     }
 
+    /// [`OffsetSurface::select_surface`] for [`OffsetSurface::evaluate_on_sides`]: when `uv`
+    /// lies on a non-periodic, non-singular boundary of `base`'s natural UV domain and the
+    /// requested `base_sides` step outside that domain, select (or build, when
+    /// `allow_extension` is set) the extended base surface while keeping `uv` on the knot.
+    fn select_surface_for_sides(
+        &self,
+        k: &Kernel,
+        ext: &mut Extension<'_>,
+        base: &Surface,
+        cr_uv: Point2,
+        [base_u_side, base_v_side]: [Side; 2],
+    ) -> Result<(bool, Point2, Extent2d)> {
+        let (mut use_ext, uv, mut domain) = self.select_surface(k, ext, base, cr_uv)?;
+        if use_ext {
+            return Ok((use_ext, uv, domain));
+        }
+        let u_len = (domain.max().x - domain.min().x).max(0.0);
+        let v_len = (domain.max().y - domain.min().y).max(0.0);
+        let zero_u = crate::math::EFF_ZERO_PARAM * u_len.max(1.0);
+        let zero_v = crate::math::EFF_ZERO_PARAM * v_len.max(1.0);
+        let du = if self.is_periodic_on_u == 0
+            && (self.singularities & SS_UMIN) == 0
+            && base_u_side == Side::Right
+            && (uv.x - domain.min().x).abs() <= zero_u
+        {
+            -1.0
+        } else if self.is_periodic_on_u == 0
+            && (self.singularities & SS_UMAX) == 0
+            && base_u_side == Side::Left
+            && (uv.x - domain.max().x).abs() <= zero_u
+        {
+            1.0
+        } else {
+            0.0
+        };
+        let dv = if self.is_periodic_on_v == 0
+            && (self.singularities & SS_VMIN) == 0
+            && base_v_side == Side::Right
+            && (uv.y - domain.min().y).abs() <= zero_v
+        {
+            -1.0
+        } else if self.is_periodic_on_v == 0
+            && (self.singularities & SS_VMAX) == 0
+            && base_v_side == Side::Left
+            && (uv.y - domain.max().y).abs() <= zero_v
+        {
+            1.0
+        } else {
+            0.0
+        };
+        if du == 0.0 && dv == 0.0 {
+            return Ok((use_ext, uv, domain));
+        }
+        let step_u = 1e-4 * u_len.max(1.0);
+        let step_v = 1e-4 * v_len.max(1.0);
+        let mut probe = Point2::new(uv.x + du * step_u, uv.y + dv * step_v);
+        if let Some(e) = ext.current() {
+            let ext_dom = e.natural_uv_domain_with_nurb(k)?;
+            if ext_dom.contains_point(probe, 0.0) {
+                return Ok((true, uv, ext_dom));
+            }
+        }
+        if self.allow_extension {
+            let current = ext.current().map(Surface::natural_uv_domain_if_built);
+            if let Some(e) = extend_surface(
+                k,
+                base,
+                &mut probe,
+                self.is_periodic_on_u != 0,
+                self.is_periodic_on_v != 0,
+                self.singularities,
+                current,
+            )? {
+                let ext_dom = e.natural_uv_domain_with_nurb(k)?;
+                ext.made = Some(Box::new(e));
+                use_ext = true;
+                domain = ext_dom;
+            }
+        }
+        Ok((use_ext, uv, domain))
+    }
+
     /// The body of [`OffsetSurface::evaluate_point`] with the extension of the call.
     /// The surface `uv` is evaluated on, with `uv` on it: the base or its extension, as
     /// [`OffsetSurface::select_surface`] picks it.
@@ -2049,7 +2145,7 @@ impl OffsetSurface {
         hu: usize,
         hv: usize,
         flags: EvaluateFlags,
-        base_sides: [Side; 2],
+        base_sides: Option<[Side; 2]>,
     ) -> Result<Vec<Vec<Vec3>>> {
         // (checked before the array is sized, once: the step-off recursion passes it on)
         let hod = match highest_offset_deriv(hu, hv, flags.only_upper_half) {
@@ -2092,16 +2188,20 @@ impl OffsetSurface {
         cr_uv: Point2,
         [hu, hv]: [usize; 2],
         [u_side, v_side]: [Side; 2],
-        [base_u_side, base_v_side]: [Side; 2],
+        base_sides: Option<[Side; 2]>,
         only_upper_half: bool,
         out: &mut [Vec3],
     ) -> Result<()> {
         // locals
         let hb = hod + 1;
+        let [base_u_side, base_v_side] = base_sides.unwrap_or(DEFAULT_BASE_SIDES);
 
         // when base surface is also an offset surface
         let (base, offset_distance) = self.nested_base(OP_EVAL)?;
-        let (use_ext, uv, domain) = self.select_surface(k, ext, base, cr_uv)?;
+        let (use_ext, uv, domain) = match base_sides {
+            Some(sides) => self.select_surface_for_sides(k, ext, base, cr_uv, sides)?,
+            None => self.select_surface(k, ext, base, cr_uv)?,
+        };
         let surface = if use_ext {
             ext.current().ok_or_else(|| {
                 Failure::new(
@@ -2410,7 +2510,7 @@ impl OffsetSurface {
                 step_uv,
                 [hu, hv],
                 [u_side, v_side],
-                [base_u_side, base_v_side],
+                base_sides,
                 only_upper_half,
                 &mut mat1,
             )?;
@@ -2424,7 +2524,7 @@ impl OffsetSurface {
                 step_uv,
                 [hu, hv],
                 [u_side, v_side],
-                [base_u_side, base_v_side],
+                base_sides,
                 only_upper_half,
                 &mut mat2,
             )?;
@@ -2716,7 +2816,7 @@ impl OffsetSurface {
                             cr_uv + param_step,
                             [hu, hv],
                             [u_side, v_side],
-                            [base_u_side, base_v_side],
+                            base_sides,
                             only_upper_half,
                             &mut mat1,
                         )?;
@@ -2729,7 +2829,7 @@ impl OffsetSurface {
                             cr_uv + 2.0 * param_step,
                             [hu, hv],
                             [u_side, v_side],
-                            [base_u_side, base_v_side],
+                            base_sides,
                             only_upper_half,
                             &mut mat2,
                         )?;
@@ -5159,7 +5259,7 @@ impl SurfaceEvaluate for OffsetEval<'_> {
                 highest_u_deriv,
                 highest_v_deriv,
                 flags,
-                DEFAULT_BASE_SIDES,
+                None,
             )
         })
     }

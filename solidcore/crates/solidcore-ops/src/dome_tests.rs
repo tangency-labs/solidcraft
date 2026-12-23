@@ -442,3 +442,102 @@ fn a_dome_on_a_pin_in_a_closed_cavity_rises_into_the_cavity() {
         }
     }
 }
+
+/// Issue #36079: shelling a filleted block or hexagonal prism topped with a dome at 0.8 mm
+/// must pass `CheckLevel::All` cleanly: the inner offset dome seam curves cross the `v = 0`
+/// extension boundary of each offset surface and end at the shared apex pole (`v = 1`).
+#[test]
+fn issue_36079_shell_of_filleted_domed_block_and_hexagon_is_valid() {
+    use crate::blend::{blend, Blend, Corners};
+    use crate::offset::shell;
+    use solidcore::geom::vector3d::Point3;
+    use solidcore::query::api_queries::edge_closest_point;
+    all_fixes();
+
+    let pick_edges = |body: &Body, picks: &[[f64; 3]]| -> Vec<usize> {
+        let k = Kernel::default();
+        let brep = body.lock();
+        picks
+            .iter()
+            .map(|&p| {
+                let pt = Point3::new(p[0], p[1], p[2]);
+                brep.edge_list()
+                    .iter()
+                    .position(|&e| {
+                        edge_closest_point(&k, &brep, e, pt)
+                            .is_ok_and(|c| c.closest.distance < 1e-6)
+                    })
+                    .unwrap()
+            })
+            .collect()
+    };
+
+    // 1. Square block 14.641 x 14.641 x 10, 2.5 mm top fillet, 2 mm dome, shelled 0.7 / 0.79 / 0.8 mm
+    let b = make_box([0.0; 3], [14.641, 14.641, 10.0]).unwrap();
+    let picks = [
+        [0.0, 7.3205, 10.0],
+        [14.641, 7.3205, 10.0],
+        [7.3205, 0.0, 10.0],
+        [7.3205, 14.641, 10.0],
+    ];
+    let edges = pick_edges(&b, &picks);
+    blend(&b, Blend::Round, &edges, &[2.5; 4], &[], Corners::Filled).unwrap();
+    let (rec, _) = b.to_record().unwrap();
+    let (b, o) = Body::from_record(&rec, true).unwrap();
+    let top = flat_at(&b, &o, 10.0);
+    let domed = dome(&b, &o, top, 2.0, DomeShape::Elliptical, false).unwrap();
+
+    for (wall, want_vol) in [(0.7, 497.668), (0.79, 556.958), (0.8, 563.486)] {
+        let (rec, _) = domed.to_record().unwrap();
+        let (body, ord) = Body::from_record(&rec, true).unwrap();
+        let bottom = flat_at(&body, &ord, 0.0);
+        shell(&body, &ord, &[bottom], -wall).unwrap();
+        let chk = body.check(crate::CheckLevel::All).unwrap();
+        assert!(chk.is_valid(), "square wall={wall}: {}", chk.text);
+        assert_eq!(body.solid_count().unwrap(), 1);
+        let got = volume(&body);
+        assert!(
+            (got - want_vol).abs() < 0.05,
+            "square wall={wall}: got {got:.6} vs {want_vol:.3}"
+        );
+    }
+
+    // 2. Hexagonal prism (inradius 7.3205 -> circumradius 7.3205 / cos(30 deg)), same 2.5 mm
+    // fillet, 2 mm dome, and 0.8 mm shell (refused on all 6 dome seam edges before this fix).
+    let r = 7.3205 / (PI / 6.0).cos();
+    let hex_pts: Vec<[f64; 2]> = (0..6)
+        .map(|i| {
+            let a = (i as f64) * PI / 3.0;
+            [r * a.cos(), r * a.sin()]
+        })
+        .collect();
+    let hex = prism(&polygon(&hex_pts, 0.0), 10.0);
+    let hex_picks: Vec<[f64; 3]> = (0..6)
+        .map(|i| {
+            let p0 = hex_pts[i];
+            let p1 = hex_pts[(i + 1) % 6];
+            [0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1]), 10.0]
+        })
+        .collect();
+    let hex_edges = pick_edges(&hex, &hex_picks);
+    blend(
+        &hex,
+        Blend::Round,
+        &hex_edges,
+        &[2.5; 6],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let (rec, _) = hex.to_record().unwrap();
+    let (hex, o) = Body::from_record(&rec, true).unwrap();
+    let top = flat_at(&hex, &o, 10.0);
+    let hex_domed = dome(&hex, &o, top, 2.0, DomeShape::Elliptical, false).unwrap();
+    let (rec, _) = hex_domed.to_record().unwrap();
+    let (hex_domed, o) = Body::from_record(&rec, true).unwrap();
+    let bottom = flat_at(&hex_domed, &o, 0.0);
+    shell(&hex_domed, &o, &[bottom], -0.8).unwrap();
+    let chk = hex_domed.check(crate::CheckLevel::All).unwrap();
+    assert!(chk.is_valid(), "hex wall=0.8: {}", chk.text);
+    assert_eq!(hex_domed.solid_count().unwrap(), 1);
+}

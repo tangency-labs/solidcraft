@@ -536,14 +536,15 @@ impl SurfaceIntersector<'_> {
         step_size: Option<f64>,
     ) -> Result<()> {
         let left = (Side::Left, Side::Left);
-        self.compute_point_values_on(k, uv_values, point, previous, step_size, [left; 2])
+        self.compute_point_values_with_sides(
+            k, uv_values, point, previous, step_size, [left; 2], false,
+        )
     }
 
     /// [`SurfaceIntersector::compute_point_values`] with each surface evaluated from the
     /// sides `sides` (its u side, its v side) of the knots at its UV point (not upstream,
     /// #18488: the two sides of a `C0` knot line the trace turns a corner on;
     /// upstream evaluates from the left, the span starting at the knot).
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn compute_point_values_on(
         &self,
         k: &Kernel,
@@ -552,6 +553,20 @@ impl SurfaceIntersector<'_> {
         previous: Option<&TsectPnt>,
         step_size: Option<f64>,
         sides: [(Side, Side); 2],
+    ) -> Result<()> {
+        self.compute_point_values_with_sides(k, uv_values, point, previous, step_size, sides, true)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn compute_point_values_with_sides(
+        &self,
+        k: &Kernel,
+        uv_values: [Point2; 2],
+        point: &mut TsectPnt,
+        previous: Option<&TsectPnt>,
+        step_size: Option<f64>,
+        sides: [(Side, Side); 2],
+        honour_offset_sides: bool,
     ) -> Result<()> {
         // 1. For each surface, store UVPoint values and compute and save surface
         //    values (pos, 1st & 2nd derivs, and unitized normal).
@@ -587,13 +602,21 @@ impl SurfaceIntersector<'_> {
                     }
                 }
             } else {
-                let m = match self.surface(s).evaluate(k, uv, 2, 2, flags) {
+                let eval_srf = |f: EvaluateFlags| {
+                    if honour_offset_sides {
+                        if let SurfaceKind::OffsetSurface(offset) = self.surface(s).kind() {
+                            return offset.evaluate_on_sides(k, uv, 2, 2, f);
+                        }
+                    }
+                    self.surface(s).evaluate(k, uv, 2, 2, f)
+                };
+                let m = match eval_srf(flags) {
                     Ok(m) => m,
                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
                     Err(e) => {
                         // upstream evaluates into the point's matrix before the zero
                         // tangent replacement fails: those exact derivatives stay
-                        if let Ok(raw) = self.surface(s).evaluate(k, uv, 2, 2, exact) {
+                        if let Ok(raw) = eval_srf(exact) {
                             copy_upper_half(point.srf_eval_matrix_mut(s), &raw, 2);
                         }
                         return Err(e);

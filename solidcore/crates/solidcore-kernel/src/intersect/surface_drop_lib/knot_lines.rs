@@ -61,16 +61,49 @@
 //! Deviations: not upstream. No recursion.
 
 use crate::error::{ignored, Result};
-use crate::geom::extent2d::Extent2d;
+use crate::geom::extent2d::{Extent2d, SS_UMAX, SS_UMIN, SS_VMAX, SS_VMIN};
 use crate::geom::vector2d::{Point2, Vec2};
-use crate::geom::vector3d::Vec3;
+use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::{EFF_ZERO_PARAM, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
+use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::knots::Side;
+use crate::surface::offset_surface::OffsetSurface;
 use crate::surface::surface::p1::evaluate_1st_derivatives;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
+
+/// First partial derivatives of `surface` at `uv` from `(u_side, v_side)`, honouring sides on
+/// [`SurfaceKind::OffsetSurface`] via [`OffsetSurface::evaluate_on_sides`] (whereas
+/// [`Surface::evaluate`] uses `DEFAULT_BASE_SIDES` on an offset surface).
+pub(crate) fn evaluate_1st_derivatives_on_sides(
+    k: &Kernel,
+    surface: &Surface,
+    uv: Point2,
+    u_side: Side,
+    v_side: Side,
+) -> Result<(Point3, Vec3, Vec3)> {
+    if let SurfaceKind::OffsetSurface(offset) = surface.kind() {
+        let flags = EvaluateFlags {
+            u_side,
+            v_side,
+            only_upper_half: true,
+            non_zero_tangents: true,
+        };
+        let m = offset.evaluate_on_sides(k, uv, 1, 1, flags)?;
+        let get = |i: usize, j: usize| {
+            m.get(i).and_then(|row| row.get(j)).copied().ok_or_else(|| {
+                crate::error::SolidError::invalid_input(
+                    "intersect::surface_drop_lib::knot_lines::evaluate_1st_derivatives_on_sides",
+                    "offset evaluation matrix missing first derivative",
+                )
+            })
+        };
+        return Ok((get(0, 0)?, get(1, 0)?, get(0, 1)?));
+    }
+    evaluate_1st_derivatives(k, surface, uv, u_side, v_side)
+}
 
 /// The cosine of one degree: the surface is smooth across a knot line where its normals
 /// on the two sides agree within that angle (`SmSurface::CalculateContinuities`' limit
@@ -144,14 +177,16 @@ impl KnotLine {
         } else {
             (Side::Left, Side::Right)
         };
-        let ahead = ignored(evaluate_1st_derivatives(
+        let ahead = ignored(evaluate_1st_derivatives_on_sides(
             k,
             surface,
             on,
             Side::Left,
             Side::Left,
         ))?;
-        let behind = ignored(evaluate_1st_derivatives(k, surface, on, across.0, across.1))?;
+        let behind = ignored(evaluate_1st_derivatives_on_sides(
+            k, surface, on, across.0, across.1,
+        ))?;
         Ok(ahead.zip(behind).is_some_and(|((_, au, av), (_, bu, bv))| {
             derivative_jumps(au, bu) || derivative_jumps(av, bv)
         }))
@@ -202,6 +237,7 @@ impl KnotLines {
         match surface.kind() {
             SurfaceKind::BSpline(b) => Self::of_net(k, b, uv_domain),
             SurfaceKind::ProceduralBlend(p) => Self::of_net(k, p.net(), uv_domain),
+            SurfaceKind::OffsetSurface(o) => Self::of_offset(k, o, uv_domain, false, 0),
             _ => Ok(Self::none()),
         }
     }
@@ -209,7 +245,9 @@ impl KnotLines {
     /// The lines of `surface` inside `uv_domain` where a surface/surface trace may turn a
     /// corner (module docs): those of [`KnotLines::of`]; for a surface of extrusion those
     /// of its B-spline base, from which it is evaluated; for a surface of revolution those
-    /// of its base in the profile's direction (#18488).
+    /// of its base in the profile's direction (#18488); for an offset surface those of its
+    /// base (and extended base) plus any base-domain boundary strictly inside `uv_domain`
+    /// where extension joins the base (#36079).
     ///
     /// # Errors
     ///
@@ -229,7 +267,117 @@ impl KnotLines {
                 }
                 Ok(lines)
             }
+            SurfaceKind::OffsetSurface(o) => Self::of_offset(Some(k), o, uv_domain, true, 0),
             _ => Self::of(surface, uv_domain),
+        }
+    }
+
+    /// `C0` knot lines of an offset surface inside `uv_domain`: those of its base and
+    /// extended base surfaces, plus the non-periodic, non-singular natural-domain boundaries
+    /// of the base that lie strictly inside `uv_domain` when the offset may extend past them.
+    fn of_offset(
+        k: Option<&Kernel>,
+        offset: &OffsetSurface,
+        uv_domain: &Extent2d,
+        for_trace: bool,
+        depth: usize,
+    ) -> Result<Self> {
+        if depth >= 2 {
+            return Ok(Self::none());
+        }
+        let base = offset.base_surface();
+        let mut lines = if let (true, Some(kernel)) = (for_trace, k) {
+            match base.kind() {
+                SurfaceKind::OffsetSurface(inner) => {
+                    Self::of_offset(k, inner, uv_domain, true, depth + 1)?
+                }
+                _ => Self::of_trace(kernel, base, uv_domain)?,
+            }
+        } else {
+            match base.kind() {
+                SurfaceKind::OffsetSurface(inner) => {
+                    Self::of_offset(k, inner, uv_domain, false, depth + 1)?
+                }
+                _ => Self::of_with_kernel(k, base, uv_domain)?,
+            }
+        };
+        let ext_lines = offset.with_extended_base_surface(|ext| match ext {
+            Some(s) => Self::of_with_kernel(k, s, uv_domain).map(Some),
+            None => Ok(None),
+        })?;
+        let has_ext = ext_lines.is_some();
+        if let Some(ext) = ext_lines {
+            lines.merge(ext);
+        }
+        let (allow_ext, periodic, singularities) = offset.extension_boundary_info();
+        if allow_ext || has_ext {
+            let base_dom = match k {
+                Some(kernel) => ignored(base.natural_uv_domain_with_nurb(kernel))?,
+                None => Some(base.natural_uv_domain_if_built()),
+            };
+            if let Some(base_dom) = base_dom {
+                if base_dom.is_bounded() {
+                    let u_ivl = uv_domain.u_interval();
+                    let v_ivl = uv_domain.v_interval();
+                    let u_span = base_dom.u_interval().length().max(u_ivl.length()).max(1.0);
+                    let v_span = base_dom.v_interval().length().max(v_ivl.length()).max(1.0);
+                    let zero_u = lines.zero[0].max(EFF_ZERO_PARAM * u_span);
+                    let zero_v = lines.zero[1].max(EFF_ZERO_PARAM * v_span);
+                    lines.zero[0] = zero_u;
+                    lines.zero[1] = zero_v;
+                    if !periodic[0] {
+                        if (singularities & SS_UMIN) == 0 {
+                            let ku = base_dom.min().x;
+                            if ku > u_ivl.min() + zero_u && ku < u_ivl.max() - zero_u {
+                                lines.u.push(ku);
+                            }
+                        }
+                        if (singularities & SS_UMAX) == 0 {
+                            let ku = base_dom.max().x;
+                            if ku > u_ivl.min() + zero_u && ku < u_ivl.max() - zero_u {
+                                lines.u.push(ku);
+                            }
+                        }
+                    }
+                    if !periodic[1] {
+                        if (singularities & SS_VMIN) == 0 {
+                            let kv = base_dom.min().y;
+                            if kv > v_ivl.min() + zero_v && kv < v_ivl.max() - zero_v {
+                                lines.v.push(kv);
+                            }
+                        }
+                        if (singularities & SS_VMAX) == 0 {
+                            let kv = base_dom.max().y;
+                            if kv > v_ivl.min() + zero_v && kv < v_ivl.max() - zero_v {
+                                lines.v.push(kv);
+                            }
+                        }
+                    }
+                    lines.dedup_sorted();
+                }
+            }
+        }
+        Ok(lines)
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.u.extend(other.u);
+        self.v.extend(other.v);
+        self.zero[0] = self.zero[0].max(other.zero[0]);
+        self.zero[1] = self.zero[1].max(other.zero[1]);
+        self.dedup_sorted();
+    }
+
+    fn dedup_sorted(&mut self) {
+        for (knots, zero) in [(&mut self.u, self.zero[0]), (&mut self.v, self.zero[1])] {
+            knots.sort_by(f64::total_cmp);
+            let mut out: Vec<f64> = Vec::new();
+            for &val in knots.iter() {
+                if out.last().is_none_or(|&prev| val - prev > zero) {
+                    out.push(val);
+                }
+            }
+            *knots = out;
         }
     }
 
@@ -292,7 +440,9 @@ impl KnotLines {
         // the unit normal and the first derivatives from the sides given
         let side = |u_side, v_side| -> Result<Option<(Vec3, Vec3, Vec3)>> {
             let normal = ignored(surface.evaluate_normal(k, near, u_side, v_side))?;
-            let derivatives = ignored(evaluate_1st_derivatives(k, surface, near, u_side, v_side))?;
+            let derivatives = ignored(evaluate_1st_derivatives_on_sides(
+                k, surface, near, u_side, v_side,
+            ))?;
             Ok(normal
                 .zip(derivatives)
                 .map(|(normal, (_, du, dv))| (normal, du, dv)))
@@ -738,5 +888,48 @@ mod tests {
         assert_eq!(within(p(1.0 - 1e-7, 0.4), [1e-6, 0.0]), Some(U_LINE));
         assert_eq!(within(p(1.0 - 1e-7, 0.4), [0.0, 1e-6]), None);
         assert_eq!(within(p(1.0 - 2e-6, 0.4), [1e-6, 1e-6]), None);
+    }
+
+    /// Issue #36079: an offset surface reports both its base surface's `C0` knot lines and
+    /// any base natural-domain boundary strictly inside `uv_domain` when extension is
+    /// allowed, and evaluates one-sided derivatives across both (including the extension
+    /// seam) via `OffsetSurface::evaluate_on_sides`.
+    #[test]
+    fn offset_surface_reports_base_and_extension_knot_lines_with_sided_jumps() {
+        let k = Kernel::default();
+        let mut off = OffsetSurface::new(&k, 0.25, patch(0.0, true), true, 0).unwrap();
+        off.set_allow_extension(true);
+        let surface = Surface::from(off);
+
+        let extended = Extent2d::from_bounds(0.0, -0.5, 4.0, 2.0);
+        let lines = KnotLines::of_trace(&k, &surface, &extended).unwrap();
+        assert_eq!(lines.u, vec![1.0]);
+        assert_eq!(lines.v, vec![0.0, 1.0]);
+
+        let at = Point2::new(0.3, 0.6);
+        assert!(U_LINE.jumps_at(&k, &surface, at).unwrap());
+        assert!(V_LINE.jumps_at(&k, &surface, at).unwrap());
+
+        // On `v = 0.0`, `Side::Right` steps into the linear extension (`v < 0`) while
+        // `Side::Left` stays on the base (`v > 0`): verify both sides evaluate cleanly
+        // without error and agree in position.
+        let (p_left, _, dv_left) = evaluate_1st_derivatives_on_sides(
+            &k,
+            &surface,
+            Point2::new(0.5, 0.0),
+            Side::Left,
+            Side::Left,
+        )
+        .unwrap();
+        let (p_right, _, dv_right) = evaluate_1st_derivatives_on_sides(
+            &k,
+            &surface,
+            Point2::new(0.5, 0.0),
+            Side::Left,
+            Side::Right,
+        )
+        .unwrap();
+        assert!(p_left.distance(p_right) < 1e-10);
+        assert!(dv_left.length() > 0.0 && dv_right.length() > 0.0);
     }
 }
