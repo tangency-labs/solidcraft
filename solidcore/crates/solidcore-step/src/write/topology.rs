@@ -439,9 +439,11 @@ pub fn pcurve(c: &Curve2, map: Map) -> R<Curve> {
 pub struct Written {
     /// The MANIFOLD_SOLID_BREP or BREP_WITH_VOIDS of each material region, in region order.
     pub solids: Vec<u64>,
-    /// The SHELL_BASED_SURFACE_MODEL of the open shells and the closed ones that bound empty
-    /// space only, if there are any.
+    /// The SHELL_BASED_SURFACE_MODEL of the open shells, if there are any.
     pub sheets: Option<u64>,
+    /// The SHELL_BASED_SURFACE_MODEL of the standalone closed void shells, if there are any
+    /// (kept separate from open shells so readers never split mixed models into solids).
+    pub closed_sheets: Option<u64>,
     /// The ADVANCED_FACE of each record face, in the record's face order (0 for a face no shell
     /// lists, which a valid record has none of).
     pub faces: Vec<u64>,
@@ -461,10 +463,9 @@ pub struct SolidShells {
 }
 
 /// How a record's shells make up exchange items: a solid per material region, in region order,
-/// the open shells (sheets), in shell order, and the closed shells that are no solid's (a closed
-/// sheet: a closed surface with nothing inside, the outer shell of a void region no material
-/// region holds), in shell order. Wire and vertex shells, and material regions that meet across
-/// a shell, have no exchange form here and are refused.
+/// the open shells (sheets), and the closed shells whose bounded region is void rather than
+/// solid (closed surface bodies, #35269), each in shell order. Wire and vertex shells, and
+/// material regions that meet across a shell, have no exchange form here and are refused.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Layout {
     pub solids: Vec<SolidShells>,
@@ -482,12 +483,18 @@ pub fn layout(b: &Brep) -> R<Layout> {
         }
     }
     let mut out = Layout::default();
+    let mut void_used = vec![false; b.shells.len()];
     for region in b.regions.iter().skip(1).filter(|r| !r.void) {
         let (Some(&outer), inner) = (region.shells.first(), region.shells.get(1..).unwrap_or(&[])) else { continue };
         let mut voids = Vec::new();
         for &shell in inner {
             match outer_of.get(shell as usize).copied().flatten() {
-                Some(v) if b.regions.get(v).is_some_and(|r| r.void) => voids.push(shell),
+                Some(v) if b.regions.get(v).is_some_and(|r| r.void) => {
+                    if let Some(used) = void_used.get_mut(shell as usize) {
+                        *used = true;
+                    }
+                    voids.push(shell);
+                }
                 Some(_) => return Err(unsupported("material regions that meet across a shell")),
                 // An open shell inside the material: one of the sheets.
                 None => {}
@@ -495,19 +502,18 @@ pub fn layout(b: &Brep) -> R<Layout> {
         }
         out.solids.push(SolidShells { outer, voids });
     }
-    // A closed shell bounding a void that no solid has as its outer shell or one of its voids
-    // is a closed sheet: it bounds empty space only, and a file that left it out would lose it.
-    let in_solid: Vec<u32> = out.solids.iter().flat_map(|solid| std::iter::once(solid.outer).chain(solid.voids.iter().copied())).collect();
-    let mut closed_sheets = Vec::new();
     for (si, shell) in b.shells.iter().enumerate() {
         match shell {
-            Shell::Faces { .. } if outer_of.get(si).copied().flatten().is_none() => out.sheets.push(index(si)?),
-            Shell::Faces { .. } if !in_solid.contains(&index(si)?) => closed_sheets.push(index(si)?),
-            Shell::Faces { .. } => {}
+            Shell::Faces { .. } => match outer_of.get(si).copied().flatten() {
+                None => out.sheets.push(index(si)?),
+                Some(ri) if b.regions.get(ri).is_some_and(|r| r.void) && !void_used.get(si).copied().unwrap_or(false) => {
+                    out.closed_sheets.push(index(si)?);
+                }
+                Some(_) => {}
+            },
             Shell::Wire { .. } | Shell::Vertex { .. } => return Err(unsupported("wire and vertex shells")),
         }
     }
-    out.closed_sheets = closed_sheets;
     Ok(out)
 }
 
@@ -632,17 +638,19 @@ fn named_brep(
             w.g.w.add_distinct("BREP_WITH_VOIDS", &[item_name.clone(), r(shell), list(voids)])
         });
     }
-    let mut sheets = Vec::with_capacity(layout.sheets.len());
+    let mut open_sheets = Vec::new();
     for &si in &layout.sheets {
-        sheets.push(r(w.shell(si, false)?));
+        open_sheets.push(r(w.shell(si, false)?));
     }
-    // A closed sheet is a CLOSED_SHELL of the surface model (ISO 10303-42 lets a surface model's
-    // shells be closed): a surface, not a solid.
+    if !open_sheets.is_empty() {
+        out.sheets = Some(w.g.w.add_distinct("SHELL_BASED_SURFACE_MODEL", &[item_name.clone(), list(open_sheets)]));
+    }
+    let mut closed_sheets = Vec::new();
     for &si in &layout.closed_sheets {
-        sheets.push(r(w.shell(si, true)?));
+        closed_sheets.push(r(w.shell(si, true)?));
     }
-    if !sheets.is_empty() {
-        out.sheets = Some(w.g.w.add_distinct("SHELL_BASED_SURFACE_MODEL", &[item_name, list(sheets)]));
+    if !closed_sheets.is_empty() {
+        out.closed_sheets = Some(w.g.w.add_distinct("SHELL_BASED_SURFACE_MODEL", &[item_name, list(closed_sheets)]));
     }
     out.faces = w.faces.iter().map(|f| f.map_or(0, |(id, _)| id)).collect();
     out.edges = w.edges.iter().map(|e| e.unwrap_or(0)).collect();

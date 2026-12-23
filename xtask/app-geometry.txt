@@ -1443,7 +1443,7 @@ crates/io/src/kicad_in.rs:weld_micro_edges components=4
 crates/io/src/lib.rs:export_stl_face_solids triangles=3
 crates/io/src/lib.rs:export_with_parts_as_noted triangles=1
 crates/io/src/lib.rs:mass_properties triangles=1
-crates/io/src/lib.rs:mesh_import_feature_in_prepared triangles=1
+crates/io/src/lib.rs:mesh_objects_read triangles=1
 crates/io/src/lib.rs:mesh_text triangles=1
 crates/io/src/lib.rs:normal_at dot=5,normalized=1
 crates/io/src/lib.rs:push_facet cross=1,normalized=1
@@ -1500,7 +1500,6 @@ crates/kernel-solidcore/src/blend_variable.rs:edge_frame acos=1,dot=5
 crates/kernel-solidcore/src/blend_variable.rs:extension_fits cross=1,dot=4,normalized=1
 crates/kernel-solidcore/src/body.rs:Body::classify_point closest_on_triangle=1,triangles=1
 crates/kernel-solidcore/src/body.rs:Body::crossed_faces dot=2
-crates/kernel-solidcore/src/body.rs:Body::faces cross=1,dot=1,normalized=1,triangles=1
 crates/kernel-solidcore/src/body.rs:Body::fire_rays dot=2,normalized=1
 crates/kernel-solidcore/src/body.rs:Body::projected_on_cylinder cross=1,dot=2
 crates/kernel-solidcore/src/body.rs:Body::retained_bytes triangles=1
