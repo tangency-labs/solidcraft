@@ -112,3 +112,32 @@ fn a_second_move_out_beside_a_wall_that_would_run_on_straight_is_refused() {
     let again = s.execute("solid.transform_face", &json!({"face": at(-0.376814), "translate": [0, 0, -0.11233]})).unwrap_err().to_string();
     assert!(again.contains("one move in place of several"), "{again}");
 }
+
+/// A wall that leans over the moved end by a little: the plane meets its circle twice, close together,
+/// and the farther one would cut the lip off (2267.787, 4365.934 and 629.006). Two moves keep the lip,
+/// as one move does, or the second is refused.
+#[test]
+fn a_second_move_never_cuts_a_small_lip_off() {
+    let parts = [
+        ([11.16, 15.879, 10.623, 7.681], 219.17_f64, [0.5346, 2.1384], 2959.276),
+        ([18.78, 22.735, 18.612, 6.359], 242.42, [0.4402, 1.7608], 5220.967),
+        ([15.186, 16.825, 15.288, 3.146], 126.89, [0.2152, 0.8608], 708.528),
+    ];
+    for (arc, turn, moves, want) in parts {
+        let half = turn * std::f64::consts::PI / 360.0;
+        let at = |z: f64| json!([3.0 * cad_geom::det::cos(half), 3.0 * cad_geom::det::sin(half), z]);
+        let mut one = revolved(arc, turn);
+        run(&mut one, "solid.transform_face", json!({"face": at(0.0), "translate": [0, 0, moves[0] + moves[1]]}));
+        let kept = volume(&mut one);
+        assert!((kept - want).abs() < 1e-2, "{turn}: {kept}");
+        let mut two = revolved(arc, turn);
+        run(&mut two, "solid.transform_face", json!({"face": at(0.0), "translate": [0, 0, moves[0]]}));
+        match two.execute("solid.transform_face", &json!({"face": at(moves[0]), "translate": [0, 0, moves[1]]})) {
+            Ok(_) => {
+                let volume = volume(&mut two);
+                assert!((volume - kept).abs() < 1e-7 * kept, "{turn}: {volume} against {kept}");
+            }
+            Err(e) => assert!(e.to_string().contains("one move in place of several"), "{e}"),
+        }
+    }
+}
