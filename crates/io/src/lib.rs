@@ -790,6 +790,20 @@ pub fn step_import_feature_selection(
     reader: StepReader,
     body_index: Option<usize>,
 ) -> Result<StepFeature> {
+    step_import_feature_mode(bytes, file, names, reader, body_index, solidcraft_kernel::StepReadMode::default())
+}
+
+/// [`step_import_feature_selection`], the STEP text read as `mode` says: how an import that is
+/// read again (a linked file's) keeps the reading it was made with. The records routes take no
+/// mode.
+pub fn step_import_feature_mode(
+    bytes: &[u8],
+    file: &str,
+    names: StepNames,
+    reader: StepReader,
+    body_index: Option<usize>,
+    mode: solidcraft_kernel::StepReadMode,
+) -> Result<StepFeature> {
     if body_index.is_some() && !reader.supports_body_selection(file) {
         return Err(IoError::Invalid("`body_index` requires a STEP file and the SolidCraft reader".into()));
     }
@@ -820,7 +834,7 @@ pub fn step_import_feature_selection(
     // (#2721): the restated text is checked against the import limit, and the design file
     // limit applies to the design that is saved, which refuses it there.
     design::check_step_importable(&text)?;
-    let imp = solidcraft_kernel::step_import_selection_shared(&text, body_index)?;
+    let imp = solidcraft_kernel::step_import_selection_shared_mode(&text, body_index, mode)?;
     let stem = std::path::Path::new(file)
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())

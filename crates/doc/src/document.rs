@@ -7137,6 +7137,12 @@ pub struct Feature {
     /// `0.69.0`'s solid reading so downstream cuts and fillets rebuild unchanged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub closed_surface_models: bool,
+    /// An `Import` feature's STEP text is read without its supplemental geometry, what only a
+    /// `CONSTRUCTIVE_GEOMETRY_REPRESENTATION` refers to
+    /// (`format/pending/import-supplemental-geometry.rs`, #37224). Set on new imports; absent
+    /// (`false`) in designs saved before it, which keep the bodies they were saved with.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supplemental_left_out: bool,
     /// This body Pattern reads its stored `body_names` in the order it makes its copies, as builds
     /// before #12114 read them, instead of by source and copy number. Set on the Patterns of
     /// several bodies in designs saved before then, whose stored names mean that order. The
@@ -7218,6 +7224,11 @@ fn set_request(requests: &mut Vec<String>, slot: usize, name: &str) {
 }
 
 impl Feature {
+    /// How an `Import` feature's STEP text is read: as it was when the import was made.
+    pub fn step_read_mode(&self) -> solidcraft_kernel::StepReadMode {
+        solidcraft_kernel::StepReadMode { closed_surface_models: self.closed_surface_models, leave_out_supplemental: self.supplemental_left_out }
+    }
+
     /// The component whose bodies the feature takes part in when its `participants` are a part
     /// scope ([`PART_SCOPE`]); `None` otherwise.
     pub fn part_scope(&self) -> Option<u64> {
@@ -10212,6 +10223,8 @@ impl Document {
             section_face_order: false,
             plate_face_history: false,
             closed_surface_models,
+            // Read as the command that made it read the file: on every new STEP import.
+            supplemental_left_out: closed_surface_models,
             pattern_names_in_order: false,
             made_component: None,
             link_faces: Vec::new(),

@@ -6064,6 +6064,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         profile_frame,
         plate_face_history,
         closed_surface_models,
+        supplemental_left_out,
         kind,
     } = a;
     let (
@@ -6102,6 +6103,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *profile_frame == b.profile_frame
         && *plate_face_history == b.plate_face_history
         && *closed_surface_models == b.closed_surface_models
+        && *supplemental_left_out == b.supplemental_left_out
         && file == file_b
         && components == components_b
         && skip == skip_b
@@ -38099,7 +38101,7 @@ fn eval_feature_kind(
                 None => match (records, body_index) {
                     (Some(r), None) => (kernel::records_import_shared(r)?, kernel::records_digest(r)?.sha256.clone()),
                     (None, index) => {
-                        (kernel::step_import_selection_shared_mode(step, *index, f.closed_surface_models)?, crate::config::payload_digest(step))
+                        (kernel::step_import_selection_shared_mode(step, *index, f.step_read_mode())?, crate::config::payload_digest(step))
                     }
                     (Some(_), Some(_)) => {
                         return Err(DocError::Invalid("a body_index selects from STEP text, which this import does not hold".into()));

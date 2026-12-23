@@ -256,6 +256,8 @@ pub use solidcraft_kernel_api::heal_preference::{
     HealPreferenceForTests, heal_preference_for_tests, heals_tolerance_defects, set_heals_tolerance_defects,
 };
 pub use solidcraft_kernel_api::hlr::OUTLINE_TRIM_SAMPLES;
+/// Which reading of a STEP file an import asks for, kernel-api's, in every build.
+pub use solidcraft_kernel_api::import::StepReadMode;
 /// The values of operations kernel-api's families do not hold yet, in every build.
 pub use solidcraft_kernel_api::op_values::{
     Boundary, BridgedWalls, ChannelFill, Contact, ContactKind, Contour, CornerFill, CornerOption, CornerRefusal, CornerReport, CurveCuspHeal,

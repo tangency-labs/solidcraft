@@ -11,6 +11,24 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+/// Which reading of a STEP file an import asks for. A design keeps what each of its imports was
+/// made with, so that reading its text again builds the bodies it was saved with; a new import
+/// takes the default, everything on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StepReadMode {
+    /// Closed-shell `SHELL_BASED_SURFACE_MODEL`s come in as closed surface bodies, not solids.
+    pub closed_surface_models: bool,
+    /// Supplemental geometry (what only a `CONSTRUCTIVE_GEOMETRY_REPRESENTATION` and styling
+    /// refer to, such as construction planes) is no body, unless the file holds nothing else.
+    pub leave_out_supplemental: bool,
+}
+
+impl Default for StepReadMode {
+    fn default() -> Self {
+        Self { closed_surface_models: true, leave_out_supplemental: true }
+    }
+}
+
 /// One product occurrence in the file's assembly tree.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StepNode {

@@ -298,3 +298,28 @@ fn a_step_file_too_large_for_the_memory_opens_with_a_warning() {
     );
     let _ = std::fs::remove_file(path);
 }
+
+/// #37224: `supplemental-plane-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI after
+/// `file.insert_step` of a unit cube beside a construction plane, a surface model that only a
+/// `CONSTRUCTIVE_GEOMETRY_REPRESENTATION` lists. 0.69.0 made a body of the plane. The design keeps
+/// both bodies, as saved and rebuilt; the same file inserted now gives the cube alone.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_construction_plane_saved_as_a_body_by_0_69_0_stays_and_a_new_insert_leaves_it_out() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/supplemental-plane-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    super::run(&mut s, "doc.open", json!({"path": path}));
+    let bodies = |s: &Session| s.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+    assert_eq!(bodies(&s), ["Block", "Datum"]);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert_eq!(bodies(&s), ["Block", "Datum"], "{said}");
+
+    let file = std::env::temp_dir().join(format!("solidcraft-37224-{}.step", std::process::id()));
+    std::fs::write(&file, step_text(&s).as_bytes()).unwrap();
+    let mut new = Session::default();
+    let reply = super::run(&mut new, "file.insert_step", json!({"path": file}));
+    let _ = std::fs::remove_file(&file);
+    assert_eq!(bodies(&new), ["Block"], "{reply}");
+    assert!(reply["warnings"].to_string().contains("1 item of supplemental (construction) geometry"), "{reply}");
+}

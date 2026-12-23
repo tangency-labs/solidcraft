@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use solidcraft_kernel_api::import::{ImportCheckProgress, ImportCheckRun, ImportCheckWait, ImportIssue};
 use solidcraft_kernel_api::import_records::{ImportRecords, RecordsDigest, SharedRecords};
 
-use crate::{Body, KernelError, Result, StepImport};
+use crate::{Body, KernelError, Result, StepImport, StepReadMode};
 
 use super::NO_KERNEL;
 
@@ -231,13 +231,12 @@ pub fn step_import_selection_shared(text: &str, body_index: Option<usize>) -> Re
     unread("STEP import")
 }
 
-/// [`step_import_selection_shared`] choosing whether closed-shell surface models stay surfaces:
-/// refused.
+/// [`step_import_selection_shared`] read as `mode` says: refused.
 ///
 /// # Errors
 /// Always: no kernel.
-pub fn step_import_selection_shared_mode(text: &str, body_index: Option<usize>, closed_surface_models: bool) -> Result<Arc<StepImport>> {
-    let _ = (text, body_index, closed_surface_models);
+pub fn step_import_selection_shared_mode(text: &str, body_index: Option<usize>, mode: StepReadMode) -> Result<Arc<StepImport>> {
+    let _ = (text, body_index, mode);
     unread("STEP import")
 }
 
@@ -249,13 +248,12 @@ pub fn step_import_shared_with_workers(text: &str, workers: usize) -> Result<Arc
     unread("STEP import")
 }
 
-/// [`step_import_shared_with_workers`] choosing whether closed-shell surface models stay
-/// surfaces: refused.
+/// [`step_import_shared_with_workers`] read as `mode` says: refused.
 ///
 /// # Errors
 /// Always: no kernel.
-pub fn step_import_shared_with_workers_mode(text: &str, workers: usize, closed_surface_models: bool) -> Result<Arc<StepImport>> {
-    let _ = (text, workers, closed_surface_models);
+pub fn step_import_shared_with_workers_mode(text: &str, workers: usize, mode: StepReadMode) -> Result<Arc<StepImport>> {
+    let _ = (text, workers, mode);
     unread("STEP import")
 }
 
