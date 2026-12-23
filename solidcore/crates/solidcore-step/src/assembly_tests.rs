@@ -2316,6 +2316,30 @@ fn a_three_band_cylinder_with_inner_window_assigns_window_to_its_band() {
     assert_eq!(loop_counts, vec![1, 2, 1], "middle band carries the window hole, outer bands have 1 loop each");
 }
 
+/// Faces with one circle each around a cylinder, which has no pole to close them at: one refusal
+/// names all of them, and a band between two circles is not among them. One such face alone is
+/// named as before.
+#[test]
+fn every_face_with_one_bound_around_an_open_surface_is_named_in_one_refusal() {
+    let refusal = |faces: u64| {
+        let mut asm = Assembly::new(1e-6, None);
+        let cylinder = BSurface::Cylinder { frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 3.0 };
+        let (low, l) = add_circle_edge(&mut asm, 101, 3.0, -2.0, 0.0);
+        let (high, h) = add_circle_edge(&mut asm, 102, 3.0, -1.0, 0.0);
+        let band = vec![Bound::Edges(vec![(low, l)]), Bound::Edges(vec![(high, !h)])];
+        let mut shell = vec![(asm.add_face(100, cylinder.clone(), band, None, true).unwrap(), true)];
+        for k in 1..=faces {
+            let (e, forward) = add_circle_edge(&mut asm, k, 3.0, k as f64, 0.0);
+            shell.push((asm.add_face(k, cylinder.clone(), vec![Bound::Edges(vec![(e, forward)])], None, true).unwrap(), true));
+        }
+        asm.add_seams(&mut [shell]).unwrap_err()
+    };
+    assert_eq!(refusal(1), "face #1: a face around an open surface of revolution with one bound");
+    let named = refusal(3);
+    assert!(named.starts_with("face #1: a face around an open surface of revolution with one bound"), "{named}");
+    assert!(named.ends_with("(3 such faces: face #1, face #2, face #3)"), "{named}");
+}
+
 /// The rim's winding and height range also come from its whole spline, even though it has no
 /// analytic circle record. Construct it as the exact rational form of the upper circle.
 #[test]

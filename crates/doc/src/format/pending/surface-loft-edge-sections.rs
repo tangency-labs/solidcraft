@@ -10,6 +10,9 @@ use serde_json::Value;
 
 use crate::DocError;
 
+/// Each surface loft is marked on its own.
+pub const EACH_FEATURE: &[&str] = &["surface_loft"];
+
 pub fn step(v: &mut Value) -> crate::Result<()> {
     let Some(Value::Array(features)) = v.get_mut("features") else {
         return Ok(());
