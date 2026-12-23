@@ -104,10 +104,7 @@ pub(crate) fn settle(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String>
 /// What to say of `body`, which the features `by` keep in one as it was saved.
 fn kept_in_one(s: &Session, body: &str, by: &[u64]) -> String {
     let by: Vec<&str> = by.iter().filter_map(|id| s.doc.feature(*id)).map(|f| f.name.as_str()).collect();
-    format!(
-        "{body} stays one body, as it was saved, although some of its pieces only touch (kept so by {})",
-        listed(&by)
-    )
+    format!("{body} stays one body, as it was saved, although some of its pieces only touch (kept so by {})", listed(&by))
 }
 
 /// The name of the body that was split, which its first piece has.
