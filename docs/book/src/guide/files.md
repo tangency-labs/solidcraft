@@ -437,7 +437,9 @@ written as STL files next to the `.urdf`. See [`docs/urdf.md`](https://github.co
 Saves are atomic: a crash at any moment leaves either the old file or the new one, and the
 replaced version is kept as `<file>.bak`. A save keeps the file's permissions, and a design
 opened through a symbolic link (a synced folder linked into a project) is saved into the file the
-link points to, so the link stays. Unsaved changes in every open tab are autosaved to separate
+link points to, so the link stays. Some shared folders on Windows let you change a file but not
+delete it. There SolidCraft first copies the old version to `<file>.bak`, then writes the design in
+place. Unsaved changes in every open tab are autosaved to separate
 entries in a recovery folder, and the next launch offers to recover each design. Saving or
 closing one tab removes only its recovery entry. Older design files are upgraded on open, and files
 from a newer version open with a warning.
