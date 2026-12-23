@@ -4366,8 +4366,15 @@ mod imp {
     fn cut_back(sheet: &SmBrep, prov: &[FaceProv], cuts: &[(Vec3, Vec3)], size: f64) -> Result<(Brep, Vec<FaceProv>)> {
         let (_, order) = sheet.to_native_ordered().map_err(|e| failed(format!("SMLib sweep mitre: {e}")))?;
         let tagged = sheet.tagged(0).map_err(sm("sweep mitre"))?;
-        let Some(cut) = tagged.imprint(&cutting_planes(cuts, size)?).map_err(sm("sweep mitre"))? else {
-            return Ok((checked(sheet, "sweep mitre")?, prov.to_vec()));
+        let cut = match tagged.imprint(&cutting_planes(cuts, size)?).map_err(sm("sweep mitre"))? {
+            Some(cut) => cut,
+            // No wall is cut in two, but whole walls can lie past a mitre: beside an arc the
+            // stretch carried past the corner is a wall of its own, and a straight profile in
+            // the mitre's plane puts that wall's edge in the plane (#37441).
+            None => {
+                checked(sheet, "sweep mitre")?;
+                tagged
+            }
         };
         let (record, kept_order) = cut.to_native_ordered().map_err(|e| failed(format!("SMLib sweep mitre: {e}")))?;
         let h = cut.history().map_err(sm("sweep mitre"))?.history(&[order], &kept_order).map_err(|e| failed(format!("SMLib sweep mitre: {e}")))?;
@@ -5412,6 +5419,48 @@ mod tests {
         let two = sweep_sheet_points(&Plane::XY, &[bent], &arc).unwrap();
         assert_eq!(two.face_count(), 2 * 40);
         assert_eq!(two.edge_count(), 2 * 41 + 3 * 40, "the walls share their seams");
+    }
+
+    /// #37441: a line 2 high through the path, square to the path's plane, swept round
+    /// right-angle corners and tangent quarter arcs of radius 10 (5π long), keeps nothing past a
+    /// corner: one wall for each path segment, together 2 × the path's length, as every wall ends
+    /// at the corner itself. With the line 1 to the right of the path instead, the right turn
+    /// takes 1 off both lines beside it and the left-hand arc runs at radius 11:
+    /// 2 × (9 + 9 + 11π/2).
+    #[test]
+    fn a_strip_swept_round_a_corner_and_an_arc_ends_at_the_corner() {
+        use crate::PathSeg;
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let at = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+        let line = |a: Vec3, b: Vec3| PathSeg::Line { a, b };
+        // A quarter turn, to the left or to the right.
+        let left = |a: Vec3, center: Vec3| PathSeg::Arc { a, center, axis: Vec3::Z, angle: FRAC_PI_2 };
+        let right = |a: Vec3, center: Vec3| PathSeg::Arc { a, center, axis: -Vec3::Z, angle: FRAC_PI_2 };
+        let up = line(at(0.0, 0.0), at(0.0, 10.0));
+        let over = line(at(0.0, 10.0), at(10.0, 10.0));
+        let after = left(at(10.0, 10.0), at(10.0, 20.0));
+        let before = right(at(0.0, 10.0), at(10.0, 10.0));
+        let cases = [
+            ("no arc", 0.0, vec![up, over], 40.0),
+            ("arc after the corner", 0.0, vec![up, over, after], 2.0 * (20.0 + 5.0 * PI)),
+            ("arc before the corner", 0.0, vec![up, before, line(at(10.0, 20.0), at(10.0, 30.0))], 2.0 * (20.0 + 5.0 * PI)),
+            ("arcs on both sides", 0.0, vec![up, before, right(at(10.0, 20.0), at(20.0, 20.0))], 2.0 * (10.0 + 10.0 * PI)),
+            (
+                "arc between two corners",
+                0.0,
+                vec![up, over, after, line(at(20.0, 20.0), at(20.0, 30.0)), line(at(20.0, 30.0), at(30.0, 30.0))],
+                2.0 * (40.0 + 5.0 * PI),
+            ),
+            ("beside the path", 1.0, vec![up, over, after], 2.0 * (18.0 + 11.0 * FRAC_PI_2)),
+        ];
+        for (name, x, path, want) in cases {
+            let strip = vec![Seg2::Line { a: Vec2::new(x, -1.0), b: Vec2::new(x, 1.0) }];
+            let swept = sweep_sheet(&Plane::XZ, &[strip], &path).unwrap();
+            assert!(swept.is_surface(), "{name}");
+            let got = measure(&swept).unwrap().area;
+            assert!(rel(got, want) < 1e-6, "{name}: {got} vs {want}");
+            assert_eq!(swept.face_count(), path.len(), "{name}: a wall for each segment");
+        }
     }
 
     /// A line swept along a closed 3D sketch spline (eight fit points round a circle of radius 20)

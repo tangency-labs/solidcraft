@@ -1,0 +1,1 @@
+make: a Surface Sweep along a path with a sharp corner beside an arc drops the walls carried on past the corner where a straight profile stands in the mitre's plane, which it kept (#37441)
