@@ -851,7 +851,7 @@ fn round_block(block: &RoundedBlock) -> Result<(), Error> {
     };
 
     let margin = if pocket { 1.25 * upright } else { 0.0 };
-    let mut body = if pocket {
+    let body = if pocket {
         let outer = make_box(
             [-margin; 3],
             [a + 2.0 * margin, b + 2.0 * margin, h + margin],
