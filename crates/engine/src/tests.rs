@@ -2257,6 +2257,8 @@ fn join_of_a_lobed_disc_pattern_is_not_refused() {
     assert!(rel(got, want) < 1e-3, "{got} vs {want}");
 }
 
+mod turned_ball_parts_saved;
+
 mod ball_corner_delete_saved;
 mod barrel_join;
 mod bent_rod_saved;
@@ -2342,6 +2344,7 @@ mod round_under_taller_wall_saved;
 mod rounded_loft_face;
 mod seam_point_follows_height_saved;
 mod shell_blind_beside_through_hole_saved;
+mod shell_lost_pocket_saved;
 mod solid_sweep_saved;
 mod sphere_lens;
 mod spiral_join;
@@ -17168,4 +17171,28 @@ fn a_tetrahedron_pocket_saved_by_0_67_1_at_a_small_gap_reopens_at_steiners_volum
         let rebuilt = volume(&mut s);
         assert!(rel(rebuilt, want) < 1e-9, "rebuilt here: {rebuilt} vs {want}");
     }
+}
+
+/// A set screw picked on the rim of a hole that opens into a cross bore is joined to that rim by
+/// name, as one picked on a plain hole is, so it follows the plate's thickness (#34468).
+#[test]
+fn a_set_screw_in_a_hole_into_a_cross_bore_follows_the_plate() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "t", "expression": "6 mm"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 40, "width": 20, "height": "t", "corner": [0, 0, 0], "operation": "new_component", "component_name": "plate", "body_name": "plate"}),
+    );
+    run(&mut s, "solid.hole", json!({"position": [10, 10, "t"], "direction": [0, 0, -1], "diameter": 2.5, "depth": 3, "name": "plain"}));
+    run(&mut s, "solid.hole", json!({"position": [30, 0, "t/2"], "direction": [0, 1, 0], "diameter": 3.1, "depth": 15, "name": "cross"}));
+    run(&mut s, "solid.hole", json!({"position": [30, 10, "t"], "direction": [0, 0, -1], "diameter": 2.5, "depth": 3, "name": "into_cross"}));
+    let pick = json!({"type": "edge", "body": "plate", "index": 5, "point": [28.97759283796279, 9.280845221795033, 5.999999999999999]});
+    run(&mut s, "parts.insert", json!({"family": "set_screw", "size": "M3", "length": 3, "name": "INTO_CROSS", "picks": [pick]}));
+    run(&mut s, "parameters.change", json!({"name": "t", "expression": "8 mm"}));
+    let joints = run(&mut s, "joint.inspect", json!({}));
+    let joint = joints["joints"].as_array().into_iter().flatten().find(|j| j["name"] == "INTO_CROSS seat").unwrap_or_else(|| panic!("{joints}"));
+    assert_eq!(joint["a"]["snap"]["type"], "circle_center", "{joint}");
+    let z = joint["a"]["frame"]["origin"][2].as_f64().unwrap_or(f64::NAN);
+    assert!((z - 8.0).abs() < 1e-6, "the screw stays at z = {z}");
 }

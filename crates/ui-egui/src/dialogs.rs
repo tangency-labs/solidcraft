@@ -741,6 +741,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             SdfExport(crate::dialogs_sdf::SdfExport),
             StepExport {
                 named_selections: bool,
+                /// Write the GD&T and dimensions on the model (`pmi`).
+                pmi: bool,
             },
             Package(crate::dialogs_package::Package),
             ViewDxf {
@@ -10533,12 +10535,12 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
     if let Kind::SdfExport(f) = &d.kind {
         return crate::dialogs_sdf::run(app, f);
     }
-    if let Kind::StepExport { named_selections } = d.kind {
+    if let Kind::StepExport { named_selections, pmi } = d.kind {
         // A keyboard confirmation can arrive while a save is holding the picker.
         if !crate::toolbar::FileAction::Export("step").enabled(app) {
             return Err(tr!(app, "a file operation is in progress").to_string());
         }
-        crate::toolbar::export_step(app, named_selections);
+        crate::toolbar::export_step(app, named_selections, pmi);
         return Ok(());
     }
     if let Kind::Package(f) = &d.kind {
