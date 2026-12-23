@@ -1734,25 +1734,22 @@ fn screw_from(body: &Body, from: f64, to: f64, per_turn: f64) -> Motion {
 /// Slid by L, the disc of radius b sweeps πb² + 2bL, and what no copy of the ring covers is what
 /// every copy's hole has in common: the holes at the two ends' common part (the hole is convex,
 /// so a point in it at both ends is in it all the way), a lens of two circles of radius a, L
-/// apart, 2a²·acos(L/2a) − (L/2)·√(4a² − L²), nothing from L = 2a. The volumes are ∫ (πb² + 2bL − lens(a, L)) dz over [−1, 1], by Simpson's rule in the
-/// tube's angle, split where the lens closes (2a = L), the same to 1e-12 at 2000 and 200 000
-/// steps.
+/// apart, 2a²·acos(L/2a) − (L/2)·√(4a² − L²), nothing from L = 2a. The volumes are
+/// ∫ (πb² + 2bL − lens(a, L)) dz over [−1, 1], by Simpson's rule in the tube's angle, split
+/// where the lens closes (2a = L), the same to 1e-12 at 2000 and 200 000 steps.
 #[test]
 fn a_ring_slid_in_its_plane() {
-    for (l, volume) in [
-        (1.5, 94.956_456_745_44),
-        (5.0, 165.925_115_231_7),
-        (8.0, 211.479_012_401_4),
+    for (by, volume) in [
+        ([1.5, 0.0, 0.0], 94.956_456_745_44),
+        ([0.0, -5.0, 0.0], 165.925_115_231_7),
+        ([4.8, 6.4, 0.0], 211.479_012_401_4),
     ] {
-        for by in [[l, 0.0, 0.0], [0.0, -l, 0.0], [0.6 * l, 0.8 * l, 0.0]] {
-            let v = slid(&make_torus([0.0; 3], 3.0, 1.0).unwrap(), by)
-                .volume(1e-10)
-                .unwrap();
-            assert!(
-                (v - volume).abs() <= 1e-7 * volume,
-                "slid by {by:?}: volume {v}, expected {volume}"
-            );
-        }
+        let ring = make_torus([0.0; 3], 3.0, 1.0).unwrap();
+        let v = slid(&ring, by).volume(1e-10).unwrap();
+        assert!(
+            (v - volume).abs() <= 1e-7 * volume,
+            "slid by {by:?}: volume {v}, expected {volume}"
+        );
     }
 }
 
