@@ -568,7 +568,7 @@ impl<'a> OperandNames<'a> {
                     if on.is_empty() {
                         return Some(None);
                     }
-                    Some(Some(merged(on.iter().map(|&k| around(k)).collect::<Option<Vec<_>>>()?)?))
+                    Some(Some(merged(on.iter().map(|&k| around(k)).collect::<Option<Vec<_>>>()?, fid)?))
                 };
                 let (name, verified) = match (after(grown.on.as_slice())?, after(grown.across.as_slice())?) {
                     // Grown at the edge between them: after the edge, its sides' names in order
@@ -811,13 +811,13 @@ fn from_origins(face: &FaceProv, operands: &[OperandNames], fid: u64) -> Option<
             names.push(named);
         }
     }
-    merged(names).map(|n| Named { origins: Some(origins), ..n })
+    merged(names, fid).map(|n| Named { origins: Some(origins), ..n })
 }
 
 /// One name for a face made of faces with these names: the face they are all pieces of, else the
 /// first (the target's before a tool's); the others become aliases. The synonyms of the face
-/// whose name it takes stay its synonyms.
-fn merged(names: Vec<Named>) -> Option<Named> {
+/// whose name it takes stay its synonyms. `fid` is the feature that makes the face.
+fn merged(names: Vec<Named>, fid: u64) -> Option<Named> {
     let verified = names.iter().all(|n| n.verified);
     // One face's place along its definition; a face made of several has none.
     let ordinal = match names.as_slice() {
@@ -833,11 +833,17 @@ fn merged(names: Vec<Named>) -> Option<Named> {
         common = crate::naming::parent_piece(c);
     }
     let shared = common_piece(&names).or_else(|| common.map(str::to_string));
-    // Rounds one feature made (two fillet faces a join makes one) come in the kernel's face order,
-    // which round-off far below the tolerance turns round: the first in name order, the order of
-    // the edges they round, gives the face its name, and each of them still names it.
-    let twins = shared.is_none();
-    let name = shared.unwrap_or_else(|| names.iter().map(|n| &n.name).filter(|n| twin_blends(n, &first)).min().cloned().unwrap_or(first));
+    // Rounds an earlier feature made as separate faces (two fillet faces a later join makes one)
+    // come in the kernel's face order, which round-off far below the tolerance turns round: the
+    // first in name order, the order of the edges they round, gives the face its name, and each of
+    // them still names it. A face `fid` itself makes of several rounds (the turn of a fillet at a
+    // corner) keeps the first of its edges' names, as saved designs have it.
+    let own = crate::persistent_name::made_by(&first) == Some(fid);
+    let twins = shared.is_none() && !own;
+    let name = shared.unwrap_or_else(|| {
+        let least = names.iter().map(|n| &n.name).filter(|n| twins && twin_blends(n, &first)).min().cloned();
+        least.unwrap_or(first)
+    });
     let (mut aliases, mut synonyms): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
     // The former name of the face whose name it takes, when only one face has it (see `FaceInfo::former`).
     let former = match names.as_slice() {

@@ -184,28 +184,32 @@ fn a_name_in_the_older_form_finds_the_blend_of_a_side_split_since() {
 
 #[test]
 fn a_merged_face_takes_the_shared_stem_or_the_first_name_and_answers_to_the_others() {
-    let m = merged(named(&["top#[a]", "top#[b]"])).unwrap();
+    let m = merged(named(&["top#[a]", "top#[b]"]), 9).unwrap();
     assert_eq!(m.name, "top");
     assert_eq!(m.aliases, vec!["top#[a]".to_string(), "top#[b]".to_string()]);
-    let m = merged(named(&["top#1", "top#2"])).unwrap();
+    let m = merged(named(&["top#1", "top#2"]), 9).unwrap();
     assert_eq!(m.name, "top", "numbered pieces joined again");
-    let m = merged(named(&["F2:top", "F9:top"])).unwrap();
+    let m = merged(named(&["F2:top", "F9:top"]), 9).unwrap();
     assert_eq!(m.name, "F2:top");
     assert_eq!(m.aliases, vec!["F9:top".to_string()]);
     let names = qualify(vec![m], &[]);
     assert_eq!(matches(&names, 0, "F9:top"), Some(Match::Alias));
 }
 
-/// Two rounds one fillet made, joined into one face, come in the kernel's face order, which
+/// Two rounds one fillet made, joined into one face by a later feature, come in the kernel's face order, which
 /// round-off can turn round (#36546): the name is the first in name order either way, and both
 /// names find the face. A third face's name is still an alias.
 #[test]
 fn two_rounds_of_one_fillet_made_one_face_are_named_the_same_in_either_order() {
     let (a, b, wall) = ("F3:blend(F2:side:l2|F2:side:l3)", "F3:blend(F2:side:l3|F2:side:l4)", "F8:side:a1");
     for order in [[a, b, wall], [b, a, wall]] {
-        let m = merged(named(&order)).unwrap();
+        let m = merged(named(&order), 9).unwrap();
         assert_eq!((m.name.as_str(), m.synonyms.as_slice(), m.aliases.as_slice()), (a, [b.to_string()].as_slice(), [wall.to_string()].as_slice()));
     }
+    // A face the fillet itself makes of both (its turn at a corner) keeps the first of its edges'
+    // names and only that one, as 0.69.0 saved it: a number on that name (`#2`) finds its face.
+    let m = merged(named(&[b, a]), 3).unwrap();
+    assert_eq!((m.name.as_str(), m.synonyms.len(), m.aliases.as_slice()), (b, 0, [a.to_string()].as_slice()));
     // The edge it shares with another face, written with the other name: the sides in order again,
     // the number after them.
     let edge = format!("{a}|F8:bottom~2");
@@ -213,7 +217,7 @@ fn two_rounds_of_one_fillet_made_one_face_are_named_the_same_in_either_order() {
     assert_eq!(edge_written_with(&edge, "F2:top", b), None);
     // Rounds of two fillets are no twins: the first keeps its name, the other is an alias.
     let other = "F5:blend(F2:side:l1|F2:side:l2)";
-    let m = merged(named(&[other, a])).unwrap();
+    let m = merged(named(&[other, a]), 9).unwrap();
     assert_eq!((m.name.as_str(), m.synonyms.len(), m.aliases.as_slice()), (other, 0, [a.to_string()].as_slice()));
 }
 
@@ -227,7 +231,7 @@ fn a_face_made_from_several_roles_is_named_by_each_and_keeps_them_when_merged() 
     assert_eq!(names.faces[0], "F2:side:c1");
     assert_eq!(matches(&names, 0, "F2:side:c2"), Some(Match::Exact));
     let other = Named { name: "F9:side:a".into(), synonyms: vec!["F9:side:b".into()], verified: true, ..Named::default() };
-    let m = merged(vec![side.clone(), other]).unwrap();
+    let m = merged(vec![side.clone(), other], 9).unwrap();
     assert_eq!((m.name.as_str(), m.synonyms.as_slice()), ("F2:side:c1", ["F2:side:c2".to_string()].as_slice()));
     assert_eq!(m.aliases, vec!["F9:side:a".to_string(), "F9:side:b".to_string()]);
     let names = qualify(vec![m], &[]);
