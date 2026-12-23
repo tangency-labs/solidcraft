@@ -8,6 +8,8 @@
 //! C1 joins make the sweep continuous, so we can integrate piecewise, using
 //! either adjacent polynomial for a segment lying on a knot line.
 
+use crate::error::Result;
+use crate::kernel::Kernel;
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::math::{NOW, NOZ};
 use solidcore_kernel::eval::ray_tensor::Interval as I;
@@ -81,25 +83,34 @@ impl Axis<'_> {
 
 // Nonnegative tensor basis functions sum to one on every open span.
 // Stream the derivative controls, including both limits at second-derivative jumps.
-fn hull(n: usize, m: usize, control: impl Fn(usize, usize) -> Option<Vector>) -> Option<Vector> {
-    let mut bounds = control(0, 0)?;
+fn hull(
+    k: &Kernel,
+    n: usize,
+    m: usize,
+    control: impl Fn(usize, usize) -> Option<Vector>,
+) -> Result<Option<Vector>> {
+    let Some(mut bounds) = control(0, 0) else {
+        return Ok(None);
+    };
     for i in 0..n {
+        k.check_cancelled("Thicken normal sweep")?;
         for j in 0..m {
-            bounds = zip(bounds, control(i, j)?, I::hull);
+            let Some(point) = control(i, j) else {
+                return Ok(None);
+            };
+            bounds = zip(bounds, point, I::hull);
         }
     }
-    bounds.into_iter().all(I::is_finite).then_some(bounds)
+    Ok(bounds.into_iter().all(I::is_finite).then_some(bounds))
 }
 
 /// Certify `S + t normalize(S_u cross S_v)` for all t between zero and
 /// `distance`, inclusive. False means unknown. The net must be the definition,
 /// not an approximation, and the sign must refer to its own parameter order.
-pub(super) fn injective(net: &BSplineSurface, distance: f64) -> bool {
-    distance.is_finite() && determinant(net, distance).is_some_and(|d| d.is_finite() && d.lo > 0.0)
-}
-
-fn determinant(net: &BSplineSurface, distance: f64) -> Option<I> {
-    let s = net.gw_nurb()?;
+pub(super) fn injective(k: &Kernel, net: &BSplineSurface, distance: f64) -> Result<bool> {
+    let Some(s) = net.gw_nurb() else {
+        return Ok(false);
+    };
     let (n, m) = (s.n(), s.m());
     let u = Axis {
         knots: s.u_knots(),
@@ -111,8 +122,8 @@ fn determinant(net: &BSplineSurface, distance: f64) -> Option<I> {
         degree: s.q(),
         last: m,
     };
-    if !u.clamped_c1() || !v.clamped_c1() {
-        return None;
+    if !distance.is_finite() || !u.clamped_c1() || !v.clamped_c1() {
+        return Ok(false);
     }
     let point = |i, j| {
         let p = s.cpt(i, j).ok()?;
@@ -121,28 +132,35 @@ fn determinant(net: &BSplineSurface, distance: f64) -> Option<I> {
     };
     let du = |i, j| u.difference(i, 1, point(i, j)?, point(i + 1, j)?);
     let dv = |i, j| v.difference(j, 1, point(i, j)?, point(i, j + 1)?);
-    let a = hull(n, m + 1, du)?;
-    let b = hull(n + 1, m, dv)?;
+    let Some(a) = hull(k, n, m + 1, du)? else {
+        return Ok(false);
+    };
+    let Some(b) = hull(k, n + 1, m, dv)? else {
+        return Ok(false);
+    };
     let aa = if u.degree == 1 {
-        [I::ZERO; 3]
+        Some([I::ZERO; 3])
     } else {
-        hull(n - 1, m + 1, |i, j| {
+        hull(k, n - 1, m + 1, |i, j| {
             u.difference(i, 2, du(i, j)?, du(i + 1, j)?)
         })?
     };
-    let ab = hull(n, m, |i, j| v.difference(j, 1, du(i, j)?, du(i, j + 1)?))?;
+    let ab = hull(k, n, m, |i, j| v.difference(j, 1, du(i, j)?, du(i, j + 1)?))?;
     let bb = if v.degree == 1 {
-        [I::ZERO; 3]
+        Some([I::ZERO; 3])
     } else {
-        hull(n + 1, m - 1, |i, j| {
+        hull(k, n + 1, m - 1, |i, j| {
             v.difference(j, 2, dv(i, j)?, dv(i, j + 1)?)
         })?
     };
 
+    let (Some(aa), Some(ab), Some(bb)) = (aa, ab, bb) else {
+        return Ok(false);
+    };
     let w = cross(a, b);
     let length = w.map(I::square).into_iter().fold(I::ZERO, I::add).sqrt();
     if !length.is_finite() || length.lo <= 0.0 {
-        return None;
+        return Ok(false);
     }
     let normal = w.map(|x| x.div(length));
     let t = I::ZERO.hull(I::point(distance));
@@ -153,13 +171,31 @@ fn determinant(net: &BSplineSurface, distance: f64) -> Option<I> {
         let projected = zip(dw, normal.map(|x| x.mul(radial)), I::sub);
         zip(tangent, projected.map(|x| x.div(length).mul(t)), I::add)
     };
-    Some(dot(cross(column(a, aa, ab), column(b, ab, bb)), normal))
+    let d = dot(cross(column(a, aa, ab), column(b, ab, bb)), normal);
+    Ok(d.is_finite() && d.lo > 0.0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::nurbs::math::CPoint;
+
+    fn injective(net: &BSplineSurface, distance: f64) -> bool {
+        super::injective(&Kernel::default(), net, distance).unwrap()
+    }
+
+    #[test]
+    fn cancelled_sweep_is_not_an_eligibility_refusal() {
+        let mut k = Kernel::default();
+        let token = crate::kernel::CancelToken::new();
+        k.set_cancel_token(token.clone());
+        let patch = extrusion(&[(0.0, 0.0), (1.0, 0.0)], 1, &[0.0, 0.0, 1.0, 1.0], 0.0);
+        token.cancel();
+        assert!(matches!(
+            super::injective(&k, &patch, 1.0),
+            Err(crate::error::SolidError::Cancelled { .. })
+        ));
+    }
 
     fn extrusion(
         profile: &[(f64, f64)],

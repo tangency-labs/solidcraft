@@ -62,6 +62,16 @@ pub(super) fn build(k: &mut Kernel, source: &Brep, distance: f64) -> Result<Opti
     let Some(fu) = face::outer_faceuse(source, f)? else {
         return Ok(None);
     };
+    // The direct builder creates fresh corners. Let the general construction
+    // handle vertex attributes whose copy policy requires source topology.
+    if source.vertex_list().iter().any(|&v| {
+        source
+            .entity_attributes(EntityRef::Vertex(v))
+            .into_iter()
+            .any(|(_, a)| a.behavior().is_copy())
+    }) {
+        return Ok(None);
+    }
     let d = if source.faceuse(fu)?.orientation == OrientType::Same {
         distance
     } else {
@@ -109,7 +119,7 @@ pub(super) fn build(k: &mut Kernel, source: &Brep, distance: f64) -> Result<Opti
     let SurfaceKind::BSpline(net) = patch.kind() else {
         return Ok(None);
     };
-    if !super::normal_sweep::injective(net, d) {
+    if !super::normal_sweep::injective(k, net, d)? {
         return Ok(None);
     }
     // The exact rectangle check proved that each trim covers a whole side.
@@ -151,4 +161,93 @@ pub(super) fn build(k: &mut Kernel, source: &Brep, distance: f64) -> Result<Opti
     }
     mark(source, f, &[b, r, t, l], &mut made)?;
     Ok(Some(made))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::p2::{shell_brep_simple, OffsetOptions, ShellOptions};
+    use super::*;
+    use crate::nurbs::{
+        b_spline_surface::BSplineSurface,
+        math::{CPoint, NOW},
+    };
+    use crate::surface::surface::Surface;
+    use crate::topology::brep::p8::{create_face_from_surface, FaceBuildEnv};
+    use crate::topology::brep_cache::{arena_identity, CacheObject};
+
+    #[test]
+    fn tagged_corners_survive_on_both_sides() -> Result<()> {
+        let mut k = Kernel::default();
+        k.fixes.keep_exact_pcurves = true;
+        let mut sheet = Brep::new_with_infinite_region()?;
+        sheet.set_tolerance(1e-5);
+        let rows = [0.0, 120.0].map(|z| {
+            [(-20.0, 0.0), (0.0, 4.0), (20.0, 0.0)]
+                .map(|(x, y)| CPoint::new(x, y, z, NOW))
+                .to_vec()
+        });
+        let knots = [0.0, 0.0, 1.0, 1.0];
+        let net = BSplineSurface::from_data(
+            1,
+            2,
+            1,
+            2,
+            3,
+            5,
+            &rows,
+            &knots,
+            &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        )?;
+        let mut state = crate::topology::brep::p2::ArenaNotifyState::new(&sheet);
+        create_face_from_surface(
+            &mut k,
+            &mut sheet,
+            Some(Surface::from(net)),
+            &Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
+            &mut FaceBuildEnv {
+                env: &mut state.env(None),
+                marks: &mut Default::default(),
+                this_face: &|f| arena_identity(CacheObject::Face(f)),
+            },
+        )?;
+        assert!(build(&mut k, &sheet, 1.0)?.is_some());
+        for (i, v) in sheet.vertex_list().to_vec().into_iter().enumerate() {
+            sheet.add_attribute(
+                EntityRef::Vertex(v),
+                Attribute::long(90001 + i as u64, 42, Behavior::Copy),
+            )?;
+        }
+        assert!(build(&mut k, &sheet, 1.0)?.is_none());
+        let general = shell_brep_simple(
+            &mut k,
+            &sheet,
+            ShellOptions {
+                offset: OffsetOptions {
+                    distance: 1.0,
+                    extend_convex_edges: true,
+                    merge_results: true,
+                },
+                create_offset_solid: true,
+                merge_sheet_side_walls: true,
+            },
+            &[],
+        )?;
+        for (i, &source) in sheet.vertex_list().iter().enumerate() {
+            let corner = sheet.vertex(source)?.point;
+            let mut distances = Vec::new();
+            for &v in general.vertex_list() {
+                if general
+                    .entity_attributes(EntityRef::Vertex(v))
+                    .into_iter()
+                    .any(|(_, a)| a.attribute_id() == 90001 + i as u64)
+                {
+                    distances.push((general.vertex(v)?.point - corner).length());
+                }
+            }
+            distances.sort_by(f64::total_cmp);
+            assert_eq!(distances.len(), 2);
+            assert!(distances[0] < 1e-5 && (distances[1] - 1.0).abs() < 1e-5);
+        }
+        Ok(())
+    }
 }

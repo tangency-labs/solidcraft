@@ -50,22 +50,10 @@ pub(crate) fn guard<T>(what: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
 /// The mesher's worker pool, its threads with [`STACK`]; `None` when it cannot start (the work
 /// then runs on the calling thread).
 #[cfg(not(target_arch = "wasm32"))]
-fn pool(items: usize) -> Option<&'static rayon::ThreadPool> {
+fn pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
-    // Booting a thread per CPU for a few faces costs more than planning them.
-    // Reuse the full pool once warm, and respect explicit Rayon limits.
-    static SMALL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
-    const SMALL_THREADS: usize = 4;
-    if let Some(pool) = POOL.get() {
-        return pool.as_ref();
-    }
-    let small = items <= SMALL_THREADS * 4
-        && std::env::var_os("RAYON_NUM_THREADS").is_none()
-        && std::thread::available_parallelism().is_ok_and(|n| n.get() > SMALL_THREADS);
-    let pool = if small { &SMALL } else { &POOL };
-    pool.get_or_init(|| {
+    POOL.get_or_init(|| {
         rayon::ThreadPoolBuilder::new()
-            .num_threads(if small { SMALL_THREADS } else { 0 })
             .thread_name(|i| format!("solidcore-tess-{i}"))
             .stack_size(STACK)
             .build()
@@ -103,7 +91,7 @@ pub(crate) fn map<T: Sync, R: Send>(
                 if rayon::current_num_threads() > 1 {
                     return items.par_iter().map(one).collect();
                 }
-            } else if let Some(pool) = pool(items.len())
+            } else if let Some(pool) = pool()
                 && pool.current_num_threads() > 1
             {
                 return pool.install(|| items.par_iter().map(one).collect());

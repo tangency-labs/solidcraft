@@ -1,0 +1,1 @@
+offset: Thicken builds the walls of certified spline sheets directly as ruled surfaces, so saved offset results must rebuild even when the source sheet has not changed

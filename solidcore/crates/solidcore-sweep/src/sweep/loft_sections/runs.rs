@@ -867,7 +867,7 @@ fn aligned_spans(chains: &[Chain], breaks: &[Vec<f64>]) -> Option<(Vec<Chain>, V
 
 /// The curves of one column of chains on one degree and one knot vector over `[0, 1]`, sharing
 /// a knot where the sections nearly agree (see the module notes).
-fn unify_column(chains: &[Chain]) -> Result<Vec<SectionCurve>> {
+fn unify_column(chains: &[Chain], keep_end_speed: bool) -> Result<Vec<SectionCurve>> {
     let p = chains.iter().map(|c| c.degree).max().unwrap_or(1);
     let mut chains: Vec<Chain> = chains.to_vec();
     for c in &mut chains {
@@ -963,7 +963,10 @@ fn unify_column(chains: &[Chain]) -> Result<Vec<SectionCurve>> {
     // A union needs at least one control per distinct interior knot. Even
     // at full multiplicity the composed basis needs only 2p per joint.
     let mut p = p;
-    if p == 3
+    // Alignment fixes the start speed but changes the end speed per section.
+    // Keep the knot union where the next run depends on that speed.
+    if !keep_end_speed
+        && p == 3
         && needed.iter().flatten().all(|&n| n)
         && chains
             .iter()
@@ -1178,14 +1181,16 @@ pub fn loft_runs(
             runs.splice(i..=i, [a, b]);
         }
     }
-    if tangent_joints && (aligned || !closed) {
+    let keep_end_speed = if tangent_joints && (aligned || !closed) {
         let loops = if closed {
             loops
         } else {
             std::iter::once(0..most).collect()
         };
-        smooth_joints(&mut all, &loops, closed);
-    }
+        smooth_joints(&mut all, &loops, closed)
+    } else {
+        Vec::new()
+    };
     let mut out: Vec<Vec<SectionRun>> = sections.iter().map(|_| Vec::new()).collect();
     for k in 0..most {
         let column: Vec<Chain> = all.iter().filter_map(|s| s.get(k).cloned()).collect();
@@ -1193,7 +1198,7 @@ pub fn loft_runs(
             return Err(failed("a column of runs is missing a section"));
         }
         let curves: Vec<SectionCurve> = if column.iter().any(|c| c.joined) {
-            unify_column(&column)?
+            unify_column(&column, keep_end_speed.get(k).copied().unwrap_or(false))?
         } else {
             column
                 .iter()
@@ -1716,10 +1721,15 @@ fn weight_kinks(column: &[&Chain]) -> Vec<Vec<usize>> {
 /// section, whose new spans put control points closer than [`MIN_CONTROL_GAP`], or whose runs
 /// cannot take twice their degree (NLib's largest is [`MATCHED_MAX_DEGREE`]) is left as it is,
 /// creased as before: nothing is refused. A column with nothing to match is not touched.
-fn smooth_joints(all: &mut [Vec<Chain>], loops: &[std::ops::Range<usize>], closed: bool) {
+/// Returns which runs must retain their end speed through column unification.
+fn smooth_joints(
+    all: &mut [Vec<Chain>],
+    loops: &[std::ops::Range<usize>],
+    closed: bool,
+) -> Vec<bool> {
     let n = all.first().map_or(0, Vec::len);
     if all.len() < 2 || all.iter().any(|s| s.len() != n) {
-        return;
+        return Vec::new();
     }
     let mut kinds: Vec<((usize, usize), Joint)> = joints(loops, closed)
         .into_iter()
@@ -1735,7 +1745,7 @@ fn smooth_joints(all: &mut [Vec<Chain>], loops: &[std::ops::Range<usize>], close
                 for (s, chains) in all.iter_mut().zip(new) {
                     *s = chains;
                 }
-                return;
+                break;
             }
             Err(run) => {
                 for (j, kind) in &mut kinds {
@@ -1749,6 +1759,13 @@ fn smooth_joints(all: &mut [Vec<Chain>], loops: &[std::ops::Range<usize>], close
             }
         }
     }
+    let mut keep_end_speed = vec![false; n];
+    for ((left, _), kind) in kinds {
+        if let Some(keep) = keep_end_speed.get_mut(left) {
+            *keep = kind != Joint::Free;
+        }
+    }
+    keep_end_speed
 }
 
 /// The sections' chains with every run that `kinds` (matched joints) or `kinks` (weight joints
@@ -1983,7 +2000,7 @@ pub fn unify_curves(columns: &[Vec<SectionCurve>]) -> Result<Vec<Vec<SectionCurv
                 return Ok(normal);
             }
             let chains: Vec<Chain> = col.iter().map(chain_of).collect::<Result<_>>()?;
-            unify_column(&chains)
+            unify_column(&chains, false)
         })
         .collect()
 }
@@ -2029,6 +2046,31 @@ mod tests {
             .iter()
             .map(|s| cubic(s.map(|q| [q.x, q.y, pts[0][2]])))
             .collect()
+    }
+
+    #[test]
+    fn varying_breaks_keep_the_speed_ratio_to_a_tangent_line() {
+        let sections: Vec<_> = (0..10)
+            .map(|i| {
+                let z = f64::from(i);
+                let b = 0.49 + 0.02 * z / 9.0;
+                // x = 3u on both spans. The line matches the final derivative (3, 0, 0).
+                let joint = [3.0 * b, 0.0, z];
+                let end = [3.0, 1.0, z];
+                RunSection {
+                    pieces: vec![
+                        cubic([[0.0, 1.0, z], [b, 0.0, z], [2.0 * b, 0.0, z], joint]),
+                        cubic([joint, [1.0 + 2.0 * b, 0.0, z], [2.0 + b, 1.0, z], end]),
+                        line(end, [6.0, 1.0, z]),
+                    ],
+                    joins: vec![false, true, false],
+                }
+            })
+            .collect();
+        let runs = loft_runs(&sections, false, true).unwrap();
+        assert!(runs.iter().all(|row| row.len() == 2));
+        let disagreement = joint_disagreement(&runs, &one_loop(0, 2), false);
+        assert!(disagreement < 1e-10, "joint disagreement: {disagreement}");
     }
 
     #[test]
