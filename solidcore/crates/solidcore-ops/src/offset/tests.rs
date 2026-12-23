@@ -6590,7 +6590,7 @@ fn a_face_moved_over_a_whole_piece_or_hollow_leaves_one_block() {
             "{what}: {} not {want}",
             volume(&b)
         );
-        assert_eq!(b.counts().unwrap().faces, faces, "{what}");
+        assert_eq!(b.counts().unwrap()[0], faces, "{what}");
     }
     let b = hollowed(cube(0.0, 20.0), cube(5.0, 10.0));
     let picked = pick(&b, &sides(5.0, 10.0));
