@@ -24648,15 +24648,30 @@ fn pipe_region(vals: &BTreeMap<String, Value>, r: f64, wall: &Option<crate::Expr
 }
 
 /// A pipe's failed sweep. A bore of radius 1e-6 mm or less fails along lines and arcs with a bare status, so the refusal names the
-/// wall and the limit. It only rewords a failure: what the kernel does build, along a spline, is kept.
+/// wall and the limit. It only rewords a failure: what the kernel does build, along a spline, is kept, and so is a refusal that already
+/// says what is wrong (a path of too many segments).
 fn pipe_sweep_error(e: kernel::KernelError, bore: Option<f64>) -> DocError {
     // The slack covers the rounding of the radius less the wall.
     match e {
-        kernel::KernelError::Stopped(_) | kernel::KernelError::Internal(_) => e.into(),
+        kernel::KernelError::Stopped(_) | kernel::KernelError::Internal(_) | kernel::KernelError::Invalid(_) => e.into(),
         _ if bore.is_some_and(|b| b <= 1.000_001e-6) => DocError::Invalid(
             "the wall must be thinner than the radius by more than 0.000001 mm: the bore it leaves is too small to build along this path".into(),
         ),
         _ => e.into(),
+    }
+}
+
+#[cfg(test)]
+mod pipe_sweep_error_tests {
+    use super::*;
+
+    #[test]
+    fn a_thin_bore_does_not_replace_a_refusal_that_names_its_cause() {
+        let thin = Some(5e-7);
+        let path = pipe_sweep_error(kernel::KernelError::Invalid("the path needs 1…1000 segments".into()), thin).to_string();
+        assert!(path.contains("1…1000 segments"), "{path}");
+        let bare = pipe_sweep_error(kernel::KernelError::Failed("status 1001".into()), thin).to_string();
+        assert!(bare.contains("the wall must be thinner than the radius"), "{bare}");
     }
 }
 
