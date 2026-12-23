@@ -125,7 +125,8 @@ pub fn reference_frame_with(st: &ModelState, at: Vec3, dir: Vec3, refs: &[LineRe
 /// [`reference_frame_with`] on one of the bodies `scope` names, when it names any (as
 /// [`origin_frame`] takes its body): a feature that names the bodies it cuts measures its
 /// references on them, so a body overlapping them at `at` that it leaves alone can't take the
-/// face (#34880 review). Empty or `["*"]`: every body.
+/// face (#34880 review). Empty or `["*"]`: every body, and every body too for an edge that none
+/// of those has ([`body_of_edges`]).
 pub fn reference_frame_in(st: &ModelState, at: Vec3, dir: Vec3, refs: &[LineRef], exact: bool, scope: &[String]) -> Result<ReferenceFrame> {
     if refs.len() > MAX_HOLE_REFERENCES {
         return Err(DocError::Invalid(format!("a hole takes at most {MAX_HOLE_REFERENCES} reference edges")));
@@ -138,9 +139,8 @@ pub fn reference_frame_in(st: &ModelState, at: Vec3, dir: Vec3, refs: &[LineRef]
     if !at.is_finite() || !refs.iter().all(finite) {
         return Err(DocError::Invalid("reference edges need finite points".into()));
     }
-    let points: Vec<Vec3> = refs.iter().filter_map(|r| if let LineRef::Edge(p, _) = r { Some(*p) } else { None }).collect();
-    let b = body_among(st, at, &points, |name| in_scope(scope, name))?
-        .ok_or_else(|| DocError::Invalid("no body at the hole for its reference edges".into()))?;
+    let picks: Vec<Pick> = refs.iter().filter_map(|r| if let LineRef::Edge(p, name) = r { Some((*p, *name)) } else { None }).collect();
+    let b = body_of_edges(st, at, &picks, scope)?.ok_or_else(|| DocError::Invalid("no body at the hole for its reference edges".into()))?;
     let size = b.body.size().max(1e-9);
     // Each reference's edge, `None` for an axis; the edges count from 1 in the messages, in the
     // order the references are given.
@@ -300,14 +300,14 @@ pub fn circle_frame(st: &ModelState, at: Vec3, dir: Vec3, edge: (Vec3, Option<&s
 /// [`reference_frame_in`] measures straight references and [`reference_names`] names the edge:
 /// where two bodies meet at the hole and both have an edge at the pick, the circle is the one on
 /// the body the feature cuts, which its edge name was given on (#34880 review). Empty or `["*"]`:
-/// every body.
+/// every body, and every body too for a circle that none of those has ([`body_of_edges`]).
 pub fn circle_frame_in(st: &ModelState, at: Vec3, dir: Vec3, edge: (Vec3, Option<&str>), exact: bool, scope: &[String]) -> Result<CircleFrame> {
     let (p, name) = edge;
     let down: Vec3 = solidcraft_kernel::affine::directed_unit(dir.into()).ok_or_else(|| DocError::Invalid("hole direction".into()))?.into();
     if !at.is_finite() || !p.is_finite() {
         return Err(DocError::Invalid("a reference circle needs a finite point".into()));
     }
-    let b = body_for(st, at, &[p], scope)?.ok_or_else(|| DocError::Invalid("no body at the hole for its reference circle".into()))?;
+    let b = body_of_edges(st, at, &[edge], scope)?.ok_or_else(|| DocError::Invalid("no body at the hole for its reference circle".into()))?;
     let size = b.body.size().max(1e-9);
     let index = match name.filter(|n| !n.is_empty()) {
         Some(n) => crate::naming::locate_edge(b, n, p).map_err(|_| DocError::reselect(n))?.edge,
@@ -373,7 +373,9 @@ fn lies_on_face(b: &ModelBody, face: usize, p: Vec3) -> bool {
 pub fn reference_edge_names(st: &ModelState, at: Vec3, edges: &[Vec3], scope: &[String]) -> Vec<String> {
     // a part scope is its part's bodies, as evaluation reads it
     let scope = crate::scope_bodies(st, scope);
-    match body_among(st, at, edges, |name| in_scope(&scope, name)) {
+    // found as the placement finds it, so the name and the place come from the same body
+    let picks: Vec<Pick> = edges.iter().map(|&p| (p, None)).collect();
+    match body_of_edges(st, at, &picks, &scope) {
         Ok(Some(b)) => crate::naming::edge_names_at(b, edges),
         _ => Vec::new(),
     }
@@ -407,7 +409,8 @@ pub fn cylinder_edge_names(
 /// are found by what they are, not by name. The body is one of those `scope` names (the feature's
 /// participants; empty or `*` for every body), as [`reference_frame_in`] measures the references
 /// on it: two parts drawn alike overlap in their own frames, and an edge named on the other part's
-/// body would not be found on the one drilled (#34880).
+/// body would not be found on the one drilled (#34880). An edge none of those has is named on the
+/// body that has it, where the placement finds it too ([`body_of_edges`]).
 pub fn reference_names(st: &ModelState, at: Vec3, references: &[crate::HoleReference], scope: &[String]) -> Vec<String> {
     // The body is found from the real edges alone, as the placement finds it: a datum's point
     // (the origin) would pull it toward a body near the origin (#34880 review).
@@ -442,15 +445,12 @@ pub fn datum_origin(carry: Option<&crate::Mat>) -> Vec3 {
     carry.map_or(Vec3::ZERO, |m| crate::apply_point(m, Vec3::ZERO))
 }
 
-/// The (non-mesh) body whose surface is nearest `p`; of the bodies equally near (parts that touch
-/// at `p`), the one the `edges` run along, so a reference edge picked on one part is not looked
-/// for on the part beside it.
-/// The body the origin reference of a feature at `p` measures on ([`body_for`]), among the bodies
+/// The body the origin reference of a feature at `p` measures on: the nearest among the bodies
 /// `scope` names when it names any: a hole that names the bodies it cuts takes its face there, so a
 /// body overlapping them at `p` that the hole leaves alone can't take it (#34880 review). Empty or
 /// `["*"]`: every body.
 fn body_in<'a>(st: &'a ModelState, p: Vec3, scope: &[String]) -> Result<Option<&'a ModelBody>> {
-    body_among(st, p, &[], |name| in_scope(scope, name))
+    Ok(nearest_with_edges(&bodies_near(st, p, |b| in_scope(scope, &b.name))?, &[]).map(|(b, _)| b))
 }
 
 /// Whether the body `name` is among those `scope` names: every body for an empty scope or `*`.
@@ -474,26 +474,93 @@ pub fn reference_scope(st: &ModelState, f: &crate::Feature) -> Vec<String> {
     }
 }
 
-/// [`body_among`] the bodies `scope` names, when it names any ([`in_scope`]).
-fn body_for<'a>(st: &'a ModelState, p: Vec3, edges: &[Vec3], scope: &[String]) -> Result<Option<&'a ModelBody>> {
-    body_among(st, p, edges, |name| in_scope(scope, name))
+/// A picked reference edge: a point on it, and its stored name when it has one.
+type Pick<'a> = (Vec3, Option<&'a str>);
+
+/// How a body has the edges a feature's references name, worst first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum HasEdges {
+    /// One of them is not on it: no edge of that name, or no edge at the point of one without.
+    NotAll,
+    /// All are on it, one of them by its name alone: that edge has moved off its point since.
+    ByName,
+    /// All are on it, each through its point.
+    AtPoints,
 }
 
-/// [`body_for`] over the bodies `keep` accepts by name.
-fn body_among<'a>(st: &'a ModelState, p: Vec3, edges: &[Vec3], keep: impl Fn(&str) -> bool) -> Result<Option<&'a ModelBody>> {
+/// How `b` has the edges `picks`, each looked up as [`find_edge`] does.
+fn has_edges(b: &ModelBody, picks: &[Pick]) -> HasEdges {
+    let reach = (b.body.size() * 1e-2).max(1e-3);
+    let one = |&(p, name): &Pick| match name.filter(|n| !n.is_empty()).map(|n| crate::naming::locate_edge(b, n, p)) {
+        Some(Ok(hit)) if hit.on_point => HasEdges::AtPoints,
+        Some(Ok(_)) => HasEdges::ByName,
+        Some(Err(_)) => HasEdges::NotAll,
+        None if matches!(b.body.nearest_edge(p, (b.body.size() * 1e-4).max(1e-6)), Ok(Some((_, d))) if d <= reach) => HasEdges::AtPoints,
+        None => HasEdges::NotAll,
+    };
+    picks.iter().map(one).min().unwrap_or(HasEdges::AtPoints)
+}
+
+/// A (non-mesh) body near a feature: its place in the design's list, how far its surface is, and
+/// the body.
+type Near<'a> = (usize, f64, &'a ModelBody);
+
+/// The bodies `keep` accepts, with their exact distances from `p`.
+fn bodies_near<'a>(st: &'a ModelState, p: Vec3, keep: impl Fn(&ModelBody) -> bool) -> Result<Vec<Near<'a>>> {
     let mut near = Vec::new();
-    for b in st.bodies.iter().filter(|b| !b.body.is_mesh() && keep(&b.name)) {
+    for (i, b) in st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh() && keep(b)) {
         if let Some((d, _)) = nearest_exact_face(b, p)? {
-            near.push((d, b));
+            near.push((i, d, b));
         }
     }
-    let Some(nearest) = near.iter().map(|(d, _)| *d).min_by(f64::total_cmp) else { return Ok(None) };
-    let tied: Vec<&ModelBody> = near.iter().filter(|(d, b)| *d <= nearest + (b.body.size() * 1e-4).max(1e-6)).map(|(_, b)| *b).collect();
-    let has_edges = |b: &ModelBody| {
-        let reach = (b.body.size() * 1e-2).max(1e-3);
-        edges.iter().all(|q| matches!(b.body.nearest_edge(*q, (b.body.size() * 1e-4).max(1e-6)), Ok(Some((_, d))) if d <= reach))
+    Ok(near)
+}
+
+/// The body whose surface is nearest, and how it has the edges `picks`; of the bodies equally near
+/// (parts that touch there), the first the edges run along, so a reference edge picked on one part
+/// is not looked for on the part beside it.
+fn nearest_with_edges<'a>(near: &[Near<'a>], picks: &[Pick]) -> Option<(&'a ModelBody, HasEdges)> {
+    let nearest = near.iter().map(|(_, d, _)| *d).min_by(f64::total_cmp)?;
+    let tied = near.iter().filter(|(_, d, b)| *d <= nearest + (b.body.size() * 1e-4).max(1e-6));
+    let mut best: Option<(&ModelBody, HasEdges)> = None;
+    for (_, _, b) in tied {
+        let has = has_edges(b, picks);
+        if best.is_none_or(|(_, was)| has > was) {
+            best = Some((b, has));
+        }
+        if has == HasEdges::AtPoints {
+            break;
+        }
+    }
+    best
+}
+
+/// The body the picked edges `picks` of a feature at `at` are read on, for its place and for the
+/// names it keeps ([`reference_names`]) alike. Of the bodies `scope` names, the ones it cuts, the
+/// nearest at `at`: where two bodies meet there and both have such an edge, the one that is cut
+/// has it (#34880 review). An edge that body has not is looked for on every body, as designs saved
+/// by 0.70.0 have it: a cylinder that stands on one body and cuts another is placed from the edges
+/// of the one it stands on. An edge the cut body has by its name alone, moved off its point, stays
+/// that body's unless another body has it at the point (two placements of one part name their
+/// edges alike).
+///
+/// Pinned by `a_reference_edge_on_a_body_the_feature_leaves_alone_places_it` and
+/// `references_saved_by_0_70_on_a_body_left_alone_open_as_they_were`.
+fn body_of_edges<'a>(st: &'a ModelState, at: Vec3, picks: &[Pick], scope: &[String]) -> Result<Option<&'a ModelBody>> {
+    let mut near = bodies_near(st, at, |b| in_scope(scope, &b.name))?;
+    let cut = nearest_with_edges(&near, picks);
+    if let Some((b, HasEdges::AtPoints)) = cut {
+        return Ok(Some(b));
+    }
+    let by_name = matches!(cut, Some((_, HasEdges::ByName)));
+    near.extend(bodies_near(st, at, |b| !in_scope(scope, &b.name) && (!by_name || has_edges(b, picks) == HasEdges::AtPoints))?);
+    // in the design's order, which decides between bodies that are alike in all else
+    near.sort_by_key(|(i, _, _)| *i);
+    let found = match nearest_with_edges(&near, picks) {
+        Some((_, has)) if by_name && has != HasEdges::AtPoints => cut,
+        any => any,
     };
-    Ok(tied.iter().find(|b| has_edges(b)).or(tied.first()).copied())
+    Ok(found.map(|(b, _)| b))
 }
 
 /// Reference edge `k` (its ends, and its canonical index), found by `name` (a name that finds

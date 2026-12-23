@@ -1991,3 +1991,283 @@ fn resetting_the_direction_of_a_hole_in_an_inch_design_reads_its_position_in_inc
     assert!((d - Vec3::new(0.0, 0.0, -1.0)).len() < 1e-9, "{d:?}");
     assert!(bored(&s, [19.05, 9.525, 12.0]) && bored(&s, [19.05 + 3.0, 9.525, 7.0]) && !bored(&s, [19.05, 9.525, 3.0]), "straight down again");
 }
+
+/// The plate A (50 x 40 x 10, from the origin) and the block B (20 x 20 x 5) standing on it from
+/// (10, 10, 10), each a body of its own.
+fn block_on_plate() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 50, "width": 40, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 5, "corner": [10, 10, 10], "operation": "new", "body_name": "B"}));
+    s
+}
+
+/// `x` from the top edge of [`block_on_plate`]'s B at x = 10 and `y` from the one at y = 10: the
+/// place (10 + x, 10 + y).
+fn from_block(x: f64, y: f64) -> Value {
+    json!([{"edge": [10, 20, 15], "distance": x}, {"edge": [20, 10, 15], "distance": y}])
+}
+
+fn volume_of(s: &Session, body: &str) -> f64 {
+    solidcraft_kernel::measure(&s.model.state().body(body).unwrap().body).unwrap().volume
+}
+
+/// Body `body` is empty 0.9 r and solid 1.1 r from (x, y) at height z, each way along X and Y.
+fn body_bored_at(s: &Session, body: &str, [x, y, z]: [f64; 3], r: f64) {
+    let b = s.model.state().body(body).unwrap().body.clone();
+    let inside = |dx: f64, dy: f64| b.classify_point(Vec3::new(x + dx, y + dy, z)).unwrap() == solidcraft_kernel::PointClass::Inside;
+    for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+        assert!(!inside(0.9 * r * dx, 0.9 * r * dy), "{body} is empty {r} mm about ({x}, {y})");
+        assert!(inside(1.1 * r * dx, 1.1 * r * dy), "{body} is solid past {r} mm from ({x}, {y})");
+    }
+}
+
+/// #34880 review: a reference edge may lie on a body the feature leaves alone. The cylinder F
+/// (Ø4, down from z = 15) stands on the block B and cuts the plate A under it, 8 mm and 7 mm from
+/// two edges of B's top: about (18, 17) A loses its 7 mm down to z = 3, 28π mm³, and B stays
+/// whole, as in 0.70.0. F keeps the names of B's edges, the same 0.70.0 stores, and is measured
+/// from them again after an edit: a radius of 3 mm takes 63π mm³ at the same place, and distances
+/// of 5 and 6 mm move it to (15, 16). Before, the edges were looked for on A alone, and the
+/// cylinder was refused: "no edge at [10, 20, 15]".
+#[test]
+fn a_reference_edge_on_a_body_the_feature_leaves_alone_places_it() {
+    let mut s = block_on_plate();
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [20, 20, 15], "axis": [0, 0, -1], "radius": 2, "height": 12, "operation": "cut", "targets": ["A"], "name": "F",
+            "references": from_block(8.0, 7.0)}),
+    );
+    let cut = |s: &Session, x: f64, y: f64, r: f64| {
+        let (a, b) = (volume_of(s, "A"), volume_of(s, "B"));
+        assert!((a - (20_000.0 - 7.0 * PI * r * r)).abs() < 1e-6, "A is cut 7 mm deep: {a}");
+        assert!((b - 2000.0).abs() < 1e-6, "B is left whole: {b}");
+        body_bored_at(s, "A", [x, y, 6.0], r);
+        assert_eq!(s.doc.find_feature("F").unwrap().edge_names, ["F2:+z|F2:-x", "F2:+z|F2:-y"], "the names of B's edges");
+    };
+    cut(&s, 18.0, 17.0, 2.0);
+    run(&mut s, "timeline.edit", json!({"feature": "F", "set": {"radius": 3}}));
+    cut(&s, 18.0, 17.0, 3.0);
+    run(&mut s, "timeline.edit", json!({"feature": "F", "set": {"references": from_block(5.0, 6.0)}}));
+    cut(&s, 15.0, 16.0, 3.0);
+}
+
+/// #34880 review: the same for whatever else takes references, each as 0.70.0 builds it on
+/// [`block_on_plate`]: a hole and a cone that cut A from B's edges, a cylinder on B joined to A,
+/// upwards (a lump of A's own) and down through A, and a cylinder that names no body where B is
+/// another component's. A changes by the closed-form volume, B stays whole, and a new size is
+/// taken at the same place. Before, each was refused, its edges looked for on A alone.
+#[test]
+fn whatever_is_placed_from_a_body_it_leaves_alone_builds_as_in_0_70() {
+    // the cone's 7 mm in A, from radius `r` at its top down to 1 mm
+    let frustum = |r: f64| 7.0 * PI / 3.0 * (r * r + r + 1.0);
+    let parts = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 50, "width": 40, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "A"}));
+        run(&mut s, "component.create", json!({"name": "P"}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 5, "corner": [10, 10, 10], "operation": "new", "body_name": "B"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        s
+    };
+    let kinds: [(&str, Session, &str, Value, f64, Value, f64); 5] = [
+        (
+            "a hole",
+            block_on_plate(),
+            "solid.hole",
+            json!({"position": [20, 20, 15], "direction": [0, 0, -1], "depth": 12, "diameter": 4, "targets": ["A"]}),
+            -28.0 * PI,
+            json!({"diameter": 6}),
+            -63.0 * PI,
+        ),
+        (
+            "a cone",
+            block_on_plate(),
+            "solid.cone",
+            json!({"base": [20, 20, 15], "axis": [0, 0, -1], "radius": 3, "top_radius": 1, "height": 12, "operation": "cut", "targets": ["A"]}),
+            -frustum(3.0 - 2.0 * 5.0 / 12.0),
+            json!({"radius": 4}),
+            -frustum(4.0 - 3.0 * 5.0 / 12.0),
+        ),
+        (
+            "a cylinder joined upwards",
+            block_on_plate(),
+            "solid.cylinder",
+            json!({"base": [20, 20, 15], "axis": [0, 0, 1], "radius": 2, "height": 12, "operation": "join", "targets": ["A"]}),
+            48.0 * PI,
+            json!({"radius": 3}),
+            108.0 * PI,
+        ),
+        (
+            "a cylinder joined through the plate",
+            block_on_plate(),
+            "solid.cylinder",
+            json!({"base": [20, 20, 15], "axis": [0, 0, -1], "radius": 2, "height": 20, "operation": "join", "targets": ["A"]}),
+            40.0 * PI,
+            json!({"radius": 3}),
+            90.0 * PI,
+        ),
+        (
+            "a cylinder that names no body, B in another component",
+            parts(),
+            "solid.cylinder",
+            json!({"base": [20, 20, 15], "axis": [0, 0, -1], "radius": 2, "height": 12, "operation": "cut"}),
+            -28.0 * PI,
+            json!({"radius": 3}),
+            -63.0 * PI,
+        ),
+    ];
+    for (what, mut s, command, mut params, change, set, changed) in kinds {
+        params["name"] = json!("F");
+        params["references"] = from_block(8.0, 7.0);
+        let as_asked = |s: &Session, change: f64| {
+            let (a, b) = (volume_of(s, "A") - 20_000.0, volume_of(s, "B"));
+            assert!((a - change).abs() < 1e-6, "{what}: A changes by {a}, not {change}");
+            assert!((b - 2000.0).abs() < 1e-6, "{what}: B is left whole: {b}");
+            let at = s.model.state().body("A").unwrap().body.classify_point(Vec3::new(18.0, 17.0, 6.0)).unwrap();
+            assert_eq!(at == solidcraft_kernel::PointClass::Inside, change > 0.0, "{what}: about (18, 17)");
+        };
+        run(&mut s, command, params);
+        as_asked(&s, change);
+        run(&mut s, "timeline.edit", json!({"feature": "F", "set": set}));
+        as_asked(&s, changed);
+    }
+}
+
+/// #34880 review: a hole where two bodies meet, placed from the edges only the other one has. The
+/// plates A (50 x 40 x 10, from the origin) and C (50 x 20 x 10, from (20, 5, 0)) have their tops
+/// at z = 10; a hole that names A, picked at (35, 15, 10) where both are, 12 mm and 9 mm from C's
+/// edges at x = 20 and y = 5, is drilled into A alone, about (32, 14). A pick on edges both
+/// bodies have there still takes the body that is cut
+/// (`a_hole_naming_its_body_measures_its_reference_circle_on_that_body`). And on a boss R of its
+/// own on A's top, a cylinder that cuts down into A goes on the centre of R's rim, (20, 20), moved
+/// by (1.5, -2.5) in the rim's frame seen along the cut, whose second axis is -Y: about
+/// (21.5, 22.5), where 0.70.0 puts it. Before, both were refused.
+#[test]
+fn a_hole_and_a_rim_on_the_body_left_alone_where_two_bodies_meet() {
+    let plate = json!({"length": 50, "width": 40, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "A"});
+    let mut s = Session::default();
+    run(&mut s, "solid.box", plate.clone());
+    run(&mut s, "solid.box", json!({"length": 50, "width": 20, "height": 10, "corner": [20, 5, 0], "operation": "new", "body_name": "C"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [35, 15, 10], "direction": [0, 0, -1], "depth": 4, "diameter": 5, "targets": ["A"],
+            "references": [{"edge": [20, 15, 10], "distance": 12}, {"edge": [45, 5, 10], "distance": 9}]}),
+    );
+    let (a, c) = (volume_of(&s, "A"), volume_of(&s, "C"));
+    assert!((a - (20_000.0 - 25.0 * PI)).abs() < 1e-6 && (c - 10_000.0).abs() < 1e-6, "A {a}, C {c}");
+    body_bored_at(&s, "A", [32.0, 14.0, 8.0], 2.5);
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", plate);
+    run(&mut s, "solid.cylinder", json!({"base": [20, 20, 10], "axis": [0, 0, 1], "radius": 8, "height": 5, "operation": "new", "body_name": "R"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [21, 21, 15], "axis": [0, 0, -1], "radius": 2, "height": 12, "operation": "cut", "targets": ["A"], "name": "F",
+            "references": [{"circle": [28, 20, 15], "offset": [1.5, -2.5]}]}),
+    );
+    for r in [2.0, 3.0] {
+        run(&mut s, "timeline.edit", json!({"feature": "F", "set": {"radius": r}}));
+        let (a, boss) = (volume_of(&s, "A"), volume_of(&s, "R"));
+        assert!((a - (20_000.0 - 7.0 * PI * r * r)).abs() < 1e-6 && (boss - 320.0 * PI).abs() < 1e-6, "A {a}, R {boss}");
+        body_bored_at(&s, "A", [21.5, 22.5, 6.0], r);
+    }
+}
+
+/// `references-on-a-body-left-alone-0.70.0.sc` was saved by SolidCraft 0.70.0 (#34880 review).
+/// Four features in it cut a plate from the edges of a body standing on it, which they leave
+/// alone: the cylinder F of `a_reference_edge_on_a_body_the_feature_leaves_alone_places_it`, the
+/// hole H (Ø4) in A2 likewise, the cylinder C in A4 on the rim of the boss R4, and the cone K in
+/// A5 (Ø6 to Ø2 over 12 mm). The cylinder P stands on A3 by A3's own edges, and an edit gave its
+/// base the formula `["bx", "15", "10"]`. Opened now, all come out as saved with nothing said,
+/// also worked out from scratch, and each takes a new size where it is. Before, the four plates
+/// came out without their cuts, and P refused every edit.
+#[test]
+fn references_saved_by_0_70_on_a_body_left_alone_open_as_they_were() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/references-on-a-body-left-alone-0.70.0.sc");
+    let mut s = Session::default();
+    s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    let opened = run(&mut s, "doc.open", json!({"path": path}));
+    assert!(opened.get("note").is_none(), "{opened}");
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty(), "{said:?}");
+    // the cone's 7 mm in A5, from radius `r` at its top down to 1 mm
+    let frustum = |r: f64| 7.0 * PI / 3.0 * (r * r + r + 1.0);
+    let volumes = |s: &Session, cut: f64, cone: f64, pin: f64| {
+        let want = [
+            ("A", 20_000.0 - cut),
+            ("B", 2000.0),
+            ("A2", 20_000.0 - cut),
+            ("B2", 2000.0),
+            ("A3", 20_000.0 + pin),
+            ("A4", 20_000.0 - cut),
+            ("R4", 320.0 * PI),
+            ("A5", 20_000.0 - cone),
+            ("B5", 2000.0),
+        ];
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        for (body, want) in want {
+            let got = volume_of(s, body);
+            assert!((got - want).abs() < 1e-6, "{body}: {got}, not {want}");
+        }
+    };
+    volumes(&s, 28.0 * PI, frustum(3.0 - 2.0 * 5.0 / 12.0), 20.0 * PI);
+    run(&mut s, "timeline.compute_all", json!({}));
+    volumes(&s, 28.0 * PI, frustum(3.0 - 2.0 * 5.0 / 12.0), 20.0 * PI);
+    for (feature, set) in [
+        ("F", json!({"radius": 3})),
+        ("H", json!({"diameter": 6})),
+        ("C", json!({"radius": 3})),
+        ("K", json!({"radius": 4})),
+        ("P", json!({"radius": 3})),
+    ] {
+        run(&mut s, "timeline.edit", json!({"feature": feature, "set": set}));
+    }
+    volumes(&s, 63.0 * PI, frustum(4.0 - 3.0 * 5.0 / 12.0), 45.0 * PI);
+}
+
+/// #34880 review: a cylinder's or a cone's base may hold a formula beside reference edges, as
+/// `timeline.edit` stores it in 0.70.0. On the plate, C stands 12 mm and 9 mm from the left and
+/// the front edge of the top; its base set to `["bx", 15, 10]` leaves it at (12, 9), and it still
+/// takes a new radius and new distances. Only an edit that puts the origin or an axis beside such
+/// a base is refused, as making one is, and it leaves C as it was. Before, every edit of C was
+/// refused once its base held a formula, the new radius too.
+#[test]
+fn a_cylinder_whose_base_holds_a_formula_beside_edges_can_be_edited() {
+    let from = |x: f64, y: f64| json!([{"edge": [0, 20, 10], "distance": x}, {"edge": [25, 0, 10], "distance": y}]);
+    // the cone narrows to 1 mm over its 5 mm
+    let cone = |r: f64| 5.0 * PI / 3.0 * (r * r + r + 1.0);
+    let pin = |r: f64| 5.0 * PI * r * r;
+    for (command, volume) in [("solid.cylinder", &pin as &dyn Fn(f64) -> f64), ("solid.cone", &cone)] {
+        let mut s = plate();
+        run(&mut s, "parameters.add", json!({"name": "bx", "expression": "15 mm"}));
+        let mut params = json!({"name": "C", "base": [10, 8, 10], "axis": [0, 0, 1], "radius": 2, "height": 5, "operation": "join", "references": from(12.0, 9.0)});
+        if command == "solid.cone" {
+            params["top_radius"] = json!(1);
+        }
+        run(&mut s, command, params);
+        let stands = |s: &Session, [x, y]: [f64; 2], r: f64| {
+            let body = &s.model.state().bodies[0].body.clone();
+            let got = solidcraft_kernel::measure(body).unwrap().volume - 20_000.0;
+            assert!((got - volume(r)).abs() < 1e-6, "{command}: {got}, not {}", volume(r));
+            let inside = |dx: f64| body.classify_point(Vec3::new(x + dx, y, 10.0 + 1e-3)).unwrap() == solidcraft_kernel::PointClass::Inside;
+            assert!(inside(0.95 * r) && inside(-0.95 * r) && !inside(1.05 * r) && !inside(-1.05 * r), "{command} about ({x}, {y})");
+        };
+        stands(&s, [12.0, 9.0], 2.0);
+        run(&mut s, "timeline.edit", json!({"feature": "C", "set": {"base": ["bx", 15, 10]}}));
+        stands(&s, [12.0, 9.0], 2.0);
+        run(&mut s, "timeline.edit", json!({"feature": "C", "set": {"radius": 3}}));
+        stands(&s, [12.0, 9.0], 3.0);
+        run(&mut s, "timeline.edit", json!({"feature": "C", "set": {"references": from(20.0, 11.0)}}));
+        stands(&s, [20.0, 11.0], 3.0);
+        // the stored form of the origin, 30 and 20 mm off, and of the X axis at 8 mm
+        let origin = json!([{"edge": [0, 0, 0], "distance": "0", "circle": {"x": "30", "y": "20"}, "datum": "origin"}]);
+        let axis = json!([{"edge": [0, 0, 0], "distance": "8", "datum": "x"}]);
+        for references in [origin, axis] {
+            let refused = s.execute("timeline.edit", &json!({"feature": "C", "set": {"references": references}}));
+            let err = refused.expect_err("a datum beside a base of formulas is refused").to_string();
+            assert!(err.contains("given as numbers, not length expressions"), "{err}");
+            stands(&s, [20.0, 11.0], 3.0);
+        }
+    }
+}

@@ -2913,11 +2913,15 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
-    // References place a cylinder or a cone by a base given as numbers, as `solid.cylinder` and
-    // `solid.cone` require when it is made: an edit that leaves a base of formulas beside
-    // references is refused the same way, so neither path stores the pair (#34880 review).
+    // The origin and the axes place a cylinder or a cone by a base given as numbers, as
+    // `solid.cylinder` and `solid.cone` require when it is made: an edit that puts a base of
+    // formulas beside one is refused the same way, so neither path stores the pair (#34880
+    // review). Beside reference edges alone the pair is kept: 0.70.0 stored it, and an edit that
+    // sets neither, such as a new radius, is not about it. Pinned by
+    // `a_cylinder_whose_base_holds_a_formula_beside_edges_can_be_edited`.
     if let FeatureKind::Cylinder { references, base, .. } | FeatureKind::Cone { references, base, .. } = &nf.kind
-        && !references.is_empty()
+        && (sets_path(set, "base") || sets_path(set, "references"))
+        && references.iter().any(|r| r.datum.is_some())
         && !base.iter().all(|e| e.trim().parse::<f64>().is_ok_and(f64::is_finite))
     {
         let what = if matches!(nf.kind, FeatureKind::Cone { .. }) { "cone" } else { "cylinder" };
