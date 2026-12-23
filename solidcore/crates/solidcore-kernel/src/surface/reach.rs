@@ -167,14 +167,14 @@ pub fn side_curve(k: &Kernel, s: &Surface, dom: &Extent2d, side: BoxSide) -> Res
     )
 }
 
-/// The parts each knot span of a curve is cut into by [`curves_on_sides`]: more than the
-/// degree of any curve modelled here, so a span that meets a straight side at every sample
-/// runs along it.
+/// The fewest parts each knot span of a curve is cut into by [`curves_on_sides`].
 const SPAN_PARTS: u32 = 9;
 
 /// Whether every curve of `curves` (over its interval) stays on the sides `sides` of `s`'s box
 /// `dom`: sampled along every knot span, each sample within `on` of one of the sides'
-/// iso-curves (by the iso-curve's own gap more, where it is approximated). With the box's
+/// iso-curves (by the iso-curve's own gap more, where it is approximated). A span has more
+/// samples than its curve has degrees, so one that meets a straight side at all of them runs
+/// along it, and cannot leave it and come back in between. With the box's
 /// sides covered by the edges of a face, this says the face has no edge inside the box: no
 /// notch or slit, however narrow.
 ///
@@ -202,12 +202,15 @@ pub fn curves_on_sides(
     for &(curve, interval) in curves {
         let (lo, hi) = (interval.min(), interval.max());
         let (knots, _) = curve.knots(k, Some(&interval))?;
+        let parts = u32::try_from(curve.degree()?)
+            .unwrap_or(SPAN_PARTS)
+            .max(SPAN_PARTS);
         let mut from = lo;
         for to in knots.into_iter().filter(|&t| t > lo && t < hi).chain([hi]) {
-            for i in 0..=SPAN_PARTS {
-                let t = from + (to - from) * f64::from(i) / f64::from(SPAN_PARTS);
+            for i in 0..=parts {
+                let t = from + (to - from) * f64::from(i) / f64::from(parts);
                 // the last sample is the span's end itself, whatever the sum rounds to
-                let t = if i == SPAN_PARTS { to } else { t };
+                let t = if i == parts { to } else { t };
                 let p = curve.evaluate_point(k, t)?;
                 if !on_one(k, &isos, p)? {
                     return Ok(false);
