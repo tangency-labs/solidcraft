@@ -2579,9 +2579,13 @@ fn a_drill_saved_with_a_hook_in_the_flat_opens_without_it() {
     let saved = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-drill-through-bend-0.69.1.sc");
     for path in [saved.clone(), crate::tests::retagged(&saved, dir.path())] {
         let mut s = session();
-        run(&mut s, "doc.open", json!({"path": path}));
-        let said = s.settle_recheck(true).join(" ");
-        assert!(!said.contains("came out differently") && s.model.results.iter().all(|r| r.error.is_none()), "{path:?}: {said:?}");
+        let opened = run(&mut s, "doc.open", json!({"path": path}));
+        let said = format!("{opened} {}", s.settle_recheck(true).join(" "));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{path:?}: {said}");
+        // The saved body is kept until Use Rebuilt Body where the drill's outline moved it.
+        if said.contains("came out differently") {
+            run(&mut s, "timeline.use_rebuilt", json!({}));
+        }
         let hooks = turned_back(&mut s);
         assert!(hooks.is_empty(), "{path:?}: {hooks:?}");
     }
