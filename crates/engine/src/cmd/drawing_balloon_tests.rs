@@ -1423,6 +1423,17 @@ fn auto_balloons_number_each_row_the_view_shows_once() {
     assert!(s.drawing("test").unwrap().balloons.is_empty(), "one undo takes both");
 }
 
+#[test]
+fn auto_balloons_accept_a_view_label_and_repeat_by_id() {
+    let (mut s, view, ..) = plate_and_four_bolts();
+    list(&mut s, json!({}));
+    let reply = run(&mut s, AUTO, json!({"view": " Front "}));
+    let added = reply["added"].as_array().unwrap();
+    assert_eq!(added.len(), 2);
+    assert!(added.iter().all(|item| saved_balloon(&s, item).view == view));
+    assert_eq!(auto(&mut s, view)["added"], json!([]));
+}
+
 /// Run again, it adds none, says each part has its balloon, and makes no undo step and no change.
 #[test]
 fn auto_balloons_run_again_add_none() {

@@ -901,6 +901,16 @@ fn mapped(
     })
 }
 
+/// Whether `trim`, as the arrays carry it, stays within `reach` on its face's `surface` from the
+/// edge record's parameter `t`, the edge's start or end, to its own end past it
+/// ([`solidcore_ops::pcurve::trim_overhang_within`]): `t` taken back through the [`TrimMap`] and,
+/// on a use against its edge (`same` false), through t ↦ −t, where the edge's start is the trim's
+/// last end.
+fn overhang_within(trim: &b::Curve2, surface: &b::Surface, same: bool, [scale, offset]: [f64; 2], start: bool, t: f64, reach: f64) -> bool {
+    let at = (t - offset) / scale;
+    solidcore_ops::pcurve::trim_overhang_within(trim, surface, start == same, if same { at } else { -at }, reach)
+}
+
 /// Whether `trim`, on the edge's interval, lies along the edge: at its ends and four interior
 /// parameters, evenly spaced, the face's `surface` at the trim's point is the edge `curve`'s point
 /// at the same parameter, within `reach` (the edge's tolerance). False where any of them cannot be
@@ -1127,8 +1137,11 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
                         // The curve is the reduced one: within the edge's tolerance grown by the reduction.
                         let reach = tolerances.edges.as_ref().and_then(|t| t.get(e)).copied().unwrap_or(tolerance) + edge.grown;
                         let evaluator = solidcore_ops::pcurve::EdgePointEval::new(curve);
-                        let on_edge = |s: f64, t: f64| match evaluator.as_ref().and_then(|c| Some((c.point(s)?, c.point(t)?))) {
-                            Some((p, q)) => (0..3).map(|c| (p[c] - q[c]).det_powi(2)).sum::<f64>().sqrt() <= reach,
+                        let on_edge = |s: f64, t: f64| match evaluator.as_ref().map(|c| (c.point(s), c.point(t))) {
+                            Some((Some(p), Some(q))) => (0..3).map(|c| (p[c] - q[c]).det_powi(2)).sum::<f64>().sqrt() <= reach,
+                            // The trim runs past the end of the edge's spline, which has no point there: the
+                            // same distance, on the face along the trim, which has both.
+                            Some((None, Some(_))) => overhang_within(trim, params, same, map, t == edge.interval[0], t, reach),
                             _ => false,
                         };
                         let carried_along_edge = |carried: &b::Curve2| along_edge(carried, params, evaluator.as_ref(), edge.interval, reach);

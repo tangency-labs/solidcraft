@@ -1,0 +1,1 @@
+make: a torus swept along a straight path keeps the track of its hole, and a swept volume whose joined result lost a face's sweep is joined the other way or refused, not returned short (#36423)

@@ -546,8 +546,9 @@ pub enum NetEditRefused {
     #[error("edge {edge} would go from G{before} to {} (normals {angle_before_deg:.3}° apart before, {angle_after_deg:.3}° after)", reached(*.after))]
     ContinuityLost { edge: usize, before: u8, after: Option<u8>, angle_before_deg: f64, angle_after_deg: f64 },
     /// An offset field ([`ControlNets::field_face`]) moves a side of face `face`, whose control net
-    /// is no longer the one the field was made on (its point counts differ), so the points of that
-    /// side that move cannot be named. Make the edit again on the face as it is now.
+    /// is no longer the one the field was made on, and another face uses that side's edge (or the
+    /// face uses it twice), so the neighbour's points that move with it cannot be named. An edge of
+    /// this face alone follows the new net. Make the edit again on the face as it is now.
     #[error("face {face}'s control net changed since its edit was made, and the edit moves one of its sides")]
     NetChanged { face: usize },
     /// The fit would sample more points, or its certified bound cut the surfaces into more patch
