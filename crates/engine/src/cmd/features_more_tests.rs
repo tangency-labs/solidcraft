@@ -1066,6 +1066,50 @@ fn rib_runs_its_ends_on_to_a_curved_wall() {
     assert!(long > 1200.0 + 15.0 * 4.0 * 4.0 * 0.98 && long < 1200.0 + 15.0 * 4.0 * 10.0, "{long}");
 }
 
+/// The end probe just inside a diagonal extends beyond the plate when applied to
+/// the corner itself. Check both ends of a chain in each growth mode (#22902).
+#[test]
+fn rib_and_web_stay_inside_the_corner_of_a_plate() {
+    for (command, points) in [("solid.web", [[0, 0], [12, 9]]), ("solid.rib", [[12, 9], [0, 0]])] {
+        for symmetric in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length":24, "width":18, "height":10, "corner":[0,0,0], "body_name":"Base"}));
+            run(&mut s, "solid.cylinder", json!({"radius":4.7, "height":8, "base":[12,9,10], "operation":"join"}));
+            let base = volume(&mut s);
+            run(&mut s, "sketch.create", json!({"plane":"XY", "offset":10, "name":"S"}));
+            run(&mut s, "sketch.line", json!({"points":points, "ids":["a"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, command, json!({"sketch":"S", "curves":["a"], "thickness":2, "symmetric":symmetric}));
+            let added = volume(&mut s) - base;
+            assert!(added > if symmetric { 17.0 } else { 8.0 }, "{command}, {symmetric}: {added}");
+            let state = s.model.state();
+            assert_eq!(state.bodies.len(), 1, "{command}, symmetric={symmetric}");
+            let part = &state.body("Base").unwrap().body;
+            assert!(part.validity().is_empty());
+            let min = part.exact_bounds().unwrap().min;
+            assert!(min.x.abs() < 1e-6 && min.y.abs() < 1e-6, "{command}, {symmetric}: {min:?}");
+        }
+    }
+}
+
+/// SolidCraft 0.69.0 saved the symmetric Web from the plate above with its tip
+/// just past the corner. Keep that shape until Undo shows the rebuilt wall.
+#[test]
+fn a_corner_web_saved_by_0_69_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/web-plate-corner-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let min_x = |s: &Session| s.model.state().body("Base").unwrap().body.exact_bounds().unwrap().min.x;
+    let saved = min_x(&opened);
+    assert!((saved + 0.002).abs() < 1e-6, "as saved by 0.69.0: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Base came out differently"), "{said}");
+    assert!((min_x(&opened) - saved).abs() < 1e-9, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = min_x(&opened);
+    assert!(rebuilt.abs() < 1e-6, "rebuilt at the plate corner: {rebuilt}");
+}
+
 #[test]
 fn rib_ending_flush_with_a_wall_keeps_a_square_end() {
     // A tray 60 x 40 x 20 with 3 mm walls and floor (16788 mm³); a rib on XZ at y = 20 along
@@ -7008,6 +7052,86 @@ fn align_axes_are_world_axes_on_a_placed_component() {
     assert!(near(after.min.z, before.min.z) && near(after.max.z, before.max.z), "z: {after:?}");
 }
 
+/// A post of radius 25 and height 60, and rectangles on `plane`, embossed 1 mm onto its wall,
+/// picked at (0, -25, 30).
+fn post_marks(plane: Value, rects: &[[[f64; 2]; 2]]) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 25, "height": 60, "body_name": "Post"}));
+    run(&mut s, "sketch.create", json!({"plane": plane, "name": "Marks"}));
+    for [p0, p1] in rects {
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// The integral of √(r² - x²) from 0 to x.
+fn under_circle(r: f64, x: f64) -> f64 {
+    0.5 * (x * (r * r - x * x).sqrt() + r * r * (x / r).det_asin())
+}
+
+/// #37064: a plane square to the axis has no direction along the wall, so two rectangles apart
+/// along the sketch's y were laid on top of each other. That is refused, with or without an
+/// offset. Profiles level in y keep their places round the wall, and a plane along the axis keeps
+/// both coordinates.
+#[test]
+fn an_emboss_from_across_the_axis_never_stacks_profiles_at_one_height() {
+    let across = json!({"origin": [0, 0, 30], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    let upright = json!({"origin": [0, -25, 30], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+    let apart = [[[-4.0, 5.0], [4.0, 11.0]], [[-4.0, -15.0], [4.0, -5.0]]];
+    let params = json!({"sketch": "Marks", "depth": 1, "face": [0, -25, 30]});
+    let post = std::f64::consts::PI * 625.0 * 60.0;
+
+    let mut s = post_marks(across.clone(), &apart);
+    for offset in [0, 9] {
+        let mut p = params.clone();
+        p["offset_y"] = json!(offset);
+        let error = s.execute("solid.emboss", &p).unwrap_err().to_string();
+        assert!(error.contains("would all land at one height"), "{error}");
+    }
+    assert!((volume(&mut s) - post).abs() < 1e-3);
+
+    // Wrapped, each 8 wide rectangle spans 8 / 25 rad between r 25 and r 26, 6 and 10 tall:
+    // (0.32 / 2) (26² - 25²) (6 + 10) = 130.56.
+    for offset in [0, 9] {
+        let mut s = post_marks(upright.clone(), &apart);
+        let mut p = params.clone();
+        p["offset_y"] = json!(offset);
+        run(&mut s, "solid.emboss", p);
+        assert!((volume(&mut s) - post - 130.56).abs() < 1e-3, "{}", volume(&mut s) - post);
+    }
+
+    // Across the axis, a rectangle is a flat prism 8 wide, square to the wall at its middle:
+    // the ring under it has the section 2 ∫₀⁴ (√(26² - x²) - √(25² - x²)) dx, and it is 6 tall.
+    let patch = 6.0 * 2.0 * (under_circle(26.0, 4.0) - under_circle(25.0, 4.0));
+    let level = [[[-9.0, 5.0], [-1.0, 11.0]], [[1.0, 5.0], [9.0, 11.0]]];
+    for (rects, count) in [(&level[..], 2.0), (&apart[..1], 1.0)] {
+        let mut s = post_marks(across.clone(), rects);
+        run(&mut s, "solid.emboss", params.clone());
+        assert!((volume(&mut s) - post - count * patch).abs() < 1e-3, "{}", volume(&mut s) - post);
+    }
+}
+
+/// #37064: `emboss-across-axis-stacked-0.69.0.sc`, saved by SolidCraft 0.69.0, holds the two
+/// rectangles above stacked at z = 30: the taller, 10, covers the other, so it added 10 / 6 of one
+/// 6 tall patch. It opens as saved, the rebuild refuses the step and keeps the body, and Undo
+/// shows the plain post.
+#[test]
+fn a_stacked_emboss_saved_by_0_69_0_is_kept_and_said() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/emboss-across-axis-stacked-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let post = std::f64::consts::PI * 625.0 * 60.0;
+    let saved = post + 10.0 * 2.0 * (under_circle(26.0, 4.0) - under_circle(25.0, 4.0));
+    assert!((volume(&mut s) - saved).abs() < 1e-3, "shown as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut s) - saved).abs() < 1e-3, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!((volume(&mut s) - post).abs() < 1e-3, "rebuilt: {}", volume(&mut s));
+    assert!(s.model.results.iter().any(|r| r.error.as_deref().is_some_and(|e| e.contains("would all land at one height"))), "{:?}", s.model.results);
+}
+
 /// #10940: an Emboss or Deboss whose tool misses the body was recorded as a success that changed
 /// nothing, with no warning. It now says that it changed nothing; one that works says nothing.
 #[test]
@@ -7028,6 +7152,59 @@ fn an_emboss_that_changes_nothing_says_so() {
     assert!(warning.contains("deboss changed nothing"), "{reply}");
     assert!(reply["changed_bodies"].as_array().is_some_and(Vec::is_empty), "{reply}");
     assert!(rel(volume(&mut s), before) < 1e-9);
+}
+
+/// The XY prism is entirely inside r=100, z=-150..150: union adds no material.
+#[test]
+fn an_emboss_enclosed_by_a_cylinder_warns_without_refusing() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 100, "height": 300, "base": [0, 0, -150]}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[-20, -7], [20, -7], [20, 7], [-20, 7]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    let reply = run(&mut s, "solid.emboss", json!({"sketch": "Sketch1", "depth": "1 mm"}));
+    assert!(reply["warning"].as_str().is_some_and(|w| w.contains("emboss changed nothing")), "{reply}");
+    let expected = std::f64::consts::PI * 100.0 * 100.0 * 300.0;
+    assert!(rel(volume(&mut s), expected) < 1e-9);
+}
+
+#[test]
+fn an_emboss_plane_crossing_the_cylinder_axis_still_builds_on_a_target_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 100, "height": 300, "base": [0, 0, -150]}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[-20, -7], [20, -7], [20, 7], [-20, 7]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    let before = volume(&mut s);
+    let reply = run(&mut s, "solid.emboss", json!({"sketch": "Sketch1", "depth": "1 mm", "face": [100, 0, 0]}));
+    assert!(reply["warning"].is_null(), "{reply}");
+    assert!(volume(&mut s) > before);
+}
+
+#[test]
+fn an_emboss_plane_crossing_the_cylinder_axis_names_the_size_when_too_wide() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 100, "height": 300, "base": [0, 0, -150]}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    // Half-width 200 exceeds the radius: the profile cannot land on this wall.
+    run(&mut s, "sketch.line", json!({"points": [[-200, -7], [200, -7], [200, 7], [-200, 7]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    let error = s.execute("solid.emboss", &json!({"sketch": "Sketch1", "depth": "1 mm", "face": [100, 0, 0]})).unwrap_err().to_string();
+    assert!(error.contains("Either scale the face up or the sketch down"), "{error}");
+    assert!(!error.contains("sketch plane must face the selected wall"), "{error}");
+}
+
+#[test]
+fn an_emboss_plane_square_to_the_cylinder_axis_names_the_orientation_when_off_the_wall_height() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 100, "height": 300, "base": [0, 0, -150]}));
+    // All points map to z=200, outside the wall's -150..150 height range.
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 200], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+    run(&mut s, "sketch.line", json!({"points": [[-20, -7], [20, -7], [20, 7], [-20, 7]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    let error = s.execute("solid.emboss", &json!({"sketch": "Sketch1", "depth": "1 mm", "face": [100, 0, 0]})).unwrap_err().to_string();
+    assert!(error.contains("sketch plane must face the selected wall") && error.contains("parallel to the axis"), "{error}");
+    assert!(!error.contains("scale"), "{error}");
 }
 
 #[test]

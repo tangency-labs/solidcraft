@@ -2731,6 +2731,14 @@ pub struct Kernel {
     /// ([`crate::blend::definition_check`]), for the check that every blend face is a
     /// definition. `None` (the default) marks and keeps nothing; it changes no result.
     pub blend_face_log: Option<crate::blend::definition_check::BlendFaceLog>,
+    /// Not upstream: while a round's seam split pass runs (`blend::contact_crossings`), the
+    /// creases of the round's faces that the ball's contacts lie past, each edge with its turn
+    /// (radians) as the roll-over's tangency test measures it. That test takes such an edge as
+    /// tangent where the faces turn by no more than that ([`crate::blend::fillet_solver::p1`]);
+    /// the corners at the rolled rails' ends ask the same test, so they take these creases as
+    /// tangent too, as the rails that end there do. Every other edge keeps its tolerance. Empty
+    /// (the default) changes nothing.
+    pub rolled_creases: Vec<(crate::topology::EdgeId, f64)>,
     /// Not upstream; diagnostic, tests only: while `Some`, each Coons corner patch made
     /// tangent to its sides appends the record of its refinement (every candidate, its
     /// stations and side angles, and the one kept), for tests that replay the choice.
@@ -2770,7 +2778,8 @@ pub(crate) struct StripProbe {
 
 /// One run of [`StripProbe`]: the drop at tolerance `tol`, with `extra` added to the
 /// strip's enclosure, the dropped curve's gap and N's piece's gap (in that order), and,
-/// with `event_on_n`, a synthetic interval end on N at the middle of its piece.
+/// with `event_on_n`, a synthetic interval end on N at the middle of its piece; with
+/// `split`, each curve of one interval split beside its start on an edge.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct StripProbeRun {
@@ -2780,6 +2789,9 @@ pub(crate) struct StripProbeRun {
     pub(crate) extra: [f64; 3],
     /// A synthetic interval end on N inside its piece.
     pub(crate) event_on_n: bool,
+    /// Each curve of one interval that starts on an edge is split a millionth of the way
+    /// along it, at a point classified where the start is (a curve that comes back to it).
+    pub(crate) split: bool,
 }
 
 impl Default for Kernel {
@@ -2930,6 +2942,8 @@ impl Kernel {
             work_counters: WorkCounters::default(),
             // (building cache trees makes no blend faces)
             blend_face_log: None,
+            // (building cache trees rolls no round)
+            rolled_creases: Vec::new(),
             // (building cache trees makes no corner patches)
             coons_tangency_log: RefCell::new(None),
             // (the caller's profiler: the copy's scopes record into its tree)
@@ -3071,6 +3085,7 @@ impl Kernel {
             blend_operation_scopes: Arc::default(),
             work_counters: WorkCounters::default(),
             blend_face_log: None,
+            rolled_creases: Vec::new(),
             coons_tangency_log: RefCell::new(None),
             #[cfg(feature = "profile")]
             profiler: crate::profile::Profiler::default(),
