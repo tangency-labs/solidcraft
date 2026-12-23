@@ -1357,6 +1357,20 @@ pub(super) fn check_count(s: &Session, e: &str, cmd: &str, what: &str) -> Result
     solidcraft_doc::expr::eval_count(e, &vals).map(|_| ()).map_err(|err| bad(cmd, format!("{what}: {err}")))
 }
 
+/// A pattern's spacing `what` of zero, with `count` asking for more than one copy, puts every copy
+/// on the original (#9088): refused when given. A negative spacing runs the other way and is kept.
+/// Checked here, where the command is given, so a design saved with such a pattern still builds
+/// as it did.
+fn refuse_zero_spacing(s: &Session, cmd: &str, count: &str, spacing: &str, what: &str) -> Result<()> {
+    let vals = s.doc.evaluation_values();
+    let copies = solidcraft_doc::expr::eval_count(count, &vals).unwrap_or(0.0);
+    let step = solidcraft_doc::Document::eval_as_features(&vals, spacing, Kind::Length).unwrap_or(f64::NAN);
+    if copies > 1.0 && step == 0.0 {
+        return Err(bad(cmd, format!("`{what}` must not be zero: every copy would sit on the original (a negative {what} runs the other way)")));
+    }
+    Ok(())
+}
+
 /// Transform of `consumer` relative to the lowest common ancestor of `consumer` and the profile
 /// sketch's component at authoring time, when the two components differ and `consumer` is not an
 /// ancestor of the sketch's component. For a Boundary Fill, the first tool or plane of another
@@ -6481,6 +6495,14 @@ fn pattern_direction(s: &Session, p: &Value, cmd: &str, k: &str, used: bool, ref
             check_length(e, &name)?;
         }
     }
+    // The extent forms refuse a zero spacing where the pattern is built; a count and a spacing
+    // are refused here.
+    if used
+        && distance.is_default()
+        && let (Some(c), Some(sp)) = (&count, &spacing)
+    {
+        refuse_zero_spacing(s, cmd, c, sp, &key("spacing"))?;
+    }
     let mut direction = PatternDirection {
         distance,
         count,
@@ -6632,6 +6654,7 @@ fn path_pattern_input(s: &Session, p: &Value) -> Result<PatternInput> {
         (None, None) => return Err(bad(cmd, "give `spacing` (between instances) or `distance` (first to last)")),
     };
     check_expr(s, &spacing, Kind::Length, cmd, "spacing")?;
+    refuse_zero_spacing(s, cmd, &count, &spacing, if extent { "distance" } else { "spacing" })?;
     let orient = match str_(p, "orientation") {
         None | Some("identical") => false,
         Some("path" | "path_direction" | "along_path") => true,
