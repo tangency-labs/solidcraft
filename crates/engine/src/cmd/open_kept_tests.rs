@@ -562,9 +562,10 @@ fn a_sketch_on_a_face_a_later_cut_splits_moves_to_the_rebuilt_body() {
 
 /// Sketches on the kept plate's faces, then an edit that moves the face, then the switch: the boss or
 /// the pocket stands where the same work on the rebuilt plate puts it, box and volume. The saved and
-/// the rebuilt face count from different corners. After a save and an open too, when the edit comes
-/// after them; when it came before, the rebuilt face is no longer where the sketch was drawn, so the
-/// boss fails and is listed, never put elsewhere.
+/// the rebuilt face count from different corners. After a save and an open too, whether the edit
+/// comes after them or before: a save after an edit notes where the face was. In a file without that
+/// note, the rebuilt face is no longer where the sketch was drawn, so the boss fails and is listed,
+/// never put elsewhere.
 #[test]
 fn a_sketch_on_a_face_an_edit_moved_stays_in_place() {
     let dir = tempfile::tempdir().unwrap();
@@ -622,18 +623,38 @@ fn a_sketch_on_a_face_an_edit_moved_stays_in_place() {
             assert!(same(now, expected), "{face:?} {distance} {change:?} slot {slotted} reopened {reopened}: {now:?}, {expected:?} expected");
         }
     }
+    let mut rebuilt = plate_067(dir.path());
+    rebuilt.execute("edit.undo", &json!({})).unwrap();
+    work(&mut rebuilt, top, 5.0);
+    edit(&mut rebuilt, ("d3", "14 mm"));
+    let expected = measured(&rebuilt);
     let mut s = plate_067(dir.path());
     work(&mut s, top, 5.0);
     edit(&mut s, ("d3", "14 mm"));
     let path = dir.path().join("edited.sc");
     s.execute("file.save_as", &json!({"path": path})).unwrap();
-    let mut s = Session::default();
-    s.execute("doc.open", &json!({"path": path})).unwrap();
-    let reply = s.execute("timeline.use_rebuilt", &json!({})).unwrap();
-    assert!(!reply["failing"].as_array().unwrap().is_empty(), "{reply}");
-    // The plate alone: 40 x 40 x 14 and its bore, with no boss beside it.
-    let [_, x0, y0, _, x1, y1, _] = measured(&s);
-    assert!(x0 > -20.001 && y0 > -20.001 && x1 < 20.001 && y1 < 20.001, "{:?}", measured(&s));
+    for noted in [true, false] {
+        let mut s = Session::default();
+        s.execute("doc.open", &json!({"path": path})).unwrap();
+        assert!(!s.doc.kept_faces.is_empty());
+        if !noted {
+            // As an earlier version saved it.
+            std::sync::Arc::make_mut(&mut s.doc).kept_faces.clear();
+        }
+        let reply = s.execute("timeline.use_rebuilt", &json!({})).unwrap();
+        let now = measured(&s);
+        if noted {
+            assert!(reply.get("failing").is_none(), "{reply}");
+            assert!(same(now, expected), "{now:?}, {expected:?} expected");
+            // The plate's top has moved from z = 0 to 4, and the boss is 5 high on it.
+            assert!((now[6] - 9.0).abs() < 1e-6, "{now:?}");
+        } else {
+            assert!(!reply["failing"].as_array().unwrap().is_empty(), "{reply}");
+            // The plate alone: 40 x 40 x 14 and its bore, with no boss beside it.
+            let [_, x0, y0, _, x1, y1, _] = now;
+            assert!(x0 > -20.001 && y0 > -20.001 && x1 < 20.001 && y1 < 20.001, "{now:?}");
+        }
+    }
     crate::wait_for_kept_designs();
 }
 
