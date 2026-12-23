@@ -4011,6 +4011,39 @@ fn tolerance_gap(b: &Brep) -> f64 {
     TOLERANCE_GAP_FACTOR * b.tolerance()
 }
 
+/// Not upstream (#34749), asked for by [`Kernel::mate_parted_tangent_edges`]: mends the trims of a
+/// shell that turn too sharply for the check (`SmBSplineCurve::Test #13`), and the curves of their
+/// edges with them.
+///
+/// Two offset walls that meet at a thousandth of a radian cross where the error of their fits
+/// says, and the edge they meet in steps sideways by a few micrometres, within its tolerance: on
+/// the loft of #20595, at 7 of 123 walls. The faces and the volume are right, and the check
+/// refuses the body for the radius of that step.
+/// [`heal_trim_cusps`](crate::heal::curve_cusps::heal_trim_cusps) bridges it within the edge's
+/// tolerance, or within [`tolerance_gap`], which the edge then takes as its tolerance.
+///
+/// Nothing is let through here: the caller's check judges the body as this leaves it. A shell
+/// with no such trim is left as it is, and so is one the healing cannot mend.
+///
+/// Pinned by the engine's `a_lofted_shell_whose_edge_steps_sideways_builds`: without it, that
+/// loft's walls of 3.8, 4.05, 4.15, 4.2 and 4.35 mm with both ends open, and of 4.05 and 4.3 mm
+/// with the round end open, are refused.
+///
+/// # Errors
+///
+/// A cancellation of the healing.
+pub(super) fn mend_sharp_trims(k: &mut Kernel, shell: &mut Brep) -> Result<()> {
+    let most = tolerance_gap(shell);
+    let mended = crate::topology::brep::p3::edit_brep(k, shell, |k, b, scope| {
+        // the check reads the trims an edge has none of as it makes them itself: they are made
+        // first, or the sharp ones among them are found only there
+        crate::topology::brep::p2::create_missing_uv_trim_curves(k, b)?;
+        crate::heal::curve_cusps::heal_trim_cusps(k, b, most, scope.env)
+    });
+    crate::error::ignored(mended)?;
+    Ok(())
+}
+
 /// One gap of an offset face's loop at vertex `v` (at `vertex_point`), as
 /// `close_loop_gaps` found it: the edge use `u` whose end lies away from the vertex (its
 /// start where `at_start`), the `other` edge use at the vertex, the gap's tolerance and the

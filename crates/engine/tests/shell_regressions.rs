@@ -993,12 +993,43 @@ fn shells_of_a_loft_with_nearly_tangent_sides_build_at_every_wall() {
 /// 0.01 mm^3 of the curve through the volumes of the walls beside it.
 #[test]
 fn the_four_corners_of_a_lofted_shell_are_alike() {
+    let walls = [(3.45, 55_393.188), (3.55, 56_832.800), (3.75, 59_684.840), (4.9, 75_389.696)];
+    quarters_are_alike(&walls.map(|(t, whole)| (ROUND_END, t, whole)));
+}
+
+/// #34749: two walls of that shell can meet at a thousandth of a radian, and the edge between them
+/// then steps sideways by a few micrometres where the error of the two offsets crosses it. The
+/// step is within the edge's tolerance, but it turns on too small a radius for SMLib's check, which
+/// refused these walls: 4.05 and 4.3 mm with the round end open, five with both ends open. The
+/// kernel bridges the step (`heal_trim_cusps`).
+///
+/// Each volume lies within 0.002 mm^3 of the curve through the volumes of the walls beside it.
+#[test]
+fn a_lofted_shell_whose_edge_steps_sideways_builds() {
+    let round = [(4.05, 63_895.311), (4.3, 67_342.486)];
+    let both = [(3.8, 53_470.958), (4.05, 56_724.951), (4.15, 58_017.429), (4.2, 58_661.714), (4.35, 60_586.752)];
+    let round = round.map(|(t, whole)| (ROUND_END, t, whole));
+    quarters_are_alike(&[&round[..], &both.map(|(t, whole)| (BOTH_ENDS, t, whole))].concat());
+}
+
+/// The end faces of #20595's loft that a shell opens.
+const ROUND_END: &[[i32; 3]] = &[[0, 0, 30]];
+const BOTH_ENDS: &[[i32; 3]] = &[[0, 0, 30], [0, 80, 30]];
+
+/// Shells #20595's loft open at each of the ends to each wall (mm), cuts the shell at x = 0 and at
+/// z = 30, and holds the four quarters to one volume (0.01 mm^3) and to the whole (0.05 mm^3).
+fn quarters_are_alike(shells: &[(&[[i32; 3]], f64, f64)]) {
     const FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-regressions/shell_ruled_loft_circle_to_slot.step");
     let mut failures = Vec::new();
-    for (t, whole) in [(3.45, 55_393.188), (3.55, 56_832.800), (3.75, 59_684.840), (4.9, 75_389.696)] {
+    for &(open, t, whole) in shells {
+        let case = format!("{t} mm, {} open", if open.len() == 1 { "round end" } else { "both ends" });
         let mut s = crate::session();
         run(&mut s, "file.insert_step", json!({"path": FILE}));
-        run(&mut s, "solid.shell", json!({"body": "ruled loft", "faces": [[0, 0, 30]], "thickness": format!("{t} mm"), "direction": "inside"}));
+        let shell = json!({"body": "ruled loft", "faces": open, "thickness": format!("{t} mm"), "direction": "inside"});
+        if let Err(e) = s.execute("solid.shell", &shell) {
+            failures.push(format!("{case}: refused: {e}"));
+            continue;
+        }
         run(&mut s, "solid.split_body", json!({"body": "ruled loft", "plane": "YZ"}));
         let halves: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
         for half in &halves {
@@ -1006,16 +1037,16 @@ fn the_four_corners_of_a_lofted_shell_are_alike() {
         }
         let quarters: Vec<f64> = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
         if halves.len() != 2 || quarters.len() != 4 {
-            failures.push(format!("{t} mm: {} halves, {} quarters", halves.len(), quarters.len()));
+            failures.push(format!("{case}: {} halves, {} quarters", halves.len(), quarters.len()));
             continue;
         }
         let (least, most) = quarters.iter().fold((f64::INFINITY, 0.0_f64), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
         if most - least > 0.01 {
-            failures.push(format!("{t} mm: the quarters differ by {:.3} mm^3: {quarters:.3?}", most - least));
+            failures.push(format!("{case}: the quarters differ by {:.3} mm^3: {quarters:.3?}", most - least));
         }
         let got: f64 = quarters.iter().sum();
         if (got - whole).abs() > 0.05 {
-            failures.push(format!("{t} mm: {got:.3} mm^3 in all, want {whole:.3}"));
+            failures.push(format!("{case}: {got:.3} mm^3 in all, want {whole:.3}"));
         }
     }
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));

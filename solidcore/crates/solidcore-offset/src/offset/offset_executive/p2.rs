@@ -5485,18 +5485,24 @@ pub(crate) fn copy_local_sweep_attributes(
 
 /// (not upstream) [`shell_brep_simple_reporting`]'s body, without its report of the seam
 /// turns that failed: such a turn moves no point of the body (`shell_seams`), so a caller
-/// that only takes the body loses nothing of it.
+/// that only takes the body loses nothing of it. Where the parted tangent edges are mated
+/// ([`Kernel::mate_parted_tangent_edges`]), the shell's sharp trims are mended too
+/// (`mend_sharp_trims`).
 ///
 /// # Errors
 ///
-/// Those of [`shell_brep_simple_reporting`].
+/// Those of [`shell_brep_simple_reporting`]; a cancellation of the mending.
 pub fn shell_brep_simple(
     kernel: &mut Kernel,
     original: &Brep,
     options: ShellOptions,
     faces: &[FaceId],
 ) -> Result<Brep> {
-    shell_brep_simple_reporting(kernel, original, options, faces).map(|made| made.shell)
+    let mut made = shell_brep_simple_reporting(kernel, original, options, faces)?.shell;
+    if kernel.mate_parted_tangent_edges {
+        super::step_gaps::mend_sharp_trims(kernel, &mut made)?;
+    }
+    Ok(made)
 }
 
 /// A shell of [`shell_brep_simple_reporting`]: the body, and the seam turns that failed.
