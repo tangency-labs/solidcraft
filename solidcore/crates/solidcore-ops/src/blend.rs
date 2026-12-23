@@ -4486,7 +4486,8 @@ fn blend_routes(
     // (not upstream) a lone chamfer wider than a face beside its edge whose far edge is concave
     // (a low step's top edge), asked to keep edges: it runs from its distance on the wider face
     // to that far edge, before the executives carry the narrow face on under it (#27668's
-    // shelf, which a chamfer rolled past keeps)
+    // shelf, which a chamfer rolled past keeps); a straight edge's only: a rim's chamfer is the
+    // executives' where they build it, and planned past its narrow side only once they refuse
     if kind == Blend::Chamfer
         && edges.len() == 1
         && options.edge_overflow == EdgeOverflow::KeepEdges
@@ -4503,7 +4504,10 @@ fn blend_routes(
                 &each,
                 options.contract,
                 options.judge,
-                RunOutPlan::PastNarrowSide { keep_edges: true },
+                RunOutPlan::PastNarrowSide {
+                    keep_edges: true,
+                    rims: false,
+                },
             )
         }) {
             Ok(Some(made)) => {
@@ -5001,8 +5005,13 @@ fn blend_routes(
             // (not upstream) a convex round wider than a face beside its edge whose far edge is
             // concave (a low step's top edge): the round keeps that edge, or rolled past it is
             // trimmed at its crease with the floor's plane, as a round wider than its wall is
-            // asked to ([`EdgeOverflow`]: a lone round's choice, rounds of several roll past)
-            if kind == Blend::Round && in_turn == InTurn::No && !any_swept(turn, edge_turns) {
+            // asked to ([`EdgeOverflow`]: a lone round's choice, rounds of several roll past);
+            // a whole circular rim's round or chamfer likewise, its section turned about the
+            // rim's axis ([`solidcore::blend::rim_run_out`])
+            if matches!(kind, Blend::Round | Blend::Chamfer)
+                && in_turn == InTurn::No
+                && !any_swept(turn, edge_turns)
+            {
                 let keep_edges =
                     edges.len() == 1 && options.edge_overflow == EdgeOverflow::KeepEdges;
                 let note = crate::session::note();
@@ -5016,7 +5025,10 @@ fn blend_routes(
                         &each,
                         options.contract,
                         options.judge,
-                        RunOutPlan::PastNarrowSide { keep_edges },
+                        RunOutPlan::PastNarrowSide {
+                            keep_edges,
+                            rims: true,
+                        },
                     )
                 }) {
                     Ok(Some(made)) => {
@@ -8913,8 +8925,8 @@ fn blend_running_out(
                 RunOutKind::Chamfer => plan_chamfer_cut(k, b, &picked, each)?,
                 RunOutKind::Round => None,
             },
-            RunOutPlan::PastNarrowSide { keep_edges } => {
-                plan_past_narrow_side(k, b, &picked, kind, each, keep_edges)?
+            RunOutPlan::PastNarrowSide { keep_edges, rims } => {
+                plan_past_narrow_side(k, b, &picked, kind, each, keep_edges, rims)?
             }
         };
         let Some(plans) = planned else {
@@ -9111,6 +9123,10 @@ enum RunOutPlan {
     PastNarrowSide {
         /// The round keeps the far edge ([`EdgeOverflow::KeepEdges`]).
         keep_edges: bool,
+        /// A whole circular rim gets its turned plan too: only after the executives refused it,
+        /// so a rim chamfer they build (before them, this plan is tried for straight edges
+        /// alone) stays theirs.
+        rims: bool,
     },
     /// After the executives refused: equal chamfers between flat faces whose ends are flat, cut
     /// as the half-space they take ([`solidcore::blend::run_out::plan_chamfer_cut`]).
@@ -9123,6 +9139,12 @@ struct Prism {
     section: solidcore_record::Loop2,
     from: f64,
     to: f64,
+    /// A whole circular rim's run-out: its section's pieces in space and the axis they are
+    /// turned a whole turn about, instead of the prism ([`solidcore::blend::run_out::RunOut::about`]).
+    turned: Option<(
+        Vec<solidcore::blend::run_out::SectionPiece>,
+        solidcore::blend::run_out::RevolveAxis,
+    )>,
 }
 
 impl Prism {
@@ -9134,6 +9156,7 @@ impl Prism {
         let v2 = |p: [f64; 2]| Vec2::new(p[0], p[1]);
         let section = match p.section {
             RunOutSection::Triangle(corners) => Loop2::polygon(&corners.map(v2)),
+            RunOutSection::Quad(corners) => Loop2::polygon(&corners.map(v2)),
             RunOutSection::PastSide {
                 centre,
                 radius,
@@ -9203,6 +9226,7 @@ impl Prism {
             section,
             from: p.from,
             to: p.to,
+            turned: p.about.map(|axis| (p.section_pieces(), axis)),
         }
     }
 
@@ -9212,17 +9236,53 @@ impl Prism {
     /// itself, before any boolean, where each holds the plan's point whole.
     ///
     /// # Errors
-    /// The kernel's errors from the extrusion and the face lookups.
+    /// The kernel's errors from the extrusion or the turn, and the face lookups.
     fn body(&self, p: &solidcore::blend::run_out::RunOut) -> Result<Body> {
-        let body = crate::prism::extrude_planar_regions(
-            &self.plane,
-            &[solidcore_record::Region2 {
-                outer: self.section.clone(),
-                holes: Vec::new(),
-            }],
-            self.from,
-            self.to,
-        )?;
+        let body = if let Some((pieces, axis)) = &self.turned {
+            use solidcore::blend::run_out::SectionPiece;
+            let a3 = |v: Vec3| [v.x, v.y, v.z];
+            let profile: Vec<crate::sweep::Curve> = pieces
+                .iter()
+                .map(|piece| match *piece {
+                    SectionPiece::Line { start, end } => crate::sweep::Curve::Line {
+                        start: a3(start),
+                        end: a3(end),
+                    },
+                    SectionPiece::Arc {
+                        centre,
+                        axis,
+                        reference,
+                        radius,
+                        start,
+                        end,
+                    } => crate::sweep::Curve::Arc {
+                        center: a3(centre),
+                        axis: a3(axis),
+                        reference: a3(reference),
+                        radius,
+                        start,
+                        end,
+                    },
+                })
+                .collect();
+            crate::sweep::revolve(
+                &profile,
+                a3(axis.origin),
+                a3(axis.direction),
+                std::f64::consts::TAU,
+                true,
+            )?
+        } else {
+            crate::prism::extrude_planar_regions(
+                &self.plane,
+                &[solidcore_record::Region2 {
+                    outer: self.section.clone(),
+                    holes: Vec::new(),
+                }],
+                self.from,
+                self.to,
+            )?
+        };
         let mut on = vec![p.face_point];
         for (end, full) in [(self.from, p.from), (self.to, p.to)] {
             if end != full {
