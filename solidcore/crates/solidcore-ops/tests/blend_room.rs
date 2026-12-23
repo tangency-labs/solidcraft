@@ -2540,6 +2540,117 @@ fn both_edges_of_a_strip_blended_wider_than_it_swallow_it() {
     }
 }
 
+/// The block x in [-30, 30], y in [-10, 10], z in [0, 20] with a groove along z in its top: the
+/// floor y = 0 from x = -1 to 1, both sides rising at 45 degrees to y = 10.
+fn vee_groove() -> Body {
+    prism(
+        &[
+            (-30.0, -10.0),
+            (30.0, -10.0),
+            (30.0, 10.0),
+            (11.0, 10.0),
+            (1.0, 0.0),
+            (-1.0, 0.0),
+            (-11.0, 10.0),
+            (-30.0, 10.0),
+        ],
+        20.0,
+    )
+}
+
+/// Both floor edges of [`vee_groove`] rounded (SolidCraft #22150). Above the radius where the
+/// two rounds' bands on the floor meet (each r tan 22.5, so r = 1 + sqrt 2 = 2.414) one ball
+/// touches both sides and the floor is gone: the sides' planes meet at y = -1, the groove cut
+/// down to there leaves a section of 1200 - 121 = 1079, and the right angle there rounded r
+/// adds r^2 (1 - pi / 4). The faces are the part's ten (eight along the groove, two ends) less
+/// the floor, and the round: 10. Below that radius each edge keeps its own round on the floor, which turns 45
+/// degrees and adds r^2 (tan 22.5 - pi / 8), on the section 1200 - 120 = 1080: 10 faces and
+/// the second round, 12.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_round_over_both_floor_edges_of_a_vee_groove_uses_the_floor_up() {
+    all_fixes();
+    let pi = std::f64::consts::PI;
+    let one = |r: f64| (1079.0 + r * r * (1.0 - pi / 4.0)) * 20.0;
+    let two = |r: f64| (1080.0 + 2.0 * r * r * (det::tan(pi / 8.0) - pi / 8.0)) * 20.0;
+    for (r, want, faces) in [
+        (10.0, one(10.0), 11),
+        (3.0, one(3.0), 11),
+        (2.0, two(2.0), 12),
+    ] {
+        let b = vee_groove();
+        let edges = [
+            edge_at(&b, [1.0, 0.0, 10.0]),
+            edge_at(&b, [-1.0, 0.0, 10.0]),
+        ];
+        blend(&b, Blend::Round, &edges, &[r, r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("r {r}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "r {r}: {report}");
+        let got = b.volume(1e-12).unwrap();
+        assert!(rel(got, want) < 1e-9, "r {r}: volume {got} vs {want}");
+        assert_eq!(b.counts().unwrap()[0], faces, "r {r}: faces");
+    }
+}
+
+/// A groove with unequal sides: the floor y = 0 from x = -1 to 1, the left side upright, the
+/// right at 45 degrees. The sides' planes meet at (-1, -2) at 45 degrees; a ball of radius r
+/// touches them 1 + sqrt 2 times r from there, on the upright side (12 long to its top) up to
+/// r = 4.97. It clears the floor from r = sqrt 2. The groove cut down to the planes' crossing
+/// leaves 1200 - 72 = 1128, and the round adds r^2 (tan 67.5 - 3 pi / 8), tan 67.5 = 1 +
+/// sqrt 2. At r = 6 the contact line is past the upright side's top: refused, the part kept.
+/// The same part turned 30 degrees about z and moved gives the same volume.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_round_over_a_groove_floor_with_unequal_sides_builds_turned_and_stops_at_the_sides_top() {
+    all_fixes();
+    let pi = std::f64::consts::PI;
+    let k = 1.0 + det::sqrt(2.0) - 3.0 * pi / 8.0;
+    let (cos, sin) = (det::cos(pi / 6.0), det::sin(pi / 6.0));
+    let section = [
+        (-30.0, -10.0),
+        (30.0, -10.0),
+        (30.0, 10.0),
+        (11.0, 10.0),
+        (1.0, 0.0),
+        (-1.0, 0.0),
+        (-1.0, 10.0),
+        (-30.0, 10.0),
+    ];
+    let put = |(x, y): (f64, f64), turned: bool| {
+        if turned {
+            (cos * x - sin * y + 70.0, sin * x + cos * y - 40.0)
+        } else {
+            (x, y)
+        }
+    };
+    for turned in [false, true] {
+        for r in [3.0, 4.0, 6.0] {
+            let b = prism(&section.map(|p| put(p, turned)), 20.0);
+            let before = b.volume(1e-12).unwrap();
+            let edges = [(1.0, 0.0), (-1.0, 0.0)].map(|p| {
+                let (x, y) = put(p, turned);
+                edge_at(&b, [x, y, 10.0])
+            });
+            let built = blend(&b, Blend::Round, &edges, &[r, r], &[], Corners::Filled);
+            let got = b.volume(1e-12).unwrap();
+            if r > 5.0 {
+                assert!(built.is_err(), "r {r} turned {turned}: {built:?}");
+                assert!(rel(got, before) < 1e-12, "r {r} turned {turned}: kept");
+                continue;
+            }
+            built.unwrap_or_else(|e| panic!("r {r} turned {turned}: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "r {r} turned {turned}: {report}");
+            let want = (1128.0 + r * r * k) * 20.0;
+            assert!(
+                rel(got, want) < 1e-9,
+                "r {r} turned {turned}: volume {got} vs {want}"
+            );
+        }
+    }
+}
+
 /// Both vertical edges of a box's 15 wide end rounded 10 (SolidCraft #4782, the rig's
 /// `4782-fillet-two-end-verticals-past-a-full-round`): their bands into the end overlap (twice
 /// 10 is more than 15), but the faces beyond it, the box's sides, are parallel, so no corner lies past the end

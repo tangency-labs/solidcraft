@@ -5058,9 +5058,10 @@ fn blend_routes(
                 }
                 Ok(None) | Err(_) => {}
             }
-            // (not upstream) a convex blend whose bands swallow a face with two or more of its
-            // edges: the blend of the part with that face taken out and its neighbours extended
-            // to meet, where that lies within the part ([`consume::blend_consuming_faces`])
+            // (not upstream) a blend whose bands swallow a face with two or more of its edges:
+            // the blend of the part with that face taken out and its neighbours extended to
+            // meet, where that lies within the part, or for a round on a strip's two concave
+            // edges holds it ([`consume::blend_consuming_faces`])
             if in_turn == InTurn::No
                 && corners == Corners::Filled
                 && edge_turns.is_empty()

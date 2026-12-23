@@ -2515,7 +2515,7 @@ fn band_on_its_faces(
 /// # Errors
 /// The kernel's errors from the topology walk.
 #[allow(clippy::too_many_arguments)]
-fn holds_contact_line(
+pub(super) fn holds_contact_line(
     k: &Kernel,
     b: &mut Brep,
     w: &StraightWedge,

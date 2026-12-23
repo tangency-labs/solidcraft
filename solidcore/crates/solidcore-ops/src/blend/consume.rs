@@ -1,4 +1,4 @@
-//! Not upstream: a convex blend whose bands swallow small faces whole, built as the blend of the
+//! Not upstream: a blend whose bands swallow small faces whole, built as the blend of the
 //! part with those faces taken out.
 //!
 //! Where a round or chamfer is asked on two or more edges of one face (a narrow strip between
@@ -17,6 +17,11 @@
 //!    heal added is all taken off again, so the swallowed faces are gone in the blend, not
 //!    put back by the heal. Anything else leaves the refusal standing.
 //!
+//! A round on the two concave edges of a narrow strip (the floor of a V groove) is built the
+//! same way (tangency-labs/solidcraft#22150): the sides extend to meet behind the strip and the
+//! one round between them fills in front of it. There the result is the answer only where the
+//! part as it was lies wholly within it.
+//!
 //! Every face is the kernel's own (the heal's extensions, the blend's surfaces); nothing here
 //! computes geometry.
 
@@ -31,11 +36,11 @@ use crate::history::FaceOrigin;
 use crate::session::with_body;
 use crate::{Body, BooleanOp, Error, Result};
 
-/// The convex blend `kind` of `each` (one size) on the edges at `edges` of `body` (through
+/// The blend `kind` of `each` (one size) on the edges at `edges` of `body` (through
 /// `order`), refused where its bands swallow a face with two or more of the edges, built as the
 /// module says. `body` takes the result; the faces the blend made, by index in its face list.
 /// `None`, `body` untouched, where no face has two picked edges, the heal or the blend gives
-/// nothing, or the blend does not lie within the part.
+/// nothing, or the blend does not lie within the part (does not hold it, on concave edges).
 ///
 /// # Errors
 /// The blend's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
@@ -82,10 +87,14 @@ pub(super) fn blend_consuming_faces(
         kept,
         tolerance,
         outside: within,
+        concave,
     }) = planned
     else {
         return Ok(None);
     };
+    if concave && kind != Blend::Round {
+        return Ok(None);
+    }
     let index = |f: &solidcore::FaceId| record_order.faces.iter().position(|g| g == f);
     let swallowed: Option<Vec<usize>> = swallowed.iter().map(index).collect();
     let beyond: Option<BTreeSet<usize>> = beyond.iter().map(index).collect();
@@ -169,14 +178,19 @@ pub(super) fn blend_consuming_faces(
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
         Err(_) => return Ok(None),
     };
-    // the blend within the part as it was: what the heal added all taken off again
-    let outside =
-        match crate::boolean::boolean(healed.copy()?, snapshot.copy()?, BooleanOp::Subtract) {
-            Ok(None) => 0.0,
-            Ok(Some(rest)) => rest.volume(1e-9)?,
-            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-            Err(_) => return Ok(None),
-        };
+    // the convex blend within the part as it was: what the heal added all taken off again;
+    // the concave one holding it: what the heal took off all filled again
+    let (from, take) = if concave {
+        (snapshot.copy()?, healed.copy()?)
+    } else {
+        (healed.copy()?, snapshot.copy()?)
+    };
+    let outside = match crate::boolean::boolean(from, take, BooleanOp::Subtract) {
+        Ok(None) => 0.0,
+        Ok(Some(rest)) => rest.volume(1e-9)?,
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Err(_) => return Ok(None),
+    };
     if outside.abs() > within || outside.is_nan() {
         return Ok(None);
     }
