@@ -80,7 +80,7 @@ fn changed_face(why: &NetRefused) -> String {
             format!("it is now a {kind} surface, which has no control net to edit")
         }
         NetRefused::Trimmed => {
-            "it is now trimmed: an upstream change cut or split it inside its surface, or Convert to NURBS put it on the rectangle around it"
+            "it is now trimmed: an upstream change cut or split it inside its surface, or Convert to NURBS put it on a surface larger than the face"
                 .to_owned()
         }
         why => why.to_string(),

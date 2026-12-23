@@ -488,49 +488,54 @@ fn convert_refuses_no_faces_and_a_face_past_the_list() {
     assert_eq!(report.len(), 1);
 }
 
-/// A plane whose edges lie off it within the tolerance converts to that plane, not to the net of
-/// its edges: the top of a 10 mm cube, its plane a quarter of the tolerance above its edges at
-/// z = 10 (as an importer may write it), is a net at the plane's height, the corners (0, 0), (10, 0),
-/// (10, 10) and (0, 10) square above the edges', and still the face's whole box.
+/// A plane whose edges lie off it converts to that plane, not to the net of its edges, and still on
+/// the net Edit Face moves: each face of a 10 mm cube with its plane moved along its normal by a
+/// quarter of the tolerance, and by 0.6 of it (past the half the kernel holds a trim to), its edges
+/// left where they are, as an importer may write it. The net Edit Face reads is the edges' own, its
+/// four points at the cube's corners; the converted face has the same points at the same indices,
+/// each moved by just that much along the normal, and is all of its net.
 #[test]
 fn a_plane_whose_edges_lie_off_it_stays_where_it_was() {
     let body = make_box([0.0; 3], [10.0; 3]).unwrap();
-    let (mut record, _) = body.to_record().unwrap();
-    let up = record.tolerance / 4.0;
-    let top = ends(&record)
-        .into_iter()
-        .find(|&f| {
-            let net = face_edit_net(&record, f, 1 << 16).unwrap().net;
-            net.points.iter().all(|p| (p[2] - 10.0).abs() < 1e-9)
-        })
-        .unwrap();
-    match &mut record.faces[top].surface {
-        Surface::Plane { origin, .. } => origin[2] += up,
-        Surface::PlaneThrough {
-            origin,
-            u_point,
-            v_point,
-        } => {
-            for p in [origin, u_point, v_point] {
-                p[2] += up;
+    let (exact, faces) = faces_of(&body, "plane");
+    assert_eq!(faces.len(), 6);
+    for part in [0.25, 0.6] {
+        for &f in &faces {
+            let off = part * exact.tolerance;
+            let before = face_edit_net(&exact, f, 1 << 16).unwrap().net.points;
+            // the plane's normal: the one coordinate its four corners share
+            let axis = (0..3)
+                .find(|&c| before.iter().all(|p| (p[c] - before[0][c]).abs() < 1e-9))
+                .unwrap();
+            let mut record = exact.clone();
+            match &mut record.faces[f].surface {
+                Surface::Plane { origin, .. } => origin[axis] += off,
+                Surface::PlaneThrough {
+                    origin,
+                    u_point,
+                    v_point,
+                } => {
+                    for p in [origin, u_point, v_point] {
+                        p[axis] += off;
+                    }
+                }
+                s => panic!("a cube's face is a plane, not {}", surface_kind(s)),
+            }
+            let (after, _) = convert_faces(&record, &[f]).unwrap();
+            let now = face_surface_net(&after, f, 1 << 16).unwrap();
+            assert!(!now.trimmed, "face {f}, {part}: {now:?}");
+            assert_eq!(now.net.points.len(), 4);
+            for (p, mut want) in now.net.points.iter().zip(before) {
+                want[axis] += off;
+                for c in 0..3 {
+                    assert!(
+                        (p[c] - want[c]).abs() <= 1e-12,
+                        "face {f}, {part}: {p:?}, not {want:?}"
+                    );
+                }
             }
         }
-        s => panic!("the top is a plane, not {}", surface_kind(s)),
     }
-    let (after, _) = convert_faces(&record, &[top]).unwrap();
-    let net = face_surface_net(&after, top, 1 << 16).unwrap();
-    assert!(!net.trimmed, "{net:?}");
-    let mut at: Vec<[f64; 2]> = Vec::new();
-    for p in &net.net.points {
-        assert!(
-            (p[2] - (10.0 + up)).abs() <= 1e-13,
-            "{p:?}, the plane {up} up"
-        );
-        at.push([p[0].round(), p[1].round()]);
-        assert!((p[0] - p[0].round()).abs() + (p[1] - p[1].round()).abs() <= 1e-12);
-    }
-    at.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    assert_eq!(at, [[0.0, 0.0], [0.0, 10.0], [10.0, 0.0], [10.0, 10.0]]);
 }
 
 /// The bilinear patch with these corners over [0, 1]²: u from the first pair to the second, v along

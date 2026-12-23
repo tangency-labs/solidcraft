@@ -271,8 +271,7 @@ impl GapFace {
     /// the edge's own direction, at the edge's own pace. `None` where that line is not proved within
     /// the zone of `tolerance` of the edge at every parameter ([`Self::same_parameter_gap`],
     /// [`zone_tolerance`]: what the kernel holds a trim to): an edge that is not that side, runs on
-    /// it at another pace, or leaves it anywhere between its ends. A circle or ellipse runs by its
-    /// angle, which no side of a B-spline does: `None`.
+    /// it at another pace, or leaves it anywhere between its ends.
     ///
     /// For a face put on a patch made of its own edges (`surface_cvs::convert_faces`), whose sides
     /// are known: the line's points are the corners given, bit for bit, so the face is the patch's
@@ -290,9 +289,6 @@ impl GapFace {
     ) -> Result<Option<Curve2>> {
         if tolerance.is_nan() || tolerance <= 0.0 {
             return Err(Error::Argument);
-        }
-        if matches!(curve, Record::Circle { .. } | Record::Ellipse { .. }) {
-            return Ok(None);
         }
         let [t0, t1] = interval;
         let line = Curve2::Spline {

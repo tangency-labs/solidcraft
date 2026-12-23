@@ -23,8 +23,7 @@
 //! off it as they were. Every other plane keeps its own affine
 //! parameters: a hole, five edges, a circle or an outline whose Coons patch folds has no such net,
 //! and an edge not proved within its tolerance of its side at the side's even pace (an arc cut from
-//! a longer one, an edge as far off the plane as its tolerance lets it be) would leave the face
-//! trimmed on it. The plane's form is the kernel's bilinear B-spline on the face's box
+//! a longer one) would leave the face trimmed on it. The plane's form is the kernel's bilinear B-spline on the face's box
 //! ([`solidcore::eval::form::plane`]), on the same parameters, over the box its trims reach
 //! ([`reach`]: its own box, and every pcurve that runs a hair past it), the face trimmed on it.
 //!
@@ -130,8 +129,8 @@ fn on_own_plane(net: &Surface, plane: &Surface) -> crate::Result<Option<Surface>
         .transpose()
 }
 
-/// The pcurve of edge use `used` of `body` along its side of a net's box: `on` is the net, `side`
-/// the use that has this one's place in the net's own sheet. The straight line from corner to
+/// The pcurve of edge use `used` of `body` along its side of a net's box: `on` is the net the
+/// edges make, `side` the use that has this one's place in the net's own sheet. The straight line from corner to
 /// corner of that side ([`GapFace::corner_line`]), or `None` where it is not proved to be the edge
 /// within its tolerance.
 fn side_line(
@@ -163,6 +162,10 @@ fn side_line(
 /// plane does (the kernel's `face_spline_sheet`), so the loop and the shells' uses of the face stay
 /// as they are. `None` where an edge is not proved to run along its side at its own pace within the
 /// tolerance: the face would not be the net's whole box, which the net edits ask for.
+///
+/// The pace is proved on the sheet's surface, as the edges make it, not on the plane: how far an
+/// edge lies off its face's plane is the record's own and no reason to leave the net, and putting
+/// the net square on the plane leaves each edge as far off the face as it was.
 fn on_edit_net(body: &Brep, face: usize, sheet: &Brep) -> crate::Result<Option<Face>> {
     let (Some(held), [net]) = (body.faces.get(face), sheet.faces.as_slice()) else {
         return Ok(None);
@@ -178,7 +181,7 @@ fn on_edit_net(body: &Brep, face: usize, sheet: &Brep) -> crate::Result<Option<F
     let Some(surface) = on_own_plane(&net.surface, &held.surface)? else {
         return Ok(None);
     };
-    let Some(on) = GapFace::new(&surface, net.domain)? else {
+    let Some(on) = GapFace::new(&net.surface, net.domain)? else {
         return Ok(None);
     };
     let mut laid = edges.clone();

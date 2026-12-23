@@ -102,8 +102,9 @@ pub static COMMANDS: &[CommandSpec] = &[
              is the one model.control_net gives with edit: true and surface.edit_face moves with freeform: true, so an \
              edit saved on it holds. A plane with a hole, with other than three or four edges, whose outline folds that \
              net, or with an edge the net doesn't follow at the edge's own pace within its tolerance (an arc cut from a \
-             longer arc, an edge off the plane) is instead put on the rectangle around it, trimmed (trimmed: true in the \
-             reply): the net edits refuse it, and so does a surface.edit_face later in the timeline (code trimmed). A face already on a B-spline surface is left \
+             longer arc) is instead put on the rectangle around it, trimmed; a round face that is only a part of its \
+             surface (the wall of a hole cut by a longer tool) stays trimmed too. The reply says so (trimmed: true): the net \
+             edits refuse such a face, and so does a surface.edit_face later in the timeline (code trimmed). A face already on a B-spline surface is left \
              as it is (the feature's warning says how many); a blend or sweep face is refused (code definition). A later \
              feature that makes the body again (a thicken, a boolean, a net edit) can put a converted cylinder back on its \
              cylinder: the shape stays exact, but its control net no longer reads (surface.edit_face takes it with \

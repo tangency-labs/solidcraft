@@ -652,6 +652,8 @@ fn the_issue_s_cylinder_converts_to_a_rational_spline_whose_net_reads() {
     assert_eq!(net["degree"], round_and_along(&net, 2, 1), "{net}");
     assert_eq!(net["count"], round_and_along(&net, 9, 2), "{net}");
     assert_eq!((&f["degree"], &f["spans"], &f["exact"]), (&net["degree"], &round_and_along(&net, 4, 1), &json!(true)), "{r}");
+    // the face is all of its net
+    assert_eq!((&f["trimmed"], &net["trimmed"]), (&json!(false), &json!(false)), "{r}");
     assert!(near(area(&s, "C"), want));
     assert_eq!(names(&mut s, "C"), named);
     run(&mut s, "edit.undo", json!({}));
@@ -771,8 +773,9 @@ fn a_plane_with_a_hole_and_the_hole_s_wall_convert_and_the_solid_keeps_its_volum
         assert!(near(f["area_mm2_after"].as_f64().unwrap(), want), "{r}");
         assert_eq!(f["exact"], json!(true), "{r}");
     }
-    // the plane with its hole is trimmed on its box; the wall is all of its net
-    assert_eq!((&r["faces"][0]["trimmed"], &r["faces"][1]["trimmed"]), (&json!(true), &json!(false)), "{r}");
+    // the plane with its hole is trimmed on its box, and the wall is a part of the cutting tool's
+    // cylinder, which ran past the cube both ways
+    assert_eq!((&r["faces"][0]["trimmed"], &r["faces"][1]["trimmed"]), (&json!(true), &json!(true)), "{r}");
     // the plane is bilinear: one span each way
     let one = json!({"u": 1, "v": 1});
     assert_eq!((&r["faces"][0]["degree"], &r["faces"][0]["spans"]), (&one, &one), "{r}");

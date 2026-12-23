@@ -286,8 +286,8 @@ pub fn plane(s: &Surface, reach: [[f64; 2]; 2]) -> Option<Surface> {
 /// The B-spline `net` put on the plane `s`: each control point moved square onto the plane, its
 /// weight, the knots and the point's place in the net kept. The move is an affine map, and a
 /// B-spline of points an affine map moved is the B-spline moved by it, so every point of the result
-/// is the plane's, at the parameters it had: exact up to the rounding of the coordinates, and a
-/// point already on the plane to the last bit stays as it is. For a net made of curves that lie on
+/// is the plane's, at the parameters it had: exact up to the rounding of the coordinates; a
+/// point whose computed distance from the plane is 0 stays as it is. For a net made of curves that lie on
 /// the plane only within a tolerance (a face's edges, `topology::brep::sheet::face_spline_sheet`),
 /// whose own surface is off the plane by as much. `None` for a surface that is not a B-spline, one
 /// that is not a plane, a plane whose axes give no normal, or a coordinate not finite.

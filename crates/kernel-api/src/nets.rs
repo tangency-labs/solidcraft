@@ -844,9 +844,9 @@ pub trait ControlNets: Backend {
     /// it is, the same faces, edges, vertices and loops in the same order, every point where it
     /// was. A face [`ControlNets::edit_net`] reads a net of is on that net after, untrimmed, its
     /// points at the same indices, but for a plane with an edge that does not run along the net's
-    /// side at its own pace within its tolerance (an arc cut from a longer arc, an edge off the
-    /// plane): that plane, and a face with no such net (a plane with a hole, or of five edges),
-    /// keeps its own box and trims, and an edit of its net is refused ([`NetRefused::Trimmed`]). A face on a B-spline surface already is left as it is. With the
+    /// side at its own pace within its tolerance (an arc cut from a longer arc): that
+    /// plane, and a face with no such net (a plane with a hole, or of five edges, a round face that
+    /// is only a part of its surface), keeps its own box and trims, and an edit of its net is refused ([`NetRefused::Trimmed`]). A face on a B-spline surface already is left as it is. With the
     /// result, what was done to each face, in the order asked.
     ///
     /// A kernel without the conversion refuses it ([`ConvertRefused::Unsupported`]).
