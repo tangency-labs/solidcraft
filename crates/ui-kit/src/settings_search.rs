@@ -218,6 +218,23 @@ pub fn fold_empty<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     result
 }
 
+/// [`fold_empty`] for a card or a table, which paints its frame even with nothing in it: a search
+/// first looks inside without painting, and draws the card only when something in it matches.
+pub fn fold_empty_card(ui: &mut Ui, mut add: impl FnMut(&mut Ui)) {
+    if suppress_chrome(ui) && ui.is_visible() {
+        let mark = search_layout_mark(ui);
+        let before = hits(ui);
+        let mut probe = detached_child(ui, "prefs-search-card-probe", true);
+        add(&mut probe);
+        let gained = hits(ui) > before;
+        restore_search_layout(ui, mark);
+        if !gained {
+            return;
+        }
+    }
+    add(ui);
+}
+
 pub struct SearchLayoutMark {
     page_shown: bool,
     page_has_section: bool,
