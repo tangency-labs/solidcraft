@@ -8020,7 +8020,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                 // A ring the selection filter turns off (Sketch points or Sketch curves) is left
                 // out here, not after the pick: nearer than a construction point, it would take
                 // that point's place and then be dropped, so neither could be picked.
-                crate::selection_mode::allowed(app, &hit).then_some((hit, source.at, LOST_SOURCE_RING + 3.0))
+                crate::pick_policy::idle_takes(app, &hit).then_some((hit, source.at, LOST_SOURCE_RING + 3.0))
             })
             .collect(),
         _ => Vec::new(),
@@ -9826,7 +9826,7 @@ pub(crate) const JOINT_EDGE_REACH: f32 = 3.0;
 /// What lights up under the pointer while a tool runs: the nearest hit its click takes.
 fn tool_hover(app: &SolveApp, hits: &[Hit]) -> Option<Hit> {
     let cmd = app.tool.as_ref()?.cmd;
-    hits.iter().find(|h| crate::sketch_tools::takes(cmd, h)).cloned()
+    hits.iter().find(|h| crate::pick_policy::tool_takes(app, cmd, h)).cloned()
 }
 
 /// Whether the left and the right button's latest presses went down under the held middle button
@@ -9999,7 +9999,7 @@ fn candidate_with_profile_behind(app: &SolveApp, hits: &[Hit], asked: For) -> (O
         let behind = behind || picking_member_ends(app) && matches!(first, Some((Hit::Face { .. }, _)));
         return (first, behind);
     }
-    (hits.iter().filter(|h| crate::selection_mode::allowed(app, h)).find_map(|h| hit_candidate(app, h, asked)), false)
+    (hits.iter().filter(|h| crate::pick_policy::idle_takes(app, h)).find_map(|h| hit_candidate(app, h, asked)), false)
 }
 
 /// Whether the view fills the profiles of `sketch`, as the sketch scene decides it: not when the
@@ -10038,7 +10038,7 @@ pub fn candidates(app: &SolveApp, hits: &[Hit]) -> Vec<(Hit, Sel)> {
             })
             .collect();
     }
-    hits.iter().filter(|h| crate::selection_mode::allowed(app, h)).filter_map(|h| hit_candidate(app, h, For::Click)).collect()
+    hits.iter().filter(|h| crate::pick_policy::idle_takes(app, h)).filter_map(|h| hit_candidate(app, h, For::Click)).collect()
 }
 
 /// What the selection filter lets a joint origin or trace point take (`snaps`: the dialog's active
