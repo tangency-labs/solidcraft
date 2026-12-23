@@ -103,23 +103,26 @@ impl Brep {
     /// face's offset folding or leaving its surface) is [`crate::Error::ExtendTooFar`], with the
     /// kernel's reason and the longest distance that works when it names one.
     pub fn extend_sheet(&self, point: [f64; 3], tolerance: f64, distance: f64, how: Continuation) -> Result<Brep> {
-        self.extend_sheet_measured(point, tolerance, distance, how, Measure::AllAlong).map(|(b, _)| b)
+        self.extend_sheet_measured(point, &[], tolerance, distance, how, Measure::AllAlong).map(|(b, _)| b)
     }
 
     /// [`Brep::extend_sheet`] with the distance met where `measure` says: all along the edge
     /// (what [`Brep::extend_sheet`] asks), or at the middle of the side it runs along, for a
-    /// caller that grows a sheet's faces one by one and sews them. With solidcore-ops' note on
+    /// caller that grows a sheet's faces one by one and sews them. Such a caller names the sides of
+    /// the face that keep their corners beside the edge, each by a point on it (`kept`): the
+    /// corners another face of its sheet has too. With solidcore-ops' note on
     /// the extension, where it has one ([`ExtendNote::MiddleOnly`]: asked all along, the
     /// distance is met at the side's middle only).
     pub fn extend_sheet_measured(
         &self,
         point: [f64; 3],
+        kept: &[[f64; 3]],
         tolerance: f64,
         distance: f64,
         how: Continuation,
         measure: Measure,
     ) -> Result<(Brep, Option<ExtendNote>)> {
-        let (r, note) = match core::trim::extend_sheet_measured(self.core(), point, tolerance, distance, how, measure) {
+        let (r, note) = match core::trim::extend_sheet_measured(self.core(), point, kept, tolerance, distance, how, measure) {
             Ok((b, note)) => (Ok(Brep::made_core(b)), note),
             Err(e) => (Err(e), None),
         };
@@ -131,12 +134,26 @@ impl Brep {
                 Continuation::Ruled => "ruled",
             };
             let edge = trace::picks(self, trace::PickKind::NearestEdge, &[point], tolerance);
-            match measure {
+            let mut params = match measure {
                 Measure::AllAlong => json!({"edge": edge, "distance": distance, "how": how}),
+                Measure::AllAlongItsSide => json!({"edge": edge, "distance": distance, "how": how, "measure": "side"}),
                 Measure::AtMiddle => json!({"edge": edge, "distance": distance, "how": how, "measure": "middle"}),
+            };
+            if let (false, Some(params)) = (kept.is_empty(), params.as_object_mut()) {
+                params.insert("kept".into(), trace::picks(self, trace::PickKind::NearestEdge, kept, tolerance));
             }
+            params
         });
         r.map(|b| (b, note))
+    }
+
+    /// Whether the edge nearest `point` (within `tolerance`), extended as `how` says, grows the
+    /// surface of `self` by one distance all along it, leaving the face its surface's whole box:
+    /// solidcore-ops' [`solidcore_ops::extend::side_is_uniform`]. `None` where the edge is not all of
+    /// one side of the box of a curved one-face sheet. Nothing is built. For a caller that extends
+    /// several sides and has to choose their order.
+    pub fn side_is_uniform(&self, point: [f64; 3], tolerance: f64, how: Continuation) -> Result<Option<bool>> {
+        core::trim::side_is_uniform(self.core(), point, tolerance, how)
     }
 
     /// How far each edge of `self` nearest one of `points` (within `tolerance`) moves across its

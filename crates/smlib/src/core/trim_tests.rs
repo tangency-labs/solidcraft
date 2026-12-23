@@ -17,7 +17,7 @@ use crate::{BooleanOp, Error, Result};
 
 /// The sheet extended all along its edge, the note left out: what `Brep::extend_sheet` asks.
 fn extend_sheet(sheet: &Body, point: [f64; 3], tol: f64, distance: f64, how: Continuation) -> Result<Body> {
-    extend_sheet_measured(sheet, point, tol, distance, how, Measure::AllAlong).map(|(b, _)| b)
+    extend_sheet_measured(sheet, point, &[], tol, distance, how, Measure::AllAlong).map(|(b, _)| b)
 }
 
 const TOL: f64 = 0.01;

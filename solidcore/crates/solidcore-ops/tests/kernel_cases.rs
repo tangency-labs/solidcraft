@@ -86,7 +86,7 @@ use solidcore_ops::blend::{
     BlendOptions, ChamferSecond, Corners, SetBack, Turn,
 };
 use solidcore_ops::boolean::{boolean, union_all, BooleanOp};
-use solidcore_ops::extend::{extend_sheet_measured, Continuation, Measure};
+use solidcore_ops::extend::{extend_sheet_keeping, Continuation, Measure};
 use solidcore_ops::split::{split_faces, Tool};
 use solidcore_ops::stitch::{merge_faces, stitch};
 use solidcore_ops::sweep::{
@@ -698,14 +698,28 @@ fn call_with_copy(
             let measure = match p["measure"].as_str() {
                 None => Measure::AllAlong,
                 Some("middle") => Measure::AtMiddle,
+                // a side extended after another of the same face
+                Some("side") => Measure::AllAlongItsSide,
                 Some(m) => {
                     return Err(Stop::Unsupported(format!(
                         "extend_sheet: measure {m} not ported"
                     )));
                 }
             };
+            // the sides that keep their corners, for a face of a sheet of several; a point near no
+            // side names none
+            let kept = if p["kept"].is_null() {
+                Vec::new()
+            } else {
+                let mut named = p["kept"].clone();
+                if let Some(picks) = named["picked"].as_array_mut() {
+                    picks.retain(|pick| pick.get("miss").is_none());
+                }
+                record_picks("extend_sheet", &named, "edge", order.edges.len())?
+            };
             made(
-                extend_sheet_measured(&s.body, order, edge, distance, how, measure).map(|(b, _)| b),
+                extend_sheet_keeping(&s.body, order, edge, &kept, distance, how, measure)
+                    .map(|(b, _)| b),
             )
         }
         "split_faces" => {

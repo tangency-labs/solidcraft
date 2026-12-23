@@ -421,7 +421,9 @@ fn every_entry_point_answers() {
     says("split_sheet", a.split_sheet(&sheet));
     says("untrim_face", sheet.untrim_face(p(5.0, 5.0, 5.0), 0.1, Holes::All, true, false));
     says("extend_sheet", sheet.extend_sheet(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural));
-    says("extend_sheet_measured", sheet.extend_sheet_measured(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural, Measure::AtMiddle));
+    says("extend_sheet_measured", sheet.extend_sheet_measured(p(5.0, 5.0, 5.0), &[], 0.1, 1.0, Continuation::Natural, Measure::AtMiddle));
+    says("side_is_uniform", sheet.side_is_uniform(p(5.0, 5.0, 5.0), 0.1, Continuation::Natural));
+    assert!(sheet.side_is_uniform(p(5.0, 5.0, 5.0), f64::NAN, Continuation::Natural).is_err());
     says("extend_distances_at_corners", sheet.extend_distances_at_corners(&[p(5.0, 0.0, 5.0)], 0.1, 1.0, Continuation::Natural));
     assert!(sheet.extend_distances_at_corners(&[], 0.1, 1.0, Continuation::Natural).is_err());
     assert!(a.extend_distances_at_corners(&[p(5.0, 10.0, 10.0)], 0.1, f64::NAN, Continuation::Natural).is_err());
