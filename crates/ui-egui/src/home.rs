@@ -1155,7 +1155,9 @@ fn abbreviated_path(path: &str, home: Option<&std::path::Path>) -> String {
 
 /// Kind column for a recent file: Design for `.sc`/legacy, else STEP, STL, … (#9081).
 fn recent_kind(app: &SolveApp, path: &str) -> String {
-    let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("");
+    // A Creo version number (`plate.prt.3`) is not the extension.
+    let ext = solidcraft_engine::io::cad_extension(path).unwrap_or_default();
+    let ext = ext.as_str();
     // The Linked design file types say which they are; each is a design all the same.
     if ext.eq_ignore_ascii_case(solidcraft_engine::io::PART_EXT) {
         return tr!(app, "home.kind_part").to_string();
@@ -1169,20 +1171,12 @@ fn recent_kind(app: &SolveApp, path: &str) -> String {
     if solidcraft_engine::io::is_design_ext(ext) || ext.eq_ignore_ascii_case("json") {
         return tr!(app, "home.design_workspace").to_string();
     }
-    let label = match ext.to_ascii_lowercase().as_str() {
-        "step" | "stp" => "STEP",
-        "igs" | "iges" => "IGES",
-        "stl" => "STL",
-        "3mf" => "3MF",
-        "obj" => "OBJ",
-        "glb" | "gltf" => "glTF",
-        "fcstd" => "FreeCAD",
-        "3dm" => "Rhino",
-        "usd" | "usda" | "usdc" | "usdz" => "OpenUSD",
-        other if !other.is_empty() => return other.to_ascii_uppercase(),
-        _ => return tr!(app, "home.design_workspace").to_string(),
-    };
-    label.to_string()
+    // A CAD or mesh format by its name; any other file by its extension.
+    match solidcraft_engine::io::formats::import_for_path(path) {
+        Some(format) if solidcraft_engine::io::is_step_path(path) || solidcraft_engine::io::is_mesh_path(path) => format.label.to_string(),
+        _ if !ext.is_empty() => ext.to_ascii_uppercase(),
+        _ => tr!(app, "home.design_workspace").to_string(),
+    }
 }
 
 fn recent_time(app: &SolveApp, path: &str) -> String {
@@ -1474,6 +1468,8 @@ mod tests {
         assert_eq!(recent_kind(&app, "/tmp/plate.STL"), "STL");
         assert_eq!(recent_kind(&app, "/tmp/plate.3mf"), "3MF");
         assert_eq!(recent_kind(&app, "/tmp/plate.obj"), "OBJ");
+        assert_eq!(recent_kind(&app, "/tmp/plate.prt"), "Creo");
+        assert_eq!(recent_kind(&app, "/tmp/plate.prt.3"), "Creo");
     }
 
     #[test]
