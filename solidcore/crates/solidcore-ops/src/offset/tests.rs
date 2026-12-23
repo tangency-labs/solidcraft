@@ -21302,8 +21302,10 @@ fn a_flat_moved_past_a_bevel_leaves_what_is_not_behind_it() {
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_flat_moved_past_a_bevel_takes_the_cavities_in_the_layer() {
+    /// The middle of the floor, the radius and the height.
+    type Cavity = ([f64; 3], f64, f64);
     all_fixes();
-    let cases: [(&[([f64; 3], f64, f64)], f64); 3] = [
+    let cases: [(&[Cavity], f64); 3] = [
         (&[([12.7, 5.2, 4.4], 3.0, 4.0)], 1600.0),
         (&[([9.7, 10.3, 4.0], 1.0, 2.0)], 1600.0),
         (
