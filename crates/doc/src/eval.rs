@@ -6498,7 +6498,12 @@ fn chain_fingerprint(
     };
     let fp = if !rolled_back && !f.suppressed && exact_pick { fp ^ exact_face_lookup_salt() } else { fp };
     // An edge flange on a sheet with a cut across a joint rebuilds once (#25042).
-    if !rolled_back && !f.suppressed && st.is_some_and(|st| more::edge_flange_on_cut_sheet(f, st)) { fp ^ edge_flange_cut_salt() } else { fp }
+    let fp =
+        if !rolled_back && !f.suppressed && st.is_some_and(|st| more::edge_flange_on_cut_sheet(f, st)) { fp ^ edge_flange_cut_salt() } else { fp };
+    // A thread with chamfered ends cut by their cone (`cone_tip`) no longer leaves a ring ledge
+    // where an end opens into a countersink (#33713), so one saved before rebuilds once. A thread
+    // without chamfered ends or without `cone_tip` keeps the key it had.
+    if !rolled_back && !f.suppressed && thread_has_cone_tips(f) { fp ^ thread_cone_tip_salt() } else { fp }
 }
 
 /// Invalidates results whose start face or object limit was chosen from a display mesh.
@@ -6506,6 +6511,20 @@ fn chain_fingerprint(
 pub fn exact_face_lookup_salt() -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     "exact-face-lookup-33041".hash(&mut h);
+    h.finish()
+}
+
+/// Whether `f` is a Thread whose chamfered ends are cut by their cone: the only threads the
+/// countersink rule of #33713 reaches.
+fn thread_has_cone_tips(f: &Feature) -> bool {
+    matches!(&f.kind, FeatureKind::Thread { cone_tip: true, tip, .. } if *tip != crate::thread_forms::ThreadTip::None)
+}
+
+/// The salt a Thread with `cone_tip` and chamfered ends adds to its fingerprint (a saved model's
+/// old fingerprint is the new one XOR this; a test in this crate reads it).
+fn thread_cone_tip_salt() -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    "thread-cone-tip-countersink-33713".hash(&mut h);
     h.finish()
 }
 
