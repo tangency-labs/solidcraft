@@ -2182,6 +2182,10 @@ fn refuse_unsound(k: &mut Kernel, b: &mut Brep, input: &mut InputStanding) -> Re
     Err(Failure::new(OP, OffsetFailure::Unsound { what }).into_error())
 }
 
+/// (not upstream) What [`measure_result`] finds: the private copy checked, its standing, and the
+/// failure classes it has more of than the input, with how many.
+type MeasuredResult = (Brep, validation::Standing, Vec<(FailureClass, usize)>);
+
 /// (not upstream) The body a local operation built, as its final gate ([`refuse_unsound`])
 /// measures it: the private copy checked, its [`validation::standing`], and the failure
 /// classes it has more of than the input.
@@ -2193,7 +2197,7 @@ fn measure_result(
     k: &mut Kernel,
     b: &Brep,
     input: &mut InputStanding,
-) -> Result<(Brep, validation::Standing, Vec<(FailureClass, usize)>)> {
+) -> Result<MeasuredResult> {
     let mut copy = b.clone_standing_for_self()?;
     let found = validation::standing(k, &mut copy)?;
     // (not upstream) a check that finds nothing adds nothing, whatever the input's: the
