@@ -9,7 +9,8 @@ use solidcraft_geom::{Aabb3, Bvh, Mesh, MeshGeom};
 use solidcraft_kernel::api::record::Vec3;
 
 use super::{
-    CachedBody, ContactDepth, ContactGeometry, ContactHits, Gap, MEASURED, Member, MemberKey, Outlines, PLACED, Placed, member_pair, reach_box,
+    CachedBody, ContactDepth, ContactGeometry, ContactHits, DECIDED, Gap, MEASURED, Member, MemberKey, Outlines, PLACED, Placed, member_pair,
+    reach_box,
 };
 use crate::{Result, Session};
 
@@ -419,11 +420,17 @@ fn motion_play_and_sparse_export_share_swept_contact_checks() {
     assert!(rail_value(&s).abs() < 2e-3);
 }
 
+/// A drive that needs more positions checked than the budget allows is refused, and the design is as it
+/// was: the block sent 100 m away from the other, its gap doubling about every position, takes some 14,
+/// and the test lets it check 4.
 #[test]
 fn over_budget_sweep_errors_and_restores_document() {
+    use crate::cmd::motion::contact_sweep::counts;
     let mut s = slider();
     let doc = s.doc.clone();
-    let error = s.execute("joint.drive", &json!({"joint": "Rail", "value": -100000})).unwrap_err();
+    counts::checks(Some(4));
+    let error = s.execute("joint.drive", &json!({"joint": "Rail", "value": 100000})).unwrap_err();
+    counts::checks(None);
     assert!(error.to_string().contains("sampling budget"), "{error}");
     assert_eq!(*s.doc, *doc);
     assert!((rail_value(&s) - 10.0).abs() < 1e-6);
@@ -652,7 +659,8 @@ fn a_stepped_plug_stops_on_its_flange() {
 }
 
 /// Parts that are not flat along one direction are decided on their solids: a chamfered block, its near
-/// side at x = 15, and a box turned about (1, 1, 1), slid at a wall at x = 10.
+/// side at x = 15, and a box turned about (1, 1, 1), slid at a wall at x = 10. The chamfered block's gap is
+/// measured on its mesh, so it comes to rest up to its chord tolerance (a thousandth of its size) short.
 #[test]
 fn parts_not_flat_along_one_direction_stop_on_their_solids() {
     let turn = 30_f64.to_radians();
@@ -663,7 +671,7 @@ fn parts_not_flat_along_one_direction_stop_on_their_solids() {
         "chamfered" => ("solid.chamfer", json!({"edges": [[15, -5, 0], [15, 0, 5]], "distance": 2})),
         _ => ("solid.move", json!({"bodies": ["Body"], "axis": [1, 1, 1], "origin": [20, 0, 0], "angle": "30 deg"})),
     };
-    for (name, want) in [("chamfered", -5.0), ("turned", -(20.0 - reach - 10.0))] {
+    for (name, want, short) in [("chamfered", -5.0, 1e-3 * 300_f64.sqrt()), ("turned", -(20.0 - reach - 10.0), 1e-6)] {
         let mut s = Session::default();
         part(&mut s, "Wall", &[("solid.box", json!({"length": 10, "width": 50, "height": 50, "corner": [0, -25, -25]}))]);
         let block = json!({"length": 10, "width": 10, "height": 10, "corner": [15, -5, -5], "body_name": "Body"});
@@ -671,7 +679,7 @@ fn parts_not_flat_along_one_direction_stop_on_their_solids() {
         jointed(&mut s, "slider", [1.0, 0.0, 0.0], "Wall", "Block");
         assert_eq!(flat_pairs(&s), 0, "{name}");
         let (value, stopped) = drive(&mut s, json!(-30));
-        assert!(stopped && value > want - 1e-6 && value < want + 1e-6, "{name}: {value} {want}");
+        assert!(stopped && value > want - 1e-6 && value < want + short + 1e-6, "{name}: {value} {want}");
     }
 }
 
@@ -709,7 +717,8 @@ fn a_flat_and_a_round_part_stop_one_drive_whichever_is_first() {
 /// the wall after 1.7, and before that the lug, as thick as the rib, meets the rib after `gap` and would
 /// be past it after `gap` and twice that thickness: between two samples, 2.5 apart (a quarter of the
 /// parts' width of 10), where the first finds the bar alone in the wall. It stops at the rib. (An upright hole in each part
-/// leaves them one way to be read, with the lug and the bar in layers of their own.)
+/// leaves them one way to be read whole, with the lug and the bar in layers of their own; across the hole,
+/// along x and y, they are read too, but after.)
 #[test]
 fn a_lug_stops_at_a_rib_passed_between_two_samples() {
     for (gap, thick) in [(0.4, 0.5), (0.2, 0.2), (1.0, 0.05), (0.02, 0.03)] {
@@ -734,12 +743,107 @@ fn a_lug_stops_at_a_rib_passed_between_two_samples() {
         jointed(&mut s, "slider", [1.0, 0.0, 0.0], "Frame", "Bar");
         let g = super::ContactGeometry::new(&s).unwrap();
         assert_eq!((flat_pairs(&s), g.step), (1, 2.5));
-        assert!(g.bodies.iter().all(|b| b.outlines().len() == 1), "read along z alone");
+        assert!(g.bodies.iter().all(|b| b.outlines().len() == 3), "read along z, and across the hole along x and y");
         let (value, stopped) = drive(&mut s, json!(10));
         // The frame's box is 40 x 10 x 30, and a touch a millionth of its diagonal.
         let bands = (gap - value) / (2600_f64.sqrt() * 1e-6);
         assert!(stopped && bands > 1.4 && bands < 2.1, "rib after {gap}: {value}, {bands} bands short");
     }
+}
+
+/// Two plates 40 x 30 x 10, each with a countersunk hole through its face, slide together along x from 5.3
+/// apart, which no sample of the drive lands on. Along z the countersink is no wall, so the two are read along x (or y), where the holes are
+/// across: they come to rest on their outlines, 1.5 to 2 touches short, a touch a millionth of a plate's
+/// diagonal.
+#[test]
+fn plates_with_countersunk_holes_stop_on_their_outlines() {
+    let mut s = Session::default();
+    let plate = |x: f64| {
+        let hole = json!({"position": [x + 20.0, 15, 10], "diameter": 6, "type": "countersink", "cs_diameter": 12, "cs_angle": 90});
+        [("solid.box", json!({"length": 40, "width": 30, "height": 10, "corner": [x, 0, 0]})), ("solid.hole", hole)]
+    };
+    part(&mut s, "Base", &plate(0.0));
+    part(&mut s, "Slide", &plate(45.3));
+    jointed(&mut s, "slider", [1.0, 0.0, 0.0], "Base", "Slide");
+    assert_eq!(flat_pairs(&s), 1);
+    for _ in 0..2 {
+        let (value, stopped) = drive(&mut s, json!(-30));
+        let bands = (5.3 + value) / (2600_f64.sqrt() * 1e-6);
+        assert!(stopped && bands > 1.4 && bands < 2.1, "{value}, {bands} bands short");
+    }
+}
+
+/// A short upright pin, 2 long, in a hole of radius 2 drilled across a plate 40 x 30 x 10 along y (its
+/// axis at x = 20, z = 5), driven up into the hole's ceiling, straight or slanting along x as well, to
+/// 3 along, in the plate. Its far top corner reaches the hole's wall first. Across the pin's levels the
+/// hole is as wide as at the top one, but nearer the top of the hole, over the pin's corner, it is
+/// narrower: the distance in the plane to the wall at the pin's levels is more than the corner has to
+/// go, up to about 10 times for the thinnest pin, so it is no gap for a move up. Closed in on from the
+/// start toward a placement just past the contact (in the hole's layer alone), the pin comes to rest
+/// clear of the plate and short of the contact; the drive stops short of it too, on the solids' meshes
+/// (taken as nearer by their chord tolerances).
+#[test]
+fn a_pin_driven_up_a_hole_across_stops_short_of_its_ceiling() {
+    // The pin's radius, how far off the hole's axis along x and where its foot starts, and the direction.
+    let cases = [
+        (0.9, 0.0, 4.0, [0.0, 0.0, 1.0]),
+        (0.5, 0.0, 4.0, [0.0, 0.0, 1.0]),
+        (0.2, 0.0, 4.0, [0.0, 0.0, 1.0]),
+        (0.2, 0.3, 3.5, [0.0, 0.0, 1.0]),
+        (0.9, 0.0, 4.0, [1.0, 0.0, 1.0]),
+        (0.2, 0.0, 4.0, [1.0, 0.0, 1.0]),
+    ];
+    let mut wrong = Vec::new();
+    for (radius, off, foot, way) in cases {
+        let mut s = Session::default();
+        let hole = json!({"radius": 2, "height": 40, "base": [20, -5, 5], "axis": [0, 1, 0], "operation": "cut"});
+        part(&mut s, "Plate", &[("solid.box", json!({"length": 40, "width": 30, "height": 10, "corner": [0, 0, 0]})), ("solid.cylinder", hole)]);
+        part(&mut s, "Pin", &[("solid.cylinder", json!({"radius": radius, "height": 2, "base": [20.0 + off, 15, foot]}))]);
+        jointed(&mut s, "slider", way, "Plate", "Pin");
+        assert_eq!(flat_pairs(&s), 1, "{radius} {off} {foot} {way:?}");
+        // Where the far top corner, `radius` further from the axis than the pin's middle, is 2 from it.
+        let along = 1.0 / way[0].det_hypot(way[2]);
+        let out = |d: f64| (off + radius + way[0] * along * d).det_hypot(foot + 2.0 - 5.0 + way[2] * along * d) - 2.0;
+        let (mut lo, mut hi) = (0.0, 3.0);
+        for _ in 0..200 {
+            let mid = 0.5 * (lo + hi);
+            if out(mid) < 0.0 { lo = mid } else { hi = mid }
+        }
+        let g = super::ContactGeometry::new(&s).unwrap();
+        let clear = |s: &Session| g.overlaps(s, &mut super::Spent::default(), true).unwrap().is_empty();
+        // Closed in on from the start toward 0.005 past the contact, the drive's contact off.
+        run(&mut s, "contact.enable_sets", json!({"enabled": false}));
+        let place = |s: &mut Session, along: f64| {
+            run(s, "joint.drive", json!({"joint": "Joint", "value": along}));
+        };
+        place(&mut s, lo + 0.005);
+        let hits = g.overlaps(&s, &mut super::Spent::default(), true).unwrap();
+        assert!(!hits.is_empty());
+        let rest = {
+            let mut stand = |t: f64| -> Result<std::sync::Arc<super::Stand>> {
+                place(&mut s, t);
+                Ok(std::sync::Arc::new(super::Stand { t, frames: g.frames(&s)? }))
+            };
+            let hi = stand(lo + 0.005).unwrap();
+            let at = stand(0.0).unwrap();
+            g.close_in(&mut stand, at, &hi, &hits, &mut super::MAX_ADVANCES.clone()).unwrap().t
+        };
+        place(&mut s, rest);
+        let rested = clear(&s);
+        place(&mut s, 0.0);
+        run(&mut s, "contact.enable_sets", json!({"enabled": true}));
+        let (value, stopped) = drive(&mut s, json!(3));
+        let short = lo - value;
+        let told = format!(
+            "radius {radius}, {off} off, foot {foot}, {way:?}: contact at {lo}; closed in to {rest}, clear {rested}; drive stopped {stopped} at {value}, {short} short, clear {}",
+            clear(&s)
+        );
+        eprintln!("{told}");
+        if !(rested && rest < lo && stopped && clear(&s) && short > 0.0 && short < 0.15) {
+            wrong.push(told);
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// A rod slides down a bore along its own axis, a collar on it above a lip in the bore. The rod's end
@@ -1391,5 +1495,504 @@ fn bench_still_pairs() {
         MEASURED.with(|c| c.set(0));
         println!("| {name}: pairs measured | {before} | {after} | {:.1}x |", before as f64 / after.max(1) as f64);
         println!("| {name}: time (indicative) | {old_time:?} | {new_time:?} | {:.1}x |", old_time.as_secs_f64() / new_time.as_secs_f64().max(1e-9));
+    }
+}
+
+/// How many positions `joint.drive` of `joint` to `value` (mm or degrees) checks for contact, and its reply; and the even
+/// count of [`super::ContactGeometry::samples_within`] for the same move (driven there with contact sets
+/// off on a copy).
+fn checks_of(s: &mut Session, joint: &str, value: f64) -> (usize, usize, Value) {
+    let mut end = s.scratch();
+    run(&mut end, "contact.enable_sets", json!({"enabled": false}));
+    run(&mut end, "joint.drive", json!({"joint": joint, "value": value}));
+    let (even, _) = super::ContactGeometry::new(s).unwrap().samples_within(s, &end).unwrap();
+    use crate::cmd::motion::contact_sweep::counts;
+    counts::take_checked();
+    let r = run(s, "joint.drive", json!({"joint": joint, "value": value}));
+    (counts::take_checked(), even, r)
+}
+
+/// An arm 200 long turning fast about z toward a grounded foil 0.05 thick standing across its path at
+/// x = 0 (y 150..190): the even count is some 33000 positions, past the budget, and a few positions
+/// along the way would step over the foil. The drive spaces its positions by how far the arm moves
+/// against the foil and how far it is from it: it stops on the foil, where the arm's leading face meets
+/// its near face, and nothing passes into anything.
+#[test]
+fn a_fast_far_body_stops_on_a_thin_foil_few_positions_would_skip() {
+    let mut s = Session::default();
+    part(&mut s, "Foil", &[("solid.box", json!({"length": 0.05, "width": 40, "height": 10, "corner": [-0.025, 150, -5]}))]);
+    part(&mut s, "Arm", &[("solid.box", json!({"length": 190, "width": 4, "height": 4, "corner": [10, -2, -2]}))]);
+    for (name, grounded) in [("Foil", true), ("Arm", false)] {
+        let id = occurrence(&s, name);
+        run(&mut s, "occurrence.ground", json!({"occurrence": id, "grounded": grounded}));
+    }
+    jointed(&mut s, "revolute", [0.0, 0.0, 1.0], "Foil", "Arm");
+    let (checked, even, r) = checks_of(&mut s, "Joint", 115.0);
+    assert!(even > super::MAX_SAMPLES, "the even count fits the budget: {even}");
+    assert!(r["stopped_by_contact"].is_object(), "{r}");
+    // The arm's leading face (y = 2 on it) meets the foil's near edge (0.025, 150): 150 cos - 0.025 sin = 2.
+    let value = s.doc.assembly.joints.iter().find(|j| j.name == "Joint").unwrap().values[0];
+    let hand = (2.0 / 150_f64.det_hypot(0.025)).det_acos() - 0.025_f64.det_atan2(150.0);
+    assert!((value - hand).abs() < 1e-3, "{} by hand {}", value.to_degrees(), hand.to_degrees());
+    assert!(run(&mut s, "contact.check", json!({}))["collisions"].as_array().unwrap().is_empty());
+    assert!(checked < 200, "{checked} positions checked");
+}
+
+/// A slider carrying a block 100 mm, with a contact set of two grounded parts it does not touch: the pair
+/// does not move, so the drive checks one position, where the even count is 40 (a quarter of the 10 mm
+/// blocks per position); with the block in the set too, it checks more, but far fewer than that: the
+/// block passes 50 mm from the part it is paired with.
+#[test]
+fn a_pair_that_does_not_move_costs_nothing() {
+    let mut s = Session::default();
+    for (name, corner) in [("Left", [0, 0, 0]), ("Right", [0, 30, 0]), ("Block", [0, 60, 0])] {
+        part(&mut s, name, &[("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": corner}))]);
+    }
+    for name in ["Left", "Right"] {
+        let id = occurrence(&s, name);
+        run(&mut s, "occurrence.ground", json!({"occurrence": id, "grounded": true}));
+    }
+    let at = json!({"occurrence": 0, "point": [0, 0, 0], "z": [1, 0, 0]});
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": 0, "b": "Block", "at": at, "name": "Rail"}));
+    run(&mut s, "contact.create", json!({"occurrences": ["Left", "Right"]}));
+    let (checked, even, r) = checks_of(&mut s, "Rail", 100.0);
+    assert!(r["stopped_by_contact"].is_null() && (rail_value(&s) - 100.0).abs() < 1e-9, "{r}");
+    assert_eq!((checked, even), (1, 40));
+    run(&mut s, "contact.create", json!({"occurrences": ["Left", "Block"]}));
+    let (checked, even, r) = checks_of(&mut s, "Rail", 0.0);
+    assert!(r["stopped_by_contact"].is_null() && rail_value(&s).abs() < 1e-9, "{r}");
+    assert!(checked > 1 && checked * 4 < even, "{checked} of {even}");
+}
+
+/// Two pegs fixed on a grounded base, standing on it, and a carriage on a slider with a rider fixed on
+/// top of it, all in one contact set: each peg and the base, and the rider and the carriage, touch, so
+/// their exact boxes meet and their solids are intersected at the start. Over the drive, the carriage
+/// runs 100 clear of the base and the pegs, and none of the touching pairs moves against the other
+/// (fixed and still, or carried together): the drive checks several positions and decides no pair
+/// again past the start.
+#[test]
+fn pegs_on_a_base_and_parts_carried_together_are_decided_once_a_drive() {
+    let mut s = Session::default();
+    part(&mut s, "Base", &[("solid.box", json!({"length": 60, "width": 20, "height": 4, "corner": [0, 0, -4]}))]);
+    let peg = |s: &mut Session, name: &str, base: [f64; 3]| {
+        let rim = [base[0] + 2.0, base[1], base[2] + 10.0];
+        let cylinder = json!({"radius": 2, "height": 10, "base": base, "axis": [0, 0, 1], "body_name": name});
+        part(s, name, &[("solid.cylinder", cylinder), ("solid.chamfer", json!({"edges": [rim], "distance": 0.5}))]);
+    };
+    peg(&mut s, "Peg 1", [10.0, 10.0, 0.0]);
+    peg(&mut s, "Peg 2", [30.0, 10.0, 0.0]);
+    part(&mut s, "Carriage", &[("solid.box", json!({"length": 20, "width": 10, "height": 4, "corner": [0, 40, 0]}))]);
+    peg(&mut s, "Rider", [10.0, 45.0, 4.0]);
+    let base = occurrence(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    for (a, b) in [("Base", "Peg 1"), ("Base", "Peg 2"), ("Carriage", "Rider")] {
+        run(&mut s, "joint.as_built", json!({"type": "rigid", "a": a, "b": b, "name": format!("{b} fixed")}));
+    }
+    let at = json!({"occurrence": 0, "point": [0, 0, 0], "z": [1, 0, 0]});
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": "Base", "b": "Carriage", "at": at, "name": "Rail"}));
+    run(&mut s, "contact.create", json!({"occurrences": ["Base", "Peg 1", "Peg 2", "Carriage", "Rider"]}));
+    DECIDED.with(|c| c.set(0));
+    let (checked, _, r) = checks_of(&mut s, "Rail", 100.0);
+    assert!(r["stopped_by_contact"].is_null() && (rail_value(&s) - 100.0).abs() < 1e-9, "{r}");
+    assert!(checked > 1, "{checked} positions checked");
+    assert_eq!(DECIDED.with(Cell::get), 3, "{checked} positions checked");
+}
+
+/// A carriage 1 thick runs 20 flush along a grounded plate, so the drive checks a position at least every
+/// quarter of its thickness. A peg standing on the carriage is on a slider of its own, linked to the
+/// carriage's by a ratio of one and a billionth: between two positions the peg creeps along the carriage
+/// by far less than the tolerance a pair is taken as standing still within, over the drive by 20 times
+/// it. The peg and the carriage are decided at every position once the peg has crept past that tolerance
+/// from the start: a pair is left out only where it stands as it stood at the start, where every pair was
+/// decided, not where it stood at the last position, where it may itself have been left out.
+#[test]
+fn a_pair_creeping_less_than_the_tolerance_between_positions_is_decided_once_it_has_left_its_start() {
+    let mut s = Session::default();
+    part(&mut s, "Plate", &[("solid.box", json!({"length": 200, "width": 40, "height": 10, "corner": [-100, -20, -10]}))]);
+    part(&mut s, "Carriage", &[("solid.box", json!({"length": 10, "width": 10, "height": 1, "corner": [0, -5, 0]}))]);
+    let cylinder = json!({"radius": 2, "height": 10, "base": [5, 0, 1], "axis": [0, 0, 1], "body_name": "Peg"});
+    part(&mut s, "Peg", &[("solid.cylinder", cylinder), ("solid.chamfer", json!({"edges": [[7, 0, 11]], "distance": 0.5}))]);
+    let plate = occurrence(&s, "Plate");
+    run(&mut s, "occurrence.ground", json!({"occurrence": plate, "grounded": true}));
+    let at = json!({"occurrence": 0, "point": [0, 0, 0], "z": [1, 0, 0]});
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": 0, "b": "Carriage", "at": at, "name": "Rail"}));
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": 0, "b": "Peg", "at": at, "name": "Creep"}));
+    run(&mut s, "joint.motion_link", json!({"a": "Rail", "b": "Creep", "ratio": 1.000000001}));
+    run(&mut s, "contact.create", json!({"occurrences": ["Plate", "Carriage"]}));
+    run(&mut s, "contact.create", json!({"occurrences": ["Carriage", "Peg"]}));
+    DECIDED.with(|c| c.set(0));
+    let (checked, _, r) = checks_of(&mut s, "Rail", 20.0);
+    assert!(r["stopped_by_contact"].is_null() && (rail_value(&s) - 20.0).abs() < 1e-9, "{r}");
+    let x = |s: &Session, name: &str| apply_point(&solidcraft_doc::joints::occurrence_world(&s.doc, occurrence(s, name)), Vec3::ZERO).x;
+    let creep = x(&s, "Peg") - x(&s, "Carriage");
+    assert!((creep - 2e-8).abs() < 1e-10 && checked > 40, "crept {creep} over {checked} positions");
+    // The carriage and the plate at the start and at every position; the peg and the carriage at the start and
+    // at every position past the first of the 20 mm (a twentieth of them, and one more for rounding).
+    let decided = DECIDED.with(Cell::get);
+    assert!(decided >= 2 * (checked + 1) - checked / 20 - 1, "{decided} pairs decided over {checked} positions");
+}
+
+/// A scissor lift of two stages (four bars 80 between end pins, about y; a slider at its foot and at its
+/// platform): seven revolutes and two sliders turn and slide a little each in closed loops as its lift
+/// pin turns. Raised toward a grounded ceiling, it stops where the platform's top meets it, as worked by
+/// hand, checking under half of the even count: bars beside each other move against each other within a
+/// step of their boxes, so most of its stretches are an even spacing.
+#[test]
+fn a_closed_loop_where_many_joints_turn_a_little_stops_where_it_meets() {
+    let (a, z0, zc) = (40.0_f64, 10.0_f64, 120.0_f64);
+    let (span, rise) = (2.0 * a * 30_f64.to_radians().det_cos(), 2.0 * a * 30_f64.to_radians().det_sin());
+    let mut s = Session::default();
+    let slab = |w: f64, d: f64, h: f64, c: [f64; 3]| json!({"length": w, "width": d, "height": h, "corner": c});
+    part(&mut s, "Base", &[("solid.box", slab(span + 60.0, 21.0, 4.0, [-30.0, -5.0, 0.0]))]);
+    part(&mut s, "Ceiling", &[("solid.box", slab(span + 60.0, 21.0, 6.0, [-30.0, -5.0, zc]))]);
+    for name in ["Base", "Ceiling"] {
+        let id = occurrence(&s, name);
+        run(&mut s, "occurrence.ground", json!({"occurrence": id, "grounded": true}));
+    }
+    let bar = |s: &mut Session, name: &str, p0: [f64; 2], p1: [f64; 2], y0: f64| {
+        let sketch = json!({"plane": "XZ", "offset": y0, "name": format!("{name} sketch")});
+        let slot = json!({"p0": [p0[0], -p0[1]], "p1": [p1[0], -p1[1]], "width": 10});
+        let body = json!({"distance": 5, "operation": "new", "body_name": name});
+        part(s, name, &[("sketch.create", sketch), ("sketch.slot.center_to_center", slot), ("sketch.finish", json!({})), ("solid.extrude", body)]);
+    };
+    for k in 0..2 {
+        let (zk, zk1) = (z0 + k as f64 * rise, z0 + (k + 1) as f64 * rise);
+        bar(&mut s, &format!("L{k}"), [0.0, zk], [span, zk1], 0.0);
+        bar(&mut s, &format!("R{k}"), [span, zk], [0.0, zk1], 6.0);
+    }
+    let top = z0 + 2.0 * rise;
+    part(&mut s, "Platform", &[("solid.box", slab(span + 20.0, 15.0, 4.0, [-10.0, -2.0, top + 6.0]))]);
+    part(&mut s, "Foot", &[("solid.box", slab(8.0, 4.0, 4.0, [span - 4.0, -10.0, z0 - 2.0]))]);
+    part(&mut s, "Shoe", &[("solid.box", slab(8.0, 4.0, 4.0, [span - 4.0, -10.0, top - 2.0]))]);
+    let pin = |s: &mut Session, a: &str, b: &str, p: [f64; 3], name: &str, kind: &str, z: [f64; 3]| {
+        run(s, "joint.as_built", json!({"type": kind, "a": a, "b": b, "at": {"occurrence": a, "point": p, "z": z}, "name": name}));
+    };
+    let (y, x) = ([0.0, 1.0, 0.0], [1.0, 0.0, 0.0]);
+    pin(&mut s, "Base", "L0", [0.0, 0.0, z0], "Lift", "revolute", y);
+    pin(&mut s, "Base", "Foot", [span, 0.0, z0], "Foot slide", "slider", x);
+    pin(&mut s, "Foot", "R0", [span, 0.0, z0], "Foot pin", "revolute", y);
+    for k in 0..2 {
+        let zk = z0 + k as f64 * rise;
+        pin(&mut s, &format!("L{k}"), &format!("R{k}"), [span / 2.0, 0.0, zk + rise / 2.0], &format!("X{k}"), "revolute", y);
+    }
+    pin(&mut s, "R0", "L1", [0.0, 0.0, z0 + rise], "Lc", "revolute", y);
+    pin(&mut s, "L0", "R1", [span, 0.0, z0 + rise], "Rc", "revolute", y);
+    pin(&mut s, "R1", "Platform", [0.0, 0.0, top], "Top pin", "revolute", y);
+    pin(&mut s, "Platform", "Shoe", [span, 0.0, top], "Shoe slide", "slider", x);
+    pin(&mut s, "Shoe", "L1", [span, 0.0, top], "Shoe pin", "revolute", y);
+    run(&mut s, "contact.create", json!({"occurrences": ["Base", "Ceiling", "Platform", "L0", "R0", "L1", "R1"]}));
+    let (checked, even, r) = checks_of(&mut s, "Lift", -20.0);
+    assert!(r["stopped_by_contact"].is_object() && r["stopped_by_loop"].is_null(), "{r}");
+    // The platform's top (pin line + 10) at the ceiling: 2 stages of 2a sin(phi) from z0.
+    let phi = ((zc - 10.0 - z0) / (4.0 * a)).det_asin();
+    let lift = s.doc.assembly.joints.iter().find(|j| j.name == "Lift").unwrap().values[0];
+    assert!((lift + (phi - 30_f64.to_radians())).abs() < 1e-5, "{} by hand {}", lift.to_degrees(), 30.0 - phi.to_degrees());
+    assert!(run(&mut s, "contact.check", json!({}))["collisions"].as_array().unwrap().is_empty());
+    assert!(checked * 2 < even, "{checked} of {even}");
+}
+
+/// A crank-rocker four-bar about z (ground pivots 450 apart, crank 200, coupler 500, rocker 400) driven 3°
+/// through the rocker's dead point, where crank and coupler line up and the rocker turns back while the
+/// crank turns on: the rocker's angle is nearly the same at both ends of the drive. A grounded foil 0.2
+/// thick stands 0.05 inside the farthest the rocker's box reaches there, and at both ends the box is some
+/// 0.15 clear of it. The drive stops where the box first meets the foil, as worked by hand.
+#[test]
+fn a_rocker_turning_back_at_its_dead_point_stops_on_a_foil_it_reaches_only_there() {
+    let (crank, coupler, rocker, o4, pen) = (200.0_f64, 500.0_f64, 400.0_f64, [450.0_f64, 0.0_f64], 0.05_f64);
+    // Where circles about `p` (radius `r`) and `q` (radius `s`) meet, the crossing nearer `near`.
+    let circles = |p: [f64; 2], r: f64, q: [f64; 2], s: f64, near: [f64; 2]| {
+        let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
+        let l = dx.det_hypot(dy);
+        let a = (r * r - s * s + l * l) / (2.0 * l);
+        let (h, mx, my) = ((r * r - a * a).max(0.0).sqrt() / l, p[0] + dx * a / l, p[1] + dy * a / l);
+        let [m, n] = [[mx - dy * h, my + dx * h], [mx + dy * h, my - dx * h]];
+        if (m[0] - near[0]).det_hypot(m[1] - near[1]) <= (n[0] - near[0]).det_hypot(n[1] - near[1]) { m } else { n }
+    };
+    let dead = circles([0.0, 0.0], crank + coupler, o4, rocker, [600.0, 400.0]);
+    let at_dead = dead[1].det_atan2(dead[0]);
+    let start = at_dead + 1.5_f64.to_radians();
+    let pin = |t: f64| [crank * t.det_cos(), crank * t.det_sin()];
+    let rocker_pin = |t: f64| circles(pin(t), coupler, o4, rocker, dead);
+    let swing = |q: [f64; 2]| q[1].det_atan2(q[0] - o4[0]);
+    let (p, q) = (pin(start), rocker_pin(start));
+    // The rocker's 20 mm box (corner at its pin as built) with the crank at `t`: its corners in XY.
+    let corners = |t: f64| {
+        let (sin, cos) = (swing(rocker_pin(t)) - swing(q)).det_sin_cos();
+        [[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]].map(|[x, y]| {
+            let (dx, dy) = (q[0] + x - o4[0], q[1] + y);
+            [o4[0] + dx * cos - dy * sin, dx * sin + dy * cos]
+        })
+    };
+    let reach = |t: f64| corners(t).iter().map(|c| c[0]).fold(f64::NEG_INFINITY, f64::max);
+    let far = reach(at_dead);
+    assert!(far - reach(start) > 2.0 * pen && far - reach(start - 3_f64.to_radians()) > 2.0 * pen, "the ends are clear");
+    let (y0, y1) = corners(at_dead).iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), c| (a.min(c[1]), b.max(c[1])));
+    let mut s = Session::default();
+    let cube = |c: [f64; 2]| ("solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [c[0], c[1], -50]}));
+    part(&mut s, "Ground", &[cube([-10.0, -10.0])]);
+    part(&mut s, "Crank", &[cube([p[0] - 10.0, p[1] - 10.0])]);
+    part(&mut s, "Coupler", &[cube([(p[0] + q[0]) / 2.0 - 10.0, (p[1] + q[1]) / 2.0 - 10.0])]);
+    part(&mut s, "Rocker", &[cube(q)]);
+    let foil = json!({"length": 0.2, "width": y1 - y0 + 20.0, "height": 40, "corner": [far - pen, y0 - 10.0, -60]});
+    part(&mut s, "Foil", &[("solid.box", foil)]);
+    for (name, grounded) in [("Ground", true), ("Crank", false), ("Coupler", false), ("Rocker", false), ("Foil", true)] {
+        let id = occurrence(&s, name);
+        run(&mut s, "occurrence.ground", json!({"occurrence": id, "grounded": grounded}));
+    }
+    for (a, b, at, name) in [
+        ("Ground", "Crank", [0.0, 0.0], "Crank"),
+        ("Crank", "Coupler", p, "Crank pin"),
+        ("Coupler", "Rocker", q, "Rocker pin"),
+        ("Ground", "Rocker", o4, "Rocker"),
+    ] {
+        let at = json!({"occurrence": a, "point": [at[0], at[1], -40], "z": [0, 0, 1]});
+        run(&mut s, "joint.as_built", json!({"type": "revolute", "a": a, "b": b, "at": at, "name": name}));
+    }
+    run(&mut s, "contact.create", json!({"occurrences": ["Rocker", "Foil"]}));
+    assert!(run(&mut s, "contact.check", json!({}))["collisions"].as_array().unwrap().is_empty());
+    use crate::cmd::motion::contact_sweep::counts;
+    counts::take_middles();
+    let r = run(&mut s, "joint.drive", json!({"joint": "Crank", "value": -3}));
+    assert!(r["stopped_by_contact"].is_object(), "the drive ran past the foil: {r}");
+    // Its ends alone show the rocker where it started: the stretches are judged through their middles.
+    assert!(counts::take_middles() > 0);
+    // By hand: where the box's far corner, coming out to the dead point, first reaches the foil.
+    let (mut lo, mut hi) = (at_dead, start);
+    while hi - lo > 1e-12 {
+        let mid = 0.5 * (lo + hi);
+        if reach(mid) >= far - pen { lo = mid } else { hi = mid }
+    }
+    let value = s.doc.assembly.joints.iter().find(|j| j.name == "Crank").unwrap().values[0];
+    // Near the dead point the box comes out slowly (some 7 mm a radian there): a stop a ten-thousandth of
+    // a millimetre short is some 1.5e-5 rad of the crank.
+    let hand = hi - start;
+    assert!(value >= hand - 1e-9 && value - hand < 1e-4, "{}° by hand {}°", value.to_degrees(), hand.to_degrees());
+    assert!(run(&mut s, "contact.check", json!({}))["collisions"].as_array().unwrap().is_empty());
+}
+
+/// A block slid along x lies flush on a grounded track from 20 mm on (bottom on top, touching, not passing in)
+/// and runs into a step of the track at 50. The drive's first stretch reaches past the step; the positions
+/// between are checked on the even spacing until it is one spacing wide, so the drive stops within one
+/// spacing short of the step, as checking every even position would, not where the block first touches the
+/// track.
+#[test]
+fn a_block_running_flush_along_a_track_stops_at_its_step_not_where_it_first_touches() {
+    use crate::cmd::motion::contact_sweep::counts;
+    let mut s = Session::default();
+    part(&mut s, "Track", &[slab(30.0, 100.0, [0.0, 10.0], "new"), slab(60.0, 100.0, [10.0, 15.0], "join")]);
+    part(&mut s, "Block", &[slab(0.0, 10.0, [10.0, 20.0], "new")]);
+    for (name, grounded) in [("Track", true), ("Block", false)] {
+        let id = occurrence(&s, name);
+        run(&mut s, "occurrence.ground", json!({"occurrence": id, "grounded": grounded}));
+    }
+    jointed(&mut s, "slider", [1.0, 0.0, 0.0], "Track", "Block");
+    counts::take_narrowed();
+    let (_, even, r) = checks_of(&mut s, "Joint", 70.0);
+    assert!(r["stopped_by_contact"].is_object(), "{r}");
+    let value = s.doc.assembly.joints.iter().find(|j| j.name == "Joint").unwrap().values[0];
+    let spacing = 70.0 / even as f64;
+    assert!(value <= 50.0 + 1e-9 && value >= 50.0 - spacing - 1e-9, "stopped at {value}, the step is at 50, the spacing {spacing}");
+    assert!(counts::take_narrowed() > 0);
+    assert!(run(&mut s, "contact.check", json!({}))["collisions"].as_array().unwrap().is_empty());
+}
+
+/// A block 10 x 10 x 10 on an arm turning about z (x 45 to 55, y -5 to 5) lies flush on a grounded plate
+/// 120 square, two of its top edges chamfered so that the pair is decided on the solids, and turns into a
+/// wall on the plate whose face is at y = 25. A grounded cube 1000 out in a contact set with it makes the
+/// even spacing a seventh of a degree. The block and the plate, at rest on each other as on a contact a drag
+/// holds, could pass into each other anywhere along the way, so the drive checks every even position while
+/// the block moves along the plate: it runs on to within one spacing (and its mesh's allowance) short of the
+/// wall, as checking every even position does, not where it started.
+#[test]
+fn a_block_resting_flush_on_a_plate_runs_along_it_to_a_wall() {
+    let mut s = Session::default();
+    let plate = ("solid.box", json!({"length": 120, "width": 120, "height": 10, "corner": [-60, -60, 0]}));
+    let wall = ("solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [40, 25, 10], "operation": "join"}));
+    part(&mut s, "Plate", &[plate, wall]);
+    part(&mut s, "Far", &[("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [1000, -5, 10]}))]);
+    let block = ("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [45, -5, 10]}));
+    let chamfer = ("solid.chamfer", json!({"edges": [[45, 0, 20], [50, -5, 20]], "distance": 2}));
+    part(&mut s, "Block", &[block, chamfer]);
+    for (name, grounded) in [("Plate", true), ("Far", true), ("Block", false)] {
+        let id = occurrence(&s, name);
+        run(&mut s, "occurrence.ground", json!({"occurrence": id, "grounded": grounded}));
+    }
+    jointed(&mut s, "revolute", [0.0, 0.0, 1.0], "Plate", "Block");
+    run(&mut s, "contact.create", json!({"occurrences": ["Far", "Block"]}));
+    assert_eq!(flat_pairs(&s), 0);
+    assert!(run(&mut s, "contact.check", json!({}))["collisions"].as_array().unwrap().is_empty());
+    let (_, even, r) = checks_of(&mut s, "Joint", 40.0);
+    assert!(r["stopped_by_contact"].is_object(), "{r}");
+    let value = s.doc.assembly.joints.iter().find(|j| j.name == "Joint").unwrap().values[0];
+    // By hand: the block's corner at (55, 5) reaches y = 25 where 55 sin a + 5 cos a = 25.
+    let (mut lo, mut hi) = (0.0_f64, 40_f64.to_radians());
+    while hi - lo > 1e-12 {
+        let mid = 0.5 * (lo + hi);
+        if 55.0 * mid.det_sin() + 5.0 * mid.det_cos() < 25.0 { lo = mid } else { hi = mid }
+    }
+    let spacing = 40_f64.to_radians() / even as f64;
+    assert!(value <= lo + 1e-9 && value >= lo - spacing - 1e-4, "stopped at {value} rad, the wall at {lo}, the spacing {spacing}");
+    assert!(run(&mut s, "contact.check", json!({}))["collisions"].as_array().unwrap().is_empty());
+}
+
+/// A block 10 x 10 x 10, two of its top edges chamfered, lies flush on a grounded plate and slides 2.6 mm
+/// along x (the even spacing half that) toward a grounded wall 1 mm ahead; 2 mm ahead the plate steps up
+/// half a millimetre. A first stretch longer than the even spacing would end past the step, where the block
+/// is in the plate it rested on at the start and in the wall; the even spacing's first position finds it in
+/// the wall alone, which it was clear of at the start: the drive closes in on the wall, not stopping where
+/// it started.
+#[test]
+fn a_block_resting_on_a_plate_closes_in_on_a_wall_it_meets_within_the_first_even_spacing() {
+    let mut s = Session::default();
+    let plate = ("solid.box", json!({"length": 120, "width": 120, "height": 10, "corner": [-60, -60, 0]}));
+    let step = ("solid.box", json!({"length": 48, "width": 120, "height": 0.5, "corner": [12, -60, 10], "operation": "join"}));
+    part(&mut s, "Plate", &[plate, step]);
+    part(&mut s, "Wall", &[("solid.box", json!({"length": 10, "width": 20, "height": 10, "corner": [11, -10, 10.5]}))]);
+    let block = ("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, -5, 10]}));
+    let chamfer = ("solid.chamfer", json!({"edges": [[0, 0, 20], [5, -5, 20]], "distance": 2}));
+    part(&mut s, "Block", &[block, chamfer]);
+    for (name, grounded) in [("Plate", true), ("Wall", true), ("Block", false)] {
+        let id = occurrence(&s, name);
+        run(&mut s, "occurrence.ground", json!({"occurrence": id, "grounded": grounded}));
+    }
+    jointed(&mut s, "slider", [1.0, 0.0, 0.0], "Plate", "Block");
+    run(&mut s, "contact.create", json!({"occurrences": ["Wall", "Block"]}));
+    assert_eq!(flat_pairs(&s), 0);
+    assert!(run(&mut s, "contact.check", json!({}))["collisions"].as_array().unwrap().is_empty());
+    let (_, even, r) = checks_of(&mut s, "Joint", 2.6);
+    assert_eq!(even, 2);
+    assert!(stopped_by(&r["stopped_by_contact"], "Wall", "Block"), "{r}");
+    let value = s.doc.assembly.joints.iter().find(|j| j.name == "Joint").unwrap().values[0];
+    // Short of it by up to the tolerance of the contact meshes, a thousandth of the block's size (0.017),
+    // not by the even spacing (1.3).
+    assert!((1.0 - 0.02..=1.0 + 1e-9).contains(&value), "stopped at {value}, the wall is 1 ahead");
+    assert!(run(&mut s, "contact.check", json!({}))["collisions"].as_array().unwrap().is_empty());
+}
+
+/// Two 10 mm cubes, the first grounded at the origin, the second at (10.4, 8.4, 0) on a slider along
+/// (-1, 1, 0). The drive moves it 2 mm along -x and 2 mm along y: its corner passes through the grounded
+/// cube's edge from a fifth to four fifths of the way, clear at both ends. The even spacing is half the
+/// way, so checking every even position finds it wherever they fall.
+fn a_corner_clipped_on_a_slider(s: &mut Session) {
+    part(s, "Fixed", &[("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0]}))]);
+    part(s, "Moving", &[("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [10.4, 8.4, 0]}))]);
+    for (name, grounded) in [("Fixed", true), ("Moving", false)] {
+        let id = occurrence(s, name);
+        run(s, "occurrence.ground", json!({"occurrence": id, "grounded": grounded}));
+    }
+    jointed(s, "slider", [-1.0, 1.0, 0.0], "Fixed", "Moving");
+}
+
+/// The cube of [`a_corner_clipped_on_a_slider`] passes into the other for three fifths of the way, longer
+/// than the even spacing: a stretch checked only at its end must not pass over it.
+#[test]
+fn a_corner_clipped_for_longer_than_the_even_spacing_stops_the_drive() {
+    let mut s = Session::default();
+    a_corner_clipped_on_a_slider(&mut s);
+    let (_, even, r) = checks_of(&mut s, "Joint", 2.0 * 2_f64.sqrt());
+    assert_eq!(even, 2);
+    assert!(r["stopped_by_contact"].is_object(), "{r}");
+    // The corner meets the face at x = 10 a fifth of the way; closing in stops short of it by up to the
+    // tolerance of the contact meshes, a thousandth of the cubes' size (0.017 mm, 0.024 along the slider).
+    let value = s.doc.assembly.joints.iter().find(|j| j.name == "Joint").unwrap().values[0];
+    let touch = 0.4 * 2_f64.sqrt();
+    assert!((touch - 0.03..=touch + 1e-6).contains(&value), "stopped at {value}, the cubes touch at {touch}");
+    assert!(run(&mut s, "contact.check", json!({}))["collisions"].as_array().unwrap().is_empty());
+}
+
+/// The slider of [`a_corner_clipped_on_a_slider`] follows an input revolute whose pivot stands 1000 mm off
+/// (a motion link; the input's part is in no contact set): 5 degrees of the input slide the cube the same
+/// way. The pivot's reach makes the even spacing a thirty-seventh of the way, so the cubes move far less
+/// against each other in one spacing than any point could: the pair passes in for many even spacings, and
+/// the drive stops where they touch.
+#[test]
+fn a_corner_clipped_by_a_slow_follower_for_many_even_spacings_stops_the_drive() {
+    let mut s = Session::default();
+    a_corner_clipped_on_a_slider(&mut s);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "Input"}));
+    let pivot = json!({"type": "revolute", "a": {"occurrence": 0, "point": [1000, 0, 0]}, "b": {"occurrence": "Input", "point": [1000, 0, 0]}, "flip": true, "name": "Input Joint"});
+    run(&mut s, "joint.create", pivot);
+    run(&mut s, "joint.motion_link", json!({"a": "Input Joint", "b": "Joint", "ratio": 0.4 * 2_f64.sqrt()}));
+    let (_, even, r) = checks_of(&mut s, "Input Joint", 5.0);
+    assert!(even > 30, "{even}");
+    assert!(r["stopped_by_contact"].is_object(), "{r}");
+    // A fifth of the way, 1 degree, less the tolerance of the contact meshes (0.024 mm along the slider).
+    let value = s.doc.assembly.joints.iter().find(|j| j.name == "Input Joint").unwrap().values[0].to_degrees();
+    assert!((1.0 - 0.05..=1.0 + 1e-6).contains(&value), "stopped at {value} degrees, the cubes touch at 1");
+    assert!(run(&mut s, "contact.check", json!({}))["collisions"].as_array().unwrap().is_empty());
+}
+
+/// An arm on a revolute follows an input revolute 144 times over (a motion link; the input's part is in no
+/// contact set): 5 degrees of the input turn it twice round, through a blocker a quarter turn on. At the
+/// start, half way and at the end the arm stands alike; the drive stops on the blocker.
+#[test]
+fn an_arm_linked_to_turn_twice_round_stops_on_a_blocker_in_its_first_quarter_turn() {
+    let mut s = Session::default();
+    for (name, corner) in [("Arm", [20, -2, -2]), ("Blocker", [-2, 20, -2])] {
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": corner}));
+    }
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "Input", "grounded": false}));
+    for (name, occurrence) in [("Pivot", "Arm"), ("Input Joint", "Input")] {
+        let pivot = json!({"type": "revolute", "a": {"occurrence": 0, "point": [0,0,0]}, "b": {"occurrence": occurrence, "point": [0,0,0]}, "flip": true, "name": name});
+        run(&mut s, "joint.create", pivot);
+    }
+    run(&mut s, "joint.motion_link", json!({"a": "Input Joint", "b": "Pivot", "ratio": 144}));
+    run(&mut s, "contact.create", json!({"occurrences": ["Arm", "Blocker"]}));
+    let result = run(&mut s, "joint.drive", json!({"joint": "Input Joint", "value": "5 deg"}));
+    assert!(result["stopped_by_contact"].is_object(), "{result}");
+    let input = s.doc.assembly.joints.iter().find(|j| j.name == "Input Joint").unwrap().values[0] * 144.0;
+    assert!(input > 60_f64.to_radians() && input < 90_f64.to_radians(), "the arm stopped at {} degrees", input.to_degrees());
+    let arm = solidcraft_doc::apply_point(&solidcraft_doc::joints::occurrence_world(&s.doc, occurrence(&s, "Arm")), Vec3::new(22.0, 0.0, 0.0));
+    assert!(arm.y > 20.0 && arm.x > 2.0, "{arm:?}");
+}
+
+/// A slider passes a row of grounded posts, each a member of the contact set of its own, without meeting
+/// any: of the pairs of the set, only those with the slider move, and a stretch of the drive measures how
+/// far those move, not the pairs of two posts, whose number grows with the square of the posts'.
+#[test]
+fn a_drive_past_a_set_of_many_still_bodies_measures_only_the_pairs_that_move() {
+    let posts = 8;
+    let mut s = Session::default();
+    let mut names = Vec::new();
+    for i in 0..posts {
+        let name = format!("Post{i}");
+        part(&mut s, &name, &[("solid.box", json!({"length": 4, "width": 4, "height": 10, "corner": [15 + 12 * i, 12, 0]}))]);
+        let id = occurrence(&s, &name);
+        run(&mut s, "occurrence.ground", json!({"occurrence": id, "grounded": true}));
+        names.push(name);
+    }
+    part(&mut s, "Slider", &[("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0]}))]);
+    names.push("Slider".to_string());
+    let at = json!({"occurrence": 0, "point": [0, 0, 0], "z": [1, 0, 0]});
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": 0, "b": "Slider", "at": at, "name": "Joint"}));
+    run(&mut s, "contact.create", json!({"occurrences": names}));
+    assert_eq!(ContactGeometry::new(&s).unwrap().pairs.len(), posts * (posts + 1) / 2);
+    super::counts::take_stretches();
+    let (value, stopped) = drive(&mut s, json!(100));
+    let (stretches, measured) = super::counts::take_stretches();
+    assert!(!stopped && (value - 100.0).abs() < 1e-9, "{value}");
+    assert!(stretches > 0);
+    assert_eq!(measured, stretches * posts, "pairs measured in {stretches} stretches");
+}
+
+/// A block pressed into the plate it rests on, a little further each time, stops where it is: the gap
+/// that tells the two are at rest is measured once a drive.
+#[test]
+fn a_part_pressed_into_what_it_rests_on_measures_its_rest_once() {
+    let mut s = Session::default();
+    part(&mut s, "Plate", &[("solid.box", json!({"length": 100, "width": 100, "height": 10, "corner": [0, 0, 0]}))]);
+    part(&mut s, "Block", &[("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [40, 40, 10]}))]);
+    jointed(&mut s, "slider", [0.0, 0.0, 1.0], "Plate", "Block");
+    let (rest, stopped) = drive(&mut s, json!(-5));
+    assert!(stopped && rest.abs() <= 1e-6, "{rest}");
+    for _ in 0..2 {
+        super::counts::take_rests();
+        let (value, stopped) = drive(&mut s, json!(rest - 0.01));
+        assert!(stopped && value == rest, "{value}, at rest at {rest}");
+        assert_eq!(super::counts::take_rests(), 1);
     }
 }
