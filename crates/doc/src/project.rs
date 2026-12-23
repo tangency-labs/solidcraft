@@ -1209,7 +1209,7 @@ fn resolve_uncached(
                 return Err(lost(&format!("sketch curve {curve}")));
             }
         }
-        LinkSource::OnSurface { sketch, curve, body, at, direction, past_edge, whole } => {
+        LinkSource::OnSurface { sketch, curve, body, at, direction, past_edge, whole, fitted_turns } => {
             let ss = st.sketch(*sketch).ok_or_else(|| lost(&format!("sketch {sketch}")))?;
             let ci = ss.sketch.curve_index(curve).ok_or_else(|| lost(&format!("sketch curve {curve}")))?;
             let pts: Vec<Vec3> = ss.sketch.polyline(ci).iter().map(|p| ss.plane.to_world(*p)).collect();
@@ -1228,6 +1228,7 @@ fn resolve_uncached(
                 direction: *direction,
                 past_edge: *past_edge,
                 whole: *whole,
+                fitted_turns: *fitted_turns,
             };
             // Along the normal of the sketch holding the link, or of the curve's own sketch.
             let along = match direction {
@@ -1238,7 +1239,12 @@ fn resolve_uncached(
                 // A solid's face: SMLib's projection of the sketch curve itself.
                 Some(target) => {
                     let segs = ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci));
-                    (wires, exact, cut_at_edge) = projected_wires(target, f, q, ss, &segs, along, size, *past_edge, *whole)?;
+                    let turns_told = match (*whole, *fitted_turns) {
+                        (true, _) => TurnsTold::None,
+                        (false, true) => TurnsTold::OnTheFit,
+                        (false, false) => TurnsTold::WithTheSource,
+                    };
+                    (wires, exact, cut_at_edge) = projected_wires(target, f, q, ss, &segs, along, size, *past_edge, turns_told)?;
                 }
                 // A mesh body has only its triangles: the curve projected onto them.
                 None => {
@@ -1598,6 +1604,19 @@ fn edge_section(body: &crate::ModelBody, e: usize, plane: &Plane) -> Result<Edge
     Ok(EdgeSection::Meets(geom))
 }
 
+/// How the turns a projected curve is cut at ([`first_hits`]) are told: where it runs on past the
+/// face's outline, from the side the projection meets first to the side behind.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TurnsTold {
+    /// On the fitted projection and the curve projected together.
+    WithTheSource,
+    /// On the fitted projection alone, as 0.70.0 did: a turn the fit does not run exactly along is
+    /// missed. Its designs keep the curves it made ([`LinkSource::OnSurface`]'s `fitted_turns`).
+    OnTheFit,
+    /// Not at all, as 0.69.0 and before did: each curve is judged whole (`whole`).
+    None,
+}
+
 /// The sketch segments `segs` of `ss` projected along `normal`, a sketch normal (turned toward
 /// the face) onto the face of `target` at `at` (face `face` of its mesh): SMLib's projection, the side of the face the
 /// projection meets first ([`first_hits`]), the pieces that meet end to end joined into one wire
@@ -1609,8 +1628,7 @@ fn edge_section(body: &crate::ModelBody, e: usize, plane: &Plane) -> Result<Edge
 /// kept, it stands for them. The last value says whether a continuation stopped short of its curve's end, where the
 /// surface could not be continued further (always false without `past_edge`).
 /// Where what stands in front hides all of it, the curve is projected as without `past_edge`,
-/// which keeps it whole. `whole` judges every curve whole, as a link saved before curves were cut
-/// at the face's outline was made.
+/// which keeps it whole. `turns` says how the turns the curves are cut at are told.
 #[allow(clippy::too_many_arguments)]
 fn projected_wires(
     target: &crate::ModelBody,
@@ -1621,7 +1639,7 @@ fn projected_wires(
     normal: Vec3,
     size: f64,
     past_edge: bool,
-    whole: bool,
+    turns: TurnsTold,
 ) -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>, bool)> {
     let from = segs.first().map(|s| ss.plane.to_world(s.start())).unwrap_or(at);
     let toward = if (at - from).dot(normal) < 0.0 { normal * -1.0 } else { normal };
@@ -1632,15 +1650,23 @@ fn projected_wires(
     let smooth =
         |(c, interval): (solidcraft_kernel::api::record::brep::Curve, [f64; 2])| (crate::project3d::without_smooth_joints(&c, tolerance), interval);
     let plain = || -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>)> {
-        let curves = if whole {
-            uncut(crate::kernel::project_onto_face(&target.body, at, &ss.plane, segs, toward)?, &smooth)
-        } else {
-            crate::kernel::project_onto_face_with_turns(&target.body, at, &ss.plane, segs, toward)?
+        let curves = match turns {
+            TurnsTold::WithTheSource => crate::kernel::project_onto_face_with_turns(&target.body, at, &ss.plane, segs, toward)?
                 .into_iter()
                 .map(|t| (smooth((t.curve, t.interval)), t.turns))
-                .collect()
+                .collect(),
+            TurnsTold::OnTheFit | TurnsTold::None => {
+                let mut curves = uncut(crate::kernel::project_onto_face(&target.body, at, &ss.plane, segs, toward)?, &smooth);
+                if let (TurnsTold::OnTheFit, Some(dir)) = (turns, toward.normalized()) {
+                    for ((curve, interval), folds) in &mut curves {
+                        // Turns that could not all be found left the curve whole.
+                        *folds = crate::kernel::projection_folds(curve, *interval, dir).unwrap_or_default();
+                    }
+                }
+                curves
+            }
         };
-        joined_wires(first_hits(target, face, curves, toward, &ss.plane)?, size * 1e-6)
+        joined_wires(first_hits(target, face, curves, toward, &ss.plane, turns == TurnsTold::WithTheSource)?, size * 1e-6)
     };
     if !past_edge {
         let (wires, exact) = plain()?;
@@ -1689,7 +1715,7 @@ fn past_face_wires(
     for piece in crate::kernel::project_past_face(&target.body, at, &ss.plane, segs, toward)? {
         let made = piece.on_face.len();
         let mut kept = Vec::with_capacity(made);
-        for c in first_hits(target, face, uncut(piece.on_face, smooth), toward, &ss.plane)? {
+        for c in first_hits(target, face, uncut(piece.on_face, smooth), toward, &ss.plane, true)? {
             let hidden = hidden_behind(target, face, &c, toward, &ss.plane)?;
             if !hidden {
                 kept.push(c);
@@ -1764,13 +1790,14 @@ fn hidden_behind(
 /// judged on its own, so the half of a line across a whole cylinder that lies behind it is not kept
 /// with the half in front. A curve that comes with no turns is judged whole, and so is one no piece
 /// of which is kept: something hanging in front of the near piece's middle hides that piece, not
-/// the curve.
+/// the curve. `exact` judges each piece on the exact faces as well ([`hidden_behind`]).
 fn first_hits(
     target: &crate::ModelBody,
     face: u32,
     curves: Vec<((solidcraft_kernel::api::record::brep::Curve, [f64; 2]), Vec<f64>)>,
     toward: Vec3,
     source: &Plane,
+    exact: bool,
 ) -> Result<Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])>> {
     let Some(dir) = toward.normalized() else { return Ok(curves.into_iter().map(|(c, _)| c).collect()) };
     let mesh = target.mesh();
@@ -1820,7 +1847,7 @@ fn first_hits(
                 let piece = if forward { [a, b] } else { [b, a] };
                 if first(&curve, piece)? {
                     let piece = (curve.clone(), piece);
-                    if !hidden_behind(target, face, &piece, dir, source)? {
+                    if !(exact && hidden_behind(target, face, &piece, dir, source)?) {
                         kept.push(piece);
                     }
                 }
@@ -7882,6 +7909,7 @@ mod past_edge_tests {
             direction: SurfaceDirection::Curve,
             past_edge,
             whole: false,
+            fitted_turns: false,
         };
         let z_span = |r: &Resolved| {
             assert_eq!(r.wires.len(), 1, "{:?}", r.wires);

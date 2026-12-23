@@ -210,6 +210,18 @@ pub fn project_past_face(body: &Body, face_at: Vec3, plane: &Plane, segs: &[soli
     crate::smlib_sweeps::project_past_face(body, face_at, plane, segs, direction)
 }
 
+/// The parameters inside `interval` where the record curve `curve` (a curve
+/// [`project_onto_face`] made), seen along `direction`, turns back on itself: where it crosses
+/// the outline of the face it lies on, seen that way, from the side the projection meets first to
+/// the side behind. Ascending; a curve whose tangent is not held (a traced intersection) gives
+/// none. Refused when the turns could not all be isolated.
+pub fn projection_folds(curve: &brep::Curve, interval: [f64; 2], direction: Vec3) -> Result<Vec<f64>> {
+    let eval = solidcore_ops::eval_curve::ExactCurve::new(curve).map_err(|_| KernelError::Invalid("projected curve: it does not evaluate".into()))?;
+    let [a, b] = interval;
+    eval.folds_along([a.min(b), a.max(b)], direction)
+        .ok_or_else(|| KernelError::Invalid("projected curve: where it turns behind the face could not be found".into()))
+}
+
 /// A curve [`project_onto_face_with_turns`] made.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Turning {

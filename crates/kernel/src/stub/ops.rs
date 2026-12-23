@@ -1152,6 +1152,16 @@ pub fn projection_hidden(
     refused("projection hidden")
 }
 
+/// The parameters inside `interval` where the record curve `curve` (a curve
+/// [`project_onto_face`] made), seen along `direction`, turns back on itself: where it crosses
+/// the outline of the face it lies on, seen that way.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn projection_folds(_curve: &solidcraft_kernel_api::record::brep::Curve, _interval: [f64; 2], _direction: Vec3) -> Result<Vec<f64>> {
+    refused("projection folds")
+}
+
 /// A projected curve and where it turns back seen along the projection, as the solidcore build's
 /// `Turning`.
 #[derive(Debug, Clone, PartialEq)]
