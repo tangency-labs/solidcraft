@@ -1,0 +1,1 @@
+make: a boundary surface with G1 or G2 whose cross-boundary tangent has a kink where the edge crosses a knot line of the face builds, where its fit was refused; one whose side would need a tolerance over the limit is refused (#37172)
