@@ -8532,7 +8532,7 @@ impl OffsetGeometryCreation {
         let [first, second] = uses;
         let same_tol = 10.0 * self.this_approx_tol_3d;
         let step = 1.0 / MOVED_EDGE_SAMPLES as f64;
-        let mut moved = Vec::with_capacity(MOVED_EDGE_SAMPLES + 1);
+        let mut moved = Vec::new();
         for i in 0..=MOVED_EDGE_SAMPLES {
             let at = i as f64 * step;
             let (point, image) = self.moved_edge_point(k, brep, first, at)?;
@@ -8551,7 +8551,7 @@ impl OffsetGeometryCreation {
             moved.push(image);
         }
         let tol = smos_max(same_tol, FOLLOWING_SHARE * self.offset_distance.abs());
-        let mut follows = Vec::with_capacity(curves.len());
+        let mut follows = Vec::new();
         for curve in curves {
             if curve.is_degenerate(k, EFF_ZERO, None)? {
                 follows.push(false);
