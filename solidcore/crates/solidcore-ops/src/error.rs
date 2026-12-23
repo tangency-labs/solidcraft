@@ -381,10 +381,14 @@ pub enum Error {
     },
     /// An extension that cannot run as far as asked (a weight of the extended surface would
     /// vanish, a pole, an apex or a full turn is reached, or its length there cannot be
-    /// measured to the kernel's stop): the longest distance proved to work, when there is one.
+    /// measured to the kernel's stop; a trimmed face's offset folds or leaves its surface, or
+    /// its grown trim runs past the surface's continuation or across its own outline): the
+    /// longest distance proved to work, when there is one, and why, as the kernel says it.
     TooFar {
         /// The longest distance that works.
         largest: Option<f64>,
+        /// Why the distance is too far.
+        why: ExtendRefusal,
     },
     /// An offset whose distance from its curve, measured at stations along it, strays from the
     /// distance asked by more than the tolerance: the tolerance and the worst found.
@@ -501,6 +505,21 @@ pub enum Error {
     /// one class (`docs/booleans.md` §8). The operation refuses rather than return a body
     /// that keeps or drops a face set wholesale. Status `SM_ERR`.
     LoopLeftOpen(OpenLoop),
+    /// A Boolean operand self-intersects: two non-adjacent faces of that operand (`face_a`,
+    /// `face_b`) cross transversely in their interiors at `at` (the kernel's
+    /// `BooleanFailure::OperandSelfIntersects`). The diagnostic explains a Boolean refusal.
+    /// The face indices are the operand's face indices in the kernel's B-rep. `in_other`
+    /// distinguishes the second operand from the first.
+    OperandSelfIntersects {
+        /// The first crossing face (lower index).
+        face_a: usize,
+        /// The second crossing face (higher index).
+        face_b: usize,
+        /// Whether the self-intersecting operand is the second (`other`) operand.
+        in_other: bool,
+        /// A point on the crossing in model space.
+        at: [f64; 3],
+    },
     /// A Boolean of two manifold solids kept faces that bound no material: every region of
     /// the result is void, so its volume is 0 though faces are left (the kernel's
     /// `BooleanFailure::ResultBoundsNoMaterial`, `solid_result_holds`, solidcraft#31708).
@@ -771,6 +790,7 @@ impl Error {
             Error::AxisNormalToProfile => "AxisNormalToProfile",
             Error::SectionLayersDiffer { .. } => "SectionLayersDiffer",
             Error::LoopLeftOpen(..) => "LoopLeftOpen",
+            Error::OperandSelfIntersects { .. } => "OperandSelfIntersects",
             Error::ResultBoundsNoMaterial => "ResultBoundsNoMaterial",
             Error::Record(..) => "Record",
             Error::Internal(..) => "Internal",
@@ -871,7 +891,7 @@ impl Error {
             }
             Error::RoundsCross { fit, .. } => at_most(*fit, Radius),
             Error::RoomRunsOut { largest, .. } => at_most(Some(*largest), Radius),
-            Error::TooFar { largest } => at_most(*largest, Distance),
+            Error::TooFar { largest, .. } => at_most(*largest, Distance),
             Error::RoundTooSmall { edge, smallest, .. } => {
                 resize(*smallest, Radius, Bound::AtLeast, true, Some(*edge))
             }
@@ -1006,6 +1026,7 @@ impl Error {
             | Error::AxisNormalToProfile
             | Error::SectionLayersDiffer { .. }
             | Error::LoopLeftOpen(..)
+            | Error::OperandSelfIntersects { .. }
             | Error::LawCornerWhereItCloses { .. }
             | Error::Record(..)
             | Error::EdgeNotBlendable { .. }
@@ -2020,7 +2041,9 @@ impl std::fmt::Display for Error {
             Error::PastTolerance { bound } => {
                 write!(f, "the change would move the curve by up to {bound}")
             }
-            Error::TooFar { largest } => write!(f, "too far to extend (largest {largest:?})"),
+            Error::TooFar { largest, why } => {
+                write!(f, "too far to extend ({why:?}, largest {largest:?})")
+            }
             Error::Exception => write!(f, "solidcore raised an internal exception"),
             Error::Invariant {
                 class,
@@ -2069,6 +2092,20 @@ impl std::fmt::Display for Error {
             // one message for both: which a cut reaches first can differ by platform
             Error::LoopLeftOpen(_) => f.write_str(
                 solidcore::error::boolean::BooleanFailure::LOOP_LEFT_OPEN,
+            ),
+            Error::OperandSelfIntersects {
+                face_a,
+                face_b,
+                in_other,
+                at: [x, y, z],
+            } => write!(
+                f,
+                "an operand self-intersects: faces {face_a} and {face_b} of {} cross at ({x:.4}, {y:.4}, {z:.4})",
+                if *in_other {
+                    "the second operand"
+                } else {
+                    "the first operand"
+                },
             ),
             Error::ResultBoundsNoMaterial => f.write_str(
                 solidcore::error::boolean::BooleanFailure::RESULT_BOUNDS_NO_MATERIAL,
@@ -2211,6 +2248,7 @@ fn typed(e: SolidError) -> Error {
     use solidcore::error::boolean::BooleanFailure;
     use solidcore::error::intersect::IntersectFailure;
     use solidcore::error::mass::MassFailure;
+    use solidcore::error::nurbs::{BSplineFailure, NurbsFailure};
     use solidcore::error::primitive::PrimitiveFailure;
     use solidcore::error::{SM_ERR, SM_ERR_NOT_CONVERGING};
     if let Some(d) = e.datum_failure() {
@@ -2296,6 +2334,27 @@ fn typed(e: SolidError) -> Error {
                 reason: BooleanFailure::SCREW_WALL_EDGE_RUN,
             }
         }
+        // an operand self-intersects: two non-adjacent faces cross transversely
+        e if matches!(
+            e.boolean_failure(),
+            Some(BooleanFailure::OperandSelfIntersects { .. })
+        ) =>
+        {
+            match e.boolean_failure() {
+                Some(&BooleanFailure::OperandSelfIntersects {
+                    face_a,
+                    face_b,
+                    in_other,
+                    at,
+                }) => Error::OperandSelfIntersects {
+                    face_a: face_a.index() as usize,
+                    face_b: face_b.index() as usize,
+                    in_other,
+                    at: [at.x, at.y, at.z],
+                },
+                _ => Error::Status(e.sm_status().unwrap_or(SM_ERR)),
+            }
+        }
         // a Boolean whose intersection loop is left open across the cut, by its type
         e if matches!(
             e.boolean_failure(),
@@ -2334,6 +2393,21 @@ fn typed(e: SolidError) -> Error {
             };
             Error::NotOneFoot { found: *found }
         }
+        // The surface builder wraps the sweep routine's refusal. Only this cause
+        // identifies a degree-one path the routine cannot follow (#31048).
+        e if matches!(
+            e.nurbs_failure(),
+            Some(NurbsFailure::BSpline(BSplineFailure::RoutineFailed))
+        ) && matches!(
+            e.cause().and_then(SolidError::nurbs_failure),
+            Some(NurbsFailure::BentLinearTrajectory)
+        ) =>
+        {
+            Error::Refused {
+                operation: e.operation(),
+                reason: NurbsFailure::BENT_LINEAR_TRAJECTORY_REASON,
+            }
+        }
         // a turn about an axis square to the profile, and a loft between sections with different
         // numbers of loops: the kernel names them, so they are not a bare status (#31048)
         e if matches!(
@@ -2349,6 +2423,35 @@ fn typed(e: SolidError) -> Error {
                     Error::SectionLayersDiffer { first, this }
                 }
                 _ => Error::AxisNormalToProfile,
+            }
+        }
+        e if matches!(
+            e.primitive_failure(),
+            Some(
+                PrimitiveFailure::PointNotFinite
+                    | PrimitiveFailure::WireCurveEndpointNotFinite
+                    | PrimitiveFailure::WireCurveLengthNotProved
+                    | PrimitiveFailure::WireCurveTooShort
+                    | PrimitiveFailure::WireHasNoCurves
+                    | PrimitiveFailure::WireNotConnected
+            )
+        ) =>
+        {
+            let reason = match e.primitive_failure() {
+                Some(PrimitiveFailure::PointNotFinite) => "point coordinate is not finite",
+                Some(PrimitiveFailure::WireCurveEndpointNotFinite) => {
+                    "wire curve endpoint is not finite"
+                }
+                Some(PrimitiveFailure::WireCurveLengthNotProved) => {
+                    "wire curve length could not be proved greater than tolerance"
+                }
+                Some(PrimitiveFailure::WireCurveTooShort) => "wire curve is shorter than tolerance",
+                Some(PrimitiveFailure::WireHasNoCurves) => "a wire requires at least one curve",
+                _ => "wire curves do not form a connected chain",
+            };
+            Error::Refused {
+                operation: e.operation(),
+                reason,
             }
         }
         // the kernel's statuses (Upstream, Failed, the refusals the families map further), and any
@@ -3398,11 +3501,26 @@ mod remedy_tests {
             ),
             (Error::PastTolerance { bound: 0.1 }, None),
             (
-                Error::TooFar { largest: Some(4.0) },
+                Error::TooFar {
+                    largest: Some(4.0),
+                    why: ExtendRefusal::PastPole,
+                },
                 Some(closed(4.0, Distance, Bound::AtMost, None)),
             ),
-            (Error::TooFar { largest: None }, SOME_SIZE),
-            (Error::TooFar { largest: Some(0.0) }, None),
+            (
+                Error::TooFar {
+                    largest: None,
+                    why: ExtendRefusal::Folds,
+                },
+                SOME_SIZE,
+            ),
+            (
+                Error::TooFar {
+                    largest: Some(0.0),
+                    why: ExtendRefusal::OverATurn,
+                },
+                None,
+            ),
             (
                 Error::RoundTooSmall {
                     edge: 3,
@@ -3474,6 +3592,15 @@ mod remedy_tests {
                     needed: 0.1,
                     limit: 0.01,
                 }),
+                None,
+            ),
+            (
+                Error::OperandSelfIntersects {
+                    face_a: 24,
+                    face_b: 35,
+                    in_other: false,
+                    at: [15.1415, -2.5903, 2.0],
+                },
                 None,
             ),
             // a Boolean of solids keeping faces with every region void: the kernel's fault
@@ -3763,7 +3890,7 @@ mod remedy_tests {
         }
     }
 
-    /// Each variant's remedy, as its doc comment says; the rows name all 75 variants.
+    /// Each variant's remedy, as its doc comment says; the rows name all 76 variants.
     #[test]
     fn every_variant_says_what_to_do_about_it() {
         let rows = rows();
@@ -3774,7 +3901,7 @@ mod remedy_tests {
             .iter()
             .map(|(e, _)| std::mem::discriminant(e))
             .collect();
-        assert_eq!(variants.len(), 75);
+        assert_eq!(variants.len(), 76);
     }
 
     /// A variant that carries the kernel's kind has that kind's remedy, whatever the kind.
