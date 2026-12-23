@@ -1393,6 +1393,7 @@ pub(super) fn read_left_out_bodies_with_repairs(
                             &other_bodies,
                             &f.link_faces,
                             &faces,
+                            None,
                         );
                         f.body_names = out.body_names;
                         if !f.link_threads.is_empty() {
@@ -5694,6 +5695,9 @@ struct ApplyContext<'a> {
     rebind_queue: &'a mut Vec<(usize, u64, Option<std::sync::Arc<solidcraft_doc::ModelState>>)>,
     /// The links whose design has images on faces, to attach once the model has their bodies.
     image_queue: &'a mut Vec<(u64, ImagesOnFaces)>,
+    /// The bodies the linked designs renamed ([`RealignedBodies::renamed`]), as (link's slot,
+    /// Import feature, renames): renamed here once the refresh has them.
+    rename_queue: &'a mut Vec<(usize, u64, Vec<(usize, String)>)>,
     tie_queue: &'a mut Vec<(usize, String, Vec<TieNumberedJointSide>)>,
     realigned_features: &'a mut std::collections::HashSet<u64>,
     post_entries: &'a mut Vec<PostRefreshEntry>,
@@ -5836,6 +5840,13 @@ fn apply_evaluated_link(
         None
     };
     let new_source_names = eval.body_names.clone();
+    let built = built_link_bodies(ctx.s, link.feature);
+    let import = ctx.kept_imports.last().cloned();
+    let same_place = |old: usize, new: usize| {
+        let was = built.as_ref().and_then(|(state, slots)| state.bodies.get(*slots.get(&old)?));
+        let now = import.as_ref().and_then(|import| import.bodies.get(new));
+        was.zip(now).is_some_and(|(was, now)| same_place(&was.body, &now.body))
+    };
     if let Some(f) = ctx.s.doc_mut().feature_mut(link.feature) {
         if !same {
             if old_names.is_empty() {
@@ -5870,8 +5881,12 @@ fn apply_evaluated_link(
                     &other_bodies,
                     &f.link_faces,
                     &eval.faces,
+                    link.step_names.is_none().then_some(&same_place),
                 );
                 f.body_names = out.body_names;
+                if !out.renamed.is_empty() {
+                    ctx.rename_queue.push((slot, link.feature, out.renamed));
+                }
                 realigned = Some((out.inherited, out.removed));
             }
             f.kind = eval.kind;
@@ -6291,6 +6306,7 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
     let mut kept_imports: Vec<std::sync::Arc<solidcraft_kernel::StepImport>> = Vec::new();
     let mut rebind_queue: Vec<(usize, u64, Option<std::sync::Arc<solidcraft_doc::ModelState>>)> = Vec::new();
     let mut image_queue: Vec<(u64, ImagesOnFaces)> = Vec::new();
+    let mut rename_queue: Vec<(usize, u64, Vec<(usize, String)>)> = Vec::new();
     let mut tie_queue: Vec<(usize, String, Vec<TieNumberedJointSide>)> = Vec::new();
     let mut realigned_features: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let mut post_entries: Vec<PostRefreshEntry> = Vec::new();
@@ -6421,6 +6437,7 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
                     kept_imports: &mut kept_imports,
                     rebind_queue: &mut rebind_queue,
                     image_queue: &mut image_queue,
+                    rename_queue: &mut rename_queue,
                     tie_queue: &mut tie_queue,
                     realigned_features: &mut realigned_features,
                     post_entries: &mut post_entries,
@@ -6595,6 +6612,7 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
                     kept_imports: &mut kept_imports,
                     rebind_queue: &mut rebind_queue,
                     image_queue: &mut image_queue,
+                    rename_queue: &mut rename_queue,
                     tie_queue: &mut tie_queue,
                     realigned_features: &mut realigned_features,
                     post_entries: &mut post_entries,
@@ -6706,7 +6724,14 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
             }
         }
     }
-    let doc_after_refresh = if rebind_modified_doc || any_tree_needs_refresh { s.doc.clone() } else { doc_after_first_refresh };
+    // A body the linked design renamed takes the new name here too, and so does all that refers to
+    // it: the features, properties and drawings of this design (#36544).
+    let renames_bodies = !rename_queue.is_empty();
+    for (slot, feature, renamed) in rename_queue {
+        let target = |at: usize| renamed.iter().find(|(k, _)| *k == at).map(|(_, name)| name.as_str());
+        rename_linked_slots(s, cmd, feature, target, &mut link_warnings[slot]);
+    }
+    let doc_after_refresh = if rebind_modified_doc || any_tree_needs_refresh || renames_bodies { s.doc.clone() } else { doc_after_first_refresh };
 
     let (mut updated, mut unchanged): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
     let mut settled = false;
@@ -7177,6 +7202,10 @@ struct RealignedBodies {
     old_slots: Vec<Option<usize>>,
     /// Number of new slots matched to surviving old slots (`0` means no body survived by name).
     matched_count: usize,
+    /// The bodies the linked design renamed, as (slot, new source name). `body_names` still has
+    /// the names they have here, for the caller to rename with all that refers to them. A body
+    /// renamed here is not listed: it keeps that name. Only with `same_place`.
+    renamed: Vec<(usize, String)>,
 }
 
 /// [`realign_linked_bodies_with_records`] by names alone (no new records, no face names).
@@ -7208,6 +7237,7 @@ fn realign_linked_bodies(
         other_bodies,
         &[],
         &[],
+        None,
     )
 }
 
@@ -7229,28 +7259,28 @@ fn record_names(records: Option<&solidcraft_kernel::ImportRecords>) -> Vec<&str>
     records.map_or_else(Vec::new, |r| r.bodies.iter().map(|b| b.name.as_str()).collect())
 }
 
-/// For each body of a linked design's new version, the body of the old version that is the same
-/// body, told by the names the design gives their faces (`old_faces` / `new_faces`, by body).
-/// Those names hold the numbers of the design's features, so they follow a body whatever name or
-/// numbered suffix it has now. A pair is kept when each body is the other's best match on face
-/// names that only one body has on each side, and both bodies' names are the same but for such
-/// a suffix: two unrelated designs number their features alike, so their faces alone prove
-/// nothing. For the same reason a pair yields to an exact name still carried by an unpaired body
-/// on the other side, unless the design's own name for the body (`old_raw` / `new_raw`, as its
-/// records hold it) is the same on both and no other body's: that number passed to it when a body
-/// before it was deleted. Nothing is paired where either side has no face names.
-fn same_bodies_by_faces(
-    old_faces: &[Vec<String>],
-    new_faces: &[Vec<String>],
-    old_source: &[String],
-    new_names: &[String],
-    old_raw: &[&str],
-    new_raw: &[&str],
-) -> Vec<Option<usize>> {
+/// The state the linked Import `feature` was last built to, with where in it the body of each of
+/// the feature's name slots is.
+fn built_link_bodies(s: &Session, feature: u64) -> Option<(std::sync::Arc<solidcraft_doc::ModelState>, std::collections::HashMap<usize, usize>)> {
+    let state = s.model.result(feature).filter(|r| r.error.is_none() && !r.skipped && !r.stale)?.state.clone();
+    let made: Vec<usize> = state.bodies.iter().enumerate().filter(|(_, b)| b.feature == feature).map(|(i, _)| i).collect();
+    let slots = s.doc.feature(feature)?.body_name_slots(made.len()).into_iter().zip(made).collect();
+    Some((state, slots))
+}
+
+/// Whether the exact boxes of two versions of a linked body overlap: a body edited in its design
+/// is still about where it was. No, when either has no exact box.
+fn same_place(was: &solidcraft_kernel::Body, now: &solidcraft_kernel::Body) -> bool {
+    let (Ok(a), Ok(b)) = (was.exact_bounds(), now.exact_bounds()) else { return false };
+    [(a.min.x, a.max.x, b.min.x, b.max.x), (a.min.y, a.max.y, b.min.y, b.max.y), (a.min.z, a.max.z, b.min.z, b.max.z)]
+        .iter()
+        .all(|(a_min, a_max, b_min, b_max)| a_min <= b_max && b_min <= a_max)
+}
+
+/// For each body of `new_faces`, the body of `old_faces` it shares the most face names with, when
+/// each is the other's best match on the names that only one body has on each side.
+fn bodies_sharing_faces(old_faces: &[Vec<String>], new_faces: &[Vec<String>]) -> Vec<Option<usize>> {
     use std::collections::{HashMap, HashSet};
-    if old_faces.len() != old_source.len() || new_faces.len() != new_names.len() || old_faces.is_empty() || new_faces.is_empty() {
-        return Vec::new();
-    }
     // Each face name to the one body that has it; `None` when several do.
     fn owners(faces: &[Vec<String>]) -> HashMap<&str, Option<usize>> {
         let mut owner: HashMap<&str, Option<usize>> = HashMap::new();
@@ -7279,14 +7309,44 @@ fn same_bodies_by_faces(
         if leaders.next().is_some() { None } else { first }
     }
     let (old_owner, new_owner) = (owners(old_faces), owners(new_faces));
-    let mut pairs: Vec<Option<usize>> = new_faces
+    new_faces
         .iter()
         .enumerate()
         .map(|(j, names)| {
             let k = best(names, j, &new_owner, &old_owner)?;
-            let back = best(&old_faces[k], k, &old_owner, &new_owner);
+            (best(&old_faces[k], k, &old_owner, &new_owner) == Some(j)).then_some(k)
+        })
+        .collect()
+}
+
+/// For each body of a linked design's new version, the body of the old version that is the same
+/// body, told by the names the design gives their faces (`old_faces` / `new_faces`, by body).
+/// Those names hold the numbers of the design's features, so they follow a body whatever name or
+/// numbered suffix it has now. A pair is kept when each body is the other's best match on face
+/// names that only one body has on each side, and both bodies' names are the same but for such
+/// a suffix: two unrelated designs number their features alike, so their faces alone prove
+/// nothing. For the same reason a pair yields to an exact name still carried by an unpaired body
+/// on the other side, unless the design's own name for the body (`old_raw` / `new_raw`, as its
+/// records hold it) is the same on both and no other body's: that number passed to it when a body
+/// before it was deleted. Nothing is paired where either side has no face names.
+fn same_bodies_by_faces(
+    old_faces: &[Vec<String>],
+    new_faces: &[Vec<String>],
+    old_source: &[String],
+    new_names: &[String],
+    old_raw: &[&str],
+    new_raw: &[&str],
+) -> Vec<Option<usize>> {
+    use std::collections::HashSet;
+    if old_faces.len() != old_source.len() || new_faces.len() != new_names.len() || old_faces.is_empty() || new_faces.is_empty() {
+        return Vec::new();
+    }
+    let mut pairs: Vec<Option<usize>> = bodies_sharing_faces(old_faces, new_faces)
+        .into_iter()
+        .enumerate()
+        .map(|(j, pair)| {
             let family = name_family(&new_names[j]);
-            (back == Some(j) && !family.is_empty() && family == name_family(&old_source[k])).then_some(k)
+            pair.filter(|k| !family.is_empty() && family == name_family(&old_source[*k]))
         })
         .collect();
     let only = |names: &[&str], name: &str| names.iter().filter(|n| **n == name).count() == 1;
@@ -7335,6 +7395,10 @@ fn same_bodies_by_faces(
 /// whatever its name ([`same_bodies_by_faces`]): a numbered name (`Pin (2)`) that passed to
 /// another body in the design doesn't take this body's assembly name, overrides and baseline
 /// with it. The rest match by source name, then by the raw solid name in `new_records`.
+///
+/// `same_place` is given when the link reads the design it read before: whether an old and a new
+/// body (by slot) overlap. A body left unmatched is then a renamed one when its faces and its
+/// place say so ([`RealignedBodies::renamed`]).
 #[allow(clippy::too_many_arguments)]
 fn realign_linked_bodies_with_records(
     old_source_names: &[String],
@@ -7350,6 +7414,7 @@ fn realign_linked_bodies_with_records(
     other_bodies: &std::collections::HashSet<String>,
     old_faces: &[Vec<String>],
     new_faces: &[Vec<String>],
+    same_place: Option<&dyn Fn(usize, usize) -> bool>,
 ) -> RealignedBodies {
     let parsed_source: Option<Vec<String>>;
     let old_source: Option<&[String]> = if !old_source_names.is_empty() && old_source_names.len() == old_names.len() {
@@ -7373,6 +7438,7 @@ fn realign_linked_bodies_with_records(
             removed: Vec::new(),
             old_slots: (0..new_names.len()).map(Some).collect(),
             matched_count: new_names.len(),
+            renamed: Vec::new(),
         };
     }
 
@@ -7398,6 +7464,7 @@ fn realign_linked_bodies_with_records(
             removed: Vec::new(),
             old_slots: (0..new_names.len()).map(Some).collect(),
             matched_count: 0,
+            renamed: Vec::new(),
         };
     }
 
@@ -7483,6 +7550,36 @@ fn realign_linked_bodies_with_records(
         }
     }
 
+    // Pass 1c: the design a link reads again may have renamed a body. A name that went and a name
+    // that came are one body when their faces pair them and they are in the same place: the
+    // names alone could be a deleted body's and a new one's. With fewer bodies than before, some
+    // were deleted, and no name that went is taken for a renamed one.
+    let mut renamed = Vec::new();
+    if let Some(same_place) = same_place
+        && let Some(src) = old_source
+        && old_faces.len() == src.len()
+        && new_faces.len() == new_names.len()
+        && new_names.len() >= src.len()
+        && matches.iter().any(Option::is_none)
+    {
+        for (j, pair) in bodies_sharing_faces(old_faces, new_faces).into_iter().enumerate() {
+            if let Some(k) = pair
+                && matches[j].is_none()
+                && !claimed.contains(&k)
+                && !new_names[j].is_empty()
+                && !old_names[k].is_empty()
+                && same_place(k, j)
+            {
+                claimed.insert(k);
+                claimed_names.insert(old_names[k].clone());
+                matches[j] = Some((k, Some(old_names[k].clone())));
+                if name_family(&old_names[k]) == name_family(&src[k]) {
+                    renamed.push((j, new_names[j].clone()));
+                }
+            }
+        }
+    }
+
     // Pass 2: assign surviving bodies their effective names and baselines; give unmatched new
     // bodies a fresh baseline and a name that cannot collide with any prior assembly name
     // (including removed bodies' local names) or another feature's body.
@@ -7530,7 +7627,7 @@ fn realign_linked_bodies_with_records(
         Vec::new()
     };
 
-    RealignedBodies { body_names: next_names, inherited: next_inherited, removed, old_slots: old_slot_map, matched_count: claimed.len() }
+    RealignedBodies { body_names: next_names, inherited: next_inherited, removed, old_slots: old_slot_map, matched_count: claimed.len(), renamed }
 }
 
 /// Map each non-empty name that appears exactly once in `names` to its slot index.
@@ -7810,13 +7907,9 @@ impl RelinkRecords {
     }
 }
 
-/// `names: "sync"`: the linked bodies, by position, take the names the new source gives them,
-/// through the rename `body.rename` does, so the materials, appearances and later features that
-/// name a body follow it. A body whose new name another body has takes the first free
-/// `name (2)`, `name (3)`…, as Insert Design names it, and is reported. The linked feature takes
-/// the source design's name when it still has the component's (the pair Insert Design makes); the
-/// component keeps its name.
-fn sync_names(s: &mut Session, comp: u64, feature: u64, source_name: &str, source: &[String], warnings: &mut Vec<String>) {
+/// Rename the bodies of the linked Import `feature` that are still in the model to the name
+/// `target` gives their slot, with all that refers to them, as `body.rename` does.
+fn rename_linked_slots<'a>(s: &mut Session, cmd: &str, feature: u64, target: impl Fn(usize) -> Option<&'a str>, warnings: &mut Vec<String>) {
     // The feature's own build result names every body it made, in build order, which is what the
     // stored name slots follow; a later feature may have removed some of them from the model.
     let made: Vec<String> =
@@ -7828,13 +7921,23 @@ fn sync_names(s: &mut Session, comp: u64, feature: u64, source_name: &str, sourc
         .zip(slots)
         .filter(|(name, _)| alive.contains(name))
         .filter_map(|(old, slot)| {
-            let target = source.get(slot).map(|n| n.trim()).filter(|n| !n.is_empty())?;
+            let target = target(slot).map(str::trim).filter(|n| !n.is_empty())?;
             (old != target).then(|| (old.clone(), slot, target.to_string()))
         })
         .collect();
-    // Syncing linked bodies' names doesn't move a body local history removed (#28147); apply
-    // all accepted renames in a single pass and refresh inside rename_import_bodies_batch.
-    super::browser::rename_import_bodies_batch(s, "component.relink", feature, &candidates, warnings);
+    // One pass and one refresh for all accepted renames.
+    super::browser::rename_import_bodies_batch(s, cmd, feature, &candidates, warnings);
+}
+
+/// `names: "sync"`: the linked bodies, by position, take the names the new source gives them,
+/// through the rename `body.rename` does, so the materials, appearances and later features that
+/// name a body follow it. A body whose new name another body has takes the first free
+/// `name (2)`, `name (3)`…, as Insert Design names it, and is reported. The linked feature takes
+/// the source design's name when it still has the component's (the pair Insert Design makes); the
+/// component keeps its name.
+fn sync_names(s: &mut Session, comp: u64, feature: u64, source_name: &str, source: &[String], warnings: &mut Vec<String>) {
+    // Syncing linked bodies' names doesn't move a body local history removed (#28147).
+    rename_linked_slots(s, "component.relink", feature, |slot| source.get(slot).map(String::as_str), warnings);
     let name = source_name.trim();
     let own = s.doc.components.iter().find(|c| c.id == comp).map(|c| c.name.clone());
     let taken = s.doc.features.iter().any(|f| f.name == name && f.id != feature);
@@ -8721,6 +8824,7 @@ fn take_design(
                 &other_bodies,
                 &f.link_faces,
                 &faces,
+                None,
             );
             // With `names: "keep"` (default), if the body count is unchanged and no surviving body
             // matched by source name (e.g. relinking a single-body part to another part), leave
