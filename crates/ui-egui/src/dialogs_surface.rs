@@ -1477,7 +1477,8 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
         Surf::Extrude { distance, direction, to_object, to_next, to_offset, taper, taper_present, start, .. } => {
             need(0, "profiles or curves to extrude")?;
             let mut p = sheet_picks(app, items(inputs, 0))?;
-            crate::dialogs::put(&mut p, &[("start_offset", start)]);
+            // Sent empty too: an edit that leaves it out keeps the stored offset.
+            p["start_offset"] = json!(start.trim());
             if *to_next {
                 p["to_next"] = json!(true);
                 p["direction"] = json!(if *direction == 2 { "negative" } else { "positive" });

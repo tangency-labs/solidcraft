@@ -5479,8 +5479,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     let stored_length = |e: &solidcraft_doc::Expr| {
         if millimetres && solidcraft_doc::expr::is_bare_number(e) { json!(format!("{} mm", e.trim())) } else { json!(e) }
     };
-    // The Surface Extrude window has no start offset to show or send, so an edit that names
-    // none keeps the stored one instead of moving the walls back to the sketch plane. An edit
+    // An edit of a Surface Extrude that names no start offset (a script's; the window sends an
+    // empty one for none) keeps the stored one instead of
+    // moving the walls back to the sketch plane. An edit
     // that names one still replaces it.
     if let FeatureKind::SurfaceExtrude { extent, .. } = &old.kind
         && cid == "surface.extrude"
