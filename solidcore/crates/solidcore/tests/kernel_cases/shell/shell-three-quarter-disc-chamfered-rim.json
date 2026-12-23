@@ -163,7 +163,9 @@
   "method": "at the radius r the solid's section is 3/4 pi r^2 and the cavity's S(r) = 3/4 pi r^2 - (t sqrt(r^2 - t^2) + r^2 asin(t/r)) - t^2, the disc less the quadrant with its corner at (-t, -t), t = 1. The cavity runs from t to 11.5 up; its radius is 29 to where the chamfer's line r + z = 41.5, moved in t, meets it, at z = 41.5 - sqrt 2 - 29, and follows the line r = 41.5 - sqrt 2 - z from there. V = 3/4 pi (30^2 11.5 + (30^2 + 30 29 + 29^2)/3) less the integral of S over z",
   "shells": 2,
   "source": "analytic",
-  "sources": [],
+  "sources": [
+   "tangency-labs/solidcraft#37667"
+  ],
   "volume_mm3": 6261.787510372669,
   "what": "three quarters of a disc (r 30, 12.5 high), one rim chamfered 1, hollowed closed with a wall of 1: the chamfer's cone, read off its net, is off its label by more than one iso's rounding, and was refused the extension the shell needs, so the shell was refused at face 2"
  },
@@ -197,7 +199,9 @@
   "refused_with": null,
   "status": "pass"
  },
- "sources": [],
+ "sources": [
+  "tangency-labs/solidcraft#37667"
+ ],
  "traced_ops": [
   "revolve",
   "tagged",
