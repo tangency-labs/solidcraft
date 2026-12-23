@@ -2296,6 +2296,24 @@ pub(crate) fn built_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> 
                     let text = tr!(app, "ui.weld.notice.concavity_past_standard", throat = &throat, size = &size, source = source);
                     Some(WeldNotice { kind: NoticeKind::Warn, message: "ui.weld.notice.concavity_past_standard", text: Some(text), action: None })
                 }
+                "stack_differs" => {
+                    let word = |name: &str| told.words.iter().find(|(n, _)| *n == name).map(|(_, w)| w.as_str());
+                    let (sheets, first) = (word("sheets")?, word("first")?);
+                    let number = |name: &str| value(name).map(|v| format!("{v:.0}"));
+                    let (spot, count) = (number("spot")?, number("count")?);
+                    let (first_spot, first_count) = (number("first_spot")?, number("first_count")?);
+                    let text = tr!(
+                        app,
+                        "ui.weld.notice.stack_differs",
+                        spot = &spot,
+                        sheets = sheets,
+                        count = &count,
+                        first_spot = &first_spot,
+                        first = first,
+                        first_count = &first_count
+                    );
+                    Some(WeldNotice { kind: NoticeKind::Warn, message: "ui.weld.notice.stack_differs", text: Some(text), action: None })
+                }
                 "angle_outside_standard" => {
                     let source = told.words.iter().find(|(n, _)| *n == "source").map(|(_, w)| w.as_str())?;
                     let [degrees, least, most] = [value("degrees")?, value("least")?, value("most")?].map(|v| format!("{v:.0}"));

@@ -18139,6 +18139,55 @@ fn spandrel(r: f64) -> (f64, f64) {
     )
 }
 
+/// The top and front of a box share one edge. The app supplies that edge alone
+/// (#36397). The other six edges of the two faces remain sharp, though four
+/// shorten by the radius. Test interior points clear of those shortened ends.
+#[test]
+fn one_shared_edge_round_leaves_the_other_six_boundaries_sharp() {
+    all_fixes();
+    for ([x, y, z], radius) in [([30.0; 3], 3.0), ([40.0, 30.0, 10.0], 2.0)] {
+        let body = make_box([0.0; 3], [x, y, z]).unwrap();
+        let pick = [x / 2.0, 0.0, z];
+        let edge = edge_at(&body, pick);
+        blend(
+            &body,
+            Blend::Round,
+            &[edge],
+            &[radius],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        body.check_solid().unwrap();
+        let expected = x * y * z - x * spandrel(radius).0;
+        assert!((volume(&body) - expected).abs() < 1e-6);
+        let (record, order) = body.to_record().unwrap();
+        assert_eq!(record.faces.len(), 7);
+        let planar = |face| body.face_plane_normal(&order, face).unwrap().is_some();
+        assert_eq!((0..7).filter(|&i| planar(i)).count(), 6);
+        let query = solidcore_ops::query::Query::new(&record);
+        let sharp = |[a, b, c]: [f64; 3]| {
+            let p = solidcore_record::Vec3::new(a, b, c);
+            (0..record.edges.len()).any(|i| {
+                query.edge_distance(i, p, 1e-8).is_some_and(|d| d < 1e-7)
+                    && solidcore_ops::datum::edge_line(&record, i).is_ok()
+                    && matches!(query.edge_faces(i).as_slice(), [f, g] if planar(*f) && planar(*g))
+            })
+        };
+        assert!(!sharp(pick));
+        for p in [
+            [0.0, y / 2.0, z],
+            [x, y / 2.0, z],
+            [x / 2.0, y, z],
+            [0.0, 0.0, z / 2.0],
+            [x, 0.0, z / 2.0],
+            [x / 2.0, 0.0, 0.0],
+        ] {
+            assert!(sharp(p), "expected a sharp edge at {p:?}");
+        }
+    }
+}
+
 /// Resize the round made at native faces `made` of `b` (the first picked) to `r`, checked as a
 /// closed valid solid: its volume, and how many faces the chain held.
 fn resized(b: &Body, made: &[usize], r: f64) -> (f64, usize, usize) {

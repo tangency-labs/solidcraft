@@ -527,19 +527,88 @@ fn left_out(s: &mut Session, reason: &str) {
     assert!(t.doc.configs.is_empty(), "the table is left out whole");
 }
 
+/// A text parameter the export leaves out (it reads a parameter the script does not create) is no
+/// column for the replay to configure: the table is left out whole, as for any such column.
 #[test]
-fn a_column_for_a_text_parameter_leaves_the_table_out() {
+fn a_column_for_a_text_parameter_the_script_leaves_out_leaves_the_table_out() {
     let mut s = Session::default();
     plate(&mut s);
-    // The script does not create text parameters, so a replay would have no `Label` to configure.
     s.doc_mut().text_params.push(solidcraft_doc::text_params::TextParam {
-        name: "Label".into(),
-        text: "Plate".into(),
+        name: "Full".into(),
+        text: "'x' + number(ghost, 0)".into(),
         comment: String::new(),
-        built: false,
+        built: true,
     });
+    run(&mut s, "config.configure", json!({"params": ["Full"]}));
+    let r = run(&mut s, "timeline.export_script", json!({}));
+    let omitted = r["omitted"].to_string();
+    assert!(omitted.contains("text parameters built from a parameter the script does not create (Full)"), "{r}");
+    assert!(omitted.contains("configurations (") && omitted.contains("parameter `Full`"), "{r}");
+    let t = replay(&r["script"]);
+    assert!(t.doc.configs.is_empty(), "the table is left out whole");
+}
+
+/// Text parameters replay as `parameters.add` steps: their text (quoted, built from a number and
+/// another text), comment and favourite, the sketch text that reads one, and a configuration
+/// column that sets one. A favourite text parameter used to break the replay at its
+/// `parameters.favorite` step ("unknown parameter"), and a column for one left the table out.
+#[test]
+fn text_parameters_replay() {
+    let mut s = Session::default();
+    plate(&mut s);
+    run(&mut s, "parameters.add", json!({"name": "Label", "expression": "TAG-1", "unit": "text", "comment": "tag", "favorite": true}));
+    run(&mut s, "parameters.add", json!({"name": "Quoted", "expression": "' spaced '", "unit": "text"}));
+    run(&mut s, "parameters.add", json!({"name": "Full", "expression": "Label + '-' + number(w, 0)", "unit": "text"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Words"}));
+    run(&mut s, "sketch.text", json!({"text_expression": "Full", "at": [0, 0], "height": "5 mm"}));
+    run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "config.configure", json!({"params": ["Label"]}));
-    left_out(&mut s, "parameter `Label`");
+    run(&mut s, "config.row", json!({"name": "A", "values": {"param:Label": "TAG-2"}}));
+    let r = run(&mut s, "timeline.export_script", json!({}));
+    assert_eq!(r["omitted"], json!([]), "{r}");
+    let mut t = replay(&r["script"]);
+    assert_eq!(t.doc.text_params, s.doc.text_params);
+    assert_eq!(t.doc.favorites, s.doc.favorites);
+    assert_eq!(t.doc.features, s.doc.features);
+    assert_eq!(t.doc.configs.columns, s.doc.configs.columns);
+    assert_eq!(t.doc.configs.rows.iter().map(|r| &r.name).collect::<Vec<_>>(), s.doc.configs.rows.iter().map(|r| &r.name).collect::<Vec<_>>());
+    run(&mut t, "config.activate", json!({"row": "A"}));
+    run(&mut s, "config.activate", json!({"row": "A"}));
+    assert_eq!(t.doc.text_params, s.doc.text_params);
+    assert_eq!(t.doc.features, s.doc.features);
+}
+
+/// Replays `s`'s script and checks that nothing was left out and the parameters came back.
+#[track_caller]
+fn replays_its_parameters(s: &mut Session) {
+    let r = run(s, "timeline.export_script", json!({}));
+    assert_eq!(r["omitted"], json!([]), "{r}");
+    let t = replay(&r["script"]);
+    assert_eq!(t.doc.text_params, s.doc.text_params);
+    assert_eq!(t.doc.favorites, s.doc.favorites);
+    assert_eq!(t.doc.user_parameter_groups, s.doc.user_parameter_groups);
+    assert_eq!(t.doc.features, s.doc.features);
+}
+
+#[test]
+fn a_text_parameter_in_a_namespace_replays_after_its_namespace() {
+    // The namespace holds nothing but the text parameter.
+    let mut s = Session::default();
+    plate(&mut s);
+    run(&mut s, "parameters.group.create", json!({"name": "Board", "namespace": true}));
+    run(&mut s, "parameters.add", json!({"name": "Board.tag", "expression": "A-1", "unit": "text", "favorite": true}));
+    replays_its_parameters(&mut s);
+
+    // It holds a number and a built text that reads it, and a sketch text reads that one.
+    let mut s = Session::default();
+    plate(&mut s);
+    run(&mut s, "parameters.group.create", json!({"name": "Board", "namespace": true}));
+    run(&mut s, "parameters.add", json!({"name": "Board.pins", "expression": "8", "unit": ""}));
+    run(&mut s, "parameters.add", json!({"name": "Board.tag", "expression": "'P' + number(Board.pins, 0)", "unit": "text"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Words"}));
+    run(&mut s, "sketch.text", json!({"text_expression": "Board.tag", "at": [0, 0], "height": "5 mm"}));
+    run(&mut s, "sketch.finish", json!({}));
+    replays_its_parameters(&mut s);
 }
 
 #[test]
