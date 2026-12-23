@@ -530,7 +530,6 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    /// The mass of a body in its component's frame, independent of export mesh quality.
     /// The collider of body `body` (`b` in the design), as its collision shape asks: its mesh's
     /// convex hull (`auto` and `mesh`: a moving body collides convex), its bounding box or sphere,
     /// or none. A cylinder is written as the hull, with a warning.
@@ -561,6 +560,7 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// The mass of a body in its component's frame, independent of export mesh quality.
     fn add_mass(&mut self, b: &ExportBody, mass: &Option<Result<Option<BodyMass>, String>>, component: u64) {
         match mass {
             Some(Ok(Some(mp))) => self.masses.entry(component).or_default().push(*mp),
@@ -894,7 +894,14 @@ impl<'a> Builder<'a> {
                 }
                 if self.physics {
                     self.add_mass(b, &part.mass, owner);
-                    self.add_collider(b, &id, part.collision)?;
+                    if part.closed || !hull_of_mesh(part.collision) {
+                        self.add_collider(b, &id, part.collision)?;
+                    } else {
+                        self.warnings.push(format!(
+                            "{}: not a closed solid: it has no collision (a box, sphere or cylinder can be chosen with body.collision)",
+                            clean(&b.name).unwrap_or_else(|| "a body".into())
+                        ));
+                    }
                 }
                 list.push(id);
             }
@@ -1455,6 +1462,12 @@ impl<'a> Builder<'a> {
         self.ir.model.tessellations.push(t);
         Ok(())
     }
+}
+
+/// Whether a body of collision shape `shape` collides as its mesh's hull because no shape was
+/// chosen for it: an open surface would fill the space it stands around, so it has none.
+fn hull_of_mesh(shape: solidcraft_doc::CollisionShape) -> bool {
+    matches!(shape, solidcraft_doc::CollisionShape::Auto | solidcraft_doc::CollisionShape::Mesh)
 }
 
 pub(crate) use crate::cadir::write_body;

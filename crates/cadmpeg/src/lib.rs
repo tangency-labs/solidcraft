@@ -630,6 +630,8 @@ pub struct Part {
     pub mass: Option<Result<Option<BodyMass>, String>>,
     /// What it is to a simulator (`body.collision`).
     pub collision: solidcraft_doc::CollisionShape,
+    /// Whether it is a closed solid: an open surface has no inside to collide with.
+    pub closed: bool,
 }
 
 /// A placement of a component in another (or in the design).

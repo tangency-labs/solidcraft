@@ -4196,9 +4196,14 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
                     };
                     out.push(("joint.limits".into(), p));
                 }
-                let saved = app.session.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.dynamics.as_slice()).unwrap_or_default();
+                let saved = app.session.doc.assembly.joints.iter().find(|j| j.id == id);
+                let (was, saved) = saved.map_or((jk, &[][..]), |j| (j.kind, j.dynamics.as_slice()));
                 for (i, row) in f.dynamics.iter().enumerate().take(jk.dofs().len()) {
-                    if row.iter().all(|x| x.trim().is_empty()) && !saved.get(i).is_some_and(Option::is_some) {
+                    // What the joint saves for this value under the type it had: the value of the
+                    // same name, as `select_kind` finds it, never an angle's for a distance.
+                    let before = jk.dofs().get(i).and_then(|name| was.dofs().iter().position(|n| n == name));
+                    let kept = before.and_then(|k| saved.get(k).copied().flatten());
+                    if row.iter().all(|x| x.trim().is_empty()) && kept.is_none() && !saved.get(i).is_some_and(Option::is_some) {
                         continue;
                     }
                     let mut p = json!({"joint": id, "index": i});
@@ -4210,7 +4215,7 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
                         }
                     }
                     // The armature and the drive have no fields here: what the joint saves is kept.
-                    if let Some(Some(d)) = saved.get(i) {
+                    if let Some(d) = kept {
                         if let Some(a) = d.armature {
                             p["armature"] = json!(a);
                         }

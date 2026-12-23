@@ -78,7 +78,9 @@ attributes, gets the armature, passive damping, friction and speed limit as `New
 `self_collision: false` (or `true`) turns an articulation's
 self-collision off (or on). Each body collides as `body.collision` says: `auto` and `mesh` as its
 mesh's convex hull, `box` and `sphere` as its bounding box or sphere (`cylinder` as the hull, with a
-warning) and `none` not at all. With bodies chosen, or a placement that is not rigid, no physics is written, and a
+warning) and `none` not at all. An open surface has no collision unless `box`, `sphere` or `cylinder` is
+chosen for it, and a warning says so. A cylindrical, planar or ball joint is written without its saved
+drive and dynamics, with a warning. With bodies chosen, or a placement that is not rigid, no physics is written, and a
 warning says why. With `render_setup: <name>` and a `.usdz` path, the images that render setup gives the
 bodies (base colour, roughness, metallic, and a normal map the file can show as the renderer does) go
 into the package, on each body's mesh; a `.usda` or `.usdc` file is written without them, with a warning.
@@ -89,7 +91,6 @@ written; a `.usda` or `.usdc` file, or an export of chosen bodies, leaves the pi
 With `render_setup`, a body the setup gives optics is written as glass, in every encoding: the setup's
 index of refraction, and full transmission on the MaterialX OpenPBR shader with the colour 1 mm of the
 absorption leaves (a reader of the preview surface alone shows it opaque, and a warning says so).
-Collision shapes are not written yet.
 
 **File → Export Rhino…** (`file.export` with a `.3dm` path) writes a Rhino 8 file through cadmpeg, from
 the design directly. cadmpeg's Rhino writer does not write assemblies yet, so every body is written where

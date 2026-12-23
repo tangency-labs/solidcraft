@@ -836,6 +836,12 @@ fn design_kind(j: &Joint, warnings: &mut Vec<String>) -> Option<DesignKind> {
         if limited {
             warnings.push(format!("joint `{}`: OpenUSD writes a {kind} joint without limits: its limits are left out", j.name));
         }
+        if j.dynamics.iter().flatten().any(|d| *d != JointDynamics::default()) {
+            warnings.push(format!(
+                "joint `{}`: OpenUSD writes a {kind} joint without dynamics: its saved drive, armature, damping, friction, effort and speed are left out",
+                j.name
+            ));
+        }
     };
     Some(match j.kind {
         JointKind::Rigid => motion(JointMotion::Rigid, Vec::new()),

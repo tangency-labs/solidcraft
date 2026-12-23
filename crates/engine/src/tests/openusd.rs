@@ -1024,6 +1024,46 @@ fn physics_writes_drives_joint_dynamics_self_collision_and_colliders() {
     assert!(line.contains("armature=\"2e-5\""), "{line}");
 }
 
+/// A slider's drive is written in N, m and s, as saved (the file is in metres). A cylindrical
+/// joint has no form with a drive in the file: its saved dynamics are left out with a warning.
+#[test]
+fn physics_writes_a_sliders_drive_in_metres_and_warns_of_a_cylindrical_joints() {
+    let dir = temp_dir("slider-drive");
+    let mut s = Session::default();
+    for (name, x) in [("Base", 0.0), ("Slide", 20.0), ("Rod", 40.0)] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let base = s.doc.occurrence_of(s.doc.find_component("Base").unwrap()).unwrap().id;
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    for (kind, name, a, b, x) in [("slider", "J_Slide", "Base", "Slide", 15.0), ("cylindrical", "J_Rod", "Slide", "Rod", 35.0)] {
+        let at = |o: &str| json!({"occurrence": o, "point": [x, 5.0, 5.0], "z": [0.0, 1.0, 0.0]});
+        run(&mut s, "joint.create", json!({"type": kind, "a": at(a), "b": at(b), "flip": true, "name": name}));
+    }
+    let drive = json!({"joint": "J_Slide", "effort": 20.0, "drive_stiffness": 500.0, "drive_damping": 7.0, "drive_target": 0.012});
+    run(&mut s, "joint.dynamics", drive);
+    run(&mut s, "joint.dynamics", json!({"joint": "J_Rod", "index": 0, "drive_stiffness": 3.0}));
+    let path = dir.join("slide.usda");
+    let reply = run(&mut s, "file.export", json!({"path": path.to_string_lossy(), "physics": true}));
+    let text = std::fs::read_to_string(&path).unwrap();
+    let joint = prim_block(&text, "PhysicsPrismaticJoint", "J_Slide");
+    for (line, want) in [
+        ("float drive:linear:physics:stiffness = ", 500.0),
+        ("float drive:linear:physics:damping = ", 7.0),
+        ("float drive:linear:physics:maxForce = ", 20.0),
+        ("float drive:linear:physics:targetPosition = ", 0.012),
+    ] {
+        let got = value_after(joint, 0, line);
+        assert!((got[0] - want).abs() <= 1e-5 * want, "{line}{got:?}, not {want}:\n{joint}");
+    }
+    assert_eq!(text.matches("PhysicsDriveAPI").count(), 1, "{text}");
+    let warnings: Vec<String> = serde_json::from_value(reply["warnings"].clone()).unwrap_or_default();
+    assert!(warnings.iter().any(|w| w.contains("`J_Rod`") && w.contains("its saved drive")), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("`J_Slide`")), "{warnings:?}");
+}
+
 /// A gear coupling joins the two gears, the parts its hinges turn, whichever side of each hinge
 /// the grounded base is on: here B of one hinge and A of the other.
 #[test]
