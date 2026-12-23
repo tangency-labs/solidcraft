@@ -2043,6 +2043,12 @@ fn a_corner_given_by_a_missing_or_repeated_curve_says_so() {
         let e = s.execute(command, &p).unwrap_err().to_string();
         assert!(e.contains("`b` must be a line"), "{command}: {e}");
         assert_eq!(s.doc.to_json(), before, "{command}: a refusal changes nothing");
+        // A later corner of the same call is named the same way, and nothing is cut.
+        let mut p = size.clone();
+        p["points"] = json!([{"a": c[0], "b": c[1]}, {"a": c[2], "b": "l99"}]);
+        let e = s.execute(command, &p).unwrap_err().to_string();
+        assert!(e.contains("unknown curve `l99`"), "{command}: {e}");
+        assert_eq!(s.doc.to_json(), before, "{command}: a refusal changes nothing");
     }
     run(&mut s, "sketch.fillet", json!({"a": c[0], "b": c[1], "radius": 2}));
 }

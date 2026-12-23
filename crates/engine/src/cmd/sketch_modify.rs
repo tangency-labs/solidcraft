@@ -4086,8 +4086,12 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     // The design sketch edited, whose features' offset-boundary profiles a released offset freezes.
     let design_sketch = if on_sheet { None } else { Some(sketch_store::target(s, p, cmd)?) };
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
-        for q in &corners {
-            check_corner_curves(sk, q, cmd)?;
+        // Only the first corner's curves can be looked up before anything is cut: a later one may
+        // name the construction line an earlier one leaves (#35963).
+        for (i, q) in corners.iter().enumerate() {
+            if i == 0 {
+                check_corner_curves(sk, q, cmd)?;
+            }
             refuse_group_corner(sk, q, cmd)?;
         }
         let r =
@@ -4121,6 +4125,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
                 Some("start") => false,
                 _ => far_end,
             };
+            check_corner_curves(sk, q, cmd)?;
             let (arc, mut c, k) = fillet_corner(doc, sk, q, r, entry_far_end, cmd)?;
             kept.push(k);
             // One radius for them all: the first carries the dimension, the rest are equal to it.
@@ -4753,8 +4758,11 @@ fn chamfer(s: &mut Session, p: &Value, cmd: &str, distance: f64, second: Chamfer
     let design_sketch = if on_sheet { None } else { Some(sketch_store::target(s, p, cmd)?) };
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
         // As a fillet does: a curve that is not there is named before a group refuses the corner.
-        for q in &corners {
-            check_corner_curves(sk, q, cmd)?;
+        // A later corner's are looked up as it is cut (`chamfer_corner`), as in a fillet.
+        for (i, q) in corners.iter().enumerate() {
+            if i == 0 {
+                check_corner_curves(sk, q, cmd)?;
+            }
             refuse_group_corner(sk, q, cmd)?;
         }
         // A corner symmetric to another is cut with it (#18075).
