@@ -15920,3 +15920,70 @@ fn a_mitred_edge_flange_overhang_saved_by_0_69_0_says_it_came_out_differently() 
         assert!((rebuilt - (saved - loose_prism)).abs() < 0.01, "{file:?} rebuilt volume {rebuilt} vs expected {}", saved - loose_prism);
     }
 }
+
+/// A box whose front wall laps a tab onto the inside of the right wall (the default rule, 2.5 mm
+/// steel), the tab's outer face `gap` off that wall's inner face at x = 102.5.
+fn lapped_box(gap: f64) -> Session {
+    let mut s = Session::default();
+    base(&mut s, 100.0, 80.0);
+    run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[50, 0, 2.5]], "height": 40, "position": "outside"}));
+    run(
+        &mut s,
+        "sheet.flange",
+        json!({"type": "edge", "edges": [[100, 40, 2.5], [0, 40, 2.5]], "height": 40, "position": "outside", "start_setback": 2.5, "end_setback": 2.5}),
+    );
+    run(
+        &mut s,
+        "sheet.flange",
+        json!({"type": "edge", "edges": [[100, -2.5, 20]], "height": 15, "position": "inside", "offset": 2.5 - gap, "end_setback": 2.5}),
+    );
+    s
+}
+
+/// A tab whose face lies on a wall is joined to it: points in both read inside, a hole through the
+/// lap removes a cylinder of 3.3 mm across through both sheets and the gap, pi x 1.65^2 x (5 + gap)
+/// (42.765 mm3 at none), and a hole in that wall away from the lap removes one sheet of it,
+/// pi x 1.65^2 x 2.5 = 21.382 mm3. A tab 0.01 mm off the wall does as before.
+#[test]
+fn a_tab_lying_on_a_wall_is_joined_to_it() {
+    let bore = |depth: f64| PI * 1.65 * 1.65 * depth;
+    for gap in [0.0, 1e-6, 0.01] {
+        let mut s = lapped_box(gap);
+        let points = json!([[101.25 - gap, 6, 20], [101.25 - gap, 1, 20], [103.75, 6, 20]]);
+        let classes = |s: &mut Session| {
+            let read = run(s, "inspect.classify_points", json!({"body": "Body1", "points": points}));
+            read["results"].as_array().into_iter().flatten().map(|r| r["class"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(classes(&mut s), ["inside"; 3], "gap {gap}");
+        let whole = exact_volume(&s);
+        run(&mut s, "solid.hole", json!({"position": [105, 40, 20], "diameter": 3.3, "depth": 2.5}));
+        let far = whole - exact_volume(&s);
+        assert!((far - bore(2.5)).abs() < 1e-2, "gap {gap}: the far hole removed {far}");
+        assert_eq!(classes(&mut s), ["inside"; 3], "gap {gap}");
+        let before = exact_volume(&s);
+        run(&mut s, "solid.hole", json!({"position": [105, 6, 20], "diameter": 3.3, "depth": 5.0 + gap}));
+        let lap = before - exact_volume(&s);
+        assert!((lap - bore(5.0)).abs() < 1e-2, "gap {gap}: the lap hole removed {lap}");
+    }
+}
+
+/// SolidCraft 0.69.0 saved `sheet-tab-on-a-wall-0.69.0.sc` from the box above with no gap and the
+/// hole away from the lap, which there also took the 7.5 x 32.5 x 2.5 mm of wall behind the tab
+/// (45990.335931458656 mm3). Opened, it is shown as saved, the rebuild says the body came out
+/// differently, and Undo shows it with the hole's one sheet of wall gone and no more.
+#[test]
+fn a_tab_lying_on_a_wall_saved_by_0_69_0_says_it_came_out_differently() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tab-on-a-wall.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-tab-on-a-wall-0.69.0.sc")).unwrap();
+    let saved = 45990.335931458656;
+    let want = exact_volume(&lapped_box(0.0)) - PI * 1.65 * 1.65 * 2.5;
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!((volume(&mut s) - saved).abs() < 0.01, "shown as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut s) - saved).abs() < 0.01, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!((volume(&mut s) - want).abs() < 0.01, "rebuilt: {} vs {want}", volume(&mut s));
+}
