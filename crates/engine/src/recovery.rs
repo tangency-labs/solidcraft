@@ -237,6 +237,11 @@ fn is_stale_owned_lock(p: &Path) -> bool {
     owned && unlocked
 }
 
+/// Whether a running app still holds entry `id`: it writes its open design there.
+pub fn held(dir: &Path, id: &str) -> bool {
+    File::open(file(dir, id, "lock")).is_ok_and(|lock| !lock_is_available(lock))
+}
+
 /// Entries left by apps that are no longer running, newest first.
 pub fn orphans(dir: &Path) -> Vec<Entry> {
     let mut out: Vec<Entry> = fs::read_dir(dir)
@@ -254,7 +259,7 @@ pub fn orphans(dir: &Path) -> Vec<Entry> {
                 return None;
             }
             // Held by a running app: not an orphan.
-            if File::open(file(dir, &entry.id, "lock")).is_ok_and(|lock| !lock_is_available(lock)) {
+            if held(dir, &entry.id) {
                 return None;
             }
             Some(entry)
@@ -375,6 +380,22 @@ pub(crate) fn restore_draft(mut session: Session, draft: Option<&[u8]>) -> Resul
     }
     Ok(session)
 }
+
+/// Why the entry a design was recovered from stays though the design is in `s` now: a running app
+/// holds it ([`held`]), so it may have newer work in it that the app would not write again, or a
+/// checkpoint is open, and going back to it (a batch that fails) takes the design out of `s` again.
+pub fn still_needed(s: &Session, dir: &Path, id: &str) -> Option<&'static str> {
+    if held(dir, id) {
+        return Some(IN_USE);
+    }
+    (!s.checkpoints.is_empty()).then_some(CHECKPOINT_OPEN)
+}
+
+/// See [`still_needed`].
+pub const IN_USE: &str = "a running app still writes it";
+/// See [`still_needed`].
+pub const CHECKPOINT_OPEN: &str = "a checkpoint is open, and going back to it would take the design out again; \
+     doc.recovery_discard deletes the copy once the design is safe";
 
 /// Delete an entry. Only a real one: `<id>.json` must describe entry `id` and its design must
 /// be there, so a folder and id that merely name someone's `part.sc` delete nothing.
@@ -1528,10 +1549,20 @@ mod tests {
         s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
         assert!(a.save(&s).unwrap());
         let id = a.id.clone();
-        drop(a);
         let mut t = Session::default();
+        // The app that writes it still runs: its copy stays, and the reply says so.
         let r = t.execute("doc.recover", &json!({"dir": d.to_string_lossy(), "id": id, "discard": true})).unwrap();
-        assert_eq!(r["features"], 1, "{r}");
+        assert!(r["features"] == 1 && r["warnings"][0].as_str().is_some_and(|w| w.contains(IN_USE)), "{r}");
+        assert!(load(&d, &id).is_ok());
+        drop(a);
+        // A checkpoint can still take the design out again: the copy stays, and is there after it did.
+        let checkpoint = t.checkpoint();
+        let r = t.execute("doc.recover", &json!({"dir": d.to_string_lossy(), "id": id, "discard": true})).unwrap();
+        assert!(r["features"] == 1 && r["warnings"][0].as_str().is_some_and(|w| w.contains(CHECKPOINT_OPEN)), "{r}");
+        t.restore_checkpoint(checkpoint).unwrap();
+        assert!(load(&d, &id).is_ok() && orphans(&d).iter().any(|e| e.id == id));
+        let r = t.execute("doc.recover", &json!({"dir": d.to_string_lossy(), "id": id, "discard": true})).unwrap();
+        assert!(r["features"] == 1 && r.get("warnings").is_none(), "{r}");
         assert!(orphans(&d).is_empty() && !file(&d, &id, "json").exists() && !file(&d, &id, solidcraft_io::DESIGN_EXT).exists());
         let part = d.join("part.solidcraft");
         fs::write(&part, solidcraft_io::write_design(&Document::default()).unwrap()).unwrap();

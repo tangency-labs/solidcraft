@@ -112,6 +112,11 @@ impl DocSlot {
         self.session.active_sketch.is_some() || self.pending_feature_edit.is_some() || self.work.is_working() || self.jobs.chat_jobs.is_busy()
     }
 
+    /// Someone left something open or computing in it, besides the Assistant's own requests.
+    pub(crate) fn in_use(&self) -> bool {
+        self.session.active_sketch.is_some() || self.pending_feature_edit.is_some() || self.work.is_working() || self.jobs.is_busy()
+    }
+
     pub(crate) fn is_idle_for_background_release(&self) -> bool {
         self.session.active_sketch.is_none()
             && self.pending_feature_edit.is_none()
@@ -2895,6 +2900,61 @@ pub(crate) fn replace_provisional_behind(app: &mut SolveApp, tab: u64, mut sessi
     slot.session.invalidate_view(rev);
     slot.link_stamps.clear();
     true
+}
+
+/// The design a program's `doc.recover` brought back (`reply`: what the command said) takes the
+/// place of the active one, which the caller checked is as it was when asked and has nothing
+/// unsaved. The window follows as when the command ran here: the tab stays, the Assistant's turn
+/// that asked goes on in it, and the design comes up framed.
+pub(crate) fn recover_in_active(app: &mut SolveApp, mut session: Session, reply: &serde_json::Value) -> bool {
+    if let Err(error) = session.plugin_state.publish_user_settings() {
+        app.set_status(error.to_string(), true);
+        return false;
+    }
+    let rev = app.session.revision;
+    crate::browser::discard_reveals(app);
+    app.session.replace_design(session);
+    app.session.invalidate_view(rev);
+    app.docs.link_stamps.clear();
+    app.finish_command("doc.recover", &Ok(reply.clone()));
+    app.docs.link_scope = app.docs.opening_scope.clone();
+    true
+}
+
+/// [`recover_in_active`] for the tab numbered `tab` behind the one shown: its session's `uid`.
+pub(crate) fn recover_behind(
+    app: &mut SolveApp,
+    tab: u64,
+    mut session: Session,
+    turn: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<u64, String> {
+    let scope = app.docs.opening_scope.clone();
+    let SolveApp { docs, agent_chat, .. } = app;
+    let slot = docs.slot_for_tab_mut(tab).ok_or("the design it was for was closed")?;
+    session.plugin_state.publish_user_settings().map_err(|e| e.to_string())?;
+    let rev = slot.session.revision;
+    slot.session.replace_design(session);
+    slot.session.invalidate_view(rev);
+    // What the tab kept of the design that left names features the new one does not have.
+    slot.cam = Camera { frame: slot.session.doc.view_frame, ..Camera::default() };
+    slot.forms = None;
+    slot.pre_sketch_cam = None;
+    slot.sketch_last_views = Default::default();
+    slot.pre_sketch_component = None;
+    slot.pre_edit_component = None;
+    slot.view = DocView::default();
+    slot.edit_in_place = None;
+    slot.link_stamps.clear();
+    slot.link_scope = scope;
+    slot.fit = true;
+    let asked =
+        |chat: &crate::agent_chat::AgentChat| turn.is_some_and(|turn| chat.active_turn().is_some_and(|active| std::sync::Arc::ptr_eq(&active, turn)));
+    if asked(&slot.agent_chat) {
+        crate::agent_chat::continue_in_session(&mut slot.agent_chat, &slot.session);
+    } else if asked(agent_chat) {
+        crate::agent_chat::continue_in_session(agent_chat, &slot.session);
+    }
+    Ok(slot.session.uid)
 }
 
 /// `session` in place of the active design (`fresh`: a design of its own, framed, in a tab

@@ -414,7 +414,7 @@ pub(crate) const MAX_BATCH: usize = 10_000;
 /// Commands that load a file: through `engine.execute` they go to the app's file loader
 /// (`file_load::control`: off the window thread, with progress and Cancel), which a batch would
 /// bypass.
-const LOADS_A_FILE: [&str; 5] = ["doc.open", "file.insert_step", "file.insert_mesh", "pointcloud.insert", "pointcloud.reload"];
+const LOADS_A_FILE: [&str; 6] = ["doc.open", "doc.recover", "file.insert_step", "file.insert_mesh", "pointcloud.insert", "pointcloud.reload"];
 
 /// Edit in Place, Finish Edit, the next or previous tab, Show Design and Close design change the
 /// active design tab: a batch's rollback, or a script's later steps, would land in the wrong design.
@@ -2844,7 +2844,6 @@ fn background_only_refusal(id: &str) -> Option<String> {
                 | "file.save_all"
                 | "file.send_to_slicer"
                 | "component.insert_design"
-                | "doc.recover"
                 | "view.pick"
                 | "timeline.play"
                 | "ui.appBarReset"

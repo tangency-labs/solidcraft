@@ -2279,7 +2279,7 @@ pub(crate) fn continue_in_document(app: &mut SolveApp) {
     continue_in_session(&mut app.agent_chat, &app.session);
 }
 
-fn continue_in_session(chat: &mut AgentChat, session: &solidcraft_engine::Session) {
+pub(crate) fn continue_in_session(chat: &mut AgentChat, session: &solidcraft_engine::Session) {
     chat.model_changes_shown = None;
     if let Some(turn) = chat.turn.as_mut() {
         turn.start = Revision::of(&session.doc);

@@ -16,7 +16,12 @@
 //! overlay over the design shows the file's progress with Cancel, the overlay takes the pointer,
 //! and shortcuts and commands wait. Either way, control-channel commands that change the design
 //! are held until the file is in (an agent's open and its edits go in that order), and a control
-//! (MCP) `doc.open` or import is answered when its file finishes loading.
+//! (MCP) `doc.open`, `doc.recover` or import is answered when its file finishes loading.
+//!
+//! A program's `doc.recover` takes the place of the design its tab showed when it asked, as it did
+//! when it ran on the window's thread, but only while that design is as it was and has nothing
+//! unsaved ([`Asked`]); otherwise the recovered design gets a tab of its own. The recovery copy is
+//! deleted (`discard`) only once the design is in a tab and that tab's own autosave holds it.
 //!
 //! Update Links from the toolbar runs the same way (#5329): it reads every linked design again
 //! and rebuilds it, which takes a while in an assembly of many parts, so the overlay names the
@@ -154,8 +159,55 @@ pub struct Request {
     /// Whether this queued request belongs to a confined caller acting on the active design, so
     /// `start` re-checks the shown design's path against `scope` before running (#26031).
     pub confined_active_design: bool,
+    /// A program's `doc.recover`: the design it asked from, whose place the recovered one takes.
+    pub(crate) replaces: Option<Asked>,
+    /// A program's `doc.recover` with `discard`: the recovery copy goes once the design is in. The
+    /// command that reads the copy never sees it: it would delete the copy before that.
+    pub(crate) discards: bool,
     /// Control-channel cancellation ticket so `control.cancel` / disconnect can stop this load.
     pub(crate) ticket: Option<Arc<solidcraft_control::Ticket>>,
+}
+
+/// The design a tab showed when a program asked for `doc.recover` there.
+pub(crate) struct Asked {
+    tab: u64,
+    uid: u64,
+    revision: u64,
+    document: Arc<Document>,
+}
+
+/// Where the design of an [`Asked`] is now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Place {
+    /// In the tab shown, as it was and with nothing unsaved.
+    Shown,
+    /// The same in a tab behind the one shown.
+    Behind,
+    /// It changed since, has unsaved changes, or is in use behind: nothing takes its place.
+    Changed,
+    /// Its tab was closed.
+    Closed,
+}
+
+impl Asked {
+    fn of(app: &mut SolveApp) -> Self {
+        let tab = app.docs.active_tab();
+        Asked { tab, uid: app.session.uid, revision: app.session.revision, document: app.session.doc.clone() }
+    }
+    fn unchanged(&self, s: &Session) -> bool {
+        s.uid == self.uid && s.revision == self.revision && Arc::ptr_eq(&s.doc, &self.document) && !s.is_dirty() && !s.provisional
+    }
+    fn place(&self, app: &SolveApp) -> Place {
+        let shown = self.tab == app.docs.current_tab();
+        if shown {
+            return if self.unchanged(&app.session) { Place::Shown } else { Place::Changed };
+        }
+        match app.docs.slot_for_tab(self.tab) {
+            None => Place::Closed,
+            Some(slot) if slot.in_use() || !self.unchanged(&slot.session) => Place::Changed,
+            Some(_) => Place::Behind,
+        }
+    }
 }
 
 impl Request {
@@ -196,6 +248,8 @@ impl Request {
             choose_configuration: false,
             configuration_document: None,
             confined_active_design: false,
+            replaces: None,
+            discards: false,
             ticket: None,
         }
     }
@@ -266,6 +320,8 @@ impl Request {
             Kind::Insert => (insert_command(&self.path), self.params()),
             Kind::InsertDesign => ("component.insert_design", self.params()),
             Kind::ChangeConfiguration => ("component.relink", self.params()),
+            // A program's, as it gave it.
+            Kind::Recover { .. } if self.reply.is_some() => ("doc.recover", Value::Object(self.options.clone())),
             // As an open: a link in another folder that the copy has no bodies of waits for Load.
             Kind::Recover { id, dir } => ("doc.recover", json!({"id": id, "dir": dir, "linked_bodies": "folder"})),
             Kind::ExportDxf => ("file.export_view_dxf", Value::Object(self.options.clone())),
@@ -1347,13 +1403,25 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
         "drawing.export" => Kind::ExportSheet,
         "component.update_links" => Kind::UpdateLinks,
         "pointcloud.reload" => Kind::ReloadCloud,
+        "doc.recover" => {
+            let text = |key: &str| req.params.get("params").and_then(|p| p.get(key)).and_then(Value::as_str).map(str::to_string);
+            // Without an entry the command says so at once.
+            let Some(id) = text("id") else { return Some(req) };
+            Kind::Recover { id, dir: text("dir") }
+        }
         _ => return Some(req),
     };
+    let recovers = matches!(kind, Kind::Recover { .. });
     let params = req.params.get("params");
-    let path = match params.and_then(|p| p.get("path")).and_then(Value::as_str) {
-        Some(path) => path,
-        None if kind.exports() || kind == Kind::ReloadCloud || kind == Kind::UpdateLinks => "",
-        None => return Some(req),
+    let path = if let Kind::Recover { id, .. } = &kind {
+        // Shown while it runs: the design's name when the window offers it, else the entry's id.
+        app.recoverable.iter().find(|e| e.id == *id).map_or_else(|| id.clone(), |e| e.name.clone())
+    } else {
+        match params.and_then(|p| p.get("path")).and_then(Value::as_str) {
+            Some(path) => path.to_string(),
+            None if kind.exports() || kind == Kind::ReloadCloud || kind == Kind::UpdateLinks => String::new(),
+            None => return Some(req),
+        }
     };
     // This never reaches `control::handle`, so the request's own `param_check` is taken here. The
     // worker's session goes on to be the design's, which keeps its own level: the check comes first.
@@ -1384,12 +1452,12 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
     // Everything but the path, as given: taking only `up` and `names` dropped an import's
     // `matrix` and `name`, so it landed at the origin with nothing said (#4676).
     let mut options = params.and_then(Value::as_object).cloned().unwrap_or_default();
-    if !(kind.exports() || kind == Kind::ReloadCloud || kind == Kind::UpdateLinks) {
+    if !(kind.exports() || recovers || kind == Kind::ReloadCloud || kind == Kind::UpdateLinks) {
         options.remove("path");
         options.retain(|_, v| !v.is_null());
     }
     // The tab to open in is the window's business, not the command's.
-    let new_tab_at = match options.remove("tab").filter(|_| kind == Kind::Open) {
+    let new_tab_at = match (!recovers).then(|| options.remove("tab")).flatten().filter(|_| kind == Kind::Open) {
         None => None,
         Some(v) => match open_tab_param(&v) {
             Ok(at) => Some(at),
@@ -1405,10 +1473,15 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
         id == "doc.open" && matches!(options.get("new_tab"), Some(serde_json::Value::Bool(_))) && options.remove("new_tab") == Some(json!(true));
     let opens_own_tab = kind == Kind::Open && (new_tab || new_tab_at.is_some());
     let background_open = kind == Kind::Open && req.chat_turn.is_some() && !app.preferences.agent_follow_opened_tabs;
-    let tab = (req.chat_turn.is_some() && !app.preferences.agent_shared_session && !opens_own_tab && !background_open).then(|| app.docs.active_tab());
-    let confined_active_design = !opens_own_tab && crate::control::confined_request_scope(&app.session, &req).is_some();
+    // A recovery starts whichever tab is shown: `replaces` says whose place it takes.
+    let tab = (req.chat_turn.is_some() && !app.preferences.agent_shared_session && !opens_own_tab && !background_open && !recovers)
+        .then(|| app.docs.active_tab());
+    // A value that is no boolean stays in the options, for the engine's own check of it.
+    let discards = recovers && options.get("discard") == Some(&json!(true)) && options.remove("discard").is_some();
+    let replaces = recovers.then(|| Asked::of(app));
+    let confined_active_design = !opens_own_tab && !recovers && crate::control::confined_request_scope(&app.session, &req).is_some();
     let request = Request {
-        path: path.into(),
+        path,
         linked_name: None,
         kind,
         reply: Some(req.reply.clone()),
@@ -1436,6 +1509,8 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
         choose_configuration: false,
         configuration_document: None,
         confined_active_design,
+        replaces,
+        discards,
         ticket: Some(Arc::clone(&req.ticket)),
     };
     req.ticket.computing(request.kind.exports());
@@ -1481,9 +1556,84 @@ fn recovered(app: &mut SolveApp, request: &Request) {
     if let Some(Ok(_)) = kept {
         let _ = app.session.execute("doc.recovery_discard", &json!({"id": id, "dir": dir}));
     }
-    app.set_localized_status(format!("recovered {}: save it to keep it", request.path), false);
+    say_recovered(app, &request.path);
+}
+
+fn say_recovered(app: &mut SolveApp, name: &str) {
+    app.set_localized_status(format!("recovered {name}: save it to keep it"), false);
     app.say_newer_file();
     app.say_plugin_data();
+}
+
+/// A program's recovered design is in a tab (`behind`: the session behind the one shown): the copy
+/// it came from goes if the caller said `discard`, and only once the tab's own autosave holds the
+/// design, so that a crash at any moment finds one of the two. A copy still needed stays
+/// ([`solidcraft_engine::recovery::still_needed`]). A copy that stays is said in the reply's warnings.
+fn recovered_for_program(app: &mut SolveApp, request: &Request, behind: Option<u64>, result: &mut Value) {
+    let Kind::Recover { id, dir } = &request.kind else { return };
+    if !request.discards {
+        return;
+    }
+    let (autosave, docs) = (&mut app.autosave, &mut app.docs);
+    let saved = match (autosave.as_mut(), behind) {
+        (None, _) => Err("this window keeps no autosaves".to_string()),
+        (Some(a), None) => a.save(&app.session).map_err(|e| e.to_string()),
+        (Some(a), Some(uid)) => match docs.background_slot_mut(uid) {
+            Some(slot) => a.save_background(slot).map_err(|e| e.to_string()),
+            None => Err("its tab was closed".to_string()),
+        },
+    };
+    // The folder `doc.recover` read it from: a blank `dir` is none given.
+    let folder = dir.as_deref().filter(|d| !d.trim().is_empty() && d.len() < 4096).map(std::path::PathBuf::from);
+    let folder = folder.or_else(solidcraft_engine::recovery::default_dir);
+    // Recovered twice: the first one deleted it.
+    if folder.as_ref().is_some_and(|d| !d.join(format!("{id}.json")).is_file()) {
+        return;
+    }
+    let landed = behind.map_or(Some(&app.session), |uid| app.docs.background().find(|s| s.uid == uid));
+    let needed = folder.zip(landed).and_then(|(d, s)| solidcraft_engine::recovery::still_needed(s, &d, id));
+    let discarded = saved.and_then(|_| {
+        if let Some(why) = needed {
+            return Err(why.to_string());
+        }
+        app.session.execute("doc.recovery_discard", &json!({"id": id, "dir": dir})).map(|_| ()).map_err(|e| e.to_string())
+    });
+    if let Err(why) = discarded {
+        warn_in(result, format!("the recovery copy was kept: {why}"));
+    }
+}
+
+/// Add `warning` to a reply's `warnings`.
+fn warn_in(result: &mut Value, warning: String) {
+    if let Some(reply) = result.as_object_mut()
+        && let Some(warnings) = reply.entry("warnings").or_insert_with(|| json!([])).as_array_mut()
+    {
+        warnings.push(json!(warning));
+    }
+}
+
+/// Said to a program whose recovered design did not take the place of the one it asked from.
+const RECOVERED_IN_OWN_TAB: &str = "the recovered design is in a tab of its own: the design it was to replace has unsaved changes, \
+     changed meanwhile or is in use. `document.list` names both";
+
+/// Say in the reply that the recovered design (`uid`: its session) is in a tab that is not shown, and
+/// which one, so that the program's next commands do not act on the design that is.
+fn warn_not_shown(app: &SolveApp, request: &Request, uid: u64, result: &mut Value) {
+    let Some(tab) = crate::documents::tab_for_uid(app, uid) else { return };
+    let Some(slot) = app.docs.slot_for_tab(tab) else { return };
+    let place = app.docs.tab_index(tab).map_or(0, |at| at.saturating_add(1));
+    let (name, id) = (crate::documents::tab_name(app, &slot.session), &slot.session.document_id);
+    // An Assistant's turn goes on in that tab; any other program's commands go to the design shown.
+    let follows = request.chat_turn.as_ref().is_some_and(|turn| crate::agent_chat::turn_target_tab(app, turn) == Some(tab));
+    let next = if follows {
+        "Your next commands act on it there; those that need it on screen are refused until its tab is shown"
+    } else {
+        "A command that names no design acts on the one shown: name this one with `document`, or show it with `document.activate`"
+    };
+    warn_in(
+        result,
+        format!("the recovered design is behind the one shown, in tab {place} of {}: \"{name}\", document_id {id}. {next}", app.docs.count()),
+    );
 }
 
 /// A recovered design that landed in a background tab: save it under that tab's own autosaver
@@ -1594,11 +1744,14 @@ fn start(app: &mut SolveApp) {
     if matches!(request.kind, Kind::Open | Kind::Recover { .. })
         && app.docs.count() >= crate::documents::MAX_OPEN
         && (request.opens_own_tab() || !crate::documents::can_replace_blank_on_adopt(app))
+        && !request.replaces.as_ref().is_some_and(|asked| matches!(asked.place(app), Place::Shown | Place::Behind))
     {
         let e = "too many open designs; close a tab before opening another";
         crate::operations::ended(app, &format!("file:{}", request.serial), Outcome::Failed(e.into()));
         app.set_status(e, true);
-        if let Kind::Recover { id, dir } = &request.kind {
+        if let Kind::Recover { id, dir } = &request.kind
+            && request.reply.is_none()
+        {
             reoffer(app, id, dir.as_deref());
         }
         request.answer(Err(e.into()));
@@ -2763,6 +2916,17 @@ fn landing(app: &SolveApp, r: &Running) -> Land {
     if app.docs.save_prompt_busy() {
         return Land::Wait;
     }
+    if let Some(asked) = &r.request.replaces {
+        // Off, the window keeps showing the design the person is on.
+        let stays = r.request.chat_turn.is_some() && !app.preferences.agent_follow_opened_tabs;
+        return match asked.place(app) {
+            Place::Closed => Land::Gone,
+            Place::Behind => Land::Now,
+            Place::Shown if quiet(app, r) => Land::Now,
+            Place::Changed if !stays && quiet(app, r) => Land::Now,
+            Place::Shown | Place::Changed => Land::Behind,
+        };
+    }
     let opens_own_tab = r.request.opens_own_tab();
     // Its design's tab was closed (or replaced): there is nothing left to land in.
     if !opens_own_tab && r.request.tab.is_some_and(|tab| !app.docs.tab_open(tab)) {
@@ -2832,9 +2996,10 @@ fn behind(app: &mut SolveApp, mut running: Running) {
         None => crate::documents::open_tab_behind(app, made.session),
     };
     app.docs.opening_scope = None;
-    let rebind_agent_tab = request.kind == Kind::Open
-        && !app.preferences.agent_follow_opened_tabs
-        && !app.edit_in_place.pending_matches(&request.path)
+    // The turn goes on with the design it recovered, wherever that is.
+    let recovers = matches!(request.kind, Kind::Recover { .. });
+    let rebind_agent_tab = (recovers
+        || request.kind == Kind::Open && !app.preferences.agent_follow_opened_tabs && !app.edit_in_place.pending_matches(&request.path))
         && request.chat_turn.is_some();
     let opened_turn = request.chat_turn.clone();
     let mut result = made.result;
@@ -2852,12 +3017,20 @@ fn behind(app: &mut SolveApp, mut running: Running) {
             {
                 crate::agent_chat::rebind_turn_to_background_tab_for(app, turn, tab_id);
                 // Not shown: the reply says so, so the next refused command is no surprise.
-                mark_opened_behind(&mut result);
+                if !recovers {
+                    mark_opened_behind(&mut result);
+                }
             }
             // A recovered design takes its entry with it into the background tab: saved there
             // first, so the old entry can go without the design being lost to a crash.
             if let Kind::Recover { id, dir } = &request.kind {
-                recovered_behind(app, uid, id, dir.as_deref());
+                if request.reply.is_some() {
+                    recovered_for_program(app, request, Some(uid), &mut result);
+                    warn_in(&mut result, RECOVERED_IN_OWN_TAB.into());
+                    warn_not_shown(app, request, uid, &mut result);
+                } else {
+                    recovered_behind(app, uid, id, dir.as_deref());
+                }
             }
             let name = std::path::Path::new(&request.path).file_name().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
             app.set_localized_status(tr!("file_load.opened_behind", name = &name), false);
@@ -2930,6 +3103,31 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
         }
         return;
     }
+    // A program's recovered design takes the place of the one it asked from, behind the tab shown.
+    if let Some(tab) = running.request.replaces.as_ref().filter(|asked| asked.place(app) == Place::Behind).map(|asked| asked.tab)
+        && !running.cancelled()
+        && matches!(running.ready, Some(Ok(_)))
+        && let Some(Ok(made)) = running.ready.take()
+    {
+        let request = &running.request;
+        let mut result = made.result;
+        app.docs.opening_scope = request.link_scope();
+        let taken = crate::documents::recover_behind(app, tab, made.session, request.chat_turn.as_ref());
+        app.docs.opening_scope = None;
+        let (outcome, reply) = match taken {
+            Ok(uid) => {
+                recovered_for_program(app, request, Some(uid), &mut result);
+                warn_not_shown(app, request, uid, &mut result);
+                let name = result["name"].as_str().unwrap_or(&request.path).to_string();
+                app.set_localized_status(tr!("file_load.opened_behind", name = &name), false);
+                (Outcome::Done, Ok(result))
+            }
+            Err(e) => (Outcome::Failed(e.clone()), Err(e)),
+        };
+        crate::operations::ended(app, &format!("file:{}", request.serial), outcome);
+        request.answer(reply);
+        return;
+    }
     let Some(mut job) = running.ready.take() else { return };
     if app.file_load.warm.as_ref().is_some_and(|(serial, _)| *serial == running.request.serial) {
         app.file_load.warm = None;
@@ -2949,7 +3147,8 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
     }
     // Opened while the person kept working: it lands, whatever they changed in the design shown.
     let opens = (!app.preferences.file_operations_wait && matches!(running.request.kind, Kind::Open | Kind::Recover { .. }))
-        || running.request.opens_own_tab();
+        || running.request.opens_own_tab()
+        || running.request.replaces.is_some();
     let key = format!("file:{}", running.request.serial);
     let mut outcome = Outcome::Done;
     // The tab that shows the saved model of the design, while the rebuild ran ([`show_provisional`]).
@@ -3042,11 +3241,12 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     }
                     request.answer(r);
                 }
-                Ok(made) if opens || running.matches(&app.session) => 'open: {
+                Ok(mut made) if opens || running.matches(&app.session) => 'open: {
                     // Not meshed yet: framing it while it goes in must not mesh it here.
                     app.open_meshing_next = true;
                     crate::frame_watch::step(app, "before the open");
                     let tabs = app.docs.count();
+                    let in_place = request.replaces.as_ref().is_some_and(|asked| asked.place(app) == Place::Shown);
                     let pending_edit = !request.insert() && app.edit_in_place.pending_matches(&request.path);
                     if request.insert() {
                         let before = app.session.doc.clone();
@@ -3076,8 +3276,9 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                             crate::documents::replace_provisional(app, made.session)
                         } else {
                             crate::agent_chat::with_tool_request(app, request.chat_turn.as_ref(), |app| match request.new_tab_at {
+                                _ if in_place => crate::documents::recover_in_active(app, made.session, &made.result),
                                 Some(at) => crate::documents::open_tab_at(app, made.session, at).map_err(|e| app.set_status(e, true)).is_ok(),
-                                None if request.new_tab => crate::documents::adopt_in_new_tab(app, made.session),
+                                None if request.new_tab || request.replaces.is_some() => crate::documents::adopt_in_new_tab(app, made.session),
                                 None if app.preferences.agent_shared_session
                                     && request.chat_turn.is_some()
                                     && !crate::agent_chat::is_turn_on_active_tab(app) =>
@@ -3094,7 +3295,9 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                         if !shown {
                             app.open_meshing_next = false;
                             // A design to recover stays offered, as when its read fails.
-                            if let Kind::Recover { id, dir } = &request.kind {
+                            if let Kind::Recover { id, dir } = &request.kind
+                                && request.reply.is_none()
+                            {
                                 reoffer(app, id, dir.as_deref());
                             }
                             request.answer(Err(app.status.as_ref().map_or_else(String::new, |s| s.0.clone())));
@@ -3138,7 +3341,14 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                         crate::stand_up::offer(app, &request.path, &running.before, Some(&made.result));
                     }
                     crate::frame_watch::step(app, "stand-up offer");
-                    if let Kind::Recover { .. } = request.kind {
+                    if request.replaces.is_some() {
+                        recovered_for_program(app, request, None, &mut made.result);
+                        if !in_place {
+                            warn_in(&mut made.result, RECOVERED_IN_OWN_TAB.into());
+                        }
+                        let name = made.result["name"].as_str().unwrap_or(&request.path).to_string();
+                        say_recovered(app, &name);
+                    } else if let Kind::Recover { .. } = request.kind {
                         recovered(app, request);
                     } else {
                         // Print faces the open left out (#30189) replace only the plain opened
@@ -3248,7 +3458,9 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                         app.finish_command(request.command().0, &Err(e));
                     } else if matches!(request.kind, Kind::Export { .. }) {
                         let _ = export_landed(app, request, Vec::new(), Err(e));
-                    } else if let Kind::Recover { id, dir } = &request.kind {
+                    } else if let Kind::Recover { id, dir } = &request.kind
+                        && request.reply.is_none()
+                    {
                         reoffer(app, id, dir.as_deref());
                         let shown = crate::i18n::tr_diagnostic(&e);
                         app.set_localized_status(format!("could not recover {}: {shown}. Discard it or choose Later", request.path), true);

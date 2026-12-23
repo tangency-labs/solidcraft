@@ -2197,6 +2197,33 @@ fn a_batch_that_opens_a_design_with_a_failing_feature_names_nothing() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
+/// A batch that recovers a design with `discard` and then fails goes back to the design it started
+/// on: the recovery copy is all that is left of the recovered one, so it stays. On its own, the
+/// command deletes it.
+#[test]
+fn a_batch_that_rolls_back_a_recovery_keeps_the_copy() {
+    use solidcraft_engine::recovery;
+    let folder = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-mcp-batch-recover-{}", std::process::id()));
+    let mut made = solidcraft_engine_app::session();
+    made.execute("solid.box", &json!({"length": 20, "width": 10, "height": 6})).unwrap();
+    let mut saver = recovery::Autosaver::new(&folder, std::time::Duration::ZERO).unwrap();
+    assert!(saver.save(&made).unwrap());
+    let id = saver.id.clone();
+    drop(saver);
+    let offered = || recovery::orphans(&folder).iter().any(|e| e.id == id);
+    let recover = json!({"command": "doc.recover", "params": {"id": id, "dir": folder, "discard": true}});
+    let mut s = server();
+    let r = raw_tool(&mut s, "batch", json!({"commands": [recover, {"command": "solid.extrude", "params": {"distance": "bogus +"}}]}));
+    let body: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(body["failed"]["index"] == 1 && body["rolled_back"] == true, "{body}");
+    assert!(body["results"][0]["warnings"][0].as_str().is_some_and(|w| w.contains(recovery::CHECKPOINT_OPEN)), "{body}");
+    assert!(offered(), "the copy is still there");
+    let r = tool(&mut s, "execute", recover);
+    assert!(r["features"] == 1 && r.get("warnings").is_none(), "{r}");
+    assert!(!offered(), "nothing can take the design out again: the copy goes");
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
 /// #24349: a step this server does not know may switch the app to another design (a newer app,
 /// step by step with `rollback: false`), so feature ids before and after say nothing about each
 /// other. Feature 1 of the design it switches to fails; the batch names nothing.

@@ -2086,7 +2086,9 @@ pub struct RecoverParams {
     /// The recovery folder. Default: the app's own; a blank value, or one of 4096 bytes or more, counts as no value.
     #[serde(default)]
     pub dir: Option<String>,
-    /// Delete the entry once the design is open. Default: false.
+    /// Delete the entry once the design is open and safe. It stays, and the reply's warnings say
+    /// so, while a checkpoint is open (going back to it, as a batch that fails does, takes the
+    /// design out again) or while a running app still writes it. Default: false.
     #[serde(default)]
     pub discard: Option<bool>,
     /// For a design saved without the bodies of its linked designs, whose copy lacks the bodies
@@ -2121,7 +2123,8 @@ pub struct RecoverResult {
     /// How many of them failed to evaluate.
     pub errors: usize,
     /// The links of a design saved without linked bodies that were not read, or whose file
-    /// changed, each with why.
+    /// changed, each with why; and why the entry was kept though `discard` was asked. From the
+    /// app also where the design is, when it is in a tab of its own or one that is not shown.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.

@@ -3777,3 +3777,332 @@ fn reload_while_open_meshing_is_active_keeps_remember_and_tab_switch_does_not_le
     assert!(!crate::home::remembering(&app.home), "a tab switch drops the other design's picture");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A design saved to a file, then changed and autosaved by an app that stopped: the recovery
+/// folder, the entry's id and the file.
+fn stopped_app(dir: &std::path::Path) -> (std::path::PathBuf, String, String) {
+    let file = dir.join("bracket.sc").to_string_lossy().to_string();
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+    s.execute("file.save_as", &json!({"path": file})).unwrap();
+    s.execute("solid.cylinder", &json!({"radius": 4, "height": 50, "base": [100, 0, 0], "operation": "new"})).unwrap();
+    let recovery = dir.join("recovery");
+    let mut saver = solidcraft_engine::recovery::Autosaver::new(&recovery, std::time::Duration::ZERO).unwrap();
+    assert!(saver.save(&s).unwrap());
+    drop(saver);
+    let id = solidcraft_engine::recovery::orphans(&recovery).pop().unwrap().id;
+    (recovery, id, file)
+}
+
+fn recover_params(recovery: &std::path::Path, id: &str) -> serde_json::Value {
+    json!({"id": id, "dir": recovery.to_string_lossy()})
+}
+
+type Reply = std::sync::mpsc::Receiver<serde_json::Value>;
+
+/// A program asks for `doc.recover`; its worker is held until the sender is used.
+fn ask_to_recover(
+    w: &mut Win,
+    params: &serde_json::Value,
+    turn: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> (Reply, std::sync::Arc<solidcraft_control::Ticket>, std::sync::mpsc::Sender<()>) {
+    let (started, release) = hold_next(w);
+    let (mut request, reply) = crate::control::ControlRequest::new("engine.execute", json!({"command": "doc.recover", "params": params}));
+    request.chat_turn = turn;
+    let ticket = std::sync::Arc::clone(&request.ticket);
+    assert!(ticket.take());
+    assert!(crate::file_load::control(&mut w.app, request).is_none(), "a recovery goes to the file worker");
+    let worker = started.recv_timeout(std::time::Duration::from_secs(60)).expect("file worker started");
+    assert_ne!(worker, std::thread::current().id(), "the design is rebuilt on another thread");
+    (reply, ticket, release)
+}
+
+fn answered(w: &mut Win, reply: &Reply) -> serde_json::Value {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        w.frame(vec![]);
+        if let Ok(reply) = reply.try_recv() {
+            return reply;
+        }
+        assert!(std::time::Instant::now() < deadline, "doc.recover was not answered");
+        std::thread::yield_now();
+    }
+}
+
+fn blank_window() -> Win {
+    let mut w = Win::new();
+    w.app.home.open = false;
+    w
+}
+
+/// Every file of the recovery folder but the locks, with its bytes.
+fn copies(recovery: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let files = std::fs::read_dir(recovery).unwrap().map(|e| e.unwrap().path());
+    files
+        .filter(|p| p.extension().is_none_or(|e| e != "lock"))
+        .map(|p| (p.file_name().unwrap().to_string_lossy().to_string(), std::fs::read(&p).unwrap()))
+        .collect()
+}
+
+/// The recovery copy is all there is of the design until it is in a tab: a recovery asked to
+/// delete it (`discard`) that is cancelled, fails, loses its chat turn, its tab or its window while
+/// it computes leaves the copy as it was, and it can be recovered again.
+#[test]
+fn a_recovery_that_does_not_land_never_touches_its_copy() {
+    let dir = scratch("recover-keeps-copy");
+    for way in ["cancelled", "turn stopped", "tab closed", "window closed", "damaged"] {
+        let sub = dir.join(way.replace(' ', "-"));
+        std::fs::create_dir_all(&sub).unwrap();
+        let (recovery, id, _) = stopped_app(&sub);
+        let mut w = blank_window();
+        let mut params = recover_params(&recovery, &id);
+        params["discard"] = json!(true);
+        let turn = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (reply, ticket, release) = ask_to_recover(&mut w, &params, (way == "turn stopped").then(|| turn.clone()));
+        w.frame(vec![]);
+        if way == "damaged" {
+            std::fs::write(recovery.join(format!("{id}.sc")), "no design").unwrap();
+        }
+        let before = copies(&recovery);
+        assert!(before.len() >= 2, "{before:?}");
+        match way {
+            "cancelled" => {
+                ticket.cancel();
+            }
+            "turn stopped" => turn.store(false, std::sync::atomic::Ordering::Relaxed),
+            "tab closed" => {
+                crate::documents::open_tab(&mut w.app, solidcraft_engine_app::session()).unwrap();
+                crate::documents::close(&mut w.app, 0, true);
+                assert_eq!(w.app.docs.count(), 1);
+            }
+            _ => {}
+        }
+        if way == "window closed" {
+            drop(w);
+            let _ = release.send(());
+            // Nothing answers any more: give the worker the time a design this small takes.
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        } else {
+            let _ = release.send(());
+            let reply = answered(&mut w, &reply);
+            assert_eq!(reply["ok"], false, "{way}: {reply}");
+            frames_until(&mut w, "the file worker ends", |app| app.file_load.idle());
+            assert!(w.app.session.doc.features.is_empty(), "{way}: nothing landed");
+        }
+        assert_eq!(copies(&recovery), before, "{way}: the copy is as it was");
+        assert!(solidcraft_engine::recovery::orphans(&recovery).iter().any(|e| e.id == id), "{way}: it is still offered");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With `discard` the copy goes once the design is in and the tab's own autosave holds it; a
+/// window that keeps no autosaves keeps the copy and says so. Without `discard` it stays.
+#[test]
+fn a_recovery_deletes_its_copy_only_once_another_holds_the_design() {
+    let dir = scratch("recover-discard");
+    for (way, autosaves, discard) in [("kept", true, false), ("handed over", true, true), ("no autosaves", false, true)] {
+        let sub = dir.join(way.replace(' ', "-"));
+        std::fs::create_dir_all(&sub).unwrap();
+        let (recovery, id, _) = stopped_app(&sub);
+        let mut w = blank_window();
+        if autosaves {
+            crate::recovery_ui::start(&mut w.app, &recovery, std::time::Duration::from_secs(3600));
+            w.app.recoverable.clear();
+        }
+        let mut params = recover_params(&recovery, &id);
+        params["discard"] = json!(discard);
+        let (reply, _, release) = ask_to_recover(&mut w, &params, None);
+        release.send(()).unwrap();
+        let reply = answered(&mut w, &reply);
+        assert_eq!(reply["ok"], true, "{way}: {reply}");
+        let left = copies(&recovery);
+        let there = left.contains_key(&format!("{id}.sc"));
+        assert_eq!(there, way != "handed over", "{way}: {:?}", left.keys());
+        assert_eq!(reply["result"]["warnings"].is_array(), way == "no autosaves", "{way}: {reply}");
+        if way == "handed over" {
+            let own = left.keys().find_map(|name| name.strip_suffix(".sc")).expect("the tab's own copy");
+            let (doc, entry) = solidcraft_engine::recovery::load(&recovery, own).unwrap();
+            assert_eq!((doc.features.len(), entry.path), (w.app.session.doc.features.len(), w.app.session.path.clone()));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A copy another app still writes stays, whatever `discard` says: that app may have put newer work
+/// there since it was read, and would not write it again.
+#[test]
+fn a_recovery_keeps_the_copy_a_running_app_still_writes() {
+    let dir = scratch("recover-held");
+    let recovery = dir.join("recovery");
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+    let mut running = solidcraft_engine::recovery::Autosaver::new(&recovery, std::time::Duration::ZERO).unwrap();
+    assert!(running.save(&s).unwrap());
+    let mut w = blank_window();
+    crate::recovery_ui::start(&mut w.app, &recovery, std::time::Duration::from_secs(3600));
+    let mut params = recover_params(&recovery, &running.id);
+    params["discard"] = json!(true);
+    let (reply, _, release) = ask_to_recover(&mut w, &params, None);
+    release.send(()).unwrap();
+    let reply = answered(&mut w, &reply);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(w.app.session.doc.features.len(), 1);
+    assert!(copies(&recovery).contains_key(&format!("{}.sc", running.id)), "the running app's copy stays");
+    let warned = reply["result"]["warnings"][0].as_str().is_some_and(|why| why.contains(solidcraft_engine::recovery::IN_USE));
+    assert!(warned, "{reply}");
+    drop(running);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A batch that recovers a design and fails after it goes back to its checkpoint, which takes the
+/// design out again: the copy it was told to delete is still there (the MCP `batch` tool sends
+/// these commands one by one, as the app refuses such a batch).
+#[test]
+fn a_recovery_keeps_its_copy_while_a_checkpoint_can_take_the_design_out() {
+    let dir = scratch("recover-rollback");
+    let (recovery, id, _) = stopped_app(&dir);
+    let mut w = blank_window();
+    crate::recovery_ui::start(&mut w.app, &recovery, std::time::Duration::from_secs(3600));
+    w.app.recoverable.clear();
+    let mut params = recover_params(&recovery, &id);
+    params["discard"] = json!(true);
+    let checkpoint = w.app.run("edit.checkpoint", json!({})).unwrap()["checkpoint"].clone();
+    let (reply, _, release) = ask_to_recover(&mut w, &params, None);
+    release.send(()).unwrap();
+    let reply = answered(&mut w, &reply);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(w.app.session.doc.features.len(), 2, "the design is in");
+    let warned = reply["result"]["warnings"][0].as_str().is_some_and(|why| why.contains(solidcraft_engine::recovery::CHECKPOINT_OPEN));
+    assert!(warned, "{reply}");
+    assert!(w.app.run("solid.extrude", json!({"distance": "bogus +"})).is_err(), "the next step fails");
+    w.app.run("edit.restore_checkpoint", json!({"checkpoint": checkpoint})).unwrap();
+    assert!(w.app.session.doc.features.is_empty(), "the rollback took the design out");
+    w.frame(vec![]);
+    assert!(solidcraft_engine::recovery::orphans(&recovery).iter().any(|e| e.id == id), "its copy is still offered");
+    // With no checkpoint open the copy goes.
+    let mut w = blank_window();
+    crate::recovery_ui::start(&mut w.app, &recovery, std::time::Duration::from_secs(3600));
+    w.app.recoverable.clear();
+    let (reply, _, release) = ask_to_recover(&mut w, &params, None);
+    release.send(()).unwrap();
+    let reply = answered(&mut w, &reply);
+    assert!(reply["ok"] == true && reply["result"].get("warnings").is_none(), "{reply}");
+    assert!(!copies(&recovery).contains_key(&format!("{id}.sc")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The window draws while a program's recovery computes, and the design then takes the place of the
+/// one its tab showed, with the reply and the design the command alone gives.
+#[test]
+fn the_window_keeps_drawing_while_a_program_recovers_a_design() {
+    let dir = scratch("recover-frames");
+    let (recovery, id, file) = stopped_app(&dir);
+    let params = recover_params(&recovery, &id);
+    let mut direct = solidcraft_engine_app::session();
+    let expected = direct.execute("doc.recover", &params).unwrap();
+    let mut w = blank_window();
+    let (blank, tab) = (w.app.session.doc.clone(), w.app.docs.active_tab());
+    let (reply, _, release) = ask_to_recover(&mut w, &params, None);
+    for _ in 0..5 {
+        w.frame(vec![]);
+        assert!(w.app.file_load.busy() && reply.try_recv().is_err(), "frames finish before the worker is released");
+        assert!(std::sync::Arc::ptr_eq(&w.app.session.doc, &blank), "the design shown stays until then");
+    }
+    release.send(()).unwrap();
+    let reply = answered(&mut w, &reply);
+    assert_eq!(reply, json!({"ok": true, "result": expected}));
+    assert_eq!((w.app.docs.count(), w.app.docs.current_tab()), (1, tab), "in the tab that asked");
+    assert_eq!(fingerprint(&w.app.session), fingerprint(&direct));
+    assert!(w.app.session.is_dirty(), "a recovered design is not saved");
+    assert!(w.app.session.path.as_deref().is_some_and(|p| crate::documents::same_path(p, &file)));
+    assert!(solidcraft_engine::recovery::orphans(&recovery).iter().any(|e| e.id == id), "not asked to delete the copy");
+    let steps = [json!({"command": "doc.recover", "params": params})];
+    assert!(crate::control::batch_refusal(&steps).is_some_and(|why| why.contains("loads a file")), "a batch would compute it in one frame");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The design a recovery replaces is the one of the tab it was asked in, shown or not, and only
+/// while it is as it was then with nothing unsaved: a design changed meanwhile, or that had
+/// changes already, keeps its tab and the recovered one gets its own. The reply says where the
+/// design is when it is not the one shown, and only then.
+#[test]
+fn a_recovery_never_takes_the_place_of_a_changed_design() {
+    let dir = scratch("recover-place");
+    let (recovery, id, file) = stopped_app(&dir);
+    let params = recover_params(&recovery, &id);
+    let edit = |w: &mut Win| w.app.run("solid.box", json!({"length": 7, "width": 7, "height": 7})).unwrap();
+    let recovered = |s: &Session| s.path.as_deref().is_some_and(|p| crate::documents::same_path(p, &file)) && s.doc.features.len() == 2;
+    for way in ["changed meanwhile", "changed before", "another tab shown", "changed behind"] {
+        let mut w = blank_window();
+        if way == "changed before" {
+            edit(&mut w);
+        }
+        let tab = w.app.docs.active_tab();
+        let (reply, _, release) = ask_to_recover(&mut w, &params, None);
+        if way == "changed meanwhile" || way == "changed behind" {
+            edit(&mut w);
+        }
+        if way == "another tab shown" || way == "changed behind" {
+            crate::documents::open_tab(&mut w.app, solidcraft_engine_app::session()).unwrap();
+            assert_ne!(w.app.docs.current_tab(), tab);
+        }
+        let shown = w.app.docs.current_tab();
+        release.send(()).unwrap();
+        let reply = answered(&mut w, &reply);
+        assert_eq!(reply["ok"], true, "{way}: {reply}");
+        let asked = if w.app.docs.current_tab() == tab { &w.app.session } else { &w.app.docs.slot_for_tab(tab).expect("its tab").session };
+        if way == "another tab shown" {
+            assert!(recovered(asked), "{way}: the tab that asked has it");
+            assert_eq!((w.app.docs.count(), w.app.docs.current_tab()), (2, shown), "{way}: the person stays where they are");
+            assert!(w.app.session.doc.features.is_empty() && asked.is_dirty());
+            let warnings = reply["result"]["warnings"].as_array().expect("it is not shown");
+            assert_eq!(warnings.len(), 1, "{reply}");
+            let where_it_is = warnings[0].as_str().unwrap();
+            assert!(where_it_is.contains("behind the one shown, in tab 1 of 2") && where_it_is.contains(&asked.document_id), "{reply}");
+            assert!(where_it_is.contains("acts on the one shown"), "a program that is no Assistant names it: {reply}");
+        } else {
+            assert!(asked.doc.features.len() == 1 && asked.path.is_none() && asked.is_dirty(), "{way}: its changes are there");
+            assert_eq!(w.app.docs.count(), if way == "changed behind" { 3 } else { 2 }, "{way}");
+            let all: Vec<&Session> = std::iter::once(&w.app.session).chain(w.app.docs.background()).collect();
+            assert_eq!(all.into_iter().filter(|s| recovered(s)).count(), 1, "{way}: in a tab of its own");
+            assert!(reply["result"]["warnings"][0].as_str().is_some_and(|why| why.contains("a tab of its own")), "{reply}");
+            assert_eq!(reply["result"]["warnings"].as_array().map(Vec::len), Some(1), "{way}: it is shown, so nothing else is said: {reply}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The Assistant's turn that asked goes on with the design it recovered: in its tab, or in the one
+/// the design got because the Assistant's had unsaved changes, shown or behind.
+#[test]
+fn the_assistants_turn_goes_on_with_the_design_it_recovered() {
+    let dir = scratch("recover-turn");
+    let (recovery, id, file) = stopped_app(&dir);
+    let params = recover_params(&recovery, &id);
+    for (changed, follow) in [(false, true), (true, true), (true, false)] {
+        let mut w = blank_window();
+        w.app.preferences.agent_shared_session = false;
+        w.app.preferences.agent_follow_opened_tabs = follow;
+        if changed {
+            w.app.run("solid.box", json!({"length": 7, "width": 7, "height": 7})).unwrap();
+        }
+        let tab = w.app.docs.active_tab();
+        w.app.agent_chat.start_test_turn(&w.app.session, Some(tab));
+        let turn = w.app.agent_chat.active_turn().unwrap();
+        let (reply, _, release) = ask_to_recover(&mut w, &params, Some(turn.clone()));
+        release.send(()).unwrap();
+        let reply = answered(&mut w, &reply);
+        assert_eq!(reply["ok"], true, "{changed} {follow}: {reply}");
+        assert_eq!(w.app.docs.count(), if changed { 2 } else { 1 }, "{changed} {follow}");
+        assert_eq!(w.app.docs.current_tab() == tab, !changed || !follow, "{changed} {follow}: shown as the preference says");
+        assert!(turn.load(std::sync::atomic::Ordering::Relaxed) && w.app.agent_chat.has_active_turn(), "{changed} {follow}: the turn goes on");
+        let target = w.app.agent_chat.target_tab().unwrap_or_else(|| w.app.docs.current_tab());
+        let s = if target == w.app.docs.current_tab() { &w.app.session } else { &w.app.docs.slot_for_tab(target).expect("its tab").session };
+        assert!(s.path.as_deref().is_some_and(|p| crate::documents::same_path(p, &file)), "{changed} {follow}: on the recovered design");
+        let warnings = reply["result"]["warnings"].as_array().cloned().unwrap_or_default();
+        let behind = warnings.iter().filter_map(serde_json::Value::as_str).find(|w| w.contains("behind the one shown"));
+        assert_eq!(behind.is_some(), changed && !follow, "{changed} {follow}: said only when it is not shown: {reply}");
+        assert!(behind.is_none_or(|w| w.contains(&s.document_id) && w.contains("Your next commands act on it there")), "{reply}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

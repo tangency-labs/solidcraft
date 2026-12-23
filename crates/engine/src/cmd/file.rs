@@ -239,7 +239,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&RECOVER_CONTRACT)
         .output(output_schema_for::<RecoverResult>)
-        .params("id (from doc.recovery_list); dir?; discard?: bool (delete the entry once open); linked_bodies?: all|folder (a design saved without the bodies of its linked designs, whose copy lacks a link's bodies: which linked design files are read for them, as doc.open's `linked_bodies`; default all) — opens it with its file path, unsaved; → warnings name each link not read"),
+        .params("id (from doc.recovery_list); dir?; discard?: bool (delete the entry once the design is safe: it stays, and warnings says so, while a checkpoint is open or a running app writes it); linked_bodies?: all|folder (a design saved without the bodies of its linked designs, whose copy lacks a link's bodies: which linked design files are read for them, as doc.open's `linked_bodies`; default all) — opens it with its file path, unsaved; → warnings name each link not read, and an entry that was kept"),
     CommandSpec::new("doc.recovery_discard", "Discard Recovered Design", crate::checked!("doc.recovery_discard", recovery_discard))
         .any_part()
         .icon("delete")
@@ -6923,7 +6923,7 @@ fn recover(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // The copy holds the linked bodies the design had; a link not read before the copy was made
     // is read now by the same rule as when the design opens.
-    let (opened, warnings) = Session::opened_at_reading(doc, None, entry.path.as_deref(), s.validation(), which);
+    let (opened, mut warnings) = Session::opened_at_reading(doc, None, entry.path.as_deref(), s.validation(), which);
     let mut recovered = crate::recovery::restore_draft(opened, draft.as_deref())?;
     // The file as the app that made the copy knew it, not as it is now: Save asks before it
     // replaces work written since, and a design opened read-only stays so.
@@ -6932,10 +6932,15 @@ fn recover(s: &mut Session, p: &Value) -> Result<Value> {
     recovered.read_only = saving.read_only;
     // Where each drawing kept in a file of its own is, so a save writes it there again.
     recovered.drawing_files = crate::recovery::drawing_files(&dir, id, &recovered.doc);
-    if bool_(p, "discard").unwrap_or(false) {
-        crate::recovery::remove(&dir, id)?;
-    }
     s.replace_design(recovered);
+    // Only now: until the design is in, and nothing can take it out again, the copy is all there is of it.
+    if bool_(p, "discard").unwrap_or(false) {
+        let kept = match crate::recovery::still_needed(s, &dir, id) {
+            Some(why) => Some(why.to_string()),
+            None => crate::recovery::remove(&dir, id).err().map(|e| e.to_string()),
+        };
+        warnings.extend(kept.map(|why| format!("the recovery copy was kept: {why}")));
+    }
     let errors = s.model.results.iter().filter(|r| r.error.is_some()).count();
     let reply = RecoverResult {
         id: id.to_string(),
