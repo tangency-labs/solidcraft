@@ -1179,10 +1179,12 @@ fn definition_surface_proved(
             let mut definition = OffsetDefinition::from_record(k, d)?;
             let sheet = form.into_owned();
             // a net the certificate refuses for its own reason (a rational one) refuses typed; a net
-            // proved past the stored bound is not certified within it
+            // proved past the stored bound is not certified within it, unless the bound is the one
+            // stated for these numbers before the proof counted its rounding (#28777): it takes
+            // the bound proved now
             let proved = proved_offset(k, d, &definition, &sheet)?;
             #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
-            if !(proved <= d.bound) {
+            if !(proved <= d.bound) && !definition.take_proof_of_old_bound(k, &sheet, proved)? {
                 return Ok(Err(proved));
             }
             // As the procedural arm: a fast read marks the stated bound; a certifying read does not.

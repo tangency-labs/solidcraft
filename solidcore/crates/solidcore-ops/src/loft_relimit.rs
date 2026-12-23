@@ -154,7 +154,7 @@ fn flat_wall(sheet: &Brep, face: usize) -> Result<Brep> {
     })?
     .map_err(|e| match e {
         Error::Unsupported(_) => Error::Unsupported(NOT_A_FLAT_WALL),
-        e if e.is_cancelled() || matches!(e, Error::OutOfFuel { .. } | Error::Internal(_)) => e,
+        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::Internal(_)) => e,
         _ => Error::Unsupported(NOT_A_SPLINE_AGAIN),
     })?
     .ok_or(Error::Exception)?;
