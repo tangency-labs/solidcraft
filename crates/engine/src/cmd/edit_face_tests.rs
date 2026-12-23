@@ -517,3 +517,26 @@ fn net_edits_saved_by_0_69_0_rebuild_in_the_directions_they_were_made_in() {
     run(&mut s, "timeline.edit", json!({"feature": "Up", "set": {"plane.distance": "35"}}));
     skin_is(&mut s, &at(35.0), true);
 }
+
+/// SolidCraft 0.69.0 saved `rebuild-then-edit-lofted-0.69.0.sc`: [`skin`], a Rebuild Surface to 2
+/// cubic spans along the splines, which handed the face back with u along them, and an Edit Face
+/// made on that face, moving point (2, 0), (15, 0, 0), by 1 in y. A redefine of the rebuild's
+/// tolerance keeps the way it hands the face back, so the Edit Face still follows it.
+/// One knot at 0.5 makes (0, 0), (5, 5), (15, 0), (25, -5), (30, 0) of the
+/// lower spline and (0, 5), (5, 1), (15, 2), (25, 3.5), (30, 0) of the upper.
+#[test]
+fn a_rebuild_saved_by_0_69_0_keeps_its_directions_when_it_is_redefined() {
+    let net: Vec<_> =
+        [([0.0, 0.0], [0.0, 5.0]), ([5.0, 5.0], [5.0, 1.0]), ([15.0, 1.0], [15.0, 2.0]), ([25.0, -5.0], [25.0, 3.5]), ([30.0, 0.0], [30.0, 0.0])]
+            .iter()
+            .map(|(low, high)| vec![[low[0], low[1], 0.0], [high[0], high[1], 30.0]])
+            .collect();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/rebuild-then-edit-lofted-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    skin_is(&mut s, &net, true);
+    let rebuild = json!({"body": "Skin", "faces": [[0, 0, 0]], "degree": {"u": 1, "v": 3}, "spans": {"u": 1, "v": 2}, "tolerance": 0.02});
+    run(&mut s, "timeline.redefine", json!({"feature": "Rebuild", "command": "surface.rebuild", "params": rebuild}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    skin_is(&mut s, &net, true);
+}
