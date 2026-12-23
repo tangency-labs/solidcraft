@@ -384,7 +384,7 @@ pub(super) fn rib_walls(
             // The side the rib's own wall took, seen from the copy's sketch plane: a mirrored
             // plane's normal points against the mirrored normal.
             let kept = match (own.get(i), normal_there) {
-                (Some(WallSide::Grows(side)), Some(n)) => Some(if n.dot(ss.plane.normal()) < 0.0 { -side } else { *side }),
+                (Some(WallSide::Grows(side)), Some(n)) => Some(if cad_geom::facing::opposed(n, ss.plane.normal()) { -side } else { *side }),
                 _ => None,
             };
             let (wall, grew) = rib_tool_normal(st, &ss, g, t, depth, *flip, *whole_curves, *symmetric, draft, kept)?;
@@ -1152,7 +1152,7 @@ fn rib_tool_normal(
         let (a, b) = if sign > 0.0 { (0.0, h) } else { (-h, 0.0) };
         (a, b, probes, Some(grew))
     };
-    let finish = |body, profile: &crate::lineage::ProfileRoles<'_>| {
+    let finish = |body, profile: &crate::lineage::ProfileRoles<'_>| -> Result<Traced> {
         let traced = draft.wall(body, profile, &ss.plane, WallSection::Profile { reverse: a == 0.0 }, a < 0.0 && b > 0.0)?;
         Ok(if depth.is_none() { trim_rib_to_next_face(st, traced, &probes) } else { traced })
     };
