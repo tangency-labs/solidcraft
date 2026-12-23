@@ -792,8 +792,10 @@ returns its current placement without moving it. Moving the last view out of a p
 window and sets `closed_source`. Closing a pop-out directly returns its live views to the main
 window. Window changes leave the design and its undo history untouched. A design can have eight
 pop-outs. Opening a ninth returns `too_many_windows`. Trying to move the last main-window view
-returns `last_view_of_main_window`. Closing window `0` returns `cannot_close_main_window`. Invalid ids
-return `no_such_view` or `no_such_window`, and invalid geometry returns `bad_geometry`.
+returns `last_view_of_main_window`. Closing window `0` returns `cannot_close_main_window`, and renaming it returns
+`cannot_rename_main_window`. The window options commands return `main_window_has_no_options` for window `0` and
+`no_pop_out_window` when no window is given and none has focus. Invalid ids
+return `no_such_view` or `no_such_window` (`window_not_found` for the options commands), and invalid geometry returns `bad_geometry`.
 A browser host returns `windows_unavailable` when asked to open a native window.
 A headless tab host reports its virtual windows with `display: null`.
 
@@ -1433,7 +1435,6 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 
 - `accent` (retired: a `#rrggbb` is folded into the accent option of the theme in use as a Custom hue and vividness inside that theme's limits, `""` resets it; a theme that opted out or offers no Custom keeps its own colours; anything else is an error. Set the accent with `theme_options` instead: `{"theme_options": {"onyx": {"accent": 1}}}` picks a swatch by position, `{"accent": {"hue": 212, "vividness": 55}}` a Custom colour, and the reply's `theme_accent` is the resolved `#rrggbb`)
 - `angle_decimals`
-- `assembly_move_handles` (default true): explicit Assembly Move uses the permitted joint-motion handles; false keeps the previous Move panel.
 - `ask_import_options` (default true: ask for available file import options, including SVG placement when opening from the desktop File menu or its shortcut. False opens those files with their default import settings. Preferences → General → Dialogs, handle `prefs:ask_import_options`.)
 - `auto_operation` (default true: feature windows choose Join, New Body or Cut from what their material touches until one is picked; false: each keeps the operation it opens with, Extrude its own Join or Cut)
 - `background_image` (string, default empty: a picture's file, shown behind the model and covering the window from its centre; a photo stored turned by its EXIF orientation is shown upright, #19138).
@@ -1522,7 +1523,7 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `middle_double_click` (`home` (default), `fit`, `off`)
 - `msaa`
 - `my_library_folder` (default the `libraries` folder in SolidCraft's data folder; empty in the web app, which has no My Library): the folder new libraries are saved to, used right after the built-in library; a folder outside the caller's allowed folders is refused, #12982
-- `nav` (`fusion`, `right-drag-orbit`, `solidworks`, `creo`, `catia`, `inventor`, `alias`, `maya`, `blender`, `tinkercad`, `openscad`, `touchpad`)
+- `nav` (`fusion`, `right-drag-orbit`, `solidworks`, `creo`, `catia`, `inventor`, `alias`, `maya`, `blender`, `tinkercad`, `openscad`, `freecad`, `freecad-gesture`, `touchpad`)
 - `nav_bridge_enabled` (default false) and `nav_bridge_port` (default 8765: a device's own app on this computer moves the view, [the navigation bridge](3d-mouse.md#device-apps-the-navigation-bridge))
 - `navigator_arrows` (default true: the custom view navigator has orbit and roll arrows around its body; also `view.navigator {arrows}`)
 - `navigator_fit` (default false: a view chosen on a view navigator also looks at the middle of the model from the one distance that fits its bounding sphere in the free part of the view, at `home_fit_size`; Home and an opened design use the same zoom and centre while it is on, so views chosen after them only turn; #10091)
@@ -1551,7 +1552,8 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `plugin_max_memory_mib` (integer 1…4096, default 128): plugin memory ceiling in MiB, subject to memory approved for an exact package at install. Plugin ceilings persist as user preferences, never design data. The guest time, fuel and host-call fields accept exact integers through `u64::MAX`; `ui.prefs` validates all supplied values before applying changes. See [host ceilings](plugin-runtime.md#change-the-host-ceilings-without-rebuilding).
 - `preview_reselect_modifier` (`primary_at_least` (default: Command on macOS or Control elsewhere, with extra modifiers allowed), `control` (physical Control alone), `primary` (Command on macOS or Control elsewhere, alone), `alt`, `shift`, or `disabled`: temporarily hide the feature preview for geometry reselect; see Preview Reselect Modifier below)
 - `print_face_highlight` (0…1, default 0.2: how strongly a print face is tinted and outlined in the view, #8429; 0 draws no highlight)
-- `quick_measure` (default false: the selection's length, area or distance in the view's bottom right corner, the rect `measure:quick`; #7000)
+- `quick_measure` (default false) shows measurements for the selection in the bottom right corner of the view (`measure:quick`). `view.quick_measure {"on":true}` enables it, `{"on":false}` disables it and `{}` toggles it. The Measure checkbox (`measure:quick_measure`) and Display menu (`view:quick_measure`) share the same preference.
+- `radial_tools`: custom context-ring tools as `{model: [id, ...], sketch: [id, ...]}`. Missing or null lists use the shipped tools. Each ring keeps up to eight distinct known tools clockwise from the top; an empty list removes them all. Mouse gesture lists are separate.
 - `region_pick_takes_holes` (default false: a click inside a closed profile for the Entities of Sketch Transform, Move/Copy, Scale, Mirror and the sketch patterns picks the curves of its outline, and a shape inside it is picked by a click inside that shape, #14496; true also picks the curves of its holes, as before)
 - `remember_stand_up` (default true: reuse the stand-up or Leave it answer per SHA-256 of the original file bytes, at most 500 answers with oldest-first eviction; false restores asking on every open)
 - `remember_toolbar_tab` (default true: each design tab comes back on the toolbar tab it showed when it was left, with its contextual tab and the tab a sketch returns to, also when `keep_work_on_tab_switch` is off; a new design starts on MODEL, and a tab no longer shown falls back as usual; false: a switch shows MODEL unless `keep_work_on_tab_switch` keeps the tab, as before)

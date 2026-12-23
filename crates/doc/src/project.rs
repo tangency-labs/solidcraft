@@ -1436,6 +1436,23 @@ fn link_plane(doc: &Document, src: &LinkSource) -> Option<(PlaneRef, String)> {
     }
 }
 
+/// Whether `src` is a plane with no line on the sketch plane `plane`: one parallel to it, the
+/// sketch's own plane among them, which [`resolve_at`] refuses as projecting to nothing (#34442).
+/// False for any other source and for a plane that does not resolve (its resolve says why).
+pub fn plane_has_no_trace(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    plane: &Plane,
+    src: &LinkSource,
+    frame: Option<&(u64, crate::Mat)>,
+) -> bool {
+    let Some((pr, _)) = link_plane(doc, src) else { return false };
+    let Ok(other) = doc.resolve_plane_in(vals, &pr, 0, 0, Some(st)) else { return false };
+    let Ok(other) = plane_in_sketch_frame(doc, &pr, other, st, frame) else { return false };
+    plane_trace(plane, &other).is_none()
+}
+
 /// Whether a curve (world points) leaves the sketch plane: included, it then stays 3D.
 fn off_plane(plane: &Plane, pts: &[Vec3]) -> bool {
     let size = pts.iter().fold(1.0_f64, |m, p| m.max(p.len()));
