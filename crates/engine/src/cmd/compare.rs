@@ -30,14 +30,22 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.compare", "Com
     .output(output_schema_for::<Comparison>)
     .params(
     "a, b: body names (default: the two selected bodies, or the design's only two), in world placement; tolerance?: mm (0.001 to 10, default 0.01): \
-     surfaces closer than this agree; spacing?: mm (default 0.5): the largest piece of a face sampled as one point, coarser for a body that would need \
-     more than max_points? (default 8 million, up to 50 million) samples; max_regions? (default 50); color?: true | {only_in_a?, only_in_b?: \"#rrggbb\"} \
+     surfaces closer than this agree; spacing?: mm (0.01 to 1000, default 0.5): the largest piece of a face sampled as one point, coarser for a body that \
+     would need more than max_points? (10 000 to 50 million, default 8 million) samples; max_regions? (1 to 1000, default 50): the most regions listed \
+     and measured, chosen by the volume their surfaces suggest; the rest are counted in unlisted_regions; color?: true | {only_in_a?, only_in_b?: \"#rrggbb\"} \
      (colours the faces that hold a region, red where only a has material and green where only b has: the faces mostly beyond the tolerance, else the \
      one with the largest share; an undo step); measure_regions?: (default true) false skips the exact cuts a − b and b − a, so the regions' \
      volumes and centres are not measured, for bodies whose cuts would be long (each cut is stopped after 30 s or at its work budget) → a, b: volume_mm3, area_mm2, center_of_mass, bbox; difference: b − a; \
-     deviation: a_to_b, b_to_a (max_mm, mean_mm, at, area_beyond_mm2); regions, largest first: side (only_in_a | only_in_b), volume_mm3, center and bbox (measured_by: \"boolean\": exact, the pieces of a − b or \
-     b − a there, measured as inspect.measure does; \"sampled\": estimated from mesh line sampling when the cut failed, timed out, or hit its work budget; \"not measured\": the cut was cancelled, was not asked for, a body encloses no volume, or no volume could be measured, so volume_mm3 and center are null and not_measured says why), area_mm2, max_deviation_mm, at, faces_a, faces_b (face indices, as model.faces lists them); identical; verdict; warnings \
-     (a body whose surface does not enclose what it measures, lines left out, a cut that could not be made or was stopped). The regions are found from the two \
+     tolerance_mm: the tolerance used; deviation: a_to_b, b_to_a (max_mm, mean_mm, at, area_beyond_mm2, area_mm2 sampled, points: how many samples), max_mm: \
+     the larger maximum; regions, largest first: index (from 1), side (only_in_a | only_in_b), material_of (the body that has the material), volume_mm3, \
+     center and bbox (measured_by: \"boolean\": exact, the pieces of a − b or \
+     b − a there, measured as inspect.measure does; \"sampled\": estimated from mesh line sampling when the cut failed, timed out, or hit its work budget; \"not measured\": the cut was cancelled, was not asked for, a body encloses no volume, or no volume could be measured, so volume_mm3 and center are null and not_measured says why), area_mm2 (area_a_mm2 on a plus area_b_mm2 on b), max_deviation_mm, at, faces_a, faces_b \
+     (face indices, as model.faces lists them), resolution (along, line_spacing_mm, lines, skipped_lines: the lines the surfaces were sampled along); \
+     only_in_a, only_in_b: regions (how many listed regions are on that side) and volume_mm3 (their volume together, null when one of them is not measured); \
+     unlisted_regions: the regions past max_regions, counted but not measured; identical: true only with no region listed or unlisted; verdict, which \
+     adds \"(and N more, not measured)\" for unlisted regions; warnings (a body whose surface does not enclose what it measures, lines left out, a cut \
+     that could not be made or was stopped); sampling: spacing_mm, chord_mm (a quarter of the tolerance), triangles_a, triangles_b; colored_faces, with \
+     color: how many faces were coloured. The regions are found from the two \
      surfaces, so near-identical bodies compare too",
 )];
 
@@ -135,27 +143,37 @@ fn difference(ma: &Value, mb: &Value) -> Difference {
     }
 }
 
-/// The volume a closed mesh encloses (divergence theorem, about its box's centre).
-fn enclosed_volume(m: &solidcraft_geom::Mesh) -> f64 {
-    let o = m.bounds().center();
-    m.triangles.iter().filter_map(|t| m.tri(t)).map(|[a, b, c]| (a - o).dot((b - o).cross(c - o)) / 6.0).sum()
+/// What makes the comparison less certain: a body whose comparison mesh leaves faces out (the
+/// mesher could not mesh them), so the comparison reads its surface with a gap there. Nothing
+/// else about a body needs a mesh to tell: its volume is integrated on its exact faces, and a
+/// body that is not closed (read off its edges) measures no volume, its regions saying why theirs
+/// are not measured.
+fn warnings(bodies: [(&str, &solidcraft_doc::ModelBody, &solidcraft_geom::Mesh); 2]) -> Vec<String> {
+    bodies.iter().filter_map(|(name, body, mesh)| unmeshed_warning(name, faces_left_out(body, mesh))).collect()
 }
 
-/// What makes the comparison less certain: a body whose surface does not enclose what it
-/// measures (open, or faces that failed).
-fn warnings(bodies: [(&str, &Value, &solidcraft_geom::Mesh); 2], chord: f64) -> Vec<String> {
-    let mut out = Vec::new();
-    for (name, measure, mesh) in bodies {
-        let (Some(v), area) = (measure["volume_mm3"].as_f64(), measure["area_mm2"].as_f64().unwrap_or(0.0)) else { continue };
-        let enclosed = enclosed_volume(mesh);
-        // A mesh within `chord` of the surface encloses the volume to within chord × area.
-        if !((enclosed - v).abs() <= chord * area.abs() + 1e-6 * v.abs()) {
-            out.push(format!(
-                "`{name}`: its surface encloses {enclosed:.3} mm³ but the body measures {v:.3} mm³: it is open or has faces that failed, so its measures and the regions near the gap are unreliable"
-            ));
+/// The faces of `body` that `mesh`, the comparison's mesh of it, holds no triangle of. None for
+/// a mesh body, which is its own mesh.
+fn faces_left_out(body: &solidcraft_doc::ModelBody, mesh: &solidcraft_geom::Mesh) -> usize {
+    if body.body.is_mesh() {
+        return 0;
+    }
+    let mut meshed = vec![false; body.body.face_count()];
+    for &f in &mesh.tri_face {
+        if let Some(m) = meshed.get_mut(f as usize) {
+            *m = true;
         }
     }
-    out
+    meshed.iter().filter(|m| !**m).count()
+}
+
+/// The warning for body `name` with `left_out` faces missing from its comparison mesh, none for
+/// none.
+fn unmeshed_warning(name: &str, left_out: usize) -> Option<String> {
+    (left_out > 0).then(|| {
+        let faces = if left_out == 1 { "one of its faces does".to_string() } else { format!("{left_out} of its faces do") };
+        format!("`{name}`: {faces} not mesh, so the comparison reads its surface without them and the regions near them are unreliable")
+    })
 }
 
 /// A region's volume, centre and box, measured or sampled.
@@ -533,12 +551,18 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     let (Some(ba), Some(bb)) = (st.body(&na), st.body(&nb)) else { return Err(bad(cmd, "no such body")) };
     // Meshed within a quarter of the tolerance (the kernel goes no finer than a millionth of a
     // body's size), so two meshes of one surface agree well within it.
+    if caller_cancelled() {
+        return Err(crate::EngineError::Cancelled(cmd.into()));
+    }
     let chord = tolerance / 4.0;
     let mut done = solidcraft_kernel::map_on_threads(&[ba, bb], 2, |b| {
         (super::inspect::measure_json(b), b.body.mesh(&solidcraft_kernel::MeshTolerance::chord(chord)))
     })
     .into_iter()
     .zip([&na, &nb]);
+    if caller_cancelled() {
+        return Err(crate::EngineError::Cancelled(cmd.into()));
+    }
     let mut next = || -> Result<(Value, solidcraft_geom::Mesh)> {
         let Some((r, name)) = done.next() else { return Err(bad(cmd, "no such body")) };
         let (m, mesh) = r.ok_or_else(|| bad(cmd, format!("`{name}`: measuring it failed")))?;
@@ -554,7 +578,9 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
         let jobs: Vec<usize> = (0..n).collect();
         solidcraft_kernel::for_each_on_threads(&jobs, 16, |i| job(*i));
     };
-    let c = compare::compare(&mesh_a, &mesh_b, &options, &each);
+    let Some(c) = compare::compare_until(&mesh_a, &mesh_b, &options, &each, &caller_cancelled) else {
+        return Err(crate::EngineError::Cancelled(cmd.into()));
+    };
     // The regions' exact volumes, from the cuts of two bodies that enclose volumes, with a
     // sampled fallback when a cut fails, hits its work budget, or times out.
     let (measures, exact_notes) = if c.regions.is_empty() {
@@ -565,7 +591,11 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
             vec!["not asked (measure_regions: false): the regions' volumes are not measured".to_string()],
         )
     } else if ba.is_closed() && bb.is_closed() {
-        exact_regions(&ba.body, &bb.body, &c, c.spacing.max(tolerance))
+        let out = exact_regions(&ba.body, &bb.body, &c, c.spacing.max(tolerance));
+        if caller_cancelled() {
+            return Err(crate::EngineError::Cancelled(cmd.into()));
+        }
+        out
     } else {
         (vec![RegionMeasure::Unmeasured; c.regions.len()], vec!["a body encloses no volume, so the regions' volumes are not measured".to_string()])
     };
@@ -649,7 +679,7 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     let ((ca, va, sampled_a), (cb, vb, sampled_b)) = (total(Side::OnlyInA), total(Side::OnlyInB));
     let worst = c.a_to_b.max.max(c.b_to_a.max);
     let identical = c.regions.is_empty() && c.unlisted == 0;
-    let mut warnings = warnings([(na.as_str(), &measure_a, &mesh_a), (nb.as_str(), &measure_b, &mesh_b)], chord);
+    let mut warnings = warnings([(na.as_str(), ba, &mesh_a), (nb.as_str(), bb, &mesh_b)]);
     // Volumes left out on request make nothing less certain: said on the regions alone.
     if measure_regions {
         warnings.extend(exact_notes);

@@ -15,7 +15,10 @@ use crate::math::EFF_ZERO;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::crv_fit::p1::ParamMethod;
 
+mod arc_length;
 mod radii;
+
+pub use arc_length::ArcLengthMap;
 
 /// Why an evaluation asked for one derivative has it: it returns the point and the
 /// derivative.
@@ -48,6 +51,26 @@ pub enum FilletLawKind {
     },
 }
 
+/// Which round a variable-radius law builds: what its radius measures (not upstream, which
+/// builds the rolling ball only).
+///
+/// Both put the section's centre in the plane square to the edge at each point of it, the
+/// same distance from both faces; they differ in the section that centre carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RoundSection {
+    /// The envelope of balls of radius `r(s)` rolled along the edge touching both faces:
+    /// each section is the circle along which the envelope touches its ball, tilted from
+    /// the plane square to the edge where the radius changes. The radius is the round's
+    /// curvature across it and a ball of that radius touches it without cutting in.
+    #[default]
+    RollingBall,
+    /// The circle of radius `r(s)` in the plane square to the edge at `s`, tangent there to
+    /// both faces' sections: the section definition, whose cross-sections are circles in
+    /// planes square to the spine (brep-bench's variable round). A section square to the edge
+    /// cuts the round in that circle exactly.
+    SquareToEdge,
+}
+
 /// A fillet law (`SmFilletLaw`, CO-PORTED from unit `blend.fillet_executive_p1`,
 /// whose [`FilletLaw::evaluate`](crate::blend::fillet_executive::p1) lives in that
 /// unit): the radius along the filleted edge and the extended edge curve it keeps.
@@ -62,6 +85,12 @@ pub struct FilletLaw {
     pub edge_arc_length: f64,
     /// `m_pExtended`: the extended edge curve.
     pub extended: Option<BSplineCurve>,
+    /// Not upstream: the round the law builds ([`RoundSection::RollingBall`] by default).
+    pub section: RoundSection,
+    /// Not upstream: the law stays on its edge's own parameter even where it has no corner
+    /// inside that edge ([`FilletLaw::along_arc_length`] declines it): a piece of a chain
+    /// whose law has a corner on some piece.
+    pub keeps_parameter: bool,
 }
 
 impl FilletLaw {
@@ -74,7 +103,23 @@ impl FilletLaw {
             edge_map: Extent1d::from_raw(0.0, 1.0),
             edge_arc_length: 0.0,
             extended: None,
+            section: RoundSection::RollingBall,
+            keeps_parameter: false,
         }
+    }
+
+    /// This law building the round `section` ([`RoundSection`]).
+    #[must_use]
+    pub fn with_section(mut self, section: RoundSection) -> Self {
+        self.section = section;
+        self
+    }
+
+    /// This law staying on its edge's parameter ([`Self::keeps_parameter`]).
+    #[must_use]
+    pub fn keeping_parameter(mut self) -> Self {
+        self.keeps_parameter = true;
+        self
     }
 
     /// `IsLinearLaw`: a linear law, or a B-spline law of degree 1.
@@ -276,6 +321,24 @@ impl FilletLaw {
         interval: &Extent1d,
         reverse: bool,
     ) -> Result<[f64; 3]> {
+        self.evaluate_side(parameter, interval, reverse, true)
+    }
+
+    /// [`Self::evaluate`] with the flag upstream sets (`from_left`, `true`) for a B-spline
+    /// law's evaluation at a knot of its curve passed as given (not upstream:
+    /// [`Self::along_arc_length`] reads both sides). The flag set reads the span above the
+    /// knot, unset the span below it (as [`Self::corner_parameters`] reads them).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::evaluate`].
+    pub fn evaluate_side(
+        &mut self,
+        parameter: f64,
+        interval: &Extent1d,
+        reverse: bool,
+        from_left: bool,
+    ) -> Result<[f64; 3]> {
         let edge_map = self.edge_map;
         match &mut self.kind {
             FilletLawKind::Base => Err(SolidError::blend(OP_EVAL, BlendFailure::LawHasNoValue)),
@@ -300,6 +363,7 @@ impl FilletLaw {
                 parameter,
                 interval,
                 reverse,
+                from_left,
             ),
         }
     }
@@ -369,6 +433,7 @@ fn bspline_evaluate(
     parameter: f64,
     interval: &Extent1d,
     reverse: bool,
+    from_left: bool,
 ) -> Result<[f64; 3]> {
     if interval.length() == 0.0 {
         return Err(SolidError::blend(OP_EVAL, BlendFailure::LawIntervalEmpty));
@@ -413,7 +478,7 @@ fn bspline_evaluate(
             on_curve = Some(curve_ivl.max());
         }
         if let Some(at) = on_curve {
-            return law_values(law_curve, at, param_scale, reverse);
+            return law_values(law_curve, at, param_scale, reverse, from_left);
         }
     }
 
@@ -479,7 +544,7 @@ fn bspline_evaluate(
         }
     }
     let law = extended_law.as_ref().unwrap_or(law_curve);
-    let values = law_values(law, law_t, param_scale, reverse)?;
+    let values = law_values(law, law_t, param_scale, reverse, from_left)?;
 
     // A law continued past its curve's ends is its end span's polynomial (#2706). Where
     // that overflows, the radius is one the solver cannot use: it is refused, naming the
@@ -504,8 +569,14 @@ fn bspline_evaluate(
 /// The radius and its first two derivatives by the edge parameter, from `law` at `law_t`
 /// (`param_scale`: the edge interval's length over the edge map's; `reverse`: the law runs
 /// from the interval's end).
-fn law_values(law: &BSplineCurve, law_t: f64, param_scale: f64, reverse: bool) -> Result<[f64; 3]> {
-    let pv = law.evaluate(law_t, 2, true, true)?;
+fn law_values(
+    law: &BSplineCurve,
+    law_t: f64,
+    param_scale: f64,
+    reverse: bool,
+    from_left: bool,
+) -> Result<[f64; 3]> {
+    let pv = law.evaluate(law_t, 2, from_left, true)?;
     let x = |i: usize| {
         pv.get(i).map(|v| v.x).ok_or_else(|| {
             SolidError::blend(
