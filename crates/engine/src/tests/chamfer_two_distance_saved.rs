@@ -65,6 +65,35 @@ fn a_small_angle_chamfer_on_a_cone_saved_by_0_69_0_says_it_came_out_differently(
     assert!((volume(&mut opened) - rebuilt).abs() < 1e-5, "rebuilt: {} vs {rebuilt}", volume(&mut opened));
 }
 
+/// #37260: `chamfer-rim-on-cylinder-and-cone-0.69.0.sc`, saved by SolidCraft 0.69.0, is a
+/// cylinder of radius 5 and height 6 under a cone falling from 5 to 2.5 over 4 (625 pi / 3),
+/// the rim between them, two arcs, chamfered 0.25 up the cone and 0.00125 down the cylinder.
+/// 0.69.0 cut 4.19 times too much, and saved 654.4876648034586 mm3.
+///
+/// With `L = sqrt(22.25)` the chamfer takes the triangle (5, 6), (5, 5.99875),
+/// (5 - 0.625 / L, 6 + 1 / L) of radius and height turned about the axis: its area is
+/// 1.25 * 0.25 * 0.00125 / L and its centre's radius 5 - 0.625 / (3 L), which leaves
+/// 654.4958908 mm3. The design opens as saved, the note says Body1 came out differently, and
+/// Undo shows the right chamfer.
+#[test]
+fn a_short_setback_on_a_cylinder_and_cone_rim_saved_by_0_69_0_says_it_came_out_differently() {
+    let l = 22.25_f64.sqrt();
+    let taken = 2.0 * std::f64::consts::PI * (5.0 - 0.625 / (3.0 * l)) * (1.25 * 0.25 * 0.00125 / l);
+    let rebuilt = 625.0 * std::f64::consts::PI / 3.0 - taken;
+    let saved = 654.4876648034586;
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-rim-on-cylinder-and-cone-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "shown as 0.69.0 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Body1 came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    assert!((volume(&mut opened) - rebuilt).abs() < 1e-5, "rebuilt: {} vs {rebuilt}", volume(&mut opened));
+}
+
 /// The design of `variable-round-on-an-arc-0.67.1.sc`: a cylinder of radius 5 and height 6 cut
 /// by a box to the part with x >= 2.5, whose top rim is then an arc of 120 degrees (a rational
 /// curve, whose parameter does not run with its angle), rounded with a variable radius from 0.5
