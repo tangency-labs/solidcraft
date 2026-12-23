@@ -3196,7 +3196,7 @@ fn off_the_body(body: &Body, picks: &LawChains, chain: &LawChain, rule: &Ruled, 
         }
         Ok(false)
     };
-    let (mut lies, reach) = lies_however_short(longest, tol, |r| law_strip(body, picks, chain, rule, r), on_a_face)?;
+    let (mut lies, reach) = lies_however_short(longest, tol, true, |r| law_strip(body, picks, chain, rule, r), on_a_face)?;
     let near = body.tolerance();
     if let Some(d) = distance.filter(|d| !lies && *d < reach && d / 2.0 > PROBE_CLEARANCE * near) {
         let along_a_face = |strip: &Body, length: f64| -> Result<bool> {
@@ -3207,7 +3207,7 @@ fn off_the_body(body: &Body, picks: &LawChains, chain: &LawChain, rule: &Ruled, 
             }
             Ok(false)
         };
-        (lies, _) = lies_however_short(d, near, |r| law_strip_within(body, picks, chain, rule, r, near), along_a_face)?;
+        (lies, _) = lies_however_short(d, near, false, |r| law_strip_within(body, picks, chain, rule, r, near), along_a_face)?;
     }
     if lies {
         let other = if matches!(rule.mode, RuledMode::Direction(_)) { "direction" } else { "angle or reference face" };
@@ -3220,12 +3220,14 @@ fn off_the_body(body: &Body, picks: &LawChains, chain: &LawChain, rule: &Ruled, 
 /// reads it (given its length), and the length it was last built or tried at. A strip that lies
 /// on it is halved and asked again, while its inside stays clear of its edge by more than `tol`:
 /// a copy of the face beside its edges lies on it however short it is, where one that only runs
-/// over another face farther off soon stops short of that. A strip that does not build (it folds
-/// sooner, on a tightly curved edge) is halved the same way; one that never builds lies on
-/// nothing.
+/// over another face farther off soon stops short of that. With `folds`, a strip that does not
+/// build (it folds sooner, on a tightly curved edge) is halved the same way. Without, a shorter one
+/// says nothing of the strip asked for, which may leave the face farther out: the search ends. A
+/// strip that never builds lies on nothing.
 fn lies_however_short(
     longest: f64,
     tol: f64,
+    folds: bool,
     build: impl Fn(f64) -> Result<Body>,
     on_the_body: impl Fn(&Body, f64) -> Result<bool>,
 ) -> Result<(bool, f64)> {
@@ -3239,8 +3241,9 @@ fn lies_however_short(
                     break;
                 }
             }
-            // Stopped, not refused: no answer.
-            Err(e @ KernelError::Stopped(_)) => return Err(e),
+            // Stopped, or a defect: no answer about the body.
+            Err(e) if halts(&e) || matches!(e, KernelError::Stopped(_)) => return Err(e),
+            Err(_) if !(lies || folds) => break,
             Err(_) => {}
         }
         if halved == PROBE_HALVINGS || reach / 2.0 < PROBE_CLEARANCE * tol {
@@ -5651,12 +5654,21 @@ mod tests {
     #[test]
     fn a_strip_lies_on_the_body_only_if_it_does_however_short() {
         let built = |_: f64| Ok(square());
-        let asked = |tol: f64, past: f64| lies_however_short(1.0, tol, built, |_, r| Ok(r > past)).unwrap();
+        let asked = |tol: f64, past: f64| lies_however_short(1.0, tol, true, built, |_, r| Ok(r > past)).unwrap();
         assert_eq!(asked(1e-9, 0.3), (false, 0.25));
         assert_eq!(asked(1e-9, 0.0), (true, 1.0 / 256.0));
         assert_eq!(asked(0.05, 0.0), (true, 0.5));
-        let never = lies_however_short(1.0, 1e-9, |_| Err(two_edges()), |_, _| Ok(true)).unwrap();
+        let never = lies_however_short(1.0, 1e-9, true, |_| Err(two_edges()), |_, _| Ok(true)).unwrap();
         assert_eq!(never, (false, 1.0 / 256.0));
+        // One that builds only up to 0.3 lies on the body only where shorter strips stand for it.
+        let short = |r: f64| if r > 0.3 { Err(two_edges()) } else { Ok(square()) };
+        assert_eq!(lies_however_short(1.0, 1e-9, true, short, |_, _| Ok(true)).unwrap(), (true, 1.0 / 256.0));
+        assert_eq!(lies_however_short(1.0, 1e-9, false, short, |_, _| Ok(true)).unwrap(), (false, 1.0));
+        // Work stopped, or a defect, while a strip is built is that, no answer about the body.
+        for e in [KernelError::Stopped("extend: cancelled".into()), KernelError::Internal("extend".into())] {
+            let halted = lies_however_short(1.0, 1e-9, true, |r| if r < 1.0 { Err(e.clone()) } else { Ok(square()) }, |_, _| Ok(true));
+            assert_eq!(halted.unwrap_err(), e);
+        }
     }
 
     /// The issue's fixed direction: 10 mm along +Z off the adjacent edges x = 20 and y = 20, two
