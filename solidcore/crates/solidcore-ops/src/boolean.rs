@@ -1310,7 +1310,7 @@ mod tests {
         };
         let cut = |tool: Body| {
             let rod = make_cylinder([0.0; 3], 5.5, 6.0).unwrap();
-            session::counted(WorkCounters::tool_skin_points, || {
+            session::counted(solidcore::kernel::WorkCounters::tool_skin_points, || {
                 boolean(rod, tool, BooleanOp::Subtract).unwrap().unwrap()
             })
         };
