@@ -3163,6 +3163,38 @@ mod tests {
         }
     }
 
+    /// #37132: a drag of the card's Opacity slider is one undo step, also once the undo history is
+    /// full and no longer grows.
+    #[test]
+    fn dragging_the_opacity_slider_is_one_undo_step_with_any_history() {
+        for full in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            let id = canvas(&mut h);
+            if full {
+                h.fill_undo_history();
+            }
+            open_edit(&mut h, id);
+            let opacity = |h: &crate::scenario::Harness| h.app.session.doc.canvases.iter().find(|c| c.id == id).unwrap().opacity;
+            let before = opacity(&h);
+            let last = h.app.session.undo.last().unwrap().doc.clone();
+            let bounds = h.output.accesskit_update.as_ref().unwrap().nodes.iter();
+            let bounds = bounds.filter(|(_, n)| n.role() == egui::accesskit::Role::Slider).find_map(|(_, n)| n.bounds()).expect("the Opacity slider");
+            let at = |t: f64| egui::pos2((bounds.x0 + (bounds.x1 - bounds.x0) * t) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32);
+            h.frame_with(vec![egui::Event::PointerMoved(at(0.8))]);
+            h.frame_with(vec![button(at(0.8), true)]);
+            for t in [0.7, 0.6, 0.5, 0.4] {
+                h.frame_with(vec![egui::Event::PointerMoved(at(t))]);
+            }
+            h.frame_with(vec![button(at(0.4), false)]);
+            h.frames(2);
+            assert!((opacity(&h) - 0.4).abs() < 0.1, "full {full}: the slider was dragged: {before} -> {}", opacity(&h));
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(opacity(&h), before, "full {full}: one undo takes back the whole drag");
+            let under = &h.app.session.undo.last().unwrap().doc;
+            assert!(std::sync::Arc::ptr_eq(under, &last), "full {full}: the step under the drag is the one made before it");
+        }
+    }
+
     /// A move and the release in the same frame: the image ends where the button was let go, in
     /// one undo step.
     #[test]

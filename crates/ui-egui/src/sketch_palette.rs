@@ -1540,6 +1540,27 @@ mod tests {
         }
     }
 
+    /// #37132: with the undo history full, a line drawn as construction, or as a centerline, is
+    /// still one undo step.
+    #[test]
+    fn a_line_type_joins_the_drawn_lines_undo_step_with_a_full_history() {
+        for m in [1, 2] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+            h.fill_undo_history();
+            set_mode(&mut h.app, m);
+            let last = h.app.session.undo.last().unwrap().doc.clone();
+            h.app.run("sketch.line", json!({"points":[[0,0],[20,10]],"infer":false})).unwrap();
+            let curves = |h: &crate::scenario::Harness| h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap().curves.clone();
+            assert!(curves(&h).iter().any(|c| if m == 1 { c.construction } else { c.centerline }), "mode {m}: the line has its type");
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert!(curves(&h).is_empty(), "mode {m}: one undo takes the line away");
+            let under = &h.app.session.undo.last().unwrap().doc;
+            assert!(std::sync::Arc::ptr_eq(under, &last), "mode {m}: the step under the line is the one made before it");
+            set_mode(&mut h.app, 0);
+        }
+    }
+
     #[test]
     fn reference_curve_commands_keep_the_drawing_line_type_policy() {
         solidcraft_engine_app::install();

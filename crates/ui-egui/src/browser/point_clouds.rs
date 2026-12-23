@@ -671,6 +671,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// #37132: a drag on a filter's track is one undo step, also once the undo history is full and
+    /// no longer grows.
+    #[test]
+    fn a_drag_on_a_filter_track_is_one_undo_step_with_any_history() {
+        for full in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            let dir = std::env::temp_dir().join(format!("solidcraft-browser-track-undo-{full}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = layered_segments(&dir);
+            let id = super::ObjectId::from_json(&h.app.run("pointcloud.insert", json!({"path": path.to_string_lossy()})).unwrap()["cloud"]).unwrap();
+            h.app.run("pointcloud.edit", json!({"cloud": id, "filters": [{"property": "t", "range": [2.0, 5.0]}]})).unwrap();
+            if full {
+                h.fill_undo_history();
+            }
+            h.app.tree.cloud_panel = Some(super::CloudPanel::new(&h.app, id));
+            let key = super::filter_key(id, 0);
+            let mut bars = None;
+            for _ in 0..200 {
+                h.frames(1);
+                bars = crate::scenario::rect_of(&format!("range_track:{key}:bars"));
+                if bars.is_some() && h.app.tree.cloud_panel.as_ref().is_some_and(|m| m.tracks.answered(&key)) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            h.frames(2);
+            let r = bars.expect("the track is drawn");
+            let range = |h: &crate::scenario::Harness| h.app.session.doc.point_clouds[0].filters[0].range().unwrap();
+            let x = |t: f64| f64::from(r.left()) + t / 10.0 * f64::from(r.width());
+            let y = f64::from(r.center().y);
+            let last = h.app.session.undo.last().unwrap().doc.clone();
+            h.call("ui.drag", json!({"x0": x(5.0), "y0": y, "x1": x(8.5), "y1": y, "steps": 8}));
+            h.frames(2);
+            assert!((range(&h)[1] - 8.5).abs() < 0.1, "full {full}: the end was dragged: {:?}", range(&h));
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(range(&h), [2.0, 5.0], "full {full}: one undo takes back the whole drag");
+            let under = &h.app.session.undo.last().unwrap().doc;
+            assert!(std::sync::Arc::ptr_eq(under, &last), "full {full}: the step under the drag is the one made before it");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
     #[test]
     fn a_filter_track_draws_snaps_steps_frames_and_plays() {
         let mut h = crate::scenario::Harness::new();
