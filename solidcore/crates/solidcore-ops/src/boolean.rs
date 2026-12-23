@@ -519,7 +519,9 @@ fn intersect_pair(
 /// both on an empty B-rep and when the kernel refused an empty result via `LoopLeftOpenAcrossCut`.
 /// When the result fails the solid contract (`NotSolid` / `NotSolidBecause`), runs the bounded
 /// non-adjacent self-intersection probe on the surviving original operand faces so a
-/// self-intersecting operand is reported as [`Error::OperandSelfIntersects`].
+/// self-intersecting operand is reported as [`Error::OperandSelfIntersects`]. A result that
+/// passes the contract is held to the operands' extents last ([`Witnesses::extent_refuted`]), so
+/// that check never replaces another refusal.
 fn finish_or_refute_empty(
     k: &mut Kernel,
     res: KernelResult<(Brep, Option<BooleanFailure>)>,
@@ -547,11 +549,11 @@ fn finish_or_refute_empty(
         Err(e) => return Err(e),
     };
     after_boolean(k, &mut r)?;
-    if let Some(refused) = witnesses.extent_refuted(k, &r) {
-        return Ok(Done::Refused(refused));
-    }
     match finish_under_or_keep(k, r, expect.touching(), contract)? {
-        Ok((b, outward)) => Ok(Done::Body(Box::new(b), outward)),
+        Ok((b, outward)) => Ok(match witnesses.extent_refuted(k, &b) {
+            Some(refused) => Done::Refused(refused),
+            None => Done::Body(Box::new(b), outward),
+        }),
         Err((Error::Empty, _)) => {
             let done = witnesses.refute(k);
             if let (Done::Refused(Error::EmptyRefuted { .. }), Some(crossing)) =
