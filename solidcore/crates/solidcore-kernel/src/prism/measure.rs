@@ -13,9 +13,10 @@
 //!   axis along it; an extrusion along it; or a net ruled along it (degree one across, each
 //!   pair of rows a translation along the direction within its hull's bound). Each wall stands
 //!   on cap edges at both levels (its support read in the frame is the cap's), its other edges
-//!   lines along the direction.
+//!   straight segments along the direction (lines, or degree-one two-point splines).
 //! - **The section:** the caps' loops matched one to one; a convex straight outline or a circle
-//!   with separated round holes (the profiles the separation proof covers).
+//!   with separated round holes, or a convex outline of lines and arcs with no holes (the
+//!   profiles the separation proof covers).
 //! - **The volume:** the section's area interval, widened by the strip the corridor allows,
 //!   times the height's interval.
 //!
@@ -753,7 +754,7 @@ fn certificate(k: &Kernel, b: &Brep, size: f64, frame: &Frame, tol: f64) -> Opti
                 }
                 continue;
             }
-            if !matches!(run.curve.kind(), crate::curve::curve::CurveKind::Line(_)) {
+            if !straight_run(run.curve) {
                 return None;
             }
             let (p, q) = (
@@ -799,7 +800,9 @@ fn certificate(k: &Kernel, b: &Brep, size: f64, frame: &Frame, tol: f64) -> Opti
     let lo = (area.lo - strip) * (height_ - h_error);
     let hi = (area.hi + strip) * (height_ + h_error);
     let volume = Interval::enclosing((lo + hi) * 0.5, (hi - lo) * 0.5)?;
-    if volume.lo <= 0.0 || volume.hi - volume.lo > 0.001 {
+    // (the enclosure's width grows with the body: the corridor's strip times its height, a few
+    // parts in 1e8 of its volume; past a thousandth of a mm^3 it is held to a millionth of it)
+    if volume.lo <= 0.0 || volume.hi - volume.lo > 0.001_f64.max(volume.lo * 1e-6) {
         return None;
     }
     Some(Certificate {
@@ -819,6 +822,14 @@ fn separated_material(loops: &[CapLoop], clearance: f64, work: &mut usize) -> Op
         return None;
     }
     let outer_circle = circle(&outer.segments, clearance);
+    // A convex outline of lines and arcs with no holes (a rounded rectangle): one turn, every
+    // joint tangent or turning left, so the outline is simple.
+    if outer_circle.is_none()
+        && loops.len() == 1
+        && outer.segments.iter().any(|s| matches!(s, Seg2::Arc { .. }))
+    {
+        return convex_outline(&outer.segments, clearance, work);
+    }
     if outer_circle.is_none() {
         *work = work.checked_sub(outer.segments.len().checked_mul(outer.segments.len())?)?;
         for s in &outer.segments {
@@ -882,6 +893,73 @@ fn separated_material(loops: &[CapLoop], clearance: f64, work: &mut usize) -> Op
             return None;
         }
         holes.push((center, radius));
+    }
+    Some(())
+}
+
+/// Whether `run`'s curve is a straight segment exactly: a line, or a B-spline of degree one with
+/// two control points (the segment between them, whatever their weights).
+fn straight_run(curve: &crate::curve::curve::Curve) -> bool {
+    match curve.kind() {
+        crate::curve::curve::CurveKind::Line(_) => true,
+        crate::curve::curve::CurveKind::BSpline(c) => {
+            c.degree().ok() == Some(1) && c.number_control_points().ok() == Some(2)
+        }
+        _ => false,
+    }
+}
+
+/// [`separated_material`] for an outline of lines and arcs with no holes: every arc turning
+/// counter-clockwise with more than `clearance` of radius, every line longer than `clearance`,
+/// each joint running on tangent or turning left, and the turning adding up to one whole turn
+/// within its error, so the outline is a simple convex curve (a closed curve that never turns
+/// right and turns once is convex); no two joints within `clearance` of each other.
+fn convex_outline(segments: &[Seg2], clearance: f64, work: &mut usize) -> Option<()> {
+    *work = work.checked_sub(segments.len().checked_mul(segments.len())?)?;
+    let tangents = |s: &Seg2| -> Option<(Vec2, Vec2, f64)> {
+        match *s {
+            Seg2::Line { a, b } => {
+                let d = b - a;
+                let len = d.length();
+                (len > clearance).then(|| (d * (1.0 / len), d * (1.0 / len), 0.0))
+            }
+            Seg2::Arc {
+                radius,
+                start,
+                sweep,
+                ..
+            } if radius > clearance && sweep > 0.0 && sweep.is_finite() => {
+                let (s0, c0) = det::sin_cos(start);
+                let (s1, c1) = det::sin_cos(start + sweep);
+                Some((Vec2::new(-s0, c0), Vec2::new(-s1, c1), sweep))
+            }
+            _ => None,
+        }
+    };
+    let mut turn = 0.0;
+    let mut angular_error = 0.0;
+    let next = segments.iter().cycle().skip(1);
+    for (i, (s, nx)) in segments.iter().zip(next).enumerate() {
+        let (_, out, sweep) = tangents(s)?;
+        let (into, _, _) = tangents(nx)?;
+        let scale = match *s {
+            Seg2::Arc { radius, .. } => radius,
+            _ => (s.end() - s.start()).length(),
+        };
+        angular_error += clearance * 8.0 / scale + 256.0 * f64::EPSILON;
+        let corner = det::atan2(cross2(out, into), out.dot(into));
+        if corner < -angular_error {
+            return None;
+        }
+        turn += sweep + corner;
+        for (j, t) in segments.iter().enumerate() {
+            if i != j && s.start().distance(t.start()) <= clearance {
+                return None;
+            }
+        }
+    }
+    if angular_error > 1e-3 || (turn - TAU).abs() > angular_error {
+        return None;
     }
     Some(())
 }

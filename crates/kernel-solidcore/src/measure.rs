@@ -446,6 +446,50 @@ mod tests {
         assert!(crate::pull_side::faces_on_pull_plane(&holed, &none).is_err());
     }
 
+    /// Whether a face's normals turn past an angle, through the adapter (#35612): the loft of
+    /// #35612's issue, between ellipses 30 × 20 at x = 0 and 20 × 12 at x = 100 (each four
+    /// quarter conics, as a sketch's ellipse goes to the loft), pulled along +y. Its side (one
+    /// freeform face round the whole body) faces back against the pull on its −y half, so a
+    /// point past a quarter turn and 0.01° is found there; its flat end caps, square to the pull,
+    /// are read from their own (tight) range of normals: nowhere past it. A face the body doesn't
+    /// have and an angle past a half turn are refused.
+    #[test]
+    fn normals_past_an_angle_reach_the_interface_with_a_point_of_the_face() {
+        use solidcore_record::{Loop2, Plane, Seg2, Vec2};
+        use solidcraft_kernel_api::pull_side::{NormalsPast, Pull, Shape};
+        let ellipse = |a: f64, b: f64| {
+            let w = std::f64::consts::FRAC_1_SQRT_2;
+            let at = |sx: f64, sy: f64| Vec2::new(sx * a, sy * b);
+            let quarters = [
+                ((1.0, 0.0), (1.0, 1.0), (0.0, 1.0)),
+                ((0.0, 1.0), (-1.0, 1.0), (-1.0, 0.0)),
+                ((-1.0, 0.0), (-1.0, -1.0), (0.0, -1.0)),
+                ((0.0, -1.0), (1.0, -1.0), (1.0, 0.0)),
+            ];
+            Loop2 { segs: quarters.iter().map(|&(s, k, e)| Seg2::Conic { a: at(s.0, s.1), apex: at(k.0, k.1), b: at(e.0, e.1), w }).collect() }
+        };
+        let station = |x: f64| Plane { origin: Vec3::new(x, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+        let body = crate::loft(&[(station(0.0), ellipse(30.0, 20.0)), (station(100.0), ellipse(20.0, 12.0))]).unwrap();
+        let pull = Pull { origin: Vec3::ZERO, direction: Vec3::Y, on_plane: 1e-9 };
+        let facts = crate::pull_side::pull_side_facts(&body, &pull).unwrap();
+        let faces: Vec<usize> = (0..facts.len()).collect();
+        let hundredth = 0.01 * std::f64::consts::PI / 180.0;
+        let past = crate::pull_side::normals_past(&body, &faces, &pull, std::f64::consts::FRAC_PI_2 + hundredth).unwrap();
+        assert_eq!(past.len(), facts.len());
+        for (f, p) in facts.iter().zip(&past) {
+            match f.shape {
+                Shape::Other => {
+                    let NormalsPast::Somewhere { point } = p else { panic!("the side: {p:?}") };
+                    assert!(point.y < 0.0 && (0.0..=100.0).contains(&point.x), "{point:?}");
+                }
+                _ => assert_eq!(*p, NormalsPast::Nowhere, "{f:?}"),
+            }
+        }
+        assert!(facts.iter().any(|f| f.shape == Shape::Other), "{facts:?}");
+        assert!(crate::pull_side::normals_past(&body, &[facts.len()], &pull, 1.0).is_err());
+        assert!(crate::pull_side::normals_past(&body, &faces, &pull, 4.0).is_err());
+    }
+
     /// A body's exact box is measured once and its clones share it; a moved copy is a new body
     /// and measures its own.
     #[test]
@@ -602,15 +646,14 @@ mod tests {
         assert_eq!(copy.clone().solid_id(), id, "a clone shares the id");
     }
 
-    /// Pair contact uses exact geometry even inside the former meshing margin. Batch contact
-    /// still runs the mesh test inside that margin and skips it for distant tools.
+    /// Contact tests mesh neither body: clearly apart bodies are told from their exact boxes, and
+    /// a pair just past the contact gap from its exact faces.
     #[test]
     fn meets_rejects_apart_bodies_without_meshing() {
         let a = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap().keeping_meshes();
         let far = crate::box_solid(Vec3::new(50.0, 0.0, 0.0), Vec3::new(60.0, 10.0, 10.0)).unwrap().keeping_meshes();
-        // Size is ~17.32, so `tol = size * 1e-4 ≈ 0.00173`, `gap = 2 * tol ≈ 0.00346`, and
-        // `gap + 2 * tol ≈ 0.00693`. A 0.005 gap exceeds the reach but is inside the
-        // chord margin used by the batch query.
+        // Size is ~17.32, so `tol = size * 1e-4 ≈ 0.00173` and `gap = 2 * tol ≈ 0.00346`: boxes
+        // 0.005 apart do not touch.
         let near_chord = crate::box_solid(Vec3::new(10.005, 0.0, 0.0), Vec3::new(20.005, 10.0, 10.0)).unwrap().keeping_meshes();
         let touching = crate::box_solid(Vec3::new(10.0, 0.0, 0.0), Vec3::new(20.0, 10.0, 10.0)).unwrap().keeping_meshes();
         assert!(!a.meets(&far).unwrap());
@@ -618,12 +661,13 @@ mod tests {
         assert_eq!(a.cached_mesh_count(), 0);
         assert_eq!(far.cached_mesh_count(), 0);
         assert!(!a.meets(&near_chord).unwrap());
+        assert_eq!(a.cached_mesh_count(), 0, "a contact is decided on the exact faces");
         assert!(a.meets(&touching).unwrap());
         assert_eq!(a.cached_mesh_count(), 0);
         assert_eq!(near_chord.cached_mesh_count(), 0);
         assert_eq!(touching.cached_mesh_count(), 0);
         assert_eq!(a.meets_each(&[near_chord]).unwrap(), vec![false]);
-        assert!(a.cached_mesh_count() > 0, "the batch still meshes a pair inside the chord margin");
+        assert_eq!(a.cached_mesh_count(), 0, "the batch uses the same exact query as the pair");
         assert_eq!(a.meets_each(&[far, touching]).unwrap(), vec![false, true]);
     }
 
@@ -1083,5 +1127,38 @@ mod tests {
         let rows = rows_of_copies(3, 4);
         let joined = crate::union_apart(&rows[..15]).unwrap().expect("rows apart");
         assert_eq!(joined.lumps().map_or(0, |l| l.len()), 15);
+    }
+
+    /// #35280: `merged_topology` (which feeds `inspect.measure` top-level counts and `face_types`)
+    /// must not drop small real features or weld their distinct vertices because the rest of the
+    /// body is large. Repro 1: a 0.05 mm cube boss on a 60000 x 40000 x 25000 mm block must count
+    /// 11 faces (plane: 11), 24 edges, 16 vertices. Repro 2: a 30 mm square lofted to a 0.00004 mm
+    /// square 20 mm above it must count 6 faces (plane: 6), 12 edges, 8 vertices.
+    #[test]
+    fn small_features_on_large_parts_keep_their_merged_topology_counts() {
+        use solidcore_record::{Loop2, Plane, Vec2};
+
+        // Repro 1: 0.05 mm boss on a 60 m block vs on a 60 mm block.
+        for (len, wid, ht, bx, by) in [(60_000.0, 40_000.0, 25_000.0, 30_000.0, 20_000.0), (60.0, 40.0, 25.0, 30.0, 20.0)] {
+            let base = crate::box_solid(Vec3::ZERO, Vec3::new(len, wid, ht)).unwrap();
+            let boss = crate::box_solid(Vec3::new(bx, by, ht), Vec3::new(bx + 0.05, by + 0.05, ht + 0.05)).unwrap();
+            let joined = crate::boolean(&base, &boss, crate::BoolOp::Union).unwrap().unwrap();
+            let m = measure(&joined).unwrap();
+            assert_eq!((m.faces, m.edges, m.vertices), (11, 24, 16), "raw counts at scale {len}");
+            assert_eq!((m.merged.faces, m.merged.edges, m.merged.vertices), (11, 24, 16), "merged counts at scale {len}: {:?}", m.merged);
+            assert_eq!(m.merged.face_types.get("plane").copied(), Some(11), "plane count at scale {len}: {:?}", m.merged.face_types);
+        }
+
+        // Repro 2: 30 mm square lofted to a 0.00004 mm square 20 mm above it.
+        let square =
+            |x0: f64, y0: f64, x1: f64, y1: f64| Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]);
+        let xy = Plane::named("XY").unwrap();
+        let bot = (xy, square(0.0, 0.0, 30.0, 30.0));
+        let top = (Plane { origin: Vec3::new(0.0, 0.0, 20.0), ..xy }, square(14.99998, 14.99998, 15.00002, 15.00002));
+        let frustum = crate::loft(&[bot, top]).unwrap();
+        let m = measure(&frustum).unwrap();
+        assert_eq!((m.faces, m.edges, m.vertices), (6, 12, 8), "raw loft counts");
+        assert_eq!((m.merged.faces, m.merged.edges, m.merged.vertices), (6, 12, 8), "merged loft counts: {:?}", m.merged);
+        assert_eq!(m.merged.face_types.get("plane").copied(), Some(6), "loft plane count: {:?}", m.merged.face_types);
     }
 }
