@@ -13323,6 +13323,11 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         let fillet = matches!(d.kind, Kind::Fillet { chamfer: false, .. });
         let coil_profile = cmd == "solid.coil" && m.contains_key("sketch");
         for (k, v) in &d.extra {
+            // Section Analysis has already read its frame, pivot and saved name above.
+            // A fixed cut (including a preview or a detach) has no support-local pivot.
+            if cmd == "inspect.section" {
+                continue;
+            }
             if cmd == "solid.pattern.rectangular" && !pattern_extra_applies(d, k) {
                 continue;
             }

@@ -326,7 +326,8 @@ pub(crate) fn hover(app: &SolveApp, d: &Dialog) -> Option<Sel> {
 
 pub(crate) fn ghost(s: &Session, d: &Dialog, item: &Sel) -> Option<(Plane, bool)> {
     let Kind::Section { placement, offset, flip, slice, .. } = &d.kind else { return None };
-    let depth = crate::length_input::eval(&s.doc, offset, ValueKind::Length).ok()?;
+    let distance = if placement.reattach { follow::replacement_offset(placement).unwrap_or(offset) } else { offset };
+    let depth = crate::length_input::eval(&s.doc, distance, ValueKind::Length).ok()?;
     let cut = if placement.reattach {
         super::section_turn(s, d, follow::ghost(s, d, item)?).ok()?.0.offset(-depth)
     } else if placement.target != 0

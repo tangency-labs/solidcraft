@@ -1777,6 +1777,9 @@ fn section_reattach_previews_local_settings_cancels_and_can_keep_world_position(
     h.frames(3);
     assert!(dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).is_err());
     click(&mut h, "dialog:action:section_detach");
+    let commands = dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert!(commands[0].1.get("pivot").is_none());
+    assert!(commands[0].1.get("follow").is_none());
     ok(&mut h);
     assert_eq!(only_cut(&h).0.z, 8.);
     assert!(h.app.session.doc.saved_sections[0].planes[0].attachment.is_none());

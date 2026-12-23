@@ -118,8 +118,13 @@ impl Session {
             Geometry::Plane | Geometry::Axis => self.doc.feature(support.feature).map(|f| f.name.clone()).unwrap_or_else(|| support.label.clone()),
             Geometry::Face(name) | Geometry::Bore(name) | Geometry::Edge(name) => format!("{} · {name}", support.label),
         };
-        if !support.path.is_empty() {
-            label.push_str(&format!(" · {:?}", support.path));
+        for id in &support.path {
+            label.push_str(" · ");
+            if let Some(o) = self.doc.occurrences.iter().find(|o| o.id == *id) {
+                label.push_str(&o.name);
+            } else {
+                label.push_str(&format!("#{id}"));
+            }
         }
         label
     }

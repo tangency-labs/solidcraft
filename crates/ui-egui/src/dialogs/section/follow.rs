@@ -94,20 +94,26 @@ pub(super) fn ghost(s: &Session, d: &Dialog, item: &Sel) -> Option<Plane> {
     replacement(s, d, &next).map(|p| p.0)
 }
 
+/// Hover and click must use the same distance. A fixed world plane has no
+/// local distance. A lost support remembers its original expression.
+pub(super) fn replacement_offset(placement: &super::Placement) -> Option<&str> {
+    if placement.keep_world {
+        return None;
+    }
+    match &placement.follow {
+        Some(old) => old.lost_offset.as_deref(),
+        None => Some("0 mm"),
+    }
+}
+
 fn replace(s: &Session, d: &mut Dialog, pick: Option<Pick>) {
     if let Some(next) = pick.and_then(|p| binding(s, p))
         && let Some((frame, pivot)) = replacement(s, d, &next)
     {
         if let Kind::Section { placement, offset, .. } = &mut d.kind
-            && !placement.keep_world
+            && let Some(expression) = replacement_offset(placement)
         {
-            if let Some(old) = &placement.follow {
-                if let Some(expression) = &old.lost_offset {
-                    offset.clone_from(expression);
-                }
-            } else {
-                *offset = "0 mm".into();
-            }
+            *offset = expression.to_owned();
         }
         set_frame(d, frame, pivot, next);
     } else {
@@ -125,7 +131,9 @@ pub(in crate::dialogs) fn params(app: &super::SolveApp, d: &Dialog, cut: Plane, 
         return Err(tr!("section.pick_support").into());
     }
     if let Some(source) = &placement.follow {
-        if source.lost_offset.is_some() {
+        // The model may have changed since the pick. Refuse an index which
+        // now denotes a different face, edge or copy before saving the draft.
+        if source.lost_offset.is_some() || !app.session.section_support(&source.pick).is_some_and(|(current, _)| current == source.support) {
             return Err(tr!("section.stale").into());
         }
         p["follow"] = json!(source.pick);
@@ -176,7 +184,7 @@ pub(super) fn rows(s: &Session, d: &mut Dialog, host: &mut impl ToolBody) {
         return;
     }
     if let Some(source) = &placement.follow {
-        let label = s.section_support_label(&source.support);
+        let label = format!("{} · {}", tr!("section.follow"), s.section_support_label(&source.support));
         render(host, [Field::hint("section_source", &label)]);
         if source.lost_offset.is_some() {
             render(host, [Field::warning("section_stale", tr!("section.stale"))]);
