@@ -9010,7 +9010,7 @@ mod tests {
     /// corner.
     fn rounds_fill(r: f64) -> f64 {
         use std::f64::consts::PI;
-        24.0 * (1.0 - PI / 4.0) * r * r - (5.0 / 3.0 - PI / 2.0) * r.powi(3)
+        24.0 * (1.0 - PI / 4.0) * r * r - (5.0 / 3.0 - PI / 2.0) * r * r * r
     }
 
     /// Not in the fork: the pocket floor of
@@ -9051,7 +9051,7 @@ mod tests {
             let floor = face_where(&b, |p| (p.z - 5.0).abs() < 1e-6);
             let turn = FaceMotion::new(Vec3::ZERO, pivot, Vec3::Y, angle).unwrap();
             move_following(&mut k, &mut b, floor, &turn).unwrap();
-            let (sin, cos) = angle.sin_cos();
+            let (sin, cos) = det::sin_cos(angle);
             let floor = face_where(&b, |p| {
                 ((p.x - 24.0) * sin + (p.z - 5.0) * cos).abs() < 1e-6
             });
