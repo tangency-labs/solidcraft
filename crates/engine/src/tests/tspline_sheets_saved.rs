@@ -69,23 +69,24 @@ fn opens_saves_and_rebuilds(name: &str, sheets: usize, check: impl Fn(&mut Sessi
 /// - `Wide`: 500 x 500, trimmed by a plane, then thickened by 3 (`Slab`).
 ///
 /// The areas and volumes are the ones both releases saved. A sheet keeps its own to rounding. A
-/// thickened one is offset to the sheet's tolerance, so a rebuild may move its volume by the sheet's
-/// area times the 2e-5 mm its offset face may lie off; its top has a closed form. The middle basis
+/// thickened one is offset to its sheet's tolerance, at most a millionth of the grid's diagonal, so a
+/// rebuild may move its volume by the sheet's area times that; its top has a closed form. The middle basis
 /// function of a clamped cubic grid of 4 spans is 2/3 at the middle, so a point pulled up `h` lifts
 /// the sheet 4/9 `h` there, where it is level, and the top is the thickness above that.
 #[test]
 fn tspline_sheets_saved_by_0_69_0_and_0_70_0_open_save_and_rebuild_as_saved() {
-    // body, area, volume and top of a thickened one (a sheet has no volume), faces, edges
+    // body, area; volume, top and the grid's diagonal of a thickened one (a sheet has no volume);
+    // faces, edges
     let want = [
         ("Small", 48.328951620749436, None, 1, 4),
         ("Split", 1197.5717890679773, None, 1, 4),
         ("Thick", 2412.348465433816, None, 1, 4),
-        ("Plate", 5225.01067606531, Some((4825.010902832839, 200.0 + 6.0 * 4.0 / 9.0 + 2.0)), 6, 12),
+        ("Plate", 5225.01067606531, Some((4825.010902832839, 200.0 + 6.0 * 4.0 / 9.0 + 2.0, 72.1)), 6, 12),
         ("Cut", 2518.1833701817263, None, 1, 4),
         ("Left", 301150.715271401, None, 2, 7),
-        ("Panel", 610105.9206739836, Some((903459.4071614781, 400.0 + 40.0 * 4.0 / 9.0 + 3.0)), 8, 18),
+        ("Panel", 610105.9206739836, Some((903459.4071614781, 400.0 + 40.0 * 4.0 / 9.0 + 3.0, 583.0)), 8, 18),
         ("Wide", 175457.07294616615, None, 1, 4),
-        ("Slab", 356093.03204315854, Some((526488.1102986924, 600.0 + 40.0 * 4.0 / 9.0 + 3.0)), 6, 12),
+        ("Slab", 356093.03204315854, Some((526488.1102986924, 600.0 + 40.0 * 4.0 / 9.0 + 3.0, 707.1)), 6, 12),
     ];
     opens_saves_and_rebuilds("tspline-sheets", 7, |s, when| {
         let m = run(s, "inspect.measure", json!({}));
@@ -95,9 +96,9 @@ fn tspline_sheets_saved_by_0_69_0_and_0_70_0_open_save_and_rebuild_as_saved() {
             let b = bodies.iter().find(|b| b["name"] == name).unwrap_or_else(|| panic!("{when}: no {name}: {m}"));
             assert!(rel(b["area_mm2"].as_f64().unwrap(), area) < 1e-7, "{when}: {b}");
             let near = match thick {
-                Some((volume, top)) => {
+                Some((volume, top, diagonal)) => {
                     let off = |got: &Value, want: f64| got.as_f64().map_or(f64::INFINITY, |got| (got - want).abs());
-                    off(&b["volume_mm3"], volume) < area / 2.0 * 2e-5 && off(&b["bbox"]["max"][2], top) < 2e-5
+                    off(&b["volume_mm3"], volume) < area / 2.0 * diagonal * 1e-6 && off(&b["bbox"]["max"][2], top) < diagonal * 1e-6
                 }
                 None => b["volume_mm3"].is_null(),
             };
@@ -150,9 +151,9 @@ fn later_steps_0_69_0_and_0_70_0_built_across_a_small_gap_beside_a_tspline_sheet
             (b["volume_mm3"].as_f64().unwrap_or(0.0), count("faces"), count("shells"))
         };
         let (volume, faces, shells) = body("Shell");
-        // As both releases saved it; its offset face may move by the sheet's tolerance.
+        // As both releases saved it; its offset face may move by the sheet's old tolerance.
         assert!(
-            (volume - 316680.0316886676).abs() < 105535.87 * 2e-5 && (faces, shells) == (6, 1),
+            (volume - 316680.0316886676).abs() < 105535.87 * 583.0 * 1e-6 && (faces, shells) == (6, 1),
             "{when}: {volume}, {faces} faces, {shells} shells"
         );
         let (volume, _, shells) = body("Block");
