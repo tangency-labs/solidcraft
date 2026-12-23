@@ -2368,7 +2368,7 @@ fn feature_info(s: &Session, f: &Feature, rolled_back: bool) -> Result<FeatureIn
         error: r.and_then(|r| r.error.clone()),
         error_code: r.and_then(|r| r.error_code.as_ref()).map(Into::into),
         warning: r.and_then(|r| r.warning.clone()),
-        note: r.and_then(solidcraft_doc::FeatureResult::info_note),
+        note: r.and_then(|r| r.info_note(&s.doc)),
         report: feature_report(s, &f.kind, f.id),
     })
 }

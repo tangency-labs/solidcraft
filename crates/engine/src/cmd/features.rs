@@ -1853,7 +1853,7 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
         warning,
         component: None,
         notice,
-        note: [r.as_ref().and_then(solidcraft_doc::FeatureResult::hole_start_note), split].into_iter().flatten().reduce(|a, b| format!("{a} {b}")),
+        note: [r.as_ref().and_then(|r| r.hole_start_note_in(&s.doc)), split].into_iter().flatten().reduce(|a, b| format!("{a} {b}")),
         ms: r.map(|r| r.ms),
         param_warnings: Vec::new(),
         picks,
@@ -5686,8 +5686,9 @@ fn placed_occurrences(s: &Session, reply: &mut Value) {
 
 /// A pattern feature, or for `components`, a Pattern that places them again as occurrences.
 /// Named components keep a managed Pattern so count changes rebuild placements (#12116), and so
-/// do picked root-level placements, two of one component too (#29369, #34451): the Pattern copies
-/// each component from the placement picked. Other picked placements are placed once beside
+/// do picked root-level placements, two of one component too (#29369, #34451), and placements in
+/// one subassembly's first placement (#35218): the Pattern copies each component from the
+/// placement picked. Other picked placements are placed once beside
 /// themselves, and the reply says so.
 fn finish_pattern(
     s: &mut Session,
@@ -5817,7 +5818,7 @@ fn finish_pattern(
     }
     let cmd = "pattern (components)";
     // Placements picked for a new pattern that are each a root-level placement (two of one
-    // component included, #34451) are a pattern of those components, as the Pattern dialog sends
+    // component included, #34451), or all in one subassembly's first placement (#35218), are a pattern of those components, as the Pattern dialog sends
     // them (#22942): a timeline feature that keeps its name and places its copies from the
     // placements picked (its `seeds` name those that are not their component's first, and every
     // pick of a component picked twice), so they follow them when a joint moves them (#29369). A body or feature pattern redefined into one does too (#22942); an
@@ -5912,9 +5913,10 @@ fn finish_pattern(
 }
 
 /// Why a pattern of picked placements made free copies instead of a pattern feature.
-const PLACED_ONCE: &str = "the copies are placed once, as free placements: only a pattern of root-level placements, none a \
-     copy another pattern places, made with no component placed moved or turned active, is kept as a timeline feature, so no \
-     feature is made, `name` is not used, and the copies do not follow the placements they copy when those move";
+const PLACED_ONCE: &str = "the copies are placed once, as free placements: only a pattern of placements all in one \
+     component (at the root, or inside a subassembly's first placement), none a copy another pattern places, made with no \
+     component placed moved or turned active, is kept as a timeline feature, so no feature is made, `name` is not used, and \
+     the copies do not follow the placements they copy when those move";
 
 /// The components of `paths` when each is a root-level placement of its component and none is a
 /// copy a pattern places, with the picked placements that are not their component's first (a
@@ -5922,8 +5924,12 @@ const PLACED_ONCE: &str = "the copies are placed once, as free placements: only 
 /// (`reconcile_component_patterns`), places the same copies. A component picked twice (#34451) is
 /// listed once for each pick, and each of its picks is a seed, in the order picked
 /// ([`solidcraft_doc::Document::pattern_seed_at`]). A placement picked twice is copied once.
+/// Placements inside a subassembly count too (#35218), when all of them are in one component and
+/// are picked in its first placement, every occurrence on the way being its component's first:
+/// the pattern places its copies in that component, through its first placement, as a pattern
+/// of components does, and the copies picked in any other placement of it would differ.
 /// `None` otherwise, or when there are none.
-fn root_placements(doc: &solidcraft_doc::Document, paths: &[Vec<u64>]) -> Option<(Vec<u64>, Vec<u64>)> {
+pub fn root_placements(doc: &solidcraft_doc::Document, paths: &[Vec<u64>]) -> Option<(Vec<u64>, Vec<u64>)> {
     let copies: std::collections::HashSet<u64> = doc
         .features
         .iter()
@@ -5933,11 +5939,14 @@ fn root_placements(doc: &solidcraft_doc::Document, paths: &[Vec<u64>]) -> Option
         })
         .flatten()
         .collect();
+    let first = |id: &u64| doc.occurrences.iter().find(|o| o.id == *id).and_then(|o| doc.occurrence_of(o.component)).is_some_and(|o| o.id == *id);
     let mut picked: Vec<(u64, u64)> = Vec::new();
+    let mut holder = None;
     for path in paths {
-        let [id] = path.as_slice() else { return None };
-        let o = doc.occurrences.iter().find(|o| o.id == *id)?;
-        if o.parent != 0 || copies.contains(id) {
+        let (id, around) = path.split_last()?;
+        let (parent, _) = doc.path_placement(around)?;
+        let o = doc.occurrences.iter().find(|o| o.id == *id && o.parent == parent)?;
+        if path.iter().any(|id| copies.contains(id)) || !around.iter().all(first) || *holder.get_or_insert(parent) != parent {
             return None;
         }
         if !picked.iter().any(|(placement, _)| placement == id) {
@@ -8884,8 +8893,10 @@ fn default_cut_bodies(s: &Session, st: &solidcraft_doc::ModelState) -> Option<Ve
 
 /// Where reference edges (#37) put a hole's (or a cylinder's or a cone's) centre picked at `at` on a flat
 /// face, `dir` into it: at their distances from the edges, which must be straight edges at the
-/// given points, and cross.
+/// given points, and cross. A bare distance or offset is in the design's unit, as the feature
+/// keeps it ([`in_design_units`]).
 fn referenced_centre(s: &Session, cmd: &str, references: &[solidcraft_doc::HoleReference], at: Vec3, dir: Vec3, scope: &[String]) -> Result<Vec3> {
+    let length = |e: &str| built_length(s, &s.doc.with_design_unit(e, Kind::Length)).map_err(|e| bad(cmd, format!("`references`: {e}")));
     let st = s.model.state();
     // a part scope is that part's bodies, as evaluation reads it (#34880 review)
     let scope = solidcraft_doc::scope_bodies(&st, scope);
@@ -8916,7 +8927,7 @@ fn referenced_centre(s: &Session, cmd: &str, references: &[solidcraft_doc::HoleR
         }
         let mut offset = [0.0; 2];
         for (v, e) in offset.iter_mut().zip([&o.x, &o.y]) {
-            *v = built_length(s, &s.doc.with_design_unit(e, Kind::Length)).map_err(|e| bad(cmd, format!("`references`: {e}")))?;
+            *v = length(e)?;
         }
         let frame = if r.datum == Some(solidcraft_doc::HoleDatum::Origin) {
             solidcraft_doc::hole_reference::origin_frame(&st, at, dir, r.datum_frame.as_ref(), scope)
@@ -8937,7 +8948,7 @@ fn referenced_centre(s: &Session, cmd: &str, references: &[solidcraft_doc::HoleR
     }
     let mut distances = Vec::with_capacity(references.len());
     for r in references {
-        distances.push(built_length(s, &s.doc.with_design_unit(&r.distance, Kind::Length)).map_err(|e| bad(cmd, format!("`references`: {e}")))?);
+        distances.push(length(&r.distance)?);
     }
     // The frame a move into a placed component gave the datums, as evaluation takes it.
     let framed = references.iter().find_map(|r| r.datum_frame.as_ref());
