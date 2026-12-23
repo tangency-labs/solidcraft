@@ -266,14 +266,14 @@ impl SpaceBezier {
     /// The span carried on past its ends by `before` mm at its start and `after` mm at its end,
     /// along its own curve: the same rational polynomial over a wider parameter range (the length
     /// added is that to first order). `None` where either end would take more than the span's
-    /// own parameter range again, or the longer span has no positive weights.
+    /// own parameter range again (but for rounding), or the longer span has no positive weights.
     pub fn extended(&self, before: f64, after: f64) -> Option<SpaceBezier> {
         let range = |mm: f64, at: f64| {
             if mm <= 0.0 {
                 return Some(0.0);
             }
             let t = mm / len(self.derivative(at)?);
-            (t <= 1.0).then_some(t)
+            (t <= 1.0 + 1e-9).then_some(t)
         };
         let (a, b) = (range(before, 0.0)?, range(after, 1.0)?);
         let mut ctrl = self.ctrl().to_vec();
