@@ -16,6 +16,7 @@ use cad_values::Vec3;
 pub use solidcraft_viewport::MAX_SECTION_PLANES;
 
 use crate::environment::Environment;
+pub use crate::environment::expect_classic;
 use crate::pbr;
 
 mod ao;

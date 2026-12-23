@@ -31,7 +31,7 @@ The control channel and connected MCP clients can use the same command as the UI
 {"command":"view.ambient_occlusion","params":{"enabled":true}}
 ```
 
-`view.graphics_preset {"preset":"quality"}` (or `"performance"`) selects the preset.
+`view.graphics_preset {"preset":"quality"}` (or `"default"`, `"performance"`) selects the preset.
 
 `ui.prefs {"ambient_occlusion": true}` also sets the preference. The command changes
 only display preferences, without adding a modelling undo step or moving the camera.

@@ -397,6 +397,7 @@ fn half_bytes(rgb: &[[f32; 3]]) -> Vec<u8> {
 
 /// What the studio's textures hold: the specular mips, the irradiance map and the BRDF table.
 pub(crate) struct Tables {
+    light: Light,
     levels: Vec<Equirect>,
     diffuse: Equirect,
     dfg: Vec<[f32; 3]>,
@@ -405,8 +406,18 @@ pub(crate) struct Tables {
 /// Draw and prefilter the studio and build the environment-BRDF table: about 0.23 s of CPU (M-series,
 /// release), so the renderer builds them beside its pipelines ([`Environment::set`]).
 pub(crate) fn tables() -> Tables {
-    let (levels, diffuse) = prefilter(studio(Light::Studio));
-    Tables { levels, diffuse, dfg: dfg() }
+    let light = if CLASSIC_FIRST.load(std::sync::atomic::Ordering::Relaxed) { Light::Classic } else { Light::Studio };
+    let (levels, diffuse) = prefilter(studio(light));
+    Tables { light, levels, diffuse, dfg: dfg() }
+}
+
+/// Whether [`tables`] builds the classic light ([`expect_classic`]).
+static CLASSIC_FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The look the next renderer is expected to draw first, so its light is built beside its pipelines
+/// and not in its first frame. Only a hint: a frame in the other look builds that light itself.
+pub fn expect_classic(classic: bool) {
+    CLASSIC_FIRST.store(classic, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The prefiltered studio and the environment-BRDF table on the GPU, with the sampler that
@@ -480,7 +491,7 @@ impl Environment {
             return;
         }
         let (maps, table) = match self.ready.lock().ok().and_then(|mut r| r.take()) {
-            Some(t) => ((light == Light::Studio).then_some((t.levels, t.diffuse)), Some(t.dfg)),
+            Some(t) => ((light == t.light).then_some((t.levels, t.diffuse)), Some(t.dfg)),
             None => (None, None),
         };
         let (levels, diffuse) = maps.unwrap_or_else(|| prefilter(studio(light)));
@@ -579,7 +590,7 @@ mod tests {
         assert_eq!([10.0, 11.0].map(Light::of), [Some(Light::Classic); 2]);
     }
 
-    /// The light this studio had when it was the only one: what the old test pinned,.
+    /// The light this studio had when it was the only one: the values its test pinned.
     #[test]
     fn the_classic_studio_keeps_its_light() {
         let started = std::time::Instant::now();

@@ -16612,6 +16612,7 @@ mod ambient_occlusion_tests {
 /// Manual edits are preserved and shown as Custom rather than claiming to match a preset.
 pub(crate) fn graphics_preset(prefs: &Prefs) -> &'static str {
     match (prefs.ambient_occlusion, prefs.display_quality.as_str(), prefs.supersampling, prefs.supersampling_adaptive) {
+        (true, "normal", 1.0, _) => "default",
         (false, "normal", 1.0, _) => "performance",
         (true, "fine", 2.0, true) => "quality",
         _ => "custom",
@@ -16951,8 +16952,11 @@ mod graphics_preset_tests {
     }
 
     #[test]
-    fn viewport_preset_popup_accepts_quality_and_performance() {
+    fn viewport_preset_popup_accepts_every_preset() {
         let mut h = crate::scenario::Harness::new();
+        assert_eq!(graphics_preset(&Prefs::default()), "default");
+        // Untouched settings of a version whose default had no ambient occlusion are the default too.
+        assert_eq!(graphics_preset(&lenient(&json!({"ambient_occlusion": false}))), "default");
         h.call("ui.inspect", json!({}));
         for handle in ["nav:view", "view:graphics_preset", "view:graphics_preset:quality"] {
             let pos = crate::scenario::handle_at(handle).unwrap();
@@ -16964,6 +16968,11 @@ mod graphics_preset_tests {
             h.call("ui.click", json!({"x":pos.x,"y":pos.y}));
         }
         assert!(!h.app.preferences.ambient_occlusion);
+        for handle in ["view:graphics_preset", "view:graphics_preset:default"] {
+            let pos = crate::scenario::handle_at(handle).unwrap();
+            h.call("ui.click", json!({"x":pos.x,"y":pos.y}));
+        }
+        assert_eq!(graphics_preset(&h.app.preferences), "default");
     }
 
     #[test]
@@ -17015,7 +17024,7 @@ mod graphics_preset_tests {
         assert_eq!(graphics_preset(&restored.preferences), "quality");
         h.call("ui.prefs", json!({"open":"Graphics"}));
         h.call("ui.prefs", json!({"button":"defaults"}));
-        assert_eq!(graphics_preset(&h.app.preferences), "custom", "the defaults are Performance with ambient occlusion on");
+        assert_eq!(graphics_preset(&h.app.preferences), "default", "nobody who changed nothing reads Custom");
         h.call("ui.prefs", json!({"ambient_occlusion":false}));
         assert_eq!(graphics_preset(&h.app.preferences), "performance");
         h.call("ui.prefs", json!({"button":"ok"}));
