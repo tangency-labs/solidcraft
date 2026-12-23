@@ -24,6 +24,70 @@ fn rel(a: f64, b: f64) -> f64 {
     (a - b).abs() / b.abs().max(1e-12)
 }
 
+/// #31189: a valve key's plate has four arms whose walls run into fillets cut into facets, its
+/// corners rounded to binary32 as a converted mesh's are, and half of one arm is raised by an
+/// extrusion joined to it. A circular pattern puts three copies on the other arms, whose corners
+/// lie up to 5.3e-6 off the plate's. An arm's straight side then crosses the first facet of the
+/// fillet beside it, 90°/`facets`/2 off it, up to 3.6e-5 from the corner the two share, and that
+/// crossing was made a second corner: refused ("a merged vertex needs tolerance …", "another
+/// entity is already related", "not a closed solid", by the number of facets).
+///
+/// The plate lies below z = 0 and the raised halves above it, disjoint, so the volume is the
+/// plate's polygon area × 8 plus four times the raised polygon's × 12. The corners taken for one
+/// lie within the 2e-5 two tolerances reach, along at most 4 × 27 mm of outline 12 high: under
+/// 0.026 mm³ of 8800, 3e-6 of it.
+#[test]
+fn circular_pattern_of_a_raised_half_arm_on_a_faceted_plate() {
+    fn area(points: &[[f64; 2]]) -> f64 {
+        points.iter().zip(points.iter().cycle().skip(1)).map(|(a, b)| a[0] * b[1] - b[0] * a[1]).sum::<f64>().abs() / 2.0
+    }
+    let round = |v: f64| v as f32 as f64;
+    let center = [113.0, 17.3];
+    for facets in [3, 5, 6, 8] {
+        // One side of the arm along +x: a fillet of radius 3 off the hub (radius 14), the
+        // straight wall 4 off the axis, and a flare at the tip.
+        let start = (14.0f64 * 14.0 - 7.0 * 7.0).sqrt();
+        let mut side: Vec<[f64; 2]> = (0..=facets)
+            .map(|i| {
+                let angle = PI + PI / 2.0 * i as f64 / facets as f64;
+                [start + 3.0 + 3.0 * angle.det_cos(), 7.0 + 3.0 * angle.det_sin()]
+            })
+            .collect();
+        side.extend([[23.0, 4.0], [24.5, 7.0]]);
+        let arm: Vec<_> = side.iter().map(|p| [p[0], -p[1]]).chain(side.iter().rev().copied()).collect();
+        let plate: Vec<[f64; 2]> = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]]
+            .iter()
+            .flat_map(|[c, s]| arm.iter().map(move |p| [round(center[0] + p[0] * c - p[1] * s), round(center[1] + p[0] * s + p[1] * c)]))
+            .collect();
+        let upper = &plate[side.len()..arm.len()];
+        let cut = round(center[1] + 2.5);
+        let mut raised = vec![[upper[0][0], cut]];
+        raised.extend_from_slice(upper);
+        raised.push([upper[upper.len() - 1][0], cut]);
+        let expected = area(&plate) * 8.0 + 4.0 * area(&raised) * 12.0;
+
+        let mut s = Session::default();
+        for (command, params) in [
+            ("sketch.create", json!({"plane":"XY","name":"Key"})),
+            ("sketch.line", json!({"points":plate,"closed":true,"infer":false,"connect":false})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch":"Key","distance":-8,"body_name":"Plate"})),
+            ("sketch.create", json!({"plane":"XY","name":"HalfArm"})),
+            ("sketch.line", json!({"points":raised,"closed":true,"infer":false,"connect":false})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch":"HalfArm","distance":12,"operation":"join","targets":["Plate"],"name":"Raised"})),
+            ("solid.pattern.circular", json!({"features":["Raised"],"axis":{"origin":[center[0],center[1],0],"dir":[0,0,1]},"count":4,"angle":360})),
+        ] {
+            run(&mut s, command, params);
+        }
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+        assert!(errors.is_empty(), "{facets} facets: {errors:?}");
+        assert_eq!(s.model.state().bodies.len(), 1, "{facets} facets: all four halves join the plate");
+        let v = volume(&mut s);
+        assert!(rel(v, expected) < 3e-6, "{facets} facets: volume {v} against {expected}");
+    }
+}
+
 /// A body mirrored as a new body is made of what the body is: the copy takes its physical
 /// material and appearance. Before, the copy came out with neither.
 #[test]
@@ -387,6 +451,587 @@ fn a_root_pattern_recuts_the_source_component_after_its_plate_grows() {
         let result = s.model.result(pattern["feature"].as_u64().unwrap()).unwrap();
         assert!(result.error.is_none() && result.warning.as_deref() == removed, "{result:?}");
     }
+}
+
+/// A Circular Pattern of a feature in a component, made with the top level active about the Z
+/// axis, keeps its four copies when the component is moved afterwards, as one made with the
+/// component active does. Plate 120 x 120 x 10 centred on Z, a 20 x 10 x 4 pocket at x = 40.
+#[test]
+fn a_circular_feature_pattern_made_at_the_top_level_keeps_its_copies_when_the_component_moves() {
+    for (active_part, copies) in [(true, 4.0), (false, 4.0)] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 120, "width": 120, "height": 10, "corner": [-60, -60, 0], "body_name": "Plate"}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 4, "corner": [30, -5, 6], "operation": "cut", "name": "Pocket"}));
+        if !active_part {
+            run(&mut s, "component.activate", json!({"component": "root"}));
+        }
+        run(&mut s, "solid.pattern.circular", json!({"features": ["Pocket"], "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "count": 4}));
+        let plate = 120.0 * 120.0 * 10.0;
+        let want = plate - copies * 20.0 * 10.0 * 4.0;
+        let before = volume(&mut s);
+        assert!((before - want).abs() < 1e-6, "active_part {active_part}: before the move {before}, expected {want}");
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [50, 0, 0]}));
+        let after = volume(&mut s);
+        assert!((after - want).abs() < 1e-6, "active_part {active_part}: after the move {after}, expected {want}");
+    }
+}
+
+const PART_PLATE: f64 = 120.0 * 120.0 * 10.0;
+const PART_POCKET: f64 = 20.0 * 10.0 * 4.0;
+
+/// Component `name`, left active: a 120 x 120 x 10 plate centred on Z (`Plate`) with a 20 x 10 x 4
+/// pocket (`Pocket`) cut at x = 30..50, its top face open.
+fn part_with_pocket(s: &mut Session, name: &str) -> u64 {
+    let part = run(s, "component.create", json!({"name": name, "grounded": false}))["component"].as_u64().unwrap_or_default();
+    run(s, "solid.box", json!({"length": 120, "width": 120, "height": 10, "corner": [-60, -60, 0], "body_name": "Plate"}));
+    run(s, "solid.box", json!({"length": 20, "width": 10, "height": 4, "corner": [30, -5, 6], "operation": "cut", "name": "Pocket"}));
+    part
+}
+
+fn at_top(s: &mut Session) {
+    run(s, "component.activate", json!({"component": "root"}));
+}
+
+/// A Circular Pattern of `Pocket` made with the top level active, about the world axis `origin`, `dir`.
+fn circular_pocket(s: &mut Session, origin: Value, dir: Value, count: u32) -> Value {
+    run(s, "solid.pattern.circular", json!({"features": ["Pocket"], "axis": {"origin": origin, "dir": dir}, "count": count}))
+}
+
+fn owner_of(s: &Session, reply: &Value) -> u64 {
+    s.doc.feature(reply["feature"].as_u64().unwrap_or_default()).map_or(u64::MAX, |f| f.component)
+}
+
+/// Where `component` stands as the world shows it.
+fn standing(s: &Session, component: u64) -> solidcraft_doc::Mat {
+    s.placed_document().component_transform(component)
+}
+
+/// The axis through `component`'s own origin, along its Z, in the world: what the dialog sends.
+fn world_axis(s: &Session, component: u64) -> (Value, Value) {
+    use cad_values::Vec3;
+    let m = standing(s, component);
+    let o = solidcraft_doc::apply_point(&m, Vec3::new(0.0, 0.0, 0.0));
+    let d = solidcraft_doc::apply_vector(&m, Vec3::new(0.0, 0.0, 1.0));
+    (json!([o.x, o.y, o.z]), json!([d.x, d.y, d.z]))
+}
+
+/// Is there a pocket at (`x`, `y`) of a body of `component`, `x` and `y` in its own frame, as it
+/// stands under `m`: material below the floor of the pocket, none above it.
+fn pocket_at(s: &Session, component: u64, m: &solidcraft_doc::Mat, x: f64, y: f64) -> bool {
+    use solidcraft_kernel::PointClass::{Inside, Outside};
+    let st = s.world_state().unwrap_or_else(|e| panic!("{e}"));
+    let at = |z: f64| solidcraft_doc::apply_point(m, cad_values::Vec3::new(x, y, z));
+    st.bodies
+        .iter()
+        .filter(|b| b.component == component && !b.envelope)
+        .any(|b| b.body.classify_point(at(2.0)).is_ok_and(|c| c == Inside) && b.body.classify_point(at(8.0)).is_ok_and(|c| c == Outside))
+}
+
+/// `count` pockets in `component`, one at each place of a ring of `radius` about (`cx`, `cy`) in its
+/// own frame starting at `start` degrees, under the placement `m`.
+fn assert_ring(s: &Session, component: u64, m: &solidcraft_doc::Mat, (cx, cy, radius, start): (f64, f64, f64, f64), count: usize, label: &str) {
+    for k in 0..count {
+        let a = (start + 360.0 * k as f64 / count as f64).to_radians();
+        let (x, y) = (cx + radius * a.det_cos(), cy + radius * a.det_sin());
+        assert!(pocket_at(s, component, m, x, y), "{label}: no pocket for copy {k} at ({x:.1}, {y:.1})");
+    }
+}
+
+/// The volume of one plate with `count` pockets cut, and a pocket at each place of the ring about the
+/// origin of the component as it stands.
+fn assert_part_ring(s: &mut Session, component: u64, count: usize, label: &str) {
+    let want = PART_PLATE - count as f64 * PART_POCKET;
+    let got = volume(s);
+    assert!((got - want).abs() < 1e-6, "{label}: volume {got}, expected {want}");
+    let m = standing(s, component);
+    assert_ring(s, component, &m, (0.0, 0.0, 40.0, 0.0), count, label);
+}
+
+/// A top-level Circular Pattern of a cut of component Part, about a typed axis, goes into Part: its
+/// copies stand where they were made through a turn and then a move of the component.
+#[test]
+fn a_top_level_circular_pattern_of_a_component_cut_follows_a_turn_then_a_move() {
+    let mut s = Session::default();
+    let part = part_with_pocket(&mut s, "Part");
+    at_top(&mut s);
+    let made = circular_pocket(&mut s, json!([0, 0, 0]), json!([0, 0, 1]), 4);
+    assert_eq!(owner_of(&s, &made), part, "the pattern is in the component of its cut");
+    assert_part_ring(&mut s, part, 4, "made");
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [10, 0, 0], "angle": 90, "axis": [0, 0, 1]}));
+    assert_part_ring(&mut s, part, 4, "after the turn");
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [50, 30, 0]}));
+    assert_part_ring(&mut s, part, 4, "after the move");
+}
+
+/// The component stood moved and turned before the pattern was made: the world axis through its
+/// origin is the axis of its own frame, and the copies keep it through a further move.
+#[test]
+fn a_top_level_circular_pattern_made_after_the_component_moved_keeps_its_copies() {
+    let mut s = Session::default();
+    let part = part_with_pocket(&mut s, "Part");
+    at_top(&mut s);
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [50, 20, 0], "angle": 30, "axis": [0, 0, 1]}));
+    let (origin, dir) = world_axis(&s, part);
+    let made = circular_pocket(&mut s, origin, dir, 4);
+    assert_eq!(owner_of(&s, &made), part);
+    assert_part_ring(&mut s, part, 4, "made");
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [-70, 10, 0]}));
+    assert_part_ring(&mut s, part, 4, "after a further move");
+}
+
+/// A world axis origin the evaluator accepts (under 1e9) can fall outside that range in the
+/// component's frame. The pattern is then made as before, at the top level, rather than refused.
+#[test]
+fn a_top_level_circular_pattern_whose_axis_origin_leaves_range_in_the_component_stays_at_the_top() {
+    let mut s = Session::default();
+    let part = part_with_pocket(&mut s, "Part");
+    at_top(&mut s);
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [0, 0, -50]}));
+    let made = circular_pocket(&mut s, json!([0, 0, 999_999_999]), json!([0, 0, 1]), 4);
+    assert_eq!(owner_of(&s, &made), 0, "the pattern stays at the top level");
+    assert_part_ring(&mut s, part, 4, "made");
+}
+
+/// Part inside an Assembly that moves.
+#[test]
+fn a_top_level_circular_pattern_of_a_nested_component_cut_follows_its_parent() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Assembly", "grounded": false}));
+    let part = part_with_pocket(&mut s, "Part");
+    at_top(&mut s);
+    let made = circular_pocket(&mut s, json!([0, 0, 0]), json!([0, 0, 1]), 4);
+    assert_eq!(owner_of(&s, &made), part);
+    assert_part_ring(&mut s, part, 4, "made");
+    run(&mut s, "occurrence.move", json!({"occurrence": "Assembly:1", "translate": [40, 0, 0], "angle": 90, "axis": [0, 0, 1]}));
+    assert_part_ring(&mut s, part, 4, "after the parent moved");
+}
+
+/// Save, reopen, then move again; and the pattern undone and done again, then moved.
+#[test]
+fn a_top_level_circular_pattern_of_a_component_cut_survives_a_reopen_and_undo() {
+    let mut s = Session::default();
+    let part = part_with_pocket(&mut s, "Part");
+    at_top(&mut s);
+    let before = s.doc.to_json();
+    circular_pocket(&mut s, json!([0, 0, 0]), json!([0, 0, 1]), 4);
+    let saved = s.doc.to_json();
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap_or_else(|e| panic!("{e}")));
+    assert_part_ring(&mut reopened, part, 4, "reopened");
+    run(&mut reopened, "occurrence.move", json!({"occurrence": "Part:1", "translate": [50, 0, 0], "angle": 45, "axis": [0, 0, 1]}));
+    assert_part_ring(&mut reopened, part, 4, "reopened, then moved");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.to_json(), saved);
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [50, 0, 0]}));
+    assert_part_ring(&mut s, part, 4, "redone, then moved");
+}
+
+/// Deleting the component takes the pattern with it, and the design saved after reopens without it;
+/// deleting only the pattern leaves the pocket.
+#[test]
+fn deleting_a_component_with_a_top_level_circular_pattern_leaves_nothing_behind() {
+    let mut s = Session::default();
+    let part = part_with_pocket(&mut s, "Part");
+    at_top(&mut s);
+    let made = circular_pocket(&mut s, json!([0, 0, 0]), json!([0, 0, 1]), 4);
+    let pattern = made["feature"].as_u64().unwrap_or_default();
+    let mut alone = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap_or_else(|e| panic!("{e}")));
+    run(&mut alone, "timeline.delete", json!({"feature": pattern}));
+    run(&mut alone, "occurrence.move", json!({"occurrence": "Part:1", "translate": [50, 0, 0]}));
+    let got = volume(&mut alone);
+    assert!((got - (PART_PLATE - PART_POCKET)).abs() < 1e-6, "pattern deleted: {got}");
+    run(&mut s, "component.delete", json!({"component": part}));
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap_or_else(|e| panic!("{e}")));
+    assert!(reopened.doc.features.iter().all(|f| !matches!(f.kind, solidcraft_doc::FeatureKind::Pattern { .. })), "{:?}", reopened.doc.features);
+    assert!(reopened.doc.components.iter().all(|c| c.id != part));
+}
+
+/// A pasted copy of the component carries the pattern, which keeps its copies when the pasted one moves.
+#[test]
+fn a_pasted_copy_of_a_component_with_a_top_level_circular_pattern_keeps_its_copies_when_moved() {
+    let mut s = Session::default();
+    let part = part_with_pocket(&mut s, "Part");
+    at_top(&mut s);
+    circular_pocket(&mut s, json!([0, 0, 0]), json!([0, 0, 1]), 4);
+    run(&mut s, "component.paste_new", json!({"component": part, "translate": [300, 0, 0]}));
+    let pasted = s.doc.occurrences.iter().map(|o| o.component).find(|c| *c != part && *c != 0).expect("a pasted component");
+    let occurrence = s.doc.occurrence_of(pasted).map(|o| o.id).unwrap_or_default();
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "translate": [0, 200, 0], "angle": 60, "axis": [0, 0, 1]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [0, -200, 0]}));
+    let got = volume(&mut s);
+    let want = 2.0 * (PART_PLATE - 4.0 * PART_POCKET);
+    assert!((got - want).abs() < 1e-6, "both parts keep four pockets: {got}, expected {want}");
+    for c in [part, pasted] {
+        let m = standing(&s, c);
+        assert_ring(&s, c, &m, (0.0, 0.0, 40.0, 0.0), 4, &format!("component {c}"));
+    }
+}
+
+/// A component placed twice shows the pattern in each placement, as it shows its pocket.
+#[test]
+fn a_top_level_circular_pattern_of_a_component_placed_twice_shows_in_each_placement() {
+    let mut s = Session::default();
+    let part = part_with_pocket(&mut s, "Part");
+    at_top(&mut s);
+    run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [300, 0, 0]}));
+    circular_pocket(&mut s, json!([0, 0, 0]), json!([0, 0, 1]), 4);
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:2", "translate": [0, 100, 0], "angle": 90, "axis": [0, 0, 1]}));
+    let got = volume(&mut s);
+    let want = 2.0 * (PART_PLATE - 4.0 * PART_POCKET);
+    assert!((got - want).abs() < 1e-6, "each placement has four pockets: {got}, expected {want}");
+    let placed: Vec<_> = s.placed_document().occurrences.iter().filter(|o| o.component == part).map(|o| o.transform).collect();
+    assert_eq!(placed.len(), 2);
+    for (i, m) in placed.iter().enumerate() {
+        assert_ring(&s, part, m, (0.0, 0.0, 40.0, 0.0), 4, &format!("placement {i}"));
+    }
+}
+
+/// Redefining the pattern with only its count changed, the dialog sending the axis in the world,
+/// after the component was moved and turned.
+#[test]
+fn redefining_a_top_level_circular_pattern_of_a_component_cut_with_a_world_axis_keeps_it_in_the_component() {
+    let mut s = Session::default();
+    let part = part_with_pocket(&mut s, "Part");
+    at_top(&mut s);
+    let made = circular_pocket(&mut s, json!([0, 0, 0]), json!([0, 0, 1]), 4);
+    let pattern = made["feature"].as_u64().unwrap_or_default();
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [50, 20, 0], "angle": 90, "axis": [0, 0, 1]}));
+    let (origin, dir) = world_axis(&s, part);
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": pattern, "command": "solid.pattern.circular", "params": {"features": ["Pocket"], "axis": {"origin": origin, "dir": dir}, "count": 6}}),
+    );
+    assert_eq!(s.doc.feature(pattern).map(|f| f.component), Some(part));
+    assert_part_ring(&mut s, part, 6, "redefined");
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [-30, 10, 0]}));
+    assert_part_ring(&mut s, part, 6, "redefined, then moved");
+}
+
+/// `timeline.edit` of the axis sets what the pattern stores, in its component's frame.
+#[test]
+fn editing_the_axis_of_a_top_level_circular_pattern_of_a_component_cut_moves_the_ring() {
+    let mut s = Session::default();
+    let part = part_with_pocket(&mut s, "Part");
+    at_top(&mut s);
+    let made = circular_pocket(&mut s, json!([0, 0, 0]), json!([0, 0, 1]), 4);
+    let pattern = made["feature"].as_u64().unwrap_or_default();
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [50, 20, 0], "angle": 90, "axis": [0, 0, 1]}));
+    run(&mut s, "timeline.edit", json!({"feature": pattern, "set": {"pattern.origin": [10, 0, 0]}}));
+    let m = standing(&s, part);
+    let want = PART_PLATE - 4.0 * PART_POCKET;
+    let got = volume(&mut s);
+    assert!((got - want).abs() < 1e-6, "edited: {got}, expected {want}");
+    assert_ring(&s, part, &m, (10.0, 0.0, 30.0, 0.0), 4, "edited");
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [10, 10, 0]}));
+    let m = standing(&s, part);
+    assert_ring(&s, part, &m, (10.0, 0.0, 30.0, 0.0), 4, "edited, then moved");
+    // The move was the last step, then the edit.
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_part_ring(&mut s, part, 4, "move and edit undone");
+}
+
+/// An axis origin written with a parameter keeps following it in the component's frame, whether the
+/// component stood still or had moved when the pattern was made.
+#[test]
+fn a_top_level_circular_pattern_with_a_parameter_in_its_axis_origin_follows_it_in_the_component() {
+    for moved_first in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "cx", "expression": "0 mm"}));
+        let part = part_with_pocket(&mut s, "Part");
+        at_top(&mut s);
+        // Part's origin is at x = 0, or at x = 50 once moved: the axis passes through it, plus cx.
+        let origin = if moved_first {
+            run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [50, 0, 0]}));
+            json!(["cx + 50 mm", "0 mm", "0 mm"])
+        } else {
+            json!(["cx", 0, 0])
+        };
+        let made = circular_pocket(&mut s, origin, json!([0, 0, 1]), 4);
+        assert_eq!(owner_of(&s, &made), part, "moved_first {moved_first}");
+        assert_part_ring(&mut s, part, 4, "made");
+        run(&mut s, "parameters.change", json!({"name": "cx", "expression": "10 mm"}));
+        let m = standing(&s, part);
+        let want = PART_PLATE - 4.0 * PART_POCKET;
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-6, "moved_first {moved_first}: cx = 10: {got}");
+        assert_ring(&s, part, &m, (10.0, 0.0, 30.0, 0.0), 4, &format!("moved_first {moved_first}, cx = 10"));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [0, 25, 0]}));
+        let m = standing(&s, part);
+        assert_ring(&s, part, &m, (10.0, 0.0, 30.0, 0.0), 4, &format!("moved_first {moved_first}, then moved"));
+    }
+}
+
+/// The reply and the timeline name the pattern as they do when the component is active.
+#[test]
+fn a_top_level_circular_pattern_of_a_component_cut_is_named_as_one_made_in_the_component() {
+    let made = |top: bool, name: Option<&str>| {
+        let mut s = Session::default();
+        part_with_pocket(&mut s, "Part");
+        if top {
+            at_top(&mut s);
+        }
+        let mut p = json!({"features": ["Pocket"], "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "count": 4});
+        if let (Some(name), Some(o)) = (name, p.as_object_mut()) {
+            o.insert("name".into(), json!(name));
+        }
+        let reply = run(&mut s, "solid.pattern.circular", p);
+        let listed = s.doc.feature(reply["feature"].as_u64().unwrap_or_default()).map(|f| f.name.clone());
+        (reply, listed)
+    };
+    for name in [None, Some("Spin")] {
+        let (inside, inside_listed) = made(false, name);
+        let (top, top_listed) = made(true, name);
+        assert_eq!(top["name"], inside["name"], "{name:?}");
+        assert_eq!(top_listed, inside_listed);
+        assert_eq!(top_listed.as_deref(), top["name"].as_str());
+        let keys = |v: &Value| v.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
+        assert_eq!(keys(&top), keys(&inside), "{name:?}");
+        assert_eq!(top["created_bodies"], inside["created_bodies"]);
+    }
+    assert_eq!(made(true, Some("Spin")).0["name"], "Spin");
+}
+
+/// Cuts that take every body (`*`) reach another component's body: the pattern stays at the top
+/// level, as before, and its copies cut the neighbour about the world axis.
+#[test]
+fn a_top_level_circular_pattern_of_a_cut_through_every_body_stays_at_the_top_level() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Neighbour", "grounded": false}));
+    let neighbour = s.active_component;
+    run(&mut s, "solid.box", json!({"length": 120, "width": 120, "height": 10, "corner": [-60, -60, 0], "body_name": "Slab"}));
+    at_top(&mut s);
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 20, "width": 10, "height": 4, "corner": [30, -5, 6], "operation": "cut", "name": "Pocket", "targets": ["*"]}),
+    );
+    at_top(&mut s);
+    let made = circular_pocket(&mut s, json!([0, 0, 0]), json!([0, 0, 1]), 4);
+    assert_eq!(owner_of(&s, &made), 0, "stays at the top level");
+    let got = volume(&mut s);
+    let want = PART_PLATE - 4.0 * PART_POCKET;
+    assert!((got - want).abs() < 1e-6, "the neighbour has four pockets: {got}, expected {want}");
+    let m = standing(&s, neighbour);
+    assert_ring(&s, neighbour, &m, (0.0, 0.0, 40.0, 0.0), 4, "neighbour");
+}
+
+fn component_volume(s: &mut Session, component: u64) -> f64 {
+    run(s, "component.properties", json!({"component": component}))["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN)
+}
+
+/// Part A (plate 120 x 120 x 10 centred, an unnamed cut `Pocket` at (40, 0)) and Part B, a slab
+/// that overlaps A in plan under the copy at (-40, 0), patterned from the top level about A's
+/// axis. `cut` makes the source: a hole, or an extruded cut from the pocket floor up. With
+/// `reference` the axis is a construction axis, which keeps the pattern at the top level as before
+/// the fix. Returns the session, A, B, the pattern's component, the volume the cut takes from A and
+/// B's volume before the pattern.
+fn two_overlapping_parts_patterned(cut: &str, reference: bool) -> (Session, u64, u64, u64, f64, f64) {
+    let mut s = Session::default();
+    let a = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["component"].as_u64().unwrap_or_default();
+    run(&mut s, "solid.box", json!({"length": 120, "width": 120, "height": 10, "corner": [-60, -60, 0], "body_name": "Plate"}));
+    if cut == "hole" {
+        run(&mut s, "solid.hole", json!({"position": [40, 0, 10], "direction": [0, 0, -1], "diameter": 8, "depth": 6, "name": "Pocket"}));
+    } else {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 4, "name": "Floor"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [40, 0], "radius": 4, "id": "c1"}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Floor", "distance": 6, "operation": "cut", "name": "Pocket"}));
+    }
+    let taken = PART_PLATE - component_volume(&mut s, a);
+    assert!(taken > 1.0, "the cut takes material: {taken}");
+    at_top(&mut s);
+    let b = run(&mut s, "component.create", json!({"name": "Slab", "grounded": false}))["component"].as_u64().unwrap_or_default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 60, "height": 10, "corner": [-100, -30, 0], "body_name": "SlabBody"}));
+    at_top(&mut s);
+    let slab = component_volume(&mut s, b);
+    let made = if reference {
+        run(&mut s, "construct.axis.two_points", json!({"a": {"point": [0, 0, 0]}, "b": {"point": [0, 0, 10]}, "name": "Axis1"}));
+        run(&mut s, "solid.pattern.circular", json!({"features": ["Pocket"], "axis": "Axis1", "count": 4}))
+    } else {
+        circular_pocket(&mut s, json!([0, 0, 0]), json!([0, 0, 1]), 4)
+    };
+    let owner = owner_of(&s, &made);
+    (s, a, b, owner, taken, slab)
+}
+
+/// The pattern goes into A, A keeps its four cuts through a turn and a move, and B is never cut.
+/// Right after creation the volumes are those of the same design with the pattern kept at the top
+/// level, as before the fix.
+fn unnamed_cut_beside_an_overlapping_part(cut: &str) {
+    let (mut before, a, b, owner, ..) = two_overlapping_parts_patterned(cut, true);
+    assert_eq!(owner, 0, "the reference pattern stays at the top level");
+    let (top_a, top_b) = (component_volume(&mut before, a), component_volume(&mut before, b));
+    let (mut s, a, b, owner, taken, slab) = two_overlapping_parts_patterned(cut, false);
+    let (va, vb) = (component_volume(&mut s, a), component_volume(&mut s, b));
+    eprintln!("{cut}: pattern in component {owner} (Part is {a}); Part {va}, Slab {vb}; at the top level Part {top_a}, Slab {top_b}");
+    assert_eq!(owner, a, "the pattern goes into the part holding the cut");
+    assert!((va - top_a).abs() < 1e-6 && (vb - top_b).abs() < 1e-6, "{cut}: same as at the top level");
+    assert!((va - (PART_PLATE - 4.0 * taken)).abs() < 1e-6, "{cut}: Part {va}");
+    assert!((vb - slab).abs() < 1e-6, "{cut}: Slab {vb}, was {slab}");
+    let m = standing(&s, a);
+    assert_ring(&s, a, &m, (0.0, 0.0, 40.0, 0.0), 4, &format!("{cut}, made"));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [30, 90, 0], "angle": 90, "axis": [0, 0, 1]}));
+    let (va, vb) = (component_volume(&mut s, a), component_volume(&mut s, b));
+    assert!((va - (PART_PLATE - 4.0 * taken)).abs() < 1e-6, "{cut}: Part after the move {va}");
+    assert!((vb - slab).abs() < 1e-6, "{cut}: Slab after the move {vb}, was {slab}");
+    let m = standing(&s, a);
+    assert_ring(&s, a, &m, (0.0, 0.0, 40.0, 0.0), 4, &format!("{cut}, turned and moved"));
+}
+
+/// An unnamed hole patterned from the top level, one copy over another part, goes into its part.
+#[test]
+fn a_top_level_circular_pattern_of_an_unnamed_hole_over_another_part_goes_into_its_part() {
+    unnamed_cut_beside_an_overlapping_part("hole");
+}
+
+/// The same for an unnamed extruded cut.
+#[test]
+fn a_top_level_circular_pattern_of_an_unnamed_extruded_cut_over_another_part_goes_into_its_part() {
+    unnamed_cut_beside_an_overlapping_part("extrude");
+}
+
+/// Cuts of two components stay at the top level, as before: the copies of each cut its own component.
+#[test]
+fn a_top_level_circular_pattern_of_cuts_in_two_components_stays_at_the_top_level() {
+    let mut s = Session::default();
+    let a = part_with_pocket(&mut s, "PartA");
+    run(&mut s, "timeline.rename", json!({"feature": "Pocket", "name": "PocketA"}));
+    at_top(&mut s);
+    let b = part_with_pocket(&mut s, "PartB");
+    run(&mut s, "timeline.rename", json!({"feature": "Pocket", "name": "PocketB"}));
+    at_top(&mut s);
+    let made = run(
+        &mut s,
+        "solid.pattern.circular",
+        json!({"features": ["PocketA", "PocketB"], "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "count": 4}),
+    );
+    assert_eq!(owner_of(&s, &made), 0, "stays at the top level");
+    let got = volume(&mut s);
+    let want = 2.0 * (PART_PLATE - 4.0 * PART_POCKET);
+    assert!((got - want).abs() < 1e-6, "{got}, expected {want}");
+    for c in [a, b] {
+        let m = standing(&s, c);
+        assert_ring(&s, c, &m, (0.0, 0.0, 40.0, 0.0), 4, &format!("component {c}"));
+    }
+}
+
+/// A top level that has a body of its own takes the copies of an unnamed cut, as it did: the
+/// pattern stays there, and the component's plate keeps its one pocket.
+#[test]
+fn a_top_level_circular_pattern_beside_a_body_of_the_top_level_stays_at_the_top_level() {
+    let mut s = Session::default();
+    let part = part_with_pocket(&mut s, "Part");
+    at_top(&mut s);
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [300, 300, 0], "body_name": "Marker"}));
+    let made = circular_pocket(&mut s, json!([0, 0, 0]), json!([0, 0, 1]), 4);
+    assert_eq!(owner_of(&s, &made), 0, "stays at the top level");
+    let m = standing(&s, part);
+    assert!(pocket_at(&s, part, &m, 40.0, 0.0));
+}
+
+/// Component Part with a 120 x 120 x 10 plate and a hole made with `params` (named `Pocket`, so
+/// the helpers copy it), at (40, 0) on the top face, 6 mm deep. The volume one hole takes.
+fn part_with_hole(s: &mut Session, params: Value) -> (u64, f64) {
+    let part = run(s, "component.create", json!({"name": "Part", "grounded": false}))["component"].as_u64().unwrap_or_default();
+    run(s, "solid.box", json!({"length": 120, "width": 120, "height": 10, "corner": [-60, -60, 0], "body_name": "Plate"}));
+    run(s, "solid.hole", params);
+    let taken = PART_PLATE - volume(s);
+    assert!(taken > 1.0, "the hole cuts the plate: {taken}");
+    (part, taken)
+}
+
+fn assert_hole_ring(s: &mut Session, component: u64, taken: f64, label: &str) {
+    let want = PART_PLATE - 4.0 * taken;
+    let got = volume(s);
+    assert!((got - want).abs() < 1e-6, "{label}: volume {got}, expected {want}");
+    let m = standing(s, component);
+    assert_ring(s, component, &m, (0.0, 0.0, 40.0, 0.0), 4, label);
+}
+
+/// Simple, counterbore and tapped holes patterned at the top level follow the component through a
+/// move and a turn.
+#[test]
+fn a_top_level_circular_pattern_of_a_hole_follows_a_move_and_a_turn() {
+    let base = json!({"position": [40, 0, 10], "direction": [0, 0, -1], "depth": 6, "name": "Pocket"});
+    let kinds = [
+        ("simple", json!({"diameter": 8})),
+        ("counterbore", json!({"type": "counterbore", "diameter": 6, "cb_diameter": 12, "cb_depth": 2})),
+        ("tapped", json!({"thread": "M8", "thread_depth": 4})),
+    ];
+    for (label, extra) in kinds {
+        let mut params = base.clone();
+        if let (Some(o), Some(e)) = (params.as_object_mut(), extra.as_object()) {
+            o.extend(e.clone());
+        }
+        let mut s = Session::default();
+        let (part, taken) = part_with_hole(&mut s, params);
+        at_top(&mut s);
+        let made = circular_pocket(&mut s, json!([0, 0, 0]), json!([0, 0, 1]), 4);
+        assert_eq!(owner_of(&s, &made), part, "{label}: the pattern is in the component");
+        assert_hole_ring(&mut s, part, taken, &format!("{label}, made"));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [50, 20, 0], "angle": 90, "axis": [0, 0, 1]}));
+        assert_hole_ring(&mut s, part, taken, &format!("{label}, turned and moved"));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [-20, 10, 0]}));
+        assert_hole_ring(&mut s, part, taken, &format!("{label}, moved again"));
+    }
+}
+
+/// A hole at the points of a sketch, in a component already moved and turned, patterned about its
+/// own centre.
+#[test]
+fn a_top_level_circular_pattern_of_a_sketch_point_hole_in_a_moved_component_keeps_its_copies() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["component"].as_u64().unwrap_or_default();
+    run(&mut s, "solid.box", json!({"length": 120, "width": 120, "height": 10, "corner": [-60, -60, 0], "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10, "name": "Points"}));
+    run(&mut s, "sketch.point", json!({"point": [40, 0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.hole", json!({"sketch": "Points", "points": ["p1"], "diameter": 8, "depth": 6, "name": "Pocket"}));
+    let taken = PART_PLATE - volume(&mut s);
+    at_top(&mut s);
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [50, 20, 0], "angle": 60, "axis": [0, 0, 1]}));
+    let (origin, dir) = world_axis(&s, part);
+    let made = circular_pocket(&mut s, origin, dir, 4);
+    assert_eq!(owner_of(&s, &made), part);
+    assert_hole_ring(&mut s, part, taken, "made");
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [-30, 5, 0]}));
+    assert_hole_ring(&mut s, part, taken, "moved again");
+}
+
+/// A hole beside a body of the top level, which takes the copies as before: the pattern stays.
+#[test]
+fn a_top_level_circular_pattern_of_a_hole_beside_a_body_of_the_top_level_stays_at_the_top_level() {
+    let mut s = Session::default();
+    part_with_hole(&mut s, json!({"position": [40, 0, 10], "direction": [0, 0, -1], "diameter": 8, "depth": 6, "name": "Pocket"}));
+    at_top(&mut s);
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [300, 300, 0], "body_name": "Marker"}));
+    let made = circular_pocket(&mut s, json!([0, 0, 0]), json!([0, 0, 1]), 4);
+    assert_eq!(owner_of(&s, &made), 0, "stays at the top level");
+}
+
+/// A component moved with `capture: false` is patterned about its new centre: the copies stay with
+/// it, also once the move is captured, and when a later uncaptured move is reverted.
+#[test]
+fn a_top_level_circular_pattern_in_a_component_moved_without_capture_keeps_its_copies() {
+    let mut s = Session::default();
+    let part = part_with_pocket(&mut s, "Part");
+    at_top(&mut s);
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [50, 0, 0], "angle": 30, "axis": [0, 0, 1], "capture": false}));
+    let (origin, dir) = world_axis(&s, part);
+    let made = circular_pocket(&mut s, origin, dir, 4);
+    assert_eq!(owner_of(&s, &made), part);
+    assert_part_ring(&mut s, part, 4, "made, uncaptured");
+    run(&mut s, "component.capture_position", json!({}));
+    assert_part_ring(&mut s, part, 4, "captured");
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [10, 10, 0], "capture": false}));
+    assert_part_ring(&mut s, part, 4, "moved again, uncaptured");
+    run(&mut s, "component.revert_position", json!({}));
+    assert_part_ring(&mut s, part, 4, "reverted");
 }
 
 #[test]
@@ -1228,6 +1873,37 @@ fn rectangular_pattern_total_length_includes_seed_and_keeps_default_spacing() {
     check(&mut incomplete, &[5.0, 29.87, 54.74]);
 }
 
+/// Reversed, a total length runs the other way from the original with the same spacing (#36068):
+/// 59.74 mm holding three 10 mm cubes steps by (59.74 - 10) / 2 = 24.87 mm, and 40 mm holding two
+/// steps by 30 mm. Each direction turns on its own, and the original stays where it is.
+#[test]
+fn rectangular_pattern_total_length_reverses_each_direction_with_the_same_spacing() {
+    let row = |reversed: bool, reversed2: bool| {
+        rectangular_offsets(json!({
+            "dir1": [1, 0, 0], "distance1": "count_total", "count1": 3, "extent1": "59.74 mm", "reversed": reversed,
+            "dir2": [0, 1, 0], "distance2": "count_total", "count2": 2, "extent2": "40 mm", "reversed2": reversed2
+        }))
+    };
+    let (ahead, _) = row(false, false);
+    assert_offsets(&ahead, &[[0.0, 30.0], [24.87, 0.0], [24.87, 30.0], [49.74, 0.0], [49.74, 30.0]]);
+    let (first, _) = row(true, false);
+    assert_offsets(&first, &[[-49.74, 0.0], [-49.74, 30.0], [-24.87, 0.0], [-24.87, 30.0], [0.0, 30.0]]);
+    let (second, _) = row(false, true);
+    assert_offsets(&second, &[[0.0, -30.0], [24.87, -30.0], [24.87, 0.0], [49.74, -30.0], [49.74, 0.0]]);
+    let (both, s) = row(true, true);
+    assert_offsets(&both, &[[-49.74, -30.0], [-49.74, 0.0], [-24.87, -30.0], [-24.87, 0.0], [0.0, -30.0]]);
+    // The bodies fill the same two lengths, now ending at the original's far sides, x = 10 and
+    // y = 10, and do so again once the design is reopened.
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let boxes = body_boxes(&mut reopened);
+    assert_eq!(boxes.len(), 6);
+    for (axis, low) in [(0, 10.0 - 59.74), (1, 10.0 - 40.0)] {
+        let min = boxes.iter().map(|b| b[0][axis]).fold(f64::INFINITY, f64::min);
+        let max = boxes.iter().map(|b| b[1][axis]).fold(f64::NEG_INFINITY, f64::max);
+        assert!((min - low).abs() < 1e-6 && (max - 10.0).abs() < 1e-6, "axis {axis}: {min} to {max}");
+    }
+}
+
 /// A sphere is 10 mm wide in every direction. Its world AABB projected onto
 /// (3/5, 4/5, 0) would incorrectly give 14 mm; measure the rotated geometry instead.
 #[test]
@@ -1504,6 +2180,63 @@ fn rectangular_pattern_refuses_unusable_extents_atomically() {
         assert_eq!(s.doc.to_json(), before, "{p}");
         assert_eq!(s.undo.len(), undo, "{p}");
     }
+}
+
+/// #9088: a spacing of zero, given with more than one copy, put every copy on the original: a
+/// rectangular pattern by count and spacing built with only a warning that its copies removed no
+/// material, and a path pattern built them all in one place. Both are refused when given, also
+/// through a parameter, and leave the design as it was. A negative spacing still runs the other
+/// way, and one copy needs no spacing.
+#[test]
+fn a_pattern_spacing_of_zero_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "0 mm"}));
+    let before = s.doc.to_json();
+    let undo = s.undo.len();
+    let cases = [
+        (json!({"count1": 3, "spacing1": 0}), "`spacing1` must not be zero"),
+        (json!({"count1": 3, "spacing1": "0 mm"}), "`spacing1` must not be zero"),
+        (json!({"count1": 3, "spacing1": "gap"}), "`spacing1` must not be zero"),
+        (json!({"distance1": "count_spacing", "count1": 2, "spacing1": 0}), "`spacing1` must not be zero"),
+        (json!({"count1": 2, "spacing1": 20, "dir2": [0, 1, 0], "count2": 2, "spacing2": 0}), "`spacing2` must not be zero"),
+    ];
+    for (mut p, message) in cases {
+        p["bodies"] = json!(["Cube"]);
+        p["dir1"] = json!([1, 0, 0]);
+        let error = s.execute("solid.pattern.rectangular", &p).err().map(|e| e.to_string());
+        assert!(error.as_deref().is_some_and(|e| e.contains(message)), "{p}: {error:?}");
+        assert_eq!(s.doc.to_json(), before, "{p}");
+        assert_eq!(s.undo.len(), undo, "{p}");
+    }
+    // One copy needs no spacing, and a negative one runs the other way.
+    for spacing in [0, -20] {
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&before).unwrap());
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"bodies": ["Cube"], "dir1": [1, 0, 0], "count1": if spacing == 0 { 1 } else { 2 }, "spacing1": spacing}),
+        );
+    }
+
+    let mut s = plate_with_hole();
+    let before = s.doc.to_json();
+    let undo = s.undo.len();
+    for (extra, message) in [
+        (json!({"spacing": 0}), "`spacing` must not be zero"),
+        (json!({"spacing": "0 mm"}), "`spacing` must not be zero"),
+        (json!({"distance": 0}), "`distance` must not be zero"),
+    ] {
+        let mut p = json!({"features": ["Hole1"], "path_sketch": "Path", "path": ["l1"], "count": 3});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        let error = s.execute("solid.pattern.path", &p).err().map(|e| e.to_string());
+        assert!(error.as_deref().is_some_and(|e| e.contains(message)), "{p}: {error:?}");
+        assert_eq!(s.doc.to_json(), before, "{p}");
+        assert_eq!(s.undo.len(), undo, "{p}");
+    }
+    run(&mut s, "solid.pattern.path", json!({"features": ["Hole1"], "path_sketch": "Path", "path": ["l1"], "count": 1, "spacing": 0}));
 }
 
 /// A construction axis picked in the dialog comes as its name (#2885): the copies turn about it,
@@ -3330,6 +4063,39 @@ fn copies_of_a_join_that_merged_its_targets_join_the_merged_body() {
     }
 }
 
+/// A separate rib is not a support for its own seed. Markers use its fitted height,
+/// and skipped placements reserve their numbers even for a newly fitted copy.
+#[test]
+fn new_body_rib_pattern_reconstructs_the_seed_and_names_its_copies() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":50,"height":3,"corner":[0,0,0],"body_name":"Base"}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","offset":15,"name":"R"}));
+    run(&mut s, "sketch.line", json!({"points":[[5,5],[35,5]],"ids":["a"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.rib",
+        json!({"sketch":"R","curves":["a"],"direction":"normal","thickness":2,
+        "operation":"new","name":"Rib","body_name":"Divider"}),
+    );
+    let command = "solid.pattern.rectangular";
+    // Measure from the seed at y = 5 to 15 short of the plate's far edge at y = 50.
+    let mut params = json!({"features":["Rib"],"dir1":[0,1,0],"reference1":{"edge":[20,50,3]},"offset1":15,"count1":4,
+        "body_name_template":"Wall {i}","body_name_start":7});
+    let markers = s.pattern_markers(command, &params).unwrap();
+    assert_eq!(markers.len(), 3);
+    for (marker, y) in markers.iter().zip([15.0, 25.0, 35.0]) {
+        assert!((marker.positions[0].y - y).abs() < 1e-6);
+        assert!((marker.positions[0].z - 9.0).abs() < 1e-6);
+    }
+    params["skip_members"] = json!([markers[1].member]);
+    run(&mut s, command, params);
+    assert_eq!(body_names(&s), ["Base", "Divider", "Wall 7", "Wall 9"]);
+    for name in ["Divider", "Wall 7", "Wall 9"] {
+        assert!(rel(body_volume(&mut s, name), 30.0 * 2.0 * 12.0) < 1e-8);
+    }
+}
+
 /// #4593: a rib is the source of a pattern or mirror. Each copy is built again where it is, its
 /// walls run until they meet the body there. An 80 × 80 × 5 plate with a 16 × 16 × 30 boss in the
 /// middle; the rib's triangle (8, 5)-(8, 25)-(30, 5) in the XZ plane, 4 thick, is 880 mm³.
@@ -5096,6 +5862,59 @@ fn circular_pattern_of_a_hole_and_its_chamfers_copies_all_of_them() {
     let hole = pi * 9.0 * 10.0 + 2.0 * 2.0 * pi * (3.0 + 0.5 / 3.0) * 0.125;
     assert!((v1 - (pi * 900.0 * 10.0 - hole)).abs() < 4e-7 * v1, "{v1}");
     assert!((v - (v1 - 5.0 * hole)).abs() < 4e-7 * v1, "{v1} -> {v}, expected {}", v1 - 5.0 * hole);
+}
+
+/// The volume of a disc r 24, 10 high, with `n` notches r 5 round centres 25 out, cut from
+/// z 2 up, each top edge chamfered 1 mm: the disc, less the notches (`n` lenses of the two
+/// circles, 8 deep) and the chamfers. A chamfer takes 6 - ρ above the point ρ from its notch's
+/// axis, for 5 ≤ ρ < 6; where two chamfers overlap (on a tooth narrower than 2 mm) the nearer
+/// notch's takes more, so each notch's share is the ring 5 ≤ ρ < 6 inside the disc and on its
+/// side of the bisector with its neighbour, ±α(ρ) round the direction to the disc's centre:
+/// 25² + ρ² - 2·25·ρ·cos α ≤ 24² (the disc), and sin(α + π/n) ≤ 25·sin(π/n)/ρ (the bisector).
+fn chamfered_notch_ring_volume(n: f64) -> f64 {
+    let (big, small, apart) = (24.0_f64, 5.0_f64, 25.0_f64);
+    let lens = small * small * ((apart * apart + small * small - big * big) / (2.0 * apart * small)).det_acos()
+        + big * big * ((apart * apart + big * big - small * small) / (2.0 * apart * big)).det_acos()
+        - 0.5 * ((-apart + small + big) * (apart + small - big) * (apart - small + big) * (apart + small + big)).sqrt();
+    let half = PI / n;
+    let reach = |rho: f64| {
+        let disc = ((apart * apart - big * big + rho * rho) / (2.0 * apart * rho)).det_acos();
+        let s = apart * half.det_sin() / rho;
+        if s < 1.0 { disc.min(s.det_asin() - half) } else { disc }
+    };
+    // Simpson's rule over 5 ≤ ρ ≤ 6 (the integrand has one kink, where the bisector takes over)
+    let steps = 20_000;
+    let h = 1.0 / f64::from(steps);
+    let f = |rho: f64| (6.0 - rho) * rho * 2.0 * reach(rho);
+    let mut sum = f(5.0) + f(6.0);
+    for i in 1..steps {
+        sum += if i % 2 == 1 { 4.0 } else { 2.0 } * f(5.0 + f64::from(i) * h);
+    }
+    let chamfer = sum * h / 3.0;
+    PI * big * big * 10.0 - n * 8.0 * lens - n * chamfer
+}
+
+/// A circular pattern of 15 of a notch and its top edge's chamfer (14 built): the teeth between
+/// the notches narrow to 0.44 mm, under the 1 mm chamfer, so each chamfer runs past its
+/// neighbour's onto the rim. The last copy, between two chamfered notches, was refused
+/// ("the chamfer is larger than the faces beside its edges allow ... 0.564649 mm"), and before
+/// that the first copy's trim took the whole body ("would take off part of the body beyond its
+/// sheet"): the crease where the chamfer crosses the rim past the tooth was never cut.
+#[test]
+fn a_ring_of_chamfered_notches_builds_when_the_teeth_are_narrower_than_the_chamfer() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 24, "height": 10, "axis": "Z", "name": "disc"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [0, 25, 2], "radius": 5, "height": 9, "axis": "Z", "operation": "cut", "targets": ["Body1"], "name": "pocket"}),
+    );
+    run(&mut s, "solid.chamfer", json!({"edges": [[0, 20, 10]], "distance": 1, "name": "chamfer", "body": "Body1"}));
+    run(&mut s, "solid.pattern.circular", json!({"features": ["pocket", "chamfer"], "axis": "Z", "count": 15, "name": "pockets"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let expected = chamfered_notch_ring_volume(15.0);
+    let v = volume(&mut s);
+    assert!(rel(v, expected) < 1e-8, "{v}, expected {expected}");
 }
 
 /// The features are copied in timeline order, not in the order they were picked in: a chamfer
@@ -7201,6 +8020,65 @@ fn mirror_and_pattern_still_refuse_the_other_surface_features() {
             let error = s.execute(copy, &params).map(|_| ()).unwrap_err().to_string();
             assert!(error.contains(&format!("{name} cannot be patterned or mirrored yet")), "{copy} of {name}: {error}");
             assert_eq!(s.doc.features.len(), features, "{copy} of {name}: the refused copy is not left in the timeline");
+        }
+    }
+}
+
+/// #36178: a pattern or mirror of a Scale is refused, saying to pattern or mirror the scaled body
+/// instead, and doing so works: a sphere of diameter 10 scaled by 2 is 4/3 π 10³ = 4188.79 mm³,
+/// and so is each copy of it.
+#[test]
+fn a_refused_copy_of_a_scale_says_to_copy_the_body_and_that_works() {
+    let mirror = json!({"origin": [30, 0, 0], "normal": [1, 0, 0]});
+    let pattern = |what: &str, of: &str| {
+        let mut params = json!({"dir1": [1, 0, 0], "count1": 3, "spacing1": 20});
+        params[what] = json!([of]);
+        params
+    };
+    let mirrored = |what: &str, of: &str| {
+        let mut params = json!({"plane": mirror});
+        params[what] = json!([of]);
+        params
+    };
+    for (copy, refused, advised, count) in [
+        ("solid.pattern.rectangular", pattern("features", "Scale1"), pattern("bodies", "Body1"), 3),
+        ("solid.mirror", mirrored("features", "Scale1"), mirrored("bodies", "Body1"), 2),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.sphere", json!({"radius": 5}));
+        run(&mut s, "solid.scale", json!({"bodies": ["Body1"], "factor": 2}));
+        let features = s.doc.features.len();
+        let e = s.execute(copy, &refused).unwrap_err().to_string();
+        assert!(e.contains("Scale1 cannot be patterned or mirrored yet: pattern or mirror the body `Body1` instead"), "{copy}: {e}");
+        assert_eq!(s.doc.features.len(), features, "{copy}: the refused copy is not left in the timeline");
+        let r = run(&mut s, copy, advised);
+        assert!(r["error"].is_null() && r["warning"].is_null(), "{copy}: {r}");
+        let names = body_names(&s);
+        assert_eq!(names.len(), count, "{copy}: {names:?}");
+        for name in names {
+            let (v, closed) = closed_body(&s, &name);
+            assert!(closed && rel(v, 4000.0 * PI / 3.0) < 1e-9, "{copy}: {name} is {v} (closed: {closed})");
+        }
+    }
+}
+
+/// #36178: the refusal of a Scale names no body when it scaled several, or when a later Combine
+/// used up the one it scaled.
+#[test]
+fn a_refused_copy_of_a_scale_names_only_a_single_body_that_is_still_there() {
+    for (scaled, combined, want) in [(json!(["Ball", "Block"]), false, "the scaled bodies"), (json!(["Ball"]), true, "the scaled body")] {
+        let mut s = Session::default();
+        run(&mut s, "solid.sphere", json!({"radius": 5, "body_name": "Ball"}));
+        run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 30, "body_name": "Block"}));
+        run(&mut s, "solid.scale", json!({"bodies": scaled, "factor": 2}));
+        if combined {
+            run(&mut s, "solid.combine", json!({"target": "Block", "tools": ["Ball"], "operation": "join"}));
+            assert_eq!(body_names(&s), ["Block"]);
+        }
+        for (copy, params) in three_copies(json!(["Scale1"])) {
+            let e = s.execute(copy, &params).unwrap_err().to_string();
+            let refusal = format!("Scale1 cannot be patterned or mirrored yet: pattern or mirror {want} instead");
+            assert!(e.contains(&refusal), "{copy}: {e}");
         }
     }
 }
@@ -9318,28 +10196,28 @@ fn a_body_pattern_redefined_to_components_stays_in_the_timeline() {
     }
 }
 
-/// A pattern of picked placements placed once (here two placements of one part) adds them again
-/// once and keeps no timeline feature, so a body pattern redefined into one says so instead of
-/// "did not make a feature" (#22942).
+/// A pattern of picked placements placed once (here a placement inside a subassembly's second
+/// placement) adds them again once and keeps no timeline feature, so a body pattern redefined into
+/// one says so instead of "did not make a feature" (#22942). Two placements of one part picked
+/// together were the case here before #34451 made them a pattern of components, and one in the
+/// subassembly's first placement before #35218 did.
 #[test]
 fn a_body_pattern_redefined_to_picked_placements_says_why_it_is_refused() {
     let mut s = Session::default();
-    let part = run(&mut s, "component.create", json!({"name": "Part"}));
-    let occurrence = part["occurrence"].as_u64().unwrap();
+    run(&mut s, "component.create", json!({"name": "Sub"}));
+    let part = run(&mut s, "component.create", json!({"name": "Part"}))["occurrence"].as_u64().unwrap();
     run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[0,0,0],"body_name":"PartBox"}));
     run(&mut s, "component.activate", json!({"component": 0}));
     run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[30,0,0],"body_name":"Block"}));
     run(&mut s, "solid.pattern.rectangular", json!({"bodies":["Block"],"dir1":[0,0,1],"count1":3,"spacing1":20,"name":"Pattern"}));
-    // Two placements of one component are not what a pattern of components repeats.
-    let component = s.doc.occurrences.iter().find(|o| o.id == occurrence).unwrap().component;
-    let first = occurrence;
-    let occurrence = run(&mut s, "occurrence.copy", json!({"component": component, "translate": [0, 50, 0]}))["occurrence"].as_u64().unwrap();
+    let sub = run(&mut s, "occurrence.copy", json!({"component": "Sub", "translate": [0, 0, 100]}))["occurrence"].as_u64().unwrap();
+    // A placement inside a subassembly's second placement is not what a pattern of components repeats.
     let (doc, occurrences) = (s.doc.clone(), s.doc.occurrences.len());
     let err = s
         .execute(
             "timeline.redefine",
             &json!({"feature":"Pattern","command":"solid.pattern.rectangular","params":{
-                "occurrences":[[first], [occurrence]],"dir1":[0,0,1],"count1":3,"spacing1":20}}),
+                "occurrences":[[sub, part]],"dir1":[0,0,1],"count1":3,"spacing1":20}}),
         )
         .unwrap_err()
         .to_string();
@@ -11286,6 +12164,520 @@ fn rectangular_pattern_zero_direction_gives_clear_error() {
     assert!(err2.contains("second pattern direction must be non-zero and finite"), "{err2}");
 }
 
+/// Four identical separated cylinders are related by rigid quarter turns. Each rim
+/// removes the same volume, so four fillets must remove four times the seed's delta.
+#[test]
+fn circular_fillet_pattern_matches_curved_rims_far_from_origin() {
+    for x in [0.0, 100000.0] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius":5,"height":10,"base":[x+20.0,0,0],"name":"Peg"}));
+        let axis = json!({"origin":[x,0,0],"dir":[0,0,1]});
+        run(&mut s, "solid.pattern.circular", json!({"features":["Peg"],"axis":axis,"count":4}));
+        let before = volume(&mut s);
+        run(&mut s, "solid.fillet", json!({"edges":[[x+25.0,0,10]],"radius":1,"name":"Rim"}));
+        let seed = volume(&mut s);
+        assert!(seed < before);
+        let result = run(&mut s, "solid.pattern.circular", json!({"features":["Rim"],"axis":axis,"count":4}));
+        assert!(result["warning"].is_null(), "{result}");
+        let expected = before - 4.0 * (before - seed);
+        assert!((volume(&mut s) - expected).abs() < 1e-6, "four congruent fillets: {expected}");
+    }
+}
+
+#[test]
+fn chamfer_pattern_requires_matching_edges() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":120,"width":80,"height":4,"corner":[0,0,0]}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Slot"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[8,10],"p1":[16,18]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Slot","profiles":[0],"distance":4,"operation":"cut","name":"Cut"}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features":["Cut"],"dir1":[1,0,0],"count1":6,"spacing1":16,"dir2":[0,1,0],"count2":3,"spacing2":22}),
+    );
+    run(&mut s, "solid.chamfer", json!({"edges":[[12,10,4],[16,14,4],[12,18,4],[8,14,4]],"distance":1,"name":"Lip"}));
+    let before = volume(&mut s);
+    let result = s.execute("solid.pattern.rectangular", &json!({"features":["Lip"],"dir1":[1,0,0],"count1":3,"spacing1":20}));
+    let result = result.expect("mismatched copies must be skipped successfully");
+    assert!(result["error"].is_null(), "{result}");
+    let warning = result["warning"].as_str().expect("skipped copies must produce a warning");
+    assert!((volume(&mut s) - before).abs() < 1e-8);
+    assert!(warning.contains("Lip copy 2 skipped") && warning.contains("Lip copy 3 skipped"), "{warning}");
+}
+
+/// The issue's plate: 120 x 80 x 4 with 8 x 8 slots at a 16 mm pitch (six by three), and `Lip`, a
+/// 1 mm chamfer round the first slot's top. Returns the session and the volume the chamfer takes off.
+fn slotted_plate_with_a_chamfered_slot() -> (Session, f64) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":120,"width":80,"height":4,"corner":[0,0,0]}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Slot"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[8,10],"p1":[16,18]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Slot","profiles":[0],"distance":4,"operation":"cut","name":"Cut"}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features":["Cut"],"dir1":[1,0,0],"count1":6,"spacing1":16,"dir2":[0,1,0],"count2":3,"spacing2":22}),
+    );
+    let plate = volume(&mut s);
+    run(&mut s, "solid.chamfer", json!({"edges":[[12,10,4],[16,14,4],[12,18,4],[8,14,4]],"distance":1,"name":"Lip"}));
+    let removed = plate - volume(&mut s);
+    assert!(removed > 0.0);
+    (s, removed)
+}
+
+/// A Pattern placed before the chamfer it copies has no run of that chamfer to compare with: its
+/// picks are checked against the plate the copies land on, where they lie on the first slot's
+/// edges. At the issue's 20 mm pitch copies 2 and 3 are skipped and named, not cut on the nearest
+/// edges; at the slots' 16 mm pitch all three slots are chamfered.
+#[test]
+fn a_chamfer_pattern_placed_before_its_chamfer_still_skips_copies_whose_edges_do_not_match() {
+    for (pitch, skipped) in [(20, true), (16, false)] {
+        let (mut s, removed) = slotted_plate_with_a_chamfered_slot();
+        let chamfered = volume(&mut s);
+        let lip = s.doc.features.iter().position(|f| f.name == "Lip").unwrap();
+        run(&mut s, "timeline.rollback", json!({"position": lip}));
+        run(&mut s, "solid.pattern.rectangular", json!({"features":["Lip"],"dir1":[1,0,0],"count1":3,"spacing1":pitch,"name":"Copies"}));
+        run(&mut s, "timeline.rollback", json!({}));
+        let copies = s.doc.find_feature("Copies").unwrap().id;
+        let lip = s.doc.find_feature("Lip").unwrap().id;
+        assert!(
+            s.doc.features.iter().position(|f| f.id == copies) < s.doc.features.iter().position(|f| f.id == lip),
+            "the pattern is ahead of its chamfer"
+        );
+        let result = s.model.result(copies).unwrap();
+        assert!(result.error.is_none(), "{pitch} mm: {:?}", result.error);
+        let warning = result.warning.clone().unwrap_or_default();
+        if skipped {
+            for copy in [2, 3] {
+                assert!(warning.contains(&format!("Lip copy {copy} skipped: copied edges do not match")), "{warning}");
+            }
+            assert!((volume(&mut s) - chamfered).abs() < 1e-8, "only the original chamfer is cut");
+        } else {
+            assert!(warning.is_empty(), "{warning}");
+            assert!((volume(&mut s) - (chamfered - 2.0 * removed)).abs() < 1e-8, "three congruent chamfers");
+        }
+    }
+}
+
+/// The plate of [`slotted_plate_with_a_chamfered_slot`] with `Off`, a 1 mm chamfer picked 2 mm
+/// inside the first slot, off its top edge (it takes the nearest edge and warns), and `copy`
+/// (a Pattern or Mirror of `Off`) put ahead of it in the timeline. Returns the session, the plate's
+/// volume without the chamfer and the copying feature's result warning.
+fn copies_ahead_of_an_off_edge_chamfer(other_slot: bool, copy: (&str, Value)) -> (Session, f64, String) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":120,"width":80,"height":4,"corner":[0,0,0]}));
+    let slots: &[(&str, [[i32; 2]; 2])] =
+        if other_slot { &[("Slot", [[8, 10], [16, 18]]), ("Other", [[104, 10], [112, 18]])] } else { &[("Slot", [[8, 10], [16, 18]])] };
+    for (name, [p0, p1]) in slots {
+        run(&mut s, "sketch.create", json!({"plane":"XY","name":name}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0":p0,"p1":p1}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch":name,"profiles":[0],"distance":4,"operation":"cut","name":format!("{name} cut")}));
+    }
+    if !other_slot {
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"features":["Slot cut"],"dir1":[1,0,0],"count1":6,"spacing1":16,"dir2":[0,1,0],"count2":3,"spacing2":22}),
+        );
+    } else {
+        run(&mut s, "construct.plane.offset", json!({"base":"YZ","offset":60,"name":"Mid"}));
+    }
+    let plate = volume(&mut s);
+    let off = run(&mut s, "solid.chamfer", json!({"edges":[[12,12,4]],"distance":1,"name":"Off"}));
+    assert!(off["warning"].as_str().is_some_and(|w| w.contains("a pick is not on an edge")), "{off}");
+    assert!((plate - volume(&mut s) - 4.0).abs() < 1e-8, "one 1 mm chamfer along an 8 mm edge");
+    let at = s.doc.features.iter().position(|f| f.name == "Off").unwrap();
+    run(&mut s, "timeline.rollback", json!({"position": at}));
+    run(&mut s, copy.0, copy.1);
+    run(&mut s, "timeline.rollback", json!({}));
+    let copies = s.doc.find_feature("Copies").unwrap().id;
+    let off = s.doc.find_feature("Off").unwrap().id;
+    assert!(
+        s.doc.features.iter().position(|f| f.id == copies) < s.doc.features.iter().position(|f| f.id == off),
+        "the copies are ahead of their chamfer"
+    );
+    let result = s.model.result(copies).unwrap();
+    assert!(result.error.is_none(), "{:?}", result.error);
+    let warning = result.warning.clone().unwrap_or_default();
+    (s, plate, warning)
+}
+
+/// A Pattern placed before a chamfer whose pick lies on no edge cannot check its copies against
+/// anything. At the slots' own 16 mm pitch its copies are cut on the edges nearest their picks, as
+/// before, so no geometry is lost, and the Pattern's row names each copy that could not be checked.
+#[test]
+fn a_chamfer_pattern_placed_before_a_chamfer_picked_off_its_edges_warns_its_copies_were_not_checked() {
+    let (mut s, plate, warning) = copies_ahead_of_an_off_edge_chamfer(
+        false,
+        ("solid.pattern.rectangular", json!({"features":["Off"],"dir1":[1,0,0],"count1":3,"spacing1":16,"name":"Copies"})),
+    );
+    for copy in [2, 3] {
+        assert!(warning.contains(&format!("Off copy {copy}: its edges could not be checked")), "{warning}");
+    }
+    assert!(!warning.contains("skipped"), "{warning}");
+    assert!((volume(&mut s) - (plate - 3.0 * 4.0)).abs() < 1e-8, "three congruent chamfers");
+}
+
+/// A Mirror placed before such a chamfer builds its mirrored chamfer on the nearest edges, as
+/// before, with the same warning, and is never refused as a mirror whose edges are missing.
+#[test]
+fn a_mirror_placed_before_a_chamfer_picked_off_its_edges_warns_its_copy_was_not_checked() {
+    let (mut s, plate, warning) =
+        copies_ahead_of_an_off_edge_chamfer(true, ("solid.mirror", json!({"features":["Off"],"plane":"Mid","name":"Copies"})));
+    assert!(warning.contains("Off copy ") && warning.contains(": its edges could not be checked"), "{warning}");
+    assert!(!warning.contains("skipped"), "{warning}");
+    assert!((volume(&mut s) - (plate - 2.0 * 4.0)).abs() < 1e-8, "two congruent chamfers");
+}
+
+/// A Mirror of a chamfer has no original of its own to keep: when its mirrored picks land on a slot
+/// whose edges are 1 mm out from the mirrored slot's (a 10 x 10 slot where the 8 x 8 one would be),
+/// it is refused naming the chamfer, and the design is unchanged. Onto a slot that matches it
+/// builds: two congruent chamfers.
+#[test]
+fn a_mirrored_chamfer_onto_a_slot_that_does_not_match_is_refused() {
+    for (other, matches) in [([[103, 9], [113, 19]], false), ([[104, 10], [112, 18]], true)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":120,"width":40,"height":4,"corner":[0,0,0]}));
+        for (name, [p0, p1]) in [("Slot", [[8, 10], [16, 18]]), ("Other", other)] {
+            run(&mut s, "sketch.create", json!({"plane":"XY","name":name}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0":p0,"p1":p1}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch":name,"profiles":[0],"distance":4,"operation":"cut","name":format!("{name} cut")}));
+        }
+        run(&mut s, "construct.plane.offset", json!({"base":"YZ","offset":60,"name":"Mid"}));
+        let plate = volume(&mut s);
+        run(&mut s, "solid.chamfer", json!({"edges":[[12,10,4],[16,14,4],[12,18,4],[8,14,4]],"distance":1,"name":"Lip"}));
+        let chamfered = volume(&mut s);
+        let features = s.doc.features.len();
+        let mirrored = s.execute("solid.mirror", &json!({"features":["Lip"],"plane":"Mid"}));
+        if matches {
+            mirrored.unwrap();
+            assert!((volume(&mut s) - (plate - 2.0 * (plate - chamfered))).abs() < 1e-8, "two congruent chamfers");
+        } else {
+            let why = mirrored.unwrap_err().to_string();
+            assert!(why.contains("Lip has no edge at (108.000, 10.000, 4.000) to chamfer, the mirrored position of its edge"), "{why}");
+            assert_eq!(s.doc.features.len(), features, "nothing is added");
+            assert!((volume(&mut s) - chamfered).abs() < 1e-8, "the plate is unchanged");
+        }
+    }
+}
+
+/// A 15.5 mm blend pitch misses slots placed at 184/11 mm by 1.22727 mm.
+/// The copy must be rejected by the edge preflight, before chamfer fitting.
+#[test]
+fn chamfer_pattern_fractional_pitch_skips_before_fitting() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":80,"width":40,"height":4,"corner":[0,0,0]}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Slot"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[8,10],"p1":[16,18]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Slot","profiles":[0],"distance":4,"operation":"cut","name":"Cut"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features":["Cut"],"dir1":[1,0,0],"count1":3,"spacing1":184.0/11.0}));
+    run(&mut s, "solid.chamfer", json!({"edges":[[12,10,4],[16,14,4],[12,18,4],[8,14,4]],"distance":1,"name":"Lip"}));
+    let before = volume(&mut s);
+    let result = s.execute("solid.pattern.rectangular", &json!({"features":["Lip"],"dir1":[1,0,0],"count1":3,"spacing1":15.5})).unwrap();
+    let warning = result["warning"].as_str().expect("edge preflight warning");
+    // This reason is emitted only by preflight, before either blend or radius fitting.
+    assert_eq!(warning.matches("skipped: copied edges do not match").count(), 2);
+    for copy in [2, 3] {
+        assert!(warning.contains(&format!("Lip copy {copy} skipped: copied edges do not match")), "{warning}");
+    }
+    assert!((volume(&mut s) - before).abs() < 1e-8, "only the original chamfer is kept");
+}
+
+/// Ten copies reach the batch path. The nine translated picks miss their slot edges
+/// by 0.05 through 0.45 mm (copy index times the 0.05 mm pitch difference).
+#[test]
+fn chamfer_pattern_batch_skips_mismatched_copies_before_blending() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":180,"width":40,"height":4,"corner":[0,0,0]}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Slot"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[8,10],"p1":[16,18]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Slot","profiles":[0],"distance":4,"operation":"cut","name":"Cut"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features":["Cut"],"dir1":[1,0,0],"count1":10,"spacing1":16}));
+    run(&mut s, "solid.chamfer", json!({"edges":[[12,10,4],[16,14,4],[12,18,4],[8,14,4]],"distance":1,"name":"Lip"}));
+    let before = volume(&mut s);
+    let result = s.execute("solid.pattern.rectangular", &json!({"features":["Lip"],"dir1":[1,0,0],"count1":10,"spacing1":16.05})).unwrap();
+    let warning = result["warning"].as_str().expect("edge preflight warning");
+    // This reason is emitted only by preflight, before either blend or radius fitting.
+    assert_eq!(warning.matches("skipped: copied edges do not match").count(), 9);
+    for copy in 2..=10 {
+        assert!(warning.contains(&format!("Lip copy {copy} skipped: copied edges do not match")), "{warning}");
+    }
+    assert!((volume(&mut s) - before).abs() < 1e-8, "only the original chamfer is kept");
+}
+
+#[test]
+fn chamfer_pattern_preserves_nearby_source_picks() {
+    for offset in [0.0, 0.05] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":120,"width":80,"height":4,"corner":[0,0,0]}));
+        run(&mut s, "sketch.create", json!({"plane":"XY","name":"Slot"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0":[8,10],"p1":[16,18]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch":"Slot","profiles":[0],"distance":4,"operation":"cut","name":"Cut"}));
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"features":["Cut"],"dir1":[1,0,0],"count1":6,"spacing1":16,"dir2":[0,1,0],"count2":3,"spacing2":22}),
+        );
+        let plate = volume(&mut s);
+        run(
+            &mut s,
+            "solid.chamfer",
+            json!({"edges":[[12,10,4.0+offset],[16,14,4.0+offset],[12,18,4.0+offset],[8,14,4.0+offset]],"distance":1,"name":"Lip"}),
+        );
+        let removed = plate - volume(&mut s);
+        assert!(removed > 0.0);
+        run(&mut s, "solid.pattern.rectangular", json!({"features":["Lip"],"dir1":[1,0,0],"count1":3,"spacing1":16}));
+        assert!((volume(&mut s) - (plate - 3.0 * removed)).abs() < 1e-8);
+    }
+}
+
+/// A 60 x 40 x 4 plate `P` with two tabs 8 wide standing 9 mm above it, 10 and 14 deep, 20 mm
+/// apart along X.
+fn two_tabs() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":60,"width":40,"height":4,"operation":"new","body_name":"P"}));
+    for (x, depth) in [(10, 10), (30, 14)] {
+        run(&mut s, "solid.box", json!({"corner":[x,10,3],"length":8,"width":depth,"height":10,"operation":"join","targets":["P"]}));
+    }
+    s
+}
+
+/// What a round of radius `r` removes from a square edge of `length`: the r x r square of its
+/// section less the quarter disc, (1 - pi/4) r^2, along the edge.
+fn round_removes(r: f64, length: f64) -> f64 {
+    (1.0 - PI / 4.0) * r * r * length
+}
+
+/// The copied pick lies on the second tab's longer edge, on the same line as the first's moved
+/// there. Plate 60 x 40 x 4 = 9600 and tabs 8 x (10 + 14) x 9 = 1728 make 11328; the 1 mm rounds
+/// remove (1 - pi/4) x 10 and (1 - pi/4) x 14: 11322.8496 mm^3, as 0.69.0 builds both.
+#[test]
+fn a_round_is_copied_onto_an_edge_of_another_length() {
+    let expected = 9600.0 + 8.0 * (10.0 + 14.0) * 9.0 - round_removes(1.0, 10.0) - round_removes(1.0, 14.0);
+    for mirrored in [false, true] {
+        let mut s = two_tabs();
+        // The mirror plane x = 24 puts the right top edge of the second tab, x = 38, onto the left
+        // one of the first, x = 10.
+        let pick = if mirrored { [10, 15, 13] } else { [18, 15, 13] };
+        run(&mut s, "solid.fillet", json!({"edges":[pick],"radius":1,"name":"Round","body":"P"}));
+        let result = if mirrored {
+            run(&mut s, "construct.plane.offset", json!({"base":"YZ","offset":24,"name":"Mid"}));
+            run(&mut s, "solid.mirror", json!({"features":["Round"],"plane":"Mid"}))
+        } else {
+            run(&mut s, "solid.pattern.rectangular", json!({"features":["Round"],"dir1":[1,0,0],"count1":2,"spacing1":20}))
+        };
+        assert!(result["warning"].is_null(), "mirrored {mirrored}: {result}");
+        assert!((volume(&mut s) - expected).abs() < 1e-6, "mirrored {mirrored}: {}, expected {expected}", volume(&mut s));
+    }
+}
+
+/// `two-tabs-round-pattern-0.69.0.sc` was saved by the SolidCraft 0.69.0 release: the two tabs, the
+/// round on the first and the Pattern onto the second, 11322.8496 mm^3 as derived above. Opened now
+/// it rebuilds with both rounds and no warning.
+#[test]
+fn two_tabs_rounds_saved_by_0_69_0_rebuild_with_both_rounds() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/two-tabs-round-pattern-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    run(&mut opened, "timeline.compute_all", json!({}));
+    for f in &opened.doc.features {
+        let result = opened.model.result(f.id).unwrap();
+        assert!(result.error.is_none() && result.warning.is_none(), "{}: {:?} {:?}", f.name, result.error, result.warning);
+    }
+    let expected = 9600.0 + 8.0 * (10.0 + 14.0) * 9.0 - round_removes(1.0, 10.0) - round_removes(1.0, 14.0);
+    assert!((volume(&mut opened) - expected).abs() < 1e-6, "{}, expected {expected}", volume(&mut opened));
+}
+
+/// A 2 x 2 x 2 notch at x 36..38, y 18..20, z 11..13 cuts the second tab's edge into 8 mm and 4 mm.
+/// The copied pick lies on the 8 mm piece, which alone is rounded, as 0.69.0 builds it:
+/// 11328 - 8 - (1 - pi/4) x (10 + 8) = 11316.1372 mm^3.
+#[test]
+fn a_round_is_copied_onto_a_notched_edge() {
+    let mut s = two_tabs();
+    run(&mut s, "solid.box", json!({"corner":[36,18,11],"length":2,"width":2,"height":2,"operation":"cut","targets":["P"]}));
+    run(&mut s, "solid.fillet", json!({"edges":[[18,15,13]],"radius":1,"name":"Round","body":"P"}));
+    let result = run(&mut s, "solid.pattern.rectangular", json!({"features":["Round"],"dir1":[1,0,0],"count1":2,"spacing1":20}));
+    assert!(result["warning"].is_null(), "{result}");
+    let expected = 9600.0 + 8.0 * (10.0 + 14.0) * 9.0 - 8.0 - round_removes(1.0, 10.0) - round_removes(1.0, 8.0);
+    assert!((volume(&mut s) - expected).abs() < 1e-6, "{}, expected {expected}", volume(&mut s));
+}
+
+/// Two bosses of radius 4 standing 9 mm above the plate, the second's top 2 mm cut away past its
+/// axis, so half of its rim is left. A 1 mm round of the first rim is copied onto that half circle.
+/// By Pappus the section (1 - pi/4) r^2 travels on the circle through its centroid, which lies
+/// r (10 - 3 pi) / (3 (4 - pi)) inside the rim: a full turn on the first boss, half on the second.
+/// The half boss removed by the cut is pi x 4^2 / 2 x 2 mm^3. 0.69.0 builds 10446.8747 mm^3.
+#[test]
+fn a_rim_round_is_copied_onto_an_arc_of_the_same_circle() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":60,"width":40,"height":4,"operation":"new","body_name":"P"}));
+    for x in [15, 35] {
+        run(&mut s, "solid.cylinder", json!({"radius":4,"height":10,"base":[x,20,3],"operation":"join","targets":["P"]}));
+    }
+    run(&mut s, "solid.box", json!({"corner":[35,14,11],"length":6,"width":12,"height":4,"operation":"cut","targets":["P"]}));
+    run(&mut s, "solid.fillet", json!({"edges":[[11,20,13]],"radius":1,"name":"Round","body":"P"}));
+    let result = run(&mut s, "solid.pattern.rectangular", json!({"features":["Round"],"dir1":[1,0,0],"count1":2,"spacing1":20}));
+    assert!(result["warning"].is_null(), "{result}");
+    let inside = (10.0 - 3.0 * PI) / (3.0 * (4.0 - PI));
+    let turn = round_removes(1.0, 2.0 * PI * (4.0 - inside));
+    let expected = 9600.0 + 2.0 * PI * 16.0 * 9.0 - PI * 16.0 / 2.0 * 2.0 - 1.5 * turn;
+    assert!((volume(&mut s) - expected).abs() < 1e-6, "{}, expected {expected}", volume(&mut s));
+}
+
+/// Two tabs 5 x 12 standing 8 mm above a 50 x 40 x 4 plate, 13.3333333 mm apart, with a 0.5 mm
+/// round on the first tab's top edge patterned at a pitch typed as 13.333: the copied pick is
+/// 0.0003 mm off the second tab's edge. Plate 8000 and tabs 2 x 5 x 12 x 8 = 960 make 8960; each
+/// round removes (1 - pi/4) x 0.5^2 x 12 = 0.643806: 8958.7124 mm^3 with both (8959.3562 with one).
+fn tabs_at_a_rounded_pitch_volume() -> f64 {
+    8000.0 + 2.0 * 5.0 * 12.0 * 8.0 - 2.0 * round_removes(0.5, 12.0)
+}
+
+#[test]
+fn a_round_is_copied_at_a_pitch_typed_with_rounding() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":50,"width":40,"height":4,"operation":"new","body_name":"P"}));
+    for x in [10.0, 23.3333333] {
+        run(&mut s, "solid.box", json!({"corner":[x,10,3],"length":5,"width":12,"height":9,"operation":"join","targets":["P"]}));
+    }
+    run(&mut s, "solid.fillet", json!({"edges":[[15,16,12]],"radius":0.5,"name":"Round","body":"P"}));
+    let result = run(&mut s, "solid.pattern.rectangular", json!({"features":["Round"],"dir1":[1,0,0],"count1":2,"spacing1":13.333}));
+    assert!(result["warning"].is_null(), "{result}");
+    let expected = tabs_at_a_rounded_pitch_volume();
+    assert!((volume(&mut s) - expected).abs() < 1e-6, "{}, expected {expected}", volume(&mut s));
+}
+
+/// The design of [`a_round_is_copied_at_a_pitch_typed_with_rounding`] as the SolidCraft 0.69.0
+/// release saved it keeps both rounds when rebuilt.
+#[test]
+fn a_rounded_pitch_saved_by_0_69_0_rebuilds_with_both_rounds() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/two-tabs-round-rounded-pitch-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    run(&mut opened, "timeline.compute_all", json!({}));
+    for f in &opened.doc.features {
+        let result = opened.model.result(f.id).unwrap();
+        assert!(result.error.is_none() && result.warning.is_none(), "{}: {:?} {:?}", f.name, result.error, result.warning);
+    }
+    let expected = tabs_at_a_rounded_pitch_volume();
+    assert!((volume(&mut opened) - expected).abs() < 1e-6, "{}, expected {expected}", volume(&mut opened));
+}
+
+/// The volume with the 1 mm round of `picks[0]` patterned 20 mm along X on the design `build`
+/// makes, and the volume with the round picked by hand at both `picks`.
+fn patterned_and_hand_picked_rounds(build: impl Fn() -> Session, picks: [[i32; 3]; 2]) -> (f64, f64) {
+    let mut patterned = build();
+    run(&mut patterned, "solid.fillet", json!({"edges":[picks[0]],"radius":1,"name":"Round","body":"P"}));
+    let result = run(&mut patterned, "solid.pattern.rectangular", json!({"features":["Round"],"dir1":[1,0,0],"count1":2,"spacing1":20}));
+    assert!(result["warning"].is_null(), "{result}");
+    let mut by_hand = build();
+    run(&mut by_hand, "solid.fillet", json!({"edges":picks,"radius":1,"body":"P"}));
+    (volume(&mut patterned), volume(&mut by_hand))
+}
+
+/// Two posts with a spline side, the second's rim notched near one end: the copied spline edge
+/// is a shorter piece of the first's, with the copied pick inside it.
+#[test]
+fn a_round_is_copied_onto_a_notched_spline_edge() {
+    let build = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":60,"width":40,"height":4,"operation":"new","body_name":"P"}));
+        for (name, x) in [("First", 10), ("Second", 30)] {
+            run(&mut s, "sketch.create", json!({"plane":"XY","name":name}));
+            run(&mut s, "sketch.line", json!({"points":[[x, 18], [x, 10], [x + 8, 10], [x + 8, 18]]}));
+            run(&mut s, "sketch.spline.fit_point", json!({"points":[[x + 8, 18], [x + 4, 21], [x, 18]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch":name,"profiles":[0],"distance":13,"operation":"join","targets":["P"]}));
+        }
+        run(&mut s, "solid.box", json!({"corner":[36,16,11],"length":4,"width":8,"height":4,"operation":"cut","targets":["P"]}));
+        s
+    };
+    let (patterned, by_hand) = patterned_and_hand_picked_rounds(build, [[14, 21, 13], [34, 21, 13]]);
+    assert!((patterned - by_hand).abs() < 1e-6, "{patterned}, by hand {by_hand}");
+}
+
+/// Two through holes of radius 4, the second's rim cut open at one side: the point stored for the
+/// first rim's round can be on the part of the second rim that is gone, where the user's own pick
+/// is still on it. Each side is cut in turn, so one of them takes the stored point away.
+#[test]
+fn a_hole_round_is_copied_onto_a_rim_cut_open_at_the_side() {
+    for (corner, length, width) in [([29, 14, 0], 4, 12), ([37, 14, 0], 4, 12), ([29, 14, 0], 12, 4)] {
+        let build = || {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":60,"width":40,"height":4,"operation":"new","body_name":"P"}));
+            for x in [15, 35] {
+                run(&mut s, "solid.cylinder", json!({"radius":4,"height":4,"base":[x,20,0],"operation":"cut","targets":["P"]}));
+            }
+            run(&mut s, "solid.box", json!({"corner":corner,"length":length,"width":width,"height":4,"operation":"cut","targets":["P"]}));
+            s
+        };
+        let (patterned, by_hand) = patterned_and_hand_picked_rounds(build, [[15, 24, 4], [35, 24, 4]]);
+        assert!((patterned - by_hand).abs() < 1e-6, "{corner:?}: {patterned}, by hand {by_hand}");
+    }
+}
+
+/// The exact single-edge distance solves a chamfer pattern of `copies` matching copies makes while
+/// it checks them (counted where an edge's distance is solved, not where a search is called).
+fn chamfer_pattern_edge_solves(copies: usize) -> u64 {
+    let mut s = Session::default();
+    let length = 16.0 * copies as f64 + 20.0;
+    run(&mut s, "solid.box", json!({"length":length,"width":40,"height":4,"corner":[0,0,0]}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Slot"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[8,10],"p1":[16,18]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Slot","profiles":[0],"distance":4,"operation":"cut","name":"Cut"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features":["Cut"],"dir1":[1,0,0],"count1":copies,"spacing1":16}));
+    run(&mut s, "solid.chamfer", json!({"edges":[[12,10,4],[16,14,4],[12,18,4],[8,14,4]],"distance":1,"name":"Lip"}));
+    let start = solidcraft_doc::pattern_edge_solves();
+    let result = s.execute("solid.pattern.rectangular", &json!({"features":["Lip"],"dir1":[1,0,0],"count1":copies,"spacing1":16})).unwrap();
+    assert!(result["warning"].is_null(), "{result}");
+    solidcraft_doc::pattern_edge_solves() - start
+}
+
+/// Forty identical through slots have four side faces each. A 1 mm chamfer
+/// around each 8 by 8 opening adds four faces and removes 52/3 mm³:
+/// integral from 0 to 1 of ((8 + 2t)^2 - 8^2) dt.
+#[test]
+fn forty_copy_chamfer_pattern_keeps_each_copys_faces_and_volume() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":660,"width":40,"height":4,"corner":[0,0,0]}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Slot"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[8,10],"p1":[16,18]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Slot","profiles":[0],"distance":4,"operation":"cut","name":"Cut"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features":["Cut"],"dir1":[1,0,0],"count1":40,"spacing1":16}));
+    run(&mut s, "solid.chamfer", json!({"edges":[[12,10,4],[16,14,4],[12,18,4],[8,14,4]],"distance":1,"name":"Lip"}));
+    let result = run(&mut s, "solid.pattern.rectangular", json!({"features":["Lip"],"dir1":[1,0,0],"count1":40,"spacing1":16}));
+    assert!(result["error"].is_null() && result["warning"].is_null(), "{result}");
+    let expected = 660.0 * 40.0 * 4.0 - 40.0 * (8.0 * 8.0 * 4.0 + 52.0 / 3.0);
+    assert!((volume(&mut s) - expected).abs() < 1e-7);
+    let state = s.world_state().unwrap();
+    assert_eq!(state.bodies.len(), 1);
+    assert_eq!(state.bodies[0].body.face_count(), 6 + 40 * 8);
+}
+
+#[test]
+fn chamfer_pattern_edge_check_work_grows_with_the_copies() {
+    // Each copy's picks are looked up in a body that holds every copy so far, so the body's edges
+    // grow with the copies. Solving every edge per pick made the work about the cube of the copies
+    // (4x the copies, 64x the solves); the kernel solves only the edges whose box is near the pick.
+    let few = chamfer_pattern_edge_solves(10);
+    let many = chamfer_pattern_edge_solves(40);
+    assert!(few > 0, "the copied-edge check solved no edge distances");
+    assert!(many <= few * 6, "10 copies took {few} exact edge solves, 40 took {many}: more than {}x", 6);
+}
+
 /// #28849: `separate_placements` reads the design's frames and placements once, and again after
 /// each separation, instead of for every body; the answers stay the previous code's.
 mod combine_placement_reads {
@@ -11536,7 +12928,7 @@ fn rectangular_pattern_of_a_joined_boss_chamfers_every_copy_in_either_pick_order
 /// #29369: a pattern of a component's first, root-level placement picked by its path
 /// (`occurrences`, as the assistant sends it) is a pattern of that component, as the Pattern
 /// dialog makes it: a named timeline feature, whose copy moves with its seed when a joint moves
-/// the seed. Two picks of one part are still placed once, and the reply says so.
+/// the seed. Two picks of one part are a pattern too (#34451), with a copy of each.
 #[test]
 fn a_pattern_of_a_first_placement_is_a_feature_whose_copy_follows_its_seed() {
     let mut s = Session::default();
@@ -11573,14 +12965,125 @@ fn a_pattern_of_a_first_placement_is_a_feature_whose_copy_follows_its_seed() {
     for (got, want) in moved.iter().zip([0.0, 50.0, 50.0, 50.0]) {
         assert!((got - want).abs() < 1e-6, "the plate, the seed and its copy move 50 mm: {moved:?}");
     }
-    // Two placements of the part picked together are placed again once, with no feature, and the
-    // reply says so.
+    // Two placements of the part picked together are a pattern of the part listed twice, one copy
+    // of each placement (count 2), with no warning (#34451; before, they were placed once as free
+    // placements and the reply said so).
     let second = run(&mut s, "occurrence.copy", json!({"component": component, "translate": [0, 0, 200]}))["occurrence"].as_u64().unwrap();
     let features = s.doc.features.len();
     let p = json!({"occurrences": [[shaft], [second]], "dir1": [1, 0, 0], "count1": 2, "spacing1": 40});
     let r = run(&mut s, "solid.pattern.rectangular", p);
-    assert!(r.get("feature").is_none() && r["warning"].as_str().is_some_and(|w| w.contains("placed once")), "{r}");
-    assert_eq!((s.doc.features.len(), r["occurrences"].as_array().map(Vec::len)), (features, Some(2)));
+    assert!(r["feature"].as_u64().is_some() && r["warning"].is_null(), "{r}");
+    assert_eq!((s.doc.features.len(), r["occurrences"].as_array().map(Vec::len)), (features + 1, Some(2)));
+}
+
+/// #35218: a pattern of a part's placement inside a subassembly, picked by its path in the
+/// subassembly's first placement, is a pattern of the part as one picked by name is: a named
+/// timeline feature whose copies go in the subassembly, where the name form puts them, and follow
+/// the placement picked. Before, the copies were placed once as free placements and no feature was
+/// made. The subassembly is placed moved and turned, so the copies are made through its placement.
+/// A pick in its second placement, which a pattern of the part copies through the first, is still
+/// placed once.
+#[test]
+fn a_pattern_of_a_placement_in_a_subassembly_is_a_feature_like_a_pattern_of_its_part() {
+    let start = || {
+        let mut s = Session::default();
+        let outer = run(&mut s, "component.create", json!({"name": "Outer", "grounded": false}));
+        let inner = run(&mut s, "component.create", json!({"name": "Inner", "grounded": false}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "body_name": "Cube"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let (placed, component) = (outer["occurrence"].as_u64().unwrap(), outer["component"].as_u64().unwrap());
+        run(&mut s, "occurrence.move", json!({"occurrence": placed, "translate": [10, 0, 0], "axis": [0, 0, 1], "angle": "90 deg"}));
+        (s, placed, inner, component)
+    };
+    // Each body's lowest corner in the world, sorted by y then z.
+    let corners = |s: &Session| -> Vec<[f64; 3]> {
+        let mut at: Vec<[f64; 3]> = s
+            .world_state()
+            .unwrap()
+            .bodies
+            .iter()
+            .map(|b| b.body.exact_bounds().unwrap().min)
+            .map(|m| [m.x, m.y, m.z].map(|v| (v * 1e6).round() / 1e6))
+            .collect();
+        at.sort_by(|a, b| a[1].total_cmp(&b[1]).then(a[2].total_cmp(&b[2])));
+        at
+    };
+    let transforms = |s: &Session, r: &Value| -> Vec<[[f64; 4]; 4]> {
+        let made = r["occurrences"].as_array().unwrap().iter().map(|id| id.as_u64().unwrap());
+        made.map(|id| s.doc.occurrences.iter().find(|o| o.id == id).unwrap().transform).collect()
+    };
+    let same = |a: &[[[f64; 4]; 4]], b: &[[[f64; 4]; 4]]| {
+        assert_eq!(a.len(), b.len());
+        for (a, b) in a.iter().zip(b) {
+            for (x, y) in a.iter().flatten().zip(b.iter().flatten()) {
+                assert!((x - y).abs() < 1e-9, "{a:?} {b:?}");
+            }
+        }
+    };
+    let row = json!({"dir1": [0, 1, 0], "count1": 3, "spacing1": 20, "name": "Row"});
+    let ring = json!({"axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "count": 4, "name": "Row"});
+    for (command, given) in [("solid.pattern.rectangular", row), ("solid.pattern.circular", ring)] {
+        let (mut by_name, _, _, _) = start();
+        let mut p = given.clone();
+        p["components"] = json!(["Inner"]);
+        let named = run(&mut by_name, command, p);
+        let (mut s, outer, inner, component) = start();
+        let mut p = given.clone();
+        p["occurrences"] = json!([[outer, inner]]);
+        let r = run(&mut s, command, p);
+        let feature = r["feature"].as_u64().unwrap_or_else(|| panic!("{command}: a timeline feature: {r}"));
+        assert!(r["warning"].is_null(), "{command}: {r}");
+        assert_eq!(s.doc.feature(feature).map(|f| f.name.as_str()), Some("Row"));
+        let inspected = run(&mut s, "timeline.inspect", json!({"feature": "Row"}));
+        let listed = by_name.doc.features.last().map(|f| match &f.kind {
+            solidcraft_doc::FeatureKind::Pattern { components, .. } => json!(components),
+            _ => Value::Null,
+        });
+        assert_eq!(Some(inspected["definition"]["components"].clone()), listed, "{command}: {inspected}");
+        // The copies are the name form's, in the subassembly.
+        same(&transforms(&s, &r), &transforms(&by_name, &named));
+        assert!(
+            r["occurrences"].as_array().unwrap().iter().all(|id| s
+                .doc
+                .occurrences
+                .iter()
+                .any(|o| Some(o.id) == id.as_u64() && o.parent == component))
+        );
+        assert_eq!(corners(&s), corners(&by_name), "{command}");
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_eq!(corners(&reopened), corners(&s), "{command}: reopened");
+    }
+
+    let (mut s, outer, inner, _) = start();
+    let r = run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"occurrences": [[outer, inner]], "dir1": [0, 1, 0], "count1": 3, "spacing1": 20, "name": "Row"}),
+    );
+    assert!(r["feature"].is_u64(), "{r}");
+    // The seed and its copies 20 mm apart along y.
+    let gaps = |s: &Session| corners(s).windows(2).map(|w| ((w[1][1] - w[0][1]) * 1e6).round() / 1e6).collect::<Vec<f64>>();
+    assert_eq!(gaps(&s), [20.0, 20.0]);
+    // Count and spacing are the feature's inputs: an edit places the copies again.
+    run(&mut s, "timeline.edit", json!({"feature": "Row", "set": {"pattern.count1": 4, "pattern.spacing1": "15"}}));
+    assert_eq!(gaps(&s), [15.0, 15.0, 15.0]);
+    // The copies follow the placement picked.
+    let low = |s: &Session| corners(s).iter().map(|c| c[2]).collect::<Vec<f64>>();
+    let before = low(&s);
+    assert!(before.iter().all(|z| *z == before[0]), "{before:?}");
+    run(&mut s, "occurrence.move", json!({"occurrence": inner, "translate": [0, 0, 30]}));
+    assert_eq!(low(&s), [before[0] + 30.0; 4], "{:?}", corners(&s));
+    assert_eq!(gaps(&s), [15.0, 15.0, 15.0]);
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(corners(&reopened), corners(&s), "reopened");
+    // With the subassembly placed again, its copies are in both placements, as a pattern of the
+    // part's are; a pick in the second placement is placed once, as before.
+    let again = run(&mut s, "occurrence.copy", json!({"component": "Outer", "translate": [0, 0, 100]}))["occurrence"].as_u64().unwrap();
+    assert_eq!(corners(&s).len(), 8, "{:?}", corners(&s));
+    let features = s.doc.features.len();
+    let r = run(&mut s, "solid.pattern.rectangular", json!({"occurrences": [[again, inner]], "dir1": [1, 0, 0], "count1": 2, "spacing1": 50}));
+    assert!(r["feature"].is_null() && r["warning"].as_str().is_some_and(|w| w.contains("placed once")), "{r}");
+    assert_eq!(s.doc.features.len(), features);
 }
 
 /// #29369: with a component placed turned active, a picked first placement is placed once, where
@@ -11804,6 +13307,35 @@ fn delete_face_copies_on_split_sides_saved_by_0_63_0_say_they_came_out_different
     assert!(rel(rebuilt, 4000.0) < 1e-9 && faces == 6, "{rebuilt} in {faces} faces");
 }
 
+/// `chamfer-copies-nearest-edges-0.65.0.sc` was saved by SolidCraft 0.65.0: a 120 x 40 x 4 plate with
+/// six 10 x 20 slots at a 16 mm pitch, a 1 mm chamfer around the first slot, and three copies of that
+/// chamfer at a 20 mm pitch, which 0.65.0 cut on whichever edges were nearest (42 faces). Opened now,
+/// the rebuild says the plate came out differently and keeps it as saved, and Undo shows it rebuilt
+/// with both copies skipped: 6 + 6 x 4 + 4 = 34 faces. The area is the slotted plate's 9920 mm^2, less
+/// the 64 mm^2 the chamfer takes off the top and the 60 mm^2 off the slot's walls, plus the bevel's
+/// sqrt(2) x 64 mm^2 (the slot's perimeter 60 + 8 t over t from 0 to 1).
+#[test]
+fn chamfer_pattern_copies_saved_by_0_65_0_on_the_nearest_edges_say_they_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-copies-nearest-edges-0.65.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let (saved, faces) = area_and_faces(&opened, "Plate");
+    assert!(rel(saved, 9820.700576850886) < 1e-9 && faces == 42, "shown as 0.65.0 saved it at first: {saved} in {faces} faces");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Plate came out differently"), "{said}");
+    let (kept, faces) = area_and_faces(&opened, "Plate");
+    assert!(rel(kept, 9820.700576850886) < 1e-9 && faces == 42, "kept as saved: {kept} in {faces} faces");
+    run(&mut opened, "edit.undo", json!({}));
+    let (rebuilt, faces) = area_and_faces(&opened, "Plate");
+    let expected = 9920.0 - 64.0 - 60.0 + 64.0 * 2.0_f64.sqrt();
+    assert!(rel(rebuilt, expected) < 1e-9 && faces == 34, "{rebuilt} in {faces} faces, expected {expected}");
+    let copies = opened.doc.features.last().unwrap().id;
+    let warning = opened.model.result(copies).unwrap().warning.clone().unwrap_or_default();
+    for copy in [2, 3] {
+        assert!(warning.contains(&format!("copy {copy} skipped: copied edges do not match")), "{warning}");
+    }
+}
+
 /// A grounded `Frame`, a `Plate` on a slider joint `Rail` along X, and a `Shaft` part whose first
 /// placement stands free while its second, 200 mm higher, is joined rigidly to the plate. Returns
 /// the plate's placement, the shaft's component and its two placements.
@@ -11876,6 +13408,121 @@ fn a_pattern_of_a_later_placement_is_a_feature_whose_copy_follows_it() {
     assert!((placed_x(&s, copy) - at).abs() < 1e-9, "{} vs {at}", placed_x(&s, copy));
 }
 
+/// #34451: one pattern of two placements of the same part (both picked by their paths) is one
+/// named timeline feature that lists the part once for each and copies each from its own
+/// placement: its copies follow the count parameter, and a placement's copies move with it when a
+/// joint moves it while the other's stay. Saved and opened again, and redefined by the part's name
+/// (as the Pattern dialog sends an edit), it still copies both. Deleting one placement leaves the
+/// pattern copying the other. Before, `root_placements` refused a part picked twice, so the copies
+/// were placed once as free placements, with no feature, and followed neither.
+#[test]
+fn a_pattern_of_two_placements_of_one_part_is_one_feature_copying_each() {
+    let (mut s, plate, component, first, second) = shaft_placed_twice_one_on_a_slider();
+    run(&mut s, "parameters.add", json!({"name": "n", "expression": "2", "unit": ""}));
+    let p = json!({"occurrences": [[first], [second]], "dir1": [1, 0, 0], "count1": "n", "spacing1": 104, "name": "Shafts"});
+    let r = run(&mut s, "solid.pattern.rectangular", p);
+    let feature = r["feature"].as_u64().unwrap_or_else(|| panic!("a timeline feature: {r}"));
+    assert!(r["warning"].is_null(), "{r}");
+    assert_eq!(s.doc.feature(feature).map(|f| f.name.as_str()), Some("Shafts"));
+    let listed = |s: &Session| match s.doc.feature(feature).map(|f| &f.kind) {
+        Some(solidcraft_doc::FeatureKind::Pattern { components, .. }) => components.clone(),
+        _ => Vec::new(),
+    };
+    assert_eq!(listed(&s), [component, component]);
+    assert_eq!(pattern_seeds_of(&s.doc, feature), [first, second]);
+    // Each placement's copies, a block per pick: `count` - 1 of each, `spacing` on in x.
+    let check = |s: &Session, per: usize| {
+        let copies = pattern_copies(&s.doc, feature);
+        assert_eq!(copies.len(), 2 * per, "{copies:?}");
+        for (i, copy) in copies.iter().enumerate() {
+            let seed = s.doc.occurrences.iter().find(|o| o.id == [first, second][i / per]).unwrap();
+            let o = s.doc.occurrences.iter().find(|o| o.id == *copy).unwrap();
+            assert_eq!((o.component, o.parent), (component, 0));
+            let shift = 104.0 * (i % per + 1) as f64;
+            for (k, (got, want)) in o.transform.iter().flatten().zip(seed.transform.iter().flatten()).enumerate() {
+                let want = if k == 12 { want + shift } else { *want };
+                assert!((got - want).abs() < 1e-9, "copy {i} is its own placement {shift} mm on: {:?}", o.transform);
+            }
+        }
+        copies
+    };
+    check(&s, 1);
+    run(&mut s, "parameters.change", json!({"name": "n", "expression": "3"}));
+    let copies = check(&s, 2);
+    // The plate carries the second placement: its copies move with it, the first's stay.
+    let ids: Vec<u64> = [plate, first, second].into_iter().chain(copies.iter().copied()).collect();
+    let before: Vec<f64> = ids.iter().map(|id| placed_x(&s, *id)).collect();
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 50}));
+    let moved: Vec<f64> = ids.iter().zip(&before).map(|(id, b)| placed_x(&s, *id) - b).collect();
+    for (got, want) in moved.iter().zip([50.0, 0.0, 50.0, 0.0, 0.0, 50.0, 50.0]) {
+        assert!((got - want).abs() < 1e-6, "the plate, the second placement and its copies move 50 mm, the first's stay: {moved:?}");
+    }
+    check(&s, 2);
+    // Saved and opened again: the same listings and seeds, the copies where they were.
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).expect("saved design"));
+    assert_eq!((listed(&s), pattern_seeds_of(&s.doc, feature)), (vec![component, component], vec![first, second]));
+    assert_eq!(check(&s, 2), copies);
+    // Redefined by the part's name, as the Pattern dialog sends an edit: still each placement's.
+    let params = json!({"components": ["Shaft"], "dir1": [1, 0, 0], "count1": "n", "spacing1": 104});
+    run(&mut s, "timeline.redefine", json!({"feature": feature, "command": "solid.pattern.rectangular", "params": params}));
+    assert_eq!((listed(&s), pattern_seeds_of(&s.doc, feature)), (vec![component, component], vec![first, second]));
+    assert_eq!(check(&s, 2), copies, "the edit keeps the copies' ids");
+    // Deleting the first placement leaves the pattern copying the second, with its copies.
+    run(&mut s, "selection.delete", json!({"occurrences": [first]}));
+    assert_eq!((listed(&s), pattern_seeds_of(&s.doc, feature)), (vec![component], vec![second]));
+    assert_eq!(pattern_copies(&s.doc, feature), copies[2..]);
+}
+
+/// #34451: a pattern of components naming one part twice and picking no placement (`components:
+/// ["Part", "Part"]` from a script) copies both listings from the part's first placement, as
+/// 0.68.0 did and saved it (no `seeds`): its copies stay through a quantity change and through
+/// saving and opening again, and a design 0.68.0 saved so opens with all of them. Before, the
+/// second listing copied no placement, so reconciling removed its copies and its listing.
+#[test]
+fn a_pattern_naming_a_part_twice_with_no_placement_picked_keeps_both_listings_copies() {
+    let listed = |s: &Session, feature: u64| match s.doc.feature(feature).map(|f| &f.kind) {
+        Some(solidcraft_doc::FeatureKind::Pattern { components, occurrences, .. }) => (components.clone(), occurrences.len()),
+        _ => (Vec::new(), 0),
+    };
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let r = run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"components": ["Part", "Part"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 20, "name": "Row"}),
+    );
+    let feature = r["feature"].as_u64().unwrap_or_else(|| panic!("a timeline feature: {r}"));
+    assert!(pattern_seeds_of(&s.doc, feature).is_empty());
+    assert_eq!(listed(&s, feature), (vec![part, part], 4), "{r}");
+    run(&mut s, "timeline.edit", json!({"feature": feature, "set": {"pattern.count1": 4}}));
+    assert_eq!(listed(&s, feature), (vec![part, part], 6), "a quantity change keeps both listings");
+    let s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).expect("saved design"));
+    assert_eq!(listed(&s, feature), (vec![part, part], 6), "saved and opened again");
+
+    // The same pattern as 0.68.0 saved it: two listings of part 1, no seeds, a block of two
+    // copies for each.
+    let identity = "[[1.0,0.0,0.0,0.0],[0.0,1.0,0.0,0.0],[0.0,0.0,1.0,0.0],[0.0,0.0,0.0,1.0]]";
+    let placed = |id: u64, n: u64, y: u64| {
+        format!(
+            r#"{{"component":1,"grounded":false,"id":{id},"name":"Part:{n}","parent":0,"transform":[[1.0,0.0,0.0,0.0],[0.0,1.0,0.0,0.0],[0.0,0.0,1.0,0.0],[0.0,{y}.0,0.0,1.0]]}}"#
+        )
+    };
+    let saved = format!(
+        r#"{{"components":[{{"id":1,"identification_color_index":0,"name":"Part","parent":0}}],"features":[{{"body_names":["Body1"],"component":1,"corner":[0.0,0.0,0.0],"height":"4","id":3,"length":"4","name":"Box1","operation":"new_body","param_names":["d1","d2","d3"],"suppressed":false,"type":"box","width":"4"}},{{"blend_copies_together":true,"components":[1,1],"features":[],"id":4,"name":"RectangularPattern1","occurrences":[5,6,7,8],"param_names":["d4","d5"],"pattern":{{"count1":"3","dir1":[0.0,1.0,0.0],"spacing1":"20","type":"rectangular"}},"suppressed":false,"type":"pattern"}}],"format":"solidcraft/97","name":"main","next_component_color_index":1,"next_id":9,"occurrences":[{{"component":1,"grounded":false,"id":2,"name":"Part:1","parent":0,"transform":{identity}}},{},{},{},{}],"params":[],"reserved_body_names":["Body1"],"units":"mm"}}"#,
+        placed(5, 2, 20),
+        placed(6, 3, 40),
+        placed(7, 4, 20),
+        placed(8, 5, 40),
+    );
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&saved).expect("a design 0.68.0 saved"));
+    assert_eq!(listed(&s, 4), (vec![1, 1], 4), "opened");
+    assert_eq!(pattern_copies(&s.doc, 4), [5, 6, 7, 8]);
+    run(&mut s, "timeline.edit", json!({"feature": 4, "set": {"pattern.count1": 4}}));
+    assert_eq!(listed(&s, 4), (vec![1, 1], 6), "a quantity change keeps both listings");
+}
+
 /// A pattern of a pattern that copies a later placement (a chained pattern, with no seeds of its
 /// own) follows that placement in the joint solve too: with the first placement grounded and the
 /// second on the slider, the chained copies have the second's one degree of freedom and move with
@@ -11913,6 +13560,77 @@ fn a_pattern_of_a_pattern_of_a_later_placement_follows_that_placement_in_the_joi
     let moved: Vec<f64> = ids.iter().zip(&before).map(|(id, b)| placed_x(&s, *id) - b).collect();
     for (got, want) in moved.iter().zip([50.0, 0.0, 50.0, 50.0, 50.0]) {
         assert!((got - want).abs() < 1e-6, "the plate, the second placement and the chained copies move 50 mm, the first stays: {moved:?}");
+    }
+}
+
+/// #34451: a pattern of a part's two placements picked around another part's (`[Shaft, Plate,
+/// Shaft]`), redefined with a new spacing by the parts' names (as the Pattern dialog sends an edit,
+/// each part named once), keeps its listings in their order: its copies keep their ids, and a joint
+/// on one of them stays. Before, the edit listed the part's two placements together (`[Shaft,
+/// Shaft, Plate]`), so it removed every copy, and the joints on them, and placed new ones.
+#[test]
+fn a_spacing_edit_of_a_pattern_listing_a_part_around_another_keeps_its_copies_and_joints() {
+    let (mut s, plate, component, first, second) = shaft_placed_twice_one_on_a_slider();
+    let p = json!({"occurrences": [[first], [plate], [second]], "dir1": [1, 0, 0], "count1": 2, "spacing1": 104, "name": "Shafts"});
+    let r = run(&mut s, "solid.pattern.rectangular", p);
+    let feature = r["feature"].as_u64().unwrap_or_else(|| panic!("a timeline feature: {r}"));
+    let listed = |s: &Session| match s.doc.feature(feature).map(|f| &f.kind) {
+        Some(solidcraft_doc::FeatureKind::Pattern { components, .. }) => components.clone(),
+        _ => Vec::new(),
+    };
+    let plate_component = s.doc.occurrences.iter().find(|o| o.id == plate).map(|o| o.component).expect("the plate's part");
+    assert_eq!(listed(&s), [component, plate_component, component]);
+    let copies = pattern_copies(&s.doc, feature);
+    assert_eq!(copies.len(), 3, "{r}");
+    run(&mut s, "joint.as_built", json!({"type": "rigid", "a": first, "b": copies[0], "name": "Pin"}));
+    let params = json!({"components": ["Shaft", "Plate"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 120});
+    run(&mut s, "timeline.redefine", json!({"feature": feature, "command": "solid.pattern.rectangular", "params": params}));
+    assert_eq!(listed(&s), [component, plate_component, component]);
+    assert_eq!(pattern_seeds_of(&s.doc, feature), [first, second]);
+    assert_eq!(pattern_copies(&s.doc, feature), copies, "the edit keeps the copies' ids");
+    assert!(s.doc.assembly.joints.iter().any(|j| j.name == "Pin"), "the joint on a copy stays");
+}
+
+/// #34451: a pattern of a pattern that copies two placements of one part (one grounded, one on
+/// the slider) ties each chained copy to the placement its source follows: the copies of the
+/// first placement and of its copy stay put with no degree of freedom, those of the second and its
+/// copy have the second's one and move with it. Before, every chained copy of the part was tied
+/// to the first pattern's first seed.
+#[test]
+fn a_pattern_of_a_pattern_of_two_placements_of_one_part_follows_each_in_the_joint_solve() {
+    let (mut s, plate, _, first, second) = shaft_placed_twice_one_on_a_slider();
+    run(&mut s, "occurrence.ground", json!({"occurrence": first, "grounded": true}));
+    let p = json!({"occurrences": [[first], [second]], "dir1": [1, 0, 0], "count1": 2, "spacing1": 104, "name": "Shafts"});
+    let r = run(&mut s, "solid.pattern.rectangular", p);
+    let shafts = r["feature"].as_u64().unwrap_or_else(|| panic!("a timeline feature: {r}"));
+    assert_eq!(pattern_seeds_of(&s.doc, shafts), [first, second]);
+    let p = json!({"features": ["Shafts"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 150, "name": "Rows"});
+    let r = run(&mut s, "solid.pattern.rectangular", p);
+    let rows = r["feature"].as_u64().unwrap_or_else(|| panic!("a timeline feature: {r}"));
+    // The first, its copy, the second and its copy, each copied once more.
+    let chained = pattern_copies(&s.doc, rows);
+    assert_eq!(chained.len(), 4, "{r}");
+    let lineage = s.doc.pattern_occurrence_seeds();
+    let followed: Vec<Option<u64>> = chained.iter().map(|c| lineage.get(c).copied()).collect();
+    assert_eq!(followed, [Some(first), Some(first), Some(second), Some(second)], "{lineage:?}");
+
+    let dofs: std::collections::BTreeMap<u64, u64> = run(&mut s, "joint.list", json!({}))["dof"]
+        .as_array()
+        .expect("dof array")
+        .iter()
+        .map(|e| (e["occurrence"].as_u64().expect("occ"), e["dof"].as_u64().expect("dof")))
+        .collect();
+    assert_eq!((dofs.get(&first), dofs.get(&second)), (Some(&0), Some(&1)));
+    for (copy, want) in chained.iter().zip([0, 0, 1, 1]) {
+        assert_eq!(dofs.get(copy), Some(&want), "chained copy {copy}: {dofs:?}");
+    }
+
+    let ids: Vec<u64> = [plate, first, second].into_iter().chain(chained.iter().copied()).collect();
+    let before: Vec<f64> = ids.iter().map(|id| placed_x(&s, *id)).collect();
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 50}));
+    let moved: Vec<f64> = ids.iter().zip(&before).map(|(id, b)| placed_x(&s, *id) - b).collect();
+    for (got, want) in moved.iter().zip([50.0, 0.0, 50.0, 0.0, 0.0, 50.0, 50.0]) {
+        assert!((got - want).abs() < 1e-6, "the plate, the second placement and its chained copies move 50 mm: {moved:?}");
     }
 }
 
@@ -12790,8 +14508,7 @@ fn rectangular_pattern_total_length_refuses_component_selectors() {
     assert_eq!(body_boxes(&mut s), before);
 }
 
-/// An invalid legacy component pattern must not prevent a later pattern placing
-/// its copies: a 10 mm part at offsets 30 and 60 has its far face at 70.
+/// An invalid legacy component pattern must not prevent a later pattern placing its copies.
 #[test]
 fn rectangular_pattern_total_length_invalid_component_does_not_block_others() {
     let mut s = Session::default();
@@ -12807,10 +14524,16 @@ fn rectangular_pattern_total_length_invalid_component_does_not_block_others() {
         *distance1 = solidcraft_doc::PatternDistance::CountTotal;
         *extent1 = Some("59.74 mm".into());
     }
-    let error = solidcraft_doc::reconcile_component_patterns(Arc::make_mut(&mut s.doc), &s.model.state()).unwrap_err();
-    assert!(error.to_string().contains("total length requires body or feature seeds"), "{error}");
-    let boxes = body_boxes(&mut s);
-    assert!((boxes.iter().map(|b| b[1][0]).fold(f64::NEG_INFINITY, f64::max) - 70.0).abs() < 1e-6, "{boxes:?}");
+    // Through the app's own refresh: the next pattern places its copy at y = 50, and the design
+    // keeps the seed, the failed pattern's copy at x = 20 and the sound one's at 30 and 60.
+    let reply = run(&mut s, "solid.pattern.rectangular", json!({"components":["Part"],"dir1":[0,1,0],"count1":2,"spacing1":50}));
+    assert_eq!(reply["occurrences"].as_array().map(Vec::len), Some(1), "{reply}");
+    let corners: Vec<[f64; 2]> = body_boxes(&mut s).iter().map(|b| [b[0][0], b[0][1]]).collect();
+    let want = [[0.0, 0.0], [0.0, 50.0], [20.0, 0.0], [30.0, 0.0], [60.0, 0.0]];
+    assert_eq!(corners.len(), want.len(), "{corners:?}");
+    for (got, want) in corners.iter().zip(want) {
+        assert!((got[0] - want[0]).abs() < 1e-6 && (got[1] - want[1]).abs() < 1e-6, "{corners:?}");
+    }
 }
 
 /// Failed transforms must reach the command reply, including for the pre-existing
@@ -12837,4 +14560,146 @@ fn invalid_component_pattern_reports_transform_reason() {
     assert!(warning.contains("no copy was placed:"), "{reply}");
     assert!(warning.contains(&format!("component pattern {id}:")), "{reply}");
     assert!(warning.contains("the pattern's extent must be greater than zero"), "{reply}");
+}
+
+/// A round side (r 20, 10 high) with 18 round pockets (r 2.5) cut through it 20° apart by a
+/// circular pattern whose count is a parameter; Offset Faces moves every strip of the side left
+/// between the pockets, and the top, 0.3 mm in: a cylinder r 19.7, 9.7 high, less the 18 pockets.
+/// With a count of 16 the strips round copies 16 and 17 are gone; the strips that are left should
+/// still be offset rather than the feature asking for the gone ones to be picked again.
+#[test]
+fn offset_faces_on_strips_between_pattern_copies_follow_a_lower_count() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "n", "expression": "18", "unit": "none"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 10, "body_name": "Ring"}));
+    let (c, sn) = (10f64.to_radians().det_cos(), 10f64.to_radians().det_sin());
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 2.5, "height": 12, "base": [20.0 * c, 20.0 * sn, -1], "operation": "cut", "targets": ["Ring"], "name": "Pocket"}),
+    );
+    run(&mut s, "solid.pattern.circular", json!({"features": ["Pocket"], "axis": "Z", "count": "n", "angle": "20 deg * (n - 1)", "name": "Pockets"}));
+    let mut faces: Vec<Value> = (0..18)
+        .map(|k| {
+            let a = (20.0 + 20.0 * f64::from(k)).to_radians();
+            json!([20.0 * a.det_cos(), 20.0 * a.det_sin(), 5])
+        })
+        .collect();
+    faces.push(json!([0, 0, 10]));
+    run(&mut s, "solid.offset_face", json!({"faces": faces, "distance": -0.3, "name": "Skin"}));
+    // The area a disk r 2.5 centred on the circle r 20 cuts from a disk of radius r about the axis.
+    let lens = |r: f64| {
+        let (p, d) = (2.5f64, 20.0f64);
+        p * p * ((d * d + p * p - r * r) / (2.0 * d * p)).det_acos() + r * r * ((d * d + r * r - p * p) / (2.0 * d * r)).det_acos()
+            - 0.5 * ((-d + p + r) * (d + p - r) * (d - p + r) * (d + p + r)).sqrt()
+    };
+    // Every strip and the top moved 0.3 mm in: a cylinder r 19.7, 9.7 high, less `count` pockets.
+    let skinned = |count: f64| 9.7 * (PI * 19.7 * 19.7 - count * lens(19.7));
+    assert!(rel(volume(&mut s), skinned(18.0)) < 1e-6, "{} mm³, expected {} mm³", volume(&mut s), skinned(18.0));
+    for count in [16, 12, 18] {
+        run(&mut s, "parameters.change", json!({"name": "n", "expression": count.to_string()}));
+        let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "count {count}: {errors:?}");
+        let want = skinned(f64::from(count));
+        assert!(rel(volume(&mut s), want) < 1e-6, "count {count}: {} mm³, expected {want} mm³", volume(&mut s));
+    }
+}
+
+/// As above, with one strip left out of Offset Faces: the list is not every piece of the side, so
+/// it keeps naming each strip, and a lower count still asks for the strips that are gone.
+#[test]
+fn offset_faces_on_some_strips_between_pattern_copies_still_ask_after_a_lower_count() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "n", "expression": "18", "unit": "none"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 10, "body_name": "Ring"}));
+    let (c, sn) = (10f64.to_radians().det_cos(), 10f64.to_radians().det_sin());
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 2.5, "height": 12, "base": [20.0 * c, 20.0 * sn, -1], "operation": "cut", "targets": ["Ring"], "name": "Pocket"}),
+    );
+    run(&mut s, "solid.pattern.circular", json!({"features": ["Pocket"], "axis": "Z", "count": "n", "angle": "20 deg * (n - 1)", "name": "Pockets"}));
+    let faces: Vec<Value> = (0..17)
+        .map(|k| {
+            let a = (20.0 + 20.0 * f64::from(k)).to_radians();
+            json!([20.0 * a.det_cos(), 20.0 * a.det_sin(), 5])
+        })
+        .collect();
+    run(&mut s, "solid.offset_face", json!({"faces": faces, "distance": -0.3, "name": "Skin"}));
+    run(&mut s, "parameters.change", json!({"name": "n", "expression": "16"}));
+    let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.iter().any(|e| e.contains("Skin") && e.contains("no longer exists as it was picked")), "{errors:?}");
+}
+
+/// The ring of the tests above: r 20, 10 high, with `count` (parameter `n`) pockets r 2.5 cut
+/// through its side 20° apart, the first at 10°.
+fn ring_of_pockets(s: &mut Session, count: u32) {
+    run(s, "parameters.add", json!({"name": "n", "expression": count.to_string(), "unit": "none"}));
+    run(s, "solid.cylinder", json!({"radius": 20, "height": 10, "body_name": "Ring", "name": "RingF"}));
+    let (c, sn) = (10f64.to_radians().det_cos(), 10f64.to_radians().det_sin());
+    run(s, "solid.cylinder", json!({"radius": 2.5, "height": 12, "base": [20.0 * c, 20.0 * sn, -1], "operation": "cut", "name": "Pocket"}));
+    run(s, "solid.pattern.circular", json!({"features": ["Pocket"], "axis": "Z", "count": "n", "angle": "20 deg * (n - 1)", "name": "Pockets"}));
+}
+
+/// A point on each of the first `strips` strips between the pockets of a ring centred at x =
+/// `centre`, then one on its top.
+fn offset_picks(centre: f64, strips: u32) -> Vec<Value> {
+    let mut faces: Vec<Value> = (0..strips)
+        .map(|k| {
+            let a = (20.0 + 20.0 * f64::from(k)).to_radians();
+            json!([centre + 20.0 * a.det_cos(), 20.0 * a.det_sin(), 5])
+        })
+        .collect();
+    faces.push(json!([centre, 0, 10]));
+    faces
+}
+
+/// A ring r 20, `h` high, cut by `count` pockets r 2.5 centred on the circle r 20, with its side
+/// moved in to radius `r` (`h` = 10 and `r` = 20 when nothing is offset).
+fn ring_volume(r: f64, h: f64, count: u32) -> f64 {
+    let (p, d) = (2.5f64, 20.0f64);
+    let lens = p * p * ((d * d + p * p - r * r) / (2.0 * d * p)).det_acos() + r * r * ((d * d + r * r - p * p) / (2.0 * d * r)).det_acos()
+        - 0.5 * ((-d + p + r) * (d + p - r) * (d - p + r) * (d + p + r)).sqrt();
+    h * (PI * r * r - f64::from(count) * lens)
+}
+
+/// A pattern and a mirror of the ring with its pockets and its Offset Faces on every strip: when the
+/// count grows from 16 to 18, each copy offsets the two new strips too, as the ring does.
+#[test]
+fn copies_of_offset_faces_on_every_strip_follow_a_higher_count() {
+    for mirror in [false, true] {
+        let mut s = Session::default();
+        ring_of_pockets(&mut s, 16);
+        run(&mut s, "solid.offset_face", json!({"faces": offset_picks(0.0, 16), "distance": -2, "name": "Skin"}));
+        let features = json!(["RingF", "Pocket", "Pockets", "Skin"]);
+        if mirror {
+            run(&mut s, "solid.mirror", json!({"features": features, "plane": {"origin": [25, 0, 0], "normal": [1, 0, 0]}, "name": "Twin"}));
+        } else {
+            run(&mut s, "solid.pattern.rectangular", json!({"features": features, "dir1": [1, 0, 0], "count1": 2, "spacing1": 50, "name": "Copies"}));
+        }
+        for count in [16, 18] {
+            run(&mut s, "parameters.change", json!({"name": "n", "expression": count.to_string()}));
+            let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+            assert!(errors.is_empty(), "mirror {mirror}, count {count}: {errors:?}");
+            let want = 2.0 * ring_volume(18.0, 8.0, count);
+            assert!(rel(volume(&mut s), want) < 1e-6, "mirror {mirror}, count {count}: {} mm³, expected {want} mm³", volume(&mut s));
+        }
+    }
+}
+
+/// Offset Faces on every strip of a ring's copy (a body pattern): the copy's strips are named with
+/// the copy's instance, and the pick still follows a lower count.
+#[test]
+fn offset_faces_on_every_strip_of_a_copied_ring_follow_a_lower_count() {
+    let mut s = Session::default();
+    ring_of_pockets(&mut s, 18);
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Ring"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 50, "name": "Copies"}));
+    run(&mut s, "solid.offset_face", json!({"faces": offset_picks(50.0, 18), "distance": -2, "name": "Skin"}));
+    for count in [18, 16] {
+        run(&mut s, "parameters.change", json!({"name": "n", "expression": count.to_string()}));
+        let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "count {count}: {errors:?}");
+        let want = ring_volume(20.0, 10.0, count) + ring_volume(18.0, 8.0, count);
+        assert!(rel(volume(&mut s), want) < 1e-6, "count {count}: {} mm³, expected {want} mm³", volume(&mut s));
+    }
 }

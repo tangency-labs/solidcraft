@@ -1325,9 +1325,9 @@ fn build_to(
             super::clipboard_foreign::keep_length_units(&mut f.kind, units, values);
         }
         if let Some(info) = brought.get(&old.id) {
-            external::prepare_brought_feature(&mut f, old, info, source, &features, &brought)?;
+            external::prepare_brought_feature(&mut f, old, info, source, &origin.model.state_before(old.id), &features, &brought)?;
         } else {
-            external::rebase_owned_profile_frame(&mut f, old, source, &brought);
+            external::rebase_owned_profile_frame(&mut f, old, source, &origin.model.state_before(old.id), &brought);
         }
         scoped_feats.push(f.clone());
         f.id = *features.get(&old.id).ok_or_else(|| bad(CMD, "missing feature mapping"))?;
@@ -1372,9 +1372,9 @@ fn build_to(
             }
         }
         if f.profile_frame.is_some()
-            && let Some(old_sketch) = old.kind.constructor_profile_sketch()
-            && features.contains_key(&old_sketch)
-            && source.feature(old_sketch).and_then(|g| components.get(&g.component)).copied() == Some(f.component)
+            && let Some(read) = solidcraft_doc::frame_source(source, &origin.model.state_before(old.id), old.component, &old.kind)
+            && read.feature.is_some_and(|id| features.contains_key(&id))
+            && components.get(&read.component).copied() == Some(f.component)
         {
             f.profile_frame = None;
         }
@@ -1708,10 +1708,17 @@ fn build_to(
     } else {
         Vec::new()
     };
+    let links_before = scratch.doc.assembly.links.len();
     let (mut notices, joint_map) =
         super::component_clone_assembly::clone_assembly_with_joint_ids(scratch.doc_mut(), source, &occurrences, &features, &bodies)?;
     if !origin.other_design {
         scratch.doc_mut().clone_joint_configs(&joint_map)?;
+    } else {
+        // A motion link's offset expression names the other design's parameters, so the copy
+        // keeps the offset as a number, as a linked design's carried links do (#34095).
+        for link in scratch.doc_mut().assembly.links.iter_mut().skip(links_before) {
+            link.offset_expr = None;
+        }
     }
     notices.extend(left_out_images.into_iter().map(|name| format!("image {name} stays with the original: what it is placed on could not be copied")));
     notices.extend(
