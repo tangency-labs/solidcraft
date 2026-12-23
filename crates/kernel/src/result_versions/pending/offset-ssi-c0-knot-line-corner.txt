@@ -1,1 +1,0 @@
-offset: surface intersector splits and turns a corner on C0 knot lines where a derivative jumps (#32914)
