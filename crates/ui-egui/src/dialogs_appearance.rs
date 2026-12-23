@@ -383,6 +383,11 @@ thread_local! {
 /// The looks in this design (colour, how many items show it, and where it comes from:
 /// `assigned`, `material`, `imported`): the engine's list when it has one, else the body colours.
 fn in_design(app: &mut SolveApp) -> Vec<(Look, usize, Vec<String>)> {
+    in_design_listed(app).0
+}
+
+/// `in_design`, and whether the engine's list answered (the body-colour fallback is not worth keeping).
+fn in_design_listed(app: &mut SolveApp) -> (Vec<(Look, usize, Vec<String>)>, bool) {
     #[cfg(test)]
     LISTINGS.with(|n| n.set(n.get() + 1));
     if let Ok(v) = app.session.execute("appearance.list", &json!({}))
@@ -390,7 +395,7 @@ fn in_design(app: &mut SolveApp) -> Vec<(Look, usize, Vec<String>)> {
     {
         let count =
             |x: &Value| IN_DESIGN_USERS.iter().filter_map(|k| x.get(*k).and_then(Value::as_array)).map(Vec::len).fold(0, usize::saturating_add);
-        return list
+        let looks = list
             .iter()
             .filter_map(|x| {
                 Some((
@@ -407,6 +412,7 @@ fn in_design(app: &mut SolveApp) -> Vec<(Look, usize, Vec<String>)> {
                 ))
             })
             .collect();
+        return (looks, true);
     }
     let mut out: Vec<(Look, usize, Vec<String>)> = Vec::new();
     for l in app.session.doc.appearances.bodies.values() {
@@ -416,7 +422,7 @@ fn in_design(app: &mut SolveApp) -> Vec<(Look, usize, Vec<String>)> {
             None => out.push((look, 1, vec!["assigned".into()])),
         }
     }
-    out
+    (out, false)
 }
 
 /// `in_design`, asked again only when the document or its evaluated bodies have been replaced.
@@ -427,10 +433,13 @@ fn design_looks(app: &mut SolveApp, k: &mut Ap) -> Vec<(Look, usize, Vec<String>
     if let Some(kept) = k.used.as_ref().filter(|kept| same(app, kept)) {
         return kept.looks.clone();
     }
-    let looks = in_design(app);
-    // A model-reading command can finish a pending evaluation before it answers.
-    let (document, model) = (Arc::downgrade(&app.session.doc), Arc::downgrade(&app.session.model.state()));
-    k.used = Some(DesignList { document, model, looks: looks.clone() });
+    let (looks, listed) = in_design_listed(app);
+    // A refused listing is asked again next frame rather than kept as an incomplete list.
+    k.used = listed.then(|| {
+        // A model-reading command can finish a pending evaluation before it answers.
+        let (document, model) = (Arc::downgrade(&app.session.doc), Arc::downgrade(&app.session.model.state()));
+        DesignList { document, model, looks: looks.clone() }
+    });
     looks
 }
 
