@@ -136,6 +136,7 @@ fn united(a: Body, b: Body) -> Body {
 
 /// The area within the radius 20 of a strip from `from` out, `half` to each side of its middle line:
 /// the integral of sqrt(400 - v^2) - from over |v| <= half.
+#[allow(clippy::disallowed_methods)] // the volumes' integral, not ops geometry
 fn slot_area(half: f64, from: f64) -> f64 {
     half * (400.0 - half * half).sqrt() + 400.0 * det::asin(half / 20.0) - 2.0 * half * from
 }
@@ -146,6 +147,7 @@ fn slot_area(half: f64, from: f64) -> f64 {
 /// was refused. The wall is one face but for that piece, and the piece moves: between the slots'
 /// sides, 2 off the lines at -60 and -120 degrees, the area from r to r + dr spans pi/3 - 2 asin(2/r).
 #[test]
+#[allow(clippy::disallowed_methods)] // the volumes' integral, not ops geometry
 fn a_ring_slotted_before_its_halves_join_moves_the_wall_between_the_slots() {
     all_fixes();
     let f = |r: f64| r * r / 2.0 * det::asin(2.0 / r) + (r * r - 4.0).sqrt();
@@ -176,6 +178,7 @@ fn a_ring_slotted_before_its_halves_join_moves_the_wall_between_the_slots() {
 /// halves or of one turn with the taller half on it, the volume is the ring's less the cavity's: the
 /// cavity is 0.5 in from every wall, its part above 4.5 the taller half's, 0.5 in from the step.
 #[test]
+#[allow(clippy::disallowed_methods)] // the volumes' integral, not ops geometry
 fn a_stepped_ring_hollowed_from_its_slotted_wall_builds_past_the_walls_seam() {
     all_fixes();
     let t = 0.5;
