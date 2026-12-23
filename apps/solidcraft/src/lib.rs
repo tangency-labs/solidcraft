@@ -1179,11 +1179,17 @@ impl DialogFolder {
     }
 }
 
+/// The patterns a native file dialog lists `ext` by, after their `*.`: with a Creo file's versions
+/// (`plate.prt.3`). The macOS dialog takes extensions, not patterns, and goes by a name's last one.
+fn dialog_patterns(ext: &str) -> Vec<String> {
+    if cfg!(target_os = "macos") { io::dialog_last_extensions(ext) } else { io::dialog_patterns(ext) }
+}
+
 /// Extensions as given and in lower and upper case, each once (Linux dialogs match case).
 fn any_case(exts: &[&str]) -> Vec<String> {
     let mut all: Vec<String> = Vec::new();
     for e in exts {
-        for v in [e.to_string(), e.to_ascii_lowercase(), e.to_ascii_uppercase()] {
+        for v in dialog_patterns(e).iter().flat_map(|p| [p.to_string(), p.to_ascii_lowercase(), p.to_ascii_uppercase()]) {
             if !all.contains(&v) {
                 all.push(v);
             }
@@ -1197,7 +1203,7 @@ fn any_case(exts: &[&str]) -> Vec<String> {
 fn case_variants(exts: &[&str]) -> Vec<String> {
     let mut all: Vec<String> = Vec::new();
     for e in exts {
-        let mut forms = vec![e.to_ascii_lowercase(), e.to_ascii_uppercase()];
+        let mut forms: Vec<String> = dialog_patterns(e).iter().flat_map(|p| [p.to_ascii_lowercase(), p.to_ascii_uppercase()]).collect();
         if e.eq_ignore_ascii_case("fcstd") {
             forms.push("FCStd".into());
         }
@@ -3830,6 +3836,30 @@ mod prefs_writer_tests {
 mod dialog_folder_tests {
     use super::{DialogFolder, DialogKind, SaveAsEnd};
     use std::path::{Path, PathBuf};
+
+    /// Creo saves each version as a file of its own (`plate.prt.3`): the Open dialog lists them,
+    /// and not another file with something else after the extension.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_open_dialog_lists_creo_versions() {
+        let creo = super::case_variants(&["prt", "asm"]);
+        // A pattern here is an extension, with at most one `*`, at its end.
+        let listed = |name: &str| {
+            creo.iter().any(|p| match p.strip_suffix('*') {
+                Some(start) => name.contains(&format!(".{start}")),
+                None => name.ends_with(&format!(".{p}")),
+            })
+        };
+        for name in ["plate.prt", "plate.prt.3", "TOP.ASM.12", "plate.prt.104", "top.asm"] {
+            assert!(listed(name), "{name}: {creo:?}");
+        }
+        for name in ["plate.prt.bak", "plate.prt.zip", "plate.3", "notes.txt"] {
+            assert!(!listed(name), "{name}: {creo:?}");
+        }
+        assert_eq!(creo.first().map(String::as_str), Some("prt"), "the plain extension comes first");
+        assert_eq!(super::case_variants(&["step"]), ["step", "STEP"]);
+        assert!(super::any_case(&["prt"]).contains(&"prt.1*".to_string()), "the assistant's file picker too");
+    }
 
     /// #7756: a file dialog opens where the last one left off, not in the home folder.
     #[test]
