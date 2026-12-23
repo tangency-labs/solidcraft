@@ -152,6 +152,23 @@ impl Form {
             || self.tool_original.as_deref().is_some_and(|form| form.driven_uses(parameter))
     }
 
+    /// A parameter the kept expressions name that `next` doesn't have, or has in another's place
+    /// (two names swapped), where `now` is the design as it is.
+    pub(crate) fn driven_name_lost(&self, now: &doc::Document, next: &doc::Document) -> Option<String> {
+        if !self.keeps_expressions() {
+            return None;
+        }
+        let swapped = |name: &str| {
+            let place = |document: &doc::Document| document.params.iter().position(|p| p.name == name);
+            now.params.len() == next.params.len() && place(now) != place(next)
+        };
+        now.params
+            .iter()
+            .map(|p| p.name.clone())
+            .chain(now.features.iter().flat_map(|f| f.param_names.iter().cloned()))
+            .find(|name| (!next.has_parameter(name) || swapped(name)) && self.driven_uses(name))
+    }
+
     /// Whether this Form, or a state Undo or Redo brings back, keeps a move's expressions.
     pub(crate) fn keeps_expressions(&self) -> bool {
         !self.driven.is_empty()

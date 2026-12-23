@@ -399,21 +399,15 @@ fn distance_in_mm(app: &SolveApp, text: &str) -> Option<serde_json::Value> {
     }
     let (values, _) = doc.param_values();
     let look = |name: &str| values.get(name).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{name}`")));
-    match expr::with_unit_on_added_numbers(text, "mm", 1.0, &look) {
-        Some(written) => Some(json!(written)),
-        None => {
-            // `max(lean, 1)` reads the same in mm and in inches while `lean` is long, and not when
-            // it gets shorter: tried with the parameters' lengths as they are and at others, so
-            // close together that one lies between any number and its double.
-            let mut lengths = std::iter::successors(Some(3e-4), |v| Some(v * 1.5)).take(60).flat_map(|v| [v, -v]);
-            let at = |v: f64| {
-                expr::reads_bare_length(text, &|name| {
-                    look(name).map(|was| if was.kind() == Some(Kind::Length) { expr::Value::length(v) } else { was })
-                })
-            };
-            (!expr::reads_bare_length(text, &look) && !lengths.any(at)).then(|| json!(text))
-        }
+    // Whatever its parameters come to, no number may be left to the design's unit.
+    let given = |text: String| expr::eval_with_units_given(&text, &look).map(|value| (text, value));
+    let (written, value) = expr::with_unit_on_added_numbers(text, "mm", 1.0, &look).and_then(given).or_else(|| given(text.to_owned()))?;
+    if value.unitless() {
+        // A count is that many mm, as a number is.
+        let count = expr::definition(&written).map_or(written.as_str(), |(_, value)| value).trim().trim_start_matches('=');
+        return Some(json!(format!("({count}) * 1 mm")));
     }
+    Some(json!(written))
 }
 /// The exact move of an open Edit Face, kept as the expressions typed, with the points put at
 /// `first` before it (the turn or scale beside it) in the same step.
@@ -885,6 +879,8 @@ mod tests {
         app.preferences.language = "en".into();
         app.run("document.units", json!({"units": "in"})).unwrap();
         app.run("parameters.add", json!({"name": "lean", "expression": "1 in"})).unwrap();
+        app.run("parameters.add", json!({"name": "limit", "expression": "5 mm"})).unwrap();
+        app.run("parameters.add", json!({"name": "n", "expression": "4", "unit": ""})).unwrap();
         app.run("solid.cylinder", json!({"radius": "10 mm", "height": "20 mm", "base": [0, 0, 0], "axis": "Z", "body_name": "Can"})).unwrap();
         app.run("form.edit_face", json!({"face": [10, 0, 10], "body": "Can", "freeform": true})).unwrap();
         crate::forms_prototype::opened(&mut app);
@@ -893,19 +889,19 @@ mod tests {
         app.forms_prototype.elements = app.forms_prototype.selected.iter().copied().map(Element::Vertex).collect();
         let ctx = egui::Context::default();
         // Both read the same in mm and in inches while `lean` is 1 in, but not at every length.
-        for unclear in ["max(lean, 1)", "if(gt(lean, 3), lean, 0 mm)"] {
+        for unclear in ["max(lean, 1)", "if(gt(lean, 3), lean, 0 mm)", "if(gt(lean, limit), lean, if(gt(limit, 3), 0 mm, lean))"] {
             app.forms_prototype.controls.translation = [unclear.into(), "0".into(), "0".into()];
             transform(&mut app, &ctx);
             assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some("Write a unit after each number, such as 1 mm."), "{unclear}");
             assert!(app.session.forms_prototype.as_ref().unwrap().driven.is_empty());
         }
-        for (x, y, z) in [("lean + 1", "1 + 1", "0"), ("2 * lean", "3", "0"), ("max(lean, 1 mm)", "pow(2, 2) * lean", "0")] {
+        for (x, y, z) in [("lean + 1", "1 + 1", "0"), ("2 * lean", "3", "0"), ("max(lean, 1 mm)", "pow(2, 2) * lean", "n + 1")] {
             app.forms_prototype.controls.translation = [x.into(), y.into(), z.into()];
             transform(&mut app, &ctx);
             assert!(app.status.is_none(), "{x}: {:?}", app.status);
         }
         let moved: Vec<[f64; 3]> = app.session.forms_prototype.as_ref().unwrap().driven.iter().map(|d| d.value.into()).collect();
-        for (got, want) in moved.iter().zip([[26.4, 2.0, 0.0], [50.8, 3.0, 0.0], [25.4, 101.6, 0.0]]) {
+        for (got, want) in moved.iter().zip([[26.4, 2.0, 0.0], [50.8, 3.0, 0.0], [25.4, 101.6, 5.0]]) {
             assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9), "{got:?}, want {want:?}");
         }
         assert_eq!(moved.len(), 3);

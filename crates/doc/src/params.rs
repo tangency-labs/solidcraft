@@ -470,7 +470,7 @@ impl Document {
 
     /// Whether `n` names an actual parameter row (stored user/model parameter, text parameter,
     /// named feature input or driven dimension), excluding namespace folders.
-    pub(crate) fn has_parameter(&self, n: &str) -> bool {
+    pub fn has_parameter(&self, n: &str) -> bool {
         self.param(n).is_some()
             || self.text_param(n).is_some()
             || self.features.iter().any(|f| f.param_names.iter().any(|x| x == n))

@@ -705,6 +705,10 @@ fn an_open_edit_face_follows_its_parameters_name() {
     run(&mut s, "parameters.rename", json!({"name": "lift", "new_name": "rise"}));
     run(&mut s, "form.prototype.redo", json!({}));
     assert_eq!(named(&s), "rise");
+    // Undo of the rename would leave the moves with a name nothing has: refused, nothing changed.
+    let undone = s.execute("edit.undo", &json!({}));
+    assert!(undone.is_err_and(|e| e.to_string().contains("`rise`")));
+    assert!(named(&s) == "rise" && s.doc.has_parameter("rise"));
     run(&mut s, "form.prototype.commit", json!({}));
     box_is(&s, "rise 2", 1200.0);
     run(&mut s, "parameters.change", json!({"name": "rise", "expression": "5 mm"}));
