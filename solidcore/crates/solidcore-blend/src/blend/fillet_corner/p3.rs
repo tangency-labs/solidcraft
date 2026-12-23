@@ -1264,7 +1264,13 @@ impl FilletCorner {
                                     BlendCornerEvent::Join,
                                     BlendEnd::OnEndFace,
                                 ))
-                            } else if p1::check_nx1_degeneracy(k, b, vertex, eu0)? {
+                            } else if p1::check_nx1_degeneracy_status_tol(
+                                k,
+                                b,
+                                vertex,
+                                eu0,
+                                tan_tol_deg.min(crate::geom::tol::ANG_TOL_DEG),
+                            )?? {
                                 // Not upstream (#16654): two edges of one pair of faces meet
                                 // at an angle only where those faces touch tangentially (two
                                 // tubes of one radius), and both blends shrink to the vertex
@@ -3119,6 +3125,206 @@ pub fn face_closes_to_a_point(
     }
 }
 
+/// Not upstream (T-5710): where [`face_closes_to_a_point`] finds a face closing to a cusp at
+/// `vertex` between two edges leaving it along one tangent, whether the faces across those
+/// two edges (the walls on either side of the closing face) themselves meet along another edge
+/// through the vertex: two walls touching along a line (a rib's end face tangent to a boss's
+/// cylinder along a ruling), which pinch the face between them to nothing there. With them, the
+/// widest the closing face is beside the blend: from the far end of the shorter of the two
+/// edges (the nearer of their far ends to the other edge) to the other edge.
+/// meet along an edge through the vertex (a face that narrows to a point between two edges
+/// whose walls part).
+///
+/// # Errors
+///
+/// As [`face_closes_to_a_point`]; those of the closest-point solves.
+pub fn walls_touch_beside_closing_face(
+    k: &Kernel,
+    b: &mut Brep,
+    vertex: VertexId,
+    solver_eus: &[EdgeuseId],
+    tangency_tol_radians: f64,
+) -> Result<Option<f64>> {
+    let Some(&start_eu) = solver_eus.first() else {
+        return Ok(None);
+    };
+    let tan_tol_deg = rad_to_deg(tangency_tol_radians);
+    let is_concave_edge = crate::blend::fillet_solver::p5::is_concave_edge;
+    let edge_of = |b: &Brep, eu: EdgeuseId| -> Result<EdgeId> {
+        eu1::edge(b, eu)?.ok_or_else(|| invalid(OP_CREATE, "edge use without edge"))
+    };
+    let face_of = |b: &Brep, eu: EdgeuseId| -> Result<Option<FaceId>> { eu1::face(b, eu) };
+    let blended = solver_eus
+        .iter()
+        .map(|&eu| edge_of(b, eu))
+        .collect::<Result<Vec<_>>>()?;
+    let tangent = |b: &Brep, eu: EdgeuseId, at: f64| -> Result<Option<Vec3>> {
+        face_closing_tangent(crate::topology::edgeuse::p3::normalized_evaluate_read_only(
+            k, b, eu, at, false, true,
+        ))
+    };
+    let mut eu = start_eu;
+    let mut steps = 0usize;
+    let max_steps = b.edgeuses().len();
+    loop {
+        steps += 1;
+        if steps > max_steps.saturating_add(1) {
+            return Err(invalid(OP_CREATE, "walk around the vertex does not close"));
+        }
+        let leaving = eu;
+        let arriving = eu1::cw_edgeuse(b, leaving)?
+            .ok_or_else(|| invalid(OP_CREATE, "edge use without clockwise neighbour"))?;
+        let (e0, e1) = (edge_of(b, leaving)?, edge_of(b, arriving)?);
+        let (blended0, blended1) = (blended.contains(&e0), blended.contains(&e1));
+        if e0 != e1 && (blended0 || blended1) {
+            let cusp = match (tangent(b, leaving, 0.0)?, tangent(b, arriving, 1.0)?) {
+                (Some(d0), Some(d1)) => {
+                    ignored(d0.angle_between(-d1))?.is_some_and(|a| a < tangency_tol_radians)
+                }
+                _ => false,
+            };
+            let closes = if !cusp {
+                false
+            } else if blended0 && blended1 {
+                is_concave_edge(k, b, e0)? == is_concave_edge(k, b, e1)?
+            } else {
+                let other = if blended0 { arriving } else { leaving };
+                !eu2::is_tangent_sector(k, b, other, tan_tol_deg, false, false)?
+                    && is_concave_edge(k, b, e0)? != is_concave_edge(k, b, e1)?
+            };
+            if closes {
+                // the walls: the faces across the two edges from the closing face
+                let across = |b: &Brep, eu: EdgeuseId| -> Result<Option<FaceId>> {
+                    match eu1::radial(b, eu)? {
+                        Some(r) => face_of(b, r),
+                        None => Ok(None),
+                    }
+                };
+                let (Some(wall0), Some(wall1)) = (across(b, leaving)?, across(b, arriving)?) else {
+                    return Ok(None);
+                };
+                if wall0 == wall1 {
+                    return Ok(None);
+                }
+                // the walls touch along another edge through the vertex: one they share, or an
+                // edge of one whose middle lies on the other (a boolean may leave the touch as two
+                // coincident edges, the boss's seam and the line splitting the rib's end), and
+                // they are tangent there (their normals parallel at its middle). Walls that cross
+                // along a sharp edge are not touching: they keep the plain refusal.
+                let mut touch = false;
+                for x in vertex_of::edges(b, vertex, None)? {
+                    if x == e0 || x == e1 {
+                        continue;
+                    }
+                    let on = edge::faces(b, x, None)?;
+                    let (on0, on1) = (on.contains(&wall0), on.contains(&wall1));
+                    let meets = (on0 && on1)
+                        || ((on0 || on1)
+                            && edge_middle_on_face(k, b, x, if on0 { wall1 } else { wall0 })?);
+                    if meets
+                        && walls_tangent_at_middle(k, b, x, [wall0, wall1], tangency_tol_radians)?
+                    {
+                        touch = true;
+                        break;
+                    }
+                }
+                if !touch {
+                    return Ok(None);
+                }
+                // the closing face's width beside the blend: at the far end of the shorter of the
+                // two edges, the nearer of their far ends to the other edge (the far end of the
+                // longer one lies beyond the face's width there)
+                let mut widest = f64::INFINITY;
+                for (near, far_from) in [(e0, e1), (e1, e0)] {
+                    let Some(end) = edge::other_vertex(b, near, Some(vertex))? else {
+                        continue;
+                    };
+                    // a closed edge (a circle whose seam is the vertex) ends where it starts: its far
+                    // end is no width
+                    if end == vertex {
+                        continue;
+                    }
+                    let p = vertex_of::point(b, end)?;
+                    if let Some(c) = crate::query::edge::closest_point(k, b, far_from, p)? {
+                        if c.distance.is_finite() {
+                            widest = widest.min(c.distance);
+                        }
+                    }
+                }
+                return Ok((widest > 0.0 && widest.is_finite()).then_some(widest));
+            }
+        }
+        eu = eu1::radial(b, arriving)?
+            .ok_or_else(|| invalid(OP_CREATE, "edge use without radial partner"))?;
+        if eu == start_eu {
+            return Ok(None);
+        }
+    }
+}
+
+/// Whether faces `walls` are tangent at the middle of edge `e` (on both): their unit normals there
+/// are parallel or opposite within `tangency_tol_radians`. `false` where a normal cannot be read
+/// (a pole).
+///
+/// # Errors
+///
+/// Those of the evaluation and the curvature reads.
+fn walls_tangent_at_middle(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    walls: [FaceId; 2],
+    tangency_tol_radians: f64,
+) -> Result<bool> {
+    let Some(curve) = edge::evaluation_curve(b, e)? else {
+        return Ok(false);
+    };
+    let middle = curve.evaluate_point(k, b.edge(e)?.interval.evaluate(0.5))?;
+    let mut normals = Vec::new();
+    for f in walls {
+        let Some(p) = crate::query::continuity::principal_curvatures(k, b, f, middle)? else {
+            return Ok(false);
+        };
+        normals.push(p.normal);
+    }
+    let [n0, n1] = normals.as_slice() else {
+        return Ok(false);
+    };
+    let sine = n0.cross(*n1).length() / (n0.length() * n1.length());
+    Ok(sine.is_finite() && sine <= crate::math::det::sin(tangency_tol_radians))
+}
+
+/// Whether the middle of edge `e` lies on face `f` (on it, its edges or vertices, within the
+/// face's zone tolerance): for [`walls_touch_beside_closing_face`].
+///
+/// # Errors
+///
+/// Those of the evaluation and the point classification.
+fn edge_middle_on_face(k: &Kernel, b: &mut Brep, e: EdgeId, f: FaceId) -> Result<bool> {
+    use crate::intersect::point_class::PointClassification;
+    use crate::query::face::p1::{point_3d_classify, Point3dClassifyOptions};
+    let Some(curve) = edge::evaluation_curve(b, e)? else {
+        return Ok(false);
+    };
+    let middle = curve.evaluate_point(k, b.edge(e)?.interval.evaluate(0.5))?;
+    let zone = crate::geom::tol::zone_tol3d(k, b.face(f)?.tolerance);
+    let mut class = PointClassification::new(zone);
+    point_3d_classify(
+        k,
+        b,
+        f,
+        middle,
+        zone,
+        true,
+        &mut class,
+        Point3dClassifyOptions::default(),
+    )?;
+    Ok(matches!(
+        class.point_class(),
+        PointClassType::Face | PointClassType::Edge | PointClassType::Vertex
+    ))
+}
+
 /// Whether the two blends of `solver_eus` at `vertex` continue each other (G1 within
 /// `ang_tol_deg`) and run, each rail read on the face it rolled onto where its solver rolled
 /// over (`FilletSolver::rolled_faces`), on the same two faces, one of them rolled. Other than
@@ -3212,8 +3418,10 @@ fn pinched_across_smooth_edges(
             return Ok(false);
         }
     }
+    let normal_tol_deg = tol_deg.min(crate::geom::tol::ANG_TOL_DEG);
     for eu in blended {
-        if !p1::check_nx1_degeneracy_status(k, b, vertex, eu)?.unwrap_or(false) {
+        if !p1::check_nx1_degeneracy_status_tol(k, b, vertex, eu, normal_tol_deg)?.unwrap_or(false)
+        {
             return Ok(false);
         }
     }

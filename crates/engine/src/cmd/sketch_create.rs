@@ -1006,10 +1006,14 @@ fn ellipse(s: &mut Session, p: &Value) -> Result<Value> {
         }
         (Some(r), None) => r,
         (None, Some(q)) => through(q)?,
-        _ => return Err(bad(cmd, "needs `minor` [x,y] or `minor_radius`")),
+        // A number the shared reader took for no number at all (1e9 or more) is out of range, not missing.
+        _ => match p.get("minor_radius").and_then(Value::as_f64) {
+            Some(r) => return Err(bad(cmd, crate::schema::sketch_create::minor_radius_problem(r))),
+            None => return Err(bad(cmd, "needs `minor` [x,y] or `minor_radius`")),
+        },
     };
     if !(r > 1e-9 && r < 1e8) {
-        return Err(bad(cmd, "the minor radius must be positive"));
+        return Err(bad(cmd, crate::schema::sketch_create::minor_radius_problem(r)));
     }
     let axes = match p.get("axes") {
         None | Some(Value::Null) => true,

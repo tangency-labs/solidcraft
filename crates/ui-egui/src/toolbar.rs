@@ -515,7 +515,7 @@ pub(crate) fn command_search(app: &mut SolveApp, ctx: &egui::Context) {
     let anchor = ctx
         .data(|data| data.get_temp::<Rect>(egui::Id::unique("sc_ribbon_search")))
         .filter(|rect| rect.top() >= 0.0 && rect.bottom() <= app_bar::HEIGHT);
-    let closed = !app.ui.palette_open
+    let closed = !crate::shortcut_box::open_here(app)
         && egui::containers::AreaState::load(ctx, egui::Id::unique("sc_sbox")).is_none_or(|area| area.rect().height() <= app_bar::HEIGHT);
     if let Some(rect) = anchor.filter(|_| closed) {
         let layers = [egui::Order::Background, egui::Order::Foreground].map(|order| egui::LayerId::new(order, egui::Id::unique("sc_sbox")));
@@ -1313,8 +1313,7 @@ pub(crate) fn start_export(app: &mut SolveApp, id: &str) -> bool {
 /// file while Preferences › General › Export STEP and IGES with cadmpeg is on; else left out, so
 /// SolidCraft's own writer writes it. The command never reads the preference itself.
 pub(crate) fn with_export_writer(app: &SolveApp, name: &str, params: &mut Value) {
-    let step_or_iges =
-        matches!(solidcraft_engine::io::Format::from_name(name), Ok(solidcraft_engine::io::Format::Step | solidcraft_engine::io::Format::Iges));
+    let step_or_iges = solidcraft_engine::io::Format::from_name(name).is_ok_and(|f| f.takes("writer"));
     if app.preferences.cadmpeg_export && step_or_iges {
         params["writer"] = json!("cadmpeg");
     }
@@ -1377,7 +1376,7 @@ fn export_as(app: &mut SolveApp, ext: &str, format: Option<&str>) {
 /// whole design and refuse `visible_only`.
 fn takes_visible_only(name: &str) -> bool {
     use solidcraft_engine::io::Format;
-    Format::from_name(name).is_ok_and(|format| !matches!(format, Format::Design | Format::Urdf | Format::Mjcf | Format::Sdf))
+    Format::from_name(name).is_ok_and(|format| format.takes("visible_only"))
 }
 
 /// The status line after an export: where the file went, with the bodies the exporter skipped and
@@ -3430,6 +3429,7 @@ pub(crate) fn unfinished(app: &SolveApp) -> bool {
         || crate::occurrence_drag::active(app)
         || crate::occurrence_rotate::active(app)
         || crate::joint_drag::cancellable(app)
+        || app.tree.canvas_panel.as_ref().is_some_and(|p| p.edit_drag.is_some())
 }
 
 /// Cancels what one Esc cancels before it reaches the dialog, the selection or the sketch:
@@ -3441,6 +3441,7 @@ pub(crate) fn cancel_unfinished(app: &mut SolveApp) -> bool {
         || crate::occurrence_drag::cancel(app)
         || crate::occurrence_rotate::cancel(app)
         || crate::joint_drag::cancel(app)
+        || crate::browser_canvas::cancel_drag(app)
     {
         return true;
     }
@@ -3542,8 +3543,10 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     }
     crate::sketch3d::follow_view(app);
     crate::sketch3d::tab_shortcut(app, ctx);
-    // Insert Design's options panel and configuration picker handle Escape before clean view.
+    // Insert Design's options panel and configuration picker, and an open Search commands box,
+    // handle Escape before clean view.
     if crate::view_windows::is_clean(app)
+        && !app.ui.palette_open
         && app.insert_design_options.is_none()
         && !matches!(app.dialog.as_ref().map(|dialog| &dialog.kind), Some(crate::dialogs::Kind::InsertDesign(_)))
         && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -3684,11 +3687,14 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             return;
         }
     }
+    // Search commands open in another window takes only Escape here, which closes it: S moves it to
+    // this window (#36860).
+    let search_has_key = crate::shortcut_box::open_here(app) || (app.ui.palette_open && ctx.input(|input| input.key_pressed(egui::Key::Escape)));
     if popup_owner
         || inline_editor
         || chat_owner
         || crate::ui_kit::text_edit_owned_escape(ctx)
-        || (crate::viewport_status::enabled(app) && app.ui.palette_open)
+        || (crate::viewport_status::enabled(app) && search_has_key)
         || (ctx.egui_wants_keyboard_input() && !(crate::viewport_status::enabled(app) && app.viewport_status.owns_focus(ctx)))
     {
         if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
@@ -3846,6 +3852,11 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                         app.start(tool);
                     } else if command == Some("drawing.print") && !repeat {
                         crate::keymap::press(app, &key, repeat);
+                    } else if command.is_some_and(crate::drawing_workspace::runs_on_sheet) && command != Some("drawing.print") {
+                        // A chord bound to a command the sheet has (Design Properties, Bill of
+                        // Materials) runs it, as its button and the command search do there.
+                        ran.push(index);
+                        crate::keymap::press(app, &key, repeat);
                     }
                 }
                 // Ctrl+W closes the view shown, and the design with it when that is its only view;
@@ -3904,6 +3915,21 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             ran.push(index);
             continue;
         }
+        // Any other key bound to a command the sheet has (Design Properties, Bill of Materials, a
+        // drawing command) runs it there, as its button and the command search do. Model
+        // commands stay off the sheet, so they never change the design behind it.
+        if drawing_history {
+            let key = crate::keymap::key_name(k, mods);
+            let command = crate::keymap::command_for(app, &key);
+            if command.is_some_and(crate::drawing_workspace::runs_on_sheet) {
+                ran.push(index);
+                // Held down, a key bound to Print asks once, as its chord does.
+                if !(repeat && command == Some("drawing.print")) {
+                    crate::keymap::press(app, &key, repeat);
+                }
+                continue;
+            }
+        }
         if !shown {
             continue;
         }
@@ -3948,14 +3974,14 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     // A sketch left blank is taken away instead, in one undo step, so no empty
                     // sketch stays behind.
                     let blank = app.session.doc.sketch(sketch).is_ok_and(crate::sketch_palette::is_blank);
-                    let depth = app.session.undo.len();
+                    let start = crate::undo_merge::GestureStart::of(&app.session.undo);
                     app.finish_sketch();
                     if blank
                         && app.session.active_sketch.is_none()
                         && app.session.doc.feature(sketch).is_some()
                         && app.run("timeline.delete", json!({ "feature": sketch })).is_ok()
                     {
-                        app.session.undo.truncate(depth + 1);
+                        start.fold(&mut app.session.undo);
                     }
                     continue;
                 }
