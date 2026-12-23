@@ -904,7 +904,13 @@ fn rational_along(
         });
     }
     let gap = (m.gap + off_run * m.pace + off_held * across) * (1.0 + gamma(8));
-    if !gap.is_finite() {
+    // What the B-rep record takes of a pcurve (`cad_values::brep`): weights of 1e-12 or more, and
+    // no number past 1e12. Two curves whose weights run apart by more than that have no pcurve
+    // here, as one whose gap is too large.
+    let fits = homogeneous
+        .iter()
+        .all(|q| q[2] >= 1e-12 && q.iter().all(|x| x.abs() <= 1e12));
+    if !(gap.is_finite() && fits) {
         return None;
     }
     let mut knots = vec![*m.params.first()?];

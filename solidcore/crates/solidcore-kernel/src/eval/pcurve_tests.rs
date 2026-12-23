@@ -4172,6 +4172,51 @@ fn the_gap_covers_a_difference_of_weights_alone() {
     );
 }
 
+/// A straight side whose ends weigh `1 : k` under an edge whose ends weigh `k : 1`: the pcurve's
+/// end weights stand as `1 : 1 / k²` (as `1 : k²` with the two changed about). The B-rep record
+/// takes a weight from 1e-12 and a number up to 1e12, so for `k` = 1e5 there is a pcurve the record
+/// takes, and for 1e7 none, rather than one its check refuses.
+#[test]
+fn a_pcurve_the_record_would_refuse_for_its_weights_is_none() {
+    let ends = vec![0., 0., 1., 1.];
+    let side = |z: f64, w: [f64; 2]| {
+        vec![
+            homogeneous([0., 0., z], w[0]),
+            homogeneous([1., 0., z], w[1]),
+        ]
+    };
+    for k in [1e5, 1e7] {
+        for (net, own) in [([1.0, k], [k, 1.0]), ([k, 1.0], [1.0, k])] {
+            let patch = ruled(
+                &[side(0.0, net), side(5.0, net)],
+                ends.clone(),
+                [0.0, 1.0],
+                false,
+            );
+            let edge = Curve::RationalSpline {
+                knots: ends.clone(),
+                homogeneous: side(0.0, own),
+            };
+            let found = boundary_iso(&patch, &edge, [0., 1.], 1e-3).unwrap();
+            if k > 1e6 {
+                assert_eq!(found, None, "{k}: {own:?}");
+                continue;
+            }
+            let Curve2::RationalSpline { knots, homogeneous } =
+                found.expect("the edge is the patch's side").pcurve
+            else {
+                panic!("a rational pcurve");
+            };
+            let ratio = homogeneous[1][2] / homogeneous[0][2];
+            let want = (own[1] / own[0]) / (net[1] / net[0]);
+            assert!((ratio / want - 1.0).abs() < 1e-9, "{ratio}, not {want}");
+            let record = cad_values::brep::Curve2::RationalSpline { knots, homogeneous };
+            cad_values::brep::check_curve2(&record, &mut cad_values::brep::Budget::input())
+                .unwrap();
+        }
+    }
+}
+
 /// An edge with knots of its own, on a side along u and along v, either way round: the pcurve has
 /// a point at every knot of either curve, once where both have one there.
 #[test]

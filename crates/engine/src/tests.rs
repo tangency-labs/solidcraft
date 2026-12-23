@@ -2280,6 +2280,7 @@ mod kernel_pool;
 mod kicad_import;
 mod large_step_import;
 mod loft_ring;
+mod loft_round_rims_import_saved;
 mod loft_spacing;
 mod midsurface_blend_pairs_saved;
 mod mirror_placed;
