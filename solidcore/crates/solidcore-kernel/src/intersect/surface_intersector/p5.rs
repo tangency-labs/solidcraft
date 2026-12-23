@@ -1197,6 +1197,22 @@ impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't
             )?;
         }
 
+        // not upstream (solidcore#3774): a crossing curve ending where crossing curves meet
+        // ends on one span from its last station clear of that node, not the marcher's crawl
+        if !self.base.doing_self_intersection {
+            super::node_ends::end_at_nodes(
+                k,
+                self.base.surface(SrfIndex::First),
+                self.base.surface(SrfIndex::Second),
+                self.base.this_approx_tol_3d,
+                &mut curves_3d,
+                &mut surface1_uv_curves,
+                &mut surface2_uv_curves,
+                &curve_types,
+                &mut deviations,
+            )?;
+        }
+
         // not upstream (#18117): a self intersection drops the curves that are the
         // surface's own closure, its seam's two sides meeting, and keeps every other
         if self.base.doing_self_intersection {
