@@ -330,6 +330,12 @@ fn runs_on(a: &End, b: &End, tol_3d: f64, sine: f64) -> bool {
             .is_some_and(|(a, b)| a.dot(b) < 0.0 && a.cross(b).length() <= sine)
 }
 
+/// The ends of `ends` that run on into `end` within [`RUNS_ON`].
+fn partners<'a>(end: &'a End, ends: &'a [End], tol_3d: f64) -> impl Iterator<Item = &'a End> {
+    ends.iter()
+        .filter(move |o| runs_on(end, o, tol_3d, RUNS_ON))
+}
+
 /// Whether the ends of `ends` (as traced) that run on into each other still do, and no other end
 /// into them, with the end `new` in place of its traced one: an end that another runs on from
 /// turns by at most half of what the angle between them leaves of [`RUNS_ON`], so they still do
@@ -339,19 +345,18 @@ fn keeps_pairs(new: &End, ends: &[End], tol_3d: f64) -> bool {
     let Some(traced) = ends.iter().find(|e| e.is(new)) else {
         return true;
     };
-    let partners = |e: &End| ends.iter().filter(move |o| runs_on(e, o, tol_3d, RUNS_ON));
-    if partners(traced).next().is_none() {
+    if partners(traced, ends, tol_3d).next().is_none() {
         // (an end of the pair may itself turn, by half of the angle at most)
-        return !ends
-            .iter()
-            .any(|e| runs_on(new, e, tol_3d, 1.5 * RUNS_ON) && partners(e).next().is_some());
+        return !ends.iter().any(|e| {
+            runs_on(new, e, tol_3d, 1.5 * RUNS_ON) && partners(e, ends, tol_3d).next().is_some()
+        });
     }
     let (Some(was), Some(is)) = (traced.outward, new.outward) else {
         return false;
     };
     let turned = was.cross(is).length();
     was.dot(is) > 0.0
-        && partners(traced)
+        && partners(traced, ends, tol_3d)
             .filter_map(|o| o.outward)
             .all(|o| was.cross(o).length() + 2.0 * turned <= RUNS_ON)
 }
