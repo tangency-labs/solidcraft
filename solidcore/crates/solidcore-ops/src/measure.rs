@@ -580,10 +580,30 @@ pub struct EdgeCurve {
 impl Answer for EdgeCurve {}
 impl Answer for MembersClosest {}
 
-/// [`Body::closest_to_points`]' answer inside its kernel call: no refusal, whatever each point
-/// found.
+/// The answer of [`Body::closest_to_points`] and [`Body::closest_on_faces`] inside their kernel
+/// call: no refusal, whatever each point found.
 struct Measured(Vec<Option<MembersClosest>>);
 impl Answer for Measured {}
+
+/// What each point of a many-point solve found: `None` for one that could not be measured.
+fn each_measured(found: Vec<solidcore::Result<q::MembersClosest>>) -> solidcore::Result<Measured> {
+    let mut measured = Vec::new();
+    for c in found {
+        measured.push(match c {
+            Ok(c) => Some(MembersClosest {
+                distance: c.distance,
+                from: array(c.on_probe),
+                to: array(c.on_members),
+            }),
+            // (the kernel ends its call on a stop, so no point brings one here today.
+            // Kept on purpose: a point's error can be a stop by its type, and a stop is
+            // never mapped to a point that could not be measured)
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => None,
+        });
+    }
+    Ok(Measured(measured))
+}
 
 /// The closest points of selected exact geometry ([`Body::closest_to_curve`],
 /// [`Body::closest_to_point`], [`Body::closest_faces`]).
@@ -1768,23 +1788,36 @@ impl Body {
             .map(|p| point(*p))
             .collect::<Result<Vec<_>>>()?;
         with_body("closest_to_points", self, |k, b| {
-            let found = q::closest_to_points(k, b, BrepId::from_index(0), &faces, &points)?;
-            let mut measured = Vec::with_capacity(found.len());
-            for c in found {
-                measured.push(match c {
-                    Ok(c) => Some(MembersClosest {
-                        distance: c.distance,
-                        from: array(c.on_probe),
-                        to: array(c.on_members),
-                    }),
-                    // (the kernel ends its call on a stop, so no point brings one here today.
-                    // Kept on purpose: a point's error can be a stop by its type, and a stop is
-                    // never mapped to a point that could not be measured)
-                    Err(e) if e.is_cancelled() => return Err(e),
-                    Err(_) => None,
-                });
-            }
-            Ok(Measured(measured))
+            each_measured(q::closest_to_points(
+                k,
+                b,
+                BrepId::from_index(0),
+                &faces,
+                &points,
+            )?)
+        })
+        .map(|Measured(found)| found)
+    }
+
+    /// [`Body::closest_to_point`] of each pair of `pairs`, its point against its one face, in
+    /// order, in one kernel call: the search objects, which read the whole body, are made once
+    /// for all the pairs (`query::api_queries::closest_on_faces`). `None` for a pair whose solve
+    /// finds no closest points or fails on its own, and a stop is the call's error, as in
+    /// [`Body::closest_to_points`].
+    ///
+    /// # Errors
+    /// As [`Body::closest_to_points`].
+    pub fn closest_on_faces(
+        &self,
+        order: &Order,
+        pairs: &[(usize, [f64; 3])],
+    ) -> Result<Vec<Option<MembersClosest>>> {
+        let pairs = pairs
+            .iter()
+            .map(|&(f, p)| Ok((order::face(order, f)?, point(p)?)))
+            .collect::<Result<Vec<_>>>()?;
+        with_body("closest_on_faces", self, |k, b| {
+            each_measured(q::closest_on_faces(k, b, BrepId::from_index(0), &pairs)?)
         })
         .map(|Measured(found)| found)
     }
