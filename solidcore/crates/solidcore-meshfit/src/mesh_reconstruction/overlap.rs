@@ -13,12 +13,12 @@
 
 use solidcore_faceted::mesh_reduce::volume::winding_number;
 use solidcore_kernel::kernel::Kernel;
-use solidcore_kernel::math::{det, Vec3};
+use solidcore_kernel::math::{Vec3, det};
 use solidcore_kernel::{Brep, Result, SolidError};
 
 use super::geometry::normalize;
 use super::{
-    fit, invalid, native, parts, ReconstructionError, ReconstructionKind, TriMesh, MAX_WALL_WORK,
+    MAX_WALL_WORK, ReconstructionError, ReconstructionKind, TriMesh, fit, invalid, native, parts,
 };
 
 /// The most parts joined one Boolean at a time.
