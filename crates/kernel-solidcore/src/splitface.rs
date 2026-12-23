@@ -1188,6 +1188,16 @@ pub fn split_body_not_continued(body: &Body, sheet: &Body, face: usize) -> Resul
     not_continued_into(&SplitTool::Face { body: sheet, face }, body, true)
 }
 
+/// Where `plane` crosses a place at which `body` touches itself, so that it has no thickness (or
+/// no gap) there: the first such point, or `None` ([`solidcore_ops::split::touch_on_plane`]).
+pub fn touch_on_plane(body: &Body, plane: &Plane) -> Result<Option<Vec3>> {
+    body.require_brep(SPLIT_BODY)?;
+    let Some(form) = body.ops_body() else { return Ok(None) };
+    let at = solidcore_ops::split::touch_on_plane(&form.0, a3(plane.origin), a3(plane.normal()))
+        .map_err(|e| crate::body::ops_failure("where a body touches itself", e))?;
+    Ok(at.map(v3))
+}
+
 /// [`split_body`]'s last stage: `body` sliced by face `face` of `sheet` as one surface, continued
 /// straight past each side of its box whose iso-curve meets the body's inside ([`face_form`]
 /// against the solid). `None` where no side is continued (the surface as it reaches already

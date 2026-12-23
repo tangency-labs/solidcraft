@@ -41626,13 +41626,51 @@ fn split_by_plane_traced(input: &Traced, plane: &Plane) -> Result<Vec<Traced>> {
 /// there is nothing to split off (#11226, #7514). The kernel decides the sides exactly. `tool`
 /// says where the plane came from, as the user gave it ("the plane through the sketch line").
 fn split_body_by_plane(input: &Traced, plane: &Plane, tool: &str, body: &crate::BodyName) -> Result<Vec<Traced>> {
-    let parts = split_by_plane_traced(input, plane)?;
+    let parts = match split_by_plane_traced(input, plane) {
+        Ok(parts) => parts,
+        // a boolean that refused, not one stopped or broken off
+        Err(e @ DocError::Kernel(kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. } | kernel::KernelError::GrazingCut { .. })) => {
+            return Err(pinched_cut(input, plane, tool, body).unwrap_or(e));
+        }
+        Err(e) => return Err(e),
+    };
     if parts.len() == 1 {
         return Err(DocError::Invalid(format!(
             "{tool} does not cut `{body}`: the whole body is on one side of it, so there is nothing to split off"
         )));
     }
+    // The check the feature's end makes of these parts, asked now only where the cut crosses a
+    // contact of the body with itself, to say where: its verdict is kept for that end.
+    let fails = |b: &Body| kernel::failing_check(b).is_ok_and(|c| c.failure().is_some());
+    if EVAL_VALIDATION.get() != kernel::Validation::Off
+        && let Some(refusal) = pinched_cut(input, plane, tool, body)
+        && parts.iter().any(|p| match p.body.lumps() {
+            Ok(lumps) if lumps.len() > 1 => lumps.iter().any(fails),
+            _ => fails(&p.body),
+        })
+    {
+        return Err(refusal);
+    }
     Ok(parts)
+}
+
+/// The refusal of a cut of `body` by `plane` through a place where the body touches itself, naming
+/// the point; `None` where there is no such place, or `body` fails the kernel's check as it is
+/// (what the cut then fails may be its own).
+fn pinched_cut(input: &Traced, plane: &Plane, tool: &str, body: &crate::BodyName) -> Option<DocError> {
+    let at = kernel::touch_on_plane(&input.body, &square_to_axes(plane)).ok()??;
+    if !kernel::failing_check(&input.body).is_ok_and(|c| c.failure().is_none()) {
+        return None;
+    }
+    // to a thousandth of a millimetre; adding zero drops the sign of a minus zero
+    let mm = |v: f64| (v * 1000.0).round() / 1000.0 + 0.0;
+    Some(DocError::Invalid(format!(
+        "{tool} crosses a place where `{body}` has no thickness, at ({}, {}, {}) mm: an edge of the body touches another face there, \
+         so the cut face would be pinched to a point. Move those faces apart, or make them overlap",
+        mm(at.x),
+        mm(at.y),
+        mm(at.z)
+    )))
 }
 
 /// The part of `input` on one side of a plane (`None` when nothing is there), with its history.

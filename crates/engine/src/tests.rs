@@ -7907,6 +7907,40 @@ fn split_body_by_a_plane_that_does_not_cut_the_body_says_the_body_is_on_one_side
     assert_eq!(s.world_state().unwrap().bodies.len(), 3);
 }
 
+/// #36418: the corner of a bore lies on a chamfer's cone, so the part has no thickness along
+/// that arc. A plane through it away from the axis pinches the cut face to a point, which the
+/// kernel's check refuses; the refusal names the point. The plane through the axis builds.
+#[test]
+fn split_body_through_a_wall_of_no_thickness_says_where() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 78, "height": 78, "center": [0, 0, 0], "body_name": "P"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[78, 0, 78]], "distance": 22, "body": "P"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 75, "height": 59, "center": [0, 0, 0], "operation": "new", "body_name": "T"}));
+    let keep = json!({"length": 200, "width": 200, "height": 100, "corner": [-100, -140, -1], "operation": "new", "body_name": "K"});
+    run(&mut s, "solid.box", keep);
+    run(&mut s, "solid.combine", json!({"target": "T", "tools": ["K"], "operation": "cut"}));
+    run(&mut s, "solid.combine", json!({"target": "P", "tools": ["T"], "operation": "cut"}));
+    // The chamfer cone has radius 78 - (z - 56) = 134 - z, so 75 at z = 59: the bore's top
+    // corner. The plane x = 7 meets that arc at y = sqrt(75^2 - 7^2) = sqrt(5576) = 74.6726.
+    let split = |x: f64| json!({"body": "P", "plane": {"origin": [x, 0, 0], "normal": [1, 0, 0]}});
+    let e = s.execute("solid.split_body", &split(7.0)).unwrap_err().to_string();
+    assert!(e.contains("`P` has no thickness, at (7, 74.673, 59) mm"), "{e}");
+    assert_eq!(s.world_state().unwrap().bodies.len(), 1);
+    // The cylinder (78, 78 tall), less the chamfer's ring (a right triangle of legs 22 turned
+    // about the axis at its centroid, 78 - 22/3), less the bore: the part of the 75 circle past
+    // y = 60 (75^2 acos(60/75) - 60 * 45), 59 tall. The plane x = 0 halves it.
+    let ring = 2.0 * std::f64::consts::PI * (78.0 - 22.0 / 3.0) * (22.0 * 22.0 / 2.0);
+    let bore = (75.0 * 75.0 * 0.8_f64.det_acos() - 60.0 * 45.0) * 59.0;
+    let whole = std::f64::consts::PI * 78.0 * 78.0 * 78.0 - ring - bore;
+    run(&mut s, "solid.split_body", split(0.0));
+    let st = s.world_state().unwrap();
+    assert_eq!(st.bodies.len(), 2);
+    for b in &st.bodies {
+        let v = solidcraft_kernel::measure(&b.body).unwrap().volume;
+        assert!(rel(v, whole / 2.0) < 1e-6, "{}: {v}", b.name);
+    }
+}
+
 /// A cap: a plate, a skirt round its edge and a tube through a hole in the plate.
 fn cap(s: &mut Session) {
     run(s, "solid.cylinder", json!({"radius": 50, "height": 15, "base": [0, 0, 0], "body_name": "Cap"}));

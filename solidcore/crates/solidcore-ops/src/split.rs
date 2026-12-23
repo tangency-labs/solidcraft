@@ -22,9 +22,11 @@ use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::extent2d::Extent2d;
 use solidcore::geom::object::ObjectRef;
 use solidcore::geom::tol::approx_tol3d;
+use solidcore::geom::vector3d::{Point3, Vec3};
 use solidcore::kernel::Kernel;
+use solidcore::query::api_queries::{edge_plane_crossings, PlaneCrossing};
 use solidcore::query::brep::BrepFaceServices;
-use solidcore::query::face::p1::calculate_bounding_box;
+use solidcore::query::face::p1::{calculate_bounding_box, point_on_face};
 use solidcore::surface::from_parameters::from_parameters;
 use solidcore::surface::plane::Plane;
 use solidcore::surface::surface::p2::TsectCurveType;
@@ -37,9 +39,10 @@ use solidcore::topology::brep::p9::{orient_sheet_surfaces, OrientSheetNote};
 use solidcore::topology::brep::planar_section::face_plane_section_curves;
 use solidcore::topology::brep::sheet::sheet_on;
 use solidcore::topology::brep_cache::CacheObject;
-use solidcore::topology::edge::{is_embedded, NotifyEnv};
+use solidcore::topology::edge::{faces as edge_faces, is_embedded, NotifyEnv};
 use solidcore::topology::face::p2 as face_p2;
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
+use solidcore::topology::vertex::faces as vertex_faces;
 use solidcore::topology::{Brep, EdgeId, FaceId, NamingScheme};
 use solidcore::EntityRef;
 use solidcore::SolidError;
@@ -48,7 +51,7 @@ use solidcore_record::brep::Surface as RecordSurface;
 
 use crate::body::Body;
 use crate::error::status;
-use crate::session::run_on;
+use crate::session::{run_on, with_body};
 use crate::{Error, Result};
 
 /// The most faces one call splits.
@@ -449,6 +452,73 @@ pub fn split_body(body: &Body, tool: &Tool) -> Result<Option<(Body, Body)>> {
         })
     })??;
     Ok(r.map(|(b, f)| (Body::new(b), Body::new(f))))
+}
+
+/// Where the plane through `origin` with normal `normal` crosses a place at which `body` touches
+/// itself: a point of an edge, on the plane, that lies on a face the edge does not bound (nor,
+/// at a vertex, a face round that vertex). The body has no thickness there, or no gap, and a cut
+/// through it pinches its own face. The first such point, or `None`. Each edge's crossing is the
+/// kernel's curve/plane solve and each contact its own point-on-face test, both within the edge's
+/// and the body's tolerance. An edge the kernel cannot solve against the plane is passed over.
+///
+/// # Errors
+/// The kernel's error; [`Error::Internal`] for a body a panic left unfinished.
+pub fn touch_on_plane(body: &Body, origin: [f64; 3], normal: [f64; 3]) -> Result<Option<[f64; 3]>> {
+    with_body("touch_on_plane", body, |k, b| {
+        let origin = Point3::new(origin[0], origin[1], origin[2]);
+        let normal = Vec3::new(normal[0], normal[1], normal[2]);
+        Ok(touch(k, b, origin, normal))
+    })?
+}
+
+/// [`touch_on_plane`] on the body's B-rep.
+fn touch(k: &Kernel, b: &mut Brep, origin: Point3, normal: Vec3) -> Result<Option<[f64; 3]>> {
+    let body_tolerance = b.tolerance();
+    // each face's box, made at the first crossing: a face whose box misses a point is not on it
+    let mut boxes = Vec::new();
+    for e in brep_p1::edges(b, None).map_err(status)? {
+        let crossings = match edge_plane_crossings(k, b, e, origin, normal) {
+            Ok(c) => c,
+            Err(e) if e.is_cancelled() => return Err(status(e)),
+            Err(_) => continue,
+        };
+        if crossings.is_empty() {
+            continue;
+        }
+        if boxes.is_empty() {
+            for f in brep_p1::faces(b, None).map_err(status)? {
+                let bx = calculate_bounding_box(k, &mut *b, f, false).map_err(status)?;
+                boxes.push((f, bx));
+            }
+        }
+        let tolerance = b.edge(e).map_err(status)?.tolerance.max(body_tolerance);
+        let bounded = edge_faces(b, e, None).map_err(status)?;
+        let ends = crossings.iter().flat_map(|c| match *c {
+            PlaneCrossing::Point(at) => [Some(at), None],
+            PlaneCrossing::Along { start, end } => [Some(start), Some(end)],
+        });
+        for at in ends.flatten() {
+            let round = match at.vertex {
+                Some(v) => vertex_faces(b, v).map_err(status)?,
+                None => Vec::new(),
+            };
+            for (f, bx) in &boxes {
+                if bounded.contains(f)
+                    || round.contains(f)
+                    || !bx.contains_point(at.point, tolerance)
+                {
+                    continue;
+                }
+                if point_on_face(k, b, *f, at.point, tolerance)
+                    .map_err(status)?
+                    .is_some()
+                {
+                    return Ok(Some([at.point.x, at.point.y, at.point.z]));
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// A body's two parts behind and in front of a tool, `None` where a side is left empty.
