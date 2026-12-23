@@ -2266,4 +2266,102 @@ mod tests {
         let moved = apply_point(&world, Vec3::new(15.0, 0.0, 6.0));
         assert!(moved.dist(end_pt) < 0.5, "second copy rotated 90 deg to follow pointer: {moved:?}");
     }
+
+    /// `count` copies of a linked, flexible hinge 60 mm apart along Y, none of them grounded or
+    /// joined to anything, next to a grounded wall; from the top, with Drag on Local joint.
+    fn linked_hinges(name: &str, count: usize) -> (Harness, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("solidcraft-arm-drag-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (base, arm, hinge) = (dir.join("base.sc"), dir.join("arm.sc"), dir.join("hinge.sc"));
+        for (path, corner, size) in [(&base, [-5, -5, 0], [10, 10, 5]), (&arm, [-3, -3, 5], [63, 6, 5])] {
+            let mut s = solidcraft_engine_app::session();
+            s.execute("solid.box", &json!({"length": size[0], "width": size[1], "height": size[2], "corner": corner})).unwrap();
+            s.execute("file.save", &json!({"path": path})).unwrap();
+        }
+        let mut s = solidcraft_engine_app::session();
+        s.execute("component.insert_design", &json!({"path": base, "structure": true})).unwrap();
+        s.execute("component.insert_design", &json!({"path": arm, "structure": true})).unwrap();
+        let at = |part: &str| json!({"occurrence": part, "point": [0, 0, 5], "z": [0, 0, 1]});
+        s.execute("joint.create", &json!({"type": "revolute", "name": "Pivot", "a": at("base"), "b": at("arm"), "flip": true})).unwrap();
+        s.execute("file.save", &json!({"path": hinge})).unwrap();
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        run(&mut h, "component.create", json!({"name": "Wall", "grounded": true}));
+        run(&mut h, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [-60, 0, 0]}));
+        run(&mut h, "component.activate", json!({"component": "root"}));
+        for i in 0..count {
+            run(
+                &mut h,
+                "component.insert_design",
+                json!({"path": hinge, "name": "Hinge", "structure": true, "flexible": true, "translate": [0, 60 * i, 0]}),
+            );
+        }
+        run(&mut h, "assembly.drag_scope", json!({"scope": "joint"}));
+        run(&mut h, "assemble.begin", json!({}));
+        h.call("ui.view", json!({"view": "top"}));
+        h.app.cam.target = Vec3::new(0.0, 30.0, 5.0);
+        h.app.cam.distance = 300.0;
+        h.frames(3);
+        (h, dir)
+    }
+
+    /// The angle, in degrees, of each joint named with "Pivot".
+    fn pivots(h: &Harness) -> Vec<f64> {
+        let joints = &h.app.session.doc.assembly.joints;
+        joints.iter().filter(|j| j.name.contains("Pivot")).map(|j| j.values.first().copied().unwrap_or(f64::NAN).to_degrees()).collect()
+    }
+
+    /// The design's top placements.
+    fn tops(h: &Harness) -> Vec<(u64, solidcraft_engine::doc::Mat)> {
+        h.app.session.doc.occurrences.iter().filter(|o| o.parent == 0).map(|o| (o.id, o.transform)).collect()
+    }
+
+    /// Drag the arm of the hinge at `y` a quarter round.
+    fn turn_arm(h: &mut Harness, y: f64) {
+        let (a, b) = (screen(h, Vec3::new(50.0, y, 10.0)), screen(h, Vec3::new(0.0, y + 50.0, 10.0)));
+        press_and_move(h, a, b);
+        release(h, b);
+    }
+
+    /// #36275: on Local joint, the arm of a flexible linked subassembly that nothing holds turns
+    /// about its hinge, in every copy of the subassembly and not in the first one alone. The
+    /// other copy's arm and the subassemblies themselves stay.
+    #[test]
+    fn the_arm_of_every_loose_flexible_subassembly_turns_about_its_joint() {
+        let (mut h, dir) = linked_hinges("copies", 2);
+        let placed = tops(&h);
+        assert_eq!(pivots(&h), [0.0, 0.0]);
+        turn_arm(&mut h, 60.0);
+        let now = pivots(&h);
+        assert!(now[0].abs() < 1e-9 && (now[1].abs() - 90.0).abs() < 1.0, "the second copy's arm alone: {now:?}");
+        turn_arm(&mut h, 0.0);
+        let now = pivots(&h);
+        assert!((now[0].abs() - 90.0).abs() < 1.0 && (now[1].abs() - 90.0).abs() < 1.0, "then the first copy's: {now:?}");
+        assert_eq!(tops(&h), placed, "the subassemblies stay");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #36275: a joint that lost its origin between two other parts does not hold the arm of a
+    /// flexible linked subassembly.
+    #[test]
+    fn a_broken_joint_elsewhere_does_not_hold_the_arm_of_a_flexible_subassembly() {
+        let (mut h, dir) = linked_hinges("broken", 1);
+        run(&mut h, "assemble.finish", json!({}));
+        run(&mut h, "component.create", json!({"name": "Loose", "grounded": false}));
+        run(&mut h, "solid.box", json!({"length": 10, "width": 10, "height": 5, "corner": [-60, 40, 0]}));
+        run(&mut h, "solid.cylinder", json!({"base": [-55, 45, 5], "diameter": 4, "height": 5, "operation": "join", "name": "Peg"}));
+        run(&mut h, "component.activate", json!({"component": "root"}));
+        let lost = json!({"occurrence": "Loose:1", "circle": [-55, 47, 10]});
+        run(&mut h, "joint.create", json!({"type": "rigid", "name": "Lost", "a": {"occurrence": "Wall:1", "point": [-55, 45, 10]}, "b": lost}));
+        run(&mut h, "timeline.delete", json!({"feature": "Peg"}));
+        let listed = run(&mut h, "joint.list", json!({}));
+        assert_eq!(listed["errors"].as_array().map(Vec::len), Some(1), "the joint is broken: {listed}");
+        run(&mut h, "assemble.begin", json!({}));
+        h.frames(3);
+        turn_arm(&mut h, 0.0);
+        let now = pivots(&h);
+        assert!((now[0].abs() - 90.0).abs() < 1.0, "{now:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
