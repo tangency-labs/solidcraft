@@ -22,10 +22,9 @@
 //! Circles only. A law with corners runs in its edge curve's own parameter
 //! ([`FilletLaw::along_arc_length`] declines it), so the rim must have the same parameter after
 //! the turn as before it. A circle's is that of its rational form, four quarter arcs: a turn by
-//! quarters gives it exactly, so a quarter is taken wherever one lies clear of the law's
-//! corners. By another angle the parameter differs from the angle by at most 0.9 degrees within a
-//! quarter, as it already does for any corner inside such an edge. The turned rim is read back
-//! from the body and must be the whole circle, or the turn is declined.
+//! quarters gives it exactly, by any other angle it does not. So only quarters are taken, and a
+//! law with a corner on each of them is declined. The turned rim is read back from the body and
+//! must be the whole circle, or the turn is declined.
 //!
 //! Deviations: none (not a port). No recursion.
 
@@ -83,7 +82,8 @@ impl TurnedRim {
 
 /// The seams that end at the vertex of `rim`, a closed edge whose curve is a whole circle,
 /// turned so that the vertex lies where `law` runs smoothly (`smooth_place`), and the law read
-/// on from there. `None`, with nothing changed, where the rim is not such a circle, an edge that is
+/// on from there. `None`, with nothing changed, where the rim is not such a circle, the law has a
+/// corner on every quarter of it, an edge that is
 /// not such a seam ends at its vertex, or a seam's surface is not one of revolution; `None` also
 /// where the turned rim read back is not the same circle whole, the body then left turned: the
 /// caller runs this under a rollback, as it must for an error.
@@ -108,7 +108,9 @@ pub fn turn_rim(
     let unit = Extent1d::from_min_max(0.0, 1.0);
     let corners =
         FilletLaw::of_radii(degree, knots, radii, reversed)?.corner_parameters(&unit, false)?;
-    let at = smooth_place(&corners);
+    let Some(at) = smooth_place(&corners) else {
+        return Ok(None);
+    };
     let (to, along) = before.at(k, b, rim, at)?;
     let Some(turns) = seams_through(k, b, rim, v, to)? else {
         return Ok(None);
@@ -248,46 +250,40 @@ fn axis_of(s: &Surface) -> Option<Axis2Placement> {
     }
 }
 
-/// The share of a closed edge at which its vertex lies clear of the law's corners: those inside
-/// the edge at the shares `corners` (ascending), and the one where it closes. The quarter
-/// farthest from them, where it lies at least half as far from them as any place does (see
-/// the module on quarters); else the middle of the widest stretch between two of them.
-fn smooth_place(corners: &[f64]) -> f64 {
-    let mut ends = vec![0.0];
-    ends.extend_from_slice(corners);
-    ends.push(1.0);
-    let clear = |at: f64| ends.iter().fold(1.0_f64, |c, e| c.min((at - e).abs()));
+/// The quarter of a closed edge at which its vertex lies farthest from the law's corners: those
+/// inside the edge at the shares `corners` (ascending), and the one where it closes. `None` where
+/// a corner lies within [`CLEAR`] of every quarter: at any other place the law read on would be
+/// off along the turned circle (see the module on quarters).
+fn smooth_place(corners: &[f64]) -> Option<f64> {
+    let clear = |at: f64| {
+        corners
+            .iter()
+            .fold(at.min(1.0 - at), |c, e| c.min((at - e).abs()))
+    };
     let farthest = |best: f64, at: f64| if clear(at) > clear(best) { at } else { best };
-    let middle = ends
-        .windows(2)
-        .filter_map(|w| match w {
-            [a, z] => Some(a + (z - a) / 2.0),
-            _ => None,
-        })
-        .fold(0.0, farthest);
-    let quarter = [0.25, 0.5, 0.75].into_iter().fold(0.0, farthest);
-    if clear(quarter) >= clear(middle) / 2.0 {
-        quarter
-    } else {
-        middle
-    }
+    let quarter = [0.5, 0.75].into_iter().fold(0.25, farthest);
+    (clear(quarter) > CLEAR).then_some(quarter)
 }
+
+/// The least share of the edge between its vertex and a corner of the law: a hundredth, below
+/// which the round's piece between the two would be a sliver.
+const CLEAR: f64 = 0.01;
 
 #[cfg(test)]
 mod tests {
     use super::smooth_place;
 
-    /// The vertex goes to a quarter where one is clear of the corners, else to the middle of
-    /// the widest stretch.
+    /// The vertex goes to the quarter farthest from the corners, and nowhere where each has one.
     #[test]
     fn the_vertex_goes_where_the_law_is_smooth() {
         // the closure alone: a half turn
-        assert_eq!(smooth_place(&[]), 0.5);
-        assert_eq!(smooth_place(&[0.5]), 0.25);
-        assert_eq!(smooth_place(&[0.25, 0.75]), 0.5);
+        assert_eq!(smooth_place(&[]), Some(0.5));
+        assert_eq!(smooth_place(&[0.5]), Some(0.25));
+        assert_eq!(smooth_place(&[0.25, 0.75]), Some(0.5));
         // thirds: a half is 1/6 from both, as far as any place is
-        assert_eq!(smooth_place(&[1.0 / 3.0, 2.0 / 3.0]), 0.5);
-        // a corner on every quarter: the first eighth
-        assert_eq!(smooth_place(&[0.25, 0.5, 0.75]), 0.125);
+        assert_eq!(smooth_place(&[1.0 / 3.0, 2.0 / 3.0]), Some(0.5));
+        // a corner on every quarter, or a hair beside one
+        assert_eq!(smooth_place(&[0.25, 0.5, 0.75]), None);
+        assert_eq!(smooth_place(&[0.25, 0.501, 0.75]), None);
     }
 }

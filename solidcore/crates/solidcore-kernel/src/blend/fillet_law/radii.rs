@@ -93,7 +93,8 @@ impl FilletLaw {
     /// A knot within `EFF_ZERO` of `at` is taken for it.
     ///
     /// # Errors
-    /// [`SolidError::InvalidInput`] for an `at` that is not inside (0, 1); those of
+    /// [`SolidError::InvalidInput`] for an `at` that is not inside (0, 1), or within `EFF_ZERO`
+    /// of an end, and for a law that jumps at `at`; those of
     /// [`FilletLaw::of_radii`] and of the knot insertion.
     pub fn radii_from(
         degree: usize,
@@ -118,6 +119,13 @@ impl FilletLaw {
             .zip(&mults)
             .find(|(u, _)| (**u - at).abs() <= EFF_ZERO);
         let (at, held) = near.map_or((at, 0), |(&u, &m)| (u, m));
+        // an end's knot, or one at which the law jumps, holds more than `degree`
+        if held > degree {
+            return Err(SolidError::invalid_input(
+                OP_FROM,
+                "a closed law is read on from a place inside its edge where it does not jump",
+            ));
+        }
         if held < degree {
             law_curve.insert_one_knot(at, degree - held)?;
         }
@@ -414,8 +422,12 @@ mod tests {
             assert!((r - want).abs() < 1e-14, "{radii:?}");
         }
         assert_eq!(radii.len(), 4);
-        for at in [0.0, 1.0, f64::NAN] {
+        let hair = EFF_ZERO / 2.0;
+        for at in [0.0, 1.0, f64::NAN, hair, 1.0 - hair] {
             assert!(FilletLaw::radii_from(1, &bent, &[1.0, 2.0, 1.0], false, at).is_err());
         }
+        // 1 -> 2, then 3 -> 4: it jumps at a half
+        let jumps = [0.0, 0.0, 0.5, 0.5, 1.0, 1.0];
+        assert!(FilletLaw::radii_from(1, &jumps, &[1.0, 2.0, 3.0, 4.0], false, 0.5).is_err());
     }
 }
