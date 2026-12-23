@@ -119,6 +119,88 @@ fn a_thin_hole_revolved_far_from_the_origin_measures() {
     }
 }
 
+/// #29904: a hole whose rim ends a hair inside a round's edge. A round plate (radius 40 m, 8 m
+/// thick) with a tapered boss (radius 20 m to 14.6 m, 24 m high), its foot rounded to 4 m and its
+/// top rim to 3 m, which leaves a flat of radius 12200, drilled down the axis with a hole `ring`
+/// smaller in radius than that flat. At (100000, -200000, 50000) the 0.00002 and 0.00003 rings
+/// were refused ("Bad Gap", 2e-11 over the tolerance): the hole's cylinder was worked back out of
+/// its NURBS form with its axis tilted by rounding, and the rim's vertex then sat 1.9e-10 farther
+/// from it than written. The same part at the origin built. The rows replay the issue's script
+/// with only the ring and the place changed. #32351's second script (the rounds, then the hole,
+/// at scale 1000 at the same place) is the first row. The last two drill the hole up from the
+/// plate's base instead, so its cylinder is written with the axis reversed: far out it was
+/// refused the same way; at the origin it built.
+///
+/// The volume by hand, a solid of revolution: pi times the integral of r² dz round the profile.
+/// The boss's side leans in by 5400 over 24000, beta = atan(9/40) from the axis (sin 9/41, cos
+/// 40/41), so a round of radius r meets both its faces 0.8 r from their corner. The foot round's
+/// centre is at radius 23200, 12000 above the plate's base, its arc from -90° to beta - 180°; the
+/// top round's is at radius 12200, 29000 up, its arc from beta to 90°. The plate's wall adds
+/// 40000² 8000, and the hole takes (12200 - ring)² 32000. A ring 0.00001 wider adds 24529 mm³, 500
+/// times what the check allows.
+#[test]
+fn a_hole_a_hair_inside_a_rounds_edge_far_from_the_origin_builds() {
+    let far = [100000.0, -200000.0, 50000.0];
+    for (at, ring, up, by_hand) in [
+        (far, 0.00002, false, 48156636807227.806),
+        (far, 0.00003, false, 48156636831757.36),
+        (far, 0.0001, false, 48156637003464.25),
+        ([0.0; 3], 0.00002, false, 48156636807227.806),
+        (far, 0.00002, true, 48156636807227.806),
+        ([0.0; 3], 0.00002, true, 48156636807227.806),
+    ] {
+        let [x, y, z] = at;
+        let (from, down) = if up { (z, 1.0) } else { (z + 32000.0, -1.0) };
+        let script = json!({"commands": [
+            {"command": "solid.cylinder", "params": {"radius": 40000.0, "height": 8000.0, "base": at, "axis": [0, 0, 1], "operation": "new", "name": "A", "body_name": "A"}},
+            {"command": "solid.cone", "params": {"radius": 20000.0, "top_radius": 14600.0, "height": 24000.0, "base": [x, y, z + 8000.0], "axis": [0, 0, 1], "operation": "join", "name": "B", "targets": ["A"]}},
+            {"command": "solid.fillet", "params": {"edges": [[x + 12000.0, y + 16000.0, z + 8000.0]], "radius": 4000.0, "body": "A"}},
+            {"command": "solid.fillet", "params": {"edges": [[x + 8760.0, y + 11680.0, z + 32000.0]], "radius": 3000.0, "body": "A"}},
+            {"command": "solid.hole", "params": {"position": [x, y, from], "direction": [0.0, 0.0, down], "diameter": 24400.0 - 2.0 * ring, "targets": ["A"], "type": "simple"}}
+        ]});
+        let mut s = crate::session();
+        if let Err(e) = s.run_script(&script) {
+            panic!("ring {ring} at {at:?}, drilled up {up}: {e}");
+        }
+        assert_eq!(s.model.state().bodies.len(), 1, "ring {ring} at {at:?}, drilled up {up}");
+        let got = volume(&s, "A");
+        assert!((got - by_hand).abs() <= 1e-12 * by_hand, "ring {ring} at {at:?}, drilled up {up}: volume {got}, by hand {by_hand}");
+    }
+}
+
+/// Beside #29904: ordinary round features in a 60 by 60 by 10 plate build at the origin and about
+/// 100 m out, as they did before a cylinder read back could keep its written axis. The holes of
+/// diameter 3 at the first two far places are ones whose written cylinder the kernel's own check of
+/// a surface refuses there, so the cylinder worked out of the NURBS form has to stay. The volume by
+/// hand: 36000, less pi d²/4 10 for a hole, less pi 10 (4² + 4 6 + 6²) / 3 for the tapered hole,
+/// plus pi 7² 12 for the boss.
+#[test]
+fn ordinary_round_features_far_from_the_origin_still_build() {
+    use std::f64::consts::PI;
+    for [x, y, z] in [[0.0; 3], [100400.0, -200000.0, 50000.0], [100000.0, -200000.0, 50000.0], [-73210.5, 41234.7, 88000.3]] {
+        let hole = |diameter: f64| json!({"command": "solid.hole", "params": {"position": [x + 10.0, y + 10.0, z + 10.0], "direction": [0, 0, -1], "diameter": diameter, "targets": ["A"], "type": "simple"}});
+        let taper = json!({"command": "solid.cone", "params": {"radius": 4.0, "top_radius": 6.0, "height": 10.0, "base": [x + 15.0, y + 45.0, z], "axis": [0, 0, 1], "operation": "cut", "targets": ["A"]}});
+        let boss = json!({"command": "solid.cylinder", "params": {"radius": 7.0, "height": 12.0, "base": [x + 45.0, y + 45.0, z + 10.0], "axis": [0, 0, 1], "operation": "join", "targets": ["A"]}});
+        for (what, feature, by_hand) in [
+            ("hole of 3", hole(3.0), 36000.0 - PI * 22.5),
+            ("hole of 10", hole(10.0), 36000.0 - PI * 250.0),
+            ("tapered hole", taper, 36000.0 - PI * 760.0 / 3.0),
+            ("boss", boss, 36000.0 + PI * 588.0),
+        ] {
+            let script = json!({"commands": [
+                {"command": "solid.box", "params": {"length": 60, "width": 60, "height": 10, "corner": [x, y, z], "operation": "new", "name": "A", "body_name": "A"}},
+                feature
+            ]});
+            let mut s = crate::session();
+            if let Err(e) = s.run_script(&script) {
+                panic!("{what} at {:?}: {e}", [x, y, z]);
+            }
+            let got = volume(&s, "A");
+            assert!((got - by_hand).abs() <= 1e-9 * by_hand, "{what} at {:?}: volume {got}, by hand {by_hand}", [x, y, z]);
+        }
+    }
+}
+
 /// #29709: a post lofted from a 4 mm square at z 60 to a circle of radius 2 at z 76 stands on
 /// a body's top beside a 4.8 mm square pad; the closed shell of wall 2.4 was refused ("the wall
 /// is thicker than the face curves"), though the post, narrower than two walls, stays solid on
@@ -216,6 +298,73 @@ fn a_two_sided_cut_on_a_bore_half_filled_by_a_plate_clears_the_bore() {
     assert!(st.bodies[0].body.validity().is_empty(), "{:?}", st.bodies[0].body.validity());
     let want = joined - std::f64::consts::PI * 100.0 / 2.0 * 28.0;
     assert!((volume(&s, "Part") - want).abs() < 1e-6 * want, "{} vs {want}", volume(&s, "Part"));
+}
+
+/// #35905, #35904: a tube of radius 1 swept 20 along x from a circle on a plane turned `deg` about
+/// z from square to the path, and a sphere of radius 1 joined at the path's far end, (20, 0, 0).
+/// At 0.5°, 0.75°, 1.5° and 2° the join reported success and left the ball alone, 4 pi / 3: the
+/// kernel missed where the tube's side crosses the ball beside the far cap's circle, which lies on
+/// the ball, and dropped every face of the tube. Each row builds the closed form or is refused
+/// with the tube as it was; never a body smaller than the tube. The tube is an oblique cylinder,
+/// 20 pi cos a; the union adds the ball less its overlap with the tube,
+/// `cos a Int_0^2pi (1 - |sin a sin th|^3) / (3 (1 - sin^2 a sin^2 th)) dth` (the part of the
+/// ball on the tube's side of the cap's plane that lies within the tube; half the ball at 0),
+/// by Simpson's rule over a quarter turn, which is smooth there (solidcore-ops'
+/// `tilted_tube_and_ball` derives it).
+#[test]
+fn a_ball_joined_on_the_end_of_a_tilted_tube_builds_or_leaves_the_tube() {
+    let pi = std::f64::consts::PI;
+    for deg in [0.0, 0.1, 0.5, 0.75, 1.0, 1.5, 2.0, 5.0_f64] {
+        let (s_a, c_a) = deg.to_radians().det_sin_cos();
+        let f = |th: f64| {
+            let q = s_a * th.det_sin();
+            (1.0 - q.det_powi(3)) / (3.0 * (1.0 - q * q))
+        };
+        let n: u32 = 2000;
+        let h = pi / 2.0 / f64::from(n);
+        let mut sum = f(0.0) + f(pi / 2.0);
+        for i in 1..n {
+            sum += f(f64::from(i) * h) * if i % 2 == 1 { 4.0 } else { 2.0 };
+        }
+        let tube = 20.0 * pi * c_a;
+        let joined = tube + 4.0 * pi / 3.0 - c_a * 4.0 * sum * h / 3.0;
+        let y_dir = [-s_a, c_a, 0.0];
+        let mut s = crate::session();
+        let steps = [
+            ("sketch.create", json!({"plane": "XY", "name": "Path"})),
+            ("sketch.line", json!({"points": [[0, 0], [20, 0]]})),
+            ("sketch.finish", json!({})),
+            ("sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 0, 1], "y_dir": y_dir}, "name": "Section"})),
+            ("sketch.circle.center", json!({"center": [0, 0], "radius": 1})),
+            ("sketch.finish", json!({})),
+            (
+                "solid.sweep",
+                json!({"sketch": "Section", "path_sketch": "Path", "path": ["l1"], "operation": "new", "name": "Tube", "body_name": "Tube"}),
+            ),
+        ];
+        for (id, p) in steps {
+            if let Err(e) = s.execute(id, &p) {
+                panic!("{deg}°: {id} {p}: {e}");
+            }
+        }
+        let before = volume(&s, "Tube");
+        assert!((before - tube).abs() < 1e-9 * tube, "{deg}°: tube {before} vs {tube}");
+        let ball = s.execute("solid.sphere", &json!({"radius": 1, "center": [20, 0, 0], "operation": "join", "targets": ["Tube"], "name": "Ball"}));
+        let after = volume(&s, "Tube");
+        match ball {
+            Ok(_) if (after - joined).abs() <= 1e-6 * joined => {
+                let st = s.model.state();
+                assert_eq!(st.bodies.len(), 1, "{deg}°");
+                assert!(st.bodies[0].body.validity().is_empty(), "{deg}°: {:?}", st.bodies[0].body.validity());
+            }
+            // refused with an error, and the tube alone is left as it was
+            Err(e) if (after - tube).abs() < 1e-9 * tube => {
+                assert_eq!(s.model.state().bodies.len(), 1, "{deg}°: {e:?}");
+                println!("{deg}°: refused: {e:?}");
+            }
+            _ => panic!("{deg}°: the join made {after}, neither {joined} nor the tube's {tube}: {ball:?}"),
+        }
+    }
 }
 
 /// #25935: a circle lofted to a 100 x 25 rectangle 100 mm above it, shelled 2 mm with both ends
@@ -6093,6 +6242,958 @@ fn spline_arc_seam_join_tongue_builds_one_solid() {
     );
 }
 
+/// #25632: original synthetic cubic walls, with a rim on the panel plane and
+/// a second shallow crossing, exercise spline/plane tangent-patch classification.
+/// This STEP is constructed here from our own square sections and control points;
+/// it contains no reporter data. Each section has half-width r(v) = 4 - 3v,
+/// and y(v) = .006v - 3.012v² + 1.006v³. The nonzero root t of y(v)=0
+/// starts the portion removed below the panel top. Integrating
+/// -4(4-3v)² y'(v) from t to 1 gives 40.366400381042 mm³.
+/// The 2e-3 mm³ assertion allowance bounds the stated 1e-6 mm uncertainty
+/// over less than 2000 mm² of panel and tool boundary.
+#[test]
+fn square_spline_flare_cuts_panel_at_its_rim() {
+    let step = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('Original synthetic square flare'),'2;1');
+FILE_NAME('synthetic','',(''),(''),'','','');
+FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));
+ENDSEC;
+DATA;
+#1=CARTESIAN_POINT('',(4.0,1.0,4.0));
+#2=CARTESIAN_POINT('',(-4.0,1.0,4.0));
+#3=CARTESIAN_POINT('',(-4.0,1.0,-4.0));
+#4=CARTESIAN_POINT('',(4.0,1.0,-4.0));
+#5=CARTESIAN_POINT('',(4.0,0.0,4.0));
+#6=CARTESIAN_POINT('',(-4.0,0.0,4.0));
+#7=CARTESIAN_POINT('',(-4.0,0.0,-4.0));
+#8=CARTESIAN_POINT('',(4.0,0.0,-4.0));
+#9=CARTESIAN_POINT('',(1.0,-2.0,1.0));
+#10=CARTESIAN_POINT('',(-1.0,-2.0,1.0));
+#11=CARTESIAN_POINT('',(-1.0,-2.0,-1.0));
+#12=CARTESIAN_POINT('',(1.0,-2.0,-1.0));
+#13=VERTEX_POINT('',#1);
+#14=VERTEX_POINT('',#2);
+#15=VERTEX_POINT('',#3);
+#16=VERTEX_POINT('',#4);
+#17=VERTEX_POINT('',#5);
+#18=VERTEX_POINT('',#6);
+#19=VERTEX_POINT('',#7);
+#20=VERTEX_POINT('',#8);
+#21=VERTEX_POINT('',#9);
+#22=VERTEX_POINT('',#10);
+#23=VERTEX_POINT('',#11);
+#24=VERTEX_POINT('',#12);
+#25=B_SPLINE_CURVE_WITH_KNOTS('',1,(#1,#2),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+#26=EDGE_CURVE('',#13,#14,#25,.T.);
+#27=B_SPLINE_CURVE_WITH_KNOTS('',1,(#2,#3),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+#28=EDGE_CURVE('',#14,#15,#27,.T.);
+#29=B_SPLINE_CURVE_WITH_KNOTS('',1,(#3,#4),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+#30=EDGE_CURVE('',#15,#16,#29,.T.);
+#31=B_SPLINE_CURVE_WITH_KNOTS('',1,(#4,#1),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+#32=EDGE_CURVE('',#16,#13,#31,.T.);
+#33=B_SPLINE_CURVE_WITH_KNOTS('',1,(#5,#6),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+#34=EDGE_CURVE('',#17,#18,#33,.T.);
+#35=B_SPLINE_CURVE_WITH_KNOTS('',1,(#6,#7),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+#36=EDGE_CURVE('',#18,#19,#35,.T.);
+#37=B_SPLINE_CURVE_WITH_KNOTS('',1,(#7,#8),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+#38=EDGE_CURVE('',#19,#20,#37,.T.);
+#39=B_SPLINE_CURVE_WITH_KNOTS('',1,(#8,#5),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+#40=EDGE_CURVE('',#20,#17,#39,.T.);
+#41=B_SPLINE_CURVE_WITH_KNOTS('',1,(#9,#10),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+#42=EDGE_CURVE('',#21,#22,#41,.T.);
+#43=B_SPLINE_CURVE_WITH_KNOTS('',1,(#10,#11),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+#44=EDGE_CURVE('',#22,#23,#43,.T.);
+#45=B_SPLINE_CURVE_WITH_KNOTS('',1,(#11,#12),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+#46=EDGE_CURVE('',#23,#24,#45,.T.);
+#47=B_SPLINE_CURVE_WITH_KNOTS('',1,(#12,#9),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+#48=EDGE_CURVE('',#24,#21,#47,.T.);
+#49=B_SPLINE_CURVE_WITH_KNOTS('',1,(#1,#5),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+#50=EDGE_CURVE('',#13,#17,#49,.T.);
+#51=B_SPLINE_CURVE_WITH_KNOTS('',1,(#2,#6),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+#52=EDGE_CURVE('',#14,#18,#51,.T.);
+#53=B_SPLINE_CURVE_WITH_KNOTS('',1,(#3,#7),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+#54=EDGE_CURVE('',#15,#19,#53,.T.);
+#55=B_SPLINE_CURVE_WITH_KNOTS('',1,(#4,#8),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+#56=EDGE_CURVE('',#16,#20,#55,.T.);
+#57=B_SPLINE_SURFACE_WITH_KNOTS('',1,1,((#1,#5),(#2,#6)),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.);
+#58=ORIENTED_EDGE('',*,*,#26,.T.);
+#59=ORIENTED_EDGE('',*,*,#52,.T.);
+#60=ORIENTED_EDGE('',*,*,#34,.F.);
+#61=ORIENTED_EDGE('',*,*,#50,.F.);
+#62=EDGE_LOOP('',(#58,#59,#60,#61));
+#63=FACE_OUTER_BOUND('',#62,.T.);
+#64=ADVANCED_FACE('',(#63),#57,.T.);
+#65=B_SPLINE_SURFACE_WITH_KNOTS('',1,1,((#2,#6),(#3,#7)),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.);
+#66=ORIENTED_EDGE('',*,*,#28,.T.);
+#67=ORIENTED_EDGE('',*,*,#54,.T.);
+#68=ORIENTED_EDGE('',*,*,#36,.F.);
+#69=ORIENTED_EDGE('',*,*,#52,.F.);
+#70=EDGE_LOOP('',(#66,#67,#68,#69));
+#71=FACE_OUTER_BOUND('',#70,.T.);
+#72=ADVANCED_FACE('',(#71),#65,.T.);
+#73=B_SPLINE_SURFACE_WITH_KNOTS('',1,1,((#3,#7),(#4,#8)),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.);
+#74=ORIENTED_EDGE('',*,*,#30,.T.);
+#75=ORIENTED_EDGE('',*,*,#56,.T.);
+#76=ORIENTED_EDGE('',*,*,#38,.F.);
+#77=ORIENTED_EDGE('',*,*,#54,.F.);
+#78=EDGE_LOOP('',(#74,#75,#76,#77));
+#79=FACE_OUTER_BOUND('',#78,.T.);
+#80=ADVANCED_FACE('',(#79),#73,.T.);
+#81=B_SPLINE_SURFACE_WITH_KNOTS('',1,1,((#4,#8),(#1,#5)),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.);
+#82=ORIENTED_EDGE('',*,*,#32,.T.);
+#83=ORIENTED_EDGE('',*,*,#50,.T.);
+#84=ORIENTED_EDGE('',*,*,#40,.F.);
+#85=ORIENTED_EDGE('',*,*,#56,.F.);
+#86=EDGE_LOOP('',(#82,#83,#84,#85));
+#87=FACE_OUTER_BOUND('',#86,.T.);
+#88=ADVANCED_FACE('',(#87),#81,.T.);
+#89=CARTESIAN_POINT('',(3.0,0.002,3.0));
+#90=CARTESIAN_POINT('',(2.0,-1.0,2.0));
+#91=B_SPLINE_CURVE_WITH_KNOTS('',3,(#5,#89,#90,#9),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.);
+#92=EDGE_CURVE('',#17,#21,#91,.T.);
+#93=CARTESIAN_POINT('',(-3.0,0.002,3.0));
+#94=CARTESIAN_POINT('',(-2.0,-1.0,2.0));
+#95=B_SPLINE_CURVE_WITH_KNOTS('',3,(#6,#93,#94,#10),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.);
+#96=EDGE_CURVE('',#18,#22,#95,.T.);
+#97=CARTESIAN_POINT('',(-3.0,0.002,-3.0));
+#98=CARTESIAN_POINT('',(-2.0,-1.0,-2.0));
+#99=B_SPLINE_CURVE_WITH_KNOTS('',3,(#7,#97,#98,#11),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.);
+#100=EDGE_CURVE('',#19,#23,#99,.T.);
+#101=CARTESIAN_POINT('',(3.0,0.002,-3.0));
+#102=CARTESIAN_POINT('',(2.0,-1.0,-2.0));
+#103=B_SPLINE_CURVE_WITH_KNOTS('',3,(#8,#101,#102,#12),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.);
+#104=EDGE_CURVE('',#20,#24,#103,.T.);
+#105=B_SPLINE_SURFACE_WITH_KNOTS('',1,3,((#5,#89,#90,#9),(#6,#93,#94,#10)),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),(4,4),(0.,1.),(0.,1.),.UNSPECIFIED.);
+#106=ORIENTED_EDGE('',*,*,#34,.T.);
+#107=ORIENTED_EDGE('',*,*,#96,.T.);
+#108=ORIENTED_EDGE('',*,*,#42,.F.);
+#109=ORIENTED_EDGE('',*,*,#92,.F.);
+#110=EDGE_LOOP('',(#106,#107,#108,#109));
+#111=FACE_OUTER_BOUND('',#110,.T.);
+#112=ADVANCED_FACE('',(#111),#105,.T.);
+#113=B_SPLINE_SURFACE_WITH_KNOTS('',1,3,((#6,#93,#94,#10),(#7,#97,#98,#11)),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),(4,4),(0.,1.),(0.,1.),.UNSPECIFIED.);
+#114=ORIENTED_EDGE('',*,*,#36,.T.);
+#115=ORIENTED_EDGE('',*,*,#100,.T.);
+#116=ORIENTED_EDGE('',*,*,#44,.F.);
+#117=ORIENTED_EDGE('',*,*,#96,.F.);
+#118=EDGE_LOOP('',(#114,#115,#116,#117));
+#119=FACE_OUTER_BOUND('',#118,.T.);
+#120=ADVANCED_FACE('',(#119),#113,.T.);
+#121=B_SPLINE_SURFACE_WITH_KNOTS('',1,3,((#7,#97,#98,#11),(#8,#101,#102,#12)),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),(4,4),(0.,1.),(0.,1.),.UNSPECIFIED.);
+#122=ORIENTED_EDGE('',*,*,#38,.T.);
+#123=ORIENTED_EDGE('',*,*,#104,.T.);
+#124=ORIENTED_EDGE('',*,*,#46,.F.);
+#125=ORIENTED_EDGE('',*,*,#100,.F.);
+#126=EDGE_LOOP('',(#122,#123,#124,#125));
+#127=FACE_OUTER_BOUND('',#126,.T.);
+#128=ADVANCED_FACE('',(#127),#121,.T.);
+#129=B_SPLINE_SURFACE_WITH_KNOTS('',1,3,((#8,#101,#102,#12),(#5,#89,#90,#9)),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),(4,4),(0.,1.),(0.,1.),.UNSPECIFIED.);
+#130=ORIENTED_EDGE('',*,*,#40,.T.);
+#131=ORIENTED_EDGE('',*,*,#92,.T.);
+#132=ORIENTED_EDGE('',*,*,#48,.F.);
+#133=ORIENTED_EDGE('',*,*,#104,.F.);
+#134=EDGE_LOOP('',(#130,#131,#132,#133));
+#135=FACE_OUTER_BOUND('',#134,.T.);
+#136=ADVANCED_FACE('',(#135),#129,.T.);
+#137=CARTESIAN_POINT('',(0.0,1.0,0.0));
+#138=DIRECTION('',(0.,1.,0.));
+#139=DIRECTION('',(1.,0.,0.));
+#140=AXIS2_PLACEMENT_3D('',#137,#138,#139);
+#141=PLANE('',#140);
+#142=ORIENTED_EDGE('',*,*,#32,.F.);
+#143=ORIENTED_EDGE('',*,*,#30,.F.);
+#144=ORIENTED_EDGE('',*,*,#28,.F.);
+#145=ORIENTED_EDGE('',*,*,#26,.F.);
+#146=EDGE_LOOP('',(#142,#143,#144,#145));
+#147=FACE_OUTER_BOUND('',#146,.T.);
+#148=ADVANCED_FACE('',(#147),#141,.T.);
+#149=CARTESIAN_POINT('',(0.0,-2.0,0.0));
+#150=DIRECTION('',(0.,-1.,0.));
+#151=DIRECTION('',(1.,0.,0.));
+#152=AXIS2_PLACEMENT_3D('',#149,#150,#151);
+#153=PLANE('',#152);
+#154=ORIENTED_EDGE('',*,*,#42,.T.);
+#155=ORIENTED_EDGE('',*,*,#44,.T.);
+#156=ORIENTED_EDGE('',*,*,#46,.T.);
+#157=ORIENTED_EDGE('',*,*,#48,.T.);
+#158=EDGE_LOOP('',(#154,#155,#156,#157));
+#159=FACE_OUTER_BOUND('',#158,.T.);
+#160=ADVANCED_FACE('',(#159),#153,.T.);
+#161=CLOSED_SHELL('',(#64,#72,#80,#88,#112,#120,#128,#136,#148,#160));
+#162=MANIFOLD_SOLID_BREP('Synthetic flare',#161);
+#163=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));
+#164=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));
+#165=(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT());
+#166=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-6),#163,'','');
+#167=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#166))GLOBAL_UNIT_ASSIGNED_CONTEXT((#163,#164,#165))REPRESENTATION_CONTEXT('',''));
+#168=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#162),#167);
+ENDSEC;
+END-ISO-10303-21;
+"#;
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"corner": [-10, -3, -10], "length": 20, "width": 3, "height": 20, "body_name": "Panel"})).unwrap();
+    s.execute(
+        "timeline.add",
+        &json!({"feature": {
+            "type": "import", "name": "Tool", "file": "synthetic.step", "body_names": ["Tool"], "step": step
+        }}),
+    )
+    .unwrap();
+    let tool = s.model.state().body("Tool").unwrap().body.clone();
+    assert_eq!(tool.face_count(), 10);
+    assert!(tool.validity().is_empty(), "{:?}", tool.validity());
+    let tool_volume = volume(&s, "Tool");
+    assert!((tool_volume - 104.366400000000).abs() < 2e-3, "{tool_volume}");
+    let cut = s.execute("solid.combine", &json!({"target": "Panel", "tools": ["Tool"], "operation": "cut"}));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(cut.is_ok() && errors.is_empty(), "cut: {cut:?}; feature errors: {errors:?}");
+    let panel = s.model.state().body("Panel").unwrap().body.clone();
+    assert!(panel.validity().is_empty(), "{:?}", panel.validity());
+    assert_eq!(panel.shell_count(), 1);
+    assert_eq!(s.model.state().bodies.len(), 1);
+    let remaining = volume(&s, "Panel");
+    assert!((remaining - 1159.633599618958).abs() < 2e-3, "{remaining}");
+}
+
+/// Command-built flare: the wide rim lies in the panel's z=0 face, and
+/// the cubic meridian initially rises before crossing that face again.
+/// The tool extends beyond both panel faces and stays inside its side walls,
+/// so the cut must leave one closed, connected panel with a through hole.
+#[test]
+fn revolved_spline_flare_cuts_panel_at_its_rim() {
+    let mut s = Session::default();
+    for (command, params) in [
+        ("sketch.create", json!({"plane": "YZ", "name": "FlareProfile"})),
+        ("sketch.line", json!({"points": [[0, 4], [36, 4], [36, 0]], "infer": false})),
+        ("sketch.spline.control_point", json!({"points": [[36, 0], [34, 0.002], [30, -1], [28, -8]]})),
+        ("sketch.line", json!({"points": [[28, -8], [26, -22], [0, -22], [0, 4]], "infer": false})),
+        ("sketch.finish", json!({})),
+        ("solid.revolve", json!({"sketch": "FlareProfile", "axis": "Z", "angle": "360 deg", "operation": "new", "body_name": "Tool"})),
+        ("solid.box", json!({"corner": [-55, -55, -18], "length": 110, "width": 110, "height": 18, "body_name": "Panel"})),
+    ] {
+        s.execute(command, &params).unwrap_or_else(|error| panic!("{command}: {error:?}"));
+    }
+    {
+        let state = s.model.state();
+        let tool = &state.body("Tool").unwrap().body;
+        assert!(tool.validity().is_empty(), "{:?}", tool.validity());
+        assert_eq!(tool.shell_count(), 1);
+    }
+
+    let cut = s.execute("solid.combine", &json!({"target": "Panel", "tools": ["Tool"], "operation": "cut"}));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(cut.is_ok() && errors.is_empty(), "cut: {cut:?}; feature errors: {errors:?}");
+    {
+        let state = s.model.state();
+        let panel = &state.body("Panel").unwrap().body;
+        assert!(panel.validity().is_empty(), "{:?}", panel.validity());
+        assert_eq!(panel.shell_count(), 1);
+        assert_eq!(state.bodies.len(), 1);
+    }
+    // Every section contains the radius-26 disc and lies inside radius 36.
+    // Thus these enclosing cylinders bound the removed volume independently
+    // of the spline's shallow second intersection with the top face.
+    let removed = 110.0 * 110.0 * 18.0 - volume(&s, "Panel");
+    let pi = std::f64::consts::PI;
+    assert!(removed > pi * 26.0 * 26.0 * 18.0, "{removed}");
+    assert!(removed < pi * 36.0 * 36.0 * 18.0, "{removed}");
+}
+
+/// Original curved-rim variant of #25632: non-rational bicubic surfaces with
+/// two simple interior knots in each direction and cubic spline rim edges.
+/// The unit quadrant is the Bezier [(0,1),(-.55,1),(-1,.55),(-1,0)],
+/// giving section area (6277/2000) r². The meridian control pairs (r,y) are
+/// [(40,0),(38,.001),(36,-.5),(34,-3),(33,-5),(32,-6)], with knots .25,.75.
+/// Integrate -(6277/2000) r(v)² y'(v) from the second y=0 root to v=1,
+/// then add the bore frustum from y=-6 to -16 (bottom radius 214/7).
+/// Each span integrand is polynomial of degree at most eight. The 0.05 mm³ allowance covers a 1e-6 mm
+/// displacement over less than 50,000 mm² of combined boundary area.
+#[test]
+fn synthetic_spline_flare_cuts_panel_at_its_rim() {
+    let step = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('Original polynomial curved flare'),'2;1');
+FILE_NAME('synthetic','',(''),(''),'','','');
+FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));
+ENDSEC;
+DATA;
+#1=CARTESIAN_POINT('',(0.0,4.0,40.0));
+#2=CARTESIAN_POINT('',(-40.0,4.0,0.0));
+#3=CARTESIAN_POINT('',(0.0,4.0,-40.0));
+#4=CARTESIAN_POINT('',(40.0,4.0,0.0));
+#5=CARTESIAN_POINT('',(0.0,0.0,40.0));
+#6=CARTESIAN_POINT('',(-40.0,0.0,0.0));
+#7=CARTESIAN_POINT('',(0.0,0.0,-40.0));
+#8=CARTESIAN_POINT('',(40.0,0.0,0.0));
+#9=CARTESIAN_POINT('',(0.0,-6.0,32.0));
+#10=CARTESIAN_POINT('',(-32.0,-6.0,0.0));
+#11=CARTESIAN_POINT('',(0.0,-6.0,-32.0));
+#12=CARTESIAN_POINT('',(32.0,-6.0,0.0));
+#13=CARTESIAN_POINT('',(0.0,-20.0,30.0));
+#14=CARTESIAN_POINT('',(-30.0,-20.0,0.0));
+#15=CARTESIAN_POINT('',(0.0,-20.0,-30.0));
+#16=CARTESIAN_POINT('',(30.0,-20.0,0.0));
+#17=VERTEX_POINT('',#1);
+#18=VERTEX_POINT('',#2);
+#19=VERTEX_POINT('',#3);
+#20=VERTEX_POINT('',#4);
+#21=VERTEX_POINT('',#5);
+#22=VERTEX_POINT('',#6);
+#23=VERTEX_POINT('',#7);
+#24=VERTEX_POINT('',#8);
+#25=VERTEX_POINT('',#9);
+#26=VERTEX_POINT('',#10);
+#27=VERTEX_POINT('',#11);
+#28=VERTEX_POINT('',#12);
+#29=VERTEX_POINT('',#13);
+#30=VERTEX_POINT('',#14);
+#31=VERTEX_POINT('',#15);
+#32=VERTEX_POINT('',#16);
+#33=CARTESIAN_POINT('',(-5.5,4.0,40.0));
+#34=CARTESIAN_POINT('',(-21.25,4.0,36.625));
+#35=CARTESIAN_POINT('',(-36.625,4.0,21.25));
+#36=CARTESIAN_POINT('',(-40.0,4.0,5.5));
+#37=B_SPLINE_CURVE_WITH_KNOTS('',3,(#1,#33,#34,#35,#36,#2),.UNSPECIFIED.,.F.,.F.,(4,1,1,4),(0.,.25,.75,1.),.UNSPECIFIED.);
+#38=EDGE_CURVE('',#17,#18,#37,.T.);
+#39=CARTESIAN_POINT('',(-40.0,4.0,-5.5));
+#40=CARTESIAN_POINT('',(-36.625,4.0,-21.25));
+#41=CARTESIAN_POINT('',(-21.25,4.0,-36.625));
+#42=CARTESIAN_POINT('',(-5.5,4.0,-40.0));
+#43=B_SPLINE_CURVE_WITH_KNOTS('',3,(#2,#39,#40,#41,#42,#3),.UNSPECIFIED.,.F.,.F.,(4,1,1,4),(0.,.25,.75,1.),.UNSPECIFIED.);
+#44=EDGE_CURVE('',#18,#19,#43,.T.);
+#45=CARTESIAN_POINT('',(5.5,4.0,-40.0));
+#46=CARTESIAN_POINT('',(21.25,4.0,-36.625));
+#47=CARTESIAN_POINT('',(36.625,4.0,-21.25));
+#48=CARTESIAN_POINT('',(40.0,4.0,-5.5));
+#49=B_SPLINE_CURVE_WITH_KNOTS('',3,(#3,#45,#46,#47,#48,#4),.UNSPECIFIED.,.F.,.F.,(4,1,1,4),(0.,.25,.75,1.),.UNSPECIFIED.);
+#50=EDGE_CURVE('',#19,#20,#49,.T.);
+#51=CARTESIAN_POINT('',(40.0,4.0,5.5));
+#52=CARTESIAN_POINT('',(36.625,4.0,21.25));
+#53=CARTESIAN_POINT('',(21.25,4.0,36.625));
+#54=CARTESIAN_POINT('',(5.5,4.0,40.0));
+#55=B_SPLINE_CURVE_WITH_KNOTS('',3,(#4,#51,#52,#53,#54,#1),.UNSPECIFIED.,.F.,.F.,(4,1,1,4),(0.,.25,.75,1.),.UNSPECIFIED.);
+#56=EDGE_CURVE('',#20,#17,#55,.T.);
+#57=CARTESIAN_POINT('',(-5.5,0.0,40.0));
+#58=CARTESIAN_POINT('',(-21.25,0.0,36.625));
+#59=CARTESIAN_POINT('',(-36.625,0.0,21.25));
+#60=CARTESIAN_POINT('',(-40.0,0.0,5.5));
+#61=B_SPLINE_CURVE_WITH_KNOTS('',3,(#5,#57,#58,#59,#60,#6),.UNSPECIFIED.,.F.,.F.,(4,1,1,4),(0.,.25,.75,1.),.UNSPECIFIED.);
+#62=EDGE_CURVE('',#21,#22,#61,.T.);
+#63=CARTESIAN_POINT('',(-40.0,0.0,-5.5));
+#64=CARTESIAN_POINT('',(-36.625,0.0,-21.25));
+#65=CARTESIAN_POINT('',(-21.25,0.0,-36.625));
+#66=CARTESIAN_POINT('',(-5.5,0.0,-40.0));
+#67=B_SPLINE_CURVE_WITH_KNOTS('',3,(#6,#63,#64,#65,#66,#7),.UNSPECIFIED.,.F.,.F.,(4,1,1,4),(0.,.25,.75,1.),.UNSPECIFIED.);
+#68=EDGE_CURVE('',#22,#23,#67,.T.);
+#69=CARTESIAN_POINT('',(5.5,0.0,-40.0));
+#70=CARTESIAN_POINT('',(21.25,0.0,-36.625));
+#71=CARTESIAN_POINT('',(36.625,0.0,-21.25));
+#72=CARTESIAN_POINT('',(40.0,0.0,-5.5));
+#73=B_SPLINE_CURVE_WITH_KNOTS('',3,(#7,#69,#70,#71,#72,#8),.UNSPECIFIED.,.F.,.F.,(4,1,1,4),(0.,.25,.75,1.),.UNSPECIFIED.);
+#74=EDGE_CURVE('',#23,#24,#73,.T.);
+#75=CARTESIAN_POINT('',(40.0,0.0,5.5));
+#76=CARTESIAN_POINT('',(36.625,0.0,21.25));
+#77=CARTESIAN_POINT('',(21.25,0.0,36.625));
+#78=CARTESIAN_POINT('',(5.5,0.0,40.0));
+#79=B_SPLINE_CURVE_WITH_KNOTS('',3,(#8,#75,#76,#77,#78,#5),.UNSPECIFIED.,.F.,.F.,(4,1,1,4),(0.,.25,.75,1.),.UNSPECIFIED.);
+#80=EDGE_CURVE('',#24,#21,#79,.T.);
+#81=CARTESIAN_POINT('',(-4.4,-6.0,32.0));
+#82=CARTESIAN_POINT('',(-17.0,-6.0,29.3));
+#83=CARTESIAN_POINT('',(-29.3,-6.0,17.0));
+#84=CARTESIAN_POINT('',(-32.0,-6.0,4.4));
+#85=B_SPLINE_CURVE_WITH_KNOTS('',3,(#9,#81,#82,#83,#84,#10),.UNSPECIFIED.,.F.,.F.,(4,1,1,4),(0.,.25,.75,1.),.UNSPECIFIED.);
+#86=EDGE_CURVE('',#25,#26,#85,.T.);
+#87=CARTESIAN_POINT('',(-32.0,-6.0,-4.4));
+#88=CARTESIAN_POINT('',(-29.3,-6.0,-17.0));
+#89=CARTESIAN_POINT('',(-17.0,-6.0,-29.3));
+#90=CARTESIAN_POINT('',(-4.4,-6.0,-32.0));
+#91=B_SPLINE_CURVE_WITH_KNOTS('',3,(#10,#87,#88,#89,#90,#11),.UNSPECIFIED.,.F.,.F.,(4,1,1,4),(0.,.25,.75,1.),.UNSPECIFIED.);
+#92=EDGE_CURVE('',#26,#27,#91,.T.);
+#93=CARTESIAN_POINT('',(4.4,-6.0,-32.0));
+#94=CARTESIAN_POINT('',(17.0,-6.0,-29.3));
+#95=CARTESIAN_POINT('',(29.3,-6.0,-17.0));
+#96=CARTESIAN_POINT('',(32.0,-6.0,-4.4));
+#97=B_SPLINE_CURVE_WITH_KNOTS('',3,(#11,#93,#94,#95,#96,#12),.UNSPECIFIED.,.F.,.F.,(4,1,1,4),(0.,.25,.75,1.),.UNSPECIFIED.);
+#98=EDGE_CURVE('',#27,#28,#97,.T.);
+#99=CARTESIAN_POINT('',(32.0,-6.0,4.4));
+#100=CARTESIAN_POINT('',(29.3,-6.0,17.0));
+#101=CARTESIAN_POINT('',(17.0,-6.0,29.3));
+#102=CARTESIAN_POINT('',(4.4,-6.0,32.0));
+#103=B_SPLINE_CURVE_WITH_KNOTS('',3,(#12,#99,#100,#101,#102,#9),.UNSPECIFIED.,.F.,.F.,(4,1,1,4),(0.,.25,.75,1.),.UNSPECIFIED.);
+#104=EDGE_CURVE('',#28,#25,#103,.T.);
+#105=CARTESIAN_POINT('',(-4.125,-20.0,30.0));
+#106=CARTESIAN_POINT('',(-15.9375,-20.0,27.46875));
+#107=CARTESIAN_POINT('',(-27.46875,-20.0,15.9375));
+#108=CARTESIAN_POINT('',(-30.0,-20.0,4.125));
+#109=B_SPLINE_CURVE_WITH_KNOTS('',3,(#13,#105,#106,#107,#108,#14),.UNSPECIFIED.,.F.,.F.,(4,1,1,4),(0.,.25,.75,1.),.UNSPECIFIED.);
+#110=EDGE_CURVE('',#29,#30,#109,.T.);
+#111=CARTESIAN_POINT('',(-30.0,-20.0,-4.125));
+#112=CARTESIAN_POINT('',(-27.46875,-20.0,-15.9375));
+#113=CARTESIAN_POINT('',(-15.9375,-20.0,-27.46875));
+#114=CARTESIAN_POINT('',(-4.125,-20.0,-30.0));
+#115=B_SPLINE_CURVE_WITH_KNOTS('',3,(#14,#111,#112,#113,#114,#15),.UNSPECIFIED.,.F.,.F.,(4,1,1,4),(0.,.25,.75,1.),.UNSPECIFIED.);
+#116=EDGE_CURVE('',#30,#31,#115,.T.);
+#117=CARTESIAN_POINT('',(4.125,-20.0,-30.0));
+#118=CARTESIAN_POINT('',(15.9375,-20.0,-27.46875));
+#119=CARTESIAN_POINT('',(27.46875,-20.0,-15.9375));
+#120=CARTESIAN_POINT('',(30.0,-20.0,-4.125));
+#121=B_SPLINE_CURVE_WITH_KNOTS('',3,(#15,#117,#118,#119,#120,#16),.UNSPECIFIED.,.F.,.F.,(4,1,1,4),(0.,.25,.75,1.),.UNSPECIFIED.);
+#122=EDGE_CURVE('',#31,#32,#121,.T.);
+#123=CARTESIAN_POINT('',(30.0,-20.0,4.125));
+#124=CARTESIAN_POINT('',(27.46875,-20.0,15.9375));
+#125=CARTESIAN_POINT('',(15.9375,-20.0,27.46875));
+#126=CARTESIAN_POINT('',(4.125,-20.0,30.0));
+#127=B_SPLINE_CURVE_WITH_KNOTS('',3,(#16,#123,#124,#125,#126,#13),.UNSPECIFIED.,.F.,.F.,(4,1,1,4),(0.,.25,.75,1.),.UNSPECIFIED.);
+#128=EDGE_CURVE('',#32,#29,#127,.T.);
+#129=CARTESIAN_POINT('',(0.0,2.6666666666666665,40.0));
+#130=CARTESIAN_POINT('',(0.0,1.3333333333333333,40.0));
+#131=B_SPLINE_CURVE_WITH_KNOTS('',3,(#1,#129,#130,#5),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.);
+#132=EDGE_CURVE('',#17,#21,#131,.T.);
+#133=CARTESIAN_POINT('',(-40.0,2.6666666666666665,0.0));
+#134=CARTESIAN_POINT('',(-40.0,1.3333333333333333,0.0));
+#135=B_SPLINE_CURVE_WITH_KNOTS('',3,(#2,#133,#134,#6),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.);
+#136=EDGE_CURVE('',#18,#22,#135,.T.);
+#137=CARTESIAN_POINT('',(0.0,2.6666666666666665,-40.0));
+#138=CARTESIAN_POINT('',(0.0,1.3333333333333333,-40.0));
+#139=B_SPLINE_CURVE_WITH_KNOTS('',3,(#3,#137,#138,#7),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.);
+#140=EDGE_CURVE('',#19,#23,#139,.T.);
+#141=CARTESIAN_POINT('',(40.0,2.6666666666666665,0.0));
+#142=CARTESIAN_POINT('',(40.0,1.3333333333333333,0.0));
+#143=B_SPLINE_CURVE_WITH_KNOTS('',3,(#4,#141,#142,#8),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.);
+#144=EDGE_CURVE('',#20,#24,#143,.T.);
+#145=CARTESIAN_POINT('',(0.0,4.0,40.0));
+#146=CARTESIAN_POINT('',(0.0,2.6666666666666665,40.0));
+#147=CARTESIAN_POINT('',(0.0,1.3333333333333333,40.0));
+#148=CARTESIAN_POINT('',(0.0,0.0,40.0));
+#149=CARTESIAN_POINT('',(-5.5,4.0,40.0));
+#150=CARTESIAN_POINT('',(-5.5,2.6666666666666665,40.0));
+#151=CARTESIAN_POINT('',(-5.5,1.3333333333333333,40.0));
+#152=CARTESIAN_POINT('',(-5.5,0.0,40.0));
+#153=CARTESIAN_POINT('',(-21.25,4.0,36.625));
+#154=CARTESIAN_POINT('',(-21.25,2.6666666666666665,36.625));
+#155=CARTESIAN_POINT('',(-21.25,1.3333333333333333,36.625));
+#156=CARTESIAN_POINT('',(-21.25,0.0,36.625));
+#157=CARTESIAN_POINT('',(-36.625,4.0,21.25));
+#158=CARTESIAN_POINT('',(-36.625,2.6666666666666665,21.25));
+#159=CARTESIAN_POINT('',(-36.625,1.3333333333333333,21.25));
+#160=CARTESIAN_POINT('',(-36.625,0.0,21.25));
+#161=CARTESIAN_POINT('',(-40.0,4.0,5.5));
+#162=CARTESIAN_POINT('',(-40.0,2.6666666666666665,5.5));
+#163=CARTESIAN_POINT('',(-40.0,1.3333333333333333,5.5));
+#164=CARTESIAN_POINT('',(-40.0,0.0,5.5));
+#165=CARTESIAN_POINT('',(-40.0,4.0,0.0));
+#166=CARTESIAN_POINT('',(-40.0,2.6666666666666665,0.0));
+#167=CARTESIAN_POINT('',(-40.0,1.3333333333333333,0.0));
+#168=CARTESIAN_POINT('',(-40.0,0.0,0.0));
+#169=B_SPLINE_SURFACE_WITH_KNOTS('',3,3,((#145,#146,#147,#148),(#149,#150,#151,#152),(#153,#154,#155,#156),(#157,#158,#159,#160),(#161,#162,#163,#164),(#165,#166,#167,#168)),.UNSPECIFIED.,.F.,.F.,.F.,(4,1,1,4),(4,4),(0.,.25,.75,1.),(0.,1.),.UNSPECIFIED.);
+#170=ORIENTED_EDGE('',*,*,#38,.T.);
+#171=ORIENTED_EDGE('',*,*,#136,.T.);
+#172=ORIENTED_EDGE('',*,*,#62,.F.);
+#173=ORIENTED_EDGE('',*,*,#132,.F.);
+#174=EDGE_LOOP('',(#170,#171,#172,#173));
+#175=FACE_OUTER_BOUND('',#174,.T.);
+#176=ADVANCED_FACE('',(#175),#169,.T.);
+#177=CARTESIAN_POINT('',(-40.0,4.0,0.0));
+#178=CARTESIAN_POINT('',(-40.0,2.6666666666666665,0.0));
+#179=CARTESIAN_POINT('',(-40.0,1.3333333333333333,0.0));
+#180=CARTESIAN_POINT('',(-40.0,0.0,0.0));
+#181=CARTESIAN_POINT('',(-40.0,4.0,-5.5));
+#182=CARTESIAN_POINT('',(-40.0,2.6666666666666665,-5.5));
+#183=CARTESIAN_POINT('',(-40.0,1.3333333333333333,-5.5));
+#184=CARTESIAN_POINT('',(-40.0,0.0,-5.5));
+#185=CARTESIAN_POINT('',(-36.625,4.0,-21.25));
+#186=CARTESIAN_POINT('',(-36.625,2.6666666666666665,-21.25));
+#187=CARTESIAN_POINT('',(-36.625,1.3333333333333333,-21.25));
+#188=CARTESIAN_POINT('',(-36.625,0.0,-21.25));
+#189=CARTESIAN_POINT('',(-21.25,4.0,-36.625));
+#190=CARTESIAN_POINT('',(-21.25,2.6666666666666665,-36.625));
+#191=CARTESIAN_POINT('',(-21.25,1.3333333333333333,-36.625));
+#192=CARTESIAN_POINT('',(-21.25,0.0,-36.625));
+#193=CARTESIAN_POINT('',(-5.5,4.0,-40.0));
+#194=CARTESIAN_POINT('',(-5.5,2.6666666666666665,-40.0));
+#195=CARTESIAN_POINT('',(-5.5,1.3333333333333333,-40.0));
+#196=CARTESIAN_POINT('',(-5.5,0.0,-40.0));
+#197=CARTESIAN_POINT('',(0.0,4.0,-40.0));
+#198=CARTESIAN_POINT('',(0.0,2.6666666666666665,-40.0));
+#199=CARTESIAN_POINT('',(0.0,1.3333333333333333,-40.0));
+#200=CARTESIAN_POINT('',(0.0,0.0,-40.0));
+#201=B_SPLINE_SURFACE_WITH_KNOTS('',3,3,((#177,#178,#179,#180),(#181,#182,#183,#184),(#185,#186,#187,#188),(#189,#190,#191,#192),(#193,#194,#195,#196),(#197,#198,#199,#200)),.UNSPECIFIED.,.F.,.F.,.F.,(4,1,1,4),(4,4),(0.,.25,.75,1.),(0.,1.),.UNSPECIFIED.);
+#202=ORIENTED_EDGE('',*,*,#44,.T.);
+#203=ORIENTED_EDGE('',*,*,#140,.T.);
+#204=ORIENTED_EDGE('',*,*,#68,.F.);
+#205=ORIENTED_EDGE('',*,*,#136,.F.);
+#206=EDGE_LOOP('',(#202,#203,#204,#205));
+#207=FACE_OUTER_BOUND('',#206,.T.);
+#208=ADVANCED_FACE('',(#207),#201,.T.);
+#209=CARTESIAN_POINT('',(0.0,4.0,-40.0));
+#210=CARTESIAN_POINT('',(0.0,2.6666666666666665,-40.0));
+#211=CARTESIAN_POINT('',(0.0,1.3333333333333333,-40.0));
+#212=CARTESIAN_POINT('',(0.0,0.0,-40.0));
+#213=CARTESIAN_POINT('',(5.5,4.0,-40.0));
+#214=CARTESIAN_POINT('',(5.5,2.6666666666666665,-40.0));
+#215=CARTESIAN_POINT('',(5.5,1.3333333333333333,-40.0));
+#216=CARTESIAN_POINT('',(5.5,0.0,-40.0));
+#217=CARTESIAN_POINT('',(21.25,4.0,-36.625));
+#218=CARTESIAN_POINT('',(21.25,2.6666666666666665,-36.625));
+#219=CARTESIAN_POINT('',(21.25,1.3333333333333333,-36.625));
+#220=CARTESIAN_POINT('',(21.25,0.0,-36.625));
+#221=CARTESIAN_POINT('',(36.625,4.0,-21.25));
+#222=CARTESIAN_POINT('',(36.625,2.6666666666666665,-21.25));
+#223=CARTESIAN_POINT('',(36.625,1.3333333333333333,-21.25));
+#224=CARTESIAN_POINT('',(36.625,0.0,-21.25));
+#225=CARTESIAN_POINT('',(40.0,4.0,-5.5));
+#226=CARTESIAN_POINT('',(40.0,2.6666666666666665,-5.5));
+#227=CARTESIAN_POINT('',(40.0,1.3333333333333333,-5.5));
+#228=CARTESIAN_POINT('',(40.0,0.0,-5.5));
+#229=CARTESIAN_POINT('',(40.0,4.0,0.0));
+#230=CARTESIAN_POINT('',(40.0,2.6666666666666665,0.0));
+#231=CARTESIAN_POINT('',(40.0,1.3333333333333333,0.0));
+#232=CARTESIAN_POINT('',(40.0,0.0,0.0));
+#233=B_SPLINE_SURFACE_WITH_KNOTS('',3,3,((#209,#210,#211,#212),(#213,#214,#215,#216),(#217,#218,#219,#220),(#221,#222,#223,#224),(#225,#226,#227,#228),(#229,#230,#231,#232)),.UNSPECIFIED.,.F.,.F.,.F.,(4,1,1,4),(4,4),(0.,.25,.75,1.),(0.,1.),.UNSPECIFIED.);
+#234=ORIENTED_EDGE('',*,*,#50,.T.);
+#235=ORIENTED_EDGE('',*,*,#144,.T.);
+#236=ORIENTED_EDGE('',*,*,#74,.F.);
+#237=ORIENTED_EDGE('',*,*,#140,.F.);
+#238=EDGE_LOOP('',(#234,#235,#236,#237));
+#239=FACE_OUTER_BOUND('',#238,.T.);
+#240=ADVANCED_FACE('',(#239),#233,.T.);
+#241=CARTESIAN_POINT('',(40.0,4.0,0.0));
+#242=CARTESIAN_POINT('',(40.0,2.6666666666666665,0.0));
+#243=CARTESIAN_POINT('',(40.0,1.3333333333333333,0.0));
+#244=CARTESIAN_POINT('',(40.0,0.0,0.0));
+#245=CARTESIAN_POINT('',(40.0,4.0,5.5));
+#246=CARTESIAN_POINT('',(40.0,2.6666666666666665,5.5));
+#247=CARTESIAN_POINT('',(40.0,1.3333333333333333,5.5));
+#248=CARTESIAN_POINT('',(40.0,0.0,5.5));
+#249=CARTESIAN_POINT('',(36.625,4.0,21.25));
+#250=CARTESIAN_POINT('',(36.625,2.6666666666666665,21.25));
+#251=CARTESIAN_POINT('',(36.625,1.3333333333333333,21.25));
+#252=CARTESIAN_POINT('',(36.625,0.0,21.25));
+#253=CARTESIAN_POINT('',(21.25,4.0,36.625));
+#254=CARTESIAN_POINT('',(21.25,2.6666666666666665,36.625));
+#255=CARTESIAN_POINT('',(21.25,1.3333333333333333,36.625));
+#256=CARTESIAN_POINT('',(21.25,0.0,36.625));
+#257=CARTESIAN_POINT('',(5.5,4.0,40.0));
+#258=CARTESIAN_POINT('',(5.5,2.6666666666666665,40.0));
+#259=CARTESIAN_POINT('',(5.5,1.3333333333333333,40.0));
+#260=CARTESIAN_POINT('',(5.5,0.0,40.0));
+#261=CARTESIAN_POINT('',(0.0,4.0,40.0));
+#262=CARTESIAN_POINT('',(0.0,2.6666666666666665,40.0));
+#263=CARTESIAN_POINT('',(0.0,1.3333333333333333,40.0));
+#264=CARTESIAN_POINT('',(0.0,0.0,40.0));
+#265=B_SPLINE_SURFACE_WITH_KNOTS('',3,3,((#241,#242,#243,#244),(#245,#246,#247,#248),(#249,#250,#251,#252),(#253,#254,#255,#256),(#257,#258,#259,#260),(#261,#262,#263,#264)),.UNSPECIFIED.,.F.,.F.,.F.,(4,1,1,4),(4,4),(0.,.25,.75,1.),(0.,1.),.UNSPECIFIED.);
+#266=ORIENTED_EDGE('',*,*,#56,.T.);
+#267=ORIENTED_EDGE('',*,*,#132,.T.);
+#268=ORIENTED_EDGE('',*,*,#80,.F.);
+#269=ORIENTED_EDGE('',*,*,#144,.F.);
+#270=EDGE_LOOP('',(#266,#267,#268,#269));
+#271=FACE_OUTER_BOUND('',#270,.T.);
+#272=ADVANCED_FACE('',(#271),#265,.T.);
+#273=CARTESIAN_POINT('',(0.0,0.001,38.0));
+#274=CARTESIAN_POINT('',(0.0,-0.5,36.0));
+#275=CARTESIAN_POINT('',(0.0,-3.0,34.0));
+#276=CARTESIAN_POINT('',(0.0,-5.0,33.0));
+#277=B_SPLINE_CURVE_WITH_KNOTS('',3,(#5,#273,#274,#275,#276,#9),.UNSPECIFIED.,.F.,.F.,(4,1,1,4),(0.,.25,.75,1.),.UNSPECIFIED.);
+#278=EDGE_CURVE('',#21,#25,#277,.T.);
+#279=CARTESIAN_POINT('',(-38.0,0.001,0.0));
+#280=CARTESIAN_POINT('',(-36.0,-0.5,0.0));
+#281=CARTESIAN_POINT('',(-34.0,-3.0,0.0));
+#282=CARTESIAN_POINT('',(-33.0,-5.0,0.0));
+#283=B_SPLINE_CURVE_WITH_KNOTS('',3,(#6,#279,#280,#281,#282,#10),.UNSPECIFIED.,.F.,.F.,(4,1,1,4),(0.,.25,.75,1.),.UNSPECIFIED.);
+#284=EDGE_CURVE('',#22,#26,#283,.T.);
+#285=CARTESIAN_POINT('',(0.0,0.001,-38.0));
+#286=CARTESIAN_POINT('',(0.0,-0.5,-36.0));
+#287=CARTESIAN_POINT('',(0.0,-3.0,-34.0));
+#288=CARTESIAN_POINT('',(0.0,-5.0,-33.0));
+#289=B_SPLINE_CURVE_WITH_KNOTS('',3,(#7,#285,#286,#287,#288,#11),.UNSPECIFIED.,.F.,.F.,(4,1,1,4),(0.,.25,.75,1.),.UNSPECIFIED.);
+#290=EDGE_CURVE('',#23,#27,#289,.T.);
+#291=CARTESIAN_POINT('',(38.0,0.001,0.0));
+#292=CARTESIAN_POINT('',(36.0,-0.5,0.0));
+#293=CARTESIAN_POINT('',(34.0,-3.0,0.0));
+#294=CARTESIAN_POINT('',(33.0,-5.0,0.0));
+#295=B_SPLINE_CURVE_WITH_KNOTS('',3,(#8,#291,#292,#293,#294,#12),.UNSPECIFIED.,.F.,.F.,(4,1,1,4),(0.,.25,.75,1.),.UNSPECIFIED.);
+#296=EDGE_CURVE('',#24,#28,#295,.T.);
+#297=CARTESIAN_POINT('',(0.0,0.0,40.0));
+#298=CARTESIAN_POINT('',(0.0,0.001,38.0));
+#299=CARTESIAN_POINT('',(0.0,-0.5,36.0));
+#300=CARTESIAN_POINT('',(0.0,-3.0,34.0));
+#301=CARTESIAN_POINT('',(0.0,-5.0,33.0));
+#302=CARTESIAN_POINT('',(0.0,-6.0,32.0));
+#303=CARTESIAN_POINT('',(-5.5,0.0,40.0));
+#304=CARTESIAN_POINT('',(-5.225,0.001,38.0));
+#305=CARTESIAN_POINT('',(-4.95,-0.5,36.0));
+#306=CARTESIAN_POINT('',(-4.675,-3.0,34.0));
+#307=CARTESIAN_POINT('',(-4.5375,-5.0,33.0));
+#308=CARTESIAN_POINT('',(-4.4,-6.0,32.0));
+#309=CARTESIAN_POINT('',(-21.25,0.0,36.625));
+#310=CARTESIAN_POINT('',(-20.1875,0.001,34.79375));
+#311=CARTESIAN_POINT('',(-19.125,-0.5,32.9625));
+#312=CARTESIAN_POINT('',(-18.0625,-3.0,31.13125));
+#313=CARTESIAN_POINT('',(-17.53125,-5.0,30.215625));
+#314=CARTESIAN_POINT('',(-17.0,-6.0,29.3));
+#315=CARTESIAN_POINT('',(-36.625,0.0,21.25));
+#316=CARTESIAN_POINT('',(-34.79375,0.001,20.1875));
+#317=CARTESIAN_POINT('',(-32.9625,-0.5,19.125));
+#318=CARTESIAN_POINT('',(-31.13125,-3.0,18.0625));
+#319=CARTESIAN_POINT('',(-30.215625,-5.0,17.53125));
+#320=CARTESIAN_POINT('',(-29.3,-6.0,17.0));
+#321=CARTESIAN_POINT('',(-40.0,0.0,5.5));
+#322=CARTESIAN_POINT('',(-38.0,0.001,5.225));
+#323=CARTESIAN_POINT('',(-36.0,-0.5,4.95));
+#324=CARTESIAN_POINT('',(-34.0,-3.0,4.675));
+#325=CARTESIAN_POINT('',(-33.0,-5.0,4.5375));
+#326=CARTESIAN_POINT('',(-32.0,-6.0,4.4));
+#327=CARTESIAN_POINT('',(-40.0,0.0,0.0));
+#328=CARTESIAN_POINT('',(-38.0,0.001,0.0));
+#329=CARTESIAN_POINT('',(-36.0,-0.5,0.0));
+#330=CARTESIAN_POINT('',(-34.0,-3.0,0.0));
+#331=CARTESIAN_POINT('',(-33.0,-5.0,0.0));
+#332=CARTESIAN_POINT('',(-32.0,-6.0,0.0));
+#333=B_SPLINE_SURFACE_WITH_KNOTS('',3,3,((#297,#298,#299,#300,#301,#302),(#303,#304,#305,#306,#307,#308),(#309,#310,#311,#312,#313,#314),(#315,#316,#317,#318,#319,#320),(#321,#322,#323,#324,#325,#326),(#327,#328,#329,#330,#331,#332)),.UNSPECIFIED.,.F.,.F.,.F.,(4,1,1,4),(4,1,1,4),(0.,.25,.75,1.),(0.,.25,.75,1.),.UNSPECIFIED.);
+#334=ORIENTED_EDGE('',*,*,#62,.T.);
+#335=ORIENTED_EDGE('',*,*,#284,.T.);
+#336=ORIENTED_EDGE('',*,*,#86,.F.);
+#337=ORIENTED_EDGE('',*,*,#278,.F.);
+#338=EDGE_LOOP('',(#334,#335,#336,#337));
+#339=FACE_OUTER_BOUND('',#338,.T.);
+#340=ADVANCED_FACE('',(#339),#333,.T.);
+#341=CARTESIAN_POINT('',(-40.0,0.0,0.0));
+#342=CARTESIAN_POINT('',(-38.0,0.001,0.0));
+#343=CARTESIAN_POINT('',(-36.0,-0.5,0.0));
+#344=CARTESIAN_POINT('',(-34.0,-3.0,0.0));
+#345=CARTESIAN_POINT('',(-33.0,-5.0,0.0));
+#346=CARTESIAN_POINT('',(-32.0,-6.0,0.0));
+#347=CARTESIAN_POINT('',(-40.0,0.0,-5.5));
+#348=CARTESIAN_POINT('',(-38.0,0.001,-5.225));
+#349=CARTESIAN_POINT('',(-36.0,-0.5,-4.95));
+#350=CARTESIAN_POINT('',(-34.0,-3.0,-4.675));
+#351=CARTESIAN_POINT('',(-33.0,-5.0,-4.5375));
+#352=CARTESIAN_POINT('',(-32.0,-6.0,-4.4));
+#353=CARTESIAN_POINT('',(-36.625,0.0,-21.25));
+#354=CARTESIAN_POINT('',(-34.79375,0.001,-20.1875));
+#355=CARTESIAN_POINT('',(-32.9625,-0.5,-19.125));
+#356=CARTESIAN_POINT('',(-31.13125,-3.0,-18.0625));
+#357=CARTESIAN_POINT('',(-30.215625,-5.0,-17.53125));
+#358=CARTESIAN_POINT('',(-29.3,-6.0,-17.0));
+#359=CARTESIAN_POINT('',(-21.25,0.0,-36.625));
+#360=CARTESIAN_POINT('',(-20.1875,0.001,-34.79375));
+#361=CARTESIAN_POINT('',(-19.125,-0.5,-32.9625));
+#362=CARTESIAN_POINT('',(-18.0625,-3.0,-31.13125));
+#363=CARTESIAN_POINT('',(-17.53125,-5.0,-30.215625));
+#364=CARTESIAN_POINT('',(-17.0,-6.0,-29.3));
+#365=CARTESIAN_POINT('',(-5.5,0.0,-40.0));
+#366=CARTESIAN_POINT('',(-5.225,0.001,-38.0));
+#367=CARTESIAN_POINT('',(-4.95,-0.5,-36.0));
+#368=CARTESIAN_POINT('',(-4.675,-3.0,-34.0));
+#369=CARTESIAN_POINT('',(-4.5375,-5.0,-33.0));
+#370=CARTESIAN_POINT('',(-4.4,-6.0,-32.0));
+#371=CARTESIAN_POINT('',(0.0,0.0,-40.0));
+#372=CARTESIAN_POINT('',(0.0,0.001,-38.0));
+#373=CARTESIAN_POINT('',(0.0,-0.5,-36.0));
+#374=CARTESIAN_POINT('',(0.0,-3.0,-34.0));
+#375=CARTESIAN_POINT('',(0.0,-5.0,-33.0));
+#376=CARTESIAN_POINT('',(0.0,-6.0,-32.0));
+#377=B_SPLINE_SURFACE_WITH_KNOTS('',3,3,((#341,#342,#343,#344,#345,#346),(#347,#348,#349,#350,#351,#352),(#353,#354,#355,#356,#357,#358),(#359,#360,#361,#362,#363,#364),(#365,#366,#367,#368,#369,#370),(#371,#372,#373,#374,#375,#376)),.UNSPECIFIED.,.F.,.F.,.F.,(4,1,1,4),(4,1,1,4),(0.,.25,.75,1.),(0.,.25,.75,1.),.UNSPECIFIED.);
+#378=ORIENTED_EDGE('',*,*,#68,.T.);
+#379=ORIENTED_EDGE('',*,*,#290,.T.);
+#380=ORIENTED_EDGE('',*,*,#92,.F.);
+#381=ORIENTED_EDGE('',*,*,#284,.F.);
+#382=EDGE_LOOP('',(#378,#379,#380,#381));
+#383=FACE_OUTER_BOUND('',#382,.T.);
+#384=ADVANCED_FACE('',(#383),#377,.T.);
+#385=CARTESIAN_POINT('',(0.0,0.0,-40.0));
+#386=CARTESIAN_POINT('',(0.0,0.001,-38.0));
+#387=CARTESIAN_POINT('',(0.0,-0.5,-36.0));
+#388=CARTESIAN_POINT('',(0.0,-3.0,-34.0));
+#389=CARTESIAN_POINT('',(0.0,-5.0,-33.0));
+#390=CARTESIAN_POINT('',(0.0,-6.0,-32.0));
+#391=CARTESIAN_POINT('',(5.5,0.0,-40.0));
+#392=CARTESIAN_POINT('',(5.225,0.001,-38.0));
+#393=CARTESIAN_POINT('',(4.95,-0.5,-36.0));
+#394=CARTESIAN_POINT('',(4.675,-3.0,-34.0));
+#395=CARTESIAN_POINT('',(4.5375,-5.0,-33.0));
+#396=CARTESIAN_POINT('',(4.4,-6.0,-32.0));
+#397=CARTESIAN_POINT('',(21.25,0.0,-36.625));
+#398=CARTESIAN_POINT('',(20.1875,0.001,-34.79375));
+#399=CARTESIAN_POINT('',(19.125,-0.5,-32.9625));
+#400=CARTESIAN_POINT('',(18.0625,-3.0,-31.13125));
+#401=CARTESIAN_POINT('',(17.53125,-5.0,-30.215625));
+#402=CARTESIAN_POINT('',(17.0,-6.0,-29.3));
+#403=CARTESIAN_POINT('',(36.625,0.0,-21.25));
+#404=CARTESIAN_POINT('',(34.79375,0.001,-20.1875));
+#405=CARTESIAN_POINT('',(32.9625,-0.5,-19.125));
+#406=CARTESIAN_POINT('',(31.13125,-3.0,-18.0625));
+#407=CARTESIAN_POINT('',(30.215625,-5.0,-17.53125));
+#408=CARTESIAN_POINT('',(29.3,-6.0,-17.0));
+#409=CARTESIAN_POINT('',(40.0,0.0,-5.5));
+#410=CARTESIAN_POINT('',(38.0,0.001,-5.225));
+#411=CARTESIAN_POINT('',(36.0,-0.5,-4.95));
+#412=CARTESIAN_POINT('',(34.0,-3.0,-4.675));
+#413=CARTESIAN_POINT('',(33.0,-5.0,-4.5375));
+#414=CARTESIAN_POINT('',(32.0,-6.0,-4.4));
+#415=CARTESIAN_POINT('',(40.0,0.0,0.0));
+#416=CARTESIAN_POINT('',(38.0,0.001,0.0));
+#417=CARTESIAN_POINT('',(36.0,-0.5,0.0));
+#418=CARTESIAN_POINT('',(34.0,-3.0,0.0));
+#419=CARTESIAN_POINT('',(33.0,-5.0,0.0));
+#420=CARTESIAN_POINT('',(32.0,-6.0,0.0));
+#421=B_SPLINE_SURFACE_WITH_KNOTS('',3,3,((#385,#386,#387,#388,#389,#390),(#391,#392,#393,#394,#395,#396),(#397,#398,#399,#400,#401,#402),(#403,#404,#405,#406,#407,#408),(#409,#410,#411,#412,#413,#414),(#415,#416,#417,#418,#419,#420)),.UNSPECIFIED.,.F.,.F.,.F.,(4,1,1,4),(4,1,1,4),(0.,.25,.75,1.),(0.,.25,.75,1.),.UNSPECIFIED.);
+#422=ORIENTED_EDGE('',*,*,#74,.T.);
+#423=ORIENTED_EDGE('',*,*,#296,.T.);
+#424=ORIENTED_EDGE('',*,*,#98,.F.);
+#425=ORIENTED_EDGE('',*,*,#290,.F.);
+#426=EDGE_LOOP('',(#422,#423,#424,#425));
+#427=FACE_OUTER_BOUND('',#426,.T.);
+#428=ADVANCED_FACE('',(#427),#421,.T.);
+#429=CARTESIAN_POINT('',(40.0,0.0,0.0));
+#430=CARTESIAN_POINT('',(38.0,0.001,0.0));
+#431=CARTESIAN_POINT('',(36.0,-0.5,0.0));
+#432=CARTESIAN_POINT('',(34.0,-3.0,0.0));
+#433=CARTESIAN_POINT('',(33.0,-5.0,0.0));
+#434=CARTESIAN_POINT('',(32.0,-6.0,0.0));
+#435=CARTESIAN_POINT('',(40.0,0.0,5.5));
+#436=CARTESIAN_POINT('',(38.0,0.001,5.225));
+#437=CARTESIAN_POINT('',(36.0,-0.5,4.95));
+#438=CARTESIAN_POINT('',(34.0,-3.0,4.675));
+#439=CARTESIAN_POINT('',(33.0,-5.0,4.5375));
+#440=CARTESIAN_POINT('',(32.0,-6.0,4.4));
+#441=CARTESIAN_POINT('',(36.625,0.0,21.25));
+#442=CARTESIAN_POINT('',(34.79375,0.001,20.1875));
+#443=CARTESIAN_POINT('',(32.9625,-0.5,19.125));
+#444=CARTESIAN_POINT('',(31.13125,-3.0,18.0625));
+#445=CARTESIAN_POINT('',(30.215625,-5.0,17.53125));
+#446=CARTESIAN_POINT('',(29.3,-6.0,17.0));
+#447=CARTESIAN_POINT('',(21.25,0.0,36.625));
+#448=CARTESIAN_POINT('',(20.1875,0.001,34.79375));
+#449=CARTESIAN_POINT('',(19.125,-0.5,32.9625));
+#450=CARTESIAN_POINT('',(18.0625,-3.0,31.13125));
+#451=CARTESIAN_POINT('',(17.53125,-5.0,30.215625));
+#452=CARTESIAN_POINT('',(17.0,-6.0,29.3));
+#453=CARTESIAN_POINT('',(5.5,0.0,40.0));
+#454=CARTESIAN_POINT('',(5.225,0.001,38.0));
+#455=CARTESIAN_POINT('',(4.95,-0.5,36.0));
+#456=CARTESIAN_POINT('',(4.675,-3.0,34.0));
+#457=CARTESIAN_POINT('',(4.5375,-5.0,33.0));
+#458=CARTESIAN_POINT('',(4.4,-6.0,32.0));
+#459=CARTESIAN_POINT('',(0.0,0.0,40.0));
+#460=CARTESIAN_POINT('',(0.0,0.001,38.0));
+#461=CARTESIAN_POINT('',(0.0,-0.5,36.0));
+#462=CARTESIAN_POINT('',(0.0,-3.0,34.0));
+#463=CARTESIAN_POINT('',(0.0,-5.0,33.0));
+#464=CARTESIAN_POINT('',(0.0,-6.0,32.0));
+#465=B_SPLINE_SURFACE_WITH_KNOTS('',3,3,((#429,#430,#431,#432,#433,#434),(#435,#436,#437,#438,#439,#440),(#441,#442,#443,#444,#445,#446),(#447,#448,#449,#450,#451,#452),(#453,#454,#455,#456,#457,#458),(#459,#460,#461,#462,#463,#464)),.UNSPECIFIED.,.F.,.F.,.F.,(4,1,1,4),(4,1,1,4),(0.,.25,.75,1.),(0.,.25,.75,1.),.UNSPECIFIED.);
+#466=ORIENTED_EDGE('',*,*,#80,.T.);
+#467=ORIENTED_EDGE('',*,*,#278,.T.);
+#468=ORIENTED_EDGE('',*,*,#104,.F.);
+#469=ORIENTED_EDGE('',*,*,#296,.F.);
+#470=EDGE_LOOP('',(#466,#467,#468,#469));
+#471=FACE_OUTER_BOUND('',#470,.T.);
+#472=ADVANCED_FACE('',(#471),#465,.T.);
+#473=CARTESIAN_POINT('',(0.0,-10.666666666666666,31.333333333333332));
+#474=CARTESIAN_POINT('',(0.0,-15.333333333333334,30.666666666666668));
+#475=B_SPLINE_CURVE_WITH_KNOTS('',3,(#9,#473,#474,#13),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.);
+#476=EDGE_CURVE('',#25,#29,#475,.T.);
+#477=CARTESIAN_POINT('',(-31.333333333333332,-10.666666666666666,0.0));
+#478=CARTESIAN_POINT('',(-30.666666666666668,-15.333333333333334,0.0));
+#479=B_SPLINE_CURVE_WITH_KNOTS('',3,(#10,#477,#478,#14),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.);
+#480=EDGE_CURVE('',#26,#30,#479,.T.);
+#481=CARTESIAN_POINT('',(0.0,-10.666666666666666,-31.333333333333332));
+#482=CARTESIAN_POINT('',(0.0,-15.333333333333334,-30.666666666666668));
+#483=B_SPLINE_CURVE_WITH_KNOTS('',3,(#11,#481,#482,#15),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.);
+#484=EDGE_CURVE('',#27,#31,#483,.T.);
+#485=CARTESIAN_POINT('',(31.333333333333332,-10.666666666666666,0.0));
+#486=CARTESIAN_POINT('',(30.666666666666668,-15.333333333333334,0.0));
+#487=B_SPLINE_CURVE_WITH_KNOTS('',3,(#12,#485,#486,#16),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.);
+#488=EDGE_CURVE('',#28,#32,#487,.T.);
+#489=CARTESIAN_POINT('',(0.0,-6.0,32.0));
+#490=CARTESIAN_POINT('',(0.0,-10.666666666666666,31.333333333333332));
+#491=CARTESIAN_POINT('',(0.0,-15.333333333333334,30.666666666666668));
+#492=CARTESIAN_POINT('',(0.0,-20.0,30.0));
+#493=CARTESIAN_POINT('',(-4.4,-6.0,32.0));
+#494=CARTESIAN_POINT('',(-4.308333333333334,-10.666666666666666,31.333333333333332));
+#495=CARTESIAN_POINT('',(-4.216666666666667,-15.333333333333334,30.666666666666668));
+#496=CARTESIAN_POINT('',(-4.125,-20.0,30.0));
+#497=CARTESIAN_POINT('',(-17.0,-6.0,29.3));
+#498=CARTESIAN_POINT('',(-16.645833333333332,-10.666666666666666,28.689583333333335));
+#499=CARTESIAN_POINT('',(-16.291666666666668,-15.333333333333334,28.079166666666666));
+#500=CARTESIAN_POINT('',(-15.9375,-20.0,27.46875));
+#501=CARTESIAN_POINT('',(-29.3,-6.0,17.0));
+#502=CARTESIAN_POINT('',(-28.689583333333335,-10.666666666666666,16.645833333333332));
+#503=CARTESIAN_POINT('',(-28.079166666666666,-15.333333333333334,16.291666666666668));
+#504=CARTESIAN_POINT('',(-27.46875,-20.0,15.9375));
+#505=CARTESIAN_POINT('',(-32.0,-6.0,4.4));
+#506=CARTESIAN_POINT('',(-31.333333333333332,-10.666666666666666,4.308333333333334));
+#507=CARTESIAN_POINT('',(-30.666666666666668,-15.333333333333334,4.216666666666667));
+#508=CARTESIAN_POINT('',(-30.0,-20.0,4.125));
+#509=CARTESIAN_POINT('',(-32.0,-6.0,0.0));
+#510=CARTESIAN_POINT('',(-31.333333333333332,-10.666666666666666,0.0));
+#511=CARTESIAN_POINT('',(-30.666666666666668,-15.333333333333334,0.0));
+#512=CARTESIAN_POINT('',(-30.0,-20.0,0.0));
+#513=B_SPLINE_SURFACE_WITH_KNOTS('',3,3,((#489,#490,#491,#492),(#493,#494,#495,#496),(#497,#498,#499,#500),(#501,#502,#503,#504),(#505,#506,#507,#508),(#509,#510,#511,#512)),.UNSPECIFIED.,.F.,.F.,.F.,(4,1,1,4),(4,4),(0.,.25,.75,1.),(0.,1.),.UNSPECIFIED.);
+#514=ORIENTED_EDGE('',*,*,#86,.T.);
+#515=ORIENTED_EDGE('',*,*,#480,.T.);
+#516=ORIENTED_EDGE('',*,*,#110,.F.);
+#517=ORIENTED_EDGE('',*,*,#476,.F.);
+#518=EDGE_LOOP('',(#514,#515,#516,#517));
+#519=FACE_OUTER_BOUND('',#518,.T.);
+#520=ADVANCED_FACE('',(#519),#513,.T.);
+#521=CARTESIAN_POINT('',(-32.0,-6.0,0.0));
+#522=CARTESIAN_POINT('',(-31.333333333333332,-10.666666666666666,0.0));
+#523=CARTESIAN_POINT('',(-30.666666666666668,-15.333333333333334,0.0));
+#524=CARTESIAN_POINT('',(-30.0,-20.0,0.0));
+#525=CARTESIAN_POINT('',(-32.0,-6.0,-4.4));
+#526=CARTESIAN_POINT('',(-31.333333333333332,-10.666666666666666,-4.308333333333334));
+#527=CARTESIAN_POINT('',(-30.666666666666668,-15.333333333333334,-4.216666666666667));
+#528=CARTESIAN_POINT('',(-30.0,-20.0,-4.125));
+#529=CARTESIAN_POINT('',(-29.3,-6.0,-17.0));
+#530=CARTESIAN_POINT('',(-28.689583333333335,-10.666666666666666,-16.645833333333332));
+#531=CARTESIAN_POINT('',(-28.079166666666666,-15.333333333333334,-16.291666666666668));
+#532=CARTESIAN_POINT('',(-27.46875,-20.0,-15.9375));
+#533=CARTESIAN_POINT('',(-17.0,-6.0,-29.3));
+#534=CARTESIAN_POINT('',(-16.645833333333332,-10.666666666666666,-28.689583333333335));
+#535=CARTESIAN_POINT('',(-16.291666666666668,-15.333333333333334,-28.079166666666666));
+#536=CARTESIAN_POINT('',(-15.9375,-20.0,-27.46875));
+#537=CARTESIAN_POINT('',(-4.4,-6.0,-32.0));
+#538=CARTESIAN_POINT('',(-4.308333333333334,-10.666666666666666,-31.333333333333332));
+#539=CARTESIAN_POINT('',(-4.216666666666667,-15.333333333333334,-30.666666666666668));
+#540=CARTESIAN_POINT('',(-4.125,-20.0,-30.0));
+#541=CARTESIAN_POINT('',(0.0,-6.0,-32.0));
+#542=CARTESIAN_POINT('',(0.0,-10.666666666666666,-31.333333333333332));
+#543=CARTESIAN_POINT('',(0.0,-15.333333333333334,-30.666666666666668));
+#544=CARTESIAN_POINT('',(0.0,-20.0,-30.0));
+#545=B_SPLINE_SURFACE_WITH_KNOTS('',3,3,((#521,#522,#523,#524),(#525,#526,#527,#528),(#529,#530,#531,#532),(#533,#534,#535,#536),(#537,#538,#539,#540),(#541,#542,#543,#544)),.UNSPECIFIED.,.F.,.F.,.F.,(4,1,1,4),(4,4),(0.,.25,.75,1.),(0.,1.),.UNSPECIFIED.);
+#546=ORIENTED_EDGE('',*,*,#92,.T.);
+#547=ORIENTED_EDGE('',*,*,#484,.T.);
+#548=ORIENTED_EDGE('',*,*,#116,.F.);
+#549=ORIENTED_EDGE('',*,*,#480,.F.);
+#550=EDGE_LOOP('',(#546,#547,#548,#549));
+#551=FACE_OUTER_BOUND('',#550,.T.);
+#552=ADVANCED_FACE('',(#551),#545,.T.);
+#553=CARTESIAN_POINT('',(0.0,-6.0,-32.0));
+#554=CARTESIAN_POINT('',(0.0,-10.666666666666666,-31.333333333333332));
+#555=CARTESIAN_POINT('',(0.0,-15.333333333333334,-30.666666666666668));
+#556=CARTESIAN_POINT('',(0.0,-20.0,-30.0));
+#557=CARTESIAN_POINT('',(4.4,-6.0,-32.0));
+#558=CARTESIAN_POINT('',(4.308333333333334,-10.666666666666666,-31.333333333333332));
+#559=CARTESIAN_POINT('',(4.216666666666667,-15.333333333333334,-30.666666666666668));
+#560=CARTESIAN_POINT('',(4.125,-20.0,-30.0));
+#561=CARTESIAN_POINT('',(17.0,-6.0,-29.3));
+#562=CARTESIAN_POINT('',(16.645833333333332,-10.666666666666666,-28.689583333333335));
+#563=CARTESIAN_POINT('',(16.291666666666668,-15.333333333333334,-28.079166666666666));
+#564=CARTESIAN_POINT('',(15.9375,-20.0,-27.46875));
+#565=CARTESIAN_POINT('',(29.3,-6.0,-17.0));
+#566=CARTESIAN_POINT('',(28.689583333333335,-10.666666666666666,-16.645833333333332));
+#567=CARTESIAN_POINT('',(28.079166666666666,-15.333333333333334,-16.291666666666668));
+#568=CARTESIAN_POINT('',(27.46875,-20.0,-15.9375));
+#569=CARTESIAN_POINT('',(32.0,-6.0,-4.4));
+#570=CARTESIAN_POINT('',(31.333333333333332,-10.666666666666666,-4.308333333333334));
+#571=CARTESIAN_POINT('',(30.666666666666668,-15.333333333333334,-4.216666666666667));
+#572=CARTESIAN_POINT('',(30.0,-20.0,-4.125));
+#573=CARTESIAN_POINT('',(32.0,-6.0,0.0));
+#574=CARTESIAN_POINT('',(31.333333333333332,-10.666666666666666,0.0));
+#575=CARTESIAN_POINT('',(30.666666666666668,-15.333333333333334,0.0));
+#576=CARTESIAN_POINT('',(30.0,-20.0,0.0));
+#577=B_SPLINE_SURFACE_WITH_KNOTS('',3,3,((#553,#554,#555,#556),(#557,#558,#559,#560),(#561,#562,#563,#564),(#565,#566,#567,#568),(#569,#570,#571,#572),(#573,#574,#575,#576)),.UNSPECIFIED.,.F.,.F.,.F.,(4,1,1,4),(4,4),(0.,.25,.75,1.),(0.,1.),.UNSPECIFIED.);
+#578=ORIENTED_EDGE('',*,*,#98,.T.);
+#579=ORIENTED_EDGE('',*,*,#488,.T.);
+#580=ORIENTED_EDGE('',*,*,#122,.F.);
+#581=ORIENTED_EDGE('',*,*,#484,.F.);
+#582=EDGE_LOOP('',(#578,#579,#580,#581));
+#583=FACE_OUTER_BOUND('',#582,.T.);
+#584=ADVANCED_FACE('',(#583),#577,.T.);
+#585=CARTESIAN_POINT('',(32.0,-6.0,0.0));
+#586=CARTESIAN_POINT('',(31.333333333333332,-10.666666666666666,0.0));
+#587=CARTESIAN_POINT('',(30.666666666666668,-15.333333333333334,0.0));
+#588=CARTESIAN_POINT('',(30.0,-20.0,0.0));
+#589=CARTESIAN_POINT('',(32.0,-6.0,4.4));
+#590=CARTESIAN_POINT('',(31.333333333333332,-10.666666666666666,4.308333333333334));
+#591=CARTESIAN_POINT('',(30.666666666666668,-15.333333333333334,4.216666666666667));
+#592=CARTESIAN_POINT('',(30.0,-20.0,4.125));
+#593=CARTESIAN_POINT('',(29.3,-6.0,17.0));
+#594=CARTESIAN_POINT('',(28.689583333333335,-10.666666666666666,16.645833333333332));
+#595=CARTESIAN_POINT('',(28.079166666666666,-15.333333333333334,16.291666666666668));
+#596=CARTESIAN_POINT('',(27.46875,-20.0,15.9375));
+#597=CARTESIAN_POINT('',(17.0,-6.0,29.3));
+#598=CARTESIAN_POINT('',(16.645833333333332,-10.666666666666666,28.689583333333335));
+#599=CARTESIAN_POINT('',(16.291666666666668,-15.333333333333334,28.079166666666666));
+#600=CARTESIAN_POINT('',(15.9375,-20.0,27.46875));
+#601=CARTESIAN_POINT('',(4.4,-6.0,32.0));
+#602=CARTESIAN_POINT('',(4.308333333333334,-10.666666666666666,31.333333333333332));
+#603=CARTESIAN_POINT('',(4.216666666666667,-15.333333333333334,30.666666666666668));
+#604=CARTESIAN_POINT('',(4.125,-20.0,30.0));
+#605=CARTESIAN_POINT('',(0.0,-6.0,32.0));
+#606=CARTESIAN_POINT('',(0.0,-10.666666666666666,31.333333333333332));
+#607=CARTESIAN_POINT('',(0.0,-15.333333333333334,30.666666666666668));
+#608=CARTESIAN_POINT('',(0.0,-20.0,30.0));
+#609=B_SPLINE_SURFACE_WITH_KNOTS('',3,3,((#585,#586,#587,#588),(#589,#590,#591,#592),(#593,#594,#595,#596),(#597,#598,#599,#600),(#601,#602,#603,#604),(#605,#606,#607,#608)),.UNSPECIFIED.,.F.,.F.,.F.,(4,1,1,4),(4,4),(0.,.25,.75,1.),(0.,1.),.UNSPECIFIED.);
+#610=ORIENTED_EDGE('',*,*,#104,.T.);
+#611=ORIENTED_EDGE('',*,*,#476,.T.);
+#612=ORIENTED_EDGE('',*,*,#128,.F.);
+#613=ORIENTED_EDGE('',*,*,#488,.F.);
+#614=EDGE_LOOP('',(#610,#611,#612,#613));
+#615=FACE_OUTER_BOUND('',#614,.T.);
+#616=ADVANCED_FACE('',(#615),#609,.T.);
+#617=CARTESIAN_POINT('',(0.0,4.0,0.0));
+#618=DIRECTION('',(0.,1.,0.));
+#619=DIRECTION('',(1.,0.,0.));
+#620=AXIS2_PLACEMENT_3D('',#617,#618,#619);
+#621=PLANE('',#620);
+#622=ORIENTED_EDGE('',*,*,#56,.F.);
+#623=ORIENTED_EDGE('',*,*,#50,.F.);
+#624=ORIENTED_EDGE('',*,*,#44,.F.);
+#625=ORIENTED_EDGE('',*,*,#38,.F.);
+#626=EDGE_LOOP('',(#622,#623,#624,#625));
+#627=FACE_OUTER_BOUND('',#626,.T.);
+#628=ADVANCED_FACE('',(#627),#621,.T.);
+#629=CARTESIAN_POINT('',(0.0,-20.0,0.0));
+#630=DIRECTION('',(0.,-1.,0.));
+#631=DIRECTION('',(1.,0.,0.));
+#632=AXIS2_PLACEMENT_3D('',#629,#630,#631);
+#633=PLANE('',#632);
+#634=ORIENTED_EDGE('',*,*,#110,.T.);
+#635=ORIENTED_EDGE('',*,*,#116,.T.);
+#636=ORIENTED_EDGE('',*,*,#122,.T.);
+#637=ORIENTED_EDGE('',*,*,#128,.T.);
+#638=EDGE_LOOP('',(#634,#635,#636,#637));
+#639=FACE_OUTER_BOUND('',#638,.T.);
+#640=ADVANCED_FACE('',(#639),#633,.T.);
+#641=CLOSED_SHELL('',(#176,#208,#240,#272,#340,#384,#428,#472,#520,#552,#584,#616,#628,#640));
+#642=MANIFOLD_SOLID_BREP('Original curved flare',#641);
+#643=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));
+#644=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));
+#645=(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT());
+#646=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-6),#643,'','');
+#647=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#646))GLOBAL_UNIT_ASSIGNED_CONTEXT((#643,#644,#645))REPRESENTATION_CONTEXT('',''));
+#648=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#642),#647);
+ENDSEC;
+END-ISO-10303-21;
+"#;
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"corner": [-50, -16, -50], "length": 100, "width": 16, "height": 100, "body_name": "Panel"})).unwrap();
+    s.execute(
+        "timeline.add",
+        &json!({"feature": {
+            "type": "import", "name": "Tool", "file": "synthetic.step", "body_names": ["Tool"], "step": step
+        }}),
+    )
+    .unwrap();
+    let tool = s.model.state().body("Tool").unwrap().body.clone();
+    assert_eq!(tool.face_count(), 14);
+    assert!(tool.validity().is_empty(), "{:?}", tool.validity());
+    let tool_volume = volume(&s, "Tool");
+    assert!((tool_volume - 84632.0304045955).abs() < 0.05, "{tool_volume}");
+    let cut = s.execute("solid.combine", &json!({"target": "Panel", "tools": ["Tool"], "operation": "cut"}));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(cut.is_ok() && errors.is_empty(), "cut: {cut:?}; feature errors: {errors:?}");
+    let panel = s.model.state().body("Panel").unwrap().body.clone();
+    assert!(panel.validity().is_empty(), "{:?}", panel.validity());
+    assert_eq!(panel.shell_count(), 1);
+    assert_eq!(s.model.state().bodies.len(), 1);
+    let remaining = volume(&s, "Panel");
+    assert!((remaining - 106969.547419167).abs() < 0.05, "{remaining}");
+}
+
 /// Mirroring an open 5-face box across its open boundary plane with `combine: true` closes the
 /// shell into a watertight closed surface body (area 600, volume 0, 1 shell, 0 open edges)
 /// instead of failing with `portable B-rep: shell count`; `surface.stitch` then turns it into a
@@ -6224,6 +7325,191 @@ fn mirror_combine_open_tube_stays_open() {
     assert_eq!(mb.body.face_count(), 4);
     let m = solidcraft_kernel::measure(&mb.body).unwrap();
     assert!((m.area - 400.0).abs() < 1e-4, "area={}", m.area);
+}
+
+/// The can of #35984: radius 10, z from -20 to 0 (XZ's own y runs down), its bottom, wall and top
+/// turned all the way about Z by Surface Revolve, a surface body that closes on itself; with the
+/// flat square `Knife` of side 30 across it at z = -8.
+fn closed_can_and_knife() -> Session {
+    let mut s = crate::session();
+    let mut run = |cmd: &str, p: serde_json::Value| s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+    run("sketch.create", json!({"plane": "XZ", "name": "S"}));
+    run("sketch.line", json!({"points": [[0, 0], [10, 0], [10, 20], [0, 20]]}));
+    run("sketch.finish", json!({}));
+    run("surface.revolve", json!({"sketch": "S", "axis": "Z", "curves": ["l1", "l2", "l3"], "body_name": "Can"}));
+    run("sketch.create", json!({"plane": "XY", "offset": -8, "name": "K"}));
+    run("sketch.rectangle.two_point", json!({"p0": [-15, -15], "p1": [15, 15]}));
+    run("sketch.finish", json!({}));
+    run("surface.patch", json!({"sketch": "K", "body_name": "Knife"}));
+    assert!(s.model.state().body("Can").unwrap().is_closed_sheet());
+    s
+}
+
+/// Body `name`'s area, face count and whether it is an open surface body.
+fn sheet_of(s: &Session, name: &str) -> (f64, usize, bool) {
+    let state = s.model.state();
+    let b = state.body(name).unwrap_or_else(|| panic!("no body {name}"));
+    (solidcraft_kernel::measure(&b.body).unwrap().area, b.body.face_count(), b.is_surface() && !b.is_closed_sheet())
+}
+
+/// Surface Trim cuts a surface that closes on itself by a whole surface body and in a mutual trim
+/// (#35984). The can's top and 8 of its wall are 100π + 2π·10·8 = 260π, the rest 340π; the square
+/// keeps the disc inside the can, 100π, or the 900 - 100π round it. The trim saves and opens
+/// again, and undoes. Sewn, the 260π and the disc close a solid of 100π·8 = 800π.
+#[test]
+fn a_whole_surface_trims_a_closed_revolved_surface() {
+    use std::f64::consts::PI;
+    let mut s = closed_can_and_knife();
+    let near = |got: (f64, usize, bool), want: f64, faces: usize, what: &str| {
+        assert!((got.0 - want).abs() < want * 1e-9, "{what}: {} vs {want}", got.0);
+        assert_eq!((got.1, got.2), (faces, true), "{what}");
+    };
+    for (keep, want) in [([5, 0, 0], 260.0 * PI), ([5, 0, -20], 340.0 * PI)] {
+        s.execute("surface.trim", &json!({"body": "Can", "tool": {"body": "Knife"}, "keep": keep})).unwrap();
+        near(sheet_of(&s, "Can"), want, 2, "by the whole sheet");
+        near(sheet_of(&s, "Knife"), 900.0, 1, "the cutting sheet stays");
+        let again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        near(sheet_of(&again, "Can"), want, 2, "opened again");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.model.state().body("Can").unwrap().is_closed_sheet(), "undone");
+    }
+    // Every piece kept, the can still closes: the closed surface body it was, its wall in two.
+    s.execute("surface.trim", &json!({"body": "Can", "tool": {"body": "Knife"}, "keep": [[5, 0, 0], [5, 0, -20]]})).unwrap();
+    {
+        let state = s.model.state();
+        let whole = state.body("Can").unwrap();
+        assert!(whole.is_closed_sheet() && !whole.body.is_surface() && whole.body.face_count() == 4);
+        let area = solidcraft_kernel::measure(&whole.body).unwrap().area;
+        assert!((area - 600.0 * PI).abs() < 600.0 * PI * 1e-9, "{area}");
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    for (keep, keep_with, can, knife) in
+        [([5, 0, 0], [1, 1, -8], 260.0 * PI, 100.0 * PI), ([5, 0, -20], [14, 14, -8], 340.0 * PI, 900.0 - 100.0 * PI)]
+    {
+        for with in [json!({"with": "Knife", "keep_with": keep_with}), json!({"with": ["Knife"], "keep_with": [keep_with]})] {
+            let mut p = with.clone();
+            p["body"] = json!("Can");
+            p["keep"] = json!(keep);
+            s.execute("surface.trim", &p).unwrap();
+            near(sheet_of(&s, "Can"), can, 2, "mutual, the can");
+            near(sheet_of(&s, "Knife"), knife, 1, "mutual, the square");
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+    }
+    s.execute("surface.trim", &json!({"body": "Knife", "keep": [1, 1, -8], "with": "Can", "keep_with": [5, 0, 0], "stitch": true})).unwrap();
+    let state = s.model.state();
+    let sewn = state.body("Knife").unwrap();
+    assert!(state.body("Can").is_none() && sewn.is_closed(), "sewn closed");
+    let volume = solidcraft_kernel::measure(&sewn.body).unwrap().volume;
+    assert!((volume - 800.0 * PI).abs() < 800.0 * PI * 1e-9, "{volume}");
+}
+
+/// A mutual trim of three takes a closed surface too: the can, the flat square at z = -8 and an
+/// upright one at x = 0 that stands on it. The can keeps half its top and half of 8 of its wall,
+/// 50π + 80π = 130π, the flat square half its disc inside, 50π, and the upright one the 20 by 8
+/// inside the can, 160.
+#[test]
+fn a_mutual_trim_of_three_takes_a_closed_revolved_surface() {
+    let mut s = closed_can_and_knife();
+    s.execute("sketch.create", &json!({"plane": "YZ", "name": "U"})).unwrap();
+    s.execute("sketch.rectangle.two_point", &json!({"p0": [-30, -8], "p1": [30, 30]})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    s.execute("surface.patch", &json!({"sketch": "U", "body_name": "Upright"})).unwrap();
+    let trim = json!({"body": "Can", "keep": [5, 0, 0], "with": ["Knife", "Upright"], "keep_with": [[5, 1, -8], [0, 1, -4]]});
+    s.execute("surface.trim", &trim).unwrap();
+    let pi = std::f64::consts::PI;
+    for (name, want) in [("Can", 130.0 * pi), ("Knife", 50.0 * pi), ("Upright", 160.0)] {
+        let (area, _, open) = sheet_of(&s, name);
+        assert!((area - want).abs() < want * 1e-9 && open, "{name}: {area} vs {want}");
+    }
+}
+
+/// One surface body of several shells, some closed, is trimmed again and again (#35984). Two cans
+/// of radius 10 and height 20 on one axis are 600π each; the first cut at z = -8 keeps 260π and the
+/// other stays closed, written to STEP as the solid the kernel holds, as an uncut can is. Cut
+/// again, the other one keeps its top and 10 of its wall, 300π, and the first its top and 5, 200π.
+/// The same with the second can made without its top, 500π, and the first closed from the start.
+#[test]
+fn a_surface_of_open_and_closed_shells_is_trimmed_again() {
+    let pi = std::f64::consts::PI;
+    let (top, other) = (json!([5, 0, 0]), json!([10, 0, -31]));
+    for (points, curves, faces, whole) in [
+        (json!([[0, 30], [10, 30], [10, 50], [0, 50]]), json!(["l1", "l2", "l3", "l4", "l5", "l6"]), 3, 600.0 * pi),
+        (json!([[10, 30], [10, 50], [0, 50]]), json!(["l1", "l2", "l3", "l4", "l5"]), 2, 500.0 * pi),
+    ] {
+        let mut s = crate::session();
+        let mut run = |cmd: &str, p: serde_json::Value| s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+        run("sketch.create", json!({"plane": "XZ", "name": "S"}));
+        run("sketch.line", json!({"points": [[0, 0], [10, 0], [10, 20], [0, 20]]}));
+        run("sketch.line", json!({"points": points}));
+        run("sketch.finish", json!({}));
+        run("surface.revolve", json!({"sketch": "S", "axis": "Z", "curves": curves, "body_name": "Can"}));
+        for (z, name) in [(-8, "First"), (-40, "Second"), (-5, "Third")] {
+            run("sketch.create", json!({"plane": "XY", "offset": z, "name": format!("S{name}")}));
+            run("sketch.rectangle.two_point", json!({"p0": [-15, -15], "p1": [15, 15]}));
+            run("sketch.finish", json!({}));
+            run("surface.patch", json!({"sketch": format!("S{name}"), "body_name": name}));
+        }
+        let near = |s: &Session, want: f64, count: usize, what: &str| {
+            let (area, got, open) = sheet_of(s, "Can");
+            assert!((area - want).abs() < want * 1e-9 && got == count && open, "{what}: {area} vs {want}, {got} faces");
+        };
+        s.execute("surface.trim", &json!({"body": "Can", "tool": {"body": "First"}, "keep": [top, other]})).unwrap();
+        near(&s, 260.0 * pi + whole, 2 + faces, "the first cut");
+        let step = solidcraft_kernel::step_export(&[&s.model.state().body("Can").unwrap().body], "SolidCraft").unwrap();
+        assert_eq!(step.matches("ADVANCED_FACE(").count(), 2 + faces, "every face is written");
+        assert_eq!(step.matches("MANIFOLD_SOLID_BREP(").count(), usize::from(faces == 3));
+        // The second can's top (where it has one) and 10 of its wall, by the whole sheet and in a mutual trim.
+        let left = 200.0 * pi + if faces == 3 { 100.0 * pi } else { 0.0 };
+        for trim in [
+            json!({"body": "Can", "tool": {"body": "Second"}, "keep": [top, other]}),
+            json!({"body": "Can", "keep": [top, other], "with": "Second", "keep_with": [1, 1, -40]}),
+        ] {
+            s.execute("surface.trim", &trim).unwrap();
+            near(&s, 260.0 * pi + left, 1 + faces, "the other can");
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        s.execute("surface.trim", &json!({"body": "Can", "tool": {"body": "Third"}, "keep": [top, other]})).unwrap();
+        near(&s, 200.0 * pi + whole, 2 + faces, "the first can again");
+    }
+}
+
+/// A solid is still no surface to trim: as the body to cut, as the cutting body and on either side
+/// of a mutual trim it is refused by name, and the design is left as it was. A saved trim whose
+/// surface an earlier edit closes into a solid is refused in the rebuild, and the solid stays: the
+/// can's Stitch, given its missing lid, makes 100π·20 = 2000π.
+#[test]
+fn a_trim_by_a_whole_surface_refuses_solids() {
+    let mut s = closed_can_and_knife();
+    s.execute("solid.box", &json!({"corner": [-5, -5, -12], "length": 10, "width": 10, "height": 8, "operation": "new", "body_name": "Box"}))
+        .unwrap();
+    let before = s.doc.to_json();
+    for (p, says) in [
+        (json!({"body": "Box", "tool": {"body": "Knife"}, "keep": [0, 0, -4]}), "`Box` is a solid"),
+        (json!({"body": "Knife", "tool": {"body": "Box"}, "keep": [0, 0, -8]}), "takes two surface bodies"),
+        (json!({"body": "Knife", "keep": [0, 0, -8], "with": "Box", "keep_with": [0, 0, -4]}), "`Box` is a solid"),
+        (json!({"body": "Can", "keep": [5, 0, 0], "with": ["Knife", "Box"], "keep_with": [[0, 0, -8], [0, 0, -4]]}), "`Box` is a solid"),
+    ] {
+        let e = s.execute("surface.trim", &p).unwrap_err().to_string();
+        assert!(e.contains(says), "{p}: {e}");
+        assert_eq!(s.doc.to_json(), before, "{p}: the design is as it was");
+    }
+
+    let mut s = closed_can_and_knife();
+    for (curve, name) in [("l1", "Top"), ("l2", "Wall"), ("l3", "Lid")] {
+        s.execute("surface.revolve", &json!({"sketch": "S", "axis": "Z", "curves": [curve], "body_name": name})).unwrap();
+    }
+    s.execute("surface.stitch", &json!({"bodies": ["Top", "Wall"], "name": "Join", "allow_open": true})).unwrap();
+    s.execute("surface.trim", &json!({"body": "Top", "tool": {"body": "Knife"}, "keep": [5, 0, 0], "name": "Cut"})).unwrap();
+    let want = 260.0 * std::f64::consts::PI;
+    assert!((sheet_of(&s, "Top").0 - want).abs() < want * 1e-9, "{}", sheet_of(&s, "Top").0);
+    let closed = json!({"feature": "Join", "command": "surface.stitch", "params": {"bodies": ["Top", "Wall", "Lid"], "allow_open": true}});
+    s.execute("timeline.redefine", &closed).unwrap();
+    let cut = s.doc.find_feature("Cut").unwrap().id;
+    let error = s.model.results.iter().find(|r| r.id == cut).and_then(|r| r.error.clone());
+    assert!(error.as_ref().is_some_and(|e| e.contains("`Top` is a solid")), "{error:?}");
+    let volume = solidcraft_kernel::measure(&s.model.state().body("Top").unwrap().body).unwrap().volume;
+    assert!((volume - 2000.0 * std::f64::consts::PI).abs() < 1e-5, "{volume}");
 }
 
 /// Circular pattern of an open 5-face box (`join: true`, 2 copies over 360 deg around Z) closes
@@ -6503,4 +7789,361 @@ fn feature_body_selection_split_tool_body_features() {
     let saved = serde_json::to_string(&*s.doc).unwrap();
     let loaded = solidcraft_doc::format::read(&saved).unwrap();
     assert_eq!(loaded.feature(feat_only_id).unwrap().kind.feature_body_ids(), vec![solidcraft_doc::FeatureId(pat_id)]);
+}
+
+/// #29630: a cylinder along X whose lowest line passes within 0.0001 mm of a triangular prism's
+/// sloping bottom face. At Ø15.1 the slit it leaves there ends in a tip of radius
+/// 7.55 * 0.0002 / 4.7862 = 3.15e-4 mm, and the cut was refused ("Bad CurveCusp"); 0.01 mm either
+/// side it was made. All three are made, and each leaves the closed form's volume.
+#[test]
+fn a_cylinder_grazing_a_triangular_prisms_planar_face_cuts() {
+    // The section's corners: bottom left, bottom right, and right.
+    let (a, b, c) = ([-2.3934, -7.5499], [2.3928, -7.5501], [8.2373, -3.7476]);
+    // The cylinder ends at x = -16 + 22.5, inside the prism.
+    let end = 6.5;
+    // What is left: the area times 100, less the integral of 2 sqrt(r^2 - y^2) over the part of
+    // the section with x < 6.5 and |y| < r. F(y) = y sqrt(r^2 - y^2) + r^2 asin(y / r) is that
+    // integrand's antiderivative (constant below -r) and H(y) is F's, so a side y(x) of slope m
+    // gives the integral of F(y(x)) dx as (H(y1) - H(y0)) / m: the top side's less the two below.
+    let left = |r: f64| {
+        let h = |y: f64| {
+            let s = y.max(-r);
+            let w = (r * r - s * s).max(0.0).sqrt();
+            let below = (y - s) * -std::f64::consts::FRAC_PI_2 * r * r;
+            -w * w * w / 3.0 + r * r * (s * (s / r).det_asin() + w) + below
+        };
+        let side = |p: [f64; 2], q: [f64; 2], x1: f64| {
+            let m = (q[1] - p[1]) / (q[0] - p[0]);
+            (h(p[1] + m * (x1 - p[0])) - h(p[1])) / m
+        };
+        let area = ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) / 2.0;
+        area * 100.0 - (side(a, c, end) - side(a, b, b[0]) - side(b, c, end))
+    };
+    // The same closed form at 50 digits.
+    for (diameter, want) in [(15.09, 846.305986729093), (15.1, 846.063239004219), (15.11, 845.828677824611)] {
+        // In f64 the bottom side's slope of 4.2e-5 divides a difference of terms near 700, each
+        // rounded by about 1e-13: the closed form holds to about 1e-7 here.
+        assert!((left(diameter / 2.0) - want).abs() < 1e-6, "diameter {diameter}: {} vs {want}", left(diameter / 2.0));
+        let mut s = crate::session();
+        for (command, params) in [
+            ("sketch.create", json!({"plane": "XY", "name": "Section"})),
+            ("sketch.line", json!({"points": [c, a, b], "closed": true})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "Section", "profiles": [0], "distance": 100, "direction": "symmetric", "body_name": "Prism"})),
+            (
+                "solid.cylinder",
+                json!({"diameter": diameter, "height": 22.5, "base": [-16, 0, 25], "axis": [1, 0, 0], "operation": "cut", "targets": ["Prism"]}),
+            ),
+        ] {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("diameter {diameter}, {command}: {e}"));
+        }
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "diameter {diameter}");
+        let body = &state.body("Prism").unwrap().body;
+        assert!(body.validity().is_empty(), "diameter {diameter}: {:?}", body.validity());
+        assert_eq!(body.shell_count(), 1, "diameter {diameter}");
+        solidcraft_kernel::check_kept(body).unwrap_or_else(|e| panic!("diameter {diameter}: {e}"));
+        let got = volume(&s, "Prism");
+        assert!((got - want).abs() < 1e-6, "diameter {diameter}: {got} vs {want}");
+    }
+}
+
+/// Runs `op` between a plate and a box flush with its lower side, and gives the total volume of
+/// the bodies left. The plate, `height` thick, lies between y 3 and the cubic spline through
+/// `points` (its control polygon, on uniform knots 1 apart, with x running evenly); the box has a
+/// face on y = 0 and lies below it, or above it (`above`). `turned` turns both about a skew axis.
+fn spline_plate_and_flush_box(points: &[[f64; 2]], height: f64, above: bool, turned: bool, op: &str) -> f64 {
+    let inner = points.len() - 3;
+    let knots: Vec<f64> = [0; 3].into_iter().chain(0..=inner).chain([inner; 3]).map(|k| k as f64).collect();
+    spline_plate_and_box(points, 3, &knots, 3.0, height, above, turned, op)
+}
+
+/// [`spline_plate_and_flush_box`] with the spline of any degree and knots, the plate reaching up
+/// to y `top` and the box as deep.
+#[allow(clippy::too_many_arguments)]
+fn spline_plate_and_box(points: &[[f64; 2]], degree: usize, knots: &[f64], top: f64, height: f64, above: bool, turned: bool, op: &str) -> f64 {
+    let (first, last) = (points[0], points[points.len() - 1]);
+    let (y, width) = if above { (0.0, top + 1.0) } else { (-top, top) };
+    let mut s = crate::session();
+    for (command, params) in [
+        ("sketch.create", json!({"plane": "XY"})),
+        ("sketch.spline.control_knots", json!({"points": points, "degree": degree, "knots": knots})),
+        ("sketch.line", json!({"points": [first, [first[0], top], [last[0], top], last]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"distance": height, "body_name": "Plate"})),
+        (
+            "solid.box",
+            json!({"corner": [first[0] - 1.0, y, -1], "length": last[0] - first[0] + 2.0, "width": width, "height": height + 2.0, "operation": "new_body", "body_name": "Box"}),
+        ),
+    ] {
+        s.execute(command, &params).unwrap();
+    }
+    if turned {
+        s.execute("solid.move", &json!({"bodies": ["Plate", "Box"], "axis": [1, 2, 3], "angle": "37 deg"})).unwrap();
+    }
+    let (target, tool, op) = if op == "box minus plate" { ("Box", "Plate", "cut") } else { ("Plate", "Box", op) };
+    s.execute("solid.combine", &json!({"target": target, "tools": [tool], "operation": op})).unwrap();
+    let state = s.model.state();
+    state
+        .bodies
+        .iter()
+        .map(|b| {
+            assert!(b.body.validity().is_empty(), "{:?}", b.body.validity());
+            solidcraft_kernel::measure(&b.body).unwrap().volume
+        })
+        .sum()
+}
+
+/// #36480: a spline side that runs along the box's face for part of its length (four or more
+/// control points in a row on y = 0) and leaves it with equal curvature was read as touching the
+/// face along a line, and the combine was refused. The areas are exact integrals of the cubic
+/// pieces, y dx, none of them measured from a body:
+/// - one flat side, the end bent down by control heights -1, -1: 181/120 below y = 0, and 3·7 above;
+/// - the issue's plate: 40.120833… in all, 1.8391885473894636 of it below y = 0 (that part's ends are
+///   roots of cubics, so it has no short closed form; the box above y = 0 leaves the same split).
+#[test]
+fn a_spline_side_partly_flush_with_the_tool_cuts_exactly() {
+    let near = |got: f64, want: f64, what: &str| assert!((got - want).abs() < 1e-6 * want, "{what}: {got} expected {want}");
+
+    let one_end: Vec<[f64; 2]> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, -1.0].iter().zip(0..).map(|(&y, x)| [f64::from(x), y]).collect();
+    let below = 181.0 / 120.0;
+    for (h, turned) in [(2.0, false), (2.0, true), (0.02, false)] {
+        let what = format!("one end, height {h}, turned {turned}");
+        near(spline_plate_and_flush_box(&one_end, h, false, turned, "cut"), 21.0 * h, &what);
+        near(spline_plate_and_flush_box(&one_end, h, false, turned, "intersect"), below * h, &what);
+        near(spline_plate_and_flush_box(&one_end, h, false, turned, "join"), 21.0 * h + 27.0 * (h + 2.0), &what);
+        near(spline_plate_and_flush_box(&one_end, h, false, turned, "box minus plate"), 27.0 * (h + 2.0) - below * h, &what);
+    }
+
+    let heights = [-1.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, -0.5, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let both_ends: Vec<[f64; 2]> = heights.iter().zip(0..).map(|(&y, x)| [f64::from(x), y]).collect();
+    // 3·13 less the integral of the spline's height
+    let (all, below) = (40.0 + 29.0 / 240.0, 1.839_188_547_389_463_6);
+    for (h, turned) in [(2.0, false), (2.0, true), (0.02, false)] {
+        let what = format!("the issue's plate, height {h}, turned {turned}");
+        near(spline_plate_and_flush_box(&both_ends, h, false, turned, "cut"), (all - below) * h, &what);
+        near(spline_plate_and_flush_box(&both_ends, h, false, turned, "intersect"), below * h, &what);
+        near(spline_plate_and_flush_box(&both_ends, h, false, turned, "box minus plate"), 45.0 * (h + 2.0) - below * h, &what);
+    }
+    near(spline_plate_and_flush_box(&both_ends, 2.0, true, false, "cut"), below * 2.0, "box on the other side");
+    near(spline_plate_and_flush_box(&both_ends, 2.0, true, false, "intersect"), (all - below) * 2.0, "box on the other side");
+
+    // flush along the whole side: the plate is the 7 x 3 rectangle, and the box only touches it
+    let whole: Vec<[f64; 2]> = (0..8).map(|x| [f64::from(x), 0.0]).collect();
+    near(spline_plate_and_flush_box(&whole, 2.0, false, false, "cut"), 42.0, "whole side");
+    near(spline_plate_and_flush_box(&whole, 2.0, false, false, "join"), 42.0 + 27.0 * 4.0, "whole side");
+}
+
+/// #36480: contacts one reading cannot settle. Closed forms: over `[-10, 10]` with knots at -0.05
+/// and 0.05 and only the end heights not 0, the side is `((|x| - 0.05) / 9.95)^3` times that end's
+/// height beyond the flat piece, 9.95 / 4 of area on each side; `a (x / 20)^4` over `[-20, 20]`
+/// has the area `8 a`.
+/// - A side that goes through the face with a short flat piece on the way was refused when that
+///   piece was read as coincident.
+/// - A true fourth-order touch on a large plate builds only when it is read as coincident, which
+///   0.69.0 always did: the combine is tried again with the other reading.
+#[test]
+fn a_spline_side_combines_whichever_way_its_contact_reads() {
+    let near = |got: f64, want: f64, what: &str| assert!((got - want).abs() < 1e-6 * want, "{what}: {got} expected {want}");
+
+    let knots = [-10.0, -10.0, -10.0, -10.0, -0.05, 0.05, 10.0, 10.0, 10.0, 10.0];
+    let quarter = 9.95 / 4.0;
+    for (ends, above, below) in [([1.0, -1.0], quarter, quarter), ([-1.0, 1.0], quarter, quarter), ([-1.0, -1.0], 0.0, 2.0 * quarter)] {
+        // the control points stand over the means of three knots in a row
+        let points: Vec<[f64; 2]> =
+            [ends[0], 0.0, 0.0, 0.0, 0.0, ends[1]].iter().enumerate().map(|(i, &y)| [knots[i + 1..i + 4].iter().sum::<f64>() / 3.0, y]).collect();
+        // (turned, a crossing is refused by every version so far)
+        for turned in [false, true].into_iter().take(if ends[0] == ends[1] { 2 } else { 1 }) {
+            let what = format!("ends {ends:?}, turned {turned}");
+            let run = |op| spline_plate_and_box(&points, 3, &knots, 15.0, 10.0, false, turned, op);
+            near(run("cut"), (300.0 - above) * 10.0, &what);
+            near(run("intersect"), below * 10.0, &what);
+            near(run("box minus plate"), 22.0 * 15.0 * 12.0 - below * 10.0, &what);
+        }
+    }
+
+    let knots = [-20.0, -20.0, -20.0, -20.0, -20.0, 20.0, 20.0, 20.0, 20.0, 20.0];
+    for (a, height, turned, op, want) in [
+        (-1.85, 20.0, true, "intersect", 8.0 * 1.85 * 20.0),
+        (-10.4, 20.0, false, "intersect", 8.0 * 10.4 * 20.0),
+        (0.774, 1.0, false, "cut", 1200.0 - 8.0 * 0.774),
+    ] {
+        let points: Vec<[f64; 2]> = [a, -a, a, -a, a].iter().zip(-2..).map(|(&y, i)| [10.0 * f64::from(i), y]).collect();
+        near(spline_plate_and_box(&points, 4, &knots, 30.0, height, false, turned, op), want, &format!("{op} {a}"));
+    }
+}
+
+/// #37283: two balls of radius 6 at the origin, A turned about Z, Y and Z again, each with the
+/// quarter a tall box takes beyond its corner on the Z axis cut away, then joined. A box turned
+/// `q` degrees takes the longitudes `q..q + 90`, so the join lacks only the longitudes both
+/// cuts take, `w` degrees of them: a wedge of the ball whose volume is `w / 360` of it.
+/// - quarters at 60 and 160 degrees: 60..150 and 160..250 do not meet, so the whole ball,
+///   4/3 pi 6^3 = 288 pi = 904.778684.
+/// - quarters at 45 and 120 degrees: 45..135 and 120..210 share 15 degrees, so
+///   288 pi (1 - 15 / 360) = 276 pi = 867.079572.
+/// - quarters at 75 and 160 degrees: 75..165 and 160..250 share 5 degrees, so
+///   288 pi (1 - 5 / 360) = 284 pi = 892.212314. These two build with the latitude taken from the
+///   height alone away from the poles.
+/// - quarters at 60 and 160, and 45 and 135 degrees, with other turns: the whole ball. These two
+///   build at the second try, with every latitude from the distance to the axis.
+#[test]
+fn turned_balls_cut_through_their_poles_join() {
+    for (turns, quarters, want) in [
+        ([90, 90, 40], [60, 160], 288.0),
+        ([210, 90, 200], [45, 120], 276.0),
+        ([300, 90, 150], [75, 160], 284.0),
+        ([300, 30, 150], [75, 160], 284.0),
+        ([240, 90, 150], [60, 160], 288.0),
+        ([300, 50, 200], [45, 135], 288.0),
+    ] {
+        let want = want * std::f64::consts::PI;
+        let mut s = crate::session();
+        let mut run = |command: &str, params: Value| {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("{turns:?} {command}: {e}"));
+        };
+        for name in ["A", "B"] {
+            run("solid.sphere", json!({"center": [0, 0, 0], "radius": 6, "operation": "new", "body_name": name}));
+        }
+        for (axis, angle) in [[0, 0, 1], [0, 1, 0], [0, 0, 1]].into_iter().zip(turns) {
+            run("solid.move", json!({"bodies": ["A"], "axis": axis, "origin": [0, 0, 0], "angle": format!("{angle} deg")}));
+        }
+        for ((body, tool), angle) in [("A", "QA"), ("B", "QB")].into_iter().zip(quarters) {
+            run("solid.box", json!({"corner": [0, 0, -40], "length": 60, "width": 60, "height": 80, "operation": "new", "body_name": tool}));
+            run("solid.move", json!({"bodies": [tool], "axis": [0, 0, 1], "origin": [0, 0, 0], "angle": format!("{angle} deg")}));
+            run("solid.combine", json!({"target": body, "tools": [tool], "operation": "cut"}));
+        }
+        run("solid.combine", json!({"target": "A", "tools": ["B"], "operation": "join"}));
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "{turns:?}");
+        for b in &state.bodies {
+            assert!(b.body.validity().is_empty(), "{turns:?}: {:?}", b.body.validity());
+        }
+        let got = volume(&s, "A");
+        assert!((got - want).abs() < 1e-6 * want, "{turns:?}: {got} expected {want}");
+    }
+}
+
+/// #37283: two balls of radius 120 at the origin, each turned from its own half circle and with a
+/// wedge of longitudes taken off by a prism along Z, then joined. A is turned about X and loses
+/// 270..360 degrees, B is turned about Z and loses 210..276.46618394499177, so the join lacks the
+/// longitudes both lose, 270..276.46618394499177: it is 4/3 pi 120^3 (1 - 6.46618394499177 / 360) =
+/// 7108219.1316. With the latitude taken from the height alone the join passed every check and had
+/// no positive volume; with every latitude from the distance to the axis it is right.
+#[test]
+fn a_ball_join_that_comes_out_without_a_volume_is_done_the_other_way() {
+    let (r, lost) = (120.0_f64, 6.466_183_944_991_77);
+    let mut s = crate::session();
+    let mut run = |command: &str, params: Value| {
+        s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+    };
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    let b_x = [-0.536_923_575_407_261_2, -0.843_630_887_397_968_1, 0.0];
+    for (name, x_dir, y_dir, axis, from, wide) in
+        [("A", [0.0, half, -half], [1.0, 0.0, 0.0], "X", 270.0, 90.0), ("B", b_x, [0.0, 0.0, 1.0], "Z", 210.0, 60.0 + lost)]
+    {
+        run("sketch.create", json!({"name": format!("P{name}"), "plane": {"origin": [0, 0, 0], "x_dir": x_dir, "y_dir": y_dir}}));
+        run("sketch.arc.three_point", json!({"start": [0, -r], "end": [0, r], "through": [r, 0]}));
+        run("sketch.line", json!({"points": [[0, r], [0, -r]], "infer": false}));
+        run("sketch.finish", json!({}));
+        run("solid.revolve", json!({"sketch": format!("P{name}"), "axis": axis, "angle": "360 deg", "operation": "new", "body_name": name}));
+        let mut points = vec![[0.0, 0.0]];
+        points.extend((0..=2).map(|k| {
+            let a = (from + wide * f64::from(k) / 2.0_f64).to_radians();
+            [1200.0 * cad_geom::det::cos(a), 1200.0 * cad_geom::det::sin(a)]
+        }));
+        points.push([0.0, 0.0]);
+        run("sketch.create", json!({"name": format!("W{name}"), "plane": {"origin": [0, 0, -600], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run("sketch.line", json!({"points": points, "infer": false}));
+        run("sketch.finish", json!({}));
+        run("solid.extrude", json!({"sketch": format!("W{name}"), "distance": 1600, "operation": "cut", "targets": [name]}));
+    }
+    run("solid.combine", json!({"target": "A", "tools": ["B"], "operation": "join"}));
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    assert!(state.bodies[0].body.validity().is_empty(), "{:?}", state.bodies[0].body.validity());
+    let want = 4.0 / 3.0 * std::f64::consts::PI * (r * r * r) * (1.0 - lost / 360.0);
+    let got = volume(&s, "A");
+    assert!((got - want).abs() < 1e-6 * want, "{got} expected {want}");
+}
+
+/// Opens the STEP text `file`, cuts the cylinder of radius `r` along `y` through (`x`, 5) and returns
+/// the volume of the one body left, and whether it is valid.
+fn imported_wall_drilled(name: &str, file: &str, x: f64, r: f64) -> (f64, bool) {
+    let path = std::env::temp_dir().join(format!("solidcraft-{name}-{}.step", std::process::id()));
+    std::fs::write(&path, file).unwrap();
+    let mut s = crate::session();
+    let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()}));
+    std::fs::remove_file(&path).unwrap();
+    opened.unwrap();
+    s.execute("solid.cylinder", &json!({"base": [x, -5, 5], "axis": [0, 1, 0], "radius": r, "height": 50, "operation": "cut"})).unwrap();
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.bodies[0].body;
+    (solidcraft_kernel::measure(body).unwrap().volume, body.validity().is_empty())
+}
+
+/// #37162: a wall imported as a cubic with two triple knots 2e-9 apart, and a hole across that
+/// place. The hole's rim turned a corner at each of the two, with a span too short to be a curve
+/// between them, and was refused. The wall is the same cubic without the extra knots: the part has
+/// 870.7 mm² under it, 10 mm thick, and the 4 mm hole takes the integral of its chord times the
+/// wall's height, 255.252736 mm³.
+#[test]
+fn a_hole_across_two_knots_a_hair_apart_in_an_imported_wall_is_cut() {
+    let wall = include_str!("../../../../examples/regressions/spline_wall_two_breaks_a_hair_apart.step");
+    let (volume, valid) = imported_wall_drilled("two-breaks", wall, 20.0, 2.0);
+    assert!(valid);
+    assert!((volume - (8707.0 - 255.252736)).abs() < 1e-5, "{volume}");
+}
+
+/// #37162: the same kind of wall with the strip between the two knots (8.3e-10 apart, 5.7e-7 mm) far
+/// faster than the wall on either side of it. One corner in place of the two would be a kink of the
+/// rim's trim there, which the check refuses, so the two stay and the hole is cut as before. The part
+/// under the wall has 7989.561931 mm³; the hole of radius 1.097 at x = 17.254 leaves 7913.565900 mm³
+/// (the integral of its chord times the wall's height).
+#[test]
+fn a_hole_across_two_knots_with_a_fast_strip_between_them_is_still_cut() {
+    let wall = include_str!("../../../../examples/regressions/spline_wall_two_breaks_fast_strip.step");
+    let (volume, _) = imported_wall_drilled("fast-strip", wall, 17.254, 1.097);
+    assert!((volume - 7913.565900279562).abs() < 1e-4, "{volume}");
+}
+
+/// #36830: two imported walls crossing where each has two triple knots a hair apart, the tool's pair
+/// 3e-6 mm beside the part's. A trace that has turned on the part's lines has to turn on both of the
+/// tool's: with those passed over, the strip between them was lost and the cut was refused. What is
+/// cut off and what is left add up to the part, 8707 mm³.
+#[test]
+fn two_imported_walls_crossing_where_both_have_two_knots_a_hair_apart_are_cut() {
+    let dir = std::env::temp_dir().join(format!("sc-walls-crossing-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (part, tool) = (dir.join("part.step"), dir.join("tool.step"));
+    let text = include_str!("../../../../examples/regressions/spline_walls_crossing_at_their_breaks_part.step");
+    std::fs::write(&part, text).unwrap();
+    let text = include_str!("../../../../examples/regressions/spline_walls_crossing_at_their_breaks_tool.step");
+    std::fs::write(&tool, text).unwrap();
+    let volume = |operation: &str| {
+        let mut s = crate::session();
+        s.execute("doc.open", &json!({"path": part.to_string_lossy()})).unwrap();
+        s.execute("file.insert_step", &json!({"path": tool.to_string_lossy()})).unwrap();
+        let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        let [target, tool] = &names[..] else { panic!("{names:?}") };
+        s.execute(
+            "solid.move",
+            &json!({
+                "bodies": [tool],
+                "axis": [0.9927123834179058, 0.05192531932538789, 0.10874688511262008],
+                "angle": "148.05858093884638 deg",
+                "origin": [20.25, 20.25, 5.0],
+                "translate": [-5.512120440225117e-07, 1.332567921166006e-06, 2.7117897395651046e-06],
+            }),
+        )
+        .unwrap();
+        s.execute("solid.combine", &json!({"target": target, "tools": [tool], "operation": operation})).unwrap();
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        solidcraft_kernel::measure(&state.bodies[0].body).unwrap().volume
+    };
+    let (left, off) = (volume("cut"), volume("intersect"));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(left > 0.0 && off > 0.0);
+    assert!((left + off - 8707.0).abs() < 1e-3, "{left} + {off}");
 }

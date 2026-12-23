@@ -163,7 +163,7 @@ pub(crate) fn blocker_of(extra: &serde_json::Map<String, Value>, inputs: &[crate
         Some("ui.fillet_groups_need_corner")
     } else if key("turn") == Some("swept") {
         Some("ui.fillet_groups_need_turn")
-    } else if crate::selection::items(inputs, 0).iter().any(|x| matches!(x, Sel::Face { .. })) {
+    } else if extra.contains_key("between_faces") || crate::selection::items(inputs, 0).iter().any(|x| matches!(x, Sel::Face { .. })) {
         Some("ui.fillet_groups_need_edges")
     } else {
         None
