@@ -50,6 +50,7 @@ mod envelope;
 mod eval;
 pub mod expr;
 pub mod face_anchor;
+pub mod face_numbers;
 mod feature_geometry;
 mod feature_refs;
 mod flush_join;

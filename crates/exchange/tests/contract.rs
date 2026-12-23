@@ -471,6 +471,15 @@ fn hostile_input_is_refused_without_panicking() {
     {
         assert!(matches!(design.snapshot(&Options::default().with_tolerance(t)), Err(Error::Invalid(_))), "{t:?}");
     }
+    // The refusal says the value with its unit and the range, not `Absolute(-1.0)`.
+    for (t, says) in [
+        (Tolerance::Absolute(-1.0), "chord tolerance -1 mm is out of range: 0.001 to 10000 mm"),
+        (Tolerance::Absolute(f64::NAN), "chord tolerance NaN mm is out of range: 0.001 to 10000 mm"),
+        (Tolerance::Relative(5.0), "relative chord tolerance 5 is out of range: 1e-6 to 0.1 of each body's size"),
+    ] {
+        let Err(Error::Invalid(text)) = design.snapshot(&Options::default().with_tolerance(t)) else { panic!("{t:?} was accepted") };
+        assert_eq!(text, says);
+    }
     assert!(matches!(design.snapshot(&Options::default().with_bodies(vec!["Body9".into()])), Err(Error::NoBody(_))));
     // A value the feature cannot take fails the evaluation, naming the feature; the design still
     // snapshots at its own values afterwards.
