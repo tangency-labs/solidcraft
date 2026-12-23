@@ -991,13 +991,14 @@ impl<O: ClassObject> CurveClassification<O> {
         }
         // A seam is a chart cut. An exact defining surface proved disjoint
         // from its analytic curve, past rounding, contributes no crossing, even inside the
-        // intersection search band. Keep material-edge contact rules unchanged.
+        // intersection search band. Keep material-edge contact rules unchanged. Taken
+        // only on a boolean's second try (`Kernel::seam_rule_applies`).
         if ordinary && edge.seam.is_some() {
             if let (Some(target), Some((support, _))) = (
                 NativeSupport::curve(target, &edge.interval),
                 self.native_foreign_support(),
             ) {
-                if target.outside_definition(support) {
+                if target.outside_definition(support) && k.seam_rule_applies() {
                     return Ok((Vec::new(), tolerance));
                 }
             }

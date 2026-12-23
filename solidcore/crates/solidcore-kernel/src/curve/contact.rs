@@ -151,7 +151,7 @@ impl<'a> NativeSupport<'a> {
         if !surface_zone.is_finite() || surface_zone < 0.0 {
             return false;
         }
-        let Some((distance, size)) = self.surface_clearance(support) else {
+        let Some((distance, size)) = self.surface_clearance(support, false) else {
             return false;
         };
         distance.mig() > coincidence_reach_3d(k, zone, surface_zone, size)
@@ -165,11 +165,13 @@ impl<'a> NativeSupport<'a> {
     pub(crate) fn outside_definition(&self, support: &AnalyticSupport) -> bool {
         matches!(self.geometry, Geometry::Ellipse(..))
             && self
-                .surface_clearance(support)
+                .surface_clearance(support, true)
                 .is_some_and(|(distance, size)| distance.mig() > contact_reach(0.0, size))
     }
 
-    fn surface_clearance(&self, support: &AnalyticSupport) -> Option<(Ivl, f64)> {
+    /// The enclosed distance from the whole curve to `support`, and the size it is read at.
+    /// `boxed` narrows an ellipse's radial bound by a coordinate box too.
+    fn surface_clearance(&self, support: &AnalyticSupport, boxed: bool) -> Option<(Ivl, f64)> {
         let (placement, radius) = match support {
             AnalyticSupport::Plane { placement, .. } => (placement, 0.0),
             AnalyticSupport::Sphere { placement, radius }
@@ -225,16 +227,20 @@ impl<'a> NativeSupport<'a> {
                     let second = norm([(aa - bb) * half, dot(a, b), Ivl::from(0.0)]);
                     let variation = first + second;
                     let harmonic = (mean + Ivl::new(-variation.hi, variation.hi)).sqrt();
-                    // Each radial coordinate is enclosed independently too. This
-                    // retains a constant coordinate normal to the ellipse's plane,
-                    // which the harmonic bound can lose through cancellation.
-                    let mut bounds = center;
-                    for ((bound, ai), bi) in bounds.iter_mut().zip(a.iter()).zip(b.iter()) {
-                        let extent = (Ivl::from(ai.mag()) + Ivl::from(bi.mag())).hi;
-                        *bound = *bound + Ivl::new(-extent, extent);
+                    if boxed {
+                        // Each radial coordinate is enclosed independently too. This
+                        // retains a constant coordinate normal to the ellipse's plane,
+                        // which the harmonic bound can lose through cancellation.
+                        let mut bounds = center;
+                        for ((bound, ai), bi) in bounds.iter_mut().zip(a.iter()).zip(b.iter()) {
+                            let extent = (Ivl::from(ai.mag()) + Ivl::from(bi.mag())).hi;
+                            *bound = *bound + Ivl::new(-extent, extent);
+                        }
+                        let each = norm(bounds);
+                        Ivl::new(harmonic.lo.max(each.lo), harmonic.hi.min(each.hi))
+                    } else {
+                        harmonic
                     }
-                    let boxed = norm(bounds);
-                    Ivl::new(harmonic.lo.max(boxed.lo), harmonic.hi.min(boxed.hi))
                 }
                 Geometry::Hull(_) => return None,
             };

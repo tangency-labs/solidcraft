@@ -1643,7 +1643,8 @@ impl<'s> SurfaceIntersector<'s> {
     /// Not upstream (#16669): whether, on each surface that is an analytic sphere, the UV
     /// Hermite span from `a` to `b` maps within `this_approx_tol_3d` of the 3D Hermite span
     /// at every parameter, certified ([`sphere_span::sphere_span_image`]); other surface
-    /// kinds keep the sampled test, with an additional torus seam enclosure.
+    /// kinds keep the sampled test, with an additional torus seam enclosure on a boolean's
+    /// second try ([`Kernel::seam_rule_applies`]).
     /// The spans are those [`Self::test_span_accuracy`]
     /// builds, their derivatives scaled by `step_size`.
     pub(super) fn span_images_certified(
@@ -1682,6 +1683,7 @@ impl<'s> SurfaceIntersector<'s> {
                         self.closed_u.get(side).copied(),
                         self.closed_v.get(side).copied(),
                     )
+                    && k.seam_rule_applies()
                 {
                     return false;
                 }

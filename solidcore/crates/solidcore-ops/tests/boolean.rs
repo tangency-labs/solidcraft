@@ -12707,8 +12707,10 @@ fn a_boss_overhanging_a_block_edge_resolves_its_bottom_sliver() {
 }
 
 /// Stress corpus S1558/S1746 and S0321/S0583/S1100: a notch beside the seam
-/// of a half torus, at both scales and on both sides of the seam. Tolerant contacts
-/// with the meridian are not crossings: the seam remains on the face boundary.
+/// of a half torus, at both scales and on both sides of the seam. Every one builds. Where
+/// the first try is refused (the large torus, the notch 1e-5 on the -Y side), the second
+/// keeps the whole meridian on the face boundary; where the first try builds, its answer
+/// stands. Then three cuts and bosses the first try builds, which the seam rules refuse.
 #[test]
 #[allow(clippy::disallowed_methods)] // the test's operands and independent measures
 fn a_notch_beside_a_half_torus_seam_keeps_its_boundary_on_the_seam() {
@@ -12845,14 +12847,24 @@ fn a_notch_beside_a_half_torus_seam_keeps_its_boundary_on_the_seam() {
                     1,
                     "major {major} side {side} d {d}"
                 );
+                assert!(
+                    near(volume(&result), want - prior_removed),
+                    "major {major} side {side} d {d}: {} vs {}",
+                    volume(&result),
+                    want - prior_removed
+                );
+                // Only these are refused on the first try, and built by the seam rules.
+                if !(major > 100.0 && side < 0.0 && d < 1.5e-5) {
+                    continue;
+                }
                 // The near notch corner shares the original seam vertex under
                 // the existing contact rule: its gap is strictly below d, which
                 // is at most the two vertex tolerances' sum. Thus the notch adds
-                // [1, 2, 1]. Each blind hole or closed void adds [2, 3, 2].
-                let counts = match preparation {
-                    1 => [9, 14, 9],
-                    2 => [5, 8, 5],
-                    _ => [3, 5, 3],
+                // [1, 2, 1]. A closed void adds [2, 3, 2].
+                let counts = if preparation == 2 {
+                    [5, 8, 5]
+                } else {
+                    [3, 5, 3]
                 };
                 assert_eq!(
                     result.counts().unwrap(),
@@ -12880,14 +12892,107 @@ fn a_notch_beside_a_half_torus_seam_keeps_its_boundary_on_the_seam() {
                 // with its complete original curve and parameter interval.
                 assert_eq!(retained[0].uses.len(), 2);
                 assert_eq!(retained[0].uses[0].face, retained[0].uses[1].face);
-                assert!(
-                    near(volume(&result), want - prior_removed),
-                    "major {major} side {side} d {d}: {} vs {}",
-                    volume(&result),
-                    want - prior_removed
+            }
+        }
+    }
+    // (major, tube, half, join, the cylinder's base, radius and height). Its footprint circle,
+    // centre c from the axis, meets the circle of radius rho about the axis in an arc of angle
+    // 4 asin sqrt((r - (rho - c))(r + (rho - c)) / (4 rho c)). There the torus stands from -s
+    // (0 for the half) to s = sqrt(tube² - (rho - major)²), and the cylinder from z0 to z0 + h.
+    // What both hold is the integral over rho of their common height times arc times rho, taken
+    // in pieces cut where s passes an end of the cylinder. A cut takes it from the torus
+    // (pi² major tube², twice that whole); a boss adds the rest of the cylinder.
+    for (major, tube, half, join, base, r, h) in [
+        (
+            44.635_770_345_636_914,
+            3.799_618_118_235_416_3,
+            true,
+            false,
+            [40.830_115_884_676_15, 0.702_115_078_477_069_3, 0.0],
+            0.702_139_675_744_648_5,
+            2.984_745_451_168_835,
+        ),
+        (
+            500.0,
+            0.5,
+            false,
+            false,
+            [500.499_997_263_031, 0.052_342_200_642_672_906, -0.15],
+            0.052_342_200_738_083_48,
+            0.387_678_745_529_162_15,
+        ),
+        (
+            100.0,
+            0.5,
+            false,
+            true,
+            [
+                99.499_868_999_301_94,
+                -0.161_459_350_157_836_44,
+                -0.449_999_999_999_999_96,
+            ],
+            0.161_458_421_016_458_6,
+            0.608_288_556_901_989_6,
+        ),
+    ] {
+        let c = base[0].hypot(base[1]);
+        let (z0, z1) = (base[2], base[2] + h);
+        let (lo, hi) = ((c - r).max(major - tube), (c + r).min(major + tube));
+        let mut ends = vec![lo, hi];
+        for z in [z0.abs(), z1.abs()] {
+            if z > 0.0 && z < tube {
+                let off = (tube * tube - z * z).sqrt();
+                ends.extend(
+                    [major - off, major + off]
+                        .into_iter()
+                        .filter(|&x| x > lo && x < hi),
                 );
             }
         }
+        ends.sort_by(f64::total_cmp);
+        let common = |rho: f64| {
+            let s = ((tube - (rho - major)) * (tube + (rho - major)))
+                .max(0.0)
+                .sqrt();
+            let bottom = if half { 0.0 } else { -s };
+            let height = (s.min(z1) - bottom.max(z0)).max(0.0);
+            let q = ((r - (rho - c)) * (r + (rho - c)) / (4.0 * rho * c)).max(0.0);
+            height * rho * 4.0 * q.sqrt().asin()
+        };
+        let both: f64 = ends
+            .windows(2)
+            .map(|w| tanh_sinh(common, w[0], w[1], 1.0 / 64.0))
+            .sum();
+        let whole = 2.0 * PI * PI * major * tube * tube;
+        let mut torus = solidcore_ops::make_torus([0.0; 3], major, tube).unwrap();
+        let mut want = whole;
+        if half {
+            let outside = 2.0 * (major + tube);
+            let below = make_box(
+                [-outside, -outside, -outside],
+                [2.0 * outside, 2.0 * outside, outside],
+            )
+            .unwrap();
+            torus = boolean(torus, below, BooleanOp::Subtract).unwrap().unwrap();
+            want /= 2.0;
+        }
+        let op = if join {
+            want += PI * r * r * h - both;
+            BooleanOp::Union
+        } else {
+            want -= both;
+            BooleanOp::Subtract
+        };
+        let result = boolean(torus, rod(base, r, h), op)
+            .unwrap_or_else(|e| panic!("major {major} radius {r}: {e:?}"))
+            .unwrap();
+        assert!(result.check(CheckLevel::All).unwrap().is_valid());
+        assert_eq!(result.solid_count().unwrap(), 1);
+        assert!(
+            near(volume(&result), want),
+            "major {major} radius {r}: {} vs {want}",
+            volume(&result)
+        );
     }
 }
 
