@@ -286,3 +286,38 @@ fn a_line_or_an_arc_of_a_cap_has_to_lie_on_a_wall() {
     assert!(on(arc(10.0, 2.0)));
     assert!(!on(arc(10.0 + off, 2.0)) && !on(arc(10.0, 2.0 + off)));
 }
+
+/// A part of two layers that is not its own mirror image: each layer is read from a cap, one of them
+/// from a cap that faces against the outline's normal, and both lie where the part does, not mirrored.
+#[test]
+fn a_layer_read_from_a_cap_that_faces_down_lies_where_the_part_does() {
+    let outer = Loop2::polygon(&[v(1.0, -4.0), v(3.0, -4.0), v(3.0, 2.0), v(1.0, 2.0)]);
+    let slab = solidcraft_kernel::extrude_planar_regions(&Plane::XY, &[Region2 { outer, holes: Vec::new() }], 4.0, 8.0).unwrap();
+    let part = solidcraft_kernel::boolean(&nose_through(&TRACED), &slab, solidcraft_kernel::BoolOp::Union).unwrap().unwrap();
+    let before = crate::SECTIONS_CUT.with(std::cell::Cell::get);
+    let read = crate::outlines(&part);
+    assert_eq!(crate::SECTIONS_CUT.with(std::cell::Cell::get) - before, 0);
+    let o = read.iter().find(|o| o.plane.normal().z.abs() > 0.5).unwrap();
+    assert_eq!(o.layers.len(), 2);
+    // Whether the point (x, y, z) is in the most its layer can be, and in the least.
+    let holds = |x: f64, y: f64, z: f64| {
+        let p = crate::Vec3::new(x, y, z);
+        let h = o.plane.height(p);
+        let layer = o.layers.iter().find(|l| l.lo < h && h < l.hi).unwrap();
+        let least = layer.least.as_deref().unwrap_or(layer);
+        let q = o.plane.to_local(p);
+        (inside(q, &boxed(&layer.regions)), inside(q, &boxed(&least.regions)))
+    };
+    // The nose, along its spline: a point just in from it is in the least, one just out of it is not in
+    // the most.
+    for [p0, p1, p2, p3] in solidcraft_kernel::curves::fit_beziers(&TRACED, false).unwrap() {
+        for k in 0..50 {
+            let q = point(&[p0, p1, p2, p3], (f64::from(k) + 0.37) / 50.0);
+            assert_eq!(holds(q.x - 0.1, q.y, 2.5), (true, true), "{q:?}");
+            assert_eq!(holds(q.x + 0.1, q.y, 2.5), (false, false), "{q:?}");
+        }
+    }
+    // The slab on it, to one side.
+    assert_eq!(holds(2.0, -3.0, 6.5), (true, true));
+    assert_eq!(holds(2.0, 3.0, 6.5), (false, false));
+}
