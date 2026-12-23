@@ -1159,6 +1159,19 @@ mod tests {
             directions * directions > 100 * most,
             "{directions} directions either way"
         );
+        // the two nets as plain B-splines: an offset's own net is marked as fitted, and the proof
+        // is asked of exact ones only
+        let exact = |s: &Surface| {
+            let SurfaceKind::BSpline(s) = s.kind() else {
+                panic!("a B-spline");
+            };
+            Surface::from(
+                solidcore::nurbs::b_spline_surface::BSplineSurface::from_gw_nurb(
+                    s.gw_nurb().unwrap(),
+                ),
+            )
+        };
+        let (was, now) = (exact(&was), exact(&now));
         for (a, b) in [(&now, &was), (&was, &now)] {
             let (found, tests) = session::counted(
                 solidcore::kernel::WorkCounters::coincidence_direction_tests,
