@@ -2220,7 +2220,7 @@ pub(crate) struct AoPace {
 
 /// A moving frame that takes longer than this (s) is slow, and this many in a row turn ambient
 /// occlusion off while the view moves. One long frame (a mesh being refined, another program) does
-/// not, and a frame over a second is a stall, not the pace.
+/// not. More than `AO_STALL` between two moving frames is a pause in the movement, not a slow frame.
 const AO_SLOW_FRAME: f64 = 0.05;
 const AO_STALL: f64 = 1.5;
 const AO_SLOW_FRAMES: u8 = 6;
